@@ -12,6 +12,7 @@ import type {
   FilesQuickOpenItem,
   FilesReadFileRangeResult,
   FilesWorkspace,
+  FilesWriteTextArgs,
   WriteTextAtomicArgs,
 } from "../../../../shared/types";
 
@@ -57,7 +58,7 @@ export type PinnedFilesApi = {
     offset: number;
     length: number;
   }) => Promise<FilesReadFileRangeResult>;
-  writeText: (args: { workspaceId: string; path: string; text: string }) => Promise<void>;
+  writeText: (args: FilesWriteTextArgs) => Promise<void>;
   writeTextAtomic: (args: WriteTextAtomicArgs) => Promise<void>;
   quickOpen: (args: {
     workspaceId: string;

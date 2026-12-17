@@ -407,11 +407,12 @@ extension FilesDetailScreen {
       if let onOpenToSide = chrome?.onOpenToSide {
         Button("Open to the Side", systemImage: "rectangle.split.2x1", action: onOpenToSide)
       }
-      if let blob, !blob.isBinary {
-        ShareLink(item: blob.content, subject: Text(lastPathComponent(relativePath))) {
-          Label("Share", systemImage: "square.and.arrow.up")
-        }
+      Button {
+        Task { await exportAndShareFile() }
+      } label: {
+        Label(isExportingFile ? "Downloading…" : "Download / Share", systemImage: "square.and.arrow.up")
       }
+      .disabled(isExportingFile)
       Button("Copy Relative Path", systemImage: "doc.on.clipboard") {
         UIPasteboard.general.string = relativePath
       }
@@ -423,5 +424,50 @@ extension FilesDetailScreen {
       isDetailsSheetPresented = true
     }
     .disabled(blob == nil)
+  }
+
+  @MainActor
+  func exportAndShareFile() async {
+    guard !isExportingFile else { return }
+    isExportingFile = true
+    errorMessage = nil
+    defer { isExportingFile = false }
+    do {
+      let url = try await syncService.downloadFileToTemporaryURL(
+        workspaceId: workspace.id,
+        path: relativePath
+      )
+      cleanupExportedFile()
+      exportedFileURL = url
+    } catch {
+      if Task.isCancelled { return }
+      // Fallback for older hosts without readFileRange when full text is already loaded.
+      if let blob, !blob.isBinary, blob.isPartial != true, blob.contentOmitted != true {
+        let name = lastPathComponent(relativePath)
+        let tempDir = FileManager.default.temporaryDirectory
+          .appendingPathComponent("daex-file-export-\(UUID().uuidString)", isDirectory: true)
+        if (try? FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)) != nil {
+          let fallbackURL = tempDir.appendingPathComponent(name.isEmpty ? "download" : name)
+          if (try? Data(blob.content.utf8).write(to: fallbackURL)) != nil {
+            cleanupExportedFile()
+            exportedFileURL = fallbackURL
+            return
+          }
+        }
+      }
+      errorMessage = error.localizedDescription
+    }
+  }
+
+  @MainActor
+  func cleanupExportedFile() {
+    guard let url = exportedFileURL else { return }
+    exportedFileURL = nil
+    let parent = url.deletingLastPathComponent()
+    if parent.lastPathComponent.hasPrefix("daex-file-export-") {
+      try? FileManager.default.removeItem(at: parent)
+    } else {
+      try? FileManager.default.removeItem(at: url)
+    }
   }
 }

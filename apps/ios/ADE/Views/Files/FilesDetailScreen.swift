@@ -33,6 +33,8 @@ struct FilesDetailScreen: View {
   @State var hasLoadedHistory = false
   @State var hasLoadedDiff = false
   @State var isDetailsSheetPresented = false
+  @State var exportedFileURL: URL? = nil
+  @State var isExportingFile = false
   @State var codeLayoutMode: FilesCodeLayoutMode = .wrap
   @State var lastHandledFilesProjectionRevision: Int?
   @State var lastFilesDetailReload = Date.distantPast
@@ -140,6 +142,23 @@ struct FilesDetailScreen: View {
       .presentationDetents([.medium, .large])
       .presentationDragIndicator(.visible)
       .environmentObject(syncService)
+    }
+    .sheet(
+      isPresented: Binding(
+        get: { exportedFileURL != nil },
+        set: { presented in
+          if !presented {
+            cleanupExportedFile()
+          }
+        }
+      )
+    ) {
+      if let exportedFileURL {
+        WorkActivityViewController(items: [exportedFileURL])
+      }
+    }
+    .onDisappear {
+      cleanupExportedFile()
     }
     .task(id: syncService.filesProjectionRevision) {
       await refreshForFilesProjectionRevision(syncService.filesProjectionRevision)

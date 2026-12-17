@@ -1,5 +1,5 @@
 import { Suspense, forwardRef, useEffect, useRef, useState, type MouseEvent } from "react";
-import { ArrowClockwise, Check, Copy, GithubLogo, Globe, Image, PencilSimple, WarningCircle, X } from "@phosphor-icons/react";
+import { ArrowClockwise, Check, CircleNotch, Copy, DownloadSimple, GithubLogo, Globe, Image, PencilSimple, WarningCircle, X } from "@phosphor-icons/react";
 import type { AgentChatContextAttachment, AgentChatFileRef, ChatSurfaceMode } from "../../../shared/types";
 import type { OpenProjectBinding } from "../../../shared/types/core";
 import { chatContextAttachmentKey } from "../../../shared/chatContextAttachments";
@@ -19,6 +19,13 @@ import { fgTint } from "../lanes/laneDesignTokens";
 import { ChatInlineAudio } from "./ChatInlineMedia";
 import { isInlineAudioAttachment } from "./chatInlineMediaUtils";
 import { useChatRuntimeScope } from "./ChatRuntimeScope";
+import { resolveChatWorkspaceFileTarget } from "./chatWorkspacePaths";
+import { createPinnedFilesApi } from "../files/v2/pinnedFilesApi";
+import {
+  downloadWorkspaceFile,
+  showDownloadErrorToast,
+  showDownloadSavedToast,
+} from "../files/v2/fileTransfer";
 import {
   annotationCallbacksFor,
   type ChatAttachmentAnnotateCallbacks,
@@ -615,7 +622,38 @@ function FileAttachmentChip({
   const name = attachmentName(attachment.path);
   const preview = useAttachmentPreview({ path: attachment.path, title: name, pin: machinePin });
   const onOpen = preview.open;
-  const laneId = useChatRuntimeScope().laneId;
+  const chatScope = useChatRuntimeScope();
+  const laneId = chatScope.laneId;
+  const [downloading, setDownloading] = useState(false);
+  const handleQuickDownload = async () => {
+    if (downloading) return;
+    setDownloading(true);
+    try {
+      const resolved = await resolveChatWorkspaceFileTarget({
+        path: attachment.path,
+        laneId,
+        pin: machinePin,
+      });
+      if (resolved.kind !== "resolved") {
+        throw new Error(`Could not locate "${name}".`);
+      }
+      const effectivePin = resolved.pin ?? machinePin ?? chatScope.binding ?? null;
+      if (!effectivePin || !resolved.workspaceId) {
+        throw new Error("Open this project on a connected computer first.");
+      }
+      const result = await downloadWorkspaceFile({
+        files: createPinnedFilesApi(effectivePin),
+        workspaceId: resolved.workspaceId,
+        path: resolved.path,
+        fileName: name,
+      });
+      if (!result.canceled) showDownloadSavedToast(result);
+    } catch (err) {
+      showDownloadErrorToast(name, err);
+    } finally {
+      setDownloading(false);
+    }
+  };
   const mimeType = attachment.type === "image-url" ? undefined : attachment.mimeType;
   if (!onRemove && isInlineAudioAttachment(attachment.path, mimeType)) {
     return (
@@ -686,7 +724,24 @@ function FileAttachmentChip({
         >
           <X size={10} weight="bold" />
         </button>
-      ) : null}
+      ) : (
+        <button
+          type="button"
+          disabled={downloading}
+          className={cn(
+            "shrink-0 rounded-full p-0.5 text-current/55 transition-opacity hover:bg-fg/[0.08] hover:text-current disabled:opacity-45",
+            downloading ? "opacity-100" : "opacity-0 focus-visible:opacity-100 group-hover:opacity-100",
+          )}
+          title={`Download ${name}`}
+          aria-label={`Download ${name}`}
+          onClick={(event) => {
+            event.stopPropagation();
+            void handleQuickDownload();
+          }}
+        >
+          {downloading ? <CircleNotch size={11} className="animate-spin" /> : <DownloadSimple size={11} weight="bold" />}
+        </button>
+      )}
     </span>
     {preview.element}
     </>

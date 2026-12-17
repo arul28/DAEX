@@ -109,6 +109,8 @@ export function OoxmlPreviewShell<T>({
   if (state.status === "error") {
     return (
       <DocumentSurface
+        files={files}
+        workspaceId={workspaceId}
         rootPath={fallback.rootPath}
         pathPin={fallback.pathPin}
         relativePath={path}

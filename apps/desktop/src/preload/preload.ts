@@ -681,6 +681,13 @@ import type {
   FilesListWorkspacesArgs,
   FilesOpenExternalPathArgs,
   FilesOpenExternalPathResult,
+  FilesAbortLocalSaveArgs,
+  FilesBeginLocalSaveArgs,
+  FilesBeginLocalSaveResult,
+  FilesFinishLocalSaveArgs,
+  FilesFinishLocalSaveResult,
+  FilesRevealLocalPathArgs,
+  FilesWriteLocalSaveChunkArgs,
   FilesQuickOpenArgs,
   FilesQuickOpenItem,
   FilesReadFileArgs,
@@ -13659,6 +13666,21 @@ const adeBridge = {
     // a capability no runtime can serve.
     openExternalPath: async (args: FilesOpenExternalPathArgs): Promise<FilesOpenExternalPathResult> => {
       return ipcRenderer.invoke(IPC.filesOpenExternalPath, args);
+    },
+    beginLocalSave: async (args: FilesBeginLocalSaveArgs): Promise<FilesBeginLocalSaveResult> => {
+      return ipcRenderer.invoke(IPC.filesBeginLocalSave, args);
+    },
+    writeLocalSaveChunk: async (args: FilesWriteLocalSaveChunkArgs): Promise<void> => {
+      await ipcRenderer.invoke(IPC.filesWriteLocalSaveChunk, args);
+    },
+    finishLocalSave: async (args: FilesFinishLocalSaveArgs): Promise<FilesFinishLocalSaveResult> => {
+      return ipcRenderer.invoke(IPC.filesFinishLocalSave, args);
+    },
+    abortLocalSave: async (args: FilesAbortLocalSaveArgs): Promise<void> => {
+      await ipcRenderer.invoke(IPC.filesAbortLocalSave, args);
+    },
+    revealLocalPath: async (args: FilesRevealLocalPathArgs): Promise<void> => {
+      await ipcRenderer.invoke(IPC.filesRevealLocalPath, args);
     },
     readFile: async (
       args: FilesReadFileArgs,

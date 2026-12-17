@@ -374,6 +374,13 @@ import type {
   FilesListWorkspacesArgs,
   FilesOpenExternalPathArgs,
   FilesOpenExternalPathResult,
+  FilesAbortLocalSaveArgs,
+  FilesBeginLocalSaveArgs,
+  FilesBeginLocalSaveResult,
+  FilesFinishLocalSaveArgs,
+  FilesFinishLocalSaveResult,
+  FilesRevealLocalPathArgs,
+  FilesWriteLocalSaveChunkArgs,
   FilesQuickOpenArgs,
   FilesQuickOpenItem,
   FilesReadFileArgs,
@@ -5167,6 +5174,22 @@ declare global {
         openExternalPath: (
           args: FilesOpenExternalPathArgs,
         ) => Promise<FilesOpenExternalPathResult>;
+        /** Local-only: stream downloaded bytes to a user-chosen path on this computer. */
+        beginLocalSave?: (
+          args: FilesBeginLocalSaveArgs,
+        ) => Promise<FilesBeginLocalSaveResult>;
+        writeLocalSaveChunk?: (
+          args: FilesWriteLocalSaveChunkArgs,
+        ) => Promise<void>;
+        finishLocalSave?: (
+          args: FilesFinishLocalSaveArgs,
+        ) => Promise<FilesFinishLocalSaveResult>;
+        abortLocalSave?: (
+          args: FilesAbortLocalSaveArgs,
+        ) => Promise<void>;
+        revealLocalPath?: (
+          args: FilesRevealLocalPathArgs,
+        ) => Promise<void>;
         readFile: (
           args: FilesReadFileArgs,
           pin: OpenProjectBinding,

@@ -22,6 +22,7 @@ import type {
   UpdateBranchStrategy,
 } from "../../../../shared/types";
 import { PrTimeline, type PrTimelineRef } from "../shared/PrTimeline";
+import { usePrRuntimePin } from "../state/prMachines";
 import { PrCommandPalettes, type PaletteKind } from "../shared/PrCommandPalettes";
 import type { PrReviewEvent } from "../shared/PrReviewSubmitModal";
 import type { PrMergeDialogResult } from "../shared/PrMergeDialog";
@@ -725,6 +726,7 @@ export const PrDetailTimelineRails = forwardRef<PrDetailTimelineRailsRef, Props>
 
     const timelineRef = useRef<PrTimelineRef | null>(null);
     const navigate = useNavigate();
+    const prRuntimePin = usePrRuntimePin();
     const location = useLocation();
     const [paletteKind, setPaletteKind] = useState<PaletteKind | null>(null);
 
@@ -883,6 +885,7 @@ export const PrDetailTimelineRails = forwardRef<PrDetailTimelineRailsRef, Props>
               openFilePath: path,
               laneId: pr.laneId,
               mode: "diff",
+              ...(prRuntimePin ? { filesPin: prRuntimePin } : {}),
             },
           });
         }}
@@ -1113,7 +1116,13 @@ export const PrDetailTimelineRails = forwardRef<PrDetailTimelineRailsRef, Props>
             onOpenPrFile(path);
             return;
           }
-          navigate("/files", { state: { openFilePath: path, laneId: pr.laneId } });
+          navigate("/files", {
+            state: {
+              openFilePath: path,
+              laneId: pr.laneId,
+              ...(prRuntimePin ? { filesPin: prRuntimePin } : {}),
+            },
+          });
         },
         onOpenPr: (number) => {
           void navigate({

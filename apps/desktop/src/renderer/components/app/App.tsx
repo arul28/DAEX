@@ -54,8 +54,20 @@ const InboundDeeplinkModal = React.lazy(() => import("./InboundDeeplinkModal").t
 const PendingInviteRedeemer = React.lazy(() => import("../settings/cloudDashboard/PendingInviteRedeemer").then((module) => ({ default: module.PendingInviteRedeemer })));
 const InviteFriendsDialogHost = React.lazy(() => import("../settings/cloudDashboard/InviteFriendsDialogHost").then((module) => ({ default: module.InviteFriendsDialogHost })));
 import { useHarnessArtifactPreviewRequest } from "../chat/harnessArtifactPreviewStore";
+import { useCopyToResourceRequest } from "../files/v2/copyToResourceStore";
 const LaneShareSheetHost = React.lazy(() => import("../laneShare/LaneShareSheetHost").then((module) => ({ default: module.LaneShareSheetHost })));
 const HarnessArtifactPreviewModal = React.lazy(() => import("../chat/HarnessArtifactPreviewModal").then((module) => ({ default: module.HarnessArtifactPreviewModal })));
+const CopyToResourceDialog = React.lazy(() => import("../files/v2/CopyToResourceDialog").then((module) => ({ default: module.CopyToResourceDialog })));
+
+function CopyToResourceDialogHost() {
+  const request = useCopyToResourceRequest();
+  if (!request) return null;
+  return (
+    <React.Suspense fallback={null}>
+      <CopyToResourceDialog />
+    </React.Suspense>
+  );
+}
 
 function HarnessArtifactPreviewHost() {
   const request = useHarnessArtifactPreviewRequest();
@@ -310,6 +322,7 @@ import { BootSplashReveal, useBootSplashHold } from "./BootSplashReveal";
 import { connectOnlineUnconnectedMachinesForTarget, findOnOtherMachines, lookupSavedCopyForSession, readOtherMachines, waitForSavedCopyListing, type OtherMachines } from "../../lib/otherMachineNavigation";
 import { currentSavedChatsAccountGeneration, hydrateSavedChatRowInUnion } from "../../state/cloudSavedChatsSync";
 import { sameMachineKey } from "../../../shared/machineAddress";
+import { machineIdForBinding } from "../../../shared/machineIdentity";
 import { savedChatsMachineKey, type CloudSavedChatRow } from "../../../shared/cloudSavedChats";
 import { useThisMachineKey } from "../../state/accountProjectListStore";
 import { SAVED_CHAT_OPEN_FAILED_MESSAGE } from "../../../shared/savedChatRoute";
@@ -2068,26 +2081,77 @@ function AppNavigationBridge() {
       // app/navigate RPC path bypasses URL parsing — never compose a path
       // that could escape the resolved root.
       if (!isValidRepoRelativePath(target.path)) return true;
-      let lane = laneById(target.laneId);
-      if (target.laneId && !lane) {
-        // An explicit lane must never silently degrade to the project root —
-        // the same relative path exists in every worktree.
-        lane = await waitForLane(() => laneById(target.laneId));
-        if (!lane) {
-          if (options.suppressUnresolved) return false;
-          navigate("/files");
+      const requestProjectKey = useAppStore.getState().projectBinding?.key ?? null;
+      const fileState = (opts: { laneId?: string | null; filesPin?: OpenProjectBinding | null }) => ({
+        openFilePath: target.path,
+        ...(opts.laneId ? { laneId: opts.laneId } : {}),
+        ...(target.line != null ? { startLine: target.line } : {}),
+        ...(opts.filesPin ? { filesPin: opts.filesPin } : {}),
+      });
+
+      // Explicit pin from the caller (e.g., a chat chip on another machine) wins.
+      if (target.filesPin) {
+        navigate("/files", { state: fileState({ laneId: target.laneId, filesPin: target.filesPin }) });
+        return true;
+      }
+
+      const bindingForMachineId = (machineId: string | null | undefined): OpenProjectBinding | null => {
+        if (!machineId) return null;
+        const activeBinding = useAppStore.getState().projectBinding;
+        const entries = rootAppStoreApi.getState().crossMachineLanesByMachineId ?? {};
+        const direct = entries[machineId];
+        if (direct?.binding) return direct.binding;
+        for (const entry of Object.values(entries)) {
+          if (
+            entry.machineId === machineId
+            || entry.targetId === machineId
+            || (entry.accountMachineKey && sameMachineKey(entry.accountMachineKey, machineId))
+          ) {
+            if (entry.binding) return entry.binding;
+          }
+        }
+        if (activeBinding && machineIdForBinding(activeBinding) === machineId) {
+          return activeBinding;
+        }
+        return null;
+      };
+
+      const explicitMachinePin = target.machineId ? bindingForMachineId(target.machineId) : null;
+      const local = localLane(target.laneId, target.machineId);
+      if (local && !explicitMachinePin) {
+        navigate("/files", { state: fileState({ laneId: local.id }) });
+        return true;
+      }
+
+      if (target.laneId) {
+        const fileMachineId = await otherMachineIdForLane(target.laneId, target.machineId, allowedOwnerMachines);
+        if (superseded() || (requestProjectKey != null && (useAppStore.getState().projectBinding?.key ?? null) !== requestProjectKey)) {
           return true;
         }
+        if (fileMachineId) {
+          const pin = bindingForMachineId(fileMachineId);
+          navigate("/files", { state: fileState({ laneId: target.laneId, filesPin: pin }) });
+          return true;
+        }
+        const waitedLocal = await waitForLane(() => localLane(target.laneId, target.machineId));
+        if (superseded()) return true;
+        if (waitedLocal) {
+          navigate("/files", { state: fileState({ laneId: waitedLocal.id }) });
+          return true;
+        }
+        if (explicitMachinePin) {
+          navigate("/files", { state: fileState({ laneId: target.laneId, filesPin: explicitMachinePin }) });
+          return true;
+        }
+        if (options.suppressUnresolved) return false;
       }
-      const root = lane?.worktreePath || projectRootRef.current || "";
-      const localPath = root
-        ? `${root.replace(/\/+$/, "")}/${target.path.replace(/^\/+/, "")}`
-        : target.path;
-      const params = new URLSearchParams();
-      params.set("externalPath", localPath);
-      params.set("externalOpen", String(Date.now()));
-      if (target.line != null) params.set("line", String(target.line));
-      navigate(`/files?${params.toString()}`);
+
+      navigate("/files", {
+        state: fileState({
+          laneId: target.laneId ?? null,
+          filesPin: explicitMachinePin,
+        }),
+      });
       return true;
     }
 
@@ -2752,6 +2816,7 @@ export function App() {
             <SpotlightHost />
             <LaneShareSheetHost />
             <HarnessArtifactPreviewHost />
+            <CopyToResourceDialogHost />
             {import.meta.env.MODE !== "demo" ? <InviteFriendsDialogHost /> : null}
             {/* The invite held at sign-in, entered once the account is signed in. */}
             {import.meta.env.MODE !== "demo" ? <PendingInviteRedeemer /> : null}

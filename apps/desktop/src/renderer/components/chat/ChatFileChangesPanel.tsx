@@ -2,6 +2,8 @@ import React, { Suspense, lazy, useCallback, useMemo, useRef, useState } from "r
 import {
   ArrowSquareOut,
   CaretRight,
+  CircleNotch,
+  DownloadSimple,
   FileCode,
   FilePlus,
   FileX,
@@ -20,7 +22,14 @@ import { cn } from "../ui/cn";
 import { useAgentChatApi, useChatPaneScope } from "./agentChatApi";
 import { BottomDrawerSection } from "./BottomDrawerSection";
 import { useChatRuntimeScope } from "./ChatRuntimeScope";
-import { useChatWorkspacePathOpener } from "./chatWorkspacePaths";
+import { useChatWorkspacePaths } from "./chatWorkspacePaths";
+import {
+  basenameOfPath,
+  downloadWorkspaceFile,
+  showDownloadErrorToast,
+  showDownloadSavedToast,
+} from "../files/v2/fileTransfer";
+import { createPinnedFilesApi } from "../files/v2/pinnedFilesApi";
 import {
   CHAT_CARD_WIDTH_CLASS,
   ChatCardDiffStat,
@@ -206,7 +215,41 @@ const FileChangesBrowser = React.memo(function FileChangesBrowser({
 }: FileChangesBrowserProps) {
   const scope = useChatRuntimeScope();
   const boundPane = useChatPaneScope() != null;
-  const openWorkspacePath = useChatWorkspacePathOpener();
+  const workspacePaths = useChatWorkspacePaths();
+  const openWorkspacePath = workspacePaths?.openWorkspacePath ?? null;
+  const scopeBindingRef = useRef(scope.binding);
+  scopeBindingRef.current = scope.binding;
+  const [downloadingPath, setDownloadingPath] = useState<string | null>(null);
+
+  const handleDownloadChangedFile = useCallback(
+    async (filePath: string) => {
+      if (downloadingPath || !workspacePaths?.resolveWorkspacePath) return;
+      const name = basenameOfPath(filePath);
+      setDownloadingPath(filePath);
+      try {
+        const resolved = await workspacePaths.resolveWorkspacePath(filePath);
+        if (resolved.kind !== "resolved") {
+          throw new Error(`Could not locate "${filePath}".`);
+        }
+        const effectivePin = resolved.pin ?? scopeBindingRef.current ?? null;
+        if (!effectivePin || !resolved.workspaceId) {
+          throw new Error("Open this project on a connected computer first.");
+        }
+        const result = await downloadWorkspaceFile({
+          files: createPinnedFilesApi(effectivePin),
+          workspaceId: resolved.workspaceId,
+          path: resolved.path,
+          fileName: name,
+        });
+        if (!result.canceled) showDownloadSavedToast(result);
+      } catch (err) {
+        showDownloadErrorToast(name, err);
+      } finally {
+        setDownloadingPath((current) => (current === filePath ? null : current));
+      }
+    },
+    [downloadingPath, workspacePaths],
+  );
   // The pane's chat API. A scope without turn diffs (a personal chat) lists
   // the changed files but offers no diff.
   const agentChatApi = useAgentChatApi();
@@ -297,7 +340,7 @@ const FileChangesBrowser = React.memo(function FileChangesBrowser({
               disabled={!diffAvailable}
               className={cn(
                 "flex w-full items-center gap-2 px-3 py-2 text-left transition-colors",
-                openWorkspacePath ? "group-hover/file:pr-8 group-focus-within/file:pr-8" : null,
+                openWorkspacePath ? "group-hover/file:pr-14 group-focus-within/file:pr-14" : null,
                 isSelected ? "bg-fg/[0.05]" : diffAvailable ? "hover:bg-fg/[0.03]" : "cursor-default",
               )}
               onClick={() => void handleSelectFile(file.path)}
@@ -321,15 +364,29 @@ const FileChangesBrowser = React.memo(function FileChangesBrowser({
               </div>
             </button>
             {openWorkspacePath ? (
-              <button
-                type="button"
-                aria-label={`Open ${file.path}`}
-                title={`Open ${file.path}`}
-                onClick={() => openWorkspacePath(file.path)}
-                className="absolute right-1.5 top-1/2 -translate-y-1/2 rounded p-1 text-fg/40 opacity-0 transition-opacity hover:text-accent focus-visible:opacity-100 group-hover/file:opacity-100"
-              >
-                <ArrowSquareOut size={12} />
-              </button>
+              <div className="absolute right-1.5 top-1/2 flex -translate-y-1/2 items-center gap-0.5 opacity-0 transition-opacity focus-within:opacity-100 group-hover/file:opacity-100">
+                {file.status !== "D" ? (
+                  <button
+                    type="button"
+                    disabled={downloadingPath !== null}
+                    aria-label={`Download ${file.path}`}
+                    title={`Download ${file.path}`}
+                    onClick={() => void handleDownloadChangedFile(file.path)}
+                    className="rounded p-1 text-fg/40 hover:text-accent disabled:opacity-45"
+                  >
+                    {downloadingPath === file.path ? <CircleNotch size={12} className="animate-spin" /> : <DownloadSimple size={12} />}
+                  </button>
+                ) : null}
+                <button
+                  type="button"
+                  aria-label={`Open ${file.path}`}
+                  title={`Open ${file.path}`}
+                  onClick={() => openWorkspacePath(file.path)}
+                  className="rounded p-1 text-fg/40 hover:text-accent"
+                >
+                  <ArrowSquareOut size={12} />
+                </button>
+              </div>
             ) : null}
             </div>
           );

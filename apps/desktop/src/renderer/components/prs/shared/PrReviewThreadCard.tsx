@@ -398,15 +398,19 @@ export const PrReviewThreadCard = memo(
 
     // The PR's machine: replies and resolves go where the PR row lives.
     const runtimePin = usePrRuntimePin();
+    const runtimePinRef = useRef(runtimePin);
+    runtimePinRef.current = runtimePin;
 
     const handleViewDiff = useCallback(() => {
       if (!thread.path) return;
+      const pin = runtimePinRef.current;
       navigate("/files", {
         state: {
           openFilePath: thread.path,
           laneId,
           mode: "diff",
           startLine: thread.startLine ?? thread.line ?? thread.originalLine ?? null,
+          ...(pin ? { filesPin: pin } : {}),
         },
       });
     }, [navigate, thread, laneId]);

@@ -8298,6 +8298,17 @@ struct SyncFileBlob: Codable, Equatable {
   var totalSize: Int? = nil
 }
 
+struct SyncFileRangeResult: Codable, Equatable {
+  var path: String
+  var encoding: String
+  var content: String
+  var rangeStart: Int
+  var rangeEnd: Int
+  var totalSize: Int
+  var nextOffset: Int?
+  var eof: Bool
+}
+
 struct ComputerUseArtifactSummary: Codable, Identifiable, Hashable {
   var id: String
   var artifactKind: String

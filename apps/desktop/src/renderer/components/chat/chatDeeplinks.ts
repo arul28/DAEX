@@ -53,6 +53,20 @@ export function openChatDeeplinkTarget(
   /** `rootPath`: the chat's project root on its machine, when the surface knows it. */
   scope: Pick<ChatRuntimeScope, "laneId" | "pin"> & { rootPath?: string | null },
 ): void {
+  // A file deeplink inside a chat belongs to that chat's lane and machine unless
+  // it names another lane explicitly; carrying the pin keeps cross-machine files
+  // from opening on the wrong computer or dropping to a blank Files tab.
+  if (target.kind === "file") {
+    navigateToAppTarget({
+      kind: "file",
+      path: target.path,
+      line: target.line ?? null,
+      laneId: target.laneId ?? scope.laneId ?? null,
+      machineId: chatMachineId(scope),
+      filesPin: scope.pin ?? null,
+    });
+    return;
+  }
   // A bare SHA in a reply names no lane. It is a commit of the lane this chat
   // works in, on the machine this chat runs on. Without that, the click has
   // nothing to open and shows the "lives on another machine" modal.

@@ -209,6 +209,38 @@ export type FilesOpenExternalPathResult = {
   pathType: "file" | "directory";
 };
 
+export type FilesBeginLocalSaveArgs = {
+  defaultFileName: string;
+  title?: string;
+};
+
+export type FilesBeginLocalSaveResult =
+  | { canceled: true }
+  | { canceled: false; saveId: string; filePath: string };
+
+export type FilesWriteLocalSaveChunkArgs = {
+  saveId: string;
+  /** Base64-encoded bytes to append to the staged local save. */
+  chunkBase64: string;
+};
+
+export type FilesFinishLocalSaveArgs = {
+  saveId: string;
+};
+
+export type FilesFinishLocalSaveResult = {
+  path: string;
+  bytesWritten: number;
+};
+
+export type FilesAbortLocalSaveArgs = {
+  saveId: string;
+};
+
+export type FilesRevealLocalPathArgs = {
+  path: string;
+};
+
 export type FilesWriteTextArgs = {
   workspaceId: string;
   path: string; // relative to workspace root

@@ -1,5 +1,5 @@
 import { Component, Suspense, lazy, useEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
-import { PencilSimple, X } from "@phosphor-icons/react";
+import { CircleNotch, CopySimple, DownloadSimple, PencilSimple, X } from "@phosphor-icons/react";
 import type { OpenProjectBinding } from "../../../shared/types/core";
 import { createMonacoModelRegistry } from "../files/monacoModelRegistry";
 import { resolveLanguageId } from "../files/filePresentation";
@@ -14,6 +14,14 @@ import {
 } from "./attachmentViewerTarget";
 import { Dialog } from "../ui/dialog";
 import { Banner } from "../ui/notice";
+import { saveMediaAs } from "../ui/MediaLightbox";
+import { openCopyToResourceDialog } from "../files/v2/copyToResourceStore";
+import {
+  basenameOfPath,
+  downloadWorkspaceFile,
+  showDownloadErrorToast,
+  showDownloadSavedToast,
+} from "../files/v2/fileTransfer";
 import { useChatImageReader, useChatPaneScope } from "./agentChatApi";
 import { useAppearanceStore } from "../../state/appearanceStore";
 import { plainErrorText } from "../../lib/plainError";
@@ -123,6 +131,7 @@ export function ChatAttachmentPreviewModal({
   const [editedImageUrl, setEditedImageUrl] = useState<string | null>(null);
   // Bumped on save and revert so the viewer reads the attachment afresh.
   const [viewerEpoch, setViewerEpoch] = useState(0);
+  const [downloading, setDownloading] = useState(false);
   const chatImageReader = useChatImageReader();
 
   // A personal chat's files are in its own store, not in any project
@@ -301,6 +310,64 @@ export function ChatAttachmentPreviewModal({
     onClose();
   };
 
+  const canDownloadAttachment =
+    (state.status === "ready" && Boolean(files))
+    || state.status === "held-image"
+    || state.status === "held-text"
+    || Boolean(editedImageUrl)
+    || Boolean(fallbackImageDataUrl);
+
+  const canCopyToResource = state.status === "ready" && Boolean(files);
+
+  const handleDownload = async () => {
+    if (downloading) return;
+    const fileName = basenameOfPath(attachmentPath, title || "download");
+    if (editedImageUrl) {
+      saveMediaAs(editedImageUrl, annotatedFilename(fileName));
+      return;
+    }
+    if (state.status === "held-image") {
+      saveMediaAs(state.dataUrl, fileName);
+      return;
+    }
+    if (state.status === "held-text") {
+      const url = URL.createObjectURL(new Blob([state.text], { type: "text/plain;charset=utf-8" }));
+      saveMediaAs(url, fileName);
+      window.setTimeout(() => URL.revokeObjectURL(url), 60_000);
+      return;
+    }
+    if (state.status === "ready" && files) {
+      setDownloading(true);
+      try {
+        const result = await downloadWorkspaceFile({
+          files,
+          workspaceId: state.target.workspaceId,
+          path: state.target.relativePath,
+          fileName,
+        });
+        if (!result.canceled) showDownloadSavedToast(result);
+      } catch (err) {
+        showDownloadErrorToast(fileName, err);
+      } finally {
+        setDownloading(false);
+      }
+      return;
+    }
+    if (fallbackImageDataUrl) {
+      saveMediaAs(fallbackImageDataUrl, fileName);
+    }
+  };
+
+  const handleCopyToResource = () => {
+    if (state.status !== "ready" || !files) return;
+    openCopyToResourceDialog({
+      sourcePin: files.pin,
+      sourceWorkspaceId: state.target.workspaceId,
+      sourcePath: state.target.relativePath,
+      isDirectory: false,
+    });
+  };
+
   // Scroll lock, focus trap and focus return are the Dialog's.
   return (
     <Dialog
@@ -349,6 +416,31 @@ export function ChatAttachmentPreviewModal({
             >
               <PencilSimple size={12} weight="bold" />
               Annotate
+            </button>
+          ) : null}
+          {canDownloadAttachment && !annotating ? (
+            <button
+              type="button"
+              disabled={downloading}
+              className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded border border-fg/10 bg-black/40 text-white/75 transition-colors hover:bg-black hover:text-white disabled:opacity-45"
+              title="Download…"
+              aria-label="Download file"
+              data-testid="chat-attachment-download"
+              onClick={() => void handleDownload()}
+            >
+              {downloading ? <CircleNotch size={13} className="animate-spin" /> : <DownloadSimple size={13} weight="bold" />}
+            </button>
+          ) : null}
+          {canCopyToResource && !annotating ? (
+            <button
+              type="button"
+              className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded border border-fg/10 bg-black/40 text-white/75 transition-colors hover:bg-black hover:text-white"
+              title="Copy to another computer or lane…"
+              aria-label="Copy to another computer or lane"
+              data-testid="chat-attachment-copy-to"
+              onClick={handleCopyToResource}
+            >
+              <CopySimple size={13} weight="bold" />
             </button>
           ) : null}
           <button

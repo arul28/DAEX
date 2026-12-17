@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Banner } from "../../ui/notice";
-import { ArrowSquareOut, Copy, File as FileIcon, FilePlus, FolderPlus, Path, PencilSimple, TextT, Trash } from "@phosphor-icons/react";
+import { ArrowSquareOut, Copy, CopySimple, DownloadSimple, File as FileIcon, FilePlus, FolderPlus, Path, PencilSimple, TextT, Trash } from "@phosphor-icons/react";
 import type { FileChangeEvent, FileContent, FilesWorkspace } from "../../../../shared/types";
 import type { OpenProjectBinding } from "../../../../shared/types/core";
 import { localProjectBindingForRoot, useAppStore, useRootAppStore } from "../../../state/appStore";
@@ -15,6 +15,13 @@ import {
   setRemoteDirtyEditorCountForScope,
 } from "../../../lib/dirtyWorkspaceBuffers";
 import { ContextMenu, type ContextMenuItem } from "./ContextMenu";
+import { openCopyToResourceDialog } from "./copyToResourceStore";
+import {
+  downloadWorkspaceFile,
+  downloadWorkspaceFolderZip,
+  showDownloadErrorToast,
+  showDownloadSavedToast,
+} from "./fileTransfer";
 import {
   defaultFilesWorkspaceId,
   filesProjectSessionKey,
@@ -994,6 +1001,16 @@ function FilesWorkbenchOnCopy({
     // A file open waits for its own workspace to be selected. Following the
     // selected lane now would move away from it and strand the open.
     if (pendingWorkspaceOpenRef.current) return;
+    // Likewise, an explicit navigation request with a machine pin is about to
+    // resolve against that machine's roster — do not reset the pin back to local.
+    if (
+      navigationOpenRequest
+      && navigationOpenRequest.pin
+      && appliedNavigationPinRef.current === navigationOpenRequest.nonce
+      && workspacesListedCacheKey !== projectCacheKey
+    ) {
+      return;
+    }
     // The selected lane is a lane on the tab's machine. While Files reads
     // another machine, that id must not be matched against its roster (a lane
     // id can exist on both); go back to the tab's machine for it instead.
@@ -1530,6 +1547,11 @@ function FilesWorkbenchOnCopy({
   useEffect(() => {
     if (!embedded || !pendingToolsOpen || !workspacesLoaded) return;
     const request = pendingToolsOpen;
+    // Only consume a request aimed at the machine this embedded pane reads.
+    const requestPinKey = otherCopyPin(request.pin, boundBindingKey)?.key ?? null;
+    if (requestPinKey !== (machinePin?.key ?? null)) {
+      return;
+    }
     const resolved = resolveOpenTargetWorkspace(request.laneId);
     if (resolved.kind === "wait") return;
     if (resolved.kind === "unknown") {
@@ -1553,7 +1575,9 @@ function FilesWorkbenchOnCopy({
       column: request.column,
     });
   }, [
+    boundBindingKey,
     embedded,
+    machinePin,
     pendingToolsOpen,
     resolveOpenTargetWorkspace,
     workspacesLoaded,
@@ -1765,17 +1789,73 @@ function FilesWorkbenchOnCopy({
   const dirForNode = (menu: FilesExplorerContextMenuEvent): string =>
     menu.nodeType === "directory" ? menu.nodePath : menu.nodePath.includes("/") ? menu.nodePath.slice(0, menu.nodePath.lastIndexOf("/")) : "";
 
+  const downloadTreeNode = useCallback(
+    async (nodePath: string, nodeType: "file" | "directory", name: string) => {
+      if (!workspaceId) return;
+      try {
+        const result = nodeType === "directory"
+          ? await downloadWorkspaceFolderZip({
+              files,
+              workspaceId,
+              folderPath: nodePath,
+              folderName: name,
+            })
+          : await downloadWorkspaceFile({
+              files,
+              workspaceId,
+              path: nodePath,
+              fileName: name,
+            });
+        if (!result.canceled) {
+          showDownloadSavedToast(result);
+        }
+      } catch (err) {
+        showDownloadErrorToast(nodeType === "directory" ? `${name}.zip` : name, err);
+      }
+    },
+    [files, workspaceId],
+  );
+
   const treeMenuItems = useMemo<ContextMenuItem[]>(() => {
     if (!treeMenu) return [];
     const path = treeMenu.nodePath;
     const baseDir = dirForNode(treeMenu);
     const fullPath = joinDisplayPath(rootPath, path);
     const name = path.split("/").filter(Boolean).pop() ?? path;
+    const isDir = treeMenu.nodeType === "directory";
+    const sourceLabel = [
+      currentMachineChip?.machineName ?? (projectBinding.kind === "remote" ? projectBinding.runtimeName : null),
+      workspace?.name ?? null,
+    ].filter(Boolean).join(" · ") || undefined;
     const items: ContextMenuItem[] = [];
     if (treeMenu.nodeType === "file") {
       items.push({ type: "item", label: "Open", icon: <FileIcon size={14} />, onClick: () => void openFile(path, { preview: false }) });
       items.push({ type: "separator" });
     }
+    items.push({
+      type: "item",
+      label: isDir ? "Download as zip…" : "Download…",
+      icon: <DownloadSimple size={14} />,
+      onClick: () => void downloadTreeNode(path, treeMenu.nodeType, name),
+      disabled: !workspaceId,
+    });
+    items.push({
+      type: "item",
+      label: isDir ? "Copy folder to…" : "Copy to…",
+      icon: <CopySimple size={14} />,
+      onClick: () => {
+        if (!workspaceId) return;
+        openCopyToResourceDialog({
+          sourcePin: files.pin,
+          sourceWorkspaceId: workspaceId,
+          sourcePath: path,
+          isDirectory: isDir,
+          sourceLabel,
+        });
+      },
+      disabled: !workspaceId,
+    });
+    items.push({ type: "separator" });
     items.push({ type: "item", label: "New file…", icon: <FilePlus size={14} />, onClick: () => setOverlay({ kind: "create", create: "file", baseDir }) });
     items.push({ type: "item", label: "New folder…", icon: <FolderPlus size={14} />, onClick: () => setOverlay({ kind: "create", create: "directory", baseDir }) });
     items.push({ type: "separator" });
@@ -1793,7 +1873,7 @@ function FilesWorkbenchOnCopy({
       disabled: !canRevealInFinder,
     });
     return items;
-  }, [treeMenu, openFile, deletePath, rootPath, canRevealInFinder, revealPin]);
+  }, [treeMenu, openFile, deletePath, rootPath, canRevealInFinder, revealPin, downloadTreeNode, workspaceId, files.pin, currentMachineChip?.machineName, projectBinding, workspace?.name]);
 
   const createInWorkspace = useCallback(
     async (kind: "file" | "directory", baseDir: string, name: string) => {

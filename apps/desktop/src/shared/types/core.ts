@@ -769,6 +769,11 @@ export type AppNavigationTarget =
       path: string;
       line?: number | null;
       laneId?: string | null;
+      /** The machine that owns `laneId` / `path`, when the caller knows it. */
+      machineId?: string | null;
+      /** Direct machine binding when already known (avoids extra lookup). */
+      filesPin?: OpenProjectBinding | null;
+      envelope?: DeeplinkEnvelope | null;
     }
   | {
       kind: "commit";
