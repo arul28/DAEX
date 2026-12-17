@@ -131,23 +131,39 @@ final class BackgroundInput {
         durationMs: Int,
         shouldContinue: () -> Bool
     ) -> Report {
-        deliver(target) { report in
-            post(.mouseMoved, at: from, button: .left, target: target, report: &report)
+        drag(target: target, path: [from, to], durationMs: durationMs, shouldContinue: shouldContinue)
+    }
+
+    /// Continuous polyline drag to one window in the background. Guarantees
+    /// `leftMouseUp` at `reached` even when interrupted mid-gesture.
+    func drag(
+        target: Target,
+        path: [CGPoint],
+        durationMs: Int,
+        shouldContinue: () -> Bool
+    ) -> Report {
+        guard path.count >= 2 else { return Report() }
+        let start = path[0]
+        return deliver(target) { report in
+            post(.mouseMoved, at: start, button: .left, target: target, report: &report)
             pause(0.015)
-            post(.leftMouseDown, at: from, button: .left, clickState: 1, pressed: true, target: target, report: &report)
-            let steps = max(2, min(60, durationMs / 16))
-            var reached = from
-            for step in 1...steps {
-                RunLoopPump.wait(until: { false }, timeout: Double(max(1, durationMs)) / 1000.0 / Double(steps))
+            post(.leftMouseDown, at: start, button: .left, clickState: 1, pressed: true, target: target, report: &report)
+            let totalSteps = max(path.count - 1, min(256, max(2, durationMs / 16)))
+            let points = Geometry.polylineSteps(path, totalSteps: totalSteps)
+            let stepDelay = Double(max(1, durationMs)) / 1000.0 / Double(max(1, points.count))
+            var reached = start
+            defer {
+                post(.leftMouseUp, at: reached, button: .left, clickState: 1, pressed: false, target: target, report: &report)
+            }
+            for point in points {
+                RunLoopPump.wait(until: { false }, timeout: stepDelay)
                 guard shouldContinue() else {
                     report.degraded.append("drag:interrupted")
                     break
                 }
-                let progress = CGFloat(step) / CGFloat(steps)
-                reached = CGPoint(x: from.x + (to.x - from.x) * progress, y: from.y + (to.y - from.y) * progress)
+                reached = point
                 post(.leftMouseDragged, at: reached, button: .left, pressed: true, target: target, report: &report)
             }
-            post(.leftMouseUp, at: reached, button: .left, clickState: 1, pressed: false, target: target, report: &report)
         }
     }
 

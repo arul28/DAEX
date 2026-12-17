@@ -459,6 +459,7 @@ export function ChatBuiltInBrowserPanel({
   */
   const autoAttachedContextIdsRef = useRef(new Set<string>());
   const editingUrlRef = useRef(false);
+  const lastChromeActivityPingRef = useRef(0);
   const apiAvailable = Boolean(getBrowserApi());
   const [status, setStatus] = useState<BuiltInBrowserStatus | null>(null);
   const [selectedItem, setSelectedItem] = useState<BuiltInBrowserContextItem | null>(null);
@@ -2052,8 +2053,32 @@ export function ChatBuiltInBrowserPanel({
       });
   }, [withBrowserScope]);
 
+  const noteBrowserChromeInput = useCallback(() => {
+    const now = Date.now();
+    if (now - lastChromeActivityPingRef.current < 1_500) return;
+    const status = statusRef.current;
+    const tabId = status?.activeTabId ?? null;
+    const active = tabId ? status?.tabs.find((entry) => entry.id === tabId) ?? null : null;
+    const api = getBrowserApi();
+    // Never wake a sleeping tab just to bump the idle-follow timestamp.
+    if (!tabId || !active || active.sleeping || !api?.switchTab || remoteViewerShown) return;
+    lastChromeActivityPingRef.current = now;
+    void api.switchTab(withBrowserScope({ tabId }), runtimePinRef.current).catch(() => {});
+  }, [remoteViewerShown, withBrowserScope]);
+
+  // Keep agent idle-follow paused while the person is actively editing the URL bar.
+  useEffect(() => {
+    if (!editingUrl) return undefined;
+    noteBrowserChromeInput();
+    const timer = window.setInterval(() => {
+      noteBrowserChromeInput();
+    }, 3_000);
+    return () => window.clearInterval(timer);
+  }, [editingUrl, noteBrowserChromeInput]);
+
   /** Typing searches as you type; 150ms is about half a word of typing. */
   const queueFind = useCallback((text: string) => {
+    noteBrowserChromeInput();
     if (findDebounceRef.current != null) window.clearTimeout(findDebounceRef.current);
     if (!text.trim()) {
       findDebounceRef.current = null;
@@ -2065,16 +2090,17 @@ export function ChatBuiltInBrowserPanel({
       findDebounceRef.current = null;
       runFind(text);
     }, FIND_DEBOUNCE_MS);
-  }, [runFind]);
+  }, [noteBrowserChromeInput, runFind]);
 
   /** Enter / Shift-Enter jump immediately — no one waits out a debounce. */
   const findStep = useCallback((text: string, forward: boolean) => {
+    noteBrowserChromeInput();
     if (findDebounceRef.current != null) {
       window.clearTimeout(findDebounceRef.current);
       findDebounceRef.current = null;
     }
     runFind(text, { findNext: true, forward });
-  }, [runFind]);
+  }, [noteBrowserChromeInput, runFind]);
 
   useEffect(() => () => {
     if (findDebounceRef.current != null) window.clearTimeout(findDebounceRef.current);
@@ -2340,6 +2366,7 @@ export function ChatBuiltInBrowserPanel({
 
   const handleUrlFocus = useCallback(() => {
     setEditingUrl(true);
+    noteBrowserChromeInput();
     // Focusing the omnibox means "I am replacing this", so hand over the whole
     // string rather than a caret in the middle of a hostname. Either field can
     // be the one in focus — the launchpad has its own — so this asks the
@@ -2347,15 +2374,21 @@ export function ChatBuiltInBrowserPanel({
     const active = document.activeElement;
     if (active instanceof HTMLInputElement) active.select();
     else urlInputRef.current?.select();
-  }, []);
+  }, [noteBrowserChromeInput]);
+
+  const handleUrlChange = useCallback((next: string) => {
+    noteBrowserChromeInput();
+    setUrlInput(next);
+  }, [noteBrowserChromeInput]);
 
   const handleUrlKeyDown = useCallback((event: KeyboardEvent<HTMLInputElement>) => {
+    noteBrowserChromeInput();
     if (event.key !== "Escape") return;
     event.preventDefault();
     event.stopPropagation();
     setUrlInput(currentUrl);
     event.currentTarget.blur();
-  }, [currentUrl]);
+  }, [currentUrl, noteBrowserChromeInput]);
 
   /**
    * Leaving the field, as one rule.
@@ -2798,7 +2831,7 @@ export function ChatBuiltInBrowserPanel({
     display: urlDisplay,
     showOverlay: showUrlOverlay,
     editing: editingUrl,
-    onChange: setUrlInput,
+    onChange: handleUrlChange,
     onFocus: handleUrlFocus,
     onKeyDown: handleUrlKeyDown,
     onSubmit: handleNavigate,
@@ -2808,6 +2841,7 @@ export function ChatBuiltInBrowserPanel({
     currentUrl,
     editingUrl,
     handleNavigate,
+    handleUrlChange,
     handleUrlEndEdit,
     handleUrlFocus,
     handleUrlKeyDown,
@@ -3065,6 +3099,7 @@ export function ChatBuiltInBrowserPanel({
       data-testid="browser-panel"
       data-ade-find-scope="browser"
       onKeyDownCapture={handlePanelKeyDown}
+      onPointerDownCapture={noteBrowserChromeInput}
       className="flex h-full min-h-0 min-w-0 flex-col font-sans text-[12px] text-fg/75"
     >
       <div className={cn("ade-browser-frame flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-[var(--color-bg)]", !flush && "rounded-md border border-fg/[0.08]")}>
@@ -3215,7 +3250,10 @@ export function ChatBuiltInBrowserPanel({
           reduceMotion={reduceMotion}
           inputRef={findInputRef}
           findText={findText}
-          setFindText={setFindText}
+          setFindText={(next) => {
+            noteBrowserChromeInput();
+            setFindText(next);
+          }}
           queueFind={queueFind}
           findStep={findStep}
           closeFind={closeFind}

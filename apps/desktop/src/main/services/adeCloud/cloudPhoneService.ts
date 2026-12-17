@@ -867,7 +867,7 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
    * stop makes the same demo a Mac's simulator recording does (still time
    * cut, step captions, the agent's thinking and tool spans, 10 MB fit).
    */
-  const recordingTracks = new Map<string, { key: string; startedAtMs: number }>();
+  const recordingTracks = new Map<string, { key: string; startedAtMs: number; plain: boolean }>();
   let demoEngineSet: DemoEngineSet | null = null;
   const demoLogger: Logger = {
     debug: () => undefined,
@@ -1578,13 +1578,13 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
   }
 
   /** A cloud recording started: its actions, steps and the chat's turns are noted from now. */
-  function beginRecordingTrack(phoneId: string, chatSessionId: string | null, laneId: unknown): void {
+  function beginRecordingTrack(phoneId: string, chatSessionId: string | null, laneId: unknown, plain = false): void {
     const existing = recordingTracks.get(phoneId);
     if (existing) demoTrackRegistry.discard(existing.key);
     const key = cloudRecordingKey(phoneId);
     const startedAtMs = Date.now();
     demoTrackRegistry.begin(key, { surface: "apple", chatSessionId, laneId: typeof laneId === "string" && laneId.trim() ? laneId.trim() : null });
-    recordingTracks.set(phoneId, { key, startedAtMs });
+    recordingTracks.set(phoneId, { key, startedAtMs, plain });
     // A machine with no native engine fetches DAEX's ffmpeg now, so the stop doesn't wait on it.
     try {
       demoEngines().prepare?.();
@@ -1601,15 +1601,17 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
   async function demoOfRecording(
     rawPath: string,
     outputPath: string,
-    track: { key: string; startedAtMs: number } | null,
+    track: { key: string; startedAtMs: number; plain?: boolean } | null,
     stoppedAtMs: number,
+    plainOverride?: boolean,
   ): Promise<{ path: string; demo: DemoArtifactMetadata | null }> {
     // The provider's video runs from its start answer to the stop: the track is measured from there.
     const wallMs = track ? Math.max(0, stoppedAtMs - track.startedAtMs) : 0;
     if (track) demoTrackRegistry.markFirstFrame(track.key, track.startedAtMs);
     const demoTrack = track ? demoTrackRegistry.end(track.key, { durationSeconds: wallMs / 1000, atMs: stoppedAtMs }) : null;
+    const plain = plainOverride === true || track?.plain === true;
     try {
-      const produced = await produceDemoVideo({ rawPath, outputPath, track: demoTrack, plain: false, engines: demoEngines().engines(), logger: demoLogger });
+      const produced = await produceDemoVideo({ rawPath, outputPath, track: demoTrack, plain, engines: demoEngines().engines(), logger: demoLogger });
       if (path.resolve(produced.path) !== path.resolve(rawPath)) fs.rmSync(rawPath, { force: true });
       // A MOV filed as it came (no engine rendered it) keeps its own container name.
       let filed = produced.path;
@@ -3036,7 +3038,7 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
      * days) and files it to the proof drawer, while the phone keeps running.
      */
     async record(
-      args: (ProofOwners & { action?: unknown; noProof?: unknown; slot?: unknown }) | null | undefined,
+      args: (ProofOwners & { action?: unknown; noProof?: unknown; slot?: unknown; plain?: unknown; keepIdle?: unknown }) | null | undefined,
       proof?: CloudPhoneProofTarget | null,
     ): Promise<CloudPhoneToolAnswer & { path: string | null; artifactId: string | null }> {
       const slot = resolveSlot(args);
@@ -3050,7 +3052,8 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
         return driver.record(phone, action);
       }, undefined, { slot });
       if (action === "start") {
-        if (!answer.failed && phoneId) beginRecordingTrack(phoneId, chatSessionId, args?.laneId);
+        const plain = args?.plain === true || args?.keepIdle === true;
+        if (!answer.failed && phoneId) beginRecordingTrack(phoneId, chatSessionId, args?.laneId, plain);
         return { ...answer, path: null, artifactId: null };
       }
       const track = phoneId ? (recordingTracks.get(phoneId) ?? null) : null;
@@ -3066,7 +3069,7 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
       fs.writeFileSync(rawPath, video.bytes);
       let made: { path: string; demo: DemoArtifactMetadata | null };
       try {
-        made = await demoOfRecording(rawPath, target, track, stoppedAtMs);
+        made = await demoOfRecording(rawPath, target, track, stoppedAtMs, args?.plain === true || args?.keepIdle === true);
       } catch (error) {
         if (!(error instanceof DemoRecordingUnusableError)) throw error;
         fs.rmSync(rawPath, { force: true });

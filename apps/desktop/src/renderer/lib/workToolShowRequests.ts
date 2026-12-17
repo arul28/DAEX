@@ -214,20 +214,25 @@ export function useWorkToolShowRequestListener(
   enabled: boolean,
   pin: OpenProjectBinding | null = null,
 ): void {
+  const pinRef = useRef(pin);
+  pinRef.current = pin;
+  const pinKey = pin?.key ?? null;
   useEffect(() => {
     // The requests come from one machine's runtime; none known means none.
-    if (!enabled || !pin) return undefined;
-    const api = window.ade.workTools;
+    const currentPin = pinRef.current;
+    if (!enabled || !currentPin || !pinKey) return undefined;
+    const api = window.ade?.workTools;
+    if (!api) return undefined;
     return api.onShowRequest((request) => {
       void answerWorkToolShowRequest(request).then((answer) => {
         if (!answer || request.auto) return;
         return api.acknowledgeShow(
           { requestId: request.requestId, ...answer, desktopLabel: THIS_MACHINE_NAME },
-          pin,
+          pinRef.current ?? currentPin,
         );
       }).catch(() => {});
-    }, pin);
-  }, [enabled, pin]);
+    }, currentPin);
+  }, [enabled, pinKey]);
 }
 
 /** Test seam: freeze the hold clock. */

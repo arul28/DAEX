@@ -6,6 +6,7 @@ import { globalVoiceRecorder, useDictation } from "../../services/globalVoiceRec
 
 const glyphs = "·:~+/jtxaMW#";
 const FLIGHT_MS = 230;
+const RISE_MS = 200;
 
 type Flight = { born: number; x: number; y: number };
 
@@ -39,20 +40,31 @@ export function DictationDune() {
     if (!surface || !ctx) return;
     const reduced = window.matchMedia("(prefers-reduced-motion: reduce)");
     let frame = 0;
-    let visible = false;
-    let width = 0, height = 0, last = 0, level = 0;
+    const openedAt = performance.now();
+    let visible = true;
+    let width = 0, height = 0, last = 0, level = 0, rise = 0;
 
     const draw = (now: number) => {
       frame = 0;
       if (!visible || document.hidden || !width) return;
-      const animate = !reduced.matches && phase === "recording";
+      // Keep one canvas and animation clock through the first audio buffer.
+      const current = useDictation.getState().capture?.phase;
+      const opening = current === "starting";
+      const animate = !reduced.matches && (opening || current === "recording");
       if (animate) frame = requestAnimationFrame(draw);
       if (animate && now - last < 32) return;
       last = now;
       ctx.clearRect(0, 0, width, height);
       const time = animate ? now / 1000 : 0;
-      level += ((animate ? globalVoiceRecorder.level : 0) - level) * 0.32;
-      const strength = Math.sqrt(level);
+      // A single rise acknowledges the press. Only real audio drives the meter.
+      if (opening && animate) {
+        const progress = Math.min(1, Math.max(0, now - openedAt) / RISE_MS);
+        rise = 0.35 * (1 - (1 - progress) ** 3);
+      } else {
+        rise *= 0.72;
+      }
+      level += ((current === "recording" ? globalVoiceRecorder.level : 0) - level) * 0.32;
+      const strength = animate ? Math.max(rise, Math.sqrt(level)) : 0;
       const mid = width / 2;
       const span = Math.min(166, mid - 4);
       // A quiet baseline, with a denser ridge that leans into each syllable.
@@ -85,19 +97,24 @@ export function DictationDune() {
       const ratio = Math.min(devicePixelRatio, 2);
       width = surface.clientWidth;
       height = surface.clientHeight;
-      surface.width = Math.round(width * ratio);
-      surface.height = Math.round(height * ratio);
-      ctx.scale(ratio, ratio);
+      const w = Math.round(width * ratio), h = Math.round(height * ratio);
+      if (surface.width !== w) surface.width = w;
+      if (surface.height !== h) surface.height = h;
+      ctx.setTransform(ratio, 0, 0, ratio, 0, 0);
       ctx.fillStyle = getComputedStyle(surface).color;
       ctx.font = "600 8px ui-monospace, Menlo, monospace";
       ctx.textAlign = "center";
-      frame = requestAnimationFrame(draw);
+      last = 0;
+      draw(performance.now());
     };
     const resize = new ResizeObserver(refresh);
     const observer = new IntersectionObserver(([entry]) => {
+      if (visible === entry.isIntersecting) return;
       visible = entry.isIntersecting;
       refresh();
     });
+    // ResizeObserver delivers the initial size before paint, without forcing
+    // layout in the mic press handler.
     resize.observe(surface);
     observer.observe(surface);
     document.addEventListener("visibilitychange", refresh);
@@ -109,7 +126,7 @@ export function DictationDune() {
       document.removeEventListener("visibilitychange", refresh);
       reduced.removeEventListener("change", refresh);
     };
-  }, [phase]);
+  }, []);
 
   const split = text.match(/(?:^|\s)\S+(?:\s+\S+)?$/u)?.index ?? 0;
   return (

@@ -36,7 +36,9 @@ constexpr const char* kNoDisplay = "MAC_DESKTOP_NO_DISPLAY";
 constexpr const char* kNoWindow = "MAC_DESKTOP_NO_WINDOW";
 constexpr const char* kAppOwnedByOtherLane = "MAC_DESKTOP_APP_OWNED_BY_OTHER_LANE";
 constexpr const char* kWindowNotFound = "MAC_DESKTOP_WINDOW_NOT_FOUND";
+constexpr const char* kWindowBelongsToUser = "MAC_DESKTOP_WINDOW_BELONGS_TO_USER";
 constexpr const char* kHandleExpired = "MAC_DESKTOP_HANDLE_EXPIRED";
+constexpr const char* kFocusRequired = "focus_required";
 constexpr const char* kInputLeaseRequired = "MAC_DESKTOP_INPUT_LEASE_REQUIRED";
 constexpr const char* kRecordingNotRunning = "MAC_DESKTOP_RECORDING_NOT_RUNNING";
 // Windows-only. Mirrored in macDesktop.ts.

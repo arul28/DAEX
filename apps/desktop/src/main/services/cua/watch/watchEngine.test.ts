@@ -4,6 +4,7 @@ import { FrameRing } from "../frameRing/frameRing";
 import { createFrameRingSampler } from "../frameRing/sampler";
 import { tileGridShape } from "../frameRing/tileGrid";
 import { compileWatchRegex, matchesAnyWatchText, WatchPatternTooSlowError, WatchPredicateError } from "./safeRegex";
+import { buildDomSettleExpression, settleDomPage } from "./domSettle";
 import { createWatchEngine, type WatchProbeResult } from "./watchEngine";
 
 function manualClock(start = 50_000) {
@@ -211,5 +212,43 @@ describe("watch regex guard", () => {
     await t.clock.advance(1_000);
     expect(ends.map((info) => info.endReason)).toEqual(["pattern_too_slow"]);
     expect(t.demands()).toBe(0);
+  });
+});
+
+describe("DOM settle engine", () => {
+  it("clamps quiet/timeout bounds, returns structured quiet/timeout/context_destroyed results, and waits on host network busy", async () => {
+    const expr = buildDomSettleExpression({ quietMs: 5, timeoutMs: 999_999, ignoreNetwork: false });
+    expect(expr).toContain("const baseQuietMs = 8;");
+    expect(expr).toContain("const maxTimeoutMs = 30000;");
+    expect(expr).toContain("MutationObserver");
+    expect(expr).toContain("requestAnimationFrame");
+
+    // Host busy on first pass forces a follow-up settle before resolving quiet.
+    let busyChecks = 0;
+    const evals: string[] = [];
+    const settled = await settleDomPage(async (source) => {
+      evals.push(source);
+      return {
+        settled: true,
+        reason: "quiet",
+        elapsedMs: 18,
+        quietMs: 40,
+        mutationCount: 2,
+        pendingNetworkCount: 0,
+        framesPainted: 1,
+      };
+    }, {
+      quietMs: 40,
+      timeoutMs: 1_000,
+      isHostBusy: () => ++busyChecks === 1,
+    });
+    expect(evals).toHaveLength(2);
+    expect(settled).toMatchObject({ settled: true, reason: "quiet", mutationCount: 4, framesPainted: 2 });
+
+    // Torn-down execution context resolves cleanly with context_destroyed instead of throwing.
+    const destroyed = await settleDomPage(async () => {
+      throw new Error("Execution context was destroyed");
+    });
+    expect(destroyed).toMatchObject({ settled: false, reason: "context_destroyed" });
   });
 });

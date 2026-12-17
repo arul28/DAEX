@@ -88,7 +88,8 @@ Agent-focused command-line interface for DAEX.
     $ daex proof status | list | screenshot | record Manage proof and computer-use artifacts
     $ daex apple devices | apps | launch | tap     Control Apple simulators, capture, and input
     $ daex android status | create | start | tap   Drive this lane's Android emulator
-    $ daex copilot start | look | ring | click     A scout on the user's own screen, on the same computer
+    $ daex screen-control start | look | ring | click
+                                                    Screen control on the user's own screen (alias: copilot)
     $ daex app-control launch | observe | click | record
                                                     Drive this lane's Electron app, record it, file proof
     $ daex browser open | tabs | screenshot        Use DAEX's built-in browser pane
@@ -830,7 +831,8 @@ Work chats
     $ daex chat handoff <session> --model openai/gpt-5.6-sol --note "focus on tests"
                                                     Start a new chat with an extra handoff note
     $ daex chat handoff <session> --model openai/gpt-5.6-sol --target-lane <lane-id>
-                                                    Brief handoff into a different lane (same project)
+                                                    Brief handoff into a different lane (same project; accepts --through-turn too;
+                                                    neither flag works with --to)
     $ daex chat handoff <session> --to "Mac mini" --model anthropic/claude-opus-5 --prompt "run the UI tests next"
                                                     Move the chat to another machine on your account (brief by
                                                     default; --fork carries full history). --to names the
@@ -862,8 +864,8 @@ Work chats
                                                     --brief). --all includes CLIs.
     $ daex chat move --status <batch-id>             Show batch progress and per-item state
     $ daex chat move --retry <batch-id>              Resume remaining batch items
-    $ daex chat fork <session> --model openai/gpt-5.6-sol
-                                                    Carry this conversation into a new chat (same provider)
+    $ daex chat fork <session> --model openai/gpt-5.6-sol [--target-lane <lane-id>]
+                                                    Carry this conversation into a new chat (same or different provider/lane)
     $ daex chat fork <cli-session> [--model <model>]  A CLI session (Claude Code, Codex, …) forks into a new chat from its
                                                     own conversation file; without --model it keeps the CLI's model.
                                                     handoff <cli-session> sends a brief instead (its terminal output when
@@ -963,13 +965,14 @@ Work chats
     reasoning tiers and fast-mode support.
 
   Handoff notes:
-    fork stays on the source provider and in the source lane; brief summarizes
-    the chat, can switch provider, and accepts --target-lane.
-    Claude, Codex, OpenCode, and Droid fork through the provider's own fork.
-    Cursor has no fork surface, so DAEX forks it by replaying this conversation
-    into a fresh Cursor agent instead of copying a provider thread; the oldest
-    turns drop if the transcript exceeds the target model's context window or
-    provider input limit.
+    Both brief and fork accept --target-lane (any active lane in the project)
+    and --through-turn (cut off later turns on a chat), on this computer only;
+    a move with --to refuses both.
+    Same-provider, same-lane forks use the provider's own native fork where
+    available; switching provider or lane replays the transcript onto a fresh
+    thread in the target lane's worktree, dropping oldest turns only if the
+    transcript exceeds the replay budget (a share of the target model's context
+    window) or the provider input limit.
 
   Personal chats attach to the machine-owned DAEX brain and never register a
   project. They work with a desktopless brain and through the same
@@ -1064,7 +1067,8 @@ Agent-focused command-line interface for DAEX.
     $ daex proof status | list | screenshot | record Manage proof and computer-use artifacts
     $ daex apple devices | apps | launch | tap     Control Apple simulators, capture, and input
     $ daex android status | create | start | tap   Drive this lane's Android emulator
-    $ daex copilot start | look | ring | click     A scout on the user's own screen, on the same computer
+    $ daex screen-control start | look | ring | click
+                                                    Screen control on the user's own screen (alias: copilot)
     $ daex app-control launch | observe | click | record
                                                     Drive this lane's Electron app, record it, file proof
     $ daex browser open | tabs | screenshot        Use DAEX's built-in browser pane
@@ -1395,7 +1399,8 @@ Agent-focused command-line interface for DAEX.
     $ daex proof status | list | screenshot | record Manage proof and computer-use artifacts
     $ daex apple devices | apps | launch | tap     Control Apple simulators, capture, and input
     $ daex android status | create | start | tap   Drive this lane's Android emulator
-    $ daex copilot start | look | ring | click     A scout on the user's own screen, on the same computer
+    $ daex screen-control start | look | ring | click
+                                                    Screen control on the user's own screen (alias: copilot)
     $ daex app-control launch | observe | click | record
                                                     Drive this lane's Electron app, record it, file proof
     $ daex browser open | tabs | screenshot        Use DAEX's built-in browser pane
@@ -1630,7 +1635,10 @@ Apple Development
     $ daex apple screenshot --out shot.png --text Capture a screenshot (filed as proof; prints cite:)
     $ daex apple screenshot --no-proof --text    A scratch shot that files nothing
     $ daex apple proof --caption "<what>" --text  Screenshot into the proof drawer
-    $ daex apple snapshot --text                 Capture selectable UI context
+    $ daex apple snapshot --text                 Capture selectable UI context (--diff for compact changes, --full for full)
+    $ daex apple batch --steps '[...]' --text    Guarded multi-step batch (click/tap, fill, type, press, drag/path, scroll, wait, settle)
+    $ daex apple do "<goal>" --text              Run a bounded reflex goal on the simulator
+    $ daex apple scroll-to --label "<text>" --text Scroll an offscreen element into view
     $ daex apple inspector --text                Show current inspector data
     $ daex apple inspect --x 120 --y 420 --text  Inspect a point in the simulator
     $ daex apple preview-status --text          Xcode MCP readiness for Preview Lab
@@ -1973,7 +1981,10 @@ Android Emulator
 
   Read the screen and act on elements:
     $ daex android snapshot --text                 The screen's elements: ref, role, name, center
-                                                   (--fresh reads again; a read is kept 5 s)
+                                                   (--fresh reads again; --diff for compact changes; kept 5 s)
+    $ daex android batch --steps '[...]' --text    Guarded multi-step batch (click/tap, fill, type, press, drag/path, scroll, wait, settle)
+    $ daex android do "<goal>" --text              Run a bounded reflex goal on the emulator
+    $ daex android scroll-to --text "Item" --text  Scroll an offscreen element into view
     $ daex android find-element --label "Sign in" --text
     $ daex android tap-element --ref text:greet --text
                                                    (--hold-ms <ms> for a long press)

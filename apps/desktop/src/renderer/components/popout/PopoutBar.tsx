@@ -6,6 +6,17 @@ import type { PopoutFrame } from "./popoutChats";
 /** One line over the prompt, only while the person must know or do something. */
 export type PopoutNotice = { text: string; actions: readonly { label: string; run: () => void }[] };
 
+export function PopoutNoticeStrip({ notice, testId }: { notice: PopoutNotice; testId?: string }) {
+  return (
+    <div className="ade-popout-notice" role="status" data-testid={testId}>
+      <span className="ade-popout-notice-text" title={notice.text}>{notice.text}</span>
+      {notice.actions.map((action) => (
+        <button key={action.label} type="button" className="ade-popout-notice-btn" onClick={action.run}>{action.label}</button>
+      ))}
+    </div>
+  );
+}
+
 export type PopoutBarParts = {
   /** At the left end: a Scout's face. Without it, a handle that moves the window. */
   lead?: ReactNode;
@@ -37,14 +48,7 @@ export function PopoutBar({ frame, title, status, lead, notice = null, menu }: P
           setWindowMenu(true);
         }}
       >
-        {notice ? (
-          <div className="ade-popout-notice" role="status">
-            <span className="ade-popout-notice-text" title={notice.text}>{notice.text}</span>
-            {notice.actions.map((action) => (
-              <button key={action.label} type="button" className="ade-popout-notice-btn" onClick={action.run}>{action.label}</button>
-            ))}
-          </div>
-        ) : null}
+        {notice ? <PopoutNoticeStrip notice={notice} /> : null}
         <div className="ade-popout-bar-row">
           <div className="ade-popout-lead" title={status ? `${title}, ${status.toLowerCase()}` : title}>
             {lead ?? (

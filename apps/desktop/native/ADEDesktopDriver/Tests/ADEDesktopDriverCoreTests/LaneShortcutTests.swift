@@ -14,6 +14,61 @@ final class LaneShortcutTests: XCTestCase {
         XCTAssertEqual(LaneShortcut.plan(key: "w", modifiers: ["cmd"], appBelongsToLane: false), .closeLaneWindow)
     }
 
+    func testCommandWOnMultiTabWindowNeverClosesWholeWindow() {
+        XCTAssertEqual(
+            LaneShortcut.plan(key: "w", modifiers: ["cmd"], appBelongsToLane: false, hasMultipleTabs: true),
+            .closeActiveTab
+        )
+        XCTAssertEqual(
+            LaneShortcut.plan(key: "w", modifiers: ["command"], appBelongsToLane: true, hasMultipleTabs: true),
+            .closeActiveTab
+        )
+    }
+
+    func testCommandShortcutRefusesInactiveOrUnfocusedTarget() {
+        let inactive = LaneShortcut.commandShortcutRefusal(
+            key: "l",
+            modifiers: ["cmd"],
+            appIsActive: false,
+            windowIsFocusedInLane: true,
+            hasKeyResponder: true
+        )
+        XCTAssertEqual(inactive?.code, DriverErrorCode.focusRequired)
+
+        let unfocusedWindow = LaneShortcut.commandShortcutRefusal(
+            key: "k",
+            modifiers: ["cmd"],
+            appIsActive: true,
+            windowIsFocusedInLane: false,
+            hasKeyResponder: true
+        )
+        XCTAssertEqual(unfocusedWindow?.code, DriverErrorCode.focusRequired)
+
+        let noResponder = LaneShortcut.commandShortcutRefusal(
+            key: "r",
+            modifiers: ["cmd"],
+            appIsActive: true,
+            windowIsFocusedInLane: true,
+            hasKeyResponder: false
+        )
+        XCTAssertEqual(noResponder?.code, DriverErrorCode.focusRequired)
+
+        XCTAssertNil(LaneShortcut.commandShortcutRefusal(
+            key: "l",
+            modifiers: ["cmd"],
+            appIsActive: true,
+            windowIsFocusedInLane: true,
+            hasKeyResponder: true
+        ))
+        XCTAssertNil(LaneShortcut.commandShortcutRefusal(
+            key: "a",
+            modifiers: [],
+            appIsActive: false,
+            windowIsFocusedInLane: false,
+            hasKeyResponder: false
+        ))
+    }
+
     func testCommandQQuitsOnlyAnAppTheLaneLaunchedAndHoldsWhole() {
         XCTAssertEqual(LaneShortcut.plan(key: "q", modifiers: ["command"], appBelongsToLane: false), .refuseQuit)
         XCTAssertEqual(LaneShortcut.plan(key: "q", modifiers: ["cmd"], appBelongsToLane: true), .quitLaneApp)

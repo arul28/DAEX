@@ -467,8 +467,9 @@ by itself.
 
 ### Voice
 
-- **Dictation** starts capturing 16 kHz mono audio on mic press. The composer
-  shows a live preview once audio arrives. A warm local Parakeet Ultra worker
+- **Dictation** opens the microphone on press. The dune rises immediately,
+  then follows the first 16 kHz mono audio samples without restarting the
+  animation. The timer starts with those samples. A warm local Parakeet Ultra worker
   decodes overlapping previews. Done transcribes the complete recording so a
   pause or a mid-word split cannot change the final wording. A complete preview
   followed only by digital silence can be reused. Older binaries still work on Done.

@@ -78,6 +78,18 @@ export function encodeHardwareKeyPress(key: AndroidHardwareKey): Buffer[] {
   return [encodeInjectKeycode({ action: "down", keycode }), encodeInjectKeycode({ action: "up", keycode })];
 }
 
+/** One down + up pair for each Android keycode, packed for a single control write. */
+export function encodeKeycodeSequence(keycodes: readonly number[]): Buffer[] {
+  const messages: Buffer[] = [];
+  for (const keycode of keycodes) {
+    messages.push(
+      encodeInjectKeycode({ action: "down", keycode }),
+      encodeInjectKeycode({ action: "up", keycode }),
+    );
+  }
+  return messages;
+}
+
 /**
  * Parity (`ade android key`): one key press with modifiers held around it.
  * Each modifier goes down in order (its meta bits added), then the key down

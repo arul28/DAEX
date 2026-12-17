@@ -318,4 +318,21 @@ final class GeometryTests: XCTestCase {
         let atZero = DisplayPlacement(origin: .zero, width: 1000, height: 800, scale: 1)
         XCTAssertFalse(Geometry.offDisplayRefusal(point: CGPoint(x: 5, y: 5), display: atZero).contains("Points are global"))
     }
+
+    func testPolylineStepsInterpolateAcrossWaypointsAndEndOnFinalPoint() {
+        let waypoints = [
+            CGPoint(x: 0, y: 0),
+            CGPoint(x: 100, y: 0),
+            CGPoint(x: 100, y: 100),
+        ]
+        let steps = Geometry.polylineSteps(waypoints, totalSteps: 10)
+        XCTAssertGreaterThanOrEqual(steps.count, 2)
+        XCTAssertEqual(steps.last, CGPoint(x: 100, y: 100))
+        // The corner waypoint (100, 0) must be visited exactly so sharp turns do not get cut.
+        XCTAssertTrue(steps.contains(CGPoint(x: 100, y: 0)))
+        // Zero-length segments stay cleanly on the final point without NaN.
+        let flat = Geometry.polylineSteps([CGPoint(x: 50, y: 50), CGPoint(x: 50, y: 50)], totalSteps: 4)
+        XCTAssertEqual(flat.last, CGPoint(x: 50, y: 50))
+        XCTAssertTrue(flat.allSatisfy { $0 == CGPoint(x: 50, y: 50) })
+    }
 }

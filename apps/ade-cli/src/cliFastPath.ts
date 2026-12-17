@@ -20,7 +20,7 @@ import {
 import { readMachineRuntimeInfo, runningRuntimeStatus } from "./lib/runtimeStatus";
 import { CliToolError, isActionRecord, unwrapActionEnvelope, unwrapToolResult, waitThroughBrowserApproval } from "./lib/cliActionResult";
 import { formatBrainStatus, omitIosPreview } from "./cliObservationFormat";
-import { formatLocalCuaText, localCuaCall } from "./lib/cliCua";
+import { formatLocalCuaText, isFastPathCuaArgv, localCuaCall } from "./lib/cliCua";
 import { JsonRpcClient } from "./lib/jsonRpcClient";
 import { canDefaultRoleServeRequestedRole, normalizeAdeRuntimeRole, resolveAdeDefaultRole } from "./runtimeRoles";
 import { resolveMachineAdeDir, resolveReachableMachineRuntimeSocketPath } from "./services/projects/machineLayout";
@@ -71,8 +71,7 @@ export function isFastVersionArgv(argv: readonly string[]): boolean {
 export function isFastPathCandidateArgv(argv: readonly string[]): boolean {
   if (isFastVersionArgv(argv)) return true;
   if (argv[0] === "runtime" && argv[1] === "status") return true;
-  if (["apple", "android", "screen", "browser", "app-control"].includes(argv[0] ?? "")
-    && ["observe", "snapshot", "click", "tap", "tap-element", "batch", "do"].includes(argv[1] ?? "")) return true;
+  if (isFastPathCuaArgv(argv)) return true;
   return argv.includes("plan") && (argv.includes("apple") || argv.includes("expo"));
 }
 
@@ -405,12 +404,21 @@ async function runLocalCua(argv: string[]): Promise<CliFastPathResult> {
   if (!lane || !chat || chat.startsWith("remote:") || !root || !path.isAbsolute(root) || !env.ADE_WORKSPACE_ROOT?.trim()
     || env.ADE_REMOTE_MCP_CONNECTION_ID || env.ADE_REMOTE_MCP_SCOPE || env.ADE_CLI_HEADLESS
     || env.ADE_ACTIVITY_SESSION_ID === chat) return { handled: false };
-  const plan = localCuaCall(argv, lane, chat);
-  if (!plan || !isRegisteredProjectRoot(root)) return { handled: false };
-  const socket = env.ADE_RUNTIME_SOCKET_PATH?.trim() || resolveReachableMachineRuntimeSocketPath();
-  if (!path.isAbsolute(socket) || [env.ADE_RPC_URL, env.ADE_RPC_SOCKET_PATH].some(
+  let explicitSocket: string | null = null;
+  const cuaArgv = [...argv];
+  let prefixIdx = 0;
+  while (prefixIdx < cuaArgv.length && (cuaArgv[prefixIdx] === "--text" || cuaArgv[prefixIdx] === "--json")) prefixIdx += 1;
+  if (cuaArgv[prefixIdx] === "--socket" && looksLikeSocketPathOverride(cuaArgv[prefixIdx + 1] ?? "") && path.isAbsolute(cuaArgv[prefixIdx + 1] ?? "")) {
+    explicitSocket = cuaArgv[prefixIdx + 1]!;
+    cuaArgv.splice(prefixIdx, 2);
+  }
+  const plan = localCuaCall(cuaArgv, lane, chat);
+  const registered = plan ? lookupRegisteredProject(root, resolveMachineAdeDir(env), false) : null;
+  if (!plan || !registered) return { handled: false };
+  const socket = explicitSocket || env.ADE_RUNTIME_SOCKET_PATH?.trim() || resolveReachableMachineRuntimeSocketPath();
+  if (!path.isAbsolute(socket) || (!explicitSocket && [env.ADE_RPC_URL, env.ADE_RPC_SOCKET_PATH].some(
     (endpoint) => endpoint?.trim() && endpoint.trim() !== socket,
-  )) return { handled: false };
+  ))) return { handled: false };
   const hash = resolveFastPathExpectedBuildHash();
   if (!hash) return { handled: false };
   const role = resolveAdeDefaultRole(env.ADE_DEFAULT_ROLE, "agent");
@@ -419,7 +427,8 @@ async function runLocalCua(argv: string[]): Promise<CliFastPathResult> {
     const init = readMachineRuntimeInfo(await client.request("ade/initialize", buildInitializeParams({ role }, "ade-rpc-stdio-proxy")));
     if (init.version !== VERSION || init.buildHash !== hash || !init.defaultRole
       || !canDefaultRoleServeRequestedRole(normalizeAdeRuntimeRole(init.defaultRole), role)) return { handled: false };
-    const { projectId } = await client.request<{ projectId: string }>("projects.add", automaticProjectRegistrationParams(root));
+    const projectId = registered.projectId
+      || (await client.request<{ projectId: string }>("projects.add", automaticProjectRegistrationParams(root))).projectId;
     if (!projectId) return { handled: false };
     const run = async (args: unknown, timeoutMs: number) => unwrapActionEnvelope(unwrapToolResult(
       await client.request("ade/actions/call", { projectId, name: "run_ade_action", arguments: args }, { timeoutMs }),
@@ -433,11 +442,11 @@ async function runLocalCua(argv: string[]): Promise<CliFastPathResult> {
     // not let either entrypoint fall back and issue the same action again.
     try {
       const result = await waitThroughBrowserApproval(() => run(plan.call, 600_000));
-      const android = plan.kind === "android";
-      const output = android && plan.call.action === "tap"
-        ? { ok: true, ...(isActionRecord(result) ? result : {}), ...plan.call.args, action: "tap" } : result;
-      const failed = (plan.call.action === "batch" || plan.call.action === "do" || (android && plan.call.action === "tapElement"))
-        && isActionRecord(result) && result.ok === false;
+      const output = plan.androidAsked
+        ? { ok: true, ...(isActionRecord(result) ? result : {}), ...plan.androidAsked }
+        : result;
+      const failed = plan.failOnOkFalse === true && isActionRecord(result)
+        && (result.ok === false || (plan.call.action === "settle" && result.settled === false));
       const stdout = plan.text
         ? formatLocalCuaText(plan, output)
         : JSON.stringify(output, plan.kind === "ios" ? omitIosPreview : undefined, 2) + "\n";

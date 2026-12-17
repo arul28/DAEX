@@ -94,12 +94,6 @@ struct DictationMicButton: View {
     .background(visibilityReporter)
   }
 
-  /// True when the recording pill should be on screen for *this* composer
-  /// (a slow start, recording, or finalizing AND this composer owns the mic).
-  private var isDictationUIActive: Bool {
-    isActiveTarget && controller.isPresentingRecording
-  }
-
   private var visibilityReporter: some View {
     GeometryReader { proxy in
       Color.clear
@@ -118,13 +112,15 @@ struct DictationMicButton: View {
 
   @ViewBuilder
   private var content: some View {
-    if isDictationUIActive {
+    if isActiveTarget {
       LiveDictationView(
         draft: replacesField ? draft : "",
         transcript: controller.transcript,
         meter: controller.meter,
         isStarting: controller.recordingPillIsStarting,
         isFinishing: controller.isFinishing,
+        isPreparing: controller.isPreparing,
+        showStartupLabel: controller.showsStartupLabel,
         startupLabel: controller.recordingPillStartupLabel,
         onCancel: cancelRecording,
         onDone: finishRecording

@@ -5156,13 +5156,41 @@ function subscribeWorkToolShowRequests(
   pin?: OpenProjectBinding | null,
 ): () => void {
   if (!pin) return remoteWorkToolShowRequestFanout.subscribe(cb);
-  const removePinned = subscribePinnedProjectRuntimeEvents(
-    pin,
-    (payload) => toWrappedEvent<WorkToolShowRequest>(payload, WORK_TOOL_SHOW_REQUEST_EVENT),
-    cb,
-    "work tool show request",
-  );
-  return removePinned ?? remoteWorkToolShowRequestFanout.subscribe(cb);
+  // Follow `currentProjectBinding` transitions: while `pin` IS the window's
+  // active binding, share the window fanout; when the user switches to another
+  // project tab, swap seamlessly to a passive-keepalive pinned pump for `pin`
+  // so `daex apple show` / `daex ui show` never drops to `no_desktop`.
+  let mode: "fanout" | "pinned" | null = null;
+  let removeCurrent: (() => void) | null = null;
+  const reconcile = () => {
+    const wantMode = pin.key === currentProjectBinding?.key ? "fanout" : "pinned";
+    if (wantMode === mode) return;
+    removeCurrent?.();
+    removeCurrent = null;
+    mode = wantMode;
+    removeCurrent = wantMode === "fanout"
+      ? remoteWorkToolShowRequestFanout.subscribe(cb)
+      : startPinnedRuntimeEventPump({
+        pin,
+        label: "work tool show request",
+        suppressReplay: true,
+        passiveKeepalive: true,
+        dispatch: (event) => {
+          const payload = toWrappedEvent<WorkToolShowRequest>(event.payload, WORK_TOOL_SHOW_REQUEST_EVENT);
+          if (!payload) return;
+          cb(payload);
+        },
+      });
+  };
+  const onBindingChanged = () => reconcile();
+  projectBindingMutatedCallbacks.add(onBindingChanged);
+  reconcile();
+  return () => {
+    projectBindingMutatedCallbacks.delete(onBindingChanged);
+    removeCurrent?.();
+    removeCurrent = null;
+    mode = null;
+  };
 }
 
 /** A chat's tool taken over, handed off or handed back. Same routing as show requests. */
@@ -7191,7 +7219,8 @@ const adeBridge = {
       // A message says which desktop it comes from. Main decides if the scout's home is this computer (`botCallRouter`).
       // A pick of a screen control mode says it too: the person is at this screen.
       const message = request.method === "chat.send" || request.method === "chat.steer" || request.method === "chat.startScout"
-        || request.method === "setScreenControl";
+        || request.method === "setScreenControl"
+        || request.method === "reviewScreenControl";
       const stamped = message
         ? { ...request, args: { ...(request.args as Record<string, unknown>), inputOrigin: { clientId: desktopClientId, local: false } } }
         : request;

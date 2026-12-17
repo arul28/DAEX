@@ -20,6 +20,7 @@
  * @module builtInBrowser/builtInBrowserTabCapabilities
  */
 import { dragPath, drawPath } from "./webInput";
+import { createUncollectedRecordingSlot } from "../computerUse/uncollectedRecordingSlot";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -138,10 +139,16 @@ import type {
 } from "./builtInBrowserService";
 import { evaluateInTab } from "./builtInBrowserCdp";
 import { DEMO_RAW_FILE_EXTENSION, type DemoArtifactMetadata, type DemoEngine, type DemoTrackEventKind } from "../../../shared/demoVideo/demoContract";
+import { demoProofSentence, recordingStopSentence } from "../../../shared/demoVideo/demoProofText";
+import type {
+  ComputerUseArtifactIngestionRequest,
+  ComputerUseArtifactIngestionResult,
+  ComputerUseArtifactOwner,
+} from "../../../shared/types/computerUseArtifacts";
 import type { DemoPageActionTarget } from "../demoVideo/demoTrackTargets";
 import { DEMO_DRAG_PRESS_MS, DEMO_DRAG_STEP_MS, DEMO_DRAG_STEPS, demoDragSeconds } from "../demoVideo/demoPacing";
 import { produceDemoVideo } from "../demoVideo/demoRenderService";
-import { watchDemoRecording } from "../demoVideo/demoRecordingGuard";
+import { recordingCapMsFor, watchDemoRecording } from "../demoVideo/demoRecordingGuard";
 import { demoTrackRegistry } from "../demoVideo/demoTrackRegistry";
 import { BRAND } from "../../../shared/brand";
 
@@ -446,6 +453,9 @@ export type BuiltInBrowserTabCapabilityDeps = {
     endedBy: BuiltInBrowserRecordingEndedBy,
     extra?: { durationMs?: number | null; frameCount?: number | null },
   ) => void;
+  /** Optional proof-drawer filer so captioned auto-stopped browser recordings file themselves like Screen/App Control. */
+  ingestArtifacts?: ((request: ComputerUseArtifactIngestionRequest) =>
+    Promise<ComputerUseArtifactIngestionResult> | ComputerUseArtifactIngestionResult) | null;
   /** Injected for tests; production builds an off-screen capture window. */
   createRecordingWindow: (() => CaptureWindowLike | null) | null;
   /** Injected for tests; production records through `getDisplayMedia`. */
@@ -1760,6 +1770,23 @@ export function createBuiltInBrowserTabCapabilities(deps: BuiltInBrowserTabCapab
    */
   /** The `plain` a recording was started with, by its (wrapped) session. */
   const recordingPlain = new WeakMap<BuiltInBrowserRecordingSession, boolean>();
+  /** Owner & cap metadata for a recording session, used to auto-file captioned auto-stops. */
+  const recordingMeta = new WeakMap<BuiltInBrowserRecordingSession, {
+    laneId: string | null;
+    chatSessionId: string | null;
+    startedAt: string;
+    maxDurationMs: number;
+  }>();
+  type BrowserFinishedRecording = Omit<BuiltInBrowserStopRecordingResult, "status"> & {
+    stopReason?: "requested" | "cap" | "idle" | "disk";
+    endedBy?: Extract<BuiltInBrowserRecordingEndedBy, "max_duration" | "idle" | "disk"> | null;
+    proofArtifactId?: string | null;
+  };
+  /** In-flight finish per session and per tab, serializing stop against auto-stops. */
+  const finishingSessions = new WeakMap<BuiltInBrowserRecordingSession, Promise<BrowserFinishedRecording>>();
+  const stoppingRecordings = new Map<string, Promise<BrowserFinishedRecording>>();
+  /** Auto-stopped recordings waiting for a subsequent `stopRecording` call to collect them. */
+  const uncollectedRecordings = createUncollectedRecordingSlot<string, BrowserFinishedRecording, string>();
 
   const releaseHoldWhenRecordingEnds = (
     session: BuiltInBrowserRecordingSession,
@@ -1786,7 +1813,7 @@ export function createBuiltInBrowserTabCapabilities(deps: BuiltInBrowserTabCapab
     path.join(observationDirectory(tab), RECORDING_CACHE_DIR, sanitizeObservationPathSegment(recordingId));
 
   async function startRecording(
-    input: BuiltInBrowserStartRecordingArgs,
+    input: BuiltInBrowserStartRecordingArgs & { keepIdle?: boolean | null; maxSeconds?: number | null },
   ): Promise<BuiltInBrowserStartRecordingResult> {
     const tab = await prepareTabCapability(input, {
       emptyMessage: "No active browser tab. Open a tab before recording.",
@@ -1797,7 +1824,11 @@ export function createBuiltInBrowserTabCapabilities(deps: BuiltInBrowserTabCapab
     }
     const fps = normalizeBuiltInBrowserRecordingFps(input.fps);
     const caption = stringOrNull(input.caption);
-    const plain = input.plain === true;
+    const plain = input.plain === true || input.keepIdle === true;
+    const requestedMaxSeconds = optionalFiniteNumber(input.maxSeconds);
+    const maxDurationMs = requestedMaxSeconds != null
+      ? Math.min(recordingCapMsFor(requestedMaxSeconds), BUILT_IN_BROWSER_MAX_RECORDING_MS)
+      : BUILT_IN_BROWSER_MAX_RECORDING_MS;
     const recordingId = `rec-${Date.now()}-${randomUUID()}`;
     const trackKey = builtInBrowserRecordingKey(tab.id);
     const directory = recordingDirectory(tab, recordingId);
@@ -1849,7 +1880,7 @@ export function createBuiltInBrowserTabCapabilities(deps: BuiltInBrowserTabCapab
           logger: logger(),
           // The cap is the session's own, not the caller's: an agent that forgets
           // `stopRecording` (or dies mid-run) must not capture until the app quits.
-          maxDurationMs: BUILT_IN_BROWSER_MAX_RECORDING_MS,
+          maxDurationMs,
           onMaxDurationReached: () => {
             void finishRecording(tab, session, "max_duration").catch((error) => {
               logger()?.warn("built_in_browser.recording_max_duration_stop_failed", {
@@ -1890,6 +1921,12 @@ export function createBuiltInBrowserTabCapabilities(deps: BuiltInBrowserTabCapab
         },
       };
       recordingPlain.set(session, plain);
+      recordingMeta.set(session, {
+        laneId: stringOrNull(input.laneId),
+        chatSessionId: stringOrNull(input.chatSessionId),
+        startedAt: session.startedAt,
+        maxDurationMs,
+      });
     } catch (error) {
       tab.recordingStarting = false;
       demoTrackRegistry.discard(trackKey);
@@ -1898,6 +1935,7 @@ export function createBuiltInBrowserTabCapabilities(deps: BuiltInBrowserTabCapab
       throw error;
     }
     tab.recording = session;
+    uncollectedRecordings.begin(tab.id, recordingId);
     tab.recordingStarting = false;
     const status: { startedAt: string; fps: number } = { startedAt: session.startedAt, fps };
     emit({
@@ -1916,15 +1954,33 @@ export function createBuiltInBrowserTabCapabilities(deps: BuiltInBrowserTabCapab
   }
 
   async function stopRecording(
-    input: BuiltInBrowserStopRecordingArgs = {},
-  ): Promise<BuiltInBrowserStopRecordingResult> {
+    input: BuiltInBrowserStopRecordingArgs & { keepIdle?: boolean | null } = {},
+  ): Promise<BuiltInBrowserStopRecordingResult & {
+    stopReason?: "requested" | "cap" | "idle" | "disk";
+    endedBy?: Extract<BuiltInBrowserRecordingEndedBy, "max_duration" | "idle" | "disk"> | null;
+    proofArtifactId?: string | null;
+  }> {
     const tab = await prepareTabCapability(input, {
       emptyMessage: "No active browser tab. Open a tab before stopping a recording.",
       consentReason: "The agent requested to stop a browser screen recording.",
     });
     const session = tab.recording;
-    if (!session) throw new Error(`Browser tab ${tab.id} is not recording.`);
-    const plain = typeof input.plain === "boolean" ? input.plain : null;
+    if (!session) {
+      const inFlight = stoppingRecordings.get(tab.id);
+      if (inFlight) {
+        const ended = await inFlight;
+        uncollectedRecordings.clearIfValue(tab.id, ended);
+        return { ...ended, status: statusForInput(input) };
+      }
+      const uncollected = uncollectedRecordings.take(tab.id);
+      if (uncollected) {
+        return { ...uncollected, status: statusForInput(input) };
+      }
+      throw new Error(`Browser tab ${tab.id} is not recording.`);
+    }
+    const plain = typeof input.plain === "boolean"
+      ? input.plain
+      : (typeof input.keepIdle === "boolean" ? input.keepIdle : null);
     const result = await runTracedTabCapability(tab, "stopRecording", input, () =>
       finishRecording(tab, session, null, plain));
     return { ...result, status: statusForInput(input) };
@@ -1932,64 +1988,134 @@ export function createBuiltInBrowserTabCapabilities(deps: BuiltInBrowserTabCapab
 
   /**
    * Finalize a recording and publish it. Shared by the agent's `stopRecording`
-   * and by the session's own max-duration timer, so an auto-stopped recording
-   * lands the same file and the same event — with `endedBy` naming what ended it.
+   * and by the session's own max-duration/limit timers, so an auto-stopped
+   * recording lands the same file, auto-files captioned proof, and stays
+   * collectable by a subsequent `stopRecording` call.
    */
-  const finishRecording = async (
+  const finishRecording = (
     tab: BrowserTabState,
     session: BuiltInBrowserRecordingSession,
     endedBy: Extract<BuiltInBrowserRecordingEndedBy, "max_duration" | "idle" | "disk"> | null,
     plainOverride: boolean | null = null,
-  ): Promise<Omit<BuiltInBrowserStopRecordingResult, "status">> => {
-    if (tab.recording === session) tab.recording = null;
-    const trackKey = builtInBrowserRecordingKey(tab.id);
-    let result: Awaited<ReturnType<BuiltInBrowserRecordingSession["stop"]>>;
-    try {
-      result = await session.stop();
-    } catch (error) {
-      demoTrackRegistry.discard(trackKey);
-      throw error;
-    }
-    emit({
-      type: "recording",
-      tabId: tab.id,
-      recording: null,
-      frameCount: result.frameCount,
-      // Only on an automatic ending: an explicit `stopRecording` raises no
-      // toast, and the tab's own pane already says which tab it was.
-      ...(endedBy ? { endedBy, tabTitle: builtInBrowserTabTitle(tab) } : {}),
-      updatedAt: new Date().toISOString(),
-    });
-    emitStatus();
-    if (endedBy) {
-      logger()?.info("built_in_browser.recording_auto_stopped", {
+  ): Promise<BrowserFinishedRecording> => {
+    const existingFinish = finishingSessions.get(session);
+    if (existingFinish) return existingFinish;
+
+    const run = (async (): Promise<BrowserFinishedRecording> => {
+      if (tab.recording === session) tab.recording = null;
+      const trackKey = builtInBrowserRecordingKey(tab.id);
+      let result: Awaited<ReturnType<BuiltInBrowserRecordingSession["stop"]>>;
+      try {
+        result = await session.stop();
+      } catch (error) {
+        demoTrackRegistry.discard(trackKey);
+        throw error;
+      }
+      emit({
+        type: "recording",
         tabId: tab.id,
-        endedBy,
-        durationMs: result.durationMs,
-      });
-      // The agent never called `stopRecording`, so `runTracedTabCapability`
-      // wrote nothing — put the ending in the trace it is told to read.
-      traceAutoEndedRecording(tab, endedBy, {
-        durationMs: result.durationMs,
+        recording: null,
         frameCount: result.frameCount,
+        // Only on an automatic ending: an explicit `stopRecording` raises no
+        // toast, and the tab's own pane already says which tab it was.
+        ...(endedBy ? { endedBy, tabTitle: builtInBrowserTabTitle(tab) } : {}),
+        updatedAt: new Date().toISOString(),
       });
-    }
-    const video = await produceBrowserDemo(trackKey, result, plainOverride ?? recordingPlain.get(session) ?? false);
-    return {
-      tabId: tab.id,
-      path: video.path,
-      relativePath: observationRelativeBasePath
-        ? normalizeRelative(path.relative(observationRelativeBasePath, video.path))
-        : null,
-      durationMs: result.durationMs,
-      fps: session.fps,
-      frameCount: result.frameCount,
-      format: video.format,
-      mimeType: video.mimeType,
-      caption: session.caption,
-      manifestPath: result.manifestPath,
-      demo: video.demo,
+      emitStatus();
+      if (endedBy) {
+        logger()?.info("built_in_browser.recording_auto_stopped", {
+          tabId: tab.id,
+          endedBy,
+          durationMs: result.durationMs,
+        });
+        // The agent never called `stopRecording`, so `runTracedTabCapability`
+        // wrote nothing — put the ending in the trace it is told to read.
+        traceAutoEndedRecording(tab, endedBy, {
+          durationMs: result.durationMs,
+          frameCount: result.frameCount,
+        });
+      }
+      const video = await produceBrowserDemo(trackKey, result, plainOverride ?? recordingPlain.get(session) ?? false);
+      const stopReason: "requested" | "cap" | "idle" | "disk" = endedBy
+        ? (endedBy === "max_duration" ? "cap" : endedBy)
+        : "requested";
+      const meta = recordingMeta.get(session);
+      let proofArtifactId: string | null = null;
+      // Auto-file captioned auto-stopped recordings (matching Screen/App Control)
+      // when a proof filer is wired on this service.
+      if (endedBy && session.caption && video.path && deps.ingestArtifacts) {
+        const owners: ComputerUseArtifactOwner[] = [];
+        if (meta?.laneId) owners.push({ kind: "lane", id: meta.laneId, relation: "attached_to" });
+        if (meta?.chatSessionId) owners.push({ kind: "chat_session", id: meta.chatSessionId, relation: "attached_to" });
+        if (owners.length > 0) {
+          try {
+            const description = [
+              session.caption,
+              demoProofSentence(video.demo),
+              recordingStopSentence(stopReason, meta?.maxDurationMs ?? null),
+            ].filter(Boolean).join(" ");
+            const filed = await deps.ingestArtifacts({
+              backend: { name: "ade-browser", style: "manual", toolName: "browser record" },
+              callerRoot: deps.getCollectionProjectRoot(),
+              provenance: {
+                source: "ade-recorder",
+                recordedFrom: meta?.startedAt ?? session.startedAt,
+                recordedTo: new Date().toISOString(),
+              },
+              inputs: [{
+                kind: "video_recording",
+                title: session.caption,
+                description,
+                path: video.path,
+                metadata: {
+                  durationMs: result.durationMs,
+                  stopReason,
+                  ...(video.demo ? { demo: video.demo } : {}),
+                },
+              }],
+              owners,
+            });
+            proofArtifactId = filed?.artifacts?.[0]?.id ?? null;
+          } catch (error) {
+            logger()?.warn("built_in_browser.recording_auto_proof_failed", {
+              tabId: tab.id,
+              endedBy,
+              err: errorMessage(error),
+            });
+          }
+        }
+      }
+      const finished: BrowserFinishedRecording = {
+        tabId: tab.id,
+        path: video.path,
+        relativePath: observationRelativeBasePath
+          ? normalizeRelative(path.relative(observationRelativeBasePath, video.path))
+          : null,
+        durationMs: result.durationMs,
+        fps: session.fps,
+        frameCount: result.frameCount,
+        format: video.format,
+        mimeType: video.mimeType,
+        caption: session.caption,
+        manifestPath: result.manifestPath,
+        demo: video.demo,
+        stopReason,
+        ...(endedBy ? { endedBy } : {}),
+        ...(proofArtifactId ? { proofArtifactId } : {}),
+      };
+      if (endedBy) {
+        uncollectedRecordings.store(tab.id, session.id, finished);
+      }
+      return finished;
+    })();
+
+    finishingSessions.set(session, run);
+    stoppingRecordings.set(tab.id, run);
+    const forget = (): void => {
+      if (stoppingRecordings.get(tab.id) === run) stoppingRecordings.delete(tab.id);
     };
+    run.then(forget, forget);
+    return run;
   };
 
   /**
@@ -2178,6 +2304,7 @@ export function createBuiltInBrowserTabCapabilities(deps: BuiltInBrowserTabCapab
       remoteWatches.delete(tabId);
       remoteWatchedTabs.delete(tabId);
       remoteViewport.forget(tabId);
+      uncollectedRecordings.forget(tabId);
     },
     /**
      * Drops every preview subscription one renderer holds, and reports the tabs
@@ -2205,6 +2332,8 @@ export function createBuiltInBrowserTabCapabilities(deps: BuiltInBrowserTabCapab
     dispose: (): void => {
       stopRemoteWatches();
       previewStreams.dispose();
+      uncollectedRecordings.reset();
+      stoppingRecordings.clear();
     },
   };
 }

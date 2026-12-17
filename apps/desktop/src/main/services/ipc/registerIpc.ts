@@ -924,7 +924,7 @@ import type { Logger } from "../logging/logger";
 import type { AdeDb } from "../state/kvDb";
 import type { createLaneService } from "../lanes/laneService";
 import { parseResolveLaneBranchVarsArgs } from "../lanes/laneBranchVarResolver";
-import { normalizeLaneBranchVarValues } from "../../../shared/laneBranchName";
+import { normalizeAvoidLaneNames, normalizeLaneBranchVarValues } from "../../../shared/laneBranchName";
 import type { createLaneEnvironmentService } from "../lanes/laneEnvironmentService";
 import type { createLaneTemplateService } from "../lanes/laneTemplateService";
 import type { createPortAllocationService } from "../lanes/portAllocationService";
@@ -9179,6 +9179,7 @@ export function registerIpc({
           }
         : {}),
       ...(normalizeLaneBranchVarValues(record.branchVars) ? { branchVars: normalizeLaneBranchVarValues(record.branchVars) } : {}),
+      ...(normalizeAvoidLaneNames(record.avoidLaneNames) ? { avoidLaneNames: normalizeAvoidLaneNames(record.avoidLaneNames)! } : {}),
     };
   };
 

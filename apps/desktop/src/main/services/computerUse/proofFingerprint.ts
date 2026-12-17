@@ -37,19 +37,24 @@ export type DuplicateProofMatch = {
 export class ProofDuplicateError extends Error {
   readonly code = PROOF_DUPLICATE_CODE;
   readonly existing: DuplicateProofMatch;
+  readonly existingArtifactId: string | null;
+  readonly cite: string | null;
 
   constructor(existing: DuplicateProofMatch) {
+    const cite = existing.artifactId ? proofCitationMarkdown(existing.artifactId, existing.title) : null;
     // The earlier proof's own cite: a shot ADE filed when it was taken is
     // shown by citing that row, which keeps its original time and caption.
     super(encodeCodedErrorMessage(
       PROOF_DUPLICATE_CODE,
       `Same bytes as "${existing.title}" (filed ${formatLocalWhen(existing.createdAt)}). `
-      + (existing.artifactId
-        ? `This file is already proof; to show it, cite the earlier one:\ncite: ${proofCitationMarkdown(existing.artifactId, existing.title)}`
+      + (cite
+        ? `This file is already proof; to show it, cite the earlier one:\ncite: ${cite}`
         : "This file is already proof. Record a new one, or report that recording failed."),
     ));
     this.name = "ProofDuplicateError";
     this.existing = existing;
+    this.existingArtifactId = existing.artifactId;
+    this.cite = cite;
   }
 }
 
@@ -246,11 +251,16 @@ export function createProofFingerprintJudge(deps: {
       }
     }
 
-    // Recordings on disk. A recording normally has a drawer row and was
-    // checked above; one whose filing failed only exists here.
+    // Recordings on disk that were already filed in the proof drawer. An
+    // unfiled recording (`proofArtifactId` null/absent, e.g. taken with
+    // `proof: false` or whose filing failed) is NOT proof yet and must not
+    // block `proof attach`.
     for (const recording of listAppleRecordingFiles(deps.projectRoot)) {
       const key = fileKey(recording.filePath);
       if (checkedKeys.has(key) || key === attachedKey) continue;
+      const sidecar = readAppleRecordingSidecar(recording.sidecarPath);
+      const proofArtifactId = toOptionalString(sidecar?.proofArtifactId);
+      if (!proofArtifactId) continue;
       let stat: fs.Stats;
       try {
         stat = fs.statSync(recording.filePath);
@@ -260,9 +270,8 @@ export function createProofFingerprintJudge(deps: {
       if (!stat.isFile() || stat.size !== fingerprint.bytes) continue;
       const hashed = lazyHash(recording.filePath);
       if (!hashed || hashed.sha256 !== fingerprint.sha256) continue;
-      const sidecar = readAppleRecordingSidecar(recording.sidecarPath);
       return {
-        artifactId: toOptionalString(sidecar?.proofArtifactId),
+        artifactId: proofArtifactId,
         title: toOptionalString(sidecar?.label) ?? `Simulator recording ${recording.id}`,
         createdAt: toOptionalString(sidecar?.startedAt) ?? stat.mtime.toISOString(),
       };

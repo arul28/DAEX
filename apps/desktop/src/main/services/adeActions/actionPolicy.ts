@@ -796,6 +796,7 @@ export const BOTS_CALL_PERSON_ONLY_METHODS = [
   "tidyMemory", "testEventTrigger",
   // How far a scout may go on the person's own screen.
   "setScreenControl",
+  "reviewScreenControl",
   // A scout's cards and its chat's lifetime are the person's: no agent answers or deletes for them.
   "chat.approve", "chat.respondToInput", "chat.dismissPendingInput", "chat.archive", "chat.unarchive", "chat.delete",
   // A new scout's first message is the person's own words: no agent sends it as them.
@@ -1927,6 +1928,10 @@ export const ADE_ACTION_ALLOWLIST: Partial<Record<AdeActionDomain, readonly stri
     "drag",
     "move",
     "wait",
+    "watch",
+    "watches",
+    "unwatch",
+    "settle",
     "screenshot",
     "startRecording",
     "stopRecording",
@@ -1943,12 +1948,13 @@ export const ADE_ACTION_ALLOWLIST: Partial<Record<AdeActionDomain, readonly stri
     "useSharedDesktop",
   ],
   // The person's own screen, for a Scout on the same computer. The RPC server
-  // stamps the Scout's chat, and the service refuses everyone else.
+  // stamps the Scout's chat, and the service refuses everyone else. Human
+  // allow/cancel decisions go strictly through person-only `bots.reviewScreenControl`.
   copilot: ["getStatus", "start", "stop", "look", "annotate", "clear", "input", "do"],
   // ONE pair of lists, in `shared/types/androidEmulator.ts`, as for iOS. The
   // user-only half is allowlisted for viewing clients and CTO-only above.
   android_emulator: [...ANDROID_AGENT_ACTIONS, ...ANDROID_USER_ONLY_ACTIONS],
-  app_control: ["getStatus", "claim", "launch", "launchInTerminal", "connect", "stop", "focusWindow", "minimizeWindow", "screenshot", "getSnapshot", "inspectPoint", "selectPoint", "click", "typeText", "scroll", "dispatchKey", "listTargets", "attachToTarget", "readTerminal", "writeTerminal", "signalTerminal", "listDrivers", "observe", "agentClick", "agentHover", "agentFill", "agentClear", "agentType", "agentPress", "agentScroll", "agentWait", "getTrace", "windows", "switchWindow", "startRecording", "stopRecording", "getRecordingStatus", "captureProof", "getLatestFrame"],
+  app_control: ["getStatus", "claim", "launch", "launchInTerminal", "connect", "stop", "focusWindow", "minimizeWindow", "screenshot", "getSnapshot", "inspectPoint", "selectPoint", "click", "typeText", "scroll", "dispatchKey", "listTargets", "attachToTarget", "readTerminal", "writeTerminal", "signalTerminal", "listDrivers", "observe", "agentClick", "agentHover", "agentFill", "agentClear", "agentType", "agentPress", "agentScroll", "agentWait", "settle", "getTrace", "windows", "switchWindow", "startRecording", "stopRecording", "getRecordingStatus", "captureProof", "getLatestFrame"],
   // `acknowledgeRemoteRequest` is not a `BuiltInBrowserService` method: it is
   // served by the runtime daemon itself, so a desktop that took a forwarded
   // `ade browser open` can tell the machine that asked. Absent on a desktop's

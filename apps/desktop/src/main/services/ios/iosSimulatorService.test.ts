@@ -8,7 +8,9 @@ import {
   __testSetIosSimulatorHelperFactory,
   __testSetIosSimulatorProcessHooks,
   createIosSimulatorService,
+  detectIosWebDiagnostics,
   IosSimulatorOwnedBySessionError,
+  isEditableIosElement,
 } from "./iosSimulatorService";
 import type { SimHelperClient } from "./simHelperClient";
 import { createAppleStreamRelayForService } from "./appleStreamRelayForService";
@@ -2084,5 +2086,221 @@ describe("expo skills for an agent naming a folder", () => {
       await service.dispose?.();
       fs.rmSync(base, { recursive: true, force: true });
     }
+  });
+});
+
+describe("CUA engine fixes (O-12, O-14, O-15, L-08)", () => {
+  it("routes swipe and touchPath to single-IPC native helper verbs, checks effects on scroll/longPress/pressButton/typeText, and enforces editable focus allowlist", async () => {
+    const platform = vi.spyOn(process, "platform", "get").mockReturnValue("darwin");
+    const projectRoot = fs.mkdtempSync(path.join(os.tmpdir(), "ade-ios-cua-"));
+    const { run } = simulatorRunMock();
+    const reset = __testSetIosSimulatorProcessHooks({ run, commandExists: () => true });
+    let frame = 1;
+    let focusedResponse: Record<string, unknown> = {
+      supported: true,
+      element: { type: "Group", AXLabel: "Container", frame: { x: 0, y: 0, width: 390, height: 844 } },
+    };
+    const helper = fakeSimHelper({
+      onSend(command) {
+        if (command.type === "ax-focused") return focusedResponse;
+        if (command.type === "input-frame") return { hash: String(frame) };
+        if (command.type === "swipe") {
+          frame += 1;
+          return { swiped: true, points: 19, dispatchMs: 182, droppedMoves: 0, changed: true };
+        }
+        if (command.type === "touch-path") {
+          frame += 1;
+          return { points: 3, dispatchMs: 36, droppedMoves: 1, changed: true };
+        }
+        if (command.type === "scroll") {
+          frame += 1;
+          return command.checkEffect ? { scrolled: true, changed: true } : {};
+        }
+        if (command.type === "button" || command.type === "type") {
+          frame += 1;
+          return {};
+        }
+        if (command.type === "touch" && command.phase === "end") {
+          frame += 1;
+          return {};
+        }
+        return {};
+      },
+    });
+    const restore = __testSetIosSimulatorHelperFactory(() => helper.client);
+    const service = createIosSimulatorService({ projectRoot, logger: noopLogger, resolveLaneWorktreePath: () => projectRoot });
+    try {
+      const device = { laneId: "lane-a", deviceUdid: "device-1" };
+
+      // Single-IPC native swipe + touchPath with timing & droppedMoves metadata.
+      await expect(service.swipe({ ...device, startX: 300, startY: 400, endX: 60, endY: 400 }))
+        .resolves.toMatchObject({ ok: true, action: "swipe", effect: { status: "observed", changed: true } });
+      expect(helper.sent.some((cmd) => cmd.type === "swipe" && cmd.checkEffect === true)).toBe(true);
+
+      await expect(service.touchPath({
+        ...device,
+        points: [{ x: 20, y: 30, atMs: 0 }, { x: 50, y: 60, atMs: 16 }, { x: 90, y: 100, atMs: 32 }],
+      })).resolves.toMatchObject({ ok: true, action: "touch-path", points: 3, dispatchMs: 36, droppedMoves: 1, effect: { status: "observed", changed: true } });
+
+      // Scroll, longPress, and pressButton report screen effect checks.
+      await expect(service.scroll({ ...device, direction: "down", amount: 300 }))
+        .resolves.toMatchObject({ ok: true, action: "scroll", effect: { status: "observed", changed: true } });
+      await expect(service.longPress({ ...device, x: 50, y: 50, durationMs: 100 }))
+        .resolves.toMatchObject({ ok: true, action: "long-press", effect: { status: "observed", changed: true } });
+      await expect(service.pressButton({ ...device, name: "home" }))
+        .resolves.toMatchObject({ ok: true, effect: { status: "observed", changed: true } });
+
+      // Focus allowlist rejects non-editable container roles (Group/Cell/ScrollArea) that slipped past old denylist.
+      await expect(service.typeText({ ...device, text: "nope" })).rejects.toThrow(/focus/);
+
+      // Focus allowlist accepts SearchField and reports effect.
+      focusedResponse = {
+        supported: true,
+        element: { type: "SearchField", AXLabel: "Search", frame: { x: 10, y: 10, width: 200, height: 40 } },
+      };
+      await expect(service.typeText({ ...device, text: "hello" }))
+        .resolves.toMatchObject({ ok: true, focus: "field", effect: { status: "observed", changed: true } });
+
+      // Unsupported focus check surfaces explicit warning instead of failing open silently.
+      focusedResponse = { supported: false, element: null };
+      await expect(service.typeText({ ...device, text: "warned" }))
+        .resolves.toMatchObject({ ok: true, focus: "unsupported", warning: expect.stringMatching(/unsupported/i) });
+    } finally {
+      service.dispose();
+      restore();
+      reset();
+      platform.mockRestore();
+      fs.rmSync(projectRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("reuses unchanged IOSurface screenshots, supports --no-screenshot AX-only snapshots, and exposes settle/watchFrame", async () => {
+    const platform = vi.spyOn(process, "platform", "get").mockReturnValue("darwin");
+    const projectRoot = fs.mkdtempSync(path.join(os.tmpdir(), "ade-ios-fast-"));
+    const { run } = simulatorRunMock();
+    const reset = __testSetIosSimulatorProcessHooks({ run, commandExists: () => true });
+    const minimalPng = Buffer.from(
+      "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+      "base64",
+    );
+    let screenshotWrites = 0;
+    const helper = fakeSimHelper({
+      onSend(command) {
+        if (command.type === "screenshot") {
+          if (command.ifUnchangedHash === "h1" && command.ifUnchangedSeq === 1) {
+            return { screenAligned: true, unchanged: true, path: command.path, width: 1, height: 1, frameSeq: 1, hash: "h1" };
+          }
+          screenshotWrites += 1;
+          fs.writeFileSync(String(command.path), minimalPng);
+          return { screenAligned: true, unchanged: false, path: command.path, width: 1, height: 1, frameSeq: 1, hash: "h1" };
+        }
+        if (command.type === "ax-describe") {
+          return {
+            tree: JSON.stringify([{ type: "Application", AXLabel: "Settings", frame: { x: 0, y: 0, width: 393, height: 852 }, children: [] }]),
+            pointWidth: 393,
+            pointHeight: 852,
+            scale: 3,
+            frameSeq: 1,
+            frameHash: "h1",
+          };
+        }
+        if (command.type === "settle") {
+          return { settled: true, changed: true, frameSeq: 2, hash: "h2", elapsedMs: 96, changes: 2, quietMs: 120 };
+        }
+        if (command.type === "watch-frame") {
+          return { changed: true, settled: true, frameSeq: 3, hash: "h3", elapsedMs: 44 };
+        }
+        return {};
+      },
+    });
+    const restore = __testSetIosSimulatorHelperFactory(() => helper.client);
+    const service = createIosSimulatorService({ projectRoot, logger: noopLogger, resolveLaneWorktreePath: () => projectRoot });
+    try {
+      const device = { laneId: "lane-a", deviceUdid: "device-1", projectRoot };
+      // First screenshot uses IOSurface directly (zero `xcrun simctl io screenshot` calls).
+      const shot1 = await service.screenshot({ ...device, proof: false });
+      expect(shot1.frameSeq).toBe(1);
+      expect(shot1.frameHash).toBe("h1");
+      expect(shot1.unchanged).toBeUndefined();
+      expect(screenshotWrites).toBe(1);
+      expect(run.mock.calls.some(([, args]) => Array.isArray(args) && args.includes("screenshot"))).toBe(false);
+
+      // Second screenshot on unchanged frame short-circuits PNG encoding and reuses the cached file.
+      const shot2 = await service.screenshot({ ...device, proof: false });
+      expect(shot2.unchanged).toBe(true);
+      expect(shot2.filePath).toBe(shot1.filePath);
+      expect(screenshotWrites).toBe(1);
+
+      // AX-only snapshot (`includeScreenshot: false`) skips screenshot capture and returns frameSeq/frameHash.
+      const snap = await service.getScreenSnapshot({ ...device, includeScreenshot: false });
+      expect(snap.screenshot).toBeNull();
+      expect(snap.screen).toEqual({ width: 393, height: 852, scale: 3 });
+      expect(snap.frameSeq).toBe(1);
+      expect(snap.frameHash).toBe("h1");
+
+      // Event-driven settle & watchFrame pass through cleanly.
+      await expect(service.settle({ ...device, quietMs: 120, timeoutMs: 2000, waitForChange: true }))
+        .resolves.toMatchObject({ ok: true, settled: true, changed: true, frameSeq: 2, hash: "h2", elapsedMs: 96 });
+      await expect(service.watchFrame({ ...device, sinceHash: "h2", timeoutMs: 2000, settleMs: 60 }))
+        .resolves.toMatchObject({ ok: true, changed: true, settled: true, frameSeq: 3, hash: "h3", elapsedMs: 44 });
+    } finally {
+      service.dispose();
+      restore();
+      reset();
+      platform.mockRestore();
+      fs.rmSync(projectRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("detects Safari error, loading_stalled, blank, and loaded webDiagnostics and enforces editable role allowlist", () => {
+    const mk = (id: string, role: string, label: string | null, value: string | null = null, extra: Record<string, unknown> = {}) => ({
+      id,
+      source: "accessibility" as const,
+      layer: "accessibility" as const,
+      role,
+      elementType: role,
+      label,
+      value,
+      identifier: (extra.identifier as string | null) ?? null,
+      frame: (extra.frame as { x: number; y: number; width: number; height: number }) ?? { x: 0, y: 100, width: 390, height: 600 },
+      pixelFrame: { x: 0, y: 300, width: 1170, height: 1800 },
+      componentId: null,
+      sourceFile: null,
+      sourceLine: null,
+      metadata: (extra.metadata as Record<string, unknown>) ?? {},
+    });
+
+    // Network/DNS error
+    expect(detectIosWebDiagnostics([
+      mk("0", "Application", "Safari"),
+      mk("0.1", "TextField", "Address", "https://bad.invalid", { identifier: "Address" }),
+      mk("0.2", "StaticText", "Safari cannot open the page because the server cannot be found."),
+    ])).toMatchObject({ state: "error", url: "https://bad.invalid" });
+
+    // Stalled/loading (ProgressIndicator + Stop)
+    expect(detectIosWebDiagnostics([
+      mk("0", "Application", "Safari"),
+      mk("0.1", "ProgressIndicator", null, "40%", { frame: { x: 0, y: 90, width: 200, height: 3 } }),
+      mk("0.2", "Button", "Stop", null, { identifier: "StopButton" }),
+    ])).toMatchObject({ state: "loading_stalled" });
+
+    // Blank WebArea
+    expect(detectIosWebDiagnostics([
+      mk("0", "Application", "Safari"),
+      mk("0.1", "WebArea", null, null, { frame: { x: 0, y: 100, width: 390, height: 650 } }),
+    ])).toMatchObject({ state: "blank" });
+
+    // Loaded WebArea
+    expect(detectIosWebDiagnostics([
+      mk("0", "Application", "Safari"),
+      mk("0.1", "WebArea", null, null, { frame: { x: 0, y: 100, width: 390, height: 650 } }),
+      mk("0.1.0", "Heading", "Example Domain", null, { frame: { x: 20, y: 140, width: 300, height: 40 } }),
+    ])).toMatchObject({ state: "loaded" });
+
+    // Strict editable allowlist
+    expect(isEditableIosElement(mk("1", "Group", "Card"))).toBe(false);
+    expect(isEditableIosElement(mk("2", "Cell", "Row"))).toBe(false);
+    expect(isEditableIosElement(mk("3", "TextView", "Notes"))).toBe(true);
+    expect(isEditableIosElement(mk("4", "Group", "Custom", null, { metadata: { editable: true } }))).toBe(true);
   });
 });
