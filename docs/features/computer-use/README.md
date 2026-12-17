@@ -69,7 +69,10 @@ Capturing is not proof: only an explicit proof call files a record.
 `daex <surface> do "<goal>"` runs in the brain through the existing action bus.
 Choose `browser` (pin `--tab`), `app-control`, `screen` (macOS, Windows or Linux),
 `apple` or `android`. The CLI supports `--max-steps 1..32` (default 8),
-`--no-replay`, `--json` and `--text`. Exact control paths use `Settings -> Appearance`.
+`--no-replay`, `--json` and `--text`. Exact control paths (`Settings -> Appearance`)
+and **1–4 chained imperative clauses** (`fill <field> with <value>` / `type <v> into <f>`,
+`select|pick|choose <opt> [from <f>]`, `click|tap|press|open|toggle <target>`,
+joined by `and`/`then`/`,`/`;`, reserving `->` for control-label paths) resolve locally with zero vision tokens.
 Free-form goals can send control labels to Jev or the chat’s utility model, and
 vision can send a frame to Jev. Analytics receive only closed categories and numbers.
 
@@ -77,7 +80,30 @@ The adapter in `apps/ade-cli/src/services/cuaGoal.ts` pins the observed target,
 checks the live revision and routes each input through the ordinary caller and
 hold checks. An unexpected dialog, ambiguous action or stale observation stops
 the run. Check the live result before resuming. The cache records a whole flow
-only after success and stores a validated risk score per step.
+only after success, binds muscle memory to row `context` and document `timeOrigin`,
+and stores a validated risk score per step.
+
+### CLI fast path, unified `batch` & live eval harness
+
+- **Fast path (`apps/ade-cli/src/lib/cliCua.ts`):** core verbs across `browser`,
+  `app-control`, `screen`, `apple`, `android`, and `screen-control` bypass full
+  CLI bootstrap with flexible `--text`/`--json` placement.
+- **Unified cross-surface `batch` (`apps/ade-cli/src/services/cuaActions.ts`):**
+  1–32 mixed steps or up to 64 pure `drag`/`touchPath`/`swipe` steps (256 total
+  segments): `click`/`tap`/`tap-element`, `fill`, `type`, `press`/`key`,
+  `drag`/`touchPath`/`swipe`, `scroll`, `wait`, `settle`, `clear`, returning
+  `{ ok, outcome, completedCount, failedStep, observation }`. Compact `--diff`
+  strips unchanged trees (98–99% smaller); `--full` opts out.
+- **Event-driven `settle` & fast mobile capture:** `built_in_browser.settle` and
+  `app_control.settle` (also usable as `{"action":"settle"}` in `batch`) wait on
+  DOM mutations, paint frames, and pending network; `apple snapshot --no-screenshot`,
+  `apple settle`, and `apple watch`/`watch-frame` reuse `frameSeq`/`frameHash`;
+  `android frame`, `android snapshot --no-screenshot`, `android settle`,
+  `android touch-path`, `android scroll-to --direction`, and `android type --allow-unfocused`
+  run over persistent scrcpy.
+- **Live black-box eval (`scripts/cua-eval/`):** `fixture-server.mjs`, `run-eval.mjs`,
+  `run-cross-os-smoke.mjs`, `blackbox-tasks.json`, and `verify-ledger.mjs` verify
+  real end-to-end CUA accuracy against an independent server ledger.
 
 ### Muscle memory (`apps/desktop/src/main/services/cua/muscleMemory/`)
 
@@ -163,9 +189,11 @@ same broker.
 - **Capture is not proof.** `screenshot_environment` / `record_environment`
   take `proof: false` by default and write to `.ade/cache/tmp/computer-use/`;
   `daex proof capture` / `record` set it. `daex browser record` and
-  `daex app-control record` file only with `--caption`. Owner claims are
-  resolved only on the proof branch. `daex proof attach <path>` promotes a
-  scratch file later.
+  `daex app-control record` file only with `--caption` (captioned auto-stopped
+  browser recordings auto-file too). On iOS and Android, `screenshot --out <path>`
+  without `--caption` writes a scratch file instead of auto-filing a generic
+  proof row. Owner claims are resolved only on the proof branch.
+  `daex proof attach <path>` promotes a scratch file later.
 - **The `computer_use_artifacts` action domain has no `ingest`.** Ingest goes
   only through `ingest_computer_use_artifacts`, which runs
   `validateComputerUseOwnerClaims` and caller-root resolution.
@@ -179,12 +207,19 @@ same broker.
   App Control and lane desktop observations. Handles still resolve against
   recent observations. Browser actions that start a new main document wait
   for DOM readiness and paint within a bounded budget.
-- **Hidden browser tabs have no compositor surface.** Image observations,
-  `screenshot`, `proof` and `record` park the tab attached just past
-  every display for the capture (warmed ~120 ms if never shown), then detached.
-  With the window minimized or no window open, optional image requests
-  answer with the DOM and `screenshotUnavailable`; `screenshot` and `proof`
-  (`requireScreenshot: true`) fail.
+- **Hidden browser tabs have no compositor surface.** Opening a tab with
+  `--background` (`--bg`) keeps it inactive and leaves the Browser panel closed.
+  Image observations, `screenshot`, `proof` and `record` park a hidden tab
+  attached just past every display for the capture (warmed ~120 ms if never
+  shown), then detached. With the window minimized or no window open, optional
+  image requests answer with the DOM and `screenshotUnavailable`; `screenshot`
+  and `proof` (`requireScreenshot: true`) fail.
+- **Continuous paths & mobile helpers.** `drag --path "x1,y1;x2,y2;..."` (2–128
+  points) works across browser, App Control, and lane screens; `batch` accepts
+  up to 64 drag steps (256 total segments), routing >2-point mobile drags to
+  native `touchPath`. `apple scroll-to` and `android scroll-to` (`--max-steps`)
+  scroll offscreen elements into view, and iOS snapshots expose Safari
+  `webDiagnostics` (`loaded`, `blank`, `loading_stalled`, `error`).
 - **Videos stream from main's loopback server**, not `protocol.handle`, which
   cannot answer the second Range read an end-indexed MP4 needs. URLs carry a
   per-launch token and `?root=<project>`; main serves only projects open on this
