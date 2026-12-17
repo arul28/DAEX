@@ -135,7 +135,8 @@ export type CopilotGoalServices = Pick<ReflexGoal, "jev" | "modelFallback">;
 const HERE = "this-computer";
 
 function createSessionLooksFolder(): { root: string; folder: string } {
-  const root = path.join(os.tmpdir(), LOOKS_ROOT_DIR_NAME);
+  const uid = typeof process.getuid === "function" ? `-${process.getuid()}` : "";
+  const root = path.join(os.tmpdir(), `${LOOKS_ROOT_DIR_NAME}${uid}`);
   fs.mkdirSync(root, { recursive: true, mode: 0o700 });
   const folder = fs.mkdtempSync(path.join(root, "session-"));
   return { root, folder };

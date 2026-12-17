@@ -436,8 +436,19 @@ export async function runXcodebuildTests(input: {
       platform: input.platform,
       runXattr: (target) => new Promise<void>((resolve, reject) => {
         const xattr = input.spawnProcess("xattr", ["-cr", target], { stdio: "ignore" });
-        xattr.once("error", reject);
-        xattr.once("close", (code) => (code === 0 ? resolve() : reject(new Error(`xattr exited ${code ?? "unknown"}`))));
+        const timer = setTimeout(() => {
+          signalChildProcessTree(xattr, "SIGTERM");
+          reject(new Error("xattr timed out"));
+        }, 30_000);
+        xattr.once("error", (err) => {
+          clearTimeout(timer);
+          reject(err);
+        });
+        xattr.once("close", (code) => {
+          clearTimeout(timer);
+          if (code === 0) resolve();
+          else reject(new Error(`xattr exited ${code ?? "unknown"}`));
+        });
       }),
     });
     if (stripped) {
