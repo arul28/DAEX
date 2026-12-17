@@ -16,6 +16,8 @@ export type ReflexObservation = {
   revision: string;
   /** An unexpected modal or changed app precludes even model selection. */
   blocked?: boolean;
+  /** True when the accessibility tree was truncated or stalled; OCR/vision may ground missing controls. */
+  incompleteTree?: boolean;
   elements: readonly ReflexElement[];
   /** Optional visible state, e.g. a calculator display. Never logged. */
   context?: string;
@@ -23,7 +25,7 @@ export type ReflexObservation = {
 
 export type ReflexFrame = { bytes: Uint8Array; width: number; height: number };
 export type ReflexAction = { kind: "click"; ref: string } | { kind: "click"; point: ReflexPoint };
-export type ReflexEffect = "observed" | "done" | "unconfirmed" | "blocked";
+export type ReflexEffect = "observed" | "done" | "unconfirmed" | "blocked" | "stale";
 
 /**
  * Bound to one surface and scope. All points/bounds are full-frame pixels,
@@ -74,7 +76,12 @@ export interface ReflexPerceptionAdapter {
   cropZoomRegion?(frame: ReflexFrame, region: ReflexRect): Promise<ReflexFrame | null>;
 }
 
-export type ReflexResult = { steps: number; tier?: CuaExecutionTier } & (
+export type ReflexResult = {
+  steps: number;
+  tier?: CuaExecutionTier;
+  detail?: string;
+  cause?: string;
+} & (
   | { status: "done" }
   | { status: "blocked_safety"; reason: "risky" | "destructive_mismatch" | "driver_blocked"; candidateLabel: string }
   | { status: "escalate"; reason: "invalid_input" | "uncertain" | "unconfirmed" | "driver_failed" | "step_limit" }

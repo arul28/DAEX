@@ -55,8 +55,16 @@ enum CopilotEyes {
         var candidate: AXUIElement?
         if let point {
             AXUIElementCopyElementAtPosition(system, Float(point.x), Float(point.y), &candidate)
+            if let hitWindow = windowInfo(at: point) {
+                fields["owner"] = hitWindow.owner
+                fields["windowId"] = hitWindow.windowId
+            }
         } else if let app = NSWorkspace.shared.frontmostApplication {
             fields["owner"] = app.bundleIdentifier ?? app.localizedName ?? ""
+            fields["pid"] = app.processIdentifier
+            if let windowId = frontmostWindowId(pid: app.processIdentifier) {
+                fields["windowId"] = windowId
+            }
             let root = AXUIElementCreateApplication(app.processIdentifier)
             AXUIElementSetMessagingTimeout(root, 0.3)
             candidate = child(root, kAXFocusedUIElementAttribute)
@@ -70,6 +78,9 @@ enum CopilotEyes {
         var pid: pid_t = 0
         AXUIElementGetPid(element, &pid)
         fields["pid"] = pid
+        if fields["windowId"] == nil, let windowId = frontmostWindowId(pid: pid) {
+            fields["windowId"] = windowId
+        }
         var enabled: CFTypeRef?
         if AXUIElementCopyAttributeValue(element, kAXEnabledAttribute as CFString, &enabled) == .success {
             fields["enabled"] = enabled as? Bool ?? true
@@ -80,6 +91,7 @@ enum CopilotEyes {
         fields["role"] = string(element, kAXRoleAttribute) ?? ""
         fields["subrole"] = string(element, kAXSubroleAttribute) ?? ""
         fields["label"] = label(element)
+        fields["editable"] = isEditable(element)
         return fields
     }
 
@@ -107,9 +119,8 @@ enum CopilotEyes {
         return ""
     }
 
-    /// The app that owns the topmost window at a point. The window list needs
-    /// no accessibility grant.
-    private static func owner(at point: CGPoint) -> String? {
+    /// The app and window ID that own the topmost window at a point.
+    private static func windowInfo(at point: CGPoint) -> (owner: String, windowId: UInt32)? {
         let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
         for entry in list {
             guard let pid = entry[kCGWindowOwnerPID as String] as? pid_t, pid != getpid(),
@@ -118,9 +129,63 @@ enum CopilotEyes {
                   let bounds = CGRect(dictionaryRepresentation: raw as CFDictionary), bounds.contains(point)
             else { continue }
             let app = NSRunningApplication(processIdentifier: pid)
-            return app?.bundleIdentifier ?? app?.localizedName
+            let owner = app?.bundleIdentifier ?? app?.localizedName ?? ""
+            let windowId = (entry[kCGWindowNumber as String] as? NSNumber)?.uint32Value ?? 0
+            return (owner, windowId)
         }
         return nil
+    }
+
+    /// Topmost normal window ID owned by `pid`, if any.
+    static func frontmostWindowId(pid: pid_t) -> UInt32? {
+        let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
+        for entry in list {
+            guard let entryPid = entry[kCGWindowOwnerPID as String] as? pid_t, entryPid == pid,
+                  (entry[kCGWindowLayer as String] as? Int) == 0,
+                  let raw = entry[kCGWindowBounds as String] as? [String: Any],
+                  let bounds = CGRect(dictionaryRepresentation: raw as CFDictionary),
+                  bounds.width > 1, bounds.height > 1,
+                  let num = entry[kCGWindowNumber as String] as? NSNumber else { continue }
+            return num.uint32Value
+        }
+        return nil
+    }
+
+    /// True when `element` is an editable text control (including contenteditable / editable AXWebArea).
+    static func isEditable(_ element: AXUIElement) -> Bool {
+        if string(element, kAXSubroleAttribute) == kAXSecureTextFieldSubrole { return false }
+        let role = string(element, kAXRoleAttribute) ?? ""
+        if role == kAXTextFieldRole || role == kAXTextAreaRole || role == kAXComboBoxRole {
+            return true
+        }
+        var editableVal: CFTypeRef?
+        if AXUIElementCopyAttributeValue(element, "AXEditable" as CFString, &editableVal) == .success,
+           let flag = editableVal as? Bool, flag {
+            return true
+        }
+        var selectedWritable = DarwinBoolean(false)
+        if AXUIElementIsAttributeSettable(element, kAXSelectedTextAttribute as CFString, &selectedWritable) == .success,
+           selectedWritable.boolValue {
+            return true
+        }
+        return false
+    }
+
+    /// Checks whether the currently focused responder in `pid` is an editable non-secure text control.
+    static func isFocusedEditable(pid: pid_t) -> Bool {
+        guard AXIsProcessTrusted() else { return false }
+        let root = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(root, 0.15)
+        guard let focused = child(root, kAXFocusedUIElementAttribute) else { return false }
+        let target = control(focused)
+        if string(target, kAXSubroleAttribute) == kAXSecureTextFieldSubrole { return false }
+        return isEditable(target) || isEditable(focused)
+    }
+
+    /// The app that owns the topmost window at a point. The window list needs
+    /// no accessibility grant.
+    private static func owner(at point: CGPoint) -> String? {
+        windowInfo(at: point)?.owner
     }
 
     static func name(_ element: AXUIElement) -> String {
@@ -169,22 +234,40 @@ extension CopilotEyes {
         guard let screenID = selected, ids.contains(screenID) else { return [:] }
         let screen = CGDisplayBounds(screenID)
         let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
+        // `covers` excludes any control visually occluded by an overlapping window (including DAEX's floating Scout/popout).
+        // `otherCovers` tracks non-DAEX windows above the target so DAEX's own floating window never poisons `complete` when the target itself is uncovered.
         var covers: [CGRect] = []
+        var otherCovers: [CGRect] = []
         var selectedWindow: (app: NSRunningApplication, rect: CGRect)?
         var complete = true
         for entry in list {
             guard CACurrentMediaTime() < deadline else { return [:] }
             guard let pid = entry[kCGWindowOwnerPID as String] as? pid_t, pid != getpid(),
-                  entry[kCGWindowLayer as String] as? Int == 0,
+                  let layer = entry[kCGWindowLayer as String] as? Int, layer >= 0, layer <= 25,
                   let raw = entry[kCGWindowBounds as String] as? [String: Any],
                   let rect = CGRect(dictionaryRepresentation: raw as CFDictionary), rect.intersects(screen),
                   rect.width > 1, rect.height > 1 else { continue }
+            let app = NSRunningApplication(processIdentifier: pid)
+            let isOwnDaex = app.map(isDaexApp) ?? false
+            // Floating DAEX windows (e.g. Scout popout) sit above layer 0: exclude controls directly underneath them without poisoning `complete`.
+            if layer > 0 {
+                if isOwnDaex && selectedWindow == nil { covers.append(rect) }
+                continue
+            }
             if let selectedWindow {
+                if isOwnDaex { continue }
                 if !selectedWindow.rect.contains(rect.intersection(screen)) { complete = false; break }
                 continue
             }
-            guard let app = NSRunningApplication(processIdentifier: pid), app.activationPolicy == .regular,
-                  !protected(app) else { covers.append(rect); continue }
+            if isOwnDaex {
+                covers.append(rect)
+                continue
+            }
+            guard let app, app.activationPolicy == .regular, !protected(app) else {
+                covers.append(rect)
+                otherCovers.append(rect)
+                continue
+            }
             selectedWindow = (app, rect)
         }
         guard let chosen = selectedWindow else { return [:] }
@@ -193,7 +276,7 @@ extension CopilotEyes {
         guard let window = matchingWindow(root, rect: chosen.rect, deadline: deadline) else { return [:] }
         let elements = walk(window, visible: screen.intersection(chosen.rect), covers: covers, deadline: deadline, complete: &complete)
         return ["owner": chosen.app.bundleIdentifier ?? chosen.app.localizedName ?? "", "elements": elements,
-                "complete": complete && covers.isEmpty]
+                "complete": complete && otherCovers.isEmpty]
     }
 
     private static func matchingWindow(_ root: AXUIElement, rect: CGRect, deadline: Double) -> AXUIElement? {
@@ -220,7 +303,7 @@ extension CopilotEyes {
 
     private static func walk(_ window: AXUIElement, visible: CGRect, covers: [CGRect], deadline: Double, complete: inout Bool) -> [[String: Any]] {
         let keys = [kAXRoleAttribute, kAXSubroleAttribute, kAXTitleAttribute, kAXDescriptionAttribute,
-                    kAXPositionAttribute, kAXSizeAttribute, kAXEnabledAttribute, kAXChildrenAttribute] as CFArray
+                    kAXPositionAttribute, kAXSizeAttribute, kAXEnabledAttribute, kAXChildrenAttribute, kAXHelpAttribute] as CFArray
         var out: [[String: Any]] = []
         var queue = [(window, 0)]
         var index = 0
@@ -230,7 +313,7 @@ extension CopilotEyes {
             AXUIElementSetMessagingTimeout(node, 0.005)
             var raw: CFArray?
             guard AXUIElementCopyMultipleAttributeValues(node, keys, [], &raw) == .success,
-                  let values = raw as? [AnyObject], values.count == 8,
+                  let values = raw as? [AnyObject], values.count == 9,
                   let role = values[0] as? String else { complete = false; continue }
             if values[1] as? String == kAXSecureTextFieldSubrole { continue }
             if let children = values[7] as? [AXUIElement], !children.isEmpty {
@@ -246,7 +329,9 @@ extension CopilotEyes {
                   AXValueGetValue(values[5] as! AXValue, .cgSize, &size), size.width > 0, size.height > 0 else { continue }
             let center = CGPoint(x: origin.x + size.width / 2, y: origin.y + size.height / 2)
             guard visible.contains(center), !covers.contains(where: { $0.contains(center) }) else { continue }
-            var label = [values[2], values[3]].compactMap { $0 as? String }.first { !$0.isEmpty } ?? ""
+            var label = [values[2], values[3], values[8]]
+                .compactMap { ($0 as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .first { !$0.isEmpty } ?? ""
             // Never fetch values from editable fields.
             if label.isEmpty && role == kAXStaticTextRole { label = string(node, kAXValueAttribute) ?? "" }
             if label.isEmpty && (role == kAXButtonRole || role == "AXLink"), let children = values[7] as? [AXUIElement] {

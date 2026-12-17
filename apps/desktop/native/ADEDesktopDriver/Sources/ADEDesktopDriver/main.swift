@@ -716,8 +716,28 @@ final class DriverRuntime: NSObject {
         return json
     }
 
+    /// Cleans up every piece of per-lane runtime state (input leases, held mouse
+    /// buttons, cursor hold, queued gestures, cached frame-ring tiles, captions)
+    /// when a lane display is destroyed or unexpectedly terminated (O-09).
+    private func cleanupLaneState(laneId: String, reason: String) {
+        _ = leases.clear(laneId: laneId)
+        realInput.cleanupLane(laneId: laneId)
+        capture.forgetLane(laneId: laneId)
+        recordingCaptions.removeValue(forKey: laneId)
+        lastActivity.removeValue(forKey: laneId)
+        let dropped = gestures.cancelLane(laneId)
+        for request in dropped {
+            respond(.failure(
+                id: request.id,
+                code: DriverErrorCode.noDisplay,
+                message: "Lane \(laneId)'s display ended (\(reason)) before \(request.op) could run."
+            ))
+        }
+    }
+
     private func destroyDisplay(_ request: DriverRequest) throws -> [String: JSONValue] {
         let laneId = try request.requireString("laneId")
+        let reason = request.string("reason") ?? "stopped"
         // Held for the whole stop: quitting the apps pumps the run loop for
         // seconds, and a launch, park or capture start run inside that pump
         // would outlive the lane.
@@ -725,6 +745,10 @@ final class DriverRuntime: NSObject {
         defer { windows.stopGate.end(laneId) }
         capture.stopStream(laneId: laneId)
         _ = try? capture.stopRecording(laneId: laneId)
+        // Release held buttons, leases, deferred gestures, and cached tiles
+        // before tearing down the display so no stuck mouse button or stale
+        // state survives a lane teardown.
+        cleanupLaneState(laneId: laneId, reason: reason)
         // Before the windows are released and while the display still exists:
         // the apps the lane opened quit (force-quit after a grace period), and
         // what is left — the windows the user claimed — goes back to the
@@ -733,13 +757,12 @@ final class DriverRuntime: NSObject {
         let released = windows.releaseLane(laneId)
         let destroyed = displays.destroy(laneId: laneId)
         relocateMovedDisplays()
-        lastActivity.removeValue(forKey: laneId)
         emit(
             DriverEvent(
                 event: "display-destroyed",
                 fields: [
                     "laneId": .string(laneId),
-                    "reason": .string(request.string("reason") ?? "stopped"),
+                    "reason": .string(reason),
                 ].merging(quit.jsonFields) { current, _ in current }
             )
         )
@@ -758,10 +781,10 @@ final class DriverRuntime: NSObject {
         defer { windows.stopGate.end(laneId) }
         capture.stopStream(laneId: laneId)
         _ = try? capture.stopRecording(laneId: laneId)
+        cleanupLaneState(laneId: laneId, reason: "terminated")
         let quit = windows.quitLaunchedApps(laneId: laneId)
         let released = windows.releaseLane(laneId)
         relocateMovedDisplays()
-        lastActivity.removeValue(forKey: laneId)
         log("lane \(laneId) lost its virtual display; released \(released) window(s)")
         emit(
             DriverEvent(
@@ -782,7 +805,7 @@ final class DriverRuntime: NSObject {
             windows.stopGate.begin(laneId)
             capture.stopStream(laneId: laneId)
             _ = try? capture.stopRecording(laneId: laneId)
-            recordingCaptions.removeValue(forKey: laneId)
+            cleanupLaneState(laneId: laneId, reason: "reconciled")
             _ = windows.quitLaunchedApps(laneId: laneId)
             _ = windows.releaseLane(laneId)
             windows.stopGate.end(laneId)
@@ -950,6 +973,8 @@ final class DriverRuntime: NSObject {
         let capturedAt = Date()
         let screenshotPath = request.string("screenshotPath")
             ?? Self.scratchPath(laneId: laneId, suffix: "observe", extension: "png")
+        let captureWindowId = requestedWindowId ?? (handle.displayId == 0 ? parked.first?.id : nil)
+        let captureWindow = captureWindowId.flatMap { id in parked.first(where: { $0.id == id }) }
         var size = (width: 0, height: 0)
         var captureFailure: String?
         let wantsImage = request.bool("skipScreenshot") != true || request.bool("map") == true
@@ -958,7 +983,7 @@ final class DriverRuntime: NSObject {
                 size = try capture.screenshot(
                     laneId: laneId,
                     displayId: handle.displayId,
-                    windowId: requestedWindowId ?? (handle.displayId == 0 ? parked.first?.id : nil),
+                    windowId: captureWindowId,
                     path: screenshotPath,
                     budget: CaptureEngine.observeScreenshotBudget
                 )
@@ -999,12 +1024,26 @@ final class DriverRuntime: NSObject {
         if request.bool("map") == true, captureFailure == nil {
             let path = request.string("mapPath")
                 ?? Self.scratchPath(laneId: laneId, suffix: "map", extension: "png")
+            // O-07: when observing a single window (--window <id> --map), the
+            // screenshot is cropped to that window's frame, so element badges
+            // must be projected into the window's rect rather than the display.
+            let mapPlacement: DisplayPlacement
+            if let window = captureWindow, window.frame.width > 0, window.frame.height > 0 {
+                mapPlacement = DisplayPlacement(
+                    origin: window.frame.origin,
+                    width: window.frame.width,
+                    height: window.frame.height,
+                    scale: handle.placement.scale
+                )
+            } else {
+                mapPlacement = handle.placement
+            }
             do {
                 try capture.writeElementMap(
                     laneId: laneId,
                     screenshotPath: screenshotPath,
                     mapPath: path,
-                    display: handle.placement,
+                    display: mapPlacement,
                     elements: observation.elements
                 )
                 mapPath = .string(path)
@@ -1013,6 +1052,19 @@ final class DriverRuntime: NSObject {
             }
         }
 
+        // O-18: CaptureEngine captures at logical point dimensions (width/height
+        // from SCDisplay/SCWindow frame, scale 1 relative to logical points).
+        // Fall back to those same logical dimensions when skipScreenshot is true
+        // so `observe` and `observe --screenshot` report identical screenshotScale
+        // and imageWidth/imageHeight instead of flipping between 2x and 1x.
+        let logicalWidth = captureWindow.flatMap { $0.frame.width > 0 ? $0.frame.width : nil }
+            ?? handle.placement.width
+        let logicalHeight = captureWindow.flatMap { $0.frame.height > 0 ? $0.frame.height : nil }
+            ?? handle.placement.height
+        let imageWidth = size.width > 0 ? size.width : max(1, Int(logicalWidth.rounded()))
+        let imageHeight = size.height > 0 ? size.height : max(1, Int(logicalHeight.rounded()))
+        let screenshotScale = logicalWidth > 0 ? Double(imageWidth) / Double(logicalWidth) : 1.0
+
         touch(laneId)
         var result: [String: JSONValue] = [
             "id": .string(observation.id),
@@ -1020,10 +1072,16 @@ final class DriverRuntime: NSObject {
             "capturedAt": .string(ISO8601.string(capturedAt)),
             "screenshotPath": wantsImage && captureFailure == nil ? .string(screenshotPath) : .null,
             "mapPath": mapPath,
+            "imageWidth": .int(imageWidth),
+            "imageHeight": .int(imageHeight),
+            "screenshotScale": .double(screenshotScale),
             "display": .object([
-                "width": .int(size.width > 0 ? size.width : handle.placement.pixelWidth),
-                "height": .int(size.height > 0 ? size.height : handle.placement.pixelHeight),
+                "width": .int(imageWidth),
+                "height": .int(imageHeight),
+                "imageWidth": .int(imageWidth),
+                "imageHeight": .int(imageHeight),
                 "scale": .double(Double(handle.placement.scale)),
+                "screenshotScale": .double(screenshotScale),
                 // Where the display sits on the global plane, in points. Every
                 // point an agent sends is global, so the picture's (0,0) is
                 // this origin, and `width`/`height` above are image pixels.
@@ -1048,6 +1106,14 @@ final class DriverRuntime: NSObject {
             "walkMs": .int(observation.walkMs),
             "caption": request.string("caption").map(JSONValue.string) ?? .null,
         ]
+        if let window = captureWindow, window.frame.width > 0, window.frame.height > 0 {
+            result["windowBounds"] = .object([
+                "x": .double(Double(window.frame.origin.x)),
+                "y": .double(Double(window.frame.origin.y)),
+                "width": .double(Double(window.frame.width)),
+                "height": .double(Double(window.frame.height)),
+            ])
+        }
         if let hash = capture.frameHash(laneId: laneId, displayId: handle.displayId,
                                         region: requestedWindowId == nil ? nil : parked.first?.frame) {
             result["frameHash"] = .string(hash)
@@ -1114,9 +1180,13 @@ final class DriverRuntime: NSObject {
         // for the whole grid even when nothing moved since this driver's last sample.
         let changed = !sample.stale
             && (sample.changedTiles > 0 || ((request.bool("full") ?? false) && !sample.grid.isEmpty))
+        let capturedAtMs = sample.capturedAtMs > 0
+            ? sample.capturedAtMs.rounded()
+            : (Date().timeIntervalSince1970 * 1000).rounded()
         var result: [String: JSONValue] = [
             "laneId": .string(laneId),
-            "capturedAtMs": .double((Date().timeIntervalSince1970 * 1000).rounded()),
+            "capturedAtMs": .double(capturedAtMs),
+            "frameSeq": .int(Int(sample.frameSeq)),
             "width": .int(sample.grid.width),
             "height": .int(sample.grid.height),
             "tileSize": .int(FrameTileGrid.tileSize),
@@ -1166,7 +1236,7 @@ final class DriverRuntime: NSObject {
         }
         touch(laneId)
         let frame = windowId.flatMap { id in windows.listWindows(laneId: laneId).first { $0.id == id }?.frame }
-        return [
+        var reply: [String: JSONValue] = [
             "laneId": .string(laneId),
             "windowWidth": frame.map { .double(Double($0.width)) } ?? .null,
             "filePath": .string(path),
@@ -1174,6 +1244,15 @@ final class DriverRuntime: NSObject {
             "height": .int(size.height),
             "capturedAt": .string(ISO8601.string(Date())),
         ]
+        if let frame, frame.width > 0, frame.height > 0 {
+            reply["windowBounds"] = .object([
+                "x": .double(Double(frame.origin.x)),
+                "y": .double(Double(frame.origin.y)),
+                "width": .double(Double(frame.width)),
+                "height": .double(Double(frame.height)),
+            ])
+        }
+        return reply
     }
 
     private func startStream(_ request: DriverRequest) throws -> [String: JSONValue] {

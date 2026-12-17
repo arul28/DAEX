@@ -29,6 +29,8 @@ export type AgentElementSnapshot = {
   role: string | null;
   label: string | null;
   text: string | null;
+  /** Compact normalized text of the nearest row, list item, dialog, or section container. */
+  context?: string | null;
   value: string | null;
   placeholder: string | null;
   selector: string | null;
@@ -57,6 +59,8 @@ export type AgentDomSnapshot = {
   focusKey?: string | null;
   /** A hash of the page's visible text; the action-effect check compares it. */
   textKey?: string;
+  /** `performance.timeOrigin` of the captured document, used to reject handles across reloads. */
+  timeOrigin?: number | null;
 };
 
 /**

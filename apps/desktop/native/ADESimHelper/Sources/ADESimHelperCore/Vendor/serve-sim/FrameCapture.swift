@@ -80,7 +80,10 @@ actor FrameCapture {
         return io
     }
 
+    private var stillPreparedUdid: String?
+
     /// Read the same surface without starting an encoder, stream or idle timer.
+    /// One-shot variant that tears down after reading.
     func stillHash(udid: String, screenID: UInt32?) -> Int? {
         defer { stop() }
         do {
@@ -91,8 +94,36 @@ actor FrameCapture {
         }
     }
 
+    /// Persistent IOSurface read for input-effect polling: reuses the wired
+    /// IO client and framebuffer descriptors across polls instead of re-wiring
+    /// IO ports every 16ms. Re-wires once if the surface was recycled or the
+    /// active panel/device changed.
+    func stillHashPersistent(udid: String, screenID: UInt32?) -> Int? {
+        if stillPreparedUdid != udid || ioClient == nil || preferredScreenID != screenID || descriptors.isEmpty {
+            do {
+                if ioClient != nil { stop() }
+                try prepareStill(udid: udid, screenID: screenID)
+                stillPreparedUdid = udid
+            } catch {
+                return nil
+            }
+        }
+        if let hash = frameStamp()?.hash { return hash }
+        // Surface may have been recycled after orientation/panel switch: re-wire once.
+        do {
+            stop()
+            try prepareStill(udid: udid, screenID: screenID)
+            stillPreparedUdid = udid
+            return frameStamp()?.hash
+        } catch {
+            return nil
+        }
+    }
+
     /// Hash the actual pixels feeding the stream on demand. H.264 packets
     /// change even when the screen is still. Never retain a recycled surface.
+    /// Masks out the top status-bar band (~6% of height) so clock/battery ticks
+    /// never trigger false-positive `observed` effects.
     func frameStamp() -> FrameStamp? {
         guard let descriptor = pickBestDescriptor(),
               let raw = descriptor.perform(NSSelectorFromString("framebufferSurface"))?.takeUnretainedValue()
@@ -105,14 +136,18 @@ actor FrameCapture {
         }
         guard IOSurfaceLock(surface, .readOnly, nil) == 0 else { return nil }
         defer { IOSurfaceUnlock(surface, .readOnly, nil) }
+        let width = IOSurfaceGetWidth(surface)
         let height = IOSurfaceGetHeight(surface)
-        let size = height * IOSurfaceGetBytesPerRow(surface)
-        guard size > 0, size <= IOSurfaceGetAllocSize(surface) else { return nil }
-        var hash = Hasher()
-        hash.combine(IOSurfaceGetWidth(surface))
-        hash.combine(height)
-        hash.combine(bytes: UnsafeRawBufferPointer(start: IOSurfaceGetBaseAddress(surface), count: size))
-        let digest = hash.finalize()
+        let bytesPerRow = IOSurfaceGetBytesPerRow(surface)
+        let size = height * bytesPerRow
+        guard size > 0, size <= IOSurfaceGetAllocSize(surface),
+              let digest = FrameHashMask.hashBGRA(
+                  baseAddress: IOSurfaceGetBaseAddress(surface),
+                  width: width,
+                  height: height,
+                  bytesPerRow: bytesPerRow,
+                  maskStatusBar: true
+              ) else { return nil }
         fingerprint = FrameStamp(surface: id, seed: seed, revision: revision, hash: digest)
         return fingerprint
     }
@@ -391,6 +426,7 @@ actor FrameCapture {
         fingerprint = nil
         lastSeeds.removeAll()
         ioClient = nil
+        stillPreparedUdid = nil
     }
 
     // MARK: - Helpers

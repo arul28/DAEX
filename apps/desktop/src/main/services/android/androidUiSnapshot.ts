@@ -16,9 +16,11 @@ import { runDeviceScript, type BootedDevice } from "./androidDeviceShell";
 import { AndroidEmulatorFailure } from "./androidEmulatorErrors";
 import {
   describeElementQuery,
+  detectAndroidWebDiagnostics,
   hasElementQuery,
   parseUiautomatorXml,
   pickElement,
+  type AndroidWebDiagnostics,
   type ParsedUiTree,
 } from "./androidUiTree";
 import { BRAND } from "../../../shared/brand";
@@ -152,13 +154,18 @@ export function createAndroidUiSnapshots(deps: AndroidUiSnapshotDeps) {
     signal.throwIfAborted();
     if (live) {
       invalidate(laneId);
+      const foregroundPackage = live.elements[0]?.packageName ?? null;
+      const webDiagnostics = detectAndroidWebDiagnostics(live.elements, foregroundPackage);
       // The root belongs to the active window. No dumpsys or cache reuse
       // is needed, even for an element action immediately after input.
-      return {
-        laneId, source: "ui-automation", capturedAt: now().toISOString(),
-        durationMs: Date.now() - startedAt, cached: false,
-        foregroundPackage: live.elements[0]?.packageName ?? null, ...geometry(live), ...live,
-      };
+      return Object.assign(
+        {
+          laneId, source: "ui-automation" as const, capturedAt: now().toISOString(),
+          durationMs: Date.now() - startedAt, cached: false,
+          foregroundPackage, ...geometry(live), ...live,
+        },
+        webDiagnostics ? { webDiagnostics } : {},
+      ) as AndroidUiSnapshot & { webDiagnostics?: AndroidWebDiagnostics };
     }
     const foreground = await readAndroidForeground(booted, signal, 4_000);
     assertAvailable(laneId);
@@ -198,18 +205,22 @@ export function createAndroidUiSnapshots(deps: AndroidUiSnapshotDeps) {
       }
     }
     tree ??= await dumpWithUiautomator(booted);
-    const result: AndroidUiSnapshot = {
-      laneId,
-      source,
-      capturedAt: now().toISOString(),
-      durationMs: Date.now() - startedAt,
-      cached: false,
-      width: tree.width,
-      height: tree.height,
-      foregroundPackage: foreground.foregroundPackage,
-      ...geometry(tree),
-      elements: tree.elements,
-    };
+    const webDiagnostics = detectAndroidWebDiagnostics(tree.elements, foreground.foregroundPackage);
+    const result: AndroidUiSnapshot & { webDiagnostics?: AndroidWebDiagnostics } = Object.assign(
+      {
+        laneId,
+        source,
+        capturedAt: now().toISOString(),
+        durationMs: Date.now() - startedAt,
+        cached: false,
+        width: tree.width,
+        height: tree.height,
+        foregroundPackage: foreground.foregroundPackage,
+        ...geometry(tree),
+        elements: tree.elements,
+      },
+      webDiagnostics ? { webDiagnostics } : {},
+    );
     assertAvailable(laneId);
     if (generation === generations.get(laneId)) {
       cache.set(laneId, { at: Date.now(), window: foreground.window, snapshot: result });

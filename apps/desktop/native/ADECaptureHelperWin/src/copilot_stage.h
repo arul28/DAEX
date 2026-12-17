@@ -280,6 +280,7 @@ class Stage {
     else if (c.type == "say") Say(c);
     else if (c.type == "ring") Ring(c.id, c.rect, c.label, c.tone);
     else if (c.type == "arrow") Arrow(c);
+    else if (c.type == "strokes") Strokes(c);
     else if (c.type == "ripple") Ripple(*c.at, c.tone);
     else if (c.type == "cursor") c.at ? Cursor(*c.at, c.seconds) : HideCursor();
     else if (c.type == "border") Border(c.border, c.display);
@@ -581,12 +582,101 @@ class Stage {
     if (count > kMaxAnnotations) Remove([&](const Sprite& s) { return &s == oldest; });
   }
 
+  void Strokes(const StageCommand& c) {
+    if (c.strokes.empty() || c.strokes.front().size() < 2) return;
+    int min_x = c.strokes.front().front().x;
+    int min_y = c.strokes.front().front().y;
+    int max_x = min_x;
+    int max_y = min_y;
+    for (const auto& stroke : c.strokes) {
+      for (const Point& p : stroke) {
+        min_x = std::min(min_x, p.x);
+        min_y = std::min(min_y, p.y);
+        max_x = std::max(max_x, p.x);
+        max_y = std::max(max_y, p.y);
+      }
+    }
+    const auto screen = ScreenAt(Point{(min_x + max_x) / 2, (min_y + max_y) / 2});
+    if (!screen) return;
+    const double s = screen->scale;
+    const RECT& b = screen->bounds;
+    const double line_w = std::clamp(c.stroke_width, 1.5, 24.0) * s;
+    const int pad = static_cast<int>(std::ceil(line_w * 2.0 + 10.0 * s));
+    const Box bounds{min_x, min_y, std::max(1, max_x - min_x), std::max(1, max_y - min_y)};
+    Box drawn = Grow(bounds, pad);
+    const int dl = std::max<int>(b.left, drawn.x);
+    const int dt = std::max<int>(b.top, drawn.y);
+    const int dr = std::min<int>(b.right, drawn.x + drawn.w);
+    const int db = std::min<int>(b.bottom, drawn.y + drawn.h);
+    drawn = Box{dl, dt, std::max(1, dr - dl), std::max(1, db - dt)};
+    Box hot = bounds;
+    Point close_at{std::clamp(max_x, static_cast<int>(b.left) + 12, static_cast<int>(b.right) - 12),
+                   std::clamp(min_y, static_cast<int>(b.top) + 12, static_cast<int>(b.bottom) - 12)};
+    std::optional<Words> words;
+    Box pill;
+    if (!c.label.empty()) {
+      words = Words::From(c.label, 14 * s, 420 * s);
+      pill = PillBox(*words, s);
+      pill.x = (min_x + max_x) / 2 - pill.w / 2;
+      const int above = min_y - pill.h - static_cast<int>(10 * s);
+      pill.y = above >= b.top + 6 ? above : max_y + static_cast<int>(10 * s);
+      pill = Inside(pill, b, 6);
+      drawn = Union(drawn, Grow(pill, 2));
+      hot = Union(hot, pill);
+      close_at = Point{pill.x + pill.w, pill.y};
+    }
+    const auto strokes = c.strokes;
+    const Tone tone = c.tone;
+    const bool moving = Moving();
+    Annotate(c.id, drawn, hot, close_at, 0.35, 0, [=](Gdiplus::Graphics& g, double age) {
+      const double arrive = moving ? Ease(age / 0.32) : 1.0;
+      Gdiplus::Pen outline(Gdiplus::Color(static_cast<BYTE>(std::lround(170 * arrive)), 0, 0, 0),
+                           static_cast<Gdiplus::REAL>(line_w + 3.0 * s));
+      outline.SetStartCap(Gdiplus::LineCapRound);
+      outline.SetEndCap(Gdiplus::LineCapRound);
+      outline.SetLineJoin(Gdiplus::LineJoinRound);
+      Gdiplus::Pen ink(Ink(tone, 0.94 * arrive), static_cast<Gdiplus::REAL>(line_w));
+      ink.SetStartCap(Gdiplus::LineCapRound);
+      ink.SetEndCap(Gdiplus::LineCapRound);
+      ink.SetLineJoin(Gdiplus::LineJoinRound);
+      for (const auto& stroke : strokes) {
+        if (stroke.size() < 2) continue;
+        std::vector<Gdiplus::PointF> pts;
+        pts.reserve(stroke.size());
+        for (const Point& p : stroke) {
+          pts.emplace_back(static_cast<Gdiplus::REAL>(p.x), static_cast<Gdiplus::REAL>(p.y));
+        }
+        g.DrawLines(&outline, pts.data(), static_cast<INT>(pts.size()));
+        g.DrawLines(&ink, pts.data(), static_cast<INT>(pts.size()));
+      }
+      if (words) Pill(g, *words, pill, tone, s);
+    });
+  }
+
   void Ring(const std::string& id, Box rect, const std::string& label, Tone tone) {
     const auto screen = ScreenAt(Point{rect.x + rect.w / 2, rect.y + rect.h / 2});
     if (!screen) return;
     const double s = screen->scale;
-    const Box target = Grow(rect, static_cast<int>(std::lround(7 * s)));
-    Box drawn = Grow(target, static_cast<int>(std::lround(22 * s)));
+    const RECT& b = screen->bounds;
+    const int margin = static_cast<int>(std::lround(10 * s));
+    const Box expanded = Grow(rect, static_cast<int>(std::lround(7 * s)));
+    const int safe_left = b.left + margin;
+    const int safe_top = b.top + margin;
+    const int safe_right = std::max(safe_left + 12, static_cast<int>(b.right) - margin);
+    const int safe_bottom = std::max(safe_top + 12, static_cast<int>(b.bottom) - margin);
+    const int min_side = std::min<int>(static_cast<int>(std::lround(12 * s)), std::min(safe_right - safe_left, safe_bottom - safe_top));
+    int clamped_left = std::clamp(expanded.x, safe_left, safe_right - min_side);
+    int clamped_top = std::clamp(expanded.y, safe_top, safe_bottom - min_side);
+    int clamped_right = std::clamp(expanded.x + expanded.w, clamped_left + min_side, safe_right);
+    int clamped_bottom = std::clamp(expanded.y + expanded.h, clamped_top + min_side, safe_bottom);
+    const Box target{clamped_left, clamped_top, clamped_right - clamped_left, clamped_bottom - clamped_top};
+    const int halo_pad = static_cast<int>(std::lround(22 * s));
+    Box drawn = Grow(target, halo_pad);
+    const int drawn_left = std::max<int>(b.left, drawn.x);
+    const int drawn_top = std::max<int>(b.top, drawn.y);
+    const int drawn_right = std::min<int>(b.right, drawn.x + drawn.w);
+    const int drawn_bottom = std::min<int>(b.bottom, drawn.y + drawn.h);
+    drawn = Box{drawn_left, drawn_top, std::max(1, drawn_right - drawn_left), std::max(1, drawn_bottom - drawn_top)};
     Box hot = target;
     Point close_at{target.x + target.w, target.y};
     std::optional<Words> words;
@@ -596,8 +686,8 @@ class Stage {
       pill = PillBox(*words, s);
       pill.x = target.x + target.w / 2 - pill.w / 2;
       const int above = target.y - pill.h - static_cast<int>(10 * s);
-      pill.y = above >= screen->bounds.top + 6 ? above : target.y + target.h + static_cast<int>(10 * s);
-      pill = Inside(pill, screen->bounds, 6);
+      pill.y = above >= b.top + 6 ? above : target.y + target.h + static_cast<int>(10 * s);
+      pill = Inside(pill, b, 6);
       drawn = Union(drawn, Grow(pill, 2));
       hot = Union(hot, pill);
       close_at = Point{pill.x + pill.w, pill.y};
@@ -611,9 +701,16 @@ class Stage {
       g.FillPath(&wash, shape.get());
       if (moving && age < kWave * kWaves) {
         const double wave = std::fmod(age, kWave) / kWave;
-        Gdiplus::Pen halo(Ink(tone, 0.32 * (1 - wave)), static_cast<Gdiplus::REAL>((2 + 18 * wave) * s));
+        Gdiplus::Pen halo(Ink(tone, 0.32 * (1 - wave)), static_cast<Gdiplus::REAL>((2 + 16 * wave) * s));
         g.DrawPath(&halo, shape.get());
       }
+      // Dual dark/light outer keyline rim keeps rings crisp on both light and dark UIs.
+      Gdiplus::Pen dark_rim(Gdiplus::Color(static_cast<BYTE>(std::lround(166 * arrive)), 0, 0, 0), static_cast<Gdiplus::REAL>(6.5 * s));
+      dark_rim.SetLineJoin(Gdiplus::LineJoinRound);
+      g.DrawPath(&dark_rim, shape.get());
+      Gdiplus::Pen light_rim(Gdiplus::Color(static_cast<BYTE>(std::lround(140 * arrive)), 255, 255, 255), static_cast<Gdiplus::REAL>(4.5 * s));
+      light_rim.SetLineJoin(Gdiplus::LineJoinRound);
+      g.DrawPath(&light_rim, shape.get());
       Glow(g, *shape, tone, 2.5, s, arrive);
       if (words) Pill(g, *words, pill, tone, s);
     });

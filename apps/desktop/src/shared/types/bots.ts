@@ -429,6 +429,7 @@ export type BotsCallMethod =
   /** Screen control (`screenControl.ts`): the state, and the person's pick from this computer's DAEX app. */
   | "getScreenControl"
   | "setScreenControl"
+  | "reviewScreenControl"
   | `chat.${string}`;
 
 export type BotsCallRequest = { botId: BotId; method: BotsCallMethod; args?: unknown };

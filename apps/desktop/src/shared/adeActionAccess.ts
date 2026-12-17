@@ -682,7 +682,7 @@ export const ADE_ACTION_ACCESS: AdeActionAccessTable = {
       "claim", "attachToChatSession", "deviceLease", "deviceLeaseRelease", "deviceCreate", "deviceAttach", "deviceStart",
       "deviceStop", "deviceDetach", "devicePromote", "deviceDelete", "deviceCleanup", "runTests", "startStream",
       "stopStream", "frame", "launch", "relaunchApp", "terminateApp", "uninstallApp", "openUrl",
-      "tap", "longPress", "typeText", "pressKey", "drag", "swipe", "scroll", "pressButton", "rotate", "setPosture", "duoAppStoreScreenshots", "addDuoSkill", "attachRenderProof", "requestRender", "renderAck", "renderComplete", "selectPoint",
+      "tap", "longPress", "typeText", "pressKey", "drag", "swipe", "scroll", "touch", "touchPath", "scrollToElement", "pressButton", "rotate", "setPosture", "duoAppStoreScreenshots", "addDuoSkill", "attachRenderProof", "requestRender", "renderAck", "renderComplete", "selectPoint",
       "inspectPoint", "findElement", "tapElement", "fillElement", "waitForElement",
       "assertVisible", "setAppearance", "setContentSize", "setAccessibilityOption",
       "setLocation", "clearLocation", "setPermission", "sendPushNotification", "setStatusBar",
@@ -699,13 +699,13 @@ export const ADE_ACTION_ACCESS: AdeActionAccessTable = {
   mac_desktop: {
     live: "all",
     read: [
-      "getStatus", "listWindows", "getStreamStatus",
+      "getStatus", "listWindows", "getStreamStatus", "watches",
     ],
     write: [
       "recheckPermissions", "requestPermission", "start", "stop", "open", "claimWindow",
       "releaseWindow", "quitApp", "focusWindow", "minimizeWindow", "closeWindow",
       "requestSharedDesktop", "observe", "click", "type", "press", "scroll", "drag", "move",
-      "wait", "screenshot", "startRecording", "stopRecording", "requestInputLease", "present",
+      "wait", "watch", "unwatch", "settle", "screenshot", "startRecording", "stopRecording", "requestInputLease", "present",
       "startStream", "stopStream", "takeControl", "returnControl", "renewLease", "setupWindows",
       "takeoverWindows", "useSharedDesktop",
     ],
@@ -743,7 +743,7 @@ export const ADE_ACTION_ACCESS: AdeActionAccessTable = {
       "setDeviceColor", "requestRender", "renderAck", "renderComplete", "attachRenderProof",
       // P1 agent suite.
       "installApp", "launchApp", "terminateApp", "uninstallApp", "openUrl", "longPress", "drag",
-      "scroll", "tapElement", "fillElement", "recordStart", "recordStop", "recordDelete",
+      "scroll", "tapElement", "fillElement", "scrollToElement", "touchPath", "recordStart", "recordStop", "recordDelete",
       "deviceLease", "deviceLeaseRelease", "setLocation", "setAppearance", "setPermission",
       "captureProofBundle", "setDeviceSetting",
       // P3 fold and Compose previews (a render writes images and files proof).

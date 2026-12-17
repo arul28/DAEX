@@ -274,6 +274,13 @@ export function buildAndroidSuitePlan(
       ...elementResult,
     };
   }
+  if (sub === "scroll-to") {
+    const maxSteps = readNumberOption(args, ["--max-scrolls", "--max-steps"]);
+    return {
+      ...androidAction("android scroll-to", "scrollToElement", { ...laneClaim(), query: readQuery(), ...(maxSteps == null ? {} : { maxSteps }) }, "android-element"),
+      ...elementResult,
+    };
+  }
   if (sub === "fill-element") {
     const noFocus = readFlag(args, ["--no-focus"]);
     // The query first: it claims `--text <value>`, and the value is `--value` or the positional.

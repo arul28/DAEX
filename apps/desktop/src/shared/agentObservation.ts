@@ -6,7 +6,10 @@
  * `ade` daemon) can import it.
  */
 
-import type { ComputerUseActionEffect } from "./types/agentObservation";
+import type {
+  AgentElementSnapshot,
+  ComputerUseActionEffect,
+} from "./types/agentObservation";
 
 /** Every observation id starts with this prefix, which handles encode. */
 export const AGENT_OBSERVATION_ID_PREFIX = "obs-";
@@ -182,6 +185,113 @@ export function keyEventsForAgentInput(input: string): {
 }
 
 /**
+ * True when a parsed key payload is a close-tab / close-window chord
+ * (`Meta+w`, `Cmd+W`, `Control+w`, with or without Shift). Valid page
+ * shortcuts like `Meta+k` or `Control+a` are unaffected.
+ */
+export function isWindowCloseKeyEvents(events: { down: Record<string, unknown> }): boolean {
+  const code = events.down.code;
+  if (code !== "KeyW") return false;
+  const modifiers = typeof events.down.modifiers === "number" ? events.down.modifiers : 0;
+  const hasPrimaryModifier = (modifiers & (2 | 4)) !== 0;
+  const hasAlt = (modifiers & 1) !== 0;
+  return hasPrimaryModifier && !hasAlt;
+}
+
+/** Fast initial poll cadence for browser and App Control wait loops. */
+export function agentWaitPollIntervalMs(elapsedMs: number): number {
+  if (elapsedMs < 350) return 40;
+  if (elapsedMs < 800) return 100;
+  if (elapsedMs < 2_000) return 250;
+  return 1_000;
+}
+
+export type ObservedHandleBinding = {
+  element: AgentElementSnapshot;
+  url?: string | null;
+  timeOrigin?: number | null;
+};
+
+/** Serializes an `ObservedHandleBinding` for atomic in-page pre-mutation verification inside `AGENT_DOM_COLLECTOR_FUNCTION`. */
+export function observedTargetBindingForCollector(observed: ObservedHandleBinding | null) {
+  if (!observed) return undefined;
+  return {
+    url: observed.url ?? null,
+    timeOrigin: typeof observed.timeOrigin === "number" && Number.isFinite(observed.timeOrigin) ? observed.timeOrigin : null,
+    tagName: observed.element.tagName ?? null,
+    role: observed.element.role ?? null,
+    testId: observed.element.testId ?? null,
+    href: observed.element.href ?? null,
+    label: observed.element.label ?? null,
+    text: observed.element.text ?? null,
+    context: observed.element.context ?? null,
+    framePath: observed.element.framePath ?? [],
+    shadowPath: observed.element.shadowPath ?? [],
+  };
+}
+
+/**
+ * Shared target-identity and reachability guard for browser and App Control
+ * actions. Enforces document binding (`url` + `timeOrigin`), element identity
+ * (including row/container `context` so recycled rows are rejected), and
+ * pointer reachability (including covered non-handle targets).
+ */
+export function verifyAgentElementTarget(
+  observed: ObservedHandleBinding | null,
+  current: AgentElementSnapshot,
+  options: {
+    pointer?: boolean;
+    reachable?: unknown;
+    blocker?: string | null;
+    currentUrl?: string | null;
+    currentTimeOrigin?: number | null;
+  } = {},
+): void {
+  if (observed) {
+    if (observed.url && options.currentUrl && observed.url !== options.currentUrl) {
+      throw new Error("The observed page URL changed since this handle was captured. Observe again before acting.");
+    }
+    if (
+      typeof observed.timeOrigin === "number"
+      && Number.isFinite(observed.timeOrigin)
+      && typeof options.currentTimeOrigin === "number"
+      && Number.isFinite(options.currentTimeOrigin)
+      && observed.timeOrigin !== options.currentTimeOrigin
+    ) {
+      throw new Error("The observed document reloaded since this handle was captured. Observe again before acting.");
+    }
+    if (options.pointer && options.reachable !== true) {
+      const blocker = typeof options.blocker === "string" && options.blocker.trim() ? options.blocker.trim() : null;
+      throw new Error(
+        blocker
+          ? `The observed control is covered by ${blocker}. Observe again before clicking.`
+          : "The observed control is covered or out of view. Observe again before clicking.",
+      );
+    }
+    const baseKeys = ["tagName", "role", "testId", "href", "label", "text"] as const;
+    if (
+      baseKeys.some((key) => (observed.element[key] ?? null) !== (current[key] ?? null))
+      || JSON.stringify(observed.element.framePath ?? []) !== JSON.stringify(current.framePath ?? [])
+      || JSON.stringify(observed.element.shadowPath ?? []) !== JSON.stringify(current.shadowPath ?? [])
+    ) {
+      throw new Error("The observed control changed. Observe again before acting.");
+    }
+    if ((observed.element.context ?? null) !== (current.context ?? null)) {
+      throw new Error("The observed control's row or container context changed (recycled or reordered item). Observe again before acting.");
+    }
+    return;
+  }
+  if (options.pointer && options.reachable === false) {
+    const blocker = typeof options.blocker === "string" && options.blocker.trim() ? options.blocker.trim() : null;
+    throw new Error(
+      blocker
+        ? `Matching element is covered by ${blocker} and cannot be clicked. Dismiss the covering element or scroll before clicking.`
+        : "Matching element is covered or out of view and cannot be clicked. Scroll or dismiss covering overlays before clicking.",
+    );
+  }
+}
+
+/**
  * In-page element collector. Evaluated through CDP `Runtime.evaluate` in the
  * target page (a browser tab, or an Electron renderer under App Control).
  *
@@ -202,6 +312,7 @@ function(inputArg) {
   const shouldSelect = input.select === true;
   const shouldClear = input.clear === true;
   const editableRequired = input.editableRequired === true;
+  const allowAmbiguousText = input.allowAmbiguousText === true;
   const inputProbeSalt = typeof input.inputProbeSalt === "string" && input.inputProbeSalt.length > 0
     ? input.inputProbeSalt
     : null;
@@ -212,10 +323,17 @@ function(inputArg) {
     "select",
     "textarea",
     "summary",
-    "[contenteditable='true']",
+    "[contenteditable]:not([contenteditable='false'])",
     "[role='button']",
     "[role='link']",
     "[role='menuitem']",
+    "[role='menuitemcheckbox']",
+    "[role='menuitemradio']",
+    "[role='option']",
+    "[role='row']",
+    "[role='treeitem']",
+    "[role='gridcell']",
+    "[role='textbox']",
     "[role='tab']",
     "[role='checkbox']",
     "[role='radio']",
@@ -306,35 +424,69 @@ function(inputArg) {
   // element can intersect the window and still miss this: only its edge shows,
   // or a scrolling list clips it, or something covers it. A click at its
   // center then hits whatever is there instead.
-  const centerReachable = (node, ctx) => {
+  const targetReachability = (node, ctx) => {
     const rect = rectFor(node, ctx);
-    if (!rect || rect.width <= 0 || rect.height <= 0) return false;
+    if (!rect || rect.width <= 0 || rect.height <= 0) return { reachable: false, blocker: "zero-size target" };
     const cx = rect.x + rect.width / 2;
     const cy = rect.y + rect.height / 2;
-    if (cx < 0 || cy < 0 || cx > window.innerWidth || cy > window.innerHeight) return false;
+    if (cx < 0 || cy < 0 || cx > window.innerWidth || cy > window.innerHeight) {
+      return { reachable: false, blocker: "outside the viewport" };
+    }
     const local = node.getBoundingClientRect();
     const root = typeof node.getRootNode === "function" ? node.getRootNode() : null;
     const hitter = root && typeof root.elementFromPoint === "function" ? root : node.ownerDocument;
-    if (!hitter || typeof hitter.elementFromPoint !== "function") return true;
+    if (!hitter || typeof hitter.elementFromPoint !== "function") return { reachable: true, blocker: null };
     const hit = hitter.elementFromPoint(local.x + local.width / 2, local.y + local.height / 2);
-    return Boolean(hit) && (hit === node || node.contains(hit));
+    if (!hit) return { reachable: false, blocker: "no hit target at center" };
+    if (hit === node || node.contains(hit)) return { reachable: true, blocker: null };
+    const tag = hit.tagName ? hit.tagName.toLowerCase() : "element";
+    const role = typeof hit.getAttribute === "function" ? hit.getAttribute("role") : null;
+    const label = labelFor(hit);
+    const sel = selectorFor(hit);
+    const parts = [role || tag, label ? JSON.stringify(label.slice(0, 60)) : null, sel ? "(" + sel + ")" : null].filter(Boolean);
+    return { reachable: false, blocker: parts.join(" ") || tag };
+  };
+  const centerReachable = (node, ctx) => targetReachability(node, ctx).reachable;
+  const findByIdInRoot = (node, id) => {
+    const root = typeof node.getRootNode === "function" ? node.getRootNode() : null;
+    if (root) {
+      if (typeof root.getElementById === "function") {
+        const found = root.getElementById(id);
+        if (found) return found;
+      } else if (typeof root.querySelector === "function") {
+        try {
+          const found = root.querySelector("#" + escapeIdent(id));
+          if (found) return found;
+        } catch {}
+      }
+    }
+    const doc = node.ownerDocument || document;
+    return doc && typeof doc.getElementById === "function" ? doc.getElementById(id) : null;
+  };
+  const findLabelForId = (node, id) => {
+    const selector = "label[for=\"" + quoteAttr(id) + "\"]";
+    const root = typeof node.getRootNode === "function" ? node.getRootNode() : null;
+    if (root && typeof root.querySelector === "function") {
+      try {
+        const found = root.querySelector(selector);
+        if (found) return found;
+      } catch {}
+    }
+    const doc = node.ownerDocument || document;
+    return doc && typeof doc.querySelector === "function" ? doc.querySelector(selector) : null;
   };
   const labelledByText = (node) => {
     const ids = normalizeText(node.getAttribute("aria-labelledby"));
     if (!ids) return "";
-    const doc = node.ownerDocument || document;
     return ids
       .split(/\s+/)
-      .map((id) => normalizeText(doc.getElementById(id)?.textContent))
+      .map((id) => normalizeText(findByIdInRoot(node, id)?.textContent))
       .filter(Boolean)
       .join(" ");
   };
   const labelFor = (node) => {
     const id = node.getAttribute("id");
-    const doc = node.ownerDocument || document;
-    const explicitLabel = id
-      ? normalizeText(doc.querySelector("label[for=\"" + quoteAttr(id) + "\"]")?.textContent)
-      : "";
+    const explicitLabel = id ? normalizeText(findLabelForId(node, id)?.textContent) : "";
     const implicitLabel = normalizeText(node.closest("label")?.textContent);
     return normalizeText(
       node.getAttribute("aria-label")
@@ -365,12 +517,76 @@ function(inputArg) {
     return String(node.value || "").slice(0, 300) || null;
   };
   const disabledFor = (node) => "disabled" in node ? Boolean(node.disabled) : null;
+  // The text a node shows, without what sits in an inert subtree inside it.
+  // innerText and textContent both include inert text, so a container holding
+  // a hidden panel would otherwise "contain" that panel's labels.
+  const hasInertInside = (node) => typeof node.querySelector === "function" && Boolean(node.querySelector("[inert]"));
+  const textOutsideInert = (node) => {
+    const doc = node.ownerDocument || document;
+    const walker = doc.createTreeWalker(node, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT, {
+      acceptNode: (current) => current.nodeType === Node.ELEMENT_NODE && current.hasAttribute("inert")
+        ? NodeFilter.FILTER_REJECT
+        : NodeFilter.FILTER_ACCEPT,
+    });
+    const view = doc.defaultView || window;
+    const parts = [];
+    for (let current = walker.nextNode(); current; current = walker.nextNode()) {
+      if (current.nodeType === Node.TEXT_NODE) {
+        parts.push(current.textContent || "");
+      } else if (current.tagName === "BR") {
+        parts.push(" ");
+      } else if (!String(view.getComputedStyle(current).display || "inline").startsWith("inline")) {
+        // A block starts a new line where it renders, as innerText reads it.
+        parts.push(" ");
+      }
+    }
+    return parts.join("");
+  };
+  const PRIMARY_CONTEXT_SELECTOR = "[role='row'],tr,li,[role='listitem'],[role='dialog'],[role='alertdialog'],dialog";
+  const FALLBACK_CONTEXT_SELECTOR = "article,section";
+  const extractContainerContext = (container, isSectionLike) => {
+    if (!container || container.nodeType !== Node.ELEMENT_NODE) return "";
+    const tag = container.tagName ? container.tagName.toLowerCase() : "";
+    const role = typeof container.getAttribute === "function" ? String(container.getAttribute("role") || "").toLowerCase() : "";
+    const isDialog = tag === "dialog" || role === "dialog" || role === "alertdialog";
+    if (isDialog || isSectionLike) {
+      const aria = normalizeText(
+        (typeof container.getAttribute === "function" ? container.getAttribute("aria-label") : "")
+        || labelledByText(container)
+      );
+      if (aria) return aria.slice(0, 140);
+      if (typeof container.querySelector === "function") {
+        const heading = container.querySelector("h1,h2,h3,h4,h5,h6,[role='heading']");
+        const headingText = heading ? normalizeText(heading.innerText || heading.textContent) : "";
+        if (headingText) return headingText.slice(0, 140);
+      }
+    }
+    const raw = hasInertInside(container) ? textOutsideInert(container) : (container.innerText || container.textContent);
+    return normalizeText(raw).slice(0, 140);
+  };
+  const contextFor = (node, label, text) => {
+    if (!node || !node.parentElement || typeof node.parentElement.closest !== "function") return null;
+    const selfLower = lowerText(label || text || "");
+    const trySelector = (selector, isSectionLike) => {
+      let current = node.parentElement;
+      for (let hops = 0; current && hops < 4; hops += 1) {
+        const container = typeof current.closest === "function" ? current.closest(selector) : null;
+        if (!container) return null;
+        const candidate = extractContainerContext(container, isSectionLike);
+        if (candidate && lowerText(candidate) !== selfLower) return candidate;
+        current = container.parentElement;
+      }
+      return null;
+    };
+    return trySelector(PRIMARY_CONTEXT_SELECTOR, false) || trySelector(FALLBACK_CONTEXT_SELECTOR, true) || null;
+  };
   const describe = (node, index, ctx) => {
     if (!node || node.nodeType !== Node.ELEMENT_NODE) return null;
     const rect = rectFor(node, ctx);
     if (!rect || rect.width <= 0 || rect.height <= 0) return null;
     const text = normalizeText(node.innerText || node.textContent).slice(0, 300) || null;
     const label = labelFor(node);
+    const context = contextFor(node, label, text);
     const tagName = node.tagName ? node.tagName.toLowerCase() : null;
     const ariaChecked = node.getAttribute("aria-checked");
     const mixed = ariaChecked === "mixed" || (node.type === "checkbox" && node.indeterminate);
@@ -382,6 +598,7 @@ function(inputArg) {
       role: node.getAttribute("role"),
       label,
       text,
+      ...(context ? { context } : {}),
       value: valueFor(node),
       placeholder: normalizeText(node.getAttribute("placeholder")).slice(0, 300) || null,
       selector: selectorFor(node),
@@ -440,11 +657,17 @@ function(inputArg) {
   };
   const focusKeyNow = () => focusKeyForNode(deepActiveElement());
   const NON_VALUE_INPUT_TYPES = { button: 1, submit: 1, reset: 1, image: 1, hidden: 1 };
+  const isContentEditableNode = (node) => {
+    if (!node || node.nodeType !== Node.ELEMENT_NODE) return false;
+    if (node.isContentEditable) return true;
+    const attr = typeof node.getAttribute === "function" ? node.getAttribute("contenteditable") : null;
+    return attr !== null && String(attr).toLowerCase() !== "false";
+  };
   const resolveEditableNode = (node) => {
     if (!node || node.nodeType !== Node.ELEMENT_NODE) return null;
-    if (node.isContentEditable) {
+    if (isContentEditableNode(node)) {
       let current = node;
-      for (let depth = 0; current.parentElement && current.parentElement.isContentEditable && depth < 64; depth += 1) {
+      for (let depth = 0; current.parentElement && isContentEditableNode(current.parentElement) && depth < 64; depth += 1) {
         current = current.parentElement;
       }
       return current;
@@ -545,7 +768,7 @@ function(inputArg) {
   };
   const contexts = [];
   const collectContexts = (root, doc, win, offsetX, offsetY, framePath, shadowPath, depth) => {
-    if (!root || typeof root.querySelectorAll !== "function" || depth > 4) return;
+    if (!root || typeof root.querySelectorAll !== "function" || depth > 8) return;
     const ctx = { root, doc, win, offsetX, offsetY, framePath, shadowPath };
     contexts.push(ctx);
     for (const host of Array.from(root.querySelectorAll("*"))) {
@@ -625,6 +848,13 @@ function(inputArg) {
     }
     return (hash >>> 0).toString(16) + ":" + text.length;
   };
+  const timeOrigin = typeof performance !== "undefined" && Number.isFinite(performance.timeOrigin)
+    ? performance.timeOrigin
+    : null;
+  const viewportMetrics = {
+    width: window.innerWidth,
+    devicePixelRatio: typeof window.devicePixelRatio === "number" && window.devicePixelRatio > 0 ? window.devicePixelRatio : null
+  };
   const snapshot = {
     url: location.href,
     title: document.title,
@@ -634,7 +864,8 @@ function(inputArg) {
     elementCount: stable.length,
     elements,
     focusKey: focusKeyNow(),
-    textKey: textKeyNow()
+    textKey: textKeyNow(),
+    ...(timeOrigin != null ? { timeOrigin } : {})
   };
 
   const findBySelector = (selector) => {
@@ -660,42 +891,13 @@ function(inputArg) {
     }
     return null;
   };
-  // The text a node shows, without what sits in an inert subtree inside it.
-  // innerText and textContent both include inert text, so a container holding
-  // a hidden panel would otherwise "contain" that panel's labels.
-  const hasInertInside = (node) => typeof node.querySelector === "function" && Boolean(node.querySelector("[inert]"));
-  const textOutsideInert = (node) => {
-    const doc = node.ownerDocument || document;
-    const walker = doc.createTreeWalker(node, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT, {
-      acceptNode: (current) => current.nodeType === Node.ELEMENT_NODE && current.hasAttribute("inert")
-        ? NodeFilter.FILTER_REJECT
-        : NodeFilter.FILTER_ACCEPT,
-    });
-    const view = doc.defaultView || window;
-    const parts = [];
-    for (let current = walker.nextNode(); current; current = walker.nextNode()) {
-      if (current.nodeType === Node.TEXT_NODE) {
-        parts.push(current.textContent || "");
-      } else if (current.tagName === "BR") {
-        parts.push(" ");
-      } else if (!String(view.getComputedStyle(current).display || "inline").startsWith("inline")) {
-        // A block starts a new line where it renders, as innerText reads it.
-        parts.push(" ");
-      }
-    }
-    // Inline pieces join with nothing between them, as they render: a word
-    // split by inline markup ("Re<b>start</b>") stays one word, while a <br>
-    // or a block break still separates words.
-    return parts.join("");
-  };
   // What a control declares as its name, not the text of what it contains.
   const declaredText = (node) => {
     const id = node.getAttribute("id");
-    const doc = node.ownerDocument || document;
     return lowerText([
       node.getAttribute("aria-label"),
       labelledByText(node),
-      id ? doc.querySelector("label[for=\"" + quoteAttr(id) + "\"]")?.textContent : null,
+      id ? findLabelForId(node, id)?.textContent : null,
       node.closest("label")?.textContent,
       node.getAttribute("placeholder"),
       node.getAttribute("title"),
@@ -729,8 +931,7 @@ function(inputArg) {
   // without these a --text-match "lane name" resolved to the list container
   // whose combined text merely included the string, and the click landed on
   // whatever row sat under the container's center.
-  const clickableSelector = interactiveSelector
-    + ",[role='option'],[role='row'],[role='treeitem'],[role='gridcell'],[role='menuitemcheckbox'],[role='menuitemradio']";
+    const clickableSelector = interactiveSelector;
   const ownText = (node) => lowerText(node.innerText || node.textContent || "");
   const ownTextShown = (node) => hasInertInside(node) ? lowerText(textOutsideInert(node)) : ownText(node);
   const elementDepth = (node) => {
@@ -808,28 +1009,61 @@ function(inputArg) {
         for (const raw of Array.from(ctx.root.querySelectorAll(clickableSelector))) addCandidate(raw, ctx);
       }
     }
-    // One pass over the controls: the most specific exact match wins, and the
-    // smallest control whose combined text merely includes the needle is the
-    // bound for the text search below.
+    // One pass over the controls: exact matches win (rejecting ambiguous
+    // sibling ties unless allowAmbiguousText is set), and the smallest control
+    // whose combined text merely includes the needle is the bound for the text
+    // search below.
+    const describeAmbiguous = (matches) => {
+      const items = matches.slice(0, 4).map((m, idx) => {
+        const tag = m.node.tagName ? m.node.tagName.toLowerCase() : "element";
+        const role = typeof m.node.getAttribute === "function" ? m.node.getAttribute("role") : null;
+        const lbl = labelFor(m.node) || ownTextShown(m.node);
+        const ctxText = contextFor(m.node, lbl, ownTextShown(m.node));
+        const sel = selectorFor(m.node);
+        return (idx + 1) + ") " + (role || tag)
+          + (lbl ? " " + JSON.stringify(lbl.slice(0, 40)) : "")
+          + (ctxText ? " in [" + ctxText.slice(0, 60) + "]" : "")
+          + (sel ? " (" + sel + ")" : "");
+      });
+      const extra = matches.length > 4 ? " (and " + (matches.length - 4) + " more)" : "";
+      return "Ambiguous text match for " + JSON.stringify(text) + ": " + matches.length
+        + " visible controls match: " + items.join("; ") + extra
+        + ". Use observe + --handle, or narrow with --selector.";
+    };
+    const innermostEntries = (list) => list.filter((entry) => !list.some(
+      (other) => other.node !== entry.node && typeof entry.node.contains === "function" && entry.node.contains(other.node)
+    ));
     let exactBest = null;
+    const exactMatches = [];
     let includesBest = null;
     for (const entry of candidates) {
       if (!searchableText(entry.node).includes(needle)) continue;
       const hay = searchableTextShown(entry.node);
       if (!hay.includes(needle)) continue;
+      const exactLabel = lowerText(labelFor(entry.node)) === needle;
+      const exactOwn = ownTextShown(entry.node) === needle;
+      const exactDeclared = declaredText(entry.node) === needle;
+      const isExact = hay === needle || exactLabel || exactOwn || exactDeclared;
       const score = {
-        exact: hay === needle,
+        exact: isExact,
         length: ownText(entry.node).length,
         depth: elementDepth(entry.node),
         area: elementArea(entry.node, entry.ctx),
       };
       if (score.exact) {
+        exactMatches.push(entry);
         if (!exactBest || betterTextMatch(score, exactBest.score)) exactBest = { entry, score };
       } else if (!includesBest || betterTextMatch(score, includesBest.score)) {
         includesBest = { entry, score };
       }
     }
-    if (exactBest) return exactBest.entry;
+    if (exactMatches.length > 0) {
+      const leafExact = innermostEntries(exactMatches);
+      if (leafExact.length > 1 && !allowAmbiguousText) {
+        return { error: describeAmbiguous(leafExact) };
+      }
+      return leafExact[0] || exactBest.entry;
+    }
     // The smallest visible element whose own text carries the needle, then the
     // closest clickable ancestor of that text. When a control already includes
     // the needle, scan only that control's subtree: a wait loop polls this
@@ -838,6 +1072,7 @@ function(inputArg) {
     // role=option row within the list container.
     const smallestShownText = (roots) => {
       let best = null;
+      let exactTies = [];
       for (const root of roots) {
         const scoped = root.node instanceof Document
           ? root.node.querySelectorAll("body *")
@@ -849,18 +1084,32 @@ function(inputArg) {
           const value = ownTextShown(node);
           if (!value.includes(needle)) continue;
           const depth = elementDepth(node);
+          if (value === needle) exactTies.push({ node, ctx: root.ctx });
           if (!best || value.length < best.length || (value.length === best.length && depth > best.depth)) {
             best = { node, ctx: root.ctx, length: value.length, depth };
           }
         }
       }
-      return best;
+      return best ? { ...best, exactTies } : null;
     };
     const wholePage = () => scopes || contexts.map((ctx) => ({ node: ctx.root, ctx }));
     let textBest = smallestShownText(includesBest
       ? [{ node: includesBest.entry.node, ctx: includesBest.entry.ctx }]
       : wholePage());
     if (textBest) {
+      if (!allowAmbiguousText && textBest.exactTies && textBest.exactTies.length > 1) {
+        const tieClickables = [];
+        const seenClickable = new Set();
+        for (const tie of textBest.exactTies) {
+          const clickable = closestClickable(tie.node, tie.ctx) || tie.node;
+          if (!seenClickable.has(clickable)) {
+            seenClickable.add(clickable);
+            tieClickables.push({ node: clickable, ctx: tie.ctx });
+          }
+        }
+        const distinctTies = innermostEntries(tieClickables);
+        if (distinctTies.length > 1) return { error: describeAmbiguous(distinctTies) };
+      }
       const clickable = closestClickable(textBest.node, textBest.ctx);
       if (clickable) return { node: clickable, ctx: textBest.ctx };
     }
@@ -925,35 +1174,67 @@ function(inputArg) {
   const inputState = inputProbeSalt
     ? privateInputStateFor(resolveEditableNode(target) || deepActiveElement(), inputProbeSalt)
     : undefined;
+  const preDescribedTarget = target ? describe(target, 0, targetContext) : null;
+  const expectedTarget = input.expectedTarget && typeof input.expectedTarget === "object" ? input.expectedTarget : null;
+  if (preDescribedTarget && expectedTarget) {
+    if (expectedTarget.url && snapshot.url && expectedTarget.url !== snapshot.url) {
+      return { snapshot, target: preDescribedTarget, error: "The observed page URL changed since this handle was captured. Observe again before acting." };
+    }
+    if (
+      typeof expectedTarget.timeOrigin === "number"
+      && Number.isFinite(expectedTarget.timeOrigin)
+      && typeof snapshot.timeOrigin === "number"
+      && Number.isFinite(snapshot.timeOrigin)
+      && expectedTarget.timeOrigin !== snapshot.timeOrigin
+    ) {
+      return { snapshot, target: preDescribedTarget, error: "The observed document reloaded since this handle was captured. Observe again before acting." };
+    }
+    const normStr = (value) => (typeof value === "string" && value.trim() ? value.trim() : null);
+    const baseKeys = ["tagName", "role", "testId", "href", "label", "text"];
+    const changed = baseKeys.some((key) => normStr(expectedTarget[key]) !== normStr(preDescribedTarget[key]))
+      || JSON.stringify(expectedTarget.framePath || []) !== JSON.stringify(preDescribedTarget.framePath || [])
+      || JSON.stringify(expectedTarget.shadowPath || []) !== JSON.stringify(preDescribedTarget.shadowPath || []);
+    if (changed) {
+      return { snapshot, target: preDescribedTarget, error: "The observed control changed. Observe again before acting." };
+    }
+    if (normStr(expectedTarget.context) !== normStr(preDescribedTarget.context)) {
+      return { snapshot, target: preDescribedTarget, error: "The observed control's row or container context changed (recycled or reordered item). Observe again before acting." };
+    }
+  }
   if (target && shouldFocus) {
-    const tagName = target.tagName ? target.tagName.toLowerCase() : "";
-    const editable = target.isContentEditable
-      || tagName === "input"
-      || tagName === "textarea"
-      || tagName === "select";
+    const editableNode = resolveEditableNode(target);
+    const editable = Boolean(editableNode);
     const readOnly = "readOnly" in target ? Boolean(target.readOnly) : false;
-    const disabled = "disabled" in target ? Boolean(target.disabled) : false;
+    const disabled = ("disabled" in target ? Boolean(target.disabled) : false)
+      || (typeof target.getAttribute === "function" && target.getAttribute("aria-disabled") === "true");
     if (editableRequired && (!editable || readOnly || disabled)) {
       return { snapshot, target: null, error: "Matching element is not editable." };
     }
     if (typeof target.focus === "function") target.focus({ preventScroll: true });
-    if (shouldSelect && typeof target.select === "function") target.select();
+    if (shouldSelect && typeof target.select === "function") {
+      try {
+        target.select();
+      } catch {}
+    }
     if (shouldClear) {
       if ("value" in target) {
         target.value = "";
         target.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "deleteContentBackward" }));
         target.dispatchEvent(new Event("change", { bubbles: true }));
-      } else if (target.isContentEditable) {
+      } else if (isContentEditableNode(target)) {
         target.textContent = "";
         target.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "deleteContentBackward" }));
       }
     }
   }
-  const describedTarget = target ? describe(target, 0, targetContext) : null;
+  const describedTarget = target ? (shouldFocus && shouldClear ? describe(target, 0, targetContext) : (preDescribedTarget || describe(target, 0, targetContext))) : null;
+  const reachability = describedTarget ? targetReachability(target, targetContext) : null;
   return {
     readyState: document.readyState,
     snapshot,
+    viewportMetrics,
     target: describedTarget,
+    ...(shouldClear && preDescribedTarget ? { preClearTarget: preDescribedTarget } : {}),
     // What the locate itself did before any input was sent: it may have
     // focused the target and scrolled it into view. The action-effect check
     // reads these so neither counts as the action's effect.
@@ -961,7 +1242,8 @@ function(inputArg) {
     scrolledIntoView,
     // After any scroll: false when input at the target's center would still
     // miss it, so a click there cannot be called a hit.
-    targetReachable: describedTarget ? centerReachable(target, targetContext) : undefined,
+    targetReachable: reachability ? reachability.reachable : undefined,
+    targetBlocker: reachability ? reachability.blocker : undefined,
     ...(inputProbeSalt ? { inputState } : {}),
     error: locate && !describedTarget ? "No matching element was found." : null
   };

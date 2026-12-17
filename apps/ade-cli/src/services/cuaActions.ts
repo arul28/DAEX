@@ -17,7 +17,7 @@ const methods: Record<string, Record<string, string>> = {
   android_emulator: { drag: "swipe", tap: "tap", "tap-element": "tapElement", type: "sendText", key: "pressKey" },
 };
 
-type Step = { action: string; args: Fields; segments?: Fields[] };
+type Step = { action: string; args: Fields };
 
 // Validate the entire plan before input. Only the outer call chooses a
 // surface, device and caller. Steps cannot carry routing or policy options.
@@ -49,15 +49,18 @@ function parseSteps(domain: string, steps: unknown): Step[] {
       if (domain === "built_in_browser" || domain === "app_control") {
         return make({ ...from, toX: to.x, toY: to.y, dragPath: path, coordinateSpace: "viewport" });
       }
-      // Native endpoints expose straight strokes. Keep the path one logical
-      // step and check the foreground between segments.
-      const segments = path.slice(1).map((end, at) => {
-        const start = path[at]!;
-        if (domain === "mac_desktop") return { from: start, to: end, durationMs: 80 };
-        if (domain === "ios_simulator") return { startX: start.x, startY: start.y, endX: end.x, endY: end.y, durationMs: 80 };
-        return { fromX: start.x, fromY: start.y, toX: end.x, toY: end.y, durationMs: 80 };
-      });
-      return { ...make(segments[0]!), segments };
+      if (domain === "mac_desktop") {
+        const durationMs = Math.max(80, Math.min(2_000, (path.length - 1) * 40));
+        return make(path.length > 2 ? { from, to, path, durationMs } : { from, to, durationMs: 80 });
+      }
+      if (domain === "ios_simulator" || domain === "android_emulator") {
+        if (path.length > 2) {
+          return { action: "touchPath", args: { points: path, durationMs: Math.max(120, Math.min(2_500, (path.length - 1) * 40)) } };
+        }
+        return domain === "ios_simulator"
+          ? make({ startX: from.x, startY: from.y, endX: to.x, endY: to.y, durationMs: 120 })
+          : make({ fromX: from.x, fromY: from.y, toX: to.x, toY: to.y, durationMs: 120 });
+      }
     }
     if (action === "type" && only("text") && string("text")) return make(args);
     if ((action === "key" || action === "press") && only("key") && string("key")) return make(args);
@@ -90,6 +93,7 @@ function elements(observation: Fields): Fields[] {
 function screen(observation: Fields, previous?: Baseline, known = previous) {
   const entries = new Map<string, Entry>();
   const targets = new Map<string, Fields>();
+  const rawHandles = new Map<string, Fields | null>();
   const added: Fields[] = [], changed: Fields[] = [];
   const seen = new Map<string, number>();
   const next = ++generation;
@@ -110,6 +114,9 @@ function screen(observation: Fields, previous?: Baseline, known = previous) {
     const alias = live?.digest === digest ? live.ref : `cua-${epoch}-${next}-${entries.size}`;
     entries.set(id, { digest, ref: alias });
     targets.set(alias, element);
+    if (typeof handle === "string" && handle) {
+      rawHandles.set(handle, rawHandles.has(handle) ? null : element);
+    }
     if (old?.digest !== digest || old.ref !== alias) {
       (old ? changed : added).push({ ...(old ? { previousRef: old.ref } : {}), ...data, ...(handle ? { handle: alias } : { ref: alias }) });
     }
@@ -130,17 +137,21 @@ function screen(observation: Fields, previous?: Baseline, known = previous) {
     } : {}),
     generation: baseline.generation, frameHash, unchanged, added, changed, removed,
     ...(observation.cached === true ? { cached: true, capturedAt: observation.capturedAt } : {}) };
-  return { baseline, diff, targets };
+  return { baseline, diff, targets, rawHandles };
 }
 
-function guard(observation: Fields, web: boolean, allowEmpty = false) {
+function guard(observation: Fields, web: boolean, allowEmpty = false, allowIncomplete = false) {
   if (web) {
     if (typeof observation.batchGuard !== "string") throw new Error("This target does not support guarded batches.");
     const [document, url, dialogs] = JSON.parse(observation.batchGuard);
     return { document, url, dialogs, target: observation.tabId ?? observation.cdpTargetId };
   }
-  if (observation.truncated || (Array.isArray(observation.stalledApps) && observation.stalledApps.length)
-      || (Array.isArray(observation.providers) && observation.providers.some((p) => record(p) && p.truncated))) {
+  const incomplete = Boolean(
+    observation.truncated
+    || (Array.isArray(observation.stalledApps) && observation.stalledApps.length)
+    || (Array.isArray(observation.providers) && observation.providers.some((p) => record(p) && p.truncated)),
+  );
+  if (incomplete && !allowIncomplete) {
     throw new Error("Incomplete accessibility tree. Observe and continue one step at a time.");
   }
   const nodes = elements(observation);
@@ -287,23 +298,56 @@ export async function runCuaAction(runtime: CuaRuntime, caller: string, call: Fi
         const treeRevision = hash([screen(tree).baseline.frameHash, observation.revision, observation.batchGuard,
           observation.foreground, observation.screen, observation.viewport, observation.display, dom?.text, dom?.textPreview,
           mobile && [observation.width, observation.height]]);
+        const incompleteTree = Boolean(
+          observation.truncated
+          || (Array.isArray(observation.stalledApps) && observation.stalledApps.length > 0)
+          || (Array.isArray(observation.providers) && observation.providers.some((p) => record(p) && p.truncated === true)),
+        );
         return { treeRevision, revision: hash([treeRevision, frameHash]),
-          elements: elements(observation), guard: guard(observation, web, true) };
+          elements: elements(observation), guard: guard(observation, web, true, true), incompleteTree };
       },
     });
     return { domain, action, result };
   }
-  const resolve = (args: Fields, current: ReturnType<typeof screen>) => {
+  const resolve = (args: Fields, current: ReturnType<typeof screen>, prior?: Baseline) => {
     // Validate every endpoint against the same authorized snapshot before
     // dispatching anything. A stale drop target must also prevent drag start.
     const lookup = (alias: unknown, field: "ref" | "handle") => {
-      if (typeof alias !== "string" || (!isAlias(alias) && !(batch && alias.startsWith("obs-")))) return alias;
-      const element = current.targets.get(alias);
-      if (!element?.[field] || (field === "ref"
-          && Array.from(current.targets.values()).filter((node) => node.ref === element.ref).length !== 1)) {
-        throw new Error("Stale or ambiguous element ref. Observe again before acting.");
+      if (typeof alias !== "string") return alias;
+      if (isAlias(alias)) {
+        const element = current.targets.get(alias);
+        if (!element?.[field] || (field === "ref"
+            && Array.from(current.targets.values()).filter((node) => node.ref === element.ref).length !== 1)) {
+          throw new Error("Stale or ambiguous element ref. Observe again before acting.");
+        }
+        return element[field];
       }
-      return element[field];
+      if (batch && field === "handle" && alias.startsWith("obs-")) {
+        const direct = current.rawHandles.get(alias);
+        if (direct && typeof direct.handle === "string") return direct.handle;
+        if (direct === null) throw new Error("Stale or ambiguous element ref. Observe again before acting.");
+        if (prior && prior.surface === current.baseline.surface
+            && (prior.document == null || prior.document === current.baseline.document)) {
+          let matchedKey: string | null = null;
+          for (const [id, entry] of prior.entries) {
+            if (entry.ref === alias) {
+              if (matchedKey != null) throw new Error("Stale or ambiguous element ref. Observe again before acting.");
+              matchedKey = id;
+            }
+          }
+          if (matchedKey != null) {
+            const oldEntry = prior.entries.get(matchedKey)!;
+            const liveEntry = current.baseline.entries.get(matchedKey);
+            const liveEl = liveEntry ? current.targets.get(liveEntry.ref) : undefined;
+            if (!liveEntry || liveEntry.digest !== oldEntry.digest || typeof liveEl?.handle !== "string") {
+              throw new Error("Stale or ambiguous element ref. Observe again before acting.");
+            }
+            return liveEl.handle;
+          }
+        }
+        return alias;
+      }
+      return alias;
     };
     const resolved = { ...args };
     for (const key of ["handle", "toHandle"]) {
@@ -388,52 +432,52 @@ export async function runCuaAction(runtime: CuaRuntime, caller: string, call: Fi
     const stepNumber = completed + 1;
     try {
       if (signal?.aborted) return finish("disconnected", { stoppedAt: completed + 1 });
-      const args: Fields = presses ? { handle: presses[completed], guardedPress: true } : resolve(step.args, current);
+      const args: Fields = presses ? { handle: presses[completed], guardedPress: true } : resolve(step.args, current, previous);
       if (windowScoped && step.action === "type") {
         const focused = elements(observation).find((node) => node.focused && node.windowId === input.windowId);
         if (!focused?.handle) throw new Error("No focused field in the requested window.");
         args.target = { handle: focused.handle, windowId: input.windowId };
       }
-      const segments = step.segments ?? [args];
-      for (const [index, segment] of segments.entries()) {
-        if (signal?.aborted) return finish("disconnected", { stoppedAt: completed + 1, doNotReplay: true });
-        if (domain === "mac_desktop") {
-          for (const endpoint of step.segments ? [segment.from, segment.to] : [segment]) {
-            if (!record(endpoint)) continue;
-            if (windowScoped && step.segments) endpoint.windowId = input.windowId;
-            if (input.local === true && endpoint.x != null && endpoint.y != null) endpoint.local = true;
-          }
+      if (domain === "mac_desktop") {
+        const endpoints: unknown[] = [args];
+        if (record(args.from)) endpoints.push(args.from);
+        if (record(args.to)) endpoints.push(args.to);
+        if (Array.isArray(args.path)) endpoints.push(...args.path);
+        for (const endpoint of endpoints) {
+          if (!record(endpoint)) continue;
+          if (windowScoped && Array.isArray(args.path)) endpoint.windowId = input.windowId;
+          if (input.local === true && endpoint.x != null && endpoint.y != null) endpoint.local = true;
         }
-        const result = await send(step.action, { ...base, ...segment,
-          ...(web ? { batchGuard: observation.batchGuard, includeScreenshot: false, includeDiagnostics: false,
-            ...(segment.dragPath ? { waitAfterMs: 0 } : {}) } : {}) });
-        if (record(result.effect) && result.effect.status === "waiting_for_approval") {
-          return finish("waiting_for_approval", { stoppedAt: completed + 1, doNotReplay: true, effect: result.effect,
-            approval: result.approval ?? result.navigationApproval, status: result.status });
-        }
-        if (result.ok === false || result.success === false || result.focus === "none") {
-          return finish("refused", { stoppedAt: completed + 1, effect: result.effect, reason: result.reason ?? result.message });
-        }
-        const last = index === segments.length - 1;
-        if (last) completed++;
-        if (signal?.aborted) return finish("disconnected", { stoppedAt: last ? completed : completed + 1, doNotReplay: true });
-        if (presses && result.silent !== true) throw new Error("Driver did not confirm guarded press.");
-        if (presses && completed < plan.length) {
-          timings.push(Math.round(performance.now() - started));
-          continue;
-        }
-        const after = !mobile && record(result.observation) ? result.observation : await read();
-        current = screen(after, current.baseline);
-        observation = after;
-        if (last) timings.push(Math.round(performance.now() - started));
-        const check = performance.now();
-        const actual = guard(observation, web);
-        const nativeDialogs = web && Array.isArray(result.batchDialogs) ? result.batchDialogs : [];
-        const changed = nativeDialogs.length > 0 || JSON.stringify(actual) !== JSON.stringify(expected);
-        const guardMs = performance.now() - check;
-        if (changed && completed < plan.length) {
-          return finish("guard", { stoppedAt: completed + 1, doNotReplay: true, dialogs: [...newDialogs(actual.dialogs), ...nativeDialogs], guardMs });
-        }
+        if (input.local === true && Array.isArray(args.path)) args.local = true;
+      }
+      const result = await send(step.action, { ...base, ...args,
+        ...(web ? { batchGuard: observation.batchGuard, includeScreenshot: false, includeDiagnostics: false,
+          ...(args.dragPath ? { waitAfterMs: 0 } : {}) } : {}) });
+      if (record(result.effect) && result.effect.status === "waiting_for_approval") {
+        return finish("waiting_for_approval", { stoppedAt: completed + 1, doNotReplay: true, effect: result.effect,
+          approval: result.approval ?? result.navigationApproval, status: result.status });
+      }
+      if (result.ok === false || result.success === false || result.focus === "none") {
+        return finish("refused", { stoppedAt: completed + 1, effect: result.effect, reason: result.reason ?? result.message });
+      }
+      completed++;
+      if (signal?.aborted) return finish("disconnected", { stoppedAt: completed, doNotReplay: true });
+      if (presses && result.silent !== true) throw new Error("Driver did not confirm guarded press.");
+      if (presses && completed < plan.length) {
+        timings.push(Math.round(performance.now() - started));
+        continue;
+      }
+      const after = !mobile && record(result.observation) ? result.observation : await read();
+      current = screen(after, current.baseline);
+      observation = after;
+      timings.push(Math.round(performance.now() - started));
+      const check = performance.now();
+      const actual = guard(observation, web);
+      const nativeDialogs = web && Array.isArray(result.batchDialogs) ? result.batchDialogs : [];
+      const changed = nativeDialogs.length > 0 || JSON.stringify(actual) !== JSON.stringify(expected);
+      const guardMs = performance.now() - check;
+      if (changed && completed < plan.length) {
+        return finish("guard", { stoppedAt: completed + 1, doNotReplay: true, dialogs: [...newDialogs(actual.dialogs), ...nativeDialogs], guardMs });
       }
     } catch (error) {
       if (presses && !signal?.aborted) {

@@ -18,23 +18,54 @@ public enum LaneShortcut {
     public enum Plan: Equatable {
         /// Post the key to the process.
         case keys
-        /// Press the lane window's own close button.
+        /// Press the lane window's own close button (single-tab or non-tabbed window).
         case closeLaneWindow
+        /// Close only the active tab on a multi-tab window (never click the window's red close button).
+        case closeActiveTab
         /// The lane launched the app and holds all of its windows: ask it to quit.
         case quitLaneApp
         /// The app is the user's, or has windows outside the lane: refuse.
         case refuseQuit
     }
 
-    public static func plan(key: String, modifiers: [String], appBelongsToLane: Bool) -> Plan {
+    public static func hasCommandModifier(_ modifiers: [String]) -> Bool {
+        !Set(modifiers.map { $0.lowercased() }).isDisjoint(with: ["cmd", "command", "meta"])
+    }
+
+    public static func plan(
+        key: String,
+        modifiers: [String],
+        appBelongsToLane: Bool,
+        hasMultipleTabs: Bool = false
+    ) -> Plan {
         let names = Set(modifiers.map { $0.lowercased() })
         let commandOnly = !names.isDisjoint(with: ["cmd", "command", "meta"])
             && names.isDisjoint(with: ["shift", "option", "alt", "control", "ctrl"])
         guard commandOnly, key.count == 1 else { return .keys }
         switch key.uppercased() {
-        case "W": return .closeLaneWindow
+        case "W": return hasMultipleTabs ? .closeActiveTab : .closeLaneWindow
         case "Q": return appBelongsToLane ? .quitLaneApp : .refuseQuit
         default: return .keys
         }
+    }
+
+    /// Refuses Command shortcuts aimed at an inactive app or unfocused responder
+    /// so posting to a background process never triggers macOS `NSBeep`.
+    public static func commandShortcutRefusal(
+        key: String,
+        modifiers: [String],
+        appIsActive: Bool,
+        windowIsFocusedInLane: Bool,
+        hasKeyResponder: Bool
+    ) -> DriverError? {
+        guard hasCommandModifier(modifiers) else { return nil }
+        guard appIsActive, windowIsFocusedInLane, hasKeyResponder else {
+            let label = key.count == 1 ? key.uppercased() : key
+            return DriverError(
+                code: DriverErrorCode.focusRequired,
+                message: "⌘\(label) requires an active, focused control in the lane window (sending Command shortcuts to an inactive or unfocused responder triggers macOS error beeps). Click the target window or control first."
+            )
+        }
+        return nil
     }
 }

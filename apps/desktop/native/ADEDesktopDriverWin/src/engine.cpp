@@ -924,6 +924,22 @@ Json Engine::screenshot(const Json& req) {
   out["filePath"] = narrow(path);
   out["width"] = lane->still.latest.width;
   out["height"] = lane->still.latest.height;
+  if (only) {
+    WinInfo info;
+    if (describeWindow(only, info)) {
+      const int ww = static_cast<int>(info.frame.right - info.frame.left);
+      const int wh = static_cast<int>(info.frame.bottom - info.frame.top);
+      if (ww > 0 && wh > 0) {
+        out["windowWidth"] = ww;
+        out["windowBounds"] = Json::Object{
+            {"x", static_cast<int>(info.frame.left)},
+            {"y", static_cast<int>(info.frame.top)},
+            {"width", ww},
+            {"height", wh},
+        };
+      }
+    }
+  }
   out["capturedAt"] = isoNow();
   return out;
 }
@@ -1000,6 +1016,13 @@ Json Engine::frameSample(const Json& req) {
 Json Engine::observe(const Json& req) {
   const std::string laneId = requireString(req, "laneId");
   auto lane = requireLane(laneId);
+  // O-07: refresh the private session's virtual screen origin and dimensions on
+  // every observe so monitor reconfiguration never leaves stale coordinates.
+  if (mode_ == Mode::Private) {
+    lane->area = virtualScreen();
+    lane->width = lane->area.right - lane->area.left;
+    lane->height = lane->area.bottom - lane->area.top;
+  }
   int limit = static_cast<int>(std::max<int64_t>(1, std::min<int64_t>(2000, req["limit"].asInt(200))));
   auto windows = laneWindows(*lane);
   if (req["windowId"].isNumber()) {
@@ -1050,6 +1073,16 @@ Json Engine::observe(const Json& req) {
   display["width"] = captured ? frame.width : lane->width;
   display["height"] = captured ? frame.height : lane->height;
   display["scale"] = 1;
+  display["origin"] = Json::Object{
+      {"x", static_cast<int>(lane->area.left)},
+      {"y", static_cast<int>(lane->area.top)},
+  };
+  display["bounds"] = Json::Object{
+      {"x", static_cast<int>(lane->area.left)},
+      {"y", static_cast<int>(lane->area.top)},
+      {"width", lane->width},
+      {"height", lane->height},
+  };
   out["display"] = display;
   Json wins = Json::array();
   const auto owned = ownedForListing(*lane);

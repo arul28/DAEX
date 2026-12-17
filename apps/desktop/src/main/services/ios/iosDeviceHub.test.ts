@@ -995,3 +995,100 @@ describe("createIosEventLog", () => {
     expect(spawned).toHaveLength(0);
   });
 });
+
+describe("IosDeviceHub CUA contracts (N-07, O-15, L-09)", () => {
+  it("returns ok: false when fillElement readback reports typed === 'not-seen'", async () => {
+    const field = makeElement({
+      role: "TextField",
+      elementType: "TextField",
+      label: "Email",
+      value: "",
+      identifier: "email-field",
+      frame: { x: 20, y: 200, width: 300, height: 44 },
+    });
+    const hub = createIosDeviceHub({
+      run: vi.fn(async () => ({ stdout: "", stderr: "" })),
+      spawnLogStream: () => { throw new Error("unused"); },
+      openSimulatorApp: () => {},
+      resolveDevice: async () => ({ udid: UDID, name: "iPhone 17", state: "Booted", runtime: "iOS 26.0", isAvailable: true }),
+      resolveControlDeviceUdid: async () => UDID,
+      getScreenSnapshot: async () => makeSnapshot([field]),
+      screenshot: async () => SCREENSHOT,
+      tap: vi.fn(async () => ({ ok: true })),
+      longPress: vi.fn(async () => ({ ok: true })),
+      typeText: vi.fn(async () => ({ ok: true })),
+      readElementAt: async () => [field], // Still reads empty string after typing
+      resolveBuildRoot: async () => BUILD_ROOT,
+      getAppSessionOwner: () => null,
+      getAppSessionDeviceUdid: () => null,
+      emit: () => {},
+      bootDevice: async () => false,
+      powerOffDevice: async () => false,
+      logger: { info: () => {}, debug: () => {} },
+      now: () => FIXED_NOW,
+    });
+    const res = await hub.fillElement({ query: { identifier: "email-field" }, text: "ada@example.com" });
+    expect(res.typed).toBe("not-seen");
+    expect(res.ok).toBe(false);
+    expect(res.message).toMatch(/not seen/i);
+  });
+
+  it("surfaces accessibility truncation in No element errors and auto-scrolls offscreen targets into view before tapping", async () => {
+    const truncatedSnap: IosScreenSnapshot = {
+      ...makeSnapshot([CONTINUE_BUTTON]),
+      truncated: true,
+      providers: [{ source: "accessibility", available: true, elementCount: 500, truncated: true, truncatedBy: ["elements"] }],
+    };
+    const offscreenButton = makeElement({
+      role: "Button",
+      label: "Sign Out",
+      identifier: "sign-out-btn",
+      frame: { x: 20, y: 1200, width: 300, height: 44 },
+    });
+    const onscreenButton = makeElement({
+      role: "Button",
+      label: "Sign Out",
+      identifier: "sign-out-btn",
+      frame: { x: 20, y: 500, width: 300, height: 44 },
+    });
+    let scrolled = 0;
+    const tapped: Array<{ x: number; y: number }> = [];
+    let snapshotMode: "truncated" | "scroll" = "truncated";
+    const hub = createIosDeviceHub({
+      run: vi.fn(async () => ({ stdout: "", stderr: "" })),
+      spawnLogStream: () => { throw new Error("unused"); },
+      openSimulatorApp: () => {},
+      resolveDevice: async () => ({ udid: UDID, name: "iPhone 17", state: "Booted", runtime: "iOS 26.0", isAvailable: true }),
+      resolveControlDeviceUdid: async () => UDID,
+      getScreenSnapshot: async () => snapshotMode === "truncated"
+        ? truncatedSnap
+        : makeSnapshot([scrolled > 0 ? onscreenButton : offscreenButton]),
+      screenshot: async () => SCREENSHOT,
+      tap: async (args) => { tapped.push({ x: args.x, y: args.y }); return { ok: true }; },
+      longPress: async () => ({ ok: true }),
+      scroll: async () => { scrolled += 1; return { ok: true }; },
+      typeText: async () => ({ ok: true }),
+      readElementAt: async () => null,
+      resolveBuildRoot: async () => BUILD_ROOT,
+      getAppSessionOwner: () => null,
+      getAppSessionDeviceUdid: () => null,
+      emit: () => {},
+      bootDevice: async () => false,
+      powerOffDevice: async () => false,
+      logger: { info: () => {}, debug: () => {} },
+      now: () => FIXED_NOW,
+    });
+
+    // O-15: truncation surfaced when element is missing
+    const missing = await hub.findElement({ query: { label: "Missing Control" } });
+    expect(missing.ok).toBe(false);
+    expect(missing.message).toMatch(/truncated/i);
+
+    // L-09: offscreen button is auto-scrolled into viewport, reacquired, and tapped at its new on-screen coordinates
+    snapshotMode = "scroll";
+    const tapRes = await hub.tapElement({ query: { identifier: "sign-out-btn" } });
+    expect(tapRes.ok).toBe(true);
+    expect(scrolled).toBe(1);
+    expect(tapped).toEqual([{ x: 170, y: 522 }]);
+  });
+});

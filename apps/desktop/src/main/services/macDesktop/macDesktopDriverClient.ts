@@ -356,6 +356,7 @@ type PendingRequest = {
   reject: (error: Error) => void;
   timer: ReturnType<typeof setTimeout> | null;
   op: string;
+  laneId: string | null;
   /** The request as written, so a retired driver's queue can be replayed. */
   line: string;
 };
@@ -1014,11 +1015,15 @@ export function createMacDesktopDriverClient(deps: MacDesktopDriverClientDeps) {
         }, timeoutMs)
         : null;
       timer?.unref?.();
+      const laneId = typeof payload.laneId === "string" && payload.laneId.trim().length > 0
+        ? payload.laneId.trim()
+        : null;
       pending.set(id, {
         resolve: resolve as (value: unknown) => void,
         reject,
         timer,
         op,
+        laneId,
         line,
       });
       try {
@@ -1127,6 +1132,28 @@ export function createMacDesktopDriverClient(deps: MacDesktopDriverClientDeps) {
     /** True while the helper is starting or owes an answer to a request. */
     isBusy(): boolean {
       return startPromise !== null || pending.size > 0;
+    },
+
+    /**
+     * Immediately rejects all pending in-flight requests scoped to `laneId`
+     * when that single lane's display disappears (`display-destroyed`), so
+     * callers fail fast instead of hanging for the full 20s request timeout (O-09).
+     */
+    cancelLane(laneId: string, reason = "The lane's display disappeared."): number {
+      const target = laneId.trim();
+      if (!target) return 0;
+      let cancelled = 0;
+      for (const [id, entry] of [...pending]) {
+        if (entry.laneId !== target) continue;
+        pending.delete(id);
+        if (entry.timer) clearTimeout(entry.timer);
+        entry.reject(new MacDesktopDriverError(
+          "MAC_DESKTOP_NO_DISPLAY",
+          `${reason} (${entry.op} cancelled for lane ${target}).`,
+        ));
+        cancelled += 1;
+      }
+      return cancelled;
     },
 
     request,

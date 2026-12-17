@@ -73,10 +73,16 @@ const SCROLL_STROKE_MS = 350;
 const LOG_DEFAULT_LINES = 200;
 const LOG_MAX_LINES = 2_000;
 const FILL_CLEAR_MAX = 200;
+const FILL_FOCUS_SETTLE_MS = 120;
+const MAX_AUTO_SCROLL_STEPS = 4;
+const MAX_EXPLICIT_SCROLL_STEPS = 10;
+const AUTO_SCROLL_SETTLE_MS = 180;
 const KEYCODE_MOVE_END = 123;
 const KEYCODE_DEL = 67;
 
-type InputApi = Pick<AndroidEmulatorServiceApi, "tap" | "swipe" | "sendText">;
+type InputApi = Pick<AndroidEmulatorServiceApi, "tap" | "swipe"> & {
+  sendText: (args: Parameters<AndroidEmulatorServiceApi["sendText"]>[0] & { checkFocus?: boolean; allowUnfocused?: boolean }) => Promise<void>;
+};
 
 export type AndroidAgentSuiteDeps = {
   laneDevices: { get: (laneId: string) => AndroidLaneDevice | null; set: (device: AndroidLaneDevice) => void };
@@ -256,6 +262,73 @@ export function createAndroidAgentSuite(deps: AndroidAgentSuiteDeps) {
     return { width, height };
   };
 
+  const isInAndroidViewport = (
+    center: { x: number; y: number },
+    viewport: { width: number | null; height: number | null },
+  ): boolean => {
+    if (!viewport.width || !viewport.height || viewport.width <= 0 || viewport.height <= 0) return true;
+    return center.x >= 0 && center.x <= viewport.width && center.y >= 0 && center.y <= viewport.height;
+  };
+
+  const scrollDirectionForAndroidElement = (
+    center: { x: number; y: number },
+    viewport: { width: number; height: number },
+  ): { direction: AndroidScrollDirection; amount: number } | null => {
+    const dy = center.y < 0 ? center.y : center.y > viewport.height ? center.y - viewport.height : 0;
+    const dx = center.x < 0 ? center.x : center.x > viewport.width ? center.x - viewport.width : 0;
+    if (dy === 0 && dx === 0) return null;
+    if (Math.abs(dy) >= Math.abs(dx)) {
+      const direction: AndroidScrollDirection = dy > 0 ? "down" : "up";
+      const needed = Math.abs(center.y - viewport.height / 2);
+      return { direction, amount: Math.round(Math.max(viewport.height * 0.35, Math.min(viewport.height * 0.7, needed))) };
+    }
+    const direction: AndroidScrollDirection = dx > 0 ? "right" : "left";
+    const needed = Math.abs(center.x - viewport.width / 2);
+    return { direction, amount: Math.round(Math.max(viewport.width * 0.35, Math.min(viewport.width * 0.7, needed))) };
+  };
+
+  const ensureAndroidElementInViewport = async (
+    laneId: string,
+    query: ReturnType<typeof readElementQuery>,
+    initial: Awaited<ReturnType<typeof ui.find>>,
+    recordArgs: { source?: "user" | "agent" | null; noRecord?: boolean | null; chatSessionId?: string | null },
+    maxSteps = MAX_AUTO_SCROLL_STEPS,
+  ): Promise<Awaited<ReturnType<typeof ui.find>>> => {
+    let current = initial;
+    const viewportOf = async (snap: typeof current.snapshot) =>
+      snap.width && snap.height ? { width: snap.width, height: snap.height } : screenSize(laneId);
+    let viewport = await viewportOf(current.snapshot);
+    if (isInAndroidViewport(current.element.center, viewport)) return current;
+    const durableRef = !current.element.ref.includes("@") ? current.element.ref : null;
+    for (let step = 1; step <= maxSteps; step += 1) {
+      const plan = scrollDirectionForAndroidElement(current.element.center, viewport);
+      if (!plan) return current;
+      await api.scroll({
+        laneId,
+        direction: plan.direction,
+        amount: plan.amount,
+        source: recordArgs.source ?? undefined,
+        noRecord: recordArgs.noRecord ?? undefined,
+        chatSessionId: recordArgs.chatSessionId ?? undefined,
+      });
+      await sleep(AUTO_SCROLL_SETTLE_MS);
+      let next: Awaited<ReturnType<typeof ui.find>> | null = null;
+      if (durableRef) {
+        next = await ui.find(laneId, { ref: durableRef }, true).catch(() => null);
+      }
+      if (!next) {
+        next = await ui.find(laneId, query, true);
+      }
+      current = next;
+      viewport = await viewportOf(current.snapshot);
+      if (isInAndroidViewport(current.element.center, viewport)) return current;
+    }
+    throw new AndroidEmulatorFailure(
+      "ANDROID_ELEMENT_NOT_FOUND",
+      `${describeElementQuery(query)} remained outside the viewport after ${maxSteps} scroll(s).`,
+    );
+  };
+
   /* ---------- the API ---------- */
 
   const laneOf = (args: AndroidLaneArgs | null | undefined): string => requireLaneId(args?.laneId);
@@ -308,7 +381,16 @@ export function createAndroidAgentSuite(deps: AndroidAgentSuiteDeps) {
   const api: Omit<
     AndroidEmulatorAgentServiceApi,
     "releaseIfOwnedBy" | "getDeviceSettings" | "setDeviceSetting" | "setLocation" | "setAppearance" | "setPermission"
-  > & Pick<AndroidEmulatorServiceApi, "relaunchApp" | "getAppState" | "getForegroundApp"> = {
+  > & Pick<AndroidEmulatorServiceApi, "relaunchApp" | "getAppState" | "getForegroundApp"> & {
+    scrollToElement: (args: AndroidLaneArgs & {
+      query: ReturnType<typeof readElementQuery>;
+      direction?: AndroidScrollDirection | null;
+      maxSteps?: number | null;
+      source?: "user" | "agent";
+      noRecord?: boolean;
+      chatSessionId?: string | null;
+    }) => Promise<ReturnType<typeof elementActionResult>>;
+  } = {
     async listApps(args) {
       const laneId = laneOf(args);
       return { laneId, apps: await apps.listApps(laneId) };
@@ -471,7 +553,9 @@ export function createAndroidAgentSuite(deps: AndroidAgentSuiteDeps) {
 
     async tapElement(args) {
       const laneId = laneOf(args);
-      const { picked, element } = await ui.find(laneId, readElementQuery(args), false);
+      const query = readElementQuery(args);
+      const initial = await ui.find(laneId, query, false);
+      const { picked, element } = await ensureAndroidElementInViewport(laneId, query, initial, args);
       const holdMs = args.holdMs == null ? null : clampNumber(args.holdMs, ANDROID_LONG_PRESS_DEFAULT_MS, ANDROID_LONG_PRESS_MIN_MS, ANDROID_LONG_PRESS_MAX_MS);
       const { x, y } = element.center;
       await autoRecord.around(
@@ -484,17 +568,52 @@ export function createAndroidAgentSuite(deps: AndroidAgentSuiteDeps) {
       return elementActionResult("tap", picked);
     },
 
+    async scrollToElement(args) {
+      const laneId = laneOf(args);
+      const query = readElementQuery(args);
+      const direction: AndroidScrollDirection = args.direction && (ANDROID_SCROLL_DIRECTIONS as readonly string[]).includes(args.direction)
+        ? args.direction
+        : "down";
+      const maxSteps = Math.round(clampNumber(args.maxSteps, MAX_AUTO_SCROLL_STEPS, 1, MAX_EXPLICIT_SCROLL_STEPS));
+      const initial = await ui.find(laneId, query, false).catch(() => null);
+      if (initial) {
+        const positioned = await ensureAndroidElementInViewport(laneId, query, initial, args, maxSteps);
+        return elementActionResult("find", positioned.picked);
+      }
+      for (let step = 1; step <= maxSteps; step += 1) {
+        await api.scroll({
+          laneId,
+          direction,
+          source: args.source,
+          noRecord: args.noRecord,
+          chatSessionId: args.chatSessionId ?? undefined,
+        });
+        await sleep(AUTO_SCROLL_SETTLE_MS);
+        const found = await ui.find(laneId, query, true).catch(() => null);
+        if (found) {
+          const positioned = await ensureAndroidElementInViewport(laneId, query, found, args, Math.max(0, maxSteps - step));
+          return elementActionResult("find", positioned.picked);
+        }
+      }
+      throw new AndroidEmulatorFailure(
+        "ANDROID_ELEMENT_NOT_FOUND",
+        `${describeElementQuery(query)} was not found after ${maxSteps} scroll(s) (${direction}).`,
+      );
+    },
+
     async fillElement(args) {
       const laneId = laneOf(args);
       const text = typeof args.text === "string" ? args.text : "";
       if (!text) throw new Error("fill needs the text to type (--value).");
       const query = readElementQuery(args);
-      const { picked, element } = await ui.find(laneId, query, false);
+      const initial = await ui.find(laneId, query, false);
+      const { picked, element } = await ensureAndroidElementInViewport(laneId, query, initial, args);
       await autoRecord.beforeInput(laneId, args);
       if (args.focusFirst !== false) {
         const tappedAtMs = Date.now();
         await deps.input.tap({ laneId, x: element.center.x, y: element.center.y });
         autoRecord.note({ laneId, chatSessionId: args.chatSessionId ?? null, kind: "tap", x: element.center.x, y: element.center.y, atMs: tappedAtMs, source: args.source });
+        await sleep(FILL_FOCUS_SETTLE_MS);
       }
       // Replace what the field holds: go to its end and delete back. A hint
       // reads as text in the tree too; extra deletes in an empty field are harmless.
@@ -507,7 +626,7 @@ export function createAndroidAgentSuite(deps: AndroidAgentSuiteDeps) {
           signal,
         });
       }
-      const typed = await autoRecord.typePaced(laneId, text, (piece) => deps.input.sendText({ laneId, text: piece }));
+      const typed = await autoRecord.typePaced(laneId, text, (piece) => deps.input.sendText({ laneId, text: piece, checkFocus: false }));
       // A password field never shows its text in a video; nor does a field whose name suggests a secret.
       const label = element.password
         ? undefined
@@ -541,9 +660,12 @@ export function createAndroidAgentSuite(deps: AndroidAgentSuiteDeps) {
           read = await readBack();
         }
         const { same, seen } = read;
+        const notSeenDetail = `The field now reads ${JSON.stringify(same?.text ?? null)}. Characters the emulator keyboard has no key for (most non-ASCII) are skipped.`;
         return elementActionResult("fill", picked, {
+          ok: seen,
           typed: seen ? "verified" : "not-seen",
-          typedDetail: seen ? null : `The field now reads ${JSON.stringify(same?.text ?? null)}. Characters the emulator keyboard has no key for (most non-ASCII) are skipped.`,
+          typedDetail: seen ? null : notSeenDetail,
+          ...(seen ? {} : { message: `The text was not seen in the field after typing. ${notSeenDetail}` }),
         });
       } catch (error) {
         return elementActionResult("fill", picked, { typed: "unknown", typedDetail: getErrorMessage(error) });

@@ -500,7 +500,12 @@ export type AndroidOrientation = (typeof ANDROID_ROTATE_ORIENTATIONS)[number];
 export const ANDROID_ORIENTATIONS: readonly AndroidOrientation[] = ANDROID_ROTATE_ORIENTATIONS;
 /** Locks the display to this orientation (auto-rotate off). An app that fixes its own orientation keeps it. */
 export type AndroidRotateArgs = AndroidLaneArgs & { orientation: AndroidOrientation };
-export type AndroidTextArgs = AndroidLaneArgs & AndroidInputRecordArgs & {
+export type AndroidSendTextOptions = {
+  checkFocus?: boolean;
+  allowUnfocused?: boolean;
+};
+
+export type AndroidTextArgs = AndroidLaneArgs & AndroidInputRecordArgs & AndroidSendTextOptions & {
   text: string;
   /** Parity (`type --submit`): press Enter after the text, as `ade apple type --submit`. */
   submit?: boolean | null;
@@ -611,6 +616,8 @@ export const ANDROID_AGENT_SUITE_ACTIONS = [
   "findElement",
   "tapElement",
   "fillElement",
+  "scrollToElement",
+  "touchPath",
   "waitForElement",
   "assertVisible",
   "readLog",
@@ -815,4 +822,38 @@ export * from "./androidEmulatorRecording";
 export * from "./androidEmulatorControl";
 export * from "./androidEmulatorDevice";
 export * from "./androidEmulatorExtras";
+
+import type { AndroidElementQuery, AndroidScrollDirection } from "./androidEmulatorAgent";
+
+export type AndroidTouchPathPoint = {
+  x: number;
+  y: number;
+  atMs?: number | null;
+};
+
+export type AndroidTouchPathArgs = AndroidLaneArgs & AndroidInputRecordArgs & {
+  points: AndroidTouchPathPoint[];
+  durationMs?: number | null;
+};
+
+export type AndroidTouchPathResult = {
+  ok: true;
+  action: "touch-path";
+  points: number;
+  dispatchMs: number;
+  droppedMoves: number;
+};
+
+export type AndroidScrollToElementArgs = AndroidLaneArgs & AndroidInputRecordArgs & {
+  query: AndroidElementQuery;
+  direction?: AndroidScrollDirection | null;
+  maxSteps?: number | null;
+};
+
+/** Host-side Android emulator service API (preload API plus main-process agent extensions). */
+export type AndroidEmulatorHostServiceApi = AndroidEmulatorServiceApi & {
+  inputFrameHash?(laneId: string): Promise<string | null>;
+  touchPath?(args: AndroidTouchPathArgs): Promise<AndroidTouchPathResult>;
+  scrollToElement?(args: AndroidScrollToElementArgs): ReturnType<AndroidEmulatorAgentServiceApi["findElement"]>;
+};
 

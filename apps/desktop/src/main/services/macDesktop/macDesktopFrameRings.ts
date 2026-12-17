@@ -43,6 +43,8 @@ type LaneRing = {
   ring: FrameRing;
   sampler: FrameRingSampler;
   watches: WatchEngine;
+  lastCapturedAtMs: number | null;
+  lastStreamFrameSeq: number | null;
 };
 
 export type MacDesktopFrameRingsDeps = {
@@ -144,6 +146,10 @@ export function createMacDesktopFrameRings(deps: MacDesktopFrameRingsDeps) {
     const existing = lanes.get(laneId);
     if (existing) return existing;
     const ring = new FrameRing({ now });
+    const entryState = {
+      lastCapturedAtMs: null as number | null,
+      lastStreamFrameSeq: null as number | null,
+    };
     const sampler = createFrameRingSampler({
       ring,
       now,
@@ -153,9 +159,47 @@ export function createMacDesktopFrameRings(deps: MacDesktopFrameRingsDeps) {
         const pending = deps.requestSample(laneId, !ring.warm);
         if (!pending) return null;
         try {
-          const sample = parseDriverFrameSample(await pending, now);
-          // The request's send time: pixels from before a wait began never prove it settled.
-          return sample ? { ...sample, capturedAtMs: sentAt } : null;
+          const raw = await pending;
+          const rawObj = raw && typeof raw === "object" ? raw as Record<string, unknown> : null;
+          const rawCapturedAtMs = typeof rawObj?.capturedAtMs === "number" && Number.isFinite(rawObj.capturedAtMs) && rawObj.capturedAtMs > 0
+            ? rawObj.capturedAtMs
+            : null;
+          const rawFrameSeq = typeof rawObj?.frameSeq === "number" && Number.isFinite(rawObj.frameSeq)
+            ? rawObj.frameSeq
+            : null;
+          const sample = parseDriverFrameSample(raw, now);
+          if (!sample) return null;
+          if (sample.stale) return sample;
+          // N-05: carry the driver's real capture timestamp and frame sequence.
+          // Never stamp a fresh `sentAt` onto a frozen/repeated idle SCStream
+          // buffer, or `FrameRing.settle()` can be tricked by a stalled stream.
+          let capturedAtMs: number;
+          const isIdleStream = sample.source === "sck_stream" && !sample.changed;
+          const sameStreamSeq = isIdleStream && rawFrameSeq !== null && entryState.lastStreamFrameSeq !== null
+            && rawFrameSeq === entryState.lastStreamFrameSeq;
+          if (sameStreamSeq) {
+            capturedAtMs = entryState.lastCapturedAtMs ?? (rawCapturedAtMs !== null ? Math.min(rawCapturedAtMs, sentAt) : sentAt);
+          } else if (isIdleStream) {
+            if (rawCapturedAtMs !== null) {
+              capturedAtMs = Math.min(rawCapturedAtMs, sentAt);
+            } else if (entryState.lastCapturedAtMs !== null) {
+              capturedAtMs = entryState.lastCapturedAtMs;
+            } else {
+              capturedAtMs = sentAt;
+            }
+          } else {
+            capturedAtMs = rawCapturedAtMs !== null ? Math.min(rawCapturedAtMs, sentAt) : sentAt;
+          }
+          entryState.lastCapturedAtMs = capturedAtMs;
+          if (sample.source === "sck_stream" && rawFrameSeq !== null) {
+            entryState.lastStreamFrameSeq = rawFrameSeq;
+          }
+          const live = lanes.get(laneId);
+          if (live) {
+            live.lastCapturedAtMs = entryState.lastCapturedAtMs;
+            live.lastStreamFrameSeq = entryState.lastStreamFrameSeq;
+          }
+          return { ...sample, capturedAtMs };
         } catch (error) {
           if ((error as { code?: unknown } | null)?.code === UNKNOWN_OP) {
             // Its watches could never fire: end them now rather than leave them waiting.
@@ -192,7 +236,13 @@ export function createMacDesktopFrameRings(deps: MacDesktopFrameRingsDeps) {
         if (!(consecutive & (consecutive - 1))) deps.logger.warn("cua.watch_probe_failed", fields);
       },
     });
-    const entry: LaneRing = { ring, sampler, watches };
+    const entry: LaneRing = {
+      ring,
+      sampler,
+      watches,
+      lastCapturedAtMs: entryState.lastCapturedAtMs,
+      lastStreamFrameSeq: entryState.lastStreamFrameSeq,
+    };
     lanes.set(laneId, entry);
     return entry;
   };
@@ -272,6 +322,10 @@ export function createMacDesktopFrameRings(deps: MacDesktopFrameRingsDeps) {
     },
     stats(laneId: string): CuaFrameRingStats | null {
       return lanes.get(laneId)?.ring.stats() ?? null;
+    },
+    frameAgeMs(laneId: string): number | null {
+      const last = lanes.get(laneId)?.lastCapturedAtMs ?? null;
+      return last == null ? null : Math.max(0, now() - last);
     },
     /** The lane's screen went: end its watches and drop its ring. */
     forgetLane(laneId: string, reason: CuaWatchEndReason = "lane_stopped"): void {

@@ -472,4 +472,38 @@ describe("macDesktopDriverClient when the helper stops answering", () => {
     });
     client.dispose();
   });
+
+  it("cancelLane immediately fails pending requests for the dropped lane without disturbing other lanes", async () => {
+    const binary = binaryPath();
+    const child = createChild(404);
+    let written = "";
+    child.stdin.on("data", (chunk: Buffer | string) => {
+      written += chunk.toString();
+    });
+    const client = createMacDesktopDriverClient({
+      logger,
+      platform: "darwin",
+      resolveExecutablePath: () => binary,
+      requestTimeoutMs: 20_000,
+      spawnProcess: (() => child) as unknown as typeof import("node:child_process").spawn,
+    });
+    await client.ensureStarted();
+    const settle = () => new Promise<void>((resolve) => setImmediate(resolve));
+
+    const dropped = client.request("observe", { laneId: "lane-dead" });
+    const survivor = client.request("observe", { laneId: "lane-live" });
+    await settle();
+
+    const rawWrites = written.trim().split("\n").filter(Boolean).map((line) => JSON.parse(line));
+    const survivorId = rawWrites.find((entry) => entry.laneId === "lane-live")?.id;
+    expect(survivorId).toBeTruthy();
+
+    const cancelledCount = client.cancelLane("lane-dead", "Display lost");
+    expect(cancelledCount).toBe(1);
+    await expect(dropped).rejects.toThrow(/MAC_DESKTOP_NO_DISPLAY: Display lost/);
+
+    child.stdout.write(`${JSON.stringify({ id: survivorId, ok: true, result: { ok: true } })}\n`);
+    await expect(survivor).resolves.toEqual({ ok: true });
+    client.dispose();
+  });
 });

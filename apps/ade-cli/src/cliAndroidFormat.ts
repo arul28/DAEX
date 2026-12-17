@@ -296,7 +296,14 @@ export function formatAndroidAction(value: unknown): string {
   if (action === "record-delete" && result.deleted === false) return `android record-delete: no recording ${String(result.id)}`;
   const detail = Object.hasOwn(ANDROID_ACTION_DETAIL, action) ? ANDROID_ACTION_DETAIL[action]!(result) : "";
   const effect = record(result.effect);
-  const status = effect.changed === false ? "unchanged" : asString(effect.status);
+  const effectStatus = asString(effect.status);
+  const status = effectStatus === "unconfirmed"
+    ? "unconfirmed; observe before retrying"
+    : effectStatus === "not_checked"
+      ? `not_checked${asString(effect.reason) ? ` (${asString(effect.reason)})` : ""}`
+      : effect.changed === false
+        ? "unconfirmed; observe before retrying"
+        : effectStatus;
   return `android ${action} ${detail}`.trimEnd() + " done" + (status ? `\neffect: ${status}` : "");
 }
 

@@ -255,6 +255,8 @@ export const APPLE_AGENT_ACTIONS = [
   "drag",
   "swipe",
   "scroll",
+  "touch",
+  "touchPath",
   "pressButton",
   "rotate",
   "selectPoint",
@@ -268,6 +270,7 @@ export const APPLE_AGENT_ACTIONS = [
   "findElement",
   "tapElement",
   "fillElement",
+  "scrollToElement",
   "waitForElement",
   "assertVisible",
 
@@ -1281,6 +1284,15 @@ export type IosScreenSnapshotArgs = {
   y?: number | null;
 };
 
+export type IosWebDiagnosticsState = "loaded" | "loading_stalled" | "blank" | "error";
+
+export type IosWebDiagnostics = {
+  state: IosWebDiagnosticsState;
+  url?: string | null;
+  reason?: string;
+  errorText?: string | null;
+};
+
 export type IosScreenSnapshot = {
   deviceUdid: string;
   capturedAt: string;
@@ -1290,6 +1302,8 @@ export type IosScreenSnapshot = {
   hitElement: IosScreenElement | null;
   providers: IosScreenSnapshotProvider[];
   inspectorSnapshot: IosInspectorSnapshot | null;
+  truncated?: boolean;
+  webDiagnostics?: IosWebDiagnostics | null;
 };
 
 export type IosSimulatorInspectPointArgs = {
@@ -1958,7 +1972,7 @@ export type IosSimulatorElementMatch = {
   note?: string | null;
 };
 
-export type IosSimulatorElementActionKind = "tap" | "fill" | "wait" | "assert";
+export type IosSimulatorElementActionKind = "tap" | "fill" | "wait" | "assert" | "scroll";
 
 /**
  * Why an Apple device action answers `effect: not_checked`. Comparing the
@@ -2032,6 +2046,41 @@ export type IosSimulatorFillElementArgs = IosSimulatorFindElementArgs & {
   focusFirst?: boolean | null;
   /** `--no-record`: this input never STARTS an automatic recording (one already running still shows it). */
   noRecord?: boolean | null;
+};
+
+export type IosSimulatorScrollToElementArgs = IosSimulatorFindElementArgs & {
+  /** Preferred viewport scroll direction when the element is not yet in the tree. Defaults to "down". */
+  direction?: AppleScrollDirection | null;
+  /** Maximum number of bounded scroll strokes (default 4, max 10). */
+  maxSteps?: number | null;
+  /** `--no-record`: this input never STARTS an automatic recording (one already running still shows it). */
+  noRecord?: boolean | null;
+};
+
+export type IosSimulatorTouchPathPoint = {
+  x: number;
+  y: number;
+  /** Milliseconds from gesture start; optional when `durationMs` is supplied. */
+  atMs?: number | null;
+};
+
+export type IosSimulatorTouchPathArgs = {
+  laneId?: string | null;
+  chatSessionId?: string | null;
+  deviceUdid?: string | null;
+  points: IosSimulatorTouchPathPoint[];
+  durationMs?: number | null;
+  source?: AppleInputSource;
+  noRecord?: boolean | null;
+};
+
+export type IosSimulatorTouchPathResult = {
+  ok: true;
+  action: "touch-path";
+  points: number;
+  dispatchMs: number;
+  droppedMoves: number;
+  effect?: ComputerUseActionEffect;
 };
 
 export type IosSimulatorWaitForElementArgs = IosSimulatorFindElementArgs & {
@@ -3206,6 +3255,7 @@ export type AppleScrollResult = {
   /** What the helper was told, in its own content-movement convention. */
   deltaX: number;
   deltaY: number;
+  effect?: ComputerUseActionEffect;
 };
 
 export type AppleFrameArgs = {
@@ -3219,6 +3269,11 @@ export type AppleFrameResult = {
   filePath: string;
   width: number;
   height: number;
+  frameSeq?: number;
+  capturedAtMs?: number;
+  frameAgeMs?: number;
+  dispatchMs?: number;
+  droppedMoves?: number;
 };
 
 /**
@@ -3243,10 +3298,12 @@ export type ApplePressButtonArgs = {
   chatSessionId?: string | null;
   deviceUdid?: string | null;
   name: AppleHardwareButtonName;
+  source?: AppleInputSource;
 };
 
 export type ApplePressButtonResult = {
   ok: true;
+  effect?: ComputerUseActionEffect;
 };
 
 /**

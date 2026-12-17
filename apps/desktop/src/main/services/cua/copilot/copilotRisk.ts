@@ -9,7 +9,9 @@ import type { CopilotInputArgs } from "../../../../shared/types/cuaCopilot";
 export type CopilotControl = {
   owner: string;
   pid?: number;
+  windowId?: number;
   enabled?: boolean;
+  editable?: boolean;
   role: string;
   subrole: string;
   label: string;
@@ -35,10 +37,15 @@ export function soundsRisky(label: string): boolean {
 const HARMLESS_KEYS = new Set([
   "tab", "escape", "esc", "left", "right", "up", "down", "home", "end", "pageup", "pagedown",
 ]);
-/** Shortcuts that copy, find, or open an empty page. All others wait for the person. */
-const HARMLESS_SHORTCUTS = new Set(["a", "c", "f", "l", "t", "z", "=", "-", "0"]);
+/** Shortcuts that copy, find, navigate, reload, or open an empty page. All others wait for the person. */
+const HARMLESS_SHORTCUTS = new Set(["a", "c", "f", "l", "t", "z", "=", "-", "0", "[", "]", "r"]);
 
-const isTextBox = (control: CopilotControl) => /textarea|textfield|combobox|^edit$|^document$/i.test(control.role);
+export function isTextBox(control: CopilotControl): boolean {
+  if (/textarea|textfield|textbox|searchbox|combobox|contenteditable|^edit$|^document$/i.test(control.role)) return true;
+  if (/contenteditable|textbox|searchfield/i.test(control.subrole)) return true;
+  if (control.editable === true && /^(?:AX)?(?:WebArea|Group|Text|Unknown)?$/i.test(control.role)) return true;
+  return false;
+}
 const isSearch = (control: CopilotControl) => /search/i.test(control.subrole) || /\b(?:search|address|url|find|filter)\b/i.test(control.label);
 
 /**
@@ -46,11 +53,15 @@ const isSearch = (control: CopilotControl) => /search/i.test(control.subrole) ||
  * countdown.
  */
 export function riskOf(step: CopilotInputArgs, control: CopilotControl, seenText: string, drive = false): string | null {
-  const name = control.label || seenText;
-  const about = [control.label, seenText, step.intent ?? ""].filter(Boolean).join(" \n ");
+  const cleanLabel = control.label.trim();
+  const name = cleanLabel || seenText;
+  // When the OS Accessibility tree gives a clean control label, do not let stray neighbor OCR poison it.
+  const about = (cleanLabel ? [cleanLabel, step.intent ?? ""] : [seenText, step.intent ?? ""]).filter(Boolean).join(" \n ");
   switch (step.op) {
     case "scroll":
       return null;
+    case "drag":
+      return soundsRisky(about) ? `Drag ${name ? `“${name}”` : "here"}` : null;
     case "click":
       // A text box is named by its hint ("Send a message"). To focus it is not to send.
       if (isTextBox(control) && !soundsRisky(step.intent ?? "")) return null;
@@ -87,6 +98,12 @@ const SYSTEM_PROMPTS = new Set([
   "smartscreen.exe",
 ]);
 
+/** True when `owner` identifies DAEX itself (production or dev bundle ID, or helper process). */
+export function isDaexOwner(owner: string): boolean {
+  const id = owner.normalize("NFKC").trim().toLowerCase();
+  return /^(?:com|dev)\.(?:ade|daex)\./.test(id) || /^(?:ade|daex)(?:[ ._-].*)?(?:\.exe)?$/.test(id);
+}
+
 /**
  * Why a step may not go to this app at all, or null. DAEX is refused so that a
  * Scout cannot answer its own approval cards or write as the person.
@@ -98,7 +115,7 @@ export function refusedOwner(owner: string): string | null {
     return "Only the person can use a password manager.";
   }
   // Also its helpers: the notch shows approval buttons, and has a name but no bundle id.
-  if (/^(?:com|dev)\.(?:ade|daex)\./.test(id) || /^(?:ade|daex)(?:[ ._-].*)?(?:\.exe)?$/.test(id)) {
+  if (isDaexOwner(id)) {
     return "This is DAEX's own window. Screen control cannot act in it.";
   }
   if (SYSTEM_PROMPTS.has(id)) return "This is a security question of the system. Only the person can answer it: ask them.";

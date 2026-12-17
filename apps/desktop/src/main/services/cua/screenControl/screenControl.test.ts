@@ -21,9 +21,26 @@ let whileStarting: (() => void) | null;
 /** What happens once the new session is there, before its start ends. */
 let whileArming: (() => void) | null;
 
+let holdsList: ToolHold[];
+let handBackMock: ReturnType<typeof vi.fn>;
+let lastHandlers: CopilotNativeHandlers | null;
+let lastControl: Record<string, unknown>;
+
 function build(): ScreenControl {
   return createScreenControl({
-    holds: { takeOver: () => ({ holdId: "h" }) as ToolHold, handBack: () => null, list: () => [] },
+    holds: {
+      takeOver: ({ chatSessionId }) => {
+        const hold = { holdId: "h-1", kind: "screen", chatSessionId, laneId: null, origin: "person" } as unknown as ToolHold;
+        holdsList.push(hold);
+        return hold;
+      },
+      handBack: (input) => {
+        handBackMock(input);
+        holdsList = holdsList.filter((hold) => hold.holdId !== input.holdId);
+        return null;
+      },
+      list: () => holdsList,
+    },
     scoutOf: (chat) => (chat === CHAT ? SCOUT : null),
     saved: {
       isOff: (botId) => off.has(botId),
@@ -38,6 +55,7 @@ function build(): ScreenControl {
     platform: "darwin",
     // Two native processes that arm at once and answer every question.
     startNative: async (handlers: CopilotNativeHandlers) => {
+      lastHandlers = handlers;
       const folder = mkdtempSync(path.join(os.tmpdir(), "screen-control-test-"));
       folders.push(folder);
       whileStarting?.();
@@ -49,7 +67,10 @@ function build(): ScreenControl {
           setImmediate(() => handlers.onEvent({ type: "armed", epoch: command.epoch, idleMs: 60_000 }));
         },
         stage: () => undefined,
-        ask: async () => ({ ok: true }),
+        ask: async (command) => {
+          if (command.type === "inspect") return { ok: true, ...lastControl };
+          return { ok: true };
+        },
         dispose: () => undefined,
       };
     },
@@ -64,6 +85,10 @@ beforeEach(() => {
   origin = { clientId: "desk", local: true };
   off = new Set();
   folders = [];
+  holdsList = [];
+  handBackMock = vi.fn();
+  lastHandlers = null;
+  lastControl = { owner: "com.example.app", role: "AXButton", label: "Send" };
   whileStarting = null;
   whileArming = null;
   control = build();
@@ -127,5 +152,26 @@ describe("the person's pick of screen control", () => {
     control.service.noteTurnStarted(CHAT);
     await expect(control.service.start(call, { mode: "drive" })).rejects.toThrow("copilot_local_only");
     expect(session()).toBeNull();
+  });
+
+  it("keeps takeover banner active while heldByPerson is set, releases hold on Off, and settles pending review via reviewDecision", async () => {
+    control.service.noteTurnStarted(CHAT);
+    await set("drive");
+    await vi.waitFor(() => expect(session()).toBe("drive"));
+
+    // Pending review surfaces reviewLabel and settles cleanly via reviewDecision("cancel").
+    lastControl = { owner: "com.example.mail", role: "AXButton", label: "Send" };
+    const step = control.service.input(call, { op: "press", key: "return" });
+    await vi.waitFor(() => expect(control.state(SCOUT, CHAT).phase).toBe("review"));
+    expect(control.state(SCOUT, CHAT).reviewLabel).toBeTruthy();
+    control.reviewDecision({ botId: SCOUT, chatSessionId: CHAT, decision: "cancel" });
+    await expect(step).rejects.toThrow("copilot_cancelled");
+
+    // Takeover keeps `phase: "takeover"` and `heldByPerson: true` even if native helper dies, and Off releases it.
+    lastHandlers?.onEvent({ type: "human_takeover", epoch: 99, cause: "mouse_move" });
+    expect(control.state(SCOUT, CHAT)).toMatchObject({ phase: "takeover", heldByPerson: true });
+    await set("off");
+    expect(handBackMock).toHaveBeenCalled();
+    expect(control.state(SCOUT, CHAT)).toMatchObject({ phase: null, heldByPerson: false });
   });
 });

@@ -18,6 +18,7 @@ import {
 } from "./lib/cliRequest";
 export { asString, automaticProjectRegistrationParams, isPlainStandaloneFolder, proofCallerRootArgs } from "./lib/cliRequest";
 import { isCliMainArgv } from "./lib/cliDelegation";
+import { parseCoordinatePair, parseDragPath } from "./lib/cliDragPath";
 import type { CrossMachineHandoffTransport } from "../../desktop/src/main/services/chat/crossMachineHandoffOrchestrator";
 import type { AccountRollupFetcher } from "../../desktop/src/main/services/usage/usageTrackingService";
 import type { AccountResetCreditSpender } from "../../desktop/src/main/services/usage/accountUsageLiveRefresh";
@@ -1357,6 +1358,7 @@ export type FormatterId =
   | "browser-attach"
   | "browser-handoff"
   | "browser-status"
+  | "browser-tab-action"
   | "browser-dev-servers"
   | "browser-dev-server-stop"
   | "browser-text"
@@ -2016,7 +2018,8 @@ const TOP_LEVEL_HELP = `${ADE_BANNER}
     $ daex proof status | list | screenshot | record Manage proof and computer-use artifacts
     $ daex apple devices | apps | launch | tap     Control Apple simulators, capture, and input
     $ daex android status | create | start | tap   Drive this lane's Android emulator
-    $ daex copilot start | look | ring | click     A ${BRAND.BOT_NOUN} on the user's own screen, on the same computer
+    $ daex screen-control start | look | ring | click
+                                                    Screen control on the user's own screen (alias: copilot)
     $ daex app-control launch | observe | click | record
                                                     Drive this lane's Electron app, record it, file proof
     $ daex browser open | tabs | screenshot        Use ${BRAND.NAME}'s built-in browser pane
@@ -2182,10 +2185,14 @@ function commandHelpText(key: string): string | undefined {
     // Mac-only name keeps its own.
     return HELP_BY_COMMAND["screen"];
   }
+  if (key === "screen-control" || key === "co-pilot") {
+    return HELP_BY_COMMAND["copilot"];
+  }
   return withoutHiddenCloudHelp(HELP_BY_COMMAND[key]);
 }
 
 function helpCatalogTopic(key: string): string {
+  if (key === "screen-control" || key === "co-pilot") return "copilot";
   if (key === "windows-desktop" || key === "windows-desk") return "screen";
   if (
     (process.platform === "win32" || process.platform === "linux")
@@ -4223,7 +4230,10 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
     $ daex apple screenshot --out shot.png --text Capture a screenshot (filed as proof; prints cite:)
     $ daex apple screenshot --no-proof --text    A scratch shot that files nothing
     $ daex apple proof --caption "<what>" --text  Screenshot into the proof drawer
-    $ daex apple snapshot --text                 Capture selectable UI context
+    $ daex apple snapshot --text                 Capture selectable UI context (--diff for compact changes)
+    $ daex apple batch --steps '[...]' --text    Guarded multi-step batch (tap, drag/points, type, key)
+    $ daex apple do "<goal>" --text              Run a bounded reflex goal on the simulator
+    $ daex apple scroll-to --label "<text>" --text Scroll an offscreen element into view
     $ daex apple inspector --text                Show current inspector data
     $ daex apple inspect --x 120 --y 420 --text  Inspect a point in the simulator
     $ daex apple preview-status --text          Xcode MCP readiness for Preview Lab
@@ -4514,6 +4524,8 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
                                                     Drag inside a window (--real: onto another app)
     $ daex screen present main | display --text     Show the lane's windows on the user's screen, and back (Mac)
     $ daex screen wait --label "Done" --timeout 8000 --text
+    $ daex screen watch --pattern "Build succeeded" --text
+                                                    Watch for a settled screen change (also watches, unwatch, settle)
 
   Modifier keys: --ctrl, --alt, --shift, and --win (Windows key on Windows, Super on Linux).
   On Windows --cmd is sent as Ctrl and --opt as Alt; on a Mac --cmd is ⌘.
@@ -4526,7 +4538,7 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
 
   Capture:
     $ daex screen screenshot --out shot.png --text  Capture without filing proof
-    $ daex screen record start --caption "<what>"   Record; a caption files it
+    $ daex screen record start --caption "<what>"   Record; a caption files it (--plain / --keep-idle, --max-seconds <n>)
     $ daex proof step "<what happens next>"         A caption and chapter in the video
     $ daex screen record stop --text                Prints the duration and a cite line
     $ daex screen proof --caption "<what>" --text   Capture, re-observe, file proof
@@ -4564,7 +4576,7 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
   For the full Mac surface, run \`daex mac-desktop --help\`; the verbs match.
 `,
   "copilot": `${ADE_BANNER}
-  Screen control
+  Screen control (alias: daex screen-control, daex copilot)
 
   A ${BRAND.BOT_NOUN} draws and acts on the screen the person looks at. It works only
   in a ${BRAND.BOT_NOUN}'s own chat, on the Mac or Windows computer the person sits at.
@@ -4757,7 +4769,10 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
 
   Read the screen and act on elements:
     $ daex android snapshot --text                 The screen's elements: ref, role, name, center
-                                                   (--fresh reads again; a read is kept 5 s)
+                                                   (--fresh reads again; --diff for compact changes; kept 5 s)
+    $ daex android batch --steps '[...]' --text    Guarded multi-step batch (tap, drag/points, type, key)
+    $ daex android do "<goal>" --text              Run a bounded reflex goal on the emulator
+    $ daex android scroll-to --text "Item" --text  Scroll an offscreen element into view
     $ daex android find-element --label "Sign in" --text
     $ daex android tap-element --ref text:greet --text
                                                    (--hold-ms <ms> for a long press)
@@ -6839,7 +6854,7 @@ export function firstStandalonePositional(
       previousTokenWasValueCarrier = false;
       continue;
     }
-    if (token.startsWith("-")) {
+    if (token.startsWith("-") && !/^-\d+(?:\.\d+)?,-?\d+(?:\.\d+)?$/.test(token)) {
       const flagName = token.includes("=")
         ? token.slice(0, token.indexOf("="))
         : token;
@@ -19538,7 +19553,7 @@ function buildIosSimulatorPlan(
         "--project-root": "projectRoot", "--root": "projectRoot",
       },
       booleans: {
-        "--expo-go": "expoGo", "--build": "build", "--dev-build": "build", "--install": "install",
+        "--expo-go": "expoGo", "--build": "build", "--dev-build": "build", "--install": "install", "--reinstall": "reinstall",
         "--phone": "phone", "--physical": "phone", "--on-phone": "phone",
         "--open-drawer": "openDrawer", "--drawer": "openDrawer", "--force": "force", "-f": "force", "--here": "here",
       },
@@ -19593,6 +19608,7 @@ function buildIosSimulatorPlan(
           mode: expoGo ? "expo-go" : build ? "build" : "auto",
           ...(port != null ? { port } : {}),
           ...(strict.flags.install ? { install: true } : {}),
+          ...(strict.flags.reinstall ? { reinstall: true } : {}),
           ...(strict.flags.openDrawer ? { openDrawer: true } : {}),
           ...(strict.flags.force ? { force: true } : {}),
           // Publish Metro on the relay for DAEX Mobile only when asked; a simulator preview stays local.
@@ -19841,9 +19857,9 @@ function buildIosSimulatorPlan(
     };
   }
   if (sub === "screenshot" || sub === "capture") {
-    // Filed as proof by default; `--no-proof` is a scratch shot for an agent's
-    // own eyes, so a validation loop does not flood the proof drawer.
+    // Filed as proof by default unless `--no-proof` or scratch `--out` without `--caption`.
     const noProof = readFlag(args, ["--no-proof"]);
+    const caption = readValue(args, ["--caption", "--description", "--desc"]);
     // Resolved against the caller's directory: the copy runs here, not on the brain.
     const outValue = readValue(args, ["--out", "--out-path", "--output"]);
     const outPath = outValue ? path.resolve(outValue) : null;
@@ -19852,6 +19868,7 @@ function buildIosSimulatorPlan(
         deviceUdid: readIosSimulatorDevice(args),
         ...rootArgs(),
         ...(noProof ? { proof: false } : {}),
+        ...(caption ? { caption } : {}),
         // Read by a `--machine` call (cliMachineTargeting), which brings the
         // shot back here into --out; taken off before the call leaves here.
         ...(outPath ? { copyToCallerPath: outPath } : {}),
@@ -20593,6 +20610,13 @@ function buildIosSimulatorPlan(
     return iosAction("iOS simulator tap element", "tapElement", {
       ...elementTargetArgs(),
       ...(holdMs == null ? {} : { holdMs }),
+    });
+  }
+  if (sub === "scroll-to" || sub === "scroll-to-element") {
+    const maxSteps = readNumberOption(args, ["--max-scrolls", "--max-steps"]);
+    return iosAction("iOS simulator scroll to element", "scrollToElement", {
+      ...elementTargetArgs(),
+      ...(maxSteps == null ? {} : { maxSteps }),
     });
   }
   if (sub === "fill-element" || sub === "fill") {
@@ -21838,6 +21862,60 @@ function buildAppControlSubcommandPlan(args: string[]): CliPlan {
       ],
     };
   }
+  if (sub === "drag") {
+    const actionArgs = readAppControlAgentActionArgs(args);
+    const fromPair = readValue(args, ["--from"]);
+    const toPair = readValue(args, ["--to"]);
+    const rawPath = readValue(args, ["--path"]);
+    const parsedPath = rawPath
+      ? parseDragPath(rawPath, "app-control drag", (msg) => new CliUsageError(msg)).map(({ x: px, y: py }) => ({ x: px, y: py }))
+      : null;
+    const fromPt = parseCoordinatePair(fromPair) ?? (parsedPath ? parsedPath[0]! : null);
+    const toPt = parseCoordinatePair(toPair) ?? (parsedPath ? parsedPath[parsedPath.length - 1]! : null);
+    const destination = readBrowserDragDestinationArgs(args);
+    const x = readNumberOption(args, ["--x", "--from-x"]) ?? fromPt?.x ?? null;
+    const y = readNumberOption(args, ["--y", "--from-y"]) ?? fromPt?.y ?? null;
+    const toX = (typeof destination.toX === "number" ? destination.toX : null) ?? toPt?.x ?? null;
+    const toY = (typeof destination.toY === "number" ? destination.toY : null) ?? toPt?.y ?? null;
+    const targetArgs = {
+      ...readBrowserClickTargetArgs(args),
+      ...(fromPair && !parseCoordinatePair(fromPair) ? { handle: fromPair } : {}),
+    };
+    const destArgs = {
+      ...destination,
+      ...(toX != null && toY != null ? { toX, toY } : {}),
+      ...(toPair && !parseCoordinatePair(toPair) ? { toHandle: toPair } : {}),
+    };
+    const hasCoords = x != null || y != null;
+    if (hasCoords && (x == null || y == null)) {
+      throw new CliUsageError("app-control drag requires both --from-x and --from-y (or --from x,y).");
+    }
+    if (!hasCoords && Object.keys(targetArgs).length === 0) {
+      throw new CliUsageError("app-control drag requires a source: --from x,y, --path x1,y1;x2,y2, --from-x/--from-y, --selector, --text-match, --test-id, --element, or --handle.");
+    }
+    if (Object.keys(destArgs).length === 0) {
+      throw new CliUsageError("app-control drag requires a destination: --to x,y, --path x1,y1;x2,y2, --to-x/--to-y, --to-selector, --to-text-match, --to-test-id, --to-element, or --to-handle.");
+    }
+    const dragPath = parsedPath ?? (x != null && y != null && toX != null && toY != null ? [{ x, y }, { x: toX, y: toY }] : undefined);
+    return {
+      kind: "execute",
+      label: "App Control drag",
+      steps: [
+        appControlStep("result", "agentClick",
+          collectGenericObjectArgs(args, {
+            ...actionArgs,
+            ...targetArgs,
+            ...destArgs,
+            ...(x == null ? {} : { x }),
+            ...(y == null ? {} : { y }),
+            ...(dragPath ? { dragPath } : {}),
+            scale: readNumberOption(args, ["--scale"]),
+            coordinateSpace: readValue(args, ["--coordinate-space", "--coords"]),
+          }),
+        ),
+      ],
+    };
+  }
   if (sub === "fill") {
     const actionArgs = readAppControlAgentActionArgs(args);
     const targetArgs = readBrowserClickTargetArgs(args);
@@ -22895,6 +22973,7 @@ function buildBrowserPlanWithLiteralTail(args: string[], literalTail: string[]):
     const newTab = readFlag(args, ["--new-tab"]);
     const isolation = readBrowserIsolationArgs(args);
     const showPanel = readFlag(args, ["--panel", "--show-panel", "--reveal-panel"]);
+    const background = readFlag(args, ["--background", "--bg"]);
     const noPanel = readFlag(args, ["--no-panel", "--hidden"]);
     const claimArgs = {
       ...readToolClaimArgs(args),
@@ -22919,9 +22998,10 @@ function buildBrowserPlanWithLiteralTail(args: string[], literalTail: string[]):
       url,
       tabId,
       newTab: newTab && !activeTab ? true : undefined,
-      activate: agentOwnedCall && !activeTab && !showPanel ? false : undefined,
+      activate: background || (agentOwnedCall && !activeTab && !showPanel) ? false : undefined,
+      background: background ? true : undefined,
       reuseOwnedTab: autoReuseOwnedTab ? true : undefined,
-      openPanel: showPanel || (!noPanel && !agentOwnedCall),
+      openPanel: background ? false : showPanel || (!noPanel && !agentOwnedCall),
       ...isolation,
       ...claimArgs,
       ...genericArgs,
@@ -22963,7 +23043,7 @@ function buildBrowserPlanWithLiteralTail(args: string[], literalTail: string[]):
     return { kind: "execute", label: "browser open", steps: [navigateStep] };
   }
   if (sub === "new-tab" || sub === "tab" || sub === "new") {
-    const background = readFlag(args, ["--background"]);
+    const background = readFlag(args, ["--background", "--bg"]);
     const isolation = readBrowserIsolationArgs(args);
     const showPanel = readFlag(args, ["--panel", "--show-panel", "--reveal-panel"]);
     const noPanel = readFlag(args, ["--no-panel", "--hidden"]);
@@ -23078,6 +23158,7 @@ function buildBrowserPlanWithLiteralTail(args: string[], literalTail: string[]):
             ...(x == null ? {} : { x }),
             ...(y == null ? {} : { y }),
             ...targetArgs,
+            coordinateSpace: readValue(args, ["--coordinate-space", "--coords"]),
             button: readValue(args, ["--button"]),
             clickCount: readNumberOption(args, ["--click-count", "--count"]),
           }),
@@ -23121,7 +23202,6 @@ function buildBrowserPlanWithLiteralTail(args: string[], literalTail: string[]):
     // --literal` fills the literal string rather than "-- --literal".
     const text = explicitValue ?? browserPositionals(args).join(" ");
     if (explicitValue == null && !text.length) throw new CliUsageError("browser fill requires text.");
-    const fillPayloadKey = typeof targetArgs.text === "string" ? "value" : "text";
     return {
       kind: "execute",
       label: "browser fill",
@@ -23133,7 +23213,7 @@ function buildBrowserPlanWithLiteralTail(args: string[], literalTail: string[]):
           collectGenericObjectArgs(args, {
             ...actionArgs,
             ...targetArgs,
-            [fillPayloadKey]: text,
+            value: text,
           }),
         ),
       ],
@@ -23567,20 +23647,36 @@ function buildBrowserPlanWithLiteralTail(args: string[], literalTail: string[]):
     };
   }
   if (isBrowserSubcommand(sub, "drag")) {
-    const destination = readBrowserDragDestinationArgs(args);
-    const x = readNumberOption(args, ["--x", "--from-x"]);
-    const y = readNumberOption(args, ["--y", "--from-y"]);
+    const fromPair = readValue(args, ["--from"]);
+    const toPair = readValue(args, ["--to"]);
+    const rawPath = readValue(args, ["--path"]);
+    const dragPath = rawPath
+      ? parseDragPath(rawPath, "browser drag", (msg) => new CliUsageError(msg)).map(({ x: px, y: py }) => ({ x: px, y: py }))
+      : null;
+    const fromPt = parseCoordinatePair(fromPair) ?? (dragPath ? dragPath[0]! : null);
+    const toPt = parseCoordinatePair(toPair) ?? (dragPath ? dragPath[dragPath.length - 1]! : null);
+    const destination = {
+      ...readBrowserDragDestinationArgs(args),
+      ...(toPt ? { toX: toPt.x, toY: toPt.y } : {}),
+      ...(toPair && !parseCoordinatePair(toPair) ? { toHandle: toPair } : {}),
+    };
+    const x = readNumberOption(args, ["--x", "--from-x"]) ?? fromPt?.x ?? null;
+    const y = readNumberOption(args, ["--y", "--from-y"]) ?? fromPt?.y ?? null;
     const steps = readNumberOption(args, ["--steps"]);
-    const targetArgs = readBrowserClickTargetArgs(args);
+    const coordinateSpace = readValue(args, ["--coordinate-space", "--coords"]);
+    const targetArgs = {
+      ...readBrowserClickTargetArgs(args),
+      ...(fromPair && !parseCoordinatePair(fromPair) ? { handle: fromPair } : {}),
+    };
     const hasCoordinates = x != null || y != null;
     if (hasCoordinates && (x == null || y == null)) {
       throw new CliUsageError("browser drag requires both --x and --y when using source coordinates.");
     }
     if (!hasCoordinates && Object.keys(targetArgs).length === 0) {
-      throw new CliUsageError("browser drag requires a source: --x/--y, --selector, --text-match, --test-id, --element, or --handle.");
+      throw new CliUsageError("browser drag requires a source: --from x,y, --path x1,y1;x2,y2, --x/--y, --from-x/--from-y, --selector, --text-match, --test-id, --element, or --handle.");
     }
     if (Object.keys(destination).length === 0) {
-      throw new CliUsageError("browser drag requires a destination: --to-x/--to-y, --to-selector, --to-text-match, --to-test-id, --to-element, or --to-handle.");
+      throw new CliUsageError("browser drag requires a destination: --to x,y, --path x1,y1;x2,y2, --to-x/--to-y, --to-selector, --to-text-match, --to-test-id, --to-element, or --to-handle.");
     }
     return {
       kind: "execute",
@@ -23596,6 +23692,8 @@ function buildBrowserPlanWithLiteralTail(args: string[], literalTail: string[]):
             ...(y == null ? {} : { y }),
             ...targetArgs,
             ...destination,
+            ...(dragPath ? { dragPath } : {}),
+            ...(coordinateSpace ? { coordinateSpace } : {}),
             ...(steps == null ? {} : { steps }),
           }),
         ),
@@ -23804,10 +23902,28 @@ function buildBrowserPlanWithLiteralTail(args: string[], literalTail: string[]):
   }
   if (isBrowserSubcommand(sub, "record")) {
     const mode = (firstBrowserPositional(args) ?? "status").toLowerCase();
+    if (mode === "status") {
+      return {
+        kind: "execute",
+        label: "browser record status",
+        steps: [
+          actionStep(
+            "result",
+            "built_in_browser",
+            "getStatus",
+            collectGenericObjectArgs(args, readBrowserOwnedTabTargetArgs(args)),
+          ),
+        ],
+      };
+    }
     if (mode === "start" || mode === "begin") {
       const fps = readNumberOption(args, ["--fps", "--frame-rate"]);
       const caption = readValue(args, ["--caption", "--description", "--desc"]);
-      const plain = readFlag(args, ["--plain"]);
+      const plain = readFlag(args, ["--plain", "--keep-idle"]);
+      const maxSeconds = readNumberOption(args, ["--max-seconds"]);
+      if (maxSeconds != null && maxSeconds <= 0) {
+        throw new CliUsageError("browser record start --max-seconds must be greater than 0.");
+      }
       return {
         kind: "execute",
         label: "browser record start",
@@ -23820,7 +23936,8 @@ function buildBrowserPlanWithLiteralTail(args: string[], literalTail: string[]):
               ...readBrowserOwnedTabTargetArgs(args),
               ...(fps == null ? {} : { fps }),
               ...(caption ? { caption } : {}),
-              ...(plain ? { plain: true } : {}),
+              ...(plain ? { plain: true, keepIdle: true } : {}),
+              ...(maxSeconds == null ? {} : { maxSeconds }),
             }),
           ),
         ],
@@ -23829,7 +23946,7 @@ function buildBrowserPlanWithLiteralTail(args: string[], literalTail: string[]):
     if (mode === "stop" || mode === "end" || mode === "finish") {
       const ownerBase = readProofOwnerBase(args);
       const titleFlag = readValue(args, ["--title", "--name"]);
-      const plain = readFlag(args, ["--plain"]);
+      const plain = readFlag(args, ["--plain", "--keep-idle"]);
       return {
         kind: "execute",
         label: "browser record stop",
@@ -23840,7 +23957,7 @@ function buildBrowserPlanWithLiteralTail(args: string[], literalTail: string[]):
             "stopRecording",
             collectGenericObjectArgs(args, {
               ...readBrowserOwnedTabTargetArgs(args),
-              ...(plain ? { plain: true } : {}),
+              ...(plain ? { plain: true, keepIdle: true } : {}),
             }),
           ),
           {
@@ -23850,13 +23967,14 @@ function buildBrowserPlanWithLiteralTail(args: string[], literalTail: string[]):
             params: (values) => {
               // A caption supplied at `record start` is the opt-in signal that
               // this recording is reviewer-facing evidence. Without one the file
-              // stays scratch and nothing reaches the proof drawer.
+              // stays scratch and nothing reaches the proof drawer. If an
+              // auto-stop already filed it (`proofArtifactId`), skip duplicate ingest.
               const recording = unwrapActionEnvelope(values.result);
               const caption = isRecord(recording) ? asString(recording.caption) : null;
               const filePath = isRecord(recording) ? asString(recording.path) : null;
-              // How the demo was made; the proof keeps it at `metadata.demo`.
+              const alreadyFiledId = isRecord(recording) ? asString(recording.proofArtifactId) : null;
               const demo = isRecord(recording) && isRecord(recording.demo) ? recording.demo : null;
-              const shouldIngest = Boolean(caption && filePath);
+              const shouldIngest = Boolean(caption && filePath && !alreadyFiledId);
               return {
                 name: "ingest_computer_use_artifacts",
                 arguments: {
@@ -28952,7 +29070,7 @@ function buildCliPlanAsTyped(command: string[], options: CliPlanOptions): CliPla
     primary === "windows-desk"
   )
     return buildMacDesktopPlan(args);
-  if (primary === "copilot" || primary === "co-pilot") return buildCopilotPlan(args);
+  if (primary === "copilot" || primary === "co-pilot" || primary === "screen-control") return buildCopilotPlan(args);
   if (primary === "android") return buildAndroidPlan(args, { remote: Boolean(options.machine?.trim()) });
   if (
     primary === "app-control" ||
@@ -45330,7 +45448,7 @@ function formatBrowserHandoff(value: unknown): string {
   return lines.join("\n");
 }
 
-function formatBrowserStatus(value: unknown): string {
+function formatBrowserStatus(value: unknown, compactActionLabel?: string): string {
   const status = isRecord(value) ? value : {};
   const userBrowser = firstRecord(status, ["userBrowser"]);
   if (userBrowser) {
@@ -45503,16 +45621,31 @@ function formatBrowserStatus(value: unknown): string {
   // `open` / `new-tab` name the tab they drove in one line, so the agent does
   // not have to pick it out of the table (an agent's tab is not the active
   // one: agent opens do not take the human's focus).
-  const targetTabId = asString(status.targetTabId);
+  const targetTabId = asString(status.targetTabId)
+    ?? (compactActionLabel ? activeTabId : null);
   const targetTab = targetTabId ? ownTabs.find((tab) => asString(tab.id) === targetTabId) ?? null : null;
+  const targetVerb = compactActionLabel
+    ? "tab"
+    : status.targetTabCreated === true
+      ? "opened"
+      : "navigated";
   const targetLine = targetTabId
-    ? `${status.targetTabCreated === true ? "opened" : "navigated"}: ${targetTabId}${
+    ? `${targetVerb}: ${targetTabId}${
       asString(targetTab?.url) ? ` ${asString(targetTab?.url)}` : ""
     }`
     : null;
   // `open` / `new-tab` report only the tab they drove. The panel state and every
   // other chat's tab are `browser status`'s job; printing them here buried the
   // one line the caller needed under twenty lines of tabs it may not touch.
+  if (closedLine && !targetLine) {
+    return [
+      closedLine,
+      renderKeyValues(`${BRAND.NAME} browser`, [
+        ["tabs", tabUsage],
+        ["active tab", activeTabId],
+      ]),
+    ].join("\n");
+  }
   if (targetLine) {
     const otherTabs = ownTabs.length - (targetTab ? 1 : 0);
     return [
@@ -47255,6 +47388,8 @@ function formatTextOutput(
       return formatAppControlRecording(value);
     case "browser-status":
       return formatBrowserStatus(value);
+    case "browser-tab-action":
+      return formatBrowserStatus(value, "browser-tab-action");
     case "browser-attach":
       return formatBrowserAttach(value);
     case "browser-handoff":
@@ -47589,14 +47724,18 @@ function inferFormatter(
     return "app-control-action";
   if (
     label === "browser status" ||
-    label === "browser claim" ||
     label === "browser panel" ||
     label === "browser open" ||
     label === "browser new tab" ||
-    label === "browser switch" ||
     label === "browser close"
   )
     return "browser-status";
+  if (
+    label === "browser claim" ||
+    label === "browser switch" ||
+    label === "browser reload"
+  )
+    return "browser-tab-action";
   if (label === "browser dev servers") return "browser-dev-servers";
   if (label === "browser dev server stop") return "browser-dev-server-stop";
   if (label === "browser text") return "browser-text";

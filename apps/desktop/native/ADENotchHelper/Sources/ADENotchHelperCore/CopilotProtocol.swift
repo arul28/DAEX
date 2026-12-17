@@ -23,10 +23,12 @@ public enum CopilotAct: Equatable, Sendable {
     case window(action: String, app: String, placement: String?)
     case background(at: CGPoint?, pid: Int32, label: String, text: String?)
     case click(at: CGPoint, right: Bool, count: Int, modifiers: Set<CopilotModifier>)
-    case type(String)
-    case press(key: String, modifiers: Set<CopilotModifier>)
+    case type(String, expectedPid: Int32? = nil, expectedWindowId: UInt32? = nil, requireEditable: Bool = false)
+    case press(key: String, modifiers: Set<CopilotModifier>, expectedPid: Int32? = nil, expectedWindowId: UInt32? = nil)
     /// Lines; positive `dy` moves the content down.
     case scroll(at: CGPoint, dx: Int, dy: Int)
+    /// Polyline drag path in screen points.
+    case drag(points: [CGPoint], modifiers: Set<CopilotModifier>)
 }
 
 public enum CopilotCommand: Equatable, Sendable {
@@ -36,6 +38,7 @@ public enum CopilotCommand: Equatable, Sendable {
     case say(String, displayId: UInt32?)
     case ring(id: String, rect: CGRect, label: String?, tone: CopilotTone)
     case arrow(id: String, target: CGPoint, from: CGPoint?, label: String?, tone: CopilotTone)
+    case strokes(id: String, strokes: [[CGPoint]], width: Double, label: String?, tone: CopilotTone)
     case ripple(at: CGPoint, tone: CopilotTone)
     /// `to` nil puts the ghost cursor away.
     case cursor(to: CGPoint?, seconds: Double)
@@ -76,6 +79,10 @@ public enum CopilotCommand: Equatable, Sendable {
         case "arrow":
             guard let id, let target = point(d) else { return nil }
             return .arrow(id: id, target: target, from: point(d, "fromX", "fromY"), label: label, tone: tone)
+        case "strokes":
+            guard let id, let parsed = parseStrokes(d) else { return nil }
+            let width = min(max(number(d["width"]) ?? 3.5, 1), 24)
+            return .strokes(id: id, strokes: parsed, width: width, label: label, tone: tone)
         case "ripple": return point(d).map { .ripple(at: $0, tone: tone) }
         case "cursor":
             return .cursor(to: point(d), seconds: min(max((number(d["ms"]) ?? 180) / 1_000, 0), 3))
@@ -111,6 +118,8 @@ public enum CopilotCommand: Equatable, Sendable {
         let names = d["modifiers"] as? [String] ?? []
         let modifiers = Set(names.compactMap(CopilotModifier.init(rawValue:)))
         guard modifiers.count == Set(names).count else { return nil }
+        let expectedPid = integer(d["pid"]).flatMap { $0 > 1 && $0 <= Int64(Int32.max) ? Int32($0) : nil }
+        let expectedWindowId = integer(d["windowId"]).flatMap { $0 > 0 ? UInt32(exactly: $0) : nil }
         switch d["op"] as? String {
         case "window":
             guard let app = d["app"] as? String, !app.isEmpty, app.count <= 80,
@@ -130,15 +139,61 @@ public enum CopilotCommand: Equatable, Sendable {
             return .click(at: at, right: d["button"] as? String == "right", count: Int(min(max(number(d["count"]) ?? 1, 1), 3)), modifiers: modifiers)
         case "type":
             guard let text = d["text"] as? String, !text.isEmpty, text.count <= maxTextLength else { return nil }
-            return .type(text)
+            return .type(text, expectedPid: expectedPid, expectedWindowId: expectedWindowId, requireEditable: d["requireEditable"] as? Bool ?? false)
         case "press":
             guard let key = (d["key"] as? String)?.lowercased(), CopilotKeys.code(key) != nil else { return nil }
-            return .press(key: key, modifiers: modifiers)
+            return .press(key: key, modifiers: modifiers, expectedPid: expectedPid, expectedWindowId: expectedWindowId)
         case "scroll":
             guard let at = point(d), let dx = number(d["dx"]), let dy = number(d["dy"]) else { return nil }
             return .scroll(at: at, dx: Int(min(max(dx, -100), 100)), dy: Int(min(max(dy, -100), 100)))
+        case "drag":
+            if let pts = parsePointList(d["points"]), pts.count >= 2, pts.count <= 256 {
+                return .drag(points: pts, modifiers: modifiers)
+            }
+            if let from = point(d, "fromX", "fromY"), let to = point(d) {
+                return .drag(points: [from, to], modifiers: modifiers)
+            }
+            return nil
         default: return nil
         }
+    }
+
+    private static func parsePoint(_ raw: Any) -> CGPoint? {
+        if let dict = raw as? [String: Any] { return point(dict) }
+        if let pair = raw as? [Any], pair.count == 2,
+           let px = coordinate(pair[0]), let py = coordinate(pair[1]) {
+            return CGPoint(x: px, y: py)
+        }
+        return nil
+    }
+
+    private static func parsePointList(_ raw: Any?) -> [CGPoint]? {
+        guard let list = raw as? [Any], !list.isEmpty else { return nil }
+        var out: [CGPoint] = []
+        out.reserveCapacity(list.count)
+        for item in list {
+            guard let pt = parsePoint(item) else { return nil }
+            out.append(pt)
+        }
+        return out
+    }
+
+    private static func parseStrokes(_ d: [String: Any]) -> [[CGPoint]]? {
+        if let rawStrokes = d["strokes"] as? [Any], !rawStrokes.isEmpty, rawStrokes.count <= 64 {
+            var total = 0
+            var out: [[CGPoint]] = []
+            for raw in rawStrokes {
+                guard let pts = parsePointList(raw), pts.count >= 2 else { return nil }
+                total += pts.count
+                guard total <= 4_096 else { return nil }
+                out.append(pts)
+            }
+            return out
+        }
+        if let pts = parsePointList(d["points"]), pts.count >= 2, pts.count <= 4_096 {
+            return [pts]
+        }
+        return nil
     }
 
     private static func number(_ value: Any?) -> Double? {
@@ -229,4 +284,118 @@ public enum CopilotKeys {
     }()
 
     public static func code(_ name: String) -> UInt16? { codes[name] }
+}
+
+/// Result of clamping an annotation rect into canvas bounds.
+public struct CopilotDrawBounds: Equatable, Sendable {
+    public let rect: CGRect
+    public let visible: Bool
+    public let clipped: Bool
+    public let state: String
+
+    public init(rect: CGRect, visible: Bool, clipped: Bool, state: String) {
+        self.rect = rect
+        self.visible = visible
+        self.clipped = clipped
+        self.state = state
+    }
+}
+
+/// Pure geometry helpers for clamping overlays strictly inside display bounds.
+public enum CopilotGeometry {
+    /// Expands `rect` by `inset` and clamps it (plus halo `margin`) strictly inside `(0, 0, canvasSize)`.
+    public static func clampRingRect(_ rect: CGRect, inset: CGFloat = 7, margin: CGFloat = 10, canvasSize: CGSize) -> CopilotDrawBounds {
+        let expanded = rect.insetBy(dx: -inset, dy: -inset)
+        let canvas = CGRect(origin: .zero, size: canvasSize)
+        guard canvasSize.width > margin * 2, canvasSize.height > margin * 2 else {
+            return CopilotDrawBounds(rect: expanded, visible: false, clipped: true, state: "off_screen")
+        }
+        let visible = expanded.intersects(canvas)
+        let safe = canvas.insetBy(dx: margin, dy: margin)
+        let minSide: CGFloat = min(12, min(safe.width, safe.height))
+        var minX = max(safe.minX, min(expanded.minX, safe.maxX - minSide))
+        var minY = max(safe.minY, min(expanded.minY, safe.maxY - minSide))
+        var maxX = min(safe.maxX, max(expanded.maxX, minX + minSide))
+        var maxY = min(safe.maxY, max(expanded.maxY, minY + minSide))
+        if maxX - minX < minSide {
+            minX = max(safe.minX, safe.maxX - minSide)
+            maxX = min(safe.maxX, minX + minSide)
+        }
+        if maxY - minY < minSide {
+            minY = max(safe.minY, safe.maxY - minSide)
+            maxY = min(safe.maxY, minY + minSide)
+        }
+        let clamped = CGRect(x: minX, y: minY, width: max(0, maxX - minX), height: max(0, maxY - minY))
+        let clipped = abs(clamped.minX - expanded.minX) > 0.5
+            || abs(clamped.minY - expanded.minY) > 0.5
+            || abs(clamped.maxX - expanded.maxX) > 0.5
+            || abs(clamped.maxY - expanded.maxY) > 0.5
+        let state = !visible ? "off_screen" : (clipped ? "clipped" : "visible")
+        return CopilotDrawBounds(rect: clamped, visible: visible, clipped: clipped, state: state)
+    }
+}
+
+/// Candidate identity for app resolution and ambiguity reporting.
+public struct CopilotAppCandidate: Equatable, Sendable {
+    public let name: String
+    public let bundleId: String?
+    public let pid: Int32?
+    public let aliases: [String]
+
+    public init(name: String, bundleId: String? = nil, pid: Int32? = nil, aliases: [String] = []) {
+        self.name = name
+        self.bundleId = bundleId
+        self.pid = pid
+        self.aliases = aliases
+    }
+
+    public var payload: [String: Any] {
+        var dict: [String: Any] = ["name": name]
+        if let bundleId { dict["bundleId"] = bundleId }
+        if let pid { dict["pid"] = pid }
+        return dict
+    }
+}
+
+public enum CopilotAppMatchResult: Equatable, Sendable {
+    case unique(CopilotAppCandidate)
+    case ambiguous([CopilotAppCandidate])
+    case missing
+}
+
+public enum CopilotWindowMatcher {
+    /// DAEX's own apps (production and dev builds), never targetable by screen control.
+    public static func isDaex(_ name: String?) -> Bool {
+        guard let name else { return false }
+        let value = name.precomposedStringWithCompatibilityMapping.lowercased()
+        return value.range(of: #"^((com|dev)\.(ade|daex)\.|(ade|daex)([ ._-]|$))"#, options: .regularExpression) != nil
+    }
+
+    /// DAEX, password managers, and macOS security prompts.
+    public static func isForbidden(_ name: String?) -> Bool {
+        guard let name else { return false }
+        if isDaex(name) { return true }
+        let value = name.precomposedStringWithCompatibilityMapping.lowercased()
+        return value.range(of: #"password|agilebits|bitwarden|keepass|dashlane|lastpass|proton[ .-]?pass|roboform|enpass|keeper|nordpass|keychain|credential|strongbox|safeincloud|securityagent|loginwindow|authkit|localauthentication|coreservicesuiagent|usernotificationcenter|screencaptureui"#, options: .regularExpression) != nil
+    }
+
+    public static func normalize(_ name: String) -> String {
+        let trimmed = name.precomposedStringWithCompatibilityMapping.trimmingCharacters(in: .whitespacesAndNewlines)
+        let bare = trimmed.lowercased().hasSuffix(".app") ? String(trimmed.dropLast(4)) : trimmed
+        return bare.lowercased()
+    }
+
+    /// Matches `wanted` against candidates by exact name, alias, or bundle ID, reporting structured ambiguity when > 1 match.
+    public static func match(wanted: String, candidates: [CopilotAppCandidate]) -> CopilotAppMatchResult {
+        let key = normalize(wanted)
+        guard !key.isEmpty else { return .missing }
+        let exact = candidates.filter { candidate in
+            normalize(candidate.name) == key
+                || candidate.bundleId.map({ $0.lowercased() == key }) == true
+                || candidate.aliases.contains(where: { normalize($0) == key })
+        }
+        if exact.count == 1 { return .unique(exact[0]) }
+        if exact.count > 1 { return .ambiguous(exact) }
+        return .missing
+    }
 }

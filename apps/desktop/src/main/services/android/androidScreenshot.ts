@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { PNG } from "pngjs";
@@ -41,6 +42,21 @@ export function parseRawScreencap(data: Buffer): RawFrame {
   }
   if (format !== 1 && format !== 2) throw new Error(`The emulator's screen capture is in pixel format ${format}, not RGBA.`);
   return { width, height, rgba: data.subarray(header, header + pixels) };
+}
+
+/**
+ * Hashes a raw `screencap` frame after masking out the top status-bar band
+ * (default 6% of height: clock, battery, signal) so status-bar clock ticks
+ * never produce false-positive screen-change observations.
+ */
+export function hashAndroidRawFrame(data: Buffer, maskTopFraction = 0.06): string {
+  const { width, height, rgba } = parseRawScreencap(data);
+  const skipRows = height >= 100 ? Math.min(height - 1, Math.ceil(height * maskTopFraction)) : 0;
+  const startByte = skipRows * width * 4;
+  return createHash("sha256")
+    .update(`${width}x${height}:${skipRows}:`)
+    .update(rgba.subarray(startByte))
+    .digest("hex");
 }
 
 // Proof and named PNGs need the physical display. scrcpy normally carries

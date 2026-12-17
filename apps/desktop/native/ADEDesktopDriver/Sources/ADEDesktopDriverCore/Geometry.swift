@@ -451,4 +451,62 @@ public enum Geometry {
             height: size.height
         )
     }
+
+    /// Maximum waypoints accepted for a continuous polyline drag.
+    public static let maxDragPathPoints = 128
+
+    /// Interpolates a polyline (`2...maxDragPathPoints` waypoints) into the
+    /// sequence of drag move points AFTER `waypoints[0]`, ending at `waypoints.last`.
+    /// Distributes steps proportionally to segment length while guaranteeing
+    /// every segment gets at least one step so waypoints are hit smoothly.
+    public static func polylineSteps(_ waypoints: [CGPoint], totalSteps: Int) -> [CGPoint] {
+        guard waypoints.count >= 2 else { return [] }
+        let segmentCount = waypoints.count - 1
+        let lengths: [CGFloat] = (0..<segmentCount).map { idx in
+            let dx = waypoints[idx + 1].x - waypoints[idx].x
+            let dy = waypoints[idx + 1].y - waypoints[idx].y
+            return hypot(dx, dy)
+        }
+        let totalLength = lengths.reduce(0, +)
+        let targetSteps = max(segmentCount, totalSteps)
+        let extraSteps = max(0, targetSteps - segmentCount)
+
+        var segmentSteps = [Int](repeating: 1, count: segmentCount)
+        if extraSteps > 0 {
+            if totalLength > 0 {
+                var assigned = 0
+                for idx in 0..<segmentCount {
+                    let share = Int((CGFloat(extraSteps) * (lengths[idx] / totalLength)).rounded(.down))
+                    segmentSteps[idx] += share
+                    assigned += share
+                }
+                let remainder = extraSteps - assigned
+                if remainder > 0 {
+                    let order = (0..<segmentCount).sorted { lengths[$0] > lengths[$1] }
+                    for i in 0..<remainder {
+                        segmentSteps[order[i % segmentCount]] += 1
+                    }
+                }
+            } else {
+                segmentSteps[segmentCount - 1] += extraSteps
+            }
+        }
+
+        var result: [CGPoint] = []
+        result.reserveCapacity(targetSteps)
+        for idx in 0..<segmentCount {
+            let a = waypoints[idx]
+            let b = waypoints[idx + 1]
+            let steps = segmentSteps[idx]
+            for s in 1...steps {
+                if s == steps {
+                    result.append(b)
+                } else {
+                    let t = CGFloat(s) / CGFloat(steps)
+                    result.append(CGPoint(x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t))
+                }
+            }
+        }
+        return result
+    }
 }

@@ -2888,6 +2888,13 @@ app.whenReady().then(async () => {
   const builtInBrowserService = createBuiltInBrowserService({
     getLogger: () => getActiveContext().logger,
     demoEngine: chromiumDemoEngine,
+    ingestArtifacts: (request, projectRoot) => {
+      const targetCtx = (projectRoot ? projectContexts.get(normalizeProjectRoot(projectRoot)) : null)
+        ?? getActiveContext();
+      const broker = targetCtx.computerUseArtifactBrokerService;
+      if (!broker) return { artifacts: [], links: [] };
+      return broker.ingest(request);
+    },
     messages: messagesIntegration,
     passwords: localPasswords,
     getProjectRootForWindow: (win) => getWindowSession(win.id).binding?.rootPath ?? null,
