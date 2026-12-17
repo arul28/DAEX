@@ -6542,7 +6542,28 @@ export const SessionListPane = React.memo(function SessionListPane({
         data-onboarding-anchor="session-list"
       >
         {boardReplacesList ? (
-          boardElement
+          firstLoadFailure?.kind === "error" ? (
+            <div className="flex h-full min-h-0 flex-col">
+              <div className="mx-2 mb-1.5 flex shrink-0 items-start gap-2 rounded-md border border-amber-500/20 bg-amber-500/[0.06] px-2.5 py-2 text-[11px] text-fg/80">
+                <div className="min-w-0 flex-1">
+                  <div className="font-medium text-fg/90">Couldn't load this machine's chats</div>
+                  <div className="mt-0.5 text-[10px] leading-snug text-muted-fg/75">{firstLoadFailure.detail}</div>
+                </div>
+                {onRetryFirstLoad ? (
+                  <button
+                    type="button"
+                    className="shrink-0 rounded px-1.5 py-0.5 text-[10px] font-medium text-fg/80 transition-colors hover:bg-fg/[0.08] hover:text-fg"
+                    onClick={onRetryFirstLoad}
+                  >
+                    Try again
+                  </button>
+                ) : null}
+              </div>
+              <div className="min-h-0 flex-1">{boardElement}</div>
+            </div>
+          ) : (
+            boardElement
+          )
         ) : !hasAnySessions && !hasForeignSessions && chipFiltersActive && firstLoadFailure?.kind !== "error" ? (
           // Chip filters persist across restarts, so an empty list has to say
           // WHY it is empty — otherwise a filter left on last week reads as

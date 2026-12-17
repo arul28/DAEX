@@ -81,6 +81,7 @@ import {
   clearPendingFilesOpenRequest,
   subscribeFilesOpenInTools,
   takePendingFilesOpenRequest,
+  useFilesOpenProjectScopeKey,
   type FilesOpenRequest,
 } from "./filesOpenRequests";
 import { LaneMachineMarker } from "../../terminals/LaneMachineMarker";
@@ -271,6 +272,7 @@ function FilesWorkbenchOnCopy({
   // A pin that names the tab's own copy is not "another machine": the state
   // below stays null for it, and every call still names the tab's copy.
   const boundBindingKey = boundProjectBinding.key;
+  const surfaceProjectScopeKey = useFilesOpenProjectScopeKey();
   const [machinePin, setMachinePin] = useState<OpenProjectBinding | null>(
     () => otherCopyPin(seedPin, boundBindingKey),
   );
@@ -1314,8 +1316,7 @@ function FilesWorkbenchOnCopy({
       setSelectedNodePath(path);
       setEmbeddedSurface("editor");
       if (opts.line && opts.line > 0) {
-        const revealProjectScope = boundBindingKey?.trim() || boundProjectRootPath?.trim() || null;
-        setPendingReveal(path, { line: opts.line, column: opts.column }, workspaceId, revealProjectScope);
+        setPendingReveal(path, { line: opts.line, column: opts.column }, workspaceId, surfaceProjectScopeKey);
       }
       try {
         // The viewer reads the same LRU through useFileContent, so a cached
@@ -1357,7 +1358,7 @@ function FilesWorkbenchOnCopy({
         setError(formatFilesError(err));
       }
     },
-    [files, workspace, workspaceId, applyGroups, recentSessionKey, revalidateOpenedFile, boundBindingKey, boundProjectRootPath],
+    [files, workspace, workspaceId, applyGroups, recentSessionKey, revalidateOpenedFile, surfaceProjectScopeKey],
   );
 
   const handleActivateTab = useCallback(
