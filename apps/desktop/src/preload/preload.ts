@@ -1554,6 +1554,7 @@ import type { DatabaseCopiesBridge } from "../shared/types/startupRecovery";
 import type { ProductSurveyBridge } from "../shared/types/productSurveys";
 import { HOME_WIDGETS_IPC, type HomeClipboardState, type HomeNowPlayingCommand, type HomeNowPlayingState, type HomeWidgetsBridge } from "../shared/types/homeWidgets";
 import { BRAND } from "../shared/brand";
+import type { PromoOffer } from "../shared/promoReward";
 
 // Renderer errors reach Sentry through main over this bridge, so the
 // renderer's CSP never has to allow Sentry's host (see main/sentry/initMain.ts).
@@ -14817,6 +14818,9 @@ const adeBridge = {
       ipcRenderer.invoke(IPC.accountPollDeviceLogin, args),
     cancelDeviceLogin: (args: { sessionId: string }): Promise<AdeAccountStatus> =>
       ipcRenderer.invoke(IPC.accountCancelDeviceLogin, args),
+    // Signed out, account level: no pin.
+    promoOffer: (code: string): Promise<PromoOffer> =>
+      ipcRenderer.invoke(IPC.accountPromoOffer, { code }),
     signOut: (): Promise<AdeAccountStatus> =>
       ipcRenderer.invoke(IPC.accountSignOut),
     // Account level, no pin: main deletes the account with its own token.

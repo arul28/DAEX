@@ -9,9 +9,10 @@
  * What a code gives and whether it still works is the account server's answer
  * (`apps/account-directory/src/cloud/promoCodes.ts`).
  */
-import { useSyncExternalStore } from "react";
+import { useEffect, useState, useSyncExternalStore } from "react";
 import { accountDirectoryBase } from "./accountDirectory";
 import { LINKS } from "./links";
+import { lookUpPromoOffer, promoRewardWords, type PromoOffer, type PromoRewardWords } from "../../../desktop/src/shared/promoReward";
 import { parseCloudCode } from "../../../account-directory/src/cloud/inviteCode";
 
 export const PROMO_STORAGE_KEY = "daex.promoCode.v1";
@@ -96,16 +97,26 @@ export function decorateWebClientLinkWithPromo(target: Element): void {
   }
 }
 
-export type PromoLookup = { state: "open"; milli: number } | { state: "closed" } | { state: "unavailable" };
+const offers = new Map<string, PromoOffer>();
 
-/** What the code gives now, from the account server's public lookup. Sends nothing but the code. */
-export async function lookUpPromo(code: string, signal?: AbortSignal): Promise<PromoLookup> {
-  try {
-    const response = await fetch(`${ACCOUNT_DIRECTORY}/invites/${encodeURIComponent(code)}`, { signal, credentials: "omit" });
-    if (response.status === 404) return { state: "closed" };
-    const body = response.ok ? (await response.json()) as { promo?: { milli?: unknown } } : null;
-    return typeof body?.promo?.milli === "number" ? { state: "open", milli: body.promo.milli } : { state: "unavailable" };
-  } catch {
-    return { state: "unavailable" };
-  }
+/** What the code gives now, from the account server's public lookup (asked once a page load); null while it is asked. */
+export function usePromoOffer(code: string | null): PromoOffer | null {
+  const [, arrived] = useState(0);
+  useEffect(() => {
+    if (!code || offers.has(code)) return;
+    let current = true;
+    void lookUpPromoOffer(ACCOUNT_DIRECTORY, code).then((offer) => {
+      offers.set(code, offer);
+      if (current) arrived((count) => count + 1);
+    });
+    return () => {
+      current = false;
+    };
+  }, [code]);
+  return code ? offers.get(code) ?? null : null;
+}
+
+/** The code's reward in words (the same as the apps'), or null until the server says it can be used. */
+export function promoRewardOf(offer: PromoOffer | null): PromoRewardWords | null {
+  return offer?.state === "open" ? promoRewardWords({ credits: offer.credits, buys: offer.buys, beforeSignIn: true }) : null;
 }

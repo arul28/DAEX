@@ -56,6 +56,7 @@ import type {
   CloudReferralSummary,
 } from "../../../account-directory/src/cloud/contract";
 import { BRAND } from "./brand";
+import { promoRewardWords } from "./promoReward";
 import { displayLegacyDefaultName } from "./legacyDefaultNames";
 export {
   CLOUD_ALWAYS_ALLOW_MAX_RULES,
@@ -1288,16 +1289,16 @@ function readCloudPromoUse(value: unknown): CloudPromoUse | null {
   const raw = value as Record<string, unknown>;
   if (typeof raw.code !== "string" || !raw.code) return null;
   if (raw.state !== "pending" && raw.state !== "paid" && raw.state !== "refused") return null;
-  return { code: raw.code, milli: finite(raw.milli), state: raw.state };
+  return { code: raw.code, milli: finite(raw.milli), state: raw.state, ...(typeof raw.buys === "string" && raw.buys ? { buys: raw.buys } : {}) };
 }
 
-/** What a promo code did, in one title and one sentence. `credits` is its amount as the account's app shows it ("300"). */
+/** What a promo code did, in a title and a few short sentences (`promoRewardWords`). `credits` is its amount as the account's app shows it ("300"). */
 export function cloudPromoNotice(promo: CloudPromoUse, credits: string): { title: string; message: string } {
-  if (promo.state === "paid") return { title: `+${credits} credits`, message: `From code ${promo.code}. They never expire.` };
   if (promo.state === "refused") {
     return { title: `Code ${promo.code} can't add credits`, message: `This computer already gave another ${BRAND.NAME} account free credits.` };
   }
-  return { title: `Code ${promo.code} accepted`, message: `Your ${credits} credits arrive when you first use ${BRAND.CLOUD_NAME}, and they never expire.` };
+  const { title, buys, when, keeps } = promoRewardWords({ credits, buys: promo.buys, paid: promo.state === "paid" });
+  return { title, message: [buys, when, keeps].filter(Boolean).join(" ") };
 }
 
 /** `POST /cloud/referrals/redeem`'s answer when it took the invite, or null when the answer isn't one. */

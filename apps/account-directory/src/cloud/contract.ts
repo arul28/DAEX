@@ -1571,7 +1571,13 @@ export type CloudReferralSummary = {
  * code, never both. `pending` until it first uses DAEX Cloud, then `paid`, or
  * `refused` when its computer already gave another account credits.
  */
-export type CloudPromoUse = { code: string; milli: number; state: "pending" | "paid" | "refused" };
+export type CloudPromoUse = {
+  code: string;
+  milli: number;
+  state: "pending" | "paid" | "refused";
+  /** What the credits buy at the account's rates now, a sentence to show (`creditsBuy.ts`). Left out when refused or unreadable. */
+  buys?: string;
+};
 
 /**
  * Why `POST /cloud/referrals/redeem` refused a code (`error.reason`, code
@@ -1597,8 +1603,8 @@ export type CloudInviteRedeemResult = {
 /** `GET /invites/<code>` (public, rate-limited): the inviter's first name, or null when Clerk has none. */
 export type CloudInviteLookup = {
   firstName: string | null;
-  /** Set when the code is a promo code that can be used now: what it gives, in thousandths. */
-  promo?: { code: string; milli: number };
+  /** Set when the code is a promo code that can be used now: what it gives, in thousandths and as a new account's app shows it, and what that buys (`creditsBuy.ts`). */
+  promo?: { code: string; milli: number; credits?: number; buys?: string };
 };
 
 /** One computer a cheaper plan's limits may free: its lane (when it holds one), the branch its work goes to, its disk. */

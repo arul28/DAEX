@@ -64,6 +64,42 @@ enum PendingInvite {
   static func isPromo(_ code: String) -> Bool { !isInvite(code) }
 }
 
+/// What a promo code gives a new account, before anyone signs in: the account
+/// server's public `GET /invites/<CODE>` (the desktop's `lookUpPromoOffer`).
+/// Sends nothing but the code.
+enum PromoOffer: Equatable {
+  case open(credits: String?, buys: String?)
+  case closed
+  case unavailable
+
+  var reward: PromoRewardWords? {
+    guard case .open(let credits, let buys) = self else { return nil }
+    return PromoRewardWords(credits: credits, buys: buys, beforeSignIn: true)
+  }
+
+  private struct Answer: Decodable {
+    struct Promo: Decodable {
+      let credits: Int?
+      let buys: String?
+    }
+    let promo: Promo?
+  }
+
+  static func lookUp(_ code: String) async -> PromoOffer {
+    #if DEBUG
+    // `-adePromoOffer <sentence>` at launch answers a 300-credit code, for previews with no server.
+    if let buys = UserDefaults.standard.string(forKey: "adePromoOffer") { return .open(credits: "300", buys: buys) }
+    #endif
+    guard let baseURL = AccountConfig.directoryBaseURL else { return .unavailable }
+    var request = URLRequest(url: baseURL.appendingPathComponent("invites").appendingPathComponent(code))
+    request.timeoutInterval = 8
+    guard let (data, response) = try? await URLSession.adeAccount.data(for: request), let http = response as? HTTPURLResponse else { return .unavailable }
+    if http.statusCode == 404 { return .closed }
+    guard http.statusCode == 200, let promo = (try? JSONDecoder().decode(Answer.self, from: data))?.promo else { return .unavailable }
+    return .open(credits: promo.credits.map { $0.formatted(.number.locale(Locale(identifier: "en_US"))) }, buys: promo.buys)
+  }
+}
+
 /// What this phone already said about an account's promo code, so "+300
 /// credits" is said once, when it pays (the desktop's `promoNotices.ts`).
 /// Keyed by the account's own invite code and the promo code; never an email.

@@ -1298,6 +1298,7 @@ export const IPC = {
   accountStartDeviceLogin: "ade.account.startDeviceLogin",
   accountPollDeviceLogin: "ade.account.pollDeviceLogin",
   accountCancelDeviceLogin: "ade.account.cancelDeviceLogin",
+  accountPromoOffer: "ade.account.promoOffer",
   accountSignOut: "ade.account.signOut",
   /** Deletes the signed-in ADE account (`POST /account/delete`), then signs out. Account level: no pin. */
   accountDelete: "ade.account.delete",

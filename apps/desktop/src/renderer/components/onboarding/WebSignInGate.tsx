@@ -13,6 +13,7 @@ export function WebSignInGate({
   clerk,
   subtitle,
   invite = false,
+  promoCode,
 }: {
   linkWaiting?: boolean;
   /** ADE's own Clerk sign-in; without it the card shows one button that opens Clerk's page. */
@@ -20,6 +21,7 @@ export function WebSignInGate({
   subtitle?: string;
   /** The invite box, for an account sign-up. Off on the page a desktop sign-in opens (the code belongs on the desktop). */
   invite?: boolean;
+  promoCode?: string | null;
 } = {}) {
   const { status, loading } = useAccountStatus();
 
@@ -42,6 +44,7 @@ export function WebSignInGate({
             subtitle={subtitle ?? (linkWaiting ? "Your link opens after you sign in." : undefined)}
             clerk={clerk}
             invite={invite}
+            promoCode={promoCode}
           />
         )}
       </div>
@@ -59,15 +62,17 @@ export function WebSignInScreen({
   clerk,
   subtitle,
   invite = false,
+  promoCode,
 }: {
   linkWaiting?: boolean;
   clerk?: ClerkSignInSetup;
   subtitle?: string;
   invite?: boolean;
+  promoCode?: string | null;
 } = {}) {
   return (
     <AppearanceRoot>
-      <WebSignInGate linkWaiting={linkWaiting} clerk={clerk} subtitle={subtitle} invite={invite} />
+      <WebSignInGate linkWaiting={linkWaiting} clerk={clerk} subtitle={subtitle} invite={invite} promoCode={promoCode} />
     </AppearanceRoot>
   );
 }

@@ -18,6 +18,7 @@ import { idleCleanupEntries } from "./idleCleanup";
 import { planCleanupState } from "./planCleanup";
 import { cloudCatalog, cloudMacOffer, isMeteredStatus, nextPlanOffer } from "./plans";
 import { macIdleStopMinutes, macReaches } from "./macSwitch";
+import { accountBuyTerms, creditsBuyLine } from "./creditsBuy";
 import { readSummaryRow, referralSummary } from "./referrals";
 import { periodPhones, phoneAccess, phoneAccessConfigured, phoneAccountStateFrom, type PhoneRow } from "./phones";
 import {
@@ -212,6 +213,9 @@ export async function buildAccountState(
         periodPhoneRows ?? [],
       )
     : undefined;
+  const promoBuys = referral?.promo && referral.promo.state !== "refused"
+    ? creditsBuyLine(referral.promo.milli, accountBuyTerms(pricing, phoneAccessRead?.access === "on", macShown))
+    : null;
   return {
     ...(pricing && knowsV3 ? { pricing } : {}),
     ...(sponsored ? { sponsored } : {}),
@@ -240,7 +244,7 @@ export async function buildAccountState(
       grantedMilli: account.earned_granted_milli,
     },
     freePlan: { ...freePlanOf(account, growth?.has_claim === 1, creditScale), ...(freeGithub ? { github: freeGithub } : {}) },
-    ...(referral ? { referral } : {}),
+    ...(referral ? { referral: promoBuys ? { ...referral, promo: { ...referral.promo!, buys: promoBuys } } : referral } : {}),
     phone,
     // No account-wide disk since Pricing v2: each size has its own maximum.
     disk: { usedGb: diskUsed, limitGb: null },

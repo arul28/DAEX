@@ -701,11 +701,15 @@ struct SettingsInviteSection: View {
     } else if let opened = Optional(syncService.openedInviteCode), opened != nil || referral.promo?.state == "pending" {
       // A code opened on an account that can't take one: say why, not nothing.
       ADESettingsSection(referral.promo == nil ? "Invite" : "Promo code", symbol: "gift", tint: .pink) {
-        Text(referral.promo?.line(words) ?? Self.unavailableText(referral))
-          .font(.system(size: 13))
-          .foregroundStyle(ADEColor.textMuted)
-          .fixedSize(horizontal: false, vertical: true)
-          .adeKitCard()
+        if let promo = referral.promo, promo.state != "refused" {
+          CloudPromoState(promo: promo, words: words)
+        } else {
+          Text(referral.promo.map { "\($0.refusal.title). \($0.refusal.detail)" } ?? Self.unavailableText(referral))
+            .font(.system(size: 13))
+            .foregroundStyle(ADEColor.textMuted)
+            .fixedSize(horizontal: false, vertical: true)
+            .adeKitCard()
+        }
       }
       .onDisappear {
         if syncService.openedInviteCode == opened { syncService.openedInviteCode = nil }

@@ -744,26 +744,40 @@ struct CloudPhonePromoUse: Decodable, Equatable {
   let code: String
   let milli: Int
   let state: String
+  /// What the credits buy at the account's rates now: the server's own
+  /// sentence (`creditsBuy.ts`). Nil when refused, or from an older server.
+  var buys: String? = nil
 
-  /// What the code did (`cloudPromoNotice`, adeCloud.ts). `words` gives the
+  /// The credits as a reward, or nil when the code can't pay. `words` gives the
   /// amount at the account's credit scale; without it the amount is left out.
-  func notice(_ words: CloudBalanceWords?) -> (title: String, detail: String) {
-    let credits = words.map { "\($0.number(milli)) credits" }
-    switch state {
-    case "paid":
-      return (credits.map { "+\($0)" } ?? "Your credits are in", "From code \(code). They never expire.")
-    case "refused":
-      return ("Code \(code) can't add credits", "A computer you use already gave another \(Brand.name) account free credits.")
-    default:
-      return ("Code \(code) accepted", "Your \(credits ?? "credits") arrive when you first use \(Brand.cloudName), and they never expire.")
-    }
+  func reward(_ words: CloudBalanceWords?) -> PromoRewardWords? {
+    state == "refused" ? nil : PromoRewardWords(credits: words?.number(milli), buys: buys, paid: state == "paid")
   }
 
-  /// The same in one line, for a card.
-  func line(_ words: CloudBalanceWords?) -> String {
-    let said = notice(words)
-    return state == "paid" ? "\(said.title) from code \(code). They never expire." : "\(said.title). \(said.detail)"
+  /// Why a refused code can't pay (`cloudPromoNotice`, adeCloud.ts).
+  var refusal: (title: String, detail: String) {
+    ("Code \(code) can't add credits", "A computer you use already gave another \(Brand.name) account free credits.")
   }
+}
+
+/// A promo code's reward in the words every surface shows (the desktop's
+/// `promoRewardWords`, promoReward.ts; change both together).
+struct PromoRewardWords: Equatable {
+  let title: String
+  let buys: String?
+  let when: String?
+  let keeps = "They never expire."
+
+  /// `beforeSignIn`: only a new account gets them, and that is said.
+  init(credits: String?, buys: String?, paid: Bool = false, beforeSignIn: Bool = false) {
+    let amount = credits.map { "\($0) free credits" }
+    title = paid ? "\(amount ?? "Your free credits") added" : "You've got \(amount ?? "free credits")"
+    self.buys = buys
+    when = paid ? nil : "\(beforeSignIn ? "For new accounts. " : "")They arrive the first time you use \(Brand.cloudName)."
+  }
+
+  /// Everything under the title, for a toast.
+  var detail: String { [buys, when, keeps].compactMap { $0 }.joined(separator: " ") }
 }
 
 /// `invite_redeem`'s answer: accepted (and whether both got their hours at

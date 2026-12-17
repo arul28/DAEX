@@ -61,7 +61,7 @@ import { CloudAdsBand } from "./CloudAdsBand";
 import { CloudMacExplainer } from "./CloudMacExplainer";
 import { CloudMacRowNote } from "./CloudMacRowNote";
 import { CloudSignIns } from "./CloudSignIns";
-import { CloudInviteCard } from "./CloudInvite";
+import { AccountPromo, CloudInviteCard } from "./CloudInvite";
 import { CloudFreeModelsCard } from "./CloudFreeModelsCard";
 import { useHasOwnComputer, useOwnWebComputers } from "../../../state/ownComputers";
 import { useWebMachines } from "../../../webclient/workspace/WebWorkspaceContext";
@@ -578,7 +578,7 @@ function CloudHero({
             {worth || forecast ? <li>{[worth, forecast].filter(Boolean).join(" ")}</li> : null}
             {/* No GitHub yet: bonus credits run computers first (the "when" line says so). */}
             {earned > 0 ? <li data-tone="lamp">{`${words.num(earned)} bonus ${words.noun}${noGithub ? "" : ", used after your plan's"}. They never expire.`}</li> : null}
-            {promoWaiting ? <li data-tone="lamp">{`${words.num(promoWaiting.milli)} bonus ${words.noun} from code ${promoWaiting.code} arrive when you first use ${ADE_CLOUD_NAME}. They never expire.`}</li> : null}
+            {promoWaiting ? <li className="adecd-hero-reward"><AccountPromo promo={promoWaiting} scale={words.scale} /></li> : null}
             {/* What happens at zero: one line, with the same link the old card had. */}
             <li className="adecd-hero-when" data-on={keepsGoing || undefined}>
               {keepsGoing

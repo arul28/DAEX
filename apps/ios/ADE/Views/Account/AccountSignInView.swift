@@ -46,6 +46,7 @@ struct AccountSignInView: View {
   @State private var errorText: String?
   /// The invite box: filled from a held invite (`SyncService.pendingInviteCode`).
   @State private var inviteText = ""
+  @State private var promoOffer: PromoOffer?
   @State private var inviteHeldAtOpen = false
   @State private var showInviteField = false
   @FocusState private var focusedField: Field?
@@ -298,7 +299,12 @@ struct AccountSignInView: View {
   private var inviteField: some View {
     let hasInvite = inviteHeldAtOpen || !inviteText.isEmpty
     return VStack(spacing: 4) {
-      if hasInvite {
+      if let promoCode, let reward = promoOffer?.reward {
+        PromoRewardCard(code: promoCode, words: reward) {
+          withAnimation(stepAnimation) { inviteText = "" }
+        }
+        .transition(.opacity)
+      } else if hasInvite {
         Label(PendingInvite.code(from: inviteText).map { !PendingInvite.isPromo($0) } == true ? "You were invited" : "Promo or invite code", systemImage: "gift")
           .font(.footnote.weight(.semibold))
           .foregroundStyle(ADEColor.accentText)
@@ -324,10 +330,21 @@ struct AccountSignInView: View {
         .accessibilityValue(showInviteField ? "Expanded" : "Collapsed")
         .accessibilityIdentifier("account-sign-in-invite-toggle")
       }
-      if hasInvite || showInviteField {
+      if promoOffer?.reward == nil, hasInvite || showInviteField {
         inviteInput
           .transition(.opacity)
       }
+    }
+    // What a promo code gives, asked once typing pauses. A changed code drops the old answer at once.
+    .task(id: promoCode) {
+      promoOffer = nil
+      guard let promoCode else { return }
+      try? await Task.sleep(for: .milliseconds(450))
+      guard !Task.isCancelled else { return }
+      let offer = await PromoOffer.lookUp(promoCode)
+      guard !Task.isCancelled else { return }
+      if offer.reward != nil { focusedField = nil }
+      withAnimation(stepAnimation) { promoOffer = offer }
     }
     .onChange(of: showInviteField) { _, expanded in
       if expanded { focusedField = .invite }
@@ -342,6 +359,11 @@ struct AccountSignInView: View {
       let next = PendingInvite.code(from: text)
       if SyncService.shared?.pendingInviteCode != next { SyncService.shared?.pendingInviteCode = next }
     }
+  }
+
+  /// The box's text as a promo code; nil for a friend's invite or no code.
+  private var promoCode: String? {
+    PendingInvite.code(from: inviteText).flatMap { PendingInvite.isPromo($0) ? $0 : nil }
   }
 
   private var inviteInput: some View {
@@ -359,11 +381,12 @@ struct AccountSignInView: View {
           .font(.adeMono(14))
           .focused($focusedField, equals: .invite)
           .submitLabel(.done)
-        if code != nil {
+        // Only the server knows a promo code: no tick while it is asked, or when it says no.
+        if code != nil, promoCode == nil || promoOffer == .unavailable {
           Image(systemName: "checkmark.circle.fill")
             .foregroundStyle(ADEColor.success)
             .accessibilityLabel("Code added")
-        } else {
+        } else if code == nil {
           PasteButton(payloadType: String.self) { strings in
             guard let first = strings.first else { return }
             Task { @MainActor in inviteText = first }
@@ -386,9 +409,14 @@ struct AccountSignInView: View {
   private func inviteNote(code: String?, invalid: Bool) -> String {
     if invalid { return "That isn't a promo code or an invite. Codes are 4 to 24 letters and numbers." }
     guard let code else { return "A promo code or a friend's invite adds free \(Brand.cloudName) credits that never expire." }
-    return PendingInvite.isPromo(code)
-      ? "\(Brand.name) checks this code when you sign in. Its credits arrive when you first use \(Brand.cloudName), and they never expire."
-      : "You and your friend both get free \(Brand.cloudName) credits once your first chat runs there."
+    if PendingInvite.isPromo(code) {
+      switch promoOffer {
+      case nil: return "Checking your code…"
+      case .closed: return "\(Brand.name) doesn't know that code, or it has ended. You can still sign in without it."
+      default: return "\(Brand.name) checks this code when you sign in. Its credits arrive when you first use \(Brand.cloudName), and they never expire."
+      }
+    }
+    return "You and your friend both get free \(Brand.cloudName) credits once your first chat runs there."
   }
 
   /// Every sign-up on the phone passes this step, so the agreement lives here.

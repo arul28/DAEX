@@ -131,12 +131,15 @@ struct ADEToastMessage: Equatable, Identifiable {
   /// Why, in one plain line under the headline. Keep the headline short and
   /// put the reason here rather than joining both with a colon.
   var detail: String? = nil
+  /// A promo code whose free credits this toast announces: it shows the gift and the code, and stays to be read.
+  var giftCode: String? = nil
 
   static func == (lhs: ADEToastMessage, rhs: ADEToastMessage) -> Bool {
     lhs.id == rhs.id
   }
 
   var symbol: String {
+    if giftCode != nil { return "gift.fill" }
     switch kind {
     case .success: return "checkmark.circle.fill"
     case .failure: return "exclamationmark.circle.fill"
@@ -145,6 +148,7 @@ struct ADEToastMessage: Equatable, Identifiable {
   }
 
   var tint: Color {
+    if giftCode != nil { return CloudBrandColor.lampText }
     switch kind {
     case .success: return ADEColor.success
     case .failure: return ADEColor.danger
@@ -154,6 +158,7 @@ struct ADEToastMessage: Equatable, Identifiable {
 
   /// A failure stays long enough to read its reason.
   var duration: Duration {
+    if giftCode != nil { return .seconds(9) }
     if action != nil { return .seconds(6) }
     return kind == .failure ? .seconds(5) : .seconds(3)
   }
@@ -188,11 +193,14 @@ private struct ADEToastPill: View {
           .font(.subheadline.weight(.semibold))
           .foregroundStyle(ADEColor.textPrimary)
           .lineLimit(typeSize.isAccessibilitySize ? nil : 2)
+        if let code = message.giftCode {
+          PromoCodeChip(code: code).padding(.vertical, 2)
+        }
         if let detail = message.detail, !detail.isEmpty {
           Text(detail)
             .font(.footnote)
             .foregroundStyle(ADEColor.textSecondary)
-            .lineLimit(typeSize.isAccessibilitySize ? nil : 2)
+            .lineLimit(typeSize.isAccessibilitySize || message.giftCode != nil ? nil : 2)
         }
       }
       .fixedSize(horizontal: false, vertical: true)

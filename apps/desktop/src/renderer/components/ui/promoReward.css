@@ -1,0 +1,65 @@
+/* A promo code's reward (`PromoReward.tsx`). The host sets `--reward-accent`,
+   `--reward-text` and `--reward-text-2` from its own tokens. */
+.ade-reward {
+  --_accent: var(--reward-accent, var(--color-accent));
+  position: relative;
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  padding: 12px 14px 12px 12px;
+  border: 1px solid color-mix(in srgb, var(--_accent) 36%, transparent);
+  border-radius: 12px;
+  background: color-mix(in srgb, var(--_accent) 10%, transparent);
+  color: var(--reward-text, var(--color-fg));
+  text-align: left;
+}
+
+.ade-reward-tile {
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: 38px;
+  height: 38px;
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--_accent) 20%, transparent);
+  color: var(--_accent);
+}
+
+/* The gift lands once, when the code is accepted. */
+html:not([data-motion="reduced"]) .ade-reward-tile { animation: ade-reward-land 420ms cubic-bezier(.2, 1.4, .4, 1); }
+@keyframes ade-reward-land { from { transform: translateY(-8px) rotate(-8deg) scale(.8); } }
+@media (prefers-reduced-motion: reduce) { html .ade-reward .ade-reward-tile { animation: none; } }
+
+.ade-reward-body { min-width: 0; flex: 1; }
+.ade-reward-head { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; min-height: 22px; }
+.ade-reward-head strong { font-size: 15px; font-weight: 650; line-height: 1.3; letter-spacing: -0.01em; }
+
+/* The code as a coupon stub. */
+.ade-reward-code {
+  padding: 1px 7px;
+  border: 1px dashed color-mix(in srgb, var(--_accent) 60%, transparent);
+  border-radius: 6px;
+  color: var(--_accent);
+  font: 600 11px/1.5 var(--font-mono);
+}
+
+.ade-reward-body p { margin: 4px 0 0; font-size: 12.5px; line-height: 1.45; color: var(--reward-text, var(--color-fg)); }
+.ade-reward-body p + p { margin-top: 2px; color: var(--reward-text-2, var(--color-muted-fg)); }
+.ade-reward-body .ade-reward-keeps { color: var(--reward-text-2, var(--color-muted-fg)); }
+
+.ade-reward-remove {
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  margin: -4px -6px 0 -6px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--reward-text-2, var(--color-muted-fg));
+  cursor: pointer;
+  -webkit-app-region: no-drag;
+}
+.ade-reward-remove:hover { background: color-mix(in srgb, var(--_accent) 16%, transparent); color: var(--reward-text, var(--color-fg)); }
+@media (pointer: coarse) { .ade-reward-remove { width: 44px; height: 44px; margin: -10px -12px 0 -10px; } }

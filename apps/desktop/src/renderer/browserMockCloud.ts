@@ -121,6 +121,11 @@ function mockBackup(facts: Pick<CloudLaneBackupFacts, "branchRef" | "laneName" |
 }
 import { CLOUD_PLAN_SEEN_STORAGE_KEY } from "./components/settings/cloudDashboard/cloudPlanMoment";
 
+/** The launch codes, in thousandths, and what they buy (`creditsBuyLine`). */
+export const MOCK_PROMO_MILLI: Record<string, number | undefined> = { SHIPIOS: 30_000, CLOUDMAC: 30_000, FREECLOUD: 10_000, ALLFREE: 10_000 };
+export const mockPromoBuys = (milli: number, withAds: boolean): string =>
+  `About ${Math.floor(milli / (withAds ? 400 : 500))} min of Cloud Mac or iPhone, or ${Math.floor(milli / (withAds ? 800 : 1000))} hours on Medium Linux${withAds ? ", with ads on" : ""}.`;
+
 type Scenario = "free" | "empty" | "plus" | "pro" | "max" | "downgrade" | "over" | "full" | "blocked" | "idle" | "idlepaid" | "idleheld" | "pastdue" | "limit" | "upgraded" | "emptyplus";
 const SCENARIOS: readonly Scenario[] = ["free", "empty", "plus", "pro", "max", "downgrade", "over", "full", "blocked", "idle", "idlepaid", "idleheld", "pastdue", "limit", "upgraded", "emptyplus"];
 const HOUR = 3_600_000;
@@ -614,7 +619,7 @@ function account(fix: Fixture, machines: CloudLaneMachine[], now: number): Cloud
   };
   const promoState = param("mockPromo");
   if (promoState === "pending" || promoState === "paid" || promoState === "refused") {
-    Object.assign(extra.referral as object, { canEnterCode: false, enterCodeUntil: null, promo: { code: "SHIPIOS", milli: 30_000, state: promoState } });
+    Object.assign(extra.referral as object, { canEnterCode: false, enterCodeUntil: null, promo: { code: "SHIPIOS", milli: 30_000, state: promoState, buys: mockPromoBuys(30_000, param("mockPricing") !== "off") } });
     if (promoState === "paid") extra.earnedHours = { leftMilli: 30_000, usedThisPeriodMilli: 0, grantedMilli: 30_000 };
   }
   return {
@@ -1345,9 +1350,9 @@ export function applyBrowserMockCloud(ade: any): void {
         if (used && used.code !== entered.code) {
           return { ok: false, reason: "code_used", message: `This account already used the code ${used.code}. Each account gets one code, and it can't be changed.` };
         }
-        const milli = { SHIPIOS: 30_000, CLOUDMAC: 30_000, FREECLOUD: 10_000, ALLFREE: 10_000 }[entered.code];
+        const milli = MOCK_PROMO_MILLI[entered.code];
         if (milli && current.referral) {
-          const referral: CloudReferralSummary = { ...current.referral, canEnterCode: false, enterCodeUntil: null, promo: { code: entered.code, milli, state: "pending" } };
+          const referral: CloudReferralSummary = { ...current.referral, canEnterCode: false, enterCodeUntil: null, promo: { code: entered.code, milli, state: "pending", buys: mockPromoBuys(milli, param("mockPricing") !== "off") } };
           state = { ...state, referral };
           return { ok: true, rewarded: false, referral };
         }

@@ -244,6 +244,7 @@ struct SignInHero: View {
   var heldCode: String?
   var compact = false
   var appeared = true
+  @State private var promoOffer: PromoOffer?
 
   var body: some View {
     VStack(spacing: compact ? 16 : 26) {
@@ -259,10 +260,16 @@ struct SignInHero: View {
           .font(compact ? .title3.weight(.semibold) : .title.bold())
           .foregroundStyle(ADEColor.textPrimary)
           .accessibilityAddTraits(.isHeader)
-        if let heldCode {
-          Label(PendingInvite.isPromo(heldCode)
-            ? "Sign up and your code \(heldCode) is added."
-            : "You were invited. Sign up and your invite is added.", systemImage: "gift.fill")
+        if let heldCode, let reward = promoOffer?.reward {
+          PromoRewardCard(code: heldCode, words: reward)
+            .padding(.top, 10)
+            .accessibilityIdentifier("access-gate-invite")
+        } else if let heldCode {
+          Label(!PendingInvite.isPromo(heldCode)
+            ? "You were invited. Sign up and your invite is added."
+            : promoOffer == .closed
+              ? "The code \(heldCode) doesn't work any more. You can still sign up."
+              : "Sign up and your code \(heldCode) is added.", systemImage: "gift.fill")
             .font(.footnote.weight(.medium))
             .foregroundStyle(ADEColor.accentText)
             .padding(.top, 6)
@@ -272,6 +279,12 @@ struct SignInHero: View {
       .multilineTextAlignment(.center)
       .fixedSize(horizontal: false, vertical: true)
       .modifier(GateEntrance(appeared: appeared, delay: 0.10))
+    }
+    .task(id: heldCode) {
+      promoOffer = nil
+      guard let heldCode, PendingInvite.isPromo(heldCode) else { return }
+      let offer = await PromoOffer.lookUp(heldCode)
+      if !Task.isCancelled { promoOffer = offer }
     }
   }
 }

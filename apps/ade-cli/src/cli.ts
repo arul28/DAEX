@@ -25594,7 +25594,7 @@ function formatCloudInvite(value: unknown): string {
   ];
   if (referral.promo) {
     const { title, message } = cloudPromoNotice(referral.promo, formatCloudHours(referral.promo.milli, scale));
-    lines.push(`${title}. ${message}`);
+    lines.push(`${title}${referral.promo.state === "refused" ? "" : ` from code ${referral.promo.code}`}. ${message}`);
   }
   if (referral.canEnterCode && referral.enterCodeUntil != null) {
     lines.push(`You can still enter an invite or a promo code until ${new Date(referral.enterCodeUntil).toISOString().slice(0, 10)}. ${CLOUD_ENTER_INVITE_HINT}`);

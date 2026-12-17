@@ -300,12 +300,7 @@ struct CloudHero: View {
               .foregroundStyle(CloudBrandColor.skyText)
               .fixedSize(horizontal: false, vertical: true)
           }
-          if let line = cloudPromoWaitingLine(account, words: words) {
-            Text(line)
-              .font(.subheadline.weight(.medium))
-              .foregroundStyle(CloudBrandColor.skyText)
-              .fixedSize(horizontal: false, vertical: true)
-          }
+          CloudPromoWaiting(account: account, words: words)
         } else {
           balance(account, words: words)
           // No disk: each size has its own disk maximum, and only one
@@ -492,6 +487,8 @@ struct CloudHero: View {
         }
         .padding(.top, 2)
       }
+      CloudPromoWaiting(account: account, words: words)
+        .padding(.vertical, 4)
       // DAEX Free Models have their own daily allowance, apart from the credits.
       // The account store's answer is the newest: the bar reads it again while it is on screen.
       if let usage = (accountStore.account ?? account).freeModels?.usageInCards {
@@ -1256,6 +1253,124 @@ struct CloudSizesCard: View {
   }
 }
 
+// MARK: A promo code's reward
+
+/// A promo code's credits as the gift they are (the desktop's `PromoReward`):
+/// the amount, the code they came from, what they buy and when they land.
+struct PromoRewardCard: View {
+  let code: String
+  let words: PromoRewardWords
+  var tint: Color = CloudBrandColor.lampText
+  var text: Color = ADEColor.textPrimary
+  var text2: Color = ADEColor.textSecondary
+  /// Takes the code off (the sign-in box, before it is used).
+  var onRemove: (() -> Void)? = nil
+  @Environment(\.dynamicTypeSize) private var typeSize
+
+  private var shape: RoundedRectangle { RoundedRectangle(cornerRadius: 14, style: .continuous) }
+
+  var body: some View {
+    HStack(alignment: .top, spacing: 12) {
+      if !typeSize.isAccessibilitySize {
+        Image(systemName: "gift.fill")
+          .font(.system(size: 18, weight: .medium))
+          .foregroundStyle(tint)
+          .frame(width: 40, height: 40)
+          .background(tint.opacity(0.18), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+          .accessibilityHidden(true)
+      }
+      VStack(alignment: .leading, spacing: 3) {
+        ViewThatFits(in: .horizontal) {
+          HStack(spacing: 8) { title; PromoCodeChip(code: code, tint: tint) }
+          VStack(alignment: .leading, spacing: 5) { title; PromoCodeChip(code: code, tint: tint) }
+        }
+        if let buys = words.buys {
+          Text(buys).foregroundStyle(text)
+        }
+        if let when = words.when {
+          Text(when).foregroundStyle(text2)
+        }
+        Text(words.keeps).foregroundStyle(text2)
+      }
+      .font(.footnote)
+      .multilineTextAlignment(.leading)
+      .fixedSize(horizontal: false, vertical: true)
+      .frame(maxWidth: .infinity, alignment: .leading)
+      .accessibilityElement(children: .combine)
+      if let onRemove {
+        Button(action: onRemove) {
+          Image(systemName: "xmark")
+            .font(.footnote.weight(.semibold))
+            .foregroundStyle(text2)
+            .frame(width: 44, height: 44)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .padding(.top, -10)
+        .padding(.trailing, -12)
+        .padding(.leading, -12)
+        .accessibilityLabel("Remove the code \(code)")
+      }
+    }
+    .padding(12)
+    .background(tint.opacity(0.1), in: shape)
+    .overlay(shape.strokeBorder(tint.opacity(0.36), lineWidth: 1))
+  }
+
+  private var title: some View {
+    Text(words.title)
+      .font(.subheadline.weight(.semibold))
+      .foregroundStyle(text)
+  }
+}
+
+/// The code as a coupon stub.
+struct PromoCodeChip: View {
+  let code: String
+  var tint: Color = CloudBrandColor.lampText
+
+  var body: some View {
+    Text(code)
+      .font(.adeMono(11).weight(.semibold))
+      .foregroundStyle(tint)
+      .lineLimit(1)
+      .padding(.horizontal, 7)
+      .padding(.vertical, 2)
+      .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous)
+        .strokeBorder(tint.opacity(0.6), style: StrokeStyle(lineWidth: 1, dash: [3, 2])))
+      .accessibilityLabel("Code \(code)")
+  }
+}
+
+/// Where an account's promo code stands: its reward, or one plain line on why it can't pay.
+struct CloudPromoState: View {
+  let promo: CloudPhonePromoUse
+  let words: CloudBalanceWords?
+
+  var body: some View {
+    if let reward = promo.reward(words) {
+      PromoRewardCard(code: promo.code, words: reward)
+    } else {
+      Text("\(promo.refusal.title). \(promo.refusal.detail)")
+        .font(.system(size: 12.5))
+        .foregroundStyle(ADEColor.textSecondary)
+        .fixedSize(horizontal: false, vertical: true)
+    }
+  }
+}
+
+/// On the Cloud page's sky: a promo code's credits still to come.
+struct CloudPromoWaiting: View {
+  let account: CloudPhoneAccount
+  let words: CloudBalanceWords
+
+  var body: some View {
+    if let promo = account.referral?.promo, promo.state == "pending", let reward = promo.reward(words) {
+      PromoRewardCard(code: promo.code, words: reward, tint: CloudBrandColor.lamp, text: CloudBrandColor.skyText, text2: CloudBrandColor.skyText2)
+    }
+  }
+}
+
 // MARK: Invite friends
 
 /// "Invite friends, get free cloud hours" (`CloudInvite.tsx`): the person's
@@ -1326,10 +1441,7 @@ struct CloudInviteCard: View {
           }
           .padding(.top, 2)
         } else if let promo = referral.promo {
-          Text(promo.line(words))
-            .font(.system(size: 12.5))
-            .foregroundStyle(ADEColor.textSecondary)
-            .fixedSize(horizontal: false, vertical: true)
+          CloudPromoState(promo: promo, words: words)
         } else if referral.hasReferrer {
           Text(referral.referredState == "rewarded"
             ? "You were invited, and you both got \(reward) \(words.unit)."
@@ -1385,13 +1497,16 @@ struct CloudInviteCodeBox: View {
   @State private var busy = false
   @State private var error: String?
   @State private var accepted: String?
+  @State private var acceptedPromo: CloudPhonePromoUse?
 
   /// Signed in, the account server takes the invite itself; else the computer must allow `cloud.write`.
   private var canWrite: Bool { redeem != nil || AccountService.shared.isSignedIn || syncService.canInvokeRemoteAction("cloud.write") }
 
   var body: some View {
     VStack(alignment: .leading, spacing: 6) {
-      if let accepted {
+      if let acceptedPromo {
+        CloudPromoState(promo: acceptedPromo, words: words)
+      } else if let accepted {
         Label(accepted, systemImage: "checkmark.circle.fill")
           .font(.system(size: 13, weight: .medium))
           .foregroundStyle(ADEColor.success)
@@ -1432,7 +1547,7 @@ struct CloudInviteCodeBox: View {
   /// Moves an opened invite link's code into the box; Add code enters it.
   private func takeOpenedInvite() {
     // After an added invite, a second one waits for a later visit, which says why it can't be added.
-    guard !busy, accepted == nil, let opened = syncService.openedInviteCode else { return }
+    guard !busy, accepted == nil, acceptedPromo == nil, let opened = syncService.openedInviteCode else { return }
     code = opened
     syncService.openedInviteCode = nil
   }
@@ -1449,7 +1564,7 @@ struct CloudInviteCodeBox: View {
       let unit = words ?? .credits
       let reward = unit.number(outcome.referral?.rewardMilli ?? rewardMilli)
       if let promo = outcome.referral?.promo {
-        accepted = promo.line(words)
+        acceptedPromo = promo
       } else {
         switch outcome.rewardState {
         case "rewarded": accepted = "You both got \(reward) \(unit.freeCloud). They never expire."
@@ -1605,8 +1720,10 @@ extension ADEToastMessage {
       return ADEToastMessage(text: "Your code wasn't added", kind: .info, detail: outcome.message ?? "That code didn't work.")
     }
     if let promo = outcome.referral?.promo {
-      let said = promo.notice(outcome.words)
-      return ADEToastMessage(text: said.title, kind: promo.state == "refused" ? .info : .success, detail: said.detail)
+      guard let reward = promo.reward(outcome.words) else {
+        return ADEToastMessage(text: promo.refusal.title, kind: .info, detail: promo.refusal.detail)
+      }
+      return ADEToastMessage(text: reward.title, detail: reward.detail, giftCode: promo.code)
     }
     switch outcome.rewardState {
     case "rewarded":

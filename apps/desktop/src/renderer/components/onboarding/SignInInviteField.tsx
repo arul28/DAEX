@@ -8,15 +8,23 @@ import {
 } from "../../lib/pendingInvite";
 import { isWebClientMode } from "../../lib/webClientMode";
 import { BRAND } from "../../../shared/brand";
+import { promoRewardWords, type PromoOffer } from "../../../shared/promoReward";
+import { usePromoOffer } from "../../lib/promoOffer";
+import { GiftMark, PromoReward } from "../ui/PromoReward";
 
-// Keep the three tiny invite marks local. Importing additional icons here
-// pulls shared workspace icon chunks into the signed-out web entry.
-function InviteGift() {
+/** A promo code's reward before sign-in, once its lookup says it can be used (`usePromoOffer`). */
+const offerWords = (offer: PromoOffer & { state: "open" }) => promoRewardWords({ credits: offer.credits, buys: offer.buys, beforeSignIn: true });
+
+/** On the page a computer's sign-in opens: the code that computer sent along. Nothing to edit here. */
+export function SignInPromoCard({ code }: { code: string }) {
+  const offer = usePromoOffer(code);
+  if (!offer) return null;
   return (
-    <svg width="16" height="16" viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.5" aria-hidden="true">
-      <rect x="2" y="7" width="16" height="4" rx="1" />
-      <path d="M3.5 11v5.5a1 1 0 0 0 1 1h11a1 1 0 0 0 1-1V11M10 7v10M10 7C9 1 4 1 4 4.5Q4 7 10 7C11 1 16 1 16 4.5Q16 7 10 7Z" />
-    </svg>
+    <div className="ade-glass-invite">
+      {offer.state === "open" ? <PromoReward code={code} words={offerWords(offer)} />
+        : offer.state === "unavailable" ? <p className="ade-glass-invite-note">{`Your code ${code} comes along for a new account.`}</p>
+          : <p className="ade-glass-invite-note">{`The code ${code} doesn't work any more. You can still sign in.`}</p>}
+    </div>
   );
 }
 
@@ -42,6 +50,7 @@ export function SignInInviteField() {
   const hasInvite = Boolean(held || text);
   const expanded = open || hasInvite;
   const code = parseCloudCode(text);
+  const offer = usePromoOffer(code?.kind === "promo" ? code.code : null);
   const invalid = touched && text.trim().length > 0 && !code;
 
   function edit(next: string) {
@@ -68,11 +77,21 @@ export function SignInInviteField() {
     field.focus();
   }
 
+  if (code?.kind === "promo" && offer?.state === "open") {
+    return (
+      <div className="ade-glass-invite" data-testid="sign-in-invite">
+        <PromoReward code={code.code} words={offerWords(offer)} onRemove={() => edit("")} />
+      </div>
+    );
+  }
+  // Only the server knows a promo code: no tick while it is asked, or when it says no.
+  const ticked = code !== null && (code.kind === "invite" || offer?.state === "unavailable");
+
   return (
     <div className="ade-glass-invite" data-testid="sign-in-invite">
       {hasInvite ? (
         <label className="ade-glass-invite-label" htmlFor="ade-sign-in-invite">
-          <InviteGift />
+          <GiftMark />
           {code?.kind === "invite" ? "You were invited" : "Promo or invite code"}
         </label>
       ) : (
@@ -87,7 +106,7 @@ export function SignInInviteField() {
             setTouched(false);
           }}
         >
-          <InviteGift />
+          <GiftMark />
           Have a promo or invite code?
           <svg className="ade-glass-invite-caret" width="12" height="12" viewBox="0 0 12 12" aria-hidden="true">
             <path d="m2 4 4 4 4-4" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" />
@@ -113,12 +132,12 @@ export function SignInInviteField() {
                 onChange={(event) => edit(event.target.value)}
                 onBlur={() => setTouched(true)}
               />
-              {code ? (
+              {ticked ? (
                 <svg className="ade-glass-invite-ok" width="18" height="18" viewBox="0 0 18 18" role="img" aria-label="Code added">
                   <circle cx="9" cy="9" r="8" fill="currentColor" />
                   <path d="m5 9 2.5 2.5L13 6" fill="none" stroke="var(--color-bg)" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round" />
                 </svg>
-              ) : (
+              ) : code ? null : (
                 <button type="button" className="ade-glass-invite-paste" onClick={() => void paste()}>
                   Paste
                 </button>
@@ -131,6 +150,10 @@ export function SignInInviteField() {
                   ? "That isn't a promo code or an invite. Codes are 4 to 24 letters and numbers."
                   : code?.kind === "invite"
                     ? `You and your friend both get free ${BRAND.CLOUD_NAME} credits once your first chat runs there.`
+                    : code && !offer
+                      ? "Checking your code…"
+                    : offer?.state === "closed"
+                      ? `${BRAND.NAME} doesn't know that code, or it has ended. You can still sign in without it.`
                     : code
                       ? `${BRAND.NAME} checks this code when you sign in. Its credits arrive when you first use ${BRAND.CLOUD_NAME}, and they never expire.`
                       : `A promo code or a friend's invite adds free ${BRAND.CLOUD_NAME} credits that never expire.`}
