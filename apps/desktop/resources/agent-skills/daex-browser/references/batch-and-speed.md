@@ -64,5 +64,5 @@ daex browser do "fill Email with ada@example.com, select Pro from Plan, and clic
 daex browser do "Export CSV" --tab <id> --max-steps 4 --no-replay --json
 ```
 
-- Chains **1–4 imperative clauses locally with 0 vision tokens**: `fill <field> with <value>` / `type <v> into <f>`, `select|pick|choose <opt> [from <f>]`, `click|tap|press|open|toggle <target>`, chained with `and`, `then`, `, `, `; `, or `->` (only exact unique controls match; destructive-action checks still run).
+- Resolves exact click paths (`A -> B`) or **1–4 chained imperative clauses locally with 0 vision tokens**: `fill <field> with <value>` / `type <v> into <f>`, `select|pick|choose <opt> [from <f>]`, `click|tap|press|open|toggle <target>`, chained with `and`, `then`, `, `, or `; ` (reserve `->` for control-label paths; only exact unique controls match; destructive-action checks still run).
 - Saved muscle memory binds to both row `context` and document `timeOrigin`. Default limit is 8 clicks (`--max-steps 1..32`); only `status: "done"` exits 0. On `blocked_safety` or `escalate`, inspect live state before acting.

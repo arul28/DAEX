@@ -50,5 +50,5 @@ Core verbs (`snapshot`, `tap`, `tap-element`, `fill-element`, `swipe`, `scroll`,
 "$DAEX_CLI_PATH" android do "Clear Cache" --max-steps 4 --no-replay --json
 ```
 
-- Chains **1–4 imperative clauses locally with 0 vision tokens** (`fill`/`type`, `select`/`pick`/`choose`, `click`/`tap`/`press`/`open`/`toggle`, joined by `and`/`then`/`,`/`;`/`->`; exact unique controls only). Default limit 8 (`--max-steps 1..32`); only `status: "done"` exits 0. On `blocked_safety` or `escalate`, inspect live screen before acting.
+- Resolves exact click paths (`A -> B`) or **1–4 chained imperative clauses locally with 0 vision tokens** (`fill`/`type`, `select`/`pick`/`choose`, `click`/`tap`/`press`/`open`/`toggle`, joined by `and`/`then`/`,`/`;`; reserve `->` for control-label paths; exact unique controls only). Default limit 8 (`--max-steps 1..32`); only `status: "done"` exits 0. On `blocked_safety` or `escalate`, inspect live screen before acting.
 - **Gameplay / animation timing:** always use `"$DAEX_CLI_PATH" android record-start --plain --text` and verify saved duration on `record-stop`.

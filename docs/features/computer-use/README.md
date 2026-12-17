@@ -72,7 +72,7 @@ Choose `browser` (pin `--tab`), `app-control`, `screen` (macOS, Windows or Linux
 `--no-replay`, `--json` and `--text`. Exact control paths (`Settings -> Appearance`)
 and **1–4 chained imperative clauses** (`fill <field> with <value>` / `type <v> into <f>`,
 `select|pick|choose <opt> [from <f>]`, `click|tap|press|open|toggle <target>`,
-joined by `and`/`then`/`,`/`;`/`->`) resolve locally with zero vision tokens.
+joined by `and`/`then`/`,`/`;`, reserving `->` for control-label paths) resolve locally with zero vision tokens.
 Free-form goals can send control labels to Jev or the chat’s utility model, and
 vision can send a frame to Jev. Analytics receive only closed categories and numbers.
 

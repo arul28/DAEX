@@ -1,6 +1,6 @@
 # Waiting, frame-ring `settle`, and zero-token `watch`
 
-Never use `sleep` to wait for UI updates. Use `wait`, `settle`, or `watch` so your step finishes the moment the screen is ready (and recordings end crisply). All four verbs (`wait`, `settle`, `watch`, `watches`/`unwatch`) work identically across **macOS, Windows, and Linux** lane screens via the native 64×64 FNV-1a tile frame ring with monotonic `frameSeq`.
+Never use `sleep` to wait for UI updates. Use `screen wait` to block on a label or `screen settle` to block on visual quiet so your step finishes the moment the screen is ready (and recordings end crisply). All four verbs (`wait`, `settle`, `watch`, `watches`/`unwatch`) work identically across **macOS, Windows, and Linux** lane screens via the native 64×64 FNV-1a tile frame ring with monotonic `frameSeq`.
 
 ## 1. Wait for a label (`screen wait`)
 
@@ -24,9 +24,9 @@ daex screen settle --quiet-ms 400 --ignore-oscillating --text   # ignore blinkin
 - **`--ignore-oscillating`:** ignores repeating small animations (loading spinners, blinking carets).
 - Use `settle` after heavy transitions, redraws, or animations before `observe`, `screenshot`, or `proof`. Also usable directly inside `screen batch` as `{"action":"settle","quietMs":400,"timeoutMs":10000,"ignoreOscillating":true}`.
 
-## 3. Zero-token background watching (`screen watch` / `watches` / `unwatch`)
+## 3. Background frame-ring watches (`screen watch` / `watches` / `unwatch`)
 
-Watch for a screen condition without spending tokens or polling `observe`. While the screen is still, only lightweight idle tile checks run — no accessibility walk executes until pixels change inside your target region.
+Registers a low-cost background watch (returns immediately — does **not** block your command and watch fires do **not** yet wake a chat autonomously). For blocking until text appears or the screen quiets, use `screen wait` or `screen settle` above. While the screen is still, only lightweight idle tile checks run — no accessibility walk executes until pixels change inside your target region.
 
 ```bash
 # Watch for text matching a regex after the screen settles

@@ -42,10 +42,10 @@ daex screen observe --full --text                     # opt out of compact diff
 ## 3. Multi-step local Reflex (`screen do`)
 
 ```bash
-daex screen do "Settings -> Appearance" --text
-daex screen do "fill Search with Ada and press return" --text
+daex screen do "Settings -> Appearance" --text              # exact click path (arrow-separated)
+daex screen do "fill Search with Ada and click Go" --text   # chained imperative clauses
 daex screen do "Export PDF" --max-steps 4 --no-replay --json
 ```
 
-- Chains **1–4 imperative clauses locally with 0 vision tokens**: `fill <field> with <value>` / `type <v> into <f>`, `select|pick|choose <opt> [from <f>]`, `click|tap|press|open|toggle <target>`, joined by `and`, `then`, `, `, `; `, or `->` (only exact unique controls match; destructive-action checks still run).
-- Default limit is 8 clicks (`--max-steps 1..32`). Only `status: "done"` exits 0. On `blocked_safety` or `escalate`, inspect live state before acting — never blindly repeat a partial goal.
+- Resolves exact click paths (`A -> B`) or **1–4 chained imperative clauses locally with 0 vision tokens**: `fill <field> with <value>` / `type <v> into <f>`, `select|pick|choose <opt> [from <f>]`, `click|tap|press|open|toggle <target>`, joined by `and`, `then`, `, `, or `; ` (reserve `->` for control-label paths; `press <target>` clicks a control, so send keyboard keys like Return with `screen press return` or `screen batch`).
+- Only exact unique controls match; destructive-action checks still run. Default limit is 8 clicks (`--max-steps 1..32`). Only `status: "done"` exits 0. On `blocked_safety` or `escalate`, inspect live state before acting — never blindly repeat a partial goal.
