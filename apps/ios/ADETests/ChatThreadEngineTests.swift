@@ -6,6 +6,38 @@ import XCTest
 /// refer to `.ade/plans/mobile-thread-engine.md` "Edge cases".
 @MainActor
 final class ChatThreadEngineTests: XCTestCase {
+  func testPendingTranscriptFramesCannotResurrectAnOlderUpdate() throws {
+    let first = WorkChatTranscriptRow(id: "a", kind: .entry(index: 0), revision: 1)
+    let middle = WorkChatTranscriptRow(id: "b", kind: .entry(index: 1), revision: 1)
+    let edit = WorkChatTranscriptRow(id: "b", kind: .entry(index: 1), revision: 2)
+    let next = WorkChatTranscriptRow(id: "c", kind: .entry(index: 2), revision: 1)
+    let tail = WorkChatTranscriptRow(id: "end", kind: .tail, revision: 1)
+    let original = [first, middle, tail]
+    var updates = WorkChatTranscriptUpdates()
+    _ = updates.replace(with: original)
+    XCTAssertTrue(updates.enqueue([first, edit, tail], content: 1, interaction: 1))
+    XCTAssertFalse(updates.enqueue(original, content: 2, interaction: 3))
+    let frame = try XCTUnwrap(updates.take())
+    XCTAssertEqual(frame.rows, updates.lastRows)
+    XCTAssertEqual(frame.content, 2)
+    XCTAssertEqual(frame.interaction, 3)
+    XCTAssertNil(updates.take())
+
+    let change = updates.replace(with: [first, edit, next, tail])
+    XCTAssertEqual(change.changed, ["b"])
+    XCTAssertEqual(change.inserted, ["c"])
+    XCTAssertEqual(change.before, tail.id)
+    XCTAssertEqual(updates.orderedRowIds, ["a", "b", "c", "end"])
+    XCTAssertEqual(updates.rowsById["b"], edit)
+    let duplicate = updates.replace(with: [first, edit, next, middle, tail])
+    XCTAssertFalse(duplicate.incremental)
+    XCTAssertEqual(updates.lastRows, [first, edit, next, tail])
+    XCTAssertEqual(updates.rowsById["b"], edit)
+    XCTAssertTrue(updates.enqueue(original, content: 4, interaction: 5))
+    updates.cancel()
+    XCTAssertNil(updates.take())
+  }
+
   // MARK: - Incremental fold == full rebuild (local-only gate)
 
   /// Replays the last 1,500 events of real transcripts through the engine, one
