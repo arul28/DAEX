@@ -84,12 +84,17 @@ async function checkPlanNumbers() {
 const API = "https://api.stripe.com/v1";
 const API_VERSION = "2026-10-28.endive";
 const PRODUCT_TAX_CODE = "txcd_10103001";
-/** "Only if you turn them on · 4¢ an hour", or each plan's price when they differ. */
+/** An extra-hours price as the apps say it: 4 cents a Medium-hour is "$4" per 1,000 credits. */
+const perThousandCredits = (cents) => `$${((cents * 1000) / CREDITS_PER_HOUR / 100).toLocaleString("en-US")}`;
+/**
+ * "Only if you turn them on · $4 per 1,000 credits past your plan", or each
+ * plan's price when they differ. Words only: the price stays per Medium-hour on the meter.
+ */
 function extraHoursDescription() {
   const { plus, pro, max } = PLAN_NUMBERS;
   return plus.extraHourCents === pro.extraHourCents && pro.extraHourCents === max.extraHourCents
-    ? `Only if you turn them on · ${plus.extraHourCents}¢ an hour of a Medium computer past your plan`
-    : `Only if you turn them on · ${plus.extraHourCents}¢ an hour on Plus, ${pro.extraHourCents}¢ on Pro, ${max.extraHourCents}¢ on Max`;
+    ? `Only if you turn them on · ${perThousandCredits(plus.extraHourCents)} per 1,000 credits past your plan`
+    : `Only if you turn them on · per 1,000 credits: ${perThousandCredits(plus.extraHourCents)} on Plus, ${perThousandCredits(pro.extraHourCents)} on Pro, ${perThousandCredits(max.extraHourCents)} on Max`;
 }
 /** Each plan is its own product: the portal switches plans between products, one price each per interval. */
 const PRODUCTS = {
