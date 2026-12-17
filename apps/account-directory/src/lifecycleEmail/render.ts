@@ -41,8 +41,6 @@ export type LifecycleEmailContent = {
   art?: EmailArt;
   rows?: EmailRow[];
   primary: EmailAction;
-  /** A text link under the button (only with `art`). */
-  secondary?: EmailAction;
   /** Small print under the rows. */
   note?: string;
   /** Why the person got it, before the unsubscribe link. */
@@ -102,7 +100,7 @@ export function renderLifecycleEmail(content: LifecycleEmailContent | LifecycleL
 }
 
 function renderCard(content: LifecycleEmailContent): RenderedLifecycleEmail {
-  const { subject, heading, line, art, primary, secondary, note } = content;
+  const { subject, heading, line, art, primary, note } = content;
   const items = content.rows ?? [];
   const text = [
     heading.join(" "),
@@ -110,7 +108,6 @@ function renderCard(content: LifecycleEmailContent): RenderedLifecycleEmail {
     "",
     ...(items.length ? [...items.map((item) => `${item.title}: ${item.detail}`), ""] : []),
     actionText(primary),
-    ...(secondary ? [actionText(secondary)] : []),
     "",
     ...(note ? [note, ""] : []),
     content.footer,
@@ -127,7 +124,6 @@ function renderCard(content: LifecycleEmailContent): RenderedLifecycleEmail {
       heading,
       line,
       action: primary,
-      secondary,
       body: [items.length ? rows(items) : "", note ? smallPrint(note) : ""].filter(Boolean).join("\n"),
       footer: content.footer,
       footerLink: { label: "Unsubscribe", url: content.unsubscribeUrl },

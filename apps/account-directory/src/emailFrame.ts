@@ -121,9 +121,10 @@ const keepLight = (html: string, tag: "div" | "span"): string =>
   `<${tag} class="gmail-screen"><${tag} class="gmail-difference">${html}</${tag}></${tag}>`;
 
 export function button(action: EmailAction, align: "left" | "center" = "center"): string {
+  // Outlook ignores a link's padding, so there the cell carries it (`mso-padding-alt`).
   // No `align="left"`: Outlook would float the text after it beside the button.
   const place = align === "center" ? ` align="center" style="margin:0 auto;"` : "";
-  return `<table role="presentation"${place} cellpadding="0" cellspacing="0" border="0"><tr><td align="center" bgcolor="${COLORS.violet}" style="background-color:${COLORS.violet};background-image:linear-gradient(${COLORS.violet},${COLORS.violet});border-radius:12px;"><a href="${escapeHtml(action.url)}" style="display:inline-block;padding:14px 28px;font:600 16px/20px ${FONT};color:#ffffff;text-decoration:none;">${keepLight(escapeHtml(action.label), "span")}</a></td></tr></table>`;
+  return `<table role="presentation"${place} cellpadding="0" cellspacing="0" border="0"><tr><td align="center" bgcolor="${COLORS.violet}" style="background-color:${COLORS.violet};background-image:linear-gradient(${COLORS.violet},${COLORS.violet});border-radius:12px;mso-padding-alt:14px 28px;"><a href="${escapeHtml(action.url)}" style="display:inline-block;padding:14px 28px;mso-padding-alt:0;font:600 16px/20px ${FONT};color:#ffffff;text-decoration:none;">${keepLight(escapeHtml(action.label), "span")}</a></td></tr></table>`;
 }
 
 export function textLink(label: string, url: string): string {
@@ -185,7 +186,7 @@ export function renderEmailPage(page: EmailPage): string {
   const heading = typeof page.heading === "string"
     ? `<h1 class="ink" style="margin:4px 0 14px;font-family:${FONT};font-weight:600;font-size:24px;line-height:30px;letter-spacing:-0.02em;color:${COLORS.ink};">${escapeHtml(page.heading)}</h1>`
     : "";
-  const body = [heading, page.body, !page.art && page.action ? `<div style="padding:24px 0 4px;">${button(page.action)}</div>` : ""].filter(Boolean).join("\n");
+  const body = [heading, page.body, !page.art && page.action ? `<div style="padding:${heading ? "8px 0 12px" : "24px 0 4px"};">${button(page.action, heading ? "left" : "center")}</div>` : ""].filter(Boolean).join("\n");
   return `<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="color-scheme" content="light dark"><meta name="supported-color-schemes" content="light dark"><title>${escapeHtml(page.subject)}</title>
