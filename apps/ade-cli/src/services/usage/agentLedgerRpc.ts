@@ -94,16 +94,20 @@ export async function handleAgentLedgerRpc(deps: AgentLedgerRpcDeps): Promise<un
     return await ledger.flush();
   }
 
-  // An agent's own session id always wins over `--session`, and run-scoped
-  // agents without a chat binding cannot pass `--session` to access another chat.
-  const resolvedSessionId = deps.callerChatSessionId()
-    ?? (!deps.callerIsAgentIdentity() && typeof args.sessionId === "string" ? args.sessionId.trim() : "");
+  const bound = deps.callerChatSessionId();
+  const requested = typeof args.sessionId === "string" ? args.sessionId.trim() : "";
+  if (bound && requested && requested !== bound) {
+    throw new JsonRpcError(JsonRpcErrorCode.invalidParams, "This agent can access only its own chat ledger. Omit --session.");
+  }
+  const agent = deps.callerIsAgentIdentity();
+  const resolvedSessionId = bound ?? (agent ? "" : requested);
+  const required = agent ? "an active chat session" : "an active chat session or --session <id>";
 
   if (method === "ledger.list") {
     if (!resolvedSessionId) {
       throw new JsonRpcError(
         JsonRpcErrorCode.invalidParams,
-        "ledger.list requires an active chat session or --session <id>.",
+        `ledger.list requires ${required}.`,
       );
     }
     return {
@@ -117,7 +121,7 @@ export async function handleAgentLedgerRpc(deps: AgentLedgerRpcDeps): Promise<un
     if (!resolvedSessionId) {
       throw new JsonRpcError(
         JsonRpcErrorCode.invalidParams,
-        "ledger.record requires an active chat session or --session <id>.",
+        `ledger.record requires ${required}.`,
       );
     }
     const key = typeof args.key === "string" && args.key.trim() ? args.key.trim() : null;

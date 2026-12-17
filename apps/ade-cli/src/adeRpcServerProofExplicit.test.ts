@@ -1,3 +1,4 @@
+import { createRequire } from "node:module";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
@@ -162,6 +163,39 @@ describe("explicit proof capture", () => {
     });
     return handler;
   }
+
+  it("inherits only spawned chat proof across lanes, without inheriting deletion rights", async () => {
+    const { DatabaseSync } = createRequire(import.meta.url)("node:sqlite") as typeof import("node:sqlite");
+    const db = new DatabaseSync(":memory:");
+    try {
+      db.exec(`create table session_spawn_lineage(session_id, orchestration_parent_session_id, spawn_kind);
+        insert into session_spawn_lineage values ('child','chat-1','subagent'), ('leaf','child','subagent'),
+          ('peer','chat-1','peer'), ('other','unrelated','subagent');`);
+      const fixture = createRuntime();
+      fixture.runtime.db.all = (sql: string, args: string[]) => db.prepare(sql).all(...args);
+      fixture.runtime.agentChatService = { getChatAncestorSessionIds: (id: string) =>
+        id === "leaf" ? ["child", "chat-1"] : ["chat-1"] };
+      const broker = fixture.runtime.computerUseArtifactBrokerService;
+      const item = { id: "shot", laneId: "lane-2", links: [{ ownerKind: "chat_session", ownerId: "leaf" }] };
+      broker.listArtifacts = () => [item];
+      broker.linkArtifactsToPullRequest = () => [item];
+      const handler = await handlerFor(fixture);
+      const list = (ownerId: string, ownerKind = "chat_session") =>
+        callTool(handler, "list_computer_use_artifacts", { ownerKind, ownerId });
+      expect((await list("leaf")).structuredContent.artifacts).toEqual([item]);
+      expect((await list("peer")).isError).toBe(true);
+      expect((await list("other")).isError).toBe(true);
+      expect((await list("lane-2", "lane")).isError).toBe(true);
+      const publish = await callTool(handler, "link_computer_use_artifacts_to_pr", {
+        artifactIds: ["shot"], prUrl: "https://github.com/example/repo/pull/1",
+      });
+      expect(publish.structuredContent.artifacts).toEqual([item]);
+      const remove = await callTool(handler, "delete_computer_use_artifacts", { artifactIds: ["shot"] });
+      expect(remove.error.message).toMatch(/not owned/i);
+    } finally {
+      db.close();
+    }
+  });
 
   it("files no proof-drawer record for a bare screenshot_environment call", async () => {
     const fixture = createRuntime();
@@ -929,6 +963,7 @@ describe("proof dedupe, scratch separation, and unfiled Apple recordings", () =>
       callerRoot: laneRoot,
     });
 
+    fixture.runtime.computerUseArtifactBrokerService.listArtifacts = () => [{ id: "artifact-existing" }];
     // Simulate broker duplicate refusal when proof attach runs on the already-filed file.
     fixture.ingest.mockImplementationOnce(() => {
       throw new ProofDuplicateError({
@@ -999,7 +1034,7 @@ describe("proof dedupe, scratch separation, and unfiled Apple recordings", () =>
       policy,
     })).not.toThrow();
 
-    // Filed Apple recording (`proofArtifactId: "art-rec-1"`) MUST still be refused with existingArtifactId + cite.
+    // The fingerprint judge refuses reuse even without an authorized citation.
     const filedFp = await hashFile(filedCopy);
     let caught: unknown = null;
     try {
@@ -1017,7 +1052,7 @@ describe("proof dedupe, scratch separation, and unfiled Apple recordings", () =>
     expect(caught).toMatchObject({
       code: "PROOF_DUPLICATE",
       existingArtifactId: "art-rec-1",
-      cite: "![Filed clip](ade-proof://art-rec-1)",
+      cite: null,
     });
   });
 
