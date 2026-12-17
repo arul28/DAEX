@@ -46,25 +46,44 @@ import { fileURLToPath } from "node:url";
 import type { Bonjour as BonjourClient, Service as BonjourService } from "bonjour-service";
 import { WebSocketServer, WebSocket, type RawData } from "ws";
 
-type BonjourModule = typeof import("bonjour-service");
-let bonjourModulePromise: Promise<BonjourModule> | null = null;
-function loadBonjourModule(): Promise<BonjourModule> {
-  if (!bonjourModulePromise) {
-    bonjourModulePromise = import("bonjour-service")
-      .catch((error) => {
-        const code = (error as { code?: unknown } | null)?.code;
-        if (code !== "ERR_MODULE_NOT_FOUND" && code !== "MODULE_NOT_FOUND") throw error;
-        // Packaged Electron and standalone Node SEA resolve external packages
-        // through `NODE_PATH` and CJS `require`, which ESM `import()` ignores.
-        const req = createRequire(typeof __filename === "string" ? __filename : fileURLToPath(import.meta.url));
-        return req("bonjour-service") as BonjourModule;
-      })
-      .catch((error) => {
-        bonjourModulePromise = null;
-        throw error;
-      });
-  }
-  return bonjourModulePromise;
+type BonjourConstructor = (typeof import("bonjour-service"))["Bonjour"];
+type BonjourModuleExports = { Bonjour?: unknown; default?: unknown };
+
+let bonjourConstructorPromise: Promise<BonjourConstructor> | null = null;
+function loadBonjourConstructor(): Promise<BonjourConstructor> {
+  if (bonjourConstructorPromise) return bonjourConstructorPromise;
+  const pending: Promise<BonjourConstructor> = import("bonjour-service")
+    .catch((error: unknown): unknown => {
+      const code = (error as { code?: unknown } | null)?.code;
+      if (code !== "ERR_MODULE_NOT_FOUND" && code !== "MODULE_NOT_FOUND") throw error;
+      // Packaged Electron and standalone Node SEA resolve external packages
+      // through `NODE_PATH` and CJS `require`, which ESM `import()` ignores.
+      const req = createRequire(typeof __filename === "string" ? __filename : fileURLToPath(import.meta.url));
+      return req("bonjour-service") as unknown;
+    })
+    .then((loaded): BonjourConstructor => {
+      const mod = loaded as BonjourModuleExports | null | undefined;
+      const ctor =
+        typeof loaded === "function"
+          ? loaded
+          : typeof mod?.Bonjour === "function"
+            ? mod.Bonjour
+            : typeof mod?.default === "function"
+              ? mod.default
+              : null;
+      if (!ctor) {
+        throw new Error("bonjour-service did not export a Bonjour constructor");
+      }
+      return ctor as BonjourConstructor;
+    })
+    .catch((error: unknown) => {
+      if (bonjourConstructorPromise === pending) {
+        bonjourConstructorPromise = null;
+      }
+      throw error;
+    });
+  bonjourConstructorPromise = pending;
+  return pending;
 }
 import { resolveAdeLayout } from "../../../../desktop/src/shared/adeLayout";
 import {
@@ -4886,9 +4905,9 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
     }
     stopNativeLanDiscovery();
     if (!bonjourInstance) {
-      let BonjourCtor: BonjourModule["Bonjour"];
+      let BonjourCtor: BonjourConstructor;
       try {
-        ({ Bonjour: BonjourCtor } = await loadBonjourModule());
+        BonjourCtor = await loadBonjourConstructor();
       } catch (error) {
         args.logger.warn("sync_host.discovery_error", {
           error: error instanceof Error ? error.message : String(error),
