@@ -48,9 +48,11 @@ const PLAN_NUMBERS = {
   pro: { hours: 600, computerLimit: 10, extraHourCents: 4, cents: 2000 },
   max: { hours: 2000, computerLimit: 20, extraHourCents: 4, cents: 5000 },
 };
-/** "100 hours a month · 3 cloud computers · unlimited Small computers": short enough that Checkout shows it whole. */
-const planDescription = ({ hours, computerLimit }) =>
-  `${hours.toLocaleString("en-US")} hours a month · ${computerLimit} cloud computers · unlimited Small computers`;
+/** A Medium-hour is this many credits, as the apps and the website count them. */
+const CREDITS_PER_HOUR = 10;
+/** "1,000 credits a month · Unlimited Small Linux hours", as the plan cards say it: short enough that Checkout shows it whole. */
+const planDescription = ({ hours }) =>
+  `${(hours * CREDITS_PER_HOUR).toLocaleString("en-US")} credits a month · Unlimited Small Linux hours`;
 
 /**
  * Fails when `PLAN_NUMBERS` and `CLOUD_PLANS` differ, so Stripe never sells
