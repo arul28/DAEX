@@ -758,6 +758,11 @@ export type AppNavigationTarget =
        */
       accountMachineKey?: string | null;
       /**
+       * Set by main only: `accountMachineKey`'s computer answered that it has
+       * no such chat, so the "cannot find" box says so instead of offering it.
+       */
+      missingOnMachine?: boolean;
+      /**
        * From Activity: the chat's computer can't answer (deleted, asleep or
        * unreachable), so it opens from the account's saved copy, as the Work
        * list shows it. Never a pair or a wake.

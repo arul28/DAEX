@@ -292,10 +292,9 @@ import {
   type GithubRepoSlug,
 } from "../../../shared/githubRemote";
 import {
-  accountProjectIdOfTarget,
+  deeplinkNamesItsPlace,
   deeplinkToNavigationTarget,
   isValidRepoRelativePath,
-  ownershipOfTarget,
   parseDeeplink,
 } from "../../../shared/deeplinks";
 import { dismissToast, READABLE_TOAST_DURATION_MS, showToast } from "./toast/toastStore";
@@ -398,6 +397,36 @@ const GuardLoadingFallback =
   isWebClientMode() || import.meta.env.MODE === "demo" ? RouteLoadingFallback : StartupSplashScreen;
 
 const LazyFallback = RouteLoadingFallback;
+
+/** How long a window that just opened for a link waits for its project. */
+const LINK_WINDOW_BINDING_WAIT_MS = 8_000;
+
+/**
+ * Main sends a link that names its computer to a window it has just bound to
+ * that project, and the binding can reach this window a beat after the link.
+ * The link waits for it (briefly), so it opens in that project, not in none.
+ */
+function whenWindowBoundFor(target: AppNavigationTarget): Promise<void> {
+  const owned = "ownership" in target && Boolean(target.ownership?.accountMachineKey);
+  if (!owned || useAppStore.getState().projectBinding) return Promise.resolve();
+  return new Promise((resolve) => {
+    let done = false;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      window.clearTimeout(timer);
+      unsubscribe();
+      resolve();
+    };
+    const timer = window.setTimeout(finish, LINK_WINDOW_BINDING_WAIT_MS);
+    const unsubscribe = useAppStore.subscribe((state) => {
+      if (state.projectBinding) finish();
+    });
+  });
+}
+
+/** Routes a window starts on and redirects away from by itself (to Work). */
+const SHELL_START_PATHS: ReadonlySet<string> = new Set(["/", "/startup", "/onboarding"]);
 
 function isWorkRoutePath(pathname: string): boolean {
   return pathname === "/work" || pathname.startsWith("/work/") || isCtoPathname(pathname);
@@ -1739,8 +1768,11 @@ function AppNavigationBridge() {
   React.useEffect(() => {
     const nextLocationKey = `${location.pathname}${location.search}`;
     if (nextLocationKey !== lastLocationKeyRef.current) {
+      // A window that just opened for a link redirects from its start route on
+      // its own: that is not the person moving on, so the link keeps opening.
+      const fromStartRoute = SHELL_START_PATHS.has(lastLocationKeyRef.current.split("?", 1)[0] ?? "");
       lastLocationKeyRef.current = nextLocationKey;
-      navigationSeqRef.current += 1;
+      if (!fromStartRoute) navigationSeqRef.current += 1;
     }
   }, [location.pathname, location.search]);
   const lastProjectBindingKeyRef = React.useRef<string | null>(projectBinding?.key ?? null);
@@ -1748,7 +1780,14 @@ function AppNavigationBridge() {
   React.useEffect(() => {
     const nextBindingKey = projectBinding?.key ?? null;
     if (nextBindingKey !== lastProjectBindingKeyRef.current) {
+      // A window getting its first project (one opened for a link) left no
+      // project, so a request waiting in it goes on.
+      const firstBinding = lastProjectBindingKeyRef.current == null;
       lastProjectBindingKeyRef.current = nextBindingKey;
+      if (firstBinding) {
+        if (expectedProgrammaticBindingKeyRef.current === nextBindingKey) expectedProgrammaticBindingKeyRef.current = null;
+        return;
+      }
       // Switching to a Cloud tab initiated by our own deeplink handoff is
       // expected and must NOT cancel the in-flight saved-copy open; any other
       // user-initiated project switch immediately bumps `navigationSeqRef`.
@@ -1793,6 +1832,18 @@ function AppNavigationBridge() {
         (entry?.accountMachineKey && sameMachineKey(entry.accountMachineKey, ownerMachineKey))
         || (entry?.targetId && sameMachineKey(entry.targetId, ownerMachineKey)),
       );
+    };
+    // A window that just opened for a link may not have read its connections
+    // yet: it asks for them once before deciding its computer isn't the link's.
+    const bindingMatchesOwnerNow = async (): Promise<boolean> => {
+      if (activeBindingMatchesOwner()) return true;
+      const binding = useAppStore.getState().projectBinding ?? projectBindingRef.current;
+      if (!ownerMachineKey || !binding || binding.kind === "local") return false;
+      const snapshot = await window.ade?.remoteRuntime?.getConnectionSnapshot?.().catch(() => null);
+      const machineKey = snapshot?.connections
+        ?.find((conn) => conn.target.id === binding.targetId)
+        ?.target.pairedMachine?.machineKey?.trim();
+      return Boolean(machineKey && sameMachineKey(machineKey, ownerMachineKey));
     };
     const laneById = (laneId: string | null | undefined) => {
       if (!laneId) return null;
@@ -1942,6 +1993,11 @@ function AppNavigationBridge() {
           offset: target.offset,
         });
       }
+      // Its computer already answered that it has no such chat.
+      if (target.sessionId && target.missingOnMachine && !options.forceLocal) {
+        setInboundTarget({ kind: "foreign", entity: "chat", envelope: target.envelope ?? null, original: target });
+        return true;
+      }
       if (target.sessionId && !options.forceLocal) {
         const sessionId = target.sessionId;
         // One answer for this request: the copy it was addressed to. A project
@@ -1959,7 +2015,7 @@ function AppNavigationBridge() {
         // Work lists the chats of every connected machine, so a chat that one
         // of them holds opens there like a local one — constrained to the
         // explicit owner machine whenever ownership is declared on the link.
-        const allowLocalMatch = activeBindingMatchesOwner();
+        const allowLocalMatch = await bindingMatchesOwnerNow();
         let found = readOtherMachinesNow().hasSession(sessionId, allowedOwnerMachines);
         if (!found && ((allowLocalMatch && requestPin) || mayWaitForOtherMachines)) {
           let cancelled = false;
@@ -2432,7 +2488,7 @@ function AppNavigationBridge() {
       // tags those `deeplink:*`) that landed on its target. A notification's
       // own jump is not a link someone opened.
       const isLink = request.source?.startsWith("deeplink:") === true;
-      void dispatchLatest(request.target).then((landed) => {
+      void whenWindowBoundFor(request.target).then(() => dispatchLatest(request.target)).then((landed) => {
         if (landed && isLink) markFoundHere("deep-links");
       });
     });
@@ -2499,11 +2555,22 @@ function AppNavigationBridge() {
       const url = (event as CustomEvent<OpenDeeplinkDetail>).detail?.url;
       if (!url) return;
       const parsed = parseDeeplink(url);
-      if (!parsed.ok) return;
+      if (!parsed.ok) {
+        // In-app link clicks come here instead of a browser, so a broken one says so.
+        showToast({
+          id: "deeplink-unreadable",
+          tone: "error",
+          title: `${BRAND.NAME} can't read this link`,
+          message: "Part of it is missing. Ask for a new one.",
+          report: false,
+        });
+        return;
+      }
       const target = deeplinkToNavigationTarget(parsed.target);
       // A link that names an account project goes through main too: main
-      // reads the account list and picks the copy (L33).
-      if (!ownershipOfTarget(parsed.target) && !accountProjectIdOfTarget(parsed.target)) {
+      // reads the account list and picks the copy (L33). So does a chat link
+      // that names only its computer: main asks that computer for the project.
+      if (!deeplinkNamesItsPlace(parsed.target)) {
         void openLink(target);
         return;
       }

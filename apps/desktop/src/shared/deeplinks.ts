@@ -159,6 +159,21 @@ export function accountProjectIdOfTarget(target: DeeplinkTarget | null | undefin
   return isAccountProjectId(id) ? id : null;
 }
 
+/** A session link's lone computer (`accountMachineKey` without `projectId`), or null. */
+export function machineHintOfTarget(target: DeeplinkTarget | null | undefined): string | null {
+  if (target?.kind !== "session" || target.ownership) return null;
+  return target.accountMachineKey?.trim() || null;
+}
+
+/**
+ * Whether a link says where its item lives: the computer and project, the
+ * account project, or (a session link) the computer alone. Such a link goes
+ * through the owner routing, which opens it on that computer from anywhere.
+ */
+export function deeplinkNamesItsPlace(target: DeeplinkTarget | null | undefined): boolean {
+  return Boolean(ownershipOfTarget(target) || accountProjectIdOfTarget(target) || machineHintOfTarget(target));
+}
+
 export type DeeplinkLaneTarget = {
   kind: "lane";
   laneId: string;

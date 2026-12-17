@@ -3934,6 +3934,10 @@ export async function createAdeRuntime(args: {
             return null;
           }
         },
+        // Notice links name this computer and project, so another computer
+        // opens the chat without a search. A runtime with no project (personal
+        // chats, scouts) has nothing to name.
+        getLinkOwnership: chatOnlyRuntime || botsScopeArgs ? undefined : () => localLinkOwnership(projectRoot, { logger }),
         fileService: headlessLinearServices.fileService,
         linearIssueTracker: headlessLinearServices.linearIssueTracker,
         githubService: headlessLinearServices.githubService,
@@ -6051,6 +6055,7 @@ export async function createAdeRuntime(args: {
     }
 
     const searchService = createProjectSearchService({
+      linkOwnership: chatOnlyRuntime || botsScopeArgs ? undefined : () => localLinkOwnership(projectRoot, { logger }),
       cacheDir: paths.cacheDir,
       transcriptsDir: paths.transcriptsDir,
       chatTranscriptsDir: paths.chatTranscriptsDir,

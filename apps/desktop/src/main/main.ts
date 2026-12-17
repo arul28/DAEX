@@ -7017,6 +7017,8 @@ app.whenReady().then(async () => {
           return null;
         }
       },
+      // Notice links name this computer and project, so another computer opens the chat.
+      getLinkOwnership: () => localLinkOwnership(projectRoot, { logger }),
       callAppsMcp: async (input) => {
         const host = buildAdeActionRuntimeForAutomations();
         const call = host && getAdeActionDomainServices(host).composio_apps?.mcpCall;
@@ -7637,6 +7639,7 @@ app.whenReady().then(async () => {
     // Backfill starts well past the boot window so index writes never compete
     // with project startup.
     const searchService = createProjectSearchService({
+      linkOwnership: () => localLinkOwnership(projectRoot, { logger }),
       cacheDir: adePaths.cacheDir,
       transcriptsDir: adePaths.transcriptsDir,
       chatTranscriptsDir: adePaths.chatTranscriptsDir,
@@ -12459,6 +12462,30 @@ app.whenReady().then(async () => {
       : null;
   };
 
+  /**
+   * A chat link that names its computer but not its project (links from
+   * before notices carried the project): that computer says which project
+   * holds the chat, and the link then opens as if it had named it. Null when
+   * it can't say, and the window looks for the chat as before.
+   */
+  const machineHintChatNavigation = async (incoming: AppNavigationRequest): Promise<AppNavigationRequest | null> => {
+    const target = incoming.target;
+    if ((target.kind !== "work" && target.kind !== "chat") || !ipcBridge || target.savedCopy) return null;
+    if (appNavigationOwnership(target) || isAccountProjectId(target.accountProjectId ?? null)) return null;
+    const machineKey = target.accountMachineKey?.trim() ?? "";
+    const sessionId = target.sessionId?.trim() ?? "";
+    if (!machineKey || !sessionId) return null;
+    const located = await ipcBridge.locateChatOnMachine(machineKey, sessionId);
+    logMachineEvent("info", "deeplink.machine_hint_located", { state: located?.state ?? "unknown" });
+    if (!located) return null;
+    // That computer has no such chat: the window's box says so.
+    if (located.state === "missing") return { ...incoming, target: { ...target, missingOnMachine: true } };
+    return {
+      ...incoming,
+      target: { ...target, ownership: { accountMachineKey: machineKey, projectId: located.projectId } },
+    };
+  };
+
   const deeplinkOpens = createDeeplinkOpenGuard();
   let openingSignSeq = 0;
   /**
@@ -12494,7 +12521,9 @@ app.whenReady().then(async () => {
     void deeplinkOpens.run(JSON.stringify(incoming.target), async () => {
       // A link that names an account project goes to a reachable copy of it,
       // or opens its tab with no machine (L33). Old links pass unchanged.
-      const request = await whileSlow(keptCloudLaneNavigation(incoming)) ?? await whileSlow(resolveAccountProjectNavigation(incoming, {
+      const request = await whileSlow(keptCloudLaneNavigation(incoming))
+        ?? await whileSlow(machineHintChatNavigation(incoming))
+        ?? await whileSlow(resolveAccountProjectNavigation(incoming, {
         readAccountList: async () => ipcBridge?.readAccountProjectList() ?? { state: "not_loaded", projects: [] },
         getLocalMachineKey: () => ipcBridge?.getLocalMachineIdentity().machineKey ?? "",
         connectedMachineKeys: () => ipcBridge?.connectedMachineKeys() ?? [],

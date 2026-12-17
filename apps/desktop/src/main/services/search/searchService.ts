@@ -7,7 +7,7 @@ import {
 } from "../storage/historyCompression";
 import { Buffer } from "node:buffer";
 import { createHash } from "node:crypto";
-import { ADE_DEEPLINK_SCHEME, buildDeeplink, type DeeplinkEnvelope } from "../../../shared/deeplinks";
+import { ADE_DEEPLINK_SCHEME, buildDeeplink, type DeeplinkEnvelope, type DeeplinkOwnership } from "../../../shared/deeplinks";
 import { parseAgentChatTranscript } from "../../../shared/chatTranscript";
 import type { AgentChatEventEnvelope } from "../../../shared/types/chat";
 import type { LaneSummary } from "../../../shared/types/lanes";
@@ -98,6 +98,8 @@ export type SearchServiceDeps = {
   chatTranscriptsDir: string;
   logger?: Logger | null;
   repoSlug?: () => Promise<{ owner: string; name: string } | null>;
+  /** This computer and project, so a result's chat link opens here from any computer. */
+  linkOwnership?: () => DeeplinkOwnership | null;
   sessions: {
     list: () => Promise<TerminalSessionSummary[]>;
     get?: (sessionId: string) => Promise<TerminalSessionSummary | null>;
@@ -165,6 +167,7 @@ function sessionUpdatedAt(session: TerminalSessionSummary): string {
 function sessionDeepLink(
   session: Pick<TerminalSessionSummary, "id" | "laneId">,
   envelope?: DeeplinkEnvelope | null,
+  ownership?: DeeplinkOwnership | null,
 ): string {
   try {
     return buildDeeplink(
@@ -173,6 +176,7 @@ function sessionDeepLink(
         sessionId: session.id,
         laneId: session.laneId || undefined,
         ...(envelope ? { envelope } : {}),
+        ...(ownership ? { ownership } : {}),
       },
       { form: "ade" }
     );
@@ -223,6 +227,13 @@ function chatEventSteerId(envelope: AgentChatEventEnvelope): string | null {
 export type SearchService = ReturnType<typeof createSearchService>;
 
 export function createSearchService(deps: SearchServiceDeps) {
+  const linkOwnershipNow = (): DeeplinkOwnership | null => {
+    try {
+      return deps.linkOwnership?.() ?? null;
+    } catch {
+      return null;
+    }
+  };
   const logger = deps.logger ?? null;
   const now = deps.now ?? (() => new Date());
 
@@ -1059,7 +1070,7 @@ export function createSearchService(deps: SearchServiceDeps) {
     if (!isChatSession(session)) return;
     const sourceId = `chat:${sessionId}`;
     const filePath = chatTranscriptPathFor(session);
-    const baseLink = sessionDeepLink(session, await envelopeForLane(session.laneId));
+    const baseLink = sessionDeepLink(session, await envelopeForLane(session.laneId), linkOwnershipNow());
     const laneId = session.laneId || null;
     const laneName = session.laneName || null;
 
@@ -1224,7 +1235,7 @@ export function createSearchService(deps: SearchServiceDeps) {
     // legacy value like "other" — never index it as a terminal.
     if (isChatSession(session)) return;
     const sourceId = `term:${sessionId}`;
-    const baseLink = sessionDeepLink(session, await envelopeForLane(session.laneId));
+    const baseLink = sessionDeepLink(session, await envelopeForLane(session.laneId), linkOwnershipNow());
     const filePath = terminalTranscriptPathFor(session);
 
     const indexTerminalBuffer = (
@@ -1313,7 +1324,7 @@ export function createSearchService(deps: SearchServiceDeps) {
     const affected = sessions.filter((session) => changedSessionIds.has(session.id) && isChatSession(session));
     if (affected.length === 0) return;
     for (const session of affected) {
-      const link = sessionDeepLink(session, await envelopeForLane(session.laneId));
+      const link = sessionDeepLink(session, await envelopeForLane(session.laneId), linkOwnershipNow());
       const metaFields = sessionMetaFields(session, "chat", link);
       const sourceId = `chat:${session.id}`;
       const source = getSource(sourceId);
@@ -1903,7 +1914,7 @@ export function createSearchService(deps: SearchServiceDeps) {
             laneId: session.laneId || null,
             laneName: session.laneName || null,
             sessionId: session.id,
-            deepLink: sessionDeepLink(session, await envelopeForLane(session.laneId)),
+            deepLink: sessionDeepLink(session, await envelopeForLane(session.laneId), linkOwnershipNow()),
             updatedAt: sessionUpdatedAt(session),
             bm25: 0,
             snippet: (session.summary || session.lastOutputPreview || session.goal || session.title).slice(0, 240),

@@ -1691,7 +1691,12 @@ describe("createAgentChatService", () => {
           machineName: "Mac mini",
           permissionLevel: "full-auto",
         });
-        const { service } = createService();
+        // The notice's link is opened on the parent's computer: it names this
+        // computer and project, or that computer can't find the chat.
+        const { service } = createService({
+          getLocalMachineKey: () => "machine-b",
+          getLinkOwnership: () => ({ accountMachineKey: "machine-b", projectId: "project_child" }),
+        });
         const child = await service.createSession({
           laneId: "lane-1",
           provider: "claude",
@@ -1725,6 +1730,10 @@ describe("createAgentChatService", () => {
         });
         expect(wake.summary).toContain("Waiting on the user");
         expect(wake.wakeText).toContain("Do not start another chat for the same work");
+        const link = new URL(wake.wakeText.match(/\]\((https:\/\/[^)\s]+)\)/)?.[1] ?? "");
+        expect(link.searchParams.get("id")).toBe(child.id);
+        expect(link.searchParams.get("accountMachineKey")).toBe("machine-b");
+        expect(link.searchParams.get("projectId")).toBe("project_child");
 
         // The card stays in the child for the user to answer. The notice names
         // the item, so a parent reading it can point at the same card.

@@ -14,7 +14,11 @@ import type {
   CreateLaneFromPrBranchPreflightResult,
   LaneSummary,
 } from "../../../shared/types";
-import type { DeeplinkEnvelope } from "../../../shared/deeplinks";
+import { buildDeeplink, type DeeplinkEnvelope } from "../../../shared/deeplinks";
+import { accountMachineDisplayName } from "../../../shared/accountDirectory";
+import { sameMachineKey } from "../../../shared/machineAddress";
+import { useAccountMachines } from "../../lib/account";
+import { useThisMachineKey } from "../../state/accountProjectListStore";
 import { openExternalUrl } from "../../lib/openExternal";
 import { linearIssueRef } from "../../../shared/issueRefs";
 import { openIssueInSheet } from "../../lib/issueNavigation";
@@ -117,6 +121,29 @@ function targetEnvelope(target: AppNavigationTarget): DeeplinkEnvelope | null {
   return null;
 }
 
+/**
+ * The computer a chat link names without its project (`accountMachineKey`
+ * alone), or null. A link with the pair was routed to that project already.
+ */
+function chatLinkMachineHint(target: AppNavigationTarget): string | null {
+  if (target.kind !== "work" && target.kind !== "chat") return null;
+  if (target.ownership?.accountMachineKey && target.ownership.projectId) return null;
+  return target.accountMachineKey?.trim() || null;
+}
+
+/** The link again, for the owner routing: it asks that computer which project holds the chat. */
+function chatLinkUrl(target: AppNavigationTarget, accountMachineKey: string): string | null {
+  if ((target.kind !== "work" && target.kind !== "chat") || !target.sessionId) return null;
+  return buildDeeplink({
+    kind: "session",
+    sessionId: target.sessionId,
+    ...(target.laneId ? { laneId: target.laneId } : {}),
+    ...(target.event != null ? { event: target.event } : {}),
+    ...(target.offset != null ? { offset: target.offset } : {}),
+    accountMachineKey,
+  });
+}
+
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => window.setTimeout(resolve, ms));
 }
@@ -140,6 +167,10 @@ export function InboundDeeplinkModal({
   // The lane goes on the tab's copy: `lanes` and `onLaneOpened` are that machine's.
   const tabCopyPin = useTabCopyPin();
   const tabCopyPinKey = tabCopyPin?.key ?? null;
+  // A chat link that names its computer: the box says which one, and whether it is online.
+  const machineHint = currentTarget.kind === "foreign" ? chatLinkMachineHint(currentTarget.original) : null;
+  const thisMachineKey = useThisMachineKey(machineHint != null);
+  const { machines: accountMachines } = useAccountMachines(machineHint != null);
 
   React.useEffect(() => {
     setCurrentTarget(normalizeInboundTarget(target));
@@ -311,6 +342,62 @@ export function InboundDeeplinkModal({
     }
 
     if (currentTarget.kind !== "foreign") return null;
+    const remoteHint = machineHint && !(thisMachineKey && sameMachineKey(machineHint, thisMachineKey)) ? machineHint : null;
+    if (remoteHint) {
+      const machine = accountMachines.find((entry) => sameMachineKey(entry.machineKey, remoteHint)) ?? null;
+      const name = (machine && accountMachineDisplayName(machine)) || "another computer";
+      const linked = currentTarget.original;
+      if ((linked.kind === "work" || linked.kind === "chat") && linked.missingOnMachine) {
+        return renderFrame(
+          "Chat not found",
+          <div style={{ fontFamily: SANS_FONT, fontSize: 13, color: COLORS.textPrimary, lineHeight: 1.5 }}>
+            {machine ? name : "Its computer"} doesn't have this chat. It may have been archived or deleted.
+          </div>,
+          [{ label: "Close", onClick: onClose, variant: "secondary" }],
+        );
+      }
+      const url = chatLinkUrl(currentTarget.original, remoteHint);
+      const openThere = async () => {
+        const handOff = window.ade?.app?.openOwnedDeeplink;
+        if (!url || !handOff) {
+          setError(`Open ${BRAND.NAME} on ${name} to see this chat.`);
+          return;
+        }
+        setBusy(true);
+        setError(null);
+        try {
+          if (!(await handOff(url))) setError(`Open ${BRAND.NAME} on ${name} to see this chat.`);
+          else onClose();
+        } catch (err) {
+          setError(formatActionError(err));
+        } finally {
+          setBusy(false);
+        }
+      };
+      const detail = !machine
+        ? `That computer isn't on your ${BRAND.NAME} account here. Sign it in, then try again.`
+        : machine.online
+          ? `${BRAND.NAME} couldn't open it from here yet.`
+          : `${name} is offline. Open ${BRAND.NAME} on it, then try again.`;
+      return renderFrame(
+        "Chat on another computer",
+        <>
+          <div style={{ fontFamily: SANS_FONT, fontSize: 13, color: COLORS.textPrimary, lineHeight: 1.5 }}>This chat is on {name}.</div>
+          <div style={{ fontFamily: SANS_FONT, fontSize: 12, color: COLORS.textSecondary, lineHeight: 1.5 }}>{detail}</div>
+        </>,
+        [
+          { label: "Close", onClick: onClose, disabled: busy, variant: "secondary" },
+          ...(machine
+            ? [{
+              label: busy ? "Opening..." : machine.online ? `Open on ${name}` : "Try again",
+              onClick: () => void openThere(),
+              disabled: busy || !url,
+              variant: "solid" as const,
+            }]
+            : []),
+        ],
+      );
+    }
     const envelope = currentTarget.envelope;
     const repoLabel = envelope?.repoOwner && envelope.repoName ? `${envelope.repoOwner}/${envelope.repoName}` : null;
     // A link that names its machine and project was routed to that project, so

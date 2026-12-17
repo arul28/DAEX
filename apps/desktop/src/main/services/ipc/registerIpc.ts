@@ -1967,6 +1967,12 @@ function prChatLinkBoolean(raw: unknown, field: string): boolean | undefined {
 
 /** How long an Activity open waits on one account read before it goes on without it. */
 const ATTENTION_ACCOUNT_READ_MS = 6_000;
+/** How long a link waits for a computer to say which project holds a chat. */
+const CHAT_LOCATE_TIMEOUT_MS = 5_000;
+/** A computer's answer to `chats.locate`: the project holding the chat, or that it has none. */
+type ChatLocateAnswer =
+  | { state: "found"; projectId: string; rootPath: string | null }
+  | { state: "missing" };
 /** A live computer on a list read this recently wins over a missing saved-chat answer. */
 const SAVED_CHAT_LIVE_LIST_MS = 5 * 60_000;
 
@@ -16004,6 +16010,44 @@ export function registerIpc({
     resolveTargetNameForMachineKey: runtimeBridge.resolveTargetNameForMachineKey,
     readRemoteArtifactRange: runtimeBridge.readRemoteArtifactRange,
     remoteLinkRoundTripMs: runtimeBridge.remoteLinkRoundTripMs,
+    /**
+     * Which project holds a chat on one of the account's computers (`chats.locate`
+     * on that computer's brain), for a link that names the computer but not the
+     * project. Pairs as an Activity open does; never wakes a sleeping cloud
+     * computer. Null when it can't say (not there, offline, an older brain).
+     */
+    async locateChatOnMachine(machineKey: string, sessionId: string): Promise<ChatLocateAnswer | null> {
+      const key = machineKey.trim();
+      const id = sessionId.trim();
+      if (!key || !id) return null;
+      const readScope = (answer: unknown): ChatLocateAnswer | null => {
+        const value = answer && typeof answer === "object" && "result" in answer ? (answer as { result: unknown }).result : answer;
+        if (value && typeof value === "object" && (value as { found?: unknown }).found === false) return { state: "missing" };
+        const scope = value && typeof value === "object" ? (value as { scope?: unknown }).scope : null;
+        if (!scope || typeof scope !== "object") return null;
+        const record = scope as { kind?: unknown; projectId?: unknown; rootPath?: unknown };
+        if (record.kind !== "project" || typeof record.projectId !== "string" || !record.projectId.trim()) return null;
+        return { state: "found", projectId: record.projectId.trim(), rootPath: typeof record.rootPath === "string" ? record.rootPath : null };
+      };
+      try {
+        if (sameMachineKey(key, runtimeBridge.getLocalMachineIdentity().machineKey)) {
+          const pool = localRuntimeConnectionPool;
+          return pool ? readScope(await pool.callSync<unknown>("chats.locate", { sessionId: id }, { timeoutMs: CHAT_LOCATE_TIMEOUT_MS })) : null;
+        }
+        const reached = await machineConnector.connect(key, { connect: false });
+        if (!reached.ok || reached.address.kind !== "remote") return null;
+        if (await cloudMachineAsleep(key) === true) return null;
+        return readScope(await runtimeBridge.callMachineMethod<unknown>(
+          reached.address.targetId,
+          "chats.locate",
+          { sessionId: id },
+          { timeoutMs: CHAT_LOCATE_TIMEOUT_MS },
+        ));
+      } catch (error) {
+        getCtx().logger.info("deeplink.chat_locate_failed", { error: getErrorMessage(error) });
+        return null;
+      }
+    },
     async openAttentionProject(args: {
       machineKey: string;
       projectId: string;
