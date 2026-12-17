@@ -660,7 +660,7 @@ export function createRemoteMcpProtocol(deps: {
           const routed = await routeToProjectHolder(
             connection,
             name,
-            { ...rest, machine: CLOUD_LANE_MACHINE },
+            { ...rest, machine: CLOUD_LANE_MACHINE, cloud: true },
             context,
             logBase,
           );
