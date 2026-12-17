@@ -13,6 +13,7 @@ struct LiveDictationView: View {
   let meter: DictationController.MeterModel
   let isStarting: Bool
   let isFinishing: Bool
+  var isPreparing = false
   var showStartupLabel = false
   let startupLabel: String
   let onCancel: () -> Void
@@ -43,7 +44,7 @@ struct LiveDictationView: View {
     .background(alignment: .bottom) {
       DictationDune(
         field: dune, meter: meter, crestHeight: Self.rowHeight,
-        isStarting: isStarting, paused: isFinishing || (isStarting && showStartupLabel)
+        isStarting: isStarting, paused: isFinishing || isPreparing
       )
         .frame(height: Self.rowHeight + Self.grainRise)
         .allowsHitTesting(false)

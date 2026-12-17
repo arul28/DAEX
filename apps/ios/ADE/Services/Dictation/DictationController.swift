@@ -75,8 +75,10 @@ final class DictationController: ObservableObject {
     @Published private(set) var isPreparing = false
 
     /// Delay only the status text, so a quick start doesn't flash "Starting".
-    @Published private(set) var isStartupVisible = false
+    @Published private var isStartupVisible = false
     private static let startupFeedbackDelay: Duration = .milliseconds(450)
+
+    var showsStartupLabel: Bool { isStartupVisible || isPreparing }
 
     /// Show the dune and Cancel as soon as the tap claims a composer.
     var isPresentingRecording: Bool {

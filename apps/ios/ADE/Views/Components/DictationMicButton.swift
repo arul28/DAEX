@@ -119,7 +119,8 @@ struct DictationMicButton: View {
         meter: controller.meter,
         isStarting: controller.recordingPillIsStarting,
         isFinishing: controller.isFinishing,
-        showStartupLabel: controller.isStartupVisible || controller.isPreparing,
+        isPreparing: controller.isPreparing,
+        showStartupLabel: controller.showsStartupLabel,
         startupLabel: controller.recordingPillStartupLabel,
         onCancel: cancelRecording,
         onDone: finishRecording
