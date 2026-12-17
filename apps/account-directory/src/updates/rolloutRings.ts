@@ -29,6 +29,8 @@ import {
   normalizeRingName,
   normalizeTrack,
   normalizeVersion,
+  ringTakesLayerOffers,
+  STABLE_DEFAULT_LAYER_OFFER_REFUSAL,
   parseStoredLayerOffer,
   type AccountRingAssignment,
   type LayerOffer,
@@ -340,7 +342,7 @@ export async function pinRingReleaseBatch(
     ringName: string;
     targetVersion: string;
     platforms: readonly PinPlatformInput[];
-    /** Optional layer offer for every pinned platform (refused on `default`). */
+    /** Optional layer offer for every pinned platform (refused on stable `default`). */
     layerOffer?: unknown;
     now?: number;
   },
@@ -356,7 +358,7 @@ export async function pinRingReleaseBatch(
   const now = args.now ?? Date.now();
   let layerOffer: LayerOffer | null = null;
   if (args.layerOffer !== undefined && args.layerOffer !== null) {
-    if (ringName === DEFAULT_RING_NAME) throw new RingValidationError("Layer offers are ring-only; the default ring never gets one.");
+    if (!ringTakesLayerOffers(track, ringName)) throw new RingValidationError(STABLE_DEFAULT_LAYER_OFFER_REFUSAL);
     layerOffer = normalizeLayerOffer(args.layerOffer, now);
   }
 
@@ -415,8 +417,9 @@ export type PromoteRingResult =
  * with `includeLayerOffers`) takes the source pin's valid layer offer; any
  * other target pin gets none. The mark is checked inside the write, so an
  * owner who clears it mid-promotion wins, and the target keeps its mark
- * (`autoLayerOffer: true` sets it on pins that took an offer). `default`
- * never gets an offer or a mark; asking for one there is refused.
+ * (`autoLayerOffer: true` sets it on pins that took an offer). Stable's
+ * `default` never gets an offer or a mark; asking for one there is refused
+ * (beta's `default` takes them like any ring).
  */
 export async function promoteRing(
   db: D1Database,
@@ -445,8 +448,9 @@ export async function promoteRing(
   if (args.autoLayerOffer && !args.includeLayerOffers) {
     throw new RingValidationError("autoLayerOffer needs includeLayerOffers.");
   }
-  if (toRing === DEFAULT_RING_NAME && args.includeLayerOffers) {
-    throw new RingValidationError("Layer offers are ring-only; the default ring never gets one.");
+  const targetTakesOffers = ringTakesLayerOffers(track, toRing);
+  if (!targetTakesOffers && args.includeLayerOffers) {
+    throw new RingValidationError(STABLE_DEFAULT_LAYER_OFFER_REFUSAL);
   }
   const now = args.now ?? Date.now();
 
@@ -521,7 +525,7 @@ export async function promoteRing(
   }
 
   await db.batch(selected.map((row) => {
-    const offer = toRing === DEFAULT_RING_NAME ? null : parseStoredLayerOffer(row.layer_offer_json, () => {
+    const offer = !targetTakesOffers ? null : parseStoredLayerOffer(row.layer_offer_json, () => {
       console.warn("updates.promote_unreadable_layer_offer", JSON.stringify({ track, fromRing, toRing, platform: row.platform }));
     });
     return ringPinStatement(db, {
