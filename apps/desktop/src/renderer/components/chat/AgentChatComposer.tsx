@@ -323,6 +323,8 @@ import { VoiceDictationButton } from "./VoiceDictationButton";
 import { DictationDune } from "../ui/dictation-dune";
 import { openChatInWork } from "../../lib/workSessionRequests";
 import { globalVoiceRecorder, useDictation, type DictationTarget } from "../../services/globalVoiceRecorder";
+import { isDaexVoiceReady, useDaexVoiceStatus } from "../../lib/daexVoiceStatusCache";
+import type { VoiceSurfaceKind } from "../../../shared/types";
 import { CodexVoiceBar, CodexVoiceButton, useCodexVoice } from "./CodexVoice";
 import { useProviderAuthStatus } from "../shared/ModelPicker/useProviderAuthStatus";
 import { ProviderLogo, DevinLogo } from "../shared/ProviderLogos";
@@ -3973,13 +3975,21 @@ function AgentChatComposerImpl({
   const chatRuntimePinKey = chatRuntimePin?.key ?? null;
   const voicePin = projectChatPane ? chatRuntimePin : chatPaneScope?.agentChat.codex.voiceSettingsPin;
   const codexAuth = useProviderAuthStatus({ runtimePin: voicePin, loadStatus: !!voicePin && codexVoicePreferences.enabled }).status.openai;
+  const daexVoiceStatus = useDaexVoiceStatus(Boolean(sessionId && codexVoicePreferences.enabled && !isWebClientMode()));
+  const daexVoiceReady = isDaexVoiceReady(daexVoiceStatus);
+  const openVoiceSurfaces = useMemo<VoiceSurfaceKind[]>(() => {
+    const list: VoiceSurfaceKind[] = [];
+    if (appControlOpen) list.push("app_control");
+    if (iosSimulatorOpen) list.push("ios");
+    return list;
+  }, [appControlOpen, iosSimulatorOpen]);
   const codexVoiceOffered = Boolean(
     sessionId
     && voicePin
     && (projectChatPane || (chatPaneScope?.kind === "bot" && !chatPaneScope.resting))
     && !isWebClientMode()
     && codexVoicePreferences.enabled
-    && codexAuth === "ok"
+    && (daexVoiceReady || codexAuth === "ok")
     && !parallelChatMode
     && layoutVariant !== "grid-tile",
   );
@@ -3987,6 +3997,25 @@ function AgentChatComposerImpl({
     sessionId: codexVoiceOffered ? sessionId ?? null : null,
     runtimePin: chatRuntimePin,
     preferences: codexVoicePreferences,
+    openSurfaces: openVoiceSurfaces,
+    onUiAction: (action) => {
+      if (action.kind === "open_panel") {
+        if (action.panel === "app_control") onToggleAppControl?.();
+        else if (action.panel === "ios") onToggleIosSimulator?.();
+        else if (action.panel === "browser") void window.ade?.builtInBrowser?.showPanel?.({}).catch(() => {});
+        else window.dispatchEvent(new CustomEvent("daex:voice-ui-action", { detail: action }));
+        return;
+      }
+      if (action.kind === "open_url") {
+        void window.ade?.builtInBrowser?.showPanel?.({ url: action.url }).catch(() => {});
+        return;
+      }
+      if (action.kind === "open_pr") {
+        window.location.hash = "#/prs";
+        return;
+      }
+      window.dispatchEvent(new CustomEvent("daex:voice-ui-action", { detail: action }));
+    },
     onError: setVoiceError,
   });
 
@@ -9782,7 +9811,7 @@ function AgentChatComposerImpl({
             forceEnabled
             content={{
               label: "Voice model not installed",
-              description: "Tap to download the on-device voice model in Settings → Chat.",
+              description: "Tap to download the on-device voice model in Settings → Voice.",
             }}
           >
             <button

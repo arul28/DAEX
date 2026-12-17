@@ -28,8 +28,6 @@ import {
   PREVIEW_PROVIDER_META,
   type PreviewProviderKey,
 } from "./ChatAppearancePreview";
-import { DictationSection } from "./DictationSection";
-import { VoiceConversationSection } from "./VoiceConversationSection";
 import { LaunchPromptSection } from "./LaunchPromptSection";
 import { FastModeSection } from "./FastModeSection";
 import { ChatAgentsSection } from "./ChatAgentsSection";
@@ -232,12 +230,6 @@ export function ChatSection() {
 
             {/* One value per machine, not per project, so it shows with or without one open. */}
             <ContinueAfterRestartSection />
-
-            {/* Voice input is chat dictation, so it lives with chat. */}
-            <DictationSection />
-
-            {/* Spoken conversations with a chat, carried by Codex voice. */}
-            <VoiceConversationSection />
           </div>
 
           <aside

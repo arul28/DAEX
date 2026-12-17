@@ -54,6 +54,7 @@ const AppearanceSection = React.lazy(() => import("./AppearanceSection").then((m
 const AppleDevicesSection = React.lazy(() => import("./AppleDevicesSection").then((m) => ({ default: m.AppleDevicesSection })));
 const AndroidDevicesSection = React.lazy(() => import("./AndroidDevicesSection").then((m) => ({ default: m.AndroidDevicesSection })));
 const ChatSection = React.lazy(() => import("./ChatSection").then((m) => ({ default: m.ChatSection })));
+const VoiceSettingsSection = React.lazy(() => import("./VoiceSettingsSection").then((m) => ({ default: m.VoiceSettingsSection })));
 const KeyboardPage = React.lazy(() => import("./keyboard/KeyboardPage").then((m) => ({ default: m.KeyboardPage })));
 const BudgetCapSettings = React.lazy(() => import("./BudgetCapEditor").then((m) => ({ default: m.BudgetCapSettings })));
 const AdeCliSection = React.lazy(() => import("./AdeCliSection").then((m) => ({ default: m.AdeCliSection })));
@@ -728,6 +729,12 @@ const TAB_SECTIONS: Partial<Record<SettingsTabId, readonly TabSection[]>> = {
     {
       entryIds: "tab",
       render: () => <ChatSection />,
+    },
+  ],
+  voice: [
+    {
+      entryIds: "tab",
+      render: () => <VoiceSettingsSection />,
     },
   ],
   keyboard: [

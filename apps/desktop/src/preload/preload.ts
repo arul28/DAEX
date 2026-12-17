@@ -1,3 +1,17 @@
+import type {
+  AgentChatGeminiVoiceStartArgs,
+  AgentChatGeminiVoiceStartResult,
+  AgentChatGeminiVoiceStopArgs,
+  AgentChatGeminiVoiceSyncArgs,
+  AgentChatGeminiVoiceSyncResult,
+  AgentChatGeminiVoiceToolArgs,
+  AgentChatGeminiVoiceToolResult,
+  DaexVoiceMintSessionArgs,
+  DaexVoiceMintSessionResult,
+  DaexVoiceSampleResult,
+  DaexVoiceStatusResult,
+  DaexVoiceUsageReportArgs,
+} from "../shared/types/chat";
 import type { SlowLinkPreference } from "../shared/slowLinkMode";
 import { supportsMacPasswordAutofill } from "../shared/macPasswordAutofill";
 import type { ProviderMachineSettingsSnapshot, ProviderMachineSettingsUpdate, ProviderMachineSettingsUpdateResult } from "../shared/providerMachineSettings";
@@ -2960,6 +2974,7 @@ const CHAT_HOST_READS = new Set<string>([
   "getDraft",
   "listThreadComments",
   "getCodexRealtimeState",
+  "syncGeminiVoiceState",
   // Mod UI is live state of a Claude process on the chat's host; this window's
   // own process has none.
   "getClaudePluginUi",
@@ -11044,6 +11059,35 @@ const adeBridge = {
         callPinnedOrBoundRuntimeActionOr(pin, "chat", "getCodexRealtimeState", { args }, () =>
           ipcRenderer.invoke(IPC.agentChatCodexRealtimeState, args),
         ) as Promise<AgentChatCodexRealtimeState>,
+      geminiStart: async (
+        args: AgentChatGeminiVoiceStartArgs,
+        pin?: OpenProjectBinding | null,
+      ): Promise<AgentChatGeminiVoiceStartResult> =>
+        callPinnedOrBoundRuntimeActionOr(pin, "chat", "startGeminiVoice", { args }, () =>
+          ipcRenderer.invoke(IPC.agentChatGeminiVoiceStart, args),
+        ) as Promise<AgentChatGeminiVoiceStartResult>,
+      geminiTool: async (
+        args: AgentChatGeminiVoiceToolArgs,
+        pin?: OpenProjectBinding | null,
+      ): Promise<AgentChatGeminiVoiceToolResult> =>
+        callPinnedOrBoundRuntimeActionOr(pin, "chat", "executeGeminiVoiceTool", { args }, () =>
+          ipcRenderer.invoke(IPC.agentChatGeminiVoiceTool, args),
+        ) as Promise<AgentChatGeminiVoiceToolResult>,
+      geminiSync: async (
+        args: AgentChatGeminiVoiceSyncArgs,
+        pin?: OpenProjectBinding | null,
+      ): Promise<AgentChatGeminiVoiceSyncResult> =>
+        callPinnedOrBoundRuntimeActionOr(pin, "chat", "syncGeminiVoiceState", { args }, () =>
+          ipcRenderer.invoke(IPC.agentChatGeminiVoiceSync, args),
+        ) as Promise<AgentChatGeminiVoiceSyncResult>,
+      geminiStop: async (
+        args: AgentChatGeminiVoiceStopArgs,
+        pin?: OpenProjectBinding | null,
+      ): Promise<void> => {
+        await callPinnedOrBoundRuntimeActionOr(pin, "chat", "stopGeminiVoice", { args }, () =>
+          ipcRenderer.invoke(IPC.agentChatGeminiVoiceStop, args),
+        );
+      },
       resetMemory: async (
         args: AgentChatCodexResetMemoryArgs,
         pin?: OpenProjectBinding | null,
@@ -11066,6 +11110,36 @@ const adeBridge = {
       limit?: number;
       since?: string;
     }) => ipcRenderer.invoke(IPC.agentChatReadTranscript, args),
+  },
+  /** DAEX Voice (`gemini-live-1`): desktop-main status, ephemeral token minting, BYO Gemini key, sample preview, and OS sleep guard. */
+  voice: {
+    getStatus: (args?: { forceRefresh?: boolean }): Promise<DaexVoiceStatusResult> =>
+      ipcRenderer.invoke(IPC.voiceStatus, args),
+    saveByoKey: (key: string): Promise<{ hasByoKey: boolean; byoKeyHint: string | null }> =>
+      ipcRenderer.invoke(IPC.voiceSaveByoKey, { key }),
+    removeByoKey: (): Promise<{ hasByoKey: boolean; byoKeyHint: string | null }> =>
+      ipcRenderer.invoke(IPC.voiceRemoveByoKey),
+    verifyByoKey: (): Promise<{ ok: true; model: string } | { ok: false; message: string }> =>
+      ipcRenderer.invoke(IPC.voiceVerifyByoKey),
+    mintSession: (args: DaexVoiceMintSessionArgs): Promise<DaexVoiceMintSessionResult> =>
+      ipcRenderer.invoke(IPC.voiceMintSession, args),
+    exchangeWebRtcSdp: (args: { interactionId: string; authToken: string; offerSdp: string }): Promise<{ status: number; body: string }> =>
+      ipcRenderer.invoke(IPC.voiceExchangeWebRtcSdp, args),
+    revokeToken: (args: { interactionId: string; authToken: string; source: "daex" | "byo" }): Promise<void> =>
+      ipcRenderer.invoke(IPC.voiceRevokeToken, args),
+    reportUsage: (args: DaexVoiceUsageReportArgs): Promise<void> =>
+      ipcRenderer.invoke(IPC.voiceReportUsage, args),
+    sample: (voice: string): Promise<DaexVoiceSampleResult> =>
+      ipcRenderer.invoke(IPC.voiceSample, { voice }),
+    onSystemSuspend: (listener: (payload: { reason: "suspend" | "lock-screen" }) => void): (() => void) => {
+      const handler = (_event: Electron.IpcRendererEvent, payload: { reason: "suspend" | "lock-screen" }) => {
+        listener(payload);
+      };
+      ipcRenderer.on(IPC.voiceSystemSuspend, handler);
+      return () => {
+        ipcRenderer.removeListener(IPC.voiceSystemSuspend, handler);
+      };
+    },
   },
   /**
    * Scenes — agent-authored HTML rendered in a sandboxed frame.

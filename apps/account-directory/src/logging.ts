@@ -222,6 +222,32 @@ export function logJevBonusRequest(args: {
   }));
 }
 
+/** One `/voice/*` call: route, status, timing and token/cost totals only, never tokens, instructions or transcripts. */
+export function logDaexVoiceRequest(args: {
+  route: string;
+  status: number;
+  reason?: string;
+  plan?: string;
+  upstreamStatus?: number;
+  durationSeconds?: number;
+  estimatedCostMicros?: number;
+  durationMs: number;
+}): void {
+  console.log(JSON.stringify({
+    ts: new Date().toISOString(),
+    svc: SERVICE,
+    kind: "daex_voice_request",
+    route: args.route,
+    status: args.status,
+    ...(args.reason ? { reason: args.reason } : {}),
+    ...(args.plan ? { plan: args.plan } : {}),
+    ...(args.upstreamStatus != null ? { upstreamStatus: args.upstreamStatus } : {}),
+    ...(args.durationSeconds != null ? { durationSeconds: args.durationSeconds } : {}),
+    ...(args.estimatedCostMicros != null ? { estimatedCostMicros: args.estimatedCostMicros } : {}),
+    durationMs: Math.max(0, Math.round(args.durationMs)),
+  }));
+}
+
 /**
  * One line per `GET /music/developer-token`. Never the token: status, a fixed
  * reason, and how long signing took.

@@ -761,6 +761,9 @@ import {
   resolvePinnedCursorAgentCli,
 } from "../ai/pinnedProviderTools";
 import { createCodexVoiceSessions } from "./codexVoiceSession";
+import { createGeminiVoiceSessions } from "./geminiVoiceSession";
+import type { VoiceActionServicesMap } from "./geminiVoiceTools";
+import { createVoiceLiveTraceStore } from "./voiceLiveTrace";
 import type { FeatureAnalytics } from "../analytics/featureProductAnalytics";
 import { reportCtoLearning } from "../analytics/ctoLearningProductAnalytics";
 import { parseStructuredOutput, withTimeout } from "../ai/utils";
@@ -14515,6 +14518,8 @@ export function createAgentChatService(args: {
   museQuota?: MuseQuotaStore;
   /** The owning runtime supplies its own connected-apps approval domain and transport. */
   callAppsMcp?: (input: Record<string, unknown>) => Promise<unknown>;
+  /** Late-bound in-process ADE action domain services for DAEX Voice's curated tools. */
+  getVoiceActionServices?: () => VoiceActionServicesMap | null;
   pipeMcp?: (stream: import("node:stream").Duplex, target:
     | { url: string; headers?: Record<string, string> }
     | { serverName: string; projectRoot: string; cwd: string; isPersonalChat: boolean }
@@ -33391,7 +33396,9 @@ export function createAgentChatService(args: {
     modelRouter?.observe(managed.session.id, normalizedEvent, managed.session);
     observeSessionActivity(managed, normalizedEvent);
     agentShellOutput.observe({ sessionId: managed.session.id, laneId: managed.session.laneId ?? null }, normalizedEvent);
+    voiceLiveTrace.observe(managed.session.id, normalizedEvent);
     codexVoice.observeChatEvent(managed, normalizedEvent);
+    geminiVoice.observeChatEvent(managed, normalizedEvent);
     const eventTurnId = (normalizedEvent as { turnId?: unknown }).turnId;
     if (typeof eventTurnId === "string" && eventTurnId.length > 0) {
       lastTurnIdBySession.set(managed.session.id, eventTurnId);
@@ -33681,6 +33688,79 @@ export function createAgentChatService(args: {
       return { executable, env };
     },
     chatSummary: (sessionId) => sessionService.get(sessionId) ?? null,
+  });
+
+  const voiceLiveTrace = createVoiceLiveTraceStore();
+  const geminiVoice = createGeminiVoiceSessions<ManagedChatSession>({
+    logger,
+    analytics: args.analytics,
+    projectRoot: args.projectRoot,
+    ensureChat: (sessionId) => ensureManagedSession(sessionId),
+    emitChatEvent: (managed, event) => emitChatEvent(managed, event),
+    sendMessage: (sendArgs) => sendMessage(sendArgs, { routeActiveToSteer: true }),
+    steer: (steerArgs) => steer(steerArgs),
+    interrupt: (interruptArgs) => stopRequestedOrCliInterrupt({
+      ...interruptArgs,
+      expectedTurnId: activeTurnIdForManaged(ensureManagedSession(interruptArgs.sessionId)) ?? undefined,
+    }),
+    chatIsRunning: (managed) => canRouteActiveSendToSteer(managed),
+    chatSummary: (sessionId) => {
+      const row = sessionService.get(sessionId);
+      const managed = managedSessions.get(sessionId);
+      if (!row && !managed) return null;
+      const persisted = managed ? null : readPersistedState(sessionId);
+      const botId = managed?.session.botId?.trim() || persisted?.botId?.trim() || null;
+      const isScout = managed?.session.identityKey === "cto"
+        || persisted?.identityKey === "cto"
+        || Boolean(botId);
+      let scoutName: string | null = null;
+      let scoutPersona: string | null = null;
+      if (isScout) {
+        try {
+          const scoutState = managed
+            ? scoutServicesForManaged(managed).state
+            : scoutServicesFor(botId).state;
+          const identity = scoutState?.getIdentity();
+          if (identity?.name?.trim()) scoutName = identity.name.trim();
+          const personaParts = [identity?.persona?.trim(), identity?.systemPromptExtension?.trim()].filter(Boolean);
+          if (personaParts.length > 0) scoutPersona = personaParts.join(" ").slice(0, 600);
+        } catch {
+          // Best-effort scout identity lookup.
+        }
+      }
+      const modelId = managed?.session.modelId ?? row?.modelId ?? null;
+      const rawModel = managed?.session.model ?? row?.model ?? null;
+      const modelDisplayName = (modelId ? getModelById(modelId)?.displayName : null)
+        ?? (rawModel ? getModelById(rawModel)?.displayName : null)
+        ?? rawModel;
+      return {
+        title: row?.title ?? null,
+        laneName: row?.laneName ?? null,
+        spawnKind: row?.spawnKind ?? null,
+        isScout,
+        scoutName,
+        scoutPersona,
+        modelDisplayName,
+      };
+    },
+    renameChat: async (sessionId, title) => {
+      await updateSession({ sessionId, title });
+    },
+    readOtherChat: async (targetSessionId, limit = 24) => {
+      const clamped = Math.min(60, Math.max(4, Math.floor(limit)));
+      const entries = await readTranscript(targetSessionId, clamped);
+      return entries.slice(-clamped).map((entry) => ({
+        role: entry.role,
+        text: typeof (entry.displayText ?? entry.text) === "string"
+          ? (entry.displayText ?? entry.text).slice(0, 1_000)
+          : "",
+      }));
+    },
+    messageOtherChat: async (targetSessionId, text) => {
+      await sendMessage({ sessionId: targetSessionId, text }, { routeActiveToSteer: true });
+    },
+    getLiveTrace: (sessionId) => voiceLiveTrace.snapshot(sessionId),
+    getActionServices: () => args.getVoiceActionServices?.() ?? null,
   });
 
   /**
@@ -97061,6 +97141,8 @@ export function createAgentChatService(args: {
     const managed = ensureManagedSession(sessionId);
     abortActiveBashControllers(managed, "Session disposed.");
     codexVoice.endForChat(managed, "The chat closed.");
+    geminiVoice.endForChat(managed, "The chat closed.");
+    voiceLiveTrace.clear(managed.session.id);
 
     // Interrupt active codex turn before teardown
     if (managed.runtime?.kind === "codex") {
@@ -97883,6 +97965,7 @@ export function createAgentChatService(args: {
     beginDispose();
     disposeModelManifestListener();
     codexVoice.endAll((sessionId) => managedSessions.get(sessionId));
+    geminiVoice.endAll((sessionId) => managedSessions.get(sessionId));
     for (const sessionId of [...sessionTurnCollectors.keys()]) {
       rejectActiveSessionTurnCollector(sessionId, `Chat session '${sessionId}' was closed during shutdown.`);
     }
@@ -106878,6 +106961,10 @@ ${schedule.prompt}`
     startCodexRealtime: codexVoice.start,
     stopCodexRealtime: codexVoice.stop,
     getCodexRealtimeState: codexVoice.getState,
+    startGeminiVoice: geminiVoice.start,
+    executeGeminiVoiceTool: geminiVoice.executeTool,
+    syncGeminiVoiceState: geminiVoice.syncState,
+    stopGeminiVoice: geminiVoice.stop,
     resetCodexMemory,
     terminateCodexBackgroundTerminal,
     runSessionTurn,

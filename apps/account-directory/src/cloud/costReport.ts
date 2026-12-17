@@ -5,6 +5,7 @@ import { blockCommand, sendOwnerAlert } from "./blocks";
 import type { CloudPlanId } from "./contract";
 import { sendCloudEmail } from "./email";
 import { idleCleanupReportLine } from "./idleCleanup";
+import { voiceReportLine } from "../daexVoice";
 import { REVYL_COST_DAYS_BACK } from "./phoneRevyl";
 import { sponsoredReportLines } from "./sponsoredReport";
 import {
@@ -589,6 +590,10 @@ export async function runDailyCostReport(env: CloudEnv, day: string): Promise<vo
     reportCloudFailure("cloud.mac_report_failed", { message: error instanceof Error ? error.message : "unknown" });
     return null;
   });
+  const voiceLine = await voiceReportLine(env, monthStart, day).catch((error: unknown) => {
+    reportCloudFailure("cloud.voice_report_failed", { message: error instanceof Error ? error.message : "unknown" });
+    return null;
+  });
   const allCosts = await allCostsLines(env, day, monthCost, monthIncome).catch((error: unknown) => {
     reportCloudFailure("cloud.all_costs_report_failed", { message: error instanceof Error ? error.message : "unknown" });
     return [] as string[];
@@ -608,6 +613,7 @@ export async function runDailyCostReport(env: CloudEnv, day: string): Promise<vo
       : `Free-use cap: $${owner.limitUsd}, ${Math.round((owner.freeCostMtdMicros / (owner.limitUsd * 1_000_000)) * 100)}% used${owner.reached ? " (reached: free accounts get no new computers or disk growth; paid accounts are not affected)" : ""}.`,
     ...(phoneLine ? [phoneLine] : []),
     ...(macLine ? [macLine] : []),
+    ...(voiceLine ? [voiceLine] : []),
     ...(idleLine ? [idleLine] : []),
     ...safety.lines,
     ...sponsored,

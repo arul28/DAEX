@@ -225,6 +225,7 @@ export async function forgetDeletedAccountComputers(env: Pick<CloudEnv, "DB">, u
     env.DB.prepare("delete from machine_grants where user_id = ?").bind(userId),
     env.DB.prepare("delete from cloud_jobs where user_id = ?").bind(userId),
     env.DB.prepare("delete from jev_bonus_days where user_id = ?").bind(userId),
+    env.DB.prepare("delete from voice_usage_days where user_id = ?").bind(userId),
     env.DB.prepare("delete from cloud_power_log where user_id = ?").bind(userId),
     env.DB.prepare("delete from cloud_delete_log where user_id = ?").bind(userId),
     env.DB.prepare("delete from cloud_idle_cleanup_log where user_id = ?").bind(userId),

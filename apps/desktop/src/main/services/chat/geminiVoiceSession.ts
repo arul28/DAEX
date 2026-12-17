@@ -1,0 +1,589 @@
+// ---------------------------------------------------------------------------
+// Gemini Live 1 voice sessions — brain-side lifecycle, narration relay,
+// curated in-process tool execution, and post-call summary card emission.
+//
+// Audio flows directly between the Desktop renderer and Google's Live
+// Interactions API over WebRTC using an ephemeral token minted by Desktop Main
+// (via `account-directory` on paid plans, or the user's BYO Gemini key).
+// This module runs on the chat's owning brain (local, Scout, or remote lane)
+// so every tool call executes in-process against the chat's real services.
+// ---------------------------------------------------------------------------
+
+import { randomUUID } from "node:crypto";
+import { homedir } from "node:os";
+import path from "node:path";
+import type {
+  AgentChatEvent,
+  AgentChatEventMetadata,
+  AgentChatGeminiVoiceOutboundInput,
+  AgentChatGeminiVoiceStartArgs,
+  AgentChatGeminiVoiceStartResult,
+  AgentChatGeminiVoiceStopArgs,
+  AgentChatGeminiVoiceSyncArgs,
+  AgentChatGeminiVoiceSyncResult,
+  AgentChatGeminiVoiceToolArgs,
+  AgentChatGeminiVoiceToolResult,
+  AgentChatInterruptArgs,
+  AgentChatProvider,
+  AgentChatSendArgs,
+  AgentChatSteerArgs,
+  AgentChatVoiceEndReason,
+  AgentChatVoiceLookup,
+} from "../../../shared/types";
+import {
+  buildGeminiVoicePrompt,
+  formatCodexVoiceDuration,
+  normalizeCodexVoicePreferences,
+} from "../../../shared/codexVoice";
+import { activeTurnDispatchModes } from "../../../shared/types/chat";
+import { providerDisplayLabel } from "../../../shared/pendingInputLabels";
+import { BRAND } from "../../../shared/brand";
+import type { Logger } from "../logging/logger";
+import { markFeatureFound } from "../onboarding/featureFound";
+import { captureFeatureUsedAnalytics, type FeatureAnalytics } from "../analytics/featureProductAnalytics";
+import { createVoiceNarration, type VoiceNarrator } from "./codexVoiceNarration";
+import {
+  executeGeminiVoiceTool,
+  GEMINI_VOICE_TOOL_DECLARATIONS,
+  type VoiceActionServicesMap,
+} from "./geminiVoiceTools";
+import type { VoiceLiveTraceSnapshot } from "./voiceLiveTrace";
+
+const HISTORY_ENTRIES = 16;
+const HISTORY_ENTRY_CHARS = 900;
+const HISTORY_TOTAL_CHARS = 10_000;
+const ORPHAN_AFTER_MS = 20_000;
+const ORPHAN_CHECK_MS = 5_000;
+const ENDED_RETENTION_MS = 60_000;
+const MAX_PENDING_INPUTS = 24;
+const MAX_LOOKUPS = 80;
+
+const VOICE_REQUEST_FRAME =
+  "The user is speaking aloud in a live voice call in this chat. Lead with the answer. Keep the spoken summary concise and leave code and long output in chat.";
+
+export type GeminiVoiceChat = {
+  session: { id: string; provider: AgentChatProvider; model: string; laneId?: string | null };
+  laneWorktreePath?: string | null;
+  recentConversationEntries: Array<{ role: "user" | "assistant"; text: string; displayText?: string }>;
+};
+
+export type GeminiVoiceSessionDeps<TChat extends GeminiVoiceChat> = {
+  logger: Logger;
+  analytics?: FeatureAnalytics | null;
+  projectRoot?: string | null;
+  ensureChat: (sessionId: string) => TChat;
+  emitChatEvent: (chat: TChat, event: AgentChatEvent) => void;
+  sendMessage: (args: AgentChatSendArgs) => Promise<unknown>;
+  steer: (args: AgentChatSteerArgs) => Promise<unknown>;
+  interrupt: (args: AgentChatInterruptArgs) => Promise<unknown>;
+  chatIsRunning: (chat: TChat) => boolean;
+  chatSummary: (sessionId: string) => {
+    title?: string | null;
+    laneName?: string | null;
+    spawnKind?: string | null;
+    isScout?: boolean;
+    scoutName?: string | null;
+    scoutPersona?: string | null;
+    modelDisplayName?: string | null;
+  } | null;
+  renameChat: (sessionId: string, title: string) => Promise<void>;
+  readOtherChat: (targetSessionId: string, limit?: number) => Promise<unknown>;
+  messageOtherChat: (targetSessionId: string, text: string) => Promise<void>;
+  getLiveTrace: (sessionId: string) => VoiceLiveTraceSnapshot;
+  getActionServices: () => VoiceActionServicesMap | null;
+};
+
+type GeminiVoiceSession = {
+  token: string;
+  startedAt: number;
+  live: boolean;
+  finished: boolean;
+  fallbackFrom: "daex" | "codex" | null;
+  transcript: Array<{ role: "user" | "assistant"; text: string }>;
+  lookups: AgentChatVoiceLookup[];
+  handoffs: number;
+  narration: VoiceNarrator;
+  pendingInputs: AgentChatGeminiVoiceOutboundInput[];
+  /** True ONLY while following a turn started/steered during this call (controls 30s idle timer). */
+  followingCallTurn: boolean;
+  lastSyncAt: number;
+  orphanTimer: NodeJS.Timeout | null;
+  endReason: AgentChatVoiceEndReason | null;
+};
+
+export function createGeminiVoiceSessions<TChat extends GeminiVoiceChat>(
+  deps: GeminiVoiceSessionDeps<TChat>,
+) {
+  const { logger } = deps;
+  const sessions = new Map<string, GeminiVoiceSession>();
+  const ended = new Map<string, { error: string | null; at: number }>();
+
+  const pushOutbound = (session: GeminiVoiceSession, item: AgentChatGeminiVoiceOutboundInput): void => {
+    if (session.finished) return;
+    session.pendingInputs.push(item);
+    if (session.pendingInputs.length > MAX_PENDING_INPUTS) {
+      session.pendingInputs.splice(0, session.pendingInputs.length - MAX_PENDING_INPUTS);
+    }
+  };
+
+  const appendTranscriptLines = (
+    session: GeminiVoiceSession,
+    lines?: Array<{ role: "user" | "assistant"; text: string }>,
+  ): void => {
+    if (!Array.isArray(lines) || lines.length === 0) return;
+    for (const line of lines) {
+      if (!line || (line.role !== "user" && line.role !== "assistant")) continue;
+      const text = typeof line.text === "string" ? line.text.trim() : "";
+      if (!text) continue;
+      const prev = session.transcript[session.transcript.length - 1];
+      if (prev && prev.role === line.role && prev.text === text) continue;
+      session.transcript.push({ role: line.role, text });
+    }
+  };
+
+  const endReasonPhrase = (reason: AgentChatVoiceEndReason | null): string | null => {
+    switch (reason) {
+      case "idle_timeout":
+        return "ended after 30s idle";
+      case "ceiling_timeout":
+        return "ended after 10m silence";
+      case "system_sleep":
+        return "ended on sleep or lock";
+      case "voice":
+        return "ended by voice";
+      default:
+        return null;
+    }
+  };
+
+  const finish = (
+    chat: TChat,
+    session: GeminiVoiceSession,
+    endReason: AgentChatVoiceEndReason,
+    error: string | null,
+  ): void => {
+    if (session.finished) return;
+    session.finished = true;
+    session.endReason = endReason;
+    session.followingCallTurn = false;
+    if (session.orphanTimer) clearInterval(session.orphanTimer);
+    session.narration.clearTimers();
+    if (sessions.get(chat.session.id) !== session) return;
+    sessions.delete(chat.session.id);
+
+    const now = Date.now();
+    for (const [id, entry] of ended) {
+      if (now - entry.at > ENDED_RETENTION_MS) ended.delete(id);
+    }
+    ended.set(chat.session.id, { error, at: now });
+
+    const durationMs = Math.max(0, now - session.startedAt);
+    logger.info("agent_chat.gemini_voice_finished", {
+      sessionId: chat.session.id,
+      durationMs,
+      lines: session.transcript.length,
+      lookups: session.lookups.length,
+      handoffs: session.handoffs,
+      endReason,
+      error,
+    });
+
+    if (!session.live) return;
+    if (!session.transcript.length && !session.lookups.length && !error && endReason === "user") return;
+
+    const requests = session.transcript.filter((l) => l.role === "user").length;
+    const parts = [`Voice call · ${formatCodexVoiceDuration(durationMs)}`];
+    if (session.lookups.length) {
+      parts.push(`${session.lookups.length} ${session.lookups.length === 1 ? "lookup" : "lookups"}`);
+    }
+    if (session.handoffs) parts.push(`${session.handoffs} handed to agent`);
+    const reasonNote = endReasonPhrase(endReason);
+    if (reasonNote && !error) parts.push(reasonNote);
+
+    const transcriptText = session.transcript
+      .map((line) => `${line.role === "user" ? "You" : "Voice"}: ${line.text}`)
+      .join("\n");
+
+    deps.emitChatEvent(chat, {
+      type: "system_notice",
+      noticeKind: error ? "warning" : "info",
+      status: "voice_session",
+      message: error ? `${parts.join(" · ")} · ended: ${error}` : parts.join(" · "),
+      ...(transcriptText ? { detail: transcriptText } : {}),
+      voiceSession: {
+        durationMs,
+        requests,
+        handoffs: session.handoffs,
+        endedByVoice: endReason === "voice" || session.narration.endedByVoice(),
+        error,
+        engine: "daex",
+        fallbackFrom: session.fallbackFrom,
+        endReason,
+        lookups: session.lookups.map((item) => ({ ...item })),
+        transcript: session.transcript.map((line) => ({ role: line.role, text: line.text })),
+      },
+    });
+  };
+
+  const start = async (args: AgentChatGeminiVoiceStartArgs): Promise<AgentChatGeminiVoiceStartResult> => {
+    const preferences = normalizeCodexVoicePreferences(args.preferences);
+    const chat = deps.ensureChat(args.sessionId.trim());
+    const previous = sessions.get(chat.session.id);
+    if (previous) finish(chat, previous, "user", null);
+
+    const summary = deps.chatSummary(chat.session.id);
+    const isScout = Boolean(summary?.isScout) || summary?.spawnKind === "cto" || summary?.spawnKind === "bot";
+    const working = deps.chatIsRunning(chat);
+    const worktreePath = chat.laneWorktreePath && chat.laneWorktreePath !== homedir()
+      ? chat.laneWorktreePath
+      : null;
+    const projectName = deps.projectRoot ? path.basename(deps.projectRoot) : null;
+
+    // Load the real persisted written thread (falls back cleanly to in-memory
+    // `recentConversationEntries` when persisted transcript is empty/unavailable).
+    let rawThread: Array<{ role: "user" | "assistant"; text: string }> = [];
+    let hasEarlierMessages = false;
+    try {
+      const persisted = await deps.readOtherChat(chat.session.id, HISTORY_ENTRIES + 4);
+      if (Array.isArray(persisted) && persisted.length > 0) {
+        hasEarlierMessages = persisted.length > HISTORY_ENTRIES;
+        rawThread = persisted
+          .filter((entry): entry is { role: "user" | "assistant"; text: string } => (
+            Boolean(entry && typeof entry === "object")
+            && ((entry as { role?: unknown }).role === "user" || (entry as { role?: unknown }).role === "assistant")
+            && typeof (entry as { text?: unknown }).text === "string"
+          ))
+          .map((entry) => ({ role: entry.role, text: entry.text.trim() }))
+          .filter((entry) => entry.text.length > 0);
+      }
+    } catch {
+      // Best-effort persisted transcript read; fall back to in-memory slice.
+    }
+    if (rawThread.length === 0 && chat.recentConversationEntries.length > 0) {
+      hasEarlierMessages = chat.recentConversationEntries.length > HISTORY_ENTRIES;
+      rawThread = chat.recentConversationEntries
+        .map((entry) => ({
+          role: entry.role,
+          text: (entry.displayText ?? entry.text).trim(),
+        }))
+        .filter((entry) => entry.text.length > 0);
+    }
+
+    // Keep the most recent messages within a tight character budget so the
+    // model sees the full written thread without bloating system_instruction.
+    const recentMessages: Array<{ role: "user" | "assistant"; text: string }> = [];
+    let budget = HISTORY_TOTAL_CHARS;
+    for (let i = rawThread.length - 1; i >= 0 && recentMessages.length < HISTORY_ENTRIES && budget > 80; i -= 1) {
+      const item = rawThread[i]!;
+      const clipped = item.text.length > HISTORY_ENTRY_CHARS
+        ? `${item.text.slice(0, HISTORY_ENTRY_CHARS)}…`
+        : item.text;
+      const finalText = clipped.length > budget ? `${clipped.slice(0, budget)}…` : clipped;
+      recentMessages.unshift({ role: item.role, text: finalText });
+      budget -= finalText.length + 24;
+    }
+    if (rawThread.length > recentMessages.length) {
+      hasEarlierMessages = true;
+    }
+
+    // Detect linked GitHub repo (fast local git-config read) so the agent knows
+    // immediately whether PR lookups are possible on this project.
+    let githubRepo: string | null = null;
+    try {
+      const detectRepo = deps.getActionServices()?.github?.detectRepo;
+      if (typeof detectRepo === "function") {
+        const repo = await (detectRepo as () => Promise<{ owner?: string; name?: string } | null>)();
+        if (repo?.owner && repo?.name) {
+          githubRepo = `${repo.owner}/${repo.name}`;
+        }
+      }
+    } catch {
+      // Non-fatal; tools will re-check on demand.
+    }
+
+    const nowDate = new Date();
+    const currentDateLocal = nowDate.toLocaleString("en-US", {
+      weekday: "long",
+      year: "numeric",
+      month: "long",
+      day: "numeric",
+      hour: "numeric",
+      minute: "2-digit",
+    });
+
+    const liveTrace = deps.getLiveTrace(chat.session.id);
+    const recentWorkParts = [
+      liveTrace.currentPlanStep ? `plan: ${liveTrace.currentPlanStep}` : null,
+      liveTrace.editedFiles.length > 0 ? `edited ${liveTrace.editedFiles.slice(-5).join(", ")}` : null,
+      liveTrace.lastCommand ? `last command: ${liveTrace.lastCommand.summary}` : null,
+      liveTrace.lastError ? `last error: ${liveTrace.lastError}` : null,
+    ].filter(Boolean);
+    const recentWorkSummary = recentWorkParts.length > 0 ? recentWorkParts.join("; ") : null;
+
+    const systemInstruction = buildGeminiVoicePrompt(preferences, {
+      chatTitle: summary?.title?.trim() || "Untitled",
+      agentLabel: providerDisplayLabel(chat.session.provider, String(chat.session.provider)),
+      model: summary?.modelDisplayName?.trim() || chat.session.model,
+      projectName,
+      laneName: summary?.laneName ?? null,
+      worktreePath,
+      githubRepo,
+      isScout,
+      scoutName: summary?.scoutName ?? null,
+      scoutPersona: summary?.scoutPersona ?? null,
+      isWorking: working,
+      openSurfaces: args.openSurfaces,
+      currentDateLocal,
+      recentMessages,
+      recentWorkSummary,
+      hasEarlierMessages,
+    });
+
+    // Prior written messages are embedded clearly inside `systemInstruction`
+    // (Google's Live Interactions WebRTC session does not reliably preserve
+    // pre-WebRTC `body.input` steps and blurs them into spoken call turns).
+    const history: Array<{ role: "user" | "assistant"; text: string }> = [];
+
+    const sessionRef: { current: GeminiVoiceSession | null } = { current: null };
+    const session: GeminiVoiceSession = {
+      token: randomUUID(),
+      startedAt: Date.now(),
+      live: true,
+      finished: false,
+      fallbackFrom: args.fallbackFrom ?? null,
+      transcript: [],
+      lookups: [],
+      handoffs: 0,
+      pendingInputs: [],
+      // Starts false even if the chat was already running before the call opened!
+      followingCallTurn: false,
+      lastSyncAt: Date.now(),
+      orphanTimer: null,
+      endReason: null,
+      narration: createVoiceNarration({
+        updates: preferences.updates,
+        logger,
+        sessionId: chat.session.id,
+        sink: {
+          speak: (text) => {
+            const live = sessionRef.current;
+            if (!live?.live || live.finished) return false;
+            pushOutbound(live, {
+              mode: "queue",
+              text: `[DAEX UPDATE — say this briefly to the user]: ${text}`,
+            });
+            return true;
+          },
+          tell: (text) => {
+            const live = sessionRef.current;
+            if (!live?.live || live.finished) return;
+            pushOutbound(live, { mode: "silent", text });
+          },
+          end: () => {
+            const live = sessionRef.current;
+            if (live) finish(chat, live, "voice", null);
+          },
+          isLive: () => Boolean(sessionRef.current?.live && !sessionRef.current.finished),
+        },
+      }),
+    };
+    sessionRef.current = session;
+    session.narration.noteModelSpoke();
+
+    session.orphanTimer = setInterval(() => {
+      if (Date.now() - session.lastSyncAt > ORPHAN_AFTER_MS) {
+        logger.info("agent_chat.gemini_voice_orphaned", { sessionId: chat.session.id });
+        finish(chat, session, "error", "The voice window went away.");
+      }
+    }, ORPHAN_CHECK_MS);
+    session.orphanTimer.unref?.();
+
+    sessions.set(chat.session.id, session);
+    ended.delete(chat.session.id);
+
+    captureFeatureUsedAnalytics({
+      analytics: deps.analytics,
+      surface: "desktop",
+      feature: "chat",
+      action: "voice_conversation_started",
+      outcome: "completed",
+      provider: chat.session.provider,
+      sessionId: chat.session.id,
+      extraProperties: { mode: "daex_voice" },
+    });
+    markFeatureFound("voice");
+
+    return {
+      token: session.token,
+      systemInstruction,
+      tools: [...GEMINI_VOICE_TOOL_DECLARATIONS],
+      history,
+      voice: preferences.geminiVoice,
+      language: preferences.language,
+      isScout,
+      working,
+    };
+  };
+
+  const executeTool = async (args: AgentChatGeminiVoiceToolArgs): Promise<AgentChatGeminiVoiceToolResult> => {
+    const chat = deps.ensureChat(args.sessionId.trim());
+    const session = sessions.get(chat.session.id);
+    if (!session || session.token !== args.token || session.finished) {
+      return {
+        ok: false,
+        result: { error: "Voice session is no longer active." },
+        lookup: { id: args.callId, tool: args.name, label: args.name, detail: "ended", ok: false },
+      };
+    }
+    session.lastSyncAt = Date.now();
+    const summary = deps.chatSummary(chat.session.id);
+    const isScout = Boolean(summary?.isScout) || summary?.spawnKind === "cto" || summary?.spawnKind === "bot";
+
+    const result = await executeGeminiVoiceTool(
+      {
+        sessionId: chat.session.id,
+        laneId: chat.session.laneId ?? null,
+        worktreePath: chat.laneWorktreePath ?? null,
+        projectRoot: deps.projectRoot ?? null,
+        projectName: deps.projectRoot ? path.basename(deps.projectRoot) : null,
+        isScout,
+        isWorking: deps.chatIsRunning(chat),
+        getLiveTrace: () => deps.getLiveTrace(chat.session.id),
+        getActionServices: deps.getActionServices,
+        sendToChat: async (prompt, contextNote) => {
+          const running = deps.chatIsRunning(chat);
+          const inline = running && activeTurnDispatchModes(chat.session.provider).includes("inline");
+          const metadata: AgentChatEventMetadata = { voiceInput: { realtimeSessionId: session.token } };
+          const framed = [
+            VOICE_REQUEST_FRAME,
+            contextNote ? `[Context gathered by DAEX Voice]: ${contextNote}` : null,
+            prompt,
+          ].filter(Boolean).join("\n\n");
+          session.narration.beginTurn(running && !inline);
+          session.followingCallTurn = true;
+          try {
+            const sendArgs = { sessionId: chat.session.id, text: framed, displayText: prompt, metadata };
+            const response = inline
+              ? await deps.steer({ ...sendArgs, dispatchMode: "inline", sentByUser: true })
+              : await deps.sendMessage(sendArgs);
+            const r = response as { queued?: boolean; reason?: string } | undefined;
+            if (running && r?.reason === "queue_full") throw new Error("The queue is full.");
+            if (running) {
+              const queued = r?.queued ?? !inline;
+              if (queued === inline) session.narration.beginTurn(queued);
+              session.handoffs += 1;
+              return { ok: true, status: queued ? "queued for next turn" : "passed to running agent" };
+            }
+            session.handoffs += 1;
+            return { ok: true, status: "started turn" };
+          } catch (error) {
+            session.narration.endTurn();
+            session.followingCallTurn = false;
+            return { ok: false, status: "failed", error: error instanceof Error ? error.message : String(error) };
+          }
+        },
+        stopAgent: async () => {
+          if (!deps.chatIsRunning(chat)) {
+            return { ok: true, message: "Nothing is running right now." };
+          }
+          await deps.interrupt({ sessionId: chat.session.id, mode: "stop_only" });
+          session.narration.endTurn();
+          session.followingCallTurn = false;
+          return { ok: true, message: "Stopped the agent." };
+        },
+        requestEndCall: () => {
+          session.narration.requestEnd("explicit");
+        },
+        renameChat: (title) => deps.renameChat(chat.session.id, title),
+        readOtherChat: (targetId) => deps.readOtherChat(targetId),
+        messageOtherChat: (targetId, text) => deps.messageOtherChat(targetId, text),
+      },
+      { callId: args.callId, name: args.name, arguments: args.arguments },
+    );
+
+    if (args.name !== "end_call" && args.name !== "send_to_chat" && session.lookups.length < MAX_LOOKUPS) {
+      session.lookups.push(result.lookup);
+    }
+    return result;
+  };
+
+  const syncState = (args: AgentChatGeminiVoiceSyncArgs): AgentChatGeminiVoiceSyncResult => {
+    const chat = deps.ensureChat(args.sessionId.trim());
+    const session = sessions.get(chat.session.id);
+    if (!session || session.token !== args.token || session.finished) {
+      const entry = ended.get(chat.session.id);
+      return {
+        status: "ended",
+        working: false,
+        followingCallTurn: false,
+        handoffs: 0,
+        pendingInputs: [],
+        error: entry?.error ?? null,
+      };
+    }
+    session.lastSyncAt = Date.now();
+    appendTranscriptLines(session, args.transcriptLines);
+    if (args.userSpokeText) session.narration.noteUserSpoke(args.userSpokeText);
+    if (args.modelSpoke) session.narration.noteModelSpoke();
+
+    const working = deps.chatIsRunning(chat) || session.narration.isFollowing();
+    if (!session.narration.isFollowing() && !deps.chatIsRunning(chat)) {
+      session.followingCallTurn = false;
+    }
+    const pendingInputs = session.pendingInputs.splice(0, session.pendingInputs.length);
+    return {
+      status: "live",
+      working,
+      followingCallTurn: session.followingCallTurn,
+      handoffs: session.handoffs,
+      pendingInputs,
+      error: null,
+    };
+  };
+
+  const stop = async (args: AgentChatGeminiVoiceStopArgs): Promise<void> => {
+    const chat = deps.ensureChat(args.sessionId.trim());
+    const session = sessions.get(chat.session.id);
+    if (!session || (args.token && session.token !== args.token)) return;
+    appendTranscriptLines(session, args.transcriptLines);
+    finish(chat, session, args.endReason ?? (args.error ? "error" : "user"), args.error ?? null);
+  };
+
+  const observeChatEvent = (chat: TChat, event: AgentChatEvent): void => {
+    const session = sessions.get(chat.session.id);
+    if (!session?.live || session.finished) return;
+    session.narration.observeChatEvent(event);
+    if (event.type === "done" || event.type === "error") {
+      if (!session.narration.isFollowing()) {
+        session.followingCallTurn = false;
+      }
+    }
+  };
+
+  const endForChat = (chat: TChat, reason: string): void => {
+    const session = sessions.get(chat.session.id);
+    if (session) finish(chat, session, "error", reason);
+  };
+
+  const endAll = (lookupChat: (sessionId: string) => TChat | undefined): void => {
+    for (const [sessionId, session] of [...sessions]) {
+      const chat = lookupChat(sessionId);
+      if (chat) finish(chat, session, "error", `${BRAND.NAME} is shutting down.`);
+      else {
+        session.finished = true;
+        if (session.orphanTimer) clearInterval(session.orphanTimer);
+        session.narration.clearTimers();
+      }
+    }
+  };
+
+  return {
+    start,
+    executeTool,
+    syncState,
+    stop,
+    observeChatEvent,
+    endForChat,
+    endAll,
+  };
+}

@@ -59,6 +59,7 @@ describe("ipc channel redaction", () => {
     for (const channel of [
       IPC.aiStoreApiKey,
       IPC.aiSetOpencodeProviderKey,
+      IPC.voiceSaveByoKey,
     ]) {
       const [redacted] = redactIpcArgsForChannel(channel, [
         { provider: "openai", providerId: "openai", key: "sk-proj-not-a-real-key" },
@@ -67,6 +68,22 @@ describe("ipc channel redaction", () => {
       expect(JSON.stringify(redacted)).not.toContain("sk-proj-not-a-real-key");
       expect(redacted.provider).toBe("openai");
     }
+    const mintResult = redactIpcResultForChannel(IPC.voiceMintSession, {
+      ok: true,
+      interactionId: "int-1",
+      authToken: "auth_tokens/secret-token-value",
+      source: "daex",
+    }) as Record<string, unknown>;
+    expect(mintResult.authToken).toBe("[redacted]");
+    expect(JSON.stringify(mintResult)).not.toContain("secret-token-value");
+
+    const [sdpReq] = redactIpcArgsForChannel(IPC.voiceExchangeWebRtcSdp, [
+      { interactionId: "int-1", authToken: "auth_tokens/sdp-secret", offerSdp: "v=0\r\na=ice-pwd:secretpwd" },
+    ]) as Array<Record<string, unknown>>;
+    expect(sdpReq.authToken).toBe("[redacted]");
+    expect(sdpReq.offerSdp).toBe("[redacted]");
+    expect(JSON.stringify(sdpReq)).not.toMatch(/sdp-secret|secretpwd/);
+    expect(sdpReq.interactionId).toBe("int-1");
   });
 
   // A phone's or a computer's name is text the person typed, sent as a plain

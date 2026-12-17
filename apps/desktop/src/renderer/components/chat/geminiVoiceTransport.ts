@@ -1,0 +1,463 @@
+// ---------------------------------------------------------------------------
+// Gemini Live 1 WebRTC transport for DAEX Voice (`@google/genai/web`).
+//
+// Consumes the official pinned `@google/genai` SDK's `InteractionWebRTCTransport`
+// directly over an ephemeral `auth_tokens/...` credential minted by Desktop Main
+// or `account-directory`. Audio flows directly between Electron's Chromium
+// renderer and Google — zero API key in the renderer, zero audio proxying.
+// ---------------------------------------------------------------------------
+
+import type { AgentChatCodexRealtimeCaption } from "../../../shared/types";
+
+export type GeminiVoiceUsageCounters = {
+  inputAudioTokens: number;
+  inputVideoTokens: number;
+  inputTextTokens: number;
+  cachedInputTokens: number;
+  outputAudioTokens: number;
+  outputTextTokens: number;
+};
+
+export type GeminiVoiceToolInvocation = {
+  callId: string;
+  name: string;
+  arguments: Record<string, unknown>;
+};
+
+export type GeminiVoiceTransportCallbacks = {
+  onCaptionUpdate: (captions: AgentChatCodexRealtimeCaption[]) => void;
+  onFinalTranscriptLine: (line: { role: "user" | "assistant"; text: string }) => void;
+  onUserSpeechActivity: () => void;
+  onModelSpeechActivity: () => void;
+  onToolCall: (call: GeminiVoiceToolInvocation) => Promise<{
+    isError: boolean;
+    result: Record<string, unknown>;
+    videoFrameBase64?: string;
+  }>;
+  onClosed: (error: string | null) => void;
+};
+
+export type GeminiVoiceLiveHandle = {
+  stream: MediaStream;
+  audio: HTMLAudioElement;
+  audioContext: AudioContext | null;
+  micAnalyser: AnalyserNode | null;
+  getSpeakerAnalyser: () => AnalyserNode | null;
+  setMuted: (muted: boolean) => void;
+  isMuted: () => boolean;
+  sendInput: (mode: "queue" | "silent" | "immediate", text: string) => Promise<void>;
+  sendVideoFrame: (jpegBase64: string) => Promise<void>;
+  getUsage: () => GeminiVoiceUsageCounters;
+  close: () => Promise<void>;
+};
+
+const CAPTION_LIMIT = 4;
+
+type ModalityEntry = { modality?: unknown; tokens?: unknown };
+
+function accumulateUsage(target: GeminiVoiceUsageCounters, rawUsage: unknown, cumulative: boolean): void {
+  if (!rawUsage || typeof rawUsage !== "object") return;
+  const u = rawUsage as Record<string, unknown>;
+
+  const sumModality = (list: unknown, targetModality: "audio" | "video" | "text"): number => {
+    if (!Array.isArray(list)) return 0;
+    let total = 0;
+    for (const item of list as ModalityEntry[]) {
+      const mod = typeof item?.modality === "string" ? item.modality.toLowerCase() : "";
+      const tokens = typeof item?.tokens === "number" && Number.isFinite(item.tokens) ? Math.max(0, Math.floor(item.tokens)) : 0;
+      if (!tokens) continue;
+      if (targetModality === "audio" && mod.includes("audio")) total += tokens;
+      else if (targetModality === "video" && (mod.includes("video") || mod.includes("image"))) total += tokens;
+      else if (targetModality === "text" && (mod.includes("text") || mod.includes("thought") || !mod)) total += tokens;
+    }
+    return total;
+  };
+
+  const inAudio = sumModality(u.input_tokens_by_modality, "audio");
+  const inVideo = sumModality(u.input_tokens_by_modality, "video");
+  const inText = sumModality(u.input_tokens_by_modality, "text")
+    || (inAudio === 0 && inVideo === 0 && typeof u.total_input_tokens === "number" ? Math.max(0, Math.floor(u.total_input_tokens)) : 0);
+  const cached = typeof u.total_cached_tokens === "number" && Number.isFinite(u.total_cached_tokens)
+    ? Math.max(0, Math.floor(u.total_cached_tokens))
+    : sumModality(u.cached_tokens_by_modality, "audio")
+      + sumModality(u.cached_tokens_by_modality, "video")
+      + sumModality(u.cached_tokens_by_modality, "text");
+  const outAudio = sumModality(u.output_tokens_by_modality, "audio");
+  const outText = sumModality(u.output_tokens_by_modality, "text")
+    + (typeof u.total_thought_tokens === "number" && Number.isFinite(u.total_thought_tokens) ? Math.max(0, Math.floor(u.total_thought_tokens)) : 0)
+    || (outAudio === 0 && typeof u.total_output_tokens === "number" ? Math.max(0, Math.floor(u.total_output_tokens)) : 0);
+
+  if (cumulative) {
+    target.inputAudioTokens = Math.max(target.inputAudioTokens, inAudio);
+    target.inputVideoTokens = Math.max(target.inputVideoTokens, inVideo);
+    target.inputTextTokens = Math.max(target.inputTextTokens, inText);
+    target.cachedInputTokens = Math.max(target.cachedInputTokens, cached);
+    target.outputAudioTokens = Math.max(target.outputAudioTokens, outAudio);
+    target.outputTextTokens = Math.max(target.outputTextTokens, outText);
+  } else {
+    target.inputAudioTokens += inAudio;
+    target.inputVideoTokens += inVideo;
+    target.inputTextTokens += inText;
+    target.cachedInputTokens += cached;
+    target.outputAudioTokens += outAudio;
+    target.outputTextTokens += outText;
+  }
+}
+
+export async function connectGeminiVoiceWebRTC(args: {
+  interactionId: string;
+  authToken: string;
+  stream: MediaStream;
+  callbacks: GeminiVoiceTransportCallbacks;
+}): Promise<GeminiVoiceLiveHandle> {
+  const { GoogleGenAI, InteractionWebRTCTransport } = await import("@google/genai/web");
+
+  const audio = new Audio();
+  audio.autoplay = true;
+  let audioContext: AudioContext | null = null;
+  let micAnalyser: AnalyserNode | null = null;
+  let speakerAnalyser: AnalyserNode | null = null;
+  let speakerSourceAttached = false;
+
+  try {
+    audioContext = new AudioContext();
+    micAnalyser = audioContext.createAnalyser();
+    micAnalyser.fftSize = 512;
+    audioContext.createMediaStreamSource(args.stream).connect(micAnalyser);
+  } catch {
+    // Level meter is best-effort.
+  }
+
+  const attachRemoteMeter = (remoteStream: MediaStream | undefined) => {
+    if (!audioContext || !remoteStream || speakerSourceAttached) return;
+    try {
+      const analyser = audioContext.createAnalyser();
+      analyser.fftSize = 512;
+      audioContext.createMediaStreamSource(remoteStream).connect(analyser);
+      speakerAnalyser = analyser;
+      speakerSourceAttached = true;
+    } catch {
+      // Speaker meter is best-effort.
+    }
+  };
+
+  // Route the single WebRTC SDP offer/answer POST through Desktop Main so the
+  // renderer's strict CSP stays untouched and CORS never interferes. Media tracks
+  // and the `"events"` DataChannel still run 100% directly peer-to-peer to Google.
+  const mainSignalingBridge = window.ade?.voice?.exchangeWebRtcSdp;
+  const signalingFetch: typeof fetch | undefined = mainSignalingBridge
+    ? async (input, init) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.includes(":webrtc") && typeof init?.body === "string") {
+        let offerSdp = "";
+        try {
+          const parsed = JSON.parse(init.body) as { offer_sdp?: unknown };
+          offerSdp = typeof parsed.offer_sdp === "string" ? parsed.offer_sdp : "";
+        } catch {
+          offerSdp = "";
+        }
+        const res = await mainSignalingBridge({
+          interactionId: args.interactionId,
+          authToken: args.authToken,
+          offerSdp,
+        });
+        return new Response(res.body, {
+          status: res.status,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      return fetch(input, init);
+    }
+    : undefined;
+
+  const ai = new GoogleGenAI({
+    apiKey: args.authToken,
+    httpOptions: {
+      apiVersion: "v1beta",
+      ...(signalingFetch ? { fetch: signalingFetch } : {}),
+    },
+  });
+
+  const makeTransport = () => new InteractionWebRTCTransport({
+    mediaStream: args.stream,
+    audioElement: audio,
+    onPeerConnection: (pc) => {
+      pc.addEventListener("track", (event) => {
+        const remote = event.streams?.[0] ?? (event.track ? new MediaStream([event.track as MediaStreamTrack]) : undefined);
+        attachRemoteMeter(remote);
+      });
+    },
+  });
+
+  let transport = makeTransport();
+  let connection: Awaited<ReturnType<typeof ai.interactions.connect>>;
+  try {
+    connection = await ai.interactions.connect(args.interactionId, { transport });
+  } catch (error) {
+    try { transport.close(); } catch { /* ignore */ }
+    void audioContext?.close().catch(() => {});
+    throw error;
+  }
+  attachRemoteMeter(transport.remoteMediaStream as MediaStream | undefined);
+  await audioContext?.resume().catch(() => {});
+
+  const usage: GeminiVoiceUsageCounters = {
+    inputAudioTokens: 0,
+    inputVideoTokens: 0,
+    inputTextTokens: 0,
+    cachedInputTokens: 0,
+    outputAudioTokens: 0,
+    outputTextTokens: 0,
+  };
+
+  let closed = false;
+  const captions: AgentChatCodexRealtimeCaption[] = [];
+  const transcriptRoles = new Map<string, "user" | "assistant">();
+  const transcriptBuffers = new Map<string, string>();
+
+  const pushCaptions = () => {
+    args.callbacks.onCaptionUpdate(captions.map((c) => ({ ...c })));
+  };
+
+  const upsertCaption = (id: string, role: "user" | "assistant", text: string, final: boolean) => {
+    let entry = captions.find((c) => c.id === id);
+    if (!entry) {
+      entry = { id, role, text: "", final: false };
+      captions.push(entry);
+      if (captions.length > CAPTION_LIMIT) {
+        captions.splice(0, captions.length - CAPTION_LIMIT);
+      }
+    }
+    entry.text = text;
+    if (final) entry.final = true;
+    pushCaptions();
+  };
+
+  const safeSend = async (event: Record<string, unknown>): Promise<void> => {
+    if (closed) return;
+    try {
+      await connection.send(event as never);
+    } catch {
+      // Transient drop during reconnect or close.
+    }
+  };
+
+  const handleServerEvent = (raw: unknown): "continue" | "reconnect" | "terminal" => {
+    if (!raw || typeof raw !== "object") return "continue";
+    const event = raw as Record<string, unknown>;
+    const type = typeof event.event_type === "string" ? event.event_type : "";
+
+    switch (type) {
+      case "output.transcript.start": {
+        const id = typeof event.transcript_id === "string" ? event.transcript_id : `tr_${Date.now()}`;
+        const role: "user" | "assistant" = event.source === "user" ? "user" : "assistant";
+        transcriptRoles.set(id, role);
+        transcriptBuffers.set(id, "");
+        if (role === "user") args.callbacks.onUserSpeechActivity();
+        else args.callbacks.onModelSpeechActivity();
+        return "continue";
+      }
+      case "output.transcript.delta": {
+        const id = typeof event.transcript_id === "string" ? event.transcript_id : "";
+        if (!id) return "continue";
+        const role = transcriptRoles.get(id) ?? "assistant";
+        const delta = typeof event.text === "string" ? event.text : "";
+        if (event.transcription_type === "interim") {
+          const base = transcriptBuffers.get(id) ?? "";
+          upsertCaption(id, role, `${base}${delta}`.trim(), false);
+        } else {
+          const next = (transcriptBuffers.get(id) ?? "") + delta;
+          transcriptBuffers.set(id, next);
+          if (next.trim()) upsertCaption(id, role, next.trim(), false);
+        }
+        if (role === "user") args.callbacks.onUserSpeechActivity();
+        else args.callbacks.onModelSpeechActivity();
+        return "continue";
+      }
+      case "output.transcript.stop": {
+        const id = typeof event.transcript_id === "string" ? event.transcript_id : "";
+        const role = transcriptRoles.get(id) ?? "assistant";
+        const text = (transcriptBuffers.get(id) ?? "").trim();
+        transcriptRoles.delete(id);
+        transcriptBuffers.delete(id);
+        if (id && text) {
+          upsertCaption(id, role, text, true);
+          args.callbacks.onFinalTranscriptLine({ role, text });
+        }
+        return "continue";
+      }
+      case "output.interrupted": {
+        args.callbacks.onUserSpeechActivity();
+        return "continue";
+      }
+      case "output.audio.start":
+      case "output.audio.append": {
+        args.callbacks.onModelSpeechActivity();
+        return "continue";
+      }
+      case "function_call": {
+        const callId = typeof event.call_id === "string" ? event.call_id : `call_${Date.now()}`;
+        const name = typeof event.name === "string" ? event.name : "";
+        const toolArgs = event.arguments && typeof event.arguments === "object" && !Array.isArray(event.arguments)
+          ? event.arguments as Record<string, unknown>
+          : {};
+        if (!name) return "continue";
+        // Execute async so we never block receiving barge-in / subsequent events!
+        void args.callbacks.onToolCall({ callId, name, arguments: toolArgs }).then(async (res) => {
+          if (closed) return;
+          if (res.videoFrameBase64) {
+            await safeSend({
+              event_type: "input.video.append",
+              mime_type: "image/jpeg",
+              data: res.videoFrameBase64,
+            });
+          }
+          await safeSend({
+            event_type: "function_result",
+            call_id: callId,
+            name,
+            is_error: res.isError,
+            result: res.result,
+          });
+        }).catch(async (err) => {
+          if (closed) return;
+          await safeSend({
+            event_type: "function_result",
+            call_id: callId,
+            name,
+            is_error: true,
+            result: { error: err instanceof Error ? err.message : String(err) },
+          });
+        });
+        return "continue";
+      }
+      case "usage_update": {
+        accumulateUsage(usage, event.usage ?? event, false);
+        return "continue";
+      }
+      case "interaction.status_update": {
+        if (event.usage) accumulateUsage(usage, event.usage, true);
+        return "continue";
+      }
+      case "interaction.requires_reconnection": {
+        return "reconnect";
+      }
+      case "interaction.completed":
+      case "interaction.cancelled": {
+        if (event.usage) accumulateUsage(usage, event.usage, true);
+        return "terminal";
+      }
+      case "error": {
+        const errObj = event.error && typeof event.error === "object" ? event.error as Record<string, unknown> : null;
+        const msg = typeof errObj?.message === "string" ? errObj.message : (typeof event.message === "string" ? event.message : "Gemini Live error.");
+        if (!closed) {
+          closed = true;
+          args.callbacks.onClosed(msg);
+        }
+        return "terminal";
+      }
+      default:
+        // Ignore unknown/unrecognized `step.*` wrappers gracefully.
+        return "continue";
+    }
+  };
+
+  // Continuous receive + clean reconnection loop.
+  void (async () => {
+    let reconnectCount = 0;
+    try {
+      while (!closed) {
+        let shouldReconnect = false;
+        let sawTerminal = false;
+        for await (const event of connection.receive()) {
+          if (closed) break;
+          const action = handleServerEvent(event);
+          if (action === "reconnect") {
+            shouldReconnect = true;
+            break;
+          }
+          if (action === "terminal") {
+            sawTerminal = true;
+            break;
+          }
+        }
+        if (closed || sawTerminal) break;
+        if (shouldReconnect && reconnectCount < 4) {
+          reconnectCount += 1;
+          const prevTransport = transport;
+          const nextTransport = makeTransport();
+          const nextConn = await ai.interactions.connect(args.interactionId, { transport: nextTransport });
+          try { prevTransport.close(); } catch { /* ignore */ }
+          if (closed) {
+            nextTransport.close();
+            break;
+          }
+          transport = nextTransport;
+          connection = nextConn;
+          speakerSourceAttached = false;
+          attachRemoteMeter(transport.remoteMediaStream as MediaStream | undefined);
+          continue;
+        }
+        break;
+      }
+      if (!closed) {
+        closed = true;
+        args.callbacks.onClosed(null);
+      }
+    } catch (error) {
+      if (!closed) {
+        closed = true;
+        args.callbacks.onClosed(error instanceof Error ? error.message : "Lost connection to DAEX Voice.");
+      }
+    }
+  })();
+
+  return {
+    stream: args.stream,
+    audio,
+    audioContext,
+    micAnalyser,
+    getSpeakerAnalyser: () => speakerAnalyser,
+    setMuted: (muted: boolean) => {
+      transport.setAudioEnabled(!muted);
+      args.stream.getAudioTracks().forEach((track) => { track.enabled = !muted; });
+    },
+    isMuted: () => !args.stream.getAudioTracks().some((track) => track.enabled),
+    sendInput: async (mode, text) => {
+      const clean = text.trim();
+      if (!clean) return;
+      await safeSend({
+        event_type: "input",
+        mode,
+        content: [{ type: "text", text: clean }],
+      });
+    },
+    sendVideoFrame: async (jpegBase64) => {
+      if (!jpegBase64) return;
+      await safeSend({
+        event_type: "input.video.append",
+        mime_type: "image/jpeg",
+        data: jpegBase64,
+      });
+    },
+    getUsage: () => ({ ...usage }),
+    close: async () => {
+      if (closed) return;
+      closed = true;
+      try {
+        await connection.complete();
+      } catch {
+        // Ignore if already closed.
+      }
+      try {
+        transport.close();
+      } catch {
+        // Ignore transport close errors.
+      }
+      args.stream.getTracks().forEach((track) => track.stop());
+      audio.pause();
+      audio.srcObject = null;
+      void audioContext?.close().catch(() => {});
+    },
+  };
+}

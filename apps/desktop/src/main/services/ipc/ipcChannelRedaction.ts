@@ -51,6 +51,10 @@ export const ipcChannelRedactionMap: Record<string, ReadonlySet<string>> = {
   [IPC.aiStoreApiKey]: new Set(["key"]),
   [IPC.aiSetOpencodeProviderKey]: new Set(["key"]),
   [IPC.cloudSignInSaveKey]: new Set(["key"]),
+  // DAEX Voice BYO Gemini API key and ephemeral token arguments.
+  [IPC.voiceSaveByoKey]: new Set(["key"]),
+  [IPC.voiceExchangeWebRtcSdp]: new Set(["authToken", "offerSdp"]),
+  [IPC.voiceRevokeToken]: new Set(["authToken"]),
   // MCP registry secrets carry the raw secret under `value`.
   [IPC.mcpRegistrySetSecret]: new Set(["value"]),
   // Passwords & Secrets: a saved value travels inside `args` (`saveSecret`'s
@@ -131,6 +135,11 @@ export function redactIpcResultForChannel(channel: string, result: unknown): unk
     if (!result || typeof result !== "object" || Array.isArray(result)) return "[redacted]";
     const record = result as Record<string, unknown>;
     return "value" in record ? { ...record, value: "[redacted]" } : record;
+  }
+  if (channel === IPC.voiceMintSession) {
+    if (!result || typeof result !== "object" || Array.isArray(result)) return result;
+    const record = result as Record<string, unknown>;
+    return "authToken" in record ? { ...record, authToken: "[redacted]" } : record;
   }
   if (channel === IPC.syncGetPin) {
     if (!result || typeof result !== "object" || Array.isArray(result)) return "[redacted]";

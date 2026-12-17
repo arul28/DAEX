@@ -58,6 +58,7 @@ export const EVENTS = Object.freeze({
   FREE_MODELS_REFUSED: "ade_free_models_refused",
   FREE_MODELS_BAR: "ade_free_models_bar",
   JEV_BONUS: "ade_jev_bonus",
+  DAEX_VOICE: "ade_daex_voice",
   UPDATE_CONTROL: "ade_update_control",
   MARKETING_APP_OPENED: "ade_marketing_app_opened",
   MARKETING_SCREEN_VIEWED: "ade_marketing_screen_viewed",
