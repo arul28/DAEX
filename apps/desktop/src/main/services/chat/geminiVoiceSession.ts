@@ -23,6 +23,7 @@ import type {
   AgentChatGeminiVoiceSyncResult,
   AgentChatGeminiVoiceToolArgs,
   AgentChatGeminiVoiceToolResult,
+  AgentChatGeminiVoiceTranscriptLine,
   AgentChatInterruptArgs,
   AgentChatProvider,
   AgentChatSendArgs,
@@ -117,12 +118,17 @@ type GeminiVoiceSession = {
   finished: boolean;
   fallbackFrom: "daex" | "codex" | null;
   transcript: Array<{ role: "user" | "assistant"; text: string }>;
+  /** Transcript line sequence numbers already appended so retried sync/stop payloads are idempotent. */
+  seenTranscriptSeqs: Set<number>;
   lookups: AgentChatVoiceLookup[];
   handoffs: number;
   narration: VoiceNarrator;
-  pendingInputs: AgentChatGeminiVoiceOutboundInput[];
+  nextOutboundSeq: number;
+  pendingInputs: Array<AgentChatGeminiVoiceOutboundInput & { seq: number }>;
   /** True ONLY while following a turn started/steered during this call (controls 30s idle timer). */
   followingCallTurn: boolean;
+  /** Number of subsequent handoffs queued behind an already-followed turn. */
+  pendingQueuedTurns: number;
   /** Flips true once the renderer sends its first sync or tool heartbeat after WebRTC connect. */
   hasSynced: boolean;
   lastSyncAt: number;
@@ -144,9 +150,11 @@ export function createGeminiVoiceSessions<TChat extends GeminiVoiceChat>(
     return next;
   };
 
-  const pushOutbound = (session: GeminiVoiceSession, item: AgentChatGeminiVoiceOutboundInput): void => {
+  const pushOutbound = (session: GeminiVoiceSession, item: Omit<AgentChatGeminiVoiceOutboundInput, "seq">): void => {
     if (session.finished) return;
-    session.pendingInputs.push(item);
+    const seq = session.nextOutboundSeq;
+    session.nextOutboundSeq += 1;
+    session.pendingInputs.push({ ...item, seq });
     if (session.pendingInputs.length > MAX_PENDING_INPUTS) {
       session.pendingInputs.splice(0, session.pendingInputs.length - MAX_PENDING_INPUTS);
     }
@@ -154,15 +162,21 @@ export function createGeminiVoiceSessions<TChat extends GeminiVoiceChat>(
 
   const appendTranscriptLines = (
     session: GeminiVoiceSession,
-    lines?: Array<{ role: "user" | "assistant"; text: string }>,
+    lines?: AgentChatGeminiVoiceTranscriptLine[],
   ): void => {
     if (!Array.isArray(lines) || lines.length === 0) return;
     for (const line of lines) {
       if (!line || (line.role !== "user" && line.role !== "assistant")) continue;
       const text = typeof line.text === "string" ? line.text.trim() : "";
       if (!text) continue;
-      const prev = session.transcript[session.transcript.length - 1];
-      if (prev && prev.role === line.role && prev.text === text) continue;
+      const hasSeq = typeof line.seq === "number" && Number.isFinite(line.seq) && line.seq > 0;
+      if (hasSeq) {
+        if (session.seenTranscriptSeqs.has(line.seq!)) continue;
+        session.seenTranscriptSeqs.add(line.seq!);
+      } else {
+        const prev = session.transcript[session.transcript.length - 1];
+        if (prev && prev.role === line.role && prev.text === text) continue;
+      }
       session.transcript.push({ role: line.role, text });
     }
   };
@@ -365,11 +379,14 @@ export function createGeminiVoiceSessions<TChat extends GeminiVoiceChat>(
       finished: false,
       fallbackFrom: args.fallbackFrom ?? null,
       transcript: [],
+      seenTranscriptSeqs: new Set<number>(),
       lookups: [],
       handoffs: 0,
+      nextOutboundSeq: 1,
       pendingInputs: [],
       // Starts false even if the chat was already running before the call opened!
       followingCallTurn: false,
+      pendingQueuedTurns: 0,
       hasSynced: false,
       lastSyncAt: Date.now(),
       orphanTimer: null,
@@ -467,8 +484,18 @@ export function createGeminiVoiceSessions<TChat extends GeminiVoiceChat>(
             contextNote ? `[Context gathered by DAEX Voice]: ${contextNote}` : null,
             prompt,
           ].filter(Boolean).join("\n\n");
-          session.narration.beginTurn(running && !inline);
+          // Preserve an already-followed earlier turn if this new handoff fails
+          // or is refused; only open provisional turn state when none is active.
+          const hadFollowedTurn = session.followingCallTurn;
+          const hadNarrationTurn = session.narration.isFollowing();
+          if (!hadNarrationTurn) {
+            session.narration.beginTurn(running && !inline);
+          }
           session.followingCallTurn = true;
+          const rollbackProvisional = () => {
+            if (!hadNarrationTurn) session.narration.endTurn();
+            if (!hadFollowedTurn) session.followingCallTurn = false;
+          };
           try {
             const sendArgs = { sessionId: chat.session.id, text: framed, displayText: prompt, metadata };
             const response = inline
@@ -476,23 +503,41 @@ export function createGeminiVoiceSessions<TChat extends GeminiVoiceChat>(
               : await deps.sendMessage(sendArgs);
             const r = response as { ok?: boolean; dispatched?: boolean; queued?: boolean; reason?: string } | undefined;
             if (r?.dispatched === false || r?.ok === false) {
-              session.narration.endTurn();
-              session.followingCallTurn = false;
+              rollbackProvisional();
               const detail = r.reason ? ` (${r.reason})` : "";
               return { ok: false, status: "refused", error: `Chat refused the request${detail}.` };
             }
             if (r?.reason === "queue_full") throw new Error("The queue is full.");
+            if (hadNarrationTurn) {
+              const stillFollowing = session.narration.isFollowing();
+              const isFreshDispatch = r?.dispatched === true && typeof r?.queued !== "boolean";
+              const queued = isFreshDispatch ? false : (r?.queued ?? (stillFollowing ? !inline : false));
+              if (stillFollowing) {
+                if (queued) session.pendingQueuedTurns += 1;
+              } else {
+                session.narration.beginTurn(queued);
+              }
+              session.followingCallTurn = true;
+              session.handoffs += 1;
+              return {
+                ok: true,
+                status: isFreshDispatch || !stillFollowing
+                  ? (queued ? "queued for next turn" : "started turn")
+                  : (queued ? "queued for next turn" : "passed to running agent"),
+              };
+            }
             if (running || typeof r?.queued === "boolean") {
               const queued = r?.queued ?? !inline;
-              if (queued === inline || (!running && queued)) session.narration.beginTurn(queued);
+              if (queued === inline || (!running && queued)) {
+                session.narration.beginTurn(queued);
+              }
               session.handoffs += 1;
               return { ok: true, status: queued ? "queued for next turn" : "passed to running agent" };
             }
             session.handoffs += 1;
             return { ok: true, status: "started turn" };
           } catch (error) {
-            session.narration.endTurn();
-            session.followingCallTurn = false;
+            rollbackProvisional();
             return { ok: false, status: "failed", error: error instanceof Error ? error.message : String(error) };
           }
         },
@@ -501,6 +546,7 @@ export function createGeminiVoiceSessions<TChat extends GeminiVoiceChat>(
             return { ok: true, message: "Nothing is running right now." };
           }
           await deps.interrupt({ sessionId: chat.session.id, mode: "stop_only" });
+          session.pendingQueuedTurns = 0;
           session.narration.endTurn();
           session.followingCallTurn = false;
           return { ok: true, message: "Stopped the agent." };
@@ -540,12 +586,15 @@ export function createGeminiVoiceSessions<TChat extends GeminiVoiceChat>(
     appendTranscriptLines(session, args.transcriptLines);
     if (args.userSpokeText) session.narration.noteUserSpoke(args.userSpokeText);
     if (args.modelSpoke) session.narration.noteModelSpoke();
+    if (typeof args.ackOutboundSeq === "number" && Number.isFinite(args.ackOutboundSeq) && args.ackOutboundSeq > 0) {
+      session.pendingInputs = session.pendingInputs.filter((item) => item.seq > args.ackOutboundSeq!);
+    }
 
     const working = deps.chatIsRunning(chat) || session.narration.isFollowing();
     if (!session.narration.isFollowing() && !deps.chatIsRunning(chat)) {
       session.followingCallTurn = false;
     }
-    const pendingInputs = session.pendingInputs.splice(0, session.pendingInputs.length);
+    const pendingInputs = session.pendingInputs.map((item) => ({ ...item }));
     return {
       status: "live",
       working,
@@ -570,7 +619,13 @@ export function createGeminiVoiceSessions<TChat extends GeminiVoiceChat>(
     session.narration.observeChatEvent(event);
     if (event.type === "done" || event.type === "error") {
       if (!session.narration.isFollowing()) {
-        session.followingCallTurn = false;
+        if (session.pendingQueuedTurns > 0) {
+          session.pendingQueuedTurns -= 1;
+          session.narration.beginTurn(true);
+          session.followingCallTurn = true;
+        } else {
+          session.followingCallTurn = false;
+        }
       }
     }
   };

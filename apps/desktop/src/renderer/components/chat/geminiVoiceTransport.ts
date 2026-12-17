@@ -46,7 +46,8 @@ export type GeminiVoiceLiveHandle = {
   getSpeakerAnalyser: () => AnalyserNode | null;
   setMuted: (muted: boolean) => void;
   isMuted: () => boolean;
-  sendInput: (mode: "queue" | "silent" | "immediate", text: string) => Promise<void>;
+  /** Sends a text input over the live DataChannel; returns false if reconnecting or closed so callers can retain it. */
+  sendInput: (mode: "queue" | "silent" | "immediate", text: string) => Promise<boolean>;
   sendVideoFrame: (frame: { mimeType: "image/jpeg" | "image/png"; dataBase64: string }) => Promise<void>;
   getUsage: () => GeminiVoiceUsageCounters;
   close: () => Promise<void>;
@@ -281,6 +282,7 @@ export async function connectGeminiVoiceWebRTC(args: {
   let loopEnded = false;
   let resourcesCleaned = false;
   let notifiedClosed = false;
+  let reconnecting = false;
   let resolveTerminal: (() => void) | null = null;
   const terminalPromise = new Promise<void>((resolve) => {
     resolveTerminal = resolve;
@@ -333,12 +335,14 @@ export async function connectGeminiVoiceWebRTC(args: {
     pushCaptions();
   };
 
-  const safeSend = async (event: Record<string, unknown>): Promise<void> => {
-    if (loopEnded || resourcesCleaned) return;
+  const safeSend = async (event: Record<string, unknown>): Promise<boolean> => {
+    if (loopEnded || resourcesCleaned || reconnecting) return false;
     try {
       await connection.send(event as never);
+      return true;
     } catch {
       // Transient drop during reconnect or close.
+      return false;
     }
   };
 
@@ -495,6 +499,7 @@ export async function connectGeminiVoiceWebRTC(args: {
         if (loopEnded || sawTerminal) break;
         if (shouldReconnect && reconnectCount < 4) {
           reconnectCount += 1;
+          reconnecting = true;
           const prevTransport = transport;
           // Close the previous transport BEFORE connecting its replacement so
           // closing the old peer cannot clear `audio.srcObject` after the new
@@ -509,6 +514,7 @@ export async function connectGeminiVoiceWebRTC(args: {
           }
           transport = nextTransport;
           connection = nextConn;
+          reconnecting = false;
           transport.setAudioEnabled(!muted);
           const remoteStream = transport.remoteMediaStream as MediaStream | undefined;
           if (remoteStream && audio.srcObject !== remoteStream) {
@@ -554,8 +560,8 @@ export async function connectGeminiVoiceWebRTC(args: {
     isMuted: () => muted,
     sendInput: async (mode, text) => {
       const clean = text.trim();
-      if (!clean) return;
-      await safeSend({
+      if (!clean) return true;
+      return await safeSend({
         event_type: "input",
         mode,
         content: [{ type: "text", text: clean }],

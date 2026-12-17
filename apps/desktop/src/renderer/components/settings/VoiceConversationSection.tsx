@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { CaretRight, Check, SpinnerGap } from "@phosphor-icons/react";
 import { useAppStore } from "../../state/appStore";
 import {
@@ -11,7 +11,7 @@ import {
   type GeminiVoiceName,
   type VoiceEngine,
 } from "../../../shared/codexVoice";
-import { invalidateDaexVoiceStatus, useDaexVoiceStatus } from "../../lib/daexVoiceStatusCache";
+import { patchDaexVoiceByoStatus, useDaexVoiceStatus } from "../../lib/daexVoiceStatusCache";
 import { openCloudPlanSettings } from "../remoteTargets/openCloudPlanSettings";
 import { Banner } from "../ui/notice";
 import {
@@ -197,8 +197,9 @@ export function VoiceConversationSection() {
   const [byoEditing, setByoEditing] = useState(false);
   const [byoDraft, setByoDraft] = useState("");
   const [byoBusy, setByoBusy] = useState<"idle" | "saving" | "verifying" | "removing">("idle");
-  const [byoVerified, setByoVerified] = useState(false);
+  const [byoVerified, setByoVerified] = useState<"none" | "live" | "gemini_only">("none");
   const [byoError, setByoError] = useState<string | null>(null);
+  const byoInFlightRef = useRef(false);
 
   const [tuningOpen, setTuningOpen] = useState(false);
   const [allVoicesOpen, setAllVoicesOpen] = useState(false);
@@ -219,6 +220,20 @@ export function VoiceConversationSection() {
     canUseDaexSample,
   });
 
+  // Close the portaled voice picker and cancel any active preview whenever
+  // effective `enabled` or `engine` changes (including via account sync).
+  useEffect(() => {
+    if (!preferences.enabled) {
+      setAllVoicesOpen(false);
+      stopSample();
+    }
+  }, [preferences.enabled, stopSample]);
+
+  useEffect(() => {
+    setAllVoicesOpen(false);
+    stopSample();
+  }, [preferences.engine, stopSample]);
+
   // Fetch Codex voice catalog when Codex engine is active.
   useEffect(() => {
     if (!preferences.enabled || preferences.engine !== "codex") return;
@@ -237,50 +252,57 @@ export function VoiceConversationSection() {
 
   const handleSaveByoKey = useCallback(async () => {
     const trimmed = byoDraft.trim();
-    if (!trimmed) return;
+    if (byoInFlightRef.current || trimmed.length < 10) return;
+    byoInFlightRef.current = true;
     setByoBusy("saving");
     setByoError(null);
-    setByoVerified(false);
+    setByoVerified("none");
     try {
-      await window.ade.voice?.saveByoKey(trimmed);
+      const saved = await window.ade.voice?.saveByoKey(trimmed);
       setByoDraft("");
       setByoEditing(false);
-      setByoVerified(true);
-      invalidateDaexVoiceStatus();
+      setByoVerified(saved?.liveModelConfirmed === false ? "gemini_only" : "live");
+      if (saved) patchDaexVoiceByoStatus(saved);
     } catch (error) {
       setByoError(error instanceof Error ? error.message : "Could not verify Gemini API key.");
     } finally {
+      byoInFlightRef.current = false;
       setByoBusy("idle");
     }
   }, [byoDraft]);
 
   const handleVerifySavedKey = useCallback(async () => {
-    if (!window.ade?.voice?.verifyByoKey) return;
+    if (byoInFlightRef.current || !window.ade?.voice?.verifyByoKey) return;
+    byoInFlightRef.current = true;
     setByoBusy("verifying");
     setByoError(null);
-    setByoVerified(false);
+    setByoVerified("none");
     try {
       const res = await window.ade.voice.verifyByoKey();
-      if (res.ok) setByoVerified(true);
+      if (res.ok) setByoVerified(res.liveModelConfirmed ? "live" : "gemini_only");
       else setByoError(res.message);
     } catch (error) {
       setByoError(error instanceof Error ? error.message : "Could not verify Gemini API key.");
     } finally {
+      byoInFlightRef.current = false;
       setByoBusy("idle");
     }
   }, []);
 
   const handleRemoveByoKey = useCallback(async () => {
+    if (byoInFlightRef.current) return;
+    byoInFlightRef.current = true;
     setByoBusy("removing");
     setByoError(null);
-    setByoVerified(false);
+    setByoVerified("none");
     try {
-      await window.ade.voice?.removeByoKey();
+      const removed = await window.ade.voice?.removeByoKey();
       setByoEditing(false);
-      invalidateDaexVoiceStatus();
+      if (removed) patchDaexVoiceByoStatus(removed);
     } catch (error) {
       setByoError(error instanceof Error ? error.message : "Could not remove Gemini API key.");
     } finally {
+      byoInFlightRef.current = false;
       setByoBusy("idle");
     }
   }, []);
@@ -327,9 +349,16 @@ export function VoiceConversationSection() {
       };
     }
     if (daexStatus?.hasByoKey) {
+      if (byoVerified === "gemini_only") {
+        return {
+          tone: "amber" as const,
+          text: "Gemini key verified · Live 1 unconfirmed",
+          showUpgrade: false,
+        };
+      }
       return {
         tone: "ready" as const,
-        text: byoVerified ? "Ready · Gemini key verified · Live 1" : "Ready on your Gemini key · Live 1",
+        text: byoVerified === "live" ? "Ready · Gemini key verified · Live 1" : "Ready on your Gemini key · Live 1",
         showUpgrade: false,
       };
     }
@@ -500,10 +529,10 @@ export function VoiceConversationSection() {
                 control={
                   daexStatus?.hasByoKey && !byoEditing ? (
                     <>
-                      {byoVerified ? (
-                        <span className="kit-tag ade-voice-verified" data-tone="ok">
+                      {byoVerified !== "none" ? (
+                        <span className="kit-tag ade-voice-verified" data-tone={byoVerified === "live" ? "ok" : "warn"}>
                           <Check size={10} weight="bold" style={{ marginRight: 4 }} />
-                          Verified
+                          {byoVerified === "live" ? "Verified" : "Key valid"}
                         </span>
                       ) : null}
                       <button
@@ -530,7 +559,7 @@ export function VoiceConversationSection() {
                         onClick={() => {
                           setByoEditing(true);
                           setByoError(null);
-                          setByoVerified(false);
+                          setByoVerified("none");
                         }}
                       >
                         Replace
@@ -668,7 +697,6 @@ export function VoiceConversationSection() {
                     sampleKey: `daex:${name}`,
                     onSelect: () => update({ geminiVoice: name }),
                     onPreview: () => {
-                      update({ geminiVoice: name });
                       void handleSampleVoice(name, "daex");
                     },
                   }))
@@ -682,7 +710,6 @@ export function VoiceConversationSection() {
                     sampleKey: `codex:${item.id || "default"}`,
                     onSelect: () => update({ voice: item.id || DEFAULT_CODEX_VOICE_NAME, voiceExplicit: Boolean(item.id) }),
                     onPreview: () => {
-                      update({ voice: item.id || DEFAULT_CODEX_VOICE_NAME, voiceExplicit: Boolean(item.id) });
                       void handleSampleVoice(item.id || "default", "codex");
                     },
                   }))}

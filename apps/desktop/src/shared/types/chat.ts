@@ -8185,11 +8185,20 @@ export type AgentChatGeminiVoiceToolResult = {
   followedTurnStarted?: boolean;
 };
 
+export type AgentChatGeminiVoiceTranscriptLine = {
+  /** Monotonic per-call sequence number for idempotent sync/stop retries. */
+  seq?: number;
+  role: "user" | "assistant";
+  text: string;
+};
+
 export type AgentChatGeminiVoiceSyncArgs = {
   sessionId: string;
   token: string;
   /** Newly finalized transcript lines from the WebRTC DataChannel to persist in the call record. */
-  transcriptLines?: Array<{ role: "user" | "assistant"; text: string }>;
+  transcriptLines?: AgentChatGeminiVoiceTranscriptLine[];
+  /** Highest outbound input sequence accepted by the renderer's active transport. */
+  ackOutboundSeq?: number;
   /** True when user spoke since last sync (resets narration barge-in timer). */
   userSpokeText?: string;
   /** True when model spoke audio since last sync. */
@@ -8197,6 +8206,8 @@ export type AgentChatGeminiVoiceSyncArgs = {
 };
 
 export type AgentChatGeminiVoiceOutboundInput = {
+  /** Monotonic per-call sequence number retained until acknowledged by the renderer. */
+  seq?: number;
   mode: "queue" | "silent";
   text: string;
 };
@@ -8216,7 +8227,7 @@ export type AgentChatGeminiVoiceStopArgs = {
   token?: string;
   endReason?: AgentChatVoiceEndReason;
   error?: string | null;
-  transcriptLines?: Array<{ role: "user" | "assistant"; text: string }>;
+  transcriptLines?: AgentChatGeminiVoiceTranscriptLine[];
 };
 
 export type DaexVoiceStatusResult = {

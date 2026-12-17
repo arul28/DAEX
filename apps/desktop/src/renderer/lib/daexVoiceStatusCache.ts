@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { DAEX_VOICE_DEFAULT_MODEL } from "../../shared/daexVoiceProtocol";
 import type { DaexVoiceStatusResult } from "../../shared/types";
 
 const CACHE_TTL_MS = 30_000;
@@ -55,6 +56,36 @@ export async function refreshDaexVoiceStatus(force = false): Promise<DaexVoiceSt
 
 export function invalidateDaexVoiceStatus(): void {
   cached = null;
+  void refreshDaexVoiceStatus(true);
+}
+
+/**
+ * Applies a known BYO key save/removal result immediately to all mounted
+ * subscribers, invalidating any earlier in-flight status read, then refreshes
+ * plan and server status in the background.
+ */
+export function patchDaexVoiceByoStatus(patch: {
+  hasByoKey: boolean;
+  byoKeyHint: string | null;
+}): void {
+  requestSeq += 1;
+  const base: DaexVoiceStatusResult = cached?.value ?? {
+    signedIn: false,
+    eligible: false,
+    planId: "free",
+    configured: false,
+    capped: false,
+    hasByoKey: false,
+    byoKeyHint: null,
+    model: DAEX_VOICE_DEFAULT_MODEL,
+  };
+  const next: DaexVoiceStatusResult = {
+    ...base,
+    hasByoKey: patch.hasByoKey,
+    byoKeyHint: patch.byoKeyHint,
+  };
+  cached = { value: next, fetchedAt: Date.now() };
+  notify(next);
   void refreshDaexVoiceStatus(true);
 }
 

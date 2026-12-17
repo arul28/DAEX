@@ -10,13 +10,16 @@
 
 import type {
   AgentChatCodexRealtimeCaption,
+  AgentChatGeminiVoiceTranscriptLine,
   AgentChatVoiceEndReason,
   OpenProjectBinding,
   VoiceUiAction,
 } from "../../../shared/types";
 import type { VoiceEngine } from "../../../shared/codexVoice";
+import { captureError } from "../../../shared/sentry/capture";
+import { openUrlInAdeBrowser } from "../../lib/openExternal";
 import { nextFilesOpenNonce, requestFilesOpenInTools } from "../files/v2/filesOpenRequests";
-import { requestWorkTool } from "../terminals/workToolRequests";
+import { requestGitDiffOpenInTools, requestWorkTool } from "../terminals/workToolRequests";
 import type { AgentChatApi } from "./agentChatApi";
 import { withChatPin } from "./chatMachinePin";
 import type { GeminiVoiceLiveHandle, GeminiVoiceUsageCounters } from "./geminiVoiceTransport";
@@ -91,12 +94,19 @@ export type VoiceConnection = {
   fallbackFrom: VoiceEngine | null;
   token: string | null;
   startedAt: number;
+  /** True once setup succeeded and the call went live (prevents cancelled setups from recording completed calls). */
+  wentLive: boolean;
   media: VoiceMedia | null;
   remote?: BroadcastChannel;
   lastMediaAt?: number;
-  pendingTranscript: Array<{ role: "user" | "assistant"; text: string }>;
+  nextTranscriptSeq: number;
+  pendingTranscript: AgentChatGeminiVoiceTranscriptLine[];
+  ackedOutboundSeq: number;
   pendingUserSpokeText: string | null;
+  pendingUserSpokeSeq: number;
   pendingModelSpoke: boolean;
+  pendingModelSpokeSeq: number;
+  syncErrorReported?: boolean;
   lookupCount: number;
   handoffCount: number;
   soundCues: boolean;
@@ -128,6 +138,21 @@ export type ExistingVoiceCall = {
 export function logVoice(message: string, detail?: unknown): void {
   if (detail === undefined) console.info(`[voice] ${message}`);
   else console.info(`[voice] ${message}`, detail);
+}
+
+let pageUnloading = false;
+
+function reportVoiceIpcFailure(op: string, error: unknown, engine: VoiceEngine): void {
+  if (pageUnloading) return;
+  if (error instanceof DOMException && error.name === "AbortError") return;
+  const message = error instanceof Error ? error.message : String(error);
+  if (/\b(?:aborted|cancelled|canceled|destroyed|disposed|window was closed)\b/i.test(message)) return;
+  console.warn(`[voice] ${op} failed`, message);
+  captureError(error, {
+    fingerprint: ["daex_voice", "renderer_ipc_failed", op],
+    tags: { area: "daex_voice", op, engine },
+    handled: true,
+  });
 }
 
 export function sameCaptions(
@@ -237,7 +262,7 @@ function settleDaexUsageAndRevoke(
     interactionId: capturedMedia.interactionId,
     authToken: capturedMedia.authToken,
     source: capturedMedia.source,
-  }).catch(() => {});
+  }).catch((error: unknown) => reportVoiceIpcFailure("revoke_token", error, "daex"));
   void window.ade?.voice?.reportUsage({
     source: capturedMedia.source,
     engine: "daex",
@@ -251,7 +276,7 @@ function settleDaexUsageAndRevoke(
     ...usage,
     provider: connection.provider,
     sessionId: connection.sessionId,
-  }).catch(() => {});
+  }).catch((error: unknown) => reportVoiceIpcFailure("report_usage", error, "daex"));
 }
 
 function settleAndStopCall(
@@ -277,7 +302,7 @@ function settleAndStopCall(
         endReason,
         error,
         transcriptLines: trailing,
-      }, chatPin)).catch((err: unknown) => logVoice("gemini stop failed", err));
+      }, chatPin)).catch((err: unknown) => reportVoiceIpcFailure("gemini_stop", err, "daex"));
     }
     if (!skipDaexUsage && capturedMedia?.kind === "daex") {
       settleDaexUsageAndRevoke(connection, capturedMedia, usage, durationSeconds, endReason);
@@ -287,8 +312,9 @@ function settleAndStopCall(
 
   if (notifyBrain && token) {
     void withChatPin(pin, (chatPin) => api.codex.realtimeStop({ sessionId, token }, chatPin))
-      .catch((err: unknown) => logVoice("codex stop failed", err));
+      .catch((err: unknown) => reportVoiceIpcFailure("codex_stop", err, "codex"));
   }
+  if (!connection.wentLive) return;
   void window.ade?.voice?.reportUsage({
     source: "byo",
     engine: "codex",
@@ -301,7 +327,7 @@ function settleAndStopCall(
     ...ZERO_USAGE,
     provider: connection.provider,
     sessionId,
-  }).catch(() => {});
+  }).catch((err: unknown) => reportVoiceIpcFailure("report_usage", err, "codex"));
 }
 
 export function closeConnection(
@@ -392,6 +418,7 @@ export function closeConnection(
  * if the composer is unmounted.
  */
 export function startConnectionLoops(connection: VoiceConnection): void {
+  connection.wentLive = true;
   connection.stopLoops?.();
   let stopped = false;
   let syncInFlight = false;
@@ -449,25 +476,30 @@ export function startConnectionLoops(connection: VoiceConnection): void {
     try {
       const geminiSync = connection.api.codex.geminiSync;
       if (connection.engine === "daex" && geminiSync) {
-        // Snapshot pending lines & barge-in signals; clear ONLY after sync succeeds.
+        // Snapshot pending lines & versioned speech signals; clear ONLY if no newer signal arrived.
         const linesSnapshot = connection.pendingTranscript.slice();
         const userSpokeText = connection.pendingUserSpokeText ?? undefined;
+        const userSpokeSeq = connection.pendingUserSpokeSeq;
         const modelSpoke = connection.pendingModelSpoke || undefined;
+        const modelSpokeSeq = connection.pendingModelSpokeSeq;
+        const ackOutboundSeq = connection.ackedOutboundSeq;
         const sync = await withChatPin(connection.pin, (chatPin) => geminiSync({
           sessionId: connection.sessionId,
           token,
           ...(linesSnapshot.length ? { transcriptLines: linesSnapshot } : {}),
+          ...(ackOutboundSeq > 0 ? { ackOutboundSeq } : {}),
           ...(userSpokeText ? { userSpokeText } : {}),
           ...(modelSpoke ? { modelSpoke } : {}),
         }, chatPin));
         if (stopped || connection.closed) return;
+        connection.syncErrorReported = false;
         if (linesSnapshot.length) {
           connection.pendingTranscript.splice(0, linesSnapshot.length);
         }
-        if (userSpokeText && connection.pendingUserSpokeText === userSpokeText) {
+        if (userSpokeText && connection.pendingUserSpokeSeq === userSpokeSeq) {
           connection.pendingUserSpokeText = null;
         }
-        if (modelSpoke) {
+        if (modelSpoke && connection.pendingModelSpokeSeq === modelSpokeSeq) {
           connection.pendingModelSpoke = false;
         }
         connection.remote?.postMessage("attached");
@@ -481,8 +513,13 @@ export function startConnectionLoops(connection: VoiceConnection): void {
         connection.onUiUpdate?.({ working: sync.working });
         if (sync.pendingInputs.length && connection.media?.kind === "daex") {
           for (const item of sync.pendingInputs) {
+            if (item.seq != null && item.seq <= connection.ackedOutboundSeq) continue;
             if (item.mode === "queue") connection.lastActivityAt = Date.now();
-            await connection.media.handle.sendInput(item.mode, item.text);
+            const accepted = await connection.media.handle.sendInput(item.mode, item.text);
+            if (!accepted) break;
+            if (item.seq != null && item.seq > connection.ackedOutboundSeq) {
+              connection.ackedOutboundSeq = item.seq;
+            }
           }
         }
       } else if (connection.engine === "codex") {
@@ -491,6 +528,7 @@ export function startConnectionLoops(connection: VoiceConnection): void {
           token,
         }, chatPin));
         if (stopped || connection.closed) return;
+        connection.syncErrorReported = false;
         connection.remote?.postMessage("attached");
         if (state.status === "ended") {
           closeConnection(connection, false, state.error ? "error" : "user", state.error, true);
@@ -511,7 +549,10 @@ export function startConnectionLoops(connection: VoiceConnection): void {
         connection.onUiUpdate?.({ working: state.working });
       }
     } catch (error) {
-      logVoice("state sync failed", error);
+      if (!connection.syncErrorReported) {
+        connection.syncErrorReported = true;
+        reportVoiceIpcFailure("state_sync", error, connection.engine);
+      }
     } finally {
       syncInFlight = false;
     }
@@ -591,9 +632,7 @@ export function executeVoiceUiAction(
   if (context.onLocalAction?.(action)) return;
   switch (action.kind) {
     case "open_url": {
-      const showBrowser = window.ade?.builtInBrowser?.showPanel;
-      if (showBrowser) void showBrowser({ url: action.url }).catch(() => {});
-      else void window.ade?.app?.openExternal?.(action.url).catch(() => {});
+      openUrlInAdeBrowser(action.url, { runtimePin: context.pin });
       return;
     }
     case "open_pr": {
@@ -620,13 +659,17 @@ export function executeVoiceUiAction(
       return;
     }
     case "open_diff": {
-      requestWorkTool("git");
+      if (action.path) {
+        requestGitDiffOpenInTools(action.path, context.laneId);
+      } else {
+        requestWorkTool("git");
+      }
       return;
     }
     case "open_panel": {
       if (action.panel === "browser") {
         requestWorkTool("browser");
-        void window.ade?.builtInBrowser?.showPanel?.({}).catch(() => {});
+        void window.ade?.builtInBrowser?.showPanel?.({}, context.pin ?? undefined).catch(() => {});
       } else if (action.panel === "app_control") {
         requestWorkTool("app-control");
       } else if (action.panel === "ios") {
@@ -646,6 +689,7 @@ export function executeVoiceUiAction(
 // Single window-level lifecycle listeners: end active, parked, and connecting calls on pagehide or OS sleep/lock.
 if (typeof window !== "undefined") {
   window.addEventListener("pagehide", () => {
+    pageUnloading = true;
     cancelAllPendingAttempts();
     for (const flush of [...pendingDeferredSettlements]) {
       try { flush(); } catch { /* ignore */ }

@@ -325,12 +325,17 @@ export function useCodexVoice({
         fallbackFrom: existingCall.fallbackFrom,
         token: existingCall.token,
         startedAt: existingCall.startedAt,
+        wentLive: true,
         media: null,
         remote,
         lastMediaAt: Date.now(),
+        nextTranscriptSeq: 1,
         pendingTranscript: [],
+        ackedOutboundSeq: 0,
         pendingUserSpokeText: null,
+        pendingUserSpokeSeq: 0,
         pendingModelSpoke: false,
+        pendingModelSpokeSeq: 0,
         lookupCount: 0,
         handoffCount: 0,
         soundCues: preferencesRef.current.soundCues,
@@ -408,10 +413,15 @@ export function useCodexVoice({
       fallbackFrom: fallbackSource,
       token: null,
       startedAt: now,
+      wentLive: false,
       media,
+      nextTranscriptSeq: 1,
       pendingTranscript: [],
+      ackedOutboundSeq: 0,
       pendingUserSpokeText: null,
+      pendingUserSpokeSeq: 0,
       pendingModelSpoke: false,
+      pendingModelSpokeSeq: 0,
       lookupCount: 0,
       handoffCount: 0,
       soundCues: preferencesRef.current.soundCues,
@@ -592,10 +602,15 @@ export function useCodexVoice({
       fallbackFrom: fallbackSource,
       token: brainSession.token,
       startedAt: now,
+      wentLive: false,
       media: null,
+      nextTranscriptSeq: 1,
       pendingTranscript: [],
+      ackedOutboundSeq: 0,
       pendingUserSpokeText: null,
+      pendingUserSpokeSeq: 0,
       pendingModelSpoke: false,
+      pendingModelSpokeSeq: 0,
       lookupCount: 0,
       handoffCount: 0,
       soundCues: preferencesRef.current.soundCues,
@@ -623,17 +638,28 @@ export function useCodexVoice({
           },
           onFinalTranscriptLine: (line) => {
             connection.lastActivityAt = Date.now();
-            connection.pendingTranscript.push(line);
-            if (line.role === "user") connection.pendingUserSpokeText = line.text;
-            else connection.pendingModelSpoke = true;
+            const seq = connection.nextTranscriptSeq;
+            connection.nextTranscriptSeq += 1;
+            connection.pendingTranscript.push({ seq, role: line.role, text: line.text });
+            if (line.role === "user") {
+              connection.pendingUserSpokeText = line.text;
+              connection.pendingUserSpokeSeq += 1;
+            } else {
+              connection.pendingModelSpoke = true;
+              connection.pendingModelSpokeSeq += 1;
+            }
           },
           onUserSpeechActivity: () => {
             connection.lastActivityAt = Date.now();
-            if (!connection.pendingUserSpokeText) connection.pendingUserSpokeText = " ";
+            if (!connection.pendingUserSpokeText) {
+              connection.pendingUserSpokeText = " ";
+              connection.pendingUserSpokeSeq += 1;
+            }
           },
           onModelSpeechActivity: () => {
             connection.lastActivityAt = Date.now();
             connection.pendingModelSpoke = true;
+            connection.pendingModelSpokeSeq += 1;
           },
           onToolCall: async (call) => {
             connection.lastActivityAt = Date.now();

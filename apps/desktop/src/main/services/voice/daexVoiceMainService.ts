@@ -243,14 +243,20 @@ export function createDaexVoiceMainService(deps: DaexVoiceMainDeps) {
     return "";
   };
 
-  /** Verifies a Gemini API key against Google's lightweight model metadata endpoint (zero token cost). */
-  const verifyGeminiApiKey = async (apiKey: string): Promise<void> => {
+  /**
+   * Verifies a Gemini API key against Google's lightweight model metadata
+   * endpoint (zero token cost). Returns whether Live 1 model metadata itself
+   * was confirmed (`liveModelConfirmed: true`) or only general Gemini access
+   * succeeded after a 404 on `/v1beta/models/gemini-live-1`.
+   */
+  const verifyGeminiApiKey = async (apiKey: string): Promise<{ liveModelConfirmed: boolean }> => {
     let res: Response;
     try {
       res = await fetchFn(`${GEMINI_API_BASE}/v1beta/models/${DAEX_VOICE_DEFAULT_MODEL}`, {
         method: "GET",
         headers: { "x-goog-api-key": apiKey, accept: "application/json" },
         signal: AbortSignal.timeout(8_000),
+        redirect: "manual",
       });
     } catch (error) {
       throw new AdeExpectedError(
@@ -261,7 +267,7 @@ export function createDaexVoiceMainService(deps: DaexVoiceMainDeps) {
         { cause: error },
       );
     }
-    if (res.ok) return;
+    if (res.ok) return { liveModelConfirmed: true };
     const detail = await extractGoogleError(res);
     if (res.status === 400 || res.status === 401 || res.status === 403) {
       throw new AdeExpectedError(
@@ -274,8 +280,9 @@ export function createDaexVoiceMainService(deps: DaexVoiceMainDeps) {
         method: "GET",
         headers: { "x-goog-api-key": apiKey, accept: "application/json" },
         signal: AbortSignal.timeout(8_000),
+        redirect: "manual",
       }).catch(() => null);
-      if (fallback?.ok) return;
+      if (fallback?.ok) return { liveModelConfirmed: false };
       throw new AdeExpectedError(
         "Google rejected this Gemini API key or does not enable Gemini Live 1 on this project.",
         "user",
@@ -293,12 +300,12 @@ export function createDaexVoiceMainService(deps: DaexVoiceMainDeps) {
     );
   };
 
-  const saveByoKey = async (rawKey: string): Promise<{ hasByoKey: boolean; byoKeyHint: string | null }> => {
+  const saveByoKey = async (rawKey: string): Promise<{ hasByoKey: boolean; byoKeyHint: string | null; liveModelConfirmed: boolean }> => {
     const trimmed = rawKey.trim();
     if (!trimmed || trimmed.length < 10) {
       throw new AdeExpectedError("Enter a valid Gemini API key.", "user");
     }
-    await verifyGeminiApiKey(trimmed);
+    const { liveModelConfirmed } = await verifyGeminiApiKey(trimmed);
     storeApiCredential({
       provider: BYO_PROVIDER,
       credentialId: BYO_CREDENTIAL_ID,
@@ -307,8 +314,8 @@ export function createDaexVoiceMainService(deps: DaexVoiceMainDeps) {
     });
     cachedWorkerStatus = null;
     sampleCache.clear();
-    deps.logger.info("daex_voice.byo_key_saved");
-    return readByoMeta();
+    deps.logger.info("daex_voice.byo_key_saved", { liveModelConfirmed });
+    return { ...readByoMeta(), liveModelConfirmed };
   };
 
   const removeByoKey = async (): Promise<{ hasByoKey: boolean; byoKeyHint: string | null }> => {
@@ -319,14 +326,14 @@ export function createDaexVoiceMainService(deps: DaexVoiceMainDeps) {
     return readByoMeta();
   };
 
-  const verifyByoKey = async (): Promise<{ ok: true; model: string } | { ok: false; message: string }> => {
+  const verifyByoKey = async (): Promise<{ ok: true; model: string; liveModelConfirmed: boolean } | { ok: false; message: string }> => {
     const byoKey = getApiCredentialKey(BYO_PROVIDER, BYO_CREDENTIAL_ID)?.trim();
     if (!byoKey) {
       return { ok: false, message: "No Gemini API key is saved." };
     }
     try {
-      await verifyGeminiApiKey(byoKey);
-      return { ok: true, model: DAEX_VOICE_DEFAULT_MODEL };
+      const { liveModelConfirmed } = await verifyGeminiApiKey(byoKey);
+      return { ok: true, model: DAEX_VOICE_DEFAULT_MODEL, liveModelConfirmed };
     } catch (error) {
       return { ok: false, message: error instanceof Error ? error.message : "Could not verify Gemini API key." };
     }
@@ -348,6 +355,7 @@ export function createDaexVoiceMainService(deps: DaexVoiceMainDeps) {
           language: args.language,
         })),
         signal: AbortSignal.timeout(HTTP_TIMEOUT_MS),
+        redirect: "manual",
       });
       if (!createRes.ok) {
         const detail = await extractGoogleError(createRes);
@@ -393,6 +401,7 @@ export function createDaexVoiceMainService(deps: DaexVoiceMainDeps) {
           headers: { "x-goog-api-key": apiKey, "content-type": "application/json", accept: "application/json" },
           body: JSON.stringify({ expire_time: expireTime }),
           signal: AbortSignal.timeout(HTTP_TIMEOUT_MS),
+          redirect: "manual",
         },
       );
       if (!tokenRes.ok) {
@@ -593,6 +602,7 @@ export function createDaexVoiceMainService(deps: DaexVoiceMainDeps) {
         },
         body: JSON.stringify({ offer_sdp: offerSdp }),
         signal: AbortSignal.timeout(HTTP_TIMEOUT_MS),
+        redirect: "manual",
       });
     } catch (error) {
       deps.logger.warn("daex_voice.webrtc_sdp_network_failed", {
@@ -624,7 +634,7 @@ export function createDaexVoiceMainService(deps: DaexVoiceMainDeps) {
       if (!apiKey) return;
       await fetchFn(
         `${GEMINI_API_BASE}/v1beta/interactions/${encodeURIComponent(interactionId)}/auth_tokens/${encodeURIComponent(suffix)}`,
-        { method: "DELETE", headers: { "x-goog-api-key": apiKey }, signal: AbortSignal.timeout(5_000) },
+        { method: "DELETE", headers: { "x-goog-api-key": apiKey }, signal: AbortSignal.timeout(5_000), redirect: "manual" },
       ).catch(() => {});
       return;
     }
@@ -733,6 +743,7 @@ export function createDaexVoiceMainService(deps: DaexVoiceMainDeps) {
             headers: { "x-goog-api-key": byoKey, "content-type": "application/json", accept: "application/json" },
             body: JSON.stringify(buildGeminiTtsSampleBody(voice)),
             signal: AbortSignal.timeout(HTTP_TIMEOUT_MS),
+            redirect: "manual",
           });
         } catch (error) {
           deps.logger.warn("daex_voice.byo_sample_network_failed", {

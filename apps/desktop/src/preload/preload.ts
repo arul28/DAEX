@@ -11115,11 +11115,11 @@ const adeBridge = {
   voice: {
     getStatus: (args?: { forceRefresh?: boolean }): Promise<DaexVoiceStatusResult> =>
       ipcRenderer.invoke(IPC.voiceStatus, args),
-    saveByoKey: (key: string): Promise<{ hasByoKey: boolean; byoKeyHint: string | null }> =>
+    saveByoKey: (key: string): Promise<{ hasByoKey: boolean; byoKeyHint: string | null; liveModelConfirmed: boolean }> =>
       ipcRenderer.invoke(IPC.voiceSaveByoKey, { key }),
     removeByoKey: (): Promise<{ hasByoKey: boolean; byoKeyHint: string | null }> =>
       ipcRenderer.invoke(IPC.voiceRemoveByoKey),
-    verifyByoKey: (): Promise<{ ok: true; model: string } | { ok: false; message: string }> =>
+    verifyByoKey: (): Promise<{ ok: true; model: string; liveModelConfirmed: boolean } | { ok: false; message: string }> =>
       ipcRenderer.invoke(IPC.voiceVerifyByoKey),
     mintSession: (args: DaexVoiceMintSessionArgs): Promise<DaexVoiceMintSessionResult> =>
       ipcRenderer.invoke(IPC.voiceMintSession, args),

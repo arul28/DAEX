@@ -34,7 +34,7 @@ function createHarness(options: { running?: boolean; worktreePath?: string } = {
     running = true;
     return { ok: true };
   });
-  const steer = vi.fn(async () => ({ ok: true }));
+  const steer = vi.fn(async (): Promise<{ ok: boolean; reason?: string }> => ({ ok: true }));
   const interrupt = vi.fn(async () => {
     running = false;
     return { ok: true };
@@ -111,7 +111,19 @@ describe("DAEX Gemini Live 1 voice sessions", () => {
     });
     expect(duringTurn.followingCallTurn).toBe(true);
 
-    // Completing the followed turn clears followingCallTurn so the idle timer resumes.
+    // A second handoff that is refused or throws must preserve Turn A's follow & narration state.
+    h.steer.mockResolvedValueOnce({ ok: false, reason: "busy" });
+    const refusedHandoff = await h.sessions.executeTool({
+      sessionId: h.chat.session.id,
+      token: started.token,
+      callId: "call-1b",
+      name: "send_to_chat",
+      arguments: { prompt: "Also refactor billing" },
+    });
+    expect(refusedHandoff.ok).toBe(false);
+    expect(h.sessions.syncState({ sessionId: h.chat.session.id, token: started.token }).followingCallTurn).toBe(true);
+
+    // Completing the followed turn queues narration, retained until acked, and clears followingCallTurn.
     h.setRunning(false);
     h.sessions.observeChatEvent(h.chat, { type: "done", turnId: "turn-1", status: "completed" });
     const afterDone = h.sessions.syncState({
@@ -119,8 +131,27 @@ describe("DAEX Gemini Live 1 voice sessions", () => {
       token: started.token,
     });
     expect(afterDone.followingCallTurn).toBe(false);
+    expect(afterDone.pendingInputs.length).toBeGreaterThan(0);
+    // Unacked sync retains outbound inputs; acking highest seq drains them.
+    const unackedRetry = h.sessions.syncState({
+      sessionId: h.chat.session.id,
+      token: started.token,
+    });
+    expect(unackedRetry.pendingInputs).toEqual(afterDone.pendingInputs);
+    const highestSeq = afterDone.pendingInputs[afterDone.pendingInputs.length - 1]!.seq!;
+    const afterAck = h.sessions.syncState({
+      sessionId: h.chat.session.id,
+      token: started.token,
+      ackOutboundSeq: highestSeq,
+      transcriptLines: [
+        { seq: 1, role: "user", text: "Fix the failing auth test" },
+        { seq: 2, role: "assistant", text: "Sent that to Claude." },
+      ],
+    });
+    expect(afterAck.pendingInputs).toEqual([]);
 
-    // Ending the call records lookups/handoffs/endReason in one VoiceSessionCard notice.
+    // Ending the call records lookups/handoffs/endReason in one VoiceSessionCard notice;
+    // replaying already-acked transcript seqs stays idempotent while preserving genuine repeats.
     await h.sessions.executeTool({
       sessionId: h.chat.session.id,
       token: started.token,
@@ -133,8 +164,9 @@ describe("DAEX Gemini Live 1 voice sessions", () => {
       token: started.token,
       endReason: "idle_timeout",
       transcriptLines: [
-        { role: "user", text: "Fix the failing auth test" },
-        { role: "assistant", text: "Sent that to Claude." },
+        { seq: 1, role: "user", text: "Fix the failing auth test" },
+        { seq: 2, role: "assistant", text: "Sent that to Claude." },
+        { seq: 3, role: "user", text: "Fix the failing auth test" },
       ],
     });
 
@@ -153,7 +185,7 @@ describe("DAEX Gemini Live 1 voice sessions", () => {
     expect(notice?.voiceSession?.endReason).toBe("idle_timeout");
     expect(notice?.voiceSession?.handoffs).toBe(1);
     expect(notice?.voiceSession?.lookups?.map((l) => l.tool)).toEqual(["inspect_active_turn"]);
-    expect(notice?.voiceSession?.transcript).toHaveLength(2);
+    expect(notice?.voiceSession?.transcript).toHaveLength(3);
   });
 
   it("refuses secret files and worktree escapes in repo_read while scrubbing secrets from live trace", async () => {

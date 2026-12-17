@@ -44,6 +44,11 @@ import {
   WORK_TOOL_SECTION_LABEL_TEXT,
   WorkToolChromeButton,
 } from "../terminals/workToolChrome";
+import {
+  clearPendingGitDiffOpenRequest,
+  subscribeGitDiffOpenInTools,
+  takePendingGitDiffOpenRequest,
+} from "../terminals/workToolRequests";
 import { COLORS, MONO_FONT, SANS_FONT } from "./laneDesignTokens";
 import {
   buildChangeTree,
@@ -484,6 +489,51 @@ function LaneGitActionsPaneOnMachine({
   currentLaneIdRef.current = laneId;
 
   const isViewingLane = useCallback((targetLaneId: string | null) => currentLaneIdRef.current === targetLaneId, []);
+
+  // Select a specific file's diff when requested from outside the pane (e.g.
+  // voice `navigate_ui` `open_diff`), matching unstaged → staged → branch.
+  // Gate on `active` so a parked Lanes tab pane never steals a request meant
+  // for the Work tab's Git panel.
+  const [requestedDiffPath, setRequestedDiffPath] = useState<string | null>(null);
+  useEffect(() => {
+    if (!active) {
+      setRequestedDiffPath(null);
+      return;
+    }
+    const pending = takePendingGitDiffOpenRequest(laneId);
+    setRequestedDiffPath(pending ? pending.path.replace(/\\/g, "/").replace(/^\.\//, "") : null);
+    return subscribeGitDiffOpenInTools((req) => {
+      if (req.laneId && req.laneId !== laneId) return;
+      clearPendingGitDiffOpenRequest(req.nonce);
+      setRequestedDiffPath(req.path.replace(/\\/g, "/").replace(/^\.\//, ""));
+    });
+  }, [active, laneId]);
+
+  useEffect(() => {
+    if (!requestedDiffPath || changesReadyForLane !== laneId) return;
+    const norm = (value: string) => value.replace(/\\/g, "/").replace(/^\.\//, "");
+    const unstagedMatch = changes.unstaged.find((entry) => norm(entry.path) === requestedDiffPath);
+    if (unstagedMatch) {
+      onSelectFile(unstagedMatch.path, "unstaged");
+      setRequestedDiffPath(null);
+      return;
+    }
+    const stagedMatch = changes.staged.find((entry) => norm(entry.path) === requestedDiffPath);
+    if (stagedMatch) {
+      onSelectFile(stagedMatch.path, "staged");
+      setRequestedDiffPath(null);
+      return;
+    }
+    const branchMatch = branchChanges?.files.find((entry) => norm(entry.path) === requestedDiffPath);
+    if (branchMatch) {
+      onSelectFile(branchMatch.path, "branch");
+      setRequestedDiffPath(null);
+      return;
+    }
+    if (branchChanges !== null || !branchSupported || branchError !== null) {
+      setRequestedDiffPath(null);
+    }
+  }, [branchChanges, branchError, branchSupported, changes.staged, changes.unstaged, changesReadyForLane, laneId, onSelectFile, requestedDiffPath]);
 
   useEffect(() => {
     if (typeof ResizeObserver === "undefined") {

@@ -385,7 +385,13 @@
 }
 
 .ade-voice-picker-search:focus-within {
-  border-color: color-mix(in srgb, var(--color-fg) 28%, transparent);
+  border-color: var(--color-accent);
+}
+
+.ade-voice-picker-search:has(input:focus-visible) {
+  border-color: var(--color-accent);
+  outline: 2px solid var(--color-accent);
+  outline-offset: 1px;
 }
 
 .ade-voice-picker-search input {

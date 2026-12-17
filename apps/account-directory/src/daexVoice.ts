@@ -73,8 +73,10 @@ const MIN_SESSION_COST_CEILING_MICROS = 50_000;
 // settled `estimated_cost_micros` in `voice_usage_days.reserved_cost_micros`.
 // Daily USD limits (`DAEX_VOICE_DAILY_*_CAP_USD`) act as admission thresholds
 // (settled spend is recorded truthfully once a live call ends, and blocks new
-// calls once `estimated + reserved + hold > threshold`). Abandoned holds older
-// than the 30m token TTL + 5m grace are released automatically by cron.
+// calls once `estimated + reserved + hold > threshold`). Google's Live
+// Interactions `auth_tokens` enforce `expire_time` as a hard deadline ("messages
+// rejected after this time", 30m), so holds expire after 30m + 5m grace for
+// delayed client settlement retries.
 const DEFAULT_RESERVED_CALL_SPEND_MICROS = 250_000;
 const EXPIRED_HOLD_MS = (DAEX_VOICE_AUTH_TOKEN_TTL_SECONDS + 5 * 60) * 1000;
 const SESSION_RETENTION_MS = 2 * 24 * 60 * 60 * 1000;
@@ -187,8 +189,19 @@ const json = (body: unknown, status: number, headers: Record<string, string> = {
     headers: { "content-type": "application/json", "cache-control": "no-store", ...headers },
   });
 
-function apiBaseOf(env: DaexVoiceEnv): string {
-  return (env.GEMINI_API_BASE_URL?.trim() || DEFAULT_GEMINI_API_BASE).replace(/\/+$/, "");
+function apiBaseOf(env: DaexVoiceEnv): string | null {
+  const raw = env.GEMINI_API_BASE_URL?.trim();
+  if (!raw) return DEFAULT_GEMINI_API_BASE;
+  let parsed: URL;
+  try {
+    parsed = new URL(raw);
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== "https:" || parsed.username || parsed.password) {
+    return null;
+  }
+  return parsed.toString().replace(/\/+$/, "");
 }
 
 function clampInt(value: unknown, max: number): number {
@@ -389,17 +402,20 @@ async function revokeUpstreamToken(
   interactionId: string,
   authToken: string,
 ): Promise<number | undefined> {
+  const base = apiBaseOf(env);
+  if (!base) return undefined;
   const suffix = stripVoiceAuthTokenPrefix(authToken);
   if (!SAFE_VOICE_INTERACTION_ID.test(interactionId) || !SAFE_VOICE_AUTH_TOKEN_SUFFIX.test(suffix)) {
     return undefined;
   }
   try {
     const response = await fetch(
-      `${apiBaseOf(env)}/v1beta/interactions/${encodeURIComponent(interactionId)}/auth_tokens/${encodeURIComponent(suffix)}`,
+      `${base}/v1beta/interactions/${encodeURIComponent(interactionId)}/auth_tokens/${encodeURIComponent(suffix)}`,
       {
         method: "DELETE",
         headers: { "x-goog-api-key": apiKey },
         signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS),
+        redirect: "manual",
       },
     );
     return response.status;
@@ -448,13 +464,16 @@ async function synthesizeSample(
   apiKey: string,
   voiceName: string,
 ): Promise<{ ok: true; audioBase64: string; mimeType: string; upstreamStatus: number } | { ok: false; upstreamStatus?: number; reason: VoiceReason }> {
+  const base = apiBaseOf(env);
+  if (!base) return { ok: false, reason: "not_configured" };
   let upstream: Response;
   try {
-    upstream = await fetch(`${apiBaseOf(env)}/v1beta/models/${DAEX_VOICE_DEFAULT_TTS_MODEL}:generateContent`, {
+    upstream = await fetch(`${base}/v1beta/models/${DAEX_VOICE_DEFAULT_TTS_MODEL}:generateContent`, {
       method: "POST",
       headers: { "x-goog-api-key": apiKey, "content-type": "application/json", accept: "application/json" },
       body: JSON.stringify(buildGeminiTtsSampleBody(voiceName)),
       signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS),
+      redirect: "manual",
     });
   } catch {
     return { ok: false, reason: "upstream_unreachable" };
@@ -518,10 +537,13 @@ export async function handleDaexVoiceRequest(
     return finish(json({ error: authentication.reason }, status), authentication.reason);
   }
   caller = authentication.userId;
-  const signedOut = await refuseSignedOutMachine(request, caller, env);
+  const signedOut = await refuseSignedOutMachine(request, caller, env, {
+    tokenIssuedAtMs: authentication.tokenIssuedAtMs,
+  });
   if (signedOut) return finish(signedOut, "machine_signed_out");
 
   const apiKey = env.GEMINI_API_KEY?.trim() ?? "";
+  const apiBase = apiBaseOf(env);
   const day = utcDayKey(nowMs);
   const caps = capsOf(env);
 
@@ -530,7 +552,7 @@ export async function handleDaexVoiceRequest(
       return finish(json({ error: DAEX_VOICE_ERRORS.methodNotAllowed }, 405, { allow: "GET" }), "method_not_allowed");
     }
     plan = await planOf(env, caller);
-    const configured = Boolean(apiKey);
+    const configured = Boolean(apiKey && apiBase);
     const eligible = plan !== "free";
     let capped = false;
     if (eligible && configured) {
@@ -576,7 +598,7 @@ export async function handleDaexVoiceRequest(
   }
 
   if (pathname === REVOKE_PATH) {
-    if (!apiKey) {
+    if (!apiKey || !apiBase) {
       return finish(json({ error: DAEX_VOICE_ERRORS.notConfigured }, 503), "not_configured");
     }
     const body = await readBoundedJson(request, MAX_REVOKE_BODY_BYTES);
@@ -694,7 +716,7 @@ export async function handleDaexVoiceRequest(
     return finish(json({ ok: true, estimatedCostMicros }, 200));
   }
 
-  if (!apiKey) {
+  if (!apiKey || !apiBase) {
     return finish(json({ error: DAEX_VOICE_ERRORS.notConfigured }, 503), "not_configured");
   }
 
@@ -784,7 +806,7 @@ export async function handleDaexVoiceRequest(
   }
 
   // Step 1: Create Live Interaction on Google's v1beta endpoint.
-  const base = apiBaseOf(env);
+  const base = apiBase;
   let interactionResponse: Response;
   try {
     interactionResponse = await fetch(`${base}/v1beta/interactions`, {
@@ -792,6 +814,7 @@ export async function handleDaexVoiceRequest(
       headers: { "x-goog-api-key": apiKey, "content-type": "application/json", accept: "application/json" },
       body: JSON.stringify(createPayload),
       signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS),
+      redirect: "manual",
     });
   } catch {
     await rollbackSlots();
@@ -819,6 +842,7 @@ export async function handleDaexVoiceRequest(
       headers: { "x-goog-api-key": apiKey, "content-type": "application/json", accept: "application/json" },
       body: JSON.stringify({ expire_time: expireTime }),
       signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS),
+      redirect: "manual",
     });
   } catch {
     await rollbackSlots();
@@ -907,10 +931,10 @@ export async function cleanupVoiceUsageDays(env: { DB: D1Database }, nowMs: numb
   ).bind(holdCutoffMs).all<{ interaction_id: string; user_id: string; day: string; reserved_cost_micros: number }>();
   for (const row of expired.results ?? []) {
     // Release any remaining admission hold (abandoned mints or residual holds
-    // from short/zero-usage settlements) once the 30m token TTL + 5m grace has
-    // elapsed, reading the live hold inside the transaction so concurrent
-    // settlement never double-subtracts, and leaving `settled_at` untouched so
-    // live calls lasting >35m still settle truthfully.
+    // from short/zero-usage settlements) once the 30m hard token deadline + 5m
+    // settlement grace has elapsed, reading the live hold inside the transaction
+    // so concurrent settlement never double-subtracts, and leaving `settled_at`
+    // untouched so delayed `/voice/usage` retries after 35m still settle truthfully.
     await env.DB.batch([
       env.DB.prepare(`
         update voice_usage_days

@@ -197,7 +197,7 @@ export function AllVoicesPopover({
               spellCheck={false}
             />
           </div>
-          <div className="ade-voice-picker-list" role="listbox" aria-label={engine === "daex" ? "Gemini Live voices" : "Codex voices"}>
+          <div className="ade-voice-picker-list" role="group" aria-label={engine === "daex" ? "Gemini Live voices" : "Codex voices"}>
             {filtered.map((opt) => {
               const selected = opt.id === selectedId;
               const sampleKey = `${engine}:${opt.id || "default"}`;
@@ -206,8 +206,7 @@ export function AllVoicesPopover({
                 <div key={opt.id || "default"} className="ade-voice-picker-item" data-selected={selected}>
                   <button
                     type="button"
-                    role="option"
-                    aria-selected={selected}
+                    aria-pressed={selected}
                     className="ade-voice-picker-select"
                     onClick={() => {
                       onSelect(opt.id);

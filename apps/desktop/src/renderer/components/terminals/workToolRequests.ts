@@ -56,5 +56,58 @@ export const clearPendingWorkToolRequest = channel.clearPending;
 
 export const subscribeWorkToolRequests = channel.subscribe;
 
+/**
+ * "Open this file's diff in the Work tab's Git panel" — a one-shot request channel
+ * mirroring `filesOpenRequests`, drained by `LaneGitActionsPane` once changes load.
+ */
+export type GitDiffOpenRequest = {
+  /** Workspace-relative forward-slash path. */
+  path: string;
+  /** Lane that owns the diff, or null to match the active lane. */
+  laneId: string | null;
+  nonce: string;
+};
+
+const gitDiffListeners = new Set<(request: GitDiffOpenRequest) => void>();
+let pendingGitDiff: GitDiffOpenRequest | null = null;
+let gitDiffNonce = 0;
+
+export function requestGitDiffOpenInTools(path: string, laneId: string | null): void {
+  const normalized = path.replace(/\\/g, "/").replace(/^\.\//, "").trim();
+  if (normalized) {
+    gitDiffNonce += 1;
+    const req: GitDiffOpenRequest = { path: normalized, laneId, nonce: `git-diff-open-${gitDiffNonce}` };
+    pendingGitDiff = req;
+    for (const listener of gitDiffListeners) listener(req);
+  }
+  requestWorkTool("git");
+}
+
+export function takePendingGitDiffOpenRequest(laneId: string | null): GitDiffOpenRequest | null {
+  if (!pendingGitDiff) return null;
+  if (pendingGitDiff.laneId && pendingGitDiff.laneId !== laneId) return null;
+  const req = pendingGitDiff;
+  pendingGitDiff = null;
+  return req;
+}
+
+export function clearPendingGitDiffOpenRequest(nonce?: string): void {
+  if (!nonce || pendingGitDiff?.nonce === nonce) {
+    pendingGitDiff = null;
+  }
+}
+
+export function subscribeGitDiffOpenInTools(listener: (request: GitDiffOpenRequest) => void): () => void {
+  gitDiffListeners.add(listener);
+  return () => {
+    gitDiffListeners.delete(listener);
+  };
+}
+
 /** Test seam: drops queued state so one test cannot leak into the next. */
-export const resetWorkToolRequestsForTests = channel.resetForTests;
+export const resetWorkToolRequestsForTests = () => {
+  channel.resetForTests();
+  gitDiffListeners.clear();
+  pendingGitDiff = null;
+  gitDiffNonce = 0;
+};

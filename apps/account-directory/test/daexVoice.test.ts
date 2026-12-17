@@ -164,8 +164,26 @@ describe("DAEX Voice account-directory routes", () => {
     expect(createPayload.store).toBe(false);
     expect(Array.isArray(createPayload.tools) && createPayload.tools).toHaveLength(2);
     expect((calls[0]!.init!.headers as Record<string, string>)["x-goog-api-key"]).toBe("test-gemini-secret-key");
+    expect(calls[0]!.init!.redirect).toBe("manual");
+    expect(calls[1]!.init!.redirect).toBe("manual");
     expect(Number(env.usageRow("user_1")?.calls)).toBe(1);
     expect(Number(env.usageRow(VOICE_FLEET_ROW)?.calls)).toBe(1);
+
+    // Reject non-HTTPS GEMINI_API_BASE_URL before attaching x-goog-api-key.
+    const insecureEnv = makeEnv({ GEMINI_API_BASE_URL: "http://evil.example.test" });
+    await insecureEnv.setPaidPlan("user_1", "pro");
+    const fetchBefore = calls.length;
+    const insecureRes = await callVoice(insecureEnv, "/voice/session", { body: {} });
+    expect(insecureRes.status).toBe(503);
+    expect(calls).toHaveLength(fetchBefore);
+
+    // Refuse bearers issued before a local machine removal (`refuseSignedOutMachine` secrets check).
+    await env.DB.prepare(
+      "insert into revoked_machines (user_id, machine_key, revoked_at, sign_out) values (?, ?, ?, 1)",
+    ).bind("user_1", "removed-mac", Date.now() + 60_000).run();
+    const staleRes = await callVoice(env, "/voice/session", { body: {} });
+    expect(staleRes.status).toBe(401);
+    expect(await staleRes.json()).toMatchObject({ code: "account_token_stale" });
   });
 
   it("enforces silent daily call and spend caps and refunds slots on upstream failure", async () => {
