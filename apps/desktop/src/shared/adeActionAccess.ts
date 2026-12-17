@@ -720,7 +720,7 @@ export const ADE_ACTION_ACCESS: AdeActionAccessTable = {
     read: [
       "getStatus", "listDevices", "getStreamStatus",
       // P1 agent suite: reads that change nothing on the device.
-      "listApps", "getScreenSnapshot", "findElement", "waitForElement", "assertVisible",
+      "listApps", "getScreenSnapshot", "settle", "findElement", "waitForElement", "assertVisible",
       "readLog", "recordList", "deviceLeaseStatus", "getDeviceSettings",
       // P3 fold and the Compose preview list.
       "getPosture", "listComposePreviews",

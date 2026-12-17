@@ -618,6 +618,7 @@ export const ANDROID_AGENT_SUITE_ACTIONS = [
   "fillElement",
   "scrollToElement",
   "touchPath",
+  "settle",
   "waitForElement",
   "assertVisible",
   "readLog",
@@ -850,10 +851,40 @@ export type AndroidScrollToElementArgs = AndroidLaneArgs & AndroidInputRecordArg
   maxSteps?: number | null;
 };
 
+export type AndroidSettleArgs = AndroidLaneArgs & {
+  /** How long the screen (status bar masked) must stay unchanged to count as settled. Default 300 ms. */
+  quietMs?: number | null;
+  /** Maximum total wait before returning `{ settled: false }`. Default 5000 ms. */
+  timeoutMs?: number | null;
+  /** Poll cadence for fallback ADB frame hashes. Default 120 ms. */
+  pollMs?: number | null;
+};
+
+export type AndroidSettleResult = {
+  ok: boolean;
+  laneId: string;
+  settled: boolean;
+  waitedMs: number;
+  quietForMs: number;
+  samples: number;
+  source: "scrcpy" | "adb";
+  frameSeq: number | null;
+  frameHash: string | null;
+};
+
+export type AndroidFrameMeta = {
+  frameSeq: number;
+  capturedAtMs: number;
+  frameAgeMs: number;
+  dispatchMs: number;
+  droppedMoves: number;
+};
+
 /** Host-side Android emulator service API (preload API plus main-process agent extensions). */
 export type AndroidEmulatorHostServiceApi = AndroidEmulatorServiceApi & {
   inputFrameHash?(laneId: string): Promise<string | null>;
   touchPath?(args: AndroidTouchPathArgs): Promise<AndroidTouchPathResult>;
   scrollToElement?(args: AndroidScrollToElementArgs): ReturnType<AndroidEmulatorAgentServiceApi["findElement"]>;
+  settle?(args: AndroidSettleArgs): Promise<AndroidSettleResult>;
 };
 

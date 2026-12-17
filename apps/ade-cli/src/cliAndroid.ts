@@ -132,8 +132,12 @@ export const ANDROID_VALUE_FLAGS: readonly string[] = [
   "--name",
   "--out",
   "--package",
+  "--points",
+  "--poll-ms",
   "--profile",
+  "--quiet-ms",
   "--ref",
+  "--require-settled-ms",
   "--role",
   "--show-taps",
   "--since",
@@ -144,6 +148,7 @@ export const ANDROID_VALUE_FLAGS: readonly string[] = [
   "--text",
   "--text-match",
   "--text-size",
+  "--timeout",
   "--timeout-ms",
   "--token",
   "--ttl",
@@ -215,9 +220,10 @@ const ANDROID_VERB_FLAGS: Readonly<Record<string, readonly string[]>> = {
   screenshot: ["--out", "--caption", "--no-proof"],
   tap: ["--x", "--y"],
   swipe: ["--duration-ms"],
+  "touch-path": ["--points", "--duration-ms"],
   button: ["--name"],
   rotate: [],
-  type: ["--value", "--submit"],
+  type: ["--value", "--submit", "--allow-unfocused"],
   // Parity: one key with modifiers held (`key a --ctrl`, or `key ctrl+a`).
   key: ANDROID_KEY_MODIFIER_FLAGS.flatMap(([, names]) => names),
   // `ade apple render`'s spellings, so one render verb reads the same on both.
@@ -241,11 +247,12 @@ const ANDROID_VERB_FLAGS: Readonly<Record<string, readonly string[]>> = {
   scroll: ["--direction", "--amount", "--anchor-x", "--anchor-y"],
   do: ["--max-steps", "--no-replay"],
   batch: ["--steps"],
-  snapshot: ["--fresh", "--diff"],
+  snapshot: ["--fresh", "--diff", "--no-screenshot", "--screenshot", "--include-screenshot"],
+  settle: ["--quiet-ms", "--require-settled-ms", "--timeout-ms", "--timeout", "--poll-ms"],
   "find-element": [...ANDROID_QUERY_FLAGS],
   "tap-element": [...ANDROID_QUERY_FLAGS, "--hold-ms"],
   "fill-element": [...ANDROID_QUERY_FLAGS, "--value", "--no-focus"],
-  "scroll-to": [...ANDROID_QUERY_FLAGS, "--max-scrolls", "--max-steps"],
+  "scroll-to": [...ANDROID_QUERY_FLAGS, "--direction", "--max-scrolls", "--max-steps"],
   "wait-for-element": [...ANDROID_QUERY_FLAGS, "--timeout-ms", "--gone"],
   "assert-visible": [...ANDROID_QUERY_FLAGS],
   log: ["--package", "--level", "--since", "--lines"],
@@ -300,7 +307,7 @@ export const ANDROID_VERBS: ReadonlySet<string> = new Set([
  * start an automatic recording. A recording that runs still shows it.
  */
 const ANDROID_NO_RECORD_VERBS: ReadonlySet<string> = new Set([
-  "tap", "swipe", "button", "type", "key", "open-url", "long-press", "drag", "scroll", "tap-element", "fill-element",
+  "tap", "swipe", "touch-path", "button", "type", "key", "open-url", "long-press", "drag", "scroll", "tap-element", "fill-element",
   "scroll-to", "select", "batch", "do",
 ]);
 
@@ -787,10 +794,16 @@ export function buildAndroidPlan(args: string[], options: { remote?: boolean } =
   if (sub === "type") {
     // `--submit` presses Enter after the text (`ade apple type --submit`); with no text, Enter alone.
     const submit = readFlag(args, ["--submit"]);
+    const allowUnfocused = readFlag(args, ["--allow-unfocused"]);
     const raw = readValue(args, ["--value"]) ?? positionals()[0] ?? null;
     // Typed exactly as given: a leading or trailing space is part of the text.
     const text = submit && (raw == null || raw === "") ? "" : requireTypedText(raw, "text");
-    return androidAction("android type", "sendText", { ...laneClaim(), text, ...(submit ? { submit: true } : {}) }, "android-action", {
+    return androidAction("android type", "sendText", {
+      ...laneClaim(),
+      text,
+      ...(submit ? { submit: true } : {}),
+      ...(allowUnfocused ? { allowUnfocused: true } : {}),
+    }, "android-action", {
       shapeResult: withAsked({ ...laneClaim(), action: "type", characters: text.length, ...(submit ? { submit: true } : {}) }),
     });
   }
