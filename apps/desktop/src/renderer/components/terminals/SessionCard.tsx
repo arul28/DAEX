@@ -1185,7 +1185,7 @@ function SessionCardInner({
         onClick={(event) => {
           event.preventDefault();
           event.stopPropagation();
-          navigateToSpawnedChat(session.orchestrationParentSessionId, null);
+          navigateToSpawnedChat(session.orchestrationParentSessionId, null, runtimePin);
         }}
       >
         <ArrowBendUpLeft size={11} weight="bold" aria-hidden />
@@ -1376,7 +1376,7 @@ function SessionCardInner({
           <span className="text-fg/90">{parentSessionTitle ?? (reports ? "its parent chat" : "another chat")}</span>
         </span>
       ),
-      onActivate: () => navigateToSpawnedChat(session.orchestrationParentSessionId, null),
+      onActivate: () => navigateToSpawnedChat(session.orchestrationParentSessionId, null, runtimePin),
       activateLabel: "Open parent thread",
       testId: "session-hover-parent-thread",
     });
@@ -1685,7 +1685,7 @@ function SessionCardInner({
         onClick={(event) => {
           event.preventDefault();
           event.stopPropagation();
-          navigateToSpawnedChat(session.orchestrationParentSessionId, null);
+          navigateToSpawnedChat(session.orchestrationParentSessionId, null, runtimePin);
         }}
       >
         <ArrowBendUpLeft size={10} weight="bold" aria-hidden />

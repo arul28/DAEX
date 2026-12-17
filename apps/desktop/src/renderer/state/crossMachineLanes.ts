@@ -257,6 +257,14 @@ const pendingForeignOptimisticSessionsByBinding = new Map<
   string,
   Map<string, PendingForeignOptimisticSession>
 >();
+/**
+ * Sessions hydrated on demand (for example an older settled chat opened from
+ * the Lanes tab or via "Open parent thread") that fell outside the bounded
+ * foreign page (`FOREIGN_SETTLED_SESSION_LIMIT`). Kept per binding in LRU
+ * order so periodic cross-machine polls do not evict an actively viewed chat.
+ */
+const MAX_HYDRATED_FOREIGN_SESSIONS_PER_BINDING = 24;
+const hydratedForeignSessionsByBinding = new Map<string, Map<string, TerminalSessionSummary>>();
 
 const NO_LINKED_ROOTS: ReadonlySet<string> = new Set();
 
@@ -1069,6 +1077,57 @@ export function seedCrossMachineOptimisticSession(
 }
 
 /**
+ * Retain a foreign session fetched on demand (e.g. an older settled parent
+ * chat outside the periodic `settledLimit` page) inside its owning machine's
+ * slice so Work can open it and keep it open across later union polls.
+ */
+export function retainCrossMachineHydratedSession(
+  session: TerminalSessionSummary,
+  binding: OpenProjectBinding,
+): void {
+  const store = rootAppStoreApi.getState();
+  const existing = machineEntryForBinding(store, binding);
+  const machineId = existing?.machineId ?? (
+    binding.kind === "remote" ? binding.targetId : THIS_MACHINE_ID
+  );
+  const machineName = existing?.machineName ?? (
+    binding.kind === "remote" ? binding.runtimeName : THIS_MACHINE_NAME
+  );
+  const hydrated = session.laneName.trim() && session.laneName !== session.laneId
+    ? session
+    : {
+        ...session,
+        laneName: existing?.lanes.find((lane) => lane.id === session.laneId)?.name
+          ?? session.laneName,
+      };
+  let bucket = hydratedForeignSessionsByBinding.get(binding.key);
+  if (!bucket) {
+    bucket = new Map();
+    hydratedForeignSessionsByBinding.set(binding.key, bucket);
+  }
+  bucket.delete(hydrated.id);
+  bucket.set(hydrated.id, hydrated);
+  while (bucket.size > MAX_HYDRATED_FOREIGN_SESSIONS_PER_BINDING) {
+    const oldestKey = bucket.keys().next().value;
+    if (oldestKey === undefined) break;
+    bucket.delete(oldestKey);
+  }
+  store.mergeCrossMachineLanes({
+    machineId,
+    machineName,
+    targetId: binding.kind === "remote" ? binding.targetId : null,
+    projectId: binding.kind === "remote" ? binding.projectId : null,
+    binding,
+    ...(existing ? {} : { online: true }),
+    sessions: [
+      hydrated,
+      ...(existing?.sessions ?? []).filter((candidate) => candidate.id !== hydrated.id),
+    ],
+    error: null,
+  });
+}
+
+/**
  * Show a pin change on another machine's rows at once. The write goes to that
  * machine; the next read of its chats confirms or replaces this.
  */
@@ -1083,11 +1142,16 @@ export function patchCrossMachineSessionsPinned(
   const held = pendingForeignPinsByBinding.get(binding.key) ?? new Map();
   const expiresAtMs = Date.now() + FOREIGN_PENDING_PIN_TTL_MS;
   const optimistic = pendingForeignOptimisticSessionsByBinding.get(binding.key);
+  const hydrated = hydratedForeignSessionsByBinding.get(binding.key);
   for (const id of sessionIds) {
     held.set(id, { pinned, expiresAtMs, writing });
     const entry = optimistic?.get(id);
     if (entry && Boolean(entry.session.pinned) !== pinned) {
       optimistic?.set(id, { ...entry, session: { ...entry.session, pinned } });
+    }
+    const hydratedRow = hydrated?.get(id);
+    if (hydratedRow && Boolean(hydratedRow.pinned) !== pinned) {
+      hydrated?.set(id, { ...hydratedRow, pinned });
     }
   }
   pendingForeignPinsByBinding.set(binding.key, held);
@@ -1155,7 +1219,7 @@ export function seedCrossMachineOptimisticChatSession(
   );
 }
 
-/** Removes a foreign optimistic row after a successful pinned delete. */
+/** Removes a foreign optimistic or hydrated row after a successful pinned delete. */
 export function cancelCrossMachineOptimisticChatSession(
   binding: OpenProjectBinding,
   sessionId: string,
@@ -1164,6 +1228,11 @@ export function cancelCrossMachineOptimisticChatSession(
   pending?.delete(sessionId);
   if (pending && pending.size === 0) {
     pendingForeignOptimisticSessionsByBinding.delete(binding.key);
+  }
+  const hydrated = hydratedForeignSessionsByBinding.get(binding.key);
+  hydrated?.delete(sessionId);
+  if (hydrated && hydrated.size === 0) {
+    hydratedForeignSessionsByBinding.delete(binding.key);
   }
   const store = rootAppStoreApi.getState();
   const existing = machineEntryForBinding(store, binding);
@@ -1176,7 +1245,7 @@ export function cancelCrossMachineOptimisticChatSession(
   }
 }
 
-/** Retains foreign optimistic rows across stale in-flight list responses. */
+/** Retains foreign optimistic and on-demand hydrated rows across periodic list responses. */
 export function reconcileCrossMachineOptimisticSessions(
   binding: OpenProjectBinding,
   incoming: TerminalSessionSummary[],
@@ -1184,22 +1253,39 @@ export function reconcileCrossMachineOptimisticSessions(
 ): TerminalSessionSummary[] {
   const sessions = applyPendingForeignPins(binding, incoming, nowMs);
   const pending = pendingForeignOptimisticSessionsByBinding.get(binding.key);
-  if (!pending?.size) return sessions;
-  const authoritativeIds = new Set(sessions.map((session) => session.id));
+  const hydrated = hydratedForeignSessionsByBinding.get(binding.key);
+  if (!pending?.size && !hydrated?.size) return sessions;
+  const authoritativeById = new Map(sessions.map((session) => [session.id, session] as const));
   const retained: TerminalSessionSummary[] = [];
-  for (const [sessionId, entry] of pending) {
-    if (authoritativeIds.has(sessionId)) {
-      pending.delete(sessionId);
-    } else if (nowMs - entry.createdAtMs > FOREIGN_OPTIMISTIC_SESSION_TTL_MS) {
-      pending.delete(sessionId);
-    } else {
-      retained.push(entry.session);
+  const retainedIds = new Set<string>();
+  if (pending?.size) {
+    for (const [sessionId, entry] of pending) {
+      if (authoritativeById.has(sessionId)) {
+        pending.delete(sessionId);
+      } else if (nowMs - entry.createdAtMs > FOREIGN_OPTIMISTIC_SESSION_TTL_MS) {
+        pending.delete(sessionId);
+      } else {
+        retained.push(entry.session);
+        retainedIds.add(sessionId);
+      }
+    }
+    if (pending.size === 0) {
+      pendingForeignOptimisticSessionsByBinding.delete(binding.key);
     }
   }
-  if (pending.size === 0) {
-    pendingForeignOptimisticSessionsByBinding.delete(binding.key);
+  if (hydrated?.size) {
+    for (const [sessionId, entry] of hydrated) {
+      const authoritative = authoritativeById.get(sessionId);
+      if (authoritative) {
+        // Refresh the retained snapshot so it stays fresh if it later drops past the settled cap.
+        hydrated.set(sessionId, authoritative);
+      } else if (!retainedIds.has(sessionId)) {
+        retained.push(entry);
+        retainedIds.add(sessionId);
+      }
+    }
   }
-  return retained.length > 0 ? [...retained, ...sessions] : sessions;
+  return retained.length > 0 ? [...applyPendingForeignPins(binding, retained, nowMs), ...sessions] : sessions;
 }
 
 /** `refs/heads/x`, `x`, and `  x  ` are the same branch (matches laneDivergence). */
@@ -3748,6 +3834,7 @@ function resetMachineTracking(): void {
   runtime.laneStatusReadAtMsByMachineId.clear();
   runtime.unresolvedLaneIdsByMachineId.clear();
   runtime.legacySessionPageMachineIds.clear();
+  hydratedForeignSessionsByBinding.clear();
   runtime.connectionsReadSignature = null;
 }
 
@@ -4131,6 +4218,7 @@ export function resetCrossMachineLaneSyncForTest(): void {
   forgetKeptSlices();
   runtime.connections = [];
   pendingForeignOptimisticSessionsByBinding.clear();
+  hydratedForeignSessionsByBinding.clear();
   pendingForeignPinsByBinding.clear();
   clearRetainedSlots();
   projectListReadAtMs.clear();

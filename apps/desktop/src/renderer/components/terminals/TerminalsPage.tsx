@@ -868,25 +868,47 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
       }
       const laneHint = detail.laneId ?? null;
       const loaded = work.sessionsById.has(sessionId);
+      const isForeignTarget = Boolean(binding && binding.key !== projectBinding?.key);
+      // Start on-demand hydration BEFORE focusing so `hydratingSessionIds`
+      // protects this session from the open-tab pruner in the same render batch.
+      const hydrationPromise = !loaded
+        ? (work.ensureSessionLoaded?.(sessionId, binding, laneHint) ?? Promise.resolve(null))
+        : null;
       // Opening a chat dives out of the board and into its grid tile (or out
       // of the grid), as a row click does: otherwise it is selected and not shown.
       if (work.workViewMode === "board") work.setWorkViewMode("list");
       if (revealInFocusGrid(sessionId, true)) dropPendingGridReveal();
       else queueGridReveal(sessionId);
       applySessionFocus(sessionId, laneHint);
-      // A chat created a moment ago (a cloud agent opened from its panel, often
-      // in a lane that is also new) is not in the loaded list yet. Load it,
-      // then focus again so the pane binds to the real session; the effect
-      // above repeats the focus once the new list renders.
+      // A chat created a moment ago or an older settled chat outside the
+      // bounded list page (e.g. opened from Lanes or "Open parent thread") is
+      // not in `sessionsById` yet. Hydrate it by id (and refresh local lists
+      // for local launches), then focus again once the row lands.
       if (!loaded) {
         const pending = { sessionId, laneHint, refreshed: false };
         pendingSessionFocusRef.current = pending;
         void Promise.all([
-          refreshLanes().catch(() => undefined),
-          work.refresh({ force: true }).catch(() => undefined),
-        ]).then(() => {
-          applySessionFocus(sessionId, laneHint);
+          hydrationPromise,
+          ...(isForeignTarget
+            ? []
+            : [
+                refreshLanes().catch(() => undefined),
+                work.refresh({ force: true }).catch(() => undefined),
+              ]),
+        ]).then(([hydrated]) => {
+          if (pendingSessionFocusRef.current !== pending) return;
+          const resolvedLaneHint = hydrated?.laneId ?? laneHint;
+          if (hydrated && binding) {
+            machineRouter.rememberSessionPin(
+              { id: sessionId, sessionId, laneId: resolvedLaneHint },
+              binding,
+            );
+          }
+          pending.laneHint = resolvedLaneHint;
           pending.refreshed = true;
+          if (hydrated || work.sessionsById.has(sessionId)) {
+            applySessionFocus(sessionId, resolvedLaneHint);
+          }
         });
       }
     };
@@ -896,7 +918,7 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
     const pendingSelection = takePendingWorkSessionSelection();
     if (pendingSelection) handler(new CustomEvent("ade:work:select-session", { detail: pendingSelection }));
     return () => window.removeEventListener("ade:work:select-session", handler as EventListener);
-  }, [applySessionFocus, dropPendingGridReveal, machineRouter, queueGridReveal, refreshLanes, resolveSessionRuntimePin, revealInFocusGrid, work]);
+  }, [applySessionFocus, dropPendingGridReveal, machineRouter, projectBinding?.key, queueGridReveal, refreshLanes, resolveSessionRuntimePin, revealInFocusGrid, work]);
 
   // A pane that cannot mount the menu itself (the chat actions pane's shell
   // rows) asks for it here, so there is still exactly one menu host.

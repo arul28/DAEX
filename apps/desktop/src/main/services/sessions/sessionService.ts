@@ -1137,6 +1137,7 @@ export function createSessionService({
       extraWhere: string[],
       extraParams: (string | number | null)[],
       rowLimit: number | null,
+      orderBySql = "s.started_at desc",
     ): SessionRow[] => {
       const queryWhere = [...where, ...extraWhere];
       const queryParams: (string | number | null)[] = [...params, ...extraParams];
@@ -1150,16 +1151,31 @@ export function createSessionService({
           from terminal_sessions s
           join lanes l on l.id = s.lane_id
           ${whereSql}
-          order by s.started_at desc
+          order by ${orderBySql}
           ${limitSql}
         `,
         queryParams
       );
     };
+    const compareSettledRecencyDesc = (left: SessionRow, right: SessionRow): number => {
+      const compareIsoDesc = (a: string | null | undefined, b: string | null | undefined): number => {
+        const aMs = a ? Date.parse(a) : Number.NaN;
+        const bMs = b ? Date.parse(b) : Number.NaN;
+        if (Number.isFinite(aMs) && Number.isFinite(bMs) && aMs !== bMs) return bMs - aMs;
+        if (Number.isFinite(aMs) !== Number.isFinite(bMs)) return Number.isFinite(bMs) ? 1 : -1;
+        const aStr = a ?? "";
+        const bStr = b ?? "";
+        return aStr === bStr ? 0 : bStr.localeCompare(aStr);
+      };
+      return compareIsoDesc(left.settledAt, right.settledAt)
+        || compareIsoDesc(left.lastActivityAt ?? left.startedAt, right.lastActivityAt ?? right.startedAt)
+        || compareIsoDesc(left.startedAt, right.startedAt);
+    };
     // The live-first page: every unsettled row (up to `limit`), then only the
-    // newest settled ones in the room left. A plain newest-first page let a
-    // pile of settled chats push an older chat that is still working off
-    // another machine's Work list.
+    // most recently settled ones in the room left. Ordering settled rows by
+    // settlement and output recency (not creation time) keeps a long-running
+    // coordinator chat ahead of the younger subagents it spawned before the
+    // lane settled.
     const settledRoomFor = (settledLimit: number, unsettledCount: number): number => effectiveLimit === null
       ? settledLimit
       : Math.min(settledLimit, Math.max(0, effectiveLimit - unsettledCount));
@@ -1171,7 +1187,12 @@ export function createSessionService({
       const unsettled = queryRows([...extraWhere, "s.settled_at is null"], extraParams, effectiveLimit);
       const settledRoom = settledRoomFor(effectiveSettledLimit, unsettled.length);
       if (settledRoom === 0) return unsettled;
-      const settled = queryRows([...extraWhere, "s.settled_at is not null"], extraParams, settledRoom);
+      const settled = queryRows(
+        [...extraWhere, "s.settled_at is not null"],
+        extraParams,
+        settledRoom,
+        "s.settled_at desc, coalesce(s.last_output_at, s.started_at) desc, s.started_at desc",
+      );
       return [...unsettled, ...settled]
         .sort((left, right) => Date.parse(right.startedAt) - Date.parse(left.startedAt));
     };
@@ -1184,7 +1205,9 @@ export function createSessionService({
       }
       const unsettled = rows.filter((row) => !row.settledAt);
       const keptUnsettled = effectiveLimit === null ? unsettled : unsettled.slice(0, effectiveLimit);
-      const settled = rows.filter((row) => row.settledAt)
+      const settled = rows
+        .filter((row) => row.settledAt)
+        .sort(compareSettledRecencyDesc)
         .slice(0, settledRoomFor(effectiveSettledLimit, keptUnsettled.length));
       const keptIds = new Set([...keptUnsettled, ...settled].map((row) => row.id));
       return rows.filter((row) => keptIds.has(row.id));

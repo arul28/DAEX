@@ -5,6 +5,7 @@ import { setSessionsPinned as setSessionsPinnedAction } from "./sessionLifecycle
 import { useLocation, useNavigate, useSearchParams } from "react-router-dom";
 import type { AgentChatSession, LaneSummary, TerminalSessionSummary } from "../../../shared/types";
 import { logRendererDebugEvent } from "../../lib/debugLog";
+import { captureError } from "../../../shared/sentry/capture";
 import { nextScheduledWakeDeadlineMs, scheduledWakeState } from "../../../shared/sessionStatusPresentation";
 import { parentsWithAnyBusySubagents } from "../../../shared/sessionSpawnNesting";
 import type { WorkBoardColumn } from "../../../shared/types/chat";
@@ -83,7 +84,7 @@ import {
 import { sortLanesForTabs } from "../lanes/laneUtils";
 import { setPendingSessionAnchor } from "./pendingSessionAnchors";
 import { reconcileLifecycleRows, useLifecycleDecoratedSlices, useLifecycleRowDecorator } from "../../state/sessionLifecycleOptimism";
-import { patchCrossMachineSessionsPinned, requestCrossMachineLanesForMachine, seedCrossMachineOptimisticSession, unionSlotIdForBinding, useRetainedCrossMachineSlices } from "../../state/crossMachineLanes";
+import { patchCrossMachineSessionsPinned, requestCrossMachineLanesForMachine, retainCrossMachineHydratedSession, seedCrossMachineOptimisticSession, unionSlotIdForBinding, useRetainedCrossMachineSlices } from "../../state/crossMachineLanes";
 import { cachedGitRemoteIdentity, originUrlForBinding } from "../lanes/laneMachines";
 import { useWorkMachineRouter } from "./useWorkMachineRouter";
 import { clearChatCompanionUiState } from "../chat/chatCompanionUiState";
@@ -1006,10 +1007,15 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
   /** Bumped when the soonest snooze deadline lapses so the partition re-derives. */
   const [snoozeEpoch, setSnoozeEpoch] = useState(0);
   const [closingPtyIds, setClosingPtyIds] = useState<Set<string>>(new Set());
+  const [hydratingSessionIds, setHydratingSessionIds] = useState<ReadonlySet<string>>(() => new Set());
   const sessionsRef = useRef<TerminalSessionSummary[]>([]);
   const refreshInFlightRef = useRef(false);
   const refreshQueuedRef = useRef<QueuedRefresh | null>(null);
   const pendingOptimisticSessionsRef = useRef<Map<string, PendingOptimisticSession>>(new Map());
+  /** Local sessions fetched on demand (older than the 500-row list window), LRU-capped. */
+  const hydratedLocalSessionsRef = useRef<Map<string, TerminalSessionSummary>>(new Map());
+  /** Deduplicated in-flight on-demand `sessions.get` hydrations, keyed by session id. */
+  const inFlightHydrationRef = useRef<Map<string, Promise<TerminalSessionSummary | null>>>(new Map());
   const stoppedRuntimeSessionsRef = useRef<Map<string, StoppedRuntimeSession>>(new Map());
   // Pins shown before the owning machine confirms them. A read that started
   // before the write must not flip the row back.
@@ -2125,6 +2131,21 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
         }
         rows.sort(compareSessionsByStartedAtDesc);
       }
+      const hydratedLocal = hydratedLocalSessionsRef.current;
+      if (hydratedLocal.size > 0) {
+        const rowById = new Map(rows.map((session) => [session.id, session] as const));
+        let appended = false;
+        for (const [sessionId, entry] of hydratedLocal) {
+          const persisted = rowById.get(sessionId);
+          if (persisted) {
+            hydratedLocal.set(sessionId, persisted);
+          } else {
+            rows.push(entry);
+            appended = true;
+          }
+        }
+        if (appended) rows.sort(compareSessionsByStartedAtDesc);
+      }
       const pendingPins = pendingPinsRef.current;
       if (pendingPins.size > 0) {
         const now = Date.now();
@@ -2217,6 +2238,91 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
     setHostSessions((prev) => upsertSessionByStartedAt(prev, session));
   }, []);
 
+  /**
+   * Fetch a single session by id when a navigation target (Lanes tab chat row,
+   * "Open parent thread", or deeplink) falls outside the bounded list window.
+   * Marks the id as hydrating synchronously so the open-tab pruner waits for
+   * the answer instead of bouncing selection to `openItemIds[0]`.
+   */
+  const ensureSessionLoaded = useCallback((
+    rawSessionId: string,
+    binding?: OpenProjectBinding | null,
+    laneHint?: string | null,
+  ): Promise<TerminalSessionSummary | null> => {
+    const sessionId = rawSessionId.trim();
+    if (!sessionId) return Promise.resolve(null);
+    const existing = sessionsByIdRef.current.get(sessionId);
+    if (existing) return Promise.resolve(existing);
+    const inFlight = inFlightHydrationRef.current.get(sessionId);
+    if (inFlight) return inFlight;
+    const getSession = window.ade?.sessions?.get;
+    if (typeof getSession !== "function") return Promise.resolve(null);
+
+    const requestedStateKey = projectStateKeyRef.current;
+    const activePin = tabCopyPinRef.current;
+    const targetPin = binding
+      ?? machineRouter.pinForSession({ id: sessionId, sessionId, laneId: laneHint ?? null })
+      ?? activePin;
+    if (!targetPin) return Promise.resolve(null);
+
+    setHydratingSessionIds((prev) => {
+      if (prev.has(sessionId)) return prev;
+      const next = new Set(prev);
+      next.add(sessionId);
+      return next;
+    });
+
+    const HYDRATION_TIMEOUT_MS = 15_000;
+    const MAX_HYDRATED_LOCAL_SESSIONS = 24;
+    let timeoutId: ReturnType<typeof setTimeout> | null = null;
+    const request = Promise.race<TerminalSessionSummary | null>([
+      Promise.resolve(getSession(sessionId, targetPin)).catch((error) => {
+        captureError(error, {
+          level: "warning",
+          handled: true,
+          fingerprint: ["work", "ensure-session-loaded"],
+          extra: { sessionId, foreign: Boolean(targetPin && targetPin.key !== activePin?.key) },
+        });
+        return null;
+      }),
+      new Promise<null>((resolve) => {
+        timeoutId = setTimeout(() => resolve(null), HYDRATION_TIMEOUT_MS);
+      }),
+    ])
+      .then((detail) => {
+        if (!detail || projectStateKeyRef.current !== requestedStateKey) return null;
+        if (targetPin && targetPin.key !== tabCopyPinRef.current?.key) {
+          retainCrossMachineHydratedSession(detail, targetPin);
+        } else {
+          const hydrated = hydratedLocalSessionsRef.current;
+          hydrated.delete(detail.id);
+          hydrated.set(detail.id, detail);
+          while (hydrated.size > MAX_HYDRATED_LOCAL_SESSIONS) {
+            const oldestKey = hydrated.keys().next().value;
+            if (oldestKey === undefined) break;
+            hydrated.delete(oldestKey);
+          }
+          setHostSessions((prev) => upsertSessionByStartedAt(prev, detail));
+        }
+        return detail;
+      })
+      .finally(() => {
+        if (timeoutId != null) clearTimeout(timeoutId);
+        if (inFlightHydrationRef.current.get(sessionId) === request) {
+          inFlightHydrationRef.current.delete(sessionId);
+        }
+        setHydratingSessionIds((prev) => {
+          if (!prev.has(sessionId)) return prev;
+          const next = new Set(prev);
+          next.delete(sessionId);
+          return next;
+        });
+      });
+
+    inFlightHydrationRef.current.set(sessionId, request);
+    return request;
+  }, [machineRouter]);
+
   const scheduleBackgroundRefresh = useCallback((delayMs = 450) => {
     if (!listShown) return;
     if (backgroundRefreshTimerRef.current != null) return;
@@ -2288,6 +2394,9 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
     appliedUrlFilterKeyRef.current = null;
     partiallyAppliedUrlFilterKeyRef.current = null;
     pendingOptimisticSessionsRef.current.clear();
+    hydratedLocalSessionsRef.current.clear();
+    inFlightHydrationRef.current.clear();
+    setHydratingSessionIds((prev) => (prev.size === 0 ? prev : new Set()));
     pendingHiddenSessionRefreshRef.current = false;
   }, [appStore, projectStateKey]);
 
@@ -2411,7 +2520,7 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
         stripUrlFilterParams();
         return;
       }
-      if (!hasLoadedOnceRef.current) return;
+      if (!hasLoadedOnceRef.current || hydratingSessionIds.has(sessionParam)) return;
     }
     // Apply URL-derived navigation at most once per URL signature so later
     // session-list refreshes don't stomp on the user's lane/grouping choices.
@@ -2459,7 +2568,7 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
         : prev?.expandSectionId ?? null,
     }));
     if (laneDeterminable) stripUrlFilterParams();
-  }, [isWorkRoute, lanes, searchParams, sessionsById, setProjectViewState, stripUrlFilterParams]);
+  }, [hydratingSessionIds, isWorkRoute, lanes, searchParams, sessionsById, setProjectViewState, stripUrlFilterParams]);
 
   // Migrate legacy org modes to supported modes
   useEffect(() => {
@@ -2879,6 +2988,12 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
     for (const sessionId of knownLaunchSessionIds) {
       validIds.add(sessionId);
     }
+    // A session currently being hydrated on demand (`ensureSessionLoaded`) stays
+    // valid until its `sessions.get` settles, so opening an older settled chat
+    // does not immediately prune and fall back to `openItemIds[0]`.
+    for (const sessionId of hydratingSessionIds) {
+      validIds.add(sessionId);
+    }
 
     setProjectViewState((prev) => {
       if (!unseenOpenRowGraceOver) {
@@ -2915,7 +3030,7 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
         selectedItemId: nextSelected,
       };
     });
-  }, [knownLaunchSessionIds, projectStateKey, sessionsById, setProjectViewState, unseenOpenRowGraceOver]);
+  }, [hydratingSessionIds, knownLaunchSessionIds, projectStateKey, sessionsById, setProjectViewState, unseenOpenRowGraceOver]);
 
   const rememberStoppedRuntime = (ptyId: string, sessionId: string | undefined, endedAt: string) => {
     if (!sessionId) return;
@@ -3192,6 +3307,7 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
     // companion UI record goes with it rather than accumulating until the
     // storage prune evicts a live chat's state instead.
     clearChatCompanionUiState(sessionId);
+    hydratedLocalSessionsRef.current.delete(sessionId);
     setHostSessions((prev) => prev.filter((session) => session.id !== sessionId));
   }, []);
 
@@ -3421,6 +3537,7 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
 
     closingPtyIds,
     refresh,
+    ensureSessionLoaded,
     upsertOptimisticChatSession,
     upsertSessionSnapshot,
     removeSessionFromList,

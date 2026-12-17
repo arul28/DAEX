@@ -8,6 +8,7 @@ import type {
   TerminalSessionSummary,
 } from "../../../shared/types";
 import { isTrackedAgentCliToolType } from "../../../shared/types/sessions";
+import { parseForeignCallerSessionId } from "../../../shared/runtimeClientNames";
 import { chatGoalFromSnapshot } from "../../../shared/chatGoals";
 import { sanitizeResumeTargetId } from "../../utils/terminalSessionSignals";
 import { getErrorMessage } from "../shared/utils";
@@ -322,6 +323,240 @@ export async function chatRowsHiddenAfterFailedRead(
   return hidden;
 }
 
+const MAX_SUBAGENT_PARENT_RESCUE_DEPTH = 8;
+const MAX_SUBAGENT_PARENT_RESCUE_COUNT = 64;
+
+function parseIsoMsOrNegInf(value: string | null | undefined): number {
+  if (!value) return Number.NEGATIVE_INFINITY;
+  const parsed = Date.parse(value);
+  return Number.isFinite(parsed) ? parsed : Number.NEGATIVE_INFINITY;
+}
+
+function compareSettledRecencyAsc(left: TerminalSessionSummary, right: TerminalSessionSummary): number {
+  const settledDiff = parseIsoMsOrNegInf(left.settledAt) - parseIsoMsOrNegInf(right.settledAt);
+  if (settledDiff !== 0) return settledDiff;
+  const outputDiff = parseIsoMsOrNegInf(left.lastActivityAt ?? left.startedAt)
+    - parseIsoMsOrNegInf(right.lastActivityAt ?? right.startedAt);
+  if (outputDiff !== 0) return outputDiff;
+  const startedDiff = parseIsoMsOrNegInf(left.startedAt) - parseIsoMsOrNegInf(right.startedAt);
+  if (startedDiff !== 0) return startedDiff;
+  return left.id.localeCompare(right.id);
+}
+
+/**
+ * Keep a paged roster self-consistent for same-lane subagent nesting.
+ *
+ * When a `limit` or `settledLimit` page includes subagents whose same-lane
+ * parent chat fell past the cutoff, Work's sidebar cannot nest them and
+ * scatters every child as a standalone row. Pull those missing ancestors into
+ * the page (single PK lookup per unique missing parent, one batched chat
+ * summary read) and trim evictable leaf rows so `settledLimit` and `limit`
+ * stay strictly bounded (older clients treat `settled > settledLimit` as a
+ * legacy brain).
+ */
+async function rescueTruncatedSubagentParents(
+  services: ChatProjectionServices,
+  args: ListSessionsArgs,
+  laneId: string,
+  sessions: TerminalSessionSummary[],
+  allChats: AgentChatSessionSummary[],
+): Promise<{ sessions: TerminalSessionSummary[]; allChats: AgentChatSessionSummary[] }> {
+  if (args.openOnly || args.status || args.chatSessionId?.trim() || sessions.length === 0) {
+    return { sessions, allChats };
+  }
+  const agentChatService = services.agentChatService;
+  if (!agentChatService) return { sessions, allChats };
+
+  const effectiveLimit = args.limit === null ? null : typeof args.limit === "number" ? args.limit : 200;
+  const effectiveSettledLimit = typeof args.settledLimit === "number"
+    && Number.isFinite(args.settledLimit)
+    && args.settledLimit >= 0
+    ? Math.trunc(args.settledLimit)
+    : null;
+  const allowedToolTypes = Array.isArray(args.toolTypes) && args.toolTypes.length > 0
+    ? new Set(args.toolTypes.map((toolType) => toolType.trim()).filter(Boolean))
+    : null;
+
+  const sessionById = new Map<string, TerminalSessionSummary>();
+  for (const session of sessions) sessionById.set(session.id, session);
+  const chatById = new Map<string, AgentChatSessionSummary>();
+  for (const chat of allChats) chatById.set(chat.sessionId, chat);
+
+  const missingParentLaneById = new Map<string, string>();
+  const enqueueIfMissingParent = (
+    spawnKind: string | null | undefined,
+    rawParentId: string | null | undefined,
+    childLaneId: string,
+  ) => {
+    if (spawnKind !== "subagent") return;
+    const parentId = rawParentId?.trim() ?? "";
+    if (!parentId || sessionById.has(parentId) || missingParentLaneById.has(parentId)) return;
+    if (parseForeignCallerSessionId(parentId)) return;
+    missingParentLaneById.set(parentId, childLaneId);
+  };
+
+  for (const session of sessions) {
+    const chat = chatById.get(session.id);
+    enqueueIfMissingParent(
+      chat?.spawnKind ?? session.spawnKind,
+      chat?.orchestrationParentSessionId ?? session.orchestrationParentSessionId,
+      session.laneId,
+    );
+  }
+  if (missingParentLaneById.size === 0) return { sessions, allChats };
+
+  const unsettledCount = sessions.reduce((count, row) => count + (row.settledAt ? 0 : 1), 0);
+  const settledRoom = effectiveSettledLimit === null
+    ? null
+    : effectiveLimit === null
+      ? effectiveSettledLimit
+      : Math.min(effectiveSettledLimit, Math.max(0, effectiveLimit - unsettledCount));
+  const maxRescueCount = effectiveLimit === null
+    ? MAX_SUBAGENT_PARENT_RESCUE_COUNT
+    : Math.min(MAX_SUBAGENT_PARENT_RESCUE_COUNT, Math.max(1, effectiveLimit));
+
+  const rescuedVisible: TerminalSessionSummary[] = [];
+  const rescuedIds = new Set<string>();
+  const visitedParentIds = new Set<string>();
+  let rescuedSettledCount = 0;
+  let frontier = missingParentLaneById;
+
+  for (let depth = 0; depth < MAX_SUBAGENT_PARENT_RESCUE_DEPTH && frontier.size > 0; depth += 1) {
+    const rawCandidates: TerminalSessionSummary[] = [];
+    for (const [parentId, expectedLaneId] of frontier) {
+      if (visitedParentIds.has(parentId) || sessionById.has(parentId)) continue;
+      visitedParentIds.add(parentId);
+      if (rescuedVisible.length + rawCandidates.length >= maxRescueCount) break;
+      const persisted = services.sessionService.get(parentId);
+      if (!persisted) continue;
+      if (persisted.laneId !== expectedLaneId) continue;
+      if (laneId && persisted.laneId !== laneId) continue;
+      if (!isChatToolType(persisted.toolType)) continue;
+      if (args.includeArchived === false && persisted.archivedAt) continue;
+      if (allowedToolTypes && (!persisted.toolType || !allowedToolTypes.has(persisted.toolType))) continue;
+      if (persisted.settledAt && settledRoom !== null && rescuedSettledCount >= settledRoom) continue;
+      const hidden = agentChatService.isSessionHiddenFromList
+        ? await agentChatService.isSessionHiddenFromList(parentId)
+        : Boolean(await agentChatService.getSessionIdentityKey(parentId))
+          || Boolean(await agentChatService.getSessionSideChatParentId(parentId));
+      if (hidden) continue;
+      rawCandidates.push(persisted);
+      if (persisted.settledAt) rescuedSettledCount += 1;
+    }
+    if (rawCandidates.length === 0) break;
+
+    const enrichedCandidates = services.ptyService
+      ? services.ptyService.enrichSessions(rawCandidates)
+      : rawCandidates;
+    const candidateIds = enrichedCandidates.map((row) => row.id);
+    const candidateChats = await agentChatService.listSessions(laneId || undefined, {
+      includeIdentity: true,
+      includeAutomation: true,
+      includeSideChats: true,
+      sessionIds: candidateIds,
+    });
+    const candidateChatById = new Map<string, AgentChatSessionSummary>();
+    for (const chat of candidateChats) candidateChatById.set(chat.sessionId, chat);
+    for (const id of candidateIds) {
+      if (candidateChatById.has(id)) continue;
+      const summary = await agentChatService.getSessionSummary(id);
+      if (summary) candidateChatById.set(summary.sessionId, summary);
+    }
+
+    const nextFrontier = new Map<string, string>();
+    for (const row of enrichedCandidates) {
+      const chat = candidateChatById.get(row.id);
+      if (chat && !chatById.has(chat.sessionId)) {
+        chatById.set(chat.sessionId, chat);
+        allChats.push(chat);
+      }
+      if (chat?.identityKey || chat?.sideChatParentSessionId) {
+        if (row.settledAt) rescuedSettledCount = Math.max(0, rescuedSettledCount - 1);
+        continue;
+      }
+      sessionById.set(row.id, row);
+      rescuedVisible.push(row);
+      rescuedIds.add(row.id);
+      const grandParentId = (chat?.orchestrationParentSessionId ?? row.orchestrationParentSessionId)?.trim() ?? "";
+      const grandSpawnKind = chat?.spawnKind ?? row.spawnKind;
+      if (
+        grandSpawnKind === "subagent"
+        && grandParentId
+        && !sessionById.has(grandParentId)
+        && !visitedParentIds.has(grandParentId)
+        && !parseForeignCallerSessionId(grandParentId)
+      ) {
+        nextFrontier.set(grandParentId, row.laneId);
+      }
+    }
+    frontier = nextFrontier;
+  }
+
+  if (rescuedVisible.length === 0) return { sessions, allChats };
+
+  let nextSessions = [...sessions, ...rescuedVisible];
+  const protectedIds = new Set<string>(rescuedIds);
+  for (const row of nextSessions) {
+    const chat = chatById.get(row.id);
+    const parentId = (chat?.orchestrationParentSessionId ?? row.orchestrationParentSessionId)?.trim();
+    if (parentId && sessionById.has(parentId)) protectedIds.add(parentId);
+  }
+  const isSubagentRow = (row: TerminalSessionSummary): boolean =>
+    (chatById.get(row.id)?.spawnKind ?? row.spawnKind) === "subagent";
+
+  const evictRows = (
+    rows: TerminalSessionSummary[],
+    candidates: TerminalSessionSummary[],
+    excess: number,
+  ): TerminalSessionSummary[] => {
+    if (excess <= 0 || candidates.length === 0) return rows;
+    const dropIds = new Set(candidates.slice(0, excess).map((row) => row.id));
+    return rows.filter((row) => !dropIds.has(row.id));
+  };
+
+  if (effectiveSettledLimit !== null) {
+    const settledRows = nextSessions.filter((row) => Boolean(row.settledAt));
+    const currentUnsettledCount = nextSessions.length - settledRows.length;
+    const allowedSettled = effectiveLimit === null
+      ? effectiveSettledLimit
+      : Math.min(effectiveSettledLimit, Math.max(0, effectiveLimit - currentUnsettledCount));
+    const settledExcess = settledRows.length - allowedSettled;
+    if (settledExcess > 0) {
+      const evictableSettled = [...settledRows].sort((left, right) => {
+        // Evict unprotected rows first, then non-rescued rows, preferring
+        // excess settled subagents over top-level settled chats.
+        const protectedDiff = Number(protectedIds.has(left.id)) - Number(protectedIds.has(right.id));
+        if (protectedDiff !== 0) return protectedDiff;
+        const rescuedDiff = Number(rescuedIds.has(left.id)) - Number(rescuedIds.has(right.id));
+        if (rescuedDiff !== 0) return rescuedDiff;
+        const subagentDiff = Number(isSubagentRow(right)) - Number(isSubagentRow(left));
+        if (subagentDiff !== 0) return subagentDiff;
+        return compareSettledRecencyAsc(left, right);
+      });
+      nextSessions = evictRows(nextSessions, evictableSettled, settledExcess);
+    }
+  }
+
+  if (effectiveLimit !== null && nextSessions.length > effectiveLimit) {
+    const totalExcess = nextSessions.length - effectiveLimit;
+    const evictable = [...nextSessions].sort((left, right) => {
+      const protectedDiff = Number(protectedIds.has(left.id)) - Number(protectedIds.has(right.id));
+      if (protectedDiff !== 0) return protectedDiff;
+      const rescuedDiff = Number(rescuedIds.has(left.id)) - Number(rescuedIds.has(right.id));
+      if (rescuedDiff !== 0) return rescuedDiff;
+      const settledDiff = Number(Boolean(right.settledAt)) - Number(Boolean(left.settledAt));
+      if (settledDiff !== 0) return settledDiff;
+      const subagentDiff = Number(isSubagentRow(right)) - Number(isSubagentRow(left));
+      if (subagentDiff !== 0) return subagentDiff;
+      return compareSettledRecencyAsc(left, right);
+    });
+    nextSessions = evictRows(nextSessions, evictable, totalExcess);
+  }
+
+  nextSessions.sort((left, right) => Date.parse(right.startedAt) - Date.parse(left.startedAt));
+  return { sessions: nextSessions, allChats };
+}
+
 export async function listSessionsWithChatProjection(
   services: ChatProjectionServices,
   args: ListSessionsArgs = {},
@@ -370,8 +605,16 @@ export async function listSessionsWithChatProjection(
           sessionIds: shownChatIds,
           ...(args.openOnly ? { openOnly: true } : {}),
         });
+      }
+      const rescued = await rescueTruncatedSubagentParents(services, args, laneId, sessions, allChats);
+      sessions = rescued.sessions;
+      allChats = rescued.allChats;
+      const shownIdsAfterRescue = sessions
+        .filter((session) => isChatToolType(session.toolType))
+        .map((session) => session.id);
+      if (shownIdsAfterRescue.length > 0 || allChats.length > 0) {
         const summarized = new Set(allChats.map((chat) => chat.sessionId));
-        const readIds = new Set<string>(shownChatIds.filter((id) => !summarized.has(id)));
+        const readIds = new Set<string>(shownIdsAfterRescue.filter((id) => !summarized.has(id)));
         for (const chat of allChats) {
           const parentId = chat.orchestrationParentSessionId;
           if (parentId && !summarized.has(parentId)) readIds.add(parentId);
