@@ -138,15 +138,55 @@ function sha256File(filePath) {
 }
 
 /**
+ * Computes a deterministic SHA-256 fingerprint of the ESLint config, custom
+ * rules, ratchet script, and lockfile so `--cache-file` automatically
+ * invalidates whenever lint rules, plugins, or ESLint config change (both in
+ * CI and during local `--cache-file` runs).
+ */
+export function computeLintConfigFingerprint(dir = desktopDir) {
+  const hash = crypto.createHash("sha256");
+  const candidates = [
+    path.join(dir, "eslint.config.mjs"),
+    path.join(dir, "package-lock.json"),
+    path.join(dir, "scripts", "lint-ratchet.mjs"),
+  ];
+  const rulesDir = path.join(dir, "eslint-rules");
+  const walkRules = (current) => {
+    if (!fs.existsSync(current)) return;
+    for (const entry of fs.readdirSync(current, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+      const full = path.join(current, entry.name);
+      if (entry.isDirectory()) walkRules(full);
+      else if (entry.isFile() && !/\.test\.[cm]?js$/.test(entry.name)) candidates.push(full);
+    }
+  };
+  walkRules(rulesDir);
+  for (const filePath of candidates) {
+    if (!fs.existsSync(filePath)) continue;
+    hash.update(path.relative(dir, filePath).split(path.sep).join("/"));
+    hash.update("\0");
+    hash.update(fs.readFileSync(filePath));
+    hash.update("\0");
+  }
+  return hash.digest("hex");
+}
+
+/**
  * Loads a content-hashed ESLint result cache produced by a prior run.
  * Every rule in `eslint.config.mjs` is single-file (no TypeScript `project`),
- * so unchanged file bytes produce identical ESLint messages and ratchet counts.
+ * so unchanged file bytes under the same config/rules fingerprint produce
+ * identical ESLint messages and ratchet counts.
  */
-export function loadLintCache(cacheFile) {
+export function loadLintCache(cacheFile, configFingerprint = null) {
   if (!cacheFile) return {};
   try {
     const parsed = JSON.parse(fs.readFileSync(cacheFile, "utf8"));
-    if (parsed && parsed.version === CACHE_VERSION && parsed.files && typeof parsed.files === "object") {
+    if (
+      parsed
+      && parsed.version === CACHE_VERSION
+      && (configFingerprint == null || parsed.configFingerprint === configFingerprint)
+      && parsed.files
+      && typeof parsed.files === "object"
+    ) {
       return parsed.files;
     }
   } catch {
@@ -183,7 +223,7 @@ export function partitionCachedFiles(files, cacheEntries, root = repoRoot) {
   return { hashes, cachedResults, uncachedFiles };
 }
 
-export function saveLintCache(cacheFile, results, hashes, root = repoRoot) {
+export function saveLintCache(cacheFile, results, hashes, root = repoRoot, configFingerprint = null) {
   const files = {};
   for (const result of results) {
     const rel = repoRelative(result.filePath, root);
@@ -199,7 +239,7 @@ export function saveLintCache(cacheFile, results, hashes, root = repoRoot) {
     };
   }
   fs.mkdirSync(path.dirname(cacheFile), { recursive: true });
-  fs.writeFileSync(cacheFile, JSON.stringify({ version: CACHE_VERSION, files }));
+  fs.writeFileSync(cacheFile, JSON.stringify({ version: CACHE_VERSION, configFingerprint, files }));
 }
 
 function plural(n, word) {
@@ -301,7 +341,8 @@ async function main() {
   let workers = 0;
   let cacheNote = "";
   if (args.cacheFile) {
-    const cacheEntries = loadLintCache(args.cacheFile);
+    const configFingerprint = computeLintConfigFingerprint();
+    const cacheEntries = loadLintCache(args.cacheFile, configFingerprint);
     const { hashes, cachedResults, uncachedFiles } = partitionCachedFiles(files, cacheEntries);
     if (uncachedFiles.length > 0) {
       workers = Math.max(1, Math.min(os.availableParallelism(), MAX_WORKERS, maxWorkersByMem, uncachedFiles.length));
@@ -310,7 +351,7 @@ async function main() {
     } else {
       results = cachedResults.sort((a, b) => comparePaths(a.filePath, b.filePath));
     }
-    saveLintCache(args.cacheFile, results, hashes);
+    saveLintCache(args.cacheFile, results, hashes, repoRoot, configFingerprint);
     cacheNote = `, ${cachedResults.length} cached / ${uncachedFiles.length} linted`;
   } else {
     workers = Math.max(1, Math.min(os.availableParallelism(), MAX_WORKERS, maxWorkersByMem, files.length));

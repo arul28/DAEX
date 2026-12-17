@@ -128,15 +128,19 @@ describe("lint ratchet", () => {
         ],
         first.hashes,
         dir,
+        "fp-v1",
       );
 
       // Edit b, leave a untouched: a hits cache, b must be re-linted.
       fs.writeFileSync(b, "export const b = 3;\n");
-      const second = partitionCachedFiles([a, b], loadLintCache(cacheFile), dir);
+      const second = partitionCachedFiles([a, b], loadLintCache(cacheFile, "fp-v1"), dir);
       assert.equal(second.cachedResults.length, 1);
       assert.equal(second.cachedResults[0].filePath, a);
       assert.deepEqual(second.cachedResults[0].messages, [{ ruleId: "ade-ui/x" }]);
       assert.deepEqual(second.uncachedFiles, [b]);
+
+      // Changing the ESLint config/rules fingerprint invalidates all entries.
+      assert.deepEqual(loadLintCache(cacheFile, "fp-v2"), {});
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }
