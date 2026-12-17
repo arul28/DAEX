@@ -133,7 +133,7 @@ export function isMachineAgnosticDaexCall(input: Record<string, unknown>): boole
   }
   if (nonEmptyString(input.project)) return false;
   if (cmd === "help" || cmd === "version") return true;
-  if ((cmd === "skill" || cmd === "skills") && (sub === "list" || sub === "show" || sub === "--help" || sub === "-h")) {
+  if ((cmd === "skill" || cmd === "skills") && (sub === "list" || sub === "show" || (!sub && hasFlag(words, ["--help", "-h"])))) {
     return true;
   }
   return false;

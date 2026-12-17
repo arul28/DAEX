@@ -210,6 +210,7 @@ function CloudExternalApprovalDialog({
           <Banner
             layout="inline"
             model={{
+              id: "cloud-external-approval-error",
               tone: "error",
               title: "Could not submit your answer",
               error: submitError,
