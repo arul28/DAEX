@@ -20,6 +20,11 @@
  * that refused it. Only a 2xx copy answers for a failure (see `Slot`).
  * With no copy at all, the failure goes back to the caller, and a read during
  * the rest is `resting`, with when to come back.
+ *
+ * A 429's rest is kept in the colo cache too: isolates come and go, and each
+ * new one would otherwise ask a feed that just refused this colo, and report
+ * the same refusal again. Any other failure rests only the isolate that saw
+ * it, so one timeout never closes the feed for a whole colo.
  */
 
 export type UpstreamFetchResult = {
@@ -35,7 +40,11 @@ export type UpstreamFetchResult = {
  * URL failed a moment ago, no copy exists, and upstream was not asked.
  */
 export type UpstreamFeedRead =
-  | ({ kind: "answer" } & UpstreamFetchResult)
+  | ({
+    kind: "answer";
+    /** A 429 for this URL was already reported from this colo in the last hour: log it, do not report it again. */
+    rateLimitReported?: boolean;
+  } & UpstreamFetchResult)
   | { kind: "resting"; retryAfterS: number; /** The failure that started the rest was a 429. */ rateLimited: boolean };
 
 export const upstreamAnswer = (result: UpstreamFetchResult): UpstreamFeedRead => ({ kind: "answer", ...result });
@@ -131,6 +140,31 @@ async function writeEdgeCopy(cache: Cache, url: string, slot: Slot, copy: KeptCo
   });
 }
 
+/** When a URL may be asked again. */
+type Rest = { untilMs: number; rateLimited: boolean };
+/** A 429's rest as the colo keeps it. `reportedAtMs`: when it last went to a caller that reports it. */
+type ColoRateLimit = { untilMs: number; reportedAtMs?: number };
+/** One report of a URL's 429 covers this long. Also how long the colo keeps the entry: no rest is longer. */
+const RATE_LIMIT_REPORT_MS = RETRY_AFTER_MAX_MS;
+const rateLimitKeyFor = (url: string): string => `https://daex-updates-upstream.invalid/v2/rate-limit/${encodeURIComponent(url)}`;
+
+async function readColoRateLimit(cache: Cache, url: string): Promise<ColoRateLimit | null> {
+  try {
+    const hit = await cache.match(rateLimitKeyFor(url));
+    return hit ? await hit.json() as ColoRateLimit : null;
+  } catch (error) {
+    console.warn("updates.upstream_cache_read_failed", JSON.stringify({ code: errorName(error) }));
+    return null;
+  }
+}
+
+async function writeColoRateLimit(cache: Cache, url: string, entry: ColoRateLimit): Promise<void> {
+  const headers = { "cache-control": `public, max-age=${RATE_LIMIT_REPORT_MS / 1000}` };
+  await cache.put(rateLimitKeyFor(url), new Response(JSON.stringify(entry), { headers })).catch((error: unknown) => {
+    console.warn("updates.upstream_cache_put_failed", JSON.stringify({ code: errorName(error) }));
+  });
+}
+
 const toRead = (copy: KeptCopy): UpstreamFeedRead => upstreamAnswer({
   status: copy.status,
   body: copy.body,
@@ -147,7 +181,7 @@ export function createUpstreamFeedCache(deps: {
   const random = deps.random ?? Math.random;
   const openCache = deps.openCache ?? openDefaultCache;
   const memory: Record<Slot, Map<string, KeptCopy>> = { latest: new Map(), good: new Map() };
-  const restUntil = new Map<string, { untilMs: number; rateLimited: boolean }>();
+  const restUntil = new Map<string, Rest>();
   let reads = 0;
 
   /** Keeps `copy` in `slot` unless it already holds one from a later read. Returns whether it was kept. */
@@ -216,7 +250,11 @@ export function createUpstreamFeedCache(deps: {
         remember("latest", url, atEdge);
         return toRead(atEdge);
       }
-      const rest = restUntil.get(url);
+      let rest = restUntil.get(url);
+      if (cache && !(rest && rest.untilMs > startedAt)) {
+        const colo = await readColoRateLimit(cache, url);
+        if (colo) rest = { untilMs: colo.untilMs, rateLimited: true };
+      }
       if (rest && rest.untilMs > startedAt) {
         const kept = await goodCopy(cache, url, startedAt);
         if (kept) return toRead(kept);
@@ -247,15 +285,27 @@ export function createUpstreamFeedCache(deps: {
 
       const failedAt = now();
       const rateLimit = activeRateLimit(url, failedAt);
-      const ownRest = { untilMs: failedAt + backoffMs(answer?.retryAfterS), rateLimited: answer?.status === 429 };
-      const nextRest = {
-        untilMs: Math.max(ownRest.untilMs, rateLimit?.untilMs ?? 0),
-        rateLimited: ownRest.rateLimited || rateLimit != null,
+      const refused = answer?.status === 429;
+      const nextRest: Rest = {
+        untilMs: Math.max(failedAt + backoffMs(answer?.retryAfterS), rateLimit?.untilMs ?? 0),
+        rateLimited: refused || rateLimit != null,
       };
       restUntil.set(url, nextRest);
-      const restMs = nextRest.untilMs - failedAt;
       // Read at failure time: an overlapping request may have kept a good copy while this one waited.
       const newest = await goodCopy(cache, url, failedAt);
+      let rateLimitReported = false;
+      if (refused && cache) {
+        const colo = await readColoRateLimit(cache, url);
+        nextRest.untilMs = Math.max(nextRest.untilMs, colo?.untilMs ?? 0);
+        rateLimitReported = colo?.reportedAtMs !== undefined && failedAt - colo.reportedAtMs < RATE_LIMIT_REPORT_MS;
+        // `/releases/latest` reads the same files and reports nothing, so it must not use up the hour.
+        const reportsNow = !rateLimitReported && !newest && onFailure != null;
+        await writeColoRateLimit(cache, url, {
+          untilMs: nextRest.untilMs,
+          reportedAtMs: reportsNow ? failedAt : colo?.reportedAtMs,
+        });
+      }
+      const restMs = nextRest.untilMs - failedAt;
       if (newest) {
         // Logged once per rest: the kept copy hides the failure from callers.
         console.warn("updates.upstream_stale_served", JSON.stringify({
@@ -270,7 +320,10 @@ export function createUpstreamFeedCache(deps: {
         if (unreachable) reportUpdatesFailure(onFailure, "updates.upstream_fetch_failed", unreachable);
         return null;
       }
-      return upstreamAnswer({ ...answer, retryAfterS: Math.ceil(restMs / 1000) });
+      return {
+        ...upstreamAnswer({ ...answer, retryAfterS: Math.ceil(restMs / 1000) }),
+        ...(rateLimitReported ? { rateLimitReported } : {}),
+      };
     },
   };
 }

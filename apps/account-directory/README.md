@@ -455,7 +455,10 @@ for both Beta and Stable without waiting on GitHub CDN caching.
   isolate (2 minutes fresh) and the colo's Cache API (up to 6 hours). A GitHub
   `429`, `5xx` or timeout serves the last good (`2xx`) copy and rests that URL
   for a jittered 30 s–5 min, never shorter than GitHub's `Retry-After` (up to
-  an hour). A kept `404` answers only while fresh. Revocations,
+  an hour). A `429`'s rest is shared through the colo's Cache API, so a new
+  isolate does not ask again, and one URL's `429` is reported once an hour per
+  colo; other failures rest only the isolate that saw them. A kept `404`
+  answers only while fresh. Revocations,
   halts and the account's ring are checked against the kept body on every
   read, so a revoked build is never served from the cache. With no copy, the
   feed answers `503 upstream_busy` with `Retry-After` for a `429` and while

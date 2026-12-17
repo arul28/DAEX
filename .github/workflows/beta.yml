@@ -387,8 +387,6 @@ jobs:
           gh release edit beta-feed --prerelease --latest=false
           # Updater manifests first, beta.json last: a reader that sees the new
           # beta.json then finds the manifests already pointing at that build.
-          # A file being replaced is briefly missing; clients read a 404 as
-          # "no beta right now" and check again later.
           manifests=("$out/latest-mac.yml")
           # Read the names once, then test with a here-string: under pipefail,
           # `gh | grep -q` can fail with SIGPIPE and skip the delete.
@@ -402,8 +400,38 @@ jobs:
               gh release delete-asset beta-feed "$manifest" --yes
             fi
           done
-          gh release upload beta-feed "${manifests[@]}" --clobber
-          gh release upload beta-feed "$out/beta.json" --clobber
+          # `gh release upload --clobber` deletes a file before it uploads the
+          # new one, so the feed would lose it for the whole upload. Each file
+          # goes up under a `next-` name and takes the real name by rename: it
+          # is missing only between two renames, and a failed one is undone.
+          files=("${manifests[@]}" "$out/beta.json")
+          mkdir -p "$out/staged"
+          for file in "${files[@]}"; do cp "$file" "$out/staged/next-$(basename "$file")"; done
+          gh release upload beta-feed "$out"/staged/next-* --clobber
+          listed="$(gh api "repos/$GH_REPO/releases/tags/beta-feed" --jq '.assets[] | "\(.id) \(.name)"')"
+          asset_id() { awk -v n="$1" '$2 == n { print $1 }' <<< "$listed"; }
+          assets_api="repos/$GH_REPO/releases/assets"
+          for file in "${files[@]}"; do
+            name="$(basename "$file")"
+            old_id="$(asset_id "$name")"
+            new_id="$(asset_id "next-$name")"
+            # Left by a run that stopped early: spare beside the real file, else the copy to go back to.
+            stale_id="$(asset_id "old-$name")"
+            if [ -z "$old_id" ]; then
+              old_id="$stale_id"
+            else
+              if [ -n "$stale_id" ]; then gh api -X DELETE "$assets_api/$stale_id"; fi
+              gh api -X PATCH "$assets_api/$old_id" -f name="old-$name" --silent
+            fi
+            if ! gh api -X PATCH "$assets_api/$new_id" -f name="$name" --silent; then
+              if [ -n "$old_id" ]; then gh api -X PATCH "$assets_api/$old_id" -f name="$name" --silent; fi
+              echo "::error::Could not publish $name on beta-feed; the previous one stays."
+              exit 1
+            fi
+            if [ -n "$old_id" ] && ! gh api -X DELETE "$assets_api/$old_id"; then
+              echo "::warning::old-$name stays on beta-feed until the next beta removes it."
+            fi
+          done
           feed_tag="$(gh release download beta-feed --pattern beta.json --output - | jq -r .tag)"
           if [ "$feed_tag" != "$TAG_NAME" ]; then
             echo "::error::beta-feed's beta.json names $feed_tag, not $TAG_NAME."

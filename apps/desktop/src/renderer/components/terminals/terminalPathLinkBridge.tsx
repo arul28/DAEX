@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, type MutableRefObject } from "react";
 import { useNavigate } from "react-router-dom";
 import type { OpenProjectBinding } from "../../../shared/types/core";
+import { isMachineScopePin } from "../../../shared/machineScope";
 import { logRendererDebugEvent } from "../../lib/debugLog";
 import { useLatestCallback } from "../../lib/stableIdentity";
 import { useWorkspacePathOpener, type ChatWorkspacePathOpener } from "../chat/chatWorkspacePaths";
@@ -42,6 +43,8 @@ export function TerminalPathLinkBridge({
   }, [scopeKey]);
 
   const ensureLaneId = useLatestCallback(async (): Promise<string | null> => {
+    // A Settings terminal on the machine route has no session record, so no lane to read.
+    if (isMachineScopePin(runtimePin)) return null;
     const held = laneReadRef.current;
     if (held?.key === scopeKey) return held.read;
     // A terminal's session ID names its shell, never the owner chat. Read both

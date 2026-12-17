@@ -4,7 +4,7 @@ import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { ACCOUNT_SCOPE_ALL } from "../../../shared/accountSettingsScope";
 import { MCP_SECRET_VAULT_KIND, MCP_SERVERS_SETTING_KEY, mcpSecretVaultKey, normalizeMcpRegistry } from "../../../shared/mcpRegistry";
-import { MCP_SERVER_APPROVE_QUESTION_ID, MCP_SERVER_APPROVE_VALUE } from "../../../shared/mcpServerRequest";
+import { MCP_SERVER_APPROVE_QUESTION_ID, MCP_SERVER_APPROVE_VALUE, mcpServerSecretQuestionId } from "../../../shared/mcpServerRequest";
 import { isUserOnlyConsentCard } from "../../../shared/types/macDesktop";
 import type { CardRequestChatInput } from "../chat/chatCardRequest";
 import { createMcpRegistryService } from "./mcpRegistryService";
@@ -75,9 +75,9 @@ function deps(settings: McpRegistrySettingsStore) {
 }
 
 /** The person presses Add. A refused save keeps the card open until it times out, as the chat service does. */
-function personApproves(refusals: unknown[]): CardRequestChatInput {
+function personApproves(refusals: unknown[], typed: Record<string, string[]> = {}): CardRequestChatInput {
   return async (input) => {
-    const answers = { [MCP_SERVER_APPROVE_QUESTION_ID]: [MCP_SERVER_APPROVE_VALUE] };
+    const answers = { [MCP_SERVER_APPROVE_QUESTION_ID]: [MCP_SERVER_APPROVE_VALUE], ...typed };
     try {
       await input.beforeAccept?.(answers);
     } catch (error) {
@@ -140,6 +140,22 @@ describe("mcp_registry for agents", () => {
     expect(refusals).toEqual([]);
     expect(result).toMatchObject({ name: "newsrv", added: true });
     expect(normalizeMcpRegistry(rows.get(LIST_KEY)).map((server) => server.name).sort()).toEqual(["newsrv", "other"]);
+  });
+
+  it("saves a value typed on the card for a server that is not in the list yet", async () => {
+    const { rows, store } = accountSettings(async () => "ready");
+    const refusals: unknown[] = [];
+    const runtime = deps(store);
+
+    const result = await requestMcpServer(
+      { ...runtime, requestChatInput: personApproves(refusals, { [mcpServerSecretQuestionId("env", "BOT_TOKEN")]: ["typed-token"] }) },
+      { chatSessionId: "chat-typed", name: "newsrv", reason: "To send messages", command: "npx", args: ["-y", "newsrv-mcp"], envNames: ["BOT_TOKEN"] },
+    );
+
+    expect(refusals).toEqual([]);
+    expect(result).toMatchObject({ name: "newsrv", added: true, missing: [] });
+    expect(runtime.vault.get(ACCOUNT_SCOPE_ALL, MCP_SECRET_VAULT_KIND, mcpSecretVaultKey("newsrv", "env", "BOT_TOKEN"))).toBe("typed-token");
+    expect(normalizeMcpRegistry(rows.get(LIST_KEY)).map((server) => server.name)).toEqual(["newsrv"]);
   });
 
   it.each(["failed", "unavailable"] as const)("writes no list when the pull %s and there is no copy of it", async (pulled) => {
