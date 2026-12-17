@@ -1,5 +1,5 @@
-import { CreditsTable, PlanCard, PlanCardGrid } from "../../../../desktop/src/shared/planCards/PlanCards";
-import { creditsTableRows, planCardModel } from "../../../../desktop/src/shared/planCards/planCardModel";
+import { PlanCard, PlanCardGrid } from "../../../../desktop/src/shared/planCards/PlanCards";
+import { planCardModel } from "../../../../desktop/src/shared/planCards/planCardModel";
 import { cn } from "../../lib/cn";
 import type { PricingPlan } from "../../lib/cloudPricing";
 import { planCardInputs, type PricingView } from "../../lib/pricingView";
@@ -8,7 +8,7 @@ import { PLAN_SCOUTS } from "./CreditRuler";
 
 /** The four plans, on `/pricing` and the home page: the desktop's own cards (`shared/planCards`) in the site's colours. */
 export function SitePlanCards({ view, position }: { view: PricingView; position: string }) {
-  const { plans, rates } = planCardInputs(view);
+  const { plans, terms } = planCardInputs(view);
   return (
     <div className="site-plans">
       <PlanCardGrid columns={plans.length}>
@@ -19,7 +19,7 @@ export function SitePlanCards({ view, position }: { view: PricingView; position:
           return (
             <PlanCard
               key={id}
-              plan={planCardModel(plan, rates)}
+              plan={planCardModel(plan, terms)}
               className="dx-glide dx-lift"
               flags={{ featured }}
               art={PLAN_SCOUTS[id] ? <img src={PLAN_SCOUTS[id]} alt="" aria-hidden width={36} height={36} loading="lazy" decoding="async" /> : null}
@@ -40,22 +40,6 @@ export function SitePlanCards({ view, position }: { view: PricingView; position:
           );
         })}
       </PlanCardGrid>
-    </div>
-  );
-}
-
-/** "What credits buy", under the cards on `/pricing`. */
-export function SiteCreditsTable({ view }: { view: PricingView }) {
-  const { plans, rates } = planCardInputs(view);
-  return (
-    <div className="site-plans site-credits">
-      <CreditsTable
-        plans={plans.map((plan) => plan.name)}
-        rows={creditsTableRows(plans, rates)}
-        note={view.withAds
-          ? "Ad prices apply while you use a cloud chat. Automations and CLI sessions use standard rates."
-          : "Standard rates, with no ads."}
-      />
     </div>
   );
 }

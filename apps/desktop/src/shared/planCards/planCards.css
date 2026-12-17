@@ -1,6 +1,5 @@
 /*
- * The plan cards and the "What credits buy" table, shared by the website and
- * the desktop. The host sets --pc-ink, --pc-ink-2, --pc-accent, --pc-free,
+ * The plan cards, shared by the website and the desktop. The host sets --pc-ink, --pc-ink-2, --pc-accent, --pc-free,
  * --pc-line and --pc-unit (the body text size, which the other sizes follow),
  * and paints the card itself.
  */
@@ -25,6 +24,7 @@
   color: var(--pc-ink);
   font-size: var(--pc-unit, 14px);
   line-height: 1.4;
+  white-space: nowrap;
 }
 .plan-card p { margin: 0; }
 .plan-card-head { display: flex; align-items: center; gap: 0.5em; min-width: 0; }
@@ -33,30 +33,14 @@
 .plan-card-head p span { font-size: 0.78em; font-weight: 400; color: var(--pc-ink-2); }
 .plan-card-credits > p:first-child { display: flex; flex-wrap: wrap; align-items: baseline; column-gap: 0.4em; }
 .plan-card-credits b { font-size: 2.45em; line-height: 1.1; font-weight: 600; letter-spacing: -0.045em; font-variant-numeric: tabular-nums; color: var(--pc-accent); }
-.plan-card .plan-card-example { margin-top: 0.3em; color: var(--pc-ink-2); font-variant-numeric: tabular-nums; }
 .plan-card-also { padding-top: calc(var(--pc-unit, 14px) * 1.1); border-top: 1px solid var(--pc-line); }
 .plan-card-free { font-weight: 500; color: var(--pc-free); }
-.plan-card .plan-card-extra { margin-top: 0.35em; font-size: 0.9em; color: var(--pc-ink-2); }
+.plan-card .plan-card-note { margin-top: 0.35em; font-size: 0.9em; color: var(--pc-ink-2); }
 .plan-card-action { display: flex; flex-direction: column; justify-content: flex-end; }
 /* Four narrow cards: the number and its label stay on one line, and so does the free line. */
-@container plancards (min-width: 821px) and (max-width: 1000px) {
+@container plancards (min-width: 821px) and (max-width: 1140px) {
   .plan-card { padding-inline: calc(var(--pc-unit, 14px) * 1.2); }
   .plan-card-credits b { font-size: 2em; }
   .plan-card-credits > p:first-child { font-size: 0.96em; column-gap: 0.3em; }
   .plan-card-free { letter-spacing: -0.01em; }
-}
-
-.credits-table { color: var(--pc-ink); font-size: var(--pc-unit, 14px); line-height: 1.4; }
-.credits-table table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
-.credits-table caption { padding: 0 0 0.6em; text-align: left; font-size: 1.1em; font-weight: 600; letter-spacing: -0.01em; }
-.credits-table caption span { margin-left: 0.5em; font-size: 0.86em; font-weight: 400; letter-spacing: 0; color: var(--pc-ink-2); }
-.credits-table :is(th, td) { padding: 0.6em 0.5em; border-top: 1px solid var(--pc-line); text-align: right; font-weight: 400; vertical-align: baseline; }
-.credits-table thead :is(th, td) { border-top: 0; padding-block: 0.2em 0.5em; color: var(--pc-ink-2); }
-.credits-table tbody th { padding-left: 0; text-align: left; font-weight: 500; }
-.credits-table tbody th span { margin-left: 0.6em; font-size: 0.9em; font-weight: 400; color: var(--pc-ink-2); }
-.credits-table :is(th, td):last-child { padding-right: 0; }
-.credits-table > p { margin: 0.7em 0 0; font-size: 0.9em; color: var(--pc-ink-2); }
-@media (max-width: 640px) {
-  .credits-table caption span, .credits-table tbody th span { display: block; margin-left: 0; }
-  .credits-table :is(th, td) { padding-inline: 0.25em; }
 }

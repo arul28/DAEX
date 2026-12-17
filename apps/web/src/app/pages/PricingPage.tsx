@@ -1,8 +1,7 @@
 import { useEffect, useState, type ReactNode } from "react";
-import { ArrowRight, BookOpen, Laptop, Plus, Smartphone } from "lucide-react";
+import { ArrowRight, BookOpen, Plus } from "lucide-react";
 import { LINKS } from "../../lib/links";
 import { useDocumentTitle } from "../../lib/useDocumentTitle";
-import { cn } from "../../lib/cn";
 import {
   ADS_FREE_PLAN_SENTENCE,
   FREE_PLAN,
@@ -15,11 +14,13 @@ import {
 import type { LivePricing, Machine, PricingView } from "../../lib/pricingView";
 import { MARKETING_CTA_POSITIONS, MARKETING_SCREENS } from "../../lib/marketingAnalytics";
 import { Container, Sheet } from "../../components/dx/Section";
-import { CloudSignupButton, DownloadButton, OpenWebButton } from "../../components/dx/ctas";
-import { AppleMark, LinuxMark, WindowsMark } from "../../components/home/marks";
+import { CloudSignupButton, OpenWebButton } from "../../components/dx/ctas";
 import { Scout } from "../../components/dx/Scout";
 import { CreditRuler, useRateComparison } from "../../components/dx/CreditRuler";
-import { SiteCreditsTable, SitePlanCards } from "../../components/dx/PlanCards";
+import { CreditBuys } from "../../components/dx/CreditBuys";
+import { FreeForever } from "../../components/dx/FreeForever";
+import { MachineMark } from "../../components/dx/MachineMark";
+import { SitePlanCards } from "../../components/dx/PlanCards";
 import { BRAND } from "../../../../desktop/src/shared/brand";
 
 export const PRICING_TITLE = `Pricing — ${BRAND.NAME}`;
@@ -38,7 +39,7 @@ export function PricingPage() {
     <div className="overflow-x-clip pb-[clamp(14px,1.8vw,28px)]">
       <header className="pricing-intro dx-dark relative overflow-clip bg-[#07061a] text-white">
         <div className="price-sky" />
-        {/* Short, so all four plan cards, their buttons and the shared note fit above the fold at 900 px. */}
+        {/* Short, so all four plan cards and the start of "What credits buy" fit above the fold at 900 px. */}
         <Container className="relative pb-[clamp(92px,8vw,112px)] pt-[calc(var(--dx-nav-h)+clamp(12px,1.6vw,22px))] text-center">
           <h1 className="dx-glide mx-auto text-[clamp(32px,4.3vw,58px)] font-semibold leading-[1.02] tracking-[-0.04em]">
             <span className="block [text-wrap:balance]">Free on your own computers.</span>
@@ -47,7 +48,6 @@ export function PricingPage() {
           <p className="dx-lead dx-balance mx-auto mt-3.5 max-w-[60ch] text-white/75 max-sm:text-[15.5px] max-sm:leading-[1.4]">
             Pick a monthly credit pool for Linux, Mac and iPhone.
           </p>
-          <div className="mt-4 flex min-h-[52px] justify-center">{toggle}</div>
         </Container>
       </header>
 
@@ -57,59 +57,8 @@ export function PricingPage() {
         </h2>
         <Container className="pt-[clamp(18px,2vw,26px)]">
           <SitePlanCards view={view} position={MARKETING_CTA_POSITIONS.PRICING_PAGE} />
-          <SiteCreditsTable view={view} />
-          {/* Your own computers: free, with no plan at all. */}
-          <div className="dx-glide relative mt-4 flex flex-col gap-5 overflow-hidden rounded-[22px] bg-[linear-gradient(120deg,#2a1d5c_0%,#1a1238_55%,#120d26_100%)] p-5 text-white shadow-[0_30px_60px_-34px_rgba(43,27,98,0.8)] sm:p-6 md:flex-row md:items-center md:justify-between">
-            <div
-              aria-hidden
-              className="pointer-events-none absolute inset-0 [background-image:radial-gradient(rgba(201,184,255,0.18)_1px,transparent_1.4px)] [background-size:20px_20px] [mask-image:linear-gradient(90deg,transparent,black_60%)]"
-            />
-            <div className="relative flex items-center gap-4">
-              <span className="grid h-12 w-12 shrink-0 place-items-center rounded-[14px] bg-[color:var(--dx-violet)] text-white shadow-[0_12px_26px_-12px_rgba(109,74,255,0.9)]">
-                <Laptop className="h-5 w-5" />
-              </span>
-              <span>
-                <span className="dx-balance block text-[20px] font-semibold tracking-[-0.025em]">
-                  <span className="text-[color:var(--dx-lilac)]">$0 forever</span> on your own computers
-                </span>
-                <span className="block text-[14.5px] text-white/75">
-                  Use every agent on desktop, web and iPhone. No plan needed.
-                </span>
-              </span>
-            </div>
-            <div className="relative flex shrink-0 flex-wrap items-center gap-4">
-              <span
-                aria-label="Works on Mac, Windows, Linux and iPhone"
-                role="img"
-                className="hidden items-center gap-3 border-r border-white/15 pr-4 text-white/75 lg:flex"
-              >
-                <AppleMark className="h-[18px] w-[18px]" />
-                <WindowsMark className="h-4 w-4" />
-                <LinuxMark className="h-[18px] w-[18px]" />
-                <Smartphone className="h-[18px] w-[18px]" />
-              </span>
-              <DownloadButton position={MARKETING_CTA_POSITIONS.PRICING_PAGE} className="relative max-sm:w-full" />
-            </div>
-          </div>
-
-          {/* Crisp 1-line "What you pay for" bar — zero word soup */}
-          <div className="mt-5 grid grid-cols-1 gap-3 md:grid-cols-3">
-            {[
-              { stat: "$0 / seat", note: "Unlimited local Macs, PCs, Linux & iPhones." },
-              { stat: "0% markup", note: "Bring your own AI plans or use Free Models." },
-              { stat: "Billed awake", note: "Sleeping boxes cost 0. Linux, Mac & iPhone free to start." },
-            ].map((item) => (
-              <div
-                key={item.stat}
-                className="dx-glide flex items-baseline gap-3 rounded-[16px] bg-white px-4 py-3.5 ring-1 ring-[#14111f]/[0.07]"
-              >
-                <span className="shrink-0 text-[18px] font-bold tracking-[-0.03em] text-[color:var(--dx-violet-ink)] tabular-nums">
-                  {item.stat}
-                </span>
-                <span className="text-[13.5px] leading-snug text-[color:var(--dx-ink-2)]">{item.note}</span>
-              </div>
-            ))}
-          </div>
+          <CreditBuys view={view} adsToggle={toggle} />
+          <FreeForever view={view} />
         </Container>
         <RateTable view={view} />
       </section>
@@ -148,48 +97,19 @@ function rate(machine: Machine | undefined): string {
   return machine.price.now === 0 ? "Free" : `${formatCount(machine.price.now)} / ${machine.per === "hour" ? "hr" : "min"}`;
 }
 
-/** A machine's mark in the rate table: Linux, the Mac, the iPhone. Linux deepens with its size, so the rows read as a ladder. */
-const LINUX_TINT: Record<string, string> = {
-  small: "bg-white text-[color:var(--dx-violet-ink)] ring-1 ring-[color:var(--dx-violet)]/25 shadow-[0_1px_2px_rgba(20,17,31,0.06)]",
-  medium: "bg-[#d6c9ff] text-[color:var(--dx-violet-ink)]",
-  large: "bg-[color:var(--dx-violet)] text-white",
-  xlarge: "bg-[linear-gradient(160deg,#7c5cff,#c2449f)] text-white",
-};
-
-function MachineMark({ kind, size, className }: { kind: Machine["kind"]; size?: string; className?: string }) {
-  const tile = cn("grid h-9 w-9 shrink-0 place-items-center rounded-[11px]", className);
-  if (kind === "mac")
-    return (
-      <span className={cn(tile, "bg-[color:var(--dx-ink)] text-white")}>
-        <AppleMark className="h-4 w-4 -translate-y-px" />
-      </span>
-    );
-  if (kind === "iphone")
-    return (
-      <span className={cn(tile, "bg-[linear-gradient(160deg,#5fd3ff,#1668f2)] text-white")}>
-        <Smartphone className="h-4 w-4" />
-      </span>
-    );
-  return (
-    <span className={cn(tile, LINUX_TINT[size ?? "small"] ?? LINUX_TINT.small)}>
-      <LinuxMark className="h-[17px] w-[17px]" />
-    </span>
-  );
-}
-
 /** Specs on one line: "4 CPUs, 8 GB, Docker and Android" reads as "4 CPUs · 8 GB · Docker, Android". */
 const shortSpecs = (specs: string) => specs.replace(/, /g, " · ").replace(" and ", ", ");
 
 function RateTable({ view }: { view: PricingView }) {
   return (
-    <Container className="split chapter">
+    <Container className="split rates chapter">
       <div className="story">
         <h2 className="dx-h2 dx-glide">Machine rates</h2>
         <p>
           Use credits by the hour on Linux or by the minute on {view.mac ? "Mac and iPhone" : "iPhone"}. Small Linux is free on every
           paid plan.
         </p>
-        <small>Your own computers are always free. They never show ads.</small>
+        <small>Your own computers are always free.</small>
       </div>
       <table className="rate-table">
         <thead>
@@ -247,7 +167,7 @@ function Faq({ pricing }: { pricing: LivePricing }) {
         <>
           The ad price runs in the US, Canada, the UK and Australia
           {withAds?.ads ? `, where ${BRAND.CLOUD_NAME} costs ${withAds.ads.discountPct}% less with ads on` : ""}.{" "}
-          {ADS_FREE_PLAN_SENTENCE} Free Models (DeepSeek and GLM, with no AI account or key) are available in the US and Canada for now.
+          {ADS_FREE_PLAN_SENTENCE} Free Models (GPT-6, DeepSeek, GLM and Muse, with a fresh allowance every day and no AI account or key) are available in the US and Canada for now.
         </>
       ),
     },

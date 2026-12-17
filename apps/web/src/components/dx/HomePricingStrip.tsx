@@ -5,13 +5,9 @@ import { Container, SectionHead, Sheet } from "./Section";
 import { useRateComparison } from "./CreditRuler";
 import { SitePlanCards } from "./PlanCards";
 
-/**
- * Compact homepage pricing + crisp 3-item guarantee strip: defaults to
- * With ads (-20%), visually highlights every rate that updates on toggle,
- * and keeps copy razor-short.
- */
+/** The home page's pricing: the four plan cards, then three short guarantees. The ad prices are on `/pricing`. */
 export function HomePricingStrip() {
-  const { view, toggle } = useRateComparison(MARKETING_SCREENS.HOME);
+  const { view } = useRateComparison(MARKETING_SCREENS.HOME);
 
   const guarantees = [
     {
@@ -52,11 +48,6 @@ export function HomePricingStrip() {
             }
           />
           <div className="flex flex-wrap items-center gap-3 lg:shrink-0">
-            {toggle && (
-              <div className="rounded-full bg-[#150f2e] p-1 shadow-[0_12px_28px_-14px_rgba(20,17,31,0.55)]">
-                {toggle}
-              </div>
-            )}
             <Link
               to="/pricing"
               data-ade-analytics-feature={MARKETING_FEATURES.VIEW_PRICING}

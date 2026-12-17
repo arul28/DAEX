@@ -39,9 +39,9 @@ import { SettingsToggle } from "../primitives/SettingsControls";
 import { CloudPlanLimitsDialog, planCleanupPickSentence } from "./CloudPlanLimitsDialog";
 import { CloudFreeGithubNotice } from "./CloudFreeGithubNotice";
 import { useStillWhenHidden } from "./CloudSky";
-import { CreditsTable, PlanCard, PlanCardGrid } from "../../../../shared/planCards/PlanCards";
-import { creditsTableRows, planCardModel } from "../../../../shared/planCards/planCardModel";
-import { cloudPlanCardPlan, cloudPlanCardRates } from "./cloudPlanCardFacts";
+import { PlanCard, PlanCardGrid } from "../../../../shared/planCards/PlanCards";
+import { planCardModel } from "../../../../shared/planCards/planCardModel";
+import { cloudPlanCardPlan, cloudPlanCardTerms } from "./cloudPlanCardFacts";
 import { checkoutCloudPlanUp, confirmCloudPlanMoveUp } from "./cloudPlanMoveUp";
 import "./cloudPlans.css";
 import { BRAND } from "../../../../shared/brand";
@@ -110,7 +110,7 @@ export function CloudPlans({ account, onChanged, newPlanId = null }: {
   const catalog = cloudCatalogOf(account);
   const words = cloudUnitWords(account);
   const { noun } = words;
-  const rates = cloudPlanCardRates(account);
+  const terms = cloudPlanCardTerms(account);
   const pro = cloudCatalogHasPro(catalog) ? catalog.plans.pro : null;
   const max = cloudCatalogHasMax(catalog) ? catalog.plans.max : null;
   const current = cloudPlanIdOf(account);
@@ -340,7 +340,7 @@ export function CloudPlans({ account, onChanged, newPlanId = null }: {
             return (
               <PlanCard
                 key={column.id}
-                plan={planCardModel(cloudPlanCardPlan(account, column.id, column.facts, oldMilli ?? undefined), rates)}
+                plan={planCardModel(cloudPlanCardPlan(account, column.id, column.facts, oldMilli ?? undefined), terms)}
                 className="kit-panel adecd-plancard"
                 flags={{ current: isCurrent, next: isNext, fresh: column.id === newPlanId }}
                 tag={column.id === newPlanId ? <span className="adecd-plancard-tag" data-tone="new"><Sparkle size={10} weight="fill" />New</span> : tag}
@@ -363,11 +363,6 @@ export function CloudPlans({ account, onChanged, newPlanId = null }: {
             );
           })}
         </PlanCardGrid>
-
-        <CreditsTable
-          plans={columns.map((column) => CLOUD_PLAN_LABELS[column.id])}
-          rows={creditsTableRows(columns.map((column) => cloudPlanCardPlan(account, column.id, column.facts)), rates)}
-        />
 
         {/* Every rate lives in "Sizes and prices"; the plans keep what is true of every plan. */}
         <div className="adecd-plans-fine" aria-label="What every plan includes">

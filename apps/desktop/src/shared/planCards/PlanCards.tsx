@@ -1,12 +1,11 @@
 import type { CSSProperties, ReactNode } from "react";
-import type { CreditsTableRow, PlanCardModel } from "./planCardModel";
+import type { PlanCardModel } from "./planCardModel";
 import "./planCards.css";
 
 /**
  * A cloud plan's card, the same on the website and in the desktop's Settings:
- * the name and price, the month's credits as the one big number, one example,
- * one always-free line, and the button. Everything else lives in
- * `CreditsTable` under the cards. Each side sets its colours and sizes with
+ * the name and price, the month's credits as the one big number, what is always
+ * free, one small line, and the button. No line wraps. Each side sets its colours and sizes with
  * the `--pc-*` variables (`planCards.css`).
  */
 export function PlanCard({ plan, art, tag, until, action, className, flags }: {
@@ -38,11 +37,10 @@ export function PlanCard({ plan, art, tag, until, action, className, flags }: {
       </header>
       <div className="plan-card-credits">
         <p><b>{plan.credits}</b> <span>credits {until ? `until ${until}` : "a month"}</span></p>
-        {plan.example ? <p className="plan-card-example">{plan.example}</p> : null}
       </div>
       <div className="plan-card-also">
         <p className="plan-card-free">{plan.alwaysFree}</p>
-        {plan.extra ? <p className="plan-card-extra">{plan.extra}</p> : null}
+        {plan.note ? <p className="plan-card-note">{plan.note}</p> : null}
       </div>
       <footer className="plan-card-action">{action}</footer>
     </article>
@@ -53,29 +51,6 @@ export function PlanCardGrid({ columns, children }: { columns: number; children:
   return (
     <div className="plan-card-box">
       <div className="plan-card-grid" style={{ "--pc-cols": columns } as CSSProperties}>{children}</div>
-    </div>
-  );
-}
-
-/** "What credits buy": a machine a row, a plan a column. */
-export function CreditsTable({ plans, rows, note }: { plans: readonly string[]; rows: readonly CreditsTableRow[]; note?: ReactNode }) {
-  return (
-    <div className="credits-table">
-      <table>
-        <caption>What credits buy <span>The whole month on one machine. Mix them as you like.</span></caption>
-        <thead>
-          <tr><td />{plans.map((plan) => <th key={plan} scope="col">{plan}</th>)}</tr>
-        </thead>
-        <tbody>
-          {rows.map((row) => (
-            <tr key={row.machine}>
-              <th scope="row">{row.machine}<span>{row.rate}</span></th>
-              {row.cells.map((cell, at) => <td key={plans[at]}>{cell}</td>)}
-            </tr>
-          ))}
-        </tbody>
-      </table>
-      {note ? <p>{note}</p> : null}
     </div>
   );
 }

@@ -35,7 +35,7 @@ import {
 import { useAdsOn, useSiteOffer, useSiteOfferSettled, type SiteAds, type SiteOffer } from "./siteOffer";
 import { SMALL_NO_CARDS_RATE_MILLI } from "../../../account-directory/src/cloud/plans";
 import { BRAND } from "../../../desktop/src/shared/brand";
-import type { PlanCardPlan, PlanCardRates } from "../../../desktop/src/shared/planCards/planCardModel";
+import type { PlanCardPlan, PlanCardTerms } from "../../../desktop/src/shared/planCards/planCardModel";
 
 /** The ad price of a full price in shown credits (Pricing v3): the server's `adRateMilli`, in shown credits. */
 export const adPriceOf = (full: number, pct: number): number => adRateMilli(Math.round(full * SHOWN_CREDIT_MILLI), pct) / SHOWN_CREDIT_MILLI;
@@ -166,9 +166,8 @@ export function pricingViewFor(offer: SiteOffer, adsOnChoice: boolean): PricingV
   };
 }
 
-/** The plans and rates for the shared plan cards and credits table (`apps/desktop/src/shared/planCards`), at the prices the control shows. */
-export function planCardInputs(view: PricingView): { plans: PlanCardPlan[]; rates: PlanCardRates } {
-  const milli = (machine: Machine | undefined) => (machine ? Math.round(machine.storedRate * 1000) : 0);
+/** The plans and terms for the shared plan cards (`apps/desktop/src/shared/planCards`). */
+export function planCardInputs(view: PricingView): { plans: PlanCardPlan[]; terms: PlanCardTerms } {
   return {
     plans: PRICING_PLANS.map((plan) => ({
       id: plan.id,
@@ -177,12 +176,8 @@ export function planCardInputs(view: PricingView): { plans: PlanCardPlan[]; rate
       includedMilli: plan.hours * 1000,
       extraCents: plan.extraHourCents ?? null,
     })),
-    rates: {
+    terms: {
       scale: view.v3 ? CREDIT_SCALE : 1,
-      mediumMilli: milli(view.machines.find((machine) => machine.id === "medium")),
-      macMilli: milli(view.machines.find((machine) => machine.kind === "mac")),
-      phoneMilli: milli(view.machines.find((machine) => machine.kind === "iphone")),
-      freeSmallMilli: Math.round(view.freeSmallStoredRate * 1000),
       freeSmall: view.freeSmallFree ? "always" : view.ads ? "ads" : "never",
     },
   };

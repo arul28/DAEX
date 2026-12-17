@@ -11,7 +11,6 @@
   --pc-free: var(--color-success, #22c55e);
   --pc-line: var(--kit-panel-edge);
 }
-.adecd-plancard-section .credits-table { margin-top: 20px; }
 .adecd-plancard { transition: border-color 160ms ease, transform 160ms ease; }
 .adecd-plancard[data-next] {
   border-color: color-mix(in srgb, var(--adec-400) 45%, transparent);
