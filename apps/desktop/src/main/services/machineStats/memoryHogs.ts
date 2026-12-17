@@ -529,11 +529,9 @@ function publicGroup(group: ProcessHogGroup): MemoryHogGroup {
 }
 
 /**
- * The biggest memory users on this machine, by app. Throws when the listing
- * could not be read, marked expected: a machine too loaded to answer `ps` or
- * PowerShell in time is what this list is opened for, not a defect. A throw,
- * never a result without groups: every client (older desktops and the iPhone
- * app too) shows its failed state for it, and would read that as "no apps".
+ * The biggest memory users on this machine, by app. Throws an expected error
+ * when the listing could not be read (a machine too loaded to answer in time):
+ * every client, the iPhone app too, shows its failed state for a throw.
  */
 export async function readMemoryHogs(options: { limit?: number } & MemoryHogDeps = {}): Promise<MachineMemoryHogs> {
   const context = contextOf(options);

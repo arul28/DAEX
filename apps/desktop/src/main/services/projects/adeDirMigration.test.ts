@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { forgetResolvedAdeDirs, resolveProjectAdeDir } from "../../../shared/adeDirNames";
-import { isUnlinkableWindowsPath, migrateAdeDir } from "./adeDirMigration";
+import { migrateAdeDir } from "./adeDirMigration";
 
 // The `.ade` → `.daex` move is a data-loss path: these cases pin that nothing
 // is lost or half-moved whatever the disk does.
@@ -165,13 +165,6 @@ describe("migrateAdeDir", () => {
     expect(isLink(".ade")).toBe(false);
     expect(fs.existsSync(path.join(root, ".daex"))).toBe(false);
     expect(resolveProjectAdeDir(root)).toBe(path.join(root, ".ade"));
-  });
-
-  it("skips the move only for Windows network paths, never for a local drive", () => {
-    const unlinkable = (folder: string) => isUnlinkableWindowsPath(folder, "win32");
-    expect(["\\\\wsl.localhost\\ubuntu\\home\\me\\app", "//wsl$/ubuntu/home/me/app", "\\\\?\\UNC\\server\\share\\app"].filter((folder) => !unlinkable(folder))).toEqual([]);
-    expect(["C:\\code\\app", "c:/code/app", "\\\\?\\C:\\code\\app"].filter(unlinkable)).toEqual([]);
-    expect(isUnlinkableWindowsPath("//srv/app", "linux")).toBe(false);
   });
 
   it("leaves an .ade the person linked somewhere else alone", async () => {

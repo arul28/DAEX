@@ -140,33 +140,27 @@ async function writeEdgeCopy(cache: Cache, url: string, slot: Slot, copy: KeptCo
   });
 }
 
-/** When a URL may be asked again. `reportedAtMs`: when its 429 was last handed to a caller that reports it. */
-type Rest = { untilMs: number; rateLimited: boolean; reportedAtMs?: number };
-/** One report of a URL's 429 covers this long. */
-const RATE_LIMIT_REPORT_MS = 60 * 60_000;
+/** When a URL may be asked again. */
+type Rest = { untilMs: number; rateLimited: boolean };
+/** A 429's rest as the colo keeps it. `reportedAtMs`: when it last went to a caller that reports it. */
+type ColoRateLimit = { untilMs: number; reportedAtMs?: number };
+/** One report of a URL's 429 covers this long. Also how long the colo keeps the entry: no rest is longer. */
+const RATE_LIMIT_REPORT_MS = RETRY_AFTER_MAX_MS;
 const rateLimitKeyFor = (url: string): string => `https://daex-updates-upstream.invalid/v2/rate-limit/${encodeURIComponent(url)}`;
 
-async function readEdgeRateLimit(cache: Cache, url: string): Promise<Rest | null> {
+async function readColoRateLimit(cache: Cache, url: string): Promise<ColoRateLimit | null> {
   try {
     const hit = await cache.match(rateLimitKeyFor(url));
-    if (!hit) return null;
-    const kept = await hit.json() as { untilMs?: unknown; reportedAtMs?: unknown };
-    if (typeof kept.untilMs !== "number") return null;
-    return {
-      untilMs: kept.untilMs,
-      rateLimited: true,
-      ...(typeof kept.reportedAtMs === "number" ? { reportedAtMs: kept.reportedAtMs } : {}),
-    };
+    return hit ? await hit.json() as ColoRateLimit : null;
   } catch (error) {
     console.warn("updates.upstream_cache_read_failed", JSON.stringify({ code: errorName(error) }));
     return null;
   }
 }
 
-async function writeEdgeRateLimit(cache: Cache, url: string, rest: Rest): Promise<void> {
-  const headers = { "cache-control": `public, max-age=${Math.max(RATE_LIMIT_REPORT_MS, RETRY_AFTER_MAX_MS) / 1000}` };
-  const body = JSON.stringify({ untilMs: rest.untilMs, reportedAtMs: rest.reportedAtMs });
-  await cache.put(rateLimitKeyFor(url), new Response(body, { status: 200, headers })).catch((error: unknown) => {
+async function writeColoRateLimit(cache: Cache, url: string, entry: ColoRateLimit): Promise<void> {
+  const headers = { "cache-control": `public, max-age=${RATE_LIMIT_REPORT_MS / 1000}` };
+  await cache.put(rateLimitKeyFor(url), new Response(JSON.stringify(entry), { headers })).catch((error: unknown) => {
     console.warn("updates.upstream_cache_put_failed", JSON.stringify({ code: errorName(error) }));
   });
 }
@@ -228,20 +222,6 @@ export function createUpstreamFeedCache(deps: {
     return rest && rest.rateLimited && rest.untilMs > at ? rest : null;
   };
 
-  /** This isolate's rest for `url`, joined with the colo's 429 rest: the later end and the later report win. */
-  const joinColoRateLimit = async (cache: Cache | null, url: string): Promise<Rest | undefined> => {
-    const shared = cache ? await readEdgeRateLimit(cache, url) : null;
-    const own = restUntil.get(url);
-    if (!shared) return own;
-    const reportedAtMs = Math.max(own?.reportedAtMs ?? 0, shared.reportedAtMs ?? 0);
-    const joined: Rest = {
-      ...(own && own.untilMs > shared.untilMs ? own : shared),
-      ...(reportedAtMs > 0 ? { reportedAtMs } : {}),
-    };
-    restUntil.set(url, joined);
-    return joined;
-  };
-
   /** A jittered 30 s–5 min, never shorter than upstream's `Retry-After` (up to an hour). */
   const backoffMs = (retryAfterS: number | undefined): number => {
     const retryAfterMs = Math.min(RETRY_AFTER_MAX_MS, (retryAfterS ?? 0) * 1000);
@@ -270,8 +250,11 @@ export function createUpstreamFeedCache(deps: {
         remember("latest", url, atEdge);
         return toRead(atEdge);
       }
-      const ownRest = restUntil.get(url);
-      const rest = ownRest && ownRest.untilMs > startedAt ? ownRest : await joinColoRateLimit(cache, url);
+      let rest = restUntil.get(url);
+      if (cache && !(rest && rest.untilMs > startedAt)) {
+        const colo = await readColoRateLimit(cache, url);
+        if (colo) rest = { untilMs: colo.untilMs, rateLimited: true };
+      }
       if (rest && rest.untilMs > startedAt) {
         const kept = await goodCopy(cache, url, startedAt);
         if (kept) return toRead(kept);
@@ -303,23 +286,24 @@ export function createUpstreamFeedCache(deps: {
       const failedAt = now();
       const rateLimit = activeRateLimit(url, failedAt);
       const refused = answer?.status === 429;
-      const reportedBefore = restUntil.get(url)?.reportedAtMs;
-      let nextRest: Rest = {
+      const nextRest: Rest = {
         untilMs: Math.max(failedAt + backoffMs(answer?.retryAfterS), rateLimit?.untilMs ?? 0),
         rateLimited: refused || rateLimit != null,
-        ...(reportedBefore !== undefined ? { reportedAtMs: reportedBefore } : {}),
       };
       restUntil.set(url, nextRest);
       // Read at failure time: an overlapping request may have kept a good copy while this one waited.
       const newest = await goodCopy(cache, url, failedAt);
       let rateLimitReported = false;
-      if (refused) {
-        nextRest = await joinColoRateLimit(cache, url) ?? nextRest;
-        rateLimitReported = failedAt - (nextRest.reportedAtMs ?? 0) < RATE_LIMIT_REPORT_MS;
-        // Only a caller that reports, with no kept copy to answer instead, uses up the hour.
-        if (!rateLimitReported && !newest && onFailure) nextRest = { ...nextRest, reportedAtMs: failedAt };
-        restUntil.set(url, nextRest);
-        if (cache) await writeEdgeRateLimit(cache, url, nextRest);
+      if (refused && cache) {
+        const colo = await readColoRateLimit(cache, url);
+        nextRest.untilMs = Math.max(nextRest.untilMs, colo?.untilMs ?? 0);
+        rateLimitReported = colo?.reportedAtMs !== undefined && failedAt - colo.reportedAtMs < RATE_LIMIT_REPORT_MS;
+        // `/releases/latest` reads the same files and reports nothing, so it must not use up the hour.
+        const reportsNow = !rateLimitReported && !newest && onFailure != null;
+        await writeColoRateLimit(cache, url, {
+          untilMs: nextRest.untilMs,
+          reportedAtMs: reportsNow ? failedAt : colo?.reportedAtMs,
+        });
       }
       const restMs = nextRest.untilMs - failedAt;
       if (newest) {

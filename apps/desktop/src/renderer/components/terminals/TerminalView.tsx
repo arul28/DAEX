@@ -2635,8 +2635,8 @@ function flushHydrationData(
 /**
  * Whether the terminal's machine keeps a session record and transcript to read
  * back. A Settings sign-in or install terminal runs on a computer's machine
- * route (`machineScope.ts`), which answers `pty` only: it shows live output,
- * and asking for its session is a refused call every time.
+ * route (`machineScope.ts`), which answers no session or transcript read: it
+ * shows live output only.
  */
 function keepsSessionRecord(runtime: CachedRuntime): boolean {
   return !isMachineScopePin(runtime.runtimePin);

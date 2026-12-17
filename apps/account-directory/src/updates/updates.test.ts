@@ -19,7 +19,7 @@ import { ISSUER, jwksEndpoint, mintToken, OAUTH_CLIENT_ID } from "../../test/jwk
 import { registerBody, request as directoryRequest } from "../../test/helpers";
 import { sqliteD1 } from "../../test/sqliteD1";
 import { daexUpdatesOptions } from "../daexUpdatesHost";
-import { handleUpdatesRequest, type UpdatesEnv } from "./manifestEndpoint";
+import { handleUpdatesRequest, type UpdatesEnv, type UpdatesRequestOptions } from "./manifestEndpoint";
 import { syncAutoRingRelease } from "./ringLayerOffers";
 import { runUpdateRolloutCron } from "./rolloutGuard";
 import { promoteRing, setAccountUpdateTrack } from "./rolloutRings";
@@ -81,12 +81,12 @@ function makeHarness() {
   async function anon(
     method: "GET",
     path: string,
-    options: { fetchUpstream?: (url: string) => Promise<UpstreamFetchResult | null>; upstreamCache?: UpstreamFeedCache } = {},
+    options: Pick<UpdatesRequestOptions, "fetchUpstream" | "upstreamCache" | "onFailure"> = {},
   ) {
     return handleUpdatesRequest(
       new Request(`https://account.ade-app.dev${path}`, { method }),
       env,
-      daexUpdatesOptions(env, { now: NOW, fetchUpstream: options.fetchUpstream, upstreamCache: options.upstreamCache }),
+      daexUpdatesOptions(env, { now: NOW, ...options }),
     );
   }
 
@@ -425,18 +425,22 @@ describe("Traffic Cop rollout rings, caching isolation, and kill switch", () => 
       match: async (key: string) => kept.get(key)?.clone(),
       put: async (key: string, response: Response) => { kept.set(key, response); },
     } as unknown as Cache;
-    let coloAsks = 0;
-    const readInNewIsolate = () => createUpstreamFeedCache({ now: () => clock, random: () => 0.5, openCache: async () => colo })
-      .read("https://example.test/feed.yml", async () => { coloAsks += 1; return { status: 429, body: "", retryAfterS: 120 }; }, () => undefined);
-    const first = await readInNewIsolate();
-    expect(first).toMatchObject({ kind: "answer", status: 429 });
-    expect(first).not.toHaveProperty("rateLimitReported");
-    expect(await readInNewIsolate()).toEqual({ kind: "resting", retryAfterS: 120, rateLimited: true });
-    expect(coloAsks).toBe(1);
+    const reported: string[] = [];
+    limitedAsks = 0;
+    const feedFromNewIsolate = async () => (await h.anon("GET", "/updates/feed/stable/latest-mac.yml", {
+      fetchUpstream: limited,
+      upstreamCache: createUpstreamFeedCache({ now: () => clock, random: () => 0.5, openCache: async () => colo }),
+      onFailure: (event) => { reported.push(event); },
+    })).status;
+    expect([await feedFromNewIsolate(), await feedFromNewIsolate()]).toEqual([503, 503]);
+    expect(limitedAsks).toBe(1);
     clock += 120_001;
-    expect(await readInNewIsolate()).toMatchObject({ status: 429, rateLimitReported: true });
+    expect(await feedFromNewIsolate()).toBe(503);
+    expect(limitedAsks).toBe(2);
+    expect(reported).toEqual(["updates.upstream_feed_status"]);
     clock += 60 * 60_000;
-    expect(await readInNewIsolate()).not.toHaveProperty("rateLimitReported");
+    expect(await feedFromNewIsolate()).toBe(503);
+    expect(reported).toHaveLength(2);
 
     // A 404 after a good copy is reused while fresh (no repeat GitHub reads), and a
     // later 429 still answers with the good copy, never the 404.

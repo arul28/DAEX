@@ -594,9 +594,10 @@ async function askToAdd(
       const stored = await deps.registry.setSecret(
         { server: saved.name, field: secret.field, name: secret.name },
         mcpCatalogueSecretValue(catalogue, secret.name, value),
+        // Named here: the server is not in the list yet, so the registry cannot look its scope up.
+        { where: saved.where ?? null },
       );
-      // A refusal (the server was removed on another computer) is an answer, not a defect.
-      if (!stored.ok) throw "rejected" in stored ? new AdeExpectedError(stored.message, "user") : new Error(stored.message);
+      if (!stored.ok) throw new Error(stored.message);
       typed.add(secret.questionId);
     }
     const next = addMcpRegistryServer(current.servers, saved);
