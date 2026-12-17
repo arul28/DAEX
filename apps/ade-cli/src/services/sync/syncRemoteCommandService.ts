@@ -2956,7 +2956,11 @@ async function listRemoteWorkSessions(
   args: SyncRemoteCommandServiceArgs,
   filters: ListSessionsArgs,
 ) {
-  if (filters.excludeSettledSubagents === true && !filters.laneId && !filters.chatSessionId) {
+  if (
+    (filters.excludeSettledSubagents === true || filters.settledOnly === true || Boolean(filters.settledBefore))
+    && !filters.laneId
+    && !filters.chatSessionId
+  ) {
     ensureSpawnLineageIndexed(args, { includeArchived: filters.includeArchived });
   }
   let sessions = args.ptyService.enrichSessions(args.sessionService.list(filters));

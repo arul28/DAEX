@@ -569,6 +569,13 @@ export type TerminalSessionSummary = {
    * older hosts or when 0.
    */
   settledSubagentCount?: number;
+  /**
+   * True when this settled parent row was pulled into a capped Work page only
+   * to keep an active/in-page subagent nested (`rescueTruncatedSubagentParents`).
+   * Excluded from keyset cursor calculation so "Show older settled" resumes
+   * from the true page boundary rather than skipping intermediate history.
+   */
+  rescuedSubagentParent?: boolean;
   /** The chat's side chat (`shared/sideChat.ts`), while it has one. Drives the session card's side-chat mark. */
   sideChatSessionId?: string;
   /** How far that side chat is behind the chat (`AgentChatSessionSummary.sideChatTurnsBehind`). */

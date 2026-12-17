@@ -3205,7 +3205,7 @@ struct WorkRootListScreen: View, Equatable {
               }
               Text(inputs.workLoadingMoreSettledSessions ? "Loading older…" : "Show older settled")
                 .font(.caption.weight(.medium))
-                .foregroundStyle(ADEColor.secondaryText)
+                .foregroundStyle(ADEColor.textSecondary)
             }
             .frame(maxWidth: .infinity)
             .padding(.vertical, 8)

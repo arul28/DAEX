@@ -1252,13 +1252,25 @@ final class DatabaseService {
     return decodeJson(row.detailJson, as: LaneDetailPayload.self)
   }
 
+  enum TerminalSessionPruneScope {
+    case all
+    case unarchivedOnly
+    case archivedOnly
+  }
+
   func replaceTerminalSessions(
     _ sessions: [TerminalSessionSummary],
     expectedProjectId: String? = nil,
-    pruneAbsent: Bool = true
+    pruneAbsent: Bool = true,
+    pruneScope: TerminalSessionPruneScope = .all
   ) throws {
     try withLock {
-      try replaceTerminalSessionsLocked(sessions, expectedProjectId: expectedProjectId, pruneAbsent: pruneAbsent)
+      try replaceTerminalSessionsLocked(
+        sessions,
+        expectedProjectId: expectedProjectId,
+        pruneAbsent: pruneAbsent,
+        pruneScope: pruneScope
+      )
     }
   }
 
@@ -1267,7 +1279,8 @@ final class DatabaseService {
     expectedProjectId: String? = nil,
     /// False for a partial list (a first connect's head rows): rows it does
     /// not name are kept, with their deltas, checkpoints and links.
-    pruneAbsent: Bool = true
+    pruneAbsent: Bool = true,
+    pruneScope: TerminalSessionPruneScope = .all
   ) throws {
     guard db != nil else { return }
     guard let projectId = currentProjectIdLocked() else {
@@ -1304,7 +1317,16 @@ final class DatabaseService {
       if !sessionIds.isEmpty {
         try prepareTemporaryIdTable(named: "temp_hydrated_session_ids", ids: sessionIds)
       }
-      if pruneAbsent, hasTable(named: "session_deltas") {
+      let pruneArchiveFilterSql: String
+      switch pruneScope {
+      case .all:
+        pruneArchiveFilterSql = ""
+      case .unarchivedOnly:
+        pruneArchiveFilterSql = " and terminal_sessions.archived_at is null"
+      case .archivedOnly:
+        pruneArchiveFilterSql = " and terminal_sessions.archived_at is not null"
+      }
+      if pruneAbsent, pruneScope != .archivedOnly, hasTable(named: "session_deltas") {
         _ = try execute("delete from session_deltas where project_id = ?") { statement in
           try bindText(projectId, to: statement, index: 1)
         }
@@ -1321,7 +1343,7 @@ final class DatabaseService {
                   select 1
                     from temp_project_lane_ids project_lanes
                    where project_lanes.id = terminal_sessions.lane_id
-                )
+                )\(pruneArchiveFilterSql)
              )
           """)
         } else {
@@ -1336,7 +1358,7 @@ final class DatabaseService {
                     select 1
                       from temp_project_lane_ids project_lanes
                      where project_lanes.id = terminal_sessions.lane_id
-                  )
+                  )\(pruneArchiveFilterSql)
                )
                and not exists (
                  select 1
@@ -1358,7 +1380,7 @@ final class DatabaseService {
                   select 1
                     from temp_project_lane_ids project_lanes
                    where project_lanes.id = terminal_sessions.lane_id
-                )
+                )\(pruneArchiveFilterSql)
              )
           """)
         } else {
@@ -1373,7 +1395,7 @@ final class DatabaseService {
                     select 1
                       from temp_project_lane_ids project_lanes
                      where project_lanes.id = terminal_sessions.lane_id
-                  )
+                  )\(pruneArchiveFilterSql)
                )
                and not exists (
                  select 1
@@ -1610,7 +1632,7 @@ final class DatabaseService {
              select 1
                from temp_project_lane_ids project_lanes
               where project_lanes.id = terminal_sessions.lane_id
-           )
+           )\(pruneArchiveFilterSql)
         """)
       } else {
         try exec("""
@@ -1619,7 +1641,7 @@ final class DatabaseService {
              select 1
                from temp_project_lane_ids project_lanes
               where project_lanes.id = terminal_sessions.lane_id
-           )
+           )\(pruneArchiveFilterSql)
              and not exists (
              select 1
                from temp_hydrated_session_ids hydrated
@@ -2231,7 +2253,7 @@ final class DatabaseService {
         left join lanes l on l.id = s.lane_id
        where l.project_id = ?
        order by s.started_at desc
-       limit 200
+       limit 600
     """
 
     return query(sql, bind: { [self] statement in

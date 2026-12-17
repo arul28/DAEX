@@ -1318,6 +1318,13 @@ export function createSessionService({
     return counts;
   };
 
+  const HIDDEN_CHAT_EXCLUSION_SQL = `not exists (
+    select 1
+    from session_spawn_lineage slh
+    where slh.session_id = s.id
+      and slh.is_hidden = 1
+  )`;
+
   const SETTLED_NESTED_SUBAGENT_EXCLUSION_SQL = `not (
     coalesce(s.settle_override, '') != 'active'
     and s.attention_requested_at is null
@@ -1356,6 +1363,8 @@ export function createSessionService({
     const normalizedSettledBefore = normalizeSettledCursor(settledBefore);
     const trimmedChatSessionId = typeof chatSessionId === "string" ? chatSessionId.trim() : "";
     const rollUpSettledSubagents = excludeSettledSubagents === true && !laneId && !trimmedChatSessionId;
+    const excludeHiddenChatsInSql = !trimmedChatSessionId
+      && (rollUpSettledSubagents || settledOnly === true || Boolean(normalizedSettledBefore));
 
     if (laneId) {
       where.push("s.lane_id = ?");
@@ -1373,6 +1382,7 @@ export function createSessionService({
     }
     if (includeArchived === false) where.push("s.archived_at is null");
     if (openOnly) where.push("s.ended_at is null");
+    if (excludeHiddenChatsInSql) where.push(HIDDEN_CHAT_EXCLUSION_SQL);
 
     const buildSettledCursorWhere = (): { clauses: string[]; values: (string | number | null)[] } => {
       if (!normalizedSettledBefore) return { clauses: [], values: [] };

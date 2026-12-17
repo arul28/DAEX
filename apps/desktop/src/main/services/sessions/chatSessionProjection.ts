@@ -487,8 +487,9 @@ export async function rescueTruncatedSubagentParents(
         if (row.settledAt) rescuedSettledCount = Math.max(0, rescuedSettledCount - 1);
         continue;
       }
-      sessionById.set(row.id, row);
-      rescuedVisible.push(row);
+      const rescuedRow: TerminalSessionSummary = { ...row, rescuedSubagentParent: true };
+      sessionById.set(row.id, rescuedRow);
+      rescuedVisible.push(rescuedRow);
       rescuedIds.add(row.id);
       enqueueIfMissingParent(
         nextFrontier,
@@ -590,7 +591,11 @@ export async function listSessionsWithChatProjection(
   services: ChatProjectionServices,
   args: ListSessionsArgs = {},
 ): Promise<TerminalSessionSummary[]> {
-  if (args.excludeSettledSubagents === true && !args.laneId && !args.chatSessionId) {
+  if (
+    (args.excludeSettledSubagents === true || args.settledOnly === true || Boolean(args.settledBefore))
+    && !args.laneId
+    && !args.chatSessionId
+  ) {
     ensureSpawnLineageIndexed(services, { includeArchived: args.includeArchived });
   }
   const filterLiveStatus = Boolean(args.openOnly && args.status);

@@ -13747,9 +13747,15 @@ final class SyncService: ObservableObject {
     }
   }
 
-  func refreshWorkSessions() async throws {
+  func refreshWorkSessions(clearRetained: Bool = false) async throws {
     let scope = try captureHydrationProjectScope()
     try requireCurrentHydrationProjectScope(scope)
+    if clearRetained {
+      workExtraRetainedSessions.removeAll()
+      workExtraRetainedSessionOrder.removeAll()
+      workHasLoadedOlderSettledPage = false
+      workSettledExhausted = false
+    }
     let statusAttempt = beginDomainHydrationAttempt([.work])
     do {
       // Conditional list: a host that still has the same 200 rows answers
@@ -13906,6 +13912,21 @@ final class SyncService: ObservableObject {
       if partialList || workExtraRetainedSessions.isEmpty {
         sessionsToPersist = sessions
       } else {
+        // Reconcile retained off-page snapshots against the live local DB by PK
+        // so deletes/archives replicated from another device are evicted instead
+        // of resurrected on refresh (without being bounded by `fetchSessions`'s limit).
+        let retainedIds = workExtraRetainedSessionOrder
+        let existingDbRowsById: [String: TerminalSessionSummary] = await readDatabaseOffMain { db in
+          var found: [String: TerminalSessionSummary] = [:]
+          found.reserveCapacity(retainedIds.count)
+          for id in retainedIds {
+            if let row = db.fetchSession(id: id) {
+              found[id] = row
+            }
+          }
+          return found
+        }
+        try requireCurrentHydrationProjectScope(scope)
         let freshIds = Set(sessions.map(\.id))
         var merged = sessions
         for extraId in workExtraRetainedSessionOrder {
@@ -13913,8 +13934,15 @@ final class SyncService: ObservableObject {
           if freshIds.contains(extraId) {
             // Fresh list now includes this row directly: drop duplicate retained copy.
             evictWorkExtraRetainedSession(id: extraId)
+          } else if let dbRow = existingDbRowsById[extraId] {
+            if dbRow.archivedAt != nil {
+              evictWorkExtraRetainedSession(id: extraId)
+            } else {
+              merged.append(extraRow)
+            }
           } else {
-            merged.append(extraRow)
+            // Row was removed from the local replica (e.g. deleted remotely): do not resurrect.
+            evictWorkExtraRetainedSession(id: extraId)
           }
         }
         sessionsToPersist = merged
@@ -13933,7 +13961,12 @@ final class SyncService: ObservableObject {
         )
       }
       try requireCurrentHydrationProjectScope(scope)
-      try database.replaceTerminalSessions(sessionsToPersist, expectedProjectId: scope.projectId, pruneAbsent: !partialList)
+      try database.replaceTerminalSessions(
+        sessionsToPersist,
+        expectedProjectId: scope.projectId,
+        pruneAbsent: !partialList,
+        pruneScope: .unarchivedOnly
+      )
       finishDomainHydrationAttempt(statusAttempt, phase: .ready)
     } catch is CancellationError {
       restoreDomainStatusesAfterCancelledAttempt(statusAttempt)
@@ -15444,8 +15477,10 @@ final class SyncService: ObservableObject {
   }
 
   private func workSettledCursorPayload(from rows: [TerminalSessionSummary]) -> [String: Any]? {
-    let settled = rows.filter { !($0.settledAt?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true) }
-    guard let oldest = settled.min(by: { lhs, rhs in
+    let allSettled = rows.filter { !($0.settledAt?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true) }
+    let regularSettled = allSettled.filter { $0.rescuedSubagentParent != true }
+    let candidates = regularSettled.isEmpty ? allSettled : regularSettled
+    guard let oldest = candidates.min(by: { lhs, rhs in
       compareSettledCursorValues(
         lhsSettled: lhs.settledAt ?? "",
         lhsActivity: lhs.lastActivityAt ?? lhs.startedAt,
@@ -15628,10 +15663,27 @@ final class SyncService: ObservableObject {
       try requireCurrentHydrationProjectScope(scope)
       let archived = rows.filter { $0.archivedAt != nil }
       if !archived.isEmpty {
-        // Persist for the Archived filter without pinning into `workExtraRetainedSessions`,
-        // so normal active Work refreshes never resurrect archived rows.
-        await retainExtraWorkSessions(archived, scope: scope, retainAcrossRefreshes: false)
+        await ensureMissingLanesHydrated(for: archived, scope: scope)
+        try requireCurrentHydrationProjectScope(scope)
       }
+      for row in archived {
+        evictWorkExtraRetainedSession(id: row.id)
+        if let key = row.parentIdentityKey?.trimmingCharacters(in: .whitespacesAndNewlines), !key.isEmpty {
+          sessionParentIdentityKeys[row.id] = key
+        }
+        if let botId = row.parentBotId {
+          sessionParentBotIds[row.id] = botId
+        }
+      }
+      // Replace only the archived partition so stale/unarchived/deleted archived
+      // rows are pruned without touching active or settled Work rows.
+      try? database.replaceTerminalSessions(
+        archived,
+        expectedProjectId: scope.projectId,
+        pruneAbsent: true,
+        pruneScope: .archivedOnly
+      )
+      localStateRevision += 1
     } catch {
       // Best-effort archived load.
     }
@@ -22162,6 +22214,7 @@ final class SyncService: ObservableObject {
       targetProjectId: scope.projectId,
       targetProjectRootPath: scope.rootPath
     )
+    evictWorkExtraRetainedSession(id: sessionId.trimmingCharacters(in: .whitespacesAndNewlines))
   }
 
   func unarchiveChatSession(sessionId: String) async throws {
@@ -22172,6 +22225,7 @@ final class SyncService: ObservableObject {
       targetProjectId: scope.projectId,
       targetProjectRootPath: scope.rootPath
     )
+    evictWorkExtraRetainedSession(id: sessionId.trimmingCharacters(in: .whitespacesAndNewlines))
   }
 
   func deleteChatSession(sessionId: String) async throws {
@@ -22182,6 +22236,7 @@ final class SyncService: ObservableObject {
       targetProjectId: scope.projectId,
       targetProjectRootPath: scope.rootPath
     )
+    evictWorkExtraRetainedSession(id: sessionId.trimmingCharacters(in: .whitespacesAndNewlines))
   }
 
   /// The artifact a file read names, by id, stored uri or path.
@@ -34022,6 +34077,9 @@ extension SyncService {
       targetProjectId: foreign ? project.id : nil,
       targetProjectRootPath: foreign ? project.rootPath : nil
     )
+    if !foreign, action == "chat.delete" || action == "chat.archive" || action == "chat.unarchive" {
+      evictWorkExtraRetainedSession(id: sessionId.trimmingCharacters(in: .whitespacesAndNewlines))
+    }
     requestRosterSnapshot()
   }
 }

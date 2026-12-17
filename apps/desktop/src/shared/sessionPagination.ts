@@ -5,6 +5,7 @@ export type SettledRecencyRow = {
   settledAt?: string | null;
   lastActivityAt?: string | null;
   startedAt: string;
+  rescuedSubagentParent?: boolean;
 };
 
 export type ResolvedSessionPageLimits = {
@@ -92,16 +93,24 @@ export function compareSettledRecencyAsc(left: SettledRecencyRow, right: Settled
   return compareSettledRecencyDesc(right, left);
 }
 
-/** Cursor of the oldest settled row in `rows`, or null when none is settled. */
+/**
+ * Cursor of the oldest settled row in `rows`, or null when none is settled.
+ * Skips rows pulled in solely as rescued subagent parents so pagination
+ * continues from the true page cutoff without skipping intermediate history.
+ */
 export function oldestSettledSessionCursor(
   rows: readonly SettledRecencyRow[],
 ): SettledSessionCursor | null {
-  let oldest: SettledRecencyRow | null = null;
+  let oldestRegular: SettledRecencyRow | null = null;
+  let oldestAny: SettledRecencyRow | null = null;
   for (const row of rows) {
     if (!row.settledAt?.trim()) continue;
-    if (!oldest || compareSettledRecencyDesc(row, oldest) > 0) oldest = row;
+    if (!oldestAny || compareSettledRecencyDesc(row, oldestAny) > 0) oldestAny = row;
+    if (row.rescuedSubagentParent) continue;
+    if (!oldestRegular || compareSettledRecencyDesc(row, oldestRegular) > 0) oldestRegular = row;
   }
-  return oldest ? settledCursorOfRow(oldest) : null;
+  const chosen = oldestRegular ?? oldestAny;
+  return chosen ? settledCursorOfRow(chosen) : null;
 }
 
 /** True when `candidate` is strictly older than `previous` in settled recency order. */

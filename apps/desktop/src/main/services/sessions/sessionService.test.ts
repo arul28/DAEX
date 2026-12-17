@@ -1042,6 +1042,8 @@ describe("sessionService resume metadata", () => {
     // Hidden CTO parent on lane-1: its settled subagent must stay visible (never hidden under an invisible parent)
     seedChat("cto-hidden", "lane-1", "2026-03-17T05:00:00.000Z", null);
     seedChat("cto-child-settled", "lane-1", "2026-03-17T06:30:00.000Z", "2026-03-17T09:30:00.000Z");
+    // Hidden settled side chat must be excluded BEFORE SQL LIMIT so it never steals a page slot or triggers a short page.
+    seedChat("side-chat-hidden", "lane-1", "2026-03-17T09:50:00.000Z", "2026-03-17T10:04:00.000Z");
     // Older top-level settled chat on page 2
     seedChat("older-top", "lane-2", "2026-03-17T06:00:00.000Z", "2026-03-17T09:00:00.000Z");
 
@@ -1054,6 +1056,7 @@ describe("sessionService resume metadata", () => {
       ["orphan-sub", { orchestrationParentSessionId: "archived-parent", spawnKind: "subagent" }],
       ["cto-hidden", { orchestrationParentSessionId: null, spawnKind: null, isHidden: true }],
       ["cto-child-settled", { orchestrationParentSessionId: "cto-hidden", spawnKind: "subagent" }],
+      ["side-chat-hidden", { orchestrationParentSessionId: null, spawnKind: null, isHidden: true }],
     ]);
 
     const chatServices = {
@@ -1086,6 +1089,8 @@ describe("sessionService resume metadata", () => {
     expect(page1Ids).toContain("live-sub-a");
     expect(page1Ids).toContain("parent-a");
     expect(page1Ids).toContain("cross-lane-sub");
+    expect(page1Ids).not.toContain("side-chat-hidden");
+    expect(page1Ids).not.toContain("cto-hidden");
     expect(page1Ids).not.toContain("sub-a1");
     expect(page1Ids).not.toContain("sub-a2");
     expect(page1Ids).not.toContain("grandchild-a1");
