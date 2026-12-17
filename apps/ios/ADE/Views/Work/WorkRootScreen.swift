@@ -2517,7 +2517,7 @@ struct WorkRootListScreen: View, Equatable {
             .listRowInsets(EdgeInsets(top: 6, leading: 16, bottom: 6, trailing: 16))
             .listRowBackground(Color.clear)
             .listRowSeparator(.hidden)
-            .task(id: inputs.activeProjectId) {
+            .task(id: "\(inputs.activeProjectId ?? "")|\(inputs.isLive)") {
               await syncService.loadArchivedWorkSessions()
             }
           }

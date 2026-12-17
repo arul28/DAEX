@@ -1040,8 +1040,8 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
   const pendingOptimisticSessionsRef = useRef<Map<string, PendingOptimisticSession>>(new Map());
   /** Local sessions fetched on demand (older than the active settled page), LRU-capped. */
   const hydratedLocalSessionsRef = useRef<Map<string, TerminalSessionSummary>>(new Map());
-  /** True after the Work list was hidden so retained hydrated rows are revalidated on return. */
-  const needsHydratedRevalidationRef = useRef(false);
+  /** Retained hydrated IDs queued for authoritative revalidation after Work returns from hidden. */
+  const pendingHydratedRevalidationIdsRef = useRef<Set<string>>(new Set());
   /** Older settled top-level local sessions loaded progressively via "Load older". */
   const olderLocalSettledRef = useRef<Map<string, TerminalSessionSummary>>(new Map());
   const localSettledPagingEpochRef = useRef(0);
@@ -2237,12 +2237,13 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
           openTabIdsToVerify.push(openId);
         }
       }
-      const revalidateHydrated = needsHydratedRevalidationRef.current;
-      if (revalidateHydrated) {
-        needsHydratedRevalidationRef.current = false;
+      const pendingRevalidations = pendingHydratedRevalidationIdsRef.current;
+      if (pendingRevalidations.size > 0) {
         const pageIds = new Set(rows.map((session) => session.id));
-        for (const hydratedId of hydratedLocal.keys()) {
-          if (!pageIds.has(hydratedId) && !openTabIdsToVerify.includes(hydratedId)) {
+        for (const hydratedId of [...pendingRevalidations]) {
+          if (pageIds.has(hydratedId) || !hydratedLocal.has(hydratedId)) {
+            pendingRevalidations.delete(hydratedId);
+          } else if (!openTabIdsToVerify.includes(hydratedId)) {
             openTabIdsToVerify.push(hydratedId);
           }
         }
@@ -2274,7 +2275,9 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
       if (openTabIdsToVerify.length > 0 && typeof window.ade?.sessions?.get === "function" && tabCopyPinRef.current) {
         const verifyPin = tabCopyPinRef.current;
         for (const verifyId of openTabIdsToVerify) {
-          const verifyGen = sessionHydrationGenRef.current.get(verifyId) ?? 0;
+          // Bump per-session generation so an older out-of-order verify read
+          // can never overwrite a newer verify or delete result.
+          const verifyGen = bumpSessionHydrationGen(verifyId);
           void Promise.resolve(window.ade.sessions.get(verifyId, verifyPin, { authoritative: true }))
             .then((fresh) => {
               if (
@@ -2285,6 +2288,7 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
               ) {
                 return;
               }
+              pendingHydratedRevalidationIdsRef.current.delete(verifyId);
               if (!fresh || fresh.archivedAt) {
                 hydratedLocalSessionsRef.current.delete(verifyId);
                 setHostSessions((prev) => prev.filter((item) => item.id !== verifyId));
@@ -2294,7 +2298,7 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
               }
             })
             .catch(() => {
-              // Keep open tab on transient verification failure.
+              // Keep open tab and keep ID in pendingHydratedRevalidationIdsRef for retry on next refresh.
             });
         }
       }
@@ -2367,7 +2371,7 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
           .then(queued.deferred.resolve, queued.deferred.reject);
       }
     }
-  }, [appStore]);
+  }, [appStore, bumpSessionHydrationGen]);
 
   const upsertOptimisticChatSession = useCallback((session: AgentChatSession) => {
     const laneName = lanes.find((lane) => lane.id === session.laneId)?.name ?? session.laneId;
@@ -2591,6 +2595,7 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
     partiallyAppliedUrlFilterKeyRef.current = null;
     pendingOptimisticSessionsRef.current.clear();
     hydratedLocalSessionsRef.current.clear();
+    pendingHydratedRevalidationIdsRef.current.clear();
     olderLocalSettledRef.current.clear();
     localSettledPagingEpochRef.current += 1;
     localSettledCursorRef.current = null;
@@ -2662,6 +2667,7 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
     hasLoadedOnceRef.current = false;
     hasAuthoritativeSessionsRef.current = false;
     hydratedLocalSessionsRef.current.clear();
+    pendingHydratedRevalidationIdsRef.current.clear();
     olderLocalSettledRef.current.clear();
     localSettledPagingEpochRef.current += 1;
     localSettledCursorRef.current = null;
@@ -2710,10 +2716,10 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
       backgroundRefreshTimerRef.current = null;
     }
     // `sessions.onChanged` unsubscribes while the Work list is hidden, so clear
-    // older paged rows and mark hydrated rows for revalidation when Work returns.
+    // older paged rows and queue hydrated rows for revalidation when Work returns.
     localSettledPagingEpochRef.current += 1;
-    if (hydratedLocalSessionsRef.current.size > 0) {
-      needsHydratedRevalidationRef.current = true;
+    for (const hydratedId of hydratedLocalSessionsRef.current.keys()) {
+      pendingHydratedRevalidationIdsRef.current.add(hydratedId);
     }
     if (olderLocalSettledRef.current.size > 0) {
       olderLocalSettledRef.current.clear();

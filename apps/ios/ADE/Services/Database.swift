@@ -2258,7 +2258,7 @@ final class DatabaseService {
               join lanes l on l.id = s.lane_id
              where l.project_id = ? and s.archived_at is null
              order by s.started_at desc
-             limit 600
+             limit 800
           )
           union all
           select id from (
@@ -2267,7 +2267,7 @@ final class DatabaseService {
               join lanes l on l.id = s.lane_id
              where l.project_id = ? and s.archived_at is not null
              order by s.started_at desc
-             limit 200
+             limit 500
           )
         ) picked
         join terminal_sessions s on s.id = picked.id

@@ -1362,13 +1362,13 @@ export function createSessionService({
       select 1
       from session_spawn_lineage sl
       join terminal_sessions p on p.id = sl.orchestration_parent_session_id
-      left join session_spawn_lineage psl on psl.session_id = p.id
+      join session_spawn_lineage psl on psl.session_id = p.id
       where sl.session_id = s.id
         and sl.spawn_kind = 'subagent'
         and p.id != s.id
         and p.archived_at is null
         and p.lane_id = s.lane_id
-        and coalesce(psl.is_hidden, 0) = 0
+        and psl.is_hidden = 0
         and (lower(coalesce(p.tool_type, '')) = 'cursor' or lower(coalesce(p.tool_type, '')) like '%-chat')
     )
   )`;

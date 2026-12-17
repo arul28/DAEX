@@ -15667,11 +15667,49 @@ final class SyncService: ObservableObject {
       guard workLoadingMoreSettledToken == requestToken else { return }
       let settledPage = page.filter { !($0.settledAt?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true) && $0.archivedAt == nil }
       if !settledPage.isEmpty {
-        // Retain every row returned by this older page (even rows currently in
-        // SQLite) so they survive future bounded page-1 refreshes if they slip
-        // past rank 60.
-        let persisted = await retainExtraWorkSessions(settledPage, scope: scope, retainAcrossRefreshes: true)
-        guard persisted, workLoadingMoreSettledToken == requestToken else { return }
+        // Check which rows already exist in SQLite by PK so we insert genuinely
+        // missing rows without overwriting newer local edits (e.g. renames) on
+        // existing rows, while still retaining every page row across refreshes.
+        let pageIds = settledPage.map(\.id)
+        let existingById: [String: TerminalSessionSummary] = await readDatabaseOffMain { db in
+          var found: [String: TerminalSessionSummary] = [:]
+          found.reserveCapacity(pageIds.count)
+          for id in pageIds {
+            if let row = db.fetchSession(id: id) {
+              found[id] = row
+            }
+          }
+          return found
+        }
+        try requireCurrentHydrationProjectScope(scope)
+        guard workLoadingMoreSettledToken == requestToken else { return }
+        let missingRows = settledPage.filter { existingById[$0.id] == nil }
+        if !missingRows.isEmpty {
+          let persisted = await retainExtraWorkSessions(missingRows, scope: scope, retainAcrossRefreshes: true)
+          guard persisted, workLoadingMoreSettledToken == requestToken else { return }
+        }
+        // Re-read existing rows after any lane hydration await so we retain
+        // their newest local DB snapshot rather than an older wire copy.
+        let existingRowsToRetain: [TerminalSessionSummary] = settledPage.compactMap { wireRow in
+          guard existingById[wireRow.id] != nil else { return nil }
+          var current = database.fetchSession(id: wireRow.id) ?? wireRow
+          if current.settledSubagentCount == nil { current.settledSubagentCount = wireRow.settledSubagentCount }
+          return current
+        }
+        for row in existingRowsToRetain {
+          if workExtraRetainedSessions[row.id] != nil {
+            workExtraRetainedSessionOrder.removeAll { $0 == row.id }
+          }
+          workExtraRetainedSessions[row.id] = row
+          workExtraRetainedSessionOrder.append(row.id)
+          if let count = row.settledSubagentCount, count > 0 {
+            sessionSettledSubagentCounts[row.id] = count
+          }
+        }
+        while workExtraRetainedSessionOrder.count > maxWorkExtraRetainedSessions {
+          let oldestId = workExtraRetainedSessionOrder.removeFirst()
+          workExtraRetainedSessions.removeValue(forKey: oldestId)
+        }
         workHasLoadedOlderSettledPage = true
       }
       try requireCurrentHydrationProjectScope(scope)
