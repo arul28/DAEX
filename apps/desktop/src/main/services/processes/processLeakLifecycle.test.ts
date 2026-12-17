@@ -300,6 +300,7 @@ describe("process leak ownership, lane reaper, and orphan sweeper", () => {
       readState: () => ({} as never),
       writeState: () => {},
       appVersion: "1.2.147",
+      platform: "darwin",
       env: {},
     });
     expect(outcomeScratch).toBe("disabled");
