@@ -4,6 +4,8 @@ import { machineVersionsDrift } from "../../desktop/src/shared/machineVersions";
 import { BRAND } from "../../desktop/src/shared/brand";
 import { USER_BROWSER_TARGET_PREFIX } from "../../desktop/src/shared/userBrowserLabels";
 import { IOS_SIMULATOR_ACTION_NOT_COMPARED_REASON } from "../../desktop/src/shared/types/iosSimulator";
+import { httpAuthChallengeTarget } from "../../desktop/src/shared/types/builtInBrowser";
+import type { LaneScreenOpenResult } from "../../desktop/src/shared/types/macDesktop";
 import { proofCitationMarkdown } from "../../desktop/src/shared/proofCitation";
 import { displayClusters, padDisplayEnd, terminalDisplayWidth } from "./lib/displayWidth";
 import { asString } from "./lib/cliRequest";
@@ -376,14 +378,30 @@ export function formatActionAnswerLines(
   return [hit, effectLine, `next: ${nextReason}${nextCommand ? ` — run: ${nextCommand}` : ""}`];
 }
 
-// Omit credentials, arbitrary query strings and fragments from link hints.
+const SECRET_LINK_PARAM_RE = /(?:token|key|secret|auth|password|passwd|pwd|code|sig|signature|session|cookie|jwt)/i;
+
+// Omit credentials and secret-bearing query params/fragments while preserving
+// navigation query params and non-secret anchor/router fragments.
 function linkHint(href: unknown): string | null {
   if (typeof href !== "string") return null;
   try {
     const url = new URL(href);
     if (url.protocol !== "https:" && url.protocol !== "http:") return null;
-    const id = url.searchParams.get("id");
-    return url.host + url.pathname + (id && /^\d{1,16}$/.test(id) ? "?id=" + id : "");
+    const safeParams: string[] = [];
+    let queryLen = 0;
+    for (const [key, value] of url.searchParams.entries()) {
+      if (SECRET_LINK_PARAM_RE.test(key) || SECRET_LINK_PARAM_RE.test(value) || value.length > 64) continue;
+      const pair = `${key}=${value}`;
+      if (queryLen + pair.length > 80) break;
+      safeParams.push(pair);
+      queryLen += pair.length + 1;
+    }
+    const query = safeParams.length ? `?${safeParams.join("&")}` : "";
+    const rawHash = url.hash.startsWith("#") ? url.hash.slice(1) : "";
+    const safeHash = rawHash && !SECRET_LINK_PARAM_RE.test(rawHash) && rawHash.length <= 64
+      ? `#${rawHash}`
+      : "";
+    return `${url.host}${url.pathname}${query}${safeHash}`;
   } catch {
     return null;
   }
@@ -395,21 +413,28 @@ function webScale(observation: JsonObject | null) {
 
 /** The rows of a DOM element list, shared by the browser and App Control. */
 function domElementTable(elements: JsonObject[]): string {
+  const hasContext = elements.some((element) => Boolean(asString(element.context)));
   const rows = elements.map((element) => {
     const center = firstRecord(element, ["center"]);
     const x = typeof center?.x === "number" ? Math.round(center.x) : "";
     const y = typeof center?.y === "number" ? Math.round(center.y) : "";
-    return [
+    const base = [
       element.index,
       element.handle,
       element.role ?? element.tagName,
       element.label ?? element.text ?? element.value,
+    ];
+    if (hasContext) base.push(asString(element.context) ?? "");
+    base.push(
       x === "" || y === "" ? "" : `${x},${y}`,
       linkHint(element.href) ?? element.selector,
-    ];
+    );
+    return base;
   });
   return renderTable(
-    ["#", "handle", "role/tag", "label", "center", "href / selector"],
+    hasContext
+      ? ["#", "handle", "role/tag", "label", "context", "center", "href / selector"]
+      : ["#", "handle", "role/tag", "label", "center", "href / selector"],
     rows,
     "(no DOM elements)",
     { fullColumns: ["handle"] },
@@ -465,14 +490,14 @@ export function formatAppControlObservation(value: unknown, action = false): str
   const dom = observation ? firstRecord(observation, ["dom"]) : null;
   const elements = firstArray(dom ?? {}, ["elements"]);
   const header = renderKeyValues(BRAND.NAME + (action ? " App Control action" : " App Control observation"), [
-    ["ok", result.ok ?? true],
+    ["ok", result.ok === false ? false : null],
     ["action", trace?.action],
     ["url", observation?.url],
     ["title", observation?.title],
     ["image", observation?.filePath ?? observation?.relativePath],
     ["screenshotScale", webScale(observation)],
     ["element map", firstRecord(observation ?? {}, ["elementMap"])?.filePath],
-    ["trace", trace?.id],
+    ["trace", action ? null : trace?.id],
     [
       "dom elements",
       dom ? `${elements.length}/${dom.elementCount ?? elements.length}` : null,
@@ -501,7 +526,7 @@ export function formatAppleAction(value: unknown, action: string): string {
     ...lines,
     "",
     renderKeyValues(`${BRAND.NAME} Apple device action`, [
-      ["ok", result.ok ?? true],
+      ["ok", result.ok === false ? false : null],
       ["action", asString(result.action) ?? action],
       ["matches", typeof result.matchCount === "number" && result.matchCount > 1 ? result.matchCount : null],
       ["held", typeof result.durationMs === "number" ? `${result.durationMs} ms` : null],
@@ -521,16 +546,19 @@ export function formatBrowserObservation(value: unknown, action = false): string
   const status = firstRecord(result, ["status"]);
   const trace = firstRecord(result, ["trace"]);
   const session = firstRecord(result, ["session"]);
-  const cleanup = firstRecord(observation, ["cleanup"]);
   const dom = firstRecord(observation, ["dom"]);
   const elementMap = firstRecord(observation, ["elementMap"]);
   const diagnostics = firstRecord(observation, ["diagnostics"]);
   const consoleDiagnostics = firstArray(diagnostics ?? {}, ["console"]);
   const networkDiagnostics = firstArray(diagnostics ?? {}, ["network"]);
   const elements = firstArray(dom ?? {}, ["elements"]);
+  const traceStatus = asString(trace?.status);
+  const pendingRequests = typeof diagnostics?.pendingRequestCount === "number" && diagnostics.pendingRequestCount > 0
+    ? diagnostics.pendingRequestCount
+    : null;
   const header = renderKeyValues(`${BRAND.NAME} browser observation`, [
-    ["ok", result.ok ?? true],
-    ["session", session?.id ?? observation.sessionId ?? trace?.sessionId],
+    ["ok", result.ok === false ? false : null],
+    ["session", action ? null : session?.id ?? observation.sessionId ?? trace?.sessionId],
     ["tab", observation.tabId ?? status?.activeTabId],
     ["url", observation.url ?? status?.url],
     ["title", observation.title ?? status?.title],
@@ -540,17 +568,17 @@ export function formatBrowserObservation(value: unknown, action = false): string
     ["element map", elementMap?.filePath ?? elementMap?.relativePath],
     [
       "size",
-      observation.width && observation.height
+      !action && observation.width && observation.height
         ? `${observation.width}x${observation.height}`
         : null,
     ],
-    ["captured", observation.capturedAt],
-    ["tab owner lane", observation.ownerLaneId ?? status?.ownerLaneId],
-    ["tab owner chat", observation.ownerChatSessionId ?? status?.ownerChatSessionId],
-    ["trace", trace?.id],
-    ["trace status", trace?.status],
+    ["captured", action ? null : observation.capturedAt],
+    ["tab owner lane", action ? null : observation.ownerLaneId ?? status?.ownerLaneId],
+    ["tab owner chat", action ? null : observation.ownerChatSessionId ?? status?.ownerChatSessionId],
+    ["trace", action ? null : trace?.id],
+    ["trace status", traceStatus && traceStatus !== "ok" && traceStatus !== "completed" ? traceStatus : null],
     ["trace error", trace?.error],
-    ["pending requests", diagnostics?.pendingRequestCount],
+    ["pending requests", pendingRequests],
     ["console issues", consoleDiagnostics.length || null],
     ["network issues", networkDiagnostics.length || null],
     [
@@ -559,13 +587,6 @@ export function formatBrowserObservation(value: unknown, action = false): string
         ? `${elements.length}/${dom.elementCount ?? elements.length}`
         : null,
     ],
-    [
-      "scratch kept",
-      cleanup
-        ? `${cleanup.keptCount ?? "?"}/${cleanup.keepCount ?? "?"}`
-        : null,
-    ],
-    ["scratch deleted", cleanup?.deletedCount],
   ]);
   const sections = [header];
   // A full sentence with two commands in it: its own line, where a key/value
@@ -606,6 +627,288 @@ export function formatBrowserObservation(value: unknown, action = false): string
     );
   }
   return sections.join("\n");
+}
+
+/** The chat's attachment to the user's own browser, as `browser status` shows it. */
+function formatUserBrowserStatus(userBrowser: JsonObject): string {
+  const tab = firstRecord(userBrowser, ["tab"]);
+  const available = firstArray(userBrowser, ["available"]);
+  const rows: Array<[string, unknown]> = userBrowser.attached === true
+    ? [
+      ["attached", `${asString(userBrowser.browserLabel) ?? "browser"} on ${asString(userBrowser.machine) ?? "this computer"}`],
+      ["tab", tab?.title],
+      ["url", tab?.url],
+      ["since", userBrowser.attachedAt],
+    ]
+    : [
+      ["attached", `no — this chat uses ${BRAND.NAME}'s browser`],
+      [
+        "remote debugging on",
+        available.filter((entry) => entry.remoteDebugging === true).map((entry) => entry.label).join(", ") || "none",
+      ],
+    ];
+  return renderKeyValues("Your browser", rows);
+}
+
+/** Shared by `cli.ts` and the fast path for `browser status|tabs|open|close`. */
+export function formatBrowserStatus(value: unknown, compactActionLabel?: string): string {
+  const status = isRecord(value) ? value : {};
+  const userBrowser = firstRecord(status, ["userBrowser"]);
+  if (userBrowser) {
+    const { userBrowser: _userBrowser, builtInUnavailable, ...builtIn } = status;
+    const unavailable = asString(builtInUnavailable);
+    const rest = unavailable
+      ? `${BRAND.NAME} browser: ${unavailable}`
+      : Object.keys(builtIn).length ? formatBrowserStatus(builtIn) : "";
+    return [formatUserBrowserStatus(userBrowser), ...(rest ? ["", rest] : [])].join("\n");
+  }
+  if (status.status === "forwarded_to_desktop") {
+    const desktop = asString(status.desktopLabel);
+    const reason = asString(status.reason);
+    const nextStep = asString(status.nextStep);
+    const noLaneToPin = Boolean(nextStep && !nextStep.startsWith("Or "));
+    return renderKeyValues(`${BRAND.NAME} browser`, [
+      ["url", status.url],
+      [
+        "opened",
+        status.awaitingApproval === true
+          ? `waiting for approval on ${desktop ?? "the attached desktop"} — reaching this port needs a yes in ${BRAND.NAME}`
+          : status.acknowledged === true
+            ? `on ${desktop ?? "the attached desktop"} via tunnel`
+            : noLaneToPin
+              ? "no desktop is attached to this machine"
+              : `no desktop is attached to this machine; open ${BRAND.NAME} Desktop with this lane pinned`,
+      ],
+      ["request", status.requestId],
+      ["note", reason],
+      ["screen", asString(status.screenError) ? `could not open it on this lane's screen: ${asString(status.screenError)}` : null],
+      ...(status.acknowledged === true ? [] : [["next", nextStep] as [string, unknown]]),
+    ], ["next"]);
+  }
+  if (status.status === "opened_on_lane_screen") {
+    const opened = status as Partial<LaneScreenOpenResult>;
+    const windows = Array.isArray(opened.windows) ? opened.windows.filter(isRecord) : [];
+    return renderKeyValues(`${BRAND.NAME} browser`, [
+      ["url", status.url],
+      ["opened", `on this lane's own screen (${asString(opened.appName) ?? "browser"}); no ${BRAND.NAME} Desktop took the page`],
+      ["windows", windows.map((window) => asString(window.title) ?? `#${String(window.id)}`).join(", ") || null],
+      ["next", opened.browserAttached === true
+        ? `${BRAND.CLI} browser observe --text, then ${BRAND.CLI} browser click / fill / type on what it lists (this chat drives that page over CDP)`
+        : `${BRAND.CLI} screen observe --text, then ${BRAND.CLI} screen click / type / press on what it lists`],
+    ], ["next"]);
+  }
+  const ownTabs = Array.isArray(status.tabs) ? status.tabs.filter(isRecord) : [];
+  const otherBrowsers = Array.isArray(status.otherBrowsers) ? status.otherBrowsers.filter(isRecord) : [];
+  const tabs = [
+    ...ownTabs,
+    ...otherBrowsers.flatMap((browser) => (Array.isArray(browser.tabs) ? browser.tabs.filter(isRecord) : [])),
+  ];
+  const activeTabId = asString(status.activeTabId);
+  const machineLabel = (machine: unknown): string | null => {
+    if (!isRecord(machine)) return null;
+    const name = asString(machine.name) ?? "?";
+    if (machine.userComputer === true) return `${name} (the user's)`;
+    return machine.here === true ? `${name} (here)` : name;
+  };
+  const usage = (count: unknown, limit: unknown): string => {
+    const tabCount = typeof count === "number" ? count : 0;
+    if (typeof limit !== "number" || limit <= 0) return String(tabCount);
+    return `${tabCount} of ${limit}${tabCount >= limit ? " (full)" : ""}`;
+  };
+  const ownCount = typeof status.tabCount === "number" ? status.tabCount : ownTabs.length;
+  const tabUsage = otherBrowsers.length > 0 || isRecord(status.machine)
+    ? [
+      `${machineLabel(status.machine) ?? "this chat's browser"}: ${usage(ownCount, status.tabLimit)}`,
+      ...otherBrowsers.map((browser) => `${machineLabel(browser.machine) ?? "?"}: ${usage(browser.tabCount, browser.tabLimit)}`),
+    ].join("; ")
+    : typeof status.tabLimit === "number"
+      ? `${ownCount} of ${status.tabLimit}${ownCount >= status.tabLimit ? " — at the limit; close one of your tabs or a free one before opening another" : ""}`
+      : String(ownCount);
+  const idleForTab = (tab: Record<string, unknown>): string | null => {
+    const last = asString(tab.ownerLastActiveAt);
+    if (!last) return null;
+    const elapsed = Date.now() - Date.parse(last);
+    if (!Number.isFinite(elapsed) || elapsed < 60_000) return null;
+    const minutes = Math.round(elapsed / 60_000);
+    return minutes < 60 ? `idle ${minutes}m` : `idle ${Math.round(minutes / 60)}h`;
+  };
+  const callerChatSessionId = process.env.ADE_CHAT_SESSION_ID?.trim() || null;
+  const ownerForTab = (tab: Record<string, unknown>): string => {
+    const id = asString(tab.id) ?? "<id>";
+    const lane = asString(tab.ownerLaneId);
+    const chat = asString(tab.ownerChatSessionId);
+    if (asString(tab.ownerChatSessionId) === callerChatSessionId && callerChatSessionId) {
+      const idle = idleForTab(tab);
+      return idle ? `this chat · ${idle}` : "this chat";
+    }
+    if (tab.claimable === true) {
+      if (chat || lane) return `free (its chat went idle) — daex browser claim --tab ${id}`;
+      return asString(tab.openedBy) === "human" || tab.keptByPerson === true
+        ? `free (the user's tab; ask first) — daex browser claim --tab ${id}`
+        : `free — daex browser claim --tab ${id}`;
+    }
+    const chatTitle = asString(tab.ownerChatTitle);
+    const laneName = asString(tab.ownerLaneName);
+    const holder = [
+      chat ? (chatTitle ? `"${chatTitle}"` : `chat ${chat}`) : null,
+      lane ? `lane ${laneName ?? lane}` : null,
+    ].filter(Boolean).join(" · ");
+    const idle = idleForTab(tab);
+    const text = [holder || (isRecord(tab.handoff) ? "the user (signing in)" : "free"), idle].filter(Boolean).join(" · ");
+    return tab.heldByOtherChat === true ? `${text} (held)` : text;
+  };
+  const openedForTab = (tab: Record<string, unknown>): string => {
+    const by = asString(tab.openedBy);
+    if (by === "chat") {
+      const chat = asString(tab.openedByChatSessionId);
+      if (chat && chat === callerChatSessionId) return "this chat";
+      const title = asString(tab.openedByChatTitle);
+      return title ? `"${title}"` : chat ? `chat ${chat}` : "an agent";
+    }
+    if (by === "human") return "the user";
+    return "";
+  };
+  const signInForTab = (tab: Record<string, unknown>): string => {
+    const profile = asString(tab.isolatedProfile);
+    const base = profile ? `isolated "${profile}"` : "shared";
+    return isRecord(tab.pendingHttpAuth) ? `${base} (sign-in needed)` : base;
+  };
+  const loadFailureForTab = (tab: Record<string, unknown> | null | undefined): string | null => {
+    const failure = isRecord(tab?.loadError) ? tab.loadError : null;
+    return failure ? asString(failure.description) ?? "the page did not load" : null;
+  };
+  const httpSignInForTab = (tab: Record<string, unknown> | null | undefined): string | null => {
+    const challenge = isRecord(tab?.pendingHttpAuth) ? tab.pendingHttpAuth : null;
+    if (!challenge) return null;
+    const target = httpAuthChallengeTarget({
+      isProxy: challenge.isProxy === true,
+      origin: asString(challenge.origin) ?? null,
+      host: asString(challenge.host) ?? "this page",
+      port: typeof challenge.port === "number" ? challenge.port : 0,
+    });
+    const realm = asString(challenge.realm);
+    return `${target}${realm ? ` (realm "${realm}")` : ""} waits for a person to sign in; ask the user, or open another page to cancel`;
+  };
+  const closedTab = isRecord(status.closedTab) ? status.closedTab : null;
+  const closedLine = closedTab
+    ? `closed: ${asString(closedTab.id) ?? "?"}${asString(closedTab.url) ? ` ${asString(closedTab.url)}` : ""} (opened by ${openedForTab(closedTab) || "?"}; held by ${ownerForTab({ ...closedTab, claimable: undefined, heldByOtherChat: undefined }) || "nobody"})`
+    : null;
+  const targetTabId = asString(status.targetTabId)
+    ?? (compactActionLabel ? activeTabId : null);
+  const targetTab = targetTabId ? ownTabs.find((tab) => asString(tab.id) === targetTabId) ?? null : null;
+  const targetVerb = compactActionLabel
+    ? "tab"
+    : status.targetTabCreated === true
+      ? "opened"
+      : "navigated";
+  const targetLine = targetTabId
+    ? `${targetVerb}: ${targetTabId}${
+      asString(targetTab?.url) ? ` ${asString(targetTab?.url)}` : ""
+    }`
+    : null;
+  if (closedLine && !targetLine) {
+    return [
+      closedLine,
+      renderKeyValues(`${BRAND.NAME} browser`, [
+        ["tabs", tabUsage],
+        ["active tab", activeTabId],
+      ]),
+    ].join("\n");
+  }
+  if (targetLine) {
+    const otherTabs = ownTabs.length - (targetTab ? 1 : 0);
+    return [
+      targetLine,
+      "",
+      renderKeyValues(`${BRAND.NAME} browser`, [
+        ["title", targetTab?.title],
+        ["loading", targetTab?.isLoading ?? targetTab?.loading],
+        ["load failed", loadFailureForTab(targetTab)],
+        ["sign-in needed", httpSignInForTab(targetTab)],
+        ["owner", targetTab ? ownerForTab(targetTab) : null],
+        ["sign-in", targetTab ? signInForTab(targetTab) : null],
+        ["other tabs", otherTabs > 0 ? `${otherTabs} (daex browser status lists them)` : null],
+      ], ["sign-in needed"]),
+    ].join("\n");
+  }
+  const route = isRecord(status.route) ? status.route : null;
+  const relevant = tabs.filter((tab) => tab.id === activeTabId || tab.pendingHttpAuth ||
+    (callerChatSessionId && tab.ownerChatSessionId === callerChatSessionId));
+  const listed = tabs.length <= 3 ? tabs : relevant.length ? relevant : tabs.slice(0, 3);
+  const showMachines = listed.some((tab) => isRecord(tab.machine));
+  const pendingSignInSummaries = ownTabs
+    .map((tab) => {
+      const note = httpSignInForTab(tab);
+      if (!note) return null;
+      const tabId = asString(tab.id);
+      return tabId && tabId !== activeTabId ? `${tabId}: ${note}` : note;
+    })
+    .filter((entry): entry is string => entry !== null);
+  const signInNeededSummary = pendingSignInSummaries.length > 0
+    ? pendingSignInSummaries.join("; ")
+    : null;
+  return [
+    ...(closedLine ? [closedLine, ""] : []),
+    renderKeyValues(`${BRAND.NAME} browser`, [
+      ["route", route ? `${machineLabel(route.browser) ?? "?"} — ${asString(route.reason) ?? ""}` : null],
+      ["isolated tabs", route?.isolatedTabs],
+      ["--tab commands", route?.tabCommands],
+      ["fallback", route?.fallback],
+      ["tabs", tabUsage],
+      ["visible", status.visible],
+      ["attached", status.attached],
+      ["active tab", activeTabId],
+      ["url", status.url],
+      ["title", status.title],
+      ["loading", status.isLoading ?? status.loading],
+      ["load failed", loadFailureForTab(ownTabs.find((tab) => asString(tab.id) === activeTabId))],
+      ["sign-in needed", signInNeededSummary],
+      ["back", status.canGoBack],
+      ["forward", status.canGoForward],
+      ["inspecting", status.isInspecting ?? status.inspecting],
+      ["selection", status.hasSelection],
+      ["active tab owner lane", status.ownerLaneId],
+      ["active tab owner chat", status.ownerChatSessionId],
+      ["active tab owner claimed", status.ownerClaimedAt],
+    ], ["route", "isolated tabs", "--tab commands", "fallback", "tabs", "sign-in needed"]),
+    "",
+    renderTable(
+      ["active", "tab", ...(showMachines ? ["machine"] : []), "owner", "opened by", "sign-in", "title", "url"],
+      listed.map((tab) => [
+        asString(tab.id) === activeTabId && ownTabs.includes(tab) ? "*" : "",
+        tab.id,
+        ...(showMachines ? [machineLabel(tab.machine) ?? ""] : []),
+        ownerForTab(tab),
+        openedForTab(tab),
+        signInForTab(tab),
+        tab.title,
+        tab.url,
+      ]),
+      "Browser tabs\n(no browser tabs)",
+      { fullColumns: ["tab", "machine", "owner"] },
+    ),
+    ...(tabs.length > listed.length ? [`${tabs.length - listed.length} more tabs (browser status --json lists all).`] : []),
+    ...(tabs.length > 0
+      ? ["", "Close your own tabs when done. Any agent may close any tab, but check the owner first: prefer this chat's tabs and free ones, leave a tab another chat holds unless the task needs it, and never close a tab the user opened or kept without asking."]
+      : []),
+  ].join("\n");
+}
+
+/** The page text itself, under one line saying which slice of how much it is. */
+export function formatBrowserText(value: unknown): string {
+  const result = isRecord(value) ? value : {};
+  const text = asString(result.text) ?? "";
+  const offset = typeof result.offset === "number" ? result.offset : 0;
+  const total = typeof result.totalChars === "number" ? result.totalChars : text.length;
+  const nextOffset = typeof result.nextOffset === "number" ? result.nextOffset : null;
+  const header = [
+    asString(result.title) ?? asString(result.url) ?? `${BRAND.NAME} browser text`,
+    `chars ${offset}-${offset + text.length} of ${total} (${asString(result.source) ?? "body"})`,
+  ];
+  const footer = nextOffset == null
+    ? []
+    : ["", `(more: daex browser text --offset ${nextOffset}${result.tabId ? ` --tab ${String(result.tabId)}` : ""})`];
+  return [...header, "", text || "(no text on this page)", ...footer].join("\n");
 }
 
 /** `deviceNotice` / `deviceNotices` on an Apple result, as lines. */

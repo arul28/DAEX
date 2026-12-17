@@ -16,10 +16,12 @@ import ObjectiveC.runtime
 /// in `Vendor/serve-sim/VENDORED.md`.
 extension AccessibilityBridge {
     static let maxProbePoints = 600
+    static let maxSearchScanElements = 3000
 
     /// The tree, and which caps cut the walk short (ADE patch): `elements`
-    /// (500 serialized), `depth` (80 levels) or `probe-points` (600 grid
-    /// hit-tests). Empty when the walk saw everything it was looking for.
+    /// (500 serialized, or 3000 scanned during `ax-find`), `depth` (80 levels)
+    /// or `probe-points` (600 grid hit-tests). Empty when the walk saw
+    /// everything it was looking for.
     struct Description {
         let json: Data
         let populated: Bool
@@ -31,6 +33,7 @@ extension AccessibilityBridge {
 
     static let limits: [String: Int] = [
         "elements": maxSerializedElements,
+        "search-scan": maxSearchScanElements,
         "depth": maxSerializationDepth,
         "probe-points": maxProbePoints,
     ]
@@ -501,32 +504,93 @@ extension AccessibilityCoverage {
     }
 }
 
-/// A hint for an unindexed tap. Stop testing the predicate on the first
-/// actionable match. The service still ranks the whole walked tree.
+/// A hint for an unindexed tap (`ax-find`).
+/// - `matches`: actionable match hint that lets a full-screen walk skip the grid.
+/// - `matchesAnyRole`: used when scanning past the 500-element serialization cap
+///   (up to 3,000 nodes) so matching controls deeper in large trees are still
+///   found and serialized without bloating the tree response.
 final class AccessibilitySearch {
+    static let maxExtraMatches = 200
+
     let query: [String: String]
     var found = false
+    var foundExactIdentifier = false
+    var remainingScan: Int
+    var extraMatches: [[String: Any]] = []
 
-    init(_ query: [String: String]) { self.query = query }
+    init(_ query: [String: String], maxScan: Int = AccessibilityBridge.maxSearchScanElements) {
+        self.query = query
+        self.remainingScan = maxScan
+    }
+
+    /// True when the query explicitly requested an `identifier` and this node
+    /// is an enabled, actionable control matching the identifier (and every
+    /// other criterion in the query).
+    func matchesExactIdentifier(_ node: [String: Any]) -> Bool {
+        guard let wantedId = query["identifier"], !wantedId.isEmpty else { return false }
+        guard node["enabled"] as? Bool != false else { return false }
+        guard read(node, "AXUniqueId") == wantedId else { return false }
+        return matches(node)
+    }
+
+    private func read(_ node: [String: Any], _ key: String) -> String {
+        (node[key] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private func normalized(_ value: String) -> String {
+        value.lowercased().split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
+    }
+
+    /// Match any role against the query criteria, used for deep match-only scans
+    /// past `maxSerializedElements` (500) up to `maxSearchScanElements` (3,000).
+    func matchesAnyRole(_ node: [String: Any]) -> Bool {
+        let role = read(node, "type").lowercased()
+        if let type = query["type"], role != type.lowercased() { return false }
+        if let id = query["identifier"], read(node, "AXUniqueId") != id { return false }
+        if let label = query["label"] {
+            let wanted = normalized(label)
+            let actual = normalized(read(node, "AXLabel"))
+            let uniqueId = read(node, "AXUniqueId")
+            let exactOrPrefix: Bool
+            if actual == wanted {
+                exactOrPrefix = true
+            } else if actual.hasPrefix(wanted) {
+                let nextIndex = actual.index(actual.startIndex, offsetBy: wanted.count)
+                if nextIndex == actual.endIndex {
+                    exactOrPrefix = true
+                } else {
+                    let nextChar = actual[nextIndex]
+                    exactOrPrefix = !(nextChar.isLetter || nextChar.isNumber)
+                }
+            } else {
+                exactOrPrefix = uniqueId == label
+            }
+            if !exactOrPrefix { return false }
+        }
+        if let text = query["text"] {
+            let needle = normalized(text)
+            let valueDesc = read(node, "AXValueDescription")
+            let value = valueDesc.isEmpty ? read(node, "AXValue") : valueDesc
+            if !normalized(read(node, "AXLabel")).contains(needle)
+                && !normalized(value).contains(needle) {
+                return false
+            }
+        }
+        return true
+    }
 
     func matches(_ node: [String: Any]) -> Bool {
-        func read(_ key: String) -> String {
-            (node[key] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        }
-        let role = read("type").lowercased()
+        let role = read(node, "type").lowercased()
         // A text child can be enclosed by a higher-priority button.
         guard ["button", "link", "switch", "textfield", "securetextfield", "checkbox", "slider"].contains(role) else { return false }
         if let type = query["type"], role != type.lowercased() { return false }
-        if let id = query["identifier"], read("AXUniqueId") != id { return false }
-        if let label = query["label"], read("AXLabel").lowercased() != label.lowercased() { return false }
+        if let id = query["identifier"], read(node, "AXUniqueId") != id { return false }
+        if let label = query["label"], read(node, "AXLabel").lowercased() != label.lowercased() { return false }
         if let text = query["text"] {
-            func normalized(_ value: String) -> String {
-                value.lowercased().split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
-            }
             let needle = normalized(text)
-            let value = read("AXValueDescription")
-            return normalized(read("AXLabel")).contains(needle)
-                || normalized(value.isEmpty ? read("AXValue") : value).contains(needle)
+            let value = read(node, "AXValueDescription")
+            return normalized(read(node, "AXLabel")).contains(needle)
+                || normalized(value.isEmpty ? read(node, "AXValue") : value).contains(needle)
         }
         return true
     }

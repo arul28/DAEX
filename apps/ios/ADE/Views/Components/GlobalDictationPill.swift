@@ -15,7 +15,9 @@ struct GlobalDictationPill: View {
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
   private var isPresented: Bool {
-    controller.isPresentingRecording && !controller.activeTargetIsVisible
+    // The offscreen pill has no dune. Keep it out of a quick start so its
+    // label and timer don't flash while the inline control is appearing.
+    !controller.activeTargetIsVisible && (controller.showsStartupLabel || controller.isRecording || controller.isFinishing)
   }
 
   var body: some View {

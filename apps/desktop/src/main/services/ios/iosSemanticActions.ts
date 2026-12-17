@@ -170,6 +170,56 @@ export function elementTapPoint(element: IosScreenElement): { x: number; y: numb
   };
 }
 
+export type IosViewportSize = { width: number; height: number };
+
+/**
+ * True when the element's tap center lies inside the visible device viewport.
+ * Returns true when viewport dimensions are unknown (0x0) so callers do not
+ * spuriously block on unmeasured snapshots.
+ */
+export function isElementInViewport(
+  element: IosScreenElement,
+  viewport: IosViewportSize | null | undefined,
+): boolean {
+  if (!viewport || !Number.isFinite(viewport.width) || !Number.isFinite(viewport.height)
+    || viewport.width <= 0 || viewport.height <= 0) {
+    return true;
+  }
+  const point = elementTapPoint(element);
+  if (!point) return false;
+  return point.x >= 0 && point.x <= viewport.width && point.y >= 0 && point.y <= viewport.height;
+}
+
+/**
+ * Viewport scroll direction and distance (in device points) to bring an
+ * offscreen element toward the center of the viewport. Returns null when the
+ * element is already inside the viewport or has no usable frame.
+ */
+export function scrollDirectionTowardElement(
+  element: IosScreenElement,
+  viewport: IosViewportSize | null | undefined,
+): { direction: "up" | "down" | "left" | "right"; amountPoints: number } | null {
+  if (!viewport || !Number.isFinite(viewport.width) || !Number.isFinite(viewport.height)
+    || viewport.width <= 0 || viewport.height <= 0) {
+    return null;
+  }
+  const point = elementTapPoint(element);
+  if (!point) return null;
+  const dy = point.y < 0 ? point.y : point.y > viewport.height ? point.y - viewport.height : 0;
+  const dx = point.x < 0 ? point.x : point.x > viewport.width ? point.x - viewport.width : 0;
+  if (dy === 0 && dx === 0) return null;
+  if (Math.abs(dy) >= Math.abs(dx)) {
+    const direction = dy > 0 ? "down" : "up";
+    const needed = Math.abs(point.y - viewport.height / 2);
+    const amountPoints = Math.round(Math.max(viewport.height * 0.35, Math.min(viewport.height * 0.7, needed)));
+    return { direction, amountPoints };
+  }
+  const direction = dx > 0 ? "right" : "left";
+  const needed = Math.abs(point.x - viewport.width / 2);
+  const amountPoints = Math.round(Math.max(viewport.width * 0.35, Math.min(viewport.width * 0.7, needed)));
+  return { direction, amountPoints };
+}
+
 /** One-line description of an element for a log row or an error message. */
 export function describeElement(element: IosScreenElement): string {
   const parts: string[] = [`[${element.layer}]`];

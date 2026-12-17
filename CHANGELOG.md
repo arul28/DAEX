@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.2.147] - 2026-12-17
+
+Pop-out chat and Scout windows, computer screens from iPhone, streaming dictation, faster computer use on every OS, and two more free GPT models.
+
+### Desktop and web
+
+- Pop-out windows and voice: a chat or Scout in its own see-through window with Screen control, streaming dictation into drafts, and voice calls to Scouts that do not start a turn (#3461, #3463, #3479, #3484).
+- Computer use: cross-OS desktop driver parity, faster browser and App Control RPC, event-driven settle, Linux focus and drag fixes, faster iPhone simulator and Android emulator capture, better targeting, hidden tab following, spoken stops, and a live verification harness (#3459, #3460, #3470, #3483, #3489, #3490, #3491, #3492, #3493, #3494, #3495, #3496).
+- Free Models: two new GPT models, cheapest first, one daily bar (#3464).
+- Fixes: handoff and fork turns, lane and name, resumed provider history and context size, cross-computer files over 10 MB, remote parent routing and packaged SDK loads, startup typing, Apple plan card picks, a brain, file and CLI sweep, and the Windows parked browser drag stall (#3465, #3466, #3468, #3472, #3478, #3481, #3497, #3498).
+- Cloud and email: free sign-ups no longer stall, and customer emails in the DAEX sky look (#3473, #3475, #3480, #3485).
+- Build and CI: per-package npm ci fallback, antigravity 1.5.32, and web dependency updates (#3451, #3499, #3500).
+
+### iOS
+
+- Open and control a computer from the phone, app controls kept in chat, and streaming dictation into drafts (#3469, #3474, #3479, #3484).
+
 ## [1.2.146] - 2026-12-15
 
 Scouts that teach, assist or drive on your own screen, much faster computer use on every surface, a third free model with thinking levels, and a rebuilt Scouts list.
@@ -3127,7 +3144,8 @@ ADE is now DAEX. Existing projects, chats and the `ade` command keep working.
 
 - Initial public release.
 
-[Unreleased]: https://github.com/arul28/DAEX/compare/v1.2.146...HEAD
+[Unreleased]: https://github.com/arul28/DAEX/compare/v1.2.147...HEAD
+[1.2.147]: https://github.com/arul28/DAEX/compare/v1.2.146...v1.2.147
 [1.2.146]: https://github.com/arul28/DAEX/compare/v1.2.145...v1.2.146
 [1.2.145]: https://github.com/arul28/DAEX/compare/v1.2.144...v1.2.145
 [1.2.144]: https://github.com/arul28/DAEX/compare/v1.2.143...v1.2.144

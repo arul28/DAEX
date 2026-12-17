@@ -191,7 +191,12 @@ function nativeVoiceHarness(options: {
   };
 }
 
-function hostedVoiceHarness(options: { chatIsRunning?: boolean } = {}) {
+function hostedVoiceHarness(options: {
+  chatIsRunning?: boolean;
+  onVoiceInvalidation?: (sessionId: string, reason: "speech_start" | "stop" | "correction") => void;
+  getRunningApps?: () => string[];
+  voiceGlossaryTerms?: () => string[];
+} = {}) {
   const hostProcess = createVoiceHostProcess();
   voiceHostSpawn.mockReturnValue(hostProcess.process as unknown as ChildProcessWithoutNullStreams);
   const chat: CodexVoiceChat = {
@@ -226,6 +231,9 @@ function hostedVoiceHarness(options: { chatIsRunning?: boolean } = {}) {
     ensureCodexThread: async () => "unused-native-thread",
     resolveCodexExecutable: () => ({ executable: "codex", env: process.env }),
     chatSummary: () => null,
+    onVoiceInvalidation: options.onVoiceInvalidation,
+    getRunningApps: options.getRunningApps,
+    voiceGlossaryTerms: options.voiceGlossaryTerms,
   });
   return { chat, hostProcess, interrupt, steer, messageSent: messageSent.promise, sendMessage, emitChatEvent, sessions };
 }
@@ -1069,6 +1077,59 @@ describe("Codex voice ending on request", () => {
       expect((startCall?.[1] as { voice?: unknown } | undefined)?.voice).toBe("ember");
     } finally {
       await harness.sessions.stop({ sessionId: "chat-1", token: result.token });
+    }
+  });
+
+  it("invalidates CUA actions on speech-start/stop/correction, dedupes handoffs, supersedes on replacement corrections, injects glossary/apps, and preserves action errors", async () => {
+    const invalidations: Array<{ sessionId: string; reason: string }> = [];
+    const harness = hostedVoiceHarness({
+      chatIsRunning: true,
+      onVoiceInvalidation: (sessionId, reason) => invalidations.push({ sessionId, reason }),
+      getRunningApps: () => ["Safari", "Notes", "Slack"],
+      voiceGlossaryTerms: () => ["DAEX", "worktree"],
+    });
+    const { chat, sessions, hostProcess, sendMessage, interrupt } = harness;
+    const { token } = await sessions.start({ sessionId: chat.session.id, sdp: "offer" });
+    try {
+      // Initial developer item includes running apps, glossary terms, and point/draw/act guidance.
+      const startParams = hostProcess.requests.find((r) => r.method === "thread/realtime/start")?.params as { initialItems?: Array<{ text: string }> } | undefined;
+      const devText = startParams?.initialItems?.[0]?.text ?? "";
+      expect(devText).toContain("Open apps on this computer: Safari, Notes, Slack");
+      expect(devText).toContain("Vocabulary / proper nouns: DAEX, worktree");
+      expect(devText).toMatch(/ring or arrow.*strokes.*click, type/i);
+
+      // Speech start triggers invalidation once per user caption segment.
+      sessions.handleNotification(chat, "thread/realtime/transcript/delta", { role: "user", delta: "Open " });
+      sessions.handleNotification(chat, "thread/realtime/transcript/delta", { role: "user", delta: "Chrome" });
+      expect(invalidations).toEqual([{ sessionId: chat.session.id, reason: "speech_start" }]);
+
+      // Normalized handoff deduplication drops identical duplicates within 2.5s.
+      sessions.handleNotification(chat, "thread/realtime/itemAdded", { item: { type: "handoff_request", input_transcript: "Open Chrome!" } });
+      sessions.handleNotification(chat, "thread/realtime/itemAdded", { item: { type: "handoff_request", input_transcript: "open chrome" } });
+      await vi.waitFor(() => expect(sendMessage).toHaveBeenCalledTimes(1));
+
+      // Replacement correction invalidates, interrupts in-flight turn, and dispatches superseding request.
+      sessions.handleNotification(chat, "thread/realtime/itemAdded", { item: { type: "handoff_request", input_transcript: "No, I meant Safari" } });
+      await vi.waitFor(() => expect(sendMessage).toHaveBeenCalledTimes(2));
+      expect(interrupt).toHaveBeenCalledTimes(1);
+      expect(invalidations.map((e) => e.reason)).toContain("correction");
+
+      // Failed screen-control command preserves its error detail in voice context instead of stripping it.
+      sessions.observeChatEvent(chat, {
+        type: "command",
+        command: "daex screen-control open https://example.com",
+        itemId: "cmd-err",
+        cwd: "",
+        output: "copilot_invalid: Use `daex browser open https://example.com` for websites.",
+        status: "failed",
+        exitCode: 1,
+      });
+      const devNotes = hostProcess.requests
+        .filter((r) => r.method === "thread/realtime/appendText")
+        .map((r) => String(r.params?.text ?? ""));
+      expect(devNotes.some((line) => line.includes("daex browser open https://example.com"))).toBe(true);
+    } finally {
+      await stopHostedVoiceHarness(harness, token);
     }
   });
 });

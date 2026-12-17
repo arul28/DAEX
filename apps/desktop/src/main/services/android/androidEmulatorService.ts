@@ -4,12 +4,14 @@ import os from "node:os";
 import path from "node:path";
 import type {
   AndroidEmulatorEvent,
-  AndroidEmulatorServiceApi,
+  AndroidEmulatorHostServiceApi,
   AndroidEmulatorStatus,
   AndroidLaneDevice,
   AndroidLaneDeviceStatus,
   AndroidRunningEmulator,
   AndroidSdkStatus,
+  AndroidSettleArgs,
+  AndroidSettleResult,
 } from "../../../shared/types/androidEmulator";
 import { getErrorMessage, sleep } from "../shared/utils";
 import { cloudAndroidNeedsVmMessage, cloudShapeForResources } from "../../../shared/adeCloud";
@@ -97,8 +99,11 @@ export { stopHandedOffAndroidEmulators } from "./androidHandedOffEmulators";
  */
 
 /** The service, plus the lane streams as the brain's stream relay drives them (phone and web viewers). */
-export type AndroidEmulatorService = AndroidEmulatorServiceApi & {
-  inputFrameHash(laneId: string): Promise<string | null>;
+export type AndroidEmulatorService = AndroidEmulatorHostServiceApi & {
+  inputFrameHash: NonNullable<AndroidEmulatorHostServiceApi["inputFrameHash"]>;
+  touchPath: NonNullable<AndroidEmulatorHostServiceApi["touchPath"]>;
+  scrollToElement: NonNullable<AndroidEmulatorHostServiceApi["scrollToElement"]>;
+  settle: NonNullable<AndroidEmulatorHostServiceApi["settle"]>;
   /** These emulators of the lane, when idle and not pinned. Not an agent action: the settled-lane release calls it. */
   powerOffEmulators(args: { laneId: string; avdNames: ReadonlySet<string> }): Promise<{ poweredOff: Array<{ avdName: string }>; errors: Array<{ avdName: string | null; message: string }> }>;
   streamRelaySource: AppleStreamOwningService;
@@ -425,15 +430,19 @@ export function createAndroidEmulatorService(deps: AndroidEmulatorServiceDeps): 
   });
 
   /** The lane's screen, with no proof filing; `outPath` is checked against the lane's folder. */
-  const captureLaneScreen = (laneId: string, outPath: string | null, preferJpeg = false) => takeAndroidScreenshot({
+  const captureLaneScreen = (
+    laneId: string,
+    outPath: string | null,
+    preferJpeg = false,
+    options: { warmStream?: boolean } = {},
+  ) => takeAndroidScreenshot({
     preferJpeg,
-    previewFrame: async () => {
-      // A headless capture must never wait for a new scrcpy session.
-      // The decoder bounds its own wait for a fresh access unit.
-      const serial = liveStreamSerial(laneId);
+    previewFrameWithMeta: async () => {
+      const serial = liveStreamSerial(laneId)
+        ?? (options.warmStream ? await laneStreams.inputSerial(laneId).catch(() => null) : null);
       const device = deps.laneDevices.get(laneId);
       if (!serial || !device || runningFor(device.avdName)?.serial !== serial) return null;
-      return streams.previewFrame(serial, laneId).catch((error) => {
+      return streams.previewFrameWithMeta(serial, laneId).catch((error) => {
         deps.logger?.warn("android.preview_frame_failed", { error: getErrorMessage(error) });
         return null;
       });
@@ -462,9 +471,10 @@ export function createAndroidEmulatorService(deps: AndroidEmulatorServiceDeps): 
     input: rawInput,
     streams,
     liveStreamSerial,
+    inputSerial: laneStreams.inputSerial,
     holdStreamForRecording: laneStreams.holdForRecording,
     releaseStreamForRecording: laneStreams.releaseForRecording,
-    captureScreen: captureLaneScreen,
+    captureScreen: (laneId, outPath, preferJpeg) => captureLaneScreen(laneId, outPath, preferJpeg ?? false, { warmStream: preferJpeg === true }),
     artifactFiler: deps.artifactFiler ?? null,
     callerRoot: deps.projectRoot ?? null,
     dataDir: deps.dataDir,
@@ -803,16 +813,162 @@ export function createAndroidEmulatorService(deps: AndroidEmulatorServiceDeps): 
     onInstalled: () => deps.captureAnalytics?.("image_installed"),
   });
 
+  const frameSeqByLane = new Map<string, number>();
+
+  const nextFrameSeq = (laneId: string, observedSeq?: number | null): number => {
+    const prev = frameSeqByLane.get(laneId) ?? 0;
+    const next = Math.max(prev + 1, observedSeq ?? 0);
+    frameSeqByLane.set(laneId, next);
+    return next;
+  };
+
+  const readRawDeviceFrameHash = async (laneId: string): Promise<string | null> => {
+    const booted = await requireBooted(laneId);
+    const frame = await runDeviceScript(booted, [
+      "set -o pipefail",
+      'f=$(mktemp /data/local/tmp/ade-fh.XXXXXX) || exit 1',
+      `trap 'rm -f "$f"' EXIT`,
+      'screencap >"$f" 2>/dev/null || exit 1',
+      'sz=$(wc -c <"$f")',
+      '[ "$sz" -gt 16 ] || exit 1',
+      'skip=$((16 + (sz - 16) * 6 / 100))',
+      'tail -c +"$((skip + 1))" "$f" | sha256sum',
+    ].join("; "), {
+      signal: lifetime.signal, timeoutMs: 1_000,
+    });
+    const hash = frame.stdout.match(/^([0-9a-f]{64})\s/u)?.[1];
+    return frame.exitCode === 0 && hash && !hash.startsWith("e3b0c44298fc1c14") ? `raw:${hash}` : null;
+  };
+
   const service: AndroidEmulatorService = {
     async inputFrameHash(laneId) {
-      // Compare raw frames on-device. Neither a video keyframe nor its packet
-      // size identifies the pixels, and no screenshot should be filed here.
-      const booted = await requireBooted(laneId);
-      const frame = await runDeviceScript(booted, "set -o pipefail; screencap 2>/dev/null | sha256sum", {
-        signal: lifetime.signal, timeoutMs: 1_000,
-      });
-      const hash = frame.stdout.match(/^([0-9a-f]{64})\s/u)?.[1];
-      return frame.exitCode === 0 && hash && !hash.startsWith("e3b0c44298fc1c14") ? hash : null;
+      // Reuse (or warm) the persistent scrcpy stream with status-bar masking
+      // so before/after probes stay on the same fast source (<2 ms) and never
+      // suffer raw-to-jpeg source mismatches or status-bar clock false positives.
+      const streamSerial = liveStreamSerial(laneId) ?? await laneStreams.inputSerial(laneId).catch(() => null);
+      if (streamSerial) {
+        const masked = await streams.previewFrameHash(streamSerial, laneId).catch(() => null);
+        if (masked?.hash) return `scrcpy:${masked.hash}`;
+      }
+      // Fallback: compare raw frames on-device, masking out the top 6% status
+      // bar band (clock/battery/signal) so clock ticks never false-positive.
+      return readRawDeviceFrameHash(laneId);
+    },
+
+    async settle(args: AndroidSettleArgs): Promise<AndroidSettleResult> {
+      const laneId = requireLaneId(args.laneId);
+      laneStreams.assertInputLive(laneId);
+      const quietMs = Math.min(10_000, Math.max(50, typeof args.quietMs === "number" && Number.isFinite(args.quietMs) ? Math.round(args.quietMs) : 300));
+      const timeoutMs = Math.min(30_000, Math.max(quietMs, typeof args.timeoutMs === "number" && Number.isFinite(args.timeoutMs) ? Math.round(args.timeoutMs) : 5_000));
+      const pollMs = Math.min(1_000, Math.max(40, typeof args.pollMs === "number" && Number.isFinite(args.pollMs) ? Math.round(args.pollMs) : 120));
+      const startedAt = performance.now();
+      const deadline = startedAt + timeoutMs;
+      const makeResult = (
+        settled: boolean,
+        source: "scrcpy" | "adb",
+        stableSince: number,
+        samples: number,
+        frameSeq: number | null,
+        frameHash: string | null,
+      ): AndroidSettleResult => {
+        const nowPerf = performance.now();
+        return {
+          ok: settled,
+          laneId,
+          settled,
+          waitedMs: Math.max(0, Math.round(nowPerf - startedAt)),
+          quietForMs: frameHash ? Math.max(0, Math.round(nowPerf - stableSince)) : 0,
+          samples,
+          source,
+          frameSeq,
+          frameHash,
+        };
+      };
+
+      const streamSerial = liveStreamSerial(laneId) ?? await laneStreams.inputSerial(laneId).catch(() => null);
+      const firstScrcpy = streamSerial
+        ? await streams.previewFrameHash(streamSerial, laneId, { waitAfterInputMs: Math.min(120, quietMs) }).catch(() => null)
+        : null;
+
+      if (streamSerial && firstScrcpy) {
+        let lastHash = firstScrcpy.hash;
+        let lastSeq = firstScrcpy.frameSeq;
+        let stableSince = performance.now();
+        let samples = 1;
+        let fellBackToAdb = false;
+        for (;;) {
+          if (lifetime.signal.aborted) break;
+          const nowPerf = performance.now();
+          const quietForMs = Math.max(0, Math.round(nowPerf - stableSince));
+          if (quietForMs >= quietMs) {
+            return makeResult(true, "scrcpy", stableSince, samples, lastSeq, `scrcpy:${lastHash}`);
+          }
+          const remainingBudget = deadline - nowPerf;
+          if (remainingBudget <= 0) break;
+          const waitWindow = Math.min(quietMs - quietForMs, remainingBudget);
+          const waitStarted = performance.now();
+          const next = await streams.waitForNextFrameHash(streamSerial, laneId, lastSeq, waitWindow);
+          if (!next) {
+            const donePerf = performance.now();
+            const finalQuietMs = Math.max(0, Math.round(donePerf - stableSince));
+            if (finalQuietMs >= quietMs) {
+              return makeResult(true, "scrcpy", stableSince, samples, lastSeq, `scrcpy:${lastHash}`);
+            }
+            // If waitForNextFrameHash returned early (e.g. decoder restarted on
+            // orientation change) while budget remains, re-acquire scrcpy or fall back.
+            const waitedSlice = donePerf - waitStarted;
+            if (!lifetime.signal.aborted && deadline - donePerf > 50 && waitedSlice < Math.max(0, waitWindow - 25)) {
+              const recovered = await streams.previewFrameHash(streamSerial, laneId, { waitAfterInputMs: 0 }).catch(() => null);
+              if (recovered) {
+                samples += 1;
+                lastSeq = recovered.frameSeq;
+                if (recovered.hash !== lastHash) {
+                  lastHash = recovered.hash;
+                  stableSince = performance.now();
+                }
+                continue;
+              }
+              fellBackToAdb = true;
+              break;
+            }
+            return makeResult(false, "scrcpy", stableSince, samples, lastSeq, `scrcpy:${lastHash}`);
+          }
+          samples += 1;
+          lastSeq = next.frameSeq;
+          if (next.hash !== lastHash) {
+            lastHash = next.hash;
+            stableSince = performance.now();
+          }
+        }
+        if (!fellBackToAdb) {
+          return makeResult(false, "scrcpy", stableSince, samples, lastSeq, `scrcpy:${lastHash}`);
+        }
+      }
+
+      // Fallback when scrcpy/ffmpeg is unavailable: poll status-bar-masked ADB hashes.
+      let lastHash = await readRawDeviceFrameHash(laneId);
+      let stableSince = performance.now();
+      let samples = lastHash ? 1 : 0;
+      for (;;) {
+        if (lifetime.signal.aborted) break;
+        const nowPerf = performance.now();
+        const quietForMs = lastHash ? Math.max(0, Math.round(nowPerf - stableSince)) : 0;
+        if (lastHash && samples >= 2 && quietForMs >= quietMs) {
+          return makeResult(true, "adb", stableSince, samples, null, lastHash);
+        }
+        const remaining = deadline - nowPerf;
+        if (remaining <= 0) break;
+        await sleep(Math.min(pollMs, remaining));
+        const nextHash = await readRawDeviceFrameHash(laneId);
+        if (nextHash) {
+          samples += 1;
+          if (nextHash !== lastHash) {
+            lastHash = nextHash;
+            stableSince = performance.now();
+          }
+        }
+      }
+      return makeResult(false, "adb", stableSince, samples, null, lastHash);
     },
     streamRelaySource: laneStreams.relaySource,
     streamRemoteBitrateKbpsCap: laneStreams.remoteBitrateKbpsCap,
@@ -889,7 +1045,9 @@ export function createAndroidEmulatorService(deps: AndroidEmulatorServiceDeps): 
 
     async screenshot(args) {
       const laneId = requireLaneId(args.laneId);
-      const shot = await captureLaneScreen(laneId, args.outPath?.trim() || null);
+      const outPath = args.outPath?.trim() || null;
+      const preferJpeg = args.proof === false && (!outPath || /\.jpe?g$/iu.test(outPath));
+      const shot = await captureLaneScreen(laneId, outPath, preferJpeg, { warmStream: preferJpeg });
       // Default on, as Apple's. `proof: false`: a caller on another machine
       // files it there (`cliMachineTargeting.ts`), or one that files its own.
       Object.assign(shot, { screenshotScale: 1, coordinateSpace: "device pixels" });
@@ -912,11 +1070,32 @@ export function createAndroidEmulatorService(deps: AndroidEmulatorServiceDeps): 
     async frame(args) {
       const laneId = requireLaneId(args.laneId);
       laneStreams.assertInputLive(laneId);
-      const streamRunning = liveStreamSerial(laneId) !== null;
-      // A scratch frame can use JPEG. Proof and named PNGs stay lossless.
-      const shot = await captureLaneScreen(laneId, args.outPath?.trim() || null, true);
+      const startedAtMs = Date.now();
+      const outPath = args.outPath?.trim() || null;
+      // Warm & reuse the persistent scrcpy frame in a single pass instead of
+      // falling back to cold `adb exec-out screencap` on every headless call.
+      const shot = await captureLaneScreen(laneId, outPath, true, { warmStream: true });
       laneStreams.assertInputLive(laneId);
-      return { laneId, filePath: shot.path, width: shot.width, height: shot.height, capturedAt: shot.capturedAt, streamRunning };
+      const streamRunning = liveStreamSerial(laneId) !== null;
+      const completedAtMs = Date.now();
+      const parsedAt = Date.parse(shot.capturedAt);
+      const capturedAtMs = shot.capturedAtMs ?? (Number.isFinite(parsedAt) ? parsedAt : completedAtMs);
+      const frameSeq = nextFrameSeq(laneId, shot.frameSeq ?? null);
+      const frameAgeMs = shot.frameAgeMs ?? Math.max(0, completedAtMs - capturedAtMs);
+      const dispatchMs = Math.max(0, completedAtMs - startedAtMs);
+      return {
+        laneId,
+        filePath: shot.path,
+        width: shot.width,
+        height: shot.height,
+        capturedAt: shot.capturedAt,
+        streamRunning,
+        frameSeq,
+        capturedAtMs,
+        frameAgeMs,
+        dispatchMs,
+        droppedMoves: 0,
+      };
     },
 
     inspectPoint: inspect.inspectPoint,

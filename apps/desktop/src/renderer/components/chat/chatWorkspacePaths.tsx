@@ -159,8 +159,14 @@ function candidatePathForWorkspaces(
 const NON_FILE_SINGLE_SEGMENT_SUFFIXES = new Set([
   // NOT "sh": `install.sh` / `build.sh` are real files and far more likely in
   // agent prose than a Saint Helena domain.
-  "com", "org", "net", "io", "ai", "dev", "gov", "edu",
+  "com", "org", "net", "io", "ai", "dev", "gov", "edu", "app",
 ]);
+
+/** A macOS `.app` application bundle itself (e.g. `/Applications/Safari.app` or `Safari.app`), not a source file inside one (`DAEX.app/Contents/...`). */
+export function isMacAppBundlePath(path: string): boolean {
+  const trimmed = path.trim().replace(/\/+$/, "");
+  return /(?:^|\/)[^/]+\.app$/i.test(trimmed);
+}
 
 function singleSegmentLooksLikeProse(path: string): boolean {
   const suffix = path.match(/\.([A-Za-z0-9]{1,8})$/)?.[1];
@@ -169,8 +175,9 @@ function singleSegmentLooksLikeProse(path: string): boolean {
   return NON_FILE_SINGLE_SEGMENT_SUFFIXES.has(suffix.toLowerCase());
 }
 
-/** Outside the workspace (`../x`, `~/x`) or shortened (`/tmp/claude-501/.../out.txt`): no file to open, except allowlisted harness artifacts. */
+/** Outside the workspace (`../x`, `~/x`), macOS `.app` bundles, or shortened (`/tmp/claude-501/.../out.txt`): no file to open, except allowlisted harness artifacts. */
 function namesNoWorkspaceFile(path: string): boolean {
+  if (isMacAppBundlePath(path)) return true;
   if (isLikelyHarnessArtifactPath(path)) return false;
   if (path === "." || path === ".." || path.startsWith("../") || path.startsWith("~/")) return true;
   return path.split("/").some((segment) => segment === "..." || segment === "…");
@@ -725,6 +732,14 @@ export function useWorkspacePathOpener(args: {
     const pin = runtimePinRef.current;
     const rawPath = typeof path === "string" ? path : path.path;
     const trimmedRawPath = rawPath.trim();
+    if (isMacAppBundlePath(trimmedRawPath)) {
+      showToast({
+        title: "Desktop application",
+        message: `${trimmedRawPath} is an application bundle, not a workspace file.`,
+        tone: "info",
+      });
+      return;
+    }
     // Home-relative (`~/...`) allowlisted harness artifacts are resolved directly
     // to the read-only preview modal so `~/` is never misclassified as a relative
     // workspace path. Absolute paths (e.g. `<repo>/.claude/plans/*.md`) resolve

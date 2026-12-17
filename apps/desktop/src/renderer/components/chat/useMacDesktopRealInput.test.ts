@@ -724,3 +724,68 @@ describe("Escape: the panic release", () => {
     expect(target.releasePointerCapture).toHaveBeenCalledWith(7);
   });
 });
+
+describe("live pointer drag (L-02)", () => {
+  afterEach(() => {
+    cleanup();
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  });
+
+  it("streams live mouseDown -> move -> mouseUp as the pointer drags even with forwardPointerMoves off", async () => {
+    vi.useFakeTimers();
+    const sent: MacDesktopInputCall[] = [];
+    const sender: MacDesktopInputSender = async (call) => { sent.push(call); return SILENT_RESULT; };
+    const { result } = renderInput(sender, { forwardPointerMoves: false });
+
+    await act(async () => {
+      result.current.onPointerDown(pointerEvent(10, 20));
+      // Still within slop: no mouseDown or move yet.
+      result.current.onPointerMove(pointerEvent(12, 21));
+    });
+    expect(sent).toHaveLength(0);
+
+    await act(async () => {
+      // Crosses slop -> mouseDown at start (10,20) + immediate live move to (30,40).
+      result.current.onPointerMove(pointerEvent(30, 40));
+    });
+    expect(sent.map((c) => c.kind)).toEqual(["mouseDown", "move"]);
+    expect(sent[0]!.args).toMatchObject({ x: 10, y: 20, button: "left" });
+    expect(sent[1]!.args).toMatchObject({ x: 30, y: 40 });
+
+    await act(async () => {
+      vi.advanceTimersByTime(MAC_DESKTOP_MOVE_INTERVAL_MS + 1);
+      result.current.onPointerMove(pointerEvent(80, 90));
+      result.current.onPointerUp(pointerEvent(100, 110));
+    });
+    expect(sent.map((c) => c.kind)).toEqual(["mouseDown", "move", "move", "mouseUp"]);
+    expect(sent[3]!.args).toMatchObject({ x: 100, y: 110, button: "left" });
+  });
+
+  it("guarantees mouseUp release on pointerCancel and window blur during an active drag", async () => {
+    vi.useFakeTimers();
+    const sent: MacDesktopInputCall[] = [];
+    const sender: MacDesktopInputSender = async (call) => { sent.push(call); return SILENT_RESULT; };
+    const { result } = renderInput(sender, { forwardPointerMoves: false });
+
+    // 1. pointerCancel releases the held button.
+    await act(async () => {
+      result.current.onPointerDown(pointerEvent(10, 10));
+      result.current.onPointerMove(pointerEvent(40, 40));
+      result.current.onPointerCancel(pointerEvent(45, 45));
+    });
+    expect(sent.map((c) => c.kind)).toEqual(["mouseDown", "move", "mouseUp"]);
+    expect(sent[2]!.args).toMatchObject({ x: 45, y: 45, button: "left" });
+
+    // 2. window blur releases the held button at the last known drag point.
+    sent.length = 0;
+    await act(async () => {
+      vi.advanceTimersByTime(MAC_DESKTOP_MOVE_INTERVAL_MS + 1);
+      result.current.onPointerDown(pointerEvent(50, 50));
+      result.current.onPointerMove(pointerEvent(90, 90));
+      window.dispatchEvent(new Event("blur"));
+    });
+    expect(sent.map((c) => c.kind)).toEqual(["mouseDown", "move", "mouseUp"]);
+    expect(sent[2]!.args).toMatchObject({ x: 90, y: 90, button: "left" });
+  });
+});

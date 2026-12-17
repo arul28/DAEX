@@ -260,9 +260,77 @@ export function buildAndroidSuitePlan(
       ...(anchorY == null ? {} : { anchorY }),
     }, "android-action", { shapeResult: withAsked({ action: "scroll", direction }) });
   }
+  if (sub === "touch-path") {
+    const rawJson = readValue(args, ["--points"]);
+    const durationMs = readNumberOption(args, ["--duration-ms"]);
+    let points: JsonObject[] = [];
+    if (rawJson != null) {
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(rawJson);
+      } catch {
+        throw usage('--points must be valid JSON (e.g. \'[{"x":200,"y":800},{"x":800,"y":800}]\').');
+      }
+      if (!Array.isArray(parsed) || parsed.length < 2) {
+        throw usage("--points requires an array of at least 2 points.");
+      }
+      points = parsed.map((entry, index) => {
+        if (Array.isArray(entry) && entry.length >= 2 && typeof entry[0] === "number" && Number.isFinite(entry[0]) && typeof entry[1] === "number" && Number.isFinite(entry[1])) {
+          const atMs = typeof entry[2] === "number" && Number.isFinite(entry[2]) ? entry[2] : undefined;
+          return { x: entry[0], y: entry[1], ...(atMs == null ? {} : { atMs }) };
+        }
+        if (isRecord(entry) && typeof entry.x === "number" && Number.isFinite(entry.x) && typeof entry.y === "number" && Number.isFinite(entry.y)) {
+          const atMs = typeof entry.atMs === "number" && Number.isFinite(entry.atMs)
+            ? entry.atMs
+            : typeof entry.tMs === "number" && Number.isFinite(entry.tMs)
+              ? entry.tMs
+              : undefined;
+          return { x: entry.x, y: entry.y, ...(atMs == null ? {} : { atMs }) };
+        }
+        throw usage(`--points[${index}] must be {x, y[, atMs]} or [x, y].`);
+      });
+    } else {
+      const coords = positionals();
+      if (coords.length < 2) {
+        throw usage("pass --points '<json>' or at least two x,y points (e.g. 200,800 500,600 800,800).");
+      }
+      points = coords.map((token, index) => {
+        const parts = token.split(",");
+        if (parts.length !== 2) throw usage(`point ${index + 1} (${token}) must be x,y.`);
+        return { x: finiteNumber(parts[0], `points[${index}].x`, sub), y: finiteNumber(parts[1], `points[${index}].y`, sub) };
+      });
+    }
+    return androidAction("android touch-path", "touchPath", {
+      ...laneClaim(),
+      points,
+      ...(durationMs == null ? {} : { durationMs }),
+    }, "android-action", { shapeResult: withAsked({ action: "touch-path" }) });
+  }
+  if (sub === "settle") {
+    const quietMs = readNumberOption(args, ["--quiet-ms", "--require-settled-ms"]);
+    const timeoutMs = readNumberOption(args, ["--timeout-ms", "--timeout"]);
+    const pollMs = readNumberOption(args, ["--poll-ms"]);
+    return {
+      ...androidAction("android settle", "settle", {
+        ...laneClaim(),
+        ...(quietMs == null ? {} : { quietMs }),
+        ...(timeoutMs == null ? {} : { timeoutMs }),
+        ...(pollMs == null ? {} : { pollMs }),
+      }, "android-action", { shapeResult: withAsked({ action: "settle" }) }),
+      exitCodeFromResult: (result: unknown) => (record(result).settled === false ? 1 : 0),
+    };
+  }
   if (sub === "snapshot") {
     const fresh = readFlag(args, ["--fresh"]);
-    return androidAction("android snapshot", "getScreenSnapshot", { ...laneClaim(), ...(readFlag(args, ["--diff"]) ? { diff: true } : {}), ...(fresh ? { fresh: true } : {}) }, "android-snapshot");
+    const noScreenshot = readFlag(args, ["--no-screenshot"]);
+    const includeScreenshot = readFlag(args, ["--screenshot", "--include-screenshot"]);
+    if (noScreenshot && includeScreenshot) throw usage("pass --no-screenshot or --screenshot, not both.");
+    return androidAction("android snapshot", "getScreenSnapshot", {
+      ...laneClaim(),
+      ...(readFlag(args, ["--diff"]) ? { diff: true } : {}),
+      ...(fresh ? { fresh: true } : {}),
+      ...(noScreenshot ? { includeScreenshot: false } : includeScreenshot ? { includeScreenshot: true } : {}),
+    }, "android-snapshot");
   }
   if (sub === "find-element") {
     return { ...androidAction("android find-element", "findElement", { ...laneClaim(), query: readQuery() }, "android-element"), ...elementResult };
@@ -271,6 +339,22 @@ export function buildAndroidSuitePlan(
     const holdMs = readNumberOption(args, ["--hold-ms"]);
     return {
       ...androidAction("android tap-element", "tapElement", { ...laneClaim(), query: readQuery(), ...(holdMs == null ? {} : { holdMs }) }, "android-element"),
+      ...elementResult,
+    };
+  }
+  if (sub === "scroll-to") {
+    const maxSteps = readNumberOption(args, ["--max-scrolls", "--max-steps"]);
+    const direction = readValue(args, ["--direction"])?.toLowerCase() ?? null;
+    if (direction && !(ANDROID_SCROLL_DIRECTIONS as readonly string[]).includes(direction)) {
+      throw usage(`--direction must be ${ANDROID_SCROLL_DIRECTIONS.join(", ")}.`);
+    }
+    return {
+      ...androidAction("android scroll-to", "scrollToElement", {
+        ...laneClaim(),
+        query: readQuery(),
+        ...(direction ? { direction } : {}),
+        ...(maxSteps == null ? {} : { maxSteps }),
+      }, "android-element"),
       ...elementResult,
     };
   }

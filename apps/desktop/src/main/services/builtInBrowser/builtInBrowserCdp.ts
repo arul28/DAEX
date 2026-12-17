@@ -30,6 +30,41 @@ export type BuiltInBrowserCdpEvaluateDeps = {
 };
 
 /**
+ * WebContents instances whose current debugger attach already ran
+ * `Runtime.enable` / `Page.enable`. Cleared whenever the debugger detaches so
+ * sequential evaluations, dialog guards, and wait ticks do not send redundant
+ * domain-enable commands on every call.
+ */
+const runtimeEnabledWebContents = new WeakSet<WebContents>();
+const pageEnabledWebContents = new WeakSet<WebContents>();
+
+export function resetRuntimeEnabledForWebContents(wc: WebContents): void {
+  runtimeEnabledWebContents.delete(wc);
+  pageEnabledWebContents.delete(wc);
+}
+
+/**
+ * Ensures `Page.enable` has run once on the current debugger attach for `wc`.
+ * Caller must already hold the debugger attach (e.g. inside `withTemporaryDebugger`).
+ */
+export async function ensurePageEnabledInTab(
+  deps: Pick<BuiltInBrowserCdpEvaluateDeps, "sendDebuggerCommand">,
+  wc: WebContents,
+): Promise<void> {
+  if (!wc.debugger?.isAttached?.()) {
+    pageEnabledWebContents.delete(wc);
+  }
+  if (pageEnabledWebContents.has(wc)) return;
+  try {
+    await deps.sendDebuggerCommand(wc, "Page.enable");
+    pageEnabledWebContents.add(wc);
+  } catch (error) {
+    pageEnabledWebContents.delete(wc);
+    throw error;
+  }
+}
+
+/**
  * Evaluates `expression` in the tab and returns its value.
  *
  * `silent` keeps a thrown page-side error from pausing the debugger, so the
@@ -44,13 +79,26 @@ export async function evaluateInTab(
   failureMessage: string,
 ): Promise<unknown> {
   const response = await deps.withTemporaryDebugger(wc, async () => {
-    await deps.sendDebuggerCommand(wc, "Runtime.enable");
-    return deps.sendDebuggerCommand<CdpRuntimeEvaluateResponse>(wc, "Runtime.evaluate", {
-      expression,
-      returnByValue: true,
-      awaitPromise: true,
-      silent: true,
-    });
+    if (!wc.debugger?.isAttached?.()) {
+      runtimeEnabledWebContents.delete(wc);
+      pageEnabledWebContents.delete(wc);
+    }
+    if (!runtimeEnabledWebContents.has(wc)) {
+      await deps.sendDebuggerCommand(wc, "Runtime.enable");
+      runtimeEnabledWebContents.add(wc);
+    }
+    try {
+      return await deps.sendDebuggerCommand<CdpRuntimeEvaluateResponse>(wc, "Runtime.evaluate", {
+        expression,
+        returnByValue: true,
+        awaitPromise: true,
+        silent: true,
+      });
+    } catch (error) {
+      runtimeEnabledWebContents.delete(wc);
+      pageEnabledWebContents.delete(wc);
+      throw error;
+    }
   });
   if (response.exceptionDetails) throw new Error(failureMessage);
   return response.result?.value;

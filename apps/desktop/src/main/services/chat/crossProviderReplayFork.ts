@@ -55,6 +55,8 @@ export type TranscriptReplayOptions =
       missedTurns?: false;
       /** The chat whose transcript this is, so a trimmed replay can say where the rest is. */
       sourceSessionId?: string | null;
+      /** True when the fork landed in a different/new lane (separate git worktree and branch). */
+      differentLane?: boolean;
     }
   | {
       detail: "compact";
@@ -62,7 +64,13 @@ export type TranscriptReplayOptions =
       missedTurns?: boolean;
       /** The chat whose transcript this is, so a trimmed replay can say where the rest is. */
       sourceSessionId?: string | null;
+      /** True when the fork landed in a different/new lane (separate git worktree and branch). */
+      differentLane?: boolean;
     };
+
+/** Single-line caveat appended when a fork replays into a different lane's worktree. */
+const REPLAY_DIFFERENT_LANE_NOTE =
+  "This chat was forked into a different lane (separate git worktree and branch) from the source chat; uncommitted edits or file state from the prior lane may not be present here — inspect this lane's files and git status before relying on earlier changes.";
 
 function replayHeaderFor(options: TranscriptReplayOptions | undefined): string {
   const base = options?.missedTurns
@@ -70,8 +78,11 @@ function replayHeaderFor(options: TranscriptReplayOptions | undefined): string {
     : options?.detail === "compact"
       ? COMPACT_REPLAY_HEADER
       : CROSS_PROVIDER_REPLAY_HEADER;
+  const parts = [base];
+  if (options?.differentLane) parts.push(REPLAY_DIFFERENT_LANE_NOTE);
   const source = options?.sourceSessionId?.trim();
-  return source && base !== CROSS_PROVIDER_REPLAY_HEADER ? `${base} ${replayReadHint(source)}` : base;
+  if (source && base !== CROSS_PROVIDER_REPLAY_HEADER) parts.push(replayReadHint(source));
+  return parts.join(" ");
 }
 
 /**

@@ -232,6 +232,14 @@ Route `POST /cloud/owner/lifecycle`
 (`apps/account-directory/src/lifecycleEmail/`, migration 0089). Every campaign
 starts off; `LIFECYCLE_EMAILS=0` (a Worker var) stops every send.
 
+Every customer email (these, the welcome, the DAEX Cloud and new-device
+notices, the lane invite) is drawn by one frame,
+`apps/account-directory/src/emailFrame.ts`. Its pictures are in
+`apps/web/public/images/email/` and load from daex.dev, which keeps each one
+for a year, a missing one included. Give a changed picture a new file name.
+`deploy-web.yml` deploys the website before the account directory, so a new
+picture is there before an email asks for it.
+
 | Command | What it does |
 |---|---|
 | `lifecycle-status` | Each campaign, on or off, and its send log by outcome |

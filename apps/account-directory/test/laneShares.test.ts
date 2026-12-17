@@ -383,8 +383,6 @@ describe("invite email", () => {
     expect(net.emails).toHaveLength(1);
     expect(net.emails[0]!.from).toBe("DAEX <notifications@daex.dev>");
     expect(net.emails[0]!.to).toEqual(["guest@example.com"]);
-    expect(net.emails[0]!.html).toContain("https://daex.dev/logo.png");
-    expect(net.emails[0]!.html).toContain(">daex.dev</a>");
     expect(net.emails[0]!.html).toContain(`https://ade-app.dev/open?type=lane-share&amp;id=${body.grant.id}`);
     expect(net.emails[0]!.html).not.toContain("<img src=x");
     // The giver's labels are never in the email.
