@@ -657,28 +657,35 @@ async function main() {
   if (args.target.startsWith("darwin-")) {
     postjectArgs.push("--macho-segment-name", "NODE_SEA");
   }
-  if (process.platform === "win32") {
-    await run(process.execPath, [path.join(packageRoot, "node_modules", "postject", "dist", "cli.js"), ...postjectArgs]);
-  } else {
-    await run(path.join(packageRoot, "node_modules", ".bin", "postject"), postjectArgs);
-  }
-  // postject (via LIEF) shifts darwin-x64 __DATA and __thread_data when
-  // inserting NODE_SEA on Node 24.24+, but leaves S_THREAD_LOCAL_ZEROFILL
-  // (__thread_bss) at its pre-relocation vmaddr. Repair before signing;
-  // no-op when postject already kept the relative layout intact.
-  if (args.target === "darwin-x64") {
-    const repair = await repairDarwinX64MachOThreadBss(sourceNodeBinary, binaryPath);
-    if (repair.repaired) {
-      for (const edit of repair.edits) {
-        process.stdout.write(
-          `[build-static] Repaired ${edit.segname},${edit.sectname} addr `
-          + `0x${edit.previousAddr.toString(16)} -> 0x${edit.repairedAddr.toString(16)} `
-          + `(segment delta ${formatSignedHex(edit.segmentDelta)}).\n`,
-        );
+  try {
+    if (process.platform === "win32") {
+      await run(process.execPath, [path.join(packageRoot, "node_modules", "postject", "dist", "cli.js"), ...postjectArgs]);
+    } else {
+      await run(path.join(packageRoot, "node_modules", ".bin", "postject"), postjectArgs);
+    }
+    // postject (via LIEF) shifts darwin-x64 __DATA and __thread_data when
+    // inserting NODE_SEA on Node 24.24+, but leaves S_THREAD_LOCAL_ZEROFILL
+    // (__thread_bss) at its pre-relocation vmaddr. Repair before signing;
+    // no-op when postject already kept the relative layout intact.
+    if (args.target === "darwin-x64") {
+      const repair = await repairDarwinX64MachOThreadBss(sourceNodeBinary, binaryPath);
+      if (repair.repaired) {
+        for (const edit of repair.edits) {
+          process.stdout.write(
+            `[build-static] Repaired ${edit.segname},${edit.sectname} addr `
+            + `0x${edit.previousAddr.toString(16)} -> 0x${edit.repairedAddr.toString(16)} `
+            + `(segment delta ${formatSignedHex(edit.segmentDelta)}).\n`,
+          );
+        }
       }
     }
+    await adHocSignIfNeeded(binaryPath);
+  } catch (error) {
+    if (args.target === "darwin-x64") {
+      await fs.rm(binaryPath, { force: true }).catch(() => {});
+    }
+    throw error;
   }
-  await adHocSignIfNeeded(binaryPath);
 
   let nativeArchivePath = null;
   const nativeStagingRoot = path.join(args.outDir, `ade-${args.target}.native`);

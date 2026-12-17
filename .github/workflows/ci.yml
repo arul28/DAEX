@@ -743,6 +743,12 @@ jobs:
           key: npm-dl-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('apps/ade-cli/package-lock.json') }}
 
       - name: Build ADE runtime binary
+        env:
+          # Hosted macos-15-intel runners default to a ~2 GiB V8 heap, which
+          # tsup can exhaust while bundling on Node 24.24+; keep this scoped to
+          # the darwin-x64 CI build step only so other targets and the shipped
+          # runtime stay untouched.
+          NODE_OPTIONS: ${{ matrix.target == 'darwin-x64' && '--max-old-space-size=4096' || '' }}
         run: cd apps/ade-cli && npm run build:static -- --target ${{ matrix.target }}
 
       - name: Smoke test ADE runtime binary
