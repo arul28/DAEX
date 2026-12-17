@@ -39165,8 +39165,11 @@ async function runServe(
   // Set first thing in shutdown: the projects-after-crash opens stop, so no
   // project opens after `disposeAll` took its list of open scopes.
   let serveShutdownStarted = false;
+  let stopBrainOrphanSweeper: (() => void) | null = null;
   const disposeServeResources = async () => {
     serveShutdownStarted = true;
+    stopBrainOrphanSweeper?.();
+    stopBrainOrphanSweeper = null;
     // Notify connected desktops/phones/web synchronously over live `host_health`
     // before tearing down the tunnel and sync hosts so they learn immediately.
     setHostGoingAwayState("quit");
@@ -39242,12 +39245,29 @@ async function runServe(
     // The dev stores' folder holds a copy of the vault: it goes with the brain.
     if (devAccountStoresDir) fs.rmSync(devAccountStoresDir, { recursive: true, force: true });
     try {
-      // Scope disposal ends chat sessions, but the shared Cursor one-shot
-      // workers belong to no session, so release them here.
-      const { disposeAllCursorSdkConnections } = await import("../../desktop/src/main/services/chat/cursorSdkPool");
+      // Scope disposal ends chat sessions, but shared SDK workers and pooled
+      // ACP servers outlive sessions on idle timers unless ended here.
+      const [
+        { disposeAllCursorSdkConnections },
+        { disposeAllCopilotSdkConnections },
+        { disposeAllDroidSdkConnections },
+        { disposeAllPiSdkConnections, waitForPiSdkCredentialWrites },
+        { acpSessionPool },
+      ] = await Promise.all([
+        import("../../desktop/src/main/services/chat/cursorSdkPool"),
+        import("../../desktop/src/main/services/chat/copilotSdkPool"),
+        import("../../desktop/src/main/services/chat/droidSdkPool"),
+        import("../../desktop/src/main/services/chat/piSdkPool"),
+        import("../../desktop/src/main/services/chat/acpHost/acpSessionPool"),
+      ]);
       await disposeAllCursorSdkConnections();
+      disposeAllCopilotSdkConnections();
+      disposeAllDroidSdkConnections();
+      disposeAllPiSdkConnections();
+      await waitForPiSdkCredentialWrites();
+      acpSessionPool.disposeAll("shutdown", { immediate: true });
     } catch {
-      // Best effort: the workers also exit on their own once the IPC channel closes.
+      // Best effort: workers also exit on their own once the IPC channel closes.
     }
     try {
       // The shared OpenCode server outlives its last chat by an idle timer that
@@ -40282,10 +40302,32 @@ async function runServe(
   }
 
   // A brain that died without unwinding (the loop watchdog SIGKILLs it) left
-  // its Cursor SDK workers behind. Reap the ones whose owning brain is gone.
+  // SDK workers, OpenCode servers, ACP children, or deleted-lane servers behind.
+  // Reap dead-owner orphans on startup and periodically in the background.
   void import("../../desktop/src/main/services/chat/cursorSdkWorkerOrphans")
     .then(({ recoverCursorSdkWorkerOrphans }) => recoverCursorSdkWorkerOrphans({ logger: headlessProjectLogger }))
-    .catch(() => {});
+    .catch((error) => {
+      headlessProjectLogger.warn("brain.startup.cursor_sdk_orphan_sweep_failed", {
+        error: error instanceof Error ? error.message : String(error),
+      });
+    });
+  void import("../../desktop/src/main/services/opencode/openCodeServer")
+    .then(({ recoverManagedOpenCodeOrphans }) => recoverManagedOpenCodeOrphans({ force: true, logger: headlessProjectLogger }))
+    .catch((error) => {
+      headlessProjectLogger.warn("brain.startup.opencode_orphan_sweep_failed", {
+        error: error instanceof Error ? error.message : String(error),
+      });
+    });
+  void import("../../desktop/src/main/services/processes/brainOrphanSweeper")
+    .then(({ startPeriodicBrainOrphanSweeper }) => {
+      if (serveShutdownStarted) return;
+      stopBrainOrphanSweeper = startPeriodicBrainOrphanSweeper({ logger: headlessProjectLogger });
+    })
+    .catch((error) => {
+      headlessProjectLogger.warn("brain.startup.orphan_sweeper_start_failed", {
+        error: error instanceof Error ? error.message : String(error),
+      });
+    });
 
   const serviceCommand = resolveAdeServeCommand();
   const preparedServiceCommand = prepareMachineRuntimeDaemonCommand(serviceCommand);

@@ -580,6 +580,9 @@ async function launchOpenCodeServer(args: OpenCodeServerLaunchArgs): Promise<Ope
   const proc = spawn(launchSpec.executable, launchSpec.args, {
     env: withDaexEnvAliases({ ...launchSpec.env }),
     stdio: ["ignore", "pipe", "pipe"],
+    // Own process group on POSIX so stopping OpenCode ends any child servers or
+    // tool subprocesses it spawned instead of reparenting them to init.
+    detached: process.platform !== "win32",
     windowsHide: true,
     windowsVerbatimArguments: launchSpec.windowsVerbatimArguments,
     shell: launchSpec.useShell,

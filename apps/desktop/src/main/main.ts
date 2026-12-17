@@ -11122,9 +11122,17 @@ app.whenReady().then(async () => {
     }
 
     shutdownOpenCodeServersBestEffort();
-    // Chat disposal above leaves the shared Cursor one-shot workers, which
-    // belong to no session. The IPC dispose goes out now; the workers also
-    // exit on their own once this process is gone.
+    // Pooled ACP processes (Antigravity, Grok, Kimi, Devin) and one-shot ACP
+    // connections survive past chat teardown on a 60 s idle timer unless killed here.
+    void import("./services/chat/acpHost/acpSessionPool")
+      .then(({ acpSessionPool }) => acpSessionPool.disposeAll("shutdown", { immediate: true }))
+      .catch(() => {});
+    void import("./services/chat/acpHost/acpConnection")
+      .then(({ killAllLiveAcpConnectionsNow }) => killAllLiveAcpConnectionsNow())
+      .catch(() => {});
+    // Chat disposal above leaves shared SDK workers that belong to no session.
+    // The IPC dispose goes out now; the workers also exit on their own once
+    // this process is gone.
     if (shouldUseInProcessProjectRuntime()) {
       void import("./services/chat/cursorSdkPool")
         .then(({ disposeAllCursorSdkConnections }) => disposeAllCursorSdkConnections())
@@ -11133,6 +11141,18 @@ app.whenReady().then(async () => {
             error: error instanceof Error ? error.message : String(error),
           });
         });
+      void import("./services/chat/copilotSdkPool")
+        .then(({ disposeAllCopilotSdkConnections }) => disposeAllCopilotSdkConnections())
+        .catch(() => {});
+      void import("./services/chat/droidSdkPool")
+        .then(({ disposeAllDroidSdkConnections }) => disposeAllDroidSdkConnections())
+        .catch(() => {});
+      void import("./services/chat/piSdkPool")
+        .then(async ({ disposeAllPiSdkConnections, waitForPiSdkCredentialWrites }) => {
+          disposeAllPiSdkConnections();
+          await waitForPiSdkCredentialWrites();
+        })
+        .catch(() => {});
     }
     terminateLoginImportWorkersBestEffort();
     terminateOnboardingDiscoveryWorkersBestEffort();
@@ -12000,10 +12020,10 @@ app.whenReady().then(async () => {
             error: error instanceof Error ? error.message : String(error),
           });
         });
-      void import("./services/processes/orphanedAgentProcessReaper")
-        .then(({ recoverOrphanedAdeAgentProcesses }) => recoverOrphanedAdeAgentProcesses({ logger: getActiveContext().logger }))
+      void import("./services/processes/brainOrphanSweeper")
+        .then(({ sweepBrainOrphanProcesses }) => sweepBrainOrphanProcesses({ logger: getActiveContext().logger }))
         .catch((error: unknown) => {
-          getActiveContext().logger.warn("agent_process_orphan_recovery_failed", {
+          getActiveContext().logger.warn("brain_orphan_sweeper.startup_failed", {
             error: error instanceof Error ? error.message : String(error),
           });
         });

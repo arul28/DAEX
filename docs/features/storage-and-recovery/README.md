@@ -68,6 +68,12 @@ Brain resilience (`apps/ade-cli/src/services/runtime/`):
   — folders that stall.
 - `apps/desktop/src/main/services/runtime/liveTurnProjects.ts` — work in flight
   across a stop.
+- `apps/desktop/src/main/services/processes/laneFolderProcessReaper.ts`,
+  `apps/desktop/src/main/services/processes/brainOrphanSweeper.ts` —
+  cross-platform lane-folder process reaper and periodic brain orphan sweeper
+  (with `dryRun` support for dead-owner `ade-agent-tmp`, deleted/deleting lane
+  worktrees, stale `ade-test-home-*`, orphaned `codex exec`, and shut-down
+  macOS `idb_companion`).
 
 Storage (`apps/desktop/src/main/services/storage/`):
 

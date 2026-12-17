@@ -11,7 +11,7 @@ import {
 import { execFileOffThread, offThreadSpawnEnabled } from "../shared/offThreadSpawn";
 import { killWindowsProcessTreeAsync, windowsPowerShellCommand } from "../shared/processExecution";
 import { parseProcessRows, terminateOrphanProcess as terminateProcessOrphan } from "../shared/processOrphans";
-import { signalProcessGroup } from "../shared/utils";
+import { signalProcessGroup, terminateChildProcessTree } from "../shared/utils";
 import { resolveDefaultAdeHome } from "../../../shared/adeDirNames";
 
 /**
@@ -320,26 +320,56 @@ const openCodeProcesses: OpenCodeProcessController = {
         console.error("opencode.kill_process_tree_taskkill_failed", detail);
       });
     }
-    // Unix: best-effort tree kill. Send SIGTERM to the process group first
-    // (covers children spawned via setsid/group leader). Then walk any
-    // descendants with pkill -TERM -P as a fallback. Finally SIGTERM the pid
-    // itself so at minimum the root process terminates.
-    try {
-      signalProcessGroup(pid, "SIGTERM");
-    } catch {
-      // Not a group leader (or no permission); fall through to child-walk.
+    // Unix: signal the whole process group (OpenCode spawns detached) AND direct
+    // children via `pkill -P` (catching children that changed their PGID), then
+    // escalate to SIGKILL if either the leader or any group member survives.
+    const isGroupAlive = (): boolean => {
+      if (pid <= 1) return false;
+      try {
+        signalProcessGroup(pid, 0);
+        return true;
+      } catch (error) {
+        return (error as NodeJS.ErrnoException)?.code === "EPERM";
+      }
+    };
+    const isTreeAlive = (): boolean => openCodeProcesses.isProcessAlive(pid) || isGroupAlive();
+    const signalTree = (sig: NodeJS.Signals): boolean => {
+      let signaled = false;
+      try {
+        signalProcessGroup(pid, sig);
+        signaled = true;
+      } catch {
+        // Not a group leader (or no permission); fall through to child-walk.
+      }
+      try {
+        const res = spawnSync("pkill", [sig === "SIGKILL" ? "-KILL" : "-TERM", "-P", String(pid)], {
+          windowsHide: true,
+          timeout: 2_000,
+        });
+        if (res.status === 0) signaled = true;
+      } catch {
+        // pkill may be unavailable; ignore.
+      }
+      if (!signaled) {
+        try {
+          process.kill(pid, sig);
+          signaled = true;
+        } catch {
+          // Already exited.
+        }
+      }
+      return signaled;
+    };
+    const signaledTerm = signalTree("SIGTERM");
+    if (!signaledTerm) return false;
+    const deadline = Date.now() + 1_500;
+    while (Date.now() < deadline && isTreeAlive()) {
+      await openCodeProcesses.waitForMs(50);
     }
-    try {
-      spawnSync("pkill", ["-TERM", "-P", String(pid)], { windowsHide: true });
-    } catch {
-      // pkill may be unavailable; ignore.
+    if (isTreeAlive()) {
+      signalTree("SIGKILL");
     }
-    try {
-      process.kill(pid, "SIGTERM");
-      return true;
-    } catch {
-      return false;
-    }
+    return true;
   },
   waitForMs(ms: number): Promise<void> {
     return new Promise((resolve) => {
@@ -383,7 +413,38 @@ export function stopChildProcess(proc: ChildProcess): void {
     });
     return;
   }
-  proc.kill();
+  const pgid = typeof proc.pid === "number" && proc.pid > 1 ? proc.pid : null;
+  const isGroupAlive = (): boolean => {
+    if (pgid === null) return false;
+    try {
+      signalProcessGroup(pgid, 0);
+      return true;
+    } catch (error) {
+      return (error as NodeJS.ErrnoException)?.code === "EPERM";
+    }
+  };
+  const timer = terminateChildProcessTree(proc, null, 1_500);
+  // If the leader exits during the SIGTERM grace window while a detached child
+  // in its process group ignores SIGTERM, `terminateChildProcessTree`'s
+  // `signalChildProcessTree` no-ops on the exited `ChildProcess`. Keep a
+  // lightweight group escalation check for surviving members of `pgid` only.
+  if (pgid !== null) {
+    const groupEscalation = setTimeout(() => {
+      if (isGroupAlive()) {
+        try {
+          signalProcessGroup(pgid, "SIGKILL");
+        } catch {
+          // Group already exited.
+        }
+      }
+    }, 1_500);
+    groupEscalation.unref?.();
+    proc.once("exit", () => {
+      clearTimeout(timer);
+      if (!isGroupAlive()) clearTimeout(groupEscalation);
+    });
+  }
+  timer.unref?.();
 }
 
 // `--port` may appear in a recorded command line either bare (`--port=N` or
@@ -447,19 +508,11 @@ function pickOpenCodeListenerPid(
 }
 
 export function terminateOpenCodeServerProcesses(proc: ChildProcess, listenerPid: number | null): void {
-  const listenerHandled = listenerPid !== null && openCodeProcesses.isProcessAlive(listenerPid);
-  if (listenerHandled) {
-    if (process.platform === "win32") {
-      void openCodeProcesses.killProcessTree(listenerPid);
-    } else {
-      openCodeProcesses.killProcess(listenerPid, "SIGTERM");
-    }
-  }
-
-  // When the listener PID matches the spawned child PID, the kill above already
-  // signalled it -- do not double-kill the same process.
-  if (listenerHandled && listenerPid === proc.pid) {
-    return;
+  // Always let `stopChildProcess(proc)` handle `proc` (with full process-group
+  // signaling and SIGKILL escalation). Only separately tear down `listenerPid`
+  // when a wrapper spawned a distinct listener process.
+  if (listenerPid !== null && listenerPid !== proc.pid && openCodeProcesses.isProcessAlive(listenerPid)) {
+    void openCodeProcesses.killProcessTree(listenerPid);
   }
 
   stopChildProcess(proc);

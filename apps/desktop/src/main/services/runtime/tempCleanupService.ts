@@ -7,11 +7,21 @@ const SHIPIT_RETENTION_MS = 7 * DAY_MS;
 const SCREENSHOT_RETENTION_MS = DAY_MS;
 const ATTACHMENTS_RETENTION_MS = 7 * DAY_MS;
 
+const STALE_SCRATCH_PREFIXES = [
+  "ade-film-chrome-",
+  "ade-bench-profile-",
+  "ade-bench-chat-",
+  "ade-stream-compare-",
+  "ade-sign-in-",
+  "ade-test-home-",
+] as const;
+
 type CleanupSummary = {
   shipItEntriesRemoved: number;
   screenshotEntriesRemoved: number;
   attachmentEntriesRemoved: number;
   attachmentDirRemoved: boolean;
+  scratchEntriesRemoved: number;
 };
 
 function isOlderThan(targetPath: string, cutoffMs: number): boolean {
@@ -72,6 +82,7 @@ export function cleanupStaleTempArtifacts(args: {
     screenshotEntriesRemoved: 0,
     attachmentEntriesRemoved: 0,
     attachmentDirRemoved: false,
+    scratchEntriesRemoved: 0,
   };
 
   let entries: fs.Dirent[] = [];
@@ -105,6 +116,13 @@ export function cleanupStaleTempArtifacts(args: {
       continue;
     }
 
+    if (STALE_SCRATCH_PREFIXES.some((prefix) => entry.name.startsWith(prefix))) {
+      if (isOlderThan(entryPath, nowMs - SCREENSHOT_RETENTION_MS) && removePath(entryPath)) {
+        summary.scratchEntriesRemoved += 1;
+      }
+      continue;
+    }
+
     if (entry.name === "ade-attachments" && entry.isDirectory()) {
       const attachmentCleanup = cleanupStaleAttachmentEntries(entryPath, nowMs - ATTACHMENTS_RETENTION_MS);
       summary.attachmentEntriesRemoved += attachmentCleanup.removedEntries;
@@ -117,6 +135,7 @@ export function cleanupStaleTempArtifacts(args: {
     || summary.screenshotEntriesRemoved > 0
     || summary.attachmentEntriesRemoved > 0
     || summary.attachmentDirRemoved
+    || summary.scratchEntriesRemoved > 0
   ) {
     args.logger.info("tempCleanup.removed_stale_entries", {
       tempRoot: args.tempRoot,
@@ -124,6 +143,7 @@ export function cleanupStaleTempArtifacts(args: {
       screenshotEntriesRemoved: summary.screenshotEntriesRemoved,
       attachmentEntriesRemoved: summary.attachmentEntriesRemoved,
       attachmentDirRemoved: summary.attachmentDirRemoved,
+      scratchEntriesRemoved: summary.scratchEntriesRemoved,
     });
   }
 }

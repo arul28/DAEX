@@ -247,8 +247,14 @@ describe("systemd service install", () => {
     fs.mkdirSync(runtimeDir, { recursive: true });
     fs.writeFileSync(scriptPath, renderDetachedSupervisorScript(serviceCommand, { runtimeDir, brainPidPath }), "utf8");
     // Real processes: the supervisor's command line names its script, as the real one's does.
-    const supervisor = spawn("/bin/sh", ["-c", "sleep 30; :", scriptPath], { stdio: "ignore" });
-    const brain = spawn("/bin/sh", ["-c", "sleep 30; :"], { stdio: "ignore" });
+    // Spawn detached so killing `-pid` in `finally` takes `sleep 30` down with each shell.
+    const supervisor = spawn("/bin/sh", ["-c", "sleep 30; :", scriptPath], { stdio: "ignore", detached: true });
+    const brain = spawn("/bin/sh", ["-c", "sleep 30; :"], { stdio: "ignore", detached: true });
+    const killGroup = (pid: number | undefined) => {
+      if (typeof pid !== "number" || pid < 2) return;
+      try { process.kill(-pid, "SIGKILL"); } catch { /* already gone */ }
+      try { process.kill(pid, "SIGKILL"); } catch { /* already gone */ }
+    };
     try {
       fs.writeFileSync(path.join(runtimeDir, "brain-supervisor.json"), JSON.stringify({ supervisorPid: supervisor.pid, scriptPath, startedAt: new Date().toISOString() }));
       fs.writeFileSync(brainPidPath, `${brain.pid}\n`);
@@ -266,11 +272,15 @@ describe("systemd service install", () => {
       expect([supervisor.exitCode, supervisor.signalCode, brain.exitCode, brain.signalCode]).toEqual([null, null, null, null]);
       expect(isPidAlive(supervisor.pid!) && isPidAlive(brain.pid!)).toBe(true);
     } finally {
-      supervisor.kill("SIGKILL");
-      brain.kill("SIGKILL");
-      const record = JSON.parse(fs.readFileSync(path.join(runtimeDir, "brain-supervisor.json"), "utf8")) as { supervisorPid?: number };
-      if (record.supervisorPid && record.supervisorPid !== supervisor.pid) {
-        try { process.kill(-record.supervisorPid, "SIGKILL"); } catch { /* already gone */ }
+      killGroup(supervisor.pid);
+      killGroup(brain.pid);
+      try {
+        const record = JSON.parse(fs.readFileSync(path.join(runtimeDir, "brain-supervisor.json"), "utf8")) as { supervisorPid?: number };
+        if (record.supervisorPid && record.supervisorPid !== supervisor.pid) {
+          killGroup(record.supervisorPid);
+        }
+      } catch {
+        // Record may not exist if setup failed early.
       }
     }
   });

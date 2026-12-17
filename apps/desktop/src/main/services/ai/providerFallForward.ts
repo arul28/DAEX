@@ -18,6 +18,7 @@ import { spawn } from "node:child_process";
 import { resolveActiveToolVersionOverride } from "../../../../../ade-cli/src/services/tools/overrides";
 import type { Logger } from "../logging/logger";
 import { getMachineMainLogger } from "../logging/machineLogger";
+import { terminateProcessTree } from "../shared/processExecution";
 import { BRAND } from "../../../shared/brand";
 
 export type FallForwardLogger = Pick<Logger, "info" | "warn">;
@@ -100,6 +101,7 @@ export function runProbeProcess(
         env: options.env,
         cwd: options.cwd,
         stdio: ["ignore", "pipe", "pipe"],
+        detached: process.platform !== "win32",
         windowsHide: true,
       });
     } catch (error) {
@@ -109,7 +111,7 @@ export function runProbeProcess(
     }
     const timer = setTimeout(() => {
       timedOut = true;
-      child.kill("SIGKILL");
+      terminateProcessTree(child, "SIGKILL");
       finish(null);
     }, options.timeoutMs);
     const cap = (current: string, chunk: unknown) => (current.length > 1_000_000 ? current : current + String(chunk));

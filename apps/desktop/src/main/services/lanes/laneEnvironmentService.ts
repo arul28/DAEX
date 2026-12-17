@@ -831,6 +831,10 @@ export function createLaneEnvironmentService({
       && computeRepoLockfileFingerprint(worktreePath) === snapshotLockHash,
     );
     for (const dep of deps) {
+      if (processes.isCleanupRequested(laneId)) {
+        failures.push(CANCELLED_FOR_CLEANUP_MESSAGE);
+        break;
+      }
       if (!dep.command[0]?.trim()) {
         failures.push("An install step has no command.");
         continue;
@@ -863,6 +867,10 @@ export function createLaneEnvironmentService({
       }
       const result = await timedCommand(progress, step, dep.command.join(" "), (onLine) =>
         execCommand(dep.command, cwd, LANE_ENV_COMMAND_TIMEOUT_MS, { guardMemory: true, lowPriority: true, onLine }));
+      if (processes.isCleanupRequested(laneId)) {
+        failures.push(CANCELLED_FOR_CLEANUP_MESSAGE);
+        break;
+      }
       if (result.stoppedForMemory) {
         logger.warn("lane_env_init.dependency_stopped_for_memory", { command: commandLabel(dep.command.join(" ")), ...result.stoppedForMemory });
         failures.push(laneSetupOutOfMemoryError(result.stoppedForMemory.totalMb));
@@ -1631,11 +1639,11 @@ export function createLaneEnvironmentService({
         processes.requestCleanup(lane.id);
         logger.warn("lane_env_cleanup.waiting_for_inflight_init", { laneId: lane.id });
       }
-      // Background steps run while the lane is in use, often for minutes: a
-      // teardown stops them now instead of waiting out an install for a lane
-      // that is going away. Blocking steps keep the cooperative stop.
-      const backgroundWorktree = backgroundLanes.get(lane.id);
-      if (backgroundWorktree) processes.abortLaneEnvironment(lane.id, backgroundWorktree);
+      // Stop any setup command (background OR blocking) still running inside
+      // this lane's worktree instead of waiting out a multi-minute install for
+      // a lane that is being archived or deleted.
+      const abortTarget = backgroundLanes.get(lane.id) ?? lane.worktreePath;
+      if (abortTarget) processes.abortLaneEnvironment(lane.id, abortTarget);
       return withLaneQueue(lane.id, async () => {
         // Cleared as cleanup starts: a later init for this lane (unarchive,
         // re-init) must not inherit a cancellation meant for this teardown.
