@@ -11,7 +11,6 @@ import fs from "node:fs";
 import path from "node:path";
 import type {
   AgentChatGeminiVoiceToolResult,
-  VoiceSurfaceKind,
   VoiceUiAction,
 } from "../../../shared/types";
 import { ADE_DIR_NAME_PATTERN } from "../../../shared/adeDirNames";
@@ -21,13 +20,12 @@ import type { AdeActionDomain } from "../adeActions/domains";
 import type { Logger } from "../logging/logger";
 import { isPathInside } from "../shared/pathCompare";
 import { readFileWithinRootSecure, resolvePathWithinRoot } from "../shared/utils";
+import { handleLookAtSurface } from "./geminiVoiceSurface";
 import { scrubVoiceFileContent, scrubVoiceTraceText, type VoiceLiveTraceSnapshot } from "./voiceLiveTrace";
 
 export { GEMINI_VOICE_TOOL_DECLARATIONS } from "./geminiVoiceToolSchemas";
 
 const TOOL_TIMEOUT_MS = 12_000;
-const MAX_VIDEO_FRAME_RAW_BYTES = 44 * 1024;
-const MAX_PASSTHROUGH_IMAGE_BYTES = 6 * 1024 * 1024;
 const MAX_REPO_FILE_BYTES = 512 * 1024;
 const MAX_FILE_READ_LINES = 140;
 const MAX_SEARCH_MATCHES = 20;
@@ -64,7 +62,7 @@ export type GeminiVoiceToolContext = {
   stopAgent: () => Promise<{ ok: boolean; message: string }>;
   requestEndCall: () => void;
   renameChat: (title: string) => Promise<void>;
-  readOtherChat: (targetSessionId: string, limit?: number) => Promise<unknown>;
+  readOtherChat: (targetSessionId: string, limit?: number) => Promise<Array<{ role: "user" | "assistant"; text: string }>>;
   messageOtherChat: (targetSessionId: string, text: string) => Promise<void>;
 };
 
@@ -132,85 +130,6 @@ function extractDiffFiles(raw: unknown): Array<Record<string, unknown>> {
     return [...byPath.values()];
   }
   return Array.isArray(obj.files) ? (obj.files as Array<Record<string, unknown>>) : [];
-}
-
-/**
- * Prepares an image for the WebRTC DataChannel. When running inside Electron
- * main, downscales to ≤44 KiB JPEG immediately; when running in a headless
- * Node brain (`apps/ade-cli`), returns a bounded PNG/JPEG payload that the
- * renderer compresses via `OffscreenCanvas`/`<canvas>` before sending.
- */
-function prepareFrameForVoice(
-  base64OrDataUrl: string,
-): { mimeType: "image/jpeg" | "image/png"; dataBase64: string } | null {
-  const cleaned = base64OrDataUrl.replace(/^data:image\/[a-z0-9.+-]+;base64,/i, "").trim();
-  if (!cleaned) return null;
-  const rawBuf = Buffer.from(cleaned, "base64");
-  if (rawBuf.length === 0) return null;
-  const isJpeg = rawBuf[0] === 0xff && rawBuf[1] === 0xd8;
-  const isPng = rawBuf.length >= 8 && rawBuf[0] === 0x89 && rawBuf[1] === 0x50 && rawBuf[2] === 0x4e && rawBuf[3] === 0x47;
-  if (isJpeg && rawBuf.length <= MAX_VIDEO_FRAME_RAW_BYTES) {
-    return { mimeType: "image/jpeg", dataBase64: cleaned };
-  }
-  try {
-    // Electron `nativeImage` is available in Electron main; absent in headless Node brains.
-    // eslint-disable-next-line @typescript-eslint/no-require-imports
-    const electron = require("electron") as {
-      nativeImage?: {
-        createFromBuffer: (buf: Buffer) => {
-          isEmpty: () => boolean;
-          getSize: () => { width: number; height: number };
-          resize: (opts: { width: number }) => { toJPEG: (q: number) => Buffer };
-          toJPEG: (q: number) => Buffer;
-        };
-      };
-    };
-    const nativeImage = electron?.nativeImage;
-    if (nativeImage) {
-      const img = nativeImage.createFromBuffer(rawBuf);
-      if (!img.isEmpty()) {
-        const size = img.getSize();
-        for (const [maxW, quality] of [[1024, 72], [768, 65], [640, 55], [480, 48]] as const) {
-          const target = size.width > maxW ? img.resize({ width: maxW }) : img;
-          const jpeg = target.toJPEG(quality);
-          if (jpeg.length > 0 && jpeg.length <= MAX_VIDEO_FRAME_RAW_BYTES) {
-            return { mimeType: "image/jpeg", dataBase64: jpeg.toString("base64") };
-          }
-        }
-      }
-    }
-  } catch {
-    // Headless Node brain: hand bounded raw image to renderer for canvas compression.
-  }
-  if ((isJpeg || isPng) && rawBuf.length <= MAX_PASSTHROUGH_IMAGE_BYTES) {
-    return { mimeType: isJpeg ? "image/jpeg" : "image/png", dataBase64: cleaned };
-  }
-  return null;
-}
-
-function summarizeDomOrText(obs: Record<string, unknown> | null): string {
-  if (!obs) return "";
-  if (typeof obs.text === "string" && obs.text.trim()) return scrubVoiceTraceText(obs.text, 1_600);
-  if (typeof obs.domSummary === "string" && obs.domSummary.trim()) return scrubVoiceTraceText(obs.domSummary, 1_600);
-  if (typeof obs.summary === "string" && obs.summary.trim()) return scrubVoiceTraceText(obs.summary, 1_600);
-  const dom = obs.dom as Record<string, unknown> | undefined;
-  if (dom && typeof dom === "object") {
-    const parts: string[] = [];
-    if (typeof dom.text === "string" && dom.text.trim()) parts.push(dom.text.trim());
-    if (Array.isArray(dom.elements)) {
-      const labels = dom.elements
-        .slice(0, 30)
-        .map((el) => {
-          if (!el || typeof el !== "object") return "";
-          const rec = el as Record<string, unknown>;
-          return [rec.role, rec.label ?? rec.text ?? rec.name].filter(Boolean).join(": ");
-        })
-        .filter(Boolean);
-      if (labels.length > 0) parts.push(labels.join(" | "));
-    }
-    if (parts.length > 0) return scrubVoiceTraceText(parts.join(" — "), 1_600);
-  }
-  return "";
 }
 
 async function resolvePrId(
@@ -644,212 +563,6 @@ async function handlePrsAndIssuesRead(
   return wrap(true, "Issues", `${arr.length} found`, { projectName, count: arr.length, issues: arr });
 }
 
-async function handleLookAtSurface(
-  ctx: GeminiVoiceToolContext,
-  services: VoiceActionServicesMap | null,
-  params: Record<string, unknown>,
-  wrap: WrapFn,
-): Promise<AgentChatGeminiVoiceToolResult> {
-  const requested = asString(params.surface) || "auto";
-  const candidates: VoiceSurfaceKind[] = requested === "auto"
-    ? ["browser", "app_control", "ios", "android"]
-    : [requested as VoiceSurfaceKind];
-
-  const extractRawImage = async (obs: Record<string, unknown> | null): Promise<string> => {
-    if (!obs) return "";
-    const inline = obs.dataUrl
-      ?? obs.screenshotDataUrl
-      ?? obs.base64
-      ?? (obs.screenshot as { dataUrl?: unknown; base64?: unknown } | undefined)?.dataUrl
-      ?? (obs.screenshot as { base64?: unknown } | undefined)?.base64;
-    if (typeof inline === "string" && inline.trim()) return inline.trim();
-    const filePath = asString(obs.filePath ?? obs.path, 500);
-    if (filePath) {
-      try {
-        const stat = await fs.promises.stat(filePath);
-        if (stat.isFile() && stat.size > 0 && stat.size <= MAX_PASSTHROUGH_IMAGE_BYTES) {
-          return (await fs.promises.readFile(filePath)).toString("base64");
-        }
-      } catch {
-        // File unreadable; proceed with text summary only.
-      }
-    }
-    return "";
-  };
-
-  for (const surface of candidates) {
-    if (surface === "ios" && process.platform !== "darwin") {
-      if (requested === "ios") {
-        return wrap(false, "iOS Simulator", "macOS only", {
-          error: "Local iOS Simulator inspection is only available on macOS. Browser, App Control, and Android work on Windows and Linux.",
-        });
-      }
-      continue;
-    }
-    try {
-      if (surface === "browser" && services?.built_in_browser) {
-        const obs = await callDomain(services, "built_in_browser", "observe", {
-          chatSessionId: ctx.sessionId,
-          ...(ctx.laneId ? { laneId: ctx.laneId } : {}),
-          includeScreenshot: true,
-          includeDataUrl: true,
-          includeDom: true,
-        }) as Record<string, unknown> | null;
-        if (!obs || obs.ok === false) {
-          if (requested !== "auto") {
-            return wrap(false, "Look at browser", "not open", {
-              error: typeof obs?.error === "string" && obs.error.trim()
-                ? obs.error.trim()
-                : "No active DAEX Browser tab is open right now.",
-            });
-          }
-          continue;
-        }
-        const frame = prepareFrameForVoice(await extractRawImage(obs));
-        const textSummary = summarizeDomOrText(obs);
-        const title = asString(obs.title, 120) || asString(obs.url, 120);
-        if (!frame && !textSummary && !title) {
-          if (requested !== "auto") {
-            return wrap(false, "Look at browser", "no content", {
-              error: "DAEX Browser did not return a frame or page summary.",
-            });
-          }
-          continue;
-        }
-        return wrap(
-          true,
-          "Looking at DAEX Browser",
-          (title || "DAEX Browser").slice(0, 48),
-          {
-            surface: "browser",
-            url: obs.url ?? null,
-            title: obs.title ?? null,
-            frameAttached: Boolean(frame),
-            textSummary,
-          },
-          frame ? { videoFrame: { ...frame, surfaceLabel: "DAEX Browser" } } : undefined,
-        );
-      }
-      if (surface === "app_control" && services?.app_control) {
-        const obs = await callDomain(services, "app_control", "observe", {
-          ...(ctx.laneId ? { laneId: ctx.laneId } : {}),
-          includeScreenshot: true,
-          includeDataUrl: true,
-          includeDom: true,
-        }) as Record<string, unknown> | null;
-        if (!obs || obs.ok === false) {
-          if (requested !== "auto") {
-            return wrap(false, "Look at App Control", "not open", {
-              error: typeof obs?.error === "string" && obs.error.trim()
-                ? obs.error.trim()
-                : "No active App Control session is open right now.",
-            });
-          }
-          continue;
-        }
-        const frame = prepareFrameForVoice(await extractRawImage(obs));
-        const summary = summarizeDomOrText(obs);
-        if (!frame && !summary && !asString(obs.title, 120)) {
-          if (requested !== "auto") {
-            return wrap(false, "Look at App Control", "no content", {
-              error: "App Control did not return a frame or UI summary.",
-            });
-          }
-          continue;
-        }
-        return wrap(
-          true,
-          "Looking at App Control",
-          frame ? "frame sent" : "summary",
-          {
-            surface: "app_control",
-            title: obs.title ?? null,
-            frameAttached: Boolean(frame),
-            summary,
-          },
-          frame ? { videoFrame: { ...frame, surfaceLabel: "App Control" } } : undefined,
-        );
-      }
-      if (surface === "ios" && services?.ios_simulator && ctx.laneId) {
-        // In auto mode, only capture an iOS Simulator if this lane actually has
-        // an active simulator session — avoid screenshotting an unrelated booted
-        // simulator on the Mac when the user didn't open iOS in this lane.
-        if (requested === "auto" && typeof services.ios_simulator.getStatus === "function") {
-          const status = await callDomain(services, "ios_simulator", "getStatus", {
-            laneId: ctx.laneId,
-          }).catch(() => null) as { activeSession?: unknown; deviceSession?: unknown } | null;
-          if (!status?.activeSession && !status?.deviceSession) {
-            continue;
-          }
-        }
-        const shot = await callDomain(services, "ios_simulator", "screenshot", {
-          laneId: ctx.laneId,
-          proof: false,
-        }) as Record<string, unknown> | null;
-        const frame = shot && shot.ok !== false ? prepareFrameForVoice(await extractRawImage(shot)) : null;
-        if (!frame) {
-          if (requested !== "auto") {
-            return wrap(false, "Look at iOS Simulator", "no frame", {
-              error: typeof shot?.error === "string" && shot.error.trim()
-                ? shot.error.trim()
-                : "No active iOS Simulator frame could be captured right now.",
-            });
-          }
-          continue;
-        }
-        return wrap(
-          true,
-          "Looking at iOS Simulator",
-          "frame sent",
-          { surface: "ios", frameAttached: true },
-          { videoFrame: { ...frame, surfaceLabel: "iOS Simulator" } },
-        );
-      }
-      if (surface === "android" && services?.android_emulator && ctx.laneId) {
-        if (requested === "auto" && typeof services.android_emulator.getStatus === "function") {
-          const status = await callDomain(services, "android_emulator", "getStatus", {
-            laneId: ctx.laneId,
-          }).catch(() => null) as { lane?: { state?: unknown } | null } | null;
-          if (status?.lane?.state !== "booted") {
-            continue;
-          }
-        }
-        const shot = await callDomain(services, "android_emulator", "screenshot", {
-          laneId: ctx.laneId,
-          proof: false,
-        }) as Record<string, unknown> | null;
-        const frame = shot && shot.ok !== false ? prepareFrameForVoice(await extractRawImage(shot)) : null;
-        if (!frame) {
-          if (requested !== "auto") {
-            return wrap(false, "Look at Android Emulator", "no frame", {
-              error: typeof shot?.error === "string" && shot.error.trim()
-                ? shot.error.trim()
-                : "No active Android Emulator frame could be captured right now.",
-            });
-          }
-          continue;
-        }
-        return wrap(
-          true,
-          "Looking at Android Emulator",
-          "frame sent",
-          { surface: "android", frameAttached: true },
-          { videoFrame: { ...frame, surfaceLabel: "Android Emulator" } },
-        );
-      }
-    } catch {
-      if (requested !== "auto") {
-        return wrap(false, `Look at ${surface}`, "not open", {
-          error: `No active ${surface} surface is open right now.`,
-        });
-      }
-    }
-  }
-  return wrap(false, "Surface look", "none open", {
-    error: "No inspectable Browser, App Control, Simulator, or Android Emulator surface is currently open.",
-  });
-}
-
 export async function executeGeminiVoiceTool(
   ctx: GeminiVoiceToolContext,
   args: { callId: string; name: string; arguments?: Record<string, unknown> },
@@ -901,14 +614,19 @@ export async function executeGeminiVoiceTool(
             ? ctx.sessionId
             : (asString(params.targetSessionId, 120) || ctx.sessionId);
           const limit = Math.min(60, Math.max(4, Math.floor(asNumber(params.limit) ?? 24)));
-          const detail = await ctx.readOtherChat(targetSessionId, limit);
-          const count = Array.isArray(detail) ? detail.length : undefined;
+          const rawMessages = await ctx.readOtherChat(targetSessionId, limit);
+          const messages = Array.isArray(rawMessages)
+            ? rawMessages.map((entry) => ({
+                role: entry.role,
+                text: scrubVoiceFileContent(entry.text, 1_000),
+              }))
+            : [];
           const isCurrent = targetSessionId === ctx.sessionId;
           return wrap(
             true,
             isCurrent ? "Thread history" : "Read chat",
-            count != null ? `${count} ${count === 1 ? "message" : "messages"}` : targetSessionId.slice(0, 8),
-            { sessionId: targetSessionId, isCurrentThread: isCurrent, messages: detail },
+            `${messages.length} ${messages.length === 1 ? "message" : "messages"}`,
+            { sessionId: targetSessionId, isCurrentThread: isCurrent, messages },
           );
         }
         if (op === "list_lanes") {
@@ -987,7 +705,13 @@ export async function executeGeminiVoiceTool(
       }
 
       case "look_at_surface":
-        return await handleLookAtSurface(ctx, services, params, wrap);
+        return await handleLookAtSurface(
+          ctx,
+          services,
+          (domain, action, ...callArgs) => callDomain(services, domain, action, ...callArgs),
+          params,
+          wrap,
+        );
 
       case "navigate_ui": {
         const kind = asString(params.kind);
