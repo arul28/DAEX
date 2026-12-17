@@ -1275,6 +1275,13 @@ describe("createAgentChatService", () => {
       });
       expect(events.some((event) => event.event.type === "system_notice" && event.event.status === "spawn_takeover"
         && (event.event.detail as any)?.spawnTakeover?.childSessionId === released)).toBe(false);
+
+      // The parent's own promote re-checks at the change: a takeover since its check stays.
+      expect(() => service.setSpawnKind({ sessionId: takenOver, spawnKind: "subagent", actingAgentSessionId: parent.id }))
+        .toThrow(/took this chat over/);
+      expect((await service.getSessionSummary(takenOver))?.spawnKind).toBe("peer");
+      expect(service.setSpawnKind({ sessionId: released, spawnKind: "subagent", actingAgentSessionId: parent.id }))
+        .toMatchObject({ spawnKind: "subagent", reportingTakenOver: false });
     });
 
     it("promotes a peer back to a subagent when the parent still exists", async () => {

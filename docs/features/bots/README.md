@@ -510,9 +510,10 @@ the app naming the computer and action. One exception: `chat.setSpawnKind` on a
 chat whose parent is the caller runs with no card (read first with
 `chat.getSessionSummary` on that machine: the caller's own id here, its
 `remote:<device>:<id>` there); turning reports back on for a chat the person
-took over still asks. A "peer" switch carries `actingAgentSessionId` (set by
-the tool, never the model), so the chat records a release, not the person's
-takeover. The CTO's own shell may likewise run `daex chat demote <child>` on
+took over still asks. A no-card switch carries `actingAgentSessionId` (set by
+the tool, never the model): on "peer" the chat records a release, not the
+person's takeover, and on "subagent" the chat refuses if the person took it
+over after the check. The CTO's own shell may likewise run `daex chat demote <child>` on
 its direct children; the runtime stamps the same marker.
 
 ### Asking a scout

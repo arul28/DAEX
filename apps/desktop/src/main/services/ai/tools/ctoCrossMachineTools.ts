@@ -684,8 +684,7 @@ export function createCtoCrossMachineToolKit(deps: CtoCrossMachineToolDeps) {
         let callArgs = args;
         if (reportingSwitch && args) {
           const { actingAgentSessionId: _modelSent, ...switchArgs } = args;
-          const releases = ownChildParent && switchArgs.spawnKind === "peer";
-          callArgs = releases ? { ...switchArgs, actingAgentSessionId: ownChildParent } : switchArgs;
+          callArgs = ownChildParent ? { ...switchArgs, actingAgentSessionId: ownChildParent } : switchArgs;
         }
         const result = await deps.crossMachine.runAction(target, {
           domain,

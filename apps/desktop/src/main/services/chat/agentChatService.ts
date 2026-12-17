@@ -62412,9 +62412,17 @@ export function createAgentChatService(args: {
     // the chat may turn reports back on.
     // A stale actor (the parent changed since the caller checked) is refused,
     // never recorded as the person's takeover.
+    // The parent turning reports back on is checked here too, at the change:
+    // a takeover by the person since its check is never undone without asking.
     const actor = actingAgentSessionId?.trim();
-    if (actor && actor !== ensureManagedSession(sessionId).session.orchestrationParentSessionId?.trim()) {
-      throw new Error("This chat no longer reports to you, so you can't change whether it reports back.");
+    if (actor) {
+      const session = ensureManagedSession(sessionId).session;
+      if (actor !== session.orchestrationParentSessionId?.trim()) {
+        throw new Error("This chat no longer reports to you, so you can't change whether it reports back.");
+      }
+      if (spawnKind === "subagent" && reportingTakenOver(session)) {
+        throw new Error("The user took this chat over, so it can't report back to you without asking them.");
+      }
     }
     return applySpawnKindChange({
       sessionId,

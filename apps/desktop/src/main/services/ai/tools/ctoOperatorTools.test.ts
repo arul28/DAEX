@@ -725,7 +725,7 @@ describe("createCtoOperatorTools", () => {
       action: "setSpawnKind", args: { sessionId: "own-child", spawnKind: "peer", actingAgentSessionId: cto },
     }));
     expect(runAction).toHaveBeenCalledWith(studio, expect.objectContaining({
-      action: "setSpawnKind", args: { sessionId: "own-child", spawnKind: "subagent" },
+      action: "setSpawnKind", args: { sessionId: "own-child", spawnKind: "subagent", actingAgentSessionId: cto },
     }));
 
     // Another parent's chat, or reports back on for a chat marked taken over: the card as before.
