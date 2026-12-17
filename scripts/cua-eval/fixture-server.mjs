@@ -938,23 +938,25 @@ export async function startFixtureServer({ host = "127.0.0.1", port = 0 } = {}) 
   let seq = 0;
   const firedSignals = new Set();
   const signalWaiters = new Map();
-  const closedTabsRecorded = new Set();
+  const closedTabsRecorded = new Map();
   const activePresenceStreams = new Set();
   let closingServer = false;
 
   function appendEvent({ page, seed, run, kind, data }) {
+    const normalizedSeed = normalizeSeed(seed, 1);
+    const normalizedRun = typeof run === "string" ? run : "default";
     if (kind === "tab_closed" && data?.tabName) {
-      const dedupeKey = `${run || "default"}::${normalizeSeed(seed, 1)}::${data.tabName}`;
+      const dedupeKey = JSON.stringify([normalizedRun, normalizedSeed, data.tabName]);
       if (closedTabsRecorded.has(dedupeKey)) return seq;
-      closedTabsRecorded.add(dedupeKey);
+      closedTabsRecorded.set(dedupeKey, { seed: normalizedSeed, run: normalizedRun });
     }
     seq += 1;
     events.push({
       seq,
       ts: Date.now(),
       page: typeof page === "string" ? page : "unknown",
-      seed: normalizeSeed(seed, 1),
-      run: typeof run === "string" ? run : "default",
+      seed: normalizedSeed,
+      run: normalizedRun,
       kind: typeof kind === "string" ? kind : "unknown",
       data: data && typeof data === "object" ? data : {},
     });
@@ -1087,8 +1089,12 @@ export async function startFixtureServer({ host = "127.0.0.1", port = 0 } = {}) 
             for (const key of [...firedSignals]) {
               if (key.endsWith(`::${body.run}`)) firedSignals.delete(key);
             }
-            for (const key of [...closedTabsRecorded]) {
-              if (key.startsWith(`${body.run}::`)) closedTabsRecorded.delete(key);
+          }
+          if (!body.page || body.page === "tabs") {
+            for (const [key, meta] of [...closedTabsRecorded.entries()]) {
+              if (targetSeed != null && meta.seed !== targetSeed) continue;
+              if (body.run && meta.run !== body.run) continue;
+              closedTabsRecorded.delete(key);
             }
           }
         }
