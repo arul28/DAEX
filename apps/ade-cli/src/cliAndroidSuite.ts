@@ -275,7 +275,7 @@ export function buildAndroidSuitePlan(
         throw usage("--points requires an array of at least 2 points.");
       }
       points = parsed.map((entry, index) => {
-        if (Array.isArray(entry) && entry.length >= 2 && typeof entry[0] === "number" && typeof entry[1] === "number") {
+        if (Array.isArray(entry) && entry.length >= 2 && typeof entry[0] === "number" && Number.isFinite(entry[0]) && typeof entry[1] === "number" && Number.isFinite(entry[1])) {
           const atMs = typeof entry[2] === "number" && Number.isFinite(entry[2]) ? entry[2] : undefined;
           return { x: entry[0], y: entry[1], ...(atMs == null ? {} : { atMs }) };
         }

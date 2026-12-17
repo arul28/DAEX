@@ -113,159 +113,38 @@ const HASH_FRAME_HEIGHT = 320;
 const HASH_FRAME_BYTES = HASH_FRAME_WIDTH * HASH_FRAME_HEIGHT;
 const RESET_VIDEO_DEBOUNCE_MS = 250;
 
-// A decoder belongs to a single scrcpy session and only exists during a
-// burst of agent reads. Never backpressure the control or recording sockets.
-function previewDecoder(binary: string, logger: Logger | null, ended: () => void, display: { width: number; height: number }) {
-  // Scale in the decoder so a point on the JPEG always names a device
-  // pixel. scrcpy turns the video with the display.
-  const long = Math.max(display.width, display.height);
-  const short = Math.min(display.width, display.height);
-  const scale = `scale=w='if(gt(iw,ih),${long},${short})':h='if(gt(iw,ih),${short},${long})':flags=fast_bilinear`;
-  const child = spawn(binary, [
-    "-nostdin", "-loglevel", "error", "-protocol_whitelist", "pipe", "-threads", "1",
-    "-flags", "low_delay", "-probesize", "32", "-analyzeduration", "1",
-    "-f", "h264", "-i", "pipe:0", "-an", "-threads", "1", "-fps_mode", "passthrough",
-    "-vf", scale, "-c:v", "mjpeg", "-q:v", "4", "-f", "image2pipe", "pipe:1",
-  ], { stdio: ["pipe", "pipe", "ignore"], windowsHide: true });
-  type FramePacket = { buffer: Buffer; frameSeq: number; capturedAtMs: number; arrivedAtPerf: number };
-  let latest: FramePacket | null = null;
-  // One non-config packet is one H.264 access unit. ffmpeg emits one
-  // JPEG per decoded unit in passthrough mode. Discard outstanding output
-  // across config boundaries, including partially received JPEGs.
-  // Date the access unit at ingress so frameAgeMs reflects true capture age.
-  const arrivals: number[] = [];
-  let inputAtPerf = 0;
-  let needKeyframe = true;
-  let submitted = 0;
-  let decoded = 0;
-  let discardThrough = 0;
-  const reset = () => {
-    latest = null;
-    discardThrough = submitted;
-  };
-  const markInput = () => {
-    inputAtPerf = performance.now();
-  };
-  let pending: Buffer = Buffer.alloc(0);
-  let stopped = false;
-  let idle: NodeJS.Timeout | undefined;
-  const readers = new Set<(frame: FramePacket | null) => void>();
-  const stop = (error?: Error) => {
-    if (stopped) return;
-    stopped = true;
-    if (error) logger?.warn("android.preview_decoder_failed", { error: error.message });
-    clearTimeout(idle);
-    child.stdin.destroy();
-    child.stdout.destroy();
-    if (child.exitCode === null && !child.killed) terminateProcessTree(child);
-    for (const resolve of readers) resolve(null);
-    ended();
-  };
-  child.on("error", stop);
-  child.stdin.on("error", stop);
-  child.stdout.on("error", stop);
-  child.once("close", () => stop());
-  const eoi = Buffer.from([0xff, 0xd9]);
-  child.stdout.on("data", (data: Buffer) => {
-    pending = Buffer.concat([pending, data]);
-    if (pending.length > 8 * 1024 * 1024) return stop(new Error("Oversized preview image"));
-    for (let end = pending.indexOf(eoi); end !== -1; end = pending.indexOf(eoi)) {
-      const image = Buffer.from(pending.subarray(0, end + 2));
-      pending = pending.subarray(end + 2);
-      const arrived = arrivals.shift();
-      const nowPerf = performance.now();
-      if (++decoded <= discardThrough || arrived === undefined) continue;
-      const packet: FramePacket = {
-        buffer: image,
-        frameSeq: decoded,
-        capturedAtMs: Math.round(Date.now() - Math.max(0, nowPerf - arrived)),
-        arrivedAtPerf: arrived,
-      };
-      latest = packet;
-      for (const resolve of readers) resolve(packet);
-    }
-  });
-  // AUD terminates the last access unit even when the emulator goes still.
-  const delimiter = Buffer.from([0, 0, 0, 1, 9, 0xf0]);
-  return {
-    stop,
-    invalidate: reset,
-    markInput,
-    push(packet: ScrcpyVideoPacket) {
-      if (stopped) return;
-      if (packet.config) {
-        reset();
-        needKeyframe = true;
-      } else {
-        // A decoder joining mid-GOP drops leading deltas. Counting them
-        // would date all subsequent JPEGs against the wrong packets.
-        if (needKeyframe && !packet.keyframe) return;
-        needKeyframe = false;
-        if (arrivals.length >= 60) return stop(new Error("Preview decoder stopped producing images"));
-        arrivals.push(performance.now());
-        submitted++;
-      }
-      if (child.stdin.writableLength > 2 * 1024 * 1024) return stop(new Error("Preview decoder fell behind"));
-      child.stdin.write(packet.data);
-      if (!packet.config) child.stdin.write(delimiter);
-    },
-    read(timeout: number, refresh?: () => void, options?: { waitAfterInputMs?: number }): Promise<FramePacket | null> {
-      if (stopped) return Promise.resolve(null);
-      clearTimeout(idle);
-      idle = setTimeout(stop, DECODER_IDLE_TIMEOUT_MS);
-      idle.unref();
-      // Static scrcpy screens emit no H.264 packets until pixels change: keep
-      // reusing `latest` directly without restarting MediaCodec.
-      if (latest && latest.arrivedAtPerf >= inputAtPerf) {
-        return Promise.resolve(latest);
-      }
-      // After an input, wait briefly for a natural post-input delta. If none
-      // arrives, the display did not change: return the current frame cleanly
-      // without triggering an expensive encoder reset.
-      if (latest) {
-        const waitMs = Math.min(timeout, Math.max(0, options?.waitAfterInputMs ?? 80));
-        if (waitMs <= 0) return Promise.resolve(latest);
-        return new Promise((resolve) => {
-          const done = (value: FramePacket | null) => {
-            readers.delete(done);
-            clearTimeout(timer);
-            resolve(value ?? latest);
-          };
-          const timer = setTimeout(() => done(latest), waitMs);
-          readers.add(done);
-        });
-      }
-      if (!readers.size) refresh?.();
-      return new Promise((resolve) => {
-        const done = (value: FramePacket | null) => {
-          readers.delete(done);
-          clearTimeout(timer);
-          resolve(value);
-        };
-        const timer = setTimeout(() => done(null), timeout);
-        readers.add(done);
-      });
-    },
-  };
-}
+type DecodedPacket<T> = {
+  value: T;
+  frameSeq: number;
+  capturedAtMs: number;
+  arrivedAtPerf: number;
+};
+
+type H264PipeDecoderSpec<T> = {
+  binary: string;
+  ffmpegArgs: string[];
+  maxPendingBytes: number;
+  defaultWaitAfterInputMs: number;
+  logEvent: string;
+  label: string;
+  logger: Logger | null;
+  ended: () => void;
+  extract: (pending: Buffer, emit: (value: T) => void) => Buffer;
+};
 
 /**
- * Lightweight status-bar-masked frame hasher over the live scrcpy H.264 stream.
- * Crops the top 6% status bar (clock/battery/signal) and downscales to a fixed
- * 160x320 grayscale frame (51,200 bytes) for sub-millisecond SHA-256 hashing.
- * Uses only stdin/stdout pipes so it runs identically on macOS, Windows & Linux.
+ * Shared low-delay H.264 stdin->stdout ffmpeg pipe decoder used by both
+ * `previewDecoder` (JPEG frames) and `hashDecoder` (status-bar-masked raw
+ * grayscale hashes). Uses only stdin/stdout pipes so it runs identically on
+ * macOS, Windows, and Linux.
  */
-function hashDecoder(binary: string, logger: Logger | null, ended: () => void) {
-  const filter = `crop=iw:ih-ceil(ih*0.06):0:ceil(ih*0.06),scale=${HASH_FRAME_WIDTH}:${HASH_FRAME_HEIGHT}:flags=fast_bilinear,format=gray`;
-  const child = spawn(binary, [
-    "-nostdin", "-loglevel", "error", "-protocol_whitelist", "pipe", "-threads", "1",
-    "-flags", "low_delay", "-probesize", "32", "-analyzeduration", "1",
-    "-f", "h264", "-i", "pipe:0", "-an", "-threads", "1", "-fps_mode", "passthrough",
-    "-vf", filter, "-f", "rawvideo", "pipe:1",
-  ], { stdio: ["pipe", "pipe", "ignore"], windowsHide: true });
-  type HashPacket = { hash: string; frameSeq: number; capturedAtMs: number; arrivedAtPerf: number };
-  let latest: HashPacket | null = null;
-  const arrivals: number[] = [];
+function createH264PipeDecoder<T>(spec: H264PipeDecoderSpec<T>) {
+  const child = spawn(spec.binary, spec.ffmpegArgs, { stdio: ["pipe", "pipe", "ignore"], windowsHide: true });
+  let latest: DecodedPacket<T> | null = null;
+  // Each non-config H.264 access unit records its ingress time and monotonic
+  // device videoFrameSeq. ffmpeg emits one output unit per decoded access unit
+  // in passthrough mode, keeping frameSeq consistent across decoders.
+  const arrivals: Array<{ at: number; seq: number }> = [];
   let inputAtPerf = 0;
   let needKeyframe = true;
   let submitted = 0;
@@ -274,10 +153,11 @@ function hashDecoder(binary: string, logger: Logger | null, ended: () => void) {
   let pending: Buffer = Buffer.alloc(0);
   let stopped = false;
   let idle: NodeJS.Timeout | undefined;
-  const readers = new Set<(frame: HashPacket | null) => void>();
+  const readers = new Set<(frame: DecodedPacket<T> | null) => void>();
   const reset = () => {
+    // Keep `pending` untouched so fixed-size rawvideo framing never loses byte
+    // alignment mid-frame; stale outputs are skipped via `discardThrough`.
     latest = null;
-    pending = Buffer.alloc(0);
     discardThrough = submitted;
   };
   const markInput = () => {
@@ -286,13 +166,14 @@ function hashDecoder(binary: string, logger: Logger | null, ended: () => void) {
   const stop = (error?: Error) => {
     if (stopped) return;
     stopped = true;
-    if (error) logger?.warn("android.hash_decoder_failed", { error: error.message });
+    if (error) spec.logger?.warn(spec.logEvent, { error: error.message });
     clearTimeout(idle);
     child.stdin.destroy();
     child.stdout.destroy();
     if (child.exitCode === null && !child.killed) terminateProcessTree(child);
-    for (const resolve of readers) resolve(null);
-    ended();
+    for (const resolve of [...readers]) resolve(null);
+    readers.clear();
+    spec.ended();
   };
   child.on("error", stop);
   child.stdin.on("error", stop);
@@ -300,85 +181,99 @@ function hashDecoder(binary: string, logger: Logger | null, ended: () => void) {
   child.once("close", () => stop());
   child.stdout.on("data", (data: Buffer) => {
     pending = pending.length === 0 ? data : Buffer.concat([pending, data]);
-    if (pending.length > 4 * 1024 * 1024) return stop(new Error("Oversized hash decoder buffer"));
-    while (pending.length >= HASH_FRAME_BYTES) {
-      const frame = pending.subarray(0, HASH_FRAME_BYTES);
-      pending = pending.subarray(HASH_FRAME_BYTES);
-      const arrived = arrivals.shift();
+    if (pending.length > spec.maxPendingBytes) return stop(new Error(`Oversized ${spec.label} buffer`));
+    pending = spec.extract(pending, (value) => {
+      const arrival = arrivals.shift();
       const nowPerf = performance.now();
-      if (++decoded <= discardThrough || arrived === undefined) continue;
-      const hash = createHash("sha256").update(frame).digest("hex");
-      const packet: HashPacket = {
-        hash,
-        frameSeq: decoded,
-        capturedAtMs: Math.round(Date.now() - Math.max(0, nowPerf - arrived)),
-        arrivedAtPerf: arrived,
+      if (++decoded <= discardThrough || arrival === undefined) return;
+      const packet: DecodedPacket<T> = {
+        value,
+        frameSeq: arrival.seq,
+        capturedAtMs: Math.round(Date.now() - Math.max(0, nowPerf - arrival.at)),
+        arrivedAtPerf: arrival.at,
       };
       latest = packet;
-      for (const resolve of readers) resolve(packet);
-    }
+      for (const resolve of [...readers]) resolve(packet);
+    });
   });
+  // AUD terminates the last access unit even when the emulator goes still.
   const delimiter = Buffer.from([0, 0, 0, 1, 9, 0xf0]);
+  const bumpIdle = () => {
+    clearTimeout(idle);
+    idle = setTimeout(stop, DECODER_IDLE_TIMEOUT_MS);
+    idle.unref();
+  };
   return {
     stop,
     invalidate: reset,
     markInput,
-    lastInputAtPerf: () => inputAtPerf,
-    push(packet: ScrcpyVideoPacket) {
+    push(packet: ScrcpyVideoPacket, videoSeq: number) {
       if (stopped) return;
       if (packet.config) {
         reset();
         needKeyframe = true;
       } else {
+        // A decoder joining mid-GOP drops leading deltas. Counting them
+        // would date all subsequent frames against the wrong packets.
         if (needKeyframe && !packet.keyframe) return;
         needKeyframe = false;
-        if (arrivals.length >= 60) return stop(new Error("Hash decoder stopped producing frames"));
-        arrivals.push(performance.now());
+        if (arrivals.length >= 60) return stop(new Error(`${spec.label} stopped producing frames`));
+        arrivals.push({ at: performance.now(), seq: videoSeq });
         submitted++;
       }
-      if (child.stdin.writableLength > 2 * 1024 * 1024) return stop(new Error("Hash decoder fell behind"));
+      if (child.stdin.writableLength > 2 * 1024 * 1024) return stop(new Error(`${spec.label} fell behind`));
       child.stdin.write(packet.data);
       if (!packet.config) child.stdin.write(delimiter);
     },
-    read(timeout: number, refresh?: () => void, options?: { waitAfterInputMs?: number }): Promise<HashPacket | null> {
+    read(timeout: number, refresh?: () => void, options?: { waitAfterInputMs?: number }): Promise<DecodedPacket<T> | null> {
       if (stopped) return Promise.resolve(null);
-      clearTimeout(idle);
-      idle = setTimeout(stop, DECODER_IDLE_TIMEOUT_MS);
-      idle.unref();
-      if (latest && latest.arrivedAtPerf >= inputAtPerf) return Promise.resolve(latest);
+      bumpIdle();
+      // Static scrcpy screens emit no H.264 packets until pixels change: keep
+      // reusing `latest` directly without restarting MediaCodec.
+      if (latest && latest.arrivedAtPerf >= inputAtPerf) {
+        return Promise.resolve(latest);
+      }
+      // After an input, wait briefly for a post-input delta. Ignore in-flight
+      // pre-input frames; if no post-input frame arrives, return the current
+      // frame cleanly without triggering an expensive encoder reset.
       if (latest) {
-        const waitMs = Math.min(timeout, Math.max(0, options?.waitAfterInputMs ?? 60));
+        const waitMs = Math.min(timeout, Math.max(0, options?.waitAfterInputMs ?? spec.defaultWaitAfterInputMs));
         if (waitMs <= 0) return Promise.resolve(latest);
+        const inputCutoff = inputAtPerf;
         return new Promise((resolve) => {
-          const done = (value: HashPacket | null) => {
+          const done = (value: DecodedPacket<T> | null) => {
+            if (value && value.arrivedAtPerf < inputCutoff) return;
             readers.delete(done);
             clearTimeout(timer);
-            resolve(value ?? latest);
+            resolve(stopped ? null : (value ?? latest));
           };
-          const timer = setTimeout(() => done(latest), waitMs);
+          const timer = setTimeout(() => {
+            readers.delete(done);
+            resolve(stopped ? null : latest);
+          }, waitMs);
+          timer.unref?.();
           readers.add(done);
         });
       }
       if (!readers.size) refresh?.();
       return new Promise((resolve) => {
-        const done = (value: HashPacket | null) => {
+        const done = (value: DecodedPacket<T> | null) => {
           readers.delete(done);
           clearTimeout(timer);
           resolve(value);
         };
         const timer = setTimeout(() => done(null), timeout);
+        timer.unref?.();
         readers.add(done);
       });
     },
-    waitForNext(afterSeq: number, timeout: number): Promise<HashPacket | null> {
+    waitForNext(afterSeq: number, timeout: number): Promise<DecodedPacket<T> | null> {
       if (stopped) return Promise.resolve(null);
-      clearTimeout(idle);
-      idle = setTimeout(stop, DECODER_IDLE_TIMEOUT_MS);
-      idle.unref();
+      bumpIdle();
       if (latest && latest.frameSeq > afterSeq) return Promise.resolve(latest);
       if (timeout <= 0) return Promise.resolve(null);
       return new Promise((resolve) => {
-        const done = (value: HashPacket | null) => {
+        const done = (value: DecodedPacket<T> | null) => {
           if (value && value.frameSeq <= afterSeq) return;
           readers.delete(done);
           clearTimeout(timer);
@@ -388,10 +283,78 @@ function hashDecoder(binary: string, logger: Logger | null, ended: () => void) {
           readers.delete(done);
           resolve(null);
         }, timeout);
+        timer.unref?.();
         readers.add(done);
       });
     },
   };
+}
+
+// A decoder belongs to a single scrcpy session and only exists during a
+// burst of agent reads. Never backpressure the control or recording sockets.
+function previewDecoder(binary: string, logger: Logger | null, ended: () => void, display: { width: number; height: number }) {
+  // Scale in the decoder so a point on the JPEG always names a device
+  // pixel. scrcpy turns the video with the display.
+  const long = Math.max(display.width, display.height);
+  const short = Math.min(display.width, display.height);
+  const scale = `scale=w='if(gt(iw,ih),${long},${short})':h='if(gt(iw,ih),${short},${long})':flags=fast_bilinear`;
+  const eoi = Buffer.from([0xff, 0xd9]);
+  return createH264PipeDecoder<Buffer>({
+    binary,
+    ffmpegArgs: [
+      "-nostdin", "-loglevel", "error", "-protocol_whitelist", "pipe", "-threads", "1",
+      "-flags", "low_delay", "-probesize", "32", "-analyzeduration", "1",
+      "-f", "h264", "-i", "pipe:0", "-an", "-threads", "1", "-fps_mode", "passthrough",
+      "-vf", scale, "-c:v", "mjpeg", "-q:v", "4", "-f", "image2pipe", "pipe:1",
+    ],
+    maxPendingBytes: 8 * 1024 * 1024,
+    defaultWaitAfterInputMs: 80,
+    logEvent: "android.preview_decoder_failed",
+    label: "Preview decoder",
+    logger,
+    ended,
+    extract: (pending, emit) => {
+      let rest = pending;
+      for (let end = rest.indexOf(eoi); end !== -1; end = rest.indexOf(eoi)) {
+        emit(Buffer.from(rest.subarray(0, end + 2)));
+        rest = rest.subarray(end + 2);
+      }
+      return rest;
+    },
+  });
+}
+
+/**
+ * Lightweight status-bar-masked frame hasher over the live scrcpy H.264 stream.
+ * Crops the top 6% status bar (clock/battery/signal) and downscales to a fixed
+ * 160x320 grayscale frame (51,200 bytes) for sub-millisecond SHA-256 hashing.
+ */
+function hashDecoder(binary: string, logger: Logger | null, ended: () => void) {
+  const filter = `crop=iw:ih-ceil(ih*0.06):0:ceil(ih*0.06),scale=${HASH_FRAME_WIDTH}:${HASH_FRAME_HEIGHT}:flags=fast_bilinear,format=gray`;
+  return createH264PipeDecoder<string>({
+    binary,
+    ffmpegArgs: [
+      "-nostdin", "-loglevel", "error", "-protocol_whitelist", "pipe", "-threads", "1",
+      "-flags", "low_delay", "-probesize", "32", "-analyzeduration", "1",
+      "-f", "h264", "-i", "pipe:0", "-an", "-threads", "1", "-fps_mode", "passthrough",
+      "-vf", filter, "-f", "rawvideo", "pipe:1",
+    ],
+    maxPendingBytes: 4 * 1024 * 1024,
+    defaultWaitAfterInputMs: 60,
+    logEvent: "android.hash_decoder_failed",
+    label: "Hash decoder",
+    logger,
+    ended,
+    extract: (pending, emit) => {
+      let rest = pending;
+      while (rest.length >= HASH_FRAME_BYTES) {
+        const frame = rest.subarray(0, HASH_FRAME_BYTES);
+        rest = rest.subarray(HASH_FRAME_BYTES);
+        emit(createHash("sha256").update(frame).digest("hex"));
+      }
+      return rest;
+    },
+  });
 }
 
 type DeviceStream = {
@@ -536,8 +499,8 @@ export function createAndroidStreamHub() {
           if (devices.get(args.serial) !== device) return;
           if (packet.config) device.lastConfigPacket = packet;
           else device.videoFrameSeq += 1;
-          device.preview?.push(packet);
-          device.hasher?.push(packet);
+          device.preview?.push(packet, device.videoFrameSeq);
+          device.hasher?.push(packet, device.videoFrameSeq);
           for (const tap of device.packetTaps) {
             try {
               tap(packet);
@@ -824,13 +787,13 @@ export function createAndroidStreamHub() {
           requestResetVideo(device, (error) => decoder.stop(error));
         }, options);
         if (!frame || device.preview !== decoder) return null;
-        const size = jpegDimensions(frame.buffer);
+        const size = jpegDimensions(frame.value);
         if (size?.width !== screen.width || size?.height !== screen.height) return null;
         return {
-          buffer: frame.buffer,
+          buffer: frame.value,
           width: size.width,
           height: size.height,
-          frameSeq: Math.max(device.videoFrameSeq, frame.frameSeq),
+          frameSeq: frame.frameSeq,
           capturedAtMs: frame.capturedAtMs,
           frameAgeMs: Math.max(0, Math.round(performance.now() - frame.arrivedAtPerf)),
         };
@@ -840,7 +803,7 @@ export function createAndroidStreamHub() {
       if (!binary) return null;
       const decoder = previewDecoder(binary.path, device.args.logger ?? null, () => { delete device.preview; }, screen);
       device.preview = decoder;
-      if (device.lastConfigPacket) decoder.push(device.lastConfigPacket);
+      if (device.lastConfigPacket) decoder.push(device.lastConfigPacket, device.videoFrameSeq);
       return checked(decoder, 800);
     },
 
@@ -867,8 +830,8 @@ export function createAndroidStreamHub() {
         }, options);
         if (!frame || device.hasher !== decoder) return null;
         return {
-          hash: frame.hash,
-          frameSeq: Math.max(device.videoFrameSeq, frame.frameSeq),
+          hash: frame.value,
+          frameSeq: frame.frameSeq,
           capturedAtMs: frame.capturedAtMs,
           frameAgeMs: Math.max(0, Math.round(performance.now() - frame.arrivedAtPerf)),
         };
@@ -878,7 +841,7 @@ export function createAndroidStreamHub() {
       if (!binary) return null;
       const decoder = hashDecoder(binary.path, device.args.logger ?? null, () => { delete device.hasher; });
       device.hasher = decoder;
-      if (device.lastConfigPacket) decoder.push(device.lastConfigPacket);
+      if (device.lastConfigPacket) decoder.push(device.lastConfigPacket, device.videoFrameSeq);
       return readFrom(decoder, 800);
     },
 
@@ -898,8 +861,8 @@ export function createAndroidStreamHub() {
       const frame = await device.hasher.waitForNext(afterSeq, timeoutMs);
       if (!frame) return null;
       return {
-        hash: frame.hash,
-        frameSeq: Math.max(device.videoFrameSeq, frame.frameSeq),
+        hash: frame.value,
+        frameSeq: frame.frameSeq,
         capturedAtMs: frame.capturedAtMs,
         frameAgeMs: Math.max(0, Math.round(performance.now() - frame.arrivedAtPerf)),
       };

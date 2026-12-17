@@ -206,6 +206,10 @@ export function createAndroidAgentSuite(deps: AndroidAgentSuiteDeps) {
     logger,
     now,
   });
+  const invalidateUi = (laneId: string) => {
+    snapshotShotCache.delete(laneId);
+    ui.invalidate(laneId);
+  };
 
   const sessions = createAndroidRecordingSessions({
     requireBooted: deps.requireBooted,
@@ -241,14 +245,16 @@ export function createAndroidAgentSuite(deps: AndroidAgentSuiteDeps) {
 
   const longPressAt = async (laneId: string, x: number, y: number, durationMs: number) => {
     const serial = deps.liveStreamSerial(laneId) ?? await deps.inputSerial(laneId);
-    ui.invalidate(laneId);
+    invalidateUi(laneId);
     if (serial && deps.streams.hasDisplaySize(serial)) {
       const gesture = await deps.streams.prepareTouch(serial).catch(asStreamFailure);
-      await gesture.send({ action: "down", x, y }).catch(asStreamFailure);
+      let downSent = false;
       try {
+        await gesture.send({ action: "down", x, y }).catch(asStreamFailure);
+        downSent = true;
         await sleep(durationMs);
       } finally {
-        await gesture.send({ action: "up", x, y }).catch(() => undefined);
+        if (downSent) await gesture.send({ action: "up", x, y }).catch(() => undefined);
         gesture.finish();
       }
       return;
@@ -425,7 +431,7 @@ export function createAndroidAgentSuite(deps: AndroidAgentSuiteDeps) {
       const laneId = laneOf(args);
       deps.assertWorkCopyLive(laneId);
       const result = await installWith(apps, laneId, args);
-      ui.invalidate(laneId);
+      invalidateUi(laneId);
       return result;
     },
 
@@ -433,7 +439,7 @@ export function createAndroidAgentSuite(deps: AndroidAgentSuiteDeps) {
       const laneId = laneOf(args);
       deps.assertWorkCopyLive(laneId);
       const result = await launchWith(apps, laneId, args);
-      ui.invalidate(laneId);
+      invalidateUi(laneId);
       return result;
     },
 
@@ -444,7 +450,7 @@ export function createAndroidAgentSuite(deps: AndroidAgentSuiteDeps) {
       const launchWords = androidLaunchWords(args);
       await apps.terminate(laneId, packageName);
       const started = await apps.start(laneId, packageName, args.activity ?? null, launchWords);
-      ui.invalidate(laneId);
+      invalidateUi(laneId);
       return { laneId, packageName, activity: started.activity, install: null, totalTimeMs: started.totalTimeMs };
     },
 
@@ -455,7 +461,7 @@ export function createAndroidAgentSuite(deps: AndroidAgentSuiteDeps) {
       const laneId = laneOf(args);
       const packageName = assertPackageName(args.packageName);
       await apps.terminate(laneId, packageName);
-      ui.invalidate(laneId);
+      invalidateUi(laneId);
       return { laneId, packageName };
     },
 
@@ -463,7 +469,7 @@ export function createAndroidAgentSuite(deps: AndroidAgentSuiteDeps) {
       const laneId = laneOf(args);
       const packageName = assertPackageName(args.packageName);
       const uninstalled = await apps.uninstall(laneId, packageName);
-      ui.invalidate(laneId);
+      invalidateUi(laneId);
       return { laneId, packageName, uninstalled };
     },
 
@@ -472,7 +478,7 @@ export function createAndroidAgentSuite(deps: AndroidAgentSuiteDeps) {
       const url = typeof args.url === "string" ? args.url.trim() : "";
       if (!/^[A-Za-z][A-Za-z0-9+.-]*:\S+$/u.test(url)) throw new Error("url must be a full URL with a scheme (https://…, myapp://…).");
       await autoRecord.around(laneId, args, () => apps.openUrl(laneId, url), () => ({ kind: "navigate", label: demoUrlHost(url) ?? url.split(":")[0] }));
-      ui.invalidate(laneId);
+      invalidateUi(laneId);
       return { laneId, url };
     },
 
@@ -491,7 +497,7 @@ export function createAndroidAgentSuite(deps: AndroidAgentSuiteDeps) {
       const toX = finiteNumber(args.toX, "toX");
       const toY = finiteNumber(args.toY, "toY");
       const durationMs = clampNumber(args.durationMs, DRAG_DEFAULT_MS, 50, 10_000);
-      ui.invalidate(laneId);
+      invalidateUi(laneId);
       await autoRecord.beforeInput(laneId, args);
       autoRecord.note({
         laneId, chatSessionId: args.chatSessionId ?? null, kind: "drag", x: fromX, y: fromY, to: { x: toX, y: toY },
@@ -501,8 +507,12 @@ export function createAndroidAgentSuite(deps: AndroidAgentSuiteDeps) {
       if (serial && deps.streams.hasDisplaySize(serial)) {
         // Hold first, so the item lifts (a list reorder, an icon), then move with deadline pacing.
         const gesture = await deps.streams.prepareTouch(serial).catch(asStreamFailure);
-        await gesture.send({ action: "down", x: fromX, y: fromY }).catch(asStreamFailure);
+        let downSent = false;
+        let lastX = fromX;
+        let lastY = fromY;
         try {
+          await gesture.send({ action: "down", x: fromX, y: fromY }).catch(asStreamFailure);
+          downSent = true;
           await sleep(DRAG_HOLD_MS);
           const steps = Math.max(2, Math.ceil(durationMs / 16));
           const started = performance.now();
@@ -510,10 +520,14 @@ export function createAndroidAgentSuite(deps: AndroidAgentSuiteDeps) {
             const t = step / steps;
             const remaining = started + durationMs * t - performance.now();
             if (remaining > 0.5) await sleep(remaining);
-            await gesture.send({ action: "move", x: fromX + (toX - fromX) * t, y: fromY + (toY - fromY) * t }).catch(asStreamFailure);
+            const nextX = fromX + (toX - fromX) * t;
+            const nextY = fromY + (toY - fromY) * t;
+            await gesture.send({ action: "move", x: nextX, y: nextY }).catch(asStreamFailure);
+            lastX = nextX;
+            lastY = nextY;
           }
         } finally {
-          await gesture.send({ action: "up", x: toX, y: toY }).catch(() => undefined);
+          if (downSent) await gesture.send({ action: "up", x: lastX, y: lastY }).catch(() => undefined);
           gesture.finish();
         }
         return;
@@ -566,7 +580,7 @@ export function createAndroidAgentSuite(deps: AndroidAgentSuiteDeps) {
         },
         (atMs) => ({ kind: "scroll", x: anchorX, y: anchorY, seconds: (Date.now() - atMs) / 1000 }),
       );
-      ui.invalidate(laneId);
+      invalidateUi(laneId);
     },
 
     async getScreenSnapshot(args) {
@@ -574,7 +588,7 @@ export function createAndroidAgentSuite(deps: AndroidAgentSuiteDeps) {
       const snap = await ui.snapshot(laneId, { fresh: args.fresh === true });
       if (args.includeScreenshot !== true) return snap;
       const seq = snap.frameSeq ?? readFrameSeq(laneId);
-      const cachedShot = seq !== null ? snapshotShotCache.get(laneId) : null;
+      const cachedShot = args.fresh !== true && seq !== null ? snapshotShotCache.get(laneId) : null;
       if (cachedShot && seq !== null && cachedShot.frameSeq === seq && fs.existsSync(cachedShot.path)) {
         return {
           ...snap,
@@ -618,7 +632,7 @@ export function createAndroidAgentSuite(deps: AndroidAgentSuiteDeps) {
         () => (holdMs ? longPressAt(laneId, x, y, holdMs) : deps.input.tap({ laneId, x, y })),
         () => ({ kind: "tap", x, y }),
       );
-      ui.invalidate(laneId);
+      invalidateUi(laneId);
       return elementActionResult("tap", picked);
     },
 
@@ -675,6 +689,14 @@ export function createAndroidAgentSuite(deps: AndroidAgentSuiteDeps) {
         await deps.input.tap({ laneId, x: element.center.x, y: element.center.y });
         autoRecord.note({ laneId, chatSessionId: args.chatSessionId ?? null, kind: "tap", x: element.center.x, y: element.center.y, atMs: tappedAtMs, source: args.source });
         await sleep(FILL_FOCUS_SETTLE_MS);
+      } else {
+        // Verify editable focus BEFORE clearing existing text so `--no-focus`
+        // never sends Ctrl+A + DEL into an unintended non-editable control.
+        const booted = await deps.requireBooted(laneId);
+        const dump = await runAdbOutput(booted, ["shell", "dumpsys", "input_method"], { timeoutMs: 2_000, signal }).catch(() => null);
+        if (dump && dump.exitCode === 0 && parseAndroidEditableFocus(dump.text) === "not_editable") {
+          throw new Error("No editable text field has keyboard focus. Tap a text field first or omit --no-focus.");
+        }
       }
       // Replace what the field holds: prefer Ctrl+A + DEL over scrcpy (2 events,
       // no long DEL burst that can race with subsequent injectText on the IME queue).
@@ -695,12 +717,7 @@ export function createAndroidAgentSuite(deps: AndroidAgentSuiteDeps) {
           });
         }
       }
-      let checkedNoFocus = false;
-      const typed = await autoRecord.typePaced(laneId, text, (piece) => {
-        const shouldCheckFocus = args.focusFirst === false && !checkedNoFocus;
-        checkedNoFocus = true;
-        return deps.input.sendText({ laneId, text: piece, checkFocus: shouldCheckFocus });
-      });
+      const typed = await autoRecord.typePaced(laneId, text, (piece) => deps.input.sendText({ laneId, text: piece, checkFocus: false }));
       // A password field never shows its text in a video; nor does a field whose name suggests a secret.
       const label = element.password
         ? undefined
@@ -709,7 +726,7 @@ export function createAndroidAgentSuite(deps: AndroidAgentSuiteDeps) {
         laneId, chatSessionId: args.chatSessionId ?? null, kind: "type",
         ...(label ? { label } : {}), atMs: typed.atMs, ...(typed.seconds ? { seconds: typed.seconds } : {}), source: args.source,
       });
-      ui.invalidate(laneId);
+      invalidateUi(laneId);
       if (element.password) return elementActionResult("fill", picked, { typed: "unknown", typedDetail: `A password field does not show its text, so ${BRAND.NAME} cannot check it.` });
       // Read the field back: wait briefly for UI update, then verify.
       try {
@@ -999,10 +1016,7 @@ export function createAndroidAgentSuite(deps: AndroidAgentSuiteDeps) {
       if (chatSessionId && leases.heldByChat(laneId, chatSessionId)) return null;
       return status.current?.holder ?? "another holder";
     },
-    invalidateUi: (laneId: string) => {
-      snapshotShotCache.delete(laneId);
-      ui.invalidate(laneId);
-    },
+    invalidateUi,
     /** Rec: the lane's recordings, for the service's own input verbs, the turn end and the storage count. */
     recordings: sessions,
     autoRecord,

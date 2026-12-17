@@ -180,11 +180,12 @@ export function createAndroidUiSnapshots(deps: AndroidUiSnapshotDeps) {
         },
         webDiagnostics ? { webDiagnostics } : {},
       ) as AndroidUiSnapshot & { frameSeq?: number | null; webDiagnostics?: AndroidWebDiagnostics };
-      // Cache only when a live scrcpy frameSeq is available to auto-bust on
-      // any visual change (animations, async loads, navigation), or until the
-      // next input calls `invalidate(laneId)`.
-      if (generation === generations.get(laneId) && seqAfter !== null) {
-        cache.set(laneId, { at: Date.now(), window: null, frameSeq: seqAfter, snapshot: result });
+      // Cache only when the live scrcpy frameSeq stayed constant across the
+      // tree read so an in-flight animation frame is never cached under the
+      // post-change frameSeq.
+      const stableSeq = seqBefore !== null && seqAfter !== null && seqBefore === seqAfter ? seqAfter : null;
+      if (generation === generations.get(laneId) && stableSeq !== null) {
+        cache.set(laneId, { at: Date.now(), window: null, frameSeq: stableSeq, snapshot: result });
       } else {
         cache.delete(laneId);
       }
@@ -247,8 +248,9 @@ export function createAndroidUiSnapshots(deps: AndroidUiSnapshotDeps) {
       webDiagnostics ? { webDiagnostics } : {},
     );
     assertAvailable(laneId);
+    const stableSeq = seqBefore !== null && seqAfter !== null && seqBefore === seqAfter ? seqAfter : null;
     if (generation === generations.get(laneId)) {
-      cache.set(laneId, { at: Date.now(), window: foreground.window, frameSeq: seqAfter, snapshot: result });
+      cache.set(laneId, { at: Date.now(), window: foreground.window, frameSeq: stableSeq, snapshot: result });
     }
     return result;
   };

@@ -863,6 +863,27 @@ export function createAndroidEmulatorService(deps: AndroidEmulatorServiceDeps): 
       const pollMs = Math.min(1_000, Math.max(40, typeof args.pollMs === "number" && Number.isFinite(args.pollMs) ? Math.round(args.pollMs) : 120));
       const startedAt = performance.now();
       const deadline = startedAt + timeoutMs;
+      const makeResult = (
+        settled: boolean,
+        source: "scrcpy" | "adb",
+        stableSince: number,
+        samples: number,
+        frameSeq: number | null,
+        frameHash: string | null,
+      ): AndroidSettleResult => {
+        const nowPerf = performance.now();
+        return {
+          ok: settled,
+          laneId,
+          settled,
+          waitedMs: Math.max(0, Math.round(nowPerf - startedAt)),
+          quietForMs: frameHash ? Math.max(0, Math.round(nowPerf - stableSince)) : 0,
+          samples,
+          source,
+          frameSeq,
+          frameHash,
+        };
+      };
 
       const streamSerial = liveStreamSerial(laneId) ?? await laneStreams.inputSerial(laneId).catch(() => null);
       const firstScrcpy = streamSerial
@@ -874,43 +895,43 @@ export function createAndroidEmulatorService(deps: AndroidEmulatorServiceDeps): 
         let lastSeq = firstScrcpy.frameSeq;
         let stableSince = performance.now();
         let samples = 1;
+        let fellBackToAdb = false;
         for (;;) {
           if (lifetime.signal.aborted) break;
           const nowPerf = performance.now();
           const quietForMs = Math.max(0, Math.round(nowPerf - stableSince));
           if (quietForMs >= quietMs) {
-            return {
-              ok: true,
-              laneId,
-              settled: true,
-              waitedMs: Math.max(0, Math.round(nowPerf - startedAt)),
-              quietForMs,
-              samples,
-              source: "scrcpy",
-              frameSeq: lastSeq,
-              frameHash: `scrcpy:${lastHash}`,
-            };
+            return makeResult(true, "scrcpy", stableSince, samples, lastSeq, `scrcpy:${lastHash}`);
           }
           const remainingBudget = deadline - nowPerf;
           if (remainingBudget <= 0) break;
           const waitWindow = Math.min(quietMs - quietForMs, remainingBudget);
+          const waitStarted = performance.now();
           const next = await streams.waitForNextFrameHash(streamSerial, laneId, lastSeq, waitWindow);
           if (!next) {
-            // No new frame arrived during the remaining quiet window (static scrcpy screen).
             const donePerf = performance.now();
             const finalQuietMs = Math.max(0, Math.round(donePerf - stableSince));
-            const settled = finalQuietMs >= quietMs;
-            return {
-              ok: settled,
-              laneId,
-              settled,
-              waitedMs: Math.max(0, Math.round(donePerf - startedAt)),
-              quietForMs: finalQuietMs,
-              samples,
-              source: "scrcpy",
-              frameSeq: lastSeq,
-              frameHash: `scrcpy:${lastHash}`,
-            };
+            if (finalQuietMs >= quietMs) {
+              return makeResult(true, "scrcpy", stableSince, samples, lastSeq, `scrcpy:${lastHash}`);
+            }
+            // If waitForNextFrameHash returned early (e.g. decoder restarted on
+            // orientation change) while budget remains, re-acquire scrcpy or fall back.
+            const waitedSlice = donePerf - waitStarted;
+            if (!lifetime.signal.aborted && deadline - donePerf > 50 && waitedSlice < Math.max(0, waitWindow - 25)) {
+              const recovered = await streams.previewFrameHash(streamSerial, laneId, { waitAfterInputMs: 0 }).catch(() => null);
+              if (recovered) {
+                samples += 1;
+                lastSeq = recovered.frameSeq;
+                if (recovered.hash !== lastHash) {
+                  lastHash = recovered.hash;
+                  stableSince = performance.now();
+                }
+                continue;
+              }
+              fellBackToAdb = true;
+              break;
+            }
+            return makeResult(false, "scrcpy", stableSince, samples, lastSeq, `scrcpy:${lastHash}`);
           }
           samples += 1;
           lastSeq = next.frameSeq;
@@ -919,18 +940,9 @@ export function createAndroidEmulatorService(deps: AndroidEmulatorServiceDeps): 
             stableSince = performance.now();
           }
         }
-        const donePerf = performance.now();
-        return {
-          ok: false,
-          laneId,
-          settled: false,
-          waitedMs: Math.max(0, Math.round(donePerf - startedAt)),
-          quietForMs: Math.max(0, Math.round(donePerf - stableSince)),
-          samples,
-          source: "scrcpy",
-          frameSeq: lastSeq,
-          frameHash: `scrcpy:${lastHash}`,
-        };
+        if (!fellBackToAdb) {
+          return makeResult(false, "scrcpy", stableSince, samples, lastSeq, `scrcpy:${lastHash}`);
+        }
       }
 
       // Fallback when scrcpy/ffmpeg is unavailable: poll status-bar-masked ADB hashes.
@@ -942,17 +954,7 @@ export function createAndroidEmulatorService(deps: AndroidEmulatorServiceDeps): 
         const nowPerf = performance.now();
         const quietForMs = lastHash ? Math.max(0, Math.round(nowPerf - stableSince)) : 0;
         if (lastHash && samples >= 2 && quietForMs >= quietMs) {
-          return {
-            ok: true,
-            laneId,
-            settled: true,
-            waitedMs: Math.max(0, Math.round(nowPerf - startedAt)),
-            quietForMs,
-            samples,
-            source: "adb",
-            frameSeq: null,
-            frameHash: lastHash,
-          };
+          return makeResult(true, "adb", stableSince, samples, null, lastHash);
         }
         const remaining = deadline - nowPerf;
         if (remaining <= 0) break;
@@ -966,18 +968,7 @@ export function createAndroidEmulatorService(deps: AndroidEmulatorServiceDeps): 
           }
         }
       }
-      const donePerf = performance.now();
-      return {
-        ok: false,
-        laneId,
-        settled: false,
-        waitedMs: Math.max(0, Math.round(donePerf - startedAt)),
-        quietForMs: lastHash ? Math.max(0, Math.round(donePerf - stableSince)) : 0,
-        samples,
-        source: "adb",
-        frameSeq: null,
-        frameHash: lastHash,
-      };
+      return makeResult(false, "adb", stableSince, samples, null, lastHash);
     },
     streamRelaySource: laneStreams.relaySource,
     streamRemoteBitrateKbpsCap: laneStreams.remoteBitrateKbpsCap,

@@ -183,7 +183,7 @@ export function createAndroidInput(deps: AndroidInputDeps): AndroidInputApi {
     activePointers.delete(key);
   };
 
-  const trackTouchEvent = (laneId: string, serial: string, event: AndroidTouchEvent) => {
+  const trackTouchEvent = (laneId: string, serial: string, event: AndroidTouchEvent, idleMs = TOUCH_IDLE_RELEASE_MS) => {
     const key = `${laneId}\u0000${event.pointerId ?? "default"}`;
     clearPointerHold(key);
     if (event.action === "up") return;
@@ -196,7 +196,7 @@ export function createAndroidInput(deps: AndroidInputDeps): AndroidInputApi {
         y: event.y,
         ...(event.pointerId == null ? {} : { pointerId: event.pointerId }),
       }).catch(() => undefined);
-    }, TOUCH_IDLE_RELEASE_MS);
+    }, Math.max(TOUCH_IDLE_RELEASE_MS, idleMs));
     timer.unref?.();
     activePointers.set(key, { serial, x: event.x, y: event.y, pointerId: event.pointerId, timer });
   };
@@ -282,15 +282,18 @@ export function createAndroidInput(deps: AndroidInputDeps): AndroidInputApi {
       }
 
       const dense = densifyAndroidTouchPath(scheduled);
+      const gestureIdleMs = Math.max(TOUCH_IDLE_RELEASE_MS, (dense.at(-1)?.atMs ?? 0) + 2_000);
       const gesture = await streams.prepareTouch(serial).catch(asStreamFailure);
       // Start the gesture clock after scrcpy is ready so cold stream startup
       // never causes the waypoint loop to drop middle points.
       const started = performance.now();
       let last = dense[0]!;
-      const downEvent: AndroidTouchEvent = { action: "down", x: last.x, y: last.y };
-      trackTouchEvent(laneId, serial, downEvent);
-      await gesture.send(downEvent).catch(asStreamFailure);
+      let downSent = false;
       try {
+        const downEvent: AndroidTouchEvent = { action: "down", x: last.x, y: last.y };
+        await gesture.send(downEvent).catch(asStreamFailure);
+        downSent = true;
+        trackTouchEvent(laneId, serial, downEvent, gestureIdleMs);
         let idx = 1;
         while (idx < dense.length) {
           const elapsed = performance.now() - started;
@@ -302,16 +305,18 @@ export function createAndroidInput(deps: AndroidInputDeps): AndroidInputApi {
           const remaining = target.atMs - (performance.now() - started);
           if (remaining > 0.5) await sleep(remaining);
           const moveEvent: AndroidTouchEvent = { action: "move", x: target.x, y: target.y };
-          trackTouchEvent(laneId, serial, moveEvent);
+          trackTouchEvent(laneId, serial, moveEvent, gestureIdleMs);
           await gesture.send(moveEvent).catch(asStreamFailure);
           last = target;
           idx += 1;
         }
       } finally {
         // Always lift immediately at the final waypoint with zero trailing hold.
-        const upEvent: AndroidTouchEvent = { action: "up", x: last.x, y: last.y };
-        trackTouchEvent(laneId, serial, upEvent);
-        await gesture.send(upEvent).catch(() => undefined);
+        if (downSent) {
+          const upEvent: AndroidTouchEvent = { action: "up", x: last.x, y: last.y };
+          trackTouchEvent(laneId, serial, upEvent);
+          await gesture.send(upEvent).catch(() => undefined);
+        }
         gesture.finish();
       }
       return {
@@ -358,11 +363,13 @@ export function createAndroidInput(deps: AndroidInputDeps): AndroidInputApi {
       const steps = Math.max(2, Math.ceil(durationMs / SWIPE_STEP_MS));
       const gesture = await streams.prepareTouch(serial).catch(asStreamFailure);
       let point = { x: fromX, y: fromY };
-      const downEvent: AndroidTouchEvent = { action: "down", ...point };
-      trackTouchEvent(laneId, serial, downEvent);
-      await gesture.send(downEvent).catch(asStreamFailure);
+      let downSent = false;
       const started = performance.now();
       try {
+        const downEvent: AndroidTouchEvent = { action: "down", ...point };
+        await gesture.send(downEvent).catch(asStreamFailure);
+        downSent = true;
+        trackTouchEvent(laneId, serial, downEvent);
         for (let step = 1; step <= steps; step += 1) {
           const t = step / steps;
           const remaining = started + durationMs * t - performance.now();
@@ -375,9 +382,11 @@ export function createAndroidInput(deps: AndroidInputDeps): AndroidInputApi {
         }
       } finally {
         // Always lift the finger, or the device keeps a pointer down.
-        const upEvent: AndroidTouchEvent = { action: "up", ...point };
-        trackTouchEvent(laneId, serial, upEvent);
-        await gesture.send(upEvent).catch(() => undefined);
+        if (downSent) {
+          const upEvent: AndroidTouchEvent = { action: "up", ...point };
+          trackTouchEvent(laneId, serial, upEvent);
+          await gesture.send(upEvent).catch(() => undefined);
+        }
         gesture.finish();
       }
     },

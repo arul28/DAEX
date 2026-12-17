@@ -239,6 +239,27 @@ it("caches ui-automation snapshots by live scrcpy frameSeq and auto-busts on fra
     const fourth = await snapshots.snapshot("lane-seq", { fresh: false });
     expect(fourth.cached).toBe(false);
     expect(readerCalls).toBe(3);
+
+    // Mid-read frame change (seqBefore !== seqAfter) must NOT cache the in-flight tree.
+    let midChange = true;
+    const midListener = (chunk: Buffer) => {
+      if (midChange && chunk.toString() === "T") {
+        midChange = false;
+        currentSeq = 12;
+      }
+    };
+    child.stdin.prependListener("data", midListener);
+    try {
+      snapshots.invalidate("lane-seq");
+      const fifth = await snapshots.snapshot("lane-seq", { fresh: false });
+      expect(fifth.cached).toBe(false);
+      expect(readerCalls).toBe(4);
+      const sixth = await snapshots.snapshot("lane-seq", { fresh: false });
+      expect(sixth.cached).toBe(false);
+      expect(readerCalls).toBe(5);
+    } finally {
+      child.stdin.removeListener("data", midListener);
+    }
   } finally {
     await snapshots.clear();
     child.stdin.removeListener("data", onData);
