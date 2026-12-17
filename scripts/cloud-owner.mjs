@@ -41,7 +41,10 @@ Accounts (an email, or a Clerk user id that starts with user_):
   ledger-accounts                        list accounts with Agent Friction Ledger access rows
   ledger-pull [--days N] [--since <iso>] [--category C] [--status S] [--source S] [--severity S]
               [--provider P] [--os O] [--account <email|user_...>] [--limit N] [--all] [--json]
-                                         pull cross-machine agent ledger entries for analysis/consolidation
+                                         pull unresolved entries by default, add --include-resolved for history
+  ledger-resolve [--key <k>]... [--entry <userId>:<sessionId>:<key>]... [--before <iso>]
+                 [--note "why/pr"] [--reopen]
+                                         resolve or reopen matching reports, optionally restricted to older reports
   ledger-delete <user_id>                delete all stored ledger entries for one Clerk user id
 
 Promo codes (apps/account-directory/src/cloud/promoCodes.ts; one per ad, each gives bonus DAEX Cloud credits):
@@ -132,10 +135,11 @@ const COMMAND_OPTIONS = {
   "launch-live": ["confirm", "ph-link", "offset"],
   ledger: ["note"],
   promo: ["credits", "max-uses"],
-  "ledger-pull": ["days", "since", "category", "status", "source", "severity", "provider", "os", "account", "limit", "all", "json"],
+  "ledger-pull": ["days", "since", "category", "status", "source", "severity", "provider", "os", "account", "limit", "all", "json", "include-resolved"],
+  "ledger-resolve": ["key", "entry", "before", "note", "reopen"],
 };
 /** Options that take no value. */
-const FLAG_OPTIONS = new Set(["confirm", "all", "json"]);
+const FLAG_OPTIONS = new Set(["confirm", "all", "json", "include-resolved", "reopen"]);
 
 function readOptions(command, args) {
   const allowed = COMMAND_OPTIONS[command] ?? [];
@@ -154,7 +158,11 @@ function readOptions(command, args) {
     }
     const value = args[index + 1];
     if (value === undefined || value.startsWith("--")) fail(`${arg} needs a value.\n\n${USAGE}`);
-    options[arg.slice(2)] = value;
+    if (command === "ledger-resolve" && (arg === "--key" || arg === "--entry")) {
+      (options[arg.slice(2)] ??= []).push(value);
+    } else {
+      options[arg.slice(2)] = value;
+    }
     index += 1;
   }
   return { options, rest };
@@ -490,6 +498,22 @@ switch (command) {
     }
     break;
   }
+  case "ledger-resolve": {
+    if (rest.length || !(options.key || options.entry || options.before)) {
+      fail("ledger-resolve requires --key, --entry or --before and takes no positional arguments.");
+    }
+    const entries = options.entry?.map(value => {
+      // Session ids can themselves contain colons.
+      const match = /^([^:]+):(.+):([^:]+)$/.exec(value);
+      if (!match) fail("--entry requires userId:sessionId:key.");
+      return { userId: match[1], sessionId: match[2], key: match[3] };
+    });
+    const result = await call("ledger", {
+      action: "resolve", keys: options.key, entries, before: options.before, note: options.note, reopen: options.reopen,
+    });
+    console.log(`Updated ${result.updated} ledger entries to ${result.status}.`);
+    break;
+  }
   case "ledger-pull": {
     let since;
     if (options.since) {
@@ -501,6 +525,7 @@ switch (command) {
     const limit = options.limit !== undefined ? whole("limit", options.limit) : 100;
     const baseBody = {
       action: "pull",
+      includeResolved: options["include-resolved"],
       ...(since !== undefined ? { since } : {}),
       ...(days !== undefined ? { days } : {}),
       ...(options.category ? { category: options.category } : {}),
@@ -528,6 +553,7 @@ switch (command) {
         const meta = [entry.category, entry.severity, entry.status, entry.provider, entry.os, entry.daexVersion].filter(Boolean).join(" · ");
         console.log(`[${when(entry.updatedAt)}] (${meta}) ${entry.surface} — ${entry.key} (x${entry.hitCount})`);
         console.log(`  ${entry.summary}`);
+        if (entry.resolvedAt) console.log(`  resolved: ${when(entry.resolvedAt)} ${entry.resolvedNote ?? ""}`);
         if (entry.wish) console.log(`  wish: ${entry.wish}`);
         if (entry.userSentiment) console.log(`  sentiment: ${entry.userSentiment}`);
         if (entry.commandOrError) console.log(`  cmd/err: ${entry.commandOrError}`);

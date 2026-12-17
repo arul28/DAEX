@@ -41,8 +41,11 @@ Desktop main (`apps/desktop/src/main/services/adeCloud/`):
   `registerCloudLaneLifeIpc.ts`, `cloudLaneVerbs.ts` — delete, free, keep, size
   change, move, the CLI's lane views.
 - `cloudAgentActions.ts`, `cloudBrainMaker.ts`, `cloudDesktopActions.ts`,
-  `cloudTierRequestActions.ts`, `cloudActionArgs.ts` — CLI and agent verbs,
-  approval cards. A card goes to the project, scout, or personal chat that holds
+  `cloudExternalApprovalBroker.ts`, `cloudTierRequestActions.ts`,
+  `cloudActionArgs.ts` — CLI and agent verbs, approval cards (in-chat cards, plus
+  native out-of-chat approval cards via `CloudExternalApprovalHost.tsx` and
+  `ADE_CLOUD_APPROVAL` phone pushes for terminal CLI and DAEX MCP). A card goes
+  to the project, scout, or personal chat that holds
   the asking chat (`setCloudCardChatLocator` in `adeActions/registry.ts`, set by
   the brain from `crossScopeChats` before scouts start), so a `--project-root`
   or machine-scoped `cloud.call` (which stamps verified caller approval) still
@@ -1870,7 +1873,7 @@ All server-enforced (`referrals.ts`, `freePlan.ts`, `freePlanGithub.ts`).
   on DAEX Cloud; cap 10; refused when the two shared a computer. Redeeming is
   user-only. The same code again on the same account answers `accepted` and
   writes nothing, so a retry after a lost answer is safe.
-- **Promo codes** (`promoCodes.ts`, migration 0126): one per ad, each giving bonus
+- **Promo codes** (`promoCodes.ts`, migration 0127): one per ad, each giving bonus
   credits (`cloud_promo_codes`: amount, on/off switch, optional cap; changed with
   `scripts/cloud-owner.mjs promo`, no deploy). Entered in the same box and
   through the same route as an invite; `parseCloudCode` tells the two apart by

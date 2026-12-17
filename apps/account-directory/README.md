@@ -36,6 +36,26 @@ The Worker also hosts ADE's device-authorization bridge for headless sign-in:
   until `POST /device/token` redeems it once (with a `pairing_grant` when the
   request declared a `machine_key`) or the code expires.
 
+## Owner feedback sweeps
+
+Run `node scripts/cloud-owner.mjs ledger-pull --all --json` with owner credentials
+to page through unresolved reports from the last seven days. Use
+`--include-resolved` for history or `--status resolved` for closed reports only.
+The owner endpoint `POST /cloud/owner/ledger` accepts `includeResolved: true` on
+`pull` and returns `resolvedAt` (epoch milliseconds) and `resolvedNote`.
+
+Use `ledger-resolve --key lost-row --before 2026-12-17T00:00:00Z --note "Fixed in PR 123"`
+to close older reports across accounts. Repeat `--key` or `--entry user_id:session_id:key`
+to match any of up to 100 selectors combined. The optional exclusive cutoff applies
+to all matches. **Using --before alone selects every older report.** The API action
+`resolve` takes `keys`, `entries` (objects with `userId`, `sessionId`, `key`),
+`before` (ISO or epoch milliseconds), `note` (200 characters) and `reopen`.
+Use `--reopen` to clear resolution and return closed reports to open.
+Resolution preserves report order and retention. Owner closures survive
+same-session retries. Reopening ignores status updates dated at or before the
+reopen time. A newer report can change a client-only resolution, and a new
+session can report the same issue again.
+
 ## Which install a machine row is
 
 Stable (`~/.ade`) and Alpha (`~/.ade-alpha`) on one computer are two machines
@@ -994,7 +1014,7 @@ least 30 days old, one free plan per GitHub account).
   switch or its cap, and lists every code with its uses. No deploy. Don't make
   a code that another one starts with (`FREE` beside `FREECLOUD`): the sign-in
   box takes a valid code as soon as typing pauses. Before a rollback to a
-  Worker from before 0126, switch every code off. That Worker's account
+  Worker from before 0127, switch every code off. That Worker's account
   deletions leave the promo rows, so once the new one is back, run the
   deletion again for each account that has a promo row and a `deleted_at`.
 - **The iPhone beta list.** `POST /cloud/owner/phone-beta` `{ "email": "…" }`

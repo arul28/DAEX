@@ -12,14 +12,17 @@ import { listAgentSkills, readAgentSkill } from "../skills/agentSkillCatalogServ
 import { adeWithheldAgentSkills, isAgentSkillNamed } from "../../../../desktop/src/shared/agentSkillRoots";
 import { remoteMcpAdeVersion } from "./remoteMcpAccount";
 import { createRemoteMcpProjects, type RemoteMcpProject, type ResolvedProject } from "./remoteMcpProjects";
+import { CLOUD_LANE_MACHINE } from "../../../../desktop/src/shared/cloudLaneLaunch";
 import { checkRemoteAdeCommand, redactedCommandForLog, splitCommandLine } from "./remoteMcpCommandPolicy";
 import {
   commandForLog,
   forwardedCall,
   hoistCliMachineFlag,
+  isCloudApprovalTimeoutDaexCall,
   isMachineAgnosticDaexCall,
   LEGACY_TOOL_NAME,
   TOOL_NAME,
+  withCloudMachineFlag,
 } from "./remoteMcpCliArgs";
 import { createRunSlots, mapWithLimit } from "./remoteMcpRunSlots";
 import { createCallCancels } from "./remoteMcpCallCancel";
@@ -32,6 +35,8 @@ import {
 } from "./remoteMcpRunner";
 import {
   buildTypedToolResult,
+  CLOUD_LAUNCH_TIMEOUT_MS,
+  CLOUD_START_INTERNAL_INPUT,
   EVERY_PROJECT_INPUT,
   explicitTargetRefusal,
   findTypedTool,
@@ -347,7 +352,8 @@ export function createRemoteMcpProtocol(deps: {
       const names = [TOOL_NAME, ...typedToolsFor(connection.scope).map((tool) => tool.name)].join(", ");
       return toolError(`Unknown tool "${String(params.name)}". The tools are: ${names}.`);
     }
-    // A copy: the protocol adds the pictures it saved, and only it may.
+    // A copy: the protocol adds the pictures it saved (and cloud-start sentinel),
+    // and only it may.
     const input: Record<string, unknown> = { ...asRecord(params.arguments) };
     delete input[STAGED_PICTURES_INPUT];
     const logBase = logBaseFor(connection, typed?.name ?? TOOL_NAME);
@@ -366,6 +372,14 @@ export function createRemoteMcpProtocol(deps: {
     let stdin: string | null = null;
     if (typed) {
       if (typed.attachments) {
+        // Reject unsupported cloud-launch attachments before staging local files or asking for approval.
+        if (typed.name === "chat_start" && input[CLOUD_START_INTERNAL_INPUT] === true && (
+          (Array.isArray(input.images) && input.images.length > 0)
+          || (Array.isArray(input.attach) && input.attach.length > 0)
+          || nonEmptyString(input.attach) !== null
+        )) {
+          return refuseHere("", "Cloud lane starts don't support image or file attachments yet. Start the cloud chat with text first, then send attachments once it's running.");
+        }
         // Pictures sent inline, saved where the desktop saves a pasted one (callTool deletes them when the call fails).
         const saved = await stagePictures(input, resolved.project?.rootPath ?? null);
         if ("error" in saved) return refuseHere("", saved.error);
@@ -396,7 +410,11 @@ export function createRemoteMcpProtocol(deps: {
     const loggedCommand = Array.isArray(words) ? redactedCommandForLog(words.filter((w): w is string => typeof w === "string")) : "";
     if (!verdict.ok) return refuseHere(loggedCommand, verdict.reason);
     const logged = { ...logBase, ...(projectName ? { project: projectName } : {}), command: loggedCommand };
-    const timeoutMs = typed?.timeoutMs ? typed.timeoutMs(input) : clampTimeoutSeconds(input.timeout_seconds) * 1000;
+    const timeoutMs = typed?.timeoutMs
+      ? typed.timeoutMs(input)
+      : (input.timeout_seconds === undefined && isCloudApprovalTimeoutDaexCall(input)
+          ? CLOUD_LAUNCH_TIMEOUT_MS
+          : clampTimeoutSeconds(input.timeout_seconds) * 1000);
     // Aborts when the app cancels this call (`notifications/cancelled`).
     const signal = cancels.signal();
     const runIn = (cwd: string, project: RemoteMcpProject | null) => runAdeForRemote({
@@ -575,7 +593,9 @@ export function createRemoteMcpProtocol(deps: {
   ): Promise<RemoteMcpToolResult> => {
     const router = deps.machines;
     const name = typeof params.name === "string" ? params.name : "";
-    const input = asRecord(params.arguments);
+    // Strip internal routing sentinels from untrusted caller arguments before routing.
+    const rawInput = asRecord(params.arguments);
+    const { [CLOUD_START_INTERNAL_INPUT]: _ignoredCloudStart, ...input } = rawInput;
     // `follow: true` on chat_start / chat_send: made here once the call worked; the call goes on without it.
     if ((name === "chat_start" || name === "chat_send") && "follow" in input) {
       const { follow, ...callInput } = input;
@@ -650,6 +670,66 @@ export function createRemoteMcpProtocol(deps: {
       return context.accountMount ? withMachineLabel(result, self) : result;
     }
     if (typeof selector !== "string") return refuse(logBase, "`machine` must be a machine's name or key from machines_list.");
+    if (selector.trim().toLowerCase() === CLOUD_LANE_MACHINE) {
+      if (name === "chat_start" || name === "lanes_create") {
+        // When `project` lives on another computer of the account, forward the
+        // cloud launch there (keeping `machine: "cloud"` on the wire, never the
+        // internal sentinel) so it starts from that computer's checkout.
+        if (!context.via && !only && nonEmptyString(rest.project)) {
+          const routed = await routeToProjectHolder(
+            connection,
+            name,
+            { ...rest, machine: CLOUD_LANE_MACHINE },
+            context,
+            logBase,
+          );
+          if (routed) return routed;
+        }
+        if (onlyElsewhere) {
+          return await forwardToOnlyMachine(
+            connection,
+            name,
+            { ...rest, machine: CLOUD_LANE_MACHINE },
+            only,
+            context,
+            logBase,
+          );
+        }
+        const cloudParams = { ...params, arguments: { ...rest, [CLOUD_START_INTERNAL_INPUT]: true } };
+        const result = await callTool(connection, cloudParams);
+        return context.accountMount ? withMachineLabel(result, self) : result;
+      }
+      if (name === TOOL_NAME) {
+        const cloudRest = withCloudMachineFlag(rest);
+        if (!context.via && !only && nonEmptyString(cloudRest.project)) {
+          const routed = await routeToProjectHolder(
+            connection,
+            name,
+            { ...cloudRest, machine: CLOUD_LANE_MACHINE },
+            context,
+            logBase,
+          );
+          if (routed) return routed;
+        }
+        if (onlyElsewhere) {
+          return await forwardToOnlyMachine(
+            connection,
+            name,
+            { ...cloudRest, machine: CLOUD_LANE_MACHINE },
+            only,
+            context,
+            logBase,
+          );
+        }
+        const cloudParams = { ...params, arguments: cloudRest };
+        const result = await callTool(connection, cloudParams);
+        return context.accountMount ? withMachineLabel(result, self) : result;
+      }
+      return refuse(
+        logBase,
+        `machine "${CLOUD_LANE_MACHINE}" starts a new DAEX Cloud lane (use chat_start, lanes_create, or daex). For an existing cloud computer, pass its name from machines_list or daex cloud list.`,
+      );
+    }
     if (selector.trim().toLowerCase() === "all") {
       if (!findTypedTool(name)?.fanOut) {
         return refuse(logBase, `machine "all" works with ${FAN_OUT_TOOL_NAMES.join(", ")}. Name one machine for ${name}.`);
@@ -746,7 +826,15 @@ export function createRemoteMcpProtocol(deps: {
   /** The forwarded call's budget: the tool's own timeout plus room for the trip, at most 10 minutes. */
   const forwardTimeoutMs = (name: string, input: Record<string, unknown>): number => {
     const typed = name === TOOL_NAME ? null : findTypedTool(name);
-    const toolMs = typed?.timeoutMs ? typed.timeoutMs(input) : clampTimeoutSeconds(input.timeout_seconds) * 1000;
+    const isForwardedCloudStart = (name === "chat_start" || name === "lanes_create")
+      && nonEmptyString(input.machine)?.toLowerCase() === CLOUD_LANE_MACHINE;
+    const toolMs = isForwardedCloudStart
+      ? CLOUD_LAUNCH_TIMEOUT_MS
+      : typed?.timeoutMs
+        ? typed.timeoutMs(input)
+        : (input.timeout_seconds === undefined && isCloudApprovalTimeoutDaexCall(input)
+            ? CLOUD_LAUNCH_TIMEOUT_MS
+            : clampTimeoutSeconds(input.timeout_seconds) * 1000);
     return Math.min(MAX_FORWARD_MS, toolMs + FORWARD_EXTRA_MS);
   };
 

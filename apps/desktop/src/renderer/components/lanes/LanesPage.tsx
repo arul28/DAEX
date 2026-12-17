@@ -25,6 +25,7 @@ import {
   consumeCreatingIssues,
   subscribeCreatingIssues,
   clearCreatingIssue,
+  matchesLaunchedLanesScope,
   type CreatingIssuePlaceholder,
 } from "../../lib/launchedLanesHighlight";
 import { LaneGitActionsPane } from "./LaneGitActionsPane";
@@ -2062,11 +2063,14 @@ export function LanesPage({ active = true }: { active?: boolean } = {}) {
     focusSession(urlLaneDeeplinks.sessionId);
   }, [urlLaneDeeplinks.sessionId, focusSession]);
 
+  const lanesProjectScopeKey = projectBinding?.key?.trim() || activeProjectRoot?.trim() || null;
+
   // Consume the "just launched" marker so new lanes show a spinner until
   // their headless agent session lands. A safety TTL drops the marker even if
   // the session never surfaces (e.g. the launch failed after the lane existed).
   useEffect(() => {
-    const apply = (highlight: { laneIds: string[]; sessionIds: string[] }) => {
+    const apply = (highlight: { laneIds: string[]; sessionIds: string[]; projectScopeKey?: string | null }) => {
+      if (!matchesLaunchedLanesScope(highlight.projectScopeKey, lanesProjectScopeKey)) return;
       if (!highlight.laneIds.length) return;
       const newLaneIds = highlight.laneIds;
       setCreatingLaneIds((prev) => {
@@ -2086,10 +2090,10 @@ export function LanesPage({ active = true }: { active?: boolean } = {}) {
     // A parked page leaves the queue to the page on screen; it drains what
     // waits when it is shown again.
     if (!active) return;
-    const pending = consumeLaunchedLanesHighlight();
+    const pending = consumeLaunchedLanesHighlight(lanesProjectScopeKey);
     if (pending) apply(pending);
     return subscribeLaunchedLanesHighlight(apply);
-  }, [active]);
+  }, [active, lanesProjectScopeKey]);
 
   // Drop the "creating" marker once a lane has a live agent session, or when
   // the lane is gone.
@@ -2113,9 +2117,11 @@ export function LanesPage({ active = true }: { active?: boolean } = {}) {
     // Parked: no listener (it would render the parked page); the snapshot is
     // read again when the page is shown.
     if (!active) return;
-    setCreatingIssues(consumeCreatingIssues());
-    return subscribeCreatingIssues(setCreatingIssues);
-  }, [active]);
+    setCreatingIssues(consumeCreatingIssues(lanesProjectScopeKey));
+    return subscribeCreatingIssues((all) => {
+      setCreatingIssues(all.filter((entry) => matchesLaunchedLanesScope(entry.projectScopeKey, lanesProjectScopeKey)));
+    });
+  }, [active, lanesProjectScopeKey]);
 
   // Index real lanes by the Linear issue they carry so a placeholder row can
   // resolve into its real lane the moment that lane materializes, on any machine.
@@ -2134,9 +2140,11 @@ export function LanesPage({ active = true }: { active?: boolean } = {}) {
   );
   useEffect(() => {
     for (const placeholder of creatingIssues) {
-      if (laneIdByLinearIssueId.has(placeholder.issueId)) clearCreatingIssue(placeholder.issueId);
+      if (laneIdByLinearIssueId.has(placeholder.issueId)) {
+        clearCreatingIssue(placeholder.issueId, placeholder.projectScopeKey ?? lanesProjectScopeKey);
+      }
     }
-  }, [creatingIssues, laneIdByLinearIssueId]);
+  }, [creatingIssues, laneIdByLinearIssueId, lanesProjectScopeKey]);
 
   const handleCreateDialogOpenChange = useCallback((open: boolean) => {
     setCreateOpen(open);

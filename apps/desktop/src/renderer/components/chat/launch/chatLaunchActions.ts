@@ -190,10 +190,10 @@ export function startChatLaunch(
     pendingPreStartLaunches.delete(launchId);
     if (cancelledBeforeStartLaunches.delete(launchId)) return "failed";
     if (options.onUnsupported && (!api || isChatLaunchUnsupportedError(error))) {
-      const snapshot = getChatLaunchEntry(launchId)?.snapshot ?? null;
+      const entry = getChatLaunchEntry(launchId) ?? null;
       removeChatLaunch(launchId);
       forgetChatLaunchLocalRecord(launchId);
-      if (snapshot) announceChatLaunchClosed(closedNoticeFor(snapshot));
+      if (entry) announceChatLaunchClosed(closedNoticeFor(entry));
       options.onUnsupported();
       return "unsupported";
     }
@@ -255,18 +255,46 @@ export async function startChatLaunchNow(launchId: string): Promise<void> {
   applyResult(launchId, await window.ade.chatLaunch.startNow({ launchId }, requireChatPin(pinFor(launchId))));
 }
 
-function closedNoticeFor(snapshot: ChatLaunchSnapshot): ChatLaunchClosedNotice {
-  return { launchId: snapshot.launchId, sessionId: snapshot.sessionId, kind: snapshot.kind };
+function launchOriginScope(
+  launchId: string,
+  entry: { bindingKey: string; binding: OpenProjectBinding | null },
+): { bindingKey: string | null; projectRoot: string | null } {
+  const localRecord = getChatLaunchLocalRecord(launchId);
+  return {
+    bindingKey: localRecord?.originBindingKey ?? (entry.bindingKey || null),
+    projectRoot: localRecord?.originProjectRoot ?? entry.binding?.rootPath ?? null,
+  };
 }
 
-function restoreRequestFor(launchId: string, snapshot: ChatLaunchSnapshot): ChatLaunchDraftRestoreRequest {
+function closedNoticeFor(entry: {
+  snapshot: ChatLaunchSnapshot;
+  bindingKey: string;
+  binding: OpenProjectBinding | null;
+}): ChatLaunchClosedNotice {
+  const scope = launchOriginScope(entry.snapshot.launchId, entry);
+  return {
+    launchId: entry.snapshot.launchId,
+    sessionId: entry.snapshot.sessionId,
+    kind: entry.snapshot.kind,
+    bindingKey: scope.bindingKey,
+    projectRoot: scope.projectRoot,
+  };
+}
+
+function restoreRequestFor(
+  launchId: string,
+  entry: { snapshot: ChatLaunchSnapshot; bindingKey: string; binding: OpenProjectBinding | null },
+): ChatLaunchDraftRestoreRequest {
+  const scope = launchOriginScope(launchId, entry);
   return {
     launchId,
-    kind: snapshot.kind,
+    kind: entry.snapshot.kind,
+    bindingKey: scope.bindingKey,
+    projectRoot: scope.projectRoot,
     draftSnapshot: getChatLaunchLocalRecord(launchId)?.draftSnapshot ?? null,
     prompt: {
-      text: snapshot.prompt.text,
-      attachments: snapshot.prompt.attachments,
+      text: entry.snapshot.prompt.text,
+      attachments: entry.snapshot.prompt.attachments,
     },
   };
 }
@@ -286,7 +314,7 @@ export async function cancelChatLaunch(launchId: string, options: { restorePromp
   if (!entry) return;
   const snapshot = entry.snapshot;
   const restorePrompt = options.restorePrompt ?? true;
-  const restore = restorePrompt ? restoreRequestFor(launchId, snapshot) : null;
+  const restore = restorePrompt ? restoreRequestFor(launchId, entry) : null;
   // The prompt goes back now. The host cancel waits out an in-flight fetch,
   // and the composer must not stay empty for that. The tab stays until the
   // host accepts: a refusal means the agent is already running, and closing
@@ -295,7 +323,7 @@ export async function cancelChatLaunch(launchId: string, options: { restorePromp
     noteChatLaunchPromptRestored(launchId, true);
     queueChatLaunchDraftRestore(restore);
   }
-  const closeTab = () => announceChatLaunchClosed(closedNoticeFor(snapshot), restore);
+  const closeTab = () => announceChatLaunchClosed(closedNoticeFor(entry), restore);
   try {
     // Waiting here for a sleeping DAEX Cloud computer (`startAfterCloudWake`) or resolving
     // cloud attachments before `api.start`: the host has not taken this launch yet.

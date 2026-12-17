@@ -1369,6 +1369,10 @@ export const IPC = {
   cloudCreateProgress: "cloud:createProgress",
   cloudCancelCreate: "ade.cloud.cancelCreate",
   cloudStatusChanged: "cloud:statusChanged",
+  /** Native out-of-chat approval cards (terminal CLI and DAEX MCP). */
+  cloudListExternalApprovals: "ade.cloud.externalApprovals.list",
+  cloudRespondExternalApproval: "ade.cloud.externalApprovals.respond",
+  cloudExternalApprovalsChanged: "cloud:externalApprovalsChanged",
   /**
    * ADE Cloud lane launches: one call for every `chatLaunch` method, answered
    * by this app while it owns the launch (`cloudLaneLaunchService.ts`), and

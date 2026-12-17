@@ -4,7 +4,7 @@ import type { FilesWorkspace } from "../../../shared/types";
 import type { OpenProjectBinding } from "../../../shared/types/core";
 import { isPathEqualOrDescendant, isWindowsAbsolutePath, normalizePath } from "../../lib/pathUtils";
 import { showToast } from "../app/toast/toastStore";
-import { nextFilesOpenNonce, requestFilesOpenInTools } from "../files/v2/filesOpenRequests";
+import { nextFilesOpenNonce, requestFilesOpenInTools, useFilesOpenProjectScopeKey } from "../files/v2/filesOpenRequests";
 import { ADE_DEEPLINK_SCHEME_SOURCE } from "../../../shared/deeplinkSchemes";
 import { isLikelyHarnessArtifactPath } from "../../../shared/harnessArtifactPaths";
 import { openHarnessArtifactPreview } from "./harnessArtifactPreviewStore";
@@ -421,6 +421,9 @@ export function useWorkspacePathOpener(args: {
   const inWorkSurface = filesPanelBeside && location.pathname.startsWith("/work");
   const runtimePinRef = React.useRef(runtimePin);
   runtimePinRef.current = runtimePin;
+  const surfaceProjectScopeKey = useFilesOpenProjectScopeKey();
+  const surfaceProjectScopeKeyRef = React.useRef(surfaceProjectScopeKey);
+  surfaceProjectScopeKeyRef.current = surfaceProjectScopeKey;
   const [workspaces, setWorkspaces] = React.useState<FilesWorkspace[]>(
     () => cachedFilesWorkspaces.get(machineCacheKey(runtimePin)) ?? [],
   );
@@ -450,6 +453,10 @@ export function useWorkspacePathOpener(args: {
 
   const openWorkspacePath = React.useCallback(async (path: string | WorkspacePathLocation) => {
     const chatPin = runtimePinRef.current;
+    // Capture the originating project surface's scope before awaiting file
+    // lookup so switching to another project mid-lookup never stamps the
+    // request with the newly active project's scope.
+    const originatingProjectScopeKey = surfaceProjectScopeKeyRef.current;
     const rawPath = typeof path === "string" ? path : path.path;
     const trimmedRawPath = rawPath.trim();
     if (isMacAppBundlePath(trimmedRawPath)) {
@@ -531,6 +538,7 @@ export function useWorkspacePathOpener(args: {
         pathType: resolved.pathType,
         line: resolved.startLine,
         column: resolved.startColumn,
+        projectScopeKey: originatingProjectScopeKey,
         nonce: nextFilesOpenNonce(),
       });
       onOpened?.(resolved.path, resolved.laneId);

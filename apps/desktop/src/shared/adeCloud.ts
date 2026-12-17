@@ -207,6 +207,9 @@ export const CLOUD_APPROVED_ACTIONS: ReadonlySet<string> = new Set([
   "recommend",
   // A launch's approval link and starting chat go only to who started it.
   "lane_launch_status",
+  // Out-of-chat approval cards (terminal CLI / DAEX MCP): person-only reads and answers.
+  "pending_approvals",
+  "respond_approval",
 ]);
 
 const CLOUD_PHONE_SPEND_ACTION_SET: ReadonlySet<string> = new Set(CLOUD_PHONE_SPEND_ACTIONS);

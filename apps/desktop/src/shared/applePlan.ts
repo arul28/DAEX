@@ -214,6 +214,8 @@ export type MobilePlanFacts = {
       reason: string;
     };
     xcodeSource?: "project" | "xcodegen" | "package" | null;
+    xcodeProjectPath?: string | null;
+    xcodeScheme?: string | null;
     hasXCTestTarget?: boolean;
     jsTestRunners?: string[];
     dynamicConfigState: "none" | "introspected" | "unknown";

@@ -9,8 +9,8 @@ import { symlinksSupported } from "../../test/symlinks";
 /** One value for every input a tool declares, so each flag it can emit is emitted. */
 /** Inputs a tool refuses together: the test fills the other side. */
 const EXCLUSIVE_INPUTS: Readonly<Record<string, readonly string[]>> = {
-  chat_start: ["lane", "dry_run"],
-  lanes_create: ["existing_branch"],
+  chat_start: ["lane", "dry_run", "size", "os", "launch_id"],
+  lanes_create: ["existing_branch", "size", "os", "launch_id"],
   chat_events: ["cursor"],
 };
 
@@ -25,6 +25,7 @@ function everyInput(tool: TypedTool): Record<string, unknown> {
     else if (spec.type === "object") input[name] = { 1: "yes" };
     else if (name.endsWith("_url")) input[name] = "https://example.com/hook";
     else if (name === "since") input[name] = "2026-12-09T22:30:00Z";
+    else if (name === "launch_id") input[name] = "1e7b5289-14c5-4e70-8d15-294dbc545c1e";
     else input[name] = name === "provider" ? "codex" : name === "model" ? "openai/gpt-5.5" : `${name}-1`;
   }
   return input;
@@ -39,6 +40,66 @@ describe("ADE MCP typed tools", () => {
     // The CLI reads `--stdin` while it builds the plan; the runner pipes the text, so stand it in here.
     const argv = built.argv.map((word) => (word === "--stdin" ? "--text=x" : word === "--notify-token-stdin" ? "--notify-token=x" : word));
     expect(() => buildCliPlan(argv)).not.toThrow();
+  });
+
+  it("chat_start and lanes_create build valid --machine cloud argv when cloud sentinel is set and normalize cloud phase", () => {
+    const chatStart = findTypedTool("chat_start")!;
+    const builtChat = chatStart.build({
+      __adeCloudStart: true,
+      prompt: "Fix leaked processes",
+      provider: "antigravity",
+      model: "antigravity/gemini-4-neon",
+      size: "xlarge",
+      base: "main",
+      launch_id: "1e7b5289-14c5-4e70-8d15-294dbc545c1e",
+    });
+    expect("argv" in builtChat).toBe(true);
+    if ("argv" in builtChat) {
+      expect(builtChat.argv.slice(0, 4)).toEqual(["chat", "launch", "--machine", "cloud"]);
+      expect(builtChat.argv).toContain("--size=xlarge");
+      expect(builtChat.argv).toContain("--from=main");
+      expect(builtChat.argv).toContain("--launch-id=1e7b5289-14c5-4e70-8d15-294dbc545c1e");
+      expect(() => buildCliPlan(builtChat.argv)).not.toThrow();
+    }
+    const shaped = chatStart.shape!(
+      {
+        launchId: "1e7b5289-14c5-4e70-8d15-294dbc545c1e",
+        phase: "completed",
+        sessionId: "sess-1",
+        laneId: "lane-1",
+        machine: { name: "cloud-1", instanceId: "inst-1" },
+        launch: { title: "Fix leaked processes" },
+      },
+      { __adeCloudStart: true, prompt: "Fix leaked processes", model: "antigravity/gemini-4-neon" },
+      { ownership: null },
+    ) as Record<string, unknown>;
+    expect(shaped.phase).toBe("running");
+    expect(shaped.title).toBe("Fix leaked processes");
+    expect(chatStart.next?.(shaped, { prompt: "Fix leaked processes", model: "antigravity/gemini-4-neon" })).toContain("agent is working");
+
+    const lanesCreate = findTypedTool("lanes_create")!;
+    const builtLane = lanesCreate.build({
+      __adeCloudStart: true,
+      name: "cloud-mac-check",
+      os: "mac",
+      launch_id: "2e7b5289-14c5-4e70-8d15-294dbc545c1e",
+    });
+    expect("argv" in builtLane).toBe(true);
+    if ("argv" in builtLane) {
+      expect(builtLane.argv).toContain("--machine");
+      expect(builtLane.argv).toContain("cloud");
+      expect(builtLane.argv).toContain("--os=mac");
+      expect(() => buildCliPlan(builtLane.argv)).not.toThrow();
+    }
+
+    // Cloud-only fields without machine: "cloud" (even with caller-supplied `cloud: true`) must refuse.
+    const refused = chatStart.build({
+      cloud: true,
+      prompt: "Run locally",
+      model: "openai/gpt-5.5",
+      size: "large",
+    });
+    expect("error" in refused).toBe(true);
   });
 });
 

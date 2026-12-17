@@ -14,6 +14,7 @@ import { chatLaunchErrorMessage, chatLaunchStatusLine, createChatLaunchSnapshot,
 import { summarizeBackgroundSetup } from "../../shared/laneSetupBackground";
 import type { DraftLaunchSnapshot, NewDraftRequestMark } from "../lib/draftLaunchJobs";
 import type { WorkPtyLaunchArgs } from "../components/terminals/cliLaunch";
+import { rootAppStoreApi, selectActiveProjectRoot } from "./appStore";
 import { announceChatLaunchClosed } from "../components/chat/launch/chatLaunchDraftRestore";
 import { isHeldAttachmentPath, releaseHeldAttachments } from "../components/chat/heldChatAttachments";
 import { dismissToast, showToast, updateToast } from "../components/app/toast/toastStore";
@@ -155,6 +156,9 @@ export type ChatLaunchCliParams = Omit<WorkPtyLaunchArgs, "laneId" | "pin" | "di
 export type ChatLaunchLocalRecord = {
   args: ChatLaunchArgs;
   pin: OpenProjectBinding | null;
+  /** The originating project surface that started this launch (may differ from `pin` for cross-machine launches). */
+  originBindingKey?: string | null;
+  originProjectRoot?: string | null;
   /** The machine that staged the draft's attachments, when different from `pin` (e.g. DAEX Cloud). */
   attachmentOwner?: OpenProjectBinding | null;
   draftSnapshot: DraftLaunchSnapshot | null;
@@ -201,7 +205,23 @@ export function noteChatLaunchPromptRestored(launchId: string, restored = true):
 }
 
 export function registerChatLaunchLocalRecord(launchId: string, record: ChatLaunchLocalRecord): void {
-  localRecords.set(launchId, record);
+  let originBindingKey = record.originBindingKey;
+  let originProjectRoot = record.originProjectRoot;
+  if (originBindingKey === undefined && originProjectRoot === undefined) {
+    try {
+      const rootState = rootAppStoreApi.getState();
+      originBindingKey = rootState.projectBinding?.key?.trim() || null;
+      originProjectRoot = selectActiveProjectRoot(rootState)?.trim() || null;
+    } catch {
+      originBindingKey = null;
+      originProjectRoot = null;
+    }
+  }
+  localRecords.set(launchId, {
+    ...record,
+    ...(originBindingKey !== undefined ? { originBindingKey } : {}),
+    ...(originProjectRoot !== undefined ? { originProjectRoot } : {}),
+  });
   if (record.args.cloud) {
     recordLaunchHeldPaths(launchId, record.args.attachments);
     recordLaunchHeldPaths(launchId, record.args.chat?.message?.attachments);
@@ -311,8 +331,14 @@ export function noteChatLaunchCancelHere(launchId: string, done = false): void {
  * notice is harmless. A DAEX Cloud launch cancelled on another device (the
  * web, the phone, the CLI) says so here, with what its sign-in wait cost.
  */
-function announceCancelled(snapshots: readonly ChatLaunchSnapshot[]): void {
-  for (const snapshot of snapshots) {
+type CancelledLaunchNotice = {
+  snapshot: ChatLaunchSnapshot;
+  bindingKey: string | null;
+  projectRoot: string | null;
+};
+
+function announceCancelled(items: readonly CancelledLaunchNotice[]): void {
+  for (const { snapshot, bindingKey, projectRoot } of items) {
     if (snapshot.cloud && !cancellingHere.has(snapshot.launchId)) {
       const endNote = snapshot.cloud.endNote?.trim();
       showToast({
@@ -322,7 +348,14 @@ function announceCancelled(snapshots: readonly ChatLaunchSnapshot[]): void {
       });
     }
     cancellingHere.delete(snapshot.launchId);
-    announceChatLaunchClosed({ launchId: snapshot.launchId, sessionId: snapshot.sessionId, kind: snapshot.kind });
+    const localRecord = localRecords.get(snapshot.launchId);
+    announceChatLaunchClosed({
+      launchId: snapshot.launchId,
+      sessionId: snapshot.sessionId,
+      kind: snapshot.kind,
+      bindingKey: localRecord?.originBindingKey ?? bindingKey,
+      projectRoot: localRecord?.originProjectRoot ?? projectRoot,
+    });
   }
 }
 
@@ -532,7 +565,7 @@ function collectTerminalLaunchHeldPaths(
 
 /** Host-authored snapshot (start/retry results, events, list hydration). */
 export function applyChatLaunchSnapshot(binding: OpenProjectBinding | null, snapshot: ChatLaunchSnapshot): void {
-  const cancelled: ChatLaunchSnapshot[] = [];
+  const cancelled: CancelledLaunchNotice[] = [];
   const left: LeftChange[] = [];
   const releasePaths: string[] = [];
   setEntries((entries) => {
@@ -542,15 +575,23 @@ export function applyChatLaunchSnapshot(binding: OpenProjectBinding | null, snap
       collectTerminalLaunchHeldPaths(snapshot.launchId, merged, releasePaths);
       return null;
     }
-    if (becameCancelled(current, merged)) cancelled.push(merged);
+    const resolvedBinding = current?.binding ?? binding;
+    const resolvedBindingKey = current?.bindingKey ?? chatLaunchBindingKey(binding);
+    if (becameCancelled(current, merged)) {
+      cancelled.push({
+        snapshot: merged,
+        bindingKey: resolvedBindingKey || null,
+        projectRoot: resolvedBinding?.rootPath ?? null,
+      });
+    }
     collectTerminalLaunchHeldPaths(snapshot.launchId, merged, releasePaths);
-    left.push({ binding: current?.binding ?? binding, previous: current?.snapshot, next: merged });
+    left.push({ binding: resolvedBinding, previous: current?.snapshot, next: merged });
     return {
       ...entries,
       [snapshot.launchId]: {
         launchId: snapshot.launchId,
-        bindingKey: current?.bindingKey ?? chatLaunchBindingKey(binding),
-        binding: current?.binding ?? binding,
+        bindingKey: resolvedBindingKey,
+        binding: resolvedBinding,
         snapshot: merged,
         hostSeen: true,
         hostSeenOrder: current?.hostSeenOrder ?? ++hostSeenCount,
@@ -593,7 +634,7 @@ export function hydrateChatLaunches(
   sentAtAckMark?: number,
 ): void {
   const bindingKey = chatLaunchBindingKey(binding);
-  const cancelled: ChatLaunchSnapshot[] = [];
+  const cancelled: CancelledLaunchNotice[] = [];
   const left: LeftChange[] = [];
   const releasePaths: string[] = [];
   const listMayPredate = (entry: ChatLaunchEntry) => sentAtAckMark != null
@@ -606,13 +647,21 @@ export function hydrateChatLaunches(
     for (const snapshot of snapshots) {
       const current = entries[snapshot.launchId];
       const merged = mergeEntrySnapshot(current, snapshot);
-      if (becameCancelled(current, merged)) cancelled.push(merged);
+      const resolvedBinding = current?.binding ?? binding;
+      const resolvedBindingKey = current?.bindingKey ?? bindingKey;
+      if (becameCancelled(current, merged)) {
+        cancelled.push({
+          snapshot: merged,
+          bindingKey: resolvedBindingKey || null,
+          projectRoot: resolvedBinding?.rootPath ?? null,
+        });
+      }
       collectTerminalLaunchHeldPaths(snapshot.launchId, merged, releasePaths);
-      left.push({ binding: current?.binding ?? binding, previous: current?.snapshot, next: merged });
+      left.push({ binding: resolvedBinding, previous: current?.snapshot, next: merged });
       next[snapshot.launchId] = {
         launchId: snapshot.launchId,
-        bindingKey: current?.bindingKey ?? bindingKey,
-        binding: current?.binding ?? binding,
+        bindingKey: resolvedBindingKey,
+        binding: resolvedBinding,
         snapshot: merged,
         hostSeen: true,
         hostSeenOrder: current?.hostSeenOrder ?? ++hostSeenCount,

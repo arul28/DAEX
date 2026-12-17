@@ -7,6 +7,7 @@ import { adeMonacoTheme, loadMonaco, observeMonacoContainerLayout } from "../../
 import { applyMonacoTheme } from "../../../../theme/codeTheme";
 import { useActiveResolvedTheme } from "../../../../theme/useActiveTheme";
 import { subscribePendingReveals, takePendingReveal } from "../pendingReveals";
+import { useFilesOpenProjectScopeKey } from "../filesOpenRequests";
 import { updateCachedFileContentText } from "../useFileContent";
 import type { EditorApi, ViewerProps } from "./types";
 import { plainErrorText } from "../../../../lib/plainError";
@@ -36,9 +37,10 @@ export function CodeViewer({
   const monacoRef = useRef<typeof Monaco | null>(null);
   const changeSubRef = useRef<Monaco.IDisposable | null>(null);
   const dirtyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const projectScopeKey = useFilesOpenProjectScopeKey();
   // Latest props for use inside long-lived Monaco callbacks.
-  const ctxRef = useRef({ files, workspaceId, tab, registry, onDirtyChange, onEdit, onRegisterEditorApi, onError, readOnly });
-  ctxRef.current = { files, workspaceId, tab, registry, onDirtyChange, onEdit, onRegisterEditorApi, onError, readOnly };
+  const ctxRef = useRef({ files, workspaceId, projectScopeKey, tab, registry, onDirtyChange, onEdit, onRegisterEditorApi, onError, readOnly });
+  ctxRef.current = { files, workspaceId, projectScopeKey, tab, registry, onDirtyChange, onEdit, onRegisterEditorApi, onError, readOnly };
 
   // The editor paints with the active theme's own code colours. The stock
   // themes keep ADE's editor colours, so `adeMonacoTheme` still names those.
@@ -167,11 +169,12 @@ export function CodeViewer({
 
   // The same file clicked again: its model is already bound, so no bind will
   // pick the reveal up.
-  useEffect(() => subscribePendingReveals((path, targetWorkspaceId) => {
+  useEffect(() => subscribePendingReveals((path, targetWorkspaceId, targetProjectScopeKey) => {
     const editor = editorRef.current;
     if (!editor || path !== ctxRef.current.tab.path) return;
+    if (targetProjectScopeKey && ctxRef.current.projectScopeKey && targetProjectScopeKey !== ctxRef.current.projectScopeKey) return;
     if (targetWorkspaceId && targetWorkspaceId !== ctxRef.current.workspaceId) return;
-    consumePendingReveal(path, editor);
+    consumePendingReveal(path, ctxRef.current.workspaceId, ctxRef.current.projectScopeKey, editor);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }), []);
 
@@ -227,11 +230,16 @@ export function CodeViewer({
       }, 120);
     });
     // Jump to a line requested by the search overlay (one-shot).
-    consumePendingReveal(tab.path, editor);
+    consumePendingReveal(tab.path, workspaceId, ctxRef.current.projectScopeKey, editor);
   }
 
-  function consumePendingReveal(path: string, editor: Monaco.editor.IStandaloneCodeEditor) {
-    const reveal = takePendingReveal(path);
+  function consumePendingReveal(
+    path: string,
+    targetWorkspaceId: string | null | undefined,
+    targetProjectScopeKey: string | null | undefined,
+    editor: Monaco.editor.IStandaloneCodeEditor,
+  ) {
+    const reveal = takePendingReveal(path, targetWorkspaceId, targetProjectScopeKey);
     if (!reveal || reveal.line <= 0) return;
     requestAnimationFrame(() => {
       try {

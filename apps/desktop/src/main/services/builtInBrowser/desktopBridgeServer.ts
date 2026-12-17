@@ -650,6 +650,11 @@ export function startBuiltInBrowserDesktopBridgeServer(args: {
           return await actions.copy(input as Parameters<typeof actions.copy>[0]);
         case "move":
           return await actions.move(input as Parameters<typeof actions.move>[0]);
+        case "notifyExternalApprovals": {
+          const approvals = Array.isArray(input.approvals) ? input.approvals : [];
+          await actions.notifyExternalApprovals?.(approvals as Parameters<NonNullable<typeof actions.notifyExternalApprovals>>[0]);
+          return { ok: true };
+        }
       }
     } catch (error) {
       throw new JsonRpcError(JsonRpcErrorCode.internalError, error instanceof Error ? error.message : String(error));

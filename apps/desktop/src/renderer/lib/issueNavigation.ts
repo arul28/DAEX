@@ -1,5 +1,6 @@
 import type { IssueRef } from "../../shared/issueRefs";
 import type { OpenProjectBinding } from "../../shared/types";
+import { rootAppStoreApi, selectActiveProjectRoot } from "../state/appStore";
 import { createPendingRequestChannel } from "./pendingRequestChannel";
 
 /**
@@ -35,6 +36,8 @@ export type IssueOpenRequest = {
   branch?: string | null;
   /** The machine that owns the chat when an issue opens from its transcript. */
   pin?: OpenProjectBinding | null;
+  /** Originating project surface scope (`projectBinding.key ?? projectRoot`) for warm-surface isolation. */
+  projectScopeKey?: string | null;
   source?: IssueOpenSource;
 };
 
@@ -61,14 +64,27 @@ export function hasIssueInPlaceHost(): boolean {
   return inPlaceHosts.size > 0;
 }
 
+function activeRootProjectScopeKey(): string | null {
+  try {
+    const state = rootAppStoreApi.getState();
+    return state.projectBinding?.key?.trim() || selectActiveProjectRoot(state)?.trim() || null;
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Open an issue where the user is. Every `IssueRef` provider has a native
  * viewer, so this always handles the request; the result keeps callers' URL
  * fallback in place for a provider added without one.
  */
 export function openIssueRef(request: IssueOpenRequest): boolean {
-  if (hasIssueInPlaceHost()) toolChannel.request(request);
-  else sheetChannel.request(request);
+  const projectScopeKey = request.projectScopeKey !== undefined
+    ? (request.projectScopeKey?.trim() || null)
+    : activeRootProjectScopeKey();
+  const scopedRequest: IssueOpenRequest = projectScopeKey ? { ...request, projectScopeKey } : request;
+  if (hasIssueInPlaceHost()) toolChannel.request(scopedRequest);
+  else sheetChannel.request(scopedRequest);
   return true;
 }
 

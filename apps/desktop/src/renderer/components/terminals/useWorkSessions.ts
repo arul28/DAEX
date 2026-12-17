@@ -42,7 +42,7 @@ import {
 } from "../../state/appStore";
 import { listSessionsCached, invalidateSessionListCache } from "../../lib/sessionListCache";
 import { isWindowActive, subscribeWindowActive } from "../../lib/windowFocus";
-import { runFirstLoadWithRetry } from "../../lib/firstLoadRetry";
+import { runFirstLoadWithRetry, type FirstLoadFailureStatus } from "../../lib/firstLoadRetry";
 import { ensureHarnessPresetOnBrain } from "../../lib/harnessPresetAccountSync";
 import { ensureRootFullAccessFor } from "../chat/rootFullAccessPrompt";
 import {
@@ -120,7 +120,7 @@ import {
   selectKnownLaunchSessionIds,
   selectRosterChatLaunches,
 } from "../chat/launch/chatLaunchSynthetic";
-import { subscribeChatLaunchClosed } from "../chat/launch/chatLaunchDraftRestore";
+import { matchesChatLaunchProjectScope, subscribeChatLaunchClosed } from "../chat/launch/chatLaunchDraftRestore";
 
 type WorkStatusNavigation = "all" | "running" | "awaiting-input" | "ended" | "settled";
 
@@ -1030,6 +1030,11 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
   }, [chatLaunchRowSources, listedChatSessionIds]);
   const [loading, setLoading] = useState(false);
   const [firstLoadRetrying, setFirstLoadRetrying] = useState(false);
+  const [firstLoadFailure, setFirstLoadFailure] = useState<FirstLoadFailureStatus | null>(null);
+  const retryFirstLoadRef = useRef<(() => void) | null>(null);
+  const retryFirstLoad = useCallback(() => {
+    retryFirstLoadRef.current?.();
+  }, []);
   /** Bumped when the soonest snooze deadline lapses so the partition re-derives. */
   const [snoozeEpoch, setSnoozeEpoch] = useState(0);
   const [closingPtyIds, setClosingPtyIds] = useState<Set<string>>(new Set());
@@ -2355,6 +2360,8 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
       setHostSessions((prev) => reconcileRowsById(prev, rows));
       hasLoadedOnceRef.current = true;
       hasAuthoritativeSessionsRef.current = true;
+      setFirstLoadFailure(null);
+      setFirstLoadRetrying(false);
       // The guard holds a state key, not a root: on a tab on another machine
       // the two differ (`remote:<target>:<project>`), and only the key lowers
       // it, so the rows are mirrored into the project's cache.
@@ -2693,6 +2700,8 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
       targetId: remoteTargetId,
       load: (attempt) => refresh({ showLoading: attempt === 1 && isInitialLoad, force: isInitialLoad || attempt > 1 }),
       onRetryingChange: setFirstLoadRetrying,
+      onStatusChange: setFirstLoadFailure,
+      onRetryReady: (retry) => { retryFirstLoadRef.current = retry; },
     });
   }, [accountDropEpoch, isWorkRoute, projectRoot, projectStateKey, refresh, remoteTargetId, tabCopyPinKey, tabMachineReconnecting]);
 
@@ -2706,6 +2715,8 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
       targetId: remoteTargetId,
       load: (attempt) => refresh({ showLoading: attempt === 1, force: true }),
       onRetryingChange: setFirstLoadRetrying,
+      onStatusChange: setFirstLoadFailure,
+      onRetryReady: (retry) => { retryFirstLoadRef.current = retry; },
     });
   }, [isVisibleProject, isWorkRoute, projectRoot, projectStateKey, refresh, remoteTargetId, sidebarHeld]);
 
@@ -3015,13 +3026,21 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
   // close its tab and, if it was on screen, go back to the draft of that kind so
   // the restored prompt is right there.
   useEffect(() => subscribeChatLaunchClosed((detail) => {
+    const scopeMatches = matchesChatLaunchProjectScope(detail, { bindingKey: activeBindingKey, projectRoot })
+      || (Boolean(detail.bindingKey) && crossMachineBindingKeys.has(detail.bindingKey!));
     const itemId = detail.sessionId ?? detail.launchId;
     setProjectViewState((prev) => {
+      const hasTabOpen = prev.openItemIds.includes(itemId)
+        || prev.activeItemId === itemId
+        || prev.selectedItemId === itemId;
+      // Ignore notices from other projects unless this tab actually holds the launch open
+      // (e.g., a cross-machine launch cancelled from another device).
+      if (!scopeMatches && !hasTabOpen) return prev;
       const nextOpen = prev.openItemIds.filter((id) => id !== itemId);
       const wasShown = prev.activeItemId === itemId || prev.selectedItemId === itemId;
       // A prompt coming back goes to the draft of its kind; a launch cancelled
       // elsewhere only closes its tab and leaves the draft the user is on alone.
-      const toDraft = wasShown || (prev.activeItemId == null && detail.restoresPrompt === true);
+      const toDraft = wasShown || (scopeMatches && prev.activeItemId == null && detail.restoresPrompt === true);
       if (!toDraft && nextOpen.length === prev.openItemIds.length) return prev;
       return {
         ...prev,
@@ -3030,7 +3049,7 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
         ...(toDraft ? { activeItemId: null, selectedItemId: null, draftKind: detail.kind === "cli" ? "cli" as const : "chat" as const } : {}),
       };
     });
-  }), [setProjectViewState]);
+  }), [activeBindingKey, crossMachineBindingKeys, projectRoot, setProjectViewState]);
 
   // A launch pinned to another machine routes its chat there from the first
   // frame, before that machine's slice lists the session.
@@ -3863,6 +3882,8 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
     selectedSession,
     loading,
     firstLoadRetrying,
+    firstLoadFailure,
+    retryFirstLoad,
 
     filterLaneId,
     setFilterLaneId,

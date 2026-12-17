@@ -81,6 +81,7 @@ import {
   clearPendingFilesOpenRequest,
   subscribeFilesOpenInTools,
   takePendingFilesOpenRequest,
+  useFilesOpenProjectScopeKey,
   type FilesOpenRequest,
 } from "./filesOpenRequests";
 import { LaneMachineMarker } from "../../terminals/LaneMachineMarker";
@@ -271,6 +272,7 @@ function FilesWorkbenchOnCopy({
   // A pin that names the tab's own copy is not "another machine": the state
   // below stays null for it, and every call still names the tab's copy.
   const boundBindingKey = boundProjectBinding.key;
+  const surfaceProjectScopeKey = useFilesOpenProjectScopeKey();
   const [machinePin, setMachinePin] = useState<OpenProjectBinding | null>(
     () => otherCopyPin(seedPin, boundBindingKey),
   );
@@ -1314,7 +1316,7 @@ function FilesWorkbenchOnCopy({
       setSelectedNodePath(path);
       setEmbeddedSurface("editor");
       if (opts.line && opts.line > 0) {
-        setPendingReveal(path, { line: opts.line, column: opts.column }, workspaceId);
+        setPendingReveal(path, { line: opts.line, column: opts.column }, workspaceId, surfaceProjectScopeKey);
       }
       try {
         // The viewer reads the same LRU through useFileContent, so a cached
@@ -1356,7 +1358,7 @@ function FilesWorkbenchOnCopy({
         setError(formatFilesError(err));
       }
     },
-    [files, workspace, workspaceId, applyGroups, recentSessionKey, revalidateOpenedFile],
+    [files, workspace, workspaceId, applyGroups, recentSessionKey, revalidateOpenedFile, surfaceProjectScopeKey],
   );
 
   const handleActivateTab = useCallback(
@@ -1552,16 +1554,24 @@ function FilesWorkbenchOnCopy({
   // mount listens; the routed Files tab is reached by navigation instead.
   useEffect(() => {
     if (!embedded) return undefined;
+    const surfaceScopeKey = boundBindingKey?.trim() || boundProjectRootPath?.trim() || null;
+    const matchesSurface = (request: FilesOpenRequest): boolean => {
+      const targetScope = request.projectScopeKey?.trim() || null;
+      if (targetScope && surfaceScopeKey && targetScope !== surfaceScopeKey) return false;
+      const requestPinKey = otherCopyPin(request.pin, boundBindingKey)?.key ?? null;
+      return requestPinKey === (machinePin?.key ?? null);
+    };
     const apply = (request: FilesOpenRequest) => {
-      // This mount owns the request now; drop the channel's hold so a later
-      // mount cannot drain it again and re-open the file unprompted.
-      clearPendingFilesOpenRequest();
+      if (!matchesSurface(request)) return;
+      // This mount owns the request now; drop ONLY this nonce from the channel
+      // hold so another project's pending open is never cleared by a parked pane.
+      clearPendingFilesOpenRequest(request.nonce);
       setPendingToolsOpen(request);
     };
-    const queued = takePendingFilesOpenRequest();
+    const queued = takePendingFilesOpenRequest(matchesSurface);
     if (queued) apply(queued);
     return subscribeFilesOpenInTools(apply);
-  }, [embedded]);
+  }, [boundBindingKey, boundProjectRootPath, embedded, machinePin]);
 
   useEffect(() => {
     if (!embedded || !pendingToolsOpen || !workspacesLoaded) return;
