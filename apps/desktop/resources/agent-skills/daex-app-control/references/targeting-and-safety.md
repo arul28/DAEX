@@ -23,7 +23,7 @@ daex app-control observe --map | node -e 'const o = JSON.parse(require("fs").rea
 
 - DAEX keeps the **newest 3 observations** per session; re-observe when a handle expires or after `switch-window`.
 - **Recycled-row `--handle` safety & viewport scope:** `observe` lists interactive controls in the current viewport (scroll to surface below-the-fold controls) and includes `context` (row/container) when present. Saved `--handle` clicks/hovers/fills verify URL, document `timeOrigin`, role/label/text/testId/href, `framePath`/`shadowPath`, and `context`. If a list row recycled or reordered underneath your handle, DAEX refuses — re-observe before clicking.
-- **Covered-target refusal:** Before clicking/hovering, DAEX checks reachability (`targetReachable` / `targetBlocker`). If an overlay covers the control's center, DAEX refuses instead of clicking the blocker — dismiss the overlay or scroll first.
+- **Covered-target refusal (element targets):** Before clicking/hovering an element target (`--handle`, `--selector`, `--text-match`, `--test-id`, `--element`), DAEX checks reachability (`targetReachable` / `targetBlocker`). If an overlay covers the control's center, DAEX refuses instead of clicking the blocker — dismiss the overlay or scroll first. (Raw `--x`/`--y` coordinates bypass this check.)
 
 ## 2. Acting, forms, structured inputs & `--path` drags
 
@@ -42,7 +42,7 @@ daex app-control type "hello" --text                           # into focused ed
 daex app-control press --key Enter --text                      # alias: key; modifiers: Alt, Control/Ctrl, Meta/Cmd, Shift
 daex app-control press --key "Meta+n" --text
 daex app-control scroll --x 120 --y 420 --delta-y 600 --text
-daex app-control drag --from obs-...:e:2 --to-selector ".col-done" --text
+daex app-control drag --from-x 120 --from-y 240 --to-x 420 --to-y 240 --text
 daex app-control drag --path "120,240;260,180;420,240" --text  # continuous polyline (2–128 viewport CSS points)
 daex app-control wait --text-match "Saved" --timeout-ms 8000 --text
 daex app-control wait --load-state network-idle --text

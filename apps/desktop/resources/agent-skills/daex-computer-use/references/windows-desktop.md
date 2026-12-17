@@ -63,8 +63,10 @@ you pass is stripped.
 - **Windows & safety:** `daex screen focus --window <id>` raises one of your lane's
   windows, `minimize --window <id>` hides it, `close --window <id>` closes it
   (it reports `closed no` when a save prompt kept it open). `Alt+F4` on a claimed
-  user window is refused (`MAC_DESKTOP_WINDOW_BELONGS_TO_USER`), and untargeted
-  `type` refuses when no editable control has focus (`focus_required`). Only your
+  user window is refused (`MAC_DESKTOP_WINDOW_BELONGS_TO_USER`). On a private
+  seat, untargeted `type` verifies a lane window is focused (`focus_required` if
+  not) but does not verify the focused control is editable — click or target an
+  editable field first so newlines don't activate a focused button. Only your
   lane's windows; ids come from `daex screen windows --text`.
 - **Paths** print with backslashes; quote them. `--out` must be in the lane
   worktree or `%TEMP%`.

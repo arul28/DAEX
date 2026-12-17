@@ -22,10 +22,11 @@ Stop and hand off the exact tab for CAPTCHAs, HTTP/proxy auth, client certs, or 
 daex browser handoff --tab <tab-id> --reason "Sign in to staging" --timeout 5m --text
 ```
 
-- Raises "Needs you" (with phone alert) and shows an amber **Hand back** bar. Waits 15 min by default (`--timeout` up to 2h; `--no-wait` returns immediately). Recording and network logging stop automatically on handoff — re-arm after hand-back if needed.
-- On `handoff_active` or `human_hold_active` (person clicked **Take over**): **never retry, open another tab, or hand back yourself**. Run:
+- Raises "Needs you" (with phone alert) and shows an amber **Hand back** bar. `handoff` waits for hand-back by default (15 min; `--timeout` up to 2h; `--no-wait` returns immediately). Recording and network logging stop automatically on handoff — re-arm after hand-back if needed.
+- On `handoff_active`: never retry, open another tab, or hand back yourself — use the default blocking `daex browser handoff` to wait (`daex ui wait` tracks tool holds, not browser handoffs).
+- On `human_hold_active` (person clicked **Take over**): never retry or open another tab — block with zero tokens via:
   ```bash
-  daex ui wait --text          # blocks with zero tokens; prints hand-back note
+  daex ui wait --text          # blocks until Take over ends; prints hand-back note
   daex ui holds --text         # inspect active holds
   ```
   Then **observe again** before acting.

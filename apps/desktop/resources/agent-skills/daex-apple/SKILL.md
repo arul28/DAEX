@@ -5,7 +5,7 @@ description: "Run, preview, test, install on an iPhone, share or ship an iOS, Sw
 
 # DAEX Apple development
 
-Always invoke `"$DAEX_CLI_PATH"` (PowerShell: `& "$env:DAEX_CLI_PATH"`, no `--socket`). Start with `apple plan <preview|test|my-iphone|share|ship> --ask` before choosing a machine, starting a device, spending credits, or distributing (omit `--ask` for cost/setup questions and answer in plain words without paths or device IDs). Never open/script Simulator.app, use `--foreground`/`--window`, or capture via `simctl`. Never pick for the user or open a second plan card — a plan-card pick IS approval (don't ask again); exit 3 (`waiting`) means end with "Waiting for your answer below."
+Always invoke `"$DAEX_CLI_PATH"` (PowerShell: `& "$env:DAEX_CLI_PATH"`, no `--socket`). Start with `apple plan <preview|test|my-iphone|share|ship> --ask` before choosing a machine, starting a device, spending credits, or distributing (omit `--ask` for cost/setup questions and answer in plain words without paths or device IDs). Never open/script Simulator.app, use `--foreground`/`--window`, or capture via `simctl`. Never pick for the user or open a second plan card — a plan-card pick IS approval (don't ask again); on exit 3, check `answerWait.state`: `"waiting"` means end with "Waiting for your answer below.", while `"closed"` means the card closed unanswered — ask in chat before replanning.
 
 ## Golden Loop
 1. **Plan & launch** (`apple plan preview --ask` → run returned steps with its workspace/device/machine flags; `apple launch --follow --open-drawer` for native, **daex-expo** `expo preview` for Expo Go, `apple scaffold --template swiftui MyApp` for new apps, `apple test` for XCTest).

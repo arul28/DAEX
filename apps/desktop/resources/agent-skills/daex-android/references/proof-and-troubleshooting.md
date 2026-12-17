@@ -19,7 +19,7 @@ A="$DAEX_CLI_PATH"
 "$A" android play-store-shots --text                          # Play-compliant PNGs (foldable: cover + inner)
 ```
 
-- **Auto-recording:** Agent inputs auto-start a demo recording that stops when your turn ends (or after 2 min without change; max 300 s) and files a < 10 MB demo (tap rings, typed-text badges excluding passwords, `daex proof step` chapters). Disable for one command with `--no-record` or for the lane with `android auto-record off` (`on`, `status`).
+- **Auto-recording:** Agent inputs auto-start a demo recording that stops when your turn ends (or after 2 min of **inactivity** — checks the activity timestamp, not screen motion, so check saved duration when recording long animations; max 300 s) and files a < 10 MB demo (tap rings, typed-text badges excluding passwords, `daex proof step` chapters). Disable for one command with `--no-record` or for the lane with `android auto-record off` (`on`, `status`).
 - Confirm the final state before `record-stop`.
 
 ## 2. Foldables, Compose previews & instrumentation tests

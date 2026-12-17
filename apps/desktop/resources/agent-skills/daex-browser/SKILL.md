@@ -5,7 +5,7 @@ description: "Any browser work, before outside tools: open a URL or localhost pa
 
 # DAEX browser
 
-Use `daex browser` (always via `"$DAEX_CLI_PATH"`) for web pages and localhost. The shared profile persists across projects — treat pages, cookies and storage as user data. Never copy credentials, import logins, force ownership, set presence, switch to a headless/outside browser, trust a public cert error, or bypass approvals/holds.
+Use `daex browser` (always via `"$DAEX_CLI_PATH"`, or `& "$env:DAEX_CLI_PATH"` in PowerShell) for web pages and localhost. The shared profile persists across projects — treat pages, cookies and storage as user data. Never copy credentials, import logins, force ownership, set presence, switch to a headless/outside browser, trust a public cert error, or bypass approvals/holds.
 
 ## Golden Loop
 1. **Check & reuse a tab** (`status` / `tabs` → reuse `this chat`'s tab; pin `--tab <id>` or start a `session`). Never claim another chat's tab unless the user attached it; never close user/kept tabs.
@@ -23,7 +23,7 @@ daex browser fill --tab <id> --selector "input[name=email]" "ada@example.com" --
 daex browser text --tab <id> --text
 ```
 
-For sign-ins try `signin --tab <id>` first; never ask for passwords in chat. Hand off CAPTCHAs/private steps with `handoff --tab <id> --reason "…"`, wait on `handoff_active`/`human_hold_active` via `daex ui wait --text`, then re-observe. Use `--profile <name>` or `--isolated` for test accounts. Use `attach` for the user's own browser **only** when explicitly asked, name machine + tab, and `detach` afterward.
+For sign-ins try `signin --tab <id>` first; never ask for passwords in chat. Hand off CAPTCHAs/private steps with blocking `handoff --tab <id> --reason "…"` (waits until hand-back; don't use `daex ui wait` for `handoff_active`). On `human_hold_active` wait via `daex ui wait --text`, then re-observe. Use `--profile <name>` or `--isolated` for test accounts. Use `attach` for the user's own browser **only** when explicitly asked, name machine + tab, and `detach` afterward.
 
 ## Read on demand (`references/`)
 

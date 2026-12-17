@@ -21,13 +21,13 @@ daex screen batch --steps '[{"action":"drag","points":[[200,300],[320,340],[450,
 - **Unified step actions on `screen`:**
   - `click` / `tap`: `handle` (or `ref`), `text` (or `label`), or `x` + `y` (optional `button`: `"left"|"right"`, `count`: `1..3`)
   - `fill`: `handle`/`ref`/`text`/`label` + `value` (optional `clear`, `submit`)
-  - `type`: `text` (or `value`; optional `clear`, `submit`) — fails with `focus_required` if no editable control is focused
+  - `type`: `text` (or `value`; optional `clear`, `submit`) — fails with `focus_required` if unfocused (on Windows private seat, verify an editable field is focused first)
   - `press` / `key`: `key` (optional `modifiers`: `["cmd","shift",...]`)
   - `drag` / `touchPath` / `swipe`: `points` or `path` (2–128 points), `from`/`to`, or `fromX`/`fromY`/`toX`/`toY` (optional `durationMs`)
   - `scroll`: `direction` (`up|down|left|right`) + `amount`, or `deltaX`/`deltaY` (optional `x`/`y` or target)
   - `wait`: `ms`/`durationMs` (`0..30000`) or condition (`text`/`label`/`gone`/`windowTitle`, `timeoutMs`)
   - `settle`: `quietMs`, `timeoutMs`, `ignoreOscillating`
-- **Result & guards:** returns `{ ok, outcome, completedCount, failedStep, observation }`. Keep lane/window flags outside the array. On unexpected dialogs or empty/incomplete trees, the guard halts safely (`failedStep.index` is 1-based) and returns the diff — observe before continuing. Never replay a batch after a disconnect; use single steps across expected navigation or dialogs.
+- **Result & guards:** returns `{ ok, outcome, completedCount, failedStep, observation }`. Keep lane/window flags outside the array. On unexpected dialogs or empty/incomplete trees, the guard halts safely (`completedCount` = steps already executed, `stoppedAt` = next unsent step, `failedStep.index` = step that triggered the guard — check `completedCount` so you don't repeat an already-completed step) and returns the diff. Observe before continuing. Never replay a batch after a disconnect; use single steps across expected navigation or dialogs.
 
 ## 2. Compact `--diff` (and `--full`)
 

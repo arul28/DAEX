@@ -53,6 +53,7 @@ daex screen drag --from obs-a1b2:e:3 --to 1200,1400 --real --text
 ## 3. Coordinate rules (global vs `--local`)
 
 - Element lists use **global screen points**; macOS virtual displays often sit at negative `x` (e.g., `-2560..0`).
-- Coordinates read off a screenshot are **display-local** — pass `--local` so DAEX adds the display origin automatically.
+- Coordinates read off a **full-display** screenshot are display-local — pass `--local` so DAEX adds the display origin automatically.
+- Coordinates read off a **`--window <id>` cropped** screenshot are **window-local**, not display-local: divide screenshot pixels by `screenshotScale` and add `windowBounds.x` / `windowBounds.y`, then pass global `--x`/`--y` (without `--local`).
 - Points off the lane's display are refused with the valid range.
 - For small windows on a 2560×1440 screen, use `--window <id>` on `observe`/`screenshot`, or `daex proof step --focus x,y,w,h` when recording.

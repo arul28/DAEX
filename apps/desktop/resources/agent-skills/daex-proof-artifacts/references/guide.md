@@ -1,6 +1,6 @@
 # DAEX proof and artifacts — topic index
 
-DAEX was called ADE (`ade …` still works; always invoke `"$DAEX_CLI_PATH"`). Read only the topic playbook you need (or `daex skill show daex-proof-artifacts references/<file>`):
+DAEX was called ADE (`ade …` still works; always invoke `"$DAEX_CLI_PATH"`, or `& "$env:DAEX_CLI_PATH"` in PowerShell). Read only the topic playbook you need (or `daex skill show daex-proof-artifacts references/<file>`):
 
 | Topic | Playbook |
 |---|---|

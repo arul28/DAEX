@@ -26,10 +26,10 @@ daex screen observe --window <id> --map --limit 80 --text
 
 - Always run `start` before `open`. `--lane` defaults to `DAEX_LANE_ID` and is pinned to this chat's lane.
 - `open` launches a separate blank copy (no restored windows/tabs, though app data like cookies/history is shared). Open actual documents by absolute path (`open "/abs/path"` or `open TextEdit -- "/abs/path"`); never retype a file into a blank doc.
-- `open` returns before the window appears (`watching: yes`): wait with `daex screen wait --label "<title>" --timeout 8000 --text` or re-run `windows`. Bare Preview opens no window — pass a file or `press n --cmd`.
+- `open` returns before the window appears (`watching: yes`): wait with `daex screen wait --window-title "<title>" --timeout 8000 --text` or re-run `windows`. Bare Preview opens no window — pass a file or `press n --cmd`.
 - Window IDs die with their process — re-run `windows` instead of caching. Panels, alerts, and sheets (`[panel]`, `[modal panel]`, `[sheet of #<id>]`) list elements first and receive untargeted `press`.
-- **Act by fresh handle** (`obs-…:e:3`) from the last observation whenever one exists. Add `--screenshot` for pixels or `--map` for a numbered overlay. `--window <id>` (and `--window <id> --map`) crops identically across macOS, Windows, and Linux and emits `imageWidth`, `imageHeight`, `screenshotScale`, and `windowBounds`. For custom-drawn/Electron apps with sparse accessibility trees, use points (`--x`/`--y`, add `--local` for screenshot coords).
-- **Focus, abort & teardown safety across all 3 OSes:** untargeted `type` refuses when no editable field has focus (`focus_required`); polyline `drag --path` always releases `mouseUp` on abort/timeout; closing or tearing down a lane immediately cancels in-flight driver input (`cancelLane`).
+- **Act by fresh handle** (`obs-…:e:3`) from the last observation whenever one exists. Add `--screenshot` for pixels or `--map` for a numbered overlay. `--window <id>` (and `--window <id> --map`) crops identically across macOS, Windows, and Linux and emits `imageWidth`, `imageHeight`, `screenshotScale`, and `windowBounds` (for a cropped window image, divide pixels by `screenshotScale` and add `windowBounds.x`/`y` as global points rather than `--local`). For full-display screenshots, pass `--local`.
+- **Focus, abort & teardown safety across all 3 OSes:** untargeted `type` refuses with `focus_required` when no editable control has focus on macOS/Linux (on Windows private seat it checks lane-window focus, so focus an editable field first); polyline `drag --path` always releases `mouseUp` on abort/timeout; closing or tearing down a lane immediately cancels in-flight driver input (`cancelLane`).
 
 ## 3. Reading action answers (`hit:` / `effect:` / `next:`)
 

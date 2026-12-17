@@ -5,7 +5,7 @@ description: "Any computer use: drive app, screen, simulator or web page, click,
 
 # DAEX computer use
 
-Use CLI, APIs or tests first. For visible behavior use the requested backend; if unavailable, stop and report — never switch to or record the user's screen, never quit/hide/touch others' apps, never pass `--consent`, `--allow-prompt` or `--role cto`, and never repair DAEX (no installing deps or restarting a brain/service). Always invoke `"$DAEX_CLI_PATH"` for `daex`.
+Use CLI, APIs or tests first. For visible behavior use the requested backend; if unavailable, stop and report — never switch to or record the user's screen, never quit/hide/touch others' apps, never pass `--consent`, `--allow-prompt` or `--role cto`, and never repair DAEX (no installing deps or restarting a brain/service). Always invoke `"$DAEX_CLI_PATH"` (PowerShell: `& "$env:DAEX_CLI_PATH"`) for `daex`.
 
 **Pick the surface:** web/localhost → **daex-browser** (`attach` only on request) · Electron → **daex-app-control** · iOS → **daex-apple** (`apple plan preview --ask`) · Expo → **daex-expo** (`expo plan preview --ask`) · Android → **daex-android** (never Simulator.app or raw emulator) · Scout helping on user's screen → `daex screen-control` (`references/copilot.md`, Scouts only) · other native UI → `daex screen` below · wrong OS/hardware → `daex machines list --projects --text` & `daex devices --text` (`references/other-machines.md`, or **daex-cloud**).
 

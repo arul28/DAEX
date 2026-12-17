@@ -26,28 +26,39 @@ For Apple, start from `daex apple plan share --ask`, launch and verify the scree
 # Mac iOS Simulator (note: `--out <path>` without `--caption` is scratch!)
 daex apple proof --caption "Onboarding shows new step" --text
 daex apple screenshot --caption "Onboarding shows new step" --text
-daex apple record-start --text && daex apple record-stop --keep --text
+daex apple record-start --text
+# ... run the flow + `daex proof step "<beat>"`, verify final state ...
+daex apple record-stop --keep --text
 
 # DAEX Cloud iPhone
 daex apple screenshot --machine cloud --caption "Onboarding shows new step" --text
 daex apple record start --machine cloud --text
+# ... run the flow + `daex proof step "<beat>"`, verify final state ...
 daex apple record stop --machine cloud --caption "Onboarding flow" --text
 
 # Android Emulator (`--out <path>` without `--caption` is scratch!)
 daex android screenshot --caption "Checkout screen" --text
-daex android record-start --label "Checkout flow" --text && daex android record-stop --text
+daex android record-start --label "Checkout flow" --text
+# ... run the flow + `daex proof step "<beat>"`, verify final state ...
+daex android record-stop --text
 
 # Lane Desktop (`daex screen`)
 daex screen proof --caption "Preferences shows new key" --text
-daex screen record start --caption "Note saved in TextEdit" --text && daex screen record stop --text
+daex screen record start --caption "Note saved in TextEdit" --text
+# ... run the flow + `daex proof step "<beat>"`, verify final state ...
+daex screen record stop --text
 
 # App Control (`daex app-control`)
 daex app-control proof --caption "Settings saved" --text
-daex app-control record start --caption "Settings save API key" --text && daex app-control record stop --text
+daex app-control record start --caption "Settings save API key" --text
+# ... run the flow + `daex proof step "<beat>"`, verify final state ...
+daex app-control record stop --text
 
 # DAEX Browser (`daex browser`)
 daex browser proof --tab <id> --caption "Verified" --text          # or --browser-session <id>
-daex browser record start --tab <id> --caption "Checkout flow" --text && daex browser record stop --tab <id> --text
+daex browser record start --tab <id> --caption "Checkout flow" --text
+# ... run the flow + `daex proof step "<beat>"`, verify final state ...
+daex browser record stop --tab <id> --text
 
 # Direct lane display capture (refuses user's real screen unless explicitly requested with --real-screen)
 daex proof capture --caption "Checkout visible" --text

@@ -45,7 +45,7 @@ daex browser batch --tab <id> --steps '[{"action":"drag","points":[[120,200],[24
   - `scroll`: `direction` (`up|down|left|right`) + `amount`, or `deltaX`/`deltaY` (optional target or `x`/`y`)
   - `wait`: `ms`/`durationMs` (`0..30000`) or condition (`selector`/`text`/`label`/`testId`/`handle`/`ref`/`url`/`loadState`, `timeoutMs`, `networkIdleMs`)
   - `settle`: event-driven DOM mutation + paint + network idle settle (`quietMs` 16–5000 default 120, `timeoutMs` 50–30000 default 5000, `ignoreNetwork` default `false` → reports `{ settled, reason, elapsedMs, mutationCount, pendingNetworkCount, framesPainted }`)
-- **Result & guards:** returns `{ ok, outcome, completedCount, failedStep, observation }`. Keep `--tab`/`--browser-session`/lane flags outside the array. On URL/document/dialog change mid-batch, DAEX stops safely (`failedStep.index` is 1-based) and returns the diff — observe before continuing. Never replay a batch after a disconnect; use single steps across expected navigations/dialogs.
+- **Result & guards:** returns `{ ok, outcome, completedCount, failedStep, observation }`. Keep `--tab`/`--browser-session`/lane flags outside the array. On URL/document/dialog change mid-batch, DAEX stops safely (`completedCount` = steps already executed, `stoppedAt` = next unsent step, `failedStep.index` = step that triggered the guard — e.g. a completed click that opened an unexpected dialog, so check `completedCount` before retrying) and returns the diff. Observe before continuing. Never replay a batch after a disconnect; use single steps across expected navigations/dialogs.
 
 ## 3. Compact `--diff` (and `--full`)
 

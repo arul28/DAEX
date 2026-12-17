@@ -31,7 +31,7 @@ Core verbs (`snapshot`, `tap`, `tap-element`, `fill-element`, `swipe`, `scroll`,
   - `scroll`: `direction` (`up|down|left|right`) + `amount`, or `deltaX`/`deltaY` (optional `anchorX`/`anchorY`)
   - `wait`: `ms`/`durationMs` (`0..30000`) or element target (`timeoutMs`, `gone`)
   - `settle`: `quietMs`, `timeoutMs`
-- **Result & guards:** returns `{ ok, outcome, completedCount, failedStep, observation }`. Keep `--device`/`--machine`/lane flags outside the array. Unexpected dialogs or empty/incomplete trees halt safely (`failedStep.index` is 1-based) and return the diff — snapshot before continuing. Never replay a batch after a disconnect.
+- **Result & guards:** returns `{ ok, outcome, completedCount, failedStep, observation }`. Keep `--device`/`--machine`/lane flags outside the array. Unexpected dialogs or empty/incomplete trees halt safely (`completedCount` = steps already executed, `stoppedAt` = next unsent step, `failedStep.index` = step that triggered the guard — check `completedCount` so you don't repeat a completed step) and return the diff. Snapshot before continuing. Never replay a batch after a disconnect.
 
 ## 2. Compact `--diff` (and `--full`)
 

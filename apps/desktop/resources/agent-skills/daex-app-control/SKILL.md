@@ -5,7 +5,7 @@ description: "Run/drive local Electron or desktop app (`daex app-control`): laun
 
 # DAEX App Control
 
-Drive Electron apps through their CDP renderer in the background (no cursor, no focus stealing). Always invoke `"$DAEX_CLI_PATH"`. One session per lane; leave chat and lane implicit. Never drive another lane, use `--headless`, type secrets/answer personal prompts, start/repair a brain, install a service, or run `npm install` for DAEX errors.
+Drive Electron apps through their CDP renderer in the background (no cursor, no focus stealing). Always invoke `"$DAEX_CLI_PATH"` (PowerShell: `& "$env:DAEX_CLI_PATH"`). One session per lane; leave chat and lane implicit. Never drive another lane, use `--headless`, type secrets/answer personal prompts, start/repair a brain, install a service, or run `npm install` for DAEX errors.
 
 ## Golden Loop
 1. **Check, launch or connect** (`status` → reuse existing session, else `launch` or `connect --cdp-port`). Use `--force` only to replace your own lane's session intentionally.

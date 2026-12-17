@@ -1,6 +1,6 @@
 # DAEX browser — topic index
 
-DAEX was called ADE (`ade …` still works; always invoke `"$DAEX_CLI_PATH"`). For native apps, Electron apps, or simulators see **daex-computer-use**. Read only the topic playbook you need (or `daex skill show daex-browser references/<file>`):
+DAEX was called ADE (`ade …` still works; always invoke `"$DAEX_CLI_PATH"`, or `& "$env:DAEX_CLI_PATH"` in PowerShell). For native apps, Electron apps, or simulators see **daex-computer-use**. Read only the topic playbook you need (or `daex skill show daex-browser references/<file>`):
 
 | Topic | Playbook |
 |---|---|

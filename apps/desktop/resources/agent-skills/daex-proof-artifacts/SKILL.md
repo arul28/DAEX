@@ -5,12 +5,12 @@ description: "Before capturing anything people see: proof, demo, screenshots, vi
 
 # DAEX proof and artifacts
 
-Keep scratch checks out of the drawer and PRs. When asked for evidence, capture **fresh** proof for the active lane and chat (still for state, video for behavior, before/after for visible fixes; internal changes may need neither). Never capture the user's real screen as a fallback, never include secrets, never substitute old/duplicate files, and never use `.ade/secrets` or bypass path checks.
+Keep scratch checks out of the drawer and PRs. Always invoke `"$DAEX_CLI_PATH"` (PowerShell: `& "$env:DAEX_CLI_PATH"`). When asked for evidence, capture **fresh** proof for the active lane and chat (still for state, video for behavior, before/after for visible fixes; internal changes may need neither). Never capture the user's real screen as a fallback, never include secrets, never substitute old/duplicate files, and never use `.ade/secrets` or bypass path checks.
 
 ## Golden Loop
 1. **Stage & clear** — inspect a scratch frame; dismiss unrelated overlays, toasts, popups, promos, menus and consent bars using **hide/dismiss controls only** (never Accept, Upgrade, Start trial, Subscribe, Enable, Sign in, or Delete); frame the whole subject at readable phone size with data loaded.
 2. **Capture or record with `--caption`** — `browser proof`, `app-control proof`, `screen proof`, `apple proof`/`apple screenshot --caption`, `android screenshot --caption`; Cloud uses `apple screenshot --machine cloud` and `apple record start/stop --machine cloud` (`apple record stop --machine cloud`). Script 3–6 demo beats with `daex proof step "<caption>"` (<= 60 chars).
-3. **File & confirm** — attach unfiled evidence only from allowed roots; verify `Attached 1 artifact …` AND see the row in `daex proof list --text`.
+3. **File & confirm** — attach unfiled evidence only from allowed roots; verify the filing confirmation (`Attached 1 artifact …` for `proof attach`, `proof: filed` + `cite:` for `android screenshot --caption`, or the returned `cite:` / proof ID for other surfaces) AND confirm the row exists in `daex proof list --text`.
 4. **Visually review** — run `daex proof review <id> --text` and open the image before citing; recapture anything clipped, unreadable, or cluttered.
 5. **Cite & clean stale** — paste `cite:` on its own line under each claim (or `proof-compare` for before/after), run `daex proof list --text`, and `daex proof rm <id> --text` stale/replaced proof of this work.
 

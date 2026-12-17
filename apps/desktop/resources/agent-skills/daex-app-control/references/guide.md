@@ -1,6 +1,6 @@
 # DAEX App Control — topic index
 
-DAEX was called ADE (`ade …` still works; always invoke `"$DAEX_CLI_PATH"`). Not sure App Control is the right surface? See **daex-computer-use**. Read only the topic playbook you need (or `daex skill show daex-app-control references/<file>`):
+DAEX was called ADE (`ade …` still works; always invoke `"$DAEX_CLI_PATH"`, or `& "$env:DAEX_CLI_PATH"` in PowerShell). Not sure App Control is the right surface? See **daex-computer-use**. Read only the topic playbook you need (or `daex skill show daex-app-control references/<file>`):
 
 | Topic | Playbook |
 |---|---|
