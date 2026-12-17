@@ -25,6 +25,7 @@ export type SystemProcessInfo = {
   uid?: number;
   cwd: string | null;
   command: string;
+  argv?: string[];
   executablePath?: string | null;
 };
 
@@ -127,8 +128,49 @@ export function isDaexHostProcessCommand(command: string): boolean {
 }
 
 /**
+ * Computes balanced `"..."` and `'...'` span ranges `[start, end]` in `text` so
+ * `commandReferencesFolder` knows whether a match lies inside a quoted path
+ * token (where whitespace is part of the filename, not an argument boundary).
+ */
+function findBalancedQuoteSpans(text: string): Array<{ start: number; end: number }> {
+  const spans: Array<{ start: number; end: number }> = [];
+  let i = 0;
+  while (i < text.length) {
+    const ch = text[i]!;
+    if (ch === "\"" || ch === "'") {
+      const close = text.indexOf(ch, i + 1);
+      if (close > i) {
+        spans.push({ start: i, end: close });
+        i = close + 1;
+        continue;
+      }
+    }
+    i += 1;
+  }
+  return spans;
+}
+
+function stripSimpleFlagPrefix(token: string): string {
+  const eq = token.indexOf("=");
+  if (eq > 0 && /^[A-Za-z0-9_.-]+$/.test(token.slice(0, eq))) {
+    return token.slice(eq + 1);
+  }
+  return token;
+}
+
+function looksLikeSinglePathToken(token: string, platform: NodeJS.Platform): boolean {
+  if (!token || /[;&|]/.test(token)) return false;
+  const cleaned = stripExtendedLengthPrefix(token, platform);
+  if (platform === "win32") {
+    return /^[A-Za-z]:[/\\]/.test(cleaned) || /^\\\\[^\\]+\\[^\\]+/.test(cleaned);
+  }
+  return cleaned.startsWith("/");
+}
+
+/**
  * Checks whether a process command line or executable path references
- * `folderPath` with a clean path boundary so `/wt/foo` never matches `/wt/foo-bar`.
+ * `folderPath` with a clean path boundary so `/wt/foo` never matches `/wt/foo-bar`
+ * and `"C:\work\lane notes\server.js"` never matches `C:\work\lane`.
  */
 export function commandReferencesFolder(
   command: string,
@@ -141,14 +183,23 @@ export function commandReferencesFolder(
   const normCommand = command.replace(/\\\\\?\\/g, "").replace(/\\/g, "/");
   const hay = pathComparisonKey(normCommand, platform);
   const needle = pathComparisonKey(normFolder, platform);
+  const quoteSpans = findBalancedQuoteSpans(hay);
 
   let index = hay.indexOf(needle);
   while (index >= 0) {
+    const end = index + needle.length;
     const before = index === 0 ? "" : hay[index - 1]!;
-    const after = hay[index + needle.length] ?? "";
-    const boundaryBefore = before === "" || /[\s"'=:;,([]/.test(before);
-    const boundaryAfter = after === "" || after === "/" || /[\s"'=:;,)\]]/.test(after);
-    if (boundaryBefore && boundaryAfter) return true;
+    const after = hay[end] ?? "";
+    const enclosingQuote = quoteSpans.find((span) => span.start < index && end <= span.end);
+    if (enclosingQuote) {
+      const boundaryBefore = index === enclosingQuote.start + 1 || /[=:;,([]/.test(before);
+      const boundaryAfter = end === enclosingQuote.end || after === "/";
+      if (boundaryBefore && boundaryAfter) return true;
+    } else {
+      const boundaryBefore = before === "" || /[\s"'=:;,([]/.test(before);
+      const boundaryAfter = after === "" || after === "/" || /[\s"'=:;,)\]]/.test(after);
+      if (boundaryBefore && boundaryAfter) return true;
+    }
     index = hay.indexOf(needle, index + 1);
   }
   return false;
@@ -310,9 +361,10 @@ async function listLinuxProcProcesses(currentUid: number | null): Promise<System
         const ppid = Number.parseInt(fields[1] ?? "", 10);
         const pgid = Number.parseInt(fields[2] ?? "", 10);
         if (!Number.isInteger(ppid) || !Number.isInteger(pgid)) continue;
-        const command = cmdBuf
-          ? cmdBuf.toString("utf8").replace(/\0+/g, " ").trim()
-          : "";
+        const argv = cmdBuf
+          ? cmdBuf.toString("utf8").split("\0").filter((token) => token.length > 0)
+          : [];
+        const command = argv.join(" ").trim();
         out.push({
           pid,
           ppid,
@@ -320,6 +372,7 @@ async function listLinuxProcProcesses(currentUid: number | null): Promise<System
           ...(currentUid !== null ? { uid: currentUid } : {}),
           cwd,
           command,
+          ...(argv.length > 0 ? { argv } : {}),
         });
       } catch {
         // Process exited while scanning.
@@ -448,8 +501,22 @@ export function selectLaneFolderProcesses(
       });
       continue;
     }
-    const refText = row.executablePath ? `${row.executablePath} ${row.command}` : row.command;
-    if (targetFolders.some((dir) => commandReferencesFolder(refText, dir, platform))) {
+    const matchesByCommand = (() => {
+      if (row.executablePath && targetFolders.some((dir) => isPathInside(row.executablePath!, dir, platform))) {
+        return true;
+      }
+      if (row.argv && row.argv.length > 0) {
+        return row.argv.some((arg) => {
+          const val = stripSimpleFlagPrefix(arg);
+          if (looksLikeSinglePathToken(val, platform)) {
+            return targetFolders.some((dir) => isPathInside(val, dir, platform));
+          }
+          return targetFolders.some((dir) => commandReferencesFolder(arg, dir, platform));
+        });
+      }
+      return targetFolders.some((dir) => commandReferencesFolder(row.command, dir, platform));
+    })();
+    if (matchesByCommand) {
       matches.push({
         pid: row.pid,
         ppid: row.ppid,
@@ -516,6 +583,16 @@ export async function terminateMatchedProcesses<T extends TerminableProcessTarge
   }
 
   const isAlive = args.isAlive ?? processIsAlive;
+  const usesRealOsAlive = args.isAlive == null;
+  const isProcessGroupAlive = (pgid: number): boolean => {
+    if (pgid <= 1) return false;
+    try {
+      signalProcessGroup(pgid, 0);
+      return true;
+    } catch (error) {
+      return (error as NodeJS.ErrnoException)?.code === "EPERM";
+    }
+  };
   const waitMs = args.waitMs ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
   const kill = args.kill ?? killQuietly;
   const killTree = args.killTree ?? ((pid: number) => killWindowsProcessTreeAsync(pid));
@@ -532,19 +609,35 @@ export async function terminateMatchedProcesses<T extends TerminableProcessTarge
   });
 
   for (const target of ordered) {
-    if (!isAlive(target.pid)) {
-      stoppedPids.push(target.pid);
-      args.onOutcome?.(target, "exited");
-      continue;
-    }
     const useGroup = platform !== "win32"
       && target.pgid > 1
       && target.pgid === target.pid
       && !unsafeGroups.has(target.pgid);
+    const targetOrGroupAlive = (pid: number): boolean =>
+      isAlive(pid) || (useGroup && usesRealOsAlive && isProcessGroupAlive(target.pgid));
 
+    if (!targetOrGroupAlive(target.pid)) {
+      stoppedPids.push(target.pid);
+      args.onOutcome?.(target, "exited");
+      continue;
+    }
+
+    let termConfirmed = false;
     const confirmSafe = async (): Promise<boolean> => {
       try {
-        return await args.confirm(target);
+        const ok = await args.confirm(target);
+        if (ok) {
+          termConfirmed = true;
+          return true;
+        }
+        // On POSIX, if the group leader already exited on SIGTERM while a
+        // descendant in its process group survived, the PGID remains pinned by
+        // that descendant (cannot be recycled while alive) so SIGKILL escalation
+        // against `-pgid` is still safe.
+        if (termConfirmed && useGroup && usesRealOsAlive && !isAlive(target.pid) && isProcessGroupAlive(target.pgid)) {
+          return true;
+        }
+        return false;
       } catch (error) {
         args.logger?.warn(`${args.logPrefix}.confirm_failed`, {
           pid: target.pid,
@@ -557,7 +650,7 @@ export async function terminateMatchedProcesses<T extends TerminableProcessTarge
     const outcome = await terminateOrphanProcess(target.pid, {
       platform,
       graceMs,
-      isAlive,
+      isAlive: targetOrGroupAlive,
       waitMs,
       confirm: confirmSafe,
       kill: (pid, signal) => {

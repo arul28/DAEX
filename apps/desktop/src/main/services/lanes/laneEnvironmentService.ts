@@ -831,6 +831,10 @@ export function createLaneEnvironmentService({
       && computeRepoLockfileFingerprint(worktreePath) === snapshotLockHash,
     );
     for (const dep of deps) {
+      if (processes.isCleanupRequested(laneId)) {
+        failures.push(CANCELLED_FOR_CLEANUP_MESSAGE);
+        break;
+      }
       if (!dep.command[0]?.trim()) {
         failures.push("An install step has no command.");
         continue;
@@ -863,6 +867,10 @@ export function createLaneEnvironmentService({
       }
       const result = await timedCommand(progress, step, dep.command.join(" "), (onLine) =>
         execCommand(dep.command, cwd, LANE_ENV_COMMAND_TIMEOUT_MS, { guardMemory: true, lowPriority: true, onLine }));
+      if (processes.isCleanupRequested(laneId)) {
+        failures.push(CANCELLED_FOR_CLEANUP_MESSAGE);
+        break;
+      }
       if (result.stoppedForMemory) {
         logger.warn("lane_env_init.dependency_stopped_for_memory", { command: commandLabel(dep.command.join(" ")), ...result.stoppedForMemory });
         failures.push(laneSetupOutOfMemoryError(result.stoppedForMemory.totalMb));

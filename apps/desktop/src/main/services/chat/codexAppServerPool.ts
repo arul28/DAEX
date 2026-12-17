@@ -2,6 +2,7 @@ import type { ChildProcessWithoutNullStreams } from "node:child_process";
 import readline from "node:readline";
 import { StringDecoder } from "node:string_decoder";
 import { tailTextAtCodePoint } from "../../../shared/codePointText";
+import { terminateProcessTreeSync } from "../shared/processExecution";
 
 /**
  * One `codex app-server` process serving many Codex chats.
@@ -99,6 +100,8 @@ export type CodexAppServerHost = {
   stderrTail(): string;
   /** Stops the process now; every attached chat hears the exit. */
   kill(): void;
+  /** Synchronous SIGKILL of the process tree for `process.once("exit")` shutdown. */
+  killSync(): void;
 };
 
 /** False once the app-server exited, was killed by a signal, or closed its input. */
@@ -120,7 +123,7 @@ export type CodexAppServerPool = {
    */
   unloadReleasedThread(args: { threadId: string; except?: CodexAppServerHost | null; timeoutMs: number }): Promise<{ found: number; unloaded: boolean }>;
   /** Stops every live Codex app-server process owned by this pool. */
-  disposeAll(): void;
+  disposeAll(options?: { immediate?: boolean }): void;
 };
 
 /** How long a line for a thread nobody owns yet waits for its chat's thread/start to return. */
@@ -525,6 +528,16 @@ export function createCodexAppServerPool(args: {
         try { reader.close(); } catch { /* ignore */ }
         killTimer = args.terminate(proc, killTimer);
       },
+      killSync: () => {
+        forgetShared();
+        if (gone) return;
+        if (killTimer) {
+          clearTimeout(killTimer);
+          killTimer = null;
+        }
+        try { reader.close(); } catch { /* ignore */ }
+        terminateProcessTreeSync(proc, "SIGKILL");
+      },
     };
     return host;
   };
@@ -549,10 +562,14 @@ export function createCodexAppServerPool(args: {
       const held = outcomes.filter((outcome) => outcome === "unloaded" || outcome === "timeout");
       return { found: held.length, unloaded: held.length > 0 && held.every((outcome) => outcome === "unloaded") };
     },
-    disposeAll: () => {
+    disposeAll: (options?: { immediate?: boolean }) => {
       shared.clear();
       for (const host of [...live]) {
-        host.kill();
+        if (options?.immediate) {
+          host.killSync();
+        } else {
+          host.kill();
+        }
       }
       live.clear();
     },

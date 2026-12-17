@@ -44,6 +44,9 @@ export function createLaneEnvironmentProcesses({
   /** Inits that have been enqueued and not yet settled, per lane. */
   const inFlightInits = new Map<string, number>();
 
+  /** Latched once `reset()` runs on service dispose so queued steps abort immediately. */
+  let disposed = false;
+
   return {
     broadcastEvent(ev: LaneEnvInitEvent): void {
       broadcastToRuntime(ev);
@@ -69,6 +72,14 @@ export function createLaneEnvironmentProcesses({
 
     /** Track a spawned setup command until it closes or errors. */
     trackChild(child: ChildProcess, cwd: string): void {
+      if (disposed) {
+        try {
+          signalChildProcessTree(child, "SIGKILL");
+        } catch {
+          // Best-effort cleanup if a setup command races service dispose.
+        }
+        return;
+      }
       activeChildren.set(child, cwd);
       child.once("close", () => activeChildren.delete(child));
       child.once("error", () => activeChildren.delete(child));
@@ -93,7 +104,11 @@ export function createLaneEnvironmentProcesses({
     },
 
     isCleanupRequested(laneId: string): boolean {
-      return cleanupRequested.has(laneId);
+      return disposed || cleanupRequested.has(laneId);
+    },
+
+    isDisposed(): boolean {
+      return disposed;
     },
 
     clearCleanupRequest(laneId: string): void {
@@ -122,6 +137,7 @@ export function createLaneEnvironmentProcesses({
 
     /** Drop cancellation bookkeeping and kill any still-running setup commands on service dispose. */
     reset(): void {
+      disposed = true;
       for (const [child] of [...activeChildren]) {
         try {
           signalChildProcessTree(child, "SIGKILL");

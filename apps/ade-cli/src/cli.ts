@@ -39253,14 +39253,12 @@ async function runServe(
         { disposeAllDroidSdkConnections },
         { disposeAllPiSdkConnections, waitForPiSdkCredentialWrites },
         { acpSessionPool },
-        { killAllLiveAcpConnectionsNow },
       ] = await Promise.all([
         import("../../desktop/src/main/services/chat/cursorSdkPool"),
         import("../../desktop/src/main/services/chat/copilotSdkPool"),
         import("../../desktop/src/main/services/chat/droidSdkPool"),
         import("../../desktop/src/main/services/chat/piSdkPool"),
         import("../../desktop/src/main/services/chat/acpHost/acpSessionPool"),
-        import("../../desktop/src/main/services/chat/acpHost/acpConnection"),
       ]);
       await disposeAllCursorSdkConnections();
       disposeAllCopilotSdkConnections();
@@ -39268,7 +39266,6 @@ async function runServe(
       disposeAllPiSdkConnections();
       await waitForPiSdkCredentialWrites();
       acpSessionPool.disposeAll("shutdown", { immediate: true });
-      killAllLiveAcpConnectionsNow();
     } catch {
       // Best effort: workers also exit on their own once the IPC channel closes.
     }

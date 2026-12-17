@@ -5942,18 +5942,46 @@ export function createLaneService({
     if (protectedRootPaths.has(normalizedTarget) || protectedRootPaths.has(canonicalPath(normalizedTarget))) {
       return;
     }
-    // Never reap processes in a worktree still shared with another active lane.
+    // Never reap processes in a worktree still shared with (or enclosing/nested
+    // inside) another active lane.
     const otherActiveLanes = db.all<{ worktree_path: string }>(
       "select worktree_path from lanes where project_id = ? and id != ? and status != 'archived'",
       [projectId, laneId],
     );
+    const targetCanon = canonicalPath(normalizedTarget);
     const sharedWithOtherActiveLane = otherActiveLanes.some((other) => {
       if (!other.worktree_path) return false;
       const otherNorm = normAbs(other.worktree_path);
+      const otherCanon = canonicalPath(otherNorm);
       return pathsEqual(otherNorm, normalizedTarget)
-        || pathsEqual(canonicalPath(otherNorm), canonicalPath(normalizedTarget));
+        || pathsEqual(otherCanon, targetCanon)
+        || isPathInside(otherNorm, normalizedTarget)
+        || isPathInside(normalizedTarget, otherNorm)
+        || isPathInside(otherCanon, targetCanon)
+        || isPathInside(targetCanon, otherCanon);
     });
     if (sharedWithOtherActiveLane) return;
+
+    // For adopted/external worktrees outside DAEX's managed worktrees root,
+    // verify the directory is still a git worktree belonging to this repo if
+    // it exists on disk so we never reap processes in a user directory that
+    // later replaced an externally removed worktree.
+    const managedPath = residualWorktreeCleanup.isDirectManagedWorktreePath(normalizedTarget);
+    if (!managedPath && fs.existsSync(normalizedTarget)) {
+      let isSymlink = false;
+      try {
+        isSymlink = fs.lstatSync(normalizedTarget).isSymbolicLink();
+      } catch {
+        isSymlink = false;
+      }
+      if (isSymlink || !(await isExpectedGitWorktreeRoot(normalizedTarget))) {
+        logger.warn(`${logPrefix}.folder_process_reap_skipped_unrecognized_root`, {
+          laneId,
+          worktreePath: normalizedTarget,
+        });
+        return;
+      }
+    }
 
     try {
       acpSessionPool.evictForWorkspace(worktreePath, reason, { immediate: true });

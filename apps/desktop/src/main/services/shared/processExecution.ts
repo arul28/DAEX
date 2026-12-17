@@ -306,7 +306,10 @@ export function killWindowsProcessTree(
   if (!Number.isInteger(pid) || pid <= 0) return false;
   try {
     const invocation = windowsTaskkillInvocation(pid, { force: true });
-    const out = spawnSync(invocation.command, invocation.args, { windowsHide: true });
+    const out = spawnSync(invocation.command, invocation.args, {
+      windowsHide: true,
+      timeout: WINDOWS_TASKKILL_TIMEOUT_MS,
+    });
     if (!out.error && out.status === 0) return true;
     onFailure?.({
       pid,

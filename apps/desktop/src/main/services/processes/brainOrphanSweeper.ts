@@ -87,7 +87,8 @@ export type WorktreeRootMatch = {
 
 const DEFAULT_SWEEP_GRACE_MS = 600;
 const AGENT_TMP_OWNER_RE = /(?:^|[/\\])ade-agent-tmp[/\\](\d+)-[a-z0-9]+-[0-9a-f]+(?:[/\\]|$|\s|["'])/i;
-const AGENT_TMP_RUNTIME_FLAG_RE = /(?:--(?:user-data-dir|data-dir|profile-directory|disk-cache-dir|homedir)|\b(?:TMPDIR|TEMP|TMP|HOME|USERPROFILE))=[^\n]*ade-agent-tmp[/\\](\d+)-[a-z0-9]+-[0-9a-f]+/i;
+const AGENT_TMP_RUNTIME_FLAG_EQ_RE = /^(?:--(?:user-data-dir|data-dir|profile-directory|disk-cache-dir|homedir)|(?:TMPDIR|TEMP|TMP|HOME|USERPROFILE))=(.+)$/i;
+const AGENT_TMP_RUNTIME_FLAG_NAME_RE = /^--(?:user-data-dir|data-dir|profile-directory|disk-cache-dir|homedir)$/i;
 const LIVE_TEST_RUNNER_RE = /(?:^|[/\\\s"'])(?:vitest|jest|mocha|playwright)(?:\.m?js|\.cjs|\.cmd|\.exe)?(?:\s|$|["'])/i;
 const IDB_COMPANION_RE = /(?:^|[/\\\s"'])idb_companion(?:\s|$|["'])/;
 const IDB_UDID_RE = /--udid(?:=|\s+)([0-9A-Fa-f-]{8,})/;
@@ -193,24 +194,73 @@ export function extractWorktreeRootFromPath(
   return null;
 }
 
+function matchAgentTmpRuntimeFlag(command: string, argv?: readonly string[]): number | null {
+  const tokens = argv && argv.length > 0 ? argv : splitCommandSegments(command).map((s) => s.text);
+  for (let i = 0; i < tokens.length; i += 1) {
+    const token = tokens[i]!;
+    const eqMatch = AGENT_TMP_RUNTIME_FLAG_EQ_RE.exec(token);
+    if (eqMatch) {
+      const ownerMatch = AGENT_TMP_OWNER_RE.exec(eqMatch[1]!);
+      if (ownerMatch) {
+        const ownerPid = Number.parseInt(ownerMatch[1]!, 10);
+        if (Number.isInteger(ownerPid)) return ownerPid;
+      }
+      continue;
+    }
+    if (AGENT_TMP_RUNTIME_FLAG_NAME_RE.test(token) && i + 1 < tokens.length) {
+      const ownerMatch = AGENT_TMP_OWNER_RE.exec(tokens[i + 1]!);
+      if (ownerMatch) {
+        const ownerPid = Number.parseInt(ownerMatch[1]!, 10);
+        if (Number.isInteger(ownerPid)) return ownerPid;
+      }
+    }
+  }
+  return null;
+}
+
 /**
  * Extracts a lane worktree root from a process command line.
- * Handles quoted Windows/POSIX paths, `--flag=path` tokens, and unquoted paths
- * containing spaces before `/.ade/worktrees/` without letting earlier closing
- * quotes corrupt the extracted root.
+ * Prefers exact OS `argv` tokens when available (Linux `/proc/<pid>/cmdline`),
+ * then handles quoted Windows/POSIX paths, `--flag=path` tokens, and unquoted
+ * paths containing spaces before `/.ade/worktrees/` while failing closed if an
+ * unquoted worktree entry name itself appears split by whitespace.
  */
 export function extractWorktreeRootFromCommand(
   command: string,
   platform: NodeJS.Platform = process.platform,
+  argv?: readonly string[],
 ): WorktreeRootMatch | null {
+  if (argv && argv.length > 0) {
+    for (const arg of argv) {
+      const candidate = stripFlagPrefix(arg);
+      const match = extractWorktreeRootFromPath(candidate, platform);
+      if (match && isAbsoluteForPlatform(match.root, platform)) {
+        return match;
+      }
+    }
+    return null;
+  }
   if (!command) return null;
   // 1. Parse balanced tokens first (covers quoted paths with spaces and clean
   // unquoted tokens like `"C:\Program Files\nodejs\node.exe" C:\repo\.ade\worktrees\foo\app.js`).
   const segments = splitCommandSegments(command);
-  for (const seg of segments) {
+  for (let i = 0; i < segments.length; i += 1) {
+    const seg = segments[i]!;
     const candidate = stripFlagPrefix(seg.text);
     const match = extractWorktreeRootFromPath(candidate, platform);
     if (match && isAbsoluteForPlatform(match.root, platform)) {
+      // Fail closed if an unquoted segment ended right at `entryName` (no
+      // trailing `/`) and the next token looks like a path continuation, e.g.
+      // `node /repo/.ade/worktrees/lane notes/app.js` flattened by `ps`.
+      const normalizedCandidate = stripExtendedLengthPrefix(candidate, platform).replace(/\\/g, "/");
+      const nextSeg = segments[i + 1]?.text ?? "";
+      const ambiguousUnquotedSplit = !seg.quoted
+        && !match.isDeletingTrash
+        && pathsEqual(normalizedCandidate, match.root, platform)
+        && nextSeg.length > 0
+        && !nextSeg.startsWith("-")
+        && nextSeg.includes("/");
+      if (ambiguousUnquotedSplit) continue;
       return match;
     }
   }
@@ -237,12 +287,20 @@ export function extractWorktreeRootFromCommand(
     const entryMatch = /^([^/\s"'=,:;]+)/.exec(afterMarker);
     if (!entryMatch) continue;
     const entryName = entryMatch[1]!;
+    const isDeletingTrash = DELETING_TRASH_NAME.test(entryName);
+    const charAfterEntry = afterMarker[entryName.length] ?? "";
+    if (!isDeletingTrash && /\s/.test(charAfterEntry)) {
+      const rest = afterMarker.slice(entryName.length).trimStart();
+      if (rest.length > 0 && !rest.startsWith("-") && /^[^\s"']*\//.test(rest)) {
+        continue;
+      }
+    }
     const matchedMarker = normalized.slice(idx, idx + marker.length);
     const root = `${prefix}${matchedMarker}${entryName}`;
     return {
       root,
       entryName,
-      isDeletingTrash: DELETING_TRASH_NAME.test(entryName),
+      isDeletingTrash,
     };
   }
   return null;
@@ -379,14 +437,15 @@ export function selectBrainOrphanCandidates(
     // interactive shell command inspecting a dead temp dir (`ls`, `rg`, `tail`)
     // is never terminated.
     const cwdTmpMatch = cleanCwd ? AGENT_TMP_OWNER_RE.exec(cleanCwd) : null;
-    const runtimeFlagTmpMatch = AGENT_TMP_RUNTIME_FLAG_RE.exec(row.command);
+    const runtimeFlagOwnerPid = matchAgentTmpRuntimeFlag(row.command, row.argv);
     const cmdTmpMatch = AGENT_TMP_OWNER_RE.exec(row.command);
-    const rawTmpMatch = cwdTmpMatch ?? runtimeFlagTmpMatch ?? cmdTmpMatch;
-    if (rawTmpMatch) {
-      const ownerPid = Number.parseInt(rawTmpMatch[1]!, 10);
+    const ownerPid = cwdTmpMatch
+      ? Number.parseInt(cwdTmpMatch[1]!, 10)
+      : (runtimeFlagOwnerPid ?? (cmdTmpMatch ? Number.parseInt(cmdTmpMatch[1]!, 10) : null));
+    if (ownerPid !== null) {
       const qualified = Boolean(
         cwdTmpMatch
-        || runtimeFlagTmpMatch
+        || runtimeFlagOwnerPid !== null
         || (Number.isInteger(ownerPid) && isOrphanedAgentTmpTree(row, ownerPid, rowsByPid, platform, subreaperPids, alivePids, isAlive)),
       );
       if (qualified && Number.isInteger(ownerPid) && ownerPid > 1 && ownerPid !== selfPid && !isAlive(ownerPid)) {
@@ -407,7 +466,7 @@ export function selectBrainOrphanCandidates(
 
     // 2. Reparented / dead-parent process inside a `.ade-deleting-*` or deleted lane worktree.
     const cwdWorktree = cleanCwd ? extractWorktreeRootFromPath(cleanCwd, platform) : null;
-    const cmdWorktree = extractWorktreeRootFromCommand(row.command, platform);
+    const cmdWorktree = extractWorktreeRootFromCommand(row.command, platform, row.argv);
     const worktree = cwdWorktree ?? cmdWorktree;
     if (worktree) {
       if (worktree.isDeletingTrash) {

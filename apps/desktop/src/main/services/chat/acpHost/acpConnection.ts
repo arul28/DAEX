@@ -33,7 +33,7 @@ import { StringDecoder } from "node:string_decoder";
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import type { Logger } from "../../logging/logger";
 import { offThreadSpawnEnabled, spawnOffThread } from "../../shared/offThreadSpawn";
-import { resolveCliSpawnInvocation, terminateProcessTreeSync } from "../../shared/processExecution";
+import { resolveCliSpawnInvocation, terminateProcessTree, terminateProcessTreeSync } from "../../shared/processExecution";
 import { getErrorMessage, terminateChildProcessTree } from "../../shared/utils";
 import {
   ACP_METHOD,
@@ -823,7 +823,10 @@ export function createAcpConnection(args: CreateAcpConnectionArgs): AcpConnectio
             clearTimeout(killTimer);
             killTimer = null;
           }
-          killSyncNow();
+          // Non-blocking tree kill for ordinary lane archive/delete/shutdown so
+          // Windows `taskkill` never stalls the event loop; `process.once("exit")`
+          // still runs `killSyncNow()` synchronously if the host exits before it finishes.
+          terminateProcessTree(child, "SIGKILL");
         } else if (firstDispose) {
           killTimer = terminateChildProcessTree(child, null, ACP_TERMINATE_GRACE_MS);
           killTimer.unref?.();

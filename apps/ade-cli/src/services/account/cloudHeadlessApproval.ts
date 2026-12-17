@@ -29,7 +29,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import WebSocket from "ws";
-import { killWindowsProcessTree } from "../../../../desktop/src/main/services/shared/processExecution";
+import { killWindowsProcessTree, killWindowsProcessTreeAsync } from "../../../../desktop/src/main/services/shared/processExecution";
 import { signalProcessGroup } from "../../../../desktop/src/main/services/shared/childProcessTree";
 
 /** How the approval ended; the same values as the desktop's window (`CloudApprovalWindowResult`). */
@@ -199,11 +199,29 @@ export async function approveInHeadlessChromium(args: {
   };
 
   let cleaned = false;
+  const cleanupOnExit = () => {
+    if (cleaned) return;
+    cleaned = true;
+    killTreeSync();
+    try {
+      fs.rmSync(profile, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
+    } catch { /* best effort on exit */ }
+  };
   const cleanup = () => {
     if (cleaned) return;
     cleaned = true;
-    process.removeListener("exit", cleanup);
-    killTreeSync();
+    process.removeListener("exit", cleanupOnExit);
+    // Non-blocking kill during normal completion/cancel so Windows `taskkill`
+    // never blocks the event loop; `cleanupOnExit` keeps the sync path for exit.
+    if (child.exitCode === null && child.signalCode === null) {
+      if (platform === "win32" && typeof child.pid === "number") {
+        void killWindowsProcessTreeAsync(child.pid).finally(() => {
+          try { child.kill("SIGKILL"); } catch { /* already gone */ }
+        });
+      } else {
+        killTreeSync();
+      }
+    }
     try {
       fs.rmSync(profile, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
     } catch {
@@ -211,7 +229,7 @@ export async function approveInHeadlessChromium(args: {
       setTimeout(() => fs.rm(profile, { recursive: true, force: true }, () => undefined), 2_000).unref?.();
     }
   };
-  process.once("exit", cleanup);
+  process.once("exit", cleanupOnExit);
 
   try {
     const port = await new Promise<number | null>((resolve) => {

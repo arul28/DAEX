@@ -97880,7 +97880,7 @@ export function createAgentChatService(args: {
       }
     }
     await flushAllQueuedTranscriptWrites();
-    codexAppServerPool.disposeAll();
+    codexAppServerPool.disposeAll({ immediate: true });
     if (args.acpSessionPool) {
       args.acpSessionPool.disposeAll("dispose_all");
     } else {
@@ -97924,7 +97924,7 @@ export function createAgentChatService(args: {
     }
     managedSessions.clear();
     void flushAllQueuedTranscriptWrites();
-    codexAppServerPool.disposeAll();
+    codexAppServerPool.disposeAll({ immediate: true });
     if (args.acpSessionPool) {
       args.acpSessionPool.disposeAll("force_dispose_all", { immediate: true });
     } else {

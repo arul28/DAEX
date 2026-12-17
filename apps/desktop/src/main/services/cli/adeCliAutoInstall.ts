@@ -226,8 +226,8 @@ async function attemptAdeCliAutoInstall(
   const repair = repairRequested || staleAppImageShim || foreignChannelShim;
   const state = args.readState();
   if (state.adeCliAutoInstall && !repair) {
-    await ensureDaexAlias(args, state.adeCliAutoInstall);
-    return "already-settled";
+    const aliasResult = await ensureDaexAlias(args, state.adeCliAutoInstall, readStatus);
+    return aliasResult === "disabled" ? "disabled" : "already-settled";
   }
 
   const settle = (marker: AdeCliAutoInstall): void => {
@@ -331,8 +331,12 @@ function isDaexOwnCommand(filePath: string): boolean {
  * runs at most once per app version (`daexAliasAttemptVersion`), so one that
  * fails or writes no `daex` waits for an update.
  */
-async function ensureDaexAlias(args: AdeCliAutoInstallArgs, marker: AdeCliAutoInstall): Promise<void> {
-  if (marker.daexAliasCheckedV2At) return;
+async function ensureDaexAlias(
+  args: AdeCliAutoInstallArgs,
+  marker: AdeCliAutoInstall,
+  readStatus?: () => Promise<Awaited<ReturnType<AdeCliAutoInstallArgs["adeCli"]["getStatus"]>>>,
+): Promise<"done" | "disabled"> {
+  if (marker.daexAliasCheckedV2At) return "done";
   const checkedAt = (args.now ?? (() => new Date()))().toISOString();
   const updateMarker = (fields: Partial<AdeCliAutoInstall>): void => {
     const current = args.readState();
@@ -340,21 +344,29 @@ async function ensureDaexAlias(args: AdeCliAutoInstallArgs, marker: AdeCliAutoIn
     args.writeState({ ...current, adeCliAutoInstall: { ...current.adeCliAutoInstall, ...fields } });
   };
   const markChecked = (): void => updateMarker({ daexAliasCheckedV2At: checkedAt });
-  const status = await args.adeCli.getStatus();
+  const status = await (readStatus ? readStatus() : args.adeCli.getStatus());
+  if (isIsolatedOrScratchLaunch(args.env ?? process.env, status.bundledBinDir, args.platform ?? process.platform)) {
+    args.logger.debug("ade_cli.auto_install_skipped", {
+      command: status.command,
+      reason: "isolated_or_scratch_bundle",
+      bundledBinDir: status.bundledBinDir,
+    });
+    return "disabled";
+  }
   const aliasPath = status.aliasInstallTargetPath;
   if (!status.aliasCommand || !aliasPath) {
     markChecked();
-    return;
+    return "done";
   }
   // A `daex` is there already (ours, or another install's that stays as it is),
   // or the `ade` there is not ours (Homebrew and install.sh add `daex` themselves).
   if (pathEntryExists(aliasPath) || !isDaexOwnCommand(status.installTargetPath)) {
     markChecked();
-    return;
+    return "done";
   }
   // This build cannot install: an update retries.
-  if (!status.installAvailable) return;
-  if (marker.daexAliasAttemptVersion === args.appVersion) return;
+  if (!status.installAvailable) return "done";
+  if (marker.daexAliasAttemptVersion === args.appVersion) return "done";
   // Files only: a folder the person took off PATH, leaving its `ade`, stays off.
   const result = await args.adeCli.installForUser({ keepPath: true });
   if (result.ok && pathEntryExists(aliasPath)) {
@@ -363,7 +375,7 @@ async function ensureDaexAlias(args: AdeCliAutoInstallArgs, marker: AdeCliAutoIn
       command: status.aliasCommand,
       aliasInstallTargetPath: aliasPath,
     });
-    return;
+    return "done";
   }
   updateMarker({ daexAliasAttemptVersion: args.appVersion });
   args.logger.warn("ade_cli.daex_alias_failed", {
@@ -372,4 +384,5 @@ async function ensureDaexAlias(args: AdeCliAutoInstallArgs, marker: AdeCliAutoIn
     appVersion: args.appVersion,
     message: result.ok ? "the installer ran but did not write the daex command" : result.message,
   });
+  return "done";
 }

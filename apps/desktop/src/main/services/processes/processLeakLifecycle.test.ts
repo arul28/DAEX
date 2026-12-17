@@ -5,6 +5,7 @@ import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { terminateProcessTree } from "../shared/processExecution";
 import {
+  commandReferencesFolder,
   isDaexHostProcessCommand,
   listSystemProcesses,
   parseLsofCwdOutput,
@@ -308,6 +309,33 @@ describe("process leak ownership, lane reaper, and orphan sweeper", () => {
       },
     );
     expect(linuxLiveSubdir).toEqual([]);
+    // Quoted path containing a space inside the folder name must NOT match a shorter prefix folder.
+    expect(commandReferencesFolder('node "C:\\work\\lane notes\\server.js"', "C:\\work\\lane", "win32")).toBe(false);
+    expect(commandReferencesFolder('node "C:\\work\\lane\\server.js"', "C:\\work\\lane", "win32")).toBe(true);
+    // Unquoted worktree name with a space fails closed on flattened ps output, while exact argv parses it cleanly.
+    expect(extractWorktreeRootFromCommand("node /repo/.ade/worktrees/lane notes/app.js", "darwin")).toBeNull();
+    expect(extractWorktreeRootFromCommand("node /repo/.ade/worktrees/lane notes/app.js", "linux", ["node", "/repo/.ade/worktrees/lane notes/app.js"])).toEqual({
+      root: "/repo/.ade/worktrees/lane notes",
+      entryName: "lane notes",
+      isDeletingTrash: false,
+    });
+    // Live Chrome whose own `--user-data-dir` is healthy must NOT be reaped just because a URL/arg mentions a dead `ade-agent-tmp`.
+    const liveChromeWithDeadUrl = selectBrainOrphanCandidates(
+      [{
+        pid: 2002,
+        ppid: 100,
+        pgid: 2002,
+        cwd: "/Users/me",
+        command: "Google Chrome --user-data-dir=/Users/me/ChromeProfile https://example.com/?p=/tmp/ade-agent-tmp/99999-antigravity-abcd",
+      }],
+      {
+        platform: "darwin",
+        selfPid: 500,
+        isAlive: (pid) => pid === 100,
+        pathExists: () => true,
+      },
+    );
+    expect(liveChromeWithDeadUrl).toEqual([]);
     // DAEX host protection covers Windows desktop binaries and bundled brain serve processes.
     expect(isDaexHostProcessCommand('"C:\\Program Files\\DAEX\\DAEX.exe" --type=renderer')).toBe(true);
     expect(isDaexHostProcessCommand('"C:\\Program Files\\nodejs\\node.exe" "C:\\app\\ade-cli\\dist\\cli.cjs" "serve"')).toBe(true);
@@ -340,6 +368,39 @@ describe("process leak ownership, lane reaper, and orphan sweeper", () => {
     });
     expect(outcomeScratch).toBe("disabled");
     expect(installCalled).toBe(false);
+
+    // Scratch `.app` on a machine that already has a settled `adeCliAutoInstall`
+    // marker must still skip `ensureDaexAlias` without mutating state or shims.
+    let stateWritten = false;
+    const outcomeScratchSettled = await runAdeCliAutoInstall({
+      adeCli: {
+        getStatus: async () => ({
+          command: "ade",
+          aliasCommand: "daex",
+          terminalInstalled: true,
+          terminalCommandPath: "/Users/test/.local/bin/ade",
+          installAvailable: true,
+          installTargetPath: "/Users/test/.local/bin/ade",
+          aliasInstallTargetPath: "/Users/test/.local/bin/daex",
+          bundledBinDir: "/Volumes/Dev/scratch/beta9-smoke/app/ADE.app/Contents/Resources/ade-cli/bin",
+        } as never),
+        installForUser: async () => {
+          installCalled = true;
+          return { ok: true, message: "installed", status: {} as never };
+        },
+      },
+      logger: fakeLogger,
+      readState: () => ({ adeCliAutoInstall: { completedAt: "2026-12-01T00:00:00.000Z", outcome: "installed", command: "ade" } } as never),
+      writeState: () => {
+        stateWritten = true;
+      },
+      appVersion: "1.2.147",
+      platform: "darwin",
+      env: {},
+    });
+    expect(outcomeScratchSettled).toBe("disabled");
+    expect(installCalled).toBe(false);
+    expect(stateWritten).toBe(false);
 
     const outcomeCustomHome = await runAdeCliAutoInstall({
       adeCli: {
