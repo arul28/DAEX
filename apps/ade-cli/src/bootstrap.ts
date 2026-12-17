@@ -5609,16 +5609,36 @@ export async function createAdeRuntime(args: {
       },
       onPush: (request) => {
         if (!publishPushEvents) return;
+        const machineKey = cloudRelayStore.getMachineIdentity().machineKey?.trim() || "";
+        const baseLink = `${BRAND.LINK_SCHEME_FOR_NEW_LINKS}://settings/integrations.ade-cloud`;
+        const deepLink = machineKey ? `${baseLink}?machine=${encodeURIComponent(machineKey)}` : baseLink;
+        const body = request.body.slice(0, 220);
         pushPublisherService.handleSessionNotice({
           sessionId: null,
           dedupeKey: `cloud-approval:${request.id}`,
           title: request.question,
-          body: request.body.slice(0, 220),
-          deepLink: `${BRAND.LINK_SCHEME_FOR_NEW_LINKS}://settings/integrations.ade-cloud`,
+          body,
+          deepLink,
           itemId: request.id,
           category: CLOUD_APPROVAL_NOTIFICATION_CATEGORY,
           collapseId: `cloud-approval:${request.id}`,
         });
+        // If no phone is locally paired to this computer, also publish via the
+        // account-wide push channel so signed-in phones on the account still hear it.
+        if (accountAuthService.getStatus().signedIn) {
+          void pushPublisherService.getDeliveryStatus(null)
+            .then((status) => {
+              if (status.registeredDeviceCount === 0) {
+                return pushPublisherService.sendCustomNotification({
+                  title: request.question,
+                  body,
+                  deepLink,
+                  kind: "needs_you",
+                });
+              }
+            })
+            .catch(() => undefined);
+        }
       },
     });
     teardown.push(() => unregisterCloudExternalApprovalHooks());

@@ -355,9 +355,18 @@ extension ADEAppDelegate: UNUserNotificationCenterDelegate {
                 )
             }
             var payload: [String: Any] = ["itemId": itemId]
-            if let machineKey = (userInfo["accountMachineKey"] as? String)?
-                .trimmingCharacters(in: .whitespacesAndNewlines),
-               !machineKey.isEmpty {
+            let directMachineKey = (userInfo["accountMachineKey"] as? String)?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let linkMachineKey: String? = {
+                guard let rawLink = userInfo["deepLink"] as? String,
+                      let components = URLComponents(string: rawLink),
+                      let value = components.queryItems?.first(where: { $0.name == "machine" })?.value else {
+                    return nil
+                }
+                let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+                return trimmed.isEmpty ? nil : trimmed
+            }()
+            if let machineKey = (directMachineKey?.isEmpty == false ? directMachineKey : linkMachineKey) {
                 payload["accountMachineKey"] = machineKey
             }
             await ADEIntentCommandRegistry.dispatch(approve ? .approveCloudApproval : .declineCloudApproval, payload: payload)
