@@ -292,6 +292,104 @@ export function verifyAgentElementTarget(
 }
 
 /**
+ * Idempotent in-page `fetch`/`XMLHttpRequest` in-flight activity tracker.
+ *
+ * Stored under a global Symbol so it installs at most once per document and
+ * never double-wraps `fetch` or `XMLHttpRequest.prototype.send`. Never captures
+ * URLs, headers, or bodies — only request count and timestamps, with a 30s
+ * orphan expiry so hung streams never wedge settle forever.
+ */
+export const INSTALL_IN_PAGE_NETWORK_TRACKER_SNIPPET = String.raw`(() => {
+  const sym = Symbol.for("__adeCuaNetTrackerV1");
+  const existing = window[sym];
+  if (existing && typeof existing.pendingCount === "function") return existing;
+  const active = new Map();
+  let nextId = 1;
+  let lastActivityAt = performance.now();
+  const ORPHAN_MS = 30000;
+  const prune = () => {
+    const now = performance.now();
+    for (const [id, started] of active) {
+      if (now - started > ORPHAN_MS) active.delete(id);
+    }
+  };
+  const listeners = new Set();
+  const notify = () => {
+    lastActivityAt = performance.now();
+    for (const fn of listeners) {
+      try { fn(); } catch {}
+    }
+  };
+  const begin = () => {
+    prune();
+    const id = nextId++;
+    active.set(id, performance.now());
+    notify();
+    let done = false;
+    return () => {
+      if (done) return;
+      done = true;
+      active.delete(id);
+      notify();
+    };
+  };
+  if (typeof window.fetch === "function") {
+    const origFetch = window.fetch;
+    try {
+      window.fetch = function(...args) {
+        const end = begin();
+        try {
+          const promise = origFetch.apply(this, args);
+          if (promise && typeof promise.then === "function") {
+            promise.then(end, end);
+          } else {
+            end();
+          }
+          return promise;
+        } catch (err) {
+          end();
+          throw err;
+        }
+      };
+    } catch {}
+  }
+  if (typeof XMLHttpRequest === "function" && XMLHttpRequest.prototype && typeof XMLHttpRequest.prototype.send === "function") {
+    const origSend = XMLHttpRequest.prototype.send;
+    try {
+      XMLHttpRequest.prototype.send = function(...args) {
+        const end = begin();
+        const finish = () => {
+          this.removeEventListener("loadend", finish);
+          this.removeEventListener("abort", finish);
+          this.removeEventListener("error", finish);
+          end();
+        };
+        this.addEventListener("loadend", finish, { once: true });
+        this.addEventListener("abort", finish, { once: true });
+        this.addEventListener("error", finish, { once: true });
+        try {
+          return origSend.apply(this, args);
+        } catch (err) {
+          finish();
+          throw err;
+        }
+      };
+    } catch {}
+  }
+  const tracker = {
+    pendingCount: () => { prune(); return active.size; },
+    lastActivityAt: () => lastActivityAt,
+    subscribe: (fn) => { listeners.add(fn); return () => listeners.delete(fn); },
+  };
+  try {
+    Object.defineProperty(window, sym, { value: tracker, configurable: false, enumerable: false, writable: false });
+  } catch {
+    window[sym] = tracker;
+  }
+  return tracker;
+})()`;
+
+/**
  * In-page element collector. Evaluated through CDP `Runtime.evaluate` in the
  * target page (a browser tab, or an Electron renderer under App Control).
  *
@@ -316,6 +414,10 @@ function(inputArg) {
   const inputProbeSalt = typeof input.inputProbeSalt === "string" && input.inputProbeSalt.length > 0
     ? input.inputProbeSalt
     : null;
+  const includePageGuard = input.includePageGuard === true;
+  // Arm the idempotent in-page fetch/XHR counter once per document so a
+  // subsequent settle sees requests started by a click/fill from ms 0.
+  try { ${INSTALL_IN_PAGE_NETWORK_TRACKER_SNIPPET}; } catch {}` + String.raw`
   const interactiveSelector = [
     "a[href]",
     "button",
@@ -388,18 +490,37 @@ function(inputArg) {
     }
     return parts.join(" > ");
   };
+  let rectCache = new WeakMap();
+  let styleCache = new WeakMap();
+  const clearLayoutCaches = () => {
+    rectCache = new WeakMap();
+    styleCache = new WeakMap();
+  };
+  const computedStyleFor = (node, ctx) => {
+    let style = styleCache.get(node);
+    if (style === undefined) {
+      style = (ctx.win || window).getComputedStyle(node) || null;
+      styleCache.set(node, style);
+    }
+    return style;
+  };
   const rectFor = (node, ctx) => {
-    const rect = node && typeof node.getBoundingClientRect === "function" ? node.getBoundingClientRect() : null;
-    if (!rect) return null;
+    if (!node || typeof node.getBoundingClientRect !== "function") return null;
+    let raw = rectCache.get(node);
+    if (raw === undefined) {
+      raw = node.getBoundingClientRect() || null;
+      rectCache.set(node, raw);
+    }
+    if (!raw) return null;
     return {
-      x: rect.x + ctx.offsetX,
-      y: rect.y + ctx.offsetY,
-      left: rect.left + ctx.offsetX,
-      top: rect.top + ctx.offsetY,
-      right: rect.right + ctx.offsetX,
-      bottom: rect.bottom + ctx.offsetY,
-      width: rect.width,
-      height: rect.height
+      x: raw.x + ctx.offsetX,
+      y: raw.y + ctx.offsetY,
+      left: raw.left + ctx.offsetX,
+      top: raw.top + ctx.offsetY,
+      right: raw.right + ctx.offsetX,
+      bottom: raw.bottom + ctx.offsetY,
+      width: raw.width,
+      height: raw.height
     };
   };
   const isDisplayed = (node, ctx) => {
@@ -409,7 +530,7 @@ function(inputArg) {
     // Inert content takes no input: a click aimed at it lands on whatever is
     // drawn over it (a panel kept mounted behind the one on screen).
     if (typeof node.closest === "function" && node.closest("[inert]")) return false;
-    const style = (ctx.win || window).getComputedStyle(node);
+    const style = computedStyleFor(node, ctx);
     if (!style || style.display === "none" || style.visibility === "hidden") return false;
     if (style.pointerEvents === "none") return false;
     return Number(style.opacity || "1") > 0.01;
@@ -590,6 +711,20 @@ function(inputArg) {
     const tagName = node.tagName ? node.tagName.toLowerCase() : null;
     const ariaChecked = node.getAttribute("aria-checked");
     const mixed = ariaChecked === "mixed" || (node.type === "checkbox" && node.indeterminate);
+    const editableNode = resolveEditableNode(node);
+    const editable = Boolean(editableNode && editableNode === node && tagName !== "select");
+    let options;
+    if (tagName === "select" && node.options && typeof node.options.length === "number") {
+      options = [];
+      for (let i = 0; i < node.options.length && options.length < 24; i += 1) {
+        const opt = node.options[i];
+        if (!opt || opt.disabled) continue;
+        const optValue = normalizeText(opt.value).slice(0, 80);
+        const optLabel = normalizeText(opt.label || opt.textContent).slice(0, 80);
+        if (optValue || optLabel) options.push({ value: optValue, label: optLabel || optValue });
+      }
+      if (!options.length) options = undefined;
+    }
     return {
       index,
       framePath: ctx.framePath.length ? ctx.framePath : undefined,
@@ -609,6 +744,8 @@ function(inputArg) {
       checked: mixed ? null : ["true", "false"].includes(ariaChecked)
         ? ariaChecked === "true"
         : ["checkbox", "radio"].includes(node.type) ? node.checked : null,
+      ...(editable ? { editable: true } : {}),
+      ...(options ? { options } : {}),
       frame: { x: rect.x, y: rect.y, width: rect.width, height: rect.height },
       center: { x: rect.x + rect.width / 2, y: rect.y + rect.height / 2 }
     };
@@ -767,16 +904,39 @@ function(inputArg) {
     };
   };
   const contexts = [];
+  let hasIframes = false;
+  const pageGuardDialogs = [];
+  const pageGuardShadowRoots = [];
+  let pageGuardOverflow = false;
+  const dialogSelector = includePageGuard
+    ? ("dialog[open],[role=dialog],[role=alert],[role=alertdialog],[aria-modal=true]"
+      + (typeof CSS !== "undefined" && typeof CSS.supports === "function" && CSS.supports("selector(:popover-open)") ? ",:popover-open" : ""))
+    : "";
   const collectContexts = (root, doc, win, offsetX, offsetY, framePath, shadowPath, depth) => {
     if (!root || typeof root.querySelectorAll !== "function" || depth > 8) return;
     const ctx = { root, doc, win, offsetX, offsetY, framePath, shadowPath };
     contexts.push(ctx);
+    const isTopDocumentRoot = depth === 0 && root === document;
     for (const host of Array.from(root.querySelectorAll("*"))) {
       if (host.shadowRoot) {
+        if (includePageGuard && isTopDocumentRoot) {
+          pageGuardShadowRoots.push(host.shadowRoot);
+        }
         collectContexts(host.shadowRoot, host.ownerDocument || doc, win, offsetX, offsetY, framePath, shadowPath.concat(selectorFor(host)), depth + 1);
+      }
+      if (includePageGuard && isTopDocumentRoot && !pageGuardOverflow && host.matches(dialogSelector)) {
+        if (host.getClientRects().length && (getComputedStyle(host).visibility !== "hidden")) {
+          pageGuardDialogs.push([
+            host.getAttribute("role") || host.tagName,
+            String(host.id || "").slice(0, 80),
+            (host.getAttribute("aria-label") || host.innerText || "").trim().slice(0, 160),
+          ]);
+          if (pageGuardDialogs.length > 16) pageGuardOverflow = true;
+        }
       }
     }
     const frames = Array.from(root.querySelectorAll("iframe,frame,webview"));
+    if (frames.length > 0) hasIframes = true;
     frames.forEach((frameElement, index) => {
       let childDocument = null;
       try {
@@ -801,6 +961,25 @@ function(inputArg) {
     });
   };
   collectContexts(document, document, window, 0, 0, [], [], 0);
+  if (includePageGuard && !pageGuardOverflow && pageGuardShadowRoots.length > 0) {
+    // Match standalone PAGE_GUARD breadth-first shadow-root order and unbounded shadow depth.
+    for (const shadowRoot of pageGuardShadowRoots) {
+      if (pageGuardOverflow) break;
+      for (const node of shadowRoot.querySelectorAll("*")) {
+        if (node.shadowRoot) pageGuardShadowRoots.push(node.shadowRoot);
+        if (!node.matches(dialogSelector) || !node.getClientRects().length || getComputedStyle(node).visibility === "hidden") continue;
+        pageGuardDialogs.push([
+          node.getAttribute("role") || node.tagName,
+          String(node.id || "").slice(0, 80),
+          (node.getAttribute("aria-label") || node.innerText || "").trim().slice(0, 160),
+        ]);
+        if (pageGuardDialogs.length > 16) {
+          pageGuardOverflow = true;
+          break;
+        }
+      }
+    }
+  }
   const locateFramePath = locate ? numberPath(locate.framePath) : null;
   const locateShadowPath = locate ? stringPath(locate.shadowPath) : null;
   const contextMatches = (ctx) => {
@@ -1166,6 +1345,7 @@ function(inputArg) {
   ) {
     target.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
     scrolledIntoView = true;
+    clearLayoutCaches();
   }
   if (target && !isDisplayed(target, targetContext)) target = null;
   // Capture the private pre-action input digest BEFORE focus/clear mutates the
@@ -1229,10 +1409,15 @@ function(inputArg) {
   }
   const describedTarget = target ? (shouldFocus && shouldClear ? describe(target, 0, targetContext) : (preDescribedTarget || describe(target, 0, targetContext))) : null;
   const reachability = describedTarget ? targetReachability(target, targetContext) : null;
+  const pageGuardValue = includePageGuard
+    ? (pageGuardOverflow ? null : JSON.stringify([performance.timeOrigin, location.href, pageGuardDialogs]))
+    : undefined;
   return {
     readyState: document.readyState,
     snapshot,
     viewportMetrics,
+    hasIframes,
+    ...(includePageGuard ? { pageGuard: pageGuardValue } : {}),
     target: describedTarget,
     ...(shouldClear && preDescribedTarget ? { preClearTarget: preDescribedTarget } : {}),
     // What the locate itself did before any input was sent: it may have

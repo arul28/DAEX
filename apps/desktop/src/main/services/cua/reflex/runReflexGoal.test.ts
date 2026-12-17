@@ -567,3 +567,101 @@ it("backs off both capped routes, keeps fallback on the session provider and sen
   expect(captureProblem).toHaveBeenCalledTimes(1);
   expect(JSON.stringify([sent, captureProblem.mock.calls])).not.toMatch(/private-|https:|test-account/);
 });
+
+it("resolves multi-step deterministic fill/select/click goals locally with zero LLM calls and refuses recycled-row replay", async () => {
+  const fetchSpy = vi.fn();
+  vi.stubGlobal("fetch", fetchSpy);
+  const dispatched: unknown[] = [];
+  let rev = 1;
+  const driver: ReflexSurfaceDriver = {
+    observe: async () => ({
+      revision: "r" + rev++,
+      timeOrigin: 1000,
+      elements: [
+        { ref: "e-email", label: "Email", tagName: "input", editable: true },
+        {
+          ref: "e-cat",
+          label: "Category",
+          tagName: "select",
+          options: [
+            { value: "alerts", label: "Alerts" },
+            { value: "billing", label: "Billing" },
+          ],
+        },
+        { ref: "e-date", label: "Date", tagName: "input", editable: true },
+        { ref: "e-save", label: "Save", tagName: "button" },
+        { ref: "e-submit", label: "Submit", tagName: "button" },
+      ],
+    }),
+    act: async (action) => {
+      dispatched.push(action);
+      return "observed";
+    },
+  };
+
+  // 1. Two-step fill + click completes locally with zero model/vision calls.
+  expect(await runReflexGoal({
+    ...base,
+    maxSteps: 6,
+    surface: "browser",
+    goal: "fill Email with ada@test.com and click Submit",
+    driver,
+  })).toMatchObject({ status: "done", steps: 2, tier: "local" });
+  expect(dispatched).toEqual([
+    { kind: "fill", ref: "e-email", value: "ada@test.com" },
+    { kind: "click", ref: "e-submit" },
+  ]);
+  expect(fetchSpy).not.toHaveBeenCalled();
+
+  // 2. Three-step pick + fill date + click Save completes locally with zero model calls.
+  dispatched.length = 0;
+  expect(await runReflexGoal({
+    ...base,
+    maxSteps: 6,
+    surface: "browser",
+    goal: "pick alerts, fill date 2026-12-25, and click Save",
+    driver,
+  })).toMatchObject({ status: "done", steps: 3, tier: "local" });
+  expect(dispatched).toEqual([
+    { kind: "select", ref: "e-cat", option: "Alerts", optionValue: "alerts" },
+    { kind: "fill", ref: "e-date", value: "2026-12-25" },
+    { kind: "click", ref: "e-save" },
+  ]);
+  expect(fetchSpy).not.toHaveBeenCalled();
+
+  // 3. Replay mismatch (recycled row context_changed) triggers fresh observe and never clicks the stale slot.
+  let observeCalls = 0;
+  const mismatchActs: unknown[] = [];
+  const mismatchDriver: ReflexSurfaceDriver = {
+    observe: async () => {
+      observeCalls += 1;
+      return {
+        revision: "m" + observeCalls,
+        timeOrigin: 2000,
+        elements: observeCalls === 1
+          ? [{ ref: "slot0", label: "Open", context: "Bob Chen bob@example.com" }]
+          : [
+              { ref: "slot0", label: "Open", context: "Bob Chen bob@example.com" },
+              { ref: "slot1", label: "Continue", context: "Alice Rivera alice@example.com" },
+            ],
+      };
+    },
+    act: async (action) => {
+      mismatchActs.push(action);
+      return "done";
+    },
+  };
+  const mismatchMemory: NonNullable<ReflexGoal["memory"]> = {
+    match: () => ({ status: "mismatch", reason: "context_changed" }),
+    recordHealedStep: async () => {},
+  };
+  expect(await runReflexGoal({
+    ...base,
+    surface: "browser",
+    goal: "click Continue",
+    driver: mismatchDriver,
+    memory: mismatchMemory,
+  })).toMatchObject({ status: "done", steps: 1, tier: "local" });
+  expect(observeCalls).toBe(2);
+  expect(mismatchActs).toEqual([{ kind: "click", ref: "slot1" }]);
+});

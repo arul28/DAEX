@@ -10,8 +10,8 @@ const hash = (value: unknown) => createHash("sha256").update(JSON.stringify(valu
   record(item) ? Object.fromEntries(Object.keys(item).sort().map((key) => [key, item[key]])) : item)).digest("base64url").slice(0, 16);
 
 const methods: Record<string, Record<string, string>> = {
-  built_in_browser: { drag: "drag", click: "click", fill: "fill", type: "typeText", key: "dispatchKey", clear: "clear" },
-  app_control: { drag: "agentClick", click: "agentClick", fill: "agentFill", type: "agentType", key: "agentPress", clear: "agentClear" },
+  built_in_browser: { drag: "drag", click: "click", fill: "fill", type: "typeText", key: "dispatchKey", clear: "clear", settle: "settle" },
+  app_control: { drag: "agentClick", click: "agentClick", fill: "agentFill", type: "agentType", key: "agentPress", clear: "agentClear", settle: "settle" },
   mac_desktop: { drag: "drag", click: "click", type: "type", key: "press", press: "press" },
   ios_simulator: { drag: "drag", tap: "tap", "tap-element": "tapElement", type: "typeText", key: "pressKey" },
   android_emulator: { drag: "swipe", tap: "tap", "tap-element": "tapElement", type: "sendText", key: "pressKey" },
@@ -61,6 +61,11 @@ function parseSteps(domain: string, steps: unknown): Step[] {
           ? make({ startX: from.x, startY: from.y, endX: to.x, endY: to.y, durationMs: 120 })
           : make({ fromX: from.x, fromY: from.y, toX: to.x, toY: to.y, durationMs: 120 });
       }
+    }
+    if (action === "settle" && only("quietMs", "timeoutMs", "ignoreNetwork")) {
+      const validNum = (key: string) => args[key] == null || (typeof args[key] === "number" && Number.isFinite(args[key]) && args[key] >= 0);
+      const validBool = (key: string) => args[key] == null || typeof args[key] === "boolean";
+      if (validNum("quietMs") && validNum("timeoutMs") && validBool("ignoreNetwork")) return make(args);
     }
     if (action === "type" && only("text") && string("text")) return make(args);
     if ((action === "key" || action === "press") && only("key") && string("key")) return make(args);
@@ -389,8 +394,17 @@ export async function runCuaAction(runtime: CuaRuntime, caller: string, call: Fi
     remember(observation, current.baseline);
     if (!compact || (record(result.effect) && result.effect.status === "waiting_for_approval")) return envelope;
     const timing = { durationMs: Math.round(performance.now() - start), outcome: current.diff.unchanged ? "unchanged" : "changed" };
+    const settleFields = action === "settle" ? {
+      settled: result.settled,
+      reason: result.reason,
+      elapsedMs: result.elapsedMs,
+      quietMs: result.quietMs,
+      mutationCount: result.mutationCount,
+      pendingNetworkCount: result.pendingNetworkCount,
+      framesPainted: result.framesPainted,
+    } : {};
     return { ...envelope, result: action === observe ? { ...targetScope(domain, observation), ...current.diff, timing }
-      : { ok: result.ok, effect: result.effect, resolved: result.resolved, observation: { ...targetScope(domain, observation), ...current.diff }, timing } };
+      : { ok: result.ok, ...settleFields, effect: result.effect, resolved: result.resolved, observation: { ...targetScope(domain, observation), ...current.diff }, timing } };
   }
 
   const plan = parseSteps(domain, input.steps);

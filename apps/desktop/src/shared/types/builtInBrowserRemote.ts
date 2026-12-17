@@ -173,6 +173,7 @@ export const BUILT_IN_BROWSER_REMOTE_CALL_METHODS = [
   ...BUILT_IN_BROWSER_MESSAGES_METHODS,
   "clear",
   "wait",
+  "settle",
   "captureScreenshot",
   "setEmulation",
   "setZoom",

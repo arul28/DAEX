@@ -51,6 +51,28 @@ export function setStructuredInputValueExpression(value: string): string {
   })(${JSON.stringify(value)})`;
 }
 
+/**
+ * Coalesced editable-focus check + structured-input fill in one CDP round-trip.
+ * Returns `"not_editable"` when focus is not in an editable control,
+ * `"applied"` when a structured `<input>` (`date`, `time`, `color`, …) was
+ * updated directly, or `"insert_text"` when the caller should proceed with
+ * `Input.insertText`.
+ */
+export function checkAndSetStructuredInputValueExpression(value: string): string {
+  return `((nextValue) => {${EDITABLE_FOCUS_INNER}
+    if (!editable) return "not_editable";
+    if (el && el.localName === "input" && ["date","time","datetime-local","month","week","color"].includes(inputType)) {
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set;
+      if (setter) setter.call(el, nextValue);
+      else el.value = nextValue;
+      el.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertReplacementText", data: nextValue }));
+      el.dispatchEvent(new Event("change", { bubbles: true }));
+      return "applied";
+    }
+    return "insert_text";
+  })(${JSON.stringify(value)})`;
+}
+
 export const viewportMetrics = "({ width: innerWidth, devicePixelRatio: window.devicePixelRatio })";
 
 export function webGeometry(metrics: unknown, pixels?: number | null) {
