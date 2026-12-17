@@ -48,23 +48,26 @@ describe("agent feedback ledger Worker routes", () => {
     const userId = "user_alpha";
     const owner = (action: string, fields = {}) => handleOwnerLedger(env, { action, ...fields }, NOW);
     const pull = async (fields = {}) => (await (await owner("pull", fields)).json() as { entries: unknown[] }).entries;
-    const upload = async (sessionId: string, updatedAt: number) => {
+    const upload = async (sessionId: string, updatedAt: number, status = "open") => {
       const request = await authedRequest("/account/ledger/entries", userId, {
         method: "POST",
         body: { entries: [{
-          sessionId, updatedAt, key: "lost-row", status: "open", source: "agent_friction",
+          sessionId, updatedAt, key: "lost-row", status, source: "agent_friction",
           category: "sync", severity: "annoying", surface: "Work", summary: "Missing chat",
         }] },
       });
       expect((await handleAccountLedgerRequest(request, env, NOW)).status).toBe(200);
     };
     await owner("set_account", { userId, enabled: true });
-    await upload("old", NOW - 1);
+    await upload("old", NOW - 3, "resolved");
+    await upload("old", NOW - 2);
+    expect(await pull()).toMatchObject([{ status: "open" }]);
     for (const fields of [{}, { keys: [], entries: [] }, { keys: ["!!!"], before: NOW }, { before: "invalid" }]) {
       expect((await owner("resolve", fields)).status).toBe(400);
     }
     expect(await (await owner("resolve", { keys: ["Lost Row"], note: "fixed" })).json())
       .toEqual({ ok: true, updated: 1, status: "resolved" });
+    expect(await pull({ status: "resolved" })).toMatchObject([{ updatedAt: NOW - 2 }]);
     await upload("old", NOW - 1);
     await upload("new", NOW);
     expect(await pull()).toMatchObject([{ sessionId: "new", status: "open" }]);
@@ -75,6 +78,7 @@ describe("agent feedback ledger Worker routes", () => {
     const entries = [{ userId, sessionId: "old", key: "lost-row" }];
     expect(await (await owner("resolve", { entries, reopen: true })).json())
       .toEqual({ ok: true, updated: 1, status: "open" });
+    await upload("old", NOW - 1, "resolved");
     expect(await pull()).toMatchObject([{ sessionId: "new" }, { status: "open", resolvedAt: null, resolvedNote: null }]);
     await owner("resolve", { entries });
     expect(await pull()).toMatchObject([{ sessionId: "new" }]);

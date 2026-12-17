@@ -51,8 +51,10 @@ to all matches. **Using --before alone selects every older report.** The API act
 `resolve` takes `keys`, `entries` (objects with `userId`, `sessionId`, `key`),
 `before` (ISO or epoch milliseconds), `note` (200 characters) and `reopen`.
 Use `--reopen` to clear resolution and return closed reports to open.
-Resolution preserves report order and retention. Same-session retries stay closed,
-while a new session can report the same issue again.
+Resolution preserves report order and retention. Owner closures survive
+same-session retries. Reopening ignores status updates dated at or before the
+reopen time. A newer report can change a client-only resolution, and a new
+session can report the same issue again.
 
 ## Which install a machine row is
 

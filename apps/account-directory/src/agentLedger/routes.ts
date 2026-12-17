@@ -375,7 +375,12 @@ async function handleReportEntries(
         machine_key = coalesce(excluded.machine_key, agent_feedback_ledger.machine_key),
         category = excluded.category,
         source = excluded.source,
-        status = case when agent_feedback_ledger.status = 'resolved' then 'resolved' else excluded.status end,
+        status = case
+          when agent_feedback_ledger.resolved_at is not null then 'resolved'
+          when excluded.updated_at <= agent_feedback_ledger.reopened_at then 'open'
+          when agent_feedback_ledger.status = 'resolved' and excluded.updated_at = agent_feedback_ledger.updated_at then 'resolved'
+          else excluded.status
+        end,
         severity = excluded.severity,
         surface = excluded.surface,
         summary = excluded.summary,
@@ -654,9 +659,9 @@ async function ownerResolveEntries(env: CloudEnv, body: Record<string, unknown>,
   // updated_at tracks reports for pagination and retention, independent of owner actions.
   const status = reopen ? "open" : "resolved";
   const result = await env.DB.prepare(`
-    update agent_feedback_ledger set status = ?, resolved_at = ?, resolved_note = ?
+    update agent_feedback_ledger set status = ?, resolved_at = ?, reopened_at = ?, resolved_note = ?
     where ${where.join(" and ")}
-  `).bind(status, reopen ? null : now, reopen ? null : clippedText(body.note, AGENT_LEDGER_NOTE_MAX), ...binds).run();
+  `).bind(status, reopen ? null : now, reopen ? now : null, reopen ? null : clippedText(body.note, AGENT_LEDGER_NOTE_MAX), ...binds).run();
   return json({ ok: true, updated: result.meta.changes, status });
 }
 
