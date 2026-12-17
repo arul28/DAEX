@@ -129,7 +129,7 @@
     "@fontsource-variable/jetbrains-mono": "^5.3.1",
     "@fontsource-variable/space-grotesk": "^5.3.1",
     "@gravity-ai/ui": "0.6.1",
-    "@linear/sdk": "^104.0.0",
+    "@linear/sdk": "^104.2.0",
     "@lobehub/emojilib": "^1.0.0",
     "@lobehub/fluent-emoji": "^4.1.0",
     "@lobehub/icons": "^5.2.0",
