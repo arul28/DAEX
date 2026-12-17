@@ -433,6 +433,8 @@ import { MCP_SECRET_VAULT_KIND } from "../../desktop/src/shared/mcpRegistry";
 import { setTrackedCliRegistrySecretReader } from "../../desktop/src/main/services/mcp/trackedCliUserMcp";
 import { createMcpRegistryAuthTokenResolver } from "../../desktop/src/main/services/mcp/mcpRegistryService";
 import { getSharedPushPublisherService, LANE_SHARE_REQUEST_NOTIFICATION_CATEGORY, resolvePushRelayStateFile, type PushPrNotification, type PushPublisherDeps, type PushPublisherService } from "./services/push/pushPublisherService";
+import { CLOUD_APPROVAL_NOTIFICATION_CATEGORY } from "../../desktop/src/shared/cloudExternalApproval";
+import { cloudExternalApprovalBroker } from "../../desktop/src/main/services/adeCloud/cloudExternalApprovalBroker";
 import { LANE_SHARE_PRESET_LABELS } from "../../desktop/src/shared/laneShareRights";
 import type { createFileService } from "../../desktop/src/main/services/files/fileService";
 import type { AppNavigationRequest, AppNavigationResult, PortLease, SyncRoleSnapshot, PrSummary } from "../../desktop/src/shared/types";
@@ -5598,6 +5600,28 @@ export async function createAdeRuntime(args: {
         logger.warn("push.start_failed", { error: error instanceof Error ? error.message : String(error) });
       });
     }
+    const unregisterCloudExternalApprovalHooks = cloudExternalApprovalBroker.registerHooks({
+      isAvailable: () => Boolean(desktopBridgeAttached() || (publishPushEvents && accountAuthService.getStatus().signedIn)),
+      onChange: (pending) => {
+        if (desktopBridgeAttached()) {
+          void desktopBridgeHolder.cloud?.notifyExternalApprovals?.(pending)?.catch(() => undefined);
+        }
+      },
+      onPush: (request) => {
+        if (!publishPushEvents) return;
+        pushPublisherService.handleSessionNotice({
+          sessionId: null,
+          dedupeKey: `cloud-approval:${request.id}`,
+          title: request.question,
+          body: request.body.slice(0, 220),
+          deepLink: `${BRAND.LINK_SCHEME_FOR_NEW_LINKS}://settings/integrations.ade-cloud`,
+          itemId: request.id,
+          category: CLOUD_APPROVAL_NOTIFICATION_CATEGORY,
+          collapseId: `cloud-approval:${request.id}`,
+        });
+      },
+    });
+    teardown.push(() => unregisterCloudExternalApprovalHooks());
 
     let lastDailyAnalyticsDay: string | null = null;
     let dailyAnalyticsInFlight: Promise<void> | null = null;
@@ -6226,7 +6250,15 @@ export async function createAdeRuntime(args: {
       noteDesktopAppConnected: () => {
         // A probe already in flight may have started before this desktop was
         // listening, so ask again once it settles.
-        void (desktopBridgeProbeInFlight ?? Promise.resolve()).then(() => refreshDesktopBridgeProbe());
+        void (desktopBridgeProbeInFlight ?? Promise.resolve())
+          .then(() => refreshDesktopBridgeProbe())
+          .then(() => {
+            if (!desktopBridgeAttached()) return;
+            const pending = cloudExternalApprovalBroker.listPending();
+            if (pending.length > 0) {
+              void desktopBridgeHolder.cloud?.notifyExternalApprovals?.(pending)?.catch(() => undefined);
+            }
+          });
       },
       eventBuffer,
       isPackaged: !isSourceCheckoutRuntimeModule(currentModulePath),

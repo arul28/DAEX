@@ -481,8 +481,8 @@ export const ADE_ACTION_USER_ONLY: Partial<Record<AdeActionDomain, readonly stri
   // (`clear_caches` is not here: an agent may ask, and the action asks the person with a card.)
   // Moving a kept ADE Cloud lane to this machine brings its branch and every chat here and
   // then forgets the lane on ADE Cloud: the person's call, as a batch move of chats is.
-  // Answering an agent's size request is the person's: an agent never answers its own card.
-  cloud: [...CLOUD_SIGN_IN_WRITES, "invite_redeem", "kept_lane_move", "tier_request_answer"],
+  // Answering an agent's size request or out-of-chat approval card is the person's: an agent never answers its own card.
+  cloud: [...CLOUD_SIGN_IN_WRITES, "invite_redeem", "kept_lane_move", "tier_request_answer", "pending_approvals", "respond_approval"],
   // An agent asking to move a chat or batch must not approve its own request.
   // Only a person's client hosts an MCP App, so only it may pass an app's call on.
   chat: [
@@ -581,6 +581,7 @@ export const ADE_ACTION_MACHINE_SCOPED = {
   cloud: [
     "access", "status", "list", "hours", "limits", "sleep", "wake", "health", "referral", "invite_redeem", "phone_provider", "cloud_sign_in_status", "saved_chat_machine", ...CLOUD_SIGN_IN_WRITES,
     "lanes", "lane_show", "lane_git", "lane_keep", "saved_chats_list", "saved_chats_read", "sessions_list", "session_read", "backups_list", "snapshots_list", "jobs_list", "project_overview",
+    "pending_approvals", "respond_approval",
   ],
   account_vault: ["get", "set", "remove", "list", "sync", "setWhere"],
   // The account's settings (the MCP servers, presets, notifications), from a
@@ -1580,7 +1581,7 @@ export const ADE_ACTION_ALLOWLIST: Partial<Record<AdeActionDomain, readonly stri
     "lane_launch", "lane_launch_status", "lane_launch_cancel",
     // An agent asks the person for a tier change: a card in its chat; it changes nothing.
     // The person's client answers it on the chat's machine (user-only, above), and the agent is told.
-    "tier_request", "tier_request_answer",
+    "tier_request", "tier_request_answer", "pending_approvals", "respond_approval",
     // An agent's Index search on ADE Cloud Free: a Sponsored card in its chat; it installs nothing.
     "recommend",
     // Clear a cloud computer's caches: the person from the dashboard; an agent asks the person with a card.

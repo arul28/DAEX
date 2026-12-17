@@ -281,6 +281,7 @@ export const MOBILE_SYNC_OPTIONAL_REMOTE_COMMAND_ACTIONS = [
   "laneShare.listRequests",
   "laneShare.approveRequest",
   "laneShare.denyRequest",
+  "cloud.respondExternalApproval",
   "laneShare.laneSettings",
   "laneShare.setLaneSettings",
   // The account's sign-ins (Settings › Providers and the ADE Cloud page on the

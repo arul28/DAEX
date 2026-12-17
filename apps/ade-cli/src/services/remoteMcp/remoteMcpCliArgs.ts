@@ -38,15 +38,33 @@ function commandAndSubcommand(words: readonly string[]): { cmd: string; sub: str
   return { cmd: words[start] ?? "", sub: words[start + 1] ?? "" };
 }
 
+/** Cloud subcommands that act on the local cloud computer rather than account-wide. */
+const CLOUD_LOCAL_ONLY_SUBCOMMANDS: ReadonlySet<string> = new Set([
+  "prepare-stop", "unfreeze", "push-work", "work-state", "save-for-rest", "messages", "recommend",
+]);
+
 /**
- * Built-in `daex` CLI commands that read DAEX's own bundled help or skills and
- * return the same answer from any machine (no `machine` required on turn 1).
+ * Built-in `daex` CLI commands that read DAEX's own bundled help or skills, or
+ * target account-wide DAEX Cloud state (not one specific machine), so they
+ * answer the same from any machine (no `machine` required on turn 1).
  */
 export function isMachineAgnosticDaexCall(input: Record<string, unknown>): boolean {
-  if (nonEmptyString(input.project)) return false;
   const words = extractDaexWords(input);
   if (!words || words.length === 0) return false;
   const { cmd, sub } = commandAndSubcommand(words);
+  // Account-wide DAEX Cloud reads/writes work from any signed-in brain.
+  if (cmd === "cloud" && sub && !CLOUD_LOCAL_ONLY_SUBCOMMANDS.has(sub)) {
+    // `cloud resize --free|--disk` grows the local cloud computer's disk, so it needs `machine`.
+    if (sub === "resize" && words.some((w) => w === "--free" || w.startsWith("--free=") || w === "--disk" || w.startsWith("--disk="))) {
+      return false;
+    }
+    return true;
+  }
+  // `--machine cloud` lane launches and status/cancel target DAEX Cloud, not one existing computer.
+  if (isCloudLaneSubcommand(cmd, sub) && words.some((w, idx) => w === `--machine=${CLOUD_LANE_MACHINE}` || (w === "--machine" && words[idx + 1] === CLOUD_LANE_MACHINE))) {
+    return true;
+  }
+  if (nonEmptyString(input.project)) return false;
   if (cmd === "help" || cmd === "version") return true;
   if ((cmd === "skill" || cmd === "skills") && (sub === "list" || sub === "show" || sub === "--help" || sub === "-h")) {
     return true;

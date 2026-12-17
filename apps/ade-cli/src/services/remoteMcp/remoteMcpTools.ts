@@ -112,6 +112,14 @@ export type TypedTool = {
   attachments?: true;
 };
 
+const CLOUD_SIZE = { type: "string", enum: ["small", "medium", "large", "xlarge"], description: "DAEX Cloud size." };
+const CLOUD_OS = { type: "string", enum: ["linux", "mac"], description: "DAEX Cloud OS." };
+const CLOUD_LAUNCH_TIMEOUT_MS = 5 * 60_000;
+
+function isCloudStartInput(input: TypedToolInput): boolean {
+  return input.cloud === true || nonEmptyString(input.size) !== null || nonEmptyString(input.os) !== null;
+}
+
 const LANE = { type: "string", description: "Lane id." };
 const PR = { type: "string", description: "PR number, URL or id." };
 const SESSION = { type: "string" };
@@ -470,8 +478,7 @@ export const TYPED_TOOLS: readonly TypedTool[] = [
   {
     name: "lanes_create",
     title: "Create a lane",
-    description: "Creates a lane (a git worktree on a new branch) on this machine, as `daex lanes create` does. "
-      + "A lane on DAEX Cloud: the `daex` tool with `lanes create --machine cloud`.",
+    description: "Creates a lane (git worktree on a new branch), or a DAEX Cloud lane with `machine: \"cloud\"`.",
     write: true,
     explicitTarget: true,
     properties: {
@@ -480,27 +487,36 @@ export const TYPED_TOOLS: readonly TypedTool[] = [
       on: { type: "string", enum: ["local", "remote"] },
       branch_name: { type: "string" },
       existing_branch: { type: "string", description: "Use this branch instead of making one." },
+      size: CLOUD_SIZE,
+      os: CLOUD_OS,
+      launch_id: { type: "string", description: "Cloud launch UUID (for retry)." },
     },
     required: ["name"],
     build: (input) => {
       const name = text(input, "name");
       if (!name) return { error: "Pass `name`." };
+      const cloud = isCloudStartInput(input);
       const argv = ["lanes", "create", freeText("--name", name)];
-      for (const [key, flag] of [["from", "--from"], ["on", "--on"], ["branch_name", "--branch-name"], ["existing_branch", "--existing-branch"]] as const) {
+      if (cloud) argv.push("--machine", "cloud");
+      for (const [key, flag] of [
+        ["from", "--from"], ["on", "--on"], ["branch_name", "--branch-name"], ["existing_branch", "--existing-branch"],
+        ...(cloud ? [["size", "--size"], ["os", "--os"], ["launch_id", "--launch-id"]] as const : []),
+      ] as const) {
         const value = optionalWord(input, key);
         if ("error" in value) return value;
         if (value.value) argv.push(freeText(flag, value.value));
       }
       return { argv: [...argv, "--json"] };
     },
-    timeoutMs: () => 180_000,
-    shape: (value) => {
+    timeoutMs: (input) => (isCloudStartInput(input) ? CLOUD_LAUNCH_TIMEOUT_MS : 180_000),
+    shape: (value, input) => {
       const unwrapped = unwrap(value);
+      if (isCloudStartInput(input) && isRecord(unwrapped)) return unwrapped;
       const record = isRecord(unwrapped) && isRecord(unwrapped.lane) ? unwrapped.lane : unwrapped;
       return isRecord(record) ? compactLane(record) : record;
     },
     next: (result) => {
-      const id = isRecord(result) ? nonEmptyString(result.id) : null;
+      const id = isRecord(result) ? nonEmptyString(result.id) ?? nonEmptyString(result.laneId) : null;
       return id ? `Pass lane "${id}" to chat_start to start an agent in it.` : null;
     },
   },
@@ -1315,6 +1331,9 @@ export const TYPED_TOOLS: readonly TypedTool[] = [
       lane: LANE,
       lane_name: { type: "string", description: "Name for a new lane." },
       base: { type: "string", description: "Branch a new lane starts from." },
+      size: CLOUD_SIZE,
+      os: CLOUD_OS,
+      launch_id: { type: "string", description: "Cloud launch UUID (for retry)." },
       title: { type: "string" },
       notify_url: { type: "string", description: "https URL to POST to when the chat goes idle, needs input or fails." },
       notify_token: { type: "string", description: "Sent to notify_url as a bearer token." },
@@ -1328,16 +1347,23 @@ export const TYPED_TOOLS: readonly TypedTool[] = [
       if (!text(input, "model")) return { error: launchModelRequiredMessage(text(input, "provider") || null, "model") };
       const lane = optionalWord(input, "lane");
       if ("error" in lane) return lane;
+      const cloud = isCloudStartInput(input);
+      if (cloud && lane.value) {
+        return { error: "`machine: \"cloud\"` makes a new cloud lane; omit `lane`, or pass the cloud computer's name as `machine`." };
+      }
       if (lane.value && (text(input, "lane_name") || text(input, "base"))) {
         return { error: "`lane` runs in an existing lane; `lane_name` and `base` are for a new one." };
       }
-      const argv = lane.value
-        ? ["chat", "create", "--lane", lane.value, freeText("--prompt", prompt)]
-        : ["chat", "launch", freeText("--prompt", prompt)];
+      const argv = cloud
+        ? ["chat", "create", "--machine", "cloud", freeText("--prompt", prompt)]
+        : lane.value
+          ? ["chat", "create", "--lane", lane.value, freeText("--prompt", prompt)]
+          : ["chat", "launch", freeText("--prompt", prompt)];
       // Words go where the CLI reads a word; names, titles and keys are free text.
       const wordFlags = [
         ["provider", "--provider"], ["model", "--model"], ["reasoning_effort", "--reasoning-effort"], ["instance", "--instance"],
         ["base", "--from"], ["notify_url", "--notify-url"],
+        ...(cloud ? [["size", "--size"], ["os", "--os"], ["launch_id", "--launch-id"]] as const : []),
       ] as const;
       for (const [key, flag] of wordFlags) {
         const value = optionalWord(input, key);
@@ -1357,15 +1383,21 @@ export const TYPED_TOOLS: readonly TypedTool[] = [
       if ("error" in attach) return attach;
       argv.push(...attach.flags);
       if (input.dry_run === true) return { argv: [...argv, "--print-config", "--json"] };
-      return { argv: lane.value ? [...argv, "--json"] : [...argv, "--wait", "--timeout-ms", String(START_WAIT_SECONDS * 1000), "--json"] };
+      return { argv: cloud || lane.value ? [...argv, "--json"] : [...argv, "--wait", "--timeout-ms", String(START_WAIT_SECONDS * 1000), "--json"] };
     },
     stdin: (input) => text(input, "notify_token"),
     // `--wait` exits 1 when the launch failed or is still setting up; the JSON says which.
     okExitCodes: [0, 1],
-    timeoutMs: () => START_WAIT_SECONDS * 1000 + WAIT_ANSWER_MS,
+    timeoutMs: (input) => (isCloudStartInput(input) ? CLOUD_LAUNCH_TIMEOUT_MS : START_WAIT_SECONDS * 1000 + WAIT_ANSWER_MS),
     shape: (value, input, context) => {
       if (input.dry_run === true) return { dryRun: true, launch: value };
       const record = isRecord(value) ? value : {};
+      if (isCloudStartInput(input) && (nonEmptyString(record.machineName) || nonEmptyString(record.launchId))) {
+        return {
+          ...record,
+          phase: nonEmptyString(record.phase) ?? (nonEmptyString(record.sessionId) ? "running" : null),
+        };
+      }
       const launch = isRecord(record.launch) ? record.launch : record;
       const session = isRecord(record.session) ? record.session : {};
       const sessionId = nonEmptyString(launch.sessionId) ?? nonEmptyString(session.id) ?? nonEmptyString(session.sessionId) ?? nonEmptyString(record.launchId);

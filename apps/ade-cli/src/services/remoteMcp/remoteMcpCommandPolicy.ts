@@ -260,7 +260,7 @@ export function checkRemoteAdeCommand(
       ok: false,
       reason: movesChat
         ? "Moving a chat to another machine (`--to`) is not available through DAEX MCP. Use the tool's `machine` input to work on another machine."
-        : "Use the tool's `machine` input to run on another machine (machines_list names them), not --machine. Only a new DAEX Cloud lane takes it: exactly `--machine cloud` on `chat create`, `lanes create` or `chat launch-status`.",
+        : "Use the tool's `machine` input to run on another machine (machines_list names them), not --machine. Only a DAEX Cloud lane takes `--machine cloud` on `chat create|launch|launch-status|launch-cancel` or `lanes create`.",
     };
   }
   const devicesVerdict = checkDevicesCommand(command, args);
@@ -405,8 +405,8 @@ function checkDevicesCommand(command: string, args: readonly string[]): RemoteCo
  * (cloudAgentActions.ts). Cancelling a launch stays with the person.
  */
 const CLOUD_LANE_SUBCOMMANDS: ReadonlyMap<string, ReadonlySet<string>> = new Map([
-  ["chat", new Set(["create", "launch-status"])],
-  ["chats", new Set(["create", "launch-status"])],
+  ["chat", new Set(["create", "launch", "launch-status", "launch-cancel"])],
+  ["chats", new Set(["create", "launch", "launch-status", "launch-cancel"])],
   ["lanes", new Set(["create"])],
   ["lane", new Set(["create"])],
 ]);

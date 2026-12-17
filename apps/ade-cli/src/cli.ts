@@ -6031,17 +6031,13 @@ ${ASC_HELP}`,
   Outside agents (${BRAND.NAME} MCP) may start ${BRAND.CLOUD_NAME} work on paid plans only.
 
   Asks first: create, resize, update, copy, move, delete,
-  raising the limits, a new lane (--machine cloud). The card shows in your chat and gives up
-  after 5 minutes. In a full-auto chat or an automation ${BRAND.NAME} answers it with
-  the person's limits (balanced: 3 new machines a day, up to 4x16), and says
-  no to deleting a machine that chat didn't make. create, copy and move are
-  the exception: an agent's always shows the card, also in a full-auto chat,
-  and with nobody to ask (an automation, ${BRAND.NAME} MCP) the answer is no. They work
-  from any of your signed-in machines; without a ${BRAND.NAME} window there, your chat
-  gets a link to approve the new machine joining your account.
-  From a terminal with no ${BRAND.NAME} chat, what asks first is refused: ${BRAND.NAME} can't
-  tell a person there from an agent. Start a lane in the ${BRAND.NAME} app (Run on:
-  ${BRAND.CLOUD_NAME}) or ask for it in a ${BRAND.NAME} chat.
+  raising the limits, a new lane (--machine cloud). In a ${BRAND.NAME} chat the card shows in
+  that chat and gives up after 5 minutes. From a terminal with no ${BRAND.NAME} chat or over
+  ${BRAND.NAME} MCP, ${BRAND.NAME} applies the account's agent limits (including allowMacStart
+  when unattendedSpend is on); whenever a person's yes is required (above limits, unattendedSpend
+  off, Mac without allowMacStart, resize, delete, create/copy/move), ${BRAND.NAME} opens a
+  native approval card in the ${BRAND.NAME} desktop app and sends an actionable push to your
+  signed-in phones, waiting up to 5 minutes for your answer.
   To move one chat and its lane to another computer: daex chat move.
 `,
   "mcp servers": `${ADE_BANNER}
@@ -39176,6 +39172,8 @@ async function runServe(
     cloudKeepAwake?.dispose();
     const { disposeCloudPhoneService } = await import("../../desktop/src/main/services/adeActions/registry");
     disposeCloudPhoneService();
+    const { cloudExternalApprovalBroker } = await import("../../desktop/src/main/services/adeCloud/cloudExternalApprovalBroker");
+    cloudExternalApprovalBroker.cancelAll();
     cloudMemoryGuard?.dispose();
     releaseAccountPublisherAuthoritySubscription?.();
     releaseAccountPublisherAuthoritySubscription = null;

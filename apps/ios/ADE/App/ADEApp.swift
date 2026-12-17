@@ -304,6 +304,8 @@ private final class ADESyncIntentBridge: ADEIntentCommandBridge {
     case .retryPrChecks: mapped = .retryPrChecks
     case .approveLaneShareRequest: mapped = .approveLaneShareRequest
     case .denyLaneShareRequest: mapped = .denyLaneShareRequest
+    case .approveCloudApproval: mapped = .approveCloudApproval
+    case .declineCloudApproval: mapped = .declineCloudApproval
     }
     guard let sync = SyncService.shared else { return }
     // A phone below its minimum does nothing from a notification or Live

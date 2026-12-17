@@ -378,6 +378,7 @@ import {
   type PushQuietHours,
 } from "../../../../desktop/src/shared/types/push";
 import type { PushPublisherService } from "../push/pushPublisherService";
+import { cloudExternalApprovalBroker } from "../../../../desktop/src/main/services/adeCloud/cloudExternalApprovalBroker";
 import type { WorkToolsStateService } from "../workTools/workToolsStateService";
 import { openLaneDevServerInBrowser, type WorkToolsBrowserTabOpener } from "./workToolsOpenBrowserTab";
 import type { ComputerUseArtifactBrokerService } from "../../../../desktop/src/main/services/computerUse/computerUseArtifactBrokerService";
@@ -9895,6 +9896,15 @@ export function createSyncRemoteCommandService(args: SyncRemoteCommandServiceArg
   });
   register("laneShare.denyRequest", { viewerAllowed: false, controllerAllowed: true, queueable: false }, async (payload) =>
     await laneShareCall((service) => service.denyRequest({ requestId: payload.requestId }, "person")));
+  register("cloud.respondExternalApproval", { viewerAllowed: false, controllerAllowed: true, queueable: false }, async (payload) => {
+    const id = asTrimmedString(payload.id);
+    const decision = payload.decision;
+    if (!id) throw new Error("cloud.respondExternalApproval requires id.");
+    if (decision !== "accept" && decision !== "decline" && decision !== "cancel") {
+      throw new Error("cloud.respondExternalApproval requires decision (accept, decline, or cancel).");
+    }
+    return cloudExternalApprovalBroker.respond(id, { decision, byPerson: true });
+  });
   register("laneShare.laneSettings", { viewerAllowed: true }, async (payload) =>
     await laneShareCall((service) => service.laneSettings({ laneId: payload.laneId })));
   register("laneShare.setLaneSettings", { viewerAllowed: false, controllerAllowed: true, queueable: false }, async (payload) =>

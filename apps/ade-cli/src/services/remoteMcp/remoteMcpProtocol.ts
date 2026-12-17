@@ -12,6 +12,7 @@ import { listAgentSkills, readAgentSkill } from "../skills/agentSkillCatalogServ
 import { adeWithheldAgentSkills, isAgentSkillNamed } from "../../../../desktop/src/shared/agentSkillRoots";
 import { remoteMcpAdeVersion } from "./remoteMcpAccount";
 import { createRemoteMcpProjects, type RemoteMcpProject, type ResolvedProject } from "./remoteMcpProjects";
+import { CLOUD_LANE_MACHINE } from "../../../../desktop/src/shared/cloudLaneLaunch";
 import { checkRemoteAdeCommand, redactedCommandForLog, splitCommandLine } from "./remoteMcpCommandPolicy";
 import {
   commandForLog,
@@ -650,6 +651,33 @@ export function createRemoteMcpProtocol(deps: {
       return context.accountMount ? withMachineLabel(result, self) : result;
     }
     if (typeof selector !== "string") return refuse(logBase, "`machine` must be a machine's name or key from machines_list.");
+    if (selector.trim().toLowerCase() === CLOUD_LANE_MACHINE) {
+      if (name === "chat_start" || name === "lanes_create") {
+        const cloudRest = { ...rest, cloud: true };
+        const cloudParams = { ...params, arguments: cloudRest };
+        if (onlyElsewhere) return await forwardToOnlyMachine(connection, name, cloudRest, only, context, logBase);
+        const result = await callTool(connection, cloudParams);
+        return context.accountMount ? withMachineLabel(result, self) : result;
+      }
+      if (name === TOOL_NAME) {
+        const rawWords = Array.isArray(rest.args)
+          ? rest.args.filter((w): w is string => typeof w === "string")
+          : typeof rest.command === "string"
+            ? (splitCommandLine(rest.command) ?? [])
+            : [];
+        const hasCloudFlag = rawWords.some((w, idx) => w === `--machine=${CLOUD_LANE_MACHINE}` || (w === "--machine" && rawWords[idx + 1] === CLOUD_LANE_MACHINE));
+        const { command: _cmd, ...restNoCmd } = rest;
+        const cloudRest = hasCloudFlag ? rest : { ...restNoCmd, args: [...rawWords, "--machine", CLOUD_LANE_MACHINE] };
+        const cloudParams = { ...params, arguments: cloudRest };
+        if (onlyElsewhere) return await forwardToOnlyMachine(connection, name, cloudRest, only, context, logBase);
+        const result = await callTool(connection, cloudParams);
+        return context.accountMount ? withMachineLabel(result, self) : result;
+      }
+      return refuse(
+        logBase,
+        `machine "${CLOUD_LANE_MACHINE}" starts a new DAEX Cloud lane (use chat_start, lanes_create, or daex). For an existing cloud computer, pass its name from machines_list or daex cloud list.`,
+      );
+    }
     if (selector.trim().toLowerCase() === "all") {
       if (!findTypedTool(name)?.fanOut) {
         return refuse(logBase, `machine "all" works with ${FAN_OUT_TOOL_NAMES.join(", ")}. Name one machine for ${name}.`);

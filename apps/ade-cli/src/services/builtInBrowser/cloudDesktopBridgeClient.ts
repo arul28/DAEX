@@ -9,7 +9,7 @@ import { BRAND } from "../../../../desktop/src/shared/brand";
  */
 
 export const CLOUD_BRIDGE_PREFIX = "cloud.";
-export const CLOUD_BRIDGE_METHODS = ["create", "copy", "move"] as const;
+export const CLOUD_BRIDGE_METHODS = ["create", "copy", "move", "notifyExternalApprovals"] as const;
 export type CloudBridgeMethod = (typeof CLOUD_BRIDGE_METHODS)[number];
 
 export function isCloudBridgeMethod(name: string): name is CloudBridgeMethod {
@@ -22,6 +22,7 @@ export const CLOUD_NO_DESKTOP = `Making a machine signs it in through the ${BRAN
 const CREATE_TIMEOUT_MS = 10 * 60_000;
 const COPY_TIMEOUT_MS = 25 * 60_000;
 const MOVE_TIMEOUT_MS = 60 * 60_000;
+const NOTIFY_TIMEOUT_MS = 5_000;
 
 export function createCloudDesktopBridgeClient(args: { socketPath: string }): CloudDesktopBridge & { dispose(): void } {
   const connection = createDesktopBridgeConnection({
@@ -33,6 +34,9 @@ export function createCloudDesktopBridgeClient(args: { socketPath: string }): Cl
     create: (input) => connection.request(`${CLOUD_BRIDGE_PREFIX}create`, { input }, CREATE_TIMEOUT_MS),
     copy: (input) => connection.request(`${CLOUD_BRIDGE_PREFIX}copy`, { input }, COPY_TIMEOUT_MS),
     move: (input) => connection.request(`${CLOUD_BRIDGE_PREFIX}move`, { input }, MOVE_TIMEOUT_MS),
+    notifyExternalApprovals: async (approvals) => {
+      await connection.request(`${CLOUD_BRIDGE_PREFIX}notifyExternalApprovals`, { input: { approvals } }, NOTIFY_TIMEOUT_MS);
+    },
     dispose: () => connection.close(),
   };
 }

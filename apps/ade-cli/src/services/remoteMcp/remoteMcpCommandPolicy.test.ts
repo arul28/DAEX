@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { HELP_BY_COMMAND } from "../../cli";
 import { checkRemoteAdeCommand, redactedCommandForLog } from "./remoteMcpCommandPolicy";
+import { isMachineAgnosticDaexCall } from "./remoteMcpCliArgs";
 
 /**
  * What an outside AI app may run through ADE MCP. Read only must never reach a
@@ -95,7 +96,7 @@ describe("checkRemoteAdeCommand", () => {
     ["write", "a machine named like cloud", ["chat", "create", "--machine", "cloud:ready", "--prompt", "x"]],
     ["write", "a new cloud lane with --all-machines", ["lanes", "create", "--machine", "cloud", "--all-machines", "--name", "x"]],
     ["write", "a new cloud lane with --machine-project", ["lanes", "create", "--machine=cloud", "--machine-project", "p", "--name", "x"]],
-    ["write", "cancelling a cloud lane launch", ["chat", "launch-cancel", "l1", "--machine", "cloud"]],
+    ["read", "cancelling a cloud lane launch", ["chat", "launch-cancel", "l1", "--machine", "cloud"]],
     ["read", "making an ADE Cloud machine", ["cloud", "create", "--kind", "box"]],
     ["write", "stopping a computer's work", ["cloud", "prepare-stop"]],
     ["write", "pushing a computer's lanes", ["cloud", "push-work"]],
@@ -139,6 +140,7 @@ describe("checkRemoteAdeCommand", () => {
     ["read", ["integrations", "status", "--text"], ["integrations", "status", "--text"]],
     ["read", ["settings", "find", "providers"], ["settings", "find", "providers"]],
     ["read", ["chat", "launch-status", "l1", "--machine", "cloud"], ["chat", "launch-status", "l1", "--machine", "cloud"]],
+    ["write", ["chat", "launch-cancel", "l1", "--machine", "cloud"], ["chat", "launch-cancel", "l1", "--machine", "cloud"]],
     ["read", ["cloud", "hours", "--text"], ["cloud", "hours", "--text"]],
     ["read", ["cloud", "limits", "--json"], ["cloud", "limits", "--json"]],
     ["read", ["cloud", "lanes", "--project", "github.com/o/r", "--stale", "--text"], ["cloud", "lanes", "--project", "github.com/o/r", "--stale", "--text"]],
@@ -211,5 +213,20 @@ describe("redactedCommandForLog", () => {
     expect(line).not.toContain(secret);
     expect(line).toContain("[redacted]");
     expect(line.startsWith(kept)).toBe(true);
+  });
+});
+
+describe("isMachineAgnosticDaexCall", () => {
+  it("treats account-wide daex cloud commands and --machine cloud launches as machine-agnostic", () => {
+    expect(isMachineAgnosticDaexCall({ args: ["cloud", "status", "--json"] })).toBe(true);
+    expect(isMachineAgnosticDaexCall({ args: ["cloud", "lanes", "--stale", "--json"] })).toBe(true);
+    expect(isMachineAgnosticDaexCall({ args: ["cloud", "limits", "--json"] })).toBe(true);
+    expect(isMachineAgnosticDaexCall({ args: ["chat", "create", "--machine", "cloud", "--prompt", "hi"] })).toBe(true);
+    expect(isMachineAgnosticDaexCall({ args: ["lanes", "create", "--machine=cloud", "--name", "demo"] })).toBe(true);
+    expect(isMachineAgnosticDaexCall({ args: ["chat", "launch-cancel", "l1", "--machine", "cloud"] })).toBe(true);
+    // Machine-local cloud disk resize must still target a specific machine.
+    expect(isMachineAgnosticDaexCall({ args: ["cloud", "resize", "--free"] })).toBe(false);
+    expect(isMachineAgnosticDaexCall({ args: ["cloud", "resize", "--disk", "32"] })).toBe(false);
+    expect(isMachineAgnosticDaexCall({ args: ["lanes", "list", "--text"] })).toBe(false);
   });
 });
