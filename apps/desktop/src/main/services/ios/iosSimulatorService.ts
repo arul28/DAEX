@@ -6031,10 +6031,13 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
 
   const launch = async (launchArgs: IosSimulatorLaunchArgs = {}): Promise<IosSimulatorLaunchResult> => {
     assertDarwin();
-    const runtime = resolveRuntime(launchArgs);
-    // Only a lane the caller named lends its own simulator; a guessed busy lane
-    // does not, so a folder preview picks a free iPhone instead.
-    const deviceRuntime = identifyRuntime(launchArgs) ? runtime : undefined;
+    // A launch belongs to the lane the caller named. An unnamed one (a folder
+    // outside every lane) goes to the un-laned bucket, never the one-busy-lane
+    // guess: that lane must neither lend its simulator nor have its session
+    // replaced by the folder preview.
+    const namedRuntime = identifyRuntime(launchArgs);
+    const runtime = namedRuntime ? resolveRuntime(launchArgs) : runtimeForKey("");
+    const deviceRuntime = namedRuntime ? runtime : undefined;
     if (!cachedCommandExists("xcrun") || !cachedCommandExists("xcodebuild")) {
       throw new Error("Xcode command line tools are required for iOS Simulator control. Install Xcode and run xcode-select --install.");
     }
