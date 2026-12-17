@@ -3900,6 +3900,7 @@ export type SyncRemoteCommandAction =
   | "laneShare.listRequests"
   | "laneShare.approveRequest"
   | "laneShare.denyRequest"
+  | "cloud.respondExternalApproval"
   | "laneShare.laneSettings"
   | "laneShare.setLaneSettings"
   | "providerLogins.status"

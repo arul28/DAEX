@@ -2572,9 +2572,22 @@ export async function runCloudLaneLaunch(launchArgs: JsonObject, options: Global
       // Always, --json too (stderr), before the launch waits: the id is what follows or resumes it.
       const sizeText = held ? "the size it started with" : mac ? "a Mac" : (sizeId ?? "your default size");
       process.stderr.write(`daex: ${held ? "going on with" : "starting"} a lane on ${BRAND.CLOUD_NAME} (${sizeText}). Launch id ${launchId}.\n`);
+      // If the brain waits on a native approval card (DAEX desktop + phone push), tell a terminal caller where to approve it.
+      let approvalHintTimer: NodeJS.Timeout | null = null;
+      if (!process.env.ADE_CHAT_SESSION_ID?.trim()) {
+        approvalHintTimer = setTimeout(() => {
+          say(`if this needs approval, check the card in the ${BRAND.NAME} app or your phone notification. To continue later, re-run with --launch-id ${launchId}.`);
+        }, 3_000);
+        approvalHintTimer.unref?.();
+      }
       let lastLine = "";
       const { outcome, status, answer } = await followCloudLaneLaunch({
-        start: () => call("lane_launch", { launch, originUrl }),
+        start: () => call("lane_launch", { launch, originUrl }).finally(() => {
+          if (approvalHintTimer) {
+            clearTimeout(approvalHintTimer);
+            approvalHintTimer = null;
+          }
+        }),
         read: () => call("lane_launch_status", { launchId }),
         onStatus: ({ launch: snapshot }) => {
           const line = chatLaunchStatusLine(snapshot);

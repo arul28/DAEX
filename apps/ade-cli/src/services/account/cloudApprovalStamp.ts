@@ -39,6 +39,30 @@ export function isVerifiedAdeMcpWriteRunCaller(input: AdeMcpWriteRunInput): bool
 }
 
 /**
+ * True when an interactive/terminal CLI caller (not the desktop UI, not an
+ * in-DAEX chat, not a DAEX MCP connection, and not an agent/remote-brain
+ * identity) invokes a DAEX Cloud action with no chat.
+ *
+ * Fail-closed: read-only or spoofed MCP callers (which carry a
+ * `remoteMcpConnectionId` without passing `isVerifiedAdeMcpWriteRunCaller`)
+ * and agent-role shells (`userClient === false`) MUST NEVER be promoted to
+ * `viaCli`.
+ */
+export function canStampViaCli(input: {
+  callerIsPerson: boolean;
+  chatSessionId: string | null;
+  viaAdeMcp: boolean;
+  userClient: boolean;
+  remoteMcpConnectionId: unknown;
+}): boolean {
+  return !input.callerIsPerson
+    && !input.chatSessionId
+    && !input.viaAdeMcp
+    && input.userClient
+    && !trimmedString(input.remoteMcpConnectionId);
+}
+
+/**
  * Strip any caller-supplied `approval` and stamp the host-verified approval
  * record for a DAEX Cloud or Cloud iPhone action.
  */
@@ -48,6 +72,7 @@ export function stampCloudApprovalArgs(
     callerIsPerson: boolean;
     chatSessionId: string | null;
     viaAdeMcp: boolean;
+    viaCli?: boolean;
   },
 ): Record<string, unknown> {
   const { approval: _ignoredApproval, ...cloudArgs } = rawArgs;
@@ -59,6 +84,7 @@ export function stampCloudApprovalArgs(
           by: "agent",
           chatSessionId: stamp.chatSessionId,
           ...(stamp.viaAdeMcp ? { viaAdeMcp: true } : {}),
+          ...(stamp.viaCli ? { viaCli: true } : {}),
         },
   };
 }

@@ -81,6 +81,7 @@ function HarnessArtifactPreviewHost() {
   );
 }
 const BrowserAgentAccessPromptHost = React.lazy(() => import("./BrowserAgentAccessPrompt").then((module) => ({ default: module.BrowserAgentAccessPromptHost })));
+const CloudExternalApprovalHost = React.lazy(() => import("./CloudExternalApprovalHost").then((module) => ({ default: module.CloudExternalApprovalHost })));
 const QuitPromptHost = React.lazy(() => import("./QuitPromptHost").then((module) => ({ default: module.QuitPromptHost })));
 const GitFolderTrustPromptHost = React.lazy(() => import("./GitFolderTrustPrompt").then((module) => ({ default: module.GitFolderTrustPromptHost })));
 const LeftoverWorktreeDialogHost = React.lazy(() => import("../lanes/LeftoverWorktreeDialogHost").then((module) => ({ default: module.LeftoverWorktreeDialogHost })));
@@ -2938,6 +2939,7 @@ export function App() {
             {!isWebClientMode() ? (
               <>
                 <BrowserAgentAccessPromptHost />
+                <CloudExternalApprovalHost />
                 <QuitPromptHost />
                 <LeftoverWorktreeDialogHost />
               </>

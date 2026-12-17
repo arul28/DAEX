@@ -240,6 +240,7 @@ import type {
   CtoCloudHomeMethod,
 } from "../shared/ctoCloudHome";
 import type { CloudAccountState, CloudAgentLimits, CloudComputerStatus, CloudCreateProgress, CloudInviteRedeemOutcome, CloudMachineActionArgs, CloudMachineActionResult, CloudMachinesResult, CloudOpenCheckoutResult, CloudPaidPlanId, CloudPlanCleanupPick, CloudPlanId, CloudAdProofAnswer, CloudAdSentRequest, CloudAdStartedRequest, CloudSponsoredAdAnswer, CloudSponsoredAdRequest, CloudSponsoredChoice, CloudSponsoredConsent, CloudSponsoredHideRequest, CloudSponsoredSeenRequest, CloudSponsoredState, CloudSponsoredRefusal, CloudStatus, CloudFreeModelsSeenRequest, CloudFreeModelsState } from "../shared/adeCloud";
+import type { CloudExternalApprovalInput, CloudExternalApprovalRequest } from "../shared/cloudExternalApproval";
 import type { CloudSavedChatDeleteArgs, CloudSavedChatList, CloudSavedChatPage, CloudSavedChatProofArgs, CloudSavedChatProofResult, CloudSavedChatReadArgs, CloudSavedChatsListArgs, CloudSavedChatsSettleArgs, CloudSavedChatsSettleResult, CloudSavedLaneDeleteArgs } from "../shared/cloudSavedChats";
 import type { CloudSignInEnd, CloudSignInClaudeStartArgs, CloudSignInId, CloudSignInStatus } from "../shared/cloudSignIns";
 import type { CloudAccessIpcAnswer, CloudChatSendAnswer, CloudChatSendRequest } from "../shared/adeCloudMachine";
@@ -6255,6 +6256,7 @@ const ptyExitEventFanout = createIpcEventFanout<PtyExitEvent>(IPC.ptyExit);
 // its own callback, so two subscriptions of one function stay two.
 const laneLifecycleEventFanout = createIpcEventFanout<LaneLifecycleEvent>(IPC.lanesLifecycleEvent);
 const cloudStatusChangedFanout = createIpcEventFanout<unknown>(IPC.cloudStatusChanged);
+const cloudExternalApprovalsFanout = createIpcEventFanout<CloudExternalApprovalRequest[]>(IPC.cloudExternalApprovalsChanged);
 // A sign-in or sign-out, another account, or a computer that rested and saved
 // again: the ADE Cloud reads kept for this window are stale. The one fanout
 // listener serves this and every `onChanged` subscriber.
@@ -15150,6 +15152,16 @@ const adeBridge = {
       ipcRenderer.invoke(IPC.cloudReconnectMachine, args),
     /** ADE Cloud's status changed; read it again. */
     onStatusChanged: (cb: () => void): (() => void) => cloudStatusChangedFanout(() => cb()),
+    /** Pending out-of-chat approval cards (terminal CLI and DAEX MCP). */
+    listExternalApprovals: (): Promise<CloudExternalApprovalRequest[]> =>
+      ipcRenderer.invoke(IPC.cloudListExternalApprovals),
+    respondExternalApproval: (
+      id: string,
+      answer: CloudExternalApprovalInput,
+    ): Promise<{ resolved: boolean }> =>
+      ipcRenderer.invoke(IPC.cloudRespondExternalApproval, { id, decision: answer.decision, ...(answer.choice ? { choice: answer.choice } : {}) }),
+    onExternalApprovalsChanged: (cb: (approvals: CloudExternalApprovalRequest[]) => void): (() => void) =>
+      cloudExternalApprovalsFanout((approvals) => cb(Array.isArray(approvals) ? approvals : [])),
     /** Saved chats: account-level, so no pin. Reads a computer's copy while it can't answer. */
     savedChats: {
       list: (args: CloudSavedChatsListArgs): Promise<CloudSavedChatList | null> => ipcRenderer.invoke(IPC.cloudSavedChatsList, args),

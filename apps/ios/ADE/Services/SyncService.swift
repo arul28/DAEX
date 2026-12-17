@@ -31830,6 +31830,9 @@ enum RemoteCommandKind: String, Sendable {
   /// Answer a lane share request (`laneShare.approveRequest` / `denyRequest`).
   case approveLaneShareRequest
   case denyLaneShareRequest
+  /// Answer an out-of-chat DAEX Cloud approval (`cloud.respondExternalApproval`).
+  case approveCloudApproval
+  case declineCloudApproval
   /// Ask the paired desktop to open an `ade://...` deep link locally.
   /// Used when iOS encounters a link it can't render itself (lane, repo
   /// branch, owner/repo PR) and the user wants to bounce it to their Mac.
@@ -31883,6 +31886,7 @@ extension SyncService {
     case .retryPrChecks: action = "prs.rerunChecks"
     case .approveLaneShareRequest: action = "laneShare.approveRequest"
     case .denyLaneShareRequest: action = "laneShare.denyRequest"
+    case .approveCloudApproval, .declineCloudApproval: action = "cloud.respondExternalApproval"
     case .openDeeplink: action = "deeplinks.open"
     }
 
@@ -31916,6 +31920,12 @@ extension SyncService {
         return .dropped("This request is no longer open.")
       }
       args["requestId"] = requestId
+    case .approveCloudApproval, .declineCloudApproval:
+      guard let approvalId = (payload["itemId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !approvalId.isEmpty else {
+        return .dropped("This approval request is no longer open.")
+      }
+      args["id"] = approvalId
+      args["decision"] = kind == .approveCloudApproval ? "accept" : "decline"
     case .openDeeplink:
       // Desktop `deeplinks.open` expects a `url` arg — the same `ade://...`
       // string the user tapped on iOS. We pass it through verbatim so the

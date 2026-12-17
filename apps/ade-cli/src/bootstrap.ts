@@ -433,6 +433,8 @@ import { MCP_SECRET_VAULT_KIND } from "../../desktop/src/shared/mcpRegistry";
 import { setTrackedCliRegistrySecretReader } from "../../desktop/src/main/services/mcp/trackedCliUserMcp";
 import { createMcpRegistryAuthTokenResolver } from "../../desktop/src/main/services/mcp/mcpRegistryService";
 import { getSharedPushPublisherService, LANE_SHARE_REQUEST_NOTIFICATION_CATEGORY, resolvePushRelayStateFile, type PushPrNotification, type PushPublisherDeps, type PushPublisherService } from "./services/push/pushPublisherService";
+import { CLOUD_APPROVAL_NOTIFICATION_CATEGORY } from "../../desktop/src/shared/cloudExternalApproval";
+import { cloudExternalApprovalBroker } from "../../desktop/src/main/services/adeCloud/cloudExternalApprovalBroker";
 import { LANE_SHARE_PRESET_LABELS } from "../../desktop/src/shared/laneShareRights";
 import type { createFileService } from "../../desktop/src/main/services/files/fileService";
 import type { AppNavigationRequest, AppNavigationResult, PortLease, SyncRoleSnapshot, PrSummary } from "../../desktop/src/shared/types";
@@ -5605,6 +5607,39 @@ export async function createAdeRuntime(args: {
         logger.warn("push.start_failed", { error: error instanceof Error ? error.message : String(error) });
       });
     }
+    const unregisterCloudExternalApprovalHooks = cloudExternalApprovalBroker.registerHooks({
+      // Only advertise availability when a live desktop window or a locally
+      // paired iPhone with actionable `ADE_CLOUD_APPROVAL` push can actually
+      // answer; otherwise callers decline immediately instead of waiting 5 min.
+      isAvailable: () => Boolean(desktopBridgeAttached() || (publishPushEvents && pushPublisherService.canDeliverActionableAlerts())),
+      onChange: (pending) => {
+        if (desktopBridgeAttached()) {
+          void desktopBridgeHolder.cloud?.notifyExternalApprovals?.(pending)?.catch((error: unknown) => {
+            logger.warn("cloud.external_approval_bridge_notify_failed", {
+              error: error instanceof Error ? error.message : String(error),
+            });
+          });
+        }
+      },
+      onPush: (request) => {
+        if (!publishPushEvents || !pushPublisherService.canDeliverActionableAlerts()) return;
+        const machineKey = cloudRelayStore.getMachineIdentity().machineKey?.trim() || "";
+        const baseLink = `${BRAND.LINK_SCHEME_FOR_NEW_LINKS}://settings/integrations.ade-cloud`;
+        const deepLink = machineKey ? `${baseLink}?machine=${encodeURIComponent(machineKey)}` : baseLink;
+        const body = request.body.slice(0, 220);
+        pushPublisherService.handleSessionNotice({
+          sessionId: null,
+          dedupeKey: `cloud-approval:${request.id}`,
+          title: request.question,
+          body,
+          deepLink,
+          itemId: request.id,
+          category: CLOUD_APPROVAL_NOTIFICATION_CATEGORY,
+          collapseId: `cloud-approval:${request.id}`,
+        });
+      },
+    });
+    teardown.push(() => unregisterCloudExternalApprovalHooks());
 
     let lastDailyAnalyticsDay: string | null = null;
     let dailyAnalyticsInFlight: Promise<void> | null = null;
@@ -6234,7 +6269,17 @@ export async function createAdeRuntime(args: {
       noteDesktopAppConnected: () => {
         // A probe already in flight may have started before this desktop was
         // listening, so ask again once it settles.
-        void (desktopBridgeProbeInFlight ?? Promise.resolve()).then(() => refreshDesktopBridgeProbe());
+        void (desktopBridgeProbeInFlight ?? Promise.resolve())
+          .then(() => refreshDesktopBridgeProbe())
+          .then(() => {
+            if (!desktopBridgeAttached()) return;
+            const pending = cloudExternalApprovalBroker.listPending();
+            void desktopBridgeHolder.cloud?.notifyExternalApprovals?.(pending)?.catch((error: unknown) => {
+              logger.warn("cloud.external_approval_bridge_notify_failed", {
+                error: error instanceof Error ? error.message : String(error),
+              });
+            });
+          });
       },
       eventBuffer,
       isPackaged: !isSourceCheckoutRuntimeModule(currentModulePath),
