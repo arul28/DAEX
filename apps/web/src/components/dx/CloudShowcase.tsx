@@ -6,6 +6,7 @@ import { useLivePricing } from "../../lib/pricingView";
 import { PRICING_SIZES } from "../../lib/cloudPricing";
 import { AppleMark, LinuxMark } from "../home/marks";
 import { ProviderMark, providerById } from "../home/providers";
+import { FREE_MODEL_LOGOS } from "../../lib/freeModels";
 import { Container, SectionHead, Sheet } from "./Section";
 import { CloudSignupButton } from "./ctas";
 import { Video } from "./Media";
@@ -25,9 +26,9 @@ const CYCLE_MS = 11000;
 function FreeModelsCard({ className }: { className?: string }) {
   return (
     <Link to="/models#free" data-from="right" className={cn("dx-glide group flex min-h-[56px] items-center gap-3.5 rounded-[16px] bg-white/[0.07] py-2 pl-3 pr-5 ring-1 ring-white/[0.12] backdrop-blur-md transition-colors hover:bg-white/[0.11]", className)}>
-      <span className="flex shrink-0 items-center gap-1.5">
-        {["deepseek", "x-zhipu-color"].map((id) => (
-          <span key={id} className="grid h-9 w-9 place-items-center rounded-full bg-[#241d42] ring-1 ring-[#c9b8ff]/25">
+      <span className="flex shrink-0 items-center -space-x-2">
+        {FREE_MODEL_LOGOS.map((id) => (
+          <span key={id} className="grid h-9 w-9 place-items-center rounded-full bg-[#241d42] ring-2 ring-[#1a1530]">
             <ProviderMark provider={providerById(id)} className="h-[20px] w-[20px]" />
           </span>
         ))}
@@ -37,7 +38,7 @@ function FreeModelsCard({ className }: { className?: string }) {
           <span className="dx-free">Free Models</span> too, no AI account or key
         </span>
         <span className="mt-0.5 block text-[13.5px] leading-snug text-white/75">
-          <span className="whitespace-nowrap">DeepSeek V4.1 Flash</span> and <span className="whitespace-nowrap">GLM 5.3 Flash</span>
+          <span className="whitespace-nowrap">GPT-6, DeepSeek, GLM and Muse.</span> <span className="whitespace-nowrap">Fresh every day.</span>
         </span>
       </span>
     </Link>
