@@ -22,7 +22,7 @@ import { daexUpdatesOptions } from "../daexUpdatesHost";
 import { handleUpdatesRequest, type UpdatesEnv } from "./manifestEndpoint";
 import { syncAutoRingRelease } from "./ringLayerOffers";
 import { runUpdateRolloutCron } from "./rolloutGuard";
-import { setAccountUpdateTrack } from "./rolloutRings";
+import { promoteRing, setAccountUpdateTrack } from "./rolloutRings";
 import { createUpstreamFeedCache, UPSTREAM_FRESH_MS, type UpstreamFeedCache, type UpstreamFetchResult } from "./upstreamFeedCache";
 
 const NOW = Date.UTC(2026, 11, 9, 14, 0, 0);
@@ -748,6 +748,22 @@ describe("Traffic Cop rollout rings, caching isolation, and kill switch", () => 
     // Opted in (--include-layers --auto): beta's default takes the offer like any ring.
     expect((await promote("friends", "default", { includeLayerOffers: true, autoLayerOffer: true, platforms: ["darwin"] })).status).toBe(200);
     expect(defaultRows()).toEqual([["1.2.172-beta.1", "1.2.172-beta.1", 1], ["1.2.172-beta.1", null, 0], ["1.2.172-beta.1", null, 0]]);
+
+    // An automatic promotion never moves a pin back that the release pipeline
+    // moved between its read and its write: the pin keeps the newer build.
+    expect((await pinWithOffer("founder", "1.2.173-beta.1", 1002173001)).status).toBe(200);
+    const racingDb = {
+      prepare: (sql: string) => h.DB.prepare(sql),
+      batch: async (statements: D1PreparedStatement[]) => {
+        h.exec("update update_rings set target_version = '1.2.174-beta.1' where track = 'beta' and ring_name = 'default' and platform = 'darwin'");
+        return h.DB.batch(statements);
+      },
+    } as unknown as D1Database;
+    const raced = await promoteRing(racingDb, {
+      track: "beta", fromRing: "founder", toRing: "default", expectedVersion: "1.2.173-beta.1", refuseIfHalted: true, now: NOW,
+    });
+    expect(raced.ok).toBe(true);
+    expect(defaultRows()).toEqual([["1.2.174-beta.1", "1.2.172-beta.1", 1], ["1.2.173-beta.1", null, 0], ["1.2.173-beta.1", null, 0]]);
   });
 
   it("offers a signed layer only to an explicitly pinned ring, and halts, revocations and an unoffered default never get one", async () => {
