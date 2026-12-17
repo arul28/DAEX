@@ -17,7 +17,7 @@
   "scripts": {
     "cli:dev": "npm run build --silent && node dist/cli.cjs",
     "dev": "tsx src/cli.ts",
-    "build": "tsup && node ./scripts/verify-built-cli.mjs",
+    "build": "node ../../scripts/run-node-sized.mjs ./node_modules/tsup/dist/cli-default.js && node ./scripts/verify-built-cli.mjs",
     "build:static": "node ./scripts/build-static.mjs",
     "notarize:static": "node ./scripts/notarize-static-runtime.mjs",
     "package:native-deps": "node ./scripts/package-native-deps.mjs",

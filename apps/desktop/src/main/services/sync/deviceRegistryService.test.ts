@@ -3,7 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import { isCrsqliteAvailable } from "../state/crsqliteExtension";
-import { openKvDb } from "../state/kvDb";
+import { openFreshKvDb as openKvDb } from "../../../test/freshKvDb";
 import { nowIso } from "../shared/utils";
 import { createDeviceRegistryService, localSyncDeviceDefaults } from "./deviceRegistryService";
 

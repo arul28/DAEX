@@ -136,11 +136,17 @@ describe("storageInsightsService", () => {
     // the rest out of the run (they made each snapshot walk for seconds).
     const emptyHome = fs.mkdtempSync(path.join(os.tmpdir(), "ade-storage-empty-home-"));
     extraPaths.push(emptyHome);
+    // Worker-thread `vi.stubEnv("HOME", ...)` does not redirect `os.homedir()`,
+    // so spy on it directly or `providerHistory` walks the real host home dir.
+    vi.spyOn(os, "homedir").mockReturnValue(emptyHome);
     vi.stubEnv("HOME", emptyHome);
     vi.stubEnv("USERPROFILE", emptyHome);
     vi.stubEnv("ADE_HOME", path.join(emptyHome, ".ade"));
     vi.stubEnv("CLAUDE_CONFIG_DIR", path.join(emptyHome, ".claude"));
     vi.stubEnv("CODEX_HOME", path.join(emptyHome, ".codex"));
+    vi.stubEnv("COPILOT_HOME", path.join(emptyHome, ".copilot"));
+    vi.stubEnv("FACTORY_HOME_OVERRIDE", emptyHome);
+    vi.stubEnv("ADE_OPENCODE_XDG_ROOT", "");
     vi.stubEnv("XDG_DATA_HOME", path.join(emptyHome, ".local", "share"));
     vi.stubEnv("XDG_CONFIG_HOME", path.join(emptyHome, ".config"));
     projectRoot = fs.mkdtempSync(path.join(os.tmpdir(), "ade-storage-project-"));

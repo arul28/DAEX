@@ -20,7 +20,7 @@ import {
   OpenCode,
   Perplexity,
   Windsurf,
-} from "@lobehub/icons";
+} from "../../../lib/lobeIcons";
 import { ArrowsLeftRight, Command, Key, PlugsConnected, Robot, ShareNetwork } from "@phosphor-icons/react";
 import type { RemoteMcpKnownApp } from "../../../../shared/types/remoteMcp";
 import type { IntegrationHeroBrand } from "../integrations/integrationBrand";

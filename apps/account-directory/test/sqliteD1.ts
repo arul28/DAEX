@@ -13,9 +13,16 @@ type SqliteStatement = {
   get(...params: unknown[]): Record<string, unknown> | undefined;
   all(...params: unknown[]): Array<Record<string, unknown>>;
 };
+export type MigratedMemoryDb = {
+  exec(sql: string): void;
+  prepare(sql: string): SqliteStatement;
+  serialize(): Uint8Array;
+  deserialize(buffer: Uint8Array): void;
+  close(): void;
+};
 // Loaded at run time: the test runner's resolver does not know `node:sqlite`.
 const { DatabaseSync } = createRequire(import.meta.url)("node:sqlite") as {
-  DatabaseSync: new (path: string, options?: { limits?: { column?: number } }) => { exec(sql: string): void; prepare(sql: string): SqliteStatement };
+  DatabaseSync: new (path: string, options?: { limits?: { column?: number } }) => MigratedMemoryDb;
 };
 
 /**
@@ -25,12 +32,31 @@ const { DatabaseSync } = createRequire(import.meta.url)("node:sqlite") as {
  */
 export const D1_LIMITS = { limits: { column: 100 } };
 
-export function sqliteD1() {
-  const db = new DatabaseSync(":memory:", D1_LIMITS);
+// Apply every migration in `../migrations` once per worker and snapshot the
+// resulting SQLite database bytes. Hydrating each test's `:memory:` handle
+// via `deserialize()` produces an identical byte-for-byte schema and seed
+// state in ~0.1 ms instead of re-reading and executing 130+ SQL files (~350 ms).
+let migratedSnapshot: Uint8Array | null = null;
+function getMigratedSnapshot(): Uint8Array {
+  if (migratedSnapshot) return migratedSnapshot;
+  const template = new DatabaseSync(":memory:", D1_LIMITS);
   const dir = path.join(__dirname, "../migrations");
   for (const file of fs.readdirSync(dir).filter((name) => name.endsWith(".sql")).sort()) {
-    db.exec(fs.readFileSync(path.join(dir, file), "utf8"));
+    template.exec(fs.readFileSync(path.join(dir, file), "utf8"));
   }
+  migratedSnapshot = template.serialize();
+  template.close();
+  return migratedSnapshot;
+}
+
+export function openMigratedMemoryDb(): MigratedMemoryDb {
+  const db = new DatabaseSync(":memory:", D1_LIMITS);
+  db.deserialize(getMigratedSnapshot());
+  return db;
+}
+
+export function sqliteD1() {
+  const db = openMigratedMemoryDb();
   const statement = (sql: string, params: unknown[] = []) => ({
     bind: (...next: unknown[]) => statement(sql, next),
     run: async () => ({ success: true, meta: { changes: Number(db.prepare(sql).run(...params).changes) } }),

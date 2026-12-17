@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from "react";
-import { Check, Copy, FileText } from "lucide-react";
+import { Check, Copy, FileText } from "@phosphor-icons/react";
 import type { HarnessArtifactContent } from "../../../shared/harnessArtifactPaths";
 import { Dialog } from "../ui/dialog";
 import { ChatMarkdown } from "./chatMarkdown";

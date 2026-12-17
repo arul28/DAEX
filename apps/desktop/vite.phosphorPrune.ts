@@ -214,26 +214,31 @@ export function phosphorPrunePlugin(sourceRoots: readonly string[]): Plugin {
     buildStart() {
       kept = scanKeptPhosphorWeights(sourceRoots);
     },
-    transform(code, id) {
-      const norm = id.replace(/\\/g, "/");
-      if (PHOSPHOR_ICON_BASE_RE.test(norm)) {
-        const target = "m.get(o != null ? o : f)";
-        if (!code.includes(target)) return null;
-        return {
-          code: code.replace(target, `(m.get(o != null ? o : f) ?? m.get("regular") ?? m.values().next().value)`),
-          map: null,
-        };
-      }
-      const defMatch = PHOSPHOR_DEFS_RE.exec(norm);
-      if (!defMatch) return null;
-      const iconName = defMatch[1];
-      const drop = new Set<PrunableWeight>();
-      if (!kept.keepAllLight && !kept.keepLight.has(iconName)) drop.add("light");
-      if (!kept.keepAllThin && !kept.keepThin.has(iconName)) drop.add("thin");
-      if (drop.size === 0) return null;
-      const next = prunePhosphorDefCode(code, drop);
-      if (next === code) return null;
-      return { code: next, map: null };
+    transform: {
+      filter: {
+        id: /[/\\]node_modules[/\\]@phosphor-icons[/\\]react[/\\]dist[/\\](?:defs[/\\][^/\\]+|lib[/\\]IconBase)\.es\.js$/,
+      },
+      handler(code, id) {
+        const norm = id.replace(/\\/g, "/");
+        if (PHOSPHOR_ICON_BASE_RE.test(norm)) {
+          const target = "m.get(o != null ? o : f)";
+          if (!code.includes(target)) return null;
+          return {
+            code: code.replace(target, `(m.get(o != null ? o : f) ?? m.get("regular") ?? m.values().next().value)`),
+            map: null,
+          };
+        }
+        const defMatch = PHOSPHOR_DEFS_RE.exec(norm);
+        if (!defMatch) return null;
+        const iconName = defMatch[1];
+        const drop = new Set<PrunableWeight>();
+        if (!kept.keepAllLight && !kept.keepLight.has(iconName)) drop.add("light");
+        if (!kept.keepAllThin && !kept.keepThin.has(iconName)) drop.add("thin");
+        if (drop.size === 0) return null;
+        const next = prunePhosphorDefCode(code, drop);
+        if (next === code) return null;
+        return { code: next, map: null };
+      },
     },
   };
 }

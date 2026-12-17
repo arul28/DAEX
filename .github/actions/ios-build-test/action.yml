@@ -102,7 +102,7 @@ runs:
         COLD: ${{ inputs.cold }}
       run: |
         set -euo pipefail
-        prefix="ios-dd-v1-$XCODE_BUILD-"
+        prefix="ios-dd-v2-$XCODE_BUILD-"
         key="$prefix$GITHUB_SHA"
         if [[ "$COLD" == "true" ]]; then key="$key-cold-$GITHUB_RUN_ID"; fi
         echo "prefix=$prefix" >> "$GITHUB_OUTPUT"
@@ -207,6 +207,15 @@ runs:
         # shows the errors, a warning count and the timing summary.
         log="$RUNNER_TEMP/ios-build.log"
         status=0
+        # Whole-module compilation at -Onone parses the 444K-line ADE module
+        # once instead of ~30 times across singlefile batches (eliminating
+        # SwiftEmitModule entirely, ~4.7x fewer Swift frontend CPU-seconds).
+        # Turning off Previews, Debug Dylib, and DWARF debug info (-gnone via
+        # xcconfig so SDK-conditional OTHER_SWIFT_FLAGS keep inheriting) skips
+        # __preview.dylib / .debug.dylib thunks and shrinks the cached build
+        # folder without altering testability or SDK compilation conditions.
+        ci_xcconfig="$RUNNER_TEMP/ios-ci.xcconfig"
+        printf 'OTHER_SWIFT_FLAGS = $(inherited) -gnone\n' > "$ci_xcconfig"
         # shellcheck disable=SC2086 # the package flags are separate words
         (cd apps/ios && xcodebuild \
           -project ADE.xcodeproj \
@@ -218,7 +227,15 @@ runs:
           -skipMacroValidation \
           -skipPackagePluginValidation \
           -showBuildTimingSummary \
+          -xcconfig "$ci_xcconfig" \
           COMPILER_INDEX_STORE_ENABLE=NO \
+          ONLY_ACTIVE_ARCH=YES \
+          ENABLE_PREVIEWS=NO \
+          ENABLE_DEBUG_DYLIB=NO \
+          GCC_GENERATE_DEBUGGING_SYMBOLS=NO \
+          DEBUG_INFORMATION_FORMAT= \
+          SWIFT_COMPILATION_MODE=wholemodule \
+          SWIFT_OPTIMIZATION_LEVEL=-Onone \
           build-for-testing 2>&1) \
           | perl -MPOSIX -ne 'BEGIN { $| = 1 } print strftime("%H:%M:%S ", localtime), $_' > "$log" || status=$?
         echo "Warnings: $(grep -c ': warning: ' "$log" || true)"
@@ -369,6 +386,7 @@ runs:
           --jq '.actions_caches[]
             | select(.ref == "refs/heads/main" and .created_at < env.KEPT_AT and
                 (((.key | startswith(env.DD_PREFIX)) and .key != env.KEEP_DD)
+                 or (.key | startswith("ios-dd-v1-"))
                  or (env.SPM_LISTED == "true" and (.key | startswith("spm-v1-")) and .key != env.KEEP_SPM)))
             | "\(.id) \(.key)"' > "$RUNNER_TEMP/ios-stale-caches.txt"; then
           echo "::warning::Could not list the cache entries; nothing deleted."

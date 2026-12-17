@@ -1,8 +1,8 @@
 import { defineConfig, type Plugin } from "vite";
-import react from "@vitejs/plugin-react";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { adeReactPlugins } from "./vite.reactCompiler";
 import { sceneThreePlugin } from "./vite.sceneThree";
 import { startupReport } from "./vite.startupReport";
 import { phosphorPrunePlugin } from "./vite.phosphorPrune";
@@ -231,17 +231,26 @@ if (posthogProjectToken && !/^phc_[A-Za-z0-9_-]{8,}$/.test(posthogProjectToken))
   throw new Error("VITE_POSTHOG_PROJECT_TOKEN must be a public PostHog project token (phc_…).");
 }
 
-export default defineConfig({
+export default defineConfig(({ command }) => ({
   root: "src/renderer",
   base: "/",
-  plugins: [
-    react({
-      babel: {
-        plugins: [
-          ["babel-plugin-react-compiler", { target: "18" }],
-        ],
+  resolve: {
+    alias: [
+      // `@lobehub/icons` only imports `Center` and `Flexbox` from `@lobehub/ui`,
+      // whose root barrel crawls ~14,000 dead modules (antd, lucide-react, all Lobe icons).
+      {
+        find: /^@lobehub\/ui$/,
+        replacement: path.resolve(__dirname, "node_modules/@lobehub/ui/es/Flex/index.mjs"),
       },
-    }),
+      // `IconAvatar` only reads `useThemeMode().isDarkMode` (default `false` with no ThemeProvider).
+      {
+        find: /^antd-style$/,
+        replacement: path.resolve(__dirname, "vite.antdStyleStub.ts"),
+      },
+    ],
+  },
+  plugins: [
+    ...adeReactPlugins(command),
     webClientDevEntry(),
     devTestSession(),
     cloudflarePagesOutput(),
@@ -447,4 +456,4 @@ export default defineConfig({
       },
     }
   }
-});
+}));

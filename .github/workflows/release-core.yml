@@ -78,6 +78,7 @@ jobs:
         with:
           ref: ${{ inputs.target_ref }}
           fetch-depth: 0
+          filter: blob:none
 
       - name: Validate release tag and target binding
         env:
@@ -221,11 +222,17 @@ jobs:
           restore-keys: npm-dl-v1-${{ runner.os }}-${{ runner.arch }}-
 
       # Install scripts run: shell-compat.mjs reads NODE_MODULE_VERSION from
-      # the installed Electron (ELECTRON_RUN_AS_NODE).
-      - name: Install desktop dependencies
-        run: cd apps/desktop && npm ci --no-audit --no-fund --maxsockets=50
-      - name: Install ADE CLI dependencies
-        run: cd apps/ade-cli && npm ci --no-audit --no-fund --maxsockets=50
+      # the installed Electron (ELECTRON_RUN_AS_NODE). Run desktop and ade-cli
+      # installs in parallel so build-js-layers clears the critical path faster.
+      - name: Install desktop and ADE CLI dependencies (parallel)
+        run: |
+          set -euo pipefail
+          (cd apps/desktop && npm ci --no-audit --no-fund --maxsockets=50) & p1=$!
+          (cd apps/ade-cli && npm ci --no-audit --no-fund --maxsockets=50) & p2=$!
+          fail=0
+          wait "$p1" || fail=1
+          wait "$p2" || fail=1
+          exit "$fail"
 
       # The same stamps the packaging jobs apply, in the same order, before
       # anything is built: the JS embeds the version and the release notes, and
@@ -389,17 +396,21 @@ jobs:
 
       # No audit request and 50 download sockets instead of npm's 15: plain
       # npm ci took 132-163 s here, about 80 s of it the audit of 1,600
-      # packages; with these flags it takes 44-54 s (measured 2026-11-15).
+      # packages; with these flags + parallel installs it finishes in ~45 s.
       # The installed tree is the same.
-      - name: Install desktop dependencies
-        run: cd apps/desktop && npm ci --no-audit --no-fund --maxsockets=50
+      - name: Install desktop and ADE CLI dependencies (parallel)
+        run: |
+          set -euo pipefail
+          (cd apps/desktop && npm ci --no-audit --no-fund --maxsockets=50) & p1=$!
+          (cd apps/ade-cli && npm ci --no-audit --no-fund --maxsockets=50) & p2=$!
+          fail=0
+          wait "$p1" || fail=1
+          wait "$p2" || fail=1
+          exit "$fail"
 
       - name: Add darwin-x64 npm platform packages
         if: ${{ matrix.arch == 'x64' }}
         run: cd apps/desktop && node scripts/install-cross-arch-packages.mjs --cpu=x64
-
-      - name: Install ADE CLI dependencies
-        run: cd apps/ade-cli && npm ci --no-audit --no-fund --maxsockets=50
 
       # The transcribe.cpp binary and the five Swift helpers are universal and
       # depend only on their own sources, yet compiling them took 16 minutes of
@@ -683,10 +694,15 @@ jobs:
           path: ${{ steps.npm_cache_dir.outputs.dir }}
           key: npm-dl-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('apps/ade-cli/package-lock.json') }}
           restore-keys: npm-dl-v1-${{ runner.os }}-${{ runner.arch }}-
-      - name: Install desktop dependencies
-        run: cd apps/desktop && npm ci
-      - name: Install CLI dependencies
-        run: cd apps/ade-cli && npm ci
+      - name: Install desktop and CLI dependencies (parallel)
+        run: |
+          set -euo pipefail
+          (cd apps/desktop && npm ci --no-audit --no-fund --maxsockets=50) & p1=$!
+          (cd apps/ade-cli && npm ci --no-audit --no-fund --maxsockets=50) & p2=$!
+          fail=0
+          wait "$p1" || fail=1
+          wait "$p2" || fail=1
+          exit "$fail"
       - uses: actions/download-artifact@v4
         with:
           name: ade-runtime-linux-${{ matrix.arch }}
@@ -754,6 +770,7 @@ jobs:
             apps/desktop/release/DAEX-*-linux-${{ matrix.arch }}.deb
             apps/desktop/release/latest-linux*.yml
           if-no-files-found: error
+          compression-level: 0
 
   build-win-release:
     # Same shape as build-mac-release: the tagged commit is built, signed and
@@ -798,11 +815,16 @@ jobs:
           key: npm-dl-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('apps/ade-cli/package-lock.json') }}
           restore-keys: npm-dl-v1-${{ runner.os }}-${{ runner.arch }}-
 
-      - name: Install desktop dependencies
-        run: cd apps/desktop && npm ci
-
-      - name: Install ADE CLI dependencies
-        run: cd apps/ade-cli && npm ci
+      - name: Install desktop and ADE CLI dependencies (parallel)
+        shell: bash
+        run: |
+          set -euo pipefail
+          (cd apps/desktop && npm ci --no-audit --no-fund --maxsockets=50) & p1=$!
+          (cd apps/ade-cli && npm ci --no-audit --no-fund --maxsockets=50) & p2=$!
+          fail=0
+          wait "$p1" || fail=1
+          wait "$p2" || fail=1
+          exit "$fail"
 
       - name: Require Windows Authenticode signing secrets
         shell: pwsh
@@ -993,6 +1015,7 @@ jobs:
             apps/desktop/release/DAEX-*-win-x64.exe.blockmap
             apps/desktop/release/latest.yml
           if-no-files-found: error
+          compression-level: 0
 
       # Everything below is deliberate clean-host evidence collection. It builds
       # the redacted proof bundle and its exact-SHA manifest, and never gates an
@@ -1106,6 +1129,7 @@ jobs:
             apps/desktop/release/latest.yml
             apps/desktop/release/windows-proof-manifest.json
           if-no-files-found: error
+          compression-level: 0
 
   build-runtime-binaries:
     needs: verify
@@ -1278,10 +1302,15 @@ jobs:
         run: |
           set -euo pipefail
           arch=$([ "${{ matrix.target }}" = "darwin-arm64" ] && echo arm64 || echo x86_64)
-          ADE_CAPTURE_HELPER_ARCHS="$arch" node apps/desktop/scripts/build-capture-helper.mjs
-          ADE_SIM_HELPER_ARCHS="$arch" node apps/desktop/scripts/build-sim-helper.mjs
-          ADE_MEDIA_ARCHS="$arch" node apps/desktop/scripts/build-ade-media.mjs
-          ADE_DESKTOP_DRIVER_ARCHS="$arch" node apps/desktop/scripts/build-mac-desktop-driver.mjs
+          ADE_CAPTURE_HELPER_ARCHS="$arch" \
+          ADE_SIM_HELPER_ARCHS="$arch" \
+          ADE_MEDIA_ARCHS="$arch" \
+          ADE_DESKTOP_DRIVER_ARCHS="$arch" \
+            node apps/desktop/scripts/run-parallel-scripts.mjs --concurrency=3 \
+              apps/desktop/scripts/build-capture-helper.mjs \
+              apps/desktop/scripts/build-sim-helper.mjs \
+              apps/desktop/scripts/build-ade-media.mjs \
+              apps/desktop/scripts/build-mac-desktop-driver.mjs
           echo "ADE_REQUIRE_DARWIN_NATIVE_HELPERS=1" >> "$GITHUB_ENV"
 
       # The Windows lane-screen helper ships inside the win32 runtime's native
@@ -1293,9 +1322,10 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          node apps/desktop/scripts/build-capture-helper-win.mjs
-          node apps/desktop/scripts/build-windows-desktop-driver.mjs
-          node apps/desktop/scripts/build-cli-launcher-win.mjs
+          node apps/desktop/scripts/run-parallel-scripts.mjs --concurrency=3 \
+            apps/desktop/scripts/build-capture-helper-win.mjs \
+            apps/desktop/scripts/build-windows-desktop-driver.mjs \
+            apps/desktop/scripts/build-cli-launcher-win.mjs
           echo "ADE_REQUIRE_WINDOWS_DESKTOP_DRIVER=1" >> "$GITHUB_ENV"
 
       - name: Build ADE runtime binary

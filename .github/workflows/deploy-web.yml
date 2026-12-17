@@ -21,6 +21,8 @@ on:
       - "apps/desktop/src/renderer/**"
       - "apps/desktop/src/shared/**"
       - "apps/desktop/vite.webclient.config.ts"
+      - "apps/desktop/vite.*.ts"
+      - "apps/desktop/vite.*.mjs"
       - "apps/account-directory/**"
       - "apps/webhook-relay/**"
       - "apps/tunnel-relay/**"
@@ -94,6 +96,8 @@ jobs:
               - "apps/desktop/src/renderer/**"
               - "apps/desktop/src/shared/**"
               - "apps/desktop/vite.webclient.config.ts"
+              - "apps/desktop/vite.*.ts"
+              - "apps/desktop/vite.*.mjs"
             account-directory:
               - "apps/account-directory/**"
               - "package-lock.json"
@@ -121,8 +125,28 @@ jobs:
         with:
           node-version: 24
       # Wrangler is pinned at the root. The public site has its own lockfile.
-      - run: npm ci
-      - run: npm --prefix apps/web ci
+      - name: Restore workers node_modules cache
+        id: cache_workers
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            node_modules
+            apps/account-directory/node_modules
+            apps/password-key-service/node_modules
+            apps/push-relay/node_modules
+            apps/tunnel-relay/node_modules
+            apps/webhook-relay/node_modules
+          key: nm-workers-v1-${{ runner.os }}-${{ hashFiles('package-lock.json') }}
+      - if: steps.cache_workers.outputs.cache-hit != 'true'
+        run: npm ci --no-audit --no-fund --maxsockets=50
+      - name: Restore web node_modules cache
+        id: cache_web
+        uses: actions/cache/restore@v4
+        with:
+          path: apps/web/node_modules
+          key: nm-web-v1-${{ runner.os }}-${{ hashFiles('apps/web/package-lock.json') }}
+      - if: steps.cache_web.outputs.cache-hit != 'true'
+        run: npm --prefix apps/web ci --no-audit --no-fund --maxsockets=50
       - name: Build the public site
         env:
           VITE_POSTHOG_PROJECT_TOKEN: ${{ secrets.ADE_POSTHOG_PROJECT_TOKEN }}
@@ -162,7 +186,7 @@ jobs:
         uses: ./.github/actions/restore-core-node-modules
       - name: Install desktop dependencies
         if: steps.nm_core.outputs.cache-hit != 'true'
-        run: cd apps/desktop && npm ci
+        run: cd apps/desktop && npm ci --no-audit --no-fund --maxsockets=50
       - name: Build web client
         env:
           ADE_BUILD_SOURCEMAPS: "1"
@@ -219,8 +243,21 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 24
-      # The Workers are one npm workspace; this installs it from the root lockfile.
-      - run: npm ci
+      # The Workers are one npm workspace; restore from ci.yml's cache when warm.
+      - name: Restore workers node_modules cache
+        id: cache_workers
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            node_modules
+            apps/account-directory/node_modules
+            apps/password-key-service/node_modules
+            apps/push-relay/node_modules
+            apps/tunnel-relay/node_modules
+            apps/webhook-relay/node_modules
+          key: nm-workers-v1-${{ runner.os }}-${{ hashFiles('package-lock.json') }}
+      - if: steps.cache_workers.outputs.cache-hit != 'true'
+        run: npm ci --no-audit --no-fund --maxsockets=50
       # The two parts of `npm run deploy:production`; see the top of this file.
       - name: Check deploy config and apply D1 migrations
         run: cd apps/account-directory && npm run deploy:production:prepare
@@ -254,7 +291,20 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 24
-      - run: npm ci
+      - name: Restore workers node_modules cache
+        id: cache_workers
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            node_modules
+            apps/account-directory/node_modules
+            apps/password-key-service/node_modules
+            apps/push-relay/node_modules
+            apps/tunnel-relay/node_modules
+            apps/webhook-relay/node_modules
+          key: nm-workers-v1-${{ runner.os }}-${{ hashFiles('package-lock.json') }}
+      - if: steps.cache_workers.outputs.cache-hit != 'true'
+        run: npm ci --no-audit --no-fund --maxsockets=50
       # The two parts of `npm run deploy`; see the top of this file.
       - name: Apply D1 migrations
         run: cd apps/webhook-relay && npm run deploy:prepare
@@ -286,7 +336,20 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 24
-      - run: npm ci
+      - name: Restore workers node_modules cache
+        id: cache_workers
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            node_modules
+            apps/account-directory/node_modules
+            apps/password-key-service/node_modules
+            apps/push-relay/node_modules
+            apps/tunnel-relay/node_modules
+            apps/webhook-relay/node_modules
+          key: nm-workers-v1-${{ runner.os }}-${{ hashFiles('package-lock.json') }}
+      - if: steps.cache_workers.outputs.cache-hit != 'true'
+        run: npm ci --no-audit --no-fund --maxsockets=50
       - name: Deploy Worker
         run: cd apps/tunnel-relay && ../../scripts/ci/retry-cloudflare.sh npm run deploy -- --tag "$GITHUB_SHA" --message "main $GITHUB_SHA" --var "SENTRY_RELEASE:$SENTRY_RELEASE" --var "POSTHOG_LOGS_TOKEN:${{ secrets.ADE_POSTHOG_PROJECT_TOKEN }}" --upload-source-maps
       - name: Upload source maps to Sentry
@@ -341,7 +404,20 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 24
-      - run: npm ci
+      - name: Restore workers node_modules cache
+        id: cache_workers
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            node_modules
+            apps/account-directory/node_modules
+            apps/password-key-service/node_modules
+            apps/push-relay/node_modules
+            apps/tunnel-relay/node_modules
+            apps/webhook-relay/node_modules
+          key: nm-workers-v1-${{ runner.os }}-${{ hashFiles('package-lock.json') }}
+      - if: steps.cache_workers.outputs.cache-hit != 'true'
+        run: npm ci --no-audit --no-fund --maxsockets=50
       - run: cd apps/password-key-service && ../../scripts/ci/retry-cloudflare.sh npm run deploy
 
   push-relay:
@@ -357,7 +433,20 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 24
-      - run: npm ci
+      - name: Restore workers node_modules cache
+        id: cache_workers
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            node_modules
+            apps/account-directory/node_modules
+            apps/password-key-service/node_modules
+            apps/push-relay/node_modules
+            apps/tunnel-relay/node_modules
+            apps/webhook-relay/node_modules
+          key: nm-workers-v1-${{ runner.os }}-${{ hashFiles('package-lock.json') }}
+      - if: steps.cache_workers.outputs.cache-hit != 'true'
+        run: npm ci --no-audit --no-fund --maxsockets=50
       # Not retried: deploy:ci also applies D1 migrations and triggers and
       # runs the auth smoke checks in one script.
       - name: Mint Clerk smoke tokens and deploy Worker
