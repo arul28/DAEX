@@ -413,6 +413,7 @@ struct MachineDesktopViewerSheet: View {
           ForEach(options.resolutions, id: \.self) { Text($0 == "fit" ? "Fit" : $0) }
         }
         .pickerStyle(.menu)
+        .adeMenuHold()
         .labelsHidden()
         .fixedSize()
         .frame(minHeight: 44)

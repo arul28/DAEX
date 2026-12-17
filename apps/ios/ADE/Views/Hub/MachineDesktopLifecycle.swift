@@ -102,12 +102,6 @@ struct MachineDesktopStreamPolicy: Equatable {
     return .start
   }
 
-  /// Marks the stream as no longer running after a host-side encoder pause so a
-  /// subsequent restart can re-subscribe cleanly.
-  mutating func noteStreamStopped() {
-    streamRunning = false
-  }
-
   @discardableResult
   mutating func teardown() -> Bool {
     guard !tornDown else { return false }
@@ -270,6 +264,7 @@ private struct MachineDesktopSessionStatusReply: Decodable {
 final class MachineDesktopPlayerController: ObservableObject {
   let target: MachineDesktopTarget
   let isPrivate: Bool
+  private let canConfirmEmptyDisplay: Bool
   let name: String
   let routingKey: String
   let service: SyncService
@@ -299,21 +294,18 @@ final class MachineDesktopPlayerController: ObservableObject {
   private var endedCheckTask: Task<Void, Never>?
   private var exitTask: Task<Void, Never>?
 
-  init(target: MachineDesktopTarget, isPrivate: Bool, name: String, routingKey: String, service: SyncService) {
+  init(target: MachineDesktopTarget, desktop: MachineDisplaySession, name: String, routingKey: String, service: SyncService) {
     self.target = target
-    self.isPrivate = isPrivate
+    self.isPrivate = desktop.kind == "private"
+    self.canConfirmEmptyDisplay = desktop.platform == "darwin"
     self.name = name
     self.routingKey = routingKey
     self.service = service
     self.hostConnected = target.host.connected(service)
-    let subscriptionId = workLiveStreamSubscriptionId(
-      deviceId: service.deviceId,
-      kind: "machine-desktop",
-      laneId: target.id
-    )
+    // A closed player may still have an unsubscribe in flight on this socket.
     self.session = MacDesktopLiveSession(
       laneId: routingKey,
-      subscriptionId: subscriptionId,
+      subscriptionId: UUID().uuidString,
       viewerLabel: MacDesktopLiveSession.defaultViewerLabel(),
       hostName: name,
       machineDesktop: target
@@ -369,6 +361,7 @@ final class MachineDesktopPlayerController: ObservableObject {
 
   func reconnect() async {
     guard isStreamActive, !policy.tornDown else { return }
+    endedCheckTask?.cancel()
     await session.reconnect(using: service)
   }
 
@@ -567,7 +560,7 @@ final class MachineDesktopPlayerController: ObservableObject {
   }
 
   private func handleSessionPhase(_ phase: MacDesktopLiveSession.Phase) {
-    guard case .ended(let reason, _) = phase else { return }
+    guard phase == session.phase, case .ended(let reason, let message) = phase else { return }
     guard !stoppingByUser, !policy.tornDown else { return }
     if reason == "display_destroyed" || reason == "target_lost" || reason == "revoked" {
       finishHostEnded()
@@ -584,25 +577,19 @@ final class MachineDesktopPlayerController: ObservableObject {
         guard !Task.isCancelled, !self.stoppingByUser, !self.policy.tornDown else { return }
         let reply = try self.service.decode(raw, as: MachineDesktopSessionStatusReply.self)
         if reply.sessionId == self.target.id, reply.state == "running" {
-          self.policy.noteStreamStopped()
-          if self.isStreamActive {
-            self.evaluateLifecycle()
-          }
+          self.session.recoverStoppedStream(message)
           return
         }
         self.finishHostEnded()
       } catch {
         guard !Task.isCancelled, !self.stoppingByUser, !self.policy.tornDown else { return }
         let code = (error as NSError).userInfo["ADEErrorCode"] as? String
-        if code == "MACHINE_DESKTOP_SESSION_NOT_FOUND" {
+        switch code {
+        case "MACHINE_DESKTOP_SESSION_NOT_FOUND", "MACHINE_DESKTOP_PHYSICAL_NOT_ALLOWED",
+             "MACHINE_DESKTOP_PHYSICAL_UNSUPPORTED", "forbidden_command":
           self.finishHostEnded()
-          return
-        }
-        // Transient RPC/network failure: keep the viewer mounted and let
-        // stream policy restart once connected.
-        self.policy.noteStreamStopped()
-        if self.isStreamActive {
-          self.evaluateLifecycle()
+        default:
+          self.session.recoverStoppedStream(error.localizedDescription)
         }
       }
     }
@@ -644,24 +631,14 @@ final class MachineDesktopPlayerController: ObservableObject {
 
   private func fetchOpenWindows() async -> [MachineDesktopWindowInfo]? {
     guard currentRoute().isConnected else { return nil }
-    let target = target
-    let service = service
-    return await withTaskGroup(of: [MachineDesktopWindowInfo]?.self) { group in
-      group.addTask { @MainActor in
-        do {
-          let raw = try await target.call("windows", using: service)
-          return try service.decode(raw, as: MachineDesktopWindowsReply.self).windows
-        } catch {
-          return nil
-        }
-      }
-      group.addTask {
-        try? await Task.sleep(for: .seconds(2))
-        return nil
-      }
-      let first = await group.next() ?? nil
-      group.cancelAll()
-      return first
+    do {
+      let raw = try await target.call("windows", using: service)
+      let windows = try service.decode(raw, as: MachineDesktopWindowsReply.self).windows
+      // A headless seat can have running apps without visible windows. Keep
+      // app names when available, but never infer it is safe to kill the seat.
+      return windows.isEmpty && !canConfirmEmptyDisplay ? nil : windows
+    } catch {
+      return nil
     }
   }
 

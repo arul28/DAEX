@@ -63,7 +63,7 @@ private var adeCurrentAppIsBetaTrack: Bool {
 
 extension SettingsMachine {
   /// Show the trailing Beta tag only when this computer is on Beta and the
-  /// iOS app itself is not on Beta (or when its install is explicitly Beta).
+  /// iOS app itself is not on Beta. Otherwise keep the inline install label.
   var showsTrailingBetaTag: Bool {
     let machineIsBeta = runsBeta || install == AccountMachineInstallChannel.beta.displayName
     return machineIsBeta && !adeCurrentAppIsBetaTrack
@@ -73,7 +73,7 @@ extension SettingsMachine {
   /// Plain Beta uses the trailing warning tag instead of repeating inline.
   var inlineInstallTag: String? {
     guard let tag = installTag else { return nil }
-    if tag.caseInsensitiveCompare("Beta") == .orderedSame { return nil }
+    if showsTrailingBetaTag, tag.caseInsensitiveCompare("Beta") == .orderedSame { return nil }
     return tag
   }
 }

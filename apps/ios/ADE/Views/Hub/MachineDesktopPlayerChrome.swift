@@ -78,11 +78,11 @@ struct MachineDesktopVerticalRail: View {
           .accessibilityLabel("Screen locked")
       }
 
-      if model.isPlaying && model.canControl {
+      if model.isControlling || (model.isPlaying && model.canControl) {
         verticalWatchControlSwitch(tight: tight)
       }
 
-      if model.isControlling {
+      if model.isControlling && model.isPlaying {
         Rectangle()
           .fill(Color.white.opacity(0.10))
           .frame(width: 24, height: 0.5)
@@ -273,7 +273,7 @@ struct MachineDesktopLaptopStrip: View {
 
       MachineDesktopSwitchDisplayButton(disabled: model.actionBusy, action: model.onSwitchDisplay)
       Spacer(minLength: 4)
-      if model.isPlaying && model.canControl {
+      if model.isControlling || (model.isPlaying && model.canControl) {
         MachineDesktopWatchControlPill(model: model)
       }
 
@@ -351,7 +351,7 @@ struct MachineDesktopHorizontalBar: View {
 
       MachineDesktopSwitchDisplayButton(disabled: model.actionBusy, action: model.onSwitchDisplay)
 
-      if model.isPlaying && model.canControl {
+      if model.isControlling || (model.isPlaying && model.canControl) {
         MachineDesktopWatchControlPill(model: model)
       }
 

@@ -388,8 +388,7 @@ struct MacDesktopZoomMapping: Equatable {
   }
 }
 
-// `MacDesktopDeckLayout` lives alongside `MacDesktopInputDeck` in
-// `MacDesktopInputDeck.swift`.
+// `MacDesktopDeckLayout` lives in `MacDesktopTakeoverStage.swift`.
 
 
 // MARK: - Keys and shortcuts

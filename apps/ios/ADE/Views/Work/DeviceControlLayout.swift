@@ -101,7 +101,7 @@ struct DeviceControlLayout: Equatable {
 
     // Expanded wide / folded Control Center (Duo flat landscape, Book, Laptop, iPad).
     if prefersControlCenter, showsControls || typing {
-      if let halves = halves(of: usable, fold: fold) {
+      if let halves = halves(of: usable, fold: fold), halves.controls.width >= minControlCenterWidth {
         let isStacked = fold.isStacked
         // Fit to the entire page up to the fold. Only the controls need
         // space for the system bars.

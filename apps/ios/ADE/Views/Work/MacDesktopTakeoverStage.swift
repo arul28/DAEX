@@ -166,7 +166,7 @@ struct MacDesktopTakeoverStage<ControlHalfHeader: View, WatchingControlHalf: Vie
     #if DEBUG
     if let previewControlling { return previewControlling }
     #endif
-    return lease.controlling
+    return lease.controlling && (lease.machineDesktop == nil || session.phase == .live)
   }
 
   private var isPreview: Bool {
@@ -264,6 +264,7 @@ struct MacDesktopTakeoverStage<ControlHalfHeader: View, WatchingControlHalf: Vie
     }
     .sheet(isPresented: $composingText) {
       DesktopTextSheet { text in
+        guard controlling else { return }
         input.latched = []
         input.send(.type(text))
       }
@@ -286,6 +287,7 @@ struct MacDesktopTakeoverStage<ControlHalfHeader: View, WatchingControlHalf: Vie
           composingText = true
         }
       )
+      .disabled(!controlling)
       .presentationDetents([.medium, .large])
     }
     .background {
@@ -477,9 +479,13 @@ struct MacDesktopTakeoverStage<ControlHalfHeader: View, WatchingControlHalf: Vie
 
   private func configureLiveInput() {
     let machineDesktop = lease.machineDesktop
-    input.configure(laneId: laneId, holder: lease) { lane, call in
+    input.configure(laneId: laneId, holder: lease) { [weak session] lane, call in
       let service = SyncMenuSafePublisher.shared.service
       if let machineDesktop {
+        // A menu action or queued key can race the SwiftUI phase update.
+        // Allow only cleanup while the picture is unavailable.
+        let kind = call["kind"] as? String
+        guard session?.phase == .live || kind == "mouseUp" || kind == "releaseInput" else { return }
         try await machineDesktop.input(call, using: service)
       } else {
         try await service.macDesktopInput(laneId: lane, call: call)
@@ -504,9 +510,16 @@ struct MacDesktopTakeoverStage<ControlHalfHeader: View, WatchingControlHalf: Vie
       }
     } else {
       controlEntryFlash = false
-      input.reset()
+      if lease.machineDesktop != nil && lease.controlling {
+        // Keep the heartbeat alive through an encoder restart, but lift
+        // held buttons and suspend input until the next visible frame.
+        input.suspendInput()
+      } else {
+        input.reset()
+      }
       keyboardBinding.wrappedValue = false
       shortcutsBinding.wrappedValue = false
+      composingText = false
       hardwareFocus = false
     }
   }

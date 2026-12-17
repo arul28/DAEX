@@ -316,6 +316,9 @@ struct WorkToolsSheet: View {
     // front: leaving either changes the key, which cancels the poll.
     .task(id: livePollKey) { await pollLiveFrames() }
     .onChange(of: livePollKey) { _, _ in stopBrowserInput() }
+    .onChange(of: scenePhase) { _, phase in
+      if phase == .inactive { browserInput.cancelAll() }
+    }
     .onDisappear { stopBrowserInput() }
     .onDisappear { sendPendingTabClosesNow(laneId: laneId) }
     .onChange(of: laneId) { previousLaneId, _ in
@@ -480,6 +483,10 @@ struct WorkToolsSheet: View {
       browserEmptyState
     } else if supportsLiveBrowser, !previewTabCloseOnlyFixture {
       browserConnectingState
+        .preference(
+          key: DuoPaneHeaderActionsKey.self,
+          value: usesBrowserHeader ? DuoPaneHeaderActions(content: AnyView(connectingToolbar), replacesTitle: true) : nil
+        )
         .onGeometryChange(for: CGSize.self) { $0.size } action: { size in
           if abs(contentWidth - size.width) >= 1 { contentWidth = size.width }
           if abs(visibleHeight - size.height) >= 1 { visibleHeight = size.height }
@@ -494,6 +501,8 @@ struct WorkToolsSheet: View {
     Group {
       if let liveFrame, let tabId = liveTabId, liveFrameTabId == tabId {
         browserViewer(liveFrame, tabId: tabId, isExpandedBinding: $browserExpanded, isCover: true)
+          // Let the picture reach the bottom, but keep typing controls clear of the home indicator.
+          .ignoresSafeArea(.container, edges: browserInControl ? [] : .bottom)
       } else {
         VStack(spacing: 12) {
           ProgressView()
@@ -582,45 +591,10 @@ struct WorkToolsSheet: View {
   /// Shown briefly while the desktop starts capturing the first live frame.
   private var browserConnectingState: some View {
     VStack(spacing: 0) {
-      HStack(spacing: 8) {
-        HStack(spacing: 6) {
-          ProgressView()
-            .controlSize(.mini)
-          Text(visibleTabs.first { $0.id == liveTabId }?.url.flatMap { URL(string: $0)?.host } ?? "Connecting…")
-            .font(.caption.weight(.medium))
-            .foregroundStyle(ADEColor.textSecondary)
-            .lineLimit(1)
-            .truncationMode(.middle)
-          Spacer(minLength: 0)
-        }
-        .padding(.horizontal, 10)
-        .frame(height: 32)
-        .background(ADEKit.track, in: Capsule())
-
-        Button {
-          ADEHaptics.light()
-          browserTabsSheetPresented = true
-        } label: {
-          HStack(spacing: 3) {
-            Image(systemName: "square.on.square")
-              .font(.system(size: 13, weight: .medium))
-            Text("\(visibleTabs.count)")
-              .font(.caption.weight(.semibold))
-              .monospacedDigit()
-          }
-          .foregroundStyle(ADEColor.textPrimary)
-          .frame(minWidth: 44, minHeight: 44)
-          .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel("Browser tabs")
+      if !usesBrowserHeader {
+        connectingToolbar
+        Rectangle().fill(ADEFlat.hairline).frame(height: pixelLength)
       }
-      .padding(.horizontal, 8)
-      .frame(height: 44)
-      Rectangle()
-        .fill(ADEFlat.hairline)
-        .frame(height: pixelLength)
-
       if let frame {
         ZStack(alignment: .top) {
           Color.black
@@ -642,6 +616,43 @@ struct WorkToolsSheet: View {
       }
     }
     .frame(maxWidth: .infinity, maxHeight: .infinity)
+  }
+
+  private var connectingToolbar: some View {
+    HStack(spacing: 8) {
+      HStack(spacing: 6) {
+        ProgressView()
+          .controlSize(.mini)
+        Text(visibleTabs.first { $0.id == liveTabId }?.url.flatMap { URL(string: $0)?.host } ?? "Connecting…")
+          .font(.caption.weight(.medium))
+          .foregroundStyle(ADEColor.textSecondary)
+          .lineLimit(1)
+          .truncationMode(.middle)
+        Spacer(minLength: 0)
+      }
+      .padding(.horizontal, 10)
+      .frame(height: 32)
+      .background(ADEKit.track, in: Capsule())
+      Button {
+        ADEHaptics.light()
+        browserTabsSheetPresented = true
+      } label: {
+        HStack(spacing: 3) {
+          Image(systemName: "square.on.square")
+            .font(.system(size: 13, weight: .medium))
+          Text("\(visibleTabs.count)")
+            .font(.caption.weight(.semibold))
+            .monospacedDigit()
+        }
+        .foregroundStyle(ADEColor.textPrimary)
+        .frame(minWidth: 44, minHeight: 44)
+        .contentShape(Rectangle())
+      }
+      .buttonStyle(.plain)
+      .accessibilityLabel("Browser tabs")
+    }
+    .padding(.horizontal, usesBrowserHeader ? 0 : 8)
+    .frame(height: 44)
   }
 
   /// Clean flat empty state when no tabs are open in this lane.
@@ -1275,7 +1286,9 @@ struct WorkToolsSheet: View {
   /// Identity of the live poll. Nil — no poll — when this is not the browser,
   /// the host cannot serve frames, the app is not in front, or there is no tab.
   private var livePollKey: String? {
-    guard tool == .browser, scenePhase == .active, supportsLiveBrowser, let liveTabId else { return nil }
+    // A brief inactive interval while folding shouldn't hand an agent's
+    // tab back. Backgrounding still ends the watch and releases control.
+    guard tool == .browser, scenePhase != .background, supportsLiveBrowser, let liveTabId else { return nil }
     return "\(laneId)|\(liveTabId)"
   }
 
@@ -1374,7 +1387,7 @@ struct WorkToolsSheet: View {
           laneId: laneId,
           maxWidth: Self.liveFrameMaxWidth,
           viewport: askedViewport,
-          ifNoneMatchCapturedAt: liveFrameTabId == tabId && liveFrame != nil ? displayedAt : nil
+          ifNoneMatchCapturedAt: !isVerifyingViewport && liveFrameTabId == tabId && liveFrame != nil ? displayedAt : nil
         )
         guard !Task.isCancelled else { return }
         var image: UIImage?
@@ -1382,6 +1395,8 @@ struct WorkToolsSheet: View {
           image = await Task.detached(priority: .userInitiated) { workToolsDecodeLiveFrame(dataUrl) }.value
           guard !Task.isCancelled else { return }
         }
+        // A toggle can supersede a frame while it is in flight or decoding.
+        guard requestChangeId == browserViewportChangeId else { continue }
         if let answer, answer.tabId != tabId { dropLiveFrame(); return }
         let unchanged = answer?.unchanged == true && displayedAt != nil &&
           answer?.frameCapturedAt == displayedAt && liveFrameTabId == tabId && liveFrame != nil
@@ -1413,6 +1428,11 @@ struct WorkToolsSheet: View {
         if Date().timeIntervalSince(lastFrameAt) > Self.liveFrameStaleAfter { dropLiveFrame() }
         delay = Self.liveFrameRetryDelay
       }
+      if case .applying = browserViewportState,
+         let requestedAt = browserViewportRequestedAt,
+         Date().timeIntervalSince(requestedAt) >= Self.viewportVerifyTimeout {
+        browserViewportState = .blocked("No new picture yet. Try reloading the tab.")
+      }
       let wait = delay - (ContinuousClock.now - started)
       if wait > .zero { try? await Task.sleep(for: wait) }
     }
@@ -1437,18 +1457,8 @@ struct WorkToolsSheet: View {
     }
     if askedViewport != nil {
       if answer.viewportApplied == true {
-        if case .applying = browserViewportState {
-          // Wait for a newly decoded frame after the host cleared its cached frame
-          // so we never report "Showing Phone/Desktop" over a stale picture.
-          if receivedFreshFrame {
-            browserViewportState = .applied(isPhone: targetPhone)
-          } else if let requestedAt = browserViewportRequestedAt,
-                    Date().timeIntervalSince(requestedAt) >= Self.viewportVerifyTimeout {
-            browserViewportState = .applied(isPhone: targetPhone)
-          }
-        } else {
-          browserViewportState = .applied(isPhone: targetPhone)
-        }
+        // A host acknowledgement alone cannot prove the displayed image reflowed.
+        if receivedFreshFrame { browserViewportState = .applied(isPhone: targetPhone) }
         return
       }
       if answer.viewportApplied == nil, canControlBrowser {
@@ -1472,8 +1482,7 @@ struct WorkToolsSheet: View {
       if case .applying = browserViewportState,
          let requestedAt = browserViewportRequestedAt {
         let elapsed = Date().timeIntervalSince(requestedAt)
-        if (elapsed >= Self.legacyDesktopClearGraceSeconds && receivedFreshFrame)
-          || elapsed >= Self.viewportVerifyTimeout {
+        if elapsed >= Self.legacyDesktopClearGraceSeconds && receivedFreshFrame {
           browserViewportState = .applied(isPhone: false)
         }
       }

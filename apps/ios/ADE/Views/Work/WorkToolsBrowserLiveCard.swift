@@ -674,7 +674,7 @@ struct WorkToolsBrowserLiveCard: View {
     .padding(.vertical, 8)
     .background(ADEColor.pageBackground)
     .overlay(alignment: .top) {
-      Rectangle().fill(ADEFlat.hairline).frame(height: 1 / UIScreen.main.scale)
+      Rectangle().fill(ADEFlat.hairline).frame(height: pixelLength)
     }
   }
 
@@ -756,22 +756,6 @@ struct WorkToolsBrowserLiveCard: View {
     guard deltaY != 0 else { return }
     send(.scroll(x: point.x, y: point.y, deltaY: deltaY))
   }
-}
-
-/// Where an image of `imageSize` lands when fit (aspect kept) inside `size`,
-/// centred: the letterbox bars are outside the returned rect.
-func workToolsAspectFitRect(imageSize: CGSize, in size: CGSize) -> CGRect {
-  guard imageSize.width > 0, imageSize.height > 0, size.width > 0, size.height > 0 else {
-    return CGRect(origin: .zero, size: size)
-  }
-  let scale = min(size.width / imageSize.width, size.height / imageSize.height)
-  let fitted = CGSize(width: imageSize.width * scale, height: imageSize.height * scale)
-  return CGRect(
-    x: (size.width - fitted.width) / 2,
-    y: (size.height - fitted.height) / 2,
-    width: fitted.width,
-    height: fitted.height
-  )
 }
 
 /// `point` as fractions (0–1) of `rect`, or nil when it falls outside it (a

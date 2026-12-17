@@ -77,7 +77,7 @@ struct MachineDesktopPlayer: View {
     let routingKey = workRemoteLaneId(machineKey: target.host.key, laneId: target.id)
     _lease = StateObject(wrappedValue: MacDesktopControlHolder(machineDesktop: target))
     _controller = StateObject(wrappedValue: MachineDesktopPlayerController(
-      target: target, isPrivate: desktop.kind == "private", name: name, routingKey: routingKey, service: service
+      target: target, desktop: desktop, name: name, routingKey: routingKey, service: service
     ))
     #if DEBUG
     self.preview = nil
@@ -114,7 +114,7 @@ struct MachineDesktopPlayer: View {
     self.preview = preview
     _lease = StateObject(wrappedValue: MacDesktopControlHolder(machineDesktop: target))
     _controller = StateObject(wrappedValue: MachineDesktopPlayerController(
-      target: target, isPrivate: preview.desktop.kind == "private", name: preview.computerName,
+      target: target, desktop: preview.desktop, name: preview.computerName,
       routingKey: routingKey, service: service
     ))
     _previewSession = StateObject(wrappedValue: MacDesktopLiveSession(
@@ -289,6 +289,7 @@ struct MachineDesktopPlayer: View {
     }
     .task(id: !isPreview && playing && controller.isStreamActive && desktop.kind == "physical") {
       guard !isPreview && playing && controller.isStreamActive && desktop.kind == "physical" else { return }
+      if refreshTarget == nil { refreshGeometry(controller.session, resize: false) }
       while !Task.isCancelled {
         do { try await Task.sleep(for: .seconds(3)) } catch { return }
         guard refreshTarget == nil else { continue }
@@ -355,7 +356,10 @@ struct MachineDesktopPlayer: View {
           // A missing frame does not end the display or its control lease.
           switch newPhase {
           case .live: playing = true
-          case .connecting, .waitingForKeyframe: break
+          case .connecting, .waitingForKeyframe, .ended(reason: "stopped", message: _):
+            // The controller verifies "stopped" with the host. An encoder
+            // pause can resume under the same display and control lease.
+            playing = false
           case .idle, .ended, .failed:
             playing = false
             if lease.controlling || lease.busy { release() }
@@ -543,12 +547,12 @@ struct MachineDesktopPlayer: View {
     VStack(spacing: 14) {
       Spacer(minLength: 0)
       VStack(spacing: 4) {
-        Text(isLocked ? "\(name) is locked" : "Watching \(displayTitle)")
+        Text(isLocked ? "\(name) is locked" : isPlaying ? "Watching \(displayTitle)" : displayTitle)
           .font(.headline)
           .foregroundStyle(.white)
         Text(isLocked
              ? "Unlock \(name) to control it from this device."
-             : "Take control to use touch, trackpad, and keyboard.")
+             : isPlaying ? "Take control to use touch, trackpad, and keyboard." : "Waiting for the picture…")
           .font(.subheadline)
           .foregroundStyle(.white.opacity(0.62))
           .multilineTextAlignment(.center)
@@ -556,7 +560,7 @@ struct MachineDesktopPlayer: View {
       .padding(.horizontal, 24)
 
       HStack(spacing: 10) {
-        if canControl {
+        if canControl && isPlaying {
           Button { takeControl() } label: {
             Label(lease.busy ? "Taking control…" : "Take control", systemImage: "hand.point.up.left.fill")
               .font(.subheadline.weight(.semibold))
@@ -658,6 +662,7 @@ struct MachineDesktopPlayer: View {
       return
     }
     #endif
+    guard playing, canControl, controller.isStreamActive else { return }
     Task { await lease.take(laneId: routingKey, using: service) }
   }
 

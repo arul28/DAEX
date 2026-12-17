@@ -880,7 +880,7 @@ private struct MacDesktopSpeedMenu: View {
   let compactCorner: Bool
 
   var body: some View {
-    Menu {
+    ADEMenu {
       ForEach(MacDesktopPointerSpeed.allCases, id: \.self) { option in
         Button { ADEHaptics.light(); speed = option } label: {
           if speed == option { Label(option.title, systemImage: "checkmark") } else { Text(option.title) }

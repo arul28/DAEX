@@ -26,7 +26,12 @@ struct MachineDesktopHost: Hashable {
     // The Windows helper types one character at a time and waits up to 120 s.
     // Keep the input queue waiting for that call before sending the next key.
     let typing = operation == "input" && (args["call"] as? [String: Any])?["kind"] as? String == "type"
-    let timeout: UInt64 = installs ? 1_860_000_000_000 : (operation == "start" || typing) ? 150_000_000_000 : 20_000_000_000
+    let timeout: UInt64
+    switch operation {
+    case "windows": timeout = 2_000_000_000 // Close must offer Keep running even on a slow host.
+    case "streamUnsubscribe": timeout = 1_500_000_000
+    default: timeout = installs ? 1_860_000_000_000 : (operation == "start" || typing) ? 150_000_000_000 : 20_000_000_000
+    }
     guard connected(service) else { throw DesktopFailure("Reconnect to this computer to continue.") }
     if key != service.focusedMachineKey {
       guard let connection = service.machineFleet?.connection(for: key), connection.isLive else {

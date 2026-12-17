@@ -404,6 +404,14 @@ final class MacDesktopTakeoverInput: ObservableObject {
     hardwareModifiers = []
   }
 
+  /// Discard unsent input before lifting a button that may already be down.
+  func suspendInput() {
+    sender?.cancelAll()
+    perform(relay.dropped())
+    relay.reset()
+    cancelActiveInput()
+  }
+
   /// Control ended: nothing more goes out, and nothing stays held.
   func reset() {
     sender?.cancelAll()
