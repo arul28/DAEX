@@ -1,6 +1,9 @@
 {
   "version": 1,
   "files": {
+    "apps/account-directory/src/updates/updates.test.ts": {
+      "no-kitchen-sink-test": 1
+    },
     "apps/account-directory/test/accountModelFavorites.test.ts": {
       "no-splinter-test-file": 1
     },
@@ -411,6 +414,9 @@
       "no-wall-clock-sleep": 1
     },
     "apps/desktop/src/main/services/chat/droidLoopScheduledWork.test.ts": {
+      "no-splinter-test-file": 1
+    },
+    "apps/desktop/src/main/services/chat/geminiVoiceSession.test.ts": {
       "no-splinter-test-file": 1
     },
     "apps/desktop/src/main/services/chat/harnessRouteTest.test.ts": {
