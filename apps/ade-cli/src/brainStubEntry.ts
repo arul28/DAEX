@@ -90,8 +90,19 @@ function isFastPathCandidateArgv(argv: readonly string[]): boolean {
     return true;
   }
   if (argv[0] === "runtime" && argv[1] === "status") return true;
-  if (["apple", "android", "screen", "browser", "app-control"].includes(argv[0] ?? "")
-    && ["observe", "snapshot", "click", "tap", "tap-element", "batch", "do"].includes(argv[1] ?? "")) return true;
+  let i = 0;
+  while (i < argv.length && (argv[i] === "--text" || argv[i] === "--json")) i += 1;
+  if (argv[i] === "--socket" && typeof argv[i + 1] === "string") i += 2;
+  while (i < argv.length && (argv[i] === "--text" || argv[i] === "--json")) i += 1;
+  if (["apple", "android", "screen", "browser", "app-control", "screen-control", "copilot"].includes(argv[i] ?? "")) {
+    let j = i + 1;
+    while (j < argv.length && (argv[j] === "--text" || argv[j] === "--json")) j += 1;
+    if ([
+      "observe", "snapshot", "click", "tap", "tap-element", "fill-element", "fill", "type", "press", "key",
+      "scroll", "scroll-to", "swipe", "drag", "wait", "watch", "settle", "frame", "text", "tabs", "close",
+      "open", "look", "status", "batch", "do",
+    ].includes(argv[j] ?? "")) return true;
+  }
   return argv.includes("plan") && (argv.includes("apple") || argv.includes("expo"));
 }
 

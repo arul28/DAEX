@@ -308,25 +308,26 @@ function desktopGeometry(value: JsonObject): [string, unknown][] {
  */
 function macDesktopObservationSections(
   observation: JsonObject,
-  options: { windowCapture?: boolean } = {},
+  options: { windowCapture?: boolean; compact?: boolean } = {},
 ): string[] {
   const elements = firstArray(observation, ["elements"]);
   const windows = firstArray(observation, ["windows"]);
   const display = firstRecord(observation, ["display"]);
   const sizeLabel = options.windowCapture === true ? "capture" : "display";
+  const compact = options.compact === true;
   const header = renderKeyValues(screenTitle(observation, "observation"), [
     ["observation", observation.id],
-    [screenOwnerNoun(observation.laneId), observation.laneId],
-    ["seat", asString(observation.seatMode)],
-    ["captured", observation.capturedAt],
+    [screenOwnerNoun(observation.laneId), compact ? null : observation.laneId],
+    ["seat", compact ? null : asString(observation.seatMode)],
+    ["captured", compact ? null : observation.capturedAt],
     ["image", observation.screenshotPath],
     ["element map", observation.mapPath],
     [
       sizeLabel,
-      display?.width && display?.height ? `${display.width}x${display.height}` : null,
+      !compact && display?.width && display?.height ? `${display.width}x${display.height}` : null,
     ],
-    ...desktopGeometry(observation),
-    ["points", macDesktopDisplayPointsLine(display, options.windowCapture === true)],
+    ...(compact ? [] : desktopGeometry(observation)),
+    ["points", compact ? null : macDesktopDisplayPointsLine(display, options.windowCapture === true)],
     ["caption", observation.caption],
     ["elements", `${elements.length}/${observation.elementCount ?? elements.length}`],
     // The bracketed number on each line below is an index, not a handle. Say
@@ -791,7 +792,7 @@ export function formatMacDesktopAction(value: unknown): string {
     ...macDesktopAnswerLines(result, resolved),
     "",
     renderKeyValues(screenTitle(result, "action"), [
-      ["ok", result.ok ?? true],
+      ["ok", result.ok === false ? false : null],
       ["action", result.action],
       ["mode", result.mode],
       // A bare Escape or Return on a dialog presses its button rather than
@@ -801,7 +802,7 @@ export function formatMacDesktopAction(value: unknown): string {
     ]),
   ].join("\n");
   if (!observation) return header;
-  return [header, "", ...macDesktopObservationSections(observation)].join("\n");
+  return [header, "", ...macDesktopObservationSections(observation, { compact: true })].join("\n");
 }
 
 /**

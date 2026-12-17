@@ -320,7 +320,8 @@ import {
 import {
   browserTargetLine, cell, deviceNoticeLines, firstArray, firstRecord, formatActionAnswerLines,
   formatAppControlAction, formatAppControlObservation, formatAppleAction, formatBrowserAction,
-  formatBrowserObservation, formatIosSimSnapshot, isRecord, omitIosPreview, renderKeyValues, renderTable, truncateCell,
+  formatBrowserObservation, formatBrowserStatus, formatBrowserText, formatIosSimSnapshot, isRecord,
+  omitIosPreview, renderKeyValues, renderTable, truncateCell,
 } from "./cliObservationFormat";
 export { firstArray, firstRecord, formatActionAnswerLines, isRecord, renderKeyValues, renderTable } from "./cliObservationFormat";
 import { customNotificationProblem, describeCustomNotificationResult } from "../../desktop/src/shared/types/attention";
@@ -376,7 +377,6 @@ import { resolveOpenCodeBinaryPath } from "../../desktop/src/main/services/openc
 import type { SyncHostStartupLoopDeps } from "./services/sync/syncHostStartupLoop";
 import type { ProjectSecretStorage } from "../../desktop/src/shared/types/projectSecrets";
 import type { SyncHostReadinessSnapshot } from "../../desktop/src/shared/types/syncHostRecovery";
-import type { LaneScreenOpenResult } from "../../desktop/src/shared/types/macDesktop";
 import type { SyncHostSingletonConflict } from "./services/sync/syncHostSingleton";
 import { legacyPermissionModeFromDevinPermissionMode } from "../../desktop/src/shared/modelPermissions";
 import {
@@ -554,9 +554,6 @@ import {
   toolHoldNoun,
   type ToolHoldKind,
 } from "../../desktop/src/shared/types/toolHolds";
-import {
-  httpAuthChallengeTarget,
-} from "../../desktop/src/shared/types/builtInBrowser";
 import { parseLinearGraphQLInput } from "../../desktop/src/main/services/cto/linearGraphQLInput";
 import { longRunningLocalRuntimeActionTimeoutMs, REMOTE_MACHINE_UPDATE_TIMEOUT_MS } from "../../desktop/src/main/services/localRuntime/localRuntimeTimeoutPolicy";
 import { CARD_REQUEST_DEFAULT_TIMEOUT_MS } from "../../desktop/src/main/services/chat/chatCardRequest";
@@ -2222,13 +2219,12 @@ function cuaBatchHelp(key: string): string | null {
   const target = surface === "browser" ? " --tab <id>" : "";
   if (verb === "do") return `    $ daex ${surface} do "<goal>"${target} [--max-steps 1..32] [--no-replay] [--text|--json]\n`;
   if (verb !== "batch") return null;
-  return `    $ daex ${surface} batch${target} --steps '[{"action":"type","text":"Ada"},{"action":"key","key":"Enter"}]'
+  return `    $ daex ${surface} batch${target} --steps '[{"action":"fill","selector":"#name","value":"Ada"},{"action":"click","selector":"#save"},{"action":"wait","text":"Saved"}]'
     $ daex ${surface} ${mobile ? "snapshot" : "observe"}${target} --diff
 
-  Use --steps - to read JSON from stdin. Run 1–32 steps or up to 64 drags on one target.
-  Draw with {"action":"drag","fromX":10,"fromY":40,"toX":50,"toY":80}
-  or {"action":"drag","points":[[10,40],[20,60],[50,80]]}.
-  On a detected dialog or navigation change check stoppedAt
+  Use --steps - to read JSON from stdin. Run 1–32 steps or up to 64 drag/touchPath/swipe steps on one target.
+  Unified actions across surfaces: click/tap, fill, type, press/key, drag/touchPath/swipe (with path or points), scroll, wait, settle.
+  On a detected dialog or navigation change check completedCount, failedStep, stoppedReason, and stoppedAt
   and observe before continuing. Never replay a batch after a disconnect.
 `;
 }
@@ -4230,8 +4226,8 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
     $ daex apple screenshot --out shot.png --text Capture a screenshot (filed as proof; prints cite:)
     $ daex apple screenshot --no-proof --text    A scratch shot that files nothing
     $ daex apple proof --caption "<what>" --text  Screenshot into the proof drawer
-    $ daex apple snapshot --text                 Capture selectable UI context (--diff for compact changes)
-    $ daex apple batch --steps '[...]' --text    Guarded multi-step batch (tap, drag/points, type, key)
+    $ daex apple snapshot --text                 Capture selectable UI context (--diff for compact changes, --full for full)
+    $ daex apple batch --steps '[...]' --text    Guarded multi-step batch (click/tap, fill, type, press, drag/path, scroll, wait, settle)
     $ daex apple do "<goal>" --text              Run a bounded reflex goal on the simulator
     $ daex apple scroll-to --label "<text>" --text Scroll an offscreen element into view
     $ daex apple inspector --text                Show current inspector data
@@ -4770,7 +4766,7 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
   Read the screen and act on elements:
     $ daex android snapshot --text                 The screen's elements: ref, role, name, center
                                                    (--fresh reads again; --diff for compact changes; kept 5 s)
-    $ daex android batch --steps '[...]' --text    Guarded multi-step batch (tap, drag/points, type, key)
+    $ daex android batch --steps '[...]' --text    Guarded multi-step batch (click/tap, fill, type, press, drag/path, scroll, wait, settle)
     $ daex android do "<goal>" --text              Run a bounded reflex goal on the emulator
     $ daex android scroll-to --text "Item" --text  Scroll an offscreen element into view
     $ daex android find-element --label "Sign in" --text
@@ -7289,12 +7285,15 @@ export function readCuaSteps(args: string[]): unknown[] {
     try {
       // Windows PowerShell can prefix a UTF-8 stream with a byte order mark.
       const steps: unknown = JSON.parse(raw.replace(/^\uFEFF/, ""));
-      if (Array.isArray(steps) && steps.length && (steps.length <= 32 || (steps.length <= 64 && steps.every((step) => isRecord(step) && step.action === "drag")))) return steps;
+      const allDrags = Array.isArray(steps) && steps.every(
+        (step) => isRecord(step) && (step.action === "drag" || step.action === "touchPath" || step.action === "swipe"),
+      );
+      if (Array.isArray(steps) && steps.length && (steps.length <= 32 || (steps.length <= 64 && allDrags))) return steps;
     } catch {
       throw new CliUsageError("batch --steps requires a JSON array.");
     }
   }
-  throw new CliUsageError("batch --steps requires 1–32 actions or up to 64 drags.");
+  throw new CliUsageError("batch --steps requires 1–32 actions or up to 64 drag/touchPath/swipe steps.");
 }
 
 /**
@@ -7311,8 +7310,11 @@ function readBrowserObservationOnlyArgs(args: string[]): JsonObject {
   const skipDiagnostics = readFlag(args, ["--no-diagnostics", "--without-diagnostics"]);
   const includeElementMap = readFlag(args, ["--map", "--ui-map", "--element-map"]);
   const maxElements = readNumberOption(args, ["--max-elements", "--element-limit"]);
+  const wantDiff = readFlag(args, ["--diff"]);
+  const wantFull = readFlag(args, ["--full"]);
+  if (wantDiff && wantFull) throw new CliUsageError("Use either --diff or --full, not both.");
   return {
-    ...(readFlag(args, ["--diff"]) ? { diff: true } : {}),
+    ...(wantDiff ? { diff: true } : wantFull ? { diff: false } : {}),
     ...(keepCount == null ? {} : { keepCount }),
     ...(includeDom ? { includeDom: true } : {}),
     ...(skipDom ? { includeDom: false } : {}),
@@ -7399,8 +7401,11 @@ function readAppControlObservationArgs(args: string[]): JsonObject {
   const skipDiagnostics = readFlag(args, ["--no-diagnostics", "--without-diagnostics"]);
   const includeElementMap = readFlag(args, ["--map", "--ui-map", "--element-map"]);
   const maxElements = readNumberOption(args, ["--max-elements", "--element-limit"]);
+  const wantDiff = readFlag(args, ["--diff"]);
+  const wantFull = readFlag(args, ["--full"]);
+  if (wantDiff && wantFull) throw new CliUsageError("Use either --diff or --full, not both.");
   return {
-    ...(readFlag(args, ["--diff"]) ? { diff: true } : {}),
+    ...(wantDiff ? { diff: true } : wantFull ? { diff: false } : {}),
     ...readAppControlSessionArgs(args),
     ...(keepCount == null ? {} : { keepCount }),
     ...(includeDom ? { includeDom: true } : {}),
@@ -20045,11 +20050,28 @@ function buildIosSimulatorPlan(
   }
   // `look` is the Cloud iPhone's word for the same read.
   if (sub === "snapshot" || sub === "look" || sub === "screen" || sub === "elements") {
+    const wantDiff = readFlag(args, ["--diff"]);
+    const wantFull = readFlag(args, ["--full"]);
+    if (wantDiff && wantFull) throw new CliUsageError("apple snapshot: use either --diff or --full, not both.");
+    const withScreenshot = readFlag(args, ["--screenshot", "--include-screenshot"]);
+    const noScreenshot = readFlag(args, ["--no-screenshot"]);
+    if (withScreenshot && noScreenshot) throw new CliUsageError("apple snapshot: use either --screenshot or --no-screenshot, not both.");
     return iosAction("iOS simulator screen snapshot", "getScreenSnapshot", {
-      ...(readFlag(args, ["--diff"]) ? { diff: true } : {}),
-      ...(readFlag(args, ["--screenshot", "--include-screenshot"]) ? { includeScreenshot: true } : {}),
+      ...(wantDiff ? { diff: true } : wantFull ? { diff: false } : {}),
+      ...(withScreenshot ? { includeScreenshot: true } : noScreenshot ? { includeScreenshot: false } : {}),
       deviceUdid: readIosSimulatorDevice(args),
       ...rootArgs(),
+    });
+  }
+  if (sub === "settle") {
+    const quietMs = readNumberOption(args, ["--quiet-ms", "--require-settled-ms"]);
+    const timeoutMs = readNumberOption(args, ["--timeout-ms", "--timeout"]);
+    const ignoreOscillating = readFlag(args, ["--ignore-oscillating"]);
+    return iosAction("Apple device settle", "settle", {
+      deviceUdid: readIosSimulatorDevice(args),
+      ...(quietMs == null ? {} : { quietMs }),
+      ...(timeoutMs == null ? {} : { timeoutMs }),
+      ...(ignoreOscillating ? { ignoreOscillating: true } : {}),
     });
   }
   if (sub === "inspect" || sub === "hit-test" || sub === "hover") {
@@ -45392,27 +45414,6 @@ function formatBrowserAttach(value: unknown): string {
   ].join("\n");
 }
 
-/** The chat's attachment to the user's own browser, as `browser status` shows it. */
-function formatUserBrowserStatus(userBrowser: JsonObject): string {
-  const tab = firstRecord(userBrowser, ["tab"]);
-  const available = firstArray(userBrowser, ["available"]);
-  const rows: Array<[string, unknown]> = userBrowser.attached === true
-    ? [
-      ["attached", `${asString(userBrowser.browserLabel) ?? "browser"} on ${asString(userBrowser.machine) ?? "this computer"}`],
-      ["tab", tab?.title],
-      ["url", tab?.url],
-      ["since", userBrowser.attachedAt],
-    ]
-    : [
-      ["attached", `no — this chat uses ${BRAND.NAME}'s browser`],
-      [
-        "remote debugging on",
-        available.filter((entry) => entry.remoteDebugging === true).map((entry) => entry.label).join(", ") || "none",
-      ],
-    ];
-  return renderKeyValues("Your browser", rows);
-}
-
 /**
  * `ade browser handoff`: one sentence for what happened, not each step's
  * JSON. With the wait, a second sentence for how it ended.
@@ -45448,305 +45449,6 @@ function formatBrowserHandoff(value: unknown): string {
   return lines.join("\n");
 }
 
-function formatBrowserStatus(value: unknown, compactActionLabel?: string): string {
-  const status = isRecord(value) ? value : {};
-  const userBrowser = firstRecord(status, ["userBrowser"]);
-  if (userBrowser) {
-    const { userBrowser: _userBrowser, builtInUnavailable, ...builtIn } = status;
-    const unavailable = asString(builtInUnavailable);
-    const rest = unavailable
-      ? `${BRAND.NAME} browser: ${unavailable}`
-      : Object.keys(builtIn).length ? formatBrowserStatus(builtIn) : "";
-    return [formatUserBrowserStatus(userBrowser), ...(rest ? ["", rest] : [])].join("\n");
-  }
-  // This machine has no desktop attached, so there is no browser here to
-  // report on: the daemon handed the URL to a desktop that has this lane
-  // pinned, which opens it over a tunnel back to this machine's localhost.
-  if (status.status === "forwarded_to_desktop") {
-    const desktop = asString(status.desktopLabel);
-    const reason = asString(status.reason);
-    // A scout has no lane to pin; the brain's next step says what it does instead.
-    const nextStep = asString(status.nextStep);
-    const noLaneToPin = Boolean(nextStep && !nextStep.startsWith("Or "));
-    return renderKeyValues(`${BRAND.NAME} browser`, [
-      ["url", status.url],
-      [
-        "opened",
-        // A first-use tunnel port needs a human "Allow" on the desktop, which
-        // cannot happen inside the 5s ack window. The desktop acks immediately
-        // with `awaitingApproval` instead of leaving the CLI to print a
-        // failure for a request that is very much alive.
-        status.awaitingApproval === true
-          ? `waiting for approval on ${desktop ?? "the attached desktop"} — reaching this port needs a yes in ${BRAND.NAME}`
-          : status.acknowledged === true
-            ? `on ${desktop ?? "the attached desktop"} via tunnel`
-            : noLaneToPin
-              ? "no desktop is attached to this machine"
-              : `no desktop is attached to this machine; open ${BRAND.NAME} Desktop with this lane pinned`,
-      ],
-      ["request", status.requestId],
-      ["note", reason],
-      ["screen", asString(status.screenError) ? `could not open it on this lane's screen: ${asString(status.screenError)}` : null],
-      ...(status.acknowledged === true ? [] : [["next", nextStep] as [string, unknown]]),
-    ], ["next"]);
-  }
-  // No desktop took the page, so the brain opened it on the lane's own screen
-  // (a virtual display on this machine, which the person watches from the web
-  // app, the phone or the desktop app). Page work continues with `screen`.
-  if (status.status === "opened_on_lane_screen") {
-    const opened = status as Partial<LaneScreenOpenResult>;
-    const windows = Array.isArray(opened.windows) ? opened.windows.filter(isRecord) : [];
-    return renderKeyValues(`${BRAND.NAME} browser`, [
-      ["url", status.url],
-      ["opened", `on this lane's own screen (${asString(opened.appName) ?? "browser"}); no ${BRAND.NAME} Desktop took the page`],
-      ["windows", windows.map((window) => asString(window.title) ?? `#${String(window.id)}`).join(", ") || null],
-      ["next", opened.browserAttached === true
-        ? `${BRAND.CLI} browser observe --text, then ${BRAND.CLI} browser click / fill / type on what it lists (this chat drives that page over CDP)`
-        : `${BRAND.CLI} screen observe --text, then ${BRAND.CLI} screen click / type / press on what it lists`],
-    ], ["next"]);
-  }
-  const ownTabs = Array.isArray(status.tabs) ? status.tabs.filter(isRecord) : [];
-  const otherBrowsers = Array.isArray(status.otherBrowsers) ? status.otherBrowsers.filter(isRecord) : [];
-  const tabs = [
-    ...ownTabs,
-    ...otherBrowsers.flatMap((browser) => (Array.isArray(browser.tabs) ? browser.tabs.filter(isRecord) : [])),
-  ];
-  const activeTabId = asString(status.activeTabId);
-  const machineLabel = (machine: unknown): string | null => {
-    if (!isRecord(machine)) return null;
-    const name = asString(machine.name) ?? "?";
-    if (machine.userComputer === true) return `${name} (the user's)`;
-    return machine.here === true ? `${name} (here)` : name;
-  };
-  // Collection occupancy, not the list: an agent needs to see that one more
-  // tab hits the limit. Per machine when the runtime listed several.
-  const usage = (count: unknown, limit: unknown): string => {
-    const tabCount = typeof count === "number" ? count : 0;
-    if (typeof limit !== "number" || limit <= 0) return String(tabCount);
-    return `${tabCount} of ${limit}${tabCount >= limit ? " (full)" : ""}`;
-  };
-  const ownCount = typeof status.tabCount === "number" ? status.tabCount : ownTabs.length;
-  const tabUsage = otherBrowsers.length > 0 || isRecord(status.machine)
-    ? [
-      `${machineLabel(status.machine) ?? "this chat's browser"}: ${usage(ownCount, status.tabLimit)}`,
-      ...otherBrowsers.map((browser) => `${machineLabel(browser.machine) ?? "?"}: ${usage(browser.tabCount, browser.tabLimit)}`),
-    ].join("; ")
-    : typeof status.tabLimit === "number"
-      ? `${ownCount} of ${status.tabLimit}${ownCount >= status.tabLimit ? " — at the limit; close one of your tabs or a free one before opening another" : ""}`
-      : String(ownCount);
-  // How long since the owner last touched it. A tab with a live lease can
-  // still be stale, and "idle 24m" is what tells an agent to reuse or close it
-  // instead of opening another.
-  const idleForTab = (tab: Record<string, unknown>): string | null => {
-    const last = asString(tab.ownerLastActiveAt);
-    if (!last) return null;
-    const elapsed = Date.now() - Date.parse(last);
-    if (!Number.isFinite(elapsed) || elapsed < 60_000) return null;
-    const minutes = Math.round(elapsed / 60_000);
-    return minutes < 60 ? `idle ${minutes}m` : `idle ${Math.round(minutes / 60)}h`;
-  };
-  const callerChatSessionId = process.env.ADE_CHAT_SESSION_ID?.trim() || null;
-  // `claimable` is free (no owner, or a lease that
-  // lapsed): claim it to drive it. `heldByOtherChat` is another chat's: leave
-  // it alone unless the task needs it. Full ids, never truncated ones that
-  // look copyable and are not.
-  const ownerForTab = (tab: Record<string, unknown>): string => {
-    const id = asString(tab.id) ?? "<id>";
-    const lane = asString(tab.ownerLaneId);
-    const chat = asString(tab.ownerChatSessionId);
-    if (asString(tab.ownerChatSessionId) === callerChatSessionId && callerChatSessionId) {
-      const idle = idleForTab(tab);
-      return idle ? `this chat · ${idle}` : "this chat";
-    }
-    if (tab.claimable === true) {
-      if (chat || lane) return `free (its chat went idle) — daex browser claim --tab ${id}`;
-      // The user's own page is free too, but it is theirs: ask before using it.
-      return asString(tab.openedBy) === "human" || tab.keptByPerson === true
-        ? `free (the user's tab; ask first) — daex browser claim --tab ${id}`
-        : `free — daex browser claim --tab ${id}`;
-    }
-    const chatTitle = asString(tab.ownerChatTitle);
-    const laneName = asString(tab.ownerLaneName);
-    const holder = [
-      chat ? (chatTitle ? `"${chatTitle}"` : `chat ${chat}`) : null,
-      lane ? `lane ${laneName ?? lane}` : null,
-    ].filter(Boolean).join(" · ");
-    const idle = idleForTab(tab);
-    const text = [holder || (isRecord(tab.handoff) ? "the user (signing in)" : "free"), idle].filter(Boolean).join(" · ");
-    return tab.heldByOtherChat === true ? `${text} (held)` : text;
-  };
-  // Who created the tab, independent of who holds it now: a tab an agent
-  // opened and released still says so.
-  const openedForTab = (tab: Record<string, unknown>): string => {
-    const by = asString(tab.openedBy);
-    if (by === "chat") {
-      const chat = asString(tab.openedByChatSessionId);
-      if (chat && chat === callerChatSessionId) return "this chat";
-      const title = asString(tab.openedByChatTitle);
-      return title ? `"${title}"` : chat ? `chat ${chat}` : "an agent";
-    }
-    if (by === "human") return "the user";
-    return "";
-  };
-  const signInForTab = (tab: Record<string, unknown>): string => {
-    const profile = asString(tab.isolatedProfile);
-    const base = profile ? `isolated "${profile}"` : "shared";
-    return isRecord(tab.pendingHttpAuth) ? `${base} (sign-in needed)` : base;
-  };
-  // A failed main-frame load shows as a plain white page, which a screenshot
-  // cannot explain; the status names the failure instead.
-  const loadFailureForTab = (tab: Record<string, unknown> | null | undefined): string | null => {
-    const failure = isRecord(tab?.loadError) ? tab.loadError : null;
-    return failure ? asString(failure.description) ?? "the page did not load" : null;
-  };
-  // An HTTP sign-in (Basic auth) the page waits on: only a person answers it.
-  const httpSignInForTab = (tab: Record<string, unknown> | null | undefined): string | null => {
-    const challenge = isRecord(tab?.pendingHttpAuth) ? tab.pendingHttpAuth : null;
-    if (!challenge) return null;
-    const target = httpAuthChallengeTarget({
-      isProxy: challenge.isProxy === true,
-      origin: asString(challenge.origin) ?? null,
-      host: asString(challenge.host) ?? "this page",
-      port: typeof challenge.port === "number" ? challenge.port : 0,
-    });
-    const realm = asString(challenge.realm);
-    return `${target}${realm ? ` (realm "${realm}")` : ""} waits for a person to sign in; ask the user, or open another page to cancel`;
-  };
-  // `close` says whose tab it closed, so a close of another chat's tab is
-  // never silent.
-  const closedTab = isRecord(status.closedTab) ? status.closedTab : null;
-  const closedLine = closedTab
-    ? `closed: ${asString(closedTab.id) ?? "?"}${asString(closedTab.url) ? ` ${asString(closedTab.url)}` : ""} (opened by ${openedForTab(closedTab) || "?"}; held by ${ownerForTab({ ...closedTab, claimable: undefined, heldByOtherChat: undefined }) || "nobody"})`
-    : null;
-  // `open` / `new-tab` name the tab they drove in one line, so the agent does
-  // not have to pick it out of the table (an agent's tab is not the active
-  // one: agent opens do not take the human's focus).
-  const targetTabId = asString(status.targetTabId)
-    ?? (compactActionLabel ? activeTabId : null);
-  const targetTab = targetTabId ? ownTabs.find((tab) => asString(tab.id) === targetTabId) ?? null : null;
-  const targetVerb = compactActionLabel
-    ? "tab"
-    : status.targetTabCreated === true
-      ? "opened"
-      : "navigated";
-  const targetLine = targetTabId
-    ? `${targetVerb}: ${targetTabId}${
-      asString(targetTab?.url) ? ` ${asString(targetTab?.url)}` : ""
-    }`
-    : null;
-  // `open` / `new-tab` report only the tab they drove. The panel state and every
-  // other chat's tab are `browser status`'s job; printing them here buried the
-  // one line the caller needed under twenty lines of tabs it may not touch.
-  if (closedLine && !targetLine) {
-    return [
-      closedLine,
-      renderKeyValues(`${BRAND.NAME} browser`, [
-        ["tabs", tabUsage],
-        ["active tab", activeTabId],
-      ]),
-    ].join("\n");
-  }
-  if (targetLine) {
-    const otherTabs = ownTabs.length - (targetTab ? 1 : 0);
-    return [
-      targetLine,
-      "",
-      renderKeyValues(`${BRAND.NAME} browser`, [
-        ["title", targetTab?.title],
-        ["loading", targetTab?.isLoading ?? targetTab?.loading],
-        ["load failed", loadFailureForTab(targetTab)],
-        ["sign-in needed", httpSignInForTab(targetTab)],
-        ["owner", targetTab ? ownerForTab(targetTab) : null],
-        ["sign-in", targetTab ? signInForTab(targetTab) : null],
-        ["other tabs", otherTabs > 0 ? `${otherTabs} (daex browser status lists them)` : null],
-      ], ["sign-in needed"]),
-    ].join("\n");
-  }
-  const route = isRecord(status.route) ? status.route : null;
-  const relevant = tabs.filter((tab) => tab.id === activeTabId || tab.pendingHttpAuth ||
-    (callerChatSessionId && tab.ownerChatSessionId === callerChatSessionId));
-  const listed = tabs.length <= 3 ? tabs : relevant.length ? relevant : tabs.slice(0, 3);
-  const showMachines = listed.some((tab) => isRecord(tab.machine));
-  const pendingSignInSummaries = ownTabs
-    .map((tab) => {
-      const note = httpSignInForTab(tab);
-      if (!note) return null;
-      const tabId = asString(tab.id);
-      return tabId && tabId !== activeTabId ? `${tabId}: ${note}` : note;
-    })
-    .filter((entry): entry is string => entry !== null);
-  const signInNeededSummary = pendingSignInSummaries.length > 0
-    ? pendingSignInSummaries.join("; ")
-    : null;
-  return [
-    ...(closedLine ? [closedLine, ""] : []),
-    renderKeyValues(`${BRAND.NAME} browser`, [
-      ["route", route ? `${machineLabel(route.browser) ?? "?"} — ${asString(route.reason) ?? ""}` : null],
-      ["isolated tabs", route?.isolatedTabs],
-      ["--tab commands", route?.tabCommands],
-      ["fallback", route?.fallback],
-      ["tabs", tabUsage],
-      ["visible", status.visible],
-      ["attached", status.attached],
-      ["active tab", activeTabId],
-      ["url", status.url],
-      ["title", status.title],
-      ["loading", status.isLoading ?? status.loading],
-      ["load failed", loadFailureForTab(ownTabs.find((tab) => asString(tab.id) === activeTabId))],
-      ["sign-in needed", signInNeededSummary],
-      ["back", status.canGoBack],
-      ["forward", status.canGoForward],
-      ["inspecting", status.isInspecting ?? status.inspecting],
-      ["selection", status.hasSelection],
-      ["active tab owner lane", status.ownerLaneId],
-      ["active tab owner chat", status.ownerChatSessionId],
-      ["active tab owner claimed", status.ownerClaimedAt],
-    ], ["route", "isolated tabs", "--tab commands", "fallback", "tabs", "sign-in needed"]),
-    "",
-    renderTable(
-      ["active", "tab", ...(showMachines ? ["machine"] : []), "owner", "opened by", "sign-in", "title", "url"],
-      listed.map((tab) => [
-        asString(tab.id) === activeTabId && ownTabs.includes(tab) ? "*" : "",
-        tab.id,
-        ...(showMachines ? [machineLabel(tab.machine) ?? ""] : []),
-        ownerForTab(tab),
-        openedForTab(tab),
-        signInForTab(tab),
-        tab.title,
-        tab.url,
-      ]),
-      "Browser tabs\n(no browser tabs)",
-      { fullColumns: ["tab", "machine", "owner"] },
-    ),
-    ...(tabs.length > listed.length ? [`${tabs.length - listed.length} more tabs (browser status --json lists all).`] : []),
-    ...(tabs.length > 0
-      ? ["", "Close your own tabs when done. Any agent may close any tab, but check the owner first: prefer this chat's tabs and free ones, leave a tab another chat holds unless the task needs it, and never close a tab the user opened or kept without asking."]
-      : []),
-  ].join("\n");
-}
-
-/**
- * Dev servers ADE noticed in its own terminal output. Detection is passive, so
- * an empty list means "nothing printed a ready line ADE recognised", not
- * "nothing is listening" — the empty-state line says so rather than leaving an
- * agent to conclude its server failed to start.
- */
-/** The page text itself, under one line saying which slice of how much it is. */
-function formatBrowserText(value: unknown): string {
-  const result = isRecord(value) ? value : {};
-  const text = asString(result.text) ?? "";
-  const offset = typeof result.offset === "number" ? result.offset : 0;
-  const total = typeof result.totalChars === "number" ? result.totalChars : text.length;
-  const nextOffset = typeof result.nextOffset === "number" ? result.nextOffset : null;
-  const header = [
-    asString(result.title) ?? asString(result.url) ?? `${BRAND.NAME} browser text`,
-    `chars ${offset}-${offset + text.length} of ${total} (${asString(result.source) ?? "body"})`,
-  ];
-  const footer = nextOffset == null
-    ? []
-    : ["", `(more: daex browser text --offset ${nextOffset}${result.tabId ? ` --tab ${String(result.tabId)}` : ""})`];
-  return [...header, "", text || "(no text on this page)", ...footer].join("\n");
-}
 
 function formatBrowserConsole(value: unknown): string {
   const result = isRecord(value) ? value : {};
