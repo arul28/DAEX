@@ -2443,13 +2443,25 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
           )
           .map((slice) => slice.binding);
         if (foreignBindings.length === 0) return null;
-        const results = await Promise.all(
-          foreignBindings.map(async (foreignPin) => {
-            const detail = await probeGetSession(foreignPin, true);
-            return detail && !detail.archivedAt ? { detail, ownerPin: foreignPin, foreign: true } : null;
-          }),
-        );
-        return results.find((hit) => hit !== null) ?? null;
+        return await new Promise<{ detail: TerminalSessionSummary; ownerPin: OpenProjectBinding; foreign: boolean } | null>((resolve) => {
+          let pending = foreignBindings.length;
+          let settled = false;
+          for (const foreignPin of foreignBindings) {
+            void probeGetSession(foreignPin, true).then((detail) => {
+              if (settled) return;
+              if (detail && !detail.archivedAt) {
+                settled = true;
+                resolve({ detail, ownerPin: foreignPin, foreign: true });
+                return;
+              }
+              pending -= 1;
+              if (pending === 0) {
+                settled = true;
+                resolve(null);
+              }
+            });
+          }
+        });
       })(),
       new Promise<null>((resolve) => {
         timeoutId = setTimeout(() => resolve(null), SESSION_HYDRATION_TIMEOUT_MS);

@@ -2270,6 +2270,7 @@ function noteForeignSessionPage(
       binding,
       hasMore: firstPageCursor != null,
       loading: existing?.loading ?? false,
+      ...(existing?.loadingToken !== undefined ? { loadingToken: existing.loadingToken } : {}),
       exhausted: false,
       cursor: firstPageCursor,
     });
