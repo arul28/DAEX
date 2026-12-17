@@ -721,7 +721,7 @@ describe("multi-project RPC server", () => {
     const botsRoot = path.join(root, "home", "bots", "state");
     fs.mkdirSync(botsRoot, { recursive: true });
     const alias = path.join(root, "bots-alias");
-    fs.symlinkSync(botsRoot, alias);
+    fs.symlinkSync(botsRoot, alias, process.platform === "win32" ? "junction" : "dir");
     const botsRuntime = makeRuntime("bots");
     botsRuntime.sessionService.get.mockImplementation(((id: string) => (id === "scout-chat" ? { id, laneId: "bots-lane" } : null)) as never);
     const getStatus = vi.fn(async () => ({ supported: true }));
@@ -1596,6 +1596,25 @@ describe("calls from another machine's agents", () => {
     const desktopCallers = desktop.runtime.agentChatService.getSessionSummary.mock.calls.map((call) => call[0]);
     expect(desktopCallers.some((caller) => String(caller).startsWith("remote:"))).toBe(false);
     desktop.handler.dispose();
+  });
+
+  it("maps only the paired caller's own wait to its remote chat identity", async () => {
+    const remote = makeTarget({ peerDeviceId: "device-a" });
+    const armWait = vi.fn(async (args: Record<string, unknown>) => ({ id: "wait", ...args }));
+    remote.runtime.agentChatService.armWait = armWait;
+    await remote.init;
+    const arm = (callerSessionId: string) => remote.handler({
+      jsonrpc: "2.0", id: 1, method: "ade/actions/call",
+      params: {
+        projectId: remote.project.projectId,
+        remoteCaller: { chatSessionId: "chat-1" },
+        name: "run_ade_action",
+        arguments: { domain: "chat", action: "armWait", args: { targetSessionIds: ["child"], callerSessionId } },
+      },
+    });
+    await arm("chat-1");
+    await expect(arm("other")).rejects.toMatchObject({ code: JsonRpcErrorCode.invalidParams });
+    expect(armWait.mock.calls.map(([args]) => args.callerSessionId)).toEqual(["remote:device-a:chat-1"]);
   });
 
   it("makes a remote caller the parent of the child it starts here, keeps its token, and refuses any other parent", async () => {

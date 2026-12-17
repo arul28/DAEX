@@ -453,7 +453,8 @@ export const IOS_SIMULATOR_SUBCOMMAND_HELP: Record<string, string> = {
   tap: `${ADE_BANNER}
   iOS Simulator: tap
 
-  Sends a tap when simulator controls are available.
+  Sends a coordinate tap when simulator controls are available.
+  To tap by label, use daex apple tap-element --label "Continue".
 
     $ daex apple tap --x 120 --y 420 --text
     $ daex apple tap 120 420 --text
@@ -920,7 +921,7 @@ export const IOS_SIMULATOR_SUBCOMMAND_HELP: Record<string, string> = {
     $ daex apple fill --label Email "ada@example.com" --text
 
   Flags:
-    --value <text>         Text to type; a positional value works too.
+    --value <text>         Text to type. Pass --value "" to clear the field (requires focus).
     --no-focus             Type without tapping the field first.
     Same element query as "find-element": --ref, --identifier, --label, --text,
     --role, --index, --device, --lane, --project.
@@ -1195,6 +1196,13 @@ export const IOS_SIMULATOR_SUBCOMMAND_HELP: Record<string, string> = {
     --ignore-ownership     Delete even while another chat is driving it. Ask first.
     --chat-session <id>    Caller chat session; defaults to $DAEX_CHAT_SESSION_ID.
     --lane, --lane-id <id> Lane whose device to delete.
+`,
+  "record-status": `${ADE_BANNER}
+  Apple device: record-status
+
+  Shows the lane's active recording and its mode without starting or stopping it.
+
+    $ daex apple record-status --lane <lane> --text
 `,
   "record-start": `${ADE_BANNER}
   Apple device: record-start
