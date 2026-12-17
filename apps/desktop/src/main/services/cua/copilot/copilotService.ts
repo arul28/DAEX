@@ -1,5 +1,7 @@
 import { createHash } from "node:crypto";
-import { readFile, rm } from "node:fs/promises";
+import fs from "node:fs";
+import { lstat, readdir, readFile, rm } from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { captureProblem } from "../../../../shared/sentry/capture";
@@ -53,6 +55,14 @@ const ACT_TIMEOUT_MS = 60_000;
 const ACT_TIMEOUT_PER_CHARACTER_MS = 100;
 const LOOK_MAX_AGE_MS = 60_000;
 const LOOK_MAX_SIDE = 1_568;
+/** Native helper cap for full-resolution OCR captures on high-res/ultrawide displays. */
+const OCR_MAX_SIDE = 8_192;
+/** Downscale ratio below which OCR runs against a native-resolution capture instead of the 1568 look PNG. */
+const OCR_DOWNSCALE_THRESHOLD = 0.75;
+const LOOKS_ROOT_DIR_NAME = "daex-copilot-looks";
+/** How long session look PNGs survive after capture so `proof attach` still works after `copilot stop`. */
+const LOOK_RETENTION_MS = 30 * 60_000;
+const LOOK_MAX_RETAINED_SESSIONS = 20;
 const MAX_TEXTS = 200;
 /** A text is looked up in a picture at most this old. */
 const TEXT_LOOK_MAX_AGE_MS = 2_000;
@@ -68,6 +78,8 @@ type Session = {
   chat: string;
   mode: CopilotMode;
   native: CopilotNative;
+  /** Surviving private folder for look PNGs so proof attach still works after `copilot stop`. */
+  looksFolder: string;
   startedAt: number;
   /** A takeover or the end raises it, and every step in progress stops at its next line. */
   generation: number;
@@ -121,6 +133,57 @@ export type CopilotGoalServices = Pick<ReflexGoal, "jev" | "modelFallback">;
 
 /** This computer. A caller is either here or not known to be. */
 const HERE = "this-computer";
+
+function createSessionLooksFolder(): { root: string; folder: string } {
+  const root = path.join(os.tmpdir(), LOOKS_ROOT_DIR_NAME);
+  fs.mkdirSync(root, { recursive: true, mode: 0o700 });
+  const folder = fs.mkdtempSync(path.join(root, "session-"));
+  return { root, folder };
+}
+
+async function pruneExpiredLookDirs(root: string, activeFolder: string): Promise<void> {
+  const activeName = path.basename(activeFolder);
+  const cutoff = Date.now() - LOOK_RETENTION_MS;
+  const entries = await readdir(root).catch(() => [] as string[]);
+  const dirs: Array<{ full: string; mtimeMs: number }> = [];
+  for (const name of entries) {
+    if (!name.startsWith("session-") || name === activeName) continue;
+    const full = path.join(root, name);
+    const stat = await lstat(full).catch(() => null);
+    if (!stat || stat.isSymbolicLink() || !stat.isDirectory()) continue;
+    if (stat.mtimeMs < cutoff) {
+      await rm(full, { recursive: true, force: true }).catch(() => undefined);
+    } else {
+      dirs.push({ full, mtimeMs: stat.mtimeMs });
+    }
+  }
+  dirs.sort((a, b) => b.mtimeMs - a.mtimeMs);
+  for (const extra of dirs.slice(Math.max(0, LOOK_MAX_RETAINED_SESSIONS - 1))) {
+    await rm(extra.full, { recursive: true, force: true }).catch(() => undefined);
+  }
+}
+
+function needsNativeResolutionOcr(look: Pick<Look, "width" | "height" | "screen">): boolean {
+  return look.screen.width > 0
+    && look.screen.height > 0
+    && look.width > 0
+    && look.height > 0
+    && (look.width / look.screen.width < OCR_DOWNSCALE_THRESHOLD
+      || look.height / look.screen.height < OCR_DOWNSCALE_THRESHOLD);
+}
+
+function scaleOcrBoxes(boxes: readonly OcrBox[], fromW: number, fromH: number, toW: number, toH: number): OcrBox[] {
+  if (fromW === toW && fromH === toH) return [...boxes];
+  const scaleX = toW / fromW;
+  const scaleY = toH / fromH;
+  return boxes.map((box) => ({
+    ...box,
+    cx: Math.round(box.cx * scaleX),
+    cy: Math.round(box.cy * scaleY),
+    w: Math.max(1, Math.round(box.w * scaleX)),
+    h: Math.max(1, Math.round(box.h * scaleY)),
+  }));
+}
 
 /**
  * One screen, one hand: every runtime of the brain shares this seat. `handed`
@@ -532,8 +595,10 @@ export function createCopilotService(deps: CopilotServiceDeps) {
           ? new CopilotError("copilot_not_started", "The turn ended while screen control started.")
           : new CopilotError("copilot_native_failed", "The screen control helper ended while it started.");
       }
+      const { root: looksRoot, folder: looksFolder } = createSessionLooksFolder();
+      void pruneExpiredLookDirs(looksRoot, looksFolder);
       session = {
-        chat, mode: input.mode, native, startedAt: Date.now(), generation: 0, epoch: 0, armed: null, stopped: 0, look: null, looks: 0, unreadReported: false,
+        chat, mode: input.mode, native, looksFolder, startedAt: Date.now(), generation: 0, epoch: 0, armed: null, stopped: 0, look: null, looks: 0, unreadReported: false,
         drawings: 0, activeAnnotations: new Set(), targetContext: mergeTargetContext(null, input.targetContext),
         windowIds: [], steps: 0, arming: null, review: null, lesson: null, relax: null, tail: Promise.resolve(),
         telemetry: deps.telemetry ?? null,
@@ -611,7 +676,7 @@ export function createCopilotService(deps: CopilotServiceDeps) {
   }
 
   async function capture(session: Session, displayId: number | null, generation: number, snapshot?: Awaited<ReturnType<typeof tree>>): Promise<Look> {
-    const file = path.join(session.native.folder, `look-${(session.looks += 1)}.png`);
+    const file = path.join(session.looksFolder, `look-${(session.looks += 1)}.png`);
     const [{ nodes, owner }, reply] = await Promise.all([
       snapshot ?? tree(session, displayId, generation),
       session.native.ask({ type: "look", maxSide: LOOK_MAX_SIDE, path: file, ...(displayId != null ? { displayId } : {}) }, 15_000),
@@ -619,7 +684,7 @@ export function createCopilotService(deps: CopilotServiceDeps) {
     check(session, generation);
     if (!reply.ok) throw nativeProblem(reply.code);
     // Keep the one before it: the Scout may still compare them.
-    void rm(path.join(session.native.folder, `look-${session.looks - 2}.png`), { force: true }).catch(() => undefined);
+    void rm(path.join(session.looksFolder, `look-${session.looks - 2}.png`), { force: true }).catch(() => undefined);
     const width = Number(reply.imageWidth), height = Number(reply.imageHeight);
     const screen = { x: Number(reply.x), y: Number(reply.y), width: Number(reply.width), height: Number(reply.height) };
     const elements = project(nodes, screen, width, height);
@@ -632,11 +697,44 @@ export function createCopilotService(deps: CopilotServiceDeps) {
   }
 
   async function readLabels(session: Session, look: Look): Promise<void> {
-    const read = await ocr(look.screenshotPath).catch(() => null);
-    if (session.look !== look) return;
-    if (read?.ok && read.imgW === look.width && read.imgH === look.height) {
+    let read: LocalOcrResult | null = null;
+    let expectedW = look.width;
+    let expectedH = look.height;
+    if (needsNativeResolutionOcr(look)) {
+      const ocrFile = path.join(session.native.folder, `ocr-${session.looks}.png`);
+      const nativeMaxSide = Math.min(OCR_MAX_SIDE, Math.max(look.screen.width, look.screen.height));
+      try {
+        const ocrReply = await session.native.ask(
+          { type: "look", maxSide: nativeMaxSide, path: ocrFile, displayId: look.displayId },
+          15_000,
+        ).catch(() => null);
+        if (session.look !== look) return;
+        if (ocrReply?.ok) {
+          const ocrW = Number(ocrReply.imageWidth);
+          const ocrH = Number(ocrReply.imageHeight);
+          if (ocrW > 0 && ocrH > 0) {
+            const nativeRead = await ocr(ocrFile).catch(() => null);
+            if (session.look !== look) return;
+            if (nativeRead?.ok && nativeRead.imgW === ocrW && nativeRead.imgH === ocrH) {
+              read = nativeRead;
+              expectedW = ocrW;
+              expectedH = ocrH;
+            }
+          }
+        }
+      } finally {
+        await rm(ocrFile, { force: true }).catch(() => undefined);
+      }
+    }
+    if (!read) {
+      read = await ocr(look.screenshotPath).catch(() => null);
+      if (session.look !== look) return;
+      expectedW = look.width;
+      expectedH = look.height;
+    }
+    if (read?.ok && read.imgW === expectedW && read.imgH === expectedH) {
       look.textsRead = true;
-      look.boxes = read.boxes;
+      look.boxes = scaleOcrBoxes(read.boxes, read.imgW, read.imgH, look.width, look.height);
     } else {
       reportUnreadTexts(session, read?.ok ? "invalid_image" : read?.reason ?? "failed");
     }

@@ -533,6 +533,20 @@ function nativeProjectRootFlags(appRoot: string | null | undefined, explicitSubp
   return root ? ["--project-root", root] : [];
 }
 
+function localTestProjectFlags(app: MobilePlanFacts["app"]): string[] {
+  const rel = app.xcodeProjectPath?.trim();
+  if (!rel || path.isAbsolute(rel) || !/\.(?:xcodeproj|xcworkspace)$/u.test(rel)) return [];
+  if (rel.split(/[\\/]/).includes("..")) return [];
+  if (app.root) {
+    const resolved = path.resolve(app.root, rel);
+    if (!isPathInside(resolved, app.root)) return [];
+  }
+  const flags = ["--project", rel];
+  const scheme = app.xcodeScheme?.trim();
+  if (scheme) flags.push("--scheme", scheme);
+  return flags;
+}
+
 function isPhoneReady(device: ApplePlanPhysicalIphone): boolean {
   return device.paired && device.developerModeEnabled !== false && device.transport !== "unknown"
     && (device.readiness ?? "ready") === "ready";
@@ -753,7 +767,8 @@ function previewOrTestSteps(input: {
   if (input.target.kind === "local") {
     const local = localSimulatorFlags(input.laneId);
     if (input.intent === "test") {
-      return [{ label: "Run tests on this Mac's simulator", argv: ["daex", "apple", "test", ...local, ...nativeRootFlags, "--text"] }];
+      const projectFlags = localTestProjectFlags(input.app);
+      return [{ label: "Run tests on this Mac's simulator", argv: ["daex", "apple", "test", ...local, ...nativeRootFlags, ...projectFlags, "--text"] }];
     }
     if (isExpo) {
       // A fresh app with no node_modules fails `deps_missing` without it.

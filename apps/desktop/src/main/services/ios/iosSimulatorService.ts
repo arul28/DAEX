@@ -207,7 +207,12 @@ import { createXcodeDerivedData, type XcodeDerivedData } from "./xcodeDerivedDat
 import { readAppleDeviceMarker } from "./appleDeviceMarker";
 
 import { appleAppOnDevice, appleLaneBuildDerivedDataPath, appleLaneDerivedDataPath, healMovedDerivedData } from "./laneDeviceRelease";
-import { runXcodebuildTests } from "./appleTestRun";
+import {
+  CODESIGN_DETRITUS_NEXT_ACTION,
+  isCodesignDetritusError,
+  runXcodebuildTests,
+  stripSimulatorDerivedDataDetritus,
+} from "./appleTestRun";
 import { createExpoPreviewService, resolveExpoAppDir, type ExpoPreviewService } from "../expo/expoPreviewService";
 import { phoneSendReady, phoneSendRefusal, type PhonePreviewFacts } from "../expo/expoPhoneSend";
 import { runAppleLocalRelease } from "../apple/appleLocalRelease";
@@ -1012,7 +1017,7 @@ function buildFailureSummary(output: string): string {
   const important = lines.filter((line) => (
     // `CodeSign` alone matches the progress line every bundle prints, which
     // pushed the real error out of the summary; only a failed signing counts.
-    /\berror:|fatal error:|BUILD FAILED|The following build commands failed|Provisioning profile|No such module|CodeSign failed|Command CodeSign failed|Signing for|Command SwiftCompile failed|Command CompileSwiftSources failed/i.test(line)
+    /\berror:|fatal error:|BUILD FAILED|The following build commands failed|Provisioning profile|No such module|CodeSign failed|Command CodeSign failed|Signing for|Command SwiftCompile failed|Command CompileSwiftSources failed|resource fork,\s*Finder information,\s*or similar detritus/i.test(line)
   ));
   const selected = important.length ? important : lines.slice(-30);
   // A link or compile command line runs to thousands of characters; cut each so a few of them cannot fill the summary.
@@ -1118,9 +1123,12 @@ async function formatXcodeBuildFailure(error: unknown, context: { projectPath: s
   const compilerErrors = await firstCompilerErrors(output, logPath, context.logger);
   const resultBundle = /Writing error result bundle to\s+([^\n]+\.xcresult)/i.exec(output)?.[1]?.trim() ?? null;
   const schemeMissing = /does not contain a scheme named/i.test(output);
+  const detritus = isCodesignDetritusError(output);
   const nextAction = schemeMissing
     ? `${BRAND.NAME} could not find that scheme in the project. Refresh the iOS simulator drawer and choose one of the listed schemes; if Xcode only has a user-local scheme, share it from Xcode so command-line builds can see it.`
-    : "Open the project in Xcode or rerun the shown xcodebuild command to see the full compiler output, then fix the build error and launch again.";
+    : detritus
+      ? CODESIGN_DETRITUS_NEXT_ACTION
+      : "Open the project in Xcode or rerun the shown xcodebuild command to see the full compiler output, then fix the build error and launch again.";
   return new Error([
     `Could not build ${context.scheme} for ${context.deviceName}.`,
     `Project: ${context.projectPath}`,
@@ -5817,22 +5825,42 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
       });
       try {
         const releaseBuildPath = claimBuildDataPath(derivedDataPath);
+        const xcodebuildArgs = [
+          "-project",
+          relativeProjectPath,
+          "-scheme",
+          target.scheme,
+          "-configuration",
+          configuration,
+          "-sdk",
+          "iphonesimulator",
+          "-destination",
+          `platform=iOS Simulator,id=${device.udid}`,
+          "-derivedDataPath",
+          derivedDataPath,
+          "build",
+        ];
         try {
-          await run("xcodebuild", [
-            "-project",
-            relativeProjectPath,
-            "-scheme",
-            target.scheme,
-            "-configuration",
-            configuration,
-            "-sdk",
-            "iphonesimulator",
-            "-destination",
-            `platform=iOS Simulator,id=${device.udid}`,
-            "-derivedDataPath",
-            derivedDataPath,
-            "build",
-          ], { cwd: projectRoot, stallTimeoutMs: XCODEBUILD_STALL_MS, logPath: buildLogPath });
+          try {
+            await run("xcodebuild", xcodebuildArgs, { cwd: projectRoot, stallTimeoutMs: XCODEBUILD_STALL_MS, logPath: buildLogPath });
+          } catch (firstError) {
+            if (firstError instanceof StalledCommandError || !isCodesignDetritusError(commandFailureOutput(firstError))) {
+              throw firstError;
+            }
+            const stripped = await stripSimulatorDerivedDataDetritus(derivedDataPath, {
+              runXattr: async (xattrTarget) => {
+                await run("xattr", ["-cr", xattrTarget], { cwd: projectRoot, timeoutMs: 30_000 });
+              },
+            });
+            if (!stripped) throw firstError;
+            args.logger.warn("ios_simulator.build.detritus_retry", {
+              projectPath: relativeProjectPath,
+              scheme: target.scheme,
+              deviceUdid: device.udid,
+              derivedDataPath,
+            });
+            await run("xcodebuild", xcodebuildArgs, { cwd: projectRoot, stallTimeoutMs: XCODEBUILD_STALL_MS, logPath: buildLogPath });
+          }
         } finally {
           releaseBuildPath();
         }
@@ -9414,6 +9442,9 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
         throw new Error(`No .xcodeproj or .xcworkspace at ${raw} under ${projectRoot}.`);
       }
       projectPath = relativeToRoot(projectRoot, resolved);
+      if (!scheme) {
+        scheme = targets.find((candidate) => candidate.projectPath === projectPath && candidate.scheme)?.scheme ?? null;
+      }
       bundleId = targets.find((candidate) => candidate.projectPath === projectPath && candidate.scheme === scheme)?.bundleId ?? null;
     } else {
       const first = targets.find((candidate) => candidate.projectPath && candidate.scheme && (!scheme || candidate.scheme === scheme));

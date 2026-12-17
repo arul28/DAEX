@@ -298,8 +298,13 @@ describe("applePlanResolver topologies & safety contracts", () => {
     expect(test.facts.host.ageMs).toBe(250);
     expect(test.block?.code).toBe("no_xctest_target");
     fs.appendFileSync(pbx, '\nproductType = "com.apple.product-type.bundle.unit-test";');
+    const schemeDir = path.join(path.dirname(pbx), "xcshareddata", "xcschemes");
+    fs.mkdirSync(schemeDir, { recursive: true });
+    fs.writeFileSync(path.join(schemeDir, "App.xcscheme"), "<Scheme/>");
     const withTests = await resolver.plan({ ...scope, path: undefined, projectRoot: nested, intent: "test" });
-    expect(withTests.options[0]?.steps[0]?.argv).toContain(fs.realpathSync(nested));
+    const localTestArgv = withTests.options[0]?.steps[0]?.argv ?? [];
+    expect(localTestArgv).toContain(fs.realpathSync(nested));
+    expect(localTestArgv).toEqual(expect.arrayContaining(["--project", "App.xcodeproj", "--scheme", "App"]));
     expect(probePhysicalIphones).not.toHaveBeenCalled();
     const phone = await resolver.plan({ ...scope, intent: "my-iphone", ask: true });
     expect(phone.chosen?.optionId).toBe("physical-iphone:wifi");
