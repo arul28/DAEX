@@ -8,6 +8,7 @@ import type { AdeDb } from "../state/kvDb";
 import { openFreshKvDb } from "../../../test/freshKvDb";
 import type { createPtyService } from "../pty/ptyService";
 import { createSessionService } from "./sessionService";
+import { listSessionsWithChatProjection } from "./chatSessionProjection";
 import { deleteTerminalSessionWithRuntimeCleanup } from "./deleteTerminalSession";
 import { writeCarriesTypedInput } from "./agentShellCleanup";
 
@@ -900,6 +901,91 @@ describe("sessionService resume metadata", () => {
     // The settled cap holds on its own when the page has room.
     expect(service.list({ ...filter, limit: 10, settledLimit: 2, includeArchived: false }).map((row) => row.id))
       .toEqual(["newest-live", "settled-3", "settled-2", "coordinator"]);
+
+    activeDisposers.push(async () => db.close());
+  });
+
+  it("orders settledLimit by settlement/activity recency and rescues truncated subagent parents within the cap", async () => {
+    const projectRoot = makeProjectRoot("ade-session-service-");
+    const dbPath = path.join(projectRoot, ".ade", "ade.db");
+    const db = await openFreshKvDb(dbPath, createLogger() as any);
+    insertProjectGraph(db);
+    const service = createSessionService({ db });
+
+    const chat = (sessionId: string, startedAt: string) => service.create({
+      sessionId,
+      laneId: "lane-1",
+      ptyId: null,
+      tracked: true,
+      title: sessionId,
+      startedAt,
+      transcriptPath: `/tmp/${sessionId}.log`,
+      toolType: "codex-chat",
+    });
+
+    // Long-running coordinator started first, spawned 3 younger subagents, then settled with latest output.
+    chat("parent-coord", "2026-03-17T00:00:00.000Z");
+    chat("parent-archived", "2026-03-17T00:01:00.000Z");
+    chat("sub-1", "2026-03-17T01:00:00.000Z");
+    chat("sub-2", "2026-03-17T02:00:00.000Z");
+    chat("sub-3", "2026-03-17T03:00:00.000Z");
+    chat("sub-of-archived", "2026-03-17T03:30:00.000Z");
+    chat("unrelated", "2026-03-17T04:00:00.000Z");
+    db.run("update terminal_sessions set settled_at = ?, last_output_at = ? where id = 'parent-coord'", [
+      "2026-03-17T10:00:00.000Z",
+      "2026-03-17T09:59:00.000Z",
+    ]);
+    db.run("update terminal_sessions set settled_at = ?, archived_at = ? where id = 'parent-archived'", [
+      "2026-03-17T09:00:00.000Z",
+      "2026-03-17T09:05:00.000Z",
+    ]);
+    db.run("update terminal_sessions set settled_at = ?, last_output_at = ? where id in ('sub-1', 'sub-2', 'sub-3')", [
+      "2026-03-17T10:00:00.000Z",
+      "2026-03-17T09:00:00.000Z",
+    ]);
+    db.run("update terminal_sessions set settled_at = ?, last_output_at = ? where id = 'sub-of-archived'", [
+      "2026-03-17T10:05:00.000Z",
+      "2026-03-17T10:05:00.000Z",
+    ]);
+    db.run("update terminal_sessions set settled_at = ?, last_output_at = ? where id = 'unrelated'", [
+      "2026-03-17T10:06:00.000Z",
+      "2026-03-17T10:06:00.000Z",
+    ]);
+
+    // Recency ordering puts parent-coord ahead of its younger subagents that settled at the same time.
+    expect(service.list({ limit: 10, settledLimit: 3, includeArchived: false }).map((row) => row.id))
+      .toEqual(["unrelated", "sub-of-archived", "parent-coord"]);
+
+    // Even when parent-coord settled earlier and fell past settledLimit, projection rescues it within the cap
+    // and never rescues an archived parent.
+    db.run("update terminal_sessions set settled_at = ? where id = 'parent-coord'", ["2026-03-17T08:00:00.000Z"]);
+    const chatById = new Map<string, any>([
+      ["parent-coord", { sessionId: "parent-coord", laneId: "lane-1", provider: "codex", status: "ended" }],
+      ["sub-3", { sessionId: "sub-3", laneId: "lane-1", provider: "codex", status: "ended", spawnKind: "subagent", orchestrationParentSessionId: "parent-coord" }],
+      ["sub-of-archived", { sessionId: "sub-of-archived", laneId: "lane-1", provider: "codex", status: "ended", spawnKind: "subagent", orchestrationParentSessionId: "parent-archived" }],
+      ["unrelated", { sessionId: "unrelated", laneId: "lane-1", provider: "codex", status: "ended" }],
+    ]);
+    const projected = await listSessionsWithChatProjection(
+      {
+        sessionService: service,
+        agentChatService: {
+          listSessions: async (_laneId, opts) => (opts?.sessionIds ?? [])
+            .map((id) => chatById.get(id))
+            .filter(Boolean),
+          getSessionSummary: async (id) => chatById.get(id) ?? null,
+          getSessionIdentityKey: async () => null,
+          getSessionSideChatParentId: async () => null,
+          isSessionHiddenFromList: async () => false,
+        },
+        logger: createLogger() as any,
+      },
+      { limit: 10, settledLimit: 3, includeArchived: false },
+    );
+
+    expect(projected.filter((row) => row.settledAt).length).toBeLessThanOrEqual(3);
+    expect(projected.map((row) => row.id)).toContain("parent-coord");
+    expect(projected.map((row) => row.id)).toContain("sub-3");
+    expect(projected.map((row) => row.id)).not.toContain("parent-archived");
 
     activeDisposers.push(async () => db.close());
   });
