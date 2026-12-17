@@ -204,7 +204,7 @@ import {
 import { appleRuntimeScore } from "../../../shared/appleRuntimeVersions";
 import { APPLE_RELEASES_FEED_URL, createAppleRuntimeManager, type AppleRuntimeManager } from "./appleRuntimeManager";
 import { createXcodeDerivedData, type XcodeDerivedData } from "./xcodeDerivedData";
-import { readAppleDeviceMarker } from "./appleDeviceMarker";
+import { looksLikeAdeDeviceName, readAppleDeviceMarker } from "./appleDeviceMarker";
 
 import { appleAppOnDevice, appleLaneBuildDerivedDataPath, appleLaneDerivedDataPath, healMovedDerivedData } from "./laneDeviceRelease";
 import {
@@ -3374,6 +3374,30 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
   const resolveRuntimeUntracked = (
     scope: { laneId?: string | null; chatSessionId?: string | null; projectRoot?: string | null } = {},
   ): LaneRuntime => {
+    const identified = identifyRuntime(scope);
+    if (identified) return identified;
+    // Neither said anything, and exactly one lane is running something: that is
+    // what the caller means. This is what keeps the cooperative ownership rule
+    // intact across the move to per-lane state — an anonymous `shutdown` still
+    // reaches the one running session and is still REFUSED by its owner guard,
+    // rather than quietly succeeding against an empty bucket and telling the
+    // caller nothing was running.
+    const occupied = [...runtimes.values()].filter((runtime) => (
+      runtime.activeSession || runtime.streamStatus.running || runtime.hub?.getDeviceSession()
+    ));
+    if (occupied.length === 1) return occupied[0];
+    return runtimeForKey("");
+  };
+
+  /**
+   * The lane the caller NAMED: its lane id, its chat, or the worktree its path
+   * is in. Null when it said nothing, so callers can tell a named lane from the
+   * one-busy-lane guess above (a folder preview must not take a guessed lane's
+   * simulator).
+   */
+  const identifyRuntime = (
+    scope: { laneId?: string | null; chatSessionId?: string | null; projectRoot?: string | null },
+  ): LaneRuntime | null => {
     const explicit = laneKey(scope.laneId);
     if (explicit) return runtimeForKey(explicit);
     const chatSessionId = scope.chatSessionId?.trim();
@@ -3401,17 +3425,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
       const laneFromPath = laneKey(resolveLaneIdForPath(callerPath));
       if (laneFromPath) return runtimeForKey(laneFromPath);
     }
-    // Neither said anything, and exactly one lane is running something: that is
-    // what the caller means. This is what keeps the cooperative ownership rule
-    // intact across the move to per-lane state — an anonymous `shutdown` still
-    // reaches the one running session and is still REFUSED by its owner guard,
-    // rather than quietly succeeding against an empty bucket and telling the
-    // caller nothing was running.
-    const occupied = [...runtimes.values()].filter((runtime) => (
-      runtime.activeSession || runtime.streamStatus.running || runtime.hub?.getDeviceSession()
-    ));
-    if (occupied.length === 1) return occupied[0];
-    return runtimeForKey("");
+    return null;
   };
 
   /**
@@ -4827,18 +4841,27 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
         ? `Lane ${runtime?.key ?? ""} owns simulator ${laneDevice.name} (${laneDevice.udid}), which is no longer available. ${why}`
         : `Lane ${runtime?.key ?? ""} owns simulator ${laneDevice.name} (${laneDevice.udid}), which is no longer available. Run device-delete and create one again.`), "environment");
     }
-    const ranked = [...devices].sort((a, b) => {
-      if (a.state === "Booted" && b.state !== "Booted") return -1;
-      if (b.state === "Booted" && a.state !== "Booted") return 1;
+    // No device of its own (a folder outside a lane): never borrow a lane's
+    // simulator (this project's or one DAEX made for another), and an iPhone
+    // beats an already running iPad, so a phone app never opens on a tablet.
+    const owned = new Set(laneDevices.list().map((device) => device.udid));
+    const free = devices.filter((device) => !owned.has(device.udid) && !looksLikeAdeDeviceName(device.name));
+    const ranked = [...free].sort((a, b) => {
       const aIphone = /iphone/i.test(a.name) ? 1 : 0;
       const bIphone = /iphone/i.test(b.name) ? 1 : 0;
       if (aIphone !== bIphone) return bIphone - aIphone;
+      if (a.state === "Booted" && b.state !== "Booted") return -1;
+      if (b.state === "Booted" && a.state !== "Booted") return 1;
       const versionDelta = appleRuntimeScore(b.runtime) - appleRuntimeScore(a.runtime);
       if (versionDelta !== 0) return versionDelta;
       return a.name.localeCompare(b.name);
     });
     const fallback = ranked[0];
-    if (!fallback) throw new Error("No available iOS Simulator devices were found.");
+    if (!fallback) {
+      throw markExpected(new Error(devices.length > 0
+        ? `Every simulator on this Mac belongs to a lane. Run \`${BRAND.CLI} apple start\` in a lane to make one for this app.`
+        : "No available iOS Simulator devices were found."), "environment");
+    }
     return fallback;
   };
 
@@ -6008,7 +6031,13 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
 
   const launch = async (launchArgs: IosSimulatorLaunchArgs = {}): Promise<IosSimulatorLaunchResult> => {
     assertDarwin();
-    const runtime = resolveRuntime(launchArgs);
+    // A launch belongs to the lane the caller named. An unnamed one (a folder
+    // outside every lane) goes to the un-laned bucket, never the one-busy-lane
+    // guess: that lane must neither lend its simulator nor have its session
+    // replaced by the folder preview.
+    const namedRuntime = identifyRuntime(launchArgs);
+    const runtime = namedRuntime ? resolveRuntime(launchArgs) : runtimeForKey("");
+    const deviceRuntime = namedRuntime ? runtime : undefined;
     if (!cachedCommandExists("xcrun") || !cachedCommandExists("xcodebuild")) {
       throw new Error("Xcode command line tools are required for iOS Simulator control. Install Xcode and run xcode-select --install.");
     }
@@ -6062,7 +6091,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
       let preflightDevice: IosSimulatorDevice | null = null;
       let preflightTarget: ResolvedLaunchTarget | null = null;
       if (needsForceTakeover) {
-        preflightDevice = await resolveDevice(launchArgs.deviceUdid);
+        preflightDevice = await resolveDevice(launchArgs.deviceUdid, deviceRuntime);
         try {
           preflightTarget = await resolveLaunchTarget(launchArgs, preflightDevice.udid, projectRoot);
         } catch (error) {
@@ -6104,7 +6133,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
         runtime.activeLaunchId = launchId;
       }
       emitLaunchProgress(launchId, "resolve-device", "running", "Finding installed simulator device...");
-      const device = preflightDevice ?? await resolveDevice(launchArgs.deviceUdid);
+      const device = preflightDevice ?? await resolveDevice(launchArgs.deviceUdid, deviceRuntime);
       /*
        * Ownership belongs to the DEVICE, not to a lane's bucket.
        *

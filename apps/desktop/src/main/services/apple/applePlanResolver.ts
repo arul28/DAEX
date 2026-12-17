@@ -1241,7 +1241,9 @@ export function resolveMobilePlan(input: {
         needs: macNeeds(intent, place, false),
         recommended: !off && lead(),
         cost: { kind: "free", label: "Free", requiresSpendConsent: false },
-        caveats: peer.xcodeMeetsProject ? capsCaveats : [...capsCaveats, `Verify Xcode version on ${peer.name}.`],
+        // A known too-old Xcode makes the row unavailable (peerUnavailable); an
+        // unknown version is no reason to warn: the build says so if it fails.
+        caveats: capsCaveats,
         requires: [],
         machineKey: peer.machineKey,
         ...(off ? off : {}),
