@@ -63,7 +63,11 @@ Lane, session, commit and artifact links also carry a portable **envelope**
   to the machine logger.
 - `apps/desktop/src/main/services/deeplinks/ownerAwareNavigation.ts`,
   `localProjectResolution.ts`, `projectNavigationWindowSelection.ts` — owned
-  routing, resolving a link's project on this machine, picking the window.
+  routing (including `resolveMachineHintChatNavigation` for a session link with
+  only a computer), resolving a link's project on this machine, picking the
+  window.
+- `apps/desktop/src/shared/chatLocateAnswer.ts` — reads a `chats.locate`
+  answer (found, missing, or in Recently deleted) for desktop main and the CLI.
 - `apps/desktop/src/main/services/projects/repoProjectResolver.ts` —
   `project.findForRepo` (git origin from `.git/config`, cached by mtime).
 - `apps/desktop/src/renderer/components/app/App.tsx`
@@ -151,6 +155,8 @@ Chat, lane and PR links carry `accountMachineKey` and `projectId` together
   When the computer says it has no such chat, the box says "<computer> doesn't
   have this chat"; when it can't be asked, the box says "This chat is on
   <computer>" with "Open on <computer>" (online) or "Try again" (offline).
+  The web client can't ask a computer, so it keeps its own search for these
+  links and its box only says to open DAEX on that computer.
 - **Web and iPhone** connect the machine, open the project, then the item
   (`webclient/shell/ownedLinkResolution.ts`; iOS waits up to 10 minutes for the
   account and offers to wake a sleeping Mac, see
