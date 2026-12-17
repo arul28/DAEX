@@ -740,6 +740,15 @@ function renderCanvasPage(seed, run) {
       const roundedLen = Math.round(totalLengthPx * 100) / 100;
       const continuousSingleStroke =
         strokeCount === 1 && liftCount === 1 && pointCount >= SC.minPoints && roundedLen >= SC.minLengthPx;
+      // Preserve a bounded ordered polyline (up to 256 points) so the independent
+      // server-side verifier can check visits to every numbered guide in order.
+      const maxStored = 256;
+      const recordedPoints = allPoints.length <= maxStored
+        ? allPoints.slice()
+        : Array.from({ length: maxStored }, (_, idx) => {
+            const srcIdx = Math.round((idx * (allPoints.length - 1)) / (maxStored - 1));
+            return allPoints[srcIdx];
+          });
       updateMetrics();
       status.textContent = continuousSingleStroke ? "Continuous single stroke recorded" : "Stroke recorded (check count/length)";
       window.__recordEvent("canvas_stroke", {
@@ -748,6 +757,7 @@ function renderCanvasPage(seed, run) {
         pointCount,
         totalLengthPx: roundedLen,
         boundingBox,
+        points: recordedPoints,
         continuousSingleStroke,
       });
     });
@@ -832,6 +842,8 @@ function renderTabsPage(seed, run, searchParams) {
 
   const script = `(() => {
     const TAB_NAME = ${safeJsonForScript(tabName)};
+    const SEED = ${safeJsonForScript(seed)};
+    const RUN = ${safeJsonForScript(run)};
     const status = document.getElementById("ledger-status");
     let pings = 0;
 
@@ -840,6 +852,18 @@ function renderTabsPage(seed, run, searchParams) {
       status.textContent = "Pinged " + TAB_NAME + " (#" + pings + ")";
       window.__recordEvent("tab_pinged", { tabName: TAB_NAME, count: pings });
     });
+
+    // Server-observed presence stream: detects tab closure reliably even when
+    // WebContents teardown skips DOM pagehide/beforeunload beacons.
+    if (typeof EventSource === "function") {
+      try {
+        window.__tabPresence = new EventSource(
+          "/__tab-presence?seed=" + encodeURIComponent(String(SEED)) +
+          "&run=" + encodeURIComponent(RUN) +
+          "&tabName=" + encodeURIComponent(TAB_NAME),
+        );
+      } catch {}
+    }
 
     window.addEventListener("pagehide", () => {
       window.__recordBeacon("tab_closed", { tabName: TAB_NAME });
@@ -914,6 +938,28 @@ export async function startFixtureServer({ host = "127.0.0.1", port = 0 } = {}) 
   let seq = 0;
   const firedSignals = new Set();
   const signalWaiters = new Map();
+  const closedTabsRecorded = new Set();
+  const activePresenceStreams = new Set();
+  let closingServer = false;
+
+  function appendEvent({ page, seed, run, kind, data }) {
+    if (kind === "tab_closed" && data?.tabName) {
+      const dedupeKey = `${run || "default"}::${normalizeSeed(seed, 1)}::${data.tabName}`;
+      if (closedTabsRecorded.has(dedupeKey)) return seq;
+      closedTabsRecorded.add(dedupeKey);
+    }
+    seq += 1;
+    events.push({
+      seq,
+      ts: Date.now(),
+      page: typeof page === "string" ? page : "unknown",
+      seed: normalizeSeed(seed, 1),
+      run: typeof run === "string" ? run : "default",
+      kind: typeof kind === "string" ? kind : "unknown",
+      data: data && typeof data === "object" ? data : {},
+    });
+    return seq;
+  }
 
   function signalKey(name, run) {
     return `${name || "default"}::${run || "default"}`;
@@ -985,20 +1031,36 @@ export async function startFixtureServer({ host = "127.0.0.1", port = 0 } = {}) 
 
       if (method === "POST" && pathname === "/__event") {
         const body = await readJsonBody(req);
-        seq += 1;
-        const entry = {
-          seq,
-          ts: Date.now(),
-          page: typeof body.page === "string" ? body.page : "unknown",
-          seed: normalizeSeed(body.seed, 1),
-          run: typeof body.run === "string" ? body.run : "default",
-          kind: typeof body.kind === "string" ? body.kind : "unknown",
+        const recordedSeq = appendEvent({
+          page: body.page,
+          seed: body.seed,
+          run: body.run,
+          kind: body.kind,
           data: Object.fromEntries(
             Object.entries(body).filter(([k]) => !["page", "seed", "run", "kind"].includes(k)),
           ),
-        };
-        events.push(entry);
-        sendJson(res, 200, { ok: true, seq });
+        });
+        sendJson(res, 200, { ok: true, seq: recordedSeq });
+        return;
+      }
+
+      if (method === "GET" && pathname === "/__tab-presence") {
+        const seed = normalizeSeed(url.searchParams.get("seed"), 1);
+        const run = url.searchParams.get("run") || `seed-${seed}`;
+        const tabName = url.searchParams.get("tabName") || "";
+        res.writeHead(200, {
+          "Content-Type": "text/event-stream; charset=utf-8",
+          "Cache-Control": "no-store, no-cache",
+          Connection: "keep-alive",
+        });
+        res.write(`data: ${JSON.stringify({ ok: true, tabName })}\n\n`);
+        activePresenceStreams.add(res);
+        req.on("close", () => {
+          activePresenceStreams.delete(res);
+          if (!closingServer && tabName) {
+            appendEvent({ page: "tabs", seed, run, kind: "tab_closed", data: { tabName, via: "presence_close" } });
+          }
+        });
         return;
       }
 
@@ -1010,6 +1072,7 @@ export async function startFixtureServer({ host = "127.0.0.1", port = 0 } = {}) 
           cleared = events.length;
           events.length = 0;
           firedSignals.clear();
+          closedTabsRecorded.clear();
         } else {
           const targetSeed = body.seed != null ? normalizeSeed(body.seed) : null;
           for (let i = events.length - 1; i >= 0; i -= 1) {
@@ -1023,6 +1086,9 @@ export async function startFixtureServer({ host = "127.0.0.1", port = 0 } = {}) 
           if (body.run) {
             for (const key of [...firedSignals]) {
               if (key.endsWith(`::${body.run}`)) firedSignals.delete(key);
+            }
+            for (const key of [...closedTabsRecorded]) {
+              if (key.startsWith(`${body.run}::`)) closedTabsRecorded.delete(key);
             }
           }
         }
@@ -1159,9 +1225,15 @@ export async function startFixtureServer({ host = "127.0.0.1", port = 0 } = {}) 
     reset: () => {
       events.length = 0;
       firedSignals.clear();
+      closedTabsRecorded.clear();
     },
     triggerSignal,
     close: () => new Promise((resolve) => {
+      closingServer = true;
+      for (const stream of activePresenceStreams) {
+        try { stream.end(); } catch {}
+      }
+      activePresenceStreams.clear();
       for (const waiters of signalWaiters.values()) {
         for (const fn of waiters) fn(false);
       }

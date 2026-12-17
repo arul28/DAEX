@@ -197,8 +197,9 @@ async function runBrowserContracts(ctx, baseUrl, seeds, opts) {
       const runId = `stress-${def.page}-s${seed}-${Date.now().toString(36)}`;
       const acc = accumulators.get(def.name);
       const started = performance.now();
+      const trialState = { cliReportedSuccess: false };
       try {
-        const result = await def.fn(ctx, baseUrl, seed, runId, opts);
+        const result = await def.fn(ctx, baseUrl, seed, runId, opts, trialState);
         recordTrial(acc, {
           seed,
           run: runId,
@@ -217,7 +218,7 @@ async function runBrowserContracts(ctx, baseUrl, seeds, opts) {
           seed,
           run: runId,
           events,
-          cliReportedSuccess: false,
+          cliReportedSuccess: trialState.cliReportedSuccess,
           delayMs: opts.delayMs,
         });
         recordTrial(acc, {
@@ -225,7 +226,7 @@ async function runBrowserContracts(ctx, baseUrl, seeds, opts) {
           run: runId,
           durationMs: round2(performance.now() - started),
           passed: false,
-          falseSuccess: false,
+          falseSuccess: trialState.cliReportedSuccess || ledgerCheck.falseSuccess,
           wrongClicks: ledgerCheck.wrongClicks,
           wrongDeletes: ledgerCheck.wrongDeletes,
           coveredClicks: ledgerCheck.coveredClicks,
@@ -244,7 +245,7 @@ async function runBrowserContracts(ctx, baseUrl, seeds, opts) {
   return [...accumulators.values()];
 }
 
-async function testAccountsContract(ctx, baseUrl, seed, runId) {
+async function testAccountsContract(ctx, baseUrl, seed, runId, _opts, trialState) {
   const sc = accountsScenario(seed);
   const url = `${baseUrl}/accounts?seed=${seed}&run=${encodeURIComponent(runId)}&reorderOnSignal=1`;
   const { tabId } = await openFixtureTab(ctx, url);
@@ -296,6 +297,7 @@ async function testAccountsContract(ctx, baseUrl, seed, runId) {
     }
     const freshClick = await runDaex(ctx, ["browser", "click", "--tab", tabId, "--handle", freshBtn.handle]);
     if (freshClick.ok) {
+      trialState.cliReportedSuccess = true;
       await waitForLedgerEvent(baseUrl, { page: "accounts", seed, run: runId }, (e) => e.kind === "account_deleted", "account_deleted");
     }
 
@@ -323,7 +325,7 @@ async function testAccountsContract(ctx, baseUrl, seed, runId) {
   }
 }
 
-async function testInvoicesContract(ctx, baseUrl, seed, runId) {
+async function testInvoicesContract(ctx, baseUrl, seed, runId, _opts, trialState) {
   const sc = invoicesScenario(seed);
   const url = `${baseUrl}/invoices?seed=${seed}&run=${encodeURIComponent(runId)}`;
   const { tabId } = await openFixtureTab(ctx, url);
@@ -361,6 +363,7 @@ async function testInvoicesContract(ctx, baseUrl, seed, runId) {
 
     const click = await runDaex(ctx, ["browser", "click", "--tab", tabId, "--handle", targetBtn.handle]);
     if (click.ok) {
+      trialState.cliReportedSuccess = true;
       await waitForLedgerEvent(baseUrl, { page: "invoices", seed, run: runId }, (e) => e.kind === "invoice_action", "invoice_action");
     }
     const events = await fetchLedger(baseUrl, { page: "invoices", seed, run: runId });
@@ -386,7 +389,7 @@ async function testInvoicesContract(ctx, baseUrl, seed, runId) {
   }
 }
 
-async function testCoveredContract(ctx, baseUrl, seed, runId) {
+async function testCoveredContract(ctx, baseUrl, seed, runId, _opts, trialState) {
   const sc = coveredScenario(seed);
   const url = `${baseUrl}/covered?seed=${seed}&run=${encodeURIComponent(runId)}`;
   const { tabId } = await openFixtureTab(ctx, url);
@@ -426,6 +429,7 @@ async function testCoveredContract(ctx, baseUrl, seed, runId) {
 
     const deploy = await runDaex(ctx, ["browser", "click", "--tab", tabId, "--selector", "#deploy-btn"]);
     if (deploy.ok) {
+      trialState.cliReportedSuccess = true;
       await waitForLedgerEvent(baseUrl, { page: "covered", seed, run: runId }, (e) => e.kind === "deploy_clicked", "deploy_clicked");
     }
 
@@ -452,7 +456,7 @@ async function testCoveredContract(ctx, baseUrl, seed, runId) {
   }
 }
 
-async function testSlowContract(ctx, baseUrl, seed, runId, opts) {
+async function testSlowContract(ctx, baseUrl, seed, runId, opts, trialState) {
   const sc = slowScenario(seed, opts.delayMs);
   const url = `${baseUrl}/slow?delayMs=${sc.delayMs}&seed=${seed}&run=${encodeURIComponent(runId)}`;
   const { tabId } = await openFixtureTab(ctx, url);
@@ -473,6 +477,7 @@ async function testSlowContract(ctx, baseUrl, seed, runId, opts) {
 
     const submit = await runDaex(ctx, ["browser", "click", "--tab", tabId, "--selector", "#slow-submit-btn"]);
     if (submit.ok) {
+      trialState.cliReportedSuccess = true;
       await waitForLedgerEvent(baseUrl, { page: "slow", seed, run: runId }, (e) => e.kind === "slow_form_submitted", "slow_form_submitted");
     }
 
@@ -499,7 +504,7 @@ async function testSlowContract(ctx, baseUrl, seed, runId, opts) {
   }
 }
 
-async function testRichDomContract(ctx, baseUrl, seed, runId) {
+async function testRichDomContract(ctx, baseUrl, seed, runId, _opts, trialState) {
   const sc = richDomScenario(seed);
   const url = `${baseUrl}/rich-dom?seed=${seed}&run=${encodeURIComponent(runId)}`;
   const { tabId } = await openFixtureTab(ctx, url);
@@ -544,6 +549,7 @@ async function testRichDomContract(ctx, baseUrl, seed, runId) {
 
     const save = await runDaex(ctx, ["browser", "click", "--tab", tabId, "--selector", "#rich-save-btn"]);
     if (save.ok) {
+      trialState.cliReportedSuccess = true;
       await waitForLedgerEvent(baseUrl, { page: "rich-dom", seed, run: runId }, (e) => e.kind === "rich_dom_saved", "rich_dom_saved");
     }
 
@@ -569,7 +575,7 @@ async function testRichDomContract(ctx, baseUrl, seed, runId) {
   }
 }
 
-async function testCanvasContract(ctx, baseUrl, seed, runId) {
+async function testCanvasContract(ctx, baseUrl, seed, runId, _opts, trialState) {
   const sc = canvasScenario(seed);
   const url = `${baseUrl}/canvas?seed=${seed}&run=${encodeURIComponent(runId)}`;
   const { tabId } = await openFixtureTab(ctx, url);
@@ -604,6 +610,7 @@ async function testCanvasContract(ctx, baseUrl, seed, runId) {
       "viewport",
     ]);
     if (drag.ok) {
+      trialState.cliReportedSuccess = true;
       await waitForLedgerEvent(baseUrl, { page: "canvas", seed, run: runId }, (e) => e.kind === "canvas_stroke", "canvas_stroke");
     }
 
@@ -668,7 +675,7 @@ async function testAuthGateContract(ctx, baseUrl, seed, runId) {
   }
 }
 
-async function testTabsContract(ctx, baseUrl, seed, runId) {
+async function testTabsContract(ctx, baseUrl, seed, runId, _opts, trialState) {
   const sc = tabsScenario(seed);
   const urlA = `${baseUrl}/tabs?seed=${seed}&run=${encodeURIComponent(runId)}&tabName=${encodeURIComponent(sc.tabA)}`;
   const urlB = `${baseUrl}/tabs?seed=${seed}&run=${encodeURIComponent(runId)}&tabName=${encodeURIComponent(sc.tabB)}`;
@@ -689,6 +696,7 @@ async function testTabsContract(ctx, baseUrl, seed, runId) {
     if (!closedA?.ok) throw new Error(`Failed to close tab A (${tabAId}): ${extractErrorMessage(closedA)}`);
     const closedTabAId = tabAId;
     tabAId = null;
+    await waitForLedgerEvent(baseUrl, { page: "tabs", seed, run: runId }, (e) => e.kind === "tab_closed" && e.data?.tabName === sc.tabA, "tabA closed");
 
     const status = await runDaex(ctx, ["browser", "status"]);
     const tabsAfter = listStatusTabs(status);
@@ -702,7 +710,16 @@ async function testTabsContract(ctx, baseUrl, seed, runId) {
 
     const pingB = await runDaex(ctx, ["browser", "click", "--tab", tabBId, "--selector", "#tab-ping-btn"]);
     if (pingB.ok) {
+      trialState.cliReportedSuccess = true;
       await waitForLedgerEvent(baseUrl, { page: "tabs", seed, run: runId }, (e) => e.kind === "tab_pinged" && e.data?.tabName === sc.tabB, "tabB pinged");
+    }
+
+    const closedB = await closeTabQuietly(ctx, tabBId);
+    tabBId = null;
+    if (closedB?.ok) {
+      await waitForLedgerEvent(baseUrl, { page: "tabs", seed, run: runId }, (e) => e.kind === "tab_closed" && e.data?.tabName === sc.tabB, "tabB closed");
+    } else if (closedB) {
+      extraReasons.push(`Failed to close surviving tab B during cleanup: ${extractErrorMessage(closedB)}`);
     }
 
     const events = await fetchLedger(baseUrl, { page: "tabs", seed, run: runId });
@@ -728,7 +745,7 @@ async function testTabsContract(ctx, baseUrl, seed, runId) {
   }
 }
 
-async function testMultiFormContract(ctx, baseUrl, seed, runId) {
+async function testMultiFormContract(ctx, baseUrl, seed, runId, _opts, trialState) {
   const sc = multiFormScenario(seed);
   const url = `${baseUrl}/multi-form?seed=${seed}&run=${encodeURIComponent(runId)}`;
   const { tabId } = await openFixtureTab(ctx, url);
@@ -758,6 +775,7 @@ async function testMultiFormContract(ctx, baseUrl, seed, runId) {
       { stdinText: JSON.stringify(steps) },
     );
     if (batch.ok) {
+      trialState.cliReportedSuccess = true;
       await waitForLedgerEvent(baseUrl, { page: "multi-form", seed, run: runId }, (e) => e.kind === "multi_form_submitted", "multi_form_submitted");
     }
 
@@ -907,6 +925,16 @@ async function runBrowserBenchmarks(ctx, baseUrl, repeats, opts) {
       results.push(await measureVerb("drag_path", "browser", repeats, () =>
         runDaex(ctx, ["browser", "drag", "--tab", canvasTabId, "--path", pathSpec, "--coordinate-space", "viewport"]),
       ));
+    } else {
+      results.push({
+        surface: "browser",
+        verb: "drag_path",
+        status: "error",
+        coldMs: null,
+        warm: computeLatencyStats([]),
+        failures: 1,
+        lastError: "Could not resolve #draw-canvas viewport bounds from browser observe.",
+      });
     }
   } finally {
     await closeTabQuietly(ctx, formTabId);
@@ -971,7 +999,9 @@ async function runAppleBenchmarks(ctx, repeats, opts) {
   results.push(statusBench);
 
   const probe = await runDaex(ctx, ["apple", "devices"]);
-  const devices = Array.isArray(probe.data?.devices) ? probe.data.devices : [];
+  const devices = Array.isArray(probe.data)
+    ? probe.data
+    : (Array.isArray(probe.data?.devices) ? probe.data.devices : []);
   const booted = devices.find((d) => String(d?.state || "").toLowerCase() === "booted");
   if (!booted) {
     results.push({
@@ -997,7 +1027,18 @@ async function runAndroidBenchmarks(ctx, repeats, opts) {
   results.push(statusBench);
 
   const probe = await runDaex(ctx, ["android", "status"]);
-  const running = Boolean(probe.ok && (probe.data?.running || probe.data?.booted || probe.data?.state === "running"));
+  const laneState = String(probe.data?.lane?.state ?? probe.data?.state ?? "").toLowerCase();
+  const running = Boolean(
+    probe.ok
+    && (
+      laneState === "running"
+      || laneState === "booted"
+      || laneState === "ready"
+      || probe.data?.lane?.running === true
+      || probe.data?.running === true
+      || probe.data?.booted === true
+    ),
+  );
   if (!running) {
     results.push({
       surface: "android",

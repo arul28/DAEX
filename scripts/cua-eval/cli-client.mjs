@@ -35,6 +35,61 @@ const INHERITED_SESSION_ENV_KEYS = [
   "DAEX_WORKSPACE_ROOT",
 ];
 
+/** Resolves a bare command name on PATH (including PATHEXT on Windows). */
+function resolveExecutableOnPath(command) {
+  if (!command || /[\\/]/.test(command)) return command;
+  const pathEnv = process.env.PATH || process.env.Path || "";
+  const dirs = pathEnv.split(path.delimiter).filter(Boolean);
+  const exts = process.platform === "win32"
+    ? (process.env.PATHEXT || ".COM;.EXE;.BAT;.CMD").split(";").filter(Boolean)
+    : [""];
+  const hasExt = process.platform === "win32" && /\.[a-z0-9]+$/i.test(command);
+  for (const dir of dirs) {
+    const candidates = hasExt ? [path.join(dir, command)] : exts.map((ext) => path.join(dir, `${command}${ext}`));
+    for (const candidate of candidates) {
+      try {
+        if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) return candidate;
+      } catch {}
+    }
+  }
+  return command;
+}
+
+/**
+ * Inspects a Windows `.cmd`/`.bat` shim (npm or DAEX wrapper) to unwrap its
+ * underlying Node `.cjs`/`.mjs`/`.js` entrypoint so we can spawn Node directly
+ * without `cmd.exe` metacharacter/quoting hazards (e.g. `&` in fixture URLs).
+ */
+function resolveNodeEntryFromWinShim(shimPath) {
+  try {
+    const content = fs.readFileSync(shimPath, "utf8");
+    const shimDir = path.dirname(shimPath);
+    const matches = [...content.matchAll(/["']([^"'\r\n]+\.(?:cjs|mjs|js))["']/gi)];
+    for (const match of matches) {
+      let target = match[1]
+        .replace(/%~dp0\\?/gi, `${shimDir}${path.sep}`)
+        .replace(/%dp0%\\?/gi, `${shimDir}${path.sep}`);
+      if (target.includes("%")) continue;
+      if (!path.isAbsolute(target)) target = path.resolve(shimDir, target);
+      if (fs.existsSync(target) && fs.statSync(target).isFile()) return target;
+    }
+  } catch {}
+  return null;
+}
+
+/** Quotes a single argument for `cmd.exe /d /s /c` with `windowsVerbatimArguments`. */
+function quoteCmdArg(arg) {
+  const str = String(arg);
+  if (str.length === 0) return '""';
+  // Double-quoting protects spaces and `& | < > ( ) ^ ; , =`.
+  // Escape embedded double quotes and backslashes preceding quotes, and escape `%` via caret outside quotes.
+  const escaped = str
+    .replace(/(\\*)"/g, '$1$1\\"')
+    .replace(/(\\+)$/, "$1$1")
+    .replace(/%/g, '"^%"');
+  return `"${escaped}"`;
+}
+
 /**
  * Resolves how to spawn the DAEX CLI cleanly across macOS, Windows, and Linux.
  * Prefers `--cli`, then the repo's built `apps/ade-cli/dist/cli.cjs` (which
@@ -50,13 +105,20 @@ export function resolveCliSpec(explicitCli = "") {
   const lower = candidate.toLowerCase();
   if (lower.endsWith(".cjs") || lower.endsWith(".mjs") || lower.endsWith(".js")) {
     const resolved = path.resolve(candidate);
-    return { command: process.execPath, prefixArgs: [resolved], label: resolved, isNodeScript: true };
+    return { command: process.execPath, prefixArgs: [resolved], label: resolved, isNodeScript: true, isWinCmd: false };
   }
-  const resolvedCmd = /[\\/]/.test(candidate) ? path.resolve(candidate) : candidate;
-  if (process.platform === "win32" && (lower.endsWith(".cmd") || lower.endsWith(".bat"))) {
-    return { command: resolvedCmd, prefixArgs: [], label: resolvedCmd, isNodeScript: false, shell: true };
+  const resolvedCmd = /[\\/]/.test(candidate)
+    ? path.resolve(candidate)
+    : resolveExecutableOnPath(candidate);
+  const resolvedLower = resolvedCmd.toLowerCase();
+  if (process.platform === "win32" && (resolvedLower.endsWith(".cmd") || resolvedLower.endsWith(".bat"))) {
+    const unwrappedScript = resolveNodeEntryFromWinShim(resolvedCmd);
+    if (unwrappedScript) {
+      return { command: process.execPath, prefixArgs: [unwrappedScript], label: unwrappedScript, isNodeScript: true, isWinCmd: false };
+    }
+    return { command: resolvedCmd, prefixArgs: [], label: resolvedCmd, isNodeScript: false, isWinCmd: true };
   }
-  return { command: resolvedCmd, prefixArgs: [], label: resolvedCmd, isNodeScript: false };
+  return { command: resolvedCmd, prefixArgs: [], label: resolvedCmd, isNodeScript: false, isWinCmd: false };
 }
 
 /**
@@ -96,11 +158,11 @@ export function isRecord(value) {
   return Boolean(value && typeof value === "object" && !Array.isArray(value));
 }
 
-/** Unwraps standard DAEX CLI JSON envelopes (`{ result: ... }`, `{ ok, ... }`). */
+/** Unwraps standard DAEX CLI JSON envelopes (`{ result: ... }`, `{ ok, ... }`), preserving array payloads. */
 export function unwrapEnvelope(parsed) {
   if (!isRecord(parsed)) return parsed;
-  if ("result" in parsed && isRecord(parsed.result)) return parsed.result;
-  if ("data" in parsed && isRecord(parsed.data)) return parsed.data;
+  if ("result" in parsed && (isRecord(parsed.result) || Array.isArray(parsed.result))) return parsed.result;
+  if ("data" in parsed && (isRecord(parsed.data) || Array.isArray(parsed.data))) return parsed.data;
   return parsed;
 }
 
@@ -196,10 +258,15 @@ export function runDaex(options, args, { timeoutMs = 45_000, jsonFlag = true, st
   return new Promise((resolve) => {
     let settled = false;
     let timedOut = false;
-    const child = spawn(spec.command, fullArgs, {
+    const spawnCmd = spec.isWinCmd ? (process.env.ComSpec || "cmd.exe") : spec.command;
+    const spawnArgs = spec.isWinCmd
+      ? ["/d", "/s", "/c", `"${[spec.command, ...fullArgs].map(quoteCmdArg).join(" ")}"`]
+      : fullArgs;
+    const child = spawn(spawnCmd, spawnArgs, {
       cwd: options.cwd ?? REPO_ROOT,
       env,
-      shell: spec.shell === true,
+      shell: false,
+      windowsVerbatimArguments: spec.isWinCmd === true,
       stdio: ["pipe", "pipe", "pipe"],
       windowsHide: true,
     });

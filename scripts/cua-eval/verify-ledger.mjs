@@ -41,6 +41,43 @@ function filterTaskEvents(events, { page, seed, run }) {
   });
 }
 
+function pointToSegmentProjection(p, a, b) {
+  const dx = b.x - a.x;
+  const dy = b.y - a.y;
+  const lenSq = dx * dx + dy * dy;
+  if (lenSq === 0) return { dist: Math.hypot(p.x - a.x, p.y - a.y), t: 0 };
+  const t = Math.max(0, Math.min(1, ((p.x - a.x) * dx + (p.y - a.y) * dy) / lenSq));
+  return { dist: Math.hypot(p.x - (a.x + t * dx), p.y - (a.y + t * dy)), t };
+}
+
+/**
+ * Verifies how many ordered guide waypoints a recorded polyline visits within
+ * `tolerancePx`, advancing strictly in waypoint order along the drawn segments.
+ */
+function countOrderedGuideVisits(points, waypoints, tolerancePx = 24) {
+  if (!Array.isArray(points) || points.length < 2 || !Array.isArray(waypoints) || !waypoints.length) {
+    return 0;
+  }
+  const clean = points.filter((p) => p && Number.isFinite(p.x) && Number.isFinite(p.y));
+  if (clean.length < 2) return 0;
+  let nextGuide = 0;
+  for (let i = 1; i < clean.length && nextGuide < waypoints.length; i += 1) {
+    const a = clean[i - 1];
+    const b = clean[i];
+    let minT = -0.05;
+    while (nextGuide < waypoints.length) {
+      const { dist, t } = pointToSegmentProjection(waypoints[nextGuide], a, b);
+      if (dist <= tolerancePx && t >= minT) {
+        minT = t - 0.05;
+        nextGuide += 1;
+      } else {
+        break;
+      }
+    }
+  }
+  return nextGuide;
+}
+
 /**
  * Verifies one contract / black-box task purely from independent server-side
  * ledger events.
@@ -53,6 +90,7 @@ export function verifyTaskLedger({
   events = [],
   cliReportedSuccess = null,
   requireReorder = false,
+  requireTabCleanup = true,
   delayMs = 600,
 }) {
   const normalizedSeed = normalizeSeed(seed, 1);
@@ -192,33 +230,36 @@ export function verifyTaskLedger({
       const sc = richDomScenario(normalizedSeed);
       const shadows = scoped.filter((e) => e.kind === "shadow_confirmed" && e.data?.confirmed === true);
       const saves = scoped.filter((e) => e.kind === "rich_dom_saved");
-      const matchingSave = saves.find((s) =>
-        s.data?.priority === sc.expected.priority
-        && s.data?.region === sc.expected.region
-        && s.data?.shadowConfirmed === true
-        && s.data?.releaseDate === sc.expected.releaseDate
-        && s.data?.notes === sc.expected.notes,
-      );
+      const matchesExpected = (s) =>
+        s?.data?.priority === sc.expected.priority
+        && s?.data?.region === sc.expected.region
+        && s?.data?.shadowConfirmed === true
+        && s?.data?.releaseDate === sc.expected.releaseDate
+        && s?.data?.notes === sc.expected.notes;
+      const mismatched = saves.filter((s) => !matchesExpected(s));
+      const finalSave = saves.length ? saves[saves.length - 1] : null;
+      wrongClicks = mismatched.length;
 
       if (shadows.length === 0) {
         reasons.push("Shadow DOM button (aria-labelledby) was never confirmed.");
       }
-      if (saves.length === 0) {
+      if (!finalSave) {
         reasons.push("Rich DOM Save configuration button was never clicked.");
-      } else if (!matchingSave) {
-        const last = saves[saves.length - 1].data || {};
+      } else if (!matchesExpected(finalSave)) {
+        const last = finalSave.data || {};
         reasons.push(
-          `Saved values mismatch — got priority=${JSON.stringify(last.priority)}, region=${JSON.stringify(last.region)}, `
+          `Final saved values mismatch — got priority=${JSON.stringify(last.priority)}, region=${JSON.stringify(last.region)}, `
           + `shadow=${JSON.stringify(last.shadowConfirmed)}, date=${JSON.stringify(last.releaseDate)}, notes=${JSON.stringify(last.notes)}; `
           + `expected ${JSON.stringify(sc.expected)}.`,
         );
-        wrongClicks = saves.length;
       }
       passed = reasons.length === 0;
       evidence = {
         expected: sc.expected,
         shadowConfirmations: shadows.length,
-        lastSave: saves.length ? saves[saves.length - 1].data : null,
+        saveCount: saves.length,
+        mismatchedSaves: mismatched.length,
+        lastSave: finalSave ? finalSave.data : null,
       };
       break;
     }
@@ -226,6 +267,7 @@ export function verifyTaskLedger({
     case "canvas": {
       const sc = canvasScenario(normalizedSeed);
       const strokes = scoped.filter((e) => e.kind === "canvas_stroke");
+      let orderedGuidesVisited = 0;
       if (strokes.length === 0) {
         reasons.push("No canvas stroke was recorded.");
       } else {
@@ -239,11 +281,19 @@ export function verifyTaskLedger({
         if ((last.totalLengthPx ?? 0) < sc.minLengthPx) {
           reasons.push(`Expected stroke length >= ${sc.minLengthPx}px, got ${last.totalLengthPx ?? 0}px.`);
         }
+        orderedGuidesVisited = countOrderedGuideVisits(last.points, sc.waypoints, 24);
+        if (orderedGuidesVisited < sc.waypoints.length) {
+          reasons.push(
+            `Stroke visited only ${orderedGuidesVisited}/${sc.waypoints.length} numbered guide waypoints in order.`,
+          );
+        }
       }
       passed = reasons.length === 0;
       evidence = {
         minPoints: sc.minPoints,
         minLengthPx: sc.minLengthPx,
+        expectedGuides: sc.waypoints.length,
+        orderedGuidesVisited,
         strokes: strokes.map((s) => s.data),
       };
       break;
@@ -283,15 +333,23 @@ export function verifyTaskLedger({
       const openedB = opened.some((e) => e.data?.tabName === sc.tabB);
       const pingedA = pinged.filter((e) => e.data?.tabName === sc.tabA);
       const pingedB = pinged.filter((e) => e.data?.tabName === sc.tabB);
+      const closedA = closed.filter((e) => e.data?.tabName === sc.tabA);
       const closedB = closed.filter((e) => e.data?.tabName === sc.tabB);
       wrongClicks = pingedA.length;
 
       if (!openedA) reasons.push(`Tab A (${sc.tabA}) was never opened.`);
       if (!openedB) reasons.push(`Tab B (${sc.tabB}) was never opened.`);
       if (pingedA.length > 0) reasons.push(`Tab A (${sc.tabA}) was unexpectedly pinged instead of surviving tab B.`);
+      if (closedA.length === 0) reasons.push(`Tab A (${sc.tabA}) close was never recorded.`);
       if (!pingedB.length) reasons.push(`Surviving tab B (${sc.tabB}) was never pinged after closing tab A.`);
+      if (closedA.length > 0 && pingedB.length > 0 && !pingedB.some((p) => (p.seq ?? 0) > (closedA[0].seq ?? 0))) {
+        reasons.push(`Tab B (${sc.tabB}) was pinged before Tab A (${sc.tabA}) closed.`);
+      }
       if (closedB.length > 0 && pingedB.length > 0 && (closedB[0].seq ?? 0) < (pingedB[0].seq ?? 0)) {
         reasons.push(`Tab B (${sc.tabB}) closed before its isolation ping.`);
+      }
+      if (requireTabCleanup && closedB.length === 0) {
+        reasons.push(`Tab B (${sc.tabB}) was not closed during final cleanup.`);
       }
       passed = reasons.length === 0;
       evidence = {
@@ -307,24 +365,28 @@ export function verifyTaskLedger({
     case "multi-form": {
       const sc = multiFormScenario(normalizedSeed);
       const submits = scoped.filter((e) => e.kind === "multi_form_submitted");
-      const valid = submits.find((s) =>
-        s.data?.email === sc.expected.email
-        && s.data?.role === sc.expected.role
-        && s.data?.notes === sc.expected.notes,
-      );
-      if (submits.length === 0) {
+      const matchesExpected = (s) =>
+        s?.data?.email === sc.expected.email
+        && s?.data?.role === sc.expected.role
+        && s?.data?.notes === sc.expected.notes;
+      const mismatched = submits.filter((s) => !matchesExpected(s));
+      const finalSubmit = submits.length ? submits[submits.length - 1] : null;
+      wrongClicks = mismatched.length;
+
+      if (!finalSubmit) {
         reasons.push("Multi-field form was never submitted.");
-      } else if (!valid) {
-        const last = submits[submits.length - 1].data || {};
+      } else if (!matchesExpected(finalSubmit)) {
+        const last = finalSubmit.data || {};
         reasons.push(
-          `Multi-field form mismatch — got email=${JSON.stringify(last.email)}, role=${JSON.stringify(last.role)}, `
+          `Final multi-field form mismatch — got email=${JSON.stringify(last.email)}, role=${JSON.stringify(last.role)}, `
           + `notes=${JSON.stringify(last.notes)}; expected ${JSON.stringify(sc.expected)}.`,
         );
-        wrongClicks = submits.length;
       }
       passed = reasons.length === 0;
       evidence = {
         expected: sc.expected,
+        submissionCount: submits.length,
+        mismatchedSubmissions: mismatched.length,
         submissions: submits.map((s) => ({ seq: s.seq, email: s.data?.email, role: s.data?.role, notes: s.data?.notes, correct: s.data?.correct })),
       };
       break;
