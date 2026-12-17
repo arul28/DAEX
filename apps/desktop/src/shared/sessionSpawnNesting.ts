@@ -91,6 +91,20 @@ export function emptySpawnNestingIndex<
  * chats; tracked CLI subagents are not. Owned here because filing lives in
  * shared, not the renderer.
  */
+/**
+ * The person took this chat over (Stop reports), the one rule the chat service
+ * and the CTO's tools read. Older peers recorded only the banner timestamp:
+ * that counts while the parent is live, so another coordinator may still
+ * adopt a legacy orphan whose parent is gone.
+ */
+export function spawnReportingTakenOver(
+  session: { spawnKind?: string | null; reportingTakenOver?: boolean | null; subagentTakeoverPromptShownAt?: string | null },
+  parentLive = true,
+): boolean {
+  return session.spawnKind === "peer"
+    && (session.reportingTakenOver ?? (parentLive && Boolean(session.subagentTakeoverPromptShownAt)));
+}
+
 export function isChatToolType(toolType: string | null | undefined): boolean {
   if (!toolType) return false;
   const normalized = toolType.trim().toLowerCase();

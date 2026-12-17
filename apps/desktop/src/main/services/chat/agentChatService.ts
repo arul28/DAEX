@@ -705,6 +705,7 @@ import {
   chatReportsToParent,
   isAdeFreeModelId,
 } from "../../../shared/adeFreeModels";
+import { spawnReportingTakenOver } from "../../../shared/sessionSpawnNesting";
 import type { FreeModelsRelay, FreeModelsRelayRegistration } from "../freeModels/freeModelsRelay";
 import {
   ADE_FREE_MODELS_SIGN_IN_MESSAGE,
@@ -62282,11 +62283,8 @@ export function createAgentChatService(args: {
     }
   };
 
-  // Older peers recorded only the banner timestamp. Protect a live link,
-  // but let another coordinator adopt a legacy orphan whose parent is gone.
   const reportingTakenOver = (session: AgentChatSession, parentLive = true): boolean =>
-    session.spawnKind === "peer"
-    && (session.reportingTakenOver ?? (parentLive && Boolean(session.subagentTakeoverPromptShownAt)));
+    spawnReportingTakenOver(session, parentLive);
 
   const applySpawnKindChange = ({
     sessionId,
@@ -62295,7 +62293,7 @@ export function createAgentChatService(args: {
   }: {
     sessionId: string;
     spawnKind: AgentChatSpawnKind;
-    source: "takeover" | "promote" | "parent_dispatch" | "orphan";
+    source: "takeover" | "parent_release" | "promote" | "parent_dispatch" | "orphan";
   }): AgentChatSession => {
     const managed = ensureManagedSession(sessionId);
     const parentSessionId = managed.session.orchestrationParentSessionId?.trim() || "";
@@ -62327,7 +62325,9 @@ export function createAgentChatService(args: {
       spawnKind,
       source,
     });
-    if (spawnKind === "peer" && previous !== "peer" && source === "takeover") {
+    // A takeover by the person, or the parent releasing its own child: either
+    // way the parent stops waiting on it. Only a takeover tells the parent.
+    if (spawnKind === "peer" && previous !== "peer" && (source === "takeover" || source === "parent_release")) {
       parentWakes.withdraw(parentSessionId, sessionId);
       ctoChildReportWakes.withdraw(parentSessionId, sessionId);
       const held = ctoHeldChildReports.get(parentSessionId);
@@ -62342,7 +62342,7 @@ export function createAgentChatService(args: {
         }
         saveHeldCtoChildReports();
       }
-      if (parentChatStillExists(parentSessionId)) {
+      if (source === "takeover" && parentChatStillExists(parentSessionId)) {
         postSpawnTakeoverNote(managed, parentSessionId);
       }
     }
@@ -62403,14 +62403,33 @@ export function createAgentChatService(args: {
     return true;
   };
 
-  const setSpawnKind = ({ sessionId, spawnKind }: AgentChatSetSpawnKindArgs): AgentChatSession => {
+  const setSpawnKind = ({ sessionId, spawnKind, actingAgentSessionId }: AgentChatSetSpawnKindArgs): AgentChatSession => {
     if (spawnKind !== "subagent" && spawnKind !== "peer") {
       throw new Error(`Spawn type must be "subagent" (reports back) or "peer" (does not report back).`);
+    }
+    // The chat's own parent (the CTO or a scout) stopping its reports is no
+    // takeover by the person: no "took over" note, and its next message to
+    // the chat may turn reports back on.
+    // A stale actor (the parent changed since the caller checked) is refused,
+    // never recorded as the person's takeover.
+    // The parent turning reports back on is checked here too, at the change:
+    // a takeover by the person since its check is never undone without asking.
+    const actor = actingAgentSessionId?.trim();
+    if (actor) {
+      const session = ensureManagedSession(sessionId).session;
+      if (actor !== session.orchestrationParentSessionId?.trim()) {
+        throw new Error("This chat no longer reports to you, so you can't change whether it reports back.");
+      }
+      if (spawnKind === "subagent" && reportingTakenOver(session)) {
+        throw new Error("The user took this chat over, so it can't report back to you without asking them.");
+      }
+      // Already not reporting: nothing to release, and a takeover stays one.
+      if (spawnKind === "peer" && session.spawnKind === "peer") return session;
     }
     return applySpawnKindChange({
       sessionId,
       spawnKind,
-      source: spawnKind === "peer" ? "takeover" : "promote",
+      source: spawnKind === "peer" ? (actor ? "parent_release" : "takeover") : "promote",
     });
   };
 

@@ -1248,6 +1248,44 @@ describe("createAgentChatService", () => {
       expect((await service.getSessionSummary(child.id))?.spawnKind).toBe("peer");
     });
 
+    it("records the parent stopping its own child's reports as a release, not the person's takeover", async () => {
+      const events: AgentChatEventEnvelope[] = [];
+      const { service } = createService({ onEvent: (event: AgentChatEventEnvelope) => events.push(event) });
+      const parent = await service.createSession({ laneId: "lane-1", provider: "claude", model: "sonnet" });
+      const child = async () => (await service.createSession({
+        laneId: "lane-1", provider: "claude", model: "sonnet", orchestrationParentSessionId: parent.id, spawnKind: "subagent",
+      })).id;
+      const released = await child();
+      const takenOver = await child();
+
+      // Any other actor (a parent that changed since the caller checked) is refused, never a takeover.
+      expect(() => service.setSpawnKind({ sessionId: released, spawnKind: "peer", actingAgentSessionId: "someone-else" }))
+        .toThrow(/no longer reports to you/);
+      expect((await service.getSessionSummary(released))?.spawnKind).toBe("subagent");
+      const release = service.setSpawnKind({ sessionId: released, spawnKind: "peer", actingAgentSessionId: parent.id });
+      // No actor: the person's takeover, as before.
+      const takeover = service.setSpawnKind({ sessionId: takenOver, spawnKind: "peer" });
+
+      expect(release).toMatchObject({ spawnKind: "peer", reportingTakenOver: false });
+      expect(release.subagentTakeoverPromptShownAt).toBeFalsy();
+      expect(takeover).toMatchObject({ spawnKind: "peer", reportingTakenOver: true });
+      await vi.waitFor(() => {
+        expect(events.some((event) => event.event.type === "system_notice" && event.event.status === "spawn_takeover"
+          && (event.event.detail as any)?.spawnTakeover?.childSessionId === takenOver)).toBe(true);
+      });
+      expect(events.some((event) => event.event.type === "system_notice" && event.event.status === "spawn_takeover"
+        && (event.event.detail as any)?.spawnTakeover?.childSessionId === released)).toBe(false);
+
+      // The parent's own release or promote re-checks at the change: a takeover since its check stays.
+      expect(service.setSpawnKind({ sessionId: takenOver, spawnKind: "peer", actingAgentSessionId: parent.id }))
+        .toMatchObject({ spawnKind: "peer", reportingTakenOver: true });
+      expect(() => service.setSpawnKind({ sessionId: takenOver, spawnKind: "subagent", actingAgentSessionId: parent.id }))
+        .toThrow(/took this chat over/);
+      expect((await service.getSessionSummary(takenOver))?.spawnKind).toBe("peer");
+      expect(service.setSpawnKind({ sessionId: released, spawnKind: "subagent", actingAgentSessionId: parent.id }))
+        .toMatchObject({ spawnKind: "subagent", reportingTakenOver: false });
+    });
+
     it("promotes a peer back to a subagent when the parent still exists", async () => {
       const events: AgentChatEventEnvelope[] = [];
       const stream = vi.fn(() => (async function* () {
