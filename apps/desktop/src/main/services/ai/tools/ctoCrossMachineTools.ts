@@ -27,7 +27,8 @@ import {
   type CtoRemoteActionCall,
 } from "./ctoCrossMachine";
 import { BRAND } from "../../../../shared/brand";
-import { parentChatRowId } from "../../../../shared/runtimeClientNames";
+import { parseForeignCallerSessionId } from "../../../../shared/runtimeClientNames";
+import { spawnReportingTakenOver } from "../../../../shared/sessionSpawnNesting";
 import {
   isCloudSelfApprovedAction,
   isMachineLocalCloudSelfApprovedAction,
@@ -547,26 +548,36 @@ export function createCtoCrossMachineToolKit(deps: CtoCrossMachineToolDeps) {
 
   /**
    * `chat.setSpawnKind` on a chat that reports to this CTO or scout: whether
-   * its own child reports back is bookkeeping it can undo, so no card. Handing
-   * reports back to a chat marked taken over still asks, since the person may
-   * have taken it. Any doubt (an unreadable chat, another parent) asks.
+   * its own child reports back is bookkeeping it can undo, so no card. Returns
+   * the chat's parent id as that machine stores it (this chat's id here,
+   * `remote:<device>:<id>` on another machine), or null to ask. Handing
+   * reports back to a chat the person took over still asks, and so does any
+   * doubt (an unreadable chat, another parent).
    */
-  const reportingSwitchOfOwnChild = async (
-    cross: CtoCrossMachineDeps,
+  const ownChildParentId = async (
     target: CtoMachineTarget,
     args: Record<string, unknown> | undefined,
-  ): Promise<boolean> => {
+  ): Promise<string | null> => {
     const sessionId = typeof args?.sessionId === "string" ? args.sessionId.trim() : "";
     const spawnKind = args?.spawnKind;
-    const caller = deps.currentSessionId?.trim();
-    if (!sessionId || !caller || (spawnKind !== "peer" && spawnKind !== "subagent")) return false;
+    const caller = deps.currentSessionId.trim();
+    if (!sessionId || !caller || (spawnKind !== "peer" && spawnKind !== "subagent")) return null;
     try {
-      const chat = await cross.runAction(target, { domain: "chat", action: "getSessionSummary", args: { sessionId } });
-      if (!isRecord(chat) || typeof chat.orchestrationParentSessionId !== "string") return false;
-      if (parentChatRowId(chat.orchestrationParentSessionId) !== caller) return false;
-      return spawnKind === "peer" || chat.reportingTakenOver !== true;
-    } catch {
-      return false;
+      const chat = asRemoteChat(await runRemote(target, { domain: "chat", action: "getSessionSummary", args: { sessionId } }));
+      const parent = chat?.orchestrationParentSessionId?.trim() ?? "";
+      const ownChild = target.isThisMachine
+        ? parent === caller
+        : parseForeignCallerSessionId(parent)?.chatSessionId === caller;
+      if (!chat || !ownChild) return null;
+      return spawnKind === "subagent" && spawnReportingTakenOver(chat) ? null : parent;
+    } catch (error) {
+      // The card shows instead; say why it asked.
+      captureError(error, {
+        tags: { area: "cto.set_spawn_kind_owner_check" },
+        fingerprint: ["cto", "set_spawn_kind_owner_check_failed"],
+        handled: true,
+      });
+      return null;
     }
   };
 
@@ -629,7 +640,8 @@ export function createCtoCrossMachineToolKit(deps: CtoCrossMachineToolDeps) {
         const selfApprovedCloud = isCloudSelfApprovedAction(normalizedDomain, normalizedAction);
         const machineLocalCloud = isMachineLocalCloudSelfApprovedAction(normalizedDomain, normalizedAction);
         const readOnly = actionKind !== "write";
-        // Whether a chat reports back is checked once the machine is known.
+        // setSpawnKind may skip the card; whether it does needs the target
+        // machine, so its purpose check waits until then.
         const reportingSwitch = normalizedDomain === "chat" && normalizedAction === "setSpawnKind";
         // A person can't decide on an action's name, so the card needs the reason.
         if (actionKind !== "read" && !selfApprovedCloud && !reportingSwitch && !purpose) {
@@ -644,9 +656,8 @@ export function createCtoCrossMachineToolKit(deps: CtoCrossMachineToolDeps) {
         // this scout's home chat, so remote machine-local calls confirm once at
         // home via `confirmDestructive`.
         const delegatesApprovalToCloud = selfApprovedCloud && (!machineLocalCloud || resolvedTarget.isThisMachine);
-        const ownChildReporting = reportingSwitch
-          && await reportingSwitchOfOwnChild(deps.crossMachine, resolvedTarget, args);
-        const needsApproval = actionKind !== "read" && !delegatesApprovalToCloud && !ownChildReporting;
+        const ownChildParent = reportingSwitch ? await ownChildParentId(resolvedTarget, args) : null;
+        const needsApproval = actionKind !== "read" && !delegatesApprovalToCloud && !ownChildParent;
         if (needsApproval && !purpose) {
           return missingPurposeError();
         }
@@ -669,10 +680,17 @@ export function createCtoCrossMachineToolKit(deps: CtoCrossMachineToolDeps) {
           });
           if (declined) return declined;
         }
+        // The release marker is the tool's to set, after the check above, never the model's.
+        let callArgs = args;
+        if (reportingSwitch && args) {
+          const { actingAgentSessionId: _modelSent, ...switchArgs } = args;
+          const releases = ownChildParent && switchArgs.spawnKind === "peer";
+          callArgs = releases ? { ...switchArgs, actingAgentSessionId: ownChildParent } : switchArgs;
+        }
         const result = await deps.crossMachine.runAction(target, {
           domain,
           action,
-          ...(args ? { args } : {}),
+          ...(callArgs ? { args: callArgs } : {}),
           ...(arg !== undefined ? { arg } : {}),
           ...(deps.currentSessionId ? { callerChatSessionId: deps.currentSessionId } : {}),
           ...(timeoutSeconds ? { timeoutMs: timeoutSeconds * 1000 } : {}),

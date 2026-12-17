@@ -8400,6 +8400,13 @@ export type AgentChatArchiveArgs = {
 export type AgentChatSetSpawnKindArgs = {
   sessionId: string;
   spawnKind: AgentChatSpawnKind;
+  /**
+   * The CTO or scout that started the chat, stopping its reports itself: set
+   * by the runtime or the CTO's tool after it proves it is the chat's parent.
+   * Equal to the chat's parent, a "peer" change is a release, not a takeover
+   * by the person. Anything else is ignored.
+   */
+  actingAgentSessionId?: string;
 };
 
 /**

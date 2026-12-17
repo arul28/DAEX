@@ -2629,7 +2629,7 @@ describe("adeRpcServer", () => {
   ])("lets the CTO's shell continue or demote its own child (caller $callerIdentityKey)", async ({ callerIdentityKey, childAllowed }) => {
     const fixture = createRuntime();
     const continueUsageLimitOnAlternate = vi.fn(async (args: { sessionId: string }) => ({ sessionId: args.sessionId, continued: true }));
-    const setSpawnKind = vi.fn((args: { sessionId: string; spawnKind: string }) => ({ id: args.sessionId, spawnKind: args.spawnKind }));
+    const setSpawnKind = vi.fn((args: { sessionId: string; spawnKind: string; actingAgentSessionId?: string }) => ({ id: args.sessionId, spawnKind: args.spawnKind }));
     const chat = fixture.runtime.agentChatService as any;
     chat.continueUsageLimitOnAlternate = continueUsageLimitOnAlternate;
     chat.setSpawnKind = setSpawnKind;
@@ -2660,13 +2660,16 @@ describe("adeRpcServer", () => {
     const spawnKindCall = (sessionId: string, spawnKind: string) => callTool(handler, "run_ade_action", {
       domain: "chat",
       action: "setSpawnKind",
-      args: { sessionId, spawnKind },
+      // Stamped by the runtime, never taken from the caller.
+      args: { sessionId, spawnKind, actingAgentSessionId: "forged" },
     });
     expect((await spawnKindCall("child-1", "peer"))?.isError).toBe(childAllowed ? undefined : true);
     expect((await spawnKindCall("child-1", "subagent"))?.isError).toBe(true);
     expect((await spawnKindCall("grandchild-1", "peer"))?.isError).toBe(true);
     expect((await spawnKindCall("other-chat", "peer"))?.isError).toBe(true);
-    expect(setSpawnKind.mock.calls.map(([args]) => args.sessionId)).toEqual(childAllowed ? ["child-1"] : []);
+    expect(setSpawnKind.mock.calls.map(([args]) => args)).toEqual(
+      childAllowed ? [{ sessionId: "child-1", spawnKind: "peer", actingAgentSessionId: "cto-chat" }] : [],
+    );
   });
 
   it("scopes PTY and terminal writes to the caller's lane or chat, and lets it read any terminal", async () => {

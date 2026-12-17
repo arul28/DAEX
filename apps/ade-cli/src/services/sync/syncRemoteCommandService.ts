@@ -3348,9 +3348,12 @@ function parseAgentChatSetSpawnKindArgs(value: Record<string, unknown>): AgentCh
   if (spawnKind !== "subagent" && spawnKind !== "peer") {
     throw new Error("chat.setSpawnKind requires spawnKind to be subagent or peer.");
   }
+  const actingAgentSessionId = typeof value.actingAgentSessionId === "string" ? value.actingAgentSessionId.trim() : "";
   return {
     sessionId: requireString(value.sessionId, "chat.setSpawnKind requires sessionId."),
     spawnKind,
+    // The CTO's tool on another machine, releasing a chat it started (checked by the service).
+    ...(actingAgentSessionId ? { actingAgentSessionId } : {}),
   };
 }
 

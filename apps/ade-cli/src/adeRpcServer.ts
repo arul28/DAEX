@@ -4826,6 +4826,9 @@ const CTO_CHILD_USAGE_LIMIT_ACTIONS: ReadonlySet<string> = new Set([
   "continueUsageLimitOnAlternate",
 ]);
 
+/** Chat actions that check whether the caller is the CTO thread before the scope runs. */
+const CTO_TRUSTED_CHILD_ACTIONS: ReadonlySet<string> = new Set([...CTO_CHILD_USAGE_LIMIT_ACTIONS, "setSpawnKind"]);
+
 /**
  * Chat actions whose caller the runtime stamps as `runtimeActor`: everything
  * an agent can use to create a chat, change its permissions, or start a CLI
@@ -4955,6 +4958,11 @@ function scopeChatAdeActionArgs(
     }
     return { ...parentArgs, sessionId: requestedSessionId, actingAgentSessionId: callerChatSessionId };
   }
+  if (action === "setSpawnKind") {
+    // The release marker is stamped below for the CTO's own child, never taken from a caller.
+    const { actingAgentSessionId: _callerSent, ...spawnKindArgs } = chatArgs;
+    chatArgs = spawnKindArgs;
+  }
   const spawnKindUpdate = action === "updateSession" && chatUpdateSessionMutatesSpawnKind(chatArgs);
   if (!SCOPED_CHAT_ACTIONS.has(action) && !spawnKindUpdate) return chatArgs;
   if (isUnboundAdeCliCaller(session)) {
@@ -4996,9 +5004,7 @@ function scopeChatAdeActionArgs(
   // The service only lowers a hand an agent raised, never a person's.
   const requestedDescendant = (): boolean => requestedSessionId != null
     && crossMachineMoveRelation(callerChatSessionId, requestedSessionId, (sessionId) =>
-      runtime.agentChatService?.getChatParentSessionId?.(sessionId)
-        ?? runtime.sessionService.get(sessionId)?.orchestrationParentSessionId
-        ?? null) === "descendant";
+      directParentSessionId(runtime, sessionId)) === "descendant";
   const requestedDescendantAsk = action === "clearAsk" && requestedDescendant();
   // The CTO (or a scout) continues a usage-limited chat it started, from its
   // shell, as its own `runMachineAction` already can: only its descendants.
@@ -5006,16 +5012,14 @@ function scopeChatAdeActionArgs(
     && CTO_CHILD_USAGE_LIMIT_ACTIONS.has(action)
     && requestedDescendant();
   // The CTO (or a scout) stops a chat it started from reporting back
-  // (`daex chat demote <child>`), as its `runMachineAction` does without a
-  // card: only a chat whose parent is the caller itself.
+  // (`daex chat demote <child>`); its `runMachineAction` may also turn reports
+  // back on. Only a chat whose parent is the caller itself, and only "peer".
   const requestedCtoChildDemote = options.callerIsCtoThread === true
     && action === "setSpawnKind"
     && chatArgs.spawnKind === "peer"
     && requestedSessionId != null
     && callerChatSessionId != null
-    && (runtime.agentChatService?.getChatParentSessionId?.(requestedSessionId)
-      ?? runtime.sessionService.get(requestedSessionId)?.orchestrationParentSessionId
-      ?? null) === callerChatSessionId;
+    && directParentSessionId(runtime, requestedSessionId) === callerChatSessionId;
   if (
     !callerChatSessionId
     || (
@@ -5030,6 +5034,7 @@ function scopeChatAdeActionArgs(
     chatAccessDenied(method, { callerChatSessionId, requestedSessionId });
   }
   if (!requestedSessionId) scopedArgs.sessionId = callerChatSessionId;
+  if (requestedCtoChildDemote) scopedArgs.actingAgentSessionId = callerChatSessionId;
   return scopedArgs;
 }
 
@@ -8331,7 +8336,7 @@ async function runTool(args: {
           kind: "auto",
         };
       } else {
-        const callerIsCtoThread = (CTO_CHILD_USAGE_LIMIT_ACTIONS.has(action) || action === "setSpawnKind")
+        const callerIsCtoThread = CTO_TRUSTED_CHILD_ACTIONS.has(action)
           && callerSessionId != null
           && await chatIsTrustedCtoThread(runtime, callerSessionId);
         scopedObjectArgs = scopeChatAdeActionArgs(
