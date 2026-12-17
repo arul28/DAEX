@@ -649,7 +649,7 @@ class Stage {
         g.DrawLines(&outline, pts.data(), static_cast<INT>(pts.size()));
         g.DrawLines(&ink, pts.data(), static_cast<INT>(pts.size()));
       }
-      if (words) DrawPill(g, pill, *words, tone, arrive, s);
+      if (words) Pill(g, *words, pill, tone, s);
     });
   }
 

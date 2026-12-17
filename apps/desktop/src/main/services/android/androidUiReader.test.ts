@@ -134,4 +134,15 @@ it("detects Chrome/WebView errors, masks top 6% status bar in raw frame hash, ch
   const fillRes = await domain!.fillElement!({ laneId: "lane-1", query: { text: "Email" }, text: "abc" }) as Record<string, unknown>;
   expect(fillRes.ok).toBe(false);
   expect(fillRes.effect).toMatchObject({ status: "not_checked", changed: false });
+
+  // Format mismatch (raw -> jpeg) must report not_checked instead of false observed.
+  let probeIdx = 0;
+  const switchDomain = buildAndroidDomainService({
+    androidEmulatorService: {
+      inputFrameHash: async () => (probeIdx++ === 0 ? "raw:aaa" : "jpeg:bbb"),
+      tap: async () => undefined,
+    } as never,
+  });
+  const switchRes = await switchDomain!.tap!({ laneId: "lane-1", x: 10, y: 10 }) as Record<string, unknown>;
+  expect(switchRes.effect).toMatchObject({ status: "not_checked", changed: false });
 });

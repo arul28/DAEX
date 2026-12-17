@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { buildCliPlan, parseCliArgs } from "./cli";
 import { buildMacDesktopPlan } from "./cliMacDesktop";
+import { localCuaCall } from "./lib/cliCua";
 
 describe("cliMacDesktop", () => {
   it("keeps signed global screen coordinates through global and command flag parsing", () => {
@@ -10,6 +11,7 @@ describe("cliMacDesktop", () => {
   });
 
   it("rejects bare numeric click tokens that look like element map indexes (L-01)", () => {
+    expect(localCuaCall(["screen", "click", "3"], "lane-1", "chat-1")).toBeNull();
     expect(() => buildMacDesktopPlan(["click", "3"])).toThrow(/bare numeric token '3'.*--handle.*--text "3"/);
     // Explicit --text "3" and handles are still allowed.
     const byText = buildMacDesktopPlan(["click", "--text", "3"]);
