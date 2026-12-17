@@ -26,6 +26,7 @@ import {
 } from "./release-tools/check-ios-minimum.mjs";
 import { buildReleaseManifest } from "./release-tools/release-manifest.mjs";
 import { assertMachOArchitectures } from "../apps/desktop/scripts/validate-macho-arch.mjs";
+import { repairDarwinX64MachOThreadBss } from "../apps/ade-cli/scripts/darwin-x64-macho-tls.mjs";
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -674,5 +675,262 @@ test("every platform packages the JS built once and proves the app holds the sig
   const pkg = JSON.parse(fs.readFileSync(path.join(repoRoot, "apps", "desktop", "package.json"), "utf8"));
   for (const script of ["prebuild", "build"]) {
     assert.match(pkg.scripts[script], /prebuilt-js\.mjs check \|\| \(node \.\/scripts\/prebuilt-js\.mjs assert-not-prebuilt && /);
+  }
+});
+
+// Builds a minimal thin 64-bit Mach-O executable with LC_SEGMENT_64 commands
+// for testing darwin-x64 postject S_THREAD_LOCAL_ZEROFILL (__thread_bss) repair.
+function buildThinMachO64({ cputype = 0x01000007, filetype = 2, segments = [], trailingBytes = 64 } = {}) {
+  const segBuffers = segments.map((seg) => {
+    const sections = seg.sections ?? [];
+    const cmdsize = 72 + sections.length * 80;
+    const buf = Buffer.alloc(cmdsize);
+    buf.writeUInt32LE(0x19, 0); // LC_SEGMENT_64
+    buf.writeUInt32LE(cmdsize, 4);
+    buf.write(seg.segname, 8, Math.min(16, seg.segname.length), "ascii");
+    buf.writeBigUInt64LE(seg.vmaddr, 24);
+    buf.writeBigUInt64LE(seg.vmsize, 32);
+    buf.writeBigUInt64LE(seg.fileoff ?? 0n, 40);
+    buf.writeBigUInt64LE(seg.filesize ?? 0n, 48);
+    buf.writeUInt32LE(sections.length, 64);
+    sections.forEach((sect, index) => {
+      const base = 72 + index * 80;
+      buf.write(sect.sectname, base, Math.min(16, sect.sectname.length), "ascii");
+      const sectSeg = sect.segname ?? seg.segname;
+      buf.write(sectSeg, base + 16, Math.min(16, sectSeg.length), "ascii");
+      buf.writeBigUInt64LE(sect.addr, base + 32);
+      buf.writeBigUInt64LE(sect.size, base + 40);
+      buf.writeUInt32LE(sect.offset ?? 0, base + 48);
+      buf.writeUInt32LE(sect.align ?? 3, base + 52);
+      buf.writeUInt32LE(sect.flags, base + 64);
+    });
+    return buf;
+  });
+  const cmds = Buffer.concat(segBuffers);
+  const header = Buffer.alloc(32);
+  header.writeUInt32LE(0xfeedfacf, 0); // MH_MAGIC_64
+  header.writeUInt32LE(cputype, 4);
+  header.writeUInt32LE(filetype, 12);
+  header.writeUInt32LE(segments.length, 16);
+  header.writeUInt32LE(cmds.length, 20);
+  return Buffer.concat([header, cmds, Buffer.alloc(trailingBytes, 0xaa)]);
+}
+
+function makeDarwinX64TlsSegments({
+  dataVmaddr = 0x105c3b000n,
+  dataVmsize = 0x40000n,
+  threadDataAddr = 0x105c62ec8n,
+  threadDataSize = 0x8n,
+  threadBssAddr = 0x105c62ed0n,
+  threadBssSize = 0x100n,
+  threadBssOffset = 0,
+  threadBssFlags = 0x12,
+  bssAddr = 0x105c63000n,
+  bssSize = 0x200n,
+  includeThreadBss = true,
+  includeSeaSegment = false,
+} = {}) {
+  const dataSections = [
+    { sectname: "__thread_data", addr: threadDataAddr, size: threadDataSize, offset: 32, align: 3, flags: 0x11 },
+  ];
+  if (includeThreadBss) {
+    dataSections.push({
+      sectname: "__thread_bss",
+      addr: threadBssAddr,
+      size: threadBssSize,
+      offset: threadBssOffset,
+      align: 3,
+      flags: threadBssFlags,
+    });
+  }
+  dataSections.push({ sectname: "__bss", addr: bssAddr, size: bssSize, offset: 0, align: 4, flags: 0x1 });
+  const segments = [
+    { segname: "__DATA", vmaddr: dataVmaddr, vmsize: dataVmsize, sections: dataSections },
+  ];
+  if (includeSeaSegment) {
+    segments.push({
+      segname: "NODE_SEA",
+      vmaddr: dataVmaddr + dataVmsize,
+      vmsize: 0x10000n,
+      sections: [{ sectname: "__NODE_SEA_BLOB", addr: dataVmaddr + dataVmsize, size: 0x10n, offset: 0, align: 0, flags: 0x0 }],
+    });
+  }
+  return segments;
+}
+
+test("darwin-x64 postject TLS repair shifts stale __thread_bss by derived segment delta and no-ops when already valid", async () => {
+  const dir = tempDir("ade-macho-tls-");
+  try {
+    const sourceBuf = buildThinMachO64({ segments: makeDarwinX64TlsSegments() });
+    const sourcePath = path.join(dir, "node-src");
+    fs.writeFileSync(sourcePath, sourceBuf);
+
+    // 1. Reproduce Node 24.24.0 (+0x4000) and a non-0x4000 (+0x7000) relocation with stale __thread_bss.
+    for (const delta of [0x4000n, 0x7000n]) {
+      const patchedBuf = buildThinMachO64({
+        segments: makeDarwinX64TlsSegments({
+          dataVmaddr: 0x105c3b000n + delta,
+          threadDataAddr: 0x105c62ec8n + delta,
+          threadBssAddr: 0x105c62ed0n, // stale: below __thread_data
+          bssAddr: 0x105c63000n + delta,
+          includeSeaSegment: true,
+        }),
+      });
+      const beforePatchSnapshot = Buffer.from(patchedBuf);
+      const patchedPath = path.join(dir, `ade-patched-${delta.toString(16)}`);
+      fs.writeFileSync(patchedPath, patchedBuf);
+
+      const first = await repairDarwinX64MachOThreadBss(sourcePath, patchedPath);
+      assert.equal(first.repaired, true);
+      assert.equal(first.edits.length, 1);
+      assert.equal(first.edits[0].segmentDelta, delta);
+      assert.equal(first.edits[0].previousAddr, 0x105c62ed0n);
+      assert.equal(first.edits[0].repairedAddr, 0x105c62ed0n + delta);
+
+      const afterDisk = fs.readFileSync(patchedPath);
+      const offset = first.edits[0].addrFieldOffset;
+      assert.equal(afterDisk.readBigUInt64LE(offset), 0x105c62ed0n + delta);
+      // Only the 8-byte section_64.addr field changed; all other bytes remain identical.
+      assert.equal(afterDisk.subarray(0, offset).equals(beforePatchSnapshot.subarray(0, offset)), true);
+      assert.equal(afterDisk.subarray(offset + 8).equals(beforePatchSnapshot.subarray(offset + 8)), true);
+
+      // Re-running on the repaired file is a clean no-op.
+      const second = await repairDarwinX64MachOThreadBss(sourcePath, patchedPath);
+      assert.equal(second.repaired, false);
+      assert.deepEqual(second.edits, []);
+    }
+
+    // 2. Already-correct layouts (unchanged Node 24.23.0 or shifted-and-updated) and TLS-free binaries are no-ops.
+    const alreadyCorrectPath = path.join(dir, "ade-already-correct");
+    const alreadyCorrectBuf = buildThinMachO64({
+      segments: makeDarwinX64TlsSegments({
+        dataVmaddr: 0x105c3f000n,
+        threadDataAddr: 0x105c66ec8n,
+        threadBssAddr: 0x105c66ed0n,
+        bssAddr: 0x105c67000n,
+        includeSeaSegment: true,
+      }),
+    });
+    fs.writeFileSync(alreadyCorrectPath, alreadyCorrectBuf);
+    const noop = await repairDarwinX64MachOThreadBss(sourcePath, alreadyCorrectPath);
+    assert.equal(noop.repaired, false);
+    assert.equal(fs.readFileSync(alreadyCorrectPath).equals(alreadyCorrectBuf), true);
+
+    const noTlsSrc = path.join(dir, "no-tls-src");
+    const noTlsPatched = path.join(dir, "no-tls-patched");
+    fs.writeFileSync(noTlsSrc, buildThinMachO64({ segments: makeDarwinX64TlsSegments({ includeThreadBss: false }) }));
+    fs.writeFileSync(noTlsPatched, buildThinMachO64({ segments: makeDarwinX64TlsSegments({ includeThreadBss: false, includeSeaSegment: true }) }));
+    const noTlsResult = await repairDarwinX64MachOThreadBss(noTlsSrc, noTlsPatched);
+    assert.equal(noTlsResult.repaired, false);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("darwin-x64 postject TLS repair fails closed on wrong architecture, malformed Mach-O, and unknown mismatches", async () => {
+  const dir = tempDir("ade-macho-tls-fail-");
+  try {
+    const validSrcBuf = buildThinMachO64({ segments: makeDarwinX64TlsSegments() });
+    const validSrcPath = path.join(dir, "valid-src");
+    fs.writeFileSync(validSrcPath, validSrcBuf);
+
+    const cases = [
+      ["fat universal binary", validSrcBuf, machO([0x01000007, 0x0100000c]), /fat\/universal/],
+      ["arm64 thin binary", validSrcBuf, buildThinMachO64({ cputype: 0x0100000c, segments: makeDarwinX64TlsSegments() }), /cputype/],
+      ["truncated Mach-O", validSrcBuf, validSrcBuf.subarray(0, 48), /sizeofcmds|truncated|invalid/],
+      [
+        "unknown __thread_bss delta",
+        validSrcBuf,
+        buildThinMachO64({
+          segments: makeDarwinX64TlsSegments({
+            dataVmaddr: 0x105c3f000n,
+            threadDataAddr: 0x105c66ec8n,
+            threadBssAddr: 0x105c63ed0n, // neither original nor shifted
+            bssAddr: 0x105c67000n,
+          }),
+        }),
+        /Unexpected __DATA,__thread_bss address/,
+      ],
+      [
+        "changed __thread_bss size",
+        validSrcBuf,
+        buildThinMachO64({
+          segments: makeDarwinX64TlsSegments({
+            dataVmaddr: 0x105c3f000n,
+            threadDataAddr: 0x105c66ec8n,
+            threadBssAddr: 0x105c62ed0n,
+            threadBssSize: 0x120n,
+            bssAddr: 0x105c67000n,
+          }),
+        }),
+        /size changed/,
+      ],
+      [
+        "non-zero __thread_bss file offset",
+        validSrcBuf,
+        buildThinMachO64({
+          segments: makeDarwinX64TlsSegments({
+            dataVmaddr: 0x105c3f000n,
+            threadDataAddr: 0x105c66ec8n,
+            threadBssAddr: 0x105c62ed0n,
+            threadBssOffset: 16,
+            bssAddr: 0x105c67000n,
+          }),
+        }),
+        /file offset 0/,
+      ],
+      [
+        "sibling __thread_data did not shift with __DATA",
+        validSrcBuf,
+        buildThinMachO64({
+          segments: makeDarwinX64TlsSegments({
+            dataVmaddr: 0x105c3f000n,
+            threadDataAddr: 0x105c62ec8n, // stale __thread_data too
+            threadBssAddr: 0x105c62ed0n,
+            bssAddr: 0x105c67000n,
+          }),
+        }),
+        /Sibling TLS section __DATA,__thread_data relocated unexpectedly/,
+      ],
+      [
+        "repaired __thread_bss overlaps __bss",
+        validSrcBuf,
+        buildThinMachO64({
+          segments: makeDarwinX64TlsSegments({
+            dataVmaddr: 0x105c3f000n,
+            threadDataAddr: 0x105c66ec8n,
+            threadBssAddr: 0x105c62ed0n,
+            bssAddr: 0x105c66f00n, // overlaps repaired [0x105c66ed0, 0x105c66fd0)
+          }),
+        }),
+        /overlaps __DATA,__bss/,
+      ],
+      [
+        "segment shrank so repaired __thread_bss would not fit",
+        validSrcBuf,
+        buildThinMachO64({
+          segments: makeDarwinX64TlsSegments({
+            dataVmaddr: 0x105c3f000n,
+            dataVmsize: 0x20000n,
+            threadDataAddr: 0x105c66ec8n,
+            threadBssAddr: 0x105c62ed0n,
+            bssAddr: 0x105c67000n,
+          }),
+        }),
+        /shrank|outside/,
+      ],
+    ];
+
+    for (const [label, srcBuf, patchedBuf, pattern] of cases) {
+      const srcPath = path.join(dir, `src-${label.replace(/[^a-z0-9]/gi, "_")}`);
+      const patchedPath = path.join(dir, `patched-${label.replace(/[^a-z0-9]/gi, "_")}`);
+      fs.writeFileSync(srcPath, srcBuf);
+      fs.writeFileSync(patchedPath, patchedBuf);
+      await assert.rejects(repairDarwinX64MachOThreadBss(srcPath, patchedPath), pattern, label);
+      // Fail-closed must leave the target binary completely untouched.
+      assert.equal(fs.readFileSync(patchedPath).equals(patchedBuf), true, `${label} left target untouched`);
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
   }
 });

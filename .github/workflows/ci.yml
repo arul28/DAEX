@@ -625,7 +625,8 @@ jobs:
   # The packaging files: the ade-cli manifest, lockfile, pnpm build allowlist
   # and tsup config (native modules, platform packages, externals); the
   # scripts build:static runs and the smoke test calls (build-static,
-  # package-native-deps and its entry filter, probe-runtime-crsqlite,
+  # darwin-x64-macho-tls, package-native-deps and its entry filter,
+  # probe-runtime-crsqlite,
   # verify-built-cli and the build-runtime-npm-packages list it imports, and
   # desktop's packaged-ade-cli-resources.cjs); the vendored per-target
   # cr-sqlite and native helpers; the bundle-source helper tsup imports; and
@@ -669,7 +670,7 @@ jobs:
             pick "$all" "No diff to gate $EVENT_NAME on $REF: building all five targets."
             exit 0
           fi
-          packaging="$(printf '%s\n' "$changed" | grep -E '^(apps/ade-cli/(package\.json|package-lock\.json|pnpm-workspace\.yaml|tsup\.config\.ts)$|apps/ade-cli/scripts/(build-static|package-native-deps|native-deps-entry-filter|probe-runtime-crsqlite|verify-built-cli|build-runtime-npm-packages)\.mjs$|apps/desktop/scripts/packaged-ade-cli-resources\.cjs$|apps/desktop/vendor/crsqlite/|apps/desktop/resources/native/|scripts/build/|\.github/workflows/ci\.yml$)' || true)"
+          packaging="$(printf '%s\n' "$changed" | grep -E '^(apps/ade-cli/(package\.json|package-lock\.json|pnpm-workspace\.yaml|tsup\.config\.ts)$|apps/ade-cli/scripts/(build-static|darwin-x64-macho-tls|package-native-deps|native-deps-entry-filter|probe-runtime-crsqlite|verify-built-cli|build-runtime-npm-packages)\.mjs$|apps/desktop/scripts/packaged-ade-cli-resources\.cjs$|apps/desktop/vendor/crsqlite/|apps/desktop/resources/native/|scripts/build/|\.github/workflows/ci\.yml$)' || true)"
           if [[ -n "$packaging" ]]; then
             pick "$all" "Packaging files changed: building all five targets."
             printf '%s\n' "$packaging" | sed 's/^/  /'
@@ -693,6 +694,7 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 24
+          check-latest: ${{ matrix.target == 'darwin-x64' }}
 
       # npm's download cache, restored on every run but saved only from main.
       # setup-node's `cache: npm` saved a separate copy for every PR (a PR's

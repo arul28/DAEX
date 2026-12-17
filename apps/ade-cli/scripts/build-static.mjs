@@ -4,6 +4,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { runSentryCli, sourceMapsRequested, warn } from "../../../scripts/sentry/sentry-cli.mjs";
+import { formatSignedHex, repairDarwinX64MachOThreadBss } from "./darwin-x64-macho-tls.mjs";
 
 const execFileAsync = promisify(execFile);
 const packageRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -660,6 +661,22 @@ async function main() {
     await run(process.execPath, [path.join(packageRoot, "node_modules", "postject", "dist", "cli.js"), ...postjectArgs]);
   } else {
     await run(path.join(packageRoot, "node_modules", ".bin", "postject"), postjectArgs);
+  }
+  // postject (via LIEF) shifts darwin-x64 __DATA and __thread_data when
+  // inserting NODE_SEA on Node 24.24+, but leaves S_THREAD_LOCAL_ZEROFILL
+  // (__thread_bss) at its pre-relocation vmaddr. Repair before signing;
+  // no-op when postject already kept the relative layout intact.
+  if (args.target === "darwin-x64") {
+    const repair = await repairDarwinX64MachOThreadBss(sourceNodeBinary, binaryPath);
+    if (repair.repaired) {
+      for (const edit of repair.edits) {
+        process.stdout.write(
+          `[build-static] Repaired ${edit.segname},${edit.sectname} addr `
+          + `0x${edit.previousAddr.toString(16)} -> 0x${edit.repairedAddr.toString(16)} `
+          + `(segment delta ${formatSignedHex(edit.segmentDelta)}).\n`,
+        );
+      }
+    }
   }
   await adHocSignIfNeeded(binaryPath);
 

@@ -1146,6 +1146,7 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 24
+          check-latest: ${{ matrix.target == 'darwin-x64' }}
 
       # The Linux lane-screen helper (Rust, static musl) ships inside the
       # runtime's native archive. It builds in the background while npm
