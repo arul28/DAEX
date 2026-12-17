@@ -1115,11 +1115,14 @@ export function createSessionService({
 
   let spawnLineageBackfillComplete = false;
   let spawnLineageBackfillDataVersion: number | null = null;
-  const readDbDataVersion = (): number | null => {
+  let spawnLineageBackfillTotalChanges: number | null = null;
+  const readDbWriteStamp = (): { dataVersion: number | null; totalChanges: number | null } => {
     try {
-      return db.get<{ data_version: number }>("pragma data_version")?.data_version ?? null;
+      const dataVersion = db.get<{ data_version: number }>("pragma data_version")?.data_version ?? null;
+      const totalChanges = db.get<{ total: number }>("select total_changes() as total")?.total ?? null;
+      return { dataVersion, totalChanges };
     } catch {
-      return null;
+      return { dataVersion: null, totalChanges: null };
     }
   };
 
@@ -1179,12 +1182,14 @@ export function createSessionService({
    * full pass finds zero missing rows so steady-state polls pay zero SQL cost.
    */
   const listMissingSpawnLineageSessionIds = (options?: { includeArchived?: boolean }): string[] => {
-    const dataVersion = readDbDataVersion();
+    const stamp = readDbWriteStamp();
     if (
       spawnLineageBackfillComplete
       && options?.includeArchived === false
-      && dataVersion !== null
-      && dataVersion === spawnLineageBackfillDataVersion
+      && stamp.dataVersion !== null
+      && stamp.totalChanges !== null
+      && stamp.dataVersion === spawnLineageBackfillDataVersion
+      && stamp.totalChanges === spawnLineageBackfillTotalChanges
     ) {
       return [];
     }
@@ -1200,8 +1205,10 @@ export function createSessionService({
     );
     if (!missing.length) {
       if (options?.includeArchived === false) {
+        const nextStamp = readDbWriteStamp();
         spawnLineageBackfillComplete = true;
-        spawnLineageBackfillDataVersion = readDbDataVersion();
+        spawnLineageBackfillDataVersion = nextStamp.dataVersion;
+        spawnLineageBackfillTotalChanges = nextStamp.totalChanges;
       }
       return [];
     }
@@ -1236,8 +1243,10 @@ export function createSessionService({
     }
     if (nonChatEntries.length > 0) upsertSpawnLineage(nonChatEntries);
     if (missingChatIds.length === 0 && options?.includeArchived === false) {
+      const nextStamp = readDbWriteStamp();
       spawnLineageBackfillComplete = true;
-      spawnLineageBackfillDataVersion = readDbDataVersion();
+      spawnLineageBackfillDataVersion = nextStamp.dataVersion;
+      spawnLineageBackfillTotalChanges = nextStamp.totalChanges;
     }
     return missingChatIds;
   };

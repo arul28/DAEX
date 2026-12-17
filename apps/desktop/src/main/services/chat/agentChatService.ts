@@ -16973,6 +16973,7 @@ export function createAgentChatService(args: {
   const persistedReadOnlyStateFacts = createStampedFileFactCache<{
     state: PersistedChatState;
     hasExplicitSdkSessionId: boolean;
+    fromRecovery?: boolean;
   } | null>({ maxEntries: 2_000 });
   const LAST_PERSISTED_CONTENT_MAX_ENTRIES = 2_000;
   const lastPersistedContentByPath = new Map<string, {
@@ -26240,7 +26241,7 @@ export function createAgentChatService(args: {
       const id = typeof rawId === "string" ? rawId.trim() : "";
       if (!id) continue;
       const live = managedSessions.get(id)?.session;
-      const source = live ?? readPersistedStateReadOnly(id);
+      const source = live ?? readPersistedStateReadOnly(id, undefined, { primaryOnly: true });
       if (!source) continue;
       const parentId = typeof source.orchestrationParentSessionId === "string"
         && source.orchestrationParentSessionId.trim().length > 0
@@ -27531,6 +27532,7 @@ export function createAgentChatService(args: {
   const readPersistedStateReadOnly = (
     sessionId: string,
     scope?: SummaryCallScope,
+    options?: { primaryOnly?: boolean },
   ): PersistedChatState | null => {
     flushCoalescedPersist(sessionId);
     const filePath = metadataPathFor(sessionId);
@@ -27564,11 +27566,12 @@ export function createAgentChatService(args: {
       const hydrated = hydratePersistedChatStateRecord(sessionId, rawValue, scope);
       if (!hydrated) return { fact: null, cacheable: false };
       return {
-        fact: { state: hydrated, hasExplicitSdkSessionId },
+        fact: { state: hydrated, hasExplicitSdkSessionId, fromRecovery: source === "previous" },
         cacheable: source === "primary" && hasExplicitUpdatedAt,
       };
     });
     if (!fact) return null;
+    if (options?.primaryOnly && fact.fromRecovery) return null;
     if (fact.state.provider === "claude" && !fact.hasExplicitSdkSessionId) {
       const pointerSessionId = claudeResumePointer(
         sessionId,

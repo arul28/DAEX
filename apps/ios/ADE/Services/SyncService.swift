@@ -13757,6 +13757,8 @@ final class SyncService: ObservableObject {
       workExtraRetainedSessionOrder.removeAll()
       workHasLoadedOlderSettledPage = false
       workSettledExhausted = false
+      workLoadingMoreSettledToken += 1
+      workLoadingMoreSettledSessions = false
     }
     let statusAttempt = beginDomainHydrationAttempt([.work])
     do {
@@ -13963,8 +13965,19 @@ final class SyncService: ObservableObject {
         )
       }
       try requireCurrentHydrationProjectScope(scope)
+      // Synchronously include any older-page or on-demand rows retained while
+      // lane hydration was suspended so this refresh cannot prune them.
+      var finalSessionsToPersist = sessionsToPersist
+      if !partialList, !workExtraRetainedSessionOrder.isEmpty {
+        let alreadyIncluded = Set(finalSessionsToPersist.map(\.id))
+        for extraId in workExtraRetainedSessionOrder where !alreadyIncluded.contains(extraId) {
+          if let extraRow = workExtraRetainedSessions[extraId] {
+            finalSessionsToPersist.append(extraRow)
+          }
+        }
+      }
       try database.replaceTerminalSessions(
-        sessionsToPersist,
+        finalSessionsToPersist,
         expectedProjectId: scope.projectId,
         pruneAbsent: !partialList,
         pruneScope: .unarchivedOnly
@@ -15651,16 +15664,18 @@ final class SyncService: ObservableObject {
         decoder: decoder
       )
       try requireCurrentHydrationProjectScope(scope)
-      let existingIds = Set(await readDatabaseOffMain { $0.fetchSessions() }.map(\.id))
-      try requireCurrentHydrationProjectScope(scope)
+      guard workLoadingMoreSettledToken == requestToken else { return }
       let settledPage = page.filter { !($0.settledAt?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true) && $0.archivedAt == nil }
-      let added = settledPage.filter { !existingIds.contains($0.id) }
-      if !added.isEmpty {
-        let persisted = await retainExtraWorkSessions(added, scope: scope, retainAcrossRefreshes: true)
-        guard persisted else { return }
+      if !settledPage.isEmpty {
+        // Retain every row returned by this older page (even rows currently in
+        // SQLite) so they survive future bounded page-1 refreshes if they slip
+        // past rank 60.
+        let persisted = await retainExtraWorkSessions(settledPage, scope: scope, retainAcrossRefreshes: true)
+        guard persisted, workLoadingMoreSettledToken == requestToken else { return }
         workHasLoadedOlderSettledPage = true
       }
       try requireCurrentHydrationProjectScope(scope)
+      guard workLoadingMoreSettledToken == requestToken else { return }
       let pageOldestCursor = workSettledCursorPayload(from: settledPage)
       let advanced = workSettledCursorIsStrictlyOlder(pageOldestCursor, than: cursor)
       if advanced {
@@ -15764,8 +15779,9 @@ final class SyncService: ObservableObject {
           domainLabel: "work session",
           decoder: decoder
         ), (try? requireCurrentHydrationProjectScope(scope)) != nil {
-          await retainExtraWorkSessions([row], scope: scope, retainAcrossRefreshes: row.archivedAt == nil)
-          return localSession(id: sessionId) ?? row
+          let persisted = await retainExtraWorkSessions([row], scope: scope, retainAcrossRefreshes: row.archivedAt == nil)
+          guard (try? requireCurrentHydrationProjectScope(scope)) != nil else { return nil }
+          return localSession(id: sessionId) ?? (persisted ? row : nil)
         }
       }
       try? await refreshWorkSessions()

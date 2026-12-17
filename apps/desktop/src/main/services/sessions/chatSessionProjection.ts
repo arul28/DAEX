@@ -535,13 +535,18 @@ export async function rescueTruncatedSubagentParents(
     || compareSettledRecencyAsc(left, right)
   );
 
+  const evictedSettledRows: TerminalSessionSummary[] = [];
   const evictRows = (
     rows: TerminalSessionSummary[],
     candidates: TerminalSessionSummary[],
     excess: number,
   ): TerminalSessionSummary[] => {
     if (excess <= 0 || candidates.length === 0) return rows;
-    const dropIds = new Set(candidates.slice(0, excess).map((row) => row.id));
+    const dropped = candidates.slice(0, excess);
+    for (const row of dropped) {
+      if (row.settledAt) evictedSettledRows.push(row);
+    }
+    const dropIds = new Set(dropped.map((row) => row.id));
     return rows.filter((row) => !dropIds.has(row.id));
   };
 
@@ -556,6 +561,25 @@ export async function rescueTruncatedSubagentParents(
   if (effectiveLimit !== null && nextSessions.length > effectiveLimit) {
     const totalExcess = nextSessions.length - effectiveLimit;
     nextSessions = evictRows(nextSessions, [...nextSessions].sort(compareEvictability), totalExcess);
+  }
+
+  // If rescue trimming evicted a newer settled row while preserving an older
+  // protected settled row (kept only because of an active child), exclude that
+  // older protected row from the page-boundary cursor too so the evicted row is
+  // never skipped when loading the next page.
+  if (evictedSettledRows.length > 0) {
+    let newestEvicted = evictedSettledRows[0]!;
+    for (let index = 1; index < evictedSettledRows.length; index += 1) {
+      const candidate = evictedSettledRows[index]!;
+      if (compareSettledRecencyAsc(candidate, newestEvicted) > 0) newestEvicted = candidate;
+    }
+    nextSessions = nextSessions.map((row) => (
+      row.settledAt
+      && !row.rescuedSubagentParent
+      && compareSettledRecencyAsc(row, newestEvicted) < 0
+        ? { ...row, rescuedSubagentParent: true }
+        : row
+    ));
   }
 
   nextSessions.sort((left, right) => Date.parse(right.startedAt) - Date.parse(left.startedAt));

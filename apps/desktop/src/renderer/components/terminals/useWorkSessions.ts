@@ -1040,6 +1040,8 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
   const pendingOptimisticSessionsRef = useRef<Map<string, PendingOptimisticSession>>(new Map());
   /** Local sessions fetched on demand (older than the active settled page), LRU-capped. */
   const hydratedLocalSessionsRef = useRef<Map<string, TerminalSessionSummary>>(new Map());
+  /** True after the Work list was hidden so retained hydrated rows are revalidated on return. */
+  const needsHydratedRevalidationRef = useRef(false);
   /** Older settled top-level local sessions loaded progressively via "Load older". */
   const olderLocalSettledRef = useRef<Map<string, TerminalSessionSummary>>(new Map());
   const localSettledPagingEpochRef = useRef(0);
@@ -2235,6 +2237,16 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
           openTabIdsToVerify.push(openId);
         }
       }
+      const revalidateHydrated = needsHydratedRevalidationRef.current;
+      if (revalidateHydrated) {
+        needsHydratedRevalidationRef.current = false;
+        const pageIds = new Set(rows.map((session) => session.id));
+        for (const hydratedId of hydratedLocal.keys()) {
+          if (!pageIds.has(hydratedId) && !openTabIdsToVerify.includes(hydratedId)) {
+            openTabIdsToVerify.push(hydratedId);
+          }
+        }
+      }
       if (hydratedLocal.size > 0 || olderLocal.size > 0) {
         const rowById = new Map(rows.map((session) => [session.id, session] as const));
         let appended = false;
@@ -2432,26 +2444,30 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
     let timeoutId: ReturnType<typeof setTimeout> | null = null;
     const request = Promise.race<{ detail: TerminalSessionSummary; ownerPin: OpenProjectBinding; foreign: boolean } | null>([
       (async () => {
-        const primary = await probeGetSession(targetPin, isForeignTarget);
-        if (primary && !primary.archivedAt) {
-          return { detail: primary, ownerPin: targetPin, foreign: isForeignTarget };
+        if (!shouldProbeForeignFallback) {
+          const primary = await probeGetSession(targetPin, isForeignTarget);
+          return primary && !primary.archivedAt
+            ? { detail: primary, ownerPin: targetPin, foreign: isForeignTarget }
+            : null;
         }
-        if (!shouldProbeForeignFallback) return null;
         const foreignBindings = Object.values(rootAppStoreApi.getState().crossMachineLanesByMachineId)
           .filter((slice): slice is typeof slice & { binding: OpenProjectBinding } =>
             slice.online === true && slice.binding != null && slice.binding.key !== targetPin.key,
           )
           .map((slice) => slice.binding);
-        if (foreignBindings.length === 0) return null;
+        const candidates: Array<{ pin: OpenProjectBinding; foreign: boolean }> = [
+          { pin: targetPin, foreign: isForeignTarget },
+          ...foreignBindings.map((pin) => ({ pin, foreign: true })),
+        ];
         return await new Promise<{ detail: TerminalSessionSummary; ownerPin: OpenProjectBinding; foreign: boolean } | null>((resolve) => {
-          let pending = foreignBindings.length;
+          let pending = candidates.length;
           let settled = false;
-          for (const foreignPin of foreignBindings) {
-            void probeGetSession(foreignPin, true).then((detail) => {
+          for (const candidate of candidates) {
+            void probeGetSession(candidate.pin, candidate.foreign).then((detail) => {
               if (settled) return;
               if (detail && !detail.archivedAt) {
                 settled = true;
-                resolve({ detail, ownerPin: foreignPin, foreign: true });
+                resolve({ detail, ownerPin: candidate.pin, foreign: candidate.foreign });
                 return;
               }
               pending -= 1;
@@ -2694,8 +2710,11 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
       backgroundRefreshTimerRef.current = null;
     }
     // `sessions.onChanged` unsubscribes while the Work list is hidden, so clear
-    // older paged rows to prevent resurrecting chats archived on another tab.
+    // older paged rows and mark hydrated rows for revalidation when Work returns.
     localSettledPagingEpochRef.current += 1;
+    if (hydratedLocalSessionsRef.current.size > 0) {
+      needsHydratedRevalidationRef.current = true;
+    }
     if (olderLocalSettledRef.current.size > 0) {
       olderLocalSettledRef.current.clear();
       localSettledCursorRef.current = null;

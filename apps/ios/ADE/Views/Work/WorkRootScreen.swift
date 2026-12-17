@@ -2502,11 +2502,12 @@ struct WorkRootListScreen: View, Equatable {
             ForEach(visibleSessionGroups) { group in
               workSessionGroupSection(group)
             }
-            if selectedStatus != .archived,
-               inputs.workHasMoreSettledSessions,
-               !visibleSessionGroups.contains(where: { $0.id == workSettledSectionId }) {
-              workLoadMoreSettledRow()
-            }
+          }
+          if selectedStatus != .archived,
+             inputs.activeProjectId != nil,
+             inputs.workHasMoreSettledSessions,
+             !visibleSessionGroups.contains(where: { $0.id == workSettledSectionId }) {
+            workLoadMoreSettledRow()
           }
           // A deleted chat is not archived: one quiet way to where it is.
           if selectedStatus == .archived, inputs.activeProjectId != nil {

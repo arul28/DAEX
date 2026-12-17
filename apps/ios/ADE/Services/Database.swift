@@ -2241,6 +2241,8 @@ final class DatabaseService {
 
   private func fetchSessionsLocked() -> [TerminalSessionSummary] {
     guard let projectId = currentProjectIdLocked() else { return [] }
+    // Partition the read budget so cached archived rows can never displace
+    // live or settled Work rows out of the projection.
     let sql = """
       select s.id, s.lane_id, coalesce(nullif(s.lane_name, ''), l.name, s.lane_id), s.pty_id, s.tracked, s.pinned, s.manually_named, s.goal, s.tool_type,
              s.title, s.status, s.started_at, s.ended_at, s.exit_code, s.transcript_path,
@@ -2249,15 +2251,33 @@ final class DatabaseService {
              s.settled_at, s.status_note, s.attention_requested_at, s.attention_message, s.attention_source, s.last_turn_failed_at,
              s.settle_override, s.settle_source, s.snoozed_until, s.snoozed_at, s.woke_at, s.woke_reason,
              s.activity_status_json, s.activity_status_changed_at, s.last_output_at, s.work_group_json
-        from terminal_sessions s
+        from (
+          select id from (
+            select s.id
+              from terminal_sessions s
+              join lanes l on l.id = s.lane_id
+             where l.project_id = ? and s.archived_at is null
+             order by s.started_at desc
+             limit 600
+          )
+          union all
+          select id from (
+            select s.id
+              from terminal_sessions s
+              join lanes l on l.id = s.lane_id
+             where l.project_id = ? and s.archived_at is not null
+             order by s.started_at desc
+             limit 200
+          )
+        ) picked
+        join terminal_sessions s on s.id = picked.id
         left join lanes l on l.id = s.lane_id
-       where l.project_id = ?
        order by s.started_at desc
-       limit 600
     """
 
     return query(sql, bind: { [self] statement in
       try self.bindText(projectId, to: statement, index: 1)
+      try self.bindText(projectId, to: statement, index: 2)
     }) { statement in
       sessionRow(from: statement)
     }.map(terminalSessionSummary(from:))
