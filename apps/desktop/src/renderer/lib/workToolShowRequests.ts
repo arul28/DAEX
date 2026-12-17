@@ -154,12 +154,6 @@ export async function showWorkToolSurfaceLocally(
 }
 
 /**
- * Minimum post-retarget budget (exceeds the 5 s paired desktop poll interval)
- * so a retargeted show request reaches a secondary desktop cleanly.
- */
-export const WORK_TOOL_SHOW_RETARGET_POST_WAIT_MS = 6_000;
-
-/**
  * Wait for the surface under `key` to be on screen: "shown" when it is, else
  * "opened" (the handler opened it but the user may not see it).
  */

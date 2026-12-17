@@ -118,7 +118,6 @@ import {
   MAC_DESKTOP_DRIVER_OPS,
   MAC_DESKTOP_DRIVER_RETIRED_REASON,
   MacDesktopDriverError,
-  type MacDesktopDriverClient,
 } from "./macDesktopDriverClient";
 import { createMacDesktopLeaseRegistry } from "./macDesktopLease";
 import {

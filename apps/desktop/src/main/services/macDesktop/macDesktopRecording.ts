@@ -27,6 +27,7 @@
  */
 
 import fs from "node:fs";
+import { createUncollectedRecordingSlot } from "../computerUse/uncollectedRecordingSlot";
 import { demoProofSentence, isLimitStop, recordingStopSentence } from "../../../shared/demoVideo/demoProofText";
 import type { DemoArtifactMetadata } from "../../../shared/demoVideo/demoContract";
 import { RECORDING_MAX_MS } from "../../../shared/demoVideo/demoContract";
@@ -250,9 +251,7 @@ export function createMacDesktopRecording(deps: MacDesktopRecordingDeps) {
   /** laneId → the stop in flight. Serialises a stop against the cap firing. */
   const stopping = new Map<string, Promise<MacDesktopRecordingStatus>>();
   /** A recording that ended on its own (cap, idle, disk, interrupted) and no `stop` has collected yet. */
-  const uncollected = new Map<string, MacDesktopRecordingStatus>();
-  /** Monotonic counter per lane so only the newest recording may populate `uncollected`. */
-  const generation = new Map<string, number>();
+  const uncollected = createUncollectedRecordingSlot<string, MacDesktopRecordingStatus>();
   /** Told once the helper has closed a lane's recording file (`saveBeforeClose`). */
   const fileClosed = new Map<string, () => void>();
   /** laneId → where the running recording's raw file goes and what it becomes. */
@@ -323,16 +322,13 @@ export function createMacDesktopRecording(deps: MacDesktopRecordingDeps) {
     const inFlight = stopping.get(laneId);
     if (inFlight) {
       return inFlight.then((ended) => {
-        if (reason === "requested" && uncollected.get(laneId) === ended) uncollected.delete(laneId);
+        if (reason === "requested") uncollected.clearIfValue(laneId, ended);
         return ended;
       });
     }
     if (!recordings.get(laneId)?.running && reason === "requested") {
-      const ended = uncollected.get(laneId);
-      if (ended) {
-        uncollected.delete(laneId);
-        return Promise.resolve(ended);
-      }
+      const ended = uncollected.take(laneId);
+      if (ended) return Promise.resolve(ended);
     }
     const run = finishUserRecording(laneId, stopperChatSessionId, reason, fileProof);
     stopping.set(laneId, run);
@@ -355,7 +351,7 @@ export function createMacDesktopRecording(deps: MacDesktopRecordingDeps) {
       // stop's path is a finished movie and needs no warning attached.
       throw deps.recordingNotRunning(laneId, existing?.lastError ? existing.filePath : null);
     }
-    const myGen = generation.get(laneId) ?? 0;
+    const myGen = uncollected.current(laneId);
     clearCap(laneId);
     let reply: DesktopSeatReply;
     try {
@@ -379,7 +375,7 @@ export function createMacDesktopRecording(deps: MacDesktopRecordingDeps) {
         stopReason: reason,
       };
       recordings.set(laneId, failed);
-      if (reason !== "requested" && (generation.get(laneId) ?? 0) === myGen) uncollected.set(laneId, failed);
+      if (reason !== "requested") uncollected.store(laneId, myGen, failed);
       // Cleared before the event: a listener that asks to stop again on
       // "stopped" must hear "not running", not get this finished stop back.
       stopping.delete(laneId);
@@ -507,7 +503,7 @@ export function createMacDesktopRecording(deps: MacDesktopRecordingDeps) {
       bytes: await readCaptureBytes(filePath),
     };
     recordings.set(laneId, status);
-    if (reason !== "requested" && (generation.get(laneId) ?? 0) === myGen) uncollected.set(laneId, status);
+    if (reason !== "requested") uncollected.store(laneId, myGen, status);
     stopping.delete(laneId);
     deps.emit({ type: "recording-changed", status });
     return status;
@@ -637,8 +633,7 @@ export function createMacDesktopRecording(deps: MacDesktopRecordingDeps) {
         plain,
       };
       recordings.set(laneId, status);
-      generation.set(laneId, (generation.get(laneId) ?? 0) + 1);
-      uncollected.delete(laneId);
+      uncollected.begin(laneId);
       starting.delete(laneId);
       armCap(laneId, maxDurationMs);
       deps.emit({ type: "recording-changed", status });
@@ -681,8 +676,7 @@ export function createMacDesktopRecording(deps: MacDesktopRecordingDeps) {
       demoTrackRegistry.discard(macDesktopDemoKey(laneId));
       recordings.delete(laneId);
       recordingPaths.delete(laneId);
-      uncollected.delete(laneId);
-      generation.delete(laneId);
+      uncollected.forget(laneId);
       starting.delete(laneId);
       pendingInterrupts.delete(laneId);
     },
@@ -695,8 +689,7 @@ export function createMacDesktopRecording(deps: MacDesktopRecordingDeps) {
       }
       recordings.clear();
       recordingPaths.clear();
-      uncollected.clear();
-      generation.clear();
+      uncollected.reset();
       starting.clear();
       pendingInterrupts.clear();
     },

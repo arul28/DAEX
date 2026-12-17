@@ -1,7 +1,7 @@
 import { useCallback, useMemo, useRef, useState, type ReactNode } from "react";
 import { ArrowUpRight, Monitor } from "@phosphor-icons/react";
 import type { PopoutTarget } from "../../../shared/popout";
-import type { BotId, BotsCallMethod } from "../../../shared/types/bots";
+import type { BotId } from "../../../shared/types/bots";
 import { screenControlShownMode } from "../../../shared/types/screenControl";
 import { showToast } from "../app/toast/toastStore";
 import type { BotHomeView } from "../bots/botHome";
@@ -16,7 +16,7 @@ export type ScoutWindow = {
   host: ChatHost;
   screen: ScreenControlHandle;
   /** Explicit Allow or Cancel for a pending screen control review. */
-  reviewDecision?: (decision: "allow" | "cancel") => void;
+  reviewDecision: (decision: "allow" | "cancel") => void;
   /** Null when this Scout can use this screen; else why not. */
   blockedReason: string | null;
   tone: ScreenTone;
@@ -41,7 +41,7 @@ export function useScoutWindow(scout: { id: BotId; name: string } | null, home: 
   const reviewDecision = useCallback((decision: "allow" | "cancel") => {
     const to = machineTargetRef.current;
     if (!to || !botId) return;
-    void window.ade.bots.call({ botId, method: "reviewScreenControl" as BotsCallMethod, args: { decision } }, to)
+    void window.ade.bots.call({ botId, method: "reviewScreenControl", args: { decision } }, to)
       .catch((error: unknown) => {
         showToast({
           tone: "error",
@@ -92,13 +92,13 @@ function screenNotice({ screen, reviewDecision, blockedReason }: ScoutWindow): P
   }
   if (state.phase === "review") {
     const text = state.reviewLabel ? `Approve: ${state.reviewLabel}` : "Needs your approval on the screen";
-    const actions = reviewDecision
-      ? [
-          { label: "Allow", run: () => reviewDecision("allow") },
-          { label: "Cancel", run: () => reviewDecision("cancel") },
-        ]
-      : [stop];
-    return { text, actions };
+    return {
+      text,
+      actions: [
+        { label: "Allow", run: () => reviewDecision("allow") },
+        { label: "Cancel", run: () => reviewDecision("cancel") },
+      ],
+    };
   }
   return null;
 }

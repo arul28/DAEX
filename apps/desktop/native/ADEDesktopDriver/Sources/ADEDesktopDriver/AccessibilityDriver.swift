@@ -873,13 +873,19 @@ final class AccessibilityDriver {
             .flatMap { WindowControl.stringAttribute($0, kAXRoleAttribute) }
     }
 
-    /// A plain web page or window is not evidence that a shortcut has a
-    /// handler. Lists, canvases and focused controls also receive these keys.
+    /// A plain web page or window is not evidence that an edit shortcut has a
+    /// handler, though browser/window navigation shortcuts (`Cmd+L/T/R/F/N`,
+    /// tab jumps) work on focused web areas and windows. Lists, canvases and
+    /// focused controls also receive these keys.
     func hasKeyResponder(pid: pid_t, key: String) -> Bool {
         if hasEditingFocus(pid: pid) { return true }
         guard let role = Self.focusedRole(pid: pid) else { return false }
         if ["AXList", "AXTable", "AXOutline", "AXRow", "AXCell", "AXBrowser",
             "AXGrid", "AXCanvas", "AXImage", "AXLayoutArea", "AXGroup"].contains(role) { return true }
+        if ["AXWebArea", "AXWindow", "AXScrollArea", "AXTabGroup"].contains(role)
+            && ["l", "t", "r", "f", "n", "[", "]", "1", "2", "3", "4", "5", "6", "7", "8", "9"].contains(key) {
+            return true
+        }
         return ["enter", "return"].contains(key)
             && ["AXButton", "AXLink", "AXMenuItem", "AXCheckBox", "AXRadioButton", "AXPopUpButton"].contains(role)
     }

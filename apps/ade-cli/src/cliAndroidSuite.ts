@@ -275,9 +275,9 @@ export function buildAndroidSuitePlan(
     };
   }
   if (sub === "scroll-to") {
-    const maxScrolls = readNumberOption(args, ["--max-scrolls"]);
+    const maxSteps = readNumberOption(args, ["--max-scrolls", "--max-steps"]);
     return {
-      ...androidAction("android scroll-to", "scrollToElement", { ...laneClaim(), query: readQuery(), ...(maxScrolls == null ? {} : { maxScrolls }) }, "android-element"),
+      ...androidAction("android scroll-to", "scrollToElement", { ...laneClaim(), query: readQuery(), ...(maxSteps == null ? {} : { maxSteps }) }, "android-element"),
       ...elementResult,
     };
   }

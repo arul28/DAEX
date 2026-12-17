@@ -27,30 +27,17 @@ import {
   type AndroidElementQuery,
   type AndroidIntentExtraInput,
   type AndroidLaunchExtrasArgs,
+  type AndroidEmulatorHostServiceApi,
   type AndroidEmulatorServiceApi,
   type AndroidGradleTarget,
   type AndroidTouchEvent,
 } from "../../../shared/types/androidEmulator";
 import { createDomainArgReaders } from "../adeActions/domainArgs";
 import { readAndroidDeviceSetting } from "./androidDeviceSettings";
-import type { AndroidSendTextOptions, AndroidTouchPathArgs, AndroidTouchPathResult } from "./androidInput";
 
 /** What the registry passes in. Exactly the one field this domain reads. */
 export type AndroidActionRuntime = {
-  androidEmulatorService?: (AndroidEmulatorServiceApi & {
-    inputFrameHash?(laneId: string): Promise<string | null>;
-    touchPath?(args: AndroidTouchPathArgs): Promise<AndroidTouchPathResult>;
-    scrollToElement?(args: {
-      laneId: string;
-      query: AndroidElementQuery;
-      direction?: (typeof ANDROID_SCROLL_DIRECTIONS)[number] | null;
-      maxSteps?: number | null;
-      source?: "user" | "agent";
-      noRecord?: boolean;
-      chatSessionId?: string | null;
-    }): ReturnType<AndroidEmulatorServiceApi["findElement"]>;
-    sendText(args: Parameters<AndroidEmulatorServiceApi["sendText"]>[0] & AndroidSendTextOptions): Promise<void>;
-  }) | null;
+  androidEmulatorService?: AndroidEmulatorHostServiceApi | null;
 };
 
 /**
@@ -226,6 +213,11 @@ export function buildAndroidDomainService(runtime: AndroidActionRuntime): Opaque
         reason: "frame hash unavailable before input",
       });
     }
+    const formatOf = (hash: string): string => {
+      const idx = hash.indexOf(":");
+      return idx > 0 ? hash.slice(0, idx) : "legacy";
+    };
+    const beforeFormat = formatOf(before);
     const settleMs = options.settleMs ?? 0;
     const startedAt = Date.now();
     const deadline = startedAt + ANDROID_EFFECT_POLL_BUDGET_MS;
@@ -244,6 +236,13 @@ export function buildAndroidDomainService(runtime: AndroidActionRuntime): Opaque
           });
         }
         break;
+      }
+      if (formatOf(current) !== beforeFormat) {
+        return withEffect(result, {
+          status: "not_checked",
+          changed: false,
+          reason: "frame source changed during input",
+        });
       }
       if (settleMs <= 0) {
         lastHash = current;

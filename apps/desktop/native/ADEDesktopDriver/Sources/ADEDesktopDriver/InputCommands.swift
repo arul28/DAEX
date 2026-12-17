@@ -247,12 +247,19 @@ extension DriverRuntime {
                         message: "\(claimed.appName)'s window was claimed from the user's screen, so it is not the lane's to close. Release it instead: ade mac-desktop release --window \(claimed.id)."
                     )
                 }
-                for window in launchedWindows {
-                    guard let element = windows.axWindow(for: window) else { continue }
-                    if accessibility.closeActiveTab(in: element) { return ["resolvedIndex": resolvedIndex] }
-                }
                 let focused = windows.stalls.isStalled(pid: pid) ? nil : accessibility.focusedWindow(pid: pid)
                 let focusedInLane = focused.map { isFocusedWindowInLane($0, laneWindows: laneWindows, laneWindowIds: laneWindowIds) } ?? false
+                // Prefer the focused lane window when closing a tab so multi-window
+                // apps never close a tab in a background window. Only fall back to
+                // `launchedWindows[0]` when there is exactly one launched window.
+                if let focused, focusedInLane, accessibility.closeActiveTab(in: focused) {
+                    return ["resolvedIndex": resolvedIndex]
+                }
+                if launchedWindows.count == 1,
+                   let element = windows.axWindow(for: launchedWindows[0]),
+                   accessibility.closeActiveTab(in: element) {
+                    return ["resolvedIndex": resolvedIndex]
+                }
                 guard isAppActive(pid), focusedInLane else {
                     let appName = launchedWindows.first?.appName ?? laneWindows.first?.appName ?? "this app"
                     throw DriverError(
@@ -368,6 +375,11 @@ extension DriverRuntime {
         let holdCursor = payload["holdCursor"]?.boolValue ?? false
         if holdCursor { realInput.beginCursorHold(laneId: laneId) }
         let restoreCursor = !holdCursor
+        // Human takeover from Desktop/Web/iOS sends `restoreCursor: true` or
+        // `holdCursor: true` while DAEX Electron remains frontmost so DOM key
+        // events reach the Screen pane; `postToPid` intentionally delivers to
+        // the lane window without stealing macOS activation.
+        let isHumanTakeover = (payload["restoreCursor"]?.boolValue ?? false) || holdCursor
             && !realInput.isHoldingCursor(laneId: laneId)
             && (payload["restoreCursor"]?.boolValue ?? false)
         var resolvedIndex: JSONValue = .null
@@ -507,7 +519,7 @@ extension DriverRuntime {
             let key = payload["key"]?.stringValue ?? ""
             let modifiers = payload["modifiers"]?.arrayValue?.compactMap(\.stringValue) ?? []
             let targetPid = WindowHitTest.frontmostPid(in: hitCandidates())
-            if LaneShortcut.hasCommandModifier(modifiers) {
+            if !isHumanTakeover && LaneShortcut.hasCommandModifier(modifiers) {
                 guard let pid = targetPid else {
                     throw DriverError(
                         code: DriverErrorCode.noWindow,
@@ -545,17 +557,19 @@ extension DriverRuntime {
                     message: "Lane \(laneId) has no visible window to type into."
                 )
             }
-            let laneWindows = windows.listWindows(laneId: laneId).filter { $0.pid == targetPid }
-            let laneWindowIds = Set(laneWindows.map(\.id))
-            let focused = windows.stalls.isStalled(pid: targetPid) ? nil : accessibility.focusedWindow(pid: targetPid)
-            let focusedInLane = focused.map {
-                isFocusedWindowInLane($0, laneWindows: laneWindows, laneWindowIds: laneWindowIds)
-            } ?? false
-            guard isAppActive(targetPid), focusedInLane, accessibility.hasEditingFocus(pid: targetPid) else {
-                throw DriverError(
-                    code: DriverErrorCode.focusRequired,
-                    message: "Refused real type: the lane's target window is not active with a focused editable control. Click an input field first before typing."
-                )
+            if !isHumanTakeover {
+                let laneWindows = windows.listWindows(laneId: laneId).filter { $0.pid == targetPid }
+                let laneWindowIds = Set(laneWindows.map(\.id))
+                let focused = windows.stalls.isStalled(pid: targetPid) ? nil : accessibility.focusedWindow(pid: targetPid)
+                let focusedInLane = focused.map {
+                    isFocusedWindowInLane($0, laneWindows: laneWindows, laneWindowIds: laneWindowIds)
+                } ?? false
+                guard isAppActive(targetPid), focusedInLane, accessibility.hasEditingFocus(pid: targetPid) else {
+                    throw DriverError(
+                        code: DriverErrorCode.focusRequired,
+                        message: "Refused real type: the lane's target window is not active with a focused editable control. Click an input field first before typing."
+                    )
+                }
             }
             let paceMs = TypeCommand.paceMs(payload)
             // See the accessibility `type`: paced keys are held like a drag.

@@ -17,6 +17,7 @@ import {
   MAC_DESKTOP_PROOF_BACKEND_NAME,
   MAC_DESKTOP_RESOLUTION_PRESETS,
 } from "../../desktop/src/shared/types/macDesktop";
+import { parseDragPath } from "./lib/cliDragPath";
 import {
   CliToolError,
   CliUsageError,
@@ -195,44 +196,8 @@ function macDesktopStandalonePositionals(rest: string[], valueFlags: ValueCarrie
 
 /** Parses `--path "x1,y1;x2,y2;..."` or a JSON array of `{x, y}` points (O-10). */
 function parseDragPathOption(raw: string, local: boolean): Array<JsonObject> {
-  const trimmed = raw.trim();
-  if (!trimmed) {
-    throw new CliUsageError("screen drag --path requires at least 2 points (e.g. \"10,20;50,60;90,20\").");
-  }
-  let parsedPoints: Array<{ x: number; y: number; local?: boolean }>;
-  if (trimmed.startsWith("[")) {
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(trimmed);
-    } catch (error) {
-      throw new CliUsageError(`screen drag --path invalid JSON: ${error instanceof Error ? error.message : String(error)}`);
-    }
-    if (!Array.isArray(parsed)) {
-      throw new CliUsageError("screen drag --path JSON must be an array of { x, y } objects.");
-    }
-    parsedPoints = parsed.map((entry, idx) => {
-      if (!isRecord(entry) || typeof entry.x !== "number" || !Number.isFinite(entry.x) || typeof entry.y !== "number" || !Number.isFinite(entry.y)) {
-        throw new CliUsageError(`screen drag --path[${idx}] requires numeric x and y.`);
-      }
-      return { x: entry.x, y: entry.y, ...(typeof entry.local === "boolean" ? { local: entry.local } : {}) };
-    });
-  } else {
-    parsedPoints = trimmed
-      .split(/[;|]/)
-      .map((segment) => segment.trim())
-      .filter(Boolean)
-      .map((segment, idx) => {
-        const match = segment.match(/^(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)$/);
-        if (!match) {
-          throw new CliUsageError(`screen drag --path point #${idx + 1} ('${segment}') must be in x,y format.`);
-        }
-        return { x: Number(match[1]), y: Number(match[2]) };
-      });
-  }
-  if (parsedPoints.length < 2 || parsedPoints.length > 128) {
-    throw new CliUsageError("screen drag --path requires between 2 and 128 points.");
-  }
-  return parsedPoints.map((pt) => withLocalPoint({ x: pt.x, y: pt.y }, pt.local ?? local));
+  return parseDragPath(raw, "screen drag", (msg) => new CliUsageError(msg))
+    .map((pt) => withLocalPoint({ x: pt.x, y: pt.y }, pt.local ?? local));
 }
 
 /** `handle` / `x,y` / bare text, as the service's target trio. */

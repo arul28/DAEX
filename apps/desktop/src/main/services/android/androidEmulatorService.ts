@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import type {
   AndroidEmulatorEvent,
+  AndroidEmulatorHostServiceApi,
   AndroidEmulatorServiceApi,
   AndroidEmulatorStatus,
   AndroidLaneDevice,
@@ -27,7 +28,7 @@ import {
 import { createAndroidAgentSuite } from "./androidAgentSuite";
 import { createAndroidDeviceInventory } from "./androidDeviceInventory";
 import { createAndroidDeviceSettings } from "./androidDeviceSettings";
-import { createAndroidInput, type AndroidTouchPathArgs, type AndroidTouchPathResult } from "./androidInput";
+import { createAndroidInput } from "./androidInput";
 import { wrapAndroidInput } from "./androidAutoRecord";
 import { createAndroidCrashWatch } from "./androidCrashWatch";
 import { createAndroidLaneStreams } from "./androidLaneStreams";
@@ -99,17 +100,9 @@ export { stopHandedOffAndroidEmulators } from "./androidHandedOffEmulators";
 
 /** The service, plus the lane streams as the brain's stream relay drives them (phone and web viewers). */
 export type AndroidEmulatorService = AndroidEmulatorServiceApi & {
-  inputFrameHash(laneId: string): Promise<string | null>;
-  touchPath(args: AndroidTouchPathArgs): Promise<AndroidTouchPathResult>;
-  scrollToElement(args: {
-    laneId: string;
-    query: Parameters<AndroidEmulatorServiceApi["findElement"]>[0]["query"];
-    direction?: Parameters<AndroidEmulatorServiceApi["scroll"]>[0]["direction"] | null;
-    maxSteps?: number | null;
-    source?: "user" | "agent";
-    noRecord?: boolean;
-    chatSessionId?: string | null;
-  }): ReturnType<AndroidEmulatorServiceApi["findElement"]>;
+  inputFrameHash: NonNullable<AndroidEmulatorHostServiceApi["inputFrameHash"]>;
+  touchPath: NonNullable<AndroidEmulatorHostServiceApi["touchPath"]>;
+  scrollToElement: NonNullable<AndroidEmulatorHostServiceApi["scrollToElement"]>;
   /** These emulators of the lane, when idle and not pinned. Not an agent action: the settled-lane release calls it. */
   powerOffEmulators(args: { laneId: string; avdNames: ReadonlySet<string> }): Promise<{ poweredOff: Array<{ avdName: string }>; errors: Array<{ avdName: string | null; message: string }> }>;
   streamRelaySource: AppleStreamOwningService;
@@ -824,7 +817,7 @@ export function createAndroidEmulatorService(deps: AndroidEmulatorServiceDeps): 
       if (streamSerial) {
         const preview = await streams.previewFrame(streamSerial, laneId).catch(() => null);
         if (preview && preview.length > 0) {
-          return createHash("sha256").update(preview).digest("hex");
+          return `jpeg:${createHash("sha256").update(preview).digest("hex")}`;
         }
       }
       // Fallback: compare raw frames on-device, masking out the top 6% status
@@ -843,7 +836,7 @@ export function createAndroidEmulatorService(deps: AndroidEmulatorServiceDeps): 
         signal: lifetime.signal, timeoutMs: 1_000,
       });
       const hash = frame.stdout.match(/^([0-9a-f]{64})\s/u)?.[1];
-      return frame.exitCode === 0 && hash && !hash.startsWith("e3b0c44298fc1c14") ? hash : null;
+      return frame.exitCode === 0 && hash && !hash.startsWith("e3b0c44298fc1c14") ? `raw:${hash}` : null;
     },
     streamRelaySource: laneStreams.relaySource,
     streamRemoteBitrateKbpsCap: laneStreams.remoteBitrateKbpsCap,

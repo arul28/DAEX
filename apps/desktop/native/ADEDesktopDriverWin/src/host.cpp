@@ -852,7 +852,7 @@ class Host {
     childBuffer_.clear();
     if (toChild_ != INVALID_HANDLE_VALUE) { CloseHandle(toChild_); toChild_ = INVALID_HANDLE_VALUE; }
     if (fromChild_ != INVALID_HANDLE_VALUE) { CloseHandle(fromChild_); fromChild_ = INVALID_HANDLE_VALUE; }
-    uiWithin([this] { rdp_.end(); ShowWindow(window_, SW_HIDE); }, 2'000, "reap: control teardown", false);
+    uiWithin([this] { rdp_.end(1'000); ShowWindow(window_, SW_HIDE); }, 2'000, "reap: control teardown", false);
     holder_.clear();
     holderName_.clear();
     activeUntil_ = 0;

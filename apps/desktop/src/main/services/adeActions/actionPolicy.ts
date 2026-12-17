@@ -1948,8 +1948,9 @@ export const ADE_ACTION_ALLOWLIST: Partial<Record<AdeActionDomain, readonly stri
     "useSharedDesktop",
   ],
   // The person's own screen, for a Scout on the same computer. The RPC server
-  // stamps the Scout's chat, and the service refuses everyone else.
-  copilot: ["getStatus", "start", "stop", "look", "annotate", "clear", "input", "do", "reviewDecision"],
+  // stamps the Scout's chat, and the service refuses everyone else. Human
+  // allow/cancel decisions go strictly through person-only `bots.reviewScreenControl`.
+  copilot: ["getStatus", "start", "stop", "look", "annotate", "clear", "input", "do"],
   // ONE pair of lists, in `shared/types/androidEmulator.ts`, as for iOS. The
   // user-only half is allowlisted for viewing clients and CTO-only above.
   android_emulator: [...ANDROID_AGENT_ACTIONS, ...ANDROID_USER_ONLY_ACTIONS],

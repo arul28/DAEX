@@ -18,6 +18,7 @@ import {
 } from "./lib/cliRequest";
 export { asString, automaticProjectRegistrationParams, isPlainStandaloneFolder, proofCallerRootArgs } from "./lib/cliRequest";
 import { isCliMainArgv } from "./lib/cliDelegation";
+import { parseCoordinatePair, parseDragPath } from "./lib/cliDragPath";
 import type { CrossMachineHandoffTransport } from "../../desktop/src/main/services/chat/crossMachineHandoffOrchestrator";
 import type { AccountRollupFetcher } from "../../desktop/src/main/services/usage/usageTrackingService";
 import type { AccountResetCreditSpender } from "../../desktop/src/main/services/usage/accountUsageLiveRefresh";
@@ -20612,10 +20613,10 @@ function buildIosSimulatorPlan(
     });
   }
   if (sub === "scroll-to" || sub === "scroll-to-element") {
-    const maxScrolls = readNumberOption(args, ["--max-scrolls"]);
+    const maxSteps = readNumberOption(args, ["--max-scrolls", "--max-steps"]);
     return iosAction("iOS simulator scroll to element", "scrollToElement", {
       ...elementTargetArgs(),
-      ...(maxScrolls == null ? {} : { maxScrolls }),
+      ...(maxSteps == null ? {} : { maxSteps }),
     });
   }
   if (sub === "fill-element" || sub === "fill") {
@@ -21865,13 +21866,12 @@ function buildAppControlSubcommandPlan(args: string[]): CliPlan {
     const actionArgs = readAppControlAgentActionArgs(args);
     const fromPair = readValue(args, ["--from"]);
     const toPair = readValue(args, ["--to"]);
-    const parsePair = (raw: string | null): { x: number; y: number } | null => {
-      if (!raw || !/^-?\d+(?:\.\d+)?,-?\d+(?:\.\d+)?$/.test(raw.trim())) return null;
-      const [px, py] = raw.trim().split(",").map(Number);
-      return Number.isFinite(px) && Number.isFinite(py) ? { x: px!, y: py! } : null;
-    };
-    const fromPt = parsePair(fromPair);
-    const toPt = parsePair(toPair);
+    const rawPath = readValue(args, ["--path"]);
+    const parsedPath = rawPath
+      ? parseDragPath(rawPath, "app-control drag", (msg) => new CliUsageError(msg)).map(({ x: px, y: py }) => ({ x: px, y: py }))
+      : null;
+    const fromPt = parseCoordinatePair(fromPair) ?? (parsedPath ? parsedPath[0]! : null);
+    const toPt = parseCoordinatePair(toPair) ?? (parsedPath ? parsedPath[parsedPath.length - 1]! : null);
     const destination = readBrowserDragDestinationArgs(args);
     const x = readNumberOption(args, ["--x", "--from-x"]) ?? fromPt?.x ?? null;
     const y = readNumberOption(args, ["--y", "--from-y"]) ?? fromPt?.y ?? null;
@@ -21879,24 +21879,24 @@ function buildAppControlSubcommandPlan(args: string[]): CliPlan {
     const toY = (typeof destination.toY === "number" ? destination.toY : null) ?? toPt?.y ?? null;
     const targetArgs = {
       ...readBrowserClickTargetArgs(args),
-      ...(fromPair && !fromPt ? { handle: fromPair } : {}),
+      ...(fromPair && !parseCoordinatePair(fromPair) ? { handle: fromPair } : {}),
     };
     const destArgs = {
       ...destination,
       ...(toX != null && toY != null ? { toX, toY } : {}),
-      ...(toPair && !toPt ? { toHandle: toPair } : {}),
+      ...(toPair && !parseCoordinatePair(toPair) ? { toHandle: toPair } : {}),
     };
     const hasCoords = x != null || y != null;
     if (hasCoords && (x == null || y == null)) {
       throw new CliUsageError("app-control drag requires both --from-x and --from-y (or --from x,y).");
     }
     if (!hasCoords && Object.keys(targetArgs).length === 0) {
-      throw new CliUsageError("app-control drag requires a source: --from x,y, --from-x/--from-y, --selector, --text-match, --test-id, --element, or --handle.");
+      throw new CliUsageError("app-control drag requires a source: --from x,y, --path x1,y1;x2,y2, --from-x/--from-y, --selector, --text-match, --test-id, --element, or --handle.");
     }
     if (Object.keys(destArgs).length === 0) {
-      throw new CliUsageError("app-control drag requires a destination: --to x,y, --to-x/--to-y, --to-selector, --to-text-match, --to-test-id, --to-element, or --to-handle.");
+      throw new CliUsageError("app-control drag requires a destination: --to x,y, --path x1,y1;x2,y2, --to-x/--to-y, --to-selector, --to-text-match, --to-test-id, --to-element, or --to-handle.");
     }
-    const dragPath = x != null && y != null && toX != null && toY != null ? [{ x, y }, { x: toX, y: toY }] : undefined;
+    const dragPath = parsedPath ?? (x != null && y != null && toX != null && toY != null ? [{ x, y }, { x: toX, y: toY }] : undefined);
     return {
       kind: "execute",
       label: "App Control drag",
@@ -23650,62 +23650,15 @@ function buildBrowserPlanWithLiteralTail(args: string[], literalTail: string[]):
     const fromPair = readValue(args, ["--from"]);
     const toPair = readValue(args, ["--to"]);
     const rawPath = readValue(args, ["--path"]);
-    const parsePair = (raw: string | null): { x: number; y: number } | null => {
-      if (!raw || !/^-?\d+(?:\.\d+)?,-?\d+(?:\.\d+)?$/.test(raw.trim())) return null;
-      const [px, py] = raw.trim().split(",").map(Number);
-      return Number.isFinite(px) && Number.isFinite(py) ? { x: px!, y: py! } : null;
-    };
-    const parseBrowserDragPath = (raw: string | null): Array<{ x: number; y: number }> | null => {
-      if (!raw) return null;
-      const trimmed = raw.trim();
-      if (!trimmed) {
-        throw new CliUsageError("browser drag --path requires at least 2 points (e.g. \"10,20;50,60;90,20\").");
-      }
-      let pts: Array<{ x: number; y: number }>;
-      if (trimmed.startsWith("[")) {
-        let parsed: unknown;
-        try {
-          parsed = JSON.parse(trimmed);
-        } catch (error) {
-          throw new CliUsageError(`browser drag --path invalid JSON: ${error instanceof Error ? error.message : String(error)}`);
-        }
-        if (!Array.isArray(parsed)) {
-          throw new CliUsageError("browser drag --path JSON must be an array of {x, y} points.");
-        }
-        pts = parsed.map((item) => {
-          if (!item || typeof item !== "object" || Array.isArray(item)) {
-            throw new CliUsageError("browser drag --path JSON items must be {x, y} objects.");
-          }
-          const rec = item as Record<string, unknown>;
-          const px = typeof rec.x === "number" ? rec.x : Number(rec.x);
-          const py = typeof rec.y === "number" ? rec.y : Number(rec.y);
-          if (!Number.isFinite(px) || !Number.isFinite(py)) {
-            throw new CliUsageError("browser drag --path JSON items require finite numeric x and y.");
-          }
-          return { x: px, y: py };
-        });
-      } else {
-        const tokens = trimmed.split(/[;\s]+/).filter(Boolean);
-        pts = tokens.map((token) => {
-          const pt = parsePair(token);
-          if (!pt) {
-            throw new CliUsageError(`browser drag --path point must be x,y (got "${token}").`);
-          }
-          return pt;
-        });
-      }
-      if (pts.length < 2) {
-        throw new CliUsageError("browser drag --path requires at least 2 points.");
-      }
-      return pts;
-    };
-    const dragPath = parseBrowserDragPath(rawPath);
-    const fromPt = parsePair(fromPair) ?? (dragPath ? dragPath[0]! : null);
-    const toPt = parsePair(toPair) ?? (dragPath ? dragPath[dragPath.length - 1]! : null);
+    const dragPath = rawPath
+      ? parseDragPath(rawPath, "browser drag", (msg) => new CliUsageError(msg)).map(({ x: px, y: py }) => ({ x: px, y: py }))
+      : null;
+    const fromPt = parseCoordinatePair(fromPair) ?? (dragPath ? dragPath[0]! : null);
+    const toPt = parseCoordinatePair(toPair) ?? (dragPath ? dragPath[dragPath.length - 1]! : null);
     const destination = {
       ...readBrowserDragDestinationArgs(args),
       ...(toPt ? { toX: toPt.x, toY: toPt.y } : {}),
-      ...(toPair && !parsePair(toPair) ? { toHandle: toPair } : {}),
+      ...(toPair && !parseCoordinatePair(toPair) ? { toHandle: toPair } : {}),
     };
     const x = readNumberOption(args, ["--x", "--from-x"]) ?? fromPt?.x ?? null;
     const y = readNumberOption(args, ["--y", "--from-y"]) ?? fromPt?.y ?? null;
@@ -23713,7 +23666,7 @@ function buildBrowserPlanWithLiteralTail(args: string[], literalTail: string[]):
     const coordinateSpace = readValue(args, ["--coordinate-space", "--coords"]);
     const targetArgs = {
       ...readBrowserClickTargetArgs(args),
-      ...(fromPair && !parsePair(fromPair) ? { handle: fromPair } : {}),
+      ...(fromPair && !parseCoordinatePair(fromPair) ? { handle: fromPair } : {}),
     };
     const hasCoordinates = x != null || y != null;
     if (hasCoordinates && (x == null || y == null)) {

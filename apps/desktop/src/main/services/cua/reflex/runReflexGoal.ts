@@ -171,28 +171,27 @@ async function vision(
 // check and the same live dispatch guard.
 const DIRECT_CLICK_GOAL_RE = /^(?:please\s+)?(?:click|tap|press|select|open)\s+["'“”]?(.+?)["'“”]?[.!]?$/iu;
 
+function matchUniqueControl(step: ReflexStep, name: string): Decision | null {
+  const matches = step.observation.elements.filter((el) => !el.disabled && normalize(el.label) === normalize(name));
+  const el = matches[0];
+  if (!el || matches.length !== 1 || !el.label.trim()) return null;
+  return check(step.goal, {
+    tier: "local",
+    done: 0,
+    risky: 0,
+    candidate: { label: el.label, confidence: 1, action: { kind: "click", ref: el.ref } },
+  });
+}
+
 function explicitPath(step: ReflexStep): Decision | null | undefined {
   const path = step.goal.split(/\s*(?:->|→)\s*/u);
   if (path.length >= 2) {
     const name = path[step.step];
-    if (!name) return null;
-    const matches = step.observation.elements.filter((el) => !el.disabled && normalize(el.label) === normalize(name));
-    const el = matches[0];
-    if (!el || matches.length !== 1 || !el.label.trim()) return null;
-    return check(step.goal, { tier: "local", done: 0, risky: 0,
-      candidate: { label: el.label, confidence: 1, action: { kind: "click", ref: el.ref } } });
+    return name ? matchUniqueControl(step, name) : null;
   }
   if (step.step === 0) {
-    const direct = DIRECT_CLICK_GOAL_RE.exec(step.goal.trim());
-    const target = direct?.[1]?.trim();
-    if (target) {
-      const matches = step.observation.elements.filter((el) => !el.disabled && normalize(el.label) === normalize(target));
-      const el = matches[0];
-      if (el && matches.length === 1 && el.label.trim()) {
-        return check(step.goal, { tier: "local", done: 0, risky: 0,
-          candidate: { label: el.label, confidence: 1, action: { kind: "click", ref: el.ref } } });
-      }
-    }
+    const target = DIRECT_CLICK_GOAL_RE.exec(step.goal.trim())?.[1]?.trim();
+    if (target) return matchUniqueControl(step, target) ?? undefined;
   }
   return undefined;
 }
@@ -262,6 +261,7 @@ export async function runReflexGoal(args: ReflexGoal): Promise<ReflexResult> {
   }
   const path = goal.split(/\s*(?:->|→)\s*/u);
   if (path.some((part) => !part.trim())) return { status: "escalate", reason: "invalid_input", steps };
+  const directSingleTarget = path.length === 1 ? DIRECT_CLICK_GOAL_RE.exec(goal.trim())?.[1]?.trim() : undefined;
   let tier: CuaExecutionTier | undefined;
   let retriedStep0 = false;
   let staleRetries = 0;
@@ -390,7 +390,6 @@ export async function runReflexGoal(args: ReflexGoal): Promise<ReflexResult> {
           reportMemoryFailure("write");
         }
       }
-      const directSingleTarget = path.length === 1 ? DIRECT_CLICK_GOAL_RE.exec(goal.trim())?.[1]?.trim() : undefined;
       const directSingleDone = Boolean(
         directSingleTarget
         && (tier === "local" || tier === "replay")

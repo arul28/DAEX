@@ -205,8 +205,11 @@ final class GestureGateTests: XCTestCase {
 
         let cancelled = gate.cancelLane("lane-a")
         XCTAssertEqual(cancelled, [reqA])
-        XCTAssertFalse(gate.isActive)
+        // Active gesture lock stays held until the in-flight drag's own `end()` runs.
+        XCTAssertTrue(gate.isActive)
         XCTAssertEqual(gate.deferredCount, 1)
+        gate.end()
+        XCTAssertFalse(gate.isActive)
         XCTAssertEqual(gate.dequeue(), .run(reqB))
         XCTAssertNil(gate.dequeue())
     }

@@ -231,6 +231,10 @@ import {
   INSPECT_FRAME_BINDING_NAME,
 } from "./builtInBrowserHitTest";
 import { parseDemoStepFocus, type DemoEngine, type DemoTrackEventKind } from "../../../shared/demoVideo/demoContract";
+import type {
+  ComputerUseArtifactIngestionRequest,
+  ComputerUseArtifactIngestionResult,
+} from "../../../shared/types/computerUseArtifacts";
 import { demoTrackRegistry } from "../demoVideo/demoTrackRegistry";
 import {
   DEMO_VIEWPORT_ISOLATED_WORLD_ID,
@@ -1207,6 +1211,11 @@ export function createBuiltInBrowserService(args: {
   getLogger?: () => Logger;
   /** Makes a recording's demo video. Without one, a recording fails at its stop. */
   demoEngine?: DemoEngine | null;
+  /** Proof-drawer filer for captioned auto-stopped browser recordings. */
+  ingestArtifacts?: ((
+    request: ComputerUseArtifactIngestionRequest,
+    projectRoot?: string | null,
+  ) => Promise<ComputerUseArtifactIngestionResult> | ComputerUseArtifactIngestionResult) | null;
   /**
    * Passwords on this computer (its local brain's `passwords` actions). The
    * values only ever come back here, to fill the page in front of the person;
@@ -1461,6 +1470,9 @@ export function createBuiltInBrowserService(args: {
       createRecordingWindow: args.createRecordingWindow ?? null,
       createTabRecorder: args.createTabRecorder ?? null,
       demoEngine: args.demoEngine ?? null,
+      ingestArtifacts: args.ingestArtifacts
+        ? (request: ComputerUseArtifactIngestionRequest) => args.ingestArtifacts!(request, collection.projectRoot)
+        : null,
       passwords: args.passwords ?? null,
     });
 
@@ -1688,6 +1700,9 @@ export function createBuiltInBrowserService(args: {
         createRecordingWindow: args.createRecordingWindow ?? null,
         createTabRecorder: args.createTabRecorder ?? null,
         demoEngine: args.demoEngine ?? null,
+        ingestArtifacts: args.ingestArtifacts
+          ? (request: ComputerUseArtifactIngestionRequest) => args.ingestArtifacts!(request, null)
+          : null,
         passwords: args.passwords ?? null,
       });
       fallbackServices.set("window", fallbackService);
@@ -2887,6 +2902,10 @@ function createBuiltInBrowserWindowService(args: {
   createTabRecorder?: BuiltInBrowserRecorderFactory | null;
   /** Makes a recording's demo video. */
   demoEngine?: DemoEngine | null;
+  /** Proof-drawer filer for captioned auto-stopped browser recordings. */
+  ingestArtifacts?: ((
+    request: ComputerUseArtifactIngestionRequest,
+  ) => Promise<ComputerUseArtifactIngestionResult> | ComputerUseArtifactIngestionResult) | null;
   /**
    * Passwords on this computer (its local brain's `passwords` actions). The
    * values only ever come back here, to fill the page in front of the person;
@@ -9639,11 +9658,22 @@ function createBuiltInBrowserWindowService(args: {
     const target = normalizeElementWithContext(record.target);
     if (!target) throw new Error("No matching browser element was found.");
     const snapshotRecord = isRecord(record.snapshot) ? record.snapshot : {};
-    verifyAgentElementTarget(observed, target, {
-      pointer: false,
-      currentUrl: stringOrNull(snapshotRecord.url),
-      currentTimeOrigin: typeof snapshotRecord.timeOrigin === "number" ? snapshotRecord.timeOrigin : null,
-    });
+    if (!options.clear) {
+      verifyAgentElementTarget(observed, target, {
+        pointer: false,
+        currentUrl: stringOrNull(snapshotRecord.url),
+        currentTimeOrigin: typeof snapshotRecord.timeOrigin === "number" ? snapshotRecord.timeOrigin : null,
+      });
+    } else if (observed) {
+      // Identity was verified in the read-only precheck right before `clear: true`;
+      // only check that no navigation occurred (clearing intentionally empties text).
+      const postUrl = stringOrNull(snapshotRecord.url);
+      const postOrigin = typeof snapshotRecord.timeOrigin === "number" ? snapshotRecord.timeOrigin : null;
+      if ((observed.url && postUrl && observed.url !== postUrl)
+          || (observed.timeOrigin != null && postOrigin != null && observed.timeOrigin !== postOrigin)) {
+        throw new Error("The page navigated before the action ran. Observe again before acting.");
+      }
+    }
     if (target.disabled) throw new Error("Matching browser element is disabled.");
     noteAgentActionBaseline(tracker, record);
     noteAgentActionResolved(tracker, target, input.handle);
@@ -10128,6 +10158,7 @@ function createBuiltInBrowserWindowService(args: {
     },
     createRecordingWindow: args.createRecordingWindow ?? null,
     createTabRecorder: args.createTabRecorder ?? null,
+    ingestArtifacts: args.ingestArtifacts ?? null,
   });
 
   hasPreviewWatchers = (tabId) => tabCapabilities.hasPreviewWatchers(tabId);

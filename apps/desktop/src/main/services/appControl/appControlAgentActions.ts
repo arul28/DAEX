@@ -560,13 +560,22 @@ export function createAppControlAgentActions<TClient extends AppControlAgentCdpC
     const target = normalizeElementWithContext(result.target);
     if (!target) throw new Error("No matching App Control element was found.");
     const snapRecord = isRecord(result.snapshot) ? result.snapshot : {};
-    verifyAgentElementTarget(observed, target, {
-      pointer: options.pointer === true,
-      reachable: result.targetReachable,
-      blocker: stringOrNull(result.targetBlocker),
-      currentUrl: stringOrNull(snapRecord.url),
-      currentTimeOrigin: typeof snapRecord.timeOrigin === "number" ? snapRecord.timeOrigin : null,
-    });
+    if (!options.clear) {
+      verifyAgentElementTarget(observed, target, {
+        pointer: options.pointer === true,
+        reachable: result.targetReachable,
+        blocker: stringOrNull(result.targetBlocker),
+        currentUrl: stringOrNull(snapRecord.url),
+        currentTimeOrigin: typeof snapRecord.timeOrigin === "number" ? snapRecord.timeOrigin : null,
+      });
+    } else if (observed) {
+      const postUrl = stringOrNull(snapRecord.url);
+      const postOrigin = typeof snapRecord.timeOrigin === "number" ? snapRecord.timeOrigin : null;
+      if ((observed.url && postUrl && observed.url !== postUrl)
+          || (observed.timeOrigin != null && postOrigin != null && observed.timeOrigin !== postOrigin)) {
+        throw new Error("The page navigated before the action ran. Observe again before acting.");
+      }
+    }
     if (target.disabled) throw new Error("Matching App Control element is disabled.");
     noteAgentActionBaseline(tracker, result);
     noteAgentActionResolved(tracker, target, input.handle);

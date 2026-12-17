@@ -122,15 +122,13 @@ public final class GestureGate: @unchecked Sendable {
         activeLane = nil
     }
 
-    /// Drops every deferred request belonging to `laneId` (and releases the
-    /// active gesture flag if it belonged to that lane), returning the dropped
-    /// requests so the runtime can fail them immediately with `MAC_DESKTOP_NO_DISPLAY`.
+    /// Drops every deferred request belonging to `laneId`, returning them so the
+    /// runtime can fail them immediately with `MAC_DESKTOP_NO_DISPLAY`. Does NOT
+    /// clear `activeLane` while a drag is still pumping the run loop — the active
+    /// drag's own `defer { end() }` releases the gate once its mouse-up lands.
     public func cancelLane(_ laneId: String) -> [DriverRequest] {
         lock.lock()
         defer { lock.unlock() }
-        if activeLane == laneId {
-            activeLane = nil
-        }
         var cancelled: [DriverRequest] = []
         queue.removeAll { parked in
             if parked.request.string("laneId") == laneId {

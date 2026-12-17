@@ -713,7 +713,7 @@ export const ADE_ACTION_ACCESS: AdeActionAccessTable = {
   copilot: {
     live: "all",
     read: ["getStatus"],
-    write: ["start", "stop", "look", "annotate", "clear", "input", "do", "reviewDecision"],
+    write: ["start", "stop", "look", "annotate", "clear", "input", "do"],
   },
   android_emulator: {
     live: "all",

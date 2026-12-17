@@ -67,6 +67,62 @@ class Hands {
         on_click_(act.at);
         return "";
       }
+      case Act::Kind::Drag: {
+        if (act.points.size() < 2) return "input_blocked";
+        if (!dry_run_) {
+          for (const Point& p : act.points) {
+            if (!OnScreen(p)) return "off_screen";
+          }
+        }
+        const bool swapped = GetSystemMetrics(SM_SWAPBUTTON) != 0;
+        const DWORD down_flag = swapped ? MOUSEEVENTF_RIGHTDOWN : MOUSEEVENTF_LEFTDOWN;
+        const DWORD up_flag = swapped ? MOUSEEVENTF_RIGHTUP : MOUSEEVENTF_LEFTUP;
+        std::vector<INPUT> start_events;
+        Modifiers(act, true, &start_events);
+        start_events.push_back(Move(act.points.front()));
+        start_events.push_back(Mouse(down_flag));
+        if (!Gesture(epoch, start_events)) return kHeld;
+        Point current = act.points.front();
+        // Always release the button and modifiers we pressed if the brake trips mid-drag.
+        auto release_stranded = [&]() {
+          if (dry_run_) return;
+          std::vector<INPUT> cleanup;
+          cleanup.push_back(Move(current));
+          cleanup.push_back(Mouse(up_flag));
+          Modifiers(act, false, &cleanup);
+          SendInput(static_cast<UINT>(cleanup.size()), cleanup.data(), sizeof(INPUT));
+        };
+        Sleep(dry_run_ ? 1 : 16);
+        for (size_t i = 1; i < act.points.size(); ++i) {
+          const Point next = act.points[i];
+          const double dist = std::hypot(static_cast<double>(next.x - current.x), static_cast<double>(next.y - current.y));
+          const int steps = std::clamp(static_cast<int>(std::ceil(dist / 16.0)), 1, 24);
+          for (int s = 1; s <= steps; ++s) {
+            const double t = static_cast<double>(s) / static_cast<double>(steps);
+            const Point at{
+                static_cast<int>(std::lround(current.x + (next.x - current.x) * t)),
+                static_cast<int>(std::lround(current.y + (next.y - current.y) * t)),
+            };
+            std::vector<INPUT> move_ev{Move(at)};
+            if (!Gesture(epoch, move_ev)) {
+              release_stranded();
+              return kHeld;
+            }
+            current = at;
+            Sleep(dry_run_ ? 1 : 8);
+          }
+          current = next;
+        }
+        std::vector<INPUT> end_events;
+        end_events.push_back(Move(current));
+        end_events.push_back(Mouse(up_flag));
+        Modifiers(act, false, &end_events);
+        if (!Gesture(epoch, end_events)) {
+          release_stranded();
+          return kHeld;
+        }
+        return "";
+      }
       case Act::Kind::Press: {
         const auto key = KeyCode(act.text);
         if (!key) return "unknown_key";

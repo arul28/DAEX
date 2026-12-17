@@ -2,7 +2,7 @@ import { useEffect, type ReactNode } from "react";
 import { ArrowLineDownLeft, Minus, X } from "@phosphor-icons/react";
 import { POPOUT_COPY } from "../../../shared/popout";
 import { GlobalVoiceCaptureIndicator } from "../voice/GlobalVoiceCaptureIndicator";
-import { PopoutBar, type PopoutBarParts } from "./PopoutBar";
+import { PopoutBar, PopoutNoticeStrip, type PopoutBarParts } from "./PopoutBar";
 import type { PopoutFrame } from "./popoutChats";
 
 /**
@@ -66,14 +66,7 @@ export function PopoutHeader({ frame, title, status, leading, bar, children }: {
           </button>
         </div>
       </header>
-      {bar?.notice ? (
-        <div className="ade-popout-notice" role="status" data-testid="popout-screen-notice">
-          <span className="ade-popout-notice-text" title={bar.notice.text}>{bar.notice.text}</span>
-          {bar.notice.actions.map((action) => (
-            <button key={action.label} type="button" className="ade-popout-notice-btn" onClick={action.run}>{action.label}</button>
-          ))}
-        </div>
-      ) : null}
+      {bar?.notice ? <PopoutNoticeStrip notice={bar.notice} testId="popout-screen-notice" /> : null}
     </>
   );
 }

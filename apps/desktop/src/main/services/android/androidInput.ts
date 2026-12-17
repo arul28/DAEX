@@ -8,8 +8,13 @@ import {
   androidKeyModifierName,
   splitAndroidKeyCombo,
   type AndroidEmulatorServiceApi,
+  type AndroidSendTextOptions,
   type AndroidTouchEvent,
+  type AndroidTouchPathArgs,
+  type AndroidTouchPathPoint,
+  type AndroidTouchPathResult,
 } from "../../../shared/types/androidEmulator";
+export type { AndroidSendTextOptions, AndroidTouchPathArgs, AndroidTouchPathPoint, AndroidTouchPathResult };
 import { sleep } from "../shared/utils";
 import { runAdb } from "./adb";
 import { ROTATION_PROBE, parseRotation, parseWmSize, runAdbOutput } from "./androidDeviceShell";
@@ -45,37 +50,9 @@ type AndroidInputDeps = {
   signal: AbortSignal;
 };
 
-export type AndroidTouchPathPoint = {
-  x: number;
-  y: number;
-  atMs?: number | null;
-};
-
-export type AndroidTouchPathArgs = {
-  laneId: string;
-  points: AndroidTouchPathPoint[];
-  durationMs?: number | null;
-  source?: "user" | "agent";
-  noRecord?: boolean;
-  chatSessionId?: string | null;
-};
-
-export type AndroidTouchPathResult = {
-  ok: true;
-  action: "touch-path";
-  points: number;
-  dispatchMs: number;
-  droppedMoves: number;
-};
-
-export type AndroidSendTextOptions = {
-  checkFocus?: boolean;
-  allowUnfocused?: boolean;
-};
-
-type AndroidInputApi = Omit<
-  Pick<AndroidEmulatorServiceApi, "sendTouch" | "tap" | "swipe" | "sendKey" | "sendText" | "rotate" | "pressKey">,
-  "sendText"
+type AndroidInputApi = Pick<
+  AndroidEmulatorServiceApi,
+  "sendTouch" | "tap" | "swipe" | "sendKey" | "sendText" | "rotate" | "pressKey"
 > & {
   sendText(args: Parameters<AndroidEmulatorServiceApi["sendText"]>[0] & AndroidSendTextOptions): Promise<void>;
   touchPath(args: AndroidTouchPathArgs): Promise<AndroidTouchPathResult>;
@@ -246,10 +223,10 @@ export function createAndroidInput(deps: AndroidInputDeps): AndroidInputApi {
         return { x: pt.x, y: pt.y, atMs };
       });
 
-      const started = performance.now();
       let droppedMoves = 0;
       const serial = await deps.inputSerial(laneId);
       if (!serial || !streams.hasDisplaySize(serial)) {
+        const adbStarted = performance.now();
         const booted = await requireBooted(laneId);
         const first = scheduled[0]!;
         const last = scheduled[scheduled.length - 1]!;
@@ -265,11 +242,14 @@ export function createAndroidInput(deps: AndroidInputDeps): AndroidInputApi {
           ok: true,
           action: "touch-path",
           points: scheduled.length,
-          dispatchMs: Math.max(0, Math.round(performance.now() - started)),
+          dispatchMs: Math.max(0, Math.round(performance.now() - adbStarted)),
           droppedMoves,
         };
       }
 
+      // Start the gesture clock after scrcpy is ready so cold stream startup
+      // never causes the waypoint loop to drop middle points.
+      const started = performance.now();
       let last = scheduled[0]!;
       const downEvent: AndroidTouchEvent = { action: "down", x: last.x, y: last.y };
       trackTouchEvent(laneId, serial, downEvent);

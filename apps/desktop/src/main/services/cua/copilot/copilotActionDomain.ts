@@ -84,11 +84,6 @@ export function buildCopilotDomainService(runtime: CopilotActionRuntime): Opaque
     },
     stop: (args) => service.stop(callOf(args), { person: objectArgs(args).person === true }),
     look: (args) => service.look(callOf(args), { displayId: optionalNumber(args, "displayId") }),
-    reviewDecision: (args) => {
-      const record = objectArgs(args);
-      const decision = enumValue(record.decision, "decision", ["allow", "cancel"] as const, "reviewDecision");
-      return service.reviewDecision(callOf(args), { decision, id: optionalString(args, "id") });
-    },
     annotate: (args) => {
       const record = objectArgs(args);
       if (record.kind === "say") return service.say(callOf(args), requiredString(args, "label", "annotate"));

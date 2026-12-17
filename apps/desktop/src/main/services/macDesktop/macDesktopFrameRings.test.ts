@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
+import type { Logger } from "../logging/logger";
 import { encodeTileHashes } from "../cua/frameRing/driverSample";
 import { createMacDesktopFrameRings } from "./macDesktopFrameRings";
 
@@ -7,7 +8,7 @@ const logger = {
   info: vi.fn(),
   warn: vi.fn(),
   error: vi.fn(),
-} as unknown as import("../logging/logger").Logger;
+} as unknown as Logger;
 
 describe("createMacDesktopFrameRings (N-05)", () => {
   it("does not stamp fresh sentAt onto frozen/repeated idle sck_stream frames so settle cannot be tricked", async () => {

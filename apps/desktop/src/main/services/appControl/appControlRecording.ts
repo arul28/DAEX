@@ -30,6 +30,7 @@
  */
 
 import fs from "node:fs";
+import { createUncollectedRecordingSlot } from "../computerUse/uncollectedRecordingSlot";
 import type { DemoArtifactMetadata, DemoEngine, DemoTrack } from "../../../shared/demoVideo/demoContract";
 import { DEMO_RAW_FILE_EXTENSION } from "../../../shared/demoVideo/demoContract";
 import { demoProofSentence, recordingStopSentence } from "../../../shared/demoVideo/demoProofText";
@@ -301,9 +302,7 @@ export function createAppControlRecording(deps: AppControlRecordingDeps) {
   const capTimers = new Map<string, ReturnType<typeof setTimeout>>();
   const stopping = new Map<string, Promise<AppControlRecordingStatus>>();
   /** A recording that ended on its own (cap, idle, disk, app-closed, chat-ended) and no `stop` has collected yet. */
-  const uncollected = new Map<string, AppControlRecordingStatus>();
-  /** Monotonic counter per lane so only the newest recording may populate `uncollected`. */
-  const generation = new Map<string, number>();
+  const uncollected = createUncollectedRecordingSlot<string, AppControlRecordingStatus>();
   /** laneId → the start in flight, so a second start joins it instead of racing the engine. */
   const starting = new Map<string, Promise<AppControlRecordingStatus>>();
   /** laneId → bumped by forgetLane, so a start that was in flight when the lane went away discards itself. */
@@ -622,8 +621,7 @@ export function createAppControlRecording(deps: AppControlRecordingDeps) {
       plain,
     };
     recordings.set(laneId, status);
-    generation.set(laneId, (generation.get(laneId) ?? 0) + 1);
-    uncollected.delete(laneId);
+    uncollected.begin(laneId);
     recordingAppTitles.delete(laneId);
     void Promise.resolve(deps.resolveTargetTitle?.(laneId))
       .then((title) => {
@@ -720,7 +718,7 @@ export function createAppControlRecording(deps: AppControlRecordingDeps) {
           : "This lane is not recording.",
       );
     }
-    const myGen = generation.get(laneId) ?? 0;
+    const myGen = uncollected.current(laneId);
     clearCap(laneId);
     let finish: AppControlRecordingFinish;
     try {
@@ -739,7 +737,7 @@ export function createAppControlRecording(deps: AppControlRecordingDeps) {
       endRaw(laneId);
       demoTrackRegistry.discard(appControlRecordingKey(laneId));
       recordings.set(laneId, failed);
-      if (reason !== "requested" && (generation.get(laneId) ?? 0) === myGen) uncollected.set(laneId, failed);
+      if (reason !== "requested") uncollected.store(laneId, myGen, failed);
       stopping.delete(laneId);
       publish(failed);
       throw error;
@@ -818,7 +816,7 @@ export function createAppControlRecording(deps: AppControlRecordingDeps) {
       bytes: await readCaptureBytes(finished.filePath),
     };
     recordings.set(laneId, status);
-    if (reason !== "requested" && (generation.get(laneId) ?? 0) === myGen) uncollected.set(laneId, status);
+    if (reason !== "requested") uncollected.store(laneId, myGen, status);
     stopping.delete(laneId);
     deps.logger.info("app_control.recording.stopped", {
       laneId,
@@ -842,16 +840,13 @@ export function createAppControlRecording(deps: AppControlRecordingDeps) {
     const inFlight = stopping.get(laneId);
     if (inFlight) {
       return inFlight.then((ended) => {
-        if (reason === "requested" && uncollected.get(laneId) === ended) uncollected.delete(laneId);
+        if (reason === "requested") uncollected.clearIfValue(laneId, ended);
         return ended;
       });
     }
     if (!recordings.get(laneId)?.running && reason === "requested") {
-      const ended = uncollected.get(laneId);
-      if (ended) {
-        uncollected.delete(laneId);
-        return Promise.resolve(ended);
-      }
+      const ended = uncollected.take(laneId);
+      if (ended) return Promise.resolve(ended);
     }
     const run = finishRecording(laneId, stopperChatSessionId, reason, fileHere);
     stopping.set(laneId, run);
@@ -953,8 +948,7 @@ export function createAppControlRecording(deps: AppControlRecordingDeps) {
       clearCap(laneId);
       recordings.delete(laneId);
       recordingPaths.delete(laneId);
-      uncollected.delete(laneId);
-      generation.delete(laneId);
+      uncollected.forget(laneId);
       endRaw(laneId);
       demoTrackRegistry.discard(appControlRecordingKey(laneId));
       screencastBackends.get(laneId)?.cancel?.(appControlRecordingKey(laneId));
@@ -972,8 +966,7 @@ export function createAppControlRecording(deps: AppControlRecordingDeps) {
       screencastBackends.clear();
       recordings.clear();
       recordingPaths.clear();
-      uncollected.clear();
-      generation.clear();
+      uncollected.reset();
       deps.windowRecorder?.dispose();
     },
   };

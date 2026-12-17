@@ -34,20 +34,8 @@ export const editableFocus = `(() => {${EDITABLE_FOCUS_INNER}
   return editable;
 })()`;
 
-export const editableFocusInfo = `(() => {${EDITABLE_FOCUS_INNER}
-  return {
-    editable,
-    tagName: el ? (el.localName || String(el.tagName || "").toLowerCase() || null) : null,
-    role: el && typeof el.getAttribute === "function" ? el.getAttribute("role") : null,
-    id: el && typeof el.id === "string" && el.id ? el.id : null,
-    name: el && typeof el.getAttribute === "function" ? el.getAttribute("name") : null,
-  };
-})()`;
-
 export function requireEditingFocus(value: unknown) {
-  const ok = value === true
-    || (typeof value === "object" && value !== null && (value as { editable?: unknown }).editable === true);
-  if (!ok) throw new Error("No editable field has focus. Click a text field or use fill with a target before typing.");
+  if (value !== true) throw new Error("No editable field has focus. Click a text field or use fill with a target before typing.");
 }
 
 export function setStructuredInputValueExpression(value: string): string {

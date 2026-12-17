@@ -142,36 +142,12 @@ export async function runCuaGoal(call: GoalCall) {
   let current: ReplayScreen = { nodes: [], dialogs: [] };
   let view: ReflexObservation;
   let observed: Fields;
-  type DescribedObservation = ReturnType<GoalCall["describe"]> & { incompleteTree?: boolean };
+  type DescribedObservation = ReturnType<GoalCall["describe"]>;
   let snapshot: DescribedObservation;
   let pendingSnapshot: DescribedObservation | undefined;
   let frame: ReflexFrame | null = null;
   let viewport: ReflexRect | undefined;
-  const observationIsIncomplete = (observation: Fields): boolean => Boolean(
-    observation.truncated
-    || (Array.isArray(observation.stalledApps) && observation.stalledApps.length > 0)
-    || (Array.isArray(observation.providers) && observation.providers.some((p) => asRecord(p)?.truncated === true)),
-  );
-  const describeObservation = (observation: Fields): DescribedObservation => {
-    const incomplete = observationIsIncomplete(observation);
-    try {
-      const described = describe(observation);
-      return incomplete || described.incompleteTree ? { ...described, incompleteTree: true } : described;
-    } catch (error) {
-      if (!incomplete && !(error instanceof Error && /Incomplete accessibility tree/i.test(error.message))) {
-        throw error;
-      }
-      const sanitized: Fields = {
-        ...observation,
-        truncated: false,
-        stalledApps: undefined,
-        ...(Array.isArray(observation.providers)
-          ? { providers: observation.providers.map((p) => (asRecord(p) ? { ...asRecord(p), truncated: false } : p)) }
-          : {}),
-      };
-      return { ...describe(sanitized), incompleteTree: true };
-    }
-  };
+  const describeObservation = (observation: Fields): DescribedObservation => describe(observation);
   const context = (visible: string) => JSON.stringify({
     visible,
     switches: view.elements.filter((el) => el.checked != null && el.label).slice(0, 12)
@@ -194,16 +170,13 @@ export async function runCuaGoal(call: GoalCall) {
   const valid = (observation: Fields, live = describeObservation(observation), ref = false) =>
     !live.guard.dialogs.length && sameTarget(observation) && observation.url === observed.url &&
     (ref ? isDeepStrictEqual(live.guard, snapshot.guard) : live.treeRevision === snapshot.treeRevision);
-  // Frame capture only needs the same target/URL/dialog/guard scope; benign
-  // dynamic ticks (clocks, spinners) must not block OCR/vision fallback.
-  const frameValid = (observation: Fields, live = describeObservation(observation)) =>
-    !live.guard.dialogs.length && sameTarget(observation) && observation.url === observed.url
-    && isDeepStrictEqual(live.guard, snapshot.guard);
   const captureFrame = async (revision: string) => {
     signal?.throwIfAborted();
     if (revision !== view.revision || !viewport) return null;
     const captured = mobile ? await send("frame", {}) : await read(true);
-    if ((!mobile && !frameValid(captured)) || captured.screenshotWarning || captured.captureError ||
+    // Frame capture only needs the same target/URL/dialog/guard scope (`ref = true`),
+    // so benign dynamic ticks (clocks, spinners) do not block OCR/vision fallback.
+    if ((!mobile && !valid(captured, undefined, true)) || captured.screenshotWarning || captured.captureError ||
         (captured.deviceUdid != null && captured.deviceUdid !== observed.deviceUdid) ||
         (captured.laneId != null && captured.laneId !== lane)) return null;
     const path = text(captured.screenshotPath, captured.filePath);

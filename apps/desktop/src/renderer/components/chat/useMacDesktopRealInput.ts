@@ -532,19 +532,7 @@ function sendMacDesktopInputCall(
   // Nothing to release on this path. Only the fast path holds the cursor, and
   // only the fast path sends a press and its release as two events — the IPC
   // dispatch posts whole clicks and drags, so it cannot leave a button down.
-  if (call.kind === "releaseCursor" || call.kind === "releaseInput") {
-    return Promise.resolve({ ok: true, action: call.kind, mode: "real", silent: true, resolved: null, observation: null, trace: null });
-  }
-  if (call.kind === "mouseDown" || call.kind === "mouseUp") {
-    const pointerButton = (api as {
-      pointerButton?: (
-        args: MacDesktopPointerButtonArgs,
-        pin: OpenProjectBinding | null,
-      ) => Promise<MacDesktopInputResult>;
-    }).pointerButton;
-    if (pointerButton) {
-      return pointerButton({ ...call.args, state: call.kind === "mouseDown" ? "down" : "up" }, runtimePin);
-    }
+  if (call.kind === "releaseCursor" || call.kind === "releaseInput" || call.kind === "mouseDown" || call.kind === "mouseUp") {
     return Promise.resolve({ ok: true, action: call.kind, mode: "real", silent: true, resolved: null, observation: null, trace: null });
   }
   return call.kind === "move" ? api.move(call.args, runtimePin)
@@ -565,6 +553,13 @@ export function useMacDesktopRealInput(args: {
   runtimePin: OpenProjectBinding | null;
   /** Injected transport. See {@link MacDesktopInputSender}. */
   sender?: MacDesktopInputSender | null;
+  /**
+   * Enable incremental `mouseDown -> move -> mouseUp` live dragging. Only set
+   * when both the transport (`sender`) and the host driver support pointer
+   * button state calls (macOS/Linux stream fast-path; Windows & IPC fallback
+   * dispatch whole `drag` gestures on pointerUp).
+   */
+  liveDrag?: boolean;
   /**
    * Forward throttled pointer moves.
    *
@@ -598,6 +593,7 @@ export function useMacDesktopRealInput(args: {
     enabled,
     forwardPointerMoves = false,
     laneId,
+    liveDrag: liveDragProp,
     onLeaseRequired,
     reportCursorHome = true,
     runtimePin,
@@ -605,6 +601,9 @@ export function useMacDesktopRealInput(args: {
     sessionId,
     toDisplayPoint,
   } = args;
+  // Stream fast-path senders on macOS/Linux support incremental live drags;
+  // Windows drivers and the Electron IPC fallback post whole drags on pointerUp.
+  const liveDrag = liveDragProp ?? Boolean(sender);
   const pressStateRef = useRef<{
     start: MacDesktopPoint;
     last: MacDesktopPoint;
@@ -763,7 +762,7 @@ export function useMacDesktopRealInput(args: {
       if (!active.dragging) {
         const crossed = Math.abs(point.x - active.start.x) > MAC_DESKTOP_DRAG_SLOP_PX
           || Math.abs(point.y - active.start.y) > MAC_DESKTOP_DRAG_SLOP_PX;
-        if (!crossed) {
+        if (!crossed || !liveDrag) {
           if (forwardPointerMoves) movePumpRef.current?.push(point);
           return;
         }
@@ -833,7 +832,7 @@ export function useMacDesktopRealInput(args: {
         && (Math.abs(active.start.x - to.x) > MAC_DESKTOP_DRAG_SLOP_PX
           || Math.abs(active.start.y - to.y) > MAC_DESKTOP_DRAG_SLOP_PX),
     );
-    if (jumpedPastSlop && active) {
+    if (liveDrag && jumpedPastSlop && active) {
       const ctx = { laneId, chatSessionId: sessionId, controllerId };
       send(macDesktopPointerButtonCall(ctx, { state: "down", point: active.start, button: active.button }));
       send(macDesktopMoveCall(ctx, to));

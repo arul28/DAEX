@@ -2056,9 +2056,12 @@ export function ChatBuiltInBrowserPanel({
   const noteBrowserChromeInput = useCallback(() => {
     const now = Date.now();
     if (now - lastChromeActivityPingRef.current < 1_500) return;
-    const tabId = statusRef.current?.activeTabId ?? null;
+    const status = statusRef.current;
+    const tabId = status?.activeTabId ?? null;
+    const active = tabId ? status?.tabs.find((entry) => entry.id === tabId) ?? null : null;
     const api = getBrowserApi();
-    if (!tabId || !api?.switchTab || remoteViewerShown) return;
+    // Never wake a sleeping tab just to bump the idle-follow timestamp.
+    if (!tabId || !active || active.sleeping || !api?.switchTab || remoteViewerShown) return;
     lastChromeActivityPingRef.current = now;
     void api.switchTab(withBrowserScope({ tabId }), runtimePinRef.current).catch(() => {});
   }, [remoteViewerShown, withBrowserScope]);

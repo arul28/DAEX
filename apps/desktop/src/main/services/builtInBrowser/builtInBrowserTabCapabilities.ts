@@ -20,6 +20,7 @@
  * @module builtInBrowser/builtInBrowserTabCapabilities
  */
 import { dragPath, drawPath } from "./webInput";
+import { createUncollectedRecordingSlot } from "../computerUse/uncollectedRecordingSlot";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -1785,9 +1786,7 @@ export function createBuiltInBrowserTabCapabilities(deps: BuiltInBrowserTabCapab
   const finishingSessions = new WeakMap<BuiltInBrowserRecordingSession, Promise<BrowserFinishedRecording>>();
   const stoppingRecordings = new Map<string, Promise<BrowserFinishedRecording>>();
   /** Auto-stopped recordings waiting for a subsequent `stopRecording` call to collect them. */
-  const uncollectedRecordings = new Map<string, BrowserFinishedRecording>();
-  /** The newest recording id per tab, so an older finish never overwrites a newer one's slot. */
-  const newestRecordingId = new Map<string, string>();
+  const uncollectedRecordings = createUncollectedRecordingSlot<string, BrowserFinishedRecording, string>();
 
   const releaseHoldWhenRecordingEnds = (
     session: BuiltInBrowserRecordingSession,
@@ -1936,8 +1935,7 @@ export function createBuiltInBrowserTabCapabilities(deps: BuiltInBrowserTabCapab
       throw error;
     }
     tab.recording = session;
-    newestRecordingId.set(tab.id, recordingId);
-    uncollectedRecordings.delete(tab.id);
+    uncollectedRecordings.begin(tab.id, recordingId);
     tab.recordingStarting = false;
     const status: { startedAt: string; fps: number } = { startedAt: session.startedAt, fps };
     emit({
@@ -1971,12 +1969,11 @@ export function createBuiltInBrowserTabCapabilities(deps: BuiltInBrowserTabCapab
       const inFlight = stoppingRecordings.get(tab.id);
       if (inFlight) {
         const ended = await inFlight;
-        if (uncollectedRecordings.get(tab.id) === ended) uncollectedRecordings.delete(tab.id);
+        uncollectedRecordings.clearIfValue(tab.id, ended);
         return { ...ended, status: statusForInput(input) };
       }
-      const uncollected = uncollectedRecordings.get(tab.id);
+      const uncollected = uncollectedRecordings.take(tab.id);
       if (uncollected) {
-        uncollectedRecordings.delete(tab.id);
         return { ...uncollected, status: statusForInput(input) };
       }
       throw new Error(`Browser tab ${tab.id} is not recording.`);
@@ -2106,8 +2103,8 @@ export function createBuiltInBrowserTabCapabilities(deps: BuiltInBrowserTabCapab
         ...(endedBy ? { endedBy } : {}),
         ...(proofArtifactId ? { proofArtifactId } : {}),
       };
-      if (endedBy && newestRecordingId.get(tab.id) === session.id) {
-        uncollectedRecordings.set(tab.id, finished);
+      if (endedBy) {
+        uncollectedRecordings.store(tab.id, session.id, finished);
       }
       return finished;
     })();
@@ -2307,8 +2304,7 @@ export function createBuiltInBrowserTabCapabilities(deps: BuiltInBrowserTabCapab
       remoteWatches.delete(tabId);
       remoteWatchedTabs.delete(tabId);
       remoteViewport.forget(tabId);
-      uncollectedRecordings.delete(tabId);
-      newestRecordingId.delete(tabId);
+      uncollectedRecordings.forget(tabId);
     },
     /**
      * Drops every preview subscription one renderer holds, and reports the tabs
@@ -2336,8 +2332,7 @@ export function createBuiltInBrowserTabCapabilities(deps: BuiltInBrowserTabCapab
     dispose: (): void => {
       stopRemoteWatches();
       previewStreams.dispose();
-      uncollectedRecordings.clear();
-      newestRecordingId.clear();
+      uncollectedRecordings.reset();
       stoppingRecordings.clear();
     },
   };

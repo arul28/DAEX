@@ -280,6 +280,7 @@ class Stage {
     else if (c.type == "say") Say(c);
     else if (c.type == "ring") Ring(c.id, c.rect, c.label, c.tone);
     else if (c.type == "arrow") Arrow(c);
+    else if (c.type == "strokes") Strokes(c);
     else if (c.type == "ripple") Ripple(*c.at, c.tone);
     else if (c.type == "cursor") c.at ? Cursor(*c.at, c.seconds) : HideCursor();
     else if (c.type == "border") Border(c.border, c.display);
@@ -579,6 +580,77 @@ class Stage {
       ++count;
     }
     if (count > kMaxAnnotations) Remove([&](const Sprite& s) { return &s == oldest; });
+  }
+
+  void Strokes(const StageCommand& c) {
+    if (c.strokes.empty() || c.strokes.front().size() < 2) return;
+    int min_x = c.strokes.front().front().x;
+    int min_y = c.strokes.front().front().y;
+    int max_x = min_x;
+    int max_y = min_y;
+    for (const auto& stroke : c.strokes) {
+      for (const Point& p : stroke) {
+        min_x = std::min(min_x, p.x);
+        min_y = std::min(min_y, p.y);
+        max_x = std::max(max_x, p.x);
+        max_y = std::max(max_y, p.y);
+      }
+    }
+    const auto screen = ScreenAt(Point{(min_x + max_x) / 2, (min_y + max_y) / 2});
+    if (!screen) return;
+    const double s = screen->scale;
+    const RECT& b = screen->bounds;
+    const double line_w = std::clamp(c.stroke_width, 1.5, 24.0) * s;
+    const int pad = static_cast<int>(std::ceil(line_w * 2.0 + 10.0 * s));
+    const Box bounds{min_x, min_y, std::max(1, max_x - min_x), std::max(1, max_y - min_y)};
+    Box drawn = Grow(bounds, pad);
+    const int dl = std::max<int>(b.left, drawn.x);
+    const int dt = std::max<int>(b.top, drawn.y);
+    const int dr = std::min<int>(b.right, drawn.x + drawn.w);
+    const int db = std::min<int>(b.bottom, drawn.y + drawn.h);
+    drawn = Box{dl, dt, std::max(1, dr - dl), std::max(1, db - dt)};
+    Box hot = bounds;
+    Point close_at{std::clamp(max_x, static_cast<int>(b.left) + 12, static_cast<int>(b.right) - 12),
+                   std::clamp(min_y, static_cast<int>(b.top) + 12, static_cast<int>(b.bottom) - 12)};
+    std::optional<Words> words;
+    Box pill;
+    if (!c.label.empty()) {
+      words = Words::From(c.label, 14 * s, 420 * s);
+      pill = PillBox(*words, s);
+      pill.x = (min_x + max_x) / 2 - pill.w / 2;
+      const int above = min_y - pill.h - static_cast<int>(10 * s);
+      pill.y = above >= b.top + 6 ? above : max_y + static_cast<int>(10 * s);
+      pill = Inside(pill, b, 6);
+      drawn = Union(drawn, Grow(pill, 2));
+      hot = Union(hot, pill);
+      close_at = Point{pill.x + pill.w, pill.y};
+    }
+    const auto strokes = c.strokes;
+    const Tone tone = c.tone;
+    const bool moving = Moving();
+    Annotate(c.id, drawn, hot, close_at, 0.35, 0, [=](Gdiplus::Graphics& g, double age) {
+      const double arrive = moving ? Ease(age / 0.32) : 1.0;
+      Gdiplus::Pen outline(Gdiplus::Color(static_cast<BYTE>(std::lround(170 * arrive)), 0, 0, 0),
+                           static_cast<Gdiplus::REAL>(line_w + 3.0 * s));
+      outline.SetStartCap(Gdiplus::LineCapRound);
+      outline.SetEndCap(Gdiplus::LineCapRound);
+      outline.SetLineJoin(Gdiplus::LineJoinRound);
+      Gdiplus::Pen ink(Ink(tone, 0.94 * arrive), static_cast<Gdiplus::REAL>(line_w));
+      ink.SetStartCap(Gdiplus::LineCapRound);
+      ink.SetEndCap(Gdiplus::LineCapRound);
+      ink.SetLineJoin(Gdiplus::LineJoinRound);
+      for (const auto& stroke : strokes) {
+        if (stroke.size() < 2) continue;
+        std::vector<Gdiplus::PointF> pts;
+        pts.reserve(stroke.size());
+        for (const Point& p : stroke) {
+          pts.emplace_back(static_cast<Gdiplus::REAL>(p.x), static_cast<Gdiplus::REAL>(p.y));
+        }
+        g.DrawLines(&outline, pts.data(), static_cast<INT>(pts.size()));
+        g.DrawLines(&ink, pts.data(), static_cast<INT>(pts.size()));
+      }
+      if (words) DrawPill(g, pill, *words, tone, arrive, s);
+    });
   }
 
   void Ring(const std::string& id, Box rect, const std::string& label, Tone tone) {

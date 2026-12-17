@@ -284,11 +284,21 @@ fn spawn_watcher(driver: Weak<Driver>, lane: Arc<Lane>, out: Arc<Output>) {
             }
             if let Some(status) = lane.xvfb_exited() {
                 if !lane.stopping.load(Ordering::SeqCst) {
-                    log(&format!("lane {}: Xvfb exited unexpectedly ({status}); destroying lane display", lane.lane_id));
                     if let Some(drv) = driver.upgrade() {
                         let gate = drv.lane_gate(&lane.lane_id);
                         let _held = gate.as_ref().map(|g| g.lock().unwrap());
-                        drv.destroy(&lane.lane_id, "terminated");
+                        let still_same = !lane.stopping.load(Ordering::SeqCst)
+                            && drv
+                                .lanes
+                                .lock()
+                                .unwrap()
+                                .get(&lane.lane_id)
+                                .map(|entry| Arc::ptr_eq(entry, &lane))
+                                .unwrap_or(false);
+                        if still_same {
+                            log(&format!("lane {}: Xvfb exited unexpectedly ({status}); destroying lane display", lane.lane_id));
+                            drv.destroy(&lane.lane_id, "terminated");
+                        }
                     }
                 }
                 break;

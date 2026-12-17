@@ -174,7 +174,7 @@ export function localCuaCall(argv: readonly string[], laneId: string, chatSessio
       return target("click", { handle: rest[0] });
     }
     if (desktop && verb === "click" && rest.length === 1 && !rest[0]!.startsWith("-")
-      && !rest[0]!.startsWith("obs-") && !rest[0]!.includes(",")) return target("click", { text: rest[0] });
+      && !rest[0]!.startsWith("obs-") && !rest[0]!.includes(",") && !/^\d+$/.test(rest[0]!)) return target("click", { text: rest[0] });
   }
   return null;
 }

@@ -17,7 +17,7 @@ const methods: Record<string, Record<string, string>> = {
   android_emulator: { drag: "swipe", tap: "tap", "tap-element": "tapElement", type: "sendText", key: "pressKey" },
 };
 
-type Step = { action: string; args: Fields; segments?: Fields[] };
+type Step = { action: string; args: Fields };
 
 // Validate the entire plan before input. Only the outer call chooses a
 // surface, device and caller. Steps cannot carry routing or policy options.
@@ -53,16 +53,14 @@ function parseSteps(domain: string, steps: unknown): Step[] {
         const durationMs = Math.max(80, Math.min(2_000, (path.length - 1) * 40));
         return make(path.length > 2 ? { from, to, path, durationMs } : { from, to, durationMs: 80 });
       }
-      if (domain === "ios_simulator") {
+      if (domain === "ios_simulator" || domain === "android_emulator") {
         if (path.length > 2) {
           return { action: "touchPath", args: { points: path, durationMs: Math.max(120, Math.min(2_500, (path.length - 1) * 40)) } };
         }
-        return make({ startX: from.x, startY: from.y, endX: to.x, endY: to.y, durationMs: 120 });
+        return domain === "ios_simulator"
+          ? make({ startX: from.x, startY: from.y, endX: to.x, endY: to.y, durationMs: 120 })
+          : make({ fromX: from.x, fromY: from.y, toX: to.x, toY: to.y, durationMs: 120 });
       }
-      if (path.length > 2) {
-        return { action: "touchPath", args: { points: path, durationMs: Math.max(120, Math.min(2_500, (path.length - 1) * 40)) } };
-      }
-      return make({ fromX: from.x, fromY: from.y, toX: to.x, toY: to.y, durationMs: 120 });
     }
     if (action === "type" && only("text") && string("text")) return make(args);
     if ((action === "key" || action === "press") && only("key") && string("key")) return make(args);
@@ -300,8 +298,13 @@ export async function runCuaAction(runtime: CuaRuntime, caller: string, call: Fi
         const treeRevision = hash([screen(tree).baseline.frameHash, observation.revision, observation.batchGuard,
           observation.foreground, observation.screen, observation.viewport, observation.display, dom?.text, dom?.textPreview,
           mobile && [observation.width, observation.height]]);
+        const incompleteTree = Boolean(
+          observation.truncated
+          || (Array.isArray(observation.stalledApps) && observation.stalledApps.length > 0)
+          || (Array.isArray(observation.providers) && observation.providers.some((p) => record(p) && p.truncated === true)),
+        );
         return { treeRevision, revision: hash([treeRevision, frameHash]),
-          elements: elements(observation), guard: guard(observation, web, true, true) };
+          elements: elements(observation), guard: guard(observation, web, true, true), incompleteTree };
       },
     });
     return { domain, action, result };
@@ -435,57 +438,46 @@ export async function runCuaAction(runtime: CuaRuntime, caller: string, call: Fi
         if (!focused?.handle) throw new Error("No focused field in the requested window.");
         args.target = { handle: focused.handle, windowId: input.windowId };
       }
-      const segments = step.segments ?? [args];
-      let completedSegments = 0;
-      for (const [index, segment] of segments.entries()) {
-        if (signal?.aborted) return finish("disconnected", { stoppedAt: completed + 1, ...(step.segments ? { completedSegments } : {}), doNotReplay: true });
-        if (domain === "mac_desktop") {
-          const endpoints: unknown[] = [];
-          if (step.segments) endpoints.push(segment.from, segment.to);
-          else {
-            endpoints.push(segment);
-            if (record(segment.from)) endpoints.push(segment.from);
-            if (record(segment.to)) endpoints.push(segment.to);
-            if (Array.isArray(segment.path)) endpoints.push(...segment.path);
-          }
-          for (const endpoint of endpoints) {
-            if (!record(endpoint)) continue;
-            if (windowScoped && (step.segments || Array.isArray(segment.path))) endpoint.windowId = input.windowId;
-            if (input.local === true && endpoint.x != null && endpoint.y != null) endpoint.local = true;
-          }
-          if (input.local === true && Array.isArray(segment.path)) segment.local = true;
+      if (domain === "mac_desktop") {
+        const endpoints: unknown[] = [args];
+        if (record(args.from)) endpoints.push(args.from);
+        if (record(args.to)) endpoints.push(args.to);
+        if (Array.isArray(args.path)) endpoints.push(...args.path);
+        for (const endpoint of endpoints) {
+          if (!record(endpoint)) continue;
+          if (windowScoped && Array.isArray(args.path)) endpoint.windowId = input.windowId;
+          if (input.local === true && endpoint.x != null && endpoint.y != null) endpoint.local = true;
         }
-        const result = await send(step.action, { ...base, ...segment,
-          ...(web ? { batchGuard: observation.batchGuard, includeScreenshot: false, includeDiagnostics: false,
-            ...(segment.dragPath ? { waitAfterMs: 0 } : {}) } : {}) });
-        if (record(result.effect) && result.effect.status === "waiting_for_approval") {
-          return finish("waiting_for_approval", { stoppedAt: completed + 1, ...(step.segments ? { completedSegments } : {}), doNotReplay: true, effect: result.effect,
-            approval: result.approval ?? result.navigationApproval, status: result.status });
-        }
-        if (result.ok === false || result.success === false || result.focus === "none") {
-          return finish("refused", { stoppedAt: completed + 1, ...(step.segments ? { completedSegments } : {}), effect: result.effect, reason: result.reason ?? result.message });
-        }
-        completedSegments++;
-        const last = index === segments.length - 1;
-        if (last) completed++;
-        if (signal?.aborted) return finish("disconnected", { stoppedAt: last ? completed : completed + 1, ...(step.segments ? { completedSegments } : {}), doNotReplay: true });
-        if (presses && result.silent !== true) throw new Error("Driver did not confirm guarded press.");
-        if (presses && completed < plan.length) {
-          timings.push(Math.round(performance.now() - started));
-          continue;
-        }
-        const after = !mobile && record(result.observation) ? result.observation : await read();
-        current = screen(after, current.baseline);
-        observation = after;
-        if (last) timings.push(Math.round(performance.now() - started));
-        const check = performance.now();
-        const actual = guard(observation, web);
-        const nativeDialogs = web && Array.isArray(result.batchDialogs) ? result.batchDialogs : [];
-        const changed = nativeDialogs.length > 0 || JSON.stringify(actual) !== JSON.stringify(expected);
-        const guardMs = performance.now() - check;
-        if (changed && completed < plan.length) {
-          return finish("guard", { stoppedAt: completed + 1, doNotReplay: true, dialogs: [...newDialogs(actual.dialogs), ...nativeDialogs], guardMs });
-        }
+        if (input.local === true && Array.isArray(args.path)) args.local = true;
+      }
+      const result = await send(step.action, { ...base, ...args,
+        ...(web ? { batchGuard: observation.batchGuard, includeScreenshot: false, includeDiagnostics: false,
+          ...(args.dragPath ? { waitAfterMs: 0 } : {}) } : {}) });
+      if (record(result.effect) && result.effect.status === "waiting_for_approval") {
+        return finish("waiting_for_approval", { stoppedAt: completed + 1, doNotReplay: true, effect: result.effect,
+          approval: result.approval ?? result.navigationApproval, status: result.status });
+      }
+      if (result.ok === false || result.success === false || result.focus === "none") {
+        return finish("refused", { stoppedAt: completed + 1, effect: result.effect, reason: result.reason ?? result.message });
+      }
+      completed++;
+      if (signal?.aborted) return finish("disconnected", { stoppedAt: completed, doNotReplay: true });
+      if (presses && result.silent !== true) throw new Error("Driver did not confirm guarded press.");
+      if (presses && completed < plan.length) {
+        timings.push(Math.round(performance.now() - started));
+        continue;
+      }
+      const after = !mobile && record(result.observation) ? result.observation : await read();
+      current = screen(after, current.baseline);
+      observation = after;
+      timings.push(Math.round(performance.now() - started));
+      const check = performance.now();
+      const actual = guard(observation, web);
+      const nativeDialogs = web && Array.isArray(result.batchDialogs) ? result.batchDialogs : [];
+      const changed = nativeDialogs.length > 0 || JSON.stringify(actual) !== JSON.stringify(expected);
+      const guardMs = performance.now() - check;
+      if (changed && completed < plan.length) {
+        return finish("guard", { stoppedAt: completed + 1, doNotReplay: true, dialogs: [...newDialogs(actual.dialogs), ...nativeDialogs], guardMs });
       }
     } catch (error) {
       if (presses && !signal?.aborted) {

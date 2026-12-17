@@ -160,8 +160,17 @@ final class CopilotInput: @unchecked Sendable {
                 mouse(.mouseMoved, at: start, flags: flags)
                 mouse(.leftMouseDown, at: start, click: 1, flags: flags)
             }) else { return (held, [:]) }
-            usleep(dryRun ? 200 : 16_000)
             var current = start
+            var buttonDown = true
+            // If the human brake trips mid-drag, always release the left button
+            // we pressed (tagged so the brake ignores the cleanup) so the user's
+            // physical mouse button is never stranded held down.
+            defer {
+                if buttonDown {
+                    mouse(.leftMouseUp, at: current, click: 1, flags: flags)
+                }
+            }
+            usleep(dryRun ? 200 : 16_000)
             for next in points.dropFirst() {
                 let dist = hypot(next.x - current.x, next.y - current.y)
                 let steps = max(1, min(24, Int(ceil(dist / 16))))
@@ -171,12 +180,14 @@ final class CopilotInput: @unchecked Sendable {
                     guard gesture(epoch, {
                         mouse(.leftMouseDragged, at: at, flags: flags)
                     }) else { return (held, [:]) }
+                    current = at
                     usleep(dryRun ? 100 : 8_000)
                 }
                 current = next
             }
             guard gesture(epoch, {
                 mouse(.leftMouseUp, at: current, click: 1, flags: flags)
+                buttonDown = false
             }) else { return (held, [:]) }
             return (nil, [:])
         }

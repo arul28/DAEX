@@ -46,14 +46,6 @@ export function buildCopilotPlan(args: string[]): CliPlan {
     };
   };
   if (sub === "say") return plan("annotate", { kind: "say", label: requireTypedText(args.shift() ?? null, "A short message") });
-  if (sub === "review-decision") {
-    const decision = (args.shift() ?? readValue(args, ["--decision"]) ?? "").toLowerCase();
-    if (decision !== "allow" && decision !== "cancel") {
-      throw new CliUsageError("Screen control review-decision needs `allow` or `cancel`.");
-    }
-    const id = readValue(args, ["--id"]);
-    return plan("reviewDecision", { decision, ...(id ? { id } : {}) });
-  }
   if (sub === "open" || sub === "focus" || sub === "tile") {
     const app = requireTypedText(args.shift() ?? null, "An application name");
     const placement = sub === "tile" ? requireTypedText(args.shift() ?? null, "A window placement") : null;
@@ -149,8 +141,7 @@ export function buildCopilotPlan(args: string[]): CliPlan {
       exitCodeFromResult: batchExitCode,
       formatText(value) {
         const result = unwrapActionEnvelope(value);
-        const summary = formatCuaChanges(result) ?? "Screen control could not read the result.";
-        return isRecord(result) && typeof result.detail === "string" ? summary + "\n" + result.detail : summary;
+        return formatCuaChanges(result) ?? "Screen control could not read the result.";
       },
     });
   }

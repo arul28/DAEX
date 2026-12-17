@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
+import { createUncollectedRecordingSlot } from "../../computerUse/uncollectedRecordingSlot";
 
 import type { DemoArtifactMetadata } from "../../../../shared/demoVideo/demoContract";
 import { RECORDING_MAX_MS } from "../../../../shared/demoVideo/demoContract";
@@ -544,9 +545,7 @@ export function createSimRecordingService(deps: SimRecordingServiceDeps = {}): S
    */
   const stoppingLanes = new Map<string, Promise<SimRecording | null>>();
   /** A recording that ended on its own (cap, turn-end, idle, disk, helper-exited) and no `stop` has collected yet. */
-  const uncollected = new Map<string, SimRecording>();
-  /** The id of the lane's newest started recording: only it may set `uncollected`, however the renders finish. */
-  const newest = new Map<string, string>();
+  const uncollected = createUncollectedRecordingSlot<string, SimRecording, string>();
   let disposed = false;
 
   const notify = (laneId: string, phase: AppleRecordingPhase, recording: SimRecording): void => {
@@ -760,8 +759,7 @@ export function createSimRecordingService(deps: SimRecordingServiceDeps = {}): S
         },
       }),
     });
-    newest.set(args.laneId, id);
-    uncollected.delete(args.laneId);
+    uncollected.begin(args.laneId, id);
     void reply;
     notify(args.laneId, "started", record);
     return record;
@@ -841,7 +839,7 @@ export function createSimRecordingService(deps: SimRecordingServiceDeps = {}): S
           warn("apple.recording.demo_failed", { laneId, error: String(error) });
           if (error instanceof DemoRecordingUnusableError) {
             const dropped = dropUnusable({ ...entry.record, endedAt: new Date().toISOString(), stopReason: options.reason }, entry.rawPath, error);
-            if (options.reason !== "requested" && newest.get(laneId) === dropped.id) uncollected.set(laneId, dropped);
+            if (options.reason !== "requested") uncollected.store(laneId, dropped.id, dropped);
             return dropped;
           }
           filedPath = entry.rawPath;
@@ -879,12 +877,12 @@ export function createSimRecordingService(deps: SimRecordingServiceDeps = {}): S
         warn("apple.recording.drive_stuck_not_filed", { laneId });
         // lastError keeps every later filing (Pin to proof) off that drive.
         const stuck = { ...finished, lastError: finished.lastError ?? "The recording's drive stopped answering, so the video was not filed." };
-        if (options.reason !== "requested" && newest.get(laneId) === stuck.id) uncollected.set(laneId, stuck);
+        if (options.reason !== "requested") uncollected.store(laneId, stuck.id, stuck);
         return stuck;
       }
       const filed = options.fileProof === false ? finished : fileAsProof(finished);
       writeSidecar(filed);
-      if (options.reason !== "requested" && newest.get(laneId) === filed.id) uncollected.set(laneId, filed);
+      if (options.reason !== "requested") uncollected.store(laneId, filed.id, filed);
       return filed;
     })();
     // Told once the file is final (or discarded), so a pane that re-reads the
@@ -1267,11 +1265,11 @@ export function createSimRecordingService(deps: SimRecordingServiceDeps = {}): S
       const inFlight = entry ? null : stoppingLanes.get(args.laneId);
       if (inFlight) {
         const ended = await inFlight;
-        if (ended && uncollected.get(args.laneId) === ended) uncollected.delete(args.laneId);
+        if (ended) uncollected.clearIfValue(args.laneId, ended);
         return ended;
       }
       if (!entry) {
-        const ended = uncollected.get(args.laneId);
+        const ended = uncollected.peek(args.laneId);
         if (ended) {
           if (ended.chatSessionId && args.chatSessionId && ended.chatSessionId !== args.chatSessionId) {
             throw new AppleRecordingOwnedBySessionError({
@@ -1280,7 +1278,7 @@ export function createSimRecordingService(deps: SimRecordingServiceDeps = {}): S
               startedAt: ended.startedAt,
             });
           }
-          uncollected.delete(args.laneId);
+          uncollected.take(args.laneId);
           if (discard) {
             removeFiles(ended);
             return null;
@@ -1360,7 +1358,7 @@ export function createSimRecordingService(deps: SimRecordingServiceDeps = {}): S
           startedAt: record.startedAt,
         });
       }
-      if (uncollected.get(args.laneId)?.id === args.id) uncollected.delete(args.laneId);
+      if (uncollected.peek(args.laneId)?.id === args.id) uncollected.take(args.laneId);
       removeFiles(record);
     },
 
@@ -1475,7 +1473,7 @@ export function createSimRecordingService(deps: SimRecordingServiceDeps = {}): S
         } catch (error) {
           warn("apple.recording.helper_exit_mark_failed", { id: entry.record.id, error: String(error) });
         }
-        if (newest.get(record.laneId) === record.id) uncollected.set(record.laneId, record);
+        uncollected.store(record.laneId, record.id, record);
         ended.push(record);
       }
       if (ended.length > 0) {
@@ -1505,8 +1503,7 @@ export function createSimRecordingService(deps: SimRecordingServiceDeps = {}): S
         }
       }
       active.clear();
-      uncollected.clear();
-      newest.clear();
+      uncollected.reset();
     },
   };
 

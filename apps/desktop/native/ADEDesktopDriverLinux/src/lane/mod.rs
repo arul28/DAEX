@@ -39,7 +39,7 @@ pub struct FrameTileState {
     pub height: u32,
     pub cols: u32,
     pub rows: u32,
-    pub hashes: Vec<u64>,
+    pub hashes: Vec<u32>,
     pub last_captured_at_ms: u64,
     pub frame_seq: u64,
 }
@@ -55,7 +55,7 @@ impl FrameTileState {
             self.height = h;
             self.cols = cols;
             self.rows = rows;
-            self.hashes = vec![0u64; count];
+            self.hashes = vec![0u32; count];
         }
         let stride = (w * 4) as usize;
         let mut changed: u32 = 0;
@@ -66,14 +66,17 @@ impl FrameTileState {
             for tx in 0..cols {
                 let x0 = tx * TILE_SIZE;
                 let x1 = (x0 + TILE_SIZE).min(w);
-                let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+                // 32-bit FNV-1a over RGB (ignoring BGRX padding byte), matching
+                // macOS FrameTiles.swift, Windows tileGrid.cpp, and TS decodeTileHashes.
+                let mut hash: u32 = 0x811c_9dc5;
                 for y in y0..y1 {
                     let row_start = y as usize * stride + (x0 as usize) * 4;
                     let row_end = y as usize * stride + (x1 as usize) * 4;
                     if row_end <= bgrx.len() {
-                        for &b in &bgrx[row_start..row_end] {
-                            hash ^= u64::from(b);
-                            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+                        for px in bgrx[row_start..row_end].chunks_exact(4) {
+                            let rgb = u32::from_le_bytes([px[0], px[1], px[2], 0]);
+                            hash ^= rgb;
+                            hash = hash.wrapping_mul(0x0100_0193);
                         }
                     }
                 }
@@ -92,7 +95,7 @@ impl FrameTileState {
 
     pub fn base64(&self) -> String {
         const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-        let mut raw = Vec::with_capacity(self.hashes.len() * 8);
+        let mut raw = Vec::with_capacity(self.hashes.len() * 4);
         for &h in &self.hashes {
             raw.extend_from_slice(&h.to_le_bytes());
         }
