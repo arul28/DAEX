@@ -92,12 +92,10 @@ describe("ADE Cloud agent actions: approvals", () => {
       ? { hours: { state: "none" }, catalog: { ...cloudCatalog({ pro: false, max: false }), mac: MAC_OFFER } }
       : { hours: { state: "none" } };
     const externalApprovals = options.withExternalApprovals ? createCloudExternalApprovalBroker() : null;
-    const externalSnapshots: Array<ReturnType<typeof createCloudExternalApprovalBroker>["listPending"] extends () => infer R ? R : never> = [];
     const externalPushes: string[] = [];
     if (externalApprovals) {
-      externalApprovals.setHooks({
+      externalApprovals.registerHooks({
         isAvailable: () => true,
-        onChange: (items) => externalSnapshots.push(items),
         onPush: (request) => externalPushes.push(request.id),
       });
     }
@@ -211,7 +209,6 @@ describe("ADE Cloud agent actions: approvals", () => {
       checks,
       getLimits: () => limits,
       externalApprovals,
-      externalSnapshots,
       externalPushes,
     };
   }
@@ -827,14 +824,27 @@ describe("ADE Cloud agent actions: approvals", () => {
   });
 
   describe("terminal CLI and DAEX MCP cloud launches + native external approvals", () => {
+    const cliCaller: CloudApproval = { by: "agent", chatSessionId: null, viaCli: true };
     const mcp: CloudApproval = { by: "agent", chatSessionId: null, viaAdeMcp: true };
 
+    it("unverified chatless agent without viaCli or viaAdeMcp stays fail-closed refused", async () => {
+      const env = setup({ unattendedSpend: true, maxShape: "4x16", machinesPerDay: 10, madeToday: 0, withExternalApprovals: true });
+      await expect(env.actions.lane_launch!({
+        ...laneLaunchArgs,
+        launch: { ...laneLaunchArgs.launch, launchId: "0e7b5289-14c5-4e70-8d15-294dbc545c1e", cloud: { sizeId: "xlarge" } },
+        approval: shell,
+      } as never)).rejects.toThrow(/no chat/i);
+      expect(env.ran).toEqual([]);
+    });
+
     it("terminal CLI start allowed by agent limits runs without a card and counts against daily limit", async () => {
+      // With machinesPerDay: 1 and madeToday: 0, a first CLI start succeeds and
+      // increments the brain's daily count so a second start hits the daily limit.
       const env = setup({ unattendedSpend: true, maxShape: "4x16", machinesPerDay: 10, madeToday: 0 });
       await env.actions.lane_launch!({
         originUrl: "https://github.com/acme/widgets.git",
         launch: { launchId: "1e7b5289-14c5-4e70-8d15-294dbc545c1e", kind: "lane", laneName: "xlarge-cli", cloud: { sizeId: "xlarge" } },
-        approval: shell,
+        approval: cliCaller,
       } as never);
       expect(env.ran).toEqual(["lane_launch"]);
       expect(env.cards).toHaveLength(0);
@@ -845,7 +855,7 @@ describe("ADE Cloud agent actions: approvals", () => {
       await expect(overDaily.actions.lane_launch!({
         ...laneLaunchArgs,
         launch: { ...laneLaunchArgs.launch, launchId: "2e7b5289-14c5-4e70-8d15-294dbc545c1e", cloud: { sizeId: "xlarge" } },
-        approval: shell,
+        approval: cliCaller,
       } as never)).rejects.toMatchObject({ code: "cloud_declined" });
       expect(overDaily.ran).toEqual([]);
 
@@ -853,7 +863,7 @@ describe("ADE Cloud agent actions: approvals", () => {
       await expect(spendOff.actions.lane_launch!({
         ...laneLaunchArgs,
         launch: { ...laneLaunchArgs.launch, launchId: "3e7b5289-14c5-4e70-8d15-294dbc545c1e", cloud: { sizeId: "medium" } },
-        approval: shell,
+        approval: cliCaller,
       } as never)).rejects.toMatchObject({ code: "cloud_declined" });
       expect(spendOff.ran).toEqual([]);
     });
@@ -869,7 +879,7 @@ describe("ADE Cloud agent actions: approvals", () => {
       const pendingLaunch = env.actions.lane_launch!({
         ...laneLaunchArgs,
         launch: { ...laneLaunchArgs.launch, launchId: "4e7b5289-14c5-4e70-8d15-294dbc545c1e", cloud: { sizeId: "xlarge" } },
-        approval: shell,
+        approval: cliCaller,
       } as never);
 
       await vi.waitFor(() => {
@@ -893,7 +903,7 @@ describe("ADE Cloud agent actions: approvals", () => {
       expect(env.externalApprovals!.listPending()).toHaveLength(0);
     });
 
-    it("terminal CLI and DAEX MCP both respect allowMacStart when unattendedSpend is enabled, and ask natively otherwise", async () => {
+    it("terminal CLI and DAEX MCP both respect allowMacStart when unattendedSpend is enabled, and ask natively without always-allow buttons on MCP", async () => {
       const allowed = setup({
         macOffered: true,
         unattendedSpend: true,
@@ -901,7 +911,7 @@ describe("ADE Cloud agent actions: approvals", () => {
         machinesPerDay: 5,
         madeToday: 0,
       });
-      await allowed.actions.lane_launch!({ ...macLaunchArgs, approval: shell } as never);
+      await allowed.actions.lane_launch!({ ...macLaunchArgs, approval: cliCaller } as never);
       await allowed.actions.lane_launch!({
         ...macLaunchArgs,
         launch: { ...macLaunchArgs.launch, launchId: "5e7b5289-14c5-4e70-8d15-294dbc545c1e" },
@@ -927,6 +937,8 @@ describe("ADE Cloud agent actions: approvals", () => {
       });
       const card = askMcp.externalApprovals!.listPending()[0]!;
       expect(card.caller).toBe("mcp");
+      // DAEX MCP never matches always-allow rules, so the card must not offer them.
+      expect(card.laneCard?.alwaysAllowOptions).toEqual([]);
       await askMcp.actions.respond_approval!({ id: card.id, decision: "decline", approval: person } as never);
       await expect(pendingMcp).rejects.toMatchObject({ code: "cloud_declined" });
       expect(askMcp.ran).toEqual([]);
@@ -937,7 +949,7 @@ describe("ADE Cloud agent actions: approvals", () => {
       const pendingLaunch = env.actions.lane_launch!({
         ...laneLaunchArgs,
         launch: { ...laneLaunchArgs.launch, launchId: "7e7b5289-14c5-4e70-8d15-294dbc545c1e", cloud: { sizeId: "medium" } },
-        approval: shell,
+        approval: cliCaller,
       } as never);
       await vi.waitFor(() => {
         expect(env.externalApprovals!.listPending()).toHaveLength(1);

@@ -6442,11 +6442,11 @@ describe("CTO-gated Linear sync commands", () => {
         "laneShare.revokeLink",
         "laneShare.approveRequest",
         "laneShare.denyRequest",
-        "cloud.respondExternalApproval",
         "laneShare.setLaneSettings",
         // Making, waking, resizing or deleting a cloud machine spends or
         // deletes: the phone's controller only, never a read-only viewer.
         "cloud.write",
+        "cloud.respondExternalApproval",
         // Moving a kept ADE Cloud lane here brings its branch and chats and forgets it on ADE Cloud.
         "cloud.restoreKeptLane",
         // An MCP App request runs a tool or reads a resource on the host, so a
@@ -6489,6 +6489,7 @@ describe("CTO-gated Linear sync commands", () => {
         "appStoreConnect.removeTeam",
         "appStoreConnect.setProjectTeam",
         "cloud.restoreKeptLane",
+        "cloud.respondExternalApproval",
         "github.setAccountCredentialOnComputer",
         "laneShare.create",
         "laneShare.updateRights",
@@ -6498,7 +6499,6 @@ describe("CTO-gated Linear sync commands", () => {
         "laneShare.revokeLink",
         "laneShare.approveRequest",
         "laneShare.denyRequest",
-        "cloud.respondExternalApproval",
         "laneShare.setLaneSettings",
         "work.runShellBlock",
         "machine.updateImpact",
@@ -6596,6 +6596,7 @@ describe("CTO-gated Linear sync commands", () => {
           // the provider is the account's, so any brain answers the phone's page.
           "cloud.read",
           "cloud.write",
+          "cloud.respondExternalApproval",
           // An agent's sign-in lands in the machine's home, never a project.
           "ai.cliLoginStart",
           "ai.cliLoginStatus",

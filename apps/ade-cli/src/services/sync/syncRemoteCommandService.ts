@@ -9784,6 +9784,15 @@ export function createSyncRemoteCommandService(args: SyncRemoteCommandServiceArg
     await cloudCall(payload, CLOUD_REMOTE_READS), "runtime");
   register("cloud.write", { viewerAllowed: false, controllerAllowed: true }, async (payload) =>
     await cloudCall(payload, CLOUD_REMOTE_WRITES), "runtime");
+  register("cloud.respondExternalApproval", { viewerAllowed: false, controllerAllowed: true, queueable: false }, async (payload) => {
+    const id = asTrimmedString(payload.id);
+    const decision = payload.decision;
+    if (!id) throw new Error("cloud.respondExternalApproval requires id.");
+    if (decision !== "accept" && decision !== "decline" && decision !== "cancel") {
+      throw new Error("cloud.respondExternalApproval requires decision (accept, decline, or cancel).");
+    }
+    return cloudExternalApprovalBroker.respond(id, { decision, byPerson: true });
+  }, "runtime");
 
   // The account's sign-ins (Cloud 4), for Settings › Providers and the ADE
   // Cloud page on the phone and in the web app: the same `provider_logins`
@@ -9896,15 +9905,6 @@ export function createSyncRemoteCommandService(args: SyncRemoteCommandServiceArg
   });
   register("laneShare.denyRequest", { viewerAllowed: false, controllerAllowed: true, queueable: false }, async (payload) =>
     await laneShareCall((service) => service.denyRequest({ requestId: payload.requestId }, "person")));
-  register("cloud.respondExternalApproval", { viewerAllowed: false, controllerAllowed: true, queueable: false }, async (payload) => {
-    const id = asTrimmedString(payload.id);
-    const decision = payload.decision;
-    if (!id) throw new Error("cloud.respondExternalApproval requires id.");
-    if (decision !== "accept" && decision !== "decline" && decision !== "cancel") {
-      throw new Error("cloud.respondExternalApproval requires decision (accept, decline, or cancel).");
-    }
-    return cloudExternalApprovalBroker.respond(id, { decision, byPerson: true });
-  });
   register("laneShare.laneSettings", { viewerAllowed: true }, async (payload) =>
     await laneShareCall((service) => service.laneSettings({ laneId: payload.laneId })));
   register("laneShare.setLaneSettings", { viewerAllowed: false, controllerAllowed: true, queueable: false }, async (payload) =>

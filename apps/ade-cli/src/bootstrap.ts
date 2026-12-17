@@ -5601,14 +5601,21 @@ export async function createAdeRuntime(args: {
       });
     }
     const unregisterCloudExternalApprovalHooks = cloudExternalApprovalBroker.registerHooks({
-      isAvailable: () => Boolean(desktopBridgeAttached() || (publishPushEvents && accountAuthService.getStatus().signedIn)),
+      // Only advertise availability when a live desktop window or a locally
+      // paired iPhone with actionable `ADE_CLOUD_APPROVAL` push can actually
+      // answer; otherwise callers decline immediately instead of waiting 5 min.
+      isAvailable: () => Boolean(desktopBridgeAttached() || (publishPushEvents && pushPublisherService.hasRegisteredDevices())),
       onChange: (pending) => {
         if (desktopBridgeAttached()) {
-          void desktopBridgeHolder.cloud?.notifyExternalApprovals?.(pending)?.catch(() => undefined);
+          void desktopBridgeHolder.cloud?.notifyExternalApprovals?.(pending)?.catch((error: unknown) => {
+            logger.warn("cloud.external_approval_bridge_notify_failed", {
+              error: error instanceof Error ? error.message : String(error),
+            });
+          });
         }
       },
       onPush: (request) => {
-        if (!publishPushEvents) return;
+        if (!publishPushEvents || !pushPublisherService.hasRegisteredDevices()) return;
         const machineKey = cloudRelayStore.getMachineIdentity().machineKey?.trim() || "";
         const baseLink = `${BRAND.LINK_SCHEME_FOR_NEW_LINKS}://settings/integrations.ade-cloud`;
         const deepLink = machineKey ? `${baseLink}?machine=${encodeURIComponent(machineKey)}` : baseLink;
@@ -5623,22 +5630,6 @@ export async function createAdeRuntime(args: {
           category: CLOUD_APPROVAL_NOTIFICATION_CATEGORY,
           collapseId: `cloud-approval:${request.id}`,
         });
-        // If no phone is locally paired to this computer, also publish via the
-        // account-wide push channel so signed-in phones on the account still hear it.
-        if (accountAuthService.getStatus().signedIn) {
-          void pushPublisherService.getDeliveryStatus(null)
-            .then((status) => {
-              if (status.registeredDeviceCount === 0) {
-                return pushPublisherService.sendCustomNotification({
-                  title: request.question,
-                  body,
-                  deepLink,
-                  kind: "needs_you",
-                });
-              }
-            })
-            .catch(() => undefined);
-        }
       },
     });
     teardown.push(() => unregisterCloudExternalApprovalHooks());
@@ -6276,7 +6267,11 @@ export async function createAdeRuntime(args: {
             if (!desktopBridgeAttached()) return;
             const pending = cloudExternalApprovalBroker.listPending();
             if (pending.length > 0) {
-              void desktopBridgeHolder.cloud?.notifyExternalApprovals?.(pending)?.catch(() => undefined);
+              void desktopBridgeHolder.cloud?.notifyExternalApprovals?.(pending)?.catch((error: unknown) => {
+                logger.warn("cloud.external_approval_bridge_notify_failed", {
+                  error: error instanceof Error ? error.message : String(error),
+                });
+              });
             }
           });
       },

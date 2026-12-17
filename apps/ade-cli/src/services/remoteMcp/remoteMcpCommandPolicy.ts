@@ -402,7 +402,8 @@ function checkDevicesCommand(command: string, args: readonly string[]): RemoteCo
  * launch (`cloud.lane_launch_status`); it never reaches a computer that
  * exists. The brain answers an ADE MCP app as an unattended agent: within the
  * agent limits and the account's hours, never as the person
- * (cloudAgentActions.ts). Cancelling a launch stays with the person.
+ * (cloudAgentActions.ts). Cancelling a launch (`launch-cancel`) requires a
+ * person's approval on a native out-of-chat card.
  */
 const CLOUD_LANE_SUBCOMMANDS: ReadonlyMap<string, ReadonlySet<string>> = new Map([
   ["chat", new Set(["create", "launch", "launch-status", "launch-cancel"])],

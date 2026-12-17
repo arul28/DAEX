@@ -21,7 +21,8 @@ import {
   cloudDomainEnabled,
   isMachineLocalCloudSelfApprovedAction,
 } from "../../desktop/src/shared/adeCloud";
-import { isVerifiedAdeMcpWriteRunCaller, stampCloudApprovalArgs } from "./services/account/cloudApprovalStamp";
+import { canStampViaCli, isVerifiedAdeMcpWriteRunCaller, stampCloudApprovalArgs } from "./services/account/cloudApprovalStamp";
+import { runWithExternalApprovalSignal } from "../../desktop/src/main/services/adeCloud/cloudExternalApprovalBroker";
 import { withRespondToInputAttribution } from "./services/personalChats/chatIngressGuards";
 import { CLOUD_PHONE_SPEND_ACTIONS as CLOUD_PHONE_SPEND_ACTION_NAMES } from "../../desktop/src/shared/cloudPhone";
 import { createDemoEngineSet } from "../../desktop/src/main/services/demoVideo/demoEngines";
@@ -7971,10 +7972,18 @@ async function runTool(args: {
         ?? asOptionalTrimmedString(trustedChatSessionId)
         ?? null;
       const viaAdeMcp = isVerifiedAdeMcpWriteRun(session, callerCtx);
+      const viaCli = canStampViaCli({
+        callerIsPerson,
+        chatSessionId: stampedChatSessionId,
+        viaAdeMcp,
+        userClient: isUserClientSession(session),
+        remoteMcpConnectionId: session.identity.remoteMcpConnectionId,
+      });
       scopedObjectArgs = stampCloudApprovalArgs(rawObjectArgs, {
         callerIsPerson,
         chatSessionId: stampedChatSessionId,
         viaAdeMcp,
+        viaCli,
       });
     }
     if ((domain === "settings" && (action === "set" || action === "reset")) || (domain === "lane" && action === "deleteTemplate")) {
@@ -8894,17 +8903,22 @@ async function runTool(args: {
     }
     try {
       if (!scopedResultHandled) {
-        // Keep in step with `firstDispatchedAdeActionArg`, which guards read.
-        if (dispatchArgsList) {
-          result = await (callable as (...params: unknown[]) => Promise<unknown>).apply(service, dispatchArgsList);
-        } else if (hasScalarArg) {
-          result = await (callable as (arg: unknown) => Promise<unknown>).call(service, dispatchScalarArg);
-        } else {
-          result = await (callable as (args?: Record<string, unknown>) => Promise<unknown>).call(
+        const invokeAction = async (): Promise<unknown> => {
+          // Keep in step with `firstDispatchedAdeActionArg`, which guards read.
+          if (dispatchArgsList) {
+            return await (callable as (...params: unknown[]) => Promise<unknown>).apply(service, dispatchArgsList);
+          }
+          if (hasScalarArg) {
+            return await (callable as (arg: unknown) => Promise<unknown>).call(service, dispatchScalarArg);
+          }
+          return await (callable as (args?: Record<string, unknown>) => Promise<unknown>).call(
             service,
             Object.keys(scopedObjectArgs).length > 0 ? scopedObjectArgs : undefined,
           );
-        }
+        };
+        result = domain === "cloud"
+          ? await runWithExternalApprovalSignal(session.connectionSignal, invokeAction)
+          : await invokeAction();
       }
       if (
         laneCreateAdmission

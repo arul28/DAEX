@@ -261,9 +261,10 @@ export const MOBILE_SYNC_OPTIONAL_REMOTE_COMMAND_ACTIONS = [
   // limited.
   "ai.cursorCloudFleet",
   "ai.getCursorCloudFleet",
-  // The phone's ADE Cloud page; optional so an older brain simply omits it.
+  // The phone's ADE Cloud page & out-of-chat approval push actions; optional so an older brain simply omits them.
   "cloud.read",
   "cloud.write",
+  "cloud.respondExternalApproval",
   // A kept ADE Cloud lane moved to this machine (ADE Web and the phone pin it); an older brain omits them.
   "cloud.previewKeptLaneRestore",
   "cloud.restoreKeptLane",
@@ -281,7 +282,6 @@ export const MOBILE_SYNC_OPTIONAL_REMOTE_COMMAND_ACTIONS = [
   "laneShare.listRequests",
   "laneShare.approveRequest",
   "laneShare.denyRequest",
-  "cloud.respondExternalApproval",
   "laneShare.laneSettings",
   "laneShare.setLaneSettings",
   // The account's sign-ins (Settings › Providers and the ADE Cloud page on the

@@ -21,6 +21,7 @@ import {
   isMachineAgnosticDaexCall,
   LEGACY_TOOL_NAME,
   TOOL_NAME,
+  withCloudMachineFlag,
 } from "./remoteMcpCliArgs";
 import { createRunSlots, mapWithLimit } from "./remoteMcpRunSlots";
 import { createCallCancels } from "./remoteMcpCallCancel";
@@ -33,6 +34,7 @@ import {
 } from "./remoteMcpRunner";
 import {
   buildTypedToolResult,
+  CLOUD_START_INTERNAL_INPUT,
   EVERY_PROJECT_INPUT,
   explicitTargetRefusal,
   findTypedTool,
@@ -348,7 +350,8 @@ export function createRemoteMcpProtocol(deps: {
       const names = [TOOL_NAME, ...typedToolsFor(connection.scope).map((tool) => tool.name)].join(", ");
       return toolError(`Unknown tool "${String(params.name)}". The tools are: ${names}.`);
     }
-    // A copy: the protocol adds the pictures it saved, and only it may.
+    // A copy: the protocol adds the pictures it saved (and cloud-start sentinel),
+    // and only it may.
     const input: Record<string, unknown> = { ...asRecord(params.arguments) };
     delete input[STAGED_PICTURES_INPUT];
     const logBase = logBaseFor(connection, typed?.name ?? TOOL_NAME);
@@ -576,7 +579,9 @@ export function createRemoteMcpProtocol(deps: {
   ): Promise<RemoteMcpToolResult> => {
     const router = deps.machines;
     const name = typeof params.name === "string" ? params.name : "";
-    const input = asRecord(params.arguments);
+    // Strip internal routing sentinels from untrusted caller arguments before routing.
+    const rawInput = asRecord(params.arguments);
+    const { [CLOUD_START_INTERNAL_INPUT]: _ignoredCloudStart, ...input } = rawInput;
     // `follow: true` on chat_start / chat_send: made here once the call worked; the call goes on without it.
     if ((name === "chat_start" || name === "chat_send") && "follow" in input) {
       const { follow, ...callInput } = input;
@@ -654,35 +659,55 @@ export function createRemoteMcpProtocol(deps: {
     if (selector.trim().toLowerCase() === CLOUD_LANE_MACHINE) {
       if (name === "chat_start" || name === "lanes_create") {
         // When `project` lives on another computer of the account, forward the
-        // cloud launch there (keeping `machine: "cloud"`) so it starts from that
-        // computer's checkout instead of failing locally.
+        // cloud launch there (keeping `machine: "cloud"` on the wire, never the
+        // internal sentinel) so it starts from that computer's checkout.
         if (!context.via && !only && nonEmptyString(rest.project)) {
           const routed = await routeToProjectHolder(
             connection,
             name,
-            { ...rest, machine: CLOUD_LANE_MACHINE, cloud: true },
+            { ...rest, machine: CLOUD_LANE_MACHINE },
             context,
             logBase,
           );
           if (routed) return routed;
         }
-        const cloudRest = { ...rest, cloud: true };
-        const cloudParams = { ...params, arguments: cloudRest };
-        if (onlyElsewhere) return await forwardToOnlyMachine(connection, name, cloudRest, only, context, logBase);
+        if (onlyElsewhere) {
+          return await forwardToOnlyMachine(
+            connection,
+            name,
+            { ...rest, machine: CLOUD_LANE_MACHINE },
+            only,
+            context,
+            logBase,
+          );
+        }
+        const cloudParams = { ...params, arguments: { ...rest, [CLOUD_START_INTERNAL_INPUT]: true } };
         const result = await callTool(connection, cloudParams);
         return context.accountMount ? withMachineLabel(result, self) : result;
       }
       if (name === TOOL_NAME) {
-        const rawWords = Array.isArray(rest.args)
-          ? rest.args.filter((w): w is string => typeof w === "string")
-          : typeof rest.command === "string"
-            ? (splitCommandLine(rest.command) ?? [])
-            : [];
-        const hasCloudFlag = rawWords.some((w, idx) => w === `--machine=${CLOUD_LANE_MACHINE}` || (w === "--machine" && rawWords[idx + 1] === CLOUD_LANE_MACHINE));
-        const { command: _cmd, ...restNoCmd } = rest;
-        const cloudRest = hasCloudFlag ? rest : { ...restNoCmd, args: [...rawWords, "--machine", CLOUD_LANE_MACHINE] };
+        const cloudRest = withCloudMachineFlag(rest);
+        if (!context.via && !only && nonEmptyString(cloudRest.project)) {
+          const routed = await routeToProjectHolder(
+            connection,
+            name,
+            { ...cloudRest, machine: CLOUD_LANE_MACHINE },
+            context,
+            logBase,
+          );
+          if (routed) return routed;
+        }
+        if (onlyElsewhere) {
+          return await forwardToOnlyMachine(
+            connection,
+            name,
+            { ...cloudRest, machine: CLOUD_LANE_MACHINE },
+            only,
+            context,
+            logBase,
+          );
+        }
         const cloudParams = { ...params, arguments: cloudRest };
-        if (onlyElsewhere) return await forwardToOnlyMachine(connection, name, cloudRest, only, context, logBase);
         const result = await callTool(connection, cloudParams);
         return context.accountMount ? withMachineLabel(result, self) : result;
       }

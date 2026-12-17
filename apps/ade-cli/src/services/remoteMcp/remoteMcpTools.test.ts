@@ -42,28 +42,44 @@ describe("ADE MCP typed tools", () => {
     expect(() => buildCliPlan(argv)).not.toThrow();
   });
 
-  it("chat_start and lanes_create build valid --machine cloud argv when cloud is set", () => {
+  it("chat_start and lanes_create build valid --machine cloud argv when cloud sentinel is set and normalize cloud phase", () => {
     const chatStart = findTypedTool("chat_start")!;
     const builtChat = chatStart.build({
-      cloud: true,
+      __adeCloudStart: true,
       prompt: "Fix leaked processes",
       provider: "antigravity",
       model: "antigravity/gemini-4-neon",
       size: "xlarge",
+      base: "main",
       launch_id: "1e7b5289-14c5-4e70-8d15-294dbc545c1e",
     });
     expect("argv" in builtChat).toBe(true);
     if ("argv" in builtChat) {
-      expect(builtChat.argv).toContain("--machine");
-      expect(builtChat.argv).toContain("cloud");
+      expect(builtChat.argv.slice(0, 4)).toEqual(["chat", "launch", "--machine", "cloud"]);
       expect(builtChat.argv).toContain("--size=xlarge");
+      expect(builtChat.argv).toContain("--from=main");
       expect(builtChat.argv).toContain("--launch-id=1e7b5289-14c5-4e70-8d15-294dbc545c1e");
       expect(() => buildCliPlan(builtChat.argv)).not.toThrow();
     }
+    const shaped = chatStart.shape!(
+      {
+        launchId: "1e7b5289-14c5-4e70-8d15-294dbc545c1e",
+        phase: "completed",
+        sessionId: "sess-1",
+        laneId: "lane-1",
+        machine: { name: "cloud-1", instanceId: "inst-1" },
+        launch: { title: "Fix leaked processes" },
+      },
+      { __adeCloudStart: true, prompt: "Fix leaked processes", model: "antigravity/gemini-4-neon" },
+      { ownership: null },
+    ) as Record<string, unknown>;
+    expect(shaped.phase).toBe("running");
+    expect(shaped.title).toBe("Fix leaked processes");
+    expect(chatStart.next?.(shaped, { prompt: "Fix leaked processes", model: "antigravity/gemini-4-neon" })).toContain("agent is working");
 
     const lanesCreate = findTypedTool("lanes_create")!;
     const builtLane = lanesCreate.build({
-      cloud: true,
+      __adeCloudStart: true,
       name: "cloud-mac-check",
       os: "mac",
       launch_id: "2e7b5289-14c5-4e70-8d15-294dbc545c1e",
@@ -76,8 +92,9 @@ describe("ADE MCP typed tools", () => {
       expect(() => buildCliPlan(builtLane.argv)).not.toThrow();
     }
 
-    // Cloud-only fields without machine: "cloud" must refuse rather than silently overriding a named machine.
+    // Cloud-only fields without machine: "cloud" (even with caller-supplied `cloud: true`) must refuse.
     const refused = chatStart.build({
+      cloud: true,
       prompt: "Run locally",
       model: "openai/gpt-5.5",
       size: "large",

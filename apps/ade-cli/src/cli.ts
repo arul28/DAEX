@@ -37969,6 +37969,74 @@ async function runServe(
           headlessProjectLogger.warn("cloud.join_approval_push_failed", { error: error instanceof Error ? error.message : String(error) });
         });
       });
+      // Machine-level fallback hook for out-of-chat DAEX Cloud approval cards
+      // when no project scope is open yet (e.g. `daex cloud wake` while desktop
+      // is on Home/Settings). When a project scope is active, its hook runs
+      // first (registered later) and handles the attached bridge directly.
+      void Promise.all([
+        import("../../desktop/src/main/services/adeCloud/cloudExternalApprovalBroker"),
+        import("./services/builtInBrowser/cloudDesktopBridgeClient"),
+        import("./services/push/pushPublisherService"),
+        import("./services/runtime/brainIdleMemory"),
+        import("../../desktop/src/shared/cloudExternalApproval"),
+      ]).then(([
+        { cloudExternalApprovalBroker },
+        { createCloudDesktopBridgeClient },
+        { peekSharedPushPublisherService, resolvePushRelayStateFile },
+        { readBrainClientPresence },
+        { CLOUD_APPROVAL_NOTIFICATION_CATEGORY },
+      ]) => {
+        const pushStateFile = resolvePushRelayStateFile(layout.secretsDir);
+        let cachedBridgeSocket: string | null = null;
+        let cachedBridgeClient: ReturnType<typeof createCloudDesktopBridgeClient> | null = null;
+        const getMachineDesktopCloudClient = () => {
+          if (readBrainClientPresence().desktopClients <= 0) return null;
+          const socket = desktopBridgeSocketPath();
+          if (!socket) return null;
+          if (cachedBridgeClient && cachedBridgeSocket === socket) return cachedBridgeClient;
+          cachedBridgeClient?.dispose();
+          cachedBridgeSocket = socket;
+          cachedBridgeClient = createCloudDesktopBridgeClient({ socketPath: socket });
+          return cachedBridgeClient;
+        };
+        cloudExternalApprovalBroker.registerHooks({
+          isAvailable: () => {
+            if (readBrainClientPresence().desktopClients > 0 && Boolean(desktopBridgeSocketPath())) return true;
+            const publisher = peekSharedPushPublisherService(pushStateFile);
+            return Boolean(publisher?.hasRegisteredDevices());
+          },
+          onChange: (pending) => {
+            const client = getMachineDesktopCloudClient();
+            if (!client) return;
+            void client.notifyExternalApprovals?.(pending)?.catch((error: unknown) => {
+              headlessProjectLogger.warn("cloud.external_approval_machine_bridge_notify_failed", {
+                error: error instanceof Error ? error.message : String(error),
+              });
+            });
+          },
+          onPush: (request) => {
+            const publisher = peekSharedPushPublisherService(pushStateFile);
+            if (!publisher?.hasRegisteredDevices()) return;
+            const machineKey = machineCloudRelayStore.getMachineIdentity().machineKey?.trim() || "";
+            const baseLink = `${BRAND.LINK_SCHEME_FOR_NEW_LINKS}://settings/integrations.ade-cloud`;
+            const deepLink = machineKey ? `${baseLink}?machine=${encodeURIComponent(machineKey)}` : baseLink;
+            publisher.handleSessionNotice({
+              sessionId: null,
+              dedupeKey: `cloud-approval:${request.id}`,
+              title: request.question,
+              body: request.body.slice(0, 220),
+              deepLink,
+              itemId: request.id,
+              category: CLOUD_APPROVAL_NOTIFICATION_CATEGORY,
+              collapseId: `cloud-approval:${request.id}`,
+            });
+          },
+        });
+      }).catch((error: unknown) => {
+        headlessProjectLogger.warn("cloud.external_approval_machine_hook_failed", {
+          error: error instanceof Error ? error.message : String(error),
+        });
+      });
       const resumeTimer = setTimeout(() => {
         void (async () => {
           const { resumeCloudLaneLaunches } = await import("../../desktop/src/main/services/adeActions/registry");

@@ -422,7 +422,8 @@ export const ADE_ACTION_ACCESS: AdeActionAccessTable = {
     ],
     // Claude's sign-in for new machines is a terminal the brain keeps open.
     // A kept lane's move to this machine is a job in the brain.
-    live: ["cloud_sign_in_start", "cloud_sign_in_code", "cloud_sign_in_cancel", "cloud_sign_in_keep", "kept_lane_move_preview", "kept_lane_move", "kept_lane_move_status"],
+    // Out-of-chat approval cards live in the running brain's in-memory broker.
+    live: ["cloud_sign_in_start", "cloud_sign_in_code", "cloud_sign_in_cancel", "cloud_sign_in_keep", "kept_lane_move_preview", "kept_lane_move", "kept_lane_move_status", "pending_approvals", "respond_approval"],
   },
   mcp_registry: {
     live: ["request", "remove", "chatStatus"],

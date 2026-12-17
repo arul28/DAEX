@@ -22,7 +22,7 @@ import type {
   RemoteProjectRemovalInspection,
 } from "../shared/projectRemoval";
 import type { CloudAccountState, CloudAgentLimits, CloudComputerStatus, CloudCreateProgress, CloudInviteRedeemOutcome, CloudMachineActionArgs, CloudMachineActionResult, CloudMachinesResult, CloudOpenCheckoutResult, CloudPaidPlanId, CloudPlanCleanupPick, CloudPlanId, CloudAdProofAnswer, CloudAdSentRequest, CloudAdStartedRequest, CloudSponsoredAdAnswer, CloudSponsoredAdRequest, CloudSponsoredChoice, CloudSponsoredConsent, CloudSponsoredHideRequest, CloudSponsoredSeenRequest, CloudSponsoredState, CloudSponsoredRefusal, CloudStatus, CloudFreeModelsSeenRequest, CloudFreeModelsState } from "../shared/adeCloud";
-import type { CloudExternalApprovalAnswer, CloudExternalApprovalRequest } from "../shared/cloudExternalApproval";
+import type { CloudExternalApprovalInput, CloudExternalApprovalRequest } from "../shared/cloudExternalApproval";
 import type { CloudSignInEnd, CloudSignInClaudeStartArgs, CloudSignInId, CloudSignInStatus } from "../shared/cloudSignIns";
 import type { CloudAccessIpcAnswer, CloudChatSendAnswer, CloudChatSendRequest } from "../shared/adeCloudMachine";
 import type { AdeCloudBridge } from "../shared/adeCloud/chatQueue";
@@ -5701,7 +5701,7 @@ declare global {
         machineAction?: (args: CloudMachineActionArgs) => Promise<CloudMachineActionResult | null>;
         onStatusChanged?: (cb: () => void) => () => void;
         listExternalApprovals?: () => Promise<CloudExternalApprovalRequest[]>;
-        respondExternalApproval?: (id: string, answer: CloudExternalApprovalAnswer) => Promise<{ resolved: boolean }>;
+        respondExternalApproval?: (id: string, answer: CloudExternalApprovalInput) => Promise<{ resolved: boolean }>;
         onExternalApprovalsChanged?: (cb: (approvals: CloudExternalApprovalRequest[]) => void) => () => void;
         /**
          * C4: can a new cloud computer clone this repository? The account's

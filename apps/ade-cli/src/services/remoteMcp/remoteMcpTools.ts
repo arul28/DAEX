@@ -117,8 +117,10 @@ const CLOUD_OS = { type: "string", enum: ["linux", "mac"], description: "DAEX Cl
 /** 5 min approval card wait + 5 min cloud launch so a late approval still finishes. */
 const CLOUD_LAUNCH_TIMEOUT_MS = 10 * 60_000;
 
+export const CLOUD_START_INTERNAL_INPUT = "__adeCloudStart";
+
 function isCloudStartInput(input: TypedToolInput): boolean {
-  return input.cloud === true;
+  return input[CLOUD_START_INTERNAL_INPUT] === true;
 }
 
 function hasCloudOnlyField(input: TypedToolInput): boolean {
@@ -1321,7 +1323,7 @@ export const TYPED_TOOLS: readonly TypedTool[] = [
   {
     name: "chat_start",
     title: "Start a chat",
-    description: "Starts an agent chat on a new lane (or `lane`). Permissions default to full-auto (bypass); the answer gives its real settings.",
+    description: "Starts an agent chat on a new lane, `lane`, or `machine: \"cloud\"`. Defaults to full-auto; returns real settings.",
     view: true,
     write: true,
     explicitTarget: true,
@@ -1366,7 +1368,7 @@ export const TYPED_TOOLS: readonly TypedTool[] = [
         return { error: "`lane` runs in an existing lane; `lane_name` and `base` are for a new one." };
       }
       const argv = cloud
-        ? ["chat", "create", "--machine", "cloud", freeText("--prompt", prompt)]
+        ? ["chat", "launch", "--machine", "cloud", freeText("--prompt", prompt)]
         : lane.value
           ? ["chat", "create", "--lane", lane.value, freeText("--prompt", prompt)]
           : ["chat", "launch", freeText("--prompt", prompt)];
@@ -1403,10 +1405,26 @@ export const TYPED_TOOLS: readonly TypedTool[] = [
     shape: (value, input, context) => {
       if (input.dry_run === true) return { dryRun: true, launch: value };
       const record = isRecord(value) ? value : {};
-      if (isCloudStartInput(input) && (nonEmptyString(record.machineName) || nonEmptyString(record.launchId))) {
+      if (isCloudStartInput(input) && (isRecord(record.machine) || nonEmptyString(record.machineName) || nonEmptyString(record.launchId))) {
+        const launch = isRecord(record.launch) ? record.launch : {};
+        const machine = isRecord(record.machine) ? record.machine : null;
+        const sessionId = nonEmptyString(record.sessionId) ?? nonEmptyString(launch.sessionId);
+        const laneId = nonEmptyString(record.laneId) ?? nonEmptyString(launch.laneId);
+        const rawPhase = nonEmptyString(record.phase) ?? nonEmptyString(launch.phase);
+        const phase = rawPhase ? chatPhaseOfLaunch(rawPhase) : (sessionId ? "running" : null);
+        const launchId = nonEmptyString(record.launchId) ?? nonEmptyString(launch.launchId);
+        const title = nonEmptyString(record.title) ?? nonEmptyString(launch.title);
+        const error = nonEmptyString(record.error) ?? nonEmptyString(launch.error);
+        const machineName = nonEmptyString(record.machineName) ?? (machine ? nonEmptyString(machine.name) : null);
         return {
-          ...record,
-          phase: nonEmptyString(record.phase) ?? (nonEmptyString(record.sessionId) ? "running" : null),
+          ...(sessionId ? { sessionId } : {}),
+          ...(launchId ? { launchId } : {}),
+          ...(laneId ? { laneId } : {}),
+          ...(title ? { title } : {}),
+          phase,
+          ...(error ? { error } : {}),
+          ...(machine ? { machine } : machineName ? { machineName } : {}),
+          link: nonEmptyString(record.link) ?? chatLink(sessionId, laneId, context),
         };
       }
       const launch = isRecord(record.launch) ? record.launch : record;

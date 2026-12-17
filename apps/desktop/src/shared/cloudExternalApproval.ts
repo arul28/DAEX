@@ -19,6 +19,18 @@ export type CloudExternalApprovalChoice =
   | "alternative"
   | CloudLaneApprovalAlwaysOption["value"];
 
+const CLOUD_EXTERNAL_APPROVAL_CHOICE_SET: ReadonlySet<string> = new Set<CloudExternalApprovalChoice>([
+  "yes",
+  "alternative",
+  "always_agent",
+  "always_project",
+  "always_all",
+]);
+
+export function isCloudExternalApprovalChoice(value: unknown): value is CloudExternalApprovalChoice {
+  return typeof value === "string" && CLOUD_EXTERNAL_APPROVAL_CHOICE_SET.has(value);
+}
+
 export type CloudExternalApprovalRequest = {
   id: string;
   caller: CloudExternalApprovalCaller;
@@ -41,6 +53,9 @@ export type CloudExternalApprovalAnswer = {
   choice?: CloudExternalApprovalChoice;
   byPerson?: boolean;
 };
+
+/** Renderer-facing answer payload; the desktop main process always stamps `byPerson: true`. */
+export type CloudExternalApprovalInput = Omit<CloudExternalApprovalAnswer, "byPerson">;
 
 export type CloudExternalApprovalResult = CloudExternalApprovalAnswer & {
   timedOut?: boolean;

@@ -26,7 +26,10 @@ import {
 import { type CloudSignInStatus } from "../../../shared/cloudSignIns";
 import type { CloudGitPreflight } from "../../../shared/cloudGitCredential";
 import { IPC } from "../../../shared/ipc";
-import type { CloudExternalApprovalChoice, CloudExternalApprovalRequest } from "../../../shared/cloudExternalApproval";
+import {
+  isCloudExternalApprovalChoice,
+  type CloudExternalApprovalRequest,
+} from "../../../shared/cloudExternalApproval";
 import { isGravityUrl, type CloudMacViewLink, type CloudFreeModelsSeenRequest, type CloudFreeModelsState, type CloudAdProofAnswer, type CloudAdSentRequest, type CloudAdStartedRequest, type CloudSponsoredAdAnswer, type CloudSponsoredAdRequest, type CloudSponsoredHideRequest, type CloudSponsoredSeenRequest, type CloudSponsoredState, type CloudSponsoredRefusal } from "../../../shared/adeCloud";
 import type { CloudPhoneState } from "../../../../../account-directory/src/cloud/contract";
 import { CloudApiError, cloudSponsoredRefusalOf, createCloudApiClient } from "../../../shared/cloudApiClient";
@@ -1007,8 +1010,10 @@ export function registerCloudIpc(args: {
     ...(args.forgetMachineConnections ? { forgetMachineConnections: args.forgetMachineConnections } : {}),
   };
   let latestExternalApprovals: CloudExternalApprovalRequest[] = [];
+  let externalApprovalRevision = 0;
   const seenExternalApprovalIds = new Set<string>();
   const publishExternalApprovals = (next: CloudExternalApprovalRequest[]): void => {
+    externalApprovalRevision += 1;
     latestExternalApprovals = next;
     sendToAllWindows(IPC.cloudExternalApprovalsChanged, next);
     const activeIds = new Set(next.map((item) => item.id));
@@ -1040,13 +1045,18 @@ export function registerCloudIpc(args: {
 
   ipcMain.handle(IPC.cloudListExternalApprovals, async (event): Promise<CloudExternalApprovalRequest[]> => {
     if (!isTrustedAdeRendererSenderOrWarn(event, logger, IPC.cloudListExternalApprovals)) return [];
+    const startRevision = externalApprovalRevision;
     try {
       const result = await args.brainAction("pending_approvals") as { approvals?: CloudExternalApprovalRequest[] } | null;
-      if (Array.isArray(result?.approvals)) {
+      // Only adopt the polled snapshot if no live push arrived while in flight.
+      if (Array.isArray(result?.approvals) && externalApprovalRevision === startRevision) {
         latestExternalApprovals = result.approvals;
+        for (const item of result.approvals) seenExternalApprovalIds.add(item.id);
       }
-    } catch {
-      // Fall back to the last snapshot pushed by the brain.
+    } catch (error) {
+      logger.warn("cloud.external_approvals_list_failed", {
+        error: error instanceof Error ? error.message : String(error),
+      });
     }
     return latestExternalApprovals;
   });
@@ -1063,7 +1073,11 @@ export function registerCloudIpc(args: {
       if (!id || (decision !== "accept" && decision !== "decline" && decision !== "cancel")) {
         return { resolved: false };
       }
-      const choice = typeof arg?.choice === "string" ? (arg.choice as CloudExternalApprovalChoice) : undefined;
+      if (arg?.choice !== undefined && !isCloudExternalApprovalChoice(arg.choice)) {
+        logger.warn("cloud.external_approval_invalid_choice", { id, choice: String(arg.choice) });
+        return { resolved: false };
+      }
+      const choice = isCloudExternalApprovalChoice(arg?.choice) ? arg.choice : undefined;
       const result = await args.brainAction("respond_approval", {
         id,
         decision,

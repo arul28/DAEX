@@ -72,8 +72,9 @@ here or memory):
 You start lanes on DAEX Cloud; you never make a computer. Each new lane gets its
 own computer at the size you pick (section 2). `daex cloud create`, `copy` and
 `move` add a computer that is no new lane's: DAEX refuses them for an agent
-unless the person says yes on the card in your chat, and with nobody to ask the
-answer is no. Don't run them; start a lane instead.
+unless the person says yes on an approval card (in your chat, or in the DAEX
+app / phone push when called from a terminal or DAEX MCP), and with nobody
+reachable to ask the answer is no. Don't run them; start a lane instead.
 
 ## 1. Read the status first, every time
 
@@ -210,7 +211,7 @@ cards, they are watching).
 
 - Make a computer: `daex cloud create` (a standard or a full computer), `daex cloud copy` or `daex cloud move`. Start a lane with the size it needs instead. DAEX refuses an agent's make unless the person says yes on its card.
 - Change the plan, or turn on extra credits: only the person does, in Settings › DAEX Cloud.
-- Delete a computer you didn't make without the person's yes on its card, or any computer over DAEX MCP.
+- Delete a computer you didn't make without the person's yes on its card (or any computer over DAEX MCP without their yes on the native approval card).
 - Change a size (`daex cloud resize --shape`) yourself (growing the disk with `--free` is yours to do). Ask instead: `daex cloud resize --request --size large --reason "<why>"` puts a card in your chat, and the person confirms it. Don't wait in a loop: DAEX tells you in the chat when they keep the size, and when the change is done or stopped.
 - Wake computers to look at them: the status already knows.
 - Sign a provider in for the person, or save a sign-in. For AI providers the person does it once in DAEX (`ade://settings/integrations.ade-cloud-sign-ins`); for GitHub (DAEX for GitHub App, `gh` CLI, or a personal access token), point them to Settings › Integrations › GitHub (`ade://settings/integrations.github`).
@@ -266,9 +267,10 @@ person, commit and push the lane's branch, then start a lane on a full computer
 on that branch: `daex lanes create --machine cloud --size large --existing-branch
 <branch> --name "<name>"`. Then start a chat there: `daex chat create --machine
 <its computer> --lane <its lane id> --provider <p> --model <id> --prompt "<the
-task, and what is done>"`, and end your turn. Over DAEX MCP, `--machine <its
-computer>` is refused: make the lane with the `lanes create` step above, tell
-the person it is ready, and ask them to start the chat in it. Never make a computer for it
+task, and what is done>"`, and end your turn. Over DAEX MCP, pass the cloud
+computer's name as `machine` on `chat_start` (with `lane`), or make the lane
+with `lanes_create` (`machine: "cloud"`, `size: "large"`) and start the chat
+there. Never make a computer for it
 (`daex cloud create --kind vm`). The old computer stays; offer to delete it from
 the new chat.
 

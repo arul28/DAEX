@@ -35,13 +35,77 @@ function extractDaexWords(input: Record<string, unknown>): string[] | null {
 
 function commandAndSubcommand(words: readonly string[]): { cmd: string; sub: string } {
   const start = words[0] === "daex" || words[0] === "ade" ? 1 : 0;
-  return { cmd: words[start] ?? "", sub: words[start + 1] ?? "" };
+  const cmd = words[start] ?? "";
+  // Skip leading flags (e.g. `cloud --json work-state`) so the subcommand is
+  // resolved consistently regardless of flag order.
+  let sub = "";
+  for (let i = start + 1; i < words.length; i += 1) {
+    const word = words[i]!;
+    if (word === "--") break;
+    if (VALUE_FLAGS_SKIP.has(word)) {
+      i += 1;
+      continue;
+    }
+    if (word.startsWith("-")) continue;
+    sub = word;
+    break;
+  }
+  return { cmd, sub };
+}
+
+/** True when `words` contains `--machine cloud` or `--machine=cloud` before `--`, ignoring free-text flag values. */
+export function hasCloudMachineFlag(words: readonly string[]): boolean {
+  const { cmd, sub } = commandAndSubcommand(words);
+  const textTakesValue = (cmd === "chat" || cmd === "chats") && (sub === "send" || sub === "create" || sub === "ask" || sub === "note");
+  for (let i = 0; i < words.length; i += 1) {
+    const word = words[i]!;
+    if (word === "--") break;
+    if ((VALUE_FLAGS_SKIP.has(word) || (textTakesValue && word === "--text")) && i + 1 < words.length) {
+      i += 1;
+      continue;
+    }
+    if (word === `--machine=${CLOUD_LANE_MACHINE}`) return true;
+    if (word === "--machine" && words[i + 1] === CLOUD_LANE_MACHINE) return true;
+  }
+  return false;
+}
+
+/**
+ * Ensures `--machine cloud` is present in `daex` tool arguments (inserted
+ * before any `--` terminator). Leaves unparseable `command` strings untouched
+ * so the caller's command validator reports the exact syntax error.
+ */
+export function withCloudMachineFlag(input: Record<string, unknown>): Record<string, unknown> {
+  const words = extractDaexWords(input);
+  if (!words) return input;
+  if (hasCloudMachineFlag(words)) return input;
+  const termIndex = words.indexOf("--");
+  const nextWords = termIndex >= 0
+    ? [...words.slice(0, termIndex), "--machine", CLOUD_LANE_MACHINE, ...words.slice(termIndex)]
+    : [...words, "--machine", CLOUD_LANE_MACHINE];
+  const { command: _cmd, ...rest } = input;
+  return { ...rest, args: nextWords };
 }
 
 /** Cloud subcommands that act on the local cloud computer rather than account-wide. */
 const CLOUD_LOCAL_ONLY_SUBCOMMANDS: ReadonlySet<string> = new Set([
   "prepare-stop", "unfreeze", "push-work", "work-state", "save-for-rest", "messages", "recommend",
 ]);
+
+function hasFlag(words: readonly string[], names: readonly string[]): boolean {
+  for (let i = 0; i < words.length; i += 1) {
+    const word = words[i]!;
+    if (word === "--") break;
+    if (VALUE_FLAGS_SKIP.has(word)) {
+      i += 1;
+      continue;
+    }
+    for (const name of names) {
+      if (word === name || word.startsWith(`${name}=`)) return true;
+    }
+  }
+  return false;
+}
 
 /**
  * Built-in `daex` CLI commands that read DAEX's own bundled help or skills, or
@@ -53,15 +117,18 @@ export function isMachineAgnosticDaexCall(input: Record<string, unknown>): boole
   if (!words || words.length === 0) return false;
   const { cmd, sub } = commandAndSubcommand(words);
   // Account-wide DAEX Cloud reads/writes work from any signed-in brain.
-  if (cmd === "cloud" && sub && !CLOUD_LOCAL_ONLY_SUBCOMMANDS.has(sub)) {
+  // Bare `daex cloud` defaults to `cloud status`.
+  if (cmd === "cloud") {
+    const effectiveSub = sub || "status";
+    if (CLOUD_LOCAL_ONLY_SUBCOMMANDS.has(effectiveSub)) return false;
     // `cloud resize --free|--disk` grows the local cloud computer's disk, so it needs `machine`.
-    if (sub === "resize" && words.some((w) => w === "--free" || w.startsWith("--free=") || w === "--disk" || w.startsWith("--disk="))) {
-      return false;
-    }
+    if (effectiveSub === "resize" && hasFlag(words, ["--free", "--disk"])) return false;
+    // `cloud project` without `--origin`/`--project` inspects the local checkout.
+    if (effectiveSub === "project" && !hasFlag(words, ["--origin", "--project"]) && !nonEmptyString(input.project)) return false;
     return true;
   }
   // `--machine cloud` lane launches and status/cancel target DAEX Cloud, not one existing computer.
-  if (isCloudLaneSubcommand(cmd, sub) && words.some((w, idx) => w === `--machine=${CLOUD_LANE_MACHINE}` || (w === "--machine" && words[idx + 1] === CLOUD_LANE_MACHINE))) {
+  if (isCloudLaneSubcommand(cmd, sub) && hasCloudMachineFlag(words)) {
     return true;
   }
   if (nonEmptyString(input.project)) return false;

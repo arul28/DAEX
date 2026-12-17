@@ -226,7 +226,7 @@ import type {
   CtoCloudHomeMethod,
 } from "../shared/ctoCloudHome";
 import type { CloudAccountState, CloudAgentLimits, CloudComputerStatus, CloudCreateProgress, CloudInviteRedeemOutcome, CloudMachineActionArgs, CloudMachineActionResult, CloudMachinesResult, CloudOpenCheckoutResult, CloudPaidPlanId, CloudPlanCleanupPick, CloudPlanId, CloudAdProofAnswer, CloudAdSentRequest, CloudAdStartedRequest, CloudSponsoredAdAnswer, CloudSponsoredAdRequest, CloudSponsoredChoice, CloudSponsoredConsent, CloudSponsoredHideRequest, CloudSponsoredSeenRequest, CloudSponsoredState, CloudSponsoredRefusal, CloudStatus, CloudFreeModelsSeenRequest, CloudFreeModelsState } from "../shared/adeCloud";
-import type { CloudExternalApprovalAnswer, CloudExternalApprovalRequest } from "../shared/cloudExternalApproval";
+import type { CloudExternalApprovalInput, CloudExternalApprovalRequest } from "../shared/cloudExternalApproval";
 import type { CloudSavedChatDeleteArgs, CloudSavedChatList, CloudSavedChatPage, CloudSavedChatProofArgs, CloudSavedChatProofResult, CloudSavedChatReadArgs, CloudSavedChatsListArgs, CloudSavedChatsSettleArgs, CloudSavedChatsSettleResult, CloudSavedLaneDeleteArgs } from "../shared/cloudSavedChats";
 import type { CloudSignInEnd, CloudSignInClaudeStartArgs, CloudSignInId, CloudSignInStatus } from "../shared/cloudSignIns";
 import type { CloudAccessIpcAnswer, CloudChatSendAnswer, CloudChatSendRequest } from "../shared/adeCloudMachine";
@@ -15061,7 +15061,7 @@ const adeBridge = {
       ipcRenderer.invoke(IPC.cloudListExternalApprovals),
     respondExternalApproval: (
       id: string,
-      answer: CloudExternalApprovalAnswer,
+      answer: CloudExternalApprovalInput,
     ): Promise<{ resolved: boolean }> =>
       ipcRenderer.invoke(IPC.cloudRespondExternalApproval, { id, decision: answer.decision, ...(answer.choice ? { choice: answer.choice } : {}) }),
     onExternalApprovalsChanged: (cb: (approvals: CloudExternalApprovalRequest[]) => void): (() => void) =>

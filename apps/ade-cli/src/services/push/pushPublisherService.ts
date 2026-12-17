@@ -3426,6 +3426,10 @@ export function createPushPublisherService(deps: PushPublisherDeps) {
       dispose();
     },
 
+    hasRegisteredDevices(): boolean {
+      return deps.store.hasRegisteredDevices();
+    },
+
     // Exposed for tests / diagnostics.
     _debug: {
       runs,
