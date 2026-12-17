@@ -385,20 +385,60 @@ impl XConn {
         Ok(())
     }
 
+    /// Pure helper deciding the active application window ID from X11 state.
+    /// When an EWMH window manager is running, `_NET_ACTIVE_WINDOW` is
+    /// authoritative: Openbox sets it to `0` when all windows are minimized or
+    /// unfocused while keeping X11 input focus on its internal hidden WM check
+    /// window, so falling back to `get_input_focus` would falsely report an
+    /// active window and defeat `focus_required`.
+    pub(crate) fn resolve_active_window(
+        root: Window,
+        has_wm: bool,
+        wm_check_windows: &[Window],
+        net_active_window: Option<Window>,
+        input_focus: Option<Window>,
+    ) -> Option<Window> {
+        if has_wm {
+            return net_active_window.filter(|&w| w != 0 && w != root && !wm_check_windows.contains(&w));
+        }
+        input_focus.filter(|&w| w != 0 && w != 1 && w != root && !wm_check_windows.contains(&w))
+    }
+
+    fn is_window_focusable(&self, window: Window) -> bool {
+        let states = self.prop_u32s(window, self.atoms.net_wm_state, AtomEnum::ATOM);
+        if states.contains(&self.atoms.net_wm_state_hidden) {
+            return false;
+        }
+        if let Some(&wm_state) = self.prop_u32s(window, self.atoms.wm_state, self.atoms.wm_state).first() {
+            if wm_state == 3 {
+                return false;
+            }
+        }
+        self.conn
+            .get_window_attributes(window)
+            .ok()
+            .and_then(|c| c.reply().ok())
+            .map(|attrs| attrs.map_state == xproto::MapState::VIEWABLE)
+            .unwrap_or(false)
+    }
+
     /// Returns the currently active/focused application window on this X11
     /// display, or `None` when no application window holds keyboard focus.
     pub fn active_window(&self) -> Option<Window> {
-        if let Some(win) = self
+        let wm_check = self.prop_u32s(self.root, self.atoms.net_supporting_wm_check, AtomEnum::WINDOW);
+        let has_wm = !wm_check.is_empty();
+        let net_active = self
             .prop_u32s(self.root, self.atoms.net_active_window, AtomEnum::WINDOW)
             .first()
-            .copied()
-            .filter(|&w| w != 0 && w != self.root)
-        {
-            return Some(win);
-        }
-        let focus = self.conn.get_input_focus().ok()?.reply().ok()?.focus;
-        if focus != 0 && focus != 1 && focus != self.root {
-            Some(focus)
+            .copied();
+        let input_focus = if has_wm {
+            None
+        } else {
+            self.conn.get_input_focus().ok()?.reply().ok().map(|r| r.focus)
+        };
+        let win = Self::resolve_active_window(self.root, has_wm, &wm_check, net_active, input_focus)?;
+        if self.is_window_focusable(win) {
+            Some(win)
         } else {
             None
         }
@@ -870,7 +910,7 @@ pub(crate) fn interpolate_drag_steps(clamped: &[(i16, i16)], duration_ms: u64) -
 
 #[cfg(test)]
 mod tests {
-    use super::interpolate_drag_steps;
+    use super::{interpolate_drag_steps, XConn};
 
     #[test]
     fn polyline_drag_hits_all_waypoints_and_ends_at_target() {
@@ -884,5 +924,23 @@ mod tests {
     fn polyline_drag_handles_zero_length_segments() {
         let steps = interpolate_drag_steps(&[(50, 50), (50, 50), (80, 50)], 64);
         assert_eq!(steps.last().copied(), Some((80, 50)));
+    }
+
+    #[test]
+    fn active_window_respects_ewmh_zero_even_when_wm_holds_input_focus() {
+        let root = 0x100;
+        let wm_sink = 0x60020b;
+        let app = 0x80000c;
+        // Openbox sets _NET_ACTIVE_WINDOW=0 while parking X11 input focus on its internal window.
+        assert_eq!(XConn::resolve_active_window(root, true, &[wm_sink], Some(0), Some(wm_sink)), None);
+        assert_eq!(XConn::resolve_active_window(root, true, &[wm_sink], None, Some(wm_sink)), None);
+        assert_eq!(XConn::resolve_active_window(root, true, &[wm_sink], Some(wm_sink), Some(wm_sink)), None);
+        assert_eq!(XConn::resolve_active_window(root, true, &[wm_sink], Some(root), Some(app)), None);
+        assert_eq!(XConn::resolve_active_window(root, true, &[wm_sink], Some(app), Some(wm_sink)), Some(app));
+        // Without a WM, fall back to input_focus while ignoring None/PointerRoot/root.
+        assert_eq!(XConn::resolve_active_window(root, false, &[], None, Some(app)), Some(app));
+        assert_eq!(XConn::resolve_active_window(root, false, &[], None, Some(0)), None);
+        assert_eq!(XConn::resolve_active_window(root, false, &[], None, Some(1)), None);
+        assert_eq!(XConn::resolve_active_window(root, false, &[], None, Some(root)), None);
     }
 }

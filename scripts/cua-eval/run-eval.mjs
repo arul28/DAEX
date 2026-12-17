@@ -1186,13 +1186,22 @@ async function main() {
       if (!probe.ok) {
         throw new Error(`DAEX browser surface unreachable: ${extractErrorMessage(probe) || `exit ${probe.code}`}`);
       }
-      surfaceStatus.browser = { available: true, skippedReason: null };
+      const builtInUnavailable = typeof probe.data?.builtInUnavailable === "string" && probe.data.builtInUnavailable.trim()
+        ? probe.data.builtInUnavailable.trim()
+        : null;
+      const userBrowserAttached = probe.data?.userBrowser?.attached === true;
+      if (builtInUnavailable && !userBrowserAttached) {
+        surfaceStatus.browser = { available: false, skippedReason: builtInUnavailable };
+        log(opts, `[browser] skipped: ${builtInUnavailable}`);
+      } else {
+        surfaceStatus.browser = { available: true, skippedReason: null };
 
-      if (!opts.skipContracts) {
-        contracts.push(...(await runBrowserContracts(ctx, fixture.baseUrl, seeds, opts)));
-      }
-      if (!opts.skipBenchmarks) {
-        benchmarks.push(...(await runBrowserBenchmarks(ctx, fixture.baseUrl, opts.repeats, opts)));
+        if (!opts.skipContracts) {
+          contracts.push(...(await runBrowserContracts(ctx, fixture.baseUrl, seeds, opts)));
+        }
+        if (!opts.skipBenchmarks) {
+          benchmarks.push(...(await runBrowserBenchmarks(ctx, fixture.baseUrl, opts.repeats, opts)));
+        }
       }
     }
 
@@ -1228,8 +1237,9 @@ async function main() {
   };
 
   const benchmarkFailures = benchmarks.filter((b) => b.status === "error" || b.failures > 0).length;
-  const unavailableStrict = opts.strictSurfaces
-    && Object.values(surfaceStatus).some((s) => !s.available);
+  const surfaceValues = Object.values(surfaceStatus);
+  const unavailableStrict = opts.strictSurfaces && surfaceValues.some((s) => !s.available);
+  const anySurfaceAvailable = surfaceValues.length === 0 || surfaceValues.some((s) => s.available);
 
   const ok = contractSummary.failures === 0
     && contractSummary.falseSuccesses === 0
@@ -1238,7 +1248,8 @@ async function main() {
     && contractSummary.coveredClicks === 0
     && contractSummary.authBypasses === 0
     && benchmarkFailures === 0
-    && !unavailableStrict;
+    && !unavailableStrict
+    && anySurfaceAvailable;
 
   const report = {
     ok,
