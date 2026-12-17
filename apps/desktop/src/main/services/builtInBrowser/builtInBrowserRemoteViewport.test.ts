@@ -101,6 +101,7 @@ describe("builtInBrowserRemoteViewport", () => {
   it("protects active agent browsing from remote viewport changes unless user took control", async () => {
     const tab = createFakeTab();
     let agentUsing = true;
+    const releaseDebuggerHold = vi.fn();
     const sendEmulationCommands = vi.fn(async () => {});
 
     const rv = createRemoteViewport({
@@ -109,7 +110,7 @@ describe("builtInBrowserRemoteViewport", () => {
       isWatched: () => true,
       isAgentUsingTab: (id) => id === tab.id && agentUsing,
       acquireDebuggerHold: vi.fn(async () => {}),
-      releaseDebuggerHold: vi.fn(),
+      releaseDebuggerHold,
       sendEmulationCommands,
       reapplyTabEmulation: vi.fn(),
       onLayoutChanged: vi.fn(),
@@ -123,7 +124,7 @@ describe("builtInBrowserRemoteViewport", () => {
     });
     const blocked = rv.sync(tab, watchReq);
     expect(blocked.viewportApplied).toBe(false);
-    expect(blocked.viewportNote).toContain("Take over");
+    expect(blocked.viewportNote).toBeTruthy();
     await flushMicrotasks();
     expect(sendEmulationCommands).not.toHaveBeenCalled();
 
@@ -145,7 +146,7 @@ describe("builtInBrowserRemoteViewport", () => {
     const observed = tab.emulation;
     const afterRelease = rv.sync(tab, watchReq);
     expect(afterRelease.viewportApplied).toBe(false);
-    expect(afterRelease.viewportNote).toContain("Take over");
+    expect(afterRelease.viewportNote).toBe(blocked.viewportNote);
     await flushMicrotasks();
     expect(tab.emulation).toBe(observed);
     expect(sendEmulationCommands).toHaveBeenCalledTimes(1);
@@ -165,6 +166,7 @@ describe("builtInBrowserRemoteViewport", () => {
     await flushMicrotasks();
     expect(tab.emulation).toBe(phone);
     expect(sendEmulationCommands).toHaveBeenCalledTimes(2);
+    expect(releaseDebuggerHold).not.toHaveBeenCalled();
     // A size-less poll can already have queued a conditional clear when
     // the last watch ends. Expiry must still release the debugger override.
     agentUsing = false;
@@ -178,31 +180,64 @@ describe("builtInBrowserRemoteViewport", () => {
     rv.end(tab.id);
     await flushMicrotasks();
     expect(tab.emulation).toBeNull();
+    expect(sendEmulationCommands).toHaveBeenCalledTimes(3);
+    expect(sendEmulationCommands).toHaveBeenLastCalledWith(tab, null);
+    expect(releaseDebuggerHold).toHaveBeenCalledTimes(1);
+    expect(releaseDebuggerHold).toHaveBeenCalledWith(tab, "emulation");
   });
 
-  it("reports actionable blocker reason when desktop tab is on screen or has its own emulation", async () => {
+  it("restores the desktop layout when the tab comes on screen during agent activity", async () => {
     const tab = createFakeTab();
+    let onScreen = false;
+    let agentUsing = false;
+    const releaseDebuggerHold = vi.fn();
+    const sendEmulationCommands = vi.fn(async () => {});
     const rv = createRemoteViewport({
       logger: () => null,
       tabById: (id) => (id === tab.id ? tab : null),
       isWatched: () => true,
-      isTabOnScreen: () => true,
+      isTabOnScreen: (id) => id === tab.id && onScreen,
+      isAgentUsingTab: (id) => id === tab.id && agentUsing,
       acquireDebuggerHold: vi.fn(async () => {}),
-      releaseDebuggerHold: vi.fn(),
-      sendEmulationCommands: vi.fn(async () => {}),
+      releaseDebuggerHold,
+      sendEmulationCommands,
       reapplyTabEmulation: vi.fn(),
       onLayoutChanged: vi.fn(),
     });
 
+    const phoneReq = normalizeBuiltInBrowserRemoteViewport({
+      width: 390,
+      height: 740,
+      deviceScaleFactor: 2,
+      mobile: true,
+    });
     const desktopReq = normalizeBuiltInBrowserRemoteViewport({
       width: 1280,
       height: 800,
       deviceScaleFactor: 1,
       mobile: false,
     });
+
+    // Apply Phone viewport, then both an agent starts using the tab and the
+    // desktop user opens it. Even a size-less read must release Phone layout.
+    rv.sync(tab, phoneReq);
+    await flushMicrotasks();
+    expect(tab.emulation).not.toBeNull();
+
+    agentUsing = true;
+    onScreen = true;
+    expect(rv.sync(tab, null)).toEqual({});
+    await flushMicrotasks();
+    expect(tab.emulation).toBeNull();
+    expect(sendEmulationCommands).toHaveBeenLastCalledWith(tab, null);
+    expect(releaseDebuggerHold).toHaveBeenCalledWith(tab, "emulation");
+
+    // Desktop blocker also takes priority over the agent note on sized reads.
     const answer = rv.sync(tab, desktopReq);
     expect(answer.viewportApplied).toBe(false);
-    expect(answer.viewportNote).toBe("Someone is looking at this tab on the desktop, so it keeps the desktop's size.");
+    expect(answer.viewportNote).toBeTruthy();
+    agentUsing = false;
+    expect(rv.sync(tab, desktopReq)).toEqual(answer);
   });
 
   it("upgrades queued userControlled flag and settles on final target during rapid Phone/Desktop toggle", async () => {

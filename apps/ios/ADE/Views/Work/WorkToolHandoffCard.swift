@@ -366,19 +366,28 @@ extension SyncService {
   /// Take one of a chat's tools on the brain that runs the chat. Never queued:
   /// a take-over replayed later would stop an agent nobody is watching.
   @discardableResult
-  func takeOverChatTool(chatSessionId: String, kind: String, laneId: String?, acquisitionId: String? = nil) async throws -> String? {
+  func takeOverChatTool(
+    chatSessionId: String,
+    kind: String,
+    laneId: String?,
+    acquisitionId: String? = nil
+  ) async throws -> WorkToolHoldReceipt? {
     var args: [String: Any] = ["chatSessionId": chatSessionId, "kind": kind]
     if let laneId { args["laneId"] = laneId }
     if let acquisitionId { args["acquisitionId"] = acquisitionId }
     let reply = try await sendToolHoldCommand("workTools.takeOver", chatSessionId: chatSessionId, args: args)
-    return nonEmptyTrimmed(reply.hold?.holdId)
+    guard let holdId = nonEmptyTrimmed(reply.hold?.holdId) else { return nil }
+    return WorkToolHoldReceipt(holdId: holdId, acquisitionId: nonEmptyTrimmed(reply.hold?.acquisitionId))
   }
 
   /// Hand it back, with an optional one-line note for the agent.
-  func handBackChatTool(chatSessionId: String, kind: String, note: String?, holdId: String? = nil) async throws {
+  func handBackChatTool(
+    chatSessionId: String, kind: String, note: String?, holdId: String? = nil, released: Bool = false
+  ) async throws {
     var args: [String: Any] = ["chatSessionId": chatSessionId, "kind": kind]
     if let note { args["note"] = note }
     if let holdId { args["holdId"] = holdId }
+    if released { args["released"] = true }
     _ = try await sendToolHoldCommand("workTools.handBack", chatSessionId: chatSessionId, args: args)
   }
 
@@ -396,6 +405,12 @@ extension SyncService {
     for delay in [1, 3, 8] {
       do {
         return try await releaseBrowserHoldOnce(attempt)
+      } catch BrowserToolHoldReleaseError.unconfirmedHold {
+        // The host answered definitively without an acquisition ID; retrying
+        // cannot correlate ownership and must never release by session alone.
+        throw BrowserToolHoldReleaseError.unconfirmedHold
+      } catch is CancellationError {
+        throw CancellationError()
       } catch {
         try await Task.sleep(for: .seconds(delay))
       }
@@ -405,17 +420,40 @@ extension SyncService {
 
   private func releaseBrowserHoldOnce(_ attempt: BrowserToolHold) async throws {
     let id: String
-    if let confirmed = attempt.holdId {
-      id = confirmed
+    if let receipt = attempt.receipt {
+      // Another viewer may already hold the browser, and old hosts do not
+      // echo acquisition IDs. Only an explicit Hand back can end those holds.
+      guard attempt.explicitHandBack || receipt.acquisitionId == attempt.acquisitionId else { return }
+      id = receipt.holdId
     } else {
       guard let holds = await openChatToolHolds(chatSessionId: attempt.sessionId) else {
         throw URLError(.notConnectedToInternet)
       }
-      guard let match = holds.first(where: { $0.acquisitionId == attempt.acquisitionId && $0.kind == "browser" }),
-            let recovered = nonEmptyTrimmed(match.holdId) else { return }
-      id = recovered
+      if let match = holds.first(where: {
+        $0.kind == "browser" && nonEmptyTrimmed($0.acquisitionId) == attempt.acquisitionId
+      }) {
+        guard let recovered = nonEmptyTrimmed(match.holdId) else {
+          throw BrowserToolHoldReleaseError.unconfirmedHold
+        }
+        id = recovered
+      } else {
+        // An open held browser hold without an acquisition ID comes from either
+        // a legacy host (pre-acquisitionId) or an unattributed owner. Never
+        // release by session alone, and never report unverified cleanup as done.
+        let hasUncorrelatedHold = holds.contains {
+          $0.kind == "browser"
+            && $0.phase != "waiting"
+            && nonEmptyTrimmed($0.acquisitionId) == nil
+        }
+        if hasUncorrelatedHold {
+          throw BrowserToolHoldReleaseError.unconfirmedHold
+        }
+        return
+      }
     }
-    try await handBackChatTool(chatSessionId: attempt.sessionId, kind: "browser", note: nil, holdId: id)
+    try await handBackChatTool(
+      chatSessionId: attempt.sessionId, kind: "browser", note: nil, holdId: id, released: !attempt.explicitHandBack
+    )
   }
 
   private func openChatToolHolds(chatSessionId: String) async -> [WorkToolHoldList.Entry]? {
@@ -466,11 +504,30 @@ extension SyncService {
   }
 }
 
+struct WorkToolHoldReceipt {
+  let holdId: String
+  let acquisitionId: String?
+}
+
+enum BrowserToolHoldReleaseError: LocalizedError, Equatable {
+  /// The host lists an open browser hold without an acquisition ID, so this
+  /// viewer cannot prove ownership or safely release it by session alone.
+  case unconfirmedHold
+
+  var errorDescription: String? {
+    "Couldn't confirm the browser was handed back. Hand it back in the chat or on your computer if the agent is still paused."
+  }
+}
+
 struct BrowserToolHold {
   let sessionId: String
   let acquisitionId = UUID().uuidString
-  /// Nil until the host has acknowledged this attempt.
-  var holdId: String?
+  var receipt: WorkToolHoldReceipt?
+  var explicitHandBack = false
+
+  var hasUnattributedReceipt: Bool {
+    receipt != nil && receipt?.acquisitionId == nil
+  }
 }
 
 private struct WorkToolHoldReply: Decodable {
@@ -482,6 +539,7 @@ private struct WorkToolHoldList: Decodable {
     let holdId: String?
     let acquisitionId: String?
     let kind: String?
+    let phase: String?
   }
   let holds: [Entry]
   let checkedAt: String?

@@ -122,6 +122,7 @@ describe("tool holds: hand back reaches the agent without starting a turn", () =
     expect(original.acquisitionId).toBe("first");
     actions.handBack({ ...tool, holdId: original.holdId, released: true });
     const { hold: replacement } = actions.takeOver({ ...tool, acquisitionId: "later" });
+    expect(replacement.holdId).not.toBe(original.holdId);
     actions.handBack({ ...tool, holdId: original.holdId, released: true });
     expect(actions.listHolds(tool).holds).toEqual([replacement]);
     holds.dispose();

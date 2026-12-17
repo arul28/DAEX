@@ -870,13 +870,20 @@ struct MachineDesktopPlayer: View {
       defer { busy = false; installing = false }
       do {
         let raw = try await target.host.call("setup", ["allowPrompt": true], using: service)
+        // Keep the install result while Close checks for windows or waits for
+        // confirmation. Every actual exit cancels this task. Cancel resumes it.
+        if controller.isBusy || controller.closePrompt != nil {
+          for await _ in controller.$isBusy.combineLatest(controller.$closePrompt).values {
+            if !controller.isBusy && controller.closePrompt == nil { break }
+          }
+        }
+        try Task.checkCancellation()
         let result = try service.decode(raw, as: MachineDesktopPlayerSetup.self)
         guard result.installed else {
           let message = result.message ?? "The browser install didn’t finish on \(name)."
           if result.needsUser == true, let command = result.command { manual = (message, command) } else { failure = message }
           return
         }
-        guard !Task.isCancelled, !controller.isBusy else { return }
         _ = try await target.call("open", ["target": appTarget("browser")], using: service)
       } catch {
         if !Task.isCancelled { failure = error.localizedDescription }

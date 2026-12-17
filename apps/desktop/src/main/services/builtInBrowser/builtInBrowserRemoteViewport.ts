@@ -142,17 +142,17 @@ export function createRemoteViewport(deps: RemoteViewportDeps) {
   /** Why the tab keeps its own size for a remote viewer, as a sentence; null when the viewer's size may apply. */
   function blocker(
     tab: BrowserTabState,
-    slot: RemoteViewportSlot,
+    slot?: RemoteViewportSlot,
   ): string | null {
-    if (slot.yielded) return "The tab's size was changed on the desktop, so it stays at that size.";
-    if (tab.emulation && !owns(tab, slot)) {
+    if (slot?.yielded) return "The tab's size was changed on the desktop, so it stays at that size.";
+    if (tab.emulation && !(slot && owns(tab, slot))) {
       return `The tab is set to ${tab.emulation.label} on the desktop, so it shows at that size.`;
     }
     if (deps.isTabOnScreen?.(tab.id)) return "Someone is looking at this tab on the desktop, so it keeps the desktop's size.";
     if (tab.recording || tab.recordingStarting) return "The tab is being recorded, so it keeps the recording's size.";
     if (tab.devToolsMode !== null) return "DevTools is open on this tab, so it keeps its own size.";
     if (tab.handoff) return "Someone is signing in on this tab, so it keeps its own size.";
-    if (slot.failed) return "The desktop couldn't lay this tab out at your screen's size.";
+    if (slot?.failed) return "The desktop couldn't lay this tab out at your screen's size.";
     return null;
   }
 
@@ -282,6 +282,12 @@ export function createRemoteViewport(deps: RemoteViewportDeps) {
      * size off, for a read without one), and say whether it is on.
      */
     sync(tab: BrowserTabState, viewport: BuiltInBrowserRemoteViewport | null): RemoteViewportAnswer {
+      const heldSlot = slots.get(tab.id);
+      const reason = blocker(tab, heldSlot);
+      if (reason) {
+        if (heldSlot && needsRelease(heldSlot)) void queue(tab, heldSlot, null, "release");
+        return viewport ? { viewportApplied: false, viewportNote: reason } : {};
+      }
       const userControlled = viewport?.userControlled === true;
       if (!userControlled && deps.isAgentUsingTab?.(tab.id)) {
         return viewport
@@ -290,17 +296,13 @@ export function createRemoteViewport(deps: RemoteViewportDeps) {
       }
       const now = Date.now();
       if (!viewport) {
-        const slot = slots.get(tab.id);
-        if (slot && heading(slot) && now - slot.askedAt >= REMOTE_VIEWPORT_HOLD_MS) void queue(tab, slot, null, "poll");
+        if (heldSlot && heading(heldSlot) && now - heldSlot.askedAt >= REMOTE_VIEWPORT_HOLD_MS) {
+          void queue(tab, heldSlot, null, "poll");
+        }
         return {};
       }
-      const slot = slotFor(tab.id);
+      const slot = heldSlot ?? slotFor(tab.id);
       slot.askedAt = now;
-      const reason = blocker(tab, slot);
-      if (reason) {
-        if (needsRelease(slot)) void queue(tab, slot, null, "release");
-        return { viewportApplied: false, viewportNote: reason };
-      }
       const wanted = builtInBrowserRemoteViewportEmulation(viewport);
       if (!sameMetrics(heading(slot), wanted)) {
         void queue(tab, slot, wanted, userControlled ? "controller" : "poll");

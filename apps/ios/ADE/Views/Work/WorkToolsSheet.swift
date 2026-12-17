@@ -102,8 +102,8 @@ struct WorkToolsSheet: View {
   @State private var browserControlBusy = false
   /// Latest desired control state, serialized across rapid Take over / Hand back taps.
   @State private var desiredBrowserControl = false
-  /// Bumped on tab/lane/lifecycle resets so stale in-flight handoffs cannot claim control.
-  @State private var browserControlGeneration = 0
+  /// A tap belongs to one lane and tab. Nil means cleanup after dismissal.
+  @State private var browserControlRequest: (id: UUID, pollKey: String)?
   /// Single serialized reconciliation task ensuring takeOver/handBack never race on the wire.
   @State private var browserControlLoopTask: Task<Void, Never>?
   /// Remembers a Phone/Desktop choice blocked by an active agent so Take over applies it.
@@ -547,7 +547,12 @@ struct WorkToolsSheet: View {
       inControl: $browserInControl,
       controlBusy: browserControlBusy,
       onSetControl: { active in requestBrowserControl(active) },
-      onToggleControl: { requestBrowserControl(!desiredBrowserControl) },
+      onToggleControl: {
+        if browserInControl && currentBrowserControlRequestId != nil {
+          browserHold?.explicitHandBack = true
+        }
+        requestBrowserControl(!desiredBrowserControl)
+      },
       onTakeOverAndReload: { requestBrowserControl(true, reloadOnAcquire: true) },
       send: { event in sendBrowserInput(event, tabId: tabId) },
       phoneSize: desktopIgnoresPhoneSize ? nil : browserPhoneSizeBinding,
@@ -1022,6 +1027,12 @@ struct WorkToolsSheet: View {
     return id
   }
 
+  // A refresh can switch the watched tab before SwiftUI delivers onChange.
+  private var currentBrowserControlRequestId: UUID? {
+    guard let request = browserControlRequest, request.pollKey == livePollKey else { return nil }
+    return request.id
+  }
+
   /// Requests taking over or handing back browser control.
   ///
   /// When an agent is actively browsing the tab and the brain supports tool
@@ -1030,8 +1041,9 @@ struct WorkToolsSheet: View {
   /// toggles are serialized through one reconciliation loop so an older
   /// `handBack` can never overtake a newer `takeOver` and drop the lock.
   private func requestBrowserControl(_ wantControl: Bool, reloadOnAcquire: Bool = false) {
+    if wantControl && (!canControlBrowser || livePollKey == nil) { return }
+    browserControlRequest = livePollKey.map { (id: UUID(), pollKey: $0) }
     if wantControl {
-      guard canControlBrowser else { return }
       desiredBrowserControl = true
       if reloadOnAcquire { pendingReloadAfterTakeOver = true }
       if browserControlLoopTask == nil && requiredBrowserHoldSession == nil && browserHold == nil {
@@ -1040,7 +1052,8 @@ struct WorkToolsSheet: View {
         applyPostTakeOverActions(tabId: liveTabId)
         return
       }
-      startBrowserControlReconciliation(surfaceErrors: true)
+      browserControlBusy = true
+      startBrowserControlReconciliation()
     } else {
       desiredBrowserControl = false
       pendingReloadAfterTakeOver = false
@@ -1050,34 +1063,29 @@ struct WorkToolsSheet: View {
         browserViewportState = .idle
       }
       if browserHold != nil || browserControlLoopTask != nil {
-        startBrowserControlReconciliation(surfaceErrors: true)
+        browserControlBusy = browserHold != nil
+        startBrowserControlReconciliation()
       }
     }
   }
 
-  private func startBrowserControlReconciliation(surfaceErrors: Bool) {
+  private func startBrowserControlReconciliation() {
     guard browserControlLoopTask == nil else { return }
-    let generation = browserControlGeneration
     browserControlLoopTask = Task { @MainActor in
       defer {
         browserControlLoopTask = nil
         browserControlBusy = false
       }
-      await reconcileBrowserControl(interactiveGeneration: surfaceErrors ? generation : nil)
+      await reconcileBrowserControl()
     }
   }
 
-  private func reconcileBrowserControl(interactiveGeneration: Int?) async {
-    var generation = interactiveGeneration
-    var takeoverFailed = false
+  private func reconcileBrowserControl() async {
+    var failedTakeoverRequestId: UUID?
     while true {
-      // A new tap can arrive while this task finishes a previous tab's cleanup.
-      if desiredBrowserControl {
-        generation = browserControlGeneration
-        takeoverFailed = false
-      }
+      let requestId = currentBrowserControlRequestId
       let tabId = liveTabId
-      if !canControlBrowser || tabId == nil { desiredBrowserControl = false }
+      if requestId == nil || !canControlBrowser { desiredBrowserControl = false }
       let sessionId = desiredBrowserControl ? requiredBrowserHoldSession : nil
       if !desiredBrowserControl {
         browserInControl = false
@@ -1088,25 +1096,33 @@ struct WorkToolsSheet: View {
       }
 
       if let prior = browserHold,
-         !desiredBrowserControl || browserHoldNeedsRelease || prior.holdId == nil
+         !desiredBrowserControl || browserHoldNeedsRelease || prior.receipt == nil
           || (sessionId != nil && prior.sessionId != sessionId) {
-        let silent = generation != browserControlGeneration
+        let silent = requestId == nil
+        let takeoverFailed = !silent && failedTakeoverRequestId == requestId
         browserControlBusy = !takeoverFailed && !silent
         do {
           try await syncService.releaseBrowserHold(prior, retryAfterDismissal: silent)
+          if !silent && !takeoverFailed && currentBrowserControlRequestId == requestId {
+            browserNotice = prior.hasUnattributedReceipt && !prior.explicitHandBack
+              ? BrowserToolHoldReleaseError.unconfirmedHold.errorDescription
+              : nil
+          }
           browserHold = nil
           browserHoldNeedsRelease = false
         } catch {
           browserHoldNeedsRelease = true
+          // Reconcile a newer tap (or dismissal) on its own terms. Only its
+          // own release attempt can fail it, and an interactive failure is visible.
+          guard currentBrowserControlRequestId == requestId else { continue }
           desiredBrowserControl = false
           browserInControl = false
           pendingReloadAfterTakeOver = false
-          // Dismissal during the interactive RPC still gets bounded background cleanup.
-          if !silent && generation != browserControlGeneration { continue }
-          if !silent && !takeoverFailed {
+          let unconfirmed = error as? BrowserToolHoldReleaseError == .unconfirmedHold
+          if !silent && (!takeoverFailed || unconfirmed) {
             let message = SyncUserFacingError.message(for: error).trimmingCharacters(in: .whitespacesAndNewlines)
             browserNotice = message.isEmpty ? "Couldn't hand control back to the agent." : message
-            ADEHaptics.error()
+            if !takeoverFailed { ADEHaptics.error() }
           }
           return
         }
@@ -1121,33 +1137,41 @@ struct WorkToolsSheet: View {
         var attempt = BrowserToolHold(sessionId: sessionId)
         browserHold = attempt
         do {
-          guard let holdId = try await syncService.takeOverChatTool(
+          guard let receipt = try await syncService.takeOverChatTool(
             chatSessionId: sessionId, kind: "browser", laneId: laneId, acquisitionId: attempt.acquisitionId
           ) else { throw URLError(.badServerResponse) }
-          attempt.holdId = holdId
+          attempt.receipt = receipt
           browserHold = attempt
         } catch {
-          if generation == browserControlGeneration {
-            let message = SyncUserFacingError.message(for: error).trimmingCharacters(in: .whitespacesAndNewlines)
-            browserNotice = message.isEmpty ? "Couldn't take over from the agent. Try again." : message
-            ADEHaptics.error()
-          }
           // Never guess which hold to release on hosts without a listing.
           // A rejected action cannot have created a hold.
           if !canRecover || (error as NSError).userInfo["ADEErrorCode"] as? String == "unsupported_action" {
             browserHold = nil
           }
-          takeoverFailed = true
-          desiredBrowserControl = false
+          if currentBrowserControlRequestId == requestId {
+            let message = SyncUserFacingError.message(for: error).trimmingCharacters(in: .whitespacesAndNewlines)
+            browserNotice = message.isEmpty ? "Couldn't take over from the agent. Try again." : message
+            ADEHaptics.error()
+            failedTakeoverRequestId = requestId
+            desiredBrowserControl = false
+          }
+          // A lost reply leaves the receipt nil, forcing recovery before another attempt.
+          continue
         }
-        if generation != browserControlGeneration || liveTabId != tabId {
+        // Presence can expire while the agent is paused. Keep our hold
+        // unless another chat has actually taken its place.
+        let currentSession = requiredBrowserHoldSession
+        if currentBrowserControlRequestId != requestId
+            || !canControlBrowser || (currentSession != nil && currentSession != sessionId) {
           browserHoldNeedsRelease = browserHold != nil
+          continue
         }
-        continue
       }
 
       browserControlBusy = false
-      browserNotice = nil
+      browserNotice = browserHold?.hasUnattributedReceipt == true
+        ? "Tap Hand back before leaving. This computer can’t confirm which viewer paused the agent."
+        : nil
       browserInControl = true
       applyPostTakeOverActions(tabId: tabId)
       return
@@ -1480,15 +1504,16 @@ struct WorkToolsSheet: View {
   }
 
   private func stopBrowserInput() {
-    browserControlGeneration += 1
+    browserControlRequest = nil
     desiredBrowserControl = false
     pendingReloadAfterTakeOver = false
     pendingBlockedViewportIsPhone = nil
     browserInput.cancelAll()
     browserInControl = false
+    browserControlBusy = false
     browserNotice = nil
     if browserHold != nil {
-      startBrowserControlReconciliation(surfaceErrors: false)
+      startBrowserControlReconciliation()
     }
   }
 
