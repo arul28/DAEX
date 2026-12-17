@@ -113,6 +113,7 @@ import {
   isAdeDeeplinkArg,
   registerAdeProtocolHandler,
 } from "./services/deeplinks/protocolHandler";
+import { registerLocalFileSaveIpc } from "./services/files/localFileSaveIpc";
 import { buildDeeplink, isAccountProjectId } from "../shared/deeplinks";
 import {
   createDesktopAlertPresenter,
@@ -2452,6 +2453,10 @@ app.whenReady().then(async () => {
       return { saved: true, path: choice.filePath };
     },
   );
+  registerLocalFileSaveIpc({
+    ipcMain,
+    isTrustedSender: isTrustedAdeRendererSender,
+  });
   app.on("will-quit", () => {
     void artifactMediaServer.close();
   });

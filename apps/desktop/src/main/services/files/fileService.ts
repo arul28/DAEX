@@ -1587,7 +1587,8 @@ export function createFileService({
         const buf = Buffer.alloc(Math.min(length, totalSize - offset));
         const { bytesRead } = await fd.read(buf, 0, buf.length, offset);
         const slice = buf.subarray(0, bytesRead);
-        const treatAsBinary = shouldReturnRangeAsBase64(normalizedRel)
+        const treatAsBinary = args.raw === true
+          || shouldReturnRangeAsBase64(normalizedRel)
           || looksLikeBinary(slice, normalizedRel);
 
         if (treatAsBinary) {

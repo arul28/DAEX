@@ -1,5 +1,5 @@
 import { Suspense, forwardRef, useEffect, useRef, useState, type MouseEvent } from "react";
-import { ArrowClockwise, Check, Copy, GithubLogo, Globe, Image, PencilSimple, WarningCircle, X } from "@phosphor-icons/react";
+import { ArrowClockwise, Check, CircleNotch, Copy, DownloadSimple, GithubLogo, Globe, Image, PencilSimple, WarningCircle, X } from "@phosphor-icons/react";
 import type { AgentChatContextAttachment, AgentChatFileRef, ChatSurfaceMode } from "../../../shared/types";
 import type { OpenProjectBinding } from "../../../shared/types/core";
 import { chatContextAttachmentKey } from "../../../shared/chatContextAttachments";
@@ -19,6 +19,15 @@ import { fgTint } from "../lanes/laneDesignTokens";
 import { ChatInlineAudio } from "./ChatInlineMedia";
 import { isInlineAudioAttachment } from "./chatInlineMediaUtils";
 import { useChatRuntimeScope } from "./ChatRuntimeScope";
+import { resolveChatTransferTarget, useChatWorkspacePaths } from "./chatWorkspacePaths";
+import { hydrateHeldAttachment, isHeldAttachmentPath } from "./heldChatAttachments";
+import { base64ToBytes } from "../../lib/base64";
+import {
+  downloadRawBytes,
+  runWorkspaceDownload,
+  showDownloadErrorToast,
+  showDownloadSavedToast,
+} from "../files/v2/fileTransfer";
 import {
   annotationCallbacksFor,
   type ChatAttachmentAnnotateCallbacks,
@@ -615,7 +624,49 @@ function FileAttachmentChip({
   const name = attachmentName(attachment.path);
   const preview = useAttachmentPreview({ path: attachment.path, title: name, pin: machinePin });
   const onOpen = preview.open;
-  const laneId = useChatRuntimeScope().laneId;
+  const chatScope = useChatRuntimeScope();
+  const chatWorkspacePaths = useChatWorkspacePaths();
+  const laneId = chatScope.laneId;
+  const [downloading, setDownloading] = useState(false);
+  const handleQuickDownload = async () => {
+    if (downloading) return;
+    setDownloading(true);
+    try {
+      if (isHeldAttachmentPath(attachment.path)) {
+        const entry = await hydrateHeldAttachment(attachment.path);
+        if (!entry) {
+          throw new Error("The staged file bytes are no longer available on this device.");
+        }
+        const result = await downloadRawBytes({
+          bytes: base64ToBytes(entry.data),
+          fileName: entry.filename || name,
+          mimeType: entry.mimeType ?? undefined,
+        });
+        if (!result.canceled) showDownloadSavedToast(result);
+        return;
+      }
+      const target = await resolveChatTransferTarget({
+        target: attachment.path,
+        resolveWorkspacePath: chatWorkspacePaths?.resolveWorkspacePath,
+        laneId,
+        pin: machinePin,
+        fallbackPin: chatScope.binding,
+        allowLocalExternalFallback: (machinePin ?? chatScope.binding)?.kind === "local",
+      });
+      if (!target) return;
+      await runWorkspaceDownload({
+        files: target.files,
+        workspaceId: target.resolved.workspaceId,
+        path: target.resolved.path,
+        isDirectory: target.resolved.pathType === "directory",
+        fileName: name,
+      });
+    } catch (err) {
+      showDownloadErrorToast(name, err);
+    } finally {
+      setDownloading(false);
+    }
+  };
   const mimeType = attachment.type === "image-url" ? undefined : attachment.mimeType;
   if (!onRemove && isInlineAudioAttachment(attachment.path, mimeType)) {
     return (
@@ -654,6 +705,7 @@ function FileAttachmentChip({
       data-chat-image-attachment-focus-target="true"
       onClick={onOpen}
       onKeyDown={(event) => {
+        if (event.target !== event.currentTarget) return;
         if (event.key === "Enter" || event.key === " ") {
           event.preventDefault();
           event.stopPropagation();
@@ -686,7 +738,24 @@ function FileAttachmentChip({
         >
           <X size={10} weight="bold" />
         </button>
-      ) : null}
+      ) : (
+        <button
+          type="button"
+          disabled={downloading}
+          className={cn(
+            "shrink-0 rounded-full p-0.5 text-current/55 transition-opacity hover:bg-fg/[0.08] hover:text-current disabled:opacity-45",
+            downloading ? "opacity-100" : "opacity-0 focus-visible:opacity-100 group-hover:opacity-100",
+          )}
+          title={`Download ${name}`}
+          aria-label={`Download ${name}`}
+          onClick={(event) => {
+            event.stopPropagation();
+            void handleQuickDownload();
+          }}
+        >
+          {downloading ? <CircleNotch size={11} className="animate-spin" /> : <DownloadSimple size={11} weight="bold" />}
+        </button>
+      )}
     </span>
     {preview.element}
     </>

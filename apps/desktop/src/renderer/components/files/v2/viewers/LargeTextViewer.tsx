@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { Lock } from "@phosphor-icons/react";
 import { base64ToBytes } from "../../../../lib/base64";
+import { plainErrorText } from "../../../../lib/plainError";
 import { COLORS, MONO_FONT } from "../../../lanes/laneDesignTokens";
 import type { ViewerProps } from "./types";
 import { formatBytes } from "../../../../../shared/formatting";
@@ -21,12 +22,15 @@ export function LargeTextViewer({ files, workspaceId, tab, content }: ViewerProp
   const [text, setText] = useState(content.content);
   const [streaming, setStreaming] = useState(content.isPartial === true);
   const [capped, setCapped] = useState(false);
+  const [streamError, setStreamError] = useState<string | null>(null);
+  const [retryNonce, setRetryNonce] = useState(0);
   const scrollRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     let cancelled = false;
     setText(content.content);
     setCapped(false);
+    setStreamError(null);
     if (!content.isPartial || content.nextOffset == null) {
       setStreaming(false);
       return;
@@ -36,40 +40,48 @@ export function LargeTextViewer({ files, workspaceId, tab, content }: ViewerProp
       const parts: string[] = [content.content];
       let next: number | null = content.nextOffset ?? null;
       let guard = 0;
-      while (next != null) {
-        const remainingBytes = MAX_STREAM_BYTES - next;
-        if (remainingBytes <= 0) {
-          setCapped(true);
-          break;
+      try {
+        while (next != null) {
+          const remainingBytes = MAX_STREAM_BYTES - next;
+          if (remainingBytes <= 0) {
+            setCapped(true);
+            break;
+          }
+          const requestOffset = next;
+          const page = await files.readFileRange({
+            workspaceId,
+            path: tab.path,
+            offset: requestOffset,
+            length: Math.min(STREAM_CHUNK_BYTES, remainingBytes),
+          });
+          if (cancelled) return;
+          parts.push(decodeFileRangeContent(page.content, page.encoding));
+          next = page.nextOffset;
+          if ((page.rangeEnd >= MAX_STREAM_BYTES && next != null) || page.rangeEnd <= requestOffset) {
+            setCapped(true);
+            break;
+          }
+          if (++guard > 10_000) {
+            setCapped(true);
+            break;
+          }
         }
-        const requestOffset = next;
-        const page = await files.readFileRange({
-          workspaceId,
-          path: tab.path,
-          offset: requestOffset,
-          length: Math.min(STREAM_CHUNK_BYTES, remainingBytes),
-        });
-        if (cancelled) return;
-        parts.push(decodeFileRangeContent(page.content, page.encoding));
-        next = page.nextOffset;
-        if ((page.rangeEnd >= MAX_STREAM_BYTES && next != null) || page.rangeEnd <= requestOffset) {
-          setCapped(true);
-          break;
+        if (!cancelled) {
+          setText(parts.join(""));
+          setStreaming(false);
         }
-        if (++guard > 10_000) {
-          setCapped(true);
-          break;
+      } catch (err) {
+        if (!cancelled) {
+          setText(parts.join(""));
+          setStreamError(plainErrorText(err, "Could not load the rest of this file."));
+          setStreaming(false);
         }
-      }
-      if (!cancelled) {
-        setText(parts.join(""));
-        setStreaming(false);
       }
     })();
     return () => {
       cancelled = true;
     };
-  }, [files, workspaceId, tab.path, content.content, content.isPartial, content.nextOffset]);
+  }, [files, workspaceId, tab.path, content.content, content.isPartial, content.nextOffset, retryNonce]);
 
   const lines = useMemo(() => text.split("\n"), [text]);
 
@@ -90,6 +102,19 @@ export function LargeTextViewer({ files, workspaceId, tab, content }: ViewerProp
         <span style={{ color: COLORS.textDim }}>· {formatBytes(content.totalSize ?? content.size)}</span>
         {streaming ? <span style={{ color: COLORS.textDim }}>· loading…</span> : null}
         {capped ? <span style={{ color: COLORS.warning }}>· showing first {formatBytes(MAX_STREAM_BYTES)}</span> : null}
+        {streamError ? (
+          <span className="ml-auto flex items-center gap-2" style={{ color: COLORS.danger }}>
+            <span>{streamError}</span>
+            <button
+              type="button"
+              onClick={() => setRetryNonce((n) => n + 1)}
+              className="underline hover:opacity-80"
+              style={{ color: COLORS.textPrimary }}
+            >
+              Retry
+            </button>
+          </span>
+        ) : null}
       </div>
       <div ref={scrollRef} className="min-h-0 flex-1 overflow-auto" style={{ fontFamily: MONO_FONT, fontSize: 12 }}>
         <div style={{ height: virtualizer.getTotalSize(), position: "relative", width: "100%" }}>

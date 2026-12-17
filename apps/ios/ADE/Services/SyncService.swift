@@ -17552,6 +17552,141 @@ final class SyncService: ObservableObject {
     }
   }
 
+  func readFileRange(
+    workspaceId: String,
+    path: String,
+    offset: Int,
+    length: Int = 512 * 1024,
+    raw: Bool = false
+  ) async throws -> SyncFileRangeResult {
+    var args: [String: Any] = [
+      "workspaceId": workspaceId,
+      "path": path,
+      "offset": offset,
+      "length": length,
+    ]
+    if raw {
+      args["raw"] = true
+    }
+    return try decode(
+      try await performFileRequest(action: "readFileRange", args: args),
+      as: SyncFileRangeResult.self
+    )
+  }
+
+  static func sanitizeExportFileName(_ path: String) -> String {
+    let rawName = path.split(whereSeparator: { $0 == "/" || $0 == "\\" }).last.map(String.init) ?? "download"
+    let safeName = rawName
+      .replacingOccurrences(of: "/", with: "_")
+      .replacingOccurrences(of: "\\", with: "_")
+      .replacingOccurrences(of: "\0", with: "_")
+      .trimmingCharacters(in: .whitespacesAndNewlines)
+    return (safeName.isEmpty || safeName == "." || safeName == "..") ? "download" : safeName
+  }
+
+  /// Streams a workspace file (PDF, binary, media, or text) to a temporary file
+  /// URL preserving its basename so the iOS Share / Save to Files sheet receives
+  /// the real file with constant memory.
+  func downloadFileToTemporaryURL(
+    workspaceId: String,
+    path: String,
+    maxBytes: Int = 250 * 1024 * 1024
+  ) async throws -> URL {
+    let fileName = Self.sanitizeExportFileName(path)
+    let tempDir = FileManager.default.temporaryDirectory
+      .appendingPathComponent("daex-file-export-\(UUID().uuidString)", isDirectory: true)
+    try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+    let targetURL = tempDir.appendingPathComponent(fileName, isDirectory: false)
+    FileManager.default.createFile(atPath: targetURL.path, contents: nil)
+
+    do {
+      let handle = try FileHandle(forWritingTo: targetURL)
+      defer { try? handle.close() }
+
+      var offset: Int? = 0
+      var totalWritten = 0
+      var guardCount = 0
+      var expectedTotalSize: Int? = nil
+
+      while let currentOffset = offset {
+        try Task.checkCancellation()
+        let page = try await readFileRange(workspaceId: workspaceId, path: path, offset: currentOffset, raw: true)
+        if page.totalSize > maxBytes {
+          throw NSError(
+            domain: "DAEXFileExport",
+            code: 1,
+            userInfo: [NSLocalizedDescriptionKey: "This file exceeds the 250 MB mobile export limit."]
+          )
+        }
+        if let expected = expectedTotalSize {
+          if page.totalSize != expected {
+            throw NSError(
+              domain: "DAEXFileExport",
+              code: 5,
+              userInfo: [NSLocalizedDescriptionKey: "\(fileName) changed while downloading. Please try again."]
+            )
+          }
+        } else {
+          expectedTotalSize = page.totalSize
+        }
+        if !page.content.isEmpty {
+          let chunk: Data
+          if page.encoding == "base64" {
+            guard let decoded = Data(base64Encoded: page.content, options: .ignoreUnknownCharacters) else {
+              throw NSError(
+                domain: "DAEXFileExport",
+                code: 2,
+                userInfo: [NSLocalizedDescriptionKey: "Received invalid binary data while downloading \(fileName)."]
+              )
+            }
+            chunk = decoded
+          } else {
+            chunk = Data(page.content.utf8)
+          }
+          totalWritten += chunk.count
+          if totalWritten > maxBytes {
+            throw NSError(
+              domain: "DAEXFileExport",
+              code: 1,
+              userInfo: [NSLocalizedDescriptionKey: "This file exceeds the 250 MB mobile export limit."]
+            )
+          }
+          if !chunk.isEmpty {
+            try handle.write(contentsOf: chunk)
+          }
+        }
+        guard let next = page.nextOffset, !page.eof else { break }
+        if next <= currentOffset {
+          throw NSError(
+            domain: "DAEXFileExport",
+            code: 3,
+            userInfo: [NSLocalizedDescriptionKey: "Download stopped advancing before reaching the end of \(fileName)."]
+          )
+        }
+        offset = next
+        guardCount += 1
+        if guardCount > 100_000 {
+          throw NSError(
+            domain: "DAEXFileExport",
+            code: 4,
+            userInfo: [NSLocalizedDescriptionKey: "Download exceeded the chunk safety limit for \(fileName)."]
+          )
+        }
+      }
+      if let expected = expectedTotalSize, totalWritten != expected {
+        throw NSError(
+          domain: "DAEXFileExport",
+          code: 6,
+          userInfo: [NSLocalizedDescriptionKey: "\(fileName) changed or ended early while downloading. Please try again."]
+        )
+      }
+      return targetURL
+    } catch {
+      try? FileManager.default.removeItem(at: tempDir)
+      throw error
+    }
+  }
+
   func writeText(workspaceId: String, path: String, text: String) async throws {
     try ensureFilesWorkspaceAvailable(workspaceId: workspaceId)
     _ = try await sendFileRequest(action: "writeText", args: [
