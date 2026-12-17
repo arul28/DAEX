@@ -1771,13 +1771,9 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
       const status = (await deps.laneLaunch?.()?.status(launchId.toLowerCase())) ?? null;
       if (!status) return null;
       const approval = readApproval(args);
-      const viaCli = approval.by === "agent" && !approval.viaAdeMcp && !approval.automation && !approval.chatSessionId;
       const starter = approval.by === "person"
         || (approval.chatSessionId != null && approval.chatSessionId === status.madeByChat)
-        || (approval.automation === true && approval.chatSessionId == null && status.madeByChat == null)
-        || (viaCli && status.madeByChat == null && status.madeByAgent === "chat")
-        // An outside app has no chat: the person reads the approval link there.
-        || (approval.viaAdeMcp === true && status.madeByAgent === "mcp");
+        || (approval.automation === true && approval.chatSessionId == null && status.madeByChat == null && status.madeByAgent === "automation");
       if (starter) return status;
       return {
         launch: status.launch,
@@ -1801,13 +1797,9 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
       if (!host || !existing) return null;
       const approval = readApproval(args);
       const viaCli = approval.by === "agent" && !approval.viaAdeMcp && !approval.automation && !approval.chatSessionId;
-      const isOwnExternalLaunch = approval.by === "agent" && (
-        (approval.viaAdeMcp === true && existing.madeByAgent === "mcp")
-        || (viaCli && existing.madeByChat == null && existing.madeByAgent === "chat")
-      );
       const isOwnChatLaunch = approval.by === "agent" && Boolean(approval.chatSessionId && existing.madeByChat === approval.chatSessionId);
       const deleteComputer = args.deleteComputer === true;
-      if (approval.by === "agent" && !isOwnChatLaunch && !isOwnExternalLaunch) {
+      if (approval.by === "agent" && !isOwnChatLaunch) {
         if (viaCli || approval.viaAdeMcp) {
           await approve(approval, {
             action: "delete",

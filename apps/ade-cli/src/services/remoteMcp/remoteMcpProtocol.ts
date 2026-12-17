@@ -653,6 +653,19 @@ export function createRemoteMcpProtocol(deps: {
     if (typeof selector !== "string") return refuse(logBase, "`machine` must be a machine's name or key from machines_list.");
     if (selector.trim().toLowerCase() === CLOUD_LANE_MACHINE) {
       if (name === "chat_start" || name === "lanes_create") {
+        // When `project` lives on another computer of the account, forward the
+        // cloud launch there (keeping `machine: "cloud"`) so it starts from that
+        // computer's checkout instead of failing locally.
+        if (!context.via && !only && nonEmptyString(rest.project)) {
+          const routed = await routeToProjectHolder(
+            connection,
+            name,
+            { ...rest, machine: CLOUD_LANE_MACHINE },
+            context,
+            logBase,
+          );
+          if (routed) return routed;
+        }
         const cloudRest = { ...rest, cloud: true };
         const cloudParams = { ...params, arguments: cloudRest };
         if (onlyElsewhere) return await forwardToOnlyMachine(connection, name, cloudRest, only, context, logBase);

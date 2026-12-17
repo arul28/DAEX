@@ -114,10 +114,15 @@ export type TypedTool = {
 
 const CLOUD_SIZE = { type: "string", enum: ["small", "medium", "large", "xlarge"], description: "DAEX Cloud size." };
 const CLOUD_OS = { type: "string", enum: ["linux", "mac"], description: "DAEX Cloud OS." };
-const CLOUD_LAUNCH_TIMEOUT_MS = 5 * 60_000;
+/** 5 min approval card wait + 5 min cloud launch so a late approval still finishes. */
+const CLOUD_LAUNCH_TIMEOUT_MS = 10 * 60_000;
 
 function isCloudStartInput(input: TypedToolInput): boolean {
-  return input.cloud === true || nonEmptyString(input.size) !== null || nonEmptyString(input.os) !== null;
+  return input.cloud === true;
+}
+
+function hasCloudOnlyField(input: TypedToolInput): boolean {
+  return nonEmptyString(input.size) !== null || nonEmptyString(input.os) !== null || nonEmptyString(input.launch_id) !== null;
 }
 
 const LANE = { type: "string", description: "Lane id." };
@@ -496,6 +501,9 @@ export const TYPED_TOOLS: readonly TypedTool[] = [
       const name = text(input, "name");
       if (!name) return { error: "Pass `name`." };
       const cloud = isCloudStartInput(input);
+      if (!cloud && hasCloudOnlyField(input)) {
+        return { error: "`size`, `os`, and `launch_id` require `machine: \"cloud\"`." };
+      }
       const argv = ["lanes", "create", freeText("--name", name)];
       if (cloud) argv.push("--machine", "cloud");
       for (const [key, flag] of [
@@ -1348,6 +1356,9 @@ export const TYPED_TOOLS: readonly TypedTool[] = [
       const lane = optionalWord(input, "lane");
       if ("error" in lane) return lane;
       const cloud = isCloudStartInput(input);
+      if (!cloud && hasCloudOnlyField(input)) {
+        return { error: "`size`, `os`, and `launch_id` require `machine: \"cloud\"`." };
+      }
       if (cloud && lane.value) {
         return { error: "`machine: \"cloud\"` makes a new cloud lane; omit `lane`, or pass the cloud computer's name as `machine`." };
       }

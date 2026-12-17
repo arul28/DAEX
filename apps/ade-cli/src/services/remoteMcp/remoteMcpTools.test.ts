@@ -9,8 +9,8 @@ import { symlinksSupported } from "../../test/symlinks";
 /** One value for every input a tool declares, so each flag it can emit is emitted. */
 /** Inputs a tool refuses together: the test fills the other side. */
 const EXCLUSIVE_INPUTS: Readonly<Record<string, readonly string[]>> = {
-  chat_start: ["lane", "dry_run"],
-  lanes_create: ["existing_branch"],
+  chat_start: ["lane", "dry_run", "size", "os", "launch_id"],
+  lanes_create: ["existing_branch", "size", "os", "launch_id"],
   chat_events: ["cursor"],
 };
 
@@ -75,6 +75,14 @@ describe("ADE MCP typed tools", () => {
       expect(builtLane.argv).toContain("--os=mac");
       expect(() => buildCliPlan(builtLane.argv)).not.toThrow();
     }
+
+    // Cloud-only fields without machine: "cloud" must refuse rather than silently overriding a named machine.
+    const refused = chatStart.build({
+      prompt: "Run locally",
+      model: "openai/gpt-5.5",
+      size: "large",
+    });
+    expect("error" in refused).toBe(true);
   });
 });
 

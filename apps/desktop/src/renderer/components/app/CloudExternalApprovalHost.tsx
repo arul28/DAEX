@@ -27,14 +27,16 @@ export function CloudExternalApprovalHost(): JSX.Element | null {
     const cloudApi = window.ade?.cloud;
     if (!cloudApi?.listExternalApprovals || !cloudApi?.onExternalApprovalsChanged) return;
     let active = true;
-    void cloudApi.listExternalApprovals()
-      .then((initial) => {
-        if (active && Array.isArray(initial)) setApprovals(initial);
-      })
-      .catch(() => undefined);
+    let receivedLiveUpdate = false;
     const unsubscribe = cloudApi.onExternalApprovalsChanged((next) => {
+      receivedLiveUpdate = true;
       if (active) setApprovals(next);
     });
+    void cloudApi.listExternalApprovals()
+      .then((initial) => {
+        if (active && !receivedLiveUpdate && Array.isArray(initial)) setApprovals(initial);
+      })
+      .catch(() => undefined);
     return () => {
       active = false;
       unsubscribe();
