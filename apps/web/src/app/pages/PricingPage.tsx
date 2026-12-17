@@ -8,17 +8,16 @@ import {
   FREE_RULES,
   PAID_IDLE_DAYS,
   PRICING_PLANS,
-  SMALL_SIZE,
   formatCount,
 } from "../../lib/cloudPricing";
-import { adPriceRuleSentence, type LivePricing, type Machine } from "../../lib/pricingView";
+import type { LivePricing } from "../../lib/pricingView";
 import { MARKETING_CTA_POSITIONS, MARKETING_SCREENS } from "../../lib/marketingAnalytics";
 import { Container, Sheet } from "../../components/dx/Section";
 import { CloudSignupButton, OpenWebButton } from "../../components/dx/ctas";
 import { Scout } from "../../components/dx/Scout";
 import { CreditBuys } from "../../components/dx/CreditBuys";
 import { FreeForever } from "../../components/dx/FreeForever";
-import { MachineMark } from "../../components/dx/MachineMark";
+import { MachineRates } from "../../components/dx/MachineRates";
 import { SitePlanCards } from "../../components/dx/PlanCards";
 import { useRateComparison } from "../../components/dx/rateComparison";
 import { BRAND } from "../../../../desktop/src/shared/brand";
@@ -27,7 +26,7 @@ export const PRICING_TITLE = `Pricing — ${BRAND.NAME}`;
 
 /**
  * `/pricing`: free on your own computers, then DAEX Cloud's four plans, what
- * credits buy, and the questions people ask. Every number is the account server's own (`cloudPricing.ts`, `pricingView.ts`); only
+ * credits buy, every machine's rate, and the questions people ask. Every number is the account server's own (`cloudPricing.ts`, `pricingView.ts`); only
  * the ad prices wait for the visitor's country.
  */
 export function PricingPage() {
@@ -56,6 +55,7 @@ export function PricingPage() {
         <Container className="pb-[clamp(44px,5vw,72px)] pt-[clamp(18px,2vw,26px)]">
           <SitePlanCards view={view} position={MARKETING_CTA_POSITIONS.PRICING_PAGE} />
           <CreditBuys view={view} adsToggle={toggle} />
+          <MachineRates pricing={pricing} />
           <FreeForever view={view} />
         </Container>
       </section>
@@ -88,74 +88,10 @@ export function PricingPage() {
   );
 }
 
-/** "8 / hr", "4 / min", or "Free". */
-const rate = (credits: number, per: Machine["per"]) => (credits === 0 ? "Free" : `${formatCount(credits)} / ${per === "hour" ? "hr" : "min"}`);
-
-/** Specs on one line: "4 CPUs, 8 GB, Docker and Android" reads as "4 CPUs · 8 GB · Docker, Android". */
-const shortSpecs = (specs: string) => specs.replace(/, /g, " · ").replace(" and ", ", ");
-
-/** Every machine's exact rate: with ads and with no ads where the visitor's country has ads, else one column. */
-function MachineRates({ pricing }: { pricing: LivePricing }) {
-  const { full, withAds } = pricing;
-  const views = withAds ? [withAds, full] : [full];
-  const small = (name: string, rates: number[]) => ({
-    key: name, kind: "linux" as const, size: "small", name, specs: shortSpecs(SMALL_SIZE.specs), rates: rates.map((r) => rate(r, "hour")),
-  });
-  const free = views.map(() => 0);
-  const rows = [
-    ...(full.freeSmallFree
-      ? [small("Small Linux", free)]
-      : [small("Small, paid plans", free), small("Small, Free plan", views.map((view) => view.freeSmall.now))]),
-    ...full.machines.map((machine, index) => ({
-      key: machine.id,
-      kind: machine.kind,
-      size: machine.id,
-      name: machine.kind === "linux" ? machine.name.replace(" box", "") : machine.kind === "mac" ? "Cloud Mac" : "Cloud iPhone",
-      specs: shortSpecs(machine.specs),
-      rates: views.map((view) => rate((view.machines[index] ?? machine).price.now, machine.per)),
-    })),
-  ];
-  return (
-    <div className="machine-rates">
-      <table className="rate-table">
-        <thead>
-          <tr>
-            <th>Machine</th>
-            <th>Specs</th>
-            {withAds ? (
-              <>
-                <th>With ads</th>
-                <th>No ads</th>
-              </>
-            ) : (
-              <th>Credits</th>
-            )}
-          </tr>
-        </thead>
-        <tbody>
-          {rows.map((row) => (
-            <tr key={row.key}>
-              <td>
-                <MachineMark kind={row.kind} size={row.size} className="mr-2 inline-grid! align-middle max-sm:h-7 max-sm:w-7 max-sm:rounded-[9px]" />
-                {row.name}
-              </td>
-              <td>{row.specs}</td>
-              {row.rates.map((value, index) => (
-                <td key={index}>{value}</td>
-              ))}
-            </tr>
-          ))}
-        </tbody>
-      </table>
-      {withAds?.ads && <p>{adPriceRuleSentence(withAds.ads)}</p>}
-    </div>
-  );
-}
-
 function Faq({ pricing }: { pricing: LivePricing }) {
   const { full, withAds } = pricing;
   const paid = PRICING_PLANS.find((plan) => plan.priceUsd > 0) ?? FREE_PLAN;
-  const questions: Array<{ q: string; a: ReactNode; more?: ReactNode }> = [
+  const questions: Array<{ q: string; a: ReactNode }> = [
     {
       q: "Is the desktop app free forever?",
       a: (
@@ -178,11 +114,6 @@ function Faq({ pricing }: { pricing: LivePricing }) {
           {ADS_FREE_PLAN_SENTENCE} Free Models (GPT-6, DeepSeek, GLM and Muse, with a fresh allowance every day and no AI account or key) are available in the US and Canada for now.
         </>
       ),
-    },
-    {
-      q: "What does each machine cost?",
-      a: `In credits: Linux by the hour, ${full.mac ? "Mac and iPhone" : "iPhone"} by the minute. A sleeping machine uses none, and your own computers are always free.`,
-      more: <MachineRates pricing={pricing} />,
     },
     {
       q: "What happens at 0 credits?",
@@ -240,7 +171,6 @@ function Faq({ pricing }: { pricing: LivePricing }) {
                   </span>
                 </summary>
                 <p className="px-4 pb-6 pr-14 max-sm:px-2 text-[15.5px] leading-relaxed text-[color:var(--dx-ink-2)] dx-balance">{item.a}</p>
-                {item.more}
               </details>
             ))}
           </div>

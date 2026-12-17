@@ -246,10 +246,12 @@ function windowWords(minutes: number): string | null {
   return null;
 }
 
-/** When the ad price counts, in one line for the small print. */
-export function adPriceRuleSentence(ads: SiteAds): string {
-  const window = windowWords(ads.windowMinutes);
-  return `The ad price counts while you use a ${BRAND.CLOUD_NAME} chat on that computer, and for ${window ?? "a while"} after. Starting or waking the computer yourself counts as use too. CLI sessions, automations and work an outside agent starts always use the full price.`;
+/** When the ad price counts, as two short sentences for the small print under the machine rates. */
+export function adPriceRuleLines(ads: SiteAds): [string, string] {
+  return [
+    `Ad prices apply in a cloud chat, and for ${windowWords(ads.windowMinutes) ?? "a while"} after.`,
+    "Automations, CLI and outside agents pay no-ads rates.",
+  ];
 }
 
 /**

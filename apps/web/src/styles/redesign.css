@@ -379,7 +379,7 @@ html.dx-js .dx-tf.is-in .dx-tf-note { transition-delay: 0.45s; }
 /* Pricing FAQ: softly rounded open row instead of a sharp 0px rectangle. */
 .dx-faq[open] { background: rgba(124, 92, 255, 0.065); border-radius: 14px; }
 
-/* Pricing hero sky, ad-rate switcher, plan switch and machine rates */
+/* Pricing hero sky, ad-rate switcher and plan switch */
 .price-sky {
   position: absolute;
   inset: 0;
@@ -438,7 +438,7 @@ html.dx-js .dx-tf.is-in .dx-tf-note { transition-delay: 0.45s; }
   .site-plans .plan-card-head img { width: 30px; height: 30px; }
 }
 /* Labels, not running text: `.dx p` would let them wrap. */
-.dx :is(.plan-card, .credit-buys, .free-forever) p { white-space: nowrap; }
+.dx :is(.plan-card, .credit-buys, .machine-rates, .free-forever) p { white-space: nowrap; }
 .site-plan-tag { padding: 2px 8px; border-radius: 999px; background: var(--dx-violet-soft); color: var(--dx-violet-ink); font-size: 11.5px; font-weight: 600; }
 
 /* "What credits buy" on /pricing: three machines with their screens, and the plan switch. Every label stays on one line. */
@@ -466,7 +466,10 @@ html.dx-js .dx-tf.is-in .dx-tf-note { transition-delay: 0.45s; }
 .credit-buys h3 { display: flex; align-items: center; gap: 9px; font-size: 16px; font-weight: 600; letter-spacing: -0.015em; color: var(--dx-ink); }
 .credit-buys-big { display: flex; align-items: baseline; gap: 6px; margin: 9px 0 4px; font-size: 17px; font-weight: 500; }
 .credit-buys-big b { font-size: clamp(33px, 3.3vw, 46px); font-weight: 600; line-height: 1.1; letter-spacing: -0.045em; font-variant-numeric: tabular-nums; color: var(--dx-violet-ink); }
-.credit-buys-fine { margin-top: 12px; font-size: 13px; color: var(--dx-ink-3); }
+.credit-buys dl { margin: 6px 0 -5px; }
+.credit-buys dl > div { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; padding-block: 2px; }
+.credit-buys dl > div + div { border-top: 1px solid var(--dx-hair); }
+.credit-buys dd { font-size: 16px; font-weight: 600; line-height: 1.375; letter-spacing: -0.02em; font-variant-numeric: tabular-nums; color: var(--dx-violet-ink); }
 @media (max-width: 1023px) {
   .credit-buys > header { flex-direction: column; align-items: stretch; gap: 14px; }
   .credit-buys-switches { justify-content: space-between; }
@@ -480,7 +483,6 @@ html.dx-js .dx-tf.is-in .dx-tf-note { transition-delay: 0.45s; }
   .credit-buys-art { height: auto; }
   .credit-buys-art img { top: 24px; left: 20px; width: 170px; translate: none; }
   [data-kind="iphone"] .credit-buys-art img { top: 20px; left: 18px; width: 80px; }
-  .credit-buys-fine span { display: block; }
 }
 
 /* "$0 forever" on /pricing: the selling section, one dusk stage over three tiles. */
@@ -521,25 +523,59 @@ html.dx-js .dx-tf.is-in .dx-tf-note { transition-delay: 0.45s; }
   .free-forever li { display: block; padding-bottom: 18px; }
   .free-forever h3 { margin-top: 14px; }
 }
-.machine-rates { padding: 0 16px 26px; }
-.machine-rates > p { margin-top: 14px; max-width: 72ch; font-size: 13.5px; line-height: 1.5; color: var(--dx-ink-2); }
-.rate-table {
-  width: 100%;
-  border-collapse: collapse;
-  text-align: left;
-  font-size: 14.5px;
-  border-radius: 18px;
-  overflow: hidden;
-  background: #ffffff;
-  box-shadow: var(--dx-shadow);
-  white-space: nowrap;
+
+/* "Machine rates" on /pricing: two cards on the tiles' grid, Linux two tiles wide, every label on one line. */
+.machine-rates { margin-top: clamp(26px, 2.6vw, 38px); white-space: nowrap; }
+.machine-rates h2 { font-size: clamp(21px, 1.8vw, 26px); font-weight: 600; line-height: 1.1; letter-spacing: -0.03em; }
+.machine-rates > header p { margin-top: 5px; font-size: 15px; color: var(--dx-ink-2); }
+.machine-rates-name i { font-style: normal; }
+.machine-rates-cards { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 14px; margin-top: 14px; }
+.machine-rates-cards > div { overflow: hidden; border-radius: 22px; background: #ffffff; box-shadow: 0 0 0 1px rgba(20, 17, 31, 0.07), 0 28px 56px -36px rgba(20, 17, 31, 0.4); }
+.machine-rates [data-group="linux"] { grid-column: span 2; }
+.machine-rates table { width: 100%; height: 100%; border-collapse: collapse; text-align: left; font-variant-numeric: tabular-nums; }
+.machine-rates :is(th, td) { padding: 0 10px; }
+.machine-rates :is(th, td):first-child { padding-left: clamp(14px, 1.7vw, 22px); }
+.machine-rates :is(th, td):last-child { padding-right: clamp(14px, 1.7vw, 22px); }
+.machine-rates thead { color: #ffffff; background: linear-gradient(100deg, #7c5cff, #3a2491 75%); }
+.machine-rates [data-group="apple"] thead { background: linear-gradient(100deg, #2b2542, #110f1a 75%); }
+.machine-rates thead th { height: 44px; font-size: 13px; font-weight: 600; }
+.machine-rates thead th:first-child { font-size: 15px; }
+.machine-rates thead small { margin-left: 4px; font-size: 13px; font-weight: 500; opacity: 0.78; }
+.machine-rates tbody tr + tr { border-top: 1px solid var(--dx-hair); }
+.machine-rates tbody :is(th, td) { height: 54px; }
+.machine-rates :is(td, thead th:not(:first-child)) { width: 1%; text-align: right; }
+.machine-rates td { font-size: 19px; font-weight: 600; line-height: 1.15; letter-spacing: -0.02em; color: var(--dx-ink-2); }
+.machine-rates td:nth-child(2) { color: var(--dx-violet-ink); }
+.machine-rates td small { display: block; font-size: 12px; font-weight: 500; letter-spacing: 0; color: var(--dx-ink-3); }
+.machine-rates-name { display: grid; grid-template-columns: 34px 84px auto; align-items: center; justify-content: start; gap: 0 11px; font-size: 14px; font-weight: 400; color: var(--dx-ink-2); }
+.machine-rates-name b { font-size: 15.5px; font-weight: 600; letter-spacing: -0.015em; color: var(--dx-ink); }
+.machine-rates-name > span:first-child { width: 34px; height: 34px; }
+.machine-rates [data-group="apple"] .machine-rates-name { grid-template-columns: 34px auto; }
+.machine-rates [data-group="apple"] .machine-rates-name > span:first-child { grid-row: span 2; }
+.machine-rates > p { margin-top: 12px; font-size: 13px; color: var(--dx-ink-3); }
+@media (max-width: 1279px) {
+  .machine-rates-cards { grid-template-columns: minmax(0, 1.6fr) minmax(0, 1fr); }
+  .machine-rates [data-group="linux"] { grid-column: auto; }
 }
-.rate-table tr { border-bottom: 1px solid var(--dx-hair); }
-.rate-table tr:last-child { border-bottom: 0; }
-.rate-table th, .rate-table td { padding: 15px 16px; }
-.rate-table th { font-size: 13px; font-weight: 600; color: var(--dx-ink-2); }
-.rate-table :is(th, td):nth-child(n + 3) { text-align: right; font-weight: 600; font-variant-numeric: tabular-nums; white-space: nowrap; }
-.rate-table td:nth-child(2) { color: var(--dx-ink-2); }
+@media (max-width: 1023px) {
+  .machine-rates-cards { grid-template-columns: minmax(0, 1fr); }
+}
+@media (min-width: 641px) and (max-width: 1023px) {
+  .machine-rates :is(th, td):last-child { min-width: 114px; }
+}
+@media (max-width: 640px) {
+  .machine-rates .machine-rates-name { grid-template-columns: 34px auto; column-gap: 9px; font-size: 12.5px; }
+  .machine-rates-name > span:first-child { grid-row: span 2; }
+  .machine-rates-name i { display: none; }
+  .machine-rates td small { font-size: 11.5px; }
+  .machine-rates :is(th, td) { padding-inline: 5px; }
+  .machine-rates :is(th, td):first-child { padding-left: 12px; }
+  .machine-rates :is(th, td):last-child { padding-right: 12px; }
+  .machine-rates thead th:first-child { font-size: 14px; }
+  .machine-rates thead :is(small, th:not(:first-child)) { font-size: 12px; }
+  .machine-rates > p { font-size: min(13px, 3.3vw); }
+  .machine-rates > p span { display: block; }
+}
 
 .playbar input { min-width: 0; flex: 1; accent-color: #a286ff; cursor: pointer; height: 38px; }
 
@@ -607,16 +643,6 @@ html.dx-js .dx-tf.is-in .dx-tf-note { transition-delay: 0.45s; }
 .proof-ch-time { font-family: var(--font-mono); font-size: 11.5px; color: #c4b5fd; }
 .proof-ch-note { font-size: 13px; line-height: 1.42; color: rgba(226, 224, 242, 0.75); }
 
-@media (max-width: 767px) {
-  .rate-table td:nth-child(2), .rate-table th:nth-child(2) { display: none; }
-  .rate-table td, .rate-table th { padding: 13px 12px; }
-}
-@media (max-width: 639px) {
-  .machine-rates { padding-inline: 0; }
-  .machine-rates > p { padding-inline: 8px; }
-  .rate-table { font-size: 13.5px; }
-  .rate-table td, .rate-table th { padding: 12px 8px; }
-}
 @media (max-width: 767px) {
   .switcher button { padding: 0 12px; font-size: 13.5px; }
   .proof-chapters { grid-template-columns: 1fr; }
