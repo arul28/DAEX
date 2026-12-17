@@ -21,9 +21,37 @@ import type { RemoteRuntimeConnectionStatus } from "../../shared/types";
 const RETRY_DELAYS_MS = [1_000, 2_000, 4_000, 8_000, 15_000, 30_000] as const;
 /** Long enough that a machine restarting for an update is not reported as a bug. */
 const REPORT_AFTER_FAILING_FOR_MS = 30_000;
+/** Deterministic backend/DB failures (schema/IO/logic) report after one retry confirms it isn't a transient glitch. */
+const REPORT_DETERMINISTIC_AFTER_ATTEMPTS = 2;
 const ANALYTICS_DEDUPE_MS = 60 * 60 * 1_000;
 
 export type FirstLoadSurface = "sessions" | "lanes";
+
+export type FirstLoadErrorClass =
+  | "update_in_progress"
+  | "project_switching"
+  | "connect_backoff"
+  | "machine_unreachable"
+  | "connection_lost"
+  | "timeout"
+  | "network"
+  | "database_locked"
+  | "database_schema"
+  | "database_io"
+  | "other";
+
+export type FirstLoadFailureStatus = {
+  /**
+   * `"waiting"`: transient transport, restart, update, or lock wait where the
+   * machine has not answered cleanly yet.
+   * `"error"`: the machine answered with a deterministic backend/DB error
+   * (never disguised as "Waiting for this machine to answer").
+   */
+  kind: "waiting" | "error";
+  errorClass: FirstLoadErrorClass;
+  /** Closed-vocabulary copy safe for UI display (never raw SQL or host addresses). */
+  detail: string;
+};
 
 function captureFirstLoadOutcome(outcome: "completed" | "failed"): void {
   void window.ade?.analytics?.capture({
@@ -42,9 +70,10 @@ function firstLoadErrorCode(error: unknown): string | null {
 
 /**
  * What kind of failure it was, from ADE's own wordings. The message itself
- * stays off the report: an SSH failure names the address it dialed.
+ * stays off the report: an SSH failure names the address it dialed, and a
+ * SQLite error names SQL fragments or paths.
  */
-function firstLoadErrorClass(error: unknown): string {
+export function classifyFirstLoadError(error: unknown): FirstLoadErrorClass {
   const message = error instanceof Error ? error.message : String(error ?? "");
   if (/applying an update/i.test(message)) return "update_in_progress";
   if (/project is switching/i.test(message)) return "project_switching";
@@ -54,7 +83,58 @@ function firstLoadErrorClass(error: unknown): string {
   if (/timed? out|timeout/i.test(message)) return "timeout";
   // A browser fetch that got no answer (ADE Web offline or on a dropped network).
   if (/failed to fetch|networkerror|load failed|network request failed/i.test(message)) return "network";
+  if (/\b(?:database is locked|database is busy|sqlite_busy|sqlite_locked)\b/i.test(message)) return "database_locked";
+  if (/\b(?:no such table|no such column|sqlite_schema)\b/i.test(message)) return "database_schema";
+  if (/\b(?:sqlite_ioerr|sqlite_full|sqlite_corrupt|disk i\/o error|database disk image is malformed|no space left)\b/i.test(message)) {
+    return "database_io";
+  }
   return "other";
+}
+
+const TRANSIENT_FIRST_LOAD_CLASSES: ReadonlySet<FirstLoadErrorClass> = new Set([
+  "update_in_progress",
+  "project_switching",
+  "connect_backoff",
+  "machine_unreachable",
+  "connection_lost",
+  "timeout",
+  "network",
+  "database_locked",
+]);
+
+function describeFirstLoadFailure(error: unknown, targetId: string | null): FirstLoadFailureStatus {
+  const errorClass = classifyFirstLoadError(error);
+  // Local database failures happen independently of network state; never mask
+  // them behind "Waiting for this machine to answer" when offline.
+  if (errorClass === "database_schema") {
+    return {
+      kind: "error",
+      errorClass,
+      detail: "This project's local database needs an update or restart before chats can load.",
+    };
+  }
+  if (errorClass === "database_io") {
+    return {
+      kind: "error",
+      errorClass,
+      detail: "DAEX couldn't read this project's database on disk.",
+    };
+  }
+  const errorCode = firstLoadErrorCode(error);
+  const browserOffline = typeof navigator !== "undefined" && navigator.onLine === false;
+  const reconnecting = Boolean(targetId) && errorCode === "not_connected";
+  if (TRANSIENT_FIRST_LOAD_CLASSES.has(errorClass) || browserOffline || reconnecting) {
+    return {
+      kind: "waiting",
+      errorClass,
+      detail: "Your chats will show up as soon as it does",
+    };
+  }
+  return {
+    kind: "error",
+    errorClass,
+    detail: "This machine returned an error while loading chats.",
+  };
 }
 
 async function readConnection(targetId: string | null): Promise<RemoteRuntimeConnectionStatus | null> {
@@ -74,8 +154,10 @@ export function runFirstLoadWithRetry(args: {
   targetId: string | null;
   load: (attempt: number) => Promise<unknown>;
   onRetryingChange?: (retrying: boolean) => void;
+  onStatusChange?: (status: FirstLoadFailureStatus | null) => void;
+  onRetryReady?: (retry: (() => void) | null) => void;
 }): () => void {
-  const { surface, targetId, load, onRetryingChange } = args;
+  const { surface, targetId, load, onRetryingChange, onStatusChange, onRetryReady } = args;
   const bindingKind = targetId ? "remote" : "local";
   let cancelled = false;
   let loaded = false;
@@ -112,7 +194,7 @@ export function runFirstLoadWithRetry(args: {
         failingMs: firstFailedAtMs == null ? 0 : Date.now() - firstFailedAtMs,
         windowUptimeMs: Math.round(performance.now()),
         errorCode: firstLoadErrorCode(lastError),
-        errorClass: firstLoadErrorClass(lastError),
+        errorClass: classifyFirstLoadError(lastError),
         connectionState: connection?.state ?? null,
         // The same id as this machine's `remote.connect_failed` for that dial.
         correlationId: connection?.lastErrorInfo?.correlationId ?? connection?.route?.correlationId ?? null,
@@ -143,8 +225,12 @@ export function runFirstLoadWithRetry(args: {
     }
     issueReported = true;
     captureProblem(`Work ${surface} list could not load`, {
-      fingerprint: ["work", "first_load_failed", surface, bindingKind],
-      tags: { "work.first_load": surface, "binding.kind": bindingKind },
+      fingerprint: ["work", "first_load_failed", surface, bindingKind, fields.errorClass],
+      tags: {
+        "work.first_load": surface,
+        "binding.kind": bindingKind,
+        "first_load.error_class": fields.errorClass,
+      },
       extra: fields,
       handled: true,
     });
@@ -222,19 +308,32 @@ export function runFirstLoadWithRetry(args: {
     stop();
     if (firstFailedAtMs == null) return;
     onRetryingChange?.(false);
+    onStatusChange?.(null);
+    onRetryReady?.(null);
     void reportRecovered().catch(() => undefined);
   };
 
+  let lastStatusKey = "";
   const onFailed = (error: unknown) => {
     inFlight = false;
     if (cancelled) return;
     lastError = error;
+    const status = describeFirstLoadFailure(error, targetId);
+    const statusKey = `${status.kind}:${status.errorClass}`;
     if (firstFailedAtMs == null) {
       firstFailedAtMs = Date.now();
       onRetryingChange?.(true);
+      onRetryReady?.(wake);
       watchForWakes();
     }
-    if (!issueReported && !reportInFlight && Date.now() - firstFailedAtMs >= REPORT_AFTER_FAILING_FOR_MS) {
+    if (statusKey !== lastStatusKey) {
+      lastStatusKey = statusKey;
+      onStatusChange?.(status);
+    }
+    const shouldReportNow = status.kind === "error"
+      ? attempt >= REPORT_DETERMINISTIC_AFTER_ATTEMPTS
+      : Date.now() - firstFailedAtMs >= REPORT_AFTER_FAILING_FOR_MS;
+    if (!issueReported && !reportInFlight && shouldReportNow) {
       reportInFlight = true;
       void reportStillFailing()
         .catch(() => undefined)
@@ -254,6 +353,10 @@ export function runFirstLoadWithRetry(args: {
   return () => {
     cancelled = true;
     stop();
-    if (firstFailedAtMs != null) onRetryingChange?.(false);
+    if (firstFailedAtMs != null) {
+      onRetryingChange?.(false);
+      onStatusChange?.(null);
+      onRetryReady?.(null);
+    }
   };
 }

@@ -1335,6 +1335,8 @@ jobs:
           # Stamps a Sentry debug ID into the bundle and writes the SEA entry's
           # source map (build-static.mjs); uploaded after the artifact below.
           ADE_BUILD_SOURCEMAPS: "1"
+          # tsup + source maps on macos-15 runners can exceed Node's ~2.1 GB default V8 heap.
+          NODE_OPTIONS: --max-old-space-size=4096
         run: cd apps/ade-cli && npm run build:static -- --target ${{ matrix.target }}
 
       - name: Sign and validate standalone Windows runtime

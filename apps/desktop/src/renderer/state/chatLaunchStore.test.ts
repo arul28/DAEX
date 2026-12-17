@@ -157,7 +157,14 @@ describe("chatLaunchStore", () => {
 
     applyChatLaunchEvent(BINDING_A, { type: "launch-updated", launch: optimistic("launch-1", { phase: "cancelled", sequence: 2 }) });
     hydrateChatLaunches(BINDING_A, [optimistic("launch-1", { phase: "cancelled", sequence: 2 })]);
-    expect(notices).toEqual([{ launchId: "launch-1", sessionId: "launch-1", kind: "chat", restoresPrompt: false }]);
+    expect(notices).toEqual([{
+      launchId: "launch-1",
+      sessionId: "launch-1",
+      kind: "chat",
+      bindingKey: BINDING_A.key,
+      projectRoot: BINDING_A.rootPath,
+      restoresPrompt: false,
+    }]);
 
     applyChatLaunchSnapshot(BINDING_A, optimistic("launch-2", { sequence: 1 }));
     hydrateChatLaunches(BINDING_A, [optimistic("launch-2", { phase: "cancelled", sequence: 4 })]);

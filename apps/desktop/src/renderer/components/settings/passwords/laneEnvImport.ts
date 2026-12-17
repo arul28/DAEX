@@ -8,19 +8,29 @@ import type { OpenProjectBinding } from "../../../../shared/types";
  */
 export type LaneEnvImportRequest = { path: string; pin: OpenProjectBinding };
 
-let pending: LaneEnvImportRequest | null = null;
+const pendingByKey = new Map<string, LaneEnvImportRequest>();
 const listeners = new Set<() => void>();
 
 export function requestLaneEnvImport(request: LaneEnvImportRequest): void {
-  pending = request;
+  pendingByKey.set(request.pin.key, request);
   for (const listener of listeners) listener();
 }
 
-/** Takes the request once; null when there is none. */
-export function takeLaneEnvImport(): LaneEnvImportRequest | null {
-  const next = pending;
-  pending = null;
-  return next;
+/**
+ * Takes a pending request once; null when there is none.
+ * When `matches` is provided, only drains a matching project's request so
+ * parked Settings surfaces never steal another project's import prompt.
+ */
+export function takeLaneEnvImport(
+  matches?: (request: LaneEnvImportRequest) => boolean,
+): LaneEnvImportRequest | null {
+  for (const [key, request] of pendingByKey) {
+    if (!matches || matches(request)) {
+      pendingByKey.delete(key);
+      return request;
+    }
+  }
+  return null;
 }
 
 export function subscribeLaneEnvImport(listener: () => void): () => void {

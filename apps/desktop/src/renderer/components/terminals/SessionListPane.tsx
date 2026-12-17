@@ -1307,6 +1307,8 @@ export const SessionListPane = React.memo(function SessionListPane({
   handoffJobs = [],
   crossMachineSyncActive = true,
   firstLoadRetrying = false,
+  firstLoadFailure = null,
+  onRetryFirstLoad,
   hasMoreSettled = false,
   loadingMoreSettled = false,
   onLoadMoreSettled,
@@ -1464,6 +1466,8 @@ export const SessionListPane = React.memo(function SessionListPane({
   loadingMoreSettled?: boolean;
   onLoadMoreSettled?: () => void;
   firstLoadRetrying?: boolean;
+  firstLoadFailure?: { kind: "waiting" | "error"; detail: string } | null;
+  onRetryFirstLoad?: () => void;
   /**
    * The machine a chat runs on: the tab's copy for its own lanes, `null` when
    * no machine is known. Asks which machine owns a chat whose lane is missing,
@@ -6538,8 +6542,29 @@ export const SessionListPane = React.memo(function SessionListPane({
         data-onboarding-anchor="session-list"
       >
         {boardReplacesList ? (
-          boardElement
-        ) : !hasAnySessions && !hasForeignSessions && chipFiltersActive ? (
+          firstLoadFailure?.kind === "error" ? (
+            <div className="flex h-full min-h-0 flex-col">
+              <div className="mx-2 mb-1.5 flex shrink-0 items-start gap-2 rounded-md border border-amber-500/20 bg-amber-500/[0.06] px-2.5 py-2 text-[11px] text-fg/80">
+                <div className="min-w-0 flex-1">
+                  <div className="font-medium text-fg/90">Couldn't load this machine's chats</div>
+                  <div className="mt-0.5 text-[10px] leading-snug text-muted-fg/75">{firstLoadFailure.detail}</div>
+                </div>
+                {onRetryFirstLoad ? (
+                  <button
+                    type="button"
+                    className="shrink-0 rounded px-1.5 py-0.5 text-[10px] font-medium text-fg/80 transition-colors hover:bg-fg/[0.08] hover:text-fg"
+                    onClick={onRetryFirstLoad}
+                  >
+                    Try again
+                  </button>
+                ) : null}
+              </div>
+              <div className="min-h-0 flex-1">{boardElement}</div>
+            </div>
+          ) : (
+            boardElement
+          )
+        ) : !hasAnySessions && !hasForeignSessions && chipFiltersActive && firstLoadFailure?.kind !== "error" ? (
           // Chip filters persist across restarts, so an empty list has to say
           // WHY it is empty — otherwise a filter left on last week reads as
           // "all my work is gone". Another machine's matching rows still count:
@@ -6572,6 +6597,8 @@ export const SessionListPane = React.memo(function SessionListPane({
                 ? tabFix.title
                 : !tabCopyPin
                 ? "No computer connected"
+                : firstLoadFailure?.kind === "error"
+                ? "Couldn't load chats"
                 : firstLoadRetrying ? "Waiting for this machine to answer"
                 // The first read has not answered yet (a tab on another machine
                 // over a slow link): "No chats yet" is only for an answer.
@@ -6586,10 +6613,20 @@ export const SessionListPane = React.memo(function SessionListPane({
                 ? tabFix.detail
                 : !tabCopyPin
                 ? "Connect a computer to see this project's chats"
+                : firstLoadFailure?.kind === "error"
+                ? firstLoadFailure.detail
                 : firstLoadRetrying ? "Your chats will show up as soon as it does"
                 : loading ? "Reading this project's chats from its machine" : "Start one from the prompt box"}
             </div>
-            {!tabCopyPin && !reconnectingMachineName ? (
+            {firstLoadFailure?.kind === "error" && onRetryFirstLoad ? (
+              <button
+                type="button"
+                className="mt-2.5 rounded-md px-2 py-1 text-[10px] font-medium text-muted-fg/70 transition-colors hover:bg-fg/[0.06] hover:text-fg"
+                onClick={onRetryFirstLoad}
+              >
+                Try again
+              </button>
+            ) : !tabCopyPin && !reconnectingMachineName ? (
               <button
                 type="button"
                 className="mt-2.5 rounded-md px-2 py-1 text-[10px] font-medium text-muted-fg/70 transition-colors hover:bg-fg/[0.06] hover:text-fg"
@@ -6601,6 +6638,23 @@ export const SessionListPane = React.memo(function SessionListPane({
           </div>
         ) : (
           <SessionListViewportProvider scrollContainerRef={listScrollRef} enabled={virtualizeSessionList}>
+            {firstLoadFailure?.kind === "error" ? (
+              <div className="mx-2 mb-1.5 flex items-start gap-2 rounded-md border border-amber-500/20 bg-amber-500/[0.06] px-2.5 py-2 text-[11px] text-fg/80">
+                <div className="min-w-0 flex-1">
+                  <div className="font-medium text-fg/90">Couldn't load this machine's chats</div>
+                  <div className="mt-0.5 text-[10px] leading-snug text-muted-fg/75">{firstLoadFailure.detail}</div>
+                </div>
+                {onRetryFirstLoad ? (
+                  <button
+                    type="button"
+                    className="shrink-0 rounded px-1.5 py-0.5 text-[10px] font-medium text-fg/80 transition-colors hover:bg-fg/[0.08] hover:text-fg"
+                    onClick={onRetryFirstLoad}
+                  >
+                    Try again
+                  </button>
+                ) : null}
+              </div>
+            ) : null}
             {isByTime
               ? renderByTimeList()
               : isByLane

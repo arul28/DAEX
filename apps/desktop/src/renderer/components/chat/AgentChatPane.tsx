@@ -3247,9 +3247,11 @@ function composerDraftStorageKey(scope: {
   surfaceProfile: ChatSurfaceProfile;
   workDraftKind: WorkDraftStorageKind;
 }): string {
+  const scopeRoot = scope.projectRoot?.trim();
+  if (!scopeRoot) return "";
   return [
     COMPOSER_DRAFT_STORAGE_KEY_PREFIX,
-    scope.projectRoot?.trim() || "project",
+    scopeRoot,
     scope.companionStateKey,
     scope.surfaceProfile,
     scope.workDraftKind,
@@ -4656,6 +4658,7 @@ function readComposerDraftSnapshot(
   storageKey: string,
   defaults: NativeControlState,
 ): ComposerDraftStorageSnapshot | null {
+  if (!storageKey) return null;
   try {
     const raw = window.localStorage.getItem(storageKey);
     if (!raw) return null;
@@ -4745,6 +4748,7 @@ function resolveQueuedDraftSnapshot(
 
 /** False when the storage refused it (full). */
 function writeComposerDraftSnapshot(storageKey: string, snapshot: ComposerDraftStorageSnapshot): boolean {
+  if (!storageKey) return false;
   try {
     // Saved with the very list it numbers, so a restore can point every token
     // back at its own attachment (`normalizeStoredDraftAttachmentList`).
@@ -6422,8 +6426,23 @@ function AgentChatPaneContent({
       ? WORK_START_DRAFT_COMPANION_STATE_KEY
       : chatScope ? personalDraftKey : laneId ? `draft:${laneId}` : "draft");
   // Personal drafts are machine-scoped, not filed under whichever project the
-  // window happens to have open.
-  const composerDraftProjectRoot = chatScope ? PERSONAL_COMPOSER_DRAFT_ROOT : projectRoot;
+  // window happens to have open. Local projects keep `projectRoot` as the key
+  // (already unique per machine and compatible with existing saved drafts);
+  // remote projects partition by `projectBinding.key` so two remote machines
+  // sharing a rootPath (e.g. `/workspace`) never collide. Unhydrated panes
+  // with neither a binding nor a root never write to a shared fallback key.
+  const composerDraftProjectRoot = chatScope
+    ? PERSONAL_COMPOSER_DRAFT_ROOT
+    : (projectBinding?.kind === "remote"
+      ? (projectBinding.key.trim() || projectRoot?.trim() || null)
+      : (projectRoot?.trim() || projectBinding?.key?.trim() || null));
+  const legacyComposerDraftProjectRoot = !chatScope
+    && projectBinding?.kind === "remote"
+    && projectBinding.key.trim()
+    && projectRoot?.trim()
+    && projectBinding.key.trim() !== projectRoot.trim()
+    ? projectRoot.trim()
+    : null;
   const legacyWorkDraftCompanionStateKey =
     companionStateKey === WORK_START_DRAFT_COMPANION_STATE_KEY && legacyWorkDraftLaneId
       ? `draft:${legacyWorkDraftLaneId}`
@@ -6432,33 +6451,77 @@ function AgentChatPaneContent({
   // The tab moves to another copy when its computer goes away, and a key with
   // that copy's folder in it made the typed draft vanish with the move.
   const sessionDraftRoot = selectedSessionId && !chatScope ? SESSION_COMPOSER_DRAFT_ROOT : null;
-  const composerDraftStorageKeyValues = useMemo(() => {
+  const { composerDraftStorageKeyValues, composerDraftLegacyStorageKeyValues } = useMemo(() => {
     const primary = composerDraftStorageKeys({
       projectRoot: sessionDraftRoot ?? composerDraftProjectRoot,
       companionStateKey,
       surfaceProfile,
       workDraftKind: workDraftStorageKind,
-    });
-    // Drafts saved before, under the folder of the copy then on screen.
-    const folderKeyed = sessionDraftRoot
+    }).filter(Boolean);
+    const legacyWorkDraft = legacyWorkDraftCompanionStateKey
       ? composerDraftStorageKeys({
+        projectRoot: composerDraftProjectRoot,
+        companionStateKey: legacyWorkDraftCompanionStateKey,
+        surfaceProfile,
+        workDraftKind: workDraftStorageKind,
+      }).filter(Boolean)
+      : [];
+    const primarySet = new Set([...primary, ...legacyWorkDraft]);
+    const migration: string[] = [];
+    // Drafts saved before, under the folder of the copy then on screen.
+    if (sessionDraftRoot) {
+      migration.push(
+        ...composerDraftStorageKeys({
           projectRoot: composerDraftProjectRoot,
           companionStateKey,
           surfaceProfile,
           workDraftKind: workDraftStorageKind,
-        })
-      : [];
-    const legacy = legacyWorkDraftCompanionStateKey
-      ? composerDraftStorageKeys({
-          projectRoot: composerDraftProjectRoot,
+        }),
+      );
+      if (legacyComposerDraftProjectRoot) {
+        migration.push(
+          ...composerDraftStorageKeys({
+            projectRoot: legacyComposerDraftProjectRoot,
+            companionStateKey,
+            surfaceProfile,
+            workDraftKind: workDraftStorageKind,
+          }),
+        );
+      }
+    } else if (legacyComposerDraftProjectRoot) {
+      migration.push(
+        ...composerDraftStorageKeys({
+          projectRoot: legacyComposerDraftProjectRoot,
+          companionStateKey,
+          surfaceProfile,
+          workDraftKind: workDraftStorageKind,
+        }),
+      );
+    }
+    if (legacyWorkDraftCompanionStateKey && legacyComposerDraftProjectRoot) {
+      migration.push(
+        ...composerDraftStorageKeys({
+          projectRoot: legacyComposerDraftProjectRoot,
           companionStateKey: legacyWorkDraftCompanionStateKey,
           surfaceProfile,
           workDraftKind: workDraftStorageKind,
-        })
-      : [];
-    return [...new Set([...primary, ...folderKeyed, ...legacy])];
-  }, [companionStateKey, composerDraftProjectRoot, legacyWorkDraftCompanionStateKey, sessionDraftRoot, surfaceProfile, workDraftStorageKind]);
-  const composerDraftStorageKeyValue = composerDraftStorageKeyValues[0]!;
+        }),
+      );
+    }
+    return {
+      composerDraftStorageKeyValues: [...primarySet],
+      composerDraftLegacyStorageKeyValues: [...new Set(migration.filter((key) => Boolean(key) && !primarySet.has(key)))],
+    };
+  }, [
+    companionStateKey,
+    composerDraftProjectRoot,
+    legacyComposerDraftProjectRoot,
+    legacyWorkDraftCompanionStateKey,
+    sessionDraftRoot,
+    surfaceProfile,
+    workDraftStorageKind,
+  ]);
+  const composerDraftStorageKeyValue = composerDraftStorageKeyValues[0] ?? "";
   const composerDraftStorageKeyRef = useRef(composerDraftStorageKeyValue);
   composerDraftStorageKeyRef.current = composerDraftStorageKeyValue;
   const companionHydrationKeyRef = useRef<string | null>(initialCompanionStateKey);
@@ -8396,7 +8459,13 @@ function AgentChatPaneContent({
       }>).detail ?? {};
       // An event for a named chat is that chat's alone: a pane showing another
       // chat, or no chat yet (a draft tile), leaves it to the right pane.
-      if (detail.sessionId && detail.sessionId !== selectedSessionId) return;
+      // When no sessionId is named (e.g. a shortcut on a draft), only the
+      // visible active pane handles it so parked warm surfaces stay untouched.
+      if (detail.sessionId) {
+        if (detail.sessionId !== selectedSessionId) return;
+      } else if (!isTileVisible || !isTileActive) {
+        return;
+      }
       if (isLocalForkDetail(detail)) {
         // Scouts/CTOs have one continuous conversation and cannot fork in a lane.
         if (isPersistentIdentitySurface || Boolean(lockSessionId && hideWorkspaceChrome)) return;
@@ -8433,7 +8502,7 @@ function AgentChatPaneContent({
       window.removeEventListener("ade:chat:card-action", handler);
       window.removeEventListener("ade:chat:open-info", handler);
     };
-  }, [isTileVisible, localHandoffOpen, openChatActionsPane, selectedSessionId, selectedSubagentSnapshots]);
+  }, [isTileActive, isTileVisible, localHandoffOpen, openChatActionsPane, selectedSessionId, selectedSubagentSnapshots]);
   // The form belongs to the chat it opened on. A handoff selects the new chat,
   // and the user can switch chats with the form open; a form left open would
   // then hand off the other chat.
@@ -15670,13 +15739,14 @@ function AgentChatPaneContent({
     prevDraftProjectRef.current = { root: draftRoot, storageKeys: composerDraftStorageKeyValues };
     let moving = popupDraftMoveRef?.current.carried ?? null;
     if (moving && moving.root === draftRoot) moving = null;
-    const changedProject = popupDraftMoveRef != null
+    const changedProject = !sessionDraftRoot
       && previousProject != null
+      && previousProject.root != null
       && previousProject.root !== draftRoot
       && prevDraftKeyRef.current === companionStateKey;
     if (changedProject) {
       const memory = draftsPerSessionRef.current;
-      const draft = popupDraftMoveRef.current.picking ? latestComposerDraftSnapshotRef.current?.snapshot : null;
+      const draft = popupDraftMoveRef?.current.picking ? latestComposerDraftSnapshotRef.current?.snapshot : null;
       if (draft) moving = { draft, ...previousProject };
       const left = memory.get(companionStateKey);
       if (left) memory.set(`${previousProject.root}\u0000${companionStateKey}`, left);
@@ -15690,7 +15760,8 @@ function AgentChatPaneContent({
     // a re-run for this same scope (the view's data arriving while the user
     // types) restores what was typed, not an older snapshot.
     flushPendingComposerDraftWrite();
-    const storedDraft = readLatestComposerDraftSnapshot(composerDraftStorageKeyValues, initialNativeControls);
+    const storedDraft = readLatestComposerDraftSnapshot(composerDraftStorageKeyValues, initialNativeControls)
+      ?? readLatestComposerDraftSnapshot(composerDraftLegacyStorageKeyValues, initialNativeControls);
     const remembered = draftsPerSessionRef.current.get(companionStateKey);
     // A save the full storage refused leaves the saved copy older than what
     // this pane last held: the newer draft in memory wins over it.
@@ -15794,6 +15865,8 @@ function AgentChatPaneContent({
     applyLaunchConfigToComposer,
     clearNewLaneConfig,
     companionStateKey,
+    composerDraftLegacyStorageKeyValues,
+    composerDraftProjectRoot,
     composerDraftReloadNonce,
     composerDraftStorageKeyValue,
     composerDraftStorageKeyValues,
@@ -15806,6 +15879,7 @@ function AgentChatPaneContent({
     lastLaunchConfigStorageKey,
     popupDraftMoveRef,
     selectedSessionId,
+    sessionDraftRoot,
     setAttachmentsWithIds,
     updateSubmittedDraftTextEdit,
   ]);
@@ -16486,11 +16560,16 @@ function AgentChatPaneContent({
   }, [applyLaunchConfigToComposer, companionStateKey, draftLaunchConfigScopeKey, mergeRestoredIntoComposer]);
 
   // A cancelled or deleted new-lane launch hands its prompt back here, merged
-  // into whatever is already typed (see `chatLaunchDraftRestore`).
-  const chatLaunchDraftRestore = useChatLaunchDraftRestore(isWorkDraftComposer ? workDraftKind : null);
+  // into whatever is already typed (see `chatLaunchDraftRestore`). Scoped to
+  // this pane's project binding/root and atomically claimed so a restore from
+  // one project never fans out into other warm-mounted ProjectSurface tabs.
+  const chatLaunchDraftRestore = useChatLaunchDraftRestore(
+    isWorkDraftComposer ? workDraftKind : null,
+    { bindingKey: projectBinding?.key ?? null, projectRoot: projectRoot ?? null },
+  );
   useEffect(() => {
     if (!chatLaunchDraftRestore) return;
-    consumeChatLaunchDraftRestore(chatLaunchDraftRestore.launchId);
+    if (!consumeChatLaunchDraftRestore(chatLaunchDraftRestore.launchId)) return;
     if (chatLaunchDraftRestore.draftSnapshot) {
       restoreDraftLaunchSnapshot(chatLaunchDraftRestore.draftSnapshot);
       return;

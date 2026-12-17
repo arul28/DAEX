@@ -507,6 +507,9 @@ function LaneGitActionsPaneOnMachine({
   const matchesDiffRequestRef = useRef<(req: GitDiffOpenRequest) => boolean>(() => false);
   matchesDiffRequestRef.current = (req: GitDiffOpenRequest) => {
     if (req.laneId && req.laneId !== laneId) return false;
+    const targetScope = req.projectScopeKey?.trim() || null;
+    const ownScope = projectBinding?.key?.trim() || projectRoot?.trim() || null;
+    if (!req.pin && targetScope && ownScope && targetScope !== ownScope) return false;
     const reqStateKey = projectStateKeyForBinding(
       effectiveRuntimeBinding(req.pin, projectBinding),
       projectRoot,
