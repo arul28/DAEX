@@ -144,7 +144,7 @@ function sha256File(filePath) {
  * CI and during local `--cache-file` runs).
  */
 export function computeLintConfigFingerprint(dir = desktopDir) {
-  const hash = crypto.createHash("sha256");
+  const hash = createHash("sha256");
   const candidates = [
     path.join(dir, "eslint.config.mjs"),
     path.join(dir, "package-lock.json"),
