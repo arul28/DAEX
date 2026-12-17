@@ -991,7 +991,12 @@ least 30 days old, one free plan per GitHub account).
   Every change goes to `cloud_owner_log`.
 - **Promo codes.** `POST /cloud/owner/promo` `{ code?, credits?, enabled?, maxUses? }`
   (`scripts/cloud-owner.mjs promo`): makes a code or changes its amount, its
-  switch or its cap, and lists every code with its uses. No deploy.
+  switch or its cap, and lists every code with its uses. No deploy. Don't make
+  a code that another one starts with (`FREE` beside `FREECLOUD`): the sign-in
+  box takes a valid code as soon as typing pauses. Before a rollback to a
+  Worker from before 0126, switch every code off. That Worker's account
+  deletions leave the promo rows, so once the new one is back, run the
+  deletion again for each account that has a promo row and a `deleted_at`.
 - **The iPhone beta list.** `POST /cloud/owner/phone-beta` `{ "email": "…" }`
   or `{ "userId": "user_…" }` adds an account (an email is looked up in Clerk
   once; the row keeps the id, and the address for the owner's reading). An
@@ -1707,7 +1712,7 @@ projects, the GitHub App grant, then `cloud/accountDeletion.ts`, which ends
 with the push relay's purge). The machine list and the computers' logs go too
 (`forgetDeletedAccountComputers`). Some rows stay under the one-way hash
 `deleted:<sha256>`: the anti-abuse claims, blocks, referrals and paid promo
-codes (with the computer hashes they paid on), and the
+codes (with the hashes of the computers the account was seen on), and the
 computers' usage and cost rows for the cost report. The `cloud_accounts` row
 stays under the account ID, marked deleted, so the minute cron deletes a
 computer whose create was still running.

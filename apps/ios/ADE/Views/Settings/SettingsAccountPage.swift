@@ -675,7 +675,7 @@ struct SettingsInviteSection: View {
   var onDone: () -> Void = {}
 
   var body: some View {
-    if let opened = syncService.openedInviteCode, !referral.offersCodeBox, referral.promo?.state != "pending" {
+    if let opened = syncService.openedInviteCode, !referral.offersCodeBox {
       // A code opened on an account that can't take one: say why, not nothing.
       ADESettingsSection(referral.promo == nil ? "Invite" : "Promo code", symbol: "gift", tint: .pink) {
         if let promo = referral.promo, promo.state != "refused" {

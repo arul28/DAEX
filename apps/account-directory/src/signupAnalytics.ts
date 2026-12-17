@@ -409,7 +409,11 @@ export async function handleSignupAnalyticsRequest(
     const signupCode = signupMetadata(payload.data).daex_signup_code;
     if (signupCode !== undefined) {
       try {
-        await redeemCodeAtSignUp({ ...env, DB: env.DB } as CloudEnv, userId, signupCode, { now: Date.now(), waitUntil });
+        await redeemCodeAtSignUp({ ...env, DB: env.DB } as CloudEnv, userId, signupCode, {
+          now: Date.now(),
+          waitUntil,
+          ...(typeof payload.data?.created_at === "number" ? { signedUpAt: payload.data.created_at } : {}),
+        });
       } catch (error) {
         reportCloudFailure("cloud.promo.sign_up_failed", { userId, message: error instanceof Error ? error.message : "unknown" }, "signup");
         return json(502, { error: "promo_code_failed" });

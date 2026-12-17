@@ -52,13 +52,15 @@ describe("Clerk sign-up webhook", () => {
 
   it("saves the promo code an ad's link carried, once however often Clerk delivers the sign-up, and never text that isn't a code", async () => {
     const data = sqliteD1();
-    const signUp = (id: string, code: unknown) => handleSignupAnalyticsRequest(
-      delivery({ ...userCreated, data: { ...userCreated.data, id, unsafe_metadata: { daex_signup_code: code } } }),
-      { ...ENV, DB: data.DB } as SignupAnalyticsEnv,
+    const signUp = (id: string, code: unknown, createdAt = userCreated.data.created_at) => handleSignupAnalyticsRequest(
+      delivery({ ...userCreated, data: { ...userCreated.data, id, created_at: createdAt, unsafe_metadata: { daex_signup_code: code } } }),
+      { ...ENV, CLERK_SECRET_KEY: "sk_test_clerk", DB: data.DB } as SignupAnalyticsEnv,
     );
 
     for (const code of ["SHIPIOS", "SHIPIOS"]) expect((await signUp("user_ad", code)).status).toBe(200);
     expect((await signUp("user_odd", "person@example.com")).status).toBe(200);
+    // Delivered again long after, while Clerk can't give the date: the signed event's own date refuses it.
+    expect((await signUp("user_late", "SHIPIOS", NOW_SECONDS * 1000 - 40 * 24 * 60 * 60_000)).status).toBe(200);
 
     expect(data.rows("select user_id, code, state from cloud_promo_redemptions")).toEqual([{ user_id: "user_ad", code: "SHIPIOS", state: "pending" }]);
     expect(JSON.stringify(captures)).not.toContain("person@example.com");

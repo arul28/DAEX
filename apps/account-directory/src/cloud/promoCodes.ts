@@ -103,7 +103,7 @@ export const AGE_UNKNOWN_MESSAGE = "Couldn't check this code. Try again soon.";
  * Accepts `code` for the account, or says why not. Writes at most one row.
  * The same code again is the one it has (an app retrying after a lost answer).
  */
-export async function redeemPromoCode(env: CloudEnv, userId: string, code: string, via: "app" | "sign_up", ctx: Ctx): Promise<PromoRedeemOutcome> {
+export async function redeemPromoCode(env: CloudEnv, userId: string, code: string, via: "app" | "sign_up", ctx: Ctx & { signedUpAt?: number }): Promise<PromoRedeemOutcome> {
   const account = await loadAccount(env, userId, ctx.now);
   const promo = await env.DB.prepare("select milli, enabled from cloud_promo_codes where code = ?").bind(code).first<{ milli: number; enabled: number }>();
   const refuse = (reason: CloudInviteRefusalReason, message: string): PromoRedeemOutcome => {
@@ -124,14 +124,15 @@ export async function redeemPromoCode(env: CloudEnv, userId: string, code: strin
   const ended = "This code has ended";
   if (!promo || account.deleted_at != null) return refuse("unknown_code", "DAEX doesn't know this code");
   if (promo.enabled !== 1) return refuse("code_ended", ended);
-  const createdAt = await readableAccountCreatedAt(env, account, ctx.now, CREATED_AT_SCOPE);
-  // A sign-up's own event is about a new account, whatever Clerk answers.
+  // A sign-up's own event says when it was: one delivered again much later is no new account.
+  const createdAt = await readableAccountCreatedAt(env, account, ctx.now, CREATED_AT_SCOPE) ?? ctx.signedUpAt ?? null;
   if (createdAt == null && via === "app") {
     logCloud("cloud.promo.age_unknown", { userId, code });
     return { ok: false, reason: "age_unknown", message: AGE_UNKNOWN_MESSAGE };
   }
   if (createdAt != null && ctx.now >= createdAt + ENTER_WINDOW_MS) return refuse("too_late", "Codes are for new accounts");
-  // Said now, with nothing written: the account can still use a code from a computer of its own.
+  // Said now, with nothing written. A lifted free-plan refusal opens codes again; a computer that paid another account's
+  // code does not, or leaving it (a browser sends no computer) would be enough to be paid twice.
   if (account.free_refused_at != null || await computerPaidAnother(env, userId)) {
     return refuse("computer_used", "This computer already got free credits");
   }
@@ -140,8 +141,9 @@ export async function redeemPromoCode(env: CloudEnv, userId: string, code: strin
     select ?, c.code, c.milli, 'pending', ? from cloud_promo_codes c
     where c.code = ? and ${OPEN_SQL}
       and not exists (select 1 from cloud_referrals where friend_user_id = ?)
+      and not exists (select 1 from cloud_accounts where user_id = ? and deleted_at is not null)
     on conflict (user_id) do nothing
-  `).bind(userId, ctx.now, code, userId).run();
+  `).bind(userId, ctx.now, code, userId, userId).run();
   if ((inserted.meta.changes ?? 0) !== 1) {
     // Another request of this account, the owner's switch, or the last use under the cap came first.
     const raced = await alreadyHas();
@@ -164,7 +166,8 @@ const USED_CLOUD_SQL = `(exists (select 1 from cloud_computers where user_id = ?
   or exists (select 1 from cloud_phones where user_id = ?)
   or exists (select 1 from cloud_chat_copies where user_id = ?))`;
 
-export type PromoPayOutcome = "none" | "paid" | "refused";
+/** `unknown`: it failed, perhaps after the credits landed. */
+export type PromoPayOutcome = "none" | "paid" | "refused" | "unknown";
 
 /**
  * Pays the account's accepted code once it has used DAEX Cloud, or refuses it
@@ -225,7 +228,7 @@ export async function payPromoQuietly(env: CloudEnv, userId: string, ctx: Ctx): 
     return await payPromoIfDue(env, userId, ctx);
   } catch (error) {
     reportCloudFailure("cloud.promo.pay_failed", { userId, message: error instanceof Error ? error.message : "unknown" }, "cloud-promo-codes");
-    return "none";
+    return "unknown";
   }
 }
 
@@ -236,7 +239,7 @@ export async function payPromoQuietly(env: CloudEnv, userId: string, ctx: Ctx): 
  * every rule is checked here. Throws when the database does, so the webhook is
  * delivered again; a repeat finds the code already accepted.
  */
-export async function redeemCodeAtSignUp(env: CloudEnv, userId: string, raw: unknown, ctx: Ctx): Promise<void> {
+export async function redeemCodeAtSignUp(env: CloudEnv, userId: string, raw: unknown, ctx: Ctx & { signedUpAt?: number }): Promise<void> {
   const parsed = parseCloudCode(raw);
   if (parsed?.kind === "promo") await redeemPromoCode(env, userId, parsed.code, "sign_up", ctx);
 }
@@ -268,17 +271,21 @@ export async function handleOwnerPromo(env: CloudEnv, body: Record<string, unkno
     if (maxUses !== undefined && maxUses !== null && !(typeof maxUses === "number" && Number.isSafeInteger(maxUses) && maxUses >= 0)) {
       return fail("bad_request", "maxUses is a whole number, or null for no cap.", 400);
     }
-    const made = await env.DB.prepare("select milli, enabled, max_uses from cloud_promo_codes where code = ?").bind(parsed.code)
-      .first<{ milli: number; enabled: number; max_uses: number | null }>();
+    const made = await env.DB.prepare("select milli from cloud_promo_codes where code = ?").bind(parsed.code).first<{ milli: number }>();
     if (!made && credits === undefined) return fail("bad_request", `There is no code ${parsed.code}. Name its credits to make it.`, 400);
     const milli = credits === undefined ? made!.milli : credits * MILLI_PER_CREDIT;
-    const on = enabled === undefined ? made?.enabled ?? 1 : enabled ? 1 : 0;
-    const cap = maxUses === undefined ? made?.max_uses ?? null : maxUses;
+    // Only what was named changes, so two commands at once can't undo each other (a credits change never turns a code back on).
+    const named = [
+      ...(credits === undefined ? [] : ["milli"]),
+      ...(enabled === undefined ? [] : ["enabled"]),
+      ...(maxUses === undefined ? [] : ["max_uses"]),
+      "updated_at",
+    ].map((column) => `${column} = excluded.${column}`).join(", ");
     await env.DB.prepare(`
       insert into cloud_promo_codes (code, milli, enabled, max_uses, created_at, updated_at) values (?, ?, ?, ?, ?, ?)
-      on conflict (code) do update set milli = excluded.milli, enabled = excluded.enabled, max_uses = excluded.max_uses, updated_at = excluded.updated_at
-    `).bind(parsed.code, milli, on, cap, now, now).run();
-    logCloud("cloud.owner_promo_changed", { code: parsed.code, milli, enabled: on === 1, maxUses: cap });
+      on conflict (code) do update set ${named}
+    `).bind(parsed.code, milli, enabled === false ? 0 : 1, maxUses ?? null, now, now).run();
+    logCloud("cloud.owner_promo_changed", { code: parsed.code, credits, enabled, maxUses });
   }
   const { results } = await env.DB.prepare(`
     select c.code, c.milli, c.enabled, c.max_uses,

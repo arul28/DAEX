@@ -9,7 +9,7 @@
  * What a code gives and whether it still works is the account server's answer
  * (`apps/account-directory/src/cloud/promoCodes.ts`).
  */
-import { useEffect, useState, useSyncExternalStore } from "react";
+import { useEffect, useSyncExternalStore } from "react";
 import { accountDirectoryBase } from "./accountDirectory";
 import { LINKS } from "./links";
 import { lookUpPromoOffer, type PromoOffer } from "../../../desktop/src/shared/promoReward";
@@ -29,13 +29,17 @@ const promoCodeOf = (input: unknown): string | null => {
   return parsed?.kind === "promo" ? parsed.code : null;
 };
 
+const fresh = (at: number): boolean => Date.now() - at < KEEP_MS;
+
 function current(): KeptPromo | null {
-  if (kept !== undefined) return kept;
+  // A page left open past the 30 days stops carrying it too.
+  if (kept !== undefined) return kept && fresh(kept.at) ? kept : null;
   kept = null;
   try {
     const stored = JSON.parse(window.localStorage.getItem(PROMO_STORAGE_KEY) ?? "null") as Partial<KeptPromo> | null;
     const code = promoCodeOf(stored?.code);
-    if (code && typeof stored?.at === "number" && Date.now() - stored.at < KEEP_MS) kept = { code, at: stored.at, ...(stored.closed === true ? { closed: true } : {}) };
+    if (code && typeof stored?.at === "number" && fresh(stored.at)) kept = { code, at: stored.at, ...(stored.closed === true ? { closed: true } : {}) };
+    else if (stored) window.localStorage.removeItem(PROMO_STORAGE_KEY);
   } catch {
     // Unreadable: no code.
   }
@@ -70,16 +74,25 @@ export function closePromoBar(): void {
   if (promo) write({ ...promo, closed: true });
 }
 
+/** Another tab kept or dropped a code: read it again, so this tab never works on the older one. */
+function onStorage(event: StorageEvent): void {
+  if (event.key !== PROMO_STORAGE_KEY && event.key !== null) return;
+  kept = undefined;
+  for (const listener of listeners) listener();
+}
+
+function subscribe(listener: () => void): () => void {
+  if (listeners.size === 0) window.addEventListener("storage", onStorage);
+  listeners.add(listener);
+  return () => {
+    listeners.delete(listener);
+    if (listeners.size === 0) window.removeEventListener("storage", onStorage);
+  };
+}
+
 /** The kept promo code; null during the prerender. */
 export function useKeptPromo(): KeptPromo | null {
-  return useSyncExternalStore(
-    (listener) => {
-      listeners.add(listener);
-      return () => listeners.delete(listener);
-    },
-    current,
-    () => null,
-  );
+  return useSyncExternalStore(subscribe, current, () => null);
 }
 
 /** Adds the kept code to a link into the web app; a friend's invite on the link stays. */
@@ -97,21 +110,18 @@ export function decorateWebClientLinkWithPromo(target: Element): void {
   }
 }
 
-const offers = new Map<string, PromoOffer>();
+/** Each code's answer; null while it is asked. */
+const offers = new Map<string, PromoOffer | null>();
 
 /** What the code gives now, from the account server's public lookup (asked once a page load); null while it is asked. */
 export function usePromoOffer(code: string | null): PromoOffer | null {
-  const [, arrived] = useState(0);
   useEffect(() => {
     if (!code || offers.has(code)) return;
-    let current = true;
+    offers.set(code, null);
     void lookUpPromoOffer(ACCOUNT_DIRECTORY, code).then((offer) => {
       offers.set(code, offer);
-      if (current) arrived((count) => count + 1);
+      for (const listener of listeners) listener();
     });
-    return () => {
-      current = false;
-    };
   }, [code]);
-  return code ? offers.get(code) ?? null : null;
+  return useSyncExternalStore(subscribe, () => (code ? offers.get(code) ?? null : null), () => null);
 }

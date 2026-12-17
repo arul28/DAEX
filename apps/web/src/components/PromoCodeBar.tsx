@@ -65,11 +65,11 @@ export function PromoCodeBar() {
     );
   }
   // Wait for the server's word, so the bar never promises credits and then takes them back.
-  if (!promo || promo.closed || !offer || offer.state === "closed") return null;
+  if (!promo || promo.closed || offer?.state !== "open") return null;
   return (
     <aside aria-label="Promo code" className={`${shell} max-sm:flex-wrap sm:gap-6 sm:py-3`}>
       <div className="min-w-0 max-sm:flex-1">
-        <PromoGift code={promo.code} offer={offer} />
+        <PromoGift code={promo.code} credits={offer.credits} />
       </div>
       <a
         href={CLOUD_SIGNUP_HREF}

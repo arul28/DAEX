@@ -3019,6 +3019,16 @@ final class AccountService: ObservableObject {
         guard let signUp = Clerk.shared.auth.currentSignUp else {
           throw AccountError.message("Start the email verification again.")
         }
+        // The code box stays open meanwhile, and a link can bring another code: the account gets the one held now.
+        let metadata = Self.signUpMetadata
+        if signUp.unsafeMetadata != metadata {
+          do {
+            try await signUp.update(unsafeMetadata: metadata)
+          } catch {
+            // Never worth the account: the sign-up goes on with what it has.
+            CrashReporting.capture(error, context: ["area": "account.sign_up_code"])
+          }
+        }
         try await Self.finishSignUp(try await signUp.verifyEmailCode(code))
       }
     )
@@ -3031,9 +3041,9 @@ final class AccountService: ObservableObject {
   /// `daex_signup_code`: the promo code held at sign-in, so the server adds it
   /// even if this phone never gets to. A friend's invite is entered after sign-in.
   private nonisolated static var signUpMetadata: JSON {
-    var fields: [String: JSON] = ["daex_signup_surface": .string("ios")]
-    if let code = PendingInvite.load(), PendingInvite.isPromo(code) { fields["daex_signup_code"] = .string(code) }
-    return .object(fields)
+    let code = PendingInvite.load().flatMap { PendingInvite.isPromo($0) ? $0 : nil }
+    // Null, not left out: it also clears an earlier one.
+    return .object(["daex_signup_surface": .string("ios"), "daex_signup_code": code.map { JSON.string($0) } ?? JSON.null])
   }
 
   /// Finishes a sign-up Clerk holds back only for the legal acceptance

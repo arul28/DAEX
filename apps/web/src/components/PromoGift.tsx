@@ -1,5 +1,5 @@
 import { Gift } from "lucide-react";
-import { PROMO_KEEPS, promoRewardWords, type PromoOffer } from "../../../desktop/src/shared/promoReward";
+import { PROMO_KEEPS, promoRewardWords } from "../../../desktop/src/shared/promoReward";
 import { usePromoOffer } from "../lib/promoCode";
 import { CopyButton } from "./CopyButton";
 
@@ -17,8 +17,8 @@ function PromoCodeChip({ code }: { code: string }) {
  * A promo code's reward on the site's dark panels, as the apps show it: the
  * gift, the amount with its code, and one muted line.
  */
-export function PromoGift({ code, offer }: { code: string; offer: PromoOffer }) {
-  const { title, when } = promoRewardWords(offer.state === "open" ? offer.credits : null);
+export function PromoGift({ code, credits }: { code: string; credits: string | null }) {
+  const { title, when } = promoRewardWords(credits);
   return (
     <div className="flex min-w-0 items-center gap-3.5" title={PROMO_KEEPS}>
       <span className="grid h-11 w-11 shrink-0 max-[359px]:hidden place-items-center rounded-xl bg-[#c9b8ff]/15 text-[#c9b8ff]">
@@ -35,13 +35,13 @@ export function PromoGift({ code, offer }: { code: string; offer: PromoOffer }) 
   );
 }
 
-/** The kept code in the download dialog, while it can be used. */
+/** The kept code in the download dialog, once the server says what it gives. */
 export function PromoGiftNote({ code }: { code: string }) {
   const offer = usePromoOffer(code);
-  if (!offer || offer.state === "closed") return null;
+  if (offer?.state !== "open") return null;
   return (
     <section className="mt-5 rounded-xl border border-[#c9b8ff]/35 bg-[#c9b8ff]/10 p-3.5">
-      <PromoGift code={code} offer={offer} />
+      <PromoGift code={code} credits={offer.credits} />
     </section>
   );
 }

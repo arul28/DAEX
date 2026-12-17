@@ -34,6 +34,7 @@ import { blockAccount, enforceBlockOnComputer } from "../src/cloud/safety";
 import { ACCOUNT_BLOCKED_MESSAGE } from "../src/cloud/blocks";
 import { rateMoveStatements } from "../src/cloud/adPrice";
 import { runCloudMoves } from "../src/cloud/moves";
+import { handleOwnerPromo } from "../src/cloud/promoCodes";
 import { handleInviteLookup, rewardReferralIfDue } from "../src/cloud/referrals";
 import { prepareStopBackupReportId, runCloudMinuteCron } from "../src/cloud/cron";
 import { runLinearRenewalCron } from "../src/cloud/linearRenewal";
@@ -3072,15 +3073,17 @@ describe("ADE Cloud earned hours, referrals and the free plan per computer", () 
   it("the last use of a capped promo code goes to one of two accounts at once, and a switched-off one to nobody", async () => {
     for (const user of [OWNER, OTHER]) seedNew(user);
     harness.exec("update cloud_promo_codes set max_uses = 1 where code = 'SHIPIOS'");
-
     let inner: unknown = null;
     landBefore(/insert into cloud_promo_redemptions/, async () => { inner = await redeem(OTHER, "SHIPIOS"); });
     const outer = await redeem(OWNER, "SHIPIOS");
-
     expect([inner, outer]).toMatchObject([{ result: "accepted", promo: { code: "SHIPIOS", milli: 30_000, state: "pending" } }, { refused: "code_used_up" }]);
     expect(uses()).toEqual([{ user_id: OTHER, code: "SHIPIOS", state: "pending" }]);
     landBefore(/insert into cloud_promo_redemptions/, async () => harness.exec("update cloud_promo_codes set enabled = 0 where code = 'CLOUDMAC'"));
     expect(await redeem(OWNER, "CLOUDMAC")).toEqual({ refused: "code_ended" });
+    // A credits change that read the code while it was on doesn't turn it back on.
+    landBefore(/insert into cloud_promo_codes/, () => handleOwnerPromo(harness.env, { code: "FREECLOUD", enabled: false, maxUses: 5 }, NOW));
+    await handleOwnerPromo(harness.env, { code: "FREECLOUD", credits: 400 }, NOW);
+    expect(harness.rows("select milli, enabled, max_uses from cloud_promo_codes where code = 'FREECLOUD'")).toEqual([{ milli: 40_000, enabled: 0, max_uses: 5 }]);
     expect(uses()).toHaveLength(1);
   });
 
@@ -3105,13 +3108,10 @@ describe("ADE Cloud earned hours, referrals and the free plan per computer", () 
     expect(await redeem(OWNER, " ship-Ios ")).toMatchObject({ result: "accepted", promo: { code: "SHIPIOS", milli: 30_000, state: "pending" } });
     await stateOf();
     expect(grants(OWNER)).toEqual([]);
-
     landBefore(/update cloud_promo_redemptions set state = 'paid'/, async () => { await stateOf(); });
     expect((await harness.send(OWNER, "POST", "/cloud/instances", small)).status).toBe(201);
-    await harness.send(OWNER, "POST", "/cloud/instances", small);
-    await stateOf();
-
     expect(grants(OWNER)).toEqual([{ reason: "promo_code", milli: 30_000 }]);
+    await harness.send(OWNER, "POST", "/cloud/instances", small);
     const state = await stateOf();
     expect([state.earnedHours?.grantedMilli, state.referral?.promo, state.referral?.canEnterCode]).toMatchObject([30_000, { code: "SHIPIOS", milli: 30_000, state: "paid" }, false]);
     // The same code again (a lost answer) is the one it has; another is refused.

@@ -3367,7 +3367,7 @@ async function routeAccountRequest(request: Request, env: CloudEnv, url: URL, pa
     if (computerChanged || githubChanged) preloadedAccount = undefined;
     // An accepted promo code not paid yet, on an account that has used DAEX Cloud: a start's own payment that failed,
     // or a computer the tick adopted. One primary-key read when there is none.
-    if (freePlanMoment === "read" && await payPromoQuietly(env, caller.userId, ctx) === "paid") preloadedAccount = undefined;
+    if (freePlanMoment === "read" && await payPromoQuietly(env, caller.userId, ctx) !== "none") preloadedAccount = undefined;
   }
   if (path === CLOUD_PATHS.account) {
     return request.method === "GET"

@@ -1468,7 +1468,7 @@ struct CloudCodeRow: View {
 
   var body: some View {
     if let account = store.account, let referral = account.referral, referral.promo?.state != "paid" {
-      CloudAccountCode(referral: referral, syncService: store.syncService, words: CloudBalanceWords(account), onDone: { Task { await store.reload() } })
+      CloudAccountCode(referral: referral, syncService: store.syncService, words: CloudBalanceWords(account), invitesShown: true, onDone: { Task { await store.reload() } })
     }
   }
 }
@@ -1483,6 +1483,8 @@ struct CloudAccountCode: View {
   let syncService: SyncService
   /// The account's unit and scale; nil until the account is read.
   let words: CloudBalanceWords?
+  /// The page's invite card says an added invite, so this doesn't repeat it.
+  var invitesShown = false
   /// Read the account again: it took a code, or turned out not to be able to.
   var onDone: () -> Void = {}
   #if DEBUG
@@ -1517,7 +1519,7 @@ struct CloudAccountCode: View {
         CloudPromoState(promo: promo, words: words)
       }
     } else if let accepted {
-      if !referral.hasReferrer {
+      if !(invitesShown && referral.hasReferrer) {
         Label(accepted, systemImage: "checkmark.circle.fill")
           .font(.system(size: 13, weight: .medium))
           .foregroundStyle(ADEColor.success)

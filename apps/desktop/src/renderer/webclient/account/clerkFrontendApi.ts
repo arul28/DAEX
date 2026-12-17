@@ -335,7 +335,7 @@ export class ClerkFrontendApi {
   }
 
   private async fetchJson(
-    method: "GET" | "POST" | "DELETE",
+    method: "GET" | "POST" | "PATCH" | "DELETE",
     path: string,
     body: Record<string, string | boolean | undefined> | undefined,
     devBrowser: string | null,
@@ -378,7 +378,7 @@ export class ClerkFrontendApi {
   }
 
   private async call(
-    method: "GET" | "POST" | "DELETE",
+    method: "GET" | "POST" | "PATCH" | "DELETE",
     path: string,
     body?: Record<string, string | boolean | undefined>,
   ): Promise<{ response: unknown; client: ClerkClientState | null }> {
@@ -444,6 +444,10 @@ export class ClerkFrontendApi {
 
   async createSignUp(params: Record<string, string | boolean | undefined>): Promise<ClerkSignUp> {
     return this.signUpFrom(await this.call("POST", "/v1/client/sign_ups", params));
+  }
+
+  async updateSignUp(signUpId: string, params: Record<string, string | boolean | undefined>): Promise<ClerkSignUp> {
+    return this.signUpFrom(await this.call("PATCH", `/v1/client/sign_ups/${encodeURIComponent(signUpId)}`, params));
   }
 
   async prepareSignUpEmailCode(signUpId: string): Promise<ClerkSignUp> {

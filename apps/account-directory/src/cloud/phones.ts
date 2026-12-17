@@ -2340,7 +2340,9 @@ async function startPhone(
     }
   }
   // An iPhone is a first DAEX Cloud use too: an accepted promo code's credits land now.
-  await payPromoQuietly(env, userId, { now, waitUntil });
+  const usage = (await payPromoQuietly(env, userId, { now, waitUntil })) === "paid"
+    ? phoneUsageOf(await loadAccount(env, userId, now), context.rows, now, { liveUsedMilli: context.liveUsedMilli, phoneRateMilli: context.startRateMilli ?? undefined })
+    : context.usage;
   // If reusing an already-running session under a spend cap, tighten ONLY when its remaining time exceeds the
   // allowed daily budget (never double-counting or shortening an already-capped live session on reattach).
   if (reused && session && (body.maxMinutes !== undefined || dailyCapMinutes !== null)) {
@@ -2370,7 +2372,7 @@ async function startPhone(
   }
   const drive = await PHONE_PROVIDERS[provider].startAnswer(env, session, userId, now);
   if (drive instanceof Response) return drive;
-  return json({ phone: summaryOfSession(session, null, null, slot), reused, token: drive.token, minutes: minutesOf(context.usage), apiBase: drive.apiBase, provider } satisfies CloudPhoneStart);
+  return json({ phone: summaryOfSession(session, null, null, slot), reused, token: drive.token, minutes: minutesOf(usage), apiBase: drive.apiBase, provider } satisfies CloudPhoneStart);
 }
 
 /**
