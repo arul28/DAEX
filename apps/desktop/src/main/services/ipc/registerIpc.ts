@@ -9179,6 +9179,14 @@ export function registerIpc({
           }
         : {}),
       ...(normalizeLaneBranchVarValues(record.branchVars) ? { branchVars: normalizeLaneBranchVarValues(record.branchVars) } : {}),
+      ...(Array.isArray(record.avoidLaneNames)
+        ? {
+            avoidLaneNames: record.avoidLaneNames
+              .slice(0, 24)
+              .map((entry) => (typeof entry === "string" ? entry.trim() : ""))
+              .filter(Boolean),
+          }
+        : {}),
     };
   };
 

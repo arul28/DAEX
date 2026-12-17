@@ -2333,10 +2333,19 @@ function parseSuggestLaneNameArgs(value: Record<string, unknown>): AgentChatSugg
     // naming fallback chain on the naming provider even when that provider is
     // broken, which is the exact case the field exists to escape.
     ...(asTrimmedString(value.chatModelId) ? { chatModelId: asTrimmedString(value.chatModelId)! } : {}),
+    ...(asTrimmedString(value.provider) ? { provider: asTrimmedString(value.provider)! } : {}),
     ...(asTrimmedString(value.fallbackName) ? { fallbackName: asTrimmedString(value.fallbackName)! } : {}),
     ...(asTrimmedString(value.temporaryBranch) ? { temporaryBranch: asTrimmedString(value.temporaryBranch)! } : {}),
     ...(parseAgentChatFileRefs(value.attachments) ? { attachments: parseAgentChatFileRefs(value.attachments)! } : {}),
     ...(normalizeLaneBranchVarValues(value.branchVars) ? { branchVars: normalizeLaneBranchVarValues(value.branchVars) } : {}),
+    ...(Array.isArray(value.avoidLaneNames)
+      ? {
+          avoidLaneNames: value.avoidLaneNames
+            .slice(0, 24)
+            .map((entry) => (typeof entry === "string" ? entry.trim() : ""))
+            .filter(Boolean),
+        }
+      : {}),
   };
 }
 

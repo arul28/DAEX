@@ -438,7 +438,8 @@ describe("createAgentChatService", () => {
       expect(mockState.sessions.size).toBe(1);
     });
 
-    it("fork handoff rejects a differing target lane", async () => {
+    it("fork handoff into a differing target lane uses portable replay instead of a source-worktree native fork", async () => {
+      installRealTranscriptParser();
       const { service } = createService();
       const source = await service.createSession({
         laneId: "lane-1",
@@ -447,15 +448,34 @@ describe("createAgentChatService", () => {
         modelId: "openai/gpt-5.5",
       });
       source.threadId = "source-thread-1";
+      writeTestTranscriptEnvelopes(source.id, [
+        { sessionId: source.id, timestamp: "2026-07-10T11:01:00.000Z", event: { type: "user_message", messageId: "m-1", text: "Audit the lane routing.", turnId: "turn-1" } },
+        { sessionId: source.id, timestamp: "2026-07-10T11:01:10.000Z", event: { type: "text", messageId: "m-2", text: "Audited lane routing.", turnId: "turn-1" } },
+        { sessionId: source.id, timestamp: "2026-07-10T11:01:20.000Z", event: { type: "done", turnId: "turn-1", status: "completed" } },
+      ] as AgentChatEventEnvelope[]);
+
+      const beforeRequests = mockState.codexRequestPayloads.length;
+      const result = await service.handoffSession({
+        sourceSessionId: source.id,
+        targetModelId: "openai/gpt-5.5",
+        mode: "fork",
+        targetLaneId: "lane-2",
+      });
+
+      expect(result.session.laneId).toBe("lane-2");
+      expect(result.session.threadId ?? null).not.toBe("source-thread-1");
+      const methods = mockState.codexRequestPayloads.slice(beforeRequests).map((payload) => String(payload.method ?? ""));
+      expect(methods).not.toContain("thread/fork");
+      const persisted = readPersistedChatState(result.session.id);
+      expect(persisted?.pendingTranscriptReplay).toContain("Audit the lane routing.");
+      expect(persisted?.pendingTranscriptReplay).toContain("separate git worktree and branch");
 
       await expect(service.handoffSession({
         sourceSessionId: source.id,
         targetModelId: "openai/gpt-5.5",
         mode: "fork",
-        targetLaneId: "lane-2",
-      })).rejects.toThrow("keeps the new chat in the source lane");
-      expect(source.laneId).toBe("lane-1");
-      expect(mockState.sessions.size).toBe(1);
+        targetLaneId: "lane-nope",
+      })).rejects.toThrow("Unknown or unavailable lane");
     });
 
     it("does not seed Codex brief handoffs as provider goals", async () => {
@@ -657,9 +677,9 @@ describe("createAgentChatService", () => {
       expect((await service.getSessionSummary(source.id))?.instanceId).toBe(work.id);
     });
 
-    it("forks from an earlier turn with only the turns through it", async () => {
+    it("cuts off later turns and post-cutoff metadata/artifacts for both fork and brief handoffs", async () => {
       installRealTranscriptParser();
-      const { service } = createService();
+      const { service, sessionService } = createService();
       const source = await service.createSession({
         laneId: "lane-1",
         provider: "codex",
@@ -667,26 +687,66 @@ describe("createAgentChatService", () => {
         modelId: "openai/gpt-5.5",
       });
       source.threadId = "source-thread-fork-point";
-      const turn = (turnId: string, minute: number, text: string): AgentChatEventEnvelope[] => [
+      sessionService.updateMeta({
+        sessionId: source.id,
+        title: "POST-CUTOFF-TITLE",
+        goal: "POST-CUTOFF-GOAL",
+      });
+      const sourceRow = mockState.sessions.get(source.id);
+      if (sourceRow) {
+        sourceRow.summary = "POST-CUTOFF-SUMMARY";
+        sourceRow.lastOutputPreview = "POST-CUTOFF-PREVIEW";
+      }
+      const turn = (turnId: string, minute: number, text: string, command: string): AgentChatEventEnvelope[] => [
         { sessionId: source.id, timestamp: `2026-07-10T11:0${minute}:00.000Z`, event: { type: "user_message", messageId: `${turnId}-user`, text: `${text} question`, turnId } },
+        { sessionId: source.id, timestamp: `2026-07-10T11:0${minute}:05.000Z`, event: { type: "command", itemId: `${turnId}-cmd`, command, output: "", status: "completed", exitCode: 0, turnId } },
         { sessionId: source.id, timestamp: `2026-07-10T11:0${minute}:10.000Z`, event: { type: "text", messageId: `${turnId}-reply`, text: `${text} answer`, turnId } },
         { sessionId: source.id, timestamp: `2026-07-10T11:0${minute}:20.000Z`, event: { type: "done", turnId, status: "completed" } },
       ] as AgentChatEventEnvelope[];
-      writeTestTranscriptEnvelopes(source.id, [...turn("turn-1", 1, "KEEP-ONE"), ...turn("turn-2", 2, "DROP-TWO")]);
+      writeTestTranscriptEnvelopes(source.id, [
+        ...turn("turn-1", 1, "KEEP-ONE", "npm run keep-check"),
+        ...turn("turn-2", 2, "DROP-TWO", "npm run drop-secret-check"),
+      ]);
 
-      const result = await service.handoffSession({
+      const forkResult = await service.handoffSession({
         sourceSessionId: source.id,
         targetModelId: "openai/gpt-5.5",
         mode: "fork",
         throughTurnId: "turn-1",
       });
 
-      const targetTranscript = path.join(tmpRoot, ".ade", "transcripts", "chat", `${result.session.id}.jsonl`);
+      const targetTranscript = path.join(tmpRoot, ".ade", "transcripts", "chat", `${forkResult.session.id}.jsonl`);
       await vi.waitFor(() => {
         const copied = fs.readFileSync(targetTranscript, "utf8");
         expect(copied).toContain("KEEP-ONE answer");
         expect(copied).not.toContain("DROP-TWO");
       });
+      expect(forkResult.laneNamingPrompt ?? "").not.toContain("DROP-TWO");
+      expect(forkResult.laneNamingPrompt ?? "").not.toContain("POST-CUTOFF");
+
+      const briefStart = mockState.codexRequestPayloads.length;
+      const briefResult = await service.handoffSession({
+        sourceSessionId: source.id,
+        targetModelId: "openai/gpt-5.5",
+        mode: "brief",
+        throughTurnId: "turn-1",
+      });
+      const briefPayloads = mockState.codexRequestPayloads.slice(briefStart);
+      const briefTurnStart = briefPayloads.find((payload) => payload.method === "turn/start") as {
+        params?: { input?: Array<{ text?: unknown }> };
+      } | undefined;
+      const briefInput = briefTurnStart?.params?.input?.map((entry) => String(entry.text ?? "")).join("\n") ?? "";
+      expect(briefInput).toContain("KEEP-ONE");
+      expect(briefInput).toContain("npm run keep-check");
+      expect(briefInput).not.toContain("DROP-TWO");
+      expect(briefInput).not.toContain("npm run drop-secret-check");
+      expect(briefInput).not.toContain("POST-CUTOFF-GOAL");
+      expect(briefInput).not.toContain("POST-CUTOFF-SUMMARY");
+      expect(briefInput).not.toContain("POST-CUTOFF-TITLE");
+      expect(briefInput).not.toContain("POST-CUTOFF-PREVIEW");
+      expect(briefResult.laneNamingPrompt ?? "").not.toContain("DROP-TWO");
+      expect(briefResult.laneNamingPrompt ?? "").not.toContain("POST-CUTOFF");
+
       await expect(service.handoffSession({
         sourceSessionId: source.id,
         targetModelId: "openai/gpt-5.5",
@@ -697,8 +757,34 @@ describe("createAgentChatService", () => {
         sourceSessionId: source.id,
         targetModelId: "openai/gpt-5.5",
         mode: "brief",
-        throughTurnId: "turn-1",
-      })).rejects.toThrow(/only applies to a fork/i);
+        throughTurnId: "turn-missing",
+      })).rejects.toThrow(/finished turn/i);
+    });
+
+    it("generateAutoLaneIdentity avoids colliding with existing or source lane names", async () => {
+      const { service, laneService } = createService();
+      const applyAutoLaneIdentity = vi.fn(async (args: { laneTitle: string; branchFragment: string; temporaryBranch: string }) => ({
+        laneRenameOutcome: "renamed" as const,
+        branchRenameOutcome: "renamed" as const,
+        branchRef: `daex/${args.branchFragment}`,
+      }));
+      (laneService as any).applyAutoLaneIdentity = applyAutoLaneIdentity;
+
+      const result = await service.generateAutoLaneIdentity({
+        laneId: "lane-2",
+        prompt: "Scout Live Research",
+        modelId: "openai/gpt-5.5",
+        fallbackName: "Fork 20261217-0455",
+        temporaryBranch: "ade/12345678",
+        avoidLaneNames: ["Scout Live Research"],
+      });
+
+      expect(result.laneTitle.toLowerCase()).not.toBe("scout live research");
+      expect(applyAutoLaneIdentity).toHaveBeenCalledWith(expect.objectContaining({
+        laneId: "lane-2",
+        expectedLaneName: "Fork 20261217-0455",
+        laneTitle: result.laneTitle,
+      }));
     });
 
     it("seeds local fork history with handoff provenance", async () => {

@@ -273,3 +273,27 @@ export function genericSuffixFromLaneFallbackName(fallbackName: string | null | 
   const chatMatch = normalized.match(/^chat-(\d{8}-\d{6}(?:-[a-z0-9]+)?)/u);
   return chatMatch?.[1] ?? null;
 }
+
+/**
+ * Guarantee a lane title does not collide (case-insensitively) with any name
+ * in `existingNames`. Used when handoff/fork creates a new lane so neither
+ * the placeholder nor a fallback name duplicates the source lane or an active
+ * sibling.
+ */
+export function ensureDistinctLaneName(
+  candidate: string,
+  existingNames: Iterable<string | null | undefined>,
+): string {
+  const base = candidate.trim() || GENERIC_LANE_FALLBACK_TITLE;
+  const taken = new Set<string>();
+  for (const name of existingNames) {
+    const normalized = typeof name === "string" ? name.trim().toLowerCase() : "";
+    if (normalized) taken.add(normalized);
+  }
+  if (!taken.has(base.toLowerCase())) return base;
+  for (let suffix = 2; suffix < 1_000; suffix += 1) {
+    const next = `${base} ${suffix}`;
+    if (!taken.has(next.toLowerCase())) return next;
+  }
+  return `${base} ${globalThis.crypto.randomUUID().slice(0, 4)}`;
+}

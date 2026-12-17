@@ -173,6 +173,7 @@ import {
 import {
   deriveDeterministicLaneNameFromPrompt,
   deriveDeterministicLaneTitleFromPrompt,
+  ensureDistinctLaneName,
   legacyAutoLaneTemporaryBranch,
 } from "../../../shared/laneNameFallback";
 import { isRemoteCallNotSentError, isRemoteOutcomeUnknownError, isRuntimeTransportTimeoutError } from "../../../shared/runtimeErrors";
@@ -207,7 +208,6 @@ import {
 import { filterChatModelIdsForSession } from "../../../shared/chatModelSwitching";
 import { CURSOR_AVAILABLE_MODE_IDS, foldLegacyCursorFastConfigValue } from "../../../shared/cursorModes";
 import { PermissionModePicker, type PermissionModeIconKind, type PermissionModeTone } from "../shared/PermissionModePicker";
-import { LaneIcon } from "../ui/vcsIcons";
 import { cn } from "../ui/cn";
 import {
   CURSOR_CLOUD_MODEL_BLOCKED_MESSAGE,
@@ -343,7 +343,15 @@ import {
 import { isRemoteOrCloudChatSession } from "../../state/cloudTranscriptPrefetch";
 import { ThreadEntityProvider } from "./threadEntities";
 import { useSessionLifecyclePillVisible } from "../work/useSessionLifecycleSnapshot";
-import { listedProjectLanesNow, useForeignSessionLaneId, useLanesForPin, useMachineEntryForBinding } from "../../state/crossMachineLanes";
+import {
+  listedProjectLanesNow,
+  requestCrossMachineLanesForMachine,
+  unionSlotIdForBinding,
+  useForeignSessionLaneId,
+  useLanesForPin,
+  useMachineEntryForBinding,
+} from "../../state/crossMachineLanes";
+import { invalidateLaneReadCache } from "../../lib/laneReadCache";
 import { remoteConnectionMarkNow, useReadRetryOnReconnect, useRemoteConnectionMark, useRemoteTargetReconnecting } from "../../state/projectMachines";
 import { machineIsCloudResting } from "../../state/cloudRestingRows";
 import { resolveAdeCloudDraftModelIds, useCloudModelCatalog } from "../../state/cloudModelCatalog";
@@ -16793,6 +16801,37 @@ function AgentChatPaneContent({
     openLaunchedDraftSession,
   ]);
 
+  const refreshPinnedLanes = useCallback(async (pin?: OpenProjectBinding | null) => {
+    const activeKey = activeProjectBindingKeyRef.current;
+    if (pin && pin.key !== activeKey) {
+      requestCrossMachineLanesForMachine(unionSlotIdForBinding(pin));
+      return;
+    }
+    if (!canRefreshPinnedProject(pin)) return;
+    invalidateLaneReadCache();
+    await refreshLanesStore({ includeStatus: false, includeSnapshots: false, fresh: true }).catch(() => undefined);
+  }, [canRefreshPinnedProject, refreshLanesStore]);
+
+  // Empty-note forks that auto-created a new lane on a foreign machine refine
+  // that lane name on the foreign daemon after the first user message; since
+  // foreign machines do not stream lane-renamed events directly, trigger one
+  // union re-read once that first turn finishes.
+  const pendingForkAutoNamedLaneBySessionRef = useRef(
+    new Map<string, { pin: OpenProjectBinding; sawTurnActive: boolean }>(),
+  );
+  useEffect(() => {
+    if (pendingForkAutoNamedLaneBySessionRef.current.size === 0) return;
+    for (const [sessionId, entry] of pendingForkAutoNamedLaneBySessionRef.current) {
+      if (turnActiveBySession[sessionId]) {
+        entry.sawTurnActive = true;
+        continue;
+      }
+      if (!entry.sawTurnActive) continue;
+      pendingForkAutoNamedLaneBySessionRef.current.delete(sessionId);
+      requestCrossMachineLanesForMachine(unionSlotIdForBinding(entry.pin));
+    }
+  }, [turnActiveBySession]);
+
   // Shared background-naming lifecycle: flag the affected lanes as "naming", ask
   // the backend for a name (it has its own timeout and returns the deterministic
   // fallback on failure, so a no-op result is skipped), apply it via `apply`, then
@@ -16809,6 +16848,7 @@ function AgentChatPaneContent({
     fallbackName: string;
     temporaryBranch?: string;
     attachments?: AgentChatFileRef[];
+    avoidLaneNames?: string[];
     flagLaneIds: string[];
     pin?: OpenProjectBinding | null;
     applySuggestion?: (suggested: string) => Promise<void>;
@@ -16825,6 +16865,7 @@ function AgentChatPaneContent({
         ...(args.provider ? { provider: args.provider } : {}),
         ...(args.temporaryBranch ? { temporaryBranch: args.temporaryBranch } : {}),
         ...(args.attachments?.length ? { attachments: args.attachments.slice(0, 8) } : {}),
+        ...(args.avoidLaneNames?.length ? { avoidLaneNames: args.avoidLaneNames.slice(0, 24) } : {}),
       };
       const suggestLaneName = () => withChatPin(args.pin, (chatPin) => agentChatApiRef.current.generateAutoLaneIdentity(suggestArgs, chatPin));
       const sleep = (ms: number) => new Promise<void>((resolve) => {
@@ -16858,8 +16899,8 @@ function AgentChatPaneContent({
         }
         // Refresh after a renderer-applied suggestion, or unconditionally when
         // the backend owns both the lane title and branch identity mutation.
-        if ((!args.applySuggestion || hasNewSuggestion) && canRefreshPinnedProject(args.pin)) {
-          await refreshLanesStore().catch(() => undefined);
+        if (!args.applySuggestion || hasNewSuggestion) {
+          await refreshPinnedLanes(args.pin);
         }
       } catch (error) {
         console.warn("background lane naming failed; keeping deterministic name", error);
@@ -16867,7 +16908,7 @@ function AgentChatPaneContent({
         for (const id of args.flagLaneIds) setLaneNaming(id, false);
       }
     })();
-  }, [canRefreshPinnedProject, refreshLanesStore]);
+  }, [refreshPinnedLanes]);
 
   // Single auto-created lane: rename it in place to the AI name.
   const startBackgroundLaneNaming = useCallback((args: {
@@ -16879,6 +16920,7 @@ function AgentChatPaneContent({
     fallbackName: string;
     temporaryBranch?: string;
     attachments?: AgentChatFileRef[];
+    avoidLaneNames?: string[];
     pin?: OpenProjectBinding | null;
   }) => {
     runBackgroundLaneNaming({
@@ -18261,12 +18303,13 @@ function AgentChatPaneContent({
     cursorCloudBackfillAttemptedRef.current.add(session.sessionId);
     setCloudHydrateFailed(false);
     const cloudAgentId = session.cursorCloudAgentId;
-    void withChatPin(chatRuntimePinRef.current, (chatPin) => window.ade.ai.cursorCloudOpenChat({
+    const backfillPin = chatRuntimePinRef.current;
+    void withChatPin(backfillPin, (chatPin) => window.ade.ai.cursorCloudOpenChat({
       cloudAgentId,
       laneId: session.laneId,
       sessionId: session.sessionId,
     }, chatPin)).then((result) => {
-      if (result.session) notifySessionCreated(result.session);
+      if (result.session) notifySessionCreated(result.session, backfillPin ? { runtimePin: backfillPin } : undefined);
       loadedHistoryRef.current.delete(session.sessionId);
       void refreshSessions().catch(() => undefined);
     }).catch((error) => {
@@ -18941,44 +18984,65 @@ function AgentChatPaneContent({
     setReplayForkDisclosure(null);
     setHandoffBusy(true);
     setChatActionsOpen(false);
+    let createdAutoLane: LaneSummary | null = null;
+    let handoffSucceeded = false;
     try {
       const resolvedHandoffPermissionMode = handoffNativePermissionMode ?? selectedSession?.permissionMode;
       const trimmedHandoffNote = handoffNote.trim();
-      // Brief handoffs may target another lane (or a freshly created one); fork
-      // always stays in the source lane because provider transcripts are keyed
-      // to the source worktree.
+      const sourceLaneName = handoffLaneSourceLanes.find((lane) => lane.id === sourceLaneId)?.name
+        ?? laneDisplayLabel
+        ?? null;
+      const existingLaneNames = handoffLaneSourceLanes.map((lane) => lane.name);
+      // Both brief and fork handoffs may target another lane or a freshly
+      // created one; forks into a different lane replay the kept transcript
+      // onto a fresh provider thread rooted in the target lane's worktree.
       let resolvedTargetLaneId: string | undefined;
-      if (mode === "brief") {
-        if (isAutoCreateLaneOptionId(handoffTargetLaneId)) {
-          const seed = trimmedHandoffNote || (selectedSession ? chatSessionTitle(selectedSession) : "") || "handoff";
-          const laneName = createDeterministicAutoLaneName(seed, { genericSuffix: autoLaneGenericSuffix() });
-          // The handoff itself is pinned to this chat's machine, so the lane it
-          // targets has to be created there too — a lane made on the tab's
-          // machine is simply unknown to the runtime that runs the handoff.
-          const createdLane = await withChatPin(handoffPin, (chatPin) => window.ade.lanes.create({ name: laneName }, chatPin));
-          resolvedTargetLaneId = createdLane.id;
-          patchHandoffJob({ laneId: createdLane.id, laneName });
-          // Only the bound project's lane store is the one this refresh writes.
-          if (canRefreshPinnedProject(handoffPin)) {
-            await refreshLanesStore().catch(() => {});
-          }
-        } else if (handoffTargetLaneId && handoffTargetLaneId !== sourceLaneId) {
-          resolvedTargetLaneId = handoffTargetLaneId;
-          // Re-home the sidebar placeholder to the lane the new chat will
-          // actually appear in.
-          patchHandoffJob({
-            laneId: handoffTargetLaneId,
-            laneName: handoffLaneSourceLanes.find((lane) => lane.id === handoffTargetLaneId)?.name ?? handoffTargetLaneId,
-          });
-        }
+      let resolvedTargetLaneName = sourceLaneName ?? sourceLaneId;
+      if (isAutoCreateLaneOptionId(handoffTargetLaneId)) {
+        const initialSeed = trimmedHandoffNote
+          ? createDeterministicAutoLaneName(trimmedHandoffNote, { genericSuffix: autoLaneGenericSuffix() })
+          : `${mode === "fork" ? "Fork" : "Handoff"} ${autoLaneGenericSuffix()}`;
+        const laneName = ensureDistinctLaneName(initialSeed, [
+          ...existingLaneNames,
+          ...(sourceLaneName ? [sourceLaneName] : []),
+        ]);
+        // The handoff itself is pinned to this chat's machine, so the lane it
+        // targets has to be created there too — a lane made on the tab's
+        // machine is simply unknown to the runtime that runs the handoff.
+        const createdLane = await withChatPin(handoffPin, (chatPin) => window.ade.lanes.create({
+          name: laneName,
+          autoNamedBranch: true,
+          branchName: legacyAutoLaneTemporaryBranch(),
+        }, chatPin));
+        createdAutoLane = createdLane;
+        resolvedTargetLaneId = createdLane.id;
+        resolvedTargetLaneName = createdLane.name;
+        patchHandoffJob({ laneId: createdLane.id, laneName: createdLane.name });
+        await refreshPinnedLanes(handoffPin);
+      } else if (handoffTargetLaneId && handoffTargetLaneId !== sourceLaneId) {
+        resolvedTargetLaneId = handoffTargetLaneId;
+        resolvedTargetLaneName = handoffLaneSourceLanes.find((lane) => lane.id === handoffTargetLaneId)?.name ?? handoffTargetLaneId;
+        // Re-home the sidebar placeholder to the lane the new chat will
+        // actually appear in.
+        patchHandoffJob({
+          laneId: handoffTargetLaneId,
+          laneName: resolvedTargetLaneName,
+        });
       }
       const result = await withChatPin(chatApiPin(handoffPin, isBoundScopePaneRef.current), (chatPin) => agentChatApiRef.current.handoff({
         sourceSessionId: selectedSessionId,
         targetModelId: handoffModelId,
         mode,
         ...(resolvedTargetLaneId ? { targetLaneId: resolvedTargetLaneId } : {}),
+        ...(createdAutoLane
+          ? {
+              autoNamedTargetLane: true,
+              targetLaneExpectedName: createdAutoLane.name,
+              targetLaneTemporaryBranch: createdAutoLane.branchRef,
+            }
+          : {}),
         ...(trimmedHandoffNote ? { handoffNote: trimmedHandoffNote } : {}),
-        ...(mode === "fork" && handoffForkPoint ? { throughTurnId: handoffForkPoint.turnId } : {}),
+        ...(handoffForkPoint ? { throughTurnId: handoffForkPoint.turnId } : {}),
         reasoningEffort: handoffReasoningEffort,
         ...(handoffTargetProvider === "codex" || handoffTargetProvider === "opencode"
           ? { fastMode: fastModeAllowedForComposer && handoffFastMode }
@@ -19002,8 +19066,42 @@ function AgentChatPaneContent({
         cursorModeId: handoffCursorModeId,
         cursorConfigValues: handoffCursorConfigValues,
       }, chatPin));
+      handoffSucceeded = true;
       setReplayForkDisclosure(result.replayFork?.truncated ? result.replayFork : null);
-      notifySessionCreated(result.session, { source: "handoff" });
+      notifySessionCreated(result.session, {
+        source: "handoff",
+        ...(handoffPin ? { runtimePin: handoffPin } : {}),
+        ...(resolvedTargetLaneName ? { laneName: resolvedTargetLaneName } : {}),
+      });
+      if (createdAutoLane) {
+        const namingPrompt = result.laneNamingPrompt?.trim()
+          || trimmedHandoffNote
+          || (!handoffForkPoint && selectedSession ? chatSessionTitle(selectedSession).trim() : "");
+        const avoidLaneNames = Array.from(new Set([
+          ...(sourceLaneName ? [sourceLaneName] : []),
+          ...existingLaneNames,
+        ].map((entry) => entry.trim()).filter(Boolean)));
+        if (namingPrompt) {
+          const targetNamingModelId = result.session.modelId ?? handoffModelId;
+          startBackgroundLaneNaming({
+            laneId: createdAutoLane.id,
+            prompt: namingPrompt,
+            modelId: targetNamingModelId,
+            chatModelId: targetNamingModelId,
+            provider: result.session.provider,
+            fallbackName: createdAutoLane.name,
+            temporaryBranch: createdAutoLane.branchRef,
+            avoidLaneNames,
+            pin: handoffPin,
+          });
+        }
+        if (mode === "fork" && !trimmedHandoffNote && handoffPin && handoffPin.key !== activeProjectBindingKeyRef.current) {
+          pendingForkAutoNamedLaneBySessionRef.current.set(result.session.id, {
+            pin: handoffPin,
+            sawTurnActive: false,
+          });
+        }
+      }
       setHandoffNote("");
       setHandoffForkPoint(null);
       setLocalHandoffOpen(false);
@@ -19019,6 +19117,13 @@ function AgentChatPaneContent({
       // request timeout) — daemon-internal errors also say "timed out after Nms"
       // but those are real failures that must surface as errors.
       const isTransportTimeout = isRuntimeTransportTimeoutError(handoffError);
+      if (createdAutoLane && !handoffSucceeded && !isTransportTimeout) {
+        const orphanLaneId = createdAutoLane.id;
+        await withChatPin(handoffPin, (chatPin) => window.ade.lanes.delete({ laneId: orphanLaneId, force: true }, chatPin)).catch((cleanupError: unknown) => {
+          console.warn("handoff auto-created lane cleanup failed", cleanupError);
+        });
+        void refreshPinnedLanes(handoffPin);
+      }
       const message = isTransportTimeout
         ? `The handoff is taking longer than expected. ${BRAND.NAME} is still finishing it in the background — if it completes, the new chat will appear in the session list.`
         : rawMessage;
@@ -19045,7 +19150,6 @@ function AgentChatPaneContent({
       setHandoffBusy(false);
     }
   }, [
-    canRefreshPinnedProject,
     canShowHandoff,
     handoffBlocked,
     handoffBusy,
@@ -19073,11 +19177,12 @@ function AgentChatPaneContent({
     laneDisplayLabel,
     laneId,
     notifySessionCreated,
-    refreshLanesStore,
+    refreshPinnedLanes,
     refreshSessions,
     selectedSession,
     selectedSessionId,
     setHandoffLaunchJobs,
+    startBackgroundLaneNaming,
   ]);
 
   const handleDeleteSelectedChat = useCallback(async () => {
@@ -19255,7 +19360,13 @@ function AgentChatPaneContent({
       ).catch(() => null);
       if (!planHandoffSourceIsCurrent(sourceSessionId, pin, projectBindingKey)) return;
       if (summary) {
-        notifySessionCreated(sessionFromSummary(summary), { source: "handoff", runtimePin: pin });
+        const resolvedLaneName = handoffLaneSourceLanes.find((lane) => lane.id === summary.laneId)?.name
+          ?? (summary.laneId === sourceLaneId ? laneDisplayLabel : undefined);
+        notifySessionCreated(sessionFromSummary(summary), {
+          source: "handoff",
+          runtimePin: pin,
+          ...(resolvedLaneName ? { laneName: resolvedLaneName } : {}),
+        });
         return;
       }
     }
@@ -23837,19 +23948,27 @@ function AgentChatPaneContent({
   }, [readVisibleTranscript]);
   const continueSwitchInNewThread = useCallback(async (): Promise<string | null> => {
     if (!selectedSessionId || !selectedSessionModelId) return `${BRAND.NAME} could not tell this chat's model.`;
+    const switchPin = chatRuntimePinRef.current;
     const note = lastParentUserText();
     // A brief hand-off: the new chat gets the history as text, then the message.
-    const result = await withChatPin(chatApiPin(chatRuntimePinRef.current, isBoundScopePaneRef.current), (chatPin) => agentChatApiRef.current.handoff({
+    const result = await withChatPin(chatApiPin(switchPin, isBoundScopePaneRef.current), (chatPin) => agentChatApiRef.current.handoff({
       sourceSessionId: selectedSessionId,
       targetModelId: selectedSessionModelId,
       mode: "brief",
       ...(note ? { handoffNote: note } : {}),
     }, chatPin));
-    notifySessionCreated(result.session, { source: "handoff" });
+    const resolvedLaneName = handoffLaneSourceLanes.find((lane) => lane.id === result.session.laneId)?.name
+      ?? laneDisplayLabel
+      ?? undefined;
+    notifySessionCreated(result.session, {
+      source: "handoff",
+      ...(switchPin ? { runtimePin: switchPin } : {}),
+      ...(resolvedLaneName ? { laneName: resolvedLaneName } : {}),
+    });
     invalidateCurrentChatSessionList();
     void refreshSessions({ force: true }).catch(() => {});
     return null;
-  }, [invalidateCurrentChatSessionList, lastParentUserText, notifySessionCreated, refreshSessions, selectedSessionId, selectedSessionModelId]);
+  }, [handoffLaneSourceLanes, invalidateCurrentChatSessionList, laneDisplayLabel, lastParentUserText, notifySessionCreated, refreshSessions, selectedSessionId, selectedSessionModelId]);
   const changeSwitchBack = useCallback(async (): Promise<string | null> => {
     const instanceId = accountSwitchShown?.notice.from?.instanceId;
     if (!selectedSessionId || !instanceId) return `${BRAND.NAME} could not tell the account to change back to.`;
@@ -24251,12 +24370,18 @@ function AgentChatPaneContent({
   const handoffTurnGate = turnActive || selectedSessionAwaitingInput;
   handoffTurnGateRef.current = handoffTurnGate;
   const handoffSourceProviderLabel = handoffProviderDisplayName(selectedSession?.provider);
+  const handoffSourceLaneId = selectedSession?.laneId ?? laneId ?? "";
+  const handoffTargetsDifferentLane = Boolean(
+    handoffTargetLaneId && handoffTargetLaneId !== handoffSourceLaneId,
+  );
   // The fork mechanics, for the mode hint's tooltip; the visible hint stays one line.
   const handoffForkCopy = useMemo(() => ({
-    tooltip: handoffForkReplaysTranscript
-      ? `${handoffSourceProviderLabel} threads can't be resumed twice, so every model starts a new chat with the full transcript replayed. Oldest turns drop only if it exceeds the model's context.`
-      : `Same-family models use ${handoffSourceProviderLabel}'s native fork; any other model replays the full transcript. Oldest turns drop only if it exceeds the model's context.`,
-  }), [handoffForkReplaysTranscript, handoffSourceProviderLabel]);
+    tooltip: handoffTargetsDifferentLane
+      ? "Forking into another or new lane replays the kept transcript onto a fresh chat in that lane's worktree. Oldest turns drop only if it exceeds the model's context."
+      : handoffForkReplaysTranscript
+        ? `${handoffSourceProviderLabel} threads can't be resumed twice, so every model starts a new chat with the full transcript replayed. Oldest turns drop only if it exceeds the model's context.`
+        : `Same-family models use ${handoffSourceProviderLabel}'s native fork; any other model replays the full transcript. Oldest turns drop only if it exceeds the model's context.`,
+  }), [handoffForkReplaysTranscript, handoffSourceProviderLabel, handoffTargetsDifferentLane]);
 
   // Handlers for the message list, stable across pane renders. The pane
   // re-renders several times a second while idle (session, usage and runtime
@@ -25221,8 +25346,16 @@ function AgentChatPaneContent({
   const handoffModeHint = handoffForkTabDisabled
     ? `${handoffSourceProviderLabel} can't fork history; send a brief.`
     : handoffLocalModeEffective === "fork"
-      ? (handoffForkPoint ? "Copies the chat up to the picked turn." : "Copies the whole chat; oldest turns may drop to fit the model.")
-      : "Starts fresh from a summary. Any model, any lane.";
+      ? handoffForkPoint
+        ? (handoffTargetsDifferentLane
+          ? "Replays the chat up to the picked turn into the chosen lane."
+          : "Copies the chat up to the picked turn.")
+        : handoffTargetsDifferentLane
+          ? "Replays the chat into the chosen lane; oldest turns may drop to fit."
+          : "Copies the whole chat; oldest turns may drop to fit the model."
+      : handoffForkPoint
+        ? "Summarizes the chat up to the picked turn. Any model, any lane."
+        : "Starts fresh from a summary. Any model, any lane.";
   const handoffLocalView = (
     <div data-testid="handoff-local" className="flex h-full min-h-0 flex-col">
       <div className="flex shrink-0 items-center justify-between gap-3 border-b border-fg/[0.06] px-4 py-3">
@@ -25292,7 +25425,7 @@ function AgentChatPaneContent({
             </span>
           </div>
         </HandoffFormRow>
-        {handoffLocalModeEffective === "fork" && handoffForkPoint ? (
+        {handoffForkPoint ? (
           <Banner
             model={{
               id: "handoff-fork-point",
@@ -25337,27 +25470,15 @@ function AgentChatPaneContent({
             {handoffPermissionControls}
           </div>
         </HandoffFormRow>
-        {handoffLocalModeEffective === "fork" && laneId ? (
-          // A fork stays in this chat's lane; shown so the destination is never a guess.
-          <HandoffFormRow label="Lane">
-            <div className="flex h-8 min-w-0 items-center gap-2 rounded-md border border-fg/[0.06] bg-fg/[0.02] px-2.5 font-sans text-[11px] text-fg/78">
-              <LaneIcon size={12} className="shrink-0 text-muted-fg/60" />
-              <span className="min-w-0 truncate">{laneDisplayLabel}</span>
-              <span className="shrink-0 whitespace-nowrap text-muted-fg/50">· this lane</span>
-            </div>
-          </HandoffFormRow>
-        ) : null}
-        {handoffLocalModeEffective === "brief" ? (
-          <HandoffFormRow label="Lane">
-            <LaneCombobox
-              lanes={handoffLaneOptions}
-              value={handoffTargetLaneId || laneId || ""}
-              onChange={setHandoffTargetLaneId}
-              fullWidth
-              aria-label="Destination lane for handoff"
-            />
-          </HandoffFormRow>
-        ) : null}
+        <HandoffFormRow label="Lane">
+          <LaneCombobox
+            lanes={handoffLaneOptions}
+            value={handoffTargetLaneId || laneId || ""}
+            onChange={setHandoffTargetLaneId}
+            fullWidth
+            aria-label="Destination lane for handoff"
+          />
+        </HandoffFormRow>
         {handoffNoteField}
         {localHandoffError ? (
           <Banner
