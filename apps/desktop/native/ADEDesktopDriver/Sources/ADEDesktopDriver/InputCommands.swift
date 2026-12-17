@@ -375,13 +375,13 @@ extension DriverRuntime {
         let holdCursor = payload["holdCursor"]?.boolValue ?? false
         if holdCursor { realInput.beginCursorHold(laneId: laneId) }
         let restoreCursor = !holdCursor
+            && !realInput.isHoldingCursor(laneId: laneId)
+            && (payload["restoreCursor"]?.boolValue ?? false)
         // Human takeover from Desktop/Web/iOS sends `restoreCursor: true` or
         // `holdCursor: true` while DAEX Electron remains frontmost so DOM key
         // events reach the Screen pane; `postToPid` intentionally delivers to
         // the lane window without stealing macOS activation.
         let isHumanTakeover = (payload["restoreCursor"]?.boolValue ?? false) || holdCursor
-            && !realInput.isHoldingCursor(laneId: laneId)
-            && (payload["restoreCursor"]?.boolValue ?? false)
         var resolvedIndex: JSONValue = .null
         // Every real event is a global `CGEvent`: the window server delivers it
         // wherever the coordinate points, including the user's own screen. So

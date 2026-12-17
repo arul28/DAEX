@@ -212,6 +212,24 @@ export type ObservedHandleBinding = {
   timeOrigin?: number | null;
 };
 
+/** Serializes an `ObservedHandleBinding` for atomic in-page pre-mutation verification inside `AGENT_DOM_COLLECTOR_FUNCTION`. */
+export function observedTargetBindingForCollector(observed: ObservedHandleBinding | null) {
+  if (!observed) return undefined;
+  return {
+    url: observed.url ?? null,
+    timeOrigin: typeof observed.timeOrigin === "number" && Number.isFinite(observed.timeOrigin) ? observed.timeOrigin : null,
+    tagName: observed.element.tagName ?? null,
+    role: observed.element.role ?? null,
+    testId: observed.element.testId ?? null,
+    href: observed.element.href ?? null,
+    label: observed.element.label ?? null,
+    text: observed.element.text ?? null,
+    context: observed.element.context ?? null,
+    framePath: observed.element.framePath ?? [],
+    shadowPath: observed.element.shadowPath ?? [],
+  };
+}
+
 /**
  * Shared target-identity and reachability guard for browser and App Control
  * actions. Enforces document binding (`url` + `timeOrigin`), element identity
@@ -1156,6 +1174,33 @@ function(inputArg) {
   const inputState = inputProbeSalt
     ? privateInputStateFor(resolveEditableNode(target) || deepActiveElement(), inputProbeSalt)
     : undefined;
+  const preDescribedTarget = target ? describe(target, 0, targetContext) : null;
+  const expectedTarget = input.expectedTarget && typeof input.expectedTarget === "object" ? input.expectedTarget : null;
+  if (preDescribedTarget && expectedTarget) {
+    if (expectedTarget.url && snapshot.url && expectedTarget.url !== snapshot.url) {
+      return { snapshot, target: preDescribedTarget, error: "The observed page URL changed since this handle was captured. Observe again before acting." };
+    }
+    if (
+      typeof expectedTarget.timeOrigin === "number"
+      && Number.isFinite(expectedTarget.timeOrigin)
+      && typeof snapshot.timeOrigin === "number"
+      && Number.isFinite(snapshot.timeOrigin)
+      && expectedTarget.timeOrigin !== snapshot.timeOrigin
+    ) {
+      return { snapshot, target: preDescribedTarget, error: "The observed document reloaded since this handle was captured. Observe again before acting." };
+    }
+    const normStr = (value) => (typeof value === "string" && value.trim() ? value.trim() : null);
+    const baseKeys = ["tagName", "role", "testId", "href", "label", "text"];
+    const changed = baseKeys.some((key) => normStr(expectedTarget[key]) !== normStr(preDescribedTarget[key]))
+      || JSON.stringify(expectedTarget.framePath || []) !== JSON.stringify(preDescribedTarget.framePath || [])
+      || JSON.stringify(expectedTarget.shadowPath || []) !== JSON.stringify(preDescribedTarget.shadowPath || []);
+    if (changed) {
+      return { snapshot, target: preDescribedTarget, error: "The observed control changed. Observe again before acting." };
+    }
+    if (normStr(expectedTarget.context) !== normStr(preDescribedTarget.context)) {
+      return { snapshot, target: preDescribedTarget, error: "The observed control's row or container context changed (recycled or reordered item). Observe again before acting." };
+    }
+  }
   if (target && shouldFocus) {
     const editableNode = resolveEditableNode(target);
     const editable = Boolean(editableNode);
@@ -1182,13 +1227,14 @@ function(inputArg) {
       }
     }
   }
-  const describedTarget = target ? describe(target, 0, targetContext) : null;
+  const describedTarget = target ? (shouldFocus && shouldClear ? describe(target, 0, targetContext) : (preDescribedTarget || describe(target, 0, targetContext))) : null;
   const reachability = describedTarget ? targetReachability(target, targetContext) : null;
   return {
     readyState: document.readyState,
     snapshot,
     viewportMetrics,
     target: describedTarget,
+    ...(shouldClear && preDescribedTarget ? { preClearTarget: preDescribedTarget } : {}),
     // What the locate itself did before any input was sent: it may have
     // focused the target and scrolled it into view. The action-effect check
     // reads these so neither counts as the action's effect.

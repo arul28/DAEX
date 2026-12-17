@@ -610,7 +610,8 @@ inline std::optional<StageCommand> ParseStageCommand(const std::string& line) {
     auto strokes = StrokesOf(f);
     if (!has_id || !strokes) return std::nullopt;
     c.strokes = std::move(*strokes);
-    c.stroke_width = std::clamp(f.Number("strokeWidth").value_or(4.0), 1.5, 24.0);
+    const double raw_width = f.Number("width").value_or(f.Number("strokeWidth").value_or(4.0));
+    c.stroke_width = std::clamp(raw_width, 1.5, 24.0);
     return c;
   }
   if (c.type == "ripple") return c.at ? std::optional<StageCommand>(c) : std::nullopt;

@@ -36,6 +36,7 @@ import {
   agentWaitPollIntervalMs,
   isWindowCloseKeyEvents,
   keyEventsForAgentInput,
+  observedTargetBindingForCollector,
   parseObservationElementHandle,
   sanitizeObservationPathSegment,
   verifyAgentElementTarget,
@@ -528,54 +529,29 @@ export function createAppControlAgentActions<TClient extends AppControlAgentCdpC
     }
     const { locate, observed } = await elementLocatorForInput(session, input);
     if (options.focus || options.clear) await checkDispatch(client, input);
-    if (observed && !options.pointer && (options.focus || options.clear)) {
-      // Verify handle identity (URL, timeOrigin, attributes, row context) before
-      // mutating focus or clearing an input on a recycled row.
-      const precheck = await evaluateAgentDom(client, {
-        maxElements: normalizeObservationMaxElements(input.maxElements),
-        locate,
-      });
-      const preError = stringOrNull(precheck.error);
-      if (preError) throw new Error(preError);
-      const preTarget = normalizeElementWithContext(precheck.target);
-      if (!preTarget) throw new Error("No matching App Control element was found.");
-      const preSnap = isRecord(precheck.snapshot) ? precheck.snapshot : {};
-      verifyAgentElementTarget(observed, preTarget, {
-        pointer: false,
-        currentUrl: stringOrNull(preSnap.url),
-        currentTimeOrigin: typeof preSnap.timeOrigin === "number" ? preSnap.timeOrigin : null,
-      });
-      if (preTarget.disabled) throw new Error("Matching App Control element is disabled.");
-    }
+    const expectedTarget = observedTargetBindingForCollector(observed);
     const result = await evaluateAgentDom(client, {
       maxElements: normalizeObservationMaxElements(input.maxElements),
       ...(options.pointer ? { pointer: true } : options.focus ? { focus: true } : {}),
       ...(options.select ? { select: true } : {}),
       ...(options.clear ? { clear: true } : {}),
       ...(options.editableRequired ? { editableRequired: true } : {}),
+      ...(expectedTarget ? { expectedTarget } : {}),
       locate,
     });
     const error = stringOrNull(result.error);
     if (error) throw new Error(error);
     const target = normalizeElementWithContext(result.target);
     if (!target) throw new Error("No matching App Control element was found.");
+    const verifiedTarget = normalizeElementWithContext(result.preClearTarget) ?? target;
     const snapRecord = isRecord(result.snapshot) ? result.snapshot : {};
-    if (!options.clear) {
-      verifyAgentElementTarget(observed, target, {
-        pointer: options.pointer === true,
-        reachable: result.targetReachable,
-        blocker: stringOrNull(result.targetBlocker),
-        currentUrl: stringOrNull(snapRecord.url),
-        currentTimeOrigin: typeof snapRecord.timeOrigin === "number" ? snapRecord.timeOrigin : null,
-      });
-    } else if (observed) {
-      const postUrl = stringOrNull(snapRecord.url);
-      const postOrigin = typeof snapRecord.timeOrigin === "number" ? snapRecord.timeOrigin : null;
-      if ((observed.url && postUrl && observed.url !== postUrl)
-          || (observed.timeOrigin != null && postOrigin != null && observed.timeOrigin !== postOrigin)) {
-        throw new Error("The page navigated before the action ran. Observe again before acting.");
-      }
-    }
+    verifyAgentElementTarget(observed, verifiedTarget, {
+      pointer: options.pointer === true,
+      reachable: result.targetReachable,
+      blocker: stringOrNull(result.targetBlocker),
+      currentUrl: stringOrNull(snapRecord.url),
+      currentTimeOrigin: typeof snapRecord.timeOrigin === "number" ? snapRecord.timeOrigin : null,
+    });
     if (target.disabled) throw new Error("Matching App Control element is disabled.");
     noteAgentActionBaseline(tracker, result);
     noteAgentActionResolved(tracker, target, input.handle);

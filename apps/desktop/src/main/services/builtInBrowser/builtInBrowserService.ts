@@ -175,6 +175,7 @@ import {
   agentWaitPollIntervalMs,
   isWindowCloseKeyEvents,
   keyEventsForAgentInput,
+  observedTargetBindingForCollector,
   parseObservationElementHandle,
   sanitizeObservationPathSegment,
   verifyAgentElementTarget,
@@ -9623,26 +9624,7 @@ function createBuiltInBrowserWindowService(args: {
     const tracker = actionEffectTrackers.get(tab)?.tracker;
     const { locate, observed } = await elementLocatorForInput(tab, input);
     await checkDispatch(tab, input);
-    if (observed) {
-      // Verify handle identity (URL, timeOrigin, attributes, row context) before
-      // mutating focus or clearing an input on a recycled row.
-      const precheck = await evaluateBrowserDom(tab.webContents, {
-        maxElements: normalizeObservationMaxElements(input.maxElements),
-        locate,
-      });
-      const preRecord = isRecord(precheck) ? precheck : {};
-      const preError = stringOrNull(preRecord.error);
-      if (preError) throw new Error(preError);
-      const preTarget = normalizeElementWithContext(preRecord.target);
-      if (!preTarget) throw new Error("No matching browser element was found.");
-      const preSnap = isRecord(preRecord.snapshot) ? preRecord.snapshot : {};
-      verifyAgentElementTarget(observed, preTarget, {
-        pointer: false,
-        currentUrl: stringOrNull(preSnap.url),
-        currentTimeOrigin: typeof preSnap.timeOrigin === "number" ? preSnap.timeOrigin : null,
-      });
-      if (preTarget.disabled) throw new Error("Matching browser element is disabled.");
-    }
+    const expectedTarget = observedTargetBindingForCollector(observed);
     const result = await evaluateBrowserDom(tab.webContents, {
       maxElements: normalizeObservationMaxElements(input.maxElements),
       focus: true,
@@ -9650,6 +9632,7 @@ function createBuiltInBrowserWindowService(args: {
       clear: options.clear === true,
       editableRequired: options.clear === true,
       locate,
+      ...(expectedTarget ? { expectedTarget } : {}),
       ...(tracker?.inputProbeSalt ? { inputProbeSalt: tracker.inputProbeSalt } : {}),
     });
     const record = isRecord(result) ? result : {};
@@ -9657,23 +9640,13 @@ function createBuiltInBrowserWindowService(args: {
     if (error) throw new Error(error);
     const target = normalizeElementWithContext(record.target);
     if (!target) throw new Error("No matching browser element was found.");
+    const verifiedTarget = normalizeElementWithContext(record.preClearTarget) ?? target;
     const snapshotRecord = isRecord(record.snapshot) ? record.snapshot : {};
-    if (!options.clear) {
-      verifyAgentElementTarget(observed, target, {
-        pointer: false,
-        currentUrl: stringOrNull(snapshotRecord.url),
-        currentTimeOrigin: typeof snapshotRecord.timeOrigin === "number" ? snapshotRecord.timeOrigin : null,
-      });
-    } else if (observed) {
-      // Identity was verified in the read-only precheck right before `clear: true`;
-      // only check that no navigation occurred (clearing intentionally empties text).
-      const postUrl = stringOrNull(snapshotRecord.url);
-      const postOrigin = typeof snapshotRecord.timeOrigin === "number" ? snapshotRecord.timeOrigin : null;
-      if ((observed.url && postUrl && observed.url !== postUrl)
-          || (observed.timeOrigin != null && postOrigin != null && observed.timeOrigin !== postOrigin)) {
-        throw new Error("The page navigated before the action ran. Observe again before acting.");
-      }
-    }
+    verifyAgentElementTarget(observed, verifiedTarget, {
+      pointer: false,
+      currentUrl: stringOrNull(snapshotRecord.url),
+      currentTimeOrigin: typeof snapshotRecord.timeOrigin === "number" ? snapshotRecord.timeOrigin : null,
+    });
     if (target.disabled) throw new Error("Matching browser element is disabled.");
     noteAgentActionBaseline(tracker, record);
     noteAgentActionResolved(tracker, target, input.handle);

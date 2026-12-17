@@ -3401,14 +3401,25 @@ describe("createBuiltInBrowserService — runaway tab flood isolation & backpres
       if (method === "Input.dispatchKeyEvent") keysDispatched += 1;
       if (method !== "Runtime.evaluate") return {};
       const expr = String(params?.expression ?? "");
-      if (expr.includes('"clear":true')) clearCalls += 1;
       if (expr.includes('el.localName === "textarea"')) return { result: { value: true } };
+      // Mirror AGENT_DOM_COLLECTOR_FUNCTION's atomic pre-clear expectedTarget guard.
+      const payloadMatch = expr.match(/\)\((\{[\s\S]*\})\)$/);
+      const payload = payloadMatch ? (JSON.parse(payloadMatch[1]!) as { clear?: boolean; expectedTarget?: { context?: string | null; timeOrigin?: number | null } }) : {};
+      const exp = payload.expectedTarget;
+      const current = targetEl();
+      if (exp && typeof exp.timeOrigin === "number" && exp.timeOrigin !== docTimeOrigin) {
+        return { result: { value: { snapshot: { url, timeOrigin: docTimeOrigin, viewport: { x: 0, y: 0, width: 800, height: 600 }, elements: [current] }, target: current, error: "The observed document reloaded since this handle was captured. Observe again before acting." } } };
+      }
+      if (exp && (exp.context ?? null) !== (current.context ?? null)) {
+        return { result: { value: { snapshot: { url, timeOrigin: docTimeOrigin, viewport: { x: 0, y: 0, width: 800, height: 600 }, elements: [current] }, target: current, error: "The observed control's row or container context changed (recycled or reordered item). Observe again before acting." } } };
+      }
+      if (payload.clear) clearCalls += 1;
       return {
         result: {
           value: {
-            snapshot: { url, timeOrigin: docTimeOrigin, viewport: { x: 0, y: 0, width: 800, height: 600 }, elements: [targetEl()] },
+            snapshot: { url, timeOrigin: docTimeOrigin, viewport: { x: 0, y: 0, width: 800, height: 600 }, elements: [current] },
             viewportMetrics: { width: 800, devicePixelRatio: 2 },
-            target: targetEl(),
+            target: current,
             targetReachable: reachable,
             targetBlocker: blocker,
           },

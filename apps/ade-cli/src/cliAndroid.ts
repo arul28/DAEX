@@ -245,7 +245,7 @@ const ANDROID_VERB_FLAGS: Readonly<Record<string, readonly string[]>> = {
   "find-element": [...ANDROID_QUERY_FLAGS],
   "tap-element": [...ANDROID_QUERY_FLAGS, "--hold-ms"],
   "fill-element": [...ANDROID_QUERY_FLAGS, "--value", "--no-focus"],
-  "scroll-to": [...ANDROID_QUERY_FLAGS, "--max-scrolls"],
+  "scroll-to": [...ANDROID_QUERY_FLAGS, "--max-scrolls", "--max-steps"],
   "wait-for-element": [...ANDROID_QUERY_FLAGS, "--timeout-ms", "--gone"],
   "assert-visible": [...ANDROID_QUERY_FLAGS],
   log: ["--package", "--level", "--since", "--lines"],
