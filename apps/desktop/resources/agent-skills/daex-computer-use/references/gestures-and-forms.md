@@ -7,7 +7,7 @@
 daex screen click obs-a1b2:e:3 --text
 daex screen click --text "Sign in" --text
 
-# By point (global points by default; --local for screenshot pixel coords)
+# By point (global points by default; --local for full-display screenshot coords — see Coordinate rules below for --window crops)
 daex screen click --x 900 --y 420 --text
 daex screen click --x 300 --y 200 --local --text
 daex screen click --x 900 --y 420 --right --text       # context menu; --double for double-click
