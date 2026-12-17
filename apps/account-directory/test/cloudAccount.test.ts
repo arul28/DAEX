@@ -3079,7 +3079,6 @@ describe("ADE Cloud earned hours, referrals and the free plan per computer", () 
 
     expect([inner, outer]).toMatchObject([{ result: "accepted", promo: { code: "SHIPIOS", milli: 30_000, state: "pending" } }, { refused: "code_used_up" }]);
     expect(uses()).toEqual([{ user_id: OTHER, code: "SHIPIOS", state: "pending" }]);
-    // The owner's switch, flipped between the read and the write.
     landBefore(/insert into cloud_promo_redemptions/, async () => harness.exec("update cloud_promo_codes set enabled = 0 where code = 'CLOUDMAC'"));
     expect(await redeem(OWNER, "CLOUDMAC")).toEqual({ refused: "code_ended" });
     expect(uses()).toHaveLength(1);
@@ -3128,16 +3127,17 @@ describe("ADE Cloud earned hours, referrals and the free plan per computer", () 
     vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input instanceof Request ? input.url : input);
       if (!url.startsWith(`${CLERK}/users/`)) return inner(input, init);
+      if (url.endsWith("/user_promo_dateless")) return Response.json({ id: "user_promo_dateless" });
       return signedUpAt == null ? new Response("{}", { status: 503 }) : Response.json({ id: decodeURIComponent(url.slice(`${CLERK}/users/`.length)), created_at: signedUpAt });
     });
     // Accounts of this test's own: after a date it can't read, the server asks Clerk again only 10 minutes later.
-    const [old, fresh, unread] = ["user_promo_old", "user_promo_fresh", "user_promo_unread"];
+    const [old, fresh, unread, dateless] = ["user_promo_old", "user_promo_fresh", "user_promo_unread", "user_promo_dateless"];
     // Every account's DAEX Cloud row is a day old; only the sign-up date differs.
-    for (const user of [old, fresh, unread]) seedNew(user);
+    for (const user of [old, fresh, unread, dateless]) seedNew(user);
     // Tokens are checked against the real time, so they are made at it.
     const testClock = clock;
     clock = performance.timeOrigin + performance.now();
-    for (const user of [old, fresh, unread]) tokens[user] = await mintToken({ sub: user });
+    for (const user of [old, fresh, unread, dateless]) tokens[user] = await mintToken({ sub: user });
     clock = testClock;
 
     signedUpAt = clock - 30 * DAY;
@@ -3149,36 +3149,43 @@ describe("ADE Cloud earned hours, referrals and the free plan per computer", () 
     // The sign-up date can't be read: no answer yet, so the app keeps the code and nothing is written.
     signedUpAt = null;
     expect(await (await harness.send(unread, "GET", "/cloud/referrals")).json()).toMatchObject({ canEnterCode: false, enterCodeUntil: null });
-    for (const code of ["SHIPIOS", invite]) expect((await harness.send(unread, "POST", "/cloud/referrals/redeem", { code })).status).toBe(503);
+    // An answer from Clerk without the date reads the same.
+    for (const [user, code] of [[unread, "SHIPIOS"], [unread, invite], [dateless, "SHIPIOS"], [dateless, invite]]) expect((await harness.send(user!, "POST", "/cloud/referrals/redeem", { code })).status).toBe(503);
     expect(harness.rows("select 1 from cloud_referrals")).toEqual([]);
     expect(uses()).toEqual([{ user_id: fresh, code: "SHIPIOS", state: "pending" }]);
+  });
+
+  it("a free-plan refusal that lands while a promo code is being paid keeps the credits out", async () => {
+    seedNew(OWNER);
+    await redeem(OWNER, "SHIPIOS");
+    seedComputer(harness, { instance_id: "used", user_id: OWNER });
+    landBefore(/update cloud_promo_redemptions set state = 'paid'/, async () => harness.exec("update cloud_accounts set free_refused_at = ? where user_id = ?", NOW, OWNER));
+    await stateOf();
+    expect([uses(), grants(OWNER)]).toEqual([[{ user_id: OWNER, code: "SHIPIOS", state: "refused" }], []]);
   });
 
   it("a computer's promo credits go to one account, also after that account is deleted", async () => {
     for (const user of [OWNER, OTHER]) seedNew(user, { plan: "paid", paid_plan: "plus", included_milli: 300_000, stripe_status: "active" });
     // Accepted before the server saw the second account on the shared computer.
-    await redeem(OTHER, "SHIPIOS");
-    await redeem(OWNER, "SHIPIOS");
+    for (const user of [OTHER, OWNER]) await redeem(user, "SHIPIOS");
     for (const user of [OWNER, OTHER]) {
       harness.insert("cloud_account_computers", { user_id: user, computer_hash: "shared", first_seen_at: NOW });
       seedComputer(harness, { instance_id: `used-${user}`, user_id: user });
     }
-    await stateOf(OWNER);
-    await stateOf(OTHER);
+    for (const user of [OWNER, OTHER]) await stateOf(user);
     expect(uses()).toEqual([{ user_id: OTHER, code: "SHIPIOS", state: "refused" }, { user_id: OWNER, code: "SHIPIOS", state: "paid" }].sort((a, b) => (a.user_id < b.user_id ? -1 : 1)));
     expect(grants(OTHER)).toEqual([]);
     // A computer the paid account is first seen on only later (a web sign-up sends none) is its own too.
     const late = from("c".repeat(64));
-    await harness.send(OWNER, "GET", "/cloud/account", undefined, late);
+    await stateOf(OWNER, late);
 
     await deleteCloudAccount({ ...harness.env, PUSH_RELAY_URL: "https://relay.test", DIRECTORY_AUTH_SECRET: "directory-secret", ACTIVITY_RELAY: { fetch: async () => new Response(JSON.stringify({ ok: true }), { status: 200 }) } } as never, OWNER);
-    const again = NEWCOMER;
-    seedNew(again);
-    harness.insert("cloud_account_computers", { user_id: again, computer_hash: "shared", first_seen_at: NOW });
-    expect(await (await harness.send(again, "GET", "/cloud/referrals")).json()).toMatchObject({ canEnterCode: false });
-    expect(await redeem(again, "SHIPIOS")).toEqual({ refused: "computer_used" });
-    harness.exec("delete from cloud_account_computers where user_id = ?", again);
-    expect(await (await harness.send(again, "GET", "/cloud/referrals", undefined, late)).json()).toMatchObject({ canEnterCode: false });
+    seedNew(NEWCOMER);
+    harness.insert("cloud_account_computers", { user_id: NEWCOMER, computer_hash: "shared", first_seen_at: NOW });
+    expect(await (await harness.send(NEWCOMER, "GET", "/cloud/referrals")).json()).toMatchObject({ canEnterCode: false });
+    expect(await redeem(NEWCOMER, "SHIPIOS")).toEqual({ refused: "computer_used" });
+    harness.exec("delete from cloud_account_computers where user_id = ?", NEWCOMER);
+    expect(await (await harness.send(NEWCOMER, "GET", "/cloud/referrals", undefined, late)).json()).toMatchObject({ canEnterCode: false });
     expect(JSON.stringify(harness.rows("select * from cloud_promo_redemptions")) + JSON.stringify(harness.rows("select * from cloud_promo_computers"))).not.toContain(OWNER);
   });
 

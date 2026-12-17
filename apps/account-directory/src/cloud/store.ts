@@ -1710,13 +1710,14 @@ export async function resolveAccountCreatedAt(
     reportCloudFailure(logScope.failureEvent, { message: error instanceof Error ? error.name : "unknown" }, logScope.fingerprint);
     return null;
   });
-  if (!facts) {
+  // An answer without the date is no date either: saving the fallback would pass an old account as new for good.
+  const createdAt = facts?.createdAt ?? null;
+  if (createdAt == null) {
     logCloud(logScope.fallbackEvent, { userId: account.user_id });
     if (clerkAccountCreatedRetryAt.size > 10_000) clerkAccountCreatedRetryAt.clear();
     clerkAccountCreatedRetryAt.set(account.user_id, now + CLERK_ACCOUNT_CREATED_RETRY_MS);
     return account.created_at;
   }
-  const createdAt = facts.createdAt ?? account.created_at;
   await env.DB.prepare("update cloud_accounts set account_created_at = ? where user_id = ?").bind(createdAt, account.user_id).run();
   account.account_created_at = createdAt;
   return createdAt;

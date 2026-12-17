@@ -71,6 +71,14 @@ const COMPUTER_PAID_ANOTHER_SQL = `exists (
   select 1 from cloud_promo_computers p join cloud_account_computers a on a.computer_hash = p.computer_hash
   where a.user_id = ? and p.user_id <> ?)`;
 
+/**
+ * SQL: the computer rule keeps this account from being paid, by its promo
+ * computers or the free plan's refusal. Read inside the deciding write, since
+ * a refusal can land or lift at any moment. Takes the account three times.
+ */
+const COMPUTER_USED_SQL = `(${COMPUTER_PAID_ANOTHER_SQL}
+  or exists (select 1 from cloud_accounts where user_id = ? and free_refused_at is not null))`;
+
 export async function computerPaidAnother(env: CloudEnv, userId: string): Promise<boolean> {
   const row = await env.DB.prepare(`select ${COMPUTER_PAID_ANOTHER_SQL} as used`).bind(userId, userId).first<{ used: number }>();
   return row?.used === 1;
@@ -173,13 +181,12 @@ export async function payPromoIfDue(env: CloudEnv, userId: string, ctx: Ctx): Pr
   if (account.deleted_at != null) return "none";
   const token = crypto.randomUUID();
   const mine = "exists (select 1 from cloud_promo_redemptions where user_id = ? and pay_token = ?)";
-  const freeRefused = account.free_refused_at != null;
   await env.DB.batch([
     env.DB.prepare(`
       update cloud_promo_redemptions set state = 'paid', decided_at = ?, pay_token = ?
-      where user_id = ? and state = 'pending' and ? = 0 and not ${COMPUTER_PAID_ANOTHER_SQL}
+      where user_id = ? and state = 'pending' and not ${COMPUTER_USED_SQL}
         and not exists (select 1 from cloud_accounts where user_id = ? and deleted_at is not null)
-    `).bind(ctx.now, token, userId, freeRefused ? 1 : 0, userId, userId, userId),
+    `).bind(ctx.now, token, userId, userId, userId, userId, userId),
     env.DB.prepare(`
       insert into cloud_promo_computers (computer_hash, user_id, claimed_at)
       select computer_hash, user_id, ? from cloud_account_computers where user_id = ? and ${mine}
@@ -200,10 +207,12 @@ export async function payPromoIfDue(env: CloudEnv, userId: string, ctx: Ctx): Pr
     captureCloudPromo(env, ctx.waitUntil, userId, { step: "paid", code: due.code, milli: due.milli }, ctx.now);
     return "paid";
   }
-  // Still pending: the computer rule kept it. Paid by another request, or deleted, leaves nothing to refuse.
-  if (after?.state !== "pending" || (!freeRefused && !await computerPaidAnother(env, userId))) return "none";
-  const refused = await env.DB.prepare("update cloud_promo_redemptions set state = 'refused', reason = 'computer_used', decided_at = ? where user_id = ? and state = 'pending'")
-    .bind(ctx.now, userId).run();
+  // Still pending: refused only while the computer rule holds in this same write. Paid by another request, or deleted, leaves nothing to refuse.
+  if (after?.state !== "pending") return "none";
+  const refused = await env.DB.prepare(`
+    update cloud_promo_redemptions set state = 'refused', reason = 'computer_used', decided_at = ?
+    where user_id = ? and state = 'pending' and ${COMPUTER_USED_SQL}
+  `).bind(ctx.now, userId, userId, userId, userId).run();
   if ((refused.meta.changes ?? 0) !== 1) return "none";
   logCloud("cloud.promo.payout_refused", { userId, code: due.code, reason: "computer_used" });
   captureCloudPromo(env, ctx.waitUntil, userId, { step: "payout_refused", code: due.code, reason: "computer_used" }, ctx.now);
