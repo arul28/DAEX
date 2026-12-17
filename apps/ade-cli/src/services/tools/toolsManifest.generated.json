@@ -233,37 +233,37 @@
         "darwin-arm64": {
           "format": "npm-tarball",
           "package": "@factory/cli-darwin-arm64",
-          "version": "1.33.0",
-          "tarball": "https://registry.npmjs.org/@factory/cli-darwin-arm64/-/cli-darwin-arm64-1.33.0.tgz",
-          "integrity": "sha512-yqvVUU4DPzNn6veJQ016Ku+NydMm0b6+cdp0m9t+/7NCl0t9f7VP4EU1FCXUrzEJtfLQou/8tSWiNM86bsPhtA=="
+          "version": "1.34.0",
+          "tarball": "https://registry.npmjs.org/@factory/cli-darwin-arm64/-/cli-darwin-arm64-1.34.0.tgz",
+          "integrity": "sha512-RGLxDYvrfgPn6nHFRS8LYfP1OHTtMU/YF8t61qbwF8g4hP5GLZPpvs0B0VKRn+VRE53sDLUObaaQEei4YxmNdg=="
         },
         "darwin-x64": {
           "format": "npm-tarball",
           "package": "@factory/cli-darwin-x64-baseline",
-          "version": "1.33.0",
-          "tarball": "https://registry.npmjs.org/@factory/cli-darwin-x64-baseline/-/cli-darwin-x64-baseline-1.33.0.tgz",
-          "integrity": "sha512-LMBbrYrmWF09Avh6dtuquIdsF7NnHt194en3MqFp8/aStbJMkV1DNUIH9pmPbzrIn3p0SdZ5gEbAWQQ44uhlig=="
+          "version": "1.34.0",
+          "tarball": "https://registry.npmjs.org/@factory/cli-darwin-x64-baseline/-/cli-darwin-x64-baseline-1.34.0.tgz",
+          "integrity": "sha512-6KejSAZVPdh1aZ7fvvWNr+D17EXPAg5R3vCwcsP50N8ObJW3fwJX1l9qWg3BLH9QF67zkVIL4e9ymDcX4LXdEw=="
         },
         "linux-arm64": {
           "format": "npm-tarball",
           "package": "@factory/cli-linux-arm64",
-          "version": "1.33.0",
-          "tarball": "https://registry.npmjs.org/@factory/cli-linux-arm64/-/cli-linux-arm64-1.33.0.tgz",
-          "integrity": "sha512-cZrpvRzH4GrtXWwQfpmxJHzDgGdl5zVGKkN45gCo16t8KFv9P93Vhw/UNMctEV1cRTRUMUHG4pU06M6DxHIMmw=="
+          "version": "1.34.0",
+          "tarball": "https://registry.npmjs.org/@factory/cli-linux-arm64/-/cli-linux-arm64-1.34.0.tgz",
+          "integrity": "sha512-beiIpBuJdOISozvZ+Jnkp6J8ytjgaonmIlqtacyjwMYm19+K6YZTJMQDlm0064gFaEZTs70cT6dXgf27modzJw=="
         },
         "linux-x64": {
           "format": "npm-tarball",
           "package": "@factory/cli-linux-x64-baseline",
-          "version": "1.33.0",
-          "tarball": "https://registry.npmjs.org/@factory/cli-linux-x64-baseline/-/cli-linux-x64-baseline-1.33.0.tgz",
-          "integrity": "sha512-RaCDEVOrdMQPsokEQtfF4NPLWpenqmKfz3b8cXevca4FvyQgJ2jSzTyzuZsGvbZEQPLzXCE2XZ+CqIsr7eq0JQ=="
+          "version": "1.34.0",
+          "tarball": "https://registry.npmjs.org/@factory/cli-linux-x64-baseline/-/cli-linux-x64-baseline-1.34.0.tgz",
+          "integrity": "sha512-PfdZV6Z08feUcDt5dXs0/JHDXShQeqOb70IuxuuRa6pVG+C2TZzaem8ZAoQir6kig7QMrJROpNJPO4IJTJsrgg=="
         },
         "win32-x64": {
           "format": "npm-tarball",
           "package": "@factory/cli-win32-x64-baseline",
-          "version": "1.33.0",
-          "tarball": "https://registry.npmjs.org/@factory/cli-win32-x64-baseline/-/cli-win32-x64-baseline-1.33.0.tgz",
-          "integrity": "sha512-5mWshvKGvjdv4no7B8pbQGA32Rd2DvDX5qFV2inaze/2sGztHNn2JJIhKo1rg+EImByGzLJMQrbDPXI8le++ig=="
+          "version": "1.34.0",
+          "tarball": "https://registry.npmjs.org/@factory/cli-win32-x64-baseline/-/cli-win32-x64-baseline-1.34.0.tgz",
+          "integrity": "sha512-t7M+2UlgimTxkx8Vyg9qm78kzoA8uNjQ5GwELUjC5yDUFmCWjoDuiYRpVpC/bwoIk5pezGZltXNLzu0aehvTWw=="
         }
       }
     },
