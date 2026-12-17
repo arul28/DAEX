@@ -1054,7 +1054,8 @@ jobs:
   # Therefore test-ios is opt-in (matching windows-foundation):
   # - pull_request: runs only when the PR carries the `ios-ci` label AND
   #   scripts/ci/ios-gate.sh says iOS inputs changed (and no earlier pass
-  #   exists for the same fingerprint).
+  #   exists for the same fingerprint). Adding `ios-ci` to an already-open PR
+  #   triggers ios-label.yml immediately (mirroring windows-label.yml).
   # - workflow_dispatch: runs only when `inputs.run_ios` is true.
   # - push to main: skips here (use ios-main.yml workflow_dispatch on demand).
   #
