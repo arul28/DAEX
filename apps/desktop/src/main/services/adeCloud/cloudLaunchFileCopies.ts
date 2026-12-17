@@ -200,7 +200,7 @@ function decodeBase64(data: string, name: string): Buffer {
   if (cleaned.length > MAX_BASE64_CHARS) {
     throw new AdeExpectedError(`${name} is too large for ${BRAND.CLOUD_NAME} (each file can be at most ${MAX_FILE_MB} MB).`, "user");
   }
-  if (!cleaned || cleaned.length % 4 === 1 || !BASE64_PATTERN.test(cleaned)) {
+  if (cleaned.length % 4 === 1 || !BASE64_PATTERN.test(cleaned)) {
     throw new AdeExpectedError(`${BRAND.NAME} couldn't read ${name}. Remove it and attach it again.`, "user");
   }
   return Buffer.from(cleaned, "base64");
@@ -235,6 +235,8 @@ function decodeDataUrl(dataUrl: string, name: string): { bytes: Buffer; ext: str
     throw new Error(`the image came back in a form ${BRAND.NAME} can't read`);
   }
   const mime = head.slice("data:".length, -";base64".length).toLowerCase();
-  const bytes = decodeBase64(dataUrl.slice(comma + 1), name);
+  const payload = dataUrl.slice(comma + 1);
+  if (!payload.trim()) throw new Error(`the image came back empty`);
+  const bytes = decodeBase64(payload, name);
   return { bytes, ext: IMAGE_EXTS[mime] ?? null };
 }

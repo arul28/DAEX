@@ -239,7 +239,7 @@ export async function hydrateHeldAttachment(path: string): Promise<HeldAttachmen
   }
   // Released (or the account changed) while the read ran: the bytes stay gone.
   if (read.released) return null;
-  if (!stored || typeof stored.data !== "string" || !stored.data) return null;
+  if (!stored || typeof stored.data !== "string") return null;
   // Read while another read of the same file ran: keep the first.
   const raced = held.get(path);
   if (raced) return raced;
@@ -344,7 +344,7 @@ export function heldAttachmentsToCarry(paths: readonly string[], maxChars: numbe
  */
 export function restoreCarriedHeldAttachments(carried: readonly CarriedHeldAttachment[]): void {
   for (const item of carried) {
-    if (typeof item?.path !== "string" || !isHeldAttachmentPath(item.path) || typeof item.data !== "string" || !item.data) continue;
+    if (typeof item?.path !== "string" || !isHeldAttachmentPath(item.path) || typeof item.data !== "string") continue;
     if (held.has(item.path) || heldChars + item.data.length > MAX_HELD_CHARS) continue;
     held.set(item.path, {
       data: item.data,

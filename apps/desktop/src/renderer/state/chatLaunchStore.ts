@@ -431,14 +431,24 @@ function pendingEndedAtFor(current: ChatLaunchEntry | undefined, merged: ChatLau
   return current && isChatLaunchPending(current.snapshot) && !isChatLaunchPending(merged) ? Date.now() : null;
 }
 
-/** Collects device-held (`ade-held:`) paths carried by a cloud launch's opening prompt and queued messages. */
-function cloudLaunchHeldPaths(snapshot: ChatLaunchSnapshot | null | undefined): string[] {
+/**
+ * Collects device-held (`ade-held:`) paths that the host has accepted for a
+ * cloud launch (its opening prompt and host-accepted queued messages).
+ * Excludes optimistic unsent follow-up messages (`unsentIds` / `local:*`) so
+ * their bytes stay intact until `queueChatLaunchMessage` finishes or restores them.
+ */
+function cloudLaunchHeldPaths(
+  snapshot: ChatLaunchSnapshot | null | undefined,
+  unsentIds?: ReadonlySet<string>,
+): string[] {
   if (!snapshot?.cloud) return [];
   const paths: string[] = [];
   for (const attachment of snapshot.prompt.attachments ?? []) {
     if (attachment.type !== "image-url" && isHeldAttachmentPath(attachment.path)) paths.push(attachment.path);
   }
+  const activeUnsent = unsentIds ?? new Set((unsentQueuedMessages.get(snapshot.launchId) ?? []).map((message) => message.id));
   for (const queued of snapshot.queuedMessages ?? []) {
+    if (queued.id.startsWith("local:") || activeUnsent.has(queued.id)) continue;
     for (const attachment of queued.attachments ?? []) {
       if (attachment.type !== "image-url" && isHeldAttachmentPath(attachment.path)) paths.push(attachment.path);
     }
@@ -456,7 +466,7 @@ export function applyChatLaunchSnapshot(binding: OpenProjectBinding | null, snap
     const merged = mergeEntrySnapshot(current, snapshot);
     if (current?.hostSeen && merged === current.snapshot && current.startError == null) return null;
     if (becameCancelled(current, merged)) cancelled.push(merged);
-    if (merged.phase === "completed" && current?.snapshot.phase !== "completed") {
+    if (merged.phase === "completed") {
       completedHeldPaths = cloudLaunchHeldPaths(merged);
     }
     left.push({ binding: current?.binding ?? binding, previous: current?.snapshot, next: merged });
@@ -656,6 +666,7 @@ export function removeOptimisticQueuedMessage(launchId: string, messageId: strin
 }
 
 export function removeChatLaunch(launchId: string, options: { keepHeldAttachments?: boolean } = {}): void {
+  const unsentIds = new Set((unsentQueuedMessages.get(launchId) ?? []).map((message) => message.id));
   unsentQueuedMessages.delete(launchId);
   let releasePaths: string[] = [];
   setEntries((entries) => {
@@ -663,7 +674,7 @@ export function removeChatLaunch(launchId: string, options: { keepHeldAttachment
     if (!current) return null;
     // Cancelled launches restore attachments back into the composer, which owns their lifetime.
     if (!options.keepHeldAttachments && current.snapshot.phase !== "cancelled") {
-      releasePaths = cloudLaunchHeldPaths(current.snapshot);
+      releasePaths = cloudLaunchHeldPaths(current.snapshot, unsentIds);
     }
     const next = { ...entries };
     delete next[launchId];

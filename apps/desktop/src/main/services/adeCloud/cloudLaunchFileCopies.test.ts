@@ -116,6 +116,7 @@ describe("ADE Cloud launch files from another machine", () => {
     fs.writeFileSync(localOriginal, "# original spec");
 
     const heldPath = "ade-held:abc123/pasted-prompt.txt";
+    const emptyHeldPath = "ade-held:abc123/empty.txt";
     const winPastedPath = "C:\\Users\\arul2\\Documents\\Programming\\ADE\\.ade\\attachments\\pasted.txt";
     const winDroppedPath = "C:\\Users\\arul2\\Documents\\Programming\\ADE\\.ade\\attachments\\spec.md";
     const winRemoteImage = "C:\\Users\\arul2\\Documents\\Programming\\ADE\\.ade\\attachments\\shot.png";
@@ -123,6 +124,7 @@ describe("ADE Cloud launch files from another machine", () => {
     const copies = await copyLaunchFilesFromSource({
       attachments: [
         { type: "file", path: heldPath, intent: "user_prompt" },
+        { type: "file", path: emptyHeldPath },
         { type: "file", path: winPastedPath, intent: "user_prompt" },
         { type: "file", path: winDroppedPath },
         { type: "image", path: winRemoteImage },
@@ -130,6 +132,7 @@ describe("ADE Cloud launch files from another machine", () => {
       dir,
       attachmentSources: {
         [heldPath]: { kind: "bytes", data: Buffer.from("long pasted prompt").toString("base64"), filename: "pasted-prompt.txt", mimeType: "text/plain" },
+        [emptyHeldPath]: { kind: "bytes", data: "", filename: "empty.txt", mimeType: "text/plain" },
         [winPastedPath]: { kind: "bytes", data: Buffer.from("pasted while on windows").toString("base64"), filename: "pasted.txt" },
         [winDroppedPath]: { kind: "local", sourcePath: localOriginal, filename: "spec.md" },
         [winRemoteImage]: { kind: "remote", targetId: "win-1", projectId: "proj-1", rootPath: "C:\\Users\\arul2\\Documents\\Programming\\ADE" },
@@ -145,6 +148,7 @@ describe("ADE Cloud launch files from another machine", () => {
 
     expect(fs.readFileSync(copies[heldPath]!, "utf8")).toBe("long pasted prompt");
     expect(launchFileName(heldPath, copies[heldPath]!)).toBe("pasted-prompt.txt");
+    expect(fs.readFileSync(copies[emptyHeldPath]!, "utf8")).toBe("");
     expect(fs.readFileSync(copies[winPastedPath]!, "utf8")).toBe("pasted while on windows");
     expect(launchFileName(winPastedPath, copies[winPastedPath]!)).toBe("pasted.txt");
     // Deleting the original local file after Send must not break the snapshot copy.
