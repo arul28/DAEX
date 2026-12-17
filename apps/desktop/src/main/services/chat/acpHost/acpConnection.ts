@@ -33,8 +33,8 @@ import { StringDecoder } from "node:string_decoder";
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import type { Logger } from "../../logging/logger";
 import { offThreadSpawnEnabled, spawnOffThread } from "../../shared/offThreadSpawn";
-import { resolveCliSpawnInvocation } from "../../shared/processExecution";
-import { getErrorMessage, terminateChildProcessTree } from "../../shared/utils";
+import { killWindowsProcessTree, resolveCliSpawnInvocation } from "../../shared/processExecution";
+import { getErrorMessage, signalChildProcessTree, terminateChildProcessTree } from "../../shared/utils";
 import {
   ACP_METHOD,
   ACP_PROTOCOL_VERSION,
@@ -213,8 +213,49 @@ export type AcpConnection = {
   onExit(handler: (exit: AcpConnectionExit) => void): () => void;
   /** Resolves when the process has actually gone. */
   waitForExit(): Promise<AcpConnectionExit>;
-  dispose(reason: string): void;
+  dispose(reason: string, options?: { immediate?: boolean }): void;
 };
+
+/**
+ * Every live ACP connection started in this process (pooled chats and one-shot
+ * probes alike), so a synchronous process exit still terminates detached ACP
+ * process groups instead of leaving ~1 GB servers and their Chrome children
+ * reparented to init.
+ */
+const liveAcpConnections = new Set<{ killSync: () => void }>();
+let acpExitHookRegistered = false;
+
+function registerLiveAcpConnection(entry: { killSync: () => void }): () => void {
+  liveAcpConnections.add(entry);
+  if (!acpExitHookRegistered) {
+    acpExitHookRegistered = true;
+    process.once("exit", () => {
+      for (const live of [...liveAcpConnections]) {
+        try {
+          live.killSync();
+        } catch {
+          // Best-effort cleanup during synchronous process exit.
+        }
+      }
+      liveAcpConnections.clear();
+    });
+  }
+  return () => {
+    liveAcpConnections.delete(entry);
+  };
+}
+
+/** Synchronously force-kill every live ACP connection (used on brain/app shutdown). */
+export function killAllLiveAcpConnectionsNow(): void {
+  for (const live of [...liveAcpConnections]) {
+    try {
+      live.killSync();
+    } catch {
+      // Best-effort shutdown.
+    }
+  }
+  liveAcpConnections.clear();
+}
 
 type PendingRequest = {
   method: string;
@@ -385,9 +426,22 @@ export function createAcpConnection(args: CreateAcpConnectionArgs): AcpConnectio
     }
   };
 
+  const killSyncNow = () => {
+    if (exited) return;
+    if ((child.exitCode ?? null) !== null || (child.signalCode ?? null) !== null) return;
+    if (process.platform === "win32") {
+      if (typeof child.pid === "number") killWindowsProcessTree(child.pid);
+      try { child.kill("SIGKILL"); } catch { /* ignore */ }
+      return;
+    }
+    signalChildProcessTree(child, "SIGKILL");
+  };
+  const unregisterLive = args.spawnOverride ? () => undefined : registerLiveAcpConnection({ killSync: killSyncNow });
+
   const settleExit = (exit: AcpConnectionExit) => {
     if (exited) return;
     exited = exit;
+    unregisterLive();
     if (spawnPlan.scratchDir) removeAcpScratchDir(spawnPlan.scratchDir);
     if (killTimer) {
       clearTimeout(killTimer);
@@ -751,23 +805,35 @@ export function createAcpConnection(args: CreateAcpConnectionArgs): AcpConnectio
         }
         exitWaiters.add(resolve);
       }),
-    dispose: (reason) => {
-      if (disposed) return;
+    dispose: (reason, options) => {
+      const immediate = options?.immediate === true;
+      if (disposed && !immediate) return;
+      const firstDispose = !disposed;
       disposed = true;
-      logEvent("info", "agent_chat.acp_dispose", { reason });
-      for (const [, waiter] of pending) {
-        if (waiter.timer) clearTimeout(waiter.timer);
-        waiter.reject(new AcpConnectionClosedError(reason));
-      }
-      pending.clear();
-      try {
-        child.stdin?.end();
-      } catch {
-        // The pipe may already be gone. The kill below still runs.
+      if (firstDispose) {
+        logEvent("info", "agent_chat.acp_dispose", { reason, immediate });
+        for (const [, waiter] of pending) {
+          if (waiter.timer) clearTimeout(waiter.timer);
+          waiter.reject(new AcpConnectionClosedError(reason));
+        }
+        pending.clear();
+        try {
+          child.stdin?.end();
+        } catch {
+          // The pipe may already be gone. The kill below still runs.
+        }
       }
       if (!exited) {
-        killTimer = terminateChildProcessTree(child, null, ACP_TERMINATE_GRACE_MS);
-        killTimer.unref?.();
+        if (immediate) {
+          if (killTimer) {
+            clearTimeout(killTimer);
+            killTimer = null;
+          }
+          killSyncNow();
+        } else if (firstDispose) {
+          killTimer = terminateChildProcessTree(child, null, ACP_TERMINATE_GRACE_MS);
+          killTimer.unref?.();
+        }
       }
     },
   };

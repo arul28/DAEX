@@ -395,11 +395,11 @@ export function terminateProcessTree(
   signal: NodeJS.Signals = "SIGTERM",
   onWindowsTaskkillFailure?: (detail: ProcessTreeFailureDetail) => void,
 ): boolean {
+  // `?? null` for the same reason as `signalChildProcessTree`: an absent
+  // field means "not tracked", and reading it as "already exited" refuses the
+  // kill and leaks the tree.
+  if ((child.exitCode ?? null) !== null || (child.signalCode ?? null) !== null) return false;
   if (process.platform === "win32") {
-    // `?? null` for the same reason as `signalChildProcessTree`: an absent
-    // field means "not tracked", and reading it as "already exited" refuses the
-    // kill and leaks the tree.
-    if ((child.exitCode ?? null) !== null || (child.signalCode ?? null) !== null) return false;
     // An OffThreadChild kills its tree on the spawner's worker thread using the
     // real ChildProcess handle (no main-thread taskkill spawn, and safe even
     // before the spawned pid message reaches the caller).
@@ -421,6 +421,19 @@ export function terminateProcessTree(
     // for a live child, as `child.kill()` answered before for one.
     void terminateProcessTreeAsync(child, signal, onWindowsTaskkillFailure);
     return true;
+  }
+  const offThreadKillTree = (child as { killTree?: unknown }).killTree;
+  if (typeof offThreadKillTree === "function") {
+    return (offThreadKillTree as (sig: NodeJS.Signals) => boolean).call(child, signal);
+  }
+  const pid = child.pid ?? null;
+  if (typeof pid === "number" && Number.isInteger(pid) && pid >= 2) {
+    try {
+      process.kill(-pid, signal);
+      return true;
+    } catch {
+      // Child may not lead its own process group; fall back to direct child kill.
+    }
   }
   try {
     return child.kill(signal);

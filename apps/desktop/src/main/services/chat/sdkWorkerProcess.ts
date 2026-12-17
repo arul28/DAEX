@@ -2,6 +2,7 @@ import { fork, spawn, type ChildProcess, type ForkOptions } from "node:child_pro
 import net from "node:net";
 import { resolveVerifiedWorkerForkTarget } from "../shared/layers/workerFork";
 import { isEmbeddedAdeRuntime } from "../shared/processExecution";
+import { CURSOR_SDK_OWNER_PID_ARG, cursorSdkOwnerPidArg } from "./cursorSdkWorkerGuards";
 
 /**
  * The hidden `ade` commands that run an SDK worker inside the CLI itself
@@ -103,13 +104,15 @@ export function startSdkWorker(args: {
     // together with any vendor daemons, shells, or MCP servers it spawned.
     detached: process.platform !== "win32",
   };
+  const hasOwnerPid = args.argv.some((token) => token.startsWith(CURSOR_SDK_OWNER_PID_ARG));
+  const workerArgv = hasOwnerPid ? args.argv : [...args.argv, cursorSdkOwnerPidArg(process.pid)];
   if (isEmbeddedAdeRuntime()) {
-    return spawn(process.execPath, [SDK_WORKER_COMMANDS[args.worker], ...args.argv], { ...options, stdio: [...options.stdio] });
+    return spawn(process.execPath, [SDK_WORKER_COMMANDS[args.worker], ...workerArgv], { ...options, stdio: [...options.stdio] });
   }
   const target = resolveVerifiedWorkerForkTarget({
     entryName: SDK_WORKER_ENTRY_NAMES[args.worker],
     fallbackWorkerPath: args.workerPath(),
-    workerArgs: args.argv,
+    workerArgs: workerArgv,
   });
   // fork() forwards its options to spawn(), which supports windowsHide, but
   // the installed @types/node ForkOptions declaration omits that property.

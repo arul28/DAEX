@@ -29,6 +29,8 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import WebSocket from "ws";
+import { killWindowsProcessTree } from "../../../../desktop/src/main/services/shared/processExecution";
+import { signalProcessGroup } from "../../../../desktop/src/main/services/shared/childProcessTree";
 
 /** How the approval ended; the same values as the desktop's window (`CloudApprovalWindowResult`). */
 export type HeadlessApprovalResult = "signed_in" | "closed" | "timed_out" | "cancelled";
@@ -174,33 +176,76 @@ export async function approveInHeadlessChromium(args: {
     "--remote-debugging-port=0",
     // Only DevTools on 127.0.0.1 from this machine talks to it.
     "--remote-allow-origins=http://127.0.0.1",
-  ], { stdio: ["ignore", "ignore", "pipe"], windowsHide: true });
+  ], {
+    stdio: ["ignore", "ignore", "pipe"],
+    detached: platform !== "win32",
+    windowsHide: true,
+  });
 
-  const cleanup = () => {
+  const killTreeSync = () => {
+    if (child.exitCode !== null || child.signalCode !== null) return;
+    if (platform === "win32") {
+      if (typeof child.pid === "number") killWindowsProcessTree(child.pid);
+      try { child.kill("SIGKILL"); } catch { /* already gone */ }
+      return;
+    }
+    if (typeof child.pid === "number") {
+      try {
+        signalProcessGroup(child.pid, "SIGKILL");
+        return;
+      } catch { /* fall through */ }
+    }
     try { child.kill("SIGKILL"); } catch { /* already gone */ }
-    // Chromium may still hold files for a moment; a leftover temp folder is harmless.
-    setTimeout(() => fs.rm(profile, { recursive: true, force: true }, () => undefined), 2_000).unref?.();
   };
+
+  let cleaned = false;
+  const cleanup = () => {
+    if (cleaned) return;
+    cleaned = true;
+    process.removeListener("exit", cleanup);
+    killTreeSync();
+    try {
+      fs.rmSync(profile, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
+    } catch {
+      // Retry shortly in case Chromium is still releasing a file handle on Windows.
+      setTimeout(() => fs.rm(profile, { recursive: true, force: true }, () => undefined), 2_000).unref?.();
+    }
+  };
+  process.once("exit", cleanup);
 
   try {
     const port = await new Promise<number | null>((resolve) => {
       let stderr = "";
-      const timer = setTimeout(() => resolve(null), DEVTOOLS_WAIT_MS);
+      let done = false;
+      const finish = (value: number | null) => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        args.signal.removeEventListener("abort", onAbort);
+        resolve(value);
+      };
+      const onAbort = () => finish(null);
+      if (args.signal.aborted) {
+        finish(null);
+        return;
+      }
+      args.signal.addEventListener("abort", onAbort, { once: true });
+      const timer = setTimeout(() => finish(null), DEVTOOLS_WAIT_MS);
       const onStderr = (chunk: Buffer) => {
         stderr += chunk.toString("utf8");
         const match = /DevTools listening on ws:\/\/127\.0\.0\.1:(\d+)\//.exec(stderr);
         if (match) {
-          clearTimeout(timer);
           // Only the port was wanted: stop keeping Chromium's output.
           child.stderr.off("data", onStderr);
           child.stderr.resume();
-          resolve(Number(match[1]));
+          finish(Number(match[1]));
         }
       };
       child.stderr.on("data", onStderr);
-      child.on("error", () => { clearTimeout(timer); resolve(null); });
-      child.on("exit", () => { clearTimeout(timer); resolve(null); });
+      child.on("error", () => finish(null));
+      child.on("exit", () => finish(null));
     });
+    if (args.signal.aborted) return "cancelled";
     if (!port) {
       logger.warn?.("cloud.headless_approval_no_browser", { binary: path.basename(args.binary) });
       return "closed";

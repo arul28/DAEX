@@ -1631,11 +1631,11 @@ export function createLaneEnvironmentService({
         processes.requestCleanup(lane.id);
         logger.warn("lane_env_cleanup.waiting_for_inflight_init", { laneId: lane.id });
       }
-      // Background steps run while the lane is in use, often for minutes: a
-      // teardown stops them now instead of waiting out an install for a lane
-      // that is going away. Blocking steps keep the cooperative stop.
-      const backgroundWorktree = backgroundLanes.get(lane.id);
-      if (backgroundWorktree) processes.abortLaneEnvironment(lane.id, backgroundWorktree);
+      // Stop any setup command (background OR blocking) still running inside
+      // this lane's worktree instead of waiting out a multi-minute install for
+      // a lane that is being archived or deleted.
+      const abortTarget = backgroundLanes.get(lane.id) ?? lane.worktreePath;
+      if (abortTarget) processes.abortLaneEnvironment(lane.id, abortTarget);
       return withLaneQueue(lane.id, async () => {
         // Cleared as cleanup starts: a later init for this lane (unarchive,
         // re-init) must not inherit a cancellation meant for this teardown.

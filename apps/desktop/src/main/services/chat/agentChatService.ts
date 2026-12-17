@@ -6351,6 +6351,9 @@ function signalChildProcessTree(
   child: ChildProcessWithoutNullStreams,
   signal: NodeJS.Signals,
 ): boolean {
+  if ((child.exitCode ?? null) !== null || (child.signalCode ?? null) !== null) {
+    return false;
+  }
   if (process.platform === "win32") {
     return terminateProcessTree(child, signal);
   }
@@ -38141,7 +38144,9 @@ export function createAgentChatService(args: {
       // on the conversation, and a preserved teardown must not lose it.
       if (preserveProviderResumeState) persistChatState(managed);
       // `close` is idempotent. It sends `session/close` where the dialect has
-      // it, and ends the private process where it does not (Kimi).
+      // it, and ends the private process where it does not (Kimi). On shutdown
+      // we do not wait on a 60s warm idle window: pool disposal right after
+      // tears the connection down immediately.
       void rt.session.close(openCodeReason).catch((error) => {
         logger.warn("agent_chat.acp_close_failed", {
           sessionId: managed.session.id,
@@ -38163,12 +38168,16 @@ export function createAgentChatService(args: {
       for (const settle of rt.turnWaiters.values()) settle({ terminal: "cancelled", reason: "teardown" });
       rt.turnWaiters.clear();
       rt.unsubscribe();
-      void rt.host.close().catch((error) => {
-        logger.warn("agent_chat.muse_close_failed", {
-          sessionId: managed.session.id,
-          error: error instanceof Error ? error.message : String(error),
+      if (openCodeReason === "shutdown") {
+        rt.host.killNow();
+      } else {
+        void rt.host.close().catch((error) => {
+          logger.warn("agent_chat.muse_close_failed", {
+            sessionId: managed.session.id,
+            error: error instanceof Error ? error.message : String(error),
+          });
         });
-      });
+      }
       managed.runtime = null;
     }
     // A saved queue this teardown cancelled leaves the file now. The last
@@ -44984,6 +44993,7 @@ export function createAgentChatService(args: {
         : spawn(invocation.command, invocation.args, {
             cwd: managed.laneWorktreePath,
             env: withDaexEnvAliases({ ...env }),
+            detached: process.platform !== "win32",
             windowsHide: true,
             windowsVerbatimArguments: invocation.windowsVerbatimArguments,
             stdio: ["ignore", "pipe", "pipe"],
@@ -97869,6 +97879,8 @@ export function createAgentChatService(args: {
       }
     }
     await flushAllQueuedTranscriptWrites();
+    codexAppServerPool.disposeAll();
+    (args.acpSessionPool ?? acpSessionPool).disposeAll("dispose_all");
     claudeSubprocessReaper.reapAll("dispose_all");
     // The Pi workers stopped above may still be saving a refreshed sign-in;
     // the caller's exit would kill them mid-write. Bounded, and immediate when
@@ -97907,7 +97919,9 @@ export function createAgentChatService(args: {
     }
     managedSessions.clear();
     void flushAllQueuedTranscriptWrites();
-    claudeSubprocessReaper.reapAll("force_dispose_all");
+    codexAppServerPool.disposeAll();
+    (args.acpSessionPool ?? acpSessionPool).disposeAll("force_dispose_all", { immediate: true });
+    claudeSubprocessReaper.reapAll("force_dispose_all", { immediate: true });
   };
 
   /**

@@ -66,6 +66,13 @@ export function stopBackgroundPty(
     }
   };
   if (process.platform !== "win32" || !(pty.pid > 0)) {
+    if (process.platform !== "win32" && Number.isInteger(pty.pid) && pty.pid >= 2) {
+      try {
+        process.kill(-pty.pid, "SIGTERM");
+      } catch {
+        // Group may not be led by pty.pid; fall through to pty.kill().
+      }
+    }
     kill();
   } else if (options.sync) {
     killWindowsProcessTree(pty.pid);

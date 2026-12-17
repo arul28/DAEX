@@ -219,6 +219,14 @@ function disposePty(ptyId: string, signal?: string, { sync = false }: { sync?: b
   ptys.delete(ptyId);
   flow.delete(ptyId);
   if (process.platform !== "win32" || !(pty.pid > 0)) {
+    if (process.platform !== "win32" && Number.isInteger(pty.pid) && pty.pid >= 2) {
+      const sig = (signal as NodeJS.Signals | undefined) ?? "SIGTERM";
+      try {
+        process.kill(-pty.pid, sig);
+      } catch {
+        // Group may already be gone or not led by pty.pid; killPtyAfterTree still runs.
+      }
+    }
     killPtyAfterTree(ptyId, pty, signal);
     return Promise.resolve();
   }

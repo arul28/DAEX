@@ -41,6 +41,7 @@ type SpawnRequest = {
   env?: NodeJS.ProcessEnv;
   envPatch?: Record<string, string | undefined>;
   windowsVerbatimArguments?: boolean;
+  detached?: boolean;
   /** Text to write as the child starts, and whether stdin closes after it. */
   stdin: { text: string; end: boolean };
 };
@@ -75,6 +76,11 @@ export type OffThreadSpawnOptions = {
    * text written before then.
    */
   keepStdinOpen?: boolean;
+  /**
+   * Place the child in its own POSIX process group (`detached: true`) so
+   * tree-kill signals `-pid` reach all descendants. Ignored on Windows.
+   */
+  detached?: boolean;
 };
 
 class OffThreadStream extends PassThrough {}
@@ -229,6 +235,31 @@ const WORKER_SOURCE = String.raw`
     if (text) child.stdin.write(text);
     if (end) child.stdin.end();
   };
+  const killChildTree = (child, signal, tree) => {
+    if (!child || child.exitCode !== null || child.signalCode !== null) return;
+    // Synchronous on purpose, and before child.kill(): once the leader is
+    // gone, taskkill /T can no longer find its descendants. Blocking is fine
+    // here; this is the worker's thread, not the caller's event loop.
+    if (tree && process.platform === "win32" && typeof child.pid === "number") {
+      try {
+        spawnSync(workerData.taskkill, ["/PID", String(child.pid), "/T", "/F"], { windowsHide: true, stdio: "ignore" });
+      } catch {}
+    } else if (tree && process.platform !== "win32" && typeof child.pid === "number" && child.pid >= 2) {
+      try {
+        process.kill(-child.pid, signal);
+        return;
+      } catch {}
+    }
+    try { child.kill(signal); } catch {}
+  };
+  const cleanupAllChildren = () => {
+    for (const child of children.values()) {
+      killChildTree(child, "SIGKILL", true);
+    }
+    children.clear();
+  };
+  parentPort.on("close", cleanupAllChildren);
+  process.on("exit", cleanupAllChildren);
   parentPort.on("message", (message) => {
     if (message.type === "spawn") {
       let child;
@@ -238,6 +269,7 @@ const WORKER_SOURCE = String.raw`
           env: message.envPatch ? { ...(message.env ?? process.env), ...message.envPatch } : message.env,
           stdio: ["pipe", "pipe", "pipe"],
           windowsHide: true,
+          ...(message.detached && process.platform !== "win32" ? { detached: true } : {}),
           ...(message.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
         });
       } catch (error) {
@@ -301,16 +333,7 @@ const WORKER_SOURCE = String.raw`
       return;
     }
     if (message.type === "kill") {
-      if (child.exitCode !== null || child.signalCode !== null) return;
-      // Synchronous on purpose, and before child.kill(): once the leader is
-      // gone, taskkill /T can no longer find its descendants. Blocking is fine
-      // here; this is the worker's thread, not the caller's event loop.
-      if (message.tree && process.platform === "win32" && typeof child.pid === "number") {
-        try {
-          spawnSync(workerData.taskkill, ["/PID", String(child.pid), "/T", "/F"], { windowsHide: true, stdio: "ignore" });
-        } catch {}
-      }
-      try { child.kill(message.signal); } catch {}
+      killChildTree(child, message.signal, message.tree);
     }
   });
 `;
@@ -373,6 +396,7 @@ class OffThreadSpawner {
         env: options.env,
         envPatch: options.envPatch,
         windowsVerbatimArguments: options.windowsVerbatimArguments,
+        detached: options.detached,
         stdin: { text: pendingStdin, end: pendingEnd },
       });
       if (!sent) this.fail(id, "The off-thread spawner is unavailable.");

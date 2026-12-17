@@ -33,6 +33,7 @@ import { QUESTION_DECLINED_MODEL_MESSAGE, answersForModel } from "../../desktop/
 import { THREAD_COMMENT_ACTION_NAMES } from "../../desktop/src/shared/threadComments";
 import { personOnlyAccountSettingRefusal } from "../../desktop/src/main/services/adeActions/actionPolicy";
 import { ownerOnlyProjectConfigChange } from "../../desktop/src/shared/settingsAgentAccess";
+import { terminateProcessTree } from "../../desktop/src/main/services/shared/processExecution";
 import { settingValueSpec } from "../../desktop/src/shared/settingValues";
 import { CLAUDE_PLUGIN_UI_ACTION_NAMES } from "../../desktop/src/shared/claudePluginUi";
 import { COPILOT_SHELL_AUTH_ACTION_NAMES } from "../../desktop/src/shared/copilotShellAuth";
@@ -7268,6 +7269,7 @@ async function runTool(args: {
     return await new Promise<{ stdout: string; stderr: string }>((resolve, reject) => {
       const child = spawn(command, commandArgs, {
         cwd: runtime.projectRoot,
+        detached: process.platform !== "win32",
         windowsHide: true,
         stdio: ["ignore", "pipe", "pipe"],
         // `open -a` hands this environment to the app it starts.
@@ -7287,7 +7289,7 @@ async function runTool(args: {
       };
       const timer = setTimeout(() => {
         try {
-          child.kill("SIGKILL");
+          terminateProcessTree(child, "SIGKILL");
         } catch {
           // ignore
         }

@@ -477,3 +477,12 @@ export function releaseDroidSdkConnection(poolKey: string, generation?: number):
     pools.delete(poolKey);
   }
 }
+
+/** Dispose every pooled Droid SDK worker (called on app/brain shutdown). */
+export function disposeAllDroidSdkConnections(): void {
+  const entries = [...pools.values()];
+  pools.clear();
+  for (const entry of entries) {
+    entry.pooled.dispose();
+  }
+}

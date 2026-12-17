@@ -11,7 +11,7 @@ import {
 import { execFileOffThread, offThreadSpawnEnabled } from "../shared/offThreadSpawn";
 import { killWindowsProcessTreeAsync, windowsPowerShellCommand } from "../shared/processExecution";
 import { parseProcessRows, terminateOrphanProcess as terminateProcessOrphan } from "../shared/processOrphans";
-import { signalProcessGroup } from "../shared/utils";
+import { signalProcessGroup, terminateChildProcessTree } from "../shared/utils";
 import { resolveDefaultAdeHome } from "../../../shared/adeDirNames";
 
 /**
@@ -320,26 +320,39 @@ const openCodeProcesses: OpenCodeProcessController = {
         console.error("opencode.kill_process_tree_taskkill_failed", detail);
       });
     }
-    // Unix: best-effort tree kill. Send SIGTERM to the process group first
-    // (covers children spawned via setsid/group leader). Then walk any
-    // descendants with pkill -TERM -P as a fallback. Finally SIGTERM the pid
-    // itself so at minimum the root process terminates.
-    try {
-      signalProcessGroup(pid, "SIGTERM");
-    } catch {
-      // Not a group leader (or no permission); fall through to child-walk.
+    // Unix: kill the whole process group (OpenCode spawns detached), then fall
+    // back to direct-child pkill + pid kill, escalating to SIGKILL if it survives.
+    const signalTree = (sig: NodeJS.Signals): boolean => {
+      let signaled = false;
+      try {
+        signalProcessGroup(pid, sig);
+        signaled = true;
+      } catch {
+        // Not a group leader (or no permission); fall through to child-walk.
+      }
+      try {
+        spawnSync("pkill", [sig === "SIGKILL" ? "-KILL" : "-TERM", "-P", String(pid)], { windowsHide: true });
+      } catch {
+        // pkill may be unavailable; ignore.
+      }
+      try {
+        process.kill(pid, sig);
+        signaled = true;
+      } catch {
+        // Already exited.
+      }
+      return signaled;
+    };
+    const signaledTerm = signalTree("SIGTERM");
+    if (!signaledTerm) return false;
+    const deadline = Date.now() + 1_500;
+    while (Date.now() < deadline && openCodeProcesses.isProcessAlive(pid)) {
+      await openCodeProcesses.waitForMs(50);
     }
-    try {
-      spawnSync("pkill", ["-TERM", "-P", String(pid)], { windowsHide: true });
-    } catch {
-      // pkill may be unavailable; ignore.
+    if (openCodeProcesses.isProcessAlive(pid)) {
+      signalTree("SIGKILL");
     }
-    try {
-      process.kill(pid, "SIGTERM");
-      return true;
-    } catch {
-      return false;
-    }
+    return true;
   },
   waitForMs(ms: number): Promise<void> {
     return new Promise((resolve) => {
@@ -383,7 +396,8 @@ export function stopChildProcess(proc: ChildProcess): void {
     });
     return;
   }
-  proc.kill();
+  const timer = terminateChildProcessTree(proc, null, 1_500);
+  timer.unref?.();
 }
 
 // `--port` may appear in a recorded command line either bare (`--port=N` or

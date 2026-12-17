@@ -232,8 +232,47 @@ async function freePort() {
   });
 }
 
+const trackedChildren = new Map();
+
+function killChildTreeSync(child, signal = "SIGTERM") {
+  if (!child || child.exitCode !== null || child.signalCode !== null) return;
+  const pid = child.pid;
+  if (process.platform === "win32") {
+    if (typeof pid === "number" && pid > 0) {
+      spawnSync("taskkill", ["/pid", String(pid), "/T", "/F"], { stdio: "ignore", windowsHide: true });
+    }
+    try { child.kill(signal); } catch {}
+    return;
+  }
+  if (typeof pid === "number" && Number.isInteger(pid) && pid >= 2) {
+    try {
+      process.kill(-pid, signal);
+      return;
+    } catch {}
+  }
+  try { child.kill(signal); } catch {}
+}
+
+function cleanupAllTrackedSync() {
+  for (const [child, profileDir] of [...trackedChildren.entries()]) {
+    trackedChildren.delete(child);
+    killChildTreeSync(child, "SIGKILL");
+    if (profileDir) {
+      try { fs.rmSync(profileDir, { recursive: true, force: true }); } catch {}
+    }
+  }
+}
+
+for (const sig of (process.platform === "win32" ? ["SIGINT", "SIGTERM"] : ["SIGINT", "SIGTERM", "SIGHUP"])) {
+  process.once(sig, () => {
+    cleanupAllTrackedSync();
+    process.exit(sig === "SIGINT" ? 130 : sig === "SIGTERM" ? 143 : 129);
+  });
+}
+process.once("exit", cleanupAllTrackedSync);
+
 function launchChrome(port, profileDir, url) {
-  return spawn(
+  const chrome = spawn(
     chromeBinary(),
     [
       "--headless=new",
@@ -246,8 +285,15 @@ function launchChrome(port, profileDir, url) {
       "--window-size=1440,900",
       url,
     ],
-    { stdio: "ignore" },
+    {
+      stdio: "ignore",
+      detached: process.platform !== "win32",
+      windowsHide: true,
+    },
   );
+  trackedChildren.set(chrome, profileDir);
+  chrome.once("exit", () => trackedChildren.delete(chrome));
+  return chrome;
 }
 
 async function waitForPageTarget(port, predicate = () => true, timeoutMs = 60_000) {
@@ -331,10 +377,17 @@ async function pollUntil(read, timeoutMs, label) {
 }
 
 // Chrome keeps writing its profile for a moment after SIGTERM; wait for the exit,
-// then remove the profile best-effort so cleanup never fails a run.
+// escalate to SIGKILL if stuck, then remove the profile best-effort.
 async function closeChrome(chrome, profile) {
-  chrome.kill();
-  await Promise.race([once(chrome, "exit"), delay(3_000)]);
+  trackedChildren.delete(chrome);
+  killChildTreeSync(chrome, "SIGTERM");
+  if (chrome.exitCode === null && chrome.signalCode === null) {
+    await Promise.race([once(chrome, "exit"), delay(3_000)]);
+  }
+  if (chrome.exitCode === null && chrome.signalCode === null) {
+    killChildTreeSync(chrome, "SIGKILL");
+    await Promise.race([once(chrome, "exit"), delay(1_000)]);
+  }
   try {
     fs.rmSync(profile, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
   } catch {
@@ -531,25 +584,20 @@ async function startDevServer(side) {
   const logFd = fs.openSync(log, "w");
   const child = spawn(process.execPath, [path.join(side.desktopDir, "node_modules/vite/bin/vite.js"), "--port", String(port), "--strictPort"], {
     cwd: side.desktopDir,
-    detached: true,
+    detached: process.platform !== "win32",
+    windowsHide: true,
     stdio: ["ignore", logFd, logFd],
   });
+  trackedChildren.set(child, null);
+  child.once("exit", () => trackedChildren.delete(child));
   const url = `http://localhost:${port}`;
   await pollUntil(() => reachable(`${url}/`), 180_000, `the desktop Vite dev server for ${side.label}`);
   return { child, url };
 }
 
 function stopDevServer(server) {
-  if (process.platform === "win32") {
-    // Windows has no process groups to signal; taskkill /T ends Vite and what it spawned.
-    spawnSync("taskkill", ["/pid", String(server.child.pid), "/T", "/F"], { stdio: "ignore", windowsHide: true });
-    return;
-  }
-  try {
-    process.kill(-server.child.pid, "SIGTERM");
-  } catch {
-    // Already exited.
-  }
+  trackedChildren.delete(server.child);
+  killChildTreeSync(server.child, "SIGTERM");
 }
 
 // Other worktrees' Vite and Electron processes share this machine; record them
@@ -677,7 +725,9 @@ async function chatRun(side, transcript, devUrl) {
       side.perfChatStream, "--port", String(port), "--transcript", transcript,
       "--stream", String(options.stream), "--rate", String(options.rate),
       "--label", `chat-${side.label}`, "--out", outFile,
-    ], { stdio: ["ignore", "pipe", "pipe"] });
+    ], { stdio: ["ignore", "pipe", "pipe"], detached: process.platform !== "win32", windowsHide: true });
+    trackedChildren.set(child, null);
+    child.once("exit", () => trackedChildren.delete(child));
     child.stderr.on("data", (chunk) => stderrLines.push(String(chunk)));
     const exited = new Promise((resolve) => child.once("exit", (code) => resolve(code)));
 
@@ -735,7 +785,10 @@ async function chatRun(side, transcript, devUrl) {
       keyIdleMutationsPerKey: idle.mutationsPerKey == null ? null : round1(idle.mutationsPerKey),
     };
   } finally {
-    child?.kill();
+    if (child) {
+      trackedChildren.delete(child);
+      killChildTreeSync(child, "SIGKILL");
+    }
     keys?.close();
     await closeChrome(chrome, profile);
   }

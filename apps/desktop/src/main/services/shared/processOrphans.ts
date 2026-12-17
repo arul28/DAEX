@@ -11,6 +11,47 @@
 export type ProcessRow = { pid: number; ppid: number; command: string };
 
 /**
+ * True while `pid` exists (`kill(pid, 0)` succeeds or throws `EPERM`).
+ * Shared across desktop main services and SDK workers without cross-app imports.
+ */
+export function processIsAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException)?.code === "EPERM";
+  }
+}
+
+/**
+ * Periodically checks whether `parentPid` is still alive and calls
+ * `onParentGone` once it disappears. Unref'd so it never keeps a worker alive.
+ */
+export function startParentDeathWatchdog(args: {
+  parentPid: number;
+  intervalMs: number;
+  isAlive?: (pid: number) => boolean;
+  onParentGone: () => void;
+}): () => void {
+  const check = args.isAlive ?? processIsAlive;
+  let stopped = false;
+  const timer = setInterval(() => {
+    if (stopped) return;
+    if (!check(args.parentPid)) {
+      stopped = true;
+      clearInterval(timer);
+      args.onParentGone();
+    }
+  }, Math.max(250, args.intervalMs));
+  timer.unref?.();
+  return () => {
+    stopped = true;
+    clearInterval(timer);
+  };
+}
+
+/**
  * Parses `ps -axo pid=,ppid=,command=` output.
  *
  * Also parses `<pid>\t<ppid>\t<command line>` rows, which is what a Windows

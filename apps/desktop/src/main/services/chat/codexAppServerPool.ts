@@ -119,6 +119,8 @@ export type CodexAppServerPool = {
    * `unloaded`: all of them let it go.
    */
   unloadReleasedThread(args: { threadId: string; except?: CodexAppServerHost | null; timeoutMs: number }): Promise<{ found: number; unloaded: boolean }>;
+  /** Stops every live Codex app-server process owned by this pool. */
+  disposeAll(): void;
 };
 
 /** How long a line for a thread nobody owns yet waits for its chat's thread/start to return. */
@@ -546,6 +548,13 @@ export function createCodexAppServerPool(args: {
         .map((host) => host.unloadReleasedThread(threadId, timeoutMs)));
       const held = outcomes.filter((outcome) => outcome === "unloaded" || outcome === "timeout");
       return { found: held.length, unloaded: held.length > 0 && held.every((outcome) => outcome === "unloaded") };
+    },
+    disposeAll: () => {
+      shared.clear();
+      for (const host of [...live]) {
+        host.kill();
+      }
+      live.clear();
     },
   };
 }

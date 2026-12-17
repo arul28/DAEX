@@ -120,8 +120,16 @@ export function createLaneEnvironmentProcesses({
       return killed;
     },
 
-    /** Drop cancellation bookkeeping on service dispose. */
+    /** Drop cancellation bookkeeping and kill any still-running setup commands on service dispose. */
     reset(): void {
+      for (const [child] of [...activeChildren]) {
+        try {
+          signalChildProcessTree(child, "SIGKILL");
+        } catch {
+          // Best-effort cleanup on dispose.
+        }
+      }
+      activeChildren.clear();
       cleanupRequested.clear();
       inFlightInits.clear();
     },

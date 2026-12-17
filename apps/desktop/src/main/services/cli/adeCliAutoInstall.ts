@@ -1,7 +1,9 @@
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import type { Logger } from "../logging/logger";
-import { pathsEqual } from "../shared/pathCompare";
+import { isPathInside, pathsEqual } from "../shared/pathCompare";
+import { resolveDefaultAdeHome } from "../../../shared/adeDirNames";
 import type { AdeCliAutoInstall, GlobalState } from "../state/globalState";
 import { runningAppImagePath } from "../native/runningAppImage";
 import type { createAdeCliService } from "./adeCliService";
@@ -140,11 +142,55 @@ export async function runAdeCliAutoInstall(
   }
 }
 
+/**
+ * True when this launch is isolated (custom `ADE_HOME` / `DAEX_HOME`, test
+ * machine flag, or a macOS `.app` running from a scratch/temp location outside
+ * `/Applications` and `~/Applications`). Such launches must never overwrite
+ * the user's global `~/.local/bin/ade` or `~/.local/bin/daex` shims.
+ */
+function isIsolatedOrScratchLaunch(
+  env: NodeJS.ProcessEnv,
+  bundledBinDir: string | null | undefined,
+  platform: NodeJS.Platform = process.platform,
+): boolean {
+  if (env.ADE_DEV_TEST_MACHINE === "1" || env.DAEX_DEV_TEST_MACHINE === "1") return true;
+  const customHome = (env.ADE_HOME ?? env.DAEX_HOME ?? "").trim();
+  if (customHome) {
+    const defaultHome = resolveDefaultAdeHome(os.homedir());
+    if (!pathsEqual(path.resolve(customHome), path.resolve(defaultHome))) {
+      return true;
+    }
+  }
+  if (platform === "darwin" && bundledBinDir) {
+    const normalized = path.resolve(bundledBinDir).replace(/\\/g, "/");
+    const appMatch = /^(.*?\/[^/]+\.app)(?:\/|$)/i.exec(normalized);
+    if (appMatch) {
+      const appBundlePath = appMatch[1]!;
+      const systemApps = "/Applications";
+      const userApps = path.join(os.homedir(), "Applications");
+      if (!isPathInside(appBundlePath, systemApps) && !isPathInside(appBundlePath, userApps)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+/** True when `filePath` exists and (if it is a symlink) resolves to an existing target. */
+function targetPathResolvesToLiveFile(filePath: string): boolean {
+  try {
+    return fs.existsSync(filePath);
+  } catch {
+    return false;
+  }
+}
+
 async function attemptAdeCliAutoInstall(
   args: AdeCliAutoInstallArgs,
 ): Promise<AdeCliAutoInstallOutcome> {
   const env = args.env ?? process.env;
   if (env.ADE_DISABLE_CLI_AUTO_INSTALL === "1") return "disabled";
+  if (isIsolatedOrScratchLaunch(env, null)) return "disabled";
 
   const repairRequested = args.repairRequestPath != null && fs.existsSync(args.repairRequestPath);
   const appImage = runningAppImagePath(env);
@@ -152,6 +198,7 @@ async function attemptAdeCliAutoInstall(
   let foreignChannelShim = false;
   if (appImage != null || process.platform === "win32") {
     const { terminalCommandPath, installTargetPath, bundledBinDir, installAvailable } = await args.adeCli.getStatus();
+    if (isIsolatedOrScratchLaunch(env, bundledBinDir)) return "disabled";
     if (appImage != null) {
       // Another `ade` first on PATH is the user's choice; installing would reorder it.
       staleAppImageShim = (terminalCommandPath == null || isSameFile(terminalCommandPath, installTargetPath))
@@ -180,8 +227,18 @@ async function attemptAdeCliAutoInstall(
   const completedAt = (args.now ?? (() => new Date()))().toISOString();
 
   const status = await args.adeCli.getStatus();
+  if (isIsolatedOrScratchLaunch(env, status.bundledBinDir)) {
+    args.logger.debug("ade_cli.auto_install_skipped", {
+      command: status.command,
+      reason: "isolated_or_scratch_bundle",
+      bundledBinDir: status.bundledBinDir,
+    });
+    return "disabled";
+  }
   // A half-written shim still resolves on PATH, so a repair skips this check.
-  if (status.terminalInstalled && !repair) {
+  // Also check `installTargetPath` directly: a GUI `.app` on macOS often lacks
+  // `~/.local/bin` on its inherited PATH even when a live shim is already there.
+  if ((status.terminalInstalled || targetPathResolvesToLiveFile(status.installTargetPath)) && !repair) {
     settle({ completedAt, outcome: "already-available", command: status.command });
     return "already-available";
   }

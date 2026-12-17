@@ -810,5 +810,19 @@ export function releasePiSdkConnection(poolKey: string, generation?: number, onD
 
 export const releasePiSdkWorker = releasePiSdkConnection;
 
+/** Dispose every live Pi SDK worker (called on app/brain shutdown). */
+export function disposeAllPiSdkConnections(): void {
+  const entries = [...pools.values()];
+  pools.clear();
+  const seen = new Set<PiSdkPooled>();
+  for (const entry of entries) {
+    seen.add(entry.pooled);
+    entry.pooled.dispose();
+  }
+  for (const worker of [...workersByGeneration.values()]) {
+    if (!seen.has(worker) && isAlive(worker)) worker.dispose();
+  }
+}
+
 /** Useful to callers that need to validate an IPC-shaped request in tests. */
 export { parsePiSdkWorkerRequest };

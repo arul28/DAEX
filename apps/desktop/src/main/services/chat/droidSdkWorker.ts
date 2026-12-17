@@ -28,6 +28,8 @@ import {
   resolveDroidReasoningEffortUpdate,
   type DroidSdkReasoningEffortUpdate,
 } from "./droidSdkProtocol";
+import { processIsAlive, startParentDeathWatchdog } from "../shared/processOrphans";
+import { CURSOR_SDK_OWNER_POLL_MS, cursorSdkOwnerStillOwns, readCursorSdkOwnerPid } from "./cursorSdkWorkerGuards";
 import { loadDroidSdk } from "../ai/droidSdkLoader";
 import { consumeDroidSdkTurnStream } from "./droidSdkTurnStream";
 import { droidProjectSlugForCwd } from "../externalSessions/discoverDroid";
@@ -1158,6 +1160,28 @@ process.on("message", (raw: unknown) => {
     });
 });
 
-process.once("disconnect", () => {
-  void dispose().finally(() => process.exit(0));
+let droidWorkerExiting = false;
+function exitDroidWorker(code: number): void {
+  if (droidWorkerExiting) return;
+  droidWorkerExiting = true;
+  const hardExit = setTimeout(() => process.exit(code), 5_000);
+  hardExit.unref?.();
+  void dispose().finally(() => process.exit(code));
+}
+
+for (const signal of ["SIGINT", "SIGTERM"] as const) {
+  process.on(signal, () => exitDroidWorker(0));
+}
+process.once("disconnect", () => exitDroidWorker(0));
+const droidOwnerPid = readCursorSdkOwnerPid(process.argv) ?? process.ppid;
+startParentDeathWatchdog({
+  parentPid: droidOwnerPid,
+  intervalMs: CURSOR_SDK_OWNER_POLL_MS,
+  isAlive: (pid) => cursorSdkOwnerStillOwns({
+    ownerPid: pid,
+    proc: process,
+    platform: process.platform,
+    isAlive: processIsAlive,
+  }),
+  onParentGone: () => exitDroidWorker(0),
 });

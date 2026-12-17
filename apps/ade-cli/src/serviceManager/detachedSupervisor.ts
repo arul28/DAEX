@@ -11,6 +11,7 @@ import {
   resolveAdeServeCliScriptPath,
   resolveAdeServeCommand,
   RUNTIME_SERVICE_HANDOVER_TIMEOUT_MS,
+  runtimeServiceMutationsDisabledByTestRunner,
   shellQuote,
   terminatePidGracefullyAsync,
   type ServiceManagerResult,
@@ -66,6 +67,8 @@ export type DetachedSupervisorDeps = {
   sleep?: (ms: number) => Promise<void>;
   pidElapsedMs?: PidElapsedMsLookup;
   recentCrashLoop?: () => boolean;
+  /** Explicit opt-in for tests that intentionally spawn and clean up a real detached supervisor. */
+  allowInTestRunner?: boolean;
 };
 
 /** The note every fallback message carries, so a person knows what they are running. */
@@ -435,6 +438,15 @@ export async function installDetachedRuntimeService(
   fs.mkdirSync(paths.runtimeDir, { recursive: true });
   fs.writeFileSync(paths.scriptPath, script, { encoding: "utf8", mode: 0o700 });
   try { fs.rmSync(paths.brainPidPath, { force: true }); } catch {}
+  if (!deps.allowInTestRunner && runtimeServiceMutationsDisabledByTestRunner()) {
+    return {
+      ok: false,
+      serviceName: ADE_RUNTIME_SERVICE_NAME,
+      action: "install",
+      path: paths.scriptPath,
+      message: `${BRAND.NAME} refused to spawn a detached brain supervisor inside a test runner (pass allowInTestRunner and clean it up if intentional).`,
+    };
+  }
   const supervisorPid = startSupervisor(paths, env);
   if (supervisorPid == null) {
     return {

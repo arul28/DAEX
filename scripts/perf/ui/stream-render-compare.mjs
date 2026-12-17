@@ -204,6 +204,42 @@ function cdpClient(url) {
   return { ready, send, onEvent: (listener) => listeners.add(listener), close: () => ws.close() };
 }
 
+const activeChromeHandles = new Map();
+
+function stopChromeTreeSync(chrome, signal = "SIGTERM") {
+  if (!chrome || chrome.exitCode !== null || chrome.signalCode !== null) return;
+  if (process.platform === "win32") {
+    try {
+      execFileSync("taskkill", ["/pid", String(chrome.pid), "/T", "/F"], { stdio: "ignore", windowsHide: true });
+    } catch {}
+    try { chrome.kill(signal); } catch {}
+    return;
+  }
+  if (typeof chrome.pid === "number" && Number.isInteger(chrome.pid) && chrome.pid >= 2) {
+    try {
+      process.kill(-chrome.pid, signal);
+      return;
+    } catch {}
+  }
+  try { chrome.kill(signal); } catch {}
+}
+
+function cleanupAllActiveChromeSync() {
+  for (const [chrome, profile] of [...activeChromeHandles.entries()]) {
+    activeChromeHandles.delete(chrome);
+    stopChromeTreeSync(chrome, "SIGKILL");
+    try { rmSync(profile, { recursive: true, force: true }); } catch {}
+  }
+}
+
+for (const sig of (process.platform === "win32" ? ["SIGINT", "SIGTERM"] : ["SIGINT", "SIGTERM", "SIGHUP"])) {
+  process.once(sig, () => {
+    cleanupAllActiveChromeSync();
+    process.exit(sig === "SIGINT" ? 130 : sig === "SIGTERM" ? 143 : 129);
+  });
+}
+process.once("exit", cleanupAllActiveChromeSync);
+
 /** A new headless Chrome with a fresh profile; returns its first page's CDP client. */
 async function launchChrome() {
   const profile = mkdtempSync(path.join(os.tmpdir(), "ade-stream-compare-"));
@@ -225,46 +261,63 @@ async function launchChrome() {
     "--hide-scrollbars",
     "--mute-audio",
     "about:blank",
-  ], { stdio: "ignore" });
-  const portFile = path.join(profile, "DevToolsActivePort");
-  for (let i = 0; !existsSync(portFile) || !readFileSync(portFile, "utf8").includes("\n"); i++) {
-    if (chrome.exitCode !== null) throw new Error(`Chrome exited (${chromeBinary})`);
-    if (i > 150) throw new Error("Chrome never opened a DevTools port");
-    await delay(100);
-  }
-  const port = readFileSync(portFile, "utf8").split("\n")[0].trim();
-  let page = null;
-  for (let i = 0; !page; i++) {
-    page = (await (await fetch(`http://127.0.0.1:${port}/json/list`)).json()).find((target) => target.type === "page");
-    if (!page && i > 50) throw new Error("Chrome has no page target");
-    if (!page) await delay(100);
-  }
-  const versionInfo = await (await fetch(`http://127.0.0.1:${port}/json/version`)).json();
-  const version = versionInfo.Browser;
-  const cdp = cdpClient(page.webSocketDebuggerUrl);
-  await cdp.ready;
-  // Browser-level CDP for process CPU: the renderer (main thread, compositor, raster) and the GPU process.
-  const browserCdp = cdpClient(versionInfo.webSocketDebuggerUrl);
-  await browserCdp.ready;
-  const processCpu = async () => {
-    const { processInfo } = await browserCdp.send("SystemInfo.getProcessInfo");
-    const sum = (type) => processInfo.filter((p) => p.type === type).reduce((total, p) => total + p.cpuTime, 0);
-    return { renderer: sum("renderer"), gpu: sum("GPU") + sum("gpu") };
+  ], { stdio: "ignore", detached: process.platform !== "win32", windowsHide: true });
+  activeChromeHandles.set(chrome, profile);
+  chrome.once("exit", () => activeChromeHandles.delete(chrome));
+  const stopAndClean = async (cdp, browserCdp) => {
+    activeChromeHandles.delete(chrome);
+    try { cdp?.close(); } catch {}
+    try { browserCdp?.close(); } catch {}
+    stopChromeTreeSync(chrome, "SIGTERM");
+    if (chrome.exitCode === null && chrome.signalCode === null) {
+      await Promise.race([new Promise((resolve) => chrome.once("exit", resolve)), delay(3_000)]);
+    }
+    if (chrome.exitCode === null && chrome.signalCode === null) {
+      stopChromeTreeSync(chrome, "SIGKILL");
+      await Promise.race([new Promise((resolve) => chrome.once("exit", resolve)), delay(1_000)]);
+    }
+    try { rmSync(profile, { recursive: true, force: true }); } catch {}
   };
-  await cdp.send("Emulation.setDeviceMetricsOverride", { ...VIEWPORT, mobile: false });
-  // A headless page without input is not focused, and ADE rests its working animations in an unfocused
-  // window. Every app runs as the focused window, as it would in front of a user.
-  await cdp.send("Emulation.setFocusEmulationEnabled", { enabled: true });
-  await cdp.send("Page.enable");
-  await cdp.send("Runtime.enable");
-  const close = async () => {
-    cdp.close();
-    browserCdp.close();
-    chrome.kill();
-    await new Promise((resolve) => (chrome.exitCode !== null ? resolve() : chrome.once("exit", resolve)));
-    rmSync(profile, { recursive: true, force: true });
-  };
-  return { cdp, version, processCpu, onEvent: cdp.onEvent, onBrowserEvent: browserCdp.onEvent, browserSend: browserCdp.send, close };
+  let cdp = null;
+  let browserCdp = null;
+  try {
+    const portFile = path.join(profile, "DevToolsActivePort");
+    for (let i = 0; !existsSync(portFile) || !readFileSync(portFile, "utf8").includes("\n"); i++) {
+      if (chrome.exitCode !== null) throw new Error(`Chrome exited (${chromeBinary})`);
+      if (i > 150) throw new Error("Chrome never opened a DevTools port");
+      await delay(100);
+    }
+    const port = readFileSync(portFile, "utf8").split("\n")[0].trim();
+    let page = null;
+    for (let i = 0; !page; i++) {
+      page = (await (await fetch(`http://127.0.0.1:${port}/json/list`)).json()).find((target) => target.type === "page");
+      if (!page && i > 50) throw new Error("Chrome has no page target");
+      if (!page) await delay(100);
+    }
+    const versionInfo = await (await fetch(`http://127.0.0.1:${port}/json/version`)).json();
+    const version = versionInfo.Browser;
+    cdp = cdpClient(page.webSocketDebuggerUrl);
+    await cdp.ready;
+    // Browser-level CDP for process CPU: the renderer (main thread, compositor, raster) and the GPU process.
+    browserCdp = cdpClient(versionInfo.webSocketDebuggerUrl);
+    await browserCdp.ready;
+    const processCpu = async () => {
+      const { processInfo } = await browserCdp.send("SystemInfo.getProcessInfo");
+      const sum = (type) => processInfo.filter((p) => p.type === type).reduce((total, p) => total + p.cpuTime, 0);
+      return { renderer: sum("renderer"), gpu: sum("GPU") + sum("gpu") };
+    };
+    await cdp.send("Emulation.setDeviceMetricsOverride", { ...VIEWPORT, mobile: false });
+    // A headless page without input is not focused, and ADE rests its working animations in an unfocused
+    // window. Every app runs as the focused window, as it would in front of a user.
+    await cdp.send("Emulation.setFocusEmulationEnabled", { enabled: true });
+    await cdp.send("Page.enable");
+    await cdp.send("Runtime.enable");
+    const close = () => stopAndClean(cdp, browserCdp);
+    return { cdp, version, processCpu, onEvent: cdp.onEvent, onBrowserEvent: browserCdp.onEvent, browserSend: browserCdp.send, close };
+  } catch (error) {
+    await stopAndClean(cdp, browserCdp);
+    throw error;
+  }
 }
 
 const evaluate = async (cdp, expression) => {

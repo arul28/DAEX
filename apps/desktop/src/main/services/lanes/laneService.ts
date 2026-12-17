@@ -195,6 +195,8 @@ import { resolveAdeLayout } from "../../../shared/adeLayout";
 import { pruneKeptDeletedChatFiles, readLaneChatRecords, recordChatsDeletedWithLane } from "../chat/deletedChats";
 import { chatOwnFilePaths, keepDeletedChatFiles } from "../chat/deletedChatFiles";
 import { retireCursorSdkWorkspace } from "../chat/cursorSdkPool";
+import { acpSessionPool } from "../chat/acpHost/acpSessionPool";
+import { reapLaneFolderProcesses } from "../processes/laneFolderProcessReaper";
 import { releaseOpenCodeDirectory } from "../opencode/openCodeServer";
 import { requireNormalizedUuid } from "../../../shared/uuid";
 import {
@@ -5953,6 +5955,18 @@ export function createLaneService({
     // owned rather than hidden with live processes behind it.
     await stopLaneRuntimeWork(laneId);
     await options.afterStopWork?.();
+    if (row.lane_type !== "primary" && row.worktree_path) {
+      try {
+        acpSessionPool.evictForWorkspace(row.worktree_path, "lane archived", { immediate: true });
+      } catch (error) {
+        logger.warn("lane.archive.acp_evict_failed", { laneId, error: error instanceof Error ? error.message : String(error) });
+      }
+      try {
+        await reapLaneFolderProcesses(row.worktree_path, { logger });
+      } catch (error) {
+        logger.warn("lane.archive.folder_process_reap_failed", { laneId, error: error instanceof Error ? error.message : String(error) });
+      }
+    }
 
     const now = new Date().toISOString();
     db.run("update lanes set status = 'archived', archived_at = ? where id = ? and project_id = ?", [now, laneId, projectId]);
@@ -6415,6 +6429,11 @@ export function createLaneService({
         } catch (error) {
           logger.warn("lane.delete.cursor_workers_stop_failed", { laneId, error: error instanceof Error ? error.message : String(error) });
         }
+        try {
+          acpSessionPool.evictForWorkspace(row.worktree_path, "lane deleting", { immediate: true });
+        } catch (error) {
+          logger.warn("lane.delete.acp_evict_failed", { laneId, error: error instanceof Error ? error.message : String(error) });
+        }
       }
 
       await runStep("stop_chats", async () => {
@@ -6506,7 +6525,17 @@ export function createLaneService({
       // Not a named step either (the dialog's step list is shared). OpenCode
       // servers outlive the lane's chats and keep watchers in its folder;
       // Windows then refuses the rename below for as long as they run.
-      if (hasWorktree && row.worktree_path) await releaseOpenCodeLaneFolder(laneId, row.worktree_path);
+      if (hasWorktree && row.worktree_path) {
+        await releaseOpenCodeLaneFolder(laneId, row.worktree_path);
+        // Stop any remaining background servers, browsers, watchers or shells
+        // running inside this lane folder before renaming or removing it.
+        try {
+          acpSessionPool.evictForWorkspace(row.worktree_path, "lane deleting", { immediate: true });
+          await reapLaneFolderProcesses(row.worktree_path, { logger });
+        } catch (error) {
+          logger.warn("lane.delete.folder_process_reap_failed", { laneId, error: error instanceof Error ? error.message : String(error) });
+        }
+      }
 
       // Brief grace period so kernel-level handle releases settle on macOS before
       // git tries to unlink the worktree directory.
@@ -9539,17 +9568,32 @@ export function createLaneService({
              updated_at = excluded.updated_at`,
           [args.laneId, projectId, row.worktree_path, risk.reclaimableBytes, now],
         );
-        await stopLaneRuntimeWork(args.laneId);
-        if (runtimeOpts?.teardownEnv) {
-          try {
-            await runtimeOpts.teardownEnv();
-          } catch (error) {
-            warnings.push(`Environment cleanup did not finish: ${error instanceof Error ? error.message : String(error)}`);
-          }
+        let endReclaimCursorRetire: ((outcome: "deleted" | "kept") => void) | null = null;
+        try {
+          endReclaimCursorRetire = await retireCursorSdkWorkspace(normalizedWorktree);
+        } catch (error) {
+          logger.warn("lane.reclaim.cursor_workers_stop_failed", { laneId: args.laneId, error: error instanceof Error ? error.message : String(error) });
         }
-        await releaseOpenCodeLaneFolder(args.laneId, normalizedWorktree);
+        let worktreeRemoved = false;
+        try {
+          await stopLaneRuntimeWork(args.laneId);
+          if (runtimeOpts?.teardownEnv) {
+            try {
+              await runtimeOpts.teardownEnv();
+            } catch (error) {
+              warnings.push(`Environment cleanup did not finish: ${error instanceof Error ? error.message : String(error)}`);
+            }
+          }
+          await releaseOpenCodeLaneFolder(args.laneId, normalizedWorktree);
+          acpSessionPool.evictForWorkspace(normalizedWorktree, "lane reclaiming", { immediate: true });
+          await reapLaneFolderProcesses(normalizedWorktree, { logger }).catch((error) => {
+            logger.warn("lane.reclaim.folder_process_reap_failed", { laneId: args.laneId, error: error instanceof Error ? error.message : String(error) });
+          });
 
-        let worktreeRemoved = !fs.existsSync(normalizedWorktree);
+          worktreeRemoved = !fs.existsSync(normalizedWorktree);
+        } finally {
+          endReclaimCursorRetire?.(worktreeRemoved ? "deleted" : "kept");
+        }
         if (!worktreeRemoved) {
           const initialStat = await fs.promises.lstat(normalizedWorktree);
           if (!initialStat.isDirectory() || initialStat.isSymbolicLink()) {

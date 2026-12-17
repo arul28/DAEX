@@ -28,6 +28,8 @@ import {
   type PiSdkWorkerResponse,
 } from "./piSdkProtocol";
 import { materializeWorkerImages, withOmittedImageHints } from "./workerAttachmentImages";
+import { processIsAlive, startParentDeathWatchdog } from "../shared/processOrphans";
+import { CURSOR_SDK_OWNER_POLL_MS, cursorSdkOwnerStillOwns, readCursorSdkOwnerPid } from "./cursorSdkWorkerGuards";
 import { authorizedSessionFileForId, forkSession, validatedSessionFile } from "./piSdkWorkerFork";
 import { createPiWorkerAuth } from "./piSdkWorkerAuth";
 import {
@@ -1169,6 +1171,28 @@ process.on("message", (raw: unknown) => {
     });
 });
 
-process.once("disconnect", () => {
-  void disposeWorker().finally(() => process.exit(0));
+let piWorkerExiting = false;
+function exitPiWorker(code: number): void {
+  if (piWorkerExiting) return;
+  piWorkerExiting = true;
+  const hardExit = setTimeout(() => process.exit(code), 5_000);
+  hardExit.unref?.();
+  void disposeWorker().finally(() => process.exit(code));
+}
+
+for (const signal of ["SIGINT", "SIGTERM"] as const) {
+  process.on(signal, () => exitPiWorker(0));
+}
+process.once("disconnect", () => exitPiWorker(0));
+const piOwnerPid = readCursorSdkOwnerPid(process.argv) ?? process.ppid;
+startParentDeathWatchdog({
+  parentPid: piOwnerPid,
+  intervalMs: CURSOR_SDK_OWNER_POLL_MS,
+  isAlive: (pid) => cursorSdkOwnerStillOwns({
+    ownerPid: pid,
+    proc: process,
+    platform: process.platform,
+    isAlive: processIsAlive,
+  }),
+  onParentGone: () => exitPiWorker(0),
 });
