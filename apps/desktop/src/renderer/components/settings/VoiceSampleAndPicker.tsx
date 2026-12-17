@@ -14,10 +14,8 @@ export type VoiceCatalogOption = {
 /** Per-voice preview playback with generation guard so rapid clicks never race. */
 export function useVoiceSamplePreview({
   canUseDaexSample,
-  preferredName,
 }: {
   canUseDaexSample: boolean;
-  preferredName: string;
 }) {
   const [sampleVoiceKey, setSampleVoiceKey] = useState<string | null>(null);
   const [sampleState, setSampleState] = useState<"idle" | "loading" | "playing">("idle");
@@ -31,13 +29,6 @@ export function useVoiceSamplePreview({
       sampleAudioRef.current.pause();
       sampleAudioRef.current.src = "";
       sampleAudioRef.current = null;
-    }
-    if (typeof window !== "undefined" && "speechSynthesis" in window) {
-      try {
-        window.speechSynthesis.cancel();
-      } catch {
-        // Ignore synthesis cancel errors.
-      }
     }
     setSampleVoiceKey(null);
     setSampleState("idle");
@@ -54,66 +45,47 @@ export function useVoiceSamplePreview({
     stopSample();
     const seq = sampleReqSeqRef.current;
     setSampleError(null);
-    setSampleVoiceKey(key);
 
-    if (engine === "daex" && window.ade?.voice?.sample && canUseDaexSample) {
-      setSampleState("loading");
-      try {
-        const res = await window.ade.voice.sample(targetVoice);
-        if (sampleReqSeqRef.current !== seq) return;
-        const audio = new Audio(`data:${res.mimeType};base64,${res.audioBase64}`);
-        sampleAudioRef.current = audio;
-        audio.onended = () => {
-          if (sampleReqSeqRef.current === seq) {
-            sampleAudioRef.current = null;
-            setSampleVoiceKey(null);
-            setSampleState("idle");
-          }
-        };
-        audio.onerror = () => {
-          if (sampleReqSeqRef.current === seq) {
-            sampleAudioRef.current = null;
-            setSampleVoiceKey(null);
-            setSampleState("idle");
-            setSampleError("Could not play voice preview.");
-          }
-        };
-        setSampleState("playing");
-        await audio.play();
-        return;
-      } catch (error) {
-        if (sampleReqSeqRef.current !== seq) return;
-        setSampleVoiceKey(null);
-        setSampleState("idle");
-        setSampleError(error instanceof Error ? error.message : "Voice preview unavailable.");
-        return;
-      }
+    if (engine !== "daex" || !window.ade?.voice?.sample || !canUseDaexSample) {
+      setSampleError(
+        engine === "codex"
+          ? "Voice previews aren't available for Codex."
+          : "Sign in on a paid plan or add a Gemini key to preview voices.",
+      );
+      return;
     }
 
-    if (typeof window !== "undefined" && "speechSynthesis" in window) {
-      const utter = new SpeechSynthesisUtterance(
-        `Hey${preferredName ? ` ${preferredName}` : ""}, ready whenever you are.`,
-      );
-      utter.onend = () => {
+    setSampleVoiceKey(key);
+    setSampleState("loading");
+    try {
+      const res = await window.ade.voice.sample(targetVoice);
+      if (sampleReqSeqRef.current !== seq) return;
+      const audio = new Audio(`data:${res.mimeType};base64,${res.audioBase64}`);
+      sampleAudioRef.current = audio;
+      audio.onended = () => {
         if (sampleReqSeqRef.current === seq) {
+          sampleAudioRef.current = null;
           setSampleVoiceKey(null);
           setSampleState("idle");
         }
       };
-      utter.onerror = () => {
+      audio.onerror = () => {
         if (sampleReqSeqRef.current === seq) {
+          sampleAudioRef.current = null;
           setSampleVoiceKey(null);
           setSampleState("idle");
+          setSampleError("Could not play voice preview.");
         }
       };
       setSampleState("playing");
-      window.speechSynthesis.speak(utter);
-    } else {
+      await audio.play();
+    } catch (error) {
+      if (sampleReqSeqRef.current !== seq) return;
       setSampleVoiceKey(null);
       setSampleState("idle");
-      setSampleError("Voice preview isn't available on this platform.");
+      setSampleError(error instanceof Error ? error.message : "Voice preview unavailable.");
     }
-  }, [canUseDaexSample, preferredName, sampleState, sampleVoiceKey, stopSample]);
+  }, [canUseDaexSample, sampleState, sampleVoiceKey, stopSample]);
 
   return {
     sampleVoiceKey,
@@ -157,6 +129,7 @@ export function AllVoicesPopover({
   engine,
   options,
   selectedId,
+  canPreview,
   sampleVoiceKey,
   sampleState,
   onSelect,
@@ -167,6 +140,7 @@ export function AllVoicesPopover({
   engine: VoiceEngine;
   options: readonly VoiceCatalogOption[];
   selectedId: string;
+  canPreview: boolean;
   sampleVoiceKey: string | null;
   sampleState: "idle" | "loading" | "playing";
   onSelect: (id: string) => void;
@@ -246,15 +220,17 @@ export function AllVoicesPopover({
                     <span className="ade-voice-picker-name">{opt.name}</span>
                     <span className="ade-voice-picker-tone">{opt.tone}</span>
                   </button>
-                  <button
-                    type="button"
-                    className="ade-voice-tile-play"
-                    data-playing={playing}
-                    aria-label={playing ? `Stop ${opt.name} sample` : `Preview ${opt.name}`}
-                    onClick={() => onPreview(opt.id)}
-                  >
-                    <VoicePlayGlyph active={sampleVoiceKey === sampleKey} state={sampleState} />
-                  </button>
+                  {canPreview ? (
+                    <button
+                      type="button"
+                      className="ade-voice-tile-play"
+                      data-playing={playing}
+                      aria-label={playing ? `Stop ${opt.name} sample` : `Preview ${opt.name}`}
+                      onClick={() => onPreview(opt.id)}
+                    >
+                      <VoicePlayGlyph active={sampleVoiceKey === sampleKey} state={sampleState} />
+                    </button>
+                  ) : null}
                 </div>
               );
             })}

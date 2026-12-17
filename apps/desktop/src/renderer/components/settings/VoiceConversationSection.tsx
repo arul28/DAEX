@@ -217,7 +217,6 @@ export function VoiceConversationSection() {
     handleSampleVoice,
   } = useVoiceSamplePreview({
     canUseDaexSample,
-    preferredName: preferences.preferredName,
   });
 
   // Fetch Codex voice catalog when Codex engine is active.
@@ -287,6 +286,7 @@ export function VoiceConversationSection() {
   }, []);
 
   const isDaex = preferences.engine === "daex";
+  const canPreviewVoice = isDaex && canUseDaexSample;
 
   const visibleGeminiVoices = useMemo<GeminiVoiceName[]>(() => {
     const selected = preferences.geminiVoice;
@@ -408,16 +408,18 @@ export function VoiceConversationSection() {
           <span className="ade-voice-tile-name">{name}</span>
           <span className="ade-voice-tile-tone">{tone}</span>
         </button>
-        <button
-          type="button"
-          className="ade-voice-tile-play"
-          data-playing={playing}
-          aria-label={playing ? `Stop ${name} preview` : `Preview ${name}`}
-          title={playing ? "Stop preview" : `Preview ${name}`}
-          onClick={onPreview}
-        >
-          <VoicePlayGlyph active={sampleVoiceKey === sampleKey} state={sampleState} />
-        </button>
+        {canPreviewVoice ? (
+          <button
+            type="button"
+            className="ade-voice-tile-play"
+            data-playing={playing}
+            aria-label={playing ? `Stop ${name} preview` : `Preview ${name}`}
+            title={playing ? "Stop preview" : `Preview ${name}`}
+            onClick={onPreview}
+          >
+            <VoicePlayGlyph active={sampleVoiceKey === sampleKey} state={sampleState} />
+          </button>
+        ) : null}
       </div>
     );
   };
@@ -623,7 +625,13 @@ export function VoiceConversationSection() {
 
             <ModernRow
               title="Voice"
-              hint={isDaex ? "Pick a voice. Press play to hear it." : "Codex speaks with your ChatGPT voice unless you pick one."}
+              hint={
+                isDaex
+                  ? (canPreviewVoice
+                    ? "Pick a voice. Press play to hear it."
+                    : "Pick a voice. Sign in on a paid plan or add a Gemini key to preview voices.")
+                  : "Codex speaks with your ChatGPT voice unless you pick one. Voice previews aren't available for Codex."
+              }
               control={(
                 <AllVoicesPopover
                   open={allVoicesOpen}
@@ -631,6 +639,7 @@ export function VoiceConversationSection() {
                   engine={preferences.engine}
                   options={isDaex ? geminiPickerOptions : codexPickerOptions}
                   selectedId={isDaex ? preferences.geminiVoice : (preferences.voiceExplicit ? preferences.voice : "")}
+                  canPreview={canPreviewVoice}
                   sampleVoiceKey={sampleVoiceKey}
                   sampleState={sampleState}
                   onSelect={(id) => {

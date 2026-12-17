@@ -279,8 +279,17 @@ describe("DAEX Voice account-directory routes", () => {
     }
     mockGemini({ interactionId: "int_cap_5" });
     expect((await callVoice(capEnv, "/voice/session", { sub: "user_cap", body: {} })).status).toBe(429);
-    // Expired abandoned holds (past 30m token TTL + 5m grace) are released automatically by cron,
-    // while keeping `settled_at` null so a live call >35m still settles real spend truthfully.
+    // Submitting a zero-usage report early must NOT release the $0.25 admission hold while the token window is active.
+    const zeroEarly = await callVoice(capEnv, "/voice/usage", {
+      sub: "user_cap",
+      nowMs: NOW + 5_000,
+      body: { interactionId: "int_cap_1", durationSeconds: 0 },
+    });
+    expect(zeroEarly.status).toBe(200);
+    expect(Number(capEnv.usageRow("user_cap")?.reserved_cost_micros ?? 0)).toBe(1_000_000);
+    expect((await callVoice(capEnv, "/voice/session", { sub: "user_cap", body: {} })).status).toBe(429);
+    // Expired holds (past 30m token TTL + 5m grace) are released automatically by cron,
+    // while keeping `settled_at` null on unsettled sessions so a live call >35m still settles truthfully.
     await cleanupVoiceUsageDays(capEnv, NOW + 40 * 60_000);
     expect(Number(capEnv.usageRow("user_cap")?.reserved_cost_micros ?? 0)).toBe(0);
     expect(Number(capEnv.usageRow(VOICE_FLEET_ROW)?.reserved_cost_micros ?? 0)).toBe(0);

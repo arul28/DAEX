@@ -314,9 +314,12 @@ async function refundCallSlot(
 }
 
 /**
- * Conditionally upserts settled usage and releases the session's admission hold
- * ONLY when the target `voice_sessions` row is still unsettled inside the same
- * atomic D1 batch transaction.
+ * Conditionally upserts settled usage and releases ONLY the portion of the
+ * session's admission hold covered by `settledCostMicros` (`min(hold, settled)`),
+ * leaving any residual hold in `reserved_cost_micros` until the 35-minute token
+ * window expires. That prevents a caller from escaping daily spend caps by
+ * immediately submitting a zero-usage report while keeping an active WebRTC
+ * session running, without ever double-counting settled spend.
  */
 function prepareConditionalUsageStmt(
   env: DaexVoiceEnv,
@@ -352,9 +355,12 @@ function prepareConditionalUsageStmt(
       estimated_cost_micros = estimated_cost_micros + excluded.estimated_cost_micros,
       reserved_cost_micros = max(
         0,
-        reserved_cost_micros - coalesce(
-          (select reserved_cost_micros from voice_sessions where interaction_id = ? and user_id = ? and settled_at is null),
-          0
+        reserved_cost_micros - min(
+          coalesce(
+            (select reserved_cost_micros from voice_sessions where interaction_id = ? and user_id = ? and settled_at is null),
+            0
+          ),
+          excluded.estimated_cost_micros
         )
       ),
       updated_at = excluded.updated_at
@@ -649,6 +655,9 @@ export async function handleDaexVoiceRequest(
 
     // Commit both aggregate updates and the settled marker inside one atomic D1
     // transaction so retries never observe `duplicate: true` without settled totals.
+    // Only the portion of the admission hold covered by `estimatedCostMicros` is
+    // released immediately; any residual hold stays until the 35-minute token TTL
+    // expires so a zero-usage report cannot bypass daily spend caps.
     try {
       const results = await env.DB.batch([
         prepareConditionalUsageStmt(
@@ -672,8 +681,8 @@ export async function handleDaexVoiceRequest(
           nowMs,
         ),
         env.DB.prepare(
-          "update voice_sessions set settled_at = ?, reserved_cost_micros = 0 where interaction_id = ? and user_id = ? and settled_at is null",
-        ).bind(nowMs, interactionId, caller),
+          "update voice_sessions set settled_at = ?, reserved_cost_micros = max(0, reserved_cost_micros - ?) where interaction_id = ? and user_id = ? and settled_at is null",
+        ).bind(nowMs, estimatedCostMicros, interactionId, caller),
       ]);
       if ((results[2]?.meta?.changes ?? 0) !== 1) {
         skipAnalytics = true;
@@ -894,27 +903,41 @@ export async function voiceReportLine(
 export async function cleanupVoiceUsageDays(env: { DB: D1Database }, nowMs: number = Date.now()): Promise<void> {
   const holdCutoffMs = nowMs - EXPIRED_HOLD_MS;
   const expired = await env.DB.prepare(
-    "select interaction_id, user_id, day, reserved_cost_micros from voice_sessions where settled_at is null and reserved_cost_micros > 0 and created_at < ? limit 100",
+    "select interaction_id, user_id, day, reserved_cost_micros from voice_sessions where reserved_cost_micros > 0 and created_at < ? limit 100",
   ).bind(holdCutoffMs).all<{ interaction_id: string; user_id: string; day: string; reserved_cost_micros: number }>();
   for (const row of expired.results ?? []) {
-    const release = Math.max(0, Number(row.reserved_cost_micros ?? 0) || 0);
-    // Release only the pending admission hold (`reserved_cost_micros = 0`) and
-    // leave `settled_at` null so a live call lasting >35m still settles truthfully.
+    // Release any remaining admission hold (abandoned mints or residual holds
+    // from short/zero-usage settlements) once the 30m token TTL + 5m grace has
+    // elapsed, reading the live hold inside the transaction so concurrent
+    // settlement never double-subtracts, and leaving `settled_at` untouched so
+    // live calls lasting >35m still settle truthfully.
     await env.DB.batch([
       env.DB.prepare(`
         update voice_usage_days
-        set reserved_cost_micros = max(0, reserved_cost_micros - ?), updated_at = ?
+        set reserved_cost_micros = max(
+          0,
+          reserved_cost_micros - coalesce(
+            (select reserved_cost_micros from voice_sessions where interaction_id = ? and reserved_cost_micros > 0),
+            0
+          )
+        ),
+        updated_at = ?
         where day = ? and user_id = ?
-          and exists (select 1 from voice_sessions where interaction_id = ? and settled_at is null and reserved_cost_micros > 0)
-      `).bind(release, nowMs, row.day, row.user_id, row.interaction_id),
+      `).bind(row.interaction_id, nowMs, row.day, row.user_id),
       env.DB.prepare(`
         update voice_usage_days
-        set reserved_cost_micros = max(0, reserved_cost_micros - ?), updated_at = ?
+        set reserved_cost_micros = max(
+          0,
+          reserved_cost_micros - coalesce(
+            (select reserved_cost_micros from voice_sessions where interaction_id = ? and reserved_cost_micros > 0),
+            0
+          )
+        ),
+        updated_at = ?
         where day = ? and user_id = ?
-          and exists (select 1 from voice_sessions where interaction_id = ? and settled_at is null and reserved_cost_micros > 0)
-      `).bind(release, nowMs, row.day, VOICE_FLEET_ROW, row.interaction_id),
+      `).bind(row.interaction_id, nowMs, row.day, VOICE_FLEET_ROW),
       env.DB.prepare(
-        "update voice_sessions set reserved_cost_micros = 0 where interaction_id = ? and settled_at is null and reserved_cost_micros > 0",
+        "update voice_sessions set reserved_cost_micros = 0 where interaction_id = ? and reserved_cost_micros > 0",
       ).bind(row.interaction_id),
     ]);
   }
