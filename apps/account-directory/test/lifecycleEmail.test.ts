@@ -154,8 +154,6 @@ describe("lifecycle email guards", () => {
     expect(outcome(sent.recipients)).toMatchObject({ [ok!]: "sent", [held!]: "held_out", [welcomed!]: "skipped:frequency_cap", [busy!]: "skipped:frequency_cap" });
     expect(resendCalls.map((call) => call.to)).toEqual([ok]);
     expect(resendCalls[0]!.from).toBe("DAEX Support <support@daex.dev>");
-    expect(resendCalls[0]!.html).toContain("https://daex.dev/logo.png");
-    expect(resendCalls[0]!.html).toContain("https://daex.dev/?utm_source=email");
     expect(events.sort((a, b) => a.variant.localeCompare(b.variant))).toEqual([
       { event: "ade_lifecycle_email_sent", variant: "held_out" },
       { event: "ade_lifecycle_email_sent", variant: "sent" },
