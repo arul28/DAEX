@@ -9445,6 +9445,21 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
       if (!scheme) {
         scheme = targets.find((candidate) => candidate.projectPath === projectPath && candidate.scheme)?.scheme ?? null;
       }
+      if (!scheme && projectPath.endsWith(".xcworkspace")) {
+        const wsDir = path.dirname(projectPath);
+        const wsBase = path.basename(projectPath, ".xcworkspace");
+        const siblingMatch = targets.find((candidate) => (
+          candidate.projectPath
+          && candidate.scheme
+          && path.dirname(candidate.projectPath) === wsDir
+          && path.basename(candidate.projectPath, ".xcodeproj") === wsBase
+        )) ?? targets.find((candidate) => (
+          candidate.projectPath
+          && candidate.scheme
+          && path.dirname(candidate.projectPath) === wsDir
+        ));
+        scheme = siblingMatch?.scheme ?? null;
+      }
       bundleId = targets.find((candidate) => candidate.projectPath === projectPath && candidate.scheme === scheme)?.bundleId ?? null;
     } else {
       const first = targets.find((candidate) => candidate.projectPath && candidate.scheme && (!scheme || candidate.scheme === scheme));

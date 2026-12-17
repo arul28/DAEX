@@ -476,6 +476,15 @@ describe("what screen control may do", () => {
             const imageWidth = Math.round(5_120 * scale);
             const imageHeight = Math.round(1_440 * scale);
             writeFileSync(String(command.path), `png-${imageWidth}x${imageHeight}`);
+            const ocrPath = typeof command.ocrPath === "string" ? command.ocrPath : null;
+            if (ocrPath) {
+              writeFileSync(ocrPath, "png-5120x1440");
+              return {
+                ok: true, displayId: 1, imageWidth, imageHeight,
+                ocrImageWidth: 5_120, ocrImageHeight: 1_440,
+                x: 0, y: 0, width: 5_120, height: 1_440,
+              };
+            }
             return { ok: true, displayId: 1, imageWidth, imageHeight, x: 0, y: 0, width: 5_120, height: 1_440 };
           }
           return origAsk(command);
@@ -506,7 +515,8 @@ describe("what screen control may do", () => {
       expect(look.height).toBe(441);
       expect(look.textsRead).toBe(true);
       expect(look.texts).toContainEqual({ text: "Deploy", x: 784, y: 221, width: 98, height: 20 });
-      expect(ultrawideNative.sent.filter((c) => c.type === "look").map((c) => c.maxSide)).toEqual([1_568, 5_120]);
+      // Single capture produces both the 1568 model image and the native 5120x1440 OCR image.
+      expect(ultrawideNative.sent.filter((c) => c.type === "look").map((c) => c.maxSide)).toEqual([1_568]);
       expect(ocrPaths).toHaveLength(1);
       expect(existsSync(ocrPaths[0]!)).toBe(false);
 

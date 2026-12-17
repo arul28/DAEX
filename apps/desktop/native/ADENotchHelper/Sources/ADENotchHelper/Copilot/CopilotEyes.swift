@@ -10,8 +10,10 @@ import UniformTypeIdentifiers
 /// What the co-pilot may know about the person's screen: a picture without
 /// DAEX's own drawings, and the control under one point.
 enum CopilotEyes {
-    /// A PNG of one display, without any window of this process.
-    static func look(displayId: UInt32?, maxSide: Int, path: String) async -> Result<[String: Any], CopilotEyesError> {
+    /// A PNG of one display, without any window of this process. When `ocrPath` is
+    /// provided and the display exceeds `maxSide`, captures once at native resolution
+    /// (capped at 8192) for OCR and downscales that same frame to `maxSide` for `path`.
+    static func look(displayId: UInt32?, maxSide: Int, path: String, ocrPath: String? = nil) async -> Result<[String: Any], CopilotEyesError> {
         guard CGPreflightScreenCaptureAccess() else {
             CGRequestScreenCaptureAccess()
             return .failure(.code("screen_recording_required"))
@@ -24,20 +26,59 @@ enum CopilotEyes {
               let display = content.displays.first(where: { $0.displayID == wanted })
         else { return .failure(.code("no_display")) }
         let own = content.windows.filter { $0.owningApplication?.processID == getpid() }
+        let maxDisplaySide = max(display.width, display.height)
+        let scale = min(1, Double(maxSide) / Double(maxDisplaySide))
+        let outWidth = max(1, Int((Double(display.width) * scale).rounded()))
+        let outHeight = max(1, Int((Double(display.height) * scale).rounded()))
+        let captureForOcr = ocrPath != nil && (outWidth < display.width || outHeight < display.height)
         let configuration = SCStreamConfiguration()
-        let scale = min(1, Double(maxSide) / Double(max(display.width, display.height)))
-        configuration.width = max(1, Int((Double(display.width) * scale).rounded()))
-        configuration.height = max(1, Int((Double(display.height) * scale).rounded()))
+        if captureForOcr {
+            let ocrScale = min(1, 8_192.0 / Double(maxDisplaySide))
+            configuration.width = max(1, Int((Double(display.width) * ocrScale).rounded()))
+            configuration.height = max(1, Int((Double(display.height) * ocrScale).rounded()))
+        } else {
+            configuration.width = outWidth
+            configuration.height = outHeight
+        }
         configuration.showsCursor = false
         let filter = SCContentFilter(display: display, excludingWindows: own)
-        guard let image = try? await SCScreenshotManager.captureImage(contentFilter: filter, configuration: configuration),
-              write(image, to: path)
+        guard let captured = try? await SCScreenshotManager.captureImage(contentFilter: filter, configuration: configuration)
         else { return .failure(.code("capture_failed")) }
         let bounds = CGDisplayBounds(wanted)
-        return .success([
-            "displayId": wanted, "imageWidth": image.width, "imageHeight": image.height,
+        var payload: [String: Any] = [
+            "displayId": wanted,
             "x": bounds.minX, "y": bounds.minY, "width": bounds.width, "height": bounds.height,
-        ])
+        ]
+        if captureForOcr, let ocrPath, let scaled = resize(captured, width: outWidth, height: outHeight) {
+            guard write(scaled, to: path) else { return .failure(.code("capture_failed")) }
+            payload["imageWidth"] = scaled.width
+            payload["imageHeight"] = scaled.height
+            if write(captured, to: ocrPath) {
+                payload["ocrImageWidth"] = captured.width
+                payload["ocrImageHeight"] = captured.height
+            }
+            return .success(payload)
+        }
+        guard write(captured, to: path) else { return .failure(.code("capture_failed")) }
+        payload["imageWidth"] = captured.width
+        payload["imageHeight"] = captured.height
+        return .success(payload)
+    }
+
+    private static func resize(_ image: CGImage, width: Int, height: Int) -> CGImage? {
+        let colorSpace = image.colorSpace ?? CGColorSpaceCreateDeviceRGB()
+        guard let ctx = CGContext(
+            data: nil,
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: 0,
+            space: colorSpace,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else { return nil }
+        ctx.interpolationQuality = .high
+        ctx.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+        return ctx.makeImage()
     }
 
     static func write(_ image: CGImage, to path: String) -> Bool {

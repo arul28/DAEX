@@ -533,15 +533,23 @@ function nativeProjectRootFlags(appRoot: string | null | undefined, explicitSubp
   return root ? ["--project-root", root] : [];
 }
 
-function localTestProjectFlags(app: MobilePlanFacts["app"]): string[] {
+function localTestProjectFlags(app: MobilePlanFacts["app"], effectiveProjectRoot?: string | null): string[] {
   const rel = app.xcodeProjectPath?.trim();
   if (!rel || path.isAbsolute(rel) || !/\.(?:xcodeproj|xcworkspace)$/u.test(rel)) return [];
   if (rel.split(/[\\/]/).includes("..")) return [];
+  let projectArg = rel;
   if (app.root) {
     const resolved = path.resolve(app.root, rel);
     if (!isPathInside(resolved, app.root)) return [];
+    const baseRoot = effectiveProjectRoot?.trim();
+    if (baseRoot && path.resolve(baseRoot) !== path.resolve(app.root)) {
+      if (!isPathInside(resolved, baseRoot)) return [];
+      const fromBase = path.relative(baseRoot, resolved).split(path.sep).join("/");
+      if (!fromBase || path.isAbsolute(fromBase) || fromBase.split("/").includes("..")) return [];
+      projectArg = fromBase;
+    }
   }
-  const flags = ["--project", rel];
+  const flags = ["--project", projectArg];
   const scheme = app.xcodeScheme?.trim();
   if (scheme) flags.push("--scheme", scheme);
   return flags;
@@ -754,6 +762,7 @@ function previewOrTestSteps(input: {
   intent: "preview" | "test";
   app: MobilePlanFacts["app"];
   explicitSubpath: string | null;
+  workspaceRoot?: string | null;
   laneId?: string | null;
   workspaceCli: string[];
   target: { kind: "local" } | { kind: "cloud-iphone" } | { kind: "peer" | "cloud-mac"; machineTarget: string; label: string; cli: string[] };
@@ -767,7 +776,10 @@ function previewOrTestSteps(input: {
   if (input.target.kind === "local") {
     const local = localSimulatorFlags(input.laneId);
     if (input.intent === "test") {
-      const projectFlags = localTestProjectFlags(input.app);
+      const projectFlags = localTestProjectFlags(
+        input.app,
+        nativeRootFlags.length > 0 ? input.app.root : input.workspaceRoot,
+      );
       return [{ label: "Run tests on this Mac's simulator", argv: ["daex", "apple", "test", ...local, ...nativeRootFlags, ...projectFlags, "--text"] }];
     }
     if (isExpo) {
@@ -1206,6 +1218,7 @@ export function resolveMobilePlan(input: {
           intent,
           app: facts.app,
           explicitSubpath,
+          workspaceRoot: input.workspaceRoot,
           laneId,
           workspaceCli: peerCli,
           target: { kind: "local" },

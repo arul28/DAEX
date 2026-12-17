@@ -71,7 +71,16 @@ const ASSIST_RELAX_MS = 2_500;
 /** Drawings of a lesson stay this long after the turn, so the person can follow them. */
 const LESSON_AFTER_TURN_MS = 10 * 60_000;
 
-type Look = CopilotLook & { owner?: string; boxes: OcrBox[]; screen: Rect; at: number; /** The screen changed under it. */ acted: boolean };
+type Look = CopilotLook & {
+  owner?: string;
+  boxes: OcrBox[];
+  screen: Rect;
+  at: number;
+  /** The screen changed under it. */
+  acted: boolean;
+  /** Same-frame high-res capture written by the native helper for OCR; deleted once read. */
+  ocrImage?: { path: string; width: number; height: number } | null;
+};
 type Armed = { epoch: number; idleMs: number; at: number };
 
 type Session = {
@@ -336,6 +345,16 @@ export function createCopilotService(deps: CopilotServiceDeps) {
   const startNative = deps.startNative ?? startCopilotNative;
   const ocr = deps.ocr ?? ((file) => localPerceptionService.ocr(file));
   const own = new Set<Session>();
+  const lookExpiryTimers = new Set<ReturnType<typeof setTimeout>>();
+
+  function scheduleLooksExpiry(folder: string): void {
+    const timer = setTimeout(() => {
+      lookExpiryTimers.delete(timer);
+      void rm(folder, { recursive: true, force: true }).catch(() => undefined);
+    }, LOOK_RETENTION_MS);
+    timer.unref?.();
+    lookExpiryTimers.add(timer);
+  }
   function releaseHandedHold(chat: string): void {
     const handed = machine.handed.get(chat);
     if (!handed) return;
@@ -550,6 +569,7 @@ export function createCopilotService(deps: CopilotServiceDeps) {
     if (session.relax) clearTimeout(session.relax);
     session.activeAnnotations.clear();
     session.native.dispose();
+    scheduleLooksExpiry(session.looksFolder);
     // Release any 30-min person hold when screen control is explicitly stopped, turn ends, or chat closes.
     // Keep it on `person_ended` (a remote client ended the session; the local person still holds this screen).
     if (reason === "stopped" || reason === "turn_ended" || reason === "chat_closed") {
@@ -596,7 +616,14 @@ export function createCopilotService(deps: CopilotServiceDeps) {
           ? new CopilotError("copilot_not_started", "The turn ended while screen control started.")
           : new CopilotError("copilot_native_failed", "The screen control helper ended while it started.");
       }
-      const { root: looksRoot, folder: looksFolder } = createSessionLooksFolder();
+      let looksRoot: string;
+      let looksFolder: string;
+      try {
+        ({ root: looksRoot, folder: looksFolder } = createSessionLooksFolder());
+      } catch (error) {
+        native.dispose();
+        throw error;
+      }
       void pruneExpiredLookDirs(looksRoot, looksFolder);
       session = {
         chat, mode: input.mode, native, looksFolder, startedAt: Date.now(), generation: 0, epoch: 0, armed: null, stopped: 0, look: null, looks: 0, unreadReported: false,
@@ -677,21 +704,30 @@ export function createCopilotService(deps: CopilotServiceDeps) {
   }
 
   async function capture(session: Session, displayId: number | null, generation: number, snapshot?: Awaited<ReturnType<typeof tree>>): Promise<Look> {
-    const file = path.join(session.looksFolder, `look-${(session.looks += 1)}.png`);
+    const lookIndex = (session.looks += 1);
+    const file = path.join(session.looksFolder, `look-${lookIndex}.png`);
+    const ocrPath = path.join(session.native.folder, `ocr-${lookIndex}.png`);
     const [{ nodes, owner }, reply] = await Promise.all([
       snapshot ?? tree(session, displayId, generation),
-      session.native.ask({ type: "look", maxSide: LOOK_MAX_SIDE, path: file, ...(displayId != null ? { displayId } : {}) }, 15_000),
+      session.native.ask({ type: "look", maxSide: LOOK_MAX_SIDE, path: file, ocrPath, ...(displayId != null ? { displayId } : {}) }, 15_000),
     ]);
     check(session, generation);
-    if (!reply.ok) throw nativeProblem(reply.code);
+    if (!reply.ok) {
+      void rm(ocrPath, { force: true }).catch(() => undefined);
+      throw nativeProblem(reply.code);
+    }
     // Keep the one before it: the Scout may still compare them.
-    void rm(path.join(session.looksFolder, `look-${session.looks - 2}.png`), { force: true }).catch(() => undefined);
+    void rm(path.join(session.looksFolder, `look-${lookIndex - 2}.png`), { force: true }).catch(() => undefined);
     const width = Number(reply.imageWidth), height = Number(reply.imageHeight);
     const screen = { x: Number(reply.x), y: Number(reply.y), width: Number(reply.width), height: Number(reply.height) };
+    const ocrW = Number(reply.ocrImageWidth), ocrH = Number(reply.ocrImageHeight);
+    const ocrImage = Number.isFinite(ocrW) && Number.isFinite(ocrH) && ocrW > 0 && ocrH > 0
+      ? { path: ocrPath, width: ocrW, height: ocrH }
+      : null;
     const elements = project(nodes, screen, width, height);
     const look: Look = {
       screenshotPath: file, width, height, screen, elements, owner, displayId: Number(reply.displayId),
-      texts: [], boxes: [], textsRead: false, at: Date.now(), acted: false,
+      texts: [], boxes: [], textsRead: false, at: Date.now(), acted: false, ocrImage,
     };
     session.look = look;
     return look;
@@ -701,7 +737,24 @@ export function createCopilotService(deps: CopilotServiceDeps) {
     let read: LocalOcrResult | null = null;
     let expectedW = look.width;
     let expectedH = look.height;
-    if (needsNativeResolutionOcr(look)) {
+    const sameFrameOcr = look.ocrImage ?? null;
+    look.ocrImage = null;
+    if (sameFrameOcr) {
+      try {
+        if (needsNativeResolutionOcr(look)) {
+          const nativeRead = await ocr(sameFrameOcr.path).catch(() => null);
+          if (session.look !== look) return;
+          if (nativeRead?.ok && nativeRead.imgW === sameFrameOcr.width && nativeRead.imgH === sameFrameOcr.height) {
+            read = nativeRead;
+            expectedW = sameFrameOcr.width;
+            expectedH = sameFrameOcr.height;
+          }
+        }
+      } finally {
+        await rm(sameFrameOcr.path, { force: true }).catch(() => undefined);
+      }
+    } else if (needsNativeResolutionOcr(look)) {
+      // Fallback for older installed native helpers that ignore `ocrPath`: request a high-res frame once.
       const ocrFile = path.join(session.native.folder, `ocr-${session.looks}.png`);
       const nativeMaxSide = Math.min(OCR_MAX_SIDE, Math.max(look.screen.width, look.screen.height));
       try {
@@ -710,7 +763,13 @@ export function createCopilotService(deps: CopilotServiceDeps) {
           15_000,
         ).catch(() => null);
         if (session.look !== look) return;
-        if (ocrReply?.ok) {
+        if (
+          ocrReply?.ok
+          && Number(ocrReply.x) === look.screen.x
+          && Number(ocrReply.y) === look.screen.y
+          && Number(ocrReply.width) === look.screen.width
+          && Number(ocrReply.height) === look.screen.height
+        ) {
           const ocrW = Number(ocrReply.imageWidth);
           const ocrH = Number(ocrReply.imageHeight);
           if (ocrW > 0 && ocrH > 0) {
@@ -1447,6 +1506,8 @@ export function createCopilotService(deps: CopilotServiceDeps) {
     dispose(): void {
       stopListening?.();
       for (const session of [...own]) end(session, "stopped");
+      for (const timer of lookExpiryTimers) clearTimeout(timer);
+      lookExpiryTimers.clear();
       for (const chat of [...machine.handed.keys()]) releaseHandedHold(chat);
     },
   };

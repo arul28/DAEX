@@ -286,8 +286,24 @@ async function detectXcodeSource(dir: string): Promise<{
         return aWs - bWs || a.name.localeCompare(b.name);
       });
     if (containers.length > 0) {
-      const projectPath = path.join(folder.root, containers[0]!.name);
-      const scheme = await detectSharedXcodeScheme(projectPath);
+      const primary = containers[0]!;
+      const projectPath = path.join(folder.root, primary.name);
+      let scheme = await detectSharedXcodeScheme(projectPath);
+      if (!scheme && primary.name.endsWith(".xcworkspace")) {
+        // CocoaPods and similar workspaces often keep shared schemes in the sibling .xcodeproj.
+        const wsBase = primary.name.slice(0, -".xcworkspace".length);
+        const siblingProjects = containers
+          .filter((item) => item.name.endsWith(".xcodeproj"))
+          .sort((a, b) => {
+            const aMatch = a.name.slice(0, -".xcodeproj".length) === wsBase ? 0 : 1;
+            const bMatch = b.name.slice(0, -".xcodeproj".length) === wsBase ? 0 : 1;
+            return aMatch - bMatch || a.name.localeCompare(b.name);
+          });
+        for (const sibling of siblingProjects) {
+          scheme = await detectSharedXcodeScheme(path.join(folder.root, sibling.name));
+          if (scheme) break;
+        }
+      }
       return { kind: "project", root: folder.root, projectPath, scheme };
     }
   }
