@@ -117,13 +117,19 @@ Thread.detachNewThread {
                 return
             }
             let key = (try? parsed.get().udid)?.uppercased() ?? ""
+            let nonBlocking = (try? parsed.get().isNonBlockingObserver) ?? false
             slots.wait()
             drained.enter()
             let previous = tails[key]
-            tails[key] = Task {
+            let task = Task {
                 defer { slots.signal(); drained.leave() }
                 await previous?.value
                 _ = await runtime.handle(parsed)
+            }
+            // Read-only observers (`watch-frame`, `settle`) must not hold the
+            // per-device queue so subsequent taps/scrolls/resets run immediately.
+            if !nonBlocking {
+                tails[key] = task
             }
             if tails.count > 64 {
                 drained.wait()

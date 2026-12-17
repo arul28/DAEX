@@ -2112,7 +2112,11 @@ describe("CUA engine fixes (O-12, O-14, O-15, L-08)", () => {
           frame += 1;
           return { points: 3, dispatchMs: 36, droppedMoves: 1, changed: true };
         }
-        if (command.type === "scroll" || command.type === "button" || command.type === "type") {
+        if (command.type === "scroll") {
+          frame += 1;
+          return command.checkEffect ? { scrolled: true, changed: true } : {};
+        }
+        if (command.type === "button" || command.type === "type") {
           frame += 1;
           return {};
         }
@@ -2161,6 +2165,84 @@ describe("CUA engine fixes (O-12, O-14, O-15, L-08)", () => {
       focusedResponse = { supported: false, element: null };
       await expect(service.typeText({ ...device, text: "warned" }))
         .resolves.toMatchObject({ ok: true, focus: "unsupported", warning: expect.stringMatching(/unsupported/i) });
+    } finally {
+      service.dispose();
+      restore();
+      reset();
+      platform.mockRestore();
+      fs.rmSync(projectRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("reuses unchanged IOSurface screenshots, supports --no-screenshot AX-only snapshots, and exposes settle/watchFrame", async () => {
+    const platform = vi.spyOn(process, "platform", "get").mockReturnValue("darwin");
+    const projectRoot = fs.mkdtempSync(path.join(os.tmpdir(), "ade-ios-fast-"));
+    const { run } = simulatorRunMock();
+    const reset = __testSetIosSimulatorProcessHooks({ run, commandExists: () => true });
+    const minimalPng = Buffer.from(
+      "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+      "base64",
+    );
+    let screenshotWrites = 0;
+    const helper = fakeSimHelper({
+      onSend(command) {
+        if (command.type === "screenshot") {
+          if (command.ifUnchangedHash === "h1" && command.ifUnchangedSeq === 1) {
+            return { screenAligned: true, unchanged: true, path: command.path, width: 1, height: 1, frameSeq: 1, hash: "h1" };
+          }
+          screenshotWrites += 1;
+          fs.writeFileSync(String(command.path), minimalPng);
+          return { screenAligned: true, unchanged: false, path: command.path, width: 1, height: 1, frameSeq: 1, hash: "h1" };
+        }
+        if (command.type === "ax-describe") {
+          return {
+            tree: JSON.stringify([{ type: "Application", AXLabel: "Settings", frame: { x: 0, y: 0, width: 393, height: 852 }, children: [] }]),
+            pointWidth: 393,
+            pointHeight: 852,
+            scale: 3,
+            frameSeq: 1,
+            frameHash: "h1",
+          };
+        }
+        if (command.type === "settle") {
+          return { settled: true, changed: true, frameSeq: 2, hash: "h2", elapsedMs: 96, changes: 2, quietMs: 120 };
+        }
+        if (command.type === "watch-frame") {
+          return { changed: true, settled: true, frameSeq: 3, hash: "h3", elapsedMs: 44 };
+        }
+        return {};
+      },
+    });
+    const restore = __testSetIosSimulatorHelperFactory(() => helper.client);
+    const service = createIosSimulatorService({ projectRoot, logger: noopLogger, resolveLaneWorktreePath: () => projectRoot });
+    try {
+      const device = { laneId: "lane-a", deviceUdid: "device-1", projectRoot };
+      // First screenshot uses IOSurface directly (zero `xcrun simctl io screenshot` calls).
+      const shot1 = await service.screenshot({ ...device, proof: false });
+      expect(shot1.frameSeq).toBe(1);
+      expect(shot1.frameHash).toBe("h1");
+      expect(shot1.unchanged).toBeUndefined();
+      expect(screenshotWrites).toBe(1);
+      expect(run.mock.calls.some(([, args]) => Array.isArray(args) && args.includes("screenshot"))).toBe(false);
+
+      // Second screenshot on unchanged frame short-circuits PNG encoding and reuses the cached file.
+      const shot2 = await service.screenshot({ ...device, proof: false });
+      expect(shot2.unchanged).toBe(true);
+      expect(shot2.filePath).toBe(shot1.filePath);
+      expect(screenshotWrites).toBe(1);
+
+      // AX-only snapshot (`includeScreenshot: false`) skips screenshot capture and returns frameSeq/frameHash.
+      const snap = await service.getScreenSnapshot({ ...device, includeScreenshot: false });
+      expect(snap.screenshot).toBeNull();
+      expect(snap.screen).toEqual({ width: 393, height: 852, scale: 3 });
+      expect(snap.frameSeq).toBe(1);
+      expect(snap.frameHash).toBe("h1");
+
+      // Event-driven settle & watchFrame pass through cleanly.
+      await expect(service.settle({ ...device, quietMs: 120, timeoutMs: 2000, waitForChange: true }))
+        .resolves.toMatchObject({ ok: true, settled: true, changed: true, frameSeq: 2, hash: "h2", elapsedMs: 96 });
+      await expect(service.watchFrame({ ...device, sinceHash: "h2", timeoutMs: 2000, settleMs: 60 }))
+        .resolves.toMatchObject({ ok: true, changed: true, settled: true, frameSeq: 3, hash: "h3", elapsedMs: 44 });
     } finally {
       service.dispose();
       restore();

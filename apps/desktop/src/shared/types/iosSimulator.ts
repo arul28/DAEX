@@ -227,11 +227,13 @@ export const APPLE_AGENT_ACTIONS = [
   "expoSkillsSync",
   "scaffoldStarter",
 
-  /* Video. */
+  /* Video & frame synchronization. */
   "startStream",
   "stopStream",
   "getStreamStatus",
   "frame",
+  "settle",
+  "watchFrame",
 
   /* The app. `installApp` builds once and installs on any of the lane's
      devices, its extras included, without touching the lane device's session. */
@@ -847,6 +849,12 @@ export type IosSimulatorScreenshot = {
   width: number | null;
   height: number | null;
   capturedAt: string;
+  /** Monotonic content frame sequence from the helper's IOSurface capture, when available. */
+  frameSeq?: number;
+  /** Status-bar-masked pixel hash from the helper's IOSurface capture, when available. */
+  frameHash?: string;
+  /** True when the pixels matched the previous capture and PNG re-encoding was skipped. */
+  unchanged?: boolean;
   /**
    * The proof-drawer row this screenshot was filed as, when it was filed.
    *
@@ -1304,6 +1312,10 @@ export type IosScreenSnapshot = {
   inspectorSnapshot: IosInspectorSnapshot | null;
   truncated?: boolean;
   webDiagnostics?: IosWebDiagnostics | null;
+  /** Monotonic content frame sequence from IOSurface, when available. */
+  frameSeq?: number;
+  /** Status-bar-masked frame hash from IOSurface, when available. */
+  frameHash?: string;
 };
 
 export type IosSimulatorInspectPointArgs = {
@@ -3270,10 +3282,60 @@ export type AppleFrameResult = {
   width: number;
   height: number;
   frameSeq?: number;
+  frameHash?: string;
+  unchanged?: boolean;
   capturedAtMs?: number;
   frameAgeMs?: number;
   dispatchMs?: number;
   droppedMoves?: number;
+};
+
+export type AppleSettleArgs = {
+  laneId?: string | null;
+  chatSessionId?: string | null;
+  deviceUdid?: string | null;
+  /** Consecutive unchanged-content window required to declare UI quiescence (default 150 ms). */
+  quietMs?: number | null;
+  /** Maximum total time to wait for quiescence (default 5000 ms, capped at 25000 ms). */
+  timeoutMs?: number | null;
+  /** Require at least one content change before settling (useful right after triggering navigation). */
+  waitForChange?: boolean | null;
+};
+
+export type AppleSettleResult = {
+  ok: true;
+  settled: boolean;
+  changed: boolean;
+  deviceUdid: string;
+  frameSeq: number | null;
+  hash: string | null;
+  elapsedMs: number;
+  changes: number;
+  quietMs: number;
+};
+
+export type AppleWatchFrameArgs = {
+  laneId?: string | null;
+  chatSessionId?: string | null;
+  deviceUdid?: string | null;
+  /** Baseline status-bar-masked hash to compare against (defaults to current frame). */
+  sinceHash?: string | null;
+  /** Baseline frame sequence to compare against when `sinceHash` is omitted. */
+  sinceSeq?: number | null;
+  /** Maximum time to wait for a frame change (default 5000 ms, capped at 25000 ms). */
+  timeoutMs?: number | null;
+  /** Optional post-change quiescence window before returning (default 0 ms). */
+  settleMs?: number | null;
+};
+
+export type AppleWatchFrameResult = {
+  ok: true;
+  changed: boolean;
+  settled: boolean;
+  deviceUdid: string;
+  frameSeq: number | null;
+  hash: string | null;
+  elapsedMs: number;
 };
 
 /**

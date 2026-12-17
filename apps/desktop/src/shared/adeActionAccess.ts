@@ -672,6 +672,7 @@ export const ADE_ACTION_ACCESS: AdeActionAccessTable = {
     read: [
       "getStatus", "listDevices", "listLaunchTargets", "deviceList", "getStreamStatus",
       "getAppState", "getForegroundApp", "getScreenSnapshot", "getInspectorSnapshot",
+      "settle", "watchFrame",
       "getDeviceSettings", "getEventLog", "recordList", "recordingsTotalBytes",
       "getPreviewCapability", "listPreviewTargets", "resolvePreviewMatch", "getDeviceSession",
       "runtimeList", "getPosture", "getDuoModel", "deviceLeaseStatus", "getAutoRecord", "derivedDataList", "expoPreviewStatus",

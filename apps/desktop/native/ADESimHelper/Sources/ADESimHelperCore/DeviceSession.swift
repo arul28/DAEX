@@ -111,6 +111,9 @@ public actor DeviceSession {
             return StartedCapture(url: server.url, token: server.token, metrics: metrics)
         }
 
+        // Live video capture owns its own IOSurface wiring; drop any headless
+        // stillCapture so we do not keep duplicate framebuffer descriptors open.
+        await closeStillCapture()
         let engine = CaptureEngine(deviceUDID: udid)
         try await engine.start()
         self.engine = engine
@@ -233,6 +236,9 @@ public actor DeviceSession {
     public func closeStillCapture() async {
         await stillCapture?.stop()
         stillCapture = nil
+        lastScreenshotTurns = nil
+        lastScreenshotScreenID = nil
+        lastScreenshotOrientation = nil
     }
 
     public func stopCapture() async {
@@ -422,24 +428,51 @@ public actor DeviceSession {
         return nil
     }
 
+    /// Pre-seed panel metrics and active display from already-observed IOSurface
+    /// dimensions + cached CoreDevice display info so headless input on a foldable
+    /// never shells out to `xcrun simctl io enumerate` or duplicates display XPC.
+    func hintActiveDisplay(screenID: UInt32?, orientation: String?, pixelWidth: Int?, pixelHeight: Int?) {
+        if let screenID {
+            activeScreenID = screenID
+            if let pixelWidth, let pixelHeight, pixelWidth > 0, pixelHeight > 0 {
+                let measured = DeviceMetrics.fromPixels(width: pixelWidth, height: pixelHeight, assumedScale: metrics.scale)
+                panelMetrics[screenID] = measured
+                if engine == nil { metrics = measured }
+            }
+        }
+        if let orientation {
+            hintedOrientation = orientation
+            hintedOrientationAt = .now
+        }
+    }
+
+    private var hintedOrientation: String?
+    private var hintedOrientationAt: ContinuousClock.Instant?
+
     /**
      * Input without a stream (a caller that only taps): nothing has told the
-     * session which panel is on, or measured it. Ask CoreDevice, and size the
-     * panel from the simulator's own screen list, rather than defaulting to
-     * the cover while the inner display is showing. Returns the displays it
-     * read, so the gesture's other questions reuse them; nil when a running
-     * stream already knew.
+     * session which panel is on, or measured it. Prefer the live IOSurface's
+     * own dimensions (~2 ms) before falling back to `simctl io enumerate`.
      */
     private func resolvePanelForInput() async -> [DevicePosture.Display]? {
+        if let active = activeScreenID, panelMetrics[active] != nil,
+           let hintedAt = hintedOrientationAt, ContinuousClock.now - hintedAt < .milliseconds(500) {
+            if engine == nil, let measured = panelMetrics[active] { metrics = measured }
+            return nil
+        }
         if engine != nil, activeScreenID != nil { return nil }
         let displays = await DevicePosture.displays(udid: udid)
         guard let active = displays.first(where: \.active)?.screenID else { return displays }
         activeScreenID = active
         if panelMetrics[active] == nil {
-            let udid = self.udid
-            let sizes = await Task.detached { DevicePosture.panelPixelSizes(udid: udid) }.value
-            for (screen, size) in sizes {
-                panelMetrics[screen] = DeviceMetrics.fromPixels(width: size.width, height: size.height, assumedScale: metrics.scale)
+            if let stamp = await currentFrameStamp(preferredScreenID: active), stamp.width > 0, stamp.height > 0 {
+                panelMetrics[active] = DeviceMetrics.fromPixels(width: stamp.width, height: stamp.height, assumedScale: metrics.scale)
+            } else {
+                let udid = self.udid
+                let sizes = await Task.detached { DevicePosture.panelPixelSizes(udid: udid) }.value
+                for (screen, size) in sizes {
+                    panelMetrics[screen] = DeviceMetrics.fromPixels(width: size.width, height: size.height, assumedScale: metrics.scale)
+                }
             }
         }
         if engine == nil, let measured = panelMetrics[active] { metrics = measured }
@@ -455,11 +488,18 @@ public actor DeviceSession {
     private func readScreenTurns(_ known: [DevicePosture.Display]?) async -> Int {
         // A frame that already arrives wide has been turned for us.
         if metrics.pointWidth > metrics.pointHeight { return 0 }
-        // A foldable marks its live panel; a phone with one screen marks none,
-        // and its screen is the main display.
-        let displays = if let known { known } else { await DevicePosture.displays(udid: udid) }
-        let live = displays.first(where: \.active) ?? displays.first(where: { $0.screenID == 1 })
-        switch live?.orientation {
+        let orientation: String?
+        if let known {
+            let live = known.first(where: \.active) ?? known.first(where: { $0.screenID == 1 })
+            orientation = live?.orientation
+        } else if let hintedAt = hintedOrientationAt, ContinuousClock.now - hintedAt < .milliseconds(500) {
+            orientation = hintedOrientation
+        } else {
+            let displays = await DevicePosture.displays(udid: udid)
+            let live = displays.first(where: \.active) ?? displays.first(where: { $0.screenID == 1 })
+            orientation = live?.orientation
+        }
+        switch orientation {
         case "landscape_left": return 1
         case "landscape_right": return 3
         case "portrait_upside_down": return 2
@@ -707,30 +747,98 @@ public actor DeviceSession {
         return await hid.sendOrientation(orientation: UInt32(value))
     }
 
-    // MARK: - Screenshot
+    // MARK: - Screenshot & Frame Stamps
 
-    func inputFrameHash() async -> Int? {
-        if let hash = await frameStamp()?.hash { return hash }
-        let capture: FrameCapture
-        if let existing = stillCapture {
-            capture = existing
-        } else {
-            let created = FrameCapture()
-            stillCapture = created
-            capture = created
+    public struct ScreenshotCapture: Sendable {
+        public let width: Int
+        public let height: Int
+        public let unchanged: Bool
+        public let frameSeq: UInt64
+        public let hash: Int
+    }
+
+    private func ensureStillCapture() -> FrameCapture {
+        if let existing = stillCapture { return existing }
+        let created = FrameCapture()
+        stillCapture = created
+        return created
+    }
+
+    /// Current IOSurface stamp (live stream if active, else persistent headless
+    /// `stillCapture` — ~2 ms with seed-skip, zero IO port churn).
+    func currentFrameStamp(preferredScreenID: UInt32? = nil) async -> FrameCapture.FrameStamp? {
+        if let engine {
+            return await engine.frameCapture.frameStamp()
         }
-        return await capture.stillHashPersistent(udid: udid, screenID: activeScreenID)
+        let targetScreen = preferredScreenID ?? activeScreenID
+        return await ensureStillCapture().stillStampPersistent(udid: udid, screenID: targetScreen)
     }
 
-    func frameStamp() async -> FrameCapture.FrameStamp? {
-        await engine?.frameCapture.frameStamp()
+    func inputFrameHash(preferredScreenID: UInt32? = nil) async -> Int? {
+        await currentFrameStamp(preferredScreenID: preferredScreenID)?.hash
     }
 
-    /// A headless read needs neither an HTTP server nor an H.264/JPEG round trip.
-    public func screenshot(path: String) async throws -> (width: Int, height: Int) {
-        await followLivePanel()
-        let capture = engine?.frameCapture ?? FrameCapture()
-        let image = try await capture.snapshot(udid: udid, screenID: activeScreenID)
+    func frameStamp(preferredScreenID: UInt32? = nil) async -> FrameCapture.FrameStamp? {
+        await currentFrameStamp(preferredScreenID: preferredScreenID)
+    }
+
+    private var lastScreenshotTurns: Int?
+    private var lastScreenshotScreenID: UInt32?
+    private var lastScreenshotOrientation: String?
+
+    /// Direct IOSurface screenshot with optional unchanged-frame short-circuit
+    /// and in-memory CoreGraphics rotation so the output PNG is always interface-oriented.
+    public func screenshot(
+        path: String,
+        ifUnchangedHash: Int? = nil,
+        ifUnchangedSeq: UInt64? = nil,
+        preferredScreenID: UInt32? = nil,
+        orientation: String? = nil,
+        rotationTurns: Int? = nil
+    ) async throws -> ScreenshotCapture {
+        if let preferredScreenID {
+            activeScreenID = preferredScreenID
+        } else if await isFoldable(), activeScreenID == nil {
+            await followLivePanel()
+        }
+        let capture = engine?.frameCapture ?? ensureStillCapture()
+        let normalizedOrientation = orientation?.replacingOccurrences(of: "-", with: "_") ?? ""
+        let canReuseUnchanged = lastScreenshotScreenID == activeScreenID
+            && lastScreenshotOrientation == normalizedOrientation
+            && (rotationTurns == nil || lastScreenshotTurns == (((rotationTurns ?? 0) % 4) + 4) % 4)
+        var result = try await capture.snapshotPersistent(
+            udid: udid,
+            screenID: activeScreenID,
+            ifUnchangedHash: canReuseUnchanged ? ifUnchangedHash : nil,
+            ifUnchangedSeq: canReuseUnchanged ? ifUnchangedSeq : nil
+        )
+        if case let .unchanged(stamp) = result {
+            let computedTurns = rotationTurns.map { (($0 % 4) + 4) % 4 }
+                ?? Self.rotationTurns(orientation: orientation, width: stamp.width, height: stamp.height)
+            if lastScreenshotTurns == computedTurns {
+                let outW = computedTurns % 2 == 1 ? stamp.height : stamp.width
+                let outH = computedTurns % 2 == 1 ? stamp.width : stamp.height
+                return ScreenshotCapture(
+                    width: outW,
+                    height: outH,
+                    unchanged: true,
+                    frameSeq: stamp.frameSeq,
+                    hash: stamp.hash
+                )
+            }
+            result = try await capture.snapshotPersistent(
+                udid: udid,
+                screenID: activeScreenID,
+                ifUnchangedHash: nil,
+                ifUnchangedSeq: nil
+            )
+        }
+        guard case let .image(rawImage, stamp) = result else {
+            throw SessionError.screenshotFailed("Unexpected unchanged snapshot without baseline.")
+        }
+        let turns = rotationTurns.map { (($0 % 4) + 4) % 4 }
+            ?? Self.rotationTurns(orientation: orientation, width: rawImage.width, height: rawImage.height)
+        let image = Self.rotateImage(rawImage, turns: turns) ?? rawImage
         let url = URL(fileURLWithPath: path)
         try FileManager.default.createDirectory(
             at: url.deletingLastPathComponent(),
@@ -743,7 +851,65 @@ public actor DeviceSession {
         guard CGImageDestinationFinalize(destination) else {
             throw SessionError.screenshotFailed("The screenshot could not be written.")
         }
-        return (image.width, image.height)
+        lastScreenshotTurns = turns
+        lastScreenshotScreenID = activeScreenID
+        lastScreenshotOrientation = normalizedOrientation
+        return ScreenshotCapture(
+            width: image.width,
+            height: image.height,
+            unchanged: false,
+            frameSeq: stamp.frameSeq,
+            hash: stamp.hash
+        )
+    }
+
+    static func rotationTurns(orientation: String?, width: Int, height: Int) -> Int {
+        // A framebuffer that already arrives wide has been turned for us.
+        if width > height { return 0 }
+        switch orientation?.replacingOccurrences(of: "-", with: "_") {
+        case "landscape_left": return 1
+        case "landscape_right": return 3
+        case "portrait_upside_down": return 2
+        default: return 0
+        }
+    }
+
+    /// Rotate a framebuffer CGImage clockwise by `turns` quarter-turns (0–3)
+    /// to match interface orientation (`RecordingSession`'s exact transform).
+    private static func rotateImage(_ image: CGImage, turns: Int) -> CGImage? {
+        let normalized = ((turns % 4) + 4) % 4
+        guard normalized != 0 else { return image }
+        let outWidth = normalized % 2 == 1 ? image.height : image.width
+        let outHeight = normalized % 2 == 1 ? image.width : image.height
+        let bitmapInfo = CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
+        let preferredSpace = image.colorSpace ?? CGColorSpaceCreateDeviceRGB()
+        let ctx = CGContext(
+            data: nil,
+            width: outWidth,
+            height: outHeight,
+            bitsPerComponent: 8,
+            bytesPerRow: 0,
+            space: preferredSpace,
+            bitmapInfo: bitmapInfo
+        ) ?? CGContext(
+            data: nil,
+            width: outWidth,
+            height: outHeight,
+            bitsPerComponent: 8,
+            bytesPerRow: 0,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: bitmapInfo
+        )
+        guard let ctx else { return nil }
+        ctx.translateBy(x: CGFloat(outWidth) / 2, y: CGFloat(outHeight) / 2)
+        ctx.rotate(by: -Double(normalized) * .pi / 2)
+        ctx.draw(image, in: CGRect(
+            x: -CGFloat(image.width) / 2,
+            y: -CGFloat(image.height) / 2,
+            width: CGFloat(image.width),
+            height: CGFloat(image.height)
+        ))
+        return ctx.makeImage()
     }
 
     public enum SessionError: Error, LocalizedError {
