@@ -9,20 +9,29 @@
 
 import type { AgentChatEvent } from "../../../shared/types";
 import { cutTextAtCodePoint } from "../../../shared/codePointText";
+import { redactSecretTokens } from "../../../shared/secretTokenShapes";
 
 const MAX_TRACE_ENTRIES = 30;
 const MAX_EDITED_FILES = 24;
 const MAX_TEXT_CHARS = 240;
 
 const SECRET_PATTERN = /\b(?:sk-[A-Za-z0-9_-]{12,}|ghp_[A-Za-z0-9]{20,}|AIza[0-9A-Za-z_-]{20,}|xox[baprs]-[A-Za-z0-9-]{10,}|Bearer\s+[A-Za-z0-9._-]{12,})\b/gi;
-const ENV_ASSIGN_PATTERN = /\b([A-Z0-9_]*(?:KEY|TOKEN|SECRET|PASSWORD|PASS|CREDENTIAL|AUTH)[A-Z0-9_]*)=([^\s"'`]+)/gi;
+const ENV_ASSIGN_PATTERN = /\b([A-Z0-9_]*(?:KEY|TOKEN|SECRET|PASSWORD|PASS|CREDENTIAL|AUTH)[A-Z0-9_]*)\s*=\s*(?:"[^"\n]*"|'[^'\n]*'|`[^`\n]*`|[^\s"'`]+)/gi;
 
 export function scrubVoiceTraceText(raw: string, maxChars = MAX_TEXT_CHARS): string {
-  const cleaned = raw
+  const cleaned = redactSecretTokens(raw, "[redacted]")
     .replace(SECRET_PATTERN, "[redacted]")
     .replace(ENV_ASSIGN_PATTERN, "$1=[redacted]")
     .replace(/\s+/g, " ")
     .trim();
+  return cutTextAtCodePoint(cleaned, maxChars);
+}
+
+/** Scrubs secrets from source/terminal text while preserving newlines and indentation. */
+export function scrubVoiceFileContent(raw: string, maxChars = 4_000): string {
+  const cleaned = redactSecretTokens(raw, "[redacted]")
+    .replace(SECRET_PATTERN, "[redacted]")
+    .replace(ENV_ASSIGN_PATTERN, "$1=[redacted]");
   return cutTextAtCodePoint(cleaned, maxChars);
 }
 
@@ -105,6 +114,9 @@ export function createVoiceLiveTraceStore(): VoiceLiveTraceStore {
       case "status": {
         state.turnStatus = event.turnStatus;
         if (event.turnStatus === "started") {
+          state.planSteps = [];
+          state.editedFiles = [];
+          state.lastCommand = null;
           state.lastError = null;
           state.assistantBuffer = "";
           push(state, "status", "Turn started");

@@ -12,6 +12,9 @@
 // key preserves backwards compatibility with older clients and synced profiles.
 // ---------------------------------------------------------------------------
 
+import { PRIMARY_LANE_DISPLAY_NAME } from "./laneDisplayName";
+import type { AgentChatVoiceEndReason } from "./types/chat";
+
 /**
  * The voices Codex accepts for realtime protocol v3, which ADE uses: the nine
  * original voices, then the sixteen Codex 0.164 added (`RealtimeVoicesList.v3`).
@@ -254,6 +257,9 @@ export function buildGeminiVoicePrompt(
   const scoutPersona = context.scoutPersona?.trim() || null;
   const modelDisplay = context.model?.trim() || context.agentLabel;
   const laneDisplay = context.laneName?.trim() || null;
+  const lanePhrase = laneDisplay
+    ? (laneDisplay === PRIMARY_LANE_DISPLAY_NAME ? laneDisplay : `${laneDisplay} lane`)
+    : null;
   const selfLabel = context.isScout ? scoutName : modelDisplay;
 
   const identityBlock = context.isScout
@@ -262,7 +268,7 @@ export function buildGeminiVoicePrompt(
         `NEVER call yourself "DAEX Voice", "Dex Voice", a "voice interface", or a generic "assistant". When asked who you are, answer directly as ${scoutName} — e.g. "I'm ${scoutName}, a Scout inside DAEX${scoutPersona ? ` — ${scoutPersona}` : ""}..." and briefly mention what we've been working on here.`,
       ]
     : [
-        `IDENTITY: You ARE ${modelDisplay}, a coding agent running inside DAEX${projectLabel ? ` on the "${projectLabel}" project` : ""}${laneDisplay ? ` (${laneDisplay} lane)` : ""}. You are this exact chat thread speaking out loud.`,
+        `IDENTITY: You ARE ${modelDisplay}, a coding agent running inside DAEX${projectLabel ? ` on the "${projectLabel}" project` : ""}${lanePhrase ? ` (${lanePhrase})` : ""}. You are this exact chat thread speaking out loud.`,
         `NEVER call yourself "DAEX Voice", "Dex Voice", a "voice interface", or a generic "assistant". When asked who you are, answer directly as this agent — e.g. "I'm ${modelDisplay}, an agent running inside DAEX${projectLabel ? ` on ${projectLabel}` : ""}..." and briefly mention what we've worked on in this thread so far (or that we've only just said hi) and whether you're currently working or idle.`,
       ];
 
@@ -332,4 +338,23 @@ export function codexPlanIncludesVoice(planType: string | null | undefined): boo
 export function formatCodexVoiceDuration(ms: number): string {
   const seconds = Math.max(0, Math.floor(ms / 1000));
   return `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`;
+}
+
+/** Shared human-readable note for why a voice call ended (used by brain summaries and VoiceSessionCard). */
+export function formatVoiceEndReason(
+  reason?: AgentChatVoiceEndReason | null,
+  endedByVoice?: boolean,
+): string | null {
+  switch (reason) {
+    case "idle_timeout":
+      return "ended after 30s idle";
+    case "ceiling_timeout":
+      return "ended after 10m silence";
+    case "system_sleep":
+      return "ended on sleep or lock";
+    case "voice":
+      return "ended by voice";
+    default:
+      return endedByVoice ? "ended by voice" : null;
+  }
 }

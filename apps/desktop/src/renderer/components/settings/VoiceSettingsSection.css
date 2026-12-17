@@ -343,7 +343,7 @@
   border-radius: 99px;
   background: currentColor;
   transform-origin: bottom;
-  animation: ade-voice-eq-bar 620ms ease-in-out infinite alternate;
+  animation: ade-voice-eq-bar 620ms steps(18) infinite alternate;
 }
 
 .ade-voice-eq span:nth-child(1) { height: 5px; }
@@ -364,9 +364,7 @@
   border: 1px solid color-mix(in srgb, var(--color-fg) 12%, transparent);
   background: var(--color-popup-bg, color-mix(in srgb, var(--color-bg) 94%, var(--color-fg)));
   color: var(--color-fg);
-  box-shadow:
-    0 16px 40px -8px rgba(0, 0, 0, 0.45),
-    0 2px 6px rgba(0, 0, 0, 0.18);
+  box-shadow: var(--shadow-popup);
   transform-origin: var(--radix-popover-content-transform-origin);
   animation: ade-voice-pop 150ms cubic-bezier(0.22, 1, 0.36, 1);
   outline: none;
@@ -502,8 +500,8 @@
   transition: background-color 120ms ease;
 }
 
-.ade-voice-disclosure:hover {
-  background: color-mix(in srgb, var(--color-fg) 2.5%, transparent) !important;
+.ade-modern-rows .ade-voice-collapse-inner > .ade-voice-disclosure:hover {
+  background: color-mix(in srgb, var(--color-fg) 2.5%, transparent);
 }
 
 .ade-voice-disclosure-title {
@@ -627,7 +625,7 @@
     color-mix(in srgb, var(--color-fg) 35%, transparent),
     transparent
   );
-  animation: ade-voice-shimmer-sweep 2.2s cubic-bezier(0.45, 0, 0.55, 1) infinite;
+  animation: ade-voice-shimmer-sweep 2.2s steps(66) infinite;
   pointer-events: none;
 }
 
@@ -635,7 +633,7 @@
   height: 12px;
   transform-origin: center;
   background: color-mix(in srgb, var(--color-fg) 55%, transparent);
-  animation: ade-voice-wave-scan 1.2s cubic-bezier(0.45, 0, 0.55, 1) infinite;
+  animation: ade-voice-wave-scan 1.2s steps(36) infinite;
 }
 
 .ade-voice-btn-connecting {
@@ -652,7 +650,7 @@
   border: 1.5px solid transparent;
   border-top-color: color-mix(in srgb, var(--color-fg) 55%, transparent);
   border-right-color: color-mix(in srgb, var(--color-fg) 20%, transparent);
-  animation: ade-voice-spin 0.9s linear infinite;
+  animation: ade-voice-spin 0.9s steps(27) infinite;
   pointer-events: none;
 }
 

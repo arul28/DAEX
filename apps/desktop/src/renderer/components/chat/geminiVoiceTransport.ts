@@ -8,6 +8,7 @@
 // ---------------------------------------------------------------------------
 
 import type { AgentChatCodexRealtimeCaption } from "../../../shared/types";
+import { captureError, captureProblem } from "../../../shared/sentry/capture";
 
 export type GeminiVoiceUsageCounters = {
   inputAudioTokens: number;
@@ -32,7 +33,7 @@ export type GeminiVoiceTransportCallbacks = {
   onToolCall: (call: GeminiVoiceToolInvocation) => Promise<{
     isError: boolean;
     result: Record<string, unknown>;
-    videoFrameBase64?: string;
+    videoFrame?: { mimeType: "image/jpeg" | "image/png"; dataBase64: string };
   }>;
   onClosed: (error: string | null) => void;
 };
@@ -46,12 +47,13 @@ export type GeminiVoiceLiveHandle = {
   setMuted: (muted: boolean) => void;
   isMuted: () => boolean;
   sendInput: (mode: "queue" | "silent" | "immediate", text: string) => Promise<void>;
-  sendVideoFrame: (jpegBase64: string) => Promise<void>;
+  sendVideoFrame: (frame: { mimeType: "image/jpeg" | "image/png"; dataBase64: string }) => Promise<void>;
   getUsage: () => GeminiVoiceUsageCounters;
   close: () => Promise<void>;
 };
 
 const CAPTION_LIMIT = 4;
+const MAX_DATACHANNEL_JPEG_BYTES = 44 * 1024;
 
 type ModalityEntry = { modality?: unknown; tokens?: unknown };
 
@@ -104,6 +106,52 @@ function accumulateUsage(target: GeminiVoiceUsageCounters, rawUsage: unknown, cu
   }
 }
 
+/**
+ * Downscales and JPEG-encodes an image frame in the Chromium renderer so
+ * screenshots from headless Node brains (where Electron `nativeImage` is absent)
+ * stay strictly below 44 KiB before crossing the WebRTC DataChannel.
+ */
+export async function compressFrameToJpegBase64(
+  frame: { mimeType: "image/jpeg" | "image/png"; dataBase64: string },
+  maxBytes = MAX_DATACHANNEL_JPEG_BYTES,
+): Promise<string | null> {
+  const cleaned = frame.dataBase64.replace(/^data:image\/[a-z0-9.+-]+;base64,/i, "").trim();
+  if (!cleaned) return null;
+  const approxBytes = Math.floor((cleaned.length * 3) / 4);
+  if (frame.mimeType === "image/jpeg" && approxBytes <= maxBytes) return cleaned;
+
+  try {
+    const binary = atob(cleaned);
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i += 1) bytes[i] = binary.charCodeAt(i);
+    const blob = new Blob([bytes], { type: frame.mimeType });
+    const bitmap = await createImageBitmap(blob);
+    try {
+      for (const [maxW, quality] of [[1024, 0.72], [768, 0.64], [640, 0.54], [480, 0.45]] as const) {
+        const scale = bitmap.width > maxW ? maxW / bitmap.width : 1;
+        const w = Math.max(1, Math.round(bitmap.width * scale));
+        const h = Math.max(1, Math.round(bitmap.height * scale));
+        const canvas = document.createElement("canvas");
+        canvas.width = w;
+        canvas.height = h;
+        const ctx = canvas.getContext("2d");
+        if (!ctx) return null;
+        ctx.drawImage(bitmap, 0, 0, w, h);
+        const dataUrl = canvas.toDataURL("image/jpeg", quality);
+        const base64 = dataUrl.replace(/^data:image\/jpeg;base64,/i, "");
+        if (base64 && Math.floor((base64.length * 3) / 4) <= maxBytes) {
+          return base64;
+        }
+      }
+    } finally {
+      bitmap.close();
+    }
+  } catch {
+    // Canvas compression unavailable; drop oversized frame safely rather than blowing DataChannel.
+  }
+  return null;
+}
+
 export async function connectGeminiVoiceWebRTC(args: {
   interactionId: string;
   authToken: string;
@@ -117,7 +165,8 @@ export async function connectGeminiVoiceWebRTC(args: {
   let audioContext: AudioContext | null = null;
   let micAnalyser: AnalyserNode | null = null;
   let speakerAnalyser: AnalyserNode | null = null;
-  let speakerSourceAttached = false;
+  let remoteSourceNode: MediaStreamAudioSourceNode | null = null;
+  let muted = !args.stream.getAudioTracks().some((track) => track.enabled);
 
   try {
     audioContext = new AudioContext();
@@ -128,14 +177,26 @@ export async function connectGeminiVoiceWebRTC(args: {
     // Level meter is best-effort.
   }
 
+  const detachRemoteMeter = () => {
+    try {
+      remoteSourceNode?.disconnect();
+    } catch {
+      // Ignore disconnect errors on torn-down AudioContext.
+    }
+    remoteSourceNode = null;
+    speakerAnalyser = null;
+  };
+
   const attachRemoteMeter = (remoteStream: MediaStream | undefined) => {
-    if (!audioContext || !remoteStream || speakerSourceAttached) return;
+    if (!audioContext || !remoteStream) return;
+    detachRemoteMeter();
     try {
       const analyser = audioContext.createAnalyser();
       analyser.fftSize = 512;
-      audioContext.createMediaStreamSource(remoteStream).connect(analyser);
+      const source = audioContext.createMediaStreamSource(remoteStream);
+      source.connect(analyser);
+      remoteSourceNode = source;
       speakerAnalyser = analyser;
-      speakerSourceAttached = true;
     } catch {
       // Speaker meter is best-effort.
     }
@@ -195,9 +256,16 @@ export async function connectGeminiVoiceWebRTC(args: {
     connection = await ai.interactions.connect(args.interactionId, { transport });
   } catch (error) {
     try { transport.close(); } catch { /* ignore */ }
+    detachRemoteMeter();
     void audioContext?.close().catch(() => {});
+    captureError(error, {
+      fingerprint: ["daex_voice", "webrtc_connect_failed"],
+      tags: { area: "daex_voice" },
+      handled: true,
+    });
     throw error;
   }
+  transport.setAudioEnabled(!muted);
   attachRemoteMeter(transport.remoteMediaStream as MediaStream | undefined);
   await audioContext?.resume().catch(() => {});
 
@@ -210,10 +278,34 @@ export async function connectGeminiVoiceWebRTC(args: {
     outputTextTokens: 0,
   };
 
-  let closed = false;
+  let loopEnded = false;
+  let resourcesCleaned = false;
+  let notifiedClosed = false;
   const captions: AgentChatCodexRealtimeCaption[] = [];
   const transcriptRoles = new Map<string, "user" | "assistant">();
   const transcriptBuffers = new Map<string, string>();
+
+  const cleanupResources = () => {
+    if (resourcesCleaned) return;
+    resourcesCleaned = true;
+    detachRemoteMeter();
+    try {
+      transport.close();
+    } catch {
+      // Ignore transport close errors.
+    }
+    args.stream.getTracks().forEach((track) => track.stop());
+    audio.pause();
+    audio.srcObject = null;
+    void audioContext?.close().catch(() => {});
+  };
+
+  const notifyClosedOnce = (error: string | null) => {
+    if (notifiedClosed) return;
+    notifiedClosed = true;
+    cleanupResources();
+    args.callbacks.onClosed(error);
+  };
 
   const pushCaptions = () => {
     args.callbacks.onCaptionUpdate(captions.map((c) => ({ ...c })));
@@ -234,12 +326,24 @@ export async function connectGeminiVoiceWebRTC(args: {
   };
 
   const safeSend = async (event: Record<string, unknown>): Promise<void> => {
-    if (closed) return;
+    if (loopEnded || resourcesCleaned) return;
     try {
       await connection.send(event as never);
     } catch {
       // Transient drop during reconnect or close.
     }
+  };
+
+  const sendCompressedFrame = async (
+    frame: { mimeType: "image/jpeg" | "image/png"; dataBase64: string },
+  ): Promise<void> => {
+    const jpegBase64 = await compressFrameToJpegBase64(frame);
+    if (!jpegBase64 || loopEnded || resourcesCleaned) return;
+    await safeSend({
+      event_type: "input.video.append",
+      mime_type: "image/jpeg",
+      data: jpegBase64,
+    });
   };
 
   const handleServerEvent = (raw: unknown): "continue" | "reconnect" | "terminal" => {
@@ -304,13 +408,9 @@ export async function connectGeminiVoiceWebRTC(args: {
         if (!name) return "continue";
         // Execute async so we never block receiving barge-in / subsequent events!
         void args.callbacks.onToolCall({ callId, name, arguments: toolArgs }).then(async (res) => {
-          if (closed) return;
-          if (res.videoFrameBase64) {
-            await safeSend({
-              event_type: "input.video.append",
-              mime_type: "image/jpeg",
-              data: res.videoFrameBase64,
-            });
+          if (loopEnded || resourcesCleaned) return;
+          if (res.videoFrame) {
+            await sendCompressedFrame(res.videoFrame);
           }
           await safeSend({
             event_type: "function_result",
@@ -320,7 +420,7 @@ export async function connectGeminiVoiceWebRTC(args: {
             result: res.result,
           });
         }).catch(async (err) => {
-          if (closed) return;
+          if (loopEnded || resourcesCleaned) return;
           await safeSend({
             event_type: "function_result",
             call_id: callId,
@@ -350,14 +450,17 @@ export async function connectGeminiVoiceWebRTC(args: {
       case "error": {
         const errObj = event.error && typeof event.error === "object" ? event.error as Record<string, unknown> : null;
         const msg = typeof errObj?.message === "string" ? errObj.message : (typeof event.message === "string" ? event.message : "Gemini Live error.");
-        if (!closed) {
-          closed = true;
-          args.callbacks.onClosed(msg);
-        }
+        const code = typeof errObj?.code === "string" || typeof errObj?.code === "number" ? String(errObj.code) : "unknown";
+        captureProblem("daex_voice_live_server_error", {
+          fingerprint: ["daex_voice", "live_server_error", code],
+          tags: { area: "daex_voice", code },
+          level: "warning",
+        });
+        loopEnded = true;
+        notifyClosedOnce(msg);
         return "terminal";
       }
       default:
-        // Ignore unknown/unrecognized `step.*` wrappers gracefully.
         return "continue";
     }
   };
@@ -366,11 +469,11 @@ export async function connectGeminiVoiceWebRTC(args: {
   void (async () => {
     let reconnectCount = 0;
     try {
-      while (!closed) {
+      while (!loopEnded) {
         let shouldReconnect = false;
         let sawTerminal = false;
         for await (const event of connection.receive()) {
-          if (closed) break;
+          if (loopEnded) break;
           const action = handleServerEvent(event);
           if (action === "reconnect") {
             shouldReconnect = true;
@@ -381,34 +484,41 @@ export async function connectGeminiVoiceWebRTC(args: {
             break;
           }
         }
-        if (closed || sawTerminal) break;
+        if (loopEnded || sawTerminal) break;
         if (shouldReconnect && reconnectCount < 4) {
           reconnectCount += 1;
           const prevTransport = transport;
           const nextTransport = makeTransport();
           const nextConn = await ai.interactions.connect(args.interactionId, { transport: nextTransport });
           try { prevTransport.close(); } catch { /* ignore */ }
-          if (closed) {
+          if (loopEnded || resourcesCleaned) {
             nextTransport.close();
             break;
           }
           transport = nextTransport;
           connection = nextConn;
-          speakerSourceAttached = false;
+          transport.setAudioEnabled(!muted);
           attachRemoteMeter(transport.remoteMediaStream as MediaStream | undefined);
           continue;
         }
         break;
       }
-      if (!closed) {
-        closed = true;
-        args.callbacks.onClosed(null);
+      if (!loopEnded) {
+        loopEnded = true;
+        notifyClosedOnce(null);
       }
     } catch (error) {
-      if (!closed) {
-        closed = true;
-        args.callbacks.onClosed(error instanceof Error ? error.message : "Lost connection to DAEX Voice.");
+      captureError(error, {
+        fingerprint: ["daex_voice", "webrtc_receive_failed"],
+        tags: { area: "daex_voice" },
+        handled: true,
+      });
+      if (!loopEnded) {
+        loopEnded = true;
+        notifyClosedOnce(error instanceof Error ? error.message : "Lost connection to DAEX Voice.");
       }
+    } finally {
+      cleanupResources();
     }
   })();
 
@@ -418,11 +528,12 @@ export async function connectGeminiVoiceWebRTC(args: {
     audioContext,
     micAnalyser,
     getSpeakerAnalyser: () => speakerAnalyser,
-    setMuted: (muted: boolean) => {
-      transport.setAudioEnabled(!muted);
-      args.stream.getAudioTracks().forEach((track) => { track.enabled = !muted; });
+    setMuted: (nextMuted: boolean) => {
+      muted = nextMuted;
+      transport.setAudioEnabled(!nextMuted);
+      args.stream.getAudioTracks().forEach((track) => { track.enabled = !nextMuted; });
     },
-    isMuted: () => !args.stream.getAudioTracks().some((track) => track.enabled),
+    isMuted: () => muted,
     sendInput: async (mode, text) => {
       const clean = text.trim();
       if (!clean) return;
@@ -432,32 +543,17 @@ export async function connectGeminiVoiceWebRTC(args: {
         content: [{ type: "text", text: clean }],
       });
     },
-    sendVideoFrame: async (jpegBase64) => {
-      if (!jpegBase64) return;
-      await safeSend({
-        event_type: "input.video.append",
-        mime_type: "image/jpeg",
-        data: jpegBase64,
-      });
-    },
+    sendVideoFrame: sendCompressedFrame,
     getUsage: () => ({ ...usage }),
     close: async () => {
-      if (closed) return;
-      closed = true;
+      loopEnded = true;
+      notifiedClosed = true;
       try {
         await connection.complete();
       } catch {
         // Ignore if already closed.
       }
-      try {
-        transport.close();
-      } catch {
-        // Ignore transport close errors.
-      }
-      args.stream.getTracks().forEach((track) => track.stop());
-      audio.pause();
-      audio.srcObject = null;
-      void audioContext?.close().catch(() => {});
+      cleanupResources();
     },
   };
 }

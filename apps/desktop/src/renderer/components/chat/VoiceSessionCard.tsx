@@ -1,24 +1,9 @@
 import React, { useState } from "react";
 import { ArrowBendDownRight, CaretRight, Waveform } from "@phosphor-icons/react";
 import type { AgentChatVoiceSession } from "../../../shared/types";
-import { formatCodexVoiceDuration } from "../../../shared/codexVoice";
+import { formatCodexVoiceDuration, formatVoiceEndReason } from "../../../shared/codexVoice";
 import { CHAT_CARD_BODY_TEXT, ChatCard, ChatCardDetail, ChatCardRow, ChatCardSub, ChatCardTitle } from "./chatCardPrimitives";
 import { cn } from "../ui/cn";
-
-function endReasonLabel(session: AgentChatVoiceSession): string | null {
-  switch (session.endReason) {
-    case "idle_timeout":
-      return "ended after 30s idle";
-    case "ceiling_timeout":
-      return "ended after 10m silence";
-    case "system_sleep":
-      return "ended on sleep or lock";
-    case "voice":
-      return "you asked it to end";
-    default:
-      return session.endedByVoice ? "you asked it to end" : null;
-  }
-}
 
 /**
  * What a finished voice call leaves in the chat.
@@ -35,7 +20,7 @@ export function VoiceSessionCard({ session }: { session: AgentChatVoiceSession }
   if (lookups.length) facts.push(`${lookups.length} ${lookups.length === 1 ? "lookup" : "lookups"}`);
   else if (session.requests) facts.push(`${session.requests} ${session.requests === 1 ? "request" : "requests"}`);
   if (session.handoffs) facts.push(`${session.handoffs} handed to agent`);
-  const endNote = endReasonLabel(session);
+  const endNote = formatVoiceEndReason(session.endReason, session.endedByVoice);
   if (endNote) facts.push(endNote);
   if (!facts.length && !session.error) facts.push("no requests");
 
@@ -45,30 +30,32 @@ export function VoiceSessionCard({ session }: { session: AgentChatVoiceSession }
 
   return (
     <ChatCard skin="bordered" data-voice-session-card="">
-      <ChatCardRow
-        tone="neutral"
-        icon={Waveform}
-        meta={formatCodexVoiceDuration(session.durationMs)}
-        action={(
-          <CaretRight
-            size={11}
-            aria-hidden
-            className={cn("text-fg/35 transition-transform", open && "rotate-90")}
-          />
-        )}
+      <button
+        type="button"
+        onClick={() => setOpen((current) => !current)}
+        aria-expanded={open}
+        className="block w-full min-w-0 rounded-md text-left focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-fg/40"
       >
-        <button
-          type="button"
-          onClick={() => setOpen((current) => !current)}
-          aria-expanded={open}
-          className="block w-full min-w-0 text-left"
+        <ChatCardRow
+          tone="neutral"
+          icon={Waveform}
+          meta={formatCodexVoiceDuration(session.durationMs)}
+          action={(
+            <CaretRight
+              size={11}
+              aria-hidden
+              className={cn("text-fg/35 transition-transform", open && "rotate-90")}
+            />
+          )}
         >
           <ChatCardTitle>{title}</ChatCardTitle>
           <ChatCardSub className={session.error ? "text-amber-300/80" : undefined}>
-            {session.error ? `${facts.join(" · ")} · ended: ${session.error}` : facts.join(" · ")}
+            {session.error
+              ? (facts.length ? `${facts.join(" · ")} · ended: ${session.error}` : `ended: ${session.error}`)
+              : facts.join(" · ")}
           </ChatCardSub>
-        </button>
-      </ChatCardRow>
+        </ChatCardRow>
+      </button>
 
       {open ? (
         <ChatCardDetail>

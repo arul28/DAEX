@@ -8155,7 +8155,6 @@ export type AgentChatGeminiVoiceStartResult = {
   token: string;
   systemInstruction: string;
   tools: GeminiVoiceToolDeclaration[];
-  history: Array<{ role: "user" | "assistant"; text: string }>;
   voice: string;
   language: string;
   isScout: boolean;
@@ -8178,8 +8177,8 @@ export type AgentChatGeminiVoiceToolResult = {
   lookup: AgentChatVoiceLookup;
   /** Optional safe UI navigation action for the Desktop renderer. */
   uiAction?: VoiceUiAction;
-  /** Optional ≤44 KiB JPEG frame to push over the WebRTC DataChannel (`input.video.append`). */
-  videoFrame?: { mimeType: "image/jpeg"; dataBase64: string; surfaceLabel: string };
+  /** Optional image frame (JPEG ≤44 KiB or PNG/data URL compressed in the renderer before DataChannel send). */
+  videoFrame?: { mimeType: "image/jpeg" | "image/png"; dataBase64: string; surfaceLabel: string };
   /** True when the tool asked the call to end (e.g. `end_call`). */
   shouldEndCall?: boolean;
   /** True when this tool call handed work to the backing chat (`send_to_chat`). */
@@ -8234,9 +8233,10 @@ export type DaexVoiceStatusResult = {
 export type DaexVoiceMintSessionArgs = {
   systemInstruction: string;
   tools: GeminiVoiceToolDeclaration[];
-  history: Array<{ role: "user" | "assistant"; text: string }>;
   voice: string;
   language?: string;
+  provider?: string;
+  sessionId?: string;
 };
 
 export type DaexVoiceMintSessionResult =
@@ -8259,6 +8259,7 @@ export type DaexVoiceMintSessionResult =
 export type DaexVoiceUsageReportArgs = {
   source: "daex" | "byo";
   engine: "daex" | "codex";
+  interactionId?: string;
   fallbackFrom?: "daex" | "codex" | null;
   endReason?: AgentChatVoiceEndReason | null;
   durationSeconds: number;

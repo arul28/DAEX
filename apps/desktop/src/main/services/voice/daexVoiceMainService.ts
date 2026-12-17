@@ -20,10 +20,25 @@ import type {
   DaexVoiceStatusResult,
   DaexVoiceUsageReportArgs,
 } from "../../../shared/types";
-import { DEFAULT_GEMINI_VOICE_NAME, isGeminiVoiceName } from "../../../shared/codexVoice";
+import {
+  buildGeminiLiveInteractionBody,
+  buildGeminiTtsSampleBody,
+  DAEX_VOICE_AUTH_TOKEN_TTL_SECONDS,
+  DAEX_VOICE_DEFAULT_MODEL,
+  DAEX_VOICE_DEFAULT_TTS_MODEL,
+  DAEX_VOICE_MAX_OFFER_SDP_CHARS,
+  decodeGeminiTtsAudioResponse,
+  SAFE_VOICE_AUTH_TOKEN_SUFFIX,
+  SAFE_VOICE_INTERACTION_ID,
+  sanitizeGeminiVoiceName,
+  stripVoiceAuthTokenPrefix,
+} from "../../../shared/daexVoiceProtocol";
+import { AdeExpectedError } from "../../../shared/expectedError";
+import { redactSecretTokens } from "../../../shared/secretTokenShapes";
 import { captureError, captureProblem } from "../../../shared/sentry/capture";
 import { captureFeatureUsedAnalytics, type FeatureAnalytics } from "../analytics/featureProductAnalytics";
 import type { Logger } from "../logging/logger";
+import { writeFileAtomic } from "../state/durableFile";
 import {
   getApiCredentialKey,
   getApiCredentialSummary,
@@ -33,11 +48,8 @@ import {
 
 const BYO_PROVIDER = "google";
 const BYO_CREDENTIAL_ID = "daex-voice";
-const DEFAULT_VOICE_MODEL = "gemini-live-1";
-const DEFAULT_TTS_MODEL = "gemini-2.5-flash-preview-tts";
 const GEMINI_API_BASE = "https://generativelanguage.googleapis.com";
 const HTTP_TIMEOUT_MS = 15_000;
-const AUTH_TOKEN_TTL_SECONDS = 30 * 60;
 const STATUS_CACHE_TTL_MS = 30_000;
 
 export type DaexVoiceMainDeps = {
@@ -51,60 +63,30 @@ export type DaexVoiceMainDeps = {
   fetchImpl?: typeof fetch;
 };
 
-function pcm16ToWavBase64(pcmBase64: string, sampleRate = 24_000): string {
-  const pcm = Buffer.from(pcmBase64, "base64");
-  const header = Buffer.alloc(44);
-  header.write("RIFF", 0, "ascii");
-  header.writeUInt32LE(36 + pcm.length, 4);
-  header.write("WAVE", 8, "ascii");
-  header.write("fmt ", 12, "ascii");
-  header.writeUInt32LE(16, 16);
-  header.writeUInt16LE(1, 20);
-  header.writeUInt16LE(1, 22);
-  header.writeUInt32LE(sampleRate, 24);
-  header.writeUInt32LE(sampleRate * 2, 28);
-  header.writeUInt16LE(2, 32);
-  header.writeUInt16LE(16, 34);
-  header.write("data", 36, "ascii");
-  header.writeUInt32LE(pcm.length, 40);
-  return Buffer.concat([header, pcm]).toString("base64");
+function normalizePlanId(value: unknown): DaexVoiceStatusResult["planId"] {
+  return value === "plus" || value === "pro" || value === "max" ? value : "free";
 }
 
-function buildGoogleCreateBody(args: DaexVoiceMintSessionArgs): Record<string, unknown> {
-  const voice = isGeminiVoiceName(args.voice) ? args.voice : DEFAULT_GEMINI_VOICE_NAME;
-  const language = typeof args.language === "string" ? args.language.trim().slice(0, 32) : "";
-  const speechConfig: Record<string, unknown> = { voice };
-  if (language) speechConfig.language = language;
-
-  const historySteps = (args.history ?? [])
-    .slice(-16)
-    .filter((entry) => entry && typeof entry.text === "string" && entry.text.trim().length > 0)
-    .map((entry) => ({
-      type: entry.role === "assistant" ? "model_output" : "user_input",
-      content: [{ type: "text", text: entry.text.trim().slice(0, 2_000) }],
-    }));
-
-  const body: Record<string, unknown> = {
-    model: DEFAULT_VOICE_MODEL,
-    store: false,
-    ...(args.systemInstruction.trim() ? { system_instruction: args.systemInstruction.trim() } : {}),
-    ...(args.tools?.length ? { tools: args.tools } : {}),
-    generation_config: {
-      thinking_level: "minimal",
-      speech_config: [speechConfig],
-      audio_config: {
-        start_of_speech_sensitivity: "high",
-        end_of_speech_sensitivity: "high",
-        silence_duration_ms: 400,
-        prefix_padding_ms: 150,
-      },
-    },
+function unavailableStatus(
+  signedIn: boolean,
+  byo: { hasByoKey: boolean; byoKeyHint: string | null },
+): DaexVoiceStatusResult {
+  return {
+    signedIn,
+    eligible: false,
+    planId: "free",
+    configured: false,
+    capped: false,
+    ...byo,
+    model: DAEX_VOICE_DEFAULT_MODEL,
   };
-  if (historySteps.length > 0) {
-    body.input = historySteps;
-    body.input_mode = "silent";
-  }
-  return body;
+}
+
+function isValidWavBuffer(buf: Buffer): boolean {
+  return buf.length >= 44
+    && buf.length <= 4 * 1024 * 1024
+    && buf.toString("ascii", 0, 4) === "RIFF"
+    && buf.toString("ascii", 8, 12) === "WAVE";
 }
 
 export function createDaexVoiceMainService(deps: DaexVoiceMainDeps) {
@@ -123,10 +105,9 @@ export function createDaexVoiceMainService(deps: DaexVoiceMainDeps) {
     const file = sampleDiskPath(voice);
     if (!file) return null;
     try {
-      const stat = fs.statSync(file);
-      if (!stat.isFile() || stat.size < 44 || stat.size > 4 * 1024 * 1024) return null;
-      const audioBase64 = fs.readFileSync(file).toString("base64");
-      return { audioBase64, mimeType: "audio/wav", voice };
+      const buf = fs.readFileSync(file);
+      if (!isValidWavBuffer(buf)) return null;
+      return { audioBase64: buf.toString("base64"), mimeType: "audio/wav", voice };
     } catch {
       return null;
     }
@@ -136,8 +117,9 @@ export function createDaexVoiceMainService(deps: DaexVoiceMainDeps) {
     const file = sampleDiskPath(voice);
     if (!file || result.mimeType !== "audio/wav") return;
     try {
-      fs.mkdirSync(path.dirname(file), { recursive: true });
-      fs.writeFileSync(file, Buffer.from(result.audioBase64, "base64"));
+      const buf = Buffer.from(result.audioBase64, "base64");
+      if (!isValidWavBuffer(buf)) return;
+      writeFileAtomic(file, buf);
     } catch {
       // Cache write is best-effort.
     }
@@ -180,20 +162,33 @@ export function createDaexVoiceMainService(deps: DaexVoiceMainDeps) {
     };
   };
 
+  const recordStartAnalytics = (
+    args: DaexVoiceMintSessionArgs,
+    mode: "daex_voice" | "daex_voice_byo",
+    outcome: "completed" | "failed",
+    reason?: string,
+  ): void => {
+    captureFeatureUsedAnalytics({
+      analytics: deps.analytics,
+      surface: "desktop",
+      feature: "chat",
+      action: "voice_conversation_started",
+      outcome,
+      provider: args.provider,
+      sessionId: args.sessionId,
+      extraProperties: {
+        mode,
+        ...(reason ? { reason } : {}),
+      },
+    });
+  };
+
   const getStatus = async (options?: { forceRefresh?: boolean }): Promise<DaexVoiceStatusResult> => {
     const byo = readByoMeta();
     const signedIn = deps.isSignedIn();
     if (!signedIn) {
       cachedWorkerStatus = null;
-      return {
-        signedIn: false,
-        eligible: false,
-        planId: "free",
-        configured: false,
-        capped: false,
-        ...byo,
-        model: DEFAULT_VOICE_MODEL,
-      };
+      return unavailableStatus(false, byo);
     }
     if (!options?.forceRefresh && cachedWorkerStatus && Date.now() - cachedWorkerStatus.fetchedAt < STATUS_CACHE_TTL_MS) {
       return { ...cachedWorkerStatus.data, ...byo };
@@ -201,15 +196,7 @@ export function createDaexVoiceMainService(deps: DaexVoiceMainDeps) {
     const base = directoryBase();
     const headers = await authHeaders();
     if (!base || !headers) {
-      return {
-        signedIn,
-        eligible: false,
-        planId: "free",
-        configured: false,
-        capped: false,
-        ...byo,
-        model: DEFAULT_VOICE_MODEL,
-      };
+      return unavailableStatus(signedIn, byo);
     }
     try {
       const response = await fetchFn(`${base}/voice/status`, {
@@ -218,24 +205,17 @@ export function createDaexVoiceMainService(deps: DaexVoiceMainDeps) {
         signal: AbortSignal.timeout(HTTP_TIMEOUT_MS),
       });
       if (!response.ok) {
-        return {
-          signedIn,
-          eligible: false,
-          planId: "free",
-          configured: false,
-          capped: false,
-          ...byo,
-          model: DEFAULT_VOICE_MODEL,
-        };
+        deps.logger.warn("daex_voice.status_http_failed", { status: response.status });
+        return unavailableStatus(signedIn, byo);
       }
       const data = await response.json() as Partial<DaexVoiceStatusResult>;
       const normalized = {
         signedIn: true,
         eligible: Boolean(data.eligible),
-        planId: (data.planId === "plus" || data.planId === "pro" || data.planId === "max" ? data.planId : "free") as DaexVoiceStatusResult["planId"],
+        planId: normalizePlanId(data.planId),
         configured: Boolean(data.configured),
         capped: Boolean(data.capped),
-        model: typeof data.model === "string" && data.model.trim() ? data.model.trim() : DEFAULT_VOICE_MODEL,
+        model: typeof data.model === "string" && data.model.trim() ? data.model.trim() : DAEX_VOICE_DEFAULT_MODEL,
       };
       cachedWorkerStatus = { fetchedAt: Date.now(), data: normalized };
       return { ...normalized, ...byo };
@@ -243,15 +223,7 @@ export function createDaexVoiceMainService(deps: DaexVoiceMainDeps) {
       deps.logger.warn("daex_voice.status_fetch_failed", {
         error: error instanceof Error ? error.message : String(error),
       });
-      return {
-        signedIn,
-        eligible: false,
-        planId: "free",
-        configured: false,
-        capped: false,
-        ...byo,
-        model: DEFAULT_VOICE_MODEL,
-      };
+      return unavailableStatus(signedIn, byo);
     }
   };
 
@@ -259,7 +231,7 @@ export function createDaexVoiceMainService(deps: DaexVoiceMainDeps) {
     try {
       const body = await res.json() as { error?: { message?: unknown; status?: unknown } };
       const raw = typeof body?.error?.message === "string" ? body.error.message.trim() : "";
-      if (raw) return raw.replace(/AIza[0-9A-Za-z_-]{20,}/g, "[redacted]").slice(0, 240);
+      if (raw) return redactSecretTokens(raw, "[redacted]").slice(0, 240);
     } catch {
       // Non-JSON body
     }
@@ -270,24 +242,28 @@ export function createDaexVoiceMainService(deps: DaexVoiceMainDeps) {
   const verifyGeminiApiKey = async (apiKey: string): Promise<void> => {
     let res: Response;
     try {
-      res = await fetchFn(`${GEMINI_API_BASE}/v1beta/models/${DEFAULT_VOICE_MODEL}`, {
+      res = await fetchFn(`${GEMINI_API_BASE}/v1beta/models/${DAEX_VOICE_DEFAULT_MODEL}`, {
         method: "GET",
         headers: { "x-goog-api-key": apiKey, accept: "application/json" },
         signal: AbortSignal.timeout(8_000),
       });
     } catch (error) {
-      throw new Error(
+      throw new AdeExpectedError(
         error instanceof Error && error.name === "TimeoutError"
           ? "Could not reach Google Gemini to verify this key (timed out)."
           : "Could not reach Google Gemini to verify this key. Check your internet connection.",
+        "network",
+        { cause: error },
       );
     }
     if (res.ok) return;
     const detail = await extractGoogleError(res);
     if (res.status === 400 || res.status === 401 || res.status === 403) {
-      throw new Error(detail ? `Key rejected by Google: ${detail}` : "Google rejected this Gemini API key. Check that it's active in Google AI Studio.");
+      throw new AdeExpectedError(
+        detail ? `Key rejected by Google: ${detail}` : "Google rejected this Gemini API key. Check that it's active in Google AI Studio.",
+        "user",
+      );
     }
-    // Fallback check on /v1beta/models if gemini-live-1 metadata returns 404 for a specific key tier.
     if (res.status === 404) {
       const fallback = await fetchFn(`${GEMINI_API_BASE}/v1beta/models?pageSize=1`, {
         method: "GET",
@@ -295,15 +271,27 @@ export function createDaexVoiceMainService(deps: DaexVoiceMainDeps) {
         signal: AbortSignal.timeout(8_000),
       }).catch(() => null);
       if (fallback?.ok) return;
-      throw new Error("Google rejected this Gemini API key or does not enable Gemini Live 1 on this project.");
+      throw new AdeExpectedError(
+        "Google rejected this Gemini API key or does not enable Gemini Live 1 on this project.",
+        "user",
+      );
     }
-    throw new Error(detail ? `Google returned HTTP ${res.status}: ${detail}` : `Google returned HTTP ${res.status} while verifying this key.`);
+    if (res.status === 429 || res.status >= 500) {
+      throw new AdeExpectedError(
+        detail ? `Google returned HTTP ${res.status}: ${detail}` : `Google returned HTTP ${res.status} while verifying this key.`,
+        "network",
+      );
+    }
+    throw new AdeExpectedError(
+      detail ? `Google returned HTTP ${res.status}: ${detail}` : `Google returned HTTP ${res.status} while verifying this key.`,
+      "user",
+    );
   };
 
   const saveByoKey = async (rawKey: string): Promise<{ hasByoKey: boolean; byoKeyHint: string | null }> => {
     const trimmed = rawKey.trim();
     if (!trimmed || trimmed.length < 10) {
-      throw new Error("Enter a valid Gemini API key.");
+      throw new AdeExpectedError("Enter a valid Gemini API key.", "user");
     }
     await verifyGeminiApiKey(trimmed);
     storeApiCredential({
@@ -333,7 +321,7 @@ export function createDaexVoiceMainService(deps: DaexVoiceMainDeps) {
     }
     try {
       await verifyGeminiApiKey(byoKey);
-      return { ok: true, model: DEFAULT_VOICE_MODEL };
+      return { ok: true, model: DAEX_VOICE_DEFAULT_MODEL };
     } catch (error) {
       return { ok: false, message: error instanceof Error ? error.message : "Could not verify Gemini API key." };
     }
@@ -348,12 +336,30 @@ export function createDaexVoiceMainService(deps: DaexVoiceMainDeps) {
       const createRes = await fetchFn(`${GEMINI_API_BASE}/v1beta/interactions`, {
         method: "POST",
         headers: { "x-goog-api-key": apiKey, "content-type": "application/json", accept: "application/json" },
-        body: JSON.stringify(buildGoogleCreateBody(args)),
+        body: JSON.stringify(buildGeminiLiveInteractionBody({
+          systemInstruction: args.systemInstruction,
+          tools: args.tools,
+          voice: args.voice,
+          language: args.language,
+        })),
         signal: AbortSignal.timeout(HTTP_TIMEOUT_MS),
       });
       if (!createRes.ok) {
         const detail = await extractGoogleError(createRes);
         deps.logger.warn("daex_voice.byo_create_failed", { status: createRes.status, detail });
+        if (createRes.status === 400 || createRes.status >= 500) {
+          captureProblem("daex_voice_byo_create_failed", {
+            level: createRes.status === 400 ? "error" : "warning",
+            fingerprint: ["daex_voice", "byo_create_failed", String(createRes.status)],
+            tags: { area: "daex_voice", source: "byo", status: String(createRes.status) },
+          });
+        }
+        const reason = createRes.status === 401 || createRes.status === 403
+          ? "auth"
+          : createRes.status === 429
+            ? "rate_limited"
+            : "unavailable";
+        recordStartAnalytics(args, "daex_voice_byo", "failed", reason);
         const msg = createRes.status === 401 || createRes.status === 403
           ? "Your Gemini API key was rejected. Check it in Settings → Voice."
           : detail
@@ -363,12 +369,18 @@ export function createDaexVoiceMainService(deps: DaexVoiceMainDeps) {
       }
       const created = await createRes.json() as { id?: unknown };
       const interactionId = typeof created?.id === "string" ? created.id.trim() : "";
-      if (!interactionId) {
+      if (!interactionId || !SAFE_VOICE_INTERACTION_ID.test(interactionId)) {
         deps.logger.warn("daex_voice.byo_create_missing_id");
+        captureProblem("daex_voice_byo_missing_interaction_id", {
+          level: "error",
+          fingerprint: ["daex_voice", "byo_missing_interaction_id"],
+          tags: { area: "daex_voice", source: "byo" },
+        });
+        recordStartAnalytics(args, "daex_voice_byo", "failed", "start_failed");
         return { ok: false, code: "upstream_failed", message: "Gemini did not return an interaction id." };
       }
 
-      const expireTime = new Date(Date.now() + AUTH_TOKEN_TTL_SECONDS * 1000).toISOString();
+      const expireTime = new Date(Date.now() + DAEX_VOICE_AUTH_TOKEN_TTL_SECONDS * 1000).toISOString();
       const tokenRes = await fetchFn(
         `${GEMINI_API_BASE}/v1beta/interactions/${encodeURIComponent(interactionId)}/auth_tokens`,
         {
@@ -381,6 +393,12 @@ export function createDaexVoiceMainService(deps: DaexVoiceMainDeps) {
       if (!tokenRes.ok) {
         const detail = await extractGoogleError(tokenRes);
         deps.logger.warn("daex_voice.byo_auth_token_failed", { status: tokenRes.status, detail });
+        captureProblem("daex_voice_byo_auth_token_failed", {
+          level: "warning",
+          fingerprint: ["daex_voice", "byo_auth_token_failed", String(tokenRes.status)],
+          tags: { area: "daex_voice", source: "byo", status: String(tokenRes.status) },
+        });
+        recordStartAnalytics(args, "daex_voice_byo", "failed", "start_failed");
         return {
           ok: false,
           code: "upstream_failed",
@@ -392,20 +410,27 @@ export function createDaexVoiceMainService(deps: DaexVoiceMainDeps) {
       const tokenBody = await tokenRes.json() as { auth_token?: unknown; expires_at?: unknown };
       const authToken = typeof tokenBody?.auth_token === "string" ? tokenBody.auth_token.trim() : "";
       if (!authToken) {
+        recordStartAnalytics(args, "daex_voice_byo", "failed", "start_failed");
         return { ok: false, code: "upstream_failed", message: "Gemini did not return an ephemeral auth token." };
       }
-      deps.logger.info("daex_voice.byo_session_minted", { model: DEFAULT_VOICE_MODEL });
+      deps.logger.info("daex_voice.byo_session_minted", { model: DAEX_VOICE_DEFAULT_MODEL });
+      recordStartAnalytics(args, "daex_voice_byo", "completed");
       return {
         ok: true,
         interactionId,
         authToken,
         expiresAt: typeof tokenBody?.expires_at === "string" ? tokenBody.expires_at : expireTime,
         source: "byo",
-        model: DEFAULT_VOICE_MODEL,
+        model: DAEX_VOICE_DEFAULT_MODEL,
       };
     } catch (error) {
       deps.logger.warn("daex_voice.byo_mint_exception", { error: error instanceof Error ? error.message : String(error) });
-      captureError(error, { tags: { area: "daex_voice", source: "byo" }, handled: true });
+      captureError(error, {
+        fingerprint: ["daex_voice", "byo_mint_exception"],
+        tags: { area: "daex_voice", source: "byo" },
+        handled: true,
+      });
+      recordStartAnalytics(args, "daex_voice_byo", "failed", "network");
       return {
         ok: false,
         code: "upstream_failed",
@@ -427,6 +452,7 @@ export function createDaexVoiceMainService(deps: DaexVoiceMainDeps) {
     const base = directoryBase();
     const headers = await authHeaders();
     if (!base || !headers) {
+      recordStartAnalytics(args, "daex_voice", "failed", "signed_out");
       return {
         ok: false,
         code: "signed_out",
@@ -438,14 +464,21 @@ export function createDaexVoiceMainService(deps: DaexVoiceMainDeps) {
       const response = await fetchFn(`${base}/voice/session`, {
         method: "POST",
         headers: { ...headers, "content-type": "application/json" },
-        body: JSON.stringify(args),
+        body: JSON.stringify({
+          systemInstruction: args.systemInstruction,
+          tools: args.tools,
+          voice: args.voice,
+          language: args.language,
+        }),
         signal: AbortSignal.timeout(HTTP_TIMEOUT_MS),
       });
       const body = await response.json().catch(() => null) as Record<string, unknown> | null;
       if (!response.ok) {
         const code = typeof body?.error === "string" ? body.error : "upstream_failed";
-        const planId = (body?.planId === "plus" || body?.planId === "pro" || body?.planId === "max" ? body.planId : "free") as DaexVoiceStatusResult["planId"];
+        const planId = normalizePlanId(body?.planId);
+        deps.logger.warn("daex_voice.worker_mint_failed", { status: response.status, code });
         if (code === "voice_requires_paid_plan") {
+          recordStartAnalytics(args, "daex_voice", "failed", "refused");
           return {
             ok: false,
             code: "requires_paid_plan",
@@ -455,6 +488,7 @@ export function createDaexVoiceMainService(deps: DaexVoiceMainDeps) {
         }
         if (code === "voice_safety_cap") {
           cachedWorkerStatus = null;
+          recordStartAnalytics(args, "daex_voice", "failed", "rate_limited");
           return {
             ok: false,
             code: "safety_cap",
@@ -462,32 +496,56 @@ export function createDaexVoiceMainService(deps: DaexVoiceMainDeps) {
           };
         }
         if (code === "voice_not_configured") {
-          captureProblem("daex_voice_worker_not_configured", { tags: { area: "daex_voice" }, level: "warning" });
+          captureProblem("daex_voice_worker_not_configured", {
+            fingerprint: ["daex_voice", "worker_not_configured"],
+            tags: { area: "daex_voice" },
+            level: "warning",
+          });
+          recordStartAnalytics(args, "daex_voice", "failed", "unavailable");
           return { ok: false, code: "not_configured", message: "DAEX Voice isn't configured on this server yet." };
         }
+        captureProblem("daex_voice_worker_mint_failed", {
+          fingerprint: ["daex_voice", "worker_mint_failed", String(response.status), code],
+          tags: { area: "daex_voice", status: String(response.status), code },
+          level: response.status >= 500 || response.status === 400 ? "error" : "warning",
+        });
+        recordStartAnalytics(args, "daex_voice", "failed", "unavailable");
         return {
           ok: false,
           code: "upstream_failed",
           message: `DAEX Voice couldn't start (HTTP ${response.status}).`,
         };
       }
-      const interactionId = typeof body?.interactionId === "string" ? body.interactionId : "";
-      const authToken = typeof body?.authToken === "string" ? body.authToken : "";
+      const interactionId = typeof body?.interactionId === "string" ? body.interactionId.trim() : "";
+      const authToken = typeof body?.authToken === "string" ? body.authToken.trim() : "";
       const expiresAt = typeof body?.expiresAt === "string" ? body.expiresAt : "";
-      if (!interactionId || !authToken) {
+      if (!interactionId || !authToken || !SAFE_VOICE_INTERACTION_ID.test(interactionId)) {
+        captureProblem("daex_voice_worker_incomplete_session", {
+          fingerprint: ["daex_voice", "worker_incomplete_session"],
+          tags: { area: "daex_voice" },
+          level: "error",
+        });
+        recordStartAnalytics(args, "daex_voice", "failed", "start_failed");
         return { ok: false, code: "upstream_failed", message: "DAEX Voice returned an incomplete session." };
       }
+      recordStartAnalytics(args, "daex_voice", "completed");
       return {
         ok: true,
         interactionId,
         authToken,
         expiresAt,
         source: "daex",
-        planId: (body?.planId === "plus" || body?.planId === "pro" || body?.planId === "max" ? body.planId : undefined),
-        model: typeof body?.model === "string" ? body.model : DEFAULT_VOICE_MODEL,
+        planId: body?.planId === "plus" || body?.planId === "pro" || body?.planId === "max" ? body.planId : undefined,
+        model: typeof body?.model === "string" ? body.model : DAEX_VOICE_DEFAULT_MODEL,
       };
     } catch (error) {
-      captureError(error, { tags: { area: "daex_voice", source: "daex" }, handled: true });
+      deps.logger.warn("daex_voice.worker_mint_exception", { error: error instanceof Error ? error.message : String(error) });
+      captureError(error, {
+        fingerprint: ["daex_voice", "worker_mint_exception"],
+        tags: { area: "daex_voice", source: "daex" },
+        handled: true,
+      });
+      recordStartAnalytics(args, "daex_voice", "failed", "network");
       return {
         ok: false,
         code: "upstream_failed",
@@ -508,38 +566,59 @@ export function createDaexVoiceMainService(deps: DaexVoiceMainDeps) {
   }): Promise<{ status: number; body: string }> => {
     const interactionId = typeof args?.interactionId === "string" ? args.interactionId.trim() : "";
     const authToken = typeof args?.authToken === "string" ? args.authToken.trim() : "";
+    const suffix = stripVoiceAuthTokenPrefix(authToken);
     const offerSdp = typeof args?.offerSdp === "string" ? args.offerSdp : "";
-    if (!interactionId || !authToken || !offerSdp) {
-      return { status: 400, body: JSON.stringify({ error: { message: "Missing WebRTC signaling parameters." } }) };
+    if (
+      !SAFE_VOICE_INTERACTION_ID.test(interactionId)
+      || !SAFE_VOICE_AUTH_TOKEN_SUFFIX.test(suffix)
+      || !offerSdp
+      || offerSdp.length > DAEX_VOICE_MAX_OFFER_SDP_CHARS
+    ) {
+      return { status: 400, body: JSON.stringify({ error: { message: "Invalid WebRTC signaling parameters." } }) };
     }
     const url = `${GEMINI_API_BASE}/v1beta/interactions/${encodeURIComponent(interactionId)}:webrtc`;
-    const res = await fetchFn(url, {
-      method: "POST",
-      headers: {
-        "x-goog-api-key": authToken,
-        "content-type": "application/json",
-        accept: "application/json",
-      },
-      body: JSON.stringify({ offer_sdp: offerSdp }),
-      signal: AbortSignal.timeout(HTTP_TIMEOUT_MS),
-    });
+    let res: Response;
+    try {
+      res = await fetchFn(url, {
+        method: "POST",
+        headers: {
+          "x-goog-api-key": authToken,
+          "content-type": "application/json",
+          accept: "application/json",
+        },
+        body: JSON.stringify({ offer_sdp: offerSdp }),
+        signal: AbortSignal.timeout(HTTP_TIMEOUT_MS),
+      });
+    } catch (error) {
+      deps.logger.warn("daex_voice.webrtc_sdp_network_failed", {
+        error: error instanceof Error ? error.message : String(error),
+      });
+      return {
+        status: 503,
+        body: JSON.stringify({ error: { message: "Couldn't reach Google WebRTC signaling. Check your connection." } }),
+      };
+    }
     const body = await res.text();
     if (!res.ok) {
-      deps.logger.warn("daex_voice.webrtc_sdp_failed", { status: res.status, body: body.slice(0, 240) });
+      deps.logger.warn("daex_voice.webrtc_sdp_failed", { status: res.status, body: redactSecretTokens(body, "[redacted]").slice(0, 240) });
+      captureProblem("daex_voice_webrtc_sdp_failed", {
+        fingerprint: ["daex_voice", "webrtc_sdp_failed", String(res.status)],
+        tags: { area: "daex_voice", status: String(res.status) },
+        level: res.status >= 500 || res.status === 400 ? "error" : "warning",
+      });
     }
     return { status: res.status, body };
   };
 
   const revokeToken = async (args: { interactionId: string; authToken: string; source: "daex" | "byo" }): Promise<void> => {
-    const suffix = args.authToken.startsWith("auth_tokens/")
-      ? args.authToken.slice("auth_tokens/".length)
-      : args.authToken;
-    if (!args.interactionId || !suffix) return;
+    const interactionId = typeof args?.interactionId === "string" ? args.interactionId.trim() : "";
+    const suffix = stripVoiceAuthTokenPrefix(args?.authToken);
+    if (!SAFE_VOICE_INTERACTION_ID.test(interactionId) || !SAFE_VOICE_AUTH_TOKEN_SUFFIX.test(suffix)) return;
     if (args.source === "byo") {
       const apiKey = getApiCredentialKey(BYO_PROVIDER, BYO_CREDENTIAL_ID)?.trim();
       if (!apiKey) return;
       await fetchFn(
-        `${GEMINI_API_BASE}/v1beta/interactions/${encodeURIComponent(args.interactionId)}/auth_tokens/${encodeURIComponent(suffix)}`,
+        `${GEMINI_API_BASE}/v1beta/interactions/${encodeURIComponent(interactionId)}/auth_tokens/${encodeURIComponent(suffix)}`,
         { method: "DELETE", headers: { "x-goog-api-key": apiKey }, signal: AbortSignal.timeout(5_000) },
       ).catch(() => {});
       return;
@@ -550,13 +629,12 @@ export function createDaexVoiceMainService(deps: DaexVoiceMainDeps) {
     await fetchFn(`${base}/voice/revoke`, {
       method: "POST",
       headers: { ...headers, "content-type": "application/json" },
-      body: JSON.stringify({ interactionId: args.interactionId, authToken: args.authToken }),
+      body: JSON.stringify({ interactionId, authToken: args.authToken }),
       signal: AbortSignal.timeout(5_000),
     }).catch(() => {});
   };
 
   const reportUsage = async (args: DaexVoiceUsageReportArgs): Promise<void> => {
-    // Emit structured product analytics for both DAEX Voice & Codex Voice calls.
     captureFeatureUsedAnalytics({
       analytics: deps.analytics,
       surface: "desktop",
@@ -577,33 +655,39 @@ export function createDaexVoiceMainService(deps: DaexVoiceMainDeps) {
       },
     });
 
-    if (args.source !== "daex") return;
+    if (args.source !== "daex" || !args.interactionId || !SAFE_VOICE_INTERACTION_ID.test(args.interactionId)) return;
     const base = directoryBase();
     const headers = await authHeaders();
     if (!base || !headers) return;
-    await fetchFn(`${base}/voice/usage`, {
-      method: "POST",
-      headers: { ...headers, "content-type": "application/json" },
-      body: JSON.stringify({
-        durationSeconds: args.durationSeconds,
-        inputAudioTokens: args.inputAudioTokens,
-        inputVideoTokens: args.inputVideoTokens,
-        inputTextTokens: args.inputTextTokens,
-        cachedInputTokens: args.cachedInputTokens,
-        outputAudioTokens: args.outputAudioTokens,
-        outputTextTokens: args.outputTextTokens,
-      }),
-      signal: AbortSignal.timeout(10_000),
-    }).catch((error) => {
+    try {
+      const response = await fetchFn(`${base}/voice/usage`, {
+        method: "POST",
+        headers: { ...headers, "content-type": "application/json" },
+        body: JSON.stringify({
+          interactionId: args.interactionId,
+          durationSeconds: args.durationSeconds,
+          inputAudioTokens: args.inputAudioTokens,
+          inputVideoTokens: args.inputVideoTokens,
+          inputTextTokens: args.inputTextTokens,
+          cachedInputTokens: args.cachedInputTokens,
+          outputAudioTokens: args.outputAudioTokens,
+          outputTextTokens: args.outputTextTokens,
+        }),
+        signal: AbortSignal.timeout(10_000),
+      });
+      if (!response.ok) {
+        deps.logger.warn("daex_voice.usage_report_http_failed", { status: response.status });
+      }
+    } catch (error) {
       deps.logger.warn("daex_voice.usage_report_failed", {
         error: error instanceof Error ? error.message : String(error),
       });
-    });
+    }
   };
 
   /** Synthesizes (and caches in memory + disk) a crisp sample clip for a Gemini voice. */
   const sampleVoice = async (rawVoice: string): Promise<DaexVoiceSampleResult> => {
-    const voice = isGeminiVoiceName(rawVoice) ? rawVoice : DEFAULT_GEMINI_VOICE_NAME;
+    const voice = sanitizeGeminiVoiceName(rawVoice);
     const cached = sampleCache.get(voice);
     if (cached) return cached;
     const disk = readDiskSample(voice);
@@ -617,37 +701,41 @@ export function createDaexVoiceMainService(deps: DaexVoiceMainDeps) {
     const task = (async (): Promise<DaexVoiceSampleResult> => {
       const byoKey = getApiCredentialKey(BYO_PROVIDER, BYO_CREDENTIAL_ID)?.trim();
       if (byoKey) {
-        const synthesizeDirect = async (targetVoice: string) =>
-          fetchFn(`${GEMINI_API_BASE}/v1beta/models/${DEFAULT_TTS_MODEL}:generateContent`, {
+        let res: Response;
+        try {
+          res = await fetchFn(`${GEMINI_API_BASE}/v1beta/models/${DAEX_VOICE_DEFAULT_TTS_MODEL}:generateContent`, {
             method: "POST",
             headers: { "x-goog-api-key": byoKey, "content-type": "application/json", accept: "application/json" },
-            body: JSON.stringify({
-              contents: [{ parts: [{ text: "Say naturally: Hey, ready whenever you are." }] }],
-              generationConfig: {
-                responseModalities: ["AUDIO"],
-                speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName: targetVoice } } },
-              },
-            }),
+            body: JSON.stringify(buildGeminiTtsSampleBody(voice)),
             signal: AbortSignal.timeout(HTTP_TIMEOUT_MS),
           });
-        // `gemini-2.5-flash-preview-tts` doesn't expose `Fola` yet; map straight to `Aoede`
-        // to skip a wasted 400 round-trip while keeping real `Fola` on live WebRTC calls.
-        const initialTtsVoice = voice === "Fola" ? "Aoede" : voice;
-        const res = await synthesizeDirect(initialTtsVoice);
+        } catch (error) {
+          deps.logger.warn("daex_voice.byo_sample_network_failed", {
+            voice,
+            error: error instanceof Error ? error.message : String(error),
+          });
+          throw new AdeExpectedError("Could not reach Google Gemini to preview this voice.", "network", { cause: error });
+        }
         if (!res.ok) {
           const detail = await extractGoogleError(res);
-          throw new Error(detail ? `Voice sample unavailable: ${detail}` : `Voice sample unavailable (HTTP ${res.status}).`);
+          deps.logger.warn("daex_voice.byo_sample_failed", { voice, status: res.status, detail });
+          const kind = res.status === 401 || res.status === 403 ? "user" : "network";
+          throw new AdeExpectedError(
+            detail ? `Voice sample unavailable: ${detail}` : `Voice sample unavailable (HTTP ${res.status}).`,
+            kind,
+          );
         }
-        const body = await res.json() as {
-          candidates?: Array<{ content?: { parts?: Array<{ inlineData?: { mimeType?: unknown; data?: unknown } }> } }>;
-        };
-        const inline = body?.candidates?.[0]?.content?.parts?.[0]?.inlineData;
-        const rawData = typeof inline?.data === "string" ? inline.data : "";
-        const rawMime = typeof inline?.mimeType === "string" ? inline.mimeType : "";
-        if (!rawData) throw new Error("No audio returned for voice sample.");
-        const result: DaexVoiceSampleResult = /pcm|audio\/l16/i.test(rawMime)
-          ? { audioBase64: pcm16ToWavBase64(rawData, Number(/rate=(\d+)/i.exec(rawMime)?.[1] ?? 24_000)), mimeType: "audio/wav", voice }
-          : { audioBase64: rawData, mimeType: rawMime || "audio/wav", voice };
+        const payload = await res.json().catch(() => null);
+        const decoded = decodeGeminiTtsAudioResponse(payload);
+        if (!decoded) {
+          captureProblem("daex_voice_sample_empty_audio", {
+            fingerprint: ["daex_voice", "sample_empty_audio", "byo"],
+            tags: { area: "daex_voice", source: "byo" },
+            level: "warning",
+          });
+          throw new AdeExpectedError("No audio returned for voice sample.", "network");
+        }
+        const result: DaexVoiceSampleResult = { ...decoded, voice };
         sampleCache.set(voice, result);
         writeDiskSample(voice, result);
         return result;
@@ -656,17 +744,32 @@ export function createDaexVoiceMainService(deps: DaexVoiceMainDeps) {
       const base = directoryBase();
       const headers = await authHeaders();
       if (!base || !headers) {
-        throw new Error("Sign in to DAEX or add a Gemini API key to preview voices.");
+        throw new AdeExpectedError("Sign in to DAEX or add a Gemini API key to preview voices.", "user");
       }
-      const response = await fetchFn(`${base}/voice/sample`, {
-        method: "POST",
-        headers: { ...headers, "content-type": "application/json" },
-        body: JSON.stringify({ voice }),
-        signal: AbortSignal.timeout(HTTP_TIMEOUT_MS),
-      });
+      let response: Response;
+      try {
+        response = await fetchFn(`${base}/voice/sample`, {
+          method: "POST",
+          headers: { ...headers, "content-type": "application/json" },
+          body: JSON.stringify({ voice }),
+          signal: AbortSignal.timeout(HTTP_TIMEOUT_MS),
+        });
+      } catch (error) {
+        deps.logger.warn("daex_voice.worker_sample_network_failed", {
+          voice,
+          error: error instanceof Error ? error.message : String(error),
+        });
+        throw new AdeExpectedError("Couldn't reach DAEX Voice to preview this voice.", "network", { cause: error });
+      }
       const body = await response.json().catch(() => null) as { audioBase64?: unknown; mimeType?: unknown; error?: unknown } | null;
       if (!response.ok || typeof body?.audioBase64 !== "string") {
-        throw new Error(typeof body?.error === "string" ? `Voice sample unavailable (${body.error}).` : "Voice sample unavailable.");
+        deps.logger.warn("daex_voice.worker_sample_failed", { voice, status: response.status, error: body?.error });
+        const errCode = typeof body?.error === "string" ? body.error : null;
+        const kind = response.status === 403 || response.status === 429 ? "user" : "network";
+        throw new AdeExpectedError(
+          errCode ? `Voice sample unavailable (${errCode}).` : "Voice sample unavailable.",
+          kind,
+        );
       }
       const result: DaexVoiceSampleResult = {
         audioBase64: body.audioBase64,

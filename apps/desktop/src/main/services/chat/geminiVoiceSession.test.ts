@@ -160,11 +160,16 @@ describe("DAEX Gemini Live 1 voice sessions", () => {
     const h = createHarness();
     fs.writeFileSync(path.join(h.worktreePath, ".env"), "GEMINI_API_KEY=AIzaSySecretKey12345678901234567890\n");
     fs.writeFileSync(path.join(h.worktreePath, "server.pem"), "-----BEGIN PRIVATE KEY-----\n");
-    fs.writeFileSync(path.join(h.worktreePath, "notes.txt"), "hello voice\n");
+    fs.mkdirSync(path.join(h.worktreePath, ".git"), { recursive: true });
+    fs.writeFileSync(path.join(h.worktreePath, ".git", "config"), "[remote \"origin\"]\n  url = https://user:secret@example.test/repo.git\n");
+    fs.writeFileSync(path.join(h.worktreePath, "notes.txt"), "line one\nline two\n");
+    const outsideFile = path.join(path.dirname(h.worktreePath), "outside-secret.txt");
+    fs.writeFileSync(outsideFile, "top secret outside worktree\n");
+    fs.symlinkSync(outsideFile, path.join(h.worktreePath, "escape-link.txt"));
 
     const started = await h.sessions.start({ sessionId: h.chat.session.id });
 
-    // Refuse .env and .pem files
+    // Refuse .env, .pem, .git/config, and symlinks pointing outside the worktree.
     const envRead = await h.sessions.executeTool({
       sessionId: h.chat.session.id,
       token: started.token,
@@ -184,7 +189,26 @@ describe("DAEX Gemini Live 1 voice sessions", () => {
     });
     expect(pemRead.ok).toBe(false);
 
-    // Refuse path traversal outside worktree
+    const gitConfigRead = await h.sessions.executeTool({
+      sessionId: h.chat.session.id,
+      token: started.token,
+      callId: "call-4b",
+      name: "repo_read",
+      arguments: { op: "read_file", path: ".git/config" },
+    });
+    expect(gitConfigRead.ok).toBe(false);
+
+    const symlinkRead = await h.sessions.executeTool({
+      sessionId: h.chat.session.id,
+      token: started.token,
+      callId: "call-4c",
+      name: "repo_read",
+      arguments: { op: "read_file", path: "escape-link.txt" },
+    });
+    expect(symlinkRead.ok).toBe(false);
+    expect(JSON.stringify(symlinkRead)).not.toContain("top secret outside");
+
+    // Refuse path traversal outside worktree for both read_file and list_files.
     const escapeRead = await h.sessions.executeTool({
       sessionId: h.chat.session.id,
       token: started.token,
@@ -194,7 +218,16 @@ describe("DAEX Gemini Live 1 voice sessions", () => {
     });
     expect(escapeRead.ok).toBe(false);
 
-    // Allow normal file inside worktree
+    const escapeList = await h.sessions.executeTool({
+      sessionId: h.chat.session.id,
+      token: started.token,
+      callId: "call-5b",
+      name: "repo_read",
+      arguments: { op: "list_files", path: ".." },
+    });
+    expect(escapeList.ok).toBe(false);
+
+    // Allow normal file inside worktree while preserving line structure.
     const okRead = await h.sessions.executeTool({
       sessionId: h.chat.session.id,
       token: started.token,
@@ -203,17 +236,24 @@ describe("DAEX Gemini Live 1 voice sessions", () => {
       arguments: { op: "read_file", path: "notes.txt" },
     });
     expect(okRead.ok).toBe(true);
-    expect(JSON.stringify(okRead.result)).toContain("hello voice");
+    expect((okRead.result as { content?: string }).content).toBe("line one\nline two\n");
 
-    // Live trace scrubs API tokens from command output
+    // Live trace scrubs API tokens and quoted ENV assignments, and clears stale turn state on new turn start.
     h.trace.observe(h.chat.session.id, {
       type: "command",
       itemId: "cmd-1",
-      command: "curl -H 'Authorization: Bearer sk-ant-api03-secretsecretsecret' https://example.test",
+      command: "API_KEY=\"quoted-secret-value\" curl -H 'Authorization: Bearer sk-ant-api03-secretsecretsecret' https://example.test",
       cwd: h.worktreePath,
       status: "failed",
       exitCode: 1,
       output: "failed with key AIzaSySecretKey12345678901234567890",
+    });
+    h.trace.observe(h.chat.session.id, {
+      type: "file_change",
+      itemId: "fc-1",
+      path: "notes.txt",
+      diff: "+line",
+      kind: "modify",
     });
     const inspected = await h.sessions.executeTool({
       sessionId: h.chat.session.id,
@@ -224,10 +264,38 @@ describe("DAEX Gemini Live 1 voice sessions", () => {
     });
     expect(inspected.ok).toBe(true);
     const serialized = JSON.stringify(inspected.result);
+    expect(serialized).not.toContain("quoted-secret-value");
     expect(serialized).not.toContain("sk-ant-api03");
     expect(serialized).not.toContain("AIzaSySecretKey");
     expect(serialized).toContain("[redacted]");
+    expect((inspected.result as { editedFiles?: string[] }).editedFiles).toEqual(["notes.txt"]);
+
+    // Starting a new turn resets editedFiles/lastCommand/lastError so old state isn't reported as current.
+    h.trace.observe(h.chat.session.id, { type: "status", turnStatus: "started" });
+    const inspectedNextTurn = await h.sessions.executeTool({
+      sessionId: h.chat.session.id,
+      token: started.token,
+      callId: "call-8",
+      name: "inspect_active_turn",
+      arguments: {},
+    });
+    expect(inspectedNextTurn.ok).toBe(true);
+    expect((inspectedNextTurn.result as { editedFiles?: string[] }).editedFiles).toEqual([]);
+    expect((inspectedNextTurn.result as { lastCommand?: unknown }).lastCommand).toBeNull();
 
     await h.sessions.stop({ sessionId: h.chat.session.id, token: started.token, endReason: "user" });
+
+    // A chat rooted at os.homedir() must never expose ~/ to repo_read.
+    const homeChat = createHarness({ worktreePath: os.homedir() });
+    const homeStarted = await homeChat.sessions.start({ sessionId: homeChat.chat.session.id });
+    const homeRead = await homeChat.sessions.executeTool({
+      sessionId: homeChat.chat.session.id,
+      token: homeStarted.token,
+      callId: "call-home",
+      name: "repo_read",
+      arguments: { op: "list_files" },
+    });
+    expect(homeRead.ok).toBe(false);
+    await homeChat.sessions.stop({ sessionId: homeChat.chat.session.id, token: homeStarted.token, endReason: "user" });
   });
 });

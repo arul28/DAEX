@@ -599,7 +599,7 @@ export async function runDailyCostReport(env: CloudEnv, day: string): Promise<vo
     return [] as string[];
   });
   logCloud("cloud.daily_cost_report", { day, accounts: rows.length, dayCostMicros: dayCost, dayIncomeMicros: dayIncome, alarms: alarms.length });
-  if (rows.length === 0 && alarms.length === 0 && !safety.active && sponsored.length === 0) return;
+  if (rows.length === 0 && alarms.length === 0 && !safety.active && sponsored.length === 0 && !voiceLine) return;
 
   const worst = [...rows].sort((a, b) => (b.costMicros - b.incomeMicros) - (a.costMicros - a.incomeMicros)).slice(0, WORST_ACCOUNTS);
   const margin = (cost: number, income: number) => income > 0 ? `${Math.round(((income - cost) / income) * 100)}%` : "none";

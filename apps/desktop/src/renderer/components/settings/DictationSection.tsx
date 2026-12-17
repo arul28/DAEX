@@ -43,7 +43,12 @@ export function DictationSection({ install }: { install: UseVoiceModelInstall })
             />
           )}
         />
-        <div className="ade-voice-collapse" data-open={voiceInputEnabled} aria-hidden={!voiceInputEnabled}>
+        <div
+          className="ade-voice-collapse"
+          data-open={voiceInputEnabled}
+          aria-hidden={!voiceInputEnabled}
+          ref={(el) => { if (el) el.inert = !voiceInputEnabled; }}
+        >
           <div className="ade-voice-collapse-inner">
             <ModernRow
               title="Speech model"
@@ -65,7 +70,6 @@ export function DictationSection({ install }: { install: UseVoiceModelInstall })
                     type="button"
                     className="ade-modern-btn"
                     data-tone="primary"
-                    tabIndex={voiceInputEnabled ? 0 : -1}
                     onClick={() => install.start()}
                   >
                     <DownloadSimple size={13} weight="bold" />

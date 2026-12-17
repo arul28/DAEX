@@ -42,7 +42,7 @@ function makeEnv(overrides: Partial<DaexVoiceEnv> = {}): TestEnv {
 async function callVoice(
   env: DaexVoiceEnv,
   path: string,
-  args: { method?: string; body?: unknown; sub?: string; signedIn?: boolean } = {},
+  args: { method?: string; body?: unknown; sub?: string; signedIn?: boolean; nowMs?: number } = {},
 ): Promise<Response> {
   const method = args.method ?? (path === "/voice/status" ? "GET" : "POST");
   const headers: Record<string, string> = {};
@@ -55,7 +55,7 @@ async function callVoice(
       body: method === "POST" ? JSON.stringify(args.body ?? {}) : undefined,
     }),
     env,
-    NOW,
+    args.nowMs ?? NOW,
   );
 }
 
@@ -115,6 +115,17 @@ describe("DAEX Voice account-directory routes", () => {
     const freeSession = await callVoice(env, "/voice/session", { body: { voice: "Fola" } });
     expect(freeSession.status).toBe(403);
     expect(await freeSession.json()).toMatchObject({ error: "voice_requires_paid_plan", planId: "free" });
+
+    // Free account cannot submit forged usage or revoke arbitrary tokens upstream.
+    const freeUsage = await callVoice(env, "/voice/usage", {
+      body: { interactionId: "int_forged", durationSeconds: 3600, outputAudioTokens: 50_000_000 },
+    });
+    expect(freeUsage.status).toBe(403);
+    const unownedRevoke = await callVoice(env, "/voice/revoke", {
+      body: { authToken: `auth_tokens/${"b".repeat(64)}`, interactionId: "int_forged" },
+    });
+    expect(unownedRevoke.status).toBe(200);
+    expect(env.usageRow(VOICE_FLEET_ROW)).toBeUndefined();
     expect(calls).toHaveLength(0);
   });
 
@@ -135,7 +146,6 @@ describe("DAEX Voice account-directory routes", () => {
           { type: "function", name: "git_read", description: "Read git", parameters: { type: "object" } },
           { type: "function", name: "INVALID NAME!", description: "dropped" },
         ],
-        history: [{ role: "user", text: "Hello" }, { role: "assistant", text: "Hi" }],
       },
     });
     expect(response.status).toBe(200);
@@ -152,7 +162,6 @@ describe("DAEX Voice account-directory routes", () => {
     const createPayload = JSON.parse(String(calls[0]!.init!.body)) as Record<string, unknown>;
     expect(createPayload.model).toBe("gemini-live-1");
     expect(createPayload.store).toBe(false);
-    expect(createPayload.input_mode).toBe("silent");
     expect(Array.isArray(createPayload.tools) && createPayload.tools).toHaveLength(2);
     expect((calls[0]!.init!.headers as Record<string, string>)["x-goog-api-key"]).toBe("test-gemini-secret-key");
     expect(Number(env.usageRow("user_1")?.calls)).toBe(1);
@@ -221,8 +230,17 @@ describe("DAEX Voice account-directory routes", () => {
     })).toBe(5_040);
 
     expect((await callVoice(env, "/voice/session", { body: {} })).status).toBe(200);
+
+    // Unknown or foreign interactionId is refused without crediting fleet spend.
+    expect((await callVoice(env, "/voice/usage", {
+      body: { interactionId: "int_unknown", durationSeconds: 180, outputAudioTokens: 50_000_000 },
+    })).status).toBe(404);
+    expect(Number(env.usageRow(VOICE_FLEET_ROW)?.estimated_cost_micros ?? 0)).toBe(0);
+
     const settled = await callVoice(env, "/voice/usage", {
+      nowMs: NOW + 180_000,
       body: {
+        interactionId: "int_abc123",
         durationSeconds: 180,
         inputAudioTokens: 100_000,
         cachedInputTokens: 200_000,
@@ -232,6 +250,15 @@ describe("DAEX Voice account-directory routes", () => {
     expect(settled.status).toBe(200);
     // 0.1 * 3_000_000 ($0.30) + 0.2 * 150_000 ($0.03) + 0.05 * 12_000_000 ($0.60) = $0.93 = 930_000 micros
     expect(await settled.json()).toEqual({ ok: true, estimatedCostMicros: 930_000 });
+
+    // Replaying the same interactionId is idempotent and never double-credits spend.
+    const replay = await callVoice(env, "/voice/usage", {
+      nowMs: NOW + 185_000,
+      body: { interactionId: "int_abc123", durationSeconds: 180, outputAudioTokens: 50_000_000 },
+    });
+    expect(replay.status).toBe(200);
+    expect(await replay.json()).toEqual({ ok: true, duplicate: true });
+    expect(Number(env.usageRow(VOICE_FLEET_ROW)?.estimated_cost_micros)).toBe(930_000);
 
     const line = await voiceReportLine(env, "2026-12-01", DAY);
     expect(line).toBe("DAEX Voice this month through 2026-12-16: 1 call, 3 minutes, $0.93 estimated Gemini spend.");

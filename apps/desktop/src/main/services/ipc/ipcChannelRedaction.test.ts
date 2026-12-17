@@ -166,5 +166,35 @@ describe("ipc channel redaction", () => {
 
     const setPinArgs = redactIpcArgsForChannel(IPC.syncSetPin, ["948271"]);
     expect(setPinArgs).toEqual(["[redacted]"]);
+
+    // DAEX Voice IPC args & results redact prompts, SDP, transcripts, tokens, and frames.
+    const [mintArgs] = redactIpcArgsForChannel(IPC.voiceMintSession, [{
+      systemInstruction: "private chat history",
+      voice: "Fola",
+    }]) as Array<Record<string, unknown>>;
+    expect(mintArgs.systemInstruction).toBe("[redacted]");
+    expect(mintArgs.voice).toBe("Fola");
+
+    const sdpResult = redactIpcResultForChannel(IPC.voiceExchangeWebRtcSdp, {
+      status: 200,
+      body: "{\"answer_sdp\":\"v=0 secret\"}",
+    }) as Record<string, unknown>;
+    expect(sdpResult.body).toBe("[redacted]");
+
+    const [syncArgs] = redactIpcArgsForChannel(IPC.agentChatGeminiVoiceSync, [{
+      sessionId: "s1",
+      transcriptLines: [{ role: "user", text: "spoken secret" }],
+      userSpokeText: "spoken secret",
+    }]) as Array<Record<string, unknown>>;
+    expect(syncArgs.transcriptLines).toBe("[redacted]");
+    expect(syncArgs.userSpokeText).toBe("[redacted]");
+
+    const toolResult = redactIpcResultForChannel(IPC.agentChatGeminiVoiceTool, {
+      ok: true,
+      result: { content: "file text" },
+      videoFrame: { mimeType: "image/jpeg", dataBase64: "AAAA", surfaceLabel: "Browser" },
+    }) as Record<string, unknown>;
+    expect(toolResult.result).toBe("[redacted]");
+    expect(toolResult.videoFrame).toBe("[redacted]");
   });
 });

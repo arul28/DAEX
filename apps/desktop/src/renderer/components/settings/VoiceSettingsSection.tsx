@@ -5,7 +5,7 @@ import { useAppStore } from "../../state/appStore";
 import { useVoiceModelInstall } from "../../hooks/useVoiceModelInstall";
 import { isDaexVoiceReady, useDaexVoiceStatus } from "../../lib/daexVoiceStatusCache";
 import { decodeSettingsHash } from "./settingsHash";
-import { SettingsColumn } from "./primitives";
+import { roveButtons, SettingsColumn } from "./primitives";
 import { VoiceConversationSection } from "./VoiceConversationSection";
 import { DictationSection } from "./DictationSection";
 import "./VoiceSettingsSection.css";
@@ -112,7 +112,12 @@ export function VoiceSettingsSection() {
   return (
     <SettingsColumn>
       <div className="ade-voice-page">
-        <div className="ade-voice-modes" role="tablist" aria-label="Voice features">
+        <div
+          className="ade-voice-modes"
+          role="tablist"
+          aria-label="Voice features"
+          onKeyDown={(event) => roveButtons(event, "tab")}
+        >
           <ModeCard
             anchor={CALLS_ANCHOR}
             mode="calls"

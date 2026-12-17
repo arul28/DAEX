@@ -33,6 +33,7 @@ import type {
 import {
   buildGeminiVoicePrompt,
   formatCodexVoiceDuration,
+  formatVoiceEndReason,
   normalizeCodexVoicePreferences,
 } from "../../../shared/codexVoice";
 import { activeTurnDispatchModes } from "../../../shared/types/chat";
@@ -40,7 +41,8 @@ import { providerDisplayLabel } from "../../../shared/pendingInputLabels";
 import { BRAND } from "../../../shared/brand";
 import type { Logger } from "../logging/logger";
 import { markFeatureFound } from "../onboarding/featureFound";
-import { captureFeatureUsedAnalytics, type FeatureAnalytics } from "../analytics/featureProductAnalytics";
+import { pathsEqual } from "../shared/pathCompare";
+import type { FeatureAnalytics } from "../analytics/featureProductAnalytics";
 import { createVoiceNarration, type VoiceNarrator } from "./codexVoiceNarration";
 import {
   executeGeminiVoiceTool,
@@ -57,6 +59,18 @@ const ORPHAN_CHECK_MS = 5_000;
 const ENDED_RETENTION_MS = 60_000;
 const MAX_PENDING_INPUTS = 24;
 const MAX_LOOKUPS = 80;
+
+/**
+ * Scouts and personal chats sometimes use `os.homedir()` as their workspace
+ * root. Never expose the user's entire home directory to `repo_read` or treat
+ * it as a project repository name.
+ */
+function safeRepoRoot(candidate: string | null | undefined): string | null {
+  if (!candidate) return null;
+  const trimmed = candidate.trim();
+  if (!trimmed) return null;
+  return pathsEqual(trimmed, homedir()) ? null : trimmed;
+}
 
 const VOICE_REQUEST_FRAME =
   "The user is speaking aloud in a live voice call in this chat. Lead with the answer. Keep the spoken summary concise and leave code and long output in chat.";
@@ -141,21 +155,6 @@ export function createGeminiVoiceSessions<TChat extends GeminiVoiceChat>(
     }
   };
 
-  const endReasonPhrase = (reason: AgentChatVoiceEndReason | null): string | null => {
-    switch (reason) {
-      case "idle_timeout":
-        return "ended after 30s idle";
-      case "ceiling_timeout":
-        return "ended after 10m silence";
-      case "system_sleep":
-        return "ended on sleep or lock";
-      case "voice":
-        return "ended by voice";
-      default:
-        return null;
-    }
-  };
-
   const finish = (
     chat: TChat,
     session: GeminiVoiceSession,
@@ -197,7 +196,7 @@ export function createGeminiVoiceSessions<TChat extends GeminiVoiceChat>(
       parts.push(`${session.lookups.length} ${session.lookups.length === 1 ? "lookup" : "lookups"}`);
     }
     if (session.handoffs) parts.push(`${session.handoffs} handed to agent`);
-    const reasonNote = endReasonPhrase(endReason);
+    const reasonNote = formatVoiceEndReason(endReason, session.narration.endedByVoice());
     if (reasonNote && !error) parts.push(reasonNote);
 
     const transcriptText = session.transcript
@@ -234,10 +233,9 @@ export function createGeminiVoiceSessions<TChat extends GeminiVoiceChat>(
     const summary = deps.chatSummary(chat.session.id);
     const isScout = Boolean(summary?.isScout) || summary?.spawnKind === "cto" || summary?.spawnKind === "bot";
     const working = deps.chatIsRunning(chat);
-    const worktreePath = chat.laneWorktreePath && chat.laneWorktreePath !== homedir()
-      ? chat.laneWorktreePath
-      : null;
-    const projectName = deps.projectRoot ? path.basename(deps.projectRoot) : null;
+    const worktreePath = safeRepoRoot(chat.laneWorktreePath);
+    const projectRoot = safeRepoRoot(deps.projectRoot);
+    const projectName = projectRoot ? path.basename(projectRoot) : null;
 
     // Load the real persisted written thread (falls back cleanly to in-memory
     // `recentConversationEntries` when persisted transcript is empty/unavailable).
@@ -339,11 +337,6 @@ export function createGeminiVoiceSessions<TChat extends GeminiVoiceChat>(
       hasEarlierMessages,
     });
 
-    // Prior written messages are embedded clearly inside `systemInstruction`
-    // (Google's Live Interactions WebRTC session does not reliably preserve
-    // pre-WebRTC `body.input` steps and blurs them into spoken call turns).
-    const history: Array<{ role: "user" | "assistant"; text: string }> = [];
-
     const sessionRef: { current: GeminiVoiceSession | null } = { current: null };
     const session: GeminiVoiceSession = {
       token: randomUUID(),
@@ -401,23 +394,12 @@ export function createGeminiVoiceSessions<TChat extends GeminiVoiceChat>(
     sessions.set(chat.session.id, session);
     ended.delete(chat.session.id);
 
-    captureFeatureUsedAnalytics({
-      analytics: deps.analytics,
-      surface: "desktop",
-      feature: "chat",
-      action: "voice_conversation_started",
-      outcome: "completed",
-      provider: chat.session.provider,
-      sessionId: chat.session.id,
-      extraProperties: { mode: "daex_voice" },
-    });
     markFeatureFound("voice");
 
     return {
       token: session.token,
       systemInstruction,
       tools: [...GEMINI_VOICE_TOOL_DECLARATIONS],
-      history,
       voice: preferences.geminiVoice,
       language: preferences.language,
       isScout,
@@ -438,16 +420,19 @@ export function createGeminiVoiceSessions<TChat extends GeminiVoiceChat>(
     session.lastSyncAt = Date.now();
     const summary = deps.chatSummary(chat.session.id);
     const isScout = Boolean(summary?.isScout) || summary?.spawnKind === "cto" || summary?.spawnKind === "bot";
+    const worktreePath = safeRepoRoot(chat.laneWorktreePath);
+    const projectRoot = safeRepoRoot(deps.projectRoot);
 
     const result = await executeGeminiVoiceTool(
       {
         sessionId: chat.session.id,
         laneId: chat.session.laneId ?? null,
-        worktreePath: chat.laneWorktreePath ?? null,
-        projectRoot: deps.projectRoot ?? null,
-        projectName: deps.projectRoot ? path.basename(deps.projectRoot) : null,
+        worktreePath,
+        projectRoot,
+        projectName: projectRoot ? path.basename(projectRoot) : null,
         isScout,
         isWorking: deps.chatIsRunning(chat),
+        logger,
         getLiveTrace: () => deps.getLiveTrace(chat.session.id),
         getActionServices: deps.getActionServices,
         sendToChat: async (prompt, contextNote) => {
@@ -495,7 +480,7 @@ export function createGeminiVoiceSessions<TChat extends GeminiVoiceChat>(
           session.narration.requestEnd("explicit");
         },
         renameChat: (title) => deps.renameChat(chat.session.id, title),
-        readOtherChat: (targetId) => deps.readOtherChat(targetId),
+        readOtherChat: (targetId, limit) => deps.readOtherChat(targetId, limit),
         messageOtherChat: (targetId, text) => deps.messageOtherChat(targetId, text),
       },
       { callId: args.callId, name: args.name, arguments: args.arguments },

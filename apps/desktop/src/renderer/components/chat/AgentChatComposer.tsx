@@ -335,7 +335,13 @@ import {
   providerChatAccent,
 } from "./chatSurfaceTheme";
 import { pendingInputHeaderLabel, providerDisplayLabel } from "../../../shared/pendingInputLabels";
-import { useAppStore, useRootAppStore } from "../../state/appStore";
+import {
+  laneWorkViewScopeKey,
+  projectStateKeyForBinding,
+  selectActiveProjectStateKey,
+  useAppStore,
+  useRootAppStore,
+} from "../../state/appStore";
 import { reasoningModelIdForLaunchTarget, resolveHarnessLaunchTarget } from "../settings/harnesses/harnessLaunchTarget";
 import { harnessBodyLabel, harnessEffortTiers, type HarnessPresetBody } from "../../../shared/harnessPresets";
 import type { ModelPickerSelection } from "../shared/ModelPicker/ModelPickerContent";
@@ -3977,12 +3983,26 @@ function AgentChatComposerImpl({
   const codexAuth = useProviderAuthStatus({ runtimePin: voicePin, loadStatus: !!voicePin && codexVoicePreferences.enabled }).status.openai;
   const daexVoiceStatus = useDaexVoiceStatus(Boolean(sessionId && codexVoicePreferences.enabled && !isWebClientMode()));
   const daexVoiceReady = isDaexVoiceReady(daexVoiceStatus);
+  const activeProjectStateKey = useAppStore(selectActiveProjectStateKey);
+  const voiceToolStateKey = projectStateKeyForBinding(chatRuntimePin, activeProjectStateKey) || activeProjectStateKey;
+  const voiceLaneScopeKey = laneWorkViewScopeKey(voiceToolStateKey, sessionLaneId);
+  const workSidebarAndroidOpen = useAppStore((s) => {
+    const view = (voiceLaneScopeKey ? s.laneWorkViewByScope?.[voiceLaneScopeKey] : undefined)
+      ?? (voiceToolStateKey ? s.workViewByProject?.[voiceToolStateKey] : undefined)
+      ?? (activeProjectStateKey ? s.workViewByProject?.[activeProjectStateKey] : undefined);
+    return view?.workSidebarTool === "android" || Boolean(view?.workSidebarOpenTools?.includes("android"));
+  });
   const openVoiceSurfaces = useMemo<VoiceSurfaceKind[]>(() => {
     const list: VoiceSurfaceKind[] = [];
     if (appControlOpen) list.push("app_control");
     if (iosSimulatorOpen) list.push("ios");
+    if (workSidebarAndroidOpen) list.push("android");
     return list;
-  }, [appControlOpen, iosSimulatorOpen]);
+  }, [appControlOpen, iosSimulatorOpen, workSidebarAndroidOpen]);
+  const voiceChatProvider = useMemo(
+    () => (resolveModelDescriptorWithRuntimeCatalog(modelId, modelCatalogScopeKey) ?? getModelById(modelId))?.family,
+    [modelCatalogScopeKey, modelId],
+  );
   const codexVoiceOffered = Boolean(
     sessionId
     && voicePin
@@ -3995,26 +4015,23 @@ function AgentChatComposerImpl({
   );
   const codexVoice = useCodexVoice({
     sessionId: codexVoiceOffered ? sessionId ?? null : null,
+    laneId: sessionLaneId,
+    provider: voiceChatProvider,
     runtimePin: chatRuntimePin,
     preferences: codexVoicePreferences,
     openSurfaces: openVoiceSurfaces,
     onUiAction: (action) => {
       if (action.kind === "open_panel") {
-        if (action.panel === "app_control") onToggleAppControl?.();
-        else if (action.panel === "ios") onToggleIosSimulator?.();
-        else if (action.panel === "browser") void window.ade?.builtInBrowser?.showPanel?.({}).catch(() => {});
-        else window.dispatchEvent(new CustomEvent("daex:voice-ui-action", { detail: action }));
-        return;
+        if (action.panel === "app_control" && onToggleAppControl) {
+          if (!appControlOpen) onToggleAppControl();
+          return true;
+        }
+        if (action.panel === "ios" && onToggleIosSimulator) {
+          if (!iosSimulatorOpen) onToggleIosSimulator();
+          return true;
+        }
       }
-      if (action.kind === "open_url") {
-        void window.ade?.builtInBrowser?.showPanel?.({ url: action.url }).catch(() => {});
-        return;
-      }
-      if (action.kind === "open_pr") {
-        window.location.hash = "#/prs";
-        return;
-      }
-      window.dispatchEvent(new CustomEvent("daex:voice-ui-action", { detail: action }));
+      return false;
     },
     onError: setVoiceError,
   });

@@ -2,8 +2,9 @@
 -- One row per UTC day and Clerk user id, plus one fleet row (`user_id = '__all__'`)
 -- for silent daily safety caps and the owner's monthly cost report (`costReport.ts`).
 -- Rows are pruned after 45 days by the minute cron (`cleanupVoiceUsageDays`).
--- Account deletion (`accountDeletion.ts`) deletes the account's own rows while
--- keeping `__all__` so fleet cost reporting stays accurate.
+-- Account deletion (`accountDeletion.ts`) deletes the account's own rows (including
+-- `sample:<user_id>` preview counters and `voice_sessions`) while keeping `__all__`
+-- so fleet cost reporting stays accurate.
 create table if not exists voice_usage_days (
   day text not null,
   user_id text not null,
@@ -21,3 +22,15 @@ create table if not exists voice_usage_days (
 );
 
 create index if not exists idx_voice_usage_days_day on voice_usage_days (day);
+
+-- Minted Live Interactions owned by an account so `POST /voice/usage` only
+-- settles real sessions once and bounds client-reported duration & spend.
+create table if not exists voice_sessions (
+  interaction_id text primary key,
+  user_id text not null,
+  created_at integer not null,
+  settled_at integer
+);
+
+create index if not exists idx_voice_sessions_user on voice_sessions (user_id);
+create index if not exists idx_voice_sessions_created on voice_sessions (created_at);

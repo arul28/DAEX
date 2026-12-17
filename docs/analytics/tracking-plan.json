@@ -1208,7 +1208,7 @@
       ],
       "owner": "apps/account-directory/src/cloud/analytics.ts",
       "source": "server",
-      "purpose": "A DAEX Voice (Gemini Live 1) server request on POST /voice/session, POST /voice/usage, POST /voice/revoke, or POST /voice/sample, on the account's distinct id. result: ok or refused with closed reason (requires_paid_plan, account_cap, global_cap, not_configured, upstream_failed, bad_request). Never audio, transcript, tokens, or prompts.",
+      "purpose": "A DAEX Voice (Gemini Live 1) server request on POST /voice/session or POST /voice/usage, on the account's distinct id. result: ok or refused with closed reason (requires_paid_plan, user_call_cap, fleet_call_cap, user_spend_cap, fleet_spend_cap, budget_unavailable, not_configured, upstream_unreachable, upstream_key_refused, upstream_rate_limited, upstream_rejected, upstream_failed, bad_request, not_found, machine_signed_out, method_not_allowed). Refusals are deduplicated to one event per account, route, reason, and hour. Never audio, transcript, tokens, interaction IDs, or prompts.",
       "properties": [
         "client",
         "route",

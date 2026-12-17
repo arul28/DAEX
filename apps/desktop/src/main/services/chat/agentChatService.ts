@@ -762,6 +762,7 @@ import {
 } from "../ai/pinnedProviderTools";
 import { createCodexVoiceSessions } from "./codexVoiceSession";
 import { createGeminiVoiceSessions } from "./geminiVoiceSession";
+import { sessionLaneDisplayName } from "../../../shared/laneDisplayName";
 import type { VoiceActionServicesMap } from "./geminiVoiceTools";
 import { createVoiceLiveTraceStore } from "./voiceLiveTrace";
 import type { FeatureAnalytics } from "../analytics/featureProductAnalytics";
@@ -33735,7 +33736,7 @@ export function createAgentChatService(args: {
         ?? rawModel;
       return {
         title: row?.title ?? null,
-        laneName: row?.laneName ?? null,
+        laneName: row?.laneName ? sessionLaneDisplayName({ laneName: row.laneName, laneType: row.laneType }) : null,
         spawnKind: row?.spawnKind ?? null,
         isScout,
         scoutName,

@@ -14312,10 +14312,9 @@ export function registerIpc({
   handle(IPC.voiceStatus, async (_event, args?: { forceRefresh?: boolean }) =>
     await daexVoiceMain.getStatus(args),
   );
-  handle(IPC.voiceSaveByoKey, async (_event, args: { key: string }) => {
-    if (!args || typeof args.key !== "string") throw new Error("A Gemini API key is required.");
-    return await daexVoiceMain.saveByoKey(args.key);
-  });
+  handle(IPC.voiceSaveByoKey, async (_event, args: { key: string }) =>
+    await daexVoiceMain.saveByoKey(typeof args?.key === "string" ? args.key : ""),
+  );
   handle(IPC.voiceRemoveByoKey, async () => await daexVoiceMain.removeByoKey());
   handle(IPC.voiceVerifyByoKey, async () => await daexVoiceMain.verifyByoKey());
   handle(IPC.voiceMintSession, async (_event, args: DaexVoiceMintSessionArgs) =>
