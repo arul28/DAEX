@@ -1,18 +1,93 @@
 import SwiftUI
 
-// MARK: - List
+// MARK: - Unified Machines list
 
-/// The "Older · N" fold under Available: computers not seen for a week,
-/// folded as on desktop. The Settings list and its preview both use it.
+/// Selection in the two-column Duo Machines view.
+enum MachinesListSelection: Hashable {
+  case machine(String)
+  case cloud
+}
+
+/// Summary facts for the single flat DAEX Cloud row in the Machines list.
+struct MachinesCloudSummary: Equatable {
+  let computerCount: Int
+  let awakeCount: Int
+  let creditsText: String?
+  let canOpenPage: Bool
+
+  var title: String {
+    if computerCount > 0 {
+      let computers = computerCount == 1 ? "1 cloud computer" : "\(computerCount) cloud computers"
+      if let creditsText { return "\(computers) · \(creditsText)" }
+      return computers
+    }
+    if let creditsText { return "\(ADECloudMachine.name) · \(creditsText)" }
+    return ADECloudMachine.name
+  }
+
+  var subtitle: String {
+    guard computerCount > 0 else { return "No cloud computers yet · wakes when you send work" }
+    if awakeCount > 0 {
+      return "\(awakeCount) awake · wakes when you send it work"
+    }
+    return "Asleep · wakes when you send it work"
+  }
+
+  @MainActor
+  static func live(
+    syncService: SyncService,
+    account: AccountService,
+    cloudStore: AccountCloudStore
+  ) -> MachinesCloudSummary? {
+    guard account.isSignedIn else { return nil }
+    let computers = syncService.cloudServerInstances
+    let lanes = account.machines.filter { settingsMachineIsCloud($0, syncService: syncService) }.count
+    let count = max(computers.count, lanes)
+    let awake = computers.filter(\.isAwake).count
+    let credits = cloudStore.account?.displayHoursLeftMilli.map {
+      CloudBalanceWords(cloudStore.account).amount($0)
+    }
+    return MachinesCloudSummary(
+      computerCount: count,
+      awakeCount: awake,
+      creditsText: credits,
+      canOpenPage: syncService.cloudSettingsOffered
+    )
+  }
+}
+
+/// Whether this iOS build itself runs on the Beta track.
+private var adeCurrentAppIsBetaTrack: Bool {
+  adeVersionIsBetaTrack(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String)
+}
+
+extension SettingsMachine {
+  /// Show the trailing Beta tag only when this computer is on Beta and the
+  /// iOS app itself is not on Beta (or when its install is explicitly Beta).
+  var showsTrailingBetaTag: Bool {
+    let machineIsBeta = runsBeta || install == AccountMachineInstallChannel.beta.displayName
+    return machineIsBeta && !adeCurrentAppIsBetaTrack
+  }
+
+  /// Inline install tag shown beside the title (dev home path, Alpha, etc.).
+  /// Plain Beta uses the trailing warning tag instead of repeating inline.
+  var inlineInstallTag: String? {
+    guard let tag = installTag else { return nil }
+    if tag.caseInsensitiveCompare("Beta") == .orderedSame { return nil }
+    return tag
+  }
+}
+
+/// Flat "Older · N" fold under Asleep or offline for computers not seen in > 7 days.
 struct SettingsMachineOlderGroup<Row: View>: View {
   let older: [SettingsMachine]
   @ViewBuilder let row: (SettingsMachine) -> Row
 
   var body: some View {
     DisclosureGroup {
-      VStack(spacing: 0) {
+      VStack(alignment: .leading, spacing: 0) {
         ForEach(older) { machine in
-          ADESettingsHairline()
+          MachinesListHairline()
           row(machine)
         }
       }
@@ -22,208 +97,515 @@ struct SettingsMachineOlderGroup<Row: View>: View {
         .foregroundStyle(ADEColor.textSecondary)
     }
     .tint(ADEColor.textMuted)
-    .padding(.horizontal, ADEKit.inset)
+    .padding(.horizontal, 16)
     .padding(.vertical, 10)
   }
 }
 
-/// Keep fixture and connected dashboards on the same search, grouping and counts.
-struct SettingsMachineGroups<Row: View>: View {
+struct MachinesListHairline: View {
+  @ScaledMetric(relativeTo: .body) private var avatarSize: CGFloat = SettingsMachineRow.iconSize
+
+  var body: some View {
+    Rectangle()
+      .fill(ADEFlat.hairline)
+      .frame(height: 0.75)
+      .padding(.leading, 16 + min(avatarSize, 54) + SettingsMachineRow.iconSpacing)
+  }
+}
+
+/// The ONE pure flat Machines list shared by Hub, Settings, and DEBUG previews.
+/// Flat rows with hairlines on the ambient page background, never card-filled groups.
+struct MachinesListContent<Row: View, CloudRow: View>: View {
   let machines: [SettingsMachine]
   @Binding var query: String
-  let updateOrigin: String?
-  let needsAttention: (SettingsMachine) -> Bool
-  let row: (SettingsMachine) -> Row
+  var isLoading = false
+  var isSignedOut = false
+  var updateOrigin: String?
+  var needsAttention: (SettingsMachine) -> Bool = { _ in false }
+  var wipes: [AccountMachineWipe] = []
+  var forgotten: [AccountForgottenMachine] = []
+  var showingAgainKeys: Set<String> = []
+  var onShowAgain: ((AccountForgottenMachine) -> Void)?
+  var onAdd: (() -> Void)?
+  var onSignIn: (() -> Void)?
+  @ViewBuilder let row: (SettingsMachine) -> Row
+  @ViewBuilder let cloudRow: () -> CloudRow
 
-  /// Online now, or already on its way: not one to list as asleep or offline.
+  @State private var forgottenExpanded = false
+
   private func opensNow(_ machine: SettingsMachine) -> Bool {
-    (machine.online && !machine.isAsleep) || machine.isWaking || machine.updating != nil || needsAttention(machine)
+    (machine.online && !machine.isAsleep)
+      || machine.isWaking
+      || machine.updating != nil
+      || needsAttention(machine)
   }
 
   var body: some View {
     let term = query.trimmingCharacters(in: .whitespacesAndNewlines)
     let results = SettingsMachineSearch.matches(machines, term: term)
     let sections = settingsMachineSections(results) { !term.isEmpty || needsAttention($0) }
-    let ready = sections.available.filter { opensNow($0) }
+    let available = sections.available.filter { opensNow($0) }
     let resting = sections.available.filter { !opensNow($0) }
-    Group {
-      if machines.count > 5 || !query.isEmpty {
+    let liveCount = machines.filter(\.isLive).count
+
+    LazyVStack(alignment: .leading, spacing: 0) {
+      if machines.count > 8 || !query.isEmpty {
         SettingsMachineSearch(query: $query)
+          .padding(.horizontal, 16)
+          .padding(.top, 4)
+          .padding(.bottom, 12)
       }
-      if !term.isEmpty && results.isEmpty {
+
+      if isLoading && machines.isEmpty {
+        ADEFlatSectionHeader("Connected")
+          .padding(.horizontal, 16)
+          .padding(.top, 12)
+          .padding(.bottom, 4)
+        ForEach(0..<3, id: \.self) { index in
+          if index > 0 { MachinesListHairline() }
+          MachinesListSkeletonRow()
+        }
+      } else if isSignedOut && machines.isEmpty {
+        if let onSignIn {
+          Button(action: onSignIn) {
+            HStack(spacing: SettingsMachineRow.iconSpacing) {
+              ADESettingsIconTile(symbol: "person.crop.circle", tint: .accent, size: SettingsMachineRow.iconSize)
+              Text("Sign in to see your computers")
+                .font(.body.weight(.semibold))
+                .foregroundStyle(ADEColor.textPrimary)
+              Spacer(minLength: 8)
+              ADESettingsChevron()
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 12)
+            .frame(maxWidth: .infinity, minHeight: 56, alignment: .leading)
+            .contentShape(Rectangle())
+          }
+          .buttonStyle(ADEKitRowButtonStyle())
+        }
+        emptyState
+      } else if machines.isEmpty {
+        emptyState
+      } else if !term.isEmpty && results.isEmpty {
         ContentUnavailableView.search(text: term)
-      }
-      if term.isEmpty || !sections.connected.isEmpty {
-        ADESettingsSection(
-          "Connections",
-          hint: !term.isEmpty || sections.connected.isEmpty ? nil : "\(machines.filter(\.isLive).count) of \(MachineFleet.liveMachineLimit) live",
-          trailing: {
-            if let updateOrigin { SettingsMachineUpdateAllButton(machines: sections.connected, origin: updateOrigin) }
-          }
-        ) {
-          if sections.connected.isEmpty {
-            ADESettingsRows {
-              ADESettingsRow("No computer connected", hint: machines.isEmpty ? "Add your first computer to work from this phone." : "Connect one below.")
+          .padding(.top, 28)
+      } else {
+        if !sections.connected.isEmpty {
+          ADEFlatSectionHeader(
+            "Connected",
+            detail: term.isEmpty ? "\(liveCount) of \(MachineFleet.liveMachineLimit) live" : nil
+          ) {
+            if let updateOrigin {
+              SettingsMachineUpdateAllButton(machines: sections.connected, origin: updateOrigin)
             }
-          } else {
-            ADESettingsRows {
-              ForEach(sections.connected) { machine in
-                row(machine)
+          }
+          .padding(.horizontal, 16)
+          .padding(.top, 12)
+          .padding(.bottom, 4)
+
+          ForEach(sections.connected) { machine in
+            if machine.id != sections.connected.first?.id { MachinesListHairline() }
+            row(machine)
+          }
+        }
+
+        if !available.isEmpty {
+          ADEFlatSectionHeader("Available")
+            .padding(.horizontal, 16)
+            .padding(.top, sections.connected.isEmpty ? 12 : 22)
+            .padding(.bottom, 4)
+
+          ForEach(available) { machine in
+            if machine.id != available.first?.id { MachinesListHairline() }
+            row(machine)
+          }
+        }
+
+        if !resting.isEmpty || !sections.older.isEmpty {
+          ADEFlatSectionHeader("Asleep or offline")
+            .padding(.horizontal, 16)
+            .padding(.top, (sections.connected.isEmpty && available.isEmpty) ? 12 : 22)
+            .padding(.bottom, 4)
+
+          ForEach(resting) { machine in
+            if machine.id != resting.first?.id { MachinesListHairline() }
+            row(machine)
+          }
+          if !sections.older.isEmpty {
+            if !resting.isEmpty { MachinesListHairline() }
+            SettingsMachineOlderGroup(older: sections.older) { machine in row(machine) }
+          }
+        }
+      }
+
+      if term.isEmpty {
+        cloudRow()
+
+        if !wipes.isEmpty {
+          ADEFlatSectionHeader("Signed out and wiped")
+            .padding(.horizontal, 16)
+            .padding(.top, 22)
+            .padding(.bottom, 4)
+          ForEach(wipes) { wipe in
+            if wipe.id != wipes.first?.id { MachinesListHairline() }
+            HStack(spacing: SettingsMachineRow.iconSpacing) {
+              ADESettingsIconTile(
+                symbol: wipe.state == "wiped" ? "checkmark.shield" : "hourglass",
+                tint: .slate,
+                size: SettingsMachineRow.iconSize
+              )
+              VStack(alignment: .leading, spacing: 2) {
+                Text(wipe.displayName)
+                  .font(.body.weight(.semibold))
+                  .foregroundStyle(ADEColor.textPrimary)
+                Text(wipe.statusLine)
+                  .font(.subheadline)
+                  .foregroundStyle(ADEColor.textSecondary)
               }
+              Spacer(minLength: 0)
             }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 10)
+            .frame(maxWidth: .infinity, minHeight: 56, alignment: .leading)
           }
         }
-      }
-      if !ready.isEmpty {
-        ADESettingsSection("Other computers") {
-          ADESettingsRows {
-            ForEach(ready) { machine in row(machine) }
+
+        if !forgotten.isEmpty {
+          ADEFlatSectionHeader(AccountMachineActionCopy.forgottenHeading(forgotten.count)) {
+            Button(forgottenExpanded ? "Hide" : "Show") { forgottenExpanded.toggle() }
+              .font(.footnote.weight(.semibold))
+              .foregroundStyle(ADEColor.accentText)
+              .buttonStyle(.plain)
+              .frame(minHeight: 32)
+              .accessibilityLabel(forgottenExpanded ? "Hide forgotten computers" : "Show forgotten computers")
           }
-        }
-      }
-      if !resting.isEmpty || !sections.older.isEmpty {
-        ADESettingsSection("Asleep or offline") {
-          ADESettingsRows {
-            ForEach(resting) { machine in row(machine) }
-            if !sections.older.isEmpty {
-              SettingsMachineOlderGroup(older: sections.older) { machine in row(machine) }
+          .padding(.horizontal, 16)
+          .padding(.top, 22)
+          .padding(.bottom, 4)
+
+          if forgottenExpanded {
+            Text("Still signed in. Hidden from your machine list on every device.")
+              .font(.footnote)
+              .foregroundStyle(ADEColor.textSecondary)
+              .padding(.horizontal, 16)
+              .padding(.bottom, 6)
+
+            ForEach(forgotten) { machine in
+              if machine.id != forgotten.first?.id { MachinesListHairline() }
+              HStack(spacing: SettingsMachineRow.iconSpacing) {
+                ADESettingsIconTile(symbol: "desktopcomputer", tint: .slate, size: SettingsMachineRow.iconSize)
+                VStack(alignment: .leading, spacing: 2) {
+                  Text(machine.displayName)
+                    .font(.body.weight(.semibold))
+                    .foregroundStyle(ADEColor.textPrimary)
+                  Text("Forgotten \(machine.forgottenDate.formatted(date: .abbreviated, time: .omitted))")
+                    .font(.subheadline)
+                    .foregroundStyle(ADEColor.textSecondary)
+                }
+                Spacer(minLength: 8)
+                if showingAgainKeys.contains(machine.machineKey) {
+                  ProgressView().controlSize(.small)
+                } else if let onShowAgain {
+                  Button(AccountMachineActionCopy.showAgainLabel) { onShowAgain(machine) }
+                    .buttonStyle(ADEKitButtonStyle())
+                    .fixedSize()
+                }
+              }
+              .padding(.horizontal, 16)
+              .padding(.vertical, 10)
+              .frame(maxWidth: .infinity, minHeight: 56, alignment: .leading)
             }
           }
         }
       }
     }
+    .padding(.bottom, 28)
+  }
+
+  private var emptyState: some View {
+    ContentUnavailableView {
+      Label("No computers yet", systemImage: "desktopcomputer")
+    } description: {
+      Text("Add your first computer to view screens and work from this phone.")
+    } actions: {
+      if let onAdd {
+        Button("Add a computer", action: onAdd)
+          .buttonStyle(ADEKitButtonStyle(prominent: true))
+      }
+    }
+    .padding(.vertical, 24)
   }
 }
 
-/// The full management list lives in Settings.
-struct SettingsMachineSections: View {
+private struct MachinesListSkeletonRow: View {
+  @ScaledMetric(relativeTo: .body) private var avatarSize: CGFloat = SettingsMachineRow.iconSize
+
+  var body: some View {
+    HStack(spacing: SettingsMachineRow.iconSpacing) {
+      RoundedRectangle(cornerRadius: 8, style: .continuous)
+        .fill(ADEColor.textPrimary.opacity(0.14))
+        .frame(width: min(avatarSize, 54), height: min(avatarSize, 54))
+      VStack(alignment: .leading, spacing: 6) {
+        RoundedRectangle(cornerRadius: 4, style: .continuous)
+          .fill(ADEColor.textPrimary.opacity(0.16))
+          .frame(width: 132, height: 14)
+        RoundedRectangle(cornerRadius: 4, style: .continuous)
+          .fill(ADEColor.textPrimary.opacity(0.12))
+          .frame(width: 188, height: 11)
+      }
+      Spacer(minLength: 0)
+    }
+    .opacity(0.4)
+    .padding(.horizontal, 16)
+    .padding(.vertical, 10)
+    .frame(maxWidth: .infinity, minHeight: 56, alignment: .leading)
+    .accessibilityHidden(true)
+  }
+}
+
+/// Flat DAEX Cloud section + row used in the unified Machines list.
+struct MachinesCloudFlatRow: View {
+  let summary: MachinesCloudSummary
+  var showsChevron = true
+  var isSelected = false
+
+  @ScaledMetric(relativeTo: .body) private var avatarSize: CGFloat = SettingsMachineRow.iconSize
+
+  var body: some View {
+    HStack(spacing: SettingsMachineRow.iconSpacing) {
+      ADESettingsIconTile(symbol: ADECloudMachine.symbol, tint: .slate, size: min(avatarSize, 54))
+      VStack(alignment: .leading, spacing: 3) {
+        Text(summary.title)
+          .font(.body.weight(.semibold))
+          .foregroundStyle(ADEColor.textPrimary)
+          .lineLimit(2)
+        Text(summary.subtitle)
+          .font(.subheadline)
+          .foregroundStyle(ADEColor.textSecondary)
+          .lineLimit(2)
+      }
+      .layoutPriority(1)
+      Spacer(minLength: 8)
+      if showsChevron && summary.canOpenPage {
+        ADESettingsChevron()
+      }
+    }
+    .padding(.horizontal, 16)
+    .padding(.vertical, 10)
+    .frame(maxWidth: .infinity, minHeight: 56, alignment: .leading)
+    .background(isSelected ? ADEColor.accent.opacity(0.14) : Color.clear)
+    .contentShape(Rectangle())
+  }
+}
+
+/// The ONE live production Machines list used from both Hub and Settings.
+/// Supports push navigation (phone, Duo cover, Settings) and selection mode
+/// (Duo wide two-column split).
+struct MachinesListView: View {
   let syncService: SyncService
   @ObservedObject var controller: SettingsMachineController
+  var updateOrigin: String = MachinesListView.defaultUpdateOrigin
+  /// When non-nil, row taps select into the split detail column instead of pushing.
+  var selection: Binding<MachinesListSelection?>? = nil
+  var onAdd: (() -> Void)? = nil
+  var onSignIn: (() -> Void)? = nil
+
   @State private var query = ""
   @ObservedObject private var account = AccountService.shared
   @ObservedObject private var hidden = HiddenMachineStore.shared
   @ObservedObject private var bots = BotsStore.shared
+  @ObservedObject private var cloudStore = AccountCloudStore.shared
+  @ObservedObject private var syncPublishes = SyncMenuSafePublisher.shared
   @EnvironmentObject private var fleet: MachineFleet
 
+  static let defaultUpdateOrigin = "settings.machines"
+
   var body: some View {
-    let machines = settingsMachines(syncService: syncService, account: account, fleet: fleet, hidden: hidden)
-    VStack(alignment: .leading, spacing: ADEKit.sectionGap) {
-      SettingsMachineGroups(
-        machines: machines, query: $query, updateOrigin: Self.updateOrigin,
-        needsAttention: needsAttention, row: row
+    let service = syncPublishes.service
+    let machines = settingsMachines(syncService: service, account: account, fleet: fleet, hidden: hidden)
+    let cloud = MachinesCloudSummary.live(syncService: service, account: account, cloudStore: cloudStore)
+    let isLoading = account.isSignedIn && (account.machinesState == .idle || account.machinesState == .loading)
+    let isSignedOut = account.isConfigured && !account.isSignedIn
+
+    ScrollView {
+      MachinesListContent(
+        machines: machines,
+        query: $query,
+        isLoading: isLoading,
+        isSignedOut: isSignedOut,
+        updateOrigin: updateOrigin,
+        needsAttention: needsAttention,
+        wipes: account.machineWipes,
+        forgotten: account.forgottenMachines,
+        showingAgainKeys: controller.showingAgainKeys,
+        onShowAgain: { controller.showAgain($0) },
+        onAdd: onAdd,
+        onSignIn: onSignIn,
+        row: { machine in machineRow(machine) },
+        cloudRow: { cloudSection(cloud) }
       )
-      let term = query.trimmingCharacters(in: .whitespacesAndNewlines)
-      if term.isEmpty {
-        SettingsCloudMachineRow()
-        if !account.machineWipes.isEmpty {
-          // Signed-out computers are off the account; the server says how far each wipe got.
-          ADESettingsSection("Signed out and wiped", symbol: "lock.slash", tint: .slate) {
-            ADESettingsRows {
-              ForEach(account.machineWipes) { wipe in
-                ADESettingsRow(wipe.displayName, hint: wipe.statusLine, symbol: wipe.state == "wiped" ? "checkmark.shield" : "hourglass")
-              }
-            }
-          }
-        }
-        if !account.forgottenMachines.isEmpty {
-          SettingsForgottenMachinesSection(controller: controller, forgotten: account.forgottenMachines)
-        }
-      }
+      .frame(maxWidth: selection == nil ? ADESettingsPageLayout.readingWidth : .infinity, alignment: .leading)
+      .frame(maxWidth: .infinity)
+    }
+    .adeAtmosphericBackground(.ambient)
+    .refreshable {
+      await account.loadMachines()
+      await MachineUpdateStore.shared.refreshLatestBuilds()
     }
     .onAppear {
       controller.bind(syncService: syncService, fleet: fleet)
+      MachineUpdateStore.shared.bind(syncService: syncService, fleet: fleet)
     }
     .task { await account.loadMachines() }
     .task {
       await MachineUpdateStore.shared.refreshLatestBuilds()
-      if bots.bots.isEmpty {
-        await bots.reload()
-      }
+      if bots.bots.isEmpty { await bots.reload() }
     }
-    .machineUpdateConfirmation(origin: Self.updateOrigin)
+    .machineUpdateConfirmation(origin: updateOrigin)
     .onChange(of: machines.filter(\.isLive).map(\.id)) { _, liveIds in
       controller.retireErrors(liveMachineIds: liveIds)
     }
   }
 
-  static let updateOrigin = "settings.machines"
-
   private func needsAttention(_ machine: SettingsMachine) -> Bool {
     controller.busyMachineIds.contains(machine.id) || controller.errors[machine.id] != nil
   }
 
-  private func row(_ machine: SettingsMachine) -> some View {
-    SettingsMachineListRow(
-      machine: machine,
-      busy: controller.busyMachineIds.contains(machine.id),
-      error: controller.errors[machine.id],
-      updateOrigin: Self.updateOrigin,
-      onConnect: { controller.connect(machine) },
-      onRetry: { controller.retry(machine) }
-    ) {
-      SettingsMachinePage(syncService: syncService, controller: controller, machineId: machine.id)
+  @ViewBuilder
+  private func machineRow(_ machine: SettingsMachine) -> some View {
+    let busy = controller.busyMachineIds.contains(machine.id)
+    let error = controller.errors[machine.id]
+    if let selection {
+      let isSelected = selection.wrappedValue == .machine(machine.id)
+      MachinesSelectableListRow(
+        machine: machine,
+        busy: busy,
+        error: error,
+        updateOrigin: updateOrigin,
+        isSelected: isSelected,
+        onConnect: { controller.connect(machine) },
+        onRetry: { controller.retry(machine) },
+        onSelect: { selection.wrappedValue = .machine(machine.id) }
+      )
+    } else {
+      SettingsMachineListRow(
+        machine: machine,
+        busy: busy,
+        error: error,
+        updateOrigin: updateOrigin,
+        horizontalInset: 16,
+        onConnect: { controller.connect(machine) },
+        onRetry: { controller.retry(machine) }
+      ) {
+        SettingsMachinePage(syncService: syncService, controller: controller, machineId: machine.id)
+      }
+    }
+  }
+
+  @ViewBuilder
+  private func cloudSection(_ summary: MachinesCloudSummary?) -> some View {
+    if let summary {
+      ADEFlatSectionHeader(ADECloudMachine.name)
+        .padding(.horizontal, 16)
+        .padding(.top, 22)
+        .padding(.bottom, 4)
+
+      if let selection {
+        let isSelected = selection.wrappedValue == .cloud
+        if summary.canOpenPage {
+          Button { selection.wrappedValue = .cloud } label: {
+            MachinesCloudFlatRow(summary: summary, showsChevron: false, isSelected: isSelected)
+          }
+          .buttonStyle(.plain)
+          .adeInspectable("Settings.Machines.ADECloud")
+        } else {
+          MachinesCloudFlatRow(summary: summary, showsChevron: false)
+            .adeInspectable("Settings.Machines.ADECloud")
+        }
+      } else if summary.canOpenPage {
+        NavigationLink {
+          CloudSettingsPage(syncService: syncService)
+        } label: {
+          MachinesCloudFlatRow(summary: summary, showsChevron: true)
+        }
+        .buttonStyle(ADEKitRowButtonStyle())
+        .adeInspectable("Settings.Machines.ADECloud")
+      } else {
+        MachinesCloudFlatRow(summary: summary, showsChevron: false)
+          .adeInspectable("Settings.Machines.ADECloud")
+      }
     }
   }
 }
 
-/// "Forgotten computers (n)": machines someone chose Forget for, on any
-/// device. They are still signed in; "Show again" lists one once more.
-/// Collapsed until opened, so the list leads with machines in use.
-struct SettingsForgottenMachinesSection: View {
-  @ObservedObject var controller: SettingsMachineController
-  let forgotten: [AccountForgottenMachine]
-  @State private var expanded = false
+/// Selection-mode row for the two-column Duo Machines list, keeping inline
+/// Connect / Retry / Update as independent tap targets beside the row tap.
+struct MachinesSelectableListRow: View {
+  let machine: SettingsMachine
+  var busy = false
+  var error: SettingsMachineError?
+  var updateOrigin: String?
+  var isSelected = false
+  var onConnect: () -> Void = {}
+  var onRetry: () -> Void = {}
+  let onSelect: () -> Void
+  @ObservedObject private var updates = MachineUpdateStore.shared
 
   var body: some View {
-    ADESettingsSection(
-      AccountMachineActionCopy.forgottenHeading(forgotten.count),
-      hint: expanded ? "Still signed in. Hidden from your machine list on every device." : nil,
-      symbol: "eye.slash",
-      tint: .slate,
-      trailing: {
-        Button(expanded ? "Hide" : "Show") { expanded.toggle() }
-          .buttonStyle(ADEKitButtonStyle())
-          .accessibilityLabel(expanded ? "Hide forgotten computers" : "Show forgotten computers")
-      }
-    ) {
-      if expanded {
-        ADESettingsRows {
-          ForEach(forgotten) { machine in
-            ADESettingsRow(
-              title: machine.displayName,
-              hint: "Forgotten \(machine.forgottenDate.formatted(date: .abbreviated, time: .omitted))",
-              symbol: "desktopcomputer"
-            ) {
-              if controller.showingAgainKeys.contains(machine.machineKey) {
-                ProgressView().controlSize(.small)
-              } else {
-                Button(AccountMachineActionCopy.showAgainLabel) { controller.showAgain(machine) }
-                  .buttonStyle(ADEKitButtonStyle())
-              }
-            }
+    let control = SettingsMachineRowControl(
+      machine: machine,
+      busy: busy,
+      error: error,
+      updateOrigin: updateOrigin,
+      onConnect: onConnect,
+      onRetry: onRetry
+    )
+    Group {
+      if control.isButton(updates: updates) {
+        HStack(spacing: 10) {
+          Button(action: onSelect) {
+            SettingsMachineRow(
+              machine: machine,
+              busy: busy,
+              error: error,
+              showsControl: false,
+              showsChevron: false,
+              horizontalInset: 16
+            )
           }
+          .buttonStyle(.plain)
+          control
+            .fixedSize()
+            .padding(.trailing, 16)
         }
+      } else {
+        Button(action: onSelect) {
+          SettingsMachineRow(
+            machine: machine,
+            busy: busy,
+            error: error,
+            updateOrigin: updateOrigin,
+            onConnect: onConnect,
+            onRetry: onRetry,
+            showsChevron: false,
+            horizontalInset: 16
+          )
+        }
+        .buttonStyle(.plain)
       }
     }
+    .background(isSelected ? ADEColor.accent.opacity(0.14) : Color.clear)
   }
 }
 
-/// One machine row in the Settings list, with its own tap target for Connect,
-/// Retry or Update.
-///
-/// SwiftUI gives a button nested in another button's label no taps of its own:
-/// the outer one takes them. Inside one `NavigationLink` the row's Connect
-/// needed a long press or a second tap, and VoiceOver read one control where
-/// there were two. So the link covers the machine's name and state, and the
-/// control stands beside it. A row whose control is only a status word
-/// ("Live", "Offline") keeps the whole row as one tap target, since there is
-/// nothing beside the link to press.
+/// One machine row in the list, with its own tap target for Connect, Retry or Update.
 struct SettingsMachineListRow<Destination: View>: View {
   let machine: SettingsMachine
   var busy = false
   var error: SettingsMachineError?
   /// Where an Update on this row asks from; nil leaves Update off the row.
   var updateOrigin: String?
+  var horizontalInset: CGFloat = ADEKit.inset
   var onConnect: () -> Void = {}
   var onRetry: () -> Void = {}
   @ViewBuilder let destination: () -> Destination
@@ -241,14 +623,20 @@ struct SettingsMachineListRow<Destination: View>: View {
     if control.isButton(updates: updates) {
       HStack(spacing: 10) {
         NavigationLink(destination: destination) {
-          SettingsMachineRow(machine: machine, busy: busy, error: error, showsControl: false)
+          SettingsMachineRow(
+            machine: machine,
+            busy: busy,
+            error: error,
+            showsControl: false,
+            showsChevron: false,
+            horizontalInset: horizontalInset
+          )
         }
         .buttonStyle(ADEKitRowButtonStyle())
-        // Its own tap target, outside the link, so one tap connects.
         control
           .fixedSize()
         ADESettingsChevron()
-          .padding(.trailing, ADEKit.inset)
+          .padding(.trailing, horizontalInset)
       }
     } else {
       NavigationLink(destination: destination) {
@@ -258,7 +646,8 @@ struct SettingsMachineListRow<Destination: View>: View {
           error: error,
           updateOrigin: updateOrigin,
           onConnect: onConnect,
-          onRetry: onRetry
+          onRetry: onRetry,
+          horizontalInset: horizontalInset
         )
       }
       .buttonStyle(ADEKitRowButtonStyle())
@@ -266,10 +655,11 @@ struct SettingsMachineListRow<Destination: View>: View {
   }
 }
 
-/// One machine row: icon, computer name, the install, a state
-/// line, and one trailing control (live dot, Connect, Retry or a spinner).
+/// One flat machine row: 38 pt OS avatar, title + optional install tag,
+/// status dot + facts line, trailing Beta tag (when channel differs), and one
+/// trailing control (spinner, Connect, Retry, Update, or chevron).
 struct SettingsMachineRow: View {
-  static let iconSize: CGFloat = 36
+  static let iconSize: CGFloat = 38
   static let iconSpacing: CGFloat = 12
 
   let machine: SettingsMachine
@@ -282,24 +672,30 @@ struct SettingsMachineRow: View {
   /// False draws the row without its trailing control and chevron, for
   /// `SettingsMachineListRow`, which puts the control beside the row's link.
   var showsControl = true
+  var showsChevron = true
+  var horizontalInset: CGFloat = ADEKit.inset
   @ObservedObject private var updates = MachineUpdateStore.shared
 
   @ScaledMetric(relativeTo: .body) private var avatarSize: CGFloat = Self.iconSize
 
   var body: some View {
     let presence = machine.presence(busy: busy, failed: error != nil)
+    let showsSpinner = busy
+      || machine.screenState(busy: busy) == .connecting
+      || (updateOrigin != nil && updates.isBusy(machine))
     HStack(spacing: Self.iconSpacing) {
-      SettingsMachineAvatar(machine: machine, size: min(avatarSize, 60), dimmed: presence == .away)
+      SettingsMachineAvatar(machine: machine, size: min(avatarSize, 54), dimmed: presence == .away)
       VStack(alignment: .leading, spacing: 3) {
-        SettingsMachineTitleLine(machine: machine)
+        SettingsMachineTitleLine(machine: machine, font: .body.weight(.semibold))
         SettingsMachineStateLine(machine: machine, busy: busy, error: error)
       }
       .layoutPriority(1)
       Spacer(minLength: 8)
+      if machine.showsTrailingBetaTag {
+        ADEKitTag(text: "Beta", tone: .warn)
+          .fixedSize()
+      }
       if showsControl {
-        // The control keeps its own width; the title truncates instead. Without
-        // this a long title squeezed Connect into an empty pill and wrapped
-        // "Offline" one letter per line.
         SettingsMachineRowControl(
           machine: machine,
           busy: busy,
@@ -309,22 +705,22 @@ struct SettingsMachineRow: View {
           onRetry: onRetry
         )
         .fixedSize()
-        ADESettingsChevron()
+        if showsChevron && !showsSpinner {
+          ADESettingsChevron()
+        }
       }
     }
-    .padding(.leading, ADEKit.inset)
-    // Without the control the row ends at the inset the control stands in,
-    // so `SettingsMachineListRow` leaves no double gap before it.
-    .padding(.trailing, showsControl ? ADEKit.inset : 0)
+    .padding(.leading, horizontalInset)
+    .padding(.trailing, showsControl ? horizontalInset : 0)
     .padding(.vertical, 10)
     .frame(maxWidth: .infinity, minHeight: 56, alignment: .leading)
+    .contentShape(Rectangle())
     .accessibilityElement(children: .combine)
   }
 }
 
 /// A machine row's one trailing control: a spinner, or the Connect / Retry /
-/// Update button. The state itself is the presence dot and words under the
-/// title, so a row never says it twice ("Live" beside "Live · …").
+/// Update button.
 struct SettingsMachineRowControl: View {
   let machine: SettingsMachine
   var busy = false
@@ -333,9 +729,6 @@ struct SettingsMachineRowControl: View {
   var onConnect: () -> Void = {}
   var onRetry: () -> Void = {}
 
-  /// Whether this control is a button, and so needs a tap target of its own
-  /// rather than the row's link. Read before the body draws, with the update
-  /// store the caller already observes.
   func isButton(updates: MachineUpdateStore) -> Bool {
     if busy { return false }
     if updateOrigin != nil, updates.isBusy(machine) { return false }
@@ -361,7 +754,6 @@ struct SettingsMachineRowControl: View {
     if busy {
       ProgressView().controlSize(.small)
     } else if let updateOrigin, updates.isBusy(machine) || updates.target(for: machine) != nil {
-      // A live machine that is behind offers its update where "Live" stood.
       SettingsMachineUpdateControl(machine: machine, origin: updateOrigin)
     } else {
       switch machine.link {
@@ -377,9 +769,6 @@ struct SettingsMachineRowControl: View {
         }
       case .available:
         if machine.canConnect {
-          // After a failed connect the same action reads as a retry. The red
-          // words under the title already say it failed: the button stays
-          // neutral, so the row carries one alarm, not three.
           if error != nil {
             Button("Retry", action: onConnect)
               .buttonStyle(ADEKitButtonStyle())
@@ -401,13 +790,11 @@ struct SettingsMachineRowControl: View {
   }
 }
 
-/// A machine's name, with a short install tag beside it when the computer
-/// has more than the plain install ("Beta", "Alpha", "dev-first-run"). The
-/// tag never truncates: when name and tag do not fit on one line, the tag
-/// moves under the name instead of turning into "DAEX…".
+/// A machine's name, with an optional non-Beta install tag beside it (dev folder,
+/// Alpha). The Beta channel tag sits on the trailing side before the chevron.
 struct SettingsMachineTitleLine: View {
   let machine: SettingsMachine
-  var font: Font = .subheadline.weight(.semibold)
+  var font: Font = .body.weight(.semibold)
   @Environment(\.dynamicTypeSize) private var typeSize
 
   var body: some View {
@@ -439,16 +826,9 @@ struct SettingsMachineTitleLine: View {
 
   @ViewBuilder
   private var tags: some View {
-    if machine.installTag != nil || machine.showsBetaTag {
-      HStack(spacing: 5) {
-        if let tag = machine.installTag {
-          SettingsMachineInstallTag(text: tag, isFolder: machine.installIsPath)
-            .accessibilityLabel("Install: \(machine.install ?? tag)")
-        }
-        if machine.showsBetaTag {
-          ADEKitTag(text: "Beta", tone: .warn)
-        }
-      }
+    if let tag = machine.inlineInstallTag {
+      SettingsMachineInstallTag(text: tag, isFolder: machine.installIsPath)
+        .accessibilityLabel("Install: \(machine.install ?? tag)")
     }
   }
 }
@@ -478,13 +858,9 @@ struct SettingsMachineInstallTag: View {
   }
 }
 
-/// The one-line state under a machine's title: the presence dot, then the
-/// words, starting with the state ("Live · Local network", "Online · 82%
-/// battery", "Asleep"). Colour is the dot's alone; the words stay quiet. When
-/// the whole line does not fit, it keeps the state and the first fact
-/// ("Live · Local network") rather than wrapping. A failed action replaces
-/// the words with a short failure, so a row never reads "Online" next to an
-/// error; the page carries the full explanation.
+/// The one-line state under a machine's title: the 7 pt presence dot, then
+/// state and facts ("Live · Local network · 55% battery", "Connecting…",
+/// "Last seen 2d ago"). Failed actions appear in danger text.
 struct SettingsMachineStateLine: View {
   let machine: SettingsMachine
   var busy = false
@@ -493,23 +869,24 @@ struct SettingsMachineStateLine: View {
 
   var body: some View {
     let presence = machine.presence(busy: busy, failed: error != nil)
+    let isError = error != nil && !machine.isLive
     let parts = words
     HStack(alignment: .firstTextBaseline, spacing: 5) {
       SettingsMachinePresenceDot(presence: presence)
         .alignmentGuide(.firstTextBaseline) { $0[VerticalAlignment.center] + 4 }
       ViewThatFits(in: .horizontal) {
-        line(parts.joined(separator: " · ")).fixedSize(horizontal: true, vertical: false)
-        line(parts.prefix(2).joined(separator: " · ")).fixedSize(horizontal: true, vertical: false)
-        line(parts.prefix(2).joined(separator: " · "), limit: 2).fixedSize(horizontal: false, vertical: true)
+        line(parts.joined(separator: " · "), isError: isError).fixedSize(horizontal: true, vertical: false)
+        line(parts.prefix(2).joined(separator: " · "), isError: isError).fixedSize(horizontal: true, vertical: false)
+        line(parts.prefix(2).joined(separator: " · "), limit: 2, isError: isError).fixedSize(horizontal: false, vertical: true)
       }
     }
     .accessibilityElement(children: .combine)
   }
 
-  private func line(_ value: String, limit: Int = 1) -> some View {
+  private func line(_ value: String, limit: Int = 1, isError: Bool) -> some View {
     Text(value)
-      .font(.footnote)
-      .foregroundStyle(ADEColor.textSecondary)
+      .font(.subheadline)
+      .foregroundStyle(isError ? ADEColor.dangerText : ADEColor.textSecondary)
       .lineLimit(limit)
   }
 
@@ -519,7 +896,6 @@ struct SettingsMachineStateLine: View {
     if let error, !machine.isLive { return [error.summary] }
     if busy, !machine.isLive { return ["Connecting…"] }
     var facts = machine.subtitle.components(separatedBy: " · ")
-    // On a narrow row, keep a low battery visible before the network route.
     if let index = facts.firstIndex(where: { $0.contains("% battery") }),
        let percent = Int(facts[index].prefix(while: { $0.isNumber })), percent <= 20 {
       facts.insert(facts.remove(at: index), at: 0)

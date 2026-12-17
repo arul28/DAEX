@@ -1,9 +1,10 @@
 import SwiftUI
 
-/// The Hub is a computer switcher. Projects and lane tools stay in Work.
+/// The Hub entry point into the ONE unified Machines UI: the same production
+/// `MachinesListView` and `SettingsMachinePage` used from Settings, with no
+/// separate Settings Machines link.
 struct HubMachinesSheet: View {
   let syncService: SyncService
-  let onOpenMachineSettings: () -> Void
 
   @StateObject private var controller = SettingsMachineController()
   @EnvironmentObject private var fleet: MachineFleet
@@ -11,217 +12,315 @@ struct HubMachinesSheet: View {
   @ObservedObject private var account = AccountService.shared
   @ObservedObject private var hidden = HiddenMachineStore.shared
   @Environment(\.dismiss) private var dismiss
-  @State private var pairing = false
-  @State private var desktop: SettingsMachine?
-  @State private var managed: SettingsMachine?
+  @Environment(\.duoLayout) private var duo
+  @State private var pairingRoute: SettingsPairSheetRoute?
+  @State private var signInPresented = false
+  @State private var selection: MachinesListSelection?
+
+  private var discoveredHostCount: Int {
+    syncPublishes.service.discoveredHosts.count
+  }
 
   var body: some View {
     let service = syncPublishes.service
     let machines = settingsMachines(syncService: service, account: account, fleet: fleet, hidden: hidden)
-    NavigationStack {
-      HubMachinePicker(
-        machines: machines, busy: controller.busyMachineIds, errors: controller.errors,
-        onClose: { dismiss() }, onAdd: { pairing = true }, onManage: onOpenMachineSettings,
-        onSelect: { machine in
-          if machine.isLive {
-            if let key = machine.machineKey, MachineDesktopHost(key: key).supported(service) {
-              desktop = machine
-            } else {
-              // Older computers still have their connection and project actions.
-              managed = machine
-            }
-          } else if machine.offersRetry {
-            controller.retry(machine)
-          } else if !machine.isConnectedSet && machine.canConnect {
-            controller.connect(machine)
+
+    Group {
+      if duo.isWide {
+        DuoLocalFoldReader { fold, size, landscape in
+          if landscape && !fold.isStacked {
+            wideColumns(machines: machines, fold: fold, size: size)
+          } else if fold.isStacked {
+            laptopStacked(machines: machines)
           } else {
-            onOpenMachineSettings()
+            compactStack
           }
         }
-      )
-    }
-    .sheet(isPresented: $pairing) {
-      ConnectionSettingsView(syncService: syncService, pairingOnly: true)
-    }
-    .sheet(item: $managed) { machine in
-      NavigationStack {
-        SettingsMachinePage(syncService: syncService, controller: controller, machineId: machine.id)
-          .toolbar { ToolbarItem(placement: .cancellationAction) { Button(role: .close) { managed = nil } } }
+      } else {
+        compactStack
       }
     }
-    .fullScreenCover(item: $desktop) { machine in
-      MachineDesktopScreen(machine: machine, service: syncService)
+    .machineViewerHost()
+    .settingsPairingSheets(syncService: syncService, route: $pairingRoute)
+    .sheet(isPresented: $signInPresented) {
+      AccountSignInView(onConnect: { machine in
+        Task { @MainActor in
+          guard let authorization = AccountService.shared.currentPairingAuthorization else { return }
+          _ = await syncService.pairWithAccountMachine(machine, authorization: authorization)
+        }
+      })
     }
+    .cloudLaneActionsHost()
     .adeToast($controller.toast)
     .settingsMachineLimitDialog(controller)
     .presentationDetents([.large])
-    .onAppear { controller.bind(syncService: syncService, fleet: fleet) }
-    .task { await account.loadMachines() }
-    .onChange(of: machines.filter(\.isLive).map(\.id)) { _, live in
-      controller.retireErrors(liveMachineIds: live)
+    .onAppear {
+      controller.bind(syncService: syncService, fleet: fleet)
+      MachineUpdateStore.shared.bind(syncService: syncService, fleet: fleet)
+      ensureSelection(in: machines)
     }
-  }
-}
-
-struct HubMachinePicker: View {
-  let machines: [SettingsMachine]
-  var busy: Set<String> = []
-  var errors: [String: SettingsMachineError] = [:]
-  let onClose: () -> Void
-  let onAdd: () -> Void
-  let onManage: () -> Void
-  let onSelect: (SettingsMachine) -> Void
-  @State private var query = ""
-  @Environment(\.dynamicTypeSize) private var typeSize
-  @ScaledMetric(relativeTo: .body) private var iconSize: CGFloat = 38
-
-  var body: some View {
-    let results = machines.filter {
-      query.isEmpty || $0.name.localizedStandardContains(query)
-    }
-    let duplicates = Set(Dictionary(grouping: machines, by: { $0.title.lowercased() })
-      .filter { $0.value.count > 1 }.keys)
-    ScrollView {
-      LazyVStack(alignment: .leading, spacing: 0) {
-        if machines.count > 8 || !query.isEmpty {
-          TextField("Find a computer", text: $query)
-            .textFieldStyle(.roundedBorder)
-            .autocorrectionDisabled()
-            .padding(.bottom, 12)
-        }
-        if machines.isEmpty {
-          ContentUnavailableView {
-            Label("No computers yet", systemImage: "desktopcomputer")
-          } actions: {
-            Button("Add a computer", action: onAdd)
-          }
-        } else if results.isEmpty {
-          ContentUnavailableView.search(text: query)
-        } else {
-          group("Connected", results.filter(\.isLive), duplicates, connected: true)
-          group("Available", results.filter { !$0.isLive && reachable($0) }, duplicates)
-          group("Asleep or offline", results.filter { !$0.isLive && !reachable($0) }, duplicates)
-        }
-      }
-      .padding(.horizontal, 16)
-      .padding(.bottom, 28)
-    }
-    .adeAtmosphericBackground(.ambient)
-    .navigationTitle("Machines")
-    .navigationBarTitleDisplayMode(.large)
-    .toolbar {
-      ToolbarItem(placement: .cancellationAction) {
-        Button(role: .close, action: onClose).accessibilityLabel("Close")
-      }
-      ToolbarItemGroup(placement: .topBarTrailing) {
-        Button("Add a computer", systemImage: "plus", action: onAdd)
-        Button("Manage computers", systemImage: "slider.horizontal.3", action: onManage)
-      }
+    .onChange(of: machines.map(\.id)) { _, _ in
+      ensureSelection(in: machines)
     }
   }
 
-  private func reachable(_ machine: SettingsMachine) -> Bool {
-    machine.isWaking || machine.updating != nil || (machine.online && !machine.isAsleep)
-      || machine.screenState(busy: busy.contains(machine.id)) == .connecting
+  private var compactStack: some View {
+    NavigationStack {
+      MachinesListView(
+        syncService: syncService,
+        controller: controller,
+        updateOrigin: "hub.machines",
+        onAdd: { pairingRoute = .discover },
+        onSignIn: { signInPresented = true }
+      )
+      .navigationTitle("Machines")
+      .navigationBarTitleDisplayMode(.large)
+      .toolbar {
+        ToolbarItem(placement: .cancellationAction) {
+          Button(role: .close) { dismiss() }
+            .accessibilityLabel("Close")
+        }
+        ToolbarItem(placement: .topBarTrailing) {
+          addMenu
+        }
+      }
+    }
+    .hubHeaderStaysOnTop()
   }
 
-  @ViewBuilder
-  private func group(_ title: String, _ items: [SettingsMachine], _ duplicates: Set<String>, connected: Bool = false) -> some View {
-    if !items.isEmpty {
-      HStack(spacing: 7) {
-        if connected { Circle().fill(.green).frame(width: 7, height: 7).accessibilityHidden(true) }
-        Text(title).font(.subheadline.weight(.medium)).foregroundStyle(ADEColor.textSecondary)
+  private func wideColumns(machines: [SettingsMachine], fold: DuoFold, size: CGSize) -> some View {
+    HStack(spacing: 0) {
+      NavigationStack {
+        MachinesListView(
+          syncService: syncService,
+          controller: controller,
+          updateOrigin: "hub.machines",
+          selection: $selection,
+          onAdd: { pairingRoute = .discover },
+          onSignIn: { signInPresented = true }
+        )
+        .duoLeadingColumnContent()
+        .navigationTitle("Machines")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+          if !duo.hasEdgeBar {
+            ToolbarItem(placement: .topBarTrailing) {
+              addMenu
+            }
+          }
+        }
       }
-      .accessibilityAddTraits(.isHeader)
-      .padding(.top, 20)
-      .padding(.bottom, 4)
-      ForEach(items) { machine in
-        if machine.id != items.first?.id { Divider().padding(.leading, min(iconSize, 54) + 12) }
-        row(machine, duplicate: duplicates.contains(machine.title.lowercased()))
-      }
+      .environment(\.settingsClose, nil)
+      .frame(width: listColumnWidth(fold: fold, size: size))
+
+      DuoSeam(axis: .vertical, foldRect: fold.frame)
+        .ignoresSafeArea(.container, edges: .vertical)
+
+      detailColumn(machines: machines, edgeBarAdd: duo.hasEdgeBar)
     }
   }
 
-  private func row(_ machine: SettingsMachine, duplicate: Bool) -> some View {
-    let failure = errors[machine.id]
-    let waiting = machine.screenState(busy: busy.contains(machine.id)) == .connecting || machine.updating != nil
-    let action = machine.isLive ? "Open desktop" : machine.offersRetry ? "Retry" :
-      !machine.isConnectedSet && machine.canConnect ? (machine.isAsleep ? "Wake" : "Connect") : "Manage"
-    return Button { onSelect(machine) } label: {
-      HStack(spacing: 12) {
-        SettingsMachineAvatar(machine: machine, size: min(iconSize, 54), dimmed: !machine.isLive && !reachable(machine))
-        VStack(alignment: .leading, spacing: 3) {
-          Text(machine.title).font(.body.weight(.medium)).foregroundStyle(.primary)
-          if duplicate {
-            Text(machine.installTag ?? (machine.runsBeta ? "Beta" : "Stable"))
-              .font(.subheadline).foregroundStyle(ADEColor.textSecondary)
+  private func laptopStacked(machines: [SettingsMachine]) -> some View {
+    DuoTwoPages {
+      NavigationStack {
+        MachinesListView(
+          syncService: syncService,
+          controller: controller,
+          updateOrigin: "hub.machines",
+          selection: $selection,
+          onAdd: { pairingRoute = .discover },
+          onSignIn: { signInPresented = true }
+        )
+        .navigationTitle("Machines")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+          ToolbarItem(placement: .cancellationAction) {
+            Button(role: .close) { dismiss() }
+              .accessibilityLabel("Close")
           }
-          if let failure {
-            Text(failure.summary).foregroundStyle(ADEColor.dangerText).font(.subheadline)
-          } else if !machine.isLive && (waiting || !reachable(machine) || machine.isConnectedSet) {
-            Text(machine.subtitle).font(.subheadline).foregroundStyle(ADEColor.textSecondary)
+          ToolbarItem(placement: .topBarTrailing) {
+            addMenu
           }
-          if typeSize.isAccessibilitySize && !waiting && !machine.isLive {
-            Text(action).font(.subheadline).foregroundStyle(ADEColor.accentText)
-          }
-        }
-        .fixedSize(horizontal: false, vertical: true)
-        Spacer(minLength: 0)
-        if waiting {
-          ProgressView()
-        } else if machine.isLive || action == "Manage" || !reachable(machine) {
-          Image(systemName: "chevron.right").font(.footnote.weight(.semibold)).foregroundStyle(ADEColor.textMuted)
-        } else if !typeSize.isAccessibilitySize {
-          Text(action).font(.subheadline.weight(.medium)).foregroundStyle(ADEColor.accentText).fixedSize()
         }
       }
-      .padding(.vertical, 10)
-      .frame(maxWidth: .infinity, minHeight: 66, alignment: .leading)
-      .contentShape(Rectangle())
+    } second: {
+      detailColumn(machines: machines, edgeBarAdd: false, showsClose: false)
     }
-    .buttonStyle(.plain)
-    .accessibilityHint(Text(action))
-    .disabled(waiting)
+  }
+
+  private func detailColumn(machines: [SettingsMachine], edgeBarAdd: Bool, showsClose: Bool = true) -> some View {
+    NavigationStack {
+      Group {
+        switch selection {
+        case .machine(let id):
+          SettingsMachinePage(syncService: syncService, controller: controller, machineId: id) {
+            guard selection == .machine(id) else { return }
+            ensureSelection(in: machines.filter { $0.id != id })
+          }
+            .id(id)
+        case .cloud:
+          CloudSettingsPage(syncService: syncService)
+        case nil:
+          DuoHomeWidgetEmptyState(
+            symbol: "desktopcomputer",
+            title: machines.isEmpty ? "No computers yet" : "Pick a computer",
+            message: machines.isEmpty
+              ? "Add a computer to view screens and manage connections."
+              : "Select a computer on the left to view its screens and settings.",
+            tint: ADEColor.accent
+          )
+          .adeAtmosphericBackground(.ambient)
+          .settingsPageClose()
+        }
+      }
+      .toolbar {
+        if edgeBarAdd {
+          ToolbarItem(placement: .topBarTrailing) {
+            addMenu
+          }
+        }
+      }
+    }
+    .environment(\.settingsClose, showsClose ? { dismiss() } : nil)
+  }
+
+  private var addMenu: some View {
+    SettingsMachineAddMenu(discoveredHostCount: discoveredHostCount) { route in
+      pairingRoute = route
+    }
+  }
+
+  private func listColumnWidth(fold: DuoFold, size: CGSize) -> CGFloat {
+    if case .sideBySide(let rect) = fold {
+      return max(0, min(rect.minX, size.width))
+    }
+    return min(340, size.width * 0.38)
+  }
+
+  private func ensureSelection(in machines: [SettingsMachine]) {
+    if case .machine(let id) = selection, machines.contains(where: { $0.id == id }) {
+      return
+    }
+    if case .cloud = selection, account.isSignedIn {
+      return
+    }
+    if let firstLive = machines.first(where: \.isLive) ?? machines.first {
+      selection = .machine(firstLive.id)
+    } else if account.isSignedIn, syncService.cloudSettingsOffered {
+      selection = .cloud
+    } else {
+      selection = nil
+    }
   }
 }
 
 #if DEBUG
+/// `-adePreviewScreen hub-machine-picker`: renders the ACTUAL unified production
+/// `MachinesListContent` and `SettingsMachinePageContent` + `MachineScreensSection`
+/// with sample data including a blocked Windows Remote Desktop state.
 struct HubMachinePickerPreview: View {
-  @State private var screen: SettingsMachine?
   @State private var showing = true
+  @State private var query = ""
+
   var body: some View {
     ZStack {
       Color.clear
       if !showing { Button("Machines") { showing = true } }
     }
     .adeAtmosphericBackground(.ambient)
-      .sheet(isPresented: $showing) {
-        NavigationStack {
-          HubMachinePicker(
-            machines: Self.fleet, onClose: { showing = false }, onAdd: {}, onManage: {}
-          ) { machine in
-            guard machine.isLive else { return }
-            screen = machine
+    .sheet(isPresented: $showing) {
+      NavigationStack {
+        ScrollView {
+          MachinesListContent(
+            machines: Self.fleet,
+            query: $query,
+            onAdd: {},
+            row: { machine in
+              SettingsMachineListRow(machine: machine, horizontalInset: 16) {
+                SettingsMachinePageContent(
+                  machine: machine,
+                  actions: SettingsMachinePageActions(rename: {}, removeFromAccount: {}, forgetOnAccount: {})
+                ) {
+                  if machine.isLive {
+                    MachineScreensSection(
+                      machine: machine,
+                      service: SyncMenuSafePublisher.shared.service,
+                      previewScenario: .defaultFor(machine)
+                    )
+                  }
+                }
+                .navigationTitle(machine.title)
+                .navigationBarTitleDisplayMode(.large)
+              }
+            },
+            cloudRow: {
+              ADEFlatSectionHeader(ADECloudMachine.name)
+                .padding(.horizontal, 16)
+                .padding(.top, 22)
+                .padding(.bottom, 4)
+              MachinesCloudFlatRow(summary: Self.cloudSample, showsChevron: true)
+            }
+          )
+        }
+        .adeAtmosphericBackground(.ambient)
+        .navigationTitle("Machines")
+        .navigationBarTitleDisplayMode(.large)
+        .toolbar {
+          ToolbarItem(placement: .cancellationAction) {
+            Button(role: .close) { showing = false }
+              .accessibilityLabel("Close")
+          }
+          ToolbarItem(placement: .topBarTrailing) {
+            SettingsMachineAddMenu(discoveredHostCount: 2) { _ in }
           }
         }
-        .fullScreenCover(item: $screen) { machine in
-          MachineDesktopScreen(machine: machine, service: SyncMenuSafePublisher.shared.service, preview: true)
-        }
       }
+      .machineViewerHost()
+      .presentationDetents([.large])
+    }
   }
 
+  static let cloudSample = MachinesCloudSummary(
+    computerCount: 2,
+    awakeCount: 1,
+    creditsText: "416 credits",
+    canOpenPage: true
+  )
+
   static let fleet: [SettingsMachine] = [
-    ("MacBook", "darwin"), ("Mac Studio", "darwin"), ("windows", "win32"), ("Linux server", "linux"), ("Managed’s Virtual Machine", "darwin")
-  ].enumerated().map { index, item in
-    let online = index < 4
-    return SettingsMachine(
-      id: item.0, name: item.0, symbol: index == 0 ? "laptopcomputer" : "desktopcomputer",
-      machineKey: "machine:\(index)", account: nil,
-      link: online ? .connected(.live, gaveUp: false) : .available, online: online,
-      isAsleep: false, lastSeenAt: online ? nil : Date().addingTimeInterval(-86400),
-      hiddenIdentity: item.0, detail: nil, projects: [], computerName: item.0,
-      install: "\(Brand.name) Beta", platformHint: item.1
-    )
-  }
+    SettingsMachine(
+      id: "mbp", name: "MacBook", symbol: "laptopcomputer", machineKey: "machine:mbp",
+      account: nil, link: .primary(live: true, connecting: false), online: true, isAsleep: false,
+      lastSeenAt: nil, hiddenIdentity: "mbp", detail: "Local network · 55% battery",
+      projects: [
+        RemoteRosterProject(projectId: "daex", displayName: Brand.name, booted: true, runningCount: 2, attentionCount: 0, lanes: [], chats: [])
+      ],
+      appVersion: "1.4.2-beta.1", computerName: "MacBook", install: "\(Brand.name) Beta", platformHint: "darwin"
+    ),
+    SettingsMachine(
+      id: "studio", name: "Mac Studio", symbol: "desktopcomputer", machineKey: "machine:studio",
+      account: nil, link: .connected(.live, gaveUp: false), online: true, isAsleep: false,
+      lastSeenAt: nil, hiddenIdentity: "studio", detail: "Local network · plugged in",
+      projects: [], appVersion: "1.4.2", computerName: "Mac Studio", install: Brand.name, platformHint: "darwin"
+    ),
+    SettingsMachine(
+      id: "windows", name: "windows", symbol: "desktopcomputer", machineKey: "machine:windows",
+      account: nil, link: .connected(.live, gaveUp: false), online: true, isAsleep: false,
+      lastSeenAt: nil, hiddenIdentity: "windows", detail: "Local network · plugged in",
+      projects: [], appVersion: "1.4.2-beta.1", computerName: "windows", install: "\(Brand.name) Beta", platformHint: "win32"
+    ),
+    SettingsMachine(
+      id: "linux", name: "Linux box", symbol: "desktopcomputer", machineKey: "machine:linux",
+      account: nil, link: .available, online: true, isAsleep: false,
+      lastSeenAt: nil, hiddenIdentity: "linux", detail: "Local network",
+      projects: [], computerName: "Linux box", install: Brand.name, platformHint: "linux"
+    ),
+    SettingsMachine(
+      id: "vm", name: "Managed’s Virtual Machine", symbol: "desktopcomputer", machineKey: nil,
+      account: nil, link: .available, online: false, isAsleep: false,
+      lastSeenAt: Date().addingTimeInterval(-2 * 86400), hiddenIdentity: "vm", detail: nil,
+      projects: [], computerName: "Managed’s Virtual Machine", install: Brand.name, platformHint: "darwin"
+    ),
+  ]
 }
 #endif

@@ -76,6 +76,14 @@ enum DuoToolTab: String, CaseIterable, Identifiable, Hashable {
     }
   }
 
+  /// A live phone stream whose portrait aspect sets the beside-chat pane width.
+  var isLivePhone: Bool {
+    switch self {
+    case .simulator, .cloudIphone, .android: return true
+    default: return false
+    }
+  }
+
   /// Shown on the live stage (`LiveStage`) rather than drawn by the pane.
   /// The lane's screen and App Control are live when the host streams them or
   /// when explicitly targeting a remote host stream; otherwise the pane shows
@@ -328,6 +336,9 @@ private struct DuoPaneControlsInBarKey: EnvironmentKey {
 }
 
 extension EnvironmentValues {
+  /// Only panes that install DuoPaneHeaderActionsKey can host a tool's toolbar.
+  @Entry var hostsToolHeader = false
+
   /// The pane's controls are drawn by the system bar (the Duo's edge bar), not
   /// the pane's own header row: controls drop their own glass, and the
   /// Watch | Control pair stands vertically like the rest of the bar.
@@ -374,6 +385,7 @@ struct DuoPaneRowOnly<Content: View>: View {
 /// in its own header row.
 struct DuoPaneHeaderActions {
   let content: AnyView
+  var replacesTitle = false
 }
 
 struct DuoPaneHeaderActionsKey: PreferenceKey {
@@ -516,9 +528,12 @@ struct DuoToolsPane<GridContent: View, Content: View>: View {
   /// On the edge bar the pane's header row is drawn by the chat's bar, on
   /// the title capsule's row (`DuoChatRail`): a row drawn by the pane under
   /// the bar's band could be seen but not tapped. The pane starts under it.
-  private var headerInBar: Bool { besideChat && duo.hasEdgeBar }
+  private var edgeBrowser: Bool {
+    besideChat && duo.hasEdgeBar && model.tab == .browser && !model.showsGrid
+  }
+  private var headerInBar: Bool { besideChat && duo.hasEdgeBar && !edgeBrowser }
 
-  private var headerHeight: CGFloat { 52 }
+  private var headerHeight: CGFloat { edgeBrowser ? 44 : 52 }
   private var statusHeight: CGFloat { 18 }
 
   var body: some View {
@@ -547,6 +562,7 @@ struct DuoToolsPane<GridContent: View, Content: View>: View {
               .id("\(tab.rawValue)|\(model.targetLaneId ?? "")")
               // The surface's controls are drawn in this pane's header row.
               .environment(\.duoPaneControlsInBar, false)
+              .environment(\.hostsToolHeader, true)
               .transition(.opacity)
           }
         }
@@ -585,6 +601,10 @@ struct DuoToolsPane<GridContent: View, Content: View>: View {
         if status != nil { status = nil }
       }
     }
+    // Use the browser's own single row. The chat title otherwise imposes
+    // the full navigation bar height on the page and its bottom safe inset.
+    .ignoresSafeArea(.container, edges: edgeBrowser ? .vertical : [])
+    .padding(.trailing, edgeBrowser ? -12 : 0)
     .accessibilityIdentifier("Duo.Work.ToolsPane")
   }
 
@@ -604,7 +624,7 @@ struct DuoToolsPane<GridContent: View, Content: View>: View {
   private func sideHeader(tab: DuoToolTab?, showingGrid: Bool, actions: DuoPaneHeaderActions?) -> some View {
     VStack(spacing: 0) {
       HStack(spacing: 10) {
-        if !showingGrid, let tab {
+        if !showingGrid, let tab, actions?.replacesTitle != true {
           WorkToolBrandMarkView(tab: WorkUnifiedToolTab(duoToolTab: tab), size: 19, colored: true)
         }
         DuoPaneHeaderRow(
@@ -614,7 +634,7 @@ struct DuoToolsPane<GridContent: View, Content: View>: View {
         )
       }
       .frame(height: headerHeight)
-      .padding(.horizontal, 16)
+      .padding(.horizontal, edgeBrowser ? 8 : 16)
       if !showingGrid {
         Divider()
           .opacity(0.35)
@@ -629,15 +649,19 @@ struct DuoToolsPane<GridContent: View, Content: View>: View {
         if !showingGrid {
           backToGridButton
         }
-        Text(showingGrid ? "Tools" : (tab?.title ?? "Tools"))
-          .font(.headline)
-          .foregroundStyle(ADEColor.textPrimary)
-          .lineLimit(1)
-          .accessibilityAddTraits(.isHeader)
-        Spacer(minLength: 8)
-        if let actions {
-          HStack(spacing: 6) { actions.content }
-            .fixedSize()
+        if let actions, actions.replacesTitle {
+          actions.content
+        } else {
+          Text(showingGrid ? "Tools" : (tab?.title ?? "Tools"))
+            .font(.headline)
+            .foregroundStyle(ADEColor.textPrimary)
+            .lineLimit(1)
+            .accessibilityAddTraits(.isHeader)
+          Spacer(minLength: 8)
+          if let actions {
+            HStack(spacing: 6) { actions.content }
+              .fixedSize()
+          }
         }
         closeButton
       }
@@ -681,33 +705,37 @@ struct DuoPaneHeaderRow: View {
   let actions: DuoPaneHeaderActions?
 
   var body: some View {
-    HStack(spacing: 10) {
-      HStack(alignment: .firstTextBaseline, spacing: 10) {
-        if let title {
-          Text(title)
-            .font(.headline)
-            .foregroundStyle(ADEColor.textPrimary)
-            .accessibilityAddTraits(.isHeader)
-            .layoutPriority(1)
-        }
-        if let status {
-          // Whole or not at all: a status cut to "iPh…ing" says nothing.
-          ViewThatFits(in: .horizontal) {
-            Text(status)
-            Color.clear.frame(width: 0, height: 0)
+    if let actions, actions.replacesTitle {
+      actions.content.environment(\.duoPaneControlsInBar, false)
+    } else {
+      HStack(spacing: 10) {
+        HStack(alignment: .firstTextBaseline, spacing: 10) {
+          if let title {
+            Text(title)
+              .font(.headline)
+              .foregroundStyle(ADEColor.textPrimary)
+              .accessibilityAddTraits(.isHeader)
+              .layoutPriority(1)
           }
-          .font(.subheadline)
-          .foregroundStyle(ADEColor.textSecondary)
+          if let status {
+            // Whole or not at all: a status cut to "iPh…ing" says nothing.
+            ViewThatFits(in: .horizontal) {
+              Text(status)
+              Color.clear.frame(width: 0, height: 0)
+            }
+            .font(.subheadline)
+            .foregroundStyle(ADEColor.textSecondary)
+          }
+        }
+        Spacer(minLength: 8)
+        if let actions {
+          HStack(spacing: 6) { actions.content }
+            .fixedSize()
+            .environment(\.duoPaneControlsInBar, false)
         }
       }
-      Spacer(minLength: 8)
-      if let actions {
-        HStack(spacing: 6) { actions.content }
-          .fixedSize()
-          .environment(\.duoPaneControlsInBar, false)
-      }
+      .lineLimit(1)
     }
-    .lineLimit(1)
   }
 }
 
@@ -856,14 +884,25 @@ struct DuoWorkChatPaneSplit<Chat: View, Tools: View, Idle: View>: View {
     } else {
       // `size` is the room left of the edge bar (the bar is this area's
       // trailing safe area); the hinge is where the display folds.
-      // Tools ALWAYS receives the full trailing half from the hinge to the
-      // edge bar (never narrowed to a skinny strip around a portrait frame).
-      let split = DuoWorkMetrics.wideSplit(width: size.width, fold: fold, hingeX: hingeX)
+      // Portrait live phone panes set their own aspect-matched width so the
+      // phone runs flush at full window height with no bars, giving the rest
+      // of the width to chat (never below `minChatWidth`). Landscape devices,
+      // Desktop, Browser, Files and Git keep the hinge split.
+      let fullHeight = windowHeight > 0 ? windowHeight : size.height
+      let phoneAspect = picture.aspect ?? DuoWorkMetrics.defaultPhoneAspect
+      let isPortraitPhonePane = isOpen
+        && live
+        && stagePane?.tab?.isLivePhone == true
+        && phoneAspect > 0
+        && phoneAspect <= 1.05
+      let split = isPortraitPhonePane
+        ? DuoWorkMetrics.livePhoneSplit(width: size.width, height: fullHeight, fold: fold, aspect: phoneAspect)
+        : DuoWorkMetrics.wideSplit(width: size.width, fold: fold, hingeX: hingeX)
       let chatWidth = split.chat
       HStack(spacing: 0) {
         chat()
-          // Exactly to the hinge: a flexible chat beside a flexible pane
-          // would be handed half the room, whatever the hinge says.
+          // Exactly to the hinge or phone seam: a flexible chat beside a
+          // flexible pane would be handed half the room regardless of aspect.
           .frame(width: isOpen ? chatWidth : nil)
           .frame(maxWidth: isOpen ? nil : .infinity, maxHeight: .infinity)
           // Alone across a book fold the composer sits under the thread it
@@ -987,6 +1026,40 @@ private extension View {
   @ViewBuilder
   func clipped(antialiased: Bool, when condition: Bool) -> some View {
     if condition { clipped(antialiased: antialiased) } else { self }
+  }
+}
+
+extension DuoWorkMetrics {
+  /// Default upright iPhone aspect ratio (402 / 874) used before the first
+  /// decoded video frame arrives or while the device is off.
+  static let defaultPhoneAspect: CGFloat = 0.46
+
+  /// Chat | live portrait phone split: the phone fills the full window height
+  /// and takes its exact aspect width (`round(height * aspect)`), giving the
+  /// remainder to chat. Chat never shrinks below `minChatWidth` (340 pt); if
+  /// the window is narrower, the phone shrinks cleanly to fit and centers
+  /// vertically on black. On a book fold, the fold band remains the divider so
+  /// the phone owns the right page.
+  static func livePhoneSplit(
+    width: CGFloat,
+    height: CGFloat,
+    fold: DuoFold,
+    aspect: CGFloat
+  ) -> (chat: CGFloat, fold: CGRect?) {
+    if case .sideBySide(let rect) = fold,
+       rect.minX >= minChatWidth,
+       width - rect.maxX >= minPaneWidth {
+      return (rect.minX, rect)
+    }
+    guard width > 0, height > 0, aspect > 0, aspect <= 1.05 else {
+      return (floor(width / 2), nil)
+    }
+    let seam: CGFloat = 1
+    let maxPane = max(0, width - minChatWidth - seam)
+    let idealPane = (height * aspect).rounded()
+    let pane = min(idealPane, maxPane)
+    let chat = max(0, width - pane - seam)
+    return (chat, nil)
   }
 }
 

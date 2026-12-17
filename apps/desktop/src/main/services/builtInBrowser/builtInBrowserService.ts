@@ -2907,7 +2907,9 @@ function createBuiltInBrowserWindowService(args: {
    * process-wide tracker for the fallback services the coordinator builds
    * before it has a window.
    */
-  presenceHolds?: Pick<BuiltInBrowserAgentPresenceTracker, "holdForTab" | "releaseHoldForTab">;
+  presenceHolds?: Pick<BuiltInBrowserAgentPresenceTracker, "holdForTab" | "releaseHoldForTab"> & {
+    presenceForProjectRoot?: (projectRoot: string | null) => BuiltInBrowserAgentPresence[];
+  };
   /** Test seam for the hidden recording renderer. */
   createRecordingWindow?: (() => CaptureWindowLike) | null;
   /** Test seam that replaces the whole recorder (skips Electron entirely). */
@@ -10236,7 +10238,9 @@ function createBuiltInBrowserWindowService(args: {
     statusForInput: (input) => scopeStatusForInput(getStatus(), input),
     getActiveTabId: () => activeTabId,
     getWindow: () => win,
-    getEmulationViewScale: () => emulationViewScale,
+    getEmulationViewScale: (tabId?: string) => (
+      tabId && (!visible || tabId !== activeTabId) ? 1 : emulationViewScale
+    ),
     tabById,
     targetTabFromInput,
     prepareTabCapability,
@@ -10285,6 +10289,19 @@ function createBuiltInBrowserWindowService(args: {
       && !win.isMinimized()
       && win.isFocused(),
     ),
+    isTabActiveInPane: (tabId) => Boolean(
+      tabId === activeTabId
+      && visible
+      && win
+      && !win.isDestroyed(),
+    ),
+    isAgentUsingTab: (tabId) => {
+      const tab = tabs.find((entry) => entry.id === tabId && !entry.webContents.isDestroyed());
+      if (!tab || tab.handoff) return false;
+      const entries = args.presenceHolds?.presenceForProjectRoot?.(args.collection.projectRoot)
+        ?? ("list" in presenceHolds ? presenceHolds.list({ projectRoot: args.collection.projectRoot }) : []);
+      return entries.some((entry) => entry.tabId == null || entry.tabId === tabId);
+    },
     onRemoteEmulationCleared: (tab) => refreshRecordingViewport(tab),
     isTabSurfaced: (tabId) => surfacedTabIds.has(tabId),
     holdCaptureSurface: async (tabId) => {

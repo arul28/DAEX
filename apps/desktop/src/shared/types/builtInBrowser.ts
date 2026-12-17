@@ -2232,6 +2232,13 @@ export type BuiltInBrowserRemoteViewport = {
    * `true`: a phone or tablet, as older phones send it.
    */
   mobile?: boolean;
+  /**
+   * Set by a controller that explicitly took control of the tab, allowing
+   * viewport switches even while an agent recently had presence on the tab.
+   * Non-controllers never reach this field because the sync layer strips
+   * `viewport` unless `context.controller === true`.
+   */
+  userControlled?: boolean;
 };
 
 /**

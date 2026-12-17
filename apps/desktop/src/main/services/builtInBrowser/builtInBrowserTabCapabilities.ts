@@ -333,8 +333,8 @@ export type BuiltInBrowserTabCapabilityDeps = {
   getActiveTabId: () => string | null;
   /** The window the pane lives in, or `null` before it is attached. */
   getWindow: () => BrowserWindow | null;
-  /** How far the pane had to shrink an emulated device to fit. */
-  getEmulationViewScale: () => number;
+  /** How far the pane had to shrink an emulated device to fit (1 when the tab is parked). */
+  getEmulationViewScale: (tabId?: string) => number;
   /** The project this collection belongs to; an upload root. */
   getCollectionProjectRoot: () => string | null;
   /** Logs a page action for the tab's demo track; true while the tab records. */
@@ -360,6 +360,10 @@ export type BuiltInBrowserTabCapabilityDeps = {
    * yields to the desktop's own size.
    */
   isTabOnScreen?: (tabId: string) => boolean;
+  /** The tab is currently attached inside the desktop browser pane (even if unfocused). */
+  isTabActiveInPane?: (tabId: string) => boolean;
+  /** An agent is actively browsing this tab right now. */
+  isAgentUsingTab?: (tabId: string) => boolean;
   /** A phone-size layout came off the tab: put the recording viewport back if it applies. */
   onRemoteEmulationCleared?: (tab: BrowserTabState) => void;
   /**
@@ -504,7 +508,7 @@ export function createBuiltInBrowserTabCapabilities(deps: BuiltInBrowserTabCapab
 
   const win = (): BrowserWindow | null => deps.getWindow();
   const activeTabId = (): string | null => deps.getActiveTabId();
-  const emulationViewScale = (): number => deps.getEmulationViewScale();
+  const emulationViewScale = (tabId?: string): number => deps.getEmulationViewScale(tabId);
 
   /* ── Device emulation ──────────────────────────────────────────────────── */
 
@@ -549,7 +553,7 @@ export function createBuiltInBrowserTabCapabilities(deps: BuiltInBrowserTabCapab
       return;
     }
     const metrics = builtInBrowserEmulationMetrics(next);
-    const scale = clampBuiltInBrowserEmulationViewScale(emulationViewScale());
+    const scale = clampBuiltInBrowserEmulationViewScale(emulationViewScale(tab.id));
     await sendDebuggerCommand(wc, "Emulation.setDeviceMetricsOverride", {
       width: metrics.width,
       height: metrics.height,
@@ -609,7 +613,7 @@ export function createBuiltInBrowserTabCapabilities(deps: BuiltInBrowserTabCapab
 
   /** The scale Chromium draws an emulating tab at: what its override last applied. */
   const emulationInputScale = (tab: BrowserTabState): number => (
-    appliedEmulationScales.get(tab) ?? clampBuiltInBrowserEmulationViewScale(emulationViewScale())
+    appliedEmulationScales.get(tab) ?? clampBuiltInBrowserEmulationViewScale(emulationViewScale(tab.id))
   );
 
   async function setEmulation(
@@ -1511,7 +1515,35 @@ export function createBuiltInBrowserTabCapabilities(deps: BuiltInBrowserTabCapab
       // only for the frames before the surface exists, and ask to stay hidden
       // for every frame after it.
       const surfaced = deps.isTabSurfaced?.(tabId) === true;
-      const image = await tab.webContents.capturePage(undefined, { stayHidden: surfaced });
+      let image: Electron.NativeImage | null = null;
+      // When an emulated tab is attached inside the desktop pane (e.g., an
+      // unfocused narrow pane), `capturePage` crops or letterboxes to the pane
+      // bounds rather than the emulated layout. Capture via CDP when the
+      // emulation debugger hold is attached so remote viewers receive the exact
+      // requested Phone/Desktop layout, falling back to `capturePage` on error.
+      if (
+        tab.emulation
+        && deps.isTabActiveInPane?.(tabId) === true
+        && tab.webContents.debugger?.isAttached?.()
+        && typeof electronModule.nativeImage?.createFromBuffer === "function"
+      ) {
+        try {
+          const result = await sendDebuggerCommand(tab.webContents, "Page.captureScreenshot", {
+            format: "jpeg",
+            quality: BUILT_IN_BROWSER_PREVIEW_JPEG_QUALITY,
+            fromSurface: true,
+          }) as { data?: string } | null;
+          if (result && typeof result.data === "string" && result.data.length > 0) {
+            const candidate = electronModule.nativeImage.createFromBuffer(Buffer.from(result.data, "base64"));
+            if (!candidate.isEmpty()) image = candidate;
+          }
+        } catch {
+          image = null;
+        }
+      }
+      if (!image) {
+        image = await tab.webContents.capturePage(undefined, { stayHidden: surfaced });
+      }
       if (image.isEmpty()) return null;
       const size = image.getSize();
       // Downscale in main, not in the renderer: shipping a full-resolution
@@ -1745,6 +1777,7 @@ export function createBuiltInBrowserTabCapabilities(deps: BuiltInBrowserTabCapab
     tabById,
     isWatched: (tabId) => remoteWatches.has(tabId),
     isTabOnScreen: deps.isTabOnScreen,
+    isAgentUsingTab: deps.isAgentUsingTab,
     acquireDebuggerHold,
     releaseDebuggerHold,
     sendEmulationCommands,

@@ -310,6 +310,411 @@ enum MacDesktopViewerRotation {
   }
 }
 
+// MARK: - Takeover input state
+
+/// The pointer's mark on the picture. Its own object so a stroke at the
+/// screen's sample rate redraws the mark, not the stage.
+@MainActor
+final class MacDesktopPointerMark: ObservableObject {
+  /// Display-local host points, or nil before the first takeover.
+  @Published var cursor: MacDesktopPoint?
+}
+
+/// Where fingers rest on the trackpad, for its glow.
+@MainActor
+final class MacDesktopTrackpadGlow: ObservableObject {
+  @Published var points: [CGPoint] = []
+}
+
+/// The takeover's input: the trackpad's gestures, the pointer, held buttons,
+/// latched modifiers, and the ordered sender every call goes through. Drags
+/// and modifier clicks go through the press relay, which holds the host's
+/// button where the host can and sends them whole where it cannot.
+@MainActor
+final class MacDesktopTakeoverInput: ObservableObject {
+  /// Tap then touch and move, or the left button held while the pointer moves.
+  @Published private(set) var dragging = false
+  @Published var latched: Set<MacDesktopModifierKey> = []
+
+  let mark = MacDesktopPointerMark()
+  let glow = MacDesktopTrackpadGlow()
+
+  var display: MacDesktopDisplayGeometry?
+  var speedMultiplier: Double = 1
+  var zoomScale: CGFloat = 1
+  /// After each pointer move, in display-local points (the stage follows it).
+  var onPointerMoved: (@MainActor (MacDesktopPoint) -> Void)?
+
+  private var sender: MacDesktopInputSender?
+  private weak var holder: MacDesktopControlHolder?
+  private var trackpad = MacDesktopTrackpadInterpreter()
+  private var scroll = MacDesktopScrollAccumulator()
+  private var relay = MacDesktopPressRelay()
+  private var glide: Task<Void, Never>?
+  private var trackpadDragging = false
+  private var buttonHeld = false
+  private var touchSpots: [Int: CGPoint] = [:]
+  /// The hardware keyboard's modifiers as the last touch landed.
+  var hardwareModifiers: [String] = []
+
+  func configure(laneId: String, holder: MacDesktopControlHolder, send: @escaping @MainActor (String, [String: Any]) async throws -> Void) {
+    guard sender == nil else { return }
+    self.holder = holder
+    let sender = MacDesktopInputSender(laneId: laneId, controllerId: holder.token, holder: holder, send: send)
+    sender.onDownWentOut = { [weak self] in self?.relay.downWentOut() }
+    sender.onDownAnswered = { [weak self] error in
+      guard let self else { return }
+      self.perform(self.relay.downAnswered(
+        refused: error != nil,
+        unsupported: error.map(macDesktopInputUnsupported) ?? false
+      ))
+    }
+    sender.onDropped = { [weak self] in
+      guard let self else { return }
+      self.perform(self.relay.dropped())
+    }
+    self.sender = sender
+  }
+
+  /// Control began: the pointer shows where clicks will land, and the host's
+  /// pointer is put there so the picture agrees.
+  func begin() {
+    guard let display else { return }
+    let start = mark.cursor.map { MacDesktopPointerMath.clamp($0, width: display.width, height: display.height) }
+      ?? MacDesktopPoint(x: display.width / 2, y: display.height / 2)
+    mark.cursor = start
+    send(.move(global(start)))
+  }
+
+  /// Cancels active touches, momentum scroll, and any held mouse button
+  /// without dropping the control lease (for brief `.inactive` transitions
+  /// like Duo fold/unfold, Control Center, or system sheets).
+  func cancelActiveInput() {
+    glide?.cancel()
+    glide = nil
+    touchSpots = [:]
+    glow.points = []
+    scroll.reset()
+    apply(trackpad.cancelled())
+    if buttonHeld || trackpadDragging || isPressing {
+      buttonHeld = false
+      trackpadDragging = false
+      pressCancelled()
+    }
+    hardwareModifiers = []
+  }
+
+  /// Control ended: nothing more goes out, and nothing stays held.
+  func reset() {
+    sender?.cancelAll()
+    glide?.cancel()
+    glide = nil
+    trackpad = MacDesktopTrackpadInterpreter()
+    scroll.reset()
+    relay.reset()
+    trackpadDragging = false
+    buttonHeld = false
+    hardwareModifiers = []
+    dragging = false
+    latched = []
+    touchSpots = [:]
+    glow.points = []
+  }
+
+  func send(_ event: MacDesktopControlEvent) {
+    sender?.enqueue(event)
+  }
+
+  func global(_ local: MacDesktopPoint) -> MacDesktopPoint {
+    MacDesktopPoint(x: local.x + (display?.originX ?? 0), y: local.y + (display?.originY ?? 0))
+  }
+
+  /// A point the person picked on the picture, already on the global plane.
+  func place(atGlobal point: MacDesktopPoint) {
+    guard let display else { return }
+    let local = MacDesktopPointerMath.clamp(
+      MacDesktopPoint(x: point.x - display.originX, y: point.y - display.originY),
+      width: display.width,
+      height: display.height
+    )
+    mark.cursor = local
+    send(.move(global(local)))
+  }
+
+  // MARK: Trackpad
+
+  func trackpadBegan(_ samples: [MacDesktopTouchSample], at time: TimeInterval) {
+    glide?.cancel()
+    glide = nil
+    if touchSpots.isEmpty { scroll.reset() }
+    for sample in samples { touchSpots[sample.id] = sample.location }
+    glow.points = Array(touchSpots.values)
+    apply(trackpad.began(samples, at: time))
+  }
+
+  func trackpadMoved(_ samples: [MacDesktopTouchSample], at time: TimeInterval) {
+    for sample in samples where touchSpots[sample.id] != nil { touchSpots[sample.id] = sample.location }
+    glow.points = Array(touchSpots.values)
+    apply(trackpad.moved(samples, at: time))
+  }
+
+  func trackpadEnded(_ ids: [Int], at time: TimeInterval) {
+    for id in ids { touchSpots.removeValue(forKey: id) }
+    glow.points = Array(touchSpots.values)
+    apply(trackpad.ended(ids, at: time))
+  }
+
+  func trackpadCancelled() {
+    touchSpots = [:]
+    glow.points = []
+    apply(trackpad.cancelled())
+  }
+
+  private func apply(_ intents: [MacDesktopTrackpadIntent]) {
+    for intent in intents {
+      switch intent {
+      case .pointer(let dx, let dy, let speed):
+        movePointer(dx: dx, dy: dy, speed: speed)
+      case .click(let button, let count):
+        guard let cursor = mark.cursor else { continue }
+        ADEHaptics.light()
+        click(atGlobal: global(cursor), button: button, count: count)
+      case .scroll(let dx, let dy):
+        scrollBy(CGSize(width: dx, height: dy))
+      case .scrollEnded(let velocity):
+        startGlide(velocity)
+      case .dragBegan:
+        trackpadDragging = true
+        dragging = true
+        ADEHaptics.medium()
+        if let cursor = mark.cursor { pressBegan(atGlobal: global(cursor)) }
+      case .dragCancelled:
+        trackpadDragging = false
+        pressCancelled()
+      case .dragEnded:
+        trackpadDragging = false
+        if let cursor = mark.cursor { pressEnded(atGlobal: global(cursor)) }
+      }
+    }
+  }
+
+  private func movePointer(dx: CGFloat, dy: CGFloat, speed: Double) {
+    guard let display, let cursor = mark.cursor else { return }
+    let sizeFactor = min(max(display.width / 1440, 0.8), 2.2)
+    let gain = MacDesktopPointerMath.gain(speed: speed, zoom: zoomScale, multiplier: speedMultiplier) * sizeFactor
+    let next = MacDesktopPointerMath.clamp(
+      MacDesktopPoint(x: cursor.x + Double(dx) * gain, y: cursor.y + Double(dy) * gain),
+      width: display.width,
+      height: display.height
+    )
+    guard next != cursor else { return }
+    mark.cursor = next
+    relay.moved(to: global(next))
+    send(.move(global(next)))
+    onPointerMoved?(next)
+  }
+
+  private func scrollBy(_ delta: CGSize) {
+    guard let cursor = mark.cursor, let lines = scroll.add(delta) else { return }
+    var remaining = lines.amount
+    while remaining > 0 {
+      let amount = min(remaining, 50)
+      send(.scroll(global(cursor), direction: lines.direction, amount: amount))
+      remaining -= amount
+    }
+  }
+
+  /// The page keeps moving a little after the fingers leave, like the
+  /// phone's own scrolling, and stops at the next touch.
+  private func startGlide(_ velocity: CGVector) {
+    glide?.cancel()
+    let speed = (velocity.dx * velocity.dx + velocity.dy * velocity.dy).squareRoot()
+    guard speed > 320 else {
+      scroll.reset()
+      return
+    }
+    glide = Task { [weak self] in
+      var v = velocity
+      let step: CGFloat = 1.0 / 30
+      for _ in 0..<36 {
+        try? await Task.sleep(for: .milliseconds(33))
+        guard !Task.isCancelled, let self else { return }
+        self.scrollBy(CGSize(width: v.dx * step, height: v.dy * step))
+        v = CGVector(dx: v.dx * 0.88, dy: v.dy * 0.88)
+        if (v.dx * v.dx + v.dy * v.dy).squareRoot() < 60 { break }
+      }
+      self?.scroll.reset()
+    }
+  }
+
+  // MARK: Buttons
+
+  /// The button goes down on the host where it can, and the pointer's moves
+  /// drag while it is held.
+  func leftButtonDown() {
+    buttonHeld = true
+    dragging = true
+    ADEHaptics.light()
+    if let cursor = mark.cursor { pressBegan(atGlobal: global(cursor)) }
+  }
+
+  /// Held on the host, the button comes up. Sent whole, a press that went
+  /// nowhere is a click and one the pointer moved during is a drag.
+  func leftButtonUp() {
+    buttonHeld = false
+    guard let cursor = mark.cursor else {
+      pressCancelled()
+      return
+    }
+    pressEnded(atGlobal: global(cursor))
+  }
+
+  func doubleClick() {
+    guard let cursor = mark.cursor else { return }
+    ADEHaptics.light()
+    send(.press(global(cursor), button: "left", count: 2))
+  }
+
+  func rightClick() {
+    guard let cursor = mark.cursor else { return }
+    ADEHaptics.light()
+    click(atGlobal: global(cursor), button: "right", count: 1)
+  }
+
+  // MARK: Presses
+
+  /// The latched modifiers (which then let go) and the hardware keyboard's.
+  private func takeModifiers() -> [String] {
+    var modifiers = MacDesktopModifierKey.allCases.filter { latched.contains($0) }.map(\.rawValue)
+    for modifier in hardwareModifiers where !modifiers.contains(modifier) { modifiers.append(modifier) }
+    latched = []
+    return modifiers
+  }
+
+  /// A click at a global point. With keys held it is a held down and up, so
+  /// ⌘-click and ⇧-click reach the host as one.
+  func click(atGlobal point: MacDesktopPoint, button: String, count: Int) {
+    let modifiers = count == 1 ? takeModifiers() : []
+    guard !modifiers.isEmpty else {
+      send(.press(point, button: button, count: count))
+      return
+    }
+    perform(relay.click(at: point, button: button, modifiers: modifiers))
+  }
+
+  func pressBegan(atGlobal point: MacDesktopPoint) {
+    perform(relay.begin(at: point, modifiers: takeModifiers()))
+  }
+
+  /// A move during a press made on the picture (Touch mode).
+  func pressMoved(toGlobal point: MacDesktopPoint) {
+    relay.moved(to: point)
+    send(.move(point))
+  }
+
+  func pressEnded(atGlobal point: MacDesktopPoint) {
+    perform(relay.end(at: point))
+    settleDragging()
+  }
+
+  func pressCancelled() {
+    perform(relay.cancel())
+    settleDragging()
+  }
+
+  var isPressing: Bool { relay.isPressing }
+
+  private func perform(_ outcome: MacDesktopPressRelay.Outcome) {
+    for event in outcome.events { send(event) }
+    if let notice = outcome.notice { holder?.notice = notice }
+    if outcome.endedPress {
+      trackpadDragging = false
+      buttonHeld = false
+    }
+    // The panic release lifts the host's button while one may be down.
+    holder?.pressOutstanding = relay.hostMayHoldButton
+    settleDragging()
+  }
+
+  private func settleDragging() {
+    if !trackpadDragging, !buttonHeld, dragging { dragging = false }
+  }
+
+  // MARK: Keys
+
+  /// A call is in flight or input is waiting.
+  var isBusy: Bool { sender?.isBusy ?? false }
+
+  /// A held key's repeat. Skipped while an earlier call is in flight or
+  /// waiting, so a slow link never builds a trail of repeats that keeps
+  /// acting after the finger lifts. The first press always goes (`key`).
+  func repeatKey(_ name: String, extra: [String] = []) {
+    guard !isBusy else { return }
+    send(.key(name, modifiers: extra))
+  }
+
+  /// One key with the latched modifiers, which then let go.
+  func key(_ name: String, extra: [String] = []) {
+    var modifiers = MacDesktopModifierKey.allCases.filter { latched.contains($0) }.map(\.rawValue)
+    for modifier in extra where !modifiers.contains(modifier) { modifiers.append(modifier) }
+    latched = []
+    send(.key(name, modifiers: modifiers))
+  }
+
+  /// Typed text. With a modifier latched, one character is a chord (⌘ then
+  /// c on the phone's keyboard is ⌘C).
+  func type(_ text: String) {
+    if !latched.isEmpty, text.count == 1 {
+      key(text.lowercased(), extra: text != text.lowercased() ? ["shift"] : [])
+      return
+    }
+    send(.type(text))
+  }
+
+  func shortcut(_ shortcut: MacDesktopShortcut) {
+    latched = []
+    send(.key(shortcut.key, modifiers: shortcut.modifiers))
+  }
+
+  func toggle(_ modifier: MacDesktopModifierKey) {
+    if latched.contains(modifier) { latched.remove(modifier) } else { latched.insert(modifier) }
+  }
+}
+
+/// The picture's own touch bookkeeping while control is on. A class, so a
+/// touch updates it without redrawing anything.
+final class MacDesktopPictureTouchState {
+  var touches: [Int: CGPoint] = [:]
+  var startedAt: TimeInterval = 0
+  var start: CGPoint = .zero
+  var travel: CGFloat = 0
+  var multi = false
+  var pinchZoom = MacDesktopZoom.identity
+  var pinchDistance: CGFloat = 0
+  var pinchCentroid: CGPoint = .zero
+  var panZoom = MacDesktopZoom.identity
+  // Outlives an input backlog reset until every finger has lifted. A lost
+  // drag must never start again or turn into a click on the last point.
+  var dragStarted = false
+  var pressFrom: MacDesktopPoint?
+  var lastPoint: MacDesktopPoint?
+  var longPress: Task<Void, Never>?
+  var longPressFired = false
+  var lastTap: (time: TimeInterval, location: CGPoint)?
+
+  func resetGesture() {
+    touches = [:]
+    travel = 0
+    multi = false
+    dragStarted = false
+    pressFrom = nil
+    lastPoint = nil
+    longPress?.cancel()
+    longPress = nil
+    longPressFired = false
+  }
+}
+
 #if DEBUG
 /// What the fixture screen seeds the viewer with.
 struct MacDesktopViewerPreview {

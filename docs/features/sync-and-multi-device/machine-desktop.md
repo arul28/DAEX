@@ -15,7 +15,32 @@ The two kinds share the caller check, the session list and the lease rules in
 `machineDesktopHost.ts`. They share no process, stream or display. Lanes, agents
 and lane-share guests reach neither.
 
-## Private desktops
+## Using Machines on iPhone and iPad
+
+Open **Machines** from the Hub or Settings, choose a computer and tap
+**Open screen**. On a Mac with screen sharing enabled, this opens the main
+screen or resumes an existing screen share. If sharing is off and the Mac
+supports a temporary display, **Open screen** shows **Displays**. Choose
+**Set up** for the Mac’s own screens or **Add display** for a separate monitor.
+Inside the viewer, **Displays** also lets you switch screens or share a single **App window**.
+Adding a display gives the Mac a temporary second monitor with its own windows.
+It works like connecting a monitor, separate from Spaces in Mission Control.
+
+On Windows, the viewer opens a separate desktop. If DAEX is running in
+Remote Desktop, sign in directly at the PC, open DAEX there and refresh
+on your phone.
+
+When you take control for the first time, **Touch** is selected. Tap
+**Trackpad** to move the pointer indirectly. Machines remembers your choice
+separately from the controls in agent chats.
+
+**Displays** returns to the screen list and leaves a temporary display running.
+Closing the viewer ends an empty temporary display. If apps are open or DAEX
+cannot check for windows, choose **End display** or **Keep running**. Save your
+work before ending a display. Closing a shared Mac screen leaves the Mac's
+windows open.
+
+## Temporary displays and desktops
 
 macOS creates a virtual display. Linux starts a headless Xvfb session.
 Windows requires a configured private desktop seat and can use only one at

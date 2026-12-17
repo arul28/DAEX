@@ -9,10 +9,14 @@ struct MachineDesktopActionsMenu: View {
   /// Nil hides the action: no control, or the computer takes no file.
   let onSendFile: (() -> Void)?
   let onOpen: (String) -> Void
+  var onSwitchDisplay: (() -> Void)? = nil
   let onStop: () -> Void
 
   var body: some View {
     ADEMenu {
+      if let onSwitchDisplay {
+        Button("Switch display", systemImage: "rectangle.on.rectangle", action: onSwitchDisplay)
+      }
       if isPrivate {
         Section("Open on \(name)") {
           Button("Browser", systemImage: "globe") { onOpen("browser") }
@@ -23,14 +27,22 @@ struct MachineDesktopActionsMenu: View {
           Button("Send a file", systemImage: "square.and.arrow.up", action: onSendFile)
             .disabled(sending)
         }
-        Button("Stop desktop", systemImage: "stop.circle", role: .destructive, action: onStop)
+        Button("End display", systemImage: "stop.circle", role: .destructive, action: onStop)
       } else {
         Button("Stop sharing", systemImage: "stop.circle", role: .destructive, action: onStop)
       }
     } label: {
-      Image(systemName: "ellipsis").frame(minWidth: 26, minHeight: 28)
+      Image(systemName: "ellipsis")
+        .font(.system(size: 14, weight: .semibold))
+        .foregroundStyle(.white.opacity(0.9))
+        .frame(width: 34, height: 34)
+        .background(Color.white.opacity(0.10), in: Circle())
+        .frame(minWidth: 40, minHeight: 40)
+        .contentShape(Rectangle())
     }
-    .accessibilityLabel("Desktop actions")
+    .buttonStyle(.plain)
+    .accessibilityLabel("Display actions")
+    .accessibilityIdentifier("MachineDesktopPlayer.MoreMenu")
   }
 }
 
@@ -191,7 +203,7 @@ private struct MachineDesktopFileSendPreviewHost: View {
   var body: some View {
     ZStack(alignment: .topTrailing) {
       Color.black.ignoresSafeArea()
-      MacDesktopPreviewPicture(heading: "Private desktop")
+      MacDesktopPreviewPicture(heading: "Virtual display")
         .aspectRatio(16 / 10, contentMode: .fit)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
       HStack(spacing: 8) {

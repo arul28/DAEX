@@ -48,6 +48,8 @@ type RemoteViewportSlot = {
   drain: Promise<void> | null;
   /** When a read last asked for a viewport. */
   askedAt: number;
+  /** Whether the queued change came from a controller who took over the tab. */
+  pendingUserControlled: boolean;
   /** Someone set the tab's size during this watch: the viewer's size stays off until it ends. */
   yielded: boolean;
   /** Phone size could not be put on the tab (no debugger): not retried until the watch ends. */
@@ -61,6 +63,8 @@ export type RemoteViewportDeps = {
   isWatched: (tabId: string) => boolean;
   /** The person at the desktop is looking at this tab right now. */
   isTabOnScreen?: (tabId: string) => boolean;
+  /** An agent is actively browsing this tab right now (must not be resized without user control). */
+  isAgentUsingTab?: (tabId: string) => boolean;
   acquireDebuggerHold: (tab: BrowserTabState, owner: BrowserDebuggerHoldOwner) => Promise<void>;
   releaseDebuggerHold: (tab: BrowserTabState, owner: BrowserDebuggerHoldOwner) => void;
   /** Puts an emulation on the tab (null: takes it off), without touching `tab.emulation`. */
@@ -81,7 +85,16 @@ export function createRemoteViewport(deps: RemoteViewportDeps) {
   const slotFor = (tabId: string): RemoteViewportSlot => {
     let slot = slots.get(tabId);
     if (!slot) {
-      slot = { applied: null, pending: undefined, inFlight: undefined, drain: null, askedAt: 0, yielded: false, failed: false };
+      slot = {
+        applied: null,
+        pending: undefined,
+        pendingUserControlled: false,
+        inFlight: undefined,
+        drain: null,
+        askedAt: 0,
+        yielded: false,
+        failed: false,
+      };
       slots.set(tabId, slot);
     }
     return slot;
@@ -121,7 +134,11 @@ export function createRemoteViewport(deps: RemoteViewportDeps) {
   );
 
   /** Why the tab keeps its own size for a remote viewer, as a sentence; null when the viewer's size may apply. */
-  function blocker(tab: BrowserTabState, slot: RemoteViewportSlot): string | null {
+  function blocker(
+    tab: BrowserTabState,
+    slot: RemoteViewportSlot,
+    options?: { userControlled?: boolean },
+  ): string | null {
     if (slot.yielded) return "The tab's size was changed on the desktop, so it stays at that size.";
     if (tab.emulation && !owns(tab, slot)) {
       return `The tab is set to ${tab.emulation.label} on the desktop, so it shows at that size.`;
@@ -130,13 +147,22 @@ export function createRemoteViewport(deps: RemoteViewportDeps) {
     if (tab.recording || tab.recordingStarting) return "The tab is being recorded, so it keeps the recording's size.";
     if (tab.devToolsMode !== null) return "DevTools is open on this tab, so it keeps its own size.";
     if (tab.handoff) return "Someone is signing in on this tab, so it keeps its own size.";
+    if (options?.userControlled !== true && deps.isAgentUsingTab?.(tab.id)) {
+      return "An agent is browsing this tab. Take over to change its layout.";
+    }
     if (slot.failed) return "The desktop couldn't lay this tab out at your screen's size.";
     return null;
   }
 
   /** One change at a time per tab; a newer target replaces one not yet started. Resolves once the tab is idle. */
-  function queue(tab: BrowserTabState, slot: RemoteViewportSlot, next: BuiltInBrowserEmulationState | null): Promise<void> {
+  function queue(
+    tab: BrowserTabState,
+    slot: RemoteViewportSlot,
+    next: BuiltInBrowserEmulationState | null,
+    userControlled = false,
+  ): Promise<void> {
     slot.pending = next;
+    slot.pendingUserControlled = userControlled;
     // Started on the next microtask, so `drain` is set before the run can
     // finish and clear it.
     slot.drain ??= Promise.resolve().then(() => drainSlot(tab, slot));
@@ -147,10 +173,12 @@ export function createRemoteViewport(deps: RemoteViewportDeps) {
     try {
       while (slot.pending !== undefined && isLive(tab, slot)) {
         const target = slot.pending;
+        const userControlled = slot.pendingUserControlled;
         slot.pending = undefined;
+        slot.pendingUserControlled = false;
         slot.inFlight = target;
         try {
-          await apply(tab, slot, target);
+          await apply(tab, slot, target, userControlled);
         } finally {
           slot.inFlight = undefined;
         }
@@ -180,13 +208,14 @@ export function createRemoteViewport(deps: RemoteViewportDeps) {
     tab: BrowserTabState,
     slot: RemoteViewportSlot,
     next: BuiltInBrowserEmulationState | null,
+    userControlled = false,
   ): Promise<void> {
     if (tab.webContents.isDestroyed()) return;
     const ours = slot.applied;
     try {
       if (next) {
         // Re-checked here: the desktop may have moved since the read queued it.
-        if (blocker(tab, slot)) return;
+        if (blocker(tab, slot, { userControlled })) return;
         await deps.acquireDebuggerHold(tab, "emulation");
         await deps.sendEmulationCommands(tab, next);
         // The tab closed on the way: nothing to record against it.
@@ -197,7 +226,7 @@ export function createRemoteViewport(deps: RemoteViewportDeps) {
           else await clearOverride(tab);
           return;
         }
-        if (!deps.isWatched(tab.id) || blocker(tab, slot)) {
+        if (!deps.isWatched(tab.id) || blocker(tab, slot, { userControlled })) {
           // The watch lapsed, or the desktop took the tab (on screen, a
           // recording, DevTools), while this was on its way: back to the
           // tab's own size rather than leave a viewer layout nobody watches.
@@ -252,13 +281,18 @@ export function createRemoteViewport(deps: RemoteViewportDeps) {
       }
       const slot = slotFor(tab.id);
       slot.askedAt = now;
-      const reason = blocker(tab, slot);
+      const userControlled = viewport.userControlled === true;
+      const reason = blocker(tab, slot, { userControlled });
       if (reason) {
         if (heading(slot)) void queue(tab, slot, null);
         return { viewportApplied: false, viewportNote: reason };
       }
       const wanted = builtInBrowserRemoteViewportEmulation(viewport);
-      if (!sameMetrics(heading(slot), wanted)) void queue(tab, slot, wanted);
+      if (!sameMetrics(heading(slot), wanted)) {
+        void queue(tab, slot, wanted, userControlled);
+      } else if (userControlled && slot.pending !== undefined && sameMetrics(slot.pending, wanted)) {
+        slot.pendingUserControlled = true;
+      }
       return {
         viewportApplied: owns(tab, slot) && sameMetrics(tab.emulation, wanted),
         viewportNote: null,

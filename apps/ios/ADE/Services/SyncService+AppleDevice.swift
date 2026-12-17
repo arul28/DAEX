@@ -226,6 +226,29 @@ extension SyncService {
     )
   }
 
+  /// Boots the lane's simulator (or attaches/creates it if needed) via `apple.invoke`.
+  /// Never queued: a delayed boot on a forgotten lane would spin up a simulator
+  /// nobody is looking at.
+  func startAppleDevice(laneId: String, chatSessionId: String?, deviceUdid: String?) async throws {
+    let trimmed = laneId.trimmingCharacters(in: .whitespacesAndNewlines)
+    try requireAppleControl(laneId: trimmed)
+    var nested: [String: Any] = ["laneId": workParseRemoteLaneId(trimmed)?.laneId ?? trimmed]
+    if let deviceUdid, !deviceUdid.isEmpty { nested["udid"] = deviceUdid }
+    var args: [String: Any] = ["laneId": trimmed, "method": "deviceStart", "args": nested]
+    if let chatSessionId { args["chatSessionId"] = chatSessionId }
+    _ = try await sendCommand(
+      action: "apple.invoke",
+      args: args,
+      disconnectOnTimeout: false,
+      timeoutNanoseconds: Self.appleStartTimeoutNanoseconds,
+      attemptedLiveFailurePolicy: .preserveForManualRetry,
+      queueWhenOffline: false
+    )
+  }
+
+  /// A cold simulator boot on a busy Mac can take over a minute.
+  private static let appleStartTimeoutNanoseconds: UInt64 = 120_000_000_000
+
   /// A Duo's turn waits for the picture to settle, and is sent once more when
   /// it has not.
   private static let appleRotateTimeoutNanoseconds: UInt64 = 20_000_000_000

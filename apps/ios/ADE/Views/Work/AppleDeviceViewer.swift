@@ -1,30 +1,24 @@
 import SwiftUI
 import UIKit
 
-
 /// The live view of the Mac's simulator, with an opt-in Control mode.
 ///
-/// The picture and its controls never overlap (`DeviceControlLayout`). With the
-/// controls shown, a compact bar stands under the picture, or at its side
-/// where that leaves a larger picture; on a half-folded Duo the controls have
-/// the half that lies flat. Hidden, the picture has the whole stage and one
-/// small floating button brings them back. A tap on the picture shows or hides
-/// the controls while watching; holding the picture takes control.
-///
-/// Watching is the default and the state everything falls back to. Control is
-/// a deliberate act, never a single tap on the picture: the device belongs to
-/// someone's Mac, and a touch that reached it from a pocket would be worse
-/// than useless. While controlling, every touch on the picture goes to the
-/// simulator, and the orange control hands it back. Leaving the app, losing
-/// the stream, or an agent claiming the device also hand it back. On an iPhone
-/// Duo controlling a Duo simulator, folding the phone folds the simulator.
+/// - Beside chat on a wide Duo / iPad: fills the full window height at the
+///   phone's exact aspect width with zero bars and no separate vertical rail at
+///   rest. A compact glass opener reveals a floating popover (including Expand)
+///   without shrinking or disturbing the live stream.
+/// - Expanded on a wide or folded Duo (flat landscape, Book, Laptop): portrait
+///   phones sit full-height on the leading side (or top half on a laptop fold)
+///   with a grouped, labeled Control Center on the trailing side (or bottom
+///   half), keeping the physical fold completely clear.
+/// - Compact phone: full-screen picture with a 52 pt bottom bar (or side bar in
+///   landscape), collapsible to a single edge handle.
 ///
 /// Video never rides the JSON sync envelope. The host mints a ticket over sync,
 /// and this opens a second WebSocket to the address that ticket names —
 /// directly to the brain when the phone can reach it, through the tunnel relay
-/// when it cannot. The relay forwards binary frames verbatim, so the same
-/// socket, parser and decoder serve both. Touches go the other way as
-/// `apple.input` commands, in device points, to the machine that owns the lane.
+/// when it cannot. Touches go the other way as `apple.input` commands, in
+/// device points, to the machine that owns the lane.
 struct AppleDeviceViewer: View {
   let laneId: String
   /// The chat the viewer was opened from; its own claim does not block it.
@@ -47,10 +41,13 @@ struct AppleDeviceViewer: View {
   @Environment(\.dismiss) private var dismiss
   @Environment(\.scenePhase) private var scenePhase
   @Environment(\.liveStageClose) private var stageClose
+  @Environment(\.liveStageCanDock) private var canDock
+  @Environment(\.liveStageTransparentBackdrop) private var transparentBackdrop
   @Environment(\.liveCompareAction) private var compare
   @Environment(\.liveComparing) private var comparing
   @Environment(\.livePaneFocused) private var focusedPane
   @Environment(\.liveSecondary) private var secondary
+  @Environment(\.liveStageSessionId) private var stageSessionId
   @Environment(\.liveStageContext) private var stageContext
   @Environment(\.duoLayout) private var duo
   @Environment(\.liveStageHidesStatusBar) private var hidesStatusBar
@@ -61,8 +58,10 @@ struct AppleDeviceViewer: View {
   @ObservedObject private var holds = WorkChatToolHoldsStore.shared
   @State private var hint: String?
   @ObservedObject private var turns = LiveStageTurns.shared
-  /// The controls are on screen. Kept through a fold and a change of place.
-  @State private var controlsShown = true
+  /// Pane mode hides controls at rest (no second rail beside the Duo edge bar).
+  @State private var paneControlsOpen = false
+  /// Expanded mode shows the Control Center / bar immediately.
+  @State private var fullScreenControlsShown = true
   @State private var showsLog = false
   /// A finger held on the picture while watching, filling toward Control.
   @State private var holdLocation: CGPoint?
@@ -82,11 +81,15 @@ struct AppleDeviceViewer: View {
   }
 
   private var controlling: Bool { model.mode == .controlling }
+  private var controlsShown: Bool { presentation.isPane ? paneControlsOpen : fullScreenControlsShown }
   private var rotation: AppleDisplayRotation { model.guestRotation.adding(userTurn) }
   private var turnKey: String { LiveStageTurns.key("simulator", context: stageContext, layout: duo) }
   /// The person's own quarter turn, on top of the guest's, remembered per place.
   private var userTurn: AppleDisplayRotation { turns.isTurned(turnKey) ? .clockwise : .upright }
   private var showsKeyboardBar: Bool { showsKeyboard && controlling }
+  private var deviceName: String { appleDeviceDisplayName(model.status) }
+  private var isRecording: Bool { model.status?.recording?.active == true }
+  private var hasAttentionBadge: Bool { isRecording || model.status?.stream?.lastError?.isEmpty == false }
 
   private var hold: DeviceToolHold {
     DeviceToolHold(platform: .apple, sessionId: chatSessionId, laneId: laneId, store: holds, syncService: syncService)
@@ -100,11 +103,15 @@ struct AppleDeviceViewer: View {
       holdLocation: $holdLocation,
       holdProgress: $holdProgress,
       touchMarks: $touchMarks,
-      // Taking control puts a menu away. These controls stay: they hold the
-      // way back.
       menuOpen: Binding(
         get: { controlsShown },
-        set: { next in if next || !controlling { controlsShown = next } }
+        set: { next in
+          if presentation.isPane {
+            setPaneControlsOpen(next)
+          } else if next || !controlling {
+            fullScreenControlsShown = next
+          }
+        }
       ),
       tracker: tracker,
       model: model
@@ -129,41 +136,16 @@ struct AppleDeviceViewer: View {
         fold: DuoFoldReading.fold(in: proxy),
         aspect: drawnAspect,
         showsControls: controlsShown,
-        typing: showsKeyboardBar
+        typing: showsKeyboardBar,
+        isPane: presentation.isPane,
+        prefersControlCenter: presentation.isFullScreen && !comparing
       )
       ZStack(alignment: .topLeading) {
-        LiveStageBackdrop(presentation: presentation)
+        (transparentBackdrop ? Color.clear : Color.black)
+          .ignoresSafeArea(.keyboard)
         stageView(size: proxy.size, layout: layout)
         overlays(layout: layout, insets: insets)
-        if showsKeyboardBar {
-          LiveStageKeyboardBar(
-            placeholder: "Type on the simulator",
-            text: $typed,
-            shown: $showsKeyboard,
-            focused: $keyboardFocused,
-            onType: { model.type($0) }
-          )
-            .frame(width: layout.field.width, height: layout.field.height)
-            .position(x: layout.field.midX, y: layout.field.midY)
-            .transition(reduceMotion ? .opacity : .move(edge: .bottom).combined(with: .opacity))
-        } else if controlsShown {
-          DeviceControls(
-            items: controlItems,
-            layout: layout,
-            onBlack: presentation.isFullScreen,
-            recording: model.status?.recording?.active == true,
-            onHide: { showControls(false) },
-            onClose: close, closeID: "AppleViewer.Close",
-            more: { moreMenu }
-          )
-            .frame(width: layout.controls.width, height: layout.controls.height)
-            .position(x: layout.controls.midX, y: layout.controls.midY)
-            .transition(layout.controlsTransition(reduceMotion: reduceMotion))
-        } else {
-          DeviceControlsHandle(layout: layout, insets: insets, presentation: presentation, size: proxy.size, controlling: controlling, aspect: hasRenderedPicture ? drawnAspect : nil) {
-            controlsShown = true
-          }
-        }
+        controlsLayer(layout: layout, insets: insets, size: proxy.size)
       }
       .frame(width: proxy.size.width, height: proxy.size.height)
       .animation(.easeOut(duration: 0.18), value: hint)
@@ -181,7 +163,7 @@ struct AppleDeviceViewer: View {
     .statusBarHidden(hidesStatusBar || presentation.isFullScreen)
     .liveStageReportsAspect(drawnAspect)
     .defersSystemGestures(on: controlling ? .all : [])
-    .persistentSystemOverlays(presentation.isFullScreen && (controlling || !controlsShown) ? .hidden : .automatic)
+    .persistentSystemOverlays(presentation.isFullScreen && (controlling || !fullScreenControlsShown) ? .hidden : .automatic)
     .deviceActionDialogs(actions, showsLog: $showsLog)
     .fullScreenCover(isPresented: Binding(
       get: { inspect != nil },
@@ -189,6 +171,102 @@ struct AppleDeviceViewer: View {
     )) {
       if let inspect {
         LiveInspectStage(model: inspect, onClose: exitInspect)
+      }
+    }
+  }
+
+  @ViewBuilder
+  private func controlsLayer(layout: DeviceControlLayout, insets: EdgeInsets, size: CGSize) -> some View {
+    if showsKeyboardBar, layout.placement != .controlCenter {
+      LiveStageKeyboardBar(
+        placeholder: "Type on the simulator",
+        text: $typed,
+        shown: $showsKeyboard,
+        focused: $keyboardFocused,
+        onType: { model.type($0) }
+      )
+      .frame(width: layout.field.width, height: layout.field.height)
+      .position(x: layout.field.midX, y: layout.field.midY)
+      .transition(reduceMotion ? .opacity : .move(edge: .bottom).combined(with: .opacity))
+    } else if presentation == .pane(.beside) {
+      // Beside chat: the Duo chat rail owns the opener button (zero floating
+      // dot over the phone at rest). Tapping the rail button or the phone
+      // while watching opens this trailing-anchored popover cleanly.
+      DevicePanePopoverOverlay(
+        isOpen: paneControlsOpen,
+        container: size,
+        insets: insets,
+        onDismiss: { setPaneControlsOpen(false) }
+      ) {
+        DevicePaneControlsPopover(
+          title: deviceName,
+          subtitle: statusSubtitle,
+          items: controlItems,
+          recording: isRecording,
+          hasBadge: hasAttentionBadge,
+          statusHint: hint,
+          canExpand: stageClose != nil && !comparing,
+          onExpand: expandToFullScreen,
+          onDismiss: { setPaneControlsOpen(false) },
+          onClose: close,
+          closeID: "AppleViewer.Close",
+          more: { moreMenu }
+        )
+      }
+    } else if presentation.isPane {
+      DeviceControlsHandle(
+        layout: layout,
+        insets: insets,
+        presentation: presentation,
+        size: size,
+        controlling: controlling,
+        badge: hasAttentionBadge,
+        defaultY: 0.90,
+        aspect: hasRenderedPicture ? drawnAspect : nil,
+        isOpen: Binding(get: { paneControlsOpen }, set: { setPaneControlsOpen($0) })
+      ) {
+        DevicePaneControlsPopover(
+          title: deviceName,
+          subtitle: statusSubtitle,
+          items: controlItems,
+          recording: isRecording,
+          hasBadge: hasAttentionBadge,
+          statusHint: hint,
+          canExpand: stageClose != nil && !comparing,
+          onExpand: expandToFullScreen,
+          onDismiss: { setPaneControlsOpen(false) },
+          onClose: close,
+          closeID: "AppleViewer.Close",
+          more: { moreMenu }
+        )
+      }
+    } else if fullScreenControlsShown {
+      DeviceControls(
+        items: controlItems,
+        layout: layout,
+        onBlack: true,
+        recording: isRecording,
+        centerMeta: controlCenterMeta,
+        focusInlineKeyboard: $showsKeyboard,
+        onHide: { handleHideOrCollapse(layout: layout) },
+        onClose: close,
+        closeID: "AppleViewer.Close",
+        more: { moreMenu }
+      )
+      .frame(width: layout.controls.width, height: layout.controls.height)
+      .position(x: layout.controls.midX, y: layout.controls.midY)
+      .transition(layout.controlsTransition(reduceMotion: reduceMotion))
+    } else {
+      DeviceControlsHandle(
+        layout: layout,
+        insets: insets,
+        presentation: presentation,
+        size: size,
+        controlling: controlling,
+        badge: hasAttentionBadge,
+        aspect: hasRenderedPicture ? drawnAspect : nil
+      ) {
+        showControls(true)
       }
     }
   }
@@ -230,17 +308,16 @@ struct AppleDeviceViewer: View {
         #if DEBUG
         if preview != nil { return }
         #endif
-        // Two timers in one loop: the health watchdogs, and the status poll that
-        // keeps the owner ribbon and the recording dot honest. 1s is fast enough
-        // for a 3s watchdog to fire on time and cheap enough to leave running
-        // behind a view the user is actively watching.
+        // Health watchdogs every 1 s; status poll every 2 s while off/starting
+        // so the picture appears as soon as the simulator boots, else every 5 s.
         var tickCount = 0
         while !Task.isCancelled {
           try? await Task.sleep(for: .seconds(1))
           guard !Task.isCancelled else { return }
           model.tick()
           tickCount += 1
-          if tickCount % 5 == 0 {
+          let waiting = model.deviceOff || model.starting
+          if tickCount % (waiting ? 2 : 5) == 0 {
             await model.refreshStatus()
           }
           // An agent can begin to wait for the person at any time.
@@ -248,17 +325,38 @@ struct AppleDeviceViewer: View {
         }
       }
       .onAppear {
-        stageTouch.flashHint("Tap to hide the controls. Hold to take over.", haptic: nil, seconds: 2.6)
         updateIdleTimer()
+        reportStageDeviceState()
       }
+      .onReceive(LiveStage.shared.$paneControlsOpen) { next in
+        guard !secondary, stageSessionId == LiveStage.shared.session?.id else { return }
+        if next && showsKeyboardBar {
+          keyboardFocused = false
+          showsKeyboard = false
+        }
+        if paneControlsOpen != next {
+          withAnimation(reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.84)) {
+            paneControlsOpen = next
+          }
+        }
+      }
+      .onChange(of: hasAttentionBadge) { _, _ in reportStageDeviceState() }
       .onChange(of: scenePhase) { _, phase in
-        // `.inactive` counts as away: the app switcher card is a screenshot, and
-        // holding a capture open on someone's Mac to feed it is not worth the
-        // battery on either machine. It also ends control: nobody is looking.
-        // While inspecting the stream is already stopped: returning must not
-        // quietly restart it behind the frozen picture.
         guard inspect == nil else { return }
-        model.setVisible(phase == .active)
+        switch phase {
+        case .background:
+          cancelActiveTouchState()
+          model.setVisible(false)
+        case .inactive:
+          // Keep the stream and control mode alive across brief `.inactive`
+          // transitions (Duo fold/unfold, Control Center, system sheets), but
+          // lift any held finger and cancel pending hold timers immediately.
+          cancelActiveTouchState()
+        case .active:
+          model.setVisible(true)
+        @unknown default:
+          cancelActiveTouchState()
+        }
       }
       .onChange(of: focusedPane) { _, focused in
         guard !focused else { return }
@@ -270,6 +368,7 @@ struct AppleDeviceViewer: View {
       .onChange(of: comparing) { _, _ in updateIdleTimer() }
       .onChange(of: model.mode) { _, mode in
         updateIdleTimer()
+        reportStageDeviceState()
         if mode == .watching {
           tracker.resetHold()
           holdLocation = nil
@@ -282,12 +381,25 @@ struct AppleDeviceViewer: View {
           }
           tracker.gesture = nil
         } else {
-          // The way back is on screen, also when the hold began without it.
-          showControls(true)
+          if presentation.isPane {
+            setPaneControlsOpen(false)
+          } else {
+            showControls(true)
+          }
           if let target = foldTarget { model.mirrorFold(target) }
         }
       }
-      .onChange(of: presentation) { _, _ in updateIdleTimer() }
+      .onChange(of: presentation) { _, next in
+        updateIdleTimer()
+        adeWithoutAnimation {
+          if next.isPane {
+            setPaneControlsOpen(false)
+          } else if next.isFullScreen {
+            setPaneControlsOpen(false)
+            fullScreenControlsShown = true
+          }
+        }
+      }
       // The phone in the hand folds: mirror it into a Duo simulator while
       // controlling.
       .onChange(of: duo.hasFold || duo.hingeAngle != nil, initial: true) { _, folds in
@@ -311,14 +423,24 @@ struct AppleDeviceViewer: View {
       }
       .notesLaneWatching(laneId: laneId, tool: "ios", using: syncService)
       .onDisappear {
-        tracker.cancelTasks()
-        if let held = tracker.gesture, held.isLive {
-          model.touch(.end, at: held.last)
-          tracker.gesture = nil
-        }
+        cancelActiveTouchState()
         model.stop()
         if !secondary { UIApplication.shared.isIdleTimerDisabled = false }
       }
+  }
+
+  /// Cancels pending hold timers and lifts any active live touch so a brief
+  /// `.inactive` transition or view teardown never leaves a finger stuck down.
+  private func cancelActiveTouchState() {
+    tracker.cancelTasks()
+    tracker.resetHold()
+    holdLocation = nil
+    holdProgress = 0
+    if let held = tracker.gesture, held.isLive {
+      model.touch(.end, at: held.last)
+    }
+    tracker.gesture = nil
+    tracker.gestureIgnored = false
   }
 
   /// The actions read the model at each call: the claim, the device and the
@@ -347,7 +469,48 @@ struct AppleDeviceViewer: View {
   }
 
   private func showControls(_ shown: Bool) {
-    withAnimation(reduceMotion ? nil : .spring(response: 0.3, dampingFraction: 0.86)) { controlsShown = shown }
+    if presentation.isPane {
+      setPaneControlsOpen(shown)
+      return
+    }
+    withAnimation(reduceMotion ? nil : .spring(response: 0.3, dampingFraction: 0.86)) {
+      fullScreenControlsShown = shown
+    }
+  }
+
+  private func setPaneControlsOpen(_ open: Bool) {
+    if !secondary, stageSessionId == LiveStage.shared.session?.id {
+      LiveStage.shared.setPaneControlsOpen(open)
+    }
+    withAnimation(reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.84)) {
+      paneControlsOpen = open
+    }
+  }
+
+  private func reportStageDeviceState() {
+    guard !secondary, let stageSessionId else { return }
+    LiveStage.shared.reportActiveDeviceState(
+      session: stageSessionId,
+      controlling: controlling,
+      needsAttention: hasAttentionBadge
+    )
+  }
+
+  private func expandToFullScreen() {
+    withAnimation(DuoWorkMetrics.paneMotion(reduceMotion: reduceMotion)) {
+      LiveStage.shared.setPlacement(.fullScreen, for: stageContext)
+    }
+  }
+
+  private func handleHideOrCollapse(layout: DeviceControlLayout) {
+    if layout.placement == .controlCenter, canDock, !comparing {
+      let target = stageContext.defaultArrangement == .fullScreen ? .beside : stageContext.defaultArrangement
+      withAnimation(DuoWorkMetrics.paneMotion(reduceMotion: reduceMotion)) {
+        LiveStage.shared.setPlacement(target, for: stageContext)
+      }
+      return
+    }
+    showControls(false)
   }
 
   /// The screen stays awake while the device has it: full screen, or while
@@ -371,33 +534,30 @@ struct AppleDeviceViewer: View {
   // MARK: - Stage
 
   /// True once at least one real frame (or debug fixture) is ready to draw;
-  /// suppresses an empty black handset silhouette while connecting or failed.
+  /// suppresses an empty black handset silhouette while connecting, off, or failed.
   private var hasRenderedPicture: Bool {
     #if DEBUG
     if preview != nil { return true }
     #endif
-    return model.health.sawFrame
+    return model.health.sawFrame && !model.deviceOff
   }
 
   /// The whole view takes the finger (a tap beside the picture counts as one
-  /// on it); the picture is fitted in the layout's stage.
+  /// on it); the picture is fitted flush inside `layout.stage` with zero crop.
   private func stageView(size: CGSize, layout: DeviceControlLayout) -> some View {
-    // Over the pane the device keeps a little room; full screen with no
-    // controls it runs edge to edge.
-    let gap = presentation.pictureGap
     let turn = rotation
     let rect = hasRenderedPicture ? AppleDeviceTouchMapping.pictureRect(
-      container: CGSize(width: max(0, layout.stage.width - gap * 2), height: max(0, layout.stage.height - gap * 2)),
+      container: layout.stage.size,
       content: model.contentPixelSize,
       rotation: turn
-    )?.offsetBy(dx: layout.stage.minX + gap, dy: layout.stage.minY + gap) : nil
+    )?.offsetBy(dx: layout.stage.minX, dy: layout.stage.minY) : nil
     return ZStack(alignment: .topLeading) {
       if let rect {
         picture(in: rect, rotation: turn, corners: layout.corners(for: rect.size, in: presentation))
         if controlling, presentation.isPane {
-          RoundedRectangle(cornerRadius: layout.corners(for: rect.size, in: presentation) + 3, style: .continuous)
-            .strokeBorder(ADEColor.warning, lineWidth: 3)
-            .frame(width: rect.width + 6, height: rect.height + 6)
+          RoundedRectangle(cornerRadius: layout.corners(for: rect.size, in: presentation), style: .continuous)
+            .strokeBorder(ADEColor.warning.opacity(0.85), lineWidth: 2)
+            .frame(width: rect.width, height: rect.height)
             .position(x: rect.midX, y: rect.midY)
             .allowsHitTesting(false)
         }
@@ -444,11 +604,10 @@ struct AppleDeviceViewer: View {
     let size = rotation.isSideways ? CGSize(width: rect.height, height: rect.width) : rect.size
     return pictureContent
       .frame(width: size.width, height: size.height)
-      // Clear of the edges the picture is a device with its screen's corners.
       .clipShape(RoundedRectangle(cornerRadius: corners, style: .continuous))
       .rotationEffect(.degrees(rotation.degrees))
       .position(x: rect.midX, y: rect.midY)
-      .opacity(model.health.phase == .streaming ? 1 : 0.35)
+      .opacity(model.health.phase == .streaming ? 1 : 0.4)
       .allowsHitTesting(false)
   }
 
@@ -477,9 +636,6 @@ struct AppleDeviceViewer: View {
         }
         guard let rect, !tracker.gestureIgnored else { return }
         if tracker.gesture == nil {
-          // A touch that starts outside the picture is a touch on the black
-          // bars, not on the device: the whole gesture is ignored rather
-          // than clamped onto the screen's edge.
           guard rect.contains(value.startLocation),
                 let start = model.devicePoint(for: value.startLocation, in: rect, rotation: rotation)
           else {
@@ -488,8 +644,6 @@ struct AppleDeviceViewer: View {
           }
           tracker.gesture = AppleDeviceGesture(start: start, at: Date())
           stageTouch.addTouchMark(at: value.startLocation)
-          // A host that takes a live finger gets it as it lands, so the
-          // device moves under the finger instead of once it lifts.
           if model.usesLiveTouch {
             tracker.gesture?.isLive = true
             model.touch(.begin, at: start)
@@ -506,7 +660,6 @@ struct AppleDeviceViewer: View {
           tracker.gesture = nil
           tracker.gestureIgnored = false
         }
-        // The finger that took control lifts: it is not a touch on the device.
         if stageTouch.liftAfterHold() { return }
         guard model.mode == .controlling else {
           stageTouch.watchingEnded(value)
@@ -515,8 +668,6 @@ struct AppleDeviceViewer: View {
         guard let started = tracker.gesture else { return }
         let end = rect.flatMap { model.devicePoint(for: value.location, in: $0, rotation: rotation) }
         if started.isLive {
-          // Even with nothing left to map against (a reconnect mid-gesture),
-          // the finger comes up where it last was.
           model.touch(.end, at: end ?? started.last)
         } else if let end {
           model.send(gesture: started, endingAt: end)
@@ -524,43 +675,172 @@ struct AppleDeviceViewer: View {
       }
   }
 
-  // MARK: - Overlays
+  // MARK: - Overlays & Placeholders
 
-  /// The few things ever drawn on the picture: the speed readout when asked
-  /// for, the stream's status while it is not live, and a passing hint.
+  /// Speed readout when requested, phone-shaped Off/Booting/Error placeholder,
+  /// and compact passing hints (moved out of the picture in Control Center and
+  /// open pane popovers).
   private func overlays(layout: DeviceControlLayout, insets: EdgeInsets) -> some View {
-    // Edge to edge, the picture runs under the system's margins; its
-    // overlays do not.
     let margins = layout.insetsPicture ? EdgeInsets() : insets
-    return VStack(spacing: 0) {
-      if showsSpeed {
-        LiveStageSpeedOverlay(store: model.speedStore)
-          .padding(.top, margins.top + 10)
-          .transition(.opacity)
+    let showsPlaceholder = model.deviceOff || model.starting || (!hasRenderedPicture && model.overlayMessage != nil)
+    let showsHintOnStage = hint != nil
+      && layout.placement != .controlCenter
+      && !(presentation.isPane && paneControlsOpen)
+    return ZStack {
+      if showsPlaceholder {
+        stagePlaceholder
       }
-      Spacer(minLength: 0)
-      if let message = model.overlayMessage {
-        statusOverlay(message)
-      }
-      Spacer(minLength: 0)
-      if let hint {
-        LiveStageHintChip(text: hint)
-          .padding(.bottom, margins.bottom + 14)
+      VStack(spacing: 0) {
+        if showsSpeed, hasRenderedPicture {
+          LiveStageSpeedOverlay(store: model.speedStore)
+            .padding(.top, margins.top + 10)
+            .transition(.opacity)
+        }
+        Spacer(minLength: 0)
+        if !showsPlaceholder, let message = model.overlayMessage {
+          statusOverlay(message)
+        }
+        Spacer(minLength: 0)
+        if showsHintOnStage, let hint {
+          LiveStageHintChip(text: hint)
+            .padding(.bottom, max(margins.bottom, 10) + 8)
+        }
       }
     }
     .frame(width: layout.stage.width, height: layout.stage.height)
     .position(x: layout.stage.midX, y: layout.stage.midY)
-    .allowsHitTesting(model.overlayMessage != nil && model.health.offersReconnect)
+    .allowsHitTesting(showsPlaceholder || (model.overlayMessage != nil && model.health.offersReconnect))
+  }
+
+  @ViewBuilder
+  private var stagePlaceholder: some View {
+    if model.starting {
+      DeviceStagePlaceholder(
+        symbol: appleDeviceFamilySymbol(model.status?.device?.family),
+        title: "Starting \(deviceName)…",
+        detail: "The screen appears once it boots.",
+        busy: true,
+        aspect: drawnAspect ?? 0.46
+      )
+    } else if model.deviceOff {
+      let unavailable = model.status?.unavailable
+      let canStart = model.canStart && unavailable == nil
+      DeviceStagePlaceholder(
+        symbol: appleDeviceFamilySymbol(model.status?.device?.family),
+        title: unavailable != nil ? appleDeviceUnavailableMessage(unavailable) : "\(deviceName) is off",
+        detail: unavailable != nil ? nil : (canStart ? "Start it to watch." : "Start it on your Mac to watch."),
+        busy: false,
+        actionTitle: canStart ? "Start" : nil,
+        actionSymbol: canStart ? "play.fill" : nil,
+        actionIdentifier: "AppleViewer.Start",
+        onAction: canStart ? { Task { await model.startDevice() } } : nil,
+        aspect: drawnAspect ?? 0.46
+      )
+    } else if let message = model.overlayMessage {
+      let busy = model.health.phase == .connecting
+        || model.health.phase == .requestingTicket
+        || model.health.phase == .reconnecting
+      DeviceStagePlaceholder(
+        symbol: appleDeviceFamilySymbol(model.status?.device?.family),
+        title: busy ? message : "Couldn't reach \(deviceName)",
+        detail: busy ? nil : message,
+        busy: busy,
+        actionTitle: model.health.offersReconnect ? "Try again" : nil,
+        actionSymbol: model.health.offersReconnect ? "arrow.clockwise" : nil,
+        actionIdentifier: "AppleViewer.Reconnect",
+        onAction: model.health.offersReconnect ? { Task { await model.reconnect() } } : nil,
+        aspect: drawnAspect ?? 0.46
+      )
+    }
+  }
+
+  private func statusOverlay(_ message: String) -> some View {
+    LiveStageStatusCard(message: message, health: model.health, onReconnect: { Task { await model.reconnect() } }) {
+      EmptyView()
+    }
   }
 
   // MARK: - Controls
 
-  /// Take over and Return to agent are one control: it is first in every pose.
+  private var statusSubtitle: String? {
+    if model.starting { return "Starting…" }
+    if model.deviceOff { return "Off" }
+    if actions.isRunning(.build) { return "Building…" }
+    if let runtime = appleRuntimeLabel(model.status?.device?.runtime) { return runtime }
+    if controlling { return "Controlling" }
+    if let owner = appleDeviceOwnerLabel(appleDeviceForeignOwner(model.status?.owner, viewerChatSessionId: chatSessionId)) {
+      return "Used by \(owner)"
+    }
+    return nil
+  }
+
+  private var controlCenterMeta: DeviceControlCenterMeta {
+    DeviceControlCenterMeta(
+      title: deviceName,
+      subtitle: statusSubtitle,
+      hostLabel: model.machineName ?? "Mac",
+      speedStore: model.speedStore,
+      isStreaming: model.health.phase == .streaming,
+      isBuilding: actions.isRunning(.build),
+      isControlling: controlling,
+      isOff: model.deviceOff,
+      isBooting: model.starting,
+      canCollapseToPane: canDock && !comparing,
+      hasBadge: hasAttentionBadge,
+      statusHint: hint,
+      typePlaceholder: "Type on the simulator…",
+      onType: { model.type($0) }
+    )
+  }
+
+  /// Primary CTA in header/bar/popover: Start when off, Reconnect when dropped,
+  /// Take over / Return to agent when live.
   private var leadItem: DeviceControlItem {
-    if controlling {
+    if model.starting {
       return DeviceControlItem(
-        id: "lead", title: "Return to agent", symbol: "arrow.uturn.backward", tint: ADEColor.warning,
-        hint: "Your touches stop going to the simulator.", identifier: "AppleViewer.StopControl",
+        id: "lead", title: "Starting…", symbol: "power",
+        busy: true, showsTitle: true,
+        identifier: "AppleViewer.Start",
+        action: {}
+      )
+    }
+    if model.deviceOff {
+      let canStart = model.canStart && model.status?.unavailable == nil
+      let reason = model.status?.unavailable ?? "Start the simulator on your Mac."
+      return DeviceControlItem(
+        id: "lead", title: canStart ? "Start" : "Device off",
+        symbol: canStart ? "play.fill" : "power",
+        dimmed: !canStart, showsTitle: true,
+        hint: canStart ? "Boots the simulator and opens its screen." : reason,
+        identifier: "AppleViewer.Start",
+        action: {
+          if canStart {
+            Task { await model.startDevice() }
+          } else {
+            stageTouch.flashHint(reason, haptic: .warning)
+          }
+        }
+      )
+    }
+    if model.health.offersReconnect {
+      return DeviceControlItem(
+        id: "lead", title: "Reconnect", symbol: "arrow.clockwise",
+        showsTitle: true,
+        hint: "Reconnects to the simulator stream.",
+        identifier: "AppleViewer.Reconnect",
+        action: { Task { await model.reconnect() } }
+      )
+    }
+    if controlling {
+      let heldByAgent = hold.isHeld
+      return DeviceControlItem(
+        id: "lead",
+        title: heldByAgent ? "Return to agent" : "Stop control",
+        symbol: heldByAgent ? "arrow.uturn.backward" : "hand.raised.slash",
+        tint: ADEColor.warning,
+        isControlling: true,
+        hint: "Your touches stop going to the simulator.",
+        identifier: "AppleViewer.StopControl",
         action: returnToAgent
       )
     }
@@ -580,40 +860,42 @@ struct AppleDeviceViewer: View {
 
   private var controlItems: [DeviceControlItem] {
     var items = [leadItem]
-    if controlling {
+    let unavailable = model.deviceOff || model.starting
+    if controlling, !unavailable {
       items += [
-        DeviceControlItem(id: "home", title: "Home", symbol: "house", priority: 1) { model.press("home") },
-        DeviceControlItem(id: "switcher", title: "App switcher", symbol: "square.on.square", priority: 3) { model.press("app-switcher") },
-        DeviceControlItem(id: "keyboard", title: "Keyboard", symbol: "keyboard", priority: 2) {
+        DeviceControlItem(id: "home", title: "Home", symbol: "house", priority: 1, group: .navigation) { model.press("home") },
+        DeviceControlItem(id: "switcher", title: "Switcher", symbol: "square.on.square", priority: 3, group: .navigation) { model.press("app-switcher") },
+        DeviceControlItem(id: "keyboard", title: "Keyboard", symbol: "keyboard", priority: 2, group: .navigation) {
           showsKeyboard = true
           keyboardFocused = true
         },
       ]
     }
-    // A build next to the device's own keys is one slip away: while
-    // controlling, the app's actions are in More or on the folded half.
     items += [
-      action("rotate", "Rotate", "rectangle.landscape.rotate", busy: actions.isRunning(.rotate), priority: 5) {
+      action("rotate", "Rotate", "rectangle.landscape.rotate", busy: actions.isRunning(.rotate), extraDisabled: unavailable, priority: 5, group: .device) {
         actions.rotate(pictureIsWide: model.posture?.pictureIsWide ?? (model.contentPixelSize.width > model.contentPixelSize.height))
       },
-      action("build", "Build", "hammer", busy: actions.isRunning(.build), priority: 2, inBar: !controlling, hint: "Builds the lane's app and opens it.") {
+      action("build", "Build", "hammer", busy: actions.isRunning(.build), extraDisabled: model.starting, priority: 2, inBar: !controlling, group: .device, hint: "Builds the lane's app and opens it.") {
         actions.buildAndRun()
       },
-      action("relaunch", "Relaunch", "arrow.clockwise", busy: actions.isRunning(.relaunch), priority: 3, inBar: !controlling, hint: "Closes the app in front and opens it again.") {
+      action("relaunch", "Relaunch", "arrow.clockwise", busy: actions.isRunning(.relaunch), extraDisabled: unavailable, priority: 3, inBar: !controlling, group: .device, hint: "Closes the app in front and opens it again.") {
         actions.relaunch()
       },
     ]
-    if syncService.supportsAppleDeviceControl(laneId: laneId) {
-      items.append(DeviceControlItem(
-        id: "inspect", title: "Inspect", symbol: "viewfinder",
-        dimmed: !canInspect, priority: 4, inBar: !controlling,
-        hint: "Freezes the picture so you can pick an element and add it to the chat",
-        identifier: "AppleViewer.Inspect"
-      ) {
-        if canInspect { beginInspect() } else { stageTouch.flashHint("Inspect needs the live picture.", haptic: .warning) }
-      })
-    }
-    items.append(action("log", "App log", "text.alignleft", priority: 6, inBar: false) { showsLog = true })
+    let inspectReason = inspectBlocker
+    items.append(DeviceControlItem(
+      id: "inspect", title: "Inspect", symbol: "viewfinder",
+      dimmed: inspectReason != nil, priority: 4, inBar: !controlling, group: .inspect,
+      hint: inspectReason ?? "Freezes the picture so you can pick an element and add it to the chat",
+      identifier: "AppleViewer.Inspect"
+    ) {
+      if canInspect {
+        beginInspect()
+      } else {
+        stageTouch.flashHint(inspectReason ?? "Inspect needs the live picture.", haptic: .warning)
+      }
+    })
+    items.append(action("log", "App log", "text.alignleft", extraDisabled: unavailable, priority: 6, inBar: false, group: .inspect) { showsLog = true })
     return items
   }
 
@@ -621,13 +903,14 @@ struct AppleDeviceViewer: View {
   /// it. When that is missing, the tap says why.
   private func action(
     _ id: String, _ title: String, _ symbol: String,
-    busy: Bool = false, priority: Int, inBar: Bool = true, hint: String = "",
+    busy: Bool = false, extraDisabled: Bool = false, priority: Int, inBar: Bool = true,
+    group: DeviceControlGroup = .device, hint: String = "",
     run: @escaping () -> Void
   ) -> DeviceControlItem {
-    let blocker = model.actionBlocker
+    let blocker = model.actionBlocker ?? (extraDisabled ? "\(deviceName) is off." : nil)
     return DeviceControlItem(
       id: id, title: title, symbol: symbol,
-      dimmed: blocker != nil, busy: busy, priority: priority, inBar: inBar, hint: blocker ?? hint
+      dimmed: blocker != nil, busy: busy, priority: priority, inBar: inBar, group: group, hint: blocker ?? hint
     ) {
       if let blocker { stageTouch.flashHint(blocker, haptic: .warning) } else { run() }
     }
@@ -659,7 +942,7 @@ struct AppleDeviceViewer: View {
   /// how the picture is shown, and Close.
   @ViewBuilder
   private var moreMenu: some View {
-    let blocked = model.actionBlocker != nil
+    let blocked = model.actionBlocker != nil || model.deviceOff || model.starting
     Section(menuTitle) {
       if let line = model.actionBlocker ?? appleDeviceOwnerLabel(model.status?.owner).map({ "Used by \($0)" }) {
         Text(line)
@@ -705,7 +988,7 @@ struct AppleDeviceViewer: View {
         }
       }
       if syncService.supportsDeviceRecording(.apple, laneId: laneId) {
-        let recording = model.status?.recording?.active == true
+        let recording = isRecording
         Button(recording ? "Stop recording" : "Record screen", systemImage: recording ? "stop.circle" : "record.circle") {
           actions.setRecording(!recording)
         }
@@ -734,6 +1017,9 @@ struct AppleDeviceViewer: View {
       }
     }
     Section {
+      if model.deviceOff, model.canStart, !model.starting {
+        Button("Start simulator", systemImage: "play.fill") { Task { await model.startDevice() } }
+      }
       if model.health.offersReconnect {
         Button("Reconnect", systemImage: "arrow.clockwise") { Task { await model.reconnect() } }
       }
@@ -748,8 +1034,7 @@ struct AppleDeviceViewer: View {
   }
 
   private var menuTitle: String {
-    let name = model.status?.device?.name ?? "Simulator"
-    return model.machineName.map { "\(name) on \($0)" } ?? name
+    model.machineName.map { "\(deviceName) on \($0)" } ?? deviceName
   }
 
   private func close() {
@@ -766,7 +1051,24 @@ struct AppleDeviceViewer: View {
   private var canInspect: Bool {
     inspect == nil
       && model.health.phase == .streaming
+      && !model.deviceOff
+      && !model.starting
       && syncService.supportsAppleDeviceControl(laneId: laneId)
+  }
+
+  /// Why Inspect is currently disabled, or nil when available (including in
+  /// debug preview fixtures so the 3×2 grid matches live layout).
+  private var inspectBlocker: String? {
+    #if DEBUG
+    if preview != nil { return model.deviceOff ? "\(deviceName) is off." : nil }
+    #endif
+    if model.starting { return "Starting \(deviceName)…" }
+    if model.deviceOff { return "\(deviceName) is off." }
+    if !syncService.supportsAppleDeviceControl(laneId: laneId) {
+      return model.actionBlocker ?? "Inspect isn't available on this connection."
+    }
+    if model.health.phase != .streaming { return "Inspect needs the live picture." }
+    return nil
   }
 
   /// Freezes the live picture, then stops the stream: one still and the element
@@ -797,12 +1099,6 @@ struct AppleDeviceViewer: View {
       return
     }
     Task { await model.start() }
-  }
-
-  private func statusOverlay(_ message: String) -> some View {
-    LiveStageStatusCard(message: message, health: model.health, onReconnect: { Task { await model.reconnect() } }) {
-      EmptyView()
-    }
   }
 }
 
@@ -858,6 +1154,7 @@ private struct SimulatorTouchSurface: View {
   let rect: CGRect
   let rotation: AppleDisplayRotation
   let mark: (CGPoint) -> Void
+  @Environment(\.scenePhase) private var scenePhase
   @State private var contacts = Contacts()
 
   private final class Contacts {
@@ -896,6 +1193,12 @@ private struct SimulatorTouchSurface: View {
     )
     .onChange(of: rect) { _, _ in finish() }
     .onChange(of: rotation) { _, _ in finish() }
+    .onChange(of: scenePhase) { _, phase in
+      if phase != .active {
+        finish()
+        contacts.blocked.removeAll()
+      }
+    }
     .onDisappear { finish() }
   }
 
