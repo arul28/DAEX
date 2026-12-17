@@ -4965,19 +4965,22 @@ export function createCtoOperatorTools(deps: CtoOperatorToolDeps): CtoOperatorTo
 
   defineLazyTool(tools, "handoffChatToModel", () => core({
     description:
-      "Hand a chat to a different model. `brief` writes a summary and starts a fresh thread (any lane in the project); "
-      + "`fork` carries the full transcript and must stay in the source lane. "
+      "Hand a chat to a different model or lane. `brief` writes a summary and starts a fresh thread; "
+      + "`fork` carries the full transcript (the provider's native fork on the same provider and lane, "
+      + "transcript replay when switching provider or lane). Both accept targetLaneId (any active lane in the project) "
+      + "and throughTurnId (cut off later turns). "
       + "For a handoff that should fire on its own later — a usage limit, a failed turn — save an automation rule "
       + "with a `handoff` action instead of calling this now.",
     inputSchema: z.object({
       sessionId: z.string().min(1).describe("Chat to hand off."),
       targetModelId: z.string().min(1).describe("Full modelId to hand off to. Resolve the user's model name first."),
       mode: z.enum(["brief", "fork"]).optional().default("brief"),
-      targetLaneId: z.string().optional().describe("Lane for the new chat. brief only; fork stays in the source lane."),
+      targetLaneId: z.string().optional().describe("Lane for the new chat: any active lane in the project. Omitted keeps the source lane."),
+      throughTurnId: z.string().optional().describe("Keep the conversation through this finished turn and drop later ones."),
       handoffNote: z.string().max(4000).optional().describe("Extra context appended to the handoff prompt."),
       reasoningEffort: z.string().optional(),
     }),
-    execute: async ({ sessionId, targetModelId, mode, targetLaneId, handoffNote, reasoningEffort }) => {
+    execute: async ({ sessionId, targetModelId, mode, targetLaneId, throughTurnId, handoffNote, reasoningEffort }) => {
       const handoff = deps.handoffSession;
       if (!handoff) return unavailable("Chat handoff");
       const outcome = await attempt(() => handoff({
@@ -4985,6 +4988,7 @@ export function createCtoOperatorTools(deps: CtoOperatorToolDeps): CtoOperatorTo
         targetModelId,
         mode,
         ...(targetLaneId?.trim() ? { targetLaneId: targetLaneId.trim() } : {}),
+        ...(throughTurnId?.trim() ? { throughTurnId: throughTurnId.trim() } : {}),
         ...(handoffNote?.trim() ? { handoffNote: handoffNote.trim() } : {}),
         ...(reasoningEffort?.trim() ? { reasoningEffort: reasoningEffort.trim() } : {}),
       }));
