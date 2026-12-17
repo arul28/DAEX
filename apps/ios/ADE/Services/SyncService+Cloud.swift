@@ -751,6 +751,9 @@ struct CloudPhonePromoUse: Decodable, Equatable {
     state == "refused" ? nil : PromoRewardWords(credits: words?.number(milli), paid: state == "paid")
   }
 
+  /// The state is part of it: a page still showing "waiting" never hides that the code paid.
+  var noticeKey: String { "\(code):\(state)" }
+
   /// Why a refused code can't pay (`cloudPromoNotice`, adeCloud.ts).
   static let refusal = "Your computer already got free credits"
 }

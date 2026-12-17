@@ -21,8 +21,17 @@ import { showInviteAddedToast, showPromoToast } from "./CloudInvite";
  *
  * It also says, once, where the account's promo code stands: a code from an
  * ad's link is added on the server during sign-up, so this may be the first
- * this computer hears of it, and the credits land later ("+300 credits").
+ * this computer hears of it, and the credits land later ("+300 credits"). A
+ * page that already shows it in view says it instead (`promoInView.ts`).
  */
+const PAGE_SETTLE_MS = 400;
+/** A DAEX Cloud page that doesn't open in this long (no connection) no longer holds the toast back. */
+const PAGE_OPEN_MS = 10_000;
+
+/** Started on, or gone to, the DAEX Cloud page while it still loads. */
+const cloudPageOpening = () =>
+  /\/settings\?(.*&)?tab=ade-cloud(&|$)/.test(window.location.href) && !document.getElementById("ade-cloud-dashboard");
+
 export function PendingInviteRedeemer() {
   const code = usePendingInviteCode();
   const account = useCloudAccount();
@@ -35,8 +44,20 @@ export function PendingInviteRedeemer() {
     const said = promoNotice(referral.code, promo.code);
     if (said === promo.state) return;
     // Paid before this computer ever heard of it: old news, the balance shows it.
-    if (promo.state === "paid" && said !== "pending") notePromo(referral.code, promo.code, "paid");
-    else showPromoToast(promo, referral.code, cloudUnitWords(account).scale);
+    if (promo.state === "paid" && said !== "pending") {
+      notePromo(referral.code, promo.code, "paid");
+      return;
+    }
+    // The page that says it may still be loading: look a moment after it has.
+    const since = Date.now();
+    let opening = cloudPageOpening();
+    let timer = window.setTimeout(function say() {
+      if (opening && Date.now() - since < PAGE_OPEN_MS) {
+        opening = cloudPageOpening();
+        timer = window.setTimeout(say, PAGE_SETTLE_MS);
+      } else showPromoToast(promo, referral.code, cloudUnitWords(account).scale);
+    }, PAGE_SETTLE_MS);
+    return () => window.clearTimeout(timer);
   }, [account]);
 
   useEffect(() => {
@@ -76,7 +97,10 @@ export function PendingInviteRedeemer() {
         clearPendingInvite();
         if (outcome.ok) {
           captureInviteAnalytics({ action: "invite_code_entered", outcome: "accepted_at_sign_in" });
-          showInviteAddedToast({ rewarded: outcome.rewarded, referral: outcome.referral, rewardMilli: outcome.referral?.rewardMilli ?? referral.rewardMilli, noun, scale });
+          const added = outcome.referral;
+          if (!added?.promo) showInviteAddedToast({ rewarded: outcome.rewarded, referral: added, rewardMilli: added?.rewardMilli ?? referral.rewardMilli, noun, scale });
+          // The account read above says where a promo code stands. One that paid at once is news, not an old balance.
+          else if (added.promo.state === "paid") notePromo(added.code, added.promo.code, "pending");
         } else {
           captureInviteAnalytics({ action: "invite_code_entered", outcome: `refused_at_sign_in_${outcome.reason}` });
           if (isPromo) notePromo(referral.code, code, "not_added");

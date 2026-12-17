@@ -14,6 +14,7 @@ import { refreshCloudAccount } from "../../../state/cloudAccountStore";
 import { captureInviteAnalytics } from "../../../lib/invitePill";
 import { clearPendingInvite } from "../../../lib/pendingInvite";
 import { notePromo } from "../../../lib/promoNotices";
+import { promoIsInView, promoToastId, usePromoInView } from "../../../lib/promoInView";
 import { isAdeAvailable } from "../../../lib/adeAvailability";
 import { GiftMark, PromoCode, PromoReward } from "../../ui/PromoReward";
 import { showToast } from "../../app/toast/toastStore";
@@ -21,12 +22,15 @@ import "./cloudDashboard.css";
 import { cloudUnitWords } from "../../../../shared/cloudUnitWords";
 import { BRAND } from "../../../../shared/brand";
 
-/** The toast for where an account's promo code stands; kept as said, so `PendingInviteRedeemer` doesn't say it again. */
+/** Says where an account's promo code stands, unless the page in view already does; kept as said either way. */
 export function showPromoToast(promo: CloudPromoUse, accountCode: string, scale: number) {
   notePromo(accountCode, promo.code, promo.state);
+  if (promoIsInView(promo)) return;
+  const id = promoToastId(promo);
   const { title, when } = cloudPromoNotice(promo, formatCloudHours(promo.milli, scale));
-  if (promo.state === "refused") showToast({ tone: "info", title });
+  if (promo.state === "refused") showToast({ id, tone: "info", title });
   else showToast({
+    id,
     tone: "accent",
     icon: <GiftMark />,
     title,
@@ -34,7 +38,7 @@ export function showPromoToast(promo: CloudPromoUse, accountCode: string, scale:
   });
 }
 
-/** The toast for a code this account just took (the Settings box, or the code held at sign-in). */
+/** The toast for a friend's invite this account just took (the code box, or the code held at sign-in). */
 export function showInviteAddedToast({ rewarded, referral, rewardMilli, noun, scale }: {
   rewarded: boolean;
   /** The referral after the redeem: a repeat of an invite paid earlier is `rewarded` here, not in `rewarded`. */
@@ -43,10 +47,6 @@ export function showInviteAddedToast({ rewarded, referral, rewardMilli, noun, sc
   noun: "credits";
   scale: number;
 }) {
-  if (referral?.promo) {
-    showPromoToast(referral.promo, referral.code, scale);
-    return;
-  }
   const reward = formatCloudHours(rewardMilli || CLOUD_REFERRAL_REWARD_MILLI, scale);
   const state = rewarded ? "rewarded" : referral?.referredState;
   if (state === "rewarded") {
@@ -67,10 +67,15 @@ function referredStateLine(referral: CloudReferralSummary, reward: string, noun:
 
 /** An account's promo code: its reward (waiting for a first DAEX Cloud use, or paid), or one plain line on why it can't pay. */
 export function AccountPromo({ promo, scale }: { promo: CloudPromoUse; scale: number }) {
+  const ref = usePromoInView<HTMLDivElement>(promo);
   const words = cloudPromoNotice(promo, formatCloudHours(promo.milli, scale));
-  return promo.state === "refused"
-    ? <p className="adecd-invite-note" data-promo="refused">{words.title}</p>
-    : <PromoReward code={promo.code} words={words} />;
+  return (
+    <div ref={ref}>
+      {promo.state === "refused"
+        ? <p className="adecd-invite-note" data-promo="refused">{words.title}</p>
+        : <PromoReward code={promo.code} words={words} />}
+    </div>
+  );
 }
 
 /**
@@ -95,9 +100,12 @@ export function InviteCodeBox({
   const [code, setCode] = useState(initialCode);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [promo, setPromo] = useState<CloudPromoUse | null>(null);
   const redeem = window.ade?.cloud?.redeemInvite;
   // A surface without the call (a stand-in member is truthy): no box.
   if (!isAdeAvailable(redeem)) return null;
+  // Taken: the reward stands where the box was, so it needs no toast.
+  if (promo) return <AccountPromo promo={promo} scale={scale} />;
   const submit = async () => {
     const value = code.trim();
     if (!value || busy) return;
@@ -109,7 +117,10 @@ export function InviteCodeBox({
         // A code held for after sign-in is spent: `PendingInviteRedeemer` must not try it again.
         clearPendingInvite();
         captureInviteAnalytics({ action: "invite_code_entered", outcome: "accepted" });
-        showInviteAddedToast({ rewarded: outcome.rewarded, referral: outcome.referral, rewardMilli: outcome.referral?.rewardMilli, noun, scale });
+        if (outcome.referral?.promo) {
+          notePromo(outcome.referral.code, outcome.referral.promo.code, outcome.referral.promo.state);
+          setPromo(outcome.referral.promo);
+        } else showInviteAddedToast({ rewarded: outcome.rewarded, referral: outcome.referral, rewardMilli: outcome.referral?.rewardMilli, noun, scale });
         onDone?.(outcome.referral);
       } else {
         captureInviteAnalytics({ action: "invite_code_entered", outcome: `refused_${outcome.reason}` });
@@ -238,6 +249,8 @@ export function CloudInviteCard({ account, onChanged }: { account: CloudAccountS
  */
 export function AccountInviteFact({ account, inviteParam }: { account: CloudAccountState | null; inviteParam: string | null }) {
   const [done, setDone] = useState(false);
+  /** A promo code was just entered here: its answer stays, also when it paid at once. */
+  const [promoEntered, setPromoEntered] = useState(false);
   const referral = cloudReferralOf(account);
   const { noun, scale } = cloudUnitWords(account);
   if (!referral || done) return null;
@@ -245,7 +258,7 @@ export function AccountInviteFact({ account, inviteParam }: { account: CloudAcco
   const { promo } = referral;
   const canTake = referral.canEnterCode && !referral.hasReferrer && !promo;
   // An invite link opened here on an account that can't take one gets a line saying why, not nothing.
-  if (!canTake && !inviteParam && promo?.state !== "pending") return null;
+  if (!canTake && !inviteParam && !promoEntered && promo?.state !== "pending") return null;
   return (
     <div className="ade-acct-fact" id="account-invite" data-settings-anchor="account-invite">
       <dt><Gift size={13} weight="bold" />{promo ? "Promo code" : "Promo or invite code"}</dt>
@@ -257,7 +270,7 @@ export function AccountInviteFact({ account, inviteParam }: { account: CloudAcco
               ? referredStateLine(referral, reward, noun)
               : "Codes are for new accounts"}
         </span>}
-        {canTake ? <InviteCodeBox key={inviteParam ?? ""} initialCode={inviteParam ?? ""} onDone={(after) => { refreshCloudAccount(); if (!after?.promo) setDone(true); }} noun={noun} scale={scale} /> : null}
+        {canTake ? <InviteCodeBox key={inviteParam ?? ""} initialCode={inviteParam ?? ""} onDone={(after) => { refreshCloudAccount(); if (after?.promo) setPromoEntered(true); else setDone(true); }} noun={noun} scale={scale} /> : null}
       </dd>
     </div>
   );

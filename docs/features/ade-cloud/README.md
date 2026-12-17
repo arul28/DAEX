@@ -1891,6 +1891,9 @@ All server-enforced (`referrals.ts`, `freePlan.ts`, `freePlanGithub.ts`).
     rules limit repeat accounts.
   - Switching a code off or reaching its cap stops new uses; an accepted
     code still pays.
+  - It is said once: while a page shows where the code stands in view (the
+    card, or the bonus credits line once paid), the same toast stays away or
+    closes (`promoInView.ts`; `PromoInView` on iPhone).
   - Every surface says it in at most two short lines (`promoRewardWords`,
     `PromoRewardWords` on iPhone): "300 free credits" with the code, "Added on
     your first cloud use"; once paid, only "300 free credits added". Before

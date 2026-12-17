@@ -299,6 +299,7 @@ struct CloudHero: View {
               .font(.subheadline.weight(.medium))
               .foregroundStyle(CloudBrandColor.skyText)
               .fixedSize(horizontal: false, vertical: true)
+              .saysPromo(account.referral?.promo?.state == "paid" ? account.referral?.promo?.noticeKey : nil)
           }
           CloudPromoWaiting(account: account, words: words)
         } else {
@@ -486,6 +487,8 @@ struct CloudHero: View {
           }
         }
         .padding(.top, 2)
+        // Paid: the bonus credits line says it.
+        .saysPromo(facts.contains { $0.tone == .lamp } && account.referral?.promo?.state == "paid" ? account.referral?.promo?.noticeKey : nil)
       }
       CloudPromoWaiting(account: account, words: words)
         .padding(.vertical, 4)
@@ -1346,14 +1349,17 @@ struct CloudPromoState: View {
   let words: CloudBalanceWords?
 
   var body: some View {
-    if let reward = promo.reward(words) {
-      PromoRewardCard(code: promo.code, words: reward)
-    } else {
-      Text(CloudPhonePromoUse.refusal)
-        .font(.system(size: 12.5))
-        .foregroundStyle(ADEColor.textSecondary)
-        .fixedSize(horizontal: false, vertical: true)
+    Group {
+      if let reward = promo.reward(words) {
+        PromoRewardCard(code: promo.code, words: reward)
+      } else {
+        Text(CloudPhonePromoUse.refusal)
+          .font(.system(size: 12.5))
+          .foregroundStyle(ADEColor.textSecondary)
+          .fixedSize(horizontal: false, vertical: true)
+      }
     }
+    .saysPromo(promo.noticeKey)
   }
 }
 
@@ -1365,6 +1371,7 @@ struct CloudPromoWaiting: View {
   var body: some View {
     if let promo = account.referral?.promo, promo.state == "pending", let reward = promo.reward(words) {
       PromoRewardCard(code: promo.code, words: reward, tint: CloudBrandColor.lamp, text: CloudBrandColor.skyText, text2: CloudBrandColor.skyText2)
+        .saysPromo(promo.noticeKey)
     }
   }
 }
@@ -1719,9 +1726,9 @@ extension ADEToastMessage {
     }
     if let promo = outcome.referral?.promo {
       guard let reward = promo.reward(outcome.words) else {
-        return ADEToastMessage(text: CloudPhonePromoUse.refusal, kind: .info)
+        return ADEToastMessage(text: CloudPhonePromoUse.refusal, kind: .info, promoKey: promo.noticeKey)
       }
-      return ADEToastMessage(text: reward.title, detail: reward.when, giftCode: promo.code)
+      return ADEToastMessage(text: reward.title, detail: reward.when, giftCode: promo.code, promoKey: promo.noticeKey)
     }
     switch outcome.rewardState {
     case "rewarded":

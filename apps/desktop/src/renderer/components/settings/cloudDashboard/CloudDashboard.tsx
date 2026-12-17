@@ -62,6 +62,7 @@ import { CloudMacExplainer } from "./CloudMacExplainer";
 import { CloudMacRowNote } from "./CloudMacRowNote";
 import { CloudSignIns } from "./CloudSignIns";
 import { AccountPromo, CloudInviteCard } from "./CloudInvite";
+import { usePromoInView } from "../../../lib/promoInView";
 import { CloudFreeModelsCard } from "./CloudFreeModelsCard";
 import { useHasOwnComputer, useOwnWebComputers } from "../../../state/ownComputers";
 import { useWebMachines } from "../../../webclient/workspace/WebWorkspaceContext";
@@ -93,7 +94,7 @@ import { cloudLanePendingPower, useCloudLanePendingVersion } from "../../cloudLa
 import { BRAND } from "../../../../shared/brand";
 import { keepCardInViewWhileSettling } from "../../../lib/settingsAnchorLanding";
 
-/** The dashboard's element id. */
+/** The dashboard's element id; also looked up by `PendingInviteRedeemer`, which must not load this page. */
 export const CLOUD_DASHBOARD_ID = "ade-cloud-dashboard";
 
 const NO_MACHINES: CloudLaneMachine[] = [];
@@ -478,6 +479,8 @@ function CloudHero({
   const earned = cloudEarnedHoursOf(account).leftMilli;
   const promo = cloudReferralOf(account)?.promo;
   const promoWaiting = promo?.state === "pending" ? promo : null;
+  // Paid: the bonus credits line says it, so no toast repeats it.
+  const bonusRef = usePromoInView<HTMLLIElement>(earned > 0 && promo?.state === "paid" ? promo : null);
   const hoursPct = hours.includedMilli > 0 ? (hours.leftMilli / hours.includedMilli) * 100 : 0;
   // Small is free unless the account's catalog rates it (Free, sponsored cards off): then its time left shows too.
   const smallRateMilli = cloudSmallRateMilli(catalog);
@@ -577,7 +580,7 @@ function CloudHero({
             {githubLine && !noGithub ? <li data-tone="warn">{githubLine} <button type="button" className="adecd-linkish" onClick={toPlans}>See how</button></li> : null}
             {worth || forecast ? <li>{[worth, forecast].filter(Boolean).join(" ")}</li> : null}
             {/* No GitHub yet: bonus credits run computers first (the "when" line says so). */}
-            {earned > 0 ? <li data-tone="lamp">{`${words.num(earned)} bonus ${words.noun}${noGithub ? "" : ", used after your plan's"}. They never expire.`}</li> : null}
+            {earned > 0 ? <li ref={bonusRef} data-tone="lamp">{`${words.num(earned)} bonus ${words.noun}${noGithub ? "" : ", used after your plan's"}. They never expire.`}</li> : null}
             {promoWaiting ? <li className="adecd-hero-reward"><AccountPromo promo={promoWaiting} scale={words.scale} /></li> : null}
             {/* What happens at zero: one line, with the same link the old card had. */}
             <li className="adecd-hero-when" data-on={keepsGoing || undefined}>

@@ -311,6 +311,8 @@ enum CloudPreviews {
       return AnyView(PromoToastFixture(outcome: outcome))
     }
     if parts.first == "page" {
+      // The toast arrives too, as it does in the app: the page that says it in view replaces it.
+      let arrival = CloudPhoneInviteOutcome(ok: true, rewarded: nil, referral: box, reason: nil, message: nil, words: words)
       return AnyView(NavigationStack {
         CloudDashboardScreen(store: CloudPaneStore(
           syncService: sync,
@@ -319,7 +321,7 @@ enum CloudPreviews {
           signIns: signInsFixture(),
           now: fixtureNow
         ), onClose: nil, pushes: true)
-      })
+      }.modifier(PromoToastOnOpen(outcome: arrival)))
     }
     return AnyView(NavigationStack {
       ScrollView {
@@ -336,6 +338,19 @@ enum CloudPreviews {
       .navigationTitle(Brand.cloudName)
       .navigationBarTitleDisplayMode(.inline)
     })
+  }
+
+  private struct PromoToastOnOpen: ViewModifier {
+    let outcome: CloudPhoneInviteOutcome
+    @State private var toast: ADEToastMessage?
+    func body(content: Content) -> some View {
+      content
+        .adeToast($toast, bottomInset: 66)
+        .task {
+          try? await Task.sleep(for: .seconds(2))
+          toast = .inviteAtSignIn(outcome)
+        }
+    }
   }
 
   private struct PromoToastFixture: View {
