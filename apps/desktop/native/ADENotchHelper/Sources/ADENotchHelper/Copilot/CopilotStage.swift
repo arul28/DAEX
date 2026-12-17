@@ -142,10 +142,10 @@ final class CopilotStage {
         case let .inspect(id, at):
             let send = send
             DispatchQueue.global(qos: .userInteractive).async { send(.result(id: id, fields: CopilotEyes.inspect(at))) }
-        case let .look(id, displayId, maxSide, path):
+        case let .look(id, displayId, maxSide, path, ocrPath):
             let send = send
             Task.detached(priority: .userInitiated) {
-                switch await CopilotEyes.look(displayId: displayId, maxSide: maxSide, path: path) {
+                switch await CopilotEyes.look(displayId: displayId, maxSide: maxSide, path: path, ocrPath: ocrPath) {
                 case let .success(fields): send(.result(id: id, fields: fields))
                 case let .failure(.code(code)): send(.failed(id: id, code: code))
                 }

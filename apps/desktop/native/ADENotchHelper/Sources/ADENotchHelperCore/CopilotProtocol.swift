@@ -51,7 +51,7 @@ public enum CopilotCommand: Equatable, Sendable {
     case act(id: String, epoch: UInt64, CopilotAct)
     /// What is under a point, or (nil) what has the keyboard.
     case inspect(id: String, at: CGPoint?)
-    case look(id: String, displayId: UInt32?, maxSide: Int, path: String)
+    case look(id: String, displayId: UInt32?, maxSide: Int, path: String, ocrPath: String? = nil)
     case displays(id: String)
     case quit
 
@@ -106,7 +106,9 @@ public enum CopilotCommand: Equatable, Sendable {
         case "inspect": return id.map { .inspect(id: $0, at: point(d)) }
         case "look":
             guard let id, let path = d["path"] as? String, path.hasPrefix("/") else { return nil }
-            return .look(id: id, displayId: display(d), maxSide: Int(min(max(number(d["maxSide"]) ?? 1_568, 320), 8_192)), path: path)
+            let rawOcrPath = d["ocrPath"] as? String
+            let ocrPath = (rawOcrPath != nil && rawOcrPath!.hasPrefix("/")) ? rawOcrPath : nil
+            return .look(id: id, displayId: display(d), maxSide: Int(min(max(number(d["maxSide"]) ?? 1_568, 320), 8_192)), path: path, ocrPath: ocrPath)
         case "displays": return id.map { .displays(id: $0) }
         case "quit": return .quit
         default: return nil

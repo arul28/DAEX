@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -450,6 +450,82 @@ describe("what screen control may do", () => {
     expect(lastTakeOverArgs.at(-1)?.quiet).toBe(true);
     service.stop(call, { person: true });
     expect(holds).toHaveLength(0);
+  });
+
+  it("runs OCR at native resolution on ultrawide displays while keeping the 1568 model image and persisting look PNGs past stop", async () => {
+    let ultrawideNative!: FakeNative;
+    const ocrPaths: string[] = [];
+    const customService = createCopilotService({
+      holds: {
+        takeOver: () => ({ holdId: "h0", kind: "screen", chatSessionId: SCOUT, laneId: null, origin: "person" } as unknown as ToolHold),
+        handBack: () => null,
+        list: () => [],
+      },
+      isScout: (chat) => chat.startsWith("scout"),
+      inputOrigin: () => ({ clientId: "desk", local: true }),
+      cloud: false,
+      platform: "darwin",
+      startNative: async (handlers) => {
+        ultrawideNative = new FakeNative(handlers);
+        const origAsk = ultrawideNative.ask.bind(ultrawideNative);
+        ultrawideNative.ask = async (command) => {
+          if (command.type === "look") {
+            ultrawideNative.sent.push(command);
+            const maxSide = Number(command.maxSide ?? 1_568);
+            const scale = Math.min(1, maxSide / 5_120);
+            const imageWidth = Math.round(5_120 * scale);
+            const imageHeight = Math.round(1_440 * scale);
+            writeFileSync(String(command.path), `png-${imageWidth}x${imageHeight}`);
+            const ocrPath = typeof command.ocrPath === "string" ? command.ocrPath : null;
+            if (ocrPath) {
+              writeFileSync(ocrPath, "png-5120x1440");
+              return {
+                ok: true, displayId: 1, imageWidth, imageHeight,
+                ocrImageWidth: 5_120, ocrImageHeight: 1_440,
+                x: 0, y: 0, width: 5_120, height: 1_440,
+              };
+            }
+            return { ok: true, displayId: 1, imageWidth, imageHeight, x: 0, y: 0, width: 5_120, height: 1_440 };
+          }
+          return origAsk(command);
+        };
+        return ultrawideNative;
+      },
+      ocr: async (file) => {
+        ocrPaths.push(file);
+        return {
+          ok: true,
+          available: true,
+          ocrMs: 2,
+          imgW: 5_120,
+          imgH: 1_440,
+          boxes: [{ text: "Deploy", cx: 2_560, cy: 720, w: 320, h: 64, confidence: 0.99 }],
+        };
+      },
+    });
+    customService.noteTurnStarted(SCOUT);
+    const call = { chatSessionId: SCOUT };
+    let lookPath = "";
+    try {
+      await customService.start(call, { mode: "teach" });
+      const look = await customService.look(call, {});
+      lookPath = look.screenshotPath;
+      // Model-facing screenshot stays capped at 1568, while OCR ran on native 5120x1440 and projected back.
+      expect(look.width).toBe(1_568);
+      expect(look.height).toBe(441);
+      expect(look.textsRead).toBe(true);
+      expect(look.texts).toContainEqual({ text: "Deploy", x: 784, y: 221, width: 98, height: 20 });
+      // Single capture produces both the 1568 model image and the native 5120x1440 OCR image.
+      expect(ultrawideNative.sent.filter((c) => c.type === "look").map((c) => c.maxSide)).toEqual([1_568]);
+      expect(ocrPaths).toHaveLength(1);
+      expect(existsSync(ocrPaths[0]!)).toBe(false);
+
+      customService.stop(call);
+      expect(existsSync(look.screenshotPath)).toBe(true);
+    } finally {
+      customService.dispose();
+      if (lookPath) rmSync(path.dirname(lookPath), { recursive: true, force: true });
+    }
   });
 });
 
