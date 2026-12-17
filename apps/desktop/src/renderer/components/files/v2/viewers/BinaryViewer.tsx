@@ -7,9 +7,7 @@ import { formatBytes } from "../../../../../shared/formatting";
 import { runPathActionHere } from "../../pathOnThisComputer";
 import {
   basenameOfPath,
-  downloadWorkspaceFile,
-  showDownloadErrorToast,
-  showDownloadSavedToast,
+  runWorkspaceDownload,
 } from "../fileTransfer";
 
 /** Fallback for unpreviewable binary files — offers Download (everywhere) and Reveal (local). */
@@ -25,13 +23,14 @@ export function BinaryViewer({ files, workspaceId, rootPath, pathPin, tab, conte
   };
   const downloadFile = async () => {
     if (downloading) return;
-    const fileName = basenameOfPath(tab.path, tab.title);
     setDownloading(true);
     try {
-      const result = await downloadWorkspaceFile({ files, workspaceId, path: tab.path, fileName });
-      if (!result.canceled) showDownloadSavedToast(result);
-    } catch (error) {
-      showDownloadErrorToast(fileName, error);
+      await runWorkspaceDownload({
+        files,
+        workspaceId,
+        path: tab.path,
+        fileName: basenameOfPath(tab.path, tab.title),
+      });
     } finally {
       setDownloading(false);
     }

@@ -1,7 +1,6 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { once } from "node:events";
 import type { IpcMain, IpcMainInvokeEvent } from "electron";
 import { app, BrowserWindow, dialog, shell } from "electron";
 import { IPC } from "../../../shared/ipc";
@@ -38,13 +37,10 @@ type ActiveLocalSave = {
  */
 export function sanitizeLocalSaveFileName(raw: unknown, fallback = "download"): string {
   const input = typeof raw === "string" ? raw : "";
-  // Take only the last path segment across both POSIX and Windows separators.
   const segments = input.split(/[\\/]+/).filter(Boolean);
   const last = segments.length > 0 ? segments[segments.length - 1]! : "";
-  // Strip control characters and Windows-illegal filename characters.
   // eslint-disable-next-line no-control-regex
   let cleaned = last.replace(/[\x00-\x1f\x7f<>:"/\\|?*]/g, "_").trim();
-  // Windows rejects trailing spaces and trailing dots on filenames.
   cleaned = cleaned.replace(/[. ]+$/g, "");
   if (!cleaned || cleaned === "." || cleaned === "..") {
     return fallback;
@@ -55,7 +51,10 @@ export function sanitizeLocalSaveFileName(raw: unknown, fallback = "download"): 
   if (cleaned.length > 200) {
     const extIdx = cleaned.lastIndexOf(".");
     const ext = extIdx > 0 && cleaned.length - extIdx <= 20 ? cleaned.slice(extIdx) : "";
-    cleaned = `${cleaned.slice(0, 200 - ext.length)}${ext}`;
+    cleaned = `${cleaned.slice(0, 200 - ext.length)}${ext}`.replace(/[. ]+$/g, "");
+    if (!cleaned || cleaned === "." || cleaned === "..") {
+      return fallback;
+    }
   }
   return cleaned;
 }
@@ -65,18 +64,39 @@ function unlinkQuietly(filePath: string): Promise<void> {
 }
 
 async function closeStreamQuietly(save: ActiveLocalSave): Promise<void> {
-  if (save.closed) return;
   save.closed = true;
-  if (!save.stream.closed && !save.stream.destroyed) {
-    await new Promise<void>((resolve) => {
-      save.stream.once("close", () => resolve());
+  if (save.stream.closed) return;
+  await new Promise<void>((resolve) => {
+    save.stream.once("close", () => resolve());
+    if (!save.stream.destroyed) {
       save.stream.destroy();
-    });
-  } else if (!save.stream.closed) {
-    await new Promise<void>((resolve) => {
-      save.stream.once("close", () => resolve());
-    });
-  }
+    }
+  });
+}
+
+function waitForDrain(stream: fs.WriteStream): Promise<void> {
+  return new Promise<void>((resolve, reject) => {
+    const cleanup = () => {
+      stream.off("drain", onDrain);
+      stream.off("error", onError);
+      stream.off("close", onClose);
+    };
+    const onDrain = () => {
+      cleanup();
+      resolve();
+    };
+    const onError = (err: Error) => {
+      cleanup();
+      reject(err);
+    };
+    const onClose = () => {
+      cleanup();
+      reject(new Error("The download stream closed before finishing."));
+    };
+    stream.once("drain", onDrain);
+    stream.once("error", onError);
+    stream.once("close", onClose);
+  });
 }
 
 /**
@@ -162,7 +182,7 @@ export function registerLocalFileSaveIpc(deps: {
       const win = BrowserWindow.fromWebContents(event.sender) ?? undefined;
       const options = { title, defaultPath };
       const choice = win ? await dialog.showSaveDialog(win, options) : await dialog.showSaveDialog(options);
-      if (choice.canceled || !choice.filePath) {
+      if (choice.canceled || !choice.filePath || event.sender.isDestroyed?.()) {
         return { canceled: true };
       }
 
@@ -185,7 +205,6 @@ export function registerLocalFileSaveIpc(deps: {
       stream.on("error", (err) => {
         record.streamError = err instanceof Error ? err : new Error(String(err));
       });
-      // Wait for open so an unwritable directory fails right away before reading remote bytes.
       await new Promise<void>((resolve, reject) => {
         const onOpen = () => {
           stream.off("error", onOpenError);
@@ -202,6 +221,12 @@ export function registerLocalFileSaveIpc(deps: {
         await unlinkQuietly(tempPath);
         throw err;
       });
+
+      if (event.sender.isDestroyed?.()) {
+        await closeStreamQuietly(record);
+        await unlinkQuietly(tempPath);
+        return { canceled: true };
+      }
 
       trackSender(event);
       activeSaves.set(saveId, record);
@@ -225,12 +250,7 @@ export function registerLocalFileSaveIpc(deps: {
       if (!buf.length) return;
       save.bytesWritten += buf.length;
       if (!save.stream.write(buf)) {
-        await Promise.race([
-          once(save.stream, "drain"),
-          once(save.stream, "error").then(([err]) => {
-            throw err;
-          }),
-        ]);
+        await waitForDrain(save.stream);
       }
       if (save.streamError) throw save.streamError;
     },
@@ -243,6 +263,7 @@ export function registerLocalFileSaveIpc(deps: {
       const save = getOwnedSave(event, arg?.saveId);
       activeSaves.delete(save.saveId);
       if (save.closed) {
+        await closeStreamQuietly(save);
         await unlinkQuietly(save.tempPath);
         throw new Error("This download has already ended.");
       }
@@ -253,23 +274,26 @@ export function registerLocalFileSaveIpc(deps: {
       }
 
       try {
-        await new Promise<void>((resolve, reject) => {
-          // Wait for "close" (not just "finish") so Windows releases the file
-          // handle completely before the atomic rename runs.
-          const onClose = () => {
-            save.stream.off("error", onError);
-            save.closed = true;
-            resolve();
-          };
-          const onError = (err: Error) => {
-            save.stream.off("close", onClose);
-            save.closed = true;
-            reject(err);
-          };
-          save.stream.once("close", onClose);
-          save.stream.once("error", onError);
-          save.stream.end();
-        });
+        if (!save.stream.closed) {
+          await new Promise<void>((resolve, reject) => {
+            // Wait for "close" (not just "finish") so Windows releases the file
+            // handle completely before the atomic rename runs.
+            const onClose = () => {
+              save.stream.off("error", onError);
+              save.closed = true;
+              resolve();
+            };
+            const onError = (err: Error) => {
+              save.stream.off("close", onClose);
+              reject(err);
+            };
+            save.stream.once("close", onClose);
+            save.stream.once("error", onError);
+            save.stream.end();
+          });
+        } else {
+          save.closed = true;
+        }
         await fs.promises.rename(save.tempPath, save.targetPath);
       } catch (err) {
         await closeStreamQuietly(save);

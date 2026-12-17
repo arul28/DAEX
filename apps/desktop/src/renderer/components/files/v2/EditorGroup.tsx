@@ -23,9 +23,8 @@ import { BRAND } from "../../../../shared/brand";
 import { openCopyToResourceDialog } from "./copyToResourceStore";
 import {
   basenameOfPath,
-  downloadWorkspaceFile,
-  showDownloadErrorToast,
-  showDownloadSavedToast,
+  formatTransferSourceLabel,
+  runWorkspaceDownload,
 } from "./fileTransfer";
 
 export type EditorGroupProps = {
@@ -109,20 +108,14 @@ export function EditorGroup(props: EditorGroupProps) {
   const downloadTab = useCallback(
     async (tab: EditorTab, ctx: TabWorkspaceContext) => {
       if (downloadingTabId) return;
-      const fileName = basenameOfPath(tab.path, tab.title);
       setDownloadingTabId(tab.id);
       try {
-        const result = await downloadWorkspaceFile({
+        await runWorkspaceDownload({
           files: props.files,
           workspaceId: ctx.workspaceId,
           path: tab.path,
-          fileName,
+          fileName: basenameOfPath(tab.path, tab.title),
         });
-        if (!result.canceled) {
-          showDownloadSavedToast(result);
-        }
-      } catch (err) {
-        showDownloadErrorToast(fileName, err);
       } finally {
         setDownloadingTabId((current) => (current === tab.id ? null : current));
       }
@@ -137,6 +130,7 @@ export function EditorGroup(props: EditorGroupProps) {
         sourceWorkspaceId: ctx.workspaceId,
         sourcePath: tab.path,
         isDirectory: false,
+        sourceLabel: formatTransferSourceLabel(props.files.pin),
       });
     },
     [props.files.pin],
@@ -265,7 +259,7 @@ export function EditorGroup(props: EditorGroupProps) {
       {activeTab && activeContext ? (
         <div className="flex shrink-0 items-center gap-1 border-b px-2 py-1 text-xs" style={{ borderColor: COLORS.border }}>
           <Breadcrumb path={activeTab.path} />
-          <div className="ml-auto flex items-center gap-1">
+          <div className="ml-auto flex shrink-0 items-center gap-1">
             {diffAvailable ? (
               <div className="mr-1 inline-flex items-center overflow-hidden rounded" style={{ border: `1px solid ${COLORS.border}` }}>
                 {(["edit", "diff"] as const).map((m) => {

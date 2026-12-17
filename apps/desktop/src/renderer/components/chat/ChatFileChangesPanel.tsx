@@ -22,14 +22,12 @@ import { cn } from "../ui/cn";
 import { useAgentChatApi, useChatPaneScope } from "./agentChatApi";
 import { BottomDrawerSection } from "./BottomDrawerSection";
 import { useChatRuntimeScope } from "./ChatRuntimeScope";
-import { useChatWorkspacePaths } from "./chatWorkspacePaths";
+import { resolveChatTransferTarget, useChatWorkspacePaths } from "./chatWorkspacePaths";
 import {
   basenameOfPath,
-  downloadWorkspaceFile,
+  runWorkspaceDownload,
   showDownloadErrorToast,
-  showDownloadSavedToast,
 } from "../files/v2/fileTransfer";
-import { createPinnedFilesApi } from "../files/v2/pinnedFilesApi";
 import {
   CHAT_CARD_WIDTH_CLASS,
   ChatCardDiffStat,
@@ -39,11 +37,6 @@ import {
 import { chatApiPin, withChatPin } from "./chatMachinePin";
 
 /* ── Helpers ── */
-
-function basename(filePath: string): string {
-  const normalized = filePath.replace(/\\/g, "/");
-  return normalized.split("/").pop() ?? normalized;
-}
 
 /** Lane-relative directory for `filePath`, or `null` when it sits at the root. */
 function dirname(filePath: string): string | null {
@@ -227,21 +220,19 @@ const FileChangesBrowser = React.memo(function FileChangesBrowser({
       const name = basenameOfPath(filePath);
       setDownloadingPath(filePath);
       try {
-        const resolved = await workspacePaths.resolveWorkspacePath(filePath);
-        if (resolved.kind !== "resolved") {
-          throw new Error(`Could not locate "${filePath}".`);
-        }
-        const effectivePin = resolved.pin ?? scopeBindingRef.current ?? null;
-        if (!effectivePin || !resolved.workspaceId) {
-          throw new Error("Open this project on a connected computer first.");
-        }
-        const result = await downloadWorkspaceFile({
-          files: createPinnedFilesApi(effectivePin),
-          workspaceId: resolved.workspaceId,
-          path: resolved.path,
+        const target = await resolveChatTransferTarget({
+          target: filePath,
+          resolveWorkspacePath: workspacePaths.resolveWorkspacePath,
+          fallbackPin: scopeBindingRef.current,
+        });
+        if (!target) return;
+        await runWorkspaceDownload({
+          files: target.files,
+          workspaceId: target.resolved.workspaceId,
+          path: target.resolved.path,
+          isDirectory: target.resolved.pathType === "directory",
           fileName: name,
         });
-        if (!result.canceled) showDownloadSavedToast(result);
       } catch (err) {
         showDownloadErrorToast(name, err);
       } finally {
@@ -355,7 +346,7 @@ const FileChangesBrowser = React.memo(function FileChangesBrowser({
                 {dirname(file.path) ? (
                   <span className="min-w-0 shrink truncate text-[12px] text-fg/35">{dirname(file.path)}/</span>
                 ) : null}
-                <span className="min-w-0 shrink-[0.2] truncate text-[12px] text-fg/60">{basename(file.path)}</span>
+                <span className="min-w-0 shrink-[0.2] truncate text-[12px] text-fg/60">{basenameOfPath(file.path)}</span>
               </span>
               <div className="flex shrink-0 items-center gap-1.5 max-sm:hidden">
                 {file.additions > 0 && <span className="text-[11px] text-emerald-400/70">+{file.additions}</span>}
@@ -364,8 +355,13 @@ const FileChangesBrowser = React.memo(function FileChangesBrowser({
               </div>
             </button>
             {openWorkspacePath ? (
-              <div className="absolute right-1.5 top-1/2 flex -translate-y-1/2 items-center gap-0.5 opacity-0 transition-opacity focus-within:opacity-100 group-hover/file:opacity-100">
-                {file.status !== "D" ? (
+              <div
+                className={cn(
+                  "absolute right-1.5 top-1/2 flex -translate-y-1/2 items-center gap-0.5 transition-opacity focus-within:opacity-100 group-hover/file:opacity-100",
+                  downloadingPath === file.path ? "opacity-100" : "opacity-0",
+                )}
+              >
+                {file.status !== "D" && workspacePaths?.resolveWorkspacePath ? (
                   <button
                     type="button"
                     disabled={downloadingPath !== null}

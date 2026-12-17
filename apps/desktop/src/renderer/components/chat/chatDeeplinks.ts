@@ -53,17 +53,18 @@ export function openChatDeeplinkTarget(
   /** `rootPath`: the chat's project root on its machine, when the surface knows it. */
   scope: Pick<ChatRuntimeScope, "laneId" | "pin"> & { rootPath?: string | null },
 ): void {
-  // A file deeplink inside a chat belongs to that chat's lane and machine unless
-  // it names another lane explicitly; carrying the pin keeps cross-machine files
-  // from opening on the wrong computer or dropping to a blank Files tab.
+  // A file deeplink inside a chat belongs to that chat's lane and machine when
+  // it names no other lane; if it explicitly names a different lane, let App.tsx
+  // resolve the owning machine via otherMachineIdForLane instead of forcing it
+  // onto this chat's pin.
   if (target.kind === "file") {
+    const namesOtherLane = Boolean(target.laneId && target.laneId !== scope.laneId);
     navigateToAppTarget({
       kind: "file",
       path: target.path,
       line: target.line ?? null,
       laneId: target.laneId ?? scope.laneId ?? null,
-      machineId: chatMachineId(scope),
-      filesPin: scope.pin ?? null,
+      ...(namesOtherLane ? {} : { machineId: chatMachineId(scope), filesPin: scope.pin ?? null }),
     });
     return;
   }

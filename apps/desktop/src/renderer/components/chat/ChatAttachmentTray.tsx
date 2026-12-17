@@ -19,10 +19,12 @@ import { fgTint } from "../lanes/laneDesignTokens";
 import { ChatInlineAudio } from "./ChatInlineMedia";
 import { isInlineAudioAttachment } from "./chatInlineMediaUtils";
 import { useChatRuntimeScope } from "./ChatRuntimeScope";
-import { resolveChatWorkspaceFileTarget } from "./chatWorkspacePaths";
-import { createPinnedFilesApi } from "../files/v2/pinnedFilesApi";
+import { resolveChatTransferTarget, useChatWorkspacePaths } from "./chatWorkspacePaths";
+import { hydrateHeldAttachment, isHeldAttachmentPath } from "./heldChatAttachments";
+import { base64ToBytes } from "../../lib/base64";
 import {
-  downloadWorkspaceFile,
+  downloadRawBytes,
+  runWorkspaceDownload,
   showDownloadErrorToast,
   showDownloadSavedToast,
 } from "../files/v2/fileTransfer";
@@ -623,31 +625,42 @@ function FileAttachmentChip({
   const preview = useAttachmentPreview({ path: attachment.path, title: name, pin: machinePin });
   const onOpen = preview.open;
   const chatScope = useChatRuntimeScope();
+  const chatWorkspacePaths = useChatWorkspacePaths();
   const laneId = chatScope.laneId;
   const [downloading, setDownloading] = useState(false);
   const handleQuickDownload = async () => {
     if (downloading) return;
     setDownloading(true);
     try {
-      const resolved = await resolveChatWorkspaceFileTarget({
-        path: attachment.path,
+      if (isHeldAttachmentPath(attachment.path)) {
+        const entry = await hydrateHeldAttachment(attachment.path);
+        if (!entry) {
+          throw new Error("The staged file bytes are no longer available on this device.");
+        }
+        const result = await downloadRawBytes({
+          bytes: base64ToBytes(entry.data),
+          fileName: entry.filename || name,
+          mimeType: entry.mimeType ?? undefined,
+        });
+        if (!result.canceled) showDownloadSavedToast(result);
+        return;
+      }
+      const target = await resolveChatTransferTarget({
+        target: attachment.path,
+        resolveWorkspacePath: chatWorkspacePaths?.resolveWorkspacePath,
         laneId,
         pin: machinePin,
+        fallbackPin: chatScope.binding,
+        allowLocalExternalFallback: (machinePin ?? chatScope.binding)?.kind === "local",
       });
-      if (resolved.kind !== "resolved") {
-        throw new Error(`Could not locate "${name}".`);
-      }
-      const effectivePin = resolved.pin ?? machinePin ?? chatScope.binding ?? null;
-      if (!effectivePin || !resolved.workspaceId) {
-        throw new Error("Open this project on a connected computer first.");
-      }
-      const result = await downloadWorkspaceFile({
-        files: createPinnedFilesApi(effectivePin),
-        workspaceId: resolved.workspaceId,
-        path: resolved.path,
+      if (!target) return;
+      await runWorkspaceDownload({
+        files: target.files,
+        workspaceId: target.resolved.workspaceId,
+        path: target.resolved.path,
+        isDirectory: target.resolved.pathType === "directory",
         fileName: name,
       });
-      if (!result.canceled) showDownloadSavedToast(result);
     } catch (err) {
       showDownloadErrorToast(name, err);
     } finally {
@@ -692,6 +705,7 @@ function FileAttachmentChip({
       data-chat-image-attachment-focus-target="true"
       onClick={onOpen}
       onKeyDown={(event) => {
+        if (event.target !== event.currentTarget) return;
         if (event.key === "Enter" || event.key === " ") {
           event.preventDefault();
           event.stopPropagation();

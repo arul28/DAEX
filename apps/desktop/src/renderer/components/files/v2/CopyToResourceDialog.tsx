@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import {
   Check,
   CircleNotch,
@@ -7,21 +7,21 @@ import {
   Desktop,
   FolderSimple,
   GitBranch,
-  WarningCircle,
 } from "@phosphor-icons/react";
 import type { FilesWorkspace, OpenProjectBinding } from "../../../../shared/types";
 import { isAccountAnsweredPin } from "../../../../shared/adeCloud/binding";
 import { BRAND } from "../../../../shared/brand";
 import { formatBytes } from "../../../../shared/formatting";
-import { laneDisplayName } from "../../../../shared/laneDisplayName";
+import { laneDisplayName, PRIMARY_LANE_DISPLAY_NAME } from "../../../../shared/laneDisplayName";
 import { navigateToAppTarget } from "../../../lib/openExternal";
 import { plainErrorText } from "../../../lib/plainError";
 import { useAllMachineLanes, type LaneMachine } from "../../../state/laneMachineRouting";
 import { showToast } from "../../app/toast/toastStore";
-import { Dialog } from "../../ui/dialog";
+import { Dialog, type DialogAction } from "../../ui/dialog";
+import { Banner } from "../../ui/notice";
 import { cn } from "../../ui/cn";
 import { closeCopyToResourceDialog, useCopyToResourceRequest } from "./copyToResourceStore";
-import { createPinnedFilesApi } from "./pinnedFilesApi";
+import { createPinnedFilesApi, type PinnedFilesApi } from "./pinnedFilesApi";
 import {
   basenameOfPath,
   copyBetweenWorkspaces,
@@ -41,6 +41,16 @@ type DestinationOption = {
   laneId: string | null;
   laneName: string;
   branchRef: string | null;
+};
+
+type MachineDestinationGroup = {
+  machineId: string;
+  machineName: string;
+  isThisMachine: boolean;
+  isCloud: boolean;
+  online: boolean;
+  disabledReason: string | null;
+  items: DestinationOption[];
 };
 
 function disabledReasonForMachine(machine: LaneMachine): string | null {
@@ -63,8 +73,6 @@ function defaultSelectedKey(
   sourcePinKey: string,
   sourceWorkspaceId: string,
 ): string | null {
-  // Prefer an online destination on a DIFFERENT machine first (the primary
-  // cross-machine workflow), else another lane on the same machine, else any online target.
   const otherMachine = options.find((opt) => !opt.disabledReason && opt.pin && opt.pin.key !== sourcePinKey);
   if (otherMachine) return otherMachine.key;
   const otherLane = options.find(
@@ -77,110 +85,76 @@ function defaultSelectedKey(
 export function CopyToResourceDialog() {
   const request = useCopyToResourceRequest();
   const allMachineLanes = useAllMachineLanes(Boolean(request));
+  const listboxLabelId = useId();
+  const pathInputId = useId();
   const [selectedKey, setSelectedKey] = useState<string | null>(null);
-  const [destPath, setDestPath] = useState("");
+  const [destPath, setDestPath] = useState(() => request?.sourcePath ?? "");
   const [conflictPath, setConflictPath] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [copying, setCopying] = useState(false);
   const [progress, setProgress] = useState<FileTransferProgress | null>(null);
   const abortRef = useRef<AbortController | null>(null);
 
-  const options = useMemo<DestinationOption[]>(() => {
-    const list: DestinationOption[] = [];
+  // Abort any active transfer when the dialog unmounts (including on request swap via host key).
+  useEffect(() => () => {
+    abortRef.current?.abort();
+    abortRef.current = null;
+  }, []);
+
+  const groupedByMachine = useMemo<MachineDestinationGroup[]>(() => {
+    const groups: MachineDestinationGroup[] = [];
     for (const machine of allMachineLanes.machines) {
       const binding = machine.binding ?? machine.pin ?? null;
       const disabledReason = disabledReasonForMachine(machine);
       const machineLanes = allMachineLanes.lanesByMachineId.get(machine.machineId) ?? [];
 
-      if (machineLanes.length === 0) {
-        list.push({
-          key: `${machine.machineId}::primary`,
-          machineId: machine.machineId,
-          machineName: machine.machineName,
-          isThisMachine: machine.isThisMachine,
-          isCloud: Boolean(machine.isAdeCloud),
-          online: machine.online,
-          disabledReason,
-          pin: binding,
-          laneId: null,
-          laneName: "Primary workspace",
-          branchRef: null,
-        });
-        continue;
-      }
+      const items: DestinationOption[] = machineLanes.length === 0
+        ? [{
+            key: `${machine.machineId}::primary`,
+            machineId: machine.machineId,
+            machineName: machine.machineName,
+            isThisMachine: machine.isThisMachine,
+            isCloud: Boolean(machine.isAdeCloud),
+            online: machine.online,
+            disabledReason,
+            pin: binding,
+            laneId: null,
+            laneName: PRIMARY_LANE_DISPLAY_NAME,
+            branchRef: null,
+          }]
+        : machineLanes.map((lane) => ({
+            key: `${machine.machineId}::${lane.id}`,
+            machineId: machine.machineId,
+            machineName: machine.machineName,
+            isThisMachine: machine.isThisMachine,
+            isCloud: Boolean(machine.isAdeCloud),
+            online: machine.online,
+            disabledReason,
+            pin: binding,
+            laneId: lane.id,
+            laneName: laneDisplayName(lane),
+            branchRef: lane.branchRef?.replace(/^refs\/heads\//, "") ?? null,
+          }));
 
-      for (const lane of machineLanes) {
-        list.push({
-          key: `${machine.machineId}::${lane.id}`,
-          machineId: machine.machineId,
-          machineName: machine.machineName,
-          isThisMachine: machine.isThisMachine,
-          isCloud: Boolean(machine.isAdeCloud),
-          online: machine.online,
-          disabledReason,
-          pin: binding,
-          laneId: lane.id,
-          laneName: laneDisplayName(lane),
-          branchRef: lane.branchRef?.replace(/^refs\/heads\//, "") ?? null,
-        });
-      }
-    }
-    return list;
-  }, [allMachineLanes.lanesByMachineId, allMachineLanes.machines]);
-
-  const groupedByMachine = useMemo(() => {
-    const groups: Array<{
-      machineId: string;
-      machineName: string;
-      isThisMachine: boolean;
-      isCloud: boolean;
-      online: boolean;
-      disabledReason: string | null;
-      items: DestinationOption[];
-    }> = [];
-    const byId = new Map<string, (typeof groups)[number]>();
-    for (const option of options) {
-      let group = byId.get(option.machineId);
-      if (!group) {
-        group = {
-          machineId: option.machineId,
-          machineName: option.machineName,
-          isThisMachine: option.isThisMachine,
-          isCloud: option.isCloud,
-          online: option.online,
-          disabledReason: option.disabledReason,
-          items: [],
-        };
-        byId.set(option.machineId, group);
-        groups.push(group);
-      }
-      group.items.push(option);
+      groups.push({
+        machineId: machine.machineId,
+        machineName: machine.machineName,
+        isThisMachine: machine.isThisMachine,
+        isCloud: Boolean(machine.isAdeCloud),
+        online: machine.online,
+        disabledReason,
+        items,
+      });
     }
     return groups;
-  }, [options]);
+  }, [allMachineLanes.lanesByMachineId, allMachineLanes.machines]);
 
-  // Reset form state whenever a new copy request opens.
-  useEffect(() => {
-    if (!request) {
-      abortRef.current?.abort();
-      abortRef.current = null;
-      setCopying(false);
-      setProgress(null);
-      setConflictPath(null);
-      setError(null);
-      return;
-    }
-    setDestPath(request.sourcePath);
-    setConflictPath(null);
-    setError(null);
-    setCopying(false);
-    setProgress(null);
-    setSelectedKey(defaultSelectedKey(options, request.sourcePin.key, request.sourceWorkspaceId));
-    // Intentionally reset only when the request identity changes.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [request]);
+  const options = useMemo(
+    () => groupedByMachine.flatMap((group) => group.items),
+    [groupedByMachine],
+  );
 
-  // Fill in a default selection if machines finish loading right after open.
+  // Select the best default destination as soon as machines are available.
   useEffect(() => {
     if (!request || selectedKey) return;
     const next = defaultSelectedKey(options, request.sourcePin.key, request.sourceWorkspaceId);
@@ -193,7 +167,7 @@ export function CopyToResourceDialog() {
   );
 
   const resolveDestinationWorkspace = useCallback(
-    async (option: DestinationOption): Promise<{ workspace: FilesWorkspace; pin: OpenProjectBinding }> => {
+    async (option: DestinationOption): Promise<{ workspace: FilesWorkspace; files: PinnedFilesApi; pin: OpenProjectBinding }> => {
       if (!option.pin) {
         throw new Error(`${option.machineName} is not reachable right now.`);
       }
@@ -205,7 +179,7 @@ export function CopyToResourceDialog() {
       if (!matched) {
         throw new Error(`Could not find "${option.laneName}" on ${option.machineName}.`);
       }
-      return { workspace: matched, pin: option.pin };
+      return { workspace: matched, files: destFiles, pin: option.pin };
     },
     [],
   );
@@ -219,18 +193,19 @@ export function CopyToResourceDialog() {
         return;
       }
 
+      abortRef.current?.abort();
+      const controller = new AbortController();
+      abortRef.current = controller;
       setError(null);
       setConflictPath(null);
       setCopying(true);
       setProgress(null);
-      const controller = new AbortController();
-      abortRef.current = controller;
 
       try {
-        const { workspace: destWorkspace, pin: destPin } = await resolveDestinationWorkspace(selectedOption);
-        const sourceFiles = createPinnedFilesApi(request.sourcePin);
-        const destFiles = createPinnedFilesApi(destPin);
+        const { workspace: destWorkspace, files: destFiles, pin: destPin } = await resolveDestinationWorkspace(selectedOption);
+        if (controller.signal.aborted || abortRef.current !== controller) return;
 
+        const sourceFiles = createPinnedFilesApi(request.sourcePin);
         const result = await copyBetweenWorkspaces({
           source: {
             files: sourceFiles,
@@ -245,8 +220,12 @@ export function CopyToResourceDialog() {
           isDirectory: request.isDirectory === true,
           conflictMode,
           signal: controller.signal,
-          onProgress: (next) => setProgress(next),
+          onProgress: (next) => {
+            if (abortRef.current === controller) setProgress(next);
+          },
         });
+
+        if (controller.signal.aborted || abortRef.current !== controller) return;
 
         if (result.status === "conflict") {
           setConflictPath(result.existingPath);
@@ -263,6 +242,7 @@ export function CopyToResourceDialog() {
           message: request.isDirectory
             ? `${result.filesCopied} file${result.filesCopied === 1 ? "" : "s"} → ${targetLabel}`
             : targetLabel,
+          replayMask: { title: true, message: true },
           actions: request.isDirectory
             ? undefined
             : [{
@@ -278,6 +258,7 @@ export function CopyToResourceDialog() {
               }],
         });
       } catch (err) {
+        if (abortRef.current !== controller) return;
         if (err instanceof DOMException && err.name === "AbortError") {
           setCopying(false);
           setProgress(null);
@@ -297,7 +278,7 @@ export function CopyToResourceDialog() {
   if (!request) return null;
 
   const itemName = basenameOfPath(request.sourcePath);
-  const title = request.isDirectory ? `Copy folder "${itemName}"` : `Copy "${itemName}"`;
+  const genericTitle = request.isDirectory ? "Copy folder" : "Copy file";
   const canSubmit = Boolean(selectedOption && !selectedOption.disabledReason && destPath.trim() && !copying);
 
   const progressText = progress
@@ -308,6 +289,35 @@ export function CopyToResourceDialog() {
         : `Copying ${formatBytes(progress.bytesTransferred)}…`
     : "Preparing copy…";
 
+  const footerActions: DialogAction[] = conflictPath
+    ? [
+        {
+          label: "Cancel",
+          variant: "secondary",
+          onClick: () => closeCopyToResourceDialog(),
+        },
+      ]
+    : [
+        {
+          label: copying ? "Copying…" : "Copy",
+          variant: "solid",
+          disabled: !canSubmit,
+          busy: copying,
+          onClick: () => void runCopy("ask"),
+        },
+        {
+          label: "Cancel",
+          variant: "secondary",
+          onClick: () => {
+            if (copying) {
+              abortRef.current?.abort();
+            } else {
+              closeCopyToResourceDialog();
+            }
+          },
+        },
+      ];
+
   return (
     <Dialog
       open
@@ -317,21 +327,40 @@ export function CopyToResourceDialog() {
           closeCopyToResourceDialog();
         }
       }}
-      title={title}
+      title={genericTitle}
+      titleContent={(
+        <span data-ph-mask="">
+          {request.isDirectory ? `Copy folder "${itemName}"` : `Copy "${itemName}"`}
+        </span>
+      )}
       icon={request.isDirectory ? <FolderSimple size={15} /> : <CopySimple size={15} />}
       width="min(460px, 92vw)"
       maxHeight="80vh"
       testId="copy-to-resource-dialog"
+      footerStart={copying ? (
+        <span className="inline-flex items-center gap-1.5 truncate text-[11px] text-muted-fg">
+          <CircleNotch size={12} className="shrink-0 animate-spin" />
+          <span className="truncate">{progressText}</span>
+        </span>
+      ) : null}
+      actions={footerActions}
     >
       <div className="flex flex-col gap-3">
         {request.sourceLabel ? (
-          <div className="truncate text-[11px] text-muted-fg">
+          <div className="truncate text-[11px] text-muted-fg" data-ph-mask="">
             From <span className="text-fg/80">{request.sourceLabel}</span>
           </div>
         ) : null}
+
         <div className="flex flex-col gap-1.5">
-          <label className="text-[11px] font-medium text-muted-fg">Destination computer & lane</label>
-          <div className="max-h-56 overflow-y-auto rounded-md border border-fg/10 bg-fg/[0.02] p-1">
+          <span id={listboxLabelId} className="text-[11px] font-medium text-muted-fg">
+            Destination computer & lane
+          </span>
+          <div
+            role="listbox"
+            aria-labelledby={listboxLabelId}
+            className="max-h-56 overflow-y-auto rounded-md border border-fg/10 bg-fg/[0.02] p-1"
+          >
             {groupedByMachine.length === 0 ? (
               <div className="px-2.5 py-4 text-center text-xs text-muted-fg">
                 No connected computers with this project are available.
@@ -339,11 +368,11 @@ export function CopyToResourceDialog() {
             ) : (
               groupedByMachine.map((group) => (
                 <div key={group.machineId} className="mb-1 last:mb-0">
-                  <div className="flex items-center gap-1.5 px-2 py-1 text-[11px] font-medium text-muted-fg">
-                    {group.isCloud ? <Cloud size={12} /> : <Desktop size={12} />}
-                    <span className="truncate">{group.machineName}</span>
+                  <div className="flex min-w-0 items-center gap-1.5 px-2 py-1 text-[11px] font-medium text-muted-fg">
+                    {group.isCloud ? <Cloud size={12} className="shrink-0" /> : <Desktop size={12} className="shrink-0" />}
+                    <span className="min-w-0 truncate" data-ph-mask="">{group.machineName}</span>
                     {group.disabledReason ? (
-                      <span className="ml-auto text-[10px] font-normal text-muted-fg/70">
+                      <span className="ml-auto shrink-0 text-[10px] font-normal text-muted-fg/70">
                         {group.disabledReason}
                       </span>
                     ) : null}
@@ -356,6 +385,8 @@ export function CopyToResourceDialog() {
                         <button
                           key={option.key}
                           type="button"
+                          role="option"
+                          aria-selected={isSelected}
                           disabled={disabled}
                           onClick={() => {
                             setSelectedKey(option.key);
@@ -371,9 +402,9 @@ export function CopyToResourceDialog() {
                           )}
                         >
                           <GitBranch size={12} className="shrink-0 text-muted-fg" />
-                          <span className="min-w-0 flex-1 truncate">{option.laneName}</span>
+                          <span className="min-w-0 flex-1 truncate" data-ph-mask="">{option.laneName}</span>
                           {option.branchRef && option.branchRef !== option.laneName ? (
-                            <span className="max-w-[120px] truncate font-mono text-[10px] text-muted-fg/70">
+                            <span className="max-w-[120px] shrink-0 truncate font-mono text-[10px] text-muted-fg/70" data-ph-mask="">
                               {option.branchRef}
                             </span>
                           ) : null}
@@ -389,14 +420,15 @@ export function CopyToResourceDialog() {
         </div>
 
         <div className="flex flex-col gap-1">
-          <label htmlFor="copy-to-resource-path" className="text-[11px] font-medium text-muted-fg">
+          <label htmlFor={pathInputId} className="text-[11px] font-medium text-muted-fg">
             Destination path
           </label>
           <input
-            id="copy-to-resource-path"
+            id={pathInputId}
             type="text"
             value={destPath}
             disabled={copying}
+            data-ph-mask=""
             onChange={(event) => {
               setDestPath(event.target.value);
               setConflictPath(null);
@@ -414,87 +446,39 @@ export function CopyToResourceDialog() {
         </div>
 
         {conflictPath ? (
-          <div className="flex flex-col gap-2 rounded-md border border-amber-500/30 bg-amber-500/10 p-2.5 text-xs">
-            <div className="flex items-start gap-1.5 text-fg">
-              <WarningCircle size={15} className="mt-0.5 shrink-0 text-amber-400" />
-              <span>
-                <span className="font-mono">{conflictPath}</span> already exists in{" "}
-                {selectedOption?.machineName} · {selectedOption?.laneName}.
-              </span>
-            </div>
-            <div className="flex items-center justify-end gap-1.5">
-              <button
-                type="button"
-                onClick={() => setConflictPath(null)}
-                className="kit-btn kit-btn-ghost"
-                data-size="sm"
-              >
-                Cancel
-              </button>
-              <button
-                type="button"
-                onClick={() => void runCopy("rename")}
-                className="kit-btn kit-btn-secondary"
-                data-size="sm"
-              >
-                Keep both
-              </button>
-              <button
-                type="button"
-                onClick={() => void runCopy("overwrite")}
-                className="kit-btn kit-btn-primary"
-                data-size="sm"
-              >
-                Replace
-              </button>
-            </div>
-          </div>
+          <Banner
+            layout="inline"
+            model={{
+              id: "copy-to-resource-conflict",
+              tone: "warning",
+              title: "Destination already exists",
+              detail: (
+                <span data-ph-mask="">
+                  {conflictPath} already exists in {selectedOption?.machineName} · {selectedOption?.laneName}.
+                </span>
+              ),
+              actions: [
+                { label: "Replace", onClick: () => void runCopy("overwrite") },
+                { label: "Keep both", onClick: () => void runCopy("rename") },
+                { label: "Cancel", onClick: () => setConflictPath(null) },
+              ],
+            }}
+          />
         ) : null}
 
         {error ? (
-          <div className="rounded-md border border-red-500/25 bg-red-500/10 px-2.5 py-2 text-xs text-red-300">
-            {error}
-          </div>
+          <Banner
+            layout="inline"
+            model={{
+              id: "copy-to-resource-error",
+              tone: "error",
+              title: <span data-ph-mask="">{error}</span>,
+              ariaLabel: error,
+              report: { surface: "files_copy_to_resource", technicalDetail: error },
+              dismiss: { onDismiss: () => setError(null) },
+            }}
+          />
         ) : null}
-
-        <div className="flex items-center justify-between gap-2 pt-1">
-          <div className="min-w-0 flex-1 truncate text-[11px] text-muted-fg">
-            {copying ? (
-              <span className="inline-flex items-center gap-1.5">
-                <CircleNotch size={12} className="animate-spin" />
-                {progressText}
-              </span>
-            ) : null}
-          </div>
-          <div className="flex shrink-0 items-center gap-1.5">
-            <button
-              type="button"
-              onClick={() => {
-                if (copying) {
-                  abortRef.current?.abort();
-                } else {
-                  closeCopyToResourceDialog();
-                }
-              }}
-              className="kit-btn kit-btn-ghost"
-              data-size="sm"
-            >
-              Cancel
-            </button>
-            {!conflictPath ? (
-              <button
-                type="button"
-                disabled={!canSubmit}
-                onClick={() => void runCopy("ask")}
-                className="kit-btn kit-btn-primary"
-                data-size="sm"
-                data-testid="copy-to-resource-submit"
-              >
-                {copying ? "Copying…" : "Copy"}
-              </button>
-            ) : null}
-          </div>
-        </div>
       </div>
     </Dialog>
   );

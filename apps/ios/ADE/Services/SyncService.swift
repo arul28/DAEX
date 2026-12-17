@@ -17051,17 +17051,32 @@ final class SyncService: ObservableObject {
     workspaceId: String,
     path: String,
     offset: Int,
-    length: Int = 512 * 1024
+    length: Int = 512 * 1024,
+    raw: Bool = false
   ) async throws -> SyncFileRangeResult {
-    try decode(
-      try await performFileRequest(action: "readFileRange", args: [
-        "workspaceId": workspaceId,
-        "path": path,
-        "offset": offset,
-        "length": length,
-      ]),
+    var args: [String: Any] = [
+      "workspaceId": workspaceId,
+      "path": path,
+      "offset": offset,
+      "length": length,
+    ]
+    if raw {
+      args["raw"] = true
+    }
+    return try decode(
+      try await performFileRequest(action: "readFileRange", args: args),
       as: SyncFileRangeResult.self
     )
+  }
+
+  static func sanitizeExportFileName(_ path: String) -> String {
+    let rawName = path.split(whereSeparator: { $0 == "/" || $0 == "\\" }).last.map(String.init) ?? "download"
+    let safeName = rawName
+      .replacingOccurrences(of: "/", with: "_")
+      .replacingOccurrences(of: "\\", with: "_")
+      .replacingOccurrences(of: "\0", with: "_")
+      .trimmingCharacters(in: .whitespacesAndNewlines)
+    return (safeName.isEmpty || safeName == "." || safeName == "..") ? "download" : safeName
   }
 
   /// Streams a workspace file (PDF, binary, media, or text) to a temporary file
@@ -17072,12 +17087,7 @@ final class SyncService: ObservableObject {
     path: String,
     maxBytes: Int = 250 * 1024 * 1024
   ) async throws -> URL {
-    let rawName = path.split(whereSeparator: { $0 == "/" || $0 == "\\" }).last.map(String.init) ?? "download"
-    let safeName = rawName
-      .replacingOccurrences(of: "/", with: "_")
-      .replacingOccurrences(of: "\\", with: "_")
-      .trimmingCharacters(in: .whitespacesAndNewlines)
-    let fileName = (safeName.isEmpty || safeName == "." || safeName == "..") ? "download" : safeName
+    let fileName = Self.sanitizeExportFileName(path)
     let tempDir = FileManager.default.temporaryDirectory
       .appendingPathComponent("daex-file-export-\(UUID().uuidString)", isDirectory: true)
     try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
@@ -17091,16 +17101,28 @@ final class SyncService: ObservableObject {
       var offset: Int? = 0
       var totalWritten = 0
       var guardCount = 0
+      var expectedTotalSize: Int? = nil
 
       while let currentOffset = offset {
         try Task.checkCancellation()
-        let page = try await readFileRange(workspaceId: workspaceId, path: path, offset: currentOffset)
+        let page = try await readFileRange(workspaceId: workspaceId, path: path, offset: currentOffset, raw: true)
         if page.totalSize > maxBytes {
           throw NSError(
             domain: "DAEXFileExport",
             code: 1,
             userInfo: [NSLocalizedDescriptionKey: "This file exceeds the 250 MB mobile export limit."]
           )
+        }
+        if let expected = expectedTotalSize {
+          if page.totalSize != expected {
+            throw NSError(
+              domain: "DAEXFileExport",
+              code: 5,
+              userInfo: [NSLocalizedDescriptionKey: "\(fileName) changed while downloading. Please try again."]
+            )
+          }
+        } else {
+          expectedTotalSize = page.totalSize
         }
         if !page.content.isEmpty {
           let chunk: Data
@@ -17138,7 +17160,20 @@ final class SyncService: ObservableObject {
         }
         offset = next
         guardCount += 1
-        if guardCount > 100_000 { break }
+        if guardCount > 100_000 {
+          throw NSError(
+            domain: "DAEXFileExport",
+            code: 4,
+            userInfo: [NSLocalizedDescriptionKey: "Download exceeded the chunk safety limit for \(fileName)."]
+          )
+        }
+      }
+      if let expected = expectedTotalSize, totalWritten != expected {
+        throw NSError(
+          domain: "DAEXFileExport",
+          code: 6,
+          userInfo: [NSLocalizedDescriptionKey: "\(fileName) changed or ended early while downloading. Please try again."]
+        )
       }
       return targetURL
     } catch {

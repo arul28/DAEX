@@ -62,9 +62,10 @@ const CopyToResourceDialog = React.lazy(() => import("../files/v2/CopyToResource
 function CopyToResourceDialogHost() {
   const request = useCopyToResourceRequest();
   if (!request) return null;
+  const dialogKey = `${request.sourcePin.key}:${request.sourceWorkspaceId}:${request.sourcePath}:${request.isDirectory ? "d" : "f"}`;
   return (
     <React.Suspense fallback={null}>
-      <CopyToResourceDialog />
+      <CopyToResourceDialog key={dialogKey} />
     </React.Suspense>
   );
 }
@@ -2082,22 +2083,30 @@ function AppNavigationBridge() {
       // that could escape the resolved root.
       if (!isValidRepoRelativePath(target.path)) return true;
       const requestProjectKey = useAppStore.getState().projectBinding?.key ?? null;
-      const fileState = (opts: { laneId?: string | null; filesPin?: OpenProjectBinding | null }) => ({
+      const fileState = (opts: { laneId?: string | null; filesPin?: OpenProjectBinding | null; preferPrimary?: boolean }) => ({
         openFilePath: target.path,
         ...(opts.laneId ? { laneId: opts.laneId } : {}),
+        ...(opts.preferPrimary ? { preferPrimary: true } : {}),
         ...(target.line != null ? { startLine: target.line } : {}),
         ...(opts.filesPin ? { filesPin: opts.filesPin } : {}),
       });
 
       // Explicit pin from the caller (e.g., a chat chip on another machine) wins.
       if (target.filesPin) {
-        navigate("/files", { state: fileState({ laneId: target.laneId, filesPin: target.filesPin }) });
+        navigate("/files", {
+          state: fileState({
+            laneId: target.laneId,
+            filesPin: target.filesPin,
+            preferPrimary: !target.laneId,
+          }),
+        });
         return true;
       }
 
+      const activeBinding = useAppStore.getState().projectBinding ?? null;
+      const activeMachineId = activeBinding ? machineIdForBinding(activeBinding) : null;
       const bindingForMachineId = (machineId: string | null | undefined): OpenProjectBinding | null => {
         if (!machineId) return null;
-        const activeBinding = useAppStore.getState().projectBinding;
         const entries = rootAppStoreApi.getState().crossMachineLanesByMachineId ?? {};
         const direct = entries[machineId];
         if (direct?.binding) return direct.binding;
@@ -2110,15 +2119,16 @@ function AppNavigationBridge() {
             if (entry.binding) return entry.binding;
           }
         }
-        if (activeBinding && machineIdForBinding(activeBinding) === machineId) {
+        if (activeBinding && activeMachineId === machineId) {
           return activeBinding;
         }
         return null;
       };
 
+      const targetsOtherMachine = Boolean(target.machineId && target.machineId !== activeMachineId);
       const explicitMachinePin = target.machineId ? bindingForMachineId(target.machineId) : null;
       const local = localLane(target.laneId, target.machineId);
-      if (local && !explicitMachinePin) {
+      if (local && !explicitMachinePin && !targetsOtherMachine) {
         navigate("/files", { state: fileState({ laneId: local.id }) });
         return true;
       }
@@ -2130,14 +2140,20 @@ function AppNavigationBridge() {
         }
         if (fileMachineId) {
           const pin = bindingForMachineId(fileMachineId);
-          navigate("/files", { state: fileState({ laneId: target.laneId, filesPin: pin }) });
-          return true;
+          if (pin) {
+            navigate("/files", { state: fileState({ laneId: target.laneId, filesPin: pin }) });
+            return true;
+          }
         }
-        const waitedLocal = await waitForLane(() => localLane(target.laneId, target.machineId));
-        if (superseded()) return true;
-        if (waitedLocal) {
-          navigate("/files", { state: fileState({ laneId: waitedLocal.id }) });
-          return true;
+        if (!targetsOtherMachine) {
+          const waitedLocal = await waitForLane(() => localLane(target.laneId, target.machineId));
+          if (superseded() || (requestProjectKey != null && (useAppStore.getState().projectBinding?.key ?? null) !== requestProjectKey)) {
+            return true;
+          }
+          if (waitedLocal) {
+            navigate("/files", { state: fileState({ laneId: waitedLocal.id }) });
+            return true;
+          }
         }
         if (explicitMachinePin) {
           navigate("/files", { state: fileState({ laneId: target.laneId, filesPin: explicitMachinePin }) });
@@ -2146,10 +2162,24 @@ function AppNavigationBridge() {
         if (options.suppressUnresolved) return false;
       }
 
+      // Never fall through to the local tab when the link explicitly targeted
+      // another machine whose binding could not be resolved — lane ids are only
+      // unique per machine, so opening locally could show the wrong file.
+      if (targetsOtherMachine && !explicitMachinePin) {
+        showToast({
+          tone: "info",
+          title: "Computer not connected",
+          message: "That file lives on another computer that isn't reachable right now.",
+          report: false,
+        });
+        return true;
+      }
+
       navigate("/files", {
         state: fileState({
           laneId: target.laneId ?? null,
           filesPin: explicitMachinePin,
+          preferPrimary: !target.laneId,
         }),
       });
       return true;

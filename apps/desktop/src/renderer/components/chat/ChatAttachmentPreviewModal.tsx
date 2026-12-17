@@ -18,7 +18,9 @@ import { saveMediaAs } from "../ui/MediaLightbox";
 import { openCopyToResourceDialog } from "../files/v2/copyToResourceStore";
 import {
   basenameOfPath,
-  downloadWorkspaceFile,
+  downloadRawBytes,
+  formatTransferSourceLabel,
+  runWorkspaceDownload,
   showDownloadErrorToast,
   showDownloadSavedToast,
 } from "../files/v2/fileTransfer";
@@ -314,6 +316,7 @@ export function ChatAttachmentPreviewModal({
     (state.status === "ready" && Boolean(files))
     || state.status === "held-image"
     || state.status === "held-text"
+    || state.status === "held-info"
     || Boolean(editedImageUrl)
     || Boolean(fallbackImageDataUrl);
 
@@ -326,28 +329,37 @@ export function ChatAttachmentPreviewModal({
       saveMediaAs(editedImageUrl, annotatedFilename(fileName));
       return;
     }
-    if (state.status === "held-image") {
-      saveMediaAs(state.dataUrl, fileName);
-      return;
-    }
-    if (state.status === "held-text") {
-      const url = URL.createObjectURL(new Blob([state.text], { type: "text/plain;charset=utf-8" }));
-      saveMediaAs(url, fileName);
-      window.setTimeout(() => URL.revokeObjectURL(url), 60_000);
+    if (isHeldAttachmentPath(attachmentPath)) {
+      setDownloading(true);
+      try {
+        // Always hydrate the full original bytes so >200 KB held text and held
+        // PDFs/binaries download completely instead of using truncated previews.
+        const entry = await hydrateHeldAttachment(attachmentPath);
+        if (!entry) {
+          throw new Error("The staged file bytes are no longer available on this device.");
+        }
+        const result = await downloadRawBytes({
+          bytes: base64ToBytes(entry.data),
+          fileName: entry.filename || fileName,
+          mimeType: entry.mimeType ?? undefined,
+        });
+        if (!result.canceled) showDownloadSavedToast(result);
+      } catch (err) {
+        showDownloadErrorToast(fileName, err);
+      } finally {
+        setDownloading(false);
+      }
       return;
     }
     if (state.status === "ready" && files) {
       setDownloading(true);
       try {
-        const result = await downloadWorkspaceFile({
+        await runWorkspaceDownload({
           files,
           workspaceId: state.target.workspaceId,
           path: state.target.relativePath,
           fileName,
         });
-        if (!result.canceled) showDownloadSavedToast(result);
-      } catch (err) {
-        showDownloadErrorToast(fileName, err);
       } finally {
         setDownloading(false);
       }
@@ -365,6 +377,7 @@ export function ChatAttachmentPreviewModal({
       sourceWorkspaceId: state.target.workspaceId,
       sourcePath: state.target.relativePath,
       isDirectory: false,
+      sourceLabel: formatTransferSourceLabel(files.pin),
     });
   };
 

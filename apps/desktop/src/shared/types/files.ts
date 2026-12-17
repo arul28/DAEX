@@ -143,6 +143,8 @@ export type FilesReadFileRangeArgs = {
   offset: number;
   /** Bytes to read, clamped to [1, 512KB]. Defaults to 256KB. */
   length?: number;
+  /** Return exact raw bytes as base64 even for text extensions (lossless transfers). */
+  raw?: boolean;
 };
 
 export type FilesReadFileRangeResult = {

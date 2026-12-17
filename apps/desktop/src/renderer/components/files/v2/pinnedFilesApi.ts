@@ -57,6 +57,7 @@ export type PinnedFilesApi = {
     path: string;
     offset: number;
     length: number;
+    raw?: boolean;
   }) => Promise<FilesReadFileRangeResult>;
   writeText: (args: FilesWriteTextArgs) => Promise<void>;
   writeTextAtomic: (args: WriteTextAtomicArgs) => Promise<void>;

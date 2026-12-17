@@ -5,14 +5,29 @@ import type { OpenProjectBinding } from "../../../shared/types/core";
 import { isPathEqualOrDescendant, isWindowsAbsolutePath, normalizePath } from "../../lib/pathUtils";
 import { showToast } from "../app/toast/toastStore";
 import { nextFilesOpenNonce, requestFilesOpenInTools } from "../files/v2/filesOpenRequests";
-import { cacheScopeKey } from "../../lib/tabBindingKey";
-import { rootAppStoreApi } from "../../state/appStore";
-import { isAccountAnsweredPin } from "../../../shared/adeCloud/binding";
-import { withChatPin } from "./chatMachinePin";
 import { ADE_DEEPLINK_SCHEME_SOURCE } from "../../../shared/deeplinkSchemes";
 import { isLikelyHarnessArtifactPath } from "../../../shared/harnessArtifactPaths";
 import { openHarnessArtifactPreview } from "./harnessArtifactPreviewStore";
-import { logRendererDebugEvent } from "../../lib/debugLog";
+import {
+  cachedFilesWorkspaces,
+  loadFilesWorkspaces,
+  machineCacheKey,
+  resolveChatWorkspaceFileTarget,
+  type ResolvedChatFileTarget,
+} from "./chatWorkspacePathResolution";
+
+export {
+  classifyMediaPath,
+  probeTerminalPath,
+  probeWorkspacePath,
+  resetFilesWorkspaceCacheForTests,
+  resolveChatTransferTarget,
+  resolveChatWorkspaceFileTarget,
+  type MediaPathClass,
+  type ResolvedChatFileTarget,
+  type ResolvedChatTransferTarget,
+  type WorkspacePathProbe,
+} from "./chatWorkspacePathResolution";
 
 /**
  * Recognising the file paths an agent writes into chat, and turning them into
@@ -357,35 +372,6 @@ export function resolveFilesNavigationTarget<W extends Pick<FilesWorkspace, "roo
  */
 export type ChatWorkspacePathOpener = (path: string | WorkspacePathLocation) => void;
 
-export type ResolvedChatFileTarget =
-  | {
-      kind: "resolved";
-      path: string;
-      pathType: "file" | "directory";
-      workspaceId: string;
-      workspaceName: string;
-      laneId: string | null;
-      pin: OpenProjectBinding | null;
-      startLine?: number;
-      startColumn?: number;
-    }
-  | {
-      kind: "ambiguous";
-      query: string;
-      laneId: string | null;
-      pin: OpenProjectBinding | null;
-    }
-  | {
-      kind: "outside";
-      rawPath: string;
-    }
-  | {
-      kind: "missing";
-      path: string;
-      workspaceName: string | null;
-      hasDirectory: boolean;
-    };
-
 export type ChatWorkspacePathContextValue = {
   openWorkspacePath: ChatWorkspacePathOpener;
   /** Resolve a chat path across lanes and connected machines without navigating. */
@@ -395,557 +381,6 @@ export type ChatWorkspacePathContextValue = {
   /** Warm the workspace roots so display formatting can resolve. */
   ensureWorkspacesLoaded: () => void;
 };
-
-/**
- * Builds the opener: resolve the path against the known workspaces, then route
- * to the Files tab with the lane and `:line` carried in navigation state.
- *
- * Workspaces load lazily — the list starts empty and is only fetched when an
- * ABSOLUTE path fails to resolve, since relative paths never need it. An
- * unresolvable path is a no-op by design: a path the agent invented, or one
- * outside every workspace, should do nothing rather than navigate somewhere
- * arbitrary.
- */
-/**
- * Workspace roots are app-global and change only when lanes do, so they are
- * cached per module: several chat surfaces mount an opener at once (the pane
- * and the message list each provide one) and they should not each pay an IPC
- * round trip.
- *
- * Loading stays LAZY — chat surfaces deliberately do not fetch on mount, or
- * every open chat would pay for roots it may never need. The cache is warmed
- * either by the first path click or by `ensureWorkspacesLoaded`, which callers
- * that need lane-relative *display* call at the moment they render paths.
- * `force` re-reads after a resolve miss, which is how a lane created since the
- * warm-up is picked up.
- */
-/**
- * Keyed by machine, not global. A chat on another machine lists THAT machine's
- * workspaces; folding them into one cache would let a foreign lane id resolve
- * against the local roster (or the reverse) and open the wrong worktree.
- */
-const BOUND_MACHINE_CACHE_KEY = "bound";
-
-function machineCacheKey(pin: OpenProjectBinding | null | undefined): string {
-  return cacheScopeKey(pin) ?? BOUND_MACHINE_CACHE_KEY;
-}
-
-const cachedFilesWorkspaces = new Map<string, FilesWorkspace[]>();
-const inflightFilesWorkspaces = new Map<string, Promise<FilesWorkspace[]>>();
-/** Bounded so a long transcript full of media references cannot grow it forever. */
-const RESOLVED_MEDIA_TARGETS_MAX = 500;
-const resolvedMediaTargets = new Map<string, {
-  expiresAt: number;
-  target: { workspaceId: string; relativePath: string };
-}>();
-const mediaWorkspaceLists = new Map<string, {
-  expiresAt: number;
-  pending: Promise<FilesWorkspace[]>;
-}>();
-
-function loadMediaWorkspaces(pin: OpenProjectBinding | null): Promise<FilesWorkspace[]> {
-  const key = machineCacheKey(pin);
-  const cached = mediaWorkspaceLists.get(key);
-  if (cached && cached.expiresAt > Date.now()) return cached.pending;
-  const pending = loadFilesWorkspaces(pin, true);
-  mediaWorkspaceLists.set(key, { expiresAt: Date.now() + 30_000, pending });
-  void pending.catch(() => mediaWorkspaceLists.delete(key));
-  return pending;
-}
-
-export type MediaPathClass =
-  | { kind: "resolved"; target: { workspaceId: string; relativePath: string } }
-  /** An absolute path no root of this project holds (a file in /tmp, another repo). */
-  | { kind: "outside" }
-  /** Not readable here for any other reason: it does not parse, or no root list to read it against. */
-  | { kind: "unavailable" };
-
-/**
- * Where a media path in a chat lives: resolved with the same lane selection
- * rules as opening a chat file link, else `outside` when it is an absolute
- * path that no root holds, read against a root list that loaded with at least
- * one root. A path that does not parse, a relative one that did not resolve,
- * or an empty root list (a machine still answering, or a failed read) is
- * `unavailable`, not `outside`.
- */
-export async function classifyMediaPath(args: {
-  path: string | WorkspacePathLocation;
-  laneId: string | null;
-  pin: OpenProjectBinding | null;
-}): Promise<MediaPathClass> {
-  const path = typeof args.path === "string" ? parseWorkspacePathLocation(args.path) : args.path;
-  if (!path) return { kind: "unavailable" };
-  const key = `${machineCacheKey(args.pin)}\0${args.laneId ?? ""}\0${normalizePath(path.path)}`;
-  const cached = resolvedMediaTargets.get(key);
-  if (cached) {
-    if (cached.expiresAt > Date.now()) return { kind: "resolved", target: cached.target };
-    resolvedMediaTargets.delete(key);
-  }
-
-  // Force a fresh root list after the short media-target cache expires, so a newly
-  // created workspace becomes available without waiting for a Files tab visit.
-  const workspaces = await loadMediaWorkspaces(args.pin);
-  const target = resolveFilesNavigationTarget({
-    path,
-    workspaces,
-    fallbackLaneId: args.laneId,
-  });
-  // An absolute path uses the root it matched, which may be an external
-  // workspace with no lane; a relative one belongs to the chat's lane.
-  const workspace = target
-    ? target.workspace
-      ?? workspaces.find((candidate) => candidate.laneId === target.laneId)
-      ?? workspaces.find((candidate) => candidate.kind === "primary")
-    : undefined;
-  if (!target || !workspace) {
-    const candidate = normalizePath(path.path);
-    const absolute = candidate.startsWith("/") || isWindowsAbsolutePath(candidate);
-    const outside = absolute
-      && workspaces.length > 0
-      && !workspaces.some((root) => isPathEqualOrDescendant(candidate, normalizePath(root.rootPath)));
-    return { kind: outside ? "outside" : "unavailable" };
-  }
-  const resolved = { workspaceId: workspace.id, relativePath: target.openFilePath };
-  if (resolvedMediaTargets.size >= RESOLVED_MEDIA_TARGETS_MAX) {
-    // Maps iterate in insertion order, so the first key is the oldest entry.
-    const oldest = resolvedMediaTargets.keys().next().value;
-    if (oldest !== undefined) resolvedMediaTargets.delete(oldest);
-  }
-  resolvedMediaTargets.set(key, { target: resolved, expiresAt: Date.now() + 30_000 });
-  return { kind: "resolved", target: resolved };
-}
-
-export function resetFilesWorkspaceCacheForTests(): void {
-  cachedFilesWorkspaces.clear();
-  inflightFilesWorkspaces.clear();
-  resolvedMediaTargets.clear();
-  mediaWorkspaceLists.clear();
-}
-
-async function loadFilesWorkspaces(
-  pin: OpenProjectBinding | null | undefined,
-  force = false,
-): Promise<FilesWorkspace[]> {
-  const key = machineCacheKey(pin);
-  const cached = cachedFilesWorkspaces.get(key) ?? null;
-  if (!force && cached) return cached;
-  const listWorkspaces = typeof window !== "undefined" ? window.ade?.files?.listWorkspaces : undefined;
-  if (typeof listWorkspaces !== "function") return cached ?? [];
-  // A forced read must not be answered by a request that started BEFORE the
-  // caller discovered its miss — that response predates the lane it is looking
-  // for, so the "re-read after a miss" recovery would never actually recover.
-  const inflight = inflightFilesWorkspaces.get(key);
-  if (force && inflight) {
-    await inflight.catch(() => undefined);
-  }
-  let pending = inflightFilesWorkspaces.get(key);
-  if (!pending) {
-    pending = withChatPin(pin, (chatPin) => listWorkspaces({}, chatPin))
-      .then((reply) => {
-        // Every reader of this list takes `rootPath` as a string, and some read
-        // it while a reply draws. A row without one (an older machine's brain)
-        // is dropped here, once, and said so.
-        const rows: unknown[] = Array.isArray(reply) ? reply : [];
-        const next = rows.filter((workspace): workspace is FilesWorkspace =>
-          typeof (workspace as FilesWorkspace | null)?.rootPath === "string");
-        if (next.length !== rows.length || !Array.isArray(reply)) {
-          logRendererDebugEvent("renderer.files_workspaces_malformed", {
-            dropped: rows.length - next.length,
-            total: rows.length,
-            notArray: !Array.isArray(reply),
-          });
-        }
-        cachedFilesWorkspaces.set(key, next);
-        return next;
-      })
-      .catch(() => cachedFilesWorkspaces.get(key) ?? [])
-      .finally(() => {
-        inflightFilesWorkspaces.delete(key);
-      });
-    inflightFilesWorkspaces.set(key, pending);
-  }
-  return pending;
-}
-
-/** How many index hits to inspect when probing what a clicked path actually is. */
-const PATH_PROBE_LIMIT = 60;
-
-export type WorkspacePathProbe =
-  | { kind: "file"; path: string }
-  | { kind: "directory"; path: string }
-  | { kind: "ambiguous"; query: string }
-  | { kind: "missing" };
-
-/**
- * Asks the workspace's file-name index what a clicked token actually is.
- *
- * This is the fix for the two silent failures users hit most. An agent writes a
- * BARE filename far more often than a full path ("see FilesWorkbench.tsx"), and
- * the old code assumed any path without a separator sat at the workspace root —
- * so it opened `<lane>/FilesWorkbench.tsx`, which does not exist, and failed
- * with a thin error strip. It also assumed every clickable token was a file, so
- * a folder name was opened as one and errored the same way.
- */
-export async function probeWorkspacePath(args: {
-  workspaceId: string;
-  path: string;
-  pin: OpenProjectBinding | null | undefined;
-  refreshIndex?: boolean;
-  includeIgnored?: boolean;
-}): Promise<WorkspacePathProbe> {
-  const quickOpen = typeof window !== "undefined" ? window.ade?.files?.quickOpen : undefined;
-  if (typeof quickOpen !== "function") return { kind: "file", path: args.path };
-
-  const normalized = normalizePath(args.path).replace(/^\/+/, "").replace(/\/+$/, "");
-  if (!normalized.length) return { kind: "missing" };
-  // A bare name is searched by name; a full path is searched by itself so an
-  // exact hit ranks at all in a repo with many same-named files.
-  const query = normalized;
-
-  let items: { path: string }[] = [];
-  try {
-    items = await withChatPin(args.pin, (chatPin) => quickOpen({
-      workspaceId: args.workspaceId,
-      query,
-      limit: PATH_PROBE_LIMIT,
-      includeIgnored: args.includeIgnored ?? false,
-      ...(args.refreshIndex ? { refreshIndex: true } : {}),
-    }, chatPin));
-  } catch {
-    // A failed probe must not swallow the click: fall back to the old
-    // assumption and let the workbench report whatever it hits.
-    return { kind: "file", path: normalized };
-  }
-
-  const lowered = normalized.toLowerCase();
-  const exact = items.find((item) => normalizePath(item.path).toLowerCase() === lowered);
-  if (exact) return { kind: "file", path: normalizePath(exact.path) };
-
-  const directoryPrefix = `${lowered}/`;
-  if (items.some((item) => normalizePath(item.path).toLowerCase().startsWith(directoryPrefix))) {
-    return { kind: "directory", path: normalized };
-  }
-
-  // Not relative to the workspace root as written: a bare name, or a path the
-  // agent gave from inside a subfolder. Any indexed file ending in those
-  // segments is a candidate, and the index ranks them ahead of loose matches.
-  const suffix = `/${lowered}`;
-  const matches = items.filter((item) => normalizePath(item.path).toLowerCase().endsWith(suffix));
-  if (matches.length === 1) return { kind: "file", path: normalizePath(matches[0]!.path) };
-  if (matches.length > 1) return { kind: "ambiguous", query: normalized };
-  return { kind: "missing" };
-}
-
-/** Real read of a path the index does not know, for a file it has not indexed yet. */
-async function workspaceFileIsMissing(args: {
-  workspaceId: string;
-  path: string;
-  pin: OpenProjectBinding | null | undefined;
-}): Promise<boolean> {
-  const readFile = typeof window !== "undefined" ? window.ade?.files?.readFile : undefined;
-  if (typeof readFile !== "function") return false;
-  try {
-    await withChatPin(args.pin, (chatPin) => readFile({ workspaceId: args.workspaceId, path: args.path }, chatPin));
-    return false;
-  } catch (error) {
-    // Anything other than "not there" (a binary refusal, a permission error) is
-    // better explained by the workbench than by a false "can't find it".
-    return /does not exist|ENOENT|no such file/i.test(error instanceof Error ? error.message : String(error));
-  }
-}
-
-/**
- * Whether a path printed in a terminal can be opened, for its hover link: same
- * rules as a click on one in chat, with cached roots and only one real read.
- * A relative path is tried against the terminal's own folder first.
- */
-export async function probeTerminalPath(args: {
-  location: WorkspacePathLocation;
-  laneId: string | null;
-  cwd: string | null;
-  pin: OpenProjectBinding | null;
-}): Promise<{ openable: boolean; path: string }> {
-  const closed = { openable: false, path: args.location.path };
-  let workspaces = await loadFilesWorkspaces(args.pin);
-  if (workspaces.length === 0) workspaces = await loadFilesWorkspaces(args.pin, true);
-  const target = resolveFilesNavigationTarget({
-    path: args.location,
-    workspaces,
-    fallbackLaneId: args.laneId,
-  });
-  if (!target) return closed;
-  const workspace = target.workspace
-    ?? workspaces.find((candidate) => candidate.laneId === target.laneId)
-    ?? null;
-  if (!workspace) return closed;
-
-  if (!target.workspace && args.cwd) {
-    const root = normalizePath(workspace.rootPath);
-    const cwd = normalizePath(args.cwd);
-    if (isPathEqualOrDescendant(cwd, root)) {
-      const joined = `${cwd.replace(/\/+$/, "")}/${target.openFilePath}`;
-      const relative = joined.slice(root.length).replace(/^\/+/, "");
-      const probe = await probeWorkspacePath({ workspaceId: workspace.id, path: relative, pin: args.pin });
-      if (probe.kind === "file" && normalizePath(probe.path).toLowerCase() === relative.toLowerCase()) {
-        return { openable: true, path: joined };
-      }
-      if (probe.kind === "directory") return { openable: true, path: joined };
-    }
-  }
-
-  const probe = await probeWorkspacePath({ workspaceId: workspace.id, path: target.openFilePath, pin: args.pin });
-  if (probe.kind !== "missing") return { openable: true, path: args.location.path };
-  // The index misses new files. Only a name that looks like a file earns a read.
-  if (!target.openFilePath.includes("/") || !/\.[A-Za-z0-9]{1,8}$/.test(target.openFilePath)) return closed;
-  const missing = await workspaceFileIsMissing({ workspaceId: workspace.id, path: target.openFilePath, pin: args.pin });
-  return missing ? closed : { openable: true, path: args.location.path };
-}
-
-const MAX_CROSS_MACHINE_PROBE_TARGETS = 6;
-
-function otherOnlineMachinePins(excludePin: OpenProjectBinding | null | undefined): OpenProjectBinding[] {
-  const state = rootAppStoreApi.getState();
-  const activeBinding = state.projectBinding ?? null;
-  const excludeKey = excludePin?.key ?? activeBinding?.key ?? null;
-  const seen = new Set<string>(excludeKey ? [excludeKey] : []);
-  const pins: OpenProjectBinding[] = [];
-
-  if (activeBinding && !seen.has(activeBinding.key) && !isAccountAnsweredPin(activeBinding)) {
-    seen.add(activeBinding.key);
-    pins.push(activeBinding);
-  }
-  const entries = Object.values(state.crossMachineLanesByMachineId ?? {});
-  for (const entry of entries) {
-    if (!entry.online || !entry.binding) continue;
-    if (seen.has(entry.binding.key) || isAccountAnsweredPin(entry.binding)) continue;
-    seen.add(entry.binding.key);
-    pins.push(entry.binding);
-    if (pins.length >= MAX_CROSS_MACHINE_PROBE_TARGETS) break;
-  }
-  return pins;
-}
-
-async function resolveInWorkspace(args: {
-  workspace: FilesWorkspace;
-  openFilePath: string;
-  pin: OpenProjectBinding | null;
-  startLine?: number;
-  startColumn?: number;
-  allowRefreshAndIgnored: boolean;
-}): Promise<
-  | { kind: "resolved"; result: Extract<ResolvedChatFileTarget, { kind: "resolved" }> }
-  | { kind: "ambiguous"; query: string }
-  | { kind: "missing" }
-> {
-  const { workspace, openFilePath, pin, startLine, startColumn, allowRefreshAndIgnored } = args;
-  const hasDirectory = openFilePath.includes("/");
-  let probe = await probeWorkspacePath({ workspaceId: workspace.id, path: openFilePath, pin });
-  if (probe.kind === "missing" && allowRefreshAndIgnored && !hasDirectory) {
-    // A bare name can miss when a file was just created (e.g. an agent-generated
-    // PDF) or sits in a gitignored output folder. Refresh once, including ignored.
-    probe = await probeWorkspacePath({
-      workspaceId: workspace.id,
-      path: openFilePath,
-      pin,
-      refreshIndex: true,
-      includeIgnored: true,
-    });
-  }
-  if (probe.kind === "ambiguous") {
-    return { kind: "ambiguous", query: probe.query };
-  }
-  if (probe.kind === "missing") {
-    if (!hasDirectory) return { kind: "missing" };
-    const missing = await workspaceFileIsMissing({ workspaceId: workspace.id, path: openFilePath, pin });
-    if (missing) return { kind: "missing" };
-    return {
-      kind: "resolved",
-      result: {
-        kind: "resolved",
-        path: openFilePath,
-        pathType: "file",
-        workspaceId: workspace.id,
-        workspaceName: workspace.name,
-        laneId: workspace.laneId ?? null,
-        pin,
-        startLine,
-        startColumn,
-      },
-    };
-  }
-  return {
-    kind: "resolved",
-    result: {
-      kind: "resolved",
-      path: probe.path,
-      pathType: probe.kind === "directory" ? "directory" : "file",
-      workspaceId: workspace.id,
-      workspaceName: workspace.name,
-      laneId: workspace.laneId ?? null,
-      pin,
-      startLine: probe.kind === "directory" ? undefined : startLine,
-      startColumn: probe.kind === "directory" ? undefined : startColumn,
-    },
-  };
-}
-
-/**
- * Resolve a file path mentioned in chat against the chat's own workspace first,
- * then other lanes on the same machine, then other connected machines.
- * Shared by click-to-open, hover-download, and Copy-to actions so every surface
- * routes cross-machine and cross-thread paths identically.
- */
-export async function resolveChatWorkspaceFileTarget(args: {
-  path: string | WorkspacePathLocation;
-  laneId: string | null;
-  pin: OpenProjectBinding | null;
-  onWorkspacesLoaded?: (workspaces: FilesWorkspace[]) => void;
-}): Promise<ResolvedChatFileTarget> {
-  const { path, laneId, pin, onWorkspacesLoaded } = args;
-  const rawPath = typeof path === "string" ? path : path.path;
-  const parsed = typeof path === "string" ? parseWorkspacePathLocation(path) : path;
-  const normalizedRaw = parsed ? normalizePath(parsed.path) : normalizePath(rawPath);
-  const isAbsolute = normalizedRaw.startsWith("/") || isWindowsAbsolutePath(normalizedRaw);
-
-  const primaryWorkspaces = await loadFilesWorkspaces(pin, true);
-  onWorkspacesLoaded?.(primaryWorkspaces);
-
-  const primaryTarget = resolveFilesNavigationTarget({
-    path,
-    workspaces: primaryWorkspaces,
-    fallbackLaneId: laneId,
-  });
-
-  let primaryWorkspace: FilesWorkspace | null = null;
-  if (primaryTarget) {
-    primaryWorkspace = primaryTarget.workspace
-      ?? (primaryTarget.laneId
-        ? primaryWorkspaces.find((candidate) => candidate.laneId === primaryTarget.laneId) ?? null
-        : null)
-      ?? primaryWorkspaces.find((candidate) => candidate.kind === "primary")
-      ?? primaryWorkspaces[0]
-      ?? null;
-
-    if (primaryWorkspace) {
-      const check = await resolveInWorkspace({
-        workspace: primaryWorkspace,
-        openFilePath: primaryTarget.openFilePath,
-        pin,
-        startLine: primaryTarget.startLine,
-        startColumn: primaryTarget.startColumn,
-        allowRefreshAndIgnored: true,
-      });
-      if (check.kind === "resolved") return check.result;
-      if (check.kind === "ambiguous") {
-        return {
-          kind: "ambiguous",
-          query: check.query,
-          laneId: primaryWorkspace.laneId ?? primaryTarget.laneId,
-          pin,
-        };
-      }
-    } else if (!isAbsolute) {
-      // No workspace roster yet (e.g. offline/minimal test seam): preserve legacy pass-through.
-      return {
-        kind: "resolved",
-        path: primaryTarget.openFilePath,
-        pathType: "file",
-        workspaceId: primaryTarget.laneId ?? "",
-        workspaceName: "this project",
-        laneId: primaryTarget.laneId,
-        pin,
-        startLine: primaryTarget.startLine,
-        startColumn: primaryTarget.startColumn,
-      };
-    }
-
-    // Cross-thread / cross-lane fallback on the same machine for relative paths:
-    // if Thread A mentions a file created in Lane B, find it instead of failing.
-    if (!isAbsolute && primaryWorkspaces.length > 1) {
-      for (const candidate of primaryWorkspaces) {
-        if (candidate.id === primaryWorkspace?.id) continue;
-        const check = await resolveInWorkspace({
-          workspace: candidate,
-          openFilePath: primaryTarget.openFilePath,
-          pin,
-          startLine: primaryTarget.startLine,
-          startColumn: primaryTarget.startColumn,
-          allowRefreshAndIgnored: false,
-        });
-        if (check.kind === "resolved") return check.result;
-        if (check.kind === "ambiguous") {
-          return { kind: "ambiguous", query: check.query, laneId: candidate.laneId ?? null, pin };
-        }
-      }
-    }
-  }
-
-  // Cross-machine fallback: either an absolute path owned by another connected
-  // computer, or a relative path created in a thread running on another computer.
-  const otherPins = otherOnlineMachinePins(pin);
-  for (const otherPin of otherPins) {
-    let otherWorkspaces = await loadFilesWorkspaces(otherPin, false);
-    if (otherWorkspaces.length === 0) {
-      otherWorkspaces = await loadFilesWorkspaces(otherPin, true);
-    }
-    if (otherWorkspaces.length === 0) continue;
-
-    if (isAbsolute) {
-      const matched = resolveFilesNavigationTarget({
-        path,
-        workspaces: otherWorkspaces,
-        fallbackLaneId: null,
-      });
-      if (!matched?.workspace) continue;
-      const check = await resolveInWorkspace({
-        workspace: matched.workspace,
-        openFilePath: matched.openFilePath,
-        pin: otherPin,
-        startLine: matched.startLine,
-        startColumn: matched.startColumn,
-        allowRefreshAndIgnored: true,
-      });
-      if (check.kind === "resolved") return check.result;
-      if (check.kind === "ambiguous") {
-        return { kind: "ambiguous", query: check.query, laneId: matched.workspace.laneId ?? null, pin: otherPin };
-      }
-      continue;
-    }
-
-    if (primaryTarget) {
-      // Order worktrees before primary so feature-branch files match their lane first.
-      const ordered = [...otherWorkspaces].sort((a, b) => {
-        const aLane = laneId && a.laneId === laneId ? 0 : a.kind === "primary" ? 2 : 1;
-        const bLane = laneId && b.laneId === laneId ? 0 : b.kind === "primary" ? 2 : 1;
-        return aLane - bLane;
-      });
-      for (const candidate of ordered) {
-        const check = await resolveInWorkspace({
-          workspace: candidate,
-          openFilePath: primaryTarget.openFilePath,
-          pin: otherPin,
-          startLine: primaryTarget.startLine,
-          startColumn: primaryTarget.startColumn,
-          allowRefreshAndIgnored: false,
-        });
-        if (check.kind === "resolved") return check.result;
-        if (check.kind === "ambiguous") {
-          return { kind: "ambiguous", query: check.query, laneId: candidate.laneId ?? null, pin: otherPin };
-        }
-      }
-    }
-  }
-
-  if (!primaryTarget) {
-    return { kind: "outside", rawPath };
-  }
-  return {
-    kind: "missing",
-    path: primaryTarget.openFilePath,
-    workspaceName: primaryWorkspace?.name ?? null,
-    hasDirectory: primaryTarget.openFilePath.includes("/"),
-  };
-}
 
 /**
  * False where chats render inside the Work route but with no Files panel beside
@@ -1071,10 +506,13 @@ export function useWorkspacePathOpener(args: {
     }
 
     const laneState = resolved.laneId ? { laneId: resolved.laneId } : {};
+    const workspaceState = resolved.workspaceId && !("unverified" in resolved && resolved.unverified)
+      ? { workspaceId: resolved.workspaceId }
+      : {};
     const pinState = resolved.pin ? { filesPin: resolved.pin } : {};
 
     if (resolved.kind === "ambiguous") {
-      navigate("/files", { state: { ...laneState, ...pinState, searchQuery: resolved.query } });
+      navigate("/files", { state: { ...laneState, ...workspaceState, ...pinState, searchQuery: resolved.query } });
       return;
     }
 
@@ -1082,7 +520,7 @@ export function useWorkspacePathOpener(args: {
     // the conversation in the Work tools pane (even when the chat runs on a
     // paired/cloud machine, since WorkFilesTool mounts with the chat's pin).
     // Files on another lane or another machine open in the full Files tab with
-    // the winning `filesPin` and `laneId`.
+    // the winning `filesPin`, `workspaceId`, and `laneId`.
     const sameMachineAsChat = (resolved.pin?.key ?? null) === (chatPin?.key ?? null);
     const belongsToThisChatsLane = resolved.laneId != null && resolved.laneId === laneId;
     if (sameMachineAsChat && belongsToThisChatsLane && inWorkSurface) {
@@ -1103,6 +541,7 @@ export function useWorkspacePathOpener(args: {
       state: {
         openFilePath: resolved.path,
         ...laneState,
+        ...workspaceState,
         ...(typeof resolved.startLine === "number" ? { startLine: resolved.startLine } : {}),
         ...(typeof resolved.startColumn === "number" ? { startColumn: resolved.startColumn } : {}),
         ...(resolved.pathType === "directory" ? { openPathType: "directory" } : {}),

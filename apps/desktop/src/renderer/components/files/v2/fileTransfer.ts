@@ -1,7 +1,8 @@
-import type { FileTreeNode } from "../../../../shared/types";
+import type { FileTreeNode, OpenProjectBinding } from "../../../../shared/types";
 import { isAccountAnsweredPin } from "../../../../shared/adeCloud/binding";
 import { BRAND } from "../../../../shared/brand";
 import { formatBytes } from "../../../../shared/formatting";
+import { isAdeAvailable } from "../../../lib/adeAvailability";
 import { base64ToBytes, bytesToBase64 } from "../../../lib/base64";
 import { plainErrorText } from "../../../lib/plainError";
 import { revealLabel } from "../../../lib/platform";
@@ -10,6 +11,8 @@ import type { PinnedFilesApi } from "./pinnedFilesApi";
 
 /** Matches fileService's max range length (`512 KB`). */
 const TRANSFER_CHUNK_BYTES = 512 * 1024;
+/** Stay well under localFileSaveIpc's 4 MiB base64 ceiling (~2.67 MiB base64 per 2 MiB raw). */
+const MAX_IPC_RAW_CHUNK_BYTES = 2 * 1024 * 1024;
 /** Matches fileService's `CHUNKED_WRITE_MAX_BYTES` (`64 MB`). */
 export const MAX_CROSS_MACHINE_COPY_FILE_BYTES = 64 * 1024 * 1024;
 /** Web browser in-memory download ceiling to avoid tab OOM. */
@@ -46,12 +49,30 @@ export type CopyBetweenWorkspacesResult =
   | { status: "conflict"; existingPath: string }
   | { status: "copied"; destinationPath: string; filesCopied: number; bytesCopied: number };
 
+type NativeLocalSaveApi = {
+  beginLocalSave: NonNullable<Window["ade"]["files"]["beginLocalSave"]>;
+  writeLocalSaveChunk: NonNullable<Window["ade"]["files"]["writeLocalSaveChunk"]>;
+  finishLocalSave: NonNullable<Window["ade"]["files"]["finishLocalSave"]>;
+  abortLocalSave: NonNullable<Window["ade"]["files"]["abortLocalSave"]>;
+};
+
+type DownloadSink = {
+  readonly isNative: boolean;
+  write: (bytes: Uint8Array) => Promise<void>;
+  finish: () => Promise<Extract<DownloadResult, { canceled: false }>>;
+  abort: () => Promise<void>;
+};
+
 function normalizeRelativeTransferPath(rawPath: string): string {
   return rawPath
     .replace(/\\/g, "/")
     .replace(/^\/+/, "")
     .replace(/\/+$/, "")
     .replace(/\/{2,}/g, "/");
+}
+
+function isSafeSingleSegment(name: string): boolean {
+  return Boolean(name) && name !== "." && name !== ".." && name !== ".git" && !name.includes("/") && !name.includes("\\") && !name.includes("\0");
 }
 
 function assertSafeRelativeTransferPath(rawPath: string): string {
@@ -61,11 +82,8 @@ function assertSafeRelativeTransferPath(rawPath: string): string {
   }
   const segments = normalized.split("/");
   for (const segment of segments) {
-    if (!segment || segment === "." || segment === ".." || segment === ".git") {
+    if (!isSafeSingleSegment(segment)) {
       throw new Error(`"${rawPath}" is not a valid destination path.`);
-    }
-    if (segment.includes("\0")) {
-      throw new Error(`"${rawPath}" contains an invalid character.`);
     }
   }
   return normalized;
@@ -75,6 +93,15 @@ export function basenameOfPath(filePath: string, fallback = "download"): string 
   const normalized = normalizeRelativeTransferPath(filePath);
   const last = normalized.split("/").filter(Boolean).pop();
   return last && last.trim() ? last.trim() : fallback;
+}
+
+export function formatTransferSourceLabel(
+  pin: OpenProjectBinding | null | undefined,
+  workspaceName?: string | null,
+): string | undefined {
+  const machine = pin?.kind === "remote" ? pin.runtimeName : null;
+  const label = [machine, workspaceName ?? null].filter(Boolean).join(" · ");
+  return label || undefined;
 }
 
 function splitNameAndExtension(fileName: string, isDirectory: boolean): { stem: string; ext: string } {
@@ -109,14 +136,24 @@ function isNotFoundError(error: unknown): boolean {
   return /ENOENT|does not exist|no such file|not found|404/i.test(text);
 }
 
-function hasNativeLocalSave(): boolean {
+function getNativeLocalSaveApi(): NativeLocalSaveApi | null {
   const api = typeof window !== "undefined" ? window.ade?.files : undefined;
-  return (
-    typeof api?.beginLocalSave === "function"
-    && typeof api?.writeLocalSaveChunk === "function"
-    && typeof api?.finishLocalSave === "function"
-    && typeof api?.abortLocalSave === "function"
-  );
+  // Use `isAdeAvailable` because the web client wraps missing desktop methods in
+  // callable stubs that throw when invoked; plain `typeof === "function"` passes.
+  if (
+    isAdeAvailable(api?.beginLocalSave)
+    && isAdeAvailable(api?.writeLocalSaveChunk)
+    && isAdeAvailable(api?.finishLocalSave)
+    && isAdeAvailable(api?.abortLocalSave)
+  ) {
+    return {
+      beginLocalSave: api.beginLocalSave,
+      writeLocalSaveChunk: api.writeLocalSaveChunk,
+      finishLocalSave: api.finishLocalSave,
+      abortLocalSave: api.abortLocalSave,
+    };
+  }
+  return null;
 }
 
 function triggerBrowserBlobDownload(parts: BlobPart[], fileName: string, mimeType = "application/octet-stream"): number {
@@ -129,9 +166,100 @@ function triggerBrowserBlobDownload(parts: BlobPart[], fileName: string, mimeTyp
   document.body.appendChild(anchor);
   anchor.click();
   anchor.remove();
-  // Defer revoke so browsers finish initiating the save stream before releasing the blob.
   window.setTimeout(() => URL.revokeObjectURL(url), 60_000);
   return blob.size;
+}
+
+async function openDownloadSink(args: {
+  defaultFileName: string;
+  dialogTitle: string;
+  mimeType?: string;
+}): Promise<DownloadSink | null> {
+  const native = getNativeLocalSaveApi();
+  if (native) {
+    const begun = await native.beginLocalSave({
+      defaultFileName: args.defaultFileName,
+      title: args.dialogTitle,
+    });
+    if (begun.canceled) return null;
+    let settled = false;
+    return {
+      isNative: true,
+      write: async (bytes) => {
+        for (let offset = 0; offset < bytes.byteLength; offset += MAX_IPC_RAW_CHUNK_BYTES) {
+          const slice = bytes.subarray(offset, Math.min(offset + MAX_IPC_RAW_CHUNK_BYTES, bytes.byteLength));
+          await native.writeLocalSaveChunk({
+            saveId: begun.saveId,
+            chunkBase64: bytesToBase64(slice),
+          });
+        }
+      },
+      finish: async () => {
+        settled = true;
+        const result = await native.finishLocalSave({ saveId: begun.saveId });
+        return {
+          canceled: false,
+          fileName: basenameOfPath(result.path, args.defaultFileName),
+          savedPath: result.path,
+          bytesWritten: result.bytesWritten,
+        };
+      },
+      abort: async () => {
+        if (settled) return;
+        settled = true;
+        await native.abortLocalSave({ saveId: begun.saveId }).catch(() => undefined);
+      },
+    };
+  }
+
+  const parts: Uint8Array<ArrayBuffer>[] = [];
+  return {
+    isNative: false,
+    write: async (bytes) => {
+      if (bytes.byteLength === 0) return;
+      const copy = new Uint8Array(new ArrayBuffer(bytes.byteLength));
+      copy.set(bytes);
+      parts.push(copy);
+    },
+    finish: async () => {
+      const bytesWritten = triggerBrowserBlobDownload(parts, args.defaultFileName, args.mimeType);
+      return {
+        canceled: false,
+        fileName: args.defaultFileName,
+        savedPath: null,
+        bytesWritten,
+      };
+    },
+    abort: async () => {
+      parts.length = 0;
+    },
+  };
+}
+
+/**
+ * Save already-held raw bytes (e.g., locally staged chat attachments) through
+ * the same native Save As dialog on Desktop or browser download on Web.
+ */
+export async function downloadRawBytes(args: {
+  bytes: Uint8Array;
+  fileName: string;
+  mimeType?: string;
+  title?: string;
+}): Promise<DownloadResult> {
+  const fileName = basenameOfPath(args.fileName);
+  const sink = await openDownloadSink({
+    defaultFileName: fileName,
+    dialogTitle: args.title ?? "Download file",
+    mimeType: args.mimeType,
+  });
+  if (!sink) return { canceled: true };
+  try {
+    await sink.write(args.bytes);
+    return await sink.finish();
+  } catch (error) {
+    await sink.abort();
+    throw error;
+  }
 }
 
 /**
@@ -154,6 +282,7 @@ async function forEachFileChunk(
   let totalWritten = 0;
   let guard = 0;
   let sawAnyPage = false;
+  let expectedTotalSize: number | null = null;
 
   while (offset != null) {
     throwIfAborted(opts.signal);
@@ -162,19 +291,27 @@ async function forEachFileChunk(
       path,
       offset,
       length: TRANSFER_CHUNK_BYTES,
+      raw: true,
     });
     throwIfAborted(opts.signal);
     sawAnyPage = true;
 
-    const declaredTotal = typeof page.totalSize === "number" && Number.isFinite(page.totalSize)
+    const declaredTotal = typeof page.totalSize === "number" && Number.isFinite(page.totalSize) && page.totalSize >= 0
       ? page.totalSize
-      : 0;
-    if (opts.maxBytes != null && declaredTotal > opts.maxBytes) {
-      throw new Error(
-        opts.maxBytesMessage
-          ? opts.maxBytesMessage(declaredTotal)
-          : `File is too large (${formatBytes(declaredTotal)}; limit is ${formatBytes(opts.maxBytes)}).`,
-      );
+      : null;
+    if (declaredTotal != null) {
+      if (expectedTotalSize == null) {
+        expectedTotalSize = declaredTotal;
+      } else if (declaredTotal !== expectedTotalSize) {
+        throw new Error("The file changed while it was being transferred. Please try again.");
+      }
+      if (opts.maxBytes != null && declaredTotal > opts.maxBytes) {
+        throw new Error(
+          opts.maxBytesMessage
+            ? opts.maxBytesMessage(declaredTotal)
+            : `File is too large (${formatBytes(declaredTotal)}; limit is ${formatBytes(opts.maxBytes)}).`,
+        );
+      }
     }
 
     if (page.content) {
@@ -189,7 +326,8 @@ async function forEachFileChunk(
         );
       }
       if (bytes.byteLength > 0) {
-        await onChunk(bytes, declaredTotal);
+        await onChunk(bytes, declaredTotal ?? 0);
+        throwIfAborted(opts.signal);
         totalWritten += bytes.byteLength;
       }
     }
@@ -208,122 +346,57 @@ async function forEachFileChunk(
   if (!sawAnyPage) {
     throw new Error("Could not read any data from the file.");
   }
+  if (expectedTotalSize != null && totalWritten !== expectedTotalSize) {
+    throw new Error("The file changed or ended early during transfer. Please try again.");
+  }
   return { totalBytes: totalWritten };
 }
 
 /**
  * Download a single file from any workspace (local, paired remote, or DAEX Cloud)
  * to the user's current computer.
- *
- * - On Desktop: opens the native Save As dialog (defaulting to Downloads) and
- *   streams chunks directly to disk with constant memory.
- * - On Web: streams into a Blob and triggers a browser download.
  */
 export async function downloadWorkspaceFile(args: {
   files: PinnedFilesApi;
   workspaceId: string;
   path: string;
   fileName?: string;
-  onProgress?: (progress: FileTransferProgress) => void;
   signal?: AbortSignal;
 }): Promise<DownloadResult> {
-  const { files, workspaceId, path, onProgress, signal } = args;
-  const fileName = args.fileName?.trim() || basenameOfPath(path);
+  const { files, workspaceId, path, signal } = args;
+  const fileName = basenameOfPath(args.fileName?.trim() || path);
+  const sink = await openDownloadSink({
+    defaultFileName: fileName,
+    dialogTitle: "Download file",
+  });
+  if (!sink) return { canceled: true };
 
-  if (hasNativeLocalSave()) {
-    const api = window.ade.files;
-    const begun = await api.beginLocalSave!({ defaultFileName: fileName, title: "Download file" });
-    if (begun.canceled) return { canceled: true };
-
-    let finished = false;
-    try {
-      let bytesTransferred = 0;
-      await forEachFileChunk(
-        files,
-        workspaceId,
-        path,
-        async (bytes, totalSize) => {
-          await api.writeLocalSaveChunk!({
-            saveId: begun.saveId,
-            chunkBase64: bytesToBase64(bytes),
-          });
-          bytesTransferred += bytes.byteLength;
-          onProgress?.({
-            filesDone: 0,
-            totalFiles: 1,
-            bytesTransferred,
-            totalBytes: totalSize || null,
-            currentPath: path,
-          });
-        },
-        { signal },
-      );
-      const result = await api.finishLocalSave!({ saveId: begun.saveId });
-      finished = true;
-      onProgress?.({
-        filesDone: 1,
-        totalFiles: 1,
-        bytesTransferred: result.bytesWritten,
-        totalBytes: result.bytesWritten,
-        currentPath: path,
-      });
-      return {
-        canceled: false,
-        fileName: basenameOfPath(result.path, fileName),
-        savedPath: result.path,
-        bytesWritten: result.bytesWritten,
-      };
-    } catch (error) {
-      if (!finished) {
-        await api.abortLocalSave!({ saveId: begun.saveId }).catch(() => undefined);
-      }
-      if (isAbortError(error)) return { canceled: true };
-      throw error;
-    }
-  }
-
-  // Web client fallback.
-  const parts: Uint8Array<ArrayBuffer>[] = [];
-  let bytesTransferred = 0;
   try {
     await forEachFileChunk(
       files,
       workspaceId,
       path,
-      (bytes, totalSize) => {
-        const copy = new Uint8Array(new ArrayBuffer(bytes.byteLength));
-        copy.set(bytes);
-        parts.push(copy);
-        bytesTransferred += bytes.byteLength;
-        onProgress?.({
-          filesDone: 0,
-          totalFiles: 1,
-          bytesTransferred,
-          totalBytes: totalSize || null,
-          currentPath: path,
-        });
+      async (bytes) => {
+        await sink.write(bytes);
       },
       {
         signal,
-        maxBytes: WEB_MAX_DOWNLOAD_BYTES,
-        maxBytesMessage: (size) =>
-          `"${fileName}" is ${formatBytes(size)}, which exceeds the ${formatBytes(WEB_MAX_DOWNLOAD_BYTES)} browser download limit. Download it from the ${BRAND.NAME} desktop app instead.`,
+        ...(sink.isNative
+          ? {}
+          : {
+              maxBytes: WEB_MAX_DOWNLOAD_BYTES,
+              maxBytesMessage: (size: number) =>
+                `"${fileName}" is ${formatBytes(size)}, which exceeds the ${formatBytes(WEB_MAX_DOWNLOAD_BYTES)} browser download limit. Download it from the ${BRAND.NAME} desktop app instead.`,
+            }),
       },
     );
+    throwIfAborted(signal);
+    return await sink.finish();
   } catch (error) {
+    await sink.abort();
     if (isAbortError(error)) return { canceled: true };
     throw error;
   }
-
-  const bytesWritten = triggerBrowserBlobDownload(parts, fileName);
-  onProgress?.({
-    filesDone: 1,
-    totalFiles: 1,
-    bytesTransferred: bytesWritten,
-    totalBytes: bytesWritten,
-    currentPath: path,
-  });
-  return { canceled: false, fileName, savedPath: null, bytesWritten };
 }
 
 type WalkedFolder = {
@@ -331,11 +404,15 @@ type WalkedFolder = {
   emptyDirs: string[];
 };
 
+const MAX_FOLDER_TRANSFER_ENTRIES = MAX_FOLDER_TRANSFER_FILES * 2;
+const GITHUB_CONTENTS_DIR_CAP = 1000;
+
 async function listAllChildrenInFolder(
   files: PinnedFilesApi,
   workspaceId: string,
   parentPath: string,
   signal?: AbortSignal,
+  budget?: { remaining: number },
 ): Promise<FileTreeNode[]> {
   const all: FileTreeNode[] = [];
   let offset = 0;
@@ -351,9 +428,26 @@ async function listAllChildrenInFolder(
     });
     throwIfAborted(signal);
     all.push(...page.children);
-    if (page.nextOffset == null || page.nextOffset <= offset) break;
+    if (budget) {
+      budget.remaining -= page.children.length;
+      if (budget.remaining < 0) {
+        throw new Error(`This folder has too many entries (over ${MAX_FOLDER_TRANSFER_ENTRIES.toLocaleString()}). Zip or archive it on that computer first.`);
+      }
+    }
+    if (page.nextOffset == null) break;
+    if (page.nextOffset <= offset) {
+      throw new Error("The folder listing stopped advancing before reaching the end of the directory.");
+    }
     offset = page.nextOffset;
-    if (++guard > 200) break;
+    if (++guard > 200) {
+      throw new Error("This folder has too many entries to list completely. Zip or archive it on that computer first.");
+    }
+  }
+  // GitHub's Contents API silently truncates directories at 1,000 entries for sleeping cloud lanes.
+  if (isAccountAnsweredPin(files.pin) && all.length >= GITHUB_CONTENTS_DIR_CAP) {
+    throw new Error(
+      `This folder has ${GITHUB_CONTENTS_DIR_CAP.toLocaleString()} or more items, which exceeds what can be read while the ${BRAND.CLOUD_NAME} computer is asleep. Wake the lane's computer to transfer the full folder.`,
+    );
   }
   return all;
 }
@@ -368,6 +462,7 @@ async function walkWorkspaceFolder(
   const collectedFiles: Array<{ sourcePath: string; relativePath: string }> = [];
   const emptyDirs: string[] = [];
   const visited = new Set<string>();
+  const budget = { remaining: MAX_FOLDER_TRANSFER_ENTRIES };
 
   const visit = async (currentPath: string, relPrefix: string, depth: number): Promise<void> => {
     if (depth > MAX_FOLDER_TRANSFER_DEPTH) {
@@ -376,11 +471,11 @@ async function walkWorkspaceFolder(
     if (visited.has(currentPath)) return;
     visited.add(currentPath);
 
-    const children = await listAllChildrenInFolder(files, workspaceId, currentPath, signal);
+    const children = await listAllChildrenInFolder(files, workspaceId, currentPath, signal, budget);
     let keptChildCount = 0;
     for (const child of children) {
       throwIfAborted(signal);
-      if (child.name === ".git") continue;
+      if (!isSafeSingleSegment(child.name)) continue;
       const childSourcePath = normalizeRelativeTransferPath(child.path);
       const childRel = relPrefix ? `${relPrefix}/${child.name}` : child.name;
       keptChildCount += 1;
@@ -413,27 +508,22 @@ export async function downloadWorkspaceFolderZip(args: {
   workspaceId: string;
   folderPath: string;
   folderName?: string;
-  onProgress?: (progress: FileTransferProgress) => void;
   signal?: AbortSignal;
 }): Promise<DownloadResult> {
-  const { files, workspaceId, folderPath, onProgress, signal } = args;
-  const folderName = args.folderName?.trim() || basenameOfPath(folderPath, "folder");
-  const zipFileName = folderName.toLowerCase().endsWith(".zip") ? folderName : `${folderName}.zip`;
-  const nativeSave = hasNativeLocalSave();
-  const maxTotalBytes = nativeSave ? MAX_FOLDER_ZIP_DESKTOP_BYTES : MAX_FOLDER_ZIP_WEB_BYTES;
+  const { files, workspaceId, folderPath, signal } = args;
+  const safeFolderName = basenameOfPath(args.folderName?.trim() || folderPath, "folder");
+  const zipFileName = safeFolderName.toLowerCase().endsWith(".zip") ? safeFolderName : `${safeFolderName}.zip`;
+  const sink = await openDownloadSink({
+    defaultFileName: zipFileName,
+    dialogTitle: "Download folder as zip",
+    mimeType: "application/zip",
+  });
+  if (!sink) return { canceled: true };
 
-  // Ask where to save BEFORE walking a potentially large remote tree.
-  let saveId: string | null = null;
-  if (nativeSave) {
-    const begun = await window.ade.files.beginLocalSave!({
-      defaultFileName: zipFileName,
-      title: "Download folder as zip",
-    });
-    if (begun.canceled) return { canceled: true };
-    saveId = begun.saveId;
-  }
+  const maxTotalBytes = sink.isNative ? MAX_FOLDER_ZIP_DESKTOP_BYTES : MAX_FOLDER_ZIP_WEB_BYTES;
+  let writeQueue: Promise<void> = Promise.resolve();
+  let streamWriteError: unknown = null;
 
-  let finished = false;
   try {
     const [{ Zip, ZipDeflate, ZipPassThrough }, walked] = await Promise.all([
       import("fflate"),
@@ -441,9 +531,6 @@ export async function downloadWorkspaceFolderZip(args: {
     ]);
     throwIfAborted(signal);
 
-    const webParts: Uint8Array<ArrayBuffer>[] = [];
-    let writeQueue: Promise<void> = Promise.resolve();
-    let streamWriteError: unknown = null;
     let resolveZipDone!: () => void;
     let rejectZipDone!: (err: unknown) => void;
     const zipDone = new Promise<void>((resolve, reject) => {
@@ -457,45 +544,35 @@ export async function downloadWorkspaceFolderZip(args: {
         rejectZipDone(err);
         return;
       }
-      if (data && data.byteLength > 0) {
-        if (saveId) {
-          const copy = new Uint8Array(data.byteLength);
-          copy.set(data);
-          writeQueue = writeQueue
-            .then(() => window.ade.files.writeLocalSaveChunk!({
-              saveId: saveId!,
-              chunkBase64: bytesToBase64(copy),
-            }))
-            .catch((writeErr) => {
-              if (!streamWriteError) streamWriteError = writeErr;
-            });
-        } else {
-          const copy = new Uint8Array(new ArrayBuffer(data.byteLength));
-          copy.set(data);
-          webParts.push(copy);
-        }
+      if (data && data.byteLength > 0 && !streamWriteError && !signal?.aborted) {
+        const copy = new Uint8Array(data.byteLength);
+        copy.set(data);
+        writeQueue = writeQueue
+          .then(async () => {
+            if (streamWriteError || signal?.aborted) return;
+            await sink.write(copy);
+          })
+          .catch((writeErr) => {
+            if (!streamWriteError) streamWriteError = writeErr;
+          });
       }
       if (final) {
         resolveZipDone();
       }
     });
 
-    // Preserve empty subfolders inside the archive.
     for (const dirRel of walked.emptyDirs) {
-      const dirEntry = new ZipPassThrough(`${folderName}/${dirRel}/`);
+      const dirEntry = new ZipPassThrough(`${safeFolderName}/${dirRel}/`);
       zip.add(dirEntry);
       dirEntry.push(new Uint8Array(0), true);
     }
 
     let bytesReadTotal = 0;
-    let filesDone = 0;
-    const totalFiles = walked.files.length;
-
     for (const entry of walked.files) {
       throwIfAborted(signal);
       if (streamWriteError) throw streamWriteError;
 
-      const archivePath = `${folderName}/${entry.relativePath}`;
+      const archivePath = `${safeFolderName}/${entry.relativePath}`;
       const streamEntry = ALREADY_COMPRESSED_EXT.test(entry.relativePath)
         ? new ZipPassThrough(archivePath)
         : new ZipDeflate(archivePath, { level: 1 });
@@ -511,53 +588,26 @@ export async function downloadWorkspaceFolderZip(args: {
             throw new Error(`This folder exceeds the ${formatBytes(maxTotalBytes)} zip download limit.`);
           }
           streamEntry.push(bytes, false);
-          // Apply backpressure to the serialized IPC write queue between chunks.
           await writeQueue;
           if (streamWriteError) throw streamWriteError;
-          onProgress?.({
-            filesDone,
-            totalFiles,
-            bytesTransferred: bytesReadTotal,
-            totalBytes: null,
-            currentPath: entry.relativePath,
-          });
         },
         { signal },
       );
 
       streamEntry.push(new Uint8Array(0), true);
-      filesDone += 1;
-      onProgress?.({
-        filesDone,
-        totalFiles,
-        bytesTransferred: bytesReadTotal,
-        totalBytes: null,
-        currentPath: entry.relativePath,
-      });
     }
 
     zip.end();
     await zipDone;
     await writeQueue;
     if (streamWriteError) throw streamWriteError;
+    throwIfAborted(signal);
 
-    if (saveId) {
-      const result = await window.ade.files.finishLocalSave!({ saveId });
-      finished = true;
-      return {
-        canceled: false,
-        fileName: basenameOfPath(result.path, zipFileName),
-        savedPath: result.path,
-        bytesWritten: result.bytesWritten,
-      };
-    }
-
-    const bytesWritten = triggerBrowserBlobDownload(webParts, zipFileName, "application/zip");
-    return { canceled: false, fileName: zipFileName, savedPath: null, bytesWritten };
+    return await sink.finish();
   } catch (error) {
-    if (saveId && !finished) {
-      await window.ade.files.abortLocalSave!({ saveId }).catch(() => undefined);
-    }
+    // Drain any in-flight IPC write chunk before aborting the staged save handle.
+    await writeQueue.catch(() => undefined);
+    await sink.abort();
     if (isAbortError(error)) return { canceled: true };
     throw error;
   }
@@ -568,24 +618,29 @@ async function destinationPathExists(
   workspaceId: string,
   relPath: string,
   isDirectory: boolean,
+  signal?: AbortSignal,
 ): Promise<boolean> {
+  throwIfAborted(signal);
   const normalized = normalizeRelativeTransferPath(relPath);
   if (!isDirectory) {
     try {
-      await files.readFile({ workspaceId, path: normalized });
+      // Read 1 byte instead of pulling the entire file body across the wire.
+      await files.readFileRange({ workspaceId, path: normalized, offset: 0, length: 1 });
       return true;
     } catch (error) {
-      return !isNotFoundError(error);
+      if (isNotFoundError(error)) return false;
+      throw error;
     }
   }
   const slash = normalized.lastIndexOf("/");
   const parentPath = slash >= 0 ? normalized.slice(0, slash) : "";
   const name = slash >= 0 ? normalized.slice(slash + 1) : normalized;
   try {
-    const children = await listAllChildrenInFolder(files, workspaceId, parentPath);
+    const children = await listAllChildrenInFolder(files, workspaceId, parentPath, signal);
     return children.some((child) => child.name === name);
-  } catch {
-    return false;
+  } catch (error) {
+    if (isNotFoundError(error)) return false;
+    throw error;
   }
 }
 
@@ -594,10 +649,11 @@ async function resolveNonCollidingPath(
   workspaceId: string,
   relPath: string,
   isDirectory: boolean,
+  signal?: AbortSignal,
 ): Promise<string> {
   for (let index = 2; index <= 50; index += 1) {
     const candidate = numberedDuplicatePath(relPath, index, isDirectory);
-    if (!(await destinationPathExists(files, workspaceId, candidate, isDirectory))) {
+    if (!(await destinationPathExists(files, workspaceId, candidate, isDirectory, signal))) {
       return candidate;
     }
   }
@@ -607,6 +663,17 @@ async function resolveNonCollidingPath(
   const dir = slash >= 0 ? relPath.slice(0, slash) : "";
   const fallback = `${stem}-${stamp}${ext}`;
   return dir ? `${dir}/${fallback}` : fallback;
+}
+
+function stagingPathBeside(destPath: string): string {
+  const normalized = normalizeRelativeTransferPath(destPath);
+  const slash = normalized.lastIndexOf("/");
+  const dir = slash >= 0 ? normalized.slice(0, slash) : "";
+  const token = typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+    ? crypto.randomUUID().slice(0, 12)
+    : `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+  const tmpName = `.daex-copy-${token}.tmp`;
+  return dir ? `${dir}/${tmpName}` : tmpName;
 }
 
 async function streamSingleFileCopy(args: {
@@ -619,45 +686,65 @@ async function streamSingleFileCopy(args: {
   signal?: AbortSignal;
   onBytes?: (deltaBytes: number, totalSize: number) => void;
 }): Promise<number> {
+  // Stage into a sibling temp file and rename atomically on completion so a
+  // canceled or interrupted transfer never leaves a partial file or destroys an
+  // existing destination during Replace.
+  const stagingPath = stagingPathBeside(args.destPath);
   let writeOffset = 0;
   let wroteChunk = false;
+  let stagedCreated = false;
 
-  await forEachFileChunk(
-    args.sourceFiles,
-    args.sourceWorkspaceId,
-    args.sourcePath,
-    async (bytes, totalSize) => {
+  try {
+    await forEachFileChunk(
+      args.sourceFiles,
+      args.sourceWorkspaceId,
+      args.sourcePath,
+      async (bytes, totalSize) => {
+        await args.destFiles.writeText({
+          workspaceId: args.destWorkspaceId,
+          path: stagingPath,
+          text: bytesToBase64(bytes),
+          encoding: "base64",
+          offset: writeOffset,
+        });
+        stagedCreated = true;
+        writeOffset += bytes.byteLength;
+        wroteChunk = true;
+        args.onBytes?.(bytes.byteLength, totalSize);
+      },
+      {
+        signal: args.signal,
+        maxBytes: MAX_CROSS_MACHINE_COPY_FILE_BYTES,
+        maxBytesMessage: (size) =>
+          `"${basenameOfPath(args.sourcePath)}" is ${formatBytes(size)}, above the ${formatBytes(MAX_CROSS_MACHINE_COPY_FILE_BYTES)} direct copy limit. Download it to your computer instead.`,
+      },
+    );
+
+    throwIfAborted(args.signal);
+    if (!wroteChunk) {
       await args.destFiles.writeText({
         workspaceId: args.destWorkspaceId,
-        path: args.destPath,
-        text: bytesToBase64(bytes),
+        path: stagingPath,
+        text: "",
         encoding: "base64",
-        offset: writeOffset,
+        offset: 0,
       });
-      writeOffset += bytes.byteLength;
-      wroteChunk = true;
-      args.onBytes?.(bytes.byteLength, totalSize);
-    },
-    {
-      signal: args.signal,
-      maxBytes: MAX_CROSS_MACHINE_COPY_FILE_BYTES,
-      maxBytesMessage: (size) =>
-        `"${basenameOfPath(args.sourcePath)}" is ${formatBytes(size)}, above the ${formatBytes(MAX_CROSS_MACHINE_COPY_FILE_BYTES)} direct copy limit. Download it to your computer instead.`,
-    },
-  );
+      stagedCreated = true;
+    }
 
-  // Preserve 0-byte files cleanly.
-  if (!wroteChunk) {
-    await args.destFiles.writeText({
+    throwIfAborted(args.signal);
+    await args.destFiles.rename({
       workspaceId: args.destWorkspaceId,
-      path: args.destPath,
-      text: "",
-      encoding: "base64",
-      offset: 0,
+      oldPath: stagingPath,
+      newPath: args.destPath,
     });
+    return writeOffset;
+  } catch (error) {
+    if (stagedCreated) {
+      await args.destFiles.delete({ workspaceId: args.destWorkspaceId, path: stagingPath }).catch(() => undefined);
+    }
+    throw error;
   }
-
-  return writeOffset;
 }
 
 /**
@@ -674,6 +761,7 @@ export async function copyBetweenWorkspaces(args: {
   signal?: AbortSignal;
 }): Promise<CopyBetweenWorkspacesResult> {
   const { source, destination, isDirectory = false, conflictMode = "ask", onProgress, signal } = args;
+  throwIfAborted(signal);
   if (isAccountAnsweredPin(destination.files.pin)) {
     throw new Error(`Wake this ${BRAND.CLOUD_NAME} computer from its chat before copying files to it.`);
   }
@@ -685,25 +773,26 @@ export async function copyBetweenWorkspaces(args: {
     && source.workspaceId === destination.workspaceId;
 
   if (sameWorkspace) {
-    if (sourcePath === destPath) {
+    const foldedSource = sourcePath.toLowerCase();
+    const foldedDest = destPath.toLowerCase();
+    if (foldedSource === foldedDest) {
       if (conflictMode === "rename") {
-        destPath = await resolveNonCollidingPath(destination.files, destination.workspaceId, destPath, isDirectory);
+        destPath = await resolveNonCollidingPath(destination.files, destination.workspaceId, destPath, isDirectory, signal);
       } else {
         throw new Error("Choose a different destination path or another computer/lane.");
       }
-    } else if (isDirectory && destPath.startsWith(`${sourcePath}/`)) {
+    } else if (isDirectory && foldedDest.startsWith(`${foldedSource}/`)) {
       throw new Error("A folder can't be copied inside itself.");
     }
   }
 
-  // Conflict check before mutating anything on the destination.
-  const exists = await destinationPathExists(destination.files, destination.workspaceId, destPath, isDirectory);
+  const exists = await destinationPathExists(destination.files, destination.workspaceId, destPath, isDirectory, signal);
   if (exists) {
     if (conflictMode === "ask") {
       return { status: "conflict", existingPath: destPath };
     }
     if (conflictMode === "rename") {
-      destPath = await resolveNonCollidingPath(destination.files, destination.workspaceId, destPath, isDirectory);
+      destPath = await resolveNonCollidingPath(destination.files, destination.workspaceId, destPath, isDirectory, signal);
     }
   }
 
@@ -738,8 +827,8 @@ export async function copyBetweenWorkspaces(args: {
     return { status: "copied", destinationPath: destPath, filesCopied: 1, bytesCopied };
   }
 
-  // Folder copy: walk source, create empty dirs, copy every file.
   const walked = await walkWorkspaceFolder(source.files, source.workspaceId, sourcePath, signal);
+  throwIfAborted(signal);
   await destination.files.createDirectory({ workspaceId: destination.workspaceId, path: destPath });
   for (const emptyDir of walked.emptyDirs) {
     throwIfAborted(signal);
@@ -778,19 +867,58 @@ export async function copyBetweenWorkspaces(args: {
   return { status: "copied", destinationPath: destPath, filesCopied, bytesCopied };
 }
 
+/** Shared fire-and-toast wrapper for single file and folder zip downloads. */
+export async function runWorkspaceDownload(args: {
+  files: PinnedFilesApi;
+  workspaceId: string;
+  path: string;
+  isDirectory?: boolean;
+  fileName?: string;
+}): Promise<void> {
+  const name = args.fileName?.trim() || basenameOfPath(args.path, args.isDirectory ? "folder" : "download");
+  try {
+    const result = args.isDirectory
+      ? await downloadWorkspaceFolderZip({
+          files: args.files,
+          workspaceId: args.workspaceId,
+          folderPath: args.path,
+          folderName: name,
+        })
+      : await downloadWorkspaceFile({
+          files: args.files,
+          workspaceId: args.workspaceId,
+          path: args.path,
+          fileName: name,
+        });
+    if (!result.canceled) {
+      showDownloadSavedToast(result);
+    }
+  } catch (error) {
+    showDownloadErrorToast(args.isDirectory ? `${name}.zip` : name, error);
+  }
+}
+
 /** Show the standard post-download toast with a Reveal action on Desktop. */
 export function showDownloadSavedToast(result: Extract<DownloadResult, { canceled: false }>): void {
   const savedPath = result.savedPath;
-  const canReveal = Boolean(savedPath && typeof window.ade?.files?.revealLocalPath === "function");
+  const canReveal = Boolean(savedPath && isAdeAvailable(window.ade?.files?.revealLocalPath));
   showToast({
     tone: "success",
     title: `Saved ${result.fileName}`,
     message: result.bytesWritten > 0 ? formatBytes(result.bytesWritten) : undefined,
+    replayMask: { title: true },
     actions: canReveal && savedPath
       ? [{
           label: revealLabel,
           onClick: () => {
-            void window.ade.files.revealLocalPath?.({ path: savedPath }).catch(() => undefined);
+            void window.ade.files.revealLocalPath?.({ path: savedPath }).catch((err) => {
+              showToast({
+                tone: "error",
+                title: `Could not open ${result.fileName}`,
+                message: plainErrorText(err, `${BRAND.NAME} couldn't reveal the saved file.`),
+                replayMask: { title: true },
+              });
+            });
           },
         }]
       : undefined,
@@ -804,5 +932,6 @@ export function showDownloadErrorToast(fileName: string, error: unknown): void {
     tone: "error",
     title: `Could not download ${fileName}`,
     message: plainErrorText(error, `${BRAND.NAME} couldn't save the file.`),
+    replayMask: { title: true },
   });
 }

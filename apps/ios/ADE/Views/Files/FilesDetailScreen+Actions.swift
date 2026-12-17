@@ -408,7 +408,7 @@ extension FilesDetailScreen {
         Button("Open to the Side", systemImage: "rectangle.split.2x1", action: onOpenToSide)
       }
       Button {
-        Task { await exportAndShareFile() }
+        startExportAndShareFile()
       } label: {
         Label(isExportingFile ? "Downloading…" : "Download / Share", systemImage: "square.and.arrow.up")
       }
@@ -427,47 +427,75 @@ extension FilesDetailScreen {
   }
 
   @MainActor
+  func startExportAndShareFile() {
+    guard !isExportingFile else { return }
+    exportTask?.cancel()
+    exportTask = Task {
+      await exportAndShareFile()
+    }
+  }
+
+  @MainActor
   func exportAndShareFile() async {
     guard !isExportingFile else { return }
     isExportingFile = true
     errorMessage = nil
-    defer { isExportingFile = false }
+    defer {
+      isExportingFile = false
+      exportTask = nil
+    }
     do {
       let url = try await syncService.downloadFileToTemporaryURL(
         workspaceId: workspace.id,
         path: relativePath
       )
+      if Task.isCancelled {
+        removeExportTempItem(at: url)
+        return
+      }
       cleanupExportedFile()
-      exportedFileURL = url
+      exportedFileCleanupURL = url
+      exportedFileItem = ExportedFileItem(url: url)
     } catch {
       if Task.isCancelled { return }
       // Fallback for older hosts without readFileRange when full text is already loaded.
       if let blob, !blob.isBinary, blob.isPartial != true, blob.contentOmitted != true {
-        let name = lastPathComponent(relativePath)
+        let name = SyncService.sanitizeExportFileName(relativePath)
         let tempDir = FileManager.default.temporaryDirectory
           .appendingPathComponent("daex-file-export-\(UUID().uuidString)", isDirectory: true)
         if (try? FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)) != nil {
-          let fallbackURL = tempDir.appendingPathComponent(name.isEmpty ? "download" : name)
+          let fallbackURL = tempDir.appendingPathComponent(name)
           if (try? Data(blob.content.utf8).write(to: fallbackURL)) != nil {
+            if Task.isCancelled {
+              removeExportTempItem(at: fallbackURL)
+              return
+            }
             cleanupExportedFile()
-            exportedFileURL = fallbackURL
+            exportedFileCleanupURL = fallbackURL
+            exportedFileItem = ExportedFileItem(url: fallbackURL)
             return
           }
+          try? FileManager.default.removeItem(at: tempDir)
         }
       }
       errorMessage = error.localizedDescription
     }
   }
 
-  @MainActor
-  func cleanupExportedFile() {
-    guard let url = exportedFileURL else { return }
-    exportedFileURL = nil
+  private func removeExportTempItem(at url: URL) {
     let parent = url.deletingLastPathComponent()
     if parent.lastPathComponent.hasPrefix("daex-file-export-") {
       try? FileManager.default.removeItem(at: parent)
     } else {
       try? FileManager.default.removeItem(at: url)
     }
+  }
+
+  @MainActor
+  func cleanupExportedFile() {
+    exportedFileItem = nil
+    guard let url = exportedFileCleanupURL else { return }
+    exportedFileCleanupURL = nil
+    removeExportTempItem(at: url)
   }
 }

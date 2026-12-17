@@ -1101,6 +1101,9 @@ export const PrDetailTimelineRails = forwardRef<PrDetailTimelineRailsRef, Props>
       }));
     }, [onHandPrompt, pr]);
 
+    const prRuntimePinRef = useRef(prRuntimePin);
+    prRuntimePinRef.current = prRuntimePin;
+
     const markdownEnv = useMemo<PrMarkdownEnv>(() => {
       const prStateByNumber = new Map<number, PrWithConflicts["state"]>();
       for (const other of repoPrs) {
@@ -1116,11 +1119,12 @@ export const PrDetailTimelineRails = forwardRef<PrDetailTimelineRailsRef, Props>
             onOpenPrFile(path);
             return;
           }
+          const pin = prRuntimePinRef.current;
           navigate("/files", {
             state: {
               openFilePath: path,
               laneId: pr.laneId,
-              ...(prRuntimePin ? { filesPin: prRuntimePin } : {}),
+              ...(pin ? { filesPin: pin } : {}),
             },
           });
         },

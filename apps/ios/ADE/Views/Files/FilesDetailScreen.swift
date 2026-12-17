@@ -1,6 +1,11 @@
 import SwiftUI
 import UIKit
 
+struct ExportedFileItem: Identifiable {
+  let id = UUID()
+  let url: URL
+}
+
 struct FilesDetailScreen: View {
   @ObservedObject private var syncPublishes = SyncMenuSafePublisher.shared
   var syncService: SyncService { syncPublishes.service }
@@ -33,8 +38,10 @@ struct FilesDetailScreen: View {
   @State var hasLoadedHistory = false
   @State var hasLoadedDiff = false
   @State var isDetailsSheetPresented = false
-  @State var exportedFileURL: URL? = nil
+  @State var exportedFileItem: ExportedFileItem? = nil
+  @State var exportedFileCleanupURL: URL? = nil
   @State var isExportingFile = false
+  @State var exportTask: Task<Void, Never>? = nil
   @State var codeLayoutMode: FilesCodeLayoutMode = .wrap
   @State var lastHandledFilesProjectionRevision: Int?
   @State var lastFilesDetailReload = Date.distantPast
@@ -143,21 +150,12 @@ struct FilesDetailScreen: View {
       .presentationDragIndicator(.visible)
       .environmentObject(syncService)
     }
-    .sheet(
-      isPresented: Binding(
-        get: { exportedFileURL != nil },
-        set: { presented in
-          if !presented {
-            cleanupExportedFile()
-          }
-        }
-      )
-    ) {
-      if let exportedFileURL {
-        WorkActivityViewController(items: [exportedFileURL])
-      }
+    .sheet(item: $exportedFileItem, onDismiss: cleanupExportedFile) { item in
+      WorkActivityViewController(items: [item.url])
     }
     .onDisappear {
+      exportTask?.cancel()
+      exportTask = nil
       cleanupExportedFile()
     }
     .task(id: syncService.filesProjectionRevision) {

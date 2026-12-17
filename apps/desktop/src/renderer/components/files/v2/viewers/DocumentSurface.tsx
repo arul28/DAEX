@@ -9,9 +9,7 @@ import { runPathActionHere } from "../../pathOnThisComputer";
 import type { PinnedFilesApi } from "../pinnedFilesApi";
 import {
   basenameOfPath,
-  downloadWorkspaceFile,
-  showDownloadErrorToast,
-  showDownloadSavedToast,
+  runWorkspaceDownload,
 } from "../fileTransfer";
 
 /**
@@ -38,8 +36,8 @@ export function DocumentSurface({
   /** Extra buttons before the shared ones (e.g. a viewer's "try again"). */
   extraActions = null,
 }: {
-  files?: PinnedFilesApi;
-  workspaceId?: string;
+  files: PinnedFilesApi;
+  workspaceId: string;
   rootPath: string;
   /** The copy "Open externally" names; a file on another computer is refused with its name. */
   pathPin: OpenProjectBinding;
@@ -64,14 +62,15 @@ export function DocumentSurface({
     void window.ade.app.writeClipboardText?.(absolutePath);
   };
   const downloadFile = async () => {
-    if (!files || !workspaceId || downloading) return;
-    const fileName = basenameOfPath(relativePath, title);
+    if (downloading) return;
     setDownloading(true);
     try {
-      const result = await downloadWorkspaceFile({ files, workspaceId, path: relativePath, fileName });
-      if (!result.canceled) showDownloadSavedToast(result);
-    } catch (error) {
-      showDownloadErrorToast(fileName, error);
+      await runWorkspaceDownload({
+        files,
+        workspaceId,
+        path: relativePath,
+        fileName: basenameOfPath(relativePath, title),
+      });
     } finally {
       setDownloading(false);
     }

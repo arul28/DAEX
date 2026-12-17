@@ -119,8 +119,15 @@ function makeMemoryFilesApi(
     createDirectory: async ({ path }) => {
       createdDirs.push(path);
     },
-    rename: async () => undefined,
-    delete: async () => undefined,
+    rename: async ({ oldPath, newPath }) => {
+      const bytes = store.get(oldPath);
+      if (!bytes) throw new Error(`ENOENT: ${oldPath} does not exist`);
+      store.delete(oldPath);
+      store.set(newPath, bytes);
+    },
+    delete: async ({ path }) => {
+      store.delete(path);
+    },
     watchChanges: async () => undefined,
     stopWatching: async () => undefined,
     onChange: () => () => undefined,
@@ -329,5 +336,29 @@ describe("copyBetweenWorkspaces cross-machine & conflict contracts", () => {
       }),
     ).rejects.toThrow(/direct copy limit/i);
     expect(dst.store.has("huge.bin")).toBe(false);
+  });
+
+  it("preserves existing destination and removes staging file when an overwrite copy fails mid-stream", async () => {
+    const original = new Uint8Array([9, 8, 7, 6]);
+    const src = makeMemoryFilesApi(
+      makeBinding("remote:mac"),
+      { "doc.pdf": new Uint8Array(16).fill(1) },
+      { failAtOffset: 4 },
+    );
+    const dst = makeMemoryFilesApi(makeBinding("local:pc", "local"), {
+      "doc.pdf": original,
+    });
+
+    await expect(
+      copyBetweenWorkspaces({
+        source: { files: src.api, workspaceId: "ws-mac", path: "doc.pdf" },
+        destination: { files: dst.api, workspaceId: "ws-pc", path: "doc.pdf" },
+        conflictMode: "overwrite",
+      }),
+    ).rejects.toThrow("Simulated relay disconnect");
+
+    // Existing file is untouched and no `.daex-copy-*.tmp` staging file remains.
+    expect(dst.store.get("doc.pdf")).toEqual(original);
+    expect([...dst.store.keys()]).toEqual(["doc.pdf"]);
   });
 });
