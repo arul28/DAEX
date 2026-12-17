@@ -533,8 +533,9 @@ bool sendDrag(int fromX, int fromY, int toX, int toY, int durationMs) {
   return sendDragPath({POINT{fromX, fromY}, POINT{toX, toY}}, durationMs);
 }
 
-bool sendDragPath(const std::vector<POINT>& path, int durationMs) {
+bool sendDragPath(const std::vector<POINT>& path, int durationMs, const std::atomic<bool>* running) {
   if (path.size() < 2) return false;
+  if (running && !running->load()) return false;
   const int duration = std::max(50, std::min(10'000, durationMs));
   std::vector<INPUT> start = {mouseInput(path.front().x, path.front().y, MOUSEEVENTF_MOVE),
                               mouseInput(path.front().x, path.front().y, MOUSEEVENTF_LEFTDOWN)};
@@ -588,6 +589,7 @@ bool sendDragPath(const std::vector<POINT>& path, int durationMs) {
 
   const DWORD sleepMs = static_cast<DWORD>(std::max(1, duration / std::max(1, static_cast<int>(steps.size()))));
   for (const POINT& pt : steps) {
+    if (running && !running->load()) return false;
     std::vector<INPUT> move = {mouseInput(pt.x, pt.y, MOUSEEVENTF_MOVE)};
     if (!sendAll(move)) return false;
     reached = pt;

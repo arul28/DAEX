@@ -271,6 +271,12 @@ const ANDROID_ACTION_DETAIL: Readonly<Record<string, (result: JsonObject) => str
   tap: (result) => `(${result.x}, ${result.y})`,
   "long-press": (result) => `(${result.x}, ${result.y})${typeof result.durationMs === "number" ? ` for ${result.durationMs} ms` : ""}`,
   swipe: (result) => `(${result.fromX}, ${result.fromY}) -> (${result.toX}, ${result.toY})`,
+  "touch-path": (result) => {
+    const pts = typeof result.points === "number" ? `${result.points} points` : "";
+    const dispatch = typeof result.dispatchMs === "number" ? ` in ${result.dispatchMs} ms` : "";
+    const dropped = typeof result.droppedMoves === "number" && result.droppedMoves > 0 ? ` (${result.droppedMoves} dropped)` : "";
+    return `${pts}${dispatch}${dropped}`.trim();
+  },
   drag: (result) => `(${result.fromX}, ${result.fromY}) -> (${result.toX}, ${result.toY})`,
   button: (result) => String(result.button),
   rotate: (result) => String(result.orientation),
@@ -292,6 +298,15 @@ const ANDROID_ACTION_DETAIL: Readonly<Record<string, (result: JsonObject) => str
 export function formatAndroidAction(value: unknown): string {
   const result = record(value);
   const action = asString(result.action) ?? "action";
+  if (action === "settle") {
+    const settled = result.settled === true;
+    const waited = typeof result.waitedMs === "number" ? `${result.waitedMs} ms` : "?";
+    const quiet = typeof result.quietForMs === "number" ? `quiet ${result.quietForMs} ms` : "";
+    const src = asString(result.source) ? `via ${asString(result.source)}` : "";
+    const seq = typeof result.frameSeq === "number" ? `seq ${result.frameSeq}` : "";
+    const details = [quiet, src, seq].filter(Boolean).join(", ");
+    return `android settle: ${settled ? "settled" : "timed out"} in ${waited}${details ? ` (${details})` : ""}`;
+  }
   if (action === "uninstall" && result.uninstalled === false) return `android uninstall: ${String(result.packageName)} was not installed`;
   if (action === "record-delete" && result.deleted === false) return `android record-delete: no recording ${String(result.id)}`;
   const detail = Object.hasOwn(ANDROID_ACTION_DETAIL, action) ? ANDROID_ACTION_DETAIL[action]!(result) : "";
@@ -493,9 +508,10 @@ export function formatAndroidSnapshot(value: unknown): string {
   });
   const center = (element: JsonObject) => (isRecord(element.center) ? `${element.center.x},${element.center.y}` : null);
   const lines = [
-    `screenshotScale: ${snapshot.screenshotScale ?? 1}x (device pixels)`,
+    `screenshotScale: ${snapshot.screenshotScale ?? 1}x (device pixels)${typeof snapshot.frameSeq === "number" ? ` · frameSeq ${snapshot.frameSeq}` : ""}`,
     `${elements.length} elements on screen${asString(snapshot.foregroundPackage) ? ` (${asString(snapshot.foregroundPackage)})` : ""}, `
       + `read by ${asString(snapshot.source) ?? "?"} in ${snapshot.durationMs ?? "?"} ms${snapshot.cached === true ? " (cached; --fresh reads again)" : ""}.`,
+    ...(asString(snapshot.screenshotPath) ? [`screenshot: ${asString(snapshot.screenshotPath)}`] : []),
     renderTable(
       ["ref", "role", "name", "center", "does"],
       shown.map((element) => [element.ref, element.role, elementName(element), center(element), elementFlags(element)]),
@@ -504,7 +520,6 @@ export function formatAndroidSnapshot(value: unknown): string {
     ),
   ];
   if (shown.length < elements.length) lines.push(`truncated: true (showing ${shown.length} of ${elements.length}). ${elements.length - shown.length} layout elements omitted (--json lists every element).`);
-  lines.push("Aim with --ref <ref> (or --label, --text, --identifier): daex android tap-element --ref <ref> --text");
   return lines.join("\n");
 }
 
@@ -531,6 +546,18 @@ export function formatAndroidElement(value: unknown): string {
     lines.push(`${result.matchCount} elements match; this is the first.${others.length ? ` Others: ${others.join(", ")}.` : ""}`);
   }
   if (asString(result.message)) lines.push(asString(result.message)!);
+  const effect = record(result.effect);
+  const effectStatus = asString(effect.status);
+  if (effectStatus) {
+    const status = effectStatus === "unconfirmed"
+      ? "unconfirmed; observe before retrying"
+      : effectStatus === "not_checked"
+        ? `not_checked${asString(effect.reason) ? ` (${asString(effect.reason)})` : ""}`
+        : effect.changed === false && asString(effect.reason)
+          ? `${effectStatus} (${asString(effect.reason)})`
+          : effectStatus;
+    lines.push(`effect: ${status}`);
+  }
   return lines.join("\n");
 }
 
@@ -853,9 +880,14 @@ export function formatAndroidForeground(value: unknown): string {
 export function formatAndroidFrame(value: unknown): string {
   const frame = record(value);
   const filePath = asString(frame.filePath);
+  const meta = [
+    typeof frame.frameSeq === "number" ? `seq ${frame.frameSeq}` : null,
+    typeof frame.frameAgeMs === "number" ? `age ${frame.frameAgeMs} ms` : null,
+    typeof frame.dispatchMs === "number" ? `dispatch ${frame.dispatchMs} ms` : null,
+  ].filter(Boolean).join(", ");
   return [
     `${BRAND.NAME} Android frame ${frame.width && frame.height ? `${String(frame.width)}x${String(frame.height)}` : ""}`.trimEnd()
-      + `${frame.streamRunning === true ? " (the live view runs)" : ""}, not filed as proof.`,
+      + `${frame.streamRunning === true ? " (the live view runs)" : ""}, not filed as proof${meta ? ` (${meta})` : ""}.`,
     // Raw, not a table cell: agents Read this path back.
     filePath ? `file: ${filePath}` : "",
   ].filter(Boolean).join("\n");

@@ -184,6 +184,21 @@ final class CaptureEngine {
         var stale = false
     }
 
+    /// Short-lived cache of display-level `SCContentFilter` objects keyed by
+    /// `CGDirectDisplayID`, avoiding a ~100ms `SCShareableContent` XPC lookup
+    /// on every warm `frame.sample` and `observe --screenshot`. Invalidated on
+    /// display reconfiguration, display destroy, `forgetLane`, `ScreenPulse`
+    /// window change, or any capture retry. Guarded by `lock`.
+    private struct CachedDisplayFilter {
+        var filter: AnyObject
+        var width: Int
+        var height: Int
+        var pulseWindowId: CGWindowID?
+        var fetchedAt: CFAbsoluteTime
+    }
+    private static let displayFilterCacheTTL: CFAbsoluteTime = 5.0
+    private var displayFilterCache: [CGDirectDisplayID: CachedDisplayFilter] = [:]
+
     /// The frame ring's tile grid per lane, whether it was hashed from the live
     /// stream (whose dirty rectangles are relative to it), and the real capture
     /// timestamp + sequence of the last hashed frame. Guarded by `lock`.
@@ -316,16 +331,42 @@ final class CaptureEngine {
         }
     }
 
+    /// Invalidates cached display-level `SCContentFilter` entries (one display
+    /// or all displays on reconfiguration).
+    func invalidateDisplayFilters(displayId: CGDirectDisplayID? = nil) {
+        lock.lock()
+        if let displayId {
+            displayFilterCache.removeValue(forKey: displayId)
+        } else {
+            displayFilterCache.removeAll()
+        }
+        lock.unlock()
+    }
+
     @available(macOS 12.3, *)
     private func filter(
         displayId: CGDirectDisplayID,
         windowId: CGWindowID?,
-        deadline: Date? = nil
-    ) throws -> (SCContentFilter, Int, Int) {
+        deadline: Date? = nil,
+        bypassCache: Bool = false
+    ) throws -> (SCContentFilter, Int, Int, Bool) {
+        if !bypassCache && windowId == nil && displayId != 0 {
+            let now = CFAbsoluteTimeGetCurrent()
+            let pulseId = ScreenPulse.windowId
+            lock.lock()
+            let cached = displayFilterCache[displayId]
+            lock.unlock()
+            if let cached,
+               cached.pulseWindowId == pulseId,
+               now - cached.fetchedAt < Self.displayFilterCacheTTL,
+               let contentFilter = cached.filter as? SCContentFilter {
+                return (contentFilter, cached.width, cached.height, true)
+            }
+        }
         let content = try shareableContent(deadline: deadline)
         if let windowId, let window = content.windows.first(where: { $0.windowID == windowId }) {
             let filter = SCContentFilter(desktopIndependentWindow: window)
-            return (filter, Int(window.frame.width), Int(window.frame.height))
+            return (filter, Int(window.frame.width), Int(window.frame.height), false)
         }
         // A window capture with no display to fall back to (App Control records
         // one app window, not a lane display). A window that is not listed yet
@@ -335,8 +376,18 @@ final class CaptureEngine {
             throw CaptureError.noSurface("Window \(windowId) is not available to ScreenCaptureKit. It may have closed.")
         }
         if displayId != 0, let display = content.displays.first(where: { $0.displayID == displayId }) {
-            let filter = SCContentFilter(display: display, excludingWindows: content.windows.filter { $0.windowID == ScreenPulse.windowId })
-            return (filter, display.width, display.height)
+            let pulseId = ScreenPulse.windowId
+            let filter = SCContentFilter(display: display, excludingWindows: content.windows.filter { $0.windowID == pulseId })
+            lock.lock()
+            displayFilterCache[displayId] = CachedDisplayFilter(
+                filter: filter,
+                width: display.width,
+                height: display.height,
+                pulseWindowId: pulseId,
+                fetchedAt: CFAbsoluteTimeGetCurrent()
+            )
+            lock.unlock()
+            return (filter, display.width, display.height, false)
         }
         throw CaptureError.noSurface(
             displayId == 0
@@ -359,11 +410,11 @@ final class CaptureEngine {
         windowId: CGWindowID?,
         label: String,
         deadline: Date? = nil
-    ) throws -> (SCContentFilter, Int, Int) {
+    ) throws -> (SCContentFilter, Int, Int, Bool) {
         var attempt = 0
         while true {
             do {
-                return try filter(displayId: displayId, windowId: windowId, deadline: deadline)
+                return try filter(displayId: displayId, windowId: windowId, deadline: deadline, bypassCache: attempt > 0)
             } catch {
                 guard displayId != 0 || windowId != nil,
                       attempt < Self.startBackoffs.count,
@@ -502,7 +553,7 @@ final class CaptureEngine {
         var lastError: Error = CaptureError.failed("\(label) never started.")
         while true {
             do {
-                let (contentFilter, _, _) = try filter(displayId: displayId, windowId: windowId)
+                let (contentFilter, _, _, _) = try filter(displayId: displayId, windowId: windowId, bypassCache: attempt > 0)
                 let stream = SCStream(filter: contentFilter, configuration: configuration, delegate: sink)
                 do {
                     try stream.addStreamOutput(
@@ -608,6 +659,25 @@ final class CaptureEngine {
         path: String,
         budget: TimeInterval
     ) throws -> (width: Int, height: Int) {
+        let result = try screenshotReturningImage(
+            laneId: laneId,
+            displayId: displayId,
+            windowId: windowId,
+            path: path,
+            budget: budget
+        )
+        return (result.width, result.height)
+    }
+
+    /// Captures one PNG to disk and returns the in-memory `CGImage` so
+    /// `observe --map` can draw badges without decoding the PNG back from disk.
+    func screenshotReturningImage(
+        laneId: String,
+        displayId: CGDirectDisplayID,
+        windowId: CGWindowID?,
+        path: String,
+        budget: TimeInterval
+    ) throws -> (image: CGImage, width: Int, height: Int) {
         guard #available(macOS 12.3, *) else {
             throw CaptureError.failed("ScreenCaptureKit needs macOS 12.3 or newer.")
         }
@@ -629,7 +699,7 @@ final class CaptureEngine {
             deadline: Date().addingTimeInterval(budget)
         )
         try Self.writePNG(image, to: path)
-        return (image.width, image.height)
+        return (image, image.width, image.height)
     }
 
     @available(macOS 12.3, *)
@@ -638,7 +708,7 @@ final class CaptureEngine {
         windowId: CGWindowID?,
         deadline: Date? = nil
     ) throws -> CGImage {
-        let (contentFilter, width, height) = try retryingFilter(
+        let (contentFilter, width, height, usedCachedFilter) = try retryingFilter(
             displayId: displayId,
             windowId: windowId,
             label: "screenshot",
@@ -656,9 +726,16 @@ final class CaptureEngine {
                 // Re-resolved every attempt: a screenshot that failed because
                 // the content list was stale must not be retried against the
                 // same stale list.
-                let attemptFilter = attempt == 0
-                    ? contentFilter
-                    : (try filter(displayId: displayId, windowId: windowId, deadline: deadline)).0
+                let attemptFilter: SCContentFilter
+                if attempt == 0 {
+                    attemptFilter = contentFilter
+                } else {
+                    invalidateDisplayFilters(displayId: displayId)
+                    let refreshed = try filter(displayId: displayId, windowId: windowId, deadline: deadline, bypassCache: true)
+                    attemptFilter = refreshed.0
+                    configuration.width = max(1, refreshed.1)
+                    configuration.height = max(1, refreshed.2)
+                }
                 let box = ValueBox<Result<CGImage, Error>>()
                 SCScreenshotManager.captureImage(
                     contentFilter: attemptFilter,
@@ -685,6 +762,13 @@ final class CaptureEngine {
                     lastError = CaptureError.failed(
                         "ScreenCaptureKit did not answer the screenshot within \(Int(attemptWait.rounded()))s."
                     )
+                }
+                // A cached display filter that fails on attempt 0 always gets
+                // one immediate refresh without waiting for backoff.
+                if attempt == 0 && usedCachedFilter && !Self.budgetSpent(deadline) {
+                    invalidateDisplayFilters(displayId: displayId)
+                    attempt += 1
+                    continue
                 }
                 guard attempt < Self.startBackoffs.count,
                       !Self.budgetSpent(deadline),
@@ -769,6 +853,22 @@ final class CaptureEngine {
         else {
             throw CaptureError.failed("Could not read \(screenshotPath) back to draw the element map.")
         }
+        try writeElementMap(
+            laneId: laneId,
+            baseImage: base,
+            mapPath: mapPath,
+            display: display,
+            elements: elements
+        )
+    }
+
+    func writeElementMap(
+        laneId: String,
+        baseImage base: CGImage,
+        mapPath: String,
+        display: DisplayPlacement,
+        elements: [ObservedElement]
+    ) throws {
         let width = base.width
         let height = base.height
         guard let context = CGContext(
@@ -869,11 +969,59 @@ final class CaptureEngine {
 
     /// Drops cached per-lane frame-ring and cursor state when a lane's display
     /// is destroyed or lost so a restarted lane never inherits stale tile hashes.
-    func forgetLane(laneId: String) {
+    func forgetLane(laneId: String, displayId: CGDirectDisplayID? = nil) {
         lock.lock()
         frameTiles.removeValue(forKey: laneId)
         cursorVisibleByLane.removeValue(forKey: laneId)
+        if let displayId {
+            displayFilterCache.removeValue(forKey: displayId)
+        }
         lock.unlock()
+    }
+
+    /// Hashes a `CGImage` into `grid`, reading native 32-bit little-endian
+    /// BGRA/BGRX backing bytes directly without allocating or redrawing a full
+    /// bitmap buffer, with a `CGContext` fallback for other pixel formats.
+    private static func updateGrid(_ grid: inout FrameTileGrid, from image: CGImage) throws -> Int {
+        let width = image.width
+        let height = image.height
+        let byteOrder = image.bitmapInfo.rawValue & CGBitmapInfo.byteOrderMask.rawValue
+        let isNativeBGRA = image.bitsPerPixel == 32
+            && image.bitsPerComponent == 8
+            && byteOrder == CGBitmapInfo.byteOrder32Little.rawValue
+            && (image.alphaInfo == .premultipliedFirst || image.alphaInfo == .noneSkipFirst)
+        if isNativeBGRA,
+           let provider = image.dataProvider,
+           let cfData = provider.data,
+           let ptr = CFDataGetBytePtr(cfData),
+           image.bytesPerRow >= width * 4,
+           CFDataGetLength(cfData) >= image.bytesPerRow * height {
+            return grid.update(
+                base: UnsafeRawPointer(ptr),
+                bytesPerRow: image.bytesPerRow,
+                width: width,
+                height: height,
+                dirty: nil
+            )
+        }
+        var pixels = [UInt8](repeating: 0, count: width * height * 4)
+        let drawn = pixels.withUnsafeMutableBytes { raw -> Bool in
+            guard let context = CGContext(
+                data: raw.baseAddress,
+                width: width,
+                height: height,
+                bitsPerComponent: 8,
+                bytesPerRow: width * 4,
+                space: CGColorSpaceCreateDeviceRGB(),
+                bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
+            ) else { return false }
+            context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+            return true
+        }
+        guard drawn else { throw CaptureError.failed("The still could not be read.") }
+        return pixels.withUnsafeBytes { raw in
+            grid.update(base: raw.baseAddress!, bytesPerRow: width * 4, width: width, height: height, dirty: nil)
+        }
     }
 
     /// The frame ring's sample for a lane.
@@ -990,26 +1138,7 @@ final class CaptureEngine {
             deadline: Date().addingTimeInterval(Self.nestedScreenshotPatience)
         )
         let capturedAtMs = (Date().timeIntervalSince1970 * 1000).rounded()
-        let width = image.width
-        let height = image.height
-        var pixels = [UInt8](repeating: 0, count: width * height * 4)
-        let drawn = pixels.withUnsafeMutableBytes { raw -> Bool in
-            guard let context = CGContext(
-                data: raw.baseAddress,
-                width: width,
-                height: height,
-                bitsPerComponent: 8,
-                bytesPerRow: width * 4,
-                space: CGColorSpaceCreateDeviceRGB(),
-                bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
-            ) else { return false }
-            context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
-            return true
-        }
-        guard drawn else { throw CaptureError.failed("The still could not be read.") }
-        let changed = pixels.withUnsafeBytes { raw in
-            grid.update(base: raw.baseAddress!, bytesPerRow: width * 4, width: width, height: height, dirty: nil)
-        }
+        let changed = try Self.updateGrid(&grid, from: image)
         let seq = previousSeq + 1
         lock.lock()
         frameTiles[laneId] = (grid, false, capturedAtMs, seq)
@@ -1126,7 +1255,7 @@ final class CaptureEngine {
             CaptureError.failed("Lane \(laneId)'s live stream was stopped while it was starting.")
         }
 
-        let (_, width, height) = try retryingFilter(displayId: displayId, windowId: nil, label: "stream.start")
+        let (_, width, height, _) = try retryingFilter(displayId: displayId, windowId: nil, label: "stream.start")
         guard !startingStreams.isCancelled(reservation) else { throw cancelled() }
         lock.lock()
         let cursorVisible = showsCursor ?? cursorVisibleByLane[laneId] ?? false
@@ -1590,7 +1719,7 @@ final class CaptureEngine {
             CaptureError.failed("Lane \(laneId)'s recording was stopped while it was starting.")
         }
 
-        let (measuredFilter, pointWidth, pointHeight) = try retryingFilter(
+        let (measuredFilter, pointWidth, pointHeight, _) = try retryingFilter(
             displayId: displayId,
             windowId: windowId,
             label: "record.start"

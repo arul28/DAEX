@@ -255,4 +255,37 @@ describe("cua muscle memory", () => {
     expect(files()).toHaveLength(500);
     expect(files()).not.toContain(oldest);
   });
+
+  it("refuses replay when row context recycles or document timeOrigin changes", () => {
+    const aliceRow = { role: "button", label: "Open", identifier: "slot-0", context: "Alice Rivera alice@example.com" };
+    const bobRow = { role: "button", label: "Open", identifier: "slot-0", context: "Bob Chen bob@example.com" };
+    const fp = fingerprintElement("click", aliceRow, [aliceRow], { surface: "browser", dialogs: [] });
+    expect(fp.ok).toBe(true);
+    if (!fp.ok) return;
+    const step = { action: "click" as const, target: fp.fingerprint, risky: 0 };
+
+    // Exact match succeeds when context and timeOrigin agree.
+    expect(matchStep(step, [aliceRow], {
+      surface: "browser",
+      dialogs: [],
+      timeOrigin: 1000,
+      expectedTimeOrigin: 1000,
+    })).toMatchObject({ matched: true });
+
+    // Recycled row at the exact same slot/identifier/label refuses with context_changed.
+    expect(matchStep(step, [bobRow], {
+      surface: "browser",
+      dialogs: [],
+      timeOrigin: 1000,
+      expectedTimeOrigin: 1000,
+    })).toEqual({ matched: false, reason: "context_changed" });
+
+    // Document reload refuses with document_reloaded.
+    expect(matchStep(step, [aliceRow], {
+      surface: "browser",
+      dialogs: [],
+      timeOrigin: 2000,
+      expectedTimeOrigin: 1000,
+    })).toEqual({ matched: false, reason: "document_reloaded" });
+  });
 });

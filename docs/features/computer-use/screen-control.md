@@ -6,7 +6,8 @@ its [popped-out window](../chat/pop-out-window.md). The `⋯` menu of the prompt
 box opens the same list.
 
 The co-pilot service ([copilot.md](copilot.md)) runs the session and keeps its
-rules. "Co-pilot" is the name in the code and the CLI only. No text in the app
+rules. Agents invoke it via `daex screen-control` (alias `daex copilot`, blocked
+on remote MCP). "Co-pilot" is an internal code/CLI name only; no text in the app
 says it.
 
 ## The modes

@@ -6,6 +6,11 @@ export type ReflexElement = {
   ref: string;
   label: string;
   role?: string;
+  tagName?: string;
+  context?: string;
+  placeholder?: string;
+  editable?: boolean;
+  options?: readonly { value: string; label: string }[];
   bounds?: ReflexRect;
   disabled?: boolean;
   checked?: boolean;
@@ -21,10 +26,16 @@ export type ReflexObservation = {
   elements: readonly ReflexElement[];
   /** Optional visible state, e.g. a calculator display. Never logged. */
   context?: string;
+  /** `performance.timeOrigin` of the captured document (web/CDP surfaces), for recycled/reloaded document safety. */
+  timeOrigin?: number;
 };
 
 export type ReflexFrame = { bytes: Uint8Array; width: number; height: number };
-export type ReflexAction = { kind: "click"; ref: string } | { kind: "click"; point: ReflexPoint };
+export type ReflexAction =
+  | { kind: "click"; ref: string }
+  | { kind: "click"; point: ReflexPoint }
+  | { kind: "fill"; ref: string; value: string }
+  | { kind: "select"; ref: string; option: string; optionValue?: string };
 export type ReflexEffect = "observed" | "done" | "unconfirmed" | "blocked" | "stale";
 
 /**
@@ -53,8 +64,14 @@ export type ReflexStep = {
 
 export interface ReflexMuscleMemoryAdapter {
   /** Only return hits revalidated against this observation. Carry the recorded risk head. */
-  match(step: ReflexStep): { status: "miss" | "mismatch" | "blocked" | "skip" | "done" } | {
-    status: "hit"; ref: string; label: string; risky: number; finalToggle?: boolean;
+  match(step: ReflexStep): { status: "miss" | "mismatch" | "blocked" | "skip" | "done"; reason?: string } | {
+    status: "hit";
+    ref: string;
+    label: string;
+    risky: number;
+    action?: "click" | "fill" | "select";
+    context?: string;
+    finalToggle?: boolean;
   };
   /** Buffer confirmed actions until completion of the entire goal. */
   recordStep?(step: ReflexStep, action: ReflexAction, risky: number): void;

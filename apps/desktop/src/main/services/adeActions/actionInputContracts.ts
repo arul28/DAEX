@@ -1931,6 +1931,11 @@ const ADE_ACTION_INPUT_CONTRACTS: AdeActionInputContractTable = {
       input: "object { }",
       example: "daex actions run app_control.getSnapshot --input-json '{}' --json",
     },
+    settle: {
+      description: "Wait using an in-page MutationObserver, requestAnimationFrame, and pending fetch/XHR quiet detector until dynamic app content stabilizes.",
+      input: "object { sessionId?, quietMs?, timeoutMs?, ignoreNetwork?, observe?, includeScreenshot? }",
+      example: "daex actions run app_control.settle --input-json '{\"quietMs\":120,\"timeoutMs\":5000}' --json",
+    },
   },
   built_in_browser: {
     getStatus: {
@@ -1947,6 +1952,11 @@ const ADE_ACTION_INPUT_CONTRACTS: AdeActionInputContractTable = {
       description: "Read one browser session's recorded trace: navigations, console output, and network summary.",
       input: "object { sessionId: string }",
       example: "daex actions run built_in_browser.getTrace --input-json '{\"sessionId\":\"browser-1\"}' --json",
+    },
+    settle: {
+      description: "Wait using an in-page MutationObserver, requestAnimationFrame, and pending fetch/XHR quiet detector until dynamic page content stabilizes.",
+      input: "object { tabId?, quietMs?, timeoutMs?, ignoreNetwork?, observe?, includeScreenshot? }",
+      example: "daex actions run built_in_browser.settle --input-json '{\"quietMs\":120,\"timeoutMs\":5000}' --json",
     },
   },
   computer_use_artifacts: {

@@ -39,6 +39,10 @@ export type AgentElementSnapshot = {
   disabled: boolean | null;
   checked?: boolean | null;
   mixed?: boolean;
+  /** True when the control accepts typed/filled text (input, textarea, contenteditable). */
+  editable?: boolean;
+  /** Bounded non-disabled options for `<select>` elements (at most 24 entries). */
+  options?: Array<{ value: string; label: string }>;
   frame: AgentFrame;
   center: { x: number; y: number };
 };

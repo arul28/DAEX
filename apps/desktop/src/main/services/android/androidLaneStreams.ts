@@ -410,7 +410,7 @@ export function createAndroidLaneStreams<S extends AndroidLaneStreamState>(deps:
         void releaseHolder(laneId).catch((error) => {
           logger?.warn("android.input_stream_release_failed", { laneId, error: getErrorMessage(error) });
         });
-      }, 30_000);
+      }, 60_000);
       timer.unref?.();
       inputHolds.set(laneId, timer);
       return serial;

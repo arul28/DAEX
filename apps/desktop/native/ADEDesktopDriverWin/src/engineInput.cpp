@@ -60,6 +60,18 @@ static HWND payloadWindow(const std::vector<WinInfo>& windows, const Json& paylo
   fail(code::kWindowNotFound, "Window " + std::to_string(payload["windowId"].asInt()) + " is not on this lane's screen.");
 }
 
+// Guard against closing a user-owned claimed window via Alt+F4 on the shared seat.
+static bool isWindowCloseShortcut(const std::string& key, const std::vector<std::string>& modifiers) {
+  const std::string k = lowerA(key);
+  if (k != "f4") return false;
+  bool hasAlt = false;
+  for (const auto& m : modifiers) {
+    const std::string nm = lowerA(m);
+    if (nm == "alt" || nm == "option" || nm == "opt") hasAlt = true;
+  }
+  return hasAlt;
+}
+
 // ---------------------------------------------------------------------------
 // Input
 // ---------------------------------------------------------------------------
@@ -396,11 +408,11 @@ Json Engine::realInput(Lane& lane, const std::string& command, const Json& paylo
       // Check waypoints so a stroke crossing or ending on an admin window
       // never strands the left mouse button held down.
       for (const POINT& wp : path) failIfElevatedWindow(WindowFromPoint(wp), false);
-      ok = sendDragPath(path, duration);
+      ok = sendDragPath(path, duration, &running_);
     } else {
       HWND w = windowAt(path.front());
       checkPosted(w, PostedInput::Drag, payload, out);
-      postDragPath(w, path, duration);
+      postDragPath(w, path, duration, &running_);
     }
   } else if (command == "scroll") {
     POINT p = point("at");
@@ -423,10 +435,22 @@ Json Engine::realInput(Lane& lane, const std::string& command, const Json& paylo
     HWND target = explicitTarget ? element.window : nullptr;
     if (!target) target = payloadWindow(windows, payload);
     if (!target) target = currentForeground();
-    if (std::none_of(windows.begin(), windows.end(), [&](const WinInfo& w) { return w.hwnd == target; }))
-      target = windows.empty() ? nullptr : windows.front().hwnd;
+    if (windows.empty()) fail(code::kNoWindow, "This lane has no window to receive input.");
+    const bool fgInLane = target && std::any_of(windows.begin(), windows.end(), [&](const WinInfo& w) { return w.hwnd == target; });
+    if (!fgInLane) {
+      if (command == "type" && !explicitTarget) {
+        fail(code::kFocusRequired, "Focus a lane window before typing without a target.");
+      }
+      target = windows.front().hwnd;
+    }
     HWND user = priv ? nullptr : currentForeground();
-    if (!target) fail(code::kNoWindow, "This lane has no window to receive input.");
+    if (command == "press" && !priv && isWindowCloseShortcut(payload["key"].str(), stringList(payload["modifiers"]))) {
+      auto originIt = lane.origin.find(target);
+      if (originIt != lane.origin.end() && originIt->second == "claimed") {
+        fail(code::kWindowBelongsToUser,
+             "That window was claimed from the user's screen, so Alt+F4 was refused. Release it instead of closing it.");
+      }
+    }
     failIfElevatedWindow(target, false);
     if (!forceForeground(target) || currentForeground() != target) {
       failIfElevatedWindow(target);

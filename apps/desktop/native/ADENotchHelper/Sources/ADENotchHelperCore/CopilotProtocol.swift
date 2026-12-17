@@ -81,7 +81,7 @@ public enum CopilotCommand: Equatable, Sendable {
             return .arrow(id: id, target: target, from: point(d, "fromX", "fromY"), label: label, tone: tone)
         case "strokes":
             guard let id, let parsed = parseStrokes(d) else { return nil }
-            let width = min(max(number(d["width"]) ?? 3.5, 1), 24)
+            let width = min(max(number(d["width"]) ?? number(d["strokeWidth"]) ?? 3.5, 1), 24)
             return .strokes(id: id, strokes: parsed, width: width, label: label, tone: tone)
         case "ripple": return point(d).map { .ripple(at: $0, tone: tone) }
         case "cursor":

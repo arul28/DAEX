@@ -12,6 +12,7 @@ import type {
   AppControlAgentScrollArgs,
   AppControlAgentTypeArgs,
   AppControlAgentWaitArgs,
+  AppControlSettleArgs,
   AppControlAttachToTargetArgs,
   AppControlCaptureProofArgs,
   AppControlCaptureProofResult,
@@ -681,6 +682,8 @@ export function createAppControlService(serviceArgs: CreateAppControlServiceArgs
       await (await sessionController(input, "agentScroll")).agentScroll(input),
     agentWait: async (input: AppControlAgentWaitArgs) =>
       await (await sessionController(input, "agentWait")).agentWait(input),
+    settle: async (input: AppControlSettleArgs = {}) =>
+      await (await sessionController(input, "settle")).settle(input),
     getTrace: (input: AppControlTraceArgs = {}) => {
       const laneId = knownLaneId(input);
       const controller = laneId ? controllers.get(laneId) : null;

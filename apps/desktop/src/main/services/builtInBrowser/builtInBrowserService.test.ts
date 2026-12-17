@@ -125,6 +125,17 @@ const fakes = vi.hoisted(() => {
     canGoBack = (): boolean => false;
     canGoForward = (): boolean => false;
     capturePageCalls: { stayHidden: boolean | undefined }[] = [];
+    beginFrameSubscriptionCalls: boolean[] = [];
+    endFrameSubscriptionCalls = 0;
+    frameSubscriptionActive = false;
+    beginFrameSubscription = (onlyDirty: boolean, _callback: unknown): void => {
+      this.beginFrameSubscriptionCalls.push(onlyDirty);
+      this.frameSubscriptionActive = true;
+    };
+    endFrameSubscription = (): void => {
+      this.endFrameSubscriptionCalls += 1;
+      this.frameSubscriptionActive = false;
+    };
     /** Set by the tests that model a view with no compositor surface at all. */
     captureAlwaysEmpty = false;
     capturePage = async (
@@ -3562,6 +3573,9 @@ describe("createBuiltInBrowserService — runaway tab flood isolation & backpres
       if (method === "Runtime.evaluate" && params?.expression === editableFocus) {
         return { result: { value: editing } };
       }
+      if (method === "Runtime.evaluate" && typeof params?.expression === "string" && params.expression.includes('return "insert_text"')) {
+        return { result: { value: editing ? "insert_text" : "not_editable" } };
+      }
       if (method === "Input.insertText" && acceptTyping && typeof params?.text === "string") {
         fieldValue += params.text;
         return {};
@@ -3845,6 +3859,85 @@ describe("createBuiltInBrowserService — runaway tab flood isolation & backpres
     } finally {
       service.dispose();
       vi.useRealTimers();
+    }
+  });
+
+  it("refcounts Windows frame subscriptions across overlapping actions, mid-action tab switches, and failures, and skips off win32", async () => {
+    const service = createBuiltInBrowserService({ onEvent: collector.onEvent });
+    const originalPlatform = Object.getOwnPropertyDescriptor(process, "platform");
+    const setPlatform = (platform: NodeJS.Platform) => {
+      Object.defineProperty(process, "platform", { value: platform, configurable: true });
+    };
+    try {
+      const win = fakeBrowserWindow();
+      service.attachToWindow(win as unknown as Parameters<typeof service.attachToWindow>[0]);
+      await service.createTab({ url: "https://framesub.test/", activate: true });
+      const tabId = service.getStatus().activeTabId!;
+      const wc = fakes.webContentsInstances.at(-1)!;
+      await service.setBounds({ x: 0, y: 0, width: 1000, height: 700, visible: true });
+
+      // Gate two overlapping Input.dispatchMouseEvent calls to prove refcounting and mid-action parking.
+      const gates: Array<() => void> = [];
+      let failNextMouse = false;
+      wc.debugger.sendCommand = async (method: string) => {
+        if (method === "Input.dispatchMouseEvent") {
+          if (failNextMouse) {
+            failNextMouse = false;
+            throw new Error("simulated CDP input failure");
+          }
+          await new Promise<void>((resolve) => {
+            gates.push(resolve);
+          });
+        }
+        return {};
+      };
+
+      // 1) On win32: even starting on an attended tab, overlapping actions refcount the subscription,
+      // keep it active if the panel hides mid-action, and end it only after both finish.
+      setPlatform("win32");
+      const first = service.hover({ tabId, x: 40, y: 40, observe: false });
+      const second = service.hover({ tabId, x: 80, y: 80, observe: false });
+      await vi.waitFor(() => {
+        expect(gates.length).toBe(2);
+      });
+      expect(wc.beginFrameSubscriptionCalls).toEqual([true]);
+      expect(wc.frameSubscriptionActive).toBe(true);
+
+      // User hides the panel mid-action so the capture hold parks the tab off-screen.
+      await service.setBounds({ x: 0, y: 0, width: 0, height: 0, visible: false });
+
+      // Resolve first action: subscription must stay active until the second action also finishes.
+      gates.shift()!();
+      await first;
+      expect(wc.endFrameSubscriptionCalls).toBe(0);
+      expect(wc.frameSubscriptionActive).toBe(true);
+
+      // Resolve second action: subscription ends cleanly.
+      gates.shift()!();
+      await second;
+      expect(wc.endFrameSubscriptionCalls).toBe(1);
+      expect(wc.frameSubscriptionActive).toBe(false);
+
+      // 2) On win32: failure mid-action still cleans up the subscription with no leak.
+      failNextMouse = true;
+      await expect(service.hover({ tabId, x: 50, y: 50, observe: false })).rejects.toThrow("simulated CDP input failure");
+      expect(wc.beginFrameSubscriptionCalls).toEqual([true, true]);
+      expect(wc.endFrameSubscriptionCalls).toBe(2);
+      expect(wc.frameSubscriptionActive).toBe(false);
+
+      // 3) Off win32: frame subscription is never started.
+      setPlatform("darwin");
+      const macHover = service.hover({ tabId, x: 60, y: 60, observe: false });
+      await vi.waitFor(() => {
+        expect(gates.length).toBe(1);
+      });
+      gates.shift()!();
+      await macHover;
+      expect(wc.beginFrameSubscriptionCalls).toEqual([true, true]);
+      expect(wc.endFrameSubscriptionCalls).toBe(2);
+    } finally {
+      if (originalPlatform) Object.defineProperty(process, "platform", originalPlatform);
+      service.dispose();
     }
   });
 });

@@ -1,34 +1,37 @@
-# Recording and proof details
+# Recording and proof details (`daex apple`)
 
-## Why capture through `daex apple`
+## 1. Scratch vs proof commands
 
-**Capture through these commands, not through `xcrun simctl io screenshot`.**
-The difference is not the picture, it is the owner. An `daex apple` capture is
-filed against the lane and the asking chat, so it appears in the drawer the
-human is looking at. A picture you take with `simctl` and then hand to
-`daex proof attach` is filed against whatever DAEX can work out about your shell,
-and a shell with no chat session — every OpenCode agent has one, because a
-single `opencode serve` is shared across chats — used to produce a record owned
-by nothing, invisible to everyone, while every command reported success. That
-now fails loudly instead of lying, which is better and still not proof.
+Launch the requested app and verify the expected screen with `apple snapshot` on the same destination before capturing proof (stop on a blank phone or wrong app; clear transient UI per **daex-proof-artifacts**). Repeat `--machine "<Mac>"` or `--machine cloud` (+ `--slot`) throughout, and verify the returned artifact ID in `daex proof list` + `daex proof review`.
 
-## Projects on an external drive
+```bash
+# Scratch captures (never filed in the proof drawer)
+"$DAEX_CLI_PATH" apple frame --out shot.png --text                   # works even without a live viewer stream
+"$DAEX_CLI_PATH" apple screenshot --out shot.png --text              # --out without --caption = scratch!
+"$DAEX_CLI_PATH" apple screenshot --no-proof --out /abs/tmp.png --text
 
-macOS won't let the Simulator's own service
-write to a removable or external volume, and it can't ask for permission, so
-`xcrun simctl io … screenshot <path>` or `recordVideo <path>` into a project on
-such a drive fails with "Operation not permitted". `daex apple` handles this (it
-captures on the internal disk and saves the file into the lane for you). If you
-ever run `simctl io` by hand, write to `/tmp`. Builds, installs and tests work
-from the drive.
+# Filed proof on Mac Simulator (prints cite:)
+"$DAEX_CLI_PATH" apple proof --caption "Home screen" --text
+"$DAEX_CLI_PATH" apple screenshot --caption "Home screen" --text     # or with --out shot.png --caption "…"
+"$DAEX_CLI_PATH" apple record-start --overlays on --label "flow" --text
+"$DAEX_CLI_PATH" apple record-stop --keep --text
 
-## How a recording becomes a demo
+# Filed proof on DAEX Cloud iPhone
+"$DAEX_CLI_PATH" apple screenshot --machine cloud --caption "Home" --text
+"$DAEX_CLI_PATH" apple record start --machine cloud --text
+"$DAEX_CLI_PATH" apple record stop --machine cloud --caption "Flow" --text
+```
 
-When it stops, the recording becomes a demo: still time is cut, waits play
-faster, tap rings are drawn, and the file ends under 10 MB. The camera does not zoom on a phone; pass
-`record-start --zoom` only when the user asks for zoom, or hold on one
-region with `daex proof step --focus`. Mark each step with `daex proof step "<what happens
-next>"`: a caption in the video and a chapter in DAEX's player.
-`record-stop` reports `durationMs` (the demo), `wallDurationMs` (real time)
-and `idleCutMs`. Pass `--plain` only when the user asks for the recording
-as it was recorded.
+- **Scratch `--out` rule:** `apple screenshot --out <path>` **without `--caption`** writes a scratch PNG and does NOT file a generic proof row. Add `--caption "<what>"` (or use `apple proof --caption` / bare `apple screenshot`) to file proof, or promote a scratch shot later with `daex proof attach <path> --caption "…"`.
+- `screenshot --out` resolves relative to cwd; `frame --out` must stay inside the lane/build root.
+- Agent input auto-starts a recording unless `--no-record` or `apple auto-record off` is set.
+
+## 2. Why capture through `daex apple` (not `simctl`)
+
+Never capture proof with `xcrun simctl io … screenshot` or `recordVideo`:
+- `daex apple` files proof against the active lane and chat so it appears in the user's drawer. Raw `simctl` files have no owner.
+- **External / removable drives:** macOS blocks Simulator's service from writing directly to external volumes ("Operation not permitted"). `daex apple` captures on internal disk and moves into the lane safely.
+
+## 3. How a recording becomes a demo
+
+Stopping converts the recording into a demo: still time cut, waits sped up, tap rings drawn, under 10 MB. Phones do not zoom unless you pass `record-start --zoom` or `daex proof step --focus x,y,w,h`. Mark beats with `daex proof step "<what happens next>"` (captions + player chapters). `record-stop` reports `durationMs`, `wallDurationMs`, and `idleCutMs`. Pass `--plain` for real-time timing/animation checks or when the user asks.

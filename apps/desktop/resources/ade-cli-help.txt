@@ -1633,8 +1633,8 @@ Apple Development
     $ daex apple screenshot --out shot.png --text Capture a screenshot (filed as proof; prints cite:)
     $ daex apple screenshot --no-proof --text    A scratch shot that files nothing
     $ daex apple proof --caption "<what>" --text  Screenshot into the proof drawer
-    $ daex apple snapshot --text                 Capture selectable UI context (--diff for compact changes)
-    $ daex apple batch --steps '[...]' --text    Guarded multi-step batch (tap, drag/points, type, key)
+    $ daex apple snapshot --text                 Capture selectable UI context (--diff for compact changes, --full for full)
+    $ daex apple batch --steps '[...]' --text    Guarded multi-step batch (click/tap, fill, type, press, drag/path, scroll, wait, settle)
     $ daex apple do "<goal>" --text              Run a bounded reflex goal on the simulator
     $ daex apple scroll-to --label "<text>" --text Scroll an offscreen element into view
     $ daex apple inspector --text                Show current inspector data
@@ -1980,7 +1980,7 @@ Android Emulator
   Read the screen and act on elements:
     $ daex android snapshot --text                 The screen's elements: ref, role, name, center
                                                    (--fresh reads again; --diff for compact changes; kept 5 s)
-    $ daex android batch --steps '[...]' --text    Guarded multi-step batch (tap, drag/points, type, key)
+    $ daex android batch --steps '[...]' --text    Guarded multi-step batch (click/tap, fill, type, press, drag/path, scroll, wait, settle)
     $ daex android do "<goal>" --text              Run a bounded reflex goal on the emulator
     $ daex android scroll-to --text "Item" --text  Scroll an offscreen element into view
     $ daex android find-element --label "Sign in" --text

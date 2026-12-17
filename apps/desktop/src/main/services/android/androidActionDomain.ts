@@ -206,6 +206,13 @@ export function buildAndroidDomainService(runtime: AndroidActionRuntime): Opaque
     const probe = () => service.inputFrameHash?.(input.laneId).catch(() => null) ?? Promise.resolve(null);
     const before = await probe();
     const result = await dispatch(input);
+    if (result && typeof result === "object" && (result as Record<string, unknown>).alreadyVisible === true) {
+      return withEffect(result, {
+        status: "observed",
+        changed: false,
+        reason: "element already in viewport",
+      });
+    }
     if (!before) {
       return withEffect(result, {
         status: "not_checked",
@@ -572,10 +579,23 @@ export function buildAndroidDomainService(runtime: AndroidActionRuntime): Opaque
       anchorX: optionalNumber(args, "anchorX"),
       anchorY: optionalNumber(args, "anchorY"),
     }, (input) => service.scroll(input), { settleMs: ANDROID_SWIPE_SETTLE_MS }),
-    getScreenSnapshot: (args?: unknown) => service.getScreenSnapshot({
-      ...laneArgs(args, "getScreenSnapshot"),
-      fresh: optionalBoolean(args, "fresh"),
-    }),
+    getScreenSnapshot: (args?: unknown) => {
+      const includeScreenshot = optionalBoolean(args, "includeScreenshot");
+      return service.getScreenSnapshot({
+        ...laneArgs(args, "getScreenSnapshot"),
+        fresh: optionalBoolean(args, "fresh"),
+        ...(includeScreenshot == null ? {} : { includeScreenshot }),
+      } as Parameters<AndroidEmulatorServiceApi["getScreenSnapshot"]>[0]);
+    },
+    settle: (args?: unknown) => {
+      if (!service.settle) throw new Error("androidEmulator.settle is not supported by this service.");
+      return service.settle({
+        ...laneArgs(args, "settle"),
+        quietMs: optionalNumber(args, "quietMs"),
+        timeoutMs: optionalNumber(args, "timeoutMs"),
+        pollMs: optionalNumber(args, "pollMs"),
+      });
+    },
     findElement: (args?: unknown) => service.findElement({ ...laneArgs(args, "findElement"), query: elementQuery(args, "findElement") }),
     scrollToElement: (args?: unknown) => {
       const direction = optionalString(args, "direction");

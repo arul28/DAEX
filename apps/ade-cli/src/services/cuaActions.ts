@@ -1,5 +1,6 @@
 import type { ReflexServices } from "./cuaGoal";
 import { createHash, randomBytes } from "node:crypto";
+import { normalizeDragPoints } from "../lib/cliDragPath";
 
 type Fields = Record<string, unknown>;
 type Invoke = (args: Fields) => Promise<unknown>;
@@ -10,71 +11,548 @@ const hash = (value: unknown) => createHash("sha256").update(JSON.stringify(valu
   record(item) ? Object.fromEntries(Object.keys(item).sort().map((key) => [key, item[key]])) : item)).digest("base64url").slice(0, 16);
 
 const methods: Record<string, Record<string, string>> = {
-  built_in_browser: { drag: "drag", click: "click", fill: "fill", type: "typeText", key: "dispatchKey", clear: "clear" },
-  app_control: { drag: "agentClick", click: "agentClick", fill: "agentFill", type: "agentType", key: "agentPress", clear: "agentClear" },
-  mac_desktop: { drag: "drag", click: "click", type: "type", key: "press", press: "press" },
-  ios_simulator: { drag: "drag", tap: "tap", "tap-element": "tapElement", type: "typeText", key: "pressKey" },
-  android_emulator: { drag: "swipe", tap: "tap", "tap-element": "tapElement", type: "sendText", key: "pressKey" },
+  built_in_browser: {
+    drag: "drag", click: "click", fill: "fill", type: "typeText", key: "dispatchKey",
+    clear: "clear", scroll: "scroll", wait: "wait", settle: "settle",
+  },
+  app_control: {
+    drag: "agentClick", click: "agentClick", fill: "agentFill", type: "agentType",
+    key: "agentPress", clear: "agentClear", scroll: "agentScroll", wait: "agentWait", settle: "settle",
+  },
+  mac_desktop: {
+    drag: "drag", click: "click", type: "type", key: "press", press: "press",
+    scroll: "scroll", wait: "wait", settle: "settle",
+  },
+  ios_simulator: {
+    drag: "drag", tap: "tap", "tap-element": "tapElement", fill: "fillElement",
+    type: "typeText", key: "pressKey", scroll: "scroll", wait: "waitForElement", touchPath: "touchPath",
+  },
+  android_emulator: {
+    drag: "swipe", tap: "tap", "tap-element": "tapElement", fill: "fillElement",
+    type: "sendText", key: "pressKey", scroll: "scroll", wait: "waitForElement", touchPath: "touchPath", settle: "settle",
+  },
 };
 
-type Step = { action: string; args: Fields };
+const DRAG_STEP_ACTIONS = new Set(["drag", "touchPath", "swipe"]);
+const SCROLL_DIRECTIONS = new Set(["up", "down", "left", "right"]);
+const SUPPORTED_BATCH_ACTIONS = [
+  "click", "tap", "tap-element", "fill", "type", "press", "key",
+  "drag", "touchPath", "swipe", "scroll", "wait", "settle", "clear",
+] as const;
+
+type Step =
+  | { kind: "action"; rawAction: string; action: string; args: Fields }
+  | { kind: "sleep"; rawAction: string; ms: number }
+  | { kind: "settle"; rawAction: string; quietMs: number; timeoutMs: number; ignoreOscillating?: boolean };
+
+function abortableSleep(ms: number, signal?: AbortSignal): Promise<void> {
+  if (ms <= 0 || signal?.aborted) return Promise.resolve();
+  return new Promise((resolve) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
 
 // Validate the entire plan before input. Only the outer call chooses a
 // surface, device and caller. Steps cannot carry routing or policy options.
 function parseSteps(domain: string, steps: unknown): Step[] {
   if (!Array.isArray(steps) || !steps.length || steps.length > 64 ||
-      (steps.length > 32 && !steps.every((step) => record(step) && step.action === "drag"))) {
-    throw new Error("Batch needs 1–32 steps or up to 64 drags.");
+      (steps.length > 32 && !steps.every((step) => record(step) && typeof step.action === "string" && DRAG_STEP_ACTIONS.has(step.action)))) {
+    throw new Error("Batch needs 1–32 steps or up to 64 drag/touchPath/swipe steps.");
   }
+  const web = domain === "built_in_browser" || domain === "app_control";
+  const mobile = domain === "ios_simulator" || domain === "android_emulator";
   let segmentCount = 0;
-  return steps.map((step, index) => {
-    const invalid = () => new Error(`Invalid ${domain} batch step ${index + 1}.`);
-    if (!record(step) || typeof step.action !== "string" || !Object.hasOwn(methods[domain]!, step.action)) throw invalid();
-    const { action, ...args } = step;
+  return steps.map((step, index): Step => {
+    const label = `Invalid ${domain} batch step ${index + 1}`;
+    const err = (detail: string) => new Error(`${label}${detail ? ` ${detail}` : "."}`);
+    if (!record(step) || typeof step.action !== "string" || !step.action.trim()) {
+      throw err(`: expected an object with a string "action" (${SUPPORTED_BATCH_ACTIONS.join(", ")}).`);
+    }
+    const { action: rawAction, ...args } = step as { action: string } & Fields;
     const fields = Object.keys(args);
-    const only = (...keys: string[]) => fields.every((key) => keys.includes(key));
-    const string = (key: string) => typeof args[key] === "string" && args[key].length > 0;
-    const point = () => Number.isFinite(args.x) && Number.isFinite(args.y);
-    const make = (payload: Fields) => ({ action: methods[domain]![action]!, args: payload });
-    if (action === "drag") {
-      const points = only("points") ? args.points : only("fromX", "fromY", "toX", "toY")
-        ? [[args.fromX, args.fromY], [args.toX, args.toY]] : null;
-      if (!Array.isArray(points) || points.length < 2 || points.length > 128 ||
-          !points.every((pair) => Array.isArray(pair) && pair.length === 2 && pair.every(Number.isFinite))) throw invalid();
-      segmentCount += points.length - 1;
+    const checkAllowed = (...allowed: string[]) => {
+      const unexpected = fields.filter((key) => !allowed.includes(key));
+      if (unexpected.length) {
+        throw err(`(${rawAction}): unexpected field${unexpected.length > 1 ? "s" : ""} ${unexpected.map((k) => `"${k}"`).join(", ")} (only outer batch call sets routing/policy).`);
+      }
+    };
+    const nonEmptyStr = (key: string) => typeof args[key] === "string" && (args[key] as string).length > 0;
+    const finiteNum = (key: string) => typeof args[key] === "number" && Number.isFinite(args[key]);
+    const readBoundedNum = (key: string, min: number, max: number, integer = false): number | undefined => {
+      if (args[key] === undefined) return undefined;
+      if (!finiteNum(key) || (integer && !Number.isInteger(args[key])) || (args[key] as number) < min || (args[key] as number) > max) {
+        throw err(`(${rawAction}): "${key}" must be ${integer ? "an integer " : ""}between ${min} and ${max}.`);
+      }
+      return Number(args[key]);
+    };
+    const readClickExtras = (allowMiddle: boolean, countField: "count" | "clickCount"): Fields => {
+      const extra: Fields = {};
+      if (args.button !== undefined) {
+        if (args.button !== "left" && args.button !== "right" && (!allowMiddle || args.button !== "middle")) {
+          throw err(`(${rawAction}): "button" must be ${allowMiddle ? '"left", "right", or "middle"' : '"left" or "right"'}.`);
+        }
+        extra.button = args.button;
+      }
+      const countRaw = args.clickCount ?? args.count;
+      if (countRaw !== undefined) {
+        if (typeof countRaw !== "number" || !Number.isInteger(countRaw) || countRaw < 1 || countRaw > 3) {
+          throw err(`(${rawAction}): "count"/"clickCount" must be 1, 2, or 3.`);
+        }
+        extra[countField] = countRaw;
+      }
+      return extra;
+    };
+    const requireNonEmptyIfPresent = (...keys: string[]) => {
+      for (const key of keys) {
+        if (args[key] !== undefined && !nonEmptyStr(key)) {
+          throw err(`(${rawAction}): "${key}" must be a non-empty string.`);
+        }
+      }
+    };
+    const makeAction = (method: string, payload: Fields): Step => ({
+      kind: "action", rawAction, action: method, args: payload,
+    });
+
+    const extractWebTarget = (): Fields => {
+      requireNonEmptyIfPresent("handle", "ref", "selector", "testId", "text", "label");
+      if (args.handle !== undefined && args.ref !== undefined) throw err(`(${rawAction}): pass either "handle" or "ref", not both.`);
+      if (args.text !== undefined && args.label !== undefined) throw err(`(${rawAction}): pass either "text" or "label", not both.`);
+      const target: Fields = {};
+      if (nonEmptyStr("handle")) target.handle = args.handle;
+      else if (nonEmptyStr("ref")) target.handle = args.ref;
+      if (nonEmptyStr("selector")) target.selector = args.selector;
+      if (nonEmptyStr("testId")) target.testId = args.testId;
+      if (nonEmptyStr("text")) target.text = args.text;
+      else if (nonEmptyStr("label")) target.text = args.label;
+      return target;
+    };
+
+    const extractDesktopTarget = (): Fields => {
+      requireNonEmptyIfPresent("handle", "ref", "text", "label");
+      if (args.handle !== undefined && args.ref !== undefined) throw err(`(${rawAction}): pass either "handle" or "ref", not both.`);
+      if (args.text !== undefined && args.label !== undefined) throw err(`(${rawAction}): pass either "text" or "label", not both.`);
+      const target: Fields = {};
+      if (nonEmptyStr("handle")) target.handle = args.handle;
+      else if (nonEmptyStr("ref")) target.handle = args.ref;
+      if (nonEmptyStr("text")) target.text = args.text;
+      else if (nonEmptyStr("label")) target.text = args.label;
+      return target;
+    };
+
+    const extractMobileQuery = (): Fields => {
+      requireNonEmptyIfPresent("ref", "handle", "label", "identifier", "text", "role");
+      if (args.handle !== undefined && args.ref !== undefined) throw err(`(${rawAction}): pass either "handle" or "ref", not both.`);
+      const query: Fields = {};
+      if (nonEmptyStr("ref")) query.ref = args.ref;
+      else if (nonEmptyStr("handle")) query.ref = args.handle;
+      if (nonEmptyStr("label")) query.label = args.label;
+      if (nonEmptyStr("identifier")) query.identifier = args.identifier;
+      if (nonEmptyStr("text")) query.text = args.text;
+      if (nonEmptyStr("role")) query.role = args.role;
+      const idx = readBoundedNum("index", 0, 10_000, true);
+      if (idx != null) query.index = idx;
+      return query;
+    };
+
+    // 1. drag / touchPath / swipe
+    if (DRAG_STEP_ACTIONS.has(rawAction)) {
+      const baseDragKeys = ["path", "points", "fromX", "fromY", "toX", "toY", "startX", "startY", "endX", "endY", "from", "to"];
+      if (domain === "built_in_browser") checkAllowed(...baseDragKeys, "steps");
+      else if (domain === "app_control") checkAllowed(...baseDragKeys);
+      else checkAllowed(...baseDragKeys, "durationMs");
+      let path: Array<{ x: number; y: number }>;
+      if (args.path !== undefined || args.points !== undefined) {
+        if (args.path !== undefined && args.points !== undefined) {
+          throw err(`(${rawAction}): pass either "path" or "points", not both.`);
+        }
+        const geomKeys = ["fromX", "fromY", "toX", "toY", "startX", "startY", "endX", "endY", "from", "to"];
+        if (geomKeys.some((k) => args[k] !== undefined)) {
+          throw err(`(${rawAction}): do not mix "path"/"points" with from/to coordinates.`);
+        }
+        path = normalizeDragPoints(args.path ?? args.points, `${label} (${rawAction})`, (msg) => new Error(msg))
+          .map(({ x, y }) => ({ x, y }));
+      } else if (args.from !== undefined || args.to !== undefined) {
+        const fromObj = args.from;
+        const toObj = args.to;
+        if (!record(fromObj) || !record(toObj)
+            || typeof fromObj.x !== "number" || !Number.isFinite(fromObj.x)
+            || typeof fromObj.y !== "number" || !Number.isFinite(fromObj.y)
+            || typeof toObj.x !== "number" || !Number.isFinite(toObj.x)
+            || typeof toObj.y !== "number" || !Number.isFinite(toObj.y)) {
+          throw err(`(${rawAction}): "from" and "to" must be { x, y } objects with finite coordinates.`);
+        }
+        path = [{ x: fromObj.x, y: fromObj.y }, { x: toObj.x, y: toObj.y }];
+      } else if (args.startX !== undefined || args.startY !== undefined || args.endX !== undefined || args.endY !== undefined) {
+        if (!finiteNum("startX") || !finiteNum("startY") || !finiteNum("endX") || !finiteNum("endY")) {
+          throw err(`(${rawAction}): requires finite startX, startY, endX, endY.`);
+        }
+        path = [{ x: Number(args.startX), y: Number(args.startY) }, { x: Number(args.endX), y: Number(args.endY) }];
+      } else if (finiteNum("fromX") && finiteNum("fromY") && finiteNum("toX") && finiteNum("toY")) {
+        path = [{ x: Number(args.fromX), y: Number(args.fromY) }, { x: Number(args.toX), y: Number(args.toY) }];
+      } else {
+        throw err(`(${rawAction}): requires "path"/"points" (2–128 pairs), "from"/"to", or fromX/fromY/toX/toY.`);
+      }
+      segmentCount += path.length - 1;
       if (segmentCount > 256) throw new Error("A batch can draw at most 256 segments.");
-      const path = points.map(([x, y]) => ({ x: Number(x), y: Number(y) }));
       const from = path[0]!;
       const to = path.at(-1)!;
-      if (domain === "built_in_browser" || domain === "app_control") {
-        return make({ ...from, toX: to.x, toY: to.y, dragPath: path, coordinateSpace: "viewport" });
+      if (web) {
+        const dragSteps = domain === "built_in_browser" ? readBoundedNum("steps", 1, 100, true) : undefined;
+        return makeAction(methods[domain]!.drag!, {
+          ...from, toX: to.x, toY: to.y, dragPath: path, coordinateSpace: "viewport",
+          ...(dragSteps != null ? { steps: dragSteps } : {}),
+        });
       }
+      const durationMs = readBoundedNum("durationMs", 1, 10_000);
       if (domain === "mac_desktop") {
-        const durationMs = Math.max(80, Math.min(2_000, (path.length - 1) * 40));
-        return make(path.length > 2 ? { from, to, path, durationMs } : { from, to, durationMs: 80 });
+        const resolvedDuration = durationMs ?? Math.max(80, Math.min(2_000, (path.length - 1) * 40));
+        return makeAction("drag", path.length > 2
+          ? { from, to, path, durationMs: resolvedDuration }
+          : { from, to, durationMs: durationMs ?? 80 });
       }
-      if (domain === "ios_simulator" || domain === "android_emulator") {
-        if (path.length > 2) {
-          return { action: "touchPath", args: { points: path, durationMs: Math.max(120, Math.min(2_500, (path.length - 1) * 40)) } };
+      if (mobile) {
+        if (path.length > 2 || rawAction === "touchPath") {
+          return makeAction("touchPath", {
+            points: path,
+            durationMs: durationMs ?? Math.max(120, Math.min(2_500, (path.length - 1) * 40)),
+          });
         }
         return domain === "ios_simulator"
-          ? make({ startX: from.x, startY: from.y, endX: to.x, endY: to.y, durationMs: 120 })
-          : make({ fromX: from.x, fromY: from.y, toX: to.x, toY: to.y, durationMs: 120 });
+          ? makeAction("drag", { startX: from.x, startY: from.y, endX: to.x, endY: to.y, durationMs: durationMs ?? 120 })
+          : makeAction("swipe", { fromX: from.x, fromY: from.y, toX: to.x, toY: to.y, durationMs: durationMs ?? 120 });
       }
     }
-    if (action === "type" && only("text") && string("text")) return make(args);
-    if ((action === "key" || action === "press") && only("key") && string("key")) return make(args);
-    if ((action === "click" || action === "tap") && only("x", "y") && point()) return make(args);
-    if (action === "tap-element" && only("ref", "label", "identifier", "text") && fields.length === 1 && string(fields[0]!)) {
-      return make({ query: args });
+    // 2. click / tap / tap-element
+    if (rawAction === "click" || rawAction === "tap" || rawAction === "tap-element") {
+      if (rawAction === "tap-element" || mobile) {
+        if (mobile && args.x !== undefined && args.y !== undefined && rawAction !== "tap-element") {
+          checkAllowed("x", "y");
+          if (!finiteNum("x") || !finiteNum("y")) throw err(`(${rawAction}): "x" and "y" must be finite numbers.`);
+          return makeAction("tap", { x: Number(args.x), y: Number(args.y) });
+        }
+        if (mobile) {
+          checkAllowed("ref", "handle", "label", "identifier", "text", "role", "index", "holdMs");
+          const query = extractMobileQuery();
+          if (Object.keys(query).filter((k) => k !== "index").length === 0) {
+            throw err(`(${rawAction}): requires x/y or a target (ref, handle, label, identifier, text, or role).`);
+          }
+          const holdMs = readBoundedNum("holdMs", 1, 10_000);
+          return makeAction("tapElement", { query, ...(holdMs != null ? { holdMs } : {}) });
+        }
+      }
+      if (args.x !== undefined || args.y !== undefined) {
+        checkAllowed("x", "y", "button", "count", "clickCount");
+        if (!finiteNum("x") || !finiteNum("y")) throw err(`(${rawAction}): requires both finite "x" and "y".`);
+        const extra = readClickExtras(web, web ? "clickCount" : "count");
+        return makeAction(methods[domain]!.click!, { x: Number(args.x), y: Number(args.y), ...extra });
+      }
+      if (web) {
+        checkAllowed("handle", "ref", "selector", "testId", "text", "label", "button", "count", "clickCount");
+        const target = extractWebTarget();
+        if (Object.keys(target).length !== 1) {
+          throw err(`(${rawAction}): requires x/y or exactly one target (handle, ref, selector, testId, text, or label).`);
+        }
+        return makeAction(methods[domain]!.click!, { ...target, ...readClickExtras(true, "clickCount") });
+      }
+      if (domain === "mac_desktop") {
+        checkAllowed("handle", "ref", "text", "label", "button", "count");
+        const target = extractDesktopTarget();
+        if (Object.keys(target).length !== 1) {
+          throw err(`(${rawAction}): requires x/y or exactly one target (handle, ref, text, or label).`);
+        }
+        return makeAction("click", { ...target, ...readClickExtras(false, "count") });
+      }
     }
-    if (["click", "fill", "clear"].includes(action)) {
-      const target = domain === "mac_desktop" ? ["handle", "text"] : ["handle", "selector", "testId", "text"];
-      const fill = action === "fill";
-      if (fill && typeof args.value !== "string") throw invalid();
-      if (only(...target, ...(fill ? ["value"] : [])) && fields.length === (fill ? 2 : 1) && target.some(string)) return make(args);
+
+    // 3. fill
+    if (rawAction === "fill") {
+      if (typeof args.value !== "string") {
+        throw err(`(fill): requires a string "value".`);
+      }
+      if (web) {
+        checkAllowed("handle", "ref", "selector", "testId", "text", "label", "value");
+        const target = extractWebTarget();
+        if (Object.keys(target).length !== 1) {
+          throw err(`(fill): requires exactly one target (handle, ref, selector, testId, text, or label) and string "value".`);
+        }
+        return makeAction(methods[domain]!.fill!, { ...target, value: args.value });
+      }
+      if (domain === "mac_desktop") {
+        checkAllowed("handle", "ref", "text", "label", "value", "clear", "submit");
+        const target = extractDesktopTarget();
+        if (Object.keys(target).length !== 1) {
+          throw err(`(fill): requires exactly one target (handle, ref, text, or label) and string "value".`);
+        }
+        if (args.clear !== undefined && typeof args.clear !== "boolean") throw err(`(fill): "clear" must be a boolean.`);
+        if (args.submit !== undefined && typeof args.submit !== "boolean") throw err(`(fill): "submit" must be a boolean.`);
+        return makeAction("type", {
+          target,
+          text: args.value,
+          clear: args.clear !== false,
+          ...(args.submit === true ? { submit: true } : {}),
+        });
+      }
+      if (mobile) {
+        checkAllowed("ref", "handle", "label", "identifier", "text", "role", "index", "value", "focusFirst");
+        const query = extractMobileQuery();
+        if (Object.keys(query).filter((k) => k !== "index").length === 0) {
+          throw err(`(fill): requires a target (ref, handle, label, identifier, text, or role) and string "value".`);
+        }
+        if (args.focusFirst !== undefined && typeof args.focusFirst !== "boolean") {
+          throw err(`(fill): "focusFirst" must be a boolean.`);
+        }
+        return makeAction("fillElement", {
+          query,
+          text: args.value,
+          ...(args.focusFirst === false ? { focusFirst: false } : {}),
+        });
+      }
     }
-    throw invalid();
+
+    // 4. type
+    if (rawAction === "type") {
+      checkAllowed("text", "value", ...(domain === "mac_desktop" ? ["clear", "submit"] : mobile ? ["submit"] : []));
+      const rawText = args.text !== undefined ? args.text : args.value;
+      if (typeof rawText !== "string" || !rawText.length) {
+        throw err(`(type): requires a non-empty string "text" (or "value").`);
+      }
+      if (args.text !== undefined && args.value !== undefined && args.text !== args.value) {
+        throw err(`(type): pass either "text" or "value", not conflicting values.`);
+      }
+      if (args.submit !== undefined && typeof args.submit !== "boolean") throw err(`(type): "submit" must be a boolean.`);
+      if (args.clear !== undefined && typeof args.clear !== "boolean") throw err(`(type): "clear" must be a boolean.`);
+      if (domain === "ios_simulator") {
+        return makeAction("typeText", { text: args.submit === true ? `${rawText}\n` : rawText });
+      }
+      if (domain === "android_emulator") {
+        return makeAction("sendText", { text: rawText, ...(args.submit === true ? { submit: true } : {}) });
+      }
+      if (domain === "mac_desktop") {
+        return makeAction("type", {
+          text: rawText,
+          ...(args.clear === true ? { clear: true } : {}),
+          ...(args.submit === true ? { submit: true } : {}),
+        });
+      }
+      return makeAction(methods[domain]!.type!, { text: rawText });
+    }
+
+    // 5. press / key
+    if (rawAction === "press" || rawAction === "key") {
+      if (web) {
+        checkAllowed("key", "handle", "ref", "selector", "testId", "text", "label");
+        if (!nonEmptyStr("key")) throw err(`(${rawAction}): requires a non-empty string "key".`);
+        const target = extractWebTarget();
+        if (Object.keys(target).length > 1) throw err(`(${rawAction}): pass at most one target field.`);
+        return makeAction(methods[domain]!.key!, { key: args.key, ...target });
+      }
+      checkAllowed("key", "modifiers");
+      if (!nonEmptyStr("key")) throw err(`(${rawAction}): requires a non-empty string "key".`);
+      let modifiers: string[] | undefined;
+      if (args.modifiers !== undefined) {
+        if (!Array.isArray(args.modifiers) || !args.modifiers.every((m) => typeof m === "string" && m.length > 0)) {
+          throw err(`(${rawAction}): "modifiers" must be an array of non-empty strings.`);
+        }
+        modifiers = args.modifiers as string[];
+      }
+      return makeAction(methods[domain]!.key!, { key: args.key, ...(modifiers?.length ? { modifiers } : {}) });
+    }
+
+    // 6. clear (web/app-control backwards compat)
+    if (rawAction === "clear") {
+      if (!web) throw err(`(clear): only supported on built_in_browser and app_control.`);
+      checkAllowed("handle", "ref", "selector", "testId", "text", "label");
+      const target = extractWebTarget();
+      if (Object.keys(target).length !== 1) {
+        throw err(`(clear): requires exactly one target (handle, ref, selector, testId, text, or label).`);
+      }
+      return makeAction(methods[domain]!.clear!, target);
+    }
+
+    // 7. scroll
+    if (rawAction === "scroll") {
+      checkAllowed(
+        "direction", "amount", "deltaX", "deltaY", "dx", "dy", "x", "y",
+        ...(mobile ? ["anchorX", "anchorY"] : []),
+        ...(domain === "built_in_browser" ? ["handle", "ref", "selector", "testId", "text", "label"] : []),
+        ...(domain === "mac_desktop" ? ["handle", "ref", "text", "label"] : []),
+      );
+      const dir = typeof args.direction === "string" ? args.direction.toLowerCase() : null;
+      if (args.direction !== undefined && (!dir || !SCROLL_DIRECTIONS.has(dir))) {
+        throw err(`(scroll): "direction" must be up, down, left, or right.`);
+      }
+      let amount: number | undefined;
+      if (args.amount !== undefined) {
+        if (!finiteNum("amount") || (args.amount as number) <= 0) throw err(`(scroll): "amount" must be a positive number.`);
+        amount = Number(args.amount);
+      }
+      const rawDx = args.deltaX ?? args.dx;
+      const rawDy = args.deltaY ?? args.dy;
+      if (rawDx !== undefined && (typeof rawDx !== "number" || !Number.isFinite(rawDx))) throw err(`(scroll): "deltaX"/"dx" must be finite.`);
+      if (rawDy !== undefined && (typeof rawDy !== "number" || !Number.isFinite(rawDy))) throw err(`(scroll): "deltaY"/"dy" must be finite.`);
+      if ((args.x !== undefined) !== (args.y !== undefined)) throw err(`(scroll): pass both "x" and "y".`);
+      if (args.x !== undefined && (!finiteNum("x") || !finiteNum("y"))) throw err(`(scroll): "x" and "y" must be finite.`);
+      if (web) {
+        let deltaX = typeof rawDx === "number" ? rawDx : 0;
+        let deltaY = typeof rawDy === "number" ? rawDy : 0;
+        if (dir) {
+          const dist = amount ?? 400;
+          if (dir === "down") deltaY = Math.abs(dist);
+          else if (dir === "up") deltaY = -Math.abs(dist);
+          else if (dir === "right") deltaX = Math.abs(dist);
+          else if (dir === "left") deltaX = -Math.abs(dist);
+        }
+        if (deltaX === 0 && deltaY === 0) {
+          throw err(`(scroll): requires "direction" or non-zero "deltaX"/"deltaY".`);
+        }
+        const target = domain === "built_in_browser" ? extractWebTarget() : {};
+        return makeAction(methods[domain]!.scroll!, {
+          deltaX,
+          deltaY,
+          ...target,
+          ...(args.x !== undefined ? { x: Number(args.x), y: Number(args.y) } : domain === "app_control" ? { x: 0, y: 0 } : {}),
+        });
+      }
+      let direction = dir;
+      if (!direction) {
+        const dx = typeof rawDx === "number" ? rawDx : 0;
+        const dy = typeof rawDy === "number" ? rawDy : 0;
+        if (dx === 0 && dy === 0) throw err(`(scroll): requires "direction" (up/down/left/right) or non-zero "deltaX"/"deltaY".`);
+        direction = Math.abs(dy) >= Math.abs(dx) ? (dy > 0 ? "down" : "up") : (dx > 0 ? "right" : "left");
+        amount ??= Math.round(Math.max(Math.abs(dx), Math.abs(dy)));
+      }
+      if (domain === "mac_desktop") {
+        const target = extractDesktopTarget();
+        return makeAction("scroll", {
+          direction,
+          ...(amount != null ? { amount } : {}),
+          ...(args.x !== undefined ? { x: Number(args.x), y: Number(args.y) } : target),
+        });
+      }
+      const anchorX = args.anchorX ?? args.x;
+      const anchorY = args.anchorY ?? args.y;
+      if (anchorX !== undefined && (typeof anchorX !== "number" || !Number.isFinite(anchorX))) throw err(`(scroll): "anchorX" must be finite.`);
+      if (anchorY !== undefined && (typeof anchorY !== "number" || !Number.isFinite(anchorY))) throw err(`(scroll): "anchorY" must be finite.`);
+      return makeAction("scroll", {
+        direction,
+        ...(amount != null ? { amount } : {}),
+        ...(anchorX !== undefined ? { anchorX } : {}),
+        ...(anchorY !== undefined ? { anchorY } : {}),
+      });
+    }
+
+    // 8. wait (duration OR surface condition)
+    if (rawAction === "wait") {
+      if (args.ms !== undefined || args.durationMs !== undefined) {
+        checkAllowed("ms", "durationMs");
+        if (args.ms !== undefined && args.durationMs !== undefined) {
+          throw err(`(wait): pass either "ms" or "durationMs", not both.`);
+        }
+        const ms = Number(args.ms ?? args.durationMs);
+        if (!Number.isFinite(ms) || ms < 0 || ms > 30_000) {
+          throw err(`(wait): "ms"/"durationMs" must be between 0 and 30000.`);
+        }
+        return { kind: "sleep", rawAction, ms };
+      }
+      const timeoutMs = readBoundedNum("timeoutMs", 1, 120_000);
+      if (web) {
+        checkAllowed("selector", "text", "label", "testId", "handle", "ref", "url", "loadState", "timeoutMs", "networkIdleMs");
+        const target = extractWebTarget();
+        const url = nonEmptyStr("url") ? args.url : undefined;
+        const loadState = nonEmptyStr("loadState") ? args.loadState : undefined;
+        if (!url && !loadState && Object.keys(target).length === 0) {
+          throw err(`(wait): requires "ms" or a condition (selector, text, label, testId, handle, ref, url, or loadState).`);
+        }
+        const networkIdleMs = readBoundedNum("networkIdleMs", 0, 30_000);
+        return makeAction(methods[domain]!.wait!, {
+          ...target,
+          ...(url ? { url } : {}),
+          ...(loadState ? { loadState } : {}),
+          ...(timeoutMs != null ? { timeoutMs } : {}),
+          ...(networkIdleMs != null ? { networkIdleMs } : {}),
+        });
+      }
+      if (domain === "mac_desktop") {
+        checkAllowed("text", "label", "gone", "windowTitle", "timeoutMs");
+        const text = nonEmptyStr("text") ? args.text : nonEmptyStr("label") ? args.label : undefined;
+        const gone = nonEmptyStr("gone") ? args.gone : undefined;
+        const windowTitle = nonEmptyStr("windowTitle") ? args.windowTitle : undefined;
+        if (!text && !gone && !windowTitle) {
+          throw err(`(wait): requires "ms" or a condition (text, label, gone, or windowTitle).`);
+        }
+        return makeAction("wait", {
+          ...(text ? { text } : {}),
+          ...(gone ? { gone } : {}),
+          ...(windowTitle ? { windowTitle } : {}),
+          ...(timeoutMs != null ? { timeoutMs } : {}),
+        });
+      }
+      if (mobile) {
+        checkAllowed("ref", "handle", "label", "identifier", "text", "role", "index", "timeoutMs", "gone");
+        const query = extractMobileQuery();
+        if (Object.keys(query).filter((k) => k !== "index").length === 0) {
+          throw err(`(wait): requires "ms" or a target (ref, handle, label, identifier, text, or role).`);
+        }
+        if (args.gone !== undefined && typeof args.gone !== "boolean") throw err(`(wait): "gone" must be a boolean.`);
+        return makeAction("waitForElement", {
+          query,
+          ...(timeoutMs != null ? { timeoutMs } : {}),
+          ...(args.gone === true ? { state: "gone" } : {}),
+        });
+      }
+    }
+
+    // 9. settle
+    if (rawAction === "settle") {
+      if (web) {
+        checkAllowed("quietMs", "timeoutMs", "ignoreNetwork");
+        const quietMs = readBoundedNum("quietMs", 0, 10_000);
+        const timeoutMs = readBoundedNum("timeoutMs", 50, 30_000);
+        if (args.ignoreNetwork !== undefined && typeof args.ignoreNetwork !== "boolean") {
+          throw err(`(settle): "ignoreNetwork" must be a boolean.`);
+        }
+        return makeAction("settle", {
+          ...(quietMs != null ? { quietMs } : {}),
+          ...(timeoutMs != null ? { timeoutMs } : {}),
+          ...(args.ignoreNetwork === true ? { ignoreNetwork: true } : {}),
+        });
+      }
+      if (domain === "android_emulator") {
+        checkAllowed("quietMs", "timeoutMs", "pollMs");
+        const quietMs = readBoundedNum("quietMs", 0, 10_000);
+        const timeoutMs = readBoundedNum("timeoutMs", 50, 30_000);
+        const pollMs = readBoundedNum("pollMs", 10, 5_000);
+        return makeAction("settle", {
+          ...(quietMs != null ? { quietMs } : {}),
+          ...(timeoutMs != null ? { timeoutMs } : {}),
+          ...(pollMs != null ? { pollMs } : {}),
+        });
+      }
+      checkAllowed("quietMs", "timeoutMs", "ignoreOscillating");
+      const quietMs = readBoundedNum("quietMs", 0, 10_000) ?? 250;
+      const timeoutMs = readBoundedNum("timeoutMs", 50, 30_000) ?? 5_000;
+      if (args.ignoreOscillating !== undefined && typeof args.ignoreOscillating !== "boolean") {
+        throw err(`(settle): "ignoreOscillating" must be a boolean.`);
+      }
+      if (domain === "mac_desktop") {
+        return makeAction("settle", {
+          quietMs,
+          timeoutMs,
+          ...(args.ignoreOscillating === true ? { ignoreOscillating: true } : {}),
+        });
+      }
+      return { kind: "settle", rawAction, quietMs, timeoutMs, ignoreOscillating: args.ignoreOscillating === true };
+    }
+
+    throw err(`(action "${rawAction}"): unsupported action. Supported: ${SUPPORTED_BATCH_ACTIONS.join(", ")}.`);
   });
 }
 
@@ -129,13 +607,15 @@ function screen(observation: Fields, previous?: Baseline, known = previous) {
   const frameHash = hash([surface, observation.frameHash, windows, observation.url, observation.title, observation.foregroundPackage,
     dom.textKey, dom.scroll, dom.focusKey, dom.viewport, Array.from(entries, ([id, entry]) => [id, entry.digest])]);
   const unchanged = previous?.frameHash === frameHash && !changed.length;
+  const unchangedCount = Math.max(0, entries.size - added.length - changed.length);
+  const totalElements = entries.size;
   const baseline = { entries, surface, document, frameHash, generation: known?.frameHash === frameHash && known.document === document ? known.generation : next };
   const diff = {
     ...(observation.screenshotScale != null ? {
       screenshotScale: observation.screenshotScale, coordinateSpace: observation.coordinateSpace,
       displayBounds: observation.displayBounds, screenshotSize: observation.screenshotSize,
     } : {}),
-    generation: baseline.generation, frameHash, unchanged, added, changed, removed,
+    generation: baseline.generation, frameHash, unchanged, unchangedCount, totalElements, added, changed, removed,
     ...(observation.cached === true ? { cached: true, capturedAt: observation.capturedAt } : {}) };
   return { baseline, diff, targets, rawHandles };
 }
@@ -187,8 +667,9 @@ function pressTargets(plan: Step[], observation: Fields, current: ReturnType<typ
   const buttons = plan.length >= 2 && guardedButtons(observation);
   if (!buttons) return null;
   const handles: string[] = [];
-  for (const { action, args } of plan) {
-    if (action !== "click") return null;
+  for (const step of plan) {
+    if (step.kind !== "action" || step.action !== "click") return null;
+    const { args } = step;
     const label = typeof args.text === "string" ? args.text.trim().toLowerCase() : null;
     const node = typeof args.handle === "string" ? current.targets.get(args.handle) : undefined;
     const matches = buttons.filter((button) => node ? button === node : label &&
@@ -218,6 +699,7 @@ export async function runCuaAction(runtime: CuaRuntime, caller: string, call: Fi
   }
   const goal = action === "do";
   const batch = action === "batch";
+  const synthesizedSettle = action === "settle" && !methods[domain]!.settle;
   const web = domain === "app_control" || domain === "built_in_browser";
   const mobile = domain === "ios_simulator" || domain === "android_emulator";
   const observe = mobile ? "getScreenSnapshot" : "observe";
@@ -228,10 +710,11 @@ export async function runCuaAction(runtime: CuaRuntime, caller: string, call: Fi
   const hasAlias = isAlias(input.handle) || isAlias(input.toHandle)
     || (record(input.query) && isAlias(input.query.ref))
     || [input.target, input.from, input.to].some((target) => record(target) && isAlias(target.handle));
-  if (!goal && !batch && !tracked && !hasAlias) return invoke(call);
+  if (!goal && !batch && !synthesizedSettle && !tracked && !hasAlias) return invoke(call);
   if (Array.isArray(call.argsList) || "arg" in call) {
     if (goal) throw new Error("Goal requires object arguments.");
     if (batch) throw new Error("Batch requires object arguments.");
+    if (synthesizedSettle) throw new Error("Settle requires object arguments.");
     return invoke(call);
   }
   const start = performance.now();
@@ -259,8 +742,8 @@ export async function runCuaAction(runtime: CuaRuntime, caller: string, call: Fi
     if (method === "getForegroundApp" && record(result) && result.action === method && result.result === null) {
       return { noForegroundApp: true };
     }
-    // Android's coordinate and keyboard methods return void on success.
-    if (domain === "android_emulator" && ["tap", "sendText", "pressKey", "swipe"].includes(method)
+    // Android's coordinate, scroll, and keyboard methods return void on success.
+    if (domain === "android_emulator" && ["tap", "sendText", "pressKey", "swipe", "scroll", "drag", "touchPath"].includes(method)
         && record(result) && result.action === method && result.result == null) return { ok: true };
     if (!record(result) || !record(result.result)) throw new Error(`No result from ${domain}.${method}.`);
     return result.result;
@@ -274,6 +757,69 @@ export async function runCuaAction(runtime: CuaRuntime, caller: string, call: Fi
     }
     return observation;
   };
+  const settleScreen = async (
+    quietMs: number,
+    timeoutMs: number,
+    ignoreOscillating = false,
+    initial?: Fields,
+  ): Promise<{ settled: boolean; observation: Fields; waitedMs: number }> => {
+    const settleStart = performance.now();
+    let latest = initial ?? await read();
+    let lastHash = screen(latest).baseline.frameHash;
+    let seenHashes = new Set<string>([lastHash]);
+    let stableSince = performance.now();
+    const pollMs = Math.min(120, Math.max(40, Math.floor(quietMs / 2) || 40));
+    while (!signal?.aborted) {
+      const now = performance.now();
+      if (now - stableSince >= quietMs) {
+        return { settled: true, observation: latest, waitedMs: Math.round(now - settleStart) };
+      }
+      if (now - settleStart >= timeoutMs) {
+        return { settled: false, observation: latest, waitedMs: Math.round(now - settleStart) };
+      }
+      const remaining = Math.min(pollMs, Math.max(10, timeoutMs - (now - settleStart)));
+      await abortableSleep(remaining, signal);
+      if (signal?.aborted) break;
+      latest = await read();
+      const nextHash = screen(latest).baseline.frameHash;
+      if (nextHash !== lastHash) {
+        lastHash = nextHash;
+        if (ignoreOscillating && seenHashes.has(nextHash)) {
+          // Bounded 2–3 frame oscillation (e.g. blinking caret): keep stableSince.
+          continue;
+        }
+        if (ignoreOscillating && seenHashes.size < 3) {
+          seenHashes.add(nextHash);
+        } else {
+          seenHashes = new Set<string>([nextHash]);
+        }
+        stableSince = performance.now();
+      }
+    }
+    return { settled: false, observation: latest, waitedMs: Math.round(performance.now() - settleStart) };
+  };
+  if (synthesizedSettle) {
+    const rawQuiet = typeof input.quietMs === "number" && Number.isFinite(input.quietMs) ? input.quietMs : 250;
+    const rawTimeout = typeof input.timeoutMs === "number" && Number.isFinite(input.timeoutMs) ? input.timeoutMs : 5_000;
+    const ignoreOscillating = input.ignoreOscillating === true;
+    if (rawQuiet < 0 || rawQuiet > 10_000) throw new Error("settle: quietMs must be between 0 and 10000.");
+    if (rawTimeout < 50 || rawTimeout > 30_000) throw new Error("settle: timeoutMs must be between 50 and 30000.");
+    const settled = await settleScreen(rawQuiet, rawTimeout, ignoreOscillating);
+    const current = screen(settled.observation, cache.get(keyFor(settled.observation)));
+    remember(settled.observation, current.baseline);
+    return {
+      domain,
+      action,
+      result: {
+        ok: true,
+        settled: settled.settled,
+        quietMs: rawQuiet,
+        waitedMs: settled.waitedMs,
+        ...targetScope(domain, settled.observation),
+        frameHash: current.baseline.frameHash,
+      },
+    };
+  }
   if (goal) {
     const { runCuaGoal } = await import("./cuaGoal");
     // iOS snapshots carry a device id but no lane. RPC pins the device
@@ -389,13 +935,22 @@ export async function runCuaAction(runtime: CuaRuntime, caller: string, call: Fi
     remember(observation, current.baseline);
     if (!compact || (record(result.effect) && result.effect.status === "waiting_for_approval")) return envelope;
     const timing = { durationMs: Math.round(performance.now() - start), outcome: current.diff.unchanged ? "unchanged" : "changed" };
+    const settleFields = action === "settle" ? {
+      settled: result.settled,
+      reason: result.reason,
+      elapsedMs: result.elapsedMs,
+      quietMs: result.quietMs,
+      mutationCount: result.mutationCount,
+      pendingNetworkCount: result.pendingNetworkCount,
+      framesPainted: result.framesPainted,
+    } : {};
     return { ...envelope, result: action === observe ? { ...targetScope(domain, observation), ...current.diff, timing }
-      : { ok: result.ok, effect: result.effect, resolved: result.resolved, observation: { ...targetScope(domain, observation), ...current.diff }, timing } };
+      : { ok: result.ok, ...settleFields, effect: result.effect, resolved: result.resolved, observation: { ...targetScope(domain, observation), ...current.diff }, timing } };
   }
 
   const plan = parseSteps(domain, input.steps);
   const windowScoped = domain === "mac_desktop" && input.windowId != null;
-  if (windowScoped && plan.some((step) => step.action === "press")) {
+  if (windowScoped && plan.some((step) => step.kind === "action" && step.action === "press")) {
     throw new Error("A key press targets the active window. Use a separate press after verifying focus.");
   }
   let observation = await read();
@@ -415,11 +970,30 @@ export async function runCuaAction(runtime: CuaRuntime, caller: string, call: Fi
   };
   let completed = 0;
   const timings: number[] = [];
-  const finish = (outcome: string, detail: Fields = {}) => {
+  const defaultStoppedReason = (outcome: string, detail: Fields): string => {
+    if (typeof detail.stoppedReason === "string" && detail.stoppedReason) return detail.stoppedReason;
+    if (typeof detail.reason === "string" && detail.reason) return detail.reason;
+    if (outcome === "guard") return "guard: unexpected dialog or navigation";
+    return outcome;
+  };
+  const finish = (outcome: string, detail: Fields = {}, failedStepIndex?: number) => {
     remember(observation, current.baseline);
     const diff = screen(observation, previous, current.baseline).diff;
+    const failureMeta: Fields = {};
+    if (outcome !== "completed") {
+      const stoppedReason = defaultStoppedReason(outcome, detail);
+      const stoppedAt = typeof detail.stoppedAt === "number" ? detail.stoppedAt : Math.min(completed + 1, plan.length);
+      const failedIndex = failedStepIndex ?? stoppedAt;
+      const stepEntry = plan[failedIndex - 1];
+      failureMeta.stoppedReason = stoppedReason;
+      failureMeta.failedStep = {
+        index: failedIndex,
+        action: stepEntry?.rawAction ?? "unknown",
+        reason: stoppedReason,
+      };
+    }
     return { domain, action, result: {
-      ok: outcome === "completed", outcome, completed, completedCount: completed, ...detail,
+      ok: outcome === "completed", outcome, completed, completedCount: completed, ...detail, ...failureMeta,
       ...(presses ? { values: elements(observation).filter((el) => el.role === "AXStaticText" && el.value)
         .map((el) => el.value).slice(-3) } : {}),
       observation: { ...targetScope(domain, observation), ...diff },
@@ -432,42 +1006,69 @@ export async function runCuaAction(runtime: CuaRuntime, caller: string, call: Fi
     const stepNumber = completed + 1;
     try {
       if (signal?.aborted) return finish("disconnected", { stoppedAt: completed + 1 });
-      const args: Fields = presses ? { handle: presses[completed], guardedPress: true } : resolve(step.args, current, previous);
-      if (windowScoped && step.action === "type") {
-        const focused = elements(observation).find((node) => node.focused && node.windowId === input.windowId);
-        if (!focused?.handle) throw new Error("No focused field in the requested window.");
-        args.target = { handle: focused.handle, windowId: input.windowId };
-      }
-      if (domain === "mac_desktop") {
-        const endpoints: unknown[] = [args];
-        if (record(args.from)) endpoints.push(args.from);
-        if (record(args.to)) endpoints.push(args.to);
-        if (Array.isArray(args.path)) endpoints.push(...args.path);
-        for (const endpoint of endpoints) {
-          if (!record(endpoint)) continue;
-          if (windowScoped && Array.isArray(args.path)) endpoint.windowId = input.windowId;
-          if (input.local === true && endpoint.x != null && endpoint.y != null) endpoint.local = true;
+      let result: Fields = { ok: true };
+      let after: Fields;
+      if (step.kind === "sleep") {
+        await abortableSleep(step.ms, signal);
+        if (signal?.aborted) return finish("disconnected", { stoppedAt: stepNumber, doNotReplay: true });
+        completed++;
+        after = await read();
+      } else if (step.kind === "settle") {
+        const settled = await settleScreen(step.quietMs, step.timeoutMs, step.ignoreOscillating, observation);
+        if (signal?.aborted) return finish("disconnected", { stoppedAt: stepNumber, doNotReplay: true });
+        observation = settled.observation;
+        current = screen(observation, current.baseline);
+        if (!settled.settled) {
+          return finish("refused", { stoppedAt: stepNumber, reason: `Screen did not settle within ${step.timeoutMs}ms.` });
         }
-        if (input.local === true && Array.isArray(args.path)) args.local = true;
+        completed++;
+        after = settled.observation;
+      } else {
+        const args: Fields = presses ? { handle: presses[completed], guardedPress: true } : resolve(step.args, current, previous);
+        if (windowScoped && step.action === "type") {
+          if (record(args.target)) {
+            args.target = { ...args.target, windowId: input.windowId };
+          } else {
+            const focused = elements(observation).find((node) => node.focused && node.windowId === input.windowId);
+            if (!focused?.handle) throw new Error("No focused field in the requested window.");
+            args.target = { handle: focused.handle, windowId: input.windowId };
+          }
+        }
+        if (domain === "mac_desktop") {
+          const endpoints: unknown[] = [args];
+          if (record(args.from)) endpoints.push(args.from);
+          if (record(args.to)) endpoints.push(args.to);
+          if (Array.isArray(args.path)) endpoints.push(...args.path);
+          for (const endpoint of endpoints) {
+            if (!record(endpoint)) continue;
+            if (windowScoped && Array.isArray(args.path)) endpoint.windowId = input.windowId;
+            if (input.local === true && endpoint.x != null && endpoint.y != null) endpoint.local = true;
+          }
+          if (input.local === true && Array.isArray(args.path)) args.local = true;
+        }
+        result = await send(step.action, { ...base, ...args,
+          ...(web ? { batchGuard: observation.batchGuard, includeScreenshot: false, includeDiagnostics: false,
+            ...(args.dragPath ? { waitAfterMs: 0 } : {}) } : {}) });
+        if (record(result.effect) && result.effect.status === "waiting_for_approval") {
+          return finish("waiting_for_approval", { stoppedAt: completed + 1, doNotReplay: true, effect: result.effect,
+            approval: result.approval ?? result.navigationApproval, status: result.status });
+        }
+        if (result.ok === false || result.success === false || result.focus === "none" || (step.action === "settle" && result.settled === false)) {
+          return finish("refused", {
+            stoppedAt: completed + 1,
+            effect: result.effect,
+            reason: result.reason ?? result.message ?? (step.action === "settle" ? "Screen did not settle before timeout." : undefined),
+          });
+        }
+        completed++;
+        if (signal?.aborted) return finish("disconnected", { stoppedAt: completed, doNotReplay: true });
+        if (presses && result.silent !== true) throw new Error("Driver did not confirm guarded press.");
+        if (presses && completed < plan.length) {
+          timings.push(Math.round(performance.now() - started));
+          continue;
+        }
+        after = !mobile && record(result.observation) ? result.observation : await read();
       }
-      const result = await send(step.action, { ...base, ...args,
-        ...(web ? { batchGuard: observation.batchGuard, includeScreenshot: false, includeDiagnostics: false,
-          ...(args.dragPath ? { waitAfterMs: 0 } : {}) } : {}) });
-      if (record(result.effect) && result.effect.status === "waiting_for_approval") {
-        return finish("waiting_for_approval", { stoppedAt: completed + 1, doNotReplay: true, effect: result.effect,
-          approval: result.approval ?? result.navigationApproval, status: result.status });
-      }
-      if (result.ok === false || result.success === false || result.focus === "none") {
-        return finish("refused", { stoppedAt: completed + 1, effect: result.effect, reason: result.reason ?? result.message });
-      }
-      completed++;
-      if (signal?.aborted) return finish("disconnected", { stoppedAt: completed, doNotReplay: true });
-      if (presses && result.silent !== true) throw new Error("Driver did not confirm guarded press.");
-      if (presses && completed < plan.length) {
-        timings.push(Math.round(performance.now() - started));
-        continue;
-      }
-      const after = !mobile && record(result.observation) ? result.observation : await read();
       current = screen(after, current.baseline);
       observation = after;
       timings.push(Math.round(performance.now() - started));
@@ -477,7 +1078,7 @@ export async function runCuaAction(runtime: CuaRuntime, caller: string, call: Fi
       const changed = nativeDialogs.length > 0 || JSON.stringify(actual) !== JSON.stringify(expected);
       const guardMs = performance.now() - check;
       if (changed && completed < plan.length) {
-        return finish("guard", { stoppedAt: completed + 1, doNotReplay: true, dialogs: [...newDialogs(actual.dialogs), ...nativeDialogs], guardMs });
+        return finish("guard", { stoppedAt: completed + 1, doNotReplay: true, dialogs: [...newDialogs(actual.dialogs), ...nativeDialogs], guardMs }, completed);
       }
     } catch (error) {
       if (presses && !signal?.aborted) {
@@ -486,8 +1087,12 @@ export async function runCuaAction(runtime: CuaRuntime, caller: string, call: Fi
           current = screen(observation, current.baseline);
         } catch {
           cache.delete(keyFor(observation));
-          return { domain, action, result: { ok: false, outcome: "stopped", completed, completedCount: completed, stoppedAt: stepNumber, doNotReplay: true,
-            reason: "Could not confirm the screen after dispatch." } };
+          const stoppedReason = "Could not confirm the screen after dispatch.";
+          return { domain, action, result: {
+            ok: false, outcome: "stopped", completed, completedCount: completed, stoppedAt: stepNumber,
+            stoppedReason, failedStep: { index: stepNumber, action: step.rawAction, reason: stoppedReason },
+            doNotReplay: true, reason: stoppedReason,
+          } };
         }
         return finish("guard", { stoppedAt: completed + 1, reason: String(error), doNotReplay: true });
       }

@@ -1,5 +1,5 @@
 /**
- * One frame ring and one watch engine per lane screen (Mac and Windows seats).
+ * One frame ring and one watch engine per lane screen (macOS, Windows, and Linux seats).
  *
  * The rings are lazy: a lane gets one the first time something reads it (an
  * observe, an action, a settle, a watch). A ring samples only while it is
@@ -29,7 +29,7 @@ import { createWatchEngine, type WatchEngine, type WatchProbeResult } from "../c
 import type { WatchRegistration } from "../cua/watch/watchEngine";
 import type { Logger } from "../logging/logger";
 
-/** An older helper (or Linux's) with no `frame.sample`: never asked again for the lane. */
+/** An older helper with no `frame.sample`: never asked again for the lane. */
 const UNKNOWN_OP = "unknown_op";
 const ERROR_CODE = /^[A-Za-z_]{1,64}$/;
 /**

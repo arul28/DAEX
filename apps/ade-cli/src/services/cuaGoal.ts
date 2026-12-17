@@ -98,7 +98,7 @@ function stateHash(observation: Fields, elements: Fields[]) {
   const dom = asRecord(observation.dom);
   const state = [observation.url, observation.title, dom?.textKey ?? dom?.text ?? dom?.textPreview,
     Array.isArray(observation.foreground) ? observation.foreground[1] : null,
-    elements.map((node) => [roleOf(node), labelOf(node), node.identifier, node.text, node.value,
+    elements.map((node) => [roleOf(node), labelOf(node), node.context, node.identifier, node.text, node.value,
       node.checked, node.selected, node.expanded, node.disabled, node.enabled])];
   return createHash("sha256").update(JSON.stringify(state)).digest("hex");
 }
@@ -158,14 +158,36 @@ export async function runCuaGoal(call: GoalCall) {
   const control = (node: Fields, index: number) => {
     const role = roleOf(node);
     const label = controlLabel(node);
+    const tagName = text(node.tagName) || undefined;
+    const context = text(node.context) || undefined;
+    const placeholder = text(node.placeholder) || undefined;
+    const editable = node.editable === true ? true : undefined;
+    const rawOptions = Array.isArray(node.options)
+      ? node.options
+          .map((opt) => asRecord(opt))
+          .filter((opt): opt is Fields => Boolean(opt))
+          .map((opt) => ({ value: typeof opt.value === "string" ? opt.value : "", label: typeof opt.label === "string" ? opt.label : "" }))
+          .filter((opt) => opt.value.length > 0 || opt.label.length > 0)
+      : undefined;
     const toggle = /switch|toggle|checkbox/i.test(role + " " + text(node.elementType)) || typeof node.checked === "boolean";
     const checked = toggle ? checkedOf(node) ?? undefined : undefined;
     const metadata = asRecord(node.metadata);
     const unplaced = metadata?.ADEUnplaced || asRecord(metadata?.accessibility)?.ADEUnplaced;
-    return { ref: String(index), role, label, checked, bounds: rectangle(node.frame ?? node.bounds),
+    return {
+      ref: String(index),
+      role,
+      label,
+      ...(tagName ? { tagName } : {}),
+      ...(context ? { context } : {}),
+      ...(placeholder ? { placeholder } : {}),
+      ...(editable ? { editable } : {}),
+      ...(rawOptions && rawOptions.length > 0 ? { options: rawOptions } : {}),
+      checked,
+      bounds: rectangle(node.frame ?? node.bounds),
       disabled: node.mixed === true || isDisabled(node) || node.password === true || !!unplaced ||
         node.hidden === true || node.visible === false || (/^tab$/i.test(role) && node.selected === true) ||
-        (toggle && checked == null) || !text(mobile ? node.ref : node.handle) };
+        (toggle && checked == null) || !text(mobile ? node.ref : node.handle),
+    };
   };
   const valid = (observation: Fields, live = describeObservation(observation), ref = false) =>
     !live.guard.dialogs.length && sameTarget(observation) && observation.url === observed.url &&
@@ -232,9 +254,12 @@ export async function runCuaGoal(call: GoalCall) {
       pendingSnapshot = undefined;
       const { elements, revision, guard, incompleteTree } = snapshot;
       const dialogs = guard.dialogs.map((d) => Array.isArray(d) ? text(web ? d[2] : d[1]) : text(d));
-      current = { nodes: elements, dialogs };
-      const screen = asRecord(observation.screen) ?? observation;
       const dom = asRecord(observation.dom);
+      const timeOrigin = typeof dom?.timeOrigin === "number" && Number.isFinite(dom.timeOrigin)
+        ? dom.timeOrigin
+        : undefined;
+      current = { nodes: elements, dialogs, ...(timeOrigin != null ? { timeOrigin } : {}) };
+      const screen = asRecord(observation.screen) ?? observation;
       const targetWindow = input.windowId != null && Array.isArray(observation.windows)
         ? observation.windows.find((w) => asRecord(w)?.id === input.windowId)
         : null;
@@ -248,6 +273,7 @@ export async function runCuaGoal(call: GoalCall) {
         revision,
         blocked: dialogs.length > 0 || !sameTarget(observation),
         ...(incompleteTree ? { incompleteTree: true } : {}),
+        ...(timeOrigin != null ? { timeOrigin } : {}),
         elements: elements.map(control),
       };
       view.context = context(visibleText(elements, dom));
@@ -258,11 +284,16 @@ export async function runCuaGoal(call: GoalCall) {
       // authorized target and bind the click to its new handle, never an index.
       const index = "ref" in action ? Number(action.ref) : -1;
       const button = snapshot.elements[index];
-      const guardedPress = consecutiveReplay && button && view.elements[index]?.checked == null &&
+      const guardedPress = action.kind === "click" && consecutiveReplay && button && view.elements[index]?.checked == null &&
         call.canGuardPress(observed, button);
       const before = guardedPress ? observed : await read();
       const fresh = guardedPress ? snapshot : describeObservation(before);
-      if (revision !== snapshot.revision || !valid(before, fresh, "ref" in action)) {
+      const observedTimeOrigin = asRecord(observed.dom)?.timeOrigin;
+      const beforeTimeOrigin = asRecord(before.dom)?.timeOrigin;
+      const documentReloaded = typeof observedTimeOrigin === "number"
+        && typeof beforeTimeOrigin === "number"
+        && observedTimeOrigin !== beforeTimeOrigin;
+      if (revision !== snapshot.revision || documentReloaded || !valid(before, fresh, "ref" in action)) {
         if (fresh.guard.dialogs.length || !sameTarget(before) || before.url !== observed.url) {
           return "blocked";
         }
@@ -275,16 +306,24 @@ export async function runCuaGoal(call: GoalCall) {
       }
       let args: Fields;
       let method = mobile ? "tapElement" : web && domain === "app_control" ? "agentClick" : "click";
+      if (action.kind === "fill") {
+        if (!web) return "blocked";
+        method = domain === "app_control" ? "agentFill" : "fill";
+      } else if (action.kind === "select") {
+        if (domain !== "built_in_browser") return "blocked";
+        method = "selectOption";
+      }
       let toggle: boolean | undefined;
       if ("ref" in action) {
         const target = view.elements[index];
         if (!button || !target || target.disabled) return "blocked";
         // A clock tick can change the tree and shift every index. Resolve
-        // identity before using the new ref. Only an unchanged tree lets us
-        // distinguish a pre-existing disabled namesake from a swapped target.
+        // identity before using the new ref, including row `context` so a
+        // recycled row at the same slot is rejected cleanly.
         const unchanged = fresh.treeRevision === snapshot.treeRevision;
         const matches = fresh.elements.filter((item) =>
           (!unchanged || !isDisabled(item)) && roleOf(item) === target.role && controlLabel(item) === target.label &&
+          (item.context ?? null) === (button.context ?? null) &&
           item.identifier === button.identifier && item.selector === button.selector &&
           item.testId === button.testId && item.windowId === button.windowId &&
           item.resourceId === button.resourceId && item.packageName === button.packageName &&
@@ -297,10 +336,21 @@ export async function runCuaGoal(call: GoalCall) {
         const live = control(node, index);
         if (live.disabled || live.checked !== target.checked ||
             node.enabled !== button.enabled || node.selected !== button.selected) return "blocked";
-        toggle = target.checked;
+        toggle = action.kind === "click" ? target.checked : undefined;
         const key = mobile ? "ref" : "handle";
         if (!node[key] || fresh.elements.filter((item) => item[key] === node[key]).length !== 1) return "blocked";
-        args = mobile ? { query: { ref: node.ref } } : { handle: node.handle, ...(guardedPress ? { guardedPress: true } : {}) };
+        if (action.kind === "fill") {
+          typed.push(action.value);
+          args = { handle: node.handle, value: action.value };
+        } else if (action.kind === "select") {
+          args = {
+            handle: node.handle,
+            ...(action.optionValue != null ? { value: action.optionValue } : {}),
+            label: action.option,
+          };
+        } else {
+          args = mobile ? { query: { ref: node.ref } } : { handle: node.handle, ...(guardedPress ? { guardedPress: true } : {}) };
+        }
       } else {
         if (!frame || !viewport) return "blocked";
         const { point } = action;
@@ -351,7 +401,44 @@ export async function runCuaGoal(call: GoalCall) {
           return "unconfirmed";
         }
         if (mobile && !valid(await read())) return "blocked";
-      } else if (fresh.revision === after.revision) return "unconfirmed";
+      } else if (fresh.revision === after.revision) {
+        if (action.kind === "click") return "unconfirmed";
+        // For unchanged fill/select revisions, confirm either via the driver's
+        // own effect check (covers redacted/password fields) or by verifying
+        // the live control actually holds the requested value/option.
+        const driverObserved = asRecord(result.effect)?.status === "observed";
+        if (!driverObserved) {
+          const was = button;
+          const afterMatches = was
+            ? after.elements.filter((el) =>
+              roleOf(el) === roleOf(was)
+              && (was.context ?? null) === (el.context ?? null)
+              && (was.selector ? el.selector === was.selector : was.identifier ? el.identifier === was.identifier : labelOf(el) === labelOf(was)))
+            : [];
+          const liveEl = afterMatches.length === 1 ? afterMatches[0] : null;
+          if (!liveEl) return "unconfirmed";
+          if (action.kind === "fill") {
+            if (typeof liveEl.value !== "string" || liveEl.value !== action.value) return "unconfirmed";
+          } else {
+            const norm = (s: unknown) => (typeof s === "string" ? s.trim().toLowerCase() : "");
+            const liveVal = norm(liveEl.value);
+            const liveText = norm(liveEl.text);
+            const wantedVal = norm(action.optionValue);
+            const wantedOpt = norm(action.option);
+            const selectedOptionMatches = Array.isArray(liveEl.options) && liveEl.options.some((opt) => {
+              const rec = asRecord(opt);
+              if (!rec) return false;
+              const optVal = norm(rec.value);
+              const optLabel = norm(rec.label);
+              return optVal === liveVal && ((wantedVal && optVal === wantedVal) || (wantedOpt && (optVal === wantedOpt || optLabel === wantedOpt)));
+            });
+            const matched = (wantedVal && liveVal === wantedVal)
+              || (wantedOpt && (liveVal === wantedOpt || liveText === wantedOpt))
+              || selectedOptionMatches;
+            if (!matched) return "unconfirmed";
+          }
+        }
+      }
       lastClickHash = undefined;
       if (toggle != null) {
         const was = button!;

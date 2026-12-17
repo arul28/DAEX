@@ -220,7 +220,10 @@ final class AccessibilityBridge: NSObject {
         //    technique as idb's processRemoteContent path.
         // Hidden siblings can outrank the first walked match. Preserve
         // discovery for partial collections, hollow bars and sparse trees.
-        let needsGrid = gridSkipSearch?.found != true || coverage.mayHideControls(in: screenFrame)
+        // Only an enabled, actionable, in-bounds exact accessibilityIdentifier
+        // match skips grid hit-testing.
+        let exactIdHit = gridSkipSearch?.foundExactIdentifier == true
+        let needsGrid = !exactIdHit && (gridSkipSearch?.found != true || coverage.mayHideControls(in: screenFrame))
         if needsGrid, screenFrame.width > 1, screenFrame.height > 1 {
             var children = (root["children"] as? [[String: Any]]) ?? []
             // A rigid device samples the screen and turns each point onto its
@@ -413,7 +416,10 @@ final class AccessibilityBridge: NSObject {
         guard let macIMP = translator.method(for: macSel) else { return [] }
         let toMacElement = unsafeBitCast(macIMP, to: MacFunc.self)
 
-        let step: CGFloat = 32
+        // 44 pt matches Apple HIG's minimum tappable target size (44x44 pt),
+        // cutting coarse XPC hit-tests nearly in half vs 32 pt while hollow
+        // bars still receive a 22 pt half-step refinement pass below.
+        let step: CGFloat = 44
         // In populated trees skip background outside the content containers.
         // Sparse trees still need discovery across the screen.
         let populated = coverage.hasVisibleLeaves(in: bounds)
@@ -653,7 +659,9 @@ final class AccessibilityBridge: NSObject {
         ]
 
         // Role → "type" with the AX prefix stripped, matching SimulatorBridge.
-        let rawRole = stringValue(element, key: "accessibilityRole")
+        // Prefer direct NSAccessibilityElement accessors over dynamic KVC when available.
+        let axElement = element as? NSAccessibilityElement
+        let rawRole: String? = axElement?.accessibilityRole()?.rawValue ?? stringValue(element, key: "accessibilityRole")
         let role: String
         if let r = rawRole, r.hasPrefix(Self.axPrefix) {
             role = String(r.dropFirst(Self.axPrefix.count))
@@ -662,8 +670,9 @@ final class AccessibilityBridge: NSObject {
         }
         dict["type"] = role
 
-        dict["AXLabel"] = stringValue(element, key: "accessibilityLabel") ?? NSNull()
-        let rawValue = element.value(forKey: "accessibilityValue")
+        let labelVal: String? = axElement.flatMap { stringValue($0.accessibilityLabel()) } ?? stringValue(element, key: "accessibilityLabel")
+        dict["AXLabel"] = labelVal ?? NSNull()
+        let rawValue: Any? = axElement != nil ? axElement!.accessibilityValue() : element.value(forKey: "accessibilityValue")
         dict["AXValue"] = stringValue(rawValue) ?? NSNull()
         // ADE patch: the app's own words for an adjustable value ("0:29 of
         // 0:49", "50%"). A SwiftUI slider's AXValue is a number, NaN when the
@@ -675,13 +684,23 @@ final class AccessibilityBridge: NSObject {
            element.responds(to: NSSelectorFromString("accessibilityValueDescription")) {
             dict["AXValueDescription"] = stringValue(element, key: "accessibilityValueDescription") ?? NSNull()
         }
-        dict["AXUniqueId"] = stringValue(element, key: "accessibilityIdentifier") ?? NSNull()
-        dict["role_description"] = stringValue(element, key: "accessibilityRoleDescription") ?? ""
-        dict["enabled"] = boolValue(element, key: "accessibilityEnabled") ?? true
+        let uniqueIdVal: String? = axElement.flatMap { stringValue($0.accessibilityIdentifier()) } ?? stringValue(element, key: "accessibilityIdentifier")
+        dict["AXUniqueId"] = uniqueIdVal ?? NSNull()
+        let roleDescVal: String? = axElement.flatMap { stringValue($0.accessibilityRoleDescription()) } ?? stringValue(element, key: "accessibilityRoleDescription")
+        dict["role_description"] = roleDescVal ?? ""
+        dict["enabled"] = axElement?.isAccessibilityEnabled() ?? boolValue(element, key: "accessibilityEnabled") ?? true
 
         if let search {
-            if !search.found, frame.width > 0, frame.height > 0, search.matches(dict) {
-                search.found = true
+            if frame.width > 0, frame.height > 0 {
+                let inVisibleBounds = !scanOnly
+                    && frame.maxX > 0 && frame.maxY > 0
+                    && (currentTurn == nil || frame.intersects(CGRect(origin: .zero, size: currentTurn!.screen)))
+                if inVisibleBounds, !search.foundExactIdentifier, search.matchesExactIdentifier(dict) {
+                    search.foundExactIdentifier = true
+                    search.found = true
+                } else if !search.found, search.matches(dict) {
+                    search.found = true
+                }
             }
             if scanOnly, frame.width > 0, frame.height > 0,
                search.extraMatches.count < AccessibilitySearch.maxExtraMatches,
@@ -876,9 +895,17 @@ struct AccessibilityCoverage {
         !hasVisibleLeaves(in: bounds) || !contentRects.isEmpty || !hollowKeys.isEmpty
     }
 
+    func hasHollowBars() -> Bool {
+        !hollowKeys.isEmpty
+    }
+
+    func isInHollowBar(at point: CGPoint) -> Bool {
+        barRects.contains { $0.contains(point) && isHollow($0) }
+    }
+
     func needsDiscovery(at point: CGPoint) -> Bool {
         contentRects.contains { $0.contains(point) }
-            || barRects.contains { $0.contains(point) && isHollow($0) }
+            || isInHollowBar(at: point)
     }
 
     /// Add a known-leaf rect — point-in-rect checks will skip XPC for any

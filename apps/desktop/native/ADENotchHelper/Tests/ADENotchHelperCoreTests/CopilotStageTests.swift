@@ -91,13 +91,30 @@ final class CopilotStageTests: XCTestCase {
             .strokes(id: "s1", strokes: [[CGPoint(x: 10, y: 20), CGPoint(x: 30, y: 40)]], width: 4, label: nil, tone: .emerald)
         )
         XCTAssertEqual(
+            CopilotCommand.parse(line: #"{"type":"strokes","id":"s2","points":[[0,0],[50,50]],"strokeWidth":99,"label":"Draw\nhere"}"#),
+            .strokes(id: "s2", strokes: [[CGPoint(x: 0, y: 0), CGPoint(x: 50, y: 50)]], width: 24, label: "Draw here", tone: .cyan)
+        )
+        XCTAssertEqual(
+            CopilotCommand.parse(line: #"{"type":"strokes","id":"s3","points":[{"x":-10,"y":5},{"x":20,"y":15}],"width":0.2}"#),
+            .strokes(id: "s3", strokes: [[CGPoint(x: -10, y: 5), CGPoint(x: 20, y: 15)]], width: 1, label: nil, tone: .cyan)
+        )
+        XCTAssertEqual(
             CopilotCommand.parse(line: #"{"type":"act","id":"d1","epoch":2,"op":"drag","points":[[10,20],[50,60],[90,80]]}"#),
             .act(id: "d1", epoch: 2, .drag(points: [CGPoint(x: 10, y: 20), CGPoint(x: 50, y: 60), CGPoint(x: 90, y: 80)], modifiers: []))
+        )
+        XCTAssertEqual(
+            CopilotCommand.parse(line: #"{"type":"act","id":"d2","epoch":2,"op":"drag","fromX":5,"fromY":10,"x":25,"y":30}"#),
+            .act(id: "d2", epoch: 2, .drag(points: [CGPoint(x: 5, y: 10), CGPoint(x: 25, y: 30)], modifiers: []))
         )
         XCTAssertEqual(
             CopilotCommand.parse(line: #"{"type":"act","id":"t1","epoch":3,"op":"type","text":"hi","pid":4242,"windowId":77,"requireEditable":true}"#),
             .act(id: "t1", epoch: 3, .type("hi", expectedPid: 4242, expectedWindowId: 77, requireEditable: true))
         )
+        XCTAssertEqual(CopilotCommand.parse(line: #"{"type":"ripple","x":-20,"y":40,"tone":"crimson"}"#), .ripple(at: CGPoint(x: -20, y: 40), tone: .crimson))
+        XCTAssertEqual(CopilotCommand.parse(line: #"{"type":"clear"}"#), .clear(id: nil))
+        XCTAssertEqual(CopilotCommand.parse(line: #"{"type":"clear","id":"s1"}"#), .clear(id: "s1"))
+        XCTAssertNil(CopilotCommand.parse(line: #"{"type":"say","label":"   \n\t  "}"#))
+        XCTAssertNil(CopilotCommand.parse(line: #"{"type":"strokes","id":"s4","points":[[1,2,3],[4,5]]}"#))
     }
 
     /// 200 rounds: one thread posts as fast as it can, another stops the epoch

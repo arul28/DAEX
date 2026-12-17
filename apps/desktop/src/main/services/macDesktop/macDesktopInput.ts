@@ -341,16 +341,22 @@ export function createMacDesktopInput(deps: MacDesktopInputDeps) {
     };
     const { bounds, width, height } = observation.display;
     const replyWindowBounds = asRecord(reply.windowBounds);
-    const windowFrame = args.windowId != null
-      ? (windows.find((window) => window.id === args.windowId)?.frame ?? null)
-      : (typeof replyWindowBounds.width === "number" && typeof replyWindowBounds.height === "number"
-        ? {
-          x: asNumber(replyWindowBounds.x, 0),
-          y: asNumber(replyWindowBounds.y, 0),
-          width: replyWindowBounds.width,
-          height: replyWindowBounds.height,
-        }
-        : null);
+    const parsedReplyWindowBounds = typeof replyWindowBounds.width === "number"
+      && replyWindowBounds.width > 0
+      && typeof replyWindowBounds.height === "number"
+      && replyWindowBounds.height > 0
+      ? {
+        x: asNumber(replyWindowBounds.x, 0),
+        y: asNumber(replyWindowBounds.y, 0),
+        width: replyWindowBounds.width,
+        height: replyWindowBounds.height,
+      }
+      : null;
+    // Prefer the driver's exact capture rectangle (`reply.windowBounds`) over the
+    // logical window frame so clipped Linux crops and Windows GetWindowRect
+    // captures map window-local image points back to desktop coordinates cleanly.
+    const windowFrame = parsedReplyWindowBounds
+      ?? (args.windowId != null ? (windows.find((window) => window.id === args.windowId)?.frame ?? null) : null);
     const captureWidth = capture && windowFrame ? windowFrame.width : bounds?.width;
     const replyScale = typeof reply.screenshotScale === "number" && Number.isFinite(reply.screenshotScale) && reply.screenshotScale > 0
       ? reply.screenshotScale
