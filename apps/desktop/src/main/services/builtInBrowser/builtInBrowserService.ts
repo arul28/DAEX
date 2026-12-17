@@ -5679,6 +5679,61 @@ function createBuiltInBrowserWindowService(args: {
   };
 
   /**
+   * Refcounted `beginFrameSubscription` per active `WebContents` on Windows.
+   *
+   * On Windows, Chromium's Viz compositor throttles `BeginMainFrame` to 1 Hz
+   * for a `WebContentsView` that is parked off-screen or hosted in an occluded
+   * window, even with `backgroundThrottling: false`. Because Blink aligns CDP
+   * `mouseMoved` dispatches (`drag`, `hover`, continuous polyline paths) to
+   * `BeginMainFrame`, every pointer step after the initial pipeline fills
+   * stalls for ~1000 ms. Holding a dirty-only frame subscription strictly for
+   * the duration of an active `withCaptureSurface` call keeps `BeginMainFrame`
+   * live — including across mid-action tab switches or occluded host windows —
+   * with zero idle cost.
+   */
+  const windowsFrameSubscriptionCounts = new WeakMap<WebContents, number>();
+  const acquireWindowsFrameSubscription = (tab: BrowserTabState): (() => void) => {
+    if (process.platform !== "win32") {
+      return () => {};
+    }
+    const wc = tab.webContents;
+    if (
+      wc.isDestroyed()
+      || typeof wc.beginFrameSubscription !== "function"
+      || typeof wc.endFrameSubscription !== "function"
+    ) {
+      return () => {};
+    }
+    const current = windowsFrameSubscriptionCounts.get(wc) ?? 0;
+    if (current === 0) {
+      try {
+        wc.beginFrameSubscription(true, () => {});
+      } catch {
+        return () => {};
+      }
+    }
+    windowsFrameSubscriptionCounts.set(wc, current + 1);
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      const next = (windowsFrameSubscriptionCounts.get(wc) ?? 1) - 1;
+      if (next > 0) {
+        windowsFrameSubscriptionCounts.set(wc, next);
+        return;
+      }
+      windowsFrameSubscriptionCounts.delete(wc);
+      if (!wc.isDestroyed()) {
+        try {
+          wc.endFrameSubscription();
+        } catch {
+          // ignore teardown races on a closing WebContents
+        }
+      }
+    };
+  };
+
+  /**
    * Run `fn` with the tab held parked and — if the park had to warm a view that
    * never had a surface — only after the warm has moved it to the real park
    * point. Nested calls on the same tab just add a reference.
@@ -5689,9 +5744,11 @@ function createBuiltInBrowserWindowService(args: {
     options?: { flushCompositor?: boolean },
   ): Promise<T> => {
     const release = acquireCaptureHold(tab.id);
+    let releaseFrameSubscription: () => void = () => {};
     try {
       await ensureTabThawed(tab);
       await waitForWarmToFinish(tab.id);
+      releaseFrameSubscription = acquireWindowsFrameSubscription(tab);
       // A freshly parked or newly navigated hidden WebContentsView on
       // Electron/macOS drops CDP mouse events until its compositor commits at
       // least one frame. Flush a 1x1 frame once per wake or navigation so
@@ -5714,6 +5771,7 @@ function createBuiltInBrowserWindowService(args: {
       await settleRecordingViewport(tab);
       return await fn();
     } finally {
+      releaseFrameSubscription();
       release();
     }
   };
