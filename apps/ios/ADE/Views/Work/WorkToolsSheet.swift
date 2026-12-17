@@ -42,6 +42,7 @@ struct WorkToolsSheet: View {
   /// Shown inside a split column rather than as a sheet: the pane owns closing,
   /// so the nav bar's Done would be a dead control.
   var embedded = false
+  @Environment(\.hostsToolHeader) private var hostsToolHeader
 
   /// Poll cadence while the sheet is visible. Slow enough to be free on a
   /// cellular link, fast enough that switching tools on the Mac reads as live.
@@ -97,26 +98,48 @@ struct WorkToolsSheet: View {
   @State private var liveFrameInfo: WorkToolsBrowserTabFrame?
   /// "Take control" is on: taps, drags and typing go to the tab.
   @State private var browserInControl = false
+  /// True while a `workTools.takeOver` or `workTools.handBack` request is in flight.
+  @State private var browserControlBusy = false
+  /// Latest desired control state, serialized across rapid Take over / Hand back taps.
+  @State private var desiredBrowserControl = false
+  /// A tap belongs to one lane and tab. Nil means cleanup after dismissal.
+  @State private var browserControlRequest: (id: UUID, pollKey: String)?
+  /// Single serialized reconciliation task ensuring takeOver/handBack never race on the wire.
+  @State private var browserControlLoopTask: Task<Void, Never>?
+  /// Remembers a Phone/Desktop choice blocked by an active agent so Take over applies it.
+  @State private var pendingBlockedViewportIsPhone: Bool?
+  /// Reloads the failed page once an in-flight Take over completes.
+  @State private var pendingReloadAfterTakeOver = false
   @State private var browserExpanded = false
+  @State private var browserTabsSheetPresented = false
   @State private var browserInput = LiveInputQueue<WorkToolsBrowserTabInputEvent>()
   @State private var browserNotice: String?
+  @State private var browserViewportState: WorkToolsBrowserViewportState = .idle
+  @State private var browserViewportChangeId = 0
+  @State private var browserViewportRequestedAt: Date?
+  /// Recorded before sending, so a lost reply can be reconciled even after dismissal.
+  @State private var browserHold: BrowserToolHold?
+  @State private var browserHoldNeedsRelease = false
   /// The HTTP sign-in this phone answered or cancelled: its sheet stays closed
   /// until the next frame says the page moved on (or asks again, with a new id).
   @State private var answeredHttpAuthId: String?
-  /// Lay the watched page out at the phone's size (the default) or show the
-  /// desktop's own layout. Kept across launches.
+  /// Lay the watched page out at Phone size (the default) or Desktop layout.
+  /// Kept across launches.
   @AppStorage("ade.workTools.browserPhoneSize") private var browserPhoneSize = true
-  /// The width of the sheet's content column and the height of its visible
-  /// area, in points: what the live picture is sized from.
+  /// The width and height of the browser panel in points (and of the maximized
+  /// full-screen cover while expanded): what the remote viewport is sized from.
   @State private var contentWidth: CGFloat = 0
   @State private var visibleHeight: CGFloat = 0
+  @State private var expandedContentWidth: CGFloat = 0
+  @State private var expandedVisibleHeight: CGFloat = 0
   @Environment(\.displayScale) private var displayScale
+  @Environment(\.pixelLength) private var pixelLength
   /// The lane's dev servers, from `workTools.listDevServers`, refreshed with the state.
   @State private var devServers: [WorkToolsDevServer] = []
   /// The last fresh read of the dev servers failed.
   @State private var devServersLoadFailed = false
-  /// The desktop answered a phone-size read without saying whether it laid
-  /// the page out (it predates phone size), so the switch would do nothing.
+  /// The desktop answered a viewport read without saying whether it applied it
+  /// (it predates remote viewport sizing), so the switch would do nothing.
   @State private var desktopIgnoresPhoneSize = false
   /// Goes up on each lane switch, so work started for the old lane can tell.
   @State private var laneGeneration = 0
@@ -124,13 +147,19 @@ struct WorkToolsSheet: View {
   /// Live frame cadence. One request is in flight at a time, so a slow link
   /// simply gets fewer frames.
   private static let liveFrameInterval: Duration = .milliseconds(300)
+  /// Faster cadence while verifying a Phone ↔ Desktop layout transition.
+  private static let viewportVerifyInterval: Duration = .milliseconds(100)
+  /// Maximum wait for the desktop to confirm a requested layout change.
+  private static let viewportVerifyTimeout: TimeInterval = 4.0
+  /// Older Phone-only hosts hold Phone emulation for 2 s before clearing on `viewport: nil`.
+  private static let legacyDesktopClearGraceSeconds: TimeInterval = 2.2
   /// After a failed read, wait this long before asking again.
   private static let liveFrameRetryDelay: Duration = .seconds(1)
   /// No frame for this long and the card falls back to the last observation.
   private static let liveFrameStaleAfter: TimeInterval = 5
-  /// Width asked of the desktop. Enough for a phone screen at 3x on a card,
-  /// small enough to keep each frame a modest JPEG.
-  private static let liveFrameMaxWidth = 1_000
+  /// Width asked of the desktop. 1,280 px covers crisp 1:1 Desktop viewports
+  /// while keeping each JPEG compact.
+  private static let liveFrameMaxWidth = 1_280
 
   /// How long a closed tab can be taken back before the close is sent.
   private static let closeUndoWindow: Duration = .seconds(5)
@@ -141,6 +170,12 @@ struct WorkToolsSheet: View {
   /// populated state with no desktop, no pairing, and no network.
   var previewState: WorkToolsLaneState?
   var previewFrame: UIImage?
+  /// Optional Desktop-layout frame for offline preview fixtures so toggling
+  /// Phone ↔ Desktop visibly switches the rendered page layout.
+  var previewDesktopFrame: UIImage? = nil
+  /// Optional dynamic frame renderer keyed by the exact requested
+  /// `WorkToolsBrowserViewport` so preview fixtures match real host sizing.
+  var previewViewportFrameProvider: ((WorkToolsBrowserViewport) -> UIImage)? = nil
   /// Shows the tab rows' × with no host to send the close to.
   var previewAllowsTabClose = false
   /// Opens with this tab's close already waiting on Undo.
@@ -149,6 +184,20 @@ struct WorkToolsSheet: View {
   var previewLiveBrowser = false
   /// DEBUG fixture: the live tab's page failed to load, with this reason.
   var previewLiveLoadError: String? = nil
+  /// DEBUG fixture: initial Phone (`true`) or Desktop (`false`) layout without
+  /// touching persisted `@AppStorage`.
+  var previewInitialPhoneSize: Bool? = nil
+  /// DEBUG fixture: renders the maximized full-screen browser directly.
+  var previewBrowserExpanded: Bool = false
+  /// DEBUG fixture: simulates a host viewport blocker note.
+  var previewViewportNote: String? = nil
+  /// DEBUG fixture: whether the viewer has controller access.
+  var previewCanControl: Bool = true
+  /// DEBUG fixture: whether the host supports explicit Desktop viewports.
+  var previewSupportsDesktopViewport: Bool = true
+  @State private var previewPhoneSizeOverride: Bool? = nil
+  @State private var previewExpandedOverride: Bool? = nil
+  @State private var lastPreviewRenderedViewport: WorkToolsBrowserViewport? = nil
   #endif
 
   /// The host serves live frames of a browser tab.
@@ -181,9 +230,46 @@ struct WorkToolsSheet: View {
   /// The host lets this phone click and type into a browser tab.
   private var canControlBrowser: Bool {
     #if DEBUG
-    if previewLiveBrowser { return true }
+    if previewLiveBrowser { return previewCanControl }
     #endif
     return syncService.supportsWorkToolsBrowserTabInput(laneId: laneId)
+  }
+
+  /// True for DEBUG fixtures that explicitly exercise inline tab-close rows
+  /// without a live browser frame.
+  private var previewTabCloseOnlyFixture: Bool {
+    #if DEBUG
+    return previewAllowsTabClose && !previewLiveBrowser
+    #else
+    return false
+    #endif
+  }
+
+  /// True when a DEBUG preview asks to draw the maximized browser directly.
+  private var previewExpandedInline: Bool {
+    #if DEBUG
+    return previewExpandedOverride ?? previewBrowserExpanded
+    #else
+    return false
+    #endif
+  }
+
+  /// Current Phone (`true`) vs Desktop (`false`) selection (isolated from
+  /// `@AppStorage` in DEBUG preview fixtures).
+  private var activeBrowserPhoneSize: Bool {
+    #if DEBUG
+    if previewLiveBrowser {
+      return previewPhoneSizeOverride ?? previewInitialPhoneSize ?? true
+    }
+    #endif
+    return browserPhoneSize
+  }
+
+  private var browserPhoneSizeBinding: Binding<Bool> {
+    Binding(
+      get: { activeBrowserPhoneSize },
+      set: { next in selectBrowserViewport(isPhone: next) }
+    )
   }
 
   /// The fixture holds Undo longer so a slow driven capture can still see it.
@@ -227,8 +313,8 @@ struct WorkToolsSheet: View {
     // front: leaving either changes the key, which cancels the poll.
     .task(id: livePollKey) { await pollLiveFrames() }
     .onChange(of: livePollKey) { _, _ in stopBrowserInput() }
-    .onChange(of: browserInControl) { _, active in
-      if active { browserNotice = nil } else { browserInput.cancelAll() }
+    .onChange(of: scenePhase) { _, phase in
+      if phase == .inactive { browserInput.cancelAll() }
     }
     .onDisappear { stopBrowserInput() }
     .onDisappear { sendPendingTabClosesNow(laneId: laneId) }
@@ -239,9 +325,17 @@ struct WorkToolsSheet: View {
       closedTabIds = []
       // Another lane can be on another machine, with its own desktop.
       desktopIgnoresPhoneSize = false
+      browserViewportState = .idle
+      browserViewportRequestedAt = nil
+      pendingBlockedViewportIsPhone = nil
       laneGeneration += 1
     }
     #if DEBUG
+    // The pane stays mounted under the cover. Switching back can change the
+    // requested viewport without triggering either page's geometry callback.
+    .onChange(of: browserExpanded) { _, expanded in
+      if !expanded { refreshPreviewFrameIfNeeded() }
+    }
     .onChange(of: loaded) { _, isLoaded in
       guard isLoaded, let id = previewPendingCloseTabId,
         let tab = state?.browser?.tabs.first(where: { $0.id == id })
@@ -255,11 +349,26 @@ struct WorkToolsSheet: View {
       actions: { Button("OK", role: .cancel) { tabCloseError = nil } },
       message: { Text(tabCloseError ?? "") }
     )
-    .sheet(item: httpAuthPrompt) { challenge in
+    .sheet(isPresented: Binding(
+      get: { browserTabsSheetPresented && !browserExpanded },
+      set: { browserTabsSheetPresented = $0 }
+    )) {
+      browserTabsAndServersSheet
+    }
+    .sheet(item: Binding(
+      get: { browserExpanded ? nil : httpAuthPrompt.wrappedValue },
+      set: { _ in }
+    )) { challenge in
       WorkToolsHttpAuthSheet(
         challenge: challenge,
         answer: { credentials in await answerHttpAuth(challenge, credentials: credentials) }
       )
+    }
+    .fullScreenCover(isPresented: Binding(
+      get: { tool == .browser && browserExpanded && !previewExpandedInline },
+      set: { browserExpanded = $0 }
+    )) {
+      browserExpandedCover
     }
   }
 
@@ -310,8 +419,9 @@ struct WorkToolsSheet: View {
           // On the Duo's outer display the bar's trailing items are the edge
           // rail: close there as an ×, like the other screens, and leave the
           // top to the content (each card already names the tool).
-          .navigationTitle(displayHasEdgeRail ? "" : (tool == .macDesktop && state?.macDesktop?.linuxDesktop != nil ? "Linux" : (tool == .macDesktop && state?.macDesktop?.windowsDesktop != nil ? "Windows" : tool.title)))
+          .navigationTitle(displayHasEdgeRail || tool == .browser ? "" : (tool == .macDesktop && state?.macDesktop?.linuxDesktop != nil ? "Linux" : (tool == .macDesktop && state?.macDesktop?.windowsDesktop != nil ? "Windows" : tool.title)))
           .navigationBarTitleDisplayMode(.inline)
+          .toolbar(tool == .browser && previewExpandedInline ? .hidden : .visible, for: .navigationBar)
           .toolbar {
             if displayHasEdgeRail {
               ToolbarItem(placement: .topBarTrailing) {
@@ -337,17 +447,12 @@ struct WorkToolsSheet: View {
 
   private var stateContent: some View {
     Group {
-      if tool == .browser, browserExpanded, let liveFrame,
-         let tabId = liveTabId, liveFrameTabId == tabId {
-        browserViewer(liveFrame, tabId: tabId)
-          .onGeometryChange(for: CGSize.self) { $0.size } action: { size in
-            contentWidth = size.width
-            visibleHeight = size.height
-          }
-      } else if !loaded {
+      if !loaded {
         loadingState
       } else if state == nil {
         noDesktopState
+      } else if tool == .browser {
+        browserSurface
       } else {
         content
       }
@@ -355,28 +460,346 @@ struct WorkToolsSheet: View {
     .adeScreenBackground()
   }
 
-  private func browserViewer(_ liveFrame: UIImage, tabId: String) -> some View {
-    VStack(spacing: 6) {
-      WorkToolsBrowserLiveCard(
-        image: liveFrame,
-        title: liveFrameInfo?.title ?? visibleTabs.first { $0.id == tabId }?.title,
-        url: liveFrameInfo?.url ?? visibleTabs.first { $0.id == tabId }?.url,
-        isLoading: liveFrameInfo?.isLoading == true,
-        canControl: canControlBrowser,
-        inControl: $browserInControl,
-        send: { event in sendBrowserInput(event, tabId: tabId) },
-        phoneSize: desktopIgnoresPhoneSize ? nil : $browserPhoneSize,
-        sizeNote: browserPhoneSize ? liveFrameInfo?.viewportNote : nil,
-        loadError: liveFrameInfo?.loadError?.description,
-        navigation: liveFrameInfo?.navigation,
-        expanded: $browserExpanded,
-        tabs: visibleTabs,
-        tabId: tabId,
-        selectTab: watchTab
+  // The standalone Tools drawer also embeds this sheet but owns no pane header.
+  private var usesBrowserHeader: Bool { embedded && hostsToolHeader && !previewExpandedInline }
+
+  @ViewBuilder
+  private var browserSurface: some View {
+    if let liveFrame, let tabId = liveTabId, liveFrameTabId == tabId {
+      browserViewer(liveFrame, tabId: tabId, usePaneHeader: usesBrowserHeader, isExpandedBinding: Binding(
+        get: { browserExpanded || previewExpandedInline },
+        set: { next in
+          #if DEBUG
+          if previewBrowserExpanded {
+            previewExpandedOverride = next
+          } else {
+            browserExpanded = next
+          }
+          #else
+          browserExpanded = next
+          #endif
+        }
+      ))
+      .preference(key: DuoPaneHidesHeaderKey.self, value: previewExpandedInline)
+    } else if visibleTabs.isEmpty {
+      browserEmptyState
+    } else if supportsLiveBrowser, !previewTabCloseOnlyFixture {
+      browserConnectingState
+        .preference(
+          key: DuoPaneHeaderActionsKey.self,
+          value: usesBrowserHeader ? DuoPaneHeaderActions(content: AnyView(connectingToolbar), replacesTitle: true) : nil
+        )
+        .onGeometryChange(for: CGSize.self) { $0.size } action: { size in
+          if abs(contentWidth - size.width) >= 1 { contentWidth = size.width }
+          if abs(visibleHeight - size.height) >= 1 { visibleHeight = size.height }
+        }
+    } else {
+      browserFallbackList
+    }
+  }
+
+  /// True maximized full-screen browser cover presented when Expand is tapped.
+  private var browserExpandedCover: some View {
+    Group {
+      if let liveFrame, let tabId = liveTabId, liveFrameTabId == tabId {
+        browserViewer(liveFrame, tabId: tabId, isExpandedBinding: $browserExpanded, isCover: true)
+          // Let the picture reach the bottom, but keep typing controls clear of the home indicator.
+          .ignoresSafeArea(.container, edges: browserInControl ? [] : .bottom)
+      } else {
+        VStack(spacing: 12) {
+          ProgressView()
+          Text("Waiting for browser frame…")
+            .font(.footnote)
+            .foregroundStyle(ADEColor.textSecondary)
+          Button("Exit full screen") { browserExpanded = false }
+            .buttonStyle(ADEKitButtonStyle(tone: .accent))
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+      }
+    }
+    .frame(maxWidth: .infinity, maxHeight: .infinity)
+    .background(ADEColor.pageBackground.ignoresSafeArea())
+    .sheet(isPresented: $browserTabsSheetPresented) {
+      browserTabsAndServersSheet
+    }
+    .sheet(item: httpAuthPrompt) { challenge in
+      WorkToolsHttpAuthSheet(
+        challenge: challenge,
+        answer: { credentials in await answerHttpAuth(challenge, credentials: credentials) }
       )
-      .id(tabId)
-      if let browserNotice {
-        Text(browserNotice).font(.caption).foregroundStyle(ADEColor.warning)
+    }
+    .statusBarHidden(true)
+  }
+
+  private func browserViewer(
+    _ liveFrame: UIImage,
+    tabId: String,
+    usePaneHeader: Bool = false,
+    isExpandedBinding: Binding<Bool>,
+    isCover: Bool = false
+  ) -> some View {
+    WorkToolsBrowserLiveCard(
+      image: liveFrame,
+      title: liveFrameInfo?.title ?? visibleTabs.first { $0.id == tabId }?.title,
+      url: liveFrameInfo?.url ?? visibleTabs.first { $0.id == tabId }?.url,
+      isLoading: liveFrameInfo?.isLoading == true,
+      canControl: canControlBrowser,
+      inControl: $browserInControl,
+      controlBusy: browserControlBusy,
+      onSetControl: { active in requestBrowserControl(active) },
+      onToggleControl: {
+        if browserInControl && currentBrowserControlRequestId != nil {
+          browserHold?.explicitHandBack = true
+        }
+        requestBrowserControl(!desiredBrowserControl)
+      },
+      onTakeOverAndReload: { requestBrowserControl(true, reloadOnAcquire: true) },
+      send: { event in sendBrowserInput(event, tabId: tabId) },
+      phoneSize: desktopIgnoresPhoneSize ? nil : browserPhoneSizeBinding,
+      viewportState: browserViewportState,
+      onSelectViewport: { isPhone in selectBrowserViewport(isPhone: isPhone) },
+      onDismissViewportBlocker: {
+        if case .blocked = browserViewportState {
+          browserViewportState = .idle
+          pendingBlockedViewportIsPhone = nil
+        }
+      },
+      loadError: liveFrameInfo?.loadError?.description,
+      isAgentUsingBrowser: isAgentUsingWatchedTab || isAgentUsingBrowser,
+      handoffReason: handoffReason,
+      notice: browserNotice,
+      onDismissNotice: { browserNotice = nil },
+      navigation: liveFrameInfo?.navigation,
+      expanded: isExpandedBinding,
+      tabs: visibleTabs,
+      tabId: tabId,
+      selectTab: watchTab,
+      onOpenTabsSheet: { browserTabsSheetPresented = true },
+      devServerCount: supportsDevServers ? devServers.count : 0,
+      usePaneHeader: usePaneHeader,
+      onPageSizeChange: { size in
+        // Measure only the page. Navigation, typing and status rows consume
+        // different heights depending on the presentation and text size.
+        if isCover {
+          expandedContentWidth = size.width
+          expandedVisibleHeight = size.height
+        } else {
+          contentWidth = size.width
+          visibleHeight = size.height
+        }
+        #if DEBUG
+        refreshPreviewFrameIfNeeded()
+        #endif
+      }
+    )
+    .id(tabId)
+  }
+
+  /// Shown briefly while the desktop starts capturing the first live frame.
+  private var browserConnectingState: some View {
+    VStack(spacing: 0) {
+      if !usesBrowserHeader {
+        connectingToolbar
+        Rectangle().fill(ADEFlat.hairline).frame(height: pixelLength)
+      }
+      if let frame {
+        ZStack(alignment: .top) {
+          Color.black
+          Image(uiImage: frame)
+            .resizable()
+            .scaledToFit()
+            .opacity(0.65)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+      } else {
+        VStack(spacing: 10) {
+          ProgressView()
+          Text("Starting live browser…")
+            .font(.footnote)
+            .foregroundStyle(ADEColor.textSecondary)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+      }
+    }
+    .frame(maxWidth: .infinity, maxHeight: .infinity)
+  }
+
+  private var connectingToolbar: some View {
+    HStack(spacing: 8) {
+      HStack(spacing: 6) {
+        ProgressView()
+          .controlSize(.mini)
+        Text(visibleTabs.first { $0.id == liveTabId }?.url.flatMap { URL(string: $0)?.host } ?? "Connecting…")
+          .font(.caption.weight(.medium))
+          .foregroundStyle(ADEColor.textSecondary)
+          .lineLimit(1)
+          .truncationMode(.middle)
+        Spacer(minLength: 0)
+      }
+      .padding(.horizontal, 10)
+      .frame(height: 32)
+      .background(ADEKit.track, in: Capsule())
+      Button {
+        ADEHaptics.light()
+        browserTabsSheetPresented = true
+      } label: {
+        HStack(spacing: 3) {
+          Image(systemName: "square.on.square")
+            .font(.system(size: 13, weight: .medium))
+          Text("\(visibleTabs.count)")
+            .font(.caption.weight(.semibold))
+            .monospacedDigit()
+        }
+        .foregroundStyle(ADEColor.textPrimary)
+        .frame(minWidth: 44, minHeight: 44)
+        .contentShape(Rectangle())
+      }
+      .buttonStyle(.plain)
+      .accessibilityLabel("Browser tabs")
+    }
+    .padding(.horizontal, usesBrowserHeader ? 0 : 8)
+    .frame(height: 44)
+  }
+
+  /// Clean flat empty state when no tabs are open in this lane.
+  private var browserEmptyState: some View {
+    ScrollView {
+      VStack(alignment: .leading, spacing: 20) {
+        VStack(spacing: 10) {
+          Image(systemName: "globe")
+            .font(.title2.weight(.medium))
+            .foregroundStyle(ADEColor.textMuted)
+          Text("No page open")
+            .font(.headline)
+            .foregroundStyle(ADEColor.textPrimary)
+          Text(state?.browser == nil ? browserUnavailableMessage : "Open a dev server below or start browsing on your computer.")
+            .font(.footnote)
+            .foregroundStyle(ADEColor.textSecondary)
+            .multilineTextAlignment(.center)
+            .padding(.horizontal, 24)
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.top, 36)
+
+        if supportsDevServers {
+          devServersCard
+            .padding(.horizontal, 16)
+        }
+      }
+      .padding(.bottom, 24)
+    }
+    .refreshable { await refresh(.fresh) }
+  }
+
+  /// Flat fallback layout for hosts that do not serve live browser frames (or
+  /// tab-close preview fixtures). Avoids card-in-card and redundant Browser titles.
+  private var browserFallbackList: some View {
+    ScrollView {
+      VStack(alignment: .leading, spacing: 16) {
+        if latestObservation != nil {
+          lastFrameCard
+        }
+        browserTabsFlatSection
+        if supportsDevServers {
+          devServersCard
+        }
+        Text(footerHint)
+          .font(.caption)
+          .foregroundStyle(ADEColor.textMuted)
+          .frame(maxWidth: .infinity, alignment: .center)
+          .padding(.top, 2)
+      }
+      .padding(.horizontal, 16)
+      .padding(.vertical, 12)
+    }
+    .refreshable { await refresh(.fresh) }
+  }
+
+  /// Sheet opened from the compact toolbar's Tabs button (`⧉ N`): flat tabs
+  /// list (with Close + Undo) and lane dev servers, without card-in-card clutter.
+  private var browserTabsAndServersSheet: some View {
+    NavigationStack {
+      ScrollView {
+        VStack(alignment: .leading, spacing: 20) {
+          browserTabsFlatSection
+          if supportsDevServers {
+            devServersCard
+          }
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 14)
+      }
+      .refreshable { await refresh(.fresh) }
+      .adeScreenBackground()
+      .navigationTitle("Tabs")
+      .navigationBarTitleDisplayMode(.inline)
+      .toolbar {
+        ToolbarItem(placement: .confirmationAction) {
+          Button("Done") { browserTabsSheetPresented = false }
+        }
+      }
+    }
+    .presentationDetents([.medium, .large])
+  }
+
+  @ViewBuilder
+  private var browserTabsFlatSection: some View {
+    VStack(alignment: .leading, spacing: 10) {
+      ADEFlatSectionHeader("Tabs", detail: browserSubtitle)
+      if isAgentUsingBrowser {
+        HStack(alignment: .firstTextBaseline, spacing: 6) {
+          Image(systemName: "globe")
+            .font(.caption2)
+            .foregroundStyle(ADEColor.accent)
+          Text("Agent is using the browser")
+            .font(.footnote)
+            .foregroundStyle(ADEColor.textSecondary)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .accessibilityLabel("An agent is using the browser right now")
+      }
+      if let reason = handoffReason {
+        HStack(alignment: .firstTextBaseline, spacing: 6) {
+          Image(systemName: "hand.raised.fill")
+            .font(.caption2)
+            .foregroundStyle(ADEColor.warning)
+          Text("Agent needs you to sign in · “\(reason)”")
+            .font(.footnote)
+            .foregroundStyle(ADEColor.textSecondary)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+      }
+      if !visibleTabs.isEmpty {
+        let canClose = canCloseTabs
+        let canWatch = supportsLiveBrowser && visibleTabs.count > 1
+        let watching = supportsLiveBrowser ? liveTabId : nil
+        VStack(alignment: .leading, spacing: 0) {
+          ForEach(Array(visibleTabs.enumerated()), id: \.element.id) { index, tab in
+            WorkToolsTabRow(
+              tab: tab,
+              isClosing: pendingTabCloses[tab.id] != nil,
+              isWatched: watching == tab.id,
+              onSelect: canWatch ? {
+                watchTab(tab.id)
+                browserTabsSheetPresented = false
+              } : nil,
+              onClose: canClose ? { scheduleTabClose(tab) } : nil,
+              onUndo: { undoTabClose(tab.id) }
+            )
+            .padding(.vertical, 6)
+            if index < visibleTabs.count - 1 {
+              Rectangle()
+                .fill(ADEFlat.hairline)
+                .frame(height: pixelLength)
+            }
+          }
+        }
+      } else {
+        Text(state?.browser == nil ? browserUnavailableMessage : "No tabs are open in this lane.")
+          .font(.footnote)
+          .foregroundStyle(ADEColor.textSecondary)
+          .frame(maxWidth: .infinity, alignment: .leading)
       }
     }
   }
@@ -386,17 +809,7 @@ struct WorkToolsSheet: View {
       VStack(alignment: .leading, spacing: 14) {
         switch tool {
         case .browser:
-          // Live webpage leads immediately above the fold so users see the site
-          // right away instead of scrolling past tab & dev-server metadata first.
-          if let liveFrame, liveFrameTabId == liveTabId, let tabId = liveTabId {
-            browserViewer(liveFrame, tabId: tabId)
-          } else {
-            lastFrameCard
-          }
-          browserCard
-          if supportsDevServers {
-            devServersCard
-          }
+          EmptyView()
         case .appControl:
           AppControlCard(
             laneId: laneId,
@@ -468,24 +881,319 @@ struct WorkToolsSheet: View {
         // An Open that answers after a lane switch is about the old lane.
         guard generation == laneGeneration else { return }
         watchedTabId = tabId
+        browserTabsSheetPresented = false
         await refresh()
       }
     )
     .id(laneId)
   }
 
-  /// The picture the live frame is laid out for, in points: the card's width,
-  /// and most of the visible height. Nil when the person picked desktop size
-  /// or the sheet has not been measured yet.
+  /// Active browser surface width/height in points (prefers the maximized
+  /// full-screen cover's geometry while expanded).
+  private var activeBrowserWidth: CGFloat {
+    browserExpanded && expandedContentWidth > 0 ? expandedContentWidth : contentWidth
+  }
+
+  private var activeBrowserHeight: CGFloat {
+    browserExpanded && expandedVisibleHeight > 0 ? expandedVisibleHeight : visibleHeight
+  }
+
+  /// Chat session actively driving the watched tab, if any.
+  private var watchedAgentSessionId: String? {
+    guard let tabId = liveTabId else { return nil }
+    return (state?.agentBrowserPresence ?? [])
+      .first { $0.tabId == tabId || $0.tabId == nil }?
+      .chatSessionId
+  }
+
+  private var isAgentUsingWatchedTab: Bool {
+    watchedAgentSessionId != nil
+  }
+
+  /// Controllers may request remote viewport changes; read-only viewers never
+  /// mutate layout, and watching an agent never resizes its tab without Take over.
+  private var canRequestRemoteViewport: Bool {
+    guard canControlBrowser else { return false }
+    if isAgentUsingWatchedTab, !browserInControl { return false }
+    return true
+  }
+
+  /// The requested Phone or Desktop layout sent with `readBrowserTabFrame`.
+  ///
+  /// - Phone layout: clamps CSS width to real phone breakpoints (`280...430`)
+  ///   so Phone mode always triggers mobile layouts even on a wide Duo/expanded view.
+  /// - Desktop layout: sends an explicit `1280` px `mobile: false` viewport
+  ///   whenever the host advertises `supportsDesktopViewport`, so switching to
+  ///   Desktop actually changes the remote page layout even if the desktop
+  ///   browser sidebar pane is narrow.
   private var browserViewport: WorkToolsBrowserViewport? {
-    guard browserPhoneSize, contentWidth > 0 else { return nil }
-    let width = (contentWidth - ADEKit.inset * 2).rounded(.down)
-    guard width >= 240 else { return nil }
-    let tall = visibleHeight > 0 ? visibleHeight * 0.72 : width * 1.8
-    let height = min(max(tall, width * 1.2), width * 2.4).rounded(.down)
-    // At most 2x: the desktop renders the page at this scale for a frame
-    // capped near 1,000 px wide, so a phone's 3x only costs it memory.
-    return WorkToolsBrowserViewport(width: Int(width), height: Int(height), deviceScaleFactor: min(Double(displayScale), 2))
+    guard canRequestRemoteViewport else { return nil }
+    let stageW = activeBrowserWidth
+    let stageH = activeBrowserHeight
+    let controlled: Bool? = browserInControl ? true : nil
+
+    if activeBrowserPhoneSize {
+      guard stageW > 0 else { return nil }
+      let width = min(max(stageW.rounded(.down), 280), 430)
+      let aspect = stageH > 0 ? (stageH / max(stageW, 1)) : 1.75
+      let height = min(max((width * aspect).rounded(.down), (width * 1.15).rounded(.down)), (width * 2.3).rounded(.down))
+      // At most 2x: the desktop renders the page at this scale for a frame
+      // capped near 1,280 px wide, so a phone's 3x only costs it memory.
+      return WorkToolsBrowserViewport(
+        width: Int(width),
+        height: Int(height),
+        deviceScaleFactor: min(Double(displayScale), 2),
+        mobile: true,
+        userControlled: controlled
+      )
+    } else {
+      let hostSupportsDesktop: Bool = {
+        #if DEBUG
+        if previewLiveBrowser { return previewSupportsDesktopViewport }
+        #endif
+        return liveFrameInfo?.supportsDesktopViewport == true
+      }()
+      guard hostSupportsDesktop else { return nil }
+      let width: CGFloat = 1_280
+      let aspect = (stageW > 0 && stageH > 0) ? (stageH / stageW) : (800.0 / 1_280.0)
+      let height = min(max((width * aspect).rounded(.down), 720), 2_160)
+      return WorkToolsBrowserViewport(
+        width: Int(width),
+        height: Int(height),
+        deviceScaleFactor: 1,
+        mobile: false,
+        userControlled: controlled
+      )
+    }
+  }
+
+  /// Handles a Phone / Desktop layout choice, enforcing access controls and
+  /// agent-browsing safety and starting live verification of the remote change.
+  private func selectBrowserViewport(isPhone: Bool) {
+    guard canControlBrowser else {
+      browserViewportState = .blocked("View-only access — only a controller can change layout.")
+      return
+    }
+    if isAgentUsingWatchedTab, !browserInControl {
+      pendingBlockedViewportIsPhone = isPhone
+      browserViewportState = .blocked("Agent is browsing — take over to change layout.")
+      return
+    }
+    if desktopIgnoresPhoneSize {
+      browserViewportState = .blocked("Update \(Brand.name) on your computer to switch Phone and Desktop layouts.")
+      return
+    }
+    pendingBlockedViewportIsPhone = nil
+    #if DEBUG
+    if previewLiveBrowser {
+      previewPhoneSizeOverride = isPhone
+      if let note = previewViewportNote, !note.isEmpty {
+        browserViewportState = .blocked(note)
+        return
+      }
+      refreshPreviewFrameIfNeeded(force: true)
+      browserViewportState = .applied(isPhone: isPhone)
+      return
+    }
+    #endif
+    browserPhoneSize = isPhone
+    browserViewportChangeId += 1
+    browserViewportRequestedAt = Date()
+    browserViewportState = .applying(isPhone: isPhone)
+  }
+
+  #if DEBUG
+  /// Renders the preview fixture image at the exact `browserViewport` requested
+  /// for the current pane/expanded geometry so Phone and Desktop previews match
+  /// real host sizing without letterboxing mismatch.
+  private func refreshPreviewFrameIfNeeded(force: Bool = false) {
+    guard previewLiveBrowser else { return }
+    if let provider = previewViewportFrameProvider, let viewport = browserViewport {
+      guard force || lastPreviewRenderedViewport != viewport else { return }
+      lastPreviewRenderedViewport = viewport
+      liveFrame = provider(viewport)
+      return
+    }
+    guard force || liveFrame == nil else { return }
+    liveFrame = activeBrowserPhoneSize ? previewFrame : (previewDesktopFrame ?? previewFrame)
+  }
+  #endif
+
+  private var requiredBrowserHoldSession: String? {
+    #if DEBUG
+    if previewLiveBrowser { return nil }
+    #endif
+    guard let id = watchedAgentSessionId, syncService.supportsWorkToolHolds(sessionId: id) else { return nil }
+    return id
+  }
+
+  // A refresh can switch the watched tab before SwiftUI delivers onChange.
+  private var currentBrowserControlRequestId: UUID? {
+    guard let request = browserControlRequest, request.pollKey == livePollKey else { return nil }
+    return request.id
+  }
+
+  /// Requests taking over or handing back browser control.
+  ///
+  /// When an agent is actively browsing the tab and the brain supports tool
+  /// holds (`workTools.takeOver` / `workTools.handBack`), `browserInControl`
+  /// only flips to `true` after `takeOverChatTool` actually succeeds, and rapid
+  /// toggles are serialized through one reconciliation loop so an older
+  /// `handBack` can never overtake a newer `takeOver` and drop the lock.
+  private func requestBrowserControl(_ wantControl: Bool, reloadOnAcquire: Bool = false) {
+    if wantControl && (!canControlBrowser || livePollKey == nil) { return }
+    browserControlRequest = livePollKey.map { (id: UUID(), pollKey: $0) }
+    if wantControl {
+      desiredBrowserControl = true
+      if reloadOnAcquire { pendingReloadAfterTakeOver = true }
+      if browserControlLoopTask == nil && requiredBrowserHoldSession == nil && browserHold == nil {
+        browserNotice = nil
+        browserInControl = true
+        applyPostTakeOverActions(tabId: liveTabId)
+        return
+      }
+      browserControlBusy = true
+      startBrowserControlReconciliation()
+    } else {
+      desiredBrowserControl = false
+      pendingReloadAfterTakeOver = false
+      browserInput.cancelAll()
+      browserInControl = false
+      if case .applying = browserViewportState, isAgentUsingWatchedTab {
+        browserViewportState = .idle
+      }
+      if browserHold != nil || browserControlLoopTask != nil {
+        browserControlBusy = browserHold != nil
+        startBrowserControlReconciliation()
+      }
+    }
+  }
+
+  private func startBrowserControlReconciliation() {
+    guard browserControlLoopTask == nil else { return }
+    browserControlLoopTask = Task { @MainActor in
+      defer {
+        browserControlLoopTask = nil
+        browserControlBusy = false
+      }
+      await reconcileBrowserControl()
+    }
+  }
+
+  private func reconcileBrowserControl() async {
+    var failedTakeoverRequestId: UUID?
+    while true {
+      let requestId = currentBrowserControlRequestId
+      let tabId = liveTabId
+      if requestId == nil || !canControlBrowser { desiredBrowserControl = false }
+      let sessionId = desiredBrowserControl ? requiredBrowserHoldSession : nil
+      if !desiredBrowserControl {
+        browserInControl = false
+        pendingReloadAfterTakeOver = false
+        if case .applying = browserViewportState, isAgentUsingWatchedTab {
+          browserViewportState = .idle
+        }
+      }
+
+      if let prior = browserHold,
+         !desiredBrowserControl || browserHoldNeedsRelease || prior.receipt == nil
+          || (sessionId != nil && prior.sessionId != sessionId) {
+        let silent = requestId == nil
+        let takeoverFailed = !silent && failedTakeoverRequestId == requestId
+        browserControlBusy = !takeoverFailed && !silent
+        do {
+          try await syncService.releaseBrowserHold(prior, retryAfterDismissal: silent)
+          if !silent && !takeoverFailed && currentBrowserControlRequestId == requestId {
+            browserNotice = prior.hasUnattributedReceipt && !prior.explicitHandBack
+              ? BrowserToolHoldReleaseError.unconfirmedHold.errorDescription
+              : nil
+          }
+          browserHold = nil
+          browserHoldNeedsRelease = false
+        } catch {
+          browserHoldNeedsRelease = true
+          // Reconcile a newer tap (or dismissal) on its own terms. Only its
+          // own release attempt can fail it, and an interactive failure is visible.
+          guard currentBrowserControlRequestId == requestId else { continue }
+          desiredBrowserControl = false
+          browserInControl = false
+          pendingReloadAfterTakeOver = false
+          let unconfirmed = error as? BrowserToolHoldReleaseError == .unconfirmedHold
+          if !silent && (!takeoverFailed || unconfirmed) {
+            let message = SyncUserFacingError.message(for: error).trimmingCharacters(in: .whitespacesAndNewlines)
+            browserNotice = message.isEmpty ? "Couldn't hand control back to the agent." : message
+            if !takeoverFailed { ADEHaptics.error() }
+          }
+          return
+        }
+        continue
+      }
+      guard desiredBrowserControl else { return }
+      if let sessionId, browserHold == nil {
+        browserControlBusy = true
+        // Check before sending. A disconnect after the request can temporarily
+        // hide capabilities on a host that can reconcile this acquisition.
+        let canRecover = syncService.supportsChatRemoteAction("workTools.listHolds", sessionId: sessionId)
+        var attempt = BrowserToolHold(sessionId: sessionId)
+        browserHold = attempt
+        do {
+          guard let receipt = try await syncService.takeOverChatTool(
+            chatSessionId: sessionId, kind: "browser", laneId: laneId, acquisitionId: attempt.acquisitionId
+          ) else { throw URLError(.badServerResponse) }
+          attempt.receipt = receipt
+          browserHold = attempt
+        } catch {
+          // Never guess which hold to release on hosts without a listing.
+          // A rejected action cannot have created a hold.
+          if !canRecover || (error as NSError).userInfo["ADEErrorCode"] as? String == "unsupported_action" {
+            browserHold = nil
+          }
+          if currentBrowserControlRequestId == requestId {
+            let message = SyncUserFacingError.message(for: error).trimmingCharacters(in: .whitespacesAndNewlines)
+            browserNotice = message.isEmpty ? "Couldn't take over from the agent. Try again." : message
+            ADEHaptics.error()
+            failedTakeoverRequestId = requestId
+            desiredBrowserControl = false
+          }
+          // A lost reply leaves the receipt nil, forcing recovery before another attempt.
+          continue
+        }
+        // Presence can expire while the agent is paused. Keep our hold
+        // unless another chat has actually taken its place.
+        let currentSession = requiredBrowserHoldSession
+        if currentBrowserControlRequestId != requestId
+            || !canControlBrowser || (currentSession != nil && currentSession != sessionId) {
+          browserHoldNeedsRelease = browserHold != nil
+          continue
+        }
+      }
+
+      browserControlBusy = false
+      browserNotice = browserHold?.hasUnattributedReceipt == true
+        ? "Tap Hand back before leaving. This computer can’t confirm which viewer paused the agent."
+        : nil
+      browserInControl = true
+      applyPostTakeOverActions(tabId: tabId)
+      return
+    }
+  }
+
+  private func applyPostTakeOverActions(tabId: String?) {
+    #if DEBUG
+    if previewLiveBrowser { refreshPreviewFrameIfNeeded() }
+    #endif
+    if let requestedPhone = pendingBlockedViewportIsPhone {
+      pendingBlockedViewportIsPhone = nil
+      selectBrowserViewport(isPhone: requestedPhone)
+    } else if case .blocked = browserViewportState, isAgentUsingWatchedTab {
+      selectBrowserViewport(isPhone: activeBrowserPhoneSize)
+    }
+    if pendingReloadAfterTakeOver {
+      pendingReloadAfterTakeOver = false
+      if let tabId, liveFrameInfo?.navigation != nil {
+        sendBrowserInput(.history(.reload), tabId: tabId)
+      }
+    }
   }
 
   // MARK: - Cards
@@ -523,69 +1231,6 @@ struct WorkToolsSheet: View {
         case .empty:
           EmptyView()
         }
-      }
-    }
-  }
-
-  @ViewBuilder
-  private var browserCard: some View {
-    ADEKitCard(title: liveFrame == nil ? "Browser" : "Tabs", hint: browserSubtitle) {
-      // Leads the card, above the handoff bar and the tabs: "an agent is on this
-      // right now" changes how everything under it reads. One line, no count —
-      // which chat it is is the desktop's business, and the phone cannot open
-      // it from here anyway.
-      if isAgentUsingBrowser {
-        HStack(alignment: .firstTextBaseline, spacing: 6) {
-          Image(systemName: "globe")
-            .font(.caption2)
-            .foregroundStyle(ADEColor.accent)
-          Text("Agent is using the browser")
-            .font(.footnote)
-            .foregroundStyle(ADEColor.textSecondary)
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(.bottom, 8)
-        .accessibilityLabel("An agent is using the browser right now")
-      }
-      if let reason = handoffReason {
-        // The lane is not stuck, it is waiting on a person. One line, worded
-        // exactly like the desktop's handoff bar (`BrowserHandoffBar`) — the
-        // phone is describing that bar, so it must not invent a second
-        // sentence for the same state. Read-only here: the sign-in has to
-        // happen in the desktop browser.
-        HStack(alignment: .firstTextBaseline, spacing: 6) {
-          Image(systemName: "hand.raised.fill")
-            .font(.caption2)
-            .foregroundStyle(ADEColor.warning)
-          Text("Agent needs you to sign in · “\(reason)”")
-            .font(.footnote)
-            .foregroundStyle(ADEColor.textSecondary)
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(.bottom, 8)
-      }
-      if !visibleTabs.isEmpty {
-        let canClose = canCloseTabs
-        let canWatch = supportsLiveBrowser && visibleTabs.count > 1
-        let watching = supportsLiveBrowser ? liveTabId : nil
-        VStack(alignment: .leading, spacing: 10) {
-          ForEach(visibleTabs) { tab in
-            WorkToolsTabRow(
-              tab: tab,
-              isClosing: pendingTabCloses[tab.id] != nil,
-              isWatched: watching == tab.id,
-              onSelect: canWatch ? { watchTab(tab.id) } : nil,
-              onClose: canClose ? { scheduleTabClose(tab) } : nil,
-              onUndo: { undoTabClose(tab.id) }
-            )
-          }
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-      } else {
-        Text(state?.browser == nil ? browserUnavailableMessage : "No tabs are open in this lane.")
-          .font(.footnote)
-          .foregroundStyle(ADEColor.textSecondary)
-          .frame(maxWidth: .infinity, alignment: .leading)
       }
     }
   }
@@ -644,7 +1289,9 @@ struct WorkToolsSheet: View {
   /// Identity of the live poll. Nil — no poll — when this is not the browser,
   /// the host cannot serve frames, the app is not in front, or there is no tab.
   private var livePollKey: String? {
-    guard tool == .browser, scenePhase == .active, supportsLiveBrowser, let liveTabId else { return nil }
+    // A brief inactive interval while folding shouldn't hand an agent's
+    // tab back. Backgrounding still ends the watch and releases control.
+    guard tool == .browser, scenePhase != .background, supportsLiveBrowser, let liveTabId else { return nil }
     return "\(laneId)|\(liveTabId)"
   }
 
@@ -671,17 +1318,35 @@ struct WorkToolsSheet: View {
       liveFrame = nil
       liveFrameInfo = nil
       liveFrameTabId = nil
+      browserViewportState = .idle
+      browserViewportRequestedAt = nil
+      pendingBlockedViewportIsPhone = nil
     }
     #if DEBUG
     if previewLiveBrowser {
-      liveFrame = previewFrame
-      liveFrameTabId = previewFrame == nil ? nil : tabId
-      liveFrameInfo = WorkToolsBrowserTabFrame(navigation: .init(back: true, forward: false), tabId: tabId)
+      let initialIsPhone = activeBrowserPhoneSize
       if let previewLiveLoadError {
         liveFrameInfo = WorkToolsBrowserTabFrame(
+          navigation: .init(back: true, forward: false),
           tabId: tabId,
-          loadError: WorkToolsBrowserTabLoadError(code: -102, description: previewLiveLoadError)
+          loadError: WorkToolsBrowserTabLoadError(code: -102, description: previewLiveLoadError),
+          supportsDesktopViewport: previewSupportsDesktopViewport
         )
+      } else {
+        liveFrameInfo = WorkToolsBrowserTabFrame(
+          navigation: .init(back: true, forward: false),
+          tabId: tabId,
+          viewportApplied: previewViewportNote == nil,
+          viewportNote: previewViewportNote,
+          supportsDesktopViewport: previewSupportsDesktopViewport
+        )
+      }
+      refreshPreviewFrameIfNeeded(force: true)
+      liveFrameTabId = liveFrame == nil ? nil : tabId
+      if let note = previewViewportNote, !note.isEmpty {
+        browserViewportState = .blocked(note)
+      } else {
+        browserViewportState = .applied(isPhone: initialIsPhone)
       }
       return
     }
@@ -694,18 +1359,38 @@ struct WorkToolsSheet: View {
     // validator or acknowledge a frame we could not decode.
     var displayedAt: String?
     var lastFrameAt = Date()
+    var lastViewportChangeId = browserViewportChangeId
+    var lastAskedViewport: WorkToolsBrowserViewport?
     while !Task.isCancelled {
       let started = ContinuousClock.now
-      var delay = Self.liveFrameInterval
+      // Keep a presented native menu anchored while the page is changing.
+      if SyncMenuSafePublisher.menuIsPresented() {
+        try? await Task.sleep(for: Self.liveFrameInterval)
+        continue
+      }
+      let isVerifyingViewport: Bool = {
+        if case .applying = browserViewportState { return true }
+        return false
+      }()
+      var delay = isVerifyingViewport ? Self.viewportVerifyInterval : Self.liveFrameInterval
       do {
-        // Read each time: the toggle and a rotation change it mid-watch.
+        // Read each time: the toggle, expand, and rotation change it mid-watch.
+        let requestChangeId = browserViewportChangeId
         let askedViewport = browserViewport
+        let targetPhone = activeBrowserPhoneSize
+        let viewportChanged = requestChangeId != lastViewportChangeId || askedViewport != lastAskedViewport
+        if viewportChanged {
+          lastViewportChangeId = requestChangeId
+          lastAskedViewport = askedViewport
+          // Drop conditional validator so the host returns the freshly reflowed frame immediately.
+          displayedAt = nil
+        }
         let answer = try await syncService.readWorkToolsBrowserTabFrame(
           tabId: tabId,
           laneId: laneId,
           maxWidth: Self.liveFrameMaxWidth,
           viewport: askedViewport,
-          ifNoneMatchCapturedAt: liveFrameTabId == tabId && liveFrame != nil ? displayedAt : nil
+          ifNoneMatchCapturedAt: !isVerifyingViewport && liveFrameTabId == tabId && liveFrame != nil ? displayedAt : nil
         )
         guard !Task.isCancelled else { return }
         var image: UIImage?
@@ -713,6 +1398,8 @@ struct WorkToolsSheet: View {
           image = await Task.detached(priority: .userInitiated) { workToolsDecodeLiveFrame(dataUrl) }.value
           guard !Task.isCancelled else { return }
         }
+        // A toggle can supersede a frame while it is in flight or decoding.
+        guard requestChangeId == browserViewportChangeId else { continue }
         if let answer, answer.tabId != tabId { dropLiveFrame(); return }
         let unchanged = answer?.unchanged == true && displayedAt != nil &&
           answer?.frameCapturedAt == displayedAt && liveFrameTabId == tabId && liveFrame != nil
@@ -724,21 +1411,84 @@ struct WorkToolsSheet: View {
           liveFrameTabId = tabId
           liveFrameInfo = answer
           lastFrameAt = Date()
-          // A desktop that knows phone size always says whether it applied it.
-          // Judged by what this read asked: the switch may have moved since.
-          if askedViewport != nil, answer?.viewportApplied == nil { desktopIgnoresPhoneSize = true }
         } else {
           displayedAt = nil
           if let answer { liveFrameInfo = answer }
           if Date().timeIntervalSince(lastFrameAt) > Self.liveFrameStaleAfter { dropLiveFrame() }
+        }
+        // Verify requested Phone / Desktop viewport state against host response.
+        if let answer {
+          reconcileViewportState(
+            answer: answer,
+            askedViewport: askedViewport,
+            targetPhone: targetPhone,
+            requestChangeId: requestChangeId,
+            receivedFreshFrame: image != nil
+          )
         }
       } catch {
         guard !Task.isCancelled else { return }
         if Date().timeIntervalSince(lastFrameAt) > Self.liveFrameStaleAfter { dropLiveFrame() }
         delay = Self.liveFrameRetryDelay
       }
+      if case .applying = browserViewportState,
+         let requestedAt = browserViewportRequestedAt,
+         Date().timeIntervalSince(requestedAt) >= Self.viewportVerifyTimeout {
+        browserViewportState = .blocked("No new picture yet. Try reloading the tab.")
+      }
       let wait = delay - (ContinuousClock.now - started)
       if wait > .zero { try? await Task.sleep(for: wait) }
+    }
+  }
+
+  /// Updates `browserViewportState` from the host's response so layout changes
+  /// are verified and blocked states always surface an actionable reason.
+  private func reconcileViewportState(
+    answer: WorkToolsBrowserTabFrame,
+    askedViewport: WorkToolsBrowserViewport?,
+    targetPhone: Bool,
+    requestChangeId: Int,
+    receivedFreshFrame: Bool
+  ) {
+    // Drop responses from an earlier Phone ↔ Desktop toggle superseded while in flight.
+    guard requestChangeId == browserViewportChangeId, targetPhone == activeBrowserPhoneSize else {
+      return
+    }
+    if let note = answer.viewportNote?.trimmingCharacters(in: .whitespacesAndNewlines), !note.isEmpty {
+      browserViewportState = .blocked(note)
+      return
+    }
+    if askedViewport != nil {
+      if answer.viewportApplied == true {
+        // A host acknowledgement alone cannot prove the displayed image reflowed.
+        if receivedFreshFrame { browserViewportState = .applied(isPhone: targetPhone) }
+        return
+      }
+      if answer.viewportApplied == nil, canControlBrowser {
+        desktopIgnoresPhoneSize = true
+        if case .applying = browserViewportState {
+          browserViewportState = .blocked("Update \(Brand.name) on your computer to switch Phone and Desktop layouts.")
+        } else {
+          browserViewportState = .idle
+        }
+        return
+      }
+      if case .applying = browserViewportState,
+         let requestedAt = browserViewportRequestedAt,
+         Date().timeIntervalSince(requestedAt) >= Self.viewportVerifyTimeout {
+        browserViewportState = .blocked("Desktop didn't confirm the layout change. Try reloading the tab.")
+      }
+    } else if !targetPhone, answer.supportsDesktopViewport != true {
+      // Older Phone-only desktop clears Phone emulation after a 2 s hold when
+      // reads stop carrying `viewport`: wait past the hold window before
+      // confirming so a stale Phone frame at t=100ms isn't reported as Desktop.
+      if case .applying = browserViewportState,
+         let requestedAt = browserViewportRequestedAt {
+        let elapsed = Date().timeIntervalSince(requestedAt)
+        if elapsed >= Self.legacyDesktopClearGraceSeconds && receivedFreshFrame {
+          browserViewportState = .applied(isPhone: false)
+        }
+      }
     }
   }
 
@@ -750,13 +1500,21 @@ struct WorkToolsSheet: View {
     guard liveFrame != nil else { return }
     liveFrame = nil
     liveFrameTabId = nil
-    browserInControl = false
+    stopBrowserInput()
   }
 
   private func stopBrowserInput() {
+    browserControlRequest = nil
+    desiredBrowserControl = false
+    pendingReloadAfterTakeOver = false
+    pendingBlockedViewportIsPhone = nil
     browserInput.cancelAll()
     browserInControl = false
+    browserControlBusy = false
     browserNotice = nil
+    if browserHold != nil {
+      startBrowserControlReconciliation()
+    }
   }
 
   private func sendBrowserInput(_ event: WorkToolsBrowserTabInputEvent, tabId: String) {

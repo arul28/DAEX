@@ -31,6 +31,7 @@ enum DuoPreviewRouter {
       DuoFoldPreviews.view,
       LiveInspectMarkupPreviews.view,
       MachineDesktopFileSendPreviews.view(named:),
+      MachineDesktopPlayerPreviews.view,
       CloudPreviews.view,
       CloudNoComputerPreviews.view,
       CloudAtRestPreviews.view,

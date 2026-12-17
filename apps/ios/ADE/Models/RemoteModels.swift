@@ -11202,6 +11202,10 @@ struct WorkToolsBrowserTabFrame: Codable, Equatable {
   var unchanged: Bool? = nil
   /// When `unchanged == true`, echoes the matched `capturedAt` token.
   var frameCapturedAt: String? = nil
+  /// True when the host honors `viewport.mobile = false` (a desktop page at
+  /// the requested width/height rather than clearing emulation back to a
+  /// potentially narrow desktop sidebar pane). Nil on older hosts.
+  var supportsDesktopViewport: Bool? = nil
 }
 
 /// A tab's failed page load, from `WorkToolsBrowserTabFrame.loadError`.
@@ -11210,16 +11214,30 @@ struct WorkToolsBrowserTabLoadError: Codable, Equatable {
   var description: String?
 }
 
-/// The phone's picture of a tab, in points, and the screen scale. Sent with
-/// each `workTools.readBrowserTabFrame` so the desktop lays the page out at
-/// phone width while the phone watches; an older desktop ignores it.
+/// The viewer's requested layout for a tab, in CSS points, and the screen
+/// scale. Sent with `workTools.readBrowserTabFrame` so the desktop lays the
+/// page out at phone or desktop width while watching; an older desktop ignores
+/// it.
 struct WorkToolsBrowserViewport: Equatable {
   var width: Int
   var height: Int
   var deviceScaleFactor: Double
+  /// `false` asks for a desktop page (no touch, desktop UA); `true` or `nil`
+  /// asks for a phone/tablet touch layout.
+  var mobile: Bool? = nil
+  /// Set only when a controller explicitly took over the tab, allowing layout
+  /// changes even if an agent recently had presence on the tab.
+  var userControlled: Bool? = nil
 
   var payload: [String: Any] {
-    ["width": width, "height": height, "deviceScaleFactor": deviceScaleFactor]
+    var dict: [String: Any] = [
+      "width": width,
+      "height": height,
+      "deviceScaleFactor": deviceScaleFactor,
+    ]
+    if let mobile { dict["mobile"] = mobile }
+    if let userControlled { dict["userControlled"] = userControlled }
+    return dict
   }
 }
 

@@ -311,12 +311,14 @@ export function normalizeBuiltInBrowserRemoteViewport(value: unknown): BuiltInBr
   const height = finiteOrNull(record.height);
   if (width == null || height == null || width < REMOTE_VIEWPORT_MIN || height < REMOTE_VIEWPORT_MIN) return null;
   const scale = finiteOrNull(record.deviceScaleFactor);
+  const userControlled = record.userControlled === true ? { userControlled: true as const } : {};
   if (record.mobile === false) {
     return {
       width: Math.round(Math.min(width, REMOTE_DESKTOP_VIEWPORT_MAX_WIDTH)),
       height: Math.round(Math.min(height, REMOTE_DESKTOP_VIEWPORT_MAX_HEIGHT)),
       deviceScaleFactor: scale != null && scale > 0 ? clampNumber(scale, 1, 3) : 1,
       mobile: false,
+      ...userControlled,
     };
   }
   return {
@@ -325,6 +327,7 @@ export function normalizeBuiltInBrowserRemoteViewport(value: unknown): BuiltInBr
     // The phone's own scale, within what a phone has; a frame is a JPEG of a
     // few hundred pixels anyway.
     deviceScaleFactor: scale != null && scale > 0 ? clampNumber(scale, 1, 3) : 2,
+    ...userControlled,
   };
 }
 

@@ -351,6 +351,8 @@ export function RemoteBrowserTabViewer({
   const [gone, setGone] = useState(false);
   const [lost, setLost] = useState(false);
   const [controlling, setControlling] = useState(false);
+  const controllingRef = useRef(controlling);
+  controllingRef.current = controlling;
   const surfaceRef = useRef<HTMLDivElement | null>(null);
   const imageRef = useRef<HTMLImageElement | null>(null);
   const pinRef = useRef(pin);
@@ -431,7 +433,12 @@ export function RemoteBrowserTabViewer({
         try {
           const stage = hostSupportsDesktopViewport ? stageSizeRef.current : null;
           // Read now, not cached: moving the window to another display changes it.
-          const viewport = stage ? { ...stage, deviceScaleFactor: window.devicePixelRatio || 1, mobile: false } : null;
+          const viewport = stage ? {
+            ...stage,
+            deviceScaleFactor: window.devicePixelRatio || 1,
+            mobile: false,
+            ...(controllingRef.current ? { userControlled: true } : {}),
+          } : null;
           const ifNoneMatch = lastCapturedAt;
           const next = await read(
             {

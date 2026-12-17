@@ -196,10 +196,12 @@ export function createToolHolds(deps: {
     reason: string | null;
     timeoutMs: number;
     quiet?: boolean;
+    acquisitionId?: string;
   }): ToolHold => {
     const startedAtMs = now();
     const hold: ToolHold = {
       holdId: randomUUID(),
+      ...(input.acquisitionId ? { acquisitionId: input.acquisitionId } : {}),
       kind: input.kind,
       chatSessionId: input.chatSessionId,
       laneId: input.laneId,
@@ -251,10 +253,12 @@ export function createToolHolds(deps: {
      * kept, at least a person's whole default from now); taking one already
      * held is that hold.
      */
-    takeOver(input: { chatSessionId?: unknown; kind?: unknown; laneId?: unknown; timeoutMs?: unknown; quiet?: unknown }): ToolHold {
+    takeOver(input: { acquisitionId?: unknown; chatSessionId?: unknown; kind?: unknown; laneId?: unknown; timeoutMs?: unknown; quiet?: unknown }): ToolHold {
       if (disposed) throw new Error("Take over is not available: this brain is stopping.");
       const chatSessionId = requireChat(input.chatSessionId, "Take over");
       const kind = requireKind(input.kind, "Take over");
+      const attempt = trimmed(input.acquisitionId);
+      const acquisitionId = attempt && attempt.length <= 128 ? attempt : undefined;
       const key = keyOf(chatSessionId, kind);
       const existing = entries.get(key);
       if (existing) {
@@ -263,6 +267,7 @@ export function createToolHolds(deps: {
         const expiresAtMs = Math.max(Date.parse(existing.hold.expiresAt), at + DEFAULT_PERSON_TOOL_HOLD_MS);
         existing.hold = {
           ...existing.hold,
+          ...(acquisitionId ? { acquisitionId } : {}),
           phase: "held",
           takenAt: iso(at),
           expiresAt: iso(Math.min(expiresAtMs, existing.startedAtMs + MAX_TOOL_HOLD_MS)),
@@ -276,6 +281,7 @@ export function createToolHolds(deps: {
         kind,
         laneId: trimmed(input.laneId),
         origin: "person",
+        acquisitionId,
         reason: null,
         timeoutMs: normalizeToolHoldMs(input.timeoutMs, DEFAULT_PERSON_TOOL_HOLD_MS),
         quiet: input.quiet === true,

@@ -34,10 +34,12 @@ struct ConnectionSettingsView: View {
   private let openPageStore: Binding<String?>?
   @State private var presentedSheet: SettingsPairSheetRoute?
   @State private var pinPreset: PinPreset?
-  @State private var pinSetupRoute: PinSetupRoute?
-  @State private var pendingPairingConfirmation: PendingPairingQrConfirmation?
 
-  init(syncService: SyncService, pairingOnly: Bool = false, openPage: Binding<String?>? = nil) {
+  init(
+    syncService: SyncService,
+    pairingOnly: Bool = false,
+    openPage: Binding<String?>? = nil
+  ) {
     self.syncService = syncService
     self.pairingOnly = pairingOnly
     self.openPageStore = openPage
@@ -99,30 +101,12 @@ struct ConnectionSettingsView: View {
     // when Settings opens deep-linked to a subpage (e.g. Machines from the Hub
     // menu), NavigationStack pushes the destination immediately and the root
     // list's `onAppear` does not run until the user pops back.
-    .sheet(item: $presentedSheet) { route in
-      presentedPairingSheet(route)
-    }
-    .sheet(item: $pinPreset) { preset in
-      SettingsPinSheet(
-        preset: preset,
-        syncService: syncService,
-        onNeedsPinSetup: { route in
-          pinPreset = nil
-          pinSetupRoute = route
-        }
-      )
-      .presentationDetents([.large])
-    }
-    .sheet(item: $pinSetupRoute) { route in
-      SettingsPinSetupSheet(
-        route: route,
-        onTryAgain: { preset in
-          pinSetupRoute = nil
-          pinPreset = preset
-        }
-      )
-      .presentationDetents([.large])
-    }
+    .settingsPairingSheets(
+      syncService: syncService,
+      route: $presentedSheet,
+      pinPreset: $pinPreset,
+      handleDeepLinkQr: true
+    )
     .preferredColorScheme(colorSchemeChoice.preferredColorScheme)
     .overlay(alignment: .top) {
       if let label = syncService.accountConnectSuccessLabel {
@@ -133,6 +117,7 @@ struct ConnectionSettingsView: View {
       }
     }
     .animation(.spring(response: 0.35, dampingFraction: 0.86), value: syncService.accountConnectSuccessLabel)
+    .machineViewerHost()
     .adeToast($machineController.toast)
     // Settings is a sheet over the app root, which hides the root's toast: a
     // sign-up from Settings › Account says what happened to its invite here.
@@ -158,38 +143,10 @@ struct ConnectionSettingsView: View {
       guard syncService.connectionState == .connected else { return }
       await syncService.refreshCloudAvailability()
     }
-    .confirmationDialog(
-      pendingPairingConfirmation?.title ?? "",
-      isPresented: Binding(
-        get: { pendingPairingConfirmation != nil },
-        set: { if !$0 { pendingPairingConfirmation = nil } }
-      ),
-      titleVisibility: .visible,
-      presenting: pendingPairingConfirmation
-    ) { pending in
-      Button(pending.confirmLabel) {
-        pendingPairingConfirmation = nil
-        routePairingQr(pending.payload, isFromDeepLink: pending.isFromDeepLink, userConfirmed: true)
-      }
-      Button("Cancel", role: .cancel) {
-        pendingPairingConfirmation = nil
-      }
-    } message: { pending in
-      Text(pending.message)
-    }
     .onAppear {
       machineController.bind(syncService: syncService, fleet: machineFleet)
       MachineUpdateStore.shared.bind(syncService: syncService, fleet: machineFleet)
       presentationModel.bind(to: syncService)
-      if let request = syncService.requestedPairingQrNavigation {
-        syncService.requestedPairingQrNavigation = nil
-        handleScannedPairingCode(request.raw, isFromDeepLink: request.isFromDeepLink)
-      }
-    }
-    .onChange(of: syncService.requestedPairingQrNavigation?.id) { _, _ in
-      guard let request = syncService.requestedPairingQrNavigation else { return }
-      syncService.requestedPairingQrNavigation = nil
-      handleScannedPairingCode(request.raw, isFromDeepLink: request.isFromDeepLink)
     }
   }
 
@@ -468,22 +425,26 @@ struct ConnectionSettingsView: View {
     )
   }
 
-  /// Machines: the dashboard, with the ways to add a computer under the thumb.
-  /// With no computer yet, adding one is the page, so its ways are spelled out.
+  /// Machines: the unified production Machines list shared with the Hub, with
+  /// `+` in the toolbar instead of a floating bottom pill.
   private var machinesPage: some View {
-    let hasMachines = !machines.isEmpty
-    return ADESettingsPage(route: .machines) {
-      if !hasMachines {
-        SettingsPairingSection(
-          snapshot: presentationModel.pairingSnapshot,
-          presentedSheet: $presentedSheet
-        )
-      }
-      SettingsMachineSections(syncService: syncService, controller: machineController)
-    }
-    .safeAreaInset(edge: .bottom) {
-      if hasMachines {
-        SettingsMachineAddBar(snapshot: presentationModel.pairingSnapshot, presentedSheet: $presentedSheet)
+    MachinesListView(
+      syncService: syncService,
+      controller: machineController,
+      updateOrigin: MachinesListView.defaultUpdateOrigin,
+      onAdd: { presentedSheet = .discover },
+      onSignIn: { signInPresented = true }
+    )
+    .navigationTitle(SettingsRoute.machines.title)
+    .navigationBarTitleDisplayMode(.large)
+    .settingsPageClose()
+    .toolbar {
+      ToolbarItem(placement: .topBarTrailing) {
+        SettingsMachineAddMenu(
+          discoveredHostCount: presentationModel.pairingSnapshot.discoveredHostCount
+        ) { route in
+          presentedSheet = route
+        }
       }
     }
   }
@@ -563,28 +524,6 @@ struct ConnectionSettingsView: View {
     }
   }
 
-  @ViewBuilder
-  private func presentedPairingSheet(_ route: SettingsPairSheetRoute) -> some View {
-    switch route {
-    case .discover:
-      DiscoverHostsSheet { host in
-        presentedSheet = nil
-        pinPreset = .discover(host)
-      }
-      .environmentObject(syncService)
-
-    case .scan:
-      SettingsPairingScannerSheet { payload in
-        presentedSheet = nil
-        routePairingQr(payload, isFromDeepLink: false)
-      }
-
-    case .ssh:
-      SSHPairingView(syncService: syncService)
-        .presentationDetents([.large])
-    }
-  }
-
   /// Account machines pair through the verified relay and then reconnect with
   /// a device-bound secret. The user does not need to find or re-enter a PIN.
   private func connectToAccountMachine(_ machine: AccountMachine) {
@@ -617,17 +556,110 @@ struct ConnectionSettingsView: View {
     else { return }
     connectToAccountMachine(machine)
   }
+}
 
-  /// Parses a scanned/deep-linked pairing code and dispatches it. Unparseable
-  /// strings (e.g. an unrelated deep link) are ignored.
+/// Shared pairing-sheet host for Settings and the Hub's Machines sheet:
+/// Discover, QR scanner (with untrusted-relay confirmation), SSH, and PIN flows
+/// open directly with no intermediate pairing sheet.
+private struct SettingsPairingSheetHost: ViewModifier {
+  let syncService: SyncService
+  @Binding var route: SettingsPairSheetRoute?
+  let externalPinPreset: Binding<PinPreset?>?
+  let handleDeepLinkQr: Bool
+
+  @ObservedObject private var syncPublishes = SyncMenuSafePublisher.shared
+  @State private var ownPinPreset: PinPreset?
+  @State private var pinSetupRoute: PinSetupRoute?
+  @State private var pendingPairingConfirmation: PendingPairingQrConfirmation?
+
+  private var pinPreset: Binding<PinPreset?> {
+    externalPinPreset ?? $ownPinPreset
+  }
+
+  func body(content: Content) -> some View {
+    content
+      .sheet(item: $route) { activeRoute in
+        presentedPairingSheet(activeRoute)
+      }
+      .sheet(item: pinPreset) { preset in
+        SettingsPinSheet(
+          preset: preset,
+          syncService: syncService,
+          onNeedsPinSetup: { nextRoute in
+            pinPreset.wrappedValue = nil
+            pinSetupRoute = nextRoute
+          }
+        )
+        .presentationDetents([.large])
+      }
+      .sheet(item: $pinSetupRoute) { nextRoute in
+        SettingsPinSetupSheet(
+          route: nextRoute,
+          onTryAgain: { preset in
+            pinSetupRoute = nil
+            pinPreset.wrappedValue = preset
+          }
+        )
+        .presentationDetents([.large])
+      }
+      .confirmationDialog(
+        pendingPairingConfirmation?.title ?? "",
+        isPresented: Binding(
+          get: { pendingPairingConfirmation != nil },
+          set: { if !$0 { pendingPairingConfirmation = nil } }
+        ),
+        titleVisibility: .visible,
+        presenting: pendingPairingConfirmation
+      ) { pending in
+        Button(pending.confirmLabel) {
+          pendingPairingConfirmation = nil
+          routePairingQr(pending.payload, isFromDeepLink: pending.isFromDeepLink, userConfirmed: true)
+        }
+        Button("Cancel", role: .cancel) {
+          pendingPairingConfirmation = nil
+        }
+      } message: { pending in
+        Text(pending.message)
+      }
+      .onAppear {
+        guard handleDeepLinkQr, let request = syncService.requestedPairingQrNavigation else { return }
+        syncService.requestedPairingQrNavigation = nil
+        handleScannedPairingCode(request.raw, isFromDeepLink: request.isFromDeepLink)
+      }
+      .onChange(of: syncPublishes.service.requestedPairingQrNavigation?.id) { _, _ in
+        guard handleDeepLinkQr, let request = syncService.requestedPairingQrNavigation else { return }
+        syncService.requestedPairingQrNavigation = nil
+        handleScannedPairingCode(request.raw, isFromDeepLink: request.isFromDeepLink)
+      }
+  }
+
+  @ViewBuilder
+  private func presentedPairingSheet(_ activeRoute: SettingsPairSheetRoute) -> some View {
+    switch activeRoute {
+    case .discover:
+      DiscoverHostsSheet { host in
+        route = nil
+        pinPreset.wrappedValue = .discover(host)
+      }
+      .environmentObject(syncService)
+
+    case .scan:
+      SettingsPairingScannerSheet { payload in
+        route = nil
+        routePairingQr(payload, isFromDeepLink: false)
+      }
+
+    case .ssh:
+      SSHPairingView(syncService: syncService)
+        .presentationDetents([.large])
+    }
+  }
+
   private func handleScannedPairingCode(_ raw: String, isFromDeepLink: Bool) {
     guard let payload = PairingQrPayload.parse(raw) else { return }
     routePairingQr(payload, isFromDeepLink: isFromDeepLink)
   }
 
-  /// Already paired → refresh routes and reconnect (with explicit confirmation
-  /// when arriving from an external link or carrying a non-DAEX relay URL).
-  /// New machine → open PIN entry pre-filled from the payload.
   private func routePairingQr(
     _ payload: PairingQrPayload,
     isFromDeepLink: Bool,
@@ -658,9 +690,25 @@ struct ConnectionSettingsView: View {
       if reconnected {
         ADEHaptics.medium()
       } else {
-        pinPreset = .qr(payload)
+        pinPreset.wrappedValue = .qr(payload)
       }
     }
+  }
+}
+
+extension View {
+  func settingsPairingSheets(
+    syncService: SyncService,
+    route: Binding<SettingsPairSheetRoute?>,
+    pinPreset: Binding<PinPreset?>? = nil,
+    handleDeepLinkQr: Bool = false
+  ) -> some View {
+    modifier(SettingsPairingSheetHost(
+      syncService: syncService,
+      route: route,
+      externalPinPreset: pinPreset,
+      handleDeepLinkQr: handleDeepLinkQr
+    ))
   }
 }
 

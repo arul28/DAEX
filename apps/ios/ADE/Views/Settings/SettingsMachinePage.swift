@@ -1,74 +1,124 @@
 import SwiftUI
 
-// MARK: - Machine page
+// MARK: - Unified per-computer page
 
+/// The ONE per-computer page opened from both Hub and Settings: status card,
+/// connect/disconnect/wake/retry, screens, updates, projects, system/memory,
+/// AI accounts, connection details, and full management actions.
 struct SettingsMachinePage: View {
   let syncService: SyncService
   @ObservedObject var controller: SettingsMachineController
   let machineId: String
+  /// Overrides `dismiss()` after removing/forgetting/wiping a computer when hosted
+  /// as the root of a split-view detail column (so the parent sheet stays open).
+  var onRemoved: (() -> Void)? = nil
+
   @ObservedObject private var account = AccountService.shared
   @ObservedObject private var hidden = HiddenMachineStore.shared
   @ObservedObject private var bots = BotsStore.shared
+  @ObservedObject private var syncPublishes = SyncMenuSafePublisher.shared
+  @ObservedObject private var updates = MachineUpdateStore.shared
   @EnvironmentObject private var fleet: MachineFleet
   @Environment(\.dismiss) private var dismiss
+  @Environment(\.duoLayout) private var duo
   @State private var confirmForget = false
   @State private var confirmRemove = false
   @State private var confirmWipe = false
   @State private var confirmForgetOnAccount = false
-  @State private var query = ""
+  @State private var refreshToken = 0
+  @State private var viewportSize: CGSize = .zero
+  @State private var viewportFold: CGRect?
+  @State private var activeMachineId: String?
 
   private var updateOrigin: String { "settings.machine:\(machineId)" }
 
   var body: some View {
-    let machine = settingsMachines(syncService: syncService, account: account, fleet: fleet, hidden: hidden)
+    let service = syncPublishes.service
+    let machine = settingsMachines(syncService: service, account: account, fleet: fleet, hidden: hidden)
       .first { $0.id == machineId }
+    let desktopSupported = machine.flatMap { current in
+      current.machineKey.map { MachineDesktopHost(key: $0).supported(service) }
+    } ?? false
+
     Group {
       if let machine {
+        let isConnecting = machine.screenState(busy: controller.busyMachineIds.contains(machine.id)) == .connecting
+        let isCloud = machine.account.map { settingsMachineIsCloud($0, syncService: service) } == true
+        let actions = SettingsMachinePageActions(
+          connect: { controller.connect(machine) },
+          disconnect: { controller.disconnect(machine) },
+          retry: { controller.retry(machine) },
+          rename: machine.account.map { accountMachine in { controller.renaming = accountMachine } },
+          forget: { confirmForget = true },
+          removeFromAccount: machine.account == nil || isCloud ? nil : { confirmRemove = true },
+          // Not for a DAEX Cloud computer: its Delete erases the whole disk.
+          wipeFromAccount: machine.account == nil || isCloud ? nil : { confirmWipe = true },
+          forgetOnAccount: machine.account == nil || isCloud ? nil : { confirmForgetOnAccount = true },
+          accountsPage: settingsMachineCanManageAccounts(machine, fleet: fleet)
+            ? { provider in
+              SettingsProviderAccountsPage(
+                syncService: syncService,
+                provider: provider,
+                machineKey: machine.isPrimary ? nil : machine.machineKey,
+                showsMachinePicker: false
+              )
+            }
+            : nil
+        )
+
         SettingsMachinePageContent(
           machine: machine,
           busy: controller.busyMachineIds.contains(machine.id),
           error: controller.errors[machine.id],
           updateOrigin: updateOrigin,
-          actions: SettingsMachinePageActions(
-            connect: { controller.connect(machine) },
-            disconnect: { controller.disconnect(machine) },
-            retry: { controller.retry(machine) },
-            rename: machine.account.map { accountMachine in { controller.renaming = accountMachine } },
-            forget: { confirmForget = true },
-            removeFromAccount: machine.account.map { settingsMachineIsCloud($0, syncService: syncService) } != false
-              ? nil
-              : { confirmRemove = true },
-            // Not for a DAEX Cloud computer: its Delete erases the whole disk.
-            wipeFromAccount: machine.account.map { settingsMachineIsCloud($0, syncService: syncService) } != false
-              ? nil
-              : { confirmWipe = true },
-            forgetOnAccount: machine.account.map { settingsMachineIsCloud($0, syncService: syncService) } != false
-              ? nil
-              : { confirmForgetOnAccount = true },
-            accountsPage: settingsMachineCanManageAccounts(machine, fleet: fleet)
-              ? { provider in
-                SettingsProviderAccountsPage(
-                  syncService: syncService,
-                  provider: provider,
-                  machineKey: machine.isPrimary ? nil : machine.machineKey,
-                  // This page already stands on one machine: no second picker.
-                  showsMachinePicker: false
-                )
-              }
-              : nil
-          ),
-          memoryFleetKey: machine.isPrimary ? (syncService.focusedMachineKey ?? machine.machineKey) : machine.machineKey,
+          actions: actions,
+          memoryFleetKey: machine.isPrimary ? (service.focusedMachineKey ?? machine.machineKey) : machine.machineKey,
           loadStats: { [syncService] in
-            // The primary rides the main connection; any other its own.
             let fleetKey = machine.isPrimary ? nil : machine.machineKey
             if !machine.isPrimary, fleetKey == nil { return nil }
             return try? await syncService.fetchMachineStats(fleetKey: fleetKey)
+          },
+          onRefresh: {
+            refreshToken += 1
+            await account.loadMachines()
+            await MachineUpdateStore.shared.refreshLatestBuilds()
+          },
+          onRefreshScreens: machine.isLive && desktopSupported ? { refreshToken += 1 } : nil
+        ) {
+          if machine.isLive {
+            if desktopSupported {
+              MachineScreensSection(
+                machine: machine,
+                service: syncService,
+                viewportSize: viewportSize,
+                viewportFold: viewportFold,
+                refreshToken: refreshToken
+              )
+            } else {
+              oldHostScreensRow(machine: machine)
+            }
+          } else if isConnecting {
+            connectingScreensPlaceholder
           }
-        )
+        }
+        .background {
+          GeometryReader { proxy in
+            let frame = proxy.frame(in: .global)
+            let localFold = duo.fold.frame?.offsetBy(dx: -frame.minX, dy: -frame.minY)
+            Color.clear
+              .onChange(of: proxy.size, initial: true) { _, next in
+                viewportSize = next
+                viewportFold = localFold
+              }
+              .onChange(of: localFold) { _, next in
+                viewportFold = next
+              }
+          }
+        }
         .confirmationDialog(AccountMachineActionCopy.localRemoveConfirmTitle(machine.name), isPresented: $confirmForget, titleVisibility: .visible) {
           Button("Remove", role: .destructive) {
             controller.forget(machine)
-            dismiss()
+            finishRemoval()
           }
           Button("Cancel", role: .cancel) {}
         } message: {
@@ -76,8 +126,10 @@ struct SettingsMachinePage: View {
         }
         .confirmationDialog(AccountMachineActionCopy.removeConfirmTitle(machine.name), isPresented: $confirmRemove, titleVisibility: .visible) {
           Button(AccountMachineActionCopy.removeConfirmLabel, role: .destructive) {
-            controller.removeFromAccount(machine)
-            dismiss()
+            let targetId = machine.id
+            controller.removeFromAccount(machine) {
+              finishRemovalIfActive(machineId: targetId)
+            }
           }
           Button("Cancel", role: .cancel) {}
         } message: {
@@ -89,10 +141,11 @@ struct SettingsMachinePage: View {
           }
         }
         .confirmationDialog(AccountMachineActionCopy.forgetConfirmTitle(machine.name), isPresented: $confirmForgetOnAccount, titleVisibility: .visible) {
-          // Not destructive red: Forget hides the machine, it signs nothing out.
           Button(AccountMachineActionCopy.forgetConfirmLabel) {
-            controller.forgetOnAccount(machine)
-            dismiss()
+            let targetId = machine.id
+            controller.forgetOnAccount(machine) {
+              finishRemovalIfActive(machineId: targetId)
+            }
           }
           Button("Cancel", role: .cancel) {}
         } message: {
@@ -100,25 +153,32 @@ struct SettingsMachinePage: View {
         }
         .confirmationDialog("Sign out and wipe \(machine.name)?", isPresented: $confirmWipe, titleVisibility: .visible) {
           Button("Sign out and wipe", role: .destructive) {
-            controller.wipeFromAccount(machine)
-            dismiss()
+            let targetId = machine.id
+            controller.wipeFromAccount(machine) {
+              finishRemovalIfActive(machineId: targetId)
+            }
           }
           Button("Cancel", role: .cancel) {}
         } message: {
           Text(settingsMachineWipeMessage(machine.name))
         }
       } else {
-        ADEEmptyStateView(symbol: "desktopcomputer", title: "Machine gone", message: "This machine is no longer on your list.")
+        ADEEmptyStateView(symbol: "desktopcomputer", title: "Computer gone", message: "This computer is no longer on your list.")
       }
     }
     .onAppear {
+      activeMachineId = machineId
       controller.bind(syncService: syncService, fleet: fleet)
+      MachineUpdateStore.shared.bind(syncService: syncService, fleet: fleet)
     }
-    // The computer's own name, so scrolling past the header still says which
-    // one this page is about. Inline, because the page's own header is the
-    // large title; an empty string left the bar blank on the way down.
+    .onDisappear {
+      activeMachineId = nil
+    }
+    .onChange(of: machineId) { _, next in
+      if activeMachineId != nil { activeMachineId = next }
+    }
     .navigationTitle(machine?.title ?? "")
-    .navigationBarTitleDisplayMode(.inline)
+    .navigationBarTitleDisplayMode(.large)
     .settingsPageClose()
     .adeToast($controller.toast)
     .task {
@@ -132,6 +192,69 @@ struct SettingsMachinePage: View {
       SettingsMachineRenameSheet(machine: machine)
         .presentationDetents([.medium, .large])
     }
+  }
+
+  private func finishRemovalIfActive(machineId targetId: String) {
+    guard activeMachineId == targetId else { return }
+    finishRemoval()
+  }
+
+  private func finishRemoval() {
+    if let onRemoved {
+      onRemoved()
+    } else {
+      dismiss()
+    }
+  }
+
+  private func oldHostScreensRow(machine: SettingsMachine) -> some View {
+    VStack(alignment: .leading, spacing: 6) {
+      ADEFlatSectionHeader("Screens")
+      HStack(spacing: 12) {
+        ADESettingsIconTile(symbol: "display", tint: .slate, size: 38)
+        VStack(alignment: .leading, spacing: 3) {
+          Text("Update to view screens")
+            .font(.body.weight(.semibold))
+            .foregroundStyle(ADEColor.textPrimary)
+          Text("Update \(Brand.name) on \(machine.title) to view or control its screens.")
+            .font(.subheadline)
+            .foregroundStyle(ADEColor.textSecondary)
+        }
+        Spacer(minLength: 8)
+        if let target = updates.target(for: machine), !updates.isBusy(machine) {
+          Button("Update") { updates.request([target], origin: updateOrigin) }
+            .buttonStyle(ADEKitButtonStyle(tone: .accent))
+            .fixedSize()
+        }
+      }
+      .padding(.vertical, 8)
+    }
+  }
+
+  private var connectingScreensPlaceholder: some View {
+    VStack(alignment: .leading, spacing: 4) {
+      ADEFlatSectionHeader("Screens")
+      ForEach(0..<2, id: \.self) { index in
+        if index > 0 { Rectangle().fill(ADEFlat.hairline).frame(height: 0.75).padding(.leading, 50) }
+        HStack(spacing: 12) {
+          RoundedRectangle(cornerRadius: 8, style: .continuous)
+            .fill(ADEColor.textPrimary.opacity(0.14))
+            .frame(width: 38, height: 38)
+          VStack(alignment: .leading, spacing: 6) {
+            RoundedRectangle(cornerRadius: 4, style: .continuous)
+              .fill(ADEColor.textPrimary.opacity(0.16))
+              .frame(width: 130, height: 14)
+            RoundedRectangle(cornerRadius: 4, style: .continuous)
+              .fill(ADEColor.textPrimary.opacity(0.12))
+              .frame(width: 180, height: 11)
+          }
+          Spacer(minLength: 0)
+        }
+        .opacity(0.4)
+        .padding(.vertical, 10)
+      }
+    }
+    .accessibilityHidden(true)
   }
 }
 
@@ -179,143 +302,154 @@ func settingsMachineCanManageAccounts(_ machine: SettingsMachine, fleet: Machine
   }
 }
 
-/// The machine page body, as a pure view of one `SettingsMachine`.
-struct SettingsMachinePageContent: View {
+/// The unified per-computer page body: compact flat inline status header on top,
+/// then flat sections with hairlines (Screen, Updates, Projects, System, Memory,
+/// AI accounts, Details). Disconnect and destructive actions live in the toolbar
+/// management menu. Shared by live pages and DEBUG previews.
+struct SettingsMachinePageContent<Screens: View>: View {
   let machine: SettingsMachine
   var busy = false
   var error: SettingsMachineError?
-  /// Where "Update & restart" asks from; nil leaves the ADE card off.
+  /// Where "Update & restart" asks from; nil leaves the updates card off.
   var updateOrigin: String?
   var actions = SettingsMachinePageActions()
   /// The fleet key the Memory section reads; nil leaves it off.
   var memoryFleetKey: String?
   /// Reads the machine's system stats (`machine_stats.get`) while it is live.
-  /// Nil, or a read that fails, leaves the System section off.
   var loadStats: (() async -> SettingsMachineStats?)?
+  /// Optional pull-to-refresh handler.
+  var onRefresh: (() async -> Void)? = nil
+  /// Optional screen refresh action shown in the management menu when live.
+  var onRefreshScreens: (() -> Void)? = nil
+  @ViewBuilder var screens: () -> Screens
+
   @State private var showsAllProjects = false
   @State private var stats: SettingsMachineStats? = nil
-  @ScaledMetric(relativeTo: .title3) private var headerAvatar: CGFloat = 56
 
-  /// Long project lists collapse to the first few and one "Show all" row.
-  private static let collapsedProjectCount = 6
+  private static var collapsedProjectCount: Int { 6 }
 
   var body: some View {
     let projects = showsAllProjects ? machine.projects : Array(machine.projects.prefix(Self.collapsedProjectCount))
     ScrollView {
-      VStack(alignment: .leading, spacing: ADEKit.sectionGap) {
-        VStack(alignment: .leading, spacing: 14) {
-          header
-          SettingsMachineActivityLine(machine: machine)
-          actionBar
-          // The explanation only: the action bar above holds the one way to
-          // try again, so the card never offers two. A line of this card, not
-          // a notice card inside it: the card already pads its contents.
-          if let error {
-            SettingsInlineNotice(message: error.message, tone: .crit, inset: false)
-          }
-        }
-        .adeKitCard()
+      VStack(alignment: .leading, spacing: 20) {
+        statusHeader
 
-        ADESettingsSection("Status", symbol: "waveform.path.ecg", tint: .green) {
-          ADESettingsRows {
-            ForEach(statusFacts, id: \.label) { fact in
-              ADESettingsValueRow(title: fact.label, value: fact.value)
-            }
-          }
+        screens()
+
+        if let updateOrigin, machine.isPaired {
+          SettingsMachineUpdateSection(machine: machine, origin: updateOrigin)
         }
 
-        if machine.isLive, let stats, !systemFacts(stats).isEmpty {
-          ADESettingsSection("System", symbol: "cpu", tint: .slate) {
-            ADESettingsRows {
-              ForEach(systemFacts(stats), id: \.label) { fact in
-                ADESettingsValueRow(title: fact.label, value: fact.value, hint: fact.hint, tone: fact.tone)
+        if !machine.projects.isEmpty || machine.isLive {
+          VStack(alignment: .leading, spacing: 0) {
+            ADEFlatSectionHeader("Projects", detail: machine.projects.isEmpty ? nil : "\(machine.projects.count)")
+              .padding(.bottom, 4)
+            if machine.projects.isEmpty {
+              Text("No projects open on this computer.")
+                .font(.subheadline)
+                .foregroundStyle(ADEColor.textSecondary)
+                .padding(.vertical, 10)
+            } else {
+              ForEach(projects) { project in
+                if project.id != projects.first?.id { flatHairline }
+                HStack(spacing: 12) {
+                  ADESettingsIconTile(symbol: "folder", tint: .blue, size: 32)
+                  Text(project.displayName)
+                    .font(.body.weight(.medium))
+                    .foregroundStyle(ADEColor.textPrimary)
+                    .lineLimit(1)
+                  Spacer(minLength: 8)
+                  Text(projectSummary(project))
+                    .font(.adeMono(11.5))
+                    .foregroundStyle(ADEColor.textMuted)
+                }
+                .padding(.vertical, 10)
+                .frame(maxWidth: .infinity, minHeight: 48, alignment: .leading)
+              }
+              if machine.projects.count > Self.collapsedProjectCount {
+                flatHairline
+                Button(showsAllProjects ? "Show fewer" : "Show all \(machine.projects.count)") {
+                  showsAllProjects.toggle()
+                }
+                .font(.subheadline.weight(.medium))
+                .foregroundStyle(ADEColor.accentText)
+                .buttonStyle(.plain)
+                .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
               }
             }
           }
         }
 
-        if let updateOrigin, machine.isPaired {
-          SettingsMachineUpdateSection(machine: machine, origin: updateOrigin)
+        if machine.isLive, let stats, !systemFacts(stats).isEmpty {
+          let facts = systemFacts(stats)
+          VStack(alignment: .leading, spacing: 0) {
+            ADEFlatSectionHeader("System")
+              .padding(.bottom, 4)
+            ForEach(Array(facts.enumerated()), id: \.element.label) { index, fact in
+              if index > 0 { flatHairline }
+              flatFactRow(label: fact.label, value: fact.value, hint: fact.hint, tone: fact.tone)
+            }
+          }
         }
 
         if let memoryFleetKey, machine.isLive {
           SettingsMachineMemorySection(fleetKey: memoryFleetKey, machineName: machine.title)
         }
 
-        ADESettingsSection("Projects", hint: machine.projects.isEmpty ? nil : "\(machine.projects.count) open", symbol: "folder", tint: .blue) {
-          ADESettingsRows {
-            if machine.projects.isEmpty {
-              ADESettingsRow(machine.isLive ? "No projects open on this machine." : "Projects show once the machine is connected.")
-            }
-            ForEach(projects) { project in
-              ADESettingsRow(title: project.displayName, symbol: "folder") {
-                Text(projectSummary(project))
-                  .font(.adeMono(11))
-                  .foregroundStyle(ADEColor.textMuted)
-              }
-            }
-            if machine.projects.count > Self.collapsedProjectCount {
-              ADESettingsActionRow(title: showsAllProjects ? "Show fewer" : "Show all \(machine.projects.count)") {
-                showsAllProjects.toggle()
-              }
-            }
-          }
-        }
-
         if let inventory = machine.account?.inventory {
-          ADESettingsSection("AI accounts", symbol: "person.2", tint: .violet) {
-            ADESettingsRows {
-              ForEach(inventory.providers, id: \.provider) { provider in
-                if let page = actions.accountsPage, let kind = ProviderAccountProvider(rawValue: provider.provider) {
-                  NavigationLink { page(kind) } label: { accountCountRow(provider, link: true) }
-                    .buttonStyle(ADEKitRowButtonStyle())
-                } else {
-                  accountCountRow(provider, link: false)
-                }
+          VStack(alignment: .leading, spacing: 0) {
+            ADEFlatSectionHeader("AI accounts")
+              .padding(.bottom, 4)
+            ForEach(Array(inventory.providers.enumerated()), id: \.element.provider) { index, provider in
+              if index > 0 { flatHairline }
+              if let page = actions.accountsPage, let kind = ProviderAccountProvider(rawValue: provider.provider) {
+                NavigationLink { page(kind) } label: { accountCountRow(provider, link: true) }
+                  .buttonStyle(ADEKitRowButtonStyle())
+              } else {
+                accountCountRow(provider, link: false)
               }
-              ADESettingsValueRow(title: "Presets", value: inventory.presets == 0 ? "Nothing custom" : "\(inventory.presets)")
             }
+            if !inventory.providers.isEmpty { flatHairline }
+            flatFactRow(title: "Presets", value: inventory.presets == 0 ? "Nothing custom" : "\(inventory.presets)")
           }
         }
 
-        ADESettingsSection("Connection", hint: offlineHelp, symbol: "network", tint: .teal) {
-          ADESettingsRows {
-            ForEach(connectionFacts, id: \.label) { fact in
-              ADESettingsValueRow(title: fact.label, value: fact.value)
+        let details = detailFacts
+        if !details.isEmpty || offlineHelp != nil {
+          VStack(alignment: .leading, spacing: 0) {
+            ADEFlatSectionHeader("Details")
+              .padding(.bottom, 4)
+            if let offlineHelp {
+              Text(offlineHelp)
+                .font(.footnote)
+                .foregroundStyle(ADEColor.textSecondary)
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(.bottom, 8)
             }
-          }
-        }
-
-        // An account machine gets the two account actions; a pairing with no
-        // account row (the phone's own list is its only list) gets Unpair.
-        let unpairsLocally = machine.isPaired && machine.account == nil
-        if unpairsLocally || actions.removeFromAccount != nil || actions.forgetOnAccount != nil {
-          ADESettingsRows {
-            if let forgetOnAccount = actions.forgetOnAccount {
-              ADESettingsActionRow(title: AccountMachineActionCopy.forgetMenuLabel, action: forgetOnAccount)
-            }
-            if let removeFromAccount = actions.removeFromAccount {
-              ADESettingsActionRow(title: AccountMachineActionCopy.removeMenuLabel, destructive: true, action: removeFromAccount)
-            }
-            if unpairsLocally {
-              ADESettingsActionRow(title: "Unpair from this phone…", destructive: true, action: actions.forget)
-            }
-            if let wipeFromAccount = actions.wipeFromAccount {
-              ADESettingsActionRow(title: "Sign out and wipe…", destructive: true, action: wipeFromAccount)
+            ForEach(Array(details.enumerated()), id: \.element.label) { index, fact in
+              if index > 0 { flatHairline }
+              flatFactRow(title: fact.label, value: fact.value)
             }
           }
         }
       }
-      // The same centred reading column as every `ADESettingsPage`.
       .frame(maxWidth: ADESettingsPageLayout.readingWidth, alignment: .leading)
       .frame(maxWidth: .infinity)
       .padding(.horizontal, 16)
-      .padding(.top, 8)
+      .padding(.top, 2)
       .padding(.bottom, 36)
     }
-    .background(ADEColor.pageBackground.ignoresSafeArea())
-    // One read per machine while it is live: best effort, and silent when the
-    // machine predates `machine_stats.get` or does not answer.
+    .adeAtmosphericBackground(.ambient)
+    .toolbar {
+      if hasManagementMenu {
+        ToolbarItem(placement: .topBarTrailing) {
+          managementMenu
+        }
+      }
+    }
+    .refreshable {
+      if let onRefresh { await onRefresh() }
+    }
     .task(id: "\(machine.id):\(machine.isLive)") {
       guard machine.isLive, let loadStats else {
         stats = nil
@@ -327,73 +461,155 @@ struct SettingsMachinePageContent: View {
     }
   }
 
-  private var header: some View {
-    HStack(alignment: .center, spacing: 14) {
-      SettingsMachineAvatar(machine: machine, size: min(headerAvatar, 72), speaksKind: true)
-      VStack(alignment: .leading, spacing: 4) {
-        HStack(spacing: 8) {
-          Text(machine.title)
-            .font(.title3.weight(.semibold))
-            .foregroundStyle(ADEColor.textPrimary)
-            .lineLimit(2)
-          if machine.showsBetaTag {
-            ADEKitTag(text: "Beta", tone: .warn)
-          }
-          if let rename = actions.rename {
-            Button(action: rename) {
-              Image(systemName: "pencil")
-                .font(.system(size: 13, weight: .semibold))
-                .foregroundStyle(ADEColor.textMuted)
-                .adeTapTarget(visual: 20)
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel("Rename")
-          }
-        }
-        if let install = machine.shownInstall {
-          Text(install)
-            .font(machine.installIsPath ? .adeMono(13) : .subheadline)
-            .foregroundStyle(ADEColor.textSecondary)
-            .lineLimit(1)
-            .truncationMode(machine.installIsPath ? .middle : .tail)
-            .accessibilityLabel("Install: \(install)")
-        }
-        SettingsMachineStateLine(machine: machine, busy: busy, error: error)
+  private var unpairsLocally: Bool {
+    machine.isPaired && machine.account == nil
+  }
+
+  private var hasDestructiveManagementActions: Bool {
+    unpairsLocally || actions.forgetOnAccount != nil || actions.removeFromAccount != nil || actions.wipeFromAccount != nil
+  }
+
+  private var hasManagementMenu: Bool {
+    onRefreshScreens != nil
+      || actions.rename != nil
+      || machine.isConnectedSet
+      || machine.canConnect
+      || hasDestructiveManagementActions
+  }
+
+  private var managementMenu: some View {
+    ADEMenu {
+      if let onRefreshScreens {
+        Button("Refresh screens", systemImage: "arrow.clockwise", action: onRefreshScreens)
       }
-      Spacer(minLength: 0)
+      if let rename = actions.rename {
+        Button("Rename", systemImage: "pencil", action: rename)
+      }
+      if machine.isConnectedSet {
+        Button("Disconnect", systemImage: "bolt.slash", role: .destructive, action: actions.disconnect)
+      } else if machine.canConnect {
+        Button(machine.isAsleep ? "Wake" : "Connect", systemImage: "bolt.horizontal", action: actions.connect)
+      }
+      if hasDestructiveManagementActions {
+        Divider()
+      }
+      if let forgetOnAccount = actions.forgetOnAccount {
+        Button(AccountMachineActionCopy.forgetMenuLabel, systemImage: "eye.slash", action: forgetOnAccount)
+      }
+      if let removeFromAccount = actions.removeFromAccount {
+        Button(AccountMachineActionCopy.removeMenuLabel, systemImage: "minus.circle", role: .destructive, action: removeFromAccount)
+      }
+      if unpairsLocally {
+        Button("Unpair from this phone…", systemImage: "link.badge.minus", role: .destructive, action: actions.forget)
+      }
+      if let wipeFromAccount = actions.wipeFromAccount {
+        Button("Sign out and wipe…", systemImage: "trash", role: .destructive, action: wipeFromAccount)
+      }
+    } label: {
+      Label("More", systemImage: "ellipsis")
+    }
+    .accessibilityLabel("Manage \(machine.title)")
+  }
+
+  private var statusHeader: some View {
+    VStack(alignment: .leading, spacing: 8) {
+      HStack(alignment: .center, spacing: 8) {
+        SettingsMachineStateLine(machine: machine, busy: busy, error: error)
+        if let tag = machine.inlineInstallTag {
+          SettingsMachineInstallTag(text: tag, isFolder: machine.installIsPath)
+        }
+        Spacer(minLength: 0)
+        if machine.showsTrailingBetaTag {
+          ADEKitTag(text: "Beta", tone: .warn)
+            .fixedSize()
+        }
+      }
+      if machine.appVersion != nil || (machine.isLive && !machine.projects.isEmpty) {
+        ViewThatFits(in: .horizontal) {
+          HStack(spacing: 12) { statusMetadata }
+          VStack(alignment: .leading, spacing: 4) { statusMetadata }
+        }
+      }
+      primaryConnectionAction
+      if let error {
+        SettingsInlineNotice(message: error.message, tone: .crit, inset: false)
+          .padding(.top, 2)
+      }
     }
   }
 
-  /// The page's lead action as the dashboard draws it (Open a screen, Retry
-  /// or Connect), with Disconnect beside it as a quiet pill: here, on the
-  /// machine's own page, it stays in view, but never as the equal of the
-  /// action the person came for.
   @ViewBuilder
-  private var actionBar: some View {
-    HStack(spacing: 10) {
-      if busy {
+  private var statusMetadata: some View {
+    if let version = machine.appVersion {
+      Text("\(Brand.name) \(adeVersionValue(version))")
+        .font(.footnote)
+        .foregroundStyle(ADEColor.textMuted)
+        .fixedSize()
+    }
+    SettingsMachineActivityLine(machine: machine)
+  }
+
+  @ViewBuilder
+  private var primaryConnectionAction: some View {
+    if busy || machine.screenState(busy: busy) == .connecting {
+      HStack(spacing: 8) {
         ProgressView().controlSize(.small)
-          .frame(maxWidth: .infinity, minHeight: SettingsMachinePrimaryButton.minHeight)
-      } else if machine.isConnectedSet {
-        if machine.offersRetry || (!machine.isLive && error != nil) {
-          SettingsMachinePrimaryButton(title: "Retry", symbol: "arrow.clockwise", action: actions.retry)
-            .accessibilityLabel(machine.retrySpokenLabel)
-        } else {
-          Spacer(minLength: 0)
-        }
-        Button("Disconnect", action: actions.disconnect)
-          .buttonStyle(ADEKitButtonStyle(adaptive: true))
-          .fixedSize()
-          .accessibilityLabel("Disconnect \(machine.title)")
-      } else {
-        // Connecting again is the retry for a machine outside the connected set.
+        Text("Connecting…")
+          .font(.subheadline)
+          .foregroundStyle(ADEColor.textSecondary)
+      }
+      .padding(.top, 4)
+      .frame(maxWidth: .infinity, minHeight: 36, alignment: .leading)
+    } else if machine.isConnectedSet {
+      if machine.offersRetry || (!machine.isLive && error != nil) {
         SettingsMachinePrimaryButton(
-          title: error == nil ? "Connect" : "Try again",
-          symbol: error == nil ? "bolt.horizontal" : "arrow.clockwise",
-          action: actions.connect
+          title: machine.isAsleep ? "Wake" : "Retry",
+          symbol: machine.isAsleep ? "bolt.horizontal" : "arrow.clockwise",
+          action: actions.retry
         )
+        .accessibilityLabel(machine.retrySpokenLabel)
+        .padding(.top, 4)
+      }
+    } else if machine.canConnect {
+      SettingsMachinePrimaryButton(
+        title: error != nil ? "Try again" : (machine.isAsleep ? "Wake" : "Connect"),
+        symbol: error != nil ? "arrow.clockwise" : "bolt.horizontal",
+        action: actions.connect
+      )
+      .padding(.top, 4)
+    }
+  }
+
+  private var flatHairline: some View {
+    Rectangle()
+      .fill(ADEFlat.hairline)
+      .frame(height: 0.75)
+  }
+
+  private func flatFactRow(title: String, value: String) -> some View {
+    flatFactRow(label: title, value: value, hint: nil, tone: nil)
+  }
+
+  private func flatFactRow(label: String, value: String, hint: String?, tone: ADEKitTone?) -> some View {
+    VStack(alignment: .leading, spacing: 2) {
+      HStack(alignment: .firstTextBaseline, spacing: 12) {
+        Text(label)
+          .font(.subheadline)
+          .foregroundStyle(ADEColor.textSecondary)
+        Spacer(minLength: 8)
+        Text(value)
+          .font(.subheadline.weight(.medium))
+          .foregroundStyle(tone == .warn ? ADEColor.warningText : ADEColor.textPrimary)
+          .multilineTextAlignment(.trailing)
+      }
+      if let hint, !hint.isEmpty {
+        Text(hint)
+          .font(.caption)
+          .foregroundStyle(ADEColor.textMuted)
       }
     }
+    .padding(.vertical, 10)
+    .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
   }
 
   private struct Fact { let label: String; let value: String }
@@ -405,9 +621,6 @@ struct SettingsMachinePageContent: View {
     var tone: ADEKitTone?
   }
 
-  /// The desktop machine page's load rows (`machineSeams.tsx`), from one
-  /// `machine_stats.get` read. A reading the machine has not taken yet is left
-  /// out, never shown as zero.
   private func systemFacts(_ stats: SettingsMachineStats) -> [SystemFact] {
     var facts: [SystemFact] = []
     if let os = nonEmptyTrimmed(stats.osName) {
@@ -453,7 +666,7 @@ struct SettingsMachinePageContent: View {
     ByteCountFormatter.string(fromByteCount: Int64(max(count, 0)), countStyle: style)
   }
 
-  private var statusFacts: [Fact] {
+  private var detailFacts: [Fact] {
     var facts: [Fact] = []
     if let account = machine.account {
       if let platform = nonEmptyTrimmed(account.platform) {
@@ -465,6 +678,14 @@ struct SettingsMachinePageContent: View {
       if let power = accountMachinePowerClause(account.power) {
         facts.append(Fact(label: "Power", value: power.prefix(1).uppercased() + power.dropFirst()))
       }
+      let endpoints = account.reachableEndpoints
+      if !endpoints.isEmpty {
+        let kinds = endpoints.map(\.kind.label)
+        var seen = Set<String>()
+        facts.append(Fact(label: "Routes", value: kinds.filter { seen.insert($0).inserted }.joined(separator: " · ")))
+      }
+    } else if machine.platform != .unknown {
+      facts.append(Fact(label: "Platform", value: machine.platform.label))
     }
     facts.append(Fact(
       label: "Last seen",
@@ -473,16 +694,6 @@ struct SettingsMachinePageContent: View {
         : machineReachabilityText(isConnected: false, directoryOnline: false, lastSeenAt: machine.lastSeenAt)
           .replacingOccurrences(of: "Last seen ", with: "")
     ))
-    return facts
-  }
-
-  private var connectionFacts: [Fact] {
-    var facts: [Fact] = []
-    if let endpoints = machine.account?.reachableEndpoints, !endpoints.isEmpty {
-      let kinds = endpoints.map(\.kind.label)
-      var seen = Set<String>()
-      facts.append(Fact(label: "Routes", value: kinds.filter { seen.insert($0).inserted }.joined(separator: " · ")))
-    }
     facts.append(Fact(label: "Paired on this phone", value: machine.isPaired ? "Yes" : "No"))
     return facts
   }
@@ -490,13 +701,13 @@ struct SettingsMachinePageContent: View {
   private var offlineHelp: String? {
     guard !machine.isLive else { return nil }
     if case .connected(.needsUpdate, _) = machine.link {
-      return "This computer runs an older \(Brand.name). Update \(Brand.name) there, then tap Retry."
+      return "Update \(Brand.name) on \(machine.title), then tap Retry."
     }
     if machine.gaveUp {
-      return "The phone stopped trying after several attempts. It tries again when you open the app, when the network changes, or when the machine comes online. Make sure \(Brand.name) is open on that computer."
+      return "Make sure \(Brand.name) is open on \(machine.title), then tap Retry."
     }
     if !machine.online, machine.account != nil {
-      return "Open \(Brand.name) on that computer. Away from its network, connect both devices through Tailscale or the \(Brand.name) relay."
+      return "Open \(Brand.name) on \(machine.title). Away from home, use Tailscale or the \(Brand.name) relay."
     }
     return nil
   }
@@ -505,15 +716,15 @@ struct SettingsMachinePageContent: View {
     HStack(spacing: 12) {
       ADEBrandTile(brand: .provider(provider.provider), size: 30)
       Text(ADESharedTheme.providerDisplayName(for: provider.provider) ?? provider.provider.capitalized)
-        .font(.system(size: 15))
+        .font(.body)
         .foregroundStyle(ADEColor.textPrimary)
       Spacer(minLength: 8)
       Text(provider.accounts == 1 ? "1 account" : "\(provider.accounts) accounts")
-        .font(.system(size: 14))
+        .font(.subheadline)
         .foregroundStyle(ADEColor.textSecondary)
       if link { ADESettingsChevron() }
     }
-    .padding(.horizontal, ADEKit.inset)
+    .padding(.vertical, 10)
     .frame(maxWidth: .infinity, minHeight: 48, alignment: .leading)
   }
 
@@ -521,6 +732,33 @@ struct SettingsMachinePageContent: View {
     let lanes = project.lanes.count == 1 ? "1 lane" : "\(project.lanes.count) lanes"
     guard project.runningCount > 0 else { return lanes }
     return "\(lanes) · \(project.runningCount) running"
+  }
+}
+
+extension SettingsMachinePageContent where Screens == EmptyView {
+  init(
+    machine: SettingsMachine,
+    busy: Bool = false,
+    error: SettingsMachineError? = nil,
+    updateOrigin: String? = nil,
+    actions: SettingsMachinePageActions = SettingsMachinePageActions(),
+    memoryFleetKey: String? = nil,
+    loadStats: (() async -> SettingsMachineStats?)? = nil,
+    onRefresh: (() async -> Void)? = nil,
+    onRefreshScreens: (() -> Void)? = nil
+  ) {
+    self.init(
+      machine: machine,
+      busy: busy,
+      error: error,
+      updateOrigin: updateOrigin,
+      actions: actions,
+      memoryFleetKey: memoryFleetKey,
+      loadStats: loadStats,
+      onRefresh: onRefresh,
+      onRefreshScreens: onRefreshScreens,
+      screens: { EmptyView() }
+    )
   }
 }
 
@@ -544,14 +782,11 @@ extension ADESettingsRow {
   }
 }
 
-/// ADE Cloud as one machine in Settings › Machines: how many lane computers
-/// it has and how many are awake. Each lane's computer wakes when work is
-/// sent to it, so the row has no Connect.
+/// ADE Cloud row used in Settings › Account ("Your computers").
 struct SettingsCloudMachineRow: View {
   /// False: the row alone, inside another section's rows (Account's "Your computers").
   var inSection = true
   @ObservedObject private var account = AccountService.shared
-  /// The sync service's changes (the computer list) redraw the row.
   @ObservedObject private var syncPublishes = SyncMenuSafePublisher.shared
   private var syncService: SyncService { syncPublishes.service }
 
@@ -559,14 +794,11 @@ struct SettingsCloudMachineRow: View {
     let computers = syncService.cloudServerInstances
     let lanes = account.machines.filter { settingsMachineIsCloud($0, syncService: syncService) }.count
     let count = max(computers.count, lanes)
-    // Every account has ADE Cloud, also before its first lane.
     if account.isSignedIn {
       let rowHint = hint(count: count, awake: computers.filter(\.isAwake).count)
       if inSection {
         ADESettingsSection(ADECloudMachine.name, symbol: ADECloudMachine.symbol, tint: .slate) {
           ADESettingsRows {
-            // The desktop's row opens the DAEX Cloud page (its computers by
-            // lane), account-wide: no project or computer of one's own needed.
             if syncService.cloudSettingsOffered {
               ADESettingsLink(title: ADECloudMachine.name, hint: rowHint, symbol: ADECloudMachine.symbol) {
                 CloudSettingsPage(syncService: syncService)

@@ -26,8 +26,9 @@ struct HubScreen: View {
   @State var fleetMerge = HubFleetMerge()
   @State private var addProjectSheetPresented = false
   @State private var machinesSheet = false
-  /// What the machines sheet leads to, opened once the sheet is gone.
-  @State private var afterMachinesSheet: (() -> Void)?
+  // Keep the presenter that opened Machines until dismissal. Swapping a sheet
+  // and cover mid-fold also dismisses its nested viewer and tears down video.
+  @State private var machinesAsCover = false
   /// The machine whose saved project order `projectOrder` holds.
   @State private var layoutConnectionKey: String?
   // User's manual project order (drag-to-reorder). Persisted per machine so the
@@ -210,22 +211,18 @@ struct HubScreen: View {
   }
 
   var body: some View {
-    hubRoot
+    ZStack { hubRoot }
     .overlay {
       if showConnectBeat { ConnectSuccessBeat() }
     }
     .sheet(isPresented: $addProjectSheetPresented) {
       RemoteProjectAddSheet().environmentObject(syncService)
     }
-    .sheet(isPresented: $machinesSheet, onDismiss: {
-      let next = afterMachinesSheet
-      afterMachinesSheet = nil
-      next?()
-    }) {
-      HubMachinesSheet(
-        syncService: syncService,
-        onOpenMachineSettings: { leaveMachines { syncService.presentSettings(.machines) } }
-      )
+    .sheet(isPresented: machinesPresentation(when: !machinesAsCover)) {
+      HubMachinesSheet(syncService: syncService)
+    }
+    .fullScreenCover(isPresented: machinesPresentation(when: machinesAsCover)) {
+      HubMachinesSheet(syncService: syncService)
     }
     .sheet(item: $whatsNew) { WhatsNewSheet(pages: $0.pages) }
     .task(id: whatsNewCanOpen) { await openWhatsNewIfDue() }
@@ -316,12 +313,18 @@ struct HubScreen: View {
 
   private func openMachines() {
     ADEHaptics.light()
+    machinesAsCover = duo.isWide
     machinesSheet = true
   }
 
-  private func leaveMachines(then next: @escaping () -> Void) {
-    afterMachinesSheet = next
-    machinesSheet = false
+  private func machinesPresentation(when condition: Bool) -> Binding<Bool> {
+    Binding(
+      get: { condition && machinesSheet },
+      set: { next in
+        guard next || condition else { return }
+        machinesSheet = next
+      }
+    )
   }
 
   private func launchFreeCloudFromHub() {

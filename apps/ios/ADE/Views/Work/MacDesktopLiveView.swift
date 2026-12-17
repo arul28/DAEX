@@ -21,9 +21,8 @@ final class MacDesktopLiveSession: ObservableObject {
   }
 
   let laneId: String
-  /// Stable per lane and per app instance, so a rebuilt view cannot stack a
-  /// second subscription onto the host for the same lane.
-  let subscriptionId: String
+  /// Stable while mounted, including folds, control changes and keyframe recovery.
+  private(set) var subscriptionId: String
   let viewerLabel: String?
 
   /// A scout's own screen instead of a lane's: the stream goes through its
@@ -61,10 +60,12 @@ final class MacDesktopLiveSession: ObservableObject {
   private weak var service: SyncService?
   private var retryPolicy = AppleStreamRetryPolicy()
   private var firstFrameTask: Task<Void, Never>?
+  private var retryTask: Task<Void, Never>?
   /// The host still has a subscription that drew nothing.
   private var firstFrameMissed = false
   /// The host sends a keyframe every two seconds once its encoder runs.
   private static let firstFrameTimeout: TimeInterval = 10
+  private var subscriptionRequested = false
 
   init(laneId: String, subscriptionId: String, viewerLabel: String?, hostName: String, botScreen: BotScreen? = nil, machineDesktop: MachineDesktopTarget? = nil) {
     self.laneId = laneId
@@ -94,6 +95,19 @@ final class MacDesktopLiveSession: ObservableObject {
 
   // MARK: - Lifecycle
 
+  /// Starts only if this session is not already connecting, waiting for its
+  /// first keyframe, or live. Preserves one active connection across benign
+  /// lifecycle notifications and view updates.
+  func ensureStarted(using service: SyncService) async {
+    guard !isStarting else { return }
+    switch phase {
+    case .live, .waitingForKeyframe:
+      return
+    case .idle, .connecting, .ended, .failed:
+      await start(using: service)
+    }
+  }
+
   /// The person asked, so the automatic tries start over.
   func reconnect(using service: SyncService) async {
     retryPolicy.reset()
@@ -105,82 +119,59 @@ final class MacDesktopLiveSession: ObservableObject {
     guard !isStarting else { return }
     self.service = service
     isStarting = true
-    defer { isStarting = false }
+    retryTask?.cancel()
+    retryTask = nil
+    firstFrameTask?.cancel()
+    firstFrameTask = nil
     generation += 1
     let token = generation
+    defer { if generation == token { isStarting = false } }
     phase = .connecting
     if firstFrameMissed {
       // The host answers a repeated id with the live subscription, so that one ends first.
       firstFrameMissed = false
-      if let machineDesktop {
-        await machineDesktop.unsubscribe(subscriptionId, using: service)
-      } else if let botScreen {
-        await service.botScreenUnsubscribe(machineKey: botScreen.machineKey, subscriptionId: subscriptionId)
-      } else {
-        try? await service.macDesktopStreamUnsubscribe(laneId: laneId, subscriptionId: subscriptionId)
-      }
+      await unsubscribe(subscriptionId, using: service)
       guard token == generation else { return }
       // A late frame of the old subscription may have said live.
       phase = .connecting
     }
-    if let machineDesktop {
-      do {
-        let reply = try await machineDesktop.subscribe(subscriptionId, using: service)
-        guard token == generation else {
-          await machineDesktop.unsubscribe(subscriptionId, using: service)
+    // Always re-register before subscribing so a reconnect after a socket drop
+    // or background pause never drops incoming frames on an unregistered id.
+    registerStreamHandler(using: service)
+    let requestedId = subscriptionId
+    do {
+      let reply: MacDesktopStreamSubscribeResult
+      if let machineDesktop {
+        subscriptionRequested = true
+        reply = try await machineDesktop.subscribe(requestedId, using: service)
+      } else if let botScreen {
+        subscriptionRequested = true
+        reply = try await service.botScreenSubscribe(
+          botId: botScreen.botId, machineKey: botScreen.machineKey,
+          subscriptionId: requestedId, viewerLabel: viewerLabel
+        )
+      } else {
+        let status = try await service.macDesktopGetStatus(laneId: laneId)
+        guard token == generation else { return }
+        guard status.supported else {
+          phase = .failed("This machine can't host a lane screen.")
           return
         }
-        if let width = reply.width, let height = reply.height, width > 0, height > 0 {
-          pictureWidth = width
-          pictureHeight = height
+        guard let display = status.display else {
+          phase = .failed("The lane's screen is off.")
+          return
         }
-        subscribed()
-      } catch {
-        guard token == generation else { return }
-        retryOrFail(error.localizedDescription)
-      }
-      return
-    }
-    if let botScreen {
-      // The home refuses a scout with no screen open: watching never starts one.
-      do {
-        let reply = try await service.botScreenSubscribe(
-          botId: botScreen.botId,
-          machineKey: botScreen.machineKey,
-          subscriptionId: subscriptionId,
-          viewerLabel: viewerLabel
+        pictureWidth = display.width
+        pictureHeight = display.height
+        subscriptionRequested = true
+        reply = try await service.macDesktopStreamSubscribe(
+          laneId: laneId, subscriptionId: requestedId, viewerLabel: viewerLabel
         )
-        guard token == generation else { return }
-        if let width = reply.width, let height = reply.height, width > 0, height > 0 {
-          pictureWidth = width
-          pictureHeight = height
-        }
-        subscribed()
-      } catch {
-        guard token == generation else { return }
-        retryOrFail(error.localizedDescription)
       }
-      return
-    }
-    do {
-      let status = try await service.macDesktopGetStatus(laneId: laneId)
-      guard token == generation else { return }
-      guard status.supported else {
-        phase = .failed("This machine can't host a lane screen.")
+      guard token == generation else {
+        await unsubscribe(requestedId, using: service)
         return
       }
-      guard let display = status.display else {
-        phase = .failed("The lane's screen is off.")
-        return
-      }
-      pictureWidth = display.width
-      pictureHeight = display.height
-      let reply = try await service.macDesktopStreamSubscribe(
-        laneId: laneId,
-        subscriptionId: subscriptionId,
-        viewerLabel: viewerLabel
-      )
-      guard token == generation else { return }
       if let width = reply.width, let height = reply.height, width > 0, height > 0 {
         pictureWidth = width
         pictureHeight = height
@@ -188,10 +179,13 @@ final class MacDesktopLiveSession: ObservableObject {
       subscribed()
     } catch {
       guard token == generation else { return }
-      if (error as NSError).userInfo["ADEErrorCode"] as? String == "unsupported_action" {
+      let code = (error as NSError).userInfo["ADEErrorCode"] as? String
+      if machineDesktop != nil && code == "MACHINE_DESKTOP_SESSION_NOT_FOUND" {
+        phase = .ended(reason: "stopped", message: error.localizedDescription)
+      } else if machineDesktop == nil && botScreen == nil && code == "unsupported_action" {
         phase = .failed(Self.message(for: error))
       } else {
-        retryOrFail(Self.message(for: error))
+        retryOrFail(machineDesktop != nil || botScreen != nil ? error.localizedDescription : Self.message(for: error))
       }
     }
   }
@@ -213,6 +207,38 @@ final class MacDesktopLiveSession: ObservableObject {
     }
   }
 
+  private func registerStreamHandler(using service: SyncService) {
+    if let machineDesktop {
+      service.registerMacDesktopStream(
+        machineKey: machineDesktop.host.key,
+        subscriptionId: subscriptionId,
+        survivesProjectSwitch: true,
+        onRecord: { [weak self] record in self?.consume(record) },
+        onEnded: { [weak self] ended in self?.noteEnded(ended) }
+      )
+    } else if let botScreen {
+      service.registerMacDesktopStream(
+        machineKey: botScreen.machineKey,
+        subscriptionId: subscriptionId,
+        onRecord: { [weak self] record in self?.consume(record) },
+        onEnded: { [weak self] ended in self?.noteEnded(ended) }
+      )
+    } else {
+      service.registerMacDesktopStream(
+        laneId: laneId,
+        subscriptionId: subscriptionId,
+        onRecord: { [weak self] record in self?.consume(record) },
+        onEnded: { [weak self] ended in self?.noteEnded(ended) }
+      )
+    }
+  }
+
+  func recoverStoppedStream(_ message: String?) {
+    // A late status reply must not replace a newer stream or revive a closed one.
+    guard case .ended(reason: "stopped", message: _) = phase else { return }
+    retryOrFail(message ?? "The desktop stream stopped.")
+  }
+
   /// Subscribes again by itself a few times, then shows why it can't. Every call needs the
   /// machine's live connection, so a retry never wakes a sleeping computer.
   private func retryOrFail(_ message: String) {
@@ -222,36 +248,62 @@ final class MacDesktopLiveSession: ObservableObject {
     }
     phase = .connecting
     let token = generation
-    Task { [weak self] in
+    retryTask?.cancel()
+    retryTask = Task { [weak self] in
       try? await Task.sleep(for: .seconds(delay))
       // A late first frame may have started the picture meanwhile.
-      guard let self, token == self.generation, self.phase == .connecting, let service = self.service else { return }
+      guard !Task.isCancelled, let self, token == self.generation, self.phase == .connecting, let service = self.service else { return }
+      // Clear our own handle before calling `start` so `start`'s `retryTask?.cancel()`
+      // cancels a superseded retry without cancelling the task performing this retry.
+      self.retryTask = nil
+      if let machineDesktop = self.machineDesktop, !machineDesktop.host.connected(service) { return }
       await self.start(using: service)
     }
+  }
+
+  /// Cleans up local stream state when the transport socket actually drops,
+  /// keeping this session mounted in `.connecting` so reconnects re-subscribe
+  /// in place without tearing down the viewer stage.
+  func markDisconnected(using service: SyncService) {
+    resetStream(using: service, phase: .connecting)
+  }
+
+  private func resetStream(using service: SyncService, phase: Phase) {
+    generation += 1
+    isStarting = false
+    firstFrameMissed = false
+    firstFrameTask?.cancel()
+    firstFrameTask = nil
+    retryTask?.cancel()
+    retryTask = nil
+    retryPolicy.reset()
+    service.unregisterMacDesktopStream(subscriptionId: subscriptionId)
+    // A late subscribe reply cleans up its original id, never the resumed stream.
+    subscriptionId = UUID().uuidString
+    subscriptionRequested = false
+    self.phase = phase
+    hasFrame = false
+    feeder.reset()
   }
 
   /// Drops the subscription and the decoder's state. Safe to call twice, and
   /// safe to call when the start never completed.
   func stop(using service: SyncService) {
-    generation += 1
-    isStarting = false
-    firstFrameTask?.cancel()
-    retryPolicy.reset()
-    service.unregisterMacDesktopStream(subscriptionId: subscriptionId)
+    let id = subscriptionId
+    let requested = subscriptionRequested
+    resetStream(using: service, phase: .idle)
+    if requested { Task { await unsubscribe(id, using: service) } }
+  }
+
+  private func unsubscribe(_ id: String, using service: SyncService) async {
     if let machineDesktop {
-      let id = subscriptionId
-      Task { await machineDesktop.unsubscribe(id, using: service) }
+      guard machineDesktop.host.connected(service) else { return }
+      await machineDesktop.unsubscribe(id, using: service)
     } else if let botScreen {
-      let id = subscriptionId
-      Task { await service.botScreenUnsubscribe(machineKey: botScreen.machineKey, subscriptionId: id) }
+      await service.botScreenUnsubscribe(machineKey: botScreen.machineKey, subscriptionId: id)
     } else if service.isLaneMachineConnected(laneId: laneId), service.supportsMacDesktopStream(laneId: laneId) {
-      let id = subscriptionId
-      let lane = laneId
-      Task { try? await service.macDesktopStreamUnsubscribe(laneId: lane, subscriptionId: id) }
+      try? await service.macDesktopStreamUnsubscribe(laneId: laneId, subscriptionId: id)
     }
-    phase = .idle
-    hasFrame = false
-    feeder.reset()
   }
 
   // MARK: - Decoder
@@ -280,12 +332,25 @@ final class MacDesktopLiveSession: ObservableObject {
     guard ended.subscriptionId == subscriptionId else { return }
     switch ended.reason {
     case "unsubscribed":
-      if !isStarting { phase = .idle }
+      if !isStarting {
+        firstFrameTask?.cancel()
+        firstFrameTask = nil
+        retryTask?.cancel()
+        retryTask = nil
+        phase = .idle
+      }
     case "connection_closed":
-      // The socket is gone; the sheet's reconnect path re-subscribes. Keep the
-      // last frame on screen rather than flashing the placeholder.
-      phase = .connecting
+      // The socket dropped. Keep the last frame on screen and schedule a
+      // bounded retry so a brief bounce that does not emit a separate
+      // disconnect transition never wedges the viewer in `.connecting`.
+      firstFrameTask?.cancel()
+      firstFrameTask = nil
+      retryOrFail(ended.message ?? "The desktop connection closed.")
     case "stopped", "display_destroyed", "target_lost", "revoked":
+      firstFrameTask?.cancel()
+      firstFrameTask = nil
+      retryTask?.cancel()
+      retryTask = nil
       phase = .ended(reason: ended.reason, message: ended.message)
     default:
       retryOrFail(ended.message ?? "The desktop stream stopped.")
@@ -362,10 +427,10 @@ final class MacDesktopDisplayLayerView: UIView {
 /// Bridges the display layer into SwiftUI, with the session as the coordinator
 /// so dismantling detaches the layer even when the card is rebuilt.
 struct MacDesktopLiveView: UIViewRepresentable {
-  @ObservedObject var session: MacDesktopLiveSession
+  let session: MacDesktopLiveSession
 
   final class Coordinator {
-    let session: MacDesktopLiveSession
+    var session: MacDesktopLiveSession
 
     init(session: MacDesktopLiveSession) {
       self.session = session
@@ -378,11 +443,16 @@ struct MacDesktopLiveView: UIViewRepresentable {
 
   func makeUIView(context: Context) -> MacDesktopDisplayLayerView {
     let view = MacDesktopDisplayLayerView()
+    context.coordinator.session = session
     session.attach(view.displayLayer)
     return view
   }
 
   func updateUIView(_ uiView: MacDesktopDisplayLayerView, context: Context) {
+    if context.coordinator.session !== session {
+      context.coordinator.session.detach(uiView.displayLayer)
+      context.coordinator.session = session
+    }
     session.attach(uiView.displayLayer)
   }
 
@@ -703,6 +773,25 @@ final class MacDesktopControlHolder: ObservableObject {
     leaseLost(notice: snapshot.holder == "agent" ? "The agent took the screen back." : "Someone else took control.")
   }
 
+  /// Releases any held mouse button without giving up the control lease
+  /// (used on brief `.inactive` transitions like Duo fold/unfold or Control Center).
+  func releasePressedInput(laneId: String, using service: SyncService) {
+    guard holderId != nil else { return }
+    let hadPress = pressOutstanding
+    pressOutstanding = false
+    dragStart = nil
+    guard hadPress, machineDesktop == nil else { return }
+    let id = token
+    Task {
+      let call = MacDesktopControlWire.call(
+        laneId: laneId,
+        controllerId: id,
+        event: .release(button: "left")
+      )
+      try? await service.macDesktopInput(laneId: laneId, call: call)
+    }
+  }
+
   /// Local first. The socket call is not awaited by the key or the button:
   /// a wedged connection is the usual reason someone is trying to get out.
   func release(laneId: String, using service: SyncService) {
@@ -816,7 +905,18 @@ private struct MacDesktopControlPictureBody: View {
     .task(id: lease.holderId) { await lease.heartbeat(laneId: laneId, using: syncService) }
     .onDisappear { releaseNow() }
     .onChange(of: scenePhase) { _, phase in
-      if phase != .active { releaseNow() }
+      switch phase {
+      case .background:
+        releaseNow()
+      case .inactive:
+        // Preserve control across brief `.inactive` transitions (Duo fold/unfold,
+        // Control Center, system sheets) while releasing any held press.
+        lease.releasePressedInput(laneId: laneId, using: syncService)
+      case .active:
+        break
+      @unknown default:
+        lease.releasePressedInput(laneId: laneId, using: syncService)
+      }
     }
     .onChange(of: syncService.connectionState) { _, state in
       if state != .connected { releaseNow() }
