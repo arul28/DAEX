@@ -421,7 +421,7 @@ export function cloudSmallUsesHours(catalog: Pick<CloudCatalog, "sizes">): boole
 }
 
 /**
- * Small's line for this account: "Unlimited Small computers. They never use
+ * Small's line for this account: "Unlimited Small Linux hours. They never use
  * your credits." or, when its Small uses credits, "Small computers use half a
  * credit for each hour awake."
  */

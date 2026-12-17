@@ -207,7 +207,7 @@ export type CloudAccountStatus = {
     extraHourCents: number | null;
     current: boolean;
   }>;
-  /** "Unlimited Small computers. They never use your credits.", or what Small uses when this account's catalog rates it. */
+  /** "Unlimited Small Linux hours. They never use your credits.", or what Small uses when this account's catalog rates it. */
   smallComputers: string;
   /**
    * The DAEX Cloud Mac this account is offered (the catalog's `mac`, sent only

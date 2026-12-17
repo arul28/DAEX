@@ -1,5 +1,6 @@
 /*
- * Plans: one card per plan, the price large and four facts with icons. The
+ * Plans: one card per plan, the price large, then two parts: what is always
+ * free, and a tinted panel with the month's credits and what they could buy. The
  * current plan sits on its own patch of dusk sky with a gold edge; the next
  * plan up gets the main button. Every explanation lives once, in the "how it
  * works" panel under the cards, not under each box.
@@ -13,9 +14,11 @@
 .adecd-plancard {
   position: relative;
   isolation: isolate;
-  display: flex;
-  flex-direction: column;
-  gap: 12px;
+  /* Six shared rows (head, price, always free, credits, extras, button), so both parts line up across the cards. */
+  display: grid;
+  grid-row: span 6;
+  grid-template-rows: subgrid;
+  row-gap: 12px;
   min-width: 0;
   padding: 16px 16px 14px;
   overflow: hidden;
@@ -69,11 +72,6 @@
   color: var(--kit-text-2);
   white-space: nowrap;
 }
-.adecd-plancard-tag[data-tone="next"] {
-  border-color: color-mix(in srgb, var(--adec-400) 45%, transparent);
-  background: color-mix(in srgb, var(--adec-500) 14%, transparent);
-  color: var(--adec-mark);
-}
 .adecd-plancard-tag[data-tone="current"],
 .adecd-plancard-tag[data-tone="new"] {
   border-color: rgba(255, 210, 122, 0.45);
@@ -84,16 +82,36 @@
 .adecd-plancard-price b { font-size: 32px; line-height: 36px; font-weight: 600; letter-spacing: -0.03em; }
 .adecd-plancard-price span { font-size: 12px; color: var(--kit-text-3); }
 .adecd-plancard[data-current] .adecd-plancard-price span { color: var(--adecd-fg-2); }
+.adecd-plancard-free h4 { margin: 0 0 5px; font-size: 12px; font-weight: 600; color: var(--adecd-free, var(--color-success, #22c55e)); }
+.adecd-plancard-free ul { display: flex; flex-direction: column; gap: 4px; margin: 0; padding: 0; list-style: none; }
+.adecd-plancard-free li { display: flex; align-items: flex-start; gap: 7px; font-size: 12px; line-height: 1.4; color: var(--kit-text-2); }
+.adecd-plancard-free li > svg { flex: none; margin-top: 2px; color: var(--adecd-free, var(--color-success, #22c55e)); }
+.adecd-plancard-credits {
+  margin: 0 -8px;
+  padding: 10px 10px 11px;
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--adec-500) 11%, transparent);
+}
+.adecd-plancard-credits h4 { margin: 0; font-size: 12px; font-weight: 400; line-height: 1.4; color: var(--kit-text-2); }
+.adecd-plancard-credits h4 b { display: block; font-size: 17px; line-height: 22px; font-weight: 600; letter-spacing: -0.02em; color: var(--adec-mark); }
+.adecd-plancard-credits p { margin: 8px 0 2px; font-size: 11.5px; color: var(--kit-text-3); }
+.adecd-plancard-credits ul { margin: 0; padding-left: 15px; list-style: disc; font-size: 12px; line-height: 1.55; color: var(--color-fg); }
+.adecd-plancard-credits li::marker { color: var(--adec-mark); }
+.adecd-plancard[data-current] { --adecd-free: #86efac; }
+.adecd-plancard[data-current] .adecd-plancard-free li,
+.adecd-plancard[data-current] .adecd-plancard-credits h4,
+.adecd-plancard[data-current] .adecd-plancard-credits p { color: var(--adecd-fg-2); }
+.adecd-plancard[data-current] .adecd-plancard-credits { background: rgba(255, 255, 255, 0.08); }
+.adecd-plancard[data-current] .adecd-plancard-credits ul { color: var(--adecd-fg); }
+.adecd-plancard[data-current] .adecd-plancard-credits h4 b,
+.adecd-plancard[data-current] .adecd-plancard-credits li::marker { color: var(--adec-lamp); }
 .adecd-plancard-facts { display: flex; flex-direction: column; gap: 7px; margin: 0; padding: 0; list-style: none; }
 .adecd-plancard-facts li { display: flex; align-items: flex-start; gap: 8px; min-width: 0; font-size: 12px; color: var(--kit-text-2); }
 .adecd-plancard-facts li > svg { flex: none; margin-top: 2px; color: var(--adec-mark); opacity: 0.9; }
 .adecd-plancard-facts li > span { min-width: 0; }
-.adecd-plancard-facts .adecd-nowrap { white-space: nowrap; }
 .adecd-plancard-facts li b { font-weight: 600; color: var(--color-fg); }
 .adecd-plancard-facts li em { margin-left: 2px; font-style: normal; font-size: 10.5px; color: var(--kit-text-3); }
 .adecd-plancard-facts li[data-quiet] { color: var(--kit-text-3); }
-.adecd-plancard-sizes { display: block; margin-top: 1px; font-size: 10.5px; line-height: 1.4; color: var(--kit-text-3); }
-.adecd-plancard[data-current] .adecd-plancard-sizes { color: var(--adecd-fg-2); }
 .adecd-plancard[data-current] .adecd-plancard-facts li { color: var(--adecd-fg-2); }
 .adecd-plancard[data-current] .adecd-plancard-facts li b { color: var(--adecd-fg); }
 .adecd-plancard[data-current] .adecd-plancard-facts li em { color: var(--adecd-fg-2); }

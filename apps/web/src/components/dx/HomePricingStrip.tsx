@@ -1,34 +1,17 @@
 import { Link } from "react-router-dom";
-import { ArrowRight, Clock3, KeyRound, ShieldCheck } from "lucide-react";
+import { ArrowRight, Check, Clock3, KeyRound, ShieldCheck } from "lucide-react";
 import { cn } from "../../lib/cn";
-import {
-  PRICING_PLANS,
-  cloudComputersPhrase,
-  formatCount,
-  type PricingPlan,
-} from "../../lib/cloudPricing";
-import { type Machine, type PricingView } from "../../lib/pricingView";
+import { PRICING_PLANS, type PricingPlan } from "../../lib/cloudPricing";
+import { creditMeaningSentence, planCardFacts, type PricingView } from "../../lib/pricingView";
 import { PLAN_CTAS, planHref } from "../../lib/planLinks";
 import { MARKETING_CTA_LABELS, MARKETING_CTA_POSITIONS, MARKETING_FEATURES, MARKETING_SCREENS } from "../../lib/marketingAnalytics";
 import { Container, SectionHead, Sheet } from "./Section";
 import { PLAN_SCOUTS, useRateComparison } from "./CreditRuler";
 
-const byId = (view: PricingView, id: Machine["id"]) => view.machines.find((machine) => machine.id === id);
-const byKind = (view: PricingView, kind: Machine["kind"]) => view.machines.find((machine) => machine.kind === kind);
-
 function CompactPlanCard({ plan, view }: { plan: PricingPlan; view: PricingView }) {
-  const credits = view.credits(plan.hours);
-  const medium = byId(view, "medium");
-  const phone = byKind(view, "iphone");
-  const hrs = medium ? view.timeOn(plan.hours, medium) : 0;
-  const mins = phone ? view.timeOn(plan.hours, phone) : 0;
+  const facts = planCardFacts(plan, view);
   const featured = plan.id === "pro";
-  const free = plan.priceUsd === 0;
   const cta = PLAN_CTAS[plan.id];
-  const modeKey = view.withAds ? "ads" : "full";
-  const pillCls = view.withAds
-    ? "dx-rate-pop inline-flex items-baseline rounded-md bg-[#ede7ff] px-1.5 py-0.5 font-bold text-[color:var(--dx-violet-ink)] tabular-nums"
-    : "dx-rate-pop inline-flex items-baseline rounded-md bg-[#14111f]/[0.06] px-1.5 py-0.5 font-bold text-[color:var(--dx-ink)] tabular-nums";
 
   return (
     <article
@@ -71,37 +54,34 @@ function CompactPlanCard({ plan, view }: { plan: PricingPlan; view: PricingView 
           )}
         </div>
 
-        <p className="mt-2 text-[13px] font-medium text-[color:var(--dx-ink-3)] tabular-nums">
-          {formatCount(credits)} credits / mo · {cloudComputersPhrase(plan.computerLimit)}
-        </p>
-
-        <ul className="mt-3 space-y-2 border-t border-[color:var(--dx-hair)] pt-3 text-[13.5px] text-[color:var(--dx-ink-2)]">
-          <li className="flex items-center justify-between gap-2">
-            <span>Medium Linux</span>
-            <span key={`hrs-${modeKey}`} className={pillCls}>
-              {formatCount(hrs)} hrs
-            </span>
-          </li>
-          <li className="flex items-center justify-between gap-2">
-            <span>Cloud Mac / iPhone</span>
-            <span key={`min-${modeKey}`} className={pillCls}>
-              {formatCount(mins)} min
-            </span>
-          </li>
-          <li className="flex items-center justify-between gap-2">
-            <span>Small Linux</span>
-            <span
-              key={`sm-${modeKey}`}
-              className={
-                !free || view.freeSmall.now === 0
-                  ? "dx-rate-pop inline-flex items-baseline rounded-md bg-[#dcfce7] px-1.5 py-0.5 font-bold text-[#15803d]"
-                  : pillCls
-              }
-            >
-              {!free ? "Unlimited" : view.freeSmall.now === 0 ? "Free" : `${view.freeSmall.now} cr/hr`}
-            </span>
-          </li>
+        <h4 className="mt-3 border-t border-[color:var(--dx-hair)] pt-3 text-[13px] font-semibold text-[#15803d]">Always free</h4>
+        <ul className="mt-1.5 space-y-1 text-[13.5px] leading-snug text-[color:var(--dx-ink-2)] sm:min-h-[84px]">
+          {facts.alwaysFree.map((line) => (
+            <li key={line} className="flex items-start gap-1.5">
+              <Check className="mt-[2px] h-3.5 w-3.5 shrink-0 text-[#15803d]" strokeWidth={2.6} aria-hidden />
+              <span>{line}</span>
+            </li>
+          ))}
         </ul>
+
+        <div className="-mx-2 mt-3 rounded-[14px] bg-[#f3efff] px-2.5 py-2.5">
+          <h4 className="text-[13px] leading-snug text-[color:var(--dx-ink-2)]">
+            <span className="block text-[17px] font-semibold tracking-[-0.02em] tabular-nums text-[color:var(--dx-violet-ink)]">
+              {facts.credits} credits
+            </span>
+            a month, {facts.creditsFor}, e.g.
+          </h4>
+          <ul className="mt-1.5 list-disc space-y-0.5 pl-4 text-[13.5px] leading-snug text-[color:var(--dx-ink)] marker:text-[color:var(--dx-violet)]">
+            {facts.examples.map((example, index) => (
+              <li key={example}>
+                <span key={view.withAds ? "ads" : "full"} className="dx-rate-pop inline-block tabular-nums">
+                  {example}
+                  {index < facts.examples.length - 1 ? ", or" : ""}
+                </span>
+              </li>
+            ))}
+          </ul>
+        </div>
       </div>
 
       <a
@@ -187,6 +167,8 @@ export function HomePricingStrip() {
             <CompactPlanCard key={plan.id} plan={plan} view={view} />
           ))}
         </div>
+
+        <p className="dx-balance mt-4 text-center text-[13.5px] text-[color:var(--dx-ink-2)]">{creditMeaningSentence(view)}</p>
 
         {/* Crisp 1-line guarantees — zero word soup */}
         <ul className="mt-5 grid grid-cols-1 gap-3 md:grid-cols-3">

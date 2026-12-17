@@ -57,7 +57,7 @@ is nearly full, DAEX pauses new agent work; a shell on the lane still works.
 
 What a plan includes (read the numbers from `plans` in the status, never from
 here or memory):
-- Unlimited Small computers. They never use the plan's credits.
+- Unlimited Small Linux hours. They never use the plan's credits.
 - A number of cloud computers, asleep or not (`plan.includes.computers`).
   Every computer counts, Small too; each new lane needs one.
 - Credits for the bigger sizes (the status calls them `hours`). A Medium uses

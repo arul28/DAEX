@@ -2,10 +2,12 @@ import SwiftUI
 
 // The ADE Cloud page's plans card (`CloudDashboardScreen`).
 
-/// The plans side by side: what each includes, the current one on its own
+/// The plans side by side, each in two parts as on the website: what is
+/// always free, then the month's credits and what they could buy
+/// (`cloudPlanCardFacts.ts` on the desktop). The current one sits on its own
 /// patch of dusk sky with a gold edge. No price, no button and no line on
 /// where to change a plan (App Store 3.1.1/3.1.3): the iPhone app states facts
-/// only. What Small computers and an hour are is said once, under the plans.
+/// only. How many computers a plan allows is said once, under the plans.
 /// Every number is the server catalog's. No disk (Pricing v2).
 struct CloudPlansCard: View {
   let account: CloudPhoneAccount
@@ -57,35 +59,92 @@ struct CloudPlansCard: View {
   /// Pricing v3's words, from the phone's own read; nil while it doesn't reach the account.
   private var adWords: CloudAdPriceWords? { CloudAdPriceWords(accountStore.account ?? account) }
 
-  /// A plan's Small: free on paid plans; on Free, "Free with ads" where ads
-  /// exist under Pricing v3 (today: unlimited with sponsored cards in the US).
-  private func smallFact(_ column: Column) -> String {
-    guard column.id == "free" else { return "Unlimited Small" }
-    if let adWords {
-      if adWords.pricing.ads.available { return "Free Small computers with ads" }
-      // No ads here: Small on Free charges unless the server says it is free for now.
-      return (accountStore.account ?? account).catalog?.freeSmallMilli == 0 ? "Free Small computers" : "Small uses \(words.unit)"
+  private static let unlimitedSmall = "Unlimited Small Linux hours"
+
+  /// The account as the server last answered it: a switch flipped here lands there first.
+  private var now: CloudPhoneAccount { accountStore.account ?? account }
+  private var adsOn: Bool { now.pricing.map { $0.ads.available && $0.ads.on } ?? false }
+
+  /// What is free on the plan whatever the ads switch says. Free's Small is
+  /// free only with ads on, so its line says so; where there are no ads it is
+  /// one of the things the credits buy (`examples`).
+  private func alwaysFree(_ column: Column) -> [String] {
+    var lines: [String] = []
+    if column.id != "free" {
+      lines.append(Self.unlimitedSmall)
+    } else if let adWords {
+      if now.catalog?.freeSmallMilli == 0 {
+        lines.append(Self.unlimitedSmall)
+      } else if adWords.pricing.ads.available {
+        lines.append("\(Self.unlimitedSmall), with ads on")
+      }
+    } else if !freeSmallNeedsCards {
+      lines.append(Self.unlimitedSmall)
+    } else if now.sponsored?.smallOutsideUS != true {
+      lines.append("\(Self.unlimitedSmall), with sponsored cards on")
     }
-    return freeSmallNeedsCards ? "Unlimited Small with cards (US)" : "Unlimited Small"
+    lines.append("\(Brand.name) on your own computers, forever")
+    return lines
+  }
+
+  /// What an hour of Small costs on Free now, in thousandths; 0 when it is free.
+  private var freeSmallRate: Int {
+    if adsOn { return 0 }
+    if let rate = now.catalog?.freeSmallMilli { return rate }
+    return account.currentPlanId == "free" ? tiers.first { $0.id == "small" }?.multiplierMilli ?? 0 : 0
+  }
+
+  private var mediumRate: Int { tiers.first { $0.id == "medium" }?.atPriceNow(now.pricing).multiplierMilli ?? 0 }
+
+  /// What uses credits by the minute, at the price now: the Mac and the iPhone, as one when they cost the same.
+  private var minuteMachines: [(rate: Double, name: String)] {
+    let mac = account.macOffer.map { adsOn ? $0.adCreditMilliPerMinute ?? $0.creditMilliPerMinute : $0.creditMilliPerMinute } ?? 0
+    var phone = 0.0
+    if account.phoneOn {
+      phone = now.catalog?.phone.map { Double(adsOn ? $0.adMilliPerMinute : $0.milliPerMinute) } ?? Double(words.phoneMilliPerMinute)
+    }
+    if mac > 0, mac == phone { return [(mac, "Cloud Mac or iPhone")] }
+    let both: [(rate: Double, name: String)] = [(mac, "Cloud Mac"), (phone, "Cloud iPhone")]
+    return both.filter { $0.rate > 0 }
+  }
+
+  /// One machine each for the whole month's credits: alternatives, never a sum.
+  private func examples(_ column: Column, milli: Int) -> [String] {
+    func time(_ rate: Double) -> String {
+      Int((Double(max(0, milli)) / rate).rounded(.down)).formatted(.number.locale(Locale(identifier: "en_US")))
+    }
+    var out: [String] = []
+    if column.id == "free", freeSmallRate > 0 { out.append("\(time(Double(freeSmallRate))) hrs of Small Linux") }
+    if mediumRate > 0 { out.append("\(time(Double(mediumRate))) hrs of Medium Linux") }
+    out += minuteMachines.map { "\(time($0.rate)) min of \($0.name)" }
+    return out
+  }
+
+  /// "Credits pay for time on bigger machines: 8 an hour on Medium Linux, 4 a minute on a Cloud Mac or iPhone."
+  private var creditMeaning: String {
+    var parts: [String] = []
+    if mediumRate > 0 { parts.append("\(words.number(mediumRate)) an hour on Medium Linux") }
+    parts += minuteMachines.map { "\(words.number(Int($0.rate.rounded()))) a minute on a \($0.name)" }
+    let small = freeSmallRate > 0 ? " On Free, Small Linux uses \(words.number(freeSmallRate)) an hour." : ""
+    return "pay for time on bigger machines: \(parts.joined(separator: ", ")).\(small) They renew every month."
+  }
+
+  /// "Free 2, Plus 3, Pro 10, Max 20"; nil from a server that sends no computer limits.
+  private var computersLine: String? {
+    let parts = columns.compactMap { column in column.facts.computerLimit.map { "\(column.label) \($0)" } }
+    return parts.isEmpty ? nil : parts.joined(separator: ", ")
   }
 
   /// The one place for the explanations: what every plan includes.
   private var howItWorks: some View {
     VStack(alignment: .leading, spacing: 0) {
-      howRow("infinity", adWords != nil ? "Each lane has its own computer." : (freeSmallNeedsCards ? "Unlimited Small computers on paid plans, and on Free in the US with sponsored cards on and a \(Brand.cloudName) chat opened there each week." : words.smallUnlimitedSentence), adWords != nil ? "A Linux computer your agents work on. \(cloudSmallFairUseSentence)" : "Each lane has its own Linux computer your agents work on. \(cloudSmallFairUseSentence)")
+      howRow("infinity", adWords != nil ? "Each lane has its own computer." : (freeSmallNeedsCards ? "Unlimited Small Linux hours on paid plans, and on Free in the US with sponsored cards on and a \(Brand.cloudName) chat opened there each week." : words.smallUnlimitedSentence), adWords != nil ? "A Linux computer your agents work on. \(cloudSmallFairUseSentence)" : "Each lane has its own Linux computer your agents work on. \(cloudSmallFairUseSentence)")
       Divider().overlay(ADEKit.edge)
-      // Pricing v3: the rates live in Sizes and prices, each plan's hours on its card.
-      howRow("clock", "\(words.title) run the bigger sizes", "and renew every month.\(adWords == nil ? unitLine : "")")
+      howRow("clock", words.title, creditMeaning)
       Divider().overlay(ADEKit.edge)
-      howRow("desktopcomputer", "Cloud computers", "count every lane's computer, asleep or awake. Free one up and its lane and chats stay.")
+      howRow("desktopcomputer", "Cloud computers at a time", "awake or asleep\(computersLine.map { ": \($0)" } ?? ""). Lanes and chats are unlimited: free up a lane's computer and the lane keeps its chats.")
       Divider().overlay(ADEKit.edge)
       howRow("moon.stars", "Computers sleep on their own", "a few minutes after work stops, so your \(words.unit) only go to real work.")
-      // The ADE Cloud iPhone, only while it is on for the account: it draws
-      // from the credits, with no minutes of its own.
-      if account.phoneOn, adWords == nil {
-        Divider().overlay(ADEKit.edge)
-        howRow("iphone", "The \(Brand.cloudName) iPhone", "uses \(words.phoneRate), for agents to test your app on an iPhone simulator in the cloud.")
-      }
     }
     .background(ADEKit.track.opacity(0.45), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
     .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(ADEKit.edge, lineWidth: 0.75))
@@ -114,9 +173,8 @@ struct CloudPlansCard: View {
     let next = !current && (account.billing?.nextPlanId == column.id || (account.billing?.cancelAtPeriodEnd == true && column.id == "free"))
     let shape = RoundedRectangle(cornerRadius: 14, style: .continuous)
     // An account from before the new plans keeps its old hours and disk until its period ends.
-    // "then …" only when this plan carries on; a waiting move or cancel shows its own "From" column.
-    let staysOn = account.billing?.cancelAtPeriodEnd != true && (account.billing?.nextPlanId ?? column.id) == column.id
     let end = account.billing?.periodEnd
+    let old = current && end != nil ? oldTermsHours(column) : nil
     return VStack(alignment: .leading, spacing: 10) {
       HStack(spacing: 5) {
         Text(column.label)
@@ -131,33 +189,16 @@ struct CloudPlansCard: View {
           planTag("From \(cloudDate(end))", gold: false)
         }
       }
-      VStack(alignment: .leading, spacing: 0) {
-        if let computers = computerLimit(column) {
-          bigFact("\(computers)", computers == 1 ? "cloud computer" : "cloud computers", current: current)
-        } else if current, let old = oldTermsHours(column), let end {
-          bigFact(words.number(old), staysOn ? "\(words.until(cloudDate(end))), then \(words.number(column.facts.includedMilli))" : words.until(cloudDate(end)), current: current)
-        } else {
-          bigFact(words.number(column.facts.includedMilli), words.perMonth, current: current)
+      VStack(alignment: .leading, spacing: 5) {
+        Text("Always free")
+          .font(.system(size: 12, weight: .semibold))
+          .foregroundStyle(current ? CloudBrandColor.lamp : ADEColor.success)
+        ForEach(alwaysFree(column), id: \.self) { line in
+          fact("checkmark", line, current: current, lines: nil)
         }
       }
-      VStack(alignment: .leading, spacing: 6) {
-        fact("infinity", smallFact(column), current: current)
-        if current, let old = oldTermsHours(column), let end {
-          fact("clock", "\(words.amount(old)) until \(cloudDate(end))\(staysOn ? ", then \(words.number(column.facts.includedMilli))" : "")", current: current)
-        } else {
-          fact("clock", words.planLine(column.facts.includedMilli), current: current)
-        }
-        // Pricing v3: what the month lasts on a Medium, at both prices ("Time on a plan"). The
-        // phone's plan columns are narrow, so the Mac's time stays off this one line (it would
-        // wrap to five); VoiceOver still reads it, and the sizes card's Mac row shows it.
-        if let adWords, let medium = tiers.first(where: { $0.id == "medium" }), let line = adWords.timeOn(column.facts.includedMilli, tier: medium) {
-          fact("hourglass", cloudCapitalized(line), current: current, lines: nil)
-        } else if let offer = account.macOffer, let macLine = CloudMacWords.planLine(offer, includedMilli: column.facts.includedMilli) {
-          // Before Pricing v3: a plan's credits as time on a DAEX Cloud Mac, from the catalog's rate.
-          fact("apple.logo", macLine, current: current)
-        }
-        fact("bolt", extraHoursSold(column) ? "\(words.extra) if on" : "No \(words.extra.lowercased())", current: current, quiet: !extraHoursSold(column))
-      }
+      creditsPart(column, milli: old ?? column.facts.includedMilli, until: old == nil ? nil : end, current: current)
+      fact("bolt", extraHoursSold(column) ? "\(words.extra) if on" : "No \(words.extra.lowercased())", current: current, quiet: !extraHoursSold(column))
     }
     .padding(12)
     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
@@ -186,23 +227,40 @@ struct CloudPlansCard: View {
       .fixedSize()
   }
 
-  private func bigFact(_ value: String, _ unit: String, current: Bool) -> some View {
-    VStack(alignment: .leading, spacing: 0) {
-      Text(value)
-        .font(.system(size: 26, weight: .semibold))
-        .tracking(-0.6)
-        .foregroundStyle(current ? CloudBrandColor.skyText : ADEColor.textPrimary)
+  /// The month's credits and what they could buy: the only part the ads switch changes.
+  private func creditsPart(_ column: Column, milli: Int, until: Double?, current: Bool) -> some View {
+    let lines = examples(column, milli: milli)
+    let strong = current ? CloudBrandColor.skyText : ADEColor.textPrimary
+    let soft = current ? CloudBrandColor.skyText2 : ADEColor.textSecondary
+    return VStack(alignment: .leading, spacing: 3) {
+      Text("\(words.number(milli)) \(words.unit)")
+        .font(.system(size: 17, weight: .semibold))
+        .foregroundStyle(strong)
         .lineLimit(1)
-        .minimumScaleFactor(0.6)
-      Text(unit)
-        .font(.system(size: 11.5))
-        .foregroundStyle(current ? CloudBrandColor.skyText2 : ADEColor.textMuted)
-        .lineLimit(2)
+        .minimumScaleFactor(0.7)
+      Text("\(until.map { "until \(cloudDate($0))" } ?? "a month"), \(column.id == "free" && freeSmallRate > 0 ? "for cloud machines" : "for bigger machines")")
+        .font(.system(size: 12))
+        .foregroundStyle(soft)
+      if !lines.isEmpty {
+        Text("Spend them on any mix, e.g.")
+          .font(.system(size: 11.5))
+          .foregroundStyle(current ? CloudBrandColor.skyText2 : ADEColor.textMuted)
+          .padding(.top, 4)
+        ForEach(Array(lines.enumerated()), id: \.element) { index, line in
+          Text("• \(line)\(index < lines.count - 1 ? ", or" : "")")
+            .font(.system(size: 12))
+            .foregroundStyle(strong)
+        }
+      }
     }
+    .fixedSize(horizontal: false, vertical: true)
+    .padding(9)
+    .frame(maxWidth: .infinity, alignment: .leading)
+    .background(current ? Color.white.opacity(0.08) : CloudBrandColor.violet.opacity(0.12), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
   }
 
   private func fact(_ symbol: String, _ text: String, current: Bool, quiet: Bool = false, lines: Int? = 2) -> some View {
-    HStack(spacing: 7) {
+    HStack(alignment: .firstTextBaseline, spacing: 7) {
       Image(systemName: symbol)
         .font(.system(size: 11, weight: .medium))
         .foregroundStyle(current ? CloudBrandColor.lamp : CloudBrandColor.mark)
@@ -222,9 +280,6 @@ struct CloudPlansCard: View {
     return included > 0 && included != column.facts.includedMilli ? included : nil
   }
 
-  /// The plan's cloud computers.
-  private func computerLimit(_ column: Column) -> Int? { column.facts.computerLimit }
-
   /// Extra hours are sold on the plan: the catalog's price is set (never
   /// shown), else every plan but Free, as older servers had it.
   private func extraHoursSold(_ column: Column) -> Bool {
@@ -232,30 +287,17 @@ struct CloudPlansCard: View {
     return column.id != "free"
   }
 
-  /// The old unit's sentence and the current plan's hours, after "and renew every month."; empty under Pricing v3.
-  private var unitLine: String {
-    words.unitSentence.map { " \($0)\(currentHoursLine.map { " Your plan: \($0)." } ?? "")" } ?? ""
-  }
-
-  /// "100 hours on a Medium · 40 on a Large · 25 on an X-Large": the account's plan's hours.
-  private var currentHoursLine: String? {
-    guard let facts = columns.first(where: { $0.id == account.currentPlanId })?.facts else { return nil }
-    return cloudHoursOnSizes(facts.includedMilli, tiers: tiers)
-  }
-
   private func accessibilityLabel(_ column: Column, current: Bool, isNew: Bool) -> String {
-    var parts: [String] = []
-    if let computers = computerLimit(column) {
-      parts.append(cloudComputersPhrase(computers))
-      parts.append(adWords != nil ? smallFact(column) : column.id == "free" && freeSmallNeedsCards ? "unlimited Small computers with sponsored cards, in the US, with a \(Brand.cloudName) chat there each week" : "unlimited Small computers")
-      parts.append(words.planSentence(column.facts.includedMilli))
-      parts.append(cloudHoursOnSizes(column.facts.includedMilli, tiers: tiers) ?? "\(words.number(column.facts.includedMilli)) credits a month")
+    let old = current ? oldTermsHours(column) : nil
+    let milli = old ?? column.facts.includedMilli
+    var parts = ["always free: \(alwaysFree(column).joined(separator: "; "))"]
+    if old != nil, let end = account.billing?.periodEnd {
+      parts.append(words.number(milli) + " " + words.until(cloudDate(end)))
     } else {
-      parts.append("\(words.number(column.facts.includedMilli)) \(words.perMonth)")
+      parts.append(words.planSentence(milli))
     }
-    if let offer = account.macOffer, let macLine = CloudMacWords.planLine(offer, includedMilli: column.facts.includedMilli, ad: adWords) {
-      parts.append(macLine)
-    }
+    let lines = examples(column, milli: milli)
+    if !lines.isEmpty { parts.append("for example \(lines.joined(separator: ", or "))") }
     parts.append(extraHoursSold(column) ? "\(words.extra.lowercased()) if on" : "no \(words.extra.lowercased())")
     return "\(column.label)\(current ? ", your plan" : "")\(isNew ? ", new" : ""): \(parts.joined(separator: ", "))"
   }

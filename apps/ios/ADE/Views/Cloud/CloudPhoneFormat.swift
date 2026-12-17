@@ -598,22 +598,6 @@ func cloudSizeArticle(_ label: String) -> String {
   return "AEIOUX".contains(first) ? "an" : "a"
 }
 
-/// A plan's hours as time on each size that uses them, never a multiplier:
-/// "50 hours on a Medium · 20 on a Large · 12 on an X-Large" (whole hours,
-/// rounded down). Nil when no size uses hours or the catalog has none.
-/// A plan's line, so never Small: a plan's Small is unlimited, even when
-/// this account's Free Small uses hours (sponsored cards off).
-func cloudHoursOnSizes(_ milli: Int, tiers: [CloudPhoneTier]) -> String? {
-  let sized = tiers.filter { $0.id != "small" && $0.usesHours }
-  guard !sized.isEmpty else { return nil }
-  let parts = sized.enumerated().map { index, tier -> String in
-    let hours = Int((Double(max(0, milli)) / Double(tier.multiplierMilli)).rounded(.down))
-    let count = hours.formatted(.number.locale(Locale(identifier: "en_US")))
-    return index == 0 ? "\(count) \(hours == 1 ? "hour" : "hours") on \(tier.withArticle)" : "\(count) on \(tier.withArticle)"
-  }
-  return parts.joined(separator: " · ")
-}
-
 /// This account's Small size when it uses hours, or nil when Small is
 /// unlimited (`cloudSmallRateMilli`). Small uses hours only on Free with
 /// sponsored cards off while the server's `smallNeedsCards` rule is on: the
@@ -744,15 +728,7 @@ struct CloudBalanceWords: Equatable {
   }
 
   /// The offer, as every surface says it (`CLOUD_SMALL_UNLIMITED_SENTENCE`). Never "0 credits".
-  var smallUnlimitedSentence: String { "Unlimited Small computers. \(theyNeverUse)." }
-
-  /// What one of them is (`CLOUD_CREDIT_UNIT_SENTENCE`).
-  /// What one credit is at the old unit; nil under Pricing v3 (scale above 1),
-  /// whose plans card names the rates instead of a unit.
-  var unitSentence: String? {
-    guard scale == 1 else { return nil }
-    return "A credit is an hour on a Medium computer or a minute on the \(Brand.cloudName) iPhone. Small computers use none."
-  }
+  var smallUnlimitedSentence: String { "Unlimited Small Linux hours. \(theyNeverUse)." }
 
   /// A plan's month: "100 credits a month".
   func monthly(_ milli: Int) -> String { "\(number(milli)) \(unit) a month" }
@@ -763,12 +739,8 @@ struct CloudBalanceWords: Equatable {
   /// "of 600 credits".
   func of(_ milli: Int) -> String { "of \(amount(milli))" }
 
-  /// The plan table's unit under its big number: "credits a month".
-  var perMonth: String { "credits a month" }
   /// "credits until Dec 1".
   func until(_ date: String) -> String { "credits until \(date)" }
-  /// A plan's balance in one short line: "100 credits a month".
-  func planLine(_ milli: Int) -> String { "\(amount(milli)) a month" }
   /// "50 credits a month".
   func planSentence(_ milli: Int) -> String { "\(spelled(milli)) a month" }
 
@@ -1255,16 +1227,6 @@ enum CloudMacWords {
   /// "1 h 40 min", "45 min", "20 h". Pass every credit the person can spend.
   static func timeAt(_ offer: CloudMacOffer, leftMilli: Int, ad: CloudAdPriceWords? = nil) -> String {
     minutesText(leftMilli, per: rateNow(offer, ad: ad))
-  }
-
-  /// A plan's credits as time on a Mac, both ways: "up to 2 h 5 min of Mac with
-  /// ads · 1 h 40 min with no ads" while ads are on, "1 h 40 min of Mac" otherwise.
-  static func planLine(_ offer: CloudMacOffer, includedMilli: Int, ad: CloudAdPriceWords? = nil) -> String? {
-    guard includedMilli > 0 else { return nil }
-    let full = minutesText(includedMilli, per: offer.creditMilliPerMinute)
-    let now = rateNow(offer, ad: ad)
-    if now == offer.creditMilliPerMinute { return "\(full) of Mac" }
-    return "up to \(minutesText(includedMilli, per: now)) of Mac with ads · \(full) with no ads"
   }
 
   /// Why `provider` can't start on a Mac (`cloudMacProviderRefusal`), or nil.

@@ -1,5 +1,5 @@
 import { useEffect, useState, type ReactNode } from "react";
-import { ArrowRight, BookOpen, Laptop, Layers, Plus, Smartphone } from "lucide-react";
+import { ArrowRight, BookOpen, Check, Laptop, Plus, Smartphone } from "lucide-react";
 import { LINKS } from "../../lib/links";
 import { useDocumentTitle } from "../../lib/useDocumentTitle";
 import { cn } from "../../lib/cn";
@@ -10,11 +10,10 @@ import {
   PAID_IDLE_DAYS,
   PRICING_PLANS,
   SMALL_SIZE,
-  cloudComputersPhrase,
   formatCount,
   type PricingPlan,
 } from "../../lib/cloudPricing";
-import { type LivePricing, type Machine, type PricingView } from "../../lib/pricingView";
+import { creditMeaningSentence, planCardFacts, type LivePricing, type Machine, type PricingView } from "../../lib/pricingView";
 import { PLAN_CTAS, planHref } from "../../lib/planLinks";
 import { MARKETING_CTA_POSITIONS, MARKETING_SCREENS } from "../../lib/marketingAnalytics";
 import { Container, Sheet } from "../../components/dx/Section";
@@ -25,21 +24,6 @@ import { CreditRuler, PLAN_SCOUTS, useRateComparison } from "../../components/dx
 import { BRAND } from "../../../../desktop/src/shared/brand";
 
 export const PRICING_TITLE = `Pricing — ${BRAND.NAME}`;
-
-const byId = (view: PricingView, id: Machine["id"]) => view.machines.find((machine) => machine.id === id);
-const byKind = (view: PricingView, kind: Machine["kind"]) => view.machines.find((machine) => machine.kind === kind);
-
-/** "50 hrs Medium Linux or 100 min Cloud iPhone or Mac", for a plan's stored hours on one view. */
-function creditTime(view: PricingView, hours: number): { hrs: number; phoneMins: number; macMins: number | null } {
-  const medium = byId(view, "medium");
-  const phone = byKind(view, "iphone");
-  const mac = byKind(view, "mac");
-  return {
-    hrs: medium ? view.timeOn(hours, medium) : 0,
-    phoneMins: phone ? view.timeOn(hours, phone) : 0,
-    macMins: mac ? view.timeOn(hours, mac) : null,
-  };
-}
 
 /**
  * `/pricing`: free on your own computers, then DAEX Cloud's four plans, one
@@ -79,7 +63,7 @@ export function PricingPage() {
             ))}
           </div>
           <p className="dx-balance mt-4 text-center text-[14px] text-[#3b335c]">
-            Each estimate uses the entire monthly pool.{" "}
+            {creditMeaningSentence(view)} Each example spends the whole month&rsquo;s credits.{" "}
             {view.withAds
               ? "Ad prices apply during eligible use. Automations and CLI sessions use standard rates."
               : "Standard rates, with no ads."}
@@ -178,45 +162,13 @@ const PLAN_BANDS: Record<string, string> = {
 };
 
 /**
- * One line of a plan. Phones set the three side by side under the price; wider screens stack them, and
- * the cards share their rows (a subgrid), so each line and the button sit at the same height on all four.
+ * One plan in two parts: what is always free, then the month's credits and
+ * what they could buy. Only the credits part follows the ads control. From
+ * the small breakpoint up the cards share their rows (a subgrid), so both
+ * parts and the buttons line up across all four.
  */
-function PlanStat({
-  icon,
-  value,
-  label,
-  first,
-  chipClass,
-}: {
-  icon: ReactNode;
-  value: ReactNode;
-  label: ReactNode;
-  first?: boolean;
-  chipClass?: string;
-}) {
-  return (
-    <li className={cn("flex min-w-0 items-center gap-3 sm:px-5", first ? "sm:pt-5" : "sm:pt-3.5")}>
-      <span
-        className={cn(
-          "grid h-9 w-9 shrink-0 place-items-center rounded-[11px] sm:h-10 sm:w-10 sm:rounded-[12px]",
-          chipClass ?? "bg-[#e8e1ff] text-[color:var(--dx-violet-ink)] ring-1 ring-[color:var(--dx-violet)]/15",
-        )}
-      >
-        {icon}
-      </span>
-      <span className="block min-w-0">
-        <span className="block whitespace-nowrap text-[16px] font-semibold leading-tight tracking-[-0.03em] tabular-nums text-[color:var(--dx-ink)] sm:text-[18px] xl:text-[19px]">
-          {value}
-        </span>
-        <span className="dx-balance block text-[13px] leading-snug text-[color:var(--dx-ink-3)]">{label}</span>
-      </span>
-    </li>
-  );
-}
-
 function PlanCard({ plan, view: full }: { plan: PricingPlan; view: PricingView }) {
-  const credits = full.credits(plan.hours);
-  const { hrs, macMins, phoneMins } = creditTime(full, plan.hours);
+  const facts = planCardFacts(plan, full);
   const free = plan.priceUsd === 0;
   const cta = PLAN_CTAS[plan.id];
   const featured = plan.id === "pro";
@@ -224,7 +176,7 @@ function PlanCard({ plan, view: full }: { plan: PricingPlan; view: PricingView }
   return (
     <article
       className={cn(
-        "dx-glide relative flex flex-col overflow-hidden rounded-[24px] bg-white dx-lift sm:row-span-5 sm:grid sm:grid-rows-subgrid sm:gap-y-0",
+        "dx-glide relative flex flex-col overflow-hidden rounded-[24px] bg-white dx-lift sm:row-span-4 sm:grid sm:grid-rows-subgrid sm:gap-y-0",
         featured
           ? "shadow-[0_0_0_2px_rgba(109,74,255,0.9),0_40px_80px_-34px_rgba(109,74,255,0.7)]"
           : maxTier
@@ -272,9 +224,6 @@ function PlanCard({ plan, view: full }: { plan: PricingPlan; view: PricingView }
                 </span>
               )}
             </div>
-            <p className="mt-0.5 whitespace-nowrap text-[13px] text-white/80 sm:hidden">
-              <span className="font-semibold tabular-nums text-white">{formatCount(credits)}</span> credits/mo
-            </p>
           </div>
         </div>
         <p className="relative flex shrink-0 items-baseline gap-1 whitespace-nowrap sm:mt-3 sm:gap-1.5">
@@ -286,60 +235,39 @@ function PlanCard({ plan, view: full }: { plan: PricingPlan; view: PricingView }
             <span className="hidden sm:inline">/ month</span>
           </span>
         </p>
-        <p className="relative mt-1.5 hidden text-[14px] text-white/85 sm:block">
-          <span className="font-semibold tabular-nums text-white">{formatCount(credits)}</span> credits a month
-        </p>
       </header>
 
-      <ul className="flex flex-col gap-2.5 px-5 pt-4 sm:contents">
-        <PlanStat
-          first
-          icon={<LinuxMark className="h-[17px] w-[17px]" />}
-          value={
-            <span key={`hrs-${full.withAds ? "ads" : "full"}`} className={cn("dx-rate-pop inline-block rounded-md px-1 -mx-1", full.withAds && "bg-[#ede7ff] text-[color:var(--dx-violet-ink)]")}>
-              Up to {formatCount(hrs)} hrs
-            </span>
-          }
-          label="Medium Linux"
-          chipClass="bg-[#ede8ff] text-[color:var(--dx-violet-ink)] ring-1 ring-[color:var(--dx-violet)]/15"
-        />
-        <PlanStat
-          icon={<AppleMark className="h-4 w-4" />}
-          value={
-            <span key={`min-${full.withAds ? "ads" : "full"}`} className={cn("dx-rate-pop inline-block rounded-md px-1 -mx-1", full.withAds && "bg-[#ede7ff] text-[color:var(--dx-violet-ink)]")}>
-              Up to {formatCount(phoneMins)} min
-            </span>
-          }
-          label={
-            macMins === phoneMins
-              ? "Cloud Mac or iPhone"
-              : macMins === null
-                ? "Cloud iPhone"
-                : "Cloud iPhone or " + formatCount(macMins) + " min on Mac"
-          }
-          chipClass="bg-[#17142a] text-white"
-        />
-        <PlanStat
-          icon={<Layers className="h-[17px] w-[17px]" />}
-          value={cloudComputersPhrase(plan.computerLimit)}
-          label={
-            free ? (
-              full.freeSmall.now === 0 ? (
-                <span key="sm-free" className="dx-rate-pop inline-block rounded bg-[#dcfce7] px-1.5 py-0.5 font-semibold text-[#15803d]">
-                  Free Small Linux
-                </span>
-              ) : (
-                <span key="sm-paid" className="dx-rate-pop inline-block">
-                  Small Linux · {full.freeSmall.now} credits/hr
-                </span>
-              )
-            ) : (
-              "Unlimited Small Linux"
-            )
-          }
-          chipClass="bg-[#e3f2ff] text-[#1559b8] ring-1 ring-[#1668f2]/15"
-        />
-      </ul>
+      <div className="px-5 pt-4 xl:px-6">
+        <h4 className="text-[14px] font-semibold text-[#15803d]">Always free</h4>
+        <ul className="mt-2 space-y-1.5 text-[14px] leading-snug text-[color:var(--dx-ink-2)]">
+          {facts.alwaysFree.map((line) => (
+            <li key={line} className="flex items-start gap-2">
+              <Check className="mt-[2px] h-4 w-4 shrink-0 text-[#15803d]" strokeWidth={2.6} aria-hidden />
+              <span>{line}</span>
+            </li>
+          ))}
+        </ul>
+      </div>
+
+      <div className="mx-3 mt-4 rounded-[16px] bg-[#f3efff] px-3 pb-3.5 pt-3 xl:px-4">
+        <h4 className="text-[14px] leading-snug text-[color:var(--dx-ink-2)]">
+          <span className="block text-[21px] font-semibold leading-tight tracking-[-0.03em] tabular-nums text-[color:var(--dx-violet-ink)]">
+            {facts.credits} credits
+          </span>
+          a month, {facts.creditsFor}
+        </h4>
+        <p className="mt-2.5 text-[13px] text-[color:var(--dx-ink-3)]">Spend them on any mix, e.g.</p>
+        <ul className="mt-1 list-disc space-y-1 pl-4 text-[14px] leading-snug text-[color:var(--dx-ink)] marker:text-[color:var(--dx-violet)]">
+          {facts.examples.map((example, index) => (
+            <li key={example}>
+              <span key={full.withAds ? "ads" : "full"} className="dx-rate-pop inline-block tabular-nums">
+                {example}
+                {index < facts.examples.length - 1 ? ", or" : ""}
+              </span>
+            </li>
+          ))}
+        </ul>
+      </div>
 
       <div className="flex flex-col justify-end px-5 pb-5 pt-5 sm:px-5 sm:pb-5 sm:pt-5">
         <a
@@ -458,7 +386,7 @@ function Faq({ pricing }: { pricing: LivePricing }) {
     },
     {
       q: `Who gets the Free plan of ${BRAND.CLOUD_NAME}?`,
-      a: `Anyone with a GitHub account. If it is under ${FREE_RULES.githubMinAgeDays} days old, add a card to start now (it is not charged). Free comes with ${formatCount(full.credits(FREE_PLAN.hours))} credits a month and ${cloudComputersPhrase(FREE_PLAN.computerLimit)}.`,
+      a: `Anyone with a GitHub account. If it is under ${FREE_RULES.githubMinAgeDays} days old, add a card to start now (it is not charged). Free comes with ${formatCount(full.credits(FREE_PLAN.hours))} credits a month.`,
     },
     {
       q: "Where are ads and Free Models available?",
@@ -473,6 +401,10 @@ function Faq({ pricing }: { pricing: LivePricing }) {
     {
       q: "What happens at 0 credits?",
       a: `On Free, work that uses credits pauses until your credits reset next month — nothing is charged. On paid plans, Small Linux never uses credits, and you can turn on extra credits (${full.extraPrice(paid) ?? "at the plan's rate"}).`,
+    },
+    {
+      q: "How many cloud computers can I have?",
+      a: `${PRICING_PLANS.map((plan) => `${plan.name} ${plan.computerLimit}`).join(", ")} at a time, awake or asleep. Lanes and chats are unlimited: free up a lane's computer and the lane keeps its chats, then gets a new computer the next time you send a message there.`,
     },
     {
       q: "What happens to machines I stop using?",

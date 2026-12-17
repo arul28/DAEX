@@ -9,7 +9,7 @@
  * - `start`: the account has no computer yet, of its own or in ADE Cloud.
  *   It offers both ways in, the browser first because it needs no install:
  *   ADE on the web with an ADE Cloud computer (free: the free plan has
- *   unlimited Small computers, `CLOUD_SMALL_UNLIMITED_SENTENCE`), or the
+ *   unlimited Small Linux hours, `CLOUD_SMALL_UNLIMITED_SENTENCE`), or the
  *   desktop app on the person's own computer.
  * - `first_chat`: a computer is signed in (its own, or an ADE Cloud one).
  *   The first two steps show as done and the email is about the chat.
@@ -369,7 +369,7 @@ function startBody(): Body {
     {
       title: "In your browser",
       // The free plan's offer (Pricing v2): Small computers never use hours.
-      body: "Nothing to install. Runs free on DAEX Cloud, with unlimited Small computers. Works from your phone too.",
+      body: "Nothing to install. Runs free on DAEX Cloud, with unlimited Small Linux hours. Works from your phone too.",
       label: "Start in the browser",
       url: WEB_APP_URL,
       primary: true,
