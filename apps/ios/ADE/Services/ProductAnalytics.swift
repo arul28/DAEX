@@ -134,8 +134,10 @@ enum ADEAnalyticsInviteAction: String, CaseIterable {
 
 /// The invite funnel's outcomes. Never a code, a link, an email or the friend.
 enum ADEAnalyticsInviteOutcome {
-  static let refusalReasons = ["invalid_code", "unknown_code", "own_code", "already_referred", "too_late", "mutual", "rate_limited", "unavailable"]
-  static let allowed: Set<String> = Set(["from_dashboard", "shared_from_dashboard", "accepted"] + refusalReasons.map { "refused_\($0)" })
+  static let refusalReasons = ["invalid_code", "unknown_code", "own_code", "already_referred", "too_late", "mutual", "rate_limited", "unavailable", "code_used", "code_ended", "code_used_up", "computer_used"]
+  /// `_at_sign_in`: the code held at sign-in, entered right after it.
+  static let allowed: Set<String> = Set(["from_dashboard", "shared_from_dashboard", "accepted", "accepted_at_sign_in"]
+    + refusalReasons.flatMap { ["refused_\($0)", "refused_at_sign_in_\($0)"] })
 }
 
 enum ADEAnalyticsOutcome: String, CaseIterable {

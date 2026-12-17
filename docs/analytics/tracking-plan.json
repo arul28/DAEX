@@ -1056,6 +1056,23 @@
       ]
     },
     {
+      "name": "ade_cloud_promo_code",
+      "platforms": [
+        "server"
+      ],
+      "owner": "apps/account-directory/src/cloud/analytics.ts",
+      "source": "server",
+      "purpose": "One step of a DAEX Cloud promo code: redeemed (accepted), refused, paid (its credits landed on the first DAEX Cloud use) or payout_refused. promo_code is only ever a code DAEX made; text a person typed that isn't one is never sent, nor an email.",
+      "properties": [
+        "client",
+        "step",
+        "promo_code",
+        "credits_milli",
+        "reason",
+        "via"
+      ]
+    },
+    {
       "name": "ade_cloud_free_plan",
       "platforms": [
         "server"

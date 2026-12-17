@@ -48,6 +48,7 @@ import { captureCloudPhone, type CloudWaitUntil } from "./analytics";
 import { freeCapRefuses } from "./costReport";
 import { readComputerSignal, settleFreePlanComputer } from "./freePlan";
 import { settleFreePlanGithub } from "./freePlanGithub";
+import { payPromoQuietly } from "./promoCodes";
 import {
   CLOUD_DELETED_ACCOUNT_PREFIX,
   CLOUD_PATHS,
@@ -796,6 +797,8 @@ type PhoneContext = {
   slot: string;
   label: string | null;
   usage: PhoneUsage;
+  /** What `usage` was counted with (the live phone's own rate, or a new one's), to count it again after a payment. */
+  credits: PhoneCredits;
   /** The account's live phone in `slot` as its provider answers it now, or null. */
   live: { session: PhoneSession; stopNotice: unknown; createdAt: number; stopAt: number | null; maxEndAt: number | null; where: PhoneWhere; personAt: number | null } | null;
   /** The account's newest phone, live or not: a new start's idempotency key names it. */
@@ -900,6 +903,7 @@ async function phoneContext(
     slot,
     label,
     usage: phoneUsageOf(account, rows, now, credits),
+    credits,
     live,
     lastPhoneId: newestId,
     liveRowId: unreadLiveRowId,
@@ -2338,6 +2342,10 @@ async function startPhone(
       }, session.id, now);
     }
   }
+  // An iPhone is a first DAEX Cloud use too: an accepted promo code's credits land now.
+  const usage = (await payPromoQuietly(env, userId, { now, waitUntil })) === "paid"
+    ? phoneUsageOf(await loadAccount(env, userId, now), context.rows, now, context.credits)
+    : context.usage;
   // If reusing an already-running session under a spend cap, tighten ONLY when its remaining time exceeds the
   // allowed daily budget (never double-counting or shortening an already-capped live session on reattach).
   if (reused && session && (body.maxMinutes !== undefined || dailyCapMinutes !== null)) {
@@ -2367,7 +2375,7 @@ async function startPhone(
   }
   const drive = await PHONE_PROVIDERS[provider].startAnswer(env, session, userId, now);
   if (drive instanceof Response) return drive;
-  return json({ phone: summaryOfSession(session, null, null, slot), reused, token: drive.token, minutes: minutesOf(context.usage), apiBase: drive.apiBase, provider } satisfies CloudPhoneStart);
+  return json({ phone: summaryOfSession(session, null, null, slot), reused, token: drive.token, minutes: minutesOf(usage), apiBase: drive.apiBase, provider } satisfies CloudPhoneStart);
 }
 
 /**

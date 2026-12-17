@@ -717,7 +717,7 @@ account bearer. The plan rules, hours, disk and cleanups are in
 | `/cloud/instances/:id/messages…`, `/cloud/chats…`, `/cloud/sessions…`, `/cloud/git…`, `/cloud/mentions…`, `/cloud/capsules…`, `/cloud/backups…`, `/cloud/projects/overview` | [Saved copies](#saved-chats-and-other-saved-copies) and [the queue](#the-message-queue-of-an-existing-chat-or-cli) |
 | `/cloud/launches…`, `/cloud/sign-ins…`, `/cloud/models` | [Launches](#launches-from-the-web-and-the-phone) |
 | `POST /cloud/billing/{checkout,portal,extra-hours,plan-cleanup,free-unlock}` | [Payments](#payments) |
-| `GET /cloud/referrals`, `POST /cloud/referrals/redeem` | Referral summary and invite redeem (entering the code the account already has answers `accepted` and writes nothing) |
+| `GET /cloud/referrals`, `POST /cloud/referrals/redeem` | Referral summary and code redeem: a friend's invite or a promo code, one per account (entering the code the account already has answers `accepted` and writes nothing) |
 | `GET /cloud/lanes/without-computer`, `POST /cloud/projects/computers/delete`, `/cloud/automations…` | Kept lanes, a project's computers (with `dryRun`), automations whose home is ADE Cloud |
 
 - `cloud_computers` records each computer's owner. A call for another
@@ -1009,6 +1009,14 @@ least 30 days old, one free plan per GitHub account).
   in force, so `hours` reaches it too; `phone` sets the account's place on
   the iPhone beta list.
   Every change goes to `cloud_owner_log`.
+- **Promo codes.** `POST /cloud/owner/promo` `{ code?, credits?, enabled?, maxUses? }`
+  (`scripts/cloud-owner.mjs promo`): makes a code or changes its amount, its
+  switch or its cap, and lists every code with its uses. No deploy. Don't make
+  a code that another one starts with (`FREE` beside `FREECLOUD`): the sign-in
+  box takes a valid code as soon as typing pauses. Before a rollback to a
+  Worker from before 0127, switch every code off. That Worker's account
+  deletions leave the promo rows, so once the new one is back, run the
+  deletion again for each account that has a promo row and a `deleted_at`.
 - **The iPhone beta list.** `POST /cloud/owner/phone-beta` `{ "email": "…" }`
   or `{ "userId": "user_…" }` adds an account (an email is looked up in Clerk
   once; the row keeps the id, and the address for the owner's reading). An
@@ -1723,7 +1731,8 @@ the account (`accountErasure.ts`: lane shares, the getting-started email,
 projects, the GitHub App grant, then `cloud/accountDeletion.ts`, which ends
 with the push relay's purge). The machine list and the computers' logs go too
 (`forgetDeletedAccountComputers`). Some rows stay under the one-way hash
-`deleted:<sha256>`: the anti-abuse claims, blocks and referrals, and the
+`deleted:<sha256>`: the anti-abuse claims, blocks, referrals and paid promo
+codes (with the hashes of the computers the account was seen on), and the
 computers' usage and cost rows for the cost report. The `cloud_accounts` row
 stays under the account ID, marked deleted, so the minute cron deletes a
 computer whose create was still running.

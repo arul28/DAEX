@@ -52,9 +52,11 @@ import type {
   CloudFreeUnlockResult,
   CloudInviteRedeemResult,
   CloudInviteRefusalReason,
+  CloudPromoUse,
   CloudReferralSummary,
 } from "../../../account-directory/src/cloud/contract";
 import { BRAND } from "./brand";
+import { promoRewardWords, type PromoRewardWords } from "./promoReward";
 import { displayLegacyDefaultName } from "./legacyDefaultNames";
 export {
   CLOUD_ALWAYS_ALLOW_MAX_RULES,
@@ -67,11 +69,12 @@ export {
   cloudFreePlanRefusedSentence,
   formatCloudFreeGithubDay,
   cloudInviteLink,
+  parseCloudCode,
   parseCloudInviteCode,
 } from "../../../account-directory/src/cloud/contract";
 /** A running DAEX Cloud Mac's screen (`POST /cloud/instances/:id/mac-view`); a server-made link for this account alone. */
 export type { CloudMacViewLink, CloudMacViewRequest } from "../../../account-directory/src/cloud/contract";
-export type { CloudEarnedHours, CloudFreePlan, CloudFreePlanGithub, CloudFreePlanGithubState, CloudFreePlanState, CloudFreeUnlockResult, CloudInviteRedeemResult, CloudInviteRefusalReason, CloudReferralSummary, CloudSustainedCpuReport };
+export type { CloudEarnedHours, CloudFreePlan, CloudFreePlanGithub, CloudFreePlanGithubState, CloudFreePlanState, CloudFreeUnlockResult, CloudInviteRedeemResult, CloudInviteRefusalReason, CloudPromoUse, CloudReferralSummary, CloudSustainedCpuReport };
 /** Sponsored cards on Free-plan ADE Cloud chats (`gravity.ts`): the account server decides every one. */
 export type {
   CloudSponsoredAd,
@@ -1264,6 +1267,7 @@ export function readCloudReferralSummary(value: unknown): CloudReferralSummary |
   if (!value || typeof value !== "object") return null;
   const raw = value as Record<string, unknown>;
   if (typeof raw.code !== "string" || !raw.code || typeof raw.link !== "string") return null;
+  const promo = readCloudPromoUse(raw.promo);
   const referredState = raw.referredState === "pending" || raw.referredState === "rewarded" || raw.referredState === "refused" ? raw.referredState : null;
   return {
     code: raw.code,
@@ -1278,8 +1282,22 @@ export function readCloudReferralSummary(value: unknown): CloudReferralSummary |
     enterCodeUntil: typeof raw.enterCodeUntil === "number" ? raw.enterCodeUntil : null,
     hasReferrer: raw.hasReferrer === true,
     referredState,
+    promo,
   };
 }
+
+/** The promo code the account used, or null (none, or an older server). */
+function readCloudPromoUse(value: unknown): CloudPromoUse | null {
+  if (!value || typeof value !== "object") return null;
+  const raw = value as Record<string, unknown>;
+  if (typeof raw.code !== "string" || !raw.code) return null;
+  if (raw.state !== "pending" && raw.state !== "paid" && raw.state !== "refused") return null;
+  return { code: raw.code, milli: finite(raw.milli), state: raw.state };
+}
+
+/** What a promo code did: its reward, or one line on why it can't pay. `credits` is its amount as the account's app shows it ("300"). */
+export const cloudPromoNotice = (promo: CloudPromoUse, credits: string): PromoRewardWords =>
+  promo.state === "refused" ? { title: "This computer already got free credits", when: null } : promoRewardWords(credits, promo.state === "paid");
 
 /** `POST /cloud/referrals/redeem`'s answer when it took the invite, or null when the answer isn't one. */
 export function readCloudInviteRedeemResult(value: unknown): CloudInviteRedeemResult | null {

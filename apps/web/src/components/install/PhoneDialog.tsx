@@ -14,6 +14,7 @@ import {
   MARKETING_FEATURES,
 } from "../../lib/marketingAnalytics";
 import { BRAND } from "../../../../desktop/src/shared/brand";
+import { useKeptPromo } from "../../lib/promoCode";
 import { cloudInviteLink } from "../../../../account-directory/src/cloud/inviteCode";
 
 export type PhoneKind = "ios" | "android";
@@ -91,6 +92,7 @@ export function PhoneDialog({
   onClose: () => void;
   onDesktop: () => void;
 }) {
+  const promo = useKeptPromo();
   const reduceMotion = useReducedMotion() ?? true;
   const panelRef = useRef<HTMLDivElement | null>(null);
   const titleId = `phone-dialog-${kind}`;
@@ -138,10 +140,10 @@ export function PhoneDialog({
     [onClose],
   );
 
-  // The page to open on a computer: the invite link, else this site's address (never a query or fragment).
+  // The page to open on a computer: the invite link, else this site's address, with only a kept promo code on it.
   const pageLink = inviteCode
     ? cloudInviteLink(inviteCode)
-    : typeof window === "undefined" ? "https://daex.dev" : `${window.location.origin}/`;
+    : typeof window === "undefined" ? "https://daex.dev" : `${window.location.origin}/${promo ? `?code=${promo.code}` : ""}`;
   const webApp = (
     <Choice
       href={inviteCode ? `${LINKS.webClient}/?invite=${encodeURIComponent(inviteCode)}` : LINKS.webClient}

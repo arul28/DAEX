@@ -254,7 +254,7 @@ With nobody there you cannot change a size: ask with `daex cloud resize --reques
 Out of memory on a Linux cloud computer (a DAEX note says its memory guard stopped a process; "Killed" or exit 137 alone can be a timeout): don't narrow the check; run `daex cloud resize --request --size <next size> --reason "<what ran out of memory>"` (Small → Medium; 8 GB → X-Large).
 On X-Large there is no bigger size: use less memory and tell the person.
 A cloud Mac has one fixed size: use less memory and tell the person.
-`daex cloud invite --text` shows the person's invite link, friends joined and credits earned. Only the person enters a friend's invite, in Settings › Account.
+`daex cloud invite --text` shows the person's invite link, friends joined and credits earned. Only the person enters a friend's invite or a promo code (one per account), in Settings › Account.
 
 Cloud computers update themselves when idle or asleep, never while work runs.
 `daex cloud status` shows each one's `update` (image, channel, target, state).

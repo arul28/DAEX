@@ -1873,6 +1873,51 @@ All server-enforced (`referrals.ts`, `freePlan.ts`, `freePlanGithub.ts`).
   on DAEX Cloud; cap 10; refused when the two shared a computer. Redeeming is
   user-only. The same code again on the same account answers `accepted` and
   writes nothing, so a retry after a lost answer is safe.
+- **Promo codes** (`promoCodes.ts`, migration 0127): one per ad, each giving bonus
+  credits (`cloud_promo_codes`: amount, on/off switch, optional cap; changed with
+  `scripts/cloud-owner.mjs promo`, no deploy). Entered in the same box and
+  through the same route as an invite; `parseCloudCode` tells the two apart by
+  shape, so no promo code may look like an invite code.
+  - One code per account: an invite or a promo code, first accepted wins. The
+    inserts check each other's table, so two requests at once can't save both.
+  - Within 30 days of making the account, as for invites. For both, when the
+    sign-up date can't be read (`readableAccountCreatedAt`), the server answers
+    503 and the app keeps the code for later.
+  - Accepted is `pending`; the credits land when DAEX Cloud is first used (a
+    computer or Mac that was made, a DAEX Cloud iPhone session, or a saved cloud
+    chat), as one `cloud_earned_hours` grant with reason `promo_code`. The
+    payment is one batch under a token, so retries and two first uses pay once.
+    Every account read pays one that is due but was missed.
+  - A computer pays for one account only (`cloud_promo_computers`, the
+    HMAC of `x-ade-computer`), also after that account is deleted: each one the
+    paid account was seen on by then, and each it is first seen on later. The web app
+    and the iPhone send no computer id: there only the free plan's GitHub
+    rules limit repeat accounts.
+  - Switching a code off or reaching its cap stops new uses; an accepted
+    code still pays.
+  - Typing a code (`AccountCode`, `CloudAccountCode` on iPhone) starts as one
+    quiet line, "Have a promo code?", under the DAEX Cloud plan card and in
+    Settings › Account; it opens a small field in place. It shows only while
+    `canEnterCode` is true: no code of either kind yet, under 30 days old by a
+    sign-up date that could be read, and on no computer that already gave
+    another account credits. A refusal no other code can get past takes the
+    line away and leaves the reason.
+  - It is said once: while a page shows where the code stands in view (the
+    card, or the bonus credits line once paid), the same toast stays away or
+    closes (`promoInView.ts`; `PromoInView` on iPhone).
+  - Every surface says it in at most two short lines (`promoRewardWords`,
+    `PromoRewardWords` on iPhone): "300 free credits" with the code, "Added on
+    your first cloud use"; once paid, only "300 free credits added". Before
+    sign-in the amount comes from the public `GET /invites/<CODE>`.
+- **Promo code from an ad's link** (`https://daex.dev/ios-apps?code=SHIPIOS`): the
+  site keeps it 30 days (`apps/web/src/lib/promoCode.ts`), adds `invite=<CODE>` to
+  links into the web app, and `daex.dev/continue` adds it to a desktop or CLI
+  sign-in. A new account carries it in Clerk's sign-up metadata
+  (`daex_signup_code`), and the `user.created` webhook redeems it, so it is not
+  lost when the browser and the desktop app are separate. A code typed on
+  the desktop sign-in goes along too and wins over the link's. An
+  existing account that signs in on desktop this way does not get the
+  link's code; it can type it.
 - **Invite through sign-up**: every sign-in screen (desktop gate, web app,
   iPhone sheet) has an invite box. It fills from the web app's `?invite=`, an
   explicit Paste click on desktop (never reading the clipboard on focus),

@@ -47,6 +47,14 @@ Accounts (an email, or a Clerk user id that starts with user_):
                                          resolve or reopen matching reports, optionally restricted to older reports
   ledger-delete <user_id>                delete all stored ledger entries for one Clerk user id
 
+Promo codes (apps/account-directory/src/cloud/promoCodes.ts; one per ad, each gives bonus DAEX Cloud credits):
+  promo                                  every code: its credits, on or off, its cap, and its uses (waiting for
+                                         a first DAEX Cloud use, paid, refused)
+  promo <CODE> [--credits N] [--max-uses N|none]
+                                         makes a code (needs --credits, as the app shows them) or changes one.
+                                         A new amount changes new uses only; a code already accepted keeps its own
+  promo <CODE> <on|off>                  off stops new uses at once; a code already accepted still pays
+
   Options for act-as and limits: --days N (how long the test lasts, default 7, at most 90),
   --note "why" (kept in the change log).
 
@@ -126,6 +134,7 @@ const COMMAND_OPTIONS = {
   winback: ["confirm"],
   "launch-live": ["confirm", "ph-link", "offset"],
   ledger: ["note"],
+  promo: ["credits", "max-uses"],
   "ledger-pull": ["days", "since", "category", "status", "source", "severity", "provider", "os", "account", "limit", "all", "json", "include-resolved"],
   "ledger-resolve": ["key", "entry", "before", "note", "reopen"],
 };
@@ -295,6 +304,30 @@ switch (command) {
     console.log(`Switch mac_computers in force: ${list.mode}`);
     console.table(list.users.map((user) => ({ user: user.user_id, email: user.email ?? "-", added: new Date(user.added_at).toISOString() })));
     if (list.pending.length) console.table(list.pending.map((entry) => ({ waiting: entry.email, added: new Date(entry.added_at).toISOString() })));
+    break;
+  }
+  case "promo": {
+    if (rest[1] !== undefined && !["on", "off"].includes(rest[1])) fail(`promo takes a code, then on or off.\n\n${USAGE}`);
+    const credits = whole("credits", options.credits);
+    if (credits === null) fail("--credits is a whole number.");
+    const maxUses = whole("max-uses", options["max-uses"]);
+    const change = {
+      ...(credits !== undefined ? { credits } : {}),
+      ...(maxUses !== undefined ? { maxUses } : {}),
+      ...(rest[1] ? { enabled: rest[1] === "on" } : {}),
+    };
+    if (!rest[0] && Object.keys(change).length) fail(`Name the code to change.\n\n${USAGE}`);
+    if (rest[0] && !Object.keys(change).length) fail(`Say what to change on ${rest[0]}: on, off, --credits or --max-uses.\n\n${USAGE}`);
+    const { codes } = await call("promo", rest[0] ? { code: rest[0], ...change } : {});
+    console.table(codes.map((code) => ({
+      code: code.code,
+      credits: code.credits,
+      on: code.enabled ? "on" : "off",
+      "max uses": code.maxUses ?? "no cap",
+      waiting: code.waiting,
+      paid: code.paid,
+      refused: code.refused,
+    })));
     break;
   }
   case "reset":

@@ -175,6 +175,11 @@ export async function deleteCloudAccount(
     env.DB.prepare("update cloud_earned_hours set user_id = ? where user_id = ?").bind(gone, userId),
     // A referral grant's reference is the friend's account.
     env.DB.prepare(`update cloud_earned_hours set reference = ? where reference = ? and reason in ('${CLOUD_REFERRAL_REFERRER_REASON}', '${CLOUD_REFERRAL_FRIEND_REASON}')`).bind(gone, userId),
+    // Promo codes (`promoCodes.ts`): a code not paid yet goes with the account, which frees its use under the cap. A paid
+    // one and the computers it paid on stay under the hash, so a re-made account on the same computer isn't paid again.
+    env.DB.prepare("delete from cloud_promo_redemptions where user_id = ? and state <> 'paid'").bind(userId),
+    env.DB.prepare("update cloud_promo_redemptions set user_id = ? where user_id = ?").bind(gone, userId),
+    env.DB.prepare("update cloud_promo_computers set user_id = ? where user_id = ?").bind(gone, userId),
     // Keep computer_hash on survey reward claims so deleting and recreating an account cannot re-claim on the same computer.
     env.DB.prepare("update cloud_survey_rewards set user_id = ? where user_id = ?").bind(gone, userId),
   ]);

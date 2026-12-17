@@ -1978,7 +1978,7 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
      */
     async invite_redeem(rawArgs?: unknown): Promise<CloudInviteRedeemOutcome> {
       const code = text(record(rawArgs), "code");
-      if (!code) throw new Error("Pass the invite link or its 8-character code.");
+      if (!code) throw new Error("Pass an invite link, or an invite or promo code.");
       return await deps.machines.redeemInvite(code);
     },
 

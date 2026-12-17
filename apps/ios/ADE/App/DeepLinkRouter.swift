@@ -294,8 +294,11 @@ final class DeepLinkRouter {
         if AccountService.shared.isSignedIn {
           SyncService.shared?.openedInviteCode = code
           SyncService.shared?.presentSettings(.account)
+        } else if PendingInvite.isPromo(code), let held = SyncService.shared?.pendingInviteCode, !PendingInvite.isPromo(held) {
+          // An ad's code in a link never replaces a friend's invite already held.
         } else {
           SyncService.shared?.pendingInviteCode = code
+          PendingInvite.fromLink.send(code)
         }
       }
     case "settings":

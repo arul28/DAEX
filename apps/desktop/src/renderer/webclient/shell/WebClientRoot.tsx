@@ -24,6 +24,8 @@ import { WebMachineSessionManager } from "../workspace/WebMachineSessionManager"
 import { mergeWebMachines, relayMachineKeyFromUrl, webMachineCatalogKeys } from "../workspace/webWorkspaceModel";
 import { machineCatalogKey } from "../workspace/machineIdentity";
 import { createAccountNamespace } from "../adapter/account";
+import { pendingPromoCode } from "../../lib/pendingInvite";
+import { parseCloudCode } from "../../../../../account-directory/src/cloud/inviteCode";
 import type { ClerkSignInSetup } from "../account/useClerkSignIn";
 import { WEB_CLIENT_SIGN_IN_PATH, WEB_CLIENT_SIGN_IN_RETURN_PATH } from "../../../shared/webClientUrl";
 import { parseOpenTarget, parseWebPath } from "./webRoutes";
@@ -185,6 +187,7 @@ function webClerkSignInSetup(accountClient: BrowserAccountClient, resumeOAuth: b
     landingUrl,
     signupOrigin: {
       surface: "web_client",
+      promoCode: pendingPromoCode,
       source: webSignupSource(),
       entry: webSignupEntry(),
       attribution: webSignupAttribution(),
@@ -862,13 +865,15 @@ export function WebClientRoot({
           });
           // `?surface=` goes along to Google, GitHub or Apple and back, where a new account is made.
           const handoffSurface = handoffSignupSurface(window.location.search);
+          const handoffCode = parseCloudCode(new URLSearchParams(window.location.search).get("invite"));
+          const handoffPromo = handoffCode?.kind === "promo" ? handoffCode.code : null;
           const setup: ClerkSignInSetup | undefined = handoffFapiBase
             ? {
                 fapiBase: handoffFapiBase,
                 fresh: handoff.fresh,
-                oauthReturnUrl: `${window.location.origin}${WEB_CLIENT_SIGN_IN_RETURN_PATH}?continue=${encodeURIComponent(handoff.continueUrl)}${handoffSurface ? `&surface=${handoffSurface}` : ""}`,
+                oauthReturnUrl: `${window.location.origin}${WEB_CLIENT_SIGN_IN_RETURN_PATH}?continue=${encodeURIComponent(handoff.continueUrl)}${handoffSurface ? `&surface=${handoffSurface}` : ""}${handoffPromo ? `&invite=${handoffPromo}` : ""}`,
                 resumeOAuth: path === WEB_CLIENT_SIGN_IN_RETURN_PATH,
-                ...(handoffSurface ? { signupOrigin: { surface: handoffSurface, source: webSignupSource(), entry: webSignupEntry(), attribution: webSignupAttribution() } } : {}),
+                ...(handoffSurface ? { signupOrigin: { surface: handoffSurface, promoCode: () => handoffPromo, source: webSignupSource(), entry: webSignupEntry(), attribution: webSignupAttribution() } } : {}),
                 finish: (decorate) => {
                   window.location.assign(decorate(handoff.continueUrl));
                 },
@@ -877,7 +882,7 @@ export function WebClientRoot({
           setPhase({
             kind: "signed-out",
             SignIn: function ComputerSignIn() {
-              return <WebSignInScreen clerk={setup} subtitle={`Sign in to finish setting up ${BRAND.NAME} on your computer.`} />;
+              return <WebSignInScreen clerk={setup} subtitle={`Sign in to finish setting up ${BRAND.NAME} on your computer.`} promoCode={handoffPromo} />;
             },
           });
           return;

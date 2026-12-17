@@ -1849,6 +1849,8 @@ export const SETTINGS_ENTRIES: readonly SettingEntry[] = [
       "cloud", "machine", "box", "vm", "linux", "sandbox", "ade cloud",
       // The machines themselves live in Your computers; the page header opens it.
       "sleep", "wake", "resize", "back up", "backup", "delete box", "hours", "credits", "plan", "extra hours", "extra credits", "billing", "suspended",
+      // The code line is at the top of the page, under the plan.
+      "promo code", "promo", "coupon", "redeem code", "bonus credits",
     ],
     tab: "ade-cloud",
     anchor: "cloud-connection",
@@ -1897,7 +1899,7 @@ export const SETTINGS_ENTRIES: readonly SettingEntry[] = [
     keywords: ["invite", "invite friends", "referral", "refer", "free hours", "free credits", "invite code", "earn hours", "earn credits"],
     tab: "ade-cloud",
     anchor: "cloud-invite",
-    // The account's invite link and code box; the Work sidebar's invite pill lands here.
+    // The account's invite link; the Work sidebar's invite pill lands here.
     scope: "account",
     web: "account",
     group: `${BRAND.CLOUD_NAME}`,

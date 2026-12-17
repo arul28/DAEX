@@ -26,6 +26,7 @@ import { ROW_ID, UNREADABLE_REQUEST_MESSAGE, fail, json, pageCursorOf, pageCurso
 import { inList, projectKeysOf } from "./repositoryAddresses";
 import { lastLaneSizeIds, type PreloadedKeptLanes } from "./lanesWithoutComputer";
 import { macReaches } from "./macSwitch";
+import { payPromoQuietly } from "./promoCodes";
 import { rewardAfterCloudChat } from "./referrals";
 import { captureCloudSafety, type CloudWaitUntil } from "./analytics";
 import { drainPages, logCloud, moveQueuedMessagesStatement, ownMachineMoveTarget, ownedComputer, warnCloud, type CloudEnv } from "./store";
@@ -383,6 +384,7 @@ async function handlePutPart(request: Request, env: CloudEnv, userId: string, ma
   // first, so a reward that failed is retried by the next save; with nothing pending that is
   // one primary-key read. Never fails the save.
   await rewardAfterCloudChat(env, userId, now);
+  await payPromoQuietly(env, userId, { now, waitUntil });
   await noteFirstCloudChat(env, userId, now, waitUntil);
   return json({ ok: true, lastSeq: row.lastSeq } satisfies CloudChatPartResponse);
 }

@@ -1,0 +1,112 @@
+/* A promo code's reward (`PromoReward.tsx`). The host sets `--reward-accent`,
+   `--reward-text` and `--reward-text-2` from its own tokens. */
+.ade-reward {
+  --_accent: var(--reward-accent, var(--color-accent));
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  padding: 14px;
+  border: 1px solid color-mix(in srgb, var(--_accent) 36%, transparent);
+  border-radius: 14px;
+  background: color-mix(in srgb, var(--_accent) 10%, transparent);
+  color: var(--reward-text, var(--color-fg));
+  text-align: left;
+}
+
+.ade-reward-tile {
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: 42px;
+  height: 42px;
+  border-radius: 11px;
+  background: color-mix(in srgb, var(--_accent) 20%, transparent);
+  color: var(--_accent);
+}
+
+/* The gift lands once, when the code is accepted. */
+html:not([data-motion="reduced"]) .ade-reward-tile { animation: ade-reward-land 420ms cubic-bezier(.2, 1.4, .4, 1); }
+@keyframes ade-reward-land { from { transform: translateY(-8px) rotate(-8deg) scale(.8); } }
+@media (prefers-reduced-motion: reduce) { html .ade-reward .ade-reward-tile { animation: none; } }
+
+.ade-reward-body { min-width: 0; flex: 1; }
+.ade-reward-head { display: flex; align-items: center; gap: 10px; }
+.ade-reward-head strong { flex: none; font-size: 17px; font-weight: 700; line-height: 1.25; letter-spacing: -0.015em; white-space: nowrap; }
+
+/* The code as a coupon stub, here and beside a toast's title. A very long code is cut, never wrapped. */
+.ade-reward-code {
+  display: inline-block;
+  overflow: hidden;
+  min-width: 0;
+  max-width: 100%;
+  padding: 1px 7px;
+  border: 1px dashed color-mix(in srgb, var(--_accent, var(--color-accent)) 60%, transparent);
+  border-radius: 6px;
+  color: var(--_accent, var(--color-accent));
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font: 600 11px/1.5 var(--font-mono);
+}
+
+.ade-reward-body p { margin: 4px 0 0; font-size: 12.5px; line-height: 1.4; color: var(--reward-text-2, var(--color-muted-fg)); }
+
+.ade-reward-remove {
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  margin: 0 -6px 0 -8px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--reward-text-2, var(--color-muted-fg));
+  cursor: pointer;
+  -webkit-app-region: no-drag;
+}
+.ade-reward-remove:hover { background: color-mix(in srgb, var(--_accent) 16%, transparent); color: var(--reward-text, var(--color-fg)); }
+/* An account's code (`AccountCode`): a quiet link, the field it opens beside it (under it when narrow), then the gift. */
+.ade-code {
+  --reward-accent: var(--adec-lamp-text);
+  --reward-text-2: var(--kit-text-2, var(--color-muted-fg));
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  gap: 4px 12px;
+  min-width: 0;
+}
+.ade-code .ade-reward { width: fit-content; max-width: 100%; padding-right: 20px; }
+.ade-code-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 30px;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--kit-text-3);
+  font: inherit;
+  font-size: 12.5px;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.ade-code-link:hover { color: var(--color-fg); }
+.ade-code-link:hover span { text-decoration: underline; text-underline-offset: 2px; }
+/* Beside the link while a usable field fits, else under it. */
+.ade-code form { flex: 1 1 250px; min-width: 0; }
+.ade-code-row { display: flex; align-items: center; gap: 6px; }
+.ade-code-row .kit-input { flex: 0 1 240px; width: 240px; min-width: 0; height: 30px; font-family: var(--font-mono); }
+.ade-code-row button { flex: none; }
+/* The line under it says what is wrong; the field stays calm. */
+.ade-code-row .kit-input[aria-invalid="true"]:not(:focus) { border-color: color-mix(in srgb, var(--color-fg) 12%, transparent); }
+.ade-code-error { margin: 4px 0 0; font-size: 12px; line-height: 1.4; color: color-mix(in srgb, var(--kit-crit) 72%, var(--color-fg)); }
+/* Narrow phones: less room round the same two lines, so the code stays whole. */
+@media (max-width: 400px) {
+  .ade-reward { gap: 10px; padding: 12px 10px; }
+  .ade-reward-tile { width: 32px; height: 32px; }
+  .ade-reward-head { gap: 7px; }
+  .ade-reward-head strong { font-size: 16px; }
+  .ade-reward-code { padding-inline: 5px; }
+}
+@media (pointer: coarse) { .ade-reward-remove { width: 44px; height: 44px; margin: -6px -10px -6px -12px; } }

@@ -9,6 +9,7 @@ import {
   type BrowserAccountState,
 } from "../account/client";
 import { BRAND } from "../../../shared/brand";
+import { lookUpPromoOffer } from "../../../shared/promoReward";
 
 function loginStatus(state: BrowserAccountState): "pending" | "signed_in" | "expired" {
   if (browserAccountIsSignedIn(state)) return "signed_in";
@@ -81,6 +82,7 @@ export function createAccountNamespace(
       authStatus: browserAccountStatus(accountClient.getSnapshot()),
     }),
     cancelDeviceLogin: async () => browserAccountStatus(accountClient.getSnapshot()),
+    promoOffer: async (code: string) => await lookUpPromoOffer(accountClient.getDirectoryBaseUrl(), code),
     signOut: async () => browserAccountStatus(await accountClient.signOut()),
     // This browser's own account session deletes the account, then signs out.
     deleteAccount: async () => browserAccountStatus(await accountClient.deleteAccount()),

@@ -256,6 +256,7 @@ import type {
   AdeAccountThisComputerRemovalResult,
   MachineConnectionRoutes,
 } from "../shared/types/account";
+import type { PromoOffer } from "../shared/promoReward";
 import type {
   AdeCleanupResult,
   AdeProjectEvent,
@@ -5644,6 +5645,8 @@ declare global {
         startDeviceLogin: () => Promise<AdeAccountDeviceLoginStart>;
         pollDeviceLogin: (args: { sessionId: string }) => Promise<AdeAccountDeviceLoginPoll>;
         cancelDeviceLogin: (args: { sessionId: string }) => Promise<AdeAccountStatus>;
+        /** What a promo code gives a new account, for the sign-in card: a public lookup, no sign-in. Never rejects for a bad answer. */
+        promoOffer?: (code: string) => Promise<PromoOffer>;
         signOut: () => Promise<AdeAccountStatus>;
         /**
          * Deletes the signed-in ADE account (computers, saved chats, vault,

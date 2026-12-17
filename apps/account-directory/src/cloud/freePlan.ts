@@ -7,6 +7,7 @@ import {
   type CloudFreePlan,
 } from "./contract";
 import { CLOUD_PLANS, FREE_INCLUDED_MILLI } from "./plans";
+import { keepPaidPromoComputer } from "./promoCodes";
 import { PAID_RULES_SQL, accountRules, isProduction, logCloud, reportCloudFailure, shownRulesOf, type AccountRow, type CloudEnv } from "./store";
 
 /**
@@ -232,10 +233,13 @@ async function settle(env: CloudEnv, account: AccountRow, signal: CloudComputerS
   const hash = await serverComputerHash(env, signal.clientHash);
   let view = await readClaims(env, account.user_id, hash);
   if (!view.seen) {
-    await env.DB.prepare(`
-      insert into cloud_account_computers (user_id, computer_hash, first_seen_at, platform) values (?, ?, ?, ?)
-      on conflict (user_id, computer_hash) do nothing
-    `).bind(account.user_id, hash, ctx.now, signal.platform).run();
+    await env.DB.batch([
+      env.DB.prepare(`
+        insert into cloud_account_computers (user_id, computer_hash, first_seen_at, platform) values (?, ?, ?, ?)
+        on conflict (user_id, computer_hash) do nothing
+      `).bind(account.user_id, hash, ctx.now, signal.platform),
+      keepPaidPromoComputer(env, account.user_id, hash, ctx.now),
+    ]);
   }
   // This account holds a claim: its own computer (a reinstall, a sign-in again) or another one (a shared computer).
   if (view.own) {

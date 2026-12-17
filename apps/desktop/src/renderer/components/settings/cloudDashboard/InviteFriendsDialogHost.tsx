@@ -57,7 +57,7 @@ export function InviteFriendsDialogHost() {
         { label: "Done", variant: "secondary", onClick: closeInviteDialog },
       ]}
     >
-      <CloudInviteBody account={account} referral={referral} onChanged={refreshCloudAccount} copiedFrom={`from_${source}`} />
+      <CloudInviteBody account={account} referral={referral} onChanged={refreshCloudAccount} copiedFrom={`from_${source}`} withCode />
     </Dialog>
   );
 }

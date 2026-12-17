@@ -1305,6 +1305,8 @@ import { buildPublicIssueUrl, osFamilyOf } from "../../../shared/publicIssueLink
 import { listWebhookAutomations } from "../automations/webhookAutomationFactory";
 import { rendererCspHookCounts } from "../../rendererCsp";
 import { BRAND } from "../../../shared/brand";
+import type { PromoOffer } from "../../../shared/promoReward";
+import { parseCloudCode } from "../../../../../account-directory/src/cloud/inviteCode";
 import { ADE_DIR_NAME_PATTERN, resolveDefaultAdeHome } from "../../../shared/adeDirNames";
 
 const APP_RESOURCE_USAGE_CACHE_MS = 900;
@@ -14539,6 +14541,12 @@ export function registerIpc({
       return accountBridge.status();
     },
   );
+
+  // Main asks, not the renderer: the packaged page's policy (`rendererCsp.ts`) keeps it off the network.
+  handle(IPC.accountPromoOffer, async (_event, arg: { code?: unknown }): Promise<PromoOffer> => {
+    const code = parseCloudCode(arg?.code);
+    return code?.kind === "promo" ? await accountBridge.promoOffer(code.code) : { state: "closed" };
+  });
 
   handle(IPC.accountSignOut, async (): Promise<AdeAccountStatus> => {
     const status = accountBridge.signOut();

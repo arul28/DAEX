@@ -5,7 +5,7 @@ import { fetchAccountStatus, accountSessionTitle, type AdeAccountSessionState } 
 import { useSignInFlow } from "../account/useSignInFlow";
 import type { ClerkSignInSetup } from "../../webclient/account/useClerkSignIn";
 import { ClerkSignInPanel } from "./ClerkSignInPanel";
-import { SignInInviteField } from "./SignInInviteField";
+import { SignInInviteField, SignInPromoCard } from "./SignInInviteField";
 import { COLORS } from "../lanes/laneDesignTokens";
 import { AdeWordmark } from "../ui/AdeWordmark";
 import { PRIVACY_URL, TERMS_URL } from "../../../shared/legalLinks";
@@ -71,6 +71,7 @@ export function GlassSignInCard({
   subtitle,
   clerk,
   invite = false,
+  promoCode,
 }: {
   configured: boolean;
   onSignedIn: () => void;
@@ -84,6 +85,8 @@ export function GlassSignInCard({
    * held there would never reach the desktop that signs in.
    */
   invite?: boolean;
+  /** The promo code a computer sent along to this page (its sign-in carries it), shown as the gift it is. */
+  promoCode?: string | null;
 }) {
   // This card shows the agree line for the current policy, so a sign-in here
   // needs no "We updated our Privacy Policy" notice afterwards.
@@ -229,6 +232,7 @@ export function GlassSignInCard({
 
       {/* Keep drafts and held codes visible during another-device sign-in. */}
       {invite && configured && !unreadable ? <SignInInviteField /> : null}
+      {!invite && promoCode && configured && !unreadable ? <SignInPromoCard code={promoCode} /> : null}
 
       <LegalAgreementLine />
 
