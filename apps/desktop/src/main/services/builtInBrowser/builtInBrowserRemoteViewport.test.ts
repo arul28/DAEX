@@ -141,18 +141,43 @@ describe("builtInBrowserRemoteViewport", () => {
     expect(sendEmulationCommands).toHaveBeenCalledTimes(1);
     expect(rv.sync(tab, controlledReq)).toEqual({ viewportApplied: true, viewportNote: null });
 
-    // Once user releases control while agent is still browsing, remote override is cleared cleanly.
+    // A passive viewer must not tear down the layout the agent observed.
+    const observed = tab.emulation;
     const afterRelease = rv.sync(tab, watchReq);
     expect(afterRelease.viewportApplied).toBe(false);
     expect(afterRelease.viewportNote).toContain("Take over");
     await flushMicrotasks();
-    expect(tab.emulation).toBeNull();
+    expect(tab.emulation).toBe(observed);
+    expect(sendEmulationCommands).toHaveBeenCalledTimes(1);
 
     // When agent is no longer browsing, normal controller watch can apply layout again.
     agentUsing = false;
     rv.sync(tab, watchReq);
     await flushMicrotasks();
     expect(rv.sync(tab, watchReq)).toEqual({ viewportApplied: true, viewportNote: null });
+
+    // Agent starts on Phone layout between reads. A queued resize and a
+    // subsequent passive poll must both leave it intact until watch expiry.
+    const phone = tab.emulation;
+    rv.sync(tab, { ...controlledReq!, userControlled: false });
+    agentUsing = true;
+    rv.sync(tab, watchReq);
+    await flushMicrotasks();
+    expect(tab.emulation).toBe(phone);
+    expect(sendEmulationCommands).toHaveBeenCalledTimes(2);
+    // A size-less poll can already have queued a conditional clear when
+    // the last watch ends. Expiry must still release the debugger override.
+    agentUsing = false;
+    const now = vi.spyOn(Date, "now").mockReturnValue(Date.now() + 10_000);
+    try {
+      rv.sync(tab, null);
+    } finally {
+      now.mockRestore();
+    }
+    agentUsing = true;
+    rv.end(tab.id);
+    await flushMicrotasks();
+    expect(tab.emulation).toBeNull();
   });
 
   it("reports actionable blocker reason when desktop tab is on screen or has its own emulation", async () => {

@@ -253,6 +253,9 @@ final class MacDesktopLiveSession: ObservableObject {
       try? await Task.sleep(for: .seconds(delay))
       // A late first frame may have started the picture meanwhile.
       guard !Task.isCancelled, let self, token == self.generation, self.phase == .connecting, let service = self.service else { return }
+      // Clear our own handle before calling `start` so `start`'s `retryTask?.cancel()`
+      // cancels a superseded retry without cancelling the task performing this retry.
+      self.retryTask = nil
       if let machineDesktop = self.machineDesktop, !machineDesktop.host.connected(service) { return }
       await self.start(using: service)
     }

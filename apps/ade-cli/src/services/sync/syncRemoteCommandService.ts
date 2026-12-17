@@ -6817,6 +6817,7 @@ function registerWorkToolsRemoteCommands({ args, register }: RemoteCommandRegist
     "workTools.takeOver",
     { viewerAllowed: false, controllerAllowed: true, queueable: false },
     async (payload) => workToolsStateService.takeOver({
+      ...(typeof payload.acquisitionId === "string" ? { acquisitionId: payload.acquisitionId } : {}),
       chatSessionId: requireString(payload.chatSessionId, "workTools.takeOver requires chatSessionId."),
       kind: requireString(payload.kind, "workTools.takeOver requires kind."),
       laneId: typeof payload.laneId === "string" ? payload.laneId : null,

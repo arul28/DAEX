@@ -28,6 +28,7 @@ struct SettingsMachinePage: View {
   @State private var refreshToken = 0
   @State private var viewportSize: CGSize = .zero
   @State private var viewportFold: CGRect?
+  @State private var activeMachineId: String?
 
   private var updateOrigin: String { "settings.machine:\(machineId)" }
 
@@ -125,8 +126,10 @@ struct SettingsMachinePage: View {
         }
         .confirmationDialog(AccountMachineActionCopy.removeConfirmTitle(machine.name), isPresented: $confirmRemove, titleVisibility: .visible) {
           Button(AccountMachineActionCopy.removeConfirmLabel, role: .destructive) {
-            controller.removeFromAccount(machine)
-            finishRemoval()
+            let targetId = machine.id
+            controller.removeFromAccount(machine) {
+              finishRemovalIfActive(machineId: targetId)
+            }
           }
           Button("Cancel", role: .cancel) {}
         } message: {
@@ -139,8 +142,10 @@ struct SettingsMachinePage: View {
         }
         .confirmationDialog(AccountMachineActionCopy.forgetConfirmTitle(machine.name), isPresented: $confirmForgetOnAccount, titleVisibility: .visible) {
           Button(AccountMachineActionCopy.forgetConfirmLabel) {
-            controller.forgetOnAccount(machine)
-            finishRemoval()
+            let targetId = machine.id
+            controller.forgetOnAccount(machine) {
+              finishRemovalIfActive(machineId: targetId)
+            }
           }
           Button("Cancel", role: .cancel) {}
         } message: {
@@ -148,8 +153,10 @@ struct SettingsMachinePage: View {
         }
         .confirmationDialog("Sign out and wipe \(machine.name)?", isPresented: $confirmWipe, titleVisibility: .visible) {
           Button("Sign out and wipe", role: .destructive) {
-            controller.wipeFromAccount(machine)
-            finishRemoval()
+            let targetId = machine.id
+            controller.wipeFromAccount(machine) {
+              finishRemovalIfActive(machineId: targetId)
+            }
           }
           Button("Cancel", role: .cancel) {}
         } message: {
@@ -160,8 +167,15 @@ struct SettingsMachinePage: View {
       }
     }
     .onAppear {
+      activeMachineId = machineId
       controller.bind(syncService: syncService, fleet: fleet)
       MachineUpdateStore.shared.bind(syncService: syncService, fleet: fleet)
+    }
+    .onDisappear {
+      activeMachineId = nil
+    }
+    .onChange(of: machineId) { _, next in
+      if activeMachineId != nil { activeMachineId = next }
     }
     .navigationTitle(machine?.title ?? "")
     .navigationBarTitleDisplayMode(.large)
@@ -178,6 +192,11 @@ struct SettingsMachinePage: View {
       SettingsMachineRenameSheet(machine: machine)
         .presentationDetents([.medium, .large])
     }
+  }
+
+  private func finishRemovalIfActive(machineId targetId: String) {
+    guard activeMachineId == targetId else { return }
+    finishRemoval()
   }
 
   private func finishRemoval() {

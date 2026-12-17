@@ -35,10 +35,10 @@ When you take control for the first time, **Touch** is selected. Tap
 separately from the controls in agent chats.
 
 **Displays** returns to the screen list and leaves a temporary display running.
-Closing the viewer ends an empty temporary display. If apps are open or DAEX
-cannot check for windows, choose **End display** or **Keep running**. Save your
-work before ending a display. Closing a shared Mac screen leaves the Mac's
-windows open.
+When you close a connected temporary display, choose **Keep running** to
+return to your apps later or **End display** to stop it. Save your work before
+ending a display, even if the list of windows looks empty. Closing a shared
+Mac screen leaves the Mac's windows open.
 
 ## Temporary displays and desktops
 

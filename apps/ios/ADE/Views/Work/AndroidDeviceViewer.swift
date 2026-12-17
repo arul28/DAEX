@@ -44,6 +44,7 @@ struct AndroidDeviceViewer: View {
   @Environment(\.livePaneFocused) private var focusedPane
   @Environment(\.liveSecondary) private var secondary
   @Environment(\.liveStageSessionId) private var stageSessionId
+  @Environment(\.liveStageHasExternalPaneControlsOpener) private var hasExternalPaneControlsOpener
   @Environment(\.liveStageContext) private var stageContext
   @Environment(\.duoLayout) private var duo
   @Environment(\.liveStageHidesStatusBar) private var hidesStatusBar
@@ -184,30 +185,17 @@ struct AndroidDeviceViewer: View {
       .frame(width: layout.field.width, height: layout.field.height)
       .position(x: layout.field.midX, y: layout.field.midY)
       .transition(reduceMotion ? .opacity : .move(edge: .bottom).combined(with: .opacity))
-    } else if presentation == .pane(.beside) {
-      // Beside chat: the Duo chat rail owns the opener button (zero floating
-      // dot over the phone at rest). Tapping the rail button or the phone
-      // while watching opens this trailing-anchored popover cleanly.
+    } else if presentation == .pane(.beside), hasExternalPaneControlsOpener {
+      // Beside chat with Duo's chat rail active: the rail owns the opener button
+      // (zero floating dot over the phone at rest). Tapping the rail button or
+      // the phone while watching opens this trailing-anchored popover cleanly.
       DevicePanePopoverOverlay(
         isOpen: paneControlsOpen,
         container: size,
         insets: insets,
         onDismiss: { setPaneControlsOpen(false) }
       ) {
-        DevicePaneControlsPopover(
-          title: deviceName,
-          subtitle: statusSubtitle,
-          items: controlItems,
-          recording: isRecording,
-          hasBadge: hasAttentionBadge,
-          statusHint: hint,
-          canExpand: stageClose != nil && !comparing,
-          onExpand: expandToFullScreen,
-          onDismiss: { setPaneControlsOpen(false) },
-          onClose: close,
-          closeID: "AndroidViewer.Close",
-          more: { moreMenu }
-        )
+        paneControlsPopover
       }
     } else if presentation.isPane {
       DeviceControlsHandle(
@@ -221,20 +209,7 @@ struct AndroidDeviceViewer: View {
         aspect: hasRenderedPicture ? drawnAspect : nil,
         isOpen: Binding(get: { paneControlsOpen }, set: { setPaneControlsOpen($0) })
       ) {
-        DevicePaneControlsPopover(
-          title: deviceName,
-          subtitle: statusSubtitle,
-          items: controlItems,
-          recording: isRecording,
-          hasBadge: hasAttentionBadge,
-          statusHint: hint,
-          canExpand: stageClose != nil && !comparing,
-          onExpand: expandToFullScreen,
-          onDismiss: { setPaneControlsOpen(false) },
-          onClose: close,
-          closeID: "AndroidViewer.Close",
-          more: { moreMenu }
-        )
+        paneControlsPopover
       }
     } else if fullScreenControlsShown {
       DeviceControls(
@@ -265,6 +240,23 @@ struct AndroidDeviceViewer: View {
         showControls(true)
       }
     }
+  }
+
+  private var paneControlsPopover: some View {
+    DevicePaneControlsPopover(
+      title: deviceName,
+      subtitle: statusSubtitle,
+      items: controlItems,
+      recording: isRecording,
+      hasBadge: hasAttentionBadge,
+      statusHint: hint,
+      canExpand: stageClose != nil && !comparing,
+      onExpand: expandToFullScreen,
+      onDismiss: { setPaneControlsOpen(false) },
+      onClose: close,
+      closeID: "AndroidViewer.Close",
+      more: { moreMenu }
+    )
   }
 
   /// The stream's lifetime.
@@ -326,7 +318,7 @@ struct AndroidDeviceViewer: View {
         reportStageDeviceState()
       }
       .onReceive(LiveStage.shared.$paneControlsOpen) { next in
-        guard !secondary, stageSessionId == LiveStage.shared.session?.id else { return }
+        guard !secondary, let stageSessionId, stageSessionId == LiveStage.shared.session?.id else { return }
         if next && showsKeyboardBar {
           keyboardFocused = false
           showsKeyboard = false
@@ -486,7 +478,7 @@ struct AndroidDeviceViewer: View {
   }
 
   private func setPaneControlsOpen(_ open: Bool) {
-    if !secondary, stageSessionId == LiveStage.shared.session?.id {
+    if !secondary, let stageSessionId, stageSessionId == LiveStage.shared.session?.id {
       LiveStage.shared.setPaneControlsOpen(open)
     }
     withAnimation(reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.84)) {

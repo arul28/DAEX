@@ -141,6 +141,9 @@ struct MachineDesktopPlayer: View {
   /// transport call uses a lane id for a machine session.
   private var routingKey: String { controller.routingKey }
   private var isTemporaryDisplay: Bool { desktop.kind == "private" }
+  /// Only controller close/stop RPCs block dismissal; long host actions like
+  /// a Linux browser install must never trap the person inside the viewer.
+  private var closeBusy: Bool { !isPreview && controller.isBusy }
   private var actionBusy: Bool { !isPreview && (busy || controller.isBusy) }
 
   private var activeSession: MacDesktopLiveSession {
@@ -275,6 +278,7 @@ struct MachineDesktopPlayer: View {
     .onAppear {
       guard !isPreview else { return }
       controller.attach(lease: lease, fleet: fleet, scenePhase: phase) {
+        install?.cancel()
         resetLocalViewerState()
         onStopped()
       }
@@ -489,6 +493,7 @@ struct MachineDesktopPlayer: View {
       isControlling: isControlling,
       isControlBusy: lease.busy,
       isLocked: isLocked,
+      closeBusy: closeBusy,
       actionBusy: actionBusy,
       sendingFile: fileSend.isSending,
       canSendFile: canSendFile,
@@ -581,7 +586,7 @@ struct MachineDesktopPlayer: View {
             .background(Color.white.opacity(0.10), in: Capsule())
         }
         .buttonStyle(.plain)
-        .disabled(actionBusy)
+        .disabled(closeBusy)
       }
       Spacer(minLength: 0)
     }
@@ -686,7 +691,7 @@ struct MachineDesktopPlayer: View {
         windows: preview.openWindows
       )
       switch decision {
-      case .leaveViewerOnly, .endDisplayImmediately:
+      case .leaveViewerOnly:
         close()
       case .confirmUnsavedWork(let prompt):
         previewCloseIntent = .explicitClose
@@ -695,10 +700,11 @@ struct MachineDesktopPlayer: View {
       return
     }
     #endif
-    controller.requestClose(
-      onDismiss: { resetLocalViewerState(); close() },
-      onFailure: { failure = $0 }
-    )
+    controller.requestClose {
+      install?.cancel()
+      resetLocalViewerState()
+      close()
+    }
   }
 
   private func handleSwitchDisplay() {
@@ -709,6 +715,7 @@ struct MachineDesktopPlayer: View {
     }
     #endif
     controller.switchDisplay {
+      install?.cancel()
       resetLocalViewerState()
       onStopped()
     }
@@ -743,8 +750,8 @@ struct MachineDesktopPlayer: View {
     }
     #endif
     controller.confirmEndDisplay(
-      onClosed: { resetLocalViewerState(); close() },
-      onStopped: { resetLocalViewerState(); onStopped() },
+      onClosed: { install?.cancel(); resetLocalViewerState(); close() },
+      onStopped: { install?.cancel(); resetLocalViewerState(); onStopped() },
       onFailure: { failure = $0 }
     )
   }
@@ -759,6 +766,7 @@ struct MachineDesktopPlayer: View {
     }
     #endif
     controller.confirmKeepRunning {
+      install?.cancel()
       resetLocalViewerState()
       close()
     }
@@ -868,7 +876,7 @@ struct MachineDesktopPlayer: View {
           if result.needsUser == true, let command = result.command { manual = (message, command) } else { failure = message }
           return
         }
-        guard !Task.isCancelled else { return }
+        guard !Task.isCancelled, !controller.isBusy else { return }
         _ = try await target.call("open", ["target": appTarget("browser")], using: service)
       } catch {
         if !Task.isCancelled { failure = error.localizedDescription }

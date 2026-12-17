@@ -365,22 +365,61 @@ struct WorkToolHandoffCard: View {
 extension SyncService {
   /// Take one of a chat's tools on the brain that runs the chat. Never queued:
   /// a take-over replayed later would stop an agent nobody is watching.
-  func takeOverChatTool(chatSessionId: String, kind: String, laneId: String?) async throws {
+  @discardableResult
+  func takeOverChatTool(chatSessionId: String, kind: String, laneId: String?, acquisitionId: String? = nil) async throws -> String? {
     var args: [String: Any] = ["chatSessionId": chatSessionId, "kind": kind]
     if let laneId { args["laneId"] = laneId }
-    try await sendToolHoldCommand("workTools.takeOver", chatSessionId: chatSessionId, args: args)
+    if let acquisitionId { args["acquisitionId"] = acquisitionId }
+    let reply = try await sendToolHoldCommand("workTools.takeOver", chatSessionId: chatSessionId, args: args)
+    return nonEmptyTrimmed(reply.hold?.holdId)
   }
 
   /// Hand it back, with an optional one-line note for the agent.
-  func handBackChatTool(chatSessionId: String, kind: String, note: String?) async throws {
+  func handBackChatTool(chatSessionId: String, kind: String, note: String?, holdId: String? = nil) async throws {
     var args: [String: Any] = ["chatSessionId": chatSessionId, "kind": kind]
     if let note { args["note"] = note }
-    try await sendToolHoldCommand("workTools.handBack", chatSessionId: chatSessionId, args: args)
+    if let holdId { args["holdId"] = holdId }
+    _ = try await sendToolHoldCommand("workTools.handBack", chatSessionId: chatSessionId, args: args)
   }
 
   /// The hold ids open on the chat's brain now, or nil when it can't say (an older brain, no connection).
   func openChatToolHoldIds(chatSessionId: String) async -> Set<String>? {
-    guard supportsRemoteAction("workTools.listHolds") else { return nil }
+    await openChatToolHolds(chatSessionId: chatSessionId).map { Set($0.compactMap { nonEmptyTrimmed($0.holdId) }) }
+  }
+
+  /// A lost reply may still mean the host committed the takeover. Never infer
+  /// ownership from the chat alone, including on older hosts without attempt IDs.
+  func releaseBrowserHold(_ attempt: BrowserToolHold, retryAfterDismissal: Bool) async throws {
+    if !retryAfterDismissal { return try await releaseBrowserHoldOnce(attempt) }
+    // This task can outlive the sheet. Give a dropped connection a chance to
+    // recover without ever replaying the takeover or releasing by session alone.
+    for delay in [1, 3, 8] {
+      do {
+        return try await releaseBrowserHoldOnce(attempt)
+      } catch {
+        try await Task.sleep(for: .seconds(delay))
+      }
+    }
+    try await releaseBrowserHoldOnce(attempt)
+  }
+
+  private func releaseBrowserHoldOnce(_ attempt: BrowserToolHold) async throws {
+    let id: String
+    if let confirmed = attempt.holdId {
+      id = confirmed
+    } else {
+      guard let holds = await openChatToolHolds(chatSessionId: attempt.sessionId) else {
+        throw URLError(.notConnectedToInternet)
+      }
+      guard let match = holds.first(where: { $0.acquisitionId == attempt.acquisitionId && $0.kind == "browser" }),
+            let recovered = nonEmptyTrimmed(match.holdId) else { return }
+      id = recovered
+    }
+    try await handBackChatTool(chatSessionId: attempt.sessionId, kind: "browser", note: nil, holdId: id)
+  }
+
+  private func openChatToolHolds(chatSessionId: String) async -> [WorkToolHoldList.Entry]? {
+    guard supportsChatRemoteAction("workTools.listHolds", sessionId: chatSessionId) else { return nil }
     let scope = chatCommandScope(for: chatSessionId)
     do {
       let list = try await sendDecodableCommand(
@@ -395,15 +434,15 @@ extension SyncService {
       )
       // Only the brain's own answer (stamped) says a hold is gone.
       guard list.checkedAt != nil else { return nil }
-      return Set(list.holds.compactMap { nonEmptyTrimmed($0.holdId) })
+      return list.holds
     } catch {
       toolHoldLog.notice("tool_hold list failed error=\(CrashReporting.redactedErrorDescription(error), privacy: .public)")
       return nil
     }
   }
 
-  private func sendToolHoldCommand(_ action: String, chatSessionId: String, args: [String: Any]) async throws {
-    guard supportsRemoteAction(action) else {
+  private func sendToolHoldCommand(_ action: String, chatSessionId: String, args: [String: Any]) async throws -> WorkToolHoldReply {
+    guard supportsChatRemoteAction(action, sessionId: chatSessionId) else {
       throw NSError(
         domain: "ADE",
         code: 17,
@@ -414,7 +453,7 @@ extension SyncService {
       )
     }
     let scope = chatCommandScope(for: chatSessionId)
-    _ = try await sendDecodableCommand(
+    return try await sendDecodableCommand(
       action: action,
       args: args,
       disconnectOnTimeout: false,
@@ -422,14 +461,28 @@ extension SyncService {
       targetProjectId: scope.projectId,
       targetProjectRootPath: scope.rootPath,
       queueWhenOffline: false,
-      as: CloudPhoneAck.self
+      as: WorkToolHoldReply.self
     )
   }
 }
 
-/// `workTools.listHolds`: only the ids matter here.
+struct BrowserToolHold {
+  let sessionId: String
+  let acquisitionId = UUID().uuidString
+  /// Nil until the host has acknowledged this attempt.
+  var holdId: String?
+}
+
+private struct WorkToolHoldReply: Decodable {
+  let hold: WorkToolHoldList.Entry?
+}
+
 private struct WorkToolHoldList: Decodable {
-  struct Entry: Decodable { let holdId: String? }
+  struct Entry: Decodable {
+    let holdId: String?
+    let acquisitionId: String?
+    let kind: String?
+  }
   let holds: [Entry]
   let checkedAt: String?
 }

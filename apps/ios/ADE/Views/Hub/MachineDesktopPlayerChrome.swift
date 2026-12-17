@@ -15,6 +15,7 @@ struct MachineDesktopPlayerChromeModel {
   let isControlling: Bool
   let isControlBusy: Bool
   let isLocked: Bool
+  let closeBusy: Bool
   let actionBusy: Bool
   let sendingFile: Bool
   let canSendFile: Bool
@@ -58,7 +59,7 @@ struct MachineDesktopVerticalRail: View {
         identifier: "MachineDesktopPlayer.Close",
         action: model.onClose
       )
-      .disabled(model.actionBusy)
+      .disabled(model.closeBusy)
 
       railButton(
         systemImage: "rectangle.on.rectangle",
@@ -68,7 +69,7 @@ struct MachineDesktopVerticalRail: View {
         identifier: "MachineDesktopPlayer.SwitchDisplay",
         action: model.onSwitchDisplay
       )
-      .disabled(model.actionBusy)
+      .disabled(model.closeBusy)
 
       if model.isLocked {
         Image(systemName: "lock.fill")
@@ -267,11 +268,11 @@ struct MachineDesktopLaptopStrip: View {
           .background(Color.white.opacity(0.10), in: Circle())
       }
       .buttonStyle(.plain)
-      .disabled(model.actionBusy)
+      .disabled(model.closeBusy)
       .accessibilityLabel(model.isTemporaryDisplay ? "Close temporary display" : "Close viewer")
       .accessibilityIdentifier("MachineDesktopPlayer.Close")
 
-      MachineDesktopSwitchDisplayButton(disabled: model.actionBusy, action: model.onSwitchDisplay)
+      MachineDesktopSwitchDisplayButton(disabled: model.closeBusy, action: model.onSwitchDisplay)
       Spacer(minLength: 4)
       if model.isControlling || (model.isPlaying && model.canControl) {
         MachineDesktopWatchControlPill(model: model)
@@ -312,7 +313,7 @@ struct MachineDesktopHorizontalBar: View {
           .contentShape(Rectangle())
       }
       .buttonStyle(.plain)
-      .disabled(model.actionBusy)
+      .disabled(model.closeBusy)
       .accessibilityLabel(model.isTemporaryDisplay ? "Close temporary display" : "Close viewer")
       .accessibilityIdentifier("MachineDesktopPlayer.Close")
 
@@ -349,7 +350,7 @@ struct MachineDesktopHorizontalBar: View {
 
       Spacer(minLength: 4)
 
-      MachineDesktopSwitchDisplayButton(disabled: model.actionBusy, action: model.onSwitchDisplay)
+      MachineDesktopSwitchDisplayButton(disabled: model.closeBusy, action: model.onSwitchDisplay)
 
       if model.isControlling || (model.isPlaying && model.canControl) {
         MachineDesktopWatchControlPill(model: model)

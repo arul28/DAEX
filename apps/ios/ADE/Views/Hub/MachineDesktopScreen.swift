@@ -265,6 +265,7 @@ enum MachineDesktopOperations {
     machineTitle: String
   ) async throws -> MachineDesktopSetupOutcome {
     let result = try await host.setUp(install: true, using: service)
+    guard !Task.isCancelled else { throw CancellationError() }
     guard result.installed else {
       let message = result.message ?? "Setup didn’t finish on \(machineTitle)."
       if result.needsUser == true, let command = result.command, !command.isEmpty {
@@ -326,6 +327,7 @@ enum MachineDesktopOperations {
         let code = (error as NSError).userInfo["ADEErrorCode"] as? String
         if code != "MACHINE_DESKTOP_SESSION_NOT_FOUND" { throw error }
       }
+      guard !Task.isCancelled else { throw CancellationError() }
     }
     var args: [String: Any] = ["kind": kind]
     if kind == "private", let options {
@@ -341,6 +343,7 @@ enum MachineDesktopOperations {
       args["viewerLabel"] = MacDesktopLiveSession.defaultViewerLabel()
     }
     let raw = try await host.call("start", args, using: service)
+    guard !Task.isCancelled else { throw CancellationError() }
     let item = try service.decode(raw, as: MachineDisplaySession.self)
     guard item.state == "running", item.display != nil else {
       throw DesktopFailure("The display isn’t ready yet. Refresh to check its status.")
@@ -371,7 +374,9 @@ struct MachineScreensSection: View {
   @State private var failure: String?
   @State private var loading = false
   @State private var confirmSetup = false
-  @State private var setup: Task<Void, Never>?
+  @State private var launchTask: Task<Void, Never>?
+  @State private var launchGeneration: UInt64 = 0
+  @State private var isPageActive = false
   @State private var starting = false
   @State private var settingUp = false
   @State private var remedy: MachineScreensRemedy?
@@ -417,7 +422,14 @@ struct MachineScreensSection: View {
       }
     }
     .tint(ADEColor.accentText)
-    .onDisappear { setup?.cancel() }
+    .onAppear { isPageActive = true }
+    .onDisappear {
+      isPageActive = false
+      invalidatePendingLaunch()
+    }
+    .onChange(of: "\(machine.id)-\(effectiveHost?.key ?? "")") { _, _ in
+      invalidatePendingLaunch()
+    }
     // A fold can replace the original machine row behind the cover. Refresh
     // the row that's visible when the viewer closes, not the one that opened it.
     .task(id: "\(machine.id)-\(machine.machineKey ?? "")-\(refreshToken)-\(viewerOpen)") {
@@ -495,7 +507,9 @@ struct MachineScreensSection: View {
               detail: detail,
               busy: starting
             ) {
-              Task { await start(host, kind: "physical", source: "display", id: main.id) }
+              beginLaunch(host: host) { generation in
+                await start(host, kind: "physical", source: "display", id: main.id, generation: generation)
+              }
             }
             if options.physical.control == false {
               viewOnlyHint(options.physical.reason ?? "")
@@ -568,7 +582,9 @@ struct MachineScreensSection: View {
         detail: detail,
         busy: starting
       ) {
-        Task { await start(host, kind: "private") }
+        beginLaunch(host: host) { generation in
+          await start(host, kind: "private", generation: generation)
+        }
       }
 
     case .needsSetup:
@@ -596,7 +612,11 @@ struct MachineScreensSection: View {
         isPresented: $confirmSetup,
         titleVisibility: .visible
       ) {
-        Button("Set up") { setup = Task { await setUp(host) } }
+        Button("Set up") {
+          beginLaunch(host: host) { generation in
+            await setUp(host, generation: generation)
+          }
+        }
         Button("Cancel", role: .cancel) {}
       } message: {
         Text("\(Brand.name) will install missing Linux display packages and a browser, then open a temporary display.")
@@ -676,10 +696,53 @@ struct MachineScreensSection: View {
     }
   }
 
-  /// Runs after the person agreed in the dialog, then opens the temporary display.
-  private func setUp(_ host: MachineDesktopHost) async {
+  private func ownsLaunch(_ generation: UInt64, host: MachineDesktopHost) -> Bool {
+    let viewerOpen = (machineViewerRequest ?? $localViewerRequest).wrappedValue != nil
+    return !Task.isCancelled
+      && isPageActive
+      && !viewerOpen
+      && launchGeneration == generation
+      && effectiveHost == host
+  }
+
+  private func invalidatePendingLaunch() {
+    launchGeneration &+= 1
+    launchTask?.cancel()
+    launchTask = nil
+    if starting || settingUp {
+      starting = false
+      settingUp = false
+      loading = false
+    }
+  }
+
+  private func beginLaunch(
+    host: MachineDesktopHost,
+    operation: @escaping @MainActor (UInt64) async -> Void
+  ) {
+    guard isPageActive, effectiveHost == host else { return }
     #if DEBUG
-    if isPreview { return await start(host, kind: "private") }
+    let allowWhileLoading = isPreview
+    #else
+    let allowWhileLoading = false
+    #endif
+    guard allowWhileLoading || !loading else { return }
+    launchTask?.cancel()
+    launchGeneration &+= 1
+    let generation = launchGeneration
+    launchTask = Task {
+      await operation(generation)
+      if launchGeneration == generation {
+        launchTask = nil
+      }
+    }
+  }
+
+  /// Runs after the person agreed in the dialog, then opens the temporary display.
+  private func setUp(_ host: MachineDesktopHost, generation: UInt64) async {
+    guard ownsLaunch(generation, host: host) else { return }
+    #if DEBUG
+    if isPreview { return await start(host, kind: "private", generation: generation) }
     #endif
     guard !loading else { return }
     loading = true
@@ -687,15 +750,21 @@ struct MachineScreensSection: View {
     failure = nil
     let outcome: MachineDesktopSetupOutcome
     do {
-      defer { loading = false; settingUp = false }
+      defer {
+        if launchGeneration == generation {
+          loading = false
+          settingUp = false
+        }
+      }
       outcome = try await MachineDesktopOperations.runSetup(
         host: host, service: service, machineTitle: machine.title
       )
     } catch {
-      guard !Task.isCancelled else { return }
+      guard ownsLaunch(generation, host: host) else { return }
       failure = error.localizedDescription
       return
     }
+    guard ownsLaunch(generation, host: host) else { return }
     switch outcome {
     case .installed:
       break
@@ -706,22 +775,23 @@ struct MachineScreensSection: View {
       failure = message
       return
     }
-    guard !Task.isCancelled else { return }
     await load(host)
-    guard !Task.isCancelled, failure == nil else { return }
+    guard ownsLaunch(generation, host: host), failure == nil else { return }
     guard options?.privateState == .ready else {
       failure = "Setup finished, but this computer still can’t start a display."
       return
     }
-    await start(host, kind: "private")
+    await start(host, kind: "private", generation: generation)
   }
 
   private func start(
     _ host: MachineDesktopHost,
     kind: String,
     source: String? = nil,
-    id: Int? = nil
+    id: Int? = nil,
+    generation: UInt64
   ) async {
+    guard ownsLaunch(generation, host: host) else { return }
     #if DEBUG
     if isPreview {
       let display = targets?.displays.first { $0.id == id }
@@ -742,15 +812,21 @@ struct MachineScreensSection: View {
     loading = true
     starting = true
     failure = nil
-    defer { loading = false; starting = false }
+    defer {
+      if launchGeneration == generation {
+        loading = false
+        starting = false
+      }
+    }
     do {
       let item = try await MachineDesktopOperations.startSession(
         host: host, service: service, options: options, room: room,
         kind: kind, source: source, id: id
       )
+      guard ownsLaunch(generation, host: host) else { return }
       openViewer(item, host: host)
     } catch {
-      guard !Task.isCancelled else { return }
+      guard ownsLaunch(generation, host: host) else { return }
       failure = error.localizedDescription
     }
   }

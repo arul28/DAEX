@@ -319,6 +319,9 @@ final class LiveStage: ObservableObject {
   @Published private(set) var session: Session?
   /// The tools pane's frame in window coordinates while it holds the stream.
   @Published private(set) var anchor: CGRect?
+  /// True while the anchored pane sits beside chat with `DuoChatRail`'s
+  /// dedicated device controls opener button active.
+  @Published private(set) var hasExternalPaneControlsOpener = false
   /// True when the active pane phone viewer's controls popover is open
   /// (toggled by the Duo chat rail button or tapping the phone while watching).
   @Published private(set) var paneControlsOpen = false
@@ -403,6 +406,7 @@ final class LiveStage: ObservableObject {
       sourceContext: sourceContext
     )
     anchor = nil
+    if hasExternalPaneControlsOpener { hasExternalPaneControlsOpener = false }
     resetPaneControlsState()
     session = next
   }
@@ -536,6 +540,7 @@ final class LiveStage: ObservableObject {
     resetPaneControlsState()
     if let id = session?.id { LiveStagePicture.shared.clear(session: id) }
     if anchor != nil { anchor = nil }
+    if hasExternalPaneControlsOpener { hasExternalPaneControlsOpener = false }
     if session != nil { session = nil }
   }
 
@@ -547,12 +552,15 @@ final class LiveStage: ObservableObject {
 
   // MARK: The pane
 
-  func setAnchor(_ rect: CGRect, slot: UUID, session id: UUID) {
+  func setAnchor(_ rect: CGRect, slot: UUID, session id: UUID, hasExternalControlsOpener: Bool = false) {
     guard session?.id == id, rect.width > 0, rect.height > 0 else { return }
     anchorGrace?.cancel()
     anchorGrace = nil
     anchorSlot = slot
     if anchor != rect { anchor = rect }
+    if hasExternalPaneControlsOpener != hasExternalControlsOpener {
+      hasExternalPaneControlsOpener = hasExternalControlsOpener
+    }
   }
 
   /// The pane holding the stream went away. On a large display that is a
@@ -564,6 +572,7 @@ final class LiveStage: ObservableObject {
     anchorSlot = nil
     guard hostIsWide else {
       anchor = nil
+      if hasExternalPaneControlsOpener { hasExternalPaneControlsOpener = false }
       return
     }
     // Keep drawing in the last valid rect until the replacement slot reports.
@@ -574,7 +583,10 @@ final class LiveStage: ObservableObject {
       guard let self, !Task.isCancelled, self.session?.id == id, self.anchorSlot == nil else { return }
       self.anchorGrace = nil
       if self.hostIsWide { self.end() }
-      else { self.anchor = nil }
+      else {
+        self.anchor = nil
+        if self.hasExternalPaneControlsOpener { self.hasExternalPaneControlsOpener = false }
+      }
     }
   }
 
@@ -587,6 +599,7 @@ final class LiveStage: ObservableObject {
       anchorGrace = nil
       anchorSlot = nil
       if anchor != nil { anchor = nil }
+      if hasExternalPaneControlsOpener { hasExternalPaneControlsOpener = false }
     }
   }
 }
@@ -793,7 +806,8 @@ private struct LiveStageHost: ViewModifier {
                 insets: presentation.isPane
                   ? paneInsets(frame: frame, size: proxy.size, window: safe.safeAreaInsets)
                   : safe.safeAreaInsets,
-                window: window, safeArea: safe.safeAreaInsets
+                window: window, safeArea: safe.safeAreaInsets,
+                hasExternalPaneControlsOpener: stage.hasExternalPaneControlsOpener
               )
                 .id(session.id)
                 .environment(\.liveStageContext, LiveStageContext(layout: duo))
@@ -881,6 +895,9 @@ extension EnvironmentValues {
   @Entry var livePaneFocused = true
   @Entry var liveSecondary = false
   @Entry var liveStageSessionId: UUID? = nil
+  /// True when an external rail button (`DuoChatRail`) owns the pane controls
+  /// popover toggle so phone viewers omit their local floating handle.
+  @Entry var liveStageHasExternalPaneControlsOpener = false
 }
 
 /// A screen opened directly from Machines lives inside its own modal. It
@@ -911,6 +928,7 @@ private struct LiveStageCanvas: View {
   let insets: EdgeInsets
   let window: CGRect
   let safeArea: EdgeInsets
+  var hasExternalPaneControlsOpener: Bool = false
   var onDismiss: (() -> Void)? = nil
   @Environment(\.duoLayout) private var duo
   @State private var companion: LiveStage.Session?
@@ -1030,6 +1048,7 @@ private struct LiveStageCanvas: View {
         .environment(\.liveSecondary, second)
         .environment(\.livePaneFocused, focused)
         .environment(\.liveStageSessionId, target.id)
+        .environment(\.liveStageHasExternalPaneControlsOpener, !second && placement == .pane(.beside) && hasExternalPaneControlsOpener)
         .environment(\.liveStageReportAspect, { aspect in
           guard !second, LiveStage.shared.session?.id == target.id else { return }
           LiveStagePicture.shared.report(aspect, session: target.id)
@@ -1195,12 +1214,18 @@ struct LiveStagePaneSlot: View {
   /// Source switching & ask-agent callbacks for the chat.
   var sourceContext: LiveStageSourceContext? = nil
 
+  @Environment(\.duoWorkFamily) private var duoWorkFamily
+  @Environment(\.duoRailRetired) private var duoRailRetired
   @State private var slot = UUID()
   /// The exact `LiveStage.Session.id` this slot opened/owns. Prevents a stale
   /// or unrelated slot from hijacking or clearing another chat's stream.
   @State private var ownedSessionId: UUID?
   /// The last frames read, rounded to whole points to avoid sub-pixel anchor loops.
   @State private var geometry = LiveStagePaneGeometry()
+
+  private var hasRailControlsOpener: Bool {
+    duoWorkFamily == .wide && !duoRailRetired
+  }
 
   private var bindingKey: String {
     "\(seed.kind.rawValue)|\(laneId)|\(chatSessionId ?? "")"
@@ -1229,6 +1254,9 @@ struct LiveStagePaneSlot: View {
       }
       .onChange(of: bindingKey) { _, _ in
         openOrBind()
+      }
+      .onChange(of: hasRailControlsOpener) { _, _ in
+        report()
       }
       .onReceive(LiveStage.shared.$session) { incoming in
         // `@Published` emits in `willSet`, so inspect `incoming` directly
@@ -1282,7 +1310,12 @@ struct LiveStagePaneSlot: View {
           expectedSessionId == nil || id == expectedSessionId,
           let frame = geometry.frame,
           LiveStage.shared.session?.id == id else { return }
-    LiveStage.shared.setAnchor(frame, slot: slot, session: id)
+    LiveStage.shared.setAnchor(
+      frame,
+      slot: slot,
+      session: id,
+      hasExternalControlsOpener: hasRailControlsOpener
+    )
   }
 }
 

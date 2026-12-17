@@ -7,8 +7,9 @@ import XCTest
 ///   keep one stream connection alive with zero reload.
 /// - `.background` releases control and pauses the stream without ending the display.
 /// - Real disconnects and focused <-> fleet route changes clean up and restart.
-/// - Explicit close of a temporary display ends it when empty or protects
-///   unsaved work with explicit actions, distinct from background and switching displays.
+/// - Explicit close of a temporary display always confirms before ending it
+///   (even when the window snapshot is empty) so unsaved work is protected,
+///   distinct from background and switching displays.
 final class MachineDesktopLifecycleTests: XCTestCase {
   func testBriefInactivePreservesSingleConnectionWithoutReload() {
     var policy = MachineDesktopStreamPolicy()
@@ -91,11 +92,18 @@ final class MachineDesktopLifecycleTests: XCTestCase {
       .leaveViewerOnly
     )
 
-    // Explicit close on an empty temporary display ends it directly.
-    XCTAssertEqual(
-      MachineDesktopClosePolicy.decide(isPrivate: true, intent: .explicitClose, hostConnected: true, windows: []),
-      .endDisplayImmediately
+    // Explicit close on a temporary display confirms even when the window snapshot is empty,
+    // because a window can open after the snapshot or an app can hold unsaved work.
+    let emptySnapshot = MachineDesktopClosePolicy.decide(
+      isPrivate: true, intent: .explicitClose, hostConnected: true, windows: []
     )
+    if case .confirmUnsavedWork(let prompt) = emptySnapshot {
+      XCTAssertEqual(prompt.openApps, [])
+      XCTAssertEqual(prompt.endActionTitle, "End display")
+      XCTAssertEqual(prompt.keepRunningActionTitle, "Keep running")
+    } else {
+      XCTFail("Expected unsaved-work confirmation even when window snapshot is empty, got \(emptySnapshot)")
+    }
 
     // Explicit close with open windows protects unsaved work with clear actions.
     let withOpenApps = MachineDesktopClosePolicy.decide(

@@ -153,8 +153,6 @@ struct MachineDesktopUnsavedWorkPrompt: Equatable {
 enum MachineDesktopCloseDecision: Equatable {
   /// Detach this viewer only; leave the host display or screen share running.
   case leaveViewerOnly
-  /// End the temporary display immediately (confirmed empty — zero open windows).
-  case endDisplayImmediately
   /// Confirm before ending so unsaved work is protected with clear actions.
   case confirmUnsavedWork(MachineDesktopUnsavedWorkPrompt)
 }
@@ -173,9 +171,8 @@ enum MachineDesktopClosePolicy {
       return .leaveViewerOnly
     case .explicitClose:
       guard isPrivate, hostConnected else { return .leaveViewerOnly }
-      if let windows, windows.isEmpty {
-        return .endDisplayImmediately
-      }
+      // The window list is only a point-in-time snapshot and headless seats can
+      // hold unsaved work without visible windows. Always confirm before ending.
       let openApps = uniqueAppNames(from: windows)
       let message = unsavedWorkMessage(
         openApps: openApps,
@@ -264,7 +261,6 @@ private struct MachineDesktopSessionStatusReply: Decodable {
 final class MachineDesktopPlayerController: ObservableObject {
   let target: MachineDesktopTarget
   let isPrivate: Bool
-  private let canConfirmEmptyDisplay: Bool
   let name: String
   let routingKey: String
   let service: SyncService
@@ -297,7 +293,6 @@ final class MachineDesktopPlayerController: ObservableObject {
   init(target: MachineDesktopTarget, desktop: MachineDisplaySession, name: String, routingKey: String, service: SyncService) {
     self.target = target
     self.isPrivate = desktop.kind == "private"
-    self.canConfirmEmptyDisplay = desktop.platform == "darwin"
     self.name = name
     self.routingKey = routingKey
     self.service = service
@@ -387,10 +382,11 @@ final class MachineDesktopPlayerController: ObservableObject {
   // MARK: - Explicit close, switch display, and menu stop
 
   /// Explicit Close (`×`):
-  /// - Physical share: leaves this viewer only.
-  /// - Temporary (`private`) display: ends it cleanly when confirmed empty, or
-  ///   asks to protect unsaved work with explicit End display / Keep running / Cancel.
-  func requestClose(onDismiss: @escaping () -> Void, onFailure: @escaping (String) -> Void) {
+  /// - Physical share or offline host: leaves this viewer only.
+  /// - Connected temporary (`private`) display: fetches open window names when
+  ///   available and always asks to protect unsaved work with explicit
+  ///   End display / Keep running / Cancel actions.
+  func requestClose(onDismiss: @escaping () -> Void) {
     guard !isBusy else { return }
     let connected = currentRoute().isConnected
     if !isPrivate || !connected {
@@ -418,8 +414,6 @@ final class MachineDesktopPlayerController: ObservableObject {
       case .leaveViewerOnly:
         self.teardown()
         onDismiss()
-      case .endDisplayImmediately:
-        self.endDisplay(onFinished: onDismiss, onFailure: onFailure)
       case .confirmUnsavedWork(let prompt):
         self.closePromptIntent = .explicitClose
         self.closePrompt = prompt
@@ -633,10 +627,7 @@ final class MachineDesktopPlayerController: ObservableObject {
     guard currentRoute().isConnected else { return nil }
     do {
       let raw = try await target.call("windows", using: service)
-      let windows = try service.decode(raw, as: MachineDesktopWindowsReply.self).windows
-      // A headless seat can have running apps without visible windows. Keep
-      // app names when available, but never infer it is safe to kill the seat.
-      return windows.isEmpty && !canConfirmEmptyDisplay ? nil : windows
+      return try service.decode(raw, as: MachineDesktopWindowsReply.self).windows
     } catch {
       return nil
     }
