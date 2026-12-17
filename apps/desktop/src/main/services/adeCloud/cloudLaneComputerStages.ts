@@ -6,7 +6,7 @@ import { isFreeModelId } from "../../../shared/freeModels";
 import { isChatLaunchCloudStageId } from "../../../shared/chatLaunch";
 import { cloudTier, type CloudTier } from "../../../shared/cloudTiers";
 import { normalizeGitRemoteIdentity } from "../../../shared/crossMachineHandoff";
-import { CLOUD_LAUNCH_TOO_BIG_MESSAGE, cloudLaunchAppArgs, cloudLaunchLaneFields } from "../../../shared/cloudLaneLaunch";
+import { CLOUD_LAUNCH_CONTENT_TYPES, CLOUD_LAUNCH_TOO_BIG_MESSAGE, cloudLaunchAppArgs, cloudLaunchLaneFields } from "../../../shared/cloudLaneLaunch";
 import { createCloudApiClient, CloudApiError } from "../../../shared/cloudApiClient";
 import type {
   AgentChatFileRef,
@@ -89,22 +89,8 @@ export type CloudLaneStageHandle = {
 const retryableStart = (error: unknown): boolean =>
   error instanceof CloudApiError && (error.status === 0 || error.status === 429 || error.status >= 500 || error.code === "create_in_progress");
 
-const CONTENT_TYPES: Record<string, string> = {
-  ".png": "image/png",
-  ".jpg": "image/jpeg",
-  ".jpeg": "image/jpeg",
-  ".gif": "image/gif",
-  ".webp": "image/webp",
-  ".heic": "image/heic",
-  ".pdf": "application/pdf",
-  ".txt": "text/plain",
-  ".md": "text/markdown",
-  ".json": "application/json",
-  ".csv": "text/csv",
-};
-
 function contentTypeOf(file: AgentChatFileRef, readPath: string): string {
-  const known = CONTENT_TYPES[path.extname(readPath).toLowerCase()];
+  const known = CLOUD_LAUNCH_CONTENT_TYPES[path.extname(readPath).toLowerCase()];
   if (known) return known;
   return file.type === "image" ? "image/png" : "application/octet-stream";
 }
