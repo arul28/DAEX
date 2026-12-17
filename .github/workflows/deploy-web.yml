@@ -204,7 +204,9 @@ jobs:
           echo "::error::deployed bundle did not propagate (built=$built live=$live)"; exit 1
 
   account-directory:
-    needs: [changes, password-key-service, push-relay]
+    needs: [changes, website, password-key-service, push-relay]
+    # Its emails show images on daex.dev, and a missing one is cached there as
+    # a 404, so the website goes first (a failed one does not hold this back).
     # The directory calls the push relay, so the relay it expects goes live first.
     # A relay deploy with nothing to do does not hold it back; one skipped because
     # the key service failed does.

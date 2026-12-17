@@ -8,6 +8,8 @@ import {
   getChatLaunchLocalRecord,
   markChatLaunchStartFailed,
   noteChatLaunchCancelHere,
+  noteChatLaunchPromptRestored,
+  recordChatLaunchAcceptedHeldPaths,
   removeChatLaunch,
   removeOptimisticQueuedMessage,
   resetChatLaunchStartFailure,
@@ -36,6 +38,7 @@ import { CLOUD_COMPUTER_SLEEPING_CODE } from "../../../../../../account-director
 import { CLOUD_WAKE_WAIT_MS } from "../../../../shared/adeCloud";
 import { BRAND } from "../../../../shared/brand";
 import type { ChatLaunchLocalRecord } from "../../../state/chatLaunchStore";
+import { resolveCloudLaunchAttachmentSources } from "./cloudLaunchAttachmentSources";
 
 /**
  * Every button a launch surface offers (thread card, slide-out, sidebar) goes
@@ -164,6 +167,11 @@ async function startAfterCloudWake(
   throw new Error(`${name} went to sleep before this launch could start, and it is not awake yet${reason}. Nothing was started. Retry once it is awake.`);
 }
 
+/** Launches still resolving renderer-side cloud attachments before `api.start` has been sent. */
+const pendingPreStartLaunches = new Set<string>();
+/** Launches cancelled locally while `resolveCloudLaunchAttachmentSources` was still running. */
+const cancelledBeforeStartLaunches = new Set<string>();
+
 /**
  * Send (or re-send) this window's `start` for a launch it registered. Never
  * awaited by the launching composer: the UI has already moved on. With
@@ -176,8 +184,11 @@ export function startChatLaunch(
 ): Promise<StartChatLaunchOutcome> {
   const record = getChatLaunchLocalRecord(launchId);
   if (!record) return Promise.resolve("failed");
+  cancelledBeforeStartLaunches.delete(launchId);
   const api = window.ade?.chatLaunch;
   const fail = (error: unknown): StartChatLaunchOutcome => {
+    pendingPreStartLaunches.delete(launchId);
+    if (cancelledBeforeStartLaunches.delete(launchId)) return "failed";
     if (options.onUnsupported && (!api || isChatLaunchUnsupportedError(error))) {
       const snapshot = getChatLaunchEntry(launchId)?.snapshot ?? null;
       removeChatLaunch(launchId);
@@ -190,9 +201,28 @@ export function startChatLaunch(
     return "failed";
   };
   if (!api) return Promise.resolve(fail(new Error("New-lane launches are not available in this window.")));
-  let request: Promise<ChatLaunchSnapshot>;
+  let request: Promise<ChatLaunchSnapshot | null>;
   try {
-    request = api.start(record.args, requireChatPin(record.pin));
+    const pin = requireChatPin(record.pin);
+    const cloudAttachments = record.args.cloud
+      ? [
+        ...(record.args.attachments ?? []),
+        ...(record.args.chat?.message?.attachments ?? []),
+      ]
+      : [];
+    if (cloudAttachments.length > 0) {
+      pendingPreStartLaunches.add(launchId);
+      request = resolveCloudLaunchAttachmentSources(cloudAttachments, record.attachmentOwner ?? null).then((attachmentSources) => {
+        pendingPreStartLaunches.delete(launchId);
+        const current = getChatLaunchEntry(launchId);
+        if (cancelledBeforeStartLaunches.delete(launchId) || !current || current.snapshot.phase === "cancelled") {
+          return null;
+        }
+        return attachmentSources ? api.start(record.args, pin, attachmentSources) : api.start(record.args, pin);
+      });
+    } else {
+      request = api.start(record.args, pin);
+    }
   } catch (error) {
     return Promise.resolve(fail(error));
   }
@@ -201,6 +231,7 @@ export function startChatLaunch(
     .catch((error: unknown) => (refusedForSleep(error) ? startAfterCloudWake(launchId, record, api, error) : Promise.reject(error)))
     .then(
       (snapshot): StartChatLaunchOutcome => {
+        if (!snapshot) return "failed";
         applyResult(launchId, snapshot);
         return "started";
       },
@@ -260,15 +291,21 @@ export async function cancelChatLaunch(launchId: string, options: { restorePromp
   // and the composer must not stay empty for that. The tab stays until the
   // host accepts: a refusal means the agent is already running, and closing
   // its tab would leave that prompt free to send a second time.
-  if (restore) queueChatLaunchDraftRestore(restore);
+  if (restore) {
+    noteChatLaunchPromptRestored(launchId, true);
+    queueChatLaunchDraftRestore(restore);
+  }
   const closeTab = () => announceChatLaunchClosed(closedNoticeFor(snapshot), restore);
   try {
-    // Waiting here for a sleeping DAEX Cloud computer (`startAfterCloudWake`): the host never took it either.
-    if (!entry.hostSeen && (entry.startError != null || entry.waitingForWake)) {
+    // Waiting here for a sleeping DAEX Cloud computer (`startAfterCloudWake`) or resolving
+    // cloud attachments before `api.start`: the host has not taken this launch yet.
+    const resolvingAttachments = pendingPreStartLaunches.has(launchId);
+    if (!entry.hostSeen && (entry.startError != null || entry.waitingForWake || resolvingAttachments)) {
+      if (resolvingAttachments) cancelledBeforeStartLaunches.add(launchId);
       // The host never accepted it. Cancel anyway in case a timed-out start did
       // land, but never let that block removing the card.
       if (entry.binding) void window.ade?.chatLaunch?.cancel({ launchId }, entry.binding).catch(() => undefined);
-      removeChatLaunch(launchId);
+      removeChatLaunch(launchId, { keepHeldAttachments: restorePrompt });
       closeTab();
       return;
     }
@@ -286,7 +323,10 @@ export async function cancelChatLaunch(launchId: string, options: { restorePromp
     if (endNote) showToast({ title: snapshot.kind === "lane" ? "Lane cancelled" : "Chat cancelled", message: endNote, tone: "info" });
   } catch (error) {
     noteChatLaunchCancelHere(launchId, true);
-    if (cancelWasRefused(error)) consumeChatLaunchDraftRestore(launchId);
+    if (cancelWasRefused(error)) {
+      noteChatLaunchPromptRestored(launchId, false);
+      consumeChatLaunchDraftRestore(launchId);
+    }
     throw error;
   } finally {
     // Drop the local record only after the host has been told. Forgetting it
@@ -361,6 +401,7 @@ export function queueChatLaunchMessage(
     attachments?: AgentChatFileRef[];
     contextAttachments?: AgentChatContextAttachment[];
   },
+  options: { attachmentOwner?: OpenProjectBinding | null } = {},
 ): Promise<{ issueContextKept: boolean }> {
   const clientSendId = newClientSendId();
   const optimisticId = `local:${clientSendId}`;
@@ -369,11 +410,21 @@ export function queueChatLaunchMessage(
   const send = async (): Promise<{ issueContextKept: boolean }> => {
     await whenHostAccepted(launchId);
     const { id: _id, createdAt: _createdAt, ...fields } = queued;
-    const snapshot = await window.ade.chatLaunch.queueMessage({ launchId, ...fields, clientSendId }, requireChatPin(pinFor(launchId)));
+    const pin = requireChatPin(pinFor(launchId));
+    const isCloudLaunch = getChatLaunchEntry(launchId)?.snapshot.cloud != null;
+    const attachmentSources = isCloudLaunch && fields.attachments?.length
+      ? await resolveCloudLaunchAttachmentSources(fields.attachments, options.attachmentOwner ?? null)
+      : null;
+    const snapshot = attachmentSources
+      ? await window.ade.chatLaunch.queueMessage({ launchId, ...fields, clientSendId }, pin, attachmentSources)
+      : await window.ade.chatLaunch.queueMessage({ launchId, ...fields, clientSendId }, pin);
     // An older host answers an unknown launch with null instead of throwing.
     if (!snapshot) throw new Error(LAUNCH_NOT_FOUND_MESSAGE);
     // The host's copy (its own id) replaces the stand-in.
     removeOptimisticQueuedMessage(launchId, optimisticId);
+    if (isCloudLaunch && fields.attachments?.length) {
+      recordChatLaunchAcceptedHeldPaths(launchId, fields.attachments);
+    }
     applyResult(launchId, snapshot);
     return { issueContextKept: hostKeptQueuedIssueContext(snapshot, message) };
   };

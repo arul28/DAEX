@@ -3626,7 +3626,8 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
     $ daex chat handoff <session> --model openai/gpt-5.6-sol --note "focus on tests"
                                                     Start a new chat with an extra handoff note
     $ daex chat handoff <session> --model openai/gpt-5.6-sol --target-lane <lane-id>
-                                                    Brief handoff into a different lane (same project)
+                                                    Brief handoff into a different lane (same project; accepts --through-turn too;
+                                                    neither flag works with --to)
     $ daex chat handoff <session> --to "Mac mini" --model anthropic/claude-opus-5 --prompt "run the UI tests next"
                                                     Move the chat to another machine on your account (brief by
                                                     default; --fork carries full history). --to names the
@@ -3658,8 +3659,8 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
                                                     --brief). --all includes CLIs.
     $ daex chat move --status <batch-id>             Show batch progress and per-item state
     $ daex chat move --retry <batch-id>              Resume remaining batch items
-    $ daex chat fork <session> --model openai/gpt-5.6-sol
-                                                    Carry this conversation into a new chat (same provider)
+    $ daex chat fork <session> --model openai/gpt-5.6-sol [--target-lane <lane-id>]
+                                                    Carry this conversation into a new chat (same or different provider/lane)
     $ daex chat fork <cli-session> [--model <model>]  A CLI session (Claude Code, Codex, …) forks into a new chat from its
                                                     own conversation file; without --model it keeps the CLI's model.
                                                     handoff <cli-session> sends a brief instead (its terminal output when
@@ -3759,13 +3760,14 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
     reasoning tiers and fast-mode support.
 
   Handoff notes:
-    fork stays on the source provider and in the source lane; brief summarizes
-    the chat, can switch provider, and accepts --target-lane.
-    Claude, Codex, OpenCode, and Droid fork through the provider's own fork.
-    Cursor has no fork surface, so ${BRAND.NAME} forks it by replaying this conversation
-    into a fresh Cursor agent instead of copying a provider thread; the oldest
-    turns drop if the transcript exceeds the target model's context window or
-    provider input limit.
+    Both brief and fork accept --target-lane (any active lane in the project)
+    and --through-turn (cut off later turns on a chat), on this computer only;
+    a move with --to refuses both.
+    Same-provider, same-lane forks use the provider's own native fork where
+    available; switching provider or lane replays the transcript onto a fresh
+    thread in the target lane's worktree, dropping oldest turns only if the
+    transcript exceeds the replay budget (a share of the target model's context
+    window) or the provider input limit.
 
   Personal chats attach to the machine-owned ${BRAND.NAME} brain and never register a
   project. They work with a desktopless brain and through the same
@@ -15836,6 +15838,9 @@ function buildChatPlan(args: string[]): CliPlan {
       if (readValue(args, ["--target-lane", "--target-lane-id"]) !== null) {
         throw new CliUsageError("--target-lane is for a handoff on this machine. The other machine picks or creates the lane.");
       }
+      if (readValue(args, ["--through-turn"]) !== null) {
+        throw new CliUsageError("--through-turn is for a handoff on this machine; a move to another machine carries the whole chat.");
+      }
       const target = readHandoffTarget(args, sub, { modelOptional: true });
       return {
         kind: "execute",
@@ -15863,13 +15868,7 @@ function buildChatPlan(args: string[]): CliPlan {
     // model it ran; a chat without one is refused by the runtime.
     const { mode, targetModelId, settings } = readHandoffTarget(args, sub, { modelOptional: true });
     const targetLaneId = readValue(args, ["--target-lane", "--target-lane-id"]);
-    if (targetLaneId !== null && mode === "fork") {
-      throw new CliUsageError("chat fork stays in the source lane; --target-lane is only valid for brief handoffs.");
-    }
     const throughTurnId = readValue(args, ["--through-turn"]);
-    if (throughTurnId !== null && mode !== "fork") {
-      throw new CliUsageError("--through-turn only applies to chat fork.");
-    }
     return {
       kind: "execute",
       label: mode === "fork" ? "chat fork" : "chat handoff",

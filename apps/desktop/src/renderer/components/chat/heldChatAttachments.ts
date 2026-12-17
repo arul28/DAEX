@@ -1,4 +1,5 @@
 import type { AgentChatEventEnvelope, AgentChatFileRef } from "../../../shared/types";
+import { HELD_ATTACHMENT_PATH_PREFIX, heldAttachmentGoneMessage } from "../../../shared/cloudLaneLaunch";
 import { captureError } from "../../../shared/sentry/capture";
 import { isWebClientMode } from "../../lib/webClientMode";
 import { registerAccountOwnedCache } from "../../state/accountOwnedCaches";
@@ -32,7 +33,6 @@ import { registerAccountOwnedCache } from "../../state/accountOwnedCaches";
  * `MAX_HELD_CHARS`, the next one is copied to the computer at once, as before.
  */
 
-const HELD_PATH_PREFIX = "ade-held:";
 /** Base64 characters kept for all held files: the same budget the draft sources keep. */
 const MAX_HELD_CHARS = 64 * 1024 * 1024;
 
@@ -239,7 +239,7 @@ export async function hydrateHeldAttachment(path: string): Promise<HeldAttachmen
   }
   // Released (or the account changed) while the read ran: the bytes stay gone.
   if (read.released) return null;
-  if (!stored || typeof stored.data !== "string" || !stored.data) return null;
+  if (!stored || typeof stored.data !== "string") return null;
   // Read while another read of the same file ran: keep the first.
   const raced = held.get(path);
   if (raced) return raced;
@@ -281,7 +281,12 @@ function newId(): string {
 
 /** True for the stand-in path of a file kept on this device. */
 export function isHeldAttachmentPath(path: string): boolean {
-  return path.startsWith(HELD_PATH_PREFIX);
+  return path.startsWith(HELD_ATTACHMENT_PATH_PREFIX);
+}
+
+/** Whether a held file's bytes are currently loaded in this window's memory (used by DAEX Web, which has no IndexedDB store). */
+export function hasHeldAttachmentBytesInMemory(path: string): boolean {
+  return isHeldAttachmentPath(path) && held.has(path);
 }
 
 /** Whether any of these attachments is kept on this device. Cheap: every send asks. */
@@ -298,7 +303,7 @@ export function hasHeldAttachments(attachments: readonly AgentChatFileRef[]): bo
 export function holdAttachmentBytes(args: { data: string; filename: string; mimeType: string | null }): string | null {
   if (heldChars + args.data.length > MAX_HELD_CHARS) return null;
   const name = args.filename.split(/[\\/]/).pop()?.trim() || "attachment";
-  const path = `${HELD_PATH_PREFIX}${newId()}/${name}`;
+  const path = `${HELD_ATTACHMENT_PATH_PREFIX}${newId()}/${name}`;
   const entry: HeldAttachment = { data: args.data, filename: name, mimeType: args.mimeType, staged: new Map() };
   held.set(path, entry);
   heldChars += args.data.length;
@@ -314,11 +319,6 @@ export async function heldAttachmentImageDataUrl(path: string): Promise<{ dataUr
   const entry = await hydrateHeldAttachment(path);
   if (!entry) throw new Error(heldAttachmentGoneMessage(path));
   return { dataUrl: `data:${entry.mimeType || "image/png"};base64,${entry.data}` };
-}
-
-function heldAttachmentGoneMessage(path: string): string {
-  const name = path.split("/").pop() || "a file";
-  return `"${name}" was kept on this device until you sent, and its file isn't here anymore. Remove it and attach it again.`;
 }
 
 /** A held file's bytes, carried across a same-tab redirect (the web keeps no stored copy). */
@@ -344,7 +344,7 @@ export function heldAttachmentsToCarry(paths: readonly string[], maxChars: numbe
  */
 export function restoreCarriedHeldAttachments(carried: readonly CarriedHeldAttachment[]): void {
   for (const item of carried) {
-    if (typeof item?.path !== "string" || !isHeldAttachmentPath(item.path) || typeof item.data !== "string" || !item.data) continue;
+    if (typeof item?.path !== "string" || !isHeldAttachmentPath(item.path) || typeof item.data !== "string") continue;
     if (held.has(item.path) || heldChars + item.data.length > MAX_HELD_CHARS) continue;
     held.set(item.path, {
       data: item.data,

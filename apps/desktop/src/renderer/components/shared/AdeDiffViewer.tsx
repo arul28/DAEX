@@ -137,7 +137,7 @@ function makeFileContents(path: string, contents: string, suffix: string): FileC
 
 function parseCachedPatch(patchText: string, path: string): FileDiffMetadata | null {
   const cacheKeyPrefix = `patch:${path}:${hashDiffContent(patchText)}`;
-  const parsed = parsePatchFiles(patchText, cacheKeyPrefix);
+  const parsed = parsePatchFiles(patchText, { cacheKeyPrefix });
   if (parsed.length !== 1 || parsed[0]?.files.length !== 1) return null;
   return parsed[0].files[0] ?? null;
 }

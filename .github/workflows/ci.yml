@@ -490,21 +490,40 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 24
-      - uses: actions/cache/restore@v4
+      # `install` warms these entries, but an entry can still be missing when
+      # `packages` starts (for example, under 10 GB cache eviction); fall back
+      # to `npm ci` per missing group (sdk before chat-ui for its `file:../sdk`
+      # link) without saving.
+      - name: Restore sdk node_modules cache
+        id: cache_sdk
+        uses: actions/cache/restore@v4
         with:
           path: |
             packages/sdk/node_modules
           key: nm-sdk-v1-${{ runner.os }}-${{ hashFiles('packages/sdk/package-lock.json') }}
-      - uses: actions/cache/restore@v4
+      - name: Install sdk node_modules (no cache entry)
+        if: steps.cache_sdk.outputs.cache-hit != 'true'
+        run: cd packages/sdk && npm ci
+      - name: Restore chat-ui node_modules cache
+        id: cache_chat_ui
+        uses: actions/cache/restore@v4
         with:
           path: |
             packages/chat-ui/node_modules
           key: nm-chat-ui-v1-${{ runner.os }}-${{ hashFiles('packages/chat-ui/package-lock.json') }}
-      - uses: actions/cache/restore@v4
+      - name: Install chat-ui node_modules (no cache entry)
+        if: steps.cache_chat_ui.outputs.cache-hit != 'true'
+        run: cd packages/chat-ui && npm ci
+      - name: Restore web node_modules cache
+        id: cache_web
+        uses: actions/cache/restore@v4
         with:
           path: |
             apps/web/node_modules
           key: nm-web-v1-${{ runner.os }}-${{ hashFiles('apps/web/package-lock.json') }}
+      - name: Install web node_modules (no cache entry)
+        if: steps.cache_web.outputs.cache-hit != 'true'
+        run: cd apps/web && npm ci
       - name: "sdk: typecheck"
         run: cd packages/sdk && npm run typecheck
       - name: "sdk: wire types"

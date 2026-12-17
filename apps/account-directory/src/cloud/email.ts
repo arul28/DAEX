@@ -4,13 +4,12 @@
  * line and carries on. A failed send never fails the work that asked for it.
  */
 
+import { COLORS, escapeHtml, FONT, paragraph, renderEmailPage, type EmailAction } from "../emailFrame";
+
 export const RESEND_URL = "https://api.resend.com/emails";
 export const CLERK_USERS_URL = "https://api.clerk.com/v1/users";
 export const FROM_ADDRESS = "DAEX <notifications@daex.dev>";
 export const REQUEST_TIMEOUT_MS = 10_000;
-export const LOGO_URL = "https://daex.dev/logo.png";
-export const SITE_URL = "https://daex.dev";
-export const FONT = "-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif";
 
 export type CloudEmailEnv = {
   RESEND_API_KEY?: string;
@@ -29,20 +28,14 @@ export type CloudEmail =
   | { userId: string; subject: string; text: string; percentUsed?: number; kind?: string; idempotencyKey?: string }
   | { owner: true; subject: string; text: string; kind?: string; idempotencyKey?: string };
 
-export const escapeHtml = (value: string): string => value
-  .replace(/&/g, "&amp;")
-  .replace(/</g, "&lt;")
-  .replace(/>/g, "&gt;")
-  .replace(/"/g, "&quot;");
-
 function hoursMeter(percentUsed: number): string {
   const percent = Math.min(100, Math.max(0, Math.round(percentUsed)));
-  const color = percent >= 100 ? "#ef4444" : percent >= 95 ? "#f59e0b" : "#7c3aed";
+  const color = percent >= 100 ? "#ef4444" : percent >= 95 ? "#f59e0b" : COLORS.violet;
   // A zero-width cell makes some clients drop the row, so an empty side is left out.
   const left = percent > 0 ? `<td width="${percent}%" height="8" bgcolor="${color}" style="background:${color};font-size:0;line-height:0;">&nbsp;</td>` : "";
-  const right = percent < 100 ? `<td height="8" bgcolor="#27273a" style="background:#27273a;font-size:0;line-height:0;">&nbsp;</td>` : "";
+  const right = percent < 100 ? `<td class="track" height="8" bgcolor="${COLORS.hairline}" style="background:${COLORS.hairline};font-size:0;line-height:0;">&nbsp;</td>` : "";
   return `<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="margin:0 0 8px;border-radius:4px;overflow:hidden;"><tr>${left}${right}</tr></table>
-<p style="margin:0 0 24px;font:13px/18px ${FONT};color:#8b8b9a;">${percent}% of this period's credits used</p>`;
+<p class="muted" style="margin:0 0 20px;font:13px/18px ${FONT};color:${COLORS.muted};">${percent}% of this period's credits used</p>`;
 }
 
 const CLOUD_FOOTER = "DAEX Cloud account notice, sent automatically. Replies to this address aren't read.";
@@ -52,38 +45,20 @@ type RenderedEmail = {
   text: string;
   percentUsed?: number;
   /** One button under the text. The URL must be one this Worker built. */
-  action?: { label: string; url: string };
+  action?: EmailAction;
   footer?: string;
 };
 
-function actionButton(action: { label: string; url: string }): string {
-  const href = escapeHtml(action.url);
-  return `<table role="presentation" cellpadding="0" cellspacing="0" border="0" style="margin:8px 0 16px;"><tr><td bgcolor="#7c3aed" style="background:#7c3aed;border-radius:8px;"><a href="${href}" style="display:inline-block;padding:12px 20px;font:600 15px/20px ${FONT};color:#ffffff;text-decoration:none;">${escapeHtml(action.label)}</a></td></tr></table>`;
-}
-
 function renderCloudEmail(email: RenderedEmail): string {
   const lines = email.text.split("\n").map((line) => line.trim()).filter(Boolean);
-  const paragraphs = lines
-    .map((line) => `<p style="margin:0 0 16px;font:16px/25px ${FONT};color:#c9c9d4;">${escapeHtml(line)}</p>`)
-    .join("\n");
-  const meter = email.percentUsed != null ? hoursMeter(email.percentUsed) : "";
-  const button = email.action ? actionButton(email.action) : "";
-  return `<!doctype html>
-<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<meta name="color-scheme" content="dark"><meta name="supported-color-schemes" content="dark"><title>${escapeHtml(email.subject)}</title></head>
-<body style="margin:0;padding:0;background:#0a0a0f;">
-<div style="display:none;max-height:0;overflow:hidden;opacity:0;">${escapeHtml(lines[0] ?? email.subject)}</div>
-<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" bgcolor="#0a0a0f" style="background:#0a0a0f;"><tr><td align="center" style="padding:40px 16px;">
-<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="max-width:520px;">
-<tr><td style="padding:0 4px 20px;"><a href="${SITE_URL}" style="text-decoration:none;"><img src="${LOGO_URL}" width="72" height="35" alt="DAEX" style="display:block;border:0;font:700 24px ${FONT};color:#f5f5f7;"></a></td></tr>
-<tr><td bgcolor="#16161e" style="background:#16161e;border:1px solid #27273a;border-radius:12px;padding:32px;">
-<h1 style="margin:0 0 16px;font:600 22px/30px ${FONT};color:#f5f5f7;">${escapeHtml(email.subject)}</h1>
-${meter}${paragraphs}
-${button}
-</td></tr>
-<tr><td style="padding:20px 4px 0;font:12px/18px ${FONT};color:#6b6b7a;">${escapeHtml(email.footer ?? CLOUD_FOOTER)}<br><a href="${SITE_URL}" style="color:#8b8b9a;text-decoration:underline;">daex.dev</a></td></tr>
-</table></td></tr></table>
-</body></html>`;
+  return renderEmailPage({
+    subject: email.subject,
+    preheader: lines[0] ?? email.subject,
+    heading: email.subject,
+    action: email.action,
+    body: [email.percentUsed != null ? hoursMeter(email.percentUsed) : "", ...lines.map((line) => paragraph(escapeHtml(line)))].join("\n"),
+    footer: email.footer ?? CLOUD_FOOTER,
+  });
 }
 
 /**

@@ -5609,18 +5609,25 @@ export type AgentChatHandoffArgs = {
   targetModelId: ModelId;
   mode?: "brief" | "fork";
   /**
-   * Lane for the new chat. Brief handoffs may target any lane in the same
-   * project (the renderer creates a new lane first when the user picks
-   * "new lane"). Fork handoffs must stay in the source lane because provider
-   * transcripts are keyed to the lane worktree; a differing value is rejected.
+   * Lane for the new chat. Both brief and fork handoffs may target any active
+   * lane in the same project (the renderer creates a new lane first when the
+   * user picks "new lane"). Forking into a different lane replays the kept
+   * transcript onto a fresh provider thread rooted in that lane's worktree.
    */
   targetLaneId?: string | null;
+  /**
+   * Set when the caller just made `targetLaneId` for this handoff, with a
+   * placeholder name and temporary branch. A fork with no `handoffNote` then
+   * renames that lane once from the new chat's first message, unless a person
+   * renamed it first (`expectedName` is the placeholder it checks against).
+   */
+  autoNamedTargetLane?: { expectedName: string; temporaryBranch: string } | null;
   /** Optional user-authored note appended to the handoff prompt. Blank notes are ignored. */
   handoffNote?: string | null;
   /**
-   * Fork only: keep the conversation through this finished turn and drop the
-   * later ones ("Fork from here"). Omitted, or the latest turn, forks the
-   * whole chat.
+   * Keep the conversation through this finished turn and drop later turns
+   * ("Fork from here"). Applies to both fork and brief handoffs of chats (not
+   * CLI sessions). Omitted, or the latest turn, uses the whole chat.
    */
   throughTurnId?: string | null;
   /** Who made the call; see `AgentChatRuntimeActor`. Absent means a person. */
@@ -5671,6 +5678,13 @@ export type AgentChatHandoffResult = {
    * id, so the brief carries the terminal's last output instead.
    */
   cliContextSource?: "provider_transcript" | "terminal_output";
+  /**
+   * Task seed derived strictly from the handoff's kept scope (pre-cutoff
+   * brief/transcript plus any handoff note), used by callers that auto-created
+   * a new lane to run background AI lane naming without leaking post-cutoff
+   * source turns.
+   */
+  laneNamingPrompt?: string;
 };
 
 /**
@@ -6644,6 +6658,8 @@ export type AgentChatSuggestLaneNameArgs = {
   attachments?: AgentChatFileRef[];
   /** Values typed for the branch pattern's custom variables; the AI never overwrites them. */
   branchVars?: Record<string, string> | null;
+  /** Existing lane names (e.g. the source lane on a handoff/fork) the new lane must not copy. */
+  avoidLaneNames?: string[];
 };
 
 export type AutoLaneIdentitySuggestion = {

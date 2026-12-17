@@ -93,6 +93,11 @@ export async function prepareDeviceHeldForSend(args: {
    * Home handed over may still be on the machine they were attached on.
    */
   copySavedElsewhere?: boolean;
+  /**
+   * Machine that owns attachments when `attachmentMachine(path)` has no
+   * in-window record (for instance, after a reload restores a saved draft).
+   */
+  fallbackAttachmentOwner?: OpenProjectBinding | null;
 }): Promise<{
   attachments: AgentChatFileRef[];
   stagedHeldPaths: string[];
@@ -126,7 +131,7 @@ export async function prepareDeviceHeldForSend(args: {
   if ((sessionId || args.copySavedElsewhere) && pin) {
     const savedElsewhere = (attachment: AgentChatFileRef): OpenProjectBinding | null => {
       if (attachment.type === "image-url" || isHeldAttachmentPath(attachment.path)) return null;
-      const machine = attachmentMachine(attachment.path);
+      const machine = attachmentMachine(attachment.path) ?? args.fallbackAttachmentOwner ?? null;
       return machine && machine.key !== pin.key ? machine : null;
     };
     if (attachments.some(savedElsewhere)) {

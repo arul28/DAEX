@@ -417,11 +417,22 @@ export type StartAccountCloudChat = {
   files?: AccountCloudLaunchFile[];
 };
 
-/** A file of a launch's first message: its name, and how to read its bytes (from the tab's machine). */
-export type AccountCloudLaunchFile = { name: string; read: () => Promise<{ bytes: Uint8Array; contentType: string }> };
+/** A file of a launch's first message: its name, how to read its bytes, and optional local cleanup once uploaded or discarded. */
+export type AccountCloudLaunchFile = {
+  name: string;
+  read: () => Promise<{ bytes: Uint8Array; contentType: string }>;
+  release?: () => void;
+};
 
 /** Files not sent yet, by launch: a Retry sends them before it starts again. In this tab only. */
 const unsentFiles = new Map<string, AccountCloudLaunchFile[]>();
+
+function releaseUnsentFiles(launchId: string): void {
+  const files = unsentFiles.get(launchId);
+  if (!files) return;
+  unsentFiles.delete(launchId);
+  for (const file of files) file.release?.();
+}
 
 /** Sends each file, then names them all on the start request. Throws a sentence that names the file. */
 async function sendLaunchFiles(launchId: string, files: readonly AccountCloudLaunchFile[]): Promise<CloudLaunchAttachment[]> {
@@ -450,7 +461,7 @@ async function withSentFiles(launchId: string, request: CloudLaunchStartRequest)
   try {
     const attachments = await sendLaunchFiles(launchId, files);
     if (accountEpoch !== epoch) return null;
-    unsentFiles.delete(launchId);
+    releaseUnsentFiles(launchId);
     const next: CloudLaunchStartRequest = { ...request, chat: { ...request.chat, attachments } };
     patchEntry(launchId, { request: next });
     return next;
@@ -627,6 +638,7 @@ export async function cancelAccountCloudLaunch(launchId: string, options: { dele
     return;
   }
   settleDeleteOwed(launchId);
+  releaseUnsentFiles(launchId);
   patchEntry(launchId, { record });
 }
 
@@ -705,6 +717,7 @@ export function hideAccountCloudLaunch(launchId: string): void {
   const entry = snapshot.entries.find((candidate) => candidate.launchId === launchId);
   if (!entry || !accountCloudLaunchHideable(entry)) return;
   rememberHidden(launchId);
+  releaseUnsentFiles(launchId);
   setEntries(snapshot.entries.filter((candidate) => candidate.launchId !== launchId));
 }
 
