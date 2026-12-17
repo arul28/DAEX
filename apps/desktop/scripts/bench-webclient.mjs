@@ -596,8 +596,14 @@ async function startDevServer(side) {
 }
 
 function stopDevServer(server) {
-  trackedChildren.delete(server.child);
+  if (!server?.child) return;
   killChildTreeSync(server.child, "SIGTERM");
+  const timer = setTimeout(() => {
+    if (server.child.exitCode === null && server.child.signalCode === null) {
+      killChildTreeSync(server.child, "SIGKILL");
+    }
+  }, 2_000);
+  timer.unref?.();
 }
 
 // Other worktrees' Vite and Electron processes share this machine; record them

@@ -353,6 +353,10 @@ export function createExpoMetroService(deps: { logger?: Logger; resolveNode?: ()
     const take = (stream: "stdout" | "stderr") => {
       let partial = "";
       return (chunk: Buffer) => {
+        // Any Metro output (bundle requests, HMR reloads, client connections)
+        // means the server is actively in use; push out the idle shutdown timer.
+        const current = running.get(key);
+        if (current?.child === child) armIdleTimer(key, current);
         const lines = `${partial}${chunk.toString("utf8")}`.split(/\r?\n/);
         partial = lines.pop() ?? "";
         for (const line of lines) {

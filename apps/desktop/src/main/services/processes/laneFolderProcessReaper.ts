@@ -192,14 +192,14 @@ export function parseWindowsCimProcessRows(stdout: string): SystemProcessInfo[] 
 function execFileStdout(command: string, args: string[], timeoutMs = PROCESS_LIST_TIMEOUT_MS): Promise<string> {
   if (offThreadSpawnEnabled()) {
     return execFileOffThread(command, args, { timeoutMs, maxBuffer: 50 * 1024 * 1024 })
-      .then((result) => (result.error || result.exitCode !== 0 ? "" : result.stdout));
+      .then((result) => (result.stdout ? result.stdout : ""));
   }
   return new Promise((resolve) => {
     execFile(
       command,
       args,
       { encoding: "utf8", windowsHide: true, timeout: timeoutMs, maxBuffer: 50 * 1024 * 1024 },
-      (error, stdout) => resolve(error ? "" : String(stdout ?? "")),
+      (_error, stdout) => resolve(stdout ? String(stdout) : ""),
     );
   });
 }
@@ -264,7 +264,8 @@ export async function listSystemProcesses(
   currentUid: number | null = typeof process.getuid === "function" ? process.getuid() : null,
 ): Promise<SystemProcessInfo[]> {
   if (platform === "win32") {
-    const script = "Get-CimInstance Win32_Process -ErrorAction SilentlyContinue"
+    const script = "$me = $env:USERNAME; Get-CimInstance Win32_Process -ErrorAction SilentlyContinue"
+      + " | Where-Object { $o = Invoke-CimMethod -InputObject $_ -MethodName GetOwner -ErrorAction SilentlyContinue; $o -and $o.User -ieq $me }"
       + " | ForEach-Object { \"$($_.ProcessId)`t$($_.ParentProcessId)`t$($_.ExecutablePath)`t$($_.CommandLine)\" }";
     const stdout = await execFileStdout(
       windowsPowerShellCommand(platform),
@@ -338,8 +339,12 @@ export function selectLaneFolderProcesses(
   const targetFolders = [resolveForPlatform(folderPath, platform)];
   if (platform === process.platform) {
     try {
+      const stat = fs.lstatSync(folderPath);
+      if (stat.isSymbolicLink()) return [];
       const real = fs.realpathSync(folderPath);
-      if (!targetFolders.includes(real)) targetFolders.push(real);
+      if (!isUnsafeFolderTarget(real, platform) && !targetFolders.includes(real)) {
+        targetFolders.push(real);
+      }
     } catch {
       // Folder may already be renamed/deleted; lexical path still matches.
     }
@@ -465,11 +470,21 @@ export async function reapLaneFolderProcesses(
       stoppedPids.push(target.pid);
       continue;
     }
+    const confirmStillMatches = async (): Promise<boolean> => {
+      try {
+        const freshRows = await listProcesses();
+        const freshMatches = selectLaneFolderProcesses(freshRows, folderPath, { platform, selfPid, currentUid });
+        return freshMatches.some((row) => row.pid === target.pid && row.command === target.command);
+      } catch {
+        return false;
+      }
+    };
     const outcome = await terminateOrphanProcess(target.pid, {
       platform,
       graceMs,
       isAlive,
       waitMs,
+      confirm: confirmStillMatches,
       kill: (pid, signal) => {
         if (useGroup) {
           try {

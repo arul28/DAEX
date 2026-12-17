@@ -217,10 +217,11 @@ export async function approveInHeadlessChromium(args: {
     const port = await new Promise<number | null>((resolve) => {
       let stderr = "";
       let done = false;
+      let timer: NodeJS.Timeout | null = null;
       const finish = (value: number | null) => {
         if (done) return;
         done = true;
-        clearTimeout(timer);
+        if (timer) clearTimeout(timer);
         args.signal.removeEventListener("abort", onAbort);
         resolve(value);
       };
@@ -230,7 +231,7 @@ export async function approveInHeadlessChromium(args: {
         return;
       }
       args.signal.addEventListener("abort", onAbort, { once: true });
-      const timer = setTimeout(() => finish(null), DEVTOOLS_WAIT_MS);
+      timer = setTimeout(() => finish(null), DEVTOOLS_WAIT_MS);
       const onStderr = (chunk: Buffer) => {
         stderr += chunk.toString("utf8");
         const match = /DevTools listening on ws:\/\/127\.0\.0\.1:(\d+)\//.exec(stderr);

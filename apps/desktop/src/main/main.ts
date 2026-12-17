@@ -11136,7 +11136,10 @@ app.whenReady().then(async () => {
         .then(({ disposeAllDroidSdkConnections }) => disposeAllDroidSdkConnections())
         .catch(() => {});
       void import("./services/chat/piSdkPool")
-        .then(({ disposeAllPiSdkConnections }) => disposeAllPiSdkConnections())
+        .then(async ({ disposeAllPiSdkConnections, waitForPiSdkCredentialWrites }) => {
+          disposeAllPiSdkConnections();
+          await waitForPiSdkCredentialWrites();
+        })
         .catch(() => {});
     }
     terminateLoginImportWorkersBestEffort();

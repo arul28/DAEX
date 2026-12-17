@@ -92,24 +92,40 @@ function isLinuxUserSubreaperCommand(command: string): boolean {
  * Extracts a lane worktree root path from a cwd or command string if it points
  * into `<root>/.ade/worktrees/<entry>` or `<root>/.daex/worktrees/<entry>`.
  */
-export function extractWorktreeRoot(text: string): { root: string; entryName: string; isDeletingTrash: boolean } | null {
+export function extractWorktreeRoot(
+  text: string,
+  options: { isFullPath?: boolean } = {},
+): { root: string; entryName: string; isDeletingTrash: boolean } | null {
   if (!text) return null;
   const normalized = text.replace(/\\/g, "/").replace(/\s+\(deleted\)$/, "");
   for (const dirName of ADE_DIR_NAMES) {
     const marker = `/${dirName}/worktrees/`;
     const idx = normalized.indexOf(marker);
     if (idx < 0) continue;
-    // Walk back to the start of the path token (whitespace, quote, `=`, etc.)
-    let start = idx;
-    while (start > 0 && !/[\s"'=,:]/.test(normalized[start - 1]!)) {
-      start -= 1;
-    }
-    // Preserve Windows drive letter `C:/...`
-    if (start >= 2 && normalized[start - 1] === ":" && /[A-Za-z]/.test(normalized[start - 2] ?? "")) {
-      start -= 2;
+    let start = 0;
+    if (!options.isFullPath) {
+      // Walk back to the start of the path token (quote, `=`, `,`, etc.).
+      // Prefer a leading slash/drive-root after delimiter while keeping paths
+      // with spaces intact when quoted.
+      start = idx;
+      const before = normalized.slice(0, idx);
+      const lastQuote = Math.max(before.lastIndexOf("\""), before.lastIndexOf("'"));
+      if (lastQuote >= 0 && lastQuote < idx) {
+        start = lastQuote + 1;
+      } else {
+        while (start > 0 && !/[\s"'=,:]/.test(normalized[start - 1]!)) {
+          start -= 1;
+        }
+        // Preserve Windows drive letter `C:/...`
+        if (start >= 2 && normalized[start - 1] === ":" && /[A-Za-z]/.test(normalized[start - 2] ?? "")) {
+          start -= 2;
+        }
+      }
     }
     const afterMarker = normalized.slice(idx + marker.length);
-    const entryMatch = /^([^/\s"'=,:;]+)/.exec(afterMarker);
+    const entryMatch = options.isFullPath
+      ? /^([^/]+)/.exec(afterMarker)
+      : /^([^/\s"'=,:;]+)/.exec(afterMarker);
     if (!entryMatch) continue;
     const entryName = entryMatch[1]!;
     const root = `${normalized.slice(start, idx)}${marker}${entryName}`;
@@ -199,7 +215,7 @@ export function selectBrainOrphanCandidates(
     if (!parentOrphaned) continue;
 
     // 2. Reparented / dead-parent process inside a `.ade-deleting-*` or deleted lane worktree.
-    const cwdWorktree = cleanCwd ? extractWorktreeRoot(cleanCwd) : null;
+    const cwdWorktree = cleanCwd ? extractWorktreeRoot(cleanCwd, { isFullPath: true }) : null;
     const cmdWorktree = extractWorktreeRoot(row.command);
     const worktree = cwdWorktree ?? cmdWorktree;
     if (worktree) {
@@ -231,7 +247,8 @@ export function selectBrainOrphanCandidates(
     }
 
     // 3. Stale `ade-test-home-*` process (e.g., leaked `brain-supervisor.sh`).
-    const testHomeMatch = TEST_HOME_RE.exec(searchBlob);
+    const cwdTestHomeMatch = cleanCwd ? /^(.*[/\\]ade-test-home-[A-Za-z0-9_-]+)(?:[/\\]|$)/.exec(cleanCwd) : null;
+    const testHomeMatch = cwdTestHomeMatch ?? TEST_HOME_RE.exec(row.command);
     if (testHomeMatch) {
       const testHomePath = testHomeMatch[1]!;
       const testHomeGone = !pathExists(testHomePath);
@@ -422,11 +439,28 @@ export async function sweepBrainOrphanProcesses(
       stoppedPids.push(target.pid);
       continue;
     }
+    const confirmStillOrphan = async (): Promise<boolean> => {
+      try {
+        const freshRows = await listProcesses();
+        const freshCandidates = selectBrainOrphanCandidates(freshRows, {
+          platform,
+          selfPid,
+          currentUid,
+          isAlive,
+          pathExists,
+          bootedSimulatorUdids,
+        });
+        return freshCandidates.some((c) => c.pid === target.pid && c.command === target.command && c.reason === target.reason);
+      } catch {
+        return false;
+      }
+    };
     const outcome = await terminateOrphanProcess(target.pid, {
       platform,
       graceMs,
       isAlive,
       waitMs,
+      confirm: confirmStillOrphan,
       kill: (pid, signal) => {
         if (useGroup) {
           try {

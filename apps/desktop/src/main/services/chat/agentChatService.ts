@@ -44988,6 +44988,7 @@ export function createAgentChatService(args: {
         ? (spawnOffThread(invocation.command, invocation.args, {
             cwd: managed.laneWorktreePath,
             env: withDaexEnvAliases({ ...env }),
+            detached: process.platform !== "win32",
             windowsVerbatimArguments: invocation.windowsVerbatimArguments,
           }) as unknown as ChildProcessWithoutNullStreams)
         : spawn(invocation.command, invocation.args, {
@@ -97880,7 +97881,11 @@ export function createAgentChatService(args: {
     }
     await flushAllQueuedTranscriptWrites();
     codexAppServerPool.disposeAll();
-    (args.acpSessionPool ?? acpSessionPool).disposeAll("dispose_all");
+    if (args.acpSessionPool) {
+      args.acpSessionPool.disposeAll("dispose_all");
+    } else {
+      acpSessionPool.evictForWorkspace(projectRoot, "dispose_all");
+    }
     claudeSubprocessReaper.reapAll("dispose_all");
     // The Pi workers stopped above may still be saving a refreshed sign-in;
     // the caller's exit would kill them mid-write. Bounded, and immediate when
@@ -97920,7 +97925,11 @@ export function createAgentChatService(args: {
     managedSessions.clear();
     void flushAllQueuedTranscriptWrites();
     codexAppServerPool.disposeAll();
-    (args.acpSessionPool ?? acpSessionPool).disposeAll("force_dispose_all", { immediate: true });
+    if (args.acpSessionPool) {
+      args.acpSessionPool.disposeAll("force_dispose_all", { immediate: true });
+    } else {
+      acpSessionPool.evictForWorkspace(projectRoot, "force_dispose_all", { immediate: true });
+    }
     claudeSubprocessReaper.reapAll("force_dispose_all", { immediate: true });
   };
 

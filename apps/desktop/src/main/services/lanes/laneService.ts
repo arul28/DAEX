@@ -9591,10 +9591,7 @@ export function createLaneService({
           });
 
           worktreeRemoved = !fs.existsSync(normalizedWorktree);
-        } finally {
-          endReclaimCursorRetire?.(worktreeRemoved ? "deleted" : "kept");
-        }
-        if (!worktreeRemoved) {
+          if (!worktreeRemoved) {
           const initialStat = await fs.promises.lstat(normalizedWorktree);
           if (!initialStat.isDirectory() || initialStat.isSymbolicLink()) {
             throw new Error("The lane worktree is no longer a safe managed folder.");
@@ -9745,6 +9742,9 @@ export function createLaneService({
             }
           });
           worktreeRemoved = !fs.existsSync(normalizedWorktree);
+        }
+        } finally {
+          endReclaimCursorRetire?.(worktreeRemoved ? "deleted" : "kept");
         }
         if (!worktreeRemoved) throw new Error("The managed worktree folder could not be removed.");
 

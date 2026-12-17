@@ -39251,7 +39251,7 @@ async function runServe(
         { disposeAllCursorSdkConnections },
         { disposeAllCopilotSdkConnections },
         { disposeAllDroidSdkConnections },
-        { disposeAllPiSdkConnections },
+        { disposeAllPiSdkConnections, waitForPiSdkCredentialWrites },
         { acpSessionPool },
         { killAllLiveAcpConnectionsNow },
       ] = await Promise.all([
@@ -39266,6 +39266,7 @@ async function runServe(
       disposeAllCopilotSdkConnections();
       disposeAllDroidSdkConnections();
       disposeAllPiSdkConnections();
+      await waitForPiSdkCredentialWrites();
       acpSessionPool.disposeAll("shutdown", { immediate: true });
       killAllLiveAcpConnectionsNow();
     } catch {

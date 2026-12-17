@@ -235,7 +235,9 @@ const WORKER_SOURCE = String.raw`
     if (text) child.stdin.write(text);
     if (end) child.stdin.end();
   };
-  const killChildTree = (child, signal, tree) => {
+  const killChildTree = (entry, signal, tree) => {
+    const child = entry && entry.child ? entry.child : entry;
+    const isDetached = Boolean(entry && entry.detached);
     if (!child || child.exitCode !== null || child.signalCode !== null) return;
     // Synchronous on purpose, and before child.kill(): once the leader is
     // gone, taskkill /T can no longer find its descendants. Blocking is fine
@@ -244,7 +246,7 @@ const WORKER_SOURCE = String.raw`
       try {
         spawnSync(workerData.taskkill, ["/PID", String(child.pid), "/T", "/F"], { windowsHide: true, stdio: "ignore" });
       } catch {}
-    } else if (tree && process.platform !== "win32" && typeof child.pid === "number" && child.pid >= 2) {
+    } else if (tree && isDetached && process.platform !== "win32" && typeof child.pid === "number" && child.pid >= 2) {
       try {
         process.kill(-child.pid, signal);
         return;
@@ -253,8 +255,8 @@ const WORKER_SOURCE = String.raw`
     try { child.kill(signal); } catch {}
   };
   const cleanupAllChildren = () => {
-    for (const child of children.values()) {
-      killChildTree(child, "SIGKILL", true);
+    for (const entry of children.values()) {
+      killChildTree(entry, "SIGKILL", true);
     }
     children.clear();
   };
@@ -262,6 +264,7 @@ const WORKER_SOURCE = String.raw`
   process.on("exit", cleanupAllChildren);
   parentPort.on("message", (message) => {
     if (message.type === "spawn") {
+      const detached = Boolean(message.detached && process.platform !== "win32");
       let child;
       try {
         child = spawn(message.command, message.args, {
@@ -269,14 +272,14 @@ const WORKER_SOURCE = String.raw`
           env: message.envPatch ? { ...(message.env ?? process.env), ...message.envPatch } : message.env,
           stdio: ["pipe", "pipe", "pipe"],
           windowsHide: true,
-          ...(message.detached && process.platform !== "win32" ? { detached: true } : {}),
+          ...(detached ? { detached: true } : {}),
           ...(message.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
         });
       } catch (error) {
         post({ type: "error", id: message.id, code: error && error.code ? String(error.code) : null, message: String(error && error.message || error) });
         return;
       }
-      children.set(message.id, child);
+      children.set(message.id, { child, detached });
       post({ type: "spawned", id: message.id, pid: typeof child.pid === "number" ? child.pid : null });
       child.stdin.on("error", () => {});
       writeStdin(child, message.stdin.text, message.stdin.end);
@@ -326,14 +329,14 @@ const WORKER_SOURCE = String.raw`
       });
       return;
     }
-    const child = children.get(message.id);
-    if (!child) return;
+    const entry = children.get(message.id);
+    if (!entry) return;
     if (message.type === "stdin") {
-      writeStdin(child, message.text, message.end);
+      writeStdin(entry.child, message.text, message.end);
       return;
     }
     if (message.type === "kill") {
-      killChildTree(child, message.signal, message.tree);
+      killChildTree(entry, message.signal, message.tree);
     }
   });
 `;

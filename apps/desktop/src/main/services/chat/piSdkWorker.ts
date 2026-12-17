@@ -1175,7 +1175,9 @@ let piWorkerExiting = false;
 function exitPiWorker(code: number): void {
   if (piWorkerExiting) return;
   piWorkerExiting = true;
-  const hardExit = setTimeout(() => process.exit(code), 5_000);
+  // Exceed Pi's 15 s credential-settle budget so a refreshed OAuth token write
+  // is never truncated mid-flush.
+  const hardExit = setTimeout(() => process.exit(code), 16_000);
   hardExit.unref?.();
   void disposeWorker().finally(() => process.exit(code));
 }

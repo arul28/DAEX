@@ -429,15 +429,6 @@ export async function installDetachedRuntimeService(
     platform: "linux",
   });
   if (blocked) return blocked;
-
-  await stopPids(existingSupervisor, existingBrain);
-  for (const pid of strays) {
-    await terminatePidGracefullyAsync(pid, { platform: "linux", graceTimeoutMs: BRAIN_STOP_GRACE_MS });
-  }
-
-  fs.mkdirSync(paths.runtimeDir, { recursive: true });
-  fs.writeFileSync(paths.scriptPath, script, { encoding: "utf8", mode: 0o700 });
-  try { fs.rmSync(paths.brainPidPath, { force: true }); } catch {}
   if (!deps.allowInTestRunner && runtimeServiceMutationsDisabledByTestRunner()) {
     return {
       ok: false,
@@ -447,6 +438,15 @@ export async function installDetachedRuntimeService(
       message: `${BRAND.NAME} refused to spawn a detached brain supervisor inside a test runner (pass allowInTestRunner and clean it up if intentional).`,
     };
   }
+
+  await stopPids(existingSupervisor, existingBrain);
+  for (const pid of strays) {
+    await terminatePidGracefullyAsync(pid, { platform: "linux", graceTimeoutMs: BRAIN_STOP_GRACE_MS });
+  }
+
+  fs.mkdirSync(paths.runtimeDir, { recursive: true });
+  fs.writeFileSync(paths.scriptPath, script, { encoding: "utf8", mode: 0o700 });
+  try { fs.rmSync(paths.brainPidPath, { force: true }); } catch {}
   const supervisorPid = startSupervisor(paths, env);
   if (supervisorPid == null) {
     return {

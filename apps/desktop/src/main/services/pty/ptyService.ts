@@ -1503,7 +1503,9 @@ function terminatePtyProcessTree(
       clearTimeout(fallbackTimer);
       killLeaderOnce();
     };
-    const fallbackTimer = setTimeout(finishAfterTaskkill, 2_500);
+    // Fallback exceeds taskkill's 5 s timeout so it never kills the ConPTY
+    // leader while taskkill is still enumerating descendants.
+    const fallbackTimer = setTimeout(finishAfterTaskkill, 5_500);
     fallbackTimer.unref?.();
     try {
       execFile(

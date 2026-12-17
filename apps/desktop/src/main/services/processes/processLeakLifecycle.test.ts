@@ -276,6 +276,12 @@ describe("process leak ownership, lane reaper, and orphan sweeper", () => {
       entryName: ".old.ade-deleting-12345678",
       isDeletingTrash: true,
     });
+    // Full cwd paths containing spaces must keep their full prefix so live lanes are never marked deleted.
+    expect(extractWorktreeRoot("/Users/a/My Project/.ade/worktrees/live-lane-11223344/apps", { isFullPath: true })).toEqual({
+      root: "/Users/a/My Project/.ade/worktrees/live-lane-11223344",
+      entryName: "live-lane-11223344",
+      isDeletingTrash: false,
+    });
   });
 
   it("runAdeCliAutoInstall refuses to clobber global ~/.local/bin/daex from a scratch smoke-test .app or custom ADE_HOME", async () => {
