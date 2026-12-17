@@ -39,7 +39,9 @@ const CREATED_AT_SCOPE = {
 
 export type PromoRedeemOutcome =
   | { ok: true }
-  | { ok: false; reason: CloudInviteRefusalReason; message: string };
+  | { ok: false; reason: CloudInviteRefusalReason; message: string }
+  /** No answer yet: the account's age couldn't be read, so the app keeps the code and tries again. */
+  | { ok: false; reason: "age_unknown"; message: string };
 
 type RedemptionRow = { code: string; milli: number; state: string };
 
@@ -101,7 +103,14 @@ export async function redeemPromoCode(env: CloudEnv, userId: string, code: strin
   const ended = `The code ${code} has ended, so it can't be added.`;
   if (!promo || account.deleted_at != null) return refuse("unknown_code", "DAEX doesn't know that code. Check it and try again.");
   if (promo.enabled !== 1) return refuse("code_ended", ended);
-  if (ctx.now >= (await resolveAccountCreatedAt(env, account, ctx.now, CREATED_AT_SCOPE)) + ENTER_WINDOW_MS) {
+  const createdAt = await resolveAccountCreatedAt(env, account, ctx.now, CREATED_AT_SCOPE);
+  // These codes are public, so a guess is not enough: with Clerk down, the DAEX Cloud row's own date stands in, and it
+  // can be today's for an account years old. A sign-up's own event is about a new account, whatever Clerk answers.
+  if (via === "app" && env.CLERK_SECRET_KEY?.trim() && account.account_created_at == null) {
+    logCloud("cloud.promo.age_unknown", { userId, code });
+    return { ok: false, reason: "age_unknown", message: "DAEX couldn't check your account just now. Try the code again in a few minutes." };
+  }
+  if (ctx.now >= createdAt + ENTER_WINDOW_MS) {
     return refuse("too_late", `Codes can be added only in the first ${CLOUD_REFERRAL_ENTER_DAYS} days after you make your DAEX account.`);
   }
   // Said now, with nothing written: the account can still use a code from a computer of its own.

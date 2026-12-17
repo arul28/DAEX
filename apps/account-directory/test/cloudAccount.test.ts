@@ -3134,6 +3134,28 @@ describe("ADE Cloud earned hours, referrals and the free plan per computer", () 
     expect(grants(OWNER)).toHaveLength(1);
   });
 
+  it("a promo code is only for an account's first 30 days, by its sign-up date and never by a date that only looks new", async () => {
+    harness.env.CLERK_SECRET_KEY = "sk_test_clerk";
+    const inner = globalThis.fetch;
+    let signedUpAt: number | null = null;
+    vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input instanceof Request ? input.url : input);
+      if (!url.startsWith(`${CLERK}/users/`)) return inner(input, init);
+      return signedUpAt == null ? new Response("{}", { status: 503 }) : Response.json({ id: decodeURIComponent(url.slice(`${CLERK}/users/`.length)), created_at: signedUpAt });
+    });
+    // Every account's DAEX Cloud row is a day old; only the sign-up date differs.
+    for (const user of [OWNER, OTHER, NEWCOMER]) seedNew(user);
+
+    signedUpAt = clock - 30 * DAY;
+    expect(await redeem(OWNER, "SHIPIOS")).toEqual({ refused: "too_late" });
+    signedUpAt = clock - 30 * DAY + HOUR;
+    expect(await redeem(OTHER, "SHIPIOS")).toMatchObject({ result: "accepted" });
+    // The sign-up date can't be read: no answer yet, so the app keeps the code and nothing is written.
+    signedUpAt = null;
+    expect((await harness.send(NEWCOMER, "POST", "/cloud/referrals/redeem", { code: "SHIPIOS" })).status).toBe(503);
+    expect(uses()).toEqual([{ user_id: OTHER, code: "SHIPIOS", state: "pending" }]);
+  });
+
   it("a computer's promo credits go to one account, also after that account is deleted", async () => {
     for (const user of [OWNER, OTHER]) seedNew(user, { plan: "paid", paid_plan: "plus", included_milli: 300_000, stripe_status: "active" });
     // Accepted before the server saw the second account on the shared computer.

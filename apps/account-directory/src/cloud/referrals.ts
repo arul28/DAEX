@@ -188,6 +188,7 @@ function refused(env: CloudEnv, userId: string, reason: CloudInviteRefusalReason
 /** A promo code entered where an invite is (`promoCodes.ts`), paid at once when the account already used DAEX Cloud. */
 async function redeemPromo(env: CloudEnv, userId: string, code: string, ctx: Ctx): Promise<Response> {
   const outcome = await redeemPromoCode(env, userId, code, "app", ctx);
+  if (!outcome.ok && outcome.reason === "age_unknown") return fail("account_age_unknown", outcome.message, 503);
   if (!outcome.ok) return fail("invite_refused", outcome.message, REFUSALS[outcome.reason].status, { reason: outcome.reason });
   // A failed payment never loses the accepted code: the next account read pays it.
   const rewarded = (await payPromoQuietly(env, userId, ctx)) === "paid";

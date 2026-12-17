@@ -1877,7 +1877,8 @@ All server-enforced (`referrals.ts`, `freePlan.ts`, `freePlanGithub.ts`).
   shape, so no promo code may look like an invite code.
   - One code per account: an invite or a promo code, first accepted wins. The
     inserts check each other's table, so two requests at once can't save both.
-  - Within 30 days of making the account, as for invites.
+  - Within 30 days of making the account, as for invites. When the sign-up date
+    can't be read, the server answers 503 and the app keeps the code for later.
   - Accepted is `pending`; the credits land when DAEX Cloud is first used (a
     computer or Mac that was made, a DAEX Cloud iPhone session, or a saved cloud
     chat), as one `cloud_earned_hours` grant with reason `promo_code`. The
