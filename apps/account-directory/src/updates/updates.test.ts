@@ -418,6 +418,26 @@ describe("Traffic Cop rollout rings, caching isolation, and kill switch", () => 
     }
     expect(limitedAsks).toBe(1);
 
+    // A new isolate in the same colo honors that 429's rest without asking GitHub, and a
+    // 429 after it is reported once an hour for the colo, not once per isolate.
+    const kept = new Map<string, Response>();
+    const colo = {
+      match: async (key: string) => kept.get(key)?.clone(),
+      put: async (key: string, response: Response) => { kept.set(key, response); },
+    } as unknown as Cache;
+    let coloAsks = 0;
+    const readInNewIsolate = () => createUpstreamFeedCache({ now: () => clock, random: () => 0.5, openCache: async () => colo })
+      .read("https://example.test/feed.yml", async () => { coloAsks += 1; return { status: 429, body: "", retryAfterS: 120 }; }, () => undefined);
+    const first = await readInNewIsolate();
+    expect(first).toMatchObject({ kind: "answer", status: 429 });
+    expect(first).not.toHaveProperty("rateLimitReported");
+    expect(await readInNewIsolate()).toEqual({ kind: "resting", retryAfterS: 120, rateLimited: true });
+    expect(coloAsks).toBe(1);
+    clock += 120_001;
+    expect(await readInNewIsolate()).toMatchObject({ status: 429, rateLimitReported: true });
+    clock += 60 * 60_000;
+    expect(await readInNewIsolate()).not.toHaveProperty("rateLimitReported");
+
     // A 404 after a good copy is reused while fresh (no repeat GitHub reads), and a
     // later 429 still answers with the good copy, never the 404.
     const missing = createUpstreamFeedCache({ now: () => clock, random: () => 0.5, openCache: async () => null });

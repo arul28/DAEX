@@ -595,7 +595,8 @@ async function askToAdd(
         { server: saved.name, field: secret.field, name: secret.name },
         mcpCatalogueSecretValue(catalogue, secret.name, value),
       );
-      if (!stored.ok) throw new Error(stored.message);
+      // A refusal (the server was removed on another computer) is an answer, not a defect.
+      if (!stored.ok) throw "rejected" in stored ? new AdeExpectedError(stored.message, "user") : new Error(stored.message);
       typed.add(secret.questionId);
     }
     const next = addMcpRegistryServer(current.servers, saved);

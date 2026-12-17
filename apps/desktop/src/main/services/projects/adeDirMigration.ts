@@ -48,6 +48,9 @@ import { forgetResolvedAdeLayouts } from "../../../shared/adeLayout";
  *    commit the rename to the team's repository, and a `git stash` or
  *    `checkout -- .` would put a real `.ade` back beside `.daex`. It keeps
  *    `.ade` (reason `tracked-files`; DAEX-TRACKED-ADE).
+ * 7. A folder on a Windows network path (a WSL distribution, a share) never
+ *    moves: junctions are local-only, so the link of rule 4 cannot be made.
+ *    It keeps `.ade` (reason `unlinkable-volume`), and nothing is tried.
  *
  * DAEX-WINDOW: when the window ends, delete this module and its callers, and
  * the `.ade` links it made (one cleanup pass that removes a link only when it
@@ -80,7 +83,13 @@ export type AdeDirKeepReason =
    * DAEX-TRACKED-ADE: the repository tracks files in `.ade/`, so the project
    * keeps its folder (rule 6). Permanent until the person moves it.
    */
-  | "tracked-files";
+  | "tracked-files"
+  /**
+   * Windows, and the folder is on a network path (`\\wsl.localhost\...`, a
+   * share): a junction cannot point there, so the old name could not link to
+   * the new one (rule 4). Permanent while the folder is there.
+   */
+  | "unlinkable-volume";
 
 type MigrationLogger = {
   info?: (event: string, data: Record<string, unknown>) => void;
@@ -114,6 +123,27 @@ function errorCode(error: unknown): string | undefined {
 }
 
 const knownTrackedProjects = new Set<string>();
+
+/**
+ * Whether `folder` is on a Windows network path, where no junction can be made
+ * (`symlink` answers EISDIR). `\\?\C:\...` is a local path in its long
+ * form; `\\?\UNC\server\share` is a network path in its long form.
+ */
+export function isUnlinkableWindowsPath(folder: string, platform: NodeJS.Platform = process.platform): boolean {
+  if (platform !== "win32") return false;
+  const resolved = path.win32.resolve(folder);
+  if (/^\\\\[?.]\\/.test(resolved)) return /^\\\\[?.]\\UNC\\/i.test(resolved);
+  return resolved.startsWith("\\\\");
+}
+
+const loggedUnlinkable = new Set<string>();
+
+/** Once per folder per run: every open and repair asks, and the answer never changes. */
+function logUnlinkable(parentDir: string, logger: MigrationLogger | null | undefined): void {
+  if (loggedUnlinkable.has(parentDir)) return;
+  loggedUnlinkable.add(parentDir);
+  logger?.info?.("daex_dir.move_skipped", { parentDir, reason: "unlinkable-volume" });
+}
 
 /**
  * DAEX-TRACKED-ADE: whether the repository at `projectRoot` tracks any file
@@ -157,6 +187,11 @@ function createLegacyAdeDirLink(currentPath: string, legacyPath: string): void {
 function ensureLegacyLink(currentPath: string, legacyPath: string, logger: MigrationLogger | null | undefined): boolean {
   const legacy = lstatOrNull(legacyPath);
   if (legacy) return legacy.isSymbolicLink() && linkLeadsTo(legacyPath, currentPath);
+  const parentDir = path.dirname(legacyPath);
+  if (isUnlinkableWindowsPath(parentDir)) {
+    logUnlinkable(parentDir, logger);
+    return false;
+  }
   try {
     createLegacyAdeDirLink(currentPath, legacyPath);
     return true;
@@ -428,6 +463,11 @@ export async function migrateAdeDir(args: AdeDirMigrationArgs, attempt = 0): Pro
   if (!legacyStat.isDirectory()) {
     logger?.warn?.("daex_dir.unexpected_entry", { path: legacyPath });
     return { action: "kept-legacy", reason: "unexpected-entry" };
+  }
+
+  if (isUnlinkableWindowsPath(args.parentDir)) {
+    logUnlinkable(args.parentDir, logger);
+    return { action: "kept-legacy", reason: "unlinkable-volume" };
   }
 
   if (args.kind === "project") {
