@@ -189,17 +189,32 @@ export function parseWindowsCimProcessRows(stdout: string): SystemProcessInfo[] 
   return rows;
 }
 
-function execFileStdout(command: string, args: string[], timeoutMs = PROCESS_LIST_TIMEOUT_MS): Promise<string> {
+function execFileStdout(
+  command: string,
+  args: string[],
+  options: { timeoutMs?: number; allowNonZeroStdout?: boolean } = {},
+): Promise<string> {
+  const timeoutMs = options.timeoutMs ?? PROCESS_LIST_TIMEOUT_MS;
+  const allowNonZeroStdout = options.allowNonZeroStdout === true;
   if (offThreadSpawnEnabled()) {
     return execFileOffThread(command, args, { timeoutMs, maxBuffer: 50 * 1024 * 1024 })
-      .then((result) => (result.stdout ? result.stdout : ""));
+      .then((result) => {
+        if (result.timedOut || result.exitCode === null) return "";
+        if (!result.error && result.exitCode === 0) return result.stdout;
+        return allowNonZeroStdout && result.stdout ? result.stdout : "";
+      });
   }
   return new Promise((resolve) => {
     execFile(
       command,
       args,
       { encoding: "utf8", windowsHide: true, timeout: timeoutMs, maxBuffer: 50 * 1024 * 1024 },
-      (_error, stdout) => resolve(stdout ? String(stdout) : ""),
+      (error, stdout) => {
+        if (!error) return resolve(String(stdout ?? ""));
+        const err = error as NodeJS.ErrnoException & { killed?: boolean; signal?: NodeJS.Signals | null };
+        if (err.killed || err.signal) return resolve("");
+        resolve(allowNonZeroStdout && stdout ? String(stdout) : "");
+      },
     );
   });
 }
@@ -281,10 +296,11 @@ export async function listSystemProcesses(
       .filter((row) => currentUid === null || row.uid === currentUid)
       .map((row) => ({ ...row, cwd: null }));
   }
-  // macOS: run `ps` and `lsof -F pfn -d cwd` in parallel.
+  // macOS: run `ps` and `lsof -F pfn -d cwd` in parallel. `lsof` commonly
+  // exits 1 on permission warnings while still printing valid cwd records.
   const [psOut, lsofOut] = await Promise.all([
     execFileStdout("ps", ["-axww", "-o", "uid=,pid=,ppid=,pgid=,command="]),
-    execFileStdout("lsof", ["-F", "pfn", "-d", "cwd"]),
+    execFileStdout("lsof", ["-F", "pfn", "-d", "cwd"], { allowNonZeroStdout: true }),
   ]);
   const cwds = parseLsofCwdOutput(lsofOut);
   return parsePosixPsRows(psOut)

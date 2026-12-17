@@ -143,9 +143,10 @@ function isParentOrphaned(
   platform: NodeJS.Platform,
   subreaperPids: ReadonlySet<number>,
   alivePids: ReadonlySet<number>,
+  isAlive: (pid: number) => boolean,
 ): boolean {
   if (platform === "win32") {
-    return row.ppid > 0 && !alivePids.has(row.ppid);
+    return row.ppid > 0 && !alivePids.has(row.ppid) && !isAlive(row.ppid);
   }
   return subreaperPids.has(row.ppid);
 }
@@ -211,7 +212,7 @@ export function selectBrainOrphanCandidates(
       }
     }
 
-    const parentOrphaned = isParentOrphaned(row, platform, subreaperPids, alivePids);
+    const parentOrphaned = isParentOrphaned(row, platform, subreaperPids, alivePids, isAlive);
     if (!parentOrphaned) continue;
 
     // 2. Reparented / dead-parent process inside a `.ade-deleting-*` or deleted lane worktree.

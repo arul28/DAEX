@@ -818,12 +818,12 @@ export function disposeAllPiSdkConnections(): void {
   for (const entry of entries) {
     seen.add(entry.pooled);
     entry.pooled.dispose();
-    settleAfterExit(entry.pooled);
+    settleAfterExit(entry.pooled, undefined);
   }
   for (const worker of [...workersByGeneration.values()]) {
     if (!seen.has(worker) && isAlive(worker)) {
       worker.dispose();
-      settleAfterExit(worker);
+      settleAfterExit(worker, undefined);
     }
   }
 }
