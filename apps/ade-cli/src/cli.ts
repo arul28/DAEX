@@ -38110,8 +38110,10 @@ async function runServe(
               const { machineKey } = machineCloudRelayStore.getMachineIdentity();
               return { machineKey, deviceId: readMachineIdFile(syncDeviceIdPath) };
             },
+            activityRosterProvider,
           };
         });
+        machinePushPublisher.setActivityRosterProvider(activityRosterProvider);
         void machinePushPublisher.start().catch((error: unknown) => {
           headlessProjectLogger.warn("push.machine_start_failed", {
             error: error instanceof Error ? error.message : String(error),
