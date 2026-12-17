@@ -18,6 +18,7 @@ import type {
   AndroidSdkStatus,
 } from "../../../shared/types/androidEmulator";
 import {
+  ANDROID_KEY_MODIFIERS,
   ANDROID_LOG_LEVELS,
   ANDROID_LONG_PRESS_DEFAULT_MS,
   ANDROID_LONG_PRESS_MAX_MS,
@@ -42,9 +43,10 @@ import { createAndroidAutoRecord } from "./androidAutoRecord";
 import type { DemoEngineSet } from "../demoVideo/demoEngines";
 import { demoTypedLabelForField, demoUrlHost } from "../demoVideo/demoTrackTargets";
 import type { AndroidMachinePreferences } from "../../../shared/types/androidEmulator";
-import { androidLaneFolderName, containAndroidOutPath, writeAndroidFileNoFollow } from "./androidScreenshot";
-import type { AndroidStreamHub } from "./androidStream";
+import { androidLaneFolderName, containAndroidOutPath, writeAndroidFileNoFollow, type AndroidScreenshotWithMeta } from "./androidScreenshot";
+import { asStreamFailure, type AndroidStreamHub } from "./androidStream";
 import { createAndroidUiSnapshots, elementActionResult, readElementQuery } from "./androidUiSnapshot";
+import { parseAndroidEditableFocus } from "./androidInput";
 import { describeElementQuery, pickElement } from "./androidUiTree";
 import { androidAvdDisplayName } from "../../../shared/androidDevicePresentation";
 import { BRAND } from "../../../shared/brand";
@@ -77,6 +79,7 @@ const FILL_FOCUS_SETTLE_MS = 120;
 const MAX_AUTO_SCROLL_STEPS = 4;
 const MAX_EXPLICIT_SCROLL_STEPS = 10;
 const AUTO_SCROLL_SETTLE_MS = 180;
+const KEYCODE_A = 29;
 const KEYCODE_MOVE_END = 123;
 const KEYCODE_DEL = 67;
 
@@ -96,12 +99,14 @@ export type AndroidAgentSuiteDeps = {
   input: InputApi;
   streams: AndroidStreamHub;
   liveStreamSerial: (laneId: string) => string | null;
+  /** Starts or reuses the persistent scrcpy stream for agent input/capture bursts. */
+  inputSerial: (laneId: string) => Promise<string | null>;
   /** Starts (or joins) the lane's stream for a recording; answers its serial. */
   holdStreamForRecording: (laneId: string) => Promise<string>;
   /** The recording is done with the stream; it stops unless a viewer holds it. */
   releaseStreamForRecording: (laneId: string) => Promise<void>;
   /** A screen capture with no proof filing (`takeAndroidScreenshot`). */
-  captureScreen: (laneId: string, outPath: string | null) => Promise<AndroidScreenshot>;
+  captureScreen: (laneId: string, outPath: string | null, preferJpeg?: boolean) => Promise<AndroidScreenshotWithMeta>;
   artifactFiler: AndroidArtifactFiler | null;
   /** Where proof is placed by path (the project's root). */
   callerRoot: string | null;
@@ -184,9 +189,16 @@ export function createAndroidAgentSuite(deps: AndroidAgentSuiteDeps) {
 
   const appState = createAndroidAppState({ requireBooted: deps.requireBooted, assertPackageName, signal, now });
 
+  const readFrameSeq = (laneId: string): number | null => {
+    const serial = deps.liveStreamSerial(laneId);
+    return serial ? deps.streams.frameSeq(serial) : null;
+  };
+  const snapshotShotCache = new Map<string, { frameSeq: number; path: string; capturedAtMs: number }>();
+
   const ui = createAndroidUiSnapshots({
     isTesting: (laneId): boolean => instrumentation.isRunning(laneId),
     requireBooted: deps.requireBooted,
+    readFrameSeq,
     sdkRoot,
     platform,
     env: deps.env,
@@ -228,14 +240,16 @@ export function createAndroidAgentSuite(deps: AndroidAgentSuiteDeps) {
   /* ---------- input ---------- */
 
   const longPressAt = async (laneId: string, x: number, y: number, durationMs: number) => {
-    const serial = deps.liveStreamSerial(laneId);
+    const serial = deps.liveStreamSerial(laneId) ?? await deps.inputSerial(laneId);
     ui.invalidate(laneId);
-    if (serial) {
-      await deps.streams.sendTouch(serial, { action: "down", x, y });
+    if (serial && deps.streams.hasDisplaySize(serial)) {
+      const gesture = await deps.streams.prepareTouch(serial).catch(asStreamFailure);
+      await gesture.send({ action: "down", x, y }).catch(asStreamFailure);
       try {
         await sleep(durationMs);
       } finally {
-        await deps.streams.sendTouch(serial, { action: "up", x, y }).catch(() => undefined);
+        await gesture.send({ action: "up", x, y }).catch(() => undefined);
+        gesture.finish();
       }
       return;
     }
@@ -250,14 +264,16 @@ export function createAndroidAgentSuite(deps: AndroidAgentSuiteDeps) {
   };
 
   const screenSize = async (laneId: string): Promise<{ width: number; height: number }> => {
-    // The focused window can occupy only part of a split display.
+    const serial = deps.liveStreamSerial(laneId);
+    const liveSize = serial ? deps.streams.screenSize(serial) : null;
+    if (liveSize) return liveSize;
+    // Fallback when scrcpy is absent: read `wm size` and rotation in one shell call.
     const booted = await deps.requireBooted(laneId);
-    const text = (await runDeviceScript(booted, "wm size", { timeoutMs: 15_000, signal })).text;
+    const text = (await runDeviceScript(booted, `wm size; ${ROTATION_PROBE}`, { timeoutMs: 15_000, signal })).text;
     const size = parseWmSize(text);
     if (!size) throw new Error(`The emulator did not say its screen size: ${text.slice(0, 200)}`);
     let { width, height } = size;
-    // `wm size` is the natural orientation; the screen may be turned.
-    const rotation = parseRotation((await runDeviceScript(booted, ROTATION_PROBE, { timeoutMs: 15_000, signal })).text);
+    const rotation = parseRotation(text);
     if (rotation === 1 || rotation === 3) [width, height] = [height, width];
     return { width, height };
   };
@@ -293,16 +309,16 @@ export function createAndroidAgentSuite(deps: AndroidAgentSuiteDeps) {
     initial: Awaited<ReturnType<typeof ui.find>>,
     recordArgs: { source?: "user" | "agent" | null; noRecord?: boolean | null; chatSessionId?: string | null },
     maxSteps = MAX_AUTO_SCROLL_STEPS,
-  ): Promise<Awaited<ReturnType<typeof ui.find>>> => {
+  ): Promise<Awaited<ReturnType<typeof ui.find>> & { scrolledSteps: number }> => {
     let current = initial;
     const viewportOf = async (snap: typeof current.snapshot) =>
       snap.width && snap.height ? { width: snap.width, height: snap.height } : screenSize(laneId);
     let viewport = await viewportOf(current.snapshot);
-    if (isInAndroidViewport(current.element.center, viewport)) return current;
+    if (isInAndroidViewport(current.element.center, viewport)) return { ...current, scrolledSteps: 0 };
     const durableRef = !current.element.ref.includes("@") ? current.element.ref : null;
     for (let step = 1; step <= maxSteps; step += 1) {
       const plan = scrollDirectionForAndroidElement(current.element.center, viewport);
-      if (!plan) return current;
+      if (!plan) return { ...current, scrolledSteps: step - 1 };
       await api.scroll({
         laneId,
         direction: plan.direction,
@@ -321,7 +337,7 @@ export function createAndroidAgentSuite(deps: AndroidAgentSuiteDeps) {
       }
       current = next;
       viewport = await viewportOf(current.snapshot);
-      if (isInAndroidViewport(current.element.center, viewport)) return current;
+      if (isInAndroidViewport(current.element.center, viewport)) return { ...current, scrolledSteps: step };
     }
     throw new AndroidEmulatorFailure(
       "ANDROID_ELEMENT_NOT_FOUND",
@@ -380,8 +396,17 @@ export function createAndroidAgentSuite(deps: AndroidAgentSuiteDeps) {
   // The device settings and controls come from androidDeviceSettings.ts; the service adds them.
   const api: Omit<
     AndroidEmulatorAgentServiceApi,
-    "releaseIfOwnedBy" | "getDeviceSettings" | "setDeviceSetting" | "setLocation" | "setAppearance" | "setPermission"
+    "releaseIfOwnedBy" | "getDeviceSettings" | "setDeviceSetting" | "setLocation" | "setAppearance" | "setPermission" | "getScreenSnapshot"
   > & Pick<AndroidEmulatorServiceApi, "relaunchApp" | "getAppState" | "getForegroundApp"> & {
+    getScreenSnapshot: (args: AndroidLaneArgs & {
+      fresh?: boolean | null;
+      includeScreenshot?: boolean | null;
+    }) => Promise<Awaited<ReturnType<AndroidEmulatorAgentServiceApi["getScreenSnapshot"]>> & {
+      frameSeq?: number | null;
+      screenshotPath?: string | null;
+      capturedAtMs?: number;
+      frameAgeMs?: number;
+    }>;
     scrollToElement: (args: AndroidLaneArgs & {
       query: ReturnType<typeof readElementQuery>;
       direction?: AndroidScrollDirection | null;
@@ -389,7 +414,7 @@ export function createAndroidAgentSuite(deps: AndroidAgentSuiteDeps) {
       source?: "user" | "agent";
       noRecord?: boolean;
       chatSessionId?: string | null;
-    }) => Promise<ReturnType<typeof elementActionResult>>;
+    }) => Promise<ReturnType<typeof elementActionResult> & { scrolledSteps?: number; alreadyVisible?: boolean }>;
   } = {
     async listApps(args) {
       const laneId = laneOf(args);
@@ -472,20 +497,24 @@ export function createAndroidAgentSuite(deps: AndroidAgentSuiteDeps) {
         laneId, chatSessionId: args.chatSessionId ?? null, kind: "drag", x: fromX, y: fromY, to: { x: toX, y: toY },
         atMs: Date.now(), seconds: (DRAG_HOLD_MS + durationMs) / 1000, source: args.source,
       });
-      const serial = deps.liveStreamSerial(laneId);
-      if (serial) {
-        // Hold first, so the item lifts (a list reorder, an icon), then move.
-        await deps.streams.sendTouch(serial, { action: "down", x: fromX, y: fromY });
+      const serial = deps.liveStreamSerial(laneId) ?? await deps.inputSerial(laneId);
+      if (serial && deps.streams.hasDisplaySize(serial)) {
+        // Hold first, so the item lifts (a list reorder, an icon), then move with deadline pacing.
+        const gesture = await deps.streams.prepareTouch(serial).catch(asStreamFailure);
+        await gesture.send({ action: "down", x: fromX, y: fromY }).catch(asStreamFailure);
         try {
           await sleep(DRAG_HOLD_MS);
-          const steps = Math.max(1, Math.round(durationMs / 16));
+          const steps = Math.max(2, Math.ceil(durationMs / 16));
+          const started = performance.now();
           for (let step = 1; step <= steps; step += 1) {
-            await sleep(durationMs / steps);
             const t = step / steps;
-            await deps.streams.sendTouch(serial, { action: "move", x: fromX + (toX - fromX) * t, y: fromY + (toY - fromY) * t });
+            const remaining = started + durationMs * t - performance.now();
+            if (remaining > 0.5) await sleep(remaining);
+            await gesture.send({ action: "move", x: fromX + (toX - fromX) * t, y: fromY + (toY - fromY) * t }).catch(asStreamFailure);
           }
         } finally {
-          await deps.streams.sendTouch(serial, { action: "up", x: toX, y: toY }).catch(() => undefined);
+          await gesture.send({ action: "up", x: toX, y: toY }).catch(() => undefined);
+          gesture.finish();
         }
         return;
       }
@@ -542,7 +571,32 @@ export function createAndroidAgentSuite(deps: AndroidAgentSuiteDeps) {
 
     async getScreenSnapshot(args) {
       const laneId = laneOf(args);
-      return ui.snapshot(laneId, { fresh: args.fresh === true });
+      const snap = await ui.snapshot(laneId, { fresh: args.fresh === true });
+      if (args.includeScreenshot !== true) return snap;
+      const seq = snap.frameSeq ?? readFrameSeq(laneId);
+      const cachedShot = seq !== null ? snapshotShotCache.get(laneId) : null;
+      if (cachedShot && seq !== null && cachedShot.frameSeq === seq && fs.existsSync(cachedShot.path)) {
+        return {
+          ...snap,
+          frameSeq: seq,
+          screenshotPath: cachedShot.path,
+          capturedAtMs: cachedShot.capturedAtMs,
+          frameAgeMs: Math.max(0, Date.now() - cachedShot.capturedAtMs),
+        };
+      }
+      const shot = await deps.captureScreen(laneId, null, true);
+      const capturedAtMs = shot.capturedAtMs ?? Date.parse(shot.capturedAt);
+      const effectiveSeq = shot.frameSeq ?? seq;
+      if (effectiveSeq !== null) {
+        snapshotShotCache.set(laneId, { frameSeq: effectiveSeq, path: shot.path, capturedAtMs });
+      }
+      return {
+        ...snap,
+        ...(effectiveSeq !== null ? { frameSeq: effectiveSeq } : {}),
+        screenshotPath: shot.path,
+        capturedAtMs,
+        frameAgeMs: shot.frameAgeMs ?? Math.max(0, Date.now() - capturedAtMs),
+      };
     },
 
     async findElement(args) {
@@ -578,7 +632,11 @@ export function createAndroidAgentSuite(deps: AndroidAgentSuiteDeps) {
       const initial = await ui.find(laneId, query, false).catch(() => null);
       if (initial) {
         const positioned = await ensureAndroidElementInViewport(laneId, query, initial, args, maxSteps);
-        return elementActionResult("find", positioned.picked);
+        return {
+          ...elementActionResult("find", positioned.picked),
+          scrolledSteps: positioned.scrolledSteps,
+          ...(positioned.scrolledSteps === 0 ? { alreadyVisible: true } : {}),
+        };
       }
       for (let step = 1; step <= maxSteps; step += 1) {
         await api.scroll({
@@ -592,7 +650,10 @@ export function createAndroidAgentSuite(deps: AndroidAgentSuiteDeps) {
         const found = await ui.find(laneId, query, true).catch(() => null);
         if (found) {
           const positioned = await ensureAndroidElementInViewport(laneId, query, found, args, Math.max(0, maxSteps - step));
-          return elementActionResult("find", positioned.picked);
+          return {
+            ...elementActionResult("find", positioned.picked),
+            scrolledSteps: step + positioned.scrolledSteps,
+          };
         }
       }
       throw new AndroidEmulatorFailure(
@@ -615,18 +676,31 @@ export function createAndroidAgentSuite(deps: AndroidAgentSuiteDeps) {
         autoRecord.note({ laneId, chatSessionId: args.chatSessionId ?? null, kind: "tap", x: element.center.x, y: element.center.y, atMs: tappedAtMs, source: args.source });
         await sleep(FILL_FOCUS_SETTLE_MS);
       }
-      // Replace what the field holds: go to its end and delete back. A hint
-      // reads as text in the tree too; extra deletes in an empty field are harmless.
+      // Replace what the field holds: prefer Ctrl+A + DEL over scrcpy (2 events,
+      // no long DEL burst that can race with subsequent injectText on the IME queue).
       const existing = Math.min(FILL_CLEAR_MAX, element.text?.length ?? 0);
       if (existing > 0) {
-        const booted = await deps.requireBooted(laneId);
-        await runAdb(booted.adbPath, ["shell", "input", "keyevent", String(KEYCODE_MOVE_END), ...Array.from({ length: existing }, () => String(KEYCODE_DEL))], {
-          serial: booted.serial,
-          timeoutMs: 30_000,
-          signal,
-        });
+        const serial = deps.liveStreamSerial(laneId) ?? await deps.inputSerial(laneId);
+        if (serial) {
+          await deps.streams.sendKeyCombo(serial, KEYCODE_A, [ANDROID_KEY_MODIFIERS.ctrl!]).catch(asStreamFailure);
+          await sleep(20);
+          await deps.streams.sendKeySequence(serial, [KEYCODE_DEL]).catch(asStreamFailure);
+          await sleep(30);
+        } else {
+          const booted = await deps.requireBooted(laneId);
+          await runAdb(booted.adbPath, ["shell", "input", "keyevent", String(KEYCODE_MOVE_END), ...Array.from({ length: existing }, () => String(KEYCODE_DEL))], {
+            serial: booted.serial,
+            timeoutMs: 30_000,
+            signal,
+          });
+        }
       }
-      const typed = await autoRecord.typePaced(laneId, text, (piece) => deps.input.sendText({ laneId, text: piece, checkFocus: false }));
+      let checkedNoFocus = false;
+      const typed = await autoRecord.typePaced(laneId, text, (piece) => {
+        const shouldCheckFocus = args.focusFirst === false && !checkedNoFocus;
+        checkedNoFocus = true;
+        return deps.input.sendText({ laneId, text: piece, checkFocus: shouldCheckFocus });
+      });
       // A password field never shows its text in a video; nor does a field whose name suggests a secret.
       const label = element.password
         ? undefined
@@ -637,7 +711,7 @@ export function createAndroidAgentSuite(deps: AndroidAgentSuiteDeps) {
       });
       ui.invalidate(laneId);
       if (element.password) return elementActionResult("fill", picked, { typed: "unknown", typedDetail: `A password field does not show its text, so ${BRAND.NAME} cannot check it.` });
-      // Read the field back: a keyboard that dropped characters reads as not-seen.
+      // Read the field back: wait briefly for UI update, then verify.
       try {
         const isTextField = (candidate: { className?: string | null; role?: string | null }) =>
           /EditText|TextField/iu.test(candidate.className ?? candidate.role ?? "");
@@ -652,15 +726,28 @@ export function createAndroidAgentSuite(deps: AndroidAgentSuiteDeps) {
           const moved = after.elements.find((candidate) => isTextField(candidate) && Boolean(candidate.text?.includes(text))) ?? null;
           return { same: moved ?? same, seen: moved !== null };
         };
-        await sleep(300);
+        await sleep(80);
         let read = await readBack();
+        if (!read.seen) {
+          await sleep(220);
+          read = await readBack();
+        }
         // A web page under load can show the text a moment later: one more read.
         if (!read.seen && !element.resourceId) {
-          await sleep(1_000);
+          await sleep(600);
           read = await readBack();
         }
         const { same, seen } = read;
-        const notSeenDetail = `The field now reads ${JSON.stringify(same?.text ?? null)}. Characters the emulator keyboard has no key for (most non-ASCII) are skipped.`;
+        let notSeenDetail = `The field now reads ${JSON.stringify(same?.text ?? null)}. Characters the emulator keyboard has no key for (most non-ASCII) are skipped.`;
+        if (!seen) {
+          const booted = await deps.requireBooted(laneId).catch(() => null);
+          const dump = booted
+            ? await runAdbOutput(booted, ["shell", "dumpsys", "input_method"], { timeoutMs: 1_500, signal }).catch(() => null)
+            : null;
+          if (dump && dump.exitCode === 0 && parseAndroidEditableFocus(dump.text) === "not_editable") {
+            notSeenDetail = "No editable text field received keyboard focus after tapping the target. Aim directly at the EditText/TextField element.";
+          }
+        }
         return elementActionResult("fill", picked, {
           ok: seen,
           typed: seen ? "verified" : "not-seen",
@@ -912,7 +999,10 @@ export function createAndroidAgentSuite(deps: AndroidAgentSuiteDeps) {
       if (chatSessionId && leases.heldByChat(laneId, chatSessionId)) return null;
       return status.current?.holder ?? "another holder";
     },
-    invalidateUi: ui.invalidate,
+    invalidateUi: (laneId: string) => {
+      snapshotShotCache.delete(laneId);
+      ui.invalidate(laneId);
+    },
     /** Rec: the lane's recordings, for the service's own input verbs, the turn end and the storage count. */
     recordings: sessions,
     autoRecord,
@@ -975,6 +1065,7 @@ export function createAndroidAgentSuite(deps: AndroidAgentSuiteDeps) {
 
     /** The lane's stream is about to stop (the device stopped or crashed): end its recording first. */
     async onStreamEnding(laneId: string): Promise<void> {
+      snapshotShotCache.delete(laneId);
       await ui.release(laneId);
       await sessions.finishQuietly(laneId, "device-off", "android.recording_device_off_failed");
     },
@@ -1020,6 +1111,7 @@ export function createAndroidAgentSuite(deps: AndroidAgentSuiteDeps) {
     },
 
     async dispose(): Promise<void> {
+      snapshotShotCache.clear();
       autoRecord.dispose();
       await sessions.dispose();
       leases.dispose();

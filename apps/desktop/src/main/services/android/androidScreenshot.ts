@@ -143,9 +143,23 @@ export function writeAndroidFileNoFollow(target: string, data: string | Uint8Arr
   }
 }
 
+export type AndroidPreviewFrameMeta = {
+  buffer: Buffer;
+  frameSeq: number;
+  capturedAtMs: number;
+  frameAgeMs: number;
+};
+
+export type AndroidScreenshotWithMeta = AndroidScreenshot & {
+  frameSeq?: number;
+  capturedAtMs?: number;
+  frameAgeMs?: number;
+};
+
 type TakeAndroidScreenshotInput = {
   preferJpeg?: boolean;
   previewFrame?: () => Promise<Buffer | null>;
+  previewFrameWithMeta?: () => Promise<AndroidPreviewFrameMeta | null>;
   laneId: string;
   /** The path the caller named, or null for a file under `dataDir`. */
   outPath: string | null;
@@ -166,7 +180,7 @@ type TakeAndroidScreenshotInput = {
  * again right before the write, and the file is opened without following a
  * link.
  */
-export async function takeAndroidScreenshot(input: TakeAndroidScreenshotInput): Promise<AndroidScreenshot> {
+export async function takeAndroidScreenshot(input: TakeAndroidScreenshotInput): Promise<AndroidScreenshotWithMeta> {
   const laneGone = () => new AndroidEmulatorFailure(
     "ANDROID_PATH_OUTSIDE_LANE",
     input.workCopy
@@ -213,12 +227,21 @@ export async function takeAndroidScreenshot(input: TakeAndroidScreenshotInput): 
   };
   // Older images print usage instead of JPEG. Fall back without ever
   // putting JPEG data in a caller's named PNG.
-  const scratch = input.preferJpeg && !outPath;
-  const live = scratch && await input.previewFrame?.().catch(() => null);
+  const wantsJpegPath = !outPath || /\.jpe?g$/iu.test(outPath);
+  const scratch = input.preferJpeg && wantsJpegPath;
+  const liveMeta = scratch && input.previewFrameWithMeta
+    ? await input.previewFrameWithMeta().catch(() => null)
+    : null;
+  const live = liveMeta?.buffer ?? (scratch && !input.previewFrameWithMeta ? await input.previewFrame?.().catch(() => null) : null);
   input.signal.throwIfAborted();
   const dimensions = live && jpegDimensions(live);
   const preview = live && dimensions
-    ? { bytes: live, size: dimensions, extension: "jpg" }
+    ? {
+      bytes: live,
+      size: dimensions,
+      extension: "jpg",
+      meta: liveMeta ? { frameSeq: liveMeta.frameSeq, capturedAtMs: liveMeta.capturedAtMs, frameAgeMs: liveMeta.frameAgeMs } : null,
+    }
     : scratch ? await capture(true).catch(() => null) : null;
   input.signal.throwIfAborted();
   if (scratch && !preview) recordCuaFallback({ surface: "android", backend: "screenshot", kind: "capture", reason: "cua_preview_failed" });
@@ -226,6 +249,7 @@ export async function takeAndroidScreenshot(input: TakeAndroidScreenshotInput): 
   input.signal.throwIfAborted();
   if (!image) throw new Error("The emulator did not return a PNG.");
   const { bytes, size } = image;
+  const meta = "meta" in image ? image.meta : null;
   const capturedAt = input.now();
   const target = outPath
     ?? path.join(input.dataDir, "screenshots", `${androidLaneFolderName(input.laneId)}-${capturedAt.toISOString().replace(/[:.]/gu, "-")}.${image.extension}`);
@@ -238,5 +262,12 @@ export async function takeAndroidScreenshot(input: TakeAndroidScreenshotInput): 
   }
   fs.mkdirSync(path.dirname(target), { recursive: true });
   writeAndroidFileNoFollow(target, bytes);
-  return { path: target, width: size.width, height: size.height, bytes: bytes.length, capturedAt: capturedAt.toISOString() };
+  return {
+    path: target,
+    width: size.width,
+    height: size.height,
+    bytes: bytes.length,
+    capturedAt: capturedAt.toISOString(),
+    ...(meta ? meta : {}),
+  };
 }

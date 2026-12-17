@@ -55,11 +55,18 @@ function extractUiXml(text: string): string | null {
   return text.slice(start, end + "</hierarchy>".length);
 }
 
-type UiCacheEntry = { at: number; window: string | null; snapshot: AndroidUiSnapshot };
+type UiCacheEntry = {
+  at: number;
+  window: string | null;
+  frameSeq: number | null;
+  snapshot: AndroidUiSnapshot & { frameSeq?: number | null };
+};
 
 export type AndroidUiSnapshotDeps = {
   isTesting: (laneId: string) => boolean;
   requireBooted: (laneId: string) => Promise<BootedDevice>;
+  /** The live scrcpy frame sequence when streaming, used to reuse unchanged trees in <1 ms. */
+  readFrameSeq?: (laneId: string) => number | null;
   /** The SDK root, or a throw when there is none. */
   sdkRoot: () => Promise<string>;
   platform: NodeJS.Platform;
@@ -143,7 +150,15 @@ export function createAndroidUiSnapshots(deps: AndroidUiSnapshotDeps) {
     screenshotScale: 1, coordinateSpace: "device pixels", truncated: false, totalCount: tree.elements.length,
   });
 
-  const snapshot = async (laneId: string, options: { fresh: boolean }): Promise<AndroidUiSnapshot> => {
+  const snapshot = async (laneId: string, options: { fresh: boolean }): Promise<AndroidUiSnapshot & { frameSeq?: number | null }> => {
+    const seqBefore = deps.readFrameSeq?.(laneId) ?? null;
+    if (!options.fresh && seqBefore !== null) {
+      const cached = cache.get(laneId);
+      if (cached && Date.now() - cached.at < UI_CACHE_TTL_MS && cached.frameSeq !== null && cached.frameSeq === seqBefore) {
+        assertAvailable(laneId);
+        return { ...cached.snapshot, cached: true, durationMs: 0, frameSeq: seqBefore };
+      }
+    }
     const generation = generations.get(laneId) ?? Symbol();
     generations.set(laneId, generation);
     const booted = await deps.requireBooted(laneId);
@@ -153,25 +168,33 @@ export function createAndroidUiSnapshots(deps: AndroidUiSnapshotDeps) {
     assertAvailable(laneId);
     signal.throwIfAborted();
     if (live) {
-      invalidate(laneId);
+      const seqAfter = deps.readFrameSeq?.(laneId) ?? seqBefore;
       const foregroundPackage = live.elements[0]?.packageName ?? null;
       const webDiagnostics = detectAndroidWebDiagnostics(live.elements, foregroundPackage);
-      // The root belongs to the active window. No dumpsys or cache reuse
-      // is needed, even for an element action immediately after input.
-      return Object.assign(
+      const result = Object.assign(
         {
           laneId, source: "ui-automation" as const, capturedAt: now().toISOString(),
           durationMs: Date.now() - startedAt, cached: false,
           foregroundPackage, ...geometry(live), ...live,
+          ...(seqAfter !== null ? { frameSeq: seqAfter } : {}),
         },
         webDiagnostics ? { webDiagnostics } : {},
-      ) as AndroidUiSnapshot & { webDiagnostics?: AndroidWebDiagnostics };
+      ) as AndroidUiSnapshot & { frameSeq?: number | null; webDiagnostics?: AndroidWebDiagnostics };
+      // Cache only when a live scrcpy frameSeq is available to auto-bust on
+      // any visual change (animations, async loads, navigation), or until the
+      // next input calls `invalidate(laneId)`.
+      if (generation === generations.get(laneId) && seqAfter !== null) {
+        cache.set(laneId, { at: Date.now(), window: null, frameSeq: seqAfter, snapshot: result });
+      } else {
+        cache.delete(laneId);
+      }
+      return result;
     }
     const foreground = await readAndroidForeground(booted, signal, 4_000);
     assertAvailable(laneId);
     const cached = cache.get(laneId);
     if (!options.fresh && foreground.window && foreground.window !== "null" && cached && Date.now() - cached.at < UI_CACHE_TTL_MS && cached.window === foreground.window) {
-      return { ...cached.snapshot, cached: true };
+      return { ...cached.snapshot, cached: true, durationMs: 0 };
     }
     let tree: ParsedUiTree | null = null;
     let source: AndroidUiTreeSource = "uiautomator";
@@ -206,7 +229,8 @@ export function createAndroidUiSnapshots(deps: AndroidUiSnapshotDeps) {
     }
     tree ??= await dumpWithUiautomator(booted);
     const webDiagnostics = detectAndroidWebDiagnostics(tree.elements, foreground.foregroundPackage);
-    const result: AndroidUiSnapshot & { webDiagnostics?: AndroidWebDiagnostics } = Object.assign(
+    const seqAfter = deps.readFrameSeq?.(laneId) ?? seqBefore;
+    const result: AndroidUiSnapshot & { frameSeq?: number | null; webDiagnostics?: AndroidWebDiagnostics } = Object.assign(
       {
         laneId,
         source,
@@ -218,12 +242,13 @@ export function createAndroidUiSnapshots(deps: AndroidUiSnapshotDeps) {
         foregroundPackage: foreground.foregroundPackage,
         ...geometry(tree),
         elements: tree.elements,
+        ...(seqAfter !== null ? { frameSeq: seqAfter } : {}),
       },
       webDiagnostics ? { webDiagnostics } : {},
     );
     assertAvailable(laneId);
     if (generation === generations.get(laneId)) {
-      cache.set(laneId, { at: Date.now(), window: foreground.window, snapshot: result });
+      cache.set(laneId, { at: Date.now(), window: foreground.window, frameSeq: seqAfter, snapshot: result });
     }
     return result;
   };
