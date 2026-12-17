@@ -259,7 +259,7 @@ export async function processRecipient(
   if (!user.email || isExampleAddress(user.email)) return skip("no_address");
 
   const phLink = options.phLink ?? null;
-  const prepared = await campaign.prepare({ db, userId, occurrence: candidate.occurrence, firstName: user.firstName?.trim() || null, now, phLink });
+  const prepared = await campaign.prepare({ db, userId, occurrence: candidate.occurrence, firstName: user.firstName?.trim() || null, githubLinked: user.githubAccount != null, now, phLink });
   if (prepared.kind === "skip") return skip(prepared.reason);
   const heldOut = campaign.holdout !== false && await isHeldOut(campaign.id, userId);
 
@@ -559,7 +559,7 @@ export async function handleOwnerLifecycleRequest(request: Request, env: Lifecyc
  */
 async function previewOf(env: LifecycleEmailEnv, campaign: LifecycleCampaign, phLink: string | null): Promise<{ subject: string; text: string } | null> {
   if (!env.DB) return null;
-  const prepared = await campaign.prepare({ db: env.DB, userId: "user_preview", occurrence: "", firstName: null, now: Date.now(), phLink });
+  const prepared = await campaign.prepare({ db: env.DB, userId: "user_preview", occurrence: "", firstName: null, githubLinked: false, now: Date.now(), phLink });
   if (prepared.kind === "skip") return null;
   const origin = publicOrigin(env) ?? "https://<public origin>";
   const email = renderLifecycleEmail({

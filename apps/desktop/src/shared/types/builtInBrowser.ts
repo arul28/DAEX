@@ -12,6 +12,9 @@ import { PRODUCT_NAME_PATTERN } from "../brandNames";
 
 export type BuiltInBrowserProvider = "cdp";
 
+/** Ceiling for `built_in_browser.wait` (`--timeout-ms`). Shared by desktop and the CLI bridge client. */
+export const MAX_BROWSER_WAIT_TIMEOUT_MS = 120_000;
+
 /**
  * Windows: an ADE desktop app started as administrator makes its bridge pipe
  * admit administrators only, so the background service (the plain user) is
@@ -1137,6 +1140,25 @@ export type BuiltInBrowserWaitArgs = BuiltInBrowserAgentActionArgs & BuiltInBrow
   networkIdleMs?: number | null;
 };
 
+export type BuiltInBrowserSettleArgs = BuiltInBrowserAgentActionArgs & {
+  /** Quiet duration (ms) required after DOM mutations and pending fetch/XHR settle. Defaults to 120ms. */
+  quietMs?: number | null;
+  /** Maximum settle wait ceiling (ms). Defaults to 5000ms. */
+  timeoutMs?: number | null;
+  /** When true, ignore pending fetch/XHR requests and wait only on DOM mutations + rAF paint. */
+  ignoreNetwork?: boolean | null;
+};
+
+export type BuiltInBrowserSettleResult = BuiltInBrowserAgentActionResult & {
+  settled: boolean;
+  reason: "quiet" | "timeout" | "navigation" | "context_destroyed";
+  elapsedMs: number;
+  quietMs: number;
+  mutationCount: number;
+  pendingNetworkCount: number;
+  framesPainted: number;
+};
+
 export type BuiltInBrowserTraceArgs = BuiltInBrowserTabTargetArgs & {
   limit?: number | null;
 };
@@ -1987,6 +2009,10 @@ export type BuiltInBrowserStartRecordingArgs = BuiltInBrowserTabTargetArgs & {
   caption?: string | null;
   /** File the recording as it happened: no cuts, zoom or overlays. */
   plain?: boolean | null;
+  /** Alias for `plain`: keep idle stretches intact. */
+  keepIdle?: boolean | null;
+  /** Cap recording duration in seconds (clamped to the browser ceiling). */
+  maxSeconds?: number | null;
 };
 
 export type BuiltInBrowserStartRecordingResult = {
@@ -1998,6 +2024,8 @@ export type BuiltInBrowserStartRecordingResult = {
 export type BuiltInBrowserStopRecordingArgs = BuiltInBrowserTabTargetArgs & {
   /** Overrides the start's `plain` for this recording. */
   plain?: boolean | null;
+  /** Alias for `plain`: keep idle stretches intact. */
+  keepIdle?: boolean | null;
 };
 
 export type BuiltInBrowserStopRecordingResult = {
@@ -2010,6 +2038,10 @@ export type BuiltInBrowserStopRecordingResult = {
   format: BuiltInBrowserRecordingFormat;
   mimeType: string;
   caption: string | null;
+  /** Why the recording ended (`requested`, `max_duration`, `idle`, `disk`, etc.). */
+  stopReason?: string | null;
+  /** Artifact id if auto-filed on auto-stop. */
+  proofArtifactId?: string | null;
   /** Reserved for encoders that emit a sidecar manifest; `null` today. */
   manifestPath: string | null;
   /** How the demo was made; the proof stores it at `metadata.demo`. Null for a file passed through as recorded. */

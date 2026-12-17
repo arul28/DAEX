@@ -2,19 +2,22 @@ import SwiftUI
 
 /// A top-of-app capture indicator that keeps voice capture visible across every
 /// tab, mirroring the desktop's global header pill. The in-composer
-/// `RecordingPill` only exists while the originating composer is on screen; this
-/// popup restores an in-app presence so the user can always see the same timer
-/// and waveform and tap Done / Cancel without returning to the composer.
+/// `LiveDictationView` only exists while the originating composer is on screen; this
+/// popup restores an in-app presence so the user can always see the timer and a
+/// waveform and tap Done / Cancel without returning to the composer.
 ///
 /// It observes the injected app-level `DictationController` and shows itself
-/// whenever startup, recording, or finalizing is in flight. It deliberately
-/// does not hide based on whether a composer's own pill is also visible.
+/// whenever startup, recording, or finalizing is in flight and the composer
+/// that started it is not on screen. It never shows the words: they belong to
+/// that composer's chat.
 struct GlobalDictationPill: View {
   @EnvironmentObject private var controller: DictationController
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
   private var isPresented: Bool {
-    (controller.isStarting || controller.isPreparing || controller.isRecording || controller.isFinishing) && !controller.activeTargetIsVisible
+    // The offscreen pill has no dune. Keep it out of a quick start so its
+    // label and timer don't flash while the inline control is appearing.
+    !controller.activeTargetIsVisible && (controller.showsStartupLabel || controller.isRecording || controller.isFinishing)
   }
 
   var body: some View {
@@ -34,16 +37,16 @@ struct GlobalDictationPill: View {
         .transition(.identity)
       }
 
-      if let notice = controller.clipboardNotice {
-        DictationClipboardNoticePill(message: notice.message)
+      if let notice = controller.notice {
+        DictationNoticePill(message: notice.message, symbol: notice.symbol)
           .transition(.move(edge: .top).combined(with: .opacity))
       }
     }
     .frame(maxWidth: .infinity)
     .padding(.horizontal, 16)
-    .padding(.bottom, (isPresented || controller.clipboardNotice != nil) ? 8 : 0)
+    .padding(.bottom, (isPresented || controller.notice != nil) ? 8 : 0)
     .animation(reduceMotion ? nil : .linear(duration: 0.05), value: isPresented)
-    .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: controller.clipboardNotice)
+    .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: controller.notice)
   }
 }
 
@@ -62,19 +65,20 @@ private struct GlobalMeteredRecordingPill: View {
       isStarting: isStarting,
       isFinishing: isFinishing,
       startupLabel: startupLabel,
+      reminder: meter.isSilent ? dictationSilenceReminder : nil,
       onCancel: onCancel,
-      onDone: onDone,
-      opaque: true
+      onDone: onDone
     )
   }
 }
 
-private struct DictationClipboardNoticePill: View {
+private struct DictationNoticePill: View {
   let message: String
+  let symbol: String
 
   var body: some View {
     HStack(spacing: 6) {
-      Image(systemName: "doc.on.clipboard")
+      Image(systemName: symbol)
         .font(.system(size: 11, weight: .semibold))
       Text(message)
         .font(.caption.weight(.semibold))

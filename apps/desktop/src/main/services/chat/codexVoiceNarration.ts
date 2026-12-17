@@ -174,8 +174,14 @@ function describeProgress(event: AgentChatEvent): string | null {
   switch (event.type) {
     case "command": {
       const action = summarizeComputerUseCommand(event);
-      if (action && ["observe", "snapshot", "click", "tap", "wait"].includes(action.verb)) {
-        return computerUseActionText(action);
+      if (action) {
+        if (action.outcome === "failed") {
+          const text = computerUseActionText(action);
+          return action.reason ? `${text}: ${action.reason}` : text;
+        }
+        if (["observe", "snapshot", "click", "tap", "wait", "open", "focus", "tile", "ring", "arrow", "strokes", "drag", "type", "press", "scroll"].includes(action.verb)) {
+          return computerUseActionText(action);
+        }
       }
       return event.status === "running" ? "Running a command" : `Command ${event.status}`;
     }
@@ -183,8 +189,10 @@ function describeProgress(event: AgentChatEvent): string | null {
       return event.turnStatus === "started" ? "Working" : `Turn ${event.turnStatus}`;
     case "done":
       return `Turn ${event.status ?? "completed"}`;
-    case "error":
-      return "The agent reported an error";
+    case "error": {
+      const message = event.message.trim();
+      return message ? `Error: ${message}` : "The agent reported an error";
+    }
     case "activity":
       // Command, read and tool details can be raw arguments. Only explicitly
       // public activity labels belong on the voice connection.
@@ -199,8 +207,14 @@ function describeProgress(event: AgentChatEvent): string | null {
       return "Input received";
     case "tool_call":
       return event.tool.trim() ? `using ${event.tool.trim()}` : "using a tool";
-    case "tool_result":
-      return `Received a result from ${event.tool.trim() || "a tool"}`;
+    case "tool_result": {
+      const toolName = event.tool.trim() || "a tool";
+      if (event.status === "failed") {
+        const err = extractToolResultError(event.result);
+        return err ? `${toolName} failed: ${err}` : `${toolName} failed`;
+      }
+      return `Received a result from ${toolName}`;
+    }
     case "file_change":
       return "editing files";
     case "web_search":
@@ -208,6 +222,19 @@ function describeProgress(event: AgentChatEvent): string | null {
     default:
       return null;
   }
+}
+
+function extractToolResultError(result: unknown): string | null {
+  if (typeof result === "string") {
+    const trimmed = result.trim();
+    return trimmed ? trimmed.split(/\r?\n/, 1)[0]!.trim() : null;
+  }
+  if (result && typeof result === "object") {
+    const rec = result as Record<string, unknown>;
+    const candidate = typeof rec.error === "string" ? rec.error : typeof rec.message === "string" ? rec.message : null;
+    if (candidate?.trim()) return candidate.trim().split(/\r?\n/, 1)[0]!.trim();
+  }
+  return null;
 }
 
 export function createVoiceNarration(options: {
@@ -239,7 +266,8 @@ export function createVoiceNarration(options: {
     if (!next || next === status) return;
     status = next;
     const delay = lastStatusAt + STATUS_INTERVAL_MS - Date.now();
-    if (delay <= 0 || event.type === "done" || event.type === "error" || event.type === "approval_request") {
+    const immediateFailure = (event.type === "command" || event.type === "tool_result") && event.status === "failed";
+    if (delay <= 0 || immediateFailure || event.type === "done" || event.type === "error" || event.type === "approval_request") {
       if (statusTimer) clearTimeout(statusTimer);
       sendStatus();
     } else if (!statusTimer) {
@@ -506,6 +534,18 @@ export function createVoiceNarration(options: {
   const observeChatEvent = (event: AgentChatEvent): void => {
     // A call can join an already-running turn, including one started by typing.
     relayStatus(event);
+    if (event.type === "command" && event.status === "failed") {
+      const action = summarizeComputerUseCommand(event);
+      if (action?.outcome === "failed" && action.reason) {
+        sink.tell(`[ERROR] ${computerUseActionText(action)}: ${cutTextAtCodePoint(action.reason, 300)}`);
+      }
+    }
+    if (event.type === "tool_result" && event.status === "failed") {
+      const err = extractToolResultError(event.result);
+      if (err) {
+        sink.tell(`[ERROR] ${event.tool.trim() || "tool"} failed: ${cutTextAtCodePoint(err, 300)}`);
+      }
+    }
     if (event.type === "subagent_started" || event.type === "subagent_result") {
       const name = event.label?.trim()
         || (event.type === "subagent_started" ? event.description?.trim() : undefined)
@@ -559,6 +599,7 @@ export function createVoiceNarration(options: {
     if (event.type === "error") {
       endTurn();
       const message = event.message.trim();
+      if (message) sink.tell(`[ERROR] ${cutTextAtCodePoint(message, 500)}`);
       speakResult(`The agent hit an error${message ? `: ${message.slice(0, 200)}` : "."}`);
       return;
     }

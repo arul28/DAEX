@@ -26,8 +26,12 @@
 // `getState`) and writes one summary line to the chat when a session ends.
 // ---------------------------------------------------------------------------
 
+import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 import type {
   AgentChatCodexRealtimeCaption,
   AgentChatCodexRealtimeStartArgs,
@@ -53,6 +57,7 @@ import { providerDisplayLabel } from "../../../shared/pendingInputLabels";
 import type { Logger } from "../logging/logger";
 import { markFeatureFound } from "../onboarding/featureFound";
 import { captureFeatureUsedAnalytics, type FeatureAnalytics } from "../analytics/featureProductAnalytics";
+import { invalidateActiveCopilotForChat } from "../cua/copilot/copilotService";
 import { readVoiceCatalog, startCodexVoiceHost, type CodexVoiceHost } from "./codexVoiceHost";
 import { createVoiceNarration, type VoiceNarrator } from "./codexVoiceNarration";
 import { codexServerSupportsAccountVoiceSettings, type CodexAppServerVersion } from "./codexAppServerFeatures";
@@ -66,6 +71,8 @@ const CAPTION_LIMIT = 4;
 const ENDED_RETENTION_MS = 60_000;
 /** A hand-off starts its turn within a second or two; older requests never got one. */
 const REQUEST_CLAIM_MS = 15_000;
+/** Identical normalized handoff_request duplicates within this window are dropped. */
+const HANDOFF_DEDUPE_MS = 2_500;
 /** This long without a renderer state read means its window is gone. */
 const ORPHAN_AFTER_MS = 15_000;
 const ORPHAN_CHECK_MS = 5_000;
@@ -74,13 +81,76 @@ const HISTORY_ENTRY_CHARS = 1_500;
 /** The agent gets this frame so "you" and "this" read right; the thread shows only the spoken words. */
 const VOICE_REQUEST_FRAME = "The user is speaking aloud in a DAEX call. Lead with the answer. Keep the spoken summary concise and leave code and long output in chat.";
 const VOICE_END_FRAME = "The DAEX call has ended. Resume normal written replies and continue any outstanding work.";
+const SCREEN_CONTROL_VOICE_GUIDANCE = "Screen control guidance: distinguish pointing/highlighting (use ring or arrow to show where something is), freehand drawing/sketching (use strokes for shapes or paths), and acting (use click, type, press, or open to interact with controls). Preserve whether the user asked to point, draw, or act.";
 
 // Match the whole utterance. "Hey, fix the build" and "stop the server" are tasks.
 const CHECK_IN = /^(?:(?:hey|hello|hi) )?(?:(?:hi|hey|hello)(?: there)?|(?:are )?you (?:still )?there|(?:can you )?hear me|what(?:'s| is) (?:going on|happening|up)|how(?:'s| is) it going|any updates?|status(?: update)?|still working|ok(?:ay)?|cool|got it|thanks?|thank you|uh+|um+|wait(?: a sec(?:ond)?)?|hold on(?: a sec(?:ond)?)?)$/;
 const STOP = /^(?:hold on )?(?:please )?(?:stop|cancel)(?: that| it)?(?: please)?$/;
-// An isolated connector is not a new direction for a running task. Keep
-// the original caption and call history. Short commands like "back" still work.
-const INCOMPLETE_STEER = /^(?:and|and then|into|is this|is the|in the|to the|on the)$/;
+// An isolated connector, article, or filler fragment is not a new direction for a running task.
+// Keep the original caption and call history. Short commands like "back" still work.
+const INCOMPLETE_STEER = /^(?:and|and then|or|but|so|because|into|onto|from|with|for|about|is this|is the|is that|in the|to the|on the|at the|of the|by the|for the|the|a|an|this|that|it|uh+|um+|like|well|just|maybe|then|also|actually|wait|hold on|never ?mind)$/;
+// Explicit replacement corrections ("no, I meant Safari", "actually open Chrome", "wait, not that one").
+const REPLACEMENT_CORRECTION = /^(?:(?:no|nope)\s*,?\s+(?:i meant|actually|not that|open|click|use|switch|focus|try|make it|do|go)\b|(?:wait|hold on)\s*,?\s+(?:not that|actually|i meant|no\b)|(?:actually|sorry|never ?mind|scratch that|forget that)\s*,?\s+(?:i meant|not that|open|click|use|switch|focus|do|go|make it|instead|change)\b|instead\s*,?\s+\S)/i;
+
+let cachedGlossaryTerms: string[] | null = null;
+function loadVoiceGlossaryTerms(): string[] {
+  if (cachedGlossaryTerms !== null) return cachedGlossaryTerms;
+  const candidates: string[] = [];
+  if (process.resourcesPath) candidates.push(path.join(process.resourcesPath, "voice", "voice-glossary.json"));
+  try {
+    let dir = typeof __dirname === "string" ? __dirname : path.dirname(fileURLToPath(import.meta.url));
+    for (let depth = 0; depth < 7; depth += 1) {
+      candidates.push(path.join(dir, "resources", "voice", "voice-glossary.json"));
+      candidates.push(path.join(dir, "apps", "desktop", "resources", "voice", "voice-glossary.json"));
+      dir = path.dirname(dir);
+    }
+  } catch {
+    // Ignore path resolution issues in non-file module contexts.
+  }
+  for (const file of new Set(candidates)) {
+    try {
+      const parsed = JSON.parse(readFileSync(file, "utf8")) as { contextualTerms?: unknown };
+      if (Array.isArray(parsed.contextualTerms)) {
+        cachedGlossaryTerms = [...new Set(
+          parsed.contextualTerms
+            .filter((term): term is string => typeof term === "string" && term.trim().length > 0)
+            .map((term) => term.trim()),
+        )].slice(0, 80);
+        return cachedGlossaryTerms;
+      }
+    } catch {
+      // Try next candidate.
+    }
+  }
+  cachedGlossaryTerms = [];
+  return cachedGlossaryTerms;
+}
+
+function readVisibleAppNames(): Promise<string[]> {
+  if (process.env.VITEST || process.platform !== "darwin") return Promise.resolve([]);
+  return new Promise((resolve) => {
+    execFile("lsappinfo", ["visibleProcessList"], { timeout: 400, windowsHide: true }, (error, stdout) => {
+      if (error || !stdout) return resolve([]);
+      const names: string[] = [];
+      const seen = new Set<string>();
+      const regex = /-"([^"]+)"/g;
+      let match: RegExpExecArray | null;
+      while ((match = regex.exec(stdout)) !== null) {
+        const clean = match[1]!.replaceAll("_", " ").trim();
+        if (clean && !seen.has(clean.toLowerCase())) {
+          seen.add(clean.toLowerCase());
+          names.push(clean);
+          if (names.length >= 30) break;
+        }
+      }
+      resolve(names);
+    });
+  });
+}
+
+function isReplacementCorrection(text: string): boolean {
+  return REPLACEMENT_CORRECTION.test(text.trim().replaceAll("’", "'"));
+}
 
 function isSpokenStop(text: string): boolean {
   // Voice can finalize the request and its retraction as one segment.
@@ -127,6 +197,12 @@ export type CodexVoiceSessionDeps<TChat extends CodexVoiceChat, TRuntime extends
   ensureCodexThread: (chat: TChat, runtime: TRuntime) => Promise<string>;
   resolveCodexExecutable: (chat: TChat) => { executable: string; env: NodeJS.ProcessEnv };
   chatSummary: (sessionId: string) => { title?: string | null; laneName?: string | null } | null;
+  /** Shared invalidation callback for cancelling pending CUA reviews/steps on speech-start, stop, or correction. */
+  onVoiceInvalidation?: (sessionId: string, reason: "speech_start" | "stop" | "correction") => void;
+  /** Visible running app names for recognizer/model disambiguation. */
+  getRunningApps?: () => string[] | Promise<string[]>;
+  /** Override for bundled voice-glossary terms (primarily for tests). */
+  voiceGlossaryTerms?: () => string[];
 };
 
 /** Where one voice session runs. Chosen once at start. */
@@ -148,6 +224,7 @@ type VoiceSession<TRuntime> = {
   token: string;
   voiceSessionId: string;
   lastStop: { at: number; turnId: string | null } | null;
+  lastHandoff: { normalized: string; at: number } | null;
   mode: "native" | "host";
   /** Null while the session is still starting. */
   transport: Transport<TRuntime> | null;
@@ -193,6 +270,15 @@ export function createCodexVoiceSessions<
   const sessions = new Map<string, VoiceSession<TRuntime>>();
   // How a recent session ended, so its renderer can show why after the state is gone.
   const ended = new Map<string, { error: string | null; at: number }>();
+
+  const invalidateVoiceActions = (sessionId: string, reason: "speech_start" | "stop" | "correction"): void => {
+    try {
+      if (deps.onVoiceInvalidation) deps.onVoiceInvalidation(sessionId, reason);
+      else invalidateActiveCopilotForChat(sessionId);
+    } catch (error) {
+      logger.warn("agent_chat.codex_voice_invalidation_failed", { sessionId, reason, error: String(error) });
+    }
+  };
 
   /** OpenAI errors arrive as a JSON body inside the message; keep only its sentence. */
   const humanizeError = (raw: string): string => {
@@ -311,22 +397,34 @@ export function createCodexVoiceSessions<
    * does: a new turn when the chat is idle, into the running turn when the
    * provider can take it, otherwise queued behind it.
    */
-  const routeRequest = async (chat: TChat, session: VoiceSession<TRuntime>, text: string): Promise<void> => {
+  const routeRequest = async (
+    chat: TChat,
+    session: VoiceSession<TRuntime>,
+    text: string,
+    options: { supersede?: boolean } = {},
+  ): Promise<void> => {
     const sessionId = chat.session.id;
     const metadata = voiceInputMetadata(session);
     const framed = `${VOICE_REQUEST_FRAME}\n\n${text}`;
     const running = deps.chatIsRunning(chat);
-    if (running && INCOMPLETE_STEER.test(utterance(text))) return;
-    const inline = running && activeTurnDispatchModes(chat.session.provider).includes("inline");
+    if (running && !options.supersede && INCOMPLETE_STEER.test(utterance(text))) return;
+    if (running && options.supersede) {
+      session.narration.endTurn();
+      await deps.interrupt({ sessionId, mode: "stop_only" }).catch((error) => {
+        logger.warn("agent_chat.codex_voice_supersede_interrupt_failed", { sessionId, error: String(error) });
+      });
+    }
+    const stillRunning = options.supersede ? false : running;
+    const inline = stillRunning && activeTurnDispatchModes(chat.session.provider).includes("inline");
     // A queued request is answered by the turn after the running one, so the
     // running turn's end must not be spoken as its answer.
-    session.narration.beginTurn(running && !inline);
+    session.narration.beginTurn(stillRunning && !inline);
     try {
       const args = { sessionId, text: framed, displayText: text, metadata };
       const result = inline
         ? await deps.steer({ ...args, dispatchMode: "inline", sentByUser: true })
         : await deps.sendMessage(args);
-      if (running) {
+      if (stillRunning) {
         const response = result as { queued?: boolean; reason?: string } | undefined;
         if (response?.reason === "queue_full") throw new Error("The queue is full.");
         const queued = response?.queued ?? !inline;
@@ -337,8 +435,9 @@ export function createCodexVoiceSessions<
       logger.info("agent_chat.codex_realtime_routed", {
         sessionId,
         provider: chat.session.provider,
-        running,
+        running: stillRunning,
         inline,
+        supersede: Boolean(options.supersede),
         chars: text.length,
       });
     } catch (error) {
@@ -398,6 +497,7 @@ export function createCodexVoiceSessions<
   // even when the voice model correctly handles the command without delegating.
   const handleStop = (chat: TChat, session: VoiceSession<TRuntime>, text: string): boolean => {
     if (!isSpokenStop(text)) return false;
+    invalidateVoiceActions(chat.session.id, "stop");
     const now = Date.now();
     const turnId = session.transport?.runtime?.activeTurnId ?? null;
     const previous = session.lastStop;
@@ -432,29 +532,42 @@ export function createCodexVoiceSessions<
       return;
     }
     if (handleStop(chat, session, text)) return;
-    if (CHECK_IN.test(utterance(text))) {
+    const normalized = utterance(text);
+    if (CHECK_IN.test(normalized)) {
       session.narration.reply(isWorking(chat, session)
         ? session.narration.status() ?? "The agent is still working."
         : "I'm here and ready.");
       return;
     }
+    const now = Date.now();
+    if (normalized && session.lastHandoff && session.lastHandoff.normalized === normalized && now - session.lastHandoff.at < HANDOFF_DEDUPE_MS) {
+      logger.info("agent_chat.codex_realtime_handoff_deduped", { sessionId: chat.session.id, chars: text.length });
+      return;
+    }
+    const replacement = isReplacementCorrection(text);
+    if (replacement) invalidateVoiceActions(chat.session.id, "correction");
+    if (normalized) session.lastHandoff = { normalized, at: now };
     if (session.mode === "host") {
-      void routeRequest(chat, session, text);
+      void routeRequest(chat, session, text, { supersede: replacement });
       return;
     }
     // Codex runs the hand-off as a turn on the chat's own thread. ADE follows
     // it exactly as it follows a routed turn on any other provider.
-    session.handoffs += 1;
-    session.narration.beginTurn(false);
     const runtime = session.transport?.runtime ?? null;
     const runningTurnId = runtime?.activeTurnId ?? null;
-    if (runningTurnId && chat.runtime === runtime) {
+    if (replacement && runningTurnId && session.transport) {
+      void session.transport.request("turn/interrupt", { threadId: session.transport.threadId, turnId: runningTurnId })
+        .catch((error) => logger.warn("agent_chat.codex_voice_correction_interrupt_failed", { sessionId: chat.session.id, error: String(error) }));
+    }
+    session.handoffs += 1;
+    session.narration.beginTurn(false);
+    if (runningTurnId && !replacement && chat.runtime === runtime) {
       // Codex steers the running turn with it; show it there now.
       session.narration.reply("Passed that to the agent working now.");
       emitSpokenUserMessage(chat, session, text, runningTurnId);
-      session.voiceRequests.push({ text, shownInTurnId: runningTurnId, at: Date.now() });
+      session.voiceRequests.push({ text, shownInTurnId: runningTurnId, at: now });
     } else {
-      session.voiceRequests.push({ text, shownInTurnId: null, at: Date.now() });
+      session.voiceRequests.push({ text, shownInTurnId: null, at: now });
     }
     if (session.voiceRequests.length > 16) session.voiceRequests.splice(0, session.voiceRequests.length - 16);
   };
@@ -509,8 +622,11 @@ export function createCodexVoiceSessions<
         if (session.mode === "host") return;
         if (item?.type !== "transcriptSegment" || typeof item.id !== "string") return;
         // The user's own words are the barge-in signal: from here the voice
-        // stays quiet until they have finished.
-        if (item.role === "user") session.narration.noteUserSpoke("");
+        // stays quiet until they have finished, and any pending CUA review/step is invalidated.
+        if (item.role === "user") {
+          invalidateVoiceActions(chat.session.id, "speech_start");
+          session.narration.noteUserSpoke("");
+        }
         upsertCaption(session, item.id, {
           role: item.role === "user" ? "user" : "assistant",
           text: typeof item.text === "string" ? item.text : "",
@@ -557,7 +673,11 @@ export function createCodexVoiceSessions<
         // Barge-in is driven by the user's own words, so it is read before the
         // per-mode caption gate below: both transports are client-managed now,
         // and which shape carries captions must not decide who wins the floor.
-        if (params.role === "user" && typeof params.delta === "string" && params.delta) {
+        const isUserDelta = params.role === "user" && typeof params.delta === "string" && params.delta.length > 0;
+        const flatUserId = `flat-user-${session.flatCaptionSeq}`;
+        const userCaptionOpen = session.captions.some((caption) => caption.id === flatUserId && !caption.final);
+        if (isUserDelta) {
+          if (!userCaptionOpen) invalidateVoiceActions(chat.session.id, "speech_start");
           session.narration.noteUserSpoke("");
         }
         if (session.mode !== "host") return;
@@ -613,9 +733,14 @@ export function createCodexVoiceSessions<
   const buildInitialItems = (
     chat: TChat,
     prompt: string,
+    runningApps: readonly string[] = [],
   ): Array<{ role: "user" | "developer" | "assistant"; text: string }> => {
     const summary = deps.chatSummary(chat.session.id);
     const provider = chat.session.provider;
+    const glossaryTerms = (deps.voiceGlossaryTerms ? deps.voiceGlossaryTerms() : loadVoiceGlossaryTerms())
+      .map((term) => term.trim())
+      .filter(Boolean);
+    const visibleApps = runningApps.map((name) => name.trim()).filter(Boolean);
     const context = [
       prompt,
       `Chat: ${summary?.title?.trim() || "Untitled"}`,
@@ -623,6 +748,9 @@ export function createCodexVoiceSessions<
       summary?.laneName && `Lane: ${summary.laneName}`,
       chat.laneWorktreePath && chat.laneWorktreePath !== homedir() && `Worktree: ${chat.laneWorktreePath}`,
       `[STATUS] Agent: ${deps.chatIsRunning(chat) ? "working" : "idle"}`,
+      SCREEN_CONTROL_VOICE_GUIDANCE,
+      visibleApps.length > 0 && `Open apps on this computer: ${visibleApps.join(", ")}`,
+      glossaryTerms.length > 0 && `Vocabulary / proper nouns: ${glossaryTerms.join(", ")}`,
       "Subagents can outlive the current turn. Wait for their own results.",
       "Your settings are under Settings, Chat, Voice conversations. The following messages are recent chat history.",
     ].filter(Boolean).join("\n");
@@ -736,6 +864,7 @@ export function createCodexVoiceSessions<
       token: randomUUID(),
       voiceSessionId: randomUUID(),
       lastStop: null,
+      lastHandoff: null,
       mode: chat.session.provider === "codex" ? "native" : "host",
       transport: null,
       startedAt: Date.now(),
@@ -810,8 +939,10 @@ export function createCodexVoiceSessions<
         throw stopped();
       }
       session.transport = transport;
+      const runningApps = await Promise.resolve(deps.getRunningApps ? deps.getRunningApps() : readVisibleAppNames()).catch(() => []);
+      if (session.finished) throw stopped();
       const prompt = buildCodexVoicePrompt(preferences);
-      const initialItems = buildInitialItems(chat, prompt);
+      const initialItems = buildInitialItems(chat, prompt, runningApps);
       logger.info("agent_chat.codex_realtime_start", {
         sessionId: chat.session.id,
         mode: session.mode,

@@ -88,6 +88,7 @@ function fakeGithub() {
   const deleted: string[] = [];
   const exchanges: URLSearchParams[] = [];
   let installations = 0;
+  let clerkUser: unknown = null;
   let onRefresh: (() => void) | null = null;
   const issue = () => {
     issued += 1;
@@ -115,6 +116,7 @@ function fakeGithub() {
       live.delete(token);
       return new Response(null, { status: 204 });
     }
+    if (clerkUser && url.startsWith("https://api.clerk.com/v1/users/")) return Response.json(clerkUser);
     if (url.startsWith(WEB) || url.startsWith(API)) return new Response("unexpected", { status: 500 });
     return passThrough(input, init);
   });
@@ -124,6 +126,9 @@ function fakeGithub() {
     exchanges,
     setInstallations: (count: number) => {
       installations = count;
+    },
+    setClerkUser: (user: unknown) => {
+      clerkUser = user;
     },
     lastAccess: () => `ghu_access_${issued}`,
     isLive: (token: string) => live.has(token),
@@ -214,6 +219,34 @@ describe("GitHub App sign-in", () => {
     expect(await replay.text()).not.toContain("GitHub is connected");
     const read = await call("GET", `/github/app/sign-in/${page.signInId}`);
     expect(await read.json()).toMatchObject({ status: "done", resultCode: "ok" });
+  });
+
+  // GitHub answers as user 4242. The page protects an account from a forwarded link, so it may go only when
+  // Clerk already verified that very GitHub user for this account.
+  it.each([
+    { label: "Clerk's verified GitHub id for the account: saved at once", externalId: "4242", status: "verified", connectedTo: null, asks: false },
+    { label: "another verified GitHub id: the page asks", externalId: "777", status: "verified", connectedTo: null, asks: true },
+    { label: "an unverified GitHub with the same id: the page asks", externalId: "4242", status: "unverified", connectedTo: null, asks: true },
+    { label: "no GitHub in Clerk: the page asks", externalId: null, status: "", connectedTo: null, asks: true },
+    { label: "a matching id that would replace another connected GitHub: the page asks", externalId: "4242", status: "verified", connectedTo: 555, asks: true },
+  ])("the confirm page and Clerk: $label", async ({ externalId, status, connectedTo, asks }) => {
+    Object.assign(env, { CLERK_SECRET_KEY: "sk_test" });
+    github.setClerkUser({
+      id: userId,
+      email_addresses: [],
+      external_accounts: externalId ? [{ provider: "oauth_github", provider_user_id: externalId, username: "octo", verification: { status } }] : [],
+    });
+    if (connectedTo != null) {
+      db.raw.prepare("insert into github_app_grants (user_id, github_user_id, github_login, access_token_sealed, access_token_sha256, access_expires_at, origin, state, generation, created_at, updated_at) values (?, ?, 'work-octo', 'x', 'x', 1, 'web_flow', 'needs_reauth', 1, ?, ?)")
+        .run(userId, connectedTo, Date.now(), Date.now());
+    }
+    const before = grantLogin();
+    const page = await toConfirmPage();
+    const read = await (await call("GET", `/github/app/sign-in/${page.signInId}`)).json() as { status: string };
+    expect([page.confirm !== "", grantLogin(), read.status]).toEqual(asks ? [true, before, "pending"] : [false, "octo", "done"]);
+    if (asks) return;
+    expect(github.isLive(page.heldToken)).toBe(true);
+    expect(db.raw.prepare("select tokens_sealed from github_app_sign_ins where id = ?").get(page.signInId)).toEqual({ tokens_sealed: null });
   });
 
   it.each([

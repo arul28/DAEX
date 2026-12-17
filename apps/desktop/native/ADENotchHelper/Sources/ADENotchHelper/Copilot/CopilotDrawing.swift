@@ -34,7 +34,7 @@ enum CopilotInk {
     static let dim = CGColor(gray: 1, alpha: 0.62)
     static var still: Bool { NSWorkspace.shared.accessibilityDisplayShouldReduceMotion }
 
-    static func shape(_ path: CGPath, stroke: CGColor? = nil, width: CGFloat = 0, fill: CGColor? = nil) -> CAShapeLayer {
+    static func shape(_ path: CGPath, stroke: CGColor? = nil, width: CGFloat = 0, fill: CGColor? = nil, scale: CGFloat = 2) -> CAShapeLayer {
         let layer = CAShapeLayer()
         layer.path = path
         layer.strokeColor = stroke
@@ -42,8 +42,7 @@ enum CopilotInk {
         layer.lineWidth = width
         layer.lineCap = .round
         layer.lineJoin = .round
-        // A layer-hosting view does not set this, and 1 is soft on a Retina display.
-        layer.contentsScale = 2
+        layer.contentsScale = scale
         return layer
     }
 
@@ -123,20 +122,25 @@ final class CopilotCanvas {
 
     // MARK: Annotations
 
-    func ring(id: String, rect: CGRect, label: String?, tone: CopilotTone) {
-        let target = rect.insetBy(dx: -7, dy: -7)
+    @discardableResult
+    func ring(id: String, rect: CGRect, label: String?, tone: CopilotTone) -> CopilotDrawBounds {
+        let clamped = CopilotGeometry.clampRingRect(rect, inset: 7, margin: 10, canvasSize: size)
+        let target = clamped.rect
         let radius = min(12, min(target.width, target.height) / 2)
         let layer = CALayer()
         let path = CGPath(roundedRect: target, cornerWidth: radius, cornerHeight: radius, transform: nil)
-        let wash = CopilotInk.shape(path, fill: tone.color.copy(alpha: 0.07))
-        let halo = CopilotInk.shape(path, stroke: tone.color.copy(alpha: 0.35), width: 7)
-        let line = CopilotInk.shape(path, stroke: tone.color, width: 2.5)
+        let wash = CopilotInk.shape(path, fill: tone.color.copy(alpha: 0.07), scale: scale)
+        let halo = CopilotInk.shape(path, stroke: tone.color.copy(alpha: 0.35), width: 7, scale: scale)
+        // Dual dark/light outer keyline rim keeps rings crisp on both light and dark UIs.
+        let darkRim = CopilotInk.shape(path, stroke: CGColor(gray: 0, alpha: 0.65), width: 6.5, scale: scale)
+        let lightRim = CopilotInk.shape(path, stroke: CGColor(gray: 1, alpha: 0.55), width: 4.5, scale: scale)
+        let line = CopilotInk.shape(path, stroke: tone.color, width: 2.5, scale: scale)
         CopilotInk.glow(line, tone.color, radius: 9)
-        for part in [wash, halo, line] { layer.addSublayer(part) }
+        for part in [wash, halo, darkRim, lightRim, line] { layer.addSublayer(part) }
         if !CopilotInk.still {
             // Light waves that leave the ring. Then it rests.
             halo.frame = CGRect(origin: .zero, size: size)
-            CopilotInk.animate(halo, "lineWidth", from: 2, to: 20, seconds: 1.5, times: Self.waves)
+            CopilotInk.animate(halo, "lineWidth", from: 2, to: 18, seconds: 1.5, times: Self.waves)
             CopilotInk.animate(halo, "opacity", from: 0.9, to: 0, seconds: 1.5, times: Self.waves)
             CopilotInk.animate(line, "strokeEnd", from: 0, to: 1, seconds: 0.32, timing: .easeInEaseOut)
             CopilotInk.animate(wash, "opacity", from: 0, to: 1, seconds: 0.4)
@@ -145,18 +149,105 @@ final class CopilotCanvas {
         var close = CGPoint(x: target.maxX, y: target.minY)
         if let label {
             let pill = pill(label, tone: tone)
-            let above = target.minY - pill.bounds.height - 10
-            let y = above >= 6 ? above : min(target.maxY + 10, size.height - pill.bounds.height - 6)
-            pill.frame.origin = CGPoint(x: min(max(target.midX - pill.bounds.width / 2, 8), max(8, size.width - pill.bounds.width - 8)), y: y)
+            pill.frame = bestCaptionFrame(for: pill.bounds.size, around: target, excludingId: id)
             layer.addSublayer(pill)
             arrive(pill)
             hot = hot.union(pill.frame)
             close = CGPoint(x: pill.frame.maxX, y: pill.frame.minY)
         }
         add(id, CopilotAnnotation(layer: layer, hotArea: hot, closeAt: close))
+        return clamped
     }
 
-    func arrow(id: String, target: CGPoint, from: CGPoint?, label: String?, tone: CopilotTone) {
+    /// Places a caption pill around `anchor` while avoiding overlap with existing annotations and the anchor itself.
+    private func bestCaptionFrame(for pillSize: CGSize, around anchor: CGRect, excludingId id: String?) -> CGRect {
+        let obstacles = annotations.filter { $0.key != id }.map { $0.value.hotArea.insetBy(dx: -8, dy: -8) }
+        let clamp = { (x: CGFloat, y: CGFloat) -> CGRect in
+            CGRect(
+                x: min(max(x, 8), max(8, self.size.width - pillSize.width - 8)),
+                y: min(max(y, 8), max(8, self.size.height - pillSize.height - 8)),
+                width: pillSize.width,
+                height: pillSize.height
+            )
+        }
+        let candidates: [CGRect] = [
+            clamp(anchor.midX - pillSize.width / 2, anchor.minY - pillSize.height - 10),
+            clamp(anchor.midX - pillSize.width / 2, anchor.maxY + 10),
+            clamp(anchor.maxX + 10, anchor.midY - pillSize.height / 2),
+            clamp(anchor.minX - pillSize.width - 10, anchor.midY - pillSize.height / 2),
+            clamp(anchor.minX, anchor.minY - pillSize.height - 10),
+            clamp(anchor.maxX - pillSize.width, anchor.minY - pillSize.height - 10),
+            clamp(anchor.minX, anchor.maxY + 10),
+            clamp(anchor.maxX - pillSize.width, anchor.maxY + 10),
+        ]
+        var bestFrame = candidates[0]
+        var leastScore = CGFloat.infinity
+        for frame in candidates {
+            let anchorShared = frame.intersection(anchor.insetBy(dx: -2, dy: -2))
+            let anchorPenalty: CGFloat = anchorShared.isNull ? 0 : anchorShared.width * anchorShared.height * 4
+            let obstacleOverlap = obstacles.reduce(CGFloat.zero) { sum, obstacle in
+                let shared = frame.intersection(obstacle)
+                return sum + (shared.isNull ? 0 : shared.width * shared.height)
+            }
+            let score = anchorPenalty + obstacleOverlap
+            if score < leastScore {
+                leastScore = score
+                bestFrame = frame
+            }
+            if score == 0 { break }
+        }
+        return bestFrame
+    }
+
+    @discardableResult
+    func strokes(id: String, strokes: [[CGPoint]], width: CGFloat, label: String?, tone: CopilotTone) -> CopilotDrawBounds {
+        let layer = CALayer()
+        let path = CGMutablePath()
+        let safe = CGRect(origin: .zero, size: size).insetBy(dx: 4, dy: 4)
+        var clipped = false
+        var hasPoint = false
+        var minX = CGFloat.infinity, minY = CGFloat.infinity, maxX = -CGFloat.infinity, maxY = -CGFloat.infinity
+        for stroke in strokes where stroke.count >= 2 {
+            for (idx, raw) in stroke.enumerated() {
+                let cx = min(max(raw.x, safe.minX), max(safe.minX, safe.maxX))
+                let cy = min(max(raw.y, safe.minY), max(safe.minY, safe.maxY))
+                if abs(cx - raw.x) > 0.5 || abs(cy - raw.y) > 0.5 { clipped = true }
+                let pt = CGPoint(x: cx, y: cy)
+                minX = min(minX, pt.x); minY = min(minY, pt.y)
+                maxX = max(maxX, pt.x); maxY = max(maxY, pt.y)
+                hasPoint = true
+                if idx == 0 { path.move(to: pt) } else { path.addLine(to: pt) }
+            }
+        }
+        guard hasPoint else {
+            return CopilotDrawBounds(rect: .zero, visible: false, clipped: true, state: "off_screen")
+        }
+        let bounds = CGRect(x: minX, y: minY, width: max(1, maxX - minX), height: max(1, maxY - minY))
+        let darkRim = CopilotInk.shape(path, stroke: CGColor(gray: 0, alpha: 0.45), width: width + 3.5, scale: scale)
+        let line = CopilotInk.shape(path, stroke: tone.color, width: width, scale: scale)
+        CopilotInk.glow(line, tone.color, radius: 6, opacity: 0.65)
+        layer.addSublayer(darkRim)
+        layer.addSublayer(line)
+        if !CopilotInk.still {
+            CopilotInk.animate(darkRim, "strokeEnd", from: 0, to: 1, seconds: 0.35, timing: .easeInEaseOut)
+            CopilotInk.animate(line, "strokeEnd", from: 0, to: 1, seconds: 0.35, timing: .easeInEaseOut)
+        }
+        var hot = bounds.insetBy(dx: -8, dy: -8)
+        var close = CGPoint(x: bounds.maxX + 6, y: bounds.minY - 6)
+        if let label {
+            let pill = pill(label, tone: tone)
+            pill.frame = bestCaptionFrame(for: pill.bounds.size, around: bounds, excludingId: id)
+            layer.addSublayer(pill)
+            arrive(pill)
+            hot = hot.union(pill.frame)
+            close = CGPoint(x: pill.frame.maxX, y: pill.frame.minY)
+        }
+        add(id, CopilotAnnotation(layer: layer, hotArea: hot, closeAt: close))
+        return CopilotDrawBounds(rect: bounds, visible: true, clipped: clipped, state: clipped ? "clipped" : "visible")
+    }
+
+    @discardableResult
+    func arrow(id: String, target: CGPoint, from: CGPoint?, label: String?, tone: CopilotTone) -> CopilotDrawBounds {
         let layer = CALayer()
         // Start toward the middle of the screen, where there is room for the words.
         let dx: CGFloat = target.x < size.width / 2 ? 1 : -1
@@ -215,8 +306,8 @@ final class CopilotCanvas {
         }
         // A dark edge keeps the arrow readable on a white page.
         for (edge, width) in [(CGColor(gray: 0, alpha: 0.35), CGFloat(8)), (tone.color, 4.5)] {
-            let shaft = CopilotInk.shape(path, stroke: edge, width: width)
-            let point = CopilotInk.shape(head, stroke: edge, width: width)
+            let shaft = CopilotInk.shape(path, stroke: edge, width: width, scale: scale)
+            let point = CopilotInk.shape(head, stroke: edge, width: width, scale: scale)
             if width < 8 { for part in [shaft, point] { CopilotInk.glow(part, tone.color, radius: 8, opacity: 0.7) } }
             layer.addSublayer(shaft)
             layer.addSublayer(point)
@@ -235,6 +326,10 @@ final class CopilotCanvas {
             close = CGPoint(x: pill.frame.maxX, y: pill.frame.minY)
         }
         add(id, CopilotAnnotation(layer: layer, hotArea: hot, closeAt: close))
+        let canvas = CGRect(origin: .zero, size: size)
+        let visible = hot.intersects(canvas)
+        let clipped = !canvas.contains(hot)
+        return CopilotDrawBounds(rect: hot.intersection(canvas), visible: visible, clipped: clipped, state: !visible ? "off_screen" : (clipped ? "clipped" : "visible"))
     }
 
     /// `"2. Toggle Dark Mode"` shows its number in a badge.
@@ -273,7 +368,37 @@ final class CopilotCanvas {
     func say(_ label: String) {
         reply?.removeFromSuperlayer()
         let layer = pill(label, tone: .cyan)
-        layer.position = CGPoint(x: size.width / 2, y: max(24, size.height - 96))
+        let pillSize = layer.bounds.size
+        let obstacles = annotations.values.map { $0.hotArea.insetBy(dx: -8, dy: -8) }
+        let clamp = { (x: CGFloat, y: CGFloat) -> CGRect in
+            CGRect(
+                x: min(max(x, 8), max(8, self.size.width - pillSize.width - 8)),
+                y: min(max(y, 8), max(8, self.size.height - pillSize.height - 8)),
+                width: pillSize.width,
+                height: pillSize.height
+            )
+        }
+        let candidates: [CGRect] = [
+            clamp((size.width - pillSize.width) / 2, size.height - 96 - pillSize.height / 2),
+            clamp((size.width - pillSize.width) / 2, size.height - 144 - pillSize.height / 2),
+            clamp((size.width - pillSize.width) / 2, 48),
+            clamp(24, size.height - 96 - pillSize.height / 2),
+            clamp(size.width - pillSize.width - 24, size.height - 96 - pillSize.height / 2),
+        ]
+        var bestFrame = candidates[0]
+        var leastOverlap = CGFloat.infinity
+        for frame in candidates {
+            let overlap = obstacles.reduce(CGFloat.zero) { sum, obstacle in
+                let shared = frame.intersection(obstacle)
+                return sum + (shared.isNull ? 0 : shared.width * shared.height)
+            }
+            if overlap < leastOverlap {
+                leastOverlap = overlap
+                bestFrame = frame
+            }
+            if overlap == 0 { break }
+        }
+        layer.frame = bestFrame
         layer.borderColor = CopilotInk.white.copy(alpha: 0.2)
         root.addSublayer(layer)
         reply = layer
@@ -302,7 +427,7 @@ final class CopilotCanvas {
         for (index, radius) in [CGFloat(34), 20].enumerated() {
             let circle = CopilotInk.shape(
                 CGPath(ellipseIn: CGRect(x: -radius, y: -radius, width: radius * 2, height: radius * 2), transform: nil),
-                stroke: tone.color, width: 3, fill: index == 0 ? nil : tone.color.copy(alpha: 0.25)
+                stroke: tone.color, width: 3, fill: index == 0 ? nil : tone.color.copy(alpha: 0.25), scale: scale
             )
             circle.position = point
             CopilotInk.glow(circle, tone.color, radius: 6)
@@ -337,7 +462,7 @@ final class CopilotCanvas {
         glide.timingFunction = CAMediaTimingFunction(controlPoints: 0.3, 0, 0.15, 1)
         pointer.add(glide, forKey: "position")
         // The trail: the same path, whose end runs with the pointer and whose start follows late.
-        let trail = CopilotInk.shape(path, stroke: tone.color.copy(alpha: 0.55), width: 4)
+        let trail = CopilotInk.shape(path, stroke: tone.color.copy(alpha: 0.55), width: 4, scale: scale)
         CopilotInk.glow(trail, tone.color, radius: 7, opacity: 0.8)
         trail.strokeStart = 1
         root.insertSublayer(trail, below: pointer)
@@ -362,7 +487,7 @@ final class CopilotCanvas {
             CGPoint(x: 12.2, y: 22.6), CGPoint(x: 8.8, y: 15), CGPoint(x: 15.6, y: 14.6),
         ])
         path.closeSubpath()
-        let pointer = CopilotInk.shape(path, stroke: CopilotInk.white, width: 2, fill: tone.color)
+        let pointer = CopilotInk.shape(path, stroke: CopilotInk.white, width: 2, fill: tone.color, scale: scale)
         CopilotInk.glow(pointer, tone.color, radius: 8)
         root.addSublayer(pointer)
         return pointer
@@ -386,7 +511,7 @@ final class CopilotCanvas {
         let loud = state == .takeover
         // Wide and faint under narrow and bright: light that comes from the edge.
         for (width, alpha) in [(CGFloat(loud ? 40 : 18), 0.10), (loud ? 18 : 8, 0.22), (2, 1.0)] {
-            layer.addSublayer(CopilotInk.shape(path, stroke: tone.color.copy(alpha: alpha), width: width))
+            layer.addSublayer(CopilotInk.shape(path, stroke: tone.color.copy(alpha: alpha), width: width, scale: scale))
         }
         root.insertSublayer(layer, at: 0)
         border = layer
@@ -476,10 +601,10 @@ struct CopilotReviewCard {
         layer.borderColor = CopilotTone.amber.color.copy(alpha: 0.8)
 
         let circle = CGPath(ellipseIn: CGRect(x: 14, y: 14, width: 40, height: 40), transform: nil)
-        layer.addSublayer(CopilotInk.shape(circle, stroke: CGColor(gray: 1, alpha: 0.14), width: 4))
+        layer.addSublayer(CopilotInk.shape(circle, stroke: CGColor(gray: 1, alpha: 0.14), width: 4, scale: scale))
         let turn = CGMutablePath()
         turn.addArc(center: CGPoint(x: 34, y: 34), radius: 20, startAngle: -.pi / 2, endAngle: .pi * 1.5, clockwise: false)
-        arc = CopilotInk.shape(turn, stroke: CopilotTone.amber.color, width: 4)
+        arc = CopilotInk.shape(turn, stroke: CopilotTone.amber.color, width: 4, scale: scale)
         CopilotInk.glow(arc, CopilotTone.amber.color, radius: 5, opacity: 0.8)
         layer.addSublayer(arc)
         number = CopilotInk.text(requireAllow ? "!" : "\(Int(seconds.rounded(.up)))", size: 17, weight: .bold, scale: scale)
@@ -499,7 +624,7 @@ struct CopilotReviewCard {
             (cancel, "Cancel", CGColor(gray: 1, alpha: 0.14), CopilotInk.white),
             (allow, "Allow", CopilotTone.amber.color, CGColor(gray: 0.06, alpha: 1)),
         ] {
-            let button = CopilotInk.shape(CGPath(roundedRect: rect, cornerWidth: 18, cornerHeight: 18, transform: nil), fill: fill)
+            let button = CopilotInk.shape(CGPath(roundedRect: rect, cornerWidth: 18, cornerHeight: 18, transform: nil), fill: fill, scale: scale)
             let text = CopilotInk.text(name, size: 13.5, weight: .bold, color: ink, scale: scale)
             text.frame.origin = CGPoint(x: rect.midX - text.bounds.width / 2 + 1, y: rect.midY - text.bounds.height / 2)
             layer.addSublayer(button)

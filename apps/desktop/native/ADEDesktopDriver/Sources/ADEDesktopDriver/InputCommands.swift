@@ -217,18 +217,60 @@ extension DriverRuntime {
                 && windows.launchedApps.isLaunched(pid: pid, byLane: laneId)
                 && laneWindows.allSatisfy { $0.origin == "ade_launched" }
                 && !windows.listWindows(pid: pid).contains { !laneWindowIds.contains($0.id) }
-            switch LaneShortcut.plan(key: key, modifiers: modifiers, appBelongsToLane: appBelongsToLane) {
+            let launchedWindows = laneWindows.filter { $0.origin == "ade_launched" }
+            let hasMultipleTabs = LaneShortcut.hasCommandModifier(modifiers)
+                && key.lowercased() == "w"
+                && !windows.stalls.isStalled(pid: pid)
+                && (launchedWindows.isEmpty ? laneWindows : launchedWindows).contains { window in
+                    windows.axWindow(for: window).map { accessibility.hasMultipleTabs(in: $0) } ?? false
+                }
+            switch LaneShortcut.plan(
+                key: key,
+                modifiers: modifiers,
+                appBelongsToLane: appBelongsToLane,
+                hasMultipleTabs: hasMultipleTabs
+            ) {
             case .refuseQuit:
                 let appName = laneWindows.first?.appName ?? "this app"
                 throw DriverError(
                     code: DriverErrorCode.quitWouldCloseUserWindows,
                     message: "⌘Q would quit \(appName), which this lane did not start or which has windows outside this lane's screen. Close your own window instead: press w --cmd."
                 )
+            case .closeActiveTab:
+                // Never press the window's red close button on a multi-tab window
+                // (that would close every tab). Try the active tab's close button
+                // first; only fall through to posting ⌘W when the app is active
+                // with its lane window focused.
+                if launchedWindows.isEmpty, let claimed = laneWindows.first {
+                    throw DriverError(
+                        code: DriverErrorCode.windowBelongsToUser,
+                        message: "\(claimed.appName)'s window was claimed from the user's screen, so it is not the lane's to close. Release it instead: ade mac-desktop release --window \(claimed.id)."
+                    )
+                }
+                let focused = windows.stalls.isStalled(pid: pid) ? nil : accessibility.focusedWindow(pid: pid)
+                let focusedInLane = focused.map { isFocusedWindowInLane($0, laneWindows: laneWindows, laneWindowIds: laneWindowIds) } ?? false
+                // Prefer the focused lane window when closing a tab so multi-window
+                // apps never close a tab in a background window. Only fall back to
+                // `launchedWindows[0]` when there is exactly one launched window.
+                if let focused, focusedInLane, accessibility.closeActiveTab(in: focused) {
+                    return ["resolvedIndex": resolvedIndex]
+                }
+                if launchedWindows.count == 1,
+                   let element = windows.axWindow(for: launchedWindows[0]),
+                   accessibility.closeActiveTab(in: element) {
+                    return ["resolvedIndex": resolvedIndex]
+                }
+                guard isAppActive(pid), focusedInLane else {
+                    let appName = launchedWindows.first?.appName ?? laneWindows.first?.appName ?? "this app"
+                    throw DriverError(
+                        code: DriverErrorCode.focusRequired,
+                        message: "⌘W was refused because \(appName)'s window has multiple tabs and no accessible active-tab close button while in the background. Clicking the window close button would close all tabs. Focus the lane window first or click the tab's close button directly."
+                    )
+                }
             case .closeLaneWindow:
                 // Only a window the lane launched. A claimed window is the
                 // user's document, borrowed: release it, never close it.
-                let launched = laneWindows.filter { $0.origin == "ade_launched" }
-                if launched.isEmpty, let claimed = laneWindows.first {
+                if launchedWindows.isEmpty, let claimed = laneWindows.first {
                     throw DriverError(
                         code: DriverErrorCode.windowBelongsToUser,
                         message: "\(claimed.appName)'s window was claimed from the user's screen, so it is not the lane's to close. Release it instead: ade mac-desktop release --window \(claimed.id)."
@@ -236,10 +278,14 @@ extension DriverRuntime {
                 }
                 // The first one with a close button: an app can own hidden
                 // helper windows on the lane that have none.
-                for window in launched {
+                for window in launchedWindows {
                     guard let element = windows.axWindow(for: window) else { continue }
                     if accessibility.closeWindow(element) { return ["resolvedIndex": resolvedIndex] }
                 }
+                throw DriverError(
+                    code: DriverErrorCode.noWindow,
+                    message: "No closable lane window was found for ⌘W."
+                )
             case .quitLaneApp:
                 if let app = NSRunningApplication(processIdentifier: pid), app.terminate() {
                     return ["resolvedIndex": resolvedIndex]
@@ -249,26 +295,29 @@ extension DriverRuntime {
                 // see `pressDialogButton`. Only when the app's focused window
                 // is one of this lane's: never a dialog on the user's screen.
                 // By window id, else as `axWindow` matches one, by title and frame.
-                func isLaneWindow(_ focused: AXUIElement) -> Bool {
-                    AXWindowBridge.windowId(of: focused).map(laneWindowIds.contains) == true
-                        || laneWindows.contains { window in
-                            windows.axWindow(for: window).map { CFEqual($0, focused) } ?? false
-                        }
-                }
                 let focused = windows.stalls.isStalled(pid: pid) ? nil : accessibility.focusedWindow(pid: pid)
-                if let focused, !isLaneWindow(focused) {
+                if let focused, !isFocusedWindowInLane(focused, laneWindows: laneWindows, laneWindowIds: laneWindowIds) {
                     throw DriverError(code: DriverErrorCode.noWindow, message: "Keyboard focus is outside the lane. Click the lane window first.")
                 }
                 if resolvedIndex == .null, modifiers.isEmpty, let focused,
                    let pressed = accessibility.pressDialogButton(in: focused, pid: pid, key: key) {
                     return ["resolvedIndex": resolvedIndex, "pressedButton": .string(pressed)]
                 }
-                // Never activate Safari on the person's display to silence an
-                // unhandled key. Verify the lane and first responder instead.
+                // Never post Command shortcuts to an inactive app or unfocused
+                // responder (that triggers macOS NSBeep and drops the shortcut).
                 let name = key.lowercased()
-                let needsResponder = (KeyCodes.flags(for: modifiers).contains(.maskCommand) && ["a", "z"].contains(name))
-                    || ["delete", "backspace", "forwarddelete", "return", "enter"].contains(name)
-                if (focused == nil && !appBelongsToLane) || (needsResponder && (focused == nil || !accessibility.hasKeyResponder(pid: pid, key: name))) {
+                let hasResponder = focused != nil && accessibility.hasKeyResponder(pid: pid, key: name)
+                if let refusal = LaneShortcut.commandShortcutRefusal(
+                    key: key,
+                    modifiers: modifiers,
+                    appIsActive: isAppActive(pid),
+                    windowIsFocusedInLane: focused != nil,
+                    hasKeyResponder: hasResponder
+                ) {
+                    throw refusal
+                }
+                let needsResponder = ["delete", "backspace", "forwarddelete", "return", "enter"].contains(name)
+                if (focused == nil && !appBelongsToLane) || (needsResponder && !hasResponder) {
                     throw DriverError(code: DriverErrorCode.noWindow, message: "No focused control can handle that key in the lane window. Click the target or use a matching menu action first.")
                 }
             }
@@ -328,6 +377,11 @@ extension DriverRuntime {
         let restoreCursor = !holdCursor
             && !realInput.isHoldingCursor(laneId: laneId)
             && (payload["restoreCursor"]?.boolValue ?? false)
+        // Human takeover from Desktop/Web/iOS sends `restoreCursor: true` or
+        // `holdCursor: true` while DAEX Electron remains frontmost so DOM key
+        // events reach the Screen pane; `postToPid` intentionally delivers to
+        // the lane window without stealing macOS activation.
+        let isHumanTakeover = (payload["restoreCursor"]?.boolValue ?? false) || holdCursor
         var resolvedIndex: JSONValue = .null
         // Every real event is a global `CGEvent`: the window server delivers it
         // wherever the coordinate points, including the user's own screen. So
@@ -393,8 +447,14 @@ extension DriverRuntime {
                 restoreCursor: restoreCursor
             )
         case "drag":
-            let from = try point("from")
-            let to = try point("to")
+            let dragPath: [CGPoint]
+            if let parsed = try parseDragPath(payload) {
+                dragPath = parsed.map { Geometry.clamp(point: $0, to: placement.frame) }
+            } else {
+                let from = try point("from")
+                let to = try point("to")
+                dragPath = [from, to]
+            }
             // The gesture is announced *before* the button goes down and ended
             // in a `defer`, so every exit — success, a lapsed lease, a thrown
             // CGEvent failure — leaves the gate open and drains whatever piled
@@ -407,8 +467,7 @@ extension DriverRuntime {
             try realInput.drag(
                 laneId: laneId,
                 holderId: holderId,
-                from: from,
-                to: to,
+                path: dragPath,
                 durationMs: payload["durationMs"]?.intValue ?? 300,
                 restoreCursor: restoreCursor,
                 verify: laneBoundsCheck(laneId: laneId)
@@ -457,14 +516,61 @@ extension DriverRuntime {
                 restoreCursor: restoreCursor
             )
         case "press":
+            let key = payload["key"]?.stringValue ?? ""
+            let modifiers = payload["modifiers"]?.arrayValue?.compactMap(\.stringValue) ?? []
+            let targetPid = WindowHitTest.frontmostPid(in: hitCandidates())
+            if !isHumanTakeover && LaneShortcut.hasCommandModifier(modifiers) {
+                guard let pid = targetPid else {
+                    throw DriverError(
+                        code: DriverErrorCode.noWindow,
+                        message: "Lane \(laneId) has no visible window to send a Command shortcut to."
+                    )
+                }
+                let laneWindows = windows.listWindows(laneId: laneId).filter { $0.pid == pid }
+                let laneWindowIds = Set(laneWindows.map(\.id))
+                let focused = windows.stalls.isStalled(pid: pid) ? nil : accessibility.focusedWindow(pid: pid)
+                let focusedInLane = focused.map {
+                    isFocusedWindowInLane($0, laneWindows: laneWindows, laneWindowIds: laneWindowIds)
+                } ?? false
+                let hasResponder = focusedInLane && accessibility.hasKeyResponder(pid: pid, key: key.lowercased())
+                if let refusal = LaneShortcut.commandShortcutRefusal(
+                    key: key,
+                    modifiers: modifiers,
+                    appIsActive: isAppActive(pid),
+                    windowIsFocusedInLane: focusedInLane,
+                    hasKeyResponder: hasResponder
+                ) {
+                    throw refusal
+                }
+            }
             try realInput.key(
                 laneId: laneId,
                 holderId: holderId,
-                key: payload["key"]?.stringValue ?? "",
-                modifiers: payload["modifiers"]?.arrayValue?.compactMap(\.stringValue) ?? [],
-                targetPid: WindowHitTest.frontmostPid(in: hitCandidates())
+                key: key,
+                modifiers: modifiers,
+                targetPid: targetPid
             )
         case "type":
+            guard let targetPid = WindowHitTest.frontmostPid(in: hitCandidates()) else {
+                throw DriverError(
+                    code: DriverErrorCode.noWindow,
+                    message: "Lane \(laneId) has no visible window to type into."
+                )
+            }
+            if !isHumanTakeover {
+                let laneWindows = windows.listWindows(laneId: laneId).filter { $0.pid == targetPid }
+                let laneWindowIds = Set(laneWindows.map(\.id))
+                let focused = windows.stalls.isStalled(pid: targetPid) ? nil : accessibility.focusedWindow(pid: targetPid)
+                let focusedInLane = focused.map {
+                    isFocusedWindowInLane($0, laneWindows: laneWindows, laneWindowIds: laneWindowIds)
+                } ?? false
+                guard isAppActive(targetPid), focusedInLane, accessibility.hasEditingFocus(pid: targetPid) else {
+                    throw DriverError(
+                        code: DriverErrorCode.focusRequired,
+                        message: "Refused real type: the lane's target window is not active with a focused editable control. Click an input field first before typing."
+                    )
+                }
+            }
             let paceMs = TypeCommand.paceMs(payload)
             // See the accessibility `type`: paced keys are held like a drag.
             if paceMs > 0 { try gestures.begin(laneId: laneId) }
@@ -478,7 +584,7 @@ extension DriverRuntime {
                 laneId: laneId,
                 holderId: holderId,
                 text: TypeCommand.split(payload).text,
-                targetPid: WindowHitTest.frontmostPid(in: hitCandidates()),
+                targetPid: targetPid,
                 paceMs: paceMs
             )
         default:
@@ -571,8 +677,24 @@ extension DriverRuntime {
                 amount: payload["amount"]?.intValue ?? 3
             )
         case "drag":
-            let from = try point("from")
-            let to = try point("to")
+            let dragPath: [CGPoint]
+            if let parsed = try parseDragPath(payload) {
+                for pt in parsed {
+                    guard placement.frame.contains(pt) else {
+                        throw DriverError(
+                            code: DriverErrorCode.invalidArgument,
+                            message: Geometry.offDisplayRefusal(point: pt, display: placement)
+                        )
+                    }
+                }
+                dragPath = parsed
+            } else {
+                let from = try point("from")
+                let to = try point("to")
+                dragPath = [from, to]
+            }
+            let from = dragPath[0]
+            let to = dragPath[dragPath.count - 1]
             target = try backgroundTarget(laneId: laneId, at: from, placement: placement, rows: rows)
             // Every event of the drag goes to the window it starts in. One that
             // ends on a DIFFERENT window would be a drop nobody receives, so it
@@ -597,8 +719,7 @@ extension DriverRuntime {
             let holderAtStart = leases.lease(forLane: laneId)?.holderId
             report = backgroundInput.drag(
                 target: target,
-                from: from,
-                to: to,
+                path: dragPath,
                 durationMs: payload["durationMs"]?.intValue ?? 300,
                 shouldContinue: { [leases] in
                     let holder = leases.lease(forLane: laneId)?.holderId
@@ -745,6 +866,56 @@ extension DriverRuntime {
         if let text = payload["text"]?.stringValue, !text.isEmpty { return true }
         if let target = payload["target"]?.objectValue { return hasTarget(target) }
         return false
+    }
+
+    private func isAppActive(_ pid: pid_t) -> Bool {
+        if let front = backgroundInput.frontmostPid() {
+            return front == pid
+        }
+        return NSRunningApplication(processIdentifier: pid)?.isActive == true
+    }
+
+    private func isFocusedWindowInLane(
+        _ focused: AXUIElement,
+        laneWindows: [DesktopWindow],
+        laneWindowIds: Set<CGWindowID>
+    ) -> Bool {
+        AXWindowBridge.windowId(of: focused).map(laneWindowIds.contains) == true
+            || laneWindows.contains { window in
+                windows.axWindow(for: window).map { CFEqual($0, focused) } ?? false
+            }
+    }
+
+    /// Parses an optional polyline `path` array (`2...Geometry.maxDragPathPoints`
+    /// points, each `{x, y}`). Returns `nil` when `path` is absent/null.
+    private func parseDragPath(_ payload: [String: JSONValue]) throws -> [CGPoint]? {
+        guard let rawValue = payload["path"], !rawValue.isNull else { return nil }
+        guard let items = rawValue.arrayValue else {
+            throw DriverError(
+                code: DriverErrorCode.invalidArgument,
+                message: "drag \"path\" must be an array of {x, y} points."
+            )
+        }
+        guard items.count >= 2, items.count <= Geometry.maxDragPathPoints else {
+            throw DriverError(
+                code: DriverErrorCode.invalidArgument,
+                message: "drag \"path\" needs between 2 and \(Geometry.maxDragPathPoints) points (got \(items.count))."
+            )
+        }
+        var points: [CGPoint] = []
+        points.reserveCapacity(items.count)
+        for (index, item) in items.enumerated() {
+            guard let obj = item.objectValue,
+                  let x = obj["x"]?.doubleValue, x.isFinite,
+                  let y = obj["y"]?.doubleValue, y.isFinite else {
+                throw DriverError(
+                    code: DriverErrorCode.invalidArgument,
+                    message: "drag \"path\"[\(index)] needs finite numeric x and y coordinates."
+                )
+            }
+            points.append(CGPoint(x: x, y: y))
+        }
+        return points
     }
 
     private func resolve(payload: [String: JSONValue]) throws -> (AXUIElement, ObservedElement) {

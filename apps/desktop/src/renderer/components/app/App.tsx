@@ -1,3 +1,4 @@
+import { globalVoiceRecorder } from "../../services/globalVoiceRecorder";
 import { sameRepositoryNow } from "../../state/accountProjectListStore";
 import React from "react";
 import { useAccountSettingsSync } from "../../lib/useAccountSettingsSync";
@@ -649,12 +650,12 @@ function ProjectRouteContent({ active, keepPage, route }: { active: boolean; kee
   // Keep the Work route match and its session list mounted across the /cto link.
   const visibleWorkRoute = isCtoPathname(currentWorkRoute.split(/[?#]/, 1)[0]) ? "/work" : currentWorkRoute;
   const visibleLanesRoute = isLanesRoute ? route : lanesRoute;
-  // `ade ui show` for this project's runtime. Answered here, whatever tab is
-  // showing, so the agent hears "held" instead of "no desktop" while the user
-  // is somewhere else; the pane showing the chat takes it when it mounts.
-  // `ade ui show` requests come from the tab's copy, and the answer goes back there.
+  // `ade ui show` for this project's runtime. Answered here even when this
+  // project tab is inactive (`active === false`), so an agent in another tab
+  // hears "held" instead of "no_desktop" while the user is on a different tab;
+  // the pane showing the chat takes it when it mounts.
   const showRequestPin = useTabCopyPin();
-  useWorkToolShowRequestListener(Boolean(active && projectRoot && showRequestPin), showRequestPin);
+  useWorkToolShowRequestListener(Boolean(projectRoot && showRequestPin), showRequestPin);
   // A lane made while this tab is in front (by the CTO, an agent, the CLI)
   // reaches the sidebar's list on Work, CTO and every other page. The Lanes
   // page reads it deeper itself.
@@ -2673,6 +2674,7 @@ function LaunchGate({ children }: { children: React.ReactNode }) {
 }
 
 export function App() {
+  React.useEffect(() => globalVoiceRecorder.connect(), []);
   const projectRoot = useAppStore(selectActiveProjectRoot);
 
   // Account-scoped preferences follow the signed-in account between machines.

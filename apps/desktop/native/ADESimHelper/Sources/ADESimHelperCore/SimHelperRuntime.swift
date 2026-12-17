@@ -158,6 +158,7 @@ public actor SimHelperRuntime {
         }
         let wasCapturing = await session.isCapturing
         await session.stopCapture()
+        await session.closeStillCapture()
         // Said out loud so a lane still streaming this device stops showing a
         // live view whose socket just closed.
         if announceCapture, wasCapturing {
@@ -229,6 +230,37 @@ public actor SimHelperRuntime {
                 try await session(for: udid).multiTouch(phase: phase, first: first, second: second)
                 emit(.ok(id: id, payload: [:]))
 
+            case let .swipe(_, udid, start, end, durationMs, checkEffect):
+                let session = try session(for: udid)
+                let before = checkEffect ? await session.inputFrameHash() : nil
+                let result = try await session.swipe(start: start, end: end, durationMs: durationMs)
+                var payload: [String: Any] = [
+                    "swiped": true,
+                    "points": result.pointCount,
+                    "dispatchMs": result.dispatchMs,
+                    "droppedMoves": result.droppedMoves,
+                ]
+                if let before {
+                    let effect = await pollEffect(session: session, before: before, budgetMs: InputEffectPoller.defaultBudgetMs, settleMs: InputEffectPoller.defaultSwipeSettleMs)
+                    payload["changed"] = effect.changed
+                }
+                emit(.ok(id: id, payload: payload))
+
+            case let .touchPath(_, udid, points, space, durationMs, checkEffect):
+                let session = try session(for: udid)
+                let before = checkEffect ? await session.inputFrameHash() : nil
+                let result = try await session.touchPath(points: points, space: space, durationMs: durationMs)
+                var payload: [String: Any] = [
+                    "points": result.pointCount,
+                    "dispatchMs": result.dispatchMs,
+                    "droppedMoves": result.droppedMoves,
+                ]
+                if let before {
+                    let effect = await pollEffect(session: session, before: before, budgetMs: InputEffectPoller.defaultBudgetMs, settleMs: InputEffectPoller.defaultSwipeSettleMs)
+                    payload["changed"] = effect.changed
+                }
+                emit(.ok(id: id, payload: payload))
+
             case let .button(_, udid, name):
                 try await session(for: udid).button(name)
                 emit(.ok(id: id, payload: [:]))
@@ -244,9 +276,16 @@ public actor SimHelperRuntime {
                     "unsupported": unsupported.map(String.init),
                 ]))
 
-            case let .scroll(_, udid, deltaX, deltaY, anchor, space):
-                try await session(for: udid).scroll(deltaX: deltaX, deltaY: deltaY, anchor: anchor, space: space)
-                emit(.ok(id: id, payload: [:]))
+            case let .scroll(_, udid, deltaX, deltaY, anchor, space, checkEffect):
+                let session = try session(for: udid)
+                let before = checkEffect ? await session.inputFrameHash() : nil
+                try await session.scroll(deltaX: deltaX, deltaY: deltaY, anchor: anchor, space: space)
+                var payload: [String: Any] = [:]
+                if let before {
+                    let effect = await pollEffect(session: session, before: before, budgetMs: InputEffectPoller.defaultBudgetMs, settleMs: InputEffectPoller.defaultSwipeSettleMs)
+                    payload["changed"] = effect.changed
+                }
+                emit(.ok(id: id, payload: payload))
 
             case let .orientation(_, udid, value):
                 trees[udid] = nil
@@ -276,17 +315,22 @@ public actor SimHelperRuntime {
                 emit(.ok(id: id, payload: state.payload))
                 if state.supported { await watchPostureIfStreaming(udid: udid) }
 
-            case let .inputFrame(_, udid, before):
+            case let .inputFrame(_, udid, before, timeoutMs, settleMs):
                 let session = try session(for: udid)
-                let deadline = ContinuousClock.now + .milliseconds(260)
                 var payload: [String: Any] = [:]
-                while let hash = await session.inputFrameHash() {
-                    let stamp = String(hash)
-                    if before != stamp || ContinuousClock.now >= deadline {
-                        payload["hash"] = stamp
-                        break
+                if let before, let beforeInt = Int(before) {
+                    let effect = await pollEffect(
+                        session: session,
+                        before: beforeInt,
+                        budgetMs: timeoutMs ?? InputEffectPoller.defaultBudgetMs,
+                        settleMs: settleMs ?? 0
+                    )
+                    if let finalHash = effect.finalHash {
+                        payload["hash"] = String(finalHash)
+                        payload["changed"] = effect.changed
                     }
-                    try await Task.sleep(for: .milliseconds(16))
+                } else if let hash = await session.inputFrameHash() {
+                    payload["hash"] = String(hash)
                 }
                 emit(.ok(id: id, payload: payload))
 
@@ -296,17 +340,12 @@ public actor SimHelperRuntime {
                 try await session.touch(phase: .begin, point: point)
                 try await session.touch(phase: .end, point: point)
                 // Never replay input when there is no stream. Observe the
-                // first changed frame, allowing for a delayed navigation.
+                // first changed frame within the 400ms budget, allowing for a
+                // delayed navigation.
                 var payload: [String: Any] = [:]
                 if let before {
-                    let deadline = ContinuousClock.now + .milliseconds(180)
-                    while let after = await session.inputFrameHash() {
-                        if before != after || ContinuousClock.now >= deadline {
-                            payload["changed"] = before != after
-                            break
-                        }
-                        try await Task.sleep(for: .milliseconds(16))
-                    }
+                    let effect = await pollEffect(session: session, before: before, budgetMs: InputEffectPoller.defaultBudgetMs, settleMs: 0)
+                    payload["changed"] = effect.changed
                 }
                 emit(.ok(id: id, payload: payload))
 
@@ -533,6 +572,32 @@ public actor SimHelperRuntime {
                 }
             }
         }
+    }
+
+    private func pollEffect(
+        session: DeviceSession,
+        before: Int,
+        budgetMs: Int,
+        settleMs: Int
+    ) async -> InputEffectCheck {
+        let clock = ContinuousClock()
+        let origin = clock.now
+        return await InputEffectPoller.waitForEffect(
+            before: before,
+            budgetMs: budgetMs,
+            settleMs: settleMs,
+            pollIntervalMs: InputEffectPoller.defaultPollIntervalMs,
+            nowMs: {
+                let d = origin.duration(to: clock.now)
+                return Double(d.components.seconds) * 1_000.0 + Double(d.components.attoseconds) / 1e15
+            },
+            sleepMs: { ms in
+                try await Task.sleep(for: .milliseconds(ms))
+            },
+            readHash: {
+                await session.inputFrameHash()
+            }
+        )
     }
 
     private func code(for error: Error) -> String {

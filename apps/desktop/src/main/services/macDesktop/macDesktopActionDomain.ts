@@ -13,12 +13,14 @@
  * readers they build on are `adeActions/domainArgs.ts`.
  */
 
+import type { CuaFrameRect, CuaWatchPredicate } from "../../../shared/types/cuaFrameRing";
 import {
   MAC_DESKTOP_INPUT_MODES,
   MAC_DESKTOP_MACOS_ONLY_MESSAGE,
   MAC_DESKTOP_MODIFIERS,
   MAC_DESKTOP_RESOLUTION_PRESETS,
   MAC_DESKTOP_UNSUPPORTED_PLATFORM_CODE,
+  type MacDesktopDragPoint,
   type MacDesktopInputMode,
   type MacDesktopResolutionPreset,
   type MacDesktopServiceApi,
@@ -132,6 +134,64 @@ function requiredTargetOf(source: unknown, label: string, action: string): MacDe
 function trustedHolderId(args: unknown): { holderId?: string } {
   const value = optionalString(args, "holderId");
   return value ? { holderId: value } : {};
+}
+
+function optionalRect(source: unknown, key: string, action: string): CuaFrameRect | null {
+  const raw = objectArgs(source)[key];
+  if (raw == null) return null;
+  if (typeof raw !== "object" || Array.isArray(raw)) {
+    throw new Error(`macDesktop.${action} requires ${key} to be { x, y, width, height }.`);
+  }
+  const x = optionalNumber(raw, "x");
+  const y = optionalNumber(raw, "y");
+  const width = optionalNumber(raw, "width");
+  const height = optionalNumber(raw, "height");
+  if (x == null || y == null || width == null || height == null || width <= 0 || height <= 0) {
+    throw new Error(`macDesktop.${action} requires ${key} with finite x, y and positive width, height.`);
+  }
+  return { x, y, width, height };
+}
+
+function optionalDragPath(args: unknown): MacDesktopDragPoint[] | null {
+  const raw = objectArgs(args).path;
+  if (raw == null) return null;
+  if (!Array.isArray(raw) || raw.length < 2 || raw.length > 128) {
+    throw new Error("macDesktop.drag path requires an array of 2 to 128 { x, y } points.");
+  }
+  return raw.map((entry, index) => {
+    const x = optionalNumber(entry, "x");
+    const y = optionalNumber(entry, "y");
+    if (x == null || y == null) {
+      throw new Error(`macDesktop.drag path[${index}] requires numeric x and y.`);
+    }
+    const local = optionalBoolean(entry, "local");
+    return { x, y, ...(local != null ? { local } : {}) };
+  });
+}
+
+function watchPredicateOf(args: unknown, action: string): CuaWatchPredicate {
+  const raw = objectArgs(args);
+  const nested = raw.predicate && typeof raw.predicate === "object" && !Array.isArray(raw.predicate) ? raw.predicate : {};
+  const pickString = (key: string) => optionalString(args, key) ?? optionalString(nested, key);
+  const pickNumber = (key: string) => optionalNumber(args, key) ?? optionalNumber(nested, key);
+  const region = optionalRect(args, "region", action) ?? optionalRect(nested, "region", action);
+  const appBundleOrProcess = pickString("appBundleOrProcess") ?? pickString("app");
+  const windowTitleRegex = pickString("windowTitleRegex") ?? pickString("windowTitle");
+  const textRegex = pickString("textRegex") ?? pickString("pattern") ?? pickString("text");
+  const requireSettledMs = pickNumber("requireSettledMs") ?? pickNumber("quietMs");
+  const debounceMs = pickNumber("debounceMs");
+  const cooldownMs = pickNumber("cooldownMs");
+  const maxFires = pickNumber("maxFires");
+  return {
+    ...(appBundleOrProcess ? { appBundleOrProcess } : {}),
+    ...(windowTitleRegex ? { windowTitleRegex } : {}),
+    ...(textRegex ? { textRegex } : {}),
+    ...(region ? { region } : {}),
+    ...(requireSettledMs != null ? { requireSettledMs } : {}),
+    ...(debounceMs != null ? { debounceMs } : {}),
+    ...(cooldownMs != null ? { cooldownMs } : {}),
+    ...(maxFires != null ? { maxFires } : {}),
+  };
 }
 
 function windowActionArgs(args: unknown, action: string): { laneId: string; windowId: number; chatSessionId?: string; holderId?: string } {
@@ -373,16 +433,32 @@ export function buildMacDesktopDomainService(runtime: MacDesktopActionRuntime): 
         ...controllerId(args),
       });
     }),
-    drag: (args?: unknown) => gated(() => service.drag({
-      laneId: requiredLaneId(args, "drag"),
-      from: requiredTargetOf(objectArgs(args).from, "from", "drag"),
-      to: requiredTargetOf(objectArgs(args).to, "to", "drag"),
-      durationMs: optionalNumber(args, "durationMs"),
-      mode: inputMode(args, "drag"),
-      silent: optionalBoolean(args, "silent"),
-      ...chatSessionId(args),
-      ...controllerId(args),
-    })),
+    drag: (args?: unknown) => gated(() => {
+      const path = optionalDragPath(args);
+      const local = optionalBoolean(args, "local");
+      if (path) {
+        return service.drag({
+          laneId: requiredLaneId(args, "drag"),
+          path,
+          ...(local != null ? { local } : {}),
+          durationMs: optionalNumber(args, "durationMs"),
+          mode: inputMode(args, "drag"),
+          silent: optionalBoolean(args, "silent"),
+          ...chatSessionId(args),
+          ...controllerId(args),
+        });
+      }
+      return service.drag({
+        laneId: requiredLaneId(args, "drag"),
+        from: requiredTargetOf(objectArgs(args).from, "from", "drag"),
+        to: requiredTargetOf(objectArgs(args).to, "to", "drag"),
+        durationMs: optionalNumber(args, "durationMs"),
+        mode: inputMode(args, "drag"),
+        silent: optionalBoolean(args, "silent"),
+        ...chatSessionId(args),
+        ...controllerId(args),
+      });
+    }),
     /**
      * The pointer, moved.
      *
@@ -420,6 +496,27 @@ export function buildMacDesktopDomainService(runtime: MacDesktopActionRuntime): 
         ...chatSessionId(args),
       });
     }),
+    watch: (args?: unknown) => gated(() => service.watch({
+      laneId: requiredLaneId(args, "watch"),
+      predicate: watchPredicateOf(args, "watch"),
+      ttlMs: optionalNumber(args, "ttlMs"),
+      ...chatSessionId(args),
+    })),
+    watches: (args?: unknown) => gated(() => service.watches({
+      laneId: requiredLaneId(args, "watches"),
+    })),
+    unwatch: (args?: unknown) => gated(() => service.unwatch({
+      laneId: requiredLaneId(args, "unwatch"),
+      watchId: requiredString(args, "watchId", "unwatch"),
+    })),
+    settle: (args?: unknown) => gated(() => service.settle({
+      laneId: requiredLaneId(args, "settle"),
+      quietMs: optionalNumber(args, "quietMs"),
+      timeoutMs: optionalNumber(args, "timeoutMs"),
+      ignoreOscillating: optionalBoolean(args, "ignoreOscillating"),
+      region: optionalRect(args, "region", "settle"),
+      ...chatSessionId(args),
+    })),
     screenshot: (args?: unknown) => gated(() => service.screenshot({
       laneId: requiredLaneId(args, "screenshot"),
       windowId: optionalNumber(args, "windowId"),

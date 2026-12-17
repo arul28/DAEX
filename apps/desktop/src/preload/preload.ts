@@ -168,6 +168,12 @@ import type {
 import type { CloudPhoneProviderChoice, CloudPhoneProviderChoiceAnswer, CloudPhoneStatusView, CloudPhoneView } from "../shared/cloudPhone";
 import type { CloudMacViewLink } from "../shared/adeCloud";
 import { IPC } from "../shared/ipc";
+import type {
+  DictationPreview,
+  VoiceCaptureControlAction,
+  VoiceCaptureControlMessage,
+  VoiceCaptureState,
+} from "../shared/voiceCapture";
 import { ORIGIN_MIGRATION_PENDING_ARGV } from "../shared/originStorageCodec";
 import type {
   CloudKeptLaneRestoreArgs,
@@ -5150,13 +5156,41 @@ function subscribeWorkToolShowRequests(
   pin?: OpenProjectBinding | null,
 ): () => void {
   if (!pin) return remoteWorkToolShowRequestFanout.subscribe(cb);
-  const removePinned = subscribePinnedProjectRuntimeEvents(
-    pin,
-    (payload) => toWrappedEvent<WorkToolShowRequest>(payload, WORK_TOOL_SHOW_REQUEST_EVENT),
-    cb,
-    "work tool show request",
-  );
-  return removePinned ?? remoteWorkToolShowRequestFanout.subscribe(cb);
+  // Follow `currentProjectBinding` transitions: while `pin` IS the window's
+  // active binding, share the window fanout; when the user switches to another
+  // project tab, swap seamlessly to a passive-keepalive pinned pump for `pin`
+  // so `daex apple show` / `daex ui show` never drops to `no_desktop`.
+  let mode: "fanout" | "pinned" | null = null;
+  let removeCurrent: (() => void) | null = null;
+  const reconcile = () => {
+    const wantMode = pin.key === currentProjectBinding?.key ? "fanout" : "pinned";
+    if (wantMode === mode) return;
+    removeCurrent?.();
+    removeCurrent = null;
+    mode = wantMode;
+    removeCurrent = wantMode === "fanout"
+      ? remoteWorkToolShowRequestFanout.subscribe(cb)
+      : startPinnedRuntimeEventPump({
+        pin,
+        label: "work tool show request",
+        suppressReplay: true,
+        passiveKeepalive: true,
+        dispatch: (event) => {
+          const payload = toWrappedEvent<WorkToolShowRequest>(event.payload, WORK_TOOL_SHOW_REQUEST_EVENT);
+          if (!payload) return;
+          cb(payload);
+        },
+      });
+  };
+  const onBindingChanged = () => reconcile();
+  projectBindingMutatedCallbacks.add(onBindingChanged);
+  reconcile();
+  return () => {
+    projectBindingMutatedCallbacks.delete(onBindingChanged);
+    removeCurrent?.();
+    removeCurrent = null;
+    mode = null;
+  };
 }
 
 /** A chat's tool taken over, handed off or handed back. Same routing as show requests. */
@@ -7185,7 +7219,8 @@ const adeBridge = {
       // A message says which desktop it comes from. Main decides if the scout's home is this computer (`botCallRouter`).
       // A pick of a screen control mode says it too: the person is at this screen.
       const message = request.method === "chat.send" || request.method === "chat.steer" || request.method === "chat.startScout"
-        || request.method === "setScreenControl";
+        || request.method === "setScreenControl"
+        || request.method === "reviewScreenControl";
       const stamped = message
         ? { ...request, args: { ...(request.args as Record<string, unknown>), inputOrigin: { clientId: desktopClientId, local: false } } }
         : request;
@@ -7912,6 +7947,11 @@ const adeBridge = {
         sampleRate: options?.sampleRate,
         format: options?.format ?? "int16",
       }),
+    prepare: (): void => {
+      ipcRenderer.send(IPC.transcriptionPrepare);
+    },
+    preview: (pcm: ArrayBuffer): Promise<DictationPreview> =>
+      ipcRenderer.invoke(IPC.transcriptionPreview, pcm),
     status: bindInvoke<{
       installed: boolean;
       binaryInstalled: boolean;
@@ -7950,6 +7990,60 @@ const adeBridge = {
       block?: "os-denied" | "dev-build" | "no-device" | "in-use" | "unavailable" | null;
       deniedBlock?: "os-denied" | "dev-build" | "no-device" | "in-use" | "unavailable";
     }>(IPC.transcriptionRequestMicAccess),
+    claimCapture: async (id: string): Promise<boolean> =>
+      Boolean(await ipcRenderer.invoke(IPC.transcriptionCaptureClaim, id)),
+    updateCapture: (state: VoiceCaptureState | null): void => {
+      ipcRenderer.send(IPC.transcriptionCaptureUpdate, state);
+    },
+    onCaptureState: (
+      listener: (state: VoiceCaptureState | null) => void,
+    ): (() => void) => {
+      let disposed = false;
+      let receivedPush = false;
+      const ipcListener = (
+        _event: unknown,
+        state: VoiceCaptureState | null,
+      ) => {
+        if (disposed) return;
+        receivedPush = true;
+        listener(state ?? null);
+      };
+      ipcRenderer.on(IPC.transcriptionCaptureState, ipcListener);
+      void ipcRenderer
+        .invoke(IPC.transcriptionCaptureGetState)
+        .then((snapshot: VoiceCaptureState | null) => {
+          if (disposed || receivedPush) return;
+          listener(snapshot ?? null);
+        })
+        .catch(() => {
+          // Window tearing down or host unavailable; skip initial snapshot.
+        });
+      return () => {
+        disposed = true;
+        ipcRenderer.removeListener(IPC.transcriptionCaptureState, ipcListener);
+      };
+    },
+    controlCapture: (id: string, action: VoiceCaptureControlAction): void => {
+      ipcRenderer.send(IPC.transcriptionCaptureControlRequest, {
+        id,
+        action,
+      } satisfies VoiceCaptureControlMessage);
+    },
+    onCaptureControl: (
+      listener: (id: string, action: VoiceCaptureControlAction) => void,
+    ): (() => void) => {
+      const ipcListener = (
+        _event: unknown,
+        message: VoiceCaptureControlMessage | null | undefined,
+      ) => {
+        if (!message || typeof message.id !== "string") return;
+        listener(message.id, message.action);
+      };
+      ipcRenderer.on(IPC.transcriptionCaptureControl, ipcListener);
+      return () => {
+        ipcRenderer.removeListener(IPC.transcriptionCaptureControl, ipcListener);
+      };
+    },
   },
   modelPicker: {
     getFavorites: async (pin?: OpenProjectBinding | null): Promise<{ favorites: string[] }> =>

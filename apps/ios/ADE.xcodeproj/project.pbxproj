@@ -482,6 +482,7 @@
 		91D46087242081A9F29BBFF5 /* DictationMicButton.swift in Sources */ = {isa = PBXBuildFile; fileRef = 50F12DAB52A9A64E2D3D4D03 /* DictationMicButton.swift */; };
 		C85070CCC923CAB6FD61AF85 /* RecordingPill.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1C7F48CB9D3EBD80F1FDBD9F /* RecordingPill.swift */; };
 		B1D40000000000000000A001 /* GlobalDictationPill.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1D40000000000000000A002 /* GlobalDictationPill.swift */; };
+		D1C7A70000000000000002B1 /* LiveDictationView.swift in Sources */ = {isa = PBXBuildFile; fileRef = D1C7A70000000000000002A1 /* LiveDictationView.swift */; };
 		7B70BE6839672E5D2D006B28 /* ADETests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 14C0DF7FEB4C2EB854BAC888 /* ADETests.swift */; };
 		D30000000000000000000011 /* ActivityDrawerModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = D30000000000000000000001 /* ActivityDrawerModel.swift */; };
 		D30000000000000000000012 /* ActivityBellButton.swift in Sources */ = {isa = PBXBuildFile; fileRef = D30000000000000000000002 /* ActivityBellButton.swift */; };
@@ -1181,6 +1182,7 @@
 		50F12DAB52A9A64E2D3D4D03 /* DictationMicButton.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = DictationMicButton.swift; path = ADE/Views/Components/DictationMicButton.swift; sourceTree = "<group>"; };
 		1C7F48CB9D3EBD80F1FDBD9F /* RecordingPill.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = RecordingPill.swift; path = ADE/Views/Components/RecordingPill.swift; sourceTree = "<group>"; };
 		B1D40000000000000000A002 /* GlobalDictationPill.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = GlobalDictationPill.swift; path = ADE/Views/Components/GlobalDictationPill.swift; sourceTree = "<group>"; };
+		D1C7A70000000000000002A1 /* LiveDictationView.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = LiveDictationView.swift; path = ADE/Views/Components/LiveDictationView.swift; sourceTree = "<group>"; };
 		31EC445F22FD38F90C16343E /* Foundation.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = Foundation.framework; path = Platforms/iPhoneOS.platform/Developer/SDKs/iPhoneOS18.0.sdk/System/Library/Frameworks/Foundation.framework; sourceTree = DEVELOPER_DIR; };
 		483C5F1818BAE74B19B84617 /* RemoteModels.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = RemoteModels.swift; path = ADE/Models/RemoteModels.swift; sourceTree = "<group>"; };
 		4A9E6135ED52117E41DE95F7 /* ADEDesignSystem.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = ADEDesignSystem.swift; path = ADE/Views/Components/ADEDesignSystem.swift; sourceTree = "<group>"; };
@@ -1590,6 +1592,7 @@
 				50F12DAB52A9A64E2D3D4D03 /* DictationMicButton.swift */,
 				1C7F48CB9D3EBD80F1FDBD9F /* RecordingPill.swift */,
 				B1D40000000000000000A002 /* GlobalDictationPill.swift */,
+				D1C7A70000000000000002A1 /* LiveDictationView.swift */,
 				D6F9B21C0E4A6D8F1B3C5A77 /* FilesCodeSupport.swift */,
 			);
 			name = Components;
@@ -2778,6 +2781,7 @@
 				91D46087242081A9F29BBFF5 /* DictationMicButton.swift in Sources */,
 				C85070CCC923CAB6FD61AF85 /* RecordingPill.swift in Sources */,
 				B1D40000000000000000A001 /* GlobalDictationPill.swift in Sources */,
+				D1C7A70000000000000002B1 /* LiveDictationView.swift in Sources */,
 				D30000000000000000000011 /* ActivityDrawerModel.swift in Sources */,
 				D30000000000000000000012 /* ActivityBellButton.swift in Sources */,
 				D30000000000000000000013 /* ActivityDrawerSheet.swift in Sources */,

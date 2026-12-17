@@ -171,6 +171,10 @@ import {
   APPLE_LONG_PRESS_MIN_MS,
   type IosSimulatorLongPressArgs,
   type IosSimulatorPressKeyArgs,
+  type IosSimulatorScrollToElementArgs,
+  type IosSimulatorTouchPathArgs,
+  type IosSimulatorTouchPathResult,
+  type IosWebDiagnostics,
 } from "../../../shared/types/iosSimulator";
 import { abbreviatePathTail } from "../../../shared/pathDisplay";
 import { APPLE_AUTO_RECORD_SETTING_KEY } from "../../../shared/appleDeviceSettings";
@@ -368,6 +372,162 @@ function isAppleScrollDirection(value: string): value is AppleScrollDirection {
  * re-anchors past the bezel, so overshooting costs nothing.
  */
 const APPLE_SCROLL_DEFAULT_AMOUNT = 600;
+
+const INPUT_EFFECT_BUDGET_MS = 400;
+const SWIPE_EFFECT_SETTLE_MS = 120;
+const WEBKIT_WARNING_SETTLE_WINDOW_MS = 10_000;
+
+const EDITABLE_IOS_ROLES = new Set([
+  "textfield",
+  "securetextfield",
+  "textview",
+  "textarea",
+  "searchfield",
+  "combobox",
+  "axtextfield",
+  "axsecuretextfield",
+  "axtextview",
+  "axtextarea",
+  "axsearchfield",
+  "axcombobox",
+]);
+
+/** Explicit editable-role allowlist for iOS keyboard focus verification. */
+export function isEditableIosElement(element: IosScreenElement): boolean {
+  if (element.metadata?.editable === true) return true;
+  return [element.role, element.elementType].some(
+    (candidate) => typeof candidate === "string" && EDITABLE_IOS_ROLES.has(candidate.trim().toLowerCase()),
+  );
+}
+
+const IOS_SAFARI_ERROR_PATTERN = /safari cannot open the page|could not connect|cannot find the server|this connection is not private|connection was lost|cannot open the page because|too many redirects|a problem repeatedly occurred|reloaded because a problem occurred|server stopped responding|not connected to the internet/i;
+
+const IOS_SAFARI_CHROME_IDENTIFIERS = /^(?:TabBarItemTitle|Address|URL|CapsuleViewController|ReloadButton|StopButton|BrowserAddressView|BackButton|ForwardButton|ShareButton|BookmarksButton|TabOverviewButton)$/i;
+const IOS_SAFARI_CHROME_LABELS = /^(?:safari|back|forward|share|bookmarks|tabs|new tab|reload|refresh|stop|stop loading|address|search or enter website name|page settings|show bookmarks|tab overview|clear text|cancel|done)$/i;
+
+/**
+ * Inspects an iOS accessibility snapshot for Safari / WebArea health:
+ * network/TLS/WebKit errors, stalled loading (ProgressIndicator + Stop),
+ * or blank web content areas. Returns null when the screen is not a web surface.
+ */
+export function detectIosWebDiagnostics(
+  elements: readonly IosScreenElement[],
+  foregroundBundleId?: string | null,
+): IosWebDiagnostics | null {
+  const webAreas = elements.filter((el) => /^(?:AX)?WebArea$/i.test(el.role ?? el.elementType ?? ""));
+  const isSafariForeground = foregroundBundleId === "com.apple.mobilesafari"
+    || elements.some((el) => /^(?:AX)?Application$/i.test(el.role ?? el.elementType ?? "") && /^safari$/i.test((el.label ?? "").trim()))
+    || elements.some((el) => Boolean(el.identifier && IOS_SAFARI_CHROME_IDENTIFIERS.test(el.identifier)));
+
+  if (!isSafariForeground && webAreas.length === 0) return null;
+
+  // Extract visible URL from Safari address bar when available.
+  let url: string | null = null;
+  for (const el of elements) {
+    const id = el.identifier?.trim() ?? "";
+    const label = el.label?.trim() ?? "";
+    const value = el.value?.trim() ?? "";
+    const isAddressBar = /^(?:Address|URL|TabBarItemTitle|BrowserAddressView)$/i.test(id)
+      || (/^(?:AX)?(?:TextField|SearchField|Button)$/i.test(el.role ?? el.elementType ?? "")
+        && /address|website name/i.test(label));
+    if (isAddressBar) {
+      const candidate = value || (label && !IOS_SAFARI_CHROME_LABELS.test(label) ? label : "");
+      if (candidate) {
+        url = candidate;
+        break;
+      }
+    }
+  }
+
+  // 1. Network / DNS / TLS / WebKit error messages.
+  for (const el of elements) {
+    const combined = [el.label, el.value].filter((v): v is string => typeof v === "string" && v.trim().length > 0).join(" — ");
+    if (combined && IOS_SAFARI_ERROR_PATTERN.test(combined)) {
+      return {
+        state: "error",
+        url,
+        reason: "Safari or WebKit reported a page load, network, or TLS error.",
+        errorText: combined,
+      };
+    }
+  }
+
+  // 2. Loading / stalled (active ProgressIndicator + visible Stop button).
+  const hasActiveProgress = elements.some((el) => {
+    if (!/^(?:AX)?ProgressIndicator$/i.test(el.role ?? el.elementType ?? "")) return false;
+    if (!el.frame || el.frame.width <= 0 || el.frame.height <= 0) return false;
+    const val = (el.value ?? "").trim();
+    return val !== "100%" && val !== "1" && val !== "1.0";
+  });
+  const hasStopButton = elements.some((el) => {
+    const role = el.role ?? el.elementType ?? "";
+    if (!/^(?:AX)?Button$/i.test(role)) return false;
+    const label = (el.label ?? "").trim();
+    const id = (el.identifier ?? "").trim();
+    return /^stop(?:\s+loading)?$/i.test(label) || /^StopButton$/i.test(id);
+  });
+  if (hasActiveProgress && hasStopButton) {
+    return {
+      state: "loading_stalled",
+      url,
+      reason: "Page appears to be loading or stalled (active ProgressIndicator and Stop button visible).",
+      errorText: null,
+    };
+  }
+
+  // 3. Blank content area check.
+  const isContentNode = (el: IosScreenElement): boolean => {
+    const role = (el.role ?? el.elementType ?? "").trim();
+    if (/^(?:AX)?(?:Application|Window|WebArea|Group|ScrollArea|Toolbar|TabGroup|NavigationBar|StatusBar|GenericContainer|Unknown)$/i.test(role)) {
+      return false;
+    }
+    if (el.identifier && IOS_SAFARI_CHROME_IDENTIFIERS.test(el.identifier)) return false;
+    const label = (el.label ?? "").trim();
+    const value = (el.value ?? "").trim();
+    if (label && IOS_SAFARI_CHROME_LABELS.test(label) && !value) return false;
+    if (label || value) return true;
+    return /^(?:AX)?(?:Image|TextField|SearchField|SecureTextField|TextArea|TextView|Link|Button|Heading|StaticText)$/i.test(role);
+  };
+
+  if (webAreas.length > 0) {
+    const hasWebContent = elements.some((el) => {
+      if (!isContentNode(el)) return false;
+      return webAreas.some((area) => {
+        if (el.id === area.id) return false;
+        if (el.id.startsWith(`${area.id}.`)) return true;
+        if (!area.frame || !el.frame || el.frame.width <= 0 || el.frame.height <= 0) return false;
+        const cx = el.frame.x + el.frame.width / 2;
+        const cy = el.frame.y + el.frame.height / 2;
+        return cx >= area.frame.x && cx <= area.frame.x + area.frame.width
+          && cy >= area.frame.y && cy <= area.frame.y + area.frame.height;
+      });
+    });
+    if (!hasWebContent) {
+      return {
+        state: "blank",
+        url,
+        reason: "WebArea rendered with no visible content elements.",
+        errorText: null,
+      };
+    }
+  } else if (isSafariForeground) {
+    const hasAnyContent = elements.some((el) => {
+      if (!isContentNode(el)) return false;
+      if (el.frame && el.frame.y + el.frame.height <= 60) return false;
+      return true;
+    });
+    if (!hasAnyContent) {
+      return {
+        state: "blank",
+        url,
+        reason: "Safari is foreground with no visible page content.",
+        errorText: null,
+      };
+    }
+  }
+
+  return { state: "loaded", url, errorText: null };
+}
 
 /**
  * Which picture an input's points are measured on (the helper's `space`). A
@@ -3306,6 +3466,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
         screenshot: (shotArgs) => screenshot({ ...shotArgs, laneId: shotArgs.laneId ?? runtime.laneId, proof: false }),
         tap: (tapArgs) => tap({ ...tapArgs, laneId: runtime.laneId }),
         longPress: (pressArgs) => longPress({ ...pressArgs, laneId: runtime.laneId }),
+        scroll: (scrollArgs) => scroll({ ...scrollArgs, laneId: runtime.laneId }),
         // `fill-element` reads its field back itself, a better check than focus.
         typeText: ({ secure, ...textArgs }) => typeText({ ...textArgs, laneId: runtime.laneId }, { checkFocus: false, secure }),
         readElementAt: (deviceUdid, x, y) => readAccessibilityElementAt(deviceUdid, x, y),
@@ -4882,7 +5043,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     };
   };
 
-  const webKitWarnings = new WeakMap<object, { udid: string; warning: string | null; pending: boolean }>();
+  const webKitWarnings = new WeakMap<object, { udid: string; warning: string | null; pending: boolean; openedAtMs: number }>();
   const webKitWarning = (elements: IosScreenElement[]) => elements.some((element) =>
     /a problem repeatedly occurred|reloaded because a problem occurred/i.test([element.label, element.value].join(" ")))
     ? "Safari reported a WebKit page failure. Reload the page or reopen the URL." : null;
@@ -4891,12 +5052,26 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     const status = await readStatus(runtime);
     const report = webKitWarnings.get(runtime);
     if (!report || report.udid !== status.activeDevice?.udid) return status;
-    // Check once after a web navigation. Regular status polling must not
-    // start the helper or walk the accessibility tree on every refresh.
+    // Check after a web navigation without prematurely consuming `pending` on
+    // the first status poll before Safari finishes loading or surfaces an error.
+    // `getScreenSnapshot` clears `pending`; otherwise keep checking until an
+    // error is observed or the navigation settle window expires.
     if (report.pending) {
-      report.pending = false;
+      const elapsedMs = Date.now() - report.openedAtMs;
       const tree = await readAccessibilityElements(report.udid).catch(() => null);
-      if (tree) report.warning = webKitWarning(tree.elements);
+      if (tree) {
+        const diag = detectIosWebDiagnostics(tree.elements);
+        const found = webKitWarning(tree.elements)
+          ?? (diag?.state === "error" ? (diag.errorText ?? diag.reason ?? "Safari reported a page load error.") : null);
+        if (found) {
+          report.warning = found;
+          report.pending = false;
+        } else if (elapsedMs >= WEBKIT_WARNING_SETTLE_WINDOW_MS) {
+          report.pending = false;
+        }
+      } else if (elapsedMs >= WEBKIT_WARNING_SETTLE_WINDOW_MS) {
+        report.pending = false;
+      }
     }
     return report.warning && report === webKitWarnings.get(runtime)
       ? Object.assign({}, status, { lastSnapshotWarning: report.warning }) : status;
@@ -6683,13 +6858,16 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     // Each element carries the ref `tap-element --ref` matches, so a caller
     // never has to pass the tree-position `id`, which moves with the layout.
     const truncated = snapshot.providers.some((provider) => provider.truncated);
-    const webKitError = webKitWarning(snapshot.elements);
+    const webDiagnostics = detectIosWebDiagnostics(snapshot.elements);
+    const webKitError = webKitWarning(snapshot.elements)
+      ?? (webDiagnostics?.state === "error" ? (webDiagnostics.errorText ?? webDiagnostics.reason ?? null) : null);
     const diagnostics = {
       truncated, shownCount: snapshot.elements.length,
       totalCount: truncated ? null : snapshot.elements.length,
       screenshotScale: snapshot.screen.scale, coordinateSpace: "device points", webKitError,
+      ...(webDiagnostics ? { webDiagnostics } : {}),
     };
-    if (!tapQuery) webKitWarnings.set(runtime, { udid: snapshot.deviceUdid, warning: webKitError, pending: false });
+    if (!tapQuery) webKitWarnings.set(runtime, { udid: snapshot.deviceUdid, warning: webKitError, pending: false, openedAtMs: Date.now() });
     return { ...diagnostics, ...snapshot, elements: snapshot.elements.map((element) => ({ ...element, ref: buildElementRef(element) })) };
   };
 
@@ -7363,6 +7541,8 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     }
   };
 
+  const frameSeqByUdid = new Map<string, number>();
+
   // Reuse the guarded writer and the orientation-aware fallback, including
   // when the lane has never had a human viewer.
   const frame = async (frameArgs: AppleFrameArgs = {}): Promise<AppleFrameResult> => {
@@ -7373,12 +7553,27 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     const udid = frameArgs.deviceUdid?.trim()
       || (runtime.streamStatus.running && runtime.streamStatus.deviceUdid)
       || await resolveControlDeviceUdid(null, runtime);
+    const startedAtMs = Date.now();
     const shot = await captureScreenshot({
       deviceUdid: udid,
       outPath: frameArgs.outPath,
       proof: false,
     }, root, runtime, { udid, name: deviceLabelForUdid(udid) }, true);
-    return { filePath: shot.filePath, width: shot.width ?? 0, height: shot.height ?? 0 };
+    const completedAtMs = Date.now();
+    const parsedAt = Date.parse(shot.capturedAt);
+    const capturedAtMs = Number.isFinite(parsedAt) ? parsedAt : completedAtMs;
+    const frameSeq = (frameSeqByUdid.get(udid) ?? 0) + 1;
+    frameSeqByUdid.set(udid, frameSeq);
+    return {
+      filePath: shot.filePath,
+      width: shot.width ?? 0,
+      height: shot.height ?? 0,
+      frameSeq,
+      capturedAtMs,
+      frameAgeMs: Math.max(0, completedAtMs - capturedAtMs),
+      dispatchMs: Math.max(0, completedAtMs - startedAtMs),
+      droppedMoves: 0,
+    };
   };
 
   /**
@@ -7406,19 +7601,36 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
 
   // Keep both hashes and the input in one helper slot. A failed probe must
   // never cause an already delivered gesture to be retried.
-  const measureInput = async (send: SimHelperTransport["send"], udid: string, enabled: boolean, input: () => Promise<void>) => {
+  const measureInput = async (
+    send: SimHelperTransport["send"],
+    udid: string,
+    enabled: boolean,
+    input: () => Promise<void>,
+    options: { timeoutMs?: number; settleMs?: number } = {},
+  ) => {
     const probe = async (before?: string) => {
-      const reply = await send({ type: "input-frame", udid, before }).catch(() => null);
-      return typeof reply?.hash === "string" ? reply.hash : null;
+      const reply = await send({
+        type: "input-frame",
+        udid,
+        before,
+        ...(before !== undefined ? { timeoutMs: options.timeoutMs ?? INPUT_EFFECT_BUDGET_MS } : {}),
+        ...(before !== undefined && options.settleMs ? { settleMs: options.settleMs } : {}),
+      }).catch(() => null);
+      if (!reply) return null;
+      const hash = typeof reply.hash === "string" ? reply.hash : null;
+      const changed = typeof reply.changed === "boolean" ? reply.changed : null;
+      return { hash, changed };
     };
-    const before = enabled ? await probe() : null;
+    const beforeProbe = enabled ? await probe() : null;
+    const before = beforeProbe?.hash ?? null;
     await input();
     if (!before) return undefined;
-    const after = await probe(before);
-    if (!after) return undefined;
-    return before === after
-      ? { status: "unconfirmed" as const, changed: false, reason: "screen image unchanged" }
-      : { status: "observed" as const, changed: true, reason: "the screen image changed" };
+    const afterProbe = await probe(before);
+    if (!afterProbe || (!afterProbe.hash && afterProbe.changed === null)) return undefined;
+    const changed = afterProbe.changed !== null ? afterProbe.changed : before !== afterProbe.hash;
+    return changed
+      ? { status: "observed" as const, changed: true, reason: "the screen image changed" }
+      : { status: "unconfirmed" as const, changed: false, reason: "screen image unchanged" };
   };
 
   /**
@@ -7450,18 +7662,20 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     });
 
   /** `paceMs`: the pause between keys while a recording runs, so the video shows typing. */
-  const helperType = async (deviceUdid: string, text: string, paceMs?: number): Promise<void> => {
-    await helper().send({ type: "type", udid: deviceUdid, text, ...(paceMs ? { paceMs } : {}) });
+  const helperType = async (
+    send: SimHelperTransport["send"],
+    deviceUdid: string,
+    text: string,
+    paceMs?: number,
+  ): Promise<void> => {
+    await send({ type: "type", udid: deviceUdid, text, ...(paceMs ? { paceMs } : {}) });
   };
 
   /**
-   * A drag, as a begin / moves / end sequence.
-   *
-   * idb issued an instantaneous swipe without `--duration` and iOS read that as
-   * a flick rather than a drag, so a scroll or a slider drag did nothing. The
-   * helper has no duration argument at all — the gesture IS the move events —
-   * so the duration is spent here, as evenly spaced steps. The default is the
-   * same 180ms every caller used to get.
+   * A drag/swipe, routed through the helper's native single-IPC paced `swipe`
+   * command (smooth 60–120Hz stepping, crisp release velocity, settle-checked
+   * effect). Falls back to legacy multi-touch stepping only if talking to an
+   * older helper binary that does not recognize `swipe`.
    */
   const helperSwipe = async (
     deviceUdid: string,
@@ -7473,39 +7687,69 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     if (!Number.isFinite(requestedMs)) throw new Error("durationMs must be a number.");
     const durationMs = Math.max(48, Math.min(requestedMs, MAX_SWIPE_DURATION_MS));
     const steps = Math.ceil(durationMs / DRAG_STEP_MS);
-    return helperGesture((send) => measureInput(send, deviceUdid, measure, async () => {
-      let x = input.startX;
-      let y = input.startY;
-      await send({ type: "touch", udid: deviceUdid, phase: "begin", x, y, space });
+    return helperGesture(async (send) => {
       try {
-        // Give UIKit a frame to register down. Schedule against the start so
-        // helper round trips do not accumulate into a slow drag.
-        const start = performance.now();
-        for (let step = 1; step <= steps; step++) {
-          const remaining = start + durationMs * step / steps - performance.now();
-          if (remaining > 0) await delay(remaining);
-          x = input.startX + (input.endX - input.startX) * step / steps;
-          y = input.startY + (input.endY - input.startY) * step / steps;
-          await send({ type: "touch", udid: deviceUdid, phase: "move", x, y, space });
+        const reply = await send({
+          type: "swipe",
+          udid: deviceUdid,
+          startX: input.startX,
+          startY: input.startY,
+          endX: input.endX,
+          endY: input.endY,
+          durationMs,
+          space,
+          checkEffect: measure,
+        });
+        if (reply.swiped === true) {
+          if (typeof reply.changed === "boolean") {
+            return reply.changed
+              ? { status: "observed" as const, changed: true, reason: "the screen image changed" }
+              : { status: "unconfirmed" as const, changed: false, reason: "screen image unchanged" };
+          }
+          return undefined;
         }
-      } finally {
-        await send({ type: "touch", udid: deviceUdid, phase: "end", x, y, space });
+      } catch (error) {
+        if (!(error instanceof SimHelperError && error.code === "unknown-command")) throw error;
       }
-    }));
+      return measureInput(send, deviceUdid, measure, async () => {
+        let x = input.startX;
+        let y = input.startY;
+        await send({ type: "touch", udid: deviceUdid, phase: "begin", x, y, space });
+        try {
+          // Give UIKit a frame to register down. Schedule against the start so
+          // helper round trips do not accumulate into a slow drag.
+          const start = performance.now();
+          for (let step = 1; step <= steps; step++) {
+            const remaining = start + durationMs * step / steps - performance.now();
+            if (remaining > 0) await delay(remaining);
+            x = input.startX + (input.endX - input.startX) * step / steps;
+            y = input.startY + (input.endY - input.startY) * step / steps;
+            await send({ type: "touch", udid: deviceUdid, phase: "move", x, y, space });
+          }
+        } finally {
+          await send({ type: "touch", udid: deviceUdid, phase: "end", x, y, space });
+        }
+      }, { settleMs: SWIPE_EFFECT_SETTLE_MS });
+    });
   };
 
   /** A finger held down at one point for `durationMs`, then lifted, as one gesture. */
-  const helperHold = async (deviceUdid: string, x: number, y: number, durationMs: number, space: HelperPointSpace): Promise<void> => {
-    await helperGesture(async (send) => {
-      await send({ type: "touch", udid: deviceUdid, phase: "begin", x, y, space });
-      try {
-        await delay(durationMs);
-      } finally {
-        // The finger always comes up, even if the wait was cut short.
-        await send({ type: "touch", udid: deviceUdid, phase: "end", x, y, space });
-      }
-    });
-  };
+  const helperHold = async (
+    deviceUdid: string,
+    x: number,
+    y: number,
+    durationMs: number,
+    space: HelperPointSpace,
+    measure = false,
+  ) => helperGesture((send) => measureInput(send, deviceUdid, measure, async () => {
+    await send({ type: "touch", udid: deviceUdid, phase: "begin", x, y, space });
+    try {
+      await delay(durationMs);
+    } finally {
+      // The finger always comes up, even if the wait was cut short.
+      await send({ type: "touch", udid: deviceUdid, phase: "end", x, y, space });
+    }
+  }));
 
   /* ───────────────────────── iPad windows ───────────────────────── */
 
@@ -7516,7 +7760,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     helperGesture: (gesture) => helperGesture(gesture),
     helperTap: async (deviceUdid, x, y, space) => { await helperTap(deviceUdid, x, y, space); },
     helperSwipe: async (deviceUdid, input, space) => { await helperSwipe(deviceUdid, input, space); },
-    helperHold: (deviceUdid, x, y, durationMs, space) => helperHold(deviceUdid, x, y, durationMs, space),
+    helperHold: async (deviceUdid, x, y, durationMs, space) => { await helperHold(deviceUdid, x, y, durationMs, space); },
     getScreenSnapshot: (snapshotArgs) => getScreenSnapshot(snapshotArgs),
     touchDevice: (deviceUdid) => maintenance?.touch(deviceUdid),
     logger: args.logger,
@@ -7560,7 +7804,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
    * context menu or starts a drag-to-reorder; `tap` holds for no time at all.
    * The hold is clamped to 100 ms–5 s, inside the control slot's timeout.
    */
-  const longPress = async (input: IosSimulatorLongPressArgs): Promise<{ ok: true; action: "long-press"; durationMs: number }> => {
+  const longPress = async (input: IosSimulatorLongPressArgs): Promise<{ ok: true; action: "long-press"; durationMs: number; effect?: { status: "observed" | "unconfirmed"; changed: boolean; reason: string } }> => {
     assertDarwin();
     const runtime = resolveRuntime(input);
     const deviceUdid = await resolveControlDeviceUdid(input.deviceUdid, runtime);
@@ -7572,10 +7816,10 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     const space = inputPointSpace(input.source);
     return enqueueControl("tap", async () => {
       await liftLiveTouch(runtime.key, "long-press", runtime.laneId);
-      await helperHold(deviceUdid, x, y, durationMs, space);
+      const effect = await helperHold(deviceUdid, x, y, durationMs, space, input.source !== "user");
       runtime.streamStatus = { ...runtime.streamStatus, inputBackend: "helper" };
       noteInput(runtime, { udid: deviceUdid, kind: "tap", x, y, source: input.source, noRecord: input.noRecord, chatSessionId: input.chatSessionId });
-      return { ok: true, action: "long-press", durationMs };
+      return { ok: true, action: "long-press", durationMs, ...(effect ? { effect } : {}) };
     });
   };
 
@@ -7600,30 +7844,37 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     const runtime = resolveRuntime(buttonArgs);
     const deviceUdid = await resolveControlDeviceUdid(buttonArgs.deviceUdid, runtime);
     return enqueueControl("pressButton", async () => {
+      const measure = buttonArgs.source !== "user";
       switch (rawName) {
         case "home":
         case "lock":
         case "volume-up":
         case "volume-down":
-        case "siri":
-          try {
-            await helper().send({ type: "button", udid: deviceUdid, name: rawName });
-          } catch (error) {
-            if (error instanceof SimHelperError && error.code === "unsupported-button") {
-              throw new Error(`${APPLE_BUTTON_UNSUPPORTED_CODE}: ${error.message}`);
+        case "siri": {
+          const effect = await helperGesture((send) => measureInput(send, deviceUdid, measure, async () => {
+            try {
+              await send({ type: "button", udid: deviceUdid, name: rawName });
+            } catch (error) {
+              if (error instanceof SimHelperError && error.code === "unsupported-button") {
+                throw new Error(`${APPLE_BUTTON_UNSUPPORTED_CODE}: ${error.message}`);
+              }
+              throw error;
             }
-            throw error;
-          }
+          }));
           runtime.streamStatus = { ...runtime.streamStatus, inputBackend: "helper" };
-          return { ok: true };
-        case "app-switcher":
+          return { ok: true, ...(effect ? { effect } : {}) };
+        }
+        case "app-switcher": {
           // The helper's `app_switcher` is Simulator's own App Switcher: two
           // home presses 150 ms apart. Two separate `home` calls would not do
           // it, because the helper's `home` relaunches SpringBoard instead of
           // pressing a button, and the gap between two calls is too long.
-          await helper().send({ type: "button", udid: deviceUdid, name: "app_switcher" });
+          const effect = await helperGesture((send) => measureInput(send, deviceUdid, measure, async () => {
+            await send({ type: "button", udid: deviceUdid, name: "app_switcher" });
+          }));
           runtime.streamStatus = { ...runtime.streamStatus, inputBackend: "helper" };
-          return { ok: true };
+          return { ok: true, ...(effect ? { effect } : {}) };
+        }
         case "shake":
           throw new Error(
             `${APPLE_BUTTON_UNSUPPORTED_CODE}: shake is not a helper button, and this Xcode's simctl has no shake command.`,
@@ -7805,14 +8056,17 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     const runtime = resolveRuntime(scrollArgs);
     const deviceUdid = await resolveControlDeviceUdid(scrollArgs.deviceUdid, runtime);
     return enqueueControl("scroll", async () => {
-      await helper().send({ type: "scroll", udid: deviceUdid, deltaX, deltaY, ...(anchor ?? {}), space: inputPointSpace(scrollArgs.source) });
+      const measure = scrollArgs.source !== "user";
+      const effect = await helperGesture((send) => measureInput(send, deviceUdid, measure, async () => {
+        await send({ type: "scroll", udid: deviceUdid, deltaX, deltaY, ...(anchor ?? {}), space: inputPointSpace(scrollArgs.source) });
+      }, { settleMs: SWIPE_EFFECT_SETTLE_MS }));
       runtime.streamStatus = { ...runtime.streamStatus, inputBackend: "helper" };
       // A scroll IS injected input under the auto-record contract: it changes
       // what is on screen, and a video that skips it shows a jump cut. The
       // source is carried through so a person scrolling the pane does not look
       // like an agent and start a recording.
       noteInput(runtime, { udid: deviceUdid, kind: "drag", source: scrollArgs.source, noRecord: scrollArgs.noRecord, chatSessionId: scrollArgs.chatSessionId });
-      return { ok: true as const, action: "scroll" as const, direction, deltaX, deltaY };
+      return { ok: true as const, action: "scroll" as const, direction, deltaX, deltaY, ...(effect ? { effect } : {}) };
     });
   };
 
@@ -7826,19 +8080,28 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     input: { deviceUdid?: string | null; text: string; laneId?: string | null; chatSessionId?: string | null; source?: AppleInputSource; noRecord?: boolean | null },
     /** `secure`: the caller already knows the field (fill-element); it decides whether the text shows. */
     options: { checkFocus?: boolean; secure?: boolean } = {},
-  ): Promise<{ ok: true; focus?: "field" | "none"; focused?: string | null; message?: string | null }> => {
+  ): Promise<{
+    ok: true;
+    focus?: "field" | "none" | "unsupported";
+    focused?: string | null;
+    warning?: string | null;
+    message?: string | null;
+    effect?: { status: "observed" | "unconfirmed"; changed: boolean; reason: string };
+  }> => {
     assertDarwin();
     const runtime = resolveRuntime(input);
     const deviceUdid = await resolveControlDeviceUdid(input.deviceUdid, runtime);
     const checkFocus = options.checkFocus !== false && input.source !== "user";
     return enqueueControl("text", async () => {
       const focused = checkFocus ? await readFocusedElement(deviceUdid).catch(() => undefined) : undefined;
-      if (focused === null || (focused && /^(?:AX)?(?:button|image|statictext|window|link|switch)$/i.test(focused.role ?? focused.elementType ?? ""))) {
+      if (focused === null || (focused && !isEditableIosElement(focused))) {
         throw new AdeExpectedError("No text field has keyboard focus. Tap a field first or use fill-element.", "user");
       }
       const pace = appleTypingPace(runtime.key, input.text);
       const startedAtMs = Date.now();
-      await helperType(deviceUdid, input.text, pace?.paceMs);
+      const effect = await helperGesture((send) => measureInput(send, deviceUdid, input.source !== "user", async () => {
+        await helperType(send, deviceUdid, input.text, pace?.paceMs);
+      }));
       runtime.streamStatus = { ...runtime.streamStatus, inputBackend: "helper" };
       // A secure field's text never shows on a recording ("Never for password fields").
       // Fail closed: the text goes on only when the field is known and is not a secure field.
@@ -7854,8 +8117,14 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
         chatSessionId: input.chatSessionId,
         ...(pace ? { startedAtMs, seconds: pace.seconds } : {}),
       });
-      if (focused === undefined) return { ok: true };
-      return { ok: true, focus: "field", focused: describeElement(focused) };
+      if (focused === undefined) {
+        if (checkFocus) {
+          const warning = "Keyboard focus check is unsupported on this simulator runtime; verify typed text with a snapshot or screenshot.";
+          return { ok: true, focus: "unsupported", warning, message: warning, ...(effect ? { effect } : {}) };
+        }
+        return { ok: true, ...(effect ? { effect } : {}) };
+      }
+      return { ok: true, focus: "field", focused: describeElement(focused), ...(effect ? { effect } : {}) };
     });
   };
 
@@ -7938,11 +8207,122 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
   };
 
   /**
-   * A finger held on a device by a live viewer, per lane: where it started,
-   * where it is, and the timer that lifts it if the viewer goes quiet.
+   * Bounded multi-point continuous touch path (`daex apple touch-path`), executed
+   * in ONE helper IPC round-trip with guaranteed touch-up (never sticks down).
+   */
+  const touchPath = async (input: IosSimulatorTouchPathArgs): Promise<IosSimulatorTouchPathResult> => {
+    assertDarwin();
+    if (!Array.isArray(input.points) || input.points.length < 2) {
+      throw new Error("touchPath requires points (an array of at least 2 points).");
+    }
+    if (input.points.length > 1_000) {
+      throw new Error("touchPath points cannot exceed 1000 points.");
+    }
+    const points = input.points.map((pt, index) => {
+      const x = normalizeCoordinate(pt?.x, `points[${index}].x`);
+      const y = normalizeCoordinate(pt?.y, `points[${index}].y`);
+      let atMs: number | undefined;
+      if (pt?.atMs != null) {
+        if (typeof pt.atMs !== "number" || !Number.isFinite(pt.atMs) || pt.atMs < 0 || pt.atMs > MAX_SWIPE_DURATION_MS) {
+          throw new Error(`points[${index}].atMs must be between 0 and ${MAX_SWIPE_DURATION_MS}.`);
+        }
+        atMs = Math.round(pt.atMs);
+      }
+      return { x, y, ...(atMs !== undefined ? { atMs } : {}) };
+    });
+    let durationMs: number | undefined;
+    if (input.durationMs != null) {
+      if (typeof input.durationMs !== "number" || !Number.isFinite(input.durationMs) || input.durationMs <= 0 || input.durationMs > MAX_SWIPE_DURATION_MS) {
+        throw new Error(`durationMs must be between 1 and ${MAX_SWIPE_DURATION_MS}.`);
+      }
+      durationMs = Math.round(input.durationMs);
+    }
+    const runtime = resolveRuntime(input);
+    const deviceUdid = await resolveControlDeviceUdid(input.deviceUdid, runtime);
+    const space = inputPointSpace(input.source);
+    const measure = input.source !== "user";
+    return enqueueControl("drag", async () => {
+      await liftLiveTouch(runtime.key, "touch-path", runtime.laneId);
+      const startedAt = performance.now();
+      let dispatchMs = 0;
+      let droppedMoves = 0;
+      let effect: { status: "observed" | "unconfirmed"; changed: boolean; reason: string } | undefined;
+      await helperGesture(async (send) => {
+        try {
+          const reply = await send({
+            type: "touch-path",
+            udid: deviceUdid,
+            points,
+            space,
+            ...(durationMs !== undefined ? { durationMs } : {}),
+            checkEffect: measure,
+          });
+          if (typeof reply.dispatchMs === "number") {
+            dispatchMs = Math.max(0, Math.round(reply.dispatchMs));
+            droppedMoves = typeof reply.droppedMoves === "number" ? Math.max(0, Math.round(reply.droppedMoves)) : 0;
+            if (typeof reply.changed === "boolean") {
+              effect = reply.changed
+                ? { status: "observed", changed: true, reason: "the screen image changed" }
+                : { status: "unconfirmed", changed: false, reason: "screen image unchanged" };
+            }
+            return;
+          }
+        } catch (error) {
+          if (!(error instanceof SimHelperError && error.code === "unknown-command")) throw error;
+        }
+        // Fallback for older helpers without `touch-path`.
+        const fallbackTotalMs = durationMs ?? Math.max(48, (points.length - 1) * DRAG_STEP_MS);
+        const scheduled = points.map((pt, idx) => ({
+          x: pt.x,
+          y: pt.y,
+          atMs: pt.atMs ?? Math.round((fallbackTotalMs * idx) / (points.length - 1)),
+        }));
+        effect = await measureInput(send, deviceUdid, measure, async () => {
+          const gestureStart = performance.now();
+          let last = scheduled[0]!;
+          await send({ type: "touch", udid: deviceUdid, phase: "begin", x: last.x, y: last.y, space });
+          try {
+            let idx = 1;
+            while (idx < scheduled.length) {
+              const elapsed = performance.now() - gestureStart;
+              while (idx < scheduled.length - 1 && elapsed >= scheduled[idx + 1]!.atMs + 16) {
+                idx += 1;
+                droppedMoves += 1;
+              }
+              const target = scheduled[idx]!;
+              const remaining = target.atMs - (performance.now() - gestureStart);
+              if (remaining > 0.5) await delay(remaining);
+              await send({ type: "touch", udid: deviceUdid, phase: "move", x: target.x, y: target.y, space });
+              last = target;
+              idx += 1;
+            }
+          } finally {
+            await send({ type: "touch", udid: deviceUdid, phase: "end", x: last.x, y: last.y, space });
+          }
+        }, { settleMs: SWIPE_EFFECT_SETTLE_MS });
+        dispatchMs = Math.max(0, Math.round(performance.now() - startedAt));
+      });
+      runtime.streamStatus = { ...runtime.streamStatus, inputBackend: "helper" };
+      const finalPoint = points[points.length - 1]!;
+      noteInput(runtime, { udid: deviceUdid, kind: "drag", x: finalPoint.x, y: finalPoint.y, source: input.source, noRecord: input.noRecord, chatSessionId: input.chatSessionId });
+      return {
+        ok: true,
+        action: "touch-path",
+        points: points.length,
+        dispatchMs,
+        droppedMoves,
+        ...(effect ? { effect } : {}),
+      };
+    });
+  };
+
+  /**
+   * A finger held on a device by a live viewer or agent, per lane: where it
+   * started, where it is, and the timer that lifts it if the caller goes quiet.
    */
   type LiveTouch = {
     udid: string;
+    space: HelperPointSpace;
     startX: number;
     startY: number;
     x: number;
@@ -7953,19 +8333,25 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
   const liveTouches = new Map<string, LiveTouch>();
 
   /**
-   * A held finger the viewer stops updating is lifted after this. The viewer
-   * repeats a still finger's point well inside it, so only a viewer that is
-   * gone (a phone off the network mid-gesture) gets here, and one slow round
-   * trip does not.
+   * A held finger the caller stops updating is lifted after this. The viewer
+   * repeats a still finger's point well inside it, so only a caller that is
+   * gone (a phone off the network mid-gesture or an agent that stopped) gets
+   * here, and one slow round trip does not.
    */
   const LIVE_TOUCH_IDLE_RELEASE_MS = 4_000;
 
-  const sendTouch = (udid: string, phase: "begin" | "move" | "end", x: number, y: number, second?: LiveTouch["second"]): Promise<unknown> =>
+  const sendTouch = (
+    udid: string,
+    phase: "begin" | "move" | "end",
+    x: number,
+    y: number,
+    second?: LiveTouch["second"],
+    space: HelperPointSpace = "frame",
+  ): Promise<unknown> =>
     second ? helper().send({
-      type: "multi-touch", udid, phase, x1: x, y1: y, x2: second.x, y2: second.y, space: "frame" satisfies HelperPointSpace,
+      type: "multi-touch", udid, phase, x1: x, y1: y, x2: second.x, y2: second.y, space,
     }) :
-    // A viewer's finger, already on the framebuffer it draws.
-    helper().send({ type: "touch", udid, phase, x, y, space: "frame" satisfies HelperPointSpace });
+    helper().send({ type: "touch", udid, phase, x, y, space });
 
   /** Lift a lane's held finger, if any. Best-effort: the device may be gone. */
   const liftLiveTouch = async (laneKey: string, reason: string, laneId: string | null): Promise<void> => {
@@ -7973,7 +8359,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     if (!held) return;
     clearTimeout(held.release);
     liveTouches.delete(laneKey);
-    await sendTouch(held.udid, "end", held.x, held.y, held.second).catch((error: unknown) => {
+    await sendTouch(held.udid, "end", held.x, held.y, held.second, held.space).catch((error: unknown) => {
       args.logger.warn("apple.live_touch_lift_failed", {
         laneId,
         reason,
@@ -7998,15 +8384,8 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
   /**
    * One phase of a live finger (`begin`, `move`, `end`), sent as a person's
    * finger does it, so the device moves under the finger instead of replaying
-   * the gesture once it lifts.
-   *
-   * At most one gesture (one or two fingers) per lane. A `begin` while one is held lifts the old one
-   * first; a `move` or `end` with none held (it was already lifted for being
-   * idle) does nothing. A `move` to the point already held only keeps the
-   * finger alive. The held state changes before the helper is called, so a
-   * send that fails or outlives its timeout cannot leave a finger without its
-   * release timer or bring back one that was lifted. Input is noted once, when
-   * the finger lifts.
+   * the gesture once it lifts. Automatic idle lift guarantees a touch never
+   * sticks down.
    */
   const touch = async (input: {
     laneId?: string | null;
@@ -8016,9 +8395,10 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     x: number;
     y: number;
     second?: { x: number; y: number };
+    space?: HelperPointSpace;
     source?: AppleInputSource;
     noRecord?: boolean | null;
-  }): Promise<{ ok: true }> => {
+  }): Promise<{ ok: true; dispatchMs: number; droppedMoves: number }> => {
     assertDarwin();
     const phase: unknown = input.phase;
     if (phase !== "begin" && phase !== "move" && phase !== "end") {
@@ -8032,12 +8412,17 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
       x: normalizeCoordinate(input.second.x, "second.x"),
       y: normalizeCoordinate(input.second.y, "second.y"),
     };
+    // Live viewers call `touch` without `source` and send framebuffer points;
+    // agents pass `source: "agent"` (or `space: "screen"`).
+    const space: HelperPointSpace = input.space === "screen" || input.source === "agent" ? "screen" : "frame";
     const laneKey = runtime.key;
     return enqueueControl("touch", async () => {
+      const startedAt = performance.now();
       if (phase === "begin") {
         await liftLiveTouch(laneKey, "replaced", runtime.laneId);
         liveTouches.set(laneKey, {
           udid: deviceUdid,
+          space,
           startX: x,
           startY: y,
           x,
@@ -8045,24 +8430,24 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
           release: armLiveTouchRelease(laneKey, runtime),
         });
         runtime.streamStatus = { ...runtime.streamStatus, inputBackend: "helper" };
-        await sendTouch(deviceUdid, "begin", x, y, second);
-        return { ok: true };
+        await sendTouch(deviceUdid, "begin", x, y, second, space);
+        return { ok: true, dispatchMs: Math.max(0, Math.round(performance.now() - startedAt)), droppedMoves: 0 };
       }
       const held = liveTouches.get(laneKey);
-      if (!held) return { ok: true };
+      if (!held) return { ok: true, dispatchMs: 0, droppedMoves: 0 };
       clearTimeout(held.release);
       if (phase === "move") {
         const still = held.x === x && held.y === y &&
           held.second?.x === second?.x && held.second?.y === second?.y;
         liveTouches.set(laneKey, { ...held, x, y, second, release: armLiveTouchRelease(laneKey, runtime) });
-        if (!still) await sendTouch(held.udid, "move", x, y, second);
-        return { ok: true };
+        if (!still) await sendTouch(held.udid, "move", x, y, second, held.space);
+        return { ok: true, dispatchMs: Math.max(0, Math.round(performance.now() - startedAt)), droppedMoves: 0 };
       }
       liveTouches.delete(laneKey);
-      await sendTouch(held.udid, "end", x, y, second ?? held.second);
+      await sendTouch(held.udid, "end", x, y, second ?? held.second, held.space);
       const moved = !!(second ?? held.second) || Math.hypot(x - held.startX, y - held.startY) > 10;
       noteInput(runtime, { udid: held.udid, kind: moved ? "drag" : "tap", x, y, source: input.source, noRecord: input.noRecord, chatSessionId: input.chatSessionId });
-      return { ok: true };
+      return { ok: true, dispatchMs: Math.max(0, Math.round(performance.now() - startedAt)), droppedMoves: 0 };
     });
   };
 
@@ -9394,8 +9779,10 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     tap,
     /** A press held at one point: context menus (`daex apple long-press`). */
     longPress,
-    /** A live finger's begin/move/end, for a person driving from a viewer. */
+    /** A live finger's begin/move/end, with automatic idle lift safety timer. */
     touch,
+    /** Bounded multi-point continuous touch path with guaranteed touch-up. */
+    touchPath,
     pressButton,
     rotate,
     /* Foldables (the iPhone Duo): fold to a pose or angle, read the pose. */
@@ -9901,7 +10288,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
       // how an agent drives a deeplink, and the video has to show it.
       const udid = await resolveControlDeviceUdid(toolArgs.deviceUdid, runtime).catch(() => null);
       webKitWarnings.delete(runtime);
-      if (udid && /^https?:/i.test(toolArgs.url)) webKitWarnings.set(runtime, { udid, warning: null, pending: true });
+      if (udid && /^https?:/i.test(toolArgs.url)) webKitWarnings.set(runtime, { udid, warning: null, pending: true, openedAtMs: Date.now() });
       if (udid) noteInput(runtime, { udid, kind: "open-url", text: toolArgs.url, source: toolArgs.source, noRecord: toolArgs.noRecord, chatSessionId: toolArgs.chatSessionId });
       return result;
     },
@@ -10066,6 +10453,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     findElement: async (elementArgs: IosSimulatorFindElementArgs) => darwinHub(elementArgs).findElement(elementArgs),
     tapElement: async (elementArgs: IosSimulatorTapElementArgs) => darwinHub(elementArgs).tapElement(elementArgs),
     fillElement: async (elementArgs: IosSimulatorFillElementArgs) => darwinHub(elementArgs).fillElement(elementArgs),
+    scrollToElement: async (elementArgs: IosSimulatorScrollToElementArgs) => darwinHub(elementArgs).scrollToElement(elementArgs),
     waitForElement: async (elementArgs: IosSimulatorWaitForElementArgs) => darwinHub(elementArgs).waitForElement(elementArgs),
     assertVisible: async (elementArgs: IosSimulatorAssertVisibleArgs) => darwinHub(elementArgs).assertVisible(elementArgs),
 

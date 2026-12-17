@@ -1,4 +1,11 @@
-import { editableFocus, requireEditingFocus, viewportMetrics, webGeometry } from "./webInput";
+import {
+  checkAndSetStructuredInputValueExpression,
+  editableFocus,
+  requireEditingFocus,
+  viewportMetrics,
+  webGeometry,
+} from "./webInput";
+import { base64ImageDimensions } from "../shared/imageDimensions";
 import { addSentryBreadcrumb } from "../../../shared/sentry/capture";
 import { AdeExpectedError } from "../../../shared/expectedError";
 import { existsSync, mkdirSync } from "node:fs";
@@ -82,6 +89,8 @@ import type {
   BuiltInBrowserTabTargetArgs,
   BuiltInBrowserTraceArgs,
   BuiltInBrowserTraceResult,
+  BuiltInBrowserSettleArgs,
+  BuiltInBrowserSettleResult,
   BuiltInBrowserWaitArgs,
   BuiltInBrowserFillArgs,
   BuiltInBrowserSigninArgs,
@@ -152,6 +161,7 @@ import { normalizeBuiltInBrowserRemoteViewport } from "../../../shared/builtInBr
 import {
   BUILT_IN_BROWSER_APPROVAL_CALL_BUDGET_MS,
   BUILT_IN_BROWSER_TAB_LIMIT_DEFAULT,
+  MAX_BROWSER_WAIT_TIMEOUT_MS,
   isRedactedBuiltInBrowserQueryParam,
 } from "../../../shared/types/builtInBrowser";
 import {
@@ -170,9 +180,14 @@ import { pathKey } from "../shared/pathCompare";
 import {
   AGENT_DOM_COLLECTOR_FUNCTION,
   AGENT_ELEMENT_MAP_OVERLAY_FUNCTION,
+  agentWaitPollIntervalMs,
+  isWindowCloseKeyEvents,
   keyEventsForAgentInput,
+  observedTargetBindingForCollector,
   parseObservationElementHandle,
   sanitizeObservationPathSegment,
+  verifyAgentElementTarget,
+  type ObservedHandleBinding,
 } from "../../../shared/agentObservation";
 import {
   agentActionEffect,
@@ -183,7 +198,6 @@ import {
   noteAgentActionResolved,
   type AgentActionEffectTracker,
   resolveAgentElementLocator,
-  checkObservedPointerTarget,
   agentHasElementTarget as hasElementTarget,
   applyAgentObservationHandles as applyObservationHandles,
   finiteNumber,
@@ -209,7 +223,7 @@ import {
   narrowPageHint,
   tabUsesRecordingViewport,
 } from "./builtInBrowserRecordingViewport";
-import { pageGuard, settlePage } from "./builtInBrowserSettle";
+import { pageGuard, settleDomPage, settlePage, validatePageGuardValue } from "./builtInBrowserSettle";
 import { createPanelRectSettler } from "./builtInBrowserPanelRectSettler";
 import { createUrlLoader, isAllowedNavigationUrl, normalizeBrowserUrl, urlForBrowserLog } from "./builtInBrowserNavigation";
 import {
@@ -217,7 +231,7 @@ import {
   builtInBrowserTabTitle,
   createBuiltInBrowserTabCapabilities,
 } from "./builtInBrowserTabCapabilities";
-import { evaluateInTab } from "./builtInBrowserCdp";
+import { ensurePageEnabledInTab, evaluateInTab, resetRuntimeEnabledForWebContents } from "./builtInBrowserCdp";
 import {
   createBrowserFocusedFrameInput,
   createBrowserPointFrameInput,
@@ -226,6 +240,10 @@ import {
   INSPECT_FRAME_BINDING_NAME,
 } from "./builtInBrowserHitTest";
 import { parseDemoStepFocus, type DemoEngine, type DemoTrackEventKind } from "../../../shared/demoVideo/demoContract";
+import type {
+  ComputerUseArtifactIngestionRequest,
+  ComputerUseArtifactIngestionResult,
+} from "../../../shared/types/computerUseArtifacts";
 import { demoTrackRegistry } from "../demoVideo/demoTrackRegistry";
 import {
   DEMO_VIEWPORT_ISOLATED_WORLD_ID,
@@ -342,7 +360,6 @@ const MAX_BROWSER_SESSIONS = 80;
 const DEFAULT_ACTION_OBSERVE_DELAY_MS = 150;
 const MAX_ACTION_OBSERVE_DELAY_MS = 5_000;
 const DEFAULT_BROWSER_WAIT_TIMEOUT_MS = 5_000;
-const MAX_BROWSER_WAIT_TIMEOUT_MS = 60_000;
 const DEFAULT_BROWSER_NETWORK_IDLE_MS = 500;
 const MAX_BROWSER_NETWORK_IDLE_MS = 10_000;
 const DEFAULT_TAB_LEASE_TTL_MS = 10 * 60_000;
@@ -1203,6 +1220,11 @@ export function createBuiltInBrowserService(args: {
   getLogger?: () => Logger;
   /** Makes a recording's demo video. Without one, a recording fails at its stop. */
   demoEngine?: DemoEngine | null;
+  /** Proof-drawer filer for captioned auto-stopped browser recordings. */
+  ingestArtifacts?: ((
+    request: ComputerUseArtifactIngestionRequest,
+    projectRoot?: string | null,
+  ) => Promise<ComputerUseArtifactIngestionResult> | ComputerUseArtifactIngestionResult) | null;
   /**
    * Passwords on this computer (its local brain's `passwords` actions). The
    * values only ever come back here, to fill the page in front of the person;
@@ -1457,6 +1479,9 @@ export function createBuiltInBrowserService(args: {
       createRecordingWindow: args.createRecordingWindow ?? null,
       createTabRecorder: args.createTabRecorder ?? null,
       demoEngine: args.demoEngine ?? null,
+      ingestArtifacts: args.ingestArtifacts
+        ? (request: ComputerUseArtifactIngestionRequest) => args.ingestArtifacts!(request, collection.projectRoot)
+        : null,
       passwords: args.passwords ?? null,
     });
 
@@ -1684,6 +1709,9 @@ export function createBuiltInBrowserService(args: {
         createRecordingWindow: args.createRecordingWindow ?? null,
         createTabRecorder: args.createTabRecorder ?? null,
         demoEngine: args.demoEngine ?? null,
+        ingestArtifacts: args.ingestArtifacts
+          ? (request: ComputerUseArtifactIngestionRequest) => args.ingestArtifacts!(request, null)
+          : null,
         passwords: args.passwords ?? null,
       });
       fallbackServices.set("window", fallbackService);
@@ -2501,6 +2529,9 @@ export function createBuiltInBrowserService(args: {
     wait(input: BuiltInBrowserWaitArgs, sourceWindow?: BrowserWindow | null): Promise<BuiltInBrowserAgentActionResult> {
       return serviceForInput(input, sourceWindow).wait(input);
     },
+    settle(input: BuiltInBrowserSettleArgs = {}, sourceWindow?: BrowserWindow | null): Promise<BuiltInBrowserSettleResult> {
+      return serviceForInput(input, sourceWindow).settle(input);
+    },
     startInspect(
       inputOrSourceWindow?: BuiltInBrowserTabTargetArgs | BrowserWindow | null,
       sourceWindow?: BrowserWindow | null,
@@ -2883,6 +2914,10 @@ function createBuiltInBrowserWindowService(args: {
   createTabRecorder?: BuiltInBrowserRecorderFactory | null;
   /** Makes a recording's demo video. */
   demoEngine?: DemoEngine | null;
+  /** Proof-drawer filer for captioned auto-stopped browser recordings. */
+  ingestArtifacts?: ((
+    request: ComputerUseArtifactIngestionRequest,
+  ) => Promise<ComputerUseArtifactIngestionResult> | ComputerUseArtifactIngestionResult) | null;
   /**
    * Passwords on this computer (its local brain's `passwords` actions). The
    * values only ever come back here, to fill the page in front of the person;
@@ -2950,9 +2985,22 @@ function createBuiltInBrowserWindowService(args: {
    * back to detached only when the last holder AND the last watcher are gone —
    * and never while it is the tab the visible pane is showing.
    */
+  const AGENT_SURFACE_WARM_IDLE_MS = 3_000;
   const captureHoldCounts = new Map<string, number>();
+  const warmCaptureSurfaceTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  const clearWarmCaptureSurfaceTimer = (tabId: string): void => {
+    const timer = warmCaptureSurfaceTimers.get(tabId);
+    if (timer) {
+      clearTimeout(timer);
+      warmCaptureSurfaceTimers.delete(tabId);
+    }
+  };
+  const clearWarmCaptureSurfaceTimers = (): void => {
+    for (const timer of warmCaptureSurfaceTimers.values()) clearTimeout(timer);
+    warmCaptureSurfaceTimers.clear();
+  };
   const needsParkedSurface = (tabId: string): boolean =>
-    hasPreviewWatchers(tabId) || (captureHoldCounts.get(tabId) ?? 0) > 0;
+    hasPreviewWatchers(tabId) || (captureHoldCounts.get(tabId) ?? 0) > 0 || warmCaptureSurfaceTimers.has(tabId);
   /**
    * Tabs whose current capture hold began while the page was hidden: off the
    * window, not parked, not watched. Such a page was `visibilityState:
@@ -3012,6 +3060,9 @@ function createBuiltInBrowserWindowService(args: {
   let browserSessions: BrowserSessionState[] = [];
   let activeTabId: string | null = null;
   let lastBrowserInput = -Infinity;
+  const noteHumanChromeAction = (input?: { chatSessionId?: string | null; laneId?: string | null } | null): void => {
+    if (visible && !input?.chatSessionId && !input?.laneId) lastBrowserInput = Date.now();
+  };
   const followNewTab = (input: BuiltInBrowserCreateTabArgs) => {
     if (!activeTabId) return true;
     if ("background" in input && input.background === true) return false;
@@ -3197,6 +3248,9 @@ function createBuiltInBrowserWindowService(args: {
   };
 
   const removeTabViewFromWindow = (tab: BrowserTabState): void => {
+    clearWarmCaptureSurfaceTimer(tab.id);
+    captureHoldWarmed.delete(tab.id);
+    captureHoldCompositorFlushed.delete(tab.id);
     parkedTabIds.delete(tab.id);
     // A view outside the window keeps no surface worth trusting; the next park
     // re-warms rather than capturing empty frames into a card nobody can read.
@@ -4328,7 +4382,7 @@ function createBuiltInBrowserWindowService(args: {
   const withDialogGuard = async <T>(tab: BrowserTabState, fn: () => Promise<T>, dialogs?: string[][]): Promise<T> => {
     const wc = tab.webContents;
     return withTemporaryDebugger(wc, async () => withHttpAuthGuard(tab, async () => {
-      await sendDebuggerCommand(wc, "Page.enable");
+      await ensurePageEnabledInTab(cdpEvaluateDeps, wc);
       const dispose = onDebuggerMessage(wc, (method, params) => {
         if (method !== "Page.javascriptDialogOpening") return;
         const type = typeof params.type === "string" ? params.type : "alert";
@@ -4409,7 +4463,12 @@ function createBuiltInBrowserWindowService(args: {
       const dialogs: string[][] = [];
       const guarded = "batchGuard" in input && typeof input.batchGuard === "string";
       if (guarded) activeBatchDialogs.set(input, dialogs);
-      const result = await withCaptureSurface(tab, () => withDialogGuard(tab, fn, guarded ? dialogs : undefined));
+      const result = await withCaptureSurface(tab, () =>
+        withTemporaryDebugger(
+          tab.webContents,
+          () => withDialogGuard(tab, fn, guarded ? dialogs : undefined),
+          { keepWarmMs: CDP_WARM_IDLE_MS },
+        ));
       const trace = finishActionTrace(tab, traceDraft, "ok", {
         sessionId: sessionEntry?.id ?? null,
         observationId: result.observation?.id ?? null,
@@ -4444,21 +4503,21 @@ function createBuiltInBrowserWindowService(args: {
   const captureActionBaseline = async (
     tab: BrowserTabState,
     input: Pick<BuiltInBrowserAgentActionArgs, "observe" | "maxElements">,
-  ): Promise<void> => {
+  ): Promise<boolean | undefined> => {
     const tracker = actionEffectTrackers.get(tab)?.tracker;
-    if (!tracker || tracker.before || input.observe === false) return;
+    if (!tracker || tracker.before || input.observe === false) return undefined;
     try {
-      noteAgentActionBaseline(
-        tracker,
-        await evaluateBrowserDom(tab.webContents, {
-          maxElements: normalizeObservationMaxElements(input.maxElements),
-          ...(tracker.inputProbeSalt ? { inputProbeSalt: tracker.inputProbeSalt } : {}),
-        }),
-      );
+      const evaluated = await evaluateBrowserDom(tab.webContents, {
+        maxElements: normalizeObservationMaxElements(input.maxElements),
+        ...(tracker.inputProbeSalt ? { inputProbeSalt: tracker.inputProbeSalt } : {}),
+      });
+      noteAgentActionBaseline(tracker, evaluated);
+      return isRecord(evaluated) && typeof evaluated.hasIframes === "boolean" ? evaluated.hasIframes : undefined;
     } catch (error) {
       logger()?.debug("built_in_browser.action_baseline_failed", {
         err: error instanceof Error ? error.message : String(error),
       });
+      return undefined;
     }
   };
 
@@ -4818,6 +4877,9 @@ function createBuiltInBrowserWindowService(args: {
       const tab = tabForWebContents(wc);
       notifyTabActivity(tab);
       if (tab) {
+        // A navigation installs a new document/compositor surface; require one
+        // fresh 1x1 frame flush before dispatching pointer input to a parked tab.
+        captureHoldCompositorFlushed.delete(tab.id);
         tab.pendingRestoreUrl = null;
         tab.evictedPendingRequestIds.clear();
         resetTabDiagnosticCounts(tab);
@@ -4943,11 +5005,7 @@ function createBuiltInBrowserWindowService(args: {
         && !(inspecting && inspectListenerWebContents === wc)
         && wc.debugger.isAttached();
       if (idleDebugger) {
-        try {
-          wc.debugger.detach();
-        } catch {
-          // ignore debugger detach races
-        }
+        detachDebuggerNow(wc);
       }
       const throttledBackground = !(visible && tab.id === activeTabId) && !needsParkedSurface(tab.id);
       if (throttledBackground) {
@@ -5479,6 +5537,8 @@ function createBuiltInBrowserWindowService(args: {
    */
   const acquireCaptureHold = (tabId: string): (() => void) => {
     const hadSurfaceNeed = needsParkedSurface(tabId);
+    const hadWarmSurface = warmCaptureSurfaceTimers.has(tabId);
+    clearWarmCaptureSurfaceTimer(tabId);
     if ((captureHoldCounts.get(tabId) ?? 0) === 0) {
       if (!hadSurfaceNeed && !tabHasLiveSurface(tabId)) captureHoldStartedHidden.add(tabId);
       else captureHoldStartedHidden.delete(tabId);
@@ -5498,13 +5558,36 @@ function createBuiltInBrowserWindowService(args: {
         return;
       }
       captureHoldCounts.delete(tabId);
-      captureHoldWarmed.delete(tabId);
       const startedHidden = captureHoldStartedHidden.delete(tabId);
+      const tab = tabs.find((entry) => entry.id === tabId);
+      const canKeepWarm = (startedHidden || hadWarmSurface)
+        && !disposed
+        && Boolean(tab && !tab.webContents.isDestroyed())
+        && !needsParkedSurface(tabId)
+        && !tabIsAttendedOnScreen(tabId);
+      if (canKeepWarm) {
+        clearWarmCaptureSurfaceTimer(tabId);
+        const timer = setTimeout(() => {
+          warmCaptureSurfaceTimers.delete(tabId);
+          if (disposed || needsParkedSurface(tabId)) return;
+          captureHoldWarmed.delete(tabId);
+          captureHoldCompositorFlushed.delete(tabId);
+          attachViewsToCurrentWindow();
+          const currentTab = tabs.find((entry) => entry.id === tabId);
+          if (currentTab && tabIsDetachedAndUnused(currentTab)) stopDetachedTabDrawing(currentTab);
+        }, AGENT_SURFACE_WARM_IDLE_MS);
+        timer.unref?.();
+        warmCaptureSurfaceTimers.set(tabId, timer);
+        return;
+      }
+      if (!needsParkedSurface(tabId)) {
+        captureHoldWarmed.delete(tabId);
+        captureHoldCompositorFlushed.delete(tabId);
+      }
       if (disposed || needsParkedSurface(tabId)) return;
       attachViewsToCurrentWindow();
       // Drawn only for this capture: back to not drawing at all.
       if (startedHidden) {
-        const tab = tabs.find((entry) => entry.id === tabId);
         if (tab && tabIsDetachedAndUnused(tab)) stopDetachedTabDrawing(tab);
       }
     };
@@ -5512,6 +5595,8 @@ function createBuiltInBrowserWindowService(args: {
 
   /** Holds that started hidden and warmed the view (so the page already had frames). */
   const captureHoldWarmed = new Set<string>();
+  /** Holds that started hidden and already flushed a 1x1 compositor frame. */
+  const captureHoldCompositorFlushed = new Set<string>();
 
   /**
    * Bumped every time a tab's view is put in the window (attended or parked).
@@ -5598,11 +5683,32 @@ function createBuiltInBrowserWindowService(args: {
    * never had a surface — only after the warm has moved it to the real park
    * point. Nested calls on the same tab just add a reference.
    */
-  const withCaptureSurface = async <T>(tab: BrowserTabState, fn: () => Promise<T>): Promise<T> => {
+  const withCaptureSurface = async <T>(
+    tab: BrowserTabState,
+    fn: () => Promise<T>,
+    options?: { flushCompositor?: boolean },
+  ): Promise<T> => {
     const release = acquireCaptureHold(tab.id);
     try {
       await ensureTabThawed(tab);
       await waitForWarmToFinish(tab.id);
+      // A freshly parked or newly navigated hidden WebContentsView on
+      // Electron/macOS drops CDP mouse events until its compositor commits at
+      // least one frame. Flush a 1x1 frame once per wake or navigation so
+      // clicks/drags land on the very first action without a prior screenshot.
+      const needsFlush = options?.flushCompositor !== false
+        && !tabIsAttendedOnScreen(tab.id)
+        && !captureHoldCompositorFlushed.has(tab.id);
+      if (needsFlush) {
+        if (captureHoldStartedHidden.has(tab.id) && !captureHoldWarmed.has(tab.id)) {
+          await delay(HIDDEN_TAB_REPARK_SETTLE_MS);
+        }
+        if (!tab.webContents.isDestroyed() && typeof tab.webContents.capturePage === "function") {
+          await tab.webContents.capturePage({ x: 0, y: 0, width: 1, height: 1 }).catch(() => null);
+        }
+        captureHoldCompositorFlushed.add(tab.id);
+        captureHoldWarmed.add(tab.id);
+      }
       // Parking a recording-viewport tab refits it to scale 1; a capture taken
       // before that lands is the previous pane's shrunk page.
       await settleRecordingViewport(tab);
@@ -5759,6 +5865,7 @@ function createBuiltInBrowserWindowService(args: {
       bumpSurfaceEpoch(tab);
       if (lifecycleFrozenTabs.has(tab)) void ensureTabThawed(tab);
       const cameOnScreen = parkedTabIds.has(tab.id) || !win.contentView.children.includes(tab.view);
+      clearWarmCaptureSurfaceTimer(tab.id);
       recentlyAttendedUntil.delete(tab.id);
       parkedTabIds.delete(tab.id);
       if (!win.contentView.children.includes(tab.view)) {
@@ -7451,7 +7558,18 @@ function createBuiltInBrowserWindowService(args: {
     // A sign-in whose last tab just closed is still being wiped; a tab made in
     // it now would lose whatever it signs in to when the wipe lands.
     if (createNewTab && isolation) await isolatedSessions.whenReady(isolation);
-    const shouldActivate = createNewTab ? followNewTab(input) : input.openPanel === true || input.activate !== false || !activeTabId;
+    noteHumanChromeAction(input);
+    const isBackground = "background" in input && input.background === true;
+    const shouldActivate = (() => {
+      if (!activeTabId) return true;
+      if (isBackground) return false;
+      if (createNewTab) return followNewTab(input);
+      if (input.openPanel === true) return true;
+      if (visible && (input.chatSessionId || input.laneId) && (reuseOwnedTab || input.activate === false)) {
+        return !inspecting && Date.now() - lastBrowserInput > 5_000;
+      }
+      return input.activate !== false;
+    })();
     const targetTabBeforeNavigate = createNewTab ? null : existingTab ?? activeTab();
     const targetIsInspectTab = Boolean(inspecting && targetTabBeforeNavigate && targetTabBeforeNavigate.id === activeTabId);
     const nextActiveTabId = shouldActivate ? existingTab?.id ?? null : activeTabId;
@@ -7459,14 +7577,14 @@ function createBuiltInBrowserWindowService(args: {
     if (switchingTabs || targetIsInspectTab) {
       await stopInspectQuietly("built_in_browser.navigate_stop_inspect_failed");
     }
-    if (switchingTabs && (!createNewTab || followNewTab(input))) {
+    if (switchingTabs) {
       clearSelectionInternal();
     }
     let tab = createNewTab ? createTabState(isolation) : null;
     if (tab) {
       stampOpenedBy(tab, input);
       tabs = [...tabs, tab];
-      if (shouldActivate && followNewTab(input)) activeTabId = tab.id;
+      if (shouldActivate) activeTabId = tab.id;
     } else if (existingTab) {
       tab = existingTab;
       if (shouldActivate) activeTabId = tab.id;
@@ -7495,7 +7613,7 @@ function createBuiltInBrowserWindowService(args: {
     } else {
       await loadUrlSafely(wc, targetUrl);
     }
-    if (input.openPanel && (!createNewTab || tab.id === activeTabId)) {
+    if (input.openPanel && !isBackground && (!createNewTab || tab.id === activeTabId)) {
       requestOpenPanel({ url: targetUrl, tabId: tab.id, laneId: input.laneId, chatSessionId: input.chatSessionId });
     }
     emitStatus();
@@ -7518,6 +7636,7 @@ function createBuiltInBrowserWindowService(args: {
       "The agent requested a new tab at this browser origin.",
       { waitBudgetMs: BUILT_IN_BROWSER_APPROVAL_CALL_BUDGET_MS },
     );
+    noteHumanChromeAction(input);
     const willActivate = followNewTab(input);
     if (willActivate) {
       await stopInspectQuietly("built_in_browser.create_tab_stop_inspect_failed");
@@ -7582,8 +7701,11 @@ function createBuiltInBrowserWindowService(args: {
     const tab = tabs.find((entry) => entry.id === tabId);
     if (!tab) throw new AdeExpectedError(`Browser tab not found: ${tabId}`, "user");
     await prepareAgentReadTabAsync(tab, input, "The agent requested access to switch to this browser tab.");
-    if (!input.chatSessionId && !input.laneId) lastBrowserInput = Date.now();
+    noteHumanChromeAction(input);
     const wasDifferentTab = tab.id !== activeTabId;
+    if (!wasDifferentTab && !input.openPanel && !tab.sleeping) {
+      return scopeStatusForInput(getStatus(), input);
+    }
     if (wasDifferentTab) {
       await stopInspectQuietly("built_in_browser.switch_tab_stop_inspect_failed");
     }
@@ -7675,6 +7797,7 @@ function createBuiltInBrowserWindowService(args: {
       emptyMessage: "No active browser tab. Open a tab before reloading.",
       consentReason: "The agent requested access to reload this browser tab.",
     });
+    noteHumanChromeAction(input);
     reclaimTabForHumanNavigation(tab, input);
     armAgentNavigationGuard(tab, input);
     tab.webContents.reload();
@@ -7687,6 +7810,7 @@ function createBuiltInBrowserWindowService(args: {
       emptyMessage: "No active browser tab. Open a tab before navigating back.",
       consentReason: "The agent requested backward navigation in this browser tab.",
     });
+    noteHumanChromeAction(input);
     reclaimTabForHumanNavigation(tab, input);
     armAgentNavigationGuard(tab, input);
     const wc = tab.webContents;
@@ -7700,6 +7824,7 @@ function createBuiltInBrowserWindowService(args: {
       emptyMessage: "No active browser tab. Open a tab before navigating forward.",
       consentReason: "The agent requested forward navigation in this browser tab.",
     });
+    noteHumanChromeAction(input);
     reclaimTabForHumanNavigation(tab, input);
     armAgentNavigationGuard(tab, input);
     const wc = tab.webContents;
@@ -7741,6 +7866,7 @@ function createBuiltInBrowserWindowService(args: {
       emptyMessage: "No active browser tab. Open a tab before stopping a load.",
       consentReason: "The agent requested access to stop this browser tab.",
     });
+    noteHumanChromeAction(input);
     const wc = tab.webContents;
     if (wc.isLoading()) wc.stop();
     emitStatus();
@@ -7865,11 +7991,7 @@ function createBuiltInBrowserWindowService(args: {
         if (borrow && !held) {
           borrow.attachedHere = true;
         } else if (!held) {
-          try {
-            if (!wc.isDestroyed() && wc.debugger.isAttached()) wc.debugger.detach();
-          } catch {
-            // ignore debugger detach races
-          }
+          detachDebuggerNow(wc);
         }
       }
     }
@@ -7887,7 +8009,17 @@ function createBuiltInBrowserWindowService(args: {
     return withCaptureSurface(tab, async () => {
       const shot = await captureTabScreenshot(tab);
       const metrics = await evaluateInTab(cdpEvaluateDeps, tab.webContents, viewportMetrics, "Viewport unavailable.").catch(() => null);
-      return { ...shot, ...webGeometry(metrics, shot.width) };
+      const geom = webGeometry(
+        {
+          ...(isRecord(metrics) ? metrics : {}),
+          zoomFactor: tabZoomFactor(tab),
+        },
+        shot.width,
+      );
+      if (typeof geom.screenshotScale === "number" && geom.screenshotScale > 0) {
+        lastScreenshotScaleByTab.set(tab, geom.screenshotScale);
+      }
+      return { ...shot, ...geom };
     });
   }
 
@@ -7989,6 +8121,7 @@ function createBuiltInBrowserWindowService(args: {
   };
 
   async function waitForObservationPaint(tab: BrowserTabState): Promise<void> {
+    if (typeof tab.webContents.executeJavaScriptInIsolatedWorld !== "function") return;
     await withTimeout(tab.webContents.executeJavaScriptInIsolatedWorld(DEMO_VIEWPORT_ISOLATED_WORLD_ID, [{
       code: "new Promise(done => requestAnimationFrame(() => requestAnimationFrame(() => done(true))))",
     }]), 500, "Observation paint timed out").catch((error) => {
@@ -8007,15 +8140,16 @@ function createBuiltInBrowserWindowService(args: {
     const resumeFrames = tabIsDetachedAndUnused(tab);
     const capture = input.includeScreenshot !== false || input.requireScreenshot || input.includeElementMap || input.includeDataUrl || input.includeDom === false;
     const readObservation = async () => {
-      if (!capture && resumeFrames && !tab.webContents.isDestroyed()) {
+      if (!capture && resumeFrames && !captureHoldCompositorFlushed.has(tab.id) && !tab.webContents.isDestroyed()) {
         await waitForObservationPaint(tab);
       }
-      const before = await readPageGuard(tab, input);
+      const wantsBatchGuard = "batchGuard" in input;
+      const before = capture && wantsBatchGuard ? await readPageGuard(tab, input) : undefined;
       let shot: BuiltInBrowserScreenshot | null = null;
       let unavailable: string | null = null;
       if (capture) {
         try {
-          shot = await captureScreenshot({ tabId: tab.id });
+          shot = await captureTabScreenshot(tab);
         } catch (error) {
           // A DOM observation with no image is still useful to an agent, and a
           // wait or action whose follow-up observation cannot capture has still
@@ -8029,15 +8163,16 @@ function createBuiltInBrowserWindowService(args: {
         }
       }
       const effectTracker = actionEffectTrackers.get(tab)?.tracker ?? null;
-      const snapshot = input.includeDom === false
-        ? null
-        : await readDomSnapshot(tab.webContents, input, effectTracker).catch((error) => {
+      const domRead = input.includeDom === false
+        ? { snapshot: null, viewportMetrics: null, pageGuard: undefined }
+        : await readDomSnapshotWithMetrics(tab.webContents, input, effectTracker, wantsBatchGuard).catch((error) => {
             if (!shot) throw new Error(`Browser DOM unavailable: ${error instanceof Error ? error.message : String(error)}`);
             logger()?.debug("built_in_browser.observe_dom_failed", {
               err: error instanceof Error ? error.message : String(error),
             });
-            return null;
+            return { snapshot: null, viewportMetrics: null, pageGuard: undefined };
           });
+      const snapshot = domRead.snapshot;
       if (!shot && !snapshot && input.includeDom !== false) throw new Error("Browser DOM unavailable: no snapshot returned.");
       // No base screenshot means no surface; the map capture would only spend
       // another timeout learning the same thing.
@@ -8049,11 +8184,20 @@ function createBuiltInBrowserWindowService(args: {
             return null;
           })
         : null;
-      return { before, screenshot: shot, screenshotUnavailable: unavailable, dom: snapshot, elementMapScreenshot: mapShot };
+      return {
+        before,
+        domPageGuard: domRead.pageGuard,
+        screenshot: shot,
+        screenshotUnavailable: unavailable,
+        dom: snapshot,
+        domViewportMetrics: domRead.viewportMetrics,
+        elementMapScreenshot: mapShot,
+      };
     };
-    const { before, screenshot, screenshotUnavailable, dom, elementMapScreenshot } = capture || resumeFrames
-      ? await withCaptureSurface(tab, readObservation)
-      : await ensureTabThawed(tab).then(readObservation);
+    const runRead = () => withTemporaryDebugger(tab.webContents, readObservation, { keepWarmMs: CDP_WARM_IDLE_MS });
+    const { before, domPageGuard, screenshot, screenshotUnavailable, dom, domViewportMetrics, elementMapScreenshot } = capture || resumeFrames
+      ? await withCaptureSurface(tab, runRead, { flushCompositor: capture })
+      : await ensureTabThawed(tab).then(runRead);
     const diagnostics = input.includeDiagnostics === false ? null : snapshotDiagnostics(tab);
     const observation = await writeObservation(
       tab,
@@ -8064,8 +8208,11 @@ function createBuiltInBrowserWindowService(args: {
       diagnostics,
       sessionEntry?.id ?? null,
       screenshotUnavailable,
+      domViewportMetrics,
     );
-    const guard = await readPageGuard(tab, input, before);
+    const guard = domPageGuard !== undefined
+      ? validatePageGuardValue(input, domPageGuard, before)
+      : await readPageGuard(tab, input, before);
     if (guard) Object.assign(observation, { batchGuard: guard });
     touchSession(sessionEntry, { lastObservationId: observation.id });
     return observation;
@@ -8112,12 +8259,18 @@ function createBuiltInBrowserWindowService(args: {
     const tab = targetTabFromInput(input, "No active browser tab. Open a tab before clicking.");
     return runTracedAgentAction(tab, "click", input, async () => {
       const wc = tab.webContents;
-      const { x, y, element } = await resolveClickTarget(tab, input);
+      const { x, y, element, hasIframes } = await resolveClickTarget(tab, input);
       await noteDemoAction(tab, input, "click", { point: { x, y }, element, label: demoElementLabel(element) });
       const button = normalizeMouseButton(input.button);
       const clickCount = normalizeClickCount(input.clickCount);
+      // When the target was resolved directly inside the main/same-origin DOM
+      // (and is not itself an iframe), `elementFromPoint` already proved the
+      // point hits this renderer — skipping the 3-command cross-site frame probe.
+      const mayNeedCrossSiteFrame = element
+        ? (element.tagName === "iframe" || element.tagName === "frame")
+        : hasIframes !== false;
       await withTemporaryDebugger(wc, async () => {
-        if (await clickInCrossSiteFrameAt(tab, { x, y }, { button, clickCount }, input)) return;
+        if (mayNeedCrossSiteFrame && await clickInCrossSiteFrameAt(tab, { x, y }, { button, clickCount }, input)) return;
         await checkDispatch(tab, input);
         await dispatchPageMouseEvent(tab, {
           type: "mousePressed",
@@ -8151,21 +8304,33 @@ function createBuiltInBrowserWindowService(args: {
     tab: BrowserTabState,
     text: string,
     typing: ReturnType<typeof demoTypingPlan> | null,
-    options: { followFocusIntoFrames?: boolean; input?: object } = {},
+    options: { followFocusIntoFrames?: boolean; skipFrameRoute?: boolean; input?: object } = {},
   ): Promise<void> {
     const wc = tab.webContents;
     await withTemporaryDebugger(wc, () => {
-      const type = (sessionId: string | undefined) =>
-        typeDemoText(text, typing, async (piece) => {
-          if (options.followFocusIntoFrames) {
+      const type = async (sessionId: string | undefined) => {
+        if (options.followFocusIntoFrames) {
+          if (options.input) await checkDispatch(tab, options.input);
+          const outcome = await sendDebuggerCommand<{ result?: { value?: unknown } }>(wc, "Runtime.evaluate",
+            { expression: checkAndSetStructuredInputValueExpression(text), returnByValue: true, silent: true }, sessionId);
+          if (outcome.result?.value === "applied") return;
+          requireEditingFocus(outcome.result?.value === "insert_text");
+        }
+        let firstChunk = true;
+        await typeDemoText(text, typing, async (piece) => {
+          if (!firstChunk && options.followFocusIntoFrames) {
             const focus = await sendDebuggerCommand<{ result?: { value?: unknown } }>(wc, "Runtime.evaluate",
               { expression: editableFocus, returnByValue: true, silent: true }, sessionId);
             requireEditingFocus(focus.result?.value);
           }
           if (options.input) await checkDispatch(tab, options.input);
+          firstChunk = false;
           return sendDebuggerCommand(wc, "Input.insertText", { text: piece }, sessionId);
         });
-      return options.followFocusIntoFrames ? focusedFrameInput.withInputSession(wc, type, true) : type(undefined);
+      };
+      return options.followFocusIntoFrames && !options.skipFrameRoute
+        ? focusedFrameInput.withInputSession(wc, type, true)
+        : type(undefined);
     });
   }
 
@@ -8191,6 +8356,11 @@ function createBuiltInBrowserWindowService(args: {
       if (!key) throw new Error("Key is required.");
       // Parsed before any side effect, so a refused key records nothing.
       const events = keyEventsForAgentInput(key);
+      if (isWindowCloseKeyEvents(events) && input.force !== true) {
+        throw new Error(
+          `Refusing to dispatch close-tab/window shortcut (${key}) via keystroke. Use \`${BRAND.CLI} browser close --tab ${tab.id}\` to close a browser tab safely.`,
+        );
+      }
       let element: BuiltInBrowserElementSnapshot | null = null;
       if (hasElementTarget(input)) {
         element = await focusElementTarget(tab, input, { select: false });
@@ -8329,10 +8499,21 @@ function createBuiltInBrowserWindowService(args: {
         ? input.value
         : (typeof input.text === "string" ? input.text : null);
       if (text == null) throw new Error("Fill text is required.");
-      const element = await focusElementTarget(tab, input, { select: true, clear: true });
+      // Legacy callers may pass the fill payload in `input.text` alongside a
+      // selector/handle/testId/elementIndex; strip `text` from the locator so
+      // `findByText` never searches for the value being typed inside the field.
+      const hasNonTextTarget = Boolean(input.handle || input.selector || input.testId || input.elementIndex != null);
+      const locatorInput = typeof input.value !== "string" && hasNonTextTarget
+        ? { ...input, text: undefined }
+        : input;
+      const element = await focusElementTarget(tab, locatorInput, { select: true, clear: true });
       const typing = demoTypingPlan(text);
       const recording = await noteDemoAction(tab, input, "type", { element, label: demoTypedLabel(text, element), seconds: typing.seconds });
-      await insertTextForAction(tab, text, recording ? typing : null, { followFocusIntoFrames: true, input });
+      await insertTextForAction(tab, text, recording ? typing : null, {
+        followFocusIntoFrames: true,
+        skipFrameRoute: element.tagName !== "iframe" && element.tagName !== "frame",
+        input,
+      });
       emitStatus();
       return actionResult(tab, input);
     });
@@ -8589,6 +8770,37 @@ function createBuiltInBrowserWindowService(args: {
     });
   }
 
+  async function settle(input: BuiltInBrowserSettleArgs = {}): Promise<BuiltInBrowserSettleResult> {
+    const tab = targetTabFromInput(input, "No active browser tab. Open a tab before settling.");
+    let metrics: Awaited<ReturnType<typeof settleDomPage>> | null = null;
+    const actionRes = await runTracedAgentAction(tab, "settle", { ...input, waitAfterMs: 0 }, async () => {
+      metrics = await settleDomPage(
+        (source) => evaluateInTab(cdpEvaluateDeps, tab.webContents, source, "Browser settle evaluation failed."),
+        {
+          quietMs: input.quietMs,
+          timeoutMs: input.timeoutMs,
+          ignoreNetwork: input.ignoreNetwork,
+          isHostBusy: () => !tab.webContents.isDestroyed() && (tab.webContents.isLoading() || inFlightNetworkRequestCount(tab) > 0),
+        },
+      );
+      emitStatus();
+      return actionResult(tab, { ...input, waitAfterMs: 0 });
+    });
+    const resolvedMetrics = metrics ?? {
+      settled: false,
+      reason: "context_destroyed" as const,
+      elapsedMs: 0,
+      quietMs: 120,
+      mutationCount: 0,
+      pendingNetworkCount: 0,
+      framesPainted: 0,
+    };
+    return {
+      ...actionRes,
+      ...resolvedMetrics,
+    };
+  }
+
   /* ── Per-tab CDP holds ─────────────────────────────────────────────────── */
 
   // Page actions attach the debugger only for the duration of one command
@@ -8613,6 +8825,8 @@ function createBuiltInBrowserWindowService(args: {
       tab.networkLogPending.clear();
       tab.debuggerHolds.clear();
       removeTabCdpListener(tab);
+      clearWarmDebuggerTimer(tab.webContents);
+      resetRuntimeEnabledForWebContents(tab.webContents);
       logger()?.debug("built_in_browser.tab_debugger_detached", { tabId: tab.id, reason });
       if (hadNetworkLogging && !disposed) scheduleStatusEmit();
     };
@@ -8674,13 +8888,7 @@ function createBuiltInBrowserWindowService(args: {
       borrow.attachedHere = true;
       return;
     }
-    try {
-      if (!tab.webContents.isDestroyed() && tab.webContents.debugger.isAttached()) {
-        tab.webContents.debugger.detach();
-      }
-    } catch {
-      // ignore debugger detach races
-    }
+    detachDebuggerNow(tab.webContents);
   };
 
   const teardownTabCapabilities = (tab: BrowserTabState): void => {
@@ -8700,6 +8908,10 @@ function createBuiltInBrowserWindowService(args: {
     // Outstanding releases become no-ops against a missing entry; nothing is
     // left to park for a tab that no longer exists.
     captureHoldCounts.delete(tab.id);
+    clearWarmCaptureSurfaceTimer(tab.id);
+    captureHoldWarmed.delete(tab.id);
+    captureHoldCompositorFlushed.delete(tab.id);
+    recentObservationsByTab.delete(tab.id);
     resolveWarmWaiters(tab.id);
     tab.networkLoggingEnabled = false;
     tab.pendingNetworkRequests.clear();
@@ -8707,13 +8919,7 @@ function createBuiltInBrowserWindowService(args: {
     tab.networkLogPending.clear();
     tab.debuggerHolds.clear();
     removeTabCdpListener(tab);
-    try {
-      if (!tab.webContents.isDestroyed() && tab.webContents.debugger.isAttached()) {
-        tab.webContents.debugger.detach();
-      }
-    } catch {
-      // ignore debugger detach races
-    }
+    detachDebuggerNow(tab.webContents);
   };
 
   async function selectPoint(input: BuiltInBrowserSelectPointArgs): Promise<BuiltInBrowserSelectResult> {
@@ -8789,6 +8995,8 @@ function createBuiltInBrowserWindowService(args: {
     tabActivityTimers.clear();
     for (const timer of chatIdleTimers.values()) clearTimeout(timer);
     chatIdleTimers.clear();
+    for (const timer of warmDebuggerTimers.values()) clearTimeout(timer);
+    warmDebuggerTimers.clear();
     tabCapabilities.stopRemoteWatches();
     clearInterval(staleSweepTimer);
     if (recentlyAttendedTimer) clearTimeout(recentlyAttendedTimer);
@@ -8814,6 +9022,9 @@ function createBuiltInBrowserWindowService(args: {
     }
     unregisterWindowWatchers();
     clearWarmingTimers();
+    clearWarmCaptureSurfaceTimers();
+    recentObservationsByTab.clear();
+    knownObservationDirs.clear();
     panelRectSettler.dispose();
     tabCapabilities.dispose();
     removeBrowserDownloadListener();
@@ -8905,14 +9116,52 @@ function createBuiltInBrowserWindowService(args: {
     }
   };
 
+  /** Keep CDP warm briefly after agent calls so sequential actions skip attach/detach churn. */
+  const CDP_WARM_IDLE_MS = 3_000;
+  const recentObservationsByTab = new Map<string, Map<string, BuiltInBrowserObservation>>();
+  const knownObservationDirs = new Set<string>();
   /** Overlapping `withTemporaryDebugger` calls per page; an entry lives only while one runs. */
-  const temporaryDebuggerBorrows = new WeakMap<WebContents, { depth: number; attachedHere: boolean }>();
+  const temporaryDebuggerBorrows = new WeakMap<WebContents, { depth: number; attachedHere: boolean; keepWarmMs: number }>();
+  const warmDebuggerTimers = new Map<WebContents, ReturnType<typeof setTimeout>>();
+  const lastScreenshotScaleByTab = new WeakMap<BrowserTabState, number>();
+
+  const tabZoomFactor = (tab: BrowserTabState): number => {
+    try {
+      if (!tab.webContents.isDestroyed() && typeof tab.webContents.getZoomFactor === "function") {
+        const z = tab.webContents.getZoomFactor();
+        if (typeof z === "number" && Number.isFinite(z) && z > 0) return z;
+      }
+    } catch {
+      // fall back to tracked tab zoom factor
+    }
+    return tab.zoomFactor;
+  };
+
+  const clearWarmDebuggerTimer = (wc: WebContents): void => {
+    const timer = warmDebuggerTimers.get(wc);
+    if (timer) {
+      clearTimeout(timer);
+      warmDebuggerTimers.delete(wc);
+    }
+  };
+
+  const detachDebuggerNow = (wc: WebContents): void => {
+    clearWarmDebuggerTimer(wc);
+    resetRuntimeEnabledForWebContents(wc);
+    try {
+      if (!wc.isDestroyed() && wc.debugger.isAttached()) wc.debugger.detach();
+    } catch {
+      // ignore debugger detach races
+    }
+  };
 
   const ensureDebuggerAttached = async (
     wc: WebContents,
     owner: "inspect" | "screenshot" | "hold",
   ): Promise<boolean> => {
+    clearWarmDebuggerTimer(wc);
     if (wc.debugger.isAttached()) return false;
+    resetRuntimeEnabledForWebContents(wc);
     wc.debugger.attach("1.3");
     if (owner === "inspect") debuggerAttachedForInspect = true;
     return true;
@@ -8929,11 +9178,7 @@ function createBuiltInBrowserWindowService(args: {
       borrow.attachedHere = true;
       return;
     }
-    try {
-      if (!wc.isDestroyed() && wc.debugger.isAttached()) wc.debugger.detach();
-    } catch {
-      // ignore debugger detach races
-    }
+    detachDebuggerNow(wc);
   };
 
   const sendDebuggerCommand = async <T = unknown>(
@@ -9156,12 +9401,18 @@ function createBuiltInBrowserWindowService(args: {
       throw new Error("Browser screenshot capture returned an empty image.");
     }
     const dataUrl = image.toDataURL();
-    const size = image.getSize();
+    const pngBase64 = dataUrl.startsWith("data:image/png;base64,")
+      ? dataUrl.slice("data:image/png;base64,".length)
+      : null;
+    const pngSize = pngBase64 ? base64ImageDimensions(pngBase64) : null;
+    const dipSize = image.getSize();
+    const width = pngSize?.width && pngSize.width > 0 ? pngSize.width : dipSize.width;
+    const height = pngSize?.height && pngSize.height > 0 ? pngSize.height : dipSize.height;
     return {
       shot: {
         capturedAt: new Date().toISOString(),
-        width: size.width,
-        height: size.height,
+        width,
+        height,
         dataUrl,
       },
       image,
@@ -9181,7 +9432,8 @@ function createBuiltInBrowserWindowService(args: {
     }
     const dataUrl = `data:image/png;base64,${result.data}`;
     const image = nativeImage.createFromDataURL(dataUrl);
-    const size = image.getSize();
+    const pngSize = base64ImageDimensions(result.data);
+    const size = pngSize?.width && pngSize.height ? pngSize : image.getSize();
     return {
       shot: {
         capturedAt: new Date().toISOString(),
@@ -9238,14 +9490,22 @@ function createBuiltInBrowserWindowService(args: {
   const withTemporaryDebugger = async <T>(
     wc: WebContents,
     fn: () => Promise<T>,
+    options?: { keepWarmMs?: number },
   ): Promise<T> => {
+    const hadWarmTimer = warmDebuggerTimers.has(wc);
+    clearWarmDebuggerTimer(wc);
     let borrow = temporaryDebuggerBorrows.get(wc);
     if (!borrow) {
       // Synchronous, so a second caller in the same tick joins this borrow.
-      const attachedHere = !wc.debugger.isAttached();
-      if (attachedHere) wc.debugger.attach("1.3");
-      borrow = { depth: 0, attachedHere };
+      const attachedHere = hadWarmTimer || !wc.debugger.isAttached();
+      if (!wc.debugger.isAttached()) {
+        resetRuntimeEnabledForWebContents(wc);
+        wc.debugger.attach("1.3");
+      }
+      borrow = { depth: 0, attachedHere, keepWarmMs: options?.keepWarmMs ?? 0 };
       temporaryDebuggerBorrows.set(wc, borrow);
+    } else if (options?.keepWarmMs && options.keepWarmMs > borrow.keepWarmMs) {
+      borrow.keepWarmMs = options.keepWarmMs;
     }
     borrow.depth += 1;
     try {
@@ -9257,10 +9517,19 @@ function createBuiltInBrowserWindowService(args: {
         const held = (tabForWebContents(wc)?.debuggerHolds.size ?? 0) > 0;
         const inspectedHere = inspecting && inspectListenerWebContents === wc;
         if (borrow.attachedHere && !inspectedHere && !held) {
-          try {
-            if (!wc.isDestroyed() && wc.debugger.isAttached()) wc.debugger.detach();
-          } catch {
-            // ignore debugger detach races
+          if (borrow.keepWarmMs > 0 && !disposed && !wc.isDestroyed()) {
+            const timer = setTimeout(() => {
+              warmDebuggerTimers.delete(wc);
+              const stillHeld = (tabForWebContents(wc)?.debuggerHolds.size ?? 0) > 0;
+              const stillInspected = inspecting && inspectListenerWebContents === wc;
+              if (!temporaryDebuggerBorrows.has(wc) && !stillHeld && !stillInspected) {
+                detachDebuggerNow(wc);
+              }
+            }, borrow.keepWarmMs);
+            timer.unref?.();
+            warmDebuggerTimers.set(wc, timer);
+          } else {
+            detachDebuggerNow(wc);
           }
         }
       }
@@ -9268,6 +9537,51 @@ function createBuiltInBrowserWindowService(args: {
   };
 
   const cdpEvaluateDeps = { sendDebuggerCommand, withTemporaryDebugger };
+
+  const normalizeElementWithContext = (value: unknown): BuiltInBrowserElementSnapshot | null => {
+    const normalized = normalizeElementSnapshot(value);
+    if (!normalized) return null;
+    const raw = isRecord(value) ? value : {};
+    const context = stringOrNull(raw.context);
+    const editable = raw.editable === true ? true : undefined;
+    const rawOptions = Array.isArray(raw.options) ? raw.options : null;
+    const options = rawOptions
+      ? rawOptions
+          .filter((opt): opt is Record<string, unknown> => isRecord(opt))
+          .slice(0, 24)
+          .map((opt) => ({
+            value: typeof opt.value === "string" ? opt.value.slice(0, 80) : "",
+            label: typeof opt.label === "string" ? opt.label.slice(0, 80) : "",
+          }))
+          .filter((opt) => opt.value.length > 0 || opt.label.length > 0)
+      : undefined;
+    return {
+      ...normalized,
+      ...(context ? { context } : {}),
+      ...(editable ? { editable } : {}),
+      ...(options && options.length > 0 ? { options } : {}),
+    };
+  };
+
+  const normalizeDomWithContext = (value: unknown): BuiltInBrowserDomSnapshot | null => {
+    const normalized = normalizeDomSnapshot(value);
+    if (!normalized) return null;
+    const raw = isRecord(value) ? value : {};
+    const rawElements = Array.isArray(raw.elements) ? raw.elements : null;
+    const elements = rawElements
+      ? rawElements
+          .map(normalizeElementWithContext)
+          .filter((entry): entry is BuiltInBrowserElementSnapshot => Boolean(entry))
+      : normalized.elements;
+    const timeOrigin = typeof raw.timeOrigin === "number" && Number.isFinite(raw.timeOrigin)
+      ? raw.timeOrigin
+      : undefined;
+    return {
+      ...normalized,
+      elements,
+      ...(timeOrigin !== undefined ? { timeOrigin } : {}),
+    };
+  };
 
   const evaluateBrowserDom = (wc: WebContents, payload: Record<string, unknown>): Promise<unknown> =>
     evaluateInTab(
@@ -9289,17 +9603,28 @@ function createBuiltInBrowserWindowService(args: {
     );
   };
 
-  const readDomSnapshot = async (
+  const readDomSnapshotWithMetrics = async (
     wc: WebContents,
     input: BuiltInBrowserObservationArgs,
     tracker: AgentActionEffectTracker | null = null,
-  ): Promise<BuiltInBrowserDomSnapshot | null> => {
+    includePageGuard = false,
+  ): Promise<{
+    snapshot: BuiltInBrowserDomSnapshot | null;
+    viewportMetrics: Record<string, unknown> | null;
+    pageGuard?: unknown;
+  }> => {
     const result = await evaluateBrowserDom(wc, {
       maxElements: normalizeObservationMaxElements(input.maxElements),
+      ...(includePageGuard ? { includePageGuard: true } : {}),
       ...(tracker?.inputProbeSalt ? { inputProbeSalt: tracker.inputProbeSalt } : {}),
     });
     if (tracker) noteAgentActionAfterInputState(tracker, result);
-    return normalizeDomSnapshot(isRecord(result) ? result.snapshot : null);
+    const record = isRecord(result) ? result : {};
+    return {
+      snapshot: normalizeDomWithContext(record.snapshot),
+      viewportMetrics: isRecord(record.viewportMetrics) ? record.viewportMetrics : null,
+      ...(includePageGuard ? { pageGuard: record.pageGuard } : {}),
+    };
   };
 
   /**
@@ -9353,18 +9678,44 @@ function createBuiltInBrowserWindowService(args: {
       return true;
     });
 
+  const screenshotCoordinateScale = async (tab: BrowserTabState): Promise<number> => {
+    const cached = lastScreenshotScaleByTab.get(tab);
+    if (typeof cached === "number" && Number.isFinite(cached) && cached > 0) return cached;
+    const metrics = await evaluateInTab(cdpEvaluateDeps, tab.webContents, viewportMetrics, "Viewport unavailable.").catch(() => null);
+    const dpr = isRecord(metrics) && typeof metrics.devicePixelRatio === "number" && metrics.devicePixelRatio > 0
+      ? metrics.devicePixelRatio
+      : null;
+    return dpr ?? 1;
+  };
+
+  const normalizeBrowserPoint = async (
+    tab: BrowserTabState,
+    x: number,
+    y: number,
+    coordinateSpace: unknown,
+  ): Promise<{ x: number; y: number }> => {
+    if (coordinateSpace === "screenshot") {
+      const scale = await screenshotCoordinateScale(tab);
+      return { x: normalizeDimension(x / scale), y: normalizeDimension(y / scale) };
+    }
+    return { x: normalizeDimension(x), y: normalizeDimension(y) };
+  };
+
   const resolveClickTarget = async (
     tab: BrowserTabState,
-    input: Pick<BuiltInBrowserClickArgs, "selector" | "text" | "testId" | "elementIndex" | "handle" | "x" | "y" | "maxElements">,
-  ): Promise<{ x: number; y: number; element: BuiltInBrowserElementSnapshot | null }> => {
+    input: Pick<BuiltInBrowserClickArgs, "selector" | "text" | "testId" | "elementIndex" | "handle" | "x" | "y" | "maxElements"> & {
+      coordinateSpace?: "viewport" | "screenshot" | null;
+    },
+  ): Promise<{ x: number; y: number; element: BuiltInBrowserElementSnapshot | null; hasIframes?: boolean }> => {
     const x = optionalFiniteNumber(input.x);
     const y = optionalFiniteNumber(input.y);
     if (x != null || y != null) {
       if (x == null || y == null) {
         throw new Error("Browser click requires both x and y when using coordinates.");
       }
-      await captureActionBaseline(tab, input);
-      return { x: normalizeDimension(x), y: normalizeDimension(y), element: null };
+      const baselineHasIframes = await captureActionBaseline(tab, input);
+      const point = await normalizeBrowserPoint(tab, x, y, input.coordinateSpace);
+      return { x: point.x, y: point.y, element: null, hasIframes: baselineHasIframes };
     }
 
     if (!hasElementTarget(input)) {
@@ -9376,17 +9727,24 @@ function createBuiltInBrowserWindowService(args: {
     const result = await evaluateBrowserDom(tab.webContents, {
       maxElements: normalizeObservationMaxElements(input.maxElements),
       locate,
-      pointer: Boolean(observed),
+      pointer: true,
       ...(tracker?.inputProbeSalt ? { inputProbeSalt: tracker.inputProbeSalt } : {}),
     });
     const record = isRecord(result) ? result : {};
     const error = stringOrNull(record.error);
     if (error) throw new Error(error);
-    const target = normalizeElementSnapshot(record.target);
+    const target = normalizeElementWithContext(record.target);
     if (!target) {
       throw new Error("No matching browser element was found for click.");
     }
-    checkObservedPointerTarget(observed, target, record.targetReachable);
+    const snapshotRecord = isRecord(record.snapshot) ? record.snapshot : {};
+    verifyAgentElementTarget(observed, target, {
+      pointer: true,
+      reachable: record.targetReachable,
+      blocker: stringOrNull(record.targetBlocker),
+      currentUrl: stringOrNull(snapshotRecord.url),
+      currentTimeOrigin: typeof snapshotRecord.timeOrigin === "number" ? snapshotRecord.timeOrigin : null,
+    });
     if (target.disabled) throw new Error("Matching browser element is disabled.");
     noteAgentActionBaseline(tracker, record);
     noteAgentActionResolved(tracker, target, input.handle);
@@ -9394,6 +9752,7 @@ function createBuiltInBrowserWindowService(args: {
       x: normalizeDimension(target.center.x),
       y: normalizeDimension(target.center.y),
       element: target,
+      hasIframes: record.hasIframes === true,
     };
   };
 
@@ -9406,8 +9765,9 @@ function createBuiltInBrowserWindowService(args: {
       throw new Error("Browser element target requires selector, text, testId, elementIndex, or handle.");
     }
     const tracker = actionEffectTrackers.get(tab)?.tracker;
-    const { locate } = await elementLocatorForInput(tab, input);
+    const { locate, observed } = await elementLocatorForInput(tab, input);
     await checkDispatch(tab, input);
+    const expectedTarget = observedTargetBindingForCollector(observed);
     const result = await evaluateBrowserDom(tab.webContents, {
       maxElements: normalizeObservationMaxElements(input.maxElements),
       focus: true,
@@ -9415,13 +9775,21 @@ function createBuiltInBrowserWindowService(args: {
       clear: options.clear === true,
       editableRequired: options.clear === true,
       locate,
+      ...(expectedTarget ? { expectedTarget } : {}),
       ...(tracker?.inputProbeSalt ? { inputProbeSalt: tracker.inputProbeSalt } : {}),
     });
     const record = isRecord(result) ? result : {};
     const error = stringOrNull(record.error);
     if (error) throw new Error(error);
-    const target = normalizeElementSnapshot(record.target);
+    const target = normalizeElementWithContext(record.target);
     if (!target) throw new Error("No matching browser element was found.");
+    const verifiedTarget = normalizeElementWithContext(record.preClearTarget) ?? target;
+    const snapshotRecord = isRecord(record.snapshot) ? record.snapshot : {};
+    verifyAgentElementTarget(observed, verifiedTarget, {
+      pointer: false,
+      currentUrl: stringOrNull(snapshotRecord.url),
+      currentTimeOrigin: typeof snapshotRecord.timeOrigin === "number" ? snapshotRecord.timeOrigin : null,
+    });
     if (target.disabled) throw new Error("Matching browser element is disabled.");
     noteAgentActionBaseline(tracker, record);
     noteAgentActionResolved(tracker, target, input.handle);
@@ -9433,37 +9801,42 @@ function createBuiltInBrowserWindowService(args: {
     input: BuiltInBrowserWaitArgs,
   ): Promise<void> => {
     const timeoutMs = normalizeBrowserWaitTimeoutMs(input.timeoutMs);
-    const deadline = Date.now() + timeoutMs;
+    const startedAt = Date.now();
+    const deadline = startedAt + timeoutMs;
     let lastError: string | null = null;
-    do {
-      try {
-        const matched = await browserWaitConditionMatched(tab, input);
-        if (matched) return;
-        // Only a check that is still failing at the deadline is an error.
-        lastError = null;
-      } catch (error) {
-        lastError = error instanceof Error ? error.message : String(error);
-      }
-      const remainingMs = deadline - Date.now();
-      if (remainingMs <= 0) break;
-      await waitForTabActivity(tab, browserWaitWakeTimeoutMs(tab, input, remainingMs));
-    } while (Date.now() < deadline);
-    // A condition that never came true is the agent's answer; a check that kept failing is not.
-    if (lastError) throw new Error(lastError);
-    throw new AdeExpectedError(`Timed out waiting for browser condition after ${timeoutMs}ms.`, "user");
+    await withTemporaryDebugger(tab.webContents, async () => {
+      do {
+        try {
+          const matched = await browserWaitConditionMatched(tab, input);
+          if (matched) return;
+          // Only a check that is still failing at the deadline is an error.
+          lastError = null;
+        } catch (error) {
+          lastError = error instanceof Error ? error.message : String(error);
+        }
+        const now = Date.now();
+        const remainingMs = deadline - now;
+        if (remainingMs <= 0) break;
+        await waitForTabActivity(tab, browserWaitWakeTimeoutMs(tab, input, remainingMs, now - startedAt));
+      } while (Date.now() < deadline);
+      // A condition that never came true is the agent's answer; a check that kept failing is not.
+      if (lastError) throw new Error(lastError);
+      throw new AdeExpectedError(`Timed out waiting for browser condition after ${timeoutMs}ms.`, "user");
+    }, { keepWarmMs: CDP_WARM_IDLE_MS });
   };
 
   const browserWaitWakeTimeoutMs = (
     tab: BrowserTabState,
     input: BuiltInBrowserWaitArgs,
     remainingMs: number,
+    elapsedMs = 0,
   ): number => {
     const loadState = normalizeLoadState(input.loadState);
     if (loadState === "network-idle" && !tab.webContents.isLoading() && inFlightNetworkRequestCount(tab) === 0) {
       const idleRemainingMs = normalizeBrowserNetworkIdleMs(input.networkIdleMs) - (Date.now() - tab.lastNetworkActivityAtMs);
       if (idleRemainingMs > 0) return Math.max(1, Math.min(remainingMs, idleRemainingMs));
     }
-    return Math.min(remainingMs, 1_000);
+    return Math.min(remainingMs, agentWaitPollIntervalMs(elapsedMs));
   };
 
   const browserWaitConditionMatched = async (
@@ -9491,10 +9864,11 @@ function createBuiltInBrowserWindowService(args: {
     if (hasElementTarget(input)) {
       const result = await evaluateBrowserDom(tab.webContents, {
         maxElements: normalizeObservationMaxElements(input.maxElements),
+        allowAmbiguousText: true,
         locate: (await elementLocatorForInput(tab, input)).locate,
       });
       const record = isRecord(result) ? result : {};
-      const target = normalizeElementSnapshot(record.target);
+      const target = normalizeElementWithContext(record.target);
       return Boolean(target && !target.disabled);
     }
     return true;
@@ -9506,30 +9880,38 @@ function createBuiltInBrowserWindowService(args: {
     return stringOrNull(record.readyState);
   };
 
-  const elementLocatorForInput = (
+  const elementLocatorForInput = async (
     tab: BrowserTabState,
     input: BuiltInBrowserElementTargetInput,
-  ) =>
-    resolveAgentElementLocator(input, (handle) =>
-      readObservationElementHandle(tab, handle));
+  ): Promise<{ locate: Record<string, unknown>; observed: ObservedHandleBinding | null }> => {
+    let binding: ObservedHandleBinding | null = null;
+    const resolved = await resolveAgentElementLocator(input, async (handle) => {
+      binding = await readObservationElementHandle(tab, handle);
+      return binding.element;
+    });
+    return { locate: resolved.locate, observed: resolved.observed ? binding : null };
+  };
 
   const readObservationElementHandle = async (
     tab: BrowserTabState,
     handle: string,
-  ): Promise<BuiltInBrowserElementSnapshot> => {
+  ): Promise<ObservedHandleBinding> => {
     const parsed = parseObservationElementHandle(handle);
     if (!parsed) {
       throw new Error("Browser element handle must look like obs-...:e:<index>.");
     }
-    const jsonPath = path.join(
-      observationDirectory(tab),
-      `${sanitizeObservationPathSegment(parsed.observationId)}.json`,
-    );
-    let parsedObservation: unknown;
-    try {
-      parsedObservation = JSON.parse(await fs.readFile(jsonPath, "utf8"));
-    } catch {
-      throw new Error("Browser element handle expired or was pruned from scratch observations.");
+    const cached = recentObservationsByTab.get(tab.id)?.get(parsed.observationId);
+    let parsedObservation: unknown = cached;
+    if (!parsedObservation) {
+      const jsonPath = path.join(
+        observationDirectory(tab),
+        `${sanitizeObservationPathSegment(parsed.observationId)}.json`,
+      );
+      try {
+        parsedObservation = JSON.parse(await fs.readFile(jsonPath, "utf8"));
+      } catch {
+        throw new Error("Browser element handle expired or was pruned from scratch observations.");
+      }
     }
     const observation = isRecord(parsedObservation) ? parsedObservation : {};
     if (stringOrNull(observation.tabId) !== tab.id) {
@@ -9538,14 +9920,18 @@ function createBuiltInBrowserWindowService(args: {
     const dom = isRecord(observation.dom) ? observation.dom : {};
     const elements = Array.isArray(dom.elements)
       ? dom.elements
-          .map(normalizeElementSnapshot)
+          .map(normalizeElementWithContext)
           .filter((entry): entry is BuiltInBrowserElementSnapshot => Boolean(entry))
       : [];
     const element = elements.find((entry) => entry.index === parsed.index) ?? null;
     if (!element) {
       throw new Error("Browser element handle no longer points to a saved element.");
     }
-    return element;
+    return {
+      element,
+      url: stringOrNull(dom.url) ?? stringOrNull(observation.url),
+      timeOrigin: typeof dom.timeOrigin === "number" && Number.isFinite(dom.timeOrigin) ? dom.timeOrigin : null,
+    };
   };
 
   const actionResult = async (
@@ -9634,6 +10020,7 @@ function createBuiltInBrowserWindowService(args: {
     diagnostics: BuiltInBrowserDiagnostics | null,
     sessionId: string | null,
     screenshotUnavailable: string | null = null,
+    domViewportMetrics: Record<string, unknown> | null = null,
   ): Promise<BuiltInBrowserObservation> => {
     if (!observationRelativeBasePath) {
       throw new Error("Browser observations are unavailable because no scratch root is configured.");
@@ -9643,20 +10030,33 @@ function createBuiltInBrowserWindowService(args: {
     const dir = observationDirectory(tab);
     const elementMapPath = path.join(dir, `${id}.map.png`);
     const jsonPath = path.join(dir, `${id}.json`);
-    await fs.mkdir(dir, { recursive: true });
+    const writeFileEnsuringDir = async (targetPath: string, data: Buffer | string): Promise<void> => {
+      if (!knownObservationDirs.has(dir)) {
+        await fs.mkdir(dir, { recursive: true });
+        knownObservationDirs.add(dir);
+      }
+      try {
+        await fs.writeFile(targetPath, data);
+      } catch (error) {
+        knownObservationDirs.delete(dir);
+        await fs.mkdir(dir, { recursive: true });
+        knownObservationDirs.add(dir);
+        await fs.writeFile(targetPath, data).catch(() => { throw error; });
+      }
+    };
     // No image means no `.png` and a null path: the sidecar JSON still keeps the
     // DOM handles resolvable, and readers that look for `filePath` (proof, the
     // Work-tools frame list) skip it rather than filing a missing file.
     const image = screenshot ? decodeDataUrl(screenshot.dataUrl) : null;
     const filePath = image ? path.join(dir, `${id}.png`) : null;
-    if (image && filePath) await fs.writeFile(filePath, image.buffer);
+    if (image && filePath) await writeFileEnsuringDir(filePath, image.buffer);
     // Agents read these paths; they use forward slashes on every OS.
     const relativePath = filePath ? normalizeRelative(path.relative(observationRelativeBasePath, filePath)) : null;
     const domWithHandles = dom ? applyObservationHandles(dom, id) : null;
     let elementMap: BuiltInBrowserObservationElementMap | null = null;
     if (elementMapScreenshot) {
       const elementMapImage = decodeDataUrl(elementMapScreenshot.dataUrl);
-      await fs.writeFile(elementMapPath, elementMapImage.buffer);
+      await writeFileEnsuringDir(elementMapPath, elementMapImage.buffer);
       elementMap = {
         filePath: elementMapPath,
         relativePath: normalizeRelative(path.relative(observationRelativeBasePath, elementMapPath)),
@@ -9668,12 +10068,28 @@ function createBuiltInBrowserWindowService(args: {
       };
     }
     const pageHint = narrowPageHint(tab, screenshot?.width ?? null);
-    const metrics = screenshot ?? await evaluateInTab(cdpEvaluateDeps, tab.webContents, viewportMetrics, "Viewport unavailable.").catch(() => null);
+    const metrics = domViewportMetrics
+      ?? (screenshot && "devicePixelRatio" in screenshot ? screenshot : null)
+      ?? await evaluateInTab(cdpEvaluateDeps, tab.webContents, viewportMetrics, "Viewport unavailable.").catch(() => null);
+    const geom = webGeometry({
+      devicePixelRatio: isRecord(metrics) ? metrics.devicePixelRatio : null,
+      width: dom?.viewport.width ?? (isRecord(metrics) ? metrics.width : undefined),
+      zoomFactor: tabZoomFactor(tab),
+    }, screenshot?.width);
+    if (typeof geom.screenshotScale === "number" && geom.screenshotScale > 0) {
+      lastScreenshotScaleByTab.set(tab, geom.screenshotScale);
+    }
+    const pruned = await pruneObservationDirectory(dir, Math.max(0, keepCount - 1));
+    void pruneObservationCacheRoot(
+      path.join(observationRootPath!, sanitizeObservationPathSegment(args.collection.key)),
+      DEFAULT_OBSERVATION_MAX_AGE_MS,
+    ).catch((error) => {
+      logger()?.debug("built_in_browser.observation_stale_prune_failed", {
+        err: error instanceof Error ? error.message : String(error),
+      });
+    });
     const observation: BuiltInBrowserObservation = {
-      ...webGeometry({
-        devicePixelRatio: isRecord(metrics) ? metrics.devicePixelRatio : null,
-        width: dom?.viewport.width,
-      }, screenshot?.width),
+      ...geom,
       ...(screenshot && "screenshotScale" in screenshot && screenshot.screenshotScale ? { screenshotScale: screenshot.screenshotScale } : {}),
       id,
       tabId: tab.id,
@@ -9697,21 +10113,22 @@ function createBuiltInBrowserWindowService(args: {
       ownerChatSessionId: tab.ownerChatSessionId,
       cleanup: {
         keepCount,
-        keptCount: 1,
-        deletedCount: 0,
+        keptCount: pruned.keptCount + 1,
+        deletedCount: pruned.deletedCount,
       },
     };
-    await fs.writeFile(jsonPath, `${JSON.stringify(observation)}\n`, "utf8");
-    observation.cleanup = await pruneObservationDirectory(dir, keepCount);
-    void pruneObservationCacheRoot(
-      path.join(observationRootPath!, sanitizeObservationPathSegment(args.collection.key)),
-      DEFAULT_OBSERVATION_MAX_AGE_MS,
-    ).catch((error) => {
-      logger()?.debug("built_in_browser.observation_stale_prune_failed", {
-        err: error instanceof Error ? error.message : String(error),
-      });
-    });
-    await fs.writeFile(jsonPath, `${JSON.stringify(observation)}\n`, "utf8");
+    await writeFileEnsuringDir(jsonPath, `${JSON.stringify(observation)}\n`);
+    let tabCache = recentObservationsByTab.get(tab.id);
+    if (!tabCache) {
+      tabCache = new Map();
+      recentObservationsByTab.set(tab.id, tabCache);
+    }
+    tabCache.set(id, observation);
+    while (tabCache.size > keepCount) {
+      const oldest = tabCache.keys().next().value;
+      if (oldest) tabCache.delete(oldest);
+      else break;
+    }
     return observation;
   };
 
@@ -9884,6 +10301,7 @@ function createBuiltInBrowserWindowService(args: {
     },
     createRecordingWindow: args.createRecordingWindow ?? null,
     createTabRecorder: args.createTabRecorder ?? null,
+    ingestArtifacts: args.ingestArtifacts ?? null,
   });
 
   hasPreviewWatchers = (tabId) => tabCapabilities.hasPreviewWatchers(tabId);
@@ -9970,6 +10388,7 @@ function createBuiltInBrowserWindowService(args: {
     dismissLoginOffer: (offerId: string) => loginOffers.dismiss(offerId),
     clear,
     wait,
+    settle,
     startInspect,
     stopInspect,
     captureScreenshot,
@@ -9984,9 +10403,18 @@ function createBuiltInBrowserWindowService(args: {
       if (tab) refreshRecordingViewport(tab);
       return result;
     },
-    setZoom: tabCapabilities.setZoom,
-    findInPage: tabCapabilities.findInPage,
-    stopFindInPage: tabCapabilities.stopFindInPage,
+    setZoom: async (input: BuiltInBrowserSetZoomArgs) => {
+      noteHumanChromeAction(input);
+      return tabCapabilities.setZoom(input);
+    },
+    findInPage: async (input: BuiltInBrowserFindInPageArgs) => {
+      noteHumanChromeAction(input);
+      return tabCapabilities.findInPage(input);
+    },
+    stopFindInPage: async (input: BuiltInBrowserStopFindInPageArgs) => {
+      noteHumanChromeAction(input);
+      return tabCapabilities.stopFindInPage(input);
+    },
     readText: tabCapabilities.readText,
     getConsoleLog: tabCapabilities.getConsoleLog,
     setDevTools: tabCapabilities.setDevTools,
@@ -9998,7 +10426,39 @@ function createBuiltInBrowserWindowService(args: {
     writeClipboard,
     exportHar: tabCapabilities.exportHar,
     hover: tabCapabilities.hover,
-    drag: tabCapabilities.drag,
+    drag: async (input: BuiltInBrowserDragArgs) => {
+      const coords = "coordinateSpace" in input ? (input as { coordinateSpace?: unknown }).coordinateSpace : undefined;
+      if (coords === "screenshot") {
+        const tab = targetTabFromInput(input, "No active browser tab. Open a tab before dragging.");
+        const scale = await screenshotCoordinateScale(tab);
+        const scaled: BuiltInBrowserDragArgs & { coordinateSpace?: string; dragPath?: Array<{ x: number; y: number }> } = {
+          ...input,
+          coordinateSpace: "viewport",
+        };
+        const sx = optionalFiniteNumber(input.x);
+        const sy = optionalFiniteNumber(input.y);
+        if (sx != null && sy != null) {
+          scaled.x = normalizeDimension(sx / scale);
+          scaled.y = normalizeDimension(sy / scale);
+        }
+        const tx = optionalFiniteNumber(input.toX);
+        const ty = optionalFiniteNumber(input.toY);
+        if (tx != null && ty != null) {
+          scaled.toX = normalizeDimension(tx / scale);
+          scaled.toY = normalizeDimension(ty / scale);
+        }
+        if ("dragPath" in input && Array.isArray((input as { dragPath?: unknown }).dragPath)) {
+          const rawPath = (input as { dragPath: Array<{ x: number; y: number }> }).dragPath;
+          scaled.dragPath = rawPath.map((p) =>
+            p && Number.isFinite(p.x) && Number.isFinite(p.y)
+              ? { x: normalizeDimension(p.x / scale), y: normalizeDimension(p.y / scale) }
+              : p,
+          );
+        }
+        return tabCapabilities.drag(scaled);
+      }
+      return tabCapabilities.drag(input);
+    },
     selectOption: tabCapabilities.selectOption,
     uploadFile: tabCapabilities.uploadFile,
     dropFiles: tabCapabilities.dropFiles,

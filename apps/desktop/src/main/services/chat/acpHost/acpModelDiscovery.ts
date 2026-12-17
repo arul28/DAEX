@@ -16,8 +16,8 @@
  *   for editors, while its headless `agy` commands are for scripting and CI
  *   (antigravity.google/docs/faq). The probe never sends a prompt, so it costs
  *   no quota, and it closes its session (`session/close`) and process.
- *   Closing does not delete: agy keeps the probe's empty conversation in its
- *   own history (DAEX's import skips it, as it has no prompt).
+ *   Closing does not delete, so agy's probes all reuse one saved session
+ *   (`acpProbeSession.ts`; DAEX's import skips it, as it has no prompt).
  * - **Not on the passive read path.** A passive catalog read serves what is
  *   cached and, when the cache is older than the TTL, starts one background
  *   warm. Warms run one at a time, so a cold start spawns at most one CLI at
@@ -35,7 +35,6 @@
  */
 
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import {
   createDynamicAcpModelDescriptor,
@@ -54,6 +53,7 @@ import { resolveAcpExecutable } from "../../ai/acpExecutables";
 import { pinnedToolNotReadyError } from "../../ai/pinnedProviderTools";
 import { prepareAcpProbeSpawnPlan } from "../../ai/acpProbeSpawnPlan";
 import { ACP_HANDSHAKE_TIMEOUT_MS, createAcpConnection, initializeAcpConnection } from "./acpConnection";
+import { ensureAcpProbeCwd, openAcpProbeSession } from "./acpProbeSession";
 import { acpDialectFor } from "./acpDialects";
 import { ACP_EFFORT_LADDER } from "./acpDialects/shared";
 import { resolveAdeCacheFile } from "../../shared/adeCacheFile";
@@ -368,8 +368,7 @@ async function probeAcpModels(provider: Exclude<AcpModelProviderGroup, "devin">,
   const dialect = acpDialectFor(provider);
   // A throwaway cwd: agents that keep a session record per cwd file the probe
   // away from every project.
-  const cwd = path.join(os.tmpdir(), "ade-acp-model-probe");
-  await fs.promises.mkdir(cwd, { recursive: true });
+  const cwd = await ensureAcpProbeCwd();
   // Discovery runs ADE's pinned copy once it is on this machine; it never
   // starts that download (a model list read must not fetch hundreds of MB).
   const executable = resolveAcpExecutable(provider, { env });
@@ -385,11 +384,13 @@ async function probeAcpModels(provider: Exclude<AcpModelProviderGroup, "devin">,
   const connection = createAcpConnection({ dialect, spawnPlan });
   try {
     const init = await initializeAcpConnection({ connection, dialect, timeoutMs: PROBE_INITIALIZE_TIMEOUT_MS });
-    const created = await connection.request<Record<string, unknown>>(
-      ACP_METHOD.sessionNew,
-      { cwd, mcpServers: [] },
-      { timeoutMs: PROBE_TIMEOUT_MS },
-    );
+    const created = await openAcpProbeSession({
+      connection,
+      dialect,
+      agentCapabilities: init.agentCapabilities,
+      cwd,
+      timeoutMs: PROBE_TIMEOUT_MS,
+    });
     const options = normalizeAcpConfigOptions(created?.configOptions);
     const modelOption = options.find((option) => option.id === (dialect.modelConfigOptionId ?? "model"));
     let models: LiveAcpModelEntry[] = (modelOption?.options ?? []).map((entry) => ({ id: entry.id, name: entry.name }));

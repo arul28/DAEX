@@ -112,6 +112,16 @@ final class RealInput {
     /// Drops a hold without warping. For a lane whose display is going away.
     func forgetCursorHold(laneId: String) { cursorHold.removeValue(forKey: laneId) }
 
+    /// Cleans up any held pointer button and cursor hold when a lane's display
+    /// is destroyed or terminated unexpectedly, so no mouse button stays stuck.
+    func cleanupLane(laneId: String) {
+        forgetCursorHold(laneId: laneId)
+        if let hold = heldButtons.release(laneId: laneId) {
+            lift(hold, at: quartzCursorLocation() ?? .zero)
+            log("lane \(laneId) ended; released a held \(hold.button.rawValue) button")
+        }
+    }
+
     /// The panic release. Escape in the viewer, a closing pane, a lost socket.
     ///
     /// Unconditional, which is the whole difference from `endCursorHold`: that
@@ -365,40 +375,71 @@ final class RealInput {
         restoreCursor: Bool = false,
         verify: (CGPoint) -> DriverError? = { _ in nil }
     ) throws {
+        try drag(
+            laneId: laneId,
+            holderId: holderId,
+            path: [from, to],
+            durationMs: durationMs,
+            restoreCursor: restoreCursor,
+            verify: verify
+        )
+    }
+
+    /// Continuous polyline drag (`2...Geometry.maxDragPathPoints` waypoints) as
+    /// one gesture: `mouseDown` at `path[0]`, smooth interpolated moves through
+    /// waypoints, and a single guaranteed `mouseUp` in `defer` even on abort.
+    func drag(
+        laneId: String,
+        holderId: String?,
+        path: [CGPoint],
+        durationMs: Int,
+        restoreCursor: Bool = false,
+        verify: (CGPoint) -> DriverError? = { _ in nil }
+    ) throws {
+        guard path.count >= 2, path.count <= Geometry.maxDragPathPoints else {
+            throw DriverError(
+                code: DriverErrorCode.invalidArgument,
+                message: "A drag path needs between 2 and \(Geometry.maxDragPathPoints) points."
+            )
+        }
         try authorize(laneId: laneId, holderId: holderId)
         // Checked before the button goes down, so the common "that point is not
         // on this lane's display" mistake never starts a gesture at all.
-        if let error = verify(from) { throw error }
-        if let error = verify(to) { throw error }
-        liftHeld(laneId: laneId, at: from)
+        for waypoint in path {
+            if let error = verify(waypoint) { throw error }
+        }
+        let start = path[0]
+        let end = path[path.count - 1]
+        liftHeld(laneId: laneId, at: start)
         try posting(restore: restoreCursor) {
-            let steps = max(2, min(60, durationMs / 16))
+            let totalSteps = max(path.count - 1, min(256, max(2, durationMs / 16)))
+            let points = Geometry.polylineSteps(path, totalSteps: totalSteps)
             guard let down = CGEvent(
                 mouseEventSource: hidSource,
                 mouseType: .leftMouseDown,
-                mouseCursorPosition: from,
+                mouseCursorPosition: start,
                 mouseButton: .left
             ) else {
                 throw DriverError(code: DriverErrorCode.internalError, message: "Could not build a drag event.")
             }
+            var reached = start
+            var buttonIsDown = true
+            defer {
+                if buttonIsDown {
+                    releaseButton(at: reached)
+                }
+            }
             postMouse(down)
-            var reached = from
-            for step in 1...steps {
-                let progress = CGFloat(step) / CGFloat(steps)
-                let point = CGPoint(
-                    x: from.x + (to.x - from.x) * progress,
-                    y: from.y + (to.y - from.y) * progress
-                )
+            let stepDelay = Double(max(1, durationMs)) / 1000.0 / Double(max(1, points.count))
+            for point in points {
                 do {
                     try authorize(laneId: laneId, holderId: holderId)
                 } catch {
-                    releaseButton(at: reached)
-                    log("drag on lane \(laneId) lost its lease mid-gesture; released the button")
+                    log("drag on lane \(laneId) lost its lease mid-gesture; releasing the button")
                     throw error
                 }
                 if let error = verify(point) {
-                    releaseButton(at: reached)
-                    log("drag on lane \(laneId) left its display mid-gesture; released the button")
+                    log("drag on lane \(laneId) left its display mid-gesture; releasing the button")
                     throw error
                 }
                 if let moved = CGEvent(
@@ -413,12 +454,11 @@ final class RealInput {
                 // Pumped rather than slept: a 5-second drag on one lane must not
                 // hold the health ping and every other lane's request behind it.
                 // Every request in this driver is handled on this thread.
-                RunLoopPump.wait(
-                    until: { false },
-                    timeout: Double(max(1, durationMs)) / 1000.0 / Double(steps)
-                )
+                RunLoopPump.wait(until: { false }, timeout: stepDelay)
             }
-            releaseButton(at: to)
+            reached = end
+            releaseButton(at: end)
+            buttonIsDown = false
         }
     }
 

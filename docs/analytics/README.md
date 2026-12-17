@@ -403,3 +403,14 @@ them in PostHog and update this list in the same branch.
 - **PostHog is the record of product use.** It sees only installs with
   analytics on, so treat its counts as a lower bound.
 - **This plan is the record of what is sent.** CI keeps it equal to the code.
+
+## Ad-hoc HogQL queries
+
+Use `scripts/posthog/query.mjs` instead of raw `fetch` calls so PostHog's
+project test-account filters (`is_internal`, `review_context`, CI) stay on by
+default (include `WHERE {filters}` or `AND {filters}` in your SQL, or pass
+`--include-internal` to opt out):
+
+```bash
+daex secrets exec --env ADE_POSTHOG_FULL_ACCESS_ACCOUNT_TOKEN --env POSTHOG_PROJECT_ID --env POSTHOG_HOST -- node scripts/posthog/query.mjs "SELECT event, count() FROM events WHERE {filters} AND timestamp >= now() - INTERVAL 7 DAY GROUP BY event ORDER BY count() DESC LIMIT 20"
+```

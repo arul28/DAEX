@@ -27,6 +27,7 @@ import {
   type AndroidElementQuery,
   type AndroidIntentExtraInput,
   type AndroidLaunchExtrasArgs,
+  type AndroidEmulatorHostServiceApi,
   type AndroidEmulatorServiceApi,
   type AndroidGradleTarget,
   type AndroidTouchEvent,
@@ -36,7 +37,7 @@ import { readAndroidDeviceSetting } from "./androidDeviceSettings";
 
 /** What the registry passes in. Exactly the one field this domain reads. */
 export type AndroidActionRuntime = {
-  androidEmulatorService?: (AndroidEmulatorServiceApi & { inputFrameHash?(laneId: string): Promise<string | null> }) | null;
+  androidEmulatorService?: AndroidEmulatorHostServiceApi | null;
 };
 
 /**
@@ -183,25 +184,97 @@ function installArgs(args: unknown) {
   return { apkPath: optionalString(args, "apkPath"), gradle: gradleTarget(args), ...device, ...(chatSessionId ? { chatSessionId } : {}) };
 }
 
+const ANDROID_EFFECT_POLL_BUDGET_MS = 400;
+const ANDROID_EFFECT_POLL_INTERVAL_MS = 50;
+const ANDROID_SWIPE_SETTLE_MS = 100;
+
 export function buildAndroidDomainService(runtime: AndroidActionRuntime): OpaqueService | null {
   const service = runtime.androidEmulatorService;
   // A chat-only brain, or a host that built no service: the domain is absent.
   if (!service) return null;
-  const checked = async <T extends { laneId: string; source?: string | null }>(input: T, dispatch: (args: T) => Promise<unknown>) => {
-    const probe = () => service.inputFrameHash?.(input.laneId).catch(() => null);
-    const before = input.source !== "user" ? await probe() : null;
+  const withEffect = (result: unknown, effect: { status: "observed" | "unconfirmed" | "not_checked"; changed: boolean; reason: string }) => ({
+    ok: true,
+    ...(result && typeof result === "object" ? result : {}),
+    effect,
+  });
+  const checked = async <T extends { laneId: string; source?: string | null }>(
+    input: T,
+    dispatch: (args: T) => Promise<unknown>,
+    options: { settleMs?: number } = {},
+  ) => {
+    if (input.source === "user") return dispatch(input);
+    const probe = () => service.inputFrameHash?.(input.laneId).catch(() => null) ?? Promise.resolve(null);
+    const before = await probe();
     const result = await dispatch(input);
-    if (!before) return result;
-    let after = await probe();
-    // ADB acknowledges injection before the new frame is necessarily visible.
-    if (after === before) {
-      await new Promise((resolve) => setTimeout(resolve, 160));
-      after = await probe();
+    if (result && typeof result === "object" && (result as Record<string, unknown>).alreadyVisible === true) {
+      return withEffect(result, {
+        status: "observed",
+        changed: false,
+        reason: "element already in viewport",
+      });
     }
-    if (!after) return result;
-    const changed = before !== after;
-    return { ok: true, ...(result && typeof result === "object" ? result : {}), effect: { changed, status: changed ? "observed" : "unconfirmed",
-      reason: changed ? "the screen image changed" : "screen image unchanged" } };
+    if (!before) {
+      return withEffect(result, {
+        status: "not_checked",
+        changed: false,
+        reason: "frame hash unavailable before input",
+      });
+    }
+    const formatOf = (hash: string): string => {
+      const idx = hash.indexOf(":");
+      return idx > 0 ? hash.slice(0, idx) : "legacy";
+    };
+    const beforeFormat = formatOf(before);
+    const settleMs = options.settleMs ?? 0;
+    const startedAt = Date.now();
+    const deadline = startedAt + ANDROID_EFFECT_POLL_BUDGET_MS;
+    let lastHash: string | null = null;
+    let stableSince = startedAt;
+    let sawChange = false;
+    for (;;) {
+      const current = await probe();
+      const now = Date.now();
+      if (!current) {
+        if (lastHash === null) {
+          return withEffect(result, {
+            status: "not_checked",
+            changed: false,
+            reason: "frame hash unavailable after input",
+          });
+        }
+        break;
+      }
+      if (formatOf(current) !== beforeFormat) {
+        return withEffect(result, {
+          status: "not_checked",
+          changed: false,
+          reason: "frame source changed during input",
+        });
+      }
+      if (settleMs <= 0) {
+        lastHash = current;
+        if (current !== before || now >= deadline) break;
+      } else {
+        if (current !== before) sawChange = true;
+        if (current !== lastHash) {
+          lastHash = current;
+          stableSince = now;
+        }
+        const stableFor = now - stableSince;
+        if (current !== before && stableFor >= settleMs) break;
+        if (sawChange && current === before && stableFor >= settleMs) break;
+        if (now >= deadline) break;
+      }
+      const remaining = deadline - now;
+      if (remaining <= 0) break;
+      await new Promise((resolve) => setTimeout(resolve, Math.min(ANDROID_EFFECT_POLL_INTERVAL_MS, remaining)));
+    }
+    const changed = lastHash !== null && before !== lastHash;
+    return withEffect(result, {
+      changed,
+      status: changed ? "observed" : "unconfirmed",
+      reason: changed ? "the screen image changed" : "screen image unchanged",
+    });
   };
   return {
     getStatus: (args?: unknown) => service.getStatus(optionalLaneId(args)),
@@ -328,12 +401,35 @@ export function buildAndroidDomainService(runtime: AndroidActionRuntime): Opaque
       ...laneArgs(args, "getStreamStatus"),
       remoteViewer: optionalBoolean(args, "remoteViewer"),
     }),
-    // User-only: a viewer's live finger. An agent taps and swipes.
     sendTouch: (args?: unknown) => service.sendTouch({
       ...laneArgs(args, "sendTouch"),
       ...inputRecordArgs(args),
       events: touchEvents(args),
     }),
+    touchPath: (args?: unknown) => {
+      const rawPoints = objectArgs(args).points;
+      if (!Array.isArray(rawPoints) || rawPoints.length < 2) {
+        throw new Error("androidEmulator.touchPath requires points (an array of at least 2 points).");
+      }
+      const points = rawPoints.map((entry, index) => {
+        const pt = objectArgs(entry);
+        const atMs = optionalNumber(pt, "atMs") ?? optionalNumber(pt, "tMs");
+        return {
+          x: requiredNumber(pt, "x", `touchPath.points[${index}]`),
+          y: requiredNumber(pt, "y", `touchPath.points[${index}]`),
+          ...(atMs == null ? {} : { atMs }),
+        };
+      });
+      return checked({
+        ...laneArgs(args, "touchPath"),
+        ...inputRecordArgs(args),
+        points,
+        durationMs: optionalNumber(args, "durationMs"),
+      }, (input) => {
+        if (!service.touchPath) throw new Error("androidEmulator.touchPath is not supported by this service.");
+        return service.touchPath(input);
+      }, { settleMs: ANDROID_SWIPE_SETTLE_MS });
+    },
     tap: (args?: unknown) => checked({
       ...laneArgs(args, "tap"),
       ...inputRecordArgs(args),
@@ -348,7 +444,7 @@ export function buildAndroidDomainService(runtime: AndroidActionRuntime): Opaque
       toX: requiredNumber(args, "toX", "swipe"),
       toY: requiredNumber(args, "toY", "swipe"),
       durationMs: optionalNumber(args, "durationMs"),
-    }, (input) => service.swipe(input)),
+    }, (input) => service.swipe(input), { settleMs: ANDROID_SWIPE_SETTLE_MS }),
     sendKey: (args?: unknown) => checked({
       ...laneArgs(args, "sendKey"),
       ...inputRecordArgs(args),
@@ -363,10 +459,17 @@ export function buildAndroidDomainService(runtime: AndroidActionRuntime): Opaque
       const text = objectArgs(args).text;
       // Parity: `type --submit` presses Enter after the text; with no text it presses Enter alone.
       const submit = readBoolean(args, "submit") === true;
+      const allowUnfocused = readBoolean(args, "allowUnfocused") === true;
       if (typeof text !== "string" || (text.length === 0 && !submit)) {
         throw new Error("androidEmulator.sendText requires text.");
       }
-      return service.sendText({ ...laneArgs(args, "sendText"), ...inputRecordArgs(args), text, ...(submit ? { submit: true } : {}) });
+      return checked({
+        ...laneArgs(args, "sendText"),
+        ...inputRecordArgs(args),
+        text,
+        ...(submit ? { submit: true } : {}),
+        ...(allowUnfocused ? { allowUnfocused: true } : {}),
+      }, (input) => service.sendText(input));
     },
     screenshot: (args?: unknown) => service.screenshot({
       ...laneArgs(args, "screenshot"),
@@ -452,14 +555,14 @@ export function buildAndroidDomainService(runtime: AndroidActionRuntime): Opaque
       method: optionalString(args, "method"),
     }),
     openUrl: (args?: unknown) => service.openUrl({ ...laneArgs(args, "openUrl"), ...inputRecordArgs(args), url: requiredString(args, "url", "openUrl") }),
-    longPress: (args?: unknown) => service.longPress({
+    longPress: (args?: unknown) => checked({
       ...laneArgs(args, "longPress"),
       ...inputRecordArgs(args),
       x: requiredNumber(args, "x", "longPress"),
       y: requiredNumber(args, "y", "longPress"),
       durationMs: optionalNumber(args, "durationMs"),
-    }),
-    drag: (args?: unknown) => service.drag({
+    }, (input) => service.longPress(input)),
+    drag: (args?: unknown) => checked({
       ...laneArgs(args, "drag"),
       ...inputRecordArgs(args),
       fromX: requiredNumber(args, "fromX", "drag"),
@@ -467,37 +570,63 @@ export function buildAndroidDomainService(runtime: AndroidActionRuntime): Opaque
       toX: requiredNumber(args, "toX", "drag"),
       toY: requiredNumber(args, "toY", "drag"),
       durationMs: optionalNumber(args, "durationMs"),
-    }),
-    scroll: (args?: unknown) => service.scroll({
+    }, (input) => service.drag(input), { settleMs: ANDROID_SWIPE_SETTLE_MS }),
+    scroll: (args?: unknown) => checked({
       ...laneArgs(args, "scroll"),
       ...inputRecordArgs(args),
       direction: enumOf(optionalString(args, "direction"), "direction", ANDROID_SCROLL_DIRECTIONS, "scroll"),
       amount: optionalNumber(args, "amount"),
       anchorX: optionalNumber(args, "anchorX"),
       anchorY: optionalNumber(args, "anchorY"),
-    }),
-    getScreenSnapshot: (args?: unknown) => service.getScreenSnapshot({
-      ...laneArgs(args, "getScreenSnapshot"),
-      fresh: optionalBoolean(args, "fresh"),
-    }),
+    }, (input) => service.scroll(input), { settleMs: ANDROID_SWIPE_SETTLE_MS }),
+    getScreenSnapshot: (args?: unknown) => {
+      const includeScreenshot = optionalBoolean(args, "includeScreenshot");
+      return service.getScreenSnapshot({
+        ...laneArgs(args, "getScreenSnapshot"),
+        fresh: optionalBoolean(args, "fresh"),
+        ...(includeScreenshot == null ? {} : { includeScreenshot }),
+      } as Parameters<AndroidEmulatorServiceApi["getScreenSnapshot"]>[0]);
+    },
+    settle: (args?: unknown) => {
+      if (!service.settle) throw new Error("androidEmulator.settle is not supported by this service.");
+      return service.settle({
+        ...laneArgs(args, "settle"),
+        quietMs: optionalNumber(args, "quietMs"),
+        timeoutMs: optionalNumber(args, "timeoutMs"),
+        pollMs: optionalNumber(args, "pollMs"),
+      });
+    },
     findElement: (args?: unknown) => service.findElement({ ...laneArgs(args, "findElement"), query: elementQuery(args, "findElement") }),
-    tapElement: (args?: unknown) => service.tapElement({
+    scrollToElement: (args?: unknown) => {
+      const direction = optionalString(args, "direction");
+      return checked({
+        ...laneArgs(args, "scrollToElement"),
+        ...inputRecordArgs(args),
+        query: elementQuery(args, "scrollToElement"),
+        direction: direction ? enumOf(direction, "direction", ANDROID_SCROLL_DIRECTIONS, "scrollToElement") : null,
+        maxSteps: optionalNumber(args, "maxSteps"),
+      }, (input) => {
+        if (!service.scrollToElement) throw new Error("androidEmulator.scrollToElement is not supported by this service.");
+        return service.scrollToElement(input);
+      }, { settleMs: ANDROID_SWIPE_SETTLE_MS });
+    },
+    tapElement: (args?: unknown) => checked({
       ...laneArgs(args, "tapElement"),
       ...inputRecordArgs(args),
       query: elementQuery(args, "tapElement"),
       holdMs: optionalNumber(args, "holdMs"),
-    }),
+    }, (input) => service.tapElement(input)),
     fillElement: (args?: unknown) => {
       // Not trimmed: a leading or trailing space is part of what is typed.
       const text = objectArgs(args).text;
       if (typeof text !== "string" || text.length === 0) throw new Error("androidEmulator.fillElement requires text.");
-      return service.fillElement({
+      return checked({
         ...laneArgs(args, "fillElement"),
         ...inputRecordArgs(args),
         query: elementQuery(args, "fillElement"),
         text,
         focusFirst: optionalBoolean(args, "focusFirst"),
-      });
+      }, (input) => service.fillElement(input));
     },
     waitForElement: (args?: unknown) => {
       const state = optionalString(args, "state");

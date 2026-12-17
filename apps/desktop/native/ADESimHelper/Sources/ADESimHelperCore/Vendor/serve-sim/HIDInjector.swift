@@ -329,7 +329,54 @@ actor HIDInjector {
         usleep(8000)
     }
 
-    /// Inject a scroll-wheel / trackpad pan as a touch drag on the digitizer.
+    /// Execute a single-IPC paced continuous touch path (used by both native `swipe`
+    /// and `touch-path`). Steps smoothly at 60–120Hz and lifts immediately after the
+    /// final move with NO artificial dwell so UIKit registers crisp release velocity.
+    /// Guarantees `end` is always delivered even if interrupted.
+    func sendTouchPath(points: [ScheduledTouchPoint], edge: UInt32 = 0) async -> (dispatchMs: Int, droppedMoves: Int) {
+        guard let first = points.first else { return (0, 0) }
+        let clock = ContinuousClock()
+        let started = clock.now
+        var droppedMoves = 0
+        var lastPoint = first
+
+        rawSendTouch(type: "begin", x: first.x, y: first.y, edge: edge)
+        defer {
+            // Always lift the finger at the final position with zero trailing hold.
+            rawSendTouch(type: "end", x: lastPoint.x, y: lastPoint.y, edge: edge)
+        }
+
+        guard points.count > 1 else {
+            let elapsed = started.duration(to: clock.now)
+            let ms = Int((Double(elapsed.components.seconds) * 1_000.0 + Double(elapsed.components.attoseconds) / 1e15).rounded())
+            return (max(0, ms), 0)
+        }
+
+        var index = 1
+        while index < points.count {
+            let elapsed = started.duration(to: clock.now)
+            let elapsedMs = Double(elapsed.components.seconds) * 1_000.0 + Double(elapsed.components.attoseconds) / 1e15
+            let (nextIndex, dropped) = SwipePacer.advanceIndex(from: index, waypoints: points, elapsedMs: elapsedMs)
+            droppedMoves += dropped
+            index = nextIndex
+            let point = points[index]
+            let waitMs = Double(point.atMs) - elapsedMs
+            if waitMs > 0.5 {
+                try? await Task.sleep(for: .milliseconds(Int(waitMs.rounded(.up))))
+            }
+            rawSendTouch(type: "move", x: point.x, y: point.y, edge: edge)
+            lastPoint = point
+            index += 1
+        }
+
+        let total = started.duration(to: clock.now)
+        let totalMs = Int((Double(total.components.seconds) * 1_000.0 + Double(total.components.attoseconds) / 1e15).rounded())
+        return (max(0, totalMs), droppedMoves)
+    }
+
+    /// Inject a scroll-wheel / trackpad pan as a smooth paced touch drag on the
+    /// digitizer, lifting immediately after the final move (no 100ms hold before
+    /// `end`, which previously killed UIKit inertia/momentum velocity).
     /// - Parameters:
     ///   - dx: Horizontal scroll delta in device pixels (positive = content right).
     ///   - dy: Vertical scroll delta in device pixels (positive = content down).
@@ -338,53 +385,41 @@ actor HIDInjector {
     func sendScroll(dx: Double, dy: Double, anchorX: Double?, anchorY: Double?, screenWidth: Int, screenHeight: Int) async {
         guard dx.isFinite, dy.isFinite, (dx != 0 || dy != 0), screenWidth > 0, screenHeight > 0 else { return }
 
-        // Finger moves opposite to content: scrolling content down = swipe up.
-        let stepX = -(dx / Double(screenWidth)) * HIDInjector.scrollDragGain
-        let stepY = -(dy / Double(screenHeight)) * HIDInjector.scrollDragGain
-        let aX = clampFinger(anchorX.flatMap { $0.isFinite ? $0 : nil } ?? 0.5)
-        let aY = clampFinger(anchorY.flatMap { $0.isFinite ? $0 : nil } ?? 0.5)
-
-        if !scrollDragActive {
-            // Anchor a fresh gesture under the cursor so iOS hit-tests the
-            // right scroll view (e.g. a bottom sheet vs. the map behind it).
-            scrollAnchorX = aX
-            scrollAnchorY = aY
-            scrollFingerX = aX
-            scrollFingerY = aY
-            beginDrag(x: scrollFingerX, y: scrollFingerY)
-            scrollDragActive = true
-        }
-
-        var nextX = scrollFingerX + stepX
-        var nextY = scrollFingerY + stepY
-
-        // Near an edge: lift, re-anchor back under the cursor, and continue.
-        // Re-beginning at the anchor keeps the gesture hit-testing the same view.
-        if nextX <= HIDInjector.scrollEdgeMargin || nextX >= 1 - HIDInjector.scrollEdgeMargin ||
-            nextY <= HIDInjector.scrollEdgeMargin || nextY >= 1 - HIDInjector.scrollEdgeMargin {
-            rawSendTouch(type: "end", x: scrollFingerX, y: scrollFingerY)
-            scrollFingerX = scrollAnchorX
-            scrollFingerY = scrollAnchorY
-            beginDrag(x: scrollFingerX, y: scrollFingerY)
-            nextX = scrollFingerX + stepX
-            nextY = scrollFingerY + stepY
-        }
-
-        scrollFingerX = clampFinger(nextX)
-        scrollFingerY = clampFinger(nextY)
-        rawSendTouch(type: "move", x: scrollFingerX, y: scrollFingerY)
-
-        // End the drag shortly after the wheel goes idle.
+        // Cancel any lingering legacy scroll state.
         scrollEndWork?.cancel()
-        let work = DispatchWorkItem { [self] in
-            guard scrollDragActive else { return }
+        scrollEndWork = nil
+        if scrollDragActive {
             rawSendTouch(type: "end", x: scrollFingerX, y: scrollFingerY)
             scrollDragActive = false
         }
-        scrollEndWork = work
 
-        try? await Task.sleep(for: .seconds(HIDInjector.scrollGestureIdle))
-        work.perform()
+        // Finger moves opposite to content: scrolling content down = swipe up.
+        let totalStepX = -(dx / Double(screenWidth)) * HIDInjector.scrollDragGain
+        let totalStepY = -(dy / Double(screenHeight)) * HIDInjector.scrollDragGain
+        let aX = clampFinger(anchorX.flatMap { $0.isFinite ? $0 : nil } ?? 0.5)
+        let aY = clampFinger(anchorY.flatMap { $0.isFinite ? $0 : nil } ?? 0.5)
+
+        // Split drags longer than the usable span into clean re-anchored strokes.
+        let maxSpan = 1.0 - 2.0 * HIDInjector.scrollEdgeMargin
+        let strokes = max(1, min(8, Int(ceil(max(abs(totalStepX), abs(totalStepY)) / max(0.25, maxSpan * 0.85)))))
+        let perStrokeX = totalStepX / Double(strokes)
+        let perStrokeY = totalStepY / Double(strokes)
+
+        for _ in 0..<strokes {
+            let startX = clampFinger(aX - perStrokeX * 0.5)
+            let startY = clampFinger(aY - perStrokeY * 0.5)
+            let endX = clampFinger(startX + perStrokeX)
+            let endY = clampFinger(startY + perStrokeY)
+            let dist = hypot(endX - startX, endY - startY)
+            // Crisp 60-120Hz stroke (~80-180ms depending on distance), releasing immediately with velocity.
+            let durationMs = max(60, min(180, Int((60.0 + dist * 160.0).rounded())))
+            let waypoints = SwipePacer.planSwipe(
+                start: DevicePoint(x: startX, y: startY),
+                end: DevicePoint(x: endX, y: endY),
+                durationMs: durationMs
+            )
+            _ = await sendTouchPath(points: waypoints)
+        }
     }
 
     /// Press an arbitrary hardware button identified by its HID (page, usage),

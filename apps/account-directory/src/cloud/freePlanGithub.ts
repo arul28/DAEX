@@ -1,4 +1,4 @@
-import { readGithubUser, readPublicGithubUser, type GithubUser } from "../githubApp/oauth";
+import { readGithubUser, readPublicGithubUser, type GithubUser, type PublicGithubUserFailure } from "../githubApp/oauth";
 import { githubAppRuntime, serveToken, type GithubAppEnv } from "../githubApp/grants";
 import { captureCloudFreePlan, type CloudFreePlanStep, type CloudWaitUntil } from "./analytics";
 import {
@@ -12,7 +12,7 @@ import {
 import { lookupClerkUser, type ClerkGithubAccount } from "./email";
 import { CLOUD_PLANS, FREE_INCLUDED_MILLI } from "./plans";
 import { sendOwnerAlert } from "./blocks";
-import { PAID_RULES_SQL, accountRules, isProduction, logCloud, reportCloudFailure, shownRulesOf, type AccountRow, type CloudEnv } from "./store";
+import { PAID_RULES_SQL, accountRules, isProduction, loadAccount, logCloud, reportCloudFailure, shownRulesOf, type AccountRow, type CloudEnv } from "./store";
 
 /**
  * The GitHub rules of the free plan (README, "Referrals and the free plan"),
@@ -45,7 +45,12 @@ import { PAID_RULES_SQL, accountRules, isProduction, logCloud, reportCloudFailur
  *   failed read is tried again with a short initial retry (15 s, then 30 s)
  *   before backing off (5 minutes, doubling, at most 6 hours), and the account
  *   waits as `github_checking` meanwhile: never refused forever, never granted
- *   forever.
+ *   forever. The cron settles waiting accounts too (`retryGithubChecks`), so
+ *   one whose person went away doesn't wait for their next visit.
+ * - GitHub hands out user ids in order, so a Clerk-verified id at or below the
+ *   id of a stored account that is old enough is old enough itself
+ *   (`githubIdProvenOldEnough`): no GitHub call, which the Worker's shared
+ *   egress addresses often get refused.
  * - A deleted or revoked GitHub account turns the grant `needs_reauth`: with
  *   no stored age that is `no_github` ("connect GitHub again"); an account
  *   that already claimed keeps its claim and its hours.
@@ -198,6 +203,31 @@ async function readGithubIdFacts(db: D1Database, githubUserId: number): Promise<
   return row ?? { holder: null, github_created_at: null, next_check_at: null, failures: null, blocked_github_id: null };
 }
 
+/**
+ * Whether stored ages alone prove this GitHub account is old enough. GitHub
+ * gives user ids out in order, so an account whose id is at or below that of
+ * one made before the cutoff was made before it too. Only ages GitHub itself
+ * answered are stored (`recordGithubAccountCreated`), and this writes none: an
+ * inferred age is never a reference for the next one.
+ *
+ * Says no, so GitHub is asked, when no stored account proves it, or when the
+ * stored ages contradict the order around this id (a lower id made after the
+ * cutoff): one odd row must not open the rule for every id below it.
+ *
+ * It proves the age alone. GitHub is not asked whether the account still
+ * exists: Clerk's verified sign-in stands for that, so an account deleted or
+ * hidden at GitHub since then passes. It still frees one DAEX account only.
+ */
+async function githubIdProvenOldEnough(db: D1Database, githubUserId: number, now: number): Promise<boolean> {
+  const cutoff = now - CLOUD_FREE_GITHUB_MIN_AGE_MS;
+  // `+` picks each read's index, so both stay short: the ids from this one up, then the accounts made since the cutoff.
+  const row = await db.prepare(`
+    select case when exists (select 1 from github_account_ages where github_user_id >= ?1 and +github_created_at <= ?2)
+      then not exists (select 1 from github_account_ages where +github_user_id <= ?1 and github_created_at > ?2) else 0 end as proven
+  `).bind(githubUserId, cutoff).first<{ proven: number }>();
+  return row?.proven === 1;
+}
+
 type ClerkGithubResolution =
   | { kind: "found"; github: ClerkGithubAccount }
   | { kind: "none" }
@@ -297,6 +327,7 @@ async function recordGithubAgeFailure(
   previousFailures: number | null,
   failure: string,
   now: number,
+  answer?: Pick<PublicGithubUserFailure, "code" | "status" | "rateLimitRemaining">,
 ): Promise<void> {
   const failures = (previousFailures ?? 0) + 1;
   const wait = ageRetryWaitMs(failures);
@@ -305,7 +336,13 @@ async function recordGithubAgeFailure(
     on conflict (github_user_id) do update set checked_at = excluded.checked_at, next_check_at = excluded.next_check_at, failures = excluded.failures
     where github_account_ages.github_created_at is null
   `).bind(githubUserId, now, now + wait, failures).run();
-  reportCloudFailure("cloud.free_plan.github_age_failed", { userId, failure, failures }, "cloud-free-plan");
+  // `code` is the Sentry tag that tells a rate limit from a timeout or a 5xx.
+  reportCloudFailure(
+    "cloud.free_plan.github_age_failed",
+    { userId, failure, failures, code: answer?.code ?? failure },
+    "cloud-free-plan",
+    answer ? { status: answer.status, rateLimitRemaining: answer.rateLimitRemaining } : undefined,
+  );
 }
 
 /**
@@ -365,18 +402,13 @@ async function fetchPublicGithubAge(
   const runtime = await githubAppRuntime(env as unknown as GithubAppEnv);
   if (!runtime) return null;
   const read = await readPublicGithubUser(runtime.config, githubUserId);
-  if (read.ok && read.user.id === githubUserId && read.user.createdAt != null) {
+  if (read.ok && read.user.createdAt != null) {
     await recordGithubAccountCreated(env.DB, read.user, now);
     logCloud("cloud.free_plan.github_age_read", { userId, source: "clerk_public" });
     return read.user.createdAt;
   }
-  if (!read.ok && read.kind === "not_found") {
-    await recordGithubAgeFailure(env, userId, githubUserId, previousFailures, "not_found", now);
-    return "not_found";
-  }
-  const failure = read.ok ? (read.user.id !== githubUserId ? "other_user" : "no_created_at") : read.kind;
-  await recordGithubAgeFailure(env, userId, githubUserId, previousFailures, failure, now);
-  return null;
+  await recordGithubAgeFailure(env, userId, githubUserId, previousFailures, read.ok ? "no_created_at" : read.kind, now, read.ok ? undefined : read);
+  return !read.ok && read.kind === "not_found" ? "not_found" : null;
 }
 
 const STEP_OF: Record<FreeGithubHold, CloudFreePlanStep> = {
@@ -518,9 +550,10 @@ async function settle(env: CloudEnv, account: AccountRow, ctx: Ctx): Promise<boo
   const idFacts = await readGithubIdFacts(env.DB, clerk.github.id);
   if (idFacts.blocked_github_id != null) return handleBlockedGithub(env, account, idFacts.blocked_github_id, ctx);
   if (idFacts.holder != null && idFacts.holder !== account.user_id) return applyHold(env, account, "github_used", ctx);
-  let createdAt: number | null | "not_found" = idFacts.github_created_at;
-  if (createdAt == null) {
-    createdAt = await fetchPublicGithubAge(
+  if (idFacts.github_created_at == null && await githubIdProvenOldEnough(env.DB, clerk.github.id, ctx.now)) {
+    logCloud("cloud.free_plan.github_age_proven", { userId: account.user_id });
+  } else {
+    const createdAt = idFacts.github_created_at ?? await fetchPublicGithubAge(
       env,
       account.user_id,
       clerk.github.id,
@@ -529,12 +562,41 @@ async function settle(env: CloudEnv, account: AccountRow, ctx: Ctx): Promise<boo
       account.free_github_hold,
       ctx.now,
     );
+    if (createdAt === "not_found") return applyHold(env, account, "no_github", ctx);
+    if (createdAt == null) return applyHold(env, account, "github_checking", ctx);
+    if (ctx.now - createdAt < CLOUD_FREE_GITHUB_MIN_AGE_MS && !cardOnFile(account)) return applyHold(env, account, "github_too_new", ctx);
   }
-  if (createdAt === "not_found") return applyHold(env, account, "no_github", ctx);
-  if (createdAt == null) return applyHold(env, account, "github_checking", ctx);
-  if (ctx.now - createdAt < CLOUD_FREE_GITHUB_MIN_AGE_MS && !cardOnFile(account)) return applyHold(env, account, "github_too_new", ctx);
   if (!(await claimGithub(env, account, clerk.github.id, ctx))) return applyHold(env, account, "github_used", ctx);
   return applyHold(env, account, null, ctx);
+}
+
+/** The minute of every ten the cron looks at accounts waiting on a GitHub check. */
+const CHECK_RETRY_MINUTE = 1;
+const CHECK_RETRY_BATCH = 10;
+/** An account nobody came back to in this long stops being tried; its next visit settles it. */
+const CHECK_RETRY_WINDOW_MS = 7 * DAY_MS;
+
+/**
+ * Settles a few accounts held as `github_checking`, so a failed check clears
+ * without waiting for the person's next visit. The settle's own backoff still
+ * decides when GitHub is asked; picked at random, so accounts that keep
+ * failing never hold the others back. One indexed read when none waits.
+ */
+export async function retryGithubChecks(env: CloudEnv, scheduledMs: number, waitUntil: CloudWaitUntil): Promise<void> {
+  if (new Date(scheduledMs).getUTCMinutes() % 10 !== CHECK_RETRY_MINUTE) return;
+  const now = Date.now();
+  const { results } = await env.DB.prepare(`
+    select user_id from cloud_accounts
+    where free_github_hold = 'github_checking' and updated_at > ? and deleted_at is null and ${FREE_RULES_SQL}
+    order by random() limit ?
+  `).bind(now - CHECK_RETRY_WINDOW_MS, CHECK_RETRY_BATCH).all<{ user_id: string }>();
+  let released = 0;
+  for (const row of results) {
+    const account = await loadAccount(env, row.user_id, now);
+    await settleFreePlanGithub(env, account, { now, waitUntil });
+    if (account.free_github_hold == null) released += 1;
+  }
+  if (results.length) logCloud("cloud.free_plan.github_checks_retried", { tried: results.length, released });
 }
 
 async function readHoldDetails(env: CloudEnv, account: AccountRow): Promise<{ github_created_at: number | null; github_login: string | null }> {

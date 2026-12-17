@@ -60,8 +60,13 @@ impl Lane {
                 } else if let Some(w) = self.payload_window(payload)? {
                     self.x.lock().unwrap().focus(w.id)?;
                     std::thread::sleep(Duration::from_millis(100));
-                } else if self.windows().is_empty() {
-                    fail!(code::NO_WINDOW, "Lane {} has a screen but no window to type into.", self.lane_id);
+                } else {
+                    if self.windows().is_empty() {
+                        fail!(code::NO_WINDOW, "Lane {} has a screen but no window to type into.", self.lane_id);
+                    }
+                    if self.x.lock().unwrap().active_window().is_none() {
+                        fail!(code::FOCUS_REQUIRED, "Focus a lane window before typing without a target.");
+                    }
                 }
                 let mut x = self.x.lock().unwrap();
                 if payload.bool_field("clear") {
@@ -102,6 +107,13 @@ impl Lane {
                 } else if let Some(w) = self.payload_window(payload)? {
                     self.x.lock().unwrap().focus(w.id)?;
                     std::thread::sleep(Duration::from_millis(100));
+                } else {
+                    if self.windows().is_empty() {
+                        fail!(code::NO_WINDOW, "Lane {} has a screen but no window to send a key to.", self.lane_id);
+                    }
+                    if !modifiers.is_empty() && self.x.lock().unwrap().active_window().is_none() {
+                        fail!(code::FOCUS_REQUIRED, "Focus a lane window before sending a keyboard shortcut.");
+                    }
                 }
                 if key.eq_ignore_ascii_case("win") && modifiers.is_empty() {
                     fail!(code::INVALID_ARGUMENT, "Name a key to press with the Super modifier.");
@@ -128,19 +140,33 @@ impl Lane {
                 self.x.lock().unwrap().scroll(x, y, &direction, amount)?;
             }
             "drag" => {
-                let end = |key: &str| -> DResult<(f64, f64)> {
-                    let part = payload.get(key).cloned().unwrap_or(Value::Null);
-                    if let Some(p) = Self::point(&part, "") {
-                        return Ok(p);
-                    }
-                    match self.target(&part, true)? {
-                        Some((_, e)) => Ok(Self::center(&e)),
-                        None => Err(DriverError::new(code::INVALID_ARGUMENT, format!("drag needs a \"{key}\" point or element."))),
-                    }
-                };
-                let (from, to) = (end("from")?, end("to")?);
                 let duration = payload.i64_field("durationMs").unwrap_or(500).clamp(0, 10_000) as u64;
-                self.x.lock().unwrap().drag(from, to, duration)?;
+                if let Some(raw_path) = payload.get("path").and_then(|v| v.as_array()) {
+                    if raw_path.len() < 2 || raw_path.len() > 128 {
+                        fail!(code::INVALID_ARGUMENT, "drag path requires between 2 and 128 points.");
+                    }
+                    let mut points = Vec::with_capacity(raw_path.len());
+                    for entry in raw_path {
+                        let Some(p) = Self::point(entry, "") else {
+                            fail!(code::INVALID_ARGUMENT, "Each drag path point needs numeric x and y.");
+                        };
+                        points.push(p);
+                    }
+                    self.x.lock().unwrap().drag_path(&points, duration, Some(&self.stopping))?;
+                } else {
+                    let end = |key: &str| -> DResult<(f64, f64)> {
+                        let part = payload.get(key).cloned().unwrap_or(Value::Null);
+                        if let Some(p) = Self::point(&part, "") {
+                            return Ok(p);
+                        }
+                        match self.target(&part, true)? {
+                            Some((_, e)) => Ok(Self::center(&e)),
+                            None => Err(DriverError::new(code::INVALID_ARGUMENT, format!("drag needs a \"{key}\" point or element."))),
+                        }
+                    };
+                    let (from, to) = (end("from")?, end("to")?);
+                    self.x.lock().unwrap().drag(from, to, duration, Some(&self.stopping))?;
+                }
             }
             "move" => {
                 let Some((x, y)) = Self::point(payload, "to") else { fail!(code::INVALID_ARGUMENT, "move needs a point.") };

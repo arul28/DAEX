@@ -3374,6 +3374,156 @@ describe("createBuiltInBrowserService — runaway tab flood isolation & backpres
     }
   });
 
+  it("rejects recycled-row handles on click and fill, blocks covered non-handle clicks, and guards window-close keystrokes", async () => {
+    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "ade-browser-l01-"));
+    const url = "https://app.test/invoices";
+    let docTimeOrigin = 1000;
+    let rowContext = "Invoice #1042 $450";
+    let reachable = true;
+    let blocker: string | null = null;
+    let presses = 0;
+    let inserts = 0;
+    let keysDispatched = 0;
+    let clearCalls = 0;
+    const targetEl = () => ({
+      index: 1,
+      tagName: "input",
+      role: "textbox",
+      selector: "tr:nth-of-type(1) > td > input",
+      label: "Amount",
+      text: null,
+      context: rowContext,
+      frame: { x: 20, y: 40, width: 120, height: 28 },
+    });
+    fakes.setSendCommand(async (method, params) => {
+      if (method === "Input.dispatchMouseEvent" && params?.type === "mousePressed") presses += 1;
+      if (method === "Input.insertText") inserts += 1;
+      if (method === "Input.dispatchKeyEvent") keysDispatched += 1;
+      if (method !== "Runtime.evaluate") return {};
+      const expr = String(params?.expression ?? "");
+      if (expr.includes('el.localName === "textarea"')) return { result: { value: true } };
+      // Mirror AGENT_DOM_COLLECTOR_FUNCTION's atomic pre-clear expectedTarget guard.
+      const payloadMatch = expr.match(/\)\((\{[\s\S]*\})\)$/);
+      const payload = payloadMatch ? (JSON.parse(payloadMatch[1]!) as { clear?: boolean; expectedTarget?: { context?: string | null; timeOrigin?: number | null } }) : {};
+      const exp = payload.expectedTarget;
+      const current = targetEl();
+      if (exp && typeof exp.timeOrigin === "number" && exp.timeOrigin !== docTimeOrigin) {
+        return { result: { value: { snapshot: { url, timeOrigin: docTimeOrigin, viewport: { x: 0, y: 0, width: 800, height: 600 }, elements: [current] }, target: current, error: "The observed document reloaded since this handle was captured. Observe again before acting." } } };
+      }
+      if (exp && (exp.context ?? null) !== (current.context ?? null)) {
+        return { result: { value: { snapshot: { url, timeOrigin: docTimeOrigin, viewport: { x: 0, y: 0, width: 800, height: 600 }, elements: [current] }, target: current, error: "The observed control's row or container context changed (recycled or reordered item). Observe again before acting." } } };
+      }
+      if (payload.clear) clearCalls += 1;
+      return {
+        result: {
+          value: {
+            snapshot: { url, timeOrigin: docTimeOrigin, viewport: { x: 0, y: 0, width: 800, height: 600 }, elements: [current] },
+            viewportMetrics: { width: 800, devicePixelRatio: 2 },
+            target: current,
+            targetReachable: reachable,
+            targetBlocker: blocker,
+          },
+        },
+      };
+    });
+    fakes.appIsReady.mockReturnValue(true);
+    fakes.appGetPath.mockReturnValue(tempDir);
+    const service = createBuiltInBrowserService({ onEvent: collector.onEvent });
+    try {
+      const opened = await service.navigate({ url, newTab: true, isolated: true });
+      const tabId = opened.targetTabId!;
+      const obs = await service.observe({ tabId, includeScreenshot: false });
+      const handle = obs.dom!.elements[0]!.handle!;
+
+      // 1. Recycled row context rejects handle click AND handle fill before clearing or typing.
+      rowContext = "Invoice #1043 $900";
+      await expect(service.click({ tabId, handle, observe: false, waitAfterMs: 0 })).rejects.toThrow(/context changed/);
+      await expect(service.fill({ tabId, handle, value: "999", observe: false, waitAfterMs: 0 })).rejects.toThrow(/context changed/);
+      expect(presses).toBe(0);
+      expect(clearCalls).toBe(0);
+      expect(inserts).toBe(0);
+
+      // 2. Document reload (timeOrigin change) rejects handle even when row context matches.
+      rowContext = "Invoice #1042 $450";
+      docTimeOrigin = 2000;
+      await expect(service.fill({ tabId, handle, value: "999", observe: false, waitAfterMs: 0 })).rejects.toThrow(/reloaded/);
+      expect(clearCalls).toBe(0);
+
+      // 3. Non-handle click blocked when target is covered by an overlay.
+      docTimeOrigin = 1000;
+      reachable = false;
+      blocker = 'dialog "Confirm" (div#modal)';
+      await expect(service.click({ tabId, selector: "tr:nth-of-type(1) > td > input", observe: false, waitAfterMs: 0 }))
+        .rejects.toThrow(/covered by dialog "Confirm"/);
+      expect(presses).toBe(0);
+
+      // 4. Cmd+W / Meta+w / Control+w refused in dispatchKey; valid shortcut Meta+k allowed.
+      await expect(service.dispatchKey({ tabId, key: "Meta+w", observe: false, waitAfterMs: 0 })).rejects.toThrow(/close-tab\/window/);
+      await expect(service.dispatchKey({ tabId, key: "Control+w", observe: false, waitAfterMs: 0 })).rejects.toThrow(/close-tab\/window/);
+      expect(keysDispatched).toBe(0);
+      await service.dispatchKey({ tabId, key: "Meta+k", observe: false, waitAfterMs: 0 });
+      expect(keysDispatched).toBe(2);
+    } finally {
+      service.dispose();
+      fakes.appIsReady.mockReturnValue(false);
+      fs.rmSync(tempDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    }
+  });
+
+  it("idle-follows reused owned tabs unless --background or recent chrome interaction, and avoids redundant Runtime.enable", async () => {
+    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "ade-browser-o16-l05-"));
+    let runtimeEnableCount = 0;
+    fakes.setSendCommand(async (method) => {
+      if (method === "Runtime.enable") runtimeEnableCount += 1;
+      if (method === "Runtime.evaluate") {
+        return {
+          result: {
+            value: {
+              snapshot: { url: "https://agent.test/", viewport: { x: 0, y: 0, width: 800, height: 600 }, elements: [] },
+              viewportMetrics: { width: 800, devicePixelRatio: 2 },
+            },
+          },
+        };
+      }
+      return {};
+    });
+    fakes.appIsReady.mockReturnValue(true);
+    fakes.appGetPath.mockReturnValue(tempDir);
+    const service = createBuiltInBrowserService({ onEvent: collector.onEvent });
+    const win = fakeBrowserWindow();
+    win.setFocused(true);
+    service.attachToWindow(win as unknown as Parameters<typeof service.attachToWindow>[0]);
+    try {
+      const userTab = await service.createTab({ url: "https://user.test" });
+      await service.setBounds({ x: 0, y: 0, width: 800, height: 600, visible: true });
+      const agent = { laneId: "lane-1", chatSessionId: "chat-1", reuseOwnedTab: true, activate: false };
+      const owned = await service.navigate({ ...agent, url: "https://agent.test/1" });
+      expect(service.getStatus().activeTabId).toBe(owned.targetTabId);
+
+      // User switches back to their tab (bumps lastBrowserInput via human chrome action).
+      await service.switchTab({ tabId: userTab.targetTabId! });
+      expect(service.getStatus().activeTabId).toBe(userTab.targetTabId);
+
+      // Agent reuses its owned tab while user was just active -> does NOT steal focus.
+      await service.navigate({ ...agent, url: "https://agent.test/2" });
+      expect(service.getStatus().activeTabId).toBe(userTab.targetTabId);
+
+      // With --background: never follows even when idle.
+      await service.navigate({ ...agent, background: true, url: "https://agent.test/3" } as Parameters<typeof service.navigate>[0]);
+      expect(service.getStatus().activeTabId).toBe(userTab.targetTabId);
+
+      // Warm CDP caches Runtime.enable across sequential observes on the same tab.
+      runtimeEnableCount = 0;
+      await service.observe({ tabId: owned.targetTabId!, includeScreenshot: false });
+      await service.observe({ tabId: owned.targetTabId!, includeScreenshot: false });
+      expect(runtimeEnableCount).toBe(1);
+    } finally {
+      service.dispose();
+      fakes.appIsReady.mockReturnValue(false);
+      fs.rmSync(tempDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    }
+  });
+
   it("confirms redacted password text input in an isolated tab via private before/after equality without leaking the value", async () => {
     const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "ade-browser-private-input-"));
     const typedValue = "example-password-one";
@@ -3411,6 +3561,9 @@ describe("createBuiltInBrowserService — runaway tab flood isolation & backpres
     fakes.setSendCommand(async (method, params) => {
       if (method === "Runtime.evaluate" && params?.expression === editableFocus) {
         return { result: { value: editing } };
+      }
+      if (method === "Runtime.evaluate" && typeof params?.expression === "string" && params.expression.includes('return "insert_text"')) {
+        return { result: { value: editing ? "insert_text" : "not_editable" } };
       }
       if (method === "Input.insertText" && acceptTyping && typeof params?.text === "string") {
         fieldValue += params.text;

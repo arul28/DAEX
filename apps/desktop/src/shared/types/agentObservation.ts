@@ -29,6 +29,8 @@ export type AgentElementSnapshot = {
   role: string | null;
   label: string | null;
   text: string | null;
+  /** Compact normalized text of the nearest row, list item, dialog, or section container. */
+  context?: string | null;
   value: string | null;
   placeholder: string | null;
   selector: string | null;
@@ -37,6 +39,10 @@ export type AgentElementSnapshot = {
   disabled: boolean | null;
   checked?: boolean | null;
   mixed?: boolean;
+  /** True when the control accepts typed/filled text (input, textarea, contenteditable). */
+  editable?: boolean;
+  /** Bounded non-disabled options for `<select>` elements (at most 24 entries). */
+  options?: Array<{ value: string; label: string }>;
   frame: AgentFrame;
   center: { x: number; y: number };
 };
@@ -57,6 +63,8 @@ export type AgentDomSnapshot = {
   focusKey?: string | null;
   /** A hash of the page's visible text; the action-effect check compares it. */
   textKey?: string;
+  /** `performance.timeOrigin` of the captured document, used to reject handles across reloads. */
+  timeOrigin?: number | null;
 };
 
 /**

@@ -44,6 +44,7 @@ const BLOCKED_COMMANDS: ReadonlyMap<string, string> = new Map([
   ["account", "Account tokens outlive DAEX MCP, so they are created on the machine itself."],
   ["copilot", "Screen control is for a Scout on the computer the person sits at."],
   ["co-pilot", "Screen control is for a Scout on the computer the person sits at."],
+  ["screen-control", "Screen control is for a Scout on the computer the person sits at."],
   ["ledger", "The internal DAEX feedback ledger is managed on this machine and is not available remotely."],
 ]);
 

@@ -6,7 +6,7 @@ import UIKit
 /// Idle: a 28×28 circular mic button styled to match `WorkChatComposerSendButton`
 /// (`ADEColor.accent` idle / `ADEColor.danger` recording). Tapping it begins
 /// recording and the host composer swaps its trailing controls for the inline
-/// `RecordingPill` (the host decides layout; this view only renders the mic and
+/// `LiveDictationView` (the host decides layout; this view only renders the mic and
 /// owns the dictation state machine).
 ///
 /// ## Cursor insertion
@@ -15,7 +15,8 @@ import UIKit
 /// `String`. Rather than risk destroying text by guessing an offset, this
 /// control **appends** the dictated text to the end of the current draft with
 /// smart spacing (a separating space only when the draft doesn't already end in
-/// whitespace). The existing draft is always preserved. Because the dictated
+/// whitespace). The words show live while the user speaks, but the draft changes
+/// once, on Done; Cancel leaves it as it was. The existing draft is always preserved. Because the dictated
 /// span is appended, we know its exact character range, which lets the raw-undo
 /// chip target precisely that span without disturbing
 /// anything the user typed before recording.
@@ -23,6 +24,7 @@ struct DictationMicButton: View {
   @Binding var draft: String
 
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
+  @Environment(\.dictationReplacesField) private var replacesField
 
   /// App-level dictation singleton. Observing it (instead of owning a private
   /// `@StateObject` service) is what lets recording continue across navigation
@@ -35,24 +37,21 @@ struct DictationMicButton: View {
   /// Stable per-composer identity so the controller knows which composer owns
   /// the mic and where to route a finished transcript.
   private let targetId: String
+  /// This view's own registration, distinct from another view of the same chat.
+  @State private var registrationOwner = UUID()
 
-  /// Surfaced to the host so it can collapse its other trailing controls while
-  /// recording. Driven by the controller's recording state for this target.
-  var onRecordingChange: ((Bool) -> Void)?
   private let showsIdleButton: Bool
 
   init(
     draft: Binding<String>,
     coordinator: DictationInsertionCoordinator,
     targetId: String = UUID().uuidString,
-    showsIdleButton: Bool = true,
-    onRecordingChange: ((Bool) -> Void)? = nil
+    showsIdleButton: Bool = true
   ) {
     self._draft = draft
     self._coordinator = ObservedObject(wrappedValue: coordinator)
     self.targetId = targetId
     self.showsIdleButton = showsIdleButton
-    self.onRecordingChange = onRecordingChange
   }
 
   /// Whether the mic should be shown at all. Gated purely on on-device
@@ -78,47 +77,21 @@ struct DictationMicButton: View {
     // most recently-focused composer always wins.
     .onAppear {
       registerTarget()
-      publishRecordingState()
     }
     .onDisappear {
-      controller.unregisterInsertionTarget(id: targetId)
-      onRecordingChange?(false)
+      controller.unregisterInsertionTarget(id: targetId, owner: registrationOwner)
     }
-    // Observed at the top level so the transition back to idle is seen even
-    // though the idle mic sub-view is removed while the pill is shown. The
-    // host collapses its other controls whenever the dictation UI is active —
-    // starting, preparing, recording, or finalizing after Done — so the pill
-    // never briefly coexists with the normal cluster.
-    .onChange(of: controller.isRecording) { _, _ in
-      publishRecordingState()
-    }
-    .onChange(of: controller.isStarting) { _, _ in
-      publishRecordingState()
-    }
-    .onChange(of: controller.isPreparing) { _, _ in
-      publishRecordingState()
-    }
-    .onChange(of: controller.isFinishing) { _, _ in
-      publishRecordingState()
-    }
-    .onChange(of: controller.activeTargetId) { _, _ in
-      publishRecordingState()
+    // A composer view is reused when the user opens another chat. From then on
+    // its draft is the new chat's, so the old chat's words must not enter it.
+    .onChange(of: targetId) { previous, _ in
+      controller.unregisterInsertionTarget(id: previous, owner: registrationOwner)
+      registerTarget()
     }
     .onChange(of: coordinator.startRequestCount) { _, count in
       guard count > 0 else { return }
       startRecording()
     }
     .background(visibilityReporter)
-  }
-
-  /// True when the recording pill should be on screen for *this* composer
-  /// (starting, preparing, recording, or finalizing AND this composer owns the mic).
-  private var isDictationUIActive: Bool {
-    isActiveTarget && (controller.isStarting || controller.isPreparing || controller.isRecording || controller.isFinishing)
-  }
-
-  private func publishRecordingState() {
-    onRecordingChange?(isDictationUIActive)
   }
 
   private var visibilityReporter: some View {
@@ -134,16 +107,20 @@ struct DictationMicButton: View {
   private func publishVisibility(_ frame: CGRect) {
     let screen = CGRect(origin: .zero, size: UIScreen.main.bounds.size)
     let isOnscreen = frame.width > 1 && frame.height > 1 && frame.intersects(screen)
-    controller.updateInsertionTargetVisibility(id: targetId, isVisible: isOnscreen)
+    controller.updateInsertionTargetVisibility(id: targetId, owner: registrationOwner, isVisible: isOnscreen)
   }
 
   @ViewBuilder
   private var content: some View {
-    if isDictationUIActive {
-      InlineMeteredRecordingPill(
+    if isActiveTarget {
+      LiveDictationView(
+        draft: replacesField ? draft : "",
+        transcript: controller.transcript,
         meter: controller.meter,
         isStarting: controller.recordingPillIsStarting,
         isFinishing: controller.isFinishing,
+        isPreparing: controller.isPreparing,
+        showStartupLabel: controller.showsStartupLabel,
         startupLabel: controller.recordingPillStartupLabel,
         onCancel: cancelRecording,
         onDone: finishRecording
@@ -177,7 +154,7 @@ struct DictationMicButton: View {
   /// transcript should land. The controller invokes the closure on the main
   /// actor when Done fires.
   private func registerTarget() {
-    controller.registerInsertionTarget(id: targetId) { raw in
+    controller.registerInsertionTarget(id: targetId, owner: registrationOwner) { raw in
       insert(rawTranscript: raw)
     }
   }
@@ -216,7 +193,7 @@ struct DictationMicButton: View {
     //    can later revert it. The span is
     //    tracked in UTF-16 offsets so it round-trips cleanly through
     //    `NSRange` ↔ `Range<String.Index>` for the swap/revert below.
-    let separator = needsLeadingSpace(before: draft) ? " " : ""
+    let separator = dictationSeparator(after: draft)
     let insertText = separator + cleaned
     let spanStart = draft.utf16.count + separator.utf16.count
     draft += insertText
@@ -241,12 +218,19 @@ struct DictationMicButton: View {
     // it matches the desktop behavior and never fabricates a response.
   }
 
-  /// True when the draft is non-empty and doesn't already end in whitespace, so
-  /// the appended dictation reads as a new word rather than being glued on.
-  private func needsLeadingSpace(before text: String) -> Bool {
-    guard let last = text.last else { return false }
-    return !last.isWhitespace
-  }
+}
+
+/// The space that keeps dictated words apart from a draft that does not already
+/// end in whitespace. The live text and the final insert share it.
+func dictationSeparator(after draft: String) -> String {
+  guard let last = draft.last, !last.isWhitespace else { return "" }
+  return " "
+}
+
+extension EnvironmentValues {
+  /// True where the composer hides its field while it dictates, so the live
+  /// view shows the draft as well as the new words.
+  @Entry var dictationReplacesField = false
 }
 
 /// Holds the transient state around an inserted dictation span: the span range,
@@ -349,26 +333,5 @@ struct DictationRawUndoChip: View {
     draft.replaceSubrange(swiftRange, with: span.rawTranscript)
     coordinator.clear()
     ADEHaptics.light()
-  }
-}
-
-private struct InlineMeteredRecordingPill: View {
-  @ObservedObject var meter: DictationController.MeterModel
-  let isStarting: Bool
-  let isFinishing: Bool
-  let startupLabel: String
-  let onCancel: () -> Void
-  let onDone: () -> Void
-
-  var body: some View {
-    RecordingPill(
-      elapsedTime: meter.elapsedTime,
-      audioLevel: meter.audioLevel,
-      isStarting: isStarting,
-      isFinishing: isFinishing,
-      startupLabel: startupLabel,
-      onCancel: onCancel,
-      onDone: onDone
-    )
   }
 }

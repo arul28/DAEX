@@ -8,8 +8,13 @@ import {
   androidKeyModifierName,
   splitAndroidKeyCombo,
   type AndroidEmulatorServiceApi,
+  type AndroidSendTextOptions,
   type AndroidTouchEvent,
+  type AndroidTouchPathArgs,
+  type AndroidTouchPathPoint,
+  type AndroidTouchPathResult,
 } from "../../../shared/types/androidEmulator";
+export type { AndroidSendTextOptions, AndroidTouchPathArgs, AndroidTouchPathPoint, AndroidTouchPathResult };
 import { sleep } from "../shared/utils";
 import { runAdb } from "./adb";
 import { ROTATION_PROBE, parseRotation, parseWmSize, runAdbOutput } from "./androidDeviceShell";
@@ -45,7 +50,81 @@ type AndroidInputDeps = {
   signal: AbortSignal;
 };
 
-type AndroidInputApi = Pick<AndroidEmulatorServiceApi, "sendTouch" | "tap" | "swipe" | "sendKey" | "sendText" | "rotate" | "pressKey">;
+type AndroidInputApi = Pick<
+  AndroidEmulatorServiceApi,
+  "sendTouch" | "tap" | "swipe" | "sendKey" | "sendText" | "rotate" | "pressKey"
+> & {
+  sendText(args: Parameters<AndroidEmulatorServiceApi["sendText"]>[0] & AndroidSendTextOptions): Promise<void>;
+  touchPath(args: AndroidTouchPathArgs): Promise<AndroidTouchPathResult>;
+};
+
+const TOUCH_IDLE_RELEASE_MS = 4_000;
+const TOUCH_PATH_MAX_POINTS = 1_000;
+const TOUCH_PATH_MAX_DURATION_MS = 10_000;
+
+/**
+ * Densifies sparse touch waypoints into ~60Hz samples so multi-point gestures
+ * over scrcpy feel continuous instead of jumping across long intervals, while
+ * preserving exact waypoint arrival times and staying within the point cap.
+ */
+export function densifyAndroidTouchPath(
+  scheduled: ReadonlyArray<{ x: number; y: number; atMs: number }>,
+  stepMs = SWIPE_STEP_MS,
+  maxPoints = TOUCH_PATH_MAX_POINTS,
+): Array<{ x: number; y: number; atMs: number }> {
+  if (scheduled.length < 2) return [...scheduled];
+  const out: Array<{ x: number; y: number; atMs: number }> = [scheduled[0]!];
+  for (let i = 1; i < scheduled.length; i += 1) {
+    const prev = scheduled[i - 1]!;
+    const next = scheduled[i]!;
+    const dt = next.atMs - prev.atMs;
+    const remainingWaypoints = scheduled.length - 1 - i;
+    const budget = Math.max(0, maxPoints - out.length - remainingWaypoints - 1);
+    const subSteps = dt > stepMs * 1.5 && budget > 0
+      ? Math.min(budget + 1, Math.ceil(dt / stepMs))
+      : 1;
+    for (let s = 1; s < subSteps; s += 1) {
+      const t = s / subSteps;
+      out.push({
+        x: prev.x + (next.x - prev.x) * t,
+        y: prev.y + (next.y - prev.y) * t,
+        atMs: Math.round(prev.atMs + dt * t),
+      });
+    }
+    out.push(next);
+  }
+  return out;
+}
+
+/**
+ * Inspects `adb shell dumpsys input_method` output to determine whether an
+ * editable text field currently holds keyboard focus.
+ */
+export function parseAndroidEditableFocus(dumpsysOutput: string): "editable" | "not_editable" | "unknown" {
+  if (!dumpsysOutput || !dumpsysOutput.trim()) return "unknown";
+  if (/\bmInputShown\s*=\s*true\b/iu.test(dumpsysOutput)) return "editable";
+  const inputTypeMatch = /\binputType\s*=\s*0x([0-9a-f]+)\b/iu.exec(dumpsysOutput);
+  if (inputTypeMatch) {
+    const val = Number.parseInt(inputTypeMatch[1]!, 16);
+    if (Number.isFinite(val) && val !== 0 && !/\bactive\s*=\s*false\b/iu.test(dumpsysOutput)) {
+      return "editable";
+    }
+  }
+  const servedViewMatch = /\bmServedView\s*=\s*([^\r\n]+)/iu.exec(dumpsysOutput);
+  if (servedViewMatch) {
+    const view = servedViewMatch[1]!.trim();
+    if (view !== "null" && /(?:EditText|AutoCompleteTextView|SearchAutoComplete|TextInput|WebView)/iu.test(view)) {
+      return "editable";
+    }
+  }
+  const notShown = /\bmInputShown\s*=\s*false\b/iu.test(dumpsysOutput);
+  const noConnection = /\bmServedInputConnection(?:Wrapper)?\s*=\s*null\b/iu.test(dumpsysOutput)
+    || /\bmServedView\s*=\s*null\b/iu.test(dumpsysOutput)
+    || /\binputType\s*=\s*0x0\b/iu.test(dumpsysOutput)
+    || /\bactive\s*=\s*false\b/iu.test(dumpsysOutput);
+  if (notShown && noConnection) return "not_editable";
+  return "unknown";
+}
 
 /** `KeyEvent.KEYCODE_ENTER`: what `type --submit` presses after the text. */
 const KEYCODE_ENTER = 66;
@@ -87,6 +166,46 @@ export function createAndroidInput(deps: AndroidInputDeps): AndroidInputApi {
     for (const event of events) await streams.sendTouch(serial, event).catch(asStreamFailure);
   };
 
+  // Automatic idle-lift timers per lane+pointer so an interrupted `sendTouch`
+  // sequence can never leave a pointer stuck down on the emulator.
+  const activePointers = new Map<string, {
+    serial: string;
+    x: number;
+    y: number;
+    pointerId?: number;
+    timer: ReturnType<typeof setTimeout>;
+  }>();
+
+  const clearPointerHold = (key: string) => {
+    const existing = activePointers.get(key);
+    if (!existing) return;
+    clearTimeout(existing.timer);
+    activePointers.delete(key);
+  };
+
+  const trackTouchEvent = (laneId: string, serial: string, event: AndroidTouchEvent, idleMs = TOUCH_IDLE_RELEASE_MS) => {
+    const key = `${laneId}\u0000${event.pointerId ?? "default"}`;
+    clearPointerHold(key);
+    if (event.action === "up") return;
+    const timer = setTimeout(() => {
+      activePointers.delete(key);
+      if (signal.aborted) return;
+      void streams.sendTouch(serial, {
+        action: "up",
+        x: event.x,
+        y: event.y,
+        ...(event.pointerId == null ? {} : { pointerId: event.pointerId }),
+      }).catch(() => undefined);
+    }, Math.max(TOUCH_IDLE_RELEASE_MS, idleMs));
+    timer.unref?.();
+    activePointers.set(key, { serial, x: event.x, y: event.y, pointerId: event.pointerId, timer });
+  };
+
+  signal.addEventListener("abort", () => {
+    for (const entry of activePointers.values()) clearTimeout(entry.timer);
+    activePointers.clear();
+  }, { once: true });
+
   const adbInput = async (adbPath: string, serial: string, args: string[]) => {
     await runAdb(adbPath, ["shell", "input", ...args], { serial, timeoutMs: 15_000, signal });
   };
@@ -95,9 +214,118 @@ export function createAndroidInput(deps: AndroidInputDeps): AndroidInputApi {
     async sendTouch(args) {
       const laneId = requireLaneId(args.laneId);
       if (!Array.isArray(args.events) || args.events.length === 0) return;
-      const serial = liveStreamSerial(laneId);
+      const serial = liveStreamSerial(laneId) ?? await deps.inputSerial(laneId);
       if (!serial) throw new AndroidEmulatorFailure("ANDROID_NOT_RUNNING", "No live view is running for this lane.");
-      await touch(serial, args.events);
+      for (const event of args.events) {
+        trackTouchEvent(laneId, serial, event);
+        await streams.sendTouch(serial, event).catch(asStreamFailure);
+      }
+    },
+
+    async touchPath(args) {
+      const laneId = requireLaneId(args.laneId);
+      if (!Array.isArray(args.points) || args.points.length < 2) {
+        throw new Error("touchPath requires points (an array of at least 2 points).");
+      }
+      if (args.points.length > TOUCH_PATH_MAX_POINTS) {
+        throw new Error(`touchPath points cannot exceed ${TOUCH_PATH_MAX_POINTS} points.`);
+      }
+      const rawPoints = args.points.map((pt, index) => {
+        const x = finiteNumber(pt?.x, `points[${index}].x`);
+        const y = finiteNumber(pt?.y, `points[${index}].y`);
+        let atMs: number | null = null;
+        if (pt?.atMs != null) {
+          const val = finiteNumber(pt.atMs, `points[${index}].atMs`);
+          if (val < 0 || val > TOUCH_PATH_MAX_DURATION_MS) {
+            throw new Error(`points[${index}].atMs must be between 0 and ${TOUCH_PATH_MAX_DURATION_MS}.`);
+          }
+          atMs = Math.round(val);
+        }
+        return { x, y, atMs };
+      });
+      const fallbackTotalMs = Math.min(
+        TOUCH_PATH_MAX_DURATION_MS,
+        Math.max(16, typeof args.durationMs === "number" && Number.isFinite(args.durationMs)
+          ? args.durationMs
+          : Math.max(48, (rawPoints.length - 1) * SWIPE_STEP_MS)),
+      );
+      let prevAt = 0;
+      const scheduled = rawPoints.map((pt, index) => {
+        const proposed = pt.atMs ?? Math.round((fallbackTotalMs * index) / (rawPoints.length - 1));
+        const atMs = Math.max(prevAt, Math.min(TOUCH_PATH_MAX_DURATION_MS, proposed));
+        prevAt = atMs;
+        return { x: pt.x, y: pt.y, atMs };
+      });
+
+      let droppedMoves = 0;
+      const serial = await deps.inputSerial(laneId);
+      if (!serial || !streams.hasDisplaySize(serial)) {
+        const adbStarted = performance.now();
+        const booted = await requireBooted(laneId);
+        const first = scheduled[0]!;
+        const last = scheduled[scheduled.length - 1]!;
+        const durationMs = Math.max(48, last.atMs || fallbackTotalMs);
+        await adbInput(booted.adbPath, booted.serial, [
+          "swipe",
+          String(Math.round(first.x)), String(Math.round(first.y)),
+          String(Math.round(last.x)), String(Math.round(last.y)),
+          String(Math.round(durationMs)),
+        ]);
+        droppedMoves = Math.max(0, scheduled.length - 2);
+        return {
+          ok: true,
+          action: "touch-path",
+          points: scheduled.length,
+          dispatchMs: Math.max(0, Math.round(performance.now() - adbStarted)),
+          droppedMoves,
+        };
+      }
+
+      const dense = densifyAndroidTouchPath(scheduled);
+      const gestureIdleMs = Math.max(TOUCH_IDLE_RELEASE_MS, (dense.at(-1)?.atMs ?? 0) + 2_000);
+      const gesture = await streams.prepareTouch(serial).catch(asStreamFailure);
+      // Start the gesture clock after scrcpy is ready so cold stream startup
+      // never causes the waypoint loop to drop middle points.
+      const started = performance.now();
+      let last = dense[0]!;
+      let downSent = false;
+      try {
+        const downEvent: AndroidTouchEvent = { action: "down", x: last.x, y: last.y };
+        await gesture.send(downEvent).catch(asStreamFailure);
+        downSent = true;
+        trackTouchEvent(laneId, serial, downEvent, gestureIdleMs);
+        let idx = 1;
+        while (idx < dense.length) {
+          const elapsed = performance.now() - started;
+          while (idx < dense.length - 1 && elapsed >= dense[idx + 1]!.atMs + SWIPE_STEP_MS) {
+            idx += 1;
+            droppedMoves += 1;
+          }
+          const target = dense[idx]!;
+          const remaining = target.atMs - (performance.now() - started);
+          if (remaining > 0.5) await sleep(remaining);
+          const moveEvent: AndroidTouchEvent = { action: "move", x: target.x, y: target.y };
+          trackTouchEvent(laneId, serial, moveEvent, gestureIdleMs);
+          await gesture.send(moveEvent).catch(asStreamFailure);
+          last = target;
+          idx += 1;
+        }
+      } finally {
+        // Always lift immediately at the final waypoint with zero trailing hold.
+        if (downSent) {
+          const upEvent: AndroidTouchEvent = { action: "up", x: last.x, y: last.y };
+          trackTouchEvent(laneId, serial, upEvent);
+          await gesture.send(upEvent).catch(() => undefined);
+        }
+        gesture.finish();
+      }
+      return {
+        ok: true,
+        action: "touch-path",
+        points: scheduled.length,
+        dispatchMs: Math.max(0, Math.round(performance.now() - started)),
+        droppedMoves,
+      };
     },
 
     async tap(args) {
@@ -132,22 +360,34 @@ export function createAndroidInput(deps: AndroidInputDeps): AndroidInputApi {
         ]);
         return;
       }
-      const steps = Math.ceil(durationMs / SWIPE_STEP_MS);
+      const steps = Math.max(2, Math.ceil(durationMs / SWIPE_STEP_MS));
+      const gesture = await streams.prepareTouch(serial).catch(asStreamFailure);
       let point = { x: fromX, y: fromY };
-      await touch(serial, [{ action: "down", ...point }]);
+      let downSent = false;
       const started = performance.now();
       try {
+        const downEvent: AndroidTouchEvent = { action: "down", ...point };
+        await gesture.send(downEvent).catch(asStreamFailure);
+        downSent = true;
+        trackTouchEvent(laneId, serial, downEvent);
         for (let step = 1; step <= steps; step += 1) {
           const t = step / steps;
           const remaining = started + durationMs * t - performance.now();
-          if (remaining > 0) await sleep(remaining);
+          if (remaining > 0.5) await sleep(remaining);
           const next = { x: fromX + (toX - fromX) * t, y: fromY + (toY - fromY) * t };
-          await touch(serial, [{ action: "move", ...next }]);
+          const moveEvent: AndroidTouchEvent = { action: "move", ...next };
+          trackTouchEvent(laneId, serial, moveEvent);
+          await gesture.send(moveEvent).catch(asStreamFailure);
           point = next;
         }
       } finally {
         // Always lift the finger, or the device keeps a pointer down.
-        await touch(serial, [{ action: "up", ...point }]);
+        if (downSent) {
+          const upEvent: AndroidTouchEvent = { action: "up", ...point };
+          trackTouchEvent(laneId, serial, upEvent);
+          await gesture.send(upEvent).catch(() => undefined);
+        }
+        gesture.finish();
       }
     },
 
@@ -169,6 +409,20 @@ export function createAndroidInput(deps: AndroidInputDeps): AndroidInputApi {
       const text = typeof args.text === "string" ? args.text : "";
       const submit = args.submit === true;
       if (!text && !submit) return;
+      const shouldCheckFocus = Boolean(text)
+        && args.source !== "user"
+        && args.checkFocus !== false
+        && args.allowUnfocused !== true;
+      if (shouldCheckFocus) {
+        const booted = await requireBooted(laneId);
+        const dump = await runAdbOutput(booted, ["shell", "dumpsys", "input_method"], { timeoutMs: 2_000, signal }).catch(() => null);
+        if (dump && dump.exitCode === 0) {
+          const focusState = parseAndroidEditableFocus(dump.text);
+          if (focusState === "not_editable") {
+            throw new Error("No editable text field has keyboard focus. Tap a text field first or use fill-element (or pass allowUnfocused to bypass).");
+          }
+        }
+      }
       const serial = await deps.inputSerial(laneId);
       if (serial) {
         if (text) await streams.sendText(serial, text).catch(asStreamFailure);

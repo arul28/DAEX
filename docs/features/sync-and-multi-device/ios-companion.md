@@ -659,7 +659,13 @@ launches (connect, foreground, every 3 s on the Hub). See
   `SpeechTranscriber` in the phone's first supported preferred language, or the
   one picked in Settings › Chat › Dictation (`DictationLanguage`, saved on the
   phone). The glossary's term corrections apply in every language; its English
-  fillers only to English.
+  fillers only to English. Tapping the mic shows the dune and Cancel right away.
+  Only a slow start shows “Starting…”. The phone buffers early audio while the analyzer
+  starts. Progressive transcription shows tentative words in a lighter color.
+  Done inserts once in the original composer. If that composer is gone, the
+  phone copies the result and shows a notice. Cancel leaves the draft alone.
+  An interrupted recording keeps the words already recognized. If the microphone
+  stops during startup, the app cancels that start and asks you to try again.
 - **Drafts and scheduled sends** (`WorkDraftScheduleSheet`) need the
   `chat.*Draft` actions; attaching a draft claims it first.
 - **Chips** (`WorkComposerTypedTriggers.swift`, `WorkThreadEntityRules.swift`)
