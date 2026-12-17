@@ -1,5 +1,6 @@
 import type { OpenProjectBinding } from "../../../../shared/types/core";
 import { createPendingRequestChannel } from "../../../lib/pendingRequestChannel";
+import { rootAppStoreApi, selectActiveProjectRoot } from "../../../state/appStore";
 
 /**
  * "Open this path in the Work tab's Files panel" — a one-shot request channel.
@@ -33,6 +34,11 @@ export type FilesOpenRequest = {
   line?: number;
   column?: number;
   /**
+   * Originating project surface scope (`projectBinding.key ?? projectRoot`) so
+   * parked warm surfaces never steal or clear another project's pending file open.
+   */
+  projectScopeKey?: string | null;
+  /**
    * Distinguishes two requests for the same path so clicking the same filename
    * twice re-opens it, rather than being swallowed as a duplicate.
    */
@@ -47,8 +53,20 @@ const channel = createPendingRequestChannel<FilesOpenRequest>("files-open");
  */
 export const nextFilesOpenNonce = channel.nextNonce;
 
+function activeRootProjectScopeKey(): string | null {
+  try {
+    const state = rootAppStoreApi.getState();
+    return state.projectBinding?.key?.trim() || selectActiveProjectRoot(state)?.trim() || null;
+  } catch {
+    return null;
+  }
+}
+
 export function requestFilesOpenInTools(request: FilesOpenRequest): void {
-  channel.request(request);
+  const projectScopeKey = request.projectScopeKey !== undefined
+    ? (request.projectScopeKey?.trim() || null)
+    : activeRootProjectScopeKey();
+  channel.request(projectScopeKey ? { ...request, projectScopeKey } : request);
 }
 
 /**

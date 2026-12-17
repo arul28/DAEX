@@ -16,8 +16,13 @@ const reveals = createKeyedPendingStore<PendingFileReveal>();
 
 const revealListeners = new Set<(path: string, workspaceId: string | null) => void>();
 
+function revealStorageKey(path: string, workspaceId: string | null | undefined): string {
+  const ws = workspaceId?.trim();
+  return ws ? `${ws}::${path}` : path;
+}
+
 export function setPendingReveal(path: string, reveal: PendingFileReveal, workspaceId: string | null = null): void {
-  reveals.set(path, reveal);
+  reveals.set(revealStorageKey(path, workspaceId), reveal);
   for (const listener of revealListeners) listener(path, workspaceId);
 }
 
@@ -31,4 +36,11 @@ export function subscribePendingReveals(listener: (path: string, workspaceId: st
   return () => revealListeners.delete(listener);
 }
 
-export const takePendingReveal = reveals.take;
+export function takePendingReveal(path: string, workspaceId?: string | null): PendingFileReveal | null {
+  const ws = workspaceId?.trim();
+  if (ws) {
+    const scoped = reveals.take(revealStorageKey(path, ws));
+    if (scoped) return scoped;
+  }
+  return reveals.take(path);
+}

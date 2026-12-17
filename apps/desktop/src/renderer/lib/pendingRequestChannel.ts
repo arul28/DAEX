@@ -39,19 +39,28 @@ export type PendingRequestChannel<T> = {
   request: (payload: T) => T & { nonce: string };
   /** Mint a nonce without sending, for callers that assemble the request themselves. */
   nextNonce: () => string;
-  /** Drain a request made before the consumer mounted; null when there is none. */
-  takePending: () => (T & { nonce: string }) | null;
-  /** Drop the hold — called by a live consumer that has already acted on it. */
-  clearPending: () => void;
+  /**
+   * Drain a request made before the consumer mounted; null when there is none.
+   * When `matches` is supplied, drains only the newest matching request and
+   * leaves other projects' pending requests intact.
+   */
+  takePending: (matches?: (request: T & { nonce: string }) => boolean) => (T & { nonce: string }) | null;
+  /**
+   * Drop the hold — called by a live consumer that has already acted on it.
+   * When `nonce` is supplied, drops only that exact request.
+   */
+  clearPending: (nonce?: string) => void;
   subscribe: (listener: (request: T & { nonce: string }) => void) => () => void;
   /** Test seam: drops queued state so one test cannot leak into the next. */
   resetForTests: () => void;
 };
 
+const MAX_PENDING_REQUESTS = 16;
+
 export function createPendingRequestChannel<T>(noncePrefix: string): PendingRequestChannel<T> {
   type Request = T & { nonce: string };
   const listeners = new Set<(request: Request) => void>();
-  let pendingRequest: Request | null = null;
+  let pendingRequests: Request[] = [];
   let nonceCounter = 0;
 
   const nextNonce = (): string => {
@@ -67,18 +76,48 @@ export function createPendingRequestChannel<T>(noncePrefix: string): PendingRequ
       const next = (typeof carried === "string" && carried.length > 0
         ? payload
         : { ...payload, nonce: nextNonce() }) as Request;
-      pendingRequest = next;
+      const scopeKey = payload != null && typeof payload === "object"
+        ? ((payload as unknown as { projectScopeKey?: unknown }).projectScopeKey ?? null)
+        : null;
+      if (typeof scopeKey === "string" && scopeKey.length > 0) {
+        pendingRequests = pendingRequests.filter((entry) => {
+          const entryScope = entry != null && typeof entry === "object"
+            ? (entry as unknown as { projectScopeKey?: unknown }).projectScopeKey
+            : null;
+          return entryScope !== scopeKey;
+        });
+        pendingRequests.push(next);
+        if (pendingRequests.length > MAX_PENDING_REQUESTS) {
+          pendingRequests = pendingRequests.slice(-MAX_PENDING_REQUESTS);
+        }
+      } else {
+        pendingRequests = [next];
+      }
       for (const listener of listeners) listener(next);
       return next;
     },
     nextNonce,
-    takePending: () => {
-      const request = pendingRequest;
-      pendingRequest = null;
-      return request;
+    takePending: (matches) => {
+      if (!matches) {
+        const latest = pendingRequests.length > 0 ? pendingRequests[pendingRequests.length - 1]! : null;
+        pendingRequests = [];
+        return latest;
+      }
+      for (let i = pendingRequests.length - 1; i >= 0; i -= 1) {
+        const candidate = pendingRequests[i]!;
+        if (matches(candidate)) {
+          pendingRequests.splice(i, 1);
+          return candidate;
+        }
+      }
+      return null;
     },
-    clearPending: () => {
-      pendingRequest = null;
+    clearPending: (nonce) => {
+      if (!nonce) {
+        pendingRequests = [];
+        return;
+      }
+      pendingRequests = pendingRequests.filter((entry) => entry.nonce !== nonce);
     },
     subscribe: (listener) => {
       listeners.add(listener);
@@ -88,7 +127,7 @@ export function createPendingRequestChannel<T>(noncePrefix: string): PendingRequ
     },
     resetForTests: () => {
       listeners.clear();
-      pendingRequest = null;
+      pendingRequests = [];
       nonceCounter = 0;
     },
   };

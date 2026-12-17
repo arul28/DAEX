@@ -171,7 +171,7 @@ export function CodeViewer({
     const editor = editorRef.current;
     if (!editor || path !== ctxRef.current.tab.path) return;
     if (targetWorkspaceId && targetWorkspaceId !== ctxRef.current.workspaceId) return;
-    consumePendingReveal(path, editor);
+    consumePendingReveal(path, ctxRef.current.workspaceId, editor);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }), []);
 
@@ -227,11 +227,11 @@ export function CodeViewer({
       }, 120);
     });
     // Jump to a line requested by the search overlay (one-shot).
-    consumePendingReveal(tab.path, editor);
+    consumePendingReveal(tab.path, workspaceId, editor);
   }
 
-  function consumePendingReveal(path: string, editor: Monaco.editor.IStandaloneCodeEditor) {
-    const reveal = takePendingReveal(path);
+  function consumePendingReveal(path: string, targetWorkspaceId: string | null | undefined, editor: Monaco.editor.IStandaloneCodeEditor) {
+    const reveal = takePendingReveal(path, targetWorkspaceId);
     if (!reveal || reveal.line <= 0) return;
     requestAnimationFrame(() => {
       try {

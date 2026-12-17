@@ -165,10 +165,13 @@ export function IssueLaunchHostContent({ initialRequest }: { initialRequest?: Pe
         : "";
       void copyLaunchPromptToClipboard(lastPrompt);
     }
+    const launchProjectScopeKey = projectBinding?.key?.trim() || projectRoot?.trim() || null;
     const creatingPlaceholders = entries
       .filter(({ config }) => !config.existingLaneId)
       .map(({ issue }) => ({ issueId: launchIssueIdentity(issue), tracker: issue.tracker, name: issue.laneName }));
-    if (creatingPlaceholders.length) rememberCreatingIssues({ issues: creatingPlaceholders });
+    if (creatingPlaceholders.length) {
+      rememberCreatingIssues({ issues: creatingPlaceholders, projectScopeKey: launchProjectScopeKey });
+    }
 
     updateStates(() => {
       const next = new Map<string, BatchLaunchItemState>();
@@ -259,7 +262,11 @@ export function IssueLaunchHostContent({ initialRequest }: { initialRequest?: Pe
       ]).catch(() => undefined);
     }
     if (!pin && (result.createdLaneIds.length || result.createdSessionIds.length)) {
-      rememberLaunchedLanes({ laneIds: result.createdLaneIds, sessionIds: result.createdSessionIds });
+      rememberLaunchedLanes({
+        laneIds: result.createdLaneIds,
+        sessionIds: result.createdSessionIds,
+        projectScopeKey: launchProjectScopeKey,
+      });
     }
   }, [launchPromptClipboardEnabled, projectBinding, projectRoot, refreshLanes, updateStates]);
 

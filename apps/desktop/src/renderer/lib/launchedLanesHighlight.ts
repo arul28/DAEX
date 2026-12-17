@@ -1,3 +1,5 @@
+import { rootAppStoreApi, selectActiveProjectRoot } from "../state/appStore";
+
 /**
  * Cross-page signal for "these lanes were just launched" so the Lanes tab can
  * open its stack drawer and pulse/highlight the new agents after a batch launch
@@ -8,39 +10,87 @@
 export type LaunchedLanesHighlight = {
   laneIds: string[];
   sessionIds: string[];
+  /** Project surface scope (`projectBinding.key ?? projectRoot`) that owns this launch. */
+  projectScopeKey?: string | null;
   requestedAt: number;
 };
 
 const PENDING_TTL_MS = 30_000;
+const MAX_PENDING_HIGHLIGHTS = 16;
 
-let pending: LaunchedLanesHighlight | null = null;
+let pendingHighlights: LaunchedLanesHighlight[] = [];
 const listeners = new Set<(highlight: LaunchedLanesHighlight) => void>();
+
+function activeRootProjectScopeKey(): string | null {
+  try {
+    const state = rootAppStoreApi.getState();
+    return state.projectBinding?.key?.trim() || selectActiveProjectRoot(state)?.trim() || null;
+  } catch {
+    return null;
+  }
+}
+
+export function matchesLaunchedLanesScope(
+  entryScopeKey: string | null | undefined,
+  consumerScopeKey: string | null | undefined,
+): boolean {
+  const entry = entryScopeKey?.trim() || null;
+  if (!entry) return true;
+  const consumer = consumerScopeKey?.trim() || null;
+  return Boolean(consumer && consumer === entry);
+}
 
 function isExpired(highlight: LaunchedLanesHighlight): boolean {
   return Date.now() - highlight.requestedAt > PENDING_TTL_MS;
 }
 
-export function rememberLaunchedLanes(args: { laneIds: string[]; sessionIds: string[] }): void {
+export function rememberLaunchedLanes(args: {
+  laneIds: string[];
+  sessionIds: string[];
+  projectScopeKey?: string | null;
+}): void {
   const sessionIds = [...args.sessionIds];
   // Lane ids drive the Lanes tab's "creating" overlay while a launched agent
   // session materializes. Lane-only creates have no session to wait for, so do
   // not publish their lane ids into that loading path.
   const laneIds = sessionIds.length > 0 ? [...args.laneIds] : [];
   if (!laneIds.length && !sessionIds.length) return;
-  pending = {
+  const projectScopeKey = args.projectScopeKey !== undefined
+    ? (args.projectScopeKey?.trim() || null)
+    : activeRootProjectScopeKey();
+  const next: LaunchedLanesHighlight = {
     laneIds,
     sessionIds,
+    ...(projectScopeKey ? { projectScopeKey } : {}),
     requestedAt: Date.now(),
   };
-  for (const listener of listeners) listener(pending);
+  pendingHighlights = pendingHighlights.filter((entry) => (
+    !isExpired(entry)
+    && (!projectScopeKey || entry.projectScopeKey !== projectScopeKey)
+  ));
+  pendingHighlights.push(next);
+  if (pendingHighlights.length > MAX_PENDING_HIGHLIGHTS) {
+    pendingHighlights = pendingHighlights.slice(-MAX_PENDING_HIGHLIGHTS);
+  }
+  for (const listener of listeners) listener(next);
 }
 
-/** Consumes the pending highlight (one-shot) if it is still fresh. */
-export function consumeLaunchedLanesHighlight(): LaunchedLanesHighlight | null {
-  if (pending && isExpired(pending)) pending = null;
-  const current = pending;
-  pending = null;
-  return current;
+/** Consumes the pending highlight (one-shot) if it is still fresh and matches `projectScopeKey`. */
+export function consumeLaunchedLanesHighlight(projectScopeKey?: string | null): LaunchedLanesHighlight | null {
+  pendingHighlights = pendingHighlights.filter((entry) => !isExpired(entry));
+  if (projectScopeKey === undefined) {
+    const latest = pendingHighlights.pop() ?? null;
+    pendingHighlights = [];
+    return latest;
+  }
+  for (let i = pendingHighlights.length - 1; i >= 0; i -= 1) {
+    const candidate = pendingHighlights[i]!;
+    if (matchesLaunchedLanesScope(candidate.projectScopeKey, projectScopeKey)) {
+      pendingHighlights.splice(i, 1);
+      return candidate;
+    }
+  }
+  return null;
 }
 
 export function subscribeLaunchedLanesHighlight(
@@ -83,6 +133,8 @@ export type CreatingIssuePlaceholder = {
   tracker?: "linear" | "github" | "jira";
   /** Display name for the spinner tab (the prospective lane name). */
   name: string;
+  /** Project surface scope (`projectBinding.key ?? projectRoot`) that owns this placeholder. */
+  projectScopeKey?: string | null;
   /** When the placeholder was recorded (for TTL expiry). */
   requestedAt: number;
 };
@@ -110,12 +162,22 @@ function emitCreating(): void {
  */
 export function rememberCreatingIssues(args: {
   issues: Array<{ issueId: string; name: string; tracker?: "linear" | "github" | "jira" }>;
+  projectScopeKey?: string | null;
 }): void {
   if (!args.issues.length) return;
+  const projectScopeKey = args.projectScopeKey !== undefined
+    ? (args.projectScopeKey?.trim() || null)
+    : activeRootProjectScopeKey();
   const now = Date.now();
   for (const { issueId, name, tracker } of args.issues) {
     if (!issueId) continue;
-    creating.set(issueId, { issueId, name, ...(tracker ? { tracker } : {}), requestedAt: now });
+    creating.set(issueId, {
+      issueId,
+      name,
+      ...(tracker ? { tracker } : {}),
+      ...(projectScopeKey ? { projectScopeKey } : {}),
+      requestedAt: now,
+    });
   }
   emitCreating();
 }
@@ -128,10 +190,13 @@ export function clearCreatingIssue(issueId: string): void {
 /**
  * Snapshot the current fresh placeholders (does NOT clear them — placeholders
  * are cleared per-issue as lanes materialize). Expired entries are pruned.
+ * When `projectScopeKey` is supplied, only matching placeholders are returned.
  */
-export function consumeCreatingIssues(): CreatingIssuePlaceholder[] {
+export function consumeCreatingIssues(projectScopeKey?: string | null): CreatingIssuePlaceholder[] {
   pruneExpiredCreating();
-  return [...creating.values()];
+  const all = [...creating.values()];
+  if (projectScopeKey === undefined) return all;
+  return all.filter((entry) => matchesLaunchedLanesScope(entry.projectScopeKey, projectScopeKey));
 }
 
 /** Subscribe to placeholder changes; fires with the full current snapshot. */

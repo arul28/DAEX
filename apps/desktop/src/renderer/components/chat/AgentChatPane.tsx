@@ -8457,7 +8457,13 @@ function AgentChatPaneContent({
       }>).detail ?? {};
       // An event for a named chat is that chat's alone: a pane showing another
       // chat, or no chat yet (a draft tile), leaves it to the right pane.
-      if (detail.sessionId && detail.sessionId !== selectedSessionId) return;
+      // When no sessionId is named (e.g. a shortcut on a draft), only the
+      // visible active pane handles it so parked warm surfaces stay untouched.
+      if (detail.sessionId) {
+        if (detail.sessionId !== selectedSessionId) return;
+      } else if (!isTileVisible || !isTileActive) {
+        return;
+      }
       if (isLocalForkDetail(detail)) {
         // Scouts/CTOs have one continuous conversation and cannot fork in a lane.
         if (isPersistentIdentitySurface || Boolean(lockSessionId && hideWorkspaceChrome)) return;
@@ -8494,7 +8500,7 @@ function AgentChatPaneContent({
       window.removeEventListener("ade:chat:card-action", handler);
       window.removeEventListener("ade:chat:open-info", handler);
     };
-  }, [isTileVisible, localHandoffOpen, openChatActionsPane, selectedSessionId, selectedSubagentSnapshots]);
+  }, [isTileActive, isTileVisible, localHandoffOpen, openChatActionsPane, selectedSessionId, selectedSubagentSnapshots]);
   // The form belongs to the chat it opened on. A handoff selects the new chat,
   // and the user can switch chats with the form open; a form left open would
   // then hand off the other chat.

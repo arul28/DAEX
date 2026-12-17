@@ -838,15 +838,25 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
     if (work.sessionsById.has(pending.sessionId)) applySessionFocus(pending.sessionId, pending.laneHint);
   }, [applySessionFocus, work.sessionsById]);
 
+  const surfaceScopeKey = projectBinding?.key?.trim() || projectRoot?.trim() || null;
+
   // Jump-to-session bridge for spawned-chat deep links: `onOpenSession`
   // dispatches `ade:work:select-session`; this is the
   // listener that actually focuses the target chat in the Work tab. Without it
   // the buttons are dead (the event had no subscriber).
   useEffect(() => {
+    const matchesSurface = (detail?: { projectScopeKey?: string | null } | null): boolean => {
+      const requestedScope = detail?.projectScopeKey?.trim() || null;
+      if (requestedScope) {
+        return surfaceScopeKey ? requestedScope === surfaceScopeKey : workContentActive;
+      }
+      return workContentActive;
+    };
     const handler = (event: Event) => {
       const detail = (event as CustomEvent<{
         sessionId?: string;
         laneId?: string;
+        projectScopeKey?: string | null;
         /**
          * Set only by callers that can target a session on ANOTHER machine —
          * currently the command palette, whose thread search spans the same
@@ -856,6 +866,10 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
          */
         binding?: OpenProjectBinding | null;
       }>).detail;
+      // Ignore events aimed at another warm-mounted ProjectSurface BEFORE
+      // calling preventDefault(), so parked tabs never swallow or steal
+      // the active project's session focus.
+      if (!matchesSurface(detail)) return;
       const requestedId = detail?.sessionId?.trim() || null;
       // A child started from another computer names its parent by that
       // computer's address: open the parent's own row, on the parent's machine,
@@ -927,11 +941,11 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
     };
     window.addEventListener("ade:work:select-session", handler as EventListener);
     // A request sent before this tab first mounted (a window on Settings
-    // opening a chat): taken once, on the first run.
-    const pendingSelection = takePendingWorkSessionSelection();
+    // opening a chat): taken once, on the first run, only if aimed at this project.
+    const pendingSelection = takePendingWorkSessionSelection(matchesSurface);
     if (pendingSelection) handler(new CustomEvent("ade:work:select-session", { detail: pendingSelection }));
     return () => window.removeEventListener("ade:work:select-session", handler as EventListener);
-  }, [applySessionFocus, dropPendingGridReveal, hasLoadedSession, machineRouter, projectBinding?.key, queueGridReveal, refreshLanes, resolveSessionRuntimePin, revealInFocusGrid, work]);
+  }, [applySessionFocus, dropPendingGridReveal, hasLoadedSession, machineRouter, projectBinding?.key, queueGridReveal, refreshLanes, resolveSessionRuntimePin, revealInFocusGrid, surfaceScopeKey, work, workContentActive]);
 
   // A pane that cannot mount the menu itself (the chat actions pane's shell
   // rows) asks for it here, so there is still exactly one menu host. Only the
@@ -1752,13 +1766,18 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
   // including whatever was held while the page was still mounting.
   useEffect(() => {
     if (!workContentActive) return undefined;
-    const pending = takePendingWorkToolRequest();
+    const matchesToolRequest = (req: { projectScopeKey?: string | null }) => {
+      const target = req.projectScopeKey?.trim() || null;
+      return !target || !surfaceScopeKey || target === surfaceScopeKey;
+    };
+    const pending = takePendingWorkToolRequest(matchesToolRequest);
     if (pending) setWorkSidebarTool(pending.tool);
     return subscribeWorkToolRequests((request) => {
-      clearPendingWorkToolRequest();
+      if (!matchesToolRequest(request)) return;
+      clearPendingWorkToolRequest(request.nonce);
       setWorkSidebarTool(request.tool);
     });
-  }, [workContentActive, setWorkSidebarTool]);
+  }, [setWorkSidebarTool, surfaceScopeKey, workContentActive]);
 
   // A filename clicked in a chat opens in the tools-pane Files panel, which
   // means the panel has to exist first. The request itself is held in the
@@ -1766,18 +1785,22 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
   // to reveal the panel — it never has to know the path.
   useEffect(() => {
     if (!workContentActive) return undefined;
-    return subscribeFilesOpenInTools(() => {
+    return subscribeFilesOpenInTools((request) => {
+      const target = request.projectScopeKey?.trim() || null;
+      if (target && surfaceScopeKey && target !== surfaceScopeKey) return;
       setWorkSidebarTool("files");
     });
-  }, [workContentActive, setWorkSidebarTool]);
+  }, [setWorkSidebarTool, surfaceScopeKey, workContentActive]);
 
   // Open the Git tools pane once Work is showing the matching lane and machine
   // for a pending `open_diff` request (including retained voice calls returning
   // to their own chat/machine), so `LaneGitActionsPane` mounts and drains it.
   useEffect(() => {
     if (!workContentActive) return undefined;
-    const matchesActive = (req: { laneId: string | null; pin: OpenProjectBinding | null }) => {
+    const matchesActive = (req: { laneId: string | null; pin: OpenProjectBinding | null; projectScopeKey?: string | null }) => {
       if (req.laneId && req.laneId !== activeLaneId) return false;
+      const targetScope = req.projectScopeKey?.trim() || null;
+      if (!req.pin && targetScope && surfaceScopeKey && targetScope !== surfaceScopeKey) return false;
       const reqKey = projectStateKeyForBinding(
         effectiveRuntimeBinding(req.pin, projectBinding),
         projectRoot,
@@ -1802,6 +1825,7 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
     projectBinding,
     projectRoot,
     setWorkSidebarTool,
+    surfaceScopeKey,
     workContentActive,
     workToolsLanePin,
   ]);
