@@ -243,12 +243,13 @@ jobs:
           chmod +x "$bin/asc"
           echo "$bin" >> "$GITHUB_PATH"
 
-      # Reuse main's SwiftPM package cache (same key as ios-build-test/action.yml)
-      # so TestFlight builds skip cloning ClerkKit, Sentry, PostHog, etc. from GitHub.
+      # Reuse main's SwiftPM package cache (same path and key as
+      # ios-build-test/action.yml) so TestFlight builds skip cloning ClerkKit,
+      # Sentry, PostHog, etc. from GitHub.
       - name: Restore SwiftPM package cache
         uses: actions/cache/restore@v4
         with:
-          path: apps/ios/.spm-cache
+          path: ~/spm-packages
           key: spm-v1-${{ hashFiles('apps/ios/ADE.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved') }}
           restore-keys: spm-v1-
 
@@ -256,7 +257,6 @@ jobs:
         id: build
         continue-on-error: true
         env:
-          IOS_CLONED_SOURCE_PACKAGES_DIR: ${{ github.workspace }}/apps/ios/.spm-cache
           APPLE_API_KEY_P8: ${{ secrets.APPLE_API_KEY_P8 }}
           APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
           APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
@@ -274,6 +274,7 @@ jobs:
           DRY_RUN: ${{ inputs.dry_run && 'true' || '' }}
         run: |
           set -euo pipefail
+          export IOS_CLONED_SOURCE_PACKAGES_DIR="$HOME/spm-packages"
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           args=(--label "$LABEL" --sha "$SHA")
