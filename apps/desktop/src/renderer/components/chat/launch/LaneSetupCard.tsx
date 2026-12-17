@@ -433,7 +433,7 @@ export function LaneSetupCard({
   const reduceMotion = useReducedMotion();
   const hostReady = useChatLaunchHostReady(snapshot.launchId);
   const [detailsOpen, setDetailsOpen] = useState(false);
-  const [showPendingInCompact, setShowPendingInCompact] = useState(false);
+  const [expandedPendingKey, setExpandedPendingKey] = useState<string | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
@@ -547,12 +547,15 @@ export function LaneSetupCard({
   const metaSize = compact ? "text-[10.5px]" : "text-[length:calc(var(--chat-font-size)*11/14)]";
   // In compact failure panels (the corner slide-out), collapse untouched trailing
   // pending stages by default so the failed step, its error and Retry/Cancel stay
-  // immediately visible without scrolling.
+  // immediately visible without scrolling. Keyed on launch id + attempt timestamp
+  // so a reused card or retry collapses cleanly without an effect.
   const canFoldPending = compact && failed && !refused;
-  const hiddenPendingCount = canFoldPending && !showPendingInCompact
-    ? snapshot.stages.filter((stage) => stage.status === "pending").length
+  const pendingFoldKey = `${snapshot.launchId}:${snapshot.startedAt}:${snapshot.endedAt ?? ""}`;
+  const showPendingInCompact = expandedPendingKey === pendingFoldKey;
+  const pendingStageCount = canFoldPending
+    ? snapshot.stages.reduce((count, stage) => count + (stage.status === "pending" ? 1 : 0), 0)
     : 0;
-  const visibleStages = hiddenPendingCount > 0
+  const visibleStages = pendingStageCount > 0 && !showPendingInCompact
     ? snapshot.stages.filter((stage) => stage.status !== "pending")
     : snapshot.stages;
   const showActions = hasDetails || (envStage?.steps?.length ?? 0) > 0 || Boolean(onOpen) || Boolean(approvalUrl)
@@ -598,10 +601,10 @@ export function LaneSetupCard({
               />
             ))}
           </ul>
-          {canFoldPending && snapshot.stages.some((stage) => stage.status === "pending") ? (
+          {pendingStageCount > 0 ? (
             <button
               type="button"
-              onClick={() => setShowPendingInCompact((open) => !open)}
+              onClick={() => setExpandedPendingKey((current) => (current === pendingFoldKey ? null : pendingFoldKey))}
               className={cn(
                 "mt-0.5 inline-flex items-center gap-1 rounded px-1 py-0.5 text-fg/40 transition-colors hover:bg-fg/[0.04] hover:text-fg/70",
                 metaSize,
@@ -615,7 +618,7 @@ export function LaneSetupCard({
               />
               {showPendingInCompact
                 ? "Hide remaining steps"
-                : `${hiddenPendingCount} remaining ${hiddenPendingCount === 1 ? "step" : "steps"}`}
+                : `${pendingStageCount} remaining ${pendingStageCount === 1 ? "step" : "steps"}`}
             </button>
           ) : null}
         </>
@@ -708,7 +711,7 @@ export function LaneSetupCard({
       ) : null}
 
       {showActions ? (
-        <div className={cn("mt-1 flex min-w-0 flex-wrap items-center gap-x-1 gap-y-1 border-t border-fg/[0.05] pt-1.5 -mx-1.5 px-0", metaSize)}>
+        <div className={cn("mt-1 flex min-w-0 flex-wrap items-center gap-x-1 gap-y-1 border-t border-fg/[0.05] pt-1.5 px-0", !compact && "-mx-1.5", metaSize)}>
           {hasDetails || (envStage?.steps?.length ?? 0) > 0 ? (
             <TextAction onClick={() => setDetailsOpen((open) => !open)} testId="lane-setup-details-toggle">
               <CaretRight
@@ -1020,7 +1023,7 @@ function LaneSetupCardFromPayload({
         return (
           <li key={row.key || `${row.text}:${index}`} data-testid="lane-setup-stage" data-stage-id={id ?? undefined} data-stage-status={status}>
             <StageLine icon={icon} status={status} label={row.text} detail={error ? null : row.detail ?? null} compact />
-            {error ? <StageErrorCallout error={error} className="text-[10.5px]" /> : null}
+            {error ? <StageErrorCallout error={error} compact className="text-[10.5px]" /> : null}
           </li>
         );
       })}

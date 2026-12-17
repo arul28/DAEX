@@ -2,7 +2,7 @@ import { currentRepositoryAddressHere } from "../../../../../ade-cli/src/service
 import fs from "node:fs/promises";
 import path from "node:path";
 import { app, ipcMain } from "electron";
-import type { CloudLaneLaunchAttachmentSource, CloudLaneLaunchCallRequest, CloudLaneLaunchCallResult } from "../../../shared/cloudLaneLaunch";
+import { parseCloudLaneLaunchAttachmentSources, type CloudLaneLaunchCallRequest, type CloudLaneLaunchCallResult } from "../../../shared/cloudLaneLaunch";
 import { normalizeGitRemoteIdentity } from "../../../shared/crossMachineHandoff";
 import { IPC } from "../../../shared/ipc";
 import type {
@@ -130,45 +130,6 @@ export function registerCloudLaneLaunchIpc(args: {
     }, { remoteProjects: (targetId) => remote.projects(targetId), logger });
   };
 
-  const parseAttachmentSources = (raw: unknown): Record<string, CloudLaneLaunchAttachmentSource> | null => {
-    if (!isRecord(raw)) return null;
-    const parsed: Record<string, CloudLaneLaunchAttachmentSource> = {};
-    let count = 0;
-    for (const [key, value] of Object.entries(raw)) {
-      if (!key || !isRecord(value)) continue;
-      if (value.kind === "bytes" && typeof value.data === "string" && typeof value.filename === "string") {
-        parsed[key] = {
-          kind: "bytes",
-          data: value.data,
-          filename: value.filename,
-          ...(typeof value.mimeType === "string" ? { mimeType: value.mimeType } : {}),
-        };
-        count += 1;
-      } else if (value.kind === "local" && typeof value.sourcePath === "string" && value.sourcePath.trim()) {
-        parsed[key] = {
-          kind: "local",
-          sourcePath: value.sourcePath,
-          ...(typeof value.filename === "string" ? { filename: value.filename } : {}),
-        };
-        count += 1;
-      } else if (
-        value.kind === "remote"
-        && typeof value.targetId === "string" && value.targetId.trim()
-        && typeof value.projectId === "string" && value.projectId.trim()
-        && typeof value.rootPath === "string" && value.rootPath.trim()
-      ) {
-        parsed[key] = {
-          kind: "remote",
-          targetId: value.targetId,
-          projectId: value.projectId,
-          rootPath: value.rootPath,
-        };
-        count += 1;
-      }
-    }
-    return count > 0 ? parsed : null;
-  };
-
   /**
    * The composer may hold a draft's files on this device (`ade-held:` bytes),
    * stage them from a local path here, or have them on another paired machine.
@@ -184,7 +145,7 @@ export function registerCloudLaneLaunchIpc(args: {
     const targetId = typeof source?.targetId === "string" ? source.targetId : null;
     const projectId = typeof source?.projectId === "string" ? source.projectId : null;
     const rootPath = typeof source?.rootPath === "string" ? source.rootPath : null;
-    const attachmentSources = parseAttachmentSources(request.attachmentSources);
+    const attachmentSources = parseCloudLaneLaunchAttachmentSources(request.attachmentSources);
     const bindings = new Map<string, Promise<OpenProjectBinding & { kind: "remote" }>>();
     const readFromRemote = async (
       remoteTarget: { targetId: string; projectId: string; rootPath: string },
@@ -193,7 +154,10 @@ export function registerCloudLaneLaunchIpc(args: {
       const cacheKey = `${remoteTarget.targetId}\u0000${remoteTarget.projectId}\u0000${remoteTarget.rootPath}`;
       let binding = bindings.get(cacheKey);
       if (!binding) {
-        binding = resolveSourceBinding(remoteTarget.targetId, remoteTarget.projectId, remoteTarget.rootPath);
+        binding = (async () => {
+          await remote.connect(remoteTarget.targetId);
+          return await remote.resolveBinding(remoteTarget.targetId, remoteTarget.projectId, remoteTarget.rootPath);
+        })();
         bindings.set(cacheKey, binding);
       }
       const answer = await remote.callAction(await binding, { domain: "chat", action: "getImageDataUrl", args: { path: filePath } });
@@ -210,10 +174,6 @@ export function registerCloudLaneLaunchIpc(args: {
         : null,
       readRemoteImage: readFromRemote,
     });
-  };
-  const resolveSourceBinding = async (targetId: string, projectId: string, rootPath: string) => {
-    await remote.connect(targetId);
-    return await remote.resolveBinding(targetId, projectId, rootPath);
   };
 
   /** Starts not yet held by the service (their files still copying), by launch id. */
@@ -299,8 +259,21 @@ export function registerCloudLaneLaunchIpc(args: {
             return { owned: true, result: await service.startNow(idArgs) };
           case "queueMessage": {
             const queued = request.args as ChatLaunchQueueMessageArgs;
-            const localCopies = await copyFilesFromSource(request, requireLaunchId(launchId), queued.attachments);
-            return { owned: true, result: await service.queueMessage(queued, localCopies) };
+            const normalizedLaunchId = requireLaunchId(launchId);
+            const localCopies = await copyFilesFromSource(request, normalizedLaunchId, queued.attachments);
+            try {
+              return { owned: true, result: await service.queueMessage(queued, localCopies) };
+            } catch (error) {
+              await Promise.all(Object.values(localCopies).map((copyPath) =>
+                fs.rm(copyPath, { force: true }).catch((rmError: unknown) => {
+                  logger.warn("cloud_lane_launch.queued_file_rollback_failed", {
+                    launchId: normalizedLaunchId,
+                    error: rmError instanceof Error ? rmError.message : String(rmError),
+                  });
+                }),
+              ));
+              throw error;
+            }
           }
           case "completeClient":
             return { owned: true, result: await service.completeClient(request.args as ChatLaunchCompleteClientArgs) };

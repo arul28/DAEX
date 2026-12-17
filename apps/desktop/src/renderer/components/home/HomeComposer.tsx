@@ -3,6 +3,7 @@ import { CaretDown, Check, DownloadSimple, GitBranch, GitFork, Terminal } from "
 import * as DropdownMenu from "@radix-ui/react-dropdown-menu";
 import { useNavigate } from "react-router-dom";
 import { machineIdForBinding } from "../../../shared/machineIdentity";
+import { CLOUD_LAUNCH_MAX_FILE_BYTES } from "../../../../../account-directory/src/cloud/contract";
 import { BRAND } from "../../../shared/brand";
 import { laneDisplayName, PRIMARY_LANE_DISPLAY_NAME } from "../../../shared/laneDisplayName";
 import { ADE_FREE_DEFAULT_MODEL_IDS, computerRunsAdeFreeModel } from "../../../shared/adeFreeModels";
@@ -838,6 +839,7 @@ export default function HomeComposer({
             attachments={attachments}
             composerMachineBinding={attachmentBinding}
             holdFilesOnDevice={holdFilesOnDevice}
+            holdFilesMaxBytes={isCloudTarget ? CLOUD_LAUNCH_MAX_FILE_BYTES : undefined}
             attachmentPersistenceUnavailableReason={attachmentUnavailable}
             allowAttachmentOnlySubmit
             pendingInput={null}

@@ -20,6 +20,7 @@ import { plainErrorText } from "../../lib/plainError";
 import { BRAND } from "../../../shared/brand";
 import { readAttachmentImageDataUrl } from "../../lib/attachmentImage";
 import { base64ToBytes } from "../../lib/base64";
+import { draftAttachmentImageMimeType } from "./draftAttachmentSources";
 import { hydrateHeldAttachment, isHeldAttachmentPath } from "./heldChatAttachments";
 import type { ChatAttachmentAnnotateCallbacks } from "./chatAttachmentAnnotationTypes";
 import type { ImageAnnotatorSaveResult } from "./ImageAnnotator";
@@ -32,6 +33,8 @@ const ImageAnnotator = lazy(() => import("./ImageAnnotator").then((module) => ({
 
 const IMAGE_PATH_PATTERN = /\.(png|jpe?g|gif|webp|bmp|avif)$/i;
 const HELD_TEXT_PATH_PATTERN = /\.(txt|md|markdown|json|jsonl|csv|tsv|log|xml|yaml|yml|toml|ini|env|sh|bash|zsh|ps1|bat|js|jsx|ts|tsx|mjs|cjs|py|rb|go|rs|java|kt|swift|c|cc|cpp|h|hpp|cs|php|html|css|scss|sql|graphql|diff|patch)$/i;
+/** Cap held-text `<pre>` previews so multi-megabyte logs/CSVs don't stall chat layout. */
+const MAX_HELD_TEXT_PREVIEW_BYTES = 200 * 1024;
 
 function isHeldTextPreviewable(filename: string, mimeType: string | null): boolean {
   const mime = mimeType?.trim().toLowerCase() ?? "";
@@ -51,7 +54,8 @@ type ResolveState =
   | { status: "loading" }
   | { status: "ready"; target: AttachmentViewerTarget }
   | { status: "held-image"; dataUrl: string }
-  | { status: "held-text"; text: string }
+  | { status: "held-text"; text: string; truncatedFromBytes: number | null }
+  | { status: "held-info"; message: string }
   | { status: "error"; message: string };
 
 /**
@@ -137,15 +141,22 @@ export function ChatAttachmentPreviewModal({
         }
         const mime = entry.mimeType?.trim().toLowerCase() ?? "";
         if (mime.startsWith("image/") || IMAGE_PATH_PATTERN.test(entry.filename)) {
-          setState({ status: "held-image", dataUrl: `data:${entry.mimeType || "image/png"};base64,${entry.data}` });
+          const imageMime = mime.startsWith("image/") ? mime : draftAttachmentImageMimeType(entry.filename);
+          setState({ status: "held-image", dataUrl: `data:${imageMime};base64,${entry.data}` });
           return;
         }
         if (isHeldTextPreviewable(entry.filename, entry.mimeType)) {
-          const text = new TextDecoder("utf-8", { fatal: false }).decode(base64ToBytes(entry.data));
-          setState({ status: "held-text", text });
+          const allBytes = base64ToBytes(entry.data);
+          const truncated = allBytes.byteLength > MAX_HELD_TEXT_PREVIEW_BYTES;
+          const slice = truncated ? allBytes.subarray(0, MAX_HELD_TEXT_PREVIEW_BYTES) : allBytes;
+          const text = new TextDecoder("utf-8", { fatal: false }).decode(slice);
+          setState({ status: "held-text", text, truncatedFromBytes: truncated ? allBytes.byteLength : null });
           return;
         }
-        setState({ status: "error", message: "This file is kept on this device until you send and will be uploaded when you press Send." });
+        setState({ status: "held-info", message: "This file is kept on this device until you send and will be uploaded when you press Send." });
+      }).catch((error: unknown) => {
+        if (cancelled) return;
+        setState({ status: "error", message: plainErrorText(error, `${BRAND.NAME} couldn't open the attachment.`) });
       });
       return () => {
         cancelled = true;
@@ -214,6 +225,7 @@ export function ChatAttachmentPreviewModal({
   }, [state, title]);
 
   const isImage = tab?.viewerKind === "image"
+    || state.status === "held-image"
     || Boolean(fallbackImageDataUrl)
     || Boolean(editedImageUrl)
     || IMAGE_PATH_PATTERN.test(attachmentPath);
@@ -225,12 +237,12 @@ export function ChatAttachmentPreviewModal({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // The pixels the annotator draws on: the latest edit, else the bytes the
-  // tile already holds, else a read on the attachment's own machine. The
+  // The pixels the annotator draws on: the latest edit, else the held or tile
+  // bytes already in memory, else a read on the attachment's own machine. The
   // annotator calls this once per open (or Retry) and owns the loading and
   // error states.
   const loadAnnotationSource = async (): Promise<string> => {
-    const known = editedImageUrl ?? fallbackImageDataUrl;
+    const known = editedImageUrl ?? (state.status === "held-image" ? state.dataUrl : null) ?? fallbackImageDataUrl;
     if (known) return known;
     const result = await readAttachmentImageDataUrl(attachmentPath, pin, { reader: chatImageReader });
     return result.dataUrl;
@@ -352,76 +364,74 @@ export function ChatAttachmentPreviewModal({
           </button>
         </div>
         <div className={annotating ? "flex min-h-0 flex-1 flex-col" : "min-h-0 flex-1"}>
-          {annotating && annotation ? (
-            <AnnotatorErrorBoundary onBack={stopAnnotating}>
-              <Suspense
-                fallback={(
-                  <Centered>
-                    <span className="flex flex-col items-center gap-3">
-                      <span>Opening {title}…</span>
-                      <button type="button" className="kit-btn kit-btn-ghost" data-size="sm" onClick={stopAnnotating}>
-                        Cancel
-                      </button>
-                    </span>
-                  </Centered>
-                )}
-              >
-                <ImageAnnotator
-                  loadImageDataUrl={loadAnnotationSource}
-                  title={title}
-                  canRevertToOriginal={annotation.canRevertToOriginal === true}
-                  onSave={saveAnnotation}
-                  onRevertToOriginal={annotation.onRevertToOriginal ? revertAnnotation : undefined}
-                  onCancel={stopAnnotating}
+          {(() => {
+            if (annotating && annotation) {
+              return (
+                <AnnotatorErrorBoundary onBack={stopAnnotating}>
+                  <Suspense
+                    fallback={(
+                      <Centered>
+                        <span className="flex flex-col items-center gap-3">
+                          <span>Opening {title}…</span>
+                          <button type="button" className="kit-btn kit-btn-ghost" data-size="sm" onClick={stopAnnotating}>
+                            Cancel
+                          </button>
+                        </span>
+                      </Centered>
+                    )}
+                  >
+                    <ImageAnnotator
+                      loadImageDataUrl={loadAnnotationSource}
+                      title={title}
+                      canRevertToOriginal={annotation.canRevertToOriginal === true}
+                      onSave={saveAnnotation}
+                      onRevertToOriginal={annotation.onRevertToOriginal ? revertAnnotation : undefined}
+                      onCancel={stopAnnotating}
+                    />
+                  </Suspense>
+                </AnnotatorErrorBoundary>
+              );
+            }
+            if (editedImageUrl) {
+              return <PreviewImage src={editedImageUrl} alt={title} testId="chat-attachment-annotated-image" />;
+            }
+            if (state.status === "loading") return <Centered>Opening {title}…</Centered>;
+            if (state.status === "held-image") return <PreviewImage src={state.dataUrl} alt={title} />;
+            if (state.status === "held-text") {
+              return (
+                <div className="flex h-full min-h-0 flex-col">
+                  {state.truncatedFromBytes != null ? (
+                    <div className="shrink-0 border-b border-fg/8 bg-fg/[0.03] px-4 py-1.5 text-[11px] text-fg/60">
+                      Showing the first {Math.round(MAX_HELD_TEXT_PREVIEW_BYTES / 1024)} KB of {Math.max(1, Math.round(state.truncatedFromBytes / 1024)).toLocaleString()} KB. The full file will be sent.
+                    </div>
+                  ) : null}
+                  <pre className="min-h-0 flex-1 overflow-auto whitespace-pre-wrap break-words p-4 font-mono text-[12px] leading-relaxed text-fg/85">
+                    {state.text}
+                  </pre>
+                </div>
+              );
+            }
+            if (state.status === "held-info") return <Centered>{state.message}</Centered>;
+            if (state.status === "error") {
+              return fallbackImageDataUrl
+                ? <PreviewImage src={fallbackImageDataUrl} alt={title} />
+                : <Centered tone="danger">{state.message}</Centered>;
+            }
+            if (tab && files) {
+              return (
+                <ViewerHost
+                  key={viewerEpoch}
+                  workspaceId={state.target.workspaceId}
+                  files={files}
+                  rootPath={state.target.rootPath}
+                  tab={tab}
+                  theme={theme}
+                  registry={registry}
                 />
-              </Suspense>
-            </AnnotatorErrorBoundary>
-          ) : editedImageUrl ? (
-            <div className="flex h-full items-center justify-center p-4">
-              <img
-                src={editedImageUrl}
-                alt={title}
-                className="max-h-full max-w-full rounded object-contain"
-                data-testid="chat-attachment-annotated-image"
-              />
-            </div>
-          ) : state.status === "loading" ? (
-            <Centered>Opening {title}…</Centered>
-          ) : state.status === "held-image" ? (
-            <div className="flex h-full items-center justify-center p-4">
-              <img
-                src={state.dataUrl}
-                alt={title}
-                className="max-h-full max-w-full rounded object-contain"
-              />
-            </div>
-          ) : state.status === "held-text" ? (
-            <pre className="h-full w-full overflow-auto whitespace-pre-wrap break-words p-4 font-mono text-[12px] leading-relaxed text-fg/85">
-              {state.text}
-            </pre>
-          ) : state.status === "error" ? (
-            fallbackImageDataUrl ? (
-              <div className="flex h-full items-center justify-center p-4">
-                <img
-                  src={fallbackImageDataUrl}
-                  alt={title}
-                  className="max-h-full max-w-full rounded object-contain"
-                />
-              </div>
-            ) : (
-              <Centered tone="danger">{state.message}</Centered>
-            )
-          ) : tab && files ? (
-            <ViewerHost
-              key={viewerEpoch}
-              workspaceId={state.target.workspaceId}
-              files={files}
-              rootPath={state.target.rootPath}
-              tab={tab}
-              theme={theme}
-              registry={registry}
-            />
-          ) : null}
+              );
+            }
+            return null;
+          })()}
         </div>
       </div>
     </Dialog>
@@ -474,6 +484,19 @@ class AnnotatorErrorBoundary extends Component<{ onBack: () => void; children: R
       </Centered>
     );
   }
+}
+
+function PreviewImage({ src, alt, testId }: { src: string; alt: string; testId?: string }) {
+  return (
+    <div className="flex h-full items-center justify-center p-4">
+      <img
+        src={src}
+        alt={alt}
+        className="max-h-full max-w-full rounded object-contain"
+        data-testid={testId}
+      />
+    </div>
+  );
 }
 
 function Centered({ children, tone }: { children: ReactNode; tone?: "danger" }) {

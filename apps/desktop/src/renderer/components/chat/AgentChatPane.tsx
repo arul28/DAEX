@@ -659,7 +659,7 @@ import { chatNoticeReducer, noticeForChat, shownChatNotice, type ChatNotice } fr
 import { chatQueueMachineKey, isCloudChatPin, isCloudPin, noteQueuedChatPicksSent, queuedSendSettings, savedChatComputerGone, savedChatLocation } from "../../state/cloudSavedChats";
 import { isCloudMacInstanceId } from "../../../shared/cloudMac";
 import { wokenMachineConnectWaitMs } from "../../../shared/wokenMachine";
-import { holdAttachmentBytes, isHeldAttachmentPath, releaseHeldAttachments, releaseSentHeldAttachments } from "./heldChatAttachments";
+import { hasHeldAttachmentBytesInMemory, holdAttachmentBytes, isHeldAttachmentPath, releaseHeldAttachments, releaseSentHeldAttachments } from "./heldChatAttachments";
 import {
   buildAttachmentOrdinalIds,
   normalizeAttachmentOrdinalIds,
@@ -784,6 +784,8 @@ import {
 import { buildAccountCloudDraftStart, buildNewLaneLaunchArgs } from "./launch/newLaneLaunchArgs";
 import { adeCloudStartBranchReady, startAdeCloudLaunch } from "./launch/adeCloudLaunch";
 import { hasLocalCloudDraftBytes, readCloudDraftAttachmentBytes } from "./launch/cloudLaunchAttachmentSources";
+import { heldAttachmentGoneMessage } from "../../../shared/cloudLaneLaunch";
+import { CLOUD_LAUNCH_MAX_FILE_BYTES } from "../../../../../account-directory/src/cloud/contract";
 import { cloudLaunchScope, laneOnLaunchMachine } from "./launch/cloudLaunchScope";
 import { useDraftCloudPick } from "./useDraftCloudPick";
 import {
@@ -14476,7 +14478,11 @@ function AgentChatPaneContent({
   }, []);
 
   const addAttachment = useCallback((attachment: AgentChatFileRef) => {
-    claimDraftAttachmentOwner();
+    // Device-held (`ade-held:`) and URL attachments don't live on `draftExecutionBinding`,
+    // so adding them must not overwrite an existing remote owner for earlier draft files.
+    if (attachment.type !== "image-url" && !isHeldAttachmentPath(attachment.path)) {
+      claimDraftAttachmentOwner();
+    }
     setAttachments((prev) => {
       if (prev.some((entry) => entry.path === attachment.path)) return prev;
       return [...prev, attachment];
@@ -17536,6 +17542,14 @@ function AgentChatPaneContent({
       return false;
     }
     const prepared = prepareDraftLaunch(snapshot);
+    // DAEX Web keeps held attachments only in memory: catch evicted held files before clearing the composer.
+    const missingHeld = prepared.selectedAttachments.find(
+      (file) => file.type !== "image-url" && isHeldAttachmentPath(file.path) && !hasHeldAttachmentBytesInMemory(file.path),
+    );
+    if (missingHeld) {
+      setError({ message: heldAttachmentGoneMessage(missingHeld.path), kind: "status" });
+      return false;
+    }
     // Files kept on this device (`ade-held:` or in-window bytes) upload directly;
     // only non-image files stranded on another machine have no remote reader.
     const notImages = prepared.selectedAttachments
@@ -17563,6 +17577,7 @@ function AgentChatPaneContent({
       .map((file) => ({
         name: file.path.split(/[\\/]/).pop() || "file",
         read: () => readCloudDraftAttachmentBytes(file, filesPin, readMachineFile),
+        ...(isHeldAttachmentPath(file.path) ? { release: () => releaseHeldAttachments([file.path]) } : {}),
       }));
     let start: ReturnType<typeof buildAccountCloudDraftStart>;
     try {
@@ -17912,35 +17927,52 @@ function AgentChatPaneContent({
     // not copy them before that computer was connected).
     // One that can't be saved sends nothing: the draft keeps the message and
     // every file.
-    // A DAEX Cloud launch uploads files from this computer itself (`carryAttachments`).
-    if (!cloudSend && snapshot.attachments.some((attachment) => !isPortableDraftAttachment(attachment) || isHeldAttachmentPath(attachment.path))) {
-      // One computer for the files and the chat: the copy waits, and the
-      // picker stays open meanwhile.
-      const filesPin = draftExecutionBindingRef.current;
+    // Stages device-held (`ade-held:`) and cross-machine attachments onto `pin`
+    // before sending to a real target machine (local, paired, or existing cloud lane).
+    const stageDraftAttachmentsForPin = async (
+      currentSnapshot: DraftLaunchSnapshot,
+      pin: OpenProjectBinding | null,
+      machineName: string | null | undefined,
+      fallbackAttachmentOwner: OpenProjectBinding | null,
+    ): Promise<DraftLaunchSnapshot | null> => {
+      if (!currentSnapshot.attachments.some((attachment) => !isPortableDraftAttachment(attachment) || isHeldAttachmentPath(attachment.path))) {
+        return currentSnapshot;
+      }
       try {
         const deviceHeld = await prepareDeviceHeldForSend({
           api: agentChatApiRef.current,
           sessionId: null,
-          pin: filesPin,
-          attachments: snapshot.attachments,
+          pin,
+          attachments: currentSnapshot.attachments,
           carriesComments: false,
           machineRests: false,
-          machineName: draftMachineDisplayNameRef.current,
+          machineName,
           copySavedElsewhere: true,
-          fallbackAttachmentOwner: draftAttachmentOwnerBindingRef.current,
+          fallbackAttachmentOwner,
         });
-        snapshot = { ...snapshot, attachments: deviceHeld.attachments };
         for (const path of deviceHeld.stagedHeldPaths) launchHeldAttachmentPathsRef.current.add(path);
+        return { ...currentSnapshot, attachments: deviceHeld.attachments };
       } catch (heldError) {
         setError({ message: heldError instanceof Error ? heldError.message : String(heldError), kind: "failure" });
-        return;
+        return null;
       }
-      if (!paneMountedRef.current) return;
+    };
+    // A new DAEX Cloud lane launch uploads files straight from main (`cloudLaunchFileCopies`).
+    if (!cloudSend) {
+      const filesPin = draftExecutionBindingRef.current;
+      const staged = await stageDraftAttachmentsForPin(
+        snapshot,
+        filesPin,
+        draftMachineDisplayNameRef.current,
+        draftAttachmentOwnerBindingRef.current,
+      );
+      if (!staged || !paneMountedRef.current) return;
       if ((draftExecutionBindingRef.current?.key ?? null) !== (filesPin?.key ?? null)) {
         // The box still holds the files as they were; the next Send copies them to the new computer.
         setError({ message: "The computer changed while your files were copying. Send again.", kind: "hint" });
         return;
       }
+      snapshot = staged;
     }
     if (cloudSend) {
       // Send is off while the label above the box shows; this is the guard.
@@ -18066,31 +18098,17 @@ function AgentChatPaneContent({
         return;
       }
       setError(null);
-      if (snapshot.attachments.some((attachment) => !isPortableDraftAttachment(attachment) || isHeldAttachmentPath(attachment.path))) {
-        try {
-          const deviceHeld = await prepareDeviceHeldForSend({
-            api: agentChatApiRef.current,
-            sessionId: null,
-            pin: laneBinding,
-            attachments: snapshot.attachments,
-            carriesComments: false,
-            machineRests: false,
-            machineName: cloudLane.laneName,
-            copySavedElsewhere: true,
-            fallbackAttachmentOwner: draftAttachmentOwnerBindingRef.current ?? draftExecutionBindingRef.current,
-          });
-          snapshot = { ...snapshot, attachments: deviceHeld.attachments };
-          for (const path of deviceHeld.stagedHeldPaths) launchHeldAttachmentPathsRef.current.add(path);
-        } catch (heldError) {
-          draftLaunchInFlightKeysRef.current.delete(cloudRequestKey);
-          setError({ message: heldError instanceof Error ? heldError.message : String(heldError), kind: "failure" });
-          return;
-        }
-        if (!paneMountedRef.current) {
-          draftLaunchInFlightKeysRef.current.delete(cloudRequestKey);
-          return;
-        }
+      const stagedForCloudLane = await stageDraftAttachmentsForPin(
+        snapshot,
+        laneBinding,
+        cloudLane.laneName,
+        draftAttachmentOwnerBindingRef.current ?? draftExecutionBindingRef.current,
+      );
+      if (!stagedForCloudLane || !paneMountedRef.current) {
+        draftLaunchInFlightKeysRef.current.delete(cloudRequestKey);
+        return;
       }
+      snapshot = stagedForCloudLane;
       await ensureHarnessPresetOnBrain(draftLaunchBrainRef.current.presetId, { targetsAnotherMachine: true });
       void copyPromptForLaunch(snapshot.text);
       await runRendererOwnedDraftLaunch({
@@ -26694,6 +26712,7 @@ function AgentChatPaneContent({
             annotationHandlers={draftAnnotationHandlers}
             composerMachineBinding={composerMachineBinding}
             holdFilesOnDevice={holdCloudFilesOnDevice}
+            holdFilesMaxBytes={holdCloudFilesOnDevice ? CLOUD_LAUNCH_MAX_FILE_BYTES : undefined}
             composerMachineLabel={launchRunsOnAdeCloud ? ADE_CLOUD_NAME : null}
             machineChipAction={machineChipAction}
             laneMove={laneMoveSource}

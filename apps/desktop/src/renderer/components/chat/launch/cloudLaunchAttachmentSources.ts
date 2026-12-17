@@ -1,31 +1,21 @@
-import type { CloudLaneLaunchAttachmentSource } from "../../../../shared/cloudLaneLaunch";
+import {
+  CLOUD_LAUNCH_CONTENT_TYPES,
+  heldAttachmentGoneMessage,
+  type CloudLaneLaunchAttachmentSource,
+} from "../../../../shared/cloudLaneLaunch";
 import { isAccountAnsweredPin } from "../../../../shared/adeCloud/binding";
 import type { AgentChatFileRef, OpenProjectBinding } from "../../../../shared/types";
 import { base64ToBytes } from "../../../lib/base64";
 import { attachmentMachine, draftAttachmentSource } from "../draftAttachmentSources";
-import { hydrateHeldAttachment, isHeldAttachmentPath } from "../heldChatAttachments";
-
-const CONTENT_TYPES: Record<string, string> = {
-  ".png": "image/png",
-  ".jpg": "image/jpeg",
-  ".jpeg": "image/jpeg",
-  ".gif": "image/gif",
-  ".webp": "image/webp",
-  ".heic": "image/heic",
-  ".pdf": "application/pdf",
-  ".txt": "text/plain",
-  ".md": "text/markdown",
-  ".json": "application/json",
-  ".csv": "text/csv",
-};
+import { hasHeldAttachmentBytesInMemory, hydrateHeldAttachment, isHeldAttachmentPath } from "../heldChatAttachments";
 
 function inferContentType(filename: string, mimeType: string | null | undefined, fileType: AgentChatFileRef["type"]): string {
   const explicit = mimeType?.trim().toLowerCase();
   if (explicit) return explicit;
   const dot = filename.lastIndexOf(".");
   if (dot >= 0) {
-    const ext = filename.slice(dot).toLowerCase();
-    if (CONTENT_TYPES[ext]) return CONTENT_TYPES[ext]!;
+    const known = CLOUD_LAUNCH_CONTENT_TYPES[filename.slice(dot).toLowerCase()];
+    if (known) return known;
   }
   return fileType === "image" ? "image/png" : "application/octet-stream";
 }
@@ -57,10 +47,10 @@ export async function resolveCloudLaunchAttachmentSources(
   fallbackOwner: OpenProjectBinding | null = null,
 ): Promise<Record<string, CloudLaneLaunchAttachmentSource> | null> {
   if (!attachments?.length) return null;
-  const out: Record<string, CloudLaneLaunchAttachmentSource> = {};
+  const out = Object.create(null) as Record<string, CloudLaneLaunchAttachmentSource>;
   let count = 0;
   for (const file of attachments) {
-    if (file.type === "image-url" || out[file.path]) continue;
+    if (file.type === "image-url" || Object.hasOwn(out, file.path)) continue;
     if (isHeldAttachmentPath(file.path)) {
       const held = await hydrateHeldAttachment(file.path);
       if (held) {
@@ -94,10 +84,13 @@ export async function resolveCloudLaunchAttachmentSources(
   return count > 0 ? out : null;
 }
 
-/** Whether a non-image file can be uploaded directly from bytes already held in this window (DAEX Web). */
+/**
+ * Whether a non-image file can be uploaded directly from bytes currently held
+ * in this window (DAEX Web has no IndexedDB store for held attachments).
+ */
 export function hasLocalCloudDraftBytes(file: AgentChatFileRef): boolean {
   if (file.type === "image-url") return true;
-  if (isHeldAttachmentPath(file.path)) return true;
+  if (isHeldAttachmentPath(file.path)) return hasHeldAttachmentBytesInMemory(file.path);
   return draftAttachmentSource(file.path)?.kind === "bytes";
 }
 
@@ -113,10 +106,7 @@ export async function readCloudDraftAttachmentBytes(
 ): Promise<{ bytes: Uint8Array; contentType: string }> {
   if (isHeldAttachmentPath(file.path)) {
     const held = await hydrateHeldAttachment(file.path);
-    if (!held) {
-      const name = file.path.split(/[\\/]/).pop() || "a file";
-      throw new Error(`"${name}" was kept on this device until you sent, and its file isn't here anymore. Remove it and attach it again.`);
-    }
+    if (!held) throw new Error(heldAttachmentGoneMessage(file.path));
     return {
       bytes: base64ToBytes(held.data),
       contentType: inferContentType(held.filename, held.mimeType, file.type),

@@ -118,7 +118,7 @@ const LaunchRow = React.memo(function LaunchRow({ launch }: { launch: ChatLaunch
     <li
       data-testid="chat-launch-row"
       data-launch-id={launch.launchId}
-      className={cn("py-2 first:pt-0.5 last:pb-0.5 transition-colors", expanded ? "" : "rounded-md px-1 hover:bg-fg/[0.03]")}
+      className={cn("px-1 py-2 first:pt-0.5 last:pb-0.5 transition-colors", !expanded && "rounded-md hover:bg-fg/[0.03]")}
     >
       <button
         type="button"

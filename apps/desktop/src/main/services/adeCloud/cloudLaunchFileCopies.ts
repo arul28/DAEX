@@ -2,13 +2,20 @@ import { randomUUID } from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { CLOUD_LAUNCH_MAX_FILE_BYTES } from "../../../../../account-directory/src/cloud/contract";
-import type { CloudLaneLaunchAttachmentSource } from "../../../shared/cloudLaneLaunch";
+import { maxBase64EncodedLength } from "../../../shared/chatAttachmentLimits";
+import {
+  HELD_ATTACHMENT_PATH_PREFIX,
+  heldAttachmentGoneMessage,
+  type CloudLaneLaunchAttachmentSource,
+} from "../../../shared/cloudLaneLaunch";
 import { AdeExpectedError } from "../../../shared/expectedError";
 import type { AgentChatFileRef } from "../../../shared/types";
 import { BRAND } from "../../../shared/brand";
 
-const HELD_PATH_PREFIX = "ade-held:";
 const MAX_FILE_MB = Math.round(CLOUD_LAUNCH_MAX_FILE_BYTES / (1024 * 1024));
+const MAX_BASE64_CHARS = maxBase64EncodedLength(CLOUD_LAUNCH_MAX_FILE_BYTES);
+const MAX_COPY_STEM_CHARS = 120;
+const BASE64_PATTERN = /^[A-Za-z0-9+/]*={0,2}$/;
 
 /**
  * An ADE Cloud launch runs in this app's main process, while a draft's files
@@ -36,19 +43,19 @@ export async function copyLaunchFilesFromSource(input: {
   /** The image's data URL, read on a specific remote machine named by `attachmentSources`. */
   readRemoteImage?: ((remote: { targetId: string; projectId: string; rootPath: string }, filePath: string) => Promise<string>) | null;
 }): Promise<Record<string, string>> {
-  const copies: Record<string, string> = {};
+  const copies = Object.create(null) as Record<string, string>;
+  const sources = input.attachmentSources;
+  const readRemote = input.readRemoteImage ?? null;
   for (const file of input.attachments ?? []) {
-    if (file.type === "image-url" || copies[file.path]) continue;
+    if (file.type === "image-url" || Object.hasOwn(copies, file.path)) continue;
     const name = fileNameOf(file.path);
-    const hint = input.attachmentSources?.[file.path] ?? null;
+    const hint = sources && Object.hasOwn(sources, file.path) ? sources[file.path] ?? null : null;
 
     if (hint?.kind === "bytes") {
       const bytes = decodeBase64(hint.data, name);
       assertWithinFileLimit(name, bytes.byteLength);
       const preferredName = fileNameOf(hint.filename || name);
-      const ext = extForBytes(preferredName, hint.mimeType);
-      await fs.mkdir(input.dir, { recursive: true });
-      const copy = path.join(input.dir, `${randomUUID().slice(0, 8)}-${withExt(safeFileName(preferredName), ext)}`);
+      const copy = await prepareCopyPath(input.dir, preferredName, extForBytes(preferredName, hint.mimeType));
       await fs.writeFile(copy, bytes);
       copies[file.path] = copy;
       continue;
@@ -59,8 +66,7 @@ export async function copyLaunchFilesFromSource(input: {
       if (stat) {
         assertWithinFileLimit(name, stat.size);
         const preferredName = fileNameOf(hint.filename || hint.sourcePath || name);
-        await fs.mkdir(input.dir, { recursive: true });
-        const copy = path.join(input.dir, `${randomUUID().slice(0, 8)}-${safeFileName(preferredName)}`);
+        const copy = await prepareCopyPath(input.dir, preferredName, null);
         await fs.copyFile(hint.sourcePath, copy);
         copies[file.path] = copy;
         continue;
@@ -68,18 +74,22 @@ export async function copyLaunchFilesFromSource(input: {
       // Fall through to remote/local checks only if the original local path moved since staging.
     }
 
-    if (file.path.startsWith(HELD_PATH_PREFIX)) {
-      throw new AdeExpectedError(
-        `"${name}" was kept on this device until you sent, and its file isn't here anymore. Remove it and attach it again.`,
-        "user",
-      );
+    if (file.path.startsWith(HELD_ATTACHMENT_PATH_PREFIX)) {
+      throw new AdeExpectedError(heldAttachmentGoneMessage(file.path), "user");
     }
 
-    const remoteReader = hint?.kind === "remote" && input.readRemoteImage
-      ? (filePath: string) => input.readRemoteImage!(hint, filePath)
+    const explicitlyRemote = hint?.kind === "remote";
+    const remoteReader = explicitlyRemote && readRemote
+      ? (filePath: string) => readRemote(hint, filePath)
       : input.readSourceImage;
 
     if (!remoteReader) {
+      if (explicitlyRemote) {
+        throw new AdeExpectedError(
+          `${name} is on another computer that isn't reachable right now. Remove it, or attach it again from this computer.`,
+          "user",
+        );
+      }
       const stat = await statLocalFile(file.path);
       if (!stat) {
         throw new AdeExpectedError(
@@ -92,10 +102,13 @@ export async function copyLaunchFilesFromSource(input: {
     }
 
     if (file.type !== "image") {
-      const stat = await statLocalFile(file.path);
-      if (stat) {
-        assertWithinFileLimit(name, stat.size);
-        continue;
+      // Only fall back to this disk when no per-attachment remote owner was declared.
+      if (!explicitlyRemote) {
+        const stat = await statLocalFile(file.path);
+        if (stat) {
+          assertWithinFileLimit(name, stat.size);
+          continue;
+        }
       }
       throw new AdeExpectedError(
         `${name} is on the machine this project is open on, and ${BRAND.CLOUD_NAME} starts from this computer. Remove it, or attach it again from this computer.`,
@@ -105,21 +118,22 @@ export async function copyLaunchFilesFromSource(input: {
     // The source machine first: a file at the same path here can be a different one.
     let image: { bytes: Buffer; ext: string | null };
     try {
-      image = decodeDataUrl(await remoteReader(file.path));
+      image = decodeDataUrl(await remoteReader(file.path), name);
     } catch (error) {
-      // An image attached from this computer: the source machine doesn't have it.
-      const stat = await statLocalFile(file.path);
-      if (stat) {
-        assertWithinFileLimit(name, stat.size);
-        continue;
+      // Only treat a missing remote image as local when no per-attachment remote owner was declared;
+      // an explicitly remote attachment must never silently upload an unrelated local file at the same path.
+      if (!explicitlyRemote) {
+        const stat = await statLocalFile(file.path);
+        if (stat) {
+          assertWithinFileLimit(name, stat.size);
+          continue;
+        }
       }
       const why = error instanceof Error ? error.message : String(error);
       throw new AdeExpectedError(`${BRAND.NAME} couldn't get ${name} from the machine it was attached on: ${why.replace(/\.$/, "")}. Send again.`, "user");
     }
     assertWithinFileLimit(name, image.bytes.byteLength);
-    await fs.mkdir(input.dir, { recursive: true });
-    // A unique prefix: two files, or two messages of one launch, can share a name.
-    const copy = path.join(input.dir, `${randomUUID().slice(0, 8)}-${withExt(safeFileName(name), image.ext)}`);
+    const copy = await prepareCopyPath(input.dir, name, image.ext);
     await fs.writeFile(copy, image.bytes);
     copies[file.path] = copy;
   }
@@ -135,14 +149,28 @@ export function launchFileName(filePath: string, readPath: string): string {
   return readPath === filePath ? name : withExt(name, path.extname(readPath) || null);
 }
 
+/** Ensures `dir` exists and returns a unique Windows-safe destination path inside it. */
+async function prepareCopyPath(dir: string, filename: string, ext: string | null): Promise<string> {
+  await fs.mkdir(dir, { recursive: true });
+  return path.join(dir, `${randomUUID().slice(0, 8)}-${safeFileName(withExt(filename, ext))}`);
+}
+
 /** Split on both separators: the path can come from a machine with the other OS. */
 function fileNameOf(filePath: string): string {
   return filePath.split(/[\\/]/).pop() || "attachment";
 }
 
-/** Characters Windows doesn't allow in a name (`:` would write an NTFS stream). */
+/** Characters Windows doesn't allow in a name (`:` would write an NTFS stream), plus trailing dots/spaces and path-length cap. */
 function safeFileName(name: string): string {
-  return name.replace(/[<>:"|?*\u0000-\u001f]/g, "_");
+  const cleaned = name
+    .replace(/[<>:"|?*\u0000-\u001f]/g, "_")
+    .replace(/[. ]+$/, "")
+    .trim();
+  const base = cleaned || "attachment";
+  const ext = path.extname(base);
+  const stem = ext ? base.slice(0, base.length - ext.length) : base;
+  const clampedStem = (stem || "attachment").slice(0, MAX_COPY_STEM_CHARS);
+  return `${clampedStem}${ext.slice(0, 24)}`;
 }
 
 function withExt(name: string, ext: string | null): string {
@@ -152,6 +180,7 @@ function withExt(name: string, ext: string | null): string {
 }
 
 async function statLocalFile(filePath: string): Promise<{ size: number } | null> {
+  if (!filePath || !path.isAbsolute(filePath)) return null;
   try {
     const stat = await fs.stat(filePath);
     return stat.isFile() ? { size: stat.size } : null;
@@ -167,10 +196,14 @@ function assertWithinFileLimit(name: string, sizeBytes: number): void {
 }
 
 function decodeBase64(data: string, name: string): Buffer {
-  if (typeof data !== "string") {
+  const cleaned = data.replace(/\s+/g, "");
+  if (cleaned.length > MAX_BASE64_CHARS) {
+    throw new AdeExpectedError(`${name} is too large for ${BRAND.CLOUD_NAME} (each file can be at most ${MAX_FILE_MB} MB).`, "user");
+  }
+  if (!cleaned || cleaned.length % 4 === 1 || !BASE64_PATTERN.test(cleaned)) {
     throw new AdeExpectedError(`${BRAND.NAME} couldn't read ${name}. Remove it and attach it again.`, "user");
   }
-  return Buffer.from(data, "base64");
+  return Buffer.from(cleaned, "base64");
 }
 
 function extForBytes(filename: string, mimeType: string | null | undefined): string | null {
@@ -195,12 +228,13 @@ const EXTRA_EXTS: Record<string, string> = {
   "application/pdf": ".pdf",
 };
 
-function decodeDataUrl(dataUrl: string): { bytes: Buffer; ext: string | null } {
+function decodeDataUrl(dataUrl: string, name: string): { bytes: Buffer; ext: string | null } {
   const comma = dataUrl.indexOf(",");
   const head = comma < 0 ? "" : dataUrl.slice(0, comma);
   if (!head.startsWith("data:") || !head.endsWith(";base64")) {
     throw new Error(`the image came back in a form ${BRAND.NAME} can't read`);
   }
   const mime = head.slice("data:".length, -";base64".length).toLowerCase();
-  return { bytes: Buffer.from(dataUrl.slice(comma + 1), "base64"), ext: IMAGE_EXTS[mime] ?? null };
+  const bytes = decodeBase64(dataUrl.slice(comma + 1), name);
+  return { bytes, ext: IMAGE_EXTS[mime] ?? null };
 }

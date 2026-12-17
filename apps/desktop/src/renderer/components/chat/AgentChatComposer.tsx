@@ -2583,6 +2583,7 @@ function AgentChatComposerImpl({
   annotationHandlers,
   composerMachineBinding = null,
   holdFilesOnDevice = false,
+  holdFilesMaxBytes,
   composerMachineLabel = null,
   scheduledSendContext = null,
   machineChipAction = null,
@@ -2890,6 +2891,8 @@ function AgentChatComposerImpl({
    * yet (a local project with no open tab).
    */
   holdFilesOnDevice?: boolean;
+  /** Override byte limit for held files when the destination accepts more than the 10 MB legacy RPC cap (e.g. DAEX Cloud's 25 MB limit). */
+  holdFilesMaxBytes?: number;
   /**
    * Where the chat runs when its binding cannot say yet: an ADE Cloud launch
    * still being set up runs on its new computer, not on the tab's machine.
@@ -4729,7 +4732,7 @@ function AgentChatComposerImpl({
       // machine, and asking again mid-batch would only widen the window in
       // which half the files were staged under a different contract.
       // Held files go as bytes: no machine is asked how it stages.
-      const stagingMode = holdFilesOnDevice
+      const stagingMode = holdWritesOnDevice
         ? CONSERVATIVE_ATTACHMENT_STAGING_MODE
         : await readAttachmentStagingMode(attachmentApiPin, attachmentApi);
       for (const file of pickedFiles) {
@@ -4750,6 +4753,7 @@ function AgentChatComposerImpl({
           mode: stagingMode,
           sourcePath: window.ade?.project?.getDroppedPath?.(file) ?? null,
           requiresByteConversion: isHeicUpload,
+          ...(holdFilesOnDevice && holdFilesMaxBytes != null ? { holdMaxBytes: holdFilesMaxBytes } : {}),
         });
 
         const rejection = attachmentPlanRejection(
@@ -4985,7 +4989,8 @@ function AgentChatComposerImpl({
       // sleeping cloud computer or stalls for 30 s on a dropped link).
       let heldPath: string | null = null;
       if (holdWritesOnDevice) {
-        if (image.data.length > maxBase64EncodedLength(LEGACY_MAX_CHAT_ATTACHMENT_BYTES)) {
+        const heldByteCap = holdFilesOnDevice && holdFilesMaxBytes != null ? holdFilesMaxBytes : LEGACY_MAX_CHAT_ATTACHMENT_BYTES;
+        if (image.data.length > maxBase64EncodedLength(heldByteCap)) {
           throw new Error(holdFilesOnDevice
             ? "This image is too large to keep on this device until you send. Paste a smaller image."
             : "This image is too large to attach while the computer is asleep or offline. Wake it first or paste a smaller image.");

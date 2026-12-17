@@ -14,6 +14,7 @@ import { summarizeBackgroundSetup } from "../../shared/laneSetupBackground";
 import type { DraftLaunchSnapshot, NewDraftRequestMark } from "../lib/draftLaunchJobs";
 import type { WorkPtyLaunchArgs } from "../components/terminals/cliLaunch";
 import { announceChatLaunchClosed } from "../components/chat/launch/chatLaunchDraftRestore";
+import { isHeldAttachmentPath, releaseHeldAttachments } from "../components/chat/heldChatAttachments";
 import { dismissToast, showToast, updateToast } from "../components/app/toast/toastStore";
 
 /**
@@ -430,15 +431,34 @@ function pendingEndedAtFor(current: ChatLaunchEntry | undefined, merged: ChatLau
   return current && isChatLaunchPending(current.snapshot) && !isChatLaunchPending(merged) ? Date.now() : null;
 }
 
+/** Collects device-held (`ade-held:`) paths carried by a cloud launch's opening prompt and queued messages. */
+function cloudLaunchHeldPaths(snapshot: ChatLaunchSnapshot | null | undefined): string[] {
+  if (!snapshot?.cloud) return [];
+  const paths: string[] = [];
+  for (const attachment of snapshot.prompt.attachments ?? []) {
+    if (attachment.type !== "image-url" && isHeldAttachmentPath(attachment.path)) paths.push(attachment.path);
+  }
+  for (const queued of snapshot.queuedMessages ?? []) {
+    for (const attachment of queued.attachments ?? []) {
+      if (attachment.type !== "image-url" && isHeldAttachmentPath(attachment.path)) paths.push(attachment.path);
+    }
+  }
+  return paths;
+}
+
 /** Host-authored snapshot (start/retry results, events, list hydration). */
 export function applyChatLaunchSnapshot(binding: OpenProjectBinding | null, snapshot: ChatLaunchSnapshot): void {
   const cancelled: ChatLaunchSnapshot[] = [];
   const left: LeftChange[] = [];
+  let completedHeldPaths: string[] = [];
   setEntries((entries) => {
     const current = entries[snapshot.launchId];
     const merged = mergeEntrySnapshot(current, snapshot);
     if (current?.hostSeen && merged === current.snapshot && current.startError == null) return null;
     if (becameCancelled(current, merged)) cancelled.push(merged);
+    if (merged.phase === "completed" && current?.snapshot.phase !== "completed") {
+      completedHeldPaths = cloudLaunchHeldPaths(merged);
+    }
     left.push({ binding: current?.binding ?? binding, previous: current?.snapshot, next: merged });
     return {
       ...entries,
@@ -455,6 +475,7 @@ export function applyChatLaunchSnapshot(binding: OpenProjectBinding | null, snap
       },
     };
   });
+  if (completedHeldPaths.length > 0) releaseHeldAttachments(completedHeldPaths);
   announceCancelled(cancelled);
   noticeComputersLeft(left);
 }
@@ -634,14 +655,21 @@ export function removeOptimisticQueuedMessage(launchId: string, messageId: strin
   });
 }
 
-export function removeChatLaunch(launchId: string): void {
+export function removeChatLaunch(launchId: string, options: { keepHeldAttachments?: boolean } = {}): void {
   unsentQueuedMessages.delete(launchId);
+  let releasePaths: string[] = [];
   setEntries((entries) => {
-    if (!entries[launchId]) return null;
+    const current = entries[launchId];
+    if (!current) return null;
+    // Cancelled launches restore attachments back into the composer, which owns their lifetime.
+    if (!options.keepHeldAttachments && current.snapshot.phase !== "cancelled") {
+      releasePaths = cloudLaunchHeldPaths(current.snapshot);
+    }
     const next = { ...entries };
     delete next[launchId];
     return next;
   });
+  if (releasePaths.length > 0) releaseHeldAttachments(releasePaths);
 }
 
 const refreshingLaunchIds = new Set<string>();

@@ -280,7 +280,7 @@ export async function cancelChatLaunch(launchId: string, options: { restorePromp
       // The host never accepted it. Cancel anyway in case a timed-out start did
       // land, but never let that block removing the card.
       if (entry.binding) void window.ade?.chatLaunch?.cancel({ launchId }, entry.binding).catch(() => undefined);
-      removeChatLaunch(launchId);
+      removeChatLaunch(launchId, { keepHeldAttachments: restorePrompt });
       closeTab();
       return;
     }

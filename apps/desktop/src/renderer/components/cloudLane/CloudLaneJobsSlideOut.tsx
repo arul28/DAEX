@@ -17,7 +17,6 @@ import { CloudLaneJobSteps, JobElapsed } from "./CloudLaneJobCard";
 import { cloudLaneJobPresentation, cloudLaneJobTitle } from "./cloudLaneJobPresentation";
 import { dismissCloudLaneJob } from "./cloudLaneActions";
 import {
-  CLOUD_LANE_JOB_PANEL_DONE_MS,
   hideHere,
   useCloudLaneJobsSlideOutVisible,
   usePanelJobs,
@@ -85,7 +84,7 @@ const JobRow = React.memo(function JobRow({ job, account, single }: { job: Cloud
     }).finally(() => setDismissing(false));
   };
   return (
-    <li data-cloud-lane-job-row={job.jobId} data-job-phase={job.phase} className={cn("py-2 first:pt-0.5 last:pb-0.5 transition-colors", expanded ? "" : "rounded-md px-1 hover:bg-fg/[0.03]")}>
+    <li data-cloud-lane-job-row={job.jobId} data-job-phase={job.phase} className={cn("px-1 py-2 first:pt-0.5 last:pb-0.5 transition-colors", !expanded && "rounded-md hover:bg-fg/[0.03]")}>
       <div className="flex w-full min-w-0 items-start gap-1">
         <button
           type="button"

@@ -109,6 +109,24 @@ export function ToastCard({
     ? [...(model.actions ?? []), { ...failure.action, keepOpen: true }]
     : model.actions;
 
+  const renderFooter = (actionsMarginTop: number) => (
+    <>
+      {model.error ? (
+        <div role="alert" style={{ fontSize: 11.5, fontWeight: 500, color: noticeTone("error").text }}>
+          {model.error}
+        </div>
+      ) : null}
+      {failure.body}
+      <NoticeActions
+        actions={actions}
+        tone={model.tone}
+        size="md"
+        onAfterClick={onAction}
+        style={{ justifyContent: "flex-end", marginTop: actionsMarginTop }}
+      />
+    </>
+  );
+
   return (
     <div
       role={model.tone === "error" ? "alert" : "status"}
@@ -221,23 +239,7 @@ export function ToastCard({
               {model.message}
             </div>
           ) : null}
-          {!model.content ? (
-            <>
-              {model.error ? (
-                <div role="alert" style={{ fontSize: 11.5, fontWeight: 500, color: noticeTone("error").text }}>
-                  {model.error}
-                </div>
-              ) : null}
-              {failure.body}
-              <NoticeActions
-                actions={actions}
-                tone={model.tone}
-                size="md"
-                onAfterClick={onAction}
-                style={{ justifyContent: "flex-end", marginTop: 3 }}
-              />
-            </>
-          ) : null}
+          {!model.content ? renderFooter(3) : null}
         </div>
       </div>
       {model.content ? (
@@ -253,19 +255,7 @@ export function ToastCard({
           }}
         >
           <div data-ph-mask="" style={{ minWidth: 0 }}>{model.content}</div>
-          {model.error ? (
-            <div role="alert" style={{ fontSize: 11.5, fontWeight: 500, color: noticeTone("error").text }}>
-              {model.error}
-            </div>
-          ) : null}
-          {failure.body}
-          <NoticeActions
-            actions={actions}
-            tone={model.tone}
-            size="md"
-            onAfterClick={onAction}
-            style={{ justifyContent: "flex-end", marginTop: 2 }}
-          />
+          {renderFooter(2)}
         </div>
       ) : null}
     </div>
