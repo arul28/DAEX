@@ -247,9 +247,12 @@ struct CloudPlansCard: View {
           .foregroundStyle(current ? CloudBrandColor.skyText2 : ADEColor.textMuted)
           .padding(.top, 4)
         ForEach(Array(lines.enumerated()), id: \.element) { index, line in
-          Text("• \(line)\(index < lines.count - 1 ? ", or" : "")")
-            .font(.system(size: 12))
-            .foregroundStyle(strong)
+          HStack(alignment: .firstTextBaseline, spacing: 5) {
+            Text("•")
+            Text("\(line)\(index < lines.count - 1 ? ", or" : "")")
+          }
+          .font(.system(size: 12))
+          .foregroundStyle(strong)
         }
       }
     }
