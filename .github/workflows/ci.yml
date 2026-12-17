@@ -132,6 +132,7 @@ jobs:
           KEY: ${{ steps.cache_core.outputs.key }}
         run: |
           scripts/ci/prune-cache-entries.sh "nm-core-v4-${RUNNER_OS}-" "$KEY"
+          scripts/ci/prune-cache-entries.sh "nm-core-v3-${RUNNER_OS}-" "nm-core-v3-${RUNNER_OS}-none" || true
           scripts/ci/prune-cache-entries.sh "nm-core-v2-${RUNNER_OS}-" "nm-core-v2-${RUNNER_OS}-none" || true
 
       - name: Save core node_modules cache
