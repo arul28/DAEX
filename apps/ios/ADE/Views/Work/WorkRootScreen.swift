@@ -2502,6 +2502,11 @@ struct WorkRootListScreen: View, Equatable {
             ForEach(visibleSessionGroups) { group in
               workSessionGroupSection(group)
             }
+            if selectedStatus != .archived,
+               inputs.workHasMoreSettledSessions,
+               !visibleSessionGroups.contains(where: { $0.id == workSettledSectionId }) {
+              workLoadMoreSettledRow()
+            }
           }
           // A deleted chat is not archived: one quiet way to where it is.
           if selectedStatus == .archived, inputs.activeProjectId != nil {
@@ -3195,26 +3200,7 @@ struct WorkRootListScreen: View, Equatable {
           )
         }
         if group.id == workSettledSectionId, inputs.workHasMoreSettledSessions {
-          Button {
-            Task { await syncService.loadOlderSettledWorkSessions() }
-          } label: {
-            HStack(spacing: 6) {
-              if inputs.workLoadingMoreSettledSessions {
-                ProgressView()
-                  .controlSize(.small)
-              }
-              Text(inputs.workLoadingMoreSettledSessions ? "Loading older…" : "Show older settled")
-                .font(.caption.weight(.medium))
-                .foregroundStyle(ADEColor.textSecondary)
-            }
-            .frame(maxWidth: .infinity)
-            .padding(.vertical, 8)
-          }
-          .buttonStyle(.plain)
-          .disabled(inputs.workLoadingMoreSettledSessions)
-          .listRowInsets(workGroupedRowInsets)
-          .listRowBackground(Color.clear)
-          .listRowSeparator(.hidden)
+          workLoadMoreSettledRow()
         }
       }
     } header: {
@@ -3256,6 +3242,30 @@ struct WorkRootListScreen: View, Equatable {
     // On the `Section`, not on the header row: the header is no longer a row of
     // its own, and the lane deeplink scrolls to this id.
     .id(group.id)
+  }
+
+  @ViewBuilder
+  private func workLoadMoreSettledRow() -> some View {
+    Button {
+      Task { await syncService.loadOlderSettledWorkSessions() }
+    } label: {
+      HStack(spacing: 6) {
+        if inputs.workLoadingMoreSettledSessions {
+          ProgressView()
+            .controlSize(.small)
+        }
+        Text(inputs.workLoadingMoreSettledSessions ? "Loading older…" : "Show older settled")
+          .font(.caption.weight(.medium))
+          .foregroundStyle(ADEColor.textSecondary)
+      }
+      .frame(maxWidth: .infinity)
+      .padding(.vertical, 8)
+    }
+    .buttonStyle(.plain)
+    .disabled(inputs.workLoadingMoreSettledSessions)
+    .listRowInsets(workGroupedRowInsets)
+    .listRowBackground(Color.clear)
+    .listRowSeparator(.hidden)
   }
 
   /// One Workstream Group: its header, then its chats lifted out of every lane.

@@ -1114,6 +1114,14 @@ export function createSessionService({
   });
 
   let spawnLineageBackfillComplete = false;
+  let spawnLineageBackfillDataVersion: number | null = null;
+  const readDbDataVersion = (): number | null => {
+    try {
+      return db.get<{ data_version: number }>("pragma data_version")?.data_version ?? null;
+    } catch {
+      return null;
+    }
+  };
 
   const upsertSpawnLineage = (
     entries: ReadonlyArray<{
@@ -1171,7 +1179,15 @@ export function createSessionService({
    * full pass finds zero missing rows so steady-state polls pay zero SQL cost.
    */
   const listMissingSpawnLineageSessionIds = (options?: { includeArchived?: boolean }): string[] => {
-    if (spawnLineageBackfillComplete && options?.includeArchived === false) return [];
+    const dataVersion = readDbDataVersion();
+    if (
+      spawnLineageBackfillComplete
+      && options?.includeArchived === false
+      && dataVersion !== null
+      && dataVersion === spawnLineageBackfillDataVersion
+    ) {
+      return [];
+    }
     const whereSql = options?.includeArchived === false ? "and s.archived_at is null" : "";
     const missing = db.all<{ id: string; toolType: string | null; resumeMetadataJson: string | null }>(
       `
@@ -1183,7 +1199,10 @@ export function createSessionService({
       `,
     );
     if (!missing.length) {
-      if (options?.includeArchived === false) spawnLineageBackfillComplete = true;
+      if (options?.includeArchived === false) {
+        spawnLineageBackfillComplete = true;
+        spawnLineageBackfillDataVersion = readDbDataVersion();
+      }
       return [];
     }
     const nonChatEntries: Array<{
@@ -1218,6 +1237,7 @@ export function createSessionService({
     if (nonChatEntries.length > 0) upsertSpawnLineage(nonChatEntries);
     if (missingChatIds.length === 0 && options?.includeArchived === false) {
       spawnLineageBackfillComplete = true;
+      spawnLineageBackfillDataVersion = readDbDataVersion();
     }
     return missingChatIds;
   };
@@ -1468,6 +1488,12 @@ export function createSessionService({
     const SETTLED_ORDER_BY_SQL =
       "s.settled_at desc, coalesce(s.last_output_at, s.started_at) desc, s.started_at desc, s.id desc";
 
+    const settledOnlyLimit = effectiveLimit === null
+      ? effectiveSettledLimit
+      : effectiveSettledLimit === null
+        ? effectiveLimit
+        : Math.min(effectiveLimit, effectiveSettledLimit);
+
     // The live-first page: every unsettled row (up to `limit`), then only the
     // most recently settled ones in the room left. Ordering settled rows by
     // settlement and output recency (not creation time) keeps a long-running
@@ -1478,11 +1504,10 @@ export function createSessionService({
       extraParams: (string | number | null)[] = [],
     ): SessionRow[] => {
       if (settledOnly) {
-        const pageLimit = effectiveSettledLimit ?? effectiveLimit;
         return queryRows(
           settledExtraWhere(extraWhere),
           settledExtraParams(extraParams),
-          pageLimit,
+          settledOnlyLimit,
           SETTLED_ORDER_BY_SQL,
         );
       }
@@ -1518,9 +1543,8 @@ export function createSessionService({
     // to the merged, newest-first rows.
     const limitMergedRows = (rows: SessionRow[]): SessionRow[] => {
       if (settledOnly) {
-        const pageLimit = effectiveSettledLimit ?? effectiveLimit;
         const sorted = [...rows].sort(compareSettledRecencyDesc);
-        return pageLimit === null ? sorted : sorted.slice(0, pageLimit);
+        return settledOnlyLimit === null ? sorted : sorted.slice(0, settledOnlyLimit);
       }
       if (effectiveSettledLimit === null) {
         return effectiveLimit === null ? rows : rows.slice(0, effectiveLimit);
@@ -3173,6 +3197,7 @@ export function createSessionService({
       );
       if (!existing) return false;
       db.run("update terminal_sessions set archived_at = null where id = ?", [trimmed]);
+      spawnLineageBackfillComplete = false;
       emitChanged({ sessionId: trimmed, reason: "meta-updated" });
       return true;
     },
@@ -3192,6 +3217,7 @@ export function createSessionService({
         "update terminal_sessions set archived_at = null where lane_id = ? and archived_at = ?",
         [trimmed, laneArchivedAt],
       );
+      spawnLineageBackfillComplete = false;
       for (const sessionId of ids) emitChanged({ sessionId, reason: "meta-updated" });
       return ids;
     },

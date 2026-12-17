@@ -291,9 +291,11 @@ type ForeignSettledPagingEntry = {
   binding: OpenProjectBinding;
   hasMore: boolean;
   loading: boolean;
+  loadingToken?: number;
   exhausted: boolean;
   cursor: SettledSessionCursor | null;
 };
+let foreignSettledLoadingTokenSeq = 0;
 const foreignSettledPagingByMachineId = new Map<string, ForeignSettledPagingEntry>();
 const foreignSettledPagingListeners = new Set<() => void>();
 let foreignSettledPagingSnapshot: { hasMore: boolean; loading: boolean } = { hasMore: false, loading: false };
@@ -1347,6 +1349,7 @@ export function reconcileCrossMachineOptimisticSessions(
   binding: OpenProjectBinding,
   incoming: TerminalSessionSummary[],
   nowMs: number = Date.now(),
+  options: { isFullFirstPage?: boolean } = {},
 ): TerminalSessionSummary[] {
   const sessions = applyPendingForeignPins(binding, incoming, nowMs);
   const pending = pendingForeignOptimisticSessionsByBinding.get(binding.key);
@@ -1388,8 +1391,14 @@ export function reconcileCrossMachineOptimisticSessions(
     for (const [sessionId, entry] of older) {
       const authoritative = authoritativeById.get(sessionId);
       if (authoritative) {
-        // Row moved back into the fresh first page (e.g. unsettled or newly active): drop from older bucket.
-        older.delete(sessionId);
+        // Retire from the older bucket ONLY when confirmed on a genuine full
+        // first-page list (never when reconciling a narrow cadence or event patch
+        // that echoed the already-merged slice back to us).
+        if (options.isFullFirstPage) {
+          older.delete(sessionId);
+        } else {
+          older.set(sessionId, authoritative);
+        }
       } else if (!retainedIds.has(sessionId)) {
         retainedHydrated.push(entry);
         retainedIds.add(sessionId);
@@ -2286,7 +2295,8 @@ export async function loadMoreForeignSettledSessions(): Promise<void> {
       if (!current || current.loading || !current.hasMore || !current.cursor || !isForeignMachineOnline(entry.machineId)) return;
       const requestedCursor = current.cursor;
       const requestedBindingKey = current.binding.key;
-      foreignSettledPagingByMachineId.set(entry.machineId, { ...current, loading: true });
+      const requestToken = ++foreignSettledLoadingTokenSeq;
+      foreignSettledPagingByMachineId.set(entry.machineId, { ...current, loading: true, loadingToken: requestToken });
       emitForeignSettledPagingChange();
       try {
         const timeoutMs = entry.binding.kind === "remote"
@@ -2313,7 +2323,7 @@ export async function loadMoreForeignSettledSessions(): Promise<void> {
         );
         if (generation !== runtime.generation) return;
         const latest = foreignSettledPagingByMachineId.get(entry.machineId);
-        if (!latest || latest.binding.key !== requestedBindingKey) return;
+        if (!latest || latest.binding.key !== requestedBindingKey || latest.loadingToken !== requestToken) return;
         const decoded = decodeForeignSessions(raw).filter((session) => Boolean(session.settledAt));
         const store = rootAppStoreApi.getState();
         const existingSlice = store.crossMachineLanesByMachineId[entry.machineId];
@@ -2353,12 +2363,12 @@ export async function loadMoreForeignSettledSessions(): Promise<void> {
           cursor: nextCursor,
         });
       } catch {
-        if (generation !== runtime.generation) return;
+        // Handled by finally: releases loading if this request still owns the slot.
+      } finally {
         const latest = foreignSettledPagingByMachineId.get(entry.machineId);
-        if (latest) {
+        if (latest && latest.loading && latest.loadingToken === requestToken) {
           foreignSettledPagingByMachineId.set(entry.machineId, { ...latest, loading: false });
         }
-      } finally {
         emitForeignSettledPagingChange();
       }
     }),
@@ -2638,7 +2648,6 @@ async function readMachine(
     if (generation !== runtime.generation) return;
     const sessions = decodeForeignSessions(sessionsAnswer.result);
     if (sessionsAnswer.full) {
-      noteForeignSessionPage(machineId, sessions, binding, machineName);
       sessionFeeds.noteFullSessionList(machineId, targetId, previousSessions, sessions);
     }
     // A chat is rendered under its lane, so a chat launched on a lane this
@@ -2685,11 +2694,15 @@ async function readMachine(
       // Same retention contract as lanes: a PR read that failed or was not due
       // this tick omits the key, so the machine keeps what it last reported.
       ...(prResult ? { prs: prResult } : {}),
-      sessions: reconcileCrossMachineOptimisticSessions(binding, sessions),
+      sessions: reconcileCrossMachineOptimisticSessions(binding, sessions, Date.now(), {
+        isFullFirstPage: sessionsAnswer.full,
+      }),
       error: null,
     });
-    // Only a full page can say a launched chat is absent from it.
+    // Only a full page can say a launched chat is absent from it, and paging
+    // availability must publish AFTER the online slice commits to the store.
     if (sessionsAnswer.full) {
+      noteForeignSessionPage(machineId, sessions, binding, machineName);
       noteChatLaunchSourceRead(chatLaunchBindingKey(binding), readStartedAtMs, new Set(sessions.map((session) => session.id)));
     }
   } catch (error) {
@@ -2810,7 +2823,6 @@ async function readThisMachine(
       lanesDue ? readPrs() : null,
     ]);
     if (generation !== runtime.generation) return;
-    noteForeignSessionPage(slotId, sessions, binding, THIS_MACHINE_NAME);
     sessionFeeds.noteListedSessions(slotId, sessions);
     const lanes = await resolveLaneCadence(
       slotId,
@@ -2834,9 +2846,12 @@ async function readThisMachine(
       online: true,
       ...(lanes ? { lanes } : {}),
       ...(prs ? { prs } : {}),
-      sessions: reconcileCrossMachineOptimisticSessions(binding, sessions),
+      sessions: reconcileCrossMachineOptimisticSessions(binding, sessions, Date.now(), {
+        isFullFirstPage: true,
+      }),
       error: null,
     });
+    noteForeignSessionPage(slotId, sessions, binding, THIS_MACHINE_NAME);
     noteChatLaunchSourceRead(chatLaunchBindingKey(binding), readStartedAtMs, new Set(sessions.map((session) => session.id)));
   } catch (error) {
     if (generation !== runtime.generation) return;

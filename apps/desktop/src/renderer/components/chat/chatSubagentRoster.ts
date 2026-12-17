@@ -254,14 +254,16 @@ export function useChatChildRoster(
       return;
     }
     let cancelled = false;
+    let latestRequestId = 0;
     const refreshLaneSessions = (force: boolean) => {
+      const requestId = ++latestRequestId;
       void listSessionsCached(
         { laneId: resolvedLaneId, includeArchived: false, limit: null },
         force ? { force: true } : undefined,
         targetPin,
       )
         .then((rows) => {
-          if (cancelled) return;
+          if (cancelled || requestId !== latestRequestId) return;
           setLaneSessionsState({
             key: laneFetchKey,
             rows: rows.filter((row) => !row.archivedAt),

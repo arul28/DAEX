@@ -26241,14 +26241,15 @@ export function createAgentChatService(args: {
       if (!id) continue;
       const live = managedSessions.get(id)?.session;
       const source = live ?? readPersistedStateReadOnly(id);
-      const parentId = typeof source?.orchestrationParentSessionId === "string"
+      if (!source) continue;
+      const parentId = typeof source.orchestrationParentSessionId === "string"
         && source.orchestrationParentSessionId.trim().length > 0
         ? source.orchestrationParentSessionId.trim()
         : null;
-      const spawnKind: AgentChatSpawnKind | null = source?.spawnKind === "subagent" || source?.spawnKind === "peer"
+      const spawnKind: AgentChatSpawnKind | null = source.spawnKind === "subagent" || source.spawnKind === "peer"
         ? source.spawnKind
         : null;
-      const isHidden = Boolean(source?.identityKey || source?.sideChatParentSessionId);
+      const isHidden = Boolean(source.identityKey || source.sideChatParentSessionId);
       entries.push({ sessionId: id, orchestrationParentSessionId: parentId, spawnKind, isHidden });
     }
     return entries;

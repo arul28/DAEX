@@ -5380,6 +5380,7 @@ final class SyncService: ObservableObject {
   /// project switch.
   private var workExtraRetainedSessions: [String: TerminalSessionSummary] = [:]
   private var workExtraRetainedSessionOrder: [String] = []
+  private var workLoadingMoreSettledToken: Int = 0
   private var workHasLoadedOlderSettledPage = false
   private var workSettledCursor: [String: Any]? = nil
   private var workSettledExhausted = false
@@ -8475,6 +8476,7 @@ final class SyncService: ObservableObject {
       terminalStream.requestTokens.removeAll()
       prepareOutboundStateForProjectScopeChange()
       resetLanePayloadSignatures()
+      resetWorkSessionPagingAndRetentionState()
       // These rows are the old project's; the next Activity rebuild reads.
       lastFocusedActivityRows = nil
       // A pane belongs to the old project. Callers that intentionally open a
@@ -15530,6 +15532,17 @@ final class SyncService: ObservableObject {
     }
   }
 
+  private func resetWorkSessionPagingAndRetentionState() {
+    workExtraRetainedSessions.removeAll()
+    workExtraRetainedSessionOrder.removeAll()
+    workHasLoadedOlderSettledPage = false
+    workSettledCursor = nil
+    workSettledExhausted = false
+    workHasMoreSettledSessions = false
+    workLoadingMoreSettledSessions = false
+    workLoadingMoreSettledToken += 1
+  }
+
   private func evictWorkExtraRetainedSession(id: String) {
     if workExtraRetainedSessions.removeValue(forKey: id) != nil {
       workExtraRetainedSessionOrder.removeAll { $0 == id }
@@ -15539,27 +15552,44 @@ final class SyncService: ObservableObject {
   private func ensureMissingLanesHydrated(
     for rows: [TerminalSessionSummary],
     scope: SyncHydrationProjectScope
-  ) async {
-    guard !rows.isEmpty else { return }
+  ) async -> Bool {
+    guard !rows.isEmpty else { return true }
     let knownLaneIds = Set(await readDatabaseOffMain { $0.fetchLanes(includeArchived: true) }.map(\.id))
-    guard (try? requireCurrentHydrationProjectScope(scope)) != nil else { return }
+    guard (try? requireCurrentHydrationProjectScope(scope)) != nil else { return false }
     if !syncMissingWorkSessionLaneIds(sessions: rows, knownLaneIds: knownLaneIds).isEmpty {
-      try? await refreshLaneSnapshots(
-        includeStatus: false,
-        includeDecorations: false,
-        expectedScope: scope
-      )
+      do {
+        try await refreshLaneSnapshots(
+          includeStatus: false,
+          includeDecorations: false,
+          expectedScope: scope
+        )
+      } catch {
+        return false
+      }
+      guard (try? requireCurrentHydrationProjectScope(scope)) != nil else { return false }
+      let refreshedLaneIds = Set(await readDatabaseOffMain { $0.fetchLanes(includeArchived: true) }.map(\.id))
+      guard (try? requireCurrentHydrationProjectScope(scope)) != nil else { return false }
+      if !syncMissingWorkSessionLaneIds(sessions: rows, knownLaneIds: refreshedLaneIds).isEmpty {
+        return false
+      }
     }
+    return true
   }
 
+  @discardableResult
   private func retainExtraWorkSessions(
     _ rows: [TerminalSessionSummary],
     scope: SyncHydrationProjectScope,
     retainAcrossRefreshes: Bool = true
-  ) async {
-    guard !rows.isEmpty else { return }
-    await ensureMissingLanesHydrated(for: rows, scope: scope)
-    guard (try? requireCurrentHydrationProjectScope(scope)) != nil else { return }
+  ) async -> Bool {
+    guard !rows.isEmpty else { return true }
+    let lanesReady = await ensureMissingLanesHydrated(for: rows, scope: scope)
+    guard lanesReady, (try? requireCurrentHydrationProjectScope(scope)) != nil else { return false }
+    do {
+      try database.replaceTerminalSessions(rows, expectedProjectId: scope.projectId, pruneAbsent: false)
+    } catch {
+      return false
+    }
     for row in rows {
       if retainAcrossRefreshes {
         if workExtraRetainedSessions[row.id] != nil {
@@ -15582,17 +15612,19 @@ final class SyncService: ObservableObject {
       let oldestId = workExtraRetainedSessionOrder.removeFirst()
       workExtraRetainedSessions.removeValue(forKey: oldestId)
     }
-    try? database.replaceTerminalSessions(rows, expectedProjectId: scope.projectId, pruneAbsent: false)
     localStateRevision += 1
+    return true
   }
 
   func loadOlderSettledWorkSessions() async {
     guard !workLoadingMoreSettledSessions, workHasMoreSettledSessions, !workSettledExhausted,
           let cursor = workSettledCursor, canSendLiveRequests() else { return }
     guard let scope = try? captureHydrationProjectScope() else { return }
+    workLoadingMoreSettledToken += 1
+    let requestToken = workLoadingMoreSettledToken
     workLoadingMoreSettledSessions = true
     defer {
-      if (try? requireCurrentHydrationProjectScope(scope)) != nil {
+      if workLoadingMoreSettledToken == requestToken {
         workLoadingMoreSettledSessions = false
       }
     }
@@ -15624,8 +15656,9 @@ final class SyncService: ObservableObject {
       let settledPage = page.filter { !($0.settledAt?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true) && $0.archivedAt == nil }
       let added = settledPage.filter { !existingIds.contains($0.id) }
       if !added.isEmpty {
+        let persisted = await retainExtraWorkSessions(added, scope: scope, retainAcrossRefreshes: true)
+        guard persisted else { return }
         workHasLoadedOlderSettledPage = true
-        await retainExtraWorkSessions(added, scope: scope, retainAcrossRefreshes: true)
       }
       try requireCurrentHydrationProjectScope(scope)
       let pageOldestCursor = workSettledCursorPayload(from: settledPage)
@@ -15648,7 +15681,7 @@ final class SyncService: ObservableObject {
     do {
       let raw = try await sendCommand(
         action: "work.listSessions",
-        args: ["limit": 200],
+        args: ["limit": 500, "includeArchived": true],
         targetProjectId: scope.projectId,
         targetProjectRootPath: scope.rootPath,
         fallbackToActiveProjectScope: false
@@ -15663,7 +15696,7 @@ final class SyncService: ObservableObject {
       try requireCurrentHydrationProjectScope(scope)
       let archived = rows.filter { $0.archivedAt != nil }
       if !archived.isEmpty {
-        await ensureMissingLanesHydrated(for: archived, scope: scope)
+        _ = await ensureMissingLanesHydrated(for: archived, scope: scope)
         try requireCurrentHydrationProjectScope(scope)
       }
       for row in archived {
@@ -15675,15 +15708,16 @@ final class SyncService: ObservableObject {
           sessionParentBotIds[row.id] = botId
         }
       }
-      // Replace only the archived partition so stale/unarchived/deleted archived
-      // rows are pruned without touching active or settled Work rows.
-      try? database.replaceTerminalSessions(
-        archived,
-        expectedProjectId: scope.projectId,
-        pruneAbsent: true,
-        pruneScope: .archivedOnly
-      )
-      localStateRevision += 1
+      // Upsert fetched archived rows without pruning older saved archived rows
+      // that fell outside the host's newest-500 window.
+      if !archived.isEmpty {
+        try? database.replaceTerminalSessions(
+          archived,
+          expectedProjectId: scope.projectId,
+          pruneAbsent: false
+        )
+        localStateRevision += 1
+      }
     } catch {
       // Best-effort archived load.
     }
@@ -31172,13 +31206,7 @@ final class SyncService: ObservableObject {
       sessionParentIdentityKeys.removeAll()
       sessionParentBotIds.removeAll()
       sessionSettledSubagentCounts.removeAll()
-      workExtraRetainedSessions.removeAll()
-      workExtraRetainedSessionOrder.removeAll()
-      workHasLoadedOlderSettledPage = false
-      workSettledCursor = nil
-      workSettledExhausted = false
-      workHasMoreSettledSessions = false
-      workLoadingMoreSettledSessions = false
+      resetWorkSessionPagingAndRetentionState()
       sessionToolUseOverlay.removeAll()
       sessionToolUseStamps.removeAll()
     }

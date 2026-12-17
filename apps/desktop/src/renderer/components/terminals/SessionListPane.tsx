@@ -4042,6 +4042,7 @@ export const SessionListPane = React.memo(function SessionListPane({
           {renderSettledStatusSection()}
         </>
       ))}
+      {flatLists.settled.length === 0 ? renderLoadMoreSettledButton() : null}
     </div>
     );
   };
@@ -6057,6 +6058,7 @@ export const SessionListPane = React.memo(function SessionListPane({
           );
         })(),
       )}
+      {effectiveSettledShelfCount === 0 ? renderLoadMoreSettledButton() : null}
     </div>
   );
 
@@ -6118,6 +6120,7 @@ export const SessionListPane = React.memo(function SessionListPane({
             {renderSettledStatusSection()}
           </>
         ))}
+        {flatLists.settled.length === 0 ? renderLoadMoreSettledButton() : null}
       </div>
     );
   };

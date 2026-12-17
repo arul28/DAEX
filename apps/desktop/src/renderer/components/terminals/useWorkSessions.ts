@@ -1042,6 +1042,7 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
   const hydratedLocalSessionsRef = useRef<Map<string, TerminalSessionSummary>>(new Map());
   /** Older settled top-level local sessions loaded progressively via "Load older". */
   const olderLocalSettledRef = useRef<Map<string, TerminalSessionSummary>>(new Map());
+  const localSettledPagingEpochRef = useRef(0);
   const localSettledCursorRef = useRef<SettledSessionCursor | null>(null);
   const localSettledExhaustedRef = useRef(false);
   const [hasMoreLocalSettled, setHasMoreLocalSettled] = useState(false);
@@ -2216,6 +2217,24 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
       }
       const hydratedLocal = hydratedLocalSessionsRef.current;
       const olderLocal = olderLocalSettledRef.current;
+      // An open settled tab pushed past the first-page cutoff when another chat
+      // settles must not be pruned as deleted before verifying it by ID.
+      const prevHostById = new Map(sessionsRef.current.map((session) => [session.id, session] as const));
+      const openState = requestedStateKey ? appStore.getState().workViewByProject[requestedStateKey] : undefined;
+      const openTabIdsToVerify: string[] = [];
+      if (openState && pageWasFull) {
+        const pageIds = new Set(rows.map((session) => session.id));
+        const openCandidates = new Set<string>(openState.openItemIds);
+        if (openState.activeItemId) openCandidates.add(openState.activeItemId);
+        if (openState.selectedItemId) openCandidates.add(openState.selectedItemId);
+        for (const openId of openCandidates) {
+          if (pageIds.has(openId) || hydratedLocal.has(openId) || olderLocal.has(openId)) continue;
+          const prevRow = prevHostById.get(openId);
+          if (!prevRow || !prevRow.settledAt || prevRow.archivedAt) continue;
+          touchLruMapEntry(hydratedLocal, openId, prevRow, MAX_HYDRATED_SESSIONS_PER_SCOPE);
+          openTabIdsToVerify.push(openId);
+        }
+      }
       if (hydratedLocal.size > 0 || olderLocal.size > 0) {
         const rowById = new Map(rows.map((session) => [session.id, session] as const));
         let appended = false;
@@ -2239,6 +2258,33 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
           }
         }
         if (appended) rows.sort(compareSessionsByStartedAtDesc);
+      }
+      if (openTabIdsToVerify.length > 0 && typeof window.ade?.sessions?.get === "function" && tabCopyPinRef.current) {
+        const verifyPin = tabCopyPinRef.current;
+        for (const verifyId of openTabIdsToVerify) {
+          const verifyGen = sessionHydrationGenRef.current.get(verifyId) ?? 0;
+          void Promise.resolve(window.ade.sessions.get(verifyId, verifyPin, { authoritative: true }))
+            .then((fresh) => {
+              if (
+                projectStateKeyRef.current !== requestedStateKey
+                || (tabCopyPinRef.current?.key ?? null) !== requestedPinKey
+                || !isReadStillOwned(requestedPinKey, requestedAccount)
+                || (sessionHydrationGenRef.current.get(verifyId) ?? 0) !== verifyGen
+              ) {
+                return;
+              }
+              if (!fresh || fresh.archivedAt) {
+                hydratedLocalSessionsRef.current.delete(verifyId);
+                setHostSessions((prev) => prev.filter((item) => item.id !== verifyId));
+              } else {
+                touchLruMapEntry(hydratedLocalSessionsRef.current, fresh.id, fresh, MAX_HYDRATED_SESSIONS_PER_SCOPE);
+                setHostSessions((prev) => upsertSessionByStartedAt(prev, fresh));
+              }
+            })
+            .catch(() => {
+              // Keep open tab on transient verification failure.
+            });
+        }
       }
       const pendingPins = pendingPinsRef.current;
       if (pendingPins.size > 0) {
@@ -2309,7 +2355,7 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
           .then(queued.deferred.resolve, queued.deferred.reject);
       }
     }
-  }, []);
+  }, [appStore]);
 
   const upsertOptimisticChatSession = useCallback((session: AgentChatSession) => {
     const laneName = lanes.find((lane) => lane.id === session.laneId)?.name ?? session.laneId;
@@ -2356,11 +2402,14 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
     const requestedAccount = accountReadStamp();
     const requestedGen = sessionHydrationGenRef.current.get(sessionId) ?? 0;
     const activePin = tabCopyPinRef.current;
-    const targetPin = binding
-      ?? machineRouter.pinForSession({ id: sessionId, sessionId, laneId: laneHint ?? null })
-      ?? activePin;
+    const resolvedHintPin = binding
+      ?? machineRouter.pinForSession({ id: sessionId, sessionId, laneId: laneHint ?? null });
+    const targetPin = resolvedHintPin ?? activePin;
     if (!targetPin) return Promise.resolve(null);
     const isForeignTarget = targetPin.key !== activePin?.key;
+    // When no explicit binding or lane hint resolved the owner, fall back to
+    // probing online foreign machines if the active checkout returns null.
+    const shouldProbeForeignFallback = !resolvedHintPin;
 
     setHydratingSessionIds((prev) => {
       if (prev.has(sessionId)) return prev;
@@ -2369,38 +2418,60 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
       return next;
     });
 
-    let timeoutId: ReturnType<typeof setTimeout> | null = null;
-    const request = Promise.race<TerminalSessionSummary | null>([
-      Promise.resolve(getSession(sessionId, targetPin)).catch((error) => {
+    const probeGetSession = (pin: OpenProjectBinding, foreign: boolean): Promise<TerminalSessionSummary | null> =>
+      Promise.resolve(getSession(sessionId, pin, { authoritative: true })).catch((error) => {
         captureError(error, {
           level: "warning",
           handled: true,
           fingerprint: ["work", "ensure-session-loaded"],
-          extra: { sessionId, foreign: isForeignTarget },
+          extra: { sessionId, foreign },
         });
         return null;
-      }),
+      });
+
+    let timeoutId: ReturnType<typeof setTimeout> | null = null;
+    const request = Promise.race<{ detail: TerminalSessionSummary; ownerPin: OpenProjectBinding; foreign: boolean } | null>([
+      (async () => {
+        const primary = await probeGetSession(targetPin, isForeignTarget);
+        if (primary && !primary.archivedAt) {
+          return { detail: primary, ownerPin: targetPin, foreign: isForeignTarget };
+        }
+        if (!shouldProbeForeignFallback) return null;
+        const foreignBindings = Object.values(rootAppStoreApi.getState().crossMachineLanesByMachineId)
+          .filter((slice): slice is typeof slice & { binding: OpenProjectBinding } =>
+            slice.online === true && slice.binding != null && slice.binding.key !== targetPin.key,
+          )
+          .map((slice) => slice.binding);
+        if (foreignBindings.length === 0) return null;
+        const results = await Promise.all(
+          foreignBindings.map(async (foreignPin) => {
+            const detail = await probeGetSession(foreignPin, true);
+            return detail && !detail.archivedAt ? { detail, ownerPin: foreignPin, foreign: true } : null;
+          }),
+        );
+        return results.find((hit) => hit !== null) ?? null;
+      })(),
       new Promise<null>((resolve) => {
         timeoutId = setTimeout(() => resolve(null), SESSION_HYDRATION_TIMEOUT_MS);
       }),
     ])
-      .then((detail) => {
+      .then((found) => {
         if (
-          !detail
-          || detail.archivedAt
+          !found
+          || found.detail.archivedAt
           || projectStateKeyRef.current !== requestedStateKey
-          || !isReadStillOwned(targetPin.key, requestedAccount)
+          || !isReadStillOwned(found.ownerPin.key, requestedAccount)
           || (sessionHydrationGenRef.current.get(sessionId) ?? 0) !== requestedGen
         ) {
           return null;
         }
-        if (isForeignTarget) {
-          retainCrossMachineHydratedSession(detail, targetPin);
+        if (found.foreign) {
+          retainCrossMachineHydratedSession(found.detail, found.ownerPin);
         } else {
-          touchLruMapEntry(hydratedLocalSessionsRef.current, detail.id, detail, MAX_HYDRATED_SESSIONS_PER_SCOPE);
-          setHostSessions((prev) => upsertSessionByStartedAt(prev, detail));
+          touchLruMapEntry(hydratedLocalSessionsRef.current, found.detail.id, found.detail, MAX_HYDRATED_SESSIONS_PER_SCOPE);
+          setHostSessions((prev) => upsertSessionByStartedAt(prev, found.detail));
         }
-        return detail;
+        return found.detail;
       })
       .finally(() => {
         if (timeoutId != null) clearTimeout(timeoutId);
@@ -2493,6 +2564,7 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
     pendingOptimisticSessionsRef.current.clear();
     hydratedLocalSessionsRef.current.clear();
     olderLocalSettledRef.current.clear();
+    localSettledPagingEpochRef.current += 1;
     localSettledCursorRef.current = null;
     localSettledExhaustedRef.current = false;
     setHasMoreLocalSettled(false);
@@ -2563,6 +2635,7 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
     hasAuthoritativeSessionsRef.current = false;
     hydratedLocalSessionsRef.current.clear();
     olderLocalSettledRef.current.clear();
+    localSettledPagingEpochRef.current += 1;
     localSettledCursorRef.current = null;
     localSettledExhaustedRef.current = false;
     setHasMoreLocalSettled(false);
@@ -2610,6 +2683,7 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
     }
     // `sessions.onChanged` unsubscribes while the Work list is hidden, so clear
     // older paged rows to prevent resurrecting chats archived on another tab.
+    localSettledPagingEpochRef.current += 1;
     if (olderLocalSettledRef.current.size > 0) {
       olderLocalSettledRef.current.clear();
       localSettledCursorRef.current = null;
@@ -3643,6 +3717,8 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
       const requestedStateKey = projectStateKeyRef.current;
       const requestedPinKey = hostPin.key;
       const requestedAccount = accountReadStamp();
+      const startedPagingEpoch = localSettledPagingEpochRef.current;
+      const startedHydrationGen = new Map(sessionHydrationGenRef.current);
       setLoadingMoreLocalSettled(true);
       let pageTimer: ReturnType<typeof setTimeout> | null = null;
       tasks.push(
@@ -3672,13 +3748,17 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
             if (
               projectStateKeyRef.current !== requestedStateKey
               || (tabCopyPinRef.current?.key ?? null) !== requestedPinKey
+              || localSettledPagingEpochRef.current !== startedPagingEpoch
               || !isReadStillOwned(requestedPinKey, requestedAccount)
             ) {
               return;
             }
             const settledPage = page.filter((session) => !session.archivedAt && Boolean(session.settledAt));
             const knownIds = new Set(sessionsRef.current.map((session) => session.id));
-            const added = settledPage.filter((session) => !knownIds.has(session.id));
+            const added = settledPage.filter((session) =>
+              !knownIds.has(session.id)
+              && (sessionHydrationGenRef.current.get(session.id) ?? 0) === (startedHydrationGen.get(session.id) ?? 0),
+            );
             if (added.length > 0) {
               for (const row of added) {
                 olderLocalSettledRef.current.set(row.id, row);
