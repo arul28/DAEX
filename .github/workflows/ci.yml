@@ -131,7 +131,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           KEY: ${{ steps.cache_core.outputs.key }}
         run: |
-          scripts/ci/prune-cache-entries.sh "nm-core-v3-${RUNNER_OS}-" "$KEY"
+          scripts/ci/prune-cache-entries.sh "nm-core-v4-${RUNNER_OS}-" "$KEY"
           scripts/ci/prune-cache-entries.sh "nm-core-v2-${RUNNER_OS}-" "nm-core-v2-${RUNNER_OS}-none" || true
 
       - name: Save core node_modules cache
@@ -814,11 +814,10 @@ jobs:
 
       - name: Build ADE runtime binary
         env:
-          # Hosted macos-15-intel runners default to a ~2 GiB V8 heap, which
-          # tsup can exhaust while bundling on Node 24.24+; keep this scoped to
-          # the darwin-x64 CI build step only so other targets and the shipped
-          # runtime stay untouched.
-          NODE_OPTIONS: ${{ matrix.target == 'darwin-x64' && '--max-old-space-size=4096' || '' }}
+          # Hosted macOS runners default to a ~2 GiB V8 heap, which tsup can
+          # exhaust while bundling on Node 24+ (seen on both darwin-x64 and
+          # darwin-arm64). Keep the build step sized at 4 GiB across targets.
+          NODE_OPTIONS: --max-old-space-size=4096
         run: cd apps/ade-cli && npm run build:static -- --target ${{ matrix.target }}
 
       - name: Smoke test ADE runtime binary

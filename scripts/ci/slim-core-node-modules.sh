@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Strips giant prebuilt native agent CLI binary payloads from the CI core
-# node_modules cache (`apps/desktop/node_modules` and `apps/ade-cli/node_modules`).
+# Replaces giant prebuilt native agent CLI binary payloads in the CI core
+# node_modules cache (`apps/desktop/node_modules` and `apps/ade-cli/node_modules`)
+# with 18-byte executable stubs at the exact same file paths.
 #
 # Why: `apps/desktop` and `apps/ade-cli` both depend on the agent CLI packages
 # (`@openai/codex`, `@anthropic-ai/claude-agent-sdk`, `@microsoft/copilot-sdk`,
@@ -11,33 +12,39 @@
 #      the iOS build folder and Swift packages and forcing 45-minute cold iOS
 #      builds.
 #
-# None of the CI jobs that restore `nm-core` (typecheck, lint, build, unit
-# tests, web client deploy) execute those native CLI binaries. Packaging jobs
-# (`build-runtime-binaries`, `beta`, `release-core`) run their own `npm ci`
-# and never read `nm-core`.
+# Why in-place stubs instead of `rm -rf`: unit tests call `resolve*Binary()` /
+# `isExecutablePath()` (or spawn a mocked/failing CLI) and assert that the
+# bundled executable path exists and is executable. Keeping 18-byte `#!/bin/sh`
+# stubs preserves directory layout, file existence, and `+x` bits while still
+# eliminating 99.999% (~3.26 GB) of the binary payload.
 #
-# Every package.json, JS module, and .d.ts file is left intact so module
-# resolution, bundling, typechecking, and manifest checks work identically.
+# Packaging jobs (`build-runtime-binaries`, `beta`, `release-core`) run their
+# own `npm ci` and never read `nm-core`.
 set -euo pipefail
 
 shopt -s nullglob
-removed=0
+stubbed=0
 for app in apps/desktop apps/ade-cli; do
   nm="$app/node_modules"
   [ -d "$nm" ] || continue
-  targets=(
-    "$nm"/@openai/codex-*/vendor
-    "$nm"/@anthropic-ai/claude-agent-sdk-*/claude
-    "$nm"/@anthropic-ai/claude-agent-sdk-*/claude.exe
-    "$nm"/@microsoft/copilot-sdk-*/prebuilds
-    "$nm"/@microsoft/copilot-sdk-*/tgrep
-    "$nm"/@opencode/cli-*/bin
-    "$nm"/@opencode/cli/bin/opencode
-    "$nm"/@opencode/cli/bin/opencode.exe
+  roots=(
+    "$nm"/@openai/codex-*
+    "$nm"/@anthropic-ai/claude-agent-sdk-*
+    "$nm"/@microsoft/copilot-sdk-*
+    "$nm"/@opencode/cli-*
+    "$nm"/@opencode/cli
   )
-  for target in "${targets[@]}"; do
-    rm -rf "$target"
-    removed=$((removed + 1))
+  for root in "${roots[@]}"; do
+    [ -d "$root" ] || continue
+    while IFS= read -r -d '' bin_file; do
+      was_exec=0
+      [ -x "$bin_file" ] && was_exec=1
+      printf '#!/bin/sh\nexit 1\n' > "$bin_file"
+      if [ "$was_exec" -eq 1 ]; then
+        chmod +x "$bin_file" || true
+      fi
+      stubbed=$((stubbed + 1))
+    done < <(find "$root" -type f -size +5M -print0)
   done
 done
-echo "[slim-core-node-modules] stripped $removed native agent CLI binary path(s)"
+echo "[slim-core-node-modules] replaced $stubbed native agent CLI binary file(s) with tiny stubs"

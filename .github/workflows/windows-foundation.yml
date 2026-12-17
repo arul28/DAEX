@@ -80,7 +80,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           KEY: ${{ steps.nm_win.outputs.key }}
         run: |
-          scripts/ci/prune-cache-entries.sh "nm-core-v3-${RUNNER_OS}-" "$KEY"
+          scripts/ci/prune-cache-entries.sh "nm-core-v4-${RUNNER_OS}-" "$KEY"
           scripts/ci/prune-cache-entries.sh "nm-core-v2-${RUNNER_OS}-" "nm-core-v2-${RUNNER_OS}-none" || true
 
       - name: Save Windows node_modules cache
