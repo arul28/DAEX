@@ -8318,19 +8318,12 @@ function createBuiltInBrowserWindowService(args: {
         }
         let firstChunk = true;
         await typeDemoText(text, typing, async (piece) => {
-          // Non-recording single-chunk fills already verified editable focus
-          // and batchGuard immediately above; re-check on subsequent chunks
-          // during paced demo typing.
-          if (!firstChunk) {
-            if (options.followFocusIntoFrames) {
-              const focus = await sendDebuggerCommand<{ result?: { value?: unknown } }>(wc, "Runtime.evaluate",
-                { expression: editableFocus, returnByValue: true, silent: true }, sessionId);
-              requireEditingFocus(focus.result?.value);
-            }
-            if (options.input) await checkDispatch(tab, options.input);
-          } else if (!options.followFocusIntoFrames && options.input) {
-            await checkDispatch(tab, options.input);
+          if (!firstChunk && options.followFocusIntoFrames) {
+            const focus = await sendDebuggerCommand<{ result?: { value?: unknown } }>(wc, "Runtime.evaluate",
+              { expression: editableFocus, returnByValue: true, silent: true }, sessionId);
+            requireEditingFocus(focus.result?.value);
           }
+          if (options.input) await checkDispatch(tab, options.input);
           firstChunk = false;
           return sendDebuggerCommand(wc, "Input.insertText", { text: piece }, sessionId);
         });

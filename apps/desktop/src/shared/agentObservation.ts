@@ -906,6 +906,7 @@ function(inputArg) {
   const contexts = [];
   let hasIframes = false;
   const pageGuardDialogs = [];
+  const pageGuardShadowRoots = [];
   let pageGuardOverflow = false;
   const dialogSelector = includePageGuard
     ? ("dialog[open],[role=dialog],[role=alert],[role=alertdialog],[aria-modal=true]"
@@ -915,13 +916,16 @@ function(inputArg) {
     if (!root || typeof root.querySelectorAll !== "function" || depth > 8) return;
     const ctx = { root, doc, win, offsetX, offsetY, framePath, shadowPath };
     contexts.push(ctx);
-    const inTopDoc = framePath.length === 0;
+    const isTopDocumentRoot = depth === 0 && root === document;
     for (const host of Array.from(root.querySelectorAll("*"))) {
       if (host.shadowRoot) {
+        if (includePageGuard && isTopDocumentRoot) {
+          pageGuardShadowRoots.push(host.shadowRoot);
+        }
         collectContexts(host.shadowRoot, host.ownerDocument || doc, win, offsetX, offsetY, framePath, shadowPath.concat(selectorFor(host)), depth + 1);
       }
-      if (includePageGuard && inTopDoc && !pageGuardOverflow && host.matches(dialogSelector)) {
-        if (host.getClientRects().length && (computedStyleFor(host, ctx)?.visibility !== "hidden")) {
+      if (includePageGuard && isTopDocumentRoot && !pageGuardOverflow && host.matches(dialogSelector)) {
+        if (host.getClientRects().length && (getComputedStyle(host).visibility !== "hidden")) {
           pageGuardDialogs.push([
             host.getAttribute("role") || host.tagName,
             String(host.id || "").slice(0, 80),
@@ -957,6 +961,25 @@ function(inputArg) {
     });
   };
   collectContexts(document, document, window, 0, 0, [], [], 0);
+  if (includePageGuard && !pageGuardOverflow && pageGuardShadowRoots.length > 0) {
+    // Match standalone PAGE_GUARD breadth-first shadow-root order and unbounded shadow depth.
+    for (const shadowRoot of pageGuardShadowRoots) {
+      if (pageGuardOverflow) break;
+      for (const node of shadowRoot.querySelectorAll("*")) {
+        if (node.shadowRoot) pageGuardShadowRoots.push(node.shadowRoot);
+        if (!node.matches(dialogSelector) || !node.getClientRects().length || getComputedStyle(node).visibility === "hidden") continue;
+        pageGuardDialogs.push([
+          node.getAttribute("role") || node.tagName,
+          String(node.id || "").slice(0, 80),
+          (node.getAttribute("aria-label") || node.innerText || "").trim().slice(0, 160),
+        ]);
+        if (pageGuardDialogs.length > 16) {
+          pageGuardOverflow = true;
+          break;
+        }
+      }
+    }
+  }
   const locateFramePath = locate ? numberPath(locate.framePath) : null;
   const locateShadowPath = locate ? stringPath(locate.shadowPath) : null;
   const contextMatches = (ctx) => {

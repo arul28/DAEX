@@ -101,13 +101,15 @@ export function reflexMemory(key: CuaFlowKey, screen: () => ReplayScreen, typed:
       if (!node) return;
       const checked = observation.elements[index]?.checked;
       const toggle = action.kind === "click" && typeof checked === "boolean";
-      const stepAction = action.kind === "fill" ? "fill" : action.kind === "select" ? "select" : toggle ? "toggle" : "click";
+      const nonToggleAction: "click" | "fill" | "select" =
+        action.kind === "fill" ? "fill" : action.kind === "select" ? "select" : "click";
+      const stepAction = toggle ? "toggle" : nonToggleAction;
       const result = fingerprintElement(stepAction, node, nodes, { surface: key.surface, dialogs, typed });
       if (!result.ok) return;
       if (toggle) {
         steps.push({ target: result.fingerprint, risky, action: "toggle", to: !checked });
       } else {
-        steps.push({ target: result.fingerprint, risky, action: stepAction });
+        steps.push({ target: result.fingerprint, risky, action: nonToggleAction });
       }
     },
     recordHealedStep({ step }) {

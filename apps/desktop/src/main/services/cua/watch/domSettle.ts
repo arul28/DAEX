@@ -114,6 +114,7 @@ export function buildDomSettleExpression(params: {
     unsubscribeNet();
     window.removeEventListener("pagehide", onNav);
     window.removeEventListener("beforeunload", onNav);
+    document.removeEventListener("readystatechange", onReadyState);
     if (quietTimer != null) clearTimeout(quietTimer);
     clearTimeout(deadline);
     if (frameId != null) cancelAnimationFrame(frameId);
@@ -139,6 +140,9 @@ export function buildDomSettleExpression(params: {
     if (elapsed) {
       finish("quiet");
     }
+  };
+  const onReadyState = () => {
+    if (canSettleNow()) maybeFinish();
   };
   const arm = () => {
     if (done) return;
@@ -200,6 +204,7 @@ export function buildDomSettleExpression(params: {
   });
   window.addEventListener("pagehide", onNav, { once: true });
   window.addEventListener("beforeunload", onNav, { once: true });
+  document.addEventListener("readystatechange", onReadyState);
   const deadline = setTimeout(() => finish("timeout"), maxTimeoutMs);
   observer.observe(document, { subtree: true, attributes: true, childList: true, characterData: true });
   if (pendingCount() > 0) sawActivity = true;

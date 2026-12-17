@@ -402,9 +402,42 @@ export async function runCuaGoal(call: GoalCall) {
         }
         if (mobile && !valid(await read())) return "blocked";
       } else if (fresh.revision === after.revision) {
-        // A fill or select setting an already-identical value still leaves the
-        // control in the desired state; treat only unchanged clicks as unconfirmed.
         if (action.kind === "click") return "unconfirmed";
+        // For unchanged fill/select revisions, confirm either via the driver's
+        // own effect check (covers redacted/password fields) or by verifying
+        // the live control actually holds the requested value/option.
+        const driverObserved = asRecord(result.effect)?.status === "observed";
+        if (!driverObserved) {
+          const was = button;
+          const afterMatches = was
+            ? after.elements.filter((el) =>
+              roleOf(el) === roleOf(was)
+              && (was.context ?? null) === (el.context ?? null)
+              && (was.selector ? el.selector === was.selector : was.identifier ? el.identifier === was.identifier : labelOf(el) === labelOf(was)))
+            : [];
+          const liveEl = afterMatches.length === 1 ? afterMatches[0] : null;
+          if (!liveEl) return "unconfirmed";
+          if (action.kind === "fill") {
+            if (typeof liveEl.value !== "string" || liveEl.value !== action.value) return "unconfirmed";
+          } else {
+            const norm = (s: unknown) => (typeof s === "string" ? s.trim().toLowerCase() : "");
+            const liveVal = norm(liveEl.value);
+            const liveText = norm(liveEl.text);
+            const wantedVal = norm(action.optionValue);
+            const wantedOpt = norm(action.option);
+            const selectedOptionMatches = Array.isArray(liveEl.options) && liveEl.options.some((opt) => {
+              const rec = asRecord(opt);
+              if (!rec) return false;
+              const optVal = norm(rec.value);
+              const optLabel = norm(rec.label);
+              return optVal === liveVal && ((wantedVal && optVal === wantedVal) || (wantedOpt && (optVal === wantedOpt || optLabel === wantedOpt)));
+            });
+            const matched = (wantedVal && liveVal === wantedVal)
+              || (wantedOpt && (liveVal === wantedOpt || liveText === wantedOpt))
+              || selectedOptionMatches;
+            if (!matched) return "unconfirmed";
+          }
+        }
       }
       lastClickHash = undefined;
       if (toggle != null) {

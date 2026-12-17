@@ -187,7 +187,15 @@ function explicitLocalStep(
   if (!clause) return localPlan.kind === "path" ? null : undefined;
   const matched = resolveLocalClause(step, clause);
   if (!matched) {
-    return localPlan.kind === "path" ? null : undefined;
+    // Only a single-clause `click` imperative at step 0 falls back to model
+    // inference (e.g. `"Open private-goal"`). Paths, multi-step plans, or
+    // fill/select clauses abort cleanly instead of falling through to a
+    // click-only model after partial local execution.
+    const allowModelFallback = localPlan.kind === "imperative"
+      && localPlan.clauses.length === 1
+      && step.step === 0
+      && clause.kind === "click";
+    return allowModelFallback ? undefined : null;
   }
   return check(step.goal, {
     tier: "local",
@@ -268,6 +276,7 @@ export async function runReflexGoal(args: ReflexGoal): Promise<ReflexResult> {
   const path = goal.split(/\s*(?:->|→)\s*/u);
   if (path.some((part) => !part.trim())) return { status: "escalate", reason: "invalid_input", steps };
   const localPlan = parseLocalGoalPlan(goal);
+  let localPlanActive = Boolean(localPlan);
   let tier: CuaExecutionTier | undefined;
   let retriedStep0 = false;
   let staleRetries = 0;
@@ -301,7 +310,7 @@ export async function runReflexGoal(args: ReflexGoal): Promise<ReflexResult> {
         const el = observation.elements.find((item) => item.ref === ref);
         const contextOk = replay.context == null || (el?.context ?? null) === replay.context;
         if (el && contextOk && el.ref.trim() && !el.disabled && el.label.trim() && el.label === replay.label && probability(replay.risky)) {
-          const plannedClause = localPlan?.clauses[position];
+          const plannedClause = localPlanActive ? localPlan?.clauses[position] : undefined;
           let replayAction: ReflexAction | null = null;
           if (replay.action === "fill") {
             if (plannedClause?.kind === "fill") {
@@ -309,16 +318,26 @@ export async function runReflexGoal(args: ReflexGoal): Promise<ReflexResult> {
             }
           } else if (replay.action === "select") {
             if (plannedClause?.kind === "select") {
-              const matchedOpt = el.options?.find(
-                (opt) => normalizeLocalLabel(opt.value) === normalizeLocalLabel(plannedClause.option)
-                  || normalizeLocalLabel(opt.label) === normalizeLocalLabel(plannedClause.option),
-              );
-              replayAction = {
-                kind: "select",
-                ref: el.ref,
-                option: matchedOpt?.label ?? plannedClause.option,
-                ...(matchedOpt ? { optionValue: matchedOpt.value } : {}),
-              };
+              if (el.options && el.options.length > 0) {
+                const needle = normalizeLocalLabel(plannedClause.option);
+                const matchedOpts = el.options.filter(
+                  (opt) => normalizeLocalLabel(opt.value) === needle || normalizeLocalLabel(opt.label) === needle,
+                );
+                if (matchedOpts.length === 1) {
+                  replayAction = {
+                    kind: "select",
+                    ref: el.ref,
+                    option: matchedOpts[0]!.label,
+                    optionValue: matchedOpts[0]!.value,
+                  };
+                }
+              } else {
+                replayAction = {
+                  kind: "select",
+                  ref: el.ref,
+                  option: plannedClause.option,
+                };
+              }
             }
           } else {
             replayAction = { kind: "click", ref: el.ref };
@@ -346,7 +365,8 @@ export async function runReflexGoal(args: ReflexGoal): Promise<ReflexResult> {
         step = { goal, surface, scopeKey, step: position, observation: refreshed };
       }
       const heal = replay && replay.status !== "miss" && !decision;
-      decision ??= await decide(args, step, history, localPlan);
+      const activePlan = localPlanActive ? localPlan : null;
+      decision ??= await decide(args, step, history, activePlan);
       if (!decision && steps === 0 && !retriedStep0) {
         retriedStep0 = true;
         await new Promise((resolve) => setTimeout(resolve, STEP0_SETTLE_DELAY_MS));
@@ -365,7 +385,7 @@ export async function runReflexGoal(args: ReflexGoal): Promise<ReflexResult> {
         ) {
           observation = settled;
           step = { goal, surface, scopeKey, step: position, observation: settled };
-          decision = await decide(args, step, history, localPlan);
+          decision = await decide(args, step, history, activePlan);
         }
       }
       if (!decision) {
@@ -380,6 +400,9 @@ export async function runReflexGoal(args: ReflexGoal): Promise<ReflexResult> {
       }
       const consecutiveReplay = tier === "replay" && decision.tier === "replay";
       tier = decision.tier;
+      if (decision.tier !== "local" && decision.tier !== "replay") {
+        localPlanActive = false;
+      }
       const { candidate, blocked, risky, done } = decision;
       const fact = { surface, kind: (candidate?.action.kind ?? "click") as "click" | "fill" | "select", tier, confidence: candidate?.confidence };
       if (blocked) {
@@ -435,7 +458,7 @@ export async function runReflexGoal(args: ReflexGoal): Promise<ReflexResult> {
           reportMemoryFailure("write");
         }
       }
-      const lastClause = localPlan?.clauses[position - 1];
+      const lastClause = localPlanActive ? localPlan?.clauses[position - 1] : undefined;
       const matchesLastClause = Boolean(
         lastClause
         && (
@@ -445,7 +468,8 @@ export async function runReflexGoal(args: ReflexGoal): Promise<ReflexResult> {
         ),
       );
       const localPlanDone = Boolean(
-        localPlan
+        localPlanActive
+        && localPlan
         && (tier === "local" || tier === "replay")
         && position === localPlan.clauses.length
         && (localPlan.kind === "path" || matchesLastClause),

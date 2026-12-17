@@ -902,8 +902,8 @@ export function createAppControlAgentActions<TClient extends AppControlAgentCdpC
         await typeDemoText(fillValue, recording ? typing : null, async (piece) => {
           if (!firstChunk) {
             requireEditingFocus(await evaluatePage(client)(editableFocus));
-            await checkDispatch(client, input);
           }
+          await checkDispatch(client, input);
           firstChunk = false;
           return client.send("Input.insertText", { text: piece });
         });

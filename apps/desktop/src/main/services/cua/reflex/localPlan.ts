@@ -13,14 +13,14 @@ export type LocalClauseMatch = {
 const MAX_CHAINED_STEPS = 4;
 
 const ARROW_PATH_SPLIT_RE = /\s*(?:->|→)\s*/u;
-const LEADING_VERB_RE = /^(?:please\s+)?(?:click|tap|press|open|check|uncheck|toggle|fill|enter|type|write|set|put|select|pick|choose)\b/iu;
+const LEADING_VERB_RE = /^(?:please\s+)?(?:click|tap|press|open|toggle|fill|enter|type|write|set|put|select|pick|choose)\b/iu;
 
 const FILL_WITH_RE = /^(?:please\s+)?(?:fill|enter|set|put)\s+(?:in\s+|the\s+)?(.+?)\s+(?:with|to|=)\s+(.+?)[.!]?$/iu;
 const TYPE_INTO_RE = /^(?:please\s+)?(?:type|enter|write)\s+(.+?)\s+(?:into|in)\s+(?:the\s+)?(.+?)[.!]?$/iu;
 const FILL_SHORTHAND_RE = /^(?:please\s+)?(?:fill|set)\s+(?:the\s+)?(["'“”][^"'“”]+["'“”]|[a-z0-9_-]+)\s+(.+?)[.!]?$/iu;
 const SELECT_FROM_RE = /^(?:please\s+)?(?:select|pick|choose)\s+(.+?)\s+(?:from|in)\s+(?:the\s+)?(.+?)[.!]?$/iu;
 const SELECT_BARE_RE = /^(?:please\s+)?(?:select|pick|choose)\s+(?:the\s+)?(.+?)[.!]?$/iu;
-const CLICK_RE = /^(?:please\s+)?(?:click|tap|press|open|check|uncheck|toggle)\s+(?:(?:on\s+)?(?:the\s+)?)?(.+?)[.!]?$/iu;
+const CLICK_RE = /^(?:please\s+)?(?:click|tap|press|open|toggle)\s+(?:(?:on\s+)?(?:the\s+)?)?(.+?)[.!]?$/iu;
 
 const EDITABLE_ROLE_RE = /^(?:textbox|searchbox|combobox|spinbutton|textfield|textinput|edit|entry)$/i;
 const NON_EDITABLE_ROLE_RE = /^(?:button|checkbox|radio|switch|tab|link|option|menuitem|menuitemcheckbox|menuitemradio)$/i;

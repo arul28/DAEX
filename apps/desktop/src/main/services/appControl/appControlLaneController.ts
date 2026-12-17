@@ -2462,7 +2462,7 @@ export function createAppControlLaneController(context: AppControlLaneController
       warmCdpConnecting = CdpClient.connect(endpoint).then((connected) => {
         if (warmCdpGeneration !== gen || disposed) {
           void connected.close();
-          return connected;
+          throw new Error("App Control CDP target changed while connecting.");
         }
         warmCdpClient = connected;
         warmCdpConnecting = null;
