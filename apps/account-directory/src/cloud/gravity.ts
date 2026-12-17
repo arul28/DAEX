@@ -1183,7 +1183,15 @@ async function handleAd(request: Request, env: GravityEnv, userId: string, now: 
   // Stopped/failed turns only count when server-clock proof shows the turn ran >= 2 min before stopping.
   if (stoppedTurn && !atSend && !timed) {
     const stoppedStatus = await stoppedTurnCheck(env, userId, chatId, turnId, targets, now);
-    if (stoppedStatus !== "ok") return none(stoppedStatus);
+    if (stoppedStatus !== "ok") {
+      // The app shows the notice under a short stopped turn too: the server records it as shown, so the next
+      // reply's request is a normal one. It is no proof of use, and nothing goes to Gravity.
+      if (deliversNotice && !isPrefetch) {
+        await markNoticeShown(env, userId, now);
+        return none("notice");
+      }
+      return none(stoppedStatus);
+    }
   }
   // From the network of the account's own cloud computers: no proof, nothing sent to Gravity, no DAEX Free
   // Models meter start over. Under Pricing v3 for every chat; with it off, for a DAEX Free Models chat (the

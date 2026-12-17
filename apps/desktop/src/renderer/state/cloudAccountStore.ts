@@ -4,6 +4,7 @@ import { adeCloudEnabled, useAdeCloudEnabled } from "./cloudAccess";
 import { BRAND } from "../../shared/brand";
 import { AdeExpectedError } from "../../shared/expectedError";
 import { registerAccountOwnedCache } from "./accountOwnedCaches";
+import { captureCloudAds } from "../lib/cloudAdsAnalytics";
 
 /**
  * The ADE Cloud account (plan, hours, disk, referral) for the always-on
@@ -185,6 +186,7 @@ export async function setCloudSponsoredConsent(consent: CloudSponsoredChoice, co
     if (current === generation) refreshCloudAccount();
     throw new AdeExpectedError(next.message, "user");
   }
+  if (consent === "granted" || consent === "declined") captureCloudAds({ action: "ads_answered", outcome: consent });
   // Another account signed in meanwhile: this answer was the old account's.
   if (current !== generation) return;
   noteCloudSponsoredState(next);

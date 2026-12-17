@@ -253,6 +253,12 @@ const BOOLEAN_PROPERTIES = new Set([
 // are still meaningful product facts. Kept here rather than in the usage-stats
 // MEANINGFUL_ACTIONS set because they never correspond to a persisted mutation.
 const ANALYTICS_ONLY_ACTIONS = new Set([
+  // DAEX Cloud ads (feature "cloud_ads"): the first ads notice ("ads are on", outcome starts_on) or
+  // question ("turn on ads?", outcome ask_first) shown under a reply, and the person's answer
+  // (outcome granted | declined). Never the country, the chat or the account.
+  "ads_notice_shown",
+  "ads_question_shown",
+  "ads_answered",
   // ADE MCP decisions (feature "ade_mcp"): switched on or off (outcome
   // enabled | disabled), an app connected, a token made, a connection removed.
   "server_toggled",
@@ -1008,6 +1014,8 @@ const SAFE_STRING_VALUES: Partial<Record<string, ReadonlySet<string>>> = {
     "star_prompt",
     // ADE Cloud's referral program: the invite pill, the link, the code box.
     "cloud_invite",
+    // DAEX Cloud ads: the notice or question shown, and the answer.
+    "cloud_ads",
     // The first-run cards of the launch gate (actions "onboarding_*").
     "onboarding",
     // Passwords: on/off per computer, imports, and agents' sign-ins,
@@ -1021,6 +1029,8 @@ const SAFE_STRING_VALUES: Partial<Record<string, ReadonlySet<string>>> = {
   ]),
   outcome: new Set([
     "success", "started", "completed", "failure", "timeout", "opened", "cancelled", "approved", "denied",
+    // DAEX Cloud ads (feature "cloud_ads"): which rule the notice followed, and the answer.
+    "starts_on", "ask_first", "granted", "declined",
     "shown", "returned",
     // The GitHub connect funnel after the reads (`free_plan_github_connect`):
     // the free credits on, still held by a GitHub rule, or no free rules at all.

@@ -15,6 +15,7 @@ import { forgetReadyAd, getReadyAd, prefetchTurnAd, rememberReadyAd, sponsoredSu
 import { SPONSORED_TURN_FRESH_MS, lastFinishedTurn, runningTurnMessages, sentMessageText, sentTurn, sponsoredDevice, turnStartedAt } from "./sponsoredTurn";
 import { evictOldest, hiddenSponsoredKeys, whyContextFor } from "./sponsoredView";
 import { useDocumentVisible, useSponsoredViewer } from "./useSponsoredViewer";
+import { captureCloudAds } from "../../../lib/cloudAdsAnalytics";
 import "./sponsored.css";
 
 export { turnOnSponsoredCards };
@@ -760,7 +761,9 @@ function SponsoredReplySlotOn({
 
   // The notice, shown: saved once (so cards and free Small follow on every machine), and kept on this reply.
   useEffect(() => {
-    if (!holds || showing !== "consent" || !told || !turnKey) return;
+    if (!holds || showing !== "consent" || !turnKey) return;
+    captureCloudAds(told ? { action: "ads_notice_shown", outcome: "starts_on" } : { action: "ads_question_shown", outcome: "ask_first" });
+    if (!told) return;
     if (!noticeTurns.has(turnKey)) {
       noticeTurns.set(turnKey, false);
       evictOldest(noticeTurns, ANSWER_CACHE_LIMIT);

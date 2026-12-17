@@ -12922,6 +12922,12 @@ describe("Pricing v3's ad price", () => {
     return { gravity, V3, at, texas, ads, card, shownAt };
   };
 
+  it("where ads start on, a short stopped first reply still records the notice the app showed under it, with no proof and nothing sent", async () => {
+    const { gravity, card, shownAt } = startsOnSetup();
+    expect(await card("turn-short", undefined, { stopped: true })).toEqual({ ad: null, reason: "notice" });
+    expect([shownAt(), gravity.length, harness.rows("select turn_id from cloud_ad_proofs").length]).toEqual([clock, 0, 0]);
+  });
+
   it("where ads start on, a Pricing v3 app's never-asked account has ads on from the first message; its first reply's ad request delivers the notice (a proof, no ad, nothing sent) and ads show from the next one; Turn off is the full price at once, and a later yes needs no notice; California, a place with no ads, a GPC browser and an older app stay as they were", async () => {
     const { gravity, at, texas, ads, card, shownAt } = startsOnSetup();
     const california = at("CA");
