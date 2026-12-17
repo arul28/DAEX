@@ -291,9 +291,14 @@ Apply all three reference files:
    null services on bypassed IPC routes, daemon action-domain wiring, cr-sqlite
    CRR constraints, mobile-host compatibility, IPC/preload/shared/renderer
    contract drift, fast-tier loading, Node/test-env gotchas, worktree path
-   discipline, and the surface coverage sweep (entry points, clients,
-   providers, reverse states, connection modes — rule 11), and idle/poll-path
-   bloat (rule 14).
+   discipline, the surface coverage sweep (entry points, clients,
+   providers, reverse states, connection modes — rule 11), idle/poll-path
+   bloat (rule 14), and upgraded/dirty user state, warm multi-project renderer
+   isolation, and deterministic-vs-transient retry classification (rules 16–18).
+   Never put low-value unit-test asks onto the `"For /test"` list —
+   prefer a 10ms static invariant in `scripts/check-repo-invariants.mjs` when
+   the bug class is structural, and reserve `"For /test"` coverage gaps for the
+   six critical contract classes in `.agents/skills/test/SKILL.md`.
 3. **`references/windows-quirks.md`** — the Windows failure classes DAEX has
    actually hit and the named helper that resolves each one. Windows parity is
    a default requirement (see **Windows parity rules** above), so this file

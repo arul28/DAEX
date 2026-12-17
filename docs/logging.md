@@ -152,7 +152,8 @@ output, file contents and diffs, terminal output, clipboard, secrets.
   it never sends the address or the device), Traffic Cop failures
   (`reportCloudFailure(..., "updates")`: an unreachable upstream feed, a
   GitHub feed status no kept copy covers (`updates.upstream_feed_status`,
-  `updates.upstream_manifest_status`; a failure that the public upstream cache's
+  `updates.upstream_manifest_status`; a `429` once an hour per file and colo,
+  the rest stay Worker log lines; a failure that the public upstream cache's
   last good copy answers is only the Worker log line
   `updates.upstream_stale_served`, once per rest), a
   YAML that cannot be made absolute, an email lookup error, and

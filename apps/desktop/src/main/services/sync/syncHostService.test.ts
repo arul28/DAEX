@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { WebSocket } from "ws";
-import { openKvDb } from "../state/kvDb";
+import { openFreshKvDb as openKvDb } from "../../../test/freshKvDb";
 import { isCrsqliteAvailable } from "../state/crsqliteExtension";
 import {
   assertFileRequestWorkspaceVisibleToPeer,

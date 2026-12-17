@@ -13,6 +13,7 @@ import {
 import {
   collectMachineDiagnosticSourcesAsync,
   readLogTail,
+  type DiagnosticCommandRunner,
 } from "../../../../../ade-cli/src/services/diagnostics/diagnosticSources";
 import {
   collectMachineHealth,
@@ -109,6 +110,10 @@ export type DiagnosticReportDeps = {
   readMachineHealth?: (runtimeDir: string) => Promise<DiagnosticMachineHealth>;
   /** The hardware line (the model from `sysctl`, `/sys` or the registry) by default. */
   readMachineHardware?: () => Promise<DiagnosticMachineHardware>;
+  /** Test seam for platform diagnostic commands (`launchctl`, `log show`, `journalctl`). */
+  runDiagnosticCommand?: DiagnosticCommandRunner;
+  /** Test seam for macOS `sw_vers -productVersion`. */
+  readOsProductVersion?: () => Promise<string | null>;
   env?: NodeJS.ProcessEnv;
   now?: () => Date;
 };
@@ -203,8 +208,13 @@ export async function collectDiagnosticReport(
   // this report adds.
   const machineLayout = resolveMachineAdeLayout(env);
   const [sources, osProductVersion, localRuntimeStatus, remoteRuntimeSnapshot, recoveryDiagnosis, machineHealth, hardware] = await Promise.all([
-    collectMachineDiagnosticSourcesAsync({ env, projectRoot, readVolume: volumeEntry }),
-    readMacProductVersion().catch(() => null),
+    collectMachineDiagnosticSourcesAsync({
+      env,
+      projectRoot,
+      readVolume: volumeEntry,
+      ...(deps.runDiagnosticCommand ? { runCommand: deps.runDiagnosticCommand } : {}),
+    }),
+    (deps.readOsProductVersion ?? readMacProductVersion)().catch(() => null),
     bestEffortStep(() => deps.getLocalRuntimeStatus?.() ?? null, deps.stepTimeoutMs),
     bestEffortStep(() => deps.getRemoteRuntimeSnapshot?.() ?? null, deps.stepTimeoutMs),
     projectRoot && deps.diagnoseProject
