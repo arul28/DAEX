@@ -703,25 +703,40 @@ export function createCopilotService(deps: CopilotServiceDeps) {
     return { owner, complete: reply.complete === true, nodes: reply.ok && !refusedOwner(owner) ? controls(reply.elements) : [] };
   }
 
-  async function capture(session: Session, displayId: number | null, generation: number, snapshot?: Awaited<ReturnType<typeof tree>>): Promise<Look> {
+  async function capture(
+    session: Session,
+    displayId: number | null,
+    generation: number,
+    snapshot?: Awaited<ReturnType<typeof tree>>,
+    options: { withOcr?: boolean } = {},
+  ): Promise<Look> {
+    const withOcr = options.withOcr !== false;
     const lookIndex = (session.looks += 1);
     const file = path.join(session.looksFolder, `look-${lookIndex}.png`);
-    const ocrPath = path.join(session.native.folder, `ocr-${lookIndex}.png`);
+    const ocrPath = withOcr ? path.join(session.native.folder, `ocr-${lookIndex}.png`) : null;
     const [{ nodes, owner }, reply] = await Promise.all([
       snapshot ?? tree(session, displayId, generation),
-      session.native.ask({ type: "look", maxSide: LOOK_MAX_SIDE, path: file, ocrPath, ...(displayId != null ? { displayId } : {}) }, 15_000),
+      session.native.ask(
+        { type: "look", maxSide: LOOK_MAX_SIDE, path: file, ...(ocrPath ? { ocrPath } : {}), ...(displayId != null ? { displayId } : {}) },
+        15_000,
+      ),
     ]);
     check(session, generation);
     if (!reply.ok) {
-      void rm(ocrPath, { force: true }).catch(() => undefined);
+      if (ocrPath) void rm(ocrPath, { force: true }).catch(() => undefined);
       throw nativeProblem(reply.code);
     }
     // Keep the one before it: the Scout may still compare them.
     void rm(path.join(session.looksFolder, `look-${lookIndex - 2}.png`), { force: true }).catch(() => undefined);
+    // Drop any unconsumed same-frame OCR file from a superseded look.
+    if (session.look?.ocrImage) {
+      void rm(session.look.ocrImage.path, { force: true }).catch(() => undefined);
+      session.look.ocrImage = null;
+    }
     const width = Number(reply.imageWidth), height = Number(reply.imageHeight);
     const screen = { x: Number(reply.x), y: Number(reply.y), width: Number(reply.width), height: Number(reply.height) };
     const ocrW = Number(reply.ocrImageWidth), ocrH = Number(reply.ocrImageHeight);
-    const ocrImage = Number.isFinite(ocrW) && Number.isFinite(ocrH) && ocrW > 0 && ocrH > 0
+    const ocrImage = ocrPath && Number.isFinite(ocrW) && Number.isFinite(ocrH) && ocrW > 0 && ocrH > 0
       ? { path: ocrPath, width: ocrW, height: ocrH }
       : null;
     const elements = project(nodes, screen, width, height);
@@ -1297,7 +1312,7 @@ export function createCopilotService(deps: CopilotServiceDeps) {
         if (!after.complete || !after.owner || refusedOwner(after.owner)) continue;
         if (after.owner === hit.owner && JSON.stringify(after.nodes) === before) continue;
       } else if (look) {
-        const after = await capture(session, look.displayId, generation);
+        const after = await capture(session, look.displayId, generation, undefined, { withOcr: false });
         // This verification frame has no OCR. Don't reuse it as a fresh look.
         after.acted = true;
         const bytes = await readFile(after.screenshotPath);
