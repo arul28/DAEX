@@ -8,6 +8,7 @@ import {
   checkSkillAppleExpoCliVerbs,
   checkDestructiveKvDbMigrationsDiff,
   checkIosMinimumConsistency,
+  checkKvDbSchemaFingerprintCoverage,
   checkLinuxBrowserLists,
   checkNoSubAppSelfInstall,
   checkPackagedAdeCliHelp,
@@ -282,6 +283,42 @@ describe("check-repo-invariants", () => {
       assert.match(errors[1], /bogus-expo/);
       fs.writeFileSync(path.join(skillDir, "SKILL.md"), 'Run `daex apple proof \\\n  --machine "cloud"`.');
       assert.match(checkSkillAppleExpoCliVerbs(dir).join("\n"), /unsupported Cloud iPhone command/);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("flags DDL-bearing modules imported by kvDb.ts that are missing from KV_DB_SCHEMA_FINGERPRINT_FILES", () => {
+    const dir = makeTempDir();
+    try {
+      const write = (rel, content) => {
+        const full = path.join(dir, rel);
+        fs.mkdirSync(path.dirname(full), { recursive: true });
+        fs.writeFileSync(full, content);
+      };
+      write(
+        "scripts/build/kvDbSchemaFingerprint.ts",
+        'export const KV_DB_SCHEMA_FINGERPRINT_FILES = ["apps/desktop/src/main/services/state/kvDb.ts"] as const;\n',
+      );
+      write(
+        "apps/desktop/src/main/services/state/kvDbSchemaFingerprint.ts",
+        'export const KV_DB_SCHEMA_FINGERPRINT_ENTRIES = [{ repoPath: "apps/desktop/src/main/services/state/kvDb.ts", relativePath: "./kvDb.ts" }] as const;\n',
+      );
+      write(
+        "apps/desktop/src/main/services/state/kvDb.ts",
+        'import { ensureExtra } from "./extraSchema";\nexport function migrate() { ensureExtra(); }\n',
+      );
+      write(
+        "apps/desktop/src/main/services/state/extraSchema.ts",
+        'export function ensureExtra(db: any) { db.run("create table if not exists extra_tbl (id text primary key)"); }\n',
+      );
+      write("apps/desktop/tsup.config.ts", "export default { esbuildPlugins: [kvDbSchemaFingerprintPlugin(root)] };\n");
+      write("apps/ade-cli/tsup.config.ts", "export default { esbuildPlugins: [] };\n");
+
+      const errors = checkKvDbSchemaFingerprintCoverage(dir);
+      assert.equal(errors.length, 2);
+      assert.match(errors.join("\n"), /apps\/ade-cli\/tsup\.config\.ts/);
+      assert.match(errors.join("\n"), /extraSchema\.ts/);
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }
