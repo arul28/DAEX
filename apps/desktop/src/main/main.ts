@@ -7033,6 +7033,7 @@ app.whenReady().then(async () => {
         if (typeof call !== "function") throw new Error("Connected apps unavailable");
         return call(input);
       },
+      getVoiceActionServices: () => getAdeActionDomainServices(buildAdeActionRuntimeForAutomations()),
       machineAdeHome: machineAdeLayout.adeDir,
       resolveMcpAuthToken,
       runtimeBudget: chatRuntimeBudget,

@@ -629,9 +629,11 @@ const ANALYTICS_ONLY_ACTIONS = new Set([
   "turn_nudged",
   "turn_retried",
   "new_lane_launch",
-  // One event after Codex realtime answers a chat's voice offer. It is scoped
-  // to a chat session locally; no audio, transcript, or voice preferences.
+  // One event after Codex realtime or DAEX Voice (Gemini Live 1) starts/ends a
+  // chat voice call. Scoped to a chat session locally; closed enums and counts
+  // only — never audio, transcript, or voice preferences.
   "voice_conversation_started",
+  "voice_conversation_ended",
   // How an external CLI session came into ADE: continued or copied, into a
   // chat or a terminal. Never the session, its folder, or its title.
   "session_continue_chat",
@@ -794,6 +796,8 @@ const EVENT_PROPERTY_KEYS: Record<ProductAnalyticsEventName, ReadonlySet<string>
     "error_kind",
     // Closed onboarding/activation failure reason (`FEATURE_FAILURE_REASONS`) and structured slug error code.
     "reason", "error_code",
+    // Voice call end summary (`voice_conversation_ended`): fallback cause + closed counters only.
+    "cause", "duration_ms", "call_count", "interaction_count", "input_token_count", "output_token_count",
     "bytes_freed", "files_compressed", "count_bucket",
     // Why the account directory refused to register this machine. Its own key
     // rather than `code`, which is unallowlisted free-slug shared with the
@@ -1236,7 +1240,8 @@ const SAFE_STRING_VALUES: Partial<Record<string, ReadonlySet<string>>> = {
     "browser", "device_code",
   ]),
   // `cloud` | `own_machine`: which kind of machine a remote connect was to (action "remote_connect").
-  mode: new Set(["direct", "relay", "local", "remote", "manual", "automatic", "attached", "embedded", "cloud", "own_machine", ...CUA_JEV_MODES]),
+  // `daex_voice` | `daex_voice_byo` | `codex_voice`: voice engine/source on voice call events.
+  mode: new Set(["direct", "relay", "local", "remote", "manual", "automatic", "attached", "embedded", "cloud", "own_machine", "daex_voice", "daex_voice_byo", "codex_voice", ...CUA_JEV_MODES]),
   entry_point: new Set([
     "project_file", "environment", "app_icon", "machine_runtime", "project_runtime", "hosted_web_client",
     "local", "remote",
@@ -1288,7 +1293,7 @@ const SAFE_STRING_VALUES: Partial<Record<string, ReadonlySet<string>>> = {
   refusal_code: new Set<string>([...ACCOUNT_MACHINE_REFUSAL_CODES, "other"]),
   failure_kind: new Set<string>(["timeout", "auth", "network", "exists", "other"]),
   busy_reason: new Set<string>(["writer_lock", "turn_active"]),
-  cause: new Set<string>(ACCOUNT_PUBLISH_FAILURE_CAUSES),
+  cause: new Set<string>([...ACCOUNT_PUBLISH_FAILURE_CAUSES, "fallback_from_daex", "fallback_from_codex"]),
   kind: new Set<string>(["memory", "swap", "wal", "cpu"]),
   severity: new Set<string>(["warn", "critical"]),
   emulator_count: new Set<string>(["0", "1", "2", "3_4", "5_plus"]),
@@ -1352,7 +1357,9 @@ export const FEATURE_FAILURE_REASONS: ReadonlySet<string> = new Set([
   "rate_limited", "unavailable", "unsupported", "signed_out", "out_of_hours",
   "github_missing", "github_too_new", "github_used", "github_checking",
   "computer_limit", "tier_limit", "owner_limit", "over_plan_limits", "creates_paused",
-  "free_cap", "missing_origin", "start_failed", "wrong_account", "cli_missing", "requested", "in_progress", "other",
+  "free_cap", "missing_origin", "start_failed", "wrong_account", "cli_missing", "requested", "in_progress",
+  // Voice call end reasons (`voice_conversation_ended`, feature "chat").
+  "idle_timeout", "ceiling_timeout", "system_sleep", "voice", "user", "error", "other",
 ]);
 
 function safeStringProperty(

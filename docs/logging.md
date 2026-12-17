@@ -745,6 +745,38 @@ The four Workers send sampled OTLP log records to PostHog Logs
 two-second timeout; a failure is swallowed). A record holds the Worker name and
 environment, the event name and closed fields only.
 
+### DAEX Voice observability (Sentry & PostHog)
+
+Live voice calls (`gemini-live-1` via `daexVoiceMainService.ts`,
+`geminiVoiceSession.ts`, `geminiVoiceTransport.ts`, and
+`apps/account-directory/src/daexVoice.ts`) follow the same privacy and noise
+rules as the rest of DAEX:
+
+- **Scrubbing:** Both `shared/secretTokenShapes.ts` / `shared/sentry/scrub.ts`
+  and all four Workers' `sentryScrub.ts` strip Google API keys (`AIza…`) and
+  ephemeral Live Interactions tokens (`auth_tokens/<hex>` in both free text and
+  `DELETE .../auth_tokens/<hex>` URLs). `CONTENT_KEY` and
+  `ipcChannelRedaction.ts` redact `systemInstruction`, `transcriptLines`,
+  `userSpokeText`, `offerSdp`, `answerSdp`, `pendingInputs`, `videoFrame`,
+  `audioBase64`, and tool arguments/results before any trace or Sentry event.
+- **Sentry signal vs. noise:** Expected user/network outcomes (invalid or
+  rejected BYO Gemini key, signed-out sample preview, offline timeout) throw
+  `AdeExpectedError("user" | "network")` so they stay in Sentry Logs, never
+  issues. Real faults use explicit fingerprints:
+  `["daex_voice", route, reason]` on the Worker (including `upstream_rejected`,
+  `upstream_key_refused`, `upstream_failed`, `budget_unavailable`, fleet caps),
+  `["daex_voice", "worker_mint_failed" | "webrtc_sdp_failed" | "webrtc_connect_failed" | "webrtc_receive_failed" | "live_server_error" | "tool_failed", ...]`
+  on Desktop.
+- **PostHog:** Desktop emits `ade_feature_used` (`feature: "chat"`) for
+  `voice_conversation_started` (at mint time, with exact `mode`:
+  `daex_voice` | `daex_voice_byo` | `codex_voice`, plus failed `reason`) and
+  `voice_conversation_ended` (at hangup, with `mode`, closed `reason`,
+  optional fallback `cause`, `duration_ms`, lookup/handoff counts, and token
+  totals). The Worker emits `ade_daex_voice` for `/voice/session` and
+  `/voice/usage` with hourly per-account refusal deduplication and deterministic
+  session UUIDs. Three managed insights in `dashboard-spec.mjs` track adoption
+  by engine, end reasons, and server mint/refusal outcomes.
+
 ### Dashboards and surveys
 
 `scripts/posthog/dashboard-spec.mjs` is the declarative source of truth for the

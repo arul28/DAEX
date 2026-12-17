@@ -33,6 +33,8 @@ export const SECRET_TOKEN_PATTERNS: readonly RegExp[] = [
   // the many `npm_config_*` variable names.
   /\b(?:npm|hf)_[A-Za-z0-9]{30,}\b/g,
   /\bya29\.[A-Za-z0-9._-]{20,}/g,
+  // Google Live Interactions ephemeral session auth tokens (`auth_tokens/<hex>`).
+  /\bauth_tokens\/[A-Za-z0-9._-]{16,}/g,
   /\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/g,
 ];
 
