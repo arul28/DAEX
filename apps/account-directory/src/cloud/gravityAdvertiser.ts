@@ -95,6 +95,7 @@ type AttributionRow = {
   client_context_json: string | null;
   landing_url: string | null;
   signup_ip: string | null;
+  signup_user_agent: string | null;
   captured_at: number;
 };
 
@@ -154,14 +155,14 @@ function parseJson(value: string | null): unknown {
  */
 export async function recordGravitySignupAttribution(
   env: Pick<GravityAdvertiserEnv, "DB">,
-  args: { userId: string; encoded: unknown; signupIp: string | null; signedUpAtMs: number },
+  args: { userId: string; encoded: unknown; signupIp: string | null; signupUserAgent: string | null; signedUpAtMs: number },
 ): Promise<GravityAttribution | null> {
   const attribution = decodeGravityAttribution(args.encoded, args.signedUpAtMs);
   if (!attribution) return null;
   await env.DB.prepare(`
     insert or ignore into ad_attributions
-      (user_id, click_json, visitor_id, session_id, client_context_json, landing_url, signup_ip, captured_at, created_at)
-    values (?, ?, ?, ?, ?, ?, ?, ?, ?)
+      (user_id, click_json, visitor_id, session_id, client_context_json, landing_url, signup_ip, signup_user_agent, captured_at, created_at)
+    values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `).bind(
     args.userId,
     JSON.stringify(attribution.click),
@@ -170,6 +171,7 @@ export async function recordGravitySignupAttribution(
     attribution.clientContext ? JSON.stringify(attribution.clientContext) : null,
     attribution.landingUrl ?? null,
     args.signupIp,
+    args.signupUserAgent,
     attribution.capturedAt,
     args.signedUpAtMs,
   ).run();
@@ -184,9 +186,9 @@ async function optedOut(env: Pick<GravityAdvertiserEnv, "DB">, userId: string): 
   return row?.consent === "declined";
 }
 
-async function readAttribution(env: Pick<GravityAdvertiserEnv, "DB">, userId: string, atMs: number): Promise<{ attribution: GravityAttribution; signupIp: string | null } | null> {
+async function readAttribution(env: Pick<GravityAdvertiserEnv, "DB">, userId: string, atMs: number): Promise<{ attribution: GravityAttribution; signupIp: string | null; signupUserAgent: string | null } | null> {
   const row = await env.DB.prepare(`
-    select click_json, visitor_id, session_id, client_context_json, landing_url, signup_ip, captured_at
+    select click_json, visitor_id, session_id, client_context_json, landing_url, signup_ip, signup_user_agent, captured_at
     from ad_attributions where user_id = ?
   `).bind(userId).first<AttributionRow>();
   if (!row) return null;
@@ -198,16 +200,17 @@ async function readAttribution(env: Pick<GravityAdvertiserEnv, "DB">, userId: st
     clientContext: parseJson(row.client_context_json),
     landingUrl: row.landing_url ?? undefined,
   }, atMs);
-  return attribution ? { attribution, signupIp: row.signup_ip } : null;
+  return attribution ? { attribution, signupIp: row.signup_ip, signupUserAgent: row.signup_user_agent } : null;
 }
 
-function userDataOf(click: GravityClick, attribution: GravityAttribution, signupIp: string | null, externalId: string): Record<string, unknown> {
+function userDataOf(click: GravityClick, attribution: GravityAttribution, signupIp: string | null, signupUserAgent: string | null, externalId: string): Record<string, unknown> {
   return {
     // Every Gravity parameter as it arrived: Gravity attributes with the whole set, never `grclid` alone.
     ...click,
     ...(attribution.visitorId ? { visitor_id: attribution.visitorId } : {}),
     ...(attribution.sessionId ? { session_id: attribution.sessionId } : {}),
     ...(signupIp ? { client_ip_address: signupIp } : {}),
+    ...(signupUserAgent ? { client_user_agent: signupUserAgent } : {}),
     external_id: [externalId],
   };
 }
@@ -255,7 +258,7 @@ export async function reportGravityConversion(
       event_id: eventId,
       action_source: conversion.source,
       ...(conversion.source === "website" ? { event_source_url: `${webOrigin.replace(/\/+$/, "")}/` } : {}),
-      user_data: userDataOf(found.attribution.click, found.attribution, found.signupIp, externalId),
+      user_data: userDataOf(found.attribution.click, found.attribution, found.signupIp, found.signupUserAgent, externalId),
       ...(found.attribution.clientContext ? { client_context: found.attribution.clientContext } : {}),
       ...(args.value !== undefined || args.contentName
         ? {

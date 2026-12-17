@@ -37,7 +37,7 @@
  */
 
 import { signOutRelayMachine, type RelayAccountPurgeEnv } from "./activityRelay";
-import { alertSignupBurst, recordSignupIp, signupClientIp } from "./cloud/abuseSignals";
+import { alertSignupBurst, recordSignupIp, signupClientIp, signupUserAgent } from "./cloud/abuseSignals";
 import { eraseAccountData, recordAccountErasure } from "./accountErasure";
 import type { GithubAppEnv } from "./githubApp/grants";
 import { revokeSessionGrants, type MachineGrantRevokeEnv } from "./machineGrants";
@@ -222,6 +222,7 @@ async function reportGravitySignup(
   userId: string,
   data: ClerkUserData | undefined,
   signupIp: string | null,
+  signupUa: string | null,
   createdAtMs: number,
 ): Promise<void> {
   const metadata = typeof data?.unsafe_metadata === "object" && data.unsafe_metadata !== null
@@ -229,7 +230,7 @@ async function reportGravitySignup(
     : {};
   if (metadata.daex_gr === undefined) return;
   try {
-    const kept = await recordGravitySignupAttribution(env, { userId, encoded: metadata.daex_gr, signupIp, signedUpAtMs: createdAtMs });
+    const kept = await recordGravitySignupAttribution(env, { userId, encoded: metadata.daex_gr, signupIp, signupUserAgent: signupUa, signedUpAtMs: createdAtMs });
     if (!kept) return;
     await reportGravityConversion(env, waitUntil, { userId, eventName: "CompleteRegistration", eventKey: "signup", eventTimeMs: createdAtMs });
   } catch (error) {
@@ -435,7 +436,7 @@ export async function handleSignupAnalyticsRequest(
     const ipHash = await recordSignupIp({ DB: env.DB, CLOUD_CHAT_MASTER_KEY: env.CLOUD_CHAT_MASTER_KEY }, userId, signupClientIp(payload), createdAtMs);
     // The owner hears of a burst from one address at once (alert only, nobody is held).
     if (ipHash) await alertSignupBurst({ ...env, DB: env.DB }, userId, ipHash, Date.now());
-    await reportGravitySignup({ ...env, DB: env.DB }, waitUntil, userId, payload.data, signupClientIp(payload), createdAtMs);
+    await reportGravitySignup({ ...env, DB: env.DB }, waitUntil, userId, payload.data, signupClientIp(payload), signupUserAgent(payload), createdAtMs);
   }
   if (!analyticsToken) return payload.type === "user.deleted" ? json(200, { deleted: true }) : json(503, { error: "not_configured" });
 

@@ -24,7 +24,7 @@ import {
   type CloudSponsoredState,
 } from "./contract";
 import { readClerkUser } from "./email";
-import { FAVICON_TIMEOUT_MS, adOfGravity, inlineFavicon, modelUsageOf, pickOfIndex } from "./gravityAd";
+import { FAVICON_TIMEOUT_MS, adOfGravity, gravityConsentFor, gravityUserTags, inlineFavicon, modelUsageOf, pickOfIndex, type GravityUserTags } from "./gravityAd";
 import { PREFETCH_LATEST_TURN_ID, STALE_CLAIM_MS, TURN_TTL_MS, claimPrefetchedLatest, claimRetry, claimTurn, markTurnShown, readLatestUnshownTurn, readTurn, releaseIncompatiblePrefetch, releaseTurn, restoreSendNoFill, saveTurn, type PrefetchTargets, type StoredTurn } from "./sponsoredTurns";
 import { CARD_RETRY_MS, handleRoutedAd, handleSidebarAd, twice, writeCardProof, type BackgroundCardDeps } from "./gravityCards";
 import { ROW_ID, UNREADABLE_REQUEST_MESSAGE, badRequest, fail, json, knowsPricingV3, readJson, shortString } from "./http";
@@ -348,6 +348,12 @@ export const isSponsoredFormat = (value: unknown): value is CloudSponsoredFormat
 function surfaceOf(value: unknown, device: CloudSponsoredDevice): CloudSponsoredSurface {
   if (typeof value === "string" && (CLOUD_SPONSORED_SURFACES as readonly string[]).includes(value)) return value as CloudSponsoredSurface;
   return device.os === "ios" ? "ios" : "desktop";
+}
+
+
+/** The account's plan, for its tags; no row is a Free account that has not used DAEX Cloud yet. */
+async function readPlanOf(env: GravityEnv, userId: string): Promise<Pick<AccountRow, "plan" | "paid_plan"> | null> {
+  return env.DB.prepare("select plan, paid_plan from cloud_accounts where user_id = ?").bind(userId).first<Pick<AccountRow, "plan" | "paid_plan">>();
 }
 
 /* ---- Counting ---- */
@@ -1214,7 +1220,8 @@ async function handleAd(request: Request, env: GravityEnv, userId: string, now: 
   // The inline format is ADE's own linked sentence at the reply's end, never a
   // card, so it never asks for Gravity's design.
   const renderer = format === "inline" ? null : CLOUD_SPONSORED_RENDERERS.find((entry) => entry === body.renderer) ?? null;
-  const placementId = `ade-${surfaceOf(body.surface, device)}-${PLACEMENTS[format].slug}`;
+  const surface = surfaceOf(body.surface, device);
+  const placementId = `ade-${surface}-${PLACEMENTS[format].slug}`;
   // Chat-level unread warm-up (`phase: "prefetch", turnId: "latest"`): reuse any existing unshown card for
   // this chat first (including one fetched at `send`) so Gravity is never called twice.
   if (prefetchLatest) {
@@ -1225,7 +1232,7 @@ async function handleAd(request: Request, env: GravityEnv, userId: string, now: 
         : json({ ad: existing.ad, ...(existing.turnId !== PREFETCH_LATEST_TURN_ID ? { key: existing.turnId } : {}) } satisfies CloudSponsoredAdAnswer);
     }
   }
-  const ask: GravityAsk = { userId, sessionChatId: chatId, device, emailHash, messages, format, placementId, renderer, live, freeModel: free != null, usage: free?.usage ?? null, kind: "reply" };
+  const ask: GravityAsk = { userId, sessionChatId: chatId, device, emailHash, messages, format, placementId, renderer, live, freeModel: free != null, usage: free?.usage ?? null, tags: gravityUserTags(account, surface, free != null), country: who.country, kind: "reply" };
   if (timed) {
     // The turn's own card request (the ask sent with its message: its mark, or its turn row), kept by this server
     // in the last `TIMED_TURN_MS`, and no reply's-end proof of it yet. A turn no ask was sent with (an older app,
@@ -1657,6 +1664,10 @@ export type GravityAsk = {
   /** A DAEX Free Models chat's card: counted as one of theirs. */
   freeModel: boolean;
   usage: ModelUsage | null;
+  /** Cohort tags for Gravity's reports (`gravityUserTags`). */
+  tags: GravityUserTags;
+  /** The person's country (Cloudflare's), for the request's privacy signal (`gravityConsentFor`); null unknown. */
+  country: string | null;
   /**
    * Which request this is, for the owner's counts, each in its own columns so the reply's fill rates and the
    * formats' A/B test hold only the turn's first requests: `reply`, a turn's first; `retry`, its second
@@ -1699,18 +1710,20 @@ async function askGravity(env: GravityEnv, request: Request, ask: GravityAsk, no
   const ip = clientIp(request);
   await countLater(env, now, userId, askCounts(ask).request, waitUntil);
   const hashedEmail = hashedEmailFor(device, ask.emailHash);
+  const consent = gravityConsentFor(ask.country);
   const result = await gravityAds(
     {
       body: {
         gravity_context: {
           sessionId: await gravitySessionId(userId, ask.sessionChatId),
-          user: { id: await gravityUserId(userId), ...(hashedEmail ? { hashed_email: hashedEmail } : {}) },
+          user: { id: await gravityUserId(userId), ...(hashedEmail ? { hashed_email: hashedEmail } : {}), tags: ask.tags },
           device: {
             ua: clientUa(request, device) ?? undefined,
             device_type: device.type,
             os: device.os,
             ...(device.osVersion ? { os_version: device.osVersion } : {}),
           },
+          ...(consent ? { consent } : {}),
         },
       },
       headers: ip ? { "x-forwarded-for": ip } : {},
@@ -1828,6 +1841,9 @@ export async function askFreeModelCoverage(
       live,
       freeModel: true,
       usage: null,
+      tags: gravityUserTags(await readPlanOf(env, userId), surface, true),
+      // The watcher's country is not known here: no privacy signal, as for any unknown country.
+      country: null,
       kind: "cover",
     }, now, waitUntil);
     // No targets kept with it: the reply that shows it backs what its own request verifies (`backCard`).

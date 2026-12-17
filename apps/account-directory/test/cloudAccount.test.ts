@@ -11242,6 +11242,10 @@ describe("sponsored cards", () => {
     // One from the US frees Small at once, whatever Gravity answers (here no card to show).
     gravityAnswer = {};
     expect(await look(fromUS)).toEqual({ ad: null, reason: "no_fill" });
+    // Each request carries the privacy signal Gravity asks for (US Privacy: notice given, not opted out) and the
+    // plan-level tags for its reports, nothing personal in either.
+    expect(gravityCalls.at(-1)!.body.consent).toEqual({ usPrivacy: "1YNN" });
+    expect((gravityCalls.at(-1)!.body.user as Row).tags).toEqual({ plan: "free", surface: "desktop", chat: "cloud" });
     gravityAnswer = AD;
     expect([computer(harness).multiplier_milli, usedMilli(harness) - used]).toEqual([0, 500]);
     // An hour on the look adds nothing to the meter.
@@ -11256,6 +11260,8 @@ describe("sponsored cards", () => {
     // No card where Gravity shows none; Canada shows cards, but there Small uses credits.
     expect(await look(fromBrazil)).toEqual({ ad: null, reason: "country" });
     await looks(fromCanada);
+    // Canada has no consent signal to send.
+    expect(gravityCalls.at(-1)!.body.consent).toBeUndefined();
     expect(computer(harness).multiplier_milli).toBe(500);
     const inCanada = ((await (await fromCanada("GET", "/cloud/account")).json()) as CloudAccountState).sponsored;
     expect([inCanada?.smallOutsideUS, inCanada?.smallNeedsCards]).toEqual([true, undefined]);

@@ -39,7 +39,7 @@ function delivery(body: unknown, id = "msg_1"): Request {
 function signup(daexGr?: unknown) {
   return {
     type: "user.created",
-    event_attributes: { http_request: { client_ip: "203.0.113.7" } },
+    event_attributes: { http_request: { client_ip: "203.0.113.7", user_agent: "Mozilla/5.0 (Macintosh)" } },
     data: {
       id: USER,
       created_at: NOW - 5_000,
@@ -119,6 +119,7 @@ describe("Gravity advertiser conversions", () => {
       visitor_id: "vis_1",
       session_id: "gr_sess_1",
       client_ip_address: "203.0.113.7",
+      client_user_agent: "Mozilla/5.0 (Macintosh)",
       em: ["Person@Example.com"],
       external_id: [expect.stringMatching(/^[0-9a-f]{32}$/)],
     });
