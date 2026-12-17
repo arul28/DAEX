@@ -302,6 +302,7 @@ enum CloudPreviews {
       let (reason, message) = refusals[code] ?? ("unknown_code", "DAEX doesn't know this code")
       return CloudPhoneInviteOutcome(ok: false, rewarded: nil, referral: nil, reason: reason, message: message)
     }
+    CloudAccountCode.fixtureRedeem = answer
     let words = CloudBalanceWords(list.account)
     let sync = SyncService.shared ?? SyncService()
     if parts.first == "toast" {
@@ -327,7 +328,7 @@ enum CloudPreviews {
       ScrollView {
         VStack(spacing: 16) {
           if parts.first == "settings" {
-            SettingsInviteSection(referral: box, words: words, syncService: sync, redeem: answer)
+            SettingsInviteSection(referral: box, words: words, syncService: sync)
           } else {
             CloudInviteCard(referral: box, syncService: sync, words: words)
           }

@@ -69,7 +69,7 @@ const COMPUTER_PAID_ANOTHER_SQL = `exists (
   select 1 from cloud_promo_computers p join cloud_account_computers a on a.computer_hash = p.computer_hash
   where a.user_id = ? and p.user_id <> ?)`;
 
-async function computerPaidAnother(env: CloudEnv, userId: string): Promise<boolean> {
+export async function computerPaidAnother(env: CloudEnv, userId: string): Promise<boolean> {
   const row = await env.DB.prepare(`select ${COMPUTER_PAID_ANOTHER_SQL} as used`).bind(userId, userId).first<{ used: number }>();
   return row?.used === 1;
 }

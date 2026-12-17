@@ -21,9 +21,9 @@ import { UNREADABLE_REQUEST_MESSAGE, fail, json, readJson } from "./http";
 import { isCloudBlocked } from "./blocks";
 import { SHOWN_CREDIT_MILLI } from "./plans";
 import { pricingV3Mode } from "./sponsoredSwitch";
-import { AGE_UNKNOWN_MESSAGE, openPromoCode, payPromoQuietly, promoUseOf, promoUsedMessage, readPromoUse, redeemPromoCode } from "./promoCodes";
+import { AGE_UNKNOWN_MESSAGE, computerPaidAnother, openPromoCode, payPromoQuietly, promoUseOf, promoUsedMessage, readPromoUse, redeemPromoCode } from "./promoCodes";
 import { checkDeviceRateLimit } from "../deviceAuthorization";
-import { GRANT_LANDED_SQL, loadAccount, logCloud, readableAccountCreatedAt, reportCloudFailure, resolveAccountCreatedAt, type AccountRow, type CloudEnv } from "./store";
+import { GRANT_LANDED_SQL, loadAccount, logCloud, readableAccountCreatedAt, reportCloudFailure, type AccountRow, type CloudEnv } from "./store";
 
 /**
  * The referral program (README, "Referrals and the free plan"), and the one
@@ -91,10 +91,6 @@ const REFERRAL_CREATED_AT_SCOPE = {
   fallbackEvent: "cloud.referral.created_at_fallback",
 } as const;
 
-async function accountCreatedAt(env: CloudEnv, account: AccountRow, now: number): Promise<number> {
-  return resolveAccountCreatedAt(env, account, now, REFERRAL_CREATED_AT_SCOPE);
-}
-
 /* ---- The summary ---- */
 
 /** Everything `CloudReferralSummary` needs that isn't the code, in one read. */
@@ -129,7 +125,10 @@ export async function referralSummary(env: CloudEnv, account: AccountRow, now: n
   const hasReferrer = facts.referred_state != null;
   const promo = facts.promo_code ? promoUseOf({ code: facts.promo_code, milli: facts.promo_milli ?? 0, state: facts.promo_state ?? "pending" }) : null;
   // Clerk is asked only while the answer can matter: no code of either kind yet.
-  const until = hasReferrer || promo ? null : (await accountCreatedAt(env, account, now)) + ENTER_WINDOW_MS;
+  const createdAt = hasReferrer || promo ? null : await readableAccountCreatedAt(env, account, now, REFERRAL_CREATED_AT_SCOPE);
+  const until = createdAt == null ? null : createdAt + ENTER_WINDOW_MS;
+  // Only a code that could be taken is offered: the rules `redeemPromoCode` refuses by.
+  const canEnterCode = until != null && now < until && account.free_refused_at == null && !await computerPaidAnother(env, account.user_id);
   const rewardsPaid = Number(facts.rewarded) || 0;
   return {
     code,
@@ -140,7 +139,7 @@ export async function referralSummary(env: CloudEnv, account: AccountRow, now: n
     rewardLimit: CLOUD_REFERRAL_REWARD_LIMIT,
     rewardMilli: CLOUD_REFERRAL_REWARD_MILLI,
     hoursEarnedMilli: Number(facts.referral_milli) || 0,
-    canEnterCode: until != null && now < until,
+    canEnterCode,
     enterCodeUntil: until,
     hasReferrer,
     referredState: facts.referred_state === "pending" || facts.referred_state === "rewarded" || facts.referred_state === "refused" ? facts.referred_state : null,

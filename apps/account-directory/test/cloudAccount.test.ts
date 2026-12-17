@@ -3161,6 +3161,7 @@ describe("ADE Cloud earned hours, referrals and the free plan per computer", () 
     expect(await redeem(fresh, "SHIPIOS")).toMatchObject({ result: "accepted" });
     // The sign-up date can't be read: no answer yet, so the app keeps the code and nothing is written.
     signedUpAt = null;
+    expect(await (await harness.send(unread, "GET", "/cloud/referrals")).json()).toMatchObject({ canEnterCode: false, enterCodeUntil: null });
     for (const code of ["SHIPIOS", invite]) expect((await harness.send(unread, "POST", "/cloud/referrals/redeem", { code })).status).toBe(503);
     expect(harness.rows("select 1 from cloud_referrals")).toEqual([]);
     expect(uses()).toEqual([{ user_id: fresh, code: "SHIPIOS", state: "pending" }]);
@@ -3184,6 +3185,7 @@ describe("ADE Cloud earned hours, referrals and the free plan per computer", () 
     const again = NEWCOMER;
     seedNew(again);
     harness.insert("cloud_account_computers", { user_id: again, computer_hash: "shared", first_seen_at: NOW });
+    expect(await (await harness.send(again, "GET", "/cloud/referrals")).json()).toMatchObject({ canEnterCode: false });
     expect(await redeem(again, "SHIPIOS")).toEqual({ refused: "computer_used" });
     expect(JSON.stringify(harness.rows("select * from cloud_promo_redemptions")) + JSON.stringify(harness.rows("select * from cloud_promo_computers"))).not.toContain(OWNER);
   });

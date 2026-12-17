@@ -318,6 +318,8 @@ export function CloudDashboard({ account, machines }: { account: CloudAccountSta
   const banner = accountBanner?.id === CLOUD_FREE_GITHUB_BANNER_ID || accountBanner?.id === CLOUD_FREE_REFUSED_BANNER_ID ? null : accountBanner;
   // The plan's computer limit, asleep or not.
   const computers = cloudAccountComputers(account);
+  const referral = cloudReferralOf(account);
+  const unitWords = cloudUnitWords(account);
   // "You're on Plus", while this session shows it (cloudPlanMoment.ts).
   const moment = useCloudPlanMomentState();
   const openBillingPortal = async () => {
@@ -338,6 +340,8 @@ export function CloudDashboard({ account, machines }: { account: CloudAccountSta
         status={banner}
         onUpdateCard={window.ade.cloud?.openBillingPortal ? () => void openBillingPortal() : null}
       />
+      {/* Paid: the plan card's bonus credits line says it. */}
+      {referral && referral.promo?.state !== "paid" ? <AccountCode referral={referral} onDone={refreshCloudAccount} noun={unitWords.noun} scale={unitWords.scale} /> : null}
 
       <PlanNotices account={account} onChanged={refresh} />
       <CloudIdleCleanupNotices account={account} now={now} onChanged={refresh} />
@@ -478,8 +482,7 @@ function CloudHero({
   const catalog = cloudCatalogOf(account);
   const hours = account.hours;
   const earned = cloudEarnedHoursOf(account).leftMilli;
-  const referral = cloudReferralOf(account);
-  const promo = referral?.promo;
+  const promo = cloudReferralOf(account)?.promo;
   // Paid: the bonus credits line says it, so no toast repeats it.
   const bonusRef = usePromoInView<HTMLLIElement>(earned > 0 && promo?.state === "paid" ? promo : null);
   const hoursPct = hours.includedMilli > 0 ? (hours.leftMilli / hours.includedMilli) * 100 : 0;
@@ -582,7 +585,6 @@ function CloudHero({
             {worth || forecast ? <li>{[worth, forecast].filter(Boolean).join(" ")}</li> : null}
             {/* No GitHub yet: bonus credits run computers first (the "when" line says so). */}
             {earned > 0 ? <li ref={bonusRef} data-tone="lamp">{`${words.num(earned)} bonus ${words.noun}${noGithub ? "" : ", used after your plan's"}. They never expire.`}</li> : null}
-            {referral && promo?.state !== "paid" ? <li className="adecd-hero-reward"><AccountCode referral={referral} onDone={refreshCloudAccount} noun={words.noun} scale={words.scale} /></li> : null}
             {/* What happens at zero: one line, with the same link the old card had. */}
             <li className="adecd-hero-when" data-on={keepsGoing || undefined}>
               {keepsGoing

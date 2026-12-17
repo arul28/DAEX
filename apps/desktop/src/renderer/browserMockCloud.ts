@@ -26,7 +26,7 @@
  * `&mockCloudAccess=off` answers "no ADE Cloud" (the hidden state); `&mockCloudUnread=1` answers
  * the plan with the computer list unread (the web app's failed `GET /cloud/instances`).
  * `&mockPromo=pending|paid|refused` gives the account the promo code SHIPIOS in that state;
- * `&mockCodeDays=5` leaves 5 days to enter a code.
+ * `&mockCodeDays=-1` is an account past its days to enter a code.
  * The code box takes SHIPIOS, CLOUDMAC, FREECLOUD and ALLFREE; ENDED, USEDUP, SHARED, LATE and
  * OFFLINE answer those refusals, and an invite with FRIEND in it is taken as a friend's.
  * Every account answers in credits (one balance the iPhone draws from too);
@@ -1343,7 +1343,13 @@ export function applyBrowserMockCloud(ade: any): void {
           INVITED: ["already_referred", "You've already used an invite"],
         };
         const refusal = refusals[entered.code];
-        if (refusal) return { ok: false, reason: refusal[0], message: refusal[1] };
+        if (refusal) {
+          // As the server answers next: these accounts can't add a code any more.
+          if (["LATE", "SHARED"].includes(entered.code) && current.referral) {
+            state = { ...state, referral: { ...current.referral, canEnterCode: false, ...(entered.code === "LATE" ? { enterCodeUntil: Date.now() - 1 } : {}) } };
+          }
+          return { ok: false, reason: refusal[0], message: refusal[1] };
+        }
         if (entered.code === "OFFLINE") return { ok: false, reason: "unavailable", message: `${BRAND.NAME} couldn't reach its account server. Try again in a moment.` };
         const used = current.referral?.promo;
         if (used && used.code !== entered.code) {

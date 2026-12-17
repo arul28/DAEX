@@ -571,10 +571,6 @@ html[data-motion="reduced"] .adecd-hero-plan[data-celebrate] { animation: none !
 .adecd-hours-notes:empty { display: none; }
 .adecd-hours-notes li[data-tone="warn"] { color: #fcd34d; }
 .adecd-hours-notes li[data-tone="lamp"] { color: var(--adec-lamp); }
-/* A promo code's reward on the sky: the lamp, as every bonus credit here. */
-.adecd-hours-notes .adecd-hero-reward:empty { display: none; }
-.adecd-hours-notes .adecd-hero-reward { margin: 4px 0; --reward-crit: #fca5a5; --reward-accent: var(--adec-lamp); --reward-text: #fff; --reward-text-2: rgba(255, 255, 255, 0.76); }
-
 
 .adecd-linkish {
   padding: 0;
@@ -866,10 +862,7 @@ html[data-motion="reduced"] .adecd-hero-plan[data-celebrate] { animation: none !
 .adecd-invite-stats dd { margin: 2px 0 0; font-size: 17px; font-weight: 500; }
 .adecd-invite-note { grid-column: 1 / -1; margin: 0; font-size: 12px; color: var(--kit-text-2); }
 .adecd-invite-promo { grid-column: 1 / -1; }
-:is(.adecd-invite-promo, .adecd-acct-code):empty { display: none; }
-:is(.adecd-invite-promo, .adecd-acct-code) { --reward-accent: var(--adec-lamp-text); --reward-text-2: var(--kit-text-2, var(--color-muted-fg)); }
-/* The same box in Settings › Account. */
-.adecd-acct-code { margin-bottom: 12px; }
+.adecd-invite-promo:empty { display: none; }
 @container adecd (max-width: 700px) { .adecd-invite-body { grid-template-columns: 1fr; } }
 
 /* A row's ⋯ menu: beside its option (an option can't hold a button), over the row's last column. */

@@ -27,6 +27,7 @@ struct CloudDashboardScreen: View {
   /// The credits, with what happens at zero, and the ads switch that changes every price.
   @ViewBuilder private var creditsRegion: some View {
     CloudHero(store: store, celebrating: moment != nil)
+    CloudCodeRow(store: store)
     if let moment {
       CloudPlanMomentCard(moment: moment) { self.moment = nil }
     }
@@ -301,7 +302,6 @@ struct CloudHero: View {
               .fixedSize(horizontal: false, vertical: true)
               .saysPromo(account.referral?.promo?.state == "paid" ? account.referral?.promo?.noticeKey : nil)
           }
-          accountCode(account, words: words)
         } else {
           balance(account, words: words)
           // No disk: each size has its own disk maximum, and only one
@@ -327,13 +327,6 @@ struct CloudHero: View {
       .clipShape(shape)
       .overlay(shape.strokeBorder(CloudBrandColor.violetLight.opacity(0.18), lineWidth: 0.75))
       .environment(\.colorScheme, .dark)
-    }
-  }
-
-  /// The box for a code while the account may enter one, then its credits still to come.
-  @ViewBuilder private func accountCode(_ account: CloudPhoneAccount, words: CloudBalanceWords) -> some View {
-    if let referral = account.referral {
-      CloudAccountCode(referral: referral, syncService: store.syncService, words: words, onSky: true, onDone: { Task { await store.reload() } })
     }
   }
 
@@ -497,8 +490,6 @@ struct CloudHero: View {
         // Paid: the bonus credits line says it.
         .saysPromo(facts.contains { $0.tone == .lamp } && account.referral?.promo?.state == "paid" ? account.referral?.promo?.noticeKey : nil)
       }
-      accountCode(account, words: words)
-        .padding(.vertical, 4)
       // DAEX Free Models have their own daily allowance, apart from the credits.
       // The account store's answer is the newest: the bar reads it again while it is on screen.
       if let usage = (accountStore.account ?? account).freeModels?.usageInCards {
@@ -1275,8 +1266,6 @@ struct PromoRewardCard: View {
   var text2: Color = ADEColor.textSecondary
   /// Takes the code off (the sign-in box, before it is used).
   var onRemove: (() -> Void)? = nil
-  /// The height of the code box this card replaces.
-  var minHeight: CGFloat = 0
   @Environment(\.dynamicTypeSize) private var typeSize
 
   var body: some View {
@@ -1314,9 +1303,11 @@ struct PromoRewardCard: View {
       }
     }
     .padding(14)
-    .frame(minHeight: minHeight)
-    .promoCard(tint: tint)
+    .background(tint.opacity(0.1), in: shape)
+    .overlay(shape.strokeBorder(tint.opacity(0.36), lineWidth: 1))
   }
+
+  private var shape: RoundedRectangle { RoundedRectangle(cornerRadius: 14, style: .continuous) }
 
   private var title: some View {
     Text(words.title)
@@ -1335,14 +1326,6 @@ private struct PromoGiftTile: View {
       .frame(width: 44, height: 44)
       .background(tint.opacity(0.18), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
       .accessibilityHidden(true)
-  }
-}
-
-private extension View {
-  /// The gift's rounded card, for the reward and for the box that takes a code.
-  func promoCard(tint: Color) -> some View {
-    let shape = RoundedRectangle(cornerRadius: 14, style: .continuous)
-    return background(tint.opacity(0.1), in: shape).overlay(shape.strokeBorder(tint.opacity(0.36), lineWidth: 1))
   }
 }
 
@@ -1368,19 +1351,15 @@ struct PromoCodeChip: View {
 struct CloudPromoState: View {
   let promo: CloudPhonePromoUse
   let words: CloudBalanceWords?
-  var tint: Color = CloudBrandColor.lampText
-  var text: Color = ADEColor.textPrimary
-  var text2: Color = ADEColor.textSecondary
-  var minHeight: CGFloat = 0
 
   var body: some View {
     Group {
       if let reward = promo.reward(words) {
-        PromoRewardCard(code: promo.code, words: reward, tint: tint, text: text, text2: text2, minHeight: minHeight)
+        PromoRewardCard(code: promo.code, words: reward)
       } else {
         Text(CloudPhonePromoUse.refusal)
           .font(.system(size: 12.5))
-          .foregroundStyle(text2)
+          .foregroundStyle(ADEColor.textSecondary)
           .fixedSize(horizontal: false, vertical: true)
       }
     }
@@ -1392,7 +1371,7 @@ struct CloudPromoState: View {
 
 /// "Invite friends, get free cloud hours" (`CloudInvite.tsx`): the person's
 /// own link with Copy and Share, friends joined, hours earned and rewards left.
-/// The account's own code is on the plan card (`CloudAccountCode`). Sharing a
+/// The account's own code is under the plan card (`CloudCodeRow`). Sharing a
 /// link is not a purchase; nothing here sells hours.
 struct CloudInviteCard: View {
   let referral: CloudPhoneReferral
@@ -1483,51 +1462,72 @@ struct CloudInviteCard: View {
   }
 }
 
-/// An account's one code (the desktop's `AccountCode`): "Have a code?" while it
-/// may still enter a promo code or a friend's invite (a link or the bare code),
-/// then the same card as the gift it became. On the DAEX Cloud page's plan card
-/// and in Settings › Account; the server checks every rule and says why it refuses.
+/// The account's code under the plan card; once paid, the plan card's bonus credits line says it.
+struct CloudCodeRow: View {
+  @ObservedObject var store: CloudPaneStore
+
+  var body: some View {
+    if let account = store.account, let referral = account.referral, referral.promo?.state != "paid" {
+      CloudAccountCode(referral: referral, syncService: store.syncService, words: CloudBalanceWords(account), onDone: { Task { await store.reload() } })
+    }
+  }
+}
+
+/// An account's one code (the desktop's `AccountCode`): a quiet "Have a promo
+/// code?" that opens a small field for a promo code or a friend's invite (a link
+/// or the bare code), then the gift it became. Only while the server says the
+/// account may add one: most codes arrive by an ad's link, and anyone else has no
+/// use for the line. Under the DAEX Cloud page's plan card and in Settings › Account.
 struct CloudAccountCode: View {
   let referral: CloudPhoneReferral
   let syncService: SyncService
   /// The account's unit and scale; nil until the account is read.
   let words: CloudBalanceWords?
-  /// On the Cloud page's night sky, whose bonus credits line says when a code has paid.
-  var onSky = false
+  /// Read the account again: it took a code, or turned out not to be able to.
   var onDone: () -> Void = {}
+  #if DEBUG
   /// Fixture screens answer the code themselves.
-  var redeem: ((String) async -> CloudPhoneInviteOutcome)? = nil
+  @MainActor static var fixtureRedeem: ((String) async -> CloudPhoneInviteOutcome)?
+  #endif
+  @State private var open = false
   @State private var code = ""
   @State private var busy = false
   @State private var error: String?
+  /// Refused for good here: the reason, until the page is left.
+  @State private var closed: String?
   @State private var accepted: String?
   @State private var acceptedPromo: CloudPhonePromoUse?
-  /// The box's height, kept by the card it turns into so nothing below moves.
-  @State private var boxHeight: CGFloat = 0
-  @Environment(\.dynamicTypeSize) private var typeSize
+  @FocusState private var focused: Bool
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-  /// Signed in, the account server takes the invite itself; else the computer must allow `cloud.write`.
-  private var canWrite: Bool { redeem != nil || AccountService.shared.isSignedIn || syncService.canInvokeRemoteAction("cloud.write") }
-  private var tint: Color { onSky ? CloudBrandColor.lamp : CloudBrandColor.lampText }
-  private var text: Color { onSky ? CloudBrandColor.skyText : ADEColor.textPrimary }
-  private var text2: Color { onSky ? CloudBrandColor.skyText2 : ADEColor.textSecondary }
+  /// Refusals no other code can get past: the link goes, and only the reason stays.
+  private static let closedForGood: Set<String> = ["already_referred", "code_used", "too_late", "computer_used"]
+
+  /// Signed in, the account server takes the code itself; else the computer must allow `cloud.write`.
+  private var canWrite: Bool {
+    #if DEBUG
+    if Self.fixtureRedeem != nil { return true }
+    #endif
+    return AccountService.shared.isSignedIn || syncService.canInvokeRemoteAction("cloud.write")
+  }
 
   var body: some View {
     if let promo = referral.promo ?? acceptedPromo {
-      if promo.state == "pending" || (acceptedPromo != nil && !(onSky && referral.promo?.state == "paid")) {
-        CloudPromoState(promo: promo, words: words, tint: tint, text: text, text2: text2, minHeight: acceptedPromo == nil ? 0 : boxHeight)
+      if promo.state == "pending" || acceptedPromo != nil {
+        CloudPromoState(promo: promo, words: words)
       }
     } else if let accepted {
       if !referral.hasReferrer {
         Label(accepted, systemImage: "checkmark.circle.fill")
           .font(.system(size: 13, weight: .medium))
-          .foregroundStyle(onSky ? text : ADEColor.success)
+          .foregroundStyle(ADEColor.success)
           .fixedSize(horizontal: false, vertical: true)
       }
-    } else if referral.offersCodeBox {
+    } else if let closed {
+      problem(closed)
+    } else if referral.offersCodeBox, canWrite {
       entry
-        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { boxHeight = $0 }
-        // An invite link opened signed in (`daex://invite/<CODE>`) fills the box, also one opened while it shows.
+        // An invite link opened signed in (`daex://invite/<CODE>`) opens the field filled, also one opened while it shows.
         .onAppear { takeOpenedInvite() }
         .onChange(of: syncService.openedInviteCode) { _, _ in takeOpenedInvite() }
         // A link opened while a code was being checked waits for the check to end.
@@ -1536,91 +1536,95 @@ struct CloudAccountCode: View {
   }
 
   private var entry: some View {
-    let field = RoundedRectangle(cornerRadius: 9, style: .continuous)
-    let empty = code.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-    return HStack(spacing: 14) {
-      if !typeSize.isAccessibilitySize { PromoGiftTile(tint: tint) }
-      VStack(alignment: .leading, spacing: 8) {
-        Text("Have a code?")
-          .font(.headline.weight(.bold))
-          .foregroundStyle(text)
+    VStack(alignment: .leading, spacing: 4) {
+      Button { setOpen(!open) } label: {
+        Label("Have a promo code?", systemImage: "gift")
+          .labelStyle(.titleAndIcon)
+          .font(.subheadline)
+          .foregroundStyle(ADEColor.textSecondary)
+          .frame(minHeight: 44)
+          .contentShape(Rectangle())
+      }
+      .buttonStyle(.plain)
+      .accessibilityValue(open ? "Expanded" : "Collapsed")
+      .accessibilityIdentifier("cloud-code-link")
+      if open {
         HStack(spacing: 8) {
-          TextField("Promo or invite code", text: $code, prompt: Text("SHIPIOS").foregroundStyle(text2.opacity(0.6)))
+          TextField("Promo or invite code", text: $code, prompt: Text("SHIPIOS"))
             .textInputAutocapitalization(.never)
             .autocorrectionDisabled()
             .font(.adeMono(14))
-            .foregroundStyle(text)
+            .foregroundStyle(ADEColor.textPrimary)
             .submitLabel(.go)
+            .focused($focused)
             .onSubmit { Task { await submit() } }
             .onChange(of: code) { _, _ in error = nil }
-            .padding(.horizontal, 10)
-            .frame(minHeight: 38)
-            .frame(maxWidth: 300)
-            .background(tint.opacity(0.06), in: field)
-            .overlay(field.strokeBorder(tint.opacity(0.32), lineWidth: 1))
+            .adeKitField()
+            .frame(maxWidth: 260)
             .accessibilityLabel("Promo code, or invite link or code")
             .accessibilityIdentifier("cloud-code-field")
-          Button { Task { await submit() } } label: {
-            Text("Apply")
-              .font(.subheadline.weight(.semibold))
-              .foregroundStyle(text)
-              .fixedSize()
-              .padding(.horizontal, 12)
-              .frame(minHeight: 38)
-              .background(tint.opacity(0.22), in: field)
-              .overlay(field.strokeBorder(tint.opacity(0.32), lineWidth: 1))
-              .contentShape(Rectangle().inset(by: -4))
+          Button("Apply") { Task { await submit() } }
+            .buttonStyle(ADEKitButtonStyle(adaptive: true))
+            .fixedSize()
+            .disabled(busy || code.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            .accessibilityIdentifier("cloud-code-apply")
+          Button { setOpen(false) } label: {
+            Image(systemName: "xmark")
+              .font(.footnote.weight(.semibold))
+              .foregroundStyle(ADEColor.textSecondary)
+              .frame(width: 36, height: 44)
+              .contentShape(Rectangle())
           }
           .buttonStyle(.plain)
-          .disabled(busy || empty || !canWrite)
-          .opacity(busy || empty || !canWrite ? 0.55 : 1)
-          .accessibilityIdentifier("cloud-code-apply")
+          .accessibilityLabel("Cancel")
         }
-        if let error {
-          note(error).foregroundStyle(onSky ? Color(red: 0.988, green: 0.647, blue: 0.647) : ADEColor.danger.opacity(0.85))
-        } else {
-          hint.foregroundStyle(text2)
-        }
+        if let error { problem(error) }
       }
-      .frame(maxWidth: .infinity, alignment: .leading)
     }
-    .padding(14)
-    .promoCard(tint: tint)
+    // The 44 pt target's own room stands in for part of the page's spacing.
+    .padding(.top, -8)
+    .padding(.bottom, open ? 0 : -8)
+    .frame(maxWidth: .infinity, alignment: .leading)
   }
 
-  /// One muted line; the deadline shows only in its last 7 days.
-  private var hint: some View {
-    let unit = (words ?? .credits).unit
-    let end = referral.enterCodeUntil.flatMap { until in
-      until - Date().timeIntervalSince1970 * 1000 <= 7 * 86_400_000 ? " Add it by \(cloudDate(until))." : nil
-    }
-    return ViewThatFits(in: .horizontal) {
-      note("Free cloud \(unit) that never expire. One per account.\(end ?? "")").fixedSize(horizontal: !typeSize.isAccessibilitySize, vertical: false)
-      note(end.map { "One per account.\($0)" } ?? "\(unit.prefix(1).uppercased() + unit.dropFirst()) never expire. One per account.")
-    }
-  }
-
-  private func note(_ line: String) -> some View {
+  private func problem(_ line: String) -> some View {
     Text(line)
-      .font(.caption)
-      .lineLimit(typeSize.isAccessibilitySize ? nil : 1)
-      .minimumScaleFactor(0.8)
+      .font(.footnote)
+      .foregroundStyle(ADEColor.danger.opacity(0.85))
+      .fixedSize(horizontal: false, vertical: true)
   }
 
-  /// Moves an opened invite link's code into the box; Apply enters it.
+  private func setOpen(_ next: Bool) {
+    withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.18)) { open = next }
+    focused = next
+    if !next {
+      code = ""
+      error = nil
+    }
+  }
+
+  /// Moves an opened invite link's code into the field; Apply enters it.
   private func takeOpenedInvite() {
     guard !busy, let opened = syncService.openedInviteCode else { return }
+    open = true
     code = opened
     syncService.openedInviteCode = nil
   }
 
+  private func redeem(_ value: String) async -> CloudPhoneInviteOutcome {
+    #if DEBUG
+    if let fixture = Self.fixtureRedeem { return await fixture(value) }
+    #endif
+    return await syncService.redeemCloudInvite(value)
+  }
+
   private func submit() async {
     let value = code.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard !value.isEmpty, !busy, canWrite else { return }
+    guard !value.isEmpty, !busy else { return }
     busy = true
     defer { busy = false }
     error = nil
-    let outcome = if let redeem { await redeem(value) } else { await syncService.redeemCloudInvite(value) }
+    let outcome = await redeem(value)
     if outcome.ok {
       ADEHaptics.success()
       let unit = words ?? .credits
@@ -1637,7 +1641,13 @@ struct CloudAccountCode: View {
       onDone()
     } else {
       ADEHaptics.error()
-      error = outcome.reason == "unavailable" ? "Couldn't check this code. Try again soon." : outcome.message ?? "That code didn't work"
+      let line = outcome.reason == "unavailable" ? "Couldn't check this code. Try again soon." : outcome.message ?? "That code didn't work"
+      if let reason = outcome.reason, Self.closedForGood.contains(reason) {
+        closed = line
+        onDone()
+      } else {
+        error = line
+      }
     }
   }
 }

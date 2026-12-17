@@ -69,7 +69,7 @@ struct SettingsAccountPage: View {
         // page twice in one Settings.
         detailsSection(identity)
         if let referral {
-          SettingsInviteSection(referral: referral, words: cloudStore.account.map { CloudBalanceWords($0) }, syncService: syncService)
+          SettingsInviteSection(referral: referral, words: cloudStore.account.map { CloudBalanceWords($0) }, syncService: syncService) { Task { await readReferral() } }
         }
         leavingSection
       } else {
@@ -665,20 +665,17 @@ struct SettingsAccountHeaderLink<Destination: View>: View {
   }
 }
 
-/// The account's code (desktop `AccountInviteFact`): the box for 30 days after
-/// the account was made, while it has used no code, then one still to pay.
+/// The account's code (desktop `AccountInviteFact`): a line to add one while the
+/// account can, then one still to pay.
 struct SettingsInviteSection: View {
   let referral: CloudPhoneReferral
   /// Nil until the account is read: a promo code's amount is then left out.
   let words: CloudBalanceWords?
   @ObservedObject var syncService: SyncService
-  /// Fixture screens answer the code box themselves.
-  var redeem: ((String) async -> CloudPhoneInviteOutcome)? = nil
+  var onDone: () -> Void = {}
 
   var body: some View {
-    if referral.offersCodeBox || referral.promo?.state == "pending" {
-      CloudAccountCode(referral: referral, syncService: syncService, words: words, redeem: redeem)
-    } else if let opened = syncService.openedInviteCode {
+    if let opened = syncService.openedInviteCode, !referral.offersCodeBox, referral.promo?.state != "pending" {
       // A code opened on an account that can't take one: say why, not nothing.
       ADESettingsSection(referral.promo == nil ? "Invite" : "Promo code", symbol: "gift", tint: .pink) {
         if let promo = referral.promo, promo.state != "refused" {
@@ -694,6 +691,8 @@ struct SettingsInviteSection: View {
       .onDisappear {
         if syncService.openedInviteCode == opened { syncService.openedInviteCode = nil }
       }
+    } else {
+      CloudAccountCode(referral: referral, syncService: syncService, words: words, onDone: onDone)
     }
   }
 
@@ -706,6 +705,7 @@ struct SettingsInviteSection: View {
       default: return "Your invite is added. You and your friend both get free \(Brand.cloudName) credits when your first chat runs there."
       }
     }
-    return "Codes are for new accounts"
+    if referral.enterCodeUntil == nil { return "Couldn't check this code. Try again soon." }
+    return referral.pastCodeDeadline ? "Codes are for new accounts" : "This computer already got free credits"
   }
 }

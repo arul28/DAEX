@@ -1,10 +1,9 @@
-import { useId, useRef, useState, type CSSProperties } from "react";
-import { Check, Copy, Gift } from "@phosphor-icons/react";
+import { useId, useRef, useState } from "react";
+import { Check, Copy, Gift, X } from "@phosphor-icons/react";
 import {
   CLOUD_REFERRAL_REWARD_MILLI,
   cloudPromoNotice,
   cloudReferralOf,
-  formatCloudDate,
   formatCloudHours,
   type CloudAccountState,
   type CloudPromoUse,
@@ -81,48 +80,73 @@ export function AccountPromo({ promo, scale }: { promo: CloudPromoUse; scale: nu
   );
 }
 
-/** The days before the last one when the code box names its deadline. */
-const CODE_DEADLINE_DAYS = 7;
+/** Refusals no other code can get past: the link goes, and only the reason stays. */
+const CLOSED_FOR_GOOD: ReadonlySet<string> = new Set(["already_referred", "code_used", "too_late", "computer_used"]);
+
+/** Why an account that can't take a code can't, for someone who opened one's link. */
+function codeClosedLine(referral: CloudReferralSummary, reward: string, noun: string): string {
+  if (referral.hasReferrer) return referredStateLine(referral, reward, noun);
+  if (referral.enterCodeUntil == null) return CODE_UNCHECKED;
+  return referral.enterCodeUntil > Date.now() ? "This computer already got free credits" : "Codes are for new accounts";
+}
 
 /**
- * An account's one code: "Have a code?" while it may still enter a promo code
- * or a friend's invite (link or code), then the same card as the gift it
- * became. On the DAEX Cloud page's plan panel, in Settings › Account and in the
- * invite window. Account level, so no pin; the server checks every rule.
+ * An account's one code: a quiet "Have a promo code?" that opens a small field
+ * for a promo code or a friend's invite (link or code), then the gift it
+ * became. Only while the server says the account may add one: most codes arrive
+ * by an ad's link, and anyone else has no use for the line. Under the DAEX
+ * Cloud page's plan card, in Settings › Account and in the invite window.
  */
 export function AccountCode({
   referral,
-  initialCode = "",
+  linkedCode = "",
   onDone,
   noun = "credits",
   scale = 1,
 }: {
   referral: CloudReferralSummary;
-  /** Read once: give the box a `key` of the code so a new link fills it again. */
-  initialCode?: string;
-  /** Read the account again: it took a code. */
+  /** A link's code: the field opens with it, or a line says why the account can't take it. Read once: `key` by it. */
+  linkedCode?: string;
+  /** Read the account again: it took a code, or turned out not to be able to. */
   onDone: () => void;
   /** What the reward is called (`cloudUnitWords`). */
   noun?: "credits";
   /** Shown credits in one Medium-hour unit (`CloudUnitWords.scale`). */
   scale?: number;
 }) {
-  const [code, setCode] = useState(initialCode);
+  const [open, setOpen] = useState(linkedCode !== "");
+  const [code, setCode] = useState(linkedCode);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  /** The code just taken here; its card keeps the box's height, so nothing below moves. */
-  const [taken, setTaken] = useState<{ promo: CloudPromoUse | null; height: number } | null>(null);
-  const form = useRef<HTMLFormElement>(null);
-  const noteId = useId();
+  /** Refused for good here: the reason, until the page is left. */
+  const [closed, setClosed] = useState<string | null>(null);
+  /** The code just taken here; its promo is null for a friend's invite. */
+  const [taken, setTaken] = useState<{ promo: CloudPromoUse | null } | null>(null);
+  const link = useRef<HTMLButtonElement>(null);
+  const errorId = useId();
+  const formId = useId();
   const redeem = window.ade?.cloud?.redeemInvite;
   const promo = referral.promo ?? taken?.promo;
   if (promo) {
-    return taken || promo.state === "pending"
-      ? <div className="ade-code-slot" style={{ "--code-height": `${taken?.height ?? 0}px` } as CSSProperties}><AccountPromo promo={promo} scale={scale} /></div>
+    return taken || linkedCode || promo.state === "pending"
+      ? <div className="ade-code"><AccountPromo promo={promo} scale={scale} /></div>
       : null;
   }
-  // A surface without the call (a stand-in member is truthy): no box.
-  if (taken || !referral.canEnterCode || referral.hasReferrer || !isAdeAvailable(redeem)) return null;
+  if (taken) return null;
+  if (closed) return <div className="ade-code"><p className="ade-code-error" role="alert">{closed}</p></div>;
+  const canAdd = referral.canEnterCode && !referral.hasReferrer && (referral.enterCodeUntil == null || referral.enterCodeUntil > Date.now());
+  // A surface without the call (a stand-in member is truthy) can't add one either.
+  if (!canAdd || !isAdeAvailable(redeem)) {
+    return linkedCode && !canAdd
+      ? <div className="ade-code"><p className="adecd-invite-note">{codeClosedLine(referral, formatCloudHours(referral.rewardMilli, scale), noun)}</p></div>
+      : null;
+  }
+  const close = () => {
+    setOpen(false);
+    setCode("");
+    setError(null);
+    link.current?.focus();
+  };
   const submit = async () => {
     const value = code.trim();
     if (!value || busy) return;
@@ -137,11 +161,14 @@ export function AccountCode({
         const after = outcome.referral;
         if (after?.promo) notePromo(after.code, after.promo.code, after.promo.state);
         else showInviteAddedToast({ rewarded: outcome.rewarded, referral: after, rewardMilli: after?.rewardMilli, noun, scale });
-        setTaken({ promo: after?.promo ?? null, height: form.current?.offsetHeight ?? 0 });
+        setTaken({ promo: after?.promo ?? null });
         onDone();
       } else {
         captureInviteAnalytics({ action: "invite_code_entered", outcome: `refused_${outcome.reason}` });
-        setError(outcome.reason === "unavailable" ? CODE_UNCHECKED : outcome.message);
+        if (CLOSED_FOR_GOOD.has(outcome.reason)) {
+          setClosed(outcome.message);
+          onDone();
+        } else setError(outcome.reason === "unavailable" ? CODE_UNCHECKED : outcome.message);
       }
     } catch {
       captureInviteAnalytics({ action: "invite_code_entered", outcome: "refused_unavailable" });
@@ -150,23 +177,30 @@ export function AccountCode({
       setBusy(false);
     }
   };
-  const until = referral.enterCodeUntil;
-  const deadline = until != null && until - Date.now() <= CODE_DEADLINE_DAYS * 86_400_000 ? ` Add it by ${formatCloudDate(until)}.` : "";
   return (
-    <div className="ade-code-slot">
-      <form
-        ref={form}
-        className="ade-reward ade-code"
-        onSubmit={(event) => {
-          event.preventDefault();
-          void submit();
-        }}
-      >
-        <span className="ade-reward-tile"><GiftMark size={20} /></span>
-        <div className="ade-reward-body">
+    <div className="ade-code">
+      <button ref={link} type="button" className="ade-code-link" aria-expanded={open} aria-controls={open ? formId : undefined} onClick={() => (open ? close() : setOpen(true))}>
+        <Gift size={14} />
+        <span>Have a promo code?</span>
+      </button>
+      {open ? (
+        <form
+          id={formId}
+          onSubmit={(event) => {
+            event.preventDefault();
+            void submit();
+          }}
+          onKeyDown={(event) => {
+            if (event.key !== "Escape") return;
+            // The invite window closes on Escape too: this one closes only the field.
+            event.stopPropagation();
+            close();
+          }}
+        >
           <div className="ade-code-row">
-            <strong>Have a code?</strong>
             <input
+              className="kit-input"
+              autoFocus
               value={code}
               onChange={(event) => {
                 setCode(event.target.value);
@@ -175,23 +209,17 @@ export function AccountCode({
               placeholder="SHIPIOS"
               aria-label="Promo code, or invite link or code"
               aria-invalid={error ? "true" : undefined}
-              aria-describedby={noteId}
+              aria-describedby={error ? errorId : undefined}
               spellCheck={false}
               autoComplete="off"
               autoCapitalize="characters"
             />
-            <button type="submit" disabled={busy || !code.trim()} aria-busy={busy}>Apply</button>
+            <button type="submit" className="kit-btn" disabled={busy || !code.trim()} aria-busy={busy}>Apply</button>
+            <button type="button" className="kit-icon-btn" aria-label="Cancel" onClick={close}><X size={13} /></button>
           </div>
-          {error
-            ? <p id={noteId} role="alert" data-tone="error">{error}</p>
-            : (
-              <p id={noteId} data-deadline={deadline ? "" : undefined}>
-                <span data-width="wide">{`Free cloud ${noun} that never expire. One per account.${deadline}`}</span>
-                <span data-width="narrow">{deadline ? `One per account.${deadline}` : "Credits never expire. One per account."}</span>
-              </p>
-            )}
-        </div>
-      </form>
+          {error ? <p id={errorId} className="ade-code-error" role="alert">{error}</p> : null}
+        </form>
+      ) : null}
     </div>
   );
 }
@@ -200,7 +228,7 @@ export function AccountCode({
  * The invite's content: the person's own link to share, how many friends
  * joined and the credits from invites. The dashboard's card and the invite
  * window (`InviteFriendsDialogHost`) both show it; the window also has the
- * account's own code (`AccountCode`), which the dashboard has at its top.
+ * account's own code (`AccountCode`), which the dashboard has under its plan card.
  */
 export function CloudInviteBody({
   account,
@@ -276,28 +304,17 @@ export function CloudInviteCard({ account, onChanged }: { account: CloudAccountS
 }
 
 /**
- * Settings › Account: the account's code (`AccountCode`), for 30 days after the
- * account was made and only while DAEX Cloud is on for it, then a promo code
- * still waiting to pay. A `daex://invite/<CODE>` link opens here with
- * `?invite=<CODE>` filled in; on an account that can't take one, the link gets
- * a line saying why instead of nothing.
+ * Settings › Account: the account's code (`AccountCode`). A
+ * `daex://invite/<CODE>` link opens here with `?invite=<CODE>` filled in; on an
+ * account that can't take one, the link gets a line saying why instead of nothing.
  */
 export function AccountInviteFact({ account, inviteParam }: { account: CloudAccountState | null; inviteParam: string | null }) {
   const referral = cloudReferralOf(account);
   const { noun, scale } = cloudUnitWords(account);
   if (!referral) return null;
-  const { promo } = referral;
-  const canTake = referral.canEnterCode && !referral.hasReferrer && !promo;
   return (
-    <div className="adecd-acct-code" id="account-invite" data-settings-anchor="account-invite">
-      <AccountCode key={inviteParam ?? ""} referral={referral} initialCode={inviteParam ?? ""} onDone={refreshCloudAccount} noun={noun} scale={scale} />
-      {inviteParam && !canTake && promo?.state !== "pending" ? (
-        promo ? <AccountPromo promo={promo} scale={scale} /> : (
-          <p className="adecd-invite-note">
-            {referral.hasReferrer ? referredStateLine(referral, formatCloudHours(referral.rewardMilli, scale), noun) : "Codes are for new accounts"}
-          </p>
-        )
-      ) : null}
+    <div id="account-invite" data-settings-anchor="account-invite">
+      <AccountCode key={inviteParam ?? ""} referral={referral} linkedCode={inviteParam ?? ""} onDone={refreshCloudAccount} noun={noun} scale={scale} />
     </div>
   );
 }

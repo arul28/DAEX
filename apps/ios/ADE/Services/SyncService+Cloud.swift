@@ -734,8 +734,9 @@ struct CloudPhoneReferral: Decodable, Equatable {
   /// The promo code the account used; nil for none, or an older server.
   let promo: CloudPhonePromoUse?
 
-  /// The code box shows only while the account may still enter a code: one of either kind.
-  var offersCodeBox: Bool { canEnterCode && !hasReferrer && promo == nil }
+  /// The "Have a promo code?" line shows only while the account may still add a code: one of either kind.
+  var offersCodeBox: Bool { canEnterCode && !hasReferrer && promo == nil && !pastCodeDeadline }
+  var pastCodeDeadline: Bool { enterCodeUntil.map { $0 <= Date().timeIntervalSince1970 * 1000 } ?? false }
 }
 
 /// The promo code an account used (`CloudPromoUse`): `pending` until the

@@ -1554,7 +1554,7 @@ export type CloudReferralSummary = {
   rewardMilli: number;
   /** Every hour this account earned from referrals (as referrer and as friend). */
   hoursEarnedMilli: number;
-  /** Whether this account may still enter a code (no referrer and no promo code yet, inside its window). */
+  /** Whether this account may still enter a code: no code of either kind yet, inside its window, and on no computer that already gave another account credits. False while its age can't be read. */
   canEnterCode: boolean;
   /** When the window to enter a code closes (ms); null when unknown or already referred. */
   enterCodeUntil: number | null;

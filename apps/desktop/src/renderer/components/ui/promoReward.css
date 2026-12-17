@@ -66,55 +66,41 @@ html:not([data-motion="reduced"]) .ade-reward-tile { animation: ade-reward-land 
   -webkit-app-region: no-drag;
 }
 .ade-reward-remove:hover { background: color-mix(in srgb, var(--_accent) 16%, transparent); color: var(--reward-text, var(--color-fg)); }
-/* "Have a code?" (`AccountCode`): the same card, before it holds a gift. */
-.ade-code-slot { container: code / inline-size; }
-.ade-code-slot .ade-reward { min-height: var(--code-height, 0); }
-html .ade-code .ade-reward-tile { animation: none; }
-.ade-code-row { display: flex; align-items: center; gap: 8px; }
-.ade-code-row strong { flex: none; margin-right: 4px; font-size: 15px; font-weight: 700; line-height: 1.25; letter-spacing: -0.01em; white-space: nowrap; }
-.ade-code-row :is(input, button) {
-  height: 32px;
-  border: 1px solid color-mix(in srgb, var(--_accent) 32%, transparent);
-  border-radius: 8px;
-  color: var(--reward-text, var(--color-fg));
+/* An account's code (`AccountCode`): a quiet link, the field it opens beside it (under it when narrow), then the gift. */
+.ade-code {
+  --reward-accent: var(--adec-lamp-text);
+  --reward-text-2: var(--kit-text-2, var(--color-muted-fg));
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  gap: 4px 12px;
+  min-width: 0;
 }
-.ade-code-row input { flex: 0 1 280px; min-width: 0; padding: 0 10px; background: color-mix(in srgb, var(--_accent) 6%, transparent); font: 500 13px var(--font-mono); }
-.ade-code-row input::placeholder { color: var(--reward-text-2, var(--color-muted-fg)); opacity: 0.6; }
-.ade-code-row button { flex: none; padding: 0 14px; background: color-mix(in srgb, var(--_accent) 22%, transparent); font-size: 13px; font-weight: 600; cursor: pointer; }
-.ade-code-row button:hover:not(:disabled) { background: color-mix(in srgb, var(--_accent) 32%, transparent); }
-.ade-code-row button:disabled { opacity: 0.55; cursor: default; }
-/* The card's own ring; the app-wide blue one is !important too. */
-.ade-code .ade-code-row :is(input, button):focus-visible { border-color: var(--_accent) !important; outline: none !important; box-shadow: 0 0 0 3px color-mix(in srgb, var(--_accent) 24%, transparent) !important; }
-.ade-code .ade-reward-body p { overflow: hidden; margin-top: 6px; text-overflow: ellipsis; white-space: nowrap; }
-.ade-code .ade-reward-body p[data-tone="error"] { color: var(--reward-crit, color-mix(in srgb, var(--kit-crit) 72%, var(--color-fg))); }
-.ade-code [data-width="narrow"] { display: none; }
-@container code (max-width: 520px) {
-  .ade-code [data-deadline] [data-width="wide"] { display: none; }
-  .ade-code [data-deadline] [data-width="narrow"] { display: inline; }
+.ade-code .ade-reward { width: fit-content; max-width: 100%; padding-right: 20px; }
+.ade-code-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 30px;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--kit-text-3);
+  font: inherit;
+  font-size: 12.5px;
+  white-space: nowrap;
+  cursor: pointer;
 }
-@container code (max-width: 420px) {
-  .ade-code [data-width="wide"] { display: none; }
-  .ade-code [data-width="narrow"] { display: inline; }
-}
-/* Phone width: the gift sits beside the label, the field and Apply under both. */
-@container code (max-width: 360px) {
-  .ade-code .ade-reward-tile { position: absolute; top: 12px; left: 12px; width: 28px; height: 28px; border-radius: 8px; }
-  .ade-code .ade-reward-tile svg { width: 15px; height: 15px; }
-  .ade-code-slot .ade-code { padding: 12px; }
-  .ade-code .ade-code-row strong { padding-left: 38px; line-height: 28px; }
-  .ade-code .ade-code-row { flex-wrap: wrap; }
-  .ade-code .ade-code-row strong { flex-basis: 100%; }
-  .ade-code .ade-code-row input { flex: 1 1 0; }
-}
-@container code (max-width: 290px) {
-  .ade-code-slot .ade-reward { gap: 8px; padding-inline: 10px; }
-  .ade-code-slot .ade-reward:not(.ade-code) .ade-reward-tile { width: 24px; height: 24px; border-radius: 7px; }
-  .ade-code-slot .ade-reward:not(.ade-code) .ade-reward-tile svg { width: 14px; height: 14px; }
-  .ade-code-slot .ade-reward-head { gap: 6px; }
-  .ade-code-slot .ade-reward-head strong { font-size: 15px; }
-  .ade-code-slot .ade-reward-code { padding-inline: 4px; }
-  .ade-code .ade-reward-body p { font-size: 11.5px; }
-}
+.ade-code-link:hover { color: var(--color-fg); }
+.ade-code-link:hover span { text-decoration: underline; text-underline-offset: 2px; }
+/* Beside the link while a usable field fits, else under it. */
+.ade-code form { flex: 1 1 250px; min-width: 0; }
+.ade-code-row { display: flex; align-items: center; gap: 6px; }
+.ade-code-row .kit-input { flex: 0 1 240px; width: 240px; min-width: 0; height: 30px; font-family: var(--font-mono); }
+.ade-code-row button { flex: none; }
+/* The line under it says what is wrong; the field stays calm. */
+.ade-code-row .kit-input[aria-invalid="true"]:not(:focus) { border-color: color-mix(in srgb, var(--color-fg) 12%, transparent); }
+.ade-code-error { margin: 4px 0 0; font-size: 12px; line-height: 1.4; color: color-mix(in srgb, var(--kit-crit) 72%, var(--color-fg)); }
 /* Narrow phones: less room round the same two lines, so the code stays whole. */
 @media (max-width: 400px) {
   .ade-reward { gap: 10px; padding: 12px 10px; }
