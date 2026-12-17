@@ -562,6 +562,13 @@ export type TerminalSessionSummary = {
    */
   launchedBySessionId?: string;
   spawnKind?: AgentChatSpawnKind;
+  /**
+   * Host-computed count of settled same-lane nested subagents (including
+   * grandchildren flattened to this root parent) when a compact session list
+   * omits settled nested subagents (`excludeSettledSubagents: true`). Absent on
+   * older hosts or when 0.
+   */
+  settledSubagentCount?: number;
   /** The chat's side chat (`shared/sideChat.ts`), while it has one. Drives the session card's side-chat mark. */
   sideChatSessionId?: string;
   /** How far that side chat is behind the chat (`AgentChatSessionSummary.sideChatTurnsBehind`). */
@@ -1217,6 +1224,13 @@ export type TerminalSessionChangedEvent = {
   reason: "meta-updated" | "deleted" | "created";
 };
 
+export type SettledSessionCursor = {
+  settledAt: string;
+  lastActivityAt?: string | null;
+  startedAt: string;
+  id: string;
+};
+
 export type ListSessionsArgs = {
   laneId?: string;
   status?: TerminalSessionStatus;
@@ -1244,6 +1258,23 @@ export type ListSessionsArgs = {
    * were settled. Older brains ignore it and return the plain newest page.
    */
   settledLimit?: number;
+  /**
+   * Exclude settled same-lane nested subagents of non-archived parent chats
+   * from the settled slice (stamping `settledSubagentCount` on each returned
+   * root parent instead). Ignored when `laneId` or `chatSessionId` is set, and
+   * ignored by older brains.
+   */
+  excludeSettledSubagents?: boolean;
+  /**
+   * Return only settled rows (used for progressive "Load older settled" paging
+   * without re-reading unsettled rows).
+   */
+  settledOnly?: boolean;
+  /**
+   * Keyset cursor for older settled rows, strictly older in settled recency
+   * order `(settled_at desc, coalesce(last_output_at, started_at) desc, started_at desc, id desc)`.
+   */
+  settledBefore?: SettledSessionCursor;
 };
 
 /**

@@ -2479,6 +2479,9 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
             awaitingInputFiltered={work.awaitingInputFiltered}
             endedFiltered={work.endedFiltered}
             settledFiltered={work.settledFiltered}
+            hasMoreSettled={work.hasMoreSettled}
+            loadingMoreSettled={work.loadingMoreSettled}
+            onLoadMoreSettled={work.loadMoreSettled}
             snoozedFiltered={work.snoozedFiltered}
             effectiveFilingBuckets={work.effectiveFilingBuckets}
             allSessionsUnfiltered={work.sessions}

@@ -311,7 +311,11 @@ describe("useWorkSessions — refresh-before-focus ordering", () => {
     });
 
     await waitFor(() => {
-      expect(listSessionsCachedMock).toHaveBeenCalledWith({ limit: 500 }, { force: true }, FAKE_TAB_BINDING);
+      expect(listSessionsCachedMock).toHaveBeenCalledWith(
+      expect.objectContaining({ limit: 500, includeArchived: false, excludeSettledSubagents: true }),
+      { force: true },
+      FAKE_TAB_BINDING,
+    );
     });
     expect((window as any).ade.pty.dispose).toHaveBeenCalledWith({
       ptyId: "pty-stop",
@@ -359,7 +363,11 @@ describe("useWorkSessions — refresh-before-focus ordering", () => {
         runtimeState: "running",
       });
     });
-    expect(listSessionsCachedMock).toHaveBeenCalledWith({ limit: 500 }, { force: true }, FAKE_TAB_BINDING);
+    expect(listSessionsCachedMock).toHaveBeenCalledWith(
+      expect.objectContaining({ limit: 500, includeArchived: false, excludeSettledSubagents: true }),
+      { force: true },
+      FAKE_TAB_BINDING,
+    );
   });
 
   it("keeps a runtime row stopped when dispose reports the pty is already gone", async () => {
@@ -396,7 +404,11 @@ describe("useWorkSessions — refresh-before-focus ordering", () => {
         exitCode: null,
       });
     });
-    expect(listSessionsCachedMock).toHaveBeenCalledWith({ limit: 500 }, { force: true }, FAKE_TAB_BINDING);
+    expect(listSessionsCachedMock).toHaveBeenCalledWith(
+      expect.objectContaining({ limit: 500, includeArchived: false, excludeSettledSubagents: true }),
+      { force: true },
+      FAKE_TAB_BINDING,
+    );
   });
 
   it("restores a runtime row when dispose reports a session mismatch", async () => {
@@ -432,7 +444,11 @@ describe("useWorkSessions — refresh-before-focus ordering", () => {
         runtimeState: "running",
       });
     });
-    expect(listSessionsCachedMock).toHaveBeenCalledWith({ limit: 500 }, { force: true }, FAKE_TAB_BINDING);
+    expect(listSessionsCachedMock).toHaveBeenCalledWith(
+      expect.objectContaining({ limit: 500, includeArchived: false, excludeSettledSubagents: true }),
+      { force: true },
+      FAKE_TAB_BINDING,
+    );
   });
 
   it("retains a slow machine's sessions and runtime pin through repeated A-only refill applies", async () => {

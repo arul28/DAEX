@@ -17,12 +17,20 @@ import type { SessionToolUseRecord } from "./sessionToolUseRecord";
 import {
   compareSettledRecencyAsc,
   resolveSessionPageLimits,
+  settledRoomFor,
 } from "./sessionPagination";
 
 type ChatProjectionServices = {
   sessionService: {
     list(args?: ListSessionsArgs): TerminalSessionSummary[];
     get(sessionId: string): TerminalSessionSummary | null;
+    listMissingSpawnLineageSessionIds?(options?: { includeArchived?: boolean }): string[];
+    upsertSpawnLineage?(entries: ReadonlyArray<{
+      sessionId: string;
+      orchestrationParentSessionId?: string | null;
+      spawnKind?: "subagent" | "peer" | null;
+      isHidden?: boolean;
+    }>): void;
   };
   ptyService?: {
     enrichSessions(sessions: TerminalSessionSummary[]): TerminalSessionSummary[];
@@ -41,6 +49,13 @@ type ChatProjectionServices = {
     listArchivedWorkingChats?(laneId: string): TerminalSessionSummary[];
     /** Each tracked agent CLI row's latest move to another machine (a chat's rides its summary). */
     getCliCrossMachineMoves?(sessionIds: readonly string[]): Map<string, AgentChatCrossMachineHandoffRecord>;
+    /** Fast read-only lineage lookup for one-time lazy backfill of `session_spawn_lineage`. */
+    readSpawnLineage?(sessionIds: readonly string[]): ReadonlyArray<{
+      sessionId: string;
+      orchestrationParentSessionId: string | null;
+      spawnKind: "subagent" | "peer" | null;
+      isHidden?: boolean;
+    }>;
   } | null;
   /** The tools each session uses now (`sessionToolUseRecord.ts`); absent on a host without one. */
   sessionToolUse?: Pick<SessionToolUseRecord, "withToolUse"> | null;
@@ -358,7 +373,14 @@ export async function rescueTruncatedSubagentParents(
   sessions: TerminalSessionSummary[],
   allChats: AgentChatSessionSummary[],
 ): Promise<{ sessions: TerminalSessionSummary[]; allChats: AgentChatSessionSummary[] }> {
-  if (args.openOnly || args.status || args.chatSessionId?.trim() || sessions.length === 0) {
+  if (
+    args.openOnly
+    || args.status
+    || args.chatSessionId?.trim()
+    || args.settledOnly
+    || Boolean(args.settledBefore)
+    || sessions.length === 0
+  ) {
     return { sessions, allChats };
   }
   const agentChatService = services.agentChatService;
@@ -400,7 +422,12 @@ export async function rescueTruncatedSubagentParents(
   }
   if (frontier.size === 0) return { sessions, allChats };
 
-  const maxSettledRescues = effectiveSettledLimit;
+  const unsettledCount = sessions.reduce((count, row) => count + (row.settledAt ? 0 : 1), 0);
+  const maxSettledRescues = effectiveSettledLimit !== null
+    ? settledRoomFor(effectiveSettledLimit, effectiveLimit, unsettledCount)
+    : effectiveLimit !== null
+      ? Math.max(0, effectiveLimit - unsettledCount)
+      : null;
   const maxRescueCount = effectiveLimit === null
     ? MAX_SUBAGENT_PARENT_RESCUE_COUNT
     : Math.min(MAX_SUBAGENT_PARENT_RESCUE_COUNT, Math.max(1, effectiveLimit));
@@ -496,12 +523,13 @@ export async function rescueTruncatedSubagentParents(
   const isSubagentRow = (row: TerminalSessionSummary): boolean =>
     (chatById.get(row.id)?.spawnKind ?? row.spawnKind) === "subagent";
 
-  // Evict unprotected rows first, then non-rescued rows, preferring settled
-  // rows and excess subagents over top-level chats, oldest recency first.
+  // Always keep unsettled working chats ahead of settled rows when trimming to
+  // the total page cap; among rows of the same settled class, evict unprotected
+  // non-rescued excess subagents oldest-recency first.
   const compareEvictability = (left: TerminalSessionSummary, right: TerminalSessionSummary): number => (
-    (Number(protectedIds.has(left.id)) - Number(protectedIds.has(right.id)))
+    (Number(Boolean(right.settledAt)) - Number(Boolean(left.settledAt)))
+    || (Number(protectedIds.has(left.id)) - Number(protectedIds.has(right.id)))
     || (Number(rescuedIds.has(left.id)) - Number(rescuedIds.has(right.id)))
-    || (Number(Boolean(right.settledAt)) - Number(Boolean(left.settledAt)))
     || (Number(isSubagentRow(right)) - Number(isSubagentRow(left)))
     || compareSettledRecencyAsc(left, right)
   );
@@ -533,10 +561,38 @@ export async function rescueTruncatedSubagentParents(
   return { sessions: nextSessions, allChats };
 }
 
+/**
+ * Lazily populates the local SQLite `session_spawn_lineage` index for any chat
+ * rows created before the index existed. Runs in O(missing rows) once per DB
+ * and becomes an indexed 0-row check on every subsequent list read.
+ */
+export function ensureSpawnLineageIndexed(
+  services: Pick<ChatProjectionServices, "sessionService" | "agentChatService" | "logger">,
+  options?: { includeArchived?: boolean },
+): void {
+  const listMissing = services.sessionService.listMissingSpawnLineageSessionIds;
+  const upsert = services.sessionService.upsertSpawnLineage;
+  const readLineage = services.agentChatService?.readSpawnLineage;
+  if (!listMissing || !upsert || !readLineage) return;
+  try {
+    const missingIds = listMissing(options);
+    if (missingIds.length === 0) return;
+    const entries = readLineage(missingIds);
+    if (entries.length > 0) upsert(entries);
+  } catch (error) {
+    services.logger.warn("sessions.spawn_lineage_backfill_failed", {
+      error: getErrorMessage(error),
+    });
+  }
+}
+
 export async function listSessionsWithChatProjection(
   services: ChatProjectionServices,
   args: ListSessionsArgs = {},
 ): Promise<TerminalSessionSummary[]> {
+  if (args.excludeSettledSubagents === true && !args.laneId && !args.chatSessionId) {
+    ensureSpawnLineageIndexed(services, { includeArchived: args.includeArchived });
+  }
   const filterLiveStatus = Boolean(args.openOnly && args.status);
   let listedSessions = services.sessionService.list(filterLiveStatus
     ? { ...args, status: undefined, limit: null }
@@ -673,6 +729,7 @@ export async function getSessionWithChatProjection(
   services: ChatProjectionServices,
   sessionId: string,
 ): Promise<TerminalSessionDetail | null> {
+  ensureSpawnLineageIndexed(services, { includeArchived: false });
   let persisted = services.sessionService.get(sessionId);
   if (!persisted) return null;
   if (sessionNeedsResumeTargetHydration(persisted) && services.ptyService?.ensureResumeTargets) {

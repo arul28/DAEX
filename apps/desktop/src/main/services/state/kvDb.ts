@@ -1450,6 +1450,10 @@ const LOCAL_ONLY_CRR_EXCLUDED_TABLES = new Set([
   // Which dead agent shells this machine may archive. It describes this
   // machine's own launches and typing, so a peer must never receive it.
   "agent_shell_cleanup",
+  // Local-only index of session spawn lineage (parent id + spawnKind) so
+  // settled-subagent rollup queries stay indexed in SQLite without changing
+  // the CRR-replicated `terminal_sessions` schema.
+  "session_spawn_lineage",
   // Per-device ingress dedup log. It carries a non-PK UNIQUE index
   // (project_id, source, event_key) for dedup, which cr-sqlite forbids on CRR
   // tables ("has unique indices besides the primary key. This is not allowed
@@ -3857,6 +3861,9 @@ function migrate(baseDb: MigrationDb, rawDb: DatabaseSyncType) {
   safeAddColumn(db, "alter table terminal_sessions add column archived_at text");
   safeAddColumn(db, "alter table terminal_sessions add column settled_at text");
   db.run("create index if not exists idx_terminal_sessions_settled_at on terminal_sessions(settled_at desc)");
+  db.run(
+    "create index if not exists idx_terminal_sessions_active_settled on terminal_sessions(archived_at, settled_at desc)",
+  );
   safeAddColumn(db, "alter table terminal_sessions add column status_note text");
   safeAddColumn(db, "alter table terminal_sessions add column work_group_json text");
   safeAddColumn(db, "alter table terminal_sessions add column activity_status_json text");
@@ -3906,6 +3913,22 @@ function migrate(baseDb: MigrationDb, rawDb: DatabaseSyncType) {
       retired_reason text
     )
   `);
+  // Machine-local index of session spawn lineage (orchestration parent +
+  // spawnKind) mirrored from chat metadata and CLI resume metadata. Excluded
+  // from CRR (LOCAL_ONLY_CRR_EXCLUDED_TABLES) so `terminal_sessions` keeps its
+  // replicated schema unchanged across desktop and iOS versions.
+  db.run(`
+    create table if not exists session_spawn_lineage (
+      session_id text primary key,
+      orchestration_parent_session_id text,
+      spawn_kind text,
+      is_hidden integer not null default 0
+    )
+  `);
+  safeAddColumn(db, "alter table session_spawn_lineage add column is_hidden integer not null default 0");
+  db.run(
+    "create index if not exists idx_session_spawn_lineage_parent on session_spawn_lineage(orchestration_parent_session_id)",
+  );
 
   // Machine-local process liveness registry. Every ADE process (desktop main,
   // ade-serve daemon) writes its process incarnation here on boot

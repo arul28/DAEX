@@ -11,6 +11,7 @@ import { createSettleLifecycleWriter } from "./settleLifecycleWriter";
 import { createAgentShellCleanup } from "./agentShellCleanup";
 import {
   compareSettledRecencyDesc,
+  normalizeSettledCursor,
   resolveSessionPageLimits,
   settledRoomFor,
 } from "./sessionPagination";
@@ -1112,10 +1113,249 @@ export function createSessionService({
     updatedAt: row.updatedAt,
   });
 
-  const list =({ laneId, status, limit, toolTypes, chatSessionId, includeArchived, openOnly, settledLimit }: ListSessionsArgs = {}) => {
+  let spawnLineageBackfillComplete = false;
+
+  const upsertSpawnLineage = (
+    entries: ReadonlyArray<{
+      sessionId: string;
+      orchestrationParentSessionId?: string | null;
+      spawnKind?: TerminalResumeMetadata["spawnKind"] | null;
+      isHidden?: boolean;
+    }>,
+  ): void => {
+    if (!entries.length) return;
+    const write = () => {
+      for (const entry of entries) {
+        const id = typeof entry.sessionId === "string" ? entry.sessionId.trim() : "";
+        if (!id) continue;
+        const parentId = typeof entry.orchestrationParentSessionId === "string"
+          && entry.orchestrationParentSessionId.trim().length > 0
+          ? entry.orchestrationParentSessionId.trim()
+          : null;
+        const spawnKind = entry.spawnKind === "subagent" || entry.spawnKind === "peer"
+          ? entry.spawnKind
+          : null;
+        const isHidden = entry.isHidden === true ? 1 : 0;
+        db.run(
+          `
+            insert into session_spawn_lineage(session_id, orchestration_parent_session_id, spawn_kind, is_hidden)
+            values (?, ?, ?, ?)
+            on conflict(session_id) do update set
+              orchestration_parent_session_id = excluded.orchestration_parent_session_id,
+              spawn_kind = excluded.spawn_kind,
+              is_hidden = excluded.is_hidden
+          `,
+          [id, parentId, spawnKind, isHidden],
+        );
+      }
+    };
+    if (entries.length === 1) {
+      write();
+    } else {
+      db.run("savepoint session_spawn_lineage_batch");
+      try {
+        write();
+        db.run("release savepoint session_spawn_lineage_batch");
+      } catch (error) {
+        try { db.run("rollback to savepoint session_spawn_lineage_batch"); } catch { /* ignore */ }
+        try { db.run("release savepoint session_spawn_lineage_batch"); } catch { /* ignore */ }
+        throw error;
+      }
+    }
+  };
+
+  /**
+   * Backfills non-chat rows directly from `resume_metadata_json` and returns
+   * chat session ids that still lack a `session_spawn_lineage` entry so the
+   * caller can populate them once from persisted chat state. Memoized once a
+   * full pass finds zero missing rows so steady-state polls pay zero SQL cost.
+   */
+  const listMissingSpawnLineageSessionIds = (options?: { includeArchived?: boolean }): string[] => {
+    if (spawnLineageBackfillComplete && options?.includeArchived === false) return [];
+    const whereSql = options?.includeArchived === false ? "and s.archived_at is null" : "";
+    const missing = db.all<{ id: string; toolType: string | null; resumeMetadataJson: string | null }>(
+      `
+        select s.id as id, s.tool_type as toolType, s.resume_metadata_json as resumeMetadataJson
+        from terminal_sessions s
+        left join session_spawn_lineage sl on sl.session_id = s.id
+        where sl.session_id is null
+          ${whereSql}
+      `,
+    );
+    if (!missing.length) {
+      if (options?.includeArchived === false) spawnLineageBackfillComplete = true;
+      return [];
+    }
+    const nonChatEntries: Array<{
+      sessionId: string;
+      orchestrationParentSessionId: string | null;
+      spawnKind: TerminalResumeMetadata["spawnKind"] | null;
+      isHidden: boolean;
+    }> = [];
+    const missingChatIds: string[] = [];
+    for (const row of missing) {
+      const toolType = row.toolType?.trim().toLowerCase() ?? "";
+      const isChat = toolType === "cursor" || toolType.endsWith("-chat");
+      if (isChat) {
+        missingChatIds.push(row.id);
+        continue;
+      }
+      let lineage: SessionSpawnLineage = {};
+      if (row.resumeMetadataJson) {
+        try {
+          lineage = normalizeSpawnLineage(JSON.parse(row.resumeMetadataJson) as unknown);
+        } catch {
+          lineage = {};
+        }
+      }
+      nonChatEntries.push({
+        sessionId: row.id,
+        orchestrationParentSessionId: lineage.orchestrationParentSessionId ?? null,
+        spawnKind: lineage.spawnKind ?? null,
+        isHidden: false,
+      });
+    }
+    if (nonChatEntries.length > 0) upsertSpawnLineage(nonChatEntries);
+    if (missingChatIds.length === 0 && options?.includeArchived === false) {
+      spawnLineageBackfillComplete = true;
+    }
+    return missingChatIds;
+  };
+
+  const countSettledNestedSubagents = (parentIds: readonly string[]): Map<string, number> => {
+    const uniqueIds = [...new Set(parentIds.map((id) => id.trim()).filter(Boolean))];
+    const counts = new Map<string, number>();
+    if (!uniqueIds.length) return counts;
+    const nowIsoStr = new Date().toISOString();
+    const placeholders = uniqueIds.map(() => "?").join(", ");
+    const rows = db.all<{ parentId: string; settledCount: number }>(
+      `
+        with recursive descendants(root_id, session_id, lane_id, is_chat, parent_quiet, is_settled_quiet, path, depth) as (
+          select
+            s.id,
+            s.id,
+            s.lane_id,
+            1,
+            case
+              when (
+                s.settled_at is not null
+                and coalesce(s.settle_override, '') != 'active'
+                and s.attention_requested_at is null
+                and coalesce(s.attention_source, '') != 'provider_structured'
+              ) or (s.snoozed_until is not null and s.snoozed_until > ?)
+              then 1
+              else 0
+            end,
+            0,
+            ',' || s.id || ',',
+            0
+          from terminal_sessions s
+          left join session_spawn_lineage psl on psl.session_id = s.id
+          where s.id in (${placeholders})
+            and s.archived_at is null
+            and coalesce(psl.is_hidden, 0) = 0
+            and (lower(coalesce(s.tool_type, '')) = 'cursor' or lower(coalesce(s.tool_type, '')) like '%-chat')
+          union all
+          select
+            d.root_id,
+            c.id,
+            c.lane_id,
+            case
+              when lower(coalesce(c.tool_type, '')) = 'cursor' or lower(coalesce(c.tool_type, '')) like '%-chat'
+              then 1
+              else 0
+            end,
+            case
+              when (
+                c.settled_at is not null
+                and coalesce(c.settle_override, '') != 'active'
+                and c.attention_requested_at is null
+                and coalesce(c.attention_source, '') != 'provider_structured'
+              ) or (c.snoozed_until is not null and c.snoozed_until > ?)
+              then 1
+              else 0
+            end,
+            case
+              when c.settled_at is not null
+                and coalesce(c.settle_override, '') != 'active'
+                and c.attention_requested_at is null
+                and coalesce(c.attention_source, '') != 'provider_structured'
+              then 1
+              else 0
+            end,
+            d.path || c.id || ',',
+            d.depth + 1
+          from descendants d
+          join session_spawn_lineage sl on sl.orchestration_parent_session_id = d.session_id
+          join terminal_sessions c on c.id = sl.session_id
+          where d.is_chat = 1
+            and sl.spawn_kind = 'subagent'
+            and coalesce(sl.is_hidden, 0) = 0
+            and c.archived_at is null
+            and c.lane_id = d.lane_id
+            and instr(d.path, ',' || c.id || ',') = 0
+            and d.depth < 8
+            and not (
+              d.parent_quiet = 1
+              and (
+                c.settled_at is null
+                or coalesce(c.settle_override, '') = 'active'
+                or c.attention_requested_at is not null
+                or coalesce(c.attention_source, '') = 'provider_structured'
+              )
+            )
+        )
+        select root_id as parentId, count(distinct session_id) as settledCount
+        from descendants
+        where depth > 0 and is_settled_quiet = 1
+        group by root_id
+      `,
+      [nowIsoStr, ...uniqueIds, nowIsoStr],
+    );
+    for (const row of rows) {
+      if (row.settledCount > 0) counts.set(row.parentId, row.settledCount);
+    }
+    return counts;
+  };
+
+  const SETTLED_NESTED_SUBAGENT_EXCLUSION_SQL = `not (
+    coalesce(s.settle_override, '') != 'active'
+    and s.attention_requested_at is null
+    and coalesce(s.attention_source, '') != 'provider_structured'
+    and exists (
+      select 1
+      from session_spawn_lineage sl
+      join terminal_sessions p on p.id = sl.orchestration_parent_session_id
+      left join session_spawn_lineage psl on psl.session_id = p.id
+      where sl.session_id = s.id
+        and sl.spawn_kind = 'subagent'
+        and p.id != s.id
+        and p.archived_at is null
+        and p.lane_id = s.lane_id
+        and coalesce(psl.is_hidden, 0) = 0
+        and (lower(coalesce(p.tool_type, '')) = 'cursor' or lower(coalesce(p.tool_type, '')) like '%-chat')
+    )
+  )`;
+
+  const list = ({
+    laneId,
+    status,
+    limit,
+    toolTypes,
+    chatSessionId,
+    includeArchived,
+    openOnly,
+    settledLimit,
+    excludeSettledSubagents,
+    settledOnly,
+    settledBefore,
+  }: ListSessionsArgs = {}) => {
     const where: string[] = [];
     const params: (string | number | null)[] = [];
     const { effectiveLimit, effectiveSettledLimit } = resolveSessionPageLimits({ limit, settledLimit });
+    const normalizedSettledBefore = normalizeSettledCursor(settledBefore);
+    const trimmedChatSessionId = typeof chatSessionId === "string" ? chatSessionId.trim() : "";
+    const rollUpSettledSubagents = excludeSettledSubagents === true && !laneId && !trimmedChatSessionId;
 
     if (laneId) {
       where.push("s.lane_id = ?");
@@ -1127,13 +1367,59 @@ export function createSessionService({
     }
     // One chat's attached shells. A shell is owned by exactly one chat, so this
     // is the pane's read for its Shells section.
-    const trimmedChatSessionId = typeof chatSessionId === "string" ? chatSessionId.trim() : "";
     if (trimmedChatSessionId) {
       where.push("s.chat_session_id = ?");
       params.push(trimmedChatSessionId);
     }
     if (includeArchived === false) where.push("s.archived_at is null");
     if (openOnly) where.push("s.ended_at is null");
+
+    const buildSettledCursorWhere = (): { clauses: string[]; values: (string | number | null)[] } => {
+      if (!normalizedSettledBefore) return { clauses: [], values: [] };
+      // Prefer the cursor row's exact SQLite sort tuple so projection differences
+      // between chat.lastActivityAt and s.last_output_at cannot skip or duplicate rows.
+      const dbCursor = db.get<{
+        settledAt: string | null;
+        activityAt: string;
+        startedAt: string;
+        id: string;
+      }>(
+        `
+          select
+            settled_at as settledAt,
+            coalesce(last_output_at, started_at) as activityAt,
+            started_at as startedAt,
+            id as id
+          from terminal_sessions
+          where id = ?
+          limit 1
+        `,
+        [normalizedSettledBefore.id],
+      );
+      // Prefer the cursor row's exact SQLite sort tuple ONLY when its settledAt
+      // still matches the cursor (an unsettled or re-settled row must not mix
+      // stale settledAt with mutated activityAt or rewind the cursor).
+      const matchesCursorRow = dbCursor != null && dbCursor.settledAt === normalizedSettledBefore.settledAt;
+      const settledAt = matchesCursorRow ? dbCursor.settledAt! : normalizedSettledBefore.settledAt;
+      const activityAt = matchesCursorRow
+        ? dbCursor.activityAt
+        : (normalizedSettledBefore.lastActivityAt ?? normalizedSettledBefore.startedAt);
+      const startedAt = matchesCursorRow ? dbCursor.startedAt : normalizedSettledBefore.startedAt;
+      const id = matchesCursorRow ? dbCursor.id : normalizedSettledBefore.id;
+      return {
+        clauses: [
+          `(
+            s.settled_at < ?
+            or (s.settled_at = ? and coalesce(s.last_output_at, s.started_at) < ?)
+            or (s.settled_at = ? and coalesce(s.last_output_at, s.started_at) = ? and s.started_at < ?)
+            or (s.settled_at = ? and coalesce(s.last_output_at, s.started_at) = ? and s.started_at = ? and s.id < ?)
+          )`,
+        ],
+        values: [settledAt, settledAt, activityAt, settledAt, activityAt, startedAt, settledAt, activityAt, startedAt, id],
+      };
+    };
+
+    const settledCursorFilter = buildSettledCursorWhere();
     const normalizedToolTypes = normalizeToolTypes(toolTypes);
     const queryRows = (
       extraWhere: string[],
@@ -1159,6 +1445,19 @@ export function createSessionService({
         queryParams
       );
     };
+    const settledExtraWhere = (extraWhere: string[]): string[] => [
+      ...extraWhere,
+      "s.settled_at is not null",
+      ...(rollUpSettledSubagents ? [SETTLED_NESTED_SUBAGENT_EXCLUSION_SQL] : []),
+      ...settledCursorFilter.clauses,
+    ];
+    const settledExtraParams = (extraParams: (string | number | null)[]): (string | number | null)[] => [
+      ...extraParams,
+      ...settledCursorFilter.values,
+    ];
+    const SETTLED_ORDER_BY_SQL =
+      "s.settled_at desc, coalesce(s.last_output_at, s.started_at) desc, s.started_at desc, s.id desc";
+
     // The live-first page: every unsettled row (up to `limit`), then only the
     // most recently settled ones in the room left. Ordering settled rows by
     // settlement and output recency (not creation time) keeps a long-running
@@ -1168,23 +1467,51 @@ export function createSessionService({
       extraWhere: string[] = [],
       extraParams: (string | number | null)[] = [],
     ): SessionRow[] => {
-      if (effectiveSettledLimit === null) return queryRows(extraWhere, extraParams, effectiveLimit);
+      if (settledOnly) {
+        const pageLimit = effectiveSettledLimit ?? effectiveLimit;
+        return queryRows(
+          settledExtraWhere(extraWhere),
+          settledExtraParams(extraParams),
+          pageLimit,
+          SETTLED_ORDER_BY_SQL,
+        );
+      }
+      if (effectiveSettledLimit === null && !rollUpSettledSubagents && !normalizedSettledBefore) {
+        return queryRows(extraWhere, extraParams, effectiveLimit);
+      }
       const unsettled = queryRows([...extraWhere, "s.settled_at is null"], extraParams, effectiveLimit);
-      const settledRoom = settledRoomFor(effectiveSettledLimit, effectiveLimit, unsettled.length);
+      const settledRoom = effectiveSettledLimit === null
+        ? (effectiveLimit === null ? null : Math.max(0, effectiveLimit - unsettled.length))
+        : settledRoomFor(effectiveSettledLimit, effectiveLimit, unsettled.length);
       if (settledRoom === 0) return unsettled;
       const settled = queryRows(
-        [...extraWhere, "s.settled_at is not null"],
-        extraParams,
+        settledExtraWhere(extraWhere),
+        settledExtraParams(extraParams),
         settledRoom,
-        "s.settled_at desc, coalesce(s.last_output_at, s.started_at) desc, s.started_at desc",
+        SETTLED_ORDER_BY_SQL,
       );
       return [...unsettled, ...settled]
         .sort((left, right) => Date.parse(right.startedAt) - Date.parse(left.startedAt));
     };
 
+    const attachSettledSubagentCounts = (summaries: TerminalSessionSummary[]): TerminalSessionSummary[] => {
+      if (!rollUpSettledSubagents || summaries.length === 0) return summaries;
+      const counts = countSettledNestedSubagents(summaries.map((session) => session.id));
+      if (counts.size === 0) return summaries;
+      return summaries.map((session) => {
+        const count = counts.get(session.id);
+        return count ? { ...session, settledSubagentCount: count } : session;
+      });
+    };
+
     // The tool-type reads merge several pages, so the page rule applies again
     // to the merged, newest-first rows.
     const limitMergedRows = (rows: SessionRow[]): SessionRow[] => {
+      if (settledOnly) {
+        const pageLimit = effectiveSettledLimit ?? effectiveLimit;
+        const sorted = [...rows].sort(compareSettledRecencyDesc);
+        return pageLimit === null ? sorted : sorted.slice(0, pageLimit);
+      }
       if (effectiveSettledLimit === null) {
         return effectiveLimit === null ? rows : rows.slice(0, effectiveLimit);
       }
@@ -1246,7 +1573,7 @@ export function createSessionService({
       if (legacyChatClauses.length > 0 && !normalizedToolTypes.includes("other")) {
         parts.push({ where: ["s.tool_type = 'other'", `(${legacyChatClauses.join(" or ")})`], params: legacyChatParams });
       }
-      if (effectiveSettledLimit === null) {
+      if (effectiveSettledLimit === null && !rollUpSettledSubagents && !settledOnly && !normalizedSettledBefore) {
         const limitSql = effectiveLimit === null ? "" : "limit ?";
         const unionParams: (string | number | null)[] = [];
         const unionSql = parts.map((part) => {
@@ -1278,12 +1605,12 @@ export function createSessionService({
       }
       const rows = Array.from(rowsById.values())
         .sort((left, right) => Date.parse(right.startedAt) - Date.parse(left.startedAt));
-      return limitMergedRows(rows).map(mapRow) as TerminalSessionSummary[];
+      return attachSettledSubagentCounts(limitMergedRows(rows).map(mapRow) as TerminalSessionSummary[]);
     }
 
     const rows = fetchRows();
 
-    return rows.map(mapRow) as TerminalSessionSummary[];
+    return attachSettledSubagentCounts(rows.map(mapRow) as TerminalSessionSummary[]);
   };
 
   const settleMany = (
@@ -1685,6 +2012,7 @@ export function createSessionService({
     );
     if (!existing) return false;
     db.run("delete from terminal_sessions where id = ?", [trimmed]);
+    db.run("delete from session_spawn_lineage where session_id = ?", [trimmed]);
     statusNoteUpdatedAtById.delete(trimmed);
     // A Cursor terminal's private MCP plugin folder, outside the lane.
     removeCursorMcpPlugin(trimmed);
@@ -1765,6 +2093,9 @@ export function createSessionService({
 
   return {
     list,
+    upsertSpawnLineage,
+    listMissingSpawnLineageSessionIds,
+    countSettledNestedSubagents,
 
     upsertClaudeSessionPointer(args: {
       sessionId: string;
@@ -2306,6 +2637,23 @@ export function createSessionService({
       });
     },
 
+    getByIds(sessionIds: readonly string[]): TerminalSessionSummary[] {
+      const uniqueIds = [...new Set(sessionIds.map((id) => id.trim()).filter(Boolean))];
+      if (!uniqueIds.length) return [];
+      const placeholders = uniqueIds.map(() => "?").join(", ");
+      const rows = db.all<SessionRow>(
+        `
+          select ${SESSION_COLUMNS}
+          from terminal_sessions s
+          join lanes l on l.id = s.lane_id
+          where s.id in (${placeholders})
+          order by s.started_at desc
+        `,
+        uniqueIds,
+      );
+      return rows.map(mapRow) as TerminalSessionSummary[];
+    },
+
     get(sessionId: string): TerminalSessionDetail | null {
       const row = db.get<SessionRow>(
         `
@@ -2318,7 +2666,13 @@ export function createSessionService({
         [sessionId]
       );
       if (!row) return null;
-      return mapRow(row) as TerminalSessionDetail;
+      const mapped = mapRow(row) as TerminalSessionDetail;
+      const toolType = mapped.toolType?.trim().toLowerCase() ?? "";
+      if (toolType === "cursor" || toolType.endsWith("-chat")) {
+        const settledCount = countSettledNestedSubagents([mapped.id]).get(mapped.id);
+        if (settledCount) mapped.settledSubagentCount = settledCount;
+      }
+      return mapped;
     },
 
     /** Resolve the chat's own row, falling back to its newest attached terminal for legacy chats. */
@@ -2403,8 +2757,14 @@ export function createSessionService({
       }
 
       if (args.resumeMetadata !== undefined) {
+        const mergedLineage = { ...sessionSpawnLineage(currentSession), ...normalizeSpawnLineage(nextMetadata) };
         sets.push("resume_metadata_json = ?");
         params.push(serializeResumeMetadata(nextMetadata, sessionSpawnLineage(currentSession)));
+        upsertSpawnLineage([{
+          sessionId,
+          orchestrationParentSessionId: mergedLineage.orchestrationParentSessionId ?? null,
+          spawnKind: mergedLineage.spawnKind ?? null,
+        }]);
         if (nextResumeCommand === undefined) {
           nextResumeCommand = deriveResumeMetadataCommand(nextMetadata, currentSession?.resumeCommand ?? null, currentSession?.toolType ?? null);
         }
@@ -2506,6 +2866,19 @@ export function createSessionService({
           normalizedGoal,
         ]
       );
+      const createdLineage = normalizeSpawnLineage(resumeMetadata);
+      const isChatCreated = normalizedToolType === "cursor" || Boolean(normalizedToolType?.endsWith("-chat"));
+      if (!isChatCreated || createdLineage.orchestrationParentSessionId || createdLineage.spawnKind) {
+        upsertSpawnLineage([{
+          sessionId,
+          orchestrationParentSessionId: createdLineage.orchestrationParentSessionId ?? null,
+          spawnKind: createdLineage.spawnKind ?? null,
+        }]);
+      } else {
+        // Chat lineage will be written on persistChatState; clear the backfill
+        // latch so an intervening list read backfills if persist has not landed yet.
+        spawnLineageBackfillComplete = false;
+      }
       emitChanged({ sessionId, reason: "created" });
     },
 

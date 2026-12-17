@@ -4,7 +4,8 @@ import type { AppStoreConnectService } from "../../../../desktop/src/main/servic
 import { runClientRequest } from "../../../../desktop/src/main/services/runtime/callerScope";
 import { registerBotRemoteCommands, type BotsSyncHost } from "./botRemoteCommands";
 import { isLaneShareGuestCommand } from "./laneShareGuestPolicy";
-import { chatRowsHiddenAfterFailedRead, fallbackUnprojectedChatSession, listSessionsWithChatProjection, rescueTruncatedSubagentParents } from "../../../../desktop/src/main/services/sessions/chatSessionProjection";
+import { chatRowsHiddenAfterFailedRead, ensureSpawnLineageIndexed, fallbackUnprojectedChatSession, listSessionsWithChatProjection, rescueTruncatedSubagentParents } from "../../../../desktop/src/main/services/sessions/chatSessionProjection";
+import { normalizeSettledCursor } from "../../../../desktop/src/shared/sessionPagination";
 import { cloudMacCliGuidance } from "../../../../desktop/src/main/services/adeCloud/cloudComputerRules";
 import { awaitCliProviderLogin } from "../../../../desktop/src/main/services/providerLogins/providerLoginHooks";
 import { readGithubContributionCalendar } from "../../../../desktop/src/main/services/usage/githubActivityStats";
@@ -2420,6 +2421,7 @@ function parseListSessionsArgs(value: Record<string, unknown>): ListSessionsArgs
   const status = asTrimmedString(value.status) as ListSessionsArgs["status"];
   const limit = asOptionalNumber(value.limit);
   const settledLimit = asOptionalNumber(value.settledLimit);
+  const settledBefore = normalizeSettledCursor(value.settledBefore) ?? undefined;
   return {
     ...(laneId ? { laneId } : {}),
     ...(status ? { status } : {}),
@@ -2429,6 +2431,9 @@ function parseListSessionsArgs(value: Record<string, unknown>): ListSessionsArgs
       : {}),
     ...(value.openOnly === true ? { openOnly: true } : {}),
     ...(value.includeArchived === false ? { includeArchived: false } : {}),
+    ...(value.excludeSettledSubagents === true ? { excludeSettledSubagents: true } : {}),
+    ...(value.settledOnly === true ? { settledOnly: true } : {}),
+    ...(settledBefore ? { settledBefore } : {}),
   };
 }
 
@@ -2822,6 +2827,7 @@ async function getRemoteWorkSession(
   sessionId: string,
   options: { hydrateResumeTargets: boolean } = { hydrateResumeTargets: true },
 ) {
+  ensureSpawnLineageIndexed(args, { includeArchived: false });
   let session = args.sessionService.get(sessionId);
   if (!session) return null;
   // Hydration writes the resume targets to the session row: never for a read-only caller.
@@ -2950,6 +2956,9 @@ async function listRemoteWorkSessions(
   args: SyncRemoteCommandServiceArgs,
   filters: ListSessionsArgs,
 ) {
+  if (filters.excludeSettledSubagents === true && !filters.laneId && !filters.chatSessionId) {
+    ensureSpawnLineageIndexed(args, { includeArchived: filters.includeArchived });
+  }
   let sessions = args.ptyService.enrichSessions(args.sessionService.list(filters));
   const laneId = typeof filters.laneId === "string" ? filters.laneId.trim() : "";
   let allChats: AgentChatSessionSummary[] = [];
@@ -2958,10 +2967,16 @@ async function listRemoteWorkSessions(
   const hiddenSessionIds = new Set<string>();
   if (args.agentChatService) {
     try {
-      allChats = await args.agentChatService.listSessions(laneId || undefined, {
-        includeIdentity: true,
-        includeSideChats: true,
-      });
+      const shownChatIds = sessions
+        .filter((session) => isChatToolType(session.toolType))
+        .map((session) => session.id);
+      if (shownChatIds.length > 0) {
+        allChats = await args.agentChatService.listSessions(laneId || undefined, {
+          includeIdentity: true,
+          includeSideChats: true,
+          sessionIds: shownChatIds,
+        });
+      }
       const rescued = await rescueTruncatedSubagentParents(args, filters, laneId, sessions, allChats);
       sessions = rescued.sessions;
       allChats = rescued.allChats;
@@ -4897,6 +4912,23 @@ function registerWorkRemoteCommands({ args, register }: RemoteCommandRegistratio
         || session.status === "running"
         || Boolean(session.attentionRequestedAt)
         || session.pinned === true);
+      // Include any same-lane parent chat of a subagent in the partial head so
+      // a phone's first connect never flashes an un-nested orphan subagent.
+      const headIds = new Set(head.map((session) => session.id));
+      const byId = new Map(sessions.map((session) => [session.id, session] as const));
+      for (let i = 0; i < head.length; i += 1) {
+        const row = head[i];
+        let parentId = row.spawnKind === "subagent" ? row.orchestrationParentSessionId?.trim() || null : null;
+        let guard = 0;
+        while (parentId && !headIds.has(parentId) && guard < 8) {
+          const parent = byId.get(parentId);
+          if (!parent || parent.laneId !== row.laneId || !isChatToolType(parent.toolType)) break;
+          head.push(parent);
+          headIds.add(parent.id);
+          parentId = parent.spawnKind === "subagent" ? parent.orchestrationParentSessionId?.trim() || null : null;
+          guard += 1;
+        }
+      }
       return {
         sessions: payload.omitNullFields === true ? head.map(withoutNullFields) : head,
         partial: true,

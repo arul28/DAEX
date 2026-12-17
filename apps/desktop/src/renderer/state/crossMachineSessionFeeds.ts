@@ -268,7 +268,7 @@ export function createSessionFeeds(deps: SessionFeedDeps): SessionFeeds {
     const { withTimeout } = deps;
     const timeoutMs = deps.readTimeoutMs(binding);
     const fresh = await Promise.all(sessionIds.map((sessionId) => withTimeout(
-      track(getSession(sessionId, binding)),
+      track(getSession(sessionId, binding, { authoritative: true })),
       timeoutMs,
       `session.get on ${machineName}`,
     ).then((session) => (session ?? null) as TerminalSessionSummary | null)));

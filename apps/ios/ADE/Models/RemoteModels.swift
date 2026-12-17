@@ -8530,6 +8530,10 @@ struct TerminalSessionSummary: Codable, Identifiable, Equatable {
   /// Passive attribution only: it does not nest the row under the launcher.
   var launchedBySessionId: String? = nil
   var spawnKind: AgentChatSpawnKind? = nil
+  /// Host-computed count of settled same-lane nested subagents when a compact
+  /// `work.listSessions` page omits them (`excludeSettledSubagents: true`).
+  /// Absent on older hosts or when 0.
+  var settledSubagentCount: Int? = nil
   /// The chat's side chat (`/side`) while it has one, projected by the host
   /// onto session rows and roster rows. Drives the row's side-chat mark.
   var sideChatSessionId: String? = nil
@@ -8639,6 +8643,7 @@ struct TerminalSessionSummary: Codable, Identifiable, Equatable {
       lhs.orchestrationParentSessionId == rhs.orchestrationParentSessionId,
       lhs.launchedBySessionId == rhs.launchedBySessionId,
       lhs.spawnKind == rhs.spawnKind,
+      lhs.settledSubagentCount == rhs.settledSubagentCount,
       lhs.sideChatSessionId == rhs.sideChatSessionId,
       lhs.sideChatTurnsBehind == rhs.sideChatTurnsBehind,
       lhs.sideChatAnswering == rhs.sideChatAnswering,
@@ -8711,6 +8716,7 @@ extension TerminalSessionSummary {
     case orchestrationParentSessionId
     case launchedBySessionId
     case spawnKind
+    case settledSubagentCount
     case sideChatSessionId
     case sideChatTurnsBehind
     case sideChatAnswering
@@ -8779,6 +8785,7 @@ extension TerminalSessionSummary {
     orchestrationParentSessionId = try container.decodeIfPresent(String.self, forKey: .orchestrationParentSessionId)
     launchedBySessionId = try container.decodeIfPresent(String.self, forKey: .launchedBySessionId)
     spawnKind = try container.decodeIfPresent(AgentChatSpawnKind.self, forKey: .spawnKind)
+    settledSubagentCount = try? container.decodeIfPresent(Int.self, forKey: .settledSubagentCount)
     sideChatSessionId = try? container.decodeIfPresent(String.self, forKey: .sideChatSessionId)
     sideChatTurnsBehind = try? container.decodeIfPresent(Int.self, forKey: .sideChatTurnsBehind)
     sideChatAnswering = try? container.decodeIfPresent(Bool.self, forKey: .sideChatAnswering)

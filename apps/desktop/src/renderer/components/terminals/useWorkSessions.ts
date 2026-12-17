@@ -3,7 +3,13 @@ import { useProjectSidebarHeld } from "../app/projectSidebar/ProjectSidebarSlot"
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { setSessionsPinned as setSessionsPinnedAction } from "./sessionLifecycleActions";
 import { useLocation, useNavigate, useSearchParams } from "react-router-dom";
-import type { AgentChatSession, LaneSummary, TerminalSessionSummary } from "../../../shared/types";
+import type { AgentChatSession, LaneSummary, SettledSessionCursor, TerminalSessionSummary } from "../../../shared/types";
+import {
+  isSettledCursorStrictlyOlder,
+  mergeSessionsByStartedAtDesc,
+  oldestSettledSessionCursor,
+  settledRoomFor,
+} from "../../../shared/sessionPagination";
 import { logRendererDebugEvent } from "../../lib/debugLog";
 import { captureError } from "../../../shared/sentry/capture";
 import { nextScheduledWakeDeadlineMs, scheduledWakeState } from "../../../shared/sessionStatusPresentation";
@@ -89,7 +95,16 @@ import {
 import { sortLanesForTabs } from "../lanes/laneUtils";
 import { setPendingSessionAnchor } from "./pendingSessionAnchors";
 import { reconcileLifecycleRows, useLifecycleDecoratedSlices, useLifecycleRowDecorator } from "../../state/sessionLifecycleOptimism";
-import { patchCrossMachineSessionsPinned, requestCrossMachineLanesForMachine, retainCrossMachineHydratedSession, seedCrossMachineOptimisticSession, unionSlotIdForBinding, useRetainedCrossMachineSlices } from "../../state/crossMachineLanes";
+import {
+  loadMoreForeignSettledSessions,
+  patchCrossMachineSessionsPinned,
+  requestCrossMachineLanesForMachine,
+  retainCrossMachineHydratedSession,
+  seedCrossMachineOptimisticSession,
+  unionSlotIdForBinding,
+  useForeignSettledPagingState,
+  useRetainedCrossMachineSlices,
+} from "../../state/crossMachineLanes";
 import { cachedGitRemoteIdentity, originUrlForBinding } from "../lanes/laneMachines";
 import { useWorkMachineRouter } from "./useWorkMachineRouter";
 import { clearChatCompanionUiState } from "../chat/chatCompanionUiState";
@@ -173,6 +188,10 @@ function snoozeWakeRank(session: TerminalSessionSummary): number {
 function compareSessionsByWakeAtAsc(left: TerminalSessionSummary, right: TerminalSessionSummary): number {
   return snoozeWakeRank(left) - snoozeWakeRank(right);
 }
+
+const LOCAL_SESSION_LIST_LIMIT = 500;
+const LOCAL_SETTLED_PAGE_SIZE = 60;
+const MAX_OLDER_LOCAL_SETTLED_SESSIONS = 600;
 
 function upsertSessionByStartedAt(
   sessions: readonly TerminalSessionSummary[],
@@ -1019,10 +1038,24 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
   const refreshInFlightRef = useRef(false);
   const refreshQueuedRef = useRef<QueuedRefresh | null>(null);
   const pendingOptimisticSessionsRef = useRef<Map<string, PendingOptimisticSession>>(new Map());
-  /** Local sessions fetched on demand (older than the 500-row list window), LRU-capped. */
+  /** Local sessions fetched on demand (older than the active settled page), LRU-capped. */
   const hydratedLocalSessionsRef = useRef<Map<string, TerminalSessionSummary>>(new Map());
+  /** Older settled top-level local sessions loaded progressively via "Load older". */
+  const olderLocalSettledRef = useRef<Map<string, TerminalSessionSummary>>(new Map());
+  const localSettledCursorRef = useRef<SettledSessionCursor | null>(null);
+  const localSettledExhaustedRef = useRef(false);
+  const [hasMoreLocalSettled, setHasMoreLocalSettled] = useState(false);
+  const [loadingMoreLocalSettled, setLoadingMoreLocalSettled] = useState(false);
+  const foreignSettledPaging = useForeignSettledPagingState();
   /** Deduplicated in-flight on-demand `sessions.get` hydrations, keyed by session id. */
   const inFlightHydrationRef = useRef<Map<string, Promise<TerminalSessionSummary | null>>>(new Map());
+  /** Per-session invalidation generation bumped on delete/remove/change so stale `sessions.get` reads never resurrect deleted rows. */
+  const sessionHydrationGenRef = useRef<Map<string, number>>(new Map());
+  const bumpSessionHydrationGen = useCallback((sessionId: string): number => {
+    const next = (sessionHydrationGenRef.current.get(sessionId) ?? 0) + 1;
+    sessionHydrationGenRef.current.set(sessionId, next);
+    return next;
+  }, []);
   /** Tracks which `(projectStateKey, sessionId)` URL deeplinks already attempted on-demand hydration. */
   const attemptedUrlHydrationKeyRef = useRef<string | null>(null);
   const stoppedRuntimeSessionsRef = useRef<Map<string, StoppedRuntimeSession>>(new Map());
@@ -1753,6 +1786,10 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
             if (hydratedRow && Boolean(hydratedRow.pinned) !== value) {
               hydratedLocalSessionsRef.current.set(session.id, { ...hydratedRow, pinned: value });
             }
+            const olderRow = olderLocalSettledRef.current.get(session.id);
+            if (olderRow && Boolean(olderRow.pinned) !== value) {
+              olderLocalSettledRef.current.set(session.id, { ...olderRow, pinned: value });
+            }
             continue;
           }
           const group = foreignByPinKey.get(pin.key) ?? { pin, ids: new Set<string>() };
@@ -2089,7 +2126,16 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
       listReadTimedOutRef.current = false;
       let readTimer: ReturnType<typeof setTimeout> | null = null;
       const listed = await Promise.race([
-        listSessionsCached({ limit: 500 }, forceRead ? { force: true } : undefined, hostPin),
+        listSessionsCached(
+          {
+            limit: LOCAL_SESSION_LIST_LIMIT,
+            settledLimit: LOCAL_SETTLED_PAGE_SIZE,
+            includeArchived: false,
+            excludeSettledSubagents: true,
+          },
+          forceRead ? { force: true } : undefined,
+          hostPin,
+        ),
         new Promise<never>((_, reject) => {
           readTimer = setTimeout(() => {
             listReadTimedOutRef.current = true;
@@ -2099,14 +2145,6 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
       ]).finally(() => {
         if (readTimer) clearTimeout(readTimer);
       });
-      const archivedInList = new Set<string>();
-      for (const session of listed) {
-        if (session.archivedAt) archivedInList.add(session.id);
-      }
-      if (archivedInList.size > 0 && hydratedLocalSessionsRef.current.size > 0) {
-        for (const id of archivedInList) hydratedLocalSessionsRef.current.delete(id);
-      }
-      const rows = listed.filter((session) => !session.archivedAt);
       if (
         projectRootRef.current !== requestedProjectRoot
         || projectStateKeyRef.current !== requestedStateKey
@@ -2114,7 +2152,6 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
       ) {
         return;
       }
-      logTerminalRowsEndedByListRead(sessionsByIdRef.current, rows, requestedPinKey);
       // Read through another machine's copy before an account change: that
       // account's rows are not shown. This is no answer, so the list is read
       // again (queued behind this read) and the caller awaits that read: a
@@ -2122,6 +2159,32 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
       if (!isReadStillOwned(requestedPinKey, requestedAccount)) {
         return refresh(options);
       }
+      const rows = listed.filter((session) => !session.archivedAt);
+      const firstPageSettledCount = rows.reduce((count, session) => count + (session.settledAt ? 1 : 0), 0);
+      const firstPageUnsettledCount = rows.length - firstPageSettledCount;
+      const expectedSettledRoom = settledRoomFor(
+        LOCAL_SETTLED_PAGE_SIZE,
+        LOCAL_SESSION_LIST_LIMIT,
+        firstPageUnsettledCount,
+      );
+      const legacyBrainIgnoredSettledLimit = firstPageSettledCount > LOCAL_SETTLED_PAGE_SIZE;
+      const pageWasFull = !legacyBrainIgnoredSettledLimit
+        && expectedSettledRoom > 0
+        && firstPageSettledCount >= expectedSettledRoom;
+      if (!pageWasFull) {
+        localSettledExhaustedRef.current = false;
+        localSettledCursorRef.current = null;
+        setHasMoreLocalSettled(false);
+      } else {
+        const firstPageCursor = oldestSettledSessionCursor(rows);
+        if (olderLocalSettledRef.current.size === 0 && !localSettledExhaustedRef.current) {
+          localSettledCursorRef.current = firstPageCursor;
+          setHasMoreLocalSettled(firstPageCursor != null);
+        } else {
+          setHasMoreLocalSettled(!localSettledExhaustedRef.current && localSettledCursorRef.current != null);
+        }
+      }
+      logTerminalRowsEndedByListRead(sessionsByIdRef.current, rows, requestedPinKey);
       // Counted before the optimistic rows below join `rows`: only what the host listed counts.
       if (awaitingHostRow) noteChatLaunchSourceRead(bindingKey, readStartedAtMs, new Set(rows.map((session) => session.id)));
       const pending = pendingOptimisticSessionsRef.current;
@@ -2152,7 +2215,8 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
         rows.sort(compareSessionsByStartedAtDesc);
       }
       const hydratedLocal = hydratedLocalSessionsRef.current;
-      if (hydratedLocal.size > 0) {
+      const olderLocal = olderLocalSettledRef.current;
+      if (hydratedLocal.size > 0 || olderLocal.size > 0) {
         const rowById = new Map(rows.map((session) => [session.id, session] as const));
         let appended = false;
         for (const [sessionId, entry] of hydratedLocal) {
@@ -2161,6 +2225,16 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
             hydratedLocal.set(sessionId, persisted);
           } else {
             rows.push(entry);
+            rowById.set(sessionId, entry);
+            appended = true;
+          }
+        }
+        for (const [sessionId, entry] of olderLocal) {
+          if (rowById.has(sessionId)) {
+            olderLocal.delete(sessionId);
+          } else {
+            rows.push(entry);
+            rowById.set(sessionId, entry);
             appended = true;
           }
         }
@@ -2280,6 +2354,7 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
 
     const requestedStateKey = projectStateKeyRef.current;
     const requestedAccount = accountReadStamp();
+    const requestedGen = sessionHydrationGenRef.current.get(sessionId) ?? 0;
     const activePin = tabCopyPinRef.current;
     const targetPin = binding
       ?? machineRouter.pinForSession({ id: sessionId, sessionId, laneId: laneHint ?? null })
@@ -2315,6 +2390,7 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
           || detail.archivedAt
           || projectStateKeyRef.current !== requestedStateKey
           || !isReadStillOwned(targetPin.key, requestedAccount)
+          || (sessionHydrationGenRef.current.get(sessionId) ?? 0) !== requestedGen
         ) {
           return null;
         }
@@ -2416,7 +2492,13 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
     partiallyAppliedUrlFilterKeyRef.current = null;
     pendingOptimisticSessionsRef.current.clear();
     hydratedLocalSessionsRef.current.clear();
+    olderLocalSettledRef.current.clear();
+    localSettledCursorRef.current = null;
+    localSettledExhaustedRef.current = false;
+    setHasMoreLocalSettled(false);
+    setLoadingMoreLocalSettled(false);
     inFlightHydrationRef.current.clear();
+    sessionHydrationGenRef.current.clear();
     attemptedUrlHydrationKeyRef.current = null;
     setHydratingSessionIds((prev) => (prev.size === 0 ? prev : new Set()));
     pendingHiddenSessionRefreshRef.current = false;
@@ -2480,7 +2562,13 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
     hasLoadedOnceRef.current = false;
     hasAuthoritativeSessionsRef.current = false;
     hydratedLocalSessionsRef.current.clear();
+    olderLocalSettledRef.current.clear();
+    localSettledCursorRef.current = null;
+    localSettledExhaustedRef.current = false;
+    setHasMoreLocalSettled(false);
+    setLoadingMoreLocalSettled(false);
     inFlightHydrationRef.current.clear();
+    sessionHydrationGenRef.current.clear();
     attemptedUrlHydrationKeyRef.current = null;
     setHydratingSessionIds((prev) => (prev.size === 0 ? prev : new Set()));
     setHostSessions([]);
@@ -2516,9 +2604,17 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
 
   useEffect(() => {
     if (listShown) return;
-    if (backgroundRefreshTimerRef.current == null) return;
-    window.clearTimeout(backgroundRefreshTimerRef.current);
-    backgroundRefreshTimerRef.current = null;
+    if (backgroundRefreshTimerRef.current != null) {
+      window.clearTimeout(backgroundRefreshTimerRef.current);
+      backgroundRefreshTimerRef.current = null;
+    }
+    // `sessions.onChanged` unsubscribes while the Work list is hidden, so clear
+    // older paged rows to prevent resurrecting chats archived on another tab.
+    if (olderLocalSettledRef.current.size > 0) {
+      olderLocalSettledRef.current.clear();
+      localSettledCursorRef.current = null;
+      localSettledExhaustedRef.current = false;
+    }
   }, [listShown]);
 
   useEffect(() => {
@@ -2718,34 +2814,49 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
       markSessionListDirtyOrRefresh(220);
     }, hostPin);
     return unsubscribe;
-  }, [listShown, markSessionListDirtyOrRefresh, tabCopyPinKey]);
+  }, [bumpSessionHydrationGen, listShown, markSessionListDirtyOrRefresh, tabCopyPinKey]);
 
   useEffect(() => {
     const hostPin = tabCopyPinRef.current;
     if (!listShown || !hostPin) return;
     const unsubscribe = window.ade.sessions.onChanged((event) => {
       const changedId = event?.sessionId?.trim();
-      if (changedId && hydratedLocalSessionsRef.current.has(changedId)) {
+      if (changedId && event.reason === "deleted") {
+        bumpSessionHydrationGen(changedId);
+      }
+      const inHydrated = Boolean(changedId && hydratedLocalSessionsRef.current.has(changedId));
+      const inOlderSettled = Boolean(changedId && olderLocalSettledRef.current.has(changedId));
+      if (changedId && (inHydrated || inOlderSettled)) {
         if (event.reason === "deleted") {
           hydratedLocalSessionsRef.current.delete(changedId);
+          olderLocalSettledRef.current.delete(changedId);
           setHostSessions((prev) => prev.filter((session) => session.id !== changedId));
         } else if (typeof window.ade?.sessions?.get === "function") {
           const requestedStateKey = projectStateKeyRef.current;
           const requestedAccount = accountReadStamp();
-          void Promise.resolve(window.ade.sessions.get(changedId, hostPin))
+          const requestedGen = bumpSessionHydrationGen(changedId);
+          void Promise.resolve(window.ade.sessions.get(changedId, hostPin, { authoritative: true }))
             .then((fresh) => {
               if (
                 projectStateKeyRef.current !== requestedStateKey
                 || !isReadStillOwned(hostPin.key, requestedAccount)
+                || (sessionHydrationGenRef.current.get(changedId) ?? 0) !== requestedGen
               ) {
                 return;
               }
               if (!fresh || fresh.archivedAt) {
                 hydratedLocalSessionsRef.current.delete(changedId);
+                olderLocalSettledRef.current.delete(changedId);
                 setHostSessions((prev) => prev.filter((session) => session.id !== changedId));
                 return;
               }
-              touchLruMapEntry(hydratedLocalSessionsRef.current, fresh.id, fresh, MAX_HYDRATED_SESSIONS_PER_SCOPE);
+              if (inHydrated && hydratedLocalSessionsRef.current.has(changedId)) {
+                touchLruMapEntry(hydratedLocalSessionsRef.current, fresh.id, fresh, MAX_HYDRATED_SESSIONS_PER_SCOPE);
+              }
+              if (inOlderSettled && olderLocalSettledRef.current.has(changedId)) {
+                if (fresh.settledAt) olderLocalSettledRef.current.set(fresh.id, fresh);
+                else olderLocalSettledRef.current.delete(fresh.id);
+              }
               setHostSessions((prev) => upsertSessionByStartedAt(prev, fresh));
             })
             .catch((error) => {
@@ -2761,7 +2872,7 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
       markSessionListDirtyOrRefresh(80);
     }, hostPin);
     return unsubscribe;
-  }, [listShown, markSessionListDirtyOrRefresh, tabCopyPinKey]);
+  }, [bumpSessionHydrationGen, listShown, markSessionListDirtyOrRefresh, tabCopyPinKey]);
 
   useEffect(() => {
     return () => {
@@ -3380,9 +3491,11 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
     // companion UI record goes with it rather than accumulating until the
     // storage prune evicts a live chat's state instead.
     clearChatCompanionUiState(sessionId);
+    bumpSessionHydrationGen(sessionId);
     hydratedLocalSessionsRef.current.delete(sessionId);
+    olderLocalSettledRef.current.delete(sessionId);
     setHostSessions((prev) => prev.filter((session) => session.id !== sessionId));
-  }, []);
+  }, [bumpSessionHydrationGen]);
 
   /**
    * Route an imported external session into the Work surface. Mirrors the
@@ -3522,6 +3635,90 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
     [focusSession, machineRouter, openSessionTab, setSelectedSessionId],
   );
 
+  const loadMoreSettled = useCallback(async () => {
+    const tasks: Array<Promise<void>> = [];
+    const hostPin = tabCopyPinRef.current;
+    const cursor = localSettledCursorRef.current;
+    if (hostPin && cursor && hasMoreLocalSettled && !loadingMoreLocalSettled && !localSettledExhaustedRef.current) {
+      const requestedStateKey = projectStateKeyRef.current;
+      const requestedPinKey = hostPin.key;
+      const requestedAccount = accountReadStamp();
+      setLoadingMoreLocalSettled(true);
+      let pageTimer: ReturnType<typeof setTimeout> | null = null;
+      tasks.push(
+        Promise.race([
+          window.ade.sessions.list(
+            {
+              limit: LOCAL_SETTLED_PAGE_SIZE,
+              settledLimit: LOCAL_SETTLED_PAGE_SIZE,
+              includeArchived: false,
+              excludeSettledSubagents: true,
+              settledOnly: true,
+              settledBefore: cursor,
+            },
+            hostPin,
+            { authoritative: true },
+          ),
+          new Promise<never>((_, reject) => {
+            pageTimer = setTimeout(() => {
+              reject(new Error("Loading older settled sessions timed out."));
+            }, SESSION_LIST_READ_TIMEOUT_MS);
+          }),
+        ])
+          .finally(() => {
+            if (pageTimer) clearTimeout(pageTimer);
+          })
+          .then((page) => {
+            if (
+              projectStateKeyRef.current !== requestedStateKey
+              || (tabCopyPinRef.current?.key ?? null) !== requestedPinKey
+              || !isReadStillOwned(requestedPinKey, requestedAccount)
+            ) {
+              return;
+            }
+            const settledPage = page.filter((session) => !session.archivedAt && Boolean(session.settledAt));
+            const knownIds = new Set(sessionsRef.current.map((session) => session.id));
+            const added = settledPage.filter((session) => !knownIds.has(session.id));
+            if (added.length > 0) {
+              for (const row of added) {
+                olderLocalSettledRef.current.set(row.id, row);
+                if (olderLocalSettledRef.current.size > MAX_OLDER_LOCAL_SETTLED_SESSIONS) {
+                  const oldestKey = olderLocalSettledRef.current.keys().next().value;
+                  if (oldestKey !== undefined) olderLocalSettledRef.current.delete(oldestKey);
+                }
+              }
+              setHostSessions((prev) => mergeSessionsByStartedAtDesc(prev, added));
+            }
+            const pageOldestCursor = oldestSettledSessionCursor(settledPage);
+            const advanced = isSettledCursorStrictlyOlder(pageOldestCursor, cursor);
+            const nextCursor = advanced ? pageOldestCursor : cursor;
+            const exhausted = !advanced
+              || settledPage.length < LOCAL_SETTLED_PAGE_SIZE
+              || olderLocalSettledRef.current.size >= MAX_OLDER_LOCAL_SETTLED_SESSIONS;
+            localSettledCursorRef.current = nextCursor;
+            localSettledExhaustedRef.current = exhausted;
+            setHasMoreLocalSettled(!exhausted && nextCursor != null);
+          })
+          .catch((error) => {
+            captureError(error, {
+              level: "warning",
+              handled: true,
+              fingerprint: ["work", "load-more-local-settled-sessions"],
+            });
+          })
+          .finally(() => {
+            if (projectStateKeyRef.current === requestedStateKey) {
+              setLoadingMoreLocalSettled(false);
+            }
+          }),
+      );
+    }
+    if (foreignSettledPaging.hasMore && !foreignSettledPaging.loading) {
+      tasks.push(loadMoreForeignSettledSessions());
+    }
+    if (tasks.length > 0) await Promise.all(tasks);
+  }, [foreignSettledPaging.hasMore, foreignSettledPaging.loading, hasMoreLocalSettled, loadingMoreLocalSettled]);
+
   return {
     /** The list is on screen: on Work, or held in the sidebar under CTO or History. */
     listShown,
@@ -3536,6 +3733,9 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
     awaitingInputFiltered,
     endedFiltered,
     settledFiltered,
+    hasMoreSettled: hasMoreLocalSettled || foreignSettledPaging.hasMore,
+    loadingMoreSettled: loadingMoreLocalSettled || foreignSettledPaging.loading,
+    loadMoreSettled,
     snoozedFiltered,
     effectiveFilingBuckets,
     runningSessions,

@@ -1,4 +1,5 @@
 import type { ListSessionsArgs, OpenProjectBinding, TerminalSessionSummary } from "../../shared/types";
+import { normalizeSettledCursor } from "../../shared/sessionPagination";
 import {
   selectActiveProjectRoot,
   selectActiveProjectStateKey,
@@ -28,7 +29,23 @@ function normalizeArgs(args?: ListSessionsArgs): ListSessionsArgs {
   const normalized: ListSessionsArgs = {};
   if (typeof args.laneId === "string" && args.laneId.trim().length > 0) normalized.laneId = args.laneId.trim();
   if (typeof args.status === "string" && args.status.trim().length > 0) normalized.status = args.status;
-  if (typeof args.limit === "number" && Number.isFinite(args.limit) && args.limit > 0) normalized.limit = Math.floor(args.limit);
+  if (args.limit === null) {
+    normalized.limit = null;
+  } else if (typeof args.limit === "number" && Number.isFinite(args.limit) && args.limit > 0) {
+    normalized.limit = Math.floor(args.limit);
+  }
+  if (typeof args.settledLimit === "number" && Number.isFinite(args.settledLimit) && args.settledLimit >= 0) {
+    normalized.settledLimit = Math.floor(args.settledLimit);
+  }
+  if (typeof args.chatSessionId === "string" && args.chatSessionId.trim().length > 0) {
+    normalized.chatSessionId = args.chatSessionId.trim();
+  }
+  if (args.includeArchived === false) normalized.includeArchived = false;
+  if (args.openOnly === true) normalized.openOnly = true;
+  if (args.excludeSettledSubagents === true) normalized.excludeSettledSubagents = true;
+  if (args.settledOnly === true) normalized.settledOnly = true;
+  const normalizedCursor = normalizeSettledCursor(args.settledBefore);
+  if (normalizedCursor) normalized.settledBefore = normalizedCursor;
   if (Array.isArray(args.toolTypes)) {
     const toolTypes = Array.from(
       new Set(
@@ -52,6 +69,13 @@ function cacheKey(args: ListSessionsArgs | undefined, pin: OpenProjectBinding): 
     machine: pin.key,
     laneId: normalized.laneId ?? null,
     status: normalized.status ?? null,
+    chatSessionId: normalized.chatSessionId ?? null,
+    includeArchived: normalized.includeArchived ?? null,
+    openOnly: normalized.openOnly ?? null,
+    settledLimit: normalized.settledLimit ?? null,
+    excludeSettledSubagents: normalized.excludeSettledSubagents ?? null,
+    settledOnly: normalized.settledOnly ?? null,
+    settledBefore: normalized.settledBefore ?? null,
     toolTypes: normalized.toolTypes ?? null,
   });
 }
