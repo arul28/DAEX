@@ -139,13 +139,17 @@ async function runScreenSmoke(ctx, opts, checks) {
   const data = statusReply.data ?? {};
   const supported = statusReply.ok && data.supported !== false;
 
+  const seatLabel = typeof data.seat === "string"
+    ? data.seat
+    : (isRecord(data.seat) && typeof data.seat.seat === "string" ? data.seat.seat : (data.seatMode ?? "default"));
+
   recordCheck(checks, {
     area: "screen",
     name: "driver_health_and_status",
     status: statusReply.ok ? "pass" : (opts.requireScreen ? "fail" : "skip"),
     durationMs: statusReply.durationMs,
     detail: statusReply.ok
-      ? `supported=${String(data.supported ?? true)}, display=${data.display ? "active" : "inactive"}, seat=${data.seat ?? data.seatMode ?? "default"}`
+      ? `supported=${String(data.supported ?? true)}, display=${data.display ? "active" : "inactive"}, seat=${seatLabel}`
       : extractErrorMessage(statusReply) || `exit ${statusReply.code}`,
   });
 
@@ -269,14 +273,25 @@ async function runBrowserSmoke(ctx, opts, checks) {
 
   try {
     const status = await runDaex(ctx, ["browser", "status"]);
+    const builtInUnavailable = typeof status.data?.builtInUnavailable === "string" && status.data.builtInUnavailable.trim()
+      ? status.data.builtInUnavailable.trim()
+      : null;
+    const userBrowserAttached = status.data?.userBrowser?.attached === true;
+    const browserUnavailableReason = builtInUnavailable
+      ?? (userBrowserAttached
+        ? "Chat is attached to a user browser tab, which rejects disposable --new-tab fixtures; run `daex browser detach` first."
+        : null);
+    const browserUnavailable = status.ok && Boolean(browserUnavailableReason);
     recordCheck(checks, {
       area: "browser",
       name: "browser_status",
-      status: status.ok ? "pass" : "fail",
+      status: !status.ok ? "fail" : (browserUnavailable ? "skip" : "pass"),
       durationMs: status.durationMs,
-      detail: status.ok ? "reachable" : extractErrorMessage(status),
+      detail: !status.ok
+        ? extractErrorMessage(status)
+        : (browserUnavailableReason ?? "reachable"),
     });
-    if (!status.ok) return;
+    if (!status.ok || browserUnavailable) return;
 
     // 1. Recycled-row stale-handle guard
     {
