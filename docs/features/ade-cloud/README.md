@@ -1890,6 +1890,11 @@ All server-enforced (`referrals.ts`, `freePlan.ts`, `freePlanGithub.ts`).
     rules limit repeat accounts.
   - Switching a code off or reaching its cap stops new uses; an accepted
     code still pays.
+  - The reward line ("About 75 min of Cloud Mac or iPhone, or 37 hours on
+    Medium Linux, with ads on.") is written by the server from the live rates
+    (`creditsBuy.ts`), as `buys`. A signed-in account gets its own rates. The
+    public `GET /invites/<CODE>` uses a new Free account's where the request
+    comes from, and the apps' sign-in boxes and the website read it there.
 - **Promo code from an ad's link** (`https://daex.dev/ios-apps?code=SHIPIOS`): the
   site keeps it 30 days (`apps/web/src/lib/promoCode.ts`), adds `invite=<CODE>` to
   links into the web app, and `daex.dev/continue` adds it to a desktop or CLI

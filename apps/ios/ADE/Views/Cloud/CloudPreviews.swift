@@ -270,7 +270,7 @@ enum CloudPreviews {
     func referral(_ state: String?) -> [String: Any] {
       ["code": "K7Q2M9XD", "link": "https://ade-app.dev/invite/K7Q2M9XD", "friendsJoined": 0, "rewardsPaid": 0, "rewardsLeft": 10,
        "rewardLimit": 10, "rewardMilli": 20_000, "hoursEarnedMilli": 0, "canEnterCode": state == nil, "enterCodeUntil": 1_795_651_200_000.0,
-       "hasReferrer": false, "promo": state.map { ["code": "SHIPIOS", "milli": 30_000, "state": $0, "buys": "About 75 min of Cloud Mac or iPhone, or 37 hours on Medium Linux, with ads on."] as [String: Any] } ?? NSNull()]
+       "hasReferrer": false, "promo": state.map { ["code": "SHIPIOS", "milli": 30_000, "state": $0, "buys": "About 60 min of Cloud Mac or iPhone, or 30 hours on Medium Linux."] as [String: Any] } ?? NSNull()]
     }
     func decoded(_ state: String?) -> CloudPhoneReferral? {
       (try? JSONSerialization.data(withJSONObject: referral(state))).flatMap { try? JSONDecoder().decode(CloudPhoneReferral.self, from: $0) }
@@ -283,6 +283,7 @@ enum CloudPreviews {
     account["planId"] = "free"
     account["rules"] = "free"
     account["hours"] = ["includedMilli": 50_000, "usedMilli": 0, "leftMilli": 50_000, "percentUsed": 0, "state": "none"]
+    account["credits"] = ["phoneMilliPerMinute": 500]
     account["referral"] = referral(known)
     let paid = known == "paid" ? 30_000 : 0
     account["earnedHours"] = ["leftMilli": paid, "usedThisPeriodMilli": 0, "grantedMilli": paid]

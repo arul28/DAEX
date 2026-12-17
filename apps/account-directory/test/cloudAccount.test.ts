@@ -34,7 +34,7 @@ import { blockAccount, enforceBlockOnComputer } from "../src/cloud/safety";
 import { ACCOUNT_BLOCKED_MESSAGE } from "../src/cloud/blocks";
 import { rateMoveStatements } from "../src/cloud/adPrice";
 import { runCloudMoves } from "../src/cloud/moves";
-import { rewardReferralIfDue } from "../src/cloud/referrals";
+import { handleInviteLookup, rewardReferralIfDue } from "../src/cloud/referrals";
 import { prepareStopBackupReportId, runCloudMinuteCron } from "../src/cloud/cron";
 import { runLinearRenewalCron } from "../src/cloud/linearRenewal";
 import { nextFireAt } from "../src/cloud/automationSchedule";
@@ -15739,8 +15739,17 @@ describe("Pricing v3's ad price", () => {
         clock += MINUTE; // past the read's settings cache
         return (await handlePublicPricing(new Request("https://directory.test/public/pricing"), harness.env)).json();
       };
+      // What a promo code's credits buy, as the ad's visitor reads it: the same rates and switches.
+      const promo = async (cf?: Row) => {
+        const request = new Request("https://directory.test/invites/SHIPIOS");
+        if (cf) Object.defineProperty(request, "cf", { value: cf });
+        return ((await (await handleInviteLookup(request, harness.env)).json()) as { promo: unknown }).promo;
+      };
       expect((await account()).catalog.mac).toMatchObject({ creditMilliPerMinute: 500, adCreditMilliPerMinute: 400 });
       expect(await site()).toMatchObject({ pricingV3: true, mac: true });
+      expect(await promo()).toMatchObject({ credits: 300, buys: "About 60 min of Cloud Mac, or 30 hours on Medium Linux." });
+      // Where ads start on by default, the price with ads, and it says so.
+      expect(await promo({ country: "US", regionCode: "TX", asn: HOME })).toMatchObject({ credits: 300, buys: "About 75 min of Cloud Mac, or 37 hours on Medium Linux, with ads on." });
       // Testers only: the website shows no Mac.
       setting("mac_computers", "testers");
       expect(await site()).toMatchObject({ pricingV3: true, mac: false });
@@ -15761,6 +15770,7 @@ describe("Pricing v3's ad price", () => {
       expect(today.catalog).not.toHaveProperty("creditScale");
       expect(today).not.toHaveProperty("pricing");
       expect(await site()).toEqual({ pricingV3: false });
+      expect(await promo()).toMatchObject({ credits: 30, buys: "About 30 hours on Medium Linux." });
     });
 
     describe("its screen (POST /cloud/instances/:id/mac-view)", () => {

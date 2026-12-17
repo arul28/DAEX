@@ -1284,6 +1284,7 @@ struct PromoRewardCard: View {
           HStack(spacing: 8) { title; PromoCodeChip(code: code, tint: tint) }
           VStack(alignment: .leading, spacing: 5) { title; PromoCodeChip(code: code, tint: tint) }
         }
+        .padding(.bottom, 2)
         if let buys = words.buys {
           Text(buys).foregroundStyle(text)
         }
