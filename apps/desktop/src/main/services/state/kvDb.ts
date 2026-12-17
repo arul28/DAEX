@@ -3856,6 +3856,7 @@ function migrate(baseDb: MigrationDb, rawDb: DatabaseSyncType) {
   safeAddColumn(db, "alter table terminal_sessions add column manually_named integer not null default 0");
   safeAddColumn(db, "alter table terminal_sessions add column archived_at text");
   safeAddColumn(db, "alter table terminal_sessions add column settled_at text");
+  db.run("create index if not exists idx_terminal_sessions_settled_at on terminal_sessions(settled_at desc)");
   safeAddColumn(db, "alter table terminal_sessions add column status_note text");
   safeAddColumn(db, "alter table terminal_sessions add column work_group_json text");
   safeAddColumn(db, "alter table terminal_sessions add column activity_status_json text");

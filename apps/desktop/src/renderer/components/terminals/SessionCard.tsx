@@ -988,6 +988,7 @@ function SessionCardInner({
   const ctoName = parentBotId ? parentBot?.name ?? `the ${BRAND.BOT_NOUN}` : "the CTO";
   const openCtoLabel = `Open ${ctoName}`;
   const openCto = () => navigate(parentBotId ? scoutRoute(parentBotId) : "/cto");
+  const openParentChat = () => navigateToSpawnedChat(session.orchestrationParentSessionId, null, runtimePin);
   const reportingToLabel = `Reporting to ${parentSessionTitle?.trim() || "its parent chat"}`;
   const ctoChipTitle = ctoTaskExcerpt
     ? `Started by ${ctoName}: "${ctoTaskExcerpt}". Click to open ${ctoName}.`
@@ -1185,7 +1186,7 @@ function SessionCardInner({
         onClick={(event) => {
           event.preventDefault();
           event.stopPropagation();
-          navigateToSpawnedChat(session.orchestrationParentSessionId, null, runtimePin);
+          openParentChat();
         }}
       >
         <ArrowBendUpLeft size={11} weight="bold" aria-hidden />
@@ -1376,7 +1377,7 @@ function SessionCardInner({
           <span className="text-fg/90">{parentSessionTitle ?? (reports ? "its parent chat" : "another chat")}</span>
         </span>
       ),
-      onActivate: () => navigateToSpawnedChat(session.orchestrationParentSessionId, null, runtimePin),
+      onActivate: openParentChat,
       activateLabel: "Open parent thread",
       testId: "session-hover-parent-thread",
     });
@@ -1685,7 +1686,7 @@ function SessionCardInner({
         onClick={(event) => {
           event.preventDefault();
           event.stopPropagation();
-          navigateToSpawnedChat(session.orchestrationParentSessionId, null, runtimePin);
+          openParentChat();
         }}
       >
         <ArrowBendUpLeft size={10} weight="bold" aria-hidden />

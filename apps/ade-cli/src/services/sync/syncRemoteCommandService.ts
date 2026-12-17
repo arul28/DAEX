@@ -4,7 +4,7 @@ import type { AppStoreConnectService } from "../../../../desktop/src/main/servic
 import { runClientRequest } from "../../../../desktop/src/main/services/runtime/callerScope";
 import { registerBotRemoteCommands, type BotsSyncHost } from "./botRemoteCommands";
 import { isLaneShareGuestCommand } from "./laneShareGuestPolicy";
-import { chatRowsHiddenAfterFailedRead, fallbackUnprojectedChatSession, listSessionsWithChatProjection } from "../../../../desktop/src/main/services/sessions/chatSessionProjection";
+import { chatRowsHiddenAfterFailedRead, fallbackUnprojectedChatSession, listSessionsWithChatProjection, rescueTruncatedSubagentParents } from "../../../../desktop/src/main/services/sessions/chatSessionProjection";
 import { cloudMacCliGuidance } from "../../../../desktop/src/main/services/adeCloud/cloudComputerRules";
 import { awaitCliProviderLogin } from "../../../../desktop/src/main/services/providerLogins/providerLoginHooks";
 import { readGithubContributionCalendar } from "../../../../desktop/src/main/services/usage/githubActivityStats";
@@ -2419,10 +2419,14 @@ function parseListSessionsArgs(value: Record<string, unknown>): ListSessionsArgs
   const laneId = asTrimmedString(value.laneId);
   const status = asTrimmedString(value.status) as ListSessionsArgs["status"];
   const limit = asOptionalNumber(value.limit);
+  const settledLimit = asOptionalNumber(value.settledLimit);
   return {
     ...(laneId ? { laneId } : {}),
     ...(status ? { status } : {}),
     ...(value.limit === null ? { limit: null } : typeof limit === "number" ? { limit } : {}),
+    ...(typeof settledLimit === "number" && Number.isFinite(settledLimit) && settledLimit >= 0
+      ? { settledLimit: Math.trunc(settledLimit) }
+      : {}),
     ...(value.openOnly === true ? { openOnly: true } : {}),
     ...(value.includeArchived === false ? { includeArchived: false } : {}),
   };
@@ -2946,7 +2950,7 @@ async function listRemoteWorkSessions(
   args: SyncRemoteCommandServiceArgs,
   filters: ListSessionsArgs,
 ) {
-  const sessions = args.ptyService.enrichSessions(args.sessionService.list(filters));
+  let sessions = args.ptyService.enrichSessions(args.sessionService.list(filters));
   const laneId = typeof filters.laneId === "string" ? filters.laneId.trim() : "";
   let allChats: AgentChatSessionSummary[] = [];
   // The CTO thread has its own page and a side chat lives inside its main
@@ -2958,6 +2962,9 @@ async function listRemoteWorkSessions(
         includeIdentity: true,
         includeSideChats: true,
       });
+      const rescued = await rescueTruncatedSubagentParents(args, filters, laneId, sessions, allChats);
+      sessions = rescued.sessions;
+      allChats = rescued.allChats;
     } catch (error) {
       args.logger.warn("sessions.chat_projection_failed", { laneId: laneId || null, error: getErrorMessage(error) });
       for (const id of await chatRowsHiddenAfterFailedRead(args.agentChatService, sessions, args.logger)) {

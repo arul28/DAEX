@@ -62,7 +62,12 @@ import {
   matchesWorkSessionFilters,
   type WorkSessionFilters,
 } from "./workSessionFilters";
-import { buildOptimisticChatSessionSummary, isChatToolType } from "../../lib/sessions";
+import {
+  buildOptimisticChatSessionSummary,
+  isChatToolType,
+  MAX_HYDRATED_SESSIONS_PER_SCOPE,
+  touchLruMapEntry,
+} from "../../lib/sessions";
 import {
   matchesWorkSearchFilters,
   matchesWorkSearchTerms,
@@ -864,6 +869,8 @@ function captureWorkFocusMode(mode: "focus" | "focus_grid"): void {
   }).catch(() => undefined);
 }
 
+const SESSION_HYDRATION_TIMEOUT_MS = 15_000;
+
 export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSessionsOptions = {}) {
   const navigate = useNavigate();
   const location = useLocation();
@@ -1016,6 +1023,8 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
   const hydratedLocalSessionsRef = useRef<Map<string, TerminalSessionSummary>>(new Map());
   /** Deduplicated in-flight on-demand `sessions.get` hydrations, keyed by session id. */
   const inFlightHydrationRef = useRef<Map<string, Promise<TerminalSessionSummary | null>>>(new Map());
+  /** Tracks which `(projectStateKey, sessionId)` URL deeplinks already attempted on-demand hydration. */
+  const attemptedUrlHydrationKeyRef = useRef<string | null>(null);
   const stoppedRuntimeSessionsRef = useRef<Map<string, StoppedRuntimeSession>>(new Map());
   // Pins shown before the owning machine confirms them. A read that started
   // before the write must not flip the row back.
@@ -1740,6 +1749,10 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
           if (!pin || pin.key === tabPinKey) {
             // This tab's machine: held over the host roster's reads below.
             pendingPinsRef.current.set(session.id, { pinned: value, expiresAtMs });
+            const hydratedRow = hydratedLocalSessionsRef.current.get(session.id);
+            if (hydratedRow && Boolean(hydratedRow.pinned) !== value) {
+              hydratedLocalSessionsRef.current.set(session.id, { ...hydratedRow, pinned: value });
+            }
             continue;
           }
           const group = foreignByPinKey.get(pin.key) ?? { pin, ids: new Set<string>() };
@@ -2086,6 +2099,13 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
       ]).finally(() => {
         if (readTimer) clearTimeout(readTimer);
       });
+      const archivedInList = new Set<string>();
+      for (const session of listed) {
+        if (session.archivedAt) archivedInList.add(session.id);
+      }
+      if (archivedInList.size > 0 && hydratedLocalSessionsRef.current.size > 0) {
+        for (const id of archivedInList) hydratedLocalSessionsRef.current.delete(id);
+      }
       const rows = listed.filter((session) => !session.archivedAt);
       if (
         projectRootRef.current !== requestedProjectRoot
@@ -2259,11 +2279,13 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
     if (typeof getSession !== "function") return Promise.resolve(null);
 
     const requestedStateKey = projectStateKeyRef.current;
+    const requestedAccount = accountReadStamp();
     const activePin = tabCopyPinRef.current;
     const targetPin = binding
       ?? machineRouter.pinForSession({ id: sessionId, sessionId, laneId: laneHint ?? null })
       ?? activePin;
     if (!targetPin) return Promise.resolve(null);
+    const isForeignTarget = targetPin.key !== activePin?.key;
 
     setHydratingSessionIds((prev) => {
       if (prev.has(sessionId)) return prev;
@@ -2272,8 +2294,6 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
       return next;
     });
 
-    const HYDRATION_TIMEOUT_MS = 15_000;
-    const MAX_HYDRATED_LOCAL_SESSIONS = 24;
     let timeoutId: ReturnType<typeof setTimeout> | null = null;
     const request = Promise.race<TerminalSessionSummary | null>([
       Promise.resolve(getSession(sessionId, targetPin)).catch((error) => {
@@ -2281,42 +2301,43 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
           level: "warning",
           handled: true,
           fingerprint: ["work", "ensure-session-loaded"],
-          extra: { sessionId, foreign: Boolean(targetPin && targetPin.key !== activePin?.key) },
+          extra: { sessionId, foreign: isForeignTarget },
         });
         return null;
       }),
       new Promise<null>((resolve) => {
-        timeoutId = setTimeout(() => resolve(null), HYDRATION_TIMEOUT_MS);
+        timeoutId = setTimeout(() => resolve(null), SESSION_HYDRATION_TIMEOUT_MS);
       }),
     ])
       .then((detail) => {
-        if (!detail || projectStateKeyRef.current !== requestedStateKey) return null;
-        if (targetPin && targetPin.key !== tabCopyPinRef.current?.key) {
+        if (
+          !detail
+          || detail.archivedAt
+          || projectStateKeyRef.current !== requestedStateKey
+          || !isReadStillOwned(targetPin.key, requestedAccount)
+        ) {
+          return null;
+        }
+        if (isForeignTarget) {
           retainCrossMachineHydratedSession(detail, targetPin);
         } else {
-          const hydrated = hydratedLocalSessionsRef.current;
-          hydrated.delete(detail.id);
-          hydrated.set(detail.id, detail);
-          while (hydrated.size > MAX_HYDRATED_LOCAL_SESSIONS) {
-            const oldestKey = hydrated.keys().next().value;
-            if (oldestKey === undefined) break;
-            hydrated.delete(oldestKey);
-          }
+          touchLruMapEntry(hydratedLocalSessionsRef.current, detail.id, detail, MAX_HYDRATED_SESSIONS_PER_SCOPE);
           setHostSessions((prev) => upsertSessionByStartedAt(prev, detail));
         }
         return detail;
       })
       .finally(() => {
         if (timeoutId != null) clearTimeout(timeoutId);
-        if (inFlightHydrationRef.current.get(sessionId) === request) {
+        const isCurrent = inFlightHydrationRef.current.get(sessionId) === request;
+        if (isCurrent) {
           inFlightHydrationRef.current.delete(sessionId);
+          setHydratingSessionIds((prev) => {
+            if (!prev.has(sessionId)) return prev;
+            const next = new Set(prev);
+            next.delete(sessionId);
+            return next;
+          });
         }
-        setHydratingSessionIds((prev) => {
-          if (!prev.has(sessionId)) return prev;
-          const next = new Set(prev);
-          next.delete(sessionId);
-          return next;
-        });
       });
 
     inFlightHydrationRef.current.set(sessionId, request);
@@ -2396,6 +2417,7 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
     pendingOptimisticSessionsRef.current.clear();
     hydratedLocalSessionsRef.current.clear();
     inFlightHydrationRef.current.clear();
+    attemptedUrlHydrationKeyRef.current = null;
     setHydratingSessionIds((prev) => (prev.size === 0 ? prev : new Set()));
     pendingHiddenSessionRefreshRef.current = false;
   }, [appStore, projectStateKey]);
@@ -2457,6 +2479,10 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
   useOnAccountOwnedDrop(projectStateKey, () => {
     hasLoadedOnceRef.current = false;
     hasAuthoritativeSessionsRef.current = false;
+    hydratedLocalSessionsRef.current.clear();
+    inFlightHydrationRef.current.clear();
+    attemptedUrlHydrationKeyRef.current = null;
+    setHydratingSessionIds((prev) => (prev.size === 0 ? prev : new Set()));
     setHostSessions([]);
   });
 
@@ -2521,6 +2547,19 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
         return;
       }
       if (!hasLoadedOnceRef.current || hydratingSessionIds.has(sessionParam)) return;
+      const attemptKey = `${projectStateKey ?? ""}|${sessionParam}`;
+      if (attemptedUrlHydrationKeyRef.current !== attemptKey) {
+        attemptedUrlHydrationKeyRef.current = attemptKey;
+        const canHydrate = typeof window.ade?.sessions?.get === "function"
+          && Boolean(
+            machineRouter.pinForSession({ id: sessionParam, sessionId: sessionParam, laneId: laneParam || null })
+            ?? tabCopyPinRef.current,
+          );
+        if (canHydrate) {
+          void ensureSessionLoaded(sessionParam, null, laneParam || null);
+          return;
+        }
+      }
     }
     // Apply URL-derived navigation at most once per URL signature so later
     // session-list refreshes don't stomp on the user's lane/grouping choices.
@@ -2568,7 +2607,7 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
         : prev?.expandSectionId ?? null,
     }));
     if (laneDeterminable) stripUrlFilterParams();
-  }, [hydratingSessionIds, isWorkRoute, lanes, searchParams, sessionsById, setProjectViewState, stripUrlFilterParams]);
+  }, [ensureSessionLoaded, hydratingSessionIds, isWorkRoute, lanes, machineRouter, projectStateKey, searchParams, sessionsById, setProjectViewState, stripUrlFilterParams]);
 
   // Migrate legacy org modes to supported modes
   useEffect(() => {
@@ -2684,7 +2723,41 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
   useEffect(() => {
     const hostPin = tabCopyPinRef.current;
     if (!listShown || !hostPin) return;
-    const unsubscribe = window.ade.sessions.onChanged(() => {
+    const unsubscribe = window.ade.sessions.onChanged((event) => {
+      const changedId = event?.sessionId?.trim();
+      if (changedId && hydratedLocalSessionsRef.current.has(changedId)) {
+        if (event.reason === "deleted") {
+          hydratedLocalSessionsRef.current.delete(changedId);
+          setHostSessions((prev) => prev.filter((session) => session.id !== changedId));
+        } else if (typeof window.ade?.sessions?.get === "function") {
+          const requestedStateKey = projectStateKeyRef.current;
+          const requestedAccount = accountReadStamp();
+          void Promise.resolve(window.ade.sessions.get(changedId, hostPin))
+            .then((fresh) => {
+              if (
+                projectStateKeyRef.current !== requestedStateKey
+                || !isReadStillOwned(hostPin.key, requestedAccount)
+              ) {
+                return;
+              }
+              if (!fresh || fresh.archivedAt) {
+                hydratedLocalSessionsRef.current.delete(changedId);
+                setHostSessions((prev) => prev.filter((session) => session.id !== changedId));
+                return;
+              }
+              touchLruMapEntry(hydratedLocalSessionsRef.current, fresh.id, fresh, MAX_HYDRATED_SESSIONS_PER_SCOPE);
+              setHostSessions((prev) => upsertSessionByStartedAt(prev, fresh));
+            })
+            .catch((error) => {
+              captureError(error, {
+                level: "warning",
+                handled: true,
+                fingerprint: ["work", "revalidate-hydrated-local-session"],
+                extra: { sessionId: changedId },
+              });
+            });
+        }
+      }
       markSessionListDirtyOrRefresh(80);
     }, hostPin);
     return unsubscribe;

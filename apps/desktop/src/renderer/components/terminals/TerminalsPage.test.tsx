@@ -179,6 +179,7 @@ const workMocks = vi.hoisted(() => {
     toggleWorkLaneCollapsed: vi.fn(),
     toggleWorkSectionCollapsed: vi.fn(),
     stopRuntime: vi.fn().mockResolvedValue(undefined),
+    ensureSessionLoaded: vi.fn().mockResolvedValue(null),
     removeSessionFromList: vi.fn(),
     setWorkSidebarOpen: vi.fn(),
     setWorkSidebarWidthPct: vi.fn(),

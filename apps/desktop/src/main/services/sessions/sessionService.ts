@@ -9,6 +9,11 @@ import { RESTART_RESUME_MAX_AGE_MS } from "../../../shared/chatAutoResume";
 import { chatToolProvider, isChatToolType } from "../../../shared/sessionSpawnNesting";
 import { createSettleLifecycleWriter } from "./settleLifecycleWriter";
 import { createAgentShellCleanup } from "./agentShellCleanup";
+import {
+  compareSettledRecencyDesc,
+  resolveSessionPageLimits,
+  settledRoomFor,
+} from "./sessionPagination";
 import type { SettleAbortedReason, SettleAbortedSession, SettleSessionsOutcome } from "./settlingStateRegistry";
 import type { SettleCheckOutcome } from "./settleTurnCheck";
 import type { SubagentLink } from "./settleWiring";
@@ -1110,10 +1115,7 @@ export function createSessionService({
   const list =({ laneId, status, limit, toolTypes, chatSessionId, includeArchived, openOnly, settledLimit }: ListSessionsArgs = {}) => {
     const where: string[] = [];
     const params: (string | number | null)[] = [];
-    const effectiveLimit = limit === null ? null : typeof limit === "number" ? limit : 200;
-    const effectiveSettledLimit = typeof settledLimit === "number" && Number.isFinite(settledLimit) && settledLimit >= 0
-      ? Math.trunc(settledLimit)
-      : null;
+    const { effectiveLimit, effectiveSettledLimit } = resolveSessionPageLimits({ limit, settledLimit });
 
     if (laneId) {
       where.push("s.lane_id = ?");
@@ -1157,35 +1159,18 @@ export function createSessionService({
         queryParams
       );
     };
-    const compareSettledRecencyDesc = (left: SessionRow, right: SessionRow): number => {
-      const compareIsoDesc = (a: string | null | undefined, b: string | null | undefined): number => {
-        const aMs = a ? Date.parse(a) : Number.NaN;
-        const bMs = b ? Date.parse(b) : Number.NaN;
-        if (Number.isFinite(aMs) && Number.isFinite(bMs) && aMs !== bMs) return bMs - aMs;
-        if (Number.isFinite(aMs) !== Number.isFinite(bMs)) return Number.isFinite(bMs) ? 1 : -1;
-        const aStr = a ?? "";
-        const bStr = b ?? "";
-        return aStr === bStr ? 0 : bStr.localeCompare(aStr);
-      };
-      return compareIsoDesc(left.settledAt, right.settledAt)
-        || compareIsoDesc(left.lastActivityAt ?? left.startedAt, right.lastActivityAt ?? right.startedAt)
-        || compareIsoDesc(left.startedAt, right.startedAt);
-    };
     // The live-first page: every unsettled row (up to `limit`), then only the
     // most recently settled ones in the room left. Ordering settled rows by
     // settlement and output recency (not creation time) keeps a long-running
     // coordinator chat ahead of the younger subagents it spawned before the
     // lane settled.
-    const settledRoomFor = (settledLimit: number, unsettledCount: number): number => effectiveLimit === null
-      ? settledLimit
-      : Math.min(settledLimit, Math.max(0, effectiveLimit - unsettledCount));
     const fetchRows = (
       extraWhere: string[] = [],
       extraParams: (string | number | null)[] = [],
     ): SessionRow[] => {
       if (effectiveSettledLimit === null) return queryRows(extraWhere, extraParams, effectiveLimit);
       const unsettled = queryRows([...extraWhere, "s.settled_at is null"], extraParams, effectiveLimit);
-      const settledRoom = settledRoomFor(effectiveSettledLimit, unsettled.length);
+      const settledRoom = settledRoomFor(effectiveSettledLimit, effectiveLimit, unsettled.length);
       if (settledRoom === 0) return unsettled;
       const settled = queryRows(
         [...extraWhere, "s.settled_at is not null"],
@@ -1208,7 +1193,7 @@ export function createSessionService({
       const settled = rows
         .filter((row) => row.settledAt)
         .sort(compareSettledRecencyDesc)
-        .slice(0, settledRoomFor(effectiveSettledLimit, keptUnsettled.length));
+        .slice(0, settledRoomFor(effectiveSettledLimit, effectiveLimit, keptUnsettled.length));
       const keptIds = new Set([...keptUnsettled, ...settled].map((row) => row.id));
       return rows.filter((row) => keptIds.has(row.id));
     };
