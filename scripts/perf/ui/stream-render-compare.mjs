@@ -145,20 +145,53 @@ const APPS = {
 };
 for (const name of apps) if (!APPS[name]) throw new Error(`unknown app ${name}; use ade, pandacode or t3`);
 
-// The preview CLIs start child processes, so each server gets its own process group.
-const stopGroup = (child) => {
-  try {
-    if (process.platform === "win32") {
-      // A child that already exited no longer owns its PID, and Windows may have given it to another process.
-      if (child.exitCode === null && child.signalCode === null) execFileSync("taskkill", ["/pid", String(child.pid), "/T", "/F"], { stdio: "ignore" });
-    } else {
-      process.kill(-child.pid);
+const activeChildProcesses = new Map();
+
+// Both preview CLIs and headless Chrome start child processes, so each gets its
+// own process group and shares one synchronous tree-kill + signal-cleanup table.
+function stopProcessTreeSync(child, signal = "SIGTERM") {
+  if (!child || child.exitCode !== null || child.signalCode !== null) return;
+  if (process.platform === "win32") {
+    if (typeof child.pid === "number" && Number.isInteger(child.pid) && child.pid > 0) {
+      try {
+        execFileSync("taskkill", ["/pid", String(child.pid), "/T", "/F"], { stdio: "ignore", windowsHide: true });
+      } catch {}
     }
-  } catch (error) {
-    // ESRCH: the group is already gone.
-    if (error?.code !== "ESRCH") console.warn(`could not stop preview server ${child.pid}: ${error?.message ?? error}`);
+    try { child.kill(signal); } catch {}
+    return;
   }
-};
+  if (typeof child.pid === "number" && Number.isInteger(child.pid) && child.pid >= 2) {
+    try {
+      process.kill(-child.pid, signal);
+      return;
+    } catch (error) {
+      if (error?.code !== "ESRCH") {
+        // Fall through to direct child kill.
+      } else {
+        return;
+      }
+    }
+  }
+  try { child.kill(signal); } catch {}
+}
+
+function cleanupAllActiveChildrenSync() {
+  for (const [child, profile] of [...activeChildProcesses.entries()]) {
+    activeChildProcesses.delete(child);
+    stopProcessTreeSync(child, "SIGKILL");
+    if (profile) {
+      try { rmSync(profile, { recursive: true, force: true }); } catch {}
+    }
+  }
+}
+
+for (const sig of (process.platform === "win32" ? ["SIGINT", "SIGTERM"] : ["SIGINT", "SIGTERM", "SIGHUP"])) {
+  process.once(sig, () => {
+    cleanupAllActiveChildrenSync();
+    process.exit(sig === "SIGINT" ? 130 : sig === "SIGTERM" ? 143 : 129);
+  });
+}
+process.once("exit", cleanupAllActiveChildrenSync);
 
 async function serve(app) {
   const child = spawn(app.serve[0], [...app.serve.slice(1), "--host", "127.0.0.1", "--port", String(app.port), "--strictPort"], {
@@ -166,15 +199,19 @@ async function serve(app) {
     stdio: "ignore",
     detached: process.platform !== "win32",
     shell: process.platform === "win32",
+    windowsHide: true,
     env: { ...process.env, NODE_ENV: "production" },
   });
+  activeChildProcesses.set(child, null);
+  child.once("exit", () => activeChildProcesses.delete(child));
   const base = `http://127.0.0.1:${app.port}`;
   for (let i = 0; i < 150; i++) {
     if (child.exitCode !== null) throw new Error(`${app.label} preview exited; is port ${app.port} free?`);
     if (await fetch(base + app.path).then((response) => response.ok, () => false)) return { child, base };
     await delay(200);
   }
-  stopGroup(child);
+  activeChildProcesses.delete(child);
+  stopProcessTreeSync(child, "SIGKILL");
   throw new Error(`${app.label} preview did not serve ${app.path} on ${base}`);
 }
 
@@ -204,42 +241,6 @@ function cdpClient(url) {
   return { ready, send, onEvent: (listener) => listeners.add(listener), close: () => ws.close() };
 }
 
-const activeChromeHandles = new Map();
-
-function stopChromeTreeSync(chrome, signal = "SIGTERM") {
-  if (!chrome || chrome.exitCode !== null || chrome.signalCode !== null) return;
-  if (process.platform === "win32") {
-    try {
-      execFileSync("taskkill", ["/pid", String(chrome.pid), "/T", "/F"], { stdio: "ignore", windowsHide: true });
-    } catch {}
-    try { chrome.kill(signal); } catch {}
-    return;
-  }
-  if (typeof chrome.pid === "number" && Number.isInteger(chrome.pid) && chrome.pid >= 2) {
-    try {
-      process.kill(-chrome.pid, signal);
-      return;
-    } catch {}
-  }
-  try { chrome.kill(signal); } catch {}
-}
-
-function cleanupAllActiveChromeSync() {
-  for (const [chrome, profile] of [...activeChromeHandles.entries()]) {
-    activeChromeHandles.delete(chrome);
-    stopChromeTreeSync(chrome, "SIGKILL");
-    try { rmSync(profile, { recursive: true, force: true }); } catch {}
-  }
-}
-
-for (const sig of (process.platform === "win32" ? ["SIGINT", "SIGTERM"] : ["SIGINT", "SIGTERM", "SIGHUP"])) {
-  process.once(sig, () => {
-    cleanupAllActiveChromeSync();
-    process.exit(sig === "SIGINT" ? 130 : sig === "SIGTERM" ? 143 : 129);
-  });
-}
-process.once("exit", cleanupAllActiveChromeSync);
-
 /** A new headless Chrome with a fresh profile; returns its first page's CDP client. */
 async function launchChrome() {
   const profile = mkdtempSync(path.join(os.tmpdir(), "ade-stream-compare-"));
@@ -262,18 +263,18 @@ async function launchChrome() {
     "--mute-audio",
     "about:blank",
   ], { stdio: "ignore", detached: process.platform !== "win32", windowsHide: true });
-  activeChromeHandles.set(chrome, profile);
-  chrome.once("exit", () => activeChromeHandles.delete(chrome));
+  activeChildProcesses.set(chrome, profile);
+  chrome.once("exit", () => activeChildProcesses.delete(chrome));
   const stopAndClean = async (cdp, browserCdp) => {
-    activeChromeHandles.delete(chrome);
+    activeChildProcesses.delete(chrome);
     try { cdp?.close(); } catch {}
     try { browserCdp?.close(); } catch {}
-    stopChromeTreeSync(chrome, "SIGTERM");
+    stopProcessTreeSync(chrome, "SIGTERM");
     if (chrome.exitCode === null && chrome.signalCode === null) {
       await Promise.race([new Promise((resolve) => chrome.once("exit", resolve)), delay(3_000)]);
     }
     if (chrome.exitCode === null && chrome.signalCode === null) {
-      stopChromeTreeSync(chrome, "SIGKILL");
+      stopProcessTreeSync(chrome, "SIGKILL");
       await Promise.race([new Promise((resolve) => chrome.once("exit", resolve)), delay(1_000)]);
     }
     try { rmSync(profile, { recursive: true, force: true }); } catch {}
@@ -640,7 +641,10 @@ try {
     }
   }
 } finally {
-  for (const { child } of Object.values(servers)) stopGroup(child);
+  for (const { child } of Object.values(servers)) {
+    activeChildProcesses.delete(child);
+    stopProcessTreeSync(child, "SIGTERM");
+  }
 }
 
 const meta = {

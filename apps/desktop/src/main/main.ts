@@ -12008,13 +12008,6 @@ app.whenReady().then(async () => {
             error: error instanceof Error ? error.message : String(error),
           });
         });
-      void import("./services/processes/orphanedAgentProcessReaper")
-        .then(({ recoverOrphanedAdeAgentProcesses }) => recoverOrphanedAdeAgentProcesses({ logger: getActiveContext().logger }))
-        .catch((error: unknown) => {
-          getActiveContext().logger.warn("agent_process_orphan_recovery_failed", {
-            error: error instanceof Error ? error.message : String(error),
-          });
-        });
       void import("./services/processes/brainOrphanSweeper")
         .then(({ sweepBrainOrphanProcesses }) => sweepBrainOrphanProcesses({ logger: getActiveContext().logger }))
         .catch((error: unknown) => {

@@ -1,13 +1,11 @@
-import { execFile } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import type { Logger } from "../logging/logger";
-import { execFileOffThread, offThreadSpawnEnabled } from "../shared/offThreadSpawn";
-import { isPathInside } from "../shared/pathCompare";
-import { killWindowsProcessTreeAsync, windowsPowerShellCommand } from "../shared/processExecution";
+import { execFileAuto } from "../shared/offThreadSpawn";
+import { isPathInside, pathComparisonKey, pathsEqual, stripExtendedLengthPrefix } from "../shared/pathCompare";
+import { killWindowsProcessTreeAsync, signalProcessGroup, windowsPowerShellCommand } from "../shared/processExecution";
 import { processIsAlive, terminateOrphanProcess } from "../shared/processOrphans";
-import { signalProcessGroup } from "../shared/childProcessTree";
 
 /**
  * Cross-platform process-tree reaper for a lane folder that is being deleted,
@@ -64,9 +62,12 @@ export type LaneFolderReaperDeps = {
 
 const DEFAULT_REAP_GRACE_MS = 600;
 const PROCESS_LIST_TIMEOUT_MS = 10_000;
+const WINDOWS_PROCESS_LIST_TIMEOUT_MS = 30_000;
+const LINUX_PROC_SCAN_CONCURRENCY = 32;
 
 function resolveForPlatform(targetPath: string, platform: NodeJS.Platform): string {
-  return platform === "win32" ? path.win32.resolve(targetPath) : path.resolve(targetPath);
+  const cleaned = stripExtendedLengthPrefix(targetPath, platform);
+  return platform === "win32" ? path.win32.resolve(cleaned) : path.resolve(cleaned);
 }
 
 function isUnsafeFolderTarget(folderPath: string, platform: NodeJS.Platform = process.platform): boolean {
@@ -74,11 +75,22 @@ function isUnsafeFolderTarget(folderPath: string, platform: NodeJS.Platform = pr
   if (!trimmed) return true;
   const resolved = resolveForPlatform(trimmed, platform);
   const parent = platform === "win32" ? path.win32.dirname(resolved) : path.dirname(resolved);
-  if (parent === resolved) return true; // filesystem root
+  if (pathsEqual(parent, resolved, platform)) return true; // filesystem root
+  if (platform !== "win32" && (pathsEqual(resolved, "/tmp", platform) || pathsEqual(resolved, "/private/tmp", platform))) {
+    return true;
+  }
   if (platform === process.platform) {
-    const home = path.resolve(os.homedir());
-    const tmp = path.resolve(os.tmpdir());
-    if (resolved === home || resolved === tmp) return true;
+    const protectedDirs = new Set<string>([os.homedir(), os.tmpdir()]);
+    for (const base of [...protectedDirs]) {
+      try {
+        protectedDirs.add(fs.realpathSync(base));
+      } catch {
+        // ignore unresolvable home/tmp realpath
+      }
+    }
+    for (const dir of protectedDirs) {
+      if (pathsEqual(resolved, dir, platform)) return true;
+    }
   }
   return false;
 }
@@ -89,10 +101,26 @@ function isUnsafeFolderTarget(folderPath: string, platform: NodeJS.Platform = pr
  */
 export function isDaexHostProcessCommand(command: string): boolean {
   const normalized = command.replace(/\\/g, "/");
+  // macOS desktop `.app` bundle
   if (/\/(?:ADE|DAEX)(?: Beta| Alpha)?\.app\/Contents\/MacOS\/(?:ADE|DAEX)(?: Beta| Alpha)?\b/.test(normalized)) {
     return true;
   }
-  if (/(?:^|[\s"/])(?:ade|daex)(?:\.exe)?["']?\s+serve\b/i.test(normalized)) {
+  // Windows desktop executable
+  if (/(?:^|[\s"'/])(?:ADE|DAEX)(?: Beta| Alpha)?\.exe(?:["'\s]|$)/i.test(normalized)) {
+    return true;
+  }
+  // Linux AppImage mount or binary
+  if (/\.mount_(?:ADE|DAEX)[A-Za-z0-9._-]*\//i.test(normalized)) {
+    return true;
+  }
+  if (/(?:^|[\s"'/])(?:ADE|DAEX)(?:-[A-Za-z0-9._-]+)?\.AppImage(?:["'\s]|$)/i.test(normalized)) {
+    return true;
+  }
+  // DAEX/ADE brain `serve` daemon (SEA binary, wrapper shim, or built/dev CLI entry)
+  if (/(?:^|[\s"'/])(?:ade|daex)(?:\.exe|\.cmd)?["']?\s+["']?serve["']?(?:\s|$)/i.test(normalized)) {
+    return true;
+  }
+  if (/(?:^|[\s"'/])ade-cli\/(?:dist\/cli\.(?:cjs|mjs|js)|src\/cli\.ts|bin\/(?:ade|daex)(?:\.cmd)?)["']?\s+["']?serve["']?(?:\s|$)/i.test(normalized)) {
     return true;
   }
   return false;
@@ -110,9 +138,9 @@ export function commandReferencesFolder(
   if (!command || !folderPath) return false;
   const normFolder = resolveForPlatform(folderPath, platform).replace(/\\/g, "/").replace(/\/+$/, "");
   if (!normFolder) return false;
-  const normCommand = command.replace(/\\/g, "/");
-  const hay = platform === "win32" ? normCommand.toLowerCase() : normCommand;
-  const needle = platform === "win32" ? normFolder.toLowerCase() : normFolder;
+  const normCommand = command.replace(/\\\\\?\\/g, "").replace(/\\/g, "/");
+  const hay = pathComparisonKey(normCommand, platform);
+  const needle = pathComparisonKey(normFolder, platform);
 
   let index = hay.indexOf(needle);
   while (index >= 0) {
@@ -189,34 +217,55 @@ export function parseWindowsCimProcessRows(stdout: string): SystemProcessInfo[] 
   return rows;
 }
 
-function execFileStdout(
+async function runProcessQuery(
   command: string,
-  args: string[],
+  args: readonly string[],
   options: { timeoutMs?: number; allowNonZeroStdout?: boolean } = {},
 ): Promise<string> {
   const timeoutMs = options.timeoutMs ?? PROCESS_LIST_TIMEOUT_MS;
-  const allowNonZeroStdout = options.allowNonZeroStdout === true;
-  if (offThreadSpawnEnabled()) {
-    return execFileOffThread(command, args, { timeoutMs, maxBuffer: 50 * 1024 * 1024 })
-      .then((result) => {
-        if (result.timedOut || result.exitCode === null) return "";
-        if (!result.error && result.exitCode === 0) return result.stdout;
-        return allowNonZeroStdout && result.stdout ? result.stdout : "";
-      });
-  }
-  return new Promise((resolve) => {
-    execFile(
-      command,
-      args,
-      { encoding: "utf8", windowsHide: true, timeout: timeoutMs, maxBuffer: 50 * 1024 * 1024 },
-      (error, stdout) => {
-        if (!error) return resolve(String(stdout ?? ""));
-        const err = error as NodeJS.ErrnoException & { killed?: boolean; signal?: NodeJS.Signals | null };
-        if (err.killed || err.signal) return resolve("");
-        resolve(allowNonZeroStdout && stdout ? String(stdout) : "");
-      },
-    );
+  const result = await execFileAuto(command, args, {
+    timeoutMs,
+    maxBuffer: 50 * 1024 * 1024,
   });
+  if (result.timedOut) {
+    throw result.error ?? new Error(`${command} timed out after ${timeoutMs} ms`);
+  }
+  if (result.error) {
+    throw result.error;
+  }
+  if (result.exitCode !== 0) {
+    if (options.allowNonZeroStdout && result.stdout) return result.stdout;
+    throw new Error(`${command} exited with code ${result.exitCode ?? "null"}`);
+  }
+  return result.stdout;
+}
+
+/**
+ * Verifies on Windows that `pid` is owned by the current Windows user SID and
+ * returns its live process record, or `null` if it exited or belongs to another
+ * account. Runs one single-PID CIM call rather than invoking `GetOwner` across
+ * every OS process during the initial scan.
+ */
+export async function queryOwnedWindowsProcess(
+  pid: number,
+  platform: NodeJS.Platform = process.platform,
+): Promise<SystemProcessInfo | null> {
+  if (platform !== "win32" || !Number.isInteger(pid) || pid <= 0) return null;
+  const script = `$me = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value; `
+    + `$p = Get-CimInstance Win32_Process -Filter "ProcessId = ${pid}" -ErrorAction SilentlyContinue; `
+    + `if ($p) { `
+    + `$o = Invoke-CimMethod -InputObject $p -MethodName GetOwnerSid -ErrorAction SilentlyContinue; `
+    + `if ($o -and $o.Sid -eq $me) { `
+    + `$exe = ($p.ExecutablePath -replace '[\\r\\n\\t]+', ' '); `
+    + `$cmd = ($p.CommandLine -replace '[\\r\\n\\t]+', ' '); `
+    + `"$($p.ProcessId)\`t$($p.ParentProcessId)\`t$exe\`t$cmd" `
+    + `} }`;
+  const stdout = await runProcessQuery(
+    windowsPowerShellCommand(platform),
+    ["-NoProfile", "-NonInteractive", "-Command", script],
+    { timeoutMs: PROCESS_LIST_TIMEOUT_MS },
+  );
+  return parseWindowsCimProcessRows(stdout).find((row) => row.pid === pid) ?? null;
 }
 
 async function listLinuxProcProcesses(currentUid: number | null): Promise<SystemProcessInfo[]> {
@@ -226,45 +275,55 @@ async function listLinuxProcProcesses(currentUid: number | null): Promise<System
   } catch {
     return [];
   }
-  const out: SystemProcessInfo[] = [];
-  await Promise.all(entries.map(async (entry) => {
-    if (!/^\d+$/.test(entry)) return;
+  const pids: number[] = [];
+  for (const entry of entries) {
+    if (!/^\d+$/.test(entry)) continue;
     const pid = Number.parseInt(entry, 10);
-    if (!Number.isInteger(pid) || pid <= 1) return;
-    const procDir = `/proc/${pid}`;
-    try {
-      if (currentUid !== null) {
-        const stat = await fs.promises.stat(procDir);
-        if (stat.uid !== currentUid) return;
+    if (Number.isInteger(pid) && pid > 1) pids.push(pid);
+  }
+  const out: SystemProcessInfo[] = [];
+  let cursor = 0;
+  const workerCount = Math.min(LINUX_PROC_SCAN_CONCURRENCY, pids.length);
+  await Promise.all(Array.from({ length: workerCount }, async () => {
+    for (;;) {
+      const idx = cursor++;
+      if (idx >= pids.length) return;
+      const pid = pids[idx]!;
+      const procDir = `/proc/${pid}`;
+      try {
+        if (currentUid !== null) {
+          const stat = await fs.promises.stat(procDir);
+          if (stat.uid !== currentUid) continue;
+        }
+        const [statText, cmdBuf, cwd] = await Promise.all([
+          fs.promises.readFile(`${procDir}/stat`, "utf8").catch(() => ""),
+          fs.promises.readFile(`${procDir}/cmdline`).catch(() => null),
+          fs.promises.readlink(`${procDir}/cwd`).catch(() => null),
+        ]);
+        if (!statText) continue;
+        // `/proc/<pid>/stat` wraps comm in parentheses (which can contain spaces
+        // or parens), so parse after the LAST `)`.
+        const rparen = statText.lastIndexOf(")");
+        if (rparen < 0) continue;
+        const fields = statText.slice(rparen + 2).trim().split(/\s+/);
+        // fields[0]=state, fields[1]=ppid, fields[2]=pgrp
+        const ppid = Number.parseInt(fields[1] ?? "", 10);
+        const pgid = Number.parseInt(fields[2] ?? "", 10);
+        if (!Number.isInteger(ppid) || !Number.isInteger(pgid)) continue;
+        const command = cmdBuf
+          ? cmdBuf.toString("utf8").replace(/\0+/g, " ").trim()
+          : "";
+        out.push({
+          pid,
+          ppid,
+          pgid,
+          ...(currentUid !== null ? { uid: currentUid } : {}),
+          cwd,
+          command,
+        });
+      } catch {
+        // Process exited while scanning.
       }
-      const [statText, cmdBuf, cwd] = await Promise.all([
-        fs.promises.readFile(`${procDir}/stat`, "utf8").catch(() => ""),
-        fs.promises.readFile(`${procDir}/cmdline`).catch(() => null),
-        fs.promises.readlink(`${procDir}/cwd`).catch(() => null),
-      ]);
-      if (!statText) return;
-      // `/proc/<pid>/stat` wraps comm in parentheses (which can contain spaces
-      // or parens), so parse after the LAST `)`.
-      const rparen = statText.lastIndexOf(")");
-      if (rparen < 0) return;
-      const fields = statText.slice(rparen + 2).trim().split(/\s+/);
-      // fields[0]=state, fields[1]=ppid, fields[2]=pgrp
-      const ppid = Number.parseInt(fields[1] ?? "", 10);
-      const pgid = Number.parseInt(fields[2] ?? "", 10);
-      if (!Number.isInteger(ppid) || !Number.isInteger(pgid)) return;
-      const command = cmdBuf
-        ? cmdBuf.toString("utf8").replace(/\0+/g, " ").trim()
-        : "";
-      out.push({
-        pid,
-        ppid,
-        pgid,
-        ...(currentUid !== null ? { uid: currentUid } : {}),
-        cwd,
-        command,
-      });
-    } catch {
-      // Process exited while scanning.
     }
   }));
   return out;
@@ -279,19 +338,23 @@ export async function listSystemProcesses(
   currentUid: number | null = typeof process.getuid === "function" ? process.getuid() : null,
 ): Promise<SystemProcessInfo[]> {
   if (platform === "win32") {
-    const script = "$me = $env:USERNAME; Get-CimInstance Win32_Process -ErrorAction SilentlyContinue"
-      + " | Where-Object { $o = Invoke-CimMethod -InputObject $_ -MethodName GetOwner -ErrorAction SilentlyContinue; $o -and $o.User -ieq $me }"
-      + " | ForEach-Object { \"$($_.ProcessId)`t$($_.ParentProcessId)`t$($_.ExecutablePath)`t$($_.CommandLine)\" }";
-    const stdout = await execFileStdout(
+    // Query only lightweight CIM properties without per-process `GetOwner` RPCs
+    // (which exceed 10 s on busy hosts). Candidate ownership is verified by
+    // `queryOwnedWindowsProcess` before any signal is sent.
+    const script = "Get-CimInstance Win32_Process -Property ProcessId,ParentProcessId,ExecutablePath,CommandLine -ErrorAction Stop"
+      + " | Where-Object { $_.CommandLine -or $_.ExecutablePath }"
+      + " | ForEach-Object { $exe = ($_.ExecutablePath -replace '[\\r\\n\\t]+', ' '); $cmd = ($_.CommandLine -replace '[\\r\\n\\t]+', ' '); \"$($_.ProcessId)`t$($_.ParentProcessId)`t$exe`t$cmd\" }";
+    const stdout = await runProcessQuery(
       windowsPowerShellCommand(platform),
       ["-NoProfile", "-NonInteractive", "-Command", script],
+      { timeoutMs: WINDOWS_PROCESS_LIST_TIMEOUT_MS },
     );
     return parseWindowsCimProcessRows(stdout);
   }
   if (platform === "linux") {
     const procRows = await listLinuxProcProcesses(currentUid);
     if (procRows.length > 0) return procRows;
-    const psOut = await execFileStdout("ps", ["-eww", "-o", "uid=,pid=,ppid=,pgid=,args="]);
+    const psOut = await runProcessQuery("ps", ["-eww", "-o", "uid=,pid=,ppid=,pgid=,args="]);
     return parsePosixPsRows(psOut)
       .filter((row) => currentUid === null || row.uid === currentUid)
       .map((row) => ({ ...row, cwd: null }));
@@ -299,8 +362,8 @@ export async function listSystemProcesses(
   // macOS: run `ps` and `lsof -F pfn -d cwd` in parallel. `lsof` commonly
   // exits 1 on permission warnings while still printing valid cwd records.
   const [psOut, lsofOut] = await Promise.all([
-    execFileStdout("ps", ["-axww", "-o", "uid=,pid=,ppid=,pgid=,command="]),
-    execFileStdout("lsof", ["-F", "pfn", "-d", "cwd"], { allowNonZeroStdout: true }),
+    runProcessQuery("ps", ["-axww", "-o", "uid=,pid=,ppid=,pgid=,command="]),
+    runProcessQuery("lsof", ["-F", "pfn", "-d", "cwd"], { allowNonZeroStdout: true }).catch(() => ""),
   ]);
   const cwds = parseLsofCwdOutput(lsofOut);
   return parsePosixPsRows(psOut)
@@ -358,7 +421,7 @@ export function selectLaneFolderProcesses(
       const stat = fs.lstatSync(folderPath);
       if (stat.isSymbolicLink()) return [];
       const real = fs.realpathSync(folderPath);
-      if (!isUnsafeFolderTarget(real, platform) && !targetFolders.includes(real)) {
+      if (!isUnsafeFolderTarget(real, platform) && !targetFolders.some((dir) => pathsEqual(dir, real, platform))) {
         targetFolders.push(real);
       }
     } catch {
@@ -374,7 +437,7 @@ export function selectLaneFolderProcesses(
 
     // On Linux, a deleted cwd appears in `/proc/<pid>/cwd` with a trailing ` (deleted)`.
     const cleanCwd = row.cwd ? row.cwd.replace(/\s+\(deleted\)$/, "") : null;
-    if (cleanCwd && targetFolders.some((dir) => isPathInside(cleanCwd, dir))) {
+    if (cleanCwd && targetFolders.some((dir) => isPathInside(cleanCwd, dir, platform))) {
       matches.push({
         pid: row.pid,
         ppid: row.ppid,
@@ -408,6 +471,121 @@ function killQuietly(pid: number, signal: NodeJS.Signals): void {
   }
 }
 
+export type TerminableProcessTarget = {
+  pid: number;
+  ppid: number;
+  pgid: number;
+  command: string;
+};
+
+/**
+ * Shared termination engine for both the lane-folder reaper and the brain
+ * orphan sweeper. Orders group leaders first, protects any process group shared
+ * with self/ancestors/DAEX host processes, re-confirms every PID before each
+ * kill pass (defeating PID reuse), and uses targeted single-PID Windows SID
+ * verification when running against the live OS.
+ */
+export async function terminateMatchedProcesses<T extends TerminableProcessTarget>(args: {
+  targets: readonly T[];
+  rows: readonly SystemProcessInfo[];
+  platform: NodeJS.Platform;
+  selfPid: number;
+  graceMs: number;
+  isAlive?: (pid: number) => boolean;
+  waitMs?: (ms: number) => Promise<void>;
+  kill?: (pid: number, signal: NodeJS.Signals) => void;
+  killTree?: (pid: number) => boolean | Promise<boolean>;
+  confirm: (target: T) => Promise<boolean>;
+  logger?: Pick<Logger, "info" | "warn">;
+  logPrefix: string;
+  onOutcome?: (target: T, outcome: "exited" | "skipped" | "survived") => void;
+}): Promise<{ stoppedPids: number[]; failedPids: number[]; skippedPids: number[] }> {
+  const { targets, rows, platform, selfPid, graceMs } = args;
+  if (targets.length === 0) {
+    return { stoppedPids: [], failedPids: [], skippedPids: [] };
+  }
+
+  const protectedPids = buildProtectedPidSet(rows, selfPid);
+  // Track which process groups contain any protected/host process so we never
+  // send a group signal `-pgid` to a shared group.
+  const unsafeGroups = new Set<number>();
+  for (const row of rows) {
+    if (row.pgid > 1 && (protectedPids.has(row.pid) || isDaexHostProcessCommand(row.command))) {
+      unsafeGroups.add(row.pgid);
+    }
+  }
+
+  const isAlive = args.isAlive ?? processIsAlive;
+  const waitMs = args.waitMs ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
+  const kill = args.kill ?? killQuietly;
+  const killTree = args.killTree ?? ((pid: number) => killWindowsProcessTreeAsync(pid));
+
+  const stoppedPids: number[] = [];
+  const failedPids: number[] = [];
+  const skippedPids: number[] = [];
+
+  // Terminate group leaders first so group kills take their children together.
+  const ordered = [...targets].sort((a, b) => {
+    const aLeader = a.pgid > 1 && a.pgid === a.pid ? 0 : 1;
+    const bLeader = b.pgid > 1 && b.pgid === b.pid ? 0 : 1;
+    return aLeader - bLeader;
+  });
+
+  for (const target of ordered) {
+    if (!isAlive(target.pid)) {
+      stoppedPids.push(target.pid);
+      args.onOutcome?.(target, "exited");
+      continue;
+    }
+    const useGroup = platform !== "win32"
+      && target.pgid > 1
+      && target.pgid === target.pid
+      && !unsafeGroups.has(target.pgid);
+
+    const confirmSafe = async (): Promise<boolean> => {
+      try {
+        return await args.confirm(target);
+      } catch (error) {
+        args.logger?.warn(`${args.logPrefix}.confirm_failed`, {
+          pid: target.pid,
+          error: error instanceof Error ? error.message : String(error),
+        });
+        return false;
+      }
+    };
+
+    const outcome = await terminateOrphanProcess(target.pid, {
+      platform,
+      graceMs,
+      isAlive,
+      waitMs,
+      confirm: confirmSafe,
+      kill: (pid, signal) => {
+        if (useGroup) {
+          try {
+            signalProcessGroup(target.pgid, signal, kill);
+            return;
+          } catch {
+            // Fall back to direct pid signal.
+          }
+        }
+        kill(pid, signal);
+      },
+      killTree,
+    });
+    if (outcome === "exited") {
+      stoppedPids.push(target.pid);
+    } else if (outcome === "skipped") {
+      skippedPids.push(target.pid);
+    } else {
+      failedPids.push(target.pid);
+    }
+    args.onOutcome?.(target, outcome);
+  }
+
+  return { stoppedPids, failedPids, skippedPids };
+}
+
 /**
  * Finds and terminates every process running inside `folderPath` (on macOS,
  * Linux, and Windows). Safe against self/ancestors/DAEX host processes and
@@ -429,6 +607,7 @@ export async function reapLaneFolderProcesses(
     return { folderPath, dryRun, matched: [], stoppedPids: [], failedPids: [], skippedPids: [] };
   }
 
+  const usesDefaultListing = deps.listProcesses == null;
   const listProcesses = deps.listProcesses ?? (() => listSystemProcesses(platform, currentUid));
   let rows: SystemProcessInfo[];
   try {
@@ -441,88 +620,35 @@ export async function reapLaneFolderProcesses(
     return { folderPath, dryRun, matched: [], stoppedPids: [], failedPids: [], skippedPids: [] };
   }
 
-  const protectedPids = buildProtectedPidSet(rows, selfPid);
   const matched = selectLaneFolderProcesses(rows, folderPath, { platform, selfPid, currentUid });
   if (dryRun || matched.length === 0) {
     return { folderPath, dryRun, matched, stoppedPids: [], failedPids: [], skippedPids: [] };
   }
 
-  // Track which process groups contain any protected/host process so we never
-  // send a group signal `-pgid` to a shared group.
-  const unsafeGroups = new Set<number>();
-  for (const row of rows) {
-    if (row.pgid > 1 && (protectedPids.has(row.pid) || isDaexHostProcessCommand(row.command))) {
-      unsafeGroups.add(row.pgid);
-    }
-  }
-
-  const isAlive = deps.isAlive ?? processIsAlive;
-  const waitMs = deps.waitMs ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
-  const kill = deps.kill ?? killQuietly;
-  const killTree = deps.killTree ?? ((pid: number) => killWindowsProcessTreeAsync(pid));
-
-  const stoppedPids: number[] = [];
-  const failedPids: number[] = [];
-  const skippedPids: number[] = [];
-  const signaledGroups = new Set<number>();
-
-  // Terminate group leaders first so group kills take their children together.
-  const ordered = [...matched].sort((a, b) => {
-    const aLeader = a.pgid > 1 && a.pgid === a.pid ? 0 : 1;
-    const bLeader = b.pgid > 1 && b.pgid === b.pid ? 0 : 1;
-    return aLeader - bLeader;
-  });
-
-  for (const target of ordered) {
-    if (!isAlive(target.pid)) {
-      stoppedPids.push(target.pid);
-      continue;
-    }
-    const useGroup = platform !== "win32"
-      && target.pgid > 1
-      && target.pgid === target.pid
-      && !unsafeGroups.has(target.pgid);
-    if (platform !== "win32" && target.pgid > 1 && signaledGroups.has(target.pgid) && !isAlive(target.pid)) {
-      stoppedPids.push(target.pid);
-      continue;
-    }
-    const confirmStillMatches = async (): Promise<boolean> => {
-      try {
-        const freshRows = await listProcesses();
-        const freshMatches = selectLaneFolderProcesses(freshRows, folderPath, { platform, selfPid, currentUid });
-        return freshMatches.some((row) => row.pid === target.pid && row.command === target.command);
-      } catch {
-        return false;
+  const { stoppedPids, failedPids, skippedPids } = await terminateMatchedProcesses({
+    targets: matched,
+    rows,
+    platform,
+    selfPid,
+    graceMs,
+    isAlive: deps.isAlive,
+    waitMs: deps.waitMs,
+    kill: deps.kill,
+    killTree: deps.killTree,
+    logger: deps.logger,
+    logPrefix: "lane.folder_process_reap",
+    confirm: async (target) => {
+      if (platform === "win32" && usesDefaultListing) {
+        const owned = await queryOwnedWindowsProcess(target.pid, platform);
+        if (!owned || owned.command !== target.command) return false;
+        return selectLaneFolderProcesses([owned], folderPath, { platform, selfPid, currentUid })
+          .some((row) => row.pid === target.pid && row.command === target.command);
       }
-    };
-    const outcome = await terminateOrphanProcess(target.pid, {
-      platform,
-      graceMs,
-      isAlive,
-      waitMs,
-      confirm: confirmStillMatches,
-      kill: (pid, signal) => {
-        if (useGroup) {
-          try {
-            signalProcessGroup(target.pgid, signal, (p, s) => kill(p, s as NodeJS.Signals));
-            signaledGroups.add(target.pgid);
-            return;
-          } catch {
-            // Fall back to direct pid signal.
-          }
-        }
-        kill(pid, signal);
-      },
-      killTree,
-    });
-    if (outcome === "exited") {
-      stoppedPids.push(target.pid);
-    } else if (outcome === "skipped") {
-      skippedPids.push(target.pid);
-    } else {
-      failedPids.push(target.pid);
-    }
-  }
+      const freshRows = await listProcesses();
+      const freshMatches = selectLaneFolderProcesses(freshRows, folderPath, { platform, selfPid, currentUid });
+      return freshMatches.some((row) => row.pid === target.pid && row.command === target.command);
+    },
+  });
 
   if (stoppedPids.length > 0 || failedPids.length > 0) {
     deps.logger?.info("lane.folder_processes_reaped", {

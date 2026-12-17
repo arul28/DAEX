@@ -382,6 +382,30 @@ export function killWindowsProcessTreeAsync(
   });
 }
 
+/**
+ * POSIX `kill(-pid, signal)` for the process group `pid` leads.
+ *
+ * `-1` is not a group: `kill(-1, …)` signals every process this user may
+ * signal — the desktop, the brain, every agent, every terminal — and `-0` is
+ * the caller's own group. A pid of 1 or 0 only reaches here from a test fake,
+ * a stale ledger, or a parse bug, and each of those has ended every process
+ * the developer owned elsewhere. So a pid below 2 (or not an integer) is
+ * refused with the same ESRCH a group that already exited throws, which every
+ * caller already handles by falling back to signalling the pid itself.
+ */
+export function signalProcessGroup<S extends NodeJS.Signals | 0>(
+  pid: number,
+  signal: S,
+  kill: (pid: number, signal: S) => unknown = process.kill.bind(process),
+): void {
+  if (!Number.isInteger(pid) || pid < 2) {
+    const error = new Error(`Refusing to signal process group ${pid}`) as NodeJS.ErrnoException;
+    error.code = "ESRCH";
+    throw error;
+  }
+  kill(-pid, signal);
+}
+
 function killChildDirectly(child: Pick<ChildProcess, "kill">, signal: NodeJS.Signals): boolean {
   try {
     return child.kill(signal);
@@ -427,19 +451,40 @@ export function terminateProcessTree(
     return (offThreadKillTree as (sig: NodeJS.Signals) => boolean).call(child, signal);
   }
   const pid = child.pid ?? null;
-  if (typeof pid === "number" && Number.isInteger(pid) && pid >= 2) {
+  if (typeof pid === "number") {
     try {
-      process.kill(-pid, signal);
+      signalProcessGroup(pid, signal);
       return true;
     } catch {
       // Child may not lead its own process group; fall back to direct child kill.
     }
   }
-  try {
-    return child.kill(signal);
-  } catch {
-    return false;
+  return killChildDirectly(child, signal);
+}
+
+/**
+ * Synchronous process-tree kill for `process.once("exit")` hooks, where async
+ * kills cannot complete before Node terminates.
+ */
+export function terminateProcessTreeSync(
+  child: Pick<ChildProcess, "kill" | "pid" | "exitCode" | "signalCode">,
+  signal: NodeJS.Signals = "SIGKILL",
+): boolean {
+  if ((child.exitCode ?? null) !== null || (child.signalCode ?? null) !== null) return false;
+  if (process.platform === "win32") {
+    const treeKilled = typeof child.pid === "number" ? killWindowsProcessTree(child.pid) : false;
+    return killChildDirectly(child, signal) || treeKilled;
   }
+  const pid = child.pid ?? null;
+  if (typeof pid === "number") {
+    try {
+      signalProcessGroup(pid, signal);
+      return true;
+    } catch {
+      // Fall back to direct child kill.
+    }
+  }
+  return killChildDirectly(child, signal);
 }
 
 /**

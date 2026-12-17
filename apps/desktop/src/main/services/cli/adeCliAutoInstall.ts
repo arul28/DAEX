@@ -3,7 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import type { Logger } from "../logging/logger";
 import { isPathInside, pathsEqual } from "../shared/pathCompare";
-import { resolveDefaultAdeHome } from "../../../shared/adeDirNames";
+import { defaultHomeSpellings } from "../../../shared/adeDirNames";
 import type { AdeCliAutoInstall, GlobalState } from "../state/globalState";
 import { runningAppImagePath } from "../native/runningAppImage";
 import type { createAdeCliService } from "./adeCliService";
@@ -157,8 +157,10 @@ function isIsolatedOrScratchLaunch(
   if (env.ADE_DEV_TEST_MACHINE === "1" || env.DAEX_DEV_TEST_MACHINE === "1") return true;
   const customHome = (env.ADE_HOME ?? env.DAEX_HOME ?? "").trim();
   if (customHome) {
-    const defaultHome = resolveDefaultAdeHome(os.homedir());
-    if (!pathsEqual(path.resolve(customHome), path.resolve(defaultHome))) {
+    const channel = env.ADE_PACKAGE_CHANNEL?.trim().toLowerCase() || null;
+    const defaultSpellings = defaultHomeSpellings(channel, os.homedir());
+    const resolvedCustom = path.resolve(customHome);
+    if (!defaultSpellings.some((spelling) => pathsEqual(resolvedCustom, path.resolve(spelling), platform))) {
       return true;
     }
   }
@@ -173,7 +175,7 @@ function isIsolatedOrScratchLaunch(
         const appBundlePath = appMatch[1]!;
         const systemApps = "/Applications";
         const userApps = path.join(os.homedir(), "Applications");
-        if (!isPathInside(appBundlePath, systemApps) && !isPathInside(appBundlePath, userApps)) {
+        if (!isPathInside(appBundlePath, systemApps, platform) && !isPathInside(appBundlePath, userApps, platform)) {
           return true;
         }
       }
@@ -201,10 +203,15 @@ async function attemptAdeCliAutoInstall(
 
   const repairRequested = args.repairRequestPath != null && fs.existsSync(args.repairRequestPath);
   const appImage = runningAppImagePath(env);
+  let cachedStatus: Awaited<ReturnType<AdeCliAutoInstallArgs["adeCli"]["getStatus"]>> | null = null;
+  const readStatus = async () => {
+    cachedStatus ??= await args.adeCli.getStatus();
+    return cachedStatus;
+  };
   let staleAppImageShim = false;
   let foreignChannelShim = false;
   if (appImage != null || platform === "win32") {
-    const { terminalCommandPath, installTargetPath, bundledBinDir, installAvailable } = await args.adeCli.getStatus();
+    const { terminalCommandPath, installTargetPath, bundledBinDir, installAvailable } = await readStatus();
     if (isIsolatedOrScratchLaunch(env, bundledBinDir, platform)) return "disabled";
     if (appImage != null) {
       // Another `ade` first on PATH is the user's choice; installing would reorder it.
@@ -233,7 +240,7 @@ async function attemptAdeCliAutoInstall(
   };
   const completedAt = (args.now ?? (() => new Date()))().toISOString();
 
-  const status = await args.adeCli.getStatus();
+  const status = await readStatus();
   if (isIsolatedOrScratchLaunch(env, status.bundledBinDir, platform)) {
     args.logger.debug("ade_cli.auto_install_skipped", {
       command: status.command,

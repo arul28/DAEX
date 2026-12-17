@@ -33,8 +33,8 @@ import { StringDecoder } from "node:string_decoder";
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import type { Logger } from "../../logging/logger";
 import { offThreadSpawnEnabled, spawnOffThread } from "../../shared/offThreadSpawn";
-import { killWindowsProcessTree, resolveCliSpawnInvocation } from "../../shared/processExecution";
-import { getErrorMessage, signalChildProcessTree, terminateChildProcessTree } from "../../shared/utils";
+import { resolveCliSpawnInvocation, terminateProcessTreeSync } from "../../shared/processExecution";
+import { getErrorMessage, terminateChildProcessTree } from "../../shared/utils";
 import {
   ACP_METHOD,
   ACP_PROTOCOL_VERSION,
@@ -428,13 +428,7 @@ export function createAcpConnection(args: CreateAcpConnectionArgs): AcpConnectio
 
   const killSyncNow = () => {
     if (exited) return;
-    if ((child.exitCode ?? null) !== null || (child.signalCode ?? null) !== null) return;
-    if (process.platform === "win32") {
-      if (typeof child.pid === "number") killWindowsProcessTree(child.pid);
-      try { child.kill("SIGKILL"); } catch { /* ignore */ }
-      return;
-    }
-    signalChildProcessTree(child, "SIGKILL");
+    terminateProcessTreeSync(child, "SIGKILL");
   };
   const unregisterLive = args.spawnOverride ? () => undefined : registerLiveAcpConnection({ killSync: killSyncNow });
 

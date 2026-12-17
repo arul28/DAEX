@@ -320,18 +320,22 @@ const openCodeProcesses: OpenCodeProcessController = {
         console.error("opencode.kill_process_tree_taskkill_failed", detail);
       });
     }
-    // Unix: kill the whole process group (OpenCode spawns detached), then fall
-    // back to direct-child pkill + pid kill, escalating to SIGKILL if it survives.
+    // Unix: kill the whole process group (OpenCode spawns detached); only fall
+    // back to direct-child pkill + pid kill when group signaling fails,
+    // escalating to SIGKILL if it survives.
     const signalTree = (sig: NodeJS.Signals): boolean => {
-      let signaled = false;
       try {
         signalProcessGroup(pid, sig);
-        signaled = true;
+        return true;
       } catch {
         // Not a group leader (or no permission); fall through to child-walk.
       }
+      let signaled = false;
       try {
-        spawnSync("pkill", [sig === "SIGKILL" ? "-KILL" : "-TERM", "-P", String(pid)], { windowsHide: true });
+        spawnSync("pkill", [sig === "SIGKILL" ? "-KILL" : "-TERM", "-P", String(pid)], {
+          windowsHide: true,
+          timeout: 2_000,
+        });
       } catch {
         // pkill may be unavailable; ignore.
       }
@@ -461,19 +465,11 @@ function pickOpenCodeListenerPid(
 }
 
 export function terminateOpenCodeServerProcesses(proc: ChildProcess, listenerPid: number | null): void {
-  const listenerHandled = listenerPid !== null && openCodeProcesses.isProcessAlive(listenerPid);
-  if (listenerHandled) {
-    if (process.platform === "win32") {
-      void openCodeProcesses.killProcessTree(listenerPid);
-    } else {
-      openCodeProcesses.killProcess(listenerPid, "SIGTERM");
-    }
-  }
-
-  // When the listener PID matches the spawned child PID, the kill above already
-  // signalled it -- do not double-kill the same process.
-  if (listenerHandled && listenerPid === proc.pid) {
-    return;
+  // Always let `stopChildProcess(proc)` handle `proc` (with full process-group
+  // signaling and SIGKILL escalation). Only separately tear down `listenerPid`
+  // when a wrapper spawned a distinct listener process.
+  if (listenerPid !== null && listenerPid !== proc.pid && openCodeProcesses.isProcessAlive(listenerPid)) {
+    void openCodeProcesses.killProcessTree(listenerPid);
   }
 
   stopChildProcess(proc);

@@ -107,7 +107,12 @@ export function sweepLaneDeletingTrash(parentDir: string, logger: Logger): Promi
     keep: gitAdminDirStillExists,
     removeInBackground: (trashPath) => {
       void reapLaneFolderProcesses(trashPath, { logger })
-        .catch(() => undefined)
+        .catch((error) => {
+          logger.warn("lane.delete.trash_process_reap_failed", {
+            trashPath,
+            error: error instanceof Error ? error.message : String(error),
+          });
+        })
         .finally(() => removeLaneTrashInBackground(trashPath, logger));
     },
   });

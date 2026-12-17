@@ -5,6 +5,7 @@ import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { terminateProcessTree } from "../shared/processExecution";
 import {
+  isDaexHostProcessCommand,
   listSystemProcesses,
   parseLsofCwdOutput,
   parseWindowsCimProcessRows,
@@ -13,7 +14,8 @@ import {
   type SystemProcessInfo,
 } from "./laneFolderProcessReaper";
 import {
-  extractWorktreeRoot,
+  extractWorktreeRootFromCommand,
+  extractWorktreeRootFromPath,
   selectBrainOrphanCandidates,
   sweepBrainOrphanProcesses,
 } from "./brainOrphanSweeper";
@@ -239,10 +241,14 @@ describe("process leak ownership, lane reaper, and orphan sweeper", () => {
       { pid: 1007, ppid: 1, pgid: 1007, cwd: "/tmp", command: "Chrome --user-data-dir=/tmp/ade-agent-tmp/400-antigravity-a1b2c3d4/chrome" },
       // Dead ADE owner ade-agent-tmp (MUST be touched)
       { pid: 1008, ppid: 1009, pgid: 1009, cwd: "/tmp", command: "Chrome --user-data-dir=/tmp/ade-agent-tmp/99999-antigravity-a1b2c3d4/chrome" },
+      // Interactive shell command inspecting a dead ade-agent-tmp path (must NOT be touched)
+      { pid: 1010, ppid: 400, pgid: 1010, cwd: "/repo", command: "ls -la /tmp/ade-agent-tmp/99999-antigravity-a1b2c3d4" },
     ];
 
     const existingPaths = new Set([
+      "/repo/.ade/worktrees",
       "/repo/.ade/worktrees/live-lane-11223344",
+      "/tmp",
       "/tmp/ade-test-home-aY9PKF",
       "/tmp/exists",
     ]);
@@ -271,17 +277,40 @@ describe("process leak ownership, lane reaper, and orphan sweeper", () => {
       '4242\t9999\tC:\\Program Files\\nodejs\\node.exe\t"C:\\Program Files\\nodejs\\node.exe" C:\\repo\\.ade\\worktrees\\.old.ade-deleting-12345678\\server.js\r\n',
     );
     expect(selectLaneFolderProcesses(winRows, "C:\\repo\\.ade\\worktrees\\.old.ade-deleting-12345678", { platform: "win32", selfPid: 100 }).map((m) => m.pid)).toEqual([4242]);
-    expect(extractWorktreeRoot("C:\\repo\\.ade\\worktrees\\.old.ade-deleting-12345678\\apps")).toEqual({
+    // Quoted executable + unquoted worktree path on Windows must parse cleanly without leading space/quote corruption.
+    expect(extractWorktreeRootFromCommand(
+      '"C:\\Program Files\\nodejs\\node.exe" C:\\repo\\.ade\\worktrees\\live-lane-11223344\\server.js',
+      "win32",
+    )).toEqual({
+      root: "C:/repo/.ade/worktrees/live-lane-11223344",
+      entryName: "live-lane-11223344",
+      isDeletingTrash: false,
+    });
+    expect(extractWorktreeRootFromCommand("C:\\repo\\.ade\\worktrees\\.old.ade-deleting-12345678\\apps", "win32")).toEqual({
       root: "C:/repo/.ade/worktrees/.old.ade-deleting-12345678",
       entryName: ".old.ade-deleting-12345678",
       isDeletingTrash: true,
     });
     // Full cwd paths containing spaces must keep their full prefix so live lanes are never marked deleted.
-    expect(extractWorktreeRoot("/Users/a/My Project/.ade/worktrees/live-lane-11223344/apps", { isFullPath: true })).toEqual({
+    expect(extractWorktreeRootFromPath("/Users/a/My Project/.ade/worktrees/live-lane-11223344/apps", "darwin")).toEqual({
       root: "/Users/a/My Project/.ade/worktrees/live-lane-11223344",
       entryName: "live-lane-11223344",
       isDeletingTrash: false,
     });
+    // Linux deleted subdirectory (`dist (deleted)`) inside a LIVE worktree must NOT trigger deletion reaping.
+    const linuxLiveSubdir = selectBrainOrphanCandidates(
+      [{ pid: 2001, ppid: 1, pgid: 2001, cwd: "/repo/.ade/worktrees/live-lane-11223344/dist (deleted)", command: "node vite" }],
+      {
+        platform: "linux",
+        selfPid: 500,
+        isAlive: () => false,
+        pathExists: (p) => p === "/repo/.ade/worktrees/live-lane-11223344",
+      },
+    );
+    expect(linuxLiveSubdir).toEqual([]);
+    // DAEX host protection covers Windows desktop binaries and bundled brain serve processes.
+    expect(isDaexHostProcessCommand('"C:\\Program Files\\DAEX\\DAEX.exe" --type=renderer')).toBe(true);
+    expect(isDaexHostProcessCommand('"C:\\Program Files\\nodejs\\node.exe" "C:\\app\\ade-cli\\dist\\cli.cjs" "serve"')).toBe(true);
   });
 
   it("runAdeCliAutoInstall refuses to clobber global ~/.local/bin/daex from a scratch smoke-test .app or custom ADE_HOME", async () => {
@@ -335,5 +364,28 @@ describe("process leak ownership, lane reaper, and orphan sweeper", () => {
     });
     expect(outcomeCustomHome).toBe("disabled");
     expect(installCalled).toBe(false);
+
+    // Default Alpha home (`~/.daex-alpha`) with `ADE_PACKAGE_CHANNEL=alpha` is NOT treated as isolated.
+    const alphaHome = path.join(os.homedir(), ".daex-alpha");
+    const outcomeAlphaDefault = await runAdeCliAutoInstall({
+      adeCli: {
+        getStatus: async () => ({
+          command: "ade-alpha",
+          terminalInstalled: true,
+          terminalCommandPath: "/Users/test/.local/bin/ade-alpha",
+          installAvailable: true,
+          installTargetPath: "/Users/test/.local/bin/ade-alpha",
+          bundledBinDir: "/Applications/ADE Alpha.app/Contents/Resources/ade-cli/bin",
+        } as never),
+        installForUser: async () => ({ ok: true, message: "installed", status: {} as never }),
+      },
+      logger: fakeLogger,
+      readState: () => ({} as never),
+      writeState: () => {},
+      appVersion: "1.2.147",
+      platform: "darwin",
+      env: { ADE_HOME: alphaHome, ADE_PACKAGE_CHANNEL: "alpha" },
+    });
+    expect(outcomeAlphaDefault).toBe("already-available");
   });
 });

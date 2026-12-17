@@ -4,7 +4,7 @@ import net from "node:net";
 import path from "node:path";
 import type { Logger } from "../logging/logger";
 import { getPathEnvValue, setPathEnvValue } from "../ai/cliExecutableResolver";
-import { killWindowsProcessTree, terminateProcessTreeAsync } from "../shared/processExecution";
+import { signalProcessGroup, terminateProcessTreeAsync, terminateProcessTreeSync } from "../shared/processExecution";
 import { resolveExpoNodeRuntime, type ExpoNodeRuntime } from "./expoNodeRuntime";
 
 /**
@@ -220,7 +220,7 @@ function signalTree(child: ChildProcess, signal: NodeJS.Signals): Promise<boolea
     return terminateProcessTreeAsync(child, signal);
   }
   try {
-    process.kill(-child.pid, signal);
+    signalProcessGroup(child.pid, signal);
   } catch {
     try {
       child.kill(signal);
@@ -234,7 +234,7 @@ function signalTree(child: ChildProcess, signal: NodeJS.Signals): Promise<boolea
 function killGroupLeftovers(child: ChildProcess): void {
   if (process.platform === "win32" || typeof child.pid !== "number") return;
   try {
-    process.kill(-child.pid, "SIGKILL");
+    signalProcessGroup(child.pid, "SIGKILL");
   } catch {
     // group already empty
   }
@@ -265,21 +265,7 @@ function expoMetroIdleMs(env: NodeJS.ProcessEnv = process.env): number {
 
 /** Synchronous best-effort kill for `process.once("exit")`, where async kills cannot run. */
 function signalTreeSync(child: ChildProcess, signal: NodeJS.Signals): void {
-  if (child.exitCode !== null || child.signalCode !== null) return;
-  if (process.platform === "win32") {
-    if (typeof child.pid === "number") killWindowsProcessTree(child.pid);
-    try { child.kill(signal); } catch { /* already gone */ }
-    return;
-  }
-  if (typeof child.pid === "number" && Number.isInteger(child.pid) && child.pid >= 2) {
-    try {
-      process.kill(-child.pid, signal);
-      return;
-    } catch {
-      // fall back to direct kill
-    }
-  }
-  try { child.kill(signal); } catch { /* already gone */ }
+  terminateProcessTreeSync(child, signal);
 }
 
 type Running = { server: ExpoMetroServer; child: ChildProcess; idleTimer: NodeJS.Timeout | null };

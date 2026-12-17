@@ -5931,6 +5931,48 @@ export function createLaneService({
       });
   };
 
+  const evictAndReapLaneFolderProcesses = async (
+    laneId: string,
+    worktreePath: string | null | undefined,
+    reason: string,
+    logPrefix: "lane.archive" | "lane.delete" | "lane.reclaim",
+  ): Promise<void> => {
+    if (!worktreePath) return;
+    const normalizedTarget = normAbs(worktreePath);
+    if (protectedRootPaths.has(normalizedTarget) || protectedRootPaths.has(canonicalPath(normalizedTarget))) {
+      return;
+    }
+    // Never reap processes in a worktree still shared with another active lane.
+    const otherActiveLanes = db.all<{ worktree_path: string }>(
+      "select worktree_path from lanes where project_id = ? and id != ? and status != 'archived'",
+      [projectId, laneId],
+    );
+    const sharedWithOtherActiveLane = otherActiveLanes.some((other) => {
+      if (!other.worktree_path) return false;
+      const otherNorm = normAbs(other.worktree_path);
+      return pathsEqual(otherNorm, normalizedTarget)
+        || pathsEqual(canonicalPath(otherNorm), canonicalPath(normalizedTarget));
+    });
+    if (sharedWithOtherActiveLane) return;
+
+    try {
+      acpSessionPool.evictForWorkspace(worktreePath, reason, { immediate: true });
+    } catch (error) {
+      logger.warn(`${logPrefix}.acp_evict_failed`, {
+        laneId,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+    try {
+      await reapLaneFolderProcesses(worktreePath, { logger });
+    } catch (error) {
+      logger.warn(`${logPrefix}.folder_process_reap_failed`, {
+        laneId,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  };
+
   /**
    * The archive itself: stop the lane's running work, run whatever the caller
    * wants done between that and the status write, then write the archived
@@ -5956,16 +5998,7 @@ export function createLaneService({
     await stopLaneRuntimeWork(laneId);
     await options.afterStopWork?.();
     if (row.lane_type !== "primary" && row.worktree_path) {
-      try {
-        acpSessionPool.evictForWorkspace(row.worktree_path, "lane archived", { immediate: true });
-      } catch (error) {
-        logger.warn("lane.archive.acp_evict_failed", { laneId, error: error instanceof Error ? error.message : String(error) });
-      }
-      try {
-        await reapLaneFolderProcesses(row.worktree_path, { logger });
-      } catch (error) {
-        logger.warn("lane.archive.folder_process_reap_failed", { laneId, error: error instanceof Error ? error.message : String(error) });
-      }
+      await evictAndReapLaneFolderProcesses(laneId, row.worktree_path, "lane archived", "lane.archive");
     }
 
     const now = new Date().toISOString();
@@ -6529,12 +6562,7 @@ export function createLaneService({
         await releaseOpenCodeLaneFolder(laneId, row.worktree_path);
         // Stop any remaining background servers, browsers, watchers or shells
         // running inside this lane folder before renaming or removing it.
-        try {
-          acpSessionPool.evictForWorkspace(row.worktree_path, "lane deleting", { immediate: true });
-          await reapLaneFolderProcesses(row.worktree_path, { logger });
-        } catch (error) {
-          logger.warn("lane.delete.folder_process_reap_failed", { laneId, error: error instanceof Error ? error.message : String(error) });
-        }
+        await evictAndReapLaneFolderProcesses(laneId, row.worktree_path, "lane deleting", "lane.delete");
       }
 
       // Brief grace period so kernel-level handle releases settle on macOS before
@@ -9585,10 +9613,7 @@ export function createLaneService({
             }
           }
           await releaseOpenCodeLaneFolder(args.laneId, normalizedWorktree);
-          acpSessionPool.evictForWorkspace(normalizedWorktree, "lane reclaiming", { immediate: true });
-          await reapLaneFolderProcesses(normalizedWorktree, { logger }).catch((error) => {
-            logger.warn("lane.reclaim.folder_process_reap_failed", { laneId: args.laneId, error: error instanceof Error ? error.message : String(error) });
-          });
+          await evictAndReapLaneFolderProcesses(args.laneId, normalizedWorktree, "lane reclaiming", "lane.reclaim");
 
           worktreeRemoved = !fs.existsSync(normalizedWorktree);
           if (!worktreeRemoved) {

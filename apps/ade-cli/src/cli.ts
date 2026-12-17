@@ -40309,16 +40309,28 @@ async function runServe(
   // Reap dead-owner orphans on startup and periodically in the background.
   void import("../../desktop/src/main/services/chat/cursorSdkWorkerOrphans")
     .then(({ recoverCursorSdkWorkerOrphans }) => recoverCursorSdkWorkerOrphans({ logger: headlessProjectLogger }))
-    .catch(() => {});
+    .catch((error) => {
+      headlessProjectLogger.warn("brain.startup.cursor_sdk_orphan_sweep_failed", {
+        error: error instanceof Error ? error.message : String(error),
+      });
+    });
   void import("../../desktop/src/main/services/opencode/openCodeServer")
     .then(({ recoverManagedOpenCodeOrphans }) => recoverManagedOpenCodeOrphans({ force: true, logger: headlessProjectLogger }))
-    .catch(() => {});
+    .catch((error) => {
+      headlessProjectLogger.warn("brain.startup.opencode_orphan_sweep_failed", {
+        error: error instanceof Error ? error.message : String(error),
+      });
+    });
   void import("../../desktop/src/main/services/processes/brainOrphanSweeper")
     .then(({ startPeriodicBrainOrphanSweeper }) => {
       if (serveShutdownStarted) return;
       stopBrainOrphanSweeper = startPeriodicBrainOrphanSweeper({ logger: headlessProjectLogger });
     })
-    .catch(() => {});
+    .catch((error) => {
+      headlessProjectLogger.warn("brain.startup.orphan_sweeper_start_failed", {
+        error: error instanceof Error ? error.message : String(error),
+      });
+    });
 
   const serviceCommand = resolveAdeServeCommand();
   const preparedServiceCommand = prepareMachineRuntimeDaemonCommand(serviceCommand);

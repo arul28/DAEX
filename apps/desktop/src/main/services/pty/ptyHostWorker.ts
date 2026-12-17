@@ -1,7 +1,7 @@
 import type { IPty, IWindowsPtyForkOptions } from "node-pty";
 import * as nodePty from "node-pty";
 import { execFile, spawnSync } from "node:child_process";
-import { processOutputToString, windowsTaskkillInvocation } from "../shared/processExecution";
+import { processOutputToString, signalProcessGroup, windowsTaskkillInvocation } from "../shared/processExecution";
 
 type SpawnMessage = {
   type: "spawn";
@@ -219,10 +219,10 @@ function disposePty(ptyId: string, signal?: string, { sync = false }: { sync?: b
   ptys.delete(ptyId);
   flow.delete(ptyId);
   if (process.platform !== "win32" || !(pty.pid > 0)) {
-    if (process.platform !== "win32" && Number.isInteger(pty.pid) && pty.pid >= 2) {
+    if (process.platform !== "win32" && typeof pty.pid === "number") {
       const sig = (signal as NodeJS.Signals | undefined) ?? "SIGTERM";
       try {
-        process.kill(-pty.pid, sig);
+        signalProcessGroup(pty.pid, sig);
       } catch {
         // Group may already be gone or not led by pty.pid; killPtyAfterTree still runs.
       }

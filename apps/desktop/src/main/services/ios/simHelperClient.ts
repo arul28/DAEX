@@ -439,16 +439,26 @@ export function createSimHelperClient(options: SimHelperClientOptions): SimHelpe
       env: { ...process.env, LC_ALL: "en_US.UTF-8" },
     }));
 
-  const killActiveOnProcessExit = (): void => {
-    const active = child;
-    if (!active || active.exitCode != null || active.signalCode != null) return;
+  const forceKillHelperGroup = (active: ChildProcess): void => {
+    if (active.exitCode != null || active.signalCode != null) return;
+    // The helper is spawned `detached`, so it leads its own process group and
+    // any children it forked inherit it. Signal the group; fall back to the
+    // leader if the group is already gone.
     const pid = active.pid;
     try {
       if (pid != null) signalProcessGroup(pid, "SIGKILL");
       else active.kill("SIGKILL");
     } catch {
-      try { active.kill("SIGKILL"); } catch { /* already gone */ }
+      try {
+        active.kill("SIGKILL");
+      } catch {
+        // Already reaped.
+      }
     }
+  };
+
+  const killActiveOnProcessExit = (): void => {
+    if (child) forceKillHelperGroup(child);
   };
   let exitHookAttached = false;
   const attachExitHook = () => {
@@ -645,22 +655,7 @@ export function createSimHelperClient(options: SimHelperClientOptions): SimHelpe
       // Already gone; the kill below is the only path left.
     }
     const killTimer = setTimeout(() => {
-      if (active.exitCode == null && active.signalCode == null) {
-        // The helper is spawned `detached`, so it leads its own process group
-        // and any children it forked inherit it. Signal the group; fall back to
-        // the leader if the group is already gone.
-        const pid = active.pid;
-        try {
-          if (pid != null) signalProcessGroup(pid, "SIGKILL");
-          else active.kill("SIGKILL");
-        } catch {
-          try {
-            active.kill("SIGKILL");
-          } catch {
-            // Already reaped.
-          }
-        }
-      }
+      forceKillHelperGroup(active);
     }, GRACEFUL_SHUTDOWN_MS);
     killTimer.unref?.();
   }

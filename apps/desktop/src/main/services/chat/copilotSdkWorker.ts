@@ -18,8 +18,7 @@ import { loadCopilotSdk } from "../ai/copilotSdkLoader";
 import { BRAND } from "../../../shared/brand";
 import { copilotFusionTierOf } from "../../../shared/copilotAutoTier";
 import { withDaexEnvAliases } from "../../../shared/envAliases";
-import { processIsAlive, startParentDeathWatchdog } from "../shared/processOrphans";
-import { CURSOR_SDK_OWNER_POLL_MS, cursorSdkOwnerStillOwns, readCursorSdkOwnerPid } from "./cursorSdkWorkerGuards";
+import { installSdkWorkerShutdownGuards } from "./cursorSdkWorkerGuards";
 
 // The SDK starts the agent from this process's env: it carries every ADE_X
 // also as DAEX_X (envAliases.ts).
@@ -859,31 +858,12 @@ process.on("message", (raw: unknown) => {
   );
 });
 
-let workerExiting = false;
-function exitCopilotWorker(code: number): void {
-  if (workerExiting) return;
-  workerExiting = true;
-  settleWaiters();
-  const hardExit = setTimeout(() => process.exit(code), 5_000);
-  hardExit.unref?.();
-  void dispatch({ type: "dispose", requestId: "shutdown" }).finally(() => process.exit(code));
-}
-
-for (const signal of ["SIGINT", "SIGTERM"] as const) {
-  process.on(signal, () => exitCopilotWorker(0));
-}
-process.once("disconnect", () => exitCopilotWorker(0));
-const copilotOwnerPid = readCursorSdkOwnerPid(process.argv) ?? process.ppid;
-startParentDeathWatchdog({
-  parentPid: copilotOwnerPid,
-  intervalMs: CURSOR_SDK_OWNER_POLL_MS,
-  isAlive: (pid) => cursorSdkOwnerStillOwns({
-    ownerPid: pid,
-    proc: process,
-    platform: process.platform,
-    isAlive: processIsAlive,
-  }),
-  onParentGone: () => exitCopilotWorker(0),
+installSdkWorkerShutdownGuards({
+  onBeforeExit: () => settleWaiters(),
+  dispose: async () => {
+    await dispatch({ type: "dispose", requestId: "shutdown" });
+  },
+  deadlineMs: 5_000,
 });
 process.on("unhandledRejection", (reason) => { postLog("error", "Unhandled rejection in Copilot SDK worker", { error: reason instanceof Error ? reason.message : String(reason) }); process.exit(1); });
 process.on("uncaughtException", (error) => { postLog("error", "Uncaught exception in Copilot SDK worker", { error: error.message, stack: error.stack }); process.exit(1); });

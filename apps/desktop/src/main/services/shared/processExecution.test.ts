@@ -317,17 +317,30 @@ describe("terminateProcessTree", () => {
     setPlatform(originalPlatform);
   });
 
-  it("on non-Windows, forwards the signal to child.kill and returns its result", () => {
+  it("on non-Windows, signals the process group first and falls back to child.kill on ESRCH", () => {
     setPlatform("linux");
-    const child = fakeChild();
+    const killSpy = vi.spyOn(process, "kill").mockImplementationOnce(() => true as const);
+    const groupChild = fakeChild({ pid: 4242 });
+    expect(terminateProcessTree(groupChild, "SIGTERM")).toBe(true);
+    expect(killSpy).toHaveBeenCalledWith(-4242, "SIGTERM");
+    expect(groupChild.kill).not.toHaveBeenCalled();
 
-    expect(terminateProcessTree(child, "SIGTERM")).toBe(true);
-    expect(child.kill).toHaveBeenCalledWith("SIGTERM");
+    killSpy.mockImplementationOnce(() => {
+      throw Object.assign(new Error("ESRCH"), { code: "ESRCH" });
+    });
+    const directChild = fakeChild({ pid: 4243 });
+    expect(terminateProcessTree(directChild, "SIGTERM")).toBe(true);
+    expect(killSpy).toHaveBeenCalledWith(-4243, "SIGTERM");
+    expect(directChild.kill).toHaveBeenCalledWith("SIGTERM");
     expect(spawnSyncMock).not.toHaveBeenCalled();
+    killSpy.mockRestore();
   });
 
-  it("on non-Windows, returns false and does not throw when child.kill throws", () => {
+  it("on non-Windows, returns false and does not throw when group kill and child.kill throw", () => {
     setPlatform("linux");
+    const killSpy = vi.spyOn(process, "kill").mockImplementation(() => {
+      throw Object.assign(new Error("ESRCH"), { code: "ESRCH" });
+    });
     const child = fakeChild({
       kill: vi.fn(() => {
         throw new Error("ESRCH");
@@ -335,6 +348,7 @@ describe("terminateProcessTree", () => {
     });
 
     expect(terminateProcessTree(child, "SIGKILL")).toBe(false);
+    killSpy.mockRestore();
   });
 
   // A zero exit from taskkill means the kill was dispatched, not that every
