@@ -1108,10 +1108,12 @@ const ADE_ACTION_INPUT_CONTRACTS: AdeActionInputContractTable = {
     },
     handoffSession: {
       description:
-        "Hand a chat to a different model. \"brief\" writes a summary and starts a fresh thread (any lane in the project); "
-        + "\"fork\" carries the full transcript and must stay in the source lane. "
+        "Hand a chat to a different model or lane. \"brief\" writes a summary and starts a fresh thread; "
+        + "\"fork\" carries the full transcript (using the provider's native fork on the same provider and lane, "
+        + "or portable transcript replay when switching provider or lane). Both modes accept targetLaneId (any active lane in the project) "
+        + "and throughTurnId (cut off later turns on a chat). "
         + "The source may be an agent CLI session too: it hands off into a new chat, and an empty targetModelId keeps the CLI's model.",
-      input: "object { sourceSessionId: string, targetModelId: string, mode?: \"brief\" | \"fork\", targetLaneId?: string | null, handoffNote?: string | null, reasoningEffort?: string | null }",
+      input: "object { sourceSessionId: string, targetModelId: string, mode?: \"brief\" | \"fork\", targetLaneId?: string | null, throughTurnId?: string | null, handoffNote?: string | null, reasoningEffort?: string | null }",
       example: "daex actions run chat.handoffSession --input-json '{\"sourceSessionId\":\"chat-123\",\"targetModelId\":\"openai/gpt-5.6-sol\",\"mode\":\"brief\"}' --json",
     },
     startSideChat: {
@@ -1931,6 +1933,11 @@ const ADE_ACTION_INPUT_CONTRACTS: AdeActionInputContractTable = {
       input: "object { }",
       example: "daex actions run app_control.getSnapshot --input-json '{}' --json",
     },
+    settle: {
+      description: "Wait using an in-page MutationObserver, requestAnimationFrame, and pending fetch/XHR quiet detector until dynamic app content stabilizes.",
+      input: "object { sessionId?, quietMs?, timeoutMs?, ignoreNetwork?, observe?, includeScreenshot? }",
+      example: "daex actions run app_control.settle --input-json '{\"quietMs\":120,\"timeoutMs\":5000}' --json",
+    },
   },
   built_in_browser: {
     getStatus: {
@@ -1947,6 +1954,11 @@ const ADE_ACTION_INPUT_CONTRACTS: AdeActionInputContractTable = {
       description: "Read one browser session's recorded trace: navigations, console output, and network summary.",
       input: "object { sessionId: string }",
       example: "daex actions run built_in_browser.getTrace --input-json '{\"sessionId\":\"browser-1\"}' --json",
+    },
+    settle: {
+      description: "Wait using an in-page MutationObserver, requestAnimationFrame, and pending fetch/XHR quiet detector until dynamic page content stabilizes.",
+      input: "object { tabId?, quietMs?, timeoutMs?, ignoreNetwork?, observe?, includeScreenshot? }",
+      example: "daex actions run built_in_browser.settle --input-json '{\"quietMs\":120,\"timeoutMs\":5000}' --json",
     },
   },
   computer_use_artifacts: {

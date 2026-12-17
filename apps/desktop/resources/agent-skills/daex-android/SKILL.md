@@ -5,39 +5,31 @@ description: "Android app emulator (`daex android`): find/create lane emulator, 
 
 # DAEX Android development
 
-Always invoke `"$DAEX_CLI_PATH"` without `--socket`. Use only the lane's device. Never run a raw emulator, `avdmanager`, `adb kill-server`, `adb emu kill` or `adb reboot`. Scope read-only adb checks with `-s <serial>`. Use DAEX for input, lifecycle and proof. Never restart adb. Ask the person to resolve unauthorized devices. Never make a cloud computer.
+Always invoke `"$DAEX_CLI_PATH"` (PowerShell: `& "$env:DAEX_CLI_PATH"`, no `--socket`) on this lane's device only. Never run raw `emulator`, `avdmanager`, `adb kill-server`, `adb emu kill`, or `adb reboot` (read-only `adb -s <serial>` is fine). Never restart adb, accept SDK licences, delete files/caches for disk space, force disk checks, or create a cloud computer. Ask the user to resolve unauthorized devices or before `start --force`.
+
+## Golden Loop
+1. **Check & boot** (`status` → missing SDK: report `sdk status`; `none`: `device-create --profile medium_phone` or `device-attach`; `off`: `start`; then `launch --gradle` or `install --apk`).
+2. **Observe fast & verify context** (`snapshot --no-screenshot` or `--diff` — `frameSeq`-cached; fresh `--ref`, `--identifier`, `--label`, or `--text`/`--text-match`; points are device pixels).
+3. **Act or batch** (`tap-element`, `fill-element`, `scroll-to --direction`, `touch-path`, unified `batch`, or multi-step local `do "<clauses>"`).
+4. **Settle & verify** (`android settle`, `wait-for-element`, `assert-visible`, `foreground`, `app-state`, `effect:` — sent input proves only delivery).
+5. **Proof & cleanup** (`android frame` or `screenshot --out <path>` without `--caption` = scratch; `screenshot --caption "…"`, `record-start --label` / `record-stop`, `proof-bundle`; `--plain` for gameplay/animation timing; stop only your unused emulator).
 
 ```bash
 A="$DAEX_CLI_PATH"
-"$A" android status --text
-```
-
-In PowerShell, use `& "$env:DAEX_CLI_PATH"` for every command. Build only when ready.
-
-```powershell
-& "$env:DAEX_CLI_PATH" android status --text
-& "$env:DAEX_CLI_PATH" android launch --gradle --text
-```
-
-- Missing SDK or tools? Read `android sdk status` and report it. Only the user may accept licences, choose folders, install or cancel through Settings.
-- If no device, check `android devices --profiles` and use `android device-create --profile medium_phone` or `device-attach --avd <name>` for an available device. Use `device-detach` to detach.
-- When off use `android start`. Respect memory and disk refusals. Never delete files or caches to make room or use force for disk space. Stop only your own unused emulator with `android stop`. Ask before `start --force`. For disk growth, remote machines or a second device read `references/guide.md` first.
-- One agent drives. When sharing, coordinate `android lease --wait 300 --holder "<name>"`, renew and release by token. For a personal step use `android handoff --reason "…"`. On `human_hold_active` never retry or switch routes. Run `ui wait --text`, then observe again.
-
-## Build and verify
-
-```bash
-"$A" android launch --gradle --text
-"$A" android snapshot --text
-# daex android do "<goal>" — see references/guide.md
-# Guarded batch and snapshot --diff in references/guide.md
+"$A" android status --text && "$A" android launch --gradle --text
+"$A" android snapshot --no-screenshot --text
 "$A" android tap-element --label "Sign in" --text
 "$A" android fill-element --identifier email --value ada@example.com --text
-"$A" android wait-for-element --label Welcome --text
+"$A" android settle --quiet-ms 300 --text
 ```
 
-Use `install --apk <lane-path>`, `launch --package <name>`, `relaunch`, `foreground`, `app-state`, `apps`, `open-url`, `terminate` or `uninstall`. Prefer fresh `--ref`, `--identifier`, `--label` or `--text "…"`. Points are device pixels. Use `inspect`, `tap`, `swipe`, `type`, `button back` and `key tab`. Verify each change. A sent tap proves only delivery.
+One agent drives; when sharing coordinate with `android lease --wait 300 --holder "<name>"`. Hand off CAPTCHAs/logins via `android handoff --reason "…"`; on `human_hold_active` run `ui wait --text`, then re-snapshot (never retry or switch routes). Clear distractions with dismiss controls only before filing proof (**daex-proof-artifacts**).
 
-For gameplay, animation or timing checks, use `android record-start --plain` and verify the saved duration. The default demo can speed up small movements.
+## Read on demand (`references/`)
 
-Use `android frame` for scratch. Dismiss distractions only with controls that hide them. Never accept, upgrade, start a trial or delete to stage proof. Read **daex-proof-artifacts** before showing people `screenshot --caption "…"`, `record-start --label "…"` or `proof-bundle --caption "…" --package <name>`. Verify the final screen before `record-stop`. Stop only devices you started that no chat, viewer or recording still uses. See `references/guide.md` for logcat, tests, Compose previews, foldables, device sharing and errors.
+| Topic | File |
+|---|---|
+| `status` states, SDK rules, `device-create`/`start`/`stop`, `--gradle`/`--apk`, extra devices, leases, handoffs, remote machines | `references/lifecycle-and-sdk.md` |
+| `snapshot --no-screenshot`, `frame`, `settle`, `touch-path`, `scroll-to --direction`, `type --allow-unfocused`, `inspect`, `log`, `settings` | `references/targeting-and-gestures.md` |
+| Unified `batch` (steps & multi-point `touchPath`), compact `--diff`/`--full`, multi-step local `do`, `--plain` | `references/batch-and-speed.md` |
+| Scratch vs proof (`--out` vs `--caption`), auto-recording, foldables, Compose previews, `test`, error codes | `references/proof-and-troubleshooting.md` |

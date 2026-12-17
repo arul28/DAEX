@@ -530,38 +530,61 @@ function hasDecodedFrame(canvas: HTMLCanvasElement): boolean {
  * machine's simulator: the agent starts it, and the tool only shows it.
  */
 function WorkIosTool(props: WorkToolPanelProps) {
-  const { toolContext } = props;
+  const { laneId, runtimePin, toolContext } = props;
+  const mountScope = useWorkToolMountScope(runtimePin);
+  // Registered for the pane's own lane whichever target is chosen (local, Cloud
+  // iPhone, Remote Mac, StartOn, or PickMachine), so `daex apple show` for this
+  // chat always finds the tool on screen with the matching workSurfaceKey.
+  const mountRef = useWorkSurfaceMountRef<HTMLDivElement>(laneId ? workSurfaceKey("ios", mountScope, laneId) : null);
   const driverChat = useDriverChat(props);
   // The ADE Cloud iPhone (`ios@cloud`): the account's phone, driven through the chat's brain.
-  if (props.deviceMachines.ios?.isCloudIphone) return <CloudIphonePanel pin={props.runtimePin} sessionId={props.panelSessionId ?? null} laneId={props.laneId ?? null} />;
+  if (props.deviceMachines.ios?.isCloudIphone) {
+    return (
+      <NativePanelFrame frameRef={mountRef}>
+        <CloudIphonePanel pin={props.runtimePin} sessionId={props.panelSessionId ?? null} laneId={props.laneId ?? null} />
+      </NativePanelFrame>
+    );
+  }
   const target = chosenRemoteTarget(props, "ios");
-  if (target && !target.use) return <StartOn {...props} kind="ios" machine={target.machine} />;
+  if (target && !target.use) {
+    return (
+      <NativePanelFrame frameRef={mountRef}>
+        <StartOn {...props} kind="ios" machine={target.machine} />
+      </NativePanelFrame>
+    );
+  }
   if (!target && !toolContext.supportsIosSimulator) {
-    return <PickMachine kind="ios" {...props} />;
+    return (
+      <NativePanelFrame frameRef={mountRef}>
+        <PickMachine kind="ios" {...props} />
+      </NativePanelFrame>
+    );
   }
   return (
-    <RemoteOrLaneTool
-      use={target?.use ?? null}
-      testId="ios-target-switcher"
-      renderLane={() => <WorkIosDevice {...props} driverChat={driverChat} />}
-      renderRemote={(use, remotePin) => (
-        <RemoteWorkSimulator
-          key={`${remotePin.key}:${use.workCopyLaneId}`}
-          use={use}
-          remotePin={remotePin}
-          renderNone={target ? () => <StartOn {...props} kind="ios" machine={target.machine} /> : undefined}
-          renderDevice={() => (
-            <WorkIosDevice
-              {...props}
-              laneId={use.workCopyLaneId}
-              laneRoot={null}
-              runtimePin={remotePin}
-              driverChat={driverChat}
-            />
-          )}
-        />
-      )}
-    />
+    <NativePanelFrame frameRef={mountRef}>
+      <RemoteOrLaneTool
+        use={target?.use ?? null}
+        testId="ios-target-switcher"
+        renderLane={() => <WorkIosDevice {...props} driverChat={driverChat} />}
+        renderRemote={(use, remotePin) => (
+          <RemoteWorkSimulator
+            key={`${remotePin.key}:${use.workCopyLaneId}`}
+            use={use}
+            remotePin={remotePin}
+            renderNone={target ? () => <StartOn {...props} kind="ios" machine={target.machine} /> : undefined}
+            renderDevice={() => (
+              <WorkIosDevice
+                {...props}
+                laneId={use.workCopyLaneId}
+                laneRoot={null}
+                runtimePin={remotePin}
+                driverChat={driverChat}
+              />
+            )}
+          />
+        )}
+      />
+    </NativePanelFrame>
   );
 }
 
@@ -671,9 +694,6 @@ function WorkIosDevice({
     releaseAppleMiniPlayerHandoverHold();
   });
 
-  // `ade apple show` answers "shown" only once this is on screen.
-  const mountRef = useWorkSurfaceMountRef<HTMLDivElement>(laneId ? workSurfaceKey("ios", mountScope, laneId) : null);
-
   useLayoutEffect(() => {
     if (!laneId) return undefined;
     retakeAppleMiniPlayer();
@@ -700,26 +720,22 @@ function WorkIosDevice({
   if (!laneId) return <NoLaneEmptyLine />;
   // Deliberately NOT `padded`. The Apple pane fills its host: the tools pane's
   // 12px gutter and scroll container turned the device back into the drawer
-  // this rebuild replaced.
+  // this rebuild replaced. `WorkIosTool` wraps this in `NativePanelFrame` with
+  // the lane's hoisted `mountRef`.
   return (
-    <NativePanelFrame frameRef={mountRef}>
-      {/* `contents`, so this ref holder generates no box at all and the pane
-          stays the flex child it was — the node exists only to be queried for
-          the decoder canvas during the unmount above. */}
-      <div ref={holdPaneNode} className="contents">
-        <AppleDevicePane
-          key={`work-ios:${mountScope}`}
-          sessionId={panelSessionId}
-          laneId={laneId}
-          runtimePin={runtimePin}
-          projectRoot={laneRoot}
-          ignoreChatOwnership
-          driverChat={driverChat}
-          onAddContext={canInsertContext ? onAddIosContext : undefined}
-          onInsertDraft={canInsertContext ? onInsertDraft : undefined}
-        />
-      </div>
-    </NativePanelFrame>
+    <div ref={holdPaneNode} className="contents">
+      <AppleDevicePane
+        key={`work-ios:${mountScope}`}
+        sessionId={panelSessionId}
+        laneId={laneId}
+        runtimePin={runtimePin}
+        projectRoot={laneRoot}
+        ignoreChatOwnership
+        driverChat={driverChat}
+        onAddContext={canInsertContext ? onAddIosContext : undefined}
+        onInsertDraft={canInsertContext ? onInsertDraft : undefined}
+      />
+    </div>
   );
 }
 

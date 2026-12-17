@@ -1,4 +1,4 @@
-import type { DeeplinkTarget } from "../../../shared/deeplinks";
+import { deeplinkNamesItsPlace, type DeeplinkTarget } from "../../../shared/deeplinks";
 import { THIS_MACHINE_ID } from "../../../shared/machineIdentity";
 import { navigateToAppTarget, openAdeDeeplink } from "../../lib/openExternal";
 import { rootAppStoreApi } from "../../state/appStore";
@@ -53,6 +53,21 @@ export function openChatDeeplinkTarget(
   /** `rootPath`: the chat's project root on its machine, when the surface knows it. */
   scope: Pick<ChatRuntimeScope, "laneId" | "pin"> & { rootPath?: string | null },
 ): void {
+  // A file deeplink inside a chat belongs to that chat's lane and machine when
+  // it names no other lane; if it explicitly names a different lane, let App.tsx
+  // resolve the owning machine via otherMachineIdForLane instead of forcing it
+  // onto this chat's pin.
+  if (target.kind === "file") {
+    const namesOtherLane = Boolean(target.laneId && target.laneId !== scope.laneId);
+    navigateToAppTarget({
+      kind: "file",
+      path: target.path,
+      line: target.line ?? null,
+      laneId: target.laneId ?? scope.laneId ?? null,
+      ...(namesOtherLane ? {} : { machineId: chatMachineId(scope), filesPin: scope.pin ?? null }),
+    });
+    return;
+  }
   // A bare SHA in a reply names no lane. It is a commit of the lane this chat
   // works in, on the machine this chat runs on. Without that, the click has
   // nothing to open and shows the "lives on another machine" modal.
@@ -61,6 +76,13 @@ export function openChatDeeplinkTarget(
     return;
   }
   if (target.kind === "session") {
+    // A link that says where the chat lives (its computer and project) opens
+    // it there: dropping that would leave only this window's own lists to
+    // search, and a chat in a project only another computer has is not in them.
+    if (deeplinkNamesItsPlace(target)) {
+      openAdeDeeplink(url);
+      return;
+    }
     // The link names a chat, not this chat's lane; the app finds its lane and
     // machine itself (local first, then every connected machine).
     navigateToAppTarget({ kind: "chat", sessionId: target.sessionId });

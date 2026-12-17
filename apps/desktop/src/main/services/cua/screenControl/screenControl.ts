@@ -72,25 +72,34 @@ export function createScreenControl(deps: ScreenControlDeps) {
   /** The Scouts' chats that had a turn or a pick here, to their Scout. */
   const chats = new Map<string, BotId>();
   let phase: ScreenControlPhase | null = null;
+  let reviewLabel: string | null = null;
   let disposed = false;
 
   /** The native processes, and what their border says. The co-pilot service does not know that it is watched. */
   const startNative: StartCopilotNative = async (handlers) => {
     const native = await (deps.startNative ?? startCopilotNative)(handlers);
     phase = null;
+    reviewLabel = null;
     return {
       folder: native.folder,
       brake: (command) => native.brake(command),
       stage: (command) => {
         native.stage(command);
+        if (command.type === "countdown" && typeof command.label === "string") {
+          reviewLabel = command.label;
+          noteAll();
+          return;
+        }
         if (command.type !== "border") return;
         phase = PHASE_OF_BORDER[String(command.state)] ?? null;
+        if (phase !== "review") reviewLabel = null;
         noteAll();
       },
       ask: (command, timeoutMs) => native.ask(command, timeoutMs),
       dispose: () => {
         native.dispose();
         phase = null;
+        reviewLabel = null;
         noteAll();
       },
     } satisfies CopilotNative;
@@ -109,11 +118,19 @@ export function createScreenControl(deps: ScreenControlDeps) {
   function state(botId: BotId, chat: string | null): ScreenControlState {
     const session = chat ? inner.status({ chatSessionId: chat }) : null;
     const running = session?.mine ? session.mode as ScreenControlActiveMode | null : null;
+    const held = session?.heldByPerson === true;
+    const activePhase: ScreenControlPhase | null = held
+      ? "takeover"
+      : running
+        ? (phase === "takeover" ? "watching" : phase ?? "watching")
+        : null;
     return {
       supported,
       choice: pickOf(botId),
       session: running,
-      phase: running ? (session?.heldByPerson ? "takeover" : phase === "takeover" ? "watching" : phase ?? "watching") : null,
+      phase: activePhase,
+      heldByPerson: held,
+      reviewLabel: activePhase === "review" ? (session?.pendingReview?.label ?? reviewLabel) : null,
       problem: problems.get(botId) ?? null,
       modes,
     };
@@ -312,7 +329,7 @@ export function createScreenControl(deps: ScreenControlDeps) {
       tell({ botId, state: state(botId, chat), ...(turnedOn ? { turnedOn } : {}) });
       if (!chat) return state(botId, null);
       chats.set(chat, botId);
-      if (mode === "off") inner.stop({ chatSessionId: chat });
+      if (mode === "off") inner.stop({ chatSessionId: chat }, { person: true });
       else {
         noteSessionInputOrigin(chat, input.inputOrigin);
         // A switch waits for the step in progress. A quieter pick ends that
@@ -322,6 +339,17 @@ export function createScreenControl(deps: ScreenControlDeps) {
         // The pill answers now; the session follows, and says so itself.
         void apply(botId, chat, true);
       }
+      note(chat);
+      return state(botId, chat);
+    },
+
+    /** Explicit Allow or Cancel from the Scout popout or bar during a pending review. */
+    reviewDecision(input: { botId: BotId; chatSessionId: string | null; decision: "allow" | "cancel"; id?: string | null }): ScreenControlState {
+      const { botId, chatSessionId: chat, decision, id } = input;
+      if (!supported) throw new CopilotError("copilot_unsupported_platform", `Screen control needs ${BRAND.NAME} on a Mac or on Windows.`);
+      if (!chat) return state(botId, null);
+      chats.set(chat, botId);
+      inner.reviewDecision({ chatSessionId: chat }, { decision, id });
       note(chat);
       return state(botId, chat);
     },

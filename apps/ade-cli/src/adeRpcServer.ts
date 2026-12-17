@@ -256,7 +256,8 @@ import {
 import { parseSessionInputOrigin } from "../../desktop/src/shared/sessionInputOrigin";
 import { isSyntheticCallerId } from "../../desktop/src/shared/syntheticCallerId";
 import { isRunningRemoteRun } from "./services/remoteMcp/remoteMcpRunner";
-import { hasDrawerOwner } from "../../desktop/src/shared/proofProvenance";
+import { hasDrawerOwner, PROOF_DUPLICATE_CODE } from "../../desktop/src/shared/proofProvenance";
+import { ProofDuplicateError } from "../../desktop/src/main/services/computerUse/proofFingerprint";
 import {
   ADE_CAPTURE_ACTIONS,
   createAdeCaptureRegistry,
@@ -3831,6 +3832,25 @@ function remoteCallerCapturesFor(runtime: AdeRuntime): RemoteCallerCaptures {
   return registry;
 }
 
+/** Paths from a capture action result that were already auto-filed in the proof drawer. */
+function alreadyFiledCapturePaths(result: Record<string, unknown>, filePaths: string[]): Set<string> {
+  const filed = new Set<string>();
+  const hasTopLevelProof = Boolean(asOptionalTrimmedString(result.proofArtifactId))
+    || (Array.isArray(result.proofArtifactIds) && result.proofArtifactIds.some((id) => Boolean(asOptionalTrimmedString(id))));
+  if (hasTopLevelProof) {
+    for (const filePath of filePaths) filed.add(filePath);
+    return filed;
+  }
+  if (Array.isArray(result.shots)) {
+    for (const shot of result.shots) {
+      if (!isRecord(shot)) continue;
+      const shotPath = asOptionalTrimmedString(shot.filePath);
+      if (shotPath && asOptionalTrimmedString(shot.proofArtifactId)) filed.add(shotPath);
+    }
+  }
+  return filed;
+}
+
 /** Remember the file a capture action just wrote. Never fails the action. */
 async function rememberCaptureActionResult(
   runtime: AdeRuntime,
@@ -3844,11 +3864,16 @@ async function rememberCaptureActionResult(
   const filePaths = capture.paths(result)
     .map((value) => asOptionalTrimmedString(value))
     .filter((value): value is string => value != null);
+  const alreadyFiled = alreadyFiledCapturePaths(result, filePaths);
   // Only the caller the action ran for may read these back: its own session.
   const foreignOwner = asOptionalTrimmedString(session?.identity.chatSessionId);
   const remoteOwner = foreignOwner && parseForeignCallerSessionId(foreignOwner) ? foreignOwner : null;
   for (const filePath of filePaths) {
     if (remoteOwner) remoteCallerCapturesFor(runtime).remember(filePath, remoteOwner);
+    // Do not register captures that were already auto-filed as proof: doing so
+    // would lift duplicate refusal on a subsequent `proof attach` and silently
+    // create a second duplicate proof row.
+    if (alreadyFiled.has(filePath)) continue;
     try {
       await captureRegistryFor(runtime).remember(filePath, capture.source);
     } catch (error) {
@@ -8686,6 +8711,19 @@ async function runTool(args: {
       const { connectionSignal: _callerSupplied, ...leaseArgs } = scopedObjectArgs;
       scopedObjectArgs = session.connectionSignal ? { ...leaseArgs, connectionSignal: session.connectionSignal } : leaseArgs;
     }
+    if ((domain === "ios_simulator" || domain === "android_emulator") && action === "screenshot" && !argsList && !hasScalarArg) {
+      // Scratch vs Proof: `screenshot --out <path>` without `--caption` (and
+      // without explicit `proof: true`) writes a scratch file instead of
+      // auto-filing a generic proof row. With `--caption` it files proof cleanly.
+      const hasOutPath = Boolean(
+        asOptionalTrimmedString(scopedObjectArgs.outPath)
+        || asOptionalTrimmedString(scopedObjectArgs.copyToCallerPath),
+      );
+      const hasCaption = Boolean(asOptionalTrimmedString(scopedObjectArgs.caption));
+      if (hasOutPath && !hasCaption && scopedObjectArgs.proof !== true && scopedObjectArgs.proof !== false) {
+        scopedObjectArgs = { ...scopedObjectArgs, proof: false };
+      }
+    }
     // Who makes a lane is the runtime's to say (`callerLaneCreator`); a value
     // the caller sent is replaced across every argument envelope (object args,
     // scalar `arg` object, or positional `argsList[0]`).
@@ -9938,7 +9976,7 @@ async function runTool(args: {
     if (displayId) commandArgs.push(`-D${displayId}`);
     commandArgs.push(artifactPath);
     await runLocalCommand("screencapture", commandArgs);
-    await captureRegistryFor(runtime).remember(artifactPath, "ade-capture");
+    if (!proof) await captureRegistryFor(runtime).remember(artifactPath, "ade-capture");
     return await ingestLocalComputerUseArtifact({
       sessionState: session,
       toolName: name,
@@ -9975,7 +10013,7 @@ async function runTool(args: {
     const recordedFrom = new Date().toISOString();
     await runLocalCommand("screencapture", commandArgs, { timeoutMs: (durationSec + 30) * 1_000 });
     const recordedTo = new Date().toISOString();
-    await captureRegistryFor(runtime).remember(artifactPath, "ade-recorder");
+    if (!proof) await captureRegistryFor(runtime).remember(artifactPath, "ade-recorder");
     return await ingestLocalComputerUseArtifact({
       sessionState: session,
       toolName: name,
@@ -11818,6 +11856,21 @@ export function createAdeRpcRequestHandler(args: {
         // the error it rebuilds has no stack of the brain's. Additive; older
         // callers ignore it.
         const frames = !expected && !movedAway && !(error instanceof JsonRpcError) ? brainStackFrames(error) : [];
+        const isDuplicateProof = error instanceof ProofDuplicateError
+          || (adeCode === PROOF_DUPLICATE_CODE && isRecord(error));
+        const duplicateExistingId = isDuplicateProof
+          ? (error instanceof ProofDuplicateError
+            ? error.existingArtifactId
+            : asOptionalTrimmedString((error as { existingArtifactId?: unknown }).existingArtifactId)
+              ?? (isRecord((error as { existing?: unknown }).existing)
+                ? asOptionalTrimmedString(((error as { existing?: Record<string, unknown> }).existing)?.artifactId)
+                : null))
+          : null;
+        const duplicateCite = isDuplicateProof
+          ? (error instanceof ProofDuplicateError
+            ? error.cite
+            : asOptionalTrimmedString((error as { cite?: unknown }).cite))
+          : null;
         return {
           ok: false,
           error: {
@@ -11831,6 +11884,10 @@ export function createAdeRpcRequestHandler(args: {
               sessionId: error.sessionId,
               destinationSessionId: error.targetSessionId,
               targetMachineName: error.targetMachineName,
+            } : {}),
+            ...(isDuplicateProof ? {
+              existingArtifactId: duplicateExistingId,
+              cite: duplicateCite,
             } : {}),
             ...(error instanceof JsonRpcError && error.data !== undefined
               ? { data: error.data }

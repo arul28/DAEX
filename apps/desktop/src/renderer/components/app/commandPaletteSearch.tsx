@@ -24,6 +24,7 @@ import {
 import { BranchIcon, LaneIcon } from "../ui/vcsIcons";
 import { clipCaption, PaletteIconTile } from "./commandPaletteMarks";
 import { usePaletteRowSelected, type PaletteSelection } from "./CommandPaletteRows";
+import type { OpenProjectBinding } from "../../../shared/types/core";
 import type {
   SearchDocKind,
   SearchMatchRange,
@@ -211,15 +212,20 @@ export function relativeFilePathForResult(
     : null;
 }
 
+/** Search hit augmented with the responding machine's binding when it isn't the tab's own copy. */
+export type UniversalSearchHit = SearchResultItem & {
+  sourcePin?: OpenProjectBinding;
+};
+
 export type EntitySection = {
   kind: SearchDocKind;
   label: string;
-  rows: SearchResultItem[];
+  rows: UniversalSearchHit[];
   total: number;
 };
 
 export type FlatEntity =
-  | { type: "result"; item: SearchResultItem }
+  | { type: "result"; item: UniversalSearchHit }
   | { type: "showMore"; kind: SearchDocKind; hiddenCount: number };
 
 export const SearchResultRow = React.memo(function SearchResultRow({
@@ -229,12 +235,12 @@ export const SearchResultRow = React.memo(function SearchResultRow({
   selection,
   onActivate,
 }: {
-  item: SearchResultItem;
+  item: UniversalSearchHit;
   query: string;
   index: number;
   /** The palette's highlight; the row re-renders only when it gains or loses it. */
   selection: PaletteSelection;
-  onActivate: (item: SearchResultItem) => void;
+  onActivate: (item: UniversalSearchHit) => void;
 }) {
   const isSelected = usePaletteRowSelected(selection, index);
   const time = relativeTimeCompact(item.updatedAt);
@@ -348,10 +354,10 @@ export type UseUniversalSearchResult = {
  * may be on another machine, so the label names the machine).
  */
 function withIndexedLaneName(
-  item: SearchResultItem,
+  item: UniversalSearchHit,
   byLaneId: ReadonlyMap<string, LaneMention>,
   byPr: ReadonlyMap<number, readonly LaneMention[]>,
-): SearchResultItem {
+): UniversalSearchHit {
   if (item.laneName || (byLaneId.size === 0 && byPr.size === 0)) return item;
   const own = item.laneId ? byLaneId.get(item.laneId) : undefined;
   if (own) return { ...item, laneName: own.laneName };
@@ -368,7 +374,7 @@ export function useUniversalSearch(
   /** Read the repository's copies while true (the palette is open), so the first query already knows them. */
   copiesActive: boolean = enabled,
 ): UseUniversalSearchResult {
-  const [results, setResults] = useState<SearchResultItem[] | null>(null);
+  const [results, setResults] = useState<UniversalSearchHit[] | null>(null);
   const [totalByKind, setTotalByKind] = useState<
     Partial<Record<SearchDocKind, number>>
   >({});
@@ -448,10 +454,11 @@ export function useUniversalSearch(
             return;
           }
           const seen = new Set<string>();
-          const mergedResults: SearchResultItem[] = [];
+          const mergedResults: UniversalSearchHit[] = [];
           const mergedTotals: Partial<Record<SearchDocKind, number>> = {};
           for (const entry of machineResults) {
             if (!entry.ok) continue;
+            const foreignPin = entry.pin.key !== tabPinKeyRef.current ? entry.pin : undefined;
             const machineTotals: Partial<Record<SearchDocKind, number>> = {};
             for (const result of entry.value) {
               // A client without project search (the web client) answers null.
@@ -461,7 +468,7 @@ export function useUniversalSearch(
                 const key = `${item.kind}:${item.id}`;
                 if (seen.has(key)) continue;
                 seen.add(key);
-                mergedResults.push(item);
+                mergedResults.push(foreignPin ? { ...item, sourcePin: foreignPin } : item);
               }
               for (const [kind, total] of Object.entries(result.totalByKind)) {
                 if (typeof total !== "number") continue;
@@ -499,7 +506,7 @@ export function useUniversalSearch(
     for (const mention of laneMentions.mentions) {
       if (!byLaneId.has(mention.laneId)) byLaneId.set(mention.laneId, mention);
     }
-    const byKind = new Map<SearchDocKind, SearchResultItem[]>();
+    const byKind = new Map<SearchDocKind, UniversalSearchHit[]>();
     for (const found of results) {
       const item = withIndexedLaneName(found, byLaneId, laneMentions.byPr);
       // Work owns chat/terminal result presentation. Keeping these rows in the

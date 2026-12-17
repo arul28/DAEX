@@ -182,7 +182,7 @@ import type {
   CloudKeptLaneRestorePreviewArgs,
   CloudKeptLaneRestoreRecord,
 } from "../shared/cloudKeptLaneRestore";
-import type { CloudLaneLaunchCallRequest, CloudLaneLaunchCallResult, CloudLaneLaunchMethod } from "../shared/cloudLaneLaunch";
+import type { CloudLaneLaunchAttachmentSource, CloudLaneLaunchCallRequest, CloudLaneLaunchCallResult, CloudLaneLaunchMethod } from "../shared/cloudLaneLaunch";
 import { normalizeGitRemoteIdentity } from "../shared/crossMachineHandoff";
 import {
   APP_CONTROL_FRAME_ALL_LANES,
@@ -681,6 +681,13 @@ import type {
   FilesListWorkspacesArgs,
   FilesOpenExternalPathArgs,
   FilesOpenExternalPathResult,
+  FilesAbortLocalSaveArgs,
+  FilesBeginLocalSaveArgs,
+  FilesBeginLocalSaveResult,
+  FilesFinishLocalSaveArgs,
+  FilesFinishLocalSaveResult,
+  FilesRevealLocalPathArgs,
+  FilesWriteLocalSaveChunkArgs,
   FilesQuickOpenArgs,
   FilesQuickOpenItem,
   FilesReadFileArgs,
@@ -3614,8 +3621,14 @@ async function callCloudLaneLaunch(
   method: CloudLaneLaunchMethod,
   args: unknown,
   source?: CloudLaneLaunchCallRequest["source"],
+  attachmentSources?: Record<string, CloudLaneLaunchAttachmentSource> | null,
 ): Promise<CloudLaneLaunchCallResult> {
-  const request: CloudLaneLaunchCallRequest = { method, args, ...(source !== undefined ? { source } : {}) };
+  const request: CloudLaneLaunchCallRequest = {
+    method,
+    args,
+    ...(source !== undefined ? { source } : {}),
+    ...(attachmentSources ? { attachmentSources } : {}),
+  };
   return (await ipcRenderer.invoke(IPC.cloudLaneLaunchCall, request)) as CloudLaneLaunchCallResult;
 }
 
@@ -3639,11 +3652,17 @@ async function callChatLaunchById<T>(
   action: string,
   args: { launchId: string },
   pin: OpenProjectBinding | null | undefined,
+  attachmentSources?: Record<string, CloudLaneLaunchAttachmentSource> | null,
 ): Promise<T> {
   const launchId = typeof args?.launchId === "string" ? args.launchId : "";
   if (!launchId || !runtimeOwnedLaunchIds.has(launchId) || cloudOwnedLaunchIds.has(launchId)) {
-    // A queued message's files are saved on the pin's machine: main fetches the ones not on this computer.
-    const owned = await callCloudLaneLaunch(method, args, method === "queueMessage" ? cloudLaneLaunchSource(pin) : undefined);
+    // A queued message's files are saved on the pin's machine (or held on this device): main materializes them.
+    const owned = await callCloudLaneLaunch(
+      method,
+      args,
+      method === "queueMessage" ? cloudLaneLaunchSource(pin) : undefined,
+      method === "queueMessage" ? attachmentSources : undefined,
+    );
     if (owned.owned) {
       rememberCloudLaunch(owned.result as ChatLaunchSnapshot | null);
       return owned.result as T;
@@ -5157,13 +5176,41 @@ function subscribeWorkToolShowRequests(
   pin?: OpenProjectBinding | null,
 ): () => void {
   if (!pin) return remoteWorkToolShowRequestFanout.subscribe(cb);
-  const removePinned = subscribePinnedProjectRuntimeEvents(
-    pin,
-    (payload) => toWrappedEvent<WorkToolShowRequest>(payload, WORK_TOOL_SHOW_REQUEST_EVENT),
-    cb,
-    "work tool show request",
-  );
-  return removePinned ?? remoteWorkToolShowRequestFanout.subscribe(cb);
+  // Follow `currentProjectBinding` transitions: while `pin` IS the window's
+  // active binding, share the window fanout; when the user switches to another
+  // project tab, swap seamlessly to a passive-keepalive pinned pump for `pin`
+  // so `daex apple show` / `daex ui show` never drops to `no_desktop`.
+  let mode: "fanout" | "pinned" | null = null;
+  let removeCurrent: (() => void) | null = null;
+  const reconcile = () => {
+    const wantMode = pin.key === currentProjectBinding?.key ? "fanout" : "pinned";
+    if (wantMode === mode) return;
+    removeCurrent?.();
+    removeCurrent = null;
+    mode = wantMode;
+    removeCurrent = wantMode === "fanout"
+      ? remoteWorkToolShowRequestFanout.subscribe(cb)
+      : startPinnedRuntimeEventPump({
+        pin,
+        label: "work tool show request",
+        suppressReplay: true,
+        passiveKeepalive: true,
+        dispatch: (event) => {
+          const payload = toWrappedEvent<WorkToolShowRequest>(event.payload, WORK_TOOL_SHOW_REQUEST_EVENT);
+          if (!payload) return;
+          cb(payload);
+        },
+      });
+  };
+  const onBindingChanged = () => reconcile();
+  projectBindingMutatedCallbacks.add(onBindingChanged);
+  reconcile();
+  return () => {
+    projectBindingMutatedCallbacks.delete(onBindingChanged);
+    removeCurrent?.();
+    removeCurrent = null;
+    mode = null;
+  };
 }
 
 /** A chat's tool taken over, handed off or handed back. Same routing as show requests. */
@@ -7192,7 +7239,8 @@ const adeBridge = {
       // A message says which desktop it comes from. Main decides if the scout's home is this computer (`botCallRouter`).
       // A pick of a screen control mode says it too: the person is at this screen.
       const message = request.method === "chat.send" || request.method === "chat.steer" || request.method === "chat.startScout"
-        || request.method === "setScreenControl";
+        || request.method === "setScreenControl"
+        || request.method === "reviewScreenControl";
       const stamped = message
         ? { ...request, args: { ...(request.args as Record<string, unknown>), inputOrigin: { clientId: desktopClientId, local: false } } }
         : request;
@@ -9680,10 +9728,14 @@ const adeBridge = {
      * app owns it until the computer's brain takes over. The pin (or the tab's
      * project) only names the repository to clone there.
      */
-    start: async (args: ChatLaunchArgs, pin?: OpenProjectBinding | null): Promise<ChatLaunchSnapshot> => {
+    start: async (
+      args: ChatLaunchArgs,
+      pin?: OpenProjectBinding | null,
+      attachmentSources?: Record<string, CloudLaneLaunchAttachmentSource> | null,
+    ): Promise<ChatLaunchSnapshot> => {
       const withPreset = args.chat ? { ...args, chat: { ...args.chat, create: await withPresetSnapshot(args.chat.create) } } : args;
       if (args.cloud) {
-        const started = await callCloudLaneLaunch("start", withPreset, cloudLaneLaunchSource(pin));
+        const started = await callCloudLaneLaunch("start", withPreset, cloudLaneLaunchSource(pin), attachmentSources);
         noteCloudSourceIdentity(pin, started);
         const snapshot = started.result as ChatLaunchSnapshot;
         rememberCloudLaunch(snapshot);
@@ -9723,8 +9775,12 @@ const adeBridge = {
       callChatLaunchById<ChatLaunchSnapshot | null>("retry", "retryLaunch", args, pin),
     startNow: (args: ChatLaunchIdArgs, pin?: OpenProjectBinding | null): Promise<ChatLaunchSnapshot | null> =>
       callChatLaunchById<ChatLaunchSnapshot | null>("startNow", "startLaunchNow", args, pin),
-    queueMessage: (args: ChatLaunchQueueMessageArgs, pin?: OpenProjectBinding | null): Promise<ChatLaunchSnapshot> =>
-      callChatLaunchById<ChatLaunchSnapshot>("queueMessage", "queueLaunchMessage", args, pin),
+    queueMessage: (
+      args: ChatLaunchQueueMessageArgs,
+      pin?: OpenProjectBinding | null,
+      attachmentSources?: Record<string, CloudLaneLaunchAttachmentSource> | null,
+    ): Promise<ChatLaunchSnapshot> =>
+      callChatLaunchById<ChatLaunchSnapshot>("queueMessage", "queueLaunchMessage", args, pin, attachmentSources),
     completeClient: (args: ChatLaunchCompleteClientArgs, pin?: OpenProjectBinding | null): Promise<ChatLaunchSnapshot | null> =>
       callChatLaunchById<ChatLaunchSnapshot | null>("completeClient", "completeLaunchClient", args, pin),
     /**
@@ -13611,6 +13667,21 @@ const adeBridge = {
     // a capability no runtime can serve.
     openExternalPath: async (args: FilesOpenExternalPathArgs): Promise<FilesOpenExternalPathResult> => {
       return ipcRenderer.invoke(IPC.filesOpenExternalPath, args);
+    },
+    beginLocalSave: async (args: FilesBeginLocalSaveArgs): Promise<FilesBeginLocalSaveResult> => {
+      return ipcRenderer.invoke(IPC.filesBeginLocalSave, args);
+    },
+    writeLocalSaveChunk: async (args: FilesWriteLocalSaveChunkArgs): Promise<void> => {
+      await ipcRenderer.invoke(IPC.filesWriteLocalSaveChunk, args);
+    },
+    finishLocalSave: async (args: FilesFinishLocalSaveArgs): Promise<FilesFinishLocalSaveResult> => {
+      return ipcRenderer.invoke(IPC.filesFinishLocalSave, args);
+    },
+    abortLocalSave: async (args: FilesAbortLocalSaveArgs): Promise<void> => {
+      await ipcRenderer.invoke(IPC.filesAbortLocalSave, args);
+    },
+    revealLocalPath: async (args: FilesRevealLocalPathArgs): Promise<void> => {
+      await ipcRenderer.invoke(IPC.filesRevealLocalPath, args);
     },
     readFile: async (
       args: FilesReadFileArgs,

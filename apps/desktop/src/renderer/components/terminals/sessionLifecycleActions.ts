@@ -28,6 +28,7 @@ import {
   settleSavedCloudChats,
 } from "../../state/cloudSavedChatsSync";
 import { requireChatPin, withChatPin } from "../chat/chatMachinePin";
+import { cancelCrossMachineOptimisticChatSession } from "../../state/crossMachineLanes";
 import {
   SupersededLifecycleWriteError,
   withOptimisticLifecycle,
@@ -632,6 +633,7 @@ export async function archiveAgentCliSession(
 ): Promise<boolean> {
   try {
     await window.ade.agentChat.archive({ sessionId: session.id }, requireChatPin(pin));
+    if (pin) cancelCrossMachineOptimisticChatSession(pin, session.id);
     showToast({
       id: `archive-cli:${session.id}`,
       title: "CLI session archived",

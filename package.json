@@ -8,6 +8,11 @@
     "apps/tunnel-relay",
     "apps/webhook-relay"
   ],
+  "devDependencies": {
+    "@vitest/runner": "4.1.10",
+    "@vitest/snapshot": "4.1.10",
+    "@vitest/spy": "4.1.10"
+  },
   "scripts": {
     "dev": "npm run dev:desktop",
     "dev:all": "node scripts/dev-all.mjs",
@@ -22,6 +27,8 @@
     "dev:runtime:stop": "node scripts/dev-runtime-stop.mjs",
     "build:chat-ui": "npm --prefix packages/chat-ui run build",
     "build:sdk": "npm --prefix packages/sdk run build",
+    "cua:eval": "node scripts/cua-eval/run-eval.mjs",
+    "cua:smoke": "node scripts/cua-eval/run-cross-os-smoke.mjs",
     "install:apps": "node scripts/install-apps.mjs",
     "package:alpha": "node scripts/package-channel.mjs alpha",
     "runtime:build": "npm --prefix apps/ade-cli run build",

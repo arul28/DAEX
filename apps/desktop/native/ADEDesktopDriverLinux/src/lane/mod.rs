@@ -31,6 +31,130 @@ pub struct App {
     pub bundle_id: String,
 }
 
+pub const TILE_SIZE: u32 = 64;
+
+#[derive(Default)]
+pub struct FrameTileState {
+    pub width: u32,
+    pub height: u32,
+    pub cols: u32,
+    pub rows: u32,
+    pub hashes: Vec<u32>,
+    pub last_captured_at_ms: u64,
+    pub frame_seq: u64,
+}
+
+impl FrameTileState {
+    pub fn update_bgrx(&mut self, w: u32, h: u32, bgrx: &[u8]) -> (u32, Vec<(u32, u32, u32, u32)>) {
+        let cols = w.div_ceil(TILE_SIZE);
+        let rows = h.div_ceil(TILE_SIZE);
+        let count = (cols * rows) as usize;
+        let reset = self.width != w || self.height != h || self.hashes.len() != count;
+        if reset {
+            self.width = w;
+            self.height = h;
+            self.cols = cols;
+            self.rows = rows;
+            self.hashes = vec![0u32; count];
+        }
+        let stride = (w * 4) as usize;
+        let mut changed: u32 = 0;
+        let mut dirty_rects: Vec<(u32, u32, u32, u32)> = Vec::new();
+        for ty in 0..rows {
+            let y0 = ty * TILE_SIZE;
+            let y1 = (y0 + TILE_SIZE).min(h);
+            for tx in 0..cols {
+                let x0 = tx * TILE_SIZE;
+                let x1 = (x0 + TILE_SIZE).min(w);
+                // 32-bit FNV-1a over RGB (ignoring BGRX padding byte), matching
+                // macOS FrameTiles.swift, Windows tileGrid.cpp, and TS decodeTileHashes.
+                let mut hash: u32 = 0x811c_9dc5;
+                for y in y0..y1 {
+                    let row_start = y as usize * stride + (x0 as usize) * 4;
+                    let row_end = y as usize * stride + (x1 as usize) * 4;
+                    if row_end <= bgrx.len() {
+                        for px in bgrx[row_start..row_end].chunks_exact(4) {
+                            let rgb = u32::from_le_bytes([px[0], px[1], px[2], 0]);
+                            hash ^= rgb;
+                            hash = hash.wrapping_mul(0x0100_0193);
+                        }
+                    }
+                }
+                let idx = (ty * cols + tx) as usize;
+                if reset || self.hashes[idx] != hash {
+                    self.hashes[idx] = hash;
+                    changed += 1;
+                    if dirty_rects.len() < 64 {
+                        dirty_rects.push((x0, y0, x1 - x0, y1 - y0));
+                    }
+                }
+            }
+        }
+        (changed, dirty_rects)
+    }
+
+    pub fn base64(&self) -> String {
+        const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut raw = Vec::with_capacity(self.hashes.len() * 4);
+        for &h in &self.hashes {
+            raw.extend_from_slice(&h.to_le_bytes());
+        }
+        let mut out = String::with_capacity(raw.len().div_ceil(3) * 4);
+        for chunk in raw.chunks(3) {
+            let b0 = chunk[0] as u32;
+            let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+            let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+            let n = (b0 << 16) | (b1 << 8) | b2;
+            out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
+            out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
+            out.push(if chunk.len() > 1 { TABLE[((n >> 6) & 0x3f) as usize] as char } else { '=' });
+            out.push(if chunk.len() > 2 { TABLE[(n & 0x3f) as usize] as char } else { '=' });
+        }
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::FrameTileState;
+
+    #[test]
+    fn fnv1a_tile_hash_matches_macos_windows_and_ts() {
+        let mut state = FrameTileState::default();
+        let bgrx = [1u8, 2, 3, 255, 4, 5, 6, 0];
+        let (changed, rects) = state.update_bgrx(2, 1, &bgrx);
+        assert_eq!(changed, 1);
+        assert_eq!(rects, vec![(0, 0, 2, 1)]);
+        assert_eq!(state.hashes, vec![0x651a_a218]);
+    }
+
+    #[test]
+    fn tile_grid_tracks_single_pixel_diff_idle_and_resize() {
+        let mut state = FrameTileState::default();
+        let mut frame = vec![200u8; 130 * 70 * 4];
+        let (changed, _) = state.update_bgrx(130, 70, &frame);
+        assert_eq!(changed, 6);
+        assert_eq!((state.cols, state.rows), (3, 2));
+
+        let (idle_changed, idle_rects) = state.update_bgrx(130, 70, &frame);
+        assert_eq!(idle_changed, 0);
+        assert!(idle_rects.is_empty());
+
+        // One-pixel change in bottom-right tile (129, 69) flips exactly 1 tile.
+        let idx = (69 * 130 + 129) * 4;
+        frame[idx] = 0;
+        let (one_changed, one_rects) = state.update_bgrx(130, 70, &frame);
+        assert_eq!(one_changed, 1);
+        assert_eq!(one_rects, vec![(128, 64, 2, 6)]);
+
+        // Resize rehashes every tile and base64 matches little-endian u32 layout.
+        let bigger = vec![100u8; 200 * 70 * 4];
+        let (resized, _) = state.update_bgrx(200, 70, &bigger);
+        assert_eq!(resized, 8);
+        assert_eq!(state.base64().len(), (8 * 4usize).div_ceil(3) * 4);
+    }
+}
+
 pub struct Lane {
     pub lane_id: String,
     pub name: String,
@@ -55,6 +179,8 @@ pub struct Lane {
     /// The last observation's frame: its pixel hash and PNG, so an unchanged
     /// screen is copied instead of captured and encoded again.
     last_frame: Mutex<Option<(u64, PathBuf)>>,
+    /// Per-lane 64x64 FNV-1a tile hashes for `frame.sample` (L-05).
+    pub(crate) frame_tiles: Mutex<FrameTileState>,
     pub media: Arc<Mutex<MediaState>>,
     last_activity: AtomicU64,
     pub stopping: AtomicBool,
@@ -468,6 +594,7 @@ impl Lane {
                 x: Mutex::new(x),
                 observations: Mutex::new(VecDeque::new()),
                 last_frame: Mutex::new(None),
+                frame_tiles: Mutex::new(FrameTileState::default()),
                 media: Arc::new(Mutex::new(MediaState { cursor_visible: true, ..Default::default() })),
                 last_activity: AtomicU64::new(now_ms()),
                 stopping: AtomicBool::new(false),
@@ -488,6 +615,18 @@ impl Lane {
 
     pub fn touch(&self) {
         self.last_activity.store(now_ms(), Ordering::SeqCst);
+    }
+
+    /// Non-blocking check whether the lane's Xvfb child process has exited (O-09).
+    /// `infra[0]` is always the Xvfb display server spawned first in `Lane::create`.
+    pub fn xvfb_exited(&self) -> Option<String> {
+        let mut infra = self.infra.lock().unwrap();
+        let xvfb = infra.first_mut()?;
+        match xvfb.child.try_wait() {
+            Ok(Some(status)) => Some(format!("{status}")),
+            Ok(None) => None,
+            Err(err) => Some(format!("wait error: {err}")),
+        }
     }
 
     pub fn display_json(&self) -> Value {

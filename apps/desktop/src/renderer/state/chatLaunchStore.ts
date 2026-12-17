@@ -2,6 +2,7 @@ import { useRef, useSyncExternalStore } from "react";
 import { useStore } from "zustand";
 import { createStore } from "zustand/vanilla";
 import type {
+  AgentChatFileRef,
   ChatLaunchArgs,
   ChatLaunchEvent,
   ChatLaunchSnapshot,
@@ -14,6 +15,7 @@ import { summarizeBackgroundSetup } from "../../shared/laneSetupBackground";
 import type { DraftLaunchSnapshot, NewDraftRequestMark } from "../lib/draftLaunchJobs";
 import type { WorkPtyLaunchArgs } from "../components/terminals/cliLaunch";
 import { announceChatLaunchClosed } from "../components/chat/launch/chatLaunchDraftRestore";
+import { isHeldAttachmentPath, releaseHeldAttachments } from "../components/chat/heldChatAttachments";
 import { dismissToast, showToast, updateToast } from "../components/app/toast/toastStore";
 
 /**
@@ -153,6 +155,8 @@ export type ChatLaunchCliParams = Omit<WorkPtyLaunchArgs, "laneId" | "pin" | "di
 export type ChatLaunchLocalRecord = {
   args: ChatLaunchArgs;
   pin: OpenProjectBinding | null;
+  /** The machine that staged the draft's attachments, when different from `pin` (e.g. DAEX Cloud). */
+  attachmentOwner?: OpenProjectBinding | null;
   draftSnapshot: DraftLaunchSnapshot | null;
   cli: ChatLaunchCliParams | null;
   /** The new-chat box's mark at Send; a late CLI start does not take the screen after a new draft. */
@@ -160,9 +164,48 @@ export type ChatLaunchLocalRecord = {
 };
 
 const localRecords = new Map<string, ChatLaunchLocalRecord>();
+/**
+ * Original `ade-held:` paths owned by each cloud launch (from its opening
+ * prompt and host-accepted queued follow-ups). Stored separately from the host
+ * snapshot because cloud boot replaces attachment paths with remote paths.
+ */
+const launchOwnedHeldPaths = new Map<string, Set<string>>();
+/** Launches cancelled in this window whose prompt was restored to a composer (which now owns their held bytes). */
+const launchPromptRestored = new Set<string>();
+
+function recordLaunchHeldPaths(launchId: string, attachments: readonly AgentChatFileRef[] | undefined): void {
+  if (!attachments?.length) return;
+  let set = launchOwnedHeldPaths.get(launchId);
+  for (const attachment of attachments) {
+    if (attachment.type === "image-url" || !isHeldAttachmentPath(attachment.path)) continue;
+    if (!set) {
+      set = new Set<string>();
+      launchOwnedHeldPaths.set(launchId, set);
+    }
+    set.add(attachment.path);
+  }
+}
+
+/** Records original `ade-held:` paths of a cloud launch follow-up once the host accepts it. */
+export function recordChatLaunchAcceptedHeldPaths(
+  launchId: string,
+  attachments: readonly AgentChatFileRef[] | undefined,
+): void {
+  recordLaunchHeldPaths(launchId, attachments);
+}
+
+/** Marks whether this window's cancel restored the prompt back into a composer. */
+export function noteChatLaunchPromptRestored(launchId: string, restored = true): void {
+  if (restored) launchPromptRestored.add(launchId);
+  else launchPromptRestored.delete(launchId);
+}
 
 export function registerChatLaunchLocalRecord(launchId: string, record: ChatLaunchLocalRecord): void {
   localRecords.set(launchId, record);
+  if (record.args.cloud) {
+    recordLaunchHeldPaths(launchId, record.args.attachments);
+    recordLaunchHeldPaths(launchId, record.args.chat?.message?.attachments);
+  }
 }
 
 export function getChatLaunchLocalRecord(launchId: string): ChatLaunchLocalRecord | null {
@@ -399,6 +442,7 @@ export function chatLaunchAckMark(): number {
 
 /** A launch this window is about to start, shown before the host answers. */
 export function insertOptimisticChatLaunch(binding: OpenProjectBinding | null, snapshot: ChatLaunchSnapshot): void {
+  if (snapshot.cloud) recordLaunchHeldPaths(snapshot.launchId, snapshot.prompt.attachments);
   setEntries((entries) => {
     if (entries[snapshot.launchId]?.hostSeen) return null;
     return {
@@ -428,15 +472,78 @@ function pendingEndedAtFor(current: ChatLaunchEntry | undefined, merged: ChatLau
   return current && isChatLaunchPending(current.snapshot) && !isChatLaunchPending(merged) ? Date.now() : null;
 }
 
+/**
+ * Collects device-held (`ade-held:`) paths that the host has accepted for a
+ * cloud launch (its opening prompt and host-accepted queued messages).
+ * Excludes optimistic unsent follow-up messages (`unsentIds` / `local:*`) so
+ * their bytes stay intact until `queueChatLaunchMessage` finishes or restores them.
+ */
+function cloudLaunchHeldPaths(
+  snapshot: ChatLaunchSnapshot | null | undefined,
+  unsentIds?: ReadonlySet<string>,
+): string[] {
+  if (!snapshot?.cloud) return [];
+  const paths: string[] = [];
+  for (const attachment of snapshot.prompt.attachments ?? []) {
+    if (attachment.type !== "image-url" && isHeldAttachmentPath(attachment.path)) paths.push(attachment.path);
+  }
+  const activeUnsent = unsentIds ?? new Set((unsentQueuedMessages.get(snapshot.launchId) ?? []).map((message) => message.id));
+  for (const queued of snapshot.queuedMessages ?? []) {
+    if (queued.id.startsWith("local:") || activeUnsent.has(queued.id)) continue;
+    for (const attachment of queued.attachments ?? []) {
+      if (attachment.type !== "image-url" && isHeldAttachmentPath(attachment.path)) paths.push(attachment.path);
+    }
+  }
+  return paths;
+}
+
+function takeLaunchHeldPaths(
+  launchId: string,
+  snapshot?: ChatLaunchSnapshot | null,
+  unsentIds?: ReadonlySet<string>,
+): string[] {
+  const paths = new Set<string>(cloudLaunchHeldPaths(snapshot, unsentIds));
+  const tracked = launchOwnedHeldPaths.get(launchId);
+  if (tracked) {
+    for (const path of tracked) paths.add(path);
+    launchOwnedHeldPaths.delete(launchId);
+  }
+  return Array.from(paths);
+}
+
+function collectTerminalLaunchHeldPaths(
+  launchId: string,
+  merged: ChatLaunchSnapshot,
+  out: string[],
+): void {
+  if (merged.phase === "completed") {
+    out.push(...takeLaunchHeldPaths(launchId, merged));
+    return;
+  }
+  if (merged.phase === "cancelled") {
+    if (launchPromptRestored.has(launchId)) {
+      // Restored into a composer: that composer owns these held bytes now.
+      launchOwnedHeldPaths.delete(launchId);
+    } else {
+      out.push(...takeLaunchHeldPaths(launchId, merged));
+    }
+  }
+}
+
 /** Host-authored snapshot (start/retry results, events, list hydration). */
 export function applyChatLaunchSnapshot(binding: OpenProjectBinding | null, snapshot: ChatLaunchSnapshot): void {
   const cancelled: ChatLaunchSnapshot[] = [];
   const left: LeftChange[] = [];
+  const releasePaths: string[] = [];
   setEntries((entries) => {
     const current = entries[snapshot.launchId];
     const merged = mergeEntrySnapshot(current, snapshot);
-    if (current?.hostSeen && merged === current.snapshot && current.startError == null) return null;
+    if (current?.hostSeen && merged === current.snapshot && current.startError == null) {
+      collectTerminalLaunchHeldPaths(snapshot.launchId, merged, releasePaths);
+      return null;
+    }
     if (becameCancelled(current, merged)) cancelled.push(merged);
+    collectTerminalLaunchHeldPaths(snapshot.launchId, merged, releasePaths);
     left.push({ binding: current?.binding ?? binding, previous: current?.snapshot, next: merged });
     return {
       ...entries,
@@ -453,6 +560,7 @@ export function applyChatLaunchSnapshot(binding: OpenProjectBinding | null, snap
       },
     };
   });
+  if (releasePaths.length > 0) releaseHeldAttachments(releasePaths);
   announceCancelled(cancelled);
   noticeComputersLeft(left);
 }
@@ -487,6 +595,7 @@ export function hydrateChatLaunches(
   const bindingKey = chatLaunchBindingKey(binding);
   const cancelled: ChatLaunchSnapshot[] = [];
   const left: LeftChange[] = [];
+  const releasePaths: string[] = [];
   const listMayPredate = (entry: ChatLaunchEntry) => sentAtAckMark != null
     && (entry.hostSeenOrder == null || entry.hostSeenOrder > sentAtAckMark);
   setEntries((entries) => {
@@ -498,6 +607,7 @@ export function hydrateChatLaunches(
       const current = entries[snapshot.launchId];
       const merged = mergeEntrySnapshot(current, snapshot);
       if (becameCancelled(current, merged)) cancelled.push(merged);
+      collectTerminalLaunchHeldPaths(snapshot.launchId, merged, releasePaths);
       left.push({ binding: current?.binding ?? binding, previous: current?.snapshot, next: merged });
       next[snapshot.launchId] = {
         launchId: snapshot.launchId,
@@ -511,8 +621,17 @@ export function hydrateChatLaunches(
         unlistedReads: current?.unlistedReads ?? 0,
       };
     }
+    for (const entry of Object.values(entries)) {
+      if (next[entry.launchId]) continue;
+      if (launchPromptRestored.delete(entry.launchId)) {
+        launchOwnedHeldPaths.delete(entry.launchId);
+      } else {
+        releasePaths.push(...takeLaunchHeldPaths(entry.launchId, entry.snapshot));
+      }
+    }
     return next;
   });
+  if (releasePaths.length > 0) releaseHeldAttachments(releasePaths);
   announceCancelled(cancelled);
   noticeComputersLeft(left);
 }
@@ -632,14 +751,25 @@ export function removeOptimisticQueuedMessage(launchId: string, messageId: strin
   });
 }
 
-export function removeChatLaunch(launchId: string): void {
+export function removeChatLaunch(launchId: string, options: { keepHeldAttachments?: boolean } = {}): void {
+  const unsentIds = new Set((unsentQueuedMessages.get(launchId) ?? []).map((message) => message.id));
   unsentQueuedMessages.delete(launchId);
+  const restored = launchPromptRestored.delete(launchId);
+  const keepHeld = Boolean(options.keepHeldAttachments) || restored;
+  let releasePaths: string[] = [];
   setEntries((entries) => {
-    if (!entries[launchId]) return null;
+    const current = entries[launchId];
+    if (keepHeld) {
+      launchOwnedHeldPaths.delete(launchId);
+    } else {
+      releasePaths = takeLaunchHeldPaths(launchId, current?.snapshot, unsentIds);
+    }
+    if (!current) return null;
     const next = { ...entries };
     delete next[launchId];
     return next;
   });
+  if (releasePaths.length > 0) releaseHeldAttachments(releasePaths);
 }
 
 const refreshingLaunchIds = new Set<string>();
@@ -884,6 +1014,9 @@ export function isChatLaunchLane(laneId: string | null | undefined): boolean {
 export function resetChatLaunchStoreForTests(): void {
   chatLaunchStore.setState({ entries: {}, dismissed: {}, bridgeRetired: {}, watched: {} });
   localRecords.clear();
+  launchOwnedHeldPaths.clear();
+  launchPromptRestored.clear();
+  cancellingHere.clear();
   unsentQueuedMessages.clear();
   refreshingLaunchIds.clear();
   hydratingLaunchIds.clear();

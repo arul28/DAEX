@@ -794,6 +794,9 @@ export function useMacDesktopPanelController({
     toDisplayPoint,
     runtimePin,
     sender: fastSender,
+    // Windows host drivers and webclient transport do not support split
+    // mouseDown/mouseUp button calls; keep whole-gesture drag fallback there.
+    liveDrag: Boolean(fastSender) && !webClient && desktopTool !== "windows-desktop" && seatPlatform !== "win32",
     // Hover posts only when the person is not sitting at the host. On this
     // Mac a hover `CGEvent` warps the one system cursor onto the lane's
     // display, and doing that sixty times a second is the jitter this pane is

@@ -17,7 +17,6 @@ import { CloudLaneJobSteps, JobElapsed } from "./CloudLaneJobCard";
 import { cloudLaneJobPresentation, cloudLaneJobTitle } from "./cloudLaneJobPresentation";
 import { dismissCloudLaneJob } from "./cloudLaneActions";
 import {
-  CLOUD_LANE_JOB_PANEL_DONE_MS,
   hideHere,
   useCloudLaneJobsSlideOutVisible,
   usePanelJobs,
@@ -85,7 +84,7 @@ const JobRow = React.memo(function JobRow({ job, account, single }: { job: Cloud
     }).finally(() => setDismissing(false));
   };
   return (
-    <li data-cloud-lane-job-row={job.jobId} data-job-phase={job.phase} className={cn("px-3 py-2.5 transition-colors", expanded ? "bg-fg/[0.025]" : "hover:bg-fg/[0.03]")}>
+    <li data-cloud-lane-job-row={job.jobId} data-job-phase={job.phase} className={cn("px-1 py-2 first:pt-0.5 last:pb-0.5 transition-colors", !expanded && "rounded-md hover:bg-fg/[0.03]")}>
       <div className="flex w-full min-w-0 items-start gap-1">
         <button
           type="button"
@@ -169,7 +168,7 @@ const JobRow = React.memo(function JobRow({ job, account, single }: { job: Cloud
             transition={{ duration: 0.18, ease: STANDARD_EASE }}
             className="overflow-hidden"
           >
-            <div className="ml-[32px] mt-2.5 rounded-lg border border-fg/[0.07] bg-fg/[0.03] px-2.5 pt-1.5 pb-1">
+            <div className="mt-2 border-t border-fg/[0.06] pt-1.5">
               <CloudLaneJobSteps job={job} account={account} />
             </div>
           </motion.div>
@@ -199,6 +198,7 @@ export function CloudLaneJobsSlideOut() {
             {jobs.map((job) => <JobRow key={job.jobId} job={job} account={account} single={jobs.length === 1} />)}
           </ul>
         ),
+        report: false,
         closeLabel: anyFailed ? "Dismiss" : "Hide",
         closeTitle: anyFailed ? "Dismiss" : `Hide. The change goes on; its steps stay in the lane's chat and on the ${BRAND.CLOUD_NAME} page. A failure shows here again.`,
         // Session replay: the lane names are the person's content.

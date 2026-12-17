@@ -2,7 +2,7 @@ import type {
   AppNavigationRequest,
   AppNavigationTarget,
 } from "../../../shared/types";
-import { isAccountProjectId, type DeeplinkOwnership } from "../../../shared/deeplinks";
+import { isAccountProjectId, machineHintOfNavigationTarget, type DeeplinkOwnership } from "../../../shared/deeplinks";
 import { sameMachineKey } from "../../../shared/machineAddress";
 import {
   resolveAccountProjectLink,
@@ -134,6 +134,37 @@ export async function dispatchOwnerAwareNavigation(
   });
   if (handle) await deps.deliverRemote(handle, request);
   return true;
+}
+
+/** A computer's answer to `chats.locate`: the project holding the chat, or that it has none. */
+export type ChatLocateAnswer = { state: "found"; projectId: string } | { state: "missing" };
+
+/**
+ * A chat link that names its computer but not its project (links from before
+ * notices carried the project): that computer says which project holds the
+ * chat, and the link then opens as if it had named it. When the computer has
+ * no such chat the request says so (`missingOnMachine`). Null when it can't
+ * be asked, or the link names its place already: the window looks for the
+ * chat as before.
+ */
+export async function resolveMachineHintChatNavigation(
+  request: AppNavigationRequest,
+  deps: {
+    locateChatOnMachine(machineKey: string, sessionId: string): Promise<ChatLocateAnswer | null>;
+    onLocated?(state: ChatLocateAnswer["state"] | "unknown"): void;
+  },
+): Promise<AppNavigationRequest | null> {
+  const target = request.target;
+  if ((target.kind !== "work" && target.kind !== "chat") || target.savedCopy) return null;
+  if (isAccountProjectId(target.accountProjectId ?? null)) return null;
+  const machineKey = machineHintOfNavigationTarget(target);
+  const sessionId = target.sessionId?.trim() ?? "";
+  if (!machineKey || !sessionId) return null;
+  const located = await deps.locateChatOnMachine(machineKey, sessionId);
+  deps.onLocated?.(located?.state ?? "unknown");
+  if (!located) return null;
+  if (located.state === "missing") return { ...request, target: { ...target, missingOnMachine: true } };
+  return { ...request, target: { ...target, ownership: { accountMachineKey: machineKey, projectId: located.projectId } } };
 }
 
 /** A link's account reads show "Opening…" once they take this long; a fast read shows nothing extra. */

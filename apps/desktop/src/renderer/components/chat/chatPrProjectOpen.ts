@@ -24,8 +24,10 @@ import type { OpenProjectBinding } from "../../../shared/types";
 import {
   canOpenUrlOnThisMachine,
   navigateToAppTarget,
+  openAdeDeeplink,
   openExternalUrl,
 } from "../../lib/openExternal";
+import { looksLikeAdeDeeplink } from "../../../shared/deeplinks";
 import { readAccountProjectList, sameRepositoryNow } from "../../state/accountProjectListStore";
 import { useAppStore } from "../../state/appStore";
 import { originUrlForBinding, rememberedLocalOrigin } from "../lanes/laneMachines";
@@ -280,6 +282,11 @@ export function openScoutTranscriptLink(
   const pr = githubPullFromUrl(url);
   if (pr) {
     openPrInProjectOrGitHub(pr.repo, pr.number);
+    return true;
+  }
+  // A DAEX link opens in DAEX, never in the system browser.
+  if (looksLikeAdeDeeplink(url)) {
+    openAdeDeeplink(url);
     return true;
   }
   if (options.onScoutsTab && canOpenUrlOnThisMachine(url, { runtimePin: options.runtimePin })) {

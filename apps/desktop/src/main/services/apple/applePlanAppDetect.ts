@@ -103,6 +103,18 @@ async function hasNodeModules(appRoot: string): Promise<boolean> {
   return false;
 }
 
+async function hasInstalledPackage(appRoot: string, packageName: string): Promise<boolean> {
+  const parts = packageName.split("/");
+  let dir = path.resolve(appRoot);
+  for (let depth = 0; depth < 5; depth += 1) {
+    if (await isDir(path.join(dir, "node_modules", ...parts))) return true;
+    const parent = path.dirname(dir);
+    if (parent === dir) break;
+    dir = parent;
+  }
+  return false;
+}
+
 type StaticDynamicConfigResult = {
   isPurelyStatic: boolean;
   bundleIdentifier?: string | null;
@@ -530,10 +542,49 @@ async function classifySingleAppDir(
 
   let minXcodeVersion: string | null = null;
   let hasXCTestTarget = false;
-  const jsTestRunners = ["jest", "vitest"].filter((runner) =>
-    runner in allDeps || (runner === "jest" && "jest-expo" in allDeps)
-    || Object.values(pkg?.scripts ?? {}).some((script) =>
-      typeof script === "string" && script.split(/\s+/).includes(runner)));
+  const jsTestRunners: string[] = [];
+  const modulesPresentForTests = await hasNodeModules(dir);
+  const scriptMentions = (runner: string) =>
+    Object.values(pkg?.scripts ?? {}).some((script) =>
+      typeof script === "string" && script.split(/\s+/).includes(runner));
+  const jestDeclared = "jest" in allDeps || "jest-expo" in allDeps;
+  const jestMentioned = jestDeclared || scriptMentions("jest");
+  if (jestMentioned) {
+    const needsReactTestRenderer = expoDetection.isExpo || "react-native" in allDeps;
+    const installHint = expoDetection.isExpo
+      ? "`npx expo install jest-expo jest react-test-renderer -- --save-dev`"
+      : "`npm install --save-dev jest react-test-renderer`";
+    if (modulesPresentForTests) {
+      const [hasJest, hasRtr] = await Promise.all([
+        hasInstalledPackage(dir, "jest"),
+        needsReactTestRenderer ? hasInstalledPackage(dir, "react-test-renderer") : Promise.resolve(true),
+      ]);
+      if (hasJest && hasRtr) {
+        jsTestRunners.push("jest");
+      } else {
+        const missing = [!hasJest ? "jest" : null, !hasRtr ? "react-test-renderer" : null].filter(Boolean);
+        reasons.push(
+          `Jest test dependencies (${missing.join(", ")}) are missing from node_modules; install with ${installHint} before running \`npm test\`.`,
+        );
+      }
+    } else {
+      const hasRtrDeclared = !needsReactTestRenderer || "react-test-renderer" in allDeps;
+      if (jestDeclared && hasRtrDeclared) {
+        jsTestRunners.push("jest");
+      } else {
+        const missing = [!jestDeclared ? "jest" : null, !hasRtrDeclared ? "react-test-renderer" : null].filter(Boolean);
+        reasons.push(
+          `Jest test dependencies (${missing.join(", ")}) are not installed; install with ${installHint} before running \`npm test\`.`,
+        );
+      }
+    }
+  }
+  const vitestDeclared = "vitest" in allDeps;
+  if (vitestDeclared || scriptMentions("vitest")) {
+    if (modulesPresentForTests ? await hasInstalledPackage(dir, "vitest") : vitestDeclared) {
+      jsTestRunners.push("vitest");
+    }
+  }
 
   for await (const { filePath, text } of readAppleFiles(appleFiles)) {
     const base = path.basename(filePath);

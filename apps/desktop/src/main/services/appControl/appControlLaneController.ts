@@ -2064,6 +2064,7 @@ export function createAppControlLaneController(context: AppControlLaneController
       });
     }
     appPidCache = null;
+    closeWarmCdpClient();
     await stopScreencast();
     // For terminal-backed sessions, keep state as "stopping" — the PTY onExit
     // callback will publish the final "stopped"/"exited"/"failed" state when
@@ -2405,6 +2406,81 @@ export function createAppControlLaneController(context: AppControlLaneController
     return activeSession;
   };
 
+  const APP_CONTROL_CDP_WARM_IDLE_MS = 3_000;
+  let warmCdpClient: CdpClient | null = null;
+  let warmCdpConnecting: Promise<CdpClient> | null = null;
+  let warmCdpEndpoint: string | null = null;
+  let warmCdpTargetId: string | null = null;
+  let warmCdpSessionId: string | null = null;
+  let warmCdpGeneration = 0;
+  let warmCdpBorrows = 0;
+  let warmCdpTimer: ReturnType<typeof setTimeout> | null = null;
+  const pageDomainEnabledClients = new WeakSet<CdpClient>();
+
+  const clearWarmCdpTimer = (): void => {
+    if (warmCdpTimer) {
+      clearTimeout(warmCdpTimer);
+      warmCdpTimer = null;
+    }
+  };
+
+  const closeWarmCdpClient = (): void => {
+    clearWarmCdpTimer();
+    warmCdpGeneration += 1;
+    warmCdpConnecting = null;
+    warmCdpBorrows = 0;
+    const client = warmCdpClient;
+    warmCdpClient = null;
+    warmCdpEndpoint = null;
+    warmCdpTargetId = null;
+    warmCdpSessionId = null;
+    if (client && !client.isClosed()) {
+      void client.close();
+    }
+  };
+
+  const acquireWarmCdpClient = async (session: AppControlSession): Promise<{ client: CdpClient; generation: number }> => {
+    const endpoint = session.cdpEndpoint!;
+    if (
+      (warmCdpClient || warmCdpConnecting)
+      && (warmCdpSessionId !== session.id
+        || warmCdpTargetId !== session.cdpTargetId
+        || warmCdpEndpoint !== endpoint
+        || (warmCdpClient && warmCdpClient.isClosed()))
+    ) {
+      closeWarmCdpClient();
+    }
+    clearWarmCdpTimer();
+    if (warmCdpClient && !warmCdpClient.isClosed()) {
+      return { client: warmCdpClient, generation: warmCdpGeneration };
+    }
+    const gen = warmCdpGeneration;
+    if (!warmCdpConnecting) {
+      warmCdpSessionId = session.id;
+      warmCdpTargetId = session.cdpTargetId;
+      warmCdpEndpoint = endpoint;
+      warmCdpConnecting = CdpClient.connect(endpoint).then((connected) => {
+        if (warmCdpGeneration !== gen || disposed) {
+          void connected.close();
+          throw new Error("App Control CDP target changed while connecting.");
+        }
+        warmCdpClient = connected;
+        warmCdpConnecting = null;
+        return connected;
+      }, (error) => {
+        if (warmCdpGeneration === gen) {
+          warmCdpConnecting = null;
+          warmCdpSessionId = null;
+          warmCdpTargetId = null;
+          warmCdpEndpoint = null;
+        }
+        throw error;
+      });
+    }
+    const client = await warmCdpConnecting;
+    return { client, generation: gen };
+  };
+
   const withCdp = async <T>(fn: (client: CdpClient, session: AppControlSession) => Promise<T>): Promise<T> => {
     const session = await ensureConnectedSession();
     if (!session.cdpEndpoint) throw new Error("Active App Control session has no CDP endpoint.");
@@ -2423,16 +2499,42 @@ export function createAppControlLaneController(context: AppControlLaneController
     ) {
       return await fn(screencastClient, session);
     }
-    const client = await CdpClient.connect(session.cdpEndpoint);
+    // Reuse a short-lived warm CDP socket across rapid sequential agent calls
+    // when no screencast client is active, avoiding a WebSocket handshake per RPC.
+    const { client, generation } = await acquireWarmCdpClient(session);
+    const owned = warmCdpGeneration === generation && warmCdpClient === client;
+    if (owned) warmCdpBorrows += 1;
     try {
       return await fn(client, session);
+    } catch (error) {
+      if (client.isClosed() && warmCdpClient === client) closeWarmCdpClient();
+      throw error;
     } finally {
-      void client.close();
+      if (owned && warmCdpGeneration === generation && warmCdpClient === client) {
+        warmCdpBorrows = Math.max(0, warmCdpBorrows - 1);
+        if (warmCdpBorrows === 0) {
+          if (disposed || client.isClosed()) {
+            closeWarmCdpClient();
+          } else {
+            warmCdpTimer = setTimeout(() => {
+              warmCdpTimer = null;
+              if (warmCdpBorrows === 0 && warmCdpGeneration === generation) closeWarmCdpClient();
+            }, APP_CONTROL_CDP_WARM_IDLE_MS);
+            warmCdpTimer.unref?.();
+          }
+        }
+      }
     }
   };
 
   const enablePageDomain = async (client: CdpClient): Promise<void> => {
-    await client.send("Page.enable").catch(() => {});
+    if (pageDomainEnabledClients.has(client)) return;
+    try {
+      await client.send("Page.enable");
+      pageDomainEnabledClients.add(client);
+    } catch {
+      pageDomainEnabledClients.delete(client);
+    }
   };
 
   const setWindowState = async (windowState: "normal" | "minimized"): Promise<{ ok: true }> => {
@@ -3184,6 +3286,7 @@ export function createAppControlLaneController(context: AppControlLaneController
       startCdpHealthCheck(sessionId, cdpPort);
       throw new Error(`No CDP target with id '${id}' is currently debuggable.`);
     }
+    closeWarmCdpClient();
     await stopScreencast();
     const updated = updateSession({
       cdpEndpoint: target.webSocketDebuggerUrl,
@@ -3269,6 +3372,7 @@ export function createAppControlLaneController(context: AppControlLaneController
     agentPress,
     agentScroll,
     agentWait,
+    settle,
     getTrace,
   } = agentActions;
 
@@ -3381,6 +3485,7 @@ export function createAppControlLaneController(context: AppControlLaneController
     agentPress,
     agentScroll,
     agentWait,
+    settle,
     getTrace,
     windows,
     switchWindow,
@@ -3391,6 +3496,7 @@ export function createAppControlLaneController(context: AppControlLaneController
     diagnostics,
     dispose: (): void => {
       disposed = true;
+      closeWarmCdpClient();
       unsubscribePtyExit?.();
       flushDiagnostics();
       stopCdpPoller();

@@ -531,6 +531,8 @@ function MacDesktopPanel({
     toDisplayPoint,
     runtimePin,
     sender: sendInputCall,
+    // Read-only web/remote viewer uses the whole-gesture drag fallback.
+    liveDrag: false,
     // The desktop deliberately does not post hover moves (the warp floods
     // ScreenCaptureKit and its local glyph is the pointer instead); a remote
     // controller needs the lane's pointer to track, so the same pump is opted

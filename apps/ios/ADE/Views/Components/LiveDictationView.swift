@@ -13,6 +13,8 @@ struct LiveDictationView: View {
   let meter: DictationController.MeterModel
   let isStarting: Bool
   let isFinishing: Bool
+  var isPreparing = false
+  var showStartupLabel = false
   let startupLabel: String
   let onCancel: () -> Void
   let onDone: () -> Void
@@ -32,6 +34,7 @@ struct LiveDictationView: View {
         meter: meter,
         isStarting: isStarting,
         isFinishing: isFinishing,
+        showStartupLabel: showStartupLabel,
         startupLabel: startupLabel,
         onCancel: onCancel,
         onDone: onDone
@@ -39,7 +42,10 @@ struct LiveDictationView: View {
       .frame(height: Self.rowHeight)
     }
     .background(alignment: .bottom) {
-      DictationDune(field: dune, meter: meter, crestHeight: Self.rowHeight, active: !isStarting && !isFinishing)
+      DictationDune(
+        field: dune, meter: meter, crestHeight: Self.rowHeight,
+        isStarting: isStarting, paused: isFinishing || isPreparing
+      )
         .frame(height: Self.rowHeight + Self.grainRise)
         .allowsHitTesting(false)
         .accessibilityHidden(true)
@@ -122,12 +128,13 @@ private struct LiveDictationRow: View {
   @ObservedObject var meter: DictationController.MeterModel
   let isStarting: Bool
   let isFinishing: Bool
+  let showStartupLabel: Bool
   let startupLabel: String
   let onCancel: () -> Void
   let onDone: () -> Void
 
   private var message: String? {
-    if isStarting { return startupLabel }
+    if isStarting { return showStartupLabel ? startupLabel : nil }
     guard meter.isSilent, !isFinishing else { return nil }
     return transcript.words.isEmpty ? "No words heard yet" : dictationSilenceReminder
   }
@@ -174,7 +181,8 @@ private struct DictationDune: View {
   let field: DictationDuneField
   let meter: DictationController.MeterModel
   let crestHeight: CGFloat
-  let active: Bool
+  let isStarting: Bool
+  let paused: Bool
 
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -182,11 +190,15 @@ private struct DictationDune: View {
     if reduceMotion {
       StillDune(field: field, meter: meter, crestHeight: crestHeight)
     } else {
-      TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: !active)) { timeline in
+      TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: paused)) { timeline in
         let now = timeline.date.timeIntervalSinceReferenceDate
         Canvas { context, size in
-          guard !meter.isSilent, active else { return }
-          field.advance(to: now, level: CGFloat(meter.audioLevel), size: size, crestHeight: crestHeight)
+          guard !meter.isSilent, !paused || isStarting else { return }
+          // Keep the crest visible without ticking during a language download.
+          if !paused {
+            field.advance(to: now, level: CGFloat(meter.audioLevel), isStarting: isStarting,
+                          size: size, crestHeight: crestHeight)
+          }
           field.draw(in: &context, size: size, crestHeight: crestHeight)
         }
       }
@@ -237,6 +249,8 @@ final class DictationDuneField {
   /// the crest like wind over sand.
   private var history = [CGFloat](repeating: 0, count: 16)
   private var level: CGFloat = 0
+  private var openedAt: TimeInterval?
+  private var rise: CGFloat = 0
   private var now: TimeInterval = 0
   private var historyAt: TimeInterval = 0
   private var grains: [Grain] = []
@@ -248,10 +262,19 @@ final class DictationDuneField {
     pendingGrains = min(pendingGrains + 3, 5)
   }
 
-  func advance(to time: TimeInterval, level target: CGFloat, size: CGSize, crestHeight: CGFloat) {
+  func advance(to time: TimeInterval, level target: CGFloat, isStarting: Bool, size: CGSize, crestHeight: CGFloat) {
     // The first frame, and the first after a pause, has no useful interval.
     let elapsed = min(max(time - now, 0), 0.05)
     now = time
+    // Lift the crest on tap without inventing speech or launching word grains.
+    if isStarting {
+      let start = openedAt ?? time
+      openedAt = start
+      let progress = min(1, max(0, time - start) / 0.2)
+      rise = 0.35 * (1 - pow(1 - progress, 3))
+    } else {
+      rise *= exp(-10 * elapsed)
+    }
     // Up fast, down slower, at the same speed for any frame rate.
     let rate: CGFloat = target > level ? 26 : 8
     level += (target - level) * (1 - exp(-rate * elapsed))
@@ -296,7 +319,7 @@ final class DictationDuneField {
   private func height(at unit: CGFloat, crestHeight: CGFloat) -> CGFloat {
     let reach = abs(unit - Self.crest) * 24
     let index = min(Int(reach), history.count - 2)
-    let voice = history[index] + (history[index + 1] - history[index]) * min(reach - CGFloat(index), 1)
+    let voice = max(rise, history[index] + (history[index + 1] - history[index]) * min(reach - CGFloat(index), 1))
     let wind = sin(unit * 17 - now * 2.2) * 0.07 + sin(unit * 41 - now * 5.1) * 0.05
     return Self.profile(unit) * crestHeight * min(0.24 + 0.72 * voice + wind * (0.4 + voice), 1)
   }

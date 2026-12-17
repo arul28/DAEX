@@ -313,7 +313,7 @@ export const CloudLaneJobCard = React.memo(function CloudLaneJobCard({
               trailing={<StageTime stage={stage} />}
             />
             {(stage.status === "failed" || stage.status === "warning") && stage.error ? (
-              <StageErrorCallout error={stage.error} className={metaSize} />
+              <StageErrorCallout error={stage.error} compact={compact} className={metaSize} />
             ) : null}
           </li>
         ))}
@@ -330,10 +330,10 @@ export const CloudLaneJobCard = React.memo(function CloudLaneJobCard({
             dismiss: { onDismiss: () => setError(null) },
           }}
         />
-      ) : jobErrorLine ? <StageErrorCallout error={jobErrorLine} className={cn("ml-0 mt-1.5", metaSize)} /> : null}
+      ) : jobErrorLine ? <StageErrorCallout error={jobErrorLine} compact className={cn("mt-1.5", metaSize)} /> : null}
       {notice ? <p className={cn("mt-1.5 leading-snug text-fg/55", metaSize)}>{notice}</p> : null}
       {failed || canCancel(job) ? (
-        <div className={cn("mt-1 flex min-w-0 flex-wrap items-center gap-x-1 gap-y-1 border-t border-fg/[0.05] pt-1.5 -mx-1.5", metaSize)}>
+        <div className={cn("mt-1 flex min-w-0 flex-wrap items-center gap-x-1 gap-y-1 border-t border-fg/[0.05] pt-1.5", !headless && "-mx-1.5", metaSize)}>
           <span className="ml-auto" aria-hidden />
           {failed ? (
             <TextAction tone="primary" disabled={busy != null} onClick={() => void run("retry")}>

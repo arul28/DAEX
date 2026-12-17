@@ -148,6 +148,8 @@ export function startAdeCloudLaunch(input: {
   os?: "linux" | "mac";
   originUrl: string | null;
   binding: OpenProjectBinding;
+  /** Machine that owns any attachments staged before DAEX Cloud was picked. */
+  attachmentOwner?: OpenProjectBinding | null;
   draftSnapshot?: ChatLaunchLocalRecord["draftSnapshot"];
   cli?: ChatLaunchLocalRecord["cli"];
   newDraftMarkAtSend?: ChatLaunchLocalRecord["newDraftMarkAtSend"];
@@ -168,6 +170,7 @@ export function startAdeCloudLaunch(input: {
   registerChatLaunchLocalRecord(args.launchId, {
     args,
     pin: input.binding,
+    ...(input.attachmentOwner !== undefined ? { attachmentOwner: input.attachmentOwner } : {}),
     draftSnapshot: input.draftSnapshot ?? null,
     cli: input.cli ?? null,
     ...(input.newDraftMarkAtSend ? { newDraftMarkAtSend: input.newDraftMarkAtSend } : {}),

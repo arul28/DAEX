@@ -32,6 +32,9 @@ struct TileGrid {
   // Grid updates since the last sample. Above zero, DXGI's rectangles for a
   // frame in between were spent elsewhere, so a sample's rectangles are partial.
   int updatesSinceReport = 0;
+  // Monotonic per-lane sequence counter incremented only when a new whole-lane
+  // frame changes at least one tile (or initializes/resizes the grid).
+  uint64_t frameSeq = 0;
 
   void markReported() {
     unreported = 0;

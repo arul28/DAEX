@@ -400,6 +400,7 @@ func buildWorkRootSessionPresentation(
   )
   let subagentMarkByParentId = workNestedSubagentMarks(
     from: spawnIndex,
+    sessions: displaySessions,
     chatSummaries: chatSummaries,
     now: now
   )
@@ -565,6 +566,7 @@ private func workRootSessionPresentationRenderSignature(
     hasher.combine(session.steeringInput)
     hasher.combine(session.chatSessionId)
     hasher.combine(session.orchestrationParentSessionId)
+    hasher.combine(session.settledSubagentCount)
     hasher.combine(session.launchedBySessionId)
     hasher.combine(session.spawnKind)
     hasher.combine(session.archivedAt)

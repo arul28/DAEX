@@ -333,11 +333,11 @@ const ACT_ACTIONS: Record<string, Record<string, CuaActionKind>> = {
   },
   app_control: {
     agentClick: "click", agentHover: "hover", agentFill: "fill", agentClear: "clear", agentType: "type", agentPress: "press",
-    agentScroll: "scroll", agentWait: "wait", click: "click", typeText: "type", scroll: "scroll", dispatchKey: "press",
+    agentScroll: "scroll", agentWait: "wait", settle: "wait", click: "click", typeText: "type", scroll: "scroll", dispatchKey: "press",
     launch: "open", switchWindow: "other", batch: "batch",
   },
   built_in_browser: {
-    click: "click", typeText: "type", dispatchKey: "press", scroll: "scroll", fill: "fill", clear: "clear", wait: "wait",
+    click: "click", typeText: "type", dispatchKey: "press", scroll: "scroll", fill: "fill", clear: "clear", wait: "wait", settle: "wait",
     hover: "hover", drag: "drag", selectOption: "select", uploadFile: "upload", dropFiles: "upload", paste: "paste",
     navigate: "navigate", createTab: "navigate", reload: "navigate", goBack: "navigate", goForward: "navigate", batch: "batch",
   },

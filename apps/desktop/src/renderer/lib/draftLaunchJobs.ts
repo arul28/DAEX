@@ -89,6 +89,8 @@ export type DraftLaunchSnapshot = {
   attachments: AgentChatFileRef[];
   /** Renderer-only identities aligned one-to-one with attachments. */
   attachmentDraftIds?: string[];
+  /** Original `ade-held:` paths staged for this specific launch; released only when this launch commits. */
+  stagedHeldAttachmentPaths?: string[];
   contextAttachments: AgentChatContextAttachment[];
   iosContextItems: IosElementContextItem[];
   appControlContextItems: AppControlContextItem[];

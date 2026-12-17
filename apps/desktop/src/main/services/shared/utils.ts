@@ -883,6 +883,21 @@ export function secureRenameWithinRoot(root: string, sourceCandidate: string, ta
 } {
   const sourcePath = resolvePathWithinRoot(root, sourceCandidate, { allowMissing: false });
   const { targetPath } = prepareMutationTargetWithinRoot(root, targetCandidate);
+  // Staged file copies (`fileTransfer.ts`) write to a sibling `.daex-copy-*.tmp`
+  // file and rename over the destination on completion. Preserve an existing
+  // destination's POSIX permission bits (e.g. `0755` scripts, `0600` secrets)
+  // before replacing it so umask defaults never strip or widen permissions.
+  const sourceBase = path.basename(sourcePath);
+  if (sourceBase.startsWith(".daex-copy-") && sourceBase.endsWith(".tmp")) {
+    const mode = existingFileMode(targetPath);
+    if (mode !== undefined) {
+      try {
+        nonAsarFs.chmodSync(sourcePath, mode);
+      } catch {
+        // Best-effort on filesystems without POSIX permission bits.
+      }
+    }
+  }
   nonAsarFs.renameSync(sourcePath, targetPath);
   return { sourcePath, targetPath };
 }

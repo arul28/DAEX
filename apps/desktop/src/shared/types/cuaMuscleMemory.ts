@@ -6,7 +6,7 @@
  */
 import type { CuaSurface } from "./cuaTelemetry";
 
-export const CUA_STEP_ACTIONS = ["click", "fill", "toggle", "press"] as const;
+export const CUA_STEP_ACTIONS = ["click", "fill", "select", "toggle", "press"] as const;
 export type CuaStepAction = (typeof CUA_STEP_ACTIONS)[number];
 
 export const CUA_STEP_EXPECTATIONS = ["appears", "gone", "changed"] as const;
@@ -35,7 +35,7 @@ export type CuaFlowStep = {
   /** What the caller should see after the step. `label` is dropped once text was typed: it may repeat it. */
   expect?: { kind: CuaStepExpectation; label?: string; stateHash?: string };
 } & (
-  | { action: "click" | "fill" }
+  | { action: "click" | "fill" | "select" }
   /** On or off after the step: a blind second toggle undoes the first. */
   | { action: "toggle"; to: boolean }
   /** A named key or a shortcut, never a typed character. */
@@ -112,12 +112,20 @@ export type CuaMatchOptions = {
    * show dialogs on their own; every other surface must pass this, `[]` for none.
    */
   dialogs?: readonly string[];
+  /** Live document `performance.timeOrigin` for web/CDP surfaces. */
+  timeOrigin?: number | null;
+  /** Expected document `performance.timeOrigin` bound earlier in the same flow/session. */
+  expectedTimeOrigin?: number | null;
 };
 
 export type CuaMatchRefusal =
   | "unexpected_modal"
   | "missing_target"
   | "ambiguous_target"
+  /** A control with the same role/label/identifier exists, but its row/container context changed (recycled row). */
+  | "context_changed"
+  /** The document `timeOrigin` changed since the step/flow was bound. */
+  | "document_reloaded"
   /** This surface's element list does not show dialogs, and the caller passed none. */
   | "dialogs_unknown";
 

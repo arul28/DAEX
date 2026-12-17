@@ -30,8 +30,10 @@ type GoalCall = {
   send(method: string, args: Fields): Promise<Fields>;
   read(capture?: boolean, fresh?: boolean): Promise<Fields>;
   canGuardPress(observation: Fields, node: Fields): boolean;
-  describe(observation: Fields): { revision: string; treeRevision: string; elements: Fields[]; guard: { dialogs: unknown[] } };
+  describe(observation: Fields): { revision: string; treeRevision: string; elements: Fields[]; guard: { dialogs: unknown[]; windows?: unknown }; incompleteTree?: boolean };
 };
+
+const STALE_DISPATCH_ERROR_RE = /Batch page changed before dispatch|The observed control changed|The observed document reloaded|The observed page URL changed|row or container context changed|expired or was pruned|Stale or ambiguous element ref|No matching .* element was found/i;
 
 const text = (...values: unknown[]) => values.find((v): v is string => typeof v === "string" && !!v.trim())?.trim() ?? "";
 const roleOf = (node: Fields) => text(node.role, node.elementType, node.tagName);
@@ -96,7 +98,7 @@ function stateHash(observation: Fields, elements: Fields[]) {
   const dom = asRecord(observation.dom);
   const state = [observation.url, observation.title, dom?.textKey ?? dom?.text ?? dom?.textPreview,
     Array.isArray(observation.foreground) ? observation.foreground[1] : null,
-    elements.map((node) => [roleOf(node), labelOf(node), node.identifier, node.text, node.value,
+    elements.map((node) => [roleOf(node), labelOf(node), node.context, node.identifier, node.text, node.value,
       node.checked, node.selected, node.expanded, node.disabled, node.enabled])];
   return createHash("sha256").update(JSON.stringify(state)).digest("hex");
 }
@@ -140,11 +142,12 @@ export async function runCuaGoal(call: GoalCall) {
   let current: ReplayScreen = { nodes: [], dialogs: [] };
   let view: ReflexObservation;
   let observed: Fields;
-  let snapshot: ReturnType<GoalCall["describe"]>;
-  let pendingSnapshot: typeof snapshot | undefined;
-  let acted = false;
+  type DescribedObservation = ReturnType<GoalCall["describe"]>;
+  let snapshot: DescribedObservation;
+  let pendingSnapshot: DescribedObservation | undefined;
   let frame: ReflexFrame | null = null;
   let viewport: ReflexRect | undefined;
+  const describeObservation = (observation: Fields): DescribedObservation => describe(observation);
   const context = (visible: string) => JSON.stringify({
     visible,
     switches: view.elements.filter((el) => el.checked != null && el.label).slice(0, 12)
@@ -155,23 +158,47 @@ export async function runCuaGoal(call: GoalCall) {
   const control = (node: Fields, index: number) => {
     const role = roleOf(node);
     const label = controlLabel(node);
+    const tagName = text(node.tagName) || undefined;
+    const context = text(node.context) || undefined;
+    const placeholder = text(node.placeholder) || undefined;
+    const editable = node.editable === true ? true : undefined;
+    const rawOptions = Array.isArray(node.options)
+      ? node.options
+          .map((opt) => asRecord(opt))
+          .filter((opt): opt is Fields => Boolean(opt))
+          .map((opt) => ({ value: typeof opt.value === "string" ? opt.value : "", label: typeof opt.label === "string" ? opt.label : "" }))
+          .filter((opt) => opt.value.length > 0 || opt.label.length > 0)
+      : undefined;
     const toggle = /switch|toggle|checkbox/i.test(role + " " + text(node.elementType)) || typeof node.checked === "boolean";
     const checked = toggle ? checkedOf(node) ?? undefined : undefined;
     const metadata = asRecord(node.metadata);
     const unplaced = metadata?.ADEUnplaced || asRecord(metadata?.accessibility)?.ADEUnplaced;
-    return { ref: String(index), role, label, checked, bounds: rectangle(node.frame ?? node.bounds),
+    return {
+      ref: String(index),
+      role,
+      label,
+      ...(tagName ? { tagName } : {}),
+      ...(context ? { context } : {}),
+      ...(placeholder ? { placeholder } : {}),
+      ...(editable ? { editable } : {}),
+      ...(rawOptions && rawOptions.length > 0 ? { options: rawOptions } : {}),
+      checked,
+      bounds: rectangle(node.frame ?? node.bounds),
       disabled: node.mixed === true || isDisabled(node) || node.password === true || !!unplaced ||
         node.hidden === true || node.visible === false || (/^tab$/i.test(role) && node.selected === true) ||
-        (toggle && checked == null) || !text(mobile ? node.ref : node.handle) };
+        (toggle && checked == null) || !text(mobile ? node.ref : node.handle),
+    };
   };
-  const valid = (observation: Fields, live = describe(observation), ref = false) =>
+  const valid = (observation: Fields, live = describeObservation(observation), ref = false) =>
     !live.guard.dialogs.length && sameTarget(observation) && observation.url === observed.url &&
     (ref ? isDeepStrictEqual(live.guard, snapshot.guard) : live.treeRevision === snapshot.treeRevision);
   const captureFrame = async (revision: string) => {
     signal?.throwIfAborted();
-    if (input.windowId != null || revision !== view.revision || !viewport) return null;
+    if (revision !== view.revision || !viewport) return null;
     const captured = mobile ? await send("frame", {}) : await read(true);
-    if ((!mobile && !valid(captured)) || captured.screenshotWarning || captured.captureError ||
+    // Frame capture only needs the same target/URL/dialog/guard scope (`ref = true`),
+    // so benign dynamic ticks (clocks, spinners) do not block OCR/vision fallback.
+    if ((!mobile && !valid(captured, undefined, true)) || captured.screenshotWarning || captured.captureError ||
         (captured.deviceUdid != null && captured.deviceUdid !== observed.deviceUdid) ||
         (captured.laneId != null && captured.laneId !== lane)) return null;
     const path = text(captured.screenshotPath, captured.filePath);
@@ -199,7 +226,7 @@ export async function runCuaGoal(call: GoalCall) {
     async readContext() {
       // Agent observations on Electron contain only controls and a text
       // digest. Ask the same session for visible non-interactive labels.
-      if (domain !== "app_control" || !acted || !observed.sessionId || !observed.cdpTargetId) return view.context!;
+      if (domain !== "app_control" || !observed.sessionId || !observed.cdpTargetId) return view.context!;
       signal?.throwIfAborted();
       // This is supplemental context. Never mix labels from another target
       // into the decision. The mandatory pre-click read still authorizes it.
@@ -223,19 +250,30 @@ export async function runCuaGoal(call: GoalCall) {
       observed = observation;
       pending = undefined;
       frame = null;
-      snapshot = pendingSnapshot ?? describe(observation);
+      snapshot = pendingSnapshot ?? describeObservation(observation);
       pendingSnapshot = undefined;
-      const { elements, revision, guard } = snapshot;
+      const { elements, revision, guard, incompleteTree } = snapshot;
       const dialogs = guard.dialogs.map((d) => Array.isArray(d) ? text(web ? d[2] : d[1]) : text(d));
-      current = { nodes: elements, dialogs };
-      const screen = asRecord(observation.screen) ?? observation;
       const dom = asRecord(observation.dom);
-      viewport = rectangle({ x: 0, y: 0, ...asRecord(dom?.viewport) }) ?? rectangle(asRecord(observation.display)?.bounds)
+      const timeOrigin = typeof dom?.timeOrigin === "number" && Number.isFinite(dom.timeOrigin)
+        ? dom.timeOrigin
+        : undefined;
+      current = { nodes: elements, dialogs, ...(timeOrigin != null ? { timeOrigin } : {}) };
+      const screen = asRecord(observation.screen) ?? observation;
+      const targetWindow = input.windowId != null && Array.isArray(observation.windows)
+        ? observation.windows.find((w) => asRecord(w)?.id === input.windowId)
+        : null;
+      viewport = rectangle({ x: 0, y: 0, ...asRecord(dom?.viewport) })
+        ?? rectangle(asRecord(targetWindow)?.bounds)
+        ?? rectangle(asRecord(observation.display)?.bounds)
         ?? rectangle({ x: 0, y: 0, ...asRecord(observation.viewport) })
-        ?? rectangle(screen.bounds) ?? rectangle({ x: 0, y: 0, width: screen.width, height: screen.height });
+        ?? rectangle(screen.bounds)
+        ?? rectangle({ x: 0, y: 0, width: screen.width, height: screen.height });
       view = {
         revision,
         blocked: dialogs.length > 0 || !sameTarget(observation),
+        ...(incompleteTree ? { incompleteTree: true } : {}),
+        ...(timeOrigin != null ? { timeOrigin } : {}),
         elements: elements.map(control),
       };
       view.context = context(visibleText(elements, dom));
@@ -246,23 +284,46 @@ export async function runCuaGoal(call: GoalCall) {
       // authorized target and bind the click to its new handle, never an index.
       const index = "ref" in action ? Number(action.ref) : -1;
       const button = snapshot.elements[index];
-      const guardedPress = consecutiveReplay && button && view.elements[index]?.checked == null &&
+      const guardedPress = action.kind === "click" && consecutiveReplay && button && view.elements[index]?.checked == null &&
         call.canGuardPress(observed, button);
       const before = guardedPress ? observed : await read();
-      const fresh = guardedPress ? snapshot : describe(before);
-      if (revision !== snapshot.revision || !valid(before, fresh, "ref" in action)) return "blocked";
+      const fresh = guardedPress ? snapshot : describeObservation(before);
+      const observedTimeOrigin = asRecord(observed.dom)?.timeOrigin;
+      const beforeTimeOrigin = asRecord(before.dom)?.timeOrigin;
+      const documentReloaded = typeof observedTimeOrigin === "number"
+        && typeof beforeTimeOrigin === "number"
+        && observedTimeOrigin !== beforeTimeOrigin;
+      if (revision !== snapshot.revision || documentReloaded || !valid(before, fresh, "ref" in action)) {
+        if (fresh.guard.dialogs.length || !sameTarget(before) || before.url !== observed.url) {
+          return "blocked";
+        }
+        if ("ref" in action && isDeepStrictEqual(fresh.guard.windows, snapshot.guard.windows)) {
+          pending = before;
+          pendingSnapshot = fresh;
+          return "stale";
+        }
+        return "blocked";
+      }
       let args: Fields;
       let method = mobile ? "tapElement" : web && domain === "app_control" ? "agentClick" : "click";
+      if (action.kind === "fill") {
+        if (!web) return "blocked";
+        method = domain === "app_control" ? "agentFill" : "fill";
+      } else if (action.kind === "select") {
+        if (domain !== "built_in_browser") return "blocked";
+        method = "selectOption";
+      }
       let toggle: boolean | undefined;
       if ("ref" in action) {
         const target = view.elements[index];
         if (!button || !target || target.disabled) return "blocked";
         // A clock tick can change the tree and shift every index. Resolve
-        // identity before using the new ref. Only an unchanged tree lets us
-        // distinguish a pre-existing disabled namesake from a swapped target.
+        // identity before using the new ref, including row `context` so a
+        // recycled row at the same slot is rejected cleanly.
         const unchanged = fresh.treeRevision === snapshot.treeRevision;
         const matches = fresh.elements.filter((item) =>
           (!unchanged || !isDisabled(item)) && roleOf(item) === target.role && controlLabel(item) === target.label &&
+          (item.context ?? null) === (button.context ?? null) &&
           item.identifier === button.identifier && item.selector === button.selector &&
           item.testId === button.testId && item.windowId === button.windowId &&
           item.resourceId === button.resourceId && item.packageName === button.packageName &&
@@ -275,10 +336,21 @@ export async function runCuaGoal(call: GoalCall) {
         const live = control(node, index);
         if (live.disabled || live.checked !== target.checked ||
             node.enabled !== button.enabled || node.selected !== button.selected) return "blocked";
-        toggle = target.checked;
+        toggle = action.kind === "click" ? target.checked : undefined;
         const key = mobile ? "ref" : "handle";
         if (!node[key] || fresh.elements.filter((item) => item[key] === node[key]).length !== 1) return "blocked";
-        args = mobile ? { query: { ref: node.ref } } : { handle: node.handle, ...(guardedPress ? { guardedPress: true } : {}) };
+        if (action.kind === "fill") {
+          typed.push(action.value);
+          args = { handle: node.handle, value: action.value };
+        } else if (action.kind === "select") {
+          args = {
+            handle: node.handle,
+            ...(action.optionValue != null ? { value: action.optionValue } : {}),
+            label: action.option,
+          };
+        } else {
+          args = mobile ? { query: { ref: node.ref } } : { handle: node.handle, ...(guardedPress ? { guardedPress: true } : {}) };
+        }
       } else {
         if (!frame || !viewport) return "blocked";
         const { point } = action;
@@ -295,13 +367,28 @@ export async function runCuaGoal(call: GoalCall) {
         if (domain === "app_control") args.coordinateSpace = "viewport";
       }
       signal?.throwIfAborted();
-      const result = await send(method, { ...args, ...(web ? { batchGuard: before.batchGuard, waitAfterMs: 0,
-        includeScreenshot: false, includeDiagnostics: false } : {}) });
+      let result: Fields;
+      try {
+        result = await send(method, { ...args, ...(web ? { batchGuard: before.batchGuard, waitAfterMs: 0,
+          includeScreenshot: false, includeDiagnostics: false } : {}) });
+      } catch (error) {
+        if (!signal?.aborted && error instanceof Error && STALE_DISPATCH_ERROR_RE.test(error.message)) {
+          const latest = await read().catch(() => null);
+          if (!latest) throw error;
+          const latestSnap = describeObservation(latest);
+          if (latestSnap.guard.dialogs.length || !sameTarget(latest) || latest.url !== observed.url) {
+            return "blocked";
+          }
+          pending = latest;
+          pendingSnapshot = latestSnap;
+          return "stale";
+        }
+        throw error;
+      }
       if ((guardedPress && result.silent !== true) || result.focus === "none" || result.ok === false || result.success === false || asRecord(result.effect)?.status === "waiting_for_approval"
         || (Array.isArray(result.batchDialogs) && result.batchDialogs.length)) return "blocked";
       pending = (!mobile && asRecord(result.observation)) || await read();
-      acted = true;
-      const after = describe(pending);
+      const after = describeObservation(pending);
       pendingSnapshot = after;
       if (after.guard.dialogs.length || !sameTarget(pending)) return "blocked";
       if ("point" in action && snapshot.treeRevision === after.treeRevision) {
@@ -314,7 +401,44 @@ export async function runCuaGoal(call: GoalCall) {
           return "unconfirmed";
         }
         if (mobile && !valid(await read())) return "blocked";
-      } else if (fresh.revision === after.revision) return "unconfirmed";
+      } else if (fresh.revision === after.revision) {
+        if (action.kind === "click") return "unconfirmed";
+        // For unchanged fill/select revisions, confirm either via the driver's
+        // own effect check (covers redacted/password fields) or by verifying
+        // the live control actually holds the requested value/option.
+        const driverObserved = asRecord(result.effect)?.status === "observed";
+        if (!driverObserved) {
+          const was = button;
+          const afterMatches = was
+            ? after.elements.filter((el) =>
+              roleOf(el) === roleOf(was)
+              && (was.context ?? null) === (el.context ?? null)
+              && (was.selector ? el.selector === was.selector : was.identifier ? el.identifier === was.identifier : labelOf(el) === labelOf(was)))
+            : [];
+          const liveEl = afterMatches.length === 1 ? afterMatches[0] : null;
+          if (!liveEl) return "unconfirmed";
+          if (action.kind === "fill") {
+            if (typeof liveEl.value !== "string" || liveEl.value !== action.value) return "unconfirmed";
+          } else {
+            const norm = (s: unknown) => (typeof s === "string" ? s.trim().toLowerCase() : "");
+            const liveVal = norm(liveEl.value);
+            const liveText = norm(liveEl.text);
+            const wantedVal = norm(action.optionValue);
+            const wantedOpt = norm(action.option);
+            const selectedOptionMatches = Array.isArray(liveEl.options) && liveEl.options.some((opt) => {
+              const rec = asRecord(opt);
+              if (!rec) return false;
+              const optVal = norm(rec.value);
+              const optLabel = norm(rec.label);
+              return optVal === liveVal && ((wantedVal && optVal === wantedVal) || (wantedOpt && (optVal === wantedOpt || optLabel === wantedOpt)));
+            });
+            const matched = (wantedVal && liveVal === wantedVal)
+              || (wantedOpt && (liveVal === wantedOpt || liveText === wantedOpt))
+              || selectedOptionMatches;
+            if (!matched) return "unconfirmed";
+          }
+        }
+      }
       lastClickHash = undefined;
       if (toggle != null) {
         const was = button!;

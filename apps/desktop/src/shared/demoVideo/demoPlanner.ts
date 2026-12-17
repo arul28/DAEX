@@ -15,10 +15,12 @@
  * - A page load is waiting on the app: a changing screen speeds up.
  * - The few seconds after an action show its result: a large change plays at
  *   normal speed, a small one (a spinner, a progress bar) speeds up.
- * - Otherwise the agent's state decides. While it thinks, or between turns,
- *   nothing on the screen is caused by it, so any change counts as still. While
- *   a tool runs, a changing screen speeds up. A recording with no agent (a
- *   person's own) plays large changes and speeds up small ones.
+ * - Otherwise the agent's state decides for still/busy screens: while it thinks
+ *   or between turns, still/busy stretches count as still, and while a tool
+ *   runs, busy stretches speed up. Active screen motion (large changes or
+ *   sustained moving sprites/gameplay) always plays at normal speed so real-time
+ *   visual activity is never crushed. A recording with no agent (a person's
+ *   own) plays large/sustained changes and speeds up small ones.
  *
  * A still stretch longer than 2 s keeps 0.75 s and the rest is cut. A speed-up
  * picks 2×, 4×, 8× or 16× so the stretch plays in about 2.5 s; past 16× the
@@ -92,6 +94,16 @@ const ACTIVITY_CARRY = 0.6;
  * blinks twice a second, so it stays still.
  */
 const STEADY_CHANGES_PER_SECOND = 4;
+/**
+ * Sustained continuous motion (e.g. a Pong ball or gameplay sprite) that keeps
+ * changing frames across at least this window promotes from busy (`1`, sped up)
+ * to active (`2`, 1× real-time play) when its changed region moves across the
+ * screen (or continuously animates without a stationary box). A brief static
+ * spinner stays at `1`; a 2 Hz caret or clock tick stays at `0`.
+ */
+const SUSTAINED_MOTION_MIN_SECONDS = 1.5;
+const SUSTAINED_MOTION_MIN_FRAMES = 4;
+const SUSTAINED_MOTION_BOX_TRAVEL = 0.04;
 const MOMENT_BEFORE = 0.3;
 const MOMENT_AFTER = 1.2;
 const RESULT_WINDOW = 4.0;
@@ -292,15 +304,61 @@ function decideBins(track: DemoTrack | null, analysis: DemoAnalysis, duration: n
     }
   }
 
+  const framesByBin: Array<Array<DemoAnalysis["frames"][number]>> = Array.from({ length: count }, () => []);
   analysis.frames.forEach((frame, index) => {
     if (index === 0 && frame.t <= BIN_SECONDS) return;
+    const bin = Math.min(count - 1, Math.max(0, Math.floor(frame.t / BIN_SECONDS)));
+    if (frame.changed > 0) framesByBin[bin]!.push(frame);
     const level = frameLevel(frame);
     if (level === 0) return;
-    const first = Math.min(count - 1, Math.max(0, Math.floor(frame.t / BIN_SECONDS)));
-    for (let bin = first; bin <= Math.min(count - 1, first + carryBins); bin += 1) {
-      levels[bin] = Math.max(levels[bin]!, level) as Level;
+    for (let target = bin; target <= Math.min(count - 1, bin + carryBins); target += 1) {
+      levels[target] = Math.max(levels[target]!, level) as Level;
     }
   });
+
+  // Promote sustained small continuous motion (≥ 1.5 s) from level 1 to level 2
+  // so moving gameplay sprites (e.g. a Pong ball) play at 1× real time instead
+  // of being crushed to 2.5 s. Stationary blinkers stayed at level 0 above;
+  // brief or stationary spinners stay at level 1.
+  const sustainedBins = Math.round(SUSTAINED_MOTION_MIN_SECONDS / BIN_SECONDS);
+  if (sustainedBins > 0 && count >= sustainedBins) {
+    const promote = new Array<boolean>(count).fill(false);
+    let nonZeroRun = 0;
+    for (let bin = 0; bin < count; bin += 1) {
+      nonZeroRun = levels[bin]! >= 1 ? nonZeroRun + 1 : 0;
+      if (nonZeroRun < sustainedBins) continue;
+      const wStart = bin - sustainedBins + 1;
+      let changedCount = 0;
+      let boxedCount = 0;
+      let minCx = Infinity;
+      let maxCx = -Infinity;
+      let minCy = Infinity;
+      let maxCy = -Infinity;
+      for (let k = wStart; k <= bin; k += 1) {
+        for (const frame of framesByBin[k]!) {
+          changedCount += 1;
+          if (frame.box) {
+            boxedCount += 1;
+            const cx = frame.box[0] + frame.box[2] / 2;
+            const cy = frame.box[1] + frame.box[3] / 2;
+            if (cx < minCx) minCx = cx;
+            if (cx > maxCx) maxCx = cx;
+            if (cy < minCy) minCy = cy;
+            if (cy > maxCy) maxCy = cy;
+          }
+        }
+      }
+      if (changedCount < SUSTAINED_MOTION_MIN_FRAMES) continue;
+      const movingBoxes = boxedCount >= 2 && Math.hypot(maxCx - minCx, maxCy - minCy) >= SUSTAINED_MOTION_BOX_TRAVEL;
+      const unboxedSteady = boxedCount < 2 && changedCount >= Math.ceil(SUSTAINED_MOTION_MIN_SECONDS * STEADY_CHANGES_PER_SECOND);
+      if (movingBoxes || unboxedSteady) {
+        for (let k = wStart; k <= bin; k += 1) promote[k] = true;
+      }
+    }
+    for (let bin = 0; bin < count; bin += 1) {
+      if (promote[bin]) levels[bin] = 2;
+    }
+  }
 
   const moments = new Array<boolean>(count).fill(false);
   const results = new Array<boolean>(count).fill(false);
@@ -338,7 +396,7 @@ function decideBins(track: DemoTrack | null, analysis: DemoAnalysis, duration: n
     const time = (bin + 0.5) * BIN_SECONDS;
     if (moments[bin]) decisions[bin] = "play";
     else if (loads[bin]) decisions[bin] = level === 0 ? "still" : "speed";
-    else if (results[bin] || !knowsAgent) decisions[bin] = byLevel(level);
+    else if (level === 2 || results[bin] || !knowsAgent) decisions[bin] = byLevel(level);
     else {
       const agent = agentAt(time);
       decisions[bin] = agent === "tool" ? (level === 0 ? "still" : "speed") : "still";

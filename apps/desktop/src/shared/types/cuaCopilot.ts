@@ -16,10 +16,10 @@ export type CopilotMode = (typeof COPILOT_MODES)[number];
 export const COPILOT_TONES = ["cyan", "emerald", "amber", "crimson"] as const;
 export type CopilotTone = (typeof COPILOT_TONES)[number];
 
-export const COPILOT_ANNOTATION_KINDS = ["ring", "arrow", "ripple", "cursor"] as const;
+export const COPILOT_ANNOTATION_KINDS = ["ring", "arrow", "ripple", "cursor", "strokes"] as const;
 export type CopilotAnnotationKind = (typeof COPILOT_ANNOTATION_KINDS)[number];
 
-export const COPILOT_INPUT_OPS = ["click", "type", "press", "scroll"] as const;
+export const COPILOT_INPUT_OPS = ["click", "type", "press", "scroll", "drag"] as const;
 export type CopilotInputOp = (typeof COPILOT_INPUT_OPS)[number];
 
 export const COPILOT_MODIFIERS = ["cmd", "shift", "option", "control"] as const;
@@ -53,6 +53,7 @@ export const COPILOT_ERROR_CODES = [
   "copilot_target_changed",
   "copilot_target_refused",
   "copilot_person_active",
+  "copilot_app_ambiguous",
   "copilot_invalid",
   // The computer is not ready for it
   "copilot_helper_missing",
@@ -64,12 +65,20 @@ export type CopilotErrorCode = (typeof COPILOT_ERROR_CODES)[number];
 export const COPILOT_PLACEMENTS = ["left", "right", "full", "top-left", "top-right", "bottom-left", "bottom-right"] as const;
 export type CopilotWindowArgs = { op: "open" | "focus" | "tile"; app: string; placement?: typeof COPILOT_PLACEMENTS[number] };
 
+export type CopilotPoint = { x: number; y: number };
+export type CopilotRect = { x: number; y: number; width: number; height: number };
+
 /** A point in the pixels of the newest look, or text that is in it exactly once. */
-export type CopilotTarget = { x: number; y: number } | { text: string };
+export type CopilotTarget = CopilotPoint | { text: string };
 
 export type CopilotAnnotateArgs = {
   kind: CopilotAnnotationKind;
-  target: CopilotTarget;
+  /** Required for ring, arrow, ripple, cursor; omitted for freehand `strokes`. */
+  target?: CopilotTarget;
+  /** Polyline strokes in the newest look's pixels (for `kind: "strokes"`). */
+  strokes?: ReadonlyArray<ReadonlyArray<CopilotPoint>>;
+  /** Stroke width in points for `kind: "strokes"`. */
+  strokeWidth?: number;
   /** The size of a ring around a point, in the look's pixels. A ring on text takes the text's size. */
   width?: number;
   height?: number;
@@ -79,10 +88,20 @@ export type CopilotAnnotateArgs = {
   id?: string;
 };
 
+export type CopilotAnnotateResult = {
+  id: string | null;
+  visible: boolean;
+  clipped: boolean;
+  rect: CopilotRect | null;
+  state: "visible" | "clipped" | "off_screen" | "transient";
+};
+
 export type CopilotInputArgs = {
   op: CopilotInputOp;
   /** Required for a click and a scroll. Typing and keys go to the control that has the keyboard. */
   target?: CopilotTarget;
+  /** Polyline path in the newest look's pixels (for `op: "drag"`). */
+  points?: ReadonlyArray<CopilotPoint>;
   button?: "left" | "right";
   count?: number;
   modifiers?: CopilotModifier[];
@@ -119,6 +138,37 @@ export type CopilotInputResult = {
   next: string;
 };
 
+export type CopilotModeCapability = {
+  draw: boolean;
+  foregroundInput: boolean;
+  backgroundInput: boolean;
+  windowControl: boolean;
+  scrollAndKeys: boolean;
+  drag: boolean;
+  notes: string;
+};
+
+export type CopilotCapabilities = {
+  platform: string;
+  modes: Record<CopilotMode, CopilotModeCapability>;
+  current: CopilotModeCapability | null;
+};
+
+export type CopilotTargetContext = {
+  app?: string;
+  owner?: string;
+  pid?: number;
+  windowId?: number;
+  profile?: string;
+  account?: string;
+};
+
+export type CopilotReviewDecisionResult = {
+  decided: boolean;
+  id: string | null;
+  decision: "allow" | "cancel";
+};
+
 export type CopilotStatus = {
   supported: boolean;
   active: boolean;
@@ -130,6 +180,12 @@ export type CopilotStatus = {
   /** DAEX's own overlay windows, which every capture leaves out. */
   overlayWindowIds: number[];
   startedAt: string | null;
+  /** Explicit manifest of what each screen control mode can and cannot do. */
+  capabilities?: CopilotCapabilities;
+  /** Preserved target context across actions and mode escalations. */
+  targetContext?: CopilotTargetContext | null;
+  /** Pending review card awaiting the person's Allow/Cancel decision, if any. */
+  pendingReview?: { id: string; label: string } | null;
 };
 
 /** The actions that read or drive the person's screen, so a person's hold refuses them. */
