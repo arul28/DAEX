@@ -5942,8 +5942,11 @@ export function createLaneService({
     if (protectedRootPaths.has(normalizedTarget) || protectedRootPaths.has(canonicalPath(normalizedTarget))) {
       return;
     }
-    // Never reap processes in a worktree still shared with (or enclosing/nested
-    // inside) another active lane.
+    // Never reap processes in a worktree still shared with another active lane
+    // or enclosing a nested active lane. Do NOT treat an outer parent lane (such
+    // as the primary lane at `projectRoot`, which contains `.ade/worktrees/*`)
+    // as a conflict: reaping `normalizedTarget` only stops processes inside
+    // `normalizedTarget` itself.
     const otherActiveLanes = db.all<{ worktree_path: string }>(
       "select worktree_path from lanes where project_id = ? and id != ? and status != 'archived'",
       [projectId, laneId],
@@ -5956,9 +5959,7 @@ export function createLaneService({
       return pathsEqual(otherNorm, normalizedTarget)
         || pathsEqual(otherCanon, targetCanon)
         || isPathInside(otherNorm, normalizedTarget)
-        || isPathInside(normalizedTarget, otherNorm)
-        || isPathInside(otherCanon, targetCanon)
-        || isPathInside(targetCanon, otherCanon);
+        || isPathInside(otherCanon, targetCanon);
     });
     if (sharedWithOtherActiveLane) return;
 

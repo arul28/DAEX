@@ -97880,7 +97880,7 @@ export function createAgentChatService(args: {
       }
     }
     await flushAllQueuedTranscriptWrites();
-    codexAppServerPool.disposeAll({ immediate: true });
+    codexAppServerPool.disposeAll();
     if (args.acpSessionPool) {
       args.acpSessionPool.disposeAll("dispose_all");
     } else {
