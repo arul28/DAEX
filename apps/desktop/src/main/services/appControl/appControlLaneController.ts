@@ -2408,9 +2408,11 @@ export function createAppControlLaneController(context: AppControlLaneController
 
   const APP_CONTROL_CDP_WARM_IDLE_MS = 3_000;
   let warmCdpClient: CdpClient | null = null;
+  let warmCdpConnecting: Promise<CdpClient> | null = null;
   let warmCdpEndpoint: string | null = null;
   let warmCdpTargetId: string | null = null;
   let warmCdpSessionId: string | null = null;
+  let warmCdpGeneration = 0;
   let warmCdpBorrows = 0;
   let warmCdpTimer: ReturnType<typeof setTimeout> | null = null;
   const pageDomainEnabledClients = new WeakSet<CdpClient>();
@@ -2424,6 +2426,9 @@ export function createAppControlLaneController(context: AppControlLaneController
 
   const closeWarmCdpClient = (): void => {
     clearWarmCdpTimer();
+    warmCdpGeneration += 1;
+    warmCdpConnecting = null;
+    warmCdpBorrows = 0;
     const client = warmCdpClient;
     warmCdpClient = null;
     warmCdpEndpoint = null;
@@ -2432,6 +2437,48 @@ export function createAppControlLaneController(context: AppControlLaneController
     if (client && !client.isClosed()) {
       void client.close();
     }
+  };
+
+  const acquireWarmCdpClient = async (session: AppControlSession): Promise<{ client: CdpClient; generation: number }> => {
+    const endpoint = session.cdpEndpoint!;
+    if (
+      (warmCdpClient || warmCdpConnecting)
+      && (warmCdpSessionId !== session.id
+        || warmCdpTargetId !== session.cdpTargetId
+        || warmCdpEndpoint !== endpoint
+        || (warmCdpClient && warmCdpClient.isClosed()))
+    ) {
+      closeWarmCdpClient();
+    }
+    clearWarmCdpTimer();
+    if (warmCdpClient && !warmCdpClient.isClosed()) {
+      return { client: warmCdpClient, generation: warmCdpGeneration };
+    }
+    const gen = warmCdpGeneration;
+    if (!warmCdpConnecting) {
+      warmCdpSessionId = session.id;
+      warmCdpTargetId = session.cdpTargetId;
+      warmCdpEndpoint = endpoint;
+      warmCdpConnecting = CdpClient.connect(endpoint).then((connected) => {
+        if (warmCdpGeneration !== gen || disposed) {
+          void connected.close();
+          return connected;
+        }
+        warmCdpClient = connected;
+        warmCdpConnecting = null;
+        return connected;
+      }, (error) => {
+        if (warmCdpGeneration === gen) {
+          warmCdpConnecting = null;
+          warmCdpSessionId = null;
+          warmCdpTargetId = null;
+          warmCdpEndpoint = null;
+        }
+        throw error;
+      });
+    }
+    const client = await warmCdpConnecting;
+    return { client, generation: gen };
   };
 
   const withCdp = async <T>(fn: (client: CdpClient, session: AppControlSession) => Promise<T>): Promise<T> => {
@@ -2454,38 +2501,27 @@ export function createAppControlLaneController(context: AppControlLaneController
     }
     // Reuse a short-lived warm CDP socket across rapid sequential agent calls
     // when no screencast client is active, avoiding a WebSocket handshake per RPC.
-    if (
-      warmCdpClient
-      && (warmCdpClient.isClosed()
-        || warmCdpSessionId !== session.id
-        || warmCdpTargetId !== session.cdpTargetId
-        || warmCdpEndpoint !== session.cdpEndpoint)
-    ) {
-      closeWarmCdpClient();
-    }
-    clearWarmCdpTimer();
-    const client = warmCdpClient ?? await CdpClient.connect(session.cdpEndpoint);
-    warmCdpClient = client;
-    warmCdpSessionId = session.id;
-    warmCdpTargetId = session.cdpTargetId;
-    warmCdpEndpoint = session.cdpEndpoint;
-    warmCdpBorrows += 1;
+    const { client, generation } = await acquireWarmCdpClient(session);
+    const owned = warmCdpGeneration === generation && warmCdpClient === client;
+    if (owned) warmCdpBorrows += 1;
     try {
       return await fn(client, session);
     } catch (error) {
       if (client.isClosed() && warmCdpClient === client) closeWarmCdpClient();
       throw error;
     } finally {
-      warmCdpBorrows = Math.max(0, warmCdpBorrows - 1);
-      if (warmCdpBorrows === 0 && warmCdpClient === client) {
-        if (disposed || client.isClosed()) {
-          closeWarmCdpClient();
-        } else {
-          warmCdpTimer = setTimeout(() => {
-            warmCdpTimer = null;
-            if (warmCdpBorrows === 0) closeWarmCdpClient();
-          }, APP_CONTROL_CDP_WARM_IDLE_MS);
-          warmCdpTimer.unref?.();
+      if (owned && warmCdpGeneration === generation && warmCdpClient === client) {
+        warmCdpBorrows = Math.max(0, warmCdpBorrows - 1);
+        if (warmCdpBorrows === 0) {
+          if (disposed || client.isClosed()) {
+            closeWarmCdpClient();
+          } else {
+            warmCdpTimer = setTimeout(() => {
+              warmCdpTimer = null;
+              if (warmCdpBorrows === 0 && warmCdpGeneration === generation) closeWarmCdpClient();
+            }, APP_CONTROL_CDP_WARM_IDLE_MS);
+            warmCdpTimer.unref?.();
+          }
         }
       }
     }

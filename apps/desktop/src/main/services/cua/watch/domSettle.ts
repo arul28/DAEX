@@ -12,6 +12,10 @@
  * JavaScript. Only clamped numeric and boolean constants are embedded.
  */
 
+import { INSTALL_IN_PAGE_NETWORK_TRACKER_SNIPPET } from "../../../../shared/agentObservation";
+
+export { INSTALL_IN_PAGE_NETWORK_TRACKER_SNIPPET };
+
 export const DEFAULT_DOM_SETTLE_QUIET_MS = 120;
 export const MIN_DOM_SETTLE_QUIET_MS = 16;
 export const MAX_DOM_SETTLE_QUIET_MS = 5_000;
@@ -61,104 +65,6 @@ export function normalizeDomSettleQuietMs(value: unknown): number {
 export function normalizeDomSettleTimeoutMs(value: unknown): number {
   return clampInt(value, DEFAULT_DOM_SETTLE_TIMEOUT_MS, MIN_DOM_SETTLE_TIMEOUT_MS, MAX_DOM_SETTLE_TIMEOUT_MS);
 }
-
-/**
- * Idempotent in-page `fetch`/`XMLHttpRequest` in-flight activity tracker.
- *
- * Stored under a global Symbol so it installs at most once per document and
- * never double-wraps `fetch` or `XMLHttpRequest.prototype.send`. Never captures
- * URLs, headers, or bodies — only request count and timestamps, with a 30s
- * orphan expiry so hung streams never wedge settle forever.
- */
-export const INSTALL_IN_PAGE_NETWORK_TRACKER_SNIPPET = String.raw`(() => {
-  const sym = Symbol.for("__adeCuaNetTrackerV1");
-  const existing = window[sym];
-  if (existing && typeof existing.pendingCount === "function") return existing;
-  const active = new Map();
-  let nextId = 1;
-  let lastActivityAt = performance.now();
-  const ORPHAN_MS = 30000;
-  const prune = () => {
-    const now = performance.now();
-    for (const [id, started] of active) {
-      if (now - started > ORPHAN_MS) active.delete(id);
-    }
-  };
-  const listeners = new Set();
-  const notify = () => {
-    lastActivityAt = performance.now();
-    for (const fn of listeners) {
-      try { fn(); } catch {}
-    }
-  };
-  const begin = () => {
-    prune();
-    const id = nextId++;
-    active.set(id, performance.now());
-    notify();
-    let done = false;
-    return () => {
-      if (done) return;
-      done = true;
-      active.delete(id);
-      notify();
-    };
-  };
-  if (typeof window.fetch === "function") {
-    const origFetch = window.fetch;
-    try {
-      window.fetch = function(...args) {
-        const end = begin();
-        try {
-          const promise = origFetch.apply(this, args);
-          if (promise && typeof promise.then === "function") {
-            promise.then(end, end);
-          } else {
-            end();
-          }
-          return promise;
-        } catch (err) {
-          end();
-          throw err;
-        }
-      };
-    } catch {}
-  }
-  if (typeof XMLHttpRequest === "function" && XMLHttpRequest.prototype && typeof XMLHttpRequest.prototype.send === "function") {
-    const origSend = XMLHttpRequest.prototype.send;
-    try {
-      XMLHttpRequest.prototype.send = function(...args) {
-        const end = begin();
-        const finish = () => {
-          this.removeEventListener("loadend", finish);
-          this.removeEventListener("abort", finish);
-          this.removeEventListener("error", finish);
-          end();
-        };
-        this.addEventListener("loadend", finish, { once: true });
-        this.addEventListener("abort", finish, { once: true });
-        this.addEventListener("error", finish, { once: true });
-        try {
-          return origSend.apply(this, args);
-        } catch (err) {
-          finish();
-          throw err;
-        }
-      };
-    } catch {}
-  }
-  const tracker = {
-    pendingCount: () => { prune(); return active.size; },
-    lastActivityAt: () => lastActivityAt,
-    subscribe: (fn) => { listeners.add(fn); return () => listeners.delete(fn); },
-  };
-  try {
-    Object.defineProperty(window, sym, { value: tracker, configurable: false, enumerable: false, writable: false });
-  } catch {
-    window[sym] = tracker;
-  }
-  return tracker;
-})()`;
 
 /**
  * Build a self-contained in-page settle expression with clamped numeric/boolean

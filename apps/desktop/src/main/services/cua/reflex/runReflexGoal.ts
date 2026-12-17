@@ -62,8 +62,11 @@ function check(goal: string, decision: Decision): Decision | null {
   if (decision.risky >= RISK_LIMIT) return { ...decision, blocked: "risky" };
   if (
     decision.candidate
-    && decision.candidate.action.kind === "click"
-    && unauthorized(goal, decision.candidate.label)
+    && (
+      (decision.candidate.action.kind === "click" && unauthorized(goal, decision.candidate.label))
+      || (decision.candidate.action.kind === "select"
+        && (unauthorized(goal, decision.candidate.label) || unauthorized(goal, decision.candidate.action.option)))
+    )
   ) {
     return { ...decision, blocked: "destructive_mismatch" };
   }

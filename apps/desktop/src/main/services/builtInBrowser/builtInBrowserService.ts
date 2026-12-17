@@ -10037,23 +10037,33 @@ function createBuiltInBrowserWindowService(args: {
     const dir = observationDirectory(tab);
     const elementMapPath = path.join(dir, `${id}.map.png`);
     const jsonPath = path.join(dir, `${id}.json`);
-    if (!knownObservationDirs.has(dir)) {
-      await fs.mkdir(dir, { recursive: true });
-      knownObservationDirs.add(dir);
-    }
+    const writeFileEnsuringDir = async (targetPath: string, data: Buffer | string): Promise<void> => {
+      if (!knownObservationDirs.has(dir)) {
+        await fs.mkdir(dir, { recursive: true });
+        knownObservationDirs.add(dir);
+      }
+      try {
+        await fs.writeFile(targetPath, data);
+      } catch (error) {
+        knownObservationDirs.delete(dir);
+        await fs.mkdir(dir, { recursive: true });
+        knownObservationDirs.add(dir);
+        await fs.writeFile(targetPath, data).catch(() => { throw error; });
+      }
+    };
     // No image means no `.png` and a null path: the sidecar JSON still keeps the
     // DOM handles resolvable, and readers that look for `filePath` (proof, the
     // Work-tools frame list) skip it rather than filing a missing file.
     const image = screenshot ? decodeDataUrl(screenshot.dataUrl) : null;
     const filePath = image ? path.join(dir, `${id}.png`) : null;
-    if (image && filePath) await fs.writeFile(filePath, image.buffer);
+    if (image && filePath) await writeFileEnsuringDir(filePath, image.buffer);
     // Agents read these paths; they use forward slashes on every OS.
     const relativePath = filePath ? normalizeRelative(path.relative(observationRelativeBasePath, filePath)) : null;
     const domWithHandles = dom ? applyObservationHandles(dom, id) : null;
     let elementMap: BuiltInBrowserObservationElementMap | null = null;
     if (elementMapScreenshot) {
       const elementMapImage = decodeDataUrl(elementMapScreenshot.dataUrl);
-      await fs.writeFile(elementMapPath, elementMapImage.buffer);
+      await writeFileEnsuringDir(elementMapPath, elementMapImage.buffer);
       elementMap = {
         filePath: elementMapPath,
         relativePath: normalizeRelative(path.relative(observationRelativeBasePath, elementMapPath)),
@@ -10114,13 +10124,7 @@ function createBuiltInBrowserWindowService(args: {
         deletedCount: pruned.deletedCount,
       },
     };
-    await fs.writeFile(jsonPath, `${JSON.stringify(observation)}\n`, "utf8").catch(async (error) => {
-      // Directory may have been removed externally; recreate once and retry.
-      knownObservationDirs.delete(dir);
-      await fs.mkdir(dir, { recursive: true });
-      knownObservationDirs.add(dir);
-      await fs.writeFile(jsonPath, `${JSON.stringify(observation)}\n`, "utf8").catch(() => { throw error; });
-    });
+    await writeFileEnsuringDir(jsonPath, `${JSON.stringify(observation)}\n`);
     let tabCache = recentObservationsByTab.get(tab.id);
     if (!tabCache) {
       tabCache = new Map();

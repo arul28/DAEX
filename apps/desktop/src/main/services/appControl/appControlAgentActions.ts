@@ -368,16 +368,26 @@ export function createAppControlAgentActions<TClient extends AppControlAgentCdpC
     const elementMapPath = path.join(dir, `${id}.map.png`);
     const jsonPath = path.join(dir, `${id}.json`);
     const image = screenshot && decodeObservationDataUrl(screenshot.dataUrl);
-    if (!knownObservationDirs.has(dir)) {
-      await fs.promises.mkdir(dir, { recursive: true });
-      knownObservationDirs.add(dir);
-    }
-    if (filePath && image) await fs.promises.writeFile(filePath, image.buffer);
+    const writeFileEnsuringDir = async (targetPath: string, data: Buffer | string): Promise<void> => {
+      if (!knownObservationDirs.has(dir)) {
+        await fs.promises.mkdir(dir, { recursive: true });
+        knownObservationDirs.add(dir);
+      }
+      try {
+        await fs.promises.writeFile(targetPath, data);
+      } catch (error) {
+        knownObservationDirs.delete(dir);
+        await fs.promises.mkdir(dir, { recursive: true });
+        knownObservationDirs.add(dir);
+        await fs.promises.writeFile(targetPath, data).catch(() => { throw error; });
+      }
+    };
+    if (filePath && image) await writeFileEnsuringDir(filePath, image.buffer);
     const domWithHandles = dom ? applyObservationHandles(dom, id) : null;
     let elementMap: AppControlObservationElementMap | null = null;
     if (elementMapScreenshot) {
       const elementMapImage = decodeObservationDataUrl(elementMapScreenshot.dataUrl);
-      await fs.promises.writeFile(elementMapPath, elementMapImage.buffer);
+      await writeFileEnsuringDir(elementMapPath, elementMapImage.buffer);
       elementMap = {
         filePath: elementMapPath,
         relativePath: path.relative(projectRoot, elementMapPath),
@@ -412,12 +422,7 @@ export function createAppControlAgentActions<TClient extends AppControlAgentCdpC
       chatSessionId: session.chatSessionId,
       cleanup: { keepCount, keptCount: pruned.keptCount + 1, deletedCount: pruned.deletedCount },
     };
-    await fs.promises.writeFile(jsonPath, `${JSON.stringify(observation)}\n`, "utf8").catch(async (error) => {
-      knownObservationDirs.delete(dir);
-      await fs.promises.mkdir(dir, { recursive: true });
-      knownObservationDirs.add(dir);
-      await fs.promises.writeFile(jsonPath, `${JSON.stringify(observation)}\n`, "utf8").catch(() => { throw error; });
-    });
+    await writeFileEnsuringDir(jsonPath, `${JSON.stringify(observation)}\n`);
     let sessionCache = recentObservationsBySession.get(session.id);
     if (!sessionCache) {
       sessionCache = new Map();
