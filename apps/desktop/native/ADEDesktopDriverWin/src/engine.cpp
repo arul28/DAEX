@@ -925,19 +925,20 @@ Json Engine::screenshot(const Json& req) {
   out["width"] = lane->still.latest.width;
   out["height"] = lane->still.latest.height;
   if (only) {
+    RECT capRect{};
     WinInfo info;
-    if (describeWindow(only, info)) {
-      const int ww = static_cast<int>(info.frame.right - info.frame.left);
-      const int wh = static_cast<int>(info.frame.bottom - info.frame.top);
-      if (ww > 0 && wh > 0) {
-        out["windowWidth"] = ww;
-        out["windowBounds"] = Json::Object{
-            {"x", static_cast<int>(info.frame.left)},
-            {"y", static_cast<int>(info.frame.top)},
-            {"width", ww},
-            {"height", wh},
-        };
-      }
+    const bool haveCap = GetWindowRect(only, &capRect) != FALSE;
+    if (!haveCap && describeWindow(only, info)) capRect = info.frame;
+    const int ww = static_cast<int>(capRect.right - capRect.left);
+    const int wh = static_cast<int>(capRect.bottom - capRect.top);
+    if (ww > 0 && wh > 0) {
+      out["windowWidth"] = ww;
+      out["windowBounds"] = Json::Object{
+          {"x", static_cast<int>(capRect.left)},
+          {"y", static_cast<int>(capRect.top)},
+          {"width", ww},
+          {"height", wh},
+      };
     }
   }
   out["capturedAt"] = isoNow();
@@ -1053,17 +1054,22 @@ Json Engine::observe(const Json& req) {
   UiaObservation obs = uia_.observe(windows, limit, 6000);
   uia_.remember(laneId, obs);
 
+  // Capture the exact PrintWindow coordinate rectangle (`GetWindowRect`) once
+  // so `--map`, `windowBounds`, and `screenshotScale` all match the captured
+  // bitmap rather than drifting by DWM's invisible resize borders.
+  RECT windowCaptureRect = targetWindow.frame;
+  if (onlyWindow) {
+    RECT rawRect{};
+    if (GetWindowRect(onlyWindow, &rawRect) && rawRect.right > rawRect.left && rawRect.bottom > rawRect.top) {
+      windowCaptureRect = rawRect;
+    }
+  }
+
   Json mapPath;
   if (req["map"].asBool() && captured) {
     std::wstring path = widen(req["mapPath"].str());
     if (path.empty()) path = shotPath.substr(0, shotPath.size() - 4) + L"-map.png";
-    // When observing a single window (--window <id> --map), the screenshot was
-    // captured via PrintWindow (whose origin is GetWindowRect(onlyWindow)), so
-    // project element boxes into the window's local coordinates.
-    RECT originRect = lane->area;
-    if (onlyWindow) {
-      if (!GetWindowRect(onlyWindow, &originRect)) originRect = targetWindow.frame;
-    }
+    const RECT originRect = onlyWindow ? windowCaptureRect : lane->area;
     std::vector<MapBox> boxes;
     for (auto& e : obs.elements) {
       if (e.actions.empty() && e.title.empty()) continue;
@@ -1076,8 +1082,8 @@ Json Engine::observe(const Json& req) {
     else out["errorCode"] = "map_failed";
   }
   touch(*lane);
-  const int targetW = onlyWindow ? static_cast<int>(targetWindow.frame.right - targetWindow.frame.left) : lane->width;
-  const int targetH = onlyWindow ? static_cast<int>(targetWindow.frame.bottom - targetWindow.frame.top) : lane->height;
+  const int targetW = onlyWindow ? static_cast<int>(windowCaptureRect.right - windowCaptureRect.left) : lane->width;
+  const int targetH = onlyWindow ? static_cast<int>(windowCaptureRect.bottom - windowCaptureRect.top) : lane->height;
   const int logicalW = targetW > 0 ? targetW : lane->width;
   const int logicalH = targetH > 0 ? targetH : lane->height;
   const int imageW = captured && frame.width > 0 ? frame.width : logicalW;
@@ -1094,8 +1100,8 @@ Json Engine::observe(const Json& req) {
   out["screenshotScale"] = screenshotScale;
   if (onlyWindow && targetW > 0 && targetH > 0) {
     out["windowBounds"] = Json::Object{
-        {"x", static_cast<int>(targetWindow.frame.left)},
-        {"y", static_cast<int>(targetWindow.frame.top)},
+        {"x", static_cast<int>(windowCaptureRect.left)},
+        {"y", static_cast<int>(windowCaptureRect.top)},
         {"width", targetW},
         {"height", targetH},
     };

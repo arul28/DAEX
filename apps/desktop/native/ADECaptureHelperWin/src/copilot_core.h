@@ -395,14 +395,27 @@ inline size_t CodePoints(const std::string& utf8) {
   return static_cast<size_t>(std::count_if(utf8.begin(), utf8.end(), [](char c) { return (c & 0xC0) != 0x80; }));
 }
 
-// Single-line text without control characters, trimmed and capped to `max_chars`
-// UTF-8 code points (mirroring macOS `CopilotCommand.text(_:max:)`).
+// Single-line text without control characters or Unicode bidi overrides,
+// trimmed and capped to `max_chars` UTF-8 code points (mirroring macOS
+// `CopilotCommand.text(_:max:)`).
 inline std::string SanitizeLine(const std::string& raw, size_t max_chars) {
   std::string out;
   out.reserve(raw.size());
-  for (unsigned char ch : raw) {
+  for (size_t i = 0; i < raw.size(); ++i) {
+    const unsigned char ch = static_cast<unsigned char>(raw[i]);
     if (ch == '\r' || ch == '\n' || ch == '\t') {
       out.push_back(' ');
+    } else if (ch == 0xE2 && i + 2 < raw.size()) {
+      const unsigned char b1 = static_cast<unsigned char>(raw[i + 1]);
+      const unsigned char b2 = static_cast<unsigned char>(raw[i + 2]);
+      // Strip Unicode bidi marks/overrides: U+200E..U+200F, U+202A..U+202E, U+2066..U+2069.
+      const bool bidi = (b1 == 0x80 && ((b2 >= 0x8E && b2 <= 0x8F) || (b2 >= 0xAA && b2 <= 0xAE))) ||
+                        (b1 == 0x81 && (b2 >= 0xA6 && b2 <= 0xA9));
+      if (bidi) {
+        i += 2;
+        continue;
+      }
+      out.push_back(static_cast<char>(ch));
     } else if (ch >= 0x20 && ch != 0x7F) {
       out.push_back(static_cast<char>(ch));
     }

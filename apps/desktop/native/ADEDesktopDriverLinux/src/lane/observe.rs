@@ -176,6 +176,16 @@ impl Lane {
         let capture_started = Instant::now();
         let mut frame_source: Option<&'static str> = None;
         let mut captured_dims: Option<(u32, u32)> = None;
+        // Exact clipped on-screen rectangle of the captured window, so a
+        // partially off-screen window reports the crop's real desktop origin
+        // and size at 1:1 scale instead of dividing clipped width by full width.
+        let mut clipped_window_bounds: Option<(i32, i32, u32, u32)> = target_window.as_ref().map(|win| {
+            let x0 = win.x.clamp(0, self.width as i32);
+            let y0 = win.y.clamp(0, self.height as i32);
+            let x1 = (win.x + win.width).clamp(0, self.width as i32);
+            let y1 = (win.y + win.height).clamp(0, self.height as i32);
+            (x0, y0, (x1 - x0).max(1) as u32, (y1 - y0).max(1) as u32)
+        });
         let shot = if req.bool_field("skipScreenshot") && map_path.is_none() {
             None
         } else {
@@ -188,6 +198,7 @@ impl Lane {
                 let (cw, ch, mut cropped) = super::windows::crop_rgb(&full_rgb, fw, fh, win.x, win.y, win.width, win.height);
                 write_png(Path::new(&shot), cw, ch, &cropped)?;
                 captured_dims = Some((cw, ch));
+                clipped_window_bounds = Some((crop_x0, crop_y0, cw, ch));
                 if let Some(mp) = map_path.as_ref() {
                     let mut canvas = Canvas { w: cw as i32, h: ch as i32, rgb: &mut cropped };
                     for (i, e) in elements.iter().enumerate() {
@@ -228,8 +239,10 @@ impl Lane {
         }
         let truncated = walk.truncated_reason.is_some() || element_count > kept;
         let reason = walk.truncated_reason.or(if element_count > kept { Some("limit") } else { None });
-        let logical_w = target_window.as_ref().filter(|w| w.width > 0).map(|w| w.width as u32).unwrap_or(self.width);
-        let logical_h = target_window.as_ref().filter(|w| w.height > 0).map(|w| w.height as u32).unwrap_or(self.height);
+        let (logical_w, logical_h) = match clipped_window_bounds {
+            Some((_, _, cw, ch)) => (cw, ch),
+            None => (self.width, self.height),
+        };
         let (image_w, image_h) = captured_dims.unwrap_or((logical_w, logical_h));
         let screenshot_scale = if logical_w > 0 { image_w as f64 / logical_w as f64 } else { 1.0 };
         let listed_windows: Vec<Value> = match target_window.as_ref() {
@@ -272,14 +285,12 @@ impl Lane {
                 "frame": frame_source,
             },
         });
-        if let Some(win) = target_window.as_ref() {
-            if win.width > 0 && win.height > 0 {
-                if let Some(map) = out.as_object_mut() {
-                    map.insert(
-                        "windowBounds".into(),
-                        json!({"x": win.x, "y": win.y, "width": win.width, "height": win.height}),
-                    );
-                }
+        if let Some((bx, by, bw, bh)) = clipped_window_bounds {
+            if let Some(map) = out.as_object_mut() {
+                map.insert(
+                    "windowBounds".into(),
+                    json!({"x": bx, "y": by, "width": bw, "height": bh}),
+                );
             }
         }
         Ok(out)

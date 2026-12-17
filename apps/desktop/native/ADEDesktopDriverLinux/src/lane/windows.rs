@@ -78,14 +78,16 @@ impl Lane {
     pub fn screenshot(&self, req: &Value) -> DResult<Value> {
         let path = req.req_str("path")?;
         let (w, h, rgb, _) = self.x.lock().unwrap().capture_rgb()?;
-        let mut target_window: Option<WinInfo> = None;
+        let mut clipped_bounds: Option<(i32, i32, u32, u32)> = None;
         let (w, h, rgb) = match req.i64_field("windowId") {
             Some(id) => {
                 let Some(win) = self.windows().into_iter().find(|x| x.id as i64 == id) else {
                     fail!(code::WINDOW_NOT_FOUND, "Window {id} is not on this lane's screen.");
                 };
+                let crop_x0 = win.x.clamp(0, w as i32);
+                let crop_y0 = win.y.clamp(0, h as i32);
                 let cropped = crop_rgb(&rgb, w, h, win.x, win.y, win.width, win.height);
-                target_window = Some(win);
+                clipped_bounds = Some((crop_x0, crop_y0, cropped.0, cropped.1));
                 cropped
             }
             None => (w, h, rgb),
@@ -93,15 +95,13 @@ impl Lane {
         let bytes = write_png(Path::new(&path), w, h, &rgb)?;
         self.touch();
         let mut out = json!({"laneId": self.lane_id, "filePath": path, "width": w, "height": h, "capturedAt": iso_now(), "bytes": bytes});
-        if let Some(win) = target_window {
-            if win.width > 0 && win.height > 0 {
-                if let Some(map) = out.as_object_mut() {
-                    map.insert("windowWidth".into(), json!(win.width));
-                    map.insert(
-                        "windowBounds".into(),
-                        json!({"x": win.x, "y": win.y, "width": win.width, "height": win.height}),
-                    );
-                }
+        if let Some((bx, by, bw, bh)) = clipped_bounds {
+            if let Some(map) = out.as_object_mut() {
+                map.insert("windowWidth".into(), json!(bw));
+                map.insert(
+                    "windowBounds".into(),
+                    json!({"x": bx, "y": by, "width": bw, "height": bh}),
+                );
             }
         }
         Ok(out)
