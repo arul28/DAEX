@@ -1,7 +1,7 @@
 import { useState, type ReactNode } from "react";
 import { FREE_PLAN, PRICING_PLANS, formatCount, type PricingPlan } from "../../lib/cloudPricing";
 import type { Machine, PricingView } from "../../lib/pricingView";
-import { PLAN_SCOUTS } from "./CreditRuler";
+import { PLAN_SCOUTS } from "./rateComparison";
 import { MachineMark } from "./MachineMark";
 
 type Tile = {
@@ -29,7 +29,7 @@ function tilesFor(view: PricingView, plan: PricingPlan): Tile[] {
   const smallUsesCredits = plan.priceUsd === 0 && view.freeSmallStoredRate > 0;
   const linux: Tile = smallUsesCredits
     ? { kind: "linux", name: "Linux computer", shot: "linux", big: formatCount(Math.floor(plan.hours / view.freeSmallStoredRate + 1e-9)), unit: "hrs", lines: ["on Small", `or ${onMedium}`] }
-    : { kind: "linux", name: "Linux computer", shot: "linux", big: "Unlimited", lines: [plan.priceUsd === 0 && !view.freeSmallFree ? "Small hours, with ads on" : "Small hours", `plus ${onMedium}`] };
+    : { kind: "linux", name: "Linux computer", shot: "linux", big: "Unlimited", lines: ["on Small", `plus ${onMedium}`] };
   return [linux, ...minutes("mac", "Cloud Mac", "mac", "Xcode, 6 CPUs, 8 GB"), ...minutes("iphone", "Cloud iPhone", "iphone", "Simulator, no Mac needed")];
 }
 

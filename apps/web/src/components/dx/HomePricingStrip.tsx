@@ -2,7 +2,7 @@ import { Link } from "react-router-dom";
 import { ArrowRight, Clock3, KeyRound, ShieldCheck } from "lucide-react";
 import { MARKETING_CTA_LABELS, MARKETING_CTA_POSITIONS, MARKETING_FEATURES, MARKETING_SCREENS } from "../../lib/marketingAnalytics";
 import { Container, SectionHead, Sheet } from "./Section";
-import { useRateComparison } from "./CreditRuler";
+import { useRateComparison } from "./rateComparison";
 import { SitePlanCards } from "./PlanCards";
 
 /** The home page's pricing: the four plan cards, then three short guarantees. The ad prices are on `/pricing`. */
@@ -27,7 +27,7 @@ export function HomePricingStrip() {
       title: "Pay only while awake",
       line: "One pool for Linux, Mac & iPhone.",
       to: "/pricing",
-      linkLabel: "All rates",
+      linkLabel: "Pricing",
     },
   ];
 
@@ -55,7 +55,7 @@ export function HomePricingStrip() {
               data-ade-analytics-position={MARKETING_CTA_POSITIONS.HOME_CLOUD}
               className="group inline-flex min-h-[42px] items-center gap-1.5 rounded-full bg-white px-4 text-[14px] font-semibold text-[color:var(--dx-violet-ink)] shadow-[0_1px_2px_rgba(20,17,31,0.06)] ring-1 ring-[color:var(--dx-hair-2)] transition-colors hover:bg-[color:var(--dx-violet-soft)]"
             >
-              Credit calculator <ArrowRight className="h-4 w-4 transition-transform group-hover:translate-x-0.5" />
+              What credits buy <ArrowRight className="h-4 w-4 transition-transform group-hover:translate-x-0.5" />
             </Link>
           </div>
         </div>

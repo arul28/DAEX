@@ -379,7 +379,7 @@ html.dx-js .dx-tf.is-in .dx-tf-note { transition-delay: 0.45s; }
 /* Pricing FAQ: softly rounded open row instead of a sharp 0px rectangle. */
 .dx-faq[open] { background: rgba(124, 92, 255, 0.065); border-radius: 14px; }
 
-/* Pricing hero sky, rate table, ad-rate switcher, and interactive credit ruler */
+/* Pricing hero sky, ad-rate switcher, plan switch and machine rates */
 .price-sky {
   position: absolute;
   inset: 0;
@@ -390,17 +390,6 @@ html.dx-js .dx-tf.is-in .dx-tf-note { transition-delay: 0.45s; }
     linear-gradient(180deg, rgba(11, 8, 20, 0.35), rgba(11, 8, 20, 0.72)),
     url(/images/redesign/art/sky.webp) center 62% / cover;
 }
-.chapter { padding-block: clamp(56px, 5.6vw, 84px); }
-.split {
-  display: grid;
-  grid-template-columns: minmax(0, 0.85fr) minmax(0, 1.15fr);
-  gap: clamp(28px, 4.5vw, 72px);
-  align-items: center;
-}
-.story { display: flex; flex-direction: column; align-items: flex-start; gap: 18px; }
-.story p { font-size: clamp(16.5px, 1.35vw, 19.5px); line-height: 1.5; color: var(--dx-ink-2); max-width: 52ch; }
-.dx-dark .story p { color: rgba(235, 232, 248, 0.82); }
-.story small, .ruler small { opacity: 0.78; font-size: 13.5px; line-height: 1.5; }
 .switcher {
   display: flex;
   align-items: center;
@@ -532,6 +521,8 @@ html.dx-js .dx-tf.is-in .dx-tf-note { transition-delay: 0.45s; }
   .free-forever li { display: block; padding-bottom: 18px; }
   .free-forever h3 { margin-top: 14px; }
 }
+.machine-rates { padding: 0 16px 26px; }
+.machine-rates > p { margin-top: 14px; max-width: 72ch; font-size: 13.5px; line-height: 1.5; color: var(--dx-ink-2); }
 .rate-table {
   width: 100%;
   border-collapse: collapse;
@@ -546,53 +537,11 @@ html.dx-js .dx-tf.is-in .dx-tf-note { transition-delay: 0.45s; }
 .rate-table tr { border-bottom: 1px solid var(--dx-hair); }
 .rate-table tr:last-child { border-bottom: 0; }
 .rate-table th, .rate-table td { padding: 15px 16px; }
-.rate-table th { background: #efedf4; font-size: 13px; font-weight: 600; color: var(--dx-ink-2); }
-.rate-table th:last-child, .rate-table td:last-child { text-align: right; font-weight: 600; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.rate-table th { font-size: 13px; font-weight: 600; color: var(--dx-ink-2); }
+.rate-table :is(th, td):nth-child(n + 3) { text-align: right; font-weight: 600; font-variant-numeric: tabular-nums; white-space: nowrap; }
 .rate-table td:nth-child(2) { color: var(--dx-ink-2); }
 
-.ruler {
-  padding: clamp(22px, 3vw, 38px);
-  background: radial-gradient(ellipse at top right, #342760, #171426 65%);
-  border-radius: 24px;
-  color: #ffffff;
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08), 0 0 0 1px rgba(201, 184, 255, 0.14);
-}
-.ruler h3 { margin-top: 22px; font-size: clamp(26px, 2.4vw, 34px); font-weight: 600; letter-spacing: -0.03em; font-variant-numeric: tabular-nums; }
-.ruler h3 small { font-size: 16px; font-weight: 500; opacity: 0.72; }
-.scale-line {
-  display: flex;
-  height: 44px;
-  position: relative;
-  border-radius: 10px;
-  overflow: hidden;
-  margin: 22px auto;
-  background: rgba(255, 255, 255, 0.06);
-}
-.scale-line::after {
-  content: "";
-  inset: 0;
-  position: absolute;
-  pointer-events: none;
-  background: repeating-linear-gradient(to right, rgba(23, 18, 39, 0.45) 0 1px, transparent 1px 2%) top / 100% 24% no-repeat;
-}
-[data-unit="medium"] { background: #9975ff; }
-[data-unit="mac"] { background: #ffad84; }
-[data-unit="iphone"] { background: #74dde4; }
-.allocations { margin-bottom: 16px; font-variant-numeric: tabular-nums; }
-.allocations > div {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  padding: 10px 0;
-  font-size: 15px;
-  border-bottom: 1px solid rgba(255, 255, 255, 0.1);
-}
-.allocations i { height: 11px; width: 11px; border-radius: 3px; flex: none; }
-.allocations strong { margin-left: auto; font-weight: 600; }
-.allocations small { width: 104px; text-align: right; color: rgba(255, 255, 255, 0.7); }
-.ruler label { display: flex; align-items: center; gap: 14px; font-size: 14px; color: rgba(255, 255, 255, 0.85); }
-.ruler input, .playbar input { min-width: 0; flex: 1; accent-color: #a286ff; cursor: pointer; height: 38px; }
-.ruler > small { display: block; margin-top: 12px; color: rgba(255, 255, 255, 0.68); }
+.playbar input { min-width: 0; flex: 1; accent-color: #a286ff; cursor: pointer; height: 38px; }
 
 /* Full uncropped 1440x864 real simulator proof player */
 .proof-wide { display: flex; flex-direction: column; gap: 14px; }
@@ -658,17 +607,17 @@ html.dx-js .dx-tf.is-in .dx-tf-note { transition-delay: 0.45s; }
 .proof-ch-time { font-family: var(--font-mono); font-size: 11.5px; color: #c4b5fd; }
 .proof-ch-note { font-size: 13px; line-height: 1.42; color: rgba(226, 224, 242, 0.75); }
 
-@media (max-width: 900px) {
-  .split { grid-template-columns: 1fr; }
-}
-@media (max-width: 1100px) {
-  .rates.split { grid-template-columns: 1fr; }
-}
 @media (max-width: 767px) {
   .rate-table td:nth-child(2), .rate-table th:nth-child(2) { display: none; }
   .rate-table td, .rate-table th { padding: 13px 12px; }
-  .ruler { padding: 20px 18px; }
-  .ruler label { flex-direction: column; align-items: stretch; gap: 4px; }
+}
+@media (max-width: 639px) {
+  .machine-rates { padding-inline: 0; }
+  .machine-rates > p { padding-inline: 8px; }
+  .rate-table { font-size: 13.5px; }
+  .rate-table td, .rate-table th { padding: 12px 8px; }
+}
+@media (max-width: 767px) {
   .switcher button { padding: 0 12px; font-size: 13.5px; }
   .proof-chapters { grid-template-columns: 1fr; }
 }

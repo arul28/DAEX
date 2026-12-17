@@ -4,7 +4,7 @@ import { cn } from "../../lib/cn";
 import type { PricingPlan } from "../../lib/cloudPricing";
 import { planCardInputs, type PricingView } from "../../lib/pricingView";
 import { PLAN_CTAS, planHref } from "../../lib/planLinks";
-import { PLAN_SCOUTS } from "./CreditRuler";
+import { PLAN_SCOUTS } from "./rateComparison";
 
 /** The four plans, on `/pricing` and the home page: the desktop's own cards (`shared/planCards`) in the site's colours. */
 export function SitePlanCards({ view, position }: { view: PricingView; position: string }) {
