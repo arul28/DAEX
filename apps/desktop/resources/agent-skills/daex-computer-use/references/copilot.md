@@ -2,7 +2,7 @@
 
 Call this feature **Screen control** and use the Scout's name when speaking. The CLI is `daex screen-control` (alias `daex copilot` — internal command names, don't expose them to the person).
 
-Only a Scout in its own chat can help on the person's Mac or Windows screen when they ask for help here. For your own work use `daex screen`.
+Only a Scout in its own chat can help on the person's Mac or Windows screen when they ask for help here (full macOS ↔ Windows parity for `strokes`, `say`, `drag`, focus/target verification, and fast-path verbs `look`, `click`, `type`, `press`, `scroll`, `drag`, `do`, `status`). For your own work use `daex screen`.
 
 ## Teaching (drawing only)
 

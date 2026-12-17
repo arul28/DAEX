@@ -1,7 +1,7 @@
 # Frame Ring and Watch Mode
 
-Each Mac and Windows lane screen can keep an always-warm picture of what is
-moving on it, without storing video. The ring holds:
+Each Mac, Windows and Linux lane screen can keep an always-warm picture of what
+is moving on it, without storing video. The ring holds:
 
 - the newest frame, once, in the native driver (Windows `StillCapture.latest`,
   Mac stream `lastBuffer`), so an observe after a sample reuses it;
@@ -62,9 +62,10 @@ when such a capture spent the capture API's rectangles.
   read in both points and pixels so Retina scaling can never hide a change.
   Without a stream, one still per sample, every tile hashed; while another
   capture is waiting the sample answers `stale` rather than nest.
-- Linux: the Rust helper answers `unknown_op`, so Linux lanes get no ring
-  until it implements `frame.sample`; `FrameRing.ingestFrame` already takes a
-  clean XDamage as a zero-work idle sample.
+- Linux: `ADEDesktopDriverLinux` implements `frame.sample` with the same
+  32-bit FNV-1a 64×64 tile grid and monotonic `frameSeq`, so `screen watch`,
+  `watches`, `unwatch`, and `settle` work identically across macOS, Windows,
+  and Linux.
 
 Sampling is not use: it does not touch the lane, so the idle sweep still stops
 an unused screen.

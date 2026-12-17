@@ -69,7 +69,10 @@ Capturing is not proof: only an explicit proof call files a record.
 `daex <surface> do "<goal>"` runs in the brain through the existing action bus.
 Choose `browser` (pin `--tab`), `app-control`, `screen` (macOS, Windows or Linux),
 `apple` or `android`. The CLI supports `--max-steps 1..32` (default 8),
-`--no-replay`, `--json` and `--text`. Exact control paths use `Settings -> Appearance`.
+`--no-replay`, `--json` and `--text`. Exact control paths (`Settings -> Appearance`)
+and **1–4 chained imperative clauses** (`fill <field> with <value>` / `type <v> into <f>`,
+`select|pick|choose <opt> [from <f>]`, `click|tap|press|open|toggle <target>`,
+joined by `and`/`then`/`,`/`;`/`->`) resolve locally with zero vision tokens.
 Free-form goals can send control labels to Jev or the chat’s utility model, and
 vision can send a frame to Jev. Analytics receive only closed categories and numbers.
 
@@ -77,7 +80,30 @@ The adapter in `apps/ade-cli/src/services/cuaGoal.ts` pins the observed target,
 checks the live revision and routes each input through the ordinary caller and
 hold checks. An unexpected dialog, ambiguous action or stale observation stops
 the run. Check the live result before resuming. The cache records a whole flow
-only after success and stores a validated risk score per step.
+only after success, binds muscle memory to row `context` and document `timeOrigin`,
+and stores a validated risk score per step.
+
+### CLI fast path, unified `batch` & live eval harness
+
+- **Fast path (`apps/ade-cli/src/lib/cliCua.ts`):** core verbs across `browser`,
+  `app-control`, `screen`, `apple`, `android`, and `screen-control` bypass full
+  CLI bootstrap with flexible `--text`/`--json` placement.
+- **Unified cross-surface `batch` (`apps/ade-cli/src/services/cuaActions.ts`):**
+  1–32 mixed steps or up to 64 pure `drag`/`touchPath`/`swipe` steps (256 total
+  segments): `click`/`tap`/`tap-element`, `fill`, `type`, `press`/`key`,
+  `drag`/`touchPath`/`swipe`, `scroll`, `wait`, `settle`, `clear`, returning
+  `{ ok, outcome, completedCount, failedStep, observation }`. Compact `--diff`
+  strips unchanged trees (98–99% smaller); `--full` opts out.
+- **Event-driven `settle` & fast mobile capture:** `built_in_browser.settle` and
+  `app_control.settle` (also usable as `{"action":"settle"}` in `batch`) wait on
+  DOM mutations, paint frames, and pending network; `apple snapshot --no-screenshot`,
+  `apple settle`, and `apple watch`/`watch-frame` reuse `frameSeq`/`frameHash`;
+  `android frame`, `android snapshot --no-screenshot`, `android settle`,
+  `android touch-path`, `android scroll-to --direction`, and `android type --allow-unfocused`
+  run over persistent scrcpy.
+- **Live black-box eval (`scripts/cua-eval/`):** `fixture-server.mjs`, `run-eval.mjs`,
+  `run-cross-os-smoke.mjs`, `blackbox-tasks.json`, and `verify-ledger.mjs` verify
+  real end-to-end CUA accuracy against an independent server ledger.
 
 ### Muscle memory (`apps/desktop/src/main/services/cua/muscleMemory/`)
 

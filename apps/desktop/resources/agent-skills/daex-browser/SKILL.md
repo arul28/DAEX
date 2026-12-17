@@ -9,15 +9,15 @@ Use `daex browser` (always via `"$DAEX_CLI_PATH"`) for web pages and localhost. 
 
 ## Golden Loop
 1. **Check & reuse a tab** (`status` / `tabs` → reuse `this chat`'s tab; pin `--tab <id>` or start a `session`). Never claim another chat's tab unless the user attached it; never close user/kept tabs.
-2. **Observe & verify handle + row context** (`observe --tab <id>` — fresh `--handle` checks URL, document `timeOrigin`, row/container `context`, and overlay coverage).
-3. **Act or batch** (`click`, `fill`, `drag --path`, `batch`, or `do "<goal>"`).
-4. **Wait & verify** (`hit:`/`effect:`, `session wait --network-idle`, `wait`, `text`, `console`, `network`).
+2. **Observe & verify handle + row context** (`observe --tab <id>` or `--diff`; `--full` for full list — fresh `--handle` verifies URL, `timeOrigin`, row/container `context`, and overlay coverage).
+3. **Act or batch** (`click`, `fill`, `drag --path`, unified `batch` with `settle`, or multi-step local `do "<clauses>"`).
+4. **Settle & verify** (`hit:`/`effect:`, `batch` `settle`, `wait --load-state network-idle`, `text`, `console`, `network`).
 5. **Proof & cleanup** (`proof --caption` / `record start|stop` per **daex-proof-artifacts**; close only tabs you opened, including `--profile`/`--isolated` test tabs).
 
 ```bash
 daex browser status --text
 daex browser open https://example.com --text                  # --background opens silently
-daex browser observe --tab <id> --text                        # --map for targets, --screenshot for pixels
+daex browser observe --tab <id> --text                        # --diff for compact delta, --map for targets
 daex browser click --tab <id> --handle <handle> --text
 daex browser fill --tab <id> --selector "input[name=email]" "ada@example.com" --text
 daex browser text --tab <id> --text
@@ -30,7 +30,7 @@ For sign-ins try `signin --tab <id>` first; never ask for passwords in chat. Han
 | Topic | File |
 |---|---|
 | Tabs, ownership, `--background` tabs, approvals, recycled-row `--handle` & covered-target rules, `text`/`console`/`network` | `references/targeting-and-safety.md` |
-| Sessions, guarded `batch` (steps & `drag` polylines), `observe --diff`, Reflex `do`, `wait`/`--fast` | `references/batch-and-speed.md` |
+| Sessions, unified `batch` + event-driven `settle`, compact `--diff`/`--full`, multi-step local `do`, `wait` | `references/batch-and-speed.md` |
 | Forms (`date`/`contenteditable`), `select-option`, `drag --path`, `upload`/`drop`, `clipboard`/`paste`, downloads, dialogs | `references/gestures-and-forms.md` |
 | `signin`/`signup`/`code wait`, `handoff`/`ui wait`, certs, isolated test profiles, `attach` user browser | `references/auth-and-handoff.md` |
 | Remote routing (`--here`, `emulate`, `dev-servers`, headless fallback), `proof`/`--har` & `record` | `references/remote-and-proof.md` |

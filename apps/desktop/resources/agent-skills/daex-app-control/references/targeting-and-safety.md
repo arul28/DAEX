@@ -22,7 +22,7 @@ daex app-control observe --map | node -e 'const o = JSON.parse(require("fs").rea
 ```
 
 - DAEX keeps the **newest 3 observations** per session; re-observe when a handle expires or after `switch-window`.
-- **Recycled-row `--handle` safety:** Observations include `context` (row/container) when present. Saved `--handle` clicks/hovers/fills verify URL, document `timeOrigin`, role/label/text/testId/href, `framePath`/`shadowPath`, and `context`. If a list row recycled or reordered underneath your handle, DAEX refuses — re-observe before clicking.
+- **Recycled-row `--handle` safety & viewport scope:** `observe` lists interactive controls in the current viewport (scroll to surface below-the-fold controls) and includes `context` (row/container) when present. Saved `--handle` clicks/hovers/fills verify URL, document `timeOrigin`, role/label/text/testId/href, `framePath`/`shadowPath`, and `context`. If a list row recycled or reordered underneath your handle, DAEX refuses — re-observe before clicking.
 - **Covered-target refusal:** Before clicking/hovering, DAEX checks reachability (`targetReachable` / `targetBlocker`). If an overlay covers the control's center, DAEX refuses instead of clicking the blocker — dismiss the overlay or scroll first.
 
 ## 2. Acting, forms, structured inputs & `--path` drags

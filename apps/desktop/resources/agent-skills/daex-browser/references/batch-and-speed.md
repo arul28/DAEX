@@ -1,8 +1,8 @@
-# Sessions, guarded `batch`, `--diff`, Reflex `do` & waiting (`daex browser`)
+# Sessions, unified `batch`, `settle`, compact `--diff` & multi-step `do` (`daex browser`)
+
+Core verbs (`observe`, `click`, `fill`, `type`, `press`, `key`, `scroll`, `wait`, `drag`, `text`, `tabs`, `close`, `open`, `batch`, `do`) run on DAEX's low-latency CLI fast path with flexible `--text`/`--json` placement.
 
 ## 1. Lightweight sessions & waiting
-
-Start a session for multi-step work so you pass one `--browser-session <id>` and can wait cleanly on network idle:
 
 ```bash
 daex browser session start --tab <tab-id> --text
@@ -12,17 +12,20 @@ daex browser wait --tab <id> --load-state network-idle --network-idle-ms 750 --t
 daex browser wait --tab <id> --selector ".confirmation" --timeout-ms 8000 --text
 ```
 
-- After navigation actions, use `wait` (`--load-state network-idle`, `--selector`, `--text-match`, `--test-id`, `--url`) rather than `sleep`.
-- Navigation controls: `reload`, `back`, `forward`, `stop`.
-- Pass `--fast` only when the page does not need the default post-action settle and re-observation.
+- After navigations or delayed UI, prefer `wait` or a `settle` batch step over `sleep`. Navigation verbs: `reload`, `back`, `forward`, `stop`. Pass `--fast` only when default post-action settle/observe is unnecessary.
 
-## 2. Guarded `browser batch`
+## 2. Unified guarded `browser batch` & event-driven `settle`
 
 ```bash
-# POSIX shells (macOS / Linux / Git Bash)
-daex browser batch --tab <id> --steps '[{"action":"fill","selector":"#name","value":"Ada"},{"action":"click","text":"Save"}]' --text
+# Multi-field form + event-driven settle + submit in one round-trip
+daex browser batch --tab <id> --steps '[
+  {"action":"fill","selector":"#email","value":"ada@example.com"},
+  {"action":"click","text":"Continue"},
+  {"action":"settle","quietMs":120,"timeoutMs":5000,"ignoreNetwork":false},
+  {"action":"click","text":"Confirm"}
+]' --text
 
-# Multi-point drag polyline inside a batch (up to 64 drags / 256 segments total)
+# Continuous multi-point drag polyline inside a batch (up to 64 drags / 256 segments total)
 daex browser batch --tab <id> --steps '[{"action":"drag","points":[[120,200],[240,260],[360,200]]}]' --text
 ```
 
@@ -31,33 +34,35 @@ daex browser batch --tab <id> --steps '[{"action":"drag","points":[[120,200],[24
 '[{"action":"fill","selector":"#name","value":"Ada"},{"action":"click","text":"Save"}]' | & "$env:DAEX_CLI_PATH" browser batch --tab <id> --steps - --text
 ```
 
-- **Capacity:** 1–32 mixed steps, or up to **64 drag steps** (max 256 total polyline segments).
-- **Supported step actions:**
-  - `click`: `handle`, `selector`, `testId`, `text`, or `x` + `y`
-  - `fill`: one target (`handle`, `selector`, `testId`, `text`) + `value`
-  - `clear`: one target (`handle`, `selector`, `testId`, `text`)
-  - `type`: `text` (into focused editable field)
-  - `key`: `key`
-  - `drag`: `fromX`/`fromY`/`toX`/`toY` or `points: [[x1,y1],[x2,y2],...]` (2–128 viewport CSS points)
-- **Guard rules:** Keep `--tab`, `--browser-session`, and lane flags outside the array. If URL, document, or dialogs change mid-batch, DAEX stops safely and prints `stoppedAt` (1-based), `completed`, and the diff. Observe before continuing. Never replay a batch after a disconnect; use single steps across expected navigation or dialogs.
+- **Capacity:** 1–32 mixed steps, or up to **64 pure `drag`/`touchPath`/`swipe` steps** (max 256 total polyline segments). Both `obs-…:e:N` handles and `cua-…` diff refs work anywhere `handle`/`ref` is accepted (including standalone `--handle`). For native `<select>`, use `select-option` or `browser do` (`select <opt> from <field>`) rather than `batch` `fill`.
+- **Unified step actions:**
+  - `click` / `tap`: `handle`/`ref`, `selector`, `testId`, `text`/`label`, or `x` + `y` (optional `button`, `clickCount`)
+  - `fill`: one target (`handle`/`ref`/`selector`/`testId`/`text`/`label`) + `value`
+  - `clear`: one target (`handle`/`ref`/`selector`/`testId`/`text`/`label`)
+  - `type`: `text` (or `value`, into focused editable field)
+  - `press` / `key`: `key` (optional single target)
+  - `drag` / `touchPath` / `swipe`: `points` or `path` (2–128 viewport CSS points), `from`/`to`, or `fromX`/`fromY`/`toX`/`toY` (optional `steps` 1..100)
+  - `scroll`: `direction` (`up|down|left|right`) + `amount`, or `deltaX`/`deltaY` (optional target or `x`/`y`)
+  - `wait`: `ms`/`durationMs` (`0..30000`) or condition (`selector`/`text`/`label`/`testId`/`handle`/`ref`/`url`/`loadState`, `timeoutMs`, `networkIdleMs`)
+  - `settle`: event-driven DOM mutation + paint + network idle settle (`quietMs` 16–5000 default 120, `timeoutMs` 50–30000 default 5000, `ignoreNetwork` default `false` → reports `{ settled, reason, elapsedMs, mutationCount, pendingNetworkCount, framesPainted }`)
+- **Result & guards:** returns `{ ok, outcome, completedCount, failedStep, observation }`. Keep `--tab`/`--browser-session`/lane flags outside the array. On URL/document/dialog change mid-batch, DAEX stops safely (`failedStep.index` is 1-based) and returns the diff — observe before continuing. Never replay a batch after a disconnect; use single steps across expected navigations/dialogs.
 
-## 3. Compact diffs (`observe --diff`)
+## 3. Compact `--diff` (and `--full`)
 
 ```bash
 daex browser observe --tab <id> --diff --text
+daex browser observe --tab <id> --full --text                 # opt out of compact diff
 ```
 
-- Compares with this caller's previous observation on the same tab.
-- First call lists all elements; subsequent calls return `added`, `removed`, and `changed` (each replacing its `previousRef`).
-- An expired ref requires a fresh `observe`. `unchanged` summarizes the available observation — verify visual/state effects separately.
+- `--diff` returns only `added`, `removed`, and `changed` (replacing `previousRef`) — up to 98–99% smaller on unchanged or 1-element updates. Acting commands (`click`, `fill`, `batch`) already advance the generation and emit the post-action diff, so an immediate `observe --diff` reports `unchanged` (unchanged handles stay valid; pass `--full` to reprint all handles). Expired refs need a fresh `observe`.
 
-## 4. Bounded Reflex goals (`browser do`)
+## 4. Multi-step local Reflex (`browser do`)
 
 ```bash
-daex browser do "Open Settings" --tab <id> --max-steps 4 --text
-daex browser do "Settings -> Appearance" --tab <id> --text    # exact visible control path
-daex browser do "Export CSV" --tab <id> --no-replay --json    # skip muscle-memory cache
+daex browser do "Settings -> Appearance" --tab <id> --text
+daex browser do "fill Email with ada@example.com, select Pro from Plan, and click Save" --tab <id> --text
+daex browser do "Export CSV" --tab <id> --max-steps 4 --no-replay --json
 ```
 
-- Default limit is 8 clicks (`--max-steps 1..32`). Only `status: "done"` exits 0.
-- On `blocked_safety` or `escalate`, inspect the live page before acting — never blindly retry a partial goal.
+- Chains **1–4 imperative clauses locally with 0 vision tokens**: `fill <field> with <value>` / `type <v> into <f>`, `select|pick|choose <opt> [from <f>]`, `click|tap|press|open|toggle <target>`, chained with `and`, `then`, `, `, `; `, or `->` (only exact unique controls match; destructive-action checks still run).
+- Saved muscle memory binds to both row `context` and document `timeOrigin`. Default limit is 8 clicks (`--max-steps 1..32`); only `status: "done"` exits 0. On `blocked_safety` or `escalate`, inspect live state before acting.

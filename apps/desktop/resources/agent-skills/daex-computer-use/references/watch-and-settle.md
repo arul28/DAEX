@@ -1,6 +1,6 @@
 # Waiting, frame-ring `settle`, and zero-token `watch`
 
-Never use `sleep` to wait for UI updates. Use `wait`, `settle`, or `watch` so your step finishes the moment the screen is ready (and recordings end crisply).
+Never use `sleep` to wait for UI updates. Use `wait`, `settle`, or `watch` so your step finishes the moment the screen is ready (and recordings end crisply). All four verbs (`wait`, `settle`, `watch`, `watches`/`unwatch`) work identically across **macOS, Windows, and Linux** lane screens via the native 64×64 FNV-1a tile frame ring with monotonic `frameSeq`.
 
 ## 1. Wait for a label (`screen wait`)
 
@@ -12,7 +12,7 @@ Use after `open`, clicks, or form submits when you know the label or window titl
 
 ## 2. Wait for visual quiet (`screen settle`)
 
-Backed by DAEX's native frame ring (64×64 dirty-tile hashing on Mac & Windows lane screens; no video stored, no polling loop):
+Backed by the native frame ring (no video stored, no polling loop):
 
 ```bash
 daex screen settle --quiet-ms 500 --timeout-ms 10000 --text
@@ -21,8 +21,8 @@ daex screen settle --quiet-ms 400 --ignore-oscillating --text   # ignore blinkin
 
 - **`--quiet-ms` (alias `--require-settled-ms`):** continuous quiet duration before returning.
 - **`--timeout-ms` (alias `--timeout`):** maximum wait before timing out.
-- **`--ignore-oscillating`:** ignores small repeating animations (loading spinners, blinking text carets) so settle doesn't stall on an idle cursor.
-- Use `settle` after heavy transitions, redraws, or animations before `observe`, `screenshot`, or `proof`.
+- **`--ignore-oscillating`:** ignores repeating small animations (loading spinners, blinking carets).
+- Use `settle` after heavy transitions, redraws, or animations before `observe`, `screenshot`, or `proof`. Also usable directly inside `screen batch` as `{"action":"settle","quietMs":400,"timeoutMs":10000,"ignoreOscillating":true}`.
 
 ## 3. Zero-token background watching (`screen watch` / `watches` / `unwatch`)
 
@@ -52,4 +52,4 @@ daex screen unwatch <watch-id> --text
 - **Predicates:** `--pattern` (aliases `--text-regex`, `--text`, `--label`), `--app` (`--bundle-id`), `--window-title`, `--region x,y,width,height`.
 - **Timing:** `--debounce-ms` (default 250 ms), `--require-settled-ms` (`--quiet-ms`), `--cooldown-ms` (default 5 s), `--max-fires` (default 1), `--ttl-ms` (`--timeout-ms`, default 30 min, max 24 h).
 - **Regex guard:** max 256 chars (`imsu`); catastrophic nested quantifiers/back-references are refused, and slow patterns abort (`pattern_too_slow`).
-- **Safety:** up to 16 watches per lane; watch reads run in the background without expiring your current element handles or extending idle power-off timers. On Linux (where `frame.sample` is not yet implemented), fall back to `screen wait --label`.
+- **Safety:** up to 16 watches per lane; watch reads run in the background without expiring your current element handles or extending idle power-off timers.

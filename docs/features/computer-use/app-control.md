@@ -113,10 +113,11 @@ attaches diagnostics. Files go to
 `<projectRoot>/.ade/cache/app-control-observations/<sessionId>/` (newest 3 per
 session; older than 30 minutes swept). A hidden page adds a `warnings` entry.
 
-`agentClick`, `agentHover`, `agentFill`, `agentClear`, `agentPress` and
-`agentWait` resolve a target from a handle, selector, text, test id, element
-index, or `x`/`y` (click and hover). A text match prefers exact, then the
-smallest element carrying the text, lifted to its clickable ancestor. Disabled
+`agentClick`, `agentHover`, `agentFill`, `agentClear`, `agentPress`, `agentWait`,
+and event-driven `settle` (`quietMs`, `timeoutMs`, `ignoreNetwork`, usable in
+`batch` as `{"action":"settle"}`) resolve a target from a handle, selector, text,
+test id, element index, or `x`/`y` (click and hover). A text match prefers exact,
+then the smallest element carrying the text, lifted to its clickable ancestor. Disabled
 targets are refused; `fill`/`clear` need an editable target. `agentType` types
 into the focused element; `agentScroll` takes coordinates. Each action records a
 redacted trace entry (last 80) and answers with a post-action observation after

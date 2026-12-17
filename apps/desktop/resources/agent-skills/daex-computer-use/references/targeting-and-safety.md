@@ -28,7 +28,8 @@ daex screen observe --window <id> --map --limit 80 --text
 - `open` launches a separate blank copy (no restored windows/tabs, though app data like cookies/history is shared). Open actual documents by absolute path (`open "/abs/path"` or `open TextEdit -- "/abs/path"`); never retype a file into a blank doc.
 - `open` returns before the window appears (`watching: yes`): wait with `daex screen wait --label "<title>" --timeout 8000 --text` or re-run `windows`. Bare Preview opens no window — pass a file or `press n --cmd`.
 - Window IDs die with their process — re-run `windows` instead of caching. Panels, alerts, and sheets (`[panel]`, `[modal panel]`, `[sheet of #<id>]`) list elements first and receive untargeted `press`.
-- **Act by fresh handle** (`obs-…:e:3`) from the last observation whenever one exists. Add `--screenshot` for pixels or `--map` for a numbered overlay. For custom-drawn/Electron apps with sparse accessibility trees, use points (`--x`/`--y`, add `--local` for screenshot coords).
+- **Act by fresh handle** (`obs-…:e:3`) from the last observation whenever one exists. Add `--screenshot` for pixels or `--map` for a numbered overlay. `--window <id>` (and `--window <id> --map`) crops identically across macOS, Windows, and Linux and emits `imageWidth`, `imageHeight`, `screenshotScale`, and `windowBounds`. For custom-drawn/Electron apps with sparse accessibility trees, use points (`--x`/`--y`, add `--local` for screenshot coords).
+- **Focus, abort & teardown safety across all 3 OSes:** untargeted `type` refuses when no editable field has focus (`focus_required`); polyline `drag --path` always releases `mouseUp` on abort/timeout; closing or tearing down a lane immediately cancels in-flight driver input (`cancelLane`).
 
 ## 3. Reading action answers (`hit:` / `effect:` / `next:`)
 
@@ -55,7 +56,7 @@ Default clicks, right/double clicks, scrolls, drags, keys and typing go straight
 
 ## 5. Ownership, claims, release & stopping cleanly
 
-- **Never quit, reset, hide or touch someone else's app/windows.** `⌘Q` quits only lane-opened apps; `⌘W` refuses claimed user windows.
+- **Never quit, reset, hide or touch someone else's app/windows.** `⌘Q` quits only lane-opened apps; `⌘W` (macOS) and `Alt+F4` (Windows) refuse claimed user windows (`MAC_DESKTOP_WINDOW_BELONGS_TO_USER`).
 - **Claim / release:** `daex screen claim --window <id> --text` adopts an existing window; `release --window <id>` gives it back (for a lane-opened app, releases the whole app to the user's screen so `stop` won't quit it).
 - **Unsaved work:** save requested work or discard scratch (`press w --cmd` → "Don't Save"; Windows/Linux: `close --window <id>`) before stopping — `stop` force-quits lane apps after ~3 s.
 - **Before `daex screen stop --text`:** check `screen status` and `screen windows`. Leave it up (and say so) if another chat's window, recording, lease, or live viewer stream is active, or the user wants to inspect/keep working.

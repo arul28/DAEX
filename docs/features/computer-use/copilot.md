@@ -102,7 +102,8 @@ DAEX's own windows (a Scout must not answer its own cards).
     mode's flag and never started to find out.
   - `copilotRisk.ts`, `copilotActionDomain.ts` (the `copilot` domain), `copilotTelemetry.ts`.
 - `apps/ade-cli/src/cliCopilot.ts`: `daex screen-control` (alias `daex copilot`),
-  including `strokes` (freehand overlay paths) and `drag` (2-point or multi-point `--points`).
+  with macOS ↔ Windows parity for `strokes` (freehand overlay paths), `say`,
+  `drag` (2-point or multi-point `--points`), and focus/target inspection (`Inspect`/`VerifyFocus`).
 - `apps/desktop/native/ADECaptureHelper/…/Copilot*.swift` (brake),
   `ADENotchHelper/…/Copilot*` (stage), `ADECaptureHelperWin/src/copilot_*.h`
   (`core` the wire and the rules, `brake`, `eyes`, `hands`, `stage`).

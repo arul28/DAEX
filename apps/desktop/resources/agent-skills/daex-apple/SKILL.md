@@ -9,18 +9,18 @@ Always invoke `"$DAEX_CLI_PATH"` (PowerShell: `& "$env:DAEX_CLI_PATH"`, no `--so
 
 ## Golden Loop
 1. **Plan & launch** (`apple plan preview --ask` → run returned steps with its workspace/device/machine flags; `apple launch --follow --open-drawer` for native, **daex-expo** `expo preview` for Expo Go, `apple scaffold --template swiftui MyApp` for new apps, `apple test` for XCTest).
-2. **Observe & verify context** (`apple snapshot` — check element labels/identifiers and `webDiagnostics` for Safari).
-3. **Act or batch** (`tap-element`, `fill-element`, `scroll-to --max-steps`, `batch` incl. multi-point `drag`, or `do "<goal>"`).
-4. **Wait & verify** (`wait-for-element`, `assert-visible`, `foreground`, `effect:` — sent input alone proves nothing).
+2. **Observe fast & verify context** (`apple snapshot --no-screenshot` for ~7.5 ms AX-only tree, or `--diff` / `--screenshot`; inspect `webDiagnostics` for Safari).
+3. **Act or batch** (`tap-element`, `fill-element`, `scroll-to --max-steps`, unified `batch` incl. multi-point `drag`/`touchPath`, or multi-step local `do "<clauses>"`).
+4. **Settle & verify** (`apple settle`, `apple watch`, `wait-for-element`, `assert-visible`, `foreground`, `effect:` — sent input alone proves nothing).
 5. **Proof & cleanup** (verify screen first; `apple proof --caption`, `apple screenshot --caption`, `record-start` / `record-stop --keep`; `--plain` for gameplay/animation timing; run `apple stop --machine cloud` when done or between edits).
 
 ```bash
 A="$DAEX_CLI_PATH"
 "$A" apple plan preview --ask --text
-"$A" apple snapshot --text                                            # --screenshot for pixels, frame for scratch
+"$A" apple snapshot --no-screenshot --text                            # fast AX-only; --screenshot or frame for pixels
 "$A" apple tap-element --label "Sign in" --text
 "$A" apple fill-element --identifier email-field --value ada@example.com --text
-"$A" apple wait-for-element --label Welcome --text && "$A" apple foreground --text
+"$A" apple settle --quiet-ms 300 --text && "$A" apple foreground --text
 ```
 
 For personal steps run `ui handoff apple --reason "…"`; on `human_hold_active` run `ui wait`, then re-observe (never bypass). **Devices & distribution:** `apple devices --physical` & `apple run --on my-iphone` require a trusted phone; `expo preview --phone` posts a mobile card (keep the link out of chat); explain `apple share --dry-run` + warnings before upload (`apple share crashes`, `apple share revoke --dry-run`); TestFlight (**daex-asc**) uses `apple release` or `apple release --machine cloud` (default vault team; confirm build/upload if no plan-card pick). Check `cloud status` for live rates/limits (**daex-proof-artifacts** for proof rules).
@@ -30,8 +30,8 @@ For personal steps run `ui handoff apple --reason "…"`; on `human_hold_active`
 | Topic | File |
 |---|---|
 | `apple plan` rules, standalone folders, physical iPhone, AppDrop `share`, TestFlight `release` | `references/planning-and-distribution.md` |
-| Launch/stop, `snapshot`/`webDiagnostics`, `scroll-to`, `tap-element`/`fill-element`, gestures, handoffs | `references/targeting-and-safety.md` |
-| Guarded `batch` (steps & multi-point `drag`→`touchPath`), `snapshot --diff`, Reflex `do`, `--plain` | `references/batch-and-speed.md` |
+| Launch/stop, `snapshot --no-screenshot`/`webDiagnostics`, `settle`/`watch`, `scroll-to`, controls, handoffs | `references/targeting-and-safety.md` |
+| Unified `batch` (steps & multi-point `drag`/`touchPath`), compact `--diff`/`--full`, multi-step `do`, `--plain` | `references/batch-and-speed.md` |
 | Cloud iPhone abilities, tunnels, spend discipline, saved states, cloud release | `references/cloud-iphone.md` |
 | Extra devices/runtimes/leases · Element edge cases & App Switcher · Proof & recording | `references/devices-and-runtimes.md`, `driving-details.md`, `recording-and-proof-details.md` |
 | iPad windows · Rotation/Duo/3D renders · `apple test` · Settings/logs/stream · Error codes | `references/ipad-windows.md`, `rotation-fold-and-render.md`, `tests.md`, `device-settings-and-logs.md`, `troubleshooting.md` |

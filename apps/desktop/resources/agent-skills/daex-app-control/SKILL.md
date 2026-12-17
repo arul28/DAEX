@@ -9,15 +9,15 @@ Drive Electron apps through their CDP renderer in the background (no cursor, no 
 
 ## Golden Loop
 1. **Check, launch or connect** (`status` → reuse existing session, else `launch` or `connect --cdp-port`). Use `--force` only to replace your own lane's session intentionally.
-2. **Observe & verify handle + row context** (`observe --text` / `snapshot --text` — fresh handles verify URL, document `timeOrigin`, row/container `context`, and overlay coverage; newest 3 observations kept).
-3. **Act or batch** (`click`, `right-click`, `fill`, `drag --path`, `batch`, or `do "<goal>"`).
-4. **Wait & verify** (`hit:`/`effect:`, `wait --text-match` / `--load-state network-idle`, `logs`, `trace`) — report only verified changes.
+2. **Observe & verify handle + row context** (`observe --text` / `--diff` / `snapshot --text` — fresh handles verify URL, `timeOrigin`, row/container `context`, and overlay coverage; newest 3 observations kept).
+3. **Act or batch** (`click`, `right-click`, `fill`, `drag --path`, unified `batch` with `settle`, or multi-step local `do "<clauses>"`).
+4. **Settle & verify** (`hit:`/`effect:`, `batch` `settle`, `wait --text-match` / `--load-state network-idle`, `logs`, `trace`) — report only verified changes.
 5. **Proof & cleanup** (`proof --caption` / `record start|stop` per **daex-proof-artifacts**; save needed work before `stop`).
 
 ```bash
 daex app-control status --text
 daex app-control launch --command "npm run dev" --text
-daex app-control observe --text                       # --map for targets, --screenshot for pixels
+daex app-control observe --text                       # --diff for compact delta, --map for targets
 daex app-control click --handle <handle> --text
 daex app-control fill --selector "#name" --value "Ada" --text
 daex app-control wait --text-match "Saved" --text
@@ -31,5 +31,5 @@ Use `logs` for terminal output, `terminal write --data "y" --submit` for ordinar
 |---|---|
 | `launch`, `connect`, debug flags, installed apps, windows/targets, `logs`/terminal, `show`, DAEX dev builds | `references/launch-and-lifecycle.md` |
 | `observe`/`snapshot`, recycled-row `--handle` & covered-target safety, forms (`date`/`contenteditable`), `drag --path`, `inspect`/`select` | `references/targeting-and-safety.md` |
-| Guarded `batch` (steps & `drag` polylines), `observe --diff`, Reflex `do`, `--fast`/`--no-observe`/`--session` | `references/batch-and-speed.md` |
+| Unified `batch` + event-driven `settle`, compact `--diff`/`--full`, multi-step local `do`, `--fast`/`--session` | `references/batch-and-speed.md` |
 | `proof`, `record start|status|stop` (demo videos & `--plain`), CDP & restart troubleshooting | `references/proof-and-troubleshooting.md` |

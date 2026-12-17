@@ -1,12 +1,12 @@
-# Batching, diff observations & Reflex goals (`daex screen`)
+# Batching, compact `--diff` & multi-step Reflex `do` (`daex screen`)
 
-Use these to cut round-trips and tokens when driving a lane screen across multiple predictable controls.
+Core `daex screen` verbs (`observe`, `click`, `type`, `press`, `key`, `drag`, `watch`, `settle`, `batch`, `do`) run on DAEX's low-latency CLI fast path with flexible `--text`/`--json` placement.
 
-## 1. Guarded `screen batch`
+## 1. Unified guarded `screen batch`
 
 ```bash
 # POSIX shells (macOS / Linux / Git Bash)
-daex screen batch --steps '[{"action":"click","text":"Search"},{"action":"type","text":"Ada"},{"action":"press","key":"return"}]' --text
+daex screen batch --steps '[{"action":"click","text":"Search"},{"action":"type","text":"Ada","submit":true},{"action":"settle","quietMs":300}]' --text
 
 # Continuous multi-point drag inside a batch (up to 64 drags / 256 segments total)
 daex screen batch --steps '[{"action":"drag","points":[[200,300],[320,340],[450,280]]}]' --text
@@ -17,37 +17,35 @@ daex screen batch --steps '[{"action":"drag","points":[[200,300],[320,340],[450,
 '[{"action":"click","text":"Search"},{"action":"type","text":"Ada"}]' | & "$env:DAEX_CLI_PATH" screen batch --steps - --text
 ```
 
-- **Capacity:** 1–32 mixed steps, or up to **64 drag steps** (max 256 total polyline segments across the batch).
-- **Supported step actions on `screen`:**
-  - `click`: `{"action":"click","handle":"obs-...:e:3"}` or `{"action":"click","text":"Save"}` or `{"action":"click","x":900,"y":420}` (global screen points)
-  - `type`: `{"action":"type","text":"Ada"}`
-  - `press` (alias `key`): `{"action":"press","key":"return"}`
-  - `drag`: `{"action":"drag","fromX":100,"fromY":200,"toX":400,"toY":200}` or `{"action":"drag","points":[[100,200],[250,260],[400,200]]}` (2–128 points)
-- **Rules:**
-  - Keep lane/window/routing flags outside the JSON array.
-  - With `--window <id>`, `type` requires an already-focused field and key presses must run separately.
-  - If an unexpected dialog/alert appears or the tree is empty/incomplete, the guard halts safely and reports `stoppedAt` (1-based), `completed`, and the diff. Observe before continuing.
-  - **Never replay a batch after a disconnect**, and use individual steps across expected navigation or dialogs.
+- **Capacity:** 1–32 mixed steps, or up to **64 pure `drag`/`touchPath`/`swipe` steps** (max 256 total polyline segments).
+- **Unified step actions on `screen`:**
+  - `click` / `tap`: `handle` (or `ref`), `text` (or `label`), or `x` + `y` (optional `button`: `"left"|"right"`, `count`: `1..3`)
+  - `fill`: `handle`/`ref`/`text`/`label` + `value` (optional `clear`, `submit`)
+  - `type`: `text` (or `value`; optional `clear`, `submit`) — fails with `focus_required` if no editable control is focused
+  - `press` / `key`: `key` (optional `modifiers`: `["cmd","shift",...]`)
+  - `drag` / `touchPath` / `swipe`: `points` or `path` (2–128 points), `from`/`to`, or `fromX`/`fromY`/`toX`/`toY` (optional `durationMs`)
+  - `scroll`: `direction` (`up|down|left|right`) + `amount`, or `deltaX`/`deltaY` (optional `x`/`y` or target)
+  - `wait`: `ms`/`durationMs` (`0..30000`) or condition (`text`/`label`/`gone`/`windowTitle`, `timeoutMs`)
+  - `settle`: `quietMs`, `timeoutMs`, `ignoreOscillating`
+- **Result & guards:** returns `{ ok, outcome, completedCount, failedStep, observation }`. Keep lane/window flags outside the array. On unexpected dialogs or empty/incomplete trees, the guard halts safely (`failedStep.index` is 1-based) and returns the diff — observe before continuing. Never replay a batch after a disconnect; use single steps across expected navigation or dialogs.
 
-## 2. Compact diffs (`observe --diff`)
+## 2. Compact `--diff` (and `--full`)
 
 ```bash
 daex screen observe --diff --text
+daex screen observe --full --text                     # opt out of compact diff
 ```
 
-- Compares against this caller's previous observation on the same target.
-- The first call returns all elements; later calls return only `added`, `removed`, and `changed` (each `changed` entry replaces its `previousRef`).
-- `unchanged` summarizes the available observation (including live pixels when reported) — verify the intended UI effect separately.
-- If a ref expires, run a fresh `observe`.
+- `--diff` returns only `added`, `removed`, and `changed` (each replacing its `previousRef`) — up to 98–99% smaller on unchanged/single-element updates.
+- Pass `--full` whenever you want the complete element table again; expired refs require a fresh `observe`.
 
-## 3. Bounded Reflex goals (`screen do`)
+## 3. Multi-step local Reflex (`screen do`)
 
 ```bash
-daex screen do "Open Settings" --max-steps 4 --text
-daex screen do "Settings -> Appearance" --text        # exact visible control path in order
-daex screen do "Export PDF" --no-replay --json        # skip muscle-memory read/write
+daex screen do "Settings -> Appearance" --text
+daex screen do "fill Search with Ada and press return" --text
+daex screen do "Export PDF" --max-steps 4 --no-replay --json
 ```
 
-- Default limit is 8 clicks (`--max-steps 1..32`). Only `status: "done"` exits 0.
-- Reflex checks the live screen before every click (using saved muscle-memory flows, local OCR, Jev, or the chat's low-cost model).
-- On `blocked_safety` or `escalate`, inspect the live screen before acting — never blindly repeat a partially delivered goal.
+- Chains **1–4 imperative clauses locally with 0 vision tokens**: `fill <field> with <value>` / `type <v> into <f>`, `select|pick|choose <opt> [from <f>]`, `click|tap|press|open|toggle <target>`, joined by `and`, `then`, `, `, `; `, or `->` (only exact unique controls match; destructive-action checks still run).
+- Default limit is 8 clicks (`--max-steps 1..32`). Only `status: "done"` exits 0. On `blocked_safety` or `escalate`, inspect live state before acting — never blindly repeat a partial goal.
