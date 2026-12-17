@@ -27,6 +27,8 @@ import {
 import { buildReleaseManifest } from "./release-tools/release-manifest.mjs";
 import { assertMachOArchitectures } from "../apps/desktop/scripts/validate-macho-arch.mjs";
 import { repairDarwinX64MachOThreadBss } from "../apps/ade-cli/scripts/darwin-x64-macho-tls.mjs";
+import { runStaticBinaryStaging } from "../apps/ade-cli/scripts/build-static.mjs";
+import runtimeResourceTargets from "../apps/desktop/scripts/runtime-resource-targets.cjs";
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -930,6 +932,109 @@ test("darwin-x64 postject TLS repair fails closed on wrong architecture, malform
       // Fail-closed must leave the target binary completely untouched.
       assert.equal(fs.readFileSync(patchedPath).equals(patchedBuf), true, `${label} left target untouched`);
     }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("darwin-x64 static staging publishes atomically only after full build and never pairs prior binary on failure or hard kill", async () => {
+  const dir = tempDir("ade-darwin-x64-staging-");
+  try {
+    const finalPath = path.join(dir, "ade-darwin-x64");
+    const stagedPath = path.join(dir, ".ade-darwin-x64.staging");
+    const archivePath = path.join(dir, "ade-darwin-x64.native.tar.gz");
+    const nativeDir = path.join(dir, "ade-darwin-x64.native");
+
+    // 1. Success: stages in the same directory so native sibling path resolves during --version,
+    //    keeps finalPath absent until build finishes, and publishes atomically via rename.
+    fs.writeFileSync(finalPath, "old-binary");
+    fs.writeFileSync(archivePath, "old-archive");
+    let seenStagedPath = null;
+    const published = await runStaticBinaryStaging({
+      target: "darwin-x64",
+      outDir: dir,
+      binaryName: "ade-darwin-x64",
+      build: async (targetBinaryPath) => {
+        seenStagedPath = targetBinaryPath;
+        assert.notEqual(targetBinaryPath, finalPath);
+        assert.equal(path.dirname(targetBinaryPath), dir);
+        assert.equal(fs.existsSync(finalPath), false, "prior final binary removed before build");
+        fs.writeFileSync(targetBinaryPath, "new-repaired-binary");
+        fs.mkdirSync(nativeDir, { recursive: true });
+        fs.writeFileSync(archivePath, "new-archive");
+        // Verify same-directory native path resolution during --version check.
+        assert.equal(fs.existsSync(path.join(path.dirname(targetBinaryPath), "ade-darwin-x64.native")), true);
+        assert.equal(fs.existsSync(finalPath), false, "final binary stays unpublished until build completes");
+      },
+    });
+    assert.equal(published.binaryPath, finalPath);
+    assert.equal(seenStagedPath, stagedPath);
+    assert.equal(fs.readFileSync(finalPath, "utf8"), "new-repaired-binary");
+    assert.equal(fs.existsSync(stagedPath), false);
+
+    // 2. Old archive + prior binary + --version failure: removes prior binary, cleans up staged
+    //    binary, rethrows the version error, and never pairs prior binary with newly written archive.
+    await assert.rejects(
+      runStaticBinaryStaging({
+        target: "darwin-x64",
+        outDir: dir,
+        binaryName: "ade-darwin-x64",
+        build: async (targetBinaryPath) => {
+          fs.writeFileSync(targetBinaryPath, "unverified-binary");
+          fs.writeFileSync(archivePath, "newer-archive-after-old");
+          throw new Error("Static ADE runtime version mismatch: simulated --version failure");
+        },
+      }),
+      /simulated --version failure/,
+    );
+    assert.equal(fs.existsSync(finalPath), false, "failed --version leaves no final binary");
+    assert.equal(fs.existsSync(stagedPath), false, "failed --version removes staged binary");
+    assert.deepEqual(runtimeResourceTargets.diffRuntimeArtifacts(dir, ["darwin-x64"]).missing, ["ade-darwin-x64"]);
+
+    // 3. Hard interruption bypassing finally (process.exit(137)): prior final binary is gone before
+    //    new archive/staged bytes are written, so finalPath stays absent and diffRuntimeArtifacts flags missing.
+    fs.writeFileSync(finalPath, "prior-final-binary");
+    fs.writeFileSync(archivePath, "prior-archive");
+    const buildStaticUrl = new URL("../apps/ade-cli/scripts/build-static.mjs", import.meta.url).href;
+    const child = spawnSync(
+      process.execPath,
+      [
+        "--input-type=module",
+        "-e",
+        `import fs from "node:fs"; import path from "node:path"; import { runStaticBinaryStaging } from ${JSON.stringify(buildStaticUrl)};
+         await runStaticBinaryStaging({
+           target: "darwin-x64",
+           outDir: ${JSON.stringify(dir)},
+           binaryName: "ade-darwin-x64",
+           build: async (targetBinaryPath) => {
+             fs.writeFileSync(targetBinaryPath, "half-injected-binary");
+             fs.writeFileSync(path.join(${JSON.stringify(dir)}, "ade-darwin-x64.native.tar.gz"), "new-archive");
+             process.exit(137);
+           },
+         });`,
+      ],
+      { encoding: "utf8" },
+    );
+    assert.equal(child.status, 137);
+    assert.equal(fs.existsSync(finalPath), false, "hard kill leaves no final binary");
+    assert.equal(fs.existsSync(stagedPath), true, "hard kill bypassed finally, leaving only non-final staging file");
+    assert.deepEqual(runtimeResourceTargets.diffRuntimeArtifacts(dir, ["darwin-x64"]).missing, ["ade-darwin-x64"]);
+
+    // 4. Non-Intel targets bypass staging and write directly to the final path unchanged.
+    const armPath = path.join(dir, "ade-darwin-arm64");
+    let armTargetPath = null;
+    await runStaticBinaryStaging({
+      target: "darwin-arm64",
+      outDir: dir,
+      binaryName: "ade-darwin-arm64",
+      build: async (targetBinaryPath) => {
+        armTargetPath = targetBinaryPath;
+        fs.writeFileSync(targetBinaryPath, "arm64-binary");
+      },
+    });
+    assert.equal(armTargetPath, armPath);
+    assert.equal(fs.readFileSync(armPath, "utf8"), "arm64-binary");
+    assert.equal(fs.existsSync(path.join(dir, ".ade-darwin-arm64.staging")), false);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

@@ -277,9 +277,12 @@ async function removeSignatureIfNeeded(binaryPath) {
   }
 }
 
-async function adHocSignIfNeeded(binaryPath) {
+async function adHocSignIfNeeded(binaryPath, identifier) {
   if (process.platform !== "darwin") return;
-  await run("codesign", ["--sign", "-", binaryPath]);
+  const args = ["--sign", "-"];
+  if (identifier) args.push("--identifier", identifier);
+  args.push(binaryPath);
+  await run("codesign", args);
 }
 
 async function assertStaticRuntimeVersion(binaryPath, expectedVersion, target) {
@@ -573,6 +576,51 @@ async function writeSeaSourceMap(outDir, seaEntryPath, cliPath, prefix, droppedS
   }
 }
 
+/**
+ * Stages and atomically publishes the `darwin-x64` runtime binary in `outDir`.
+ *
+ * Clearing any prior final binary before staging and publishing via same-directory
+ * `fs.rename` only after injection, repair, signing, native packaging, and
+ * `--version` ensures neither a thrown error nor a hard kill (`SIGKILL`) can
+ * leave an unrepaired executable at the final path or pair a prior binary with
+ * a newly written native archive. Non-Intel targets run in place unchanged.
+ */
+export async function runStaticBinaryStaging({
+  target,
+  outDir,
+  binaryName,
+  build,
+}) {
+  const isDarwinX64 = target === "darwin-x64";
+  const binaryPath = path.join(outDir, binaryName);
+  if (!isDarwinX64) {
+    await build(binaryPath);
+    return { binaryPath, stagedBinaryPath: binaryPath };
+  }
+
+  const stagedBinaryPath = path.join(outDir, `.${binaryName}.staging`);
+  let published = false;
+  await fs.rm(binaryPath, { force: true });
+  await fs.rm(stagedBinaryPath, { force: true });
+  try {
+    await build(stagedBinaryPath);
+    await fs.rename(stagedBinaryPath, binaryPath);
+    published = true;
+    return { binaryPath, stagedBinaryPath };
+  } finally {
+    if (!published) {
+      try {
+        await fs.rm(stagedBinaryPath, { force: true });
+      } catch (cleanupError) {
+        process.stderr.write(
+          `[build-static] Failed to remove staged ${stagedBinaryPath}: `
+          + `${cleanupError instanceof Error ? cleanupError.message : String(cleanupError)}\n`,
+        );
+      }
+    }
+  }
+}
+
 async function main() {
   const args = parseArgs(process.argv.slice(2));
   await assertHostOrExplicitBinary(args.target);
@@ -642,80 +690,73 @@ async function main() {
   await run(sourceNodeBinary, ["--experimental-sea-config", seaConfigPath]);
 
   const binaryName = `ade-${args.target}${args.target.startsWith("win32-") ? ".exe" : ""}`;
-  const binaryPath = path.join(args.outDir, binaryName);
-  await fs.copyFile(sourceNodeBinary, binaryPath);
-  await fs.chmod(binaryPath, 0o755);
-  await removeSignatureIfNeeded(binaryPath);
-
-  const postjectArgs = [
-    binaryPath,
-    "NODE_SEA_BLOB",
-    blobPath,
-    "--sentinel-fuse",
-    fuse,
-  ];
-  if (args.target.startsWith("darwin-")) {
-    postjectArgs.push("--macho-segment-name", "NODE_SEA");
-  }
-  try {
-    if (process.platform === "win32") {
-      await run(process.execPath, [path.join(packageRoot, "node_modules", "postject", "dist", "cli.js"), ...postjectArgs]);
-    } else {
-      await run(path.join(packageRoot, "node_modules", ".bin", "postject"), postjectArgs);
-    }
-    // postject (via LIEF) shifts darwin-x64 __DATA and __thread_data when
-    // inserting NODE_SEA on Node 24.24+, but leaves S_THREAD_LOCAL_ZEROFILL
-    // (__thread_bss) at its pre-relocation vmaddr. Repair before signing;
-    // no-op when postject already kept the relative layout intact.
-    if (args.target === "darwin-x64") {
-      const repair = await repairDarwinX64MachOThreadBss(sourceNodeBinary, binaryPath);
-      if (repair.repaired) {
-        for (const edit of repair.edits) {
-          process.stdout.write(
-            `[build-static] Repaired ${edit.segname},${edit.sectname} addr `
-            + `0x${edit.previousAddr.toString(16)} -> 0x${edit.repairedAddr.toString(16)} `
-            + `(segment delta ${formatSignedHex(edit.segmentDelta)}).\n`,
-          );
-        }
-      }
-    }
-    await adHocSignIfNeeded(binaryPath);
-  } catch (error) {
-    if (args.target === "darwin-x64") {
-      try {
-        await fs.rm(binaryPath, { force: true });
-      } catch (cleanupError) {
-        process.stderr.write(
-          `[build-static] Failed to remove incomplete ${binaryPath}: `
-          + `${cleanupError instanceof Error ? cleanupError.message : String(cleanupError)}\n`,
-        );
-      }
-    }
-    throw error;
-  }
-
   let nativeArchivePath = null;
   const nativeStagingRoot = path.join(args.outDir, `ade-${args.target}.native`);
   const shouldRemoveNativeStaging = !args.skipNativeDeps && process.env.ADE_KEEP_NATIVE_RUNTIME_STAGING !== "1";
 
+  let binaryPath;
   try {
-    if (!args.skipNativeDeps) {
-      await run(process.execPath, [
-        path.join(packageRoot, "scripts", "package-native-deps.mjs"),
-        "--target",
-        args.target,
-        "--out-dir",
-        args.outDir,
-      ], {
-        env: {
-          ...process.env,
-          ADE_KEEP_NATIVE_RUNTIME_STAGING: "1",
-        },
-      });
-      nativeArchivePath = path.join(args.outDir, `ade-${args.target}.native.tar.gz`);
-    }
+    ({ binaryPath } = await runStaticBinaryStaging({
+      target: args.target,
+      outDir: args.outDir,
+      binaryName,
+      build: async (targetBinaryPath) => {
+        await fs.copyFile(sourceNodeBinary, targetBinaryPath);
+        await fs.chmod(targetBinaryPath, 0o755);
+        await removeSignatureIfNeeded(targetBinaryPath);
 
-    await assertStaticRuntimeVersion(binaryPath, runtimeVersion, args.target);
+        const postjectArgs = [
+          targetBinaryPath,
+          "NODE_SEA_BLOB",
+          blobPath,
+          "--sentinel-fuse",
+          fuse,
+        ];
+        if (args.target.startsWith("darwin-")) {
+          postjectArgs.push("--macho-segment-name", "NODE_SEA");
+        }
+        if (process.platform === "win32") {
+          await run(process.execPath, [path.join(packageRoot, "node_modules", "postject", "dist", "cli.js"), ...postjectArgs]);
+        } else {
+          await run(path.join(packageRoot, "node_modules", ".bin", "postject"), postjectArgs);
+        }
+        // postject (via LIEF) shifts darwin-x64 __DATA and __thread_data when
+        // inserting NODE_SEA on Node 24.24+, but leaves S_THREAD_LOCAL_ZEROFILL
+        // (__thread_bss) at its pre-relocation vmaddr. Repair before signing;
+        // no-op when postject already kept the relative layout intact.
+        if (args.target === "darwin-x64") {
+          const repair = await repairDarwinX64MachOThreadBss(sourceNodeBinary, targetBinaryPath);
+          if (repair.repaired) {
+            for (const edit of repair.edits) {
+              process.stdout.write(
+                `[build-static] Repaired ${edit.segname},${edit.sectname} addr `
+                + `0x${edit.previousAddr.toString(16)} -> 0x${edit.repairedAddr.toString(16)} `
+                + `(segment delta ${formatSignedHex(edit.segmentDelta)}).\n`,
+              );
+            }
+          }
+        }
+        await adHocSignIfNeeded(targetBinaryPath, args.target === "darwin-x64" ? binaryName : undefined);
+
+        if (!args.skipNativeDeps) {
+          await run(process.execPath, [
+            path.join(packageRoot, "scripts", "package-native-deps.mjs"),
+            "--target",
+            args.target,
+            "--out-dir",
+            args.outDir,
+          ], {
+            env: {
+              ...process.env,
+              ADE_KEEP_NATIVE_RUNTIME_STAGING: "1",
+            },
+          });
+          nativeArchivePath = path.join(args.outDir, `ade-${args.target}.native.tar.gz`);
+        }
+
+        await assertStaticRuntimeVersion(targetBinaryPath, runtimeVersion, args.target);
+      },
+    }));
   } finally {
     if (shouldRemoveNativeStaging) {
       await fs.rm(nativeStagingRoot, { recursive: true, force: true });
@@ -732,7 +773,9 @@ async function main() {
   }, null, 2)}\n`);
 }
 
-main().catch((error) => {
-  process.stderr.write(`[build-static] ${error instanceof Error ? error.message : String(error)}\n`);
-  process.exit(1);
-});
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  main().catch((error) => {
+    process.stderr.write(`[build-static] ${error instanceof Error ? error.message : String(error)}\n`);
+    process.exit(1);
+  });
+}
