@@ -2360,6 +2360,8 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
       setHostSessions((prev) => reconcileRowsById(prev, rows));
       hasLoadedOnceRef.current = true;
       hasAuthoritativeSessionsRef.current = true;
+      setFirstLoadFailure(null);
+      setFirstLoadRetrying(false);
       // The guard holds a state key, not a root: on a tab on another machine
       // the two differ (`remote:<target>:<project>`), and only the key lowers
       // it, so the rows are mirrored into the project's cache.
@@ -3024,14 +3026,21 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
   // close its tab and, if it was on screen, go back to the draft of that kind so
   // the restored prompt is right there.
   useEffect(() => subscribeChatLaunchClosed((detail) => {
-    if (!matchesChatLaunchProjectScope(detail, { bindingKey: activeBindingKey, projectRoot })) return;
+    const scopeMatches = matchesChatLaunchProjectScope(detail, { bindingKey: activeBindingKey, projectRoot })
+      || (Boolean(detail.bindingKey) && crossMachineBindingKeys.has(detail.bindingKey!));
     const itemId = detail.sessionId ?? detail.launchId;
     setProjectViewState((prev) => {
+      const hasTabOpen = prev.openItemIds.includes(itemId)
+        || prev.activeItemId === itemId
+        || prev.selectedItemId === itemId;
+      // Ignore notices from other projects unless this tab actually holds the launch open
+      // (e.g., a cross-machine launch cancelled from another device).
+      if (!scopeMatches && !hasTabOpen) return prev;
       const nextOpen = prev.openItemIds.filter((id) => id !== itemId);
       const wasShown = prev.activeItemId === itemId || prev.selectedItemId === itemId;
       // A prompt coming back goes to the draft of its kind; a launch cancelled
       // elsewhere only closes its tab and leaves the draft the user is on alone.
-      const toDraft = wasShown || (prev.activeItemId == null && detail.restoresPrompt === true);
+      const toDraft = wasShown || (scopeMatches && prev.activeItemId == null && detail.restoresPrompt === true);
       if (!toDraft && nextOpen.length === prev.openItemIds.length) return prev;
       return {
         ...prev,
@@ -3040,7 +3049,7 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
         ...(toDraft ? { activeItemId: null, selectedItemId: null, draftKind: detail.kind === "cli" ? "cli" as const : "chat" as const } : {}),
       };
     });
-  }), [activeBindingKey, projectRoot, setProjectViewState]);
+  }), [activeBindingKey, crossMachineBindingKeys, projectRoot, setProjectViewState]);
 
   // A launch pinned to another machine routes its chat there from the first
   // frame, before that machine's slice lists the session.

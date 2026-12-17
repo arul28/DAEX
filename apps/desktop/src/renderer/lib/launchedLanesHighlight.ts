@@ -142,10 +142,15 @@ export type CreatingIssuePlaceholder = {
 const creating = new Map<string, CreatingIssuePlaceholder>();
 const creatingListeners = new Set<(placeholders: CreatingIssuePlaceholder[]) => void>();
 
+function creatingPlaceholderKey(issueId: string, projectScopeKey?: string | null): string {
+  const scope = projectScopeKey?.trim() || "";
+  return `${scope}\u0000${issueId}`;
+}
+
 function pruneExpiredCreating(): void {
   const now = Date.now();
-  for (const [issueId, placeholder] of creating) {
-    if (now - placeholder.requestedAt > PENDING_TTL_MS) creating.delete(issueId);
+  for (const [key, placeholder] of creating) {
+    if (now - placeholder.requestedAt > PENDING_TTL_MS) creating.delete(key);
   }
 }
 
@@ -171,7 +176,7 @@ export function rememberCreatingIssues(args: {
   const now = Date.now();
   for (const { issueId, name, tracker } of args.issues) {
     if (!issueId) continue;
-    creating.set(issueId, {
+    creating.set(creatingPlaceholderKey(issueId, projectScopeKey), {
       issueId,
       name,
       ...(tracker ? { tracker } : {}),
@@ -183,8 +188,19 @@ export function rememberCreatingIssues(args: {
 }
 
 /** Clear one placeholder once its lane has materialized (or its launch failed). */
-export function clearCreatingIssue(issueId: string): void {
-  if (creating.delete(issueId)) emitCreating();
+export function clearCreatingIssue(issueId: string, projectScopeKey?: string | null): void {
+  if (projectScopeKey !== undefined) {
+    if (creating.delete(creatingPlaceholderKey(issueId, projectScopeKey))) emitCreating();
+    return;
+  }
+  let removed = false;
+  for (const [key, placeholder] of creating) {
+    if (placeholder.issueId === issueId) {
+      creating.delete(key);
+      removed = true;
+    }
+  }
+  if (removed) emitCreating();
 }
 
 /**

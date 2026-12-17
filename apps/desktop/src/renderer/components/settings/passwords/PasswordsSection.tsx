@@ -220,7 +220,9 @@ function PasswordsSectionBody() {
   useEffect(() => {
     const matchesProject = (request: LaneEnvImportRequest) => {
       if (!openProjectBindingKey && !openProjectRoot) return true;
-      if (openProjectBindingKey && request.pin.key === openProjectBindingKey) return true;
+      if (openProjectBindingKey && request.pin.key) {
+        return request.pin.key === openProjectBindingKey;
+      }
       return Boolean(openProjectRoot && request.pin.rootPath === openProjectRoot);
     };
     const open = () => {

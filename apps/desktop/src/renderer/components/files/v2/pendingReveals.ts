@@ -14,33 +14,62 @@ export type PendingFileReveal = {
 
 const reveals = createKeyedPendingStore<PendingFileReveal>();
 
-const revealListeners = new Set<(path: string, workspaceId: string | null) => void>();
+const revealListeners = new Set<(path: string, workspaceId: string | null, projectScopeKey: string | null) => void>();
 
-function revealStorageKey(path: string, workspaceId: string | null | undefined): string {
+function revealStorageKey(
+  path: string,
+  workspaceId: string | null | undefined,
+  projectScopeKey: string | null | undefined = null,
+): string {
+  const scope = projectScopeKey?.trim();
   const ws = workspaceId?.trim();
+  if (scope && ws) return `${scope}::${ws}::${path}`;
+  if (scope) return `${scope}::${path}`;
   return ws ? `${ws}::${path}` : path;
 }
 
-export function setPendingReveal(path: string, reveal: PendingFileReveal, workspaceId: string | null = null): void {
-  reveals.set(revealStorageKey(path, workspaceId), reveal);
-  for (const listener of revealListeners) listener(path, workspaceId);
+export function setPendingReveal(
+  path: string,
+  reveal: PendingFileReveal,
+  workspaceId: string | null = null,
+  projectScopeKey: string | null = null,
+): void {
+  const normalizedScope = projectScopeKey?.trim() || null;
+  reveals.set(revealStorageKey(path, workspaceId, normalizedScope), reveal);
+  for (const listener of revealListeners) listener(path, workspaceId, normalizedScope);
 }
 
 /**
  * For an editor already showing the file, where no model bind will come.
- * `workspaceId` is where the file is being opened: two lanes share relative
- * paths, and the lane being left must not take the other lane's reveal.
+ * `workspaceId` and `projectScopeKey` isolate warm-mounted surfaces: two lanes
+ * share relative paths, and two GitHub projects can share the default-branch
+ * workspace ID, so neither steals the other's reveal.
  */
-export function subscribePendingReveals(listener: (path: string, workspaceId: string | null) => void): () => void {
+export function subscribePendingReveals(
+  listener: (path: string, workspaceId: string | null, projectScopeKey: string | null) => void,
+): () => void {
   revealListeners.add(listener);
   return () => revealListeners.delete(listener);
 }
 
-export function takePendingReveal(path: string, workspaceId?: string | null): PendingFileReveal | null {
-  const ws = workspaceId?.trim();
-  if (ws) {
-    const scoped = reveals.take(revealStorageKey(path, ws));
+export function takePendingReveal(
+  path: string,
+  workspaceId?: string | null,
+  projectScopeKey?: string | null,
+): PendingFileReveal | null {
+  const scope = projectScopeKey?.trim() || null;
+  const ws = workspaceId?.trim() || null;
+  if (scope) {
+    const scoped = reveals.take(revealStorageKey(path, ws, scope));
     if (scoped) return scoped;
+    if (ws) {
+      const projectOnly = reveals.take(revealStorageKey(path, null, scope));
+      if (projectOnly) return projectOnly;
+    }
+  }
+  if (ws) {
+    const workspaceOnly = reveals.take(revealStorageKey(path, ws, null));
+    if (workspaceOnly) return workspaceOnly;
   }
   return reveals.take(path);
 }

@@ -6426,15 +6426,19 @@ function AgentChatPaneContent({
       ? WORK_START_DRAFT_COMPANION_STATE_KEY
       : chatScope ? personalDraftKey : laneId ? `draft:${laneId}` : "draft");
   // Personal drafts are machine-scoped, not filed under whichever project the
-  // window happens to have open. Project drafts partition by `projectBinding.key`
-  // when available so two remote machines sharing a rootPath (e.g. `/workspace`)
-  // never overwrite each other; unhydrated panes with no binding or root never
-  // write to a shared fallback key.
+  // window happens to have open. Local projects keep `projectRoot` as the key
+  // (already unique per machine and compatible with existing saved drafts);
+  // remote projects partition by `projectBinding.key` so two remote machines
+  // sharing a rootPath (e.g. `/workspace`) never collide. Unhydrated panes
+  // with neither a binding nor a root never write to a shared fallback key.
   const composerDraftProjectRoot = chatScope
     ? PERSONAL_COMPOSER_DRAFT_ROOT
-    : (projectBinding?.key?.trim() || projectRoot?.trim() || null);
+    : (projectBinding?.kind === "remote"
+      ? (projectBinding.key.trim() || projectRoot?.trim() || null)
+      : (projectRoot?.trim() || projectBinding?.key?.trim() || null));
   const legacyComposerDraftProjectRoot = !chatScope
-    && projectBinding?.key?.trim()
+    && projectBinding?.kind === "remote"
+    && projectBinding.key.trim()
     && projectRoot?.trim()
     && projectBinding.key.trim() !== projectRoot.trim()
     ? projectRoot.trim()
@@ -6454,7 +6458,15 @@ function AgentChatPaneContent({
       surfaceProfile,
       workDraftKind: workDraftStorageKind,
     }).filter(Boolean);
-    const primarySet = new Set(primary);
+    const legacyWorkDraft = legacyWorkDraftCompanionStateKey
+      ? composerDraftStorageKeys({
+        projectRoot: composerDraftProjectRoot,
+        companionStateKey: legacyWorkDraftCompanionStateKey,
+        surfaceProfile,
+        workDraftKind: workDraftStorageKind,
+      }).filter(Boolean)
+      : [];
+    const primarySet = new Set([...primary, ...legacyWorkDraft]);
     const migration: string[] = [];
     // Drafts saved before, under the folder of the copy then on screen.
     if (sessionDraftRoot) {
@@ -6486,25 +6498,15 @@ function AgentChatPaneContent({
         }),
       );
     }
-    if (legacyWorkDraftCompanionStateKey) {
+    if (legacyWorkDraftCompanionStateKey && legacyComposerDraftProjectRoot) {
       migration.push(
         ...composerDraftStorageKeys({
-          projectRoot: composerDraftProjectRoot,
+          projectRoot: legacyComposerDraftProjectRoot,
           companionStateKey: legacyWorkDraftCompanionStateKey,
           surfaceProfile,
           workDraftKind: workDraftStorageKind,
         }),
       );
-      if (legacyComposerDraftProjectRoot) {
-        migration.push(
-          ...composerDraftStorageKeys({
-            projectRoot: legacyComposerDraftProjectRoot,
-            companionStateKey: legacyWorkDraftCompanionStateKey,
-            surfaceProfile,
-            workDraftKind: workDraftStorageKind,
-          }),
-        );
-      }
     }
     return {
       composerDraftStorageKeyValues: [...primarySet],
@@ -15737,7 +15739,9 @@ function AgentChatPaneContent({
     prevDraftProjectRef.current = { root: draftRoot, storageKeys: composerDraftStorageKeyValues };
     let moving = popupDraftMoveRef?.current.carried ?? null;
     if (moving && moving.root === draftRoot) moving = null;
-    const changedProject = previousProject != null
+    const changedProject = !sessionDraftRoot
+      && previousProject != null
+      && previousProject.root != null
       && previousProject.root !== draftRoot
       && prevDraftKeyRef.current === companionStateKey;
     if (changedProject) {
@@ -15777,8 +15781,8 @@ function AgentChatPaneContent({
     composerDraftHydratingRef.current = true;
     composerDraftHydratingTextRef.current = saved?.text ?? null;
     if (saved) {
-      if (composerDraftStorageKeyValue) {
-        writeComposerDraftSnapshot(composerDraftStorageKeyValue, saved);
+      for (const storageKey of composerDraftStorageKeyValues) {
+        writeComposerDraftSnapshot(storageKey, saved);
       }
       draftsPerSessionRef.current.set(companionStateKey, composerDraftMemoryFromSnapshot(saved));
       setMentionLabels(orKeepEmptyRecord(saved.mentionLabels));
@@ -15875,6 +15879,7 @@ function AgentChatPaneContent({
     lastLaunchConfigStorageKey,
     popupDraftMoveRef,
     selectedSessionId,
+    sessionDraftRoot,
     setAttachmentsWithIds,
     updateSubmittedDraftTextEdit,
   ]);

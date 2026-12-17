@@ -290,6 +290,59 @@ describe("cancelChatLaunch", () => {
     }
   });
 
+  it("restores a cancelled cross-machine launch back to its originating project tab", async () => {
+    const cancel = vi.fn(async () => ({ ...snapshot, phase: "cancelled" as const, sequence: snapshot.sequence + 1 }));
+    (window as unknown as { ade: unknown }).ade = { chatLaunch: { cancel } };
+    const remoteBinding: OpenProjectBinding = {
+      kind: "remote",
+      key: "remote:machine-2:/workspace/repo",
+      targetId: "machine-2",
+      runtimeName: "Machine 2",
+      projectId: "project-2",
+      rootPath: "/workspace/repo",
+      displayName: "repo (remote)",
+      gitOriginUrl: null,
+    };
+    const snapshot = buildOptimisticChatLaunchSnapshot({
+      launch: {
+        kind: "chat",
+        mode: "foreground",
+        launchId: "launch-cross-machine",
+        laneId: "lane-cross",
+        laneName: "Cross machine",
+        prompt: "Run on remote machine",
+      },
+      includeFetch: false,
+    });
+    registerChatLaunchLocalRecord("launch-cross-machine", {
+      args: {
+        launchId: "launch-cross-machine",
+        kind: "chat",
+        mode: "foreground",
+        prompt: "Run on remote machine",
+      },
+      pin: remoteBinding,
+      draftSnapshot: null,
+      cli: null,
+      originBindingKey: BINDING.key,
+      originProjectRoot: BINDING.rootPath,
+    });
+    applyChatLaunchSnapshot(remoteBinding, snapshot);
+    const originRestore = renderHook(() => useChatLaunchDraftRestore("chat", { bindingKey: BINDING.key, projectRoot: BINDING.rootPath }));
+    const remoteRestore = renderHook(() => useChatLaunchDraftRestore("chat", { bindingKey: remoteBinding.key, projectRoot: remoteBinding.rootPath }));
+    try {
+      await act(async () => {
+        await cancelChatLaunch("launch-cross-machine");
+      });
+      expect(originRestore.result.current?.launchId).toBe("launch-cross-machine");
+      expect(originRestore.result.current?.prompt.text).toBe("Run on remote machine");
+      expect(remoteRestore.result.current).toBeNull();
+    } finally {
+      originRestore.unmount();
+      remoteRestore.unmount();
+    }
+  });
+
   it("keeps the launch tab and drops the restored prompt when the host says the agent already started", async () => {
     const cancel = vi.fn(async () => {
       throw new Error("This chat already started — delete its lane from the lane menu instead.");

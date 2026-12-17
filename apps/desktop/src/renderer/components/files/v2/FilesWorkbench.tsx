@@ -1314,7 +1314,8 @@ function FilesWorkbenchOnCopy({
       setSelectedNodePath(path);
       setEmbeddedSurface("editor");
       if (opts.line && opts.line > 0) {
-        setPendingReveal(path, { line: opts.line, column: opts.column }, workspaceId);
+        const revealProjectScope = boundBindingKey?.trim() || boundProjectRootPath?.trim() || null;
+        setPendingReveal(path, { line: opts.line, column: opts.column }, workspaceId, revealProjectScope);
       }
       try {
         // The viewer reads the same LRU through useFileContent, so a cached
@@ -1356,7 +1357,7 @@ function FilesWorkbenchOnCopy({
         setError(formatFilesError(err));
       }
     },
-    [files, workspace, workspaceId, applyGroups, recentSessionKey, revalidateOpenedFile],
+    [files, workspace, workspaceId, applyGroups, recentSessionKey, revalidateOpenedFile, boundBindingKey, boundProjectRootPath],
   );
 
   const handleActivateTab = useCallback(

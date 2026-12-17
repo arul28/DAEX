@@ -1,6 +1,6 @@
 import type { OpenProjectBinding } from "../../../../shared/types/core";
 import { createPendingRequestChannel } from "../../../lib/pendingRequestChannel";
-import { rootAppStoreApi, selectActiveProjectRoot } from "../../../state/appStore";
+import { rootAppStoreApi, selectActiveProjectRoot, useAppStore } from "../../../state/appStore";
 
 /**
  * "Open this path in the Work tab's Files panel" — a one-shot request channel.
@@ -60,6 +60,16 @@ function activeRootProjectScopeKey(): string | null {
   } catch {
     return null;
   }
+}
+
+/**
+ * Returns the owning project tab's scope key (`projectBinding.key ?? projectRoot`)
+ * from the surrounding `ProjectSurface`. Callers that resolve paths asynchronously
+ * should capture this value before awaiting so switching projects mid-lookup never
+ * stamps the request with the newly active project's scope.
+ */
+export function useFilesOpenProjectScopeKey(): string | null {
+  return useAppStore((state) => state.projectBinding?.key?.trim() || selectActiveProjectRoot(state)?.trim() || null);
 }
 
 export function requestFilesOpenInTools(request: FilesOpenRequest): void {

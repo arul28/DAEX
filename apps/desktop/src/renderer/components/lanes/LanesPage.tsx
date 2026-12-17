@@ -2140,9 +2140,11 @@ export function LanesPage({ active = true }: { active?: boolean } = {}) {
   );
   useEffect(() => {
     for (const placeholder of creatingIssues) {
-      if (laneIdByLinearIssueId.has(placeholder.issueId)) clearCreatingIssue(placeholder.issueId);
+      if (laneIdByLinearIssueId.has(placeholder.issueId)) {
+        clearCreatingIssue(placeholder.issueId, placeholder.projectScopeKey ?? lanesProjectScopeKey);
+      }
     }
-  }, [creatingIssues, laneIdByLinearIssueId]);
+  }, [creatingIssues, laneIdByLinearIssueId, lanesProjectScopeKey]);
 
   const handleCreateDialogOpenChange = useCallback((open: boolean) => {
     setCreateOpen(open);

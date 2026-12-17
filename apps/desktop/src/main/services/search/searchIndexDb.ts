@@ -149,7 +149,11 @@ function readSchemaDdlHash(db: DatabaseSyncType): string | null {
       | { value?: string }
       | undefined;
     return typeof row?.value === "string" && row.value.length > 0 ? row.value : null;
-  } catch {
+  } catch (error) {
+    const msg = error instanceof Error ? error.message : String(error);
+    if (!/no such table:\s*meta/i.test(msg)) {
+      console.warn("[search-index] failed reading schema ddlHash; forcing rebuild:", msg);
+    }
     return null;
   }
 }

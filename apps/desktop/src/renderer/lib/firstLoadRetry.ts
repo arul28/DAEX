@@ -104,16 +104,8 @@ const TRANSIENT_FIRST_LOAD_CLASSES: ReadonlySet<FirstLoadErrorClass> = new Set([
 
 function describeFirstLoadFailure(error: unknown, targetId: string | null): FirstLoadFailureStatus {
   const errorClass = classifyFirstLoadError(error);
-  const errorCode = firstLoadErrorCode(error);
-  const browserOffline = typeof navigator !== "undefined" && navigator.onLine === false;
-  const reconnecting = Boolean(targetId) && errorCode === "not_connected";
-  if (TRANSIENT_FIRST_LOAD_CLASSES.has(errorClass) || browserOffline || reconnecting) {
-    return {
-      kind: "waiting",
-      errorClass,
-      detail: "Your chats will show up as soon as it does",
-    };
-  }
+  // Local database failures happen independently of network state; never mask
+  // them behind "Waiting for this machine to answer" when offline.
   if (errorClass === "database_schema") {
     return {
       kind: "error",
@@ -126,6 +118,16 @@ function describeFirstLoadFailure(error: unknown, targetId: string | null): Firs
       kind: "error",
       errorClass,
       detail: "DAEX couldn't read this project's database on disk.",
+    };
+  }
+  const errorCode = firstLoadErrorCode(error);
+  const browserOffline = typeof navigator !== "undefined" && navigator.onLine === false;
+  const reconnecting = Boolean(targetId) && errorCode === "not_connected";
+  if (TRANSIENT_FIRST_LOAD_CLASSES.has(errorClass) || browserOffline || reconnecting) {
+    return {
+      kind: "waiting",
+      errorClass,
+      detail: "Your chats will show up as soon as it does",
     };
   }
   return {

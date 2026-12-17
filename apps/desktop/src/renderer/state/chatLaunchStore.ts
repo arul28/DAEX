@@ -14,6 +14,7 @@ import { chatLaunchErrorMessage, chatLaunchStatusLine, createChatLaunchSnapshot,
 import { summarizeBackgroundSetup } from "../../shared/laneSetupBackground";
 import type { DraftLaunchSnapshot, NewDraftRequestMark } from "../lib/draftLaunchJobs";
 import type { WorkPtyLaunchArgs } from "../components/terminals/cliLaunch";
+import { rootAppStoreApi, selectActiveProjectRoot } from "./appStore";
 import { announceChatLaunchClosed } from "../components/chat/launch/chatLaunchDraftRestore";
 import { isHeldAttachmentPath, releaseHeldAttachments } from "../components/chat/heldChatAttachments";
 import { dismissToast, showToast, updateToast } from "../components/app/toast/toastStore";
@@ -155,6 +156,9 @@ export type ChatLaunchCliParams = Omit<WorkPtyLaunchArgs, "laneId" | "pin" | "di
 export type ChatLaunchLocalRecord = {
   args: ChatLaunchArgs;
   pin: OpenProjectBinding | null;
+  /** The originating project surface that started this launch (may differ from `pin` for cross-machine launches). */
+  originBindingKey?: string | null;
+  originProjectRoot?: string | null;
   /** The machine that staged the draft's attachments, when different from `pin` (e.g. DAEX Cloud). */
   attachmentOwner?: OpenProjectBinding | null;
   draftSnapshot: DraftLaunchSnapshot | null;
@@ -201,7 +205,23 @@ export function noteChatLaunchPromptRestored(launchId: string, restored = true):
 }
 
 export function registerChatLaunchLocalRecord(launchId: string, record: ChatLaunchLocalRecord): void {
-  localRecords.set(launchId, record);
+  let originBindingKey = record.originBindingKey;
+  let originProjectRoot = record.originProjectRoot;
+  if (originBindingKey === undefined && originProjectRoot === undefined) {
+    try {
+      const rootState = rootAppStoreApi.getState();
+      originBindingKey = rootState.projectBinding?.key?.trim() || null;
+      originProjectRoot = selectActiveProjectRoot(rootState)?.trim() || null;
+    } catch {
+      originBindingKey = null;
+      originProjectRoot = null;
+    }
+  }
+  localRecords.set(launchId, {
+    ...record,
+    ...(originBindingKey !== undefined ? { originBindingKey } : {}),
+    ...(originProjectRoot !== undefined ? { originProjectRoot } : {}),
+  });
   if (record.args.cloud) {
     recordLaunchHeldPaths(launchId, record.args.attachments);
     recordLaunchHeldPaths(launchId, record.args.chat?.message?.attachments);
@@ -328,12 +348,13 @@ function announceCancelled(items: readonly CancelledLaunchNotice[]): void {
       });
     }
     cancellingHere.delete(snapshot.launchId);
+    const localRecord = localRecords.get(snapshot.launchId);
     announceChatLaunchClosed({
       launchId: snapshot.launchId,
       sessionId: snapshot.sessionId,
       kind: snapshot.kind,
-      bindingKey,
-      projectRoot,
+      bindingKey: localRecord?.originBindingKey ?? bindingKey,
+      projectRoot: localRecord?.originProjectRoot ?? projectRoot,
     });
   }
 }

@@ -100,7 +100,7 @@ export function requestGitDiffOpenInTools(
   const normalized = path ? path.replace(/\\/g, "/").replace(/^\.\//, "").trim() || null : null;
   const projectScopeKey = options?.projectScopeKey !== undefined
     ? (options.projectScopeKey?.trim() || null)
-    : (pin?.key?.trim() || activeRootProjectScopeKey());
+    : activeRootProjectScopeKey();
   gitDiffNonce += 1;
   const req: GitDiffOpenRequest = {
     path: normalized,

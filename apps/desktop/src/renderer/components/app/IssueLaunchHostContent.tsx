@@ -233,7 +233,7 @@ export function IssueLaunchHostContent({ initialRequest }: { initialRequest?: Pe
     }, {
       onItem: (issueId, patch) => {
         if (patch.laneId) {
-          clearCreatingIssue(issueId);
+          clearCreatingIssue(issueId, launchProjectScopeKey);
           batchMachineByLaneIdRef.current.set(patch.laneId, machine);
         }
         const earlyOutcome = patch.sessionId ? batchAgentReadinessRef.current.registerSession(issueId, patch.sessionId) : null;
@@ -247,7 +247,7 @@ export function IssueLaunchHostContent({ initialRequest }: { initialRequest?: Pe
       },
     }).finally(() => batchAgentReadinessRef.current.finishRegistration());
 
-    for (const issueId of result.failedIssueIds) clearCreatingIssue(issueId);
+    for (const issueId of result.failedIssueIds) clearCreatingIssue(issueId, launchProjectScopeKey);
     if (pin) requestCrossMachineLanesForMachine(machine.machineId);
     else {
       // This host sits in AppShell, above the project's AppStoreProvider, so

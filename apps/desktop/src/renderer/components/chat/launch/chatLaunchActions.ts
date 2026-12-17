@@ -255,17 +255,29 @@ export async function startChatLaunchNow(launchId: string): Promise<void> {
   applyResult(launchId, await window.ade.chatLaunch.startNow({ launchId }, requireChatPin(pinFor(launchId))));
 }
 
+function launchOriginScope(
+  launchId: string,
+  entry: { bindingKey: string; binding: OpenProjectBinding | null },
+): { bindingKey: string | null; projectRoot: string | null } {
+  const localRecord = getChatLaunchLocalRecord(launchId);
+  return {
+    bindingKey: localRecord?.originBindingKey ?? (entry.bindingKey || null),
+    projectRoot: localRecord?.originProjectRoot ?? entry.binding?.rootPath ?? null,
+  };
+}
+
 function closedNoticeFor(entry: {
   snapshot: ChatLaunchSnapshot;
   bindingKey: string;
   binding: OpenProjectBinding | null;
 }): ChatLaunchClosedNotice {
+  const scope = launchOriginScope(entry.snapshot.launchId, entry);
   return {
     launchId: entry.snapshot.launchId,
     sessionId: entry.snapshot.sessionId,
     kind: entry.snapshot.kind,
-    bindingKey: entry.bindingKey || null,
-    projectRoot: entry.binding?.rootPath ?? null,
+    bindingKey: scope.bindingKey,
+    projectRoot: scope.projectRoot,
   };
 }
 
@@ -273,11 +285,12 @@ function restoreRequestFor(
   launchId: string,
   entry: { snapshot: ChatLaunchSnapshot; bindingKey: string; binding: OpenProjectBinding | null },
 ): ChatLaunchDraftRestoreRequest {
+  const scope = launchOriginScope(launchId, entry);
   return {
     launchId,
     kind: entry.snapshot.kind,
-    bindingKey: entry.bindingKey || null,
-    projectRoot: entry.binding?.rootPath ?? null,
+    bindingKey: scope.bindingKey,
+    projectRoot: scope.projectRoot,
     draftSnapshot: getChatLaunchLocalRecord(launchId)?.draftSnapshot ?? null,
     prompt: {
       text: entry.snapshot.prompt.text,
