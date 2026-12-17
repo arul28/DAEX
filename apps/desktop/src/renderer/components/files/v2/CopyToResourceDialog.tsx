@@ -269,6 +269,10 @@ export function CopyToResourceDialog() {
       } finally {
         if (abortRef.current === controller) {
           abortRef.current = null;
+          if (controller.signal.aborted) {
+            setCopying(false);
+            setProgress(null);
+          }
         }
       }
     },
@@ -311,6 +315,8 @@ export function CopyToResourceDialog() {
           onClick: () => {
             if (copying) {
               abortRef.current?.abort();
+              setCopying(false);
+              setProgress(null);
             } else {
               closeCopyToResourceDialog();
             }
