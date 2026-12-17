@@ -30,9 +30,12 @@ enum CopilotEyes {
         let scale = min(1, Double(maxSide) / Double(maxDisplaySide))
         let outWidth = max(1, Int((Double(display.width) * scale).rounded()))
         let outHeight = max(1, Int((Double(display.height) * scale).rounded()))
-        let captureForOcr = ocrPath != nil && (outWidth < display.width || outHeight < display.height)
+        // Always use the same native-capture + CGContext downscale path when the
+        // display exceeds maxSide so verification frames (ocrPath == nil) produce
+        // identical PNG bytes to OCR-bearing looks on an unchanged screen.
+        let needsDownscale = outWidth < display.width || outHeight < display.height
         let configuration = SCStreamConfiguration()
-        if captureForOcr {
+        if needsDownscale {
             let ocrScale = min(1, 8_192.0 / Double(maxDisplaySide))
             configuration.width = max(1, Int((Double(display.width) * ocrScale).rounded()))
             configuration.height = max(1, Int((Double(display.height) * ocrScale).rounded()))
@@ -49,11 +52,11 @@ enum CopilotEyes {
             "displayId": wanted,
             "x": bounds.minX, "y": bounds.minY, "width": bounds.width, "height": bounds.height,
         ]
-        if captureForOcr, let ocrPath, let scaled = resize(captured, width: outWidth, height: outHeight) {
+        if needsDownscale, let scaled = resize(captured, width: outWidth, height: outHeight) {
             guard write(scaled, to: path) else { return .failure(.code("capture_failed")) }
             payload["imageWidth"] = scaled.width
             payload["imageHeight"] = scaled.height
-            if write(captured, to: ocrPath) {
+            if let ocrPath, write(captured, to: ocrPath) {
                 payload["ocrImageWidth"] = captured.width
                 payload["ocrImageHeight"] = captured.height
             }
