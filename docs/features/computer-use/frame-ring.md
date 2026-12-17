@@ -106,8 +106,13 @@ Counters and closed words only, through the structured logger:
 change stays pending and is re-read after a backoff of up to 30 s). Never
 screen text, titles, app names or pixels.
 
-## Not wired yet
+## CLI surface (`daex screen`)
 
-The agent and CLI surface (a `mac_desktop` action allowlisted in
-`actionPolicy.ts`, `daex screen watch`, and delivering a fire to a Scout's
-chat) belongs to those surfaces and is a follow-up.
+The frame ring and watch engine are wired through `mac_desktop` actions (`apps/ade-cli/src/cliMacDesktop.ts`):
+
+- `daex screen settle [--quiet-ms <ms>] [--timeout-ms <ms>] [--ignore-oscillating] --text`
+- `daex screen watch [--pattern <regex>] [--app <bundle|proc>] [--window-title <regex>] [--region x,y,w,h] [--require-settled-ms <ms>] [--debounce-ms <ms>] [--cooldown-ms <ms>] [--max-fires <n>] [--ttl-ms <ms>] --text`
+- `daex screen watches --text`
+- `daex screen unwatch <watchId> --text`
+
+Delivering a watch fire autonomously into a Scout's chat remains a follow-up.

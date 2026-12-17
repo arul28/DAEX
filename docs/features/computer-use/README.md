@@ -163,9 +163,11 @@ same broker.
 - **Capture is not proof.** `screenshot_environment` / `record_environment`
   take `proof: false` by default and write to `.ade/cache/tmp/computer-use/`;
   `daex proof capture` / `record` set it. `daex browser record` and
-  `daex app-control record` file only with `--caption`. Owner claims are
-  resolved only on the proof branch. `daex proof attach <path>` promotes a
-  scratch file later.
+  `daex app-control record` file only with `--caption` (captioned auto-stopped
+  browser recordings auto-file too). On iOS and Android, `screenshot --out <path>`
+  without `--caption` writes a scratch file instead of auto-filing a generic
+  proof row. Owner claims are resolved only on the proof branch.
+  `daex proof attach <path>` promotes a scratch file later.
 - **The `computer_use_artifacts` action domain has no `ingest`.** Ingest goes
   only through `ingest_computer_use_artifacts`, which runs
   `validateComputerUseOwnerClaims` and caller-root resolution.
@@ -179,12 +181,19 @@ same broker.
   App Control and lane desktop observations. Handles still resolve against
   recent observations. Browser actions that start a new main document wait
   for DOM readiness and paint within a bounded budget.
-- **Hidden browser tabs have no compositor surface.** Image observations,
-  `screenshot`, `proof` and `record` park the tab attached just past
-  every display for the capture (warmed ~120 ms if never shown), then detached.
-  With the window minimized or no window open, optional image requests
-  answer with the DOM and `screenshotUnavailable`; `screenshot` and `proof`
-  (`requireScreenshot: true`) fail.
+- **Hidden browser tabs have no compositor surface.** Opening a tab with
+  `--background` (`--bg`) keeps it inactive and leaves the Browser panel closed.
+  Image observations, `screenshot`, `proof` and `record` park a hidden tab
+  attached just past every display for the capture (warmed ~120 ms if never
+  shown), then detached. With the window minimized or no window open, optional
+  image requests answer with the DOM and `screenshotUnavailable`; `screenshot`
+  and `proof` (`requireScreenshot: true`) fail.
+- **Continuous paths & mobile helpers.** `drag --path "x1,y1;x2,y2;..."` (2–128
+  points) works across browser, App Control, and lane screens; `batch` accepts
+  up to 64 drag steps (256 total segments), routing >2-point mobile drags to
+  native `touchPath`. `apple scroll-to` and `android scroll-to` (`--max-steps`)
+  scroll offscreen elements into view, and iOS snapshots expose Safari
+  `webDiagnostics` (`loaded`, `blank`, `loading_stalled`, `error`).
 - **Videos stream from main's loopback server**, not `protocol.handle`, which
   cannot answer the second Range read an end-indexed MP4 needs. URLs carry a
   per-launch token and `?root=<project>`; main serves only projects open on this

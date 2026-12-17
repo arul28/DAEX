@@ -5,37 +5,34 @@ description: "Any computer use: drive app, screen, simulator or web page, click,
 
 # DAEX computer use
 
-Use CLI, APIs or tests when they establish the result. For visible behavior, use the requested backend. If unavailable, stop and report. Never switch to the user's screen or record it as a fallback. Use `"$DAEX_CLI_PATH"` for `daex` below, including on an unknown command. Never repair DAEX by installing dependencies or starting, stopping or installing a brain or service.
+Use CLI, APIs or tests first. For visible behavior use the requested backend; if unavailable, stop and report — never switch to or record the user's screen, never quit/hide/touch others' apps, never pass `--consent`, `--allow-prompt` or `--role cto`, and never repair DAEX (no installing deps or restarting a brain/service). Always invoke `"$DAEX_CLI_PATH"` for `daex`.
 
-- For pages and localhost use **daex-browser**. Attach to a personal tab only on request, tell the person the machine and tab, then detach.
-- For Electron use **daex-app-control**. Use a lane screen if the app refuses debugging. Open a specific browser there only on request.
-- For iOS use **daex-apple** and `apple plan preview --ask`. For Expo use **daex-expo** and `expo plan preview --ask`. For Android use **daex-android** and its lane emulator. Never open Simulator.app or run a raw emulator.
-- A Scout whose person asks for help on the screen in front of them uses Screen control (`daex screen-control`, alias `daex copilot`). Read `references/copilot.md` first. No other chat can.
-- For other native UI use the lane's `screen`. Respect the chat's lane and machine. If hardware is missing, check `daex machines list --projects --text` and `daex devices --text`. Ask once naming the machine and why before `--machine`. If none fits, read **daex-cloud** and ask with the cost first. See `references/other-machines.md`.
+**Pick the surface:** web/localhost → **daex-browser** (`attach` only on request) · Electron → **daex-app-control** · iOS → **daex-apple** (`apple plan preview --ask`) · Expo → **daex-expo** (`expo plan preview --ask`) · Android → **daex-android** (never Simulator.app or raw emulator) · Scout helping on user's screen → `daex screen-control` (`references/copilot.md`, Scouts only) · other native UI → `daex screen` below · wrong OS/hardware → `daex machines list --projects --text` & `daex devices --text` (`references/other-machines.md`, or **daex-cloud**).
 
-## Private desktop
+## Golden Loop (`daex screen`)
+1. **Start & observe** (`status` → `start` → `open` → `observe`) before acting; use fresh handles.
+2. **Verify target & context** (handle, window, panel/sheet, display-local `--local` vs global points).
+3. **Act or batch** (`click`, `type`, `press`, `drag --path`, `batch`, or `do "<goal>"`).
+4. **Settle & verify** (`hit:`/`effect:`/`next:`, `wait`, `settle`, `watch`) — sent input alone proves nothing.
+5. **Proof & cleanup** (`proof --caption` / `record start|stop`; close your window, check `status`/`windows`, `stop` when done).
 
 ```bash
-daex screen status --text
-daex screen start --text
-daex screen open Preview --text
-daex screen observe --text
-# daex screen do "<goal>" — see references/guide.md
-# Guarded batch and observe --diff in references/guide.md
-daex screen click "Save" --text
-daex screen wait --label "Saved" --timeout 8000 --text
+daex screen status --text && daex screen start --text
+daex screen open "Preview" --text && daex screen observe --text
+daex screen click "Save" --text && daex screen settle --quiet-ms 400 --text
+daex screen proof --caption "Saved dialog confirmed" --text
 ```
 
-Use fresh handles. `observe --screenshot` adds pixels, `--map` adds targets. Use `type "Ada" --target <handle>`, `press return`, `scroll down`, `drag --from <handle> --to 900,420`. Screenshot coordinates need `--local`. Confirm hit, effect and resulting state after every step. Sent input alone proves nothing.
+Cloud iPhone proof uses `apple screenshot --machine cloud` or `apple record start --machine cloud`. On `human_hold_active` / `MAC_DESKTOP_USER_HAS_CONTROL`, run `daex ui wait --text`, then re-observe; hand off passwords/CAPTCHA/prompts with `daex ui handoff screen --reason "…"` (also `browser`, `apple`, `android`). Never force leases, bypass holds, or reuse old captures when recording fails (**daex-proof-artifacts**).
 
-- Mac private displays may rearrange screens. Use Accessibility first. Real input requires `screen lease --reason "…"` and approval before `--real`. Never force a lease or fight a released window or another lane. On a Cloud Mac the primary display belongs to the lane. Read `references/guide.md` before cloud grants.
-- Windows starts with `status` and its next step. Read `references/windows-desktop.md`. Shared desktop requires their yes via `start --shared --reason "…"`. Never pass `--consent`, `--allow-prompt` or `--role cto`. Leave setup, passwords, unlock and elevation to them. Open a blank file to avoid restored secrets.
-- Linux has a private X display. Ask the user for missing packages. See `references/linux-desktop.md`.
+## Read on demand (`references/`)
 
-## Ownership and proof
-
-Never quit, reset, hide or touch someone else's app or windows. Open actual documents by absolute path. Warn before likely permission prompts. For hidden prompts `screen show`, then `chat ask` with the app and request. For passwords, CAPTCHA or permissions hand over an open tool with `daex ui handoff screen --reason "…"` (also `browser`, `apple`, `android`). Never ask for secrets. On `human_hold_active` or user control, wait with `daex ui wait --text` and observe again. Never retry through another route or hand back yourself.
-
-Use **daex-proof-artifacts**. Never reuse an old recording when capture fails. `screen screenshot` is scratch. Use `screen proof --caption "…"` or `screen record start --caption "…"`, verify, then `screen record stop`. Cloud uses `apple screenshot --machine cloud` or `apple record start --machine cloud`.
-
-Save requested work or discard your own scratch. Close your window with `screen press w --cmd` on macOS or `screen close --window <id>` on Windows. Release claimed windows or apps the person will keep. Check `screen status` and `screen windows` before `screen stop`. Stop after proof unless someone is watching, other windows, leases or recordings remain, or the user wants it open. Say when left running. Stop can force-quit lane apps with unsaved work and drop recordings. Only on explicit cleanup use `screen quit <app>` for a released app and report it. See `references/guide.md` for claims, input limits, recording and troubleshooting.
+| Topic | File |
+|---|---|
+| Surface routing, ownership, claims, real input & leases, cleanup | `references/targeting-and-safety.md` |
+| Guarded `batch`, `observe --diff`, Reflex `do "<goal>"` | `references/batch-and-speed.md` |
+| `wait`, frame-ring `settle`, zero-token `watch` / `watches` / `unwatch` | `references/watch-and-settle.md` |
+| Coordinates (`--local`), `drag --path`, hover, keys, typing, scrolling | `references/gestures-and-forms.md` |
+| `ui handoff` / `ui wait`, permission prompts, Cloud Mac grants, `show` | `references/auth-and-handoff.md` |
+| `next:` recovery, error codes, stalled/leaving windows, recording failures | `references/troubleshooting.md` |
+| OS & extras: Mac / Windows / Linux / Scout / Other machines / Proof demos | `references/mac-screen-details.md`, `windows-desktop.md`, `linux-desktop.md`, `copilot.md`, `other-machines.md`, `proof-staging-and-demos.md` |
