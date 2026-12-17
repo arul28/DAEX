@@ -520,7 +520,6 @@ export function formatAndroidSnapshot(value: unknown): string {
     ),
   ];
   if (shown.length < elements.length) lines.push(`truncated: true (showing ${shown.length} of ${elements.length}). ${elements.length - shown.length} layout elements omitted (--json lists every element).`);
-  lines.push("Aim with --ref <ref> (or --label, --text, --identifier): daex android tap-element --ref <ref> --text");
   return lines.join("\n");
 }
 

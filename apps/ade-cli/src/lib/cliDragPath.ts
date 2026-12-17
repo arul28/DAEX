@@ -38,8 +38,11 @@ export function parseDragPath(
       throw usageError(`${commandLabel} --path JSON must be an array of { x, y } objects.`);
     }
     points = parsed.map((entry, idx) => {
+      if (Array.isArray(entry) && entry.length === 2 && typeof entry[0] === "number" && Number.isFinite(entry[0]) && typeof entry[1] === "number" && Number.isFinite(entry[1])) {
+        return { x: entry[0], y: entry[1] };
+      }
       if (!isRecord(entry) || typeof entry.x !== "number" || !Number.isFinite(entry.x) || typeof entry.y !== "number" || !Number.isFinite(entry.y)) {
-        throw usageError(`${commandLabel} --path[${idx}] requires numeric x and y.`);
+        throw usageError(`${commandLabel} --path[${idx}] requires numeric { x, y } or [x, y].`);
       }
       return {
         x: entry.x,
@@ -63,4 +66,34 @@ export function parseDragPath(
     throw usageError(`${commandLabel} --path requires between 2 and 128 points.`);
   }
   return points;
+}
+
+/**
+ * Normalizes a drag/touchPath polyline from a string (`"x1,y1;x2,y2;..."`),
+ * an array of `[x, y]` tuples, or an array of `{ x, y }` objects (2–128 points).
+ */
+export function normalizeDragPoints(
+  raw: unknown,
+  label: string,
+  usageError: (message: string) => Error,
+): CliDragPoint[] {
+  if (typeof raw === "string") {
+    return parseDragPath(raw, label, usageError);
+  }
+  if (!Array.isArray(raw) || raw.length < 2 || raw.length > 128) {
+    throw usageError(`${label} requires between 2 and 128 finite points.`);
+  }
+  return raw.map((entry, idx) => {
+    if (Array.isArray(entry) && entry.length === 2 && typeof entry[0] === "number" && Number.isFinite(entry[0]) && typeof entry[1] === "number" && Number.isFinite(entry[1])) {
+      return { x: entry[0], y: entry[1] };
+    }
+    if (isRecord(entry) && typeof entry.x === "number" && Number.isFinite(entry.x) && typeof entry.y === "number" && Number.isFinite(entry.y)) {
+      return {
+        x: entry.x,
+        y: entry.y,
+        ...(typeof entry.local === "boolean" ? { local: entry.local } : {}),
+      };
+    }
+    throw usageError(`${label} point[${idx}] must be { x, y } or [x, y] with finite numbers.`);
+  });
 }
