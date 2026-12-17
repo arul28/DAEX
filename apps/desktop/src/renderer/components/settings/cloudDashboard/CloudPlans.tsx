@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
-import { ArrowSquareOut, Check, Coins, CreditCard, Info, Infinity, Lightning, Megaphone, MoonStars, Robot, Sparkle } from "@phosphor-icons/react";
+import { ArrowSquareOut, Coins, CreditCard, Info, Infinity, Lightning, Megaphone, MoonStars, Robot, Sparkle } from "@phosphor-icons/react";
 import { noteSponsoredNoticeShown, setCloudSponsoredConsent } from "../../../state/cloudAccountStore";
 import { useOnScreen } from "../../chat/sponsored/sponsoredOnScreen";
 import { turnOnSponsoredCards } from "../../chat/sponsored/SponsoredReplySlot";
@@ -39,7 +39,9 @@ import { SettingsToggle } from "../primitives/SettingsControls";
 import { CloudPlanLimitsDialog, planCleanupPickSentence } from "./CloudPlanLimitsDialog";
 import { CloudFreeGithubNotice } from "./CloudFreeGithubNotice";
 import { useStillWhenHidden } from "./CloudSky";
-import { cloudPlanCardWords } from "./cloudPlanCardFacts";
+import { CreditsTable, PlanCard, PlanCardGrid } from "../../../../shared/planCards/PlanCards";
+import { creditsTableRows, planCardModel } from "../../../../shared/planCards/planCardModel";
+import { cloudPlanCardPlan, cloudPlanCardRates } from "./cloudPlanCardFacts";
 import { checkoutCloudPlanUp, confirmCloudPlanMoveUp } from "./cloudPlanMoveUp";
 import "./cloudPlans.css";
 import { BRAND } from "../../../../shared/brand";
@@ -76,10 +78,10 @@ type Column = { id: CloudPlanId; facts: CloudPlanFacts };
 /**
  * Plans side by side (what each includes, the current one marked) with one
  * action per plan, then the paid plan's extra credits, and the way to
- * Stripe's billing page. Each card has two parts, as on the website: what is
- * always free, and the month's credits with what they could buy
- * (`cloudPlanCardFacts.ts`). How many computers a plan allows is said once,
- * under the cards. Every number is the server catalog's.
+ * Stripe's billing page. The cards are the website's own (`shared/planCards`):
+ * a price, the month's credits, one example and what is always free. What else
+ * the credits buy is the table under them, and how many computers a plan
+ * allows is said once, in the fine print. Every number is the server catalog's.
  *
  * Reads nothing of its own: the account comes from the page's computer list.
  * Account level, so no pin.
@@ -108,7 +110,7 @@ export function CloudPlans({ account, onChanged, newPlanId = null }: {
   const catalog = cloudCatalogOf(account);
   const words = cloudUnitWords(account);
   const { noun } = words;
-  const cardWords = cloudPlanCardWords(account);
+  const rates = cloudPlanCardRates(account);
   const pro = cloudCatalogHasPro(catalog) ? catalog.plans.pro : null;
   const max = cloudCatalogHasMax(catalog) ? catalog.plans.max : null;
   const current = cloudPlanIdOf(account);
@@ -147,6 +149,7 @@ export function CloudPlans({ account, onChanged, newPlanId = null }: {
     ...(pro ? [{ id: "pro" as const, facts: pro }] : []),
     ...(max ? [{ id: "max" as const, facts: max }] : []),
   ];
+  const outsideAgentPlans = columns.filter((column) => column.facts.outsideAgents === true).map((column) => CLOUD_PLAN_LABELS[column.id]);
   // What a move down to each cheaper plan would go over (only plans it goes over are sent).
   const previewFor = (plan: CloudPlanId): CloudPlanCleanup | null =>
     (account.downgradePreviews as Partial<Record<CloudPlanId, CloudPlanCleanup>> | undefined)?.[plan] ?? null;
@@ -321,12 +324,10 @@ export function CloudPlans({ account, onChanged, newPlanId = null }: {
       </header>
       <div className="kit-card-body">
         <CloudFreeGithubNotice account={account} onChanged={onChanged} />
-        <div className="adecd-plancards" style={{ ["--adecd-plan-cols" as string]: columns.length }}>
+        <PlanCardGrid columns={columns.length}>
           {columns.map((column) => {
             const action = actionFor(column);
             const isCurrent = column.id === current;
-            const label = CLOUD_PLAN_LABELS[column.id];
-            const cents = cloudExtraHourCentsOf(column.id, catalog);
             // The plan right above the current one: the one to sell.
             const isNext = !isCurrent && CLOUD_PLAN_RANK[column.id] === CLOUD_PLAN_RANK[current] + 1 && action != null;
             const tag = planCardTag({
@@ -336,79 +337,37 @@ export function CloudPlans({ account, onChanged, newPlanId = null }: {
             });
             // An account on old terms keeps its old credits until its period ends.
             const oldMilli = isCurrent ? oldTerms?.hoursMilli ?? null : null;
-            const shownMilli = oldMilli ?? column.facts.includedMilli;
-            const examples = cardWords.examples(column.id, { includedMilli: shownMilli });
             return (
-              <article
+              <PlanCard
                 key={column.id}
+                plan={planCardModel(cloudPlanCardPlan(account, column.id, column.facts, oldMilli ?? undefined), rates)}
                 className="kit-panel adecd-plancard"
-                data-current={isCurrent || undefined}
-                data-next={isNext || undefined}
-                data-new={column.id === newPlanId || undefined}
-                aria-label={`${label}${isCurrent ? ", your plan" : ""}`}
-              >
-                {isCurrent ? <span className="adecd-plancard-sky" aria-hidden="true" /> : null}
-                <header className="adecd-plancard-head">
-                  <b>{label}</b>
-                  {column.id === newPlanId ? <span className="adecd-plancard-tag" data-tone="new"><Sparkle size={10} weight="fill" />New</span> : null}
-                  {tag}
-                </header>
-                <div className="adecd-plancard-price">
-                  <b className="kit-num" data-face="ui">{column.facts.priceUsd ? `$${column.facts.priceUsd}` : "$0"}</b>
-                  <span>{column.facts.priceUsd ? "a month" : "forever"}</span>
-                </div>
-                <div className="adecd-plancard-free">
-                  <h4>Always free</h4>
-                  <ul>
-                    {cardWords.alwaysFree(column.id).map((line) => <li key={line}><Check size={12} weight="bold" aria-hidden /><span>{line}</span></li>)}
-                  </ul>
-                </div>
-                <div className="adecd-plancard-credits">
-                  <h4 title={oldMilli != null ? `${words.num(column.facts.includedMilli)} ${noun} a month from ${until}` : undefined}>
-                    <b className="kit-num" data-face="ui">{words.num(shownMilli)} credits</b>
-                    <span>{oldMilli != null ? `until ${until}` : "a month"}, {column.id === "free" && cardWords.freeSmallCharges ? "for cloud machines" : "for bigger machines"}</span>
-                  </h4>
-                  {examples.length ? (
-                    <>
-                      <p>Spend them on any mix, e.g.</p>
-                      <ul>
-                        {examples.map((example, at) => <li key={example}>{example}{at < examples.length - 1 ? ", or" : ""}</li>)}
-                      </ul>
-                    </>
-                  ) : null}
-                </div>
-                <ul className="adecd-plancard-facts">
-                  {cents == null ? (
-                    <li data-quiet="true" title="Work that uses credits stops until they reset"><Lightning size={13} /><span>No {words.extra.toLowerCase()}</span></li>
-                  ) : (
-                    <li title={`Only if you turn ${words.extra.toLowerCase()} on`}><Lightning size={13} /><span>{words.scale === 1 ? <><b className="kit-num" data-face="ui">{formatCloudCentsPerHour(cents)}</b> an extra {words.one}</> : <>Extra: <b className="kit-num" data-face="ui">{words.extraPrice(cents)}</b></>}</span></li>
-                  )}
-                  {column.facts.outsideAgents === false ? (
-                    <li data-quiet="true" title={`Outside agents (through ${BRAND.NAME} MCP) can't start ${BRAND.CLOUD_NAME} work on this plan`}><Robot size={13} /><span>No outside agents</span></li>
-                  ) : column.facts.outsideAgents === true ? (
-                    <li title={`Outside agents (through ${BRAND.NAME} MCP) may start ${BRAND.CLOUD_NAME} work`}><Robot size={13} /><span>Outside agents may use {BRAND.CLOUD_NAME}</span></li>
-                  ) : null}
-                </ul>
-                <footer className="adecd-plancard-foot">
-                  {action ? (
-                    <button
-                      type="button"
-                      className={action.primary ? "adecd-cta" : "adecd-planbtn"}
-                      disabled={busy}
-                      onClick={() => void choose(column)}
-                    >
-                      <span>{action.label}</span>
-                    </button>
-                  ) : isCurrent ? (
-                    <span className="adecd-plancard-state" data-tone={pastDue ? "crit" : billing.cancelAtPeriodEnd ? "warn" : undefined}>
-                      {pastDue ? "Payment failed" : billing.cancelAtPeriodEnd ? `Ends ${until}` : paid ? `Renews ${until}` : `Resets ${until}`}
-                    </span>
-                  ) : null}
-                </footer>
-              </article>
+                flags={{ current: isCurrent, next: isNext, fresh: column.id === newPlanId }}
+                tag={column.id === newPlanId ? <span className="adecd-plancard-tag" data-tone="new"><Sparkle size={10} weight="fill" />New</span> : tag}
+                until={oldMilli != null ? until : null}
+                action={action ? (
+                  <button
+                    type="button"
+                    className={action.primary ? "adecd-cta" : "adecd-planbtn"}
+                    disabled={busy}
+                    onClick={() => void choose(column)}
+                  >
+                    <span>{action.label}</span>
+                  </button>
+                ) : isCurrent ? (
+                  <span className="adecd-plancard-state" data-tone={pastDue ? "crit" : billing.cancelAtPeriodEnd ? "warn" : undefined}>
+                    {pastDue ? "Payment failed" : billing.cancelAtPeriodEnd ? `Ends ${until}` : paid ? `Renews ${until}` : `Resets ${until}`}
+                  </span>
+                ) : null}
+              />
             );
           })}
-        </div>
+        </PlanCardGrid>
+
+        <CreditsTable
+          plans={columns.map((column) => CLOUD_PLAN_LABELS[column.id])}
+          rows={creditsTableRows(columns.map((column) => cloudPlanCardPlan(account, column.id, column.facts)), rates)}
+        />
 
         {/* Every rate lives in "Sizes and prices"; the plans keep what is true of every plan. */}
         <div className="adecd-plans-fine" aria-label="What every plan includes">
@@ -416,13 +375,16 @@ export function CloudPlans({ account, onChanged, newPlanId = null }: {
             <MoonStars size={12} aria-hidden />
             <span>
               {freeSmallNeedsCards ? `Unlimited Small Linux hours on paid plans, and on Free in the US with sponsored cards on and a ${BRAND.CLOUD_NAME} chat opened there each week. ` : ""}
-              {cardWords.creditMeaning} Each example spends the whole month's credits. They renew every month. Computers sleep on their own a few minutes after work stops, so your {noun} only go to real work.
+              Credits renew every month. Computers sleep on their own a few minutes after work stops, so your {noun} only go to real work.
             </span>
           </p>
           <p>
             <Info size={12} aria-hidden />
             <span>Cloud computers at a time, awake or asleep: {columns.map((column) => `${CLOUD_PLAN_LABELS[column.id]} ${cloudPlanComputerLimitOf(column.facts)}`).join(", ")}. Lanes and chats are unlimited: free up a lane's computer and the lane keeps its chats.</span>
           </p>
+          {outsideAgentPlans.length > 0 && outsideAgentPlans.length < columns.length ? (
+            <p><Robot size={12} aria-hidden /><span>Outside agents (through {BRAND.NAME} MCP) can start {BRAND.CLOUD_NAME} work on {outsideAgentPlans.join(", ")}.</span></p>
+          ) : null}
           {notes.map((note) => <p key={note}><Info size={12} aria-hidden /><span>{note}</span></p>)}
           <p data-quiet=""><span>{CLOUD_SMALL_FAIR_USE_SENTENCE}</span></p>
         </div>

@@ -105,7 +105,7 @@ struct CloudPaneSheet: View {
               ADELoadingStateView(title: "Loading \(Brand.cloudName)…")
                 .containerRelativeFrame(.vertical) { height, _ in max(0, height - 32) }
             } else {
-              CloudHero(store: store, showsBillingNotice: true, showsCapacityMeter: true)
+              CloudHero(store: store, showsBillingNotice: true)
             }
           }
           .frame(maxWidth: ADESettingsPageLayout.readingWidth)

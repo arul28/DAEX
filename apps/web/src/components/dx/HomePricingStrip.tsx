@@ -1,102 +1,9 @@
 import { Link } from "react-router-dom";
-import { ArrowRight, Check, Clock3, KeyRound, ShieldCheck } from "lucide-react";
-import { cn } from "../../lib/cn";
-import { PRICING_PLANS, type PricingPlan } from "../../lib/cloudPricing";
-import { creditMeaningSentence, planCardFacts, type PricingView } from "../../lib/pricingView";
-import { PLAN_CTAS, planHref } from "../../lib/planLinks";
+import { ArrowRight, Clock3, KeyRound, ShieldCheck } from "lucide-react";
 import { MARKETING_CTA_LABELS, MARKETING_CTA_POSITIONS, MARKETING_FEATURES, MARKETING_SCREENS } from "../../lib/marketingAnalytics";
 import { Container, SectionHead, Sheet } from "./Section";
-import { PLAN_SCOUTS, useRateComparison } from "./CreditRuler";
-
-function CompactPlanCard({ plan, view }: { plan: PricingPlan; view: PricingView }) {
-  const facts = planCardFacts(plan, view);
-  const featured = plan.id === "pro";
-  const cta = PLAN_CTAS[plan.id];
-
-  return (
-    <article
-      className={cn(
-        "dx-glide dx-lift relative flex flex-col justify-between overflow-hidden rounded-[20px] bg-white p-4 sm:p-5",
-        featured
-          ? "shadow-[0_0_0_2px_rgba(109,74,255,0.9),0_30px_60px_-32px_rgba(109,74,255,0.52)]"
-          : "shadow-[0_1px_2px_rgba(20,17,31,0.06),0_20px_42px_-30px_rgba(20,17,31,0.3)] ring-1 ring-[#14111f]/[0.07]",
-      )}
-    >
-      <div>
-        <div className="flex items-start justify-between gap-2">
-          <div>
-            <div className="flex items-center gap-1.5">
-              <h3 className="text-[16px] font-semibold tracking-[-0.02em] text-[color:var(--dx-ink)]">{plan.name}</h3>
-              {featured && (
-                <span className="rounded-full bg-[color:var(--dx-violet-soft)] px-2 py-0.5 text-[10.5px] font-semibold text-[color:var(--dx-violet-ink)]">
-                  Popular
-                </span>
-              )}
-            </div>
-            <p className="mt-1.5 flex items-baseline gap-1 tabular-nums">
-              <span className="text-[32px] font-semibold leading-none tracking-[-0.04em] text-[color:var(--dx-ink)]">
-                ${plan.priceUsd}
-              </span>
-              <span className="text-[13px] text-[color:var(--dx-ink-3)]">/mo</span>
-            </p>
-          </div>
-          {PLAN_SCOUTS[plan.id] && (
-            <img
-              src={PLAN_SCOUTS[plan.id]}
-              alt=""
-              aria-hidden
-              width={96}
-              height={96}
-              loading="lazy"
-              decoding="async"
-              className="h-12 w-12 shrink-0 drop-shadow-[0_8px_12px_rgba(20,17,31,0.18)]"
-            />
-          )}
-        </div>
-
-        <h4 className="mt-3 border-t border-[color:var(--dx-hair)] pt-3 text-[13px] font-semibold text-[#15803d]">Always free</h4>
-        <ul className="mt-1.5 space-y-1 text-[13.5px] leading-snug text-[color:var(--dx-ink-2)] sm:min-h-[84px]">
-          {facts.alwaysFree.map((line) => (
-            <li key={line} className="flex items-start gap-1.5">
-              <Check className="mt-[2px] h-3.5 w-3.5 shrink-0 text-[#15803d]" strokeWidth={2.6} aria-hidden />
-              <span>{line}</span>
-            </li>
-          ))}
-        </ul>
-
-        <div className="-mx-2 mt-3 rounded-[14px] bg-[#f3efff] px-2.5 py-2.5">
-          <h4 className="text-[13px] leading-snug text-[color:var(--dx-ink-2)]">
-            <span className="block text-[17px] font-semibold tracking-[-0.02em] tabular-nums text-[color:var(--dx-violet-ink)]">
-              {facts.credits} credits
-            </span>
-            a month, {facts.creditsFor}, e.g.
-          </h4>
-          <ul className="mt-1.5 list-disc space-y-0.5 pl-4 text-[13.5px] leading-snug text-[color:var(--dx-ink)] marker:text-[color:var(--dx-violet)]">
-            {facts.examples.map((example, index) => (
-              <li key={example}>
-                <span key={view.withAds ? "ads" : "full"} className="dx-rate-pop inline-block tabular-nums">
-                  {example}
-                  {index < facts.examples.length - 1 ? ", or" : ""}
-                </span>
-              </li>
-            ))}
-          </ul>
-        </div>
-      </div>
-
-      <a
-        href={planHref(plan.id)}
-        target="_blank"
-        rel="noreferrer"
-        data-ade-analytics-cta={cta.cta}
-        data-ade-analytics-position={MARKETING_CTA_POSITIONS.HOME_CLOUD}
-        className={cn("dx-btn mt-4 w-full !min-h-[40px] !py-2 !text-[14px]", featured ? "dx-btn-violet" : "dx-btn-line")}
-      >
-        {cta.label}
-      </a>
-    </article>
-  );
-}
+import { useRateComparison } from "./CreditRuler";
+import { SitePlanCards } from "./PlanCards";
 
 /**
  * Compact homepage pricing + crisp 3-item guarantee strip: defaults to
@@ -162,13 +69,9 @@ export function HomePricingStrip() {
           </div>
         </div>
 
-        <div className="mt-7 grid grid-cols-1 gap-3.5 sm:grid-cols-2 lg:grid-cols-4">
-          {PRICING_PLANS.map((plan) => (
-            <CompactPlanCard key={plan.id} plan={plan} view={view} />
-          ))}
+        <div className="mt-7">
+          <SitePlanCards view={view} position={MARKETING_CTA_POSITIONS.HOME_CLOUD} />
         </div>
-
-        <p className="dx-balance mt-4 text-center text-[13.5px] text-[color:var(--dx-ink-2)]">{creditMeaningSentence(view)}</p>
 
         {/* Crisp 1-line guarantees — zero word soup */}
         <ul className="mt-5 grid grid-cols-1 gap-3 md:grid-cols-3">

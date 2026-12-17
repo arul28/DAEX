@@ -18,7 +18,7 @@
  *
  * Each of these is its own product, because Checkout, the portal and invoices
  * name a line by its product: "ADE Cloud Plus", "ADE Cloud Pro", "ADE Cloud
- * Max" and "Extra hours", each with a short description Stripe
+ * Max" and "Extra credits", each with a short description Stripe
  * shows in full (a long one is cut off on Checkout). Managed Payments refuses
  * Checkout's `custom_text`, so the products carry every word Checkout shows.
  * Checkout sells only the plan; the extra-hours item joins a subscription when
@@ -115,7 +115,7 @@ const PRODUCTS = {
   },
   extraHours: {
     id: "ade_cloud_extra_hours",
-    name: "Extra hours",
+    name: "Extra credits",
     description: extraHoursDescription(),
     unitLabel: "hour",
   },

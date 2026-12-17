@@ -18,6 +18,7 @@ import {
   CREDIT_SCALE,
   HOURLY_SIZES,
   INVITE_RULES,
+  PRICING_PLANS,
   MAC_MILLI_PER_MINUTE,
   PHONE_CREDITS_PER_MINUTE,
   PHONE_MILLI_PER_MINUTE_V3,
@@ -34,6 +35,7 @@ import {
 import { useAdsOn, useSiteOffer, useSiteOfferSettled, type SiteAds, type SiteOffer } from "./siteOffer";
 import { SMALL_NO_CARDS_RATE_MILLI } from "../../../account-directory/src/cloud/plans";
 import { BRAND } from "../../../desktop/src/shared/brand";
+import type { PlanCardPlan, PlanCardRates } from "../../../desktop/src/shared/planCards/planCardModel";
 
 /** The ad price of a full price in shown credits (Pricing v3): the server's `adRateMilli`, in shown credits. */
 export const adPriceOf = (full: number, pct: number): number => adRateMilli(Math.round(full * SHOWN_CREDIT_MILLI), pct) / SHOWN_CREDIT_MILLI;
@@ -164,60 +166,26 @@ export function pricingViewFor(offer: SiteOffer, adsOnChoice: boolean): PricingV
   };
 }
 
-/** One plan's card in two parts: what costs nothing, and what the month's credits buy. */
-export type PlanCardFacts = {
-  /** True on the plan whatever the control says. */
-  alwaysFree: string[];
-  /** The plan's credits for a month, as shown. */
-  credits: string;
-  /** What the whole month's credits buy, one machine each: "62 hrs of Medium Linux". Alternatives, never a sum. */
-  examples: string[];
-  /** "for bigger machines", or "for cloud machines" while Free's Small uses credits too. */
-  creditsFor: string;
-};
-
-/**
- * The plan cards' words on `/pricing` and the home page. Small is always free
- * on paid plans. On Free it is free only with ads on, so the line says so and
- * reads the same at both positions of the control; where the visitor has no
- * ads it leaves "Always free". Whenever Free's Small costs credits, it is one
- * of the things the credits buy.
- */
-export function planCardFacts(plan: PricingPlan, view: PricingView): PlanCardFacts {
-  const onFree = plan.priceUsd === 0;
-  const small = "Unlimited Small Linux hours";
-  const smallLine = !onFree || view.freeSmallFree ? small : view.ads ? `${small}, with ads on` : null;
-  const time = (machine: Machine) => view.timeOn(plan.hours, machine);
-  const medium = view.machines.find((machine) => machine.id === "medium");
-  const mac = view.machines.find((machine) => machine.kind === "mac");
-  const phone = view.machines.find((machine) => machine.kind === "iphone");
-  const examples: string[] = [];
-  if (onFree && view.freeSmallStoredRate > 0) examples.push(`${formatCount(Math.floor(plan.hours / view.freeSmallStoredRate + 1e-9))} hrs of Small Linux`);
-  if (medium) examples.push(`${formatCount(time(medium))} hrs of Medium Linux`);
-  if (mac && phone && time(mac) === time(phone)) {
-    examples.push(`${formatCount(time(phone))} min of Cloud Mac or iPhone`);
-  } else {
-    if (mac) examples.push(`${formatCount(time(mac))} min of Cloud Mac`);
-    if (phone) examples.push(`${formatCount(time(phone))} min of Cloud iPhone`);
-  }
+/** The plans and rates for the shared plan cards and credits table (`apps/desktop/src/shared/planCards`), at the prices the control shows. */
+export function planCardInputs(view: PricingView): { plans: PlanCardPlan[]; rates: PlanCardRates } {
+  const milli = (machine: Machine | undefined) => (machine ? Math.round(machine.storedRate * 1000) : 0);
   return {
-    alwaysFree: [...(smallLine ? [smallLine] : []), `${BRAND.NAME} on your own computers, forever`],
-    credits: formatCount(view.credits(plan.hours)),
-    examples,
-    creditsFor: onFree && view.freeSmallStoredRate > 0 ? "for cloud machines" : "for bigger machines",
+    plans: PRICING_PLANS.map((plan) => ({
+      id: plan.id,
+      name: plan.name,
+      priceUsd: plan.priceUsd,
+      includedMilli: plan.hours * 1000,
+      extraCents: plan.extraHourCents ?? null,
+    })),
+    rates: {
+      scale: view.v3 ? CREDIT_SCALE : 1,
+      mediumMilli: milli(view.machines.find((machine) => machine.id === "medium")),
+      macMilli: milli(view.machines.find((machine) => machine.kind === "mac")),
+      phoneMilli: milli(view.machines.find((machine) => machine.kind === "iphone")),
+      freeSmallMilli: Math.round(view.freeSmallStoredRate * 1000),
+      freeSmall: view.freeSmallFree ? "always" : view.ads ? "ads" : "never",
+    },
   };
-}
-
-/** What a credit is, at the prices the control shows: "Credits pay for time on bigger machines: 8 an hour on Medium Linux, 4 a minute on a Cloud Mac or iPhone." */
-export function creditMeaningSentence(view: PricingView): string {
-  const medium = view.machines.find((machine) => machine.id === "medium");
-  const mac = view.machines.find((machine) => machine.kind === "mac");
-  const phone = view.machines.find((machine) => machine.kind === "iphone");
-  const now = (machine: Machine) => formatCount(machine.price.now);
-  const parts = [medium ? `${now(medium)} an hour on Medium Linux` : null];
-  if (mac && phone && mac.price.now === phone.price.now) parts.push(`${now(phone)} a minute on a Cloud Mac or iPhone`);
-  else parts.push(mac ? `${now(mac)} a minute on a Cloud Mac` : null, phone ? `${now(phone)} a minute on a Cloud iPhone` : null);
-  return `Credits pay for time on bigger machines: ${parts.filter(Boolean).join(", ")}.${view.freeSmall.now > 0 ? ` On Free, Small Linux uses ${formatCount(view.freeSmall.now)} an hour.` : ""}`;
 }
 
 /** What the plan finder is asked: its sliders and its size. */

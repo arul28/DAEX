@@ -1,5 +1,5 @@
 import { useEffect, useState, type ReactNode } from "react";
-import { ArrowRight, BookOpen, Check, Laptop, Plus, Smartphone } from "lucide-react";
+import { ArrowRight, BookOpen, Laptop, Plus, Smartphone } from "lucide-react";
 import { LINKS } from "../../lib/links";
 import { useDocumentTitle } from "../../lib/useDocumentTitle";
 import { cn } from "../../lib/cn";
@@ -11,16 +11,15 @@ import {
   PRICING_PLANS,
   SMALL_SIZE,
   formatCount,
-  type PricingPlan,
 } from "../../lib/cloudPricing";
-import { creditMeaningSentence, planCardFacts, type LivePricing, type Machine, type PricingView } from "../../lib/pricingView";
-import { PLAN_CTAS, planHref } from "../../lib/planLinks";
+import type { LivePricing, Machine, PricingView } from "../../lib/pricingView";
 import { MARKETING_CTA_POSITIONS, MARKETING_SCREENS } from "../../lib/marketingAnalytics";
 import { Container, Sheet } from "../../components/dx/Section";
 import { CloudSignupButton, DownloadButton, OpenWebButton } from "../../components/dx/ctas";
 import { AppleMark, LinuxMark, WindowsMark } from "../../components/home/marks";
 import { Scout } from "../../components/dx/Scout";
-import { CreditRuler, PLAN_SCOUTS, useRateComparison } from "../../components/dx/CreditRuler";
+import { CreditRuler, useRateComparison } from "../../components/dx/CreditRuler";
+import { SiteCreditsTable, SitePlanCards } from "../../components/dx/PlanCards";
 import { BRAND } from "../../../../desktop/src/shared/brand";
 
 export const PRICING_TITLE = `Pricing — ${BRAND.NAME}`;
@@ -57,17 +56,8 @@ export function PricingPage() {
           Plans
         </h2>
         <Container className="pt-[clamp(18px,2vw,26px)]">
-          <div className="plan-grid grid grid-cols-[minmax(0,1fr)] gap-4 sm:max-[1099px]:grid-cols-2 min-[1100px]:grid-cols-4">
-            {PRICING_PLANS.map((plan) => (
-              <PlanCard key={plan.id} plan={plan} view={view} />
-            ))}
-          </div>
-          <p className="dx-balance mt-4 text-center text-[14px] text-[#3b335c]">
-            {creditMeaningSentence(view)} Each example spends the whole month&rsquo;s credits.{" "}
-            {view.withAds
-              ? "Ad prices apply during eligible use. Automations and CLI sessions use standard rates."
-              : "Standard rates, with no ads."}
-          </p>
+          <SitePlanCards view={view} position={MARKETING_CTA_POSITIONS.PRICING_PAGE} />
+          <SiteCreditsTable view={view} />
           {/* Your own computers: free, with no plan at all. */}
           <div className="dx-glide relative mt-4 flex flex-col gap-5 overflow-hidden rounded-[22px] bg-[linear-gradient(120deg,#2a1d5c_0%,#1a1238_55%,#120d26_100%)] p-5 text-white shadow-[0_30px_60px_-34px_rgba(43,27,98,0.8)] sm:p-6 md:flex-row md:items-center md:justify-between">
             <div
@@ -150,143 +140,6 @@ export function PricingPage() {
         </Container>
       </Sheet>
     </div>
-  );
-}
-
-/** Each plan's band: clear left-to-right visual progression from Free to Max. */
-const PLAN_BANDS: Record<string, string> = {
-  free: "bg-[radial-gradient(90%_120%_at_100%_0%,rgba(45,212,191,0.28),transparent_60%),linear-gradient(150deg,#232f46_0%,#15182b_100%)]",
-  plus: "bg-[radial-gradient(90%_120%_at_100%_0%,rgba(251,146,60,0.34),transparent_60%),linear-gradient(150deg,#4a3a9e_0%,#2b2161_100%)]",
-  pro: "bg-[radial-gradient(90%_120%_at_100%_0%,rgba(96,165,250,0.4),transparent_60%),linear-gradient(150deg,#7c5cff_0%,#5b37f0_55%,#c2449f_120%)]",
-  max: "bg-[radial-gradient(95%_125%_at_100%_0%,rgba(252,211,77,0.38),transparent_58%),radial-gradient(80%_100%_at_0%_100%,rgba(124,92,255,0.34),transparent_62%),linear-gradient(150deg,#2c205c_0%,#140f33_100%)]",
-};
-
-/**
- * One plan in two parts: what is always free, then the month's credits and
- * what they could buy. Only the credits part follows the ads control. From
- * the small breakpoint up the cards share their rows (a subgrid), so both
- * parts and the buttons line up across all four.
- */
-function PlanCard({ plan, view: full }: { plan: PricingPlan; view: PricingView }) {
-  const facts = planCardFacts(plan, full);
-  const free = plan.priceUsd === 0;
-  const cta = PLAN_CTAS[plan.id];
-  const featured = plan.id === "pro";
-  const maxTier = plan.id === "max";
-  return (
-    <article
-      className={cn(
-        "dx-glide relative flex flex-col overflow-hidden rounded-[24px] bg-white dx-lift sm:row-span-4 sm:grid sm:grid-rows-subgrid sm:gap-y-0",
-        featured
-          ? "shadow-[0_0_0_2px_rgba(109,74,255,0.9),0_40px_80px_-34px_rgba(109,74,255,0.7)]"
-          : maxTier
-            ? "shadow-[0_0_0_1px_rgba(109,74,255,0.28),0_28px_56px_-32px_rgba(43,27,98,0.48)]"
-            : "shadow-[0_1px_2px_rgba(20,17,31,0.06),0_28px_56px_-32px_rgba(20,17,31,0.4)]",
-      )}
-    >
-      <header
-        className={cn(
-          "relative flex items-center justify-between gap-3 overflow-hidden px-5 pb-4 pt-4 text-white sm:block sm:px-5 sm:pb-4 sm:pt-5 xl:px-6",
-          PLAN_BANDS[plan.id] ?? PLAN_BANDS.free,
-        )}
-      >
-        {PLAN_SCOUTS[plan.id] && (
-          <img
-            src={PLAN_SCOUTS[plan.id]}
-            alt=""
-            aria-hidden
-            width={192}
-            height={192}
-            loading="lazy"
-            decoding="async"
-            className="pointer-events-none absolute right-2 top-3 hidden h-[76px] w-[76px] drop-shadow-[0_12px_18px_rgba(6,3,20,0.45)] sm:block xl:right-2.5 xl:h-[86px] xl:w-[86px]"
-          />
-        )}
-        <div className="relative flex min-w-0 items-center gap-2.5 sm:block">
-          {PLAN_SCOUTS[plan.id] && (
-            <img
-              src={PLAN_SCOUTS[plan.id]}
-              alt=""
-              aria-hidden
-              width={192}
-              height={192}
-              loading="lazy"
-              decoding="async"
-              className="h-11 w-11 shrink-0 drop-shadow-[0_8px_14px_rgba(6,3,20,0.45)] sm:hidden"
-            />
-          )}
-          <div className="min-w-0">
-            <div className="flex items-center gap-2">
-              <h3 className="text-[18px] font-semibold tracking-[-0.02em]">{plan.name}</h3>
-              {featured && (
-                <span className="rounded-full bg-white/20 px-2 py-0.5 text-[11px] font-semibold tracking-[0.01em] text-white ring-1 ring-white/25 backdrop-blur-sm">
-                  Most popular
-                </span>
-              )}
-            </div>
-          </div>
-        </div>
-        <p className="relative flex shrink-0 items-baseline gap-1 whitespace-nowrap sm:mt-3 sm:gap-1.5">
-          <span className="text-[38px] font-semibold leading-none tracking-[-0.04em] tabular-nums sm:text-[46px] xl:text-[50px]">
-            ${plan.priceUsd}
-          </span>
-          <span className="text-[13.5px] text-white/80 sm:text-[13.5px]">
-            <span className="sm:hidden">/ mo</span>
-            <span className="hidden sm:inline">/ month</span>
-          </span>
-        </p>
-      </header>
-
-      <div className="px-5 pt-4 xl:px-6">
-        <h4 className="text-[14px] font-semibold text-[#15803d]">Always free</h4>
-        <ul className="mt-2 space-y-1.5 text-[14px] leading-snug text-[color:var(--dx-ink-2)]">
-          {facts.alwaysFree.map((line) => (
-            <li key={line} className="flex items-start gap-2">
-              <Check className="mt-[2px] h-4 w-4 shrink-0 text-[#15803d]" strokeWidth={2.6} aria-hidden />
-              <span>{line}</span>
-            </li>
-          ))}
-        </ul>
-      </div>
-
-      <div className="mx-3 mt-4 rounded-[16px] bg-[#f3efff] px-3 pb-3.5 pt-3 xl:px-4">
-        <h4 className="text-[14px] leading-snug text-[color:var(--dx-ink-2)]">
-          <span className="block text-[21px] font-semibold leading-tight tracking-[-0.03em] tabular-nums text-[color:var(--dx-violet-ink)]">
-            {facts.credits} credits
-          </span>
-          a month, {facts.creditsFor}
-        </h4>
-        <p className="mt-2.5 text-[13px] text-[color:var(--dx-ink-3)]">Spend them on any mix, e.g.</p>
-        <ul className="mt-1 list-disc space-y-1 pl-4 text-[14px] leading-snug text-[color:var(--dx-ink)] marker:text-[color:var(--dx-violet)]">
-          {facts.examples.map((example, index) => (
-            <li key={example}>
-              <span key={full.withAds ? "ads" : "full"} className="dx-rate-pop inline-block tabular-nums">
-                {example}
-                {index < facts.examples.length - 1 ? ", or" : ""}
-              </span>
-            </li>
-          ))}
-        </ul>
-      </div>
-
-      <div className="flex flex-col justify-end px-5 pb-5 pt-5 sm:px-5 sm:pb-5 sm:pt-5">
-        <a
-          href={planHref(plan.id)}
-          target="_blank"
-          rel="noreferrer"
-          data-ade-analytics-cta={cta.cta}
-          data-ade-analytics-position={MARKETING_CTA_POSITIONS.PRICING_PAGE}
-          className={cn("dx-btn w-full", featured ? "dx-btn-violet" : "dx-btn-line")}
-        >
-          {cta.label}
-        </a>
-        <p className="dx-balance mt-2.5 text-center text-[13px] leading-snug text-[color:var(--dx-ink-3)] sm:min-h-[2.8em]">
-          {free
-            ? `Needs a GitHub account ${FREE_RULES.githubMinAgeDays}+\u00A0days\u00A0old. Newer? Add a card (not charged).`
-            : `Extra credits: ${full.extraPrice(plan) ?? ""}`}
-        </p>
-      </div>
-    </article>
   );
 }
 

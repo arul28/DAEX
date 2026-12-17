@@ -429,6 +429,20 @@ html.dx-js .dx-tf.is-in .dx-tf-note { transition-delay: 0.45s; }
 }
 .switcher small { font-size: 12.5px; font-weight: 600; opacity: 0.8; margin-left: 4px; }
 
+/* The shared plan cards and credits table (`apps/desktop/src/shared/planCards`) in the site's colours. */
+.site-plans {
+  --pc-unit: 15px;
+  --pc-ink: var(--dx-ink);
+  --pc-ink-2: var(--dx-ink-2);
+  --pc-accent: var(--dx-violet-ink);
+  --pc-free: #15803d;
+  --pc-line: var(--dx-hair);
+}
+.site-plans .plan-card { border-radius: 22px; background: #ffffff; box-shadow: 0 0 0 1px rgba(20, 17, 31, 0.07), 0 28px 56px -32px rgba(20, 17, 31, 0.4); }
+.site-plans .plan-card[data-featured] { box-shadow: 0 0 0 2px var(--dx-violet), 0 36px 70px -34px rgba(109, 74, 255, 0.65); }
+.site-plans .plan-card-head img { flex: none; width: 36px; height: 36px; margin: -4px 0; }
+.site-plan-tag { padding: 2px 8px; border-radius: 999px; background: var(--dx-violet-soft); color: var(--dx-violet-ink); font-size: 11.5px; font-weight: 600; }
+.site-credits { margin-top: 18px; padding: 22px 24px; border-radius: 22px; background: #ffffff; box-shadow: 0 0 0 1px rgba(20, 17, 31, 0.07); }
 .rate-table {
   width: 100%;
   border-collapse: collapse;
