@@ -15,6 +15,10 @@
  * - `CompleteRegistration` when the account is created (Clerk `user.created`).
  * - `Subscribe` when the account first starts a paid plan, with its monthly
  *   price (`billing.ts`).
+ * - `FirstAgentRun` (a custom event, `action_source: "app"`) when a computer
+ *   signed in to the account first finishes an agent turn a person started
+ *   (`POST /cloud/first-agent-run`, `routeFirstAgentRun`), so a campaign can
+ *   optimize for people who use DAEX, not just sign up. Only the first counts.
  * Nothing is reported for an account that turned ads off (its
  * `cloud_sponsored_consent` is `declined`: under US state law that is its
  * "sale/sharing" opt-out), for an internal account, or once the click is
@@ -42,6 +46,8 @@ import {
   type GravityClick,
 } from "../../../desktop/src/shared/gravityAttribution";
 import { sha256Hex } from "../sinkUtils";
+import { CLOUD_PATHS } from "./contract";
+import { fail } from "./http";
 import type { CloudWaitUntil } from "./analytics";
 import { lookupClerkUser, type CloudEmailEnv } from "./email";
 import { logCloud, reportCloudFailure } from "./store";
@@ -58,7 +64,14 @@ export type GravityAdvertiserEnv = Pick<CloudEmailEnv, "CLERK_SECRET_KEY"> & {
   WEB_CLIENT_ORIGIN?: string;
 };
 
-export type GravityConversionName = "CompleteRegistration" | "Subscribe";
+export type GravityConversionName = "CompleteRegistration" | "Subscribe" | "FirstAgentRun";
+
+/** Each conversion's `event_id` prefix, and where it happened: the agent run is in the app, the rest on the web. */
+const CONVERSIONS: Record<GravityConversionName, { idPrefix: string; source: "website" | "app" }> = {
+  CompleteRegistration: { idPrefix: "signup", source: "website" },
+  Subscribe: { idPrefix: "subscribe", source: "website" },
+  FirstAgentRun: { idPrefix: "first-agent-run", source: "app" },
+};
 
 const GATEWAY_URL = "https://api.trygravity.com/gateway/events";
 const SEND_TIMEOUT_MS = 5_000;
@@ -99,7 +112,7 @@ type StoredEvent = {
   event_name: GravityConversionName;
   event_time: number;
   event_id: string;
-  action_source: "website";
+  action_source: "website" | "app";
   event_source_url?: string;
   user_data: Record<string, unknown>;
   client_context?: Record<string, unknown>;
@@ -223,22 +236,25 @@ export async function reportGravityConversion(
     const found = await readAttribution(env, args.userId, args.eventTimeMs);
     if (!found) return;
     if (await optedOut(env, args.userId)) return;
-    // Only the first paid plan counts: a cancel and a new plan later is not a new customer.
-    if (args.eventName === "Subscribe") {
-      const first = await env.DB.prepare("update ad_attributions set subscribed_at = ? where user_id = ? and subscribed_at is null")
+    // Only the first paid plan counts (a cancel and a new plan later is not a
+    // new customer), and only the first agent run (every computer reports it).
+    const firstColumn = args.eventName === "Subscribe" ? "subscribed_at" : args.eventName === "FirstAgentRun" ? "first_agent_run_at" : null;
+    if (firstColumn) {
+      const first = await env.DB.prepare(`update ad_attributions set ${firstColumn} = ? where user_id = ? and ${firstColumn} is null`)
         .bind(nowMs, args.userId).run();
       if (!first.meta?.changes) return;
     }
+    const conversion = CONVERSIONS[args.eventName];
     const externalId = await gravityExternalId(args.userId);
-    const eventId = `${args.eventName === "CompleteRegistration" ? "signup" : "subscribe"}-${(await sha256Hex(`daex-gravity-event-v1:${args.userId}:${args.eventKey}`)).slice(0, 40)}`;
+    const eventId = `${conversion.idPrefix}-${(await sha256Hex(`daex-gravity-event-v1:${args.userId}:${args.eventKey}`)).slice(0, 40)}`;
     const webOrigin = env.WEB_CLIENT_ORIGIN?.trim() || "https://app.ade-app.dev";
     const event: StoredEvent = {
       event_name: args.eventName,
       // Seconds, as Gravity's examples send; the same on every retry.
       event_time: Math.floor(args.eventTimeMs / 1000),
       event_id: eventId,
-      action_source: "website",
-      event_source_url: `${webOrigin.replace(/\/+$/, "")}/`,
+      action_source: conversion.source,
+      ...(conversion.source === "website" ? { event_source_url: `${webOrigin.replace(/\/+$/, "")}/` } : {}),
       user_data: userDataOf(found.attribution.click, found.attribution, found.signupIp, externalId),
       ...(found.attribution.clientContext ? { client_context: found.attribution.clientContext } : {}),
       ...(args.value !== undefined || args.contentName
@@ -374,6 +390,27 @@ export async function runGravityAdvertiserCron(env: GravityAdvertiserEnv, schedu
     .bind(nowMs - GRAVITY_ATTRIBUTION_MAX_AGE_MS).run();
   await env.DB.prepare(`delete from ad_conversion_outbox where event_key in (select event_key from ad_conversion_outbox where created_at < ? limit ${PRUNE_ROWS_PER_TICK})`)
     .bind(nowMs - OUTBOX_KEEP_MS).run();
+}
+
+/**
+ * `POST /cloud/first-agent-run`: a computer signed in to this account
+ * finished its first agent turn a person started (the desktop app and the
+ * brain, `firstAgentRunReport.ts`). Always 204 with no body, so the answer
+ * never says whether a Gravity ad brought the account. Null for any other
+ * path.
+ */
+export async function routeFirstAgentRun(
+  request: Request,
+  path: string,
+  env: GravityAdvertiserEnv,
+  userId: string,
+  waitUntil: CloudWaitUntil,
+  nowMs = Date.now(),
+): Promise<Response | null> {
+  if (path !== CLOUD_PATHS.firstAgentRun) return null;
+  if (request.method !== "POST") return fail("not_found", "DAEX Cloud has no such route.", 404);
+  await reportGravityConversion(env, waitUntil, { userId, eventName: "FirstAgentRun", eventKey: "first-agent-run", eventTimeMs: nowMs }, nowMs);
+  return new Response(null, { status: 204, headers: { "cache-control": "no-store" } });
 }
 
 /** Account deletion: the click and every queued or sent conversion of the account. */

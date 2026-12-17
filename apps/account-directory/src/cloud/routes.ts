@@ -15,6 +15,7 @@ import { handleUploadPrProof } from "./prProof";
 import { readComputerSignal, settleFreePlanComputer } from "./freePlan";
 import { freePlanGithubOf, settleFreePlanGithub } from "./freePlanGithub";
 import { routeReferrals } from "./referrals";
+import { routeFirstAgentRun } from "./gravityAdvertiser";
 import { routeSurveyRewards } from "./surveyRewards";
 import { adsCountryHas, routeSponsored, type GravityEnv } from "./gravity";
 import { freeModelsAccountState, routeFreeModels } from "./freeModels";
@@ -3389,6 +3390,9 @@ async function routeAccountRequest(request: Request, env: CloudEnv, url: URL, pa
   if (phone) return phone;
   const referrals = await routeReferrals(request, path, env, caller.userId, ctx);
   if (referrals) return referrals;
+  // A first agent run, for a Gravity ad that brought the account (`gravityAdvertiser.ts`): one row write, no provider.
+  const firstAgentRun = await routeFirstAgentRun(request, path, env, caller.userId, waitUntil);
+  if (firstAgentRun) return firstAgentRun;
   const surveyRewards = await routeSurveyRewards(request, path, env, caller.userId, ctx);
   if (surveyRewards) return surveyRewards;
   const billing = await routeBilling(request, url, path, env, caller.userId, ctx);

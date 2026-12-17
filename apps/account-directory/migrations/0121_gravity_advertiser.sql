@@ -8,7 +8,8 @@
 -- (`unsafe_metadata.daex_gr`, re-checked in `gravityAttribution.ts`). One per
 -- account, the first kept. `signup_ip` is the sign-up's address from Clerk,
 -- which Gravity expects with every event. `subscribed_at`: the first paid
--- plan was reported, so a later one is not. Deleted 30 days after the click
+-- plan was reported, so a later one is not. `first_agent_run_at`: the same for
+-- the account's first agent run (`POST /cloud/first-agent-run`). Deleted 30 days after the click
 -- (`runGravityAdvertiserCron`), past which Gravity attributes nothing.
 create table if not exists ad_attributions (
   user_id text primary key,
@@ -19,6 +20,7 @@ create table if not exists ad_attributions (
   landing_url text,
   signup_ip text,
   subscribed_at integer,
+  first_agent_run_at integer,
   captured_at integer not null,
   created_at integer not null
 );

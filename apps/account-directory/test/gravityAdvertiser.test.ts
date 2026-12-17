@@ -1,7 +1,7 @@
 import { createHmac } from "node:crypto";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { encodeGravityAttribution } from "../../desktop/src/shared/gravityAttribution";
-import { deleteGravityAdvertiserAccount, reportGravityConversion, runGravityAdvertiserCron } from "../src/cloud/gravityAdvertiser";
+import { deleteGravityAdvertiserAccount, reportGravityConversion, routeFirstAgentRun, runGravityAdvertiserCron } from "../src/cloud/gravityAdvertiser";
 import { handleSignupAnalyticsRequest, type SignupAnalyticsEnv } from "../src/signupAnalytics";
 import { sqliteD1 } from "./sqliteD1";
 
@@ -160,6 +160,23 @@ describe("Gravity advertiser conversions", () => {
     d1.exec("insert into cloud_sponsored_consent (user_id, consent, decided_at) values (?, 'declined', ?)", USER, NOW);
     await reportGravityConversion(env, undefined, { ...subscribe, eventKey: "after-opt-out" }, NOW);
     expect(sent.filter((body) => (body.data as Array<Record<string, unknown>>)[0]?.event_name === "Subscribe")).toHaveLength(1);
+  });
+
+  it("reports an ad-brought account's first agent run once, as an app event, and answers every account the same", async () => {
+    const run = (userId: string) => routeFirstAgentRun(new Request("https://directory.test/cloud/first-agent-run", { method: "POST" }), "/cloud/first-agent-run", env, userId, undefined, NOW);
+    // An account no ad brought: the same empty 204, and nothing goes out.
+    const other = await run("user_organic");
+    expect(other?.status).toBe(204);
+    expect(await other?.text()).toBe("");
+    expect(sent).toHaveLength(0);
+
+    await handleSignupAnalyticsRequest(delivery(signup(kept())), env);
+    // Every computer of the account reports its first run; only the first counts.
+    for (let i = 0; i < 3; i += 1) expect((await run(USER))?.status).toBe(204);
+    const runs = sent.map((body) => (body.data as Array<Record<string, unknown>>)[0]).filter((event) => event?.event_name === "FirstAgentRun");
+    expect(runs).toHaveLength(1);
+    expect(runs[0]).toMatchObject({ action_source: "app", event_time: Math.floor(NOW / 1000), user_data: { ...CLICK, em: ["Person@Example.com"] } });
+    expect(runs[0]).not.toHaveProperty("event_source_url");
   });
 
   it("gives up on an event Gravity rejects, and account deletion removes the click and its reports", async () => {

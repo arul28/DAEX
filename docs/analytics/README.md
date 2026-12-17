@@ -107,7 +107,11 @@ product analytics and never goes to PostHog. The pieces:
 - **The account server** (`apps/account-directory/src/cloud/gravityAdvertiser.ts`):
   the Clerk webhook keeps a valid click in `ad_attributions` and reports
   `CompleteRegistration`; the first paid plan (`billing.ts` `applyAndAnnounce`)
-  reports `Subscribe` with the plan's monthly price. Only accounts with a
+  reports `Subscribe` with the plan's monthly price; the first completed
+  person-started agent turn on any signed-in computer (desktop and brain,
+  `firstAgentRunReport.ts`, skipped while product analytics is off) calls
+  `POST /cloud/first-agent-run`, which reports the custom `FirstAgentRun`
+  (`action_source: "app"`) once. Only accounts with a
   kept click are reported, never one whose ads are off
   (`cloud_sponsored_consent` declined) or an internal one. Sends go through
   `ad_conversion_outbox` and the minute cron, retried inside Gravity's 48-hour

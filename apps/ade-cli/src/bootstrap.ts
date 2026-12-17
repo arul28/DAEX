@@ -284,6 +284,7 @@ import {
   captureRemoteWorkAnalytics,
   captureSessionMetadataRegeneratedAnalytics,
 } from "../../desktop/src/main/services/analytics/agentTurnProductAnalytics";
+import { createFirstAgentRunReporter } from "../../desktop/src/main/services/account/firstAgentRunReport";
 import { addFeatureFoundSink, createFeatureFoundRecorder } from "../../desktop/src/main/services/onboarding/featureFound";
 import {
   captureAutomationRunOnChangedAnalytics,
@@ -1786,6 +1787,12 @@ export async function createAdeRuntime(args: {
     registerAccountConfigProjectRoot(projectRoot);
     const accountAuthService = getSharedAccountAuthService({
       projectRoots: () => [projectRoot],
+      logger,
+    });
+    const reportFirstAgentRun = createFirstAgentRunReporter({
+      analyticsEnabled: () => productAnalyticsService.getStatus().enabled,
+      account: () => accountAuthService,
+      baseUrl: () => getSharedAccountDirectoryBaseUrl({ projectRoots: () => [projectRoot] }),
       logger,
     });
     const accountStoreAdeDir = resolveMachineAdeLayout().adeDir;
@@ -4137,6 +4144,8 @@ export async function createAdeRuntime(args: {
             projectId,
             event,
           });
+          // A Gravity ad that brought the account is credited with its first agent run.
+          reportFirstAgentRun(event);
         },
         // The `ade chat ask` path, once the runtime exists; before that the
         // chat service writes the same marker without the phone push.

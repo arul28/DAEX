@@ -518,6 +518,8 @@ export function createCloudApiClient(options: CloudApiClientOptions) {
      */
     redeemInvite: (code: string) =>
       request<unknown>("POST", CLOUD_PATHS.referralsRedeem, { body: { code } }),
+    /** This account's first agent run (`POST /cloud/first-agent-run`, always 204); a Gravity ad that brought the account is credited with it. */
+    reportFirstAgentRun: () => request<unknown>("POST", CLOUD_PATHS.firstAgentRun, { body: {} }),
     /**
      * Combined cold-launch / foreground read (`GET /cloud/bootstrap`), returning
      * machines, account state, and (unless `includeInstances: false`) cloud
