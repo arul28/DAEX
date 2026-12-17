@@ -53,6 +53,7 @@ import {
   normalizeVersion,
   parseStoredLayerOffer,
   RingValidationError,
+  ringTakesLayerOffers,
   safeParseJson,
   type EffectiveTrackTarget,
   type LayerOffer,
@@ -172,11 +173,12 @@ async function authenticateOptional(request: Request, env: UpdatesEnv): Promise<
 }
 
 /**
- * The ring pin's layer offer, served ONLY to an account explicitly assigned
- * to a non-default ring whose own pin answered (never `default`, a fallback
- * to `default`, signed-out callers or the upstream feed). Halts and
- * revocations already ended resolution before `kind: "ring"`; a revocation of
- * the offered layer version itself suppresses the offer too.
+ * The answering ring pin's layer offer: an account's own named-ring pin, or
+ * on `beta` the `default` pin (an unassigned account, or a named ring that
+ * falls back to `default` for this platform). Stable's `default`, the
+ * upstream feed and signed-out callers (the caller gates on auth) never get
+ * one. Halts and revocations already ended resolution before `kind: "ring"`;
+ * a revocation of the offered layer version itself suppresses the offer too.
  */
 export function ringLayerOffer(
   resolution: RingResolution,
@@ -184,10 +186,12 @@ export function ringLayerOffer(
   onFailure?: UpdatesRequestOptions["onFailure"],
 ): LayerOffer | null {
   if (resolution.kind !== "ring") return null;
-  if (resolution.requestedRing === DEFAULT_RING_NAME) return null;
-  if (resolution.resolvedRing !== resolution.requestedRing || resolution.row.ring_name !== resolution.requestedRing) return null;
-  const offer = parseStoredLayerOffer(resolution.row.layer_offer_json, () => {
-    const payload = { ring: resolution.row.ring_name, track: resolution.row.track, platform: resolution.row.platform };
+  const { row } = resolution;
+  const answeredByOwnOrDefaultPin = row.ring_name === resolution.requestedRing || row.ring_name === DEFAULT_RING_NAME;
+  if (resolution.resolvedRing !== row.ring_name || !answeredByOwnOrDefaultPin) return null;
+  if (!ringTakesLayerOffers(row.track, row.ring_name)) return null;
+  const offer = parseStoredLayerOffer(row.layer_offer_json, () => {
+    const payload = { ring: row.ring_name, track: row.track, platform: row.platform };
     reportUpdatesFailure(onFailure, "updates.layer_offer_invalid", payload);
   });
   if (!offer) return null;
