@@ -8,6 +8,14 @@ import {
 import { createSessionWorkGroupId, normalizeSessionWorkGroup } from "../../../shared/workGroups";
 import { createCodexPlanDecisions, readCodexPlanHandoffs, type CodexPlanHandoffRecord, type PlanPresence } from "./codexPlanHandoff";
 import { cutTextAtCodePoint, tailTextAtCodePoint } from "../../../shared/codePointText";
+import {
+  BRIEF_SECTION_HEADINGS,
+  BRIEF_STOCK_LINES,
+  briefTitleContext,
+  buildBriefAutoTitleSeed,
+  buildHandoffLaneNamingPrompt,
+  forkTitleContext,
+} from "./handoffNamingContext";
 import { AGENT_CARD_LABELS, attachAgentCard, buildPlanApprovalRequest, deriveAgentCard, planAnswerApproves } from "../../../shared/agentCard";
 import { wrapCtoMidTaskText } from "../../../shared/chatOutputContext";
 import { StringDecoder } from "node:string_decoder";
@@ -3222,6 +3230,91 @@ function isDeferredChildNote(value: unknown): value is DeferredChildNote {
     && typeof note.text === "string" && Boolean(note.text.trim());
 }
 
+/**
+ * A fork's naming state, saved until its first message so a restart before it
+ * keeps it: the provisional title (which that message may still replace), the
+ * source title a native fork may echo back, what the fork inherited for its
+ * title, and the lane it made (`ForkLaneNaming`, minus the in-memory parts).
+ */
+type PersistedForkNaming = {
+  provisionalTitle?: true;
+  sourceTitleToIgnore?: string;
+  inheritedContext?: string[];
+  lane?: Pick<ForkLaneNaming, "laneId" | "expectedLaneName" | "temporaryBranch" | "avoidLaneNames" | "context">;
+};
+
+const FORK_NAMING_LIST_LIMIT = 24;
+
+function forkNamingStrings(value: unknown): string[] | null {
+  if (!Array.isArray(value)) return null;
+  return value
+    .filter((entry): entry is string => typeof entry === "string" && entry.trim().length > 0)
+    .slice(0, FORK_NAMING_LIST_LIMIT);
+}
+
+/** Read back field by field: the file is untrusted, and a bad part drops only itself. */
+function normalizePersistedForkNaming(value: unknown): PersistedForkNaming | undefined {
+  const record = asRecord(value);
+  if (!record) return undefined;
+  const inheritedContext = forkNamingStrings(record.inheritedContext);
+  const laneRecord = asRecord(record.lane);
+  const laneId = typeof laneRecord?.laneId === "string" ? laneRecord.laneId.trim() : "";
+  const expectedLaneName = typeof laneRecord?.expectedLaneName === "string" ? laneRecord.expectedLaneName.trim() : "";
+  const out: PersistedForkNaming = {
+    ...(record.provisionalTitle === true ? { provisionalTitle: true as const } : {}),
+    ...(typeof record.sourceTitleToIgnore === "string" && record.sourceTitleToIgnore.trim()
+      ? { sourceTitleToIgnore: record.sourceTitleToIgnore.trim() }
+      : {}),
+    ...(inheritedContext?.length ? { inheritedContext } : {}),
+    ...(laneRecord && laneId && expectedLaneName
+      ? {
+          lane: {
+            laneId,
+            expectedLaneName,
+            temporaryBranch: typeof laneRecord.temporaryBranch === "string" ? laneRecord.temporaryBranch.trim() : "",
+            avoidLaneNames: forkNamingStrings(laneRecord.avoidLaneNames) ?? [],
+            context: forkNamingStrings(laneRecord.context) ?? [],
+          },
+        }
+      : {}),
+  };
+  return Object.keys(out).length ? out : undefined;
+}
+
+/** What to save of a fork's naming state: nothing once its first message took it. */
+function persistedForkNamingOf(managed: ManagedChatSession): PersistedForkNaming | undefined {
+  if (managed.autoTitleSeed) return undefined;
+  const lane = managed.forkLaneNaming && !managed.forkLaneNaming.refinementStarted ? managed.forkLaneNaming : null;
+  const sourceTitleToIgnore = managed.handoffSourceTitleToIgnore?.trim();
+  const out: PersistedForkNaming = {
+    ...(managed.autoTitleForkProvisional ? { provisionalTitle: true as const } : {}),
+    ...(sourceTitleToIgnore ? { sourceTitleToIgnore } : {}),
+    ...(managed.autoTitleInheritedContext?.length ? { inheritedContext: [...managed.autoTitleInheritedContext] } : {}),
+    ...(lane
+      ? {
+          lane: {
+            laneId: lane.laneId,
+            expectedLaneName: lane.expectedLaneName,
+            temporaryBranch: lane.temporaryBranch,
+            avoidLaneNames: [...lane.avoidLaneNames],
+            context: [...lane.context],
+          },
+        }
+      : {}),
+  };
+  return Object.keys(out).length ? out : undefined;
+}
+
+/** `AgentChatHandoffArgs.autoNamedTargetLane`, which arrives over RPC: checked before use. */
+function parseAutoNamedTargetLane(value: unknown): { expectedName: string; temporaryBranch: string } | null {
+  const record = asRecord(value);
+  if (!record) return null;
+  const expectedName = typeof record.expectedName === "string" ? record.expectedName.trim().slice(0, 200) : "";
+  if (!expectedName) return null;
+  const temporaryBranch = typeof record.temporaryBranch === "string" ? record.temporaryBranch.trim().slice(0, 255) : "";
+  return { expectedName, temporaryBranch };
+}
+
 type PersistedChatState = {
   deferredChildNotes?: DeferredChildNote[];
   version: 1 | 2;
@@ -3509,6 +3602,8 @@ type PersistedChatState = {
   /** See SpawnLineageSessionFields.sideChatTurnsBehind. */
   sideChatTurnsBehind?: number;
   pendingTranscriptReplay?: string | null;
+  /** A fork's naming state until its first message (`PersistedForkNaming`). */
+  forkNaming?: PersistedForkNaming;
   /** Provider threads this chat left behind when it moved provider, by provider (`parkedProviderThreads.ts`). */
   parkedProviderThreads?: ParkedProviderThreads;
   /** A move back onto a kept thread that the next send must confirm before it sends only the missed turns. */
@@ -6769,6 +6864,21 @@ const CTO_TURN_START_WAIT_MS = 350;
 const CTO_MID_TASK_REPLY_MAX = 3;
 const CTO_INTERIM_REPLY_MAX_CHARS = 600;
 
+/** The lane a noteless fork made: named now, renamed once from the fork's first message. */
+type ForkLaneNaming = {
+  laneId: string;
+  /** The lane's name as the last automatic rename left it; any other name is a person's. */
+  expectedLaneName: string;
+  temporaryBranch: string;
+  avoidLaneNames: string[];
+  /** The kept turns' requests (`forkTitleContext`), without the source chat's title. */
+  context: string[];
+  /** Set by the first message; a provisional rename still running stops at its next check. */
+  refinementStarted: boolean;
+  /** The provisional rename while it runs. In memory only. */
+  inFlight?: Promise<unknown>;
+};
+
 type ManagedChatSession = {
   deferredChildNotes?: DeferredChildNote[];
   deliveringChildNote?: boolean;
@@ -7129,8 +7239,8 @@ type ManagedChatSession = {
   /**
    * What a fork inherited, for its first title: the source chat's title and
    * requests. A fork's own first message is usually a follow-up ("now do the
-   * same for mobile") that names nothing on its own. In memory only; a fork
-   * reloaded before its first title falls back to its own messages.
+   * same for mobile") that names nothing on its own. Saved with the fork's
+   * naming state (`forkNaming`) until its first message.
    */
   autoTitleInheritedContext?: string[];
   /**
@@ -7145,16 +7255,11 @@ type ManagedChatSession = {
    */
   handoffSourceTitleToIgnore?: string | null;
   /**
-   * Armed when a fork without an initial handoff note auto-created a new lane:
-   * the lane gets an immediate provisional name, then refines once on the
-   * forked chat's first user message if the user hasn't manually renamed it.
+   * Armed when a fork without a handoff note landed in a lane made for it: the
+   * lane gets a provisional name at once, then one rename from the chat's first
+   * message, unless a person renamed it meanwhile.
    */
-  pendingHandoffAutoLaneNaming?: {
-    laneId: string;
-    expectedLaneName: string;
-    temporaryBranch: string;
-    avoidLaneNames: string[];
-  } | null;
+  forkLaneNaming?: ForkLaneNaming | null;
   /** Monotonic guard for explicit metadata requests and later user edits. */
   sessionMetadataGenerationVersion: number;
   /** Revision of any persisted title write, including same-text user edits. */
@@ -10321,121 +10426,6 @@ const REJECTED_TITLES = new Set([
   "untitled thread", "untitled session", "placeholder", "none", "null", "undefined",
   "n a", "tbd"
 ]);
-
-const FORK_TITLE_CONTEXT_MAX_CHARS = 280;
-
-/**
- * Title-prompt lines for a fork: the source's title, its first request and the
- * last one before the fork point. The first names the subject; the last is
- * what the fork's own follow-up ("now do the same for mobile") refers to.
- */
-function forkTitleContext(
-  sourceTitle: string | null | undefined,
-  envelopes: readonly AgentChatEventEnvelope[],
-): string[] | undefined {
-  const requests = envelopes.flatMap(({ event }) => {
-    if (event.type !== "user_message") return [];
-    const text = (event.displayText ?? event.text).replace(/\s+/g, " ").trim();
-    return text.length ? [cutTextAtCodePoint(text, FORK_TITLE_CONTEXT_MAX_CHARS)] : [];
-  });
-  const first = requests[0];
-  const last = requests.length > 1 ? requests[requests.length - 1] : undefined;
-  const lines = [
-    sourceTitle?.trim() ? `Forked from chat: ${sourceTitle.trim()}` : null,
-    first ? `Earlier request: ${first}` : null,
-    last ? `Latest earlier request: ${last}` : null,
-  ].filter((line): line is string => line != null);
-  return lines.length ? lines : undefined;
-}
-
-const BRIEF_BOILERPLATE_LINES = new Set([
-  "continue the same daex work item from the previous chat.",
-  "no explicit summary was available, so rely on the transcript excerpt below.",
-  "continue from the preserved context and resolve the next open issue without restarting discovery.",
-  "chat handoff from previous session",
-]);
-
-function extractBriefSectionLines(brief: string, heading: string): string[] {
-  const lines = brief.split(/\r?\n/);
-  const wanted = heading.trim().toLowerCase();
-  let inSection = false;
-  const collected: string[] = [];
-  for (const rawLine of lines) {
-    const line = rawLine.trim();
-    if (!line) continue;
-    const headingMatch = line.match(/^#{1,6}\s+(.+)$/);
-    if (headingMatch) {
-      inSection = headingMatch[1]!.trim().toLowerCase() === wanted;
-      continue;
-    }
-    if (!inSection) continue;
-    const cleaned = line.replace(/^(?:[-*•>]+|\d+[.)])\s+/, "").trim();
-    if (!cleaned || BRIEF_BOILERPLATE_LINES.has(cleaned.toLowerCase())) continue;
-    collected.push(cutTextAtCodePoint(cleaned.replace(/\s+/g, " "), FORK_TITLE_CONTEXT_MAX_CHARS));
-    if (collected.length >= 3) break;
-  }
-  return collected;
-}
-
-function briefTitleContext(brief: string): string[] | undefined {
-  const goals = extractBriefSectionLines(brief, "Current goal");
-  const nextActions = extractBriefSectionLines(brief, "Next action or open issue");
-  const lines: string[] = [];
-  if (goals[0]) lines.push(`Handoff goal: ${goals[0]}`);
-  if (nextActions[0] && nextActions[0] !== goals[0]) lines.push(`Next action: ${nextActions[0]}`);
-  if (!lines.length) {
-    const fallbackLines = brief
-      .split(/\r?\n/)
-      .map((line) => line.trim())
-      .filter((line) => line.length > 0 && !line.startsWith("#"))
-      .map((line) => line.replace(/^(?:[-*•>]+|\d+[.)])\s+/, "").trim())
-      .filter((line) => line.length > 0 && !BRIEF_BOILERPLATE_LINES.has(line.toLowerCase()))
-      .slice(0, 2);
-    for (const line of fallbackLines) {
-      lines.push(`Handoff context: ${cutTextAtCodePoint(line.replace(/\s+/g, " "), FORK_TITLE_CONTEXT_MAX_CHARS)}`);
-    }
-  }
-  return lines.length ? lines : undefined;
-}
-
-function buildBriefAutoTitleSeed(brief: string, handoffNote: string | null): string | null {
-  const note = handoffNote?.trim();
-  if (note) return note;
-  const goals = extractBriefSectionLines(brief, "Current goal");
-  if (goals[0]) return goals[0];
-  const nextActions = extractBriefSectionLines(brief, "Next action or open issue");
-  if (nextActions[0]) return nextActions[0];
-  const firstMeaningful = brief
-    .split(/\r?\n/)
-    .map((line) => line.trim())
-    .filter((line) => line.length > 0 && !line.startsWith("#"))
-    .map((line) => line.replace(/^(?:[-*•>]+|\d+[.)])\s+/, "").trim())
-    .find((line) => line.length > 0 && !BRIEF_BOILERPLATE_LINES.has(line.toLowerCase()));
-  return firstMeaningful ? cutTextAtCodePoint(firstMeaningful.replace(/\s+/g, " "), FORK_TITLE_CONTEXT_MAX_CHARS) : null;
-}
-
-function buildHandoffLaneNamingPrompt(args: {
-  mode: "brief" | "fork";
-  brief?: string;
-  keptEnvelopes?: readonly AgentChatEventEnvelope[];
-  handoffNote: string | null;
-}): string {
-  const note = args.handoffNote?.trim() || null;
-  if (args.mode === "brief") {
-    const context = args.brief ? briefTitleContext(args.brief) ?? [] : [];
-    const parts = [
-      note,
-      context.length ? context.join("\n") : null,
-    ].filter((part): part is string => Boolean(part && part.trim().length));
-    return cutTextAtCodePoint(parts.join("\n\n"), 1200);
-  }
-  const context = args.keptEnvelopes ? forkTitleContext(null, args.keptEnvelopes) ?? [] : [];
-  const parts = [
-    note,
-    context.length ? context.join("\n") : null,
-  ].filter((part): part is string => Boolean(part && part.trim().length));
-  return cutTextAtCodePoint(parts.join("\n\n"), 1200);
-}
 
 type AutoTitleMode = "initial" | "complete" | "refine";
 
@@ -15193,11 +15183,6 @@ export function createAgentChatService(args: {
         return [];
       }
     });
-
-  /** Per-lane monotonic generation for handoff auto-lane naming so first-turn refinement supersedes fork-time provisional naming. */
-  const handoffAutoLaneNamingGeneration = new Map<string, number>();
-  /** In-flight auto-lane identity promises keyed by laneId so a superseding refinement waits cleanly for lock release. */
-  const inFlightAutoLaneNamingByLaneId = new Map<string, Promise<unknown>>();
 
   /** Sessions whose current turn stopped on the provider's missing sign-in. */
   const turnsBlockedOnSignIn = new Set<string>();
@@ -22548,10 +22533,7 @@ export function createAgentChatService(args: {
         : sourceEnvelopes,
       contextWindow,
       replayMaxCharsForProvider(targetProvider),
-      {
-        ...compactReplayOptions(managed.session.id),
-        ...(options?.differentLane ? { differentLane: true } : {}),
-      },
+      { ...compactReplayOptions(managed.session.id), differentLane: options?.differentLane },
     );
     managed.pendingTranscriptReplay = fit.text;
     // A whole-conversation replay supersedes any missed-turns check: the thread
@@ -23446,7 +23428,7 @@ export function createAgentChatService(args: {
       ?? summaryLines[0]
       ?? trimLine(sourceSession.title)
       ?? firstUserEntryText
-      ?? "Continue the same DAEX work item from the previous chat.";
+      ?? BRIEF_STOCK_LINES.goal;
     const preservedContext = uniqueNonEmpty([
       cutoffToEarlierTurn ? "This handoff was cut off at an earlier turn; later turns from the source chat were intentionally excluded." : null,
       trimLine(sourceSession.title) ? `Previous title: ${trimLine(sourceSession.title)}` : null,
@@ -23467,14 +23449,14 @@ export function createAgentChatService(args: {
     });
     const nextAction = trimLine(sourceSession.completion?.blockerDescription)
       ?? transcriptLines[transcriptLines.length - 1]
-      ?? "Continue from the preserved context and resolve the next open issue without restarting discovery.";
+      ?? BRIEF_STOCK_LINES.nextAction;
 
     return [
-      "## Current goal",
+      `## ${BRIEF_SECTION_HEADINGS.goal}`,
       `- ${goal}`,
       "",
-      "## Important decisions and preserved context",
-      ...(preservedContext.length ? preservedContext.map((line) => `- ${line}`) : ["- No explicit summary was available, so rely on the transcript excerpt below."]),
+      `## ${BRIEF_SECTION_HEADINGS.context}`,
+      ...(preservedContext.length ? preservedContext.map((line) => `- ${line}`) : [`- ${BRIEF_STOCK_LINES.noSummary}`]),
       ...(transcript.truncated
         ? ["- The transcript excerpt was shortened to fit the handoff brief; omitted text may contain additional context."]
         : []),
@@ -23489,10 +23471,10 @@ export function createAgentChatService(args: {
           ]
         : [],
       "",
-      "## Files, commands, and errors to preserve",
-      ...(fileCommandErrorLines.length ? fileCommandErrorLines.map((line) => `- ${line}`) : ["- No concrete file changes, commands, or errors were captured in the transcript tail."]),
+      `## ${BRIEF_SECTION_HEADINGS.artifacts}`,
+      ...(fileCommandErrorLines.length ? fileCommandErrorLines.map((line) => `- ${line}`) : [`- ${BRIEF_STOCK_LINES.noArtifacts}`]),
       "",
-      "## Next action or open issue",
+      `## ${BRIEF_SECTION_HEADINGS.nextAction}`,
       `- ${nextAction}`,
     ].flat().join("\n");
   };
@@ -23528,10 +23510,7 @@ export function createAgentChatService(args: {
       "You are DAEX's chat handoff assistant.",
       "Rewrite the source context into a compact Markdown handoff brief for another coding model.",
       "Return exactly these headings in this order:",
-      "## Current goal",
-      "## Important decisions and preserved context",
-      "## Files, commands, and errors to preserve",
-      "## Next action or open issue",
+      ...Object.values(BRIEF_SECTION_HEADINGS).map((heading) => `## ${heading}`),
       "Keep the brief concrete, factual, and concise. Do not invent missing details.",
       "If the transcript excerpt is marked incomplete, preserve that caveat in the brief.",
       args.cutoffToEarlierTurn
@@ -23608,7 +23587,7 @@ export function createAgentChatService(args: {
 
   const buildHandoffDisplayText = (handoffNote: string | null): string => {
     return [
-      "Chat handoff from previous session",
+      BRIEF_STOCK_LINES.displayHeader,
       handoffNote ? `User note: ${handoffNote}` : null,
     ].filter((line): line is string => line != null).join("\n\n");
   };
@@ -23938,6 +23917,96 @@ export function createAgentChatService(args: {
     managed.autoTitleInitialTurnDone = false;
   };
 
+  /**
+   * The chat's title is someone's to keep: a person's, the runtime's or an
+   * earlier stage's. A fork's provisional title is not; the first message
+   * may replace it.
+   */
+  const keepsCurrentTitle = (managed: ManagedChatSession): boolean =>
+    !managed.autoTitleForkProvisional
+    && hasCustomChatSessionTitle(sessionService.get(managed.session.id)?.title ?? null, managed.session.provider);
+
+  /** The helper models that may title this chat; never one the user hosts. */
+  const titleHelperModelIds = async (managed: ManagedChatSession): Promise<string[]> => {
+    const auth = await detectAuth();
+    const availableModels = await getAvailableRegistryModels(auth);
+    return sessionHelperModelIds({
+      helper: "title",
+      sessionId: managed.session.id,
+      availableModels,
+      provider: managed.session.provider,
+      sessionModelId: managed.session.modelId,
+      sessionModel: managed.session.model,
+    }).filter((modelId) => !runsOnSelfHostedModel(modelId));
+  };
+
+  /**
+   * Walks the title models until one writes a usable title. `shouldStop` is
+   * checked again after each answer, before the write: a write has side
+   * effects (session meta, runtime push), so a title that lost its claim
+   * while the model answered must stop here.
+   */
+  const runTitleModels = (
+    managed: ManagedChatSession,
+    options: {
+      candidateModelIds: readonly string[];
+      /** What the request named, for the meta-reply check. */
+      seed: string;
+      shouldStop: () => boolean;
+      buildRequest: (descriptor: ModelDescriptor) => { prompt: string; imagePaths?: string[] } | null;
+      onWritten?: (title: string, imagesSent: boolean) => void;
+      failureEvent: string;
+      failureFields?: Record<string, unknown>;
+    },
+  ) => runNamingAcrossProviders<string>([...options.candidateModelIds], {
+    shouldStop: options.shouldStop,
+    run: async (descriptor) => {
+      const request = options.buildRequest(descriptor);
+      if (!request) return null;
+      const result = await runSessionIntelligencePrompt({
+        cwd: managed.laneWorktreePath,
+        modelId: descriptor.id,
+        systemPrompt: AUTO_TITLE_SYSTEM_PROMPT,
+        prompt: request.prompt,
+        ...(request.imagePaths?.length ? { imagePaths: request.imagePaths } : {}),
+        taskType: "session_title",
+        providerAccount: sessionProviderAccount(managed),
+        forChat: managed,
+        helperTask: "session_title",
+      });
+      if (options.shouldStop()) return null;
+      // An answer about the request ("The user asked for only a title…")
+      // is no title: the next model gets its turn.
+      if (isNamingMetaReply(result.text, options.seed)) return null;
+      const written = setManagedSessionTitle(managed, result.text);
+      if (written) options.onWritten?.(written, Boolean(request.imagePaths?.length) && result.imagesSent === true);
+      return written;
+    },
+    onFailure: ({ descriptor, provider, providerLevelFailure, attemptCount, error }) => {
+      logger.warn(options.failureEvent, {
+        sessionId: managed.session.id,
+        ...options.failureFields,
+        modelId: descriptor.id,
+        provider,
+        providerLevelFailure,
+        attemptCount,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    },
+  });
+
+  /**
+   * A title from the request's own words when every model failed, held to
+   * the floor a model-written one meets: a lone word is not a better answer
+   * than the provider default.
+   */
+  const deterministicTitleFromText = (text: string): string | null => {
+    const stripped = stripAttachmentTokens(text).trim();
+    const title = stripped ? deriveDeterministicLaneTitleFromPrompt(stripped) : null;
+    if (!title || title === GENERIC_LANE_FALLBACK_TITLE || title.split(/\s+/u).filter(Boolean).length < 2) return null;
+    return title;
+  };
+
   const autoTitleSessionOnce = async (
     managed: ManagedChatSession,
     args: {
@@ -24030,8 +24099,7 @@ export function createAgentChatService(args: {
           clearSpeculativeBlind();
           return;
         }
-        const liveTitle = sessionService.get(managed.session.id)?.title ?? null;
-        if (!managed.autoTitleForkProvisional && hasCustomChatSessionTitle(liveTitle, managed.session.provider)) {
+        if (keepsCurrentTitle(managed)) {
           clearSpeculativeBlind();
           return;
         }
@@ -24046,7 +24114,7 @@ export function createAgentChatService(args: {
     }
     const titleAfterWait = sessionService.get(managed.session.id)?.title ?? null;
     const refiningOwnTitle = args.mode === "refine" && managed.autoTitleStage === "initial";
-    if (!refiningOwnTitle && !managed.autoTitleForkProvisional && hasCustomChatSessionTitle(titleAfterWait, managed.session.provider)) {
+    if (!refiningOwnTitle && keepsCurrentTitle(managed)) {
       clearSpeculativeBlind();
       return;
     }
@@ -24066,17 +24134,8 @@ export function createAgentChatService(args: {
       return;
     }
 
-    const auth = await detectAuth();
-    const availableModels = await getAvailableRegistryModels(auth);
     // No self-hosted model: a chat on one keeps the title from its words.
-    const candidateModelIds = sessionHelperModelIds({
-      helper: "title",
-      sessionId: managed.session.id,
-      availableModels,
-      provider: managed.session.provider,
-      sessionModelId: managed.session.modelId,
-      sessionModel: managed.session.model,
-    }).filter((modelId) => !runsOnSelfHostedModel(modelId));
+    const candidateModelIds = await titleHelperModelIds(managed);
     // A provider with no cheaper model than the chat's own names the chat
     // once: a refine would run the chat's model a second time.
     // Exceptions: a title written from a short prompt, or one written blind to
@@ -24120,51 +24179,30 @@ export function createAgentChatService(args: {
       // so the next candidate still gets a turn — a working model beats a slug.
       // An empty candidate list is a no-op walk and falls through to deterministic.
       let adoptedWithImages = false;
-      const { result: adopted, attemptCount, lastFailure } = await runNamingAcrossProviders<string>(candidateModelIds, {
-          shouldStop: () => sessionIsManuallyNamed(managed) || managed.runtimeTitleAdopted,
-          run: async (descriptor) => {
-            const sendImages = initialImages.length > 0 && providerTaskSupportsImages(descriptor);
-            if (initialImages.length > 0 && !sendImages && !sanitizedSeed) return null;
-            const titleContext = sendImages
-              ? [...baseTitleContext, "Attached images are primary context for visual and UI requests."]
-              : baseTitleContext;
-            const result = await runSessionIntelligencePrompt({
-              cwd: managed.laneWorktreePath,
-              modelId: descriptor.id,
-              systemPrompt: AUTO_TITLE_SYSTEM_PROMPT,
-              prompt: [
-                autoTitleInstruction(args.mode, Boolean(managed.autoTitleInheritedContext?.length)),
-                titleContext.join("\n"),
-              ].join("\n\n"),
-              ...(sendImages ? { imagePaths: initialImages } : {}),
-              taskType: "session_title",
-              providerAccount: sessionProviderAccount(managed),
-              forChat: managed,
-              helperTask: "session_title",
-            });
-            // Guard BEFORE the write: setManagedSessionTitle has side effects
-            // (session meta, runtime push), so a manual rename that landed while
-            // this request was in flight must stop it here, not after.
-            if (sessionIsManuallyNamed(managed) || managed.runtimeTitleAdopted) return null;
-            // An answer about the request ("The user asked for only a title…")
-            // is no title: the next model gets its turn.
-            if (isNamingMetaReply(result.text, seed)) return null;
-            const written = setManagedSessionTitle(managed, result.text);
-            if (written) adoptedWithImages = sendImages && result.imagesSent === true;
-            return written;
-          },
-          onFailure: ({ descriptor, provider, providerLevelFailure, attemptCount: currentAttempt, error }) => {
-            logger.warn("agent_chat.auto_title_failed", {
-              sessionId: managed.session.id,
-              stage,
-              modelId: descriptor.id,
-              provider,
-              providerLevelFailure,
-              attemptCount: currentAttempt,
-              error: error instanceof Error ? error.message : String(error),
-            });
-          },
-        });
+      const { result: adopted, attemptCount, lastFailure } = await runTitleModels(managed, {
+        candidateModelIds,
+        seed,
+        shouldStop: () => sessionIsManuallyNamed(managed) || managed.runtimeTitleAdopted,
+        buildRequest: (descriptor) => {
+          const sendImages = initialImages.length > 0 && providerTaskSupportsImages(descriptor);
+          if (initialImages.length > 0 && !sendImages && !sanitizedSeed) return null;
+          const titleContext = sendImages
+            ? [...baseTitleContext, "Attached images are primary context for visual and UI requests."]
+            : baseTitleContext;
+          return {
+            prompt: [
+              autoTitleInstruction(args.mode, Boolean(managed.autoTitleInheritedContext?.length)),
+              titleContext.join("\n"),
+            ].join("\n\n"),
+            ...(sendImages ? { imagePaths: initialImages } : {}),
+          };
+        },
+        onWritten: (_title, imagesSent) => {
+          adoptedWithImages = imagesSent;
+        },
+        failureEvent: "agent_chat.auto_title_failed",
+        failureFields: { stage },
+      });
       if (adopted) {
         managed.handoffSourceTitleToIgnore = null;
         logger.info("agent_chat.auto_title_generated", {
@@ -24215,12 +24253,9 @@ export function createAgentChatService(args: {
       if (sessionIsManuallyNamed(managed) || managed.runtimeTitleAdopted) return;
       // Only rescue a still-default (or provisional fork) title — never downgrade
       // a title an earlier stage already generated.
-      const titleNow = sessionService.get(managed.session.id)?.title ?? null;
-      if (!managed.autoTitleForkProvisional && hasCustomChatSessionTitle(titleNow, managed.session.provider)) return;
-      const deterministic = strippedSeedText ? deriveDeterministicLaneTitleFromPrompt(strippedSeedText) : null;
-      // Hold the deterministic title to the same floor as a model-written one:
-      // a lone word is not a better answer than the provider default.
-      if (!deterministic || deterministic === GENERIC_LANE_FALLBACK_TITLE || deterministic.split(/\s+/u).filter(Boolean).length < 2) {
+      if (keepsCurrentTitle(managed)) return;
+      const deterministic = deterministicTitleFromText(strippedSeedText);
+      if (!deterministic) {
         if (stage === "initial" && initialImages.length) {
           finishAutoTitleStage({ blindToImages: true });
         }
@@ -24275,6 +24310,8 @@ export function createAgentChatService(args: {
     managed: ManagedChatSession,
     keptEnvelopes: readonly AgentChatEventEnvelope[],
   ): Promise<void> => {
+    // The first message (`autoTitleSeed`), the runtime and a person all beat
+    // a provisional title, however late its model answers.
     const shouldAbort = (): boolean =>
       managed.deleted
       || sessionIsManuallyNamed(managed)
@@ -24289,65 +24326,29 @@ export function createAgentChatService(args: {
       .reverse()
       .map(({ event }) => (event.type === "user_message" ? (event.displayText ?? event.text).replace(/\s+/g, " ").trim() : ""))
       .find((text) => text.length > 0) ?? "";
+    const markProvisional = (): void => {
+      managed.autoTitleForkProvisional = true;
+      persistChatState(managed);
+    };
 
     try {
-      const auth = await detectAuth();
+      const candidateModelIds = await titleHelperModelIds(managed);
       if (shouldAbort()) return;
-      const availableModels = await getAvailableRegistryModels(auth);
-      if (shouldAbort()) return;
-      const candidateModelIds = sessionHelperModelIds({
-        helper: "title",
-        sessionId: managed.session.id,
-        availableModels,
-        provider: managed.session.provider,
-        sessionModelId: managed.session.modelId,
-        sessionModel: managed.session.model,
-      }).filter((modelId) => !runsOnSelfHostedModel(modelId));
-
-      const { result: adopted } = await runNamingAcrossProviders<string>(candidateModelIds, {
+      const prompt = [
+        "Write a concise title for this newly forked coding chat based on the conversation carried into it.",
+        contextLines.join("\n"),
+      ].join("\n\n");
+      const { result: adopted } = await runTitleModels(managed, {
+        candidateModelIds,
+        seed: latestKeptRequest,
         shouldStop: shouldAbort,
-        run: async (descriptor) => {
-          const response = await runSessionIntelligencePrompt({
-            cwd: managed.laneWorktreePath,
-            modelId: descriptor.id,
-            systemPrompt: AUTO_TITLE_SYSTEM_PROMPT,
-            prompt: [
-              "Write a concise title for this newly forked coding chat based on the conversation carried into it.",
-              contextLines.join("\n"),
-            ].join("\n\n"),
-            taskType: "session_title",
-            providerAccount: sessionProviderAccount(managed),
-            forChat: managed,
-            helperTask: "session_title",
-          });
-          if (shouldAbort()) return null;
-          if (isNamingMetaReply(response.text, latestKeptRequest)) return null;
-          const written = setManagedSessionTitle(managed, response.text);
-          if (written) managed.autoTitleForkProvisional = true;
-          return written;
-        },
-        onFailure: ({ descriptor, provider, providerLevelFailure, attemptCount, error }) => {
-          logger.warn("agent_chat.auto_title_fork_provisional_failed", {
-            sessionId: managed.session.id,
-            modelId: descriptor.id,
-            provider,
-            providerLevelFailure,
-            attemptCount,
-            error: error instanceof Error ? error.message : String(error),
-          });
-        },
+        buildRequest: () => ({ prompt }),
+        onWritten: markProvisional,
+        failureEvent: "agent_chat.auto_title_fork_provisional_failed",
       });
-      if (adopted || shouldAbort()) return;
-      const titleNow = sessionService.get(managed.session.id)?.title ?? null;
-      if (hasCustomChatSessionTitle(titleNow, managed.session.provider)) return;
-      const deterministic = latestKeptRequest
-        ? deriveDeterministicLaneTitleFromPrompt(stripAttachmentTokens(latestKeptRequest).trim())
-        : null;
-      if (!deterministic || deterministic === GENERIC_LANE_FALLBACK_TITLE || deterministic.split(/\s+/u).filter(Boolean).length < 2) {
-        return;
-      }
-      const written = setManagedSessionTitle(managed, deterministic);
-      if (written) managed.autoTitleForkProvisional = true;
+      if (adopted || shouldAbort() || keepsCurrentTitle(managed)) return;
+      const deterministic = deterministicTitleFromText(latestKeptRequest);
+      if (deterministic && setManagedSessionTitle(managed, deterministic)) markProvisional();
     } catch (error) {
       logger.warn("agent_chat.auto_title_fork_provisional_failed", {
         sessionId: managed.session.id,
@@ -25493,18 +25494,24 @@ export function createAgentChatService(args: {
 
   // Helper models for branch-variable Auto-fill when no chat names one live in `helperModelSelection.ts`.
 
-  const generateAutoLaneIdentityInternal = async (
+  /**
+   * Names a lane from a prompt and applies it. Private: `providerAccount`
+   * carries a chat's account (its env included) into the naming call, so only
+   * this service's own callers may pass it; RPC reaches `generateAutoLaneIdentity`.
+   * `shouldStop` lets a later rename supersede this one up to the mutation.
+   */
+  const runAutoLaneIdentity = async (
     args: AgentChatSuggestLaneNameArgs,
-    internalOptions?: {
+    options: {
       providerAccount?: ReturnType<typeof sessionProviderAccount>;
-      generation?: number;
-    },
+      shouldStop?: () => boolean;
+    } = {},
   ): Promise<AutoLaneIdentitySuggestion> => {
     const prompt = String(args.prompt ?? "").trim();
     const requestedModelId = String(args.modelId ?? "").trim();
     const chatModelId = String(args.chatModelId ?? "").trim();
     const sourceLaneId = String(args.laneId ?? "").trim();
-    const startGeneration = internalOptions?.generation ?? (handoffAutoLaneNamingGeneration.get(sourceLaneId) ?? 0);
+    const shouldStop = options.shouldStop ?? (() => false);
     const fallback = deriveDeterministicAutoLaneIdentity(prompt);
     const expectedLaneName = String(args.fallbackName ?? fallback.laneTitle).trim() || fallback.laneTitle;
     const temporaryBranch = String(args.temporaryBranch ?? "").trim();
@@ -25519,12 +25526,14 @@ export function createAgentChatService(args: {
           .filter((lane) => lane.id !== sourceLaneId)
           .map((lane) => lane.name.trim())
           .filter(Boolean);
-      } catch {
-        activeOtherLaneNames = [];
+      } catch (error) {
+        logger.warn("agent_chat.auto_lane_identity_lane_list_failed", {
+          laneId: sourceLaneId,
+          error: error instanceof Error ? error.message : String(error),
+        });
       }
     }
     const avoidLaneNames = Array.from(new Set([...explicitAvoid, ...activeOtherLaneNames]));
-    const avoidLower = new Set(avoidLaneNames.map((entry) => entry.toLowerCase()));
     let identity = fallback;
     let source: "ai" | "deterministic" = "deterministic";
     let selectedModelId: string | null = null;
@@ -25595,7 +25604,7 @@ export function createAgentChatService(args: {
           sessionModelId: chatModelId,
           sessionModel: requestedModelId,
         });
-        const namingAccount = internalOptions?.providerAccount ?? newChatProviderAccount(args.provider);
+        const namingAccount = options.providerAccount ?? newChatProviderAccount(args.provider);
         const avoidPromptSuffix = avoidLaneNames.length
           ? `\n\nExisting lane names to avoid (choose a fresh, distinct name — never repeat or copy these): ${avoidLaneNames.slice(0, 12).join(", ")}`
           : "";
@@ -25607,7 +25616,7 @@ export function createAgentChatService(args: {
             identity: { laneTitle: string; branchFragment: string };
             branchVars: Record<string, string>;
           }>(candidateModelIds, {
-            shouldStop: () => (handoffAutoLaneNamingGeneration.get(sourceLaneId) ?? 0) !== startGeneration,
+            shouldStop,
             run: async (descriptor) => {
               const sendImages = imagePaths.length > 0 && providerTaskSupportsImages(descriptor);
               if (!sendImages && !strippedPromptText) return null;
@@ -25663,15 +25672,15 @@ export function createAgentChatService(args: {
       });
     }
 
-    if (avoidLower.size > 0 && avoidLower.has(identity.laneTitle.trim().toLowerCase())) {
-      const distinctTitle = ensureDistinctLaneName(identity.laneTitle, avoidLaneNames);
+    const distinctTitle = ensureDistinctLaneName(identity.laneTitle, avoidLaneNames);
+    if (distinctTitle !== identity.laneTitle) {
       identity = {
         laneTitle: distinctTitle,
         branchFragment: branchFragmentFromLaneTitle(distinctTitle),
       };
     }
 
-    if ((handoffAutoLaneNamingGeneration.get(sourceLaneId) ?? 0) !== startGeneration) {
+    if (shouldStop()) {
       return {
         ...identity,
         source,
@@ -25699,18 +25708,6 @@ export function createAgentChatService(args: {
         branchRef: temporaryBranch,
         reason: "lane_identity_mutation_unavailable",
       };
-    if (mutation.laneRenameOutcome === "renamed" || mutation.branchRenameOutcome === "renamed") {
-      for (const session of managedSessions.values()) {
-        const pending = session.pendingHandoffAutoLaneNaming;
-        if (!pending || pending.laneId !== sourceLaneId) continue;
-        if (mutation.laneRenameOutcome === "renamed" && pending.expectedLaneName === expectedLaneName) {
-          pending.expectedLaneName = identity.laneTitle;
-        }
-        if (mutation.branchRenameOutcome === "renamed" && mutation.branchRef) {
-          pending.temporaryBranch = mutation.branchRef;
-        }
-      }
-    }
     logger.info("agent_chat.auto_lane_identity_completed", {
       laneId: sourceLaneId,
       temporaryBranch,
@@ -25731,24 +25728,100 @@ export function createAgentChatService(args: {
     return { ...identity, source, ...mutation };
   };
 
-  const generateAutoLaneIdentity = async (
-    args: AgentChatSuggestLaneNameArgs,
-    internalOptions?: {
-      providerAccount?: ReturnType<typeof sessionProviderAccount>;
-      generation?: number;
-    },
-  ): Promise<AutoLaneIdentitySuggestion> => {
-    const laneId = String(args.laneId ?? "").trim();
-    const run = generateAutoLaneIdentityInternal(args, internalOptions);
-    if (!laneId) return run;
-    inFlightAutoLaneNamingByLaneId.set(laneId, run);
-    try {
-      return await run;
-    } finally {
-      if (inFlightAutoLaneNamingByLaneId.get(laneId) === run) {
-        inFlightAutoLaneNamingByLaneId.delete(laneId);
-      }
+  /** The naming record of the lane a noteless fork made, if a chat here holds one. */
+  const findForkLaneNaming = (laneId: string): ForkLaneNaming | null => {
+    if (!laneId) return null;
+    for (const managed of managedSessions.values()) {
+      if (managed.forkLaneNaming?.laneId === laneId && !managed.deleted) return managed.forkLaneNaming;
     }
+    return null;
+  };
+
+  const forkLaneNamingOwner = (record: ForkLaneNaming): ManagedChatSession | null => {
+    for (const managed of managedSessions.values()) {
+      if (managed.forkLaneNaming === record) return managed;
+    }
+    return null;
+  };
+
+  /**
+   * Lane naming for callers outside this service (renderer, RPC). It takes
+   * the request only: no account, env or stop hook reaches it from outside.
+   * A fork's lane is named here once, provisionally; the fork's first message
+   * supersedes it (`startForkLaneRefinement`).
+   */
+  const generateAutoLaneIdentity = async (args: AgentChatSuggestLaneNameArgs): Promise<AutoLaneIdentitySuggestion> => {
+    const record = findForkLaneNaming(String(args?.laneId ?? "").trim());
+    if (!record) return runAutoLaneIdentity(args);
+    if (record.refinementStarted) {
+      const fallback = deriveDeterministicAutoLaneIdentity(String(args.prompt ?? "").trim());
+      return {
+        ...fallback,
+        source: "deterministic",
+        laneRenameOutcome: "skipped",
+        branchRenameOutcome: "skipped",
+        branchRef: String(args.temporaryBranch ?? "").trim(),
+        reason: "superseded",
+      };
+    }
+    const task = (async () => {
+      const result = await runAutoLaneIdentity(args, { shouldStop: () => record.refinementStarted });
+      // Set before `inFlight` settles, so the first message's rename expects
+      // this name rather than taking it for a person's.
+      if (result.laneRenameOutcome === "renamed") {
+        record.expectedLaneName = result.laneTitle;
+        const owner = forkLaneNamingOwner(record);
+        if (owner) persistChatState(owner);
+      }
+      return result;
+    })();
+    record.inFlight = task;
+    try {
+      return await task;
+    } finally {
+      if (record.inFlight === task) record.inFlight = undefined;
+    }
+  };
+
+  /**
+   * The fork's first message renames the lane its fork made, once: from that
+   * message and the kept turns, never the source chat's title. Waits for a
+   * provisional rename still running, then expects the name it left; a
+   * person's rename meanwhile wins (`applyAutoLaneIdentity` checks the name).
+   */
+  const startForkLaneRefinement = (managed: ManagedChatSession, seed: string): void => {
+    const record = managed.forkLaneNaming;
+    if (!record || record.refinementStarted) return;
+    record.refinementStarted = true;
+    const prompt = buildHandoffLaneNamingPrompt(seed, record.context);
+    const modelIdForNaming = managed.session.modelId ?? managed.session.model;
+    void (async () => {
+      try {
+        await record.inFlight?.catch(() => undefined);
+        if (managed.deleted || !prompt) return;
+        await runAutoLaneIdentity({
+          laneId: record.laneId,
+          prompt,
+          modelId: modelIdForNaming,
+          chatModelId: modelIdForNaming,
+          provider: managed.session.provider,
+          fallbackName: record.expectedLaneName,
+          temporaryBranch: record.temporaryBranch,
+          avoidLaneNames: record.avoidLaneNames,
+        }, { providerAccount: sessionProviderAccount(managed) });
+      } catch (error) {
+        logger.warn("agent_chat.fork_first_turn_lane_naming_failed", {
+          sessionId: managed.session.id,
+          laneId: record.laneId,
+          error: error instanceof Error ? error.message : String(error),
+        });
+      } finally {
+        if (managed.forkLaneNaming === record) {
+          managed.forkLaneNaming = null;
+          if (!managed.deleted) persistChatState(managed);
+        }
+      }
+    })();
   };
 
   /**
@@ -27011,6 +27084,11 @@ export function createAgentChatService(args: {
         ? managed.pendingTranscriptReplay
         : null,
       pendingRestartNote: managed.pendingRestartNote?.trim() ? managed.pendingRestartNote : null,
+      // Live state only, so the first message's save drops it.
+      ...(() => {
+        const forkNaming = persistedForkNamingOf(managed);
+        return forkNaming ? { forkNaming } : {};
+      })(),
       ...(managed.parkedProviderThreads && Object.keys(managed.parkedProviderThreads).length
         ? { parkedProviderThreads: managed.parkedProviderThreads }
         : {}),
@@ -27709,6 +27787,10 @@ export function createAgentChatService(args: {
         ...(typeof record.pendingRestartNote === "string" && record.pendingRestartNote.trim()
           ? { pendingRestartNote: record.pendingRestartNote }
           : {}),
+        ...(() => {
+          const forkNaming = normalizePersistedForkNaming(record.forkNaming);
+          return forkNaming ? { forkNaming } : {};
+        })(),
         // Kept provider threads and an unconfirmed resume of one; each entry is
         // checked again before use (`parkedProviderThreads.ts`).
         ...(() => {
@@ -38582,6 +38664,25 @@ export function createAgentChatService(args: {
     }
     if (typeof persisted?.pendingRestartNote === "string" && persisted.pendingRestartNote.trim()) {
       managed.pendingRestartNote = persisted.pendingRestartNote;
+    }
+    const forkNaming = persisted?.forkNaming;
+    if (forkNaming) {
+      // A saved provisional title is still the fork's to replace: the first
+      // message names the chat, as it would have without the restart.
+      if (forkNaming.provisionalTitle) {
+        managed.autoTitleForkProvisional = true;
+        managed.autoTitleStage = "none";
+      }
+      if (forkNaming.sourceTitleToIgnore) managed.handoffSourceTitleToIgnore = forkNaming.sourceTitleToIgnore;
+      if (forkNaming.inheritedContext?.length) managed.autoTitleInheritedContext = [...forkNaming.inheritedContext];
+      if (forkNaming.lane) {
+        managed.forkLaneNaming = {
+          ...forkNaming.lane,
+          avoidLaneNames: [...forkNaming.lane.avoidLaneNames],
+          context: [...forkNaming.lane.context],
+          refinementStarted: false,
+        };
+      }
     }
     managed.parkedProviderThreads = normalizeParkedProviderThreads(persisted?.parkedProviderThreads);
     // Kept even with nothing staged: a resumed thread that missed no turns
@@ -66451,7 +66552,7 @@ export function createAgentChatService(args: {
       } catch {
         laneCwd = null;
       }
-      const imported = await importExternalChatSession({
+      const imported = await importExternalChatSessionWithOptions({
         provider: context.provider,
         externalSessionId: context.conversationId,
         laneId: targetLaneId,
@@ -66460,7 +66561,7 @@ export function createAgentChatService(args: {
         model: targetDescriptor.id,
         title: sourceTitle,
         ...(context.model ? { sourceModel: context.model } : {}),
-      }, undefined, cliTargetLaneChanged ? { forceReplay: true, differentLane: true } : undefined);
+      }, undefined, { forceReplay: cliTargetLaneChanged, differentLane: cliTargetLaneChanged });
       // The import creates the chat with the project's defaults. An agent may
       // not start a chat with more access than its own, so cap it before
       // anything (the handoff note) runs in it, as chat creation does.
@@ -66472,9 +66573,7 @@ export function createAgentChatService(args: {
       if (handoffNote) {
         await sendMessage({ sessionId: imported.chatSessionId, text: handoffNote, displayText: handoffNote }, { awaitDispatch: true });
       }
-      const laneNamingPrompt = [handoffNote, sourceTitle !== cliName ? sourceTitle : null]
-        .filter((part): part is string => Boolean(part && part.trim().length))
-        .join("\n\n");
+      const laneNamingPrompt = buildHandoffLaneNamingPrompt(handoffNote, sourceTitle !== cliName ? [sourceTitle] : null);
       return {
         session: ensureManagedSession(imported.chatSessionId).session,
         usedFallbackSummary: false,
@@ -66505,9 +66604,10 @@ export function createAgentChatService(args: {
       surface: "work",
     });
     const createdManaged = ensureManagedSession(created.id);
-    const goal = !handoffNote ? row.goal?.trim() || null : null;
+    const goal = row.goal?.trim() || null;
     if (goal) sessionService.updateMeta({ sessionId: created.id, goal });
-    createdManaged.autoTitleInheritedContext = briefTitleContext(brief);
+    const briefContext = briefTitleContext(brief);
+    createdManaged.autoTitleInheritedContext = briefContext;
     await sendMessage({
       sessionId: created.id,
       text: buildHandoffPrompt(brief, handoffNote, { differentLane: cliTargetLaneChanged }),
@@ -66518,7 +66618,7 @@ export function createAgentChatService(args: {
       awaitDispatch: true,
       autoTitleSeedOverride: buildBriefAutoTitleSeed(brief, handoffNote),
     });
-    const laneNamingPrompt = buildHandoffLaneNamingPrompt({ mode: "brief", brief, handoffNote });
+    const laneNamingPrompt = buildHandoffLaneNamingPrompt(handoffNote, briefContext);
     markFeatureFound("handoff");
     return {
       session: createdManaged.session,
@@ -66795,10 +66895,7 @@ export function createAgentChatService(args: {
           : savedHistory ?? readTranscriptEnvelopes(managed, { includeBuffered: true }),
         targetDescriptor.contextWindow,
         replayMaxCharsForProvider(targetProvider),
-        {
-          ...compactReplayOptions(sourceId),
-          ...(forkIntoDifferentLane ? { differentLane: true } : {}),
-        },
+        { ...compactReplayOptions(sourceId), differentLane: forkIntoDifferentLane },
       )
       : null;
     if (ended && replayFit?.turnCount === 0) throw new Error("No saved conversation to fork.");
@@ -66899,7 +66996,9 @@ export function createAgentChatService(args: {
         stageCursorSdkForkContinuity(managed, createdManaged);
       }
     }
-    const inheritedGoal = forkFromEarlierTurn || handoffNote
+    // The source's goal follows the work, note or not; a cut at an earlier
+    // turn drops it, since it may describe the turns left behind.
+    const inheritedGoal = forkFromEarlierTurn
       ? null
       : trimLine(sourceSession.goal)
         ?? trimLine(sourceSession.summary)
@@ -66936,7 +67035,7 @@ export function createAgentChatService(args: {
       }
     }
 
-    let keptEnvelopesForNaming: AgentChatEventEnvelope[] | undefined;
+    let keptEnvelopesForNaming: AgentChatEventEnvelope[] = [];
     if (handoffMode === "fork") {
       // One cut, shared with the replay above, so the copied history and what
       // the new agent reads are always the same turns.
@@ -66965,6 +67064,7 @@ export function createAgentChatService(args: {
         !forkFromEarlierTurn && sourceHasCustomTitle ? sourceSession.title : null,
         keptEnvelopes,
       );
+      persistChatState(createdManaged);
     } else {
       createdManaged.autoTitleInheritedContext = briefTitleContext(brief);
     }
@@ -67000,18 +67100,24 @@ export function createAgentChatService(args: {
       });
     }
 
-    if (handoffMode === "fork" && !handoffNote && args.autoNamedTargetLane === true && targetLaneChanged) {
-      const expectedLaneName = args.targetLaneExpectedName?.trim() || targetLaneSummaryForNaming?.name?.trim() || "";
-      const temporaryBranch = args.targetLaneTemporaryBranch?.trim() || targetLaneSummaryForNaming?.branchRef?.trim() || "";
-      if (expectedLaneName) {
-        const sourceLaneName = (await laneService.getSummary(sourceLaneId, { includeStatus: false }).catch(() => null))?.name?.trim() || null;
-        createdManaged.pendingHandoffAutoLaneNaming = {
-          laneId: targetLaneId,
-          expectedLaneName,
-          temporaryBranch,
-          avoidLaneNames: sourceLaneName ? [sourceLaneName] : [],
-        };
-      }
+    const autoNamedTargetLane = targetLaneChanged ? parseAutoNamedTargetLane(args.autoNamedTargetLane) : null;
+    if (handoffMode === "fork" && !handoffNote && autoNamedTargetLane) {
+      const sourceLaneName = (await laneService.getSummary(sourceLaneId, { includeStatus: false }).catch((error: unknown) => {
+        logger.warn("agent_chat.fork_lane_naming_source_lane_unavailable", {
+          laneId: sourceLaneId,
+          error: error instanceof Error ? error.message : String(error),
+        });
+        return null;
+      }))?.name?.trim() || null;
+      createdManaged.forkLaneNaming = {
+        laneId: targetLaneId,
+        expectedLaneName: autoNamedTargetLane.expectedName,
+        temporaryBranch: autoNamedTargetLane.temporaryBranch || targetLaneSummaryForNaming?.branchRef?.trim() || "",
+        avoidLaneNames: sourceLaneName ? [sourceLaneName] : [],
+        context: forkTitleContext(null, keptEnvelopesForNaming) ?? [],
+        refinementStarted: false,
+      };
+      persistChatState(createdManaged);
     }
 
     if (handoffMode === "brief" || handoffNote) {
@@ -67031,15 +67137,14 @@ export function createAgentChatService(args: {
           ? { autoTitleSeedOverride: buildBriefAutoTitleSeed(brief, handoffNote) }
           : {}),
       });
-    } else if (handoffMode === "fork" && keptEnvelopesForNaming?.length) {
+    } else if (handoffMode === "fork" && keptEnvelopesForNaming.length) {
       void maybeAutoTitleForkProvisional(createdManaged, keptEnvelopesForNaming);
     }
 
-    const laneNamingPrompt = buildHandoffLaneNamingPrompt({
-      mode: handoffMode,
-      ...(handoffMode === "brief" ? { brief } : { keptEnvelopes: keptEnvelopesForNaming }),
+    const laneNamingPrompt = buildHandoffLaneNamingPrompt(
       handoffNote,
-    });
+      handoffMode === "brief" ? briefTitleContext(brief) : forkTitleContext(null, keptEnvelopesForNaming),
+    );
 
     // The new chat exists and its history is in place, whether it replayed the
     // transcript or forked the provider's own thread.
@@ -71900,7 +72005,7 @@ export function createAgentChatService(args: {
         seeded,
         options.targetDescriptor.contextWindow,
         options.targetProvider,
-        { foreignSequences: true, ...(options.differentLane ? { differentLane: true } : {}) },
+        { foreignSequences: true, differentLane: options.differentLane },
       );
       persistChatState(managed);
       return await persistedImportedChatResult(managed, options.targetProvider, externalSessionId, replayFork);
@@ -72093,7 +72198,12 @@ export function createAgentChatService(args: {
     }
   };
 
-  const importExternalChatSession = async (
+  /**
+   * `internalOptions` is this service's own (a CLI fork into another lane
+   * forces a replay); the exported `importExternalChatSession` keeps it
+   * out of reach of RPC callers.
+   */
+  const importExternalChatSessionWithOptions = async (
     args: AgentChatImportExternalSessionArgs,
     reopen?: ImportReopenSource,
     internalOptions?: { forceReplay?: boolean; differentLane?: boolean },
@@ -72176,7 +72286,7 @@ export function createAgentChatService(args: {
           targetDescriptor: effectiveDescriptor!,
           laneWorktreePath: launchContext.laneWorktreePath,
           importedAt,
-          ...(internalOptions?.differentLane ? { differentLane: true } : {}),
+          differentLane: internalOptions?.differentLane,
         }, reopen);
       }
       if (provider === "claude") {
@@ -72215,9 +72325,14 @@ export function createAgentChatService(args: {
       targetDescriptor: replayDescriptor,
       laneWorktreePath: launchContext.laneWorktreePath,
       importedAt,
-      ...(internalOptions?.differentLane ? { differentLane: true } : {}),
+      differentLane: internalOptions?.differentLane,
     }, reopen);
   };
+
+  const importExternalChatSession = (
+    args: AgentChatImportExternalSessionArgs,
+    reopen?: ImportReopenSource,
+  ): Promise<AgentChatImportExternalSessionResult> => importExternalChatSessionWithOptions(args, reopen);
 
   const materializePastedTextPrompt = async <T extends {
     sessionId: string;
@@ -72772,42 +72887,7 @@ export function createAgentChatService(args: {
         latestUserText: autoTitleSeed ?? "",
         ...(titleImagePaths.length ? { imagePaths: titleImagePaths } : {}),
       });
-      if (managed.pendingHandoffAutoLaneNaming && cleanAutoTitleSeed) {
-        const pendingLane = managed.pendingHandoffAutoLaneNaming;
-        managed.pendingHandoffAutoLaneNaming = null;
-        const nextGeneration = (handoffAutoLaneNamingGeneration.get(pendingLane.laneId) ?? 0) + 1;
-        handoffAutoLaneNamingGeneration.set(pendingLane.laneId, nextGeneration);
-        const priorInFlight = inFlightAutoLaneNamingByLaneId.get(pendingLane.laneId);
-        const laneNamingPrompt = [
-          cleanAutoTitleSeed,
-          managed.autoTitleInheritedContext?.length ? managed.autoTitleInheritedContext.join("\n") : null,
-        ].filter((part): part is string => Boolean(part && part.trim().length)).join("\n\n");
-        const modelIdForNaming = managed.session.modelId ?? managed.session.model;
-        void (async () => {
-          if (priorInFlight) await priorInFlight.catch(() => undefined);
-          if (managed.deleted) return;
-          if ((handoffAutoLaneNamingGeneration.get(pendingLane.laneId) ?? 0) !== nextGeneration) return;
-          await generateAutoLaneIdentity({
-            laneId: pendingLane.laneId,
-            prompt: laneNamingPrompt,
-            modelId: modelIdForNaming,
-            chatModelId: modelIdForNaming,
-            provider: managed.session.provider,
-            fallbackName: pendingLane.expectedLaneName,
-            temporaryBranch: pendingLane.temporaryBranch,
-            avoidLaneNames: pendingLane.avoidLaneNames,
-          }, {
-            providerAccount: sessionProviderAccount(managed),
-            generation: nextGeneration,
-          }).catch((error: unknown) => {
-            logger.warn("agent_chat.fork_first_turn_lane_naming_failed", {
-              sessionId: managed.session.id,
-              laneId: pendingLane.laneId,
-              error: error instanceof Error ? error.message : String(error),
-            });
-          });
-        })();
-      }
+      startForkLaneRefinement(managed, cleanAutoTitleSeed);
     } else if (
       managed.autoTitleShortSeed
       && autoTitleSeed

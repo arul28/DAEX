@@ -5616,16 +5616,12 @@ export type AgentChatHandoffArgs = {
    */
   targetLaneId?: string | null;
   /**
-   * True when the caller just auto-created `targetLaneId` specifically for this
-   * handoff/fork with a temporary placeholder name and branch. When a fork has
-   * no initial `handoffNote`, the backend arms a one-shot refinement on the
-   * forked chat's first user message (never overwriting a manual lane rename).
+   * Set when the caller just made `targetLaneId` for this handoff, with a
+   * placeholder name and temporary branch. A fork with no `handoffNote` then
+   * renames that lane once from the new chat's first message, unless a person
+   * renamed it first (`expectedName` is the placeholder it checks against).
    */
-  autoNamedTargetLane?: boolean;
-  /** Initial placeholder name of an auto-created target lane, for manual-rename safety. */
-  targetLaneExpectedName?: string | null;
-  /** Temporary branch ref of an auto-created target lane, for branch auto-renaming. */
-  targetLaneTemporaryBranch?: string | null;
+  autoNamedTargetLane?: { expectedName: string; temporaryBranch: string } | null;
   /** Optional user-authored note appended to the handoff prompt. Blank notes are ignored. */
   handoffNote?: string | null;
   /**

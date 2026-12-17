@@ -735,11 +735,12 @@ The renderer resolves a `ModelDescriptor`; `createSession` stores `shortId` as
 
 ## Fork from an earlier turn
 
-`handoffSession({ mode: "fork", throughTurnId })` ("Fork from here";
+`handoffSession({ throughTurnId })`, fork or brief ("Fork from here";
 `daex chat fork --through-turn <id>`). `sliceTranscriptThroughTurn` refuses a
-turn without `done`. Native cuts: Codex → Codex (`beforeTurnId`), Copilot, Pi →
-Pi (`piForkCutBeforePrompt`). Elsewhere (Kimi included) the kept turns replay.
-The source chat never changes.
+turn without `done`; a brief summarizes only the kept turns. Native cuts in the
+source lane: Codex → Codex (`beforeTurnId`), Copilot, Pi → Pi
+(`piForkCutBeforePrompt`). Elsewhere (Kimi included), and always into another
+lane, the kept turns replay. The source chat never changes.
 
 ## Machine launch defaults
 

@@ -3626,7 +3626,8 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
     $ daex chat handoff <session> --model openai/gpt-5.6-sol --note "focus on tests"
                                                     Start a new chat with an extra handoff note
     $ daex chat handoff <session> --model openai/gpt-5.6-sol --target-lane <lane-id>
-                                                    Brief handoff into a different lane (same project; accepts --through-turn too)
+                                                    Brief handoff into a different lane (same project; accepts --through-turn too;
+                                                    neither flag works with --to)
     $ daex chat handoff <session> --to "Mac mini" --model anthropic/claude-opus-5 --prompt "run the UI tests next"
                                                     Move the chat to another machine on your account (brief by
                                                     default; --fork carries full history). --to names the
@@ -3760,11 +3761,13 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
 
   Handoff notes:
     Both brief and fork accept --target-lane (any active lane in the project)
-    and --through-turn (cut off later turns on a chat).
+    and --through-turn (cut off later turns on a chat), on this computer only;
+    a move with --to refuses both.
     Same-provider, same-lane forks use the provider's own native fork where
     available; switching provider or lane replays the transcript onto a fresh
     thread in the target lane's worktree, dropping oldest turns only if the
-    transcript exceeds the target model's context window or provider input limit.
+    transcript exceeds the replay budget (a share of the target model's context
+    window) or the provider input limit.
 
   Personal chats attach to the machine-owned ${BRAND.NAME} brain and never register a
   project. They work with a desktopless brain and through the same
@@ -15834,6 +15837,9 @@ function buildChatPlan(args: string[]): CliPlan {
       const continuationPrompt = readValue(args, ["--prompt", "--note"]);
       if (readValue(args, ["--target-lane", "--target-lane-id"]) !== null) {
         throw new CliUsageError("--target-lane is for a handoff on this machine. The other machine picks or creates the lane.");
+      }
+      if (readValue(args, ["--through-turn"]) !== null) {
+        throw new CliUsageError("--through-turn is for a handoff on this machine; a move to another machine carries the whole chat.");
       }
       const target = readHandoffTarget(args, sub, { modelOptional: true });
       return {

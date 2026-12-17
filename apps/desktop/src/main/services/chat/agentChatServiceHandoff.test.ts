@@ -761,30 +761,103 @@ describe("createAgentChatService", () => {
       })).rejects.toThrow(/finished turn/i);
     });
 
-    it("generateAutoLaneIdentity avoids colliding with existing or source lane names", async () => {
-      const { service, laneService } = createService();
-      const applyAutoLaneIdentity = vi.fn(async (args: { laneTitle: string; branchFragment: string; temporaryBranch: string }) => ({
-        laneRenameOutcome: "renamed" as const,
-        branchRenameOutcome: "renamed" as const,
-        branchRef: `daex/${args.branchFragment}`,
-      }));
-      (laneService as any).applyAutoLaneIdentity = applyAutoLaneIdentity;
-
-      const result = await service.generateAutoLaneIdentity({
-        laneId: "lane-2",
-        prompt: "Scout Live Research",
-        modelId: "openai/gpt-5.5",
-        fallbackName: "Fork 20261217-0455",
-        temporaryBranch: "ade/12345678",
-        avoidLaneNames: ["Scout Live Research"],
+    /** A lane service whose auto-identity keeps the real rule: it renames only a lane still on the expected name. */
+    function installLaneIdentityMutation(laneService: unknown, names: Map<string, string>) {
+      const gates: Array<Promise<void>> = [];
+      const applyAutoLaneIdentity = vi.fn(async (args: { laneId: string; expectedLaneName: string; laneTitle: string; temporaryBranch: string }) => {
+        const gate = gates.shift();
+        if (gate) await gate;
+        if (names.get(args.laneId) !== args.expectedLaneName) {
+          return { laneRenameOutcome: "skipped" as const, branchRenameOutcome: "skipped" as const, branchRef: args.temporaryBranch };
+        }
+        names.set(args.laneId, args.laneTitle);
+        return { laneRenameOutcome: "renamed" as const, branchRenameOutcome: "skipped" as const, branchRef: args.temporaryBranch };
       });
+      (laneService as { applyAutoLaneIdentity?: unknown }).applyAutoLaneIdentity = applyAutoLaneIdentity;
+      return { applyAutoLaneIdentity, holdNext: (gate: Promise<void>) => gates.push(gate) };
+    }
 
-      expect(result.laneTitle.toLowerCase()).not.toBe("scout live research");
-      expect(applyAutoLaneIdentity).toHaveBeenCalledWith(expect.objectContaining({
+    async function forkIntoMadeLane(service: ReturnType<typeof createService>["service"], sourceText: string) {
+      const source = await service.createSession({ laneId: "lane-1", provider: "codex", model: "gpt-5.5", modelId: "openai/gpt-5.5" });
+      source.threadId = `source-thread-${source.id}`;
+      writeTestTranscriptEnvelopes(source.id, [
+        { sessionId: source.id, timestamp: "2026-07-10T11:01:00.000Z", event: { type: "user_message", messageId: "m-1", text: sourceText, turnId: "turn-1" } },
+        { sessionId: source.id, timestamp: "2026-07-10T11:01:10.000Z", event: { type: "text", messageId: "m-2", text: "Done.", turnId: "turn-1" } },
+        { sessionId: source.id, timestamp: "2026-07-10T11:01:20.000Z", event: { type: "done", turnId: "turn-1", status: "completed" } },
+      ] as AgentChatEventEnvelope[]);
+      const result = await service.handoffSession({
+        sourceSessionId: source.id,
+        targetModelId: "openai/gpt-5.5",
+        mode: "fork",
+        targetLaneId: "lane-2",
+        autoNamedTargetLane: { expectedName: "Selected", temporaryBranch: "feature/selected" },
+      });
+      return result.session;
+    }
+
+    it("renames a fork's lane from its first message after an in-flight provisional rename, and keeps a person's rename", async () => {
+      installRealTranscriptParser();
+      const { service, laneService } = createService();
+      const names = new Map([["lane-2", "Selected"]]);
+      const { applyAutoLaneIdentity, holdNext } = installLaneIdentityMutation(laneService, names);
+      const fork = await forkIntoMadeLane(service, "Audit the lane routing table.");
+
+      let release!: () => void;
+      holdNext(new Promise<void>((resolve) => { release = resolve; }));
+      const provisional = service.generateAutoLaneIdentity({
         laneId: "lane-2",
-        expectedLaneName: "Fork 20261217-0455",
-        laneTitle: result.laneTitle,
-      }));
+        prompt: "Audit the lane routing table",
+        modelId: "openai/gpt-5.5",
+        fallbackName: "Selected",
+        temporaryBranch: "feature/selected",
+      });
+      await vi.waitFor(() => expect(applyAutoLaneIdentity).toHaveBeenCalledTimes(1));
+      // The first message lands while the provisional rename is mid-apply.
+      await service.sendMessage({ sessionId: fork.id, text: "Now port the routing table to the mobile app." }, { awaitDispatch: true });
+      release();
+      const provisionalResult = await provisional;
+      expect(provisionalResult.laneRenameOutcome).toBe("renamed");
+
+      await vi.waitFor(() => expect(applyAutoLaneIdentity).toHaveBeenCalledTimes(2));
+      const refinement = applyAutoLaneIdentity.mock.calls[1]![0];
+      expect(refinement.expectedLaneName).toBe(provisionalResult.laneTitle);
+      await vi.waitFor(() => expect(names.get("lane-2")).toBe(refinement.laneTitle));
+      expect(refinement.laneTitle).not.toBe(provisionalResult.laneTitle);
+      // A renderer call after the first message changes nothing.
+      const late = await service.generateAutoLaneIdentity({ laneId: "lane-2", prompt: "Late", modelId: "openai/gpt-5.5", fallbackName: "Selected" });
+      expect(late.laneRenameOutcome).toBe("skipped");
+      expect(names.get("lane-2")).toBe(refinement.laneTitle);
+
+      // A person renames the next fork's lane before its first message: kept.
+      names.set("lane-2", "Selected");
+      const second = await forkIntoMadeLane(service, "Fix the flaky upload test.");
+      names.set("lane-2", "My own name");
+      const callsBefore = applyAutoLaneIdentity.mock.calls.length;
+      await service.sendMessage({ sessionId: second.id, text: "Start with the retry path." }, { awaitDispatch: true });
+      await vi.waitFor(() => expect(applyAutoLaneIdentity).toHaveBeenCalledTimes(callsBefore + 1));
+      await applyAutoLaneIdentity.mock.results[callsBefore]!.value;
+      expect(names.get("lane-2")).toBe("My own name");
+    });
+
+    it("generateAutoLaneIdentity takes no account or env from its caller", async () => {
+      vi.mocked(detectAllAuth).mockResolvedValue([
+        { type: "api-key", provider: "openai" },
+        { type: "cli-subscription", cli: "codex", authenticated: true },
+        { type: "cli-subscription", cli: "claude", authenticated: true },
+      ] as any);
+      const { service, laneService, aiIntegrationService } = createService();
+      installLaneIdentityMutation(laneService, new Map([["lane-2", "Selected"]]));
+      const generate = service.generateAutoLaneIdentity as unknown as (args: unknown, extra: unknown) => Promise<unknown>;
+      await generate(
+        { laneId: "lane-2", prompt: "Audit the lane routing table", modelId: "openai/gpt-5.5", provider: "codex", fallbackName: "Selected" },
+        { providerAccount: { instanceId: "smuggled", env: { LEAKED_TOKEN: "secret-value" } }, shouldStop: () => true },
+      );
+      const calls = vi.mocked(aiIntegrationService.summarizeTerminal).mock.calls as unknown as Array<[unknown]>;
+      expect(calls.length).toBeGreaterThan(0);
+      for (const [request] of calls) {
+        expect(JSON.stringify(request)).not.toContain("secret-value");
+        expect(JSON.stringify(request)).not.toContain("smuggled");
+      }
     });
 
     it("seeds local fork history with handoff provenance", async () => {

@@ -69,7 +69,7 @@ export type TranscriptReplayOptions =
     };
 
 /** Single-line caveat appended when a fork replays into a different lane's worktree. */
-export const REPLAY_DIFFERENT_LANE_NOTE =
+const REPLAY_DIFFERENT_LANE_NOTE =
   "This chat was forked into a different lane (separate git worktree and branch) from the source chat; uncommitted edits or file state from the prior lane may not be present here — inspect this lane's files and git status before relying on earlier changes.";
 
 function replayHeaderFor(options: TranscriptReplayOptions | undefined): string {

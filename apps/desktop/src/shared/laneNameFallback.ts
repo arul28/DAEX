@@ -291,9 +291,9 @@ export function ensureDistinctLaneName(
     if (normalized) taken.add(normalized);
   }
   if (!taken.has(base.toLowerCase())) return base;
-  for (let suffix = 2; suffix < 1_000; suffix += 1) {
+  // `taken` is finite, so some suffix is always free.
+  for (let suffix = 2; ; suffix += 1) {
     const next = `${base} ${suffix}`;
     if (!taken.has(next.toLowerCase())) return next;
   }
-  return `${base} ${globalThis.crypto.randomUUID().slice(0, 4)}`;
 }

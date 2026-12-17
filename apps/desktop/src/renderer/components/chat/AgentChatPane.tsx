@@ -1941,6 +1941,16 @@ export type QuickPromptDraftHost = {
   composerHandleRef: React.Ref<AgentChatPaneComposerHandle>;
 };
 
+/**
+ * An older runtime on the chat's machine refuses a fork into another lane and
+ * a brief from an earlier turn with these messages: both mean "update it".
+ */
+function handoffRefusedByOlderRuntime(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : String(error ?? "");
+  return message.includes("Choosing a turn to fork from only applies to a fork.")
+    || message.includes("Fork handoff keeps the new chat in the source lane");
+}
+
 /** A launched chat's lane as every screen names it (the primary lane is "Main checkout"); its id when the lane isn't listed. */
 function launchLaneDisplayName(lane: { name: string; laneType?: string | null } | null | undefined, laneId: string): string {
   return lane ? laneDisplayName(lane) : laneId;
@@ -6507,13 +6517,13 @@ function AgentChatPaneContent({
   // (`chat.getLaunchDefaults`). It outranks this window's own memory, so every
   // client opens a new chat on the same defaults.
   const [machineLaunchDefaults, setMachineLaunchDefaults] = useState<LastLaunchConfig | null>(null);
-  // "Fork from here": the finished turn a fork keeps the conversation through.
-  // Null forks the whole chat.
+  // "Fork from here": the finished turn a fork or brief keeps the conversation
+  // through. Null takes the whole chat.
   const [handoffForkPoint, setHandoffForkPoint] = useState<HandoffForkPoint | null>(null);
   // The local handoff form (fork | brief). The mode resets each time it opens.
   const [handoffLocalMode, setHandoffLocalMode] = useState<"fork" | "brief">("fork");
-  // Brief handoffs may target a different lane (or a freshly created one); fork
-  // always stays in the source lane. Seeded to the current lane on tab open.
+  // Both modes may target a different lane (or a freshly created one); a fork
+  // into another lane replays the conversation. Seeded to the current lane on tab open.
   const [handoffTargetLaneId, setHandoffTargetLaneId] = useState<string>("");
   // Cross-machine modal owns its own model selection now that the menu no
   // longer preselects one; defaulted to the source session model on tab open.
@@ -7341,6 +7351,14 @@ function AgentChatPaneContent({
     const normalized = laneLabel?.trim();
     return normalized?.length ? normalized : laneId;
   }, [laneId, laneLabel]);
+  // A lane as the handoff placeholder and new-chat notice show it ("Main
+  // checkout" for the primary lane). Collision checks use the stored name.
+  const handoffLaneLabel = useCallback((targetLaneId: string | null | undefined): string | null => {
+    if (!targetLaneId) return null;
+    const lane = handoffLaneSourceLanes.find((entry) => entry.id === targetLaneId);
+    if (lane) return laneDisplayName(lane);
+    return targetLaneId === (selectedSession?.laneId ?? laneId) ? laneDisplayLabel || null : null;
+  }, [handoffLaneSourceLanes, laneDisplayLabel, laneId, selectedSession?.laneId]);
   const composerModelIdRef = useRef(modelId);
   composerModelIdRef.current = modelId;
   const deferredComposerSessionIdRef = useRef<string | null>(null);
@@ -16812,26 +16830,6 @@ function AgentChatPaneContent({
     await refreshLanesStore({ includeStatus: false, includeSnapshots: false, fresh: true }).catch(() => undefined);
   }, [canRefreshPinnedProject, refreshLanesStore]);
 
-  // Empty-note forks that auto-created a new lane on a foreign machine refine
-  // that lane name on the foreign daemon after the first user message; since
-  // foreign machines do not stream lane-renamed events directly, trigger one
-  // union re-read once that first turn finishes.
-  const pendingForkAutoNamedLaneBySessionRef = useRef(
-    new Map<string, { pin: OpenProjectBinding; sawTurnActive: boolean }>(),
-  );
-  useEffect(() => {
-    if (pendingForkAutoNamedLaneBySessionRef.current.size === 0) return;
-    for (const [sessionId, entry] of pendingForkAutoNamedLaneBySessionRef.current) {
-      if (turnActiveBySession[sessionId]) {
-        entry.sawTurnActive = true;
-        continue;
-      }
-      if (!entry.sawTurnActive) continue;
-      pendingForkAutoNamedLaneBySessionRef.current.delete(sessionId);
-      requestCrossMachineLanesForMachine(unionSlotIdForBinding(entry.pin));
-    }
-  }, [turnActiveBySession]);
-
   // Shared background-naming lifecycle: flag the affected lanes as "naming", ask
   // the backend for a name (it has its own timeout and returns the deterministic
   // fallback on failure, so a no-op result is skipped), apply it via `apply`, then
@@ -18967,7 +18965,7 @@ function AgentChatPaneContent({
         id: jobId,
         sourceSessionId: selectedSessionId,
         laneId: sourceLaneId,
-        laneName: laneDisplayLabel ?? sourceLaneId,
+        laneName: handoffLaneLabel(sourceLaneId) ?? sourceLaneId,
         targetModelId: handoffModelId,
         targetModelLabel,
         targetToolType: handoffTargetProvider ? chatToolTypeForProvider(handoffTargetProvider) : "other",
@@ -18989,15 +18987,14 @@ function AgentChatPaneContent({
     try {
       const resolvedHandoffPermissionMode = handoffNativePermissionMode ?? selectedSession?.permissionMode;
       const trimmedHandoffNote = handoffNote.trim();
-      const sourceLaneName = handoffLaneSourceLanes.find((lane) => lane.id === sourceLaneId)?.name
-        ?? laneDisplayLabel
-        ?? null;
+      // The stored name, for collision checks; the label is what people see.
+      const sourceLaneName = handoffLaneSourceLanes.find((lane) => lane.id === sourceLaneId)?.name ?? null;
       const existingLaneNames = handoffLaneSourceLanes.map((lane) => lane.name);
       // Both brief and fork handoffs may target another lane or a freshly
       // created one; forks into a different lane replay the kept transcript
       // onto a fresh provider thread rooted in the target lane's worktree.
       let resolvedTargetLaneId: string | undefined;
-      let resolvedTargetLaneName = sourceLaneName ?? sourceLaneId;
+      let resolvedTargetLaneName = handoffLaneLabel(sourceLaneId) ?? sourceLaneId;
       if (isAutoCreateLaneOptionId(handoffTargetLaneId)) {
         const initialSeed = trimmedHandoffNote
           ? createDeterministicAutoLaneName(trimmedHandoffNote, { genericSuffix: autoLaneGenericSuffix() })
@@ -19021,7 +19018,7 @@ function AgentChatPaneContent({
         await refreshPinnedLanes(handoffPin);
       } else if (handoffTargetLaneId && handoffTargetLaneId !== sourceLaneId) {
         resolvedTargetLaneId = handoffTargetLaneId;
-        resolvedTargetLaneName = handoffLaneSourceLanes.find((lane) => lane.id === handoffTargetLaneId)?.name ?? handoffTargetLaneId;
+        resolvedTargetLaneName = handoffLaneLabel(handoffTargetLaneId) ?? handoffTargetLaneId;
         // Re-home the sidebar placeholder to the lane the new chat will
         // actually appear in.
         patchHandoffJob({
@@ -19035,11 +19032,7 @@ function AgentChatPaneContent({
         mode,
         ...(resolvedTargetLaneId ? { targetLaneId: resolvedTargetLaneId } : {}),
         ...(createdAutoLane
-          ? {
-              autoNamedTargetLane: true,
-              targetLaneExpectedName: createdAutoLane.name,
-              targetLaneTemporaryBranch: createdAutoLane.branchRef,
-            }
+          ? { autoNamedTargetLane: { expectedName: createdAutoLane.name, temporaryBranch: createdAutoLane.branchRef } }
           : {}),
         ...(trimmedHandoffNote ? { handoffNote: trimmedHandoffNote } : {}),
         ...(handoffForkPoint ? { throughTurnId: handoffForkPoint.turnId } : {}),
@@ -19071,16 +19064,14 @@ function AgentChatPaneContent({
       notifySessionCreated(result.session, {
         source: "handoff",
         ...(handoffPin ? { runtimePin: handoffPin } : {}),
-        ...(resolvedTargetLaneName ? { laneName: resolvedTargetLaneName } : {}),
+        laneName: resolvedTargetLaneName,
       });
       if (createdAutoLane) {
         const namingPrompt = result.laneNamingPrompt?.trim()
           || trimmedHandoffNote
           || (!handoffForkPoint && selectedSession ? chatSessionTitle(selectedSession).trim() : "");
-        const avoidLaneNames = Array.from(new Set([
-          ...(sourceLaneName ? [sourceLaneName] : []),
-          ...existingLaneNames,
-        ].map((entry) => entry.trim()).filter(Boolean)));
+        // The service adds the project's other active lanes itself.
+        const avoidLaneNames = sourceLaneName?.trim() ? [sourceLaneName.trim()] : [];
         if (namingPrompt) {
           const targetNamingModelId = result.session.modelId ?? handoffModelId;
           startBackgroundLaneNaming({
@@ -19095,12 +19086,6 @@ function AgentChatPaneContent({
             pin: handoffPin,
           });
         }
-        if (mode === "fork" && !trimmedHandoffNote && handoffPin && handoffPin.key !== activeProjectBindingKeyRef.current) {
-          pendingForkAutoNamedLaneBySessionRef.current.set(result.session.id, {
-            pin: handoffPin,
-            sawTurnActive: false,
-          });
-        }
       }
       setHandoffNote("");
       setHandoffForkPoint(null);
@@ -19108,15 +19093,16 @@ function AgentChatPaneContent({
       invalidateCurrentChatSessionList();
       void refreshSessions({ force: true }).catch(() => {});
     } catch (handoffError) {
-      const rawMessage = plainErrorText(handoffError, `${BRAND.NAME} couldn't hand off the chat.`);
-      // A transport timeout abandons the RPC but does not cancel the
-      // daemon-side handoff, which usually still completes. Say so instead of
-      // reporting a hard failure, and re-poll the session list so a late
-      // success surfaces as the expected new chat, not a surprise. Match ONLY
-      // the two transport wrappers (registerIpc invoke timeout, RuntimeRpcClient
-      // request timeout) — daemon-internal errors also say "timed out after Nms"
-      // but those are real failures that must surface as errors.
-      const isTransportTimeout = isRuntimeTransportTimeoutError(handoffError);
+      const rawMessage = handoffRefusedByOlderRuntime(handoffError)
+        ? `Update ${BRAND.NAME} on that computer to fork or hand off this way.`
+        : plainErrorText(handoffError, `${BRAND.NAME} couldn't hand off the chat.`);
+      // An unknown outcome (a transport timeout, a dropped link, the web
+      // client's own wait running out) abandons the call but not the handoff,
+      // which usually still completes. Say so instead of reporting a hard
+      // failure, never delete the lane it may land in, and re-poll the session
+      // list so a late success shows up as the new chat. Daemon-internal
+      // errors that say "timed out after Nms" are real failures and stay errors.
+      const isTransportTimeout = isRemoteOutcomeUnknownError(handoffError);
       if (createdAutoLane && !handoffSucceeded && !isTransportTimeout) {
         const orphanLaneId = createdAutoLane.id;
         await withChatPin(handoffPin, (chatPin) => window.ade.lanes.delete({ laneId: orphanLaneId, force: true }, chatPin)).catch((cleanupError: unknown) => {
@@ -19173,8 +19159,8 @@ function AgentChatPaneContent({
     handoffReasoningEffort,
     handoffTargetLaneId,
     handoffTargetProvider,
+    handoffLaneLabel,
     invalidateCurrentChatSessionList,
-    laneDisplayLabel,
     laneId,
     notifySessionCreated,
     refreshPinnedLanes,
@@ -19360,8 +19346,7 @@ function AgentChatPaneContent({
       ).catch(() => null);
       if (!planHandoffSourceIsCurrent(sourceSessionId, pin, projectBindingKey)) return;
       if (summary) {
-        const resolvedLaneName = handoffLaneSourceLanes.find((lane) => lane.id === summary.laneId)?.name
-          ?? (summary.laneId === sourceLaneId ? laneDisplayLabel : undefined);
+        const resolvedLaneName = handoffLaneLabel(summary.laneId);
         notifySessionCreated(sessionFromSummary(summary), {
           source: "handoff",
           runtimePin: pin,
@@ -23957,9 +23942,7 @@ function AgentChatPaneContent({
       mode: "brief",
       ...(note ? { handoffNote: note } : {}),
     }, chatPin));
-    const resolvedLaneName = handoffLaneSourceLanes.find((lane) => lane.id === result.session.laneId)?.name
-      ?? laneDisplayLabel
-      ?? undefined;
+    const resolvedLaneName = handoffLaneLabel(result.session.laneId);
     notifySessionCreated(result.session, {
       source: "handoff",
       ...(switchPin ? { runtimePin: switchPin } : {}),
@@ -23968,7 +23951,7 @@ function AgentChatPaneContent({
     invalidateCurrentChatSessionList();
     void refreshSessions({ force: true }).catch(() => {});
     return null;
-  }, [handoffLaneSourceLanes, invalidateCurrentChatSessionList, laneDisplayLabel, lastParentUserText, notifySessionCreated, refreshSessions, selectedSessionId, selectedSessionModelId]);
+  }, [handoffLaneLabel, invalidateCurrentChatSessionList, lastParentUserText, notifySessionCreated, refreshSessions, selectedSessionId, selectedSessionModelId]);
   const changeSwitchBack = useCallback(async (): Promise<string | null> => {
     const instanceId = accountSwitchShown?.notice.from?.instanceId;
     if (!selectedSessionId || !instanceId) return `${BRAND.NAME} could not tell the account to change back to.`;
@@ -24375,13 +24358,15 @@ function AgentChatPaneContent({
     handoffTargetLaneId && handoffTargetLaneId !== handoffSourceLaneId,
   );
   // The fork mechanics, for the mode hint's tooltip; the visible hint stays one line.
-  const handoffForkCopy = useMemo(() => ({
-    tooltip: handoffTargetsDifferentLane
-      ? "Forking into another or new lane replays the kept transcript onto a fresh chat in that lane's worktree. Oldest turns drop only if it exceeds the model's context."
-      : handoffForkReplaysTranscript
-        ? `${handoffSourceProviderLabel} threads can't be resumed twice, so every model starts a new chat with the full transcript replayed. Oldest turns drop only if it exceeds the model's context.`
-        : `Same-family models use ${handoffSourceProviderLabel}'s native fork; any other model replays the full transcript. Oldest turns drop only if it exceeds the model's context.`,
-  }), [handoffForkReplaysTranscript, handoffSourceProviderLabel, handoffTargetsDifferentLane]);
+  const handoffForkTooltip = useMemo(() => {
+    if (handoffTargetsDifferentLane) {
+      return "Forking into another or new lane replays the kept transcript onto a fresh chat in that lane's worktree. Oldest turns drop only if it exceeds the model's context.";
+    }
+    if (handoffForkReplaysTranscript) {
+      return `${handoffSourceProviderLabel} threads can't be resumed twice, so every model starts a new chat with the full transcript replayed. Oldest turns drop only if it exceeds the model's context.`;
+    }
+    return `Same-family models use ${handoffSourceProviderLabel}'s native fork; any other model replays the full transcript. Oldest turns drop only if it exceeds the model's context.`;
+  }, [handoffForkReplaysTranscript, handoffSourceProviderLabel, handoffTargetsDifferentLane]);
 
   // Handlers for the message list, stable across pane renders. The pane
   // re-renders several times a second while idle (session, usage and runtime
@@ -25343,19 +25328,22 @@ function AgentChatPaneContent({
   const handoffForkTabDisabled = !handoffForkSupported;
   // The body shows the brief form whenever fork is not available.
   const handoffLocalModeEffective = handoffLocalMode === "fork" && !handoffForkTabDisabled ? "fork" : "brief";
-  const handoffModeHint = handoffForkTabDisabled
-    ? `${handoffSourceProviderLabel} can't fork history; send a brief.`
-    : handoffLocalModeEffective === "fork"
-      ? handoffForkPoint
-        ? (handoffTargetsDifferentLane
-          ? "Replays the chat up to the picked turn into the chosen lane."
-          : "Copies the chat up to the picked turn.")
-        : handoffTargetsDifferentLane
-          ? "Replays the chat into the chosen lane; oldest turns may drop to fit."
-          : "Copies the whole chat; oldest turns may drop to fit the model."
-      : handoffForkPoint
+  const handoffModeHint = ((): string => {
+    if (handoffForkTabDisabled) return `${handoffSourceProviderLabel} can't fork history; send a brief.`;
+    if (handoffLocalModeEffective !== "fork") {
+      return handoffForkPoint
         ? "Summarizes the chat up to the picked turn. Any model, any lane."
         : "Starts fresh from a summary. Any model, any lane.";
+    }
+    if (handoffForkPoint) {
+      return handoffTargetsDifferentLane
+        ? "Replays the chat up to the picked turn into the chosen lane."
+        : "Copies the chat up to the picked turn.";
+    }
+    return handoffTargetsDifferentLane
+      ? "Replays the chat into the chosen lane; oldest turns may drop to fit."
+      : "Copies the whole chat; oldest turns may drop to fit the model.";
+  })();
   const handoffLocalView = (
     <div data-testid="handoff-local" className="flex h-full min-h-0 flex-col">
       <div className="flex shrink-0 items-center justify-between gap-3 border-b border-fg/[0.06] px-4 py-3">
@@ -25419,7 +25407,7 @@ function AgentChatPaneContent({
             </div>
             <span
               className="min-w-0 truncate whitespace-nowrap text-[10.5px] text-fg/45"
-              title={handoffLocalModeEffective === "fork" ? handoffForkCopy.tooltip : undefined}
+              title={handoffLocalModeEffective === "fork" ? handoffForkTooltip : undefined}
             >
               {handoffModeHint}
             </span>

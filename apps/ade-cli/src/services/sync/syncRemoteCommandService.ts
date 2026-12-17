@@ -395,7 +395,7 @@ import { createProviderAccountRemoteCommandHandlers } from "./providerAccountRem
 import { deriveDeterministicLaneNameFromPrompt } from "../../../../desktop/src/shared/laneNameFallback";
 import type { LaneSummary } from "../../../../desktop/src/shared/types";
 import { normalizeLaneStart } from "../../../../desktop/src/shared/laneStart";
-import { normalizeLaneBranchVarValues } from "../../../../desktop/src/shared/laneBranchName";
+import { normalizeAvoidLaneNames, normalizeLaneBranchVarValues } from "../../../../desktop/src/shared/laneBranchName";
 import { parseResolveLaneBranchVarsArgs } from "../../../../desktop/src/main/services/lanes/laneBranchVarResolver";
 import { normalizePrCreationStrategy } from "../../../../desktop/src/shared/prStrategy";
 import { readImageFileAsDataUrl, saveImageTempAttachment } from "../imageAttachment";
@@ -2338,14 +2338,7 @@ function parseSuggestLaneNameArgs(value: Record<string, unknown>): AgentChatSugg
     ...(asTrimmedString(value.temporaryBranch) ? { temporaryBranch: asTrimmedString(value.temporaryBranch)! } : {}),
     ...(parseAgentChatFileRefs(value.attachments) ? { attachments: parseAgentChatFileRefs(value.attachments)! } : {}),
     ...(normalizeLaneBranchVarValues(value.branchVars) ? { branchVars: normalizeLaneBranchVarValues(value.branchVars) } : {}),
-    ...(Array.isArray(value.avoidLaneNames)
-      ? {
-          avoidLaneNames: value.avoidLaneNames
-            .slice(0, 24)
-            .map((entry) => (typeof entry === "string" ? entry.trim() : ""))
-            .filter(Boolean),
-        }
-      : {}),
+    ...(normalizeAvoidLaneNames(value.avoidLaneNames) ? { avoidLaneNames: normalizeAvoidLaneNames(value.avoidLaneNames)! } : {}),
   };
 }
 
