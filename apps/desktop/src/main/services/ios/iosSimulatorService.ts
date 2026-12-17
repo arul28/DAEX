@@ -3374,6 +3374,30 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
   const resolveRuntimeUntracked = (
     scope: { laneId?: string | null; chatSessionId?: string | null; projectRoot?: string | null } = {},
   ): LaneRuntime => {
+    const identified = identifyRuntime(scope);
+    if (identified) return identified;
+    // Neither said anything, and exactly one lane is running something: that is
+    // what the caller means. This is what keeps the cooperative ownership rule
+    // intact across the move to per-lane state — an anonymous `shutdown` still
+    // reaches the one running session and is still REFUSED by its owner guard,
+    // rather than quietly succeeding against an empty bucket and telling the
+    // caller nothing was running.
+    const occupied = [...runtimes.values()].filter((runtime) => (
+      runtime.activeSession || runtime.streamStatus.running || runtime.hub?.getDeviceSession()
+    ));
+    if (occupied.length === 1) return occupied[0];
+    return runtimeForKey("");
+  };
+
+  /**
+   * The lane the caller NAMED: its lane id, its chat, or the worktree its path
+   * is in. Null when it said nothing, so callers can tell a named lane from the
+   * one-busy-lane guess above (a folder preview must not take a guessed lane's
+   * simulator).
+   */
+  const identifyRuntime = (
+    scope: { laneId?: string | null; chatSessionId?: string | null; projectRoot?: string | null },
+  ): LaneRuntime | null => {
     const explicit = laneKey(scope.laneId);
     if (explicit) return runtimeForKey(explicit);
     const chatSessionId = scope.chatSessionId?.trim();
@@ -3401,17 +3425,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
       const laneFromPath = laneKey(resolveLaneIdForPath(callerPath));
       if (laneFromPath) return runtimeForKey(laneFromPath);
     }
-    // Neither said anything, and exactly one lane is running something: that is
-    // what the caller means. This is what keeps the cooperative ownership rule
-    // intact across the move to per-lane state — an anonymous `shutdown` still
-    // reaches the one running session and is still REFUSED by its owner guard,
-    // rather than quietly succeeding against an empty bucket and telling the
-    // caller nothing was running.
-    const occupied = [...runtimes.values()].filter((runtime) => (
-      runtime.activeSession || runtime.streamStatus.running || runtime.hub?.getDeviceSession()
-    ));
-    if (occupied.length === 1) return occupied[0];
-    return runtimeForKey("");
+    return null;
   };
 
   /**
@@ -6018,6 +6032,9 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
   const launch = async (launchArgs: IosSimulatorLaunchArgs = {}): Promise<IosSimulatorLaunchResult> => {
     assertDarwin();
     const runtime = resolveRuntime(launchArgs);
+    // Only a lane the caller named lends its own simulator; a guessed busy lane
+    // does not, so a folder preview picks a free iPhone instead.
+    const deviceRuntime = identifyRuntime(launchArgs) ? runtime : undefined;
     if (!cachedCommandExists("xcrun") || !cachedCommandExists("xcodebuild")) {
       throw new Error("Xcode command line tools are required for iOS Simulator control. Install Xcode and run xcode-select --install.");
     }
@@ -6071,7 +6088,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
       let preflightDevice: IosSimulatorDevice | null = null;
       let preflightTarget: ResolvedLaunchTarget | null = null;
       if (needsForceTakeover) {
-        preflightDevice = await resolveDevice(launchArgs.deviceUdid, runtime);
+        preflightDevice = await resolveDevice(launchArgs.deviceUdid, deviceRuntime);
         try {
           preflightTarget = await resolveLaunchTarget(launchArgs, preflightDevice.udid, projectRoot);
         } catch (error) {
@@ -6113,7 +6130,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
         runtime.activeLaunchId = launchId;
       }
       emitLaunchProgress(launchId, "resolve-device", "running", "Finding installed simulator device...");
-      const device = preflightDevice ?? await resolveDevice(launchArgs.deviceUdid, runtime);
+      const device = preflightDevice ?? await resolveDevice(launchArgs.deviceUdid, deviceRuntime);
       /*
        * Ownership belongs to the DEVICE, not to a lane's bucket.
        *
