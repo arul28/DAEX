@@ -25,7 +25,8 @@
  * On `free`, Get Plus lands the plan a moment later, as a checkout coming back does.
  * `&mockCloudAccess=off` answers "no ADE Cloud" (the hidden state); `&mockCloudUnread=1` answers
  * the plan with the computer list unread (the web app's failed `GET /cloud/instances`).
- * `&mockPromo=pending|paid|refused` gives the account the promo code SHIPIOS in that state.
+ * `&mockPromo=pending|paid|refused` gives the account the promo code SHIPIOS in that state;
+ * `&mockCodeDays=5` leaves 5 days to enter a code.
  * The code box takes SHIPIOS, CLOUDMAC, FREECLOUD and ALLFREE; ENDED, USEDUP, SHARED, LATE and
  * OFFLINE answer those refusals, and an invite with FRIEND in it is taken as a friend's.
  * Every account answers in credits (one balance the iPhone draws from too);
@@ -610,7 +611,7 @@ function account(fix: Fixture, machines: CloudLaneMachine[], now: number): Cloud
     rewardMilli: 20_000,
     hoursEarnedMilli: fix.earnedMilli ?? 0,
     canEnterCode: fix.planId === "free",
-    enterCodeUntil: fix.planId === "free" ? now + 21 * DAY : null,
+    enterCodeUntil: fix.planId === "free" ? now + (Number(param("mockCodeDays")) || 21) * DAY : null,
     hasReferrer: false,
     referredState: null,
     promo: null,

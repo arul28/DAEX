@@ -665,8 +665,8 @@ struct SettingsAccountHeaderLink<Destination: View>: View {
   }
 }
 
-/// The code box (desktop `AccountInviteFact`): for 30 days after the account
-/// was made, while it has used no code. A promo code still to pay says so here.
+/// The account's code (desktop `AccountInviteFact`): the box for 30 days after
+/// the account was made, while it has used no code, then one still to pay.
 struct SettingsInviteSection: View {
   let referral: CloudPhoneReferral
   /// Nil until the account is read: a promo code's amount is then left out.
@@ -674,31 +674,11 @@ struct SettingsInviteSection: View {
   @ObservedObject var syncService: SyncService
   /// Fixture screens answer the code box themselves.
   var redeem: ((String) async -> CloudPhoneInviteOutcome)? = nil
-  @State private var expanded = false
 
   var body: some View {
-    if referral.offersCodeBox {
-      DisclosureGroup(isExpanded: $expanded) {
-        VStack(alignment: .leading, spacing: 10) {
-          Text("A promo code or a friend's invite adds \((words ?? .credits).freeCloud) that never expire. Each account gets one.\(referral.enterCodeUntil.map { " Add it by \(cloudDate($0))." } ?? "")")
-            .font(.footnote)
-            .foregroundStyle(ADEColor.textSecondary)
-            .fixedSize(horizontal: false, vertical: true)
-          CloudInviteCodeBox(syncService: syncService, rewardMilli: referral.rewardMilli, words: words, onDone: { _ in }, redeem: redeem)
-        }
-        .padding(.top, 8)
-      } label: {
-        Label("Have a promo or invite code?", systemImage: "gift")
-          .font(.subheadline.weight(.medium))
-          .foregroundStyle(ADEColor.textPrimary)
-      }
-      .tint(ADEColor.accent)
-      .adeKitCard()
-      // A deep link still opens straight into the form, even if it arrived before the referral read.
-      .onChange(of: syncService.openedInviteCode, initial: true) { _, code in
-        if code != nil { expanded = true }
-      }
-    } else if let opened = Optional(syncService.openedInviteCode), opened != nil || referral.promo?.state == "pending" {
+    if referral.offersCodeBox || referral.promo?.state == "pending" {
+      CloudAccountCode(referral: referral, syncService: syncService, words: words, redeem: redeem)
+    } else if let opened = syncService.openedInviteCode {
       // A code opened on an account that can't take one: say why, not nothing.
       ADESettingsSection(referral.promo == nil ? "Invite" : "Promo code", symbol: "gift", tint: .pink) {
         if let promo = referral.promo, promo.state != "refused" {

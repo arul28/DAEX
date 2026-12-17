@@ -170,7 +170,7 @@ enum CloudPreviews {
               if let account, account.catalog != nil { CloudSizesCard(account: account, tiers: store.tiers) }
               CloudSponsoredCard(pageAccount: account)
               if let referral = account?.referral {
-                CloudInviteCard(referral: referral, syncService: sync, words: CloudBalanceWords(account), onChanged: {})
+                CloudInviteCard(referral: referral, syncService: sync, words: CloudBalanceWords(account))
               }
             }
             .padding(16)
@@ -207,7 +207,7 @@ enum CloudPreviews {
       return AnyView(NavigationStack {
         ScrollView {
           if let referral = store.account?.referral {
-            CloudInviteCard(referral: referral, syncService: sync, words: CloudBalanceWords(store.account), onChanged: {}).padding(16)
+            CloudInviteCard(referral: referral, syncService: sync, words: CloudBalanceWords(store.account)).padding(16)
           }
         }
         .background(ADEColor.pageBackground.ignoresSafeArea())
@@ -269,7 +269,7 @@ enum CloudPreviews {
     guard let state = parts.last else { return nil }
     func referral(_ state: String?) -> [String: Any] {
       ["code": "K7Q2M9XD", "link": "https://ade-app.dev/invite/K7Q2M9XD", "friendsJoined": 0, "rewardsPaid": 0, "rewardsLeft": 10,
-       "rewardLimit": 10, "rewardMilli": 20_000, "hoursEarnedMilli": 0, "canEnterCode": state == nil, "enterCodeUntil": 1_795_651_200_000.0,
+       "rewardLimit": 10, "rewardMilli": 20_000, "hoursEarnedMilli": 0, "canEnterCode": state == nil, "enterCodeUntil": (Date().timeIntervalSince1970 + 21 * 86_400) * 1000,
        "hasReferrer": false, "promo": state.map { ["code": "SHIPIOS", "milli": 30_000, "state": $0] as [String: Any] } ?? NSNull()]
     }
     func decoded(_ state: String?) -> CloudPhoneReferral? {
@@ -312,7 +312,7 @@ enum CloudPreviews {
     }
     if parts.first == "page" {
       // The toast arrives too, as it does in the app: the page that says it in view replaces it.
-      let arrival = CloudPhoneInviteOutcome(ok: true, rewarded: nil, referral: box, reason: nil, message: nil, words: words)
+      let arrival = known == nil ? nil : CloudPhoneInviteOutcome(ok: true, rewarded: nil, referral: box, reason: nil, message: nil, words: words)
       return AnyView(NavigationStack {
         CloudDashboardScreen(store: CloudPaneStore(
           syncService: sync,
@@ -329,7 +329,7 @@ enum CloudPreviews {
           if parts.first == "settings" {
             SettingsInviteSection(referral: box, words: words, syncService: sync, redeem: answer)
           } else {
-            CloudInviteCard(referral: box, syncService: sync, words: words, onChanged: {}, redeem: answer)
+            CloudInviteCard(referral: box, syncService: sync, words: words)
           }
         }
         .padding(16)
@@ -341,14 +341,14 @@ enum CloudPreviews {
   }
 
   private struct PromoToastOnOpen: ViewModifier {
-    let outcome: CloudPhoneInviteOutcome
+    let outcome: CloudPhoneInviteOutcome?
     @State private var toast: ADEToastMessage?
     func body(content: Content) -> some View {
       content
         .adeToast($toast, bottomInset: 66)
         .task {
           try? await Task.sleep(for: .seconds(2))
-          toast = .inviteAtSignIn(outcome)
+          if let outcome { toast = .inviteAtSignIn(outcome) }
         }
     }
   }

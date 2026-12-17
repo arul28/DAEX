@@ -1891,6 +1891,10 @@ All server-enforced (`referrals.ts`, `freePlan.ts`, `freePlanGithub.ts`).
     rules limit repeat accounts.
   - Switching a code off or reaching its cap stops new uses; an accepted
     code still pays.
+  - The box for a code (`AccountCode`, `CloudAccountCode` on iPhone) is the same
+    card: "Have a code?", one field and Apply, on the DAEX Cloud plan panel and in
+    Settings › Account. A refusal replaces its one muted line; the deadline shows
+    there only in the last 7 days.
   - It is said once: while a page shows where the code stands in view (the
     card, or the bonus credits line once paid), the same toast stays away or
     closes (`promoInView.ts`; `PromoInView` on iPhone).
