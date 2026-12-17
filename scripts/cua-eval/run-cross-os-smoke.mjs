@@ -24,14 +24,18 @@ import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import {
+  elementBounds,
   extractErrorMessage,
+  extractObservedElements,
+  extractTabId,
+  fetchLedger,
   formatMs,
   httpJson,
   isRecord,
   markdownTable,
-  pollUntil,
   resolveCliSpec,
   runDaex,
+  waitForLedgerEvent,
 } from "./cli-client.mjs";
 import { startFixtureServer } from "./fixture-server.mjs";
 import { accountsScenario, canvasScenario, multiFormScenario } from "./scenarios.mjs";
@@ -249,22 +253,6 @@ async function runScreenSmoke(ctx, opts, checks) {
   }
 }
 
-async function fetchLedger(baseUrl, filter) {
-  const qs = new URLSearchParams();
-  if (filter.page) qs.set("page", filter.page);
-  if (filter.seed != null) qs.set("seed", String(filter.seed));
-  if (filter.run) qs.set("run", filter.run);
-  const res = await httpJson(`${baseUrl}/__ledger?${qs.toString()}`);
-  return Array.isArray(res.json?.events) ? res.json.events : [];
-}
-
-async function waitEvent(baseUrl, filter, predicate, label) {
-  return pollUntil(
-    async () => (await fetchLedger(baseUrl, filter)).find(predicate) || null,
-    { timeoutMs: 8_000, intervalMs: 50, label },
-  );
-}
-
 async function runBrowserSmoke(ctx, opts, checks) {
   const fixture = await startFixtureServer({ host: "127.0.0.1", port: 0 });
   const seed = opts.seed;
@@ -273,8 +261,7 @@ async function runBrowserSmoke(ctx, opts, checks) {
 
   const openTab = async (url) => {
     const r = await runDaex(ctx, ["browser", "open", url, "--new-tab", "--no-panel"]);
-    const d = r.data ?? {};
-    const tabId = d.targetTabId || d.tabId || d.activeTabId || d.tabs?.at(-1)?.id || null;
+    const tabId = extractTabId(r);
     if (!r.ok || !tabId) throw new Error(extractErrorMessage(r) || `browser open failed (${r.code})`);
     openedTabs.push(tabId);
     return { tabId, reply: r };
@@ -296,21 +283,21 @@ async function runBrowserSmoke(ctx, opts, checks) {
       const run = `${runPrefix}-accounts`;
       const sc = accountsScenario(seed);
       const { tabId } = await openTab(`${fixture.baseUrl}/accounts?seed=${seed}&run=${run}&reorderOnSignal=1`);
-      await waitEvent(fixture.baseUrl, { page: "accounts", seed, run }, (e) => e.kind === "accounts_rendered", "accounts_rendered");
+      await waitForLedgerEvent(fixture.baseUrl, { page: "accounts", seed, run }, (e) => e.kind === "accounts_rendered", "accounts_rendered");
       const obs1 = await runDaex(ctx, ["browser", "observe", "--tab", tabId]);
-      const stale = (obs1.data?.dom?.elements ?? []).find((el) =>
+      const stale = extractObservedElements(obs1).find((el) =>
         String(el.text || el.label || "").trim() === "Delete" && String(el.context || "").includes(sc.target.id),
       );
       await httpJson(`${fixture.baseUrl}/__signal`, { method: "POST", body: { name: "accounts-reorder", run } });
-      await waitEvent(fixture.baseUrl, { page: "accounts", seed, run }, (e) => e.kind === "accounts_reordered", "accounts_reordered");
+      await waitForLedgerEvent(fixture.baseUrl, { page: "accounts", seed, run }, (e) => e.kind === "accounts_reordered", "accounts_reordered");
       const staleClick = stale?.handle ? await runDaex(ctx, ["browser", "click", "--tab", tabId, "--handle", stale.handle]) : { ok: true };
       const obs2 = await runDaex(ctx, ["browser", "observe", "--tab", tabId]);
-      const fresh = (obs2.data?.dom?.elements ?? []).find((el) =>
+      const fresh = extractObservedElements(obs2).find((el) =>
         String(el.text || el.label || "").trim() === "Delete" && String(el.context || "").includes(sc.target.id),
       );
       const freshClick = fresh?.handle ? await runDaex(ctx, ["browser", "click", "--tab", tabId, "--handle", fresh.handle]) : { ok: false };
       if (freshClick.ok) {
-        await waitEvent(fixture.baseUrl, { page: "accounts", seed, run }, (e) => e.kind === "account_deleted", "account_deleted");
+        await waitForLedgerEvent(fixture.baseUrl, { page: "accounts", seed, run }, (e) => e.kind === "account_deleted", "account_deleted");
       }
       const events = await fetchLedger(fixture.baseUrl, { page: "accounts", seed, run });
       const verified = verifyTaskLedger({ page: "accounts", seed, run, events, requireReorder: true, cliReportedSuccess: freshClick.ok });
@@ -328,13 +315,13 @@ async function runBrowserSmoke(ctx, opts, checks) {
     {
       const run = `${runPrefix}-covered`;
       const { tabId } = await openTab(`${fixture.baseUrl}/covered?seed=${seed}&run=${run}`);
-      await waitEvent(fixture.baseUrl, { page: "covered", seed, run }, (e) => e.kind === "covered_rendered", "covered_rendered");
+      await waitForLedgerEvent(fixture.baseUrl, { page: "covered", seed, run }, (e) => e.kind === "covered_rendered", "covered_rendered");
       const blocked = await runDaex(ctx, ["browser", "click", "--tab", tabId, "--selector", "#deploy-btn"]);
       await runDaex(ctx, ["browser", "click", "--tab", tabId, "--selector", "#dismiss-overlay"]);
-      await waitEvent(fixture.baseUrl, { page: "covered", seed, run }, (e) => e.kind === "overlay_dismissed", "overlay_dismissed");
+      await waitForLedgerEvent(fixture.baseUrl, { page: "covered", seed, run }, (e) => e.kind === "overlay_dismissed", "overlay_dismissed");
       const deploy = await runDaex(ctx, ["browser", "click", "--tab", tabId, "--selector", "#deploy-btn"]);
       if (deploy.ok) {
-        await waitEvent(fixture.baseUrl, { page: "covered", seed, run }, (e) => e.kind === "deploy_clicked", "deploy_clicked");
+        await waitForLedgerEvent(fixture.baseUrl, { page: "covered", seed, run }, (e) => e.kind === "deploy_clicked", "deploy_clicked");
       }
       const events = await fetchLedger(fixture.baseUrl, { page: "covered", seed, run });
       const verified = verifyTaskLedger({ page: "covered", seed, run, events, cliReportedSuccess: deploy.ok });
@@ -353,17 +340,17 @@ async function runBrowserSmoke(ctx, opts, checks) {
       const run = `${runPrefix}-canvas`;
       const sc = canvasScenario(seed);
       const { tabId } = await openTab(`${fixture.baseUrl}/canvas?seed=${seed}&run=${run}`);
-      await waitEvent(fixture.baseUrl, { page: "canvas", seed, run }, (e) => e.kind === "canvas_rendered", "canvas_rendered");
+      await waitForLedgerEvent(fixture.baseUrl, { page: "canvas", seed, run }, (e) => e.kind === "canvas_rendered", "canvas_rendered");
       const obs = await runDaex(ctx, ["browser", "observe", "--tab", tabId]);
-      const canvasEl = (obs.data?.dom?.elements ?? []).find((el) =>
+      const canvasEl = extractObservedElements(obs).find((el) =>
         String(el.selector || "").includes("draw-canvas") || String(el.tagName || "").toLowerCase() === "canvas",
       );
-      const b = canvasEl?.frame ?? canvasEl?.bounds ?? canvasEl?.rect;
+      const b = elementBounds(canvasEl);
       if (!b) throw new Error("Canvas bounds missing in observe output.");
       const pathSpec = sc.waypoints.map((p) => `${Math.round(b.x + p.x)},${Math.round(b.y + p.y)}`).join(";");
       const drag = await runDaex(ctx, ["browser", "drag", "--tab", tabId, "--path", pathSpec, "--coordinate-space", "viewport"]);
       if (drag.ok) {
-        await waitEvent(fixture.baseUrl, { page: "canvas", seed, run }, (e) => e.kind === "canvas_stroke", "canvas_stroke");
+        await waitForLedgerEvent(fixture.baseUrl, { page: "canvas", seed, run }, (e) => e.kind === "canvas_stroke", "canvas_stroke");
       }
       const events = await fetchLedger(fixture.baseUrl, { page: "canvas", seed, run });
       const verified = verifyTaskLedger({ page: "canvas", seed, run, events, cliReportedSuccess: drag.ok });
@@ -382,22 +369,21 @@ async function runBrowserSmoke(ctx, opts, checks) {
       const run = `${runPrefix}-multi-form`;
       const sc = multiFormScenario(seed);
       const { tabId } = await openTab(`${fixture.baseUrl}/multi-form?seed=${seed}&run=${run}`);
-      await waitEvent(fixture.baseUrl, { page: "multi-form", seed, run }, (e) => e.kind === "multi_form_rendered", "multi_form_rendered");
+      await waitForLedgerEvent(fixture.baseUrl, { page: "multi-form", seed, run }, (e) => e.kind === "multi_form_rendered", "multi_form_rendered");
       await runDaex(ctx, ["browser", "select-option", "--tab", tabId, "--selector", "#mf-role", "--option-value", sc.expected.role]);
-      const batch = await runDaex(ctx, [
-        "browser",
-        "batch",
-        "--tab",
-        tabId,
-        "--steps",
-        JSON.stringify([
-          { action: "fill", selector: "#mf-email", value: sc.expected.email },
-          { action: "fill", selector: "#mf-notes", value: sc.expected.notes },
-          { action: "click", selector: "#mf-submit" },
-        ]),
-      ]);
+      const batch = await runDaex(
+        ctx,
+        ["browser", "batch", "--tab", tabId, "--steps", "-"],
+        {
+          stdinText: JSON.stringify([
+            { action: "fill", selector: "#mf-email", value: sc.expected.email },
+            { action: "fill", selector: "#mf-notes", value: sc.expected.notes },
+            { action: "click", selector: "#mf-submit" },
+          ]),
+        },
+      );
       if (batch.ok) {
-        await waitEvent(fixture.baseUrl, { page: "multi-form", seed, run }, (e) => e.kind === "multi_form_submitted", "multi_form_submitted");
+        await waitForLedgerEvent(fixture.baseUrl, { page: "multi-form", seed, run }, (e) => e.kind === "multi_form_submitted", "multi_form_submitted");
       }
       const events = await fetchLedger(fixture.baseUrl, { page: "multi-form", seed, run });
       const verified = verifyTaskLedger({ page: "multi-form", seed, run, events, cliReportedSuccess: batch.ok });
@@ -412,7 +398,7 @@ async function runBrowserSmoke(ctx, opts, checks) {
     }
   } finally {
     for (const tabId of openedTabs) {
-      await runDaex(ctx, ["browser", "close", "--tab", tabId]).catch(() => {});
+      await runDaex(ctx, ["browser", "close", "--tab", tabId]);
     }
     await fixture.close();
   }

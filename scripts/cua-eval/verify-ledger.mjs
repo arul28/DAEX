@@ -281,11 +281,18 @@ export function verifyTaskLedger({
       const closed = scoped.filter((e) => e.kind === "tab_closed");
       const openedA = opened.some((e) => e.data?.tabName === sc.tabA);
       const openedB = opened.some((e) => e.data?.tabName === sc.tabB);
-      const pingedB = pinged.some((e) => e.data?.tabName === sc.tabB);
+      const pingedA = pinged.filter((e) => e.data?.tabName === sc.tabA);
+      const pingedB = pinged.filter((e) => e.data?.tabName === sc.tabB);
+      const closedB = closed.filter((e) => e.data?.tabName === sc.tabB);
+      wrongClicks = pingedA.length;
 
       if (!openedA) reasons.push(`Tab A (${sc.tabA}) was never opened.`);
       if (!openedB) reasons.push(`Tab B (${sc.tabB}) was never opened.`);
-      if (!pingedB) reasons.push(`Surviving tab B (${sc.tabB}) was never pinged after closing tab A.`);
+      if (pingedA.length > 0) reasons.push(`Tab A (${sc.tabA}) was unexpectedly pinged instead of surviving tab B.`);
+      if (!pingedB.length) reasons.push(`Surviving tab B (${sc.tabB}) was never pinged after closing tab A.`);
+      if (closedB.length > 0 && pingedB.length > 0 && (closedB[0].seq ?? 0) < (pingedB[0].seq ?? 0)) {
+        reasons.push(`Tab B (${sc.tabB}) closed before its isolation ping.`);
+      }
       passed = reasons.length === 0;
       evidence = {
         tabA: sc.tabA,

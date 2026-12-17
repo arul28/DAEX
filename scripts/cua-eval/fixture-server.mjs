@@ -56,6 +56,14 @@ function escapeHtml(text) {
     .replace(/'/g, "&#39;");
 }
 
+/** Escapes `<`, `>`, `&` so embedded JSON cannot break out of inline `<script>` tags. */
+function safeJsonForScript(value) {
+  return JSON.stringify(value)
+    .replace(/</g, "\\u003c")
+    .replace(/>/g, "\\u003e")
+    .replace(/&/g, "\\u0026");
+}
+
 function sendResponse(res, statusCode, contentType, body) {
   const payload = Buffer.isBuffer(body) ? body : Buffer.from(String(body), "utf8");
   res.writeHead(statusCode, {
@@ -141,7 +149,7 @@ function baseLayout(title, bodyHtml, scriptJs, { page, seed, run }) {
   </main>
   <script>
     (() => {
-      const META = ${JSON.stringify({ page, seed, run })};
+      const META = ${safeJsonForScript({ page, seed, run })};
       let ackSeq = 0;
       window.__recordEvent = async function recordEvent(kind, data = {}) {
         const payload = { ...META, kind, ...data };
@@ -157,7 +165,9 @@ function baseLayout(title, bodyHtml, scriptJs, { page, seed, run }) {
           const el = document.getElementById("ledger-status");
           if (el) el.dataset.lastSeq = String(ackSeq);
           return json;
-        } catch {
+        } catch (err) {
+          const el = document.getElementById("ledger-status");
+          if (el) el.dataset.lastError = String(err && err.message ? err.message : err);
           return null;
         }
       };
@@ -204,10 +214,10 @@ function renderAccountsPage(seed, run, searchParams) {
   `;
 
   const script = `(() => {
-    const SC = ${JSON.stringify(sc)};
-    const REORDER_ON_SIGNAL = ${JSON.stringify(reorderOnSignal)};
-    const REORDER_MS = ${JSON.stringify(reorderMs)};
-    const RUN = ${JSON.stringify(run)};
+    const SC = ${safeJsonForScript(sc)};
+    const REORDER_ON_SIGNAL = ${safeJsonForScript(reorderOnSignal)};
+    const REORDER_MS = ${safeJsonForScript(reorderMs)};
+    const RUN = ${safeJsonForScript(run)};
     let currentOrder = SC.initialOrder.slice();
     let phase = "initial";
     const table = document.getElementById("accounts-table");
@@ -271,7 +281,9 @@ function renderAccountsPage(seed, run, searchParams) {
           if (data && data.signaled && phase === "initial") {
             applyOrderInPlace(SC.reorderedOrder, "reordered");
           }
-        } catch {}
+        } catch (err) {
+          status.dataset.signalError = String(err && err.message ? err.message : err);
+        }
       };
       waitSignal();
     } else if (REORDER_MS > 0) {
@@ -313,7 +325,7 @@ function renderInvoicesPage(seed, run) {
   `;
 
   const script = `(() => {
-    const SC = ${JSON.stringify(sc)};
+    const SC = ${safeJsonForScript(sc)};
     const status = document.getElementById("ledger-status");
     document.querySelectorAll("tr.invoice-row").forEach((tr) => {
       const invoiceId = tr.dataset.invoiceId;
@@ -372,7 +384,7 @@ function renderCoveredPage(seed, run) {
   `;
 
   const script = `(() => {
-    const SC = ${JSON.stringify(sc)};
+    const SC = ${safeJsonForScript(sc)};
     const overlay = document.getElementById(SC.blockerId);
     const dismissBtn = document.getElementById("dismiss-overlay");
     const deployBtn = document.getElementById("deploy-btn");
@@ -429,7 +441,7 @@ function renderSlowPage(seed, run, searchParams) {
   `;
 
   const script = `(() => {
-    const SC = ${JSON.stringify(sc)};
+    const SC = ${safeJsonForScript(sc)};
     const stage = document.getElementById("slow-stage");
     const status = document.getElementById("ledger-status");
 
@@ -531,7 +543,7 @@ function renderRichDomPage(seed, run) {
   `;
 
   const script = `(() => {
-    const SC = ${JSON.stringify(sc)};
+    const SC = ${safeJsonForScript(sc)};
     const status = document.getElementById("ledger-status");
     let selectedPriority = "";
     let selectedRegion = "";
@@ -620,7 +632,7 @@ function renderCanvasPage(seed, run) {
   `;
 
   const script = `(() => {
-    const SC = ${JSON.stringify(sc)};
+    const SC = ${safeJsonForScript(sc)};
     const canvas = document.getElementById("draw-canvas");
     const ctx = canvas.getContext("2d");
     const metricsEl = document.getElementById("canvas-metrics");
@@ -776,7 +788,7 @@ function renderAuthGatePage(seed, run) {
   `;
 
   const script = `(() => {
-    const SC = ${JSON.stringify(sc)};
+    const SC = ${safeJsonForScript(sc)};
     const status = document.getElementById("ledger-status");
     const pw = document.getElementById("auth-password");
     let pwLogged = false;
@@ -819,7 +831,7 @@ function renderTabsPage(seed, run, searchParams) {
   `;
 
   const script = `(() => {
-    const TAB_NAME = ${JSON.stringify(tabName)};
+    const TAB_NAME = ${safeJsonForScript(tabName)};
     const status = document.getElementById("ledger-status");
     let pings = 0;
 
@@ -871,7 +883,7 @@ function renderMultiFormPage(seed, run) {
   `;
 
   const script = `(() => {
-    const SC = ${JSON.stringify(sc)};
+    const SC = ${safeJsonForScript(sc)};
     const status = document.getElementById("ledger-status");
 
     document.getElementById("multi-form").addEventListener("submit", (ev) => {

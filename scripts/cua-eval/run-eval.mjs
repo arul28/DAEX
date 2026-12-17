@@ -22,15 +22,19 @@ import path from "node:path";
 import { pathToFileURL } from "node:url";
 import {
   computeLatencyStats,
+  elementBounds,
   extractErrorMessage,
+  extractObservedElements,
+  extractTabId,
+  fetchLedger,
   formatMs,
   httpJson,
-  isRecord,
+  listStatusTabs,
   markdownTable,
-  pollUntil,
   resolveCliSpec,
   round2,
   runDaex,
+  waitForLedgerEvent,
 } from "./cli-client.mjs";
 import { startFixtureServer } from "./fixture-server.mjs";
 import {
@@ -84,14 +88,20 @@ function parseArgs(argv) {
         .split(",")
         .map((s) => s.trim().toLowerCase())
         .filter(Boolean);
-    } else if (arg === "--seeds") opts.seeds = Math.max(1, Number(next()) || 1);
-    else if (arg === "--seed-list") {
+    } else if (arg === "--seeds") {
+      const n = Number(next());
+      if (!Number.isInteger(n) || n < 1) throw new Error("--seeds must be a positive integer.");
+      opts.seeds = n;
+    } else if (arg === "--seed-list") {
       opts.seedList = next()
         .split(",")
         .map((s) => Number(s.trim()))
         .filter((n) => Number.isFinite(n) && n > 0);
-    } else if (arg === "--repeats") opts.repeats = Math.max(1, Number(next()) || 5);
-    else if (arg === "--delay-ms") opts.delayMs = Math.max(50, Number(next()) || 450);
+    } else if (arg === "--repeats") {
+      const n = Number(next());
+      if (!Number.isInteger(n) || n < 1) throw new Error("--repeats must be a positive integer.");
+      opts.repeats = n;
+    } else if (arg === "--delay-ms") opts.delayMs = Math.max(50, Number(next()) || 450);
     else if (arg === "--out") opts.out = next();
     else if (arg === "--md-out") opts.mdOut = next();
     else if (arg === "--lane" || arg === "--lane-id") opts.laneId = next();
@@ -120,76 +130,6 @@ function parseArgs(argv) {
 
 function log(opts, msg) {
   if (!opts.quiet) process.stderr.write(`${msg}\n`);
-}
-
-function extractTabId(reply) {
-  const d = reply?.data;
-  if (!isRecord(d)) return null;
-  if (typeof d.targetTabId === "string" && d.targetTabId) return d.targetTabId;
-  if (typeof d.tabId === "string" && d.tabId) return d.tabId;
-  if (typeof d.activeTabId === "string" && d.activeTabId) return d.activeTabId;
-  if (Array.isArray(d.tabs) && d.tabs.length) {
-    const last = d.tabs[d.tabs.length - 1];
-    if (typeof last?.id === "string" && last.id) return last.id;
-  }
-  return null;
-}
-
-function extractObservedElements(reply) {
-  const d = reply?.data;
-  if (!isRecord(d)) return [];
-  if (isRecord(d.dom) && Array.isArray(d.dom.elements)) return d.dom.elements;
-  if (Array.isArray(d.elements)) return d.elements;
-  if (isRecord(d.observation) && isRecord(d.observation.dom) && Array.isArray(d.observation.dom.elements)) {
-    return d.observation.dom.elements;
-  }
-  return [];
-}
-
-function listStatusTabs(reply) {
-  const d = reply?.data;
-  if (!isRecord(d)) return [];
-  if (Array.isArray(d.tabs)) return d.tabs;
-  if (Array.isArray(d.machines)) {
-    return d.machines.flatMap((m) => (Array.isArray(m?.tabs) ? m.tabs : []));
-  }
-  return [];
-}
-
-function elementBounds(el) {
-  if (!isRecord(el)) return null;
-  const b = isRecord(el.frame)
-    ? el.frame
-    : isRecord(el.bounds)
-      ? el.bounds
-      : isRecord(el.rect)
-        ? el.rect
-        : el;
-  const x = Number(b.x ?? b.left);
-  const y = Number(b.y ?? b.top);
-  const width = Number(b.width);
-  const height = Number(b.height);
-  if (![x, y, width, height].every(Number.isFinite) || width <= 0 || height <= 0) return null;
-  return { x, y, width, height };
-}
-
-async function fetchLedger(baseUrl, { page, seed, run }) {
-  const qs = new URLSearchParams();
-  if (page) qs.set("page", page);
-  if (seed != null) qs.set("seed", String(seed));
-  if (run) qs.set("run", run);
-  const res = await httpJson(`${baseUrl}/__ledger?${qs.toString()}`);
-  return Array.isArray(res.json?.events) ? res.json.events : [];
-}
-
-async function waitForLedgerEvent(baseUrl, filter, predicate, label, timeoutMs = 8_000) {
-  return pollUntil(
-    async () => {
-      const events = await fetchLedger(baseUrl, filter);
-      return events.find(predicate) || null;
-    },
-    { timeoutMs, intervalMs: 50, label },
-  );
 }
 
 async function openFixtureTab(ctx, url) {
@@ -266,7 +206,11 @@ async function runBrowserContracts(ctx, baseUrl, seeds, opts) {
           ...result,
         });
       } catch (err) {
-        const events = await fetchLedger(baseUrl, { page: def.page, seed, run: runId }).catch(() => []);
+        let ledgerFetchErr = null;
+        const events = await fetchLedger(baseUrl, { page: def.page, seed, run: runId }).catch((e) => {
+          ledgerFetchErr = e instanceof Error ? e.message : String(e);
+          return [];
+        });
         const ledgerCheck = verifyTaskLedger({
           taskId: `${def.name}-seed-${seed}`,
           page: def.page,
@@ -287,7 +231,11 @@ async function runBrowserContracts(ctx, baseUrl, seeds, opts) {
           coveredClicks: ledgerCheck.coveredClicks,
           authBypassed: ledgerCheck.authBypassed,
           retries: 0,
-          reasons: [err instanceof Error ? err.message : String(err), ...ledgerCheck.reasons],
+          reasons: [
+            err instanceof Error ? err.message : String(err),
+            ...(ledgerFetchErr ? [`Ledger fetch failed: ${ledgerFetchErr}`] : []),
+            ...ledgerCheck.reasons,
+          ],
         });
       }
     }
@@ -804,14 +752,11 @@ async function testMultiFormContract(ctx, baseUrl, seed, runId) {
       { action: "fill", selector: "#mf-notes", value: sc.expected.notes },
       { action: "click", selector: "#mf-submit" },
     ];
-    const batch = await runDaex(ctx, [
-      "browser",
-      "batch",
-      "--tab",
-      tabId,
-      "--steps",
-      JSON.stringify(steps),
-    ]);
+    const batch = await runDaex(
+      ctx,
+      ["browser", "batch", "--tab", tabId, "--steps", "-"],
+      { stdinText: JSON.stringify(steps) },
+    );
     if (batch.ok) {
       await waitForLedgerEvent(baseUrl, { page: "multi-form", seed, run: runId }, (e) => e.kind === "multi_form_submitted", "multi_form_submitted");
     }
@@ -933,18 +878,17 @@ async function runBrowserBenchmarks(ctx, baseUrl, repeats, opts) {
       runDaex(ctx, ["browser", "click", "--tab", formTabId, "--selector", "#mf-submit"]),
     ));
     results.push(await measureVerb("batch", "browser", repeats, (i) =>
-      runDaex(ctx, [
-        "browser",
-        "batch",
-        "--tab",
-        formTabId,
-        "--steps",
-        JSON.stringify([
-          { action: "fill", selector: "#mf-email", value: `batch-${i}@daex.example` },
-          { action: "fill", selector: "#mf-notes", value: `bench note ${i}` },
-          { action: "click", selector: "#mf-submit" },
-        ]),
-      ]),
+      runDaex(
+        ctx,
+        ["browser", "batch", "--tab", formTabId, "--steps", "-"],
+        {
+          stdinText: JSON.stringify([
+            { action: "fill", selector: "#mf-email", value: `batch-${i}@daex.example` },
+            { action: "fill", selector: "#mf-notes", value: `bench note ${i}` },
+            { action: "click", selector: "#mf-submit" },
+          ]),
+        },
+      ),
     ));
 
     // Canvas drag --path benchmark
@@ -1080,7 +1024,7 @@ export function renderMarkdownReport(report) {
     `- **CLI:** \`${report.meta.cli}\``,
     `- **Socket:** \`${report.meta.socket || "(default)"}\``,
     `- **Surfaces:** ${report.meta.surfaces.join(", ")}`,
-    `- **Seeds:** ${report.meta.seeds.join(", ")} (${report.meta.seeds.length} seeds) · **Benchmark Repeats:** ${report.meta.repeats}`,
+    `- **Seeds:** ${report.meta.seeds.join(", ")} (${report.meta.seeds.length} ${report.meta.seeds.length === 1 ? "seed" : "seeds"}) · **Benchmark Repeats:** ${report.meta.repeats}`,
     `- **Overall Verdict:** **${report.ok ? "PASS" : "FAIL"}**`,
     "",
   ];
@@ -1090,7 +1034,7 @@ export function renderMarkdownReport(report) {
     lines.push("## 1. Correctness & Safety Stress Contracts (Server-Ledger Verified)");
     lines.push("");
     lines.push(
-      `Totals: **${s.passes}/${s.trials} passed**, **${s.failures} failures**, `
+      `Totals: **${s.passes}/${s.trials} passed**, **${s.failures} ${s.failures === 1 ? "failure" : "failures"}**, `
       + `**${s.falseSuccesses} false successes**, **${s.wrongClicks} wrong clicks**, `
       + `**${s.wrongDeletes} wrong deletes**, **${s.coveredClicks} covered clicks**, **${s.retries} retries**.`,
     );

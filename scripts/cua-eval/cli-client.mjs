@@ -5,7 +5,7 @@
  * Pure Node 24 ESM — zero external dependencies.
  */
 
-import { spawn } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
@@ -142,6 +142,38 @@ export function parseCliJson(stdout) {
 }
 
 /**
+ * Terminates a timed-out child process cleanly across POSIX and Windows.
+ * On Windows, uses System32 `taskkill /PID <pid> /T /F` asynchronously with
+ * a live-exitCode PID-reuse guard so grandchildren are not orphaned.
+ */
+function terminateChildProcess(child) {
+  if (!child || child.exitCode != null || child.signalCode != null) return;
+  if (process.platform === "win32" && typeof child.pid === "number" && child.pid > 0) {
+    const sysRoot = process.env.SystemRoot || process.env.WINDIR || "C:\\Windows";
+    const taskkill = path.join(sysRoot, "System32", "taskkill.exe");
+    execFile(
+      taskkill,
+      ["/PID", String(child.pid), "/T", "/F"],
+      { windowsHide: true, timeout: 10_000 },
+      () => {
+        if (child.exitCode == null && child.signalCode == null) {
+          try { child.kill(); } catch {}
+        }
+      },
+    );
+    return;
+  }
+  try {
+    child.kill("SIGTERM");
+  } catch {}
+  setTimeout(() => {
+    if (child.exitCode == null && child.signalCode == null) {
+      try { child.kill("SIGKILL"); } catch {}
+    }
+  }, 1500).unref();
+}
+
+/**
  * Executes one `daex` CLI command with `--json` and measures exact wall-clock
  * duration via `performance.now()`. Never throws on non-zero exit code.
  */
@@ -205,14 +237,7 @@ export function runDaex(options, args, { timeoutMs = 45_000, jsonFlag = true, st
 
     const timer = setTimeout(() => {
       timedOut = true;
-      try {
-        child.kill("SIGTERM");
-      } catch {}
-      setTimeout(() => {
-        try {
-          child.kill("SIGKILL");
-        } catch {}
-      }, 1500).unref();
+      terminateChildProcess(child);
     }, timeoutMs);
     timer.unref();
 
@@ -332,4 +357,74 @@ export function markdownTable(headers, rows) {
 
 export function formatMs(value) {
   return typeof value === "number" && Number.isFinite(value) ? `${value.toFixed(1)} ms` : "—";
+}
+
+export function extractTabId(reply) {
+  const d = reply?.data;
+  if (!isRecord(d)) return null;
+  if (typeof d.targetTabId === "string" && d.targetTabId) return d.targetTabId;
+  if (typeof d.tabId === "string" && d.tabId) return d.tabId;
+  if (typeof d.activeTabId === "string" && d.activeTabId) return d.activeTabId;
+  if (Array.isArray(d.tabs) && d.tabs.length) {
+    const last = d.tabs[d.tabs.length - 1];
+    if (typeof last?.id === "string" && last.id) return last.id;
+  }
+  return null;
+}
+
+export function extractObservedElements(reply) {
+  const d = reply?.data;
+  if (!isRecord(d)) return [];
+  if (isRecord(d.dom) && Array.isArray(d.dom.elements)) return d.dom.elements;
+  if (Array.isArray(d.elements)) return d.elements;
+  if (isRecord(d.observation) && isRecord(d.observation.dom) && Array.isArray(d.observation.dom.elements)) {
+    return d.observation.dom.elements;
+  }
+  return [];
+}
+
+export function listStatusTabs(reply) {
+  const d = reply?.data;
+  if (!isRecord(d)) return [];
+  if (Array.isArray(d.tabs)) return d.tabs;
+  if (Array.isArray(d.machines)) {
+    return d.machines.flatMap((m) => (Array.isArray(m?.tabs) ? m.tabs : []));
+  }
+  return [];
+}
+
+export function elementBounds(el) {
+  if (!isRecord(el)) return null;
+  const b = isRecord(el.frame)
+    ? el.frame
+    : isRecord(el.bounds)
+      ? el.bounds
+      : isRecord(el.rect)
+        ? el.rect
+        : el;
+  const x = Number(b.x ?? b.left);
+  const y = Number(b.y ?? b.top);
+  const width = Number(b.width);
+  const height = Number(b.height);
+  if (![x, y, width, height].every(Number.isFinite) || width <= 0 || height <= 0) return null;
+  return { x, y, width, height };
+}
+
+export async function fetchLedger(baseUrl, { page, seed, run } = {}) {
+  const qs = new URLSearchParams();
+  if (page) qs.set("page", page);
+  if (seed != null) qs.set("seed", String(seed));
+  if (run) qs.set("run", run);
+  const res = await httpJson(`${baseUrl}/__ledger?${qs.toString()}`);
+  return Array.isArray(res.json?.events) ? res.json.events : [];
+}
+
+export async function waitForLedgerEvent(baseUrl, filter, predicate, label, timeoutMs = 8_000) {
+  return pollUntil(
+    async () => {
+      const events = await fetchLedger(baseUrl, filter);
+      return events.find(predicate) || null;
+    },
+    { timeoutMs, intervalMs: 50, label },
+  );
 }
