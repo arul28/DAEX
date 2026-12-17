@@ -153,10 +153,12 @@ describe("ADE Cloud launch files from another machine", () => {
     expect(fs.readFileSync(copies[winRemoteImage]!, "utf8")).toBe("png-from-windows");
   });
 
-  it("fails fast with a plain sentence for evicted held paths or foreign paths missing on a local tab", async () => {
+  it("fails fast on evicted held paths, invalid base64, relative paths, and never falls back to local disk for explicit remote hints", async () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "cloud-launch-missing-"));
     roots.push(root);
     const dir = path.join(root, "copies");
+    const samePathHere = path.join(root, "secret.png");
+    fs.writeFileSync(samePathHere, "local-secret-image");
 
     await expect(copyLaunchFilesFromSource({
       attachments: [{ type: "file", path: "ade-held:gone/prompt.txt" }],
@@ -169,5 +171,34 @@ describe("ADE Cloud launch files from another machine", () => {
       dir,
       readSourceImage: null,
     })).rejects.toThrow(/missing\.txt isn't on this computer/);
+
+    // Security boundary: an explicitly remote attachment must never upload an unrelated local file at the same path.
+    await expect(copyLaunchFilesFromSource({
+      attachments: [{ type: "image", path: samePathHere }],
+      dir,
+      attachmentSources: {
+        [samePathHere]: { kind: "remote", targetId: "mac-2", projectId: "proj-1", rootPath: root },
+      },
+      readSourceImage: null,
+      readRemoteImage: async () => {
+        throw new Error("remote host offline");
+      },
+    })).rejects.toThrow(/remote host offline/);
+
+    // Invalid base64 & relative local paths are refused before decoding/reading.
+    await expect(copyLaunchFilesFromSource({
+      attachments: [{ type: "file", path: "ade-held:bad/broken.txt" }],
+      dir,
+      attachmentSources: {
+        "ade-held:bad/broken.txt": { kind: "bytes", data: "!!!not-base64!!!", filename: "broken.txt" },
+      },
+      readSourceImage: null,
+    })).rejects.toThrow(/couldn't read broken\.txt/);
+
+    await expect(copyLaunchFilesFromSource({
+      attachments: [{ type: "file", path: "relative/path.txt" }],
+      dir,
+      readSourceImage: null,
+    })).rejects.toThrow(/path\.txt isn't on this computer/);
   });
 });
