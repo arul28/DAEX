@@ -1,12 +1,16 @@
 -- DAEX as a Gravity advertiser (src/cloud/gravityAdvertiser.ts): the ad click
 -- that brought an account, and the conversions DAEX reports to Gravity's
 -- Conversions API. Additive only: apply this migration first, then deploy the
--- Worker. Nothing writes these tables for an account that did not arrive from
--- a Gravity ad. Both are removed with the account (`accountErasure.ts`).
+-- Worker. Nothing writes these tables for an account that neither arrived from
+-- a Gravity ad nor signed up in the US or Canada with ad measurement allowed
+-- (`organic`). Both are removed with the account (`accountErasure.ts`).
 
 -- The Gravity ad click of an account's sign-up, as the web app passed it
 -- (`unsafe_metadata.daex_gr`, re-checked in `gravityAttribution.ts`). One per
--- account, the first kept. `signup_ip` and `signup_user_agent` are the
+-- account, the first kept. `organic` 1: no ad click, but the web app marked the
+-- sign-up for Gravity (`unsafe_metadata.daex_gm`: analytics on, no Global
+-- Privacy Control, the US or Canada), so Gravity can match it to an ad the
+-- person saw; `click_json` is then `{}`. `signup_ip` and `signup_user_agent` are the
 -- sign-up's address and browser from Clerk, which Gravity expects with every event. `subscribed_at`: the first paid
 -- plan was reported, so a later one is not. `first_agent_run_at`: the same for
 -- the account's first agent run (`POST /cloud/first-agent-run`). Deleted 30 days after the click
@@ -14,6 +18,7 @@
 create table if not exists ad_attributions (
   user_id text primary key,
   click_json text not null,
+  organic integer not null default 0,
   visitor_id text,
   session_id text,
   client_context_json text,

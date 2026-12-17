@@ -31,13 +31,17 @@
  * Likewise the Gravity ad click that brought the person (`?daex_gr=` from the
  * site, or Gravity's own click parameters when an ad lands here directly;
  * `gravityAttribution.ts`), under the same consent plus Global Privacy
- * Control, for the account server to report that sign-up to Gravity.
+ * Control, for the account server to report that sign-up to Gravity. A
+ * sign-up with no click is marked for Gravity too (`daex_gm`), under the same
+ * consent, only in the US and Canada (`/_r`), and never after daex.dev passed
+ * this browser's analytics-off or GPC along (`?daex_gm=0`).
  */
 import {
   decodeGravityAttribution,
   encodeGravityAttribution,
   GRAVITY_ATTRIBUTION_PARAM,
   GRAVITY_CLICK_PARAMS,
+  GRAVITY_MEASURE_PARAM,
   gravityClickFromSearch,
   sanitizeGravityAttribution,
 } from "../../shared/gravityAttribution";
@@ -59,6 +63,10 @@ const SIGNUP_SOURCE_PARAM = "daex_src";
 const SIGNUP_ENTRY_KEY = "ade:web-signup-entry";
 const SIGNUP_ENTRY_PARAM = "daex_entry";
 const GRAVITY_ATTRIBUTION_KEY = "ade:web-gravity-attribution";
+/** `"1"`: daex.dev said this browser turned website analytics off or sends GPC (`?daex_gm=0`). Kept for good. */
+const GRAVITY_MEASURE_OFF_KEY = "ade:web-gravity-measure-off";
+/** This session's `/_r` answer: `"1"` the US or Canada, `"0"` anywhere else or unknown. */
+const GRAVITY_REGION_SESSION_KEY = "ade:web-gravity-measure-region";
 const SIGNUP_ATTRIBUTION_KEY = "ade:web-signup-attribution";
 const SIGNUP_CAMPAIGN_PARAM = "daex_campaign";
 const SIGNUP_ANON_ID_PARAM = "daex_aid";
@@ -802,15 +810,24 @@ export function rememberSignupSourceFromUrl(): void {
   const anonId = url.searchParams.get(SIGNUP_ANON_ID_PARAM);
   const attribution = signupAttributionFromParams(url.searchParams, source);
   const gravity = rememberGravityAttributionFromUrl(url);
+  const measureOff = url.searchParams.get(GRAVITY_MEASURE_PARAM) === "0";
+  if (measureOff) {
+    try {
+      storage()?.setItem(GRAVITY_MEASURE_OFF_KEY, "1");
+    } catch {
+      // Without storage nothing is reported either: `webGravityMeasure` needs storage too.
+    }
+  }
   if (
-    source === null
+    !url.searchParams.has(GRAVITY_MEASURE_PARAM)
+    && source === null
     && entry === null
     && anonId === null
     && !gravity
     && !url.searchParams.has(SIGNUP_CAMPAIGN_PARAM)
     && !UTM_PARAMS.some((key) => url.searchParams.has(key))
   ) return;
-  for (const key of [SIGNUP_SOURCE_PARAM, SIGNUP_ENTRY_PARAM, SIGNUP_CAMPAIGN_PARAM, SIGNUP_ANON_ID_PARAM, ...UTM_PARAMS]) {
+  for (const key of [SIGNUP_SOURCE_PARAM, SIGNUP_ENTRY_PARAM, SIGNUP_CAMPAIGN_PARAM, SIGNUP_ANON_ID_PARAM, GRAVITY_MEASURE_PARAM, ...UTM_PARAMS]) {
     url.searchParams.delete(key);
   }
   if (gravity) {
@@ -954,6 +971,57 @@ export function webGravityAttribution(): string | null {
     return null;
   } catch {
     return null;
+  }
+}
+
+/** Whether Gravity measurement is on here and daex.dev didn't pass this browser's "no" along. */
+function gravityMeasureOpen(): boolean {
+  if (!gravityAllowed()) return false;
+  try {
+    return storage()?.getItem(GRAVITY_MEASURE_OFF_KEY) !== "1";
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Asks this origin's `/_r` (`public/_worker.js`) once per browser session
+ * whether the visitor is in the US or Canada, the only places DAEX reports a
+ * sign-up to Gravity without an ad click. Production on DAEX's own web origin
+ * only; any failure counts as no.
+ */
+export function resolveWebGravityRegion(): void {
+  if (!import.meta.env.PROD || typeof window === "undefined") return;
+  if (window.location.protocol !== "https:" || !FIRST_PARTY_HOSTS.has(window.location.hostname)) return;
+  if (!gravityMeasureOpen()) return;
+  try {
+    if (window.sessionStorage.getItem(GRAVITY_REGION_SESSION_KEY) !== null) return;
+  } catch {
+    return;
+  }
+  void fetch("/_r", { credentials: "omit", cache: "no-store", signal: AbortSignal.timeout(5_000) })
+    .then(async (response) => (response.ok ? ((await response.json()) as { gravityMeasure?: unknown }) : null))
+    .catch(() => null)
+    .then((body) => {
+      try {
+        window.sessionStorage.setItem(GRAVITY_REGION_SESSION_KEY, body?.gravityMeasure === true ? "1" : "0");
+      } catch {
+        // Asked again next load.
+      }
+    });
+}
+
+/**
+ * Whether a sign-up from this browser may be reported to Gravity without an ad
+ * click (`daex_gm` in the sign-up's metadata): the same consent as the click,
+ * no "no" carried from daex.dev, and a visitor in the US or Canada.
+ */
+export function webGravityMeasure(): boolean {
+  if (!gravityMeasureOpen()) return false;
+  try {
+    return window.sessionStorage.getItem(GRAVITY_REGION_SESSION_KEY) === "1";
+  } catch {
+    return false;
   }
 }
 

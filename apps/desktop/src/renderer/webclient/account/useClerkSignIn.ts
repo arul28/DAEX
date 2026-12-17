@@ -11,7 +11,7 @@ import {
 } from "./clerkFrontendApi";
 import { runClerkCaptcha, signUpNeedsCaptcha } from "./clerkCaptcha";
 import { captureError } from "../../../shared/sentry/capture";
-import { forgetWebGravityAttribution } from "../preConnectAnalytics";
+import { forgetWebGravityAttribution, webGravityMeasure } from "../preConnectAnalytics";
 import { IN_APP_BROWSER_GOOGLE_HINT, isEmbeddedInAppBrowser } from "./inAppBrowser";
 import { sendXSignupConversion } from "./xSignupConversion";
 
@@ -122,7 +122,11 @@ function emailCodeFactor(signIn: ClerkSignIn): string | null {
     ?.emailAddressId ?? null;
 }
 
-/** The sign-up's `unsafe_metadata` param (a JSON string, as clerk-js sends it), or nothing. */
+/**
+ * The sign-up's `unsafe_metadata` param (a JSON string, as clerk-js sends it),
+ * or nothing. `daex_gm: "1"` lets the account server report the sign-up to
+ * Gravity without an ad click (`webGravityMeasure`).
+ */
 function signupMetadataParam(origin: ClerkSignInSetup["signupOrigin"]): { unsafe_metadata?: string } {
   if (!origin) return {};
   return {
@@ -136,6 +140,8 @@ function signupMetadataParam(origin: ClerkSignInSetup["signupOrigin"]): { unsafe
       ...(origin.attribution?.utm_campaign ? { daex_signup_utm_campaign: origin.attribution.utm_campaign } : {}),
       ...(origin.anonId ? { daex_signup_anon_id: origin.anonId } : {}),
       ...(origin.gravity ? { daex_gr: origin.gravity } : {}),
+      // Read at submit, after this session's region lookup has answered.
+      ...(webGravityMeasure() ? { daex_gm: "1" } : {}),
     }),
   };
 }

@@ -4,11 +4,18 @@
  * Gravity can tell which of its ads (shown in other AI apps) brought DAEX
  * accounts, and optimize campaigns for them.
  *
- * Only accounts that arrived from a Gravity ad are ever reported: the web app
- * passes the ad click with the sign-up (`unsafe_metadata.daex_gr`, checked
- * again in `gravityAttribution.ts`), and the Clerk webhook keeps it here
- * (`recordGravitySignupAttribution`). The site and the web app keep no click
- * for a browser with website analytics off or Global Privacy Control on.
+ * Two kinds of account are reported, and no other:
+ * - One that arrived from a Gravity ad: the web app passes the ad click with
+ *   the sign-up (`unsafe_metadata.daex_gr`, checked again in
+ *   `gravityAttribution.ts`), and the Clerk webhook keeps it here
+ *   (`recordGravitySignupAttribution`).
+ * - One with no click that the web app marked (`unsafe_metadata.daex_gm`,
+ *   `recordGravityOrganicSignup`): signed up in the US or Canada with website
+ *   analytics on and no Global Privacy Control, on daex.dev and in the web
+ *   app. Gravity matches it (email, IP) to an ad the person saw, and credits
+ *   nothing otherwise. Its events carry no click parameters.
+ * The site and the web app keep and mark nothing for a browser with website
+ * analytics off or Global Privacy Control on.
  *
  * Events (all carry every stored Gravity click parameter, the sign-up's IP,
  * the account email (Gravity hashes it) and a one-way account id):
@@ -43,7 +50,6 @@ import {
   GRAVITY_ATTRIBUTION_MAX_AGE_MS,
   sanitizeGravityAttribution,
   type GravityAttribution,
-  type GravityClick,
 } from "../../../desktop/src/shared/gravityAttribution";
 import { sha256Hex } from "../sinkUtils";
 import { CLOUD_PATHS } from "./contract";
@@ -90,6 +96,7 @@ const DONE_STATUSES = new Set(["accepted", "ok", "duplicate", "test_ok", "skippe
 
 type AttributionRow = {
   click_json: string;
+  organic: number;
   visitor_id: string | null;
   session_id: string | null;
   client_context_json: string | null;
@@ -179,6 +186,24 @@ export async function recordGravitySignupAttribution(
   return attribution;
 }
 
+/**
+ * Keeps a sign-up with no ad click that the web app marked for Gravity
+ * (`unsafe_metadata.daex_gm`), so its conversions are reported without click
+ * parameters. A click kept first stays. Answers whether it is kept.
+ */
+export async function recordGravityOrganicSignup(
+  env: Pick<GravityAdvertiserEnv, "DB">,
+  args: { userId: string; signupIp: string | null; signupUserAgent: string | null; signedUpAtMs: number },
+): Promise<boolean> {
+  const inserted = await env.DB.prepare(`
+    insert or ignore into ad_attributions (user_id, click_json, organic, signup_ip, signup_user_agent, captured_at, created_at)
+    values (?, '{}', 1, ?, ?, ?, ?)
+  `).bind(args.userId, args.signupIp, args.signupUserAgent, args.signedUpAtMs, args.signedUpAtMs).run();
+  if (!inserted.meta?.changes) return false;
+  logCloud("cloud.gravity_advertiser.organic_kept", {});
+  return true;
+}
+
 /** Turning ads off is the account's "sale/sharing" opt-out (privacy policy, Ads section): nothing more goes to Gravity. */
 async function optedOut(env: Pick<GravityAdvertiserEnv, "DB">, userId: string): Promise<boolean> {
   const row = await env.DB.prepare("select consent from cloud_sponsored_consent where user_id = ?")
@@ -186,12 +211,24 @@ async function optedOut(env: Pick<GravityAdvertiserEnv, "DB">, userId: string): 
   return row?.consent === "declined";
 }
 
-async function readAttribution(env: Pick<GravityAdvertiserEnv, "DB">, userId: string, atMs: number): Promise<{ attribution: GravityAttribution; signupIp: string | null; signupUserAgent: string | null } | null> {
+type FoundAttribution = {
+  /** Null for an organic sign-up: no click parameters go to Gravity. */
+  attribution: GravityAttribution | null;
+  signupIp: string | null;
+  signupUserAgent: string | null;
+};
+
+async function readAttribution(env: Pick<GravityAdvertiserEnv, "DB">, userId: string, atMs: number): Promise<FoundAttribution | null> {
   const row = await env.DB.prepare(`
-    select click_json, visitor_id, session_id, client_context_json, landing_url, signup_ip, signup_user_agent, captured_at
+    select click_json, organic, visitor_id, session_id, client_context_json, landing_url, signup_ip, signup_user_agent, captured_at
     from ad_attributions where user_id = ?
   `).bind(userId).first<AttributionRow>();
   if (!row) return null;
+  if (row.organic === 1) {
+    // The same 30 days as a click: past them the row is deleted anyway.
+    if (atMs - row.captured_at > GRAVITY_ATTRIBUTION_MAX_AGE_MS) return null;
+    return { attribution: null, signupIp: row.signup_ip, signupUserAgent: row.signup_user_agent };
+  }
   const attribution = sanitizeGravityAttribution({
     click: parseJson(row.click_json),
     capturedAt: row.captured_at,
@@ -203,12 +240,12 @@ async function readAttribution(env: Pick<GravityAdvertiserEnv, "DB">, userId: st
   return attribution ? { attribution, signupIp: row.signup_ip, signupUserAgent: row.signup_user_agent } : null;
 }
 
-function userDataOf(click: GravityClick, attribution: GravityAttribution, signupIp: string | null, signupUserAgent: string | null, externalId: string): Record<string, unknown> {
+function userDataOf(attribution: GravityAttribution | null, signupIp: string | null, signupUserAgent: string | null, externalId: string): Record<string, unknown> {
   return {
     // Every Gravity parameter as it arrived: Gravity attributes with the whole set, never `grclid` alone.
-    ...click,
-    ...(attribution.visitorId ? { visitor_id: attribution.visitorId } : {}),
-    ...(attribution.sessionId ? { session_id: attribution.sessionId } : {}),
+    ...(attribution?.click ?? {}),
+    ...(attribution?.visitorId ? { visitor_id: attribution.visitorId } : {}),
+    ...(attribution?.sessionId ? { session_id: attribution.sessionId } : {}),
     ...(signupIp ? { client_ip_address: signupIp } : {}),
     ...(signupUserAgent ? { client_user_agent: signupUserAgent } : {}),
     external_id: [externalId],
@@ -216,8 +253,8 @@ function userDataOf(click: GravityClick, attribution: GravityAttribution, signup
 }
 
 /**
- * Reports one conversion of an account that arrived from a Gravity ad; does
- * nothing for any other account. Never throws: a failure is reported, and the
+ * Reports one conversion of an account that arrived from a Gravity ad or was
+ * marked for Gravity at sign-up; does nothing for any other account. Never throws: a failure is reported, and the
  * caller (a webhook, a billing change) goes on.
  */
 export async function reportGravityConversion(
@@ -258,8 +295,8 @@ export async function reportGravityConversion(
       event_id: eventId,
       action_source: conversion.source,
       ...(conversion.source === "website" ? { event_source_url: `${webOrigin.replace(/\/+$/, "")}/` } : {}),
-      user_data: userDataOf(found.attribution.click, found.attribution, found.signupIp, found.signupUserAgent, externalId),
-      ...(found.attribution.clientContext ? { client_context: found.attribution.clientContext } : {}),
+      user_data: userDataOf(found.attribution, found.signupIp, found.signupUserAgent, externalId),
+      ...(found.attribution?.clientContext ? { client_context: found.attribution.clientContext } : {}),
       ...(args.value !== undefined || args.contentName
         ? {
           custom_data: {
@@ -276,7 +313,7 @@ export async function reportGravityConversion(
       values (?, ?, ?, ?, 0, ?)
     `).bind(eventKey, args.userId, JSON.stringify(event), nowMs, nowMs).run();
     if (!inserted.meta?.changes) return;
-    logCloud("cloud.gravity_advertiser.conversion_queued", { event: args.eventName });
+    logCloud("cloud.gravity_advertiser.conversion_queued", { event: args.eventName, organic: found.attribution === null });
     if (!gravityAdvertiserSending(env)) return;
     const row: OutboxRow = { event_key: eventKey, user_id: args.userId, event_json: JSON.stringify(event), created_at: nowMs, attempts: 0, next_attempt_at: nowMs };
     const send = sendRow(env, row, nowMs).catch((error: unknown) => {

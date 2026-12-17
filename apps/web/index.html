@@ -95,6 +95,8 @@
               ) {
                 target.searchParams.set("daex_gr", kept.v);
               }
+              // The person's own "no" here goes along (`GRAVITY_MEASURE_PARAM`): the sign-up isn't reported to Gravity.
+              if (!analyticsOn || gpc) target.searchParams.set("daex_gm", "0");
             } catch (e) {}
             // An ad's promo code this browser kept here (`src/lib/promoCode.ts`). It gives credits, so it is not analytics.
             try {

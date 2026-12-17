@@ -25,6 +25,12 @@ export type GravityClick = Partial<Record<GravityClickParam, string>>;
 
 /** The query parameter the click travels in between DAEX's own sites. */
 export const GRAVITY_ATTRIBUTION_PARAM = "daex_gr";
+/**
+ * `?daex_gm=0` on a link from daex.dev into the web app: this browser turned
+ * website analytics off there, or sends Global Privacy Control, so the web
+ * app must not mark its sign-up for Gravity measurement either.
+ */
+export const GRAVITY_MEASURE_PARAM = "daex_gm";
 /** A click older than this is dropped everywhere (Gravity attributes within 7 days today; its docs say that can change). */
 export const GRAVITY_ATTRIBUTION_MAX_AGE_MS = 30 * 24 * 60 * 60_000;
 /** An encoded click longer than this is refused unread. */

@@ -36,7 +36,7 @@ function delivery(body: unknown, id = "msg_1"): Request {
   });
 }
 
-function signup(daexGr?: unknown) {
+function signup(daexGr?: unknown, extra: Record<string, unknown> = {}) {
   return {
     type: "user.created",
     event_attributes: { http_request: { client_ip: "203.0.113.7", user_agent: "Mozilla/5.0 (Macintosh)" } },
@@ -44,7 +44,7 @@ function signup(daexGr?: unknown) {
       id: USER,
       created_at: NOW - 5_000,
       external_accounts: [{ provider: "oauth_github" }],
-      unsafe_metadata: { daex_signup_surface: "web_client", ...(daexGr === undefined ? {} : { daex_gr: daexGr }) },
+      unsafe_metadata: { daex_signup_surface: "web_client", ...(daexGr === undefined ? {} : { daex_gr: daexGr }), ...extra },
     },
   };
 }
@@ -134,6 +134,26 @@ describe("Gravity advertiser conversions", () => {
     }
     expect(sent).toHaveLength(0);
     expect(d1.rows("select user_id from ad_attributions")).toEqual([]);
+  });
+
+  it("reports a marked sign-up with no usable click without any click data, and an unmarked one not at all", async () => {
+    // Marked by the web app (the US or Canada, analytics on, no GPC), with a stale click: reported as organic.
+    const stale = kept({ capturedAt: NOW - 31 * 24 * 3_600_000 });
+    expect((await handleSignupAnalyticsRequest(delivery(signup(stale, { daex_gm: "1" })), env)).status).toBe(200);
+    // Any other value is no mark.
+    expect((await handleSignupAnalyticsRequest(delivery({ ...signup(undefined, { daex_gm: "true" }), data: { ...signup().data, id: "user_other" } }, "msg_2"), env)).status).toBe(200);
+
+    expect(sent).toHaveLength(1);
+    const [event] = (sent[0] as { data: Array<Record<string, unknown>> }).data;
+    expect(event).toMatchObject({ event_name: "CompleteRegistration", action_source: "website" });
+    expect(event?.client_context).toBeUndefined();
+    expect(event?.user_data).toEqual({
+      client_ip_address: "203.0.113.7",
+      client_user_agent: "Mozilla/5.0 (Macintosh)",
+      em: ["Person@Example.com"],
+      external_id: [expect.stringMatching(/^[0-9a-f]{32}$/)],
+    });
+    expect(d1.rows("select user_id, organic from ad_attributions")).toEqual([{ user_id: USER, organic: 1 }]);
   });
 
   it("reports only the first paid plan, never after ads are turned off, and retries inside the dedupe window with the same event", async () => {

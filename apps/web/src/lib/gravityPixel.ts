@@ -30,6 +30,7 @@ import {
   decodeGravityAttribution,
   encodeGravityAttribution,
   GRAVITY_ATTRIBUTION_PARAM,
+  GRAVITY_MEASURE_PARAM,
   gravityClickFromSearch,
   sanitizeGravityAttribution,
   type GravityAttribution,
@@ -240,16 +241,24 @@ export function loadGravityPixel(): void {
 
 /**
  * At a click on a link into the web app (`webClientOrigin`): the kept click,
- * with the Pixel's latest ids, goes along as `?daex_gr=`. Nothing when ad
- * measurement is off or no click is kept.
+ * with the Pixel's latest ids, goes along as `?daex_gr=`. When this browser
+ * turned website analytics off or sends Global Privacy Control, the link
+ * carries `?daex_gm=0` instead, so the web app doesn't report the sign-up to
+ * Gravity. Nothing otherwise.
  */
 export function decorateWebClientLinkWithGravity(target: Element, webClientOrigin: string, nowMs = Date.now()): void {
-  if (!gravityMeasurementAllowed()) return;
   const anchor = target.closest("a[href]");
   if (!(anchor instanceof HTMLAnchorElement)) return;
   try {
     const url = new URL(anchor.href);
     if (url.origin !== new URL(webClientOrigin).origin) return;
+    // The person's own "no" here goes along, so the web app doesn't mark the sign-up for Gravity either.
+    if (navigator.globalPrivacyControl === true || !isMarketingAnalyticsEnabled()) {
+      url.searchParams.set(GRAVITY_MEASURE_PARAM, "0");
+      anchor.href = url.toString();
+      return;
+    }
+    if (!gravityMeasurementAllowed()) return;
     const attribution = refreshFromPixel(nowMs);
     if (!attribution) return;
     url.searchParams.set(GRAVITY_ATTRIBUTION_PARAM, encodeGravityAttribution(attribution));

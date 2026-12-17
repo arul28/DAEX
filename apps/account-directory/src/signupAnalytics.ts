@@ -48,7 +48,7 @@ import { verifyWebhookSignature } from "./webhookSignature";
 import { handleClerkEmailCreated } from "./newDeviceEmail";
 import { scheduleWelcomeEmail } from "./welcomeEmail";
 import type { CloudWaitUntil } from "./cloud/analytics";
-import { recordGravitySignupAttribution, reportGravityConversion, type GravityAdvertiserEnv } from "./cloud/gravityAdvertiser";
+import { recordGravityOrganicSignup, recordGravitySignupAttribution, reportGravityConversion, type GravityAdvertiserEnv } from "./cloud/gravityAdvertiser";
 import { parseClerkUserData } from "./laneShares/clerkAccount";
 import { upsertClerkAccountCache } from "./laneShares/shareRows";
 
@@ -213,7 +213,9 @@ export function signupOrigin(data: ClerkUserData | undefined): {
 /**
  * A sign-up that a Gravity ad brought (the web app passed the ad click as
  * `unsafe_metadata.daex_gr`): the click is kept and the sign-up reported to
- * Gravity (`cloud/gravityAdvertiser.ts`). Every other sign-up: nothing. Never
+ * Gravity (`cloud/gravityAdvertiser.ts`). Else one the web app marked for
+ * Gravity (`daex_gm: "1"`: the US or Canada, analytics on, no GPC) is reported
+ * without a click. Every other sign-up: nothing. Never
  * fails the webhook; a retried delivery keeps the first click and the same event.
  */
 async function reportGravitySignup(
@@ -228,10 +230,12 @@ async function reportGravitySignup(
   const metadata = typeof data?.unsafe_metadata === "object" && data.unsafe_metadata !== null
     ? data.unsafe_metadata as Record<string, unknown>
     : {};
-  if (metadata.daex_gr === undefined) return;
+  const measure = metadata.daex_gm === "1";
+  if (metadata.daex_gr === undefined && !measure) return;
   try {
-    const kept = await recordGravitySignupAttribution(env, { userId, encoded: metadata.daex_gr, signupIp, signupUserAgent: signupUa, signedUpAtMs: createdAtMs });
-    if (!kept) return;
+    const kept = metadata.daex_gr !== undefined
+      && await recordGravitySignupAttribution(env, { userId, encoded: metadata.daex_gr, signupIp, signupUserAgent: signupUa, signedUpAtMs: createdAtMs }) !== null;
+    if (!kept && !(measure && await recordGravityOrganicSignup(env, { userId, signupIp, signupUserAgent: signupUa, signedUpAtMs: createdAtMs }))) return;
     await reportGravityConversion(env, waitUntil, { userId, eventName: "CompleteRegistration", eventKey: "signup", eventTimeMs: createdAtMs });
   } catch (error) {
     reportCloudFailure("cloud.gravity_advertiser.signup_failed", { message: error instanceof Error ? error.message : "unknown" }, "signup");
