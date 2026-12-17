@@ -33,6 +33,13 @@ vi.mock("../git/git", async (importOriginal) => ({
 // The worktree check runs git in a real folder; these lanes have none.
 vi.mock("../git/gitWorktreeRoot", () => ({ isGitWorktreeRoot: vi.fn(async () => true) }));
 
+// Exercise the mocked child process on Windows as well as Unix. The worker
+// would spawn a real gh outside Vitest's module mocks.
+vi.mock("../shared/offThreadSpawn", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../shared/offThreadSpawn")>()),
+  offThreadSpawnEnabled: () => false,
+}));
+
 vi.mock("node:child_process", async (importOriginal) => ({
   ...(await importOriginal<typeof import("node:child_process")>()),
   spawn: (...args: unknown[]) => mockChildProcess.spawn(...args),
@@ -4722,7 +4729,7 @@ describe("prService.land", () => {
 
     const result = await service.land({ prId: "pr-admin", method: "squash", bypassRules: true });
 
-    expect(result.success).toBe(true);
+    expect(result.success, result.error ?? undefined).toBe(true);
     expect(mockChildProcess.spawn).toHaveBeenCalledWith(
       "gh",
       expect.arrayContaining(["pr", "merge", "--admin"]),
@@ -5874,6 +5881,22 @@ describe("prService destructive paths on a PR with no local row", () => {
       ...extra,
     });
   }
+
+  it("binds unlinked number writes to the project and rejects foreign coordinates before mutation", async () => {
+    const db = makeMockDb();
+    installPullRequestRowStore(db);
+    const githubService = githubWithPull(makeGitHubPull({ number: 404 }));
+    const { service } = buildService({ db, githubService });
+
+    await expect(service.closePr({ prId: "gh:elsewhere/other#404" })).rejects.toThrow(/repository/i);
+    expect(githubService.apiRequest).not.toHaveBeenCalled();
+    await service.closePr({ prId: "404" });
+    expect(githubService.apiRequest).toHaveBeenCalledWith(expect.objectContaining({
+      method: "PATCH",
+      path: `/repos/${REPO.owner}/${REPO.name}/pulls/404`,
+      body: { state: "closed" },
+    }));
+  });
 
   it("refuses to clean up a fork PR's branch out of this repository", async () => {
     const db = makeMockDb();

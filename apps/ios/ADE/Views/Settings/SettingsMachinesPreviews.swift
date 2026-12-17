@@ -1,21 +1,21 @@
 import SwiftUI
 
 #if DEBUG
-/// `-adePreviewScreen settings-machines`: the machine dashboard (connected
-/// cards, ready, asleep or offline), from fixtures. `settings-machine-page` opens the
-/// MacBook's machine page; `settings-machine-page-failing` opens the Studio
-/// install whose last connect failed. `settings-machine-updates` puts the
-/// Studio (Stable) and the MacBook (Beta) one build behind their tracks, so
-/// both rows show Update and the section shows "Update all";
-/// `settings-machine-update-page` opens the Studio's page with its ADE card.
-/// `settings-machine-updates-canary`: after Update all → confirm, the canary
-/// holds in Verifying health (the other row waits, with Cancel);
-/// `settings-machine-updates-canary-stopped`: after Update all → confirm, the
-/// canary stops the rollout.
-/// Update asks with fixed answers and sends nothing.
+/// `-adePreviewScreen settings-machines`: the unified Machines list (flat rows,
+/// live count, Beta trailing tag, Available, Asleep or offline + Older, DAEX Cloud),
+/// rendered with the ACTUAL production `MachinesListContent`, `SettingsMachinePageContent`,
+/// and `MachineScreensSection` views.
+///
+/// `settings-machine-page` opens the MacBook's unified per-computer page (real displays
+/// + Add display). `settings-machine-page-failing` opens the Studio install whose last
+/// connect failed. `settings-machine-updates`, `settings-machine-update-page`,
+/// `settings-machine-updates-canary`, and `settings-machine-updates-canary-stopped`
+/// exercise the update flows. Tapping the live `windows` machine opens the blocked
+/// Windows Remote Desktop state with its plain-English remedy sheet.
 struct SettingsMachinesPreviewHost: View {
   var showsPage = false
   var showsFailingPage = false
+  var showsBlockedWindowsPage = false
   var showsUpdates = false
   /// The fixture canary's verdict; nil holds it until Cancel.
   var canaryVerdict: MachineCanaryVerdict? = .healthy
@@ -24,6 +24,13 @@ struct SettingsMachinesPreviewHost: View {
   @State private var removed = false
 
   static let updateOrigin = "settings.machines.fixture"
+
+  static let cloudSample = MachinesCloudSummary(
+    computerCount: 2,
+    awakeCount: 1,
+    creditsText: "416 credits",
+    canOpenPage: true
+  )
 
   /// One build behind on each track: Stable 1.2.126 → 1.2.127 and Beta
   /// 1.2.128-beta.1 → 1.2.128-beta.2.
@@ -85,9 +92,18 @@ struct SettingsMachinesPreviewHost: View {
         RemoteRosterProject(projectId: "ade", displayName: Brand.name, booted: true, runningCount: 1, attentionCount: 0, lanes: screenLanes, chats: []),
         RemoteRosterProject(projectId: "versic", displayName: "Versic", booted: true, runningCount: 0, attentionCount: 0, lanes: [], chats: []),
       ],
-      // This machine runs Beta; the Studio above runs Stable.
       appVersion: "1.2.128-beta.3",
       computerName: "MacBook Pro (97)", install: Brand.name, platformHint: "darwin"
+    ),
+    SettingsMachine(
+      id: "windows-live", name: "windows · \(Brand.name) Beta", symbol: "desktopcomputer", machineKey: "machine:windows-live",
+      account: nil, link: .connected(.live, gaveUp: false), online: true, isAsleep: false, lastSeenAt: nil,
+      hiddenIdentity: "windows-live", detail: "Local network · plugged in",
+      projects: [
+        RemoteRosterProject(projectId: "ade-win", displayName: Brand.name, booted: true, runningCount: 0, attentionCount: 0, lanes: screenLanes, chats: []),
+      ],
+      appVersion: "1.2.128-beta.3",
+      computerName: "windows", install: "\(Brand.name) Beta", platformHint: "win32"
     ),
     SettingsMachine(
       id: "alpha", name: "arul · \(Brand.name) Alpha", symbol: "desktopcomputer", machineKey: "machine:alpha",
@@ -95,8 +111,6 @@ struct SettingsMachinesPreviewHost: View {
       lastSeenAt: Date().addingTimeInterval(-6 * 3600), hiddenIdentity: "alpha", detail: nil, projects: [],
       computerName: "arul", install: "\(Brand.name) Alpha", platformHint: "linux"
     ),
-    // Three more installs on the Studio: a dev home, Beta (its last connect
-    // failed), and a long-named dev install that is offline.
     SettingsMachine(
       id: "studio-dev", name: "Arul’s Mac Studio · ~/.ade-dev-first-run", symbol: "desktopcomputer",
       machineKey: "machine:studio-dev", account: nil, link: .available, online: true, isAsleep: false,
@@ -128,7 +142,7 @@ struct SettingsMachinesPreviewHost: View {
       lastSeenAt: Date().addingTimeInterval(-19 * 3600), hiddenIdentity: "windows", detail: nil, projects: [],
       computerName: "Studio PC", install: Brand.name, platformHint: "win32"
     ),
-    // Not seen for 12 days: folds under "Older · 1" in Available.
+    // Not seen for 12 days: folds under "Older · 1" in Asleep or offline.
     SettingsMachine(
       id: "old-air", name: "Old MacBook Air · \(Brand.name)", symbol: "laptopcomputer", machineKey: nil,
       account: nil, link: .available, online: false, isAsleep: false,
@@ -137,12 +151,39 @@ struct SettingsMachinesPreviewHost: View {
     ),
   ]
 
-  private func row(_ machine: SettingsMachine) -> some View {
-    SettingsMachineRow(
+  @ViewBuilder
+  private func detailPage(for machine: SettingsMachine) -> some View {
+    SettingsMachinePageContent(
       machine: machine,
       error: machine.id == Self.failingId ? Self.failingError : nil,
-      updateOrigin: showsUpdates ? Self.updateOrigin : nil
-    )
+      updateOrigin: showsUpdates ? Self.updateOrigin : nil,
+      actions: SettingsMachinePageActions(
+        rename: {},
+        removeFromAccount: { confirmRemove = true },
+        forgetOnAccount: {}
+      )
+    ) {
+      if machine.isLive {
+        MachineScreensSection(
+          machine: machine,
+          service: SyncMenuSafePublisher.shared.service,
+          previewScenario: .defaultFor(machine)
+        )
+      }
+    }
+    .navigationTitle(machine.title)
+    .navigationBarTitleDisplayMode(.large)
+  }
+
+  private func row(_ machine: SettingsMachine) -> some View {
+    SettingsMachineListRow(
+      machine: machine,
+      error: machine.id == Self.failingId ? Self.failingError : nil,
+      updateOrigin: showsUpdates ? Self.updateOrigin : nil,
+      horizontalInset: 16
+    ) {
+      detailPage(for: machine)
+    }
   }
 
   var body: some View {
@@ -161,71 +202,70 @@ struct SettingsMachinesPreviewHost: View {
 
   @ViewBuilder
   private var content: some View {
-      let machines = showsUpdates ? Self.updateMachines : Self.machines
-      if showsFailingPage, let failing = Self.machines.first(where: { $0.id == Self.failingId }) {
-        SettingsMachinePageContent(
-          machine: failing,
-          error: Self.failingError,
-          actions: SettingsMachinePageActions(rename: {}, removeFromAccount: {}, forgetOnAccount: {})
-        )
-        .navigationTitle("")
-        .navigationBarTitleDisplayMode(.inline)
-      } else if showsPage {
-        let machine = showsUpdates ? machines[0] : machines[1]
-        if removed {
-          ADEEmptyStateView(symbol: "desktopcomputer", title: "Machine gone", message: "This machine is no longer on your list.")
-            .navigationTitle("")
-            .navigationBarTitleDisplayMode(.inline)
-        } else {
-          SettingsMachinePageContent(
-            machine: machine,
-            updateOrigin: showsUpdates ? Self.updateOrigin : nil,
-            actions: SettingsMachinePageActions(
-              rename: {},
-              removeFromAccount: { confirmRemove = true },
-              forgetOnAccount: {}
-            )
-          )
-            .navigationTitle("")
-            .navigationBarTitleDisplayMode(.inline)
-            .confirmationDialog(
-              AccountMachineActionCopy.removeConfirmTitle(machine.name),
-              isPresented: $confirmRemove,
-              titleVisibility: .visible
-            ) {
-              Button(AccountMachineActionCopy.removeConfirmLabel, role: .destructive) {
-                removed = true
-              }
-              Button("Cancel", role: .cancel) {}
-            } message: {
-              Text(AccountMachineActionCopy.removeConfirmBody(machine.name, online: machine.online))
-            }
-        }
+    let machines = showsUpdates ? Self.updateMachines : Self.machines
+    if showsBlockedWindowsPage, let windows = machines.first(where: { $0.id == "windows-live" }) {
+      detailPage(for: windows)
+    } else if showsFailingPage, let failing = Self.machines.first(where: { $0.id == Self.failingId }) {
+      SettingsMachinePageContent(
+        machine: failing,
+        error: Self.failingError,
+        actions: SettingsMachinePageActions(rename: {}, removeFromAccount: {}, forgetOnAccount: {})
+      )
+      .navigationTitle(failing.title)
+      .navigationBarTitleDisplayMode(.large)
+    } else if showsPage {
+      let machine = showsUpdates ? machines[0] : machines[1]
+      if removed {
+        ADEEmptyStateView(symbol: "desktopcomputer", title: "Computer gone", message: "This computer is no longer on your list.")
+          .navigationTitle("")
+          .navigationBarTitleDisplayMode(.inline)
       } else {
-        ADESettingsPage(title: SettingsRoute.machines.title) {
-          SettingsMachineGroups(
-            machines: machines, query: $query, updateOrigin: showsUpdates ? Self.updateOrigin : nil,
-            needsAttention: { $0.id == Self.failingId },
-            row: row
-          )
-          ADESettingsSection("App") {
-            ADESettingsRows {
-              ADESettingsRow("Appearance", symbol: "circle.lefthalf.filled")
-              ADESettingsRow("Notifications", symbol: "bell")
-              ADESettingsRow("Usage", symbol: "chart.bar")
+        detailPage(for: machine)
+          .confirmationDialog(
+            AccountMachineActionCopy.removeConfirmTitle(machine.name),
+            isPresented: $confirmRemove,
+            titleVisibility: .visible
+          ) {
+            Button(AccountMachineActionCopy.removeConfirmLabel, role: .destructive) {
+              removed = true
             }
+            Button("Cancel", role: .cancel) {}
+          } message: {
+            Text(AccountMachineActionCopy.removeConfirmBody(machine.name, online: machine.online))
           }
-        }
-        .navigationTitle(SettingsRoute.machines.title)
       }
+    } else {
+      ScrollView {
+        MachinesListContent(
+          machines: machines,
+          query: $query,
+          updateOrigin: showsUpdates ? Self.updateOrigin : nil,
+          needsAttention: { $0.id == Self.failingId },
+          onAdd: {},
+          row: row,
+          cloudRow: {
+            ADEFlatSectionHeader(ADECloudMachine.name)
+              .padding(.horizontal, 16)
+              .padding(.top, 22)
+              .padding(.bottom, 4)
+            MachinesCloudFlatRow(summary: Self.cloudSample, showsChevron: true)
+          }
+        )
+        .frame(maxWidth: ADESettingsPageLayout.readingWidth, alignment: .leading)
+        .frame(maxWidth: .infinity)
+      }
+      .adeAtmosphericBackground(.ambient)
+      .navigationTitle(SettingsRoute.machines.title)
+      .navigationBarTitleDisplayMode(.large)
+      .toolbar {
+        ToolbarItem(placement: .topBarTrailing) {
+          SettingsMachineAddMenu(discoveredHostCount: 2) { _ in }
+        }
+      }
+    }
   }
 }
 
-/// The machine dashboard in Xcode's canvas: light, dark, and at an
-/// accessibility text size. The same fixture fleet as `settings-machines`:
-/// a Mac Studio (live), a MacBook (live, Beta), a Linux box
-/// that dropped, three more Studio installs (one failed to connect), a
-/// MacBook online nearby, a Windows PC asleep, and one folded under Older.
 #Preview("Machines · light") {
   SettingsMachinesPreviewHost()
     .environment(\.colorScheme, .light)
@@ -241,8 +281,12 @@ struct SettingsMachinesPreviewHost: View {
     .environment(\.dynamicTypeSize, .accessibility2)
 }
 
-#Preview("Machine page") {
+#Preview("Machine page · Mac") {
   SettingsMachinesPreviewHost(showsPage: true)
+}
+
+#Preview("Machine page · Windows blocked") {
+  SettingsMachinesPreviewHost(showsBlockedWindowsPage: true)
 }
 
 /// `-adePreviewScreen work-load-notice`: the Work list's "Couldn't load your

@@ -37,6 +37,11 @@ final class AppleDeviceViewerModel: ObservableObject {
   /// A Duo simulator's pose, from the stream. Nil for every other device and
   /// from hosts that do not send it.
   @Published private(set) var posture: AppleStreamPosture?
+  /// The simulator is powered off: watching never boots it, so the viewer
+  /// shows a clean Start state instead of an error.
+  @Published private(set) var deviceOff = false
+  /// A Start request sent from this phone is currently booting the simulator.
+  @Published private(set) var starting = false
 
   /// The socket, decoder, health clock, speed and redials, shared with the
   /// emulator's model. The config record's size is the helper's metrics in
@@ -112,17 +117,61 @@ final class AppleDeviceViewerModel: ObservableObject {
     stream.socket.onError = { [weak self] failure in
       guard let self else { return }
       self.endControl()
+      // The simulator powered off mid-stream: show the clean Start state.
+      if appleMessageIsDeviceOff(failure.message) {
+        self.deviceOff = true
+        self.stream.health.reset()
+        return
+      }
       // A transient drop is redialed quietly a few times first. A refusal, or
       // a drop once the budget is spent, offers Reconnect with its reason.
       if self.stream.scheduleAutoRetry(transient: failure.transient) { return }
-      self.stream.health.fail(failure.message)
+      self.stream.health.fail(appleSanitizedErrorMessage(failure.message))
     }
   }
 
   func start() async {
     guard !stream.started else { return }
     stream.started = true
+    if status == nil { await refreshStatus() }
     await connect()
+  }
+
+  /// Whether the simulator is currently reported as booted.
+  var deviceBooted: Bool { appleDeviceIsBooted(status) }
+
+  /// Whether this phone can boot the lane's simulator directly.
+  var canStart: Bool {
+    #if DEBUG
+    if isPreview { return true }
+    #endif
+    return syncService?.supportsAppleDeviceControl(laneId: laneId) ?? false
+  }
+
+  /// Boots the lane's simulator and connects the stream as soon as it is up.
+  func startDevice() async {
+    guard let syncService, !starting else { return }
+    starting = true
+    defer { starting = false }
+    appleViewerLog.notice("start simulator lane=\(self.laneId, privacy: .public)")
+    do {
+      try await syncService.startAppleDevice(
+        laneId: laneId,
+        chatSessionId: commandChatSessionId,
+        deviceUdid: status?.laneDevice?.udid ?? status?.device?.udid
+      )
+    } catch {
+      await refreshStatus()
+      if !deviceBooted {
+        notice = appleSanitizedErrorMessage((error as NSError).localizedDescription)
+      }
+      return
+    }
+    await refreshStatus()
+    if deviceOff || health.phase == .idle {
+      deviceOff = false
+      await reconnect()
+    }
   }
 
   func stop() {
@@ -178,15 +227,16 @@ final class AppleDeviceViewerModel: ObservableObject {
     notice = nil
   }
 
-  /// What the overlay says. The host's own capture error wins over the phone's
-  /// "no frames arrived", because the Mac knows why its helper stopped and this
-  /// end only knows that nothing showed up.
+  /// What the overlay says. Nil while the simulator is off (the view draws its
+  /// own clean Start placeholder). The host's own capture error wins over the
+  /// phone's "no frames arrived", sanitized of wire codes and CLI syntax.
   var overlayMessage: String? {
+    if deviceOff { return nil }
     guard let message = health.statusMessage else { return nil }
     if case .stalled = health.phase, let hostError = status?.stream?.lastError, !hostError.isEmpty {
-      return appleHostErrorMessage(hostError)
+      return appleSanitizedErrorMessage(hostError)
     }
-    return message
+    return appleSanitizedErrorMessage(message)
   }
 
   func refreshStatus() async {
@@ -194,6 +244,7 @@ final class AppleDeviceViewerModel: ObservableObject {
     guard let next = try? await syncService.fetchAppleDeviceStatus(laneId: laneId) else { return }
     let previousUdid = status?.device?.udid
     status = next
+    let booted = appleDeviceIsBooted(next)
     // A pose belongs to the device it came from: another one (perhaps rigid)
     // must not be drawn or folded a Duo's way until its own stream says so.
     if let previousUdid, next.device?.udid != previousUdid {
@@ -205,11 +256,23 @@ final class AppleDeviceViewerModel: ObservableObject {
       endControl(notice: "The simulator changed. You're watching.")
       return
     }
+    if mode == .controlling, next.device != nil, !booted {
+      endControl(notice: "The simulator turned off. You're watching.")
+    }
     // An agent's chat claimed the device: the host refuses this phone's
     // touches from now on, so stop offering them before the next one fails.
     if mode == .controlling,
        let owner = appleDeviceOwnerLabel(appleDeviceForeignOwner(next.owner, viewerChatSessionId: chatSessionId)) {
       endControl(notice: "\(owner) took the simulator. You're watching.")
+    }
+    // Down with no live picture: present the clean Start placeholder.
+    if !booted, next.device != nil, health.phase != .streaming, stream.started {
+      deviceOff = true
+    }
+    // It booted (from this phone's Start or on the Mac): connect immediately.
+    if booted, deviceOff, stream.started {
+      deviceOff = false
+      await reconnect()
     }
   }
 
@@ -430,13 +493,21 @@ final class AppleDeviceViewerModel: ObservableObject {
     do {
       ticket = try await syncService.requestAppleStreamTicket(laneId: laneId)
     } catch {
-      stream.health.fail(appleStreamTicketFailureMessage((error as NSError).localizedDescription))
+      guard stream.started else { return }
+      if appleErrorIsDeviceOff(error) {
+        // Watching never boots the simulator: show the clean Start placeholder.
+        deviceOff = true
+        stream.health.reset()
+        return
+      }
+      stream.health.fail(appleSanitizedErrorMessage(appleStreamTicketFailureMessage((error as NSError).localizedDescription)))
       return
     }
     // The view may have been dismissed while the ticket round-trip was in
     // flight. Connecting now would reopen the socket `stop()` just closed and
     // leave a live WebSocket (and the Mac's capture) with no teardown.
     guard stream.started, !Task.isCancelled else { return }
+    deviceOff = false
     stream.ticket = ticket
     if let size = Self.initialPixelSize(status: status, ticket: ticket) {
       stream.contentPixelSize = size

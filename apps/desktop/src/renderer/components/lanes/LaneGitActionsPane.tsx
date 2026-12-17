@@ -11,6 +11,7 @@ import {
 } from "../../state/appStore";
 import { trackPendingLaneCreate } from "../../lib/pendingLaneCreates";
 import { effectiveRuntimeBinding } from "../../lib/chatMachineRouting";
+import { arePathsEqual } from "../../lib/pathUtils";
 import {
   requestCrossMachineLanesForMachine,
   selectOtherMachineBranchStates,
@@ -44,6 +45,12 @@ import {
   WORK_TOOL_SECTION_LABEL_TEXT,
   WorkToolChromeButton,
 } from "../terminals/workToolChrome";
+import {
+  clearPendingGitDiffOpenRequest,
+  subscribeGitDiffOpenInTools,
+  takePendingGitDiffOpenRequest,
+  type GitDiffOpenRequest,
+} from "../terminals/workToolRequests";
 import { COLORS, MONO_FONT, SANS_FONT } from "./laneDesignTokens";
 import {
   buildChangeTree,
@@ -397,6 +404,11 @@ function LaneGitActionsPaneOnMachine({
   const [changesReadyForLane, setChangesReadyForLane] = useState<string | null>(
     initialCachedGitState?.changes ? laneId : null,
   );
+  // True once the current activation's fresh working-tree / branch reads have
+  // settled (cached reads still paint immediately, without prematurely dropping
+  // an unmatched `open_diff` request before fresh results arrive).
+  const [changesFreshForActivation, setChangesFreshForActivation] = useState(false);
+  const [branchFreshForActivation, setBranchFreshForActivation] = useState(false);
   // Bumped whenever the pane (re)loads a lane: becoming active again, or the
   // lane's branch moving. A commit made elsewhere leaves a clean tree clean, so
   // the change signature alone would not re-read the branch diff then.
@@ -485,6 +497,95 @@ function LaneGitActionsPaneOnMachine({
 
   const isViewingLane = useCallback((targetLaneId: string | null) => currentLaneIdRef.current === targetLaneId, []);
 
+  // Select a specific file's diff when requested from outside the pane (e.g.
+  // voice `navigate_ui` `open_diff`), matching unstaged → staged → branch.
+  // Gate on `active`, `laneId`, and originating runtime pin so a parked pane or
+  // a pane on another machine never steals a request meant for this runtime.
+  const [requestedDiff, setRequestedDiff] = useState<{ path: string; allowRefresh: boolean } | null>(null);
+  const refreshChangesRef = useRef<(targetLaneId?: string | null) => Promise<void>>(async () => {});
+  const diffWorkspaceRoot = lane?.worktreePath ?? pin.rootPath ?? projectRoot;
+  const matchesDiffRequestRef = useRef<(req: GitDiffOpenRequest) => boolean>(() => false);
+  matchesDiffRequestRef.current = (req: GitDiffOpenRequest) => {
+    if (req.laneId && req.laneId !== laneId) return false;
+    const reqStateKey = projectStateKeyForBinding(
+      effectiveRuntimeBinding(req.pin, projectBinding),
+      projectRoot,
+    );
+    return reqStateKey === projectStateKey;
+  };
+
+  useEffect(() => {
+    if (!active) {
+      setRequestedDiff(null);
+      return;
+    }
+    const pending = takePendingGitDiffOpenRequest((req) => matchesDiffRequestRef.current(req));
+    setRequestedDiff(
+      pending?.path ? { path: pending.path.replace(/\\/g, "/").replace(/^\.\//, ""), allowRefresh: false } : null,
+    );
+    return subscribeGitDiffOpenInTools((req) => {
+      if (!matchesDiffRequestRef.current(req)) return;
+      clearPendingGitDiffOpenRequest(req.nonce);
+      setRequestedDiff(
+        req.path ? { path: req.path.replace(/\\/g, "/").replace(/^\.\//, ""), allowRefresh: true } : null,
+      );
+    });
+  }, [active, laneId, projectStateKey]);
+
+  useEffect(() => {
+    if (!requestedDiff || changesReadyForLane !== laneId) return;
+    const stripDotSlash = (value: string) => value.replace(/\\/g, "/").replace(/^\.\//, "");
+    const sameDiffPath = (gitPath: string) =>
+      arePathsEqual(stripDotSlash(gitPath), requestedDiff.path, diffWorkspaceRoot);
+    const unstagedMatch = changes.unstaged.find((entry) => sameDiffPath(entry.path));
+    if (unstagedMatch) {
+      onSelectFile(unstagedMatch.path, "unstaged");
+      setRequestedDiff(null);
+      return;
+    }
+    const stagedMatch = changes.staged.find((entry) => sameDiffPath(entry.path));
+    if (stagedMatch) {
+      onSelectFile(stagedMatch.path, "staged");
+      setRequestedDiff(null);
+      return;
+    }
+    const branchMatch = branchChanges?.files.find((entry) => sameDiffPath(entry.path));
+    if (branchMatch) {
+      onSelectFile(branchMatch.path, "branch");
+      setRequestedDiff(null);
+      return;
+    }
+    const branchSettled = branchFreshForActivation
+      || !branchSupported
+      || typeof window.ade?.diff?.getBranchChanges !== "function"
+      || branchError !== null;
+    if (changesFreshForActivation && branchSettled) {
+      if (requestedDiff.allowRefresh && laneId) {
+        // An already-active pane may hold pre-edit lists; refresh once before giving up.
+        setRequestedDiff({ path: requestedDiff.path, allowRefresh: false });
+        setChangesFreshForActivation(false);
+        setBranchFreshForActivation(false);
+        setBranchReadNonce((value) => value + 1);
+        void refreshChangesRef.current(laneId).catch(() => {});
+      } else {
+        setRequestedDiff(null);
+      }
+    }
+  }, [
+    branchChanges,
+    branchError,
+    branchFreshForActivation,
+    branchSupported,
+    changes.staged,
+    changes.unstaged,
+    changesFreshForActivation,
+    changesReadyForLane,
+    diffWorkspaceRoot,
+    laneId,
+    onSelectFile,
+    requestedDiff,
+  ]);
+
   useEffect(() => {
     if (typeof ResizeObserver === "undefined") {
       setPaneWidth(rootRef.current?.clientWidth ?? window.innerWidth);
@@ -542,12 +643,16 @@ function LaneGitActionsPaneOnMachine({
     } finally {
       // A failed read still ends the wait: the committed list reads on its own
       // instead of showing "Reading commits…" for good.
-      if (isViewingLane(targetLaneId)) setChangesReadyForLane(targetLaneId);
+      if (isViewingLane(targetLaneId)) {
+        setChangesReadyForLane(targetLaneId);
+        setChangesFreshForActivation(true);
+      }
       if (isViewingLane(targetLaneId) && !hasCachedState) {
         setLoading(false);
       }
     }
   };
+  refreshChangesRef.current = refreshChanges;
 
   const refreshGitMeta = async (targetLaneId: string | null = laneId) => {
     if (!targetLaneId) return;
@@ -688,12 +793,14 @@ function LaneGitActionsPaneOnMachine({
         // Null is a host that predates branch diffs: the committed section hides.
         if (result == null) {
           setBranchSupported(false);
+          setBranchFreshForActivation(true);
           return;
         }
         writeLaneGitListCache(scope, epochAtStart, branchRef, { branchChanges: result });
         branchFromCacheRef.current = false;
         setBranchChanges((prev) => (isSameListResult(prev, result) ? prev : result));
         setBranchError(null);
+        setBranchFreshForActivation(true);
       })
       .catch((error: unknown) => {
         if (cancelled) return;
@@ -703,6 +810,7 @@ function LaneGitActionsPaneOnMachine({
         }
         if (isBranchDiffUnsupported(error)) setBranchSupported(false);
         else setBranchError(stripElectronErrorWrapper(extractError(error)));
+        setBranchFreshForActivation(true);
       });
     return () => {
       cancelled = true;
@@ -847,6 +955,8 @@ function LaneGitActionsPaneOnMachine({
     setLoading(false);
     setChanges(normalizeChanges(cached?.changes));
     setChangesReadyForLane(cached?.changes ? laneId : null);
+    setChangesFreshForActivation(false);
+    setBranchFreshForActivation(false);
     // The cached Branch diff paints in a transition, so the first commit of a
     // revisit is the same cheap shell a cold mount paints. Fresh data is queued
     // later by the read's own `.then`, so it still lands last.
@@ -871,6 +981,8 @@ function LaneGitActionsPaneOnMachine({
     const syncPinRef = { current: syncPin };
     const syncPinKey = pin?.key ?? null;
     void syncPinKey;
+    setChangesFreshForActivation(false);
+    setBranchFreshForActivation(false);
     setBranchReadNonce((value) => value + 1);
     Promise.all([refreshChanges(laneId), refreshGitMeta(laneId)]).catch((err) => {
       patchLaneGitActionRuntimeState(laneGitActionScopeKey, {

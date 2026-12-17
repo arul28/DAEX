@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { Buffer } from "node:buffer";
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { createRequire } from "node:module";
 import type { DatabaseSync as DatabaseSyncType, StatementSync } from "node:sqlite";
 import { codedError, isCodedError, isErrnoLikeCode } from "../../../shared/codedError";
@@ -26,6 +26,7 @@ import {
   type ExportHelper,
 } from "./crsqlExport";
 import { stripCrrUnsupportedTableConstraints } from "./sqliteDdl";
+import { getKvDbSchemaFingerprint } from "./kvDbSchemaFingerprint";
 import { noteDbClosed, noteDbOpened, noteDbWrite } from "./dbActivity";
 import { ensureLaneShareRightsSchema, LANE_SHARE_GUEST_ITEMS_TABLE, LANE_SHARE_LINK_RIGHTS_TABLE, LANE_SHARE_RIGHTS_TABLE } from "../lanes/laneShareRightsStore";
 import {
@@ -114,18 +115,42 @@ const SYNC_RETIRED_TABLES = new Set([
 ]);
 
 /**
- * Monotonic schema + CRR migration revision stamped in `PRAGMA user_version`
- * (combined with `crsqliteLoaded` and SQLite's auto-incrementing
- * `PRAGMA schema_version` so any out-of-band DDL automatically invalidates the
- * fast path without touching any CRR table or bumping `crsql_db_version`).
- * Bump whenever `migrate()`, retired-table drops, PK/FK retrofits, or CRR
- * conversion rules change.
+ * Derives the signed 32-bit `PRAGMA user_version` stamp for the warm-open
+ * schema fast path from:
+ * - `schemaFingerprint`: automatic SHA-256 over the kvDb schema/migration/CRR
+ *   source files (`kvDb.ts`, `laneShareRightsStore.ts`, `sqliteDdl.ts`),
+ *   injected identically at build time for desktop and CLI bundles and read
+ *   from the same files in unbundled dev/test runs (`null` fails closed).
+ * - `crsqliteLoaded`: whether the cr-sqlite extension is active on this open.
+ * - `schemaVersion`: SQLite's auto-incrementing `PRAGMA schema_version`
+ *   (automatically invalidates on any out-of-band DDL without touching any
+ *   CRR table or bumping `crsql_db_version`).
+ *
+ * Bit 31 is always set (`< 0` as signed 32-bit int), making every stamp
+ * mathematically disjoint from `0` (unstamped / manually reset) and from all
+ * legacy manual-revision stamps `((rev & 0x3f) << 25) | ...` (bit 31 = 0,
+ * shipped in v1.2.145–v1.2.148-beta.1). Existing databases always run
+ * `migrate()` once after upgrading from those builds, and rollbacks cleanly
+ * miss the fast path without creating extra tables.
  */
-const KV_DB_SCHEMA_REVISION = 2;
+let warnedMissingSchemaFingerprint = false;
 
-function packSchemaFastPathUserVersion(schemaVersion: number, crsqliteLoaded: boolean): number | null {
-  if (!Number.isInteger(schemaVersion) || schemaVersion < 0 || schemaVersion > 0x00ff_ffff) return null;
-  return ((KV_DB_SCHEMA_REVISION & 0x3f) << 25) | ((crsqliteLoaded ? 1 : 0) << 24) | (schemaVersion & 0x00ff_ffff);
+export function packSchemaFastPathUserVersion(
+  schemaVersion: number,
+  crsqliteLoaded: boolean,
+  schemaFingerprint: string | null = getKvDbSchemaFingerprint(),
+): number | null {
+  if (!schemaFingerprint) return null;
+  if (!Number.isInteger(schemaVersion) || schemaVersion < 0) return null;
+  const digest = createHash("sha256")
+    .update("kvdb-fastpath-v2\0")
+    .update(schemaFingerprint)
+    .update("\0")
+    .update(crsqliteLoaded ? "1" : "0")
+    .update("\0")
+    .update(String(schemaVersion))
+    .digest();
+  return (digest.readUInt32BE(0) | 0x8000_0000) | 0;
 }
 
 function safeRollbackTransaction(db: DatabaseSyncType): void {
@@ -5914,8 +5939,16 @@ async function openKvDbOnce(
     const readFastPathEligible = (): boolean => {
       if (!existedBeforeOpen) return false;
       if (hadCrsqlMetadata && !crsqliteLoaded) return false;
+      const schemaFingerprint = getKvDbSchemaFingerprint();
+      if (!schemaFingerprint) {
+        if (!warnedMissingSchemaFingerprint) {
+          warnedMissingSchemaFingerprint = true;
+          logger.warn("db.schema_fastpath_fingerprint_unavailable");
+        }
+        return false;
+      }
       const schemaVersion = Number(getRow<{ schema_version?: number }>(db, "pragma schema_version")?.schema_version ?? -1);
-      const expected = packSchemaFastPathUserVersion(schemaVersion, crsqliteLoaded);
+      const expected = packSchemaFastPathUserVersion(schemaVersion, crsqliteLoaded, schemaFingerprint);
       if (expected == null) return false;
       const userVersion = Number(getRow<{ user_version?: number }>(db, "pragma user_version")?.user_version ?? 0);
       return userVersion === expected;

@@ -454,44 +454,27 @@ struct SettingsMachinePrimaryButton: View {
 
 // MARK: - Add a computer
 
-/// The ways to add a computer, in one button at the bottom of the page.
-struct SettingsMachineAddBar: View {
-  let snapshot: SettingsPairingSnapshot
-  @Binding var presentedSheet: SettingsPairSheetRoute?
+/// The ways to add a computer, as a `+` toolbar menu shared by Hub and Settings.
+/// Replaces the floating bottom pill so it never covers DAEX Cloud or list rows.
+struct SettingsMachineAddMenu: View {
+  let discoveredHostCount: Int
+  let onSelect: (SettingsPairSheetRoute) -> Void
 
   private var nearbyTitle: String {
-    let count = snapshot.discoveredHostCount
-    return count > 0 ? "Find a nearby computer (\(count) found)" : "Find a nearby computer"
+    discoveredHostCount > 0
+      ? "Find a nearby computer (\(discoveredHostCount) found)"
+      : "Find a nearby computer"
   }
 
   var body: some View {
     ADEMenu {
-      Button { presentedSheet = .ssh } label: { Label("Set up with SSH", systemImage: "terminal") }
-      Button { presentedSheet = .discover } label: { Label(nearbyTitle, systemImage: "wifi") }
-      Button { presentedSheet = .scan } label: { Label("Scan a pairing code", systemImage: "qrcode.viewfinder") }
+      Button { onSelect(.ssh) } label: { Label("Set up with SSH", systemImage: "terminal") }
+      Button { onSelect(.discover) } label: { Label(nearbyTitle, systemImage: "wifi") }
+      Button { onSelect(.scan) } label: { Label("Scan a pairing code", systemImage: "qrcode.viewfinder") }
     } label: {
-      SettingsMachineBarLabel(title: "Add a computer", symbol: "plus")
+      Label("Add a computer", systemImage: "plus")
     }
-    .buttonStyle(.plain)
-    .padding(.horizontal, 16)
-    .padding(.vertical, 8)
-    .frame(maxWidth: .infinity)
-  }
-}
-
-/// The bottom bar's glass capsule, the same in Settings and on the Hub.
-struct SettingsMachineBarLabel: View {
-  let title: String
-  let symbol: String
-
-  var body: some View {
-    Label(title, systemImage: symbol)
-      .font(.body.weight(.semibold))
-      .foregroundStyle(ADEColor.textPrimary)
-      .padding(.horizontal, 22)
-      .frame(minHeight: 50)
-      .contentShape(Capsule())
-      .glassEffect(.regular.interactive(), in: .capsule)
+    .accessibilityLabel("Add a computer")
   }
 }
 

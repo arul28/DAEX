@@ -1099,6 +1099,26 @@ const ADE_ACTION_INPUT_CONTRACTS: AdeActionInputContractTable = {
         + "Captions contain spoken words, so this read is CTO-only.",
       input: "object { sessionId: string, token: string }",
     },
+    startGeminiVoice: {
+      description:
+        "Start a DAEX Voice (Gemini Live 1) session on a chat, returning the prepared system prompt, "
+        + "curated tool declarations, and recent history for WebRTC setup. CTO-only.",
+      input: "object { sessionId: string, preferences?: CodexVoicePreferences | null, fallbackFrom?: \"daex\" | \"codex\" | null, openSurfaces?: string[] }",
+    },
+    executeGeminiVoiceTool: {
+      description:
+        "Execute one curated read-only, navigation, surface-look, or chat-handoff tool call from an active DAEX Voice session. CTO-only.",
+      input: "object { sessionId: string, token: string, callId: string, name: string, arguments?: Record<string, unknown> }",
+    },
+    syncGeminiVoiceState: {
+      description:
+        "Sync live transcript lines and drain queued narration/status updates for an active DAEX Voice session. CTO-only.",
+      input: "object { sessionId: string, token: string, transcriptLines?: Array<{ role: \"user\" | \"assistant\", text: string }>, userSpokeText?: string, modelSpoke?: boolean }",
+    },
+    stopGeminiVoice: {
+      description: "Stop the current DAEX Voice (Gemini Live 1) session and write its post-call summary card. CTO-only.",
+      input: "object { sessionId: string, token?: string, endReason?: string, error?: string | null, transcriptLines?: Array<{ role: \"user\" | \"assistant\", text: string }> }",
+    },
     launchCli: {
       description: "Start a tracked provider CLI session in a lane and type the kickoff prompt into it (what the phone's New CLI does). "
         + "An agent names the model; presetId is a Custom provider's id (`daex harness providers --text`).",

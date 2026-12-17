@@ -6,393 +6,6 @@ import UIKit
 // a precision trackpad with its two buttons, keys, modifiers, shortcuts and
 // the phone's keyboard. The rules are `MacDesktopInput.swift`.
 
-// MARK: - Input state
-
-/// The pointer's mark on the picture. Its own object so a stroke at the
-/// screen's sample rate redraws the mark, not the stage.
-@MainActor
-final class MacDesktopPointerMark: ObservableObject {
-  /// Display-local host points, or nil before the first takeover.
-  @Published var cursor: MacDesktopPoint?
-}
-
-/// Where fingers rest on the trackpad, for its glow.
-@MainActor
-final class MacDesktopTrackpadGlow: ObservableObject {
-  @Published var points: [CGPoint] = []
-}
-
-/// The takeover's input: the trackpad's gestures, the pointer, held buttons,
-/// latched modifiers, and the ordered sender every call goes through. Drags
-/// and modifier clicks go through the press relay, which holds the host's
-/// button where the host can and sends them whole where it cannot.
-@MainActor
-final class MacDesktopTakeoverInput: ObservableObject {
-  /// Tap then touch and move, or the left button held while the pointer moves.
-  @Published private(set) var dragging = false
-  @Published var latched: Set<MacDesktopModifierKey> = []
-
-  let mark = MacDesktopPointerMark()
-  let glow = MacDesktopTrackpadGlow()
-
-  var display: MacDesktopDisplayGeometry?
-  var speedMultiplier: Double = 1
-  var zoomScale: CGFloat = 1
-  /// After each pointer move, in display-local points (the stage follows it).
-  var onPointerMoved: (@MainActor (MacDesktopPoint) -> Void)?
-
-  private var sender: MacDesktopInputSender?
-  private weak var holder: MacDesktopControlHolder?
-  private var trackpad = MacDesktopTrackpadInterpreter()
-  private var scroll = MacDesktopScrollAccumulator()
-  private var relay = MacDesktopPressRelay()
-  private var glide: Task<Void, Never>?
-  private var trackpadDragging = false
-  private var buttonHeld = false
-  private var touchSpots: [Int: CGPoint] = [:]
-  /// The hardware keyboard's modifiers as the last touch landed.
-  var hardwareModifiers: [String] = []
-
-  func configure(laneId: String, holder: MacDesktopControlHolder, send: @escaping @MainActor (String, [String: Any]) async throws -> Void) {
-    guard sender == nil else { return }
-    self.holder = holder
-    let sender = MacDesktopInputSender(laneId: laneId, controllerId: holder.token, holder: holder, send: send)
-    sender.onDownWentOut = { [weak self] in self?.relay.downWentOut() }
-    sender.onDownAnswered = { [weak self] error in
-      guard let self else { return }
-      self.perform(self.relay.downAnswered(
-        refused: error != nil,
-        unsupported: error.map(macDesktopInputUnsupported) ?? false
-      ))
-    }
-    sender.onDropped = { [weak self] in
-      guard let self else { return }
-      self.perform(self.relay.dropped())
-    }
-    self.sender = sender
-  }
-
-  /// Control began: the pointer shows where clicks will land, and the host's
-  /// pointer is put there so the picture agrees.
-  func begin() {
-    guard let display else { return }
-    let start = mark.cursor.map { MacDesktopPointerMath.clamp($0, width: display.width, height: display.height) }
-      ?? MacDesktopPoint(x: display.width / 2, y: display.height / 2)
-    mark.cursor = start
-    send(.move(global(start)))
-  }
-
-  /// Control ended: nothing more goes out, and nothing stays held.
-  func reset() {
-    sender?.cancelAll()
-    glide?.cancel()
-    glide = nil
-    trackpad = MacDesktopTrackpadInterpreter()
-    scroll.reset()
-    relay.reset()
-    trackpadDragging = false
-    buttonHeld = false
-    hardwareModifiers = []
-    dragging = false
-    latched = []
-    touchSpots = [:]
-    glow.points = []
-  }
-
-  func send(_ event: MacDesktopControlEvent) {
-    sender?.enqueue(event)
-  }
-
-  func global(_ local: MacDesktopPoint) -> MacDesktopPoint {
-    MacDesktopPoint(x: local.x + (display?.originX ?? 0), y: local.y + (display?.originY ?? 0))
-  }
-
-  /// A point the person picked on the picture, already on the global plane.
-  func place(atGlobal point: MacDesktopPoint) {
-    guard let display else { return }
-    let local = MacDesktopPointerMath.clamp(
-      MacDesktopPoint(x: point.x - display.originX, y: point.y - display.originY),
-      width: display.width,
-      height: display.height
-    )
-    mark.cursor = local
-    send(.move(global(local)))
-  }
-
-  // MARK: Trackpad
-
-  func trackpadBegan(_ samples: [MacDesktopTouchSample], at time: TimeInterval) {
-    glide?.cancel()
-    glide = nil
-    if touchSpots.isEmpty { scroll.reset() }
-    for sample in samples { touchSpots[sample.id] = sample.location }
-    glow.points = Array(touchSpots.values)
-    apply(trackpad.began(samples, at: time))
-  }
-
-  func trackpadMoved(_ samples: [MacDesktopTouchSample], at time: TimeInterval) {
-    for sample in samples where touchSpots[sample.id] != nil { touchSpots[sample.id] = sample.location }
-    glow.points = Array(touchSpots.values)
-    apply(trackpad.moved(samples, at: time))
-  }
-
-  func trackpadEnded(_ ids: [Int], at time: TimeInterval) {
-    for id in ids { touchSpots.removeValue(forKey: id) }
-    glow.points = Array(touchSpots.values)
-    apply(trackpad.ended(ids, at: time))
-  }
-
-  func trackpadCancelled() {
-    touchSpots = [:]
-    glow.points = []
-    apply(trackpad.cancelled())
-  }
-
-  private func apply(_ intents: [MacDesktopTrackpadIntent]) {
-    for intent in intents {
-      switch intent {
-      case .pointer(let dx, let dy, let speed):
-        movePointer(dx: dx, dy: dy, speed: speed)
-      case .click(let button, let count):
-        guard let cursor = mark.cursor else { continue }
-        ADEHaptics.light()
-        click(atGlobal: global(cursor), button: button, count: count)
-      case .scroll(let dx, let dy):
-        scrollBy(CGSize(width: dx, height: dy))
-      case .scrollEnded(let velocity):
-        startGlide(velocity)
-      case .dragBegan:
-        trackpadDragging = true
-        dragging = true
-        ADEHaptics.medium()
-        if let cursor = mark.cursor { pressBegan(atGlobal: global(cursor)) }
-      case .dragCancelled:
-        trackpadDragging = false
-        pressCancelled()
-      case .dragEnded:
-        trackpadDragging = false
-        if let cursor = mark.cursor { pressEnded(atGlobal: global(cursor)) }
-      }
-    }
-  }
-
-  private func movePointer(dx: CGFloat, dy: CGFloat, speed: Double) {
-    guard let display, let cursor = mark.cursor else { return }
-    let sizeFactor = min(max(display.width / 1440, 0.8), 2.2)
-    let gain = MacDesktopPointerMath.gain(speed: speed, zoom: zoomScale, multiplier: speedMultiplier) * sizeFactor
-    let next = MacDesktopPointerMath.clamp(
-      MacDesktopPoint(x: cursor.x + Double(dx) * gain, y: cursor.y + Double(dy) * gain),
-      width: display.width,
-      height: display.height
-    )
-    guard next != cursor else { return }
-    mark.cursor = next
-    relay.moved(to: global(next))
-    send(.move(global(next)))
-    onPointerMoved?(next)
-  }
-
-  private func scrollBy(_ delta: CGSize) {
-    guard let cursor = mark.cursor, let lines = scroll.add(delta) else { return }
-    var remaining = lines.amount
-    while remaining > 0 {
-      let amount = min(remaining, 50)
-      send(.scroll(global(cursor), direction: lines.direction, amount: amount))
-      remaining -= amount
-    }
-  }
-
-  /// The page keeps moving a little after the fingers leave, like the
-  /// phone's own scrolling, and stops at the next touch.
-  private func startGlide(_ velocity: CGVector) {
-    glide?.cancel()
-    let speed = (velocity.dx * velocity.dx + velocity.dy * velocity.dy).squareRoot()
-    guard speed > 320 else {
-      scroll.reset()
-      return
-    }
-    glide = Task { [weak self] in
-      var v = velocity
-      let step: CGFloat = 1.0 / 30
-      for _ in 0..<36 {
-        try? await Task.sleep(for: .milliseconds(33))
-        guard !Task.isCancelled, let self else { return }
-        self.scrollBy(CGSize(width: v.dx * step, height: v.dy * step))
-        v = CGVector(dx: v.dx * 0.88, dy: v.dy * 0.88)
-        if (v.dx * v.dx + v.dy * v.dy).squareRoot() < 60 { break }
-      }
-      self?.scroll.reset()
-    }
-  }
-
-  // MARK: Buttons
-
-  /// The button goes down on the host where it can, and the pointer's moves
-  /// drag while it is held.
-  func leftButtonDown() {
-    buttonHeld = true
-    dragging = true
-    ADEHaptics.light()
-    if let cursor = mark.cursor { pressBegan(atGlobal: global(cursor)) }
-  }
-
-  /// Held on the host, the button comes up. Sent whole, a press that went
-  /// nowhere is a click and one the pointer moved during is a drag.
-  func leftButtonUp() {
-    buttonHeld = false
-    guard let cursor = mark.cursor else {
-      pressCancelled()
-      return
-    }
-    pressEnded(atGlobal: global(cursor))
-  }
-
-  func doubleClick() {
-    guard let cursor = mark.cursor else { return }
-    ADEHaptics.light()
-    send(.press(global(cursor), button: "left", count: 2))
-  }
-
-  func rightClick() {
-    guard let cursor = mark.cursor else { return }
-    ADEHaptics.light()
-    click(atGlobal: global(cursor), button: "right", count: 1)
-  }
-
-  // MARK: Presses
-
-  /// The latched modifiers (which then let go) and the hardware keyboard's.
-  private func takeModifiers() -> [String] {
-    var modifiers = MacDesktopModifierKey.allCases.filter { latched.contains($0) }.map(\.rawValue)
-    for modifier in hardwareModifiers where !modifiers.contains(modifier) { modifiers.append(modifier) }
-    latched = []
-    return modifiers
-  }
-
-  /// A click at a global point. With keys held it is a held down and up, so
-  /// ⌘-click and ⇧-click reach the host as one.
-  func click(atGlobal point: MacDesktopPoint, button: String, count: Int) {
-    let modifiers = count == 1 ? takeModifiers() : []
-    guard !modifiers.isEmpty else {
-      send(.press(point, button: button, count: count))
-      return
-    }
-    perform(relay.click(at: point, button: button, modifiers: modifiers))
-  }
-
-  func pressBegan(atGlobal point: MacDesktopPoint) {
-    perform(relay.begin(at: point, modifiers: takeModifiers()))
-  }
-
-  /// A move during a press made on the picture (Touch mode).
-  func pressMoved(toGlobal point: MacDesktopPoint) {
-    relay.moved(to: point)
-    send(.move(point))
-  }
-
-  func pressEnded(atGlobal point: MacDesktopPoint) {
-    perform(relay.end(at: point))
-    settleDragging()
-  }
-
-  func pressCancelled() {
-    perform(relay.cancel())
-    settleDragging()
-  }
-
-  var isPressing: Bool { relay.isPressing }
-
-  private func perform(_ outcome: MacDesktopPressRelay.Outcome) {
-    for event in outcome.events { send(event) }
-    if let notice = outcome.notice { holder?.notice = notice }
-    if outcome.endedPress {
-      trackpadDragging = false
-      buttonHeld = false
-    }
-    // The panic release lifts the host's button while one may be down.
-    holder?.pressOutstanding = relay.hostMayHoldButton
-    settleDragging()
-  }
-
-  private func settleDragging() {
-    if !trackpadDragging, !buttonHeld, dragging { dragging = false }
-  }
-
-  // MARK: Keys
-
-  /// A call is in flight or input is waiting.
-  var isBusy: Bool { sender?.isBusy ?? false }
-
-  /// A held key's repeat. Skipped while an earlier call is in flight or
-  /// waiting, so a slow link never builds a trail of repeats that keeps
-  /// acting after the finger lifts. The first press always goes (`key`).
-  func repeatKey(_ name: String, extra: [String] = []) {
-    guard !isBusy else { return }
-    send(.key(name, modifiers: extra))
-  }
-
-  /// One key with the latched modifiers, which then let go.
-  func key(_ name: String, extra: [String] = []) {
-    var modifiers = MacDesktopModifierKey.allCases.filter { latched.contains($0) }.map(\.rawValue)
-    for modifier in extra where !modifiers.contains(modifier) { modifiers.append(modifier) }
-    latched = []
-    send(.key(name, modifiers: modifiers))
-  }
-
-  /// Typed text. With a modifier latched, one character is a chord (⌘ then
-  /// c on the phone's keyboard is ⌘C).
-  func type(_ text: String) {
-    if !latched.isEmpty, text.count == 1 {
-      key(text.lowercased(), extra: text != text.lowercased() ? ["shift"] : [])
-      return
-    }
-    send(.type(text))
-  }
-
-  func shortcut(_ shortcut: MacDesktopShortcut) {
-    latched = []
-    send(.key(shortcut.key, modifiers: shortcut.modifiers))
-  }
-
-  func toggle(_ modifier: MacDesktopModifierKey) {
-    if latched.contains(modifier) { latched.remove(modifier) } else { latched.insert(modifier) }
-  }
-}
-
-/// The picture's own touch bookkeeping while control is on. A class, so a
-/// touch updates it without redrawing anything.
-final class MacDesktopPictureTouchState {
-  var touches: [Int: CGPoint] = [:]
-  var startedAt: TimeInterval = 0
-  var start: CGPoint = .zero
-  var travel: CGFloat = 0
-  var multi = false
-  var pinchZoom = MacDesktopZoom.identity
-  var pinchDistance: CGFloat = 0
-  var pinchCentroid: CGPoint = .zero
-  var panZoom = MacDesktopZoom.identity
-  // Outlives an input backlog reset until every finger has lifted. A lost
-  // drag must never start again or turn into a click on the last point.
-  var dragStarted = false
-  var pressFrom: MacDesktopPoint?
-  var lastPoint: MacDesktopPoint?
-  var longPress: Task<Void, Never>?
-  var longPressFired = false
-  var lastTap: (time: TimeInterval, location: CGPoint)?
-
-  func resetGesture() {
-    touches = [:]
-    travel = 0
-    multi = false
-    dragStarted = false
-    pressFrom = nil
-    lastPoint = nil
-    longPress?.cancel()
-    longPress = nil
-    longPressFired = false
-  }
-}
-
 // MARK: - The stage
 
 /// The picture and, while this phone holds the screen, the deck.
@@ -408,7 +21,7 @@ final class MacDesktopPictureTouchState {
 /// A lost lease (renew refused, input refused, Return to agent, the app
 /// leaving the foreground, the connection dropping) takes the deck away and
 /// drops whatever was queued.
-struct MacDesktopTakeoverStage: View {
+struct MacDesktopTakeoverStage<ControlHalfHeader: View, WatchingControlHalf: View>: View {
   let laneId: String
   let display: WorkToolsMacDesktopDisplay
   @ObservedObject var session: MacDesktopLiveSession
@@ -420,11 +33,107 @@ struct MacDesktopTakeoverStage: View {
   /// edge), in the window's orientation. The stage above ignores the safe
   /// area, so the viewer passes it; nil reads this view's own.
   var insets: EdgeInsets?
+  /// Trailing safe-area clearance (only when no outer vertical rail owns it).
+  var trailingDeckSafeInset: CGFloat = 0
+  /// True on Duo when the right vertical rail hosts Touch↔Trackpad, Keyboard &
+  /// Shortcuts so flat Touch mode gives 100% full-height picture with zero dock.
+  var hidesTouchDock: Bool = false
+  /// True when the Duo right vertical rail hosts Keyboard & Hide controls.
+  var railHandlesChrome: Bool = false
+  var externalKeyboardOn: Binding<Bool>? = nil
+  var externalDeckHidden: Binding<Bool>? = nil
+  var externalShortcutsOpen: Binding<Bool>? = nil
+  var showsControlHalfWhenWatching: Bool = false
   var onTap: () -> Void
+  @ViewBuilder var controlHalfHeader: () -> ControlHalfHeader
+  @ViewBuilder var watchingControlHalf: () -> WatchingControlHalf
   #if DEBUG
-  /// The fixture (`-adePreviewScreen mac-desktop-viewer-control`): controls
-  /// without a lease, over the drawn stand-in picture. Nil in the app.
   var previewControlling: Bool?
+  var previewHeading: String = "Lane screen"
+
+  init(
+    laneId: String,
+    display: WorkToolsMacDesktopDisplay,
+    session: MacDesktopLiveSession,
+    lease: MacDesktopControlHolder,
+    family: MacDesktopHostFamily,
+    inputMode: Binding<MacDesktopInputMode>,
+    cornerRadius: CGFloat,
+    insets: EdgeInsets? = nil,
+    trailingDeckSafeInset: CGFloat = 0,
+    hidesTouchDock: Bool = false,
+    railHandlesChrome: Bool = false,
+    externalKeyboardOn: Binding<Bool>? = nil,
+    externalDeckHidden: Binding<Bool>? = nil,
+    externalShortcutsOpen: Binding<Bool>? = nil,
+    showsControlHalfWhenWatching: Bool = false,
+    onTap: @escaping () -> Void,
+    previewControlling: Bool? = nil,
+    previewHeading: String = "Lane screen",
+    @ViewBuilder controlHalfHeader: @escaping () -> ControlHalfHeader,
+    @ViewBuilder watchingControlHalf: @escaping () -> WatchingControlHalf
+  ) {
+    self.laneId = laneId
+    self.display = display
+    self._session = ObservedObject(wrappedValue: session)
+    self._lease = ObservedObject(wrappedValue: lease)
+    self.family = family
+    self._inputMode = inputMode
+    self.cornerRadius = cornerRadius
+    self.insets = insets
+    self.trailingDeckSafeInset = trailingDeckSafeInset
+    self.hidesTouchDock = hidesTouchDock
+    self.railHandlesChrome = railHandlesChrome
+    self.externalKeyboardOn = externalKeyboardOn
+    self.externalDeckHidden = externalDeckHidden
+    self.externalShortcutsOpen = externalShortcutsOpen
+    self.showsControlHalfWhenWatching = showsControlHalfWhenWatching
+    self.onTap = onTap
+    self.previewControlling = previewControlling
+    self.previewHeading = previewHeading
+    self.controlHalfHeader = controlHalfHeader
+    self.watchingControlHalf = watchingControlHalf
+  }
+  #else
+  init(
+    laneId: String,
+    display: WorkToolsMacDesktopDisplay,
+    session: MacDesktopLiveSession,
+    lease: MacDesktopControlHolder,
+    family: MacDesktopHostFamily,
+    inputMode: Binding<MacDesktopInputMode>,
+    cornerRadius: CGFloat,
+    insets: EdgeInsets? = nil,
+    trailingDeckSafeInset: CGFloat = 0,
+    hidesTouchDock: Bool = false,
+    railHandlesChrome: Bool = false,
+    externalKeyboardOn: Binding<Bool>? = nil,
+    externalDeckHidden: Binding<Bool>? = nil,
+    externalShortcutsOpen: Binding<Bool>? = nil,
+    showsControlHalfWhenWatching: Bool = false,
+    onTap: @escaping () -> Void,
+    @ViewBuilder controlHalfHeader: @escaping () -> ControlHalfHeader,
+    @ViewBuilder watchingControlHalf: @escaping () -> WatchingControlHalf
+  ) {
+    self.laneId = laneId
+    self.display = display
+    self._session = ObservedObject(wrappedValue: session)
+    self._lease = ObservedObject(wrappedValue: lease)
+    self.family = family
+    self._inputMode = inputMode
+    self.cornerRadius = cornerRadius
+    self.insets = insets
+    self.trailingDeckSafeInset = trailingDeckSafeInset
+    self.hidesTouchDock = hidesTouchDock
+    self.railHandlesChrome = railHandlesChrome
+    self.externalKeyboardOn = externalKeyboardOn
+    self.externalDeckHidden = externalDeckHidden
+    self.externalShortcutsOpen = externalShortcutsOpen
+    self.showsControlHalfWhenWatching = showsControlHalfWhenWatching
+    self.onTap = onTap
+    self.controlHalfHeader = controlHalfHeader
+    self.watchingControlHalf = watchingControlHalf
+  }
   #endif
 
   @ObservedObject private var syncPublishes = SyncMenuSafePublisher.shared
@@ -440,14 +149,24 @@ struct MacDesktopTakeoverStage: View {
   @State private var region: CGSize = .zero
   @State private var keyboardOn = false
   @State private var deckHidden = false
+  @State private var shortcutsOpen = false
+  @State private var composingText = false
+  @State private var controlEntryFlash = false
+  @State private var flashTask: Task<Void, Never>?
   @State private var pictureTouch = MacDesktopPictureTouchState()
   @FocusState private var hardwareFocus: Bool
+
+  private var keyboardBinding: Binding<Bool> { externalKeyboardOn ?? $keyboardOn }
+  private var deckHiddenBinding: Binding<Bool> { externalDeckHidden ?? $deckHidden }
+  private var shortcutsBinding: Binding<Bool> { externalShortcutsOpen ?? $shortcutsOpen }
+  private var isKeyboardOn: Bool { keyboardBinding.wrappedValue }
+  private var isDeckHidden: Bool { deckHiddenBinding.wrappedValue }
 
   private var controlling: Bool {
     #if DEBUG
     if let previewControlling { return previewControlling }
     #endif
-    return lease.controlling
+    return lease.controlling && (lease.machineDesktop == nil || session.phase == .live)
   }
 
   private var isPreview: Bool {
@@ -462,72 +181,128 @@ struct MacDesktopTakeoverStage: View {
   /// (clockwise) has its top along the window's trailing edge.
   private func stageInsets(_ proxy: GeometryProxy) -> EdgeInsets {
     var window = insets ?? proxy.safeAreaInsets
-    // The keyboard already shortened the stage. Reserving its safe area a
-    // second time would squeeze the picture into a sliver above the keys.
-    if keyboardOn { window.bottom = 0 }
+    if isKeyboardOn { window.bottom = 0 }
     guard turned else { return window }
     return EdgeInsets(top: window.trailing, leading: window.top, bottom: window.leading, trailing: window.bottom)
   }
   private var speed: MacDesktopPointerSpeed { MacDesktopPointerSpeed(rawValue: speedRaw) ?? .normal }
   private var geometry: MacDesktopDisplayGeometry? { macDesktopDisplayGeometry(display) }
   private var mapping: MacDesktopZoomMapping { MacDesktopZoomMapping(region: region, box: box, zoom: zoom) }
-  private static let settle = Animation.spring(response: 0.32, dampingFraction: 0.86)
+  private static var settle: Animation { .spring(response: 0.30, dampingFraction: 0.88) }
 
   var body: some View {
     GeometryReader { proxy in
       let insets = stageInsets(proxy)
+      let hasFold = !turned && duo.fold.frame != nil
+      let keepsFoldHalf = showsControlHalfWhenWatching && hasFold
+      let showsDeckRegion = (controlling && (!isDeckHidden || keepsFoldHalf)) || keepsFoldHalf
+      let usesSafeBounds = controlling || showsDeckRegion
       let safe = CGSize(
-        width: max(0, proxy.size.width - (controlling ? insets.leading + insets.trailing : 0)),
-        height: max(0, proxy.size.height - (controlling ? insets.top + insets.bottom : 0))
+        width: max(0, proxy.size.width - (usesSafeBounds ? insets.leading + insets.trailing : 0)),
+        height: max(0, proxy.size.height - (usesSafeBounds ? insets.top + insets.bottom : 0))
       )
       let layout = MacDesktopDeckLayout.make(
-        container: controlling ? safe : proxy.size,
+        container: usesSafeBounds ? safe : proxy.size,
         aspect: session.aspectRatio,
-        showsDeck: controlling && !deckHidden,
+        showsDeck: showsDeckRegion,
         wantsTrackpad: inputMode == .trackpad,
-        keyboardUp: keyboardOn,
-        fold: localFold(proxy, insets: controlling ? insets : EdgeInsets())
+        keyboardUp: isKeyboardOn,
+        fold: localFold(proxy, insets: usesSafeBounds ? insets : EdgeInsets()),
+        trailingInset: trailingDeckSafeInset,
+        hidesTouchDock: hidesTouchDock
       )
-      let origin = controlling ? CGPoint(x: insets.leading, y: insets.top) : .zero
+      let origin = usesSafeBounds ? CGPoint(x: insets.leading, y: insets.top) : .zero
+      let pictureTrailingInset: CGFloat = (layout.placement != .trailing && !layout.isLaptopFold) ? trailingDeckSafeInset : 0
+      let pictureSize = CGSize(
+        width: max(0, layout.picture.width - pictureTrailingInset),
+        height: layout.picture.height
+      )
+      let embedsLaptopHeader = layout.isLaptopFold && controlling && !layout.compact && layout.deck.width >= 460
       ZStack(alignment: .topLeading) {
-        pictureRegion(size: layout.picture.size)
+        pictureRegion(size: pictureSize)
           .offset(x: origin.x + layout.picture.minX, y: origin.y + layout.picture.minY)
         if layout.placement != .none {
-          MacDesktopInputDeck(
-            input: input,
-            family: family,
-            inputMode: $inputMode,
-            speed: Binding(get: { speed }, set: { speedRaw = $0.rawValue }),
-            keyboardOn: $keyboardOn,
-            compact: layout.compact,
-            trailing: layout.placement == .trailing,
-            onHide: { withAnimation(Self.settle) { deckHidden = true } }
-          )
-          .frame(width: layout.deck.width, height: layout.deck.height)
+          VStack(spacing: 0) {
+            if !embedsLaptopHeader && !railHandlesChrome && (layout.isFoldSplit || (showsControlHalfWhenWatching && hasFold)) {
+              controlHalfHeader()
+            }
+            if controlling {
+              MacDesktopInputDeck(
+                input: input,
+                family: family,
+                inputMode: $inputMode,
+                speed: Binding(get: { speed }, set: { speedRaw = $0.rawValue }),
+                keyboardOn: keyboardBinding,
+                compact: layout.compact,
+                isTouchBar: layout.isTouchBar,
+                trailing: layout.placement == .trailing,
+                laptopSplit: layout.isLaptopFold,
+                bookFold: layout.isBookFold,
+                railHandlesChrome: railHandlesChrome,
+                trailingContentInset: layout.placement == .trailing ? trailingDeckSafeInset : 0,
+                laptopRightHeader: embedsLaptopHeader ? AnyView(controlHalfHeader()) : nil,
+                onOpenShortcuts: { shortcutsBinding.wrappedValue = true },
+                onSendText: { keyboardBinding.wrappedValue = false; composingText = true },
+                onHide: (layout.isFoldSplit || railHandlesChrome) ? nil : { withAnimation(Self.settle) { deckHiddenBinding.wrappedValue = true } }
+              )
+              .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if layout.isFoldSplit {
+              watchingControlHalf()
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+          }
+          .frame(width: layout.deck.width, height: layout.deck.height, alignment: .top)
           .offset(x: origin.x + layout.deck.minX, y: origin.y + layout.deck.minY)
-          .transition(.move(edge: layout.placement == .trailing ? .trailing : .bottom).combined(with: .opacity))
         }
-        if controlling, deckHidden {
+        if controlling, isDeckHidden, !layout.isFoldSplit, !railHandlesChrome {
           deckRestoreButton
-            .offset(x: origin.x + safe.width - 58, y: origin.y + safe.height - 58)
+            .frame(width: safe.width, alignment: .center)
+            .offset(x: origin.x, y: origin.y + max(0, safe.height - 48))
         }
       }
       .frame(width: proxy.size.width, height: proxy.size.height, alignment: .topLeading)
-      .animation(Self.settle, value: layout)
+    }
+    .sheet(isPresented: $composingText) {
+      DesktopTextSheet { text in
+        guard controlling else { return }
+        input.latched = []
+        input.send(.type(text))
+      }
+      .presentationDetents([.medium, .large])
+    }
+    .sheet(isPresented: shortcutsBinding) {
+      MacDesktopShortcutsSheet(
+        family: family,
+        latched: input.latched,
+        onToggleModifier: { input.toggle($0) },
+        onKey: { input.key($0) },
+        onRepeatKey: { input.repeatKey($0) },
+        onShortcut: { shortcut in
+          input.shortcut(shortcut)
+          shortcutsBinding.wrappedValue = false
+        },
+        onSendText: {
+          shortcutsBinding.wrappedValue = false
+          keyboardBinding.wrappedValue = false
+          composingText = true
+        }
+      )
+      .disabled(!controlling)
+      .presentationDetents([.medium, .large])
     }
     .background {
       MacDesktopKeyCapture(
-        wantsKeyboard: controlling && keyboardOn,
+        wantsKeyboard: controlling && isKeyboardOn,
         onText: { input.type($0) },
         onKey: { name, modifiers in input.key(name, extra: modifiers) },
         onEscape: { releaseNow() },
-        onFocusChange: { focused in if !focused, keyboardOn { keyboardOn = false } }
+        onFocusChange: { focused in if !focused, isKeyboardOn { keyboardBinding.wrappedValue = false } }
       )
       .frame(width: 1, height: 1)
       .opacity(0.01)
       .accessibilityHidden(true)
     }
-    .focusable(controlling && !keyboardOn)
+    .focusable(controlling && !isKeyboardOn)
     .focusEffectDisabled()
     .focused($hardwareFocus)
     .onKeyPress(phases: [.down, .repeat]) { press in hardwareKey(press) }
@@ -535,22 +310,42 @@ struct MacDesktopTakeoverStage: View {
     .onChange(of: display) { _, _ in input.display = geometry }
     .onChange(of: speedRaw) { _, _ in input.speedMultiplier = speed.multiplier }
     .onChange(of: zoom.scale) { _, scale in input.zoomScale = scale }
-    .onChange(of: keyboardOn) { _, visible in hardwareFocus = controlling && !visible }
+    .onChange(of: isKeyboardOn) { _, visible in hardwareFocus = controlling && !visible }
     .onChange(of: controlling) { _, next in controlChanged(next) }
     .onChange(of: inputMode) { _, _ in
       pictureTouch.resetGesture()
       if input.isPressing { input.pressCancelled() }
     }
-    .task(id: lease.holderId) { await lease.heartbeat(laneId: laneId, using: syncService) }
+    .task(id: lease.holderId) {
+      guard !isPreview else { return }
+      await lease.heartbeat(laneId: laneId, using: syncService)
+    }
     .onDisappear {
+      flashTask?.cancel()
+      flashTask = nil
       input.onPointerMoved = nil
       pictureTouch.resetGesture()
       releaseNow()
     }
     .onChange(of: scenePhase) { _, phase in
-      if phase != .active { releaseNow() }
+      switch phase {
+      case .background:
+        releaseNow()
+      case .inactive:
+        // Keep the control lease alive across brief `.inactive` transitions
+        // (Duo fold/unfold, Control Center, system sheets), but immediately
+        // cancel gestures and lift any held mouse button so nothing sticks.
+        pictureTouch.resetGesture()
+        input.cancelActiveInput()
+      case .active:
+        break
+      @unknown default:
+        pictureTouch.resetGesture()
+        input.cancelActiveInput()
+      }
     }
     .onChange(of: syncService.isLaneMachineConnected(laneId: laneId)) { _, connected in
+      guard !isPreview, lease.machineDesktop == nil else { return }
       if !connected { releaseNow() }
     }
   }
@@ -563,8 +358,8 @@ struct MacDesktopTakeoverStage: View {
       .background(
         GeometryReader { proxy in
           Color.clear
-            .onAppear { box = proxy.size }
-            .onChange(of: proxy.size) { _, next in box = next }
+            .onAppear { if box != proxy.size { box = proxy.size } }
+            .onChange(of: proxy.size) { _, next in if box != next { box = next } }
         }
       )
       .livePictureZoom(enabled: !controlling, zoom: $zoom, resetsWhenDisabled: false, onTap: onTap)
@@ -592,15 +387,23 @@ struct MacDesktopTakeoverStage: View {
           .allowsHitTesting(false)
       }
     }
-    .onAppear { region = size }
-    .onChange(of: size) { _, next in region = next }
+    .overlay {
+      if controlEntryFlash {
+        RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+          .strokeBorder(ADEColor.accent.opacity(0.45), lineWidth: 2)
+          .allowsHitTesting(false)
+          .transition(.opacity)
+      }
+    }
+    .onAppear { if region != size { region = size } }
+    .onChange(of: size) { _, next in if region != next { region = next } }
   }
 
   @ViewBuilder
   private var picture: some View {
     #if DEBUG
     if isPreview {
-      MacDesktopPreviewPicture()
+      MacDesktopPreviewPicture(heading: previewHeading)
         .frame(maxWidth: .infinity)
         .aspectRatio(session.aspectRatio, contentMode: .fit)
         .liveStageReportsAspect(session.aspectRatio)
@@ -625,17 +428,23 @@ struct MacDesktopTakeoverStage: View {
   private var deckRestoreButton: some View {
     Button {
       ADEHaptics.light()
-      withAnimation(Self.settle) { deckHidden = false }
+      withAnimation(Self.settle) { deckHiddenBinding.wrappedValue = false }
     } label: {
-      Image(systemName: "rectangle.bottomhalf.inset.filled")
-        .font(.system(size: 17, weight: .semibold))
-        .foregroundStyle(.white)
-        .frame(width: 46, height: 46)
-        .background(.ultraThinMaterial, in: Circle())
-        .overlay(Circle().strokeBorder(ADEColor.warning.opacity(0.7), lineWidth: 1.5))
+      HStack(spacing: 6) {
+        Image(systemName: "rectangle.bottomhalf.inset.filled")
+          .font(.system(size: 13, weight: .semibold))
+        Text("Show controls")
+          .font(.caption.weight(.semibold))
+      }
+      .foregroundStyle(.white)
+      .padding(.horizontal, 14)
+      .frame(height: 36)
+      .background(.ultraThinMaterial, in: Capsule())
+      .overlay(Capsule().strokeBorder(Color.white.opacity(0.16), lineWidth: 0.75))
     }
     .buttonStyle(.plain)
-    .accessibilityLabel("Show the trackpad and keys")
+    .accessibilityLabel("Show controls")
+    .accessibilityIdentifier("MacDesktopStage.ShowControls")
   }
 
   /// The Duo's fold in this view's own space, or nil (no fold, or the
@@ -652,15 +461,15 @@ struct MacDesktopTakeoverStage: View {
     input.display = geometry
     input.speedMultiplier = speed.multiplier
     input.zoomScale = zoom.scale
-    let machineDesktop = lease.machineDesktop
-    input.configure(laneId: laneId, holder: lease) { lane, call in
-      let service = SyncMenuSafePublisher.shared.service
-      if let machineDesktop {
-        try await machineDesktop.input(call, using: service)
-      } else {
-        try await service.macDesktopInput(laneId: lane, call: call)
-      }
+    #if DEBUG
+    if isPreview {
+      input.configure(laneId: laneId, holder: lease) { _, _ in }
+    } else {
+      configureLiveInput()
     }
+    #else
+    configureLiveInput()
+    #endif
     input.onPointerMoved = { [weak input] point in
       guard let input, let display = input.display else { return }
       followPointer(point, display: display)
@@ -668,22 +477,56 @@ struct MacDesktopTakeoverStage: View {
     if controlling { controlChanged(true) }
   }
 
+  private func configureLiveInput() {
+    let machineDesktop = lease.machineDesktop
+    input.configure(laneId: laneId, holder: lease) { [weak session] lane, call in
+      let service = SyncMenuSafePublisher.shared.service
+      if let machineDesktop {
+        // A menu action or queued key can race the SwiftUI phase update.
+        // Allow only cleanup while the picture is unavailable.
+        let kind = call["kind"] as? String
+        guard session?.phase == .live || kind == "mouseUp" || kind == "releaseInput" else { return }
+        try await machineDesktop.input(call, using: service)
+      } else {
+        try await service.macDesktopInput(laneId: lane, call: call)
+      }
+    }
+  }
+
   private func controlChanged(_ next: Bool) {
     pictureTouch.resetGesture()
+    flashTask?.cancel()
+    flashTask = nil
     if next {
       input.display = geometry
       input.begin()
-      deckHidden = false
+      deckHiddenBinding.wrappedValue = false
       hardwareFocus = true
+      withAnimation(.easeIn(duration: 0.12)) { controlEntryFlash = true }
+      flashTask = Task { @MainActor in
+        try? await Task.sleep(for: .milliseconds(600))
+        guard !Task.isCancelled else { return }
+        withAnimation(.easeOut(duration: 0.25)) { controlEntryFlash = false }
+      }
     } else {
-      input.reset()
-      keyboardOn = false
+      controlEntryFlash = false
+      if lease.machineDesktop != nil && lease.controlling {
+        // Keep the heartbeat alive through an encoder restart, but lift
+        // held buttons and suspend input until the next visible frame.
+        input.suspendInput()
+      } else {
+        input.reset()
+      }
+      keyboardBinding.wrappedValue = false
+      shortcutsBinding.wrappedValue = false
+      composingText = false
       hardwareFocus = false
     }
   }
 
   private func releaseNow() {
     input.reset()
+    guard !isPreview else { return }
     lease.release(laneId: laneId, using: syncService)
   }
 
@@ -889,8 +732,216 @@ struct MacDesktopTakeoverStage: View {
   }
 }
 
-/// A hardware key to a driver key name, for the named keys only.
-private func macDesktopNamedKey(_ key: KeyEquivalent) -> String? {
+extension MacDesktopTakeoverStage where ControlHalfHeader == EmptyView, WatchingControlHalf == EmptyView {
+  #if DEBUG
+  init(
+    laneId: String,
+    display: WorkToolsMacDesktopDisplay,
+    session: MacDesktopLiveSession,
+    lease: MacDesktopControlHolder,
+    family: MacDesktopHostFamily,
+    inputMode: Binding<MacDesktopInputMode>,
+    cornerRadius: CGFloat,
+    insets: EdgeInsets? = nil,
+    onTap: @escaping () -> Void,
+    previewControlling: Bool? = nil,
+    previewHeading: String = "Lane screen"
+  ) {
+    self.init(
+      laneId: laneId,
+      display: display,
+      session: session,
+      lease: lease,
+      family: family,
+      inputMode: inputMode,
+      cornerRadius: cornerRadius,
+      insets: insets,
+      showsControlHalfWhenWatching: false,
+      onTap: onTap,
+      previewControlling: previewControlling,
+      previewHeading: previewHeading,
+      controlHalfHeader: { EmptyView() },
+      watchingControlHalf: { EmptyView() }
+    )
+  }
+  #else
+  init(
+    laneId: String,
+    display: WorkToolsMacDesktopDisplay,
+    session: MacDesktopLiveSession,
+    lease: MacDesktopControlHolder,
+    family: MacDesktopHostFamily,
+    inputMode: Binding<MacDesktopInputMode>,
+    cornerRadius: CGFloat,
+    insets: EdgeInsets? = nil,
+    onTap: @escaping () -> Void
+  ) {
+    self.init(
+      laneId: laneId,
+      display: display,
+      session: session,
+      lease: lease,
+      family: family,
+      inputMode: inputMode,
+      cornerRadius: cornerRadius,
+      insets: insets,
+      showsControlHalfWhenWatching: false,
+      onTap: onTap,
+      controlHalfHeader: { EmptyView() },
+      watchingControlHalf: { EmptyView() }
+    )
+  }
+  #endif
+}
+
+// MARK: - Deck layout
+
+/// Where the picture and the deck go on the stage while this phone has the
+/// screen.
+///
+/// Full uncropped picture comes first:
+/// - Duo laptop fold: picture takes the full top half, deck takes the bottom.
+/// - Duo book fold: picture takes the full left page, deck takes the right.
+/// - Flat Touch mode (keyboard hidden): full uncropped picture above one slim
+///   52 pt bottom Touch bar (labeled Touch | Trackpad, Shortcuts, Keyboard).
+/// - Flat Landscape Trackpad: ~2/3 picture on the leading side, ~1/3 tall
+///   trackpad column on the trailing side.
+/// - Portrait Trackpad: full-width uncropped picture first, tall capped
+///   trackpad deck below.
+struct MacDesktopDeckLayout: Equatable {
+  enum Placement: Equatable { case none, below, trailing }
+
+  var picture: CGRect
+  var deck: CGRect
+  var placement: Placement
+  /// Keys / bar only, no trackpad.
+  var compact: Bool
+  /// Slim single-row Touch dock (direct touch on picture + labeled switch + keyboard).
+  var isTouchBar: Bool = false
+  /// Horizontal fold split (picture on top half, deck on bottom half).
+  var isLaptopFold: Bool = false
+  /// Vertical fold split (picture on left page, deck on right page).
+  var isBookFold: Bool = false
+
+  var isFoldSplit: Bool { isLaptopFold || isBookFold }
+
+  static let touchBarHeight: CGFloat = 52
+  static let fullDeckMinHeight: CGFloat = 256
+  static let fullDeckMaxHeight: CGFloat = 372
+  static let compactDeckHeight: CGFloat = 126
+  static let trailingMinWidth: CGFloat = 228
+  static let trailingMaxWidth: CGFloat = 336
+  /// The picture keeps at least this share of the stage's height in portrait.
+  static let pictureMinShare: CGFloat = 0.40
+
+  static func make(
+    container: CGSize,
+    aspect: CGFloat,
+    showsDeck: Bool,
+    wantsTrackpad: Bool,
+    keyboardUp: Bool,
+    fold: CGRect?,
+    trailingInset: CGFloat = 0,
+    hidesTouchDock: Bool = false
+  ) -> MacDesktopDeckLayout {
+    let whole = CGRect(origin: .zero, size: container)
+    guard showsDeck, container.width > 0, container.height > 0 else {
+      return MacDesktopDeckLayout(picture: whole, deck: .zero, placement: .none, compact: true)
+    }
+    let ratio = aspect.isFinite && aspect > 0 ? aspect : 16.0 / 10.0
+    let compact = keyboardUp || !wantsTrackpad
+
+    if let fold, fold.intersects(whole) {
+      // The division is a bend in one continuous panel. Meet at its
+      // midpoint instead of reserving the entire bend as a black gutter.
+      let splitX = fold.midX.rounded()
+      // In laptop mode the picture can finish just above the bend. Give
+      // both columns the same top edge directly under the picture.
+      let idealHeight = ceil(container.width / ratio)
+      let splitY = min(fold.midY.rounded(), max(fold.minY - fold.height, idealHeight))
+      let bottomHeight = container.height - splitY
+      if fold.width >= fold.height, fold.minY > 120,
+         container.height - fold.maxY >= (keyboardUp ? 84 : compactDeckHeight) {
+        return MacDesktopDeckLayout(
+          picture: CGRect(x: 0, y: 0, width: container.width, height: splitY),
+          deck: CGRect(x: 0, y: splitY, width: container.width, height: bottomHeight),
+          placement: .below,
+          compact: compact || bottomHeight < 210,
+          isLaptopFold: true
+        )
+      }
+      if !keyboardUp, fold.height > fold.width, fold.minX > 160,
+         container.width - fold.maxX > trailingMinWidth {
+        return MacDesktopDeckLayout(
+          picture: CGRect(x: 0, y: 0, width: splitX, height: container.height),
+          deck: CGRect(x: splitX, y: 0, width: container.width - splitX, height: container.height),
+          placement: .trailing,
+          compact: compact,
+          isBookFold: true
+        )
+      }
+    }
+
+    let below: (CGFloat, Bool) -> MacDesktopDeckLayout = { height, touchBar in
+      let clamped = max(0, min(height, container.height))
+      return MacDesktopDeckLayout(
+        picture: CGRect(x: 0, y: 0, width: container.width, height: container.height - clamped),
+        deck: CGRect(x: 0, y: container.height - clamped, width: container.width, height: clamped),
+        placement: .below,
+        compact: touchBar || compact || clamped < fullDeckMinHeight,
+        isTouchBar: touchBar
+      )
+    }
+
+    if keyboardUp {
+      return below(min(compactDeckHeight, container.height * (1 - pictureMinShare)), false)
+    }
+
+    if !wantsTrackpad {
+      if hidesTouchDock {
+        return MacDesktopDeckLayout(picture: whole, deck: .zero, placement: .none, compact: true)
+      }
+      return below(min(touchBarHeight, container.height * 0.25), true)
+    }
+
+    let trailing: () -> MacDesktopDeckLayout = {
+      let usableWidth = max(0, container.width - trailingInset)
+      let maxShareWidth = (usableWidth * 0.37).rounded()
+      let desired = (usableWidth * 0.34).rounded()
+      let minWidth = min(trailingMinWidth, maxShareWidth)
+      let contentWidth = min(max(desired, minWidth), trailingMaxWidth, maxShareWidth)
+      let totalDeckWidth = min(contentWidth + trailingInset, container.width * 0.44)
+      return MacDesktopDeckLayout(
+        picture: CGRect(x: 0, y: 0, width: container.width - totalDeckWidth, height: container.height),
+        deck: CGRect(x: container.width - totalDeckWidth, y: 0, width: totalDeckWidth, height: container.height),
+        placement: .trailing,
+        compact: false
+      )
+    }
+
+    if container.width > container.height * 1.12 {
+      return trailing()
+    }
+
+    let fullWidthPictureHeight = container.width / ratio
+    let roomBelow = container.height - fullWidthPictureHeight
+    let maxBelowHeight = container.height * (1 - pictureMinShare)
+    if roomBelow >= fullDeckMinHeight {
+      // With the mode controls in the rail, let the pad fill the rest
+      // of the cover instead of centring the image in a padded box.
+      if hidesTouchDock { return below(roomBelow, false) }
+      return below(min(roomBelow, fullDeckMaxHeight, maxBelowHeight), false)
+    }
+    if container.width >= 560 {
+      return trailing()
+    }
+    return below(min(fullDeckMinHeight, maxBelowHeight), false)
+  }
+}
+
+// MARK: - Pointer mark, send text & hardware key helpers
+
+func macDesktopNamedKey(_ key: KeyEquivalent) -> String? {
   switch key {
   case .return: return "return"
   case .tab: return "tab"
@@ -909,11 +960,7 @@ private func macDesktopNamedKey(_ key: KeyEquivalent) -> String? {
   }
 }
 
-// MARK: - The pointer's mark
-
-/// A ring where the next click lands, the same size at any zoom. It turns
-/// orange while a press is held.
-private struct MacDesktopPointerMarkView: View {
+struct MacDesktopPointerMarkView: View {
   @ObservedObject var mark: MacDesktopPointerMark
   let mapping: MacDesktopZoomMapping
   let display: MacDesktopDisplayGeometry
@@ -923,16 +970,10 @@ private struct MacDesktopPointerMarkView: View {
     GeometryReader { _ in
       if let cursor = mark.cursor, let spot = mapping.regionPoint(fromDisplayLocal: cursor, display: display) {
         ZStack {
-          Circle()
-            .fill((dragging ? ADEColor.warning : Color.white).opacity(0.18))
-            .frame(width: 26, height: 26)
-          Circle()
-            .strokeBorder(dragging ? ADEColor.warning : Color.white, lineWidth: 1.5)
-            .frame(width: 18, height: 18)
-            .shadow(color: .black.opacity(0.6), radius: 2)
-          Circle()
-            .fill(dragging ? ADEColor.warning : Color.white)
-            .frame(width: 3, height: 3)
+          Circle().fill((dragging ? ADEColor.warning : Color.white).opacity(0.18)).frame(width: 26, height: 26)
+          Circle().strokeBorder(dragging ? ADEColor.warning : Color.white, lineWidth: 1.5)
+            .frame(width: 18, height: 18).shadow(color: .black.opacity(0.6), radius: 2)
+          Circle().fill(dragging ? ADEColor.warning : Color.white).frame(width: 3, height: 3)
         }
         .position(spot)
       }

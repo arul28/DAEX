@@ -2,6 +2,7 @@ import type { ChildProcessWithoutNullStreams } from "node:child_process";
 import readline from "node:readline";
 import { StringDecoder } from "node:string_decoder";
 import { tailTextAtCodePoint } from "../../../shared/codePointText";
+import { terminateProcessTree, terminateProcessTreeSync } from "../shared/processExecution";
 
 /**
  * One `codex app-server` process serving many Codex chats.
@@ -99,6 +100,10 @@ export type CodexAppServerHost = {
   stderrTail(): string;
   /** Stops the process now; every attached chat hears the exit. */
   kill(): void;
+  /** Non-blocking SIGKILL of the process tree for shutdown preludes. */
+  killImmediate(): void;
+  /** Synchronous SIGKILL of the process tree for `process.once("exit")` shutdown. */
+  killSync(): void;
 };
 
 /** False once the app-server exited, was killed by a signal, or closed its input. */
@@ -119,6 +124,8 @@ export type CodexAppServerPool = {
    * `unloaded`: all of them let it go.
    */
   unloadReleasedThread(args: { threadId: string; except?: CodexAppServerHost | null; timeoutMs: number }): Promise<{ found: number; unloaded: boolean }>;
+  /** Stops every live Codex app-server process owned by this pool. */
+  disposeAll(options?: { immediate?: boolean }): void;
 };
 
 /** How long a line for a thread nobody owns yet waits for its chat's thread/start to return. */
@@ -139,6 +146,8 @@ export function createCodexAppServerPool(args: {
   const shared = new Map<string, CodexAppServerHost>();
   /** Every process still running, shared or not, retired or not. */
   const live = new Set<CodexAppServerHost>();
+  /** Hosts being stopped by `disposeAll()` that have not exited yet, so force/exit cleanup can still reach them. */
+  const terminating = new Set<CodexAppServerHost>();
 
   const createHost = (key: string | null, proc: ChildProcessWithoutNullStreams): CodexAppServerHost => {
     const reader = readline.createInterface({ input: proc.stdout });
@@ -357,10 +366,19 @@ export function createCodexAppServerPool(args: {
       }
     };
 
+    const onProcessExit = () => {
+      host.killSync();
+    };
+    const detachProcessExitHook = () => {
+      process.off("exit", onProcessExit);
+    };
+
     proc.on("error", (error) => {
       gone = true;
       forgetShared();
       live.delete(host);
+      terminating.delete(host);
+      detachProcessExitHook();
       if (unclaimedFlushTimer) {
         clearTimeout(unclaimedFlushTimer);
         unclaimedFlushTimer = null;
@@ -375,6 +393,8 @@ export function createCodexAppServerPool(args: {
       gone = true;
       forgetShared();
       live.delete(host);
+      terminating.delete(host);
+      detachProcessExitHook();
       if (killTimer) {
         clearTimeout(killTimer);
         killTimer = null;
@@ -523,7 +543,32 @@ export function createCodexAppServerPool(args: {
         try { reader.close(); } catch { /* ignore */ }
         killTimer = args.terminate(proc, killTimer);
       },
+      killImmediate: () => {
+        forgetShared();
+        if (gone) return;
+        if (killTimer) {
+          clearTimeout(killTimer);
+          killTimer = null;
+        }
+        try { reader.close(); } catch { /* ignore */ }
+        // Non-blocking tree kill (async `taskkill /T /F` on Windows, `-pgid`
+        // SIGKILL on POSIX) so shutdown preludes never block the event loop.
+        terminateProcessTree(proc, "SIGKILL");
+      },
+      killSync: () => {
+        forgetShared();
+        if (gone) return;
+        if (killTimer) {
+          clearTimeout(killTimer);
+          killTimer = null;
+        }
+        try { reader.close(); } catch { /* ignore */ }
+        terminateProcessTreeSync(proc, "SIGKILL");
+      },
     };
+    if ((proc.exitCode ?? null) === null && (proc.signalCode ?? null) === null) {
+      process.once("exit", onProcessExit);
+    }
     return host;
   };
 
@@ -546,6 +591,23 @@ export function createCodexAppServerPool(args: {
         .map((host) => host.unloadReleasedThread(threadId, timeoutMs)));
       const held = outcomes.filter((outcome) => outcome === "unloaded" || outcome === "timeout");
       return { found: held.length, unloaded: held.length > 0 && held.every((outcome) => outcome === "unloaded") };
+    },
+    disposeAll: (options?: { immediate?: boolean }) => {
+      shared.clear();
+      const newlyStopping = [...live];
+      live.clear();
+      for (const host of newlyStopping) {
+        if (!host.isGone()) terminating.add(host);
+      }
+      if (options?.immediate) {
+        for (const host of [...terminating]) {
+          host.killImmediate();
+        }
+        return;
+      }
+      for (const host of newlyStopping) {
+        host.kill();
+      }
     },
   };
 }

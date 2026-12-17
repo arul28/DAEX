@@ -337,9 +337,7 @@ request-driven surface carries the in-worker spend cap.
 ```bash
 npm install   # repo root: installs the Workers' one workspace
 cd apps/tunnel-relay
-export CLOUDFLARE_API_TOKEN=$(ade secrets get CLOUDFLARE_API_TOKEN --text)
-export CLOUDFLARE_ACCOUNT_ID=$(ade secrets get CLOUDFLARE_ACCOUNT_ID --text)
-npx wrangler deploy
+daex secrets exec --env CLOUDFLARE_API_TOKEN,CLOUDFLARE_ACCOUNT_ID -- npx wrangler deploy
 curl https://ade-tunnel-relay.arulsharma1028.workers.dev/health
 ```
 

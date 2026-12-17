@@ -28,6 +28,7 @@ import {
   resolveDroidReasoningEffortUpdate,
   type DroidSdkReasoningEffortUpdate,
 } from "./droidSdkProtocol";
+import { installSdkWorkerShutdownGuards } from "./cursorSdkWorkerGuards";
 import { loadDroidSdk } from "../ai/droidSdkLoader";
 import { consumeDroidSdkTurnStream } from "./droidSdkTurnStream";
 import { droidProjectSlugForCwd } from "../externalSessions/discoverDroid";
@@ -1158,6 +1159,7 @@ process.on("message", (raw: unknown) => {
     });
 });
 
-process.once("disconnect", () => {
-  void dispose().finally(() => process.exit(0));
+installSdkWorkerShutdownGuards({
+  dispose,
+  deadlineMs: 5_000,
 });

@@ -861,6 +861,20 @@ export async function secureCopyPathIntoRoot(
     return prepareMutationTargetWithinRoot(root, candidate).targetPath;
   }
   const initialTarget = prepareMutationTargetWithinRoot(root, candidate);
+  // Fast path for fresh lane copies: atomic exclusive clone directly into
+  // `targetPath` avoids creating + renaming a `.tmp` file for every single
+  // file in large `node_modules` trees, cutting macOS `fseventsd` event volume
+  // in half while staying safe against symlink races (O_EXCL).
+  try {
+    await nonAsarFs.promises.copyFile(
+      effectiveSourcePath,
+      initialTarget.targetPath,
+      nonAsarFs.constants.COPYFILE_FICLONE | nonAsarFs.constants.COPYFILE_EXCL,
+    );
+    return initialTarget.targetPath;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException | undefined)?.code !== "EEXIST") throw error;
+  }
   const tmpPath = path.join(
     initialTarget.parentPath,
     `.${path.basename(initialTarget.targetPath) || "tmp"}.${randomUUID()}.tmp`,

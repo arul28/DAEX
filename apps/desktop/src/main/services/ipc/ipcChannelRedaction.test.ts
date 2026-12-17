@@ -59,6 +59,7 @@ describe("ipc channel redaction", () => {
     for (const channel of [
       IPC.aiStoreApiKey,
       IPC.aiSetOpencodeProviderKey,
+      IPC.voiceSaveByoKey,
     ]) {
       const [redacted] = redactIpcArgsForChannel(channel, [
         { provider: "openai", providerId: "openai", key: "sk-proj-not-a-real-key" },
@@ -67,6 +68,22 @@ describe("ipc channel redaction", () => {
       expect(JSON.stringify(redacted)).not.toContain("sk-proj-not-a-real-key");
       expect(redacted.provider).toBe("openai");
     }
+    const mintResult = redactIpcResultForChannel(IPC.voiceMintSession, {
+      ok: true,
+      interactionId: "int-1",
+      authToken: "auth_tokens/secret-token-value",
+      source: "daex",
+    }) as Record<string, unknown>;
+    expect(mintResult.authToken).toBe("[redacted]");
+    expect(JSON.stringify(mintResult)).not.toContain("secret-token-value");
+
+    const [sdpReq] = redactIpcArgsForChannel(IPC.voiceExchangeWebRtcSdp, [
+      { interactionId: "int-1", authToken: "auth_tokens/sdp-secret", offerSdp: "v=0\r\na=ice-pwd:secretpwd" },
+    ]) as Array<Record<string, unknown>>;
+    expect(sdpReq.authToken).toBe("[redacted]");
+    expect(sdpReq.offerSdp).toBe("[redacted]");
+    expect(JSON.stringify(sdpReq)).not.toMatch(/sdp-secret|secretpwd/);
+    expect(sdpReq.interactionId).toBe("int-1");
   });
 
   // A phone's or a computer's name is text the person typed, sent as a plain
@@ -149,5 +166,35 @@ describe("ipc channel redaction", () => {
 
     const setPinArgs = redactIpcArgsForChannel(IPC.syncSetPin, ["948271"]);
     expect(setPinArgs).toEqual(["[redacted]"]);
+
+    // DAEX Voice IPC args & results redact prompts, SDP, transcripts, tokens, and frames.
+    const [mintArgs] = redactIpcArgsForChannel(IPC.voiceMintSession, [{
+      systemInstruction: "private chat history",
+      voice: "Fola",
+    }]) as Array<Record<string, unknown>>;
+    expect(mintArgs.systemInstruction).toBe("[redacted]");
+    expect(mintArgs.voice).toBe("Fola");
+
+    const sdpResult = redactIpcResultForChannel(IPC.voiceExchangeWebRtcSdp, {
+      status: 200,
+      body: "{\"answer_sdp\":\"v=0 secret\"}",
+    }) as Record<string, unknown>;
+    expect(sdpResult.body).toBe("[redacted]");
+
+    const [syncArgs] = redactIpcArgsForChannel(IPC.agentChatGeminiVoiceSync, [{
+      sessionId: "s1",
+      transcriptLines: [{ role: "user", text: "spoken secret" }],
+      userSpokeText: "spoken secret",
+    }]) as Array<Record<string, unknown>>;
+    expect(syncArgs.transcriptLines).toBe("[redacted]");
+    expect(syncArgs.userSpokeText).toBe("[redacted]");
+
+    const toolResult = redactIpcResultForChannel(IPC.agentChatGeminiVoiceTool, {
+      ok: true,
+      result: { content: "file text" },
+      videoFrame: { mimeType: "image/jpeg", dataBase64: "AAAA", surfaceLabel: "Browser" },
+    }) as Record<string, unknown>;
+    expect(toolResult.result).toBe("[redacted]");
+    expect(toolResult.videoFrame).toBe("[redacted]");
   });
 });

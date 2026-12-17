@@ -459,14 +459,15 @@ jobs:
       sha: ${{ needs.resolve.outputs.sha }}
     secrets: inherit
 
-  # Moves the `founder` ring to this beta, only when the owner marked one of
-  # its pins for automatic layer offers
-  # (`rollout-rings.mjs set-layer-offer beta founder <v> --platform darwin --auto`
-  # and/or `--platform win32 --auto`): the signed JS layer offer AND the ring's
+  # Moves beta's `default` and `founder` rings to this beta, each only when the
+  # owner marked one of its pins for automatic layer offers
+  # (`rollout-rings.mjs set-layer-offer beta default <v> --auto`, or
+  # `--platform darwin|win32 --auto`): the signed JS layer offer AND the ring's
   # full-update pins together, so a machine whose shell no longer matches the
-  # layer gets this beta's full update rather than the build first pinned.
-  # Never backwards, never `default` or `friends`: Traffic Cop refuses
-  # `default`, and this job names no other ring. The CLI checks the layer-release.json signature
+  # layer gets this beta's full update rather than the build first pinned. A
+  # ring with no auto pin is left exactly as it is (a no-op). Never backwards,
+  # never `friends` (this job names no other ring), never stable: Traffic Cop
+  # refuses stable's `default`. The CLI checks the layer-release.json signature
   # before it offers anything. A Traffic Cop problem never fails the beta.
   layer-offer:
     if: ${{ !cancelled() && needs.feed.result == 'success' && needs.resolve.outputs.preview == 'false' }}
@@ -484,7 +485,7 @@ jobs:
         with:
           node-version: 24
 
-      - name: Move founder pins marked auto to this beta
+      - name: Move beta default and founder pins marked auto to this beta
         env:
           CLOUD_OWNER_TOKEN: ${{ secrets.ADE_RING_PINS_TOKEN }}
           ADE_RING_PINS_URL: ${{ vars.ADE_RING_PINS_URL }}
@@ -498,7 +499,15 @@ jobs:
           fi
           ADE_ACCOUNT_ORIGIN="$(node -p 'new URL(process.env.ADE_RING_PINS_URL).origin')"
           export ADE_ACCOUNT_ORIGIN
-          node scripts/release-tools/rollout-rings.mjs sync-auto-ring beta founder "${TAG_NAME#v}" --repo "$GH_REPO"
+          # Each ring syncs on its own: one ring's failure never skips the other.
+          status=0
+          for ring in default founder; do
+            if ! node scripts/release-tools/rollout-rings.mjs sync-auto-ring beta "$ring" "${TAG_NAME#v}" --repo "$GH_REPO"; then
+              echo "::warning::sync-auto-ring beta $ring failed."
+              status=1
+            fi
+          done
+          exit "$status"
 
   prune:
     if: ${{ !cancelled() && needs.feed.result == 'success' }}

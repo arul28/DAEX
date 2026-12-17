@@ -18,6 +18,7 @@ import { loadCopilotSdk } from "../ai/copilotSdkLoader";
 import { BRAND } from "../../../shared/brand";
 import { copilotFusionTierOf } from "../../../shared/copilotAutoTier";
 import { withDaexEnvAliases } from "../../../shared/envAliases";
+import { installSdkWorkerShutdownGuards } from "./cursorSdkWorkerGuards";
 
 // The SDK starts the agent from this process's env: it carries every ADE_X
 // also as DAEX_X (envAliases.ts).
@@ -857,9 +858,12 @@ process.on("message", (raw: unknown) => {
   );
 });
 
-process.once("disconnect", () => {
-  settleWaiters();
-  void dispatch({ type: "dispose", requestId: "disconnect" }).finally(() => process.exit(0));
+installSdkWorkerShutdownGuards({
+  onBeforeExit: () => settleWaiters(),
+  dispose: async () => {
+    await dispatch({ type: "dispose", requestId: "shutdown" });
+  },
+  deadlineMs: 5_000,
 });
 process.on("unhandledRejection", (reason) => { postLog("error", "Unhandled rejection in Copilot SDK worker", { error: reason instanceof Error ? reason.message : String(reason) }); process.exit(1); });
 process.on("uncaughtException", (error) => { postLog("error", "Uncaught exception in Copilot SDK worker", { error: error.message, stack: error.stack }); process.exit(1); });

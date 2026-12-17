@@ -651,6 +651,23 @@ export const IPC = {
   agentChatCodexListVoices: "ade.agentChat.codex.listVoices",
   agentChatCodexRealtimeStop: "ade.agentChat.codex.realtime.stop",
   agentChatCodexRealtimeState: "ade.agentChat.codex.realtime.state",
+  agentChatGeminiVoiceStart: "ade.agentChat.gemini.voice.start",
+  agentChatGeminiVoiceTool: "ade.agentChat.gemini.voice.tool",
+  agentChatGeminiVoiceSync: "ade.agentChat.gemini.voice.sync",
+  agentChatGeminiVoiceStop: "ade.agentChat.gemini.voice.stop",
+  // Desktop-main DAEX Voice service (`daexVoiceMainService.ts`): plan status,
+  // ephemeral WebRTC token minting, BYO Gemini key, voice sample preview, usage
+  // reporting, and OS sleep/lock auto-hangup broadcast.
+  voiceStatus: "ade.voice.status",
+  voiceSaveByoKey: "ade.voice.saveByoKey",
+  voiceRemoveByoKey: "ade.voice.removeByoKey",
+  voiceVerifyByoKey: "ade.voice.verifyByoKey",
+  voiceMintSession: "ade.voice.mintSession",
+  voiceExchangeWebRtcSdp: "ade.voice.exchangeWebRtcSdp",
+  voiceRevokeToken: "ade.voice.revokeToken",
+  voiceReportUsage: "ade.voice.reportUsage",
+  voiceSample: "ade.voice.sample",
+  voiceSystemSuspend: "ade.voice.systemSuspend",
   agentChatCodexResetMemory: "ade.agentChat.codex.memory.reset",
   agentChatCodexTerminateBackgroundTerminal: "ade.agentChat.codex.backgroundTerminals.terminate",
   // Scenes — agent-authored HTML rendered in a sandboxed frame. `prepare` mints

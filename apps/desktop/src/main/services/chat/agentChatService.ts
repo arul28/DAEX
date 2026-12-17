@@ -761,6 +761,10 @@ import {
   resolvePinnedCursorAgentCli,
 } from "../ai/pinnedProviderTools";
 import { createCodexVoiceSessions } from "./codexVoiceSession";
+import { createGeminiVoiceSessions } from "./geminiVoiceSession";
+import { sessionLaneDisplayName } from "../../../shared/laneDisplayName";
+import type { VoiceActionServicesMap } from "./geminiVoiceTools";
+import { createVoiceLiveTraceStore } from "./voiceLiveTrace";
 import type { FeatureAnalytics } from "../analytics/featureProductAnalytics";
 import { reportCtoLearning } from "../analytics/ctoLearningProductAnalytics";
 import { parseStructuredOutput, withTimeout } from "../ai/utils";
@@ -6351,6 +6355,9 @@ function signalChildProcessTree(
   child: ChildProcessWithoutNullStreams,
   signal: NodeJS.Signals,
 ): boolean {
+  if ((child.exitCode ?? null) !== null || (child.signalCode ?? null) !== null) {
+    return false;
+  }
   if (process.platform === "win32") {
     return terminateProcessTree(child, signal);
   }
@@ -14515,6 +14522,8 @@ export function createAgentChatService(args: {
   museQuota?: MuseQuotaStore;
   /** The owning runtime supplies its own connected-apps approval domain and transport. */
   callAppsMcp?: (input: Record<string, unknown>) => Promise<unknown>;
+  /** Late-bound in-process ADE action domain services for DAEX Voice's curated tools. */
+  getVoiceActionServices?: () => VoiceActionServicesMap | null;
   pipeMcp?: (stream: import("node:stream").Duplex, target:
     | { url: string; headers?: Record<string, string> }
     | { serverName: string; projectRoot: string; cwd: string; isPersonalChat: boolean }
@@ -33475,7 +33484,9 @@ export function createAgentChatService(args: {
     modelRouter?.observe(managed.session.id, normalizedEvent, managed.session);
     observeSessionActivity(managed, normalizedEvent);
     agentShellOutput.observe({ sessionId: managed.session.id, laneId: managed.session.laneId ?? null }, normalizedEvent);
+    voiceLiveTrace.observe(managed.session.id, normalizedEvent);
     codexVoice.observeChatEvent(managed, normalizedEvent);
+    geminiVoice.observeChatEvent(managed, normalizedEvent);
     const eventTurnId = (normalizedEvent as { turnId?: unknown }).turnId;
     if (typeof eventTurnId === "string" && eventTurnId.length > 0) {
       lastTurnIdBySession.set(managed.session.id, eventTurnId);
@@ -33765,6 +33776,86 @@ export function createAgentChatService(args: {
       return { executable, env };
     },
     chatSummary: (sessionId) => sessionService.get(sessionId) ?? null,
+  });
+
+  const voiceLiveTrace = createVoiceLiveTraceStore();
+  const geminiVoice = createGeminiVoiceSessions<ManagedChatSession>({
+    logger,
+    analytics: args.analytics,
+    projectRoot: args.projectRoot,
+    ensureChat: (sessionId) => ensureManagedSession(sessionId),
+    emitChatEvent: (managed, event) => emitChatEvent(managed, event),
+    sendMessage: async (sendArgs) => {
+      const managed = ensureManagedSession(sendArgs.sessionId);
+      const beforeAccepted = managed.acceptedSends ?? 0;
+      const res = await sendMessage(sendArgs, { routeActiveToSteer: true });
+      if (res && typeof res === "object") return res;
+      const accepted = (managed.acceptedSends ?? 0) > beforeAccepted;
+      return accepted ? { ok: true, dispatched: true } : { ok: false, dispatched: false, reason: "refused" };
+    },
+    steer: (steerArgs) => steer(steerArgs),
+    interrupt: (interruptArgs) => stopRequestedOrCliInterrupt({
+      ...interruptArgs,
+      expectedTurnId: activeTurnIdForManaged(ensureManagedSession(interruptArgs.sessionId)) ?? undefined,
+    }),
+    chatIsRunning: (managed) => canRouteActiveSendToSteer(managed),
+    chatSummary: (sessionId) => {
+      const row = sessionService.get(sessionId);
+      const managed = managedSessions.get(sessionId);
+      if (!row && !managed) return null;
+      const persisted = managed ? null : readPersistedState(sessionId);
+      const botId = managed?.session.botId?.trim() || persisted?.botId?.trim() || null;
+      const isScout = managed?.session.identityKey === "cto"
+        || persisted?.identityKey === "cto"
+        || Boolean(botId);
+      let scoutName: string | null = null;
+      let scoutPersona: string | null = null;
+      if (isScout) {
+        try {
+          const scoutState = managed
+            ? scoutServicesForManaged(managed).state
+            : scoutServicesFor(botId).state;
+          const identity = scoutState?.getIdentity();
+          if (identity?.name?.trim()) scoutName = identity.name.trim();
+          const personaParts = [identity?.persona?.trim(), identity?.systemPromptExtension?.trim()].filter(Boolean);
+          if (personaParts.length > 0) scoutPersona = personaParts.join(" ").slice(0, 600);
+        } catch {
+          // Best-effort scout identity lookup.
+        }
+      }
+      const modelId = managed?.session.modelId ?? row?.modelId ?? null;
+      const rawModel = managed?.session.model ?? row?.model ?? null;
+      const modelDisplayName = (modelId ? getModelById(modelId)?.displayName : null)
+        ?? (rawModel ? getModelById(rawModel)?.displayName : null)
+        ?? rawModel;
+      return {
+        title: row?.title ?? null,
+        laneName: row?.laneName ? sessionLaneDisplayName({ laneName: row.laneName, laneType: row.laneType }) : null,
+        spawnKind: row?.spawnKind ?? null,
+        isScout,
+        scoutName,
+        scoutPersona,
+        modelDisplayName,
+      };
+    },
+    renameChat: async (sessionId, title) => {
+      await updateSession({ sessionId, title });
+    },
+    readOtherChat: async (targetSessionId, limit = 24) => {
+      const clamped = Math.min(60, Math.max(4, Math.floor(limit)));
+      const entries = await readTranscript(targetSessionId, clamped);
+      return entries.slice(-clamped).map((entry) => ({
+        role: entry.role,
+        text: typeof (entry.displayText ?? entry.text) === "string"
+          ? (entry.displayText ?? entry.text).slice(0, 1_000)
+          : "",
+      }));
+    },
+    messageOtherChat: async (targetSessionId, text) => {
+      await sendMessage({ sessionId: targetSessionId, text }, { routeActiveToSteer: true });
+    },
+    getLiveTrace: (sessionId) => voiceLiveTrace.snapshot(sessionId),
+    getActionServices: () => args.getVoiceActionServices?.() ?? null,
   });
 
   /**
@@ -38225,7 +38316,9 @@ export function createAgentChatService(args: {
       // on the conversation, and a preserved teardown must not lose it.
       if (preserveProviderResumeState) persistChatState(managed);
       // `close` is idempotent. It sends `session/close` where the dialect has
-      // it, and ends the private process where it does not (Kimi).
+      // it, and ends the private process where it does not (Kimi). On shutdown
+      // we do not wait on a 60s warm idle window: pool disposal right after
+      // tears the connection down immediately.
       void rt.session.close(openCodeReason).catch((error) => {
         logger.warn("agent_chat.acp_close_failed", {
           sessionId: managed.session.id,
@@ -38247,12 +38340,16 @@ export function createAgentChatService(args: {
       for (const settle of rt.turnWaiters.values()) settle({ terminal: "cancelled", reason: "teardown" });
       rt.turnWaiters.clear();
       rt.unsubscribe();
-      void rt.host.close().catch((error) => {
-        logger.warn("agent_chat.muse_close_failed", {
-          sessionId: managed.session.id,
-          error: error instanceof Error ? error.message : String(error),
+      if (openCodeReason === "shutdown") {
+        rt.host.killNow();
+      } else {
+        void rt.host.close().catch((error) => {
+          logger.warn("agent_chat.muse_close_failed", {
+            sessionId: managed.session.id,
+            error: error instanceof Error ? error.message : String(error),
+          });
         });
-      });
+      }
       managed.runtime = null;
     }
     // A saved queue this teardown cancelled leaves the file now. The last
@@ -45063,11 +45160,13 @@ export function createAgentChatService(args: {
         ? (spawnOffThread(invocation.command, invocation.args, {
             cwd: managed.laneWorktreePath,
             env: withDaexEnvAliases({ ...env }),
+            detached: process.platform !== "win32",
             windowsVerbatimArguments: invocation.windowsVerbatimArguments,
           }) as unknown as ChildProcessWithoutNullStreams)
         : spawn(invocation.command, invocation.args, {
             cwd: managed.laneWorktreePath,
             env: withDaexEnvAliases({ ...env }),
+            detached: process.platform !== "win32",
             windowsHide: true,
             windowsVerbatimArguments: invocation.windowsVerbatimArguments,
             stdio: ["ignore", "pipe", "pipe"],
@@ -97168,6 +97267,8 @@ export function createAgentChatService(args: {
     const managed = ensureManagedSession(sessionId);
     abortActiveBashControllers(managed, "Session disposed.");
     codexVoice.endForChat(managed, "The chat closed.");
+    geminiVoice.endForChat(managed, "The chat closed.");
+    voiceLiveTrace.clear(managed.session.id);
 
     // Interrupt active codex turn before teardown
     if (managed.runtime?.kind === "codex") {
@@ -97977,6 +98078,12 @@ export function createAgentChatService(args: {
       }
     }
     await flushAllQueuedTranscriptWrites();
+    codexAppServerPool.disposeAll();
+    if (args.acpSessionPool) {
+      args.acpSessionPool.disposeAll("dispose_all");
+    } else {
+      acpSessionPool.evictForWorkspace(projectRoot, "dispose_all");
+    }
     claudeSubprocessReaper.reapAll("dispose_all");
     // The Pi workers stopped above may still be saving a refreshed sign-in;
     // the caller's exit would kill them mid-write. Bounded, and immediate when
@@ -97991,6 +98098,7 @@ export function createAgentChatService(args: {
     beginDispose();
     disposeModelManifestListener();
     codexVoice.endAll((sessionId) => managedSessions.get(sessionId));
+    geminiVoice.endAll((sessionId) => managedSessions.get(sessionId));
     for (const sessionId of [...sessionTurnCollectors.keys()]) {
       rejectActiveSessionTurnCollector(sessionId, `Chat session '${sessionId}' was closed during shutdown.`);
     }
@@ -98015,7 +98123,13 @@ export function createAgentChatService(args: {
     }
     managedSessions.clear();
     void flushAllQueuedTranscriptWrites();
-    claudeSubprocessReaper.reapAll("force_dispose_all");
+    codexAppServerPool.disposeAll({ immediate: true });
+    if (args.acpSessionPool) {
+      args.acpSessionPool.disposeAll("force_dispose_all", { immediate: true });
+    } else {
+      acpSessionPool.evictForWorkspace(projectRoot, "force_dispose_all", { immediate: true });
+    }
+    claudeSubprocessReaper.reapAll("force_dispose_all", { immediate: true });
   };
 
   /**
@@ -106986,6 +107100,10 @@ ${schedule.prompt}`
     startCodexRealtime: codexVoice.start,
     stopCodexRealtime: codexVoice.stop,
     getCodexRealtimeState: codexVoice.getState,
+    startGeminiVoice: geminiVoice.start,
+    executeGeminiVoiceTool: geminiVoice.executeTool,
+    syncGeminiVoiceState: geminiVoice.syncState,
+    stopGeminiVoice: geminiVoice.stop,
     resetCodexMemory,
     terminateCodexBackgroundTerminal,
     runSessionTurn,

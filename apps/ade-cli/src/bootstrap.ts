@@ -3879,6 +3879,7 @@ export async function createAdeRuntime(args: {
           if (typeof call !== "function") throw new Error("Connected apps unavailable");
           return call(input);
         },
+        getVoiceActionServices: () => (runtimeForCtoActions ? getAdeActionDomainServices(runtimeForCtoActions) : null),
         machineAdeHome: resolveMachineAdeLayout().adeDir,
         // One value per machine: this brain decides its own resumes.
         readContinueAfterRestart: () => resolveContinueAfterRestart(),

@@ -90,6 +90,12 @@ function outsideInlineCode(text: string, fn: (prose: string) => string): string 
     .join("");
 }
 
+/** Uploaded markers are evidence of a completed upload, never upload inputs. */
+export function prBodyHasUploadedProof(markdown: string): boolean {
+  return segments(markdown).some((segment) =>
+    segment.kind === "text" && MARKER.test(segment.text.replace(/`+[^`\n]*`+/g, "")));
+}
+
 /** Every proof id the text cites, in reading order, each once. */
 export function prBodyProofIds(markdown: string | null | undefined): string[] {
   const ids: string[] = [];

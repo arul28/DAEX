@@ -22,7 +22,7 @@ import { daexUpdatesOptions } from "../daexUpdatesHost";
 import { handleUpdatesRequest, type UpdatesEnv } from "./manifestEndpoint";
 import { syncAutoRingRelease } from "./ringLayerOffers";
 import { runUpdateRolloutCron } from "./rolloutGuard";
-import { setAccountUpdateTrack } from "./rolloutRings";
+import { promoteRing, setAccountUpdateTrack } from "./rolloutRings";
 import { createUpstreamFeedCache, UPSTREAM_FRESH_MS, type UpstreamFeedCache, type UpstreamFetchResult } from "./upstreamFeedCache";
 
 const NOW = Date.UTC(2026, 11, 9, 14, 0, 0);
@@ -593,7 +593,7 @@ describe("Traffic Cop rollout rings, caching isolation, and kill switch", () => 
     expect(await daexApp.text()).toContain("version: 1.2.148");
   });
 
-  it("sync-auto-ring moves only auto-marked non-default rings forward, pins and offer together, keeping the marks", async () => {
+  it("sync-auto-ring moves only auto-marked rings forward, pins and offer together, keeping the marks, and refuses stable default", async () => {
     const h = makeHarness();
     const base = (version: string) => `https://github.com/arul28/DAEX/releases/download/v${version}/`;
     const offer = (version: string, seq: number) => ({
@@ -629,8 +629,11 @@ describe("Traffic Cop rollout rings, caching isolation, and kill switch", () => 
     })).status).toBe(200);
     const before = { default: rows("default"), friends: rows("friends") };
 
-    // default is refused outright; friends has no auto mark, so nothing moves.
-    expect((await sync("default", "1.2.145-beta.1", 1002145001)).status).toBe(400);
+    // Stable's default is refused outright; beta's default and friends have no auto mark, so nothing moves.
+    expect((await h.admin("POST", "/updates/admin/sync-auto-ring", {
+      track: "stable", ringName: "default", targetVersion: "1.2.145", platforms: platforms("1.2.145"), layerOffer: offer("1.2.145", 1002145000),
+    })).status).toBe(400);
+    expect(await (await sync("default", "1.2.145-beta.1", 1002145001)).json()).toMatchObject({ pinned: [], changed: [] });
     const friends = (await (await sync("friends", "1.2.145-beta.1", 1002145001)).json()) as { pinned: unknown[]; changed: unknown[] };
     expect(friends).toMatchObject({ pinned: [], changed: [] });
 
@@ -678,7 +681,7 @@ describe("Traffic Cop rollout rings, caching isolation, and kill switch", () => 
     expect({ default: rows("default"), friends: rows("friends") }).toEqual(before);
   });
 
-  it("promote-ring carries founder's layer offer onto friends only when friends opts in, and never onto default", async () => {
+  it("promote-ring carries founder's layer offer onto friends only when friends opts in, and never onto stable default", async () => {
     const h = makeHarness();
     const base = (version: string) => `https://github.com/arul28/DAEX/releases/download/v${version}/`;
     const offer = (version: string, seq: number) => ({
@@ -733,15 +736,37 @@ describe("Traffic Cop rollout rings, caching isolation, and kill switch", () => 
     const managed = (await (await h.authed(FRIEND, "GET", "/updates/manifest?track=beta&platform=darwin")).json()) as { layerOffer: { version: string } | null };
     expect(managed.layerOffer?.version).toBe("1.2.172-beta.1");
 
-    // friends -> default never copies an offer or a mark, and asking for one is refused.
-    expect((await promote("friends", "default", { includeLayerOffers: true })).status).toBe(400);
+    // Stable's default never takes an offer: asking for one is refused.
+    expect((await h.admin("POST", "/updates/admin/promote-ring", {
+      track: "stable", fromRing: "friends", toRing: "default", includeLayerOffers: true,
+    })).status).toBe(400);
+    // Beta's default not opted in: the full update only, no offer or mark.
     expect((await promote("friends", "default")).status).toBe(200);
-    expect(h.rows("select target_version, json_extract(layer_offer_json, '$.version') as offer, auto_layer_offer from update_rings where track = 'beta' and ring_name = 'default'")
-      .map((row) => [row.target_version, row.offer, row.auto_layer_offer]))
-      .toEqual([["1.2.172-beta.1", null, 0], ["1.2.172-beta.1", null, 0], ["1.2.172-beta.1", null, 0]]);
+    const defaultRows = () => h.rows("select target_version, json_extract(layer_offer_json, '$.version') as offer, auto_layer_offer from update_rings where track = 'beta' and ring_name = 'default' order by platform")
+      .map((row) => [row.target_version, row.offer, row.auto_layer_offer]);
+    expect(defaultRows()).toEqual([["1.2.172-beta.1", null, 0], ["1.2.172-beta.1", null, 0], ["1.2.172-beta.1", null, 0]]);
+    // Opted in (--include-layers --auto): beta's default takes the offer like any ring.
+    expect((await promote("friends", "default", { includeLayerOffers: true, autoLayerOffer: true, platforms: ["darwin"] })).status).toBe(200);
+    expect(defaultRows()).toEqual([["1.2.172-beta.1", "1.2.172-beta.1", 1], ["1.2.172-beta.1", null, 0], ["1.2.172-beta.1", null, 0]]);
+
+    // An automatic promotion never moves a pin back that the release pipeline
+    // moved between its read and its write: the pin keeps the newer build.
+    expect((await pinWithOffer("founder", "1.2.173-beta.1", 1002173001)).status).toBe(200);
+    const racingDb = {
+      prepare: (sql: string) => h.DB.prepare(sql),
+      batch: async (statements: D1PreparedStatement[]) => {
+        h.exec("update update_rings set target_version = '1.2.174-beta.1' where track = 'beta' and ring_name = 'default' and platform = 'darwin'");
+        return h.DB.batch(statements);
+      },
+    } as unknown as D1Database;
+    const raced = await promoteRing(racingDb, {
+      track: "beta", fromRing: "founder", toRing: "default", expectedVersion: "1.2.173-beta.1", refuseIfHalted: true, now: NOW,
+    });
+    expect(raced.ok).toBe(true);
+    expect(defaultRows()).toEqual([["1.2.174-beta.1", "1.2.172-beta.1", 1], ["1.2.173-beta.1", null, 0], ["1.2.173-beta.1", null, 0]]);
   });
 
-  it("offers a signed layer only to an explicitly pinned non-default ring, and halts, revocations and default never get one", async () => {
+  it("offers a signed layer only to an explicitly pinned ring, and halts, revocations and an unoffered default never get one", async () => {
     const h = makeHarness();
     const offer = (version: string, seq: number) => ({
       releaseUrl: `https://github.com/arul28/DAEX/releases/download/v${version}/layer-release.json`,
@@ -771,12 +796,12 @@ describe("Traffic Cop rollout rings, caching isolation, and kill switch", () => 
     expect((await shellPin("founder")).status).toBe(200);
     expect((await shellPin("default")).status).toBe(200);
 
-    // default never gets a layer offer, through either admin route; a ring with no pin is refused too.
+    // Stable's default never gets a layer offer, through either admin route; a ring with no pin is refused too.
     expect((await h.admin("POST", "/updates/admin/set-layer-offer", {
-      track: "beta", ringName: "default", platform: "darwin", layerOffer: offer("1.2.145-beta.1", 1002145001),
+      track: "stable", ringName: "default", platform: "darwin", layerOffer: offer("1.2.145-beta.1", 1002145001),
     })).status).toBe(400);
     expect((await h.admin("POST", "/updates/admin/pin-release", {
-      track: "beta", ringName: "default", targetVersion: "1.2.144-beta.5", platform: "darwin",
+      track: "stable", ringName: "default", targetVersion: "1.2.144-beta.5", platform: "darwin",
       manifestYml: "version: 1.2.144-beta.5\n", layerOffer: offer("1.2.145-beta.1", 1002145001),
     })).status).toBe(400);
     expect((await h.admin("POST", "/updates/admin/set-layer-offer", {
@@ -1397,7 +1422,101 @@ describe("Traffic Cop health check-ins, auto-brake and staged auto-promotion", (
     expect(h.rows("select * from update_health_reports")).toEqual([]);
   });
 
-  it("promotes founder -> friends -> default only when enabled, soaked, healthy and failure-free, never backwards and never with a layer offer", async () => {
+  it("serves beta's default ring fast layers end to end (fallback, sync, health, auto-brake, halt, clear) while stable default stays full-only", async () => {
+    const h = makeHarness();
+    const base = (version: string) => `https://github.com/arul28/DAEX/releases/download/v${version}/`;
+    const offer = (version: string, seq: number) => ({
+      releaseUrl: `${base(version)}layer-release.json`,
+      signatureUrl: `${base(version)}layer-release.json.sig`,
+      version,
+      tag: `v${version}`,
+      seq,
+      shellCompat: { minShellVersion: "1.2.180-beta.1", shellNativeHash: "c".repeat(64), abiHash: "d".repeat(64) },
+      kind: "desktop_and_brain",
+    });
+    const platforms = (version: string) => ["darwin", "win32"].map((platform) => ({
+      platform, manifestYml: `version: ${version}\npath: ${base(version)}DAEX.bin\n`,
+    }));
+    const manifest = async (userId: string | null, track = "beta") => {
+      const path = `/updates/manifest?track=${track}&platform=darwin`;
+      return (await (await (userId ? h.authed(userId, "GET", path) : h.anon("GET", path))).json()) as {
+        resolvedRing: string; revoked: boolean; layerOffer: { version: string } | null;
+      };
+    };
+    const policy = async (userId: string) => (await (await h.authed(userId, "GET", "/updates/policy?platform=darwin")).json()) as {
+      effectiveTargets: Record<"stable" | "beta", { layerOffer: { version: string } | null }>;
+    };
+    const V1 = "1.2.180-beta.1";
+    const V2 = "1.2.180-beta.2";
+    for (const track of ["beta", "stable"]) {
+      expect((await h.admin("POST", "/updates/admin/pin-release", { track, ringName: "default", targetVersion: V1, platforms: platforms(V1) })).status).toBe(200);
+    }
+    // friends is assigned but pins nothing: it falls back to default. founder pins its own build with no offer.
+    await h.admin("POST", "/updates/admin/assign-account", { userId: FRIEND, ringName: "friends" });
+    await h.admin("POST", "/updates/admin/assign-account", { userId: FOUNDER, ringName: "founder" });
+    expect((await h.admin("POST", "/updates/admin/pin-release", { track: "beta", ringName: "founder", targetVersion: V1, platforms: platforms(V1) })).status).toBe(200);
+
+    // Stable default stays refused on every route; beta default takes the offer.
+    for (const route of ["set-layer-offer", "sync-auto-ring"]) {
+      const res = await h.admin("POST", `/updates/admin/${route}`, {
+        track: "stable", ringName: "default", targetVersion: V1, platforms: platforms(V1), layerOffer: offer(V1, 1002180001),
+      });
+      expect(res.status).toBe(400);
+      expect(((await res.json()) as { error?: { message?: string }; message?: string }).error?.message ?? "").toContain("stable default ring");
+    }
+    expect((await h.admin("POST", "/updates/admin/set-layer-offer", {
+      track: "beta", ringName: "default", layerOffer: offer(V1, 1002180001), auto: true,
+    })).status).toBe(200);
+
+    // Unassigned and falling-back Beta accounts get it on /manifest and /policy; a ring's own
+    // offer-less pin, signed-out callers and stable never do.
+    for (const userId of [REGULAR, FRIEND]) {
+      expect((await manifest(userId)).layerOffer?.version).toBe(V1);
+      expect((await policy(userId)).effectiveTargets).toMatchObject({ beta: { layerOffer: { version: V1 } }, stable: { layerOffer: null } });
+    }
+    expect((await manifest(FOUNDER)).layerOffer).toBeNull();
+    expect((await manifest(null)).layerOffer).toBeNull();
+    expect((await manifest(REGULAR, "stable")).layerOffer).toBeNull();
+
+    // The release pipeline moves beta default (pins and offer) and never stable default.
+    const synced = (await (await h.admin("POST", "/updates/admin/sync-auto-ring", {
+      track: "beta", ringName: "default", targetVersion: V2, platforms: platforms(V2), layerOffer: offer(V2, 1002180002),
+    })).json()) as { pinned: Array<{ platform: string }>; changed: Array<{ platform: string }> };
+    expect(synced.pinned.map((p) => p.platform).sort()).toEqual(["darwin", "win32"]);
+    expect(synced.changed.map((c) => c.platform).sort()).toEqual(["darwin", "win32"]);
+    expect((await manifest(REGULAR)).layerOffer?.version).toBe(V2);
+    expect(h.rows("select distinct target_version, layer_offer_json from update_rings where track = 'stable'")).toEqual([{ target_version: V1, layer_offer_json: null }]);
+
+    // Default-ring machines' check-ins count in the audience, and two failing accounts brake the
+    // release: the revocation ends the full update and the fast layer together.
+    await h.admin("POST", "/updates/admin/policy", { track: "beta", autoBrakeEnabled: true });
+    registerMachines(h, REGULAR, ["k"]);
+    registerMachines(h, FRIEND, ["k"]);
+    expect((await checkIn(h, REGULAR, "k", {
+      track: "beta", version: V2, platform: "darwin", outcome: "rolled_back", updateKind: "layer_fast", failureReason: "crash_loop", shellVersion: V1,
+    })).status).toBe(200);
+    expect(h.rows("select ring_name, in_audience, update_kind, shell_version from update_health_reports")).toEqual([
+      { ring_name: "default", in_audience: 1, update_kind: "layer_fast", shell_version: V1 },
+    ]);
+    expect(await revocations(h)).toEqual([]);
+    await checkIn(h, FRIEND, "k", { track: "beta", version: V2, platform: "darwin", outcome: "failed", updateKind: "layer_fast" });
+    expect(await revocations(h)).toEqual([expect.objectContaining({ version: V2, platform: "darwin" })]);
+    expect(await manifest(REGULAR)).toMatchObject({ revoked: true, layerOffer: null });
+    await h.admin("POST", "/updates/admin/unrevoke", { version: V2, platform: "darwin" });
+    expect((await manifest(REGULAR)).layerOffer?.version).toBe(V2);
+
+    // One-command kill switches: a beta halt, then clearing the offer (and its auto mark).
+    await h.admin("POST", "/updates/admin/halt", { track: "beta", ringName: "default", reason: "layer crash" });
+    expect((await manifest(REGULAR)).layerOffer).toBeNull();
+    expect((await policy(FRIEND)).effectiveTargets.beta.layerOffer).toBeNull();
+    await h.admin("POST", "/updates/admin/resume", { track: "beta", ringName: "default" });
+    expect((await manifest(REGULAR)).layerOffer?.version).toBe(V2);
+    await h.admin("POST", "/updates/admin/clear-layer-offer", { track: "beta", ringName: "default", auto: false });
+    expect((await manifest(REGULAR)).layerOffer).toBeNull();
+    expect(h.rows("select max(auto_layer_offer) as auto from update_rings where ring_name = 'default'")).toEqual([{ auto: 0 }]);
+  });
+
+  it("promotes founder -> friends -> default only when enabled, soaked, healthy and failure-free, never backwards, and an unmarked default pin gets no layer offer", async () => {
     const h = makeHarness();
     const OLD = "1.2.170-beta.1";
     const NEW = "1.2.171-beta.1";
@@ -1461,7 +1580,7 @@ describe("Traffic Cop health check-ins, auto-brake and staged auto-promotion", (
       { target_version: NEW, layer_offer_json: null },
     ]);
 
-    // friends -> default once five friends machines are healthy and six hours have passed; default never gets a layer offer.
+    // friends -> default once five friends machines are healthy and six hours have passed; an unmarked default pin gets no layer offer.
     for (const key of ["fr1", "fr2", "fr3", "fr4", "fr5"]) await checkIn(h, FRIEND, key, { track: "beta", version: NEW, platform: "win32", outcome: "healthy" });
     const second = await runUpdateRolloutCron(h.DB, NOW + 10 * HOUR + 3 * 60_000);
     expect(second.evaluated).toBe(1);

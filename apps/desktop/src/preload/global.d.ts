@@ -3709,6 +3709,22 @@ declare global {
             args: AgentChatCodexRealtimeStateArgs,
             pin: OpenProjectBinding,
           ) => Promise<AgentChatCodexRealtimeState>;
+          geminiStart?: (
+            args: import("../shared/types/chat").AgentChatGeminiVoiceStartArgs,
+            pin: OpenProjectBinding,
+          ) => Promise<import("../shared/types/chat").AgentChatGeminiVoiceStartResult>;
+          geminiTool?: (
+            args: import("../shared/types/chat").AgentChatGeminiVoiceToolArgs,
+            pin: OpenProjectBinding,
+          ) => Promise<import("../shared/types/chat").AgentChatGeminiVoiceToolResult>;
+          geminiSync?: (
+            args: import("../shared/types/chat").AgentChatGeminiVoiceSyncArgs,
+            pin: OpenProjectBinding,
+          ) => Promise<import("../shared/types/chat").AgentChatGeminiVoiceSyncResult>;
+          geminiStop?: (
+            args: import("../shared/types/chat").AgentChatGeminiVoiceStopArgs,
+            pin: OpenProjectBinding,
+          ) => Promise<void>;
           resetMemory: (
             args: AgentChatCodexResetMemoryArgs,
             pin: OpenProjectBinding,
@@ -3723,6 +3739,19 @@ declare global {
           limit?: number;
           since?: string;
         }) => Promise<unknown>;
+      };
+      /** Desktop-main DAEX Voice (`gemini-live-1`) bridge. Unavailable in web client. */
+      voice?: {
+        getStatus: (args?: { forceRefresh?: boolean }) => Promise<import("../shared/types/chat").DaexVoiceStatusResult>;
+        saveByoKey: (key: string) => Promise<{ hasByoKey: boolean; byoKeyHint: string | null; liveModelConfirmed: boolean }>;
+        removeByoKey: () => Promise<{ hasByoKey: boolean; byoKeyHint: string | null }>;
+        verifyByoKey: () => Promise<{ ok: true; model: string; liveModelConfirmed: boolean } | { ok: false; message: string }>;
+        mintSession: (args: import("../shared/types/chat").DaexVoiceMintSessionArgs) => Promise<import("../shared/types/chat").DaexVoiceMintSessionResult>;
+        exchangeWebRtcSdp: (args: { interactionId: string; authToken: string; offerSdp: string }) => Promise<{ status: number; body: string }>;
+        revokeToken: (args: { interactionId: string; authToken: string; source: "daex" | "byo" }) => Promise<void>;
+        reportUsage: (args: import("../shared/types/chat").DaexVoiceUsageReportArgs) => Promise<void>;
+        sample: (voice: string) => Promise<import("../shared/types/chat").DaexVoiceSampleResult>;
+        onSystemSuspend: (listener: (payload: { reason: "suspend" | "lock-screen" }) => void) => () => void;
       };
       /**
        * Agent-authored scenes. Local-only; see `shared/chatScene.ts`.

@@ -31,9 +31,9 @@ struct DuoWindowPresentations: ViewModifier {
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
   @ObservedObject private var chrome = DuoShellChrome.shared
   @State private var isLandscape = false
-  /// The Settings row whose page is open. Here, not in Settings: a pose
-  /// change moves Settings between its sheet and its window, which builds it
-  /// again.
+  /// Settings adapts its contents as the phone folds. Keep its presenter
+  /// stable until dismissal so an open desktop never loses its stream.
+  @State private var settingsAsCover: Bool?
   @State private var settingsOpenPage: String?
 
   private var wideLandscape: Bool { duo.isWide && isLandscape }
@@ -45,7 +45,7 @@ struct DuoWindowPresentations: ViewModifier {
   /// Settings' two columns: held landscape only. Upright the window is under
   /// ~700pt wide, where a split view lays its list over a dimmed page instead
   /// of beside it, so Settings stays the sheet there.
-  private var settingsWindow: Bool { wideLandscape }
+  private var settingsWindow: Bool { settingsAsCover ?? wideLandscape }
 
   private var motion: Animation? {
     reduceMotion ? nil : .spring(response: 0.35, dampingFraction: 0.86)
@@ -93,7 +93,8 @@ struct DuoWindowPresentations: ViewModifier {
       settings
     }
     // Settings opens on its list each time it is opened.
-    .onChange(of: syncService.settingsPresented) { _, presented in
+    .onChange(of: syncService.settingsPresented, initial: true) { _, presented in
+      settingsAsCover = presented ? wideLandscape : nil
       if !presented { settingsOpenPage = nil }
     }
     .onChange(of: syncService.settingsRequestedPage, initial: true) { _, page in

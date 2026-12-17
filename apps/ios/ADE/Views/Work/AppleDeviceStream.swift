@@ -311,6 +311,87 @@ func appleHostErrorMessage(_ raw: String) -> String {
   return raw
 }
 
+/// Wire error code the Mac sends when a simulator is powered off.
+let appleDeviceOffCode = "APPLE_DEVICE_OFF"
+
+/// True when the status reports a booted simulator.
+func appleDeviceIsBooted(_ status: AppleDeviceStatus?) -> Bool {
+  status?.device?.state?.caseInsensitiveCompare("booted") == .orderedSame
+}
+
+/// True when a stream ticket or socket error means the simulator is simply
+/// powered off (whether `APPLE_DEVICE_OFF` arrived in `ADEErrorCode` or inside
+/// the message string).
+func appleErrorIsDeviceOff(_ error: Error) -> Bool {
+  let nsError = error as NSError
+  if (nsError.userInfo["ADEErrorCode"] as? String) == appleDeviceOffCode { return true }
+  return appleMessageIsDeviceOff(nsError.localizedDescription)
+}
+
+func appleMessageIsDeviceOff(_ raw: String) -> Bool {
+  raw.contains(appleDeviceOffCode)
+    || raw.localizedCaseInsensitiveContains("watching a device never boots it")
+}
+
+/// Clean, human-readable name for the simulator (strips verbose `DAEX · lane ·`
+/// prefixes so status lines and placeholders stay concise).
+func appleDeviceDisplayName(_ status: AppleDeviceStatus?) -> String {
+  guard let raw = status?.device?.name?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+    return appleDeviceFamilyLabel(status?.device?.family) ?? "iPhone"
+  }
+  let parts = raw.components(separatedBy: " · ").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+  if parts.count >= 3, parts[0] == Brand.name || parts[0] == "ADE" {
+    return parts.last ?? raw
+  }
+  if parts.count == 2, parts[0] == Brand.name || parts[0] == "ADE" {
+    return parts[1]
+  }
+  return raw
+}
+
+/// Formats a CoreSimulator runtime identifier (`com.apple.CoreSimulator.SimRuntime.iOS-27-1`)
+/// or short version string into a concise display label (`iOS 27.1`).
+func appleRuntimeLabel(_ runtime: String?) -> String? {
+  guard let raw = runtime?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else { return nil }
+  let tail = raw.components(separatedBy: "SimRuntime.").last ?? raw
+  if tail.hasPrefix("iOS-") {
+    return "iOS " + tail.dropFirst(4).replacingOccurrences(of: "-", with: ".")
+  }
+  if tail.hasPrefix("watchOS-") {
+    return "watchOS " + tail.dropFirst(8).replacingOccurrences(of: "-", with: ".")
+  }
+  if tail.hasPrefix("tvOS-") {
+    return "tvOS " + tail.dropFirst(5).replacingOccurrences(of: "-", with: ".")
+  }
+  if tail.hasPrefix("xrOS-") || tail.hasPrefix("visionOS-") {
+    let prefix = tail.hasPrefix("xrOS-") ? 5 : 9
+    return "visionOS " + tail.dropFirst(prefix).replacingOccurrences(of: "-", with: ".")
+  }
+  return tail
+}
+
+/// Strips raw wire codes (`APPLE_*:`), CLI backtick hints, and multi-sentence
+/// diagnostic paragraphs before showing a stream or action error to a person.
+func appleSanitizedErrorMessage(_ raw: String) -> String {
+  var text = appleHostErrorMessage(raw).trimmingCharacters(in: .whitespacesAndNewlines)
+  if text.isEmpty { return "Couldn't reach the simulator." }
+  // Strip leading ALL_CAPS wire error code prefixes ("APPLE_XYZ: ...").
+  if let range = text.range(of: #"^[A-Z][A-Z0-9_]{2,}:\s*"#, options: .regularExpression) {
+    text = String(text[range.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+  }
+  // Drop raw CLI command hints ("start it with `daex apple ...`").
+  if text.contains("`") {
+    if let firstSentence = text.components(separatedBy: ". ").first, !firstSentence.contains("`"), !firstSentence.isEmpty {
+      text = firstSentence.hasSuffix(".") ? firstSentence : "\(firstSentence)."
+    } else {
+      text = text.replacingOccurrences(of: #"`[^`]+`"#, with: "", options: .regularExpression)
+        .replacingOccurrences(of: #"\s{2,}"#, with: " ", options: .regularExpression)
+        .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+  }
+  return text.isEmpty ? "Couldn't reach the simulator." : text
+}
+
 /// Why the Mac refused a stream ticket, in words.
 ///
 /// The one refusal worth rewording is `APPLE_DEVICE_OFF`: the simulator is

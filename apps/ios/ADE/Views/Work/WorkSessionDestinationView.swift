@@ -1386,7 +1386,12 @@ struct WorkSessionDestinationView: View {
   /// The sheet-shaped lane tools, embedded: no Done (the pane closes), same
   /// content and same poll.
   private func duoLaneToolSheet(_ tool: WorkToolsSheet.Tool) -> some View {
-    WorkToolsSheet(laneId: duoToolLaneId, tool: tool, embedded: true)
+    #if DEBUG
+    if tool == .browser, DuoPreviewRouter.requestedName == "duo-work-browser" {
+      return WorkToolsBrowserPreviewProvider.view(embedded: true)
+    }
+    #endif
+    return WorkToolsSheet(laneId: duoToolLaneId, tool: tool, embedded: true)
   }
 
   /// Builds the source-switching, ask-agent, and full-screen-to-pane docking context

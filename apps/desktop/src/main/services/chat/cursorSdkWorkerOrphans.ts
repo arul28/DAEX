@@ -32,7 +32,7 @@ export type CursorSdkOrphanSweepResult = {
  * carries the owner marker.
  */
 const SDK_WORKER_SCRIPT_PATTERN =
-  /(?:^|[\\/"\s])(?:(?:cursor|copilot)SdkWorker\.cjs|__ade-(?:cursor|copilot)-sdk-worker)(?=["\s]|$)/;
+  /(?:^|[\\/"\s])(?:(?:cursor|copilot|droid|pi)SdkWorker\.cjs|__ade-(?:cursor|copilot|droid|pi)-sdk-worker)(?=["\s]|$)/;
 /**
  * An installed app running the worker from its own bundle:
  * `/Applications/ADE Beta.app/Contents/MacOS/ADE Beta /Applications/ADE Beta.app/Contents/Resources/…/cursorSdkWorker.cjs`.
@@ -41,14 +41,14 @@ const SDK_WORKER_SCRIPT_PATTERN =
  * does not match.
  */
 const LEGACY_APP_WORKER_PATTERN =
-  /^"?(\/(?:[^\n]*\/)?(ADE(?: Beta| Alpha)?)\.app)\/Contents\/MacOS\/\2"?\s+"?\1\/Contents\/Resources\/(?:[^\n"]*\/)?(?:cursor|copilot)SdkWorker\.cjs"?\s*$/;
+  /^"?(\/(?:[^\n]*\/)?(ADE(?: Beta| Alpha)?)\.app)\/Contents\/MacOS\/\2"?\s+"?\1\/Contents\/Resources\/(?:[^\n"]*\/)?(?:cursor|copilot|droid|pi)SdkWorker\.cjs"?\s*$/;
 /**
  * `node` or Electron running the worker from an absolute path, as a dev brain
  * or the npm CLI forks it. Neither path may hold a space, so a command such as
  * `tail -f /x/cursorSdkWorker.cjs` cannot pass for one.
  */
 const LEGACY_NODE_WORKER_PATTERN =
-  /^"?(?:[^\s"]*[\\/])?(?:node|nodejs|electron|Electron)(?:\.exe)?"?\s+"?(?:\/|[A-Za-z]:[\\/])[^\s"]*[\\/](?:cursor|copilot)SdkWorker\.cjs"?\s*$/;
+  /^"?(?:[^\s"]*[\\/])?(?:node|nodejs|electron|Electron)(?:\.exe)?"?\s+"?(?:\/|[A-Za-z]:[\\/])[^\s"]*[\\/](?:cursor|copilot|droid|pi)SdkWorker\.cjs"?\s*$/;
 
 /**
  * Whether a command line is a worker as builds before the owner marker forked
@@ -118,7 +118,7 @@ async function listCursorSdkWorkerProcesses(platform: NodeJS.Platform): Promise<
     // `Get-CimInstance`, not the deprecated wmic. Tab-separated because a
     // Windows command line starts with a quoted, space-bearing path.
     const script = "Get-CimInstance Win32_Process -ErrorAction SilentlyContinue"
-      + " | Where-Object { $_.CommandLine -like '*cursorSdkWorker*' }"
+      + " | Where-Object { $_.CommandLine -match '(cursor|copilot|droid|pi)SdkWorker|__ade-(cursor|copilot|droid|pi)-sdk-worker' }"
       + " | ForEach-Object { \"$($_.ProcessId)`t$($_.ParentProcessId)`t$($_.CommandLine)\" }";
     const stdout = await execFileStdout(
       windowsPowerShellCommand(platform),

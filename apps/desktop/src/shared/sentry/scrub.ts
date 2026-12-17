@@ -57,6 +57,7 @@ const SECRET_KEY = /(?:api[_-]?key|apikey|secret|passw(?:or)?d|authorization|coo
  */
 const RELAY_KEY_PATH = /\/(host|connect|prewarm|machines)\/[^\s/?#"']+/g;
 const RELAY_HOOK_PATH = /\/hooks\/(?!(?:register|events|ack|subscribe)(?:[/?#\s"']|$))[^\s/?#"']+\/[^\s/?#"']+/g;
+const VOICE_AUTH_TOKEN_PATH = /\/auth_tokens\/[^\s/?#"']+/g;
 const URL_WITH_PATH = /\b(?:https?|wss?):\/\/[^\s"'<>]+/gi;
 
 /**
@@ -73,6 +74,7 @@ export function scrubRelayPath(input: string): string {
   return input
     .replace(RELAY_KEY_PATH, "/$1/[key]")
     .replace(RELAY_HOOK_PATH, "/hooks/[id]/[token]")
+    .replace(VOICE_AUTH_TOKEN_PATH, "/auth_tokens/[token]")
     .replace(MEDIA_TOKEN_PATH, "/[token]")
     .replace(MEDIA_TOKEN_PATH_IN_URL, "$1/[token]");
 }
@@ -81,7 +83,7 @@ export function scrubRelayPath(input: string): string {
  * Keys whose value is user content. Their value is replaced by its length, so a
  * report can still say "a 12,000 character prompt" without carrying it.
  */
-const CONTENT_KEY = /^(?:prompt|prompts|text|content|contents|message_text|messageText|body|input|inputs|output|outputs|transcript|diff|patch|stdout|stderr_text|clipboard|selection|excerpt|messageExcerpt|query_text|instructions|raw|payload|args|argv|env)$/i;
+const CONTENT_KEY = /^(?:prompt|prompts|text|content|contents|message_text|messageText|body|input|inputs|output|outputs|transcript|transcriptLines|userSpokeText|systemInstruction|system_instruction|offerSdp|answerSdp|offer_sdp|answer_sdp|videoFrame|dataBase64|audioBase64|diff|patch|stdout|stderr_text|clipboard|selection|excerpt|messageExcerpt|query_text|instructions|raw|payload|args|argv|env)$/i;
 
 export function scrubString(input: string, options?: { maxLength?: number }): string {
   if (!input) return input;

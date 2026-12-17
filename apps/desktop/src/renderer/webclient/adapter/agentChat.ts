@@ -1009,6 +1009,14 @@ export function createAgentChatNamespace(infra: AdapterInfra): AdeNamespace<"age
       },
       realtimeStop: async () => {},
       realtimeState: async () => ({ status: "ended" as const, working: false, captions: [], handoffs: 0, error: null }),
+      geminiStart: async (): Promise<never> => {
+        throw new Error("DAEX Voice is available in the desktop app only.");
+      },
+      geminiTool: async (): Promise<never> => {
+        throw new Error("DAEX Voice is available in the desktop app only.");
+      },
+      geminiSync: async () => ({ status: "ended" as const, working: false, followingCallTurn: false, handoffs: 0, pendingInputs: [], error: null }),
+      geminiStop: async () => {},
       resetMemory: async (args: unknown, pin?: RuntimePinArg) => {
         guardPin("codex.resetMemory", pin);
         await call("chat.codex.resetMemory", args, undefined, false);
