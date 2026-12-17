@@ -277,7 +277,11 @@ async function runBrowserSmoke(ctx, opts, checks) {
       ? status.data.builtInUnavailable.trim()
       : null;
     const userBrowserAttached = status.data?.userBrowser?.attached === true;
-    const browserUnavailable = status.ok && Boolean(builtInUnavailable) && !userBrowserAttached;
+    const browserUnavailableReason = builtInUnavailable
+      ?? (userBrowserAttached
+        ? "Chat is attached to a user browser tab, which rejects disposable --new-tab fixtures; run `daex browser detach` first."
+        : null);
+    const browserUnavailable = status.ok && Boolean(browserUnavailableReason);
     recordCheck(checks, {
       area: "browser",
       name: "browser_status",
@@ -285,7 +289,7 @@ async function runBrowserSmoke(ctx, opts, checks) {
       durationMs: status.durationMs,
       detail: !status.ok
         ? extractErrorMessage(status)
-        : (browserUnavailable ? builtInUnavailable : "reachable"),
+        : (browserUnavailableReason ?? "reachable"),
     });
     if (!status.ok || browserUnavailable) return;
 
