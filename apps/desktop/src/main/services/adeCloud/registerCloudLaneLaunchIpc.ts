@@ -2,7 +2,7 @@ import { currentRepositoryAddressHere } from "../../../../../ade-cli/src/service
 import fs from "node:fs/promises";
 import path from "node:path";
 import { app, ipcMain } from "electron";
-import type { CloudLaneLaunchCallRequest, CloudLaneLaunchCallResult } from "../../../shared/cloudLaneLaunch";
+import { parseCloudLaneLaunchAttachmentSources, type CloudLaneLaunchCallRequest, type CloudLaneLaunchCallResult } from "../../../shared/cloudLaneLaunch";
 import { normalizeGitRemoteIdentity } from "../../../shared/crossMachineHandoff";
 import { IPC } from "../../../shared/ipc";
 import type {
@@ -131,9 +131,10 @@ export function registerCloudLaneLaunchIpc(args: {
   };
 
   /**
-   * The composer saves a draft's files on the machine the tab's project is
-   * open on, and this app runs the launch: files saved on another machine are
-   * copied here first (`cloudLaunchFileCopies.ts`).
+   * The composer may hold a draft's files on this device (`ade-held:` bytes),
+   * stage them from a local path here, or have them on another paired machine.
+   * Materialize every non-local file into this launch's folder before main
+   * starts the launch (`cloudLaunchFileCopies.ts`).
    */
   const copyFilesFromSource = async (
     request: Partial<CloudLaneLaunchCallRequest>,
@@ -144,24 +145,35 @@ export function registerCloudLaneLaunchIpc(args: {
     const targetId = typeof source?.targetId === "string" ? source.targetId : null;
     const projectId = typeof source?.projectId === "string" ? source.projectId : null;
     const rootPath = typeof source?.rootPath === "string" ? source.rootPath : null;
-    let binding: Promise<OpenProjectBinding & { kind: "remote" }> | null = null;
+    const attachmentSources = parseCloudLaneLaunchAttachmentSources(request.attachmentSources);
+    const bindings = new Map<string, Promise<OpenProjectBinding & { kind: "remote" }>>();
+    const readFromRemote = async (
+      remoteTarget: { targetId: string; projectId: string; rootPath: string },
+      filePath: string,
+    ): Promise<string> => {
+      const cacheKey = `${remoteTarget.targetId}\u0000${remoteTarget.projectId}\u0000${remoteTarget.rootPath}`;
+      let binding = bindings.get(cacheKey);
+      if (!binding) {
+        binding = (async () => {
+          await remote.connect(remoteTarget.targetId);
+          return await remote.resolveBinding(remoteTarget.targetId, remoteTarget.projectId, remoteTarget.rootPath);
+        })();
+        bindings.set(cacheKey, binding);
+      }
+      const answer = await remote.callAction(await binding, { domain: "chat", action: "getImageDataUrl", args: { path: filePath } });
+      const dataUrl = isRecord(answer) ? answer.dataUrl : null;
+      if (typeof dataUrl !== "string") throw new Error("the machine sent no image");
+      return dataUrl;
+    };
     return await copyLaunchFilesFromSource({
       attachments,
       dir: cloudLaunchFilesDir(recordsDir, launchId),
+      attachmentSources,
       readSourceImage: targetId && projectId && rootPath
-        ? async (filePath) => {
-          binding ??= resolveSourceBinding(targetId, projectId, rootPath);
-          const answer = await remote.callAction(await binding, { domain: "chat", action: "getImageDataUrl", args: { path: filePath } });
-          const dataUrl = isRecord(answer) ? answer.dataUrl : null;
-          if (typeof dataUrl !== "string") throw new Error("the machine sent no image");
-          return dataUrl;
-        }
+        ? (filePath) => readFromRemote({ targetId, projectId, rootPath }, filePath)
         : null,
+      readRemoteImage: readFromRemote,
     });
-  };
-  const resolveSourceBinding = async (targetId: string, projectId: string, rootPath: string) => {
-    await remote.connect(targetId);
-    return await remote.resolveBinding(targetId, projectId, rootPath);
   };
 
   /** Starts not yet held by the service (their files still copying), by launch id. */
@@ -247,8 +259,21 @@ export function registerCloudLaneLaunchIpc(args: {
             return { owned: true, result: await service.startNow(idArgs) };
           case "queueMessage": {
             const queued = request.args as ChatLaunchQueueMessageArgs;
-            const localCopies = await copyFilesFromSource(request, requireLaunchId(launchId), queued.attachments);
-            return { owned: true, result: await service.queueMessage(queued, localCopies) };
+            const normalizedLaunchId = requireLaunchId(launchId);
+            const localCopies = await copyFilesFromSource(request, normalizedLaunchId, queued.attachments);
+            try {
+              return { owned: true, result: await service.queueMessage(queued, localCopies) };
+            } catch (error) {
+              await Promise.all(Object.values(localCopies).map((copyPath) =>
+                fs.rm(copyPath, { force: true }).catch((rmError: unknown) => {
+                  logger.warn("cloud_lane_launch.queued_file_rollback_failed", {
+                    launchId: normalizedLaunchId,
+                    error: rmError instanceof Error ? rmError.message : String(rmError),
+                  });
+                }),
+              ));
+              throw error;
+            }
           }
           case "completeClient":
             return { owned: true, result: await service.completeClient(request.args as ChatLaunchCompleteClientArgs) };

@@ -27,6 +27,7 @@ import type { CloudAccessIpcAnswer, CloudChatSendAnswer, CloudChatSendRequest } 
 import type { AdeCloudBridge } from "../shared/adeCloud/chatQueue";
 import type { CloudCarriedSignIns, CloudPhoneState, CloudLaunchRecord as AccountCloudLaunchRecord, CloudModelCatalog } from "../../../account-directory/src/cloud/contract";
 import type { CloudGitPreflight } from "../shared/cloudGitCredential";
+import type { CloudLaneLaunchAttachmentSource } from "../shared/cloudLaneLaunch";
 import type { CloudSavedChatDeleteArgs, CloudSavedChatList, CloudSavedChatPage, CloudSavedChatProofArgs, CloudSavedChatProofResult, CloudSavedChatReadArgs, CloudSavedChatsListArgs, CloudSavedChatsSettleArgs, CloudSavedChatsSettleResult, CloudSavedLaneDeleteArgs } from "../shared/cloudSavedChats";
 import type { RemoteWorkCopyListing } from "../shared/types/remoteWork";
 import type {
@@ -3108,13 +3109,21 @@ declare global {
         ) => () => void;
       };
       chatLaunch: {
-        start: (args: ChatLaunchArgs, pin: OpenProjectBinding) => Promise<ChatLaunchSnapshot>;
+        start: (
+          args: ChatLaunchArgs,
+          pin: OpenProjectBinding,
+          attachmentSources?: Record<string, CloudLaneLaunchAttachmentSource> | null,
+        ) => Promise<ChatLaunchSnapshot>;
         get: (args: ChatLaunchIdArgs, pin: OpenProjectBinding) => Promise<ChatLaunchSnapshot | null>;
         list: (pin: OpenProjectBinding) => Promise<ChatLaunchSnapshot[]>;
         cancel: (args: ChatLaunchCancelArgs, pin: OpenProjectBinding) => Promise<ChatLaunchSnapshot | null>;
         retry: (args: ChatLaunchIdArgs, pin: OpenProjectBinding) => Promise<ChatLaunchSnapshot | null>;
         startNow: (args: ChatLaunchIdArgs, pin: OpenProjectBinding) => Promise<ChatLaunchSnapshot | null>;
-        queueMessage: (args: ChatLaunchQueueMessageArgs, pin: OpenProjectBinding) => Promise<ChatLaunchSnapshot>;
+        queueMessage: (
+          args: ChatLaunchQueueMessageArgs,
+          pin: OpenProjectBinding,
+          attachmentSources?: Record<string, CloudLaneLaunchAttachmentSource> | null,
+        ) => Promise<ChatLaunchSnapshot>;
         completeClient: (args: ChatLaunchCompleteClientArgs, pin: OpenProjectBinding) => Promise<ChatLaunchSnapshot | null>;
         /** `onResync`: the event stream may have dropped events (gap, runtime restart, reconnect); re-read `list`. */
         onEvent: (
