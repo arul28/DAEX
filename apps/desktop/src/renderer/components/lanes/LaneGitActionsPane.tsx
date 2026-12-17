@@ -521,12 +521,14 @@ function LaneGitActionsPaneOnMachine({
     }
     const pending = takePendingGitDiffOpenRequest((req) => matchesDiffRequestRef.current(req));
     setRequestedDiff(
-      pending ? { path: pending.path.replace(/\\/g, "/").replace(/^\.\//, ""), allowRefresh: false } : null,
+      pending?.path ? { path: pending.path.replace(/\\/g, "/").replace(/^\.\//, ""), allowRefresh: false } : null,
     );
     return subscribeGitDiffOpenInTools((req) => {
       if (!matchesDiffRequestRef.current(req)) return;
       clearPendingGitDiffOpenRequest(req.nonce);
-      setRequestedDiff({ path: req.path.replace(/\\/g, "/").replace(/^\.\//, ""), allowRefresh: true });
+      setRequestedDiff(
+        req.path ? { path: req.path.replace(/\\/g, "/").replace(/^\.\//, ""), allowRefresh: true } : null,
+      );
     });
   }, [active, laneId, projectStateKey]);
 

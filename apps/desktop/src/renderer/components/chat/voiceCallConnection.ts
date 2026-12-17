@@ -17,7 +17,7 @@ import type {
 } from "../../../shared/types";
 import type { VoiceEngine } from "../../../shared/codexVoice";
 import { captureError } from "../../../shared/sentry/capture";
-import { openUrlInAdeBrowser } from "../../lib/openExternal";
+import { navigateToAppTarget, openUrlInAdeBrowser } from "../../lib/openExternal";
 import { nextFilesOpenNonce, requestFilesOpenInTools } from "../files/v2/filesOpenRequests";
 import { requestGitDiffOpenInTools, requestWorkTool } from "../terminals/workToolRequests";
 import type { AgentChatApi } from "./agentChatApi";
@@ -627,7 +627,13 @@ export function retainMediaAcrossWindows(connection: VoiceConnection, media: Voi
  */
 export function executeVoiceUiAction(
   action: VoiceUiAction,
-  context: { laneId: string | null; pin: OpenProjectBinding | null; onLocalAction?: (action: VoiceUiAction) => boolean },
+  context: {
+    sessionId?: string | null;
+    laneId: string | null;
+    pin: OpenProjectBinding | null;
+    isRetained?: () => boolean;
+    onLocalAction?: (action: VoiceUiAction) => boolean;
+  },
 ): void {
   if (context.onLocalAction?.(action)) return;
   switch (action.kind) {
@@ -659,10 +665,15 @@ export function executeVoiceUiAction(
       return;
     }
     case "open_diff": {
-      if (action.path) {
-        requestGitDiffOpenInTools(action.path, context.laneId, context.pin);
-      } else {
-        requestWorkTool("git");
+      const retained = Boolean(context.isRetained?.());
+      requestGitDiffOpenInTools(action.path ?? null, context.laneId, context.pin, { openTool: !retained });
+      if (retained && context.sessionId) {
+        navigateToAppTarget({
+          kind: "work",
+          sessionId: context.sessionId,
+          laneId: context.laneId,
+          ...(context.pin?.kind === "remote" ? { accountMachineKey: context.pin.targetId } : {}),
+        });
       }
       return;
     }

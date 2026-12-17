@@ -62,8 +62,8 @@ export const subscribeWorkToolRequests = channel.subscribe;
  * mirroring `filesOpenRequests`, drained by `LaneGitActionsPane` once changes load.
  */
 export type GitDiffOpenRequest = {
-  /** Workspace-relative forward-slash path. */
-  path: string;
+  /** Workspace-relative forward-slash path, or null to open the lane's general Git view. */
+  path: string | null;
   /** Lane that owns the diff, or null to match the active lane. */
   laneId: string | null;
   /** Originating runtime pin (null = window's active tab machine). Lane IDs are only unique per machine. */
@@ -76,18 +76,25 @@ let pendingGitDiff: GitDiffOpenRequest | null = null;
 let gitDiffNonce = 0;
 
 export function requestGitDiffOpenInTools(
-  path: string,
+  path: string | null,
   laneId: string | null,
   pin: OpenProjectBinding | null = null,
+  options?: { openTool?: boolean },
 ): void {
-  const normalized = path.replace(/\\/g, "/").replace(/^\.\//, "").trim();
-  if (normalized) {
-    gitDiffNonce += 1;
-    const req: GitDiffOpenRequest = { path: normalized, laneId, pin, nonce: `git-diff-open-${gitDiffNonce}` };
-    pendingGitDiff = req;
-    for (const listener of gitDiffListeners) listener(req);
+  const normalized = path ? path.replace(/\\/g, "/").replace(/^\.\//, "").trim() || null : null;
+  gitDiffNonce += 1;
+  const req: GitDiffOpenRequest = { path: normalized, laneId, pin, nonce: `git-diff-open-${gitDiffNonce}` };
+  pendingGitDiff = req;
+  for (const listener of gitDiffListeners) listener(req);
+  if (options?.openTool !== false) {
+    requestWorkTool("git");
   }
-  requestWorkTool("git");
+}
+
+export function hasPendingGitDiffOpenRequest(
+  matches: (request: GitDiffOpenRequest) => boolean,
+): boolean {
+  return Boolean(pendingGitDiff && matches(pendingGitDiff));
 }
 
 export function takePendingGitDiffOpenRequest(

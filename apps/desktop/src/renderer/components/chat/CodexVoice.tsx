@@ -193,8 +193,10 @@ export function useCodexVoice({
 
   const attachConnectionUi = useCallback((conn: VoiceConnection) => {
     conn.onUiAction = (action) => executeVoiceUiAction(action, {
+      sessionId: conn.sessionId,
       laneId: conn.laneId,
       pin: conn.pin,
+      isRetained: () => retainedInWindowCalls.get(retainedKey(conn.sessionId, conn.machine)) === conn,
       onLocalAction: onUiActionRef.current,
     });
     conn.onUiUpdate = (patch) => {
@@ -262,7 +264,12 @@ export function useCodexVoice({
       if (!conn.closed && conn.token && (conn.media || conn.remote)) {
         conn.onUiUpdate = undefined;
         // Rebind UI actions without closing over the unmounted/switched composer.
-        conn.onUiAction = (action) => executeVoiceUiAction(action, { laneId: conn.laneId, pin: conn.pin });
+        conn.onUiAction = (action) => executeVoiceUiAction(action, {
+          sessionId: conn.sessionId,
+          laneId: conn.laneId,
+          pin: conn.pin,
+          isRetained: () => retainedInWindowCalls.get(retainedKey(conn.sessionId, conn.machine)) === conn,
+        });
         retainedInWindowCalls.set(key, conn);
         connectionRef.current = null;
       } else {

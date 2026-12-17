@@ -40,8 +40,12 @@ import { NativeToolFeedsProvider } from "./NativeToolFeedsContext";
 import { useRemoteDeviceTabs } from "./useRemoteDeviceTabs";
 import { useWorkSidebarTool } from "./useWorkSidebarTool";
 import {
+  clearPendingGitDiffOpenRequest,
   clearPendingWorkToolRequest,
+  hasPendingGitDiffOpenRequest,
+  subscribeGitDiffOpenInTools,
   subscribeWorkToolRequests,
+  takePendingGitDiffOpenRequest,
   takePendingWorkToolRequest,
 } from "./workToolRequests";
 import { holdRemoteBrowserOpen, remoteBrowserOpenMatchesOwner } from "../../lib/pendingRemoteBrowserOpens";
@@ -111,6 +115,7 @@ import { confirmDialog } from "../ui/dialog/confirm";
 import { sortLanesForTabs } from "../lanes/laneUtils";
 import { invalidateSessionListCache } from "../../lib/sessionListCache";
 import {
+  projectStateKeyForBinding,
   selectActiveProjectRoot,
   selectActiveProjectStateKey,
   rootAppStoreApi,
@@ -1724,6 +1729,41 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
       setWorkSidebarTool("files");
     });
   }, [workContentActive, setWorkSidebarTool]);
+
+  // Open the Git tools pane once Work is showing the matching lane and machine
+  // for a pending `open_diff` request (including retained voice calls returning
+  // to their own chat/machine), so `LaneGitActionsPane` mounts and drains it.
+  useEffect(() => {
+    if (!workContentActive) return undefined;
+    const matchesActive = (req: { laneId: string | null; pin: OpenProjectBinding | null }) => {
+      if (req.laneId && req.laneId !== activeLaneId) return false;
+      const reqKey = projectStateKeyForBinding(
+        effectiveRuntimeBinding(req.pin, projectBinding),
+        projectRoot,
+      );
+      const activeKey = projectStateKeyForBinding(
+        effectiveRuntimeBinding(workToolsLanePin, projectBinding),
+        projectRoot,
+      );
+      return reqKey === activeKey;
+    };
+    if (hasPendingGitDiffOpenRequest(matchesActive)) {
+      if (!activeLaneId) takePendingGitDiffOpenRequest(matchesActive);
+      setWorkSidebarTool("git");
+    }
+    return subscribeGitDiffOpenInTools((req) => {
+      if (!matchesActive(req)) return;
+      if (!activeLaneId) clearPendingGitDiffOpenRequest(req.nonce);
+      setWorkSidebarTool("git");
+    });
+  }, [
+    activeLaneId,
+    projectBinding,
+    projectRoot,
+    setWorkSidebarTool,
+    workContentActive,
+    workToolsLanePin,
+  ]);
 
   // An issue link clicked anywhere while this page is the active one opens in
   // the tools pane's Issues tab, beside the chat. Registering only while active

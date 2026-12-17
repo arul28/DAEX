@@ -12,6 +12,7 @@ import {
   type VoiceEngine,
 } from "../../../shared/codexVoice";
 import {
+  beginDaexVoiceByoVerification,
   patchDaexVoiceByoStatus,
   setDaexVoiceByoVerification,
   useDaexVoiceByoVerification,
@@ -205,6 +206,14 @@ export function VoiceConversationSection() {
   const byoVerified = useDaexVoiceByoVerification();
   const [byoError, setByoError] = useState<string | null>(null);
   const byoInFlightRef = useRef(false);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const [tuningOpen, setTuningOpen] = useState(false);
   const [allVoicesOpen, setAllVoicesOpen] = useState(false);
@@ -263,38 +272,49 @@ export function VoiceConversationSection() {
     setByoError(null);
     try {
       const saved = await window.ade.voice?.saveByoKey(trimmed);
-      setByoDraft("");
-      setByoEditing(false);
       if (saved) {
         patchDaexVoiceByoStatus(saved, saved.liveModelConfirmed ? "live" : "gemini_only");
       }
+      if (!mountedRef.current) return;
+      setByoDraft("");
+      setByoEditing(false);
     } catch (error) {
-      setByoError(error instanceof Error ? error.message : "Could not verify Gemini API key.");
+      if (mountedRef.current) {
+        setByoError(error instanceof Error ? error.message : "Could not verify Gemini API key.");
+      }
     } finally {
       byoInFlightRef.current = false;
-      setByoBusy("idle");
+      if (mountedRef.current) setByoBusy("idle");
     }
   }, [byoDraft]);
 
   const handleVerifySavedKey = useCallback(async () => {
     if (byoInFlightRef.current || !window.ade?.voice?.verifyByoKey) return;
     byoInFlightRef.current = true;
+    const verificationEpoch = beginDaexVoiceByoVerification();
+    const expectedHint = daexStatus?.byoKeyHint ?? null;
     setByoBusy("verifying");
     setByoError(null);
     try {
       const res = await window.ade.voice.verifyByoKey();
+      if (!mountedRef.current) return;
       if (res.ok) {
-        setDaexVoiceByoVerification(res.liveModelConfirmed ? "live" : "gemini_only", daexStatus?.byoKeyHint);
+        setDaexVoiceByoVerification(
+          res.liveModelConfirmed ? "live" : "gemini_only",
+          expectedHint,
+          verificationEpoch,
+        );
       } else {
-        setDaexVoiceByoVerification("none");
+        setDaexVoiceByoVerification("none", null, verificationEpoch);
         setByoError(res.message);
       }
     } catch (error) {
-      setDaexVoiceByoVerification("none");
+      if (!mountedRef.current) return;
+      setDaexVoiceByoVerification("none", null, verificationEpoch);
       setByoError(error instanceof Error ? error.message : "Could not verify Gemini API key.");
     } finally {
       byoInFlightRef.current = false;
-      setByoBusy("idle");
+      if (mountedRef.current) setByoBusy("idle");
     }
   }, [daexStatus?.byoKeyHint]);
 
@@ -305,13 +325,15 @@ export function VoiceConversationSection() {
     setByoError(null);
     try {
       const removed = await window.ade.voice?.removeByoKey();
-      setByoEditing(false);
       if (removed) patchDaexVoiceByoStatus(removed, "none");
+      if (mountedRef.current) setByoEditing(false);
     } catch (error) {
-      setByoError(error instanceof Error ? error.message : "Could not remove Gemini API key.");
+      if (mountedRef.current) {
+        setByoError(error instanceof Error ? error.message : "Could not remove Gemini API key.");
+      }
     } finally {
       byoInFlightRef.current = false;
-      setByoBusy("idle");
+      if (mountedRef.current) setByoBusy("idle");
     }
   }, []);
 

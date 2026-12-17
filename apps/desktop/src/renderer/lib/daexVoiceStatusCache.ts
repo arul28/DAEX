@@ -15,6 +15,7 @@ let byoVerification: { keyHint: string | null; status: DaexVoiceByoVerification 
   keyHint: null,
   status: "none",
 };
+let byoVerificationEpoch = 0;
 const byoVerificationListeners = new Set<(status: DaexVoiceByoVerification) => void>();
 
 function notify(value: DaexVoiceStatusResult | null): void {
@@ -25,8 +26,14 @@ function notifyByoVerification(status: DaexVoiceByoVerification): void {
   for (const listener of byoVerificationListeners) listener(status);
 }
 
-function reconcileByoVerificationWithStatus(status: DaexVoiceStatusResult): void {
-  if (!status.hasByoKey || (byoVerification.keyHint !== null && byoVerification.keyHint !== status.byoKeyHint)) {
+function reconcileByoVerificationWithStatus(
+  status: DaexVoiceStatusResult,
+  prevKeyHint: string | null = null,
+): void {
+  const hintChanged = (byoVerification.keyHint !== null && byoVerification.keyHint !== status.byoKeyHint)
+    || (prevKeyHint !== null && prevKeyHint !== status.byoKeyHint);
+  if (!status.hasByoKey || hintChanged) {
+    byoVerificationEpoch += 1;
     if (byoVerification.status !== "none" || byoVerification.keyHint !== null) {
       byoVerification = { keyHint: null, status: "none" };
       notifyByoVerification("none");
@@ -34,10 +41,21 @@ function reconcileByoVerificationWithStatus(status: DaexVoiceStatusResult): void
   }
 }
 
+/** Starts a verification token so older in-flight checks cannot overwrite a newer save/check. */
+export function beginDaexVoiceByoVerification(): number {
+  byoVerificationEpoch += 1;
+  return byoVerificationEpoch;
+}
+
 export function setDaexVoiceByoVerification(
   status: DaexVoiceByoVerification,
   keyHint?: string | null,
+  expectedEpoch?: number,
 ): void {
+  if (expectedEpoch !== undefined && expectedEpoch !== byoVerificationEpoch) return;
+  if (expectedEpoch !== undefined && status !== "none" && cached?.value) {
+    if (!cached.value.hasByoKey || (keyHint != null && cached.value.byoKeyHint !== keyHint)) return;
+  }
   const nextHint = status === "none" ? null : (keyHint ?? cached?.value.byoKeyHint ?? null);
   byoVerification = { keyHint: nextHint, status };
   notifyByoVerification(status);
@@ -83,8 +101,9 @@ export async function refreshDaexVoiceStatus(force = false): Promise<DaexVoiceSt
   const task = api({ forceRefresh: force })
     .then((result) => {
       if (seq !== requestSeq) return cached?.value ?? result;
+      const prevKeyHint = cached?.value.byoKeyHint ?? null;
       cached = { value: result, fetchedAt: Date.now() };
-      reconcileByoVerificationWithStatus(result);
+      reconcileByoVerificationWithStatus(result, prevKeyHint);
       notify(result);
       return result;
     })
@@ -130,6 +149,7 @@ export function patchDaexVoiceByoStatus(
     byoKeyHint: patch.byoKeyHint,
   };
   cached = { value: next, fetchedAt: Date.now() };
+  byoVerificationEpoch += 1;
   if (verification !== undefined) {
     setDaexVoiceByoVerification(verification, patch.byoKeyHint);
   } else {
