@@ -297,7 +297,7 @@ describe("ade rpc --stdio daemon bridge", () => {
   // named pipe (ENOENT) or timed out on initialize, failing on unrelated
   // branches and on main. The Linux job runs this contract, and the daemon
   // tests below still spawn real daemons over Windows named pipes.
-  it.skipIf(process.platform === "win32")("keeps the machine runtime alive after the stdio client exits", async () => {
+  it.skipIf(process.platform === "win32").concurrent("keeps the machine runtime alive after the stdio client exits", async () => {
     const packageRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
     const cliPath = path.join(packageRoot, "src", "cli.ts");
     const adeHome = fs.mkdtempSync(path.join(os.tmpdir(), "ade-stdio-rpc-"));
@@ -359,7 +359,7 @@ describe("ade rpc --stdio daemon bridge", () => {
     }
   }, DAEMON_TEST_TIMEOUT_MS);
 
-  it("restarts a same-version daemon when its build hash is stale", async () => {
+  it.concurrent("restarts a same-version daemon when its build hash is stale", async () => {
     const packageRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
     const cliPath = path.join(packageRoot, "src", "cli.ts");
     const adeHome = fs.mkdtempSync(path.join(os.tmpdir(), "ade-stdio-rpc-build-"));
@@ -418,7 +418,7 @@ describe("ade rpc --stdio daemon bridge", () => {
     }
   }, DAEMON_TEST_TIMEOUT_MS);
 
-  it("accepts a compatible TCP daemon and computes a build hash when none is advertised", async () => {
+  it.concurrent("accepts a compatible TCP daemon and computes a build hash when none is advertised", async () => {
     const packageRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
     const cliPath = path.join(packageRoot, "src", "cli.ts");
     const adeHome = fs.mkdtempSync(path.join(os.tmpdir(), "ade-stdio-rpc-tcp-build-"));
@@ -480,7 +480,7 @@ describe("ade rpc --stdio daemon bridge", () => {
     }
   }, DAEMON_TEST_TIMEOUT_MS);
 
-  it("keeps a compatible cto daemon when the proxy requests an agent role", async () => {
+  it.concurrent("keeps a compatible cto daemon when the proxy requests an agent role", async () => {
     const packageRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
     const cliPath = path.join(packageRoot, "src", "cli.ts");
     const adeHome = fs.mkdtempSync(path.join(os.tmpdir(), "ade-stdio-rpc-role-"));
@@ -539,7 +539,7 @@ describe("ade rpc --stdio daemon bridge", () => {
     }
   }, DAEMON_TEST_TIMEOUT_MS);
 
-  it("does not replace a real daemon when the bridging CLI has only the placeholder version", async () => {
+  it.concurrent("does not replace a real daemon when the bridging CLI has only the placeholder version", async () => {
     const packageRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
     const cliPath = path.join(packageRoot, "src", "cli.ts");
     const adeHome = fs.mkdtempSync(path.join(os.tmpdir(), "ade-stdio-rpc-placeholder-version-"));
@@ -593,7 +593,7 @@ describe("ade rpc --stdio daemon bridge", () => {
     }
   }, DAEMON_TEST_TIMEOUT_MS);
 
-  it("restarts an incompatible-role daemon even when the proxy has only the placeholder version", async () => {
+  it.concurrent("restarts an incompatible-role daemon even when the proxy has only the placeholder version", async () => {
     const packageRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
     const cliPath = path.join(packageRoot, "src", "cli.ts");
     const adeHome = fs.mkdtempSync(path.join(os.tmpdir(), "ade-stdio-rpc-placeholder-role-"));
@@ -657,7 +657,7 @@ describe("ade rpc --stdio daemon bridge", () => {
    * there once kept every machine with a newly homed project scout offline
    * (1.2.138-beta.40), so this is a real start with that account data cached.
    */
-  it("starts with its scouts when a project's scout was just homed on this machine", async () => {
+  it.concurrent("starts with its scouts when a project's scout was just homed on this machine", async () => {
     const packageRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
     const adeHome = fs.mkdtempSync(path.join(os.tmpdir(), "ade-scout-start-"));
     const origin = "https://github.com/example-org/repro.git";

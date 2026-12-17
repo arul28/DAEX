@@ -10,13 +10,21 @@ const silentLogger: Logger = { debug() {}, info() {}, warn() {}, error() {} };
 
 let template: Promise<string> | null = null;
 
-/** A database with every migration and CRR conversion already applied, made once per test file. */
+/** A database with every migration and CRR conversion already applied, reused across files in the same worker. */
 async function migratedTemplate(): Promise<string> {
   const cached = template ? await template : null;
-  // The setup file deletes `ade-` temp folders after each file; build again if that ran.
   if (cached && fs.existsSync(cached)) return cached;
   template = (async () => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ade-kvdb-template-"));
+    // Prefix intentionally omits `ade-` so setup.ts's per-file `ade-` temp sweep
+    // does not force rebuilding the template before every test file.
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "kvdb-template-"));
+    process.once("exit", () => {
+      try {
+        fs.rmSync(dir, { recursive: true, force: true });
+      } catch {
+        // best-effort cleanup
+      }
+    });
     const file = path.join(dir, "template.sqlite");
     const db = await openKvDb(file, silentLogger);
     db.close();

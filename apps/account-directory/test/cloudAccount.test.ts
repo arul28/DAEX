@@ -56,7 +56,7 @@ import { replaceMachineCopies } from "../src/accountProjects/store";
 import { cloneOriginOf, projectKeysOf } from "../src/cloud/repositoryAddresses";
 import { gzipSync } from "node:zlib";
 import { ctoBotIdFor, ctoBotScopeFor } from "../../desktop/src/shared/botRegistry";
-import { D1_LIMITS } from "./sqliteD1";
+import { openMigratedMemoryDb } from "./sqliteD1";
 
 /**
  * ADE Cloud's money and ownership contracts, through the real routes, cron and
@@ -83,24 +83,11 @@ const CLERK = "https://api.clerk.com/v1";
 /** An ADE older than `ade cloud save-for-rest`: the save goes on without capsules. */
 const OLD_ADE_EXEC = { exit_code: 127, stdout: "", stderr: "unknown command" };
 
-type SqliteStatement = {
-  run(...params: unknown[]): { changes: number | bigint };
-  get(...params: unknown[]): Record<string, unknown> | undefined;
-  all(...params: unknown[]): Array<Record<string, unknown>>;
-};
-const { DatabaseSync } = createRequire(import.meta.url)("node:sqlite") as {
-  DatabaseSync: new (path: string, options?: { limits?: { column?: number } }) => { exec(sql: string): void; prepare(sql: string): SqliteStatement };
-};
-
 type Row = Record<string, unknown>;
 
 /** D1 over node:sqlite with every migration applied; a batch is one transaction, as on D1. */
 function sqliteD1() {
-  const db = new DatabaseSync(":memory:", D1_LIMITS);
-  const dir = path.join(__dirname, "../migrations");
-  for (const file of fs.readdirSync(dir).filter((name) => name.endsWith(".sql")).sort()) {
-    db.exec(fs.readFileSync(path.join(dir, file), "utf8"));
-  }
+  const db = openMigratedMemoryDb();
   let fault: ((sql: string, params: unknown[]) => boolean) | null = null;
   const statement = (sql: string, params: unknown[] = []) => ({
     bind: (...next: unknown[]) => statement(sql, next),

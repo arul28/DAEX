@@ -6,7 +6,7 @@ import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ProjectMoveRecord } from "../../../../../desktop/src/shared/types/projectMove";
 import { nonAsarFs } from "../../../../../desktop/src/main/services/shared/nonAsarFs";
-import { openKvDb } from "../../../../../desktop/src/main/services/state/kvDb";
+import { openFreshKvDb } from "../../../../../desktop/src/test/freshKvDb";
 import { loadNodeSqlite } from "../../../../../desktop/src/main/services/projects/readOnlySqlite";
 import { ProjectRegistry } from "../projectRegistry";
 import { followRenamedProject, repairRenamedProject } from "../renamedFolder";
@@ -100,7 +100,7 @@ async function makeProject(root: string): Promise<{ insideLane: string; outsideL
   const outsideLane = path.join(path.dirname(root), `${path.basename(root)}-outside`);
   git(root, ["worktree", "add", "-q", "-b", "outside", outsideLane]);
 
-  const db = await openKvDb(path.join(root, ".ade", "ade.db"), logger);
+  const db = await openFreshKvDb(path.join(root, ".ade", "ade.db"), logger);
   const now = "2026-10-01T00:00:00.000Z";
   db.run(
     "insert into projects(id, root_path, display_name, default_base_ref, created_at, last_opened_at) values (?, ?, ?, ?, ?, ?)",
@@ -175,7 +175,7 @@ describe("a project folder renamed by hand", () => {
       fs.renameSync(oldRoot, newRoot);
     }
 
-    const db = await openKvDb(path.join(newRoot, ".ade", "ade.db"), logger);
+    const db = await openFreshKvDb(path.join(newRoot, ".ade", "ade.db"), logger);
     const now = "2026-10-02T00:00:00.000Z";
     db.run("insert into terminal_sessions(id, lane_id, title, status, started_at, transcript_path) values ('chat-old', 'lane-primary', 'Old chat', 'completed', ?, ?)", [now, path.join(oldRoot, ".ade", "t.jsonl")]);
     if (openedByOlderDaex) {
@@ -229,7 +229,7 @@ describe("a project folder renamed by hand", () => {
     fs.renameSync(second, path.join(tmp, "Again"));
 
     fs.mkdirSync(path.join(second, ".ade"), { recursive: true });
-    const db = await openKvDb(path.join(second, ".ade", "ade.db"), logger);
+    const db = await openFreshKvDb(path.join(second, ".ade", "ade.db"), logger);
     await repairRenamedProject({ db: { all: (sql, params) => db.all(sql, params), run: (sql, params) => db.runChanged(sql, params) }, projectRoot: second });
     db.close();
     expect(fs.readFileSync(codexConfig, "utf8")).not.toContain(second);
@@ -311,7 +311,7 @@ describe.skipIf(process.platform !== "darwin")("runProjectMove", () => {
     fs.writeFileSync(path.join(snapshotRepo, "objects", "info", "alternates"), `${path.join(source, ".git", "objects")}\n`);
     // A stale layout already saved under the new path must give way to the moved one.
     const record = await (async () => {
-      const db = await openKvDb(path.join(source, ".ade", "ade.db"), logger);
+      const db = await openFreshKvDb(path.join(source, ".ade", "ade.db"), logger);
       db.run("insert into kv(key, value) values (?, ?)", [`dock_layout:${destination}`, "\"stale\""]);
       db.flushNow();
       db.close();

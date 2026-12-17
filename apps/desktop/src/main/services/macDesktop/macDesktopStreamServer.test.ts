@@ -320,17 +320,22 @@ describe("macDesktopStreamServer", () => {
       },
     });
     cleanups.push(() => server.dispose());
-    await server.start({ laneId: "lane-1", sourcePort: upstream.port, fps: 30, idleFps: 3 });
-    expect(server.metrics("lane-1")?.fps).toBe(30);
+    vi.useFakeTimers();
+    try {
+      await server.start({ laneId: "lane-1", sourcePort: upstream.port, fps: 30, idleFps: 3 });
+      expect(server.metrics("lane-1")?.fps).toBe(30);
 
-    await new Promise((resolve) => setTimeout(resolve, 5_100));
-    expect(rates).toContain(3);
-    expect(server.metrics("lane-1")?.idle).toBe(true);
+      vi.advanceTimersByTime(5_100);
+      expect(rates).toContain(3);
+      expect(server.metrics("lane-1")?.idle).toBe(true);
 
-    server.noteActivity("lane-1");
-    expect(rates).toContain(30);
-    expect(server.metrics("lane-1")?.idle).toBe(false);
-  }, 10_000);
+      server.noteActivity("lane-1");
+      expect(rates).toContain(30);
+      expect(server.metrics("lane-1")?.idle).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 
   it("never goes idle while a viewer keeps noting activity", async () => {
     const upstream = await startUpstream(Buffer.from([1]));

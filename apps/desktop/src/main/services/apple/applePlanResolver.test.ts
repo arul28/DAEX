@@ -14,7 +14,7 @@ import {
   type MobilePlanFacts,
 } from "../../../shared/applePlan";
 import { isUserOnlyConsentCard } from "../../../shared/types/macDesktop";
-import { openKvDb } from "../state/kvDb";
+import { openFreshKvDb } from "../../../test/freshKvDb";
 import { detectAppleAppFact } from "./applePlanAppDetect";
 import {
   ApplePlanPreferenceWriteDeniedError,
@@ -508,7 +508,7 @@ describe("applePlanResolver topologies & safety contracts", () => {
   it("a card replaced while its answer is being checked saves nothing", async () => {
     const app = makeTempDir("apple-plan-replaced-");
     fs.writeFileSync(path.join(app, "package.json"), JSON.stringify({ dependencies: { expo: "^54.0.0" } }));
-    const db = await openKvDb(path.join(app, "ade.db"), { debug: () => {}, info: () => {}, warn: () => {}, error: () => {} } as Parameters<typeof openKvDb>[1]);
+    const db = await openFreshKvDb(path.join(app, "ade.db"), { debug: () => {}, info: () => {}, warn: () => {}, error: () => {} } as Parameters<typeof openFreshKvDb>[1]);
     try {
       const prefs = createApplePlanPrefsStore({ db });
       const gate: { release: (() => void) | null } = { release: null };
@@ -1067,12 +1067,12 @@ describe("applePlanAppDetect: IAP, Push, Widgets, dynamic app.config.ts, monorep
 describe("applePlanPrefs synced CRR table, precedence, agent write block, and --ask card", () => {
   it("enforces chat > lane > project precedence, blocks agent writes, and persists human card picks", async () => {
     const dir = makeTempDir("apple-plan-db-");
-    const db = await openKvDb(path.join(dir, "ade.db"), {
+    const db = await openFreshKvDb(path.join(dir, "ade.db"), {
       debug: () => {},
       info: () => {},
       warn: () => {},
       error: () => {},
-    } as Parameters<typeof openKvDb>[1]);
+    } as Parameters<typeof openFreshKvDb>[1]);
     try {
       const store = createApplePlanPrefsStore({ db });
 

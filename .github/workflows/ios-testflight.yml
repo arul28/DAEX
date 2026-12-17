@@ -93,6 +93,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+          filter: blob:none
           persist-credentials: false
 
       - name: Decide whether iOS changed or TestFlight is nearing expiry
@@ -242,10 +243,20 @@ jobs:
           chmod +x "$bin/asc"
           echo "$bin" >> "$GITHUB_PATH"
 
+      # Reuse main's SwiftPM package cache (same key as ios-build-test/action.yml)
+      # so TestFlight builds skip cloning ClerkKit, Sentry, PostHog, etc. from GitHub.
+      - name: Restore SwiftPM package cache
+        uses: actions/cache/restore@v4
+        with:
+          path: apps/ios/.spm-cache
+          key: spm-v1-${{ hashFiles('apps/ios/ADE.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved') }}
+          restore-keys: spm-v1-
+
       - name: Build ADE Beta and give it to testers
         id: build
         continue-on-error: true
         env:
+          IOS_CLONED_SOURCE_PACKAGES_DIR: ${{ github.workspace }}/apps/ios/.spm-cache
           APPLE_API_KEY_P8: ${{ secrets.APPLE_API_KEY_P8 }}
           APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
           APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}

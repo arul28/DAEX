@@ -15,12 +15,14 @@ set -euo pipefail
 # it here so the cached node_modules carries it, as it did on Electron 41.
 # Without it, every brain a test starts from source downloads Electron before
 # it can listen.
-(cd apps/desktop && npm ci && node scripts/ensure-electron.cjs) &
+(cd apps/desktop && npm ci --no-audit --no-fund --maxsockets=50 && node scripts/ensure-electron.cjs) &
 desktop=$!
-(cd apps/ade-cli && npm ci) &
+(cd apps/ade-cli && npm ci --no-audit --no-fund --maxsockets=50) &
 cli=$!
 
 fail=0
 wait "$desktop" || { echo "::error::npm ci failed in apps/desktop"; fail=1; }
 wait "$cli" || { echo "::error::npm ci failed in apps/ade-cli"; fail=1; }
-exit "$fail"
+if [ "$fail" -ne 0 ]; then exit "$fail"; fi
+
+scripts/ci/slim-core-node-modules.sh
