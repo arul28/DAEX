@@ -682,7 +682,14 @@ async function main() {
     await adHocSignIfNeeded(binaryPath);
   } catch (error) {
     if (args.target === "darwin-x64") {
-      await fs.rm(binaryPath, { force: true }).catch(() => {});
+      try {
+        await fs.rm(binaryPath, { force: true });
+      } catch (cleanupError) {
+        process.stderr.write(
+          `[build-static] Failed to remove incomplete ${binaryPath}: `
+          + `${cleanupError instanceof Error ? cleanupError.message : String(cleanupError)}\n`,
+        );
+      }
     }
     throw error;
   }
