@@ -10,12 +10,12 @@
 import { ChatCircleDots, Copy, PencilSimple, Plugs } from "@phosphor-icons/react";
 
 import type { Chip } from "../../../shared/chips";
-import type { DeeplinkPrTarget } from "../../../shared/deeplinks";
+import { deeplinkNamesItsPlace, type DeeplinkPrTarget } from "../../../shared/deeplinks";
 import { machineIdForBinding } from "../../../shared/machineIdentity";
 import type { LaneSummary, TerminalSessionSummary } from "../../../shared/types";
 import { openConnectionsPanel } from "../../lib/connectionsPanel";
 import { copyTextToClipboard } from "../../lib/launchPromptClipboard";
-import { navigateToAppTarget, openExternalUrl, openLinkFromUi } from "../../lib/openExternal";
+import { navigateToAppTarget, openAdeDeeplink, openExternalUrl, openLinkFromUi } from "../../lib/openExternal";
 import { listPrsCoalesced } from "../../lib/prReadCache";
 import { focusWorkSession } from "../../lib/workSessionRequests";
 import { chatDraftMachineId, openStartChatDraft } from "../../lib/workDraft";
@@ -290,6 +290,12 @@ export function openChipTarget(chip: Chip, context: ChipActionContext): void {
     }
     if (target.kind === "session") {
       const session = findById(context.sessions, target.sessionId);
+      // A chat this window doesn't list, from a link that says where it lives:
+      // the owner routing opens it on that computer and project.
+      if (!session && deeplinkNamesItsPlace(target)) {
+        openAdeDeeplink(source.url);
+        return;
+      }
       navigateToAppTarget({ kind: "chat", sessionId: target.sessionId, laneId: session?.laneId ?? null });
       return;
     }

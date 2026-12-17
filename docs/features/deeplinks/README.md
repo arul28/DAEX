@@ -63,7 +63,11 @@ Lane, session, commit and artifact links also carry a portable **envelope**
   to the machine logger.
 - `apps/desktop/src/main/services/deeplinks/ownerAwareNavigation.ts`,
   `localProjectResolution.ts`, `projectNavigationWindowSelection.ts` — owned
-  routing, resolving a link's project on this machine, picking the window.
+  routing (including `resolveMachineHintChatNavigation` for a session link with
+  only a computer), resolving a link's project on this machine, picking the
+  window.
+- `apps/desktop/src/shared/chatLocateAnswer.ts` — reads a `chats.locate`
+  answer (found, missing, or in Recently deleted) for desktop main and the CLI.
 - `apps/desktop/src/main/services/projects/repoProjectResolver.ts` —
   `project.findForRepo` (git origin from `.git/config`, cached by mtime).
 - `apps/desktop/src/renderer/components/app/App.tsx`
@@ -131,11 +135,28 @@ Chat, lane and PR links carry `accountMachineKey` and `projectId` together
 - **Stamped by** Activity items, DAEX MCP results, `daex chat inbox`, `daex link`
   (brain action `get_link_ownership`, only when the current project holds the
   item), the Work and lane menus' Copy link / Open in web
-  (`remoteRuntime.linkOwnership`), and the Linear agent's cards
-  (`localLinkOwnership`).
-- **Desktop**: owned targets go through `ownerAwareNavigation.ts`; an owned link
-  clicked inside DAEX uses `IPC.appOpenOwnedDeeplink`. A gone item says "no
-  longer in this project".
+  (`remoteRuntime.linkOwnership`), the Linear agent's cards, the chat
+  service's notice links (subagent waiting/blocked, Codex plan handoff:
+  `getLinkOwnership`, wired from `localLinkOwnership` in the brain and desktop
+  main), chat search results, and the issue dialog's chat footer
+  (`localLinkOwnership` / `linkOwnershipFor`).
+- **Desktop**: owned targets go through `ownerAwareNavigation.ts`; a link that
+  names its place (the pair, an `accountProjectId`, or a session's lone
+  `accountMachineKey`) clicked inside DAEX, whether as a chip, a markdown link,
+  a terminal link or on the Scouts tab, uses `IPC.appOpenOwnedDeeplink`, never
+  the browser. A gone item says "no longer in this project". An unreadable DAEX
+  link says so in a toast.
+- **A window opened for a link** waits briefly for its project binding and its
+  connection list, and its own first binding and start-route redirect
+  (`/` → `/work`) don't cancel the open.
+- **A session link with only `accountMachineKey`** (older notices): main asks
+  that computer which project holds the chat (`chats.locate`, via
+  `ipcBridge.locateChatOnMachine`) and opens it as if the link named the pair.
+  When the computer says it has no such chat, the box says "<computer> doesn't
+  have this chat"; when it can't be asked, the box says "This chat is on
+  <computer>" with "Open on <computer>" (online) or "Try again" (offline).
+  The web client can't ask a computer, so it keeps its own search for these
+  links and its box only says to open DAEX on that computer.
 - **Web and iPhone** connect the machine, open the project, then the item
   (`webclient/shell/ownedLinkResolution.ts`; iOS waits up to 10 minutes for the
   account and offers to wake a sleeping Mac, see

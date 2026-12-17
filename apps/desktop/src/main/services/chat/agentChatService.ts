@@ -1558,7 +1558,7 @@ import {
 } from "../ai/providerRuntimeHealth";
 import { savedSignInPresent } from "../ai/providerConnectionStatus";
 import { resolveAdeLayout } from "../../../shared/adeLayout";
-import { buildDeeplink, type DeeplinkTarget } from "../../../shared/deeplinks";
+import { buildDeeplink, type BuildOptions, type DeeplinkOwnership, type DeeplinkTarget } from "../../../shared/deeplinks";
 import {
   MCP_APP_RESOURCE_MIME_TYPE,
   MCP_APP_TOOL_CALL_METADATA_KEY,
@@ -14611,6 +14611,13 @@ export function createAgentChatService(args: {
    * two synced brains from both sending the same row.
    */
   getLocalMachineKey?: () => string | null;
+  /**
+   * This computer and project, for links to this project's chats in notices
+   * (a subagent waiting on the user, a plan handed to a new chat): with the
+   * project, another computer opens the chat without searching for it. Null
+   * or absent for a runtime with no project (personal chats). Never throws.
+   */
+  getLinkOwnership?: () => DeeplinkOwnership | null;
   prService?: ReturnType<typeof createPrService> | null;
   /**
    * The id this project's events carry in the DAEX MCP event hub (the brain
@@ -63967,22 +63974,12 @@ export function createAgentChatService(args: {
       return name;
     })
     .catch(() => null);
-  const childChatLink = (child: ManagedChatSession): string => {
-    // The computer hint lets a parent on another computer open it there.
-    const machineKey = localCrossMachineKey();
-    return buildDeeplink({
-      kind: "session",
-      sessionId: child.session.id,
-      ...(child.session.laneId ? { laneId: child.session.laneId } : {}),
-      ...(machineKey ? { accountMachineKey: machineKey } : {}),
-    });
-  };
   /** The host name without its network suffix ("Mac.lan" → "Mac"): the last resort. */
   const shortHostName = (): string => localMachineName("this computer").replace(/\.(?:lan|local|home|localdomain)$/i, "");
   /** Now, for a notice that can't wait: the account's name once read, else the short host name. */
   const childChatWhereaboutsNow = (child: ManagedChatSession): { link: string; machine: string } => {
     if (accountMachineNameForNotices == null) void refreshNoticeMachineName();
-    return { link: childChatLink(child), machine: accountMachineNameForNotices ?? shortHostName() };
+    return { link: sessionLinkFromHere(child.session), machine: accountMachineNameForNotices ?? shortHostName() };
   };
   // A takeover, reparenting or an answer can land while we look up the machine.
   const childCardStillReportable = (child: ManagedChatSession, itemId: string, parentId: string): boolean =>
@@ -67617,6 +67614,26 @@ export function createAgentChatService(args: {
   });
   /** This machine's account key, or "" when it can't be identified. */
   const localCrossMachineKey = (): string => args.getLocalMachineKey?.()?.trim() || "";
+  /**
+   * A link to a chat on this computer that opens it from any of the account's
+   * computers: a project chat names this computer and project (another
+   * computer opens that project here, no search), a personal chat this
+   * computer alone. Without a machine identity it is a plain local link.
+   */
+  function sessionLinkFromHere(
+    session: Pick<AgentChatSession, "id" | "laneId" | "surface">,
+    options?: BuildOptions,
+  ): string {
+    const ownership = isPersonalSession(session) ? null : args.getLinkOwnership?.() ?? null;
+    const machineKey = localCrossMachineKey();
+    const place = ownership ? { ownership } : machineKey ? { accountMachineKey: machineKey } : {};
+    return buildDeeplink({
+      kind: "session",
+      sessionId: session.id,
+      ...(session.laneId ? { laneId: session.laneId } : {}),
+      ...place,
+    }, options);
+  }
   /**
    * This machine's name as the account lists it ("p1 test vm"), so a moved
    * chat says where it came from in the person's words. The host name is the
@@ -95354,7 +95371,7 @@ export function createAgentChatService(args: {
       }
     };
     const link = (sessionId: string) =>
-      buildDeeplink({ kind: "session", sessionId, laneId: managed.session.laneId }, { form: "ade" });
+      sessionLinkFromHere({ id: sessionId, laneId: managed.session.laneId, surface: managed.session.surface }, { form: "ade" });
     try {
       return await planDecisions.handoff({
         sessionId: input.sessionId,

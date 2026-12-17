@@ -2483,6 +2483,8 @@ export async function createAdeRuntime(args: {
     // starts anything: the id is a hash of the origin (or device and project).
     const scoutsArgs = typeof args === "string" ? null : args.scouts ?? null;
     const botsScopeArgs = scoutsArgs?.botsScope ?? null;
+    /** This computer and project, for links to this project's chats; none for a runtime with no project. */
+    const projectLinkOwnership = chatOnlyRuntime || botsScopeArgs ? undefined : () => localLinkOwnership(projectRoot, { logger });
     const readScoutsLink = (): ScoutsLink | null => {
       try {
         return scoutsArgs?.link() ?? null;
@@ -3934,6 +3936,10 @@ export async function createAdeRuntime(args: {
             return null;
           }
         },
+        // Notice links name this computer and project, so another computer
+        // opens the chat without a search. A runtime with no project (personal
+        // chats, scouts) has nothing to name.
+        getLinkOwnership: projectLinkOwnership,
         fileService: headlessLinearServices.fileService,
         linearIssueTracker: headlessLinearServices.linearIssueTracker,
         githubService: headlessLinearServices.githubService,
@@ -6051,6 +6057,7 @@ export async function createAdeRuntime(args: {
     }
 
     const searchService = createProjectSearchService({
+      linkOwnership: projectLinkOwnership,
       cacheDir: paths.cacheDir,
       transcriptsDir: paths.transcriptsDir,
       chatTranscriptsDir: paths.chatTranscriptsDir,

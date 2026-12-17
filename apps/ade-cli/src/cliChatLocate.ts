@@ -21,7 +21,7 @@ import {
   type SocketJsonRpcClient,
 } from "./cli";
 import { BRAND } from "../../desktop/src/shared/brand";
-import { isBotId } from "../../desktop/src/shared/types/bots";
+import { readChatLocateScope, unwrapChatLocateAnswer, type ChatLocationScope } from "../../desktop/src/shared/chatLocateAnswer";
 import { parseForeignCallerSessionId } from "../../desktop/src/shared/runtimeClientNames";
 import type { DeeplinkOwnership } from "../../desktop/src/shared/deeplinks";
 import type { DeeplinkOwnershipHint } from "./commands/deeplinks";
@@ -57,11 +57,7 @@ const CACHE_FILE = "chat-machines.json";
 const CACHE_MAX_ENTRIES = 200;
 const CACHE_TTL_MS = 24 * 60 * 60_000;
 
-export type ChatLocationScope =
-  | { kind: "project"; projectId: string; name: string | null; rootPath: string | null }
-  | { kind: "personal" }
-  /** A scout's chat (DAEX Scouts). `botId` is null when the brain that has it could not name the scout. */
-  | { kind: "bots"; botId: string | null };
+export type { ChatLocationScope };
 
 export type ChatLocation = {
   machineKey: string | null;
@@ -265,19 +261,6 @@ function writeCache(update: (entries: Record<string, CacheEntry>) => void): void
   }
 }
 
-function readScope(value: unknown): ChatLocationScope | null {
-  if (!isRecord(value) || value.found !== true || !isRecord(value.scope)) return null;
-  const scope = value.scope;
-  if (scope.kind === "personal") return { kind: "personal" };
-  if (scope.kind === "bots") {
-    const botId = asString(scope.botId);
-    return { kind: "bots", botId: botId && isBotId(botId) ? botId : null };
-  }
-  const projectId = asString(scope.projectId);
-  if (scope.kind !== "project" || !projectId) return null;
-  return { kind: "project", projectId, name: asString(scope.name), rootPath: asString(scope.rootPath) };
-}
-
 function readDeleted(value: unknown, machineName: string): ChatDeletedInfo | null {
   const deleted = isRecord(value) && isRecord(value.deleted) ? value.deleted : null;
   const deletedAt = deleted ? asString(deleted.deletedAt) : null;
@@ -313,8 +296,8 @@ async function askMachine(client: SocketJsonRpcClient, machineKey: string, name:
     request: { method: "chats.locate", params: { sessionId } },
     timeoutMs: LOCATE_TIMEOUT_MS,
   }), LOCATE_TIMEOUT_MS + 1_000, name);
-  const value = isRecord(answer) && "result" in answer ? answer.result : answer;
-  return { scope: readScope(value), deleted: readDeleted(value, name) };
+  const value = unwrapChatLocateAnswer(answer);
+  return { scope: readChatLocateScope(value), deleted: readDeleted(value, name) };
 }
 
 /**
@@ -338,7 +321,7 @@ export async function locateChatOnAccount(
   try {
     if (settings.includeThisMachine !== false) {
       const answer = await client.request("chats.locate", { sessionId }).catch(() => null);
-      const here = readScope(answer);
+      const here = readChatLocateScope(answer);
       if (here) {
         report.matches.push({ machineKey: null, machineName: "this machine", isThisMachine: true, scope: here });
         return report;

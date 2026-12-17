@@ -1,4 +1,4 @@
-import type { DeeplinkTarget } from "../../../shared/deeplinks";
+import { deeplinkNamesItsPlace, type DeeplinkTarget } from "../../../shared/deeplinks";
 import { THIS_MACHINE_ID } from "../../../shared/machineIdentity";
 import { navigateToAppTarget, openAdeDeeplink } from "../../lib/openExternal";
 import { rootAppStoreApi } from "../../state/appStore";
@@ -61,6 +61,13 @@ export function openChatDeeplinkTarget(
     return;
   }
   if (target.kind === "session") {
+    // A link that says where the chat lives (its computer and project) opens
+    // it there: dropping that would leave only this window's own lists to
+    // search, and a chat in a project only another computer has is not in them.
+    if (deeplinkNamesItsPlace(target)) {
+      openAdeDeeplink(url);
+      return;
+    }
     // The link names a chat, not this chat's lane; the app finds its lane and
     // machine itself (local first, then every connected machine).
     navigateToAppTarget({ kind: "chat", sessionId: target.sessionId });

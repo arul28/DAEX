@@ -127,6 +127,7 @@ import {
   createDeeplinkOpenGuard,
   dispatchOwnerAwareNavigation,
   resolveAccountProjectNavigation,
+  resolveMachineHintChatNavigation,
   ownerNavigationFailureCopy,
   withOpeningSign,
 } from "./services/deeplinks/ownerAwareNavigation";
@@ -6052,12 +6053,14 @@ app.whenReady().then(async () => {
     let laneServiceRef: ReturnType<typeof createLaneService> | null = null;
     let gitServiceRef: ReturnType<typeof createGitOperationsService> | null =
       null;
+    /** This computer and project, for links to this project's items. */
+    const projectLinkOwnership = () => localLinkOwnership(projectRoot, { logger });
     let linearIssueTrackerRef: LinearIssueTracker | null = null;
     let linearLiveStatusServiceRef: LinearLiveStatusService | null = null;
     const linearLiveStatusLaunchKeys = new Set<string>();
     const publishLinearChatCard = createLinearChatLinkPublisher({
       getIssueTracker: () => linearIssueTrackerRef,
-      linkOwnership: () => localLinkOwnership(projectRoot, { logger }),
+      linkOwnership: projectLinkOwnership,
       resolveEnvelope: async ({ laneId }) => {
         const repo = await githubService.getRepoOrThrow().catch(() => null);
         if (!repo) return null;
@@ -7017,6 +7020,8 @@ app.whenReady().then(async () => {
           return null;
         }
       },
+      // Notice links name this computer and project, so another computer opens the chat.
+      getLinkOwnership: projectLinkOwnership,
       callAppsMcp: async (input) => {
         const host = buildAdeActionRuntimeForAutomations();
         const call = host && getAdeActionDomainServices(host).composio_apps?.mcpCall;
@@ -7637,6 +7642,7 @@ app.whenReady().then(async () => {
     // Backfill starts well past the boot window so index writes never compete
     // with project startup.
     const searchService = createProjectSearchService({
+      linkOwnership: projectLinkOwnership,
       cacheDir: adePaths.cacheDir,
       transcriptsDir: adePaths.transcriptsDir,
       chatTranscriptsDir: adePaths.chatTranscriptsDir,
@@ -12490,11 +12496,18 @@ app.whenReady().then(async () => {
   dispatchAppNavigationRequest = (incoming) => {
     const signId = `deeplink-opening-${++openingSignSeq}`;
     const whileSlow = <T,>(work: Promise<T>): Promise<T> => withOpeningSign(work, () => showOpeningSign(signId));
+    // The request as routing settled it (a located chat gains its pair), for the failure notice.
+    let resolved = incoming;
     // The same link clicked again while its open still runs does nothing new.
     void deeplinkOpens.run(JSON.stringify(incoming.target), async () => {
       // A link that names an account project goes to a reachable copy of it,
       // or opens its tab with no machine (L33). Old links pass unchanged.
-      const request = await whileSlow(keptCloudLaneNavigation(incoming)) ?? await whileSlow(resolveAccountProjectNavigation(incoming, {
+      const request = await whileSlow(keptCloudLaneNavigation(incoming))
+        ?? await whileSlow(resolveMachineHintChatNavigation(incoming, {
+          locateChatOnMachine: async (machineKey, sessionId) => ipcBridge?.locateChatOnMachine(machineKey, sessionId) ?? null,
+          onLocated: (state) => logMachineEvent("info", "deeplink.machine_hint_located", { state }),
+        }))
+        ?? await whileSlow(resolveAccountProjectNavigation(incoming, {
         readAccountList: async () => ipcBridge?.readAccountProjectList() ?? { state: "not_loaded", projects: [] },
         getLocalMachineKey: () => ipcBridge?.getLocalMachineIdentity().machineKey ?? "",
         connectedMachineKeys: () => ipcBridge?.connectedMachineKeys() ?? [],
@@ -12506,6 +12519,7 @@ app.whenReady().then(async () => {
           return listed?.state === "ok" ? listed.machines.filter((machine) => machine.online).map((machine) => machine.machineKey) : [];
         },
       }));
+      resolved = request;
       const handledByOwner = await dispatchOwnerAwareNavigation(request, {
         getLocalMachineKey: () =>
           ipcBridge?.getLocalMachineIdentity().machineKey ?? "",
@@ -12592,7 +12606,7 @@ app.whenReady().then(async () => {
       targetWindow.focus();
       targetWindow.webContents.send(IPC.appNavigate, request);
     }).catch((error: unknown) => {
-      const ownership = appNavigationOwnership(incoming.target);
+      const ownership = appNavigationOwnership(resolved.target);
       getActiveContext().logger.warn("deeplink.dispatch_window_failed", {
         ...(ownership
           ? {
