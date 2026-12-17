@@ -12,6 +12,7 @@ import {
   type CloudAccountBanner,
   cloudAccountComputers,
   cloudEarnedHoursOf,
+  cloudReferralOf,
   cloudCreditsWaitingForGithub,
   cloudExtraHourCentsOf,
   cloudFreePlanOf,
@@ -475,6 +476,8 @@ function CloudHero({
   const catalog = cloudCatalogOf(account);
   const hours = account.hours;
   const earned = cloudEarnedHoursOf(account).leftMilli;
+  const promo = cloudReferralOf(account)?.promo;
+  const promoWaiting = promo?.state === "pending" ? promo : null;
   const hoursPct = hours.includedMilli > 0 ? (hours.leftMilli / hours.includedMilli) * 100 : 0;
   // Small is free unless the account's catalog rates it (Free, sponsored cards off): then its time left shows too.
   const smallRateMilli = cloudSmallRateMilli(catalog);
@@ -499,7 +502,7 @@ function CloudHero({
   // Held credits aren't spent ones: no amber or red "running low" on a balance nobody used.
   const level = held ? null : usageLeftLevel(hoursPct);
   // No GitHub yet: the plan's free credits waiting for it (never "0 of 500"), and the one click that turns them on.
-  // Invite credits keep their own line below (they run computers now).
+  // Bonus credits (invites, promo codes) keep their own line below (they run computers now).
   const waitingForGithub = cloudCreditsWaitingForGithub(account);
   const noGithub = waitingForGithub.totalMilli > 0;
   const scrollTo = (id: string) => {
@@ -523,11 +526,11 @@ function CloudHero({
   // Free credits held (GitHub rules, or another account used them here) don't come back at the reset, and nothing runs.
   const pauseLine = noGithub
     ? earned > 0
-      ? "Your credits from invites run your computers now. Once GitHub is connected, the free credits do too."
+      ? "Your bonus credits run your computers now. Once GitHub is connected, the free credits do too."
       : "Once GitHub is connected, cloud computers run on your free credits."
     : held
     ? earned > 0
-      ? "Your credits from invites run your computers. Once they're used, cloud computers wait until the free plan's check clears, or you pick a paid plan."
+      ? "Your bonus credits run your computers. Once they're used, cloud computers wait until the free plan's check clears, or you pick a paid plan."
       : "Cloud computers wait until the free plan's check clears, or you pick a paid plan."
     : !smallFreeNow
     ? `When credits run out, cloud computers pause until the plan renews on ${formatCloudDate(account.billing.periodEnd)}.`
@@ -573,8 +576,9 @@ function CloudHero({
             {/* No GitHub yet: the line about it is the "when" line below, with its Connect GitHub link (the plan card's banner says the rest). */}
             {githubLine && !noGithub ? <li data-tone="warn">{githubLine} <button type="button" className="adecd-linkish" onClick={toPlans}>See how</button></li> : null}
             {worth || forecast ? <li>{[worth, forecast].filter(Boolean).join(" ")}</li> : null}
-            {/* No GitHub yet: invite credits run computers first (the "when" line says so). */}
-            {earned > 0 ? <li data-tone="lamp">{`${words.milli(earned)} from invites${noGithub ? "" : ", used after your plan's"}. They never expire.`}</li> : null}
+            {/* No GitHub yet: bonus credits run computers first (the "when" line says so). */}
+            {earned > 0 ? <li data-tone="lamp">{`${words.num(earned)} bonus ${words.noun}${noGithub ? "" : ", used after your plan's"}. They never expire.`}</li> : null}
+            {promoWaiting ? <li data-tone="lamp">{`${words.num(promoWaiting.milli)} bonus ${words.noun} from code ${promoWaiting.code} arrive when you first use ${ADE_CLOUD_NAME}. They never expire.`}</li> : null}
             {/* What happens at zero: one line, with the same link the old card had. */}
             <li className="adecd-hero-when" data-on={keepsGoing || undefined}>
               {keepsGoing

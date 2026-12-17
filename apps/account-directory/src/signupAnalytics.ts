@@ -41,12 +41,14 @@ import { alertSignupBurst, recordSignupIp, signupClientIp } from "./cloud/abuseS
 import { eraseAccountData, recordAccountErasure } from "./accountErasure";
 import type { GithubAppEnv } from "./githubApp/grants";
 import { revokeSessionGrants, type MachineGrantRevokeEnv } from "./machineGrants";
-import { reportCloudFailure } from "./cloud/store";
+import { reportCloudFailure, type CloudEnv } from "./cloud/store";
 import { hasInternalFlag } from "./cloud/email";
 import { accountDistinctId, uuidFromSeed } from "./sinkUtils";
 import { verifyWebhookSignature } from "./webhookSignature";
 import { handleClerkEmailCreated } from "./newDeviceEmail";
 import { scheduleWelcomeEmail } from "./welcomeEmail";
+import type { CloudWaitUntil } from "./cloud/analytics";
+import { redeemCodeAtSignUp } from "./cloud/promoCodes";
 import { parseClerkUserData } from "./laneShares/clerkAccount";
 import { upsertClerkAccountCache } from "./laneShares/shareRows";
 
@@ -168,6 +170,11 @@ type ClerkUserEvent = {
   data?: ClerkUserData;
 };
 
+/** The sign-up's `unsafe_metadata`: the client's suggestions, each checked where it is read. */
+function signupMetadata(data: ClerkUserData | undefined): Record<string, unknown> {
+  return typeof data?.unsafe_metadata === "object" && data.unsafe_metadata !== null ? data.unsafe_metadata as Record<string, unknown> : {};
+}
+
 /** `google`, `github`, … for an OAuth sign-up; `email` otherwise. Never the address. */
 export function signupMethod(data: ClerkUserData | undefined): string {
   const provider = data?.external_accounts?.[0]?.provider;
@@ -252,6 +259,7 @@ function json(status: number, body: Record<string, unknown>): Response {
 export async function handleSignupAnalyticsRequest(
   request: Request,
   env: SignupAnalyticsEnv,
+  waitUntil?: CloudWaitUntil,
 ): Promise<Response> {
   if (request.method !== "POST") return json(405, { error: "method_not_allowed" });
   const secret = env.CLERK_WEBHOOK_SIGNING_SECRET?.trim();
@@ -400,6 +408,17 @@ export async function handleSignupAnalyticsRequest(
     const ipHash = await recordSignupIp({ DB: env.DB, CLOUD_CHAT_MASTER_KEY: env.CLOUD_CHAT_MASTER_KEY }, userId, signupClientIp(payload), createdAtMs);
     // The owner hears of a burst from one address at once (alert only, nobody is held).
     if (ipHash) await alertSignupBurst({ ...env, DB: env.DB }, userId, ipHash, Date.now());
+    // The promo code an ad's link carried through this sign-up (`cloud/promoCodes.ts`). A refusal is an answer; only a
+    // failed write asks Clerk to deliver again, after which every step above repeats safely.
+    const signupCode = signupMetadata(payload.data).daex_signup_code;
+    if (signupCode !== undefined) {
+      try {
+        await redeemCodeAtSignUp({ ...env, DB: env.DB } as CloudEnv, userId, signupCode, { now: Date.now(), waitUntil });
+      } catch (error) {
+        reportCloudFailure("cloud.promo.sign_up_failed", { userId, message: error instanceof Error ? error.message : "unknown" }, "signup");
+        return json(502, { error: "promo_code_failed" });
+      }
+    }
   }
   if (!analyticsToken) return payload.type === "user.deleted" ? json(200, { deleted: true }) : json(503, { error: "not_configured" });
 

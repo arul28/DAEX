@@ -21,8 +21,8 @@ import {
 import { cloudLinkFromSearch, peekCloudLink, stashCloudLink, stripCloudLinkParams } from "./cloudPlanLink";
 import { githubReturnFromSearch, stashGithubReturn, stripGithubReturnParams } from "./githubCloudLink";
 import { readPendingTarget, stashPendingTarget } from "./pendingTarget";
-import { holdPendingInvite } from "../../lib/pendingInvite";
-import { parseCloudInviteCode } from "../../../../../account-directory/src/cloud/inviteCode";
+import { holdPendingInvite, pendingPromoCode } from "../../lib/pendingInvite";
+import { parseCloudCode } from "../../../../../account-directory/src/cloud/inviteCode";
 import { ProgressScreen, ScreenShell } from "./ScreenShell";
 import { primaryButton } from "./shellTokens";
 
@@ -64,6 +64,7 @@ function webClerkSignInSetup(accountClient: BrowserAccountClient, resumeOAuth: b
     landingUrl,
     signupOrigin: {
       surface: "web_client",
+      promoCode: pendingPromoCode,
       source: webSignupSource(),
       entry: webSignupEntry(),
       attribution: webSignupAttribution(),
@@ -121,11 +122,13 @@ export function WebClientBoot() {
     let disposed = false;
 
     void (async () => {
-      // `?invite=<CODE>` (the website's invite page). Held only for a signed-out
-      // visit (below): the sign-in card's box shows it and it is entered after
-      // sign-in. Signed in, the visit opens Settings › Account with it in the
-      // box, which asks before an invite is added.
+      // `?invite=<CODE>`: a friend's invite (the website's invite page) or an
+      // ad's promo code (any link from the website). Signed out (below), the
+      // sign-in card's box shows it and it is entered after sign-in. Signed in,
+      // an invite opens Settings › Account with it in the box, which asks
+      // before it is added; a promo code is entered for the account at once.
       const inviteInUrl = new URLSearchParams(window.location.search).get("invite");
+      const codeInUrl = parseCloudCode(inviteInUrl);
       const cloudLinkInUrl = cloudLinkFromSearch(window.location.search);
       if (cloudLinkInUrl) stashCloudLink(cloudLinkInUrl);
       stripCloudLinkParams();
@@ -158,16 +161,19 @@ export function WebClientBoot() {
           },
         });
         const handoffSurface = handoffSignupSurface(window.location.search);
+        // The computer's sign-in carries its code on this address, never in this browser's own held code.
+        const handoffPromo = codeInUrl?.kind === "promo" ? codeInUrl.code : null;
         const setup: ClerkSignInSetup | undefined = handoffFapiBase
           ? {
               fapiBase: handoffFapiBase,
               fresh: handoff.fresh,
-              oauthReturnUrl: `${window.location.origin}${WEB_CLIENT_SIGN_IN_RETURN_PATH}?continue=${encodeURIComponent(handoff.continueUrl)}${handoffSurface ? `&surface=${handoffSurface}` : ""}`,
+              oauthReturnUrl: `${window.location.origin}${WEB_CLIENT_SIGN_IN_RETURN_PATH}?continue=${encodeURIComponent(handoff.continueUrl)}${handoffSurface ? `&surface=${handoffSurface}` : ""}${handoffPromo ? `&invite=${handoffPromo}` : ""}`,
               resumeOAuth: path === WEB_CLIENT_SIGN_IN_RETURN_PATH,
               ...(handoffSurface
                 ? {
                     signupOrigin: {
                       surface: handoffSurface,
+                      promoCode: () => handoffPromo,
                       source: webSignupSource(),
                       entry: webSignupEntry(),
                       attribution: webSignupAttribution(),
@@ -183,7 +189,7 @@ export function WebClientBoot() {
         setPhase({
           kind: "signed-out",
           SignIn: function ComputerSignIn() {
-            return <WebSignInScreen clerk={setup} subtitle={`Sign in to finish setting up ${BRAND.NAME} on your computer.`} />;
+            return <WebSignInScreen clerk={setup} subtitle={`Sign in to finish setting up ${BRAND.NAME} on your computer.${handoffPromo ? ` Your code ${handoffPromo} comes along for a new account.` : ""}`} />;
           },
         });
         return;
@@ -224,7 +230,7 @@ export function WebClientBoot() {
       if (disposed) return;
 
       if (!browserAccountIsSignedIn(snapshot.state)) {
-        if (inviteInUrl) holdPendingInvite(inviteInUrl);
+        if (inviteInUrl) holdPendingInvite(inviteInUrl, { linked: true });
         captureWebClientOpened(null);
         // Prune any previous account's cached catalogs and account-owned
         // environments in parallel with loading the sign-in screen, without
@@ -250,8 +256,15 @@ export function WebClientBoot() {
         return;
       }
 
-      const signedInInvite = parseCloudInviteCode(inviteInUrl);
-      if (signedInInvite) window.history.replaceState(null, "", `/settings?tab=account&invite=${signedInInvite}`);
+      if (codeInUrl?.kind === "invite") {
+        window.history.replaceState(null, "", `/settings?tab=account&invite=${codeInUrl.code}`);
+      } else if (codeInUrl) {
+        // `PendingInviteRedeemer` enters it once the account reads, and says what happened.
+        holdPendingInvite(codeInUrl.code, { linked: true });
+        const url = new URL(window.location.href);
+        url.searchParams.delete("invite");
+        window.history.replaceState(null, "", `${url.pathname}${url.search}${url.hash}`);
+      }
       setPhase({ kind: "booting", message: "Opening your projects…" });
       const [{ WebClientRoot }, { AdeSyncClient, bindProjectHostRecoveryClient }] = await Promise.all([
         import("./WebClientRoot"),

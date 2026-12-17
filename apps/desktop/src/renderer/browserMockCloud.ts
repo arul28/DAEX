@@ -25,6 +25,9 @@
  * On `free`, Get Plus lands the plan a moment later, as a checkout coming back does.
  * `&mockCloudAccess=off` answers "no ADE Cloud" (the hidden state); `&mockCloudUnread=1` answers
  * the plan with the computer list unread (the web app's failed `GET /cloud/instances`).
+ * `&mockPromo=pending|paid|refused` gives the account the promo code SHIPIOS in that state.
+ * The code box takes SHIPIOS, CLOUDMAC, FREECLOUD and ALLFREE; ENDED, USEDUP, SHARED, LATE and
+ * OFFLINE answer those refusals, and an invite with FRIEND in it is taken as a friend's.
  * Every account answers in credits (one balance the iPhone draws from too);
  * `&mockPhone=on` gives a Free account the ADE Cloud iPhone; and
  * `&mockPhoneProvider=auto|nomac|revyl` makes the account a tester with that pick.
@@ -46,9 +49,12 @@ import {
   formatCloudFreeGithubDay,
   type CloudFreeModelsLock,
   type CloudFreePlanGithubState,
+  parseCloudCode,
   planCleanupSentence,
   type CloudAccountState,
   type CloudIgnoredFiles,
+  type CloudInviteRefusalReason,
+  type CloudReferralSummary,
   type CloudMachine,
   type CloudMachinesResult,
   type CloudPlanCleanup,
@@ -604,7 +610,13 @@ function account(fix: Fixture, machines: CloudLaneMachine[], now: number): Cloud
     enterCodeUntil: fix.planId === "free" ? now + 21 * DAY : null,
     hasReferrer: false,
     referredState: null,
+    promo: null,
   };
+  const promoState = param("mockPromo");
+  if (promoState === "pending" || promoState === "paid" || promoState === "refused") {
+    Object.assign(extra.referral as object, { canEnterCode: false, enterCodeUntil: null, promo: { code: "SHIPIOS", milli: 30_000, state: promoState } });
+    if (promoState === "paid") extra.earnedHours = { leftMilli: 30_000, usedThisPeriodMilli: 0, grantedMilli: 30_000 };
+  }
   return {
     plan: fix.planId === "free" ? "free" : "paid",
     rules: fix.planId === "free" || fix.pastDue ? "free" : "paid",
@@ -1315,7 +1327,32 @@ export function applyBrowserMockCloud(ade: any): void {
     ...mockCtoCloudHome(fix.planId !== "free", param("mockCtoCloud") === "fail"),
     redeemInvite: async (code: string) => {
       console.info(`[browser mock] cloud.redeemInvite (${code.length} chars)`);
-      if (!code.trim().toUpperCase().includes("FRIEND")) return { ok: false, reason: "unknown_code", message: "That invite code doesn't exist. Check it and try again." };
+      const entered = parseCloudCode(code);
+      const current = state as { referral?: CloudReferralSummary };
+      if (entered?.kind === "promo") {
+        // The account server's own sentences (`promoCodes.ts`).
+        const refusals: Record<string, [CloudInviteRefusalReason, string]> = {
+          ENDED: ["code_ended", "The code ENDED has ended, so it can't be added."],
+          USEDUP: ["code_used_up", "The code USEDUP has been used as many times as it can be, so it can't be added."],
+          SHARED: ["computer_used", "This computer already gave another DAEX account free credits, so a code can't add more here."],
+          LATE: ["too_late", "Codes can be added only in the first 30 days after you make your DAEX account."],
+          INVITED: ["already_referred", "This account already used a friend's invite. Each account gets one code, so this one can't be added."],
+        };
+        const refusal = refusals[entered.code];
+        if (refusal) return { ok: false, reason: refusal[0], message: refusal[1] };
+        if (entered.code === "OFFLINE") return { ok: false, reason: "unavailable", message: `${BRAND.NAME} couldn't reach its account server. Try again in a moment.` };
+        const used = current.referral?.promo;
+        if (used && used.code !== entered.code) {
+          return { ok: false, reason: "code_used", message: `This account already used the code ${used.code}. Each account gets one code, and it can't be changed.` };
+        }
+        const milli = { SHIPIOS: 30_000, CLOUDMAC: 30_000, FREECLOUD: 10_000, ALLFREE: 10_000 }[entered.code];
+        if (milli && current.referral) {
+          const referral: CloudReferralSummary = { ...current.referral, canEnterCode: false, enterCodeUntil: null, promo: { code: entered.code, milli, state: "pending" } };
+          state = { ...state, referral };
+          return { ok: true, rewarded: false, referral };
+        }
+      }
+      if (!code.trim().toUpperCase().includes("FRIEND")) return { ok: false, reason: "unknown_code", message: "DAEX doesn't know that code. Check it and try again." };
       return { ok: true, rewarded: false, referral: (state as { referral?: unknown }).referral ?? null };
     },
   };

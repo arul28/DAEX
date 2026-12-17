@@ -38,7 +38,6 @@ struct SettingsAccountPage: View {
   @State private var showDeleteAccount = false
   /// The account's invite summary, read only with ADE Cloud (`cloud.read referral`).
   @State private var referral: CloudPhoneReferral?
-  @State private var inviteExpanded = false
   /// The latest referral read: an older read that answers late can't undo a newer one.
   @State private var referralRead = 0
   /// The connected computer's live connection routes (`account.getConnectionRoutes`).
@@ -46,65 +45,11 @@ struct SettingsAccountPage: View {
   @State private var refreshingRoutes = false
   @State private var routesError: String?
 
-  /// "Were you invited?" (desktop `AccountInviteFact`): for 30 days after the
-  /// account was made, while it has no referrer, and only with ADE Cloud.
-  @ViewBuilder
-  private var inviteSection: some View {
-    // A referral read (from the account server, or the computer) means DAEX Cloud is on for the account.
-    if let referral, referral.offersCodeBox {
-      let words = CloudBalanceWords(cloudStore.account)
-      DisclosureGroup(isExpanded: $inviteExpanded) {
-        VStack(alignment: .leading, spacing: 10) {
-          Text("You both get \(words.number(referral.rewardMilli)) \(words.freeCloud).\(referral.enterCodeUntil.map { " Add it by \(cloudDate($0))." } ?? "")")
-            .font(.footnote)
-            .foregroundStyle(ADEColor.textSecondary)
-            .fixedSize(horizontal: false, vertical: true)
-          CloudInviteCodeBox(syncService: syncService, rewardMilli: referral.rewardMilli, words: words, onDone: { _ in })
-        }
-        .padding(.top, 8)
-      } label: {
-        Label("Were you invited?", systemImage: "gift")
-          .font(.subheadline.weight(.medium))
-          .foregroundStyle(ADEColor.textPrimary)
-      }
-      .tint(ADEColor.accent)
-      .adeKitCard()
-      // A deep link still opens straight into the form, even if it arrived before the referral read.
-      .onChange(of: syncService.openedInviteCode, initial: true) { _, code in
-        if code != nil { inviteExpanded = true }
-      }
-    } else if let referral, let opened = syncService.openedInviteCode {
-      // An invite link opened on an account that can't take one: say why, not nothing.
-      ADESettingsSection("Invite", symbol: "gift", tint: .pink) {
-        Text(Self.inviteUnavailableText(referral))
-          .font(.system(size: 13))
-          .foregroundStyle(ADEColor.textMuted)
-          .fixedSize(horizontal: false, vertical: true)
-          .adeKitCard()
-      }
-      .onDisappear {
-        if syncService.openedInviteCode == opened { syncService.openedInviteCode = nil }
-      }
-    }
-  }
-
   private func readReferral() async {
     referralRead += 1
     let read = referralRead
     let latest = await syncService.readCloudReferral()
     if read == referralRead { referral = latest }
-  }
-
-  /// Why an opened invite link can't be added here (desktop `AccountInviteFact`).
-  static func inviteUnavailableText(_ referral: CloudPhoneReferral) -> String {
-    if referral.hasReferrer {
-      switch referral.referredState {
-      case "rewarded": return "Your invite is added, and you and your friend both got free \(Brand.cloudName) credits."
-      case "refused": return "This account has an invite, but it can't give credits on this account."
-      default: return "Your invite is added. You and your friend both get free \(Brand.cloudName) credits when your first chat runs there."
-      }
-    }
-    return "Invites can be added only in the first 30 days after an account is made, so this one can't be added here."
   }
 
   var body: some View {
@@ -123,7 +68,9 @@ struct SettingsAccountPage: View {
         // the desktop keeps it. A second way in from here offered the same
         // page twice in one Settings.
         detailsSection(identity)
-        inviteSection
+        if let referral {
+          SettingsInviteSection(referral: referral, words: cloudStore.account.map { CloudBalanceWords($0) }, syncService: syncService)
+        }
         leavingSection
       } else {
         signedOutPanel
@@ -585,7 +532,7 @@ struct SettingsAccountPage: View {
   /// in that opens the same sign-in sheet. Not a second design of its own.
   private var signedOutPanel: some View {
     VStack(spacing: 0) {
-      SignInHero(invited: syncService.pendingInviteCode != nil && account.isConfigured, compact: true)
+      SignInHero(heldCode: account.isConfigured ? syncService.pendingInviteCode : nil, compact: true)
       if account.isConfigured {
         Button("Sign in", action: onSignIn)
           .buttonStyle(ADEKitButtonStyle(prominent: true, wide: true))
@@ -715,5 +662,66 @@ struct SettingsAccountHeaderLink<Destination: View>: View {
     .accessibilityLabel([identity.displayName, email].compactMap { $0 }.joined(separator: ", "))
     .accessibilityValue(plan.map { "\($0) plan" } ?? "Signed in")
     .accessibilityHint("Opens Account.")
+  }
+}
+
+/// The code box (desktop `AccountInviteFact`): for 30 days after the account
+/// was made, while it has used no code. A promo code still to pay says so here.
+struct SettingsInviteSection: View {
+  let referral: CloudPhoneReferral
+  /// Nil until the account is read: a promo code's amount is then left out.
+  let words: CloudBalanceWords?
+  @ObservedObject var syncService: SyncService
+  /// Fixture screens answer the code box themselves.
+  var redeem: ((String) async -> CloudPhoneInviteOutcome)? = nil
+  @State private var expanded = false
+
+  var body: some View {
+    if referral.offersCodeBox {
+      DisclosureGroup(isExpanded: $expanded) {
+        VStack(alignment: .leading, spacing: 10) {
+          Text("A promo code or a friend's invite adds \((words ?? .credits).freeCloud) that never expire. Each account gets one.\(referral.enterCodeUntil.map { " Add it by \(cloudDate($0))." } ?? "")")
+            .font(.footnote)
+            .foregroundStyle(ADEColor.textSecondary)
+            .fixedSize(horizontal: false, vertical: true)
+          CloudInviteCodeBox(syncService: syncService, rewardMilli: referral.rewardMilli, words: words, onDone: { _ in }, redeem: redeem)
+        }
+        .padding(.top, 8)
+      } label: {
+        Label("Have a promo or invite code?", systemImage: "gift")
+          .font(.subheadline.weight(.medium))
+          .foregroundStyle(ADEColor.textPrimary)
+      }
+      .tint(ADEColor.accent)
+      .adeKitCard()
+      // A deep link still opens straight into the form, even if it arrived before the referral read.
+      .onChange(of: syncService.openedInviteCode, initial: true) { _, code in
+        if code != nil { expanded = true }
+      }
+    } else if let opened = Optional(syncService.openedInviteCode), opened != nil || referral.promo?.state == "pending" {
+      // A code opened on an account that can't take one: say why, not nothing.
+      ADESettingsSection(referral.promo == nil ? "Invite" : "Promo code", symbol: "gift", tint: .pink) {
+        Text(referral.promo?.line(words) ?? Self.unavailableText(referral))
+          .font(.system(size: 13))
+          .foregroundStyle(ADEColor.textMuted)
+          .fixedSize(horizontal: false, vertical: true)
+          .adeKitCard()
+      }
+      .onDisappear {
+        if syncService.openedInviteCode == opened { syncService.openedInviteCode = nil }
+      }
+    }
+  }
+
+  /// Why an opened invite link can't be added here (desktop `AccountInviteFact`).
+  static func unavailableText(_ referral: CloudPhoneReferral) -> String {
+    if referral.hasReferrer {
+      switch referral.referredState {
+      case "rewarded": return "Your invite is added, and you and your friend both got free \(Brand.cloudName) credits."
+      case "refused": return "This account has an invite, but it can't give credits on this account."
+      default: return "Your invite is added. You and your friend both get free \(Brand.cloudName) credits when your first chat runs there."
+      }
+    }
+    return "Codes can be added only in the first 30 days after an account is made, so this one can't be added here."
   }
 }

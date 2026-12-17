@@ -3028,7 +3028,13 @@ final class AccountService: ObservableObject {
   /// `unsafe_metadata` (used only when the flow creates an account). A
   /// suggestion: the account server's Clerk webhook keeps it only as a value of
   /// its own closed list (`signupOrigin` in apps/account-directory/src/signupAnalytics.ts).
-  private static let signUpMetadata: JSON = .object(["daex_signup_surface": .string("ios")])
+  /// `daex_signup_code`: the promo code held at sign-in, so the server adds it
+  /// even if this phone never gets to. A friend's invite is entered after sign-in.
+  private nonisolated static var signUpMetadata: JSON {
+    var fields: [String: JSON] = ["daex_signup_surface": .string("ios")]
+    if let code = PendingInvite.load(), PendingInvite.isPromo(code) { fields["daex_signup_code"] = .string(code) }
+    return .object(fields)
+  }
 
   /// Finishes a sign-up Clerk holds back only for the legal acceptance
   /// (ClerkKit's Google, GitHub and Apple transfer flow does not send it; the

@@ -32,7 +32,7 @@ struct MobileAccessGateView: View {
     let spacing: CGFloat = duoLayout.isWide ? 40 : 32
     NavigationStack {
       HubCenteredPage(maxWidth: 420, spacing: spacing, splitWhenShort: true) {
-        SignInHero(invited: syncService.pendingInviteCode != nil && !accountSignedIn, appeared: appeared)
+        SignInHero(heldCode: accountSignedIn ? nil : syncService.pendingInviteCode, appeared: appeared)
       } actions: {
         VStack(spacing: spacing) {
           SignInCapabilities()
@@ -240,7 +240,8 @@ struct MobileAccessGateView: View {
 
 /// The compact variant is also used in Settings, where the panel is already visible.
 struct SignInHero: View {
-  var invited: Bool
+  /// The code held for sign-in: a friend's invite, or a promo code.
+  var heldCode: String?
   var compact = false
   var appeared = true
 
@@ -258,8 +259,10 @@ struct SignInHero: View {
           .font(compact ? .title3.weight(.semibold) : .title.bold())
           .foregroundStyle(ADEColor.textPrimary)
           .accessibilityAddTraits(.isHeader)
-        if invited {
-          Label("You were invited. Sign up and your invite is added.", systemImage: "gift.fill")
+        if let heldCode {
+          Label(PendingInvite.isPromo(heldCode)
+            ? "Sign up and your code \(heldCode) is added."
+            : "You were invited. Sign up and your invite is added.", systemImage: "gift.fill")
             .font(.footnote.weight(.medium))
             .foregroundStyle(ADEColor.accentText)
             .padding(.top, 6)

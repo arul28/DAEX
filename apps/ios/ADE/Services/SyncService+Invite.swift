@@ -1,15 +1,22 @@
+import Combine
 import Foundation
 
-/// A DAEX Cloud invite code in what someone typed or pasted (the desktop's
-/// `parseCloudInviteCode`, `apps/account-directory/src/cloud/inviteCode.ts`):
-/// the invite link, a `daex://`/`ade://` link, or the bare code, any case,
-/// with spaces or dashes.
+/// A DAEX Cloud code in what someone typed or pasted: a friend's invite or a
+/// promo code from an ad (the desktop's `parseCloudCode`,
+/// `apps/account-directory/src/cloud/inviteCode.ts`). The invite link, a
+/// `daex://`/`ade://` link, a site link with `?code=`, or the bare code, any
+/// case, with spaces or dashes. The shape alone decides the kind.
 enum PendingInvite {
   private static let codeEntryName = "ade.pendingInvite.v1"
   private static let savedAtEntryName = "ade.pendingInvite.savedAt.v1"
   /// A code held this long without a sign-in is dropped (the desktop's `KEEP_MS`).
   private static let keepSeconds: TimeInterval = 30 * 24 * 60 * 60
   private static let alphabet = Set("23456789ABCDEFGHJKMNPQRSTUVWXYZ")
+  private static let promoAlphabet = Set("ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789")
+
+  /// A code a link just brought while signed out, so an open sign-in box fills
+  /// itself. Never the box's own typing: that would put back an older half of it.
+  @MainActor static let fromLink = PassthroughSubject<String, Never>()
 
   /// The held code, or nil when there is none or it is older than 30 days.
   static func load(defaults: UserDefaults = .standard) -> String? {
@@ -32,19 +39,59 @@ enum PendingInvite {
     }
   }
 
+  /// Either kind of code, or nil when the text can't be one.
   static func code(from input: String) -> String? {
     var text = input.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard !text.isEmpty, text.count <= 300 else { return nil }
+    guard !text.isEmpty, text.count <= 2_000 else { return nil }
     if let range = text.range(of: "invite/", options: .caseInsensitive) {
       text = String(text[range.upperBound...].prefix { $0 != "/" && $0 != "?" && $0 != "#" && !$0.isWhitespace })
+    } else if let range = text.range(of: "[?&](code|invite)=", options: [.regularExpression, .caseInsensitive]) {
+      let value = text[range.upperBound...].prefix { $0 != "&" && $0 != "#" && !$0.isWhitespace }
+      guard let decoded = value.replacingOccurrences(of: "+", with: " ").removingPercentEncoding else { return nil }
+      text = decoded
     }
     let code = text.filter { !$0.isWhitespace && $0 != "-" }.uppercased()
-    guard code.count == 8, code.allSatisfy({ alphabet.contains($0) }) else { return nil }
+    if isInvite(code) { return code }
+    guard (4...24).contains(code.count), code.allSatisfy({ promoAlphabet.contains($0) }) else { return nil }
     return code
+  }
+
+  private static func isInvite(_ code: String) -> Bool {
+    code.count == 8 && code.allSatisfy { alphabet.contains($0) }
+  }
+
+  /// A code from `code(from:)` that is a promo code, not a friend's invite.
+  static func isPromo(_ code: String) -> Bool { !isInvite(code) }
+}
+
+/// What this phone already said about an account's promo code, so "+300
+/// credits" is said once, when it pays (the desktop's `promoNotices.ts`).
+/// Keyed by the account's own invite code and the promo code; never an email.
+enum PromoNotices {
+  private static let entryName = "ade.promoNotices.v1"
+
+  private static func all(_ defaults: UserDefaults) -> [String: String] {
+    defaults.dictionary(forKey: entryName) as? [String: String] ?? [:]
+  }
+
+  /// An accepted code this phone has not yet seen pay.
+  static func isWaiting(defaults: UserDefaults = .standard) -> Bool {
+    all(defaults).values.contains("pending")
+  }
+
+  static func said(_ referral: CloudPhoneReferral, defaults: UserDefaults = .standard) -> String? {
+    referral.promo.flatMap { all(defaults)["\(referral.code):\($0.code)"] }
+  }
+
+  static func note(_ referral: CloudPhoneReferral?, defaults: UserDefaults = .standard) {
+    guard let referral, let promo = referral.promo else { return }
+    var notes = all(defaults)
+    notes["\(referral.code):\(promo.code)"] = promo.state
+    defaults.set(notes, forKey: entryName)
   }
 }
 
-/// DAEX Cloud invites: the account's summary, entering a code, and the code
+/// DAEX Cloud invites and promo codes: the account's summary, entering a code, and the code
 /// held through sign-up.
 @MainActor
 extension SyncService {
@@ -83,26 +130,52 @@ extension SyncService {
     guard let code = pendingInviteCode, AccountService.shared.isSignedIn else { return }
     let signedInAs = AccountService.shared.identity?.userId
     // No answer, or too many tries this minute: keep the code for the next launch.
-    guard let outcome = await redeemCloudInviteWithAccount(code), outcome.reason != "rate_limited" else { return }
+    guard var outcome = await redeemCloudInviteWithAccount(code), outcome.reason != "rate_limited" else { return }
+    // A promo code's amount shows at the account's own credit scale.
+    if outcome.referral?.promo != nil { outcome.words = await cloudCreditWords() }
     // Signed out or another account meanwhile, or another invite held since: that one is kept, and this answer is not shown.
     guard AccountService.shared.isSignedIn, AccountService.shared.identity?.userId == signedInAs, pendingInviteCode == code else { return }
     pendingInviteCode = nil
+    PromoNotices.note(outcome.referral)
     ProductAnalytics.shared.captureInvite(.codeEntered, outcome: outcome.ok ? "accepted_at_sign_in" : "refused_at_sign_in_\(outcome.reason ?? "unavailable")")
     signInInviteOutcome = outcome
   }
 
-  /// Enters someone's invite (a pasted link, an `ade://` link or the bare
-  /// code) for this account. Logs the funnel with no code in it.
+  /// Says once that a promo code accepted on this phone has paid (or can't),
+  /// the next time the app comes to the front.
+  func announcePromoCode() async {
+    guard PromoNotices.isWaiting(), AccountService.shared.isSignedIn else { return }
+    let signedInAs = AccountService.shared.identity?.userId
+    guard let client = await cloudServerClient(), let account = try? await client.account() else { return }
+    guard AccountService.shared.isSignedIn, AccountService.shared.identity?.userId == signedInAs else { return }
+    guard let referral = account.referral, let promo = referral.promo, promo.state != "pending",
+      PromoNotices.said(referral) == "pending" else { return }
+    PromoNotices.note(referral)
+    signInInviteOutcome = CloudPhoneInviteOutcome(ok: true, rewarded: nil, referral: referral, reason: nil, message: nil, words: CloudBalanceWords(account))
+  }
+
+  /// The account's credit scale, or nil when the account can't be read: the
+  /// sentence then leaves the amount out.
+  private func cloudCreditWords() async -> CloudBalanceWords? {
+    if let account = AccountCloudStore.shared.account { return CloudBalanceWords(account) }
+    guard let client = await cloudServerClient(), let account = try? await client.account() else { return nil }
+    return CloudBalanceWords(account)
+  }
+
+  /// Enters a friend's invite (a pasted link, an `ade://` link or the bare
+  /// code) or a promo code for this account. Logs the funnel with no code in it.
   func redeemCloudInvite(_ code: String) async -> CloudPhoneInviteOutcome {
     // The account server first: an invite needs no computer.
     if let direct = await redeemCloudInviteWithAccount(code) {
       ProductAnalytics.shared.captureInvite(.codeEntered, outcome: direct.ok ? "accepted" : "refused_\(direct.reason ?? "unavailable")")
       if direct.ok { pendingInviteCode = nil }
+      PromoNotices.note(direct.referral)
       return direct
     }
     do {
       let outcome = try await cloudWrite("invite_redeem", args: ["code": code], as: CloudPhoneInviteOutcome.self)
       if outcome.ok { pendingInviteCode = nil }
+      PromoNotices.note(outcome.referral)
       ProductAnalytics.shared.captureInvite(.codeEntered, outcome: outcome.ok ? "accepted" : "refused_\(outcome.reason ?? "unavailable")")
       return outcome
     } catch {

@@ -211,6 +211,41 @@ export function captureCloudReferral(env: CloudEnv, waitUntil: CloudWaitUntil, u
   })());
 }
 
+export type CloudPromoEvent = {
+  /** `redeemed`: accepted. `refused`: not accepted. `paid`: the credits landed. `payout_refused`: they can't. */
+  step: "redeemed" | "refused" | "paid" | "payout_refused";
+  /** A code DAEX made (`cloud_promo_codes`), never what a person typed. */
+  code?: string;
+  milli?: number;
+  /** Why it was refused (`CloudInviteRefusalReason`). */
+  reason?: string;
+  /** How the code arrived: a person's app, or the sign-up that carried it. */
+  via?: "app" | "sign_up";
+};
+
+/** One `ade_cloud_promo_code` per account, step, code and reason, and hour for a refusal, so a retry stays one event. */
+export function captureCloudPromo(env: CloudEnv, waitUntil: CloudWaitUntil, userId: string, event: CloudPromoEvent, now: number): void {
+  if (!env.POSTHOG_PROJECT_TOKEN?.trim()) return;
+  const bucket = event.step === "refused" ? Math.floor(now / HOUR_MS) * HOUR_MS : 0;
+  hold(waitUntil, (async () => {
+    await sendAnalyticsEvent(env, {
+      event: "ade_cloud_promo_code",
+      distinct_id: await accountDistinctId(userId),
+      uuid: await uuidFromSeed(`ade-cloud-promo-v1:${userId}:${event.step}:${event.code ?? ""}:${event.reason ?? ""}:${bucket}`),
+      timestamp: new Date(now).toISOString(),
+      properties: {
+        client: "account",
+        step: event.step,
+        ...(event.code ? { promo_code: event.code } : {}),
+        ...(event.milli !== undefined ? { credits_milli: event.milli } : {}),
+        ...(event.reason ? { reason: event.reason } : {}),
+        ...(event.via ? { via: event.via } : {}),
+        $geoip_disable: true,
+      },
+    });
+  })());
+}
+
 /**
  * - `claimed`: a computer's free plan went to this account.
  * - `restored`: an account refused before claimed a computer of its own.

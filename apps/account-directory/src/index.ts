@@ -150,7 +150,7 @@ function route(request: Request, env: WorkerEnv, ctx?: ExecutionContext): Promis
   if (isCloudBillingPublicRequest(url)) return handleCloudBillingPublicRequest(request, env, held.waitUntil);
   // Clerk's sign-up webhook: Svix-signed, POST only, no CORS (Clerk is the
   // only caller). It records one `ade_signed_up` per account.
-  if (isSignupAnalyticsRequest(url)) return handleSignupAnalyticsRequest(request, env);
+  if (isSignupAnalyticsRequest(url)) return handleSignupAnalyticsRequest(request, env, held.waitUntil);
   // The getting-started email's unsubscribe link (`welcomeEmail.ts`): signed,
   // no bearer, no CORS. GET shows a button; only POST records the opt-out.
   if (isUnsubscribeRequest(url)) return handleUnsubscribeRequest(request, env);

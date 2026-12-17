@@ -736,12 +736,12 @@ const ANALYTICS_ONLY_ACTIONS = new Set([
   // the free plan"). The "Invite friends, get free cloud hours" pill: seen,
   // clicked, dismissed (outcome: which showing, prompt_first | prompt_second |
   // prompt_third). The invite link copied (outcome: where, from_pill |
-  // from_settings | from_dashboard). A friend's code entered (outcome: accepted,
+  // from_settings | from_dashboard). A friend's code or a promo code entered (outcome: accepted,
   // or refused_<reason> from `CloudInviteRefusalReason`, or refused_unavailable;
   // the code held through sign-up and entered right after it adds `_at_sign_in`:
   // accepted_at_sign_in, refused_at_sign_in_<reason>).
   // Never the code, the link, the friend, or an email. The reward itself is
-  // counted on the server (`ade_cloud_referral`), where it is decided.
+  // counted on the server (`ade_cloud_referral`, `ade_cloud_promo_code`), where it is decided.
   "invite_pill_shown",
   "invite_pill_clicked",
   "invite_pill_dismissed",
@@ -1208,6 +1208,12 @@ const SAFE_STRING_VALUES: Partial<Record<string, ReadonlySet<string>>> = {
     "prompt_third", "from_pill", "from_dashboard",
     "accepted", "refused_invalid_code", "refused_unknown_code", "refused_own_code", "refused_already_referred",
     "refused_mutual", "refused_too_late", "refused_rate_limited", "refused_unavailable",
+    // A promo code's own refusals, and the code held through a sign-in.
+    "refused_code_used", "refused_code_ended", "refused_code_used_up", "refused_computer_used",
+    "accepted_at_sign_in", "refused_at_sign_in_invalid_code", "refused_at_sign_in_unknown_code",
+    "refused_at_sign_in_own_code", "refused_at_sign_in_already_referred", "refused_at_sign_in_mutual",
+    "refused_at_sign_in_too_late", "refused_at_sign_in_code_used", "refused_at_sign_in_code_ended",
+    "refused_at_sign_in_code_used_up", "refused_at_sign_in_computer_used",
     // What a saved computer-use sequence did (`cua_replay`).
     ...CUA_REPLAY_OUTCOMES,
   ]),

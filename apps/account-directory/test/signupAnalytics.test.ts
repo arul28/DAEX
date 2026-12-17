@@ -1,6 +1,7 @@
 import { createHash, createHmac } from "node:crypto";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { handleSignupAnalyticsRequest, type SignupAnalyticsEnv } from "../src/signupAnalytics";
+import { sqliteD1 } from "./sqliteD1";
 
 const SECRET_BYTES = Buffer.from("test-signing-secret-bytes-0123456789");
 const ENV: SignupAnalyticsEnv = {
@@ -47,6 +48,20 @@ describe("Clerk sign-up webhook", () => {
   afterEach(() => {
     vi.useRealTimers();
     vi.unstubAllGlobals();
+  });
+
+  it("saves the promo code an ad's link carried, once however often Clerk delivers the sign-up, and never text that isn't a code", async () => {
+    const data = sqliteD1();
+    const signUp = (id: string, code: unknown) => handleSignupAnalyticsRequest(
+      delivery({ ...userCreated, data: { ...userCreated.data, id, unsafe_metadata: { daex_signup_code: code } } }),
+      { ...ENV, DB: data.DB } as SignupAnalyticsEnv,
+    );
+
+    for (const code of ["SHIPIOS", "SHIPIOS"]) expect((await signUp("user_ad", code)).status).toBe(200);
+    expect((await signUp("user_odd", "person@example.com")).status).toBe(200);
+
+    expect(data.rows("select user_id, code, state from cloud_promo_redemptions")).toEqual([{ user_id: "user_ad", code: "SHIPIOS", state: "pending" }]);
+    expect(JSON.stringify(captures)).not.toContain("person@example.com");
   });
 
   it("records one ade_signed_up per account, on the id ADE clients identify with, without the email", async () => {

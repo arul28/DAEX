@@ -869,7 +869,7 @@ html[data-motion="reduced"] .adecd-hero-plan[data-celebrate] { animation: none !
 .adecd-invite-enter .kit-input { flex: 1 1 220px; min-width: 0; }
 .adecd-invite-error { flex-basis: 100%; font-size: 11.5px; color: var(--kit-crit); }
 /* The same box in Settings › Account. */
-.adecd-acct-invite { display: flex; flex-direction: column; align-items: stretch; gap: 4px; }
+.ade-acct-fact dd.adecd-acct-invite { flex-direction: column; align-items: stretch; gap: 4px; max-width: 520px; padding: 6px 0; }
 @container adecd (max-width: 700px) { .adecd-invite-body { grid-template-columns: 1fr; } }
 
 /* A row's ⋯ menu: beside its option (an option can't hold a button), over the row's last column. */

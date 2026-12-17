@@ -48,6 +48,7 @@ import { captureCloudPhone, type CloudWaitUntil } from "./analytics";
 import { freeCapRefuses } from "./costReport";
 import { readComputerSignal, settleFreePlanComputer } from "./freePlan";
 import { settleFreePlanGithub } from "./freePlanGithub";
+import { payPromoQuietly } from "./promoCodes";
 import {
   CLOUD_DELETED_ACCOUNT_PREFIX,
   CLOUD_PATHS,
@@ -2338,6 +2339,8 @@ async function startPhone(
       }, session.id, now);
     }
   }
+  // An iPhone is a first DAEX Cloud use too: an accepted promo code's credits land now.
+  await payPromoQuietly(env, userId, { now, waitUntil });
   // If reusing an already-running session under a spend cap, tighten ONLY when its remaining time exceeds the
   // allowed daily budget (never double-counting or shortening an already-capped live session on reattach).
   if (reused && session && (body.maxMinutes !== undefined || dailyCapMinutes !== null)) {

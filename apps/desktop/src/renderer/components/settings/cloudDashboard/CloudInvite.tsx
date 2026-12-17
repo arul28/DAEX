@@ -3,21 +3,31 @@ import { Check, Copy, Gift } from "@phosphor-icons/react";
 import {
   CLOUD_REFERRAL_ENTER_DAYS,
   CLOUD_REFERRAL_REWARD_MILLI,
+  cloudPromoNotice,
   cloudReferralOf,
   formatCloudDate,
   formatCloudHours,
   type CloudAccountState,
+  type CloudPromoUse,
   type CloudReferralSummary,
 } from "../../../../shared/adeCloud";
+import { refreshCloudAccount } from "../../../state/cloudAccountStore";
 import { captureInviteAnalytics } from "../../../lib/invitePill";
 import { clearPendingInvite } from "../../../lib/pendingInvite";
+import { notePromo } from "../../../lib/promoNotices";
 import { isAdeAvailable } from "../../../lib/adeAvailability";
 import { showToast } from "../../app/toast/toastStore";
 import "./cloudDashboard.css";
 import { cloudUnitWords } from "../../../../shared/cloudUnitWords";
 import { BRAND } from "../../../../shared/brand";
 
-/** The toast for an invite this account just took (the Settings box, or the code held at sign-in). */
+/** The toast for where an account's promo code stands; kept as said, so `PendingInviteRedeemer` doesn't say it again. */
+export function showPromoToast(promo: CloudPromoUse, accountCode: string, scale: number) {
+  notePromo(accountCode, promo.code, promo.state);
+  showToast({ tone: promo.state === "refused" ? "info" : "success", ...cloudPromoNotice(promo, formatCloudHours(promo.milli, scale)) });
+}
+
+/** The toast for a code this account just took (the Settings box, or the code held at sign-in). */
 export function showInviteAddedToast({ rewarded, referral, rewardMilli, noun, scale }: {
   rewarded: boolean;
   /** The referral after the redeem: a repeat of an invite paid earlier is `rewarded` here, not in `rewarded`. */
@@ -26,6 +36,10 @@ export function showInviteAddedToast({ rewarded, referral, rewardMilli, noun, sc
   noun: "credits";
   scale: number;
 }) {
+  if (referral?.promo) {
+    showPromoToast(referral.promo, referral.code, scale);
+    return;
+  }
   const reward = formatCloudHours(rewardMilli || CLOUD_REFERRAL_REWARD_MILLI, scale);
   const state = rewarded ? "rewarded" : referral?.referredState;
   if (state === "rewarded") {
@@ -44,10 +58,16 @@ function referredStateLine(referral: CloudReferralSummary, reward: string, noun:
   return `Your invite is added. You both get ${reward} free cloud ${noun} when your first chat runs on ${BRAND.CLOUD_NAME}.`;
 }
 
+/** An account's promo code in one sentence: waiting for a first DAEX Cloud use, paid, or why it can't pay. */
+function promoLine(promo: CloudPromoUse, scale: number): string {
+  const { title, message } = cloudPromoNotice(promo, formatCloudHours(promo.milli, scale));
+  return `${title}${promo.state === "paid" ? " " + message.charAt(0).toLowerCase() + message.slice(1) : `. ${message}`}`;
+}
+
 /**
- * "Paste an invite link or code": the friend's side of an invite. Used on the
- * dashboard's invite card and in Settings › Account (for 30 days after the
- * account was made). Account level, so no pin; the server checks every rule.
+ * One box for a friend's invite (link or code) and a promo code; an account
+ * takes one of either. Used on the dashboard's invite card and in
+ * Settings › Account (for 30 days after the account was made). Account level, so no pin; the server checks every rule.
  */
 export function InviteCodeBox({
   initialCode = "",
@@ -105,14 +125,14 @@ export function InviteCodeBox({
         className="kit-input"
         value={code}
         onChange={(event) => setCode(event.target.value)}
-        placeholder="Paste an invite link or code"
-        aria-label="Invite link or code"
+        placeholder="Promo code, or invite link or code"
+        aria-label="Promo code, or invite link or code"
         aria-invalid={error ? "true" : undefined}
         spellCheck={false}
         autoComplete="off"
       />
       <button type="submit" className="kit-btn" data-size="sm" disabled={busy || !code.trim()}>
-        {busy ? "Checking…" : "Add invite"}
+        {busy ? "Checking…" : "Add code"}
       </button>
       {error ? <span className="adecd-invite-error" role="alert">{error}</span> : null}
     </form>
@@ -170,10 +190,12 @@ export function CloudInviteBody({
         <div className="kit-panel"><dt>{Noun} from invites</dt><dd className="kit-num" data-face="ui">{formatCloudHours(referral.hoursEarnedMilli, scale)}</dd></div>
         <div className="kit-panel"><dt>Invites left</dt><dd className="kit-num" data-face="ui">{referral.rewardsLeft} of {referral.rewardLimit}</dd></div>
       </dl>
-      {referral.canEnterCode && !referral.hasReferrer ? (
+      {referral.promo ? (
+        <p className="adecd-invite-note" data-promo={referral.promo.state}>{promoLine(referral.promo, scale)}</p>
+      ) : referral.canEnterCode && !referral.hasReferrer ? (
         <div className="adecd-invite-friend">
-          <b>Were you invited?</b>
-          <small>{referral.enterCodeUntil ? `Add the link or code by ${formatCloudDate(referral.enterCodeUntil)}.` : "Add the link or code."}</small>
+          <b>Have a promo or invite code?</b>
+          <small>{`Each account gets one. Its credits never expire.${referral.enterCodeUntil ? ` Add it by ${formatCloudDate(referral.enterCodeUntil)}.` : ""}`}</small>
           <InviteCodeBox onDone={onChanged} noun={noun} scale={scale} />
         </div>
       ) : referral.hasReferrer ? (
@@ -200,8 +222,8 @@ export function CloudInviteCard({ account, onChanged }: { account: CloudAccountS
 }
 
 /**
- * Settings › Account: "Were you invited?", for 30 days after the account was
- * made and only while DAEX Cloud is on for it. A `daex://invite/<CODE>` link
+ * Settings › Account: the promo or invite code box, for 30 days after the account
+ * was made and only while DAEX Cloud is on for it, then a promo code still waiting to pay. A `daex://invite/<CODE>` link
  * opens here with `?invite=<CODE>` filled in; on an account that can't take
  * one, the link gets a line saying why instead of nothing.
  */
@@ -211,21 +233,24 @@ export function AccountInviteFact({ account, inviteParam }: { account: CloudAcco
   const { noun, scale } = cloudUnitWords(account);
   if (!referral || done) return null;
   const reward = formatCloudHours(referral.rewardMilli, scale);
-  const canTake = referral.canEnterCode && !referral.hasReferrer;
+  const { promo } = referral;
+  const canTake = referral.canEnterCode && !referral.hasReferrer && !promo;
   // An invite link opened here on an account that can't take one gets a line saying why, not nothing.
-  if (!canTake && !inviteParam) return null;
+  if (!canTake && !inviteParam && promo?.state !== "pending") return null;
   return (
     <div className="ade-acct-fact" id="account-invite" data-settings-anchor="account-invite">
-      <dt><Gift size={13} weight="bold" />Invite</dt>
+      <dt><Gift size={13} weight="bold" />{promo ? "Promo code" : "Promo or invite code"}</dt>
       <dd className="adecd-acct-invite">
         <span className="ade-acct-fact-note">
           {canTake
-            ? `Were you invited? You both get ${reward} free cloud ${noun}.${referral.enterCodeUntil ? ` Add it by ${formatCloudDate(referral.enterCodeUntil)}.` : ""}`
+            ? `A promo code or a friend's invite adds free cloud ${noun} that never expire. Each account gets one.${referral.enterCodeUntil ? ` Add it by ${formatCloudDate(referral.enterCodeUntil)}.` : ""}`
+            : promo
+              ? promoLine(promo, scale)
             : referral.hasReferrer
               ? referredStateLine(referral, reward, noun)
               : `Invites can be added only in the first ${CLOUD_REFERRAL_ENTER_DAYS} days after an account is made, so this one can't be added here.`}
         </span>
-        {canTake ? <InviteCodeBox key={inviteParam ?? ""} initialCode={inviteParam ?? ""} onDone={() => setDone(true)} noun={noun} scale={scale} /> : null}
+        {canTake ? <InviteCodeBox key={inviteParam ?? ""} initialCode={inviteParam ?? ""} onDone={(after) => { refreshCloudAccount(); if (!after?.promo) setDone(true); }} noun={noun} scale={scale} /> : null}
       </dd>
     </div>
   );

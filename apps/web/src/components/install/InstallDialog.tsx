@@ -5,6 +5,7 @@ import { cn } from "../../lib/cn";
 import { CopyButton } from "../CopyButton";
 import { LINKS } from "../../lib/links";
 import { AppleMark, LinuxMark, WindowsMark } from "../home/marks";
+import { useKeptPromo } from "../../lib/promoCode";
 import { PLATFORM_NAMES } from "../../lib/usePlatform";
 import type { InstallPlatform, InstallTarget } from "../../lib/installTargets";
 import { cloudInviteLink } from "../../../../account-directory/src/cloud/inviteCode";
@@ -68,6 +69,7 @@ export function InstallDialog({
   inviteCode?: string | null;
   onClose: () => void;
 }) {
+  const promo = useKeptPromo();
   const reduceMotion = useReducedMotion() ?? true;
   const panelRef = useRef<HTMLDivElement | null>(null);
   const titleId = `install-dialog-${target.platform}`;
@@ -238,6 +240,14 @@ export function InstallDialog({
           )}
         </div>
 
+        {!inviteCode && promo && (
+          <section className="mt-5 flex items-center gap-3 text-[13px] leading-relaxed text-white/70">
+            <p>
+              Your promo code <b className="font-mono font-medium text-white">{promo.code}</b> comes along when you make your account in this browser. Anywhere else, type it on the sign-in screen.
+            </p>
+            <CopyButton value={promo.code} compact label="Copy the promo code" />
+          </section>
+        )}
         {inviteCode && (
           <section className="mt-5 flex items-center gap-3 text-[13px] leading-relaxed text-white/70">
             <p>Copy your invite link after any install command so {BRAND.NAME} can fill it in at sign-in.</p>

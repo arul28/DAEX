@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { parseCloudInviteCode } from "../../../../../account-directory/src/cloud/inviteCode";
+import { parseCloudCode } from "../../../../../account-directory/src/cloud/inviteCode";
 import {
   clearPendingInvite,
   holdPendingInvite,
@@ -32,7 +32,7 @@ export function SignInInviteField() {
   // fills the box. The clipboard is read only when the person presses Paste.
   useEffect(() => {
     if (held) {
-      setText((value) => parseCloudInviteCode(value) === held ? value : held);
+      setText((value) => parseCloudCode(value)?.code === held ? value : held);
       setPasteError(false);
     }
   }, [held]);
@@ -41,7 +41,7 @@ export function SignInInviteField() {
   // reveals the code without taking focus away from Clerk.
   const hasInvite = Boolean(held || text);
   const expanded = open || hasInvite;
-  const code = parseCloudInviteCode(text);
+  const code = parseCloudCode(text);
   const invalid = touched && text.trim().length > 0 && !code;
 
   function edit(next: string) {
@@ -57,7 +57,7 @@ export function SignInInviteField() {
     let pasted: string | null = null;
     try {
       const read = !isWebClientMode() && window.ade?.app?.readClipboardText;
-      pasted = parseCloudInviteCode(await (read ? read() : navigator.clipboard.readText()));
+      pasted = parseCloudCode(await (read ? read() : navigator.clipboard.readText()))?.code ?? null;
     } catch {
       // A browser may deny clipboard access. Manual paste still works.
     }
@@ -73,7 +73,7 @@ export function SignInInviteField() {
       {hasInvite ? (
         <label className="ade-glass-invite-label" htmlFor="ade-sign-in-invite">
           <InviteGift />
-          {held ? "You were invited" : "Invite code"}
+          {code?.kind === "invite" ? "You were invited" : "Promo or invite code"}
         </label>
       ) : (
         <button
@@ -88,7 +88,7 @@ export function SignInInviteField() {
           }}
         >
           <InviteGift />
-          Have an invite code?
+          Have a promo or invite code?
           <svg className="ade-glass-invite-caret" width="12" height="12" viewBox="0 0 12 12" aria-hidden="true">
             <path d="m2 4 4 4 4-4" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" />
           </svg>
@@ -103,8 +103,8 @@ export function SignInInviteField() {
                 id="ade-sign-in-invite"
                 className="ade-clerk-input ade-glass-invite-input"
                 value={text}
-                placeholder="Invite link or code"
-                aria-label="Invite link or code"
+                placeholder="Promo code or invite link"
+                aria-label="Promo code, or invite link or code"
                 aria-describedby="ade-sign-in-invite-note"
                 spellCheck={false}
                 autoComplete="off"
@@ -114,7 +114,7 @@ export function SignInInviteField() {
                 onBlur={() => setTouched(true)}
               />
               {code ? (
-                <svg className="ade-glass-invite-ok" width="18" height="18" viewBox="0 0 18 18" role="img" aria-label="Invite code added">
+                <svg className="ade-glass-invite-ok" width="18" height="18" viewBox="0 0 18 18" role="img" aria-label="Code added">
                   <circle cx="9" cy="9" r="8" fill="currentColor" />
                   <path d="m5 9 2.5 2.5L13 6" fill="none" stroke="var(--color-bg)" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round" />
                 </svg>
@@ -126,10 +126,14 @@ export function SignInInviteField() {
             </div>
             <p id="ade-sign-in-invite-note" className="ade-glass-invite-note" role={invalid || pasteError ? "alert" : undefined}>
               {pasteError
-                ? "Couldn't paste an invite. Enter the link or code manually."
+                ? "Couldn't paste a code. Type it, or paste the invite link yourself."
                 : invalid
-                  ? "That isn't an invite link or code. Codes are 8 letters and numbers."
-                  : `You and your friend both get free ${BRAND.CLOUD_NAME} credits once your first chat runs there.`}
+                  ? "That isn't a promo code or an invite. Codes are 4 to 24 letters and numbers."
+                  : code?.kind === "invite"
+                    ? `You and your friend both get free ${BRAND.CLOUD_NAME} credits once your first chat runs there.`
+                    : code
+                      ? `${BRAND.NAME} checks this code when you sign in. Its credits arrive when you first use ${BRAND.CLOUD_NAME}, and they never expire.`
+                      : `A promo code or a friend's invite adds free ${BRAND.CLOUD_NAME} credits that never expire.`}
             </p>
           </div>
         ) : null}

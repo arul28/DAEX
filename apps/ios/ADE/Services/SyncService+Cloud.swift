@@ -731,9 +731,39 @@ struct CloudPhoneReferral: Decodable, Equatable {
   let hasReferrer: Bool
   /// `pending`, `rewarded` or `refused` once this account entered a code.
   let referredState: String?
+  /// The promo code the account used; nil for none, or an older server.
+  let promo: CloudPhonePromoUse?
 
-  /// "Were you invited?" shows only while the account may still enter a code.
-  var offersCodeBox: Bool { canEnterCode && !hasReferrer }
+  /// The code box shows only while the account may still enter a code: one of either kind.
+  var offersCodeBox: Bool { canEnterCode && !hasReferrer && promo == nil }
+}
+
+/// The promo code an account used (`CloudPromoUse`): `pending` until the
+/// account first uses DAEX Cloud, then `paid`, or `refused`.
+struct CloudPhonePromoUse: Decodable, Equatable {
+  let code: String
+  let milli: Int
+  let state: String
+
+  /// What the code did (`cloudPromoNotice`, adeCloud.ts). `words` gives the
+  /// amount at the account's credit scale; without it the amount is left out.
+  func notice(_ words: CloudBalanceWords?) -> (title: String, detail: String) {
+    let credits = words.map { "\($0.number(milli)) credits" }
+    switch state {
+    case "paid":
+      return (credits.map { "+\($0)" } ?? "Your credits are in", "From code \(code). They never expire.")
+    case "refused":
+      return ("Code \(code) can't add credits", "A computer you use already gave another \(Brand.name) account free credits.")
+    default:
+      return ("Code \(code) accepted", "Your \(credits ?? "credits") arrive when you first use \(Brand.cloudName), and they never expire.")
+    }
+  }
+
+  /// The same in one line, for a card.
+  func line(_ words: CloudBalanceWords?) -> String {
+    let said = notice(words)
+    return state == "paid" ? "\(said.title) from code \(code). They never expire." : "\(said.title). \(said.detail)"
+  }
 }
 
 /// `invite_redeem`'s answer: accepted (and whether both got their hours at
@@ -744,6 +774,10 @@ struct CloudPhoneInviteOutcome: Decodable {
   let referral: CloudPhoneReferral?
   let reason: String?
   let message: String?
+  /// The account's credit scale, for a promo code's amount; not in the answer.
+  var words: CloudBalanceWords? = nil
+
+  private enum CodingKeys: String, CodingKey { case ok, rewarded, referral, reason, message }
 }
 
 struct CloudPhoneList: Decodable {

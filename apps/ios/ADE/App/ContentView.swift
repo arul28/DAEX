@@ -242,6 +242,7 @@ private struct RootContentView: View, Equatable {
       .task(id: "\(accountService.isSignedIn):\(scenePhase == .active)") {
         guard accountService.isSignedIn, scenePhase == .active else { return }
         await syncService.redeemPendingInviteAfterSignIn()
+        await syncService.announcePromoCode()
       }
       .onReceive(syncService.$signInInviteOutcome.dropFirst()) { outcome in
         if let outcome { inviteToast = .inviteAtSignIn(outcome) }

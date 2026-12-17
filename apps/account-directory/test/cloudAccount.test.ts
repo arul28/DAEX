@@ -3070,6 +3070,92 @@ describe("ADE Cloud earned hours, referrals and the free plan per computer", () 
     expect(await summary(OWNER)).toMatchObject({ friendsJoined: 1, rewardsPaid: 1, hoursEarnedMilli: 20_000 });
   });
 
+  /* ---- Promo codes (`promoCodes.ts`) ---- */
+
+  // Inside the 30 days a code can be entered.
+  const seedNew = (user: string, overrides: Row = {}) => seedAccount(harness, user, { created_at: NOW - DAY, updated_at: NOW - DAY, ...overrides });
+  const redeem = async (user: string, code: string) => {
+    const response = await harness.send(user, "POST", "/cloud/referrals/redeem", { code });
+    const body = await response.json() as { error?: { reason?: string }; result?: string; referral?: { promo?: unknown } };
+    return response.status === 200 ? { result: body.result, promo: body.referral?.promo } : { refused: body.error?.reason };
+  };
+  const small = { type: "default", resources: { cpu: 2, memory: 4 } };
+  const uses = () => harness.rows("select user_id, code, state from cloud_promo_redemptions order by user_id");
+
+  it("the last use of a capped promo code goes to one of two accounts at once, and a switched-off one to nobody", async () => {
+    for (const user of [OWNER, OTHER]) seedNew(user);
+    harness.exec("update cloud_promo_codes set max_uses = 1 where code = 'SHIPIOS'");
+
+    let inner: unknown = null;
+    landBefore(/insert into cloud_promo_redemptions/, async () => { inner = await redeem(OTHER, "SHIPIOS"); });
+    const outer = await redeem(OWNER, "SHIPIOS");
+
+    expect([inner, outer]).toEqual([{ result: "accepted", promo: { code: "SHIPIOS", milli: 30_000, state: "pending" } }, { refused: "code_used_up" }]);
+    expect(uses()).toEqual([{ user_id: OTHER, code: "SHIPIOS", state: "pending" }]);
+    // The owner's switch, flipped between the read and the write.
+    landBefore(/insert into cloud_promo_redemptions/, async () => harness.exec("update cloud_promo_codes set enabled = 0 where code = 'CLOUDMAC'"));
+    expect(await redeem(OWNER, "CLOUDMAC")).toEqual({ refused: "code_ended" });
+    expect(uses()).toHaveLength(1);
+  });
+
+  it.each<[string, RegExp, "invite" | "promo"]>([
+    ["a promo code accepted while an invite is being saved keeps the invite out", /insert into cloud_referrals/, "promo"],
+    ["an invite saved while a promo code is being accepted keeps the code out", /insert into cloud_promo_redemptions/, "invite"],
+  ])("one code per account: %s", async (_label, write, first) => {
+    for (const user of [OWNER, OTHER]) seedNew(user);
+    const { code: invite } = (await (await harness.send(OWNER, "GET", "/cloud/referrals")).json()) as { code: string };
+
+    landBefore(write, () => redeem(OTHER, first === "promo" ? "FREECLOUD" : invite));
+    const second = await redeem(OTHER, first === "promo" ? invite : "FREECLOUD");
+
+    expect(second).toEqual({ refused: first === "promo" ? "code_used" : "already_referred" });
+    expect([uses().length, harness.rows("select 1 from cloud_referrals").length]).toEqual(first === "promo" ? [1, 0] : [0, 1]);
+  });
+
+  it("end to end over the routes: a promo code pays its credits once, on the first computer, however many starts ask at once", async () => {
+    harness.insert("cloud_settings", { key: "template_version", value: "ade@3", updated_at: NOW });
+    seedNew(OWNER, { included_milli: 50_000 });
+
+    expect(await redeem(OWNER, " ship-Ios ")).toEqual({ result: "accepted", promo: { code: "SHIPIOS", milli: 30_000, state: "pending" } });
+    await stateOf();
+    expect(grants(OWNER)).toEqual([]);
+
+    landBefore(/update cloud_promo_redemptions set state = 'paid'/, async () => { await stateOf(); });
+    expect((await harness.send(OWNER, "POST", "/cloud/instances", small)).status).toBe(201);
+    await harness.send(OWNER, "POST", "/cloud/instances", small);
+    await stateOf();
+
+    expect(grants(OWNER)).toEqual([{ reason: "promo_code", milli: 30_000 }]);
+    const state = await stateOf();
+    expect([state.earnedHours?.grantedMilli, state.referral?.promo, state.referral?.canEnterCode]).toEqual([30_000, { code: "SHIPIOS", milli: 30_000, state: "paid" }, false]);
+    // The same code again (a lost answer) is the one it has; another is refused.
+    expect(await redeem(OWNER, "https://daex.dev/ios-apps?code=shipios")).toMatchObject({ result: "accepted" });
+    expect(await redeem(OWNER, "CLOUDMAC")).toEqual({ refused: "code_used" });
+    expect(grants(OWNER)).toHaveLength(1);
+  });
+
+  it("a computer's promo credits go to one account, also after that account is deleted", async () => {
+    for (const user of [OWNER, OTHER]) seedNew(user, { plan: "paid", paid_plan: "plus", included_milli: 300_000, stripe_status: "active" });
+    // Accepted before the server saw the second account on the shared computer.
+    await redeem(OTHER, "SHIPIOS");
+    await redeem(OWNER, "SHIPIOS");
+    for (const user of [OWNER, OTHER]) {
+      harness.insert("cloud_account_computers", { user_id: user, computer_hash: "shared", first_seen_at: NOW });
+      seedComputer(harness, { instance_id: `used-${user}`, user_id: user });
+    }
+    await stateOf(OWNER);
+    await stateOf(OTHER);
+    expect(uses()).toEqual([{ user_id: OTHER, code: "SHIPIOS", state: "refused" }, { user_id: OWNER, code: "SHIPIOS", state: "paid" }].sort((a, b) => (a.user_id < b.user_id ? -1 : 1)));
+    expect(grants(OTHER)).toEqual([]);
+
+    await deleteCloudAccount({ ...harness.env, PUSH_RELAY_URL: "https://relay.test", DIRECTORY_AUTH_SECRET: "directory-secret", ACTIVITY_RELAY: { fetch: async () => new Response(JSON.stringify({ ok: true }), { status: 200 }) } } as never, OWNER);
+    const again = NEWCOMER;
+    seedNew(again);
+    harness.insert("cloud_account_computers", { user_id: again, computer_hash: "shared", first_seen_at: NOW });
+    expect(await redeem(again, "SHIPIOS")).toEqual({ refused: "computer_used" });
+    expect(JSON.stringify(harness.rows("select * from cloud_promo_redemptions")) + JSON.stringify(harness.rows("select * from cloud_promo_computers"))).not.toContain(OWNER);
+  });
+
   /* ---- The free plan's GitHub rules (`freePlanGithub.ts`) ---- */
 
   const GH_API = "https://github-api.test";

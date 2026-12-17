@@ -53,7 +53,7 @@ import {
 import { LANE_SHARE_GRANT_ID_PATTERN } from "../../desktop/src/shared/laneShareDirectory";
 import { parseLaneLinearIssueValue } from "../../desktop/src/shared/laneLinearIssue";
 import { adeFreeResetTime, adeFreeUsageNow } from "../../desktop/src/shared/adeFreeModels";
-import { cloudAccountComputers, formatCloudHoursRate, CLOUD_REFERRAL_ENTER_DAYS, CLOUD_REFERRAL_REWARD_LIMIT, cloudCatalogOf, cloudEarnedHoursOf, cloudFreePlanOf, cloudPlanLabelOf, formatCloudHours, readCloudReferralSummary, type CloudAccountState, type CloudCatalog } from "../../desktop/src/shared/adeCloud";
+import { cloudAccountComputers, formatCloudHoursRate, CLOUD_REFERRAL_ENTER_DAYS, CLOUD_REFERRAL_REWARD_LIMIT, cloudCatalogOf, cloudEarnedHoursOf, cloudPromoNotice, cloudFreePlanOf, cloudPlanLabelOf, formatCloudHours, readCloudReferralSummary, type CloudAccountState, type CloudCatalog } from "../../desktop/src/shared/adeCloud";
 import { cloudUnitWords } from "../../desktop/src/shared/cloudUnitWords";
 import { isCloudMacInstanceId } from "../../desktop/src/shared/cloudMac";
 import type { AccountDomainRuntime } from "../../desktop/src/main/services/adeActions/registry";
@@ -324,7 +324,7 @@ import {
 export { firstArray, firstRecord, formatActionAnswerLines, isRecord, renderKeyValues, renderTable } from "./cliObservationFormat";
 import { customNotificationProblem, describeCustomNotificationResult } from "../../desktop/src/shared/types/attention";
 import { buildPairingQrPayload } from "../../desktop/src/shared/pairingQr";
-import { buildWebClientPairUrl, withWebSignInSurface } from "../../desktop/src/shared/webClientUrl";
+import { buildWebClientPairUrl, withSiteAttributionHop, withWebSignInSurface } from "../../desktop/src/shared/webClientUrl";
 import { abbreviatePathTail } from "../../desktop/src/shared/pathDisplay";
 import { isUuid } from "../../desktop/src/shared/uuid";
 import { proofCitationMarkdown } from "../../desktop/src/shared/proofCitation";
@@ -5954,7 +5954,7 @@ ${ASC_HELP}`,
                                                     Anyone else is refused by ${BRAND.CLOUD_NAME}.
     $ daex cloud work-state --text                On a cloud computer: which lanes have work not on GitHub yet
     $ daex cloud invite --text                    Your invite link: friends joined, rewards left, credits earned
-                                                    (enter a friend's invite in Settings › Account)
+                                                    (enter an invite or promo code in Settings › Account)
     $ daex cloud create --kind vm --shape large --name "android vm"
                                                     A computer with no lane. An agent never makes one alone: it asks
                                                     you on a card in its chat, and with nobody to ask the answer is no.
@@ -5999,8 +5999,9 @@ ${ASC_HELP}`,
 
   Invites: a friend who enters your link gets extra free cloud credits (daex cloud invite says how many), and
   so do you once their first chat runs on ${BRAND.CLOUD_NAME} (${CLOUD_REFERRAL_REWARD_LIMIT} invites at most).
-  A friend's invite is entered in Settings › Account, within ${CLOUD_REFERRAL_ENTER_DAYS} days of signing up.
-  Credits from invites never expire; they are used after the plan's credits and before
+  A friend's invite or a promo code is entered in Settings › Account, within ${CLOUD_REFERRAL_ENTER_DAYS} days of signing up.
+  An account takes one of either; a promo code's credits arrive when it first uses ${BRAND.CLOUD_NAME}.
+  Credits from invites and promo codes never expire; they are used after the plan's credits and before
   extra credits. The free plan is given once per computer and once per GitHub
   account, which must be at least 30 days old (or add a card, no charge).
 
@@ -25576,8 +25577,8 @@ function freeModelsLine(freeModels: unknown): string {
   return `\nFree Models: ${now.leftPercent}% left, resets ${adeFreeResetTime(now.resetsAt)}${now.leftPercent === 0 ? ` (${BRAND.NAME} Free Models don't run until then)` : ""}`;
 }
 
-/** Where the person enters a friend's invite: the app only, never a terminal. */
-const CLOUD_ENTER_INVITE_HINT = "Enter an invite in Settings › Account.";
+/** Where the person enters a code: the app only, never a terminal. */
+const CLOUD_ENTER_INVITE_HINT = "Enter an invite or promo code in Settings › Account.";
 
 /** `ade cloud invite`: the link, then what it earned. */
 function formatCloudInvite(value: unknown): string {
@@ -25591,8 +25592,12 @@ function formatCloudInvite(value: unknown): string {
     `A friend who enters it gets ${formatCloudHours(referral.rewardMilli, scale)} extra free cloud credits, and so do you once their first chat runs on ${BRAND.CLOUD_NAME}.`,
     `${referral.friendsJoined} ${referral.friendsJoined === 1 ? "friend" : "friends"} joined, ${referral.rewardsPaid} of ${referral.rewardLimit} invites used, ${formatCloudHours(referral.hoursEarnedMilli, scale)} credits from invites.`,
   ];
+  if (referral.promo) {
+    const { title, message } = cloudPromoNotice(referral.promo, formatCloudHours(referral.promo.milli, scale));
+    lines.push(`${title}. ${message}`);
+  }
   if (referral.canEnterCode && referral.enterCodeUntil != null) {
-    lines.push(`You can still enter a friend's invite until ${new Date(referral.enterCodeUntil).toISOString().slice(0, 10)}. ${CLOUD_ENTER_INVITE_HINT}`);
+    lines.push(`You can still enter an invite or a promo code until ${new Date(referral.enterCodeUntil).toISOString().slice(0, 10)}. ${CLOUD_ENTER_INVITE_HINT}`);
   }
   return lines.join("\n");
 }
@@ -48476,9 +48481,10 @@ async function runAccountLogin(
 
     const start = await runAccountAction("startLogin", { projectRoot });
     const sessionId = asString(start.sessionId);
-    // A sign-up on DAEX Web's sign-in page records the CLI as where it came from.
+    // A sign-up on DAEX Web's sign-in page records the CLI as where it came from, and goes through daex.dev
+    // first so a sign-up after a Gravity ad on the site is counted (`withSiteAttributionHop`).
     const startedUrl = asString(start.authorizeUrl);
-    const authorizeUrl = startedUrl ? withWebSignInSurface(startedUrl, "cli") : startedUrl;
+    const authorizeUrl = startedUrl ? withSiteAttributionHop(withWebSignInSurface(startedUrl, "cli")) : startedUrl;
     const expiresAt = asString(start.expiresAt);
     if (!sessionId || !authorizeUrl) {
       throw new CliExecutionError(`${BRAND.NAME} account login did not start.`, { start });

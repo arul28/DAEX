@@ -46,11 +46,13 @@ export type ClerkSignInSetup = {
    * Where a sign-up this card makes comes from, sent to Clerk as
    * `unsafe_metadata` (`daex_signup_surface`, `daex_signup_source`,
    * `daex_signup_entry`). Only a
-   * suggestion: the account server's Clerk webhook keeps a value only when it
+   * suggestion (as is `daex_signup_code`): the account server's Clerk webhook keeps a value only when it
    * is on its own closed list (`signupOrigin` in signupAnalytics.ts).
    */
   signupOrigin?: {
     surface: "web_client" | "desktop" | "cli";
+    /** The promo code in this sign-up, read when the account is made (it can be typed until then); the account server checks it. */
+    promoCode?: () => string | null;
     source?: string | null;
     entry?: string | null;
     /** `campaign` and `utm_source` / `utm_medium` / `utm_campaign` slugs (`webSignupAttribution`). */
@@ -122,9 +124,11 @@ function emailCodeFactor(signIn: ClerkSignIn): string | null {
 /** The sign-up's `unsafe_metadata` param (a JSON string, as clerk-js sends it), or nothing. */
 function signupMetadataParam(origin: ClerkSignInSetup["signupOrigin"]): { unsafe_metadata?: string } {
   if (!origin) return {};
+  const promoCode = origin.promoCode?.() ?? null;
   return {
     unsafe_metadata: JSON.stringify({
       daex_signup_surface: origin.surface,
+      ...(promoCode ? { daex_signup_code: promoCode } : {}),
       ...(origin.source ? { daex_signup_source: origin.source } : {}),
       ...(origin.entry ? { daex_signup_entry: origin.entry } : {}),
       ...(origin.attribution?.campaign ? { daex_signup_campaign: origin.attribution.campaign } : {}),

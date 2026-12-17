@@ -1892,7 +1892,7 @@ export const SETTINGS_ENTRIES: readonly SettingEntry[] = [
   {
     id: "ade-cloud.invite",
     label: `Invite friends to ${BRAND.CLOUD_NAME}`,
-    keywords: ["invite", "invite friends", "referral", "refer", "free hours", "free credits", "invite code", "earn hours", "earn credits"],
+    keywords: ["invite", "invite friends", "referral", "refer", "free hours", "free credits", "invite code", "promo code", "promo", "coupon", "redeem code", "bonus credits", "earn hours", "earn credits"],
     tab: "ade-cloud",
     anchor: "cloud-invite",
     // The account's invite link and code box; the Work sidebar's invite pill lands here.

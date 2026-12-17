@@ -14,6 +14,7 @@ import { deleteSavedChatsForLaneEverywhere, routeSavedChats } from "./chats";
 import { handleUploadPrProof } from "./prProof";
 import { readComputerSignal, settleFreePlanComputer } from "./freePlan";
 import { freePlanGithubOf, settleFreePlanGithub } from "./freePlanGithub";
+import { payPromoQuietly } from "./promoCodes";
 import { routeReferrals } from "./referrals";
 import { routeSurveyRewards } from "./surveyRewards";
 import { adsCountryHas, routeSponsored, type GravityEnv } from "./gravity";
@@ -983,7 +984,8 @@ async function releasePending(env: CloudEnv, pendingId: string): Promise<void> {
  * is safe to repeat: a block that landed stops it and cuts it off the
  * internet, an outside agent's computer runs its work at the full price, and
  * the first message its create was priced at the ad price for counts once
- * (`countStoredFirstProof`, never a message the replay names).
+ * (`countStoredFirstProof`, never a message the replay names). An accepted
+ * promo code's credits land with the account's first computer (`promoCodes.ts`).
  */
 async function finishMadeComputer(
   env: CloudEnv,
@@ -991,10 +993,11 @@ async function finishMadeComputer(
   userId: string,
   instance: CloudInstance,
   now: number,
-  options: { hadAdFirstProof?: boolean } = {},
+  options: { hadAdFirstProof?: boolean; waitUntil?: CloudWaitUntil } = {},
 ): Promise<void> {
   await enforceBlockAfterCreate(env, provider, userId, instance.id, now);
   if (isOutsideAgentMetadata(instance.metadata)) await noteOutsideAgentWork(env as GravityEnv, { instance_id: instance.id, user_id: userId }, now);
+  await payPromoQuietly(env, userId, { now, waitUntil: options.waitUntil });
   if (options.hadAdFirstProof === false) return;
   const unproved = await env.DB.prepare("select instance_id, created_at, ad_first_proof from cloud_computers where instance_id = ? and deleted_at is null and ad_first_proof is not null")
     .bind(instance.id).first<Pick<ComputerRow, "instance_id" | "created_at" | "ad_first_proof">>();
@@ -1445,7 +1448,7 @@ export async function createComputer(env: CloudEnv, userId: string, provider: Cl
       ...(extras.onMade?.(instance) ?? []),
     ]);
     // A block that landed while the provider made it (a launch mid-create), an outside agent's work, its first message.
-    await finishMadeComputer(env, provider, userId, instance, Date.now(), { hadAdFirstProof: Boolean(adPrice && !reservation.adPriceTaken) });
+    await finishMadeComputer(env, provider, userId, instance, Date.now(), { hadAdFirstProof: Boolean(adPrice && !reservation.adPriceTaken), waitUntil });
     const cloudSnapshot = usedSnapshot
       ? "warm"
       : extras.snapshotEligible
@@ -1589,7 +1592,7 @@ export async function forkComputer(env: CloudEnv, computer: ComputerRow, provide
       diskDayStatement(env, account, now),
       ...(extras.onMade?.(instance) ?? []),
     ]);
-    await finishMadeComputer(env, provider, computer.user_id, instance, Date.now());
+    await finishMadeComputer(env, provider, computer.user_id, instance, Date.now(), { waitUntil: ctx.waitUntil });
     track({ action: "copy", tier: tierOf(size) });
     return { kind: "made", instance, answer: instance };
   } catch (error) {
@@ -3362,6 +3365,9 @@ async function routeAccountRequest(request: Request, env: CloudEnv, url: URL, pa
     // If either settle updated `cloud_accounts` (e.g. `included_milli`,
     // `free_refused_at`, or `free_github_hold`), reload fresh in `buildAccountState`.
     if (computerChanged || githubChanged) preloadedAccount = undefined;
+    // An accepted promo code not paid yet, on an account that has used DAEX Cloud: a start's own payment that failed,
+    // or a computer the tick adopted. One primary-key read when there is none.
+    if (freePlanMoment === "read" && await payPromoQuietly(env, caller.userId, ctx) === "paid") preloadedAccount = undefined;
   }
   if (path === CLOUD_PATHS.account) {
     return request.method === "GET"

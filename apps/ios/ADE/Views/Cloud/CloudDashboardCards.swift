@@ -295,9 +295,16 @@ struct CloudHero: View {
           }
           connectGitHub
           if let left = account.earnedHours?.leftMilli, left > 0 {
-            Text("\(words.amount(left)) left from invites")
+            Text("\(words.number(left)) bonus \(words.unit) left. They never expire.")
               .font(.subheadline.weight(.medium))
               .foregroundStyle(CloudBrandColor.skyText)
+              .fixedSize(horizontal: false, vertical: true)
+          }
+          if let line = cloudPromoWaitingLine(account, words: words) {
+            Text(line)
+              .font(.subheadline.weight(.medium))
+              .foregroundStyle(CloudBrandColor.skyText)
+              .fixedSize(horizontal: false, vertical: true)
           }
         } else {
           balance(account, words: words)
@@ -559,7 +566,7 @@ struct CloudHero: View {
     if freeHoursHeld(account) {
       let wait = "cloud computers wait until the free plan's check clears."
       return (account.earnedHours?.leftMilli ?? 0) > 0
-        ? "\(lead) \(words.title.lowercased()) from invites run them first; then \(wait)"
+        ? "\(lead) bonus \(words.unit) run them first; then \(wait)"
         : "\(lead) \(wait)"
     }
     return pause
@@ -577,7 +584,7 @@ struct CloudHero: View {
       // Held free credits (GitHub check, or refused here) don't come back at the reset: say what clears the hold.
       if freeHoursHeld(account) {
         let wait = "cloud computers wait until the free plan's check clears"
-        return ("Pause", (account.earnedHours?.leftMilli ?? 0) > 0 ? "\(words.title) from invites run them first; then \(wait)" : "C" + wait.dropFirst())
+        return ("Pause", (account.earnedHours?.leftMilli ?? 0) > 0 ? "Bonus \(words.unit) run them first; then \(wait)" : "C" + wait.dropFirst())
       }
       // Free with sponsored cards off rates Small too: then every computer pauses.
       return ("Pause", cloudSmallTierUsingHours(account) != nil ? "Cloud computers pause until next month" : "Bigger computers pause until next month")
@@ -1253,7 +1260,7 @@ struct CloudSizesCard: View {
 
 /// "Invite friends, get free cloud hours" (`CloudInvite.tsx`): the person's
 /// own link with Copy and Share, friends joined, hours earned, rewards left,
-/// and, while they may, a box for someone else's invite. Sharing a link is
+/// and, while they may, a box for a friend's invite or a promo code. Sharing a link is
 /// not a purchase; nothing here sells hours.
 struct CloudInviteCard: View {
   let referral: CloudPhoneReferral
@@ -1261,6 +1268,8 @@ struct CloudInviteCard: View {
   /// The account's unit: rewards are hours, or credits.
   let words: CloudBalanceWords
   let onChanged: () -> Void
+  /// Fixture screens answer the code box themselves.
+  var redeem: ((String) async -> CloudPhoneInviteOutcome)? = nil
   @State private var copied = false
 
   private var reward: String { words.number(referral.rewardMilli) }
@@ -1306,15 +1315,21 @@ struct CloudInviteCard: View {
         }
         if referral.offersCodeBox {
           VStack(alignment: .leading, spacing: 6) {
-            Text("Were you invited?")
+            Text("Have a promo or invite code?")
               .font(.system(size: 13.5, weight: .semibold))
               .foregroundStyle(ADEColor.textPrimary)
-            Text(referral.enterCodeUntil.map { "Paste the link or code by \(cloudDate($0))." } ?? "Paste the link or code.")
+            Text("Each account gets one. Its \(words.unit) never expire.\(referral.enterCodeUntil.map { " Add it by \(cloudDate($0))." } ?? "")")
               .font(.system(size: 12.5))
               .foregroundStyle(ADEColor.textSecondary)
-            CloudInviteCodeBox(syncService: syncService, rewardMilli: referral.rewardMilli, words: words, onDone: { _ in onChanged() })
+              .fixedSize(horizontal: false, vertical: true)
+            CloudInviteCodeBox(syncService: syncService, rewardMilli: referral.rewardMilli, words: words, onDone: { _ in onChanged() }, redeem: redeem)
           }
           .padding(.top, 2)
+        } else if let promo = referral.promo {
+          Text(promo.line(words))
+            .font(.system(size: 12.5))
+            .foregroundStyle(ADEColor.textSecondary)
+            .fixedSize(horizontal: false, vertical: true)
         } else if referral.hasReferrer {
           Text(referral.referredState == "rewarded"
             ? "You were invited, and you both got \(reward) \(words.unit)."
@@ -1354,23 +1369,25 @@ struct CloudInviteCard: View {
   }
 }
 
-/// "Paste an invite link or code": the friend's side of an invite, on the
-/// ADE Cloud page and in Settings › Account. A full link, an `ade://` link or
-/// the bare code; the server checks every rule and says why it refuses.
+/// One box for a friend's invite (a full link, an `ade://` link or the bare
+/// code) and a promo code, on the ADE Cloud page and in Settings › Account. An
+/// account takes one of either; the server checks every rule and says why it refuses.
 struct CloudInviteCodeBox: View {
   let syncService: SyncService
   /// Hours per reward from the referral the caller shows; the answer's own wins.
   let rewardMilli: Int
-  /// The account's unit: rewards are hours, or credits.
-  let words: CloudBalanceWords
+  /// The account's unit and scale; nil until the account is read.
+  let words: CloudBalanceWords?
   let onDone: (CloudPhoneReferral?) -> Void
+  /// Fixture screens answer the code themselves.
+  var redeem: ((String) async -> CloudPhoneInviteOutcome)? = nil
   @State private var code = ""
   @State private var busy = false
   @State private var error: String?
   @State private var accepted: String?
 
   /// Signed in, the account server takes the invite itself; else the computer must allow `cloud.write`.
-  private var canWrite: Bool { AccountService.shared.isSignedIn || syncService.canInvokeRemoteAction("cloud.write") }
+  private var canWrite: Bool { redeem != nil || AccountService.shared.isSignedIn || syncService.canInvokeRemoteAction("cloud.write") }
 
   var body: some View {
     VStack(alignment: .leading, spacing: 6) {
@@ -1381,15 +1398,15 @@ struct CloudInviteCodeBox: View {
           .fixedSize(horizontal: false, vertical: true)
       } else {
         HStack(spacing: 8) {
-          TextField("Paste an invite link or code", text: $code)
+          TextField("Promo or invite code", text: $code)
             .textInputAutocapitalization(.never)
             .autocorrectionDisabled()
             .font(.adeMono(13))
             .submitLabel(.go)
             .onSubmit { Task { await submit() } }
             .adeKitField(padding: 10)
-            .accessibilityLabel("Invite link or code")
-          Button(busy ? "Checking…" : "Add invite") { Task { await submit() } }
+            .accessibilityLabel("Promo code, or invite link or code")
+          Button(busy ? "Checking…" : "Add code") { Task { await submit() } }
             .buttonStyle(ADEKitButtonStyle(prominent: true))
             .disabled(busy || code.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !canWrite)
         }
@@ -1412,7 +1429,7 @@ struct CloudInviteCodeBox: View {
     .onChange(of: busy) { _, isBusy in if !isBusy { takeOpenedInvite() } }
   }
 
-  /// Moves an opened invite link's code into the box; Add invite enters it.
+  /// Moves an opened invite link's code into the box; Add code enters it.
   private func takeOpenedInvite() {
     // After an added invite, a second one waits for a later visit, which says why it can't be added.
     guard !busy, accepted == nil, let opened = syncService.openedInviteCode else { return }
@@ -1426,19 +1443,24 @@ struct CloudInviteCodeBox: View {
     busy = true
     defer { busy = false }
     error = nil
-    let outcome = await syncService.redeemCloudInvite(value)
+    let outcome = if let redeem { await redeem(value) } else { await syncService.redeemCloudInvite(value) }
     if outcome.ok {
       ADEHaptics.success()
-      let reward = words.number(outcome.referral?.rewardMilli ?? rewardMilli)
-      switch outcome.rewardState {
-      case "rewarded": accepted = "You both got \(reward) \(words.freeCloud). They never expire."
-      case "refused": accepted = "Invite added. It can't give credits on this account."
-      default: accepted = "Invite added. You both get \(reward) \(words.freeCloud) when your first chat runs on \(Brand.cloudName)."
+      let unit = words ?? .credits
+      let reward = unit.number(outcome.referral?.rewardMilli ?? rewardMilli)
+      if let promo = outcome.referral?.promo {
+        accepted = promo.line(words)
+      } else {
+        switch outcome.rewardState {
+        case "rewarded": accepted = "You both got \(reward) \(unit.freeCloud). They never expire."
+        case "refused": accepted = "Invite added. It can't give credits on this account."
+        default: accepted = "Invite added. You both get \(reward) \(unit.freeCloud) when your first chat runs on \(Brand.cloudName)."
+        }
       }
       onDone(outcome.referral)
     } else {
       ADEHaptics.error()
-      error = outcome.message ?? "That invite didn't work."
+      error = outcome.message ?? "That code didn't work."
     }
   }
 }
@@ -1577,10 +1599,14 @@ struct CloudPageSkeleton: View {
 }
 
 extension ADEToastMessage {
-  /// The toast for the invite entered right after sign-in (`SyncService.signInInviteOutcome`).
+  /// The toast for the code entered right after sign-in, and for a promo code that paid (`SyncService.signInInviteOutcome`).
   static func inviteAtSignIn(_ outcome: CloudPhoneInviteOutcome) -> ADEToastMessage {
     guard outcome.ok else {
-      return ADEToastMessage(text: "Your invite wasn't added", kind: .info, detail: outcome.message ?? "That invite didn't work.")
+      return ADEToastMessage(text: "Your code wasn't added", kind: .info, detail: outcome.message ?? "That code didn't work.")
+    }
+    if let promo = outcome.referral?.promo {
+      let said = promo.notice(outcome.words)
+      return ADEToastMessage(text: said.title, kind: promo.state == "refused" ? .info : .success, detail: said.detail)
     }
     switch outcome.rewardState {
     case "rewarded":

@@ -287,8 +287,7 @@ struct AccountSignInView: View {
       inviteHeldAtOpen = true
     }
     // An invite link opened while the sheet shows fills the box too.
-    .onReceive(SyncService.shared?.$pendingInviteCode.eraseToAnyPublisher() ?? Empty().eraseToAnyPublisher()) { held in
-      guard let held, PendingInvite.code(from: inviteText) != held else { return }
+    .onReceive(PendingInvite.fromLink) { held in
       inviteText = held
       inviteHeldAtOpen = true
     }
@@ -300,7 +299,7 @@ struct AccountSignInView: View {
     let hasInvite = inviteHeldAtOpen || !inviteText.isEmpty
     return VStack(spacing: 4) {
       if hasInvite {
-        Label(inviteHeldAtOpen ? "You were invited" : "Invite code", systemImage: "gift")
+        Label(PendingInvite.code(from: inviteText).map { !PendingInvite.isPromo($0) } == true ? "You were invited" : "Promo or invite code", systemImage: "gift")
           .font(.footnote.weight(.semibold))
           .foregroundStyle(ADEColor.accentText)
           .frame(minHeight: 44)
@@ -310,7 +309,7 @@ struct AccountSignInView: View {
         } label: {
           HStack(spacing: 6) {
             Image(systemName: "gift")
-            Text("Have an invite code?")
+            Text("Have a promo or invite code?")
             Image(systemName: "chevron.down")
               .font(.caption2.weight(.semibold))
               .rotationEffect(.degrees(showInviteField ? 180 : 0))
@@ -321,7 +320,7 @@ struct AccountSignInView: View {
           .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .accessibilityLabel("Have an invite code?")
+        .accessibilityLabel("Have a promo or invite code?")
         .accessibilityValue(showInviteField ? "Expanded" : "Collapsed")
         .accessibilityIdentifier("account-sign-in-invite-toggle")
       }
@@ -351,8 +350,8 @@ struct AccountSignInView: View {
     return VStack(alignment: .leading, spacing: 8) {
       HStack(spacing: 8) {
         TextField(
-          "Invite link or code", text: $inviteText,
-          prompt: Text("Invite link or code").foregroundStyle(ADEColor.textSecondary)
+          "Promo code, or invite link or code", text: $inviteText,
+          prompt: Text("Promo code or invite link").foregroundStyle(ADEColor.textSecondary)
         )
           .accessibilityIdentifier("account-sign-in-invite")
           .textInputAutocapitalization(.characters)
@@ -363,7 +362,7 @@ struct AccountSignInView: View {
         if code != nil {
           Image(systemName: "checkmark.circle.fill")
             .foregroundStyle(ADEColor.success)
-            .accessibilityLabel("Invite code added")
+            .accessibilityLabel("Code added")
         } else {
           PasteButton(payloadType: String.self) { strings in
             guard let first = strings.first else { return }
@@ -377,13 +376,19 @@ struct AccountSignInView: View {
         }
       }
       .signInControl(edge: focusedField == .invite ? ADEColor.accent : ADEKit.edge)
-      Text(invalid
-        ? "That isn't an invite link or code. Codes are 8 letters and numbers."
-        : "You and your friend both get free \(Brand.cloudName) credits once your first chat runs there.")
+      Text(inviteNote(code: code, invalid: invalid))
         .font(.caption)
         .foregroundStyle(invalid ? ADEColor.dangerText : ADEColor.textSecondary)
         .fixedSize(horizontal: false, vertical: true)
     }
+  }
+
+  private func inviteNote(code: String?, invalid: Bool) -> String {
+    if invalid { return "That isn't a promo code or an invite. Codes are 4 to 24 letters and numbers." }
+    guard let code else { return "A promo code or a friend's invite adds free \(Brand.cloudName) credits that never expire." }
+    return PendingInvite.isPromo(code)
+      ? "\(Brand.name) checks this code when you sign in. Its credits arrive when you first use \(Brand.cloudName), and they never expire."
+      : "You and your friend both get free \(Brand.cloudName) credits once your first chat runs there."
   }
 
   /// Every sign-up on the phone passes this step, so the agreement lives here.

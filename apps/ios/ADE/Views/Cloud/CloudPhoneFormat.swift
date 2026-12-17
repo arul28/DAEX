@@ -32,13 +32,22 @@ struct CloudHoursNote: Hashable {
     notes.append(.init(text: cloudOutOfCreditsLine(account), tone: .warn))
   }
   if let earned = account.earnedHours, earned.leftMilli > 0 {
-    notes.append(.init(text: "+\(words.amount(earned.leftMilli)) from invites", tone: .lamp))
+    notes.append(.init(text: "+\(words.number(earned.leftMilli)) bonus \(words.unit). They never expire.", tone: .lamp))
+  }
+  if let line = cloudPromoWaitingLine(account, words: words) {
+    notes.append(.init(text: line, tone: .lamp))
   }
   // Extra credits have their own tile on the hero ("When credits run out").
   if let forecast = cloudHoursForecast(account, now: now) {
     notes.append(.init(text: forecast, tone: .chip))
   }
   return notes
+}
+
+/// A promo code's credits still to come, or nil.
+func cloudPromoWaitingLine(_ account: CloudPhoneAccount, words: CloudBalanceWords) -> String? {
+  guard let promo = account.referral?.promo, promo.state == "pending" else { return nil }
+  return "\(words.number(promo.milli)) bonus \(words.unit) from code \(promo.code) arrive when you first use \(Brand.cloudName). They never expire."
 }
 
 /// At 0 credits with nothing held: what stops and what keeps working (the
