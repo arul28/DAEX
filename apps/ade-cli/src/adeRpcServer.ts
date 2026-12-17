@@ -258,6 +258,7 @@ import { parseSessionInputOrigin } from "../../desktop/src/shared/sessionInputOr
 import { isSyntheticCallerId } from "../../desktop/src/shared/syntheticCallerId";
 import { isRunningRemoteRun } from "./services/remoteMcp/remoteMcpRunner";
 import { hasDrawerOwner, PROOF_DUPLICATE_CODE } from "../../desktop/src/shared/proofProvenance";
+import { ensureSpawnLineageIndexed } from "../../desktop/src/main/services/sessions/chatSessionProjection";
 import { ProofDuplicateError } from "../../desktop/src/main/services/computerUse/proofFingerprint";
 import {
   ADE_CAPTURE_ACTIONS,
@@ -3131,7 +3132,8 @@ function resolveAuthorizedProofOwners(
   // Only read/review/publication inherit subagent chat links. Never inherit
   // their lanes (other chats share them), or grant delete or ingest rights.
   const caller = session.identity.chatSessionId;
-  if (scope === "read" && caller && runtime.db) {
+  if (scope === "read" && caller && runtime.db && runtime.agentChatService?.readSpawnLineage) {
+    ensureSpawnLineageIndexed(runtime, { includeArchived: true });
     // UNION also terminates a cycle in the local lineage index.
     const children = runtime.db.all<{ id: string }>(
       `with recursive tree(id) as (
@@ -3142,11 +3144,21 @@ function resolveAuthorizedProofOwners(
          where s.spawn_kind = 'subagent'
        ) select id from tree where id <> ?`, [caller, caller],
     );
-    for (const child of children) {
-      if (runtime.agentChatService?.getChatAncestorSessionIds?.(child.id).includes(caller)) {
-        add("chat_session", child.id);
-      }
+    // The index finds candidates. Recheck every edge against current chat
+    // state so a stale index cannot keep a detached or demoted subtree visible.
+    const descendants = new Map<string, string[]>();
+    for (const child of runtime.agentChatService.readSpawnLineage(children.map(({ id }) => id))) {
+      const parent = child.orchestrationParentSessionId;
+      if (!parent || child.spawnKind !== "subagent" || child.isHidden) continue;
+      const ids = descendants.get(parent) ?? [];
+      ids.push(child.sessionId);
+      descendants.set(parent, ids);
     }
+    const tree = new Set([caller]);
+    for (const parent of tree) {
+      for (const id of descendants.get(parent) ?? []) tree.add(id);
+    }
+    for (const id of tree) add("chat_session", id);
   }
   return owners;
 }

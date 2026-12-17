@@ -2413,22 +2413,16 @@ export function createPrService({
    * on a PR with no row here carries (also after the PR gets a row, until the
    * watch is re-armed).
    */
-  const recordAdeCommentForPr = (prIdOrLocator: string, commentId: string | null | undefined): void => {
-    const synthetic = parseSyntheticGithubPrId(prIdOrLocator);
-    let row: PullRequestRow | null = null;
-    try {
-      row = synthetic
-        ? getLiveRowForRepoPr(synthetic.repoOwner, synthetic.repoName, synthetic.githubPrNumber)
-        : getRow(prIdOrLocator);
-    } catch {
-      return;
-    }
-    if (row) {
-      chatWatchStore.recordAdeComment(row.id, commentId);
-      const ghId = watchGhIdForRow(row);
-      if (chatWatchStore.list({ prId: ghId, activeOnly: true }).length > 0) chatWatchStore.recordAdeComment(ghId, commentId);
-    } else if (synthetic) {
-      chatWatchStore.recordAdeComment(watchGhId(synthetic.repoOwner, synthetic.repoName, synthetic.githubPrNumber), commentId);
+  const recordAdeCommentForPr = (
+    { repo, prNumber, row }: ReturnType<typeof resolveLocalOrSyntheticTarget>,
+    commentId: string | null | undefined,
+  ): void => {
+    // Use the resolved coordinates even for a bare number. A second lookup
+    // by number can select a different repository or miss an unlinked watch.
+    if (row) chatWatchStore.recordAdeComment(row.id, commentId);
+    const ghId = watchGhId(repo.owner, repo.name, prNumber);
+    if (!row || chatWatchStore.list({ prId: ghId, activeOnly: true }).length > 0) {
+      chatWatchStore.recordAdeComment(ghId, commentId);
     }
   };
 
@@ -2866,7 +2860,7 @@ export function createPrService({
   const assertThreadBelongsToPr = async (
     prId: string,
     threadId: string,
-  ): Promise<{ repo: GitHubRepoRef; prNumber: number }> => {
+  ) => {
     const target = await resolvePrTarget(prId);
     // One node, not the PR's whole thread list: that read (every thread, its
     // comments and reactions) before each reply or resolve spent the GraphQL
@@ -2906,7 +2900,8 @@ export function createPrService({
    * `githubId`, because the comment edit endpoint takes only that number.
    */
   const postReviewThreadReply = async (args: { prId: string; threadId: string; body: string }): Promise<PrReviewThreadComment> => {
-    const { repo } = await assertThreadBelongsToPr(args.prId, args.threadId);
+    const target = await assertThreadBelongsToPr(args.prId, args.threadId);
+    const { repo } = target;
     const data = await graphqlRequest<{
       addPullRequestReviewThreadReply?: {
         comment?: {
@@ -2944,16 +2939,15 @@ export function createPrService({
     if (!comment) {
       throw new Error("GitHub did not return the review-thread reply.");
     }
-    forgetActivityInputsForPr(args.prId);
-    readCache.forgetRepo(repo);
+    forgetActivityInputs(repo, target.prNumber);
     // ADE posted it for an agent: a PR watch must not wake that agent with
     // its own reply.
-    recordAdeCommentForPr(args.prId, asString(comment.id));
+    recordAdeCommentForPr(target, asString(comment.id));
     // GitHub can also emit an empty "commented" review for this reply.
     // Match both its author and timestamp, never just the time of our post.
     const review = comment.pullRequestReview;
     if (review?.submittedAt && review.author?.login && review.author.login === comment.author?.login) {
-      recordAdeCommentForPr(args.prId, `reply-review:${review.submittedAt}:${review.author.login}`);
+      recordAdeCommentForPr(target, `reply-review:${review.submittedAt}:${review.author.login}`);
     }
     return {
       id: asString(comment.id) || String(randomUUID()),
@@ -5636,23 +5630,6 @@ export function createPrService({
     readCache.forgetRepo(repo);
   };
 
-  const forgetActivityInputsForPr = (prId: string): void => {
-    // Resolves synthetic `gh:` ids too — an unmapped PR's activity memo has to
-    // drop on mutation exactly like a mapped one's, or the timeline keeps
-    // answering from data captured before the comment was posted.
-    const coords = parseSyntheticGithubPrId(prId);
-    if (coords) {
-      forgetActivityInputs({ owner: coords.repoOwner, name: coords.repoName }, coords.githubPrNumber);
-      return;
-    }
-    const row = getRow(prId);
-    if (!row) return;
-    forgetActivityInputs(
-      { owner: row.repo_owner, name: row.repo_name },
-      Number(row.github_pr_number),
-    );
-  };
-
   const { updateGithubCommentByCoords } = createPrCommentMutations({
     githubService,
     resolveWriteViewerLogin,
@@ -8033,13 +8010,15 @@ export function createPrService({
     });
 
     await refreshAfterMutation(target);
+    const submittedAt = asString(data?.submitted_at) || null;
+    if (submittedAt) recordAdeCommentForPr(target, adeReviewRemarkKey(submittedAt));
 
     return {
       id: Number.isFinite(Number(data?.id)) ? String(Number(data.id)) : null,
       nodeId: asString(data?.node_id) || null,
       htmlUrl: asString(data?.html_url) || null,
       state: asString(data?.state) || null,
-      submittedAt: asString(data?.submitted_at) || null,
+      submittedAt,
     };
   };
 
@@ -13580,7 +13559,8 @@ export function createPrService({
 
 
     async addComment(args: AddPrCommentArgs): Promise<PrComment> {
-      const { repo, prNumber } = await resolvePrTarget(args.prId);
+      const target = await resolvePrTarget(args.prId);
+      const { repo, prNumber } = target;
       const { data } = await githubService.apiRequest<Record<string, unknown>>({
         method: "POST",
         path: `/repos/${repo.owner}/${repo.name}/issues/${prNumber}/comments`,
@@ -13588,7 +13568,7 @@ export function createPrService({
       });
       forgetActivityInputs(repo, prNumber);
       const comment = toPrComment("issue", data);
-      recordAdeCommentForPr(args.prId, comment.id);
+      recordAdeCommentForPr(target, comment.id);
       return comment;
     },
 
@@ -13771,9 +13751,7 @@ export function createPrService({
     },
 
     async submitReview(args: SubmitPrReviewArgs): Promise<SubmitPrReviewResult> {
-      const result = await submitReviewRequest(args);
-      if (result.submittedAt) recordAdeCommentForPr(args.prId, adeReviewRemarkKey(result.submittedAt));
-      return result;
+      return await submitReviewRequest(args);
     },
 
     async closePr(args: ClosePrArgs): Promise<void> {

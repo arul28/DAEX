@@ -168,13 +168,21 @@ describe("explicit proof capture", () => {
     const { DatabaseSync } = createRequire(import.meta.url)("node:sqlite") as typeof import("node:sqlite");
     const db = new DatabaseSync(":memory:");
     try {
-      db.exec(`create table session_spawn_lineage(session_id, orchestration_parent_session_id, spawn_kind);
-        insert into session_spawn_lineage values ('child','chat-1','subagent'), ('leaf','child','subagent'),
+      db.exec(`create table session_spawn_lineage(session_id primary key, orchestration_parent_session_id, spawn_kind);
+        insert into session_spawn_lineage values ('child','chat-1','subagent'), ('stale','child','subagent'),
           ('peer','chat-1','peer'), ('other','unrelated','subagent');`);
       const fixture = createRuntime();
       fixture.runtime.db.all = (sql: string, args: string[]) => db.prepare(sql).all(...args);
-      fixture.runtime.agentChatService = { getChatAncestorSessionIds: (id: string) =>
-        id === "leaf" ? ["child", "chat-1"] : ["chat-1"] };
+      // The leaf predates the index. Another chat has since been detached.
+      fixture.runtime.sessionService.listMissingSpawnLineageSessionIds = () => ["leaf"];
+      fixture.runtime.sessionService.upsertSpawnLineage = (entries: Array<{ sessionId: string; orchestrationParentSessionId: string; spawnKind: string }>) => {
+        for (const entry of entries) db.prepare("insert or replace into session_spawn_lineage values (?, ?, ?)")
+          .run(entry.sessionId, entry.orchestrationParentSessionId, entry.spawnKind);
+      };
+      fixture.runtime.agentChatService = { readSpawnLineage: (ids: string[]) => ids.map((sessionId) => ({
+        sessionId, spawnKind: "subagent", isHidden: false,
+        orchestrationParentSessionId: sessionId === "stale" ? null : sessionId === "leaf" ? "child" : "chat-1",
+      })) };
       const broker = fixture.runtime.computerUseArtifactBrokerService;
       const item = { id: "shot", laneId: "lane-2", links: [{ ownerKind: "chat_session", ownerId: "leaf" }] };
       broker.listArtifacts = () => [item];
@@ -183,6 +191,7 @@ describe("explicit proof capture", () => {
       const list = (ownerId: string, ownerKind = "chat_session") =>
         callTool(handler, "list_computer_use_artifacts", { ownerKind, ownerId });
       expect((await list("leaf")).structuredContent.artifacts).toEqual([item]);
+      expect((await list("stale")).isError).toBe(true);
       expect((await list("peer")).isError).toBe(true);
       expect((await list("other")).isError).toBe(true);
       expect((await list("lane-2", "lane")).isError).toBe(true);

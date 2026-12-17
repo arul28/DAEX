@@ -1016,7 +1016,7 @@ import { createHelpCatalog, filterHelpTextForScope } from "./help/catalog";
 import { remoteCommandAvailability } from "./services/remoteMcp/remoteMcpCommandPolicy";
 import { runMcpStdioBridge } from "./cliMcpBridge";
 import { isSyntheticCallerId } from "../../desktop/src/shared/syntheticCallerId";
-import { formatProofDuration, hasDrawerOwner, proofIdleCutLabel } from "../../desktop/src/shared/proofProvenance";
+import { formatProofDuration, hasDrawerOwner, PROOF_DUPLICATE_CODE, proofIdleCutLabel } from "../../desktop/src/shared/proofProvenance";
 import { ADE_DIR_NAMES, defaultHomeSpellings, hasAdeDirIn, resolveLaneAdeDir, resolveProjectAdeDir } from "../../desktop/src/shared/adeDirNames";
 
 /** The catalogue's names for the `mcp servers` help, wrapped to fit the terminal's usual width. */
@@ -20679,25 +20679,41 @@ function buildIosSimulatorPlan(
     const explicit = readValue(args, ["--value", "--input-text"]);
     if (explicit === "") {
       if (noFocus) throw new CliUsageError("Clearing a field requires tapping it first. Omit --no-focus.");
-      // The runner types into a field. Empty typing leaves it unchanged.
-      // Send keys only after a successful tap on an editable element.
-      const device = { deviceUdid: target.deviceUdid, ...(laneId ? { laneId } : {}) };
+      // Empty typing is a no-op. Check before tapping (a query could match
+      // a button), then confirm the tap still hit that field before sending keys.
+      const device = {
+        deviceUdid: target.deviceUdid,
+        ...(target.projectRoot ? { projectRoot: target.projectRoot } : {}),
+        ...(laneId ? { laneId } : {}),
+      };
+      const fieldRef = (value: unknown): string => {
+        const answer = unwrapActionEnvelope(value);
+        const match = isRecord(answer) && answer.ok === true && isRecord(answer.match) ? answer.match : null;
+        const element = match?.element;
+        const editable = isRecord(element) && (
+          (isRecord(element.metadata) && element.metadata.editable === true)
+          || [element.role, element.elementType].some((role) =>
+            typeof role === "string" && /^(?:ax)?(?:securetextfield|textfield|textview|textarea|searchfield|combobox)$/i.test(role))
+        );
+        const ref = editable && asString(match?.ref);
+        if (!ref) throw new CliToolError("Could not identify an editable field. No keys sent.", {});
+        return ref;
+      };
       return {
         kind: "execute",
         label: "Apple clear field",
         steps: [
-          iosStep("focus", "tapElement", { ...target, ...device }),
+          iosStep("field", "findElement", { ...target, ...device }),
+          {
+            ...iosStep("focus", "tapElement", { ...target, ...device }),
+            prepare: async (values) => { fieldRef(values.field); },
+          },
           {
             ...iosStep("select", "pressKey", { ...device, key: "a", modifiers: ["cmd"] }),
             prepare: async (values) => {
-              const focus = unwrapActionEnvelope(values.focus);
-              const element = isRecord(focus) && focus.ok === true && isRecord(focus.match) ? focus.match.element : null;
-              const editable = isRecord(element) && (
-                (isRecord(element.metadata) && element.metadata.editable === true)
-                || [element.role, element.elementType].some((role) =>
-                  typeof role === "string" && /^(?:ax)?(?:securetextfield|textfield|textview|textarea|searchfield|combobox)$/i.test(role))
-              );
-              if (!editable) throw new CliToolError("Could not focus an editable field. No keys sent.", {});
+              if (fieldRef(values.focus) !== fieldRef(values.field)) {
+                throw new CliToolError("The field changed before focus. No keys sent.", {});
+              }
             },
           },
           {
@@ -49176,7 +49192,7 @@ async function followShellToExit(
     let quietNoticeSent = false;
     for (;;) {
       const read = await readMore();
-      if (pipeClosed) return { terminalId, detached: true, exitCode: 0 };
+      if (pipeClosed || process.stdout.destroyed) return { terminalId, detached: true, exitCode: 0 };
       // A brain older than the read's status falls back to the terminal list.
       const state = read && typeof read.status === "string"
         ? read
@@ -49186,7 +49202,7 @@ async function followShellToExit(
       if (!isRecord(state) || state.status !== "running") {
         // One last read: output written just before the end.
         await readMore(true);
-        if (pipeClosed) return { terminalId, detached: true, exitCode: 0 };
+        if (pipeClosed || process.stdout.destroyed) return { terminalId, detached: true, exitCode: 0 };
         const exitCode = isRecord(state) && typeof state.exitCode === "number" ? state.exitCode : null;
         return {
           ...created,
@@ -49449,6 +49465,8 @@ async function executePlan(
             );
           }
           if (plan.proofFiling) {
+            const details = error instanceof CliToolError && isRecord(error.details) ? error.details : null;
+            const duplicate = details?.code === PROOF_DUPLICATE_CODE ? details : null;
             // Every way a filing command can fail says "failed" in one line,
             // whether the runtime refused the path, the roots, or the caller
             // root. A caller that only greps stderr must not have to know
@@ -49460,6 +49478,7 @@ async function executePlan(
             // tail of the output alone reads as a failure.
             throw new CliToolError(failure, {
               ok: false,
+              ...(duplicate ? { code: duplicate.code, cite: duplicate.cite, existingArtifactId: duplicate.existingArtifactId } : {}),
               command: plan.proofFiling.command,
               step: step.key,
               error: failure,
@@ -51280,7 +51299,7 @@ async function main(): Promise<void> {
     if (error instanceof CliToolError) {
       const rawArgs = process.argv.slice(2);
       const textMode = wantsTextErrorOutput(rawArgs);
-      const duplicateCite = textMode && isRecord(error.details) && error.details.code === "PROOF_DUPLICATE"
+      const duplicateCite = textMode && isRecord(error.details) && error.details.code === PROOF_DUPLICATE_CODE
         ? asString(error.details.cite) : null;
       if (duplicateCite) await writeProcessOutput(process.stdout, `cite: ${duplicateCite}\n`);
       const diagnostic = duplicateCite ? error.message.replace(`\ncite: ${duplicateCite}`, "") : error.message;
@@ -51306,7 +51325,7 @@ async function main(): Promise<void> {
       if (machineHint) await writeProcessOutput(process.stderr, `${machineHint}\n`);
       const systemHint = await otherSystemRefusalHint(error.message, refusedOnOtherMachine ? String((error.details as JsonObject).machine) : null);
       if (systemHint) await writeProcessOutput(process.stderr, `${systemHint}\n`);
-      if (error.details !== undefined) {
+      if (error.details !== undefined && !duplicateCite) {
         if (error.detailsOnStdout || !textMode) {
           // Even if a command explicitly writes structured details to stdout under `--text`,
           // keep internal brain stack frames (`function:line`) out of text output.
