@@ -134,6 +134,70 @@ export function tryBuildApplePhysicalDevicePlan(
     };
   }
 
+  if (sub === "settle") {
+    const device = helpers.readValue(args, ["--device", "--udid"]);
+    const quietMs = helpers.readNumberOption(args, ["--quiet-ms", "--settle-ms"]);
+    const timeoutMs = helpers.readNumberOption(args, ["--timeout-ms", "--timeout"]);
+    const waitForChange = helpers.readFlag(args, ["--wait-for-change", "--after-change"]);
+    return {
+      label: "iOS simulator settle",
+      method: "settle",
+      minTimeoutMs: timeoutMs != null && Number.isFinite(timeoutMs) ? Math.max(10_000, Math.round(timeoutMs) + 5_000) : null,
+      exitCodeFromResult: (result) => (unwrapActionResult(result)?.settled === false ? 1 : 0),
+      payload: {
+        ...(helpers.laneId ? { laneId: helpers.laneId } : {}),
+        ...(device ? { deviceUdid: device } : {}),
+        ...(quietMs != null ? { quietMs } : {}),
+        ...(timeoutMs != null ? { timeoutMs } : {}),
+        ...(waitForChange ? { waitForChange: true } : {}),
+      },
+    };
+  }
+
+  if (sub === "watch" || sub === "watch-frame") {
+    const device = helpers.readValue(args, ["--device", "--udid"]);
+    const timeoutMs = helpers.readNumberOption(args, ["--timeout-ms", "--timeout"]);
+    const settleMs = helpers.readNumberOption(args, ["--settle-ms", "--quiet-ms"]);
+    const sinceHash = helpers.readValue(args, ["--since-hash", "--hash"]);
+    const sinceSeq = helpers.readNumberOption(args, ["--since-seq", "--seq"]);
+    return {
+      label: "iOS simulator watch frame",
+      method: "watchFrame",
+      minTimeoutMs: timeoutMs != null && Number.isFinite(timeoutMs) ? Math.max(10_000, Math.round(timeoutMs) + 5_000) : null,
+      exitCodeFromResult: (result) => (unwrapActionResult(result)?.changed === false ? 1 : 0),
+      payload: {
+        ...(helpers.laneId ? { laneId: helpers.laneId } : {}),
+        ...(device ? { deviceUdid: device } : {}),
+        ...(timeoutMs != null ? { timeoutMs } : {}),
+        ...(settleMs != null ? { settleMs } : {}),
+        ...(sinceHash ? { sinceHash } : {}),
+        ...(sinceSeq != null ? { sinceSeq } : {}),
+      },
+    };
+  }
+
+  // AX-only fast path: `daex apple snapshot --no-screenshot` explicitly skips
+  // screenshot capture even on older helpers where geometry fallback would otherwise run.
+  if (
+    (sub === "snapshot" || sub === "look" || sub === "screen" || sub === "elements")
+    && args.includes("--no-screenshot")
+  ) {
+    helpers.readFlag(args, ["--no-screenshot"]);
+    const diff = helpers.readFlag(args, ["--diff"]);
+    const device = helpers.readValue(args, ["--device", "--udid"]);
+    return {
+      label: "iOS simulator screen snapshot",
+      method: "getScreenSnapshot",
+      payload: {
+        ...(helpers.laneId ? { laneId: helpers.laneId } : {}),
+        ...helpers.rootArgs(),
+        deviceUdid: device ?? null,
+        includeScreenshot: false,
+        ...(diff ? { diff: true } : {}),
+      },
+    };
+  }
+
   return null;
 }
 

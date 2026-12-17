@@ -12,11 +12,24 @@ public actor SimHelperRuntime {
     private var sessions: [String: DeviceSession] = [:]
     private struct CachedTree {
         let hash: Int
+        let surface: UInt32
+        let width: Int
+        let height: Int
+        let screenID: UInt32?
+        let orientation: String?
         let query: [String: String]?
         let payload: [String: Any]
         let captured = ContinuousClock.now
     }
     private var trees: [String: CachedTree] = [:]
+    private struct CachedDisplayContext {
+        let isFoldable: Bool
+        let displays: [DevicePosture.Display]
+        let captured: ContinuousClock.Instant
+    }
+    private var displayContexts: [String: CachedDisplayContext] = [:]
+    private static let displayContextTTL: Duration = .milliseconds(500)
+    private static let treeCacheTTL: Duration = .milliseconds(1500)
     private let postureWatchers = DevicePostureWatchers()
     private let emit: @Sendable (SimHelperEvent) -> Void
     /// How a new session learns its device's geometry. Injected so a test can
@@ -88,6 +101,12 @@ public actor SimHelperRuntime {
     }
 
     private func postureChanged(udid: String, state: DevicePosture.State) async {
+        displayContexts[udid] = CachedDisplayContext(
+            isFoldable: state.supported,
+            displays: state.displays,
+            captured: .now
+        )
+        trees[udid] = nil
         var payload = state.payload
         if let session = sessions[udid] {
             _ = await session.applyActiveScreen(state.activeScreenID)
@@ -131,6 +150,7 @@ public actor SimHelperRuntime {
         // A new boot numbers its windows anew.
         WindowPlacement.forget(udid: udid)
         trees[udid] = nil
+        displayContexts[udid] = nil
         // Removed before the teardown awaits, so anything that reaches the
         // actor in between gets a new session rather than the dying one.
         guard let session = sessions.removeValue(forKey: udid) else { return false }
@@ -193,6 +213,7 @@ public actor SimHelperRuntime {
                 emit(.ok(id: id, payload: ["devices": SimDeviceLookup.list().map(\.payload)]))
 
             case let .captureStart(_, udid, fps, scale, bitrateKbps):
+                displayContexts[udid] = nil
                 let session = try session(for: udid)
                 let started = try await session.startCapture(fps: fps, scale: scale, bitrateKbps: bitrateKbps)
                 // A foldable streams its active panel, so pick it before the
@@ -223,16 +244,19 @@ public actor SimHelperRuntime {
                 }
 
             case let .touch(_, udid, phase, point):
+                if phase == .end { trees[udid] = nil }
                 try await session(for: udid).touch(phase: phase, point: point)
                 emit(.ok(id: id, payload: [:]))
 
             case let .multiTouch(_, udid, phase, first, second):
+                if phase == .end { trees[udid] = nil }
                 try await session(for: udid).multiTouch(phase: phase, first: first, second: second)
                 emit(.ok(id: id, payload: [:]))
 
             case let .swipe(_, udid, start, end, durationMs, checkEffect):
+                trees[udid] = nil
                 let session = try session(for: udid)
-                let before = checkEffect ? await session.inputFrameHash() : nil
+                let beforeStamp = await prepareInputSession(session, udid: udid, needStamp: checkEffect)
                 let result = try await session.swipe(start: start, end: end, durationMs: durationMs)
                 var payload: [String: Any] = [
                     "swiped": true,
@@ -240,36 +264,54 @@ public actor SimHelperRuntime {
                     "dispatchMs": result.dispatchMs,
                     "droppedMoves": result.droppedMoves,
                 ]
-                if let before {
-                    let effect = await pollEffect(session: session, before: before, budgetMs: InputEffectPoller.defaultBudgetMs, settleMs: InputEffectPoller.defaultSwipeSettleMs)
+                if let before = beforeStamp?.hash {
+                    let effect = await pollEffect(
+                        session: session,
+                        before: before,
+                        budgetMs: InputEffectPoller.defaultBudgetMs,
+                        settleMs: InputEffectPoller.defaultSwipeSettleMs,
+                        adaptiveSettleMs: InputEffectPoller.defaultAdaptiveSwipeMinSettleMs
+                    )
                     payload["changed"] = effect.changed
+                    payload["elapsedMs"] = effect.elapsedMs
                 }
                 emit(.ok(id: id, payload: payload))
 
             case let .touchPath(_, udid, points, space, durationMs, checkEffect):
+                trees[udid] = nil
                 let session = try session(for: udid)
-                let before = checkEffect ? await session.inputFrameHash() : nil
+                let beforeStamp = await prepareInputSession(session, udid: udid, needStamp: checkEffect)
                 let result = try await session.touchPath(points: points, space: space, durationMs: durationMs)
                 var payload: [String: Any] = [
                     "points": result.pointCount,
                     "dispatchMs": result.dispatchMs,
                     "droppedMoves": result.droppedMoves,
                 ]
-                if let before {
-                    let effect = await pollEffect(session: session, before: before, budgetMs: InputEffectPoller.defaultBudgetMs, settleMs: InputEffectPoller.defaultSwipeSettleMs)
+                if let before = beforeStamp?.hash {
+                    let effect = await pollEffect(
+                        session: session,
+                        before: before,
+                        budgetMs: InputEffectPoller.defaultBudgetMs,
+                        settleMs: InputEffectPoller.defaultSwipeSettleMs,
+                        adaptiveSettleMs: InputEffectPoller.defaultAdaptiveSwipeMinSettleMs
+                    )
                     payload["changed"] = effect.changed
+                    payload["elapsedMs"] = effect.elapsedMs
                 }
                 emit(.ok(id: id, payload: payload))
 
             case let .button(_, udid, name):
+                trees[udid] = nil
                 try await session(for: udid).button(name)
                 emit(.ok(id: id, payload: [:]))
 
             case let .key(_, udid, phase, usage):
+                if phase == .up { trees[udid] = nil }
                 try await session(for: udid).key(phase: phase, usage: usage)
                 emit(.ok(id: id, payload: [:]))
 
             case let .type(_, udid, text, paceMs):
+                trees[udid] = nil
                 let unsupported = try await session(for: udid).type(text: text, paceMs: paceMs)
                 emit(.ok(id: id, payload: [
                     "typed": text.count - unsupported.count,
@@ -277,18 +319,27 @@ public actor SimHelperRuntime {
                 ]))
 
             case let .scroll(_, udid, deltaX, deltaY, anchor, space, checkEffect):
+                trees[udid] = nil
                 let session = try session(for: udid)
-                let before = checkEffect ? await session.inputFrameHash() : nil
+                let beforeStamp = await prepareInputSession(session, udid: udid, needStamp: checkEffect)
                 try await session.scroll(deltaX: deltaX, deltaY: deltaY, anchor: anchor, space: space)
-                var payload: [String: Any] = [:]
-                if let before {
-                    let effect = await pollEffect(session: session, before: before, budgetMs: InputEffectPoller.defaultBudgetMs, settleMs: InputEffectPoller.defaultSwipeSettleMs)
+                var payload: [String: Any] = ["scrolled": true]
+                if let before = beforeStamp?.hash {
+                    let effect = await pollEffect(
+                        session: session,
+                        before: before,
+                        budgetMs: InputEffectPoller.defaultBudgetMs,
+                        settleMs: InputEffectPoller.defaultSwipeSettleMs,
+                        adaptiveSettleMs: InputEffectPoller.defaultAdaptiveSwipeMinSettleMs
+                    )
                     payload["changed"] = effect.changed
+                    payload["elapsedMs"] = effect.elapsedMs
                 }
                 emit(.ok(id: id, payload: payload))
 
             case let .orientation(_, udid, value):
                 trees[udid] = nil
+                displayContexts[udid] = nil
                 // A foldable turns through CoreDevice; everything else keeps
                 // the GSEvent path.
                 let applied: Bool
@@ -305,6 +356,8 @@ public actor SimHelperRuntime {
                 emit(.ok(id: id, payload: ["applied": applied]))
 
             case let .posture(_, udid, pose, angle):
+                trees[udid] = nil
+                displayContexts[udid] = nil
                 let applied = await DevicePosture.apply(udid: udid, pose: pose, angle: angle)
                 // Reported, not thrown: "this device has no hinge" is a state.
                 emit(.ok(id: id, payload: ["applied": applied]))
@@ -312,6 +365,11 @@ public actor SimHelperRuntime {
 
             case let .postureGet(_, udid):
                 let state = await DevicePosture.read(udid: udid)
+                displayContexts[udid] = CachedDisplayContext(
+                    isFoldable: state.supported,
+                    displays: state.displays,
+                    captured: .now
+                )
                 emit(.ok(id: id, payload: state.payload))
                 if state.supported { await watchPostureIfStreaming(udid: udid) }
 
@@ -328,44 +386,162 @@ public actor SimHelperRuntime {
                     if let finalHash = effect.finalHash {
                         payload["hash"] = String(finalHash)
                         payload["changed"] = effect.changed
+                        payload["elapsedMs"] = effect.elapsedMs
                     }
-                } else if let hash = await session.inputFrameHash() {
-                    payload["hash"] = String(hash)
+                } else if let stamp = await session.currentFrameStamp() {
+                    payload["hash"] = String(stamp.hash)
+                    payload["frameSeq"] = stamp.frameSeq
+                }
+                emit(.ok(id: id, payload: payload))
+
+            case let .tap(_, udid, point, checkEffect):
+                trees[udid] = nil
+                let session = try session(for: udid)
+                let beforeStamp = await prepareInputSession(session, udid: udid, needStamp: checkEffect)
+                try await session.touch(phase: .begin, point: point)
+                try await session.touch(phase: .end, point: point)
+                var payload: [String: Any] = ["tapped": true]
+                if let before = beforeStamp?.hash {
+                    let effect = await pollEffect(
+                        session: session,
+                        before: before,
+                        budgetMs: InputEffectPoller.defaultBudgetMs,
+                        settleMs: 0,
+                        adaptiveSettleMs: InputEffectPoller.defaultTapMinSettleMs,
+                        allowActiveTransitionExit: true
+                    )
+                    payload["changed"] = effect.changed
+                    payload["elapsedMs"] = effect.elapsedMs
+                    if let finalHash = effect.finalHash { payload["hash"] = String(finalHash) }
+                }
+                if let stamp = await session.currentFrameStamp() {
+                    payload["frameSeq"] = stamp.frameSeq
                 }
                 emit(.ok(id: id, payload: payload))
 
             case let .checkedTap(_, udid, point):
+                trees[udid] = nil
                 let session = try session(for: udid)
-                let before = await session.inputFrameHash()
+                let beforeStamp = await prepareInputSession(session, udid: udid, needStamp: true)
                 try await session.touch(phase: .begin, point: point)
                 try await session.touch(phase: .end, point: point)
-                // Never replay input when there is no stream. Observe the
-                // first changed frame within the 400ms budget, allowing for a
-                // delayed navigation.
-                var payload: [String: Any] = [:]
-                if let before {
-                    let effect = await pollEffect(session: session, before: before, budgetMs: InputEffectPoller.defaultBudgetMs, settleMs: 0)
+                // Adaptive early-exit settle: exits as soon as 2 consecutive
+                // post-change frames stabilize (~50–100 ms for snappy taps) or
+                // 3 distinct post-change frames confirm an active push animation,
+                // while still allowing up to 400 ms for delayed transitions.
+                var payload: [String: Any] = ["tapped": true]
+                if let before = beforeStamp?.hash {
+                    let effect = await pollEffect(
+                        session: session,
+                        before: before,
+                        budgetMs: InputEffectPoller.defaultBudgetMs,
+                        settleMs: 0,
+                        adaptiveSettleMs: InputEffectPoller.defaultTapMinSettleMs,
+                        allowActiveTransitionExit: true
+                    )
                     payload["changed"] = effect.changed
+                    payload["elapsedMs"] = effect.elapsedMs
+                    if let finalHash = effect.finalHash { payload["hash"] = String(finalHash) }
                 }
+                if let stamp = await session.currentFrameStamp() {
+                    payload["frameSeq"] = stamp.frameSeq
+                }
+                emit(.ok(id: id, payload: payload))
+
+            case let .settle(_, udid, quietMs, timeoutMs, waitForChange):
+                let session = try session(for: udid)
+                let ctx = await displayContext(udid: udid)
+                let activeScreenID = ctx.isFoldable ? ctx.displays.first(where: \.active)?.screenID : nil
+                let clock = ContinuousClock()
+                let origin = clock.now
+                let result = await FrameSettler.waitForSettle(
+                    quietMs: quietMs,
+                    timeoutMs: timeoutMs,
+                    waitForChange: waitForChange,
+                    pollIntervalMs: FrameSettler.defaultPollIntervalMs,
+                    nowMs: {
+                        let d = origin.duration(to: clock.now)
+                        return Double(d.components.seconds) * 1_000.0 + Double(d.components.attoseconds) / 1e15
+                    },
+                    sleepMs: { ms in
+                        try await Task.sleep(for: .milliseconds(ms))
+                    },
+                    readStamp: {
+                        guard let stamp = await session.currentFrameStamp(preferredScreenID: activeScreenID) else { return nil }
+                        return FrameStampSample(hash: stamp.hash, frameSeq: stamp.frameSeq)
+                    }
+                )
+                var payload: [String: Any] = [
+                    "settled": result.settled,
+                    "changed": result.changed,
+                    "elapsedMs": result.elapsedMs,
+                    "changes": result.changes,
+                    "quietMs": result.quietMs,
+                ]
+                if let hash = result.hash { payload["hash"] = String(hash) }
+                if let seq = result.frameSeq { payload["frameSeq"] = seq }
+                emit(.ok(id: id, payload: payload))
+
+            case let .watchFrame(_, udid, sinceHash, sinceSeq, timeoutMs, settleMs):
+                let session = try session(for: udid)
+                let ctx = await displayContext(udid: udid)
+                let activeScreenID = ctx.isFoldable ? ctx.displays.first(where: \.active)?.screenID : nil
+                let clock = ContinuousClock()
+                let origin = clock.now
+                let result = await FrameSettler.waitForChange(
+                    sinceHash: sinceHash,
+                    sinceSeq: sinceSeq,
+                    timeoutMs: timeoutMs,
+                    settleMs: settleMs,
+                    pollIntervalMs: FrameSettler.defaultPollIntervalMs,
+                    nowMs: {
+                        let d = origin.duration(to: clock.now)
+                        return Double(d.components.seconds) * 1_000.0 + Double(d.components.attoseconds) / 1e15
+                    },
+                    sleepMs: { ms in
+                        try await Task.sleep(for: .milliseconds(ms))
+                    },
+                    readStamp: {
+                        guard let stamp = await session.currentFrameStamp(preferredScreenID: activeScreenID) else { return nil }
+                        return FrameStampSample(hash: stamp.hash, frameSeq: stamp.frameSeq)
+                    }
+                )
+                var payload: [String: Any] = [
+                    "changed": result.changed,
+                    "settled": result.settled,
+                    "elapsedMs": result.elapsedMs,
+                ]
+                if let hash = result.hash { payload["hash"] = String(hash) }
+                if let seq = result.frameSeq { payload["frameSeq"] = seq }
                 emit(.ok(id: id, payload: payload))
 
             case let .axDescribe(_, udid), let .axFind(_, udid, _):
                 let query: [String: String]?
                 if case let .axFind(_, _, criteria) = command { query = criteria } else { query = nil }
-                // Match pixels before doing even the CoreDevice display lookups.
-                // Only rigid devices cache. Limit reuse for AX-only changes.
-                let stamp = await sessions[udid]?.frameStamp()
-                if let cached = trees[udid], cached.hash == stamp?.hash,
+                let ctx = await displayContext(udid: udid)
+                let display = Self.accessibilityDisplay(from: ctx)
+                let activeScreenID = ctx.isFoldable ? display.id : nil
+                // Read persistent IOSurface stamp (works both with live stream AND headless!)
+                // before doing the AX tree walk, so repeated reads on unchanged pixels
+                // return in ~2–4 ms on BOTH rigid and foldable devices.
+                let activeSession = try? session(for: udid)
+                let stamp = await activeSession?.currentFrameStamp(preferredScreenID: activeScreenID)
+                if let stamp, let cached = trees[udid],
+                   cached.hash == stamp.hash,
+                   cached.surface == stamp.surface,
+                   cached.width == stamp.width,
+                   cached.height == stamp.height,
+                   cached.screenID == stamp.screenID,
+                   cached.orientation == display.orientation,
                    cached.query == nil || cached.query == query,
-                   ContinuousClock.now - cached.captured < .seconds(1) {
+                   ContinuousClock.now - cached.captured < Self.treeCacheTTL {
                     emit(.ok(id: id, payload: cached.payload))
                     return
                 }
                 trees[udid] = nil
-                let display = await DevicePosture.accessibilityDisplay(udid: udid)
                 let metrics = await displayMetrics(udid)
                 let displaySize = metrics.map { CGSize(width: $0.pointWidth, height: $0.pointHeight) }
-                let screenTurn = await rigidScreenTurn(udid, displaySize: displaySize)
+                let screenTurn = Self.rigidScreenTurn(from: ctx, displaySize: displaySize)
                 let description = try await offMainThread {
                     SimFrameworks.load()
                     return try AccessibilityBridge.shared.describeUI(
@@ -386,24 +562,59 @@ public actor SimHelperRuntime {
                     "limits": AccessibilityBridge.limits,
                     "unplaced": description.unplaced,
                 ]
-                // Rigid devices have a known screen plane even without a
-                // stream. A foldable may have switched panels since capture.
+                if let stamp {
+                    payload["frameSeq"] = stamp.frameSeq
+                    payload["frameHash"] = String(stamp.hash)
+                }
+                // Populate screen geometry for BOTH rigid and foldable devices so
+                // `apple snapshot` never triggers a fallback `simctl io screenshot`
+                // just to learn screen dimensions.
+                let resolvedScreen: (width: Double, height: Double, scale: Double)?
                 if let size = screenTurn?.screen, let metrics, metrics.scale > 0 {
-                    payload["pointWidth"] = size.width
-                    payload["pointHeight"] = size.height
-                    payload["scale"] = metrics.scale
+                    resolvedScreen = (Double(size.width), Double(size.height), metrics.scale)
+                } else if let metrics, metrics.scale > 0 {
+                    if let stamp, stamp.width > 0, stamp.height > 0 {
+                        let rawW = Double(stamp.width) / metrics.scale
+                        let rawH = Double(stamp.height) / metrics.scale
+                        let turns = Self.rotationTurns(orientation: display.orientation, width: stamp.width, height: stamp.height)
+                        let w = turns % 2 == 1 ? rawH : rawW
+                        let h = turns % 2 == 1 ? rawW : rawH
+                        resolvedScreen = (w, h, metrics.scale)
+                    } else if metrics.pointWidth > 0, metrics.pointHeight > 0 {
+                        resolvedScreen = (metrics.pointWidth, metrics.pointHeight, metrics.scale)
+                    } else {
+                        resolvedScreen = nil
+                    }
+                } else {
+                    resolvedScreen = nil
+                }
+                if let screen = resolvedScreen {
+                    payload["pointWidth"] = screen.width
+                    payload["pointHeight"] = screen.height
+                    payload["scale"] = screen.scale
                     // A walk across a transition belongs to neither frame.
                     if let stamp, description.populated, description.truncatedBy.isEmpty,
-                       !description.unplaced, await sessions[udid]?.frameStamp() == stamp {
-                        trees[udid] = CachedTree(hash: stamp.hash, query: query, payload: payload)
+                       !description.unplaced,
+                       await activeSession?.currentFrameStamp(preferredScreenID: activeScreenID) == stamp {
+                        trees[udid] = CachedTree(
+                            hash: stamp.hash,
+                            surface: stamp.surface,
+                            width: stamp.width,
+                            height: stamp.height,
+                            screenID: stamp.screenID,
+                            orientation: display.orientation,
+                            query: query,
+                            payload: payload
+                        )
                     }
                 }
                 emit(.ok(id: id, payload: payload))
 
             case let .axHit(_, udid, x, y):
-                let display = await DevicePosture.accessibilityDisplay(udid: udid)
+                let ctx = await displayContext(udid: udid)
+                let display = Self.accessibilityDisplay(from: ctx)
                 let displaySize = await displayPointSize(udid)
-                let screenTurn = await rigidScreenTurn(udid, displaySize: displaySize)
+                let screenTurn = Self.rigidScreenTurn(from: ctx, displaySize: displaySize)
                 let json = try await offMainThread {
                     SimFrameworks.load()
                     return try AccessibilityBridge.shared.describeElement(
@@ -424,9 +635,10 @@ public actor SimHelperRuntime {
                 ]))
 
             case let .axFocused(_, udid):
-                let display = await DevicePosture.accessibilityDisplay(udid: udid)
+                let ctx = await displayContext(udid: udid)
+                let display = Self.accessibilityDisplay(from: ctx)
                 let displaySize = await displayPointSize(udid)
-                let screenTurn = await rigidScreenTurn(udid, displaySize: displaySize)
+                let screenTurn = Self.rigidScreenTurn(from: ctx, displaySize: displaySize)
                 let focus = try await offMainThread {
                     SimFrameworks.load()
                     return try AccessibilityBridge.shared.focusedElement(
@@ -448,16 +660,33 @@ public actor SimHelperRuntime {
                 }
                 emit(.ok(id: id, payload: ["app": info]))
 
-            case let .screenshot(_, udid, path):
-                let size = try await session(for: udid).screenshot(path: path)
-                // The stream is in framebuffer coordinates. Preview callers
-                // need interface-oriented pixels to match accessibility.
-                let turn = await rigidScreenTurn(udid, displaySize: CGSize(width: size.width, height: size.height))
+            case let .screenshot(_, udid, path, ifUnchangedHash, ifUnchangedSeq):
+                let session = try session(for: udid)
+                let ctx = await displayContext(udid: udid)
+                let liveDisplay = ctx.displays.first(where: \.active)
+                    ?? ctx.displays.first(where: { $0.screenID == 1 })
+                    ?? ctx.displays.first
+                let preferredScreenID = ctx.isFoldable ? liveDisplay?.screenID : nil
+                let stampBefore = await session.currentFrameStamp(preferredScreenID: preferredScreenID)
+                let sessionMetrics = await session.metrics
+                let rawWidth = stampBefore?.width ?? sessionMetrics.pixelWidth
+                let rawHeight = stampBefore?.height ?? sessionMetrics.pixelHeight
+                let turns = Self.rotationTurns(orientation: liveDisplay?.orientation, width: rawWidth, height: rawHeight)
+                let capture = try await session.screenshot(
+                    path: path,
+                    ifUnchangedHash: ifUnchangedHash,
+                    ifUnchangedSeq: ifUnchangedSeq,
+                    preferredScreenID: preferredScreenID,
+                    rotationTurns: turns
+                )
                 emit(.ok(id: id, payload: [
-                    "screenAligned": turn?.isTurned == false,
+                    "screenAligned": true,
+                    "unchanged": capture.unchanged,
                     "path": path,
-                    "width": size.width,
-                    "height": size.height,
+                    "width": capture.width,
+                    "height": capture.height,
+                    "frameSeq": capture.frameSeq,
+                    "hash": String(capture.hash),
                 ]))
 
             case let .recordStart(_, udid, path, overlays, fps, accentColor, idleCompression):
@@ -526,14 +755,42 @@ public actor SimHelperRuntime {
     /// list), for the accessibility reads, which hit-test in the framebuffer's
     /// points and get SpringBoard's frames in them. Nil for a foldable (its
     /// panels keep their own path) or when the size is unknown.
-    private func rigidScreenTurn(_ udid: String, displaySize: CGSize?) async -> ScreenTurn? {
-        guard let size = displaySize, size.width > 1, size.height > 1 else { return nil }
-        if await CoreDeviceBridge.shared.supportsHingeAngle(udid: udid) { return nil }
+    /// Cached CoreDevice display & hinge lookup (500 ms TTL, invalidated on
+    /// orientation/posture/reset) so `ax-describe`, `ax-find`, `ax-hit`, and
+    /// `screenshot` share ONE CoreDevice XPC read instead of two per command.
+    private func displayContext(udid: String) async -> CachedDisplayContext {
+        if let cached = displayContexts[udid], ContinuousClock.now - cached.captured < Self.displayContextTTL {
+            return cached
+        }
+        let isFoldable = await CoreDeviceBridge.shared.supportsHingeAngle(udid: udid)
+        let displays = await DevicePosture.displays(udid: udid)
+        let fresh = CachedDisplayContext(isFoldable: isFoldable, displays: displays, captured: .now)
+        displayContexts[udid] = fresh
+        return fresh
+    }
+
+    private static func accessibilityDisplay(from ctx: CachedDisplayContext) -> (id: UInt32, orientation: String?) {
+        guard ctx.isFoldable, let live = ctx.displays.first(where: \.active) else { return (0, nil) }
+        return (live.screenID, live.orientation)
+    }
+
+    private static func rigidScreenTurn(from ctx: CachedDisplayContext, displaySize: CGSize?) -> ScreenTurn? {
+        guard !ctx.isFoldable, let size = displaySize, size.width > 1, size.height > 1 else { return nil }
         // A frame that already arrives wide has been turned for us.
         if size.width > size.height { return ScreenTurn(turns: 0, frame: size) }
-        let displays = await DevicePosture.displays(udid: udid)
-        let live = displays.first(where: \.active) ?? displays.first(where: { $0.screenID == 1 }) ?? displays.first
+        let live = ctx.displays.first(where: \.active) ?? ctx.displays.first(where: { $0.screenID == 1 }) ?? ctx.displays.first
         return ScreenTurn(orientation: live?.orientation, frame: size)
+    }
+
+    private static func rotationTurns(orientation: String?, width: Int, height: Int) -> Int {
+        // A framebuffer that already arrives wide has been turned for us.
+        if width > height { return 0 }
+        switch orientation?.replacingOccurrences(of: "-", with: "_") {
+        case "landscape_left": return 1
+        case "landscape_right": return 3
+        case "portrait_upside_down": return 2
+        default: return 0
+        }
     }
 
     /// Each device's screen in points, from its device type (which never
@@ -574,11 +831,33 @@ public actor SimHelperRuntime {
         }
     }
 
+    /// Hint the session with cached display context + live IOSurface size so
+    /// headless gestures on foldables never spawn `xcrun simctl io enumerate`
+    /// or repeat CoreDevice display XPC lookups.
+    private func prepareInputSession(_ session: DeviceSession, udid: String, needStamp: Bool) async -> FrameCapture.FrameStamp? {
+        let ctx = await displayContext(udid: udid)
+        let live = ctx.displays.first(where: \.active)
+            ?? ctx.displays.first(where: { $0.screenID == 1 })
+            ?? ctx.displays.first
+        let preferredScreenID = ctx.isFoldable ? live?.screenID : nil
+        let stamp = (needStamp || ctx.isFoldable) ? await session.currentFrameStamp(preferredScreenID: preferredScreenID) : nil
+        await session.hintActiveDisplay(
+            screenID: preferredScreenID,
+            orientation: live?.orientation,
+            pixelWidth: stamp?.width,
+            pixelHeight: stamp?.height
+        )
+        return needStamp ? stamp : nil
+    }
+
     private func pollEffect(
         session: DeviceSession,
         before: Int,
         budgetMs: Int,
-        settleMs: Int
+        settleMs: Int,
+        adaptiveSettleMs: Int? = nil,
+        minStableFrames: Int = InputEffectPoller.defaultMinStableFrames,
+        allowActiveTransitionExit: Bool = false
     ) async -> InputEffectCheck {
         let clock = ContinuousClock()
         let origin = clock.now
@@ -587,6 +866,9 @@ public actor SimHelperRuntime {
             budgetMs: budgetMs,
             settleMs: settleMs,
             pollIntervalMs: InputEffectPoller.defaultPollIntervalMs,
+            adaptiveSettleMs: adaptiveSettleMs,
+            minStableFrames: minStableFrames,
+            allowActiveTransitionExit: allowActiveTransitionExit,
             nowMs: {
                 let d = origin.duration(to: clock.now)
                 return Double(d.components.seconds) * 1_000.0 + Double(d.components.attoseconds) / 1e15

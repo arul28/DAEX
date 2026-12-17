@@ -121,7 +121,10 @@ public enum SimHelperCommand: Equatable, Sendable {
     case axDescribe(id: String, udid: String)
     case axFind(id: String, udid: String, query: [String: String])
     case inputFrame(id: String, udid: String, before: String?, timeoutMs: Int? = nil, settleMs: Int? = nil)
+    case tap(id: String, udid: String, point: DevicePoint, checkEffect: Bool = true)
     case checkedTap(id: String, udid: String, point: DevicePoint)
+    case settle(id: String, udid: String, quietMs: Int, timeoutMs: Int, waitForChange: Bool)
+    case watchFrame(id: String, udid: String, sinceHash: Int?, sinceSeq: UInt64?, timeoutMs: Int, settleMs: Int)
     /// The one element at a point (screen space, the tree's own points) and
     /// its children: a cheap re-read of a field after typing, no tree walk and
     /// no grid probe.
@@ -129,7 +132,7 @@ public enum SimHelperCommand: Equatable, Sendable {
     /// The element with keyboard focus in the frontmost app, or none.
     case axFocused(id: String, udid: String)
     case axFrontmost(id: String, udid: String)
-    case screenshot(id: String, udid: String, path: String)
+    case screenshot(id: String, udid: String, path: String, ifUnchangedHash: Int? = nil, ifUnchangedSeq: UInt64? = nil)
     case recordStart(
         id: String,
         udid: String,
@@ -167,11 +170,14 @@ public enum SimHelperCommand: Equatable, Sendable {
         case let .posture(id, _, _, _): return id
         case let .postureGet(id, _): return id
         case let .inputFrame(id, _, _, _, _): return id
+        case let .tap(id, _, _, _): return id
+        case let .settle(id, _, _, _, _): return id
+        case let .watchFrame(id, _, _, _, _, _): return id
         case let .axDescribe(id, _), let .axFind(id, _, _), let .checkedTap(id, _, _): return id
         case let .axHit(id, _, _, _): return id
         case let .axFocused(id, _): return id
         case let .axFrontmost(id, _): return id
-        case let .screenshot(id, _, _): return id
+        case let .screenshot(id, _, _, _, _): return id
         case let .recordStart(id, _, _, _, _, _, _): return id
         case let .recordStop(id, _): return id
         case let .overlayTap(id, _, _): return id
@@ -199,11 +205,14 @@ public enum SimHelperCommand: Equatable, Sendable {
         case let .posture(_, udid, _, _): return udid
         case let .postureGet(_, udid): return udid
         case let .inputFrame(_, udid, _, _, _): return udid
+        case let .tap(_, udid, _, _): return udid
+        case let .settle(_, udid, _, _, _): return udid
+        case let .watchFrame(_, udid, _, _, _, _): return udid
         case let .axDescribe(_, udid), let .axFind(_, udid, _), let .checkedTap(_, udid, _): return udid
         case let .axHit(_, udid, _, _): return udid
         case let .axFocused(_, udid): return udid
         case let .axFrontmost(_, udid): return udid
-        case let .screenshot(_, udid, _): return udid
+        case let .screenshot(_, udid, _, _, _): return udid
         case let .recordStart(_, udid, _, _, _, _, _): return udid
         case let .recordStop(_, udid): return udid
         case let .overlayTap(_, udid, _): return udid
@@ -475,8 +484,40 @@ public enum SimHelperCommandParser {
                     timeoutMs: timeoutMs,
                     settleMs: settleMs
                 ))
+            case "tap":
+                let checkEffect = (dictionary["checkEffect"] as? NSNumber)?.boolValue ?? true
+                return .success(.tap(id: id, udid: try requireUdid(), point: try requirePoint("x", "y"), checkEffect: checkEffect))
+
             case "checked-tap":
                 return .success(.checkedTap(id: id, udid: try requireUdid(), point: try requirePoint("x", "y")))
+
+            case "settle":
+                let udid = try requireUdid()
+                let quietMs = Int((number("quietMs") ?? Double(FrameSettler.defaultQuietMs)).rounded())
+                let timeoutMs = Int((number("timeoutMs") ?? Double(FrameSettler.defaultTimeoutMs)).rounded())
+                let waitForChange = (dictionary["waitForChange"] as? NSNumber)?.boolValue ?? false
+                return .success(.settle(
+                    id: id,
+                    udid: udid,
+                    quietMs: max(FrameSettler.minQuietMs, min(FrameSettler.maxQuietMs, quietMs)),
+                    timeoutMs: max(FrameSettler.minTimeoutMs, min(FrameSettler.maxTimeoutMs, timeoutMs)),
+                    waitForChange: waitForChange
+                ))
+
+            case "watch-frame":
+                let udid = try requireUdid()
+                let sinceHash = (dictionary["sinceHash"] as? String).flatMap { Int($0) }
+                let sinceSeq = number("sinceSeq").flatMap { $0.isFinite && $0 >= 0 ? UInt64($0.rounded()) : nil }
+                let timeoutMs = Int((number("timeoutMs") ?? Double(FrameSettler.defaultTimeoutMs)).rounded())
+                let settleMs = Int((number("settleMs") ?? 0).rounded())
+                return .success(.watchFrame(
+                    id: id,
+                    udid: udid,
+                    sinceHash: sinceHash,
+                    sinceSeq: sinceSeq,
+                    timeoutMs: max(FrameSettler.minTimeoutMs, min(FrameSettler.maxTimeoutMs, timeoutMs)),
+                    settleMs: max(0, min(FrameSettler.maxQuietMs, settleMs))
+                ))
 
             case "ax-find":
                 guard let query = dictionary["query"] as? [String: String], !query.isEmpty,
@@ -504,7 +545,15 @@ public enum SimHelperCommandParser {
                 guard let path = dictionary["path"] as? String, !path.isEmpty else {
                     throw Invalid.message("`path` is required for screenshot.")
                 }
-                return .success(.screenshot(id: id, udid: udid, path: path))
+                let ifUnchangedHash = (dictionary["ifUnchangedHash"] as? String).flatMap { Int($0) }
+                let ifUnchangedSeq = number("ifUnchangedSeq").flatMap { $0.isFinite && $0 > 0 ? UInt64($0.rounded()) : nil }
+                return .success(.screenshot(
+                    id: id,
+                    udid: udid,
+                    path: path,
+                    ifUnchangedHash: ifUnchangedHash,
+                    ifUnchangedSeq: ifUnchangedSeq
+                ))
 
             case "record-start":
                 let udid = try requireUdid()

@@ -514,12 +514,21 @@ final class AccessibilitySearch {
 
     let query: [String: String]
     var found = false
+    var foundExactIdentifier = false
     var remainingScan: Int
     var extraMatches: [[String: Any]] = []
 
     init(_ query: [String: String], maxScan: Int = AccessibilityBridge.maxSearchScanElements) {
         self.query = query
         self.remainingScan = maxScan
+    }
+
+    /// True when the query explicitly requested an `identifier` and this node
+    /// matches it (and any accompanying type/label/text criteria).
+    func matchesExactIdentifier(_ node: [String: Any]) -> Bool {
+        guard let wantedId = query["identifier"], !wantedId.isEmpty else { return false }
+        guard read(node, "AXUniqueId") == wantedId else { return false }
+        return matchesAnyRole(node)
     }
 
     private func read(_ node: [String: Any], _ key: String) -> String {
