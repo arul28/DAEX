@@ -184,6 +184,8 @@ export const retainedKey = (sessionId: string, machine: string) => `${sessionId}
 const activeConnections = new Set<VoiceConnection>();
 /** Pending async startup attempts (mic acquired / minting / connecting) cancelled on sleep or pagehide. */
 const pendingStartupCancels = new Set<() => void>();
+/** Deferred DAEX usage/revoke settlements waiting on the 400ms completion drain; flushed synchronously on `pagehide`. */
+const pendingDeferredSettlements = new Set<() => void>();
 
 export function registerPendingVoiceAttempt(cancel: () => void): () => void {
   pendingStartupCancels.add(cancel);
@@ -346,8 +348,14 @@ export function closeConnection(
     if (deferDaexSettlement && capturedMedia.kind === "daex") {
       // Wait briefly (~400ms max) for `connection.complete()` to deliver final
       // `interaction.completed` token counters before settling `/voice/usage`
-      // and revoking the ephemeral token. Mic tracks stop synchronously inside `close()`.
-      void capturedMedia.handle.close().catch(() => {}).finally(() => {
+      // and revoking the ephemeral token. Mic tracks stop synchronously inside
+      // `close()`, and `pendingDeferredSettlements` ensures `pagehide` flushes
+      // synchronously if the window reloads during the grace window.
+      let settled = false;
+      const flushSettlement = () => {
+        if (settled) return;
+        settled = true;
+        pendingDeferredSettlements.delete(flushSettlement);
         settleDaexUsageAndRevoke(
           connection,
           capturedMedia,
@@ -355,7 +363,9 @@ export function closeConnection(
           durationSeconds,
           endReason,
         );
-      });
+      };
+      pendingDeferredSettlements.add(flushSettlement);
+      void capturedMedia.handle.close().catch(() => {}).finally(flushSettlement);
     } else {
       releaseMedia(capturedMedia);
     }
@@ -637,6 +647,9 @@ export function executeVoiceUiAction(
 if (typeof window !== "undefined") {
   window.addEventListener("pagehide", () => {
     cancelAllPendingAttempts();
+    for (const flush of [...pendingDeferredSettlements]) {
+      try { flush(); } catch { /* ignore */ }
+    }
     for (const conn of [...activeConnections, ...retainedInWindowCalls.values()]) {
       closeConnection(conn, true, "user", null, false, true);
     }

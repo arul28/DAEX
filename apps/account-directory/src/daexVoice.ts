@@ -69,11 +69,14 @@ const MAX_TOKEN_COUNT = 50_000_000;
 // exhaust the shared fleet cap.
 const MAX_MICROS_PER_SECOND = 15_000;
 const MIN_SESSION_COST_CEILING_MICROS = 50_000;
-// Bounded per-call spend reservation held at admission ($0.25) so concurrent
-// calls near the daily spend threshold cannot overshoot before settlement.
-// Reconciled against settled spend in `POST /voice/usage` and released on mint
-// failure.
+// Bounded per-call spend hold at admission ($0.25), tracked separately from
+// settled `estimated_cost_micros` in `voice_usage_days.reserved_cost_micros`.
+// Daily USD limits (`DAEX_VOICE_DAILY_*_CAP_USD`) act as admission thresholds
+// (settled spend is recorded truthfully once a live call ends, and blocks new
+// calls once `estimated + reserved + hold > threshold`). Abandoned holds older
+// than the 30m token TTL + 5m grace are released automatically by cron.
 const DEFAULT_RESERVED_CALL_SPEND_MICROS = 250_000;
+const EXPIRED_HOLD_MS = (DAEX_VOICE_AUTH_TOKEN_TTL_SECONDS + 5 * 60) * 1000;
 const SESSION_RETENTION_MS = 2 * 24 * 60 * 60 * 1000;
 
 /** Fleet-wide aggregate row in `voice_usage_days`; Clerk user ids never collide with this. */
@@ -236,15 +239,16 @@ function capsOf(env: DaexVoiceEnv) {
   };
 }
 
-type DayUsageRow = { calls: number; estimated_cost_micros: number };
+type DayUsageRow = { calls: number; estimated_cost_micros: number; reserved_cost_micros: number };
 
 async function readDayUsage(env: DaexVoiceEnv, day: string, row: string): Promise<DayUsageRow> {
   const result = await env.DB.prepare(
-    "select calls, estimated_cost_micros from voice_usage_days where day = ? and user_id = ?",
+    "select calls, estimated_cost_micros, reserved_cost_micros from voice_usage_days where day = ? and user_id = ?",
   ).bind(day, row).first<DayUsageRow>();
   return {
     calls: Number(result?.calls ?? 0) || 0,
     estimated_cost_micros: Number(result?.estimated_cost_micros ?? 0) || 0,
+    reserved_cost_micros: Number(result?.reserved_cost_micros ?? 0) || 0,
   };
 }
 
@@ -263,21 +267,21 @@ async function claimCallSlot(
   const result = await env.DB.prepare(
     reserve > 0
       ? `
-        insert into voice_usage_days (day, user_id, calls, estimated_cost_micros, updated_at)
+        insert into voice_usage_days (day, user_id, calls, reserved_cost_micros, updated_at)
         values (?, ?, 1, ?, ?)
         on conflict(day, user_id) do update set
           calls = calls + 1,
-          estimated_cost_micros = estimated_cost_micros + excluded.estimated_cost_micros,
+          reserved_cost_micros = reserved_cost_micros + excluded.reserved_cost_micros,
           updated_at = excluded.updated_at
-        where calls < ? and estimated_cost_micros + excluded.estimated_cost_micros <= ?
+        where calls < ? and estimated_cost_micros + reserved_cost_micros + excluded.reserved_cost_micros <= ?
       `
       : `
-        insert into voice_usage_days (day, user_id, calls, estimated_cost_micros, updated_at)
+        insert into voice_usage_days (day, user_id, calls, reserved_cost_micros, updated_at)
         values (?, ?, 1, 0, ?)
         on conflict(day, user_id) do update set
           calls = calls + 1,
           updated_at = excluded.updated_at
-        where calls < ? and estimated_cost_micros < ?
+        where calls < ? and estimated_cost_micros + reserved_cost_micros < ?
       `,
   ).bind(...(reserve > 0 ? [day, row, reserve, nowMs, callCap, spendCapMicros] : [day, row, nowMs, callCap, spendCapMicros])).run();
   return (result.meta?.changes ?? 0) === 1;
@@ -291,25 +295,28 @@ async function refundCallSlot(
   nowMs: number,
 ): Promise<void> {
   const reserve = Math.max(0, Math.floor(reservedMicros));
-  try {
-    await env.DB.prepare(
-      "update voice_usage_days set calls = max(0, calls - 1), estimated_cost_micros = max(0, estimated_cost_micros - ?), updated_at = ? where day = ? and user_id = ?",
-    ).bind(reserve, nowMs, day, row).run();
-  } catch (error) {
-    // Losing one slot is the safe direction, but report D1 degradation to Sentry.
-    Sentry.captureException(error, {
-      level: "warning",
-      fingerprint: ["daex_voice", "refund_slot_failed"],
-      tags: { "voice.route": "session" },
-    });
+  let lastError: unknown = null;
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    try {
+      await env.DB.prepare(
+        "update voice_usage_days set calls = max(0, calls - 1), reserved_cost_micros = max(0, reserved_cost_micros - ?), updated_at = ? where day = ? and user_id = ?",
+      ).bind(reserve, nowMs, day, row).run();
+      return;
+    } catch (error) {
+      lastError = error;
+    }
   }
+  Sentry.captureException(lastError, {
+    level: "warning",
+    fingerprint: ["daex_voice", "refund_slot_failed"],
+    tags: { "voice.route": "session" },
+  });
 }
 
 /**
- * Conditionally upserts usage and reconciles the session's spend reservation
- * (`costDeltaMicros = settledCostMicros - reservedCostMicros`) ONLY when the
- * target `voice_sessions` row is still unsettled inside the same D1 batch
- * transaction.
+ * Conditionally upserts settled usage and releases the session's admission hold
+ * ONLY when the target `voice_sessions` row is still unsettled inside the same
+ * atomic D1 batch transaction.
  */
 function prepareConditionalUsageStmt(
   env: DaexVoiceEnv,
@@ -319,17 +326,17 @@ function prepareConditionalUsageStmt(
   ownerUserId: string,
   usage: DaexVoiceUsagePayload,
   settledCostMicros: number,
-  costDeltaMicros: number,
   nowMs: number,
 ): D1PreparedStatement {
+  const settled = Math.max(0, Math.floor(settledCostMicros));
   return env.DB.prepare(`
     insert into voice_usage_days (
       day, user_id, calls, duration_seconds,
       input_audio_tokens, input_video_tokens, input_text_tokens,
       cached_input_tokens, output_audio_tokens, output_text_tokens,
-      estimated_cost_micros, updated_at
+      estimated_cost_micros, reserved_cost_micros, updated_at
     )
-    select ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?
+    select ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?
     where exists (
       select 1 from voice_sessions
       where interaction_id = ? and user_id = ? and settled_at is null
@@ -342,7 +349,14 @@ function prepareConditionalUsageStmt(
       cached_input_tokens = cached_input_tokens + excluded.cached_input_tokens,
       output_audio_tokens = output_audio_tokens + excluded.output_audio_tokens,
       output_text_tokens = output_text_tokens + excluded.output_text_tokens,
-      estimated_cost_micros = max(0, estimated_cost_micros + ?),
+      estimated_cost_micros = estimated_cost_micros + excluded.estimated_cost_micros,
+      reserved_cost_micros = max(
+        0,
+        reserved_cost_micros - coalesce(
+          (select reserved_cost_micros from voice_sessions where interaction_id = ? and user_id = ? and settled_at is null),
+          0
+        )
+      ),
       updated_at = excluded.updated_at
   `).bind(
     day,
@@ -354,11 +368,12 @@ function prepareConditionalUsageStmt(
     usage.cachedInputTokens,
     usage.outputAudioTokens,
     usage.outputTextTokens,
-    Math.max(0, settledCostMicros),
+    settled,
     nowMs,
     interactionId,
     ownerUserId,
-    costDeltaMicros,
+    interactionId,
+    ownerUserId,
   );
 }
 
@@ -530,8 +545,8 @@ export async function handleDaexVoiceRequest(
           || caps.fleetSpendCapMicros <= 0
           || userDay.calls >= caps.userCallCap
           || fleetDay.calls >= caps.fleetCallCap
-          || userDay.estimated_cost_micros + reservedMicros > caps.userSpendCapMicros
-          || fleetDay.estimated_cost_micros + reservedMicros > caps.fleetSpendCapMicros;
+          || userDay.estimated_cost_micros + userDay.reserved_cost_micros + reservedMicros > caps.userSpendCapMicros
+          || fleetDay.estimated_cost_micros + fleetDay.reserved_cost_micros + reservedMicros > caps.fleetSpendCapMicros;
       } catch (error) {
         Sentry.captureException(error, {
           level: "warning",
@@ -628,8 +643,6 @@ export async function handleDaexVoiceRequest(
       ? Math.min(perSessionCeiling, caps.userSpendCapMicros)
       : perSessionCeiling;
     const estimatedCostMicros = Math.min(rawEstimatedCostMicros, boundedCeiling);
-    const reservedMicros = Math.max(0, Number(sessionRow.reserved_cost_micros ?? 0) || 0);
-    const costDeltaMicros = estimatedCostMicros - reservedMicros;
     const settlementDay = sessionRow.day || day;
     usageForLog = { durationSeconds: usage.durationSeconds, estimatedCostMicros };
     analyticsSeedKey = `usage:${interactionId}`;
@@ -646,7 +659,6 @@ export async function handleDaexVoiceRequest(
           caller,
           usage,
           estimatedCostMicros,
-          costDeltaMicros,
           nowMs,
         ),
         prepareConditionalUsageStmt(
@@ -657,11 +669,10 @@ export async function handleDaexVoiceRequest(
           caller,
           usage,
           estimatedCostMicros,
-          costDeltaMicros,
           nowMs,
         ),
         env.DB.prepare(
-          "update voice_sessions set settled_at = ? where interaction_id = ? and user_id = ? and settled_at is null",
+          "update voice_sessions set settled_at = ?, reserved_cost_micros = 0 where interaction_id = ? and user_id = ? and settled_at is null",
         ).bind(nowMs, interactionId, caller),
       ]);
       if ((results[2]?.meta?.changes ?? 0) !== 1) {
@@ -737,16 +748,16 @@ export async function handleDaexVoiceRequest(
       readDayUsage(env, day, caller),
       readDayUsage(env, day, VOICE_FLEET_ROW),
     ]);
-    if (caps.userSpendCapMicros <= 0 || userUsage.estimated_cost_micros + reservedMicros > caps.userSpendCapMicros) {
+    if (caps.userSpendCapMicros <= 0 || userUsage.estimated_cost_micros + userUsage.reserved_cost_micros + reservedMicros > caps.userSpendCapMicros) {
       return finish(json({ error: DAEX_VOICE_ERRORS.safetyCap }, 429, { "retry-after": String(secondsUntilNextUtcDay(nowMs)) }), "user_spend_cap");
     }
-    if (caps.fleetSpendCapMicros <= 0 || fleetUsage.estimated_cost_micros + reservedMicros > caps.fleetSpendCapMicros) {
+    if (caps.fleetSpendCapMicros <= 0 || fleetUsage.estimated_cost_micros + fleetUsage.reserved_cost_micros + reservedMicros > caps.fleetSpendCapMicros) {
       return finish(json({ error: DAEX_VOICE_ERRORS.safetyCap }, 429, { "retry-after": String(secondsUntilNextUtcDay(nowMs)) }), "fleet_spend_cap");
     }
     const userOk = await claimCallSlot(env, day, caller, caps.userCallCap, caps.userSpendCapMicros, reservedMicros, nowMs);
     if (!userOk) {
       const latest = await readDayUsage(env, day, caller).catch(() => userUsage);
-      const capReason: VoiceReason = latest.estimated_cost_micros + reservedMicros > caps.userSpendCapMicros ? "user_spend_cap" : "user_call_cap";
+      const capReason: VoiceReason = latest.estimated_cost_micros + latest.reserved_cost_micros + reservedMicros > caps.userSpendCapMicros ? "user_spend_cap" : "user_call_cap";
       return finish(json({ error: DAEX_VOICE_ERRORS.safetyCap }, 429, { "retry-after": String(secondsUntilNextUtcDay(nowMs)) }), capReason);
     }
     claimedRows.push(caller);
@@ -754,7 +765,7 @@ export async function handleDaexVoiceRequest(
     if (!fleetOk) {
       await rollbackSlots();
       const latest = await readDayUsage(env, day, VOICE_FLEET_ROW).catch(() => fleetUsage);
-      const capReason: VoiceReason = latest.estimated_cost_micros + reservedMicros > caps.fleetSpendCapMicros ? "fleet_spend_cap" : "fleet_call_cap";
+      const capReason: VoiceReason = latest.estimated_cost_micros + latest.reserved_cost_micros + reservedMicros > caps.fleetSpendCapMicros ? "fleet_spend_cap" : "fleet_call_cap";
       return finish(json({ error: DAEX_VOICE_ERRORS.safetyCap }, 429, { "retry-after": String(secondsUntilNextUtcDay(nowMs)) }), capReason);
     }
     claimedRows.push(VOICE_FLEET_ROW);
@@ -875,8 +886,38 @@ export async function voiceReportLine(
   return `DAEX Voice this month through ${day}: ${calls} ${calls === 1 ? "call" : "calls"}, ${minutes} ${minutes === 1 ? "minute" : "minutes"}, ${usd} estimated Gemini spend.`;
 }
 
-/** Cron: prune usage rows older than 45 days and minted session records older than 2 days. */
+/**
+ * Cron: release expired admission holds (unsettled sessions past the 30m token
+ * TTL + 5m grace) and prune usage rows older than 45 days and session records
+ * older than 2 days.
+ */
 export async function cleanupVoiceUsageDays(env: { DB: D1Database }, nowMs: number = Date.now()): Promise<void> {
+  const holdCutoffMs = nowMs - EXPIRED_HOLD_MS;
+  const expired = await env.DB.prepare(
+    "select interaction_id, user_id, day, reserved_cost_micros from voice_sessions where settled_at is null and reserved_cost_micros > 0 and created_at < ? limit 100",
+  ).bind(holdCutoffMs).all<{ interaction_id: string; user_id: string; day: string; reserved_cost_micros: number }>();
+  for (const row of expired.results ?? []) {
+    const release = Math.max(0, Number(row.reserved_cost_micros ?? 0) || 0);
+    // Release only the pending admission hold (`reserved_cost_micros = 0`) and
+    // leave `settled_at` null so a live call lasting >35m still settles truthfully.
+    await env.DB.batch([
+      env.DB.prepare(`
+        update voice_usage_days
+        set reserved_cost_micros = max(0, reserved_cost_micros - ?), updated_at = ?
+        where day = ? and user_id = ?
+          and exists (select 1 from voice_sessions where interaction_id = ? and settled_at is null and reserved_cost_micros > 0)
+      `).bind(release, nowMs, row.day, row.user_id, row.interaction_id),
+      env.DB.prepare(`
+        update voice_usage_days
+        set reserved_cost_micros = max(0, reserved_cost_micros - ?), updated_at = ?
+        where day = ? and user_id = ?
+          and exists (select 1 from voice_sessions where interaction_id = ? and settled_at is null and reserved_cost_micros > 0)
+      `).bind(release, nowMs, row.day, VOICE_FLEET_ROW, row.interaction_id),
+      env.DB.prepare(
+        "update voice_sessions set reserved_cost_micros = 0 where interaction_id = ? and settled_at is null and reserved_cost_micros > 0",
+      ).bind(row.interaction_id),
+    ]);
+  }
   const cutoffDay = utcDayKey(nowMs - KEEP_DAYS * 24 * 60 * 60 * 1000);
   const sessionCutoffMs = nowMs - SESSION_RETENTION_MS;
   await env.DB.batch([

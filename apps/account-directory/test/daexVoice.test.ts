@@ -231,13 +231,15 @@ describe("DAEX Voice account-directory routes", () => {
 
     expect((await callVoice(env, "/voice/session", { body: {} })).status).toBe(200);
 
-    // Unknown or foreign interactionId is refused without crediting additional fleet spend.
-    const fleetBeforeForged = Number(env.usageRow(VOICE_FLEET_ROW)?.estimated_cost_micros ?? 0);
-    expect(fleetBeforeForged).toBe(250_000);
+    // Pending admission hold lives in `reserved_cost_micros`, never inflating settled `estimated_cost_micros`.
+    expect(Number(env.usageRow(VOICE_FLEET_ROW)?.estimated_cost_micros ?? 0)).toBe(0);
+    expect(Number(env.usageRow(VOICE_FLEET_ROW)?.reserved_cost_micros ?? 0)).toBe(250_000);
+    // Unknown or foreign interactionId is refused without crediting fleet spend.
     expect((await callVoice(env, "/voice/usage", {
       body: { interactionId: "int_unknown", durationSeconds: 180, outputAudioTokens: 50_000_000 },
     })).status).toBe(404);
-    expect(Number(env.usageRow(VOICE_FLEET_ROW)?.estimated_cost_micros ?? 0)).toBe(fleetBeforeForged);
+    expect(Number(env.usageRow(VOICE_FLEET_ROW)?.estimated_cost_micros ?? 0)).toBe(0);
+    expect(Number(env.usageRow(VOICE_FLEET_ROW)?.reserved_cost_micros ?? 0)).toBe(250_000);
 
     const settled = await callVoice(env, "/voice/usage", {
       nowMs: NOW + 180_000,
@@ -254,6 +256,7 @@ describe("DAEX Voice account-directory routes", () => {
     expect(await settled.json()).toEqual({ ok: true, estimatedCostMicros: 930_000 });
 
     // Replaying the same interactionId is idempotent and never double-credits spend.
+    expect(Number(env.usageRow(VOICE_FLEET_ROW)?.reserved_cost_micros ?? 0)).toBe(0);
     const replay = await callVoice(env, "/voice/usage", {
       nowMs: NOW + 185_000,
       body: { interactionId: "int_abc123", durationSeconds: 180, outputAudioTokens: 50_000_000 },
@@ -276,6 +279,20 @@ describe("DAEX Voice account-directory routes", () => {
     }
     mockGemini({ interactionId: "int_cap_5" });
     expect((await callVoice(capEnv, "/voice/session", { sub: "user_cap", body: {} })).status).toBe(429);
+    // Expired abandoned holds (past 30m token TTL + 5m grace) are released automatically by cron,
+    // while keeping `settled_at` null so a live call >35m still settles real spend truthfully.
+    await cleanupVoiceUsageDays(capEnv, NOW + 40 * 60_000);
+    expect(Number(capEnv.usageRow("user_cap")?.reserved_cost_micros ?? 0)).toBe(0);
+    expect(Number(capEnv.usageRow(VOICE_FLEET_ROW)?.reserved_cost_micros ?? 0)).toBe(0);
+    const lateSettle = await callVoice(capEnv, "/voice/usage", {
+      sub: "user_cap",
+      nowMs: NOW + 45 * 60_000,
+      body: { interactionId: "int_cap_0", durationSeconds: 2_400, inputAudioTokens: 100_000 },
+    });
+    expect(lateSettle.status).toBe(200);
+    expect(await lateSettle.json()).toEqual({ ok: true, estimatedCostMicros: 300_000 });
+    expect(Number(capEnv.usageRow("user_cap")?.estimated_cost_micros ?? 0)).toBe(300_000);
+    expect(Number(capEnv.usageRow("user_cap")?.reserved_cost_micros ?? 0)).toBe(0);
     vi.restoreAllMocks();
     vi.spyOn(console, "log").mockImplementation(() => {});
 
@@ -294,7 +311,7 @@ describe("DAEX Voice account-directory routes", () => {
     expect(ownFail.status).toBe(503);
     expect(calls.some((c) => c.init?.method === "DELETE" && c.url.includes("/auth_tokens/"))).toBe(true);
     expect(Number(failEnv.usageRow("user_fail")?.calls ?? 0)).toBe(0);
-    expect(Number(failEnv.usageRow("user_fail")?.estimated_cost_micros ?? 0)).toBe(0);
+    expect(Number(failEnv.usageRow("user_fail")?.reserved_cost_micros ?? 0)).toBe(0);
 
     // Old rows (>45 days) are pruned by cleanupVoiceUsageDays; today's stays.
     await env.DB.prepare("insert into voice_usage_days (day, user_id, calls) values ('2026-10-01', 'user_1', 3)").run();

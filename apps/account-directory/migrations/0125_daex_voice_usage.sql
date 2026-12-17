@@ -17,6 +17,7 @@ create table if not exists voice_usage_days (
   output_audio_tokens integer not null default 0,
   output_text_tokens integer not null default 0,
   estimated_cost_micros integer not null default 0,
+  reserved_cost_micros integer not null default 0,
   updated_at integer not null default 0,
   primary key (day, user_id)
 );

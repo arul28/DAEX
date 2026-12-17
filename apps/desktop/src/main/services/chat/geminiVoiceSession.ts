@@ -54,6 +54,9 @@ import type { VoiceLiveTraceSnapshot } from "./voiceLiveTrace";
 const HISTORY_ENTRIES = 16;
 const HISTORY_ENTRY_CHARS = 900;
 const HISTORY_TOTAL_CHARS = 10_000;
+// Before the renderer finishes minting (up to 35s) + WebRTC connect and sends
+// its first sync heartbeat, allow a 60s startup window; once live, tighten to 20s.
+const STARTUP_ORPHAN_AFTER_MS = 60_000;
 const ORPHAN_AFTER_MS = 20_000;
 const ORPHAN_CHECK_MS = 5_000;
 const ENDED_RETENTION_MS = 60_000;
@@ -120,6 +123,8 @@ type GeminiVoiceSession = {
   pendingInputs: AgentChatGeminiVoiceOutboundInput[];
   /** True ONLY while following a turn started/steered during this call (controls 30s idle timer). */
   followingCallTurn: boolean;
+  /** Flips true once the renderer sends its first sync or tool heartbeat after WebRTC connect. */
+  hasSynced: boolean;
   lastSyncAt: number;
   orphanTimer: NodeJS.Timeout | null;
   endReason: AgentChatVoiceEndReason | null;
@@ -365,6 +370,7 @@ export function createGeminiVoiceSessions<TChat extends GeminiVoiceChat>(
       pendingInputs: [],
       // Starts false even if the chat was already running before the call opened!
       followingCallTurn: false,
+      hasSynced: false,
       lastSyncAt: Date.now(),
       orphanTimer: null,
       endReason: null,
@@ -399,8 +405,9 @@ export function createGeminiVoiceSessions<TChat extends GeminiVoiceChat>(
     session.narration.noteModelSpoke();
 
     session.orphanTimer = setInterval(() => {
-      if (Date.now() - session.lastSyncAt > ORPHAN_AFTER_MS) {
-        logger.info("agent_chat.gemini_voice_orphaned", { sessionId: chat.session.id });
+      const deadlineMs = session.hasSynced ? ORPHAN_AFTER_MS : STARTUP_ORPHAN_AFTER_MS;
+      if (Date.now() - session.lastSyncAt > deadlineMs) {
+        logger.info("agent_chat.gemini_voice_orphaned", { sessionId: chat.session.id, hasSynced: session.hasSynced });
         finish(chat, session, "error", "The voice window went away.");
       }
     }, ORPHAN_CHECK_MS);
@@ -432,6 +439,7 @@ export function createGeminiVoiceSessions<TChat extends GeminiVoiceChat>(
         lookup: { id: args.callId, tool: args.name, label: args.name, detail: "ended", ok: false },
       };
     }
+    session.hasSynced = true;
     session.lastSyncAt = Date.now();
     const summary = deps.chatSummary(chat.session.id);
     const isScout = Boolean(summary?.isScout) || summary?.spawnKind === "cto" || summary?.spawnKind === "bot";
@@ -527,6 +535,7 @@ export function createGeminiVoiceSessions<TChat extends GeminiVoiceChat>(
         error: entry?.error ?? null,
       };
     }
+    session.hasSynced = true;
     session.lastSyncAt = Date.now();
     appendTranscriptLines(session, args.transcriptLines);
     if (args.userSpokeText) session.narration.noteUserSpoke(args.userSpokeText);
