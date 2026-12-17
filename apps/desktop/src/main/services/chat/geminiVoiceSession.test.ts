@@ -34,7 +34,7 @@ function createHarness(options: { running?: boolean; worktreePath?: string } = {
     running = true;
     return { ok: true };
   });
-  const steer = vi.fn(async (): Promise<{ ok: boolean; reason?: string }> => ({ ok: true }));
+  const steer = vi.fn(async (): Promise<{ ok: boolean; queued?: boolean; steerId?: string; reason?: string }> => ({ ok: true }));
   const interrupt = vi.fn(async () => {
     running = false;
     return { ok: true };
@@ -123,6 +123,23 @@ describe("DAEX Gemini Live 1 voice sessions", () => {
     expect(refusedHandoff.ok).toBe(false);
     expect(h.sessions.syncState({ sessionId: h.chat.session.id, token: started.token }).followingCallTurn).toBe(true);
 
+    // A queued handoff that is cancelled before Turn A finishes must not arm narration for a phantom turn.
+    h.steer.mockResolvedValueOnce({ ok: true, queued: true, steerId: "steer-cancelled-1" });
+    const queuedThenCancelled = await h.sessions.executeTool({
+      sessionId: h.chat.session.id,
+      token: started.token,
+      callId: "call-1c",
+      name: "send_to_chat",
+      arguments: { prompt: "Queue follow-up" },
+    });
+    expect(queuedThenCancelled.ok).toBe(true);
+    h.sessions.observeChatEvent(h.chat, {
+      type: "system_notice",
+      noticeKind: "info",
+      steerId: "steer-cancelled-1",
+      message: "Queued message cancelled.",
+    });
+
     // Completing the followed turn queues narration, retained until acked, and clears followingCallTurn.
     h.setRunning(false);
     h.sessions.observeChatEvent(h.chat, { type: "done", turnId: "turn-1", status: "completed" });
@@ -131,6 +148,7 @@ describe("DAEX Gemini Live 1 voice sessions", () => {
       token: started.token,
     });
     expect(afterDone.followingCallTurn).toBe(false);
+    expect(afterDone.working).toBe(false);
     expect(afterDone.pendingInputs.length).toBeGreaterThan(0);
     // Unacked sync retains outbound inputs; acking highest seq drains them.
     const unackedRetry = h.sessions.syncState({
@@ -183,7 +201,7 @@ describe("DAEX Gemini Live 1 voice sessions", () => {
     expect(notice).toBeDefined();
     expect(notice?.voiceSession?.engine).toBe("daex");
     expect(notice?.voiceSession?.endReason).toBe("idle_timeout");
-    expect(notice?.voiceSession?.handoffs).toBe(1);
+    expect(notice?.voiceSession?.handoffs).toBe(2);
     expect(notice?.voiceSession?.lookups?.map((l) => l.tool)).toEqual(["inspect_active_turn"]);
     expect(notice?.voiceSession?.transcript).toHaveLength(3);
   });

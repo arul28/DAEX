@@ -38,6 +38,7 @@ import {
   normalizeCodexVoicePreferences,
 } from "../../../shared/codexVoice";
 import { activeTurnDispatchModes } from "../../../shared/types/chat";
+import { applySteerOrder, steerNoticeMovesSteer } from "../../../shared/steerOrder";
 import { providerDisplayLabel } from "../../../shared/pendingInputLabels";
 import { BRAND } from "../../../shared/brand";
 import type { Logger } from "../logging/logger";
@@ -127,8 +128,12 @@ type GeminiVoiceSession = {
   pendingInputs: Array<AgentChatGeminiVoiceOutboundInput & { seq: number }>;
   /** True ONLY while following a turn started/steered during this call (controls 30s idle timer). */
   followingCallTurn: boolean;
-  /** Number of subsequent handoffs queued behind an already-followed turn. */
-  pendingQueuedTurns: number;
+  /** Queued handoff steerIds waiting behind an already-followed turn (FIFO), so cancellations reconcile cleanly. */
+  pendingQueuedSteerIds: string[];
+  /** Fallback count for queued handoffs whose backend did not return a steerId. */
+  pendingQueuedUntracked: number;
+  /** The specific queued steerId currently awaited by narration (`waitForNextTurn`), if any. */
+  waitingQueuedSteerId: string | null;
   /** Flips true once the renderer sends its first sync or tool heartbeat after WebRTC connect. */
   hasSynced: boolean;
   lastSyncAt: number;
@@ -386,7 +391,9 @@ export function createGeminiVoiceSessions<TChat extends GeminiVoiceChat>(
       pendingInputs: [],
       // Starts false even if the chat was already running before the call opened!
       followingCallTurn: false,
-      pendingQueuedTurns: 0,
+      pendingQueuedSteerIds: [],
+      pendingQueuedUntracked: 0,
+      waitingQueuedSteerId: null,
       hasSynced: false,
       lastSyncAt: Date.now(),
       orphanTimer: null,
@@ -501,20 +508,25 @@ export function createGeminiVoiceSessions<TChat extends GeminiVoiceChat>(
             const response = inline
               ? await deps.steer({ ...sendArgs, dispatchMode: "inline", sentByUser: true })
               : await deps.sendMessage(sendArgs);
-            const r = response as { ok?: boolean; dispatched?: boolean; queued?: boolean; reason?: string } | undefined;
+            const r = response as { ok?: boolean; dispatched?: boolean; queued?: boolean; steerId?: string; reason?: string } | undefined;
             if (r?.dispatched === false || r?.ok === false) {
               rollbackProvisional();
               const detail = r.reason ? ` (${r.reason})` : "";
               return { ok: false, status: "refused", error: `Chat refused the request${detail}.` };
             }
             if (r?.reason === "queue_full") throw new Error("The queue is full.");
+            const steerId = typeof r?.steerId === "string" && r.steerId.trim() ? r.steerId.trim() : null;
             if (hadNarrationTurn) {
               const stillFollowing = session.narration.isFollowing();
               const isFreshDispatch = r?.dispatched === true && typeof r?.queued !== "boolean";
               const queued = isFreshDispatch ? false : (r?.queued ?? (stillFollowing ? !inline : false));
               if (stillFollowing) {
-                if (queued) session.pendingQueuedTurns += 1;
+                if (queued) {
+                  if (steerId) session.pendingQueuedSteerIds.push(steerId);
+                  else session.pendingQueuedUntracked += 1;
+                }
               } else {
+                session.waitingQueuedSteerId = queued ? steerId : null;
                 session.narration.beginTurn(queued);
               }
               session.followingCallTurn = true;
@@ -531,9 +543,11 @@ export function createGeminiVoiceSessions<TChat extends GeminiVoiceChat>(
               if (queued === inline || (!running && queued)) {
                 session.narration.beginTurn(queued);
               }
+              session.waitingQueuedSteerId = queued ? steerId : null;
               session.handoffs += 1;
               return { ok: true, status: queued ? "queued for next turn" : "passed to running agent" };
             }
+            session.waitingQueuedSteerId = null;
             session.handoffs += 1;
             return { ok: true, status: "started turn" };
           } catch (error) {
@@ -546,7 +560,9 @@ export function createGeminiVoiceSessions<TChat extends GeminiVoiceChat>(
             return { ok: true, message: "Nothing is running right now." };
           }
           await deps.interrupt({ sessionId: chat.session.id, mode: "stop_only" });
-          session.pendingQueuedTurns = 0;
+          session.pendingQueuedSteerIds.length = 0;
+          session.pendingQueuedUntracked = 0;
+          session.waitingQueuedSteerId = null;
           session.narration.endTurn();
           session.followingCallTurn = false;
           return { ok: true, message: "Stopped the agent." };
@@ -613,19 +629,62 @@ export function createGeminiVoiceSessions<TChat extends GeminiVoiceChat>(
     finish(chat, session, args.endReason ?? (args.error ? "error" : "user"), args.error ?? null);
   };
 
+  const advanceQueuedTurn = (session: GeminiVoiceSession): void => {
+    const nextSteerId = session.pendingQueuedSteerIds.shift();
+    if (nextSteerId) {
+      session.waitingQueuedSteerId = nextSteerId;
+      session.narration.beginTurn(true);
+      session.followingCallTurn = true;
+      return;
+    }
+    if (session.pendingQueuedUntracked > 0) {
+      session.pendingQueuedUntracked -= 1;
+      session.waitingQueuedSteerId = null;
+      session.narration.beginTurn(true);
+      session.followingCallTurn = true;
+      return;
+    }
+    session.waitingQueuedSteerId = null;
+    session.followingCallTurn = false;
+  };
+
   const observeChatEvent = (chat: TChat, event: AgentChatEvent): void => {
     const session = sessions.get(chat.session.id);
     if (!session?.live || session.finished) return;
+    if (event.type === "status" && event.turnStatus === "started") {
+      session.waitingQueuedSteerId = null;
+    }
+    if (event.type === "queue_reordered" && Array.isArray(event.steerIds)) {
+      if (session.waitingQueuedSteerId) {
+        const reordered = applySteerOrder(
+          [session.waitingQueuedSteerId, ...session.pendingQueuedSteerIds],
+          (id) => id,
+          event.steerIds,
+        );
+        session.waitingQueuedSteerId = reordered[0] ?? null;
+        session.pendingQueuedSteerIds = reordered.slice(1);
+      } else if (session.pendingQueuedSteerIds.length > 1) {
+        session.pendingQueuedSteerIds = applySteerOrder(session.pendingQueuedSteerIds, (id) => id, event.steerIds);
+      }
+    }
+    if (
+      event.type === "system_notice"
+      && event.steerId
+      && (/cancel|no longer queued/i.test(event.message) || steerNoticeMovesSteer(event.message))
+    ) {
+      const idx = session.pendingQueuedSteerIds.indexOf(event.steerId);
+      if (idx !== -1) session.pendingQueuedSteerIds.splice(idx, 1);
+      if (session.waitingQueuedSteerId === event.steerId) {
+        session.waitingQueuedSteerId = null;
+        session.narration.endTurn();
+        advanceQueuedTurn(session);
+        return;
+      }
+    }
     session.narration.observeChatEvent(event);
     if (event.type === "done" || event.type === "error") {
       if (!session.narration.isFollowing()) {
-        if (session.pendingQueuedTurns > 0) {
-          session.pendingQueuedTurns -= 1;
-          session.narration.beginTurn(true);
-          session.followingCallTurn = true;
-        } else {
-          session.followingCallTurn = false;
-        }
+        advanceQueuedTurn(session);
       }
     }
   };

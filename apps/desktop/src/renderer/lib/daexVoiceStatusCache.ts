@@ -2,6 +2,8 @@ import { useEffect, useState } from "react";
 import { DAEX_VOICE_DEFAULT_MODEL } from "../../shared/daexVoiceProtocol";
 import type { DaexVoiceStatusResult } from "../../shared/types";
 
+export type DaexVoiceByoVerification = "none" | "live" | "gemini_only";
+
 const CACHE_TTL_MS = 30_000;
 
 let cached: { value: DaexVoiceStatusResult; fetchedAt: number } | null = null;
@@ -9,9 +11,48 @@ let inflight: Promise<DaexVoiceStatusResult | null> | null = null;
 let requestSeq = 0;
 let subscribedToAccountChanges = false;
 const listeners = new Set<(value: DaexVoiceStatusResult | null) => void>();
+let byoVerification: { keyHint: string | null; status: DaexVoiceByoVerification } = {
+  keyHint: null,
+  status: "none",
+};
+const byoVerificationListeners = new Set<(status: DaexVoiceByoVerification) => void>();
 
 function notify(value: DaexVoiceStatusResult | null): void {
   for (const listener of listeners) listener(value);
+}
+
+function notifyByoVerification(status: DaexVoiceByoVerification): void {
+  for (const listener of byoVerificationListeners) listener(status);
+}
+
+function reconcileByoVerificationWithStatus(status: DaexVoiceStatusResult): void {
+  if (!status.hasByoKey || (byoVerification.keyHint !== null && byoVerification.keyHint !== status.byoKeyHint)) {
+    if (byoVerification.status !== "none" || byoVerification.keyHint !== null) {
+      byoVerification = { keyHint: null, status: "none" };
+      notifyByoVerification("none");
+    }
+  }
+}
+
+export function setDaexVoiceByoVerification(
+  status: DaexVoiceByoVerification,
+  keyHint?: string | null,
+): void {
+  const nextHint = status === "none" ? null : (keyHint ?? cached?.value.byoKeyHint ?? null);
+  byoVerification = { keyHint: nextHint, status };
+  notifyByoVerification(status);
+}
+
+export function useDaexVoiceByoVerification(): DaexVoiceByoVerification {
+  const [status, setStatus] = useState<DaexVoiceByoVerification>(() => byoVerification.status);
+  useEffect(() => {
+    byoVerificationListeners.add(setStatus);
+    setStatus(byoVerification.status);
+    return () => {
+      byoVerificationListeners.delete(setStatus);
+    };
+  }, []);
+  return status;
 }
 
 function ensureAccountChangeSubscription(): void {
@@ -43,6 +84,7 @@ export async function refreshDaexVoiceStatus(force = false): Promise<DaexVoiceSt
     .then((result) => {
       if (seq !== requestSeq) return cached?.value ?? result;
       cached = { value: result, fetchedAt: Date.now() };
+      reconcileByoVerificationWithStatus(result);
       notify(result);
       return result;
     })
@@ -64,10 +106,13 @@ export function invalidateDaexVoiceStatus(): void {
  * subscribers, invalidating any earlier in-flight status read, then refreshes
  * plan and server status in the background.
  */
-export function patchDaexVoiceByoStatus(patch: {
-  hasByoKey: boolean;
-  byoKeyHint: string | null;
-}): void {
+export function patchDaexVoiceByoStatus(
+  patch: {
+    hasByoKey: boolean;
+    byoKeyHint: string | null;
+  },
+  verification?: DaexVoiceByoVerification,
+): void {
   requestSeq += 1;
   const base: DaexVoiceStatusResult = cached?.value ?? {
     signedIn: false,
@@ -85,6 +130,11 @@ export function patchDaexVoiceByoStatus(patch: {
     byoKeyHint: patch.byoKeyHint,
   };
   cached = { value: next, fetchedAt: Date.now() };
+  if (verification !== undefined) {
+    setDaexVoiceByoVerification(verification, patch.byoKeyHint);
+  } else {
+    reconcileByoVerificationWithStatus(next);
+  }
   notify(next);
   void refreshDaexVoiceStatus(true);
 }

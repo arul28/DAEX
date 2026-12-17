@@ -1,4 +1,5 @@
 import { useLocation } from "react-router-dom";
+import type { OpenProjectBinding } from "../../../shared/types/core";
 import type { WorkSidebarTab } from "../../state/appStore";
 import { createPendingRequestChannel } from "../../lib/pendingRequestChannel";
 
@@ -65,6 +66,8 @@ export type GitDiffOpenRequest = {
   path: string;
   /** Lane that owns the diff, or null to match the active lane. */
   laneId: string | null;
+  /** Originating runtime pin (null = window's active tab machine). Lane IDs are only unique per machine. */
+  pin: OpenProjectBinding | null;
   nonce: string;
 };
 
@@ -72,20 +75,25 @@ const gitDiffListeners = new Set<(request: GitDiffOpenRequest) => void>();
 let pendingGitDiff: GitDiffOpenRequest | null = null;
 let gitDiffNonce = 0;
 
-export function requestGitDiffOpenInTools(path: string, laneId: string | null): void {
+export function requestGitDiffOpenInTools(
+  path: string,
+  laneId: string | null,
+  pin: OpenProjectBinding | null = null,
+): void {
   const normalized = path.replace(/\\/g, "/").replace(/^\.\//, "").trim();
   if (normalized) {
     gitDiffNonce += 1;
-    const req: GitDiffOpenRequest = { path: normalized, laneId, nonce: `git-diff-open-${gitDiffNonce}` };
+    const req: GitDiffOpenRequest = { path: normalized, laneId, pin, nonce: `git-diff-open-${gitDiffNonce}` };
     pendingGitDiff = req;
     for (const listener of gitDiffListeners) listener(req);
   }
   requestWorkTool("git");
 }
 
-export function takePendingGitDiffOpenRequest(laneId: string | null): GitDiffOpenRequest | null {
-  if (!pendingGitDiff) return null;
-  if (pendingGitDiff.laneId && pendingGitDiff.laneId !== laneId) return null;
+export function takePendingGitDiffOpenRequest(
+  matches: (request: GitDiffOpenRequest) => boolean,
+): GitDiffOpenRequest | null {
+  if (!pendingGitDiff || !matches(pendingGitDiff)) return null;
   const req = pendingGitDiff;
   pendingGitDiff = null;
   return req;

@@ -660,7 +660,7 @@ export function executeVoiceUiAction(
     }
     case "open_diff": {
       if (action.path) {
-        requestGitDiffOpenInTools(action.path, context.laneId);
+        requestGitDiffOpenInTools(action.path, context.laneId, context.pin);
       } else {
         requestWorkTool("git");
       }
