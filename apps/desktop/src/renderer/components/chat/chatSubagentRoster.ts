@@ -1,4 +1,4 @@
-import { useMemo } from "react";
+import { useEffect, useMemo, useState } from "react";
 import type { CanonicalSessionPhase } from "../../../shared/sessionCanonicalState";
 import {
   childChatPaneStatus,
@@ -10,8 +10,9 @@ import {
   ORPHAN_SUBAGENT_CHAT_ENDED_SUMMARY,
   ORPHAN_SUBAGENT_NO_REPORT_SUMMARY,
 } from "../../../shared/chatOrphanRunReconcile";
-import type { AgentChatSessionStatus, TerminalSessionSummary } from "../../../shared/types";
+import type { AgentChatSessionStatus, OpenProjectBinding, TerminalSessionSummary } from "../../../shared/types";
 import { primarySessionLabel } from "../../lib/sessions";
+import { listSessionsCached } from "../../lib/sessionListCache";
 import { useStableIdentity } from "../../lib/stableIdentity";
 import { projectStateKeyForBinding, useAppStore } from "../../state/appStore";
 import { useSessionsForPin } from "../../state/crossMachineLanes";
@@ -227,7 +228,73 @@ export function useChatChildRoster(
   managedChildIds: ReadonlySet<string>;
   childStatuses: ReadonlyMap<string, AgentChatSessionStatus> | undefined;
 } {
-  const sessions = useChatMachineSessions();
+  const scope = useChatRuntimeScope();
+  const machineSessions = useChatMachineSessions();
+  const trimmedParentId = parentId?.trim() || "";
+  const parentRow = useMemo(
+    () => (trimmedParentId && machineSessions?.length
+      ? machineSessions.find((session) => session.id === trimmedParentId) ?? null
+      : null),
+    [machineSessions, trimmedParentId],
+  );
+  const hostSettledSubagentCount = parentRow?.settledSubagentCount ?? 0;
+  const resolvedLaneId = parentLaneId?.trim() || parentRow?.laneId?.trim() || null;
+  const targetPin: OpenProjectBinding | null = scope.binding;
+  const laneFetchKey = hostSettledSubagentCount > 0 && resolvedLaneId && targetPin
+    ? `${targetPin.key}|${resolvedLaneId}|${hostSettledSubagentCount}`
+    : null;
+  const [laneSessionsState, setLaneSessionsState] = useState<{
+    key: string;
+    rows: TerminalSessionSummary[];
+  } | null>(null);
+
+  useEffect(() => {
+    if (!laneFetchKey || !resolvedLaneId || !targetPin) {
+      setLaneSessionsState((prev) => (prev === null ? prev : null));
+      return;
+    }
+    let cancelled = false;
+    let latestRequestId = 0;
+    const refreshLaneSessions = (force: boolean) => {
+      const requestId = ++latestRequestId;
+      void listSessionsCached(
+        { laneId: resolvedLaneId, includeArchived: false, limit: null },
+        force ? { force: true } : undefined,
+        targetPin,
+      )
+        .then((rows) => {
+          if (cancelled || requestId !== latestRequestId) return;
+          setLaneSessionsState({
+            key: laneFetchKey,
+            rows: rows.filter((row) => !row.archivedAt),
+          });
+        })
+        .catch(() => {
+          // Best-effort hydration for omitted settled subagents; keep whatever is in memory.
+        });
+    };
+    refreshLaneSessions(false);
+    const onChanged = window.ade?.sessions?.onChanged;
+    const unsubscribe = typeof onChanged === "function"
+      ? onChanged(() => {
+          refreshLaneSessions(true);
+        }, targetPin)
+      : undefined;
+    return () => {
+      cancelled = true;
+      unsubscribe?.();
+    };
+  }, [laneFetchKey, resolvedLaneId, targetPin]);
+
+  const sessions = useMemo(() => {
+    if (!laneFetchKey || laneSessionsState?.key !== laneFetchKey || laneSessionsState.rows.length === 0) {
+      return machineSessions;
+    }
+    if (!machineSessions?.length) return laneSessionsState.rows;
+    const seen = new Set(machineSessions.map((session) => session.id));
+    const extras = laneSessionsState.rows.filter((session) => !seen.has(session.id));
+    return extras.length > 0 ? [...machineSessions, ...extras] : machineSessions;
+  }, [laneFetchKey, laneSessionsState, machineSessions]);
   // The child ids the rows name, kept stable while the rows only stream.
   const namedChildIds = useStableIdentity(
     useMemo(() => {

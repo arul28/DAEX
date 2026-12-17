@@ -283,6 +283,8 @@ struct WorkRootSyncInputs: Equatable {
   /// The last failed wake of an ADE Cloud computer, when none is waking.
   var cloudWakeFailureKey: String?
   var cloudWakeFailureMessage: String?
+  var workHasMoreSettledSessions = false
+  var workLoadingMoreSettledSessions = false
 
   init() {}
 
@@ -343,6 +345,8 @@ struct WorkRootSyncInputs: Equatable {
     #endif
     cloudWakeFailureKey = sync.anyCloudWakeFailure?.fleetKey
     cloudWakeFailureMessage = sync.anyCloudWakeFailure?.message
+    workHasMoreSettledSessions = sync.workHasMoreSettledSessions
+    workLoadingMoreSettledSessions = sync.workLoadingMoreSettledSessions
     // Every paired machine with a copy whose work lists: live, reconnecting,
     // or an ADE Cloud computer. An offline, parked or disconnected computer's
     // rows are not listed.
@@ -2499,6 +2503,12 @@ struct WorkRootListScreen: View, Equatable {
               workSessionGroupSection(group)
             }
           }
+          if selectedStatus != .archived,
+             inputs.activeProjectId != nil,
+             inputs.workHasMoreSettledSessions,
+             !visibleSessionGroups.contains(where: { $0.id == workSettledSectionId }) {
+            workLoadMoreSettledRow()
+          }
           // A deleted chat is not archived: one quiet way to where it is.
           if selectedStatus == .archived, inputs.activeProjectId != nil {
             WorkRecentlyDeletedChatsLink {
@@ -2507,6 +2517,9 @@ struct WorkRootListScreen: View, Equatable {
             .listRowInsets(EdgeInsets(top: 6, leading: 16, bottom: 6, trailing: 16))
             .listRowBackground(Color.clear)
             .listRowSeparator(.hidden)
+            .task(id: "\(inputs.activeProjectId ?? "")|\(inputs.isLive)") {
+              await syncService.loadArchivedWorkSessions()
+            }
           }
         }
       }
@@ -3187,6 +3200,9 @@ struct WorkRootListScreen: View, Equatable {
             showsDivider: session.id != rows.last?.id
           )
         }
+        if group.id == workSettledSectionId, inputs.workHasMoreSettledSessions {
+          workLoadMoreSettledRow()
+        }
       }
     } header: {
       WorkSidebarSectionHeader(
@@ -3227,6 +3243,30 @@ struct WorkRootListScreen: View, Equatable {
     // On the `Section`, not on the header row: the header is no longer a row of
     // its own, and the lane deeplink scrolls to this id.
     .id(group.id)
+  }
+
+  @ViewBuilder
+  private func workLoadMoreSettledRow() -> some View {
+    Button {
+      Task { await syncService.loadOlderSettledWorkSessions() }
+    } label: {
+      HStack(spacing: 6) {
+        if inputs.workLoadingMoreSettledSessions {
+          ProgressView()
+            .controlSize(.small)
+        }
+        Text(inputs.workLoadingMoreSettledSessions ? "Loading older…" : "Show older settled")
+          .font(.caption.weight(.medium))
+          .foregroundStyle(ADEColor.textSecondary)
+      }
+      .frame(maxWidth: .infinity)
+      .padding(.vertical, 8)
+    }
+    .buttonStyle(.plain)
+    .disabled(inputs.workLoadingMoreSettledSessions)
+    .listRowInsets(workGroupedRowInsets)
+    .listRowBackground(Color.clear)
+    .listRowSeparator(.hidden)
   }
 
   /// One Workstream Group: its header, then its chats lifted out of every lane.

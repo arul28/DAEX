@@ -41,9 +41,22 @@ import type {
   RemoteRuntimeConnectionSnapshot,
   RemoteRuntimeConnectionState,
   RemoteRuntimeConnectionStatus,
+  SettledSessionCursor,
   TerminalSessionSummary,
 } from "../../shared/types";
-import { buildOptimisticChatSessionSummary, isChatToolType } from "../lib/sessions";
+import {
+  isSettledCursorStrictlyOlder,
+  mergeSessionsByStartedAtDesc,
+  oldestSettledSessionCursor,
+  settledRoomFor,
+} from "../../shared/sessionPagination";
+import { registerAccountOwnedCache } from "./accountOwnedCaches";
+import {
+  buildOptimisticChatSessionSummary,
+  isChatToolType,
+  MAX_HYDRATED_SESSIONS_PER_SCOPE,
+  touchLruMapEntry,
+} from "../lib/sessions";
 import {
   checkoutSlotId,
   machineIdForBinding,
@@ -233,11 +246,12 @@ const FOREIGN_SESSION_LIMIT = 200;
  * blinked in and out of the Work list. Older brains ignore the cap and return
  * the plain newest page of `FOREIGN_SESSION_LIMIT`.
  */
-const FOREIGN_SETTLED_SESSION_LIMIT = 40;
+const FOREIGN_SETTLED_SESSION_LIMIT = 60;
 const FOREIGN_SESSION_LIST_ARGS: ListSessionsArgs = {
   limit: FOREIGN_SESSION_LIMIT,
   settledLimit: FOREIGN_SETTLED_SESSION_LIMIT,
   includeArchived: false,
+  excludeSettledSubagents: true,
 };
 /**
  * The page a brain gets once it has shown it ignores `settledLimit` (more
@@ -245,6 +259,7 @@ const FOREIGN_SESSION_LIST_ARGS: ListSessionsArgs = {
  * asked for 200 summaries on every tick.
  */
 const LEGACY_FOREIGN_SESSION_LIST_ARGS: ListSessionsArgs = { limit: 60, includeArchived: false };
+const MAX_OLDER_SETTLED_SESSIONS_PER_BINDING = 600;
 /** Match the local optimistic-session window while a foreign list catches up. */
 const FOREIGN_OPTIMISTIC_SESSION_TTL_MS = 2 * 60 * 1000;
 
@@ -257,6 +272,82 @@ const pendingForeignOptimisticSessionsByBinding = new Map<
   string,
   Map<string, PendingForeignOptimisticSession>
 >();
+/**
+ * Sessions hydrated on demand (for example an older settled chat opened from
+ * the Lanes tab or via "Open parent thread") that fell outside the bounded
+ * foreign page (`FOREIGN_SETTLED_SESSION_LIMIT`). Kept per binding in LRU
+ * order so periodic cross-machine polls do not evict an actively viewed chat.
+ */
+const hydratedForeignSessionsByBinding = new Map<string, Map<string, TerminalSessionSummary>>();
+/**
+ * Older settled top-level rows explicitly paged in by the user ("Load older")
+ * beyond the initial `FOREIGN_SETTLED_SESSION_LIMIT` page. Kept append-only so
+ * periodic background refreshes never re-fetch historical settled pages.
+ */
+const olderSettledForeignSessionsByBinding = new Map<string, Map<string, TerminalSessionSummary>>();
+type ForeignSettledPagingEntry = {
+  machineId: string;
+  machineName: string;
+  binding: OpenProjectBinding;
+  hasMore: boolean;
+  loading: boolean;
+  loadingToken?: number;
+  exhausted: boolean;
+  cursor: SettledSessionCursor | null;
+};
+let foreignSettledLoadingTokenSeq = 0;
+const foreignSettledPagingByMachineId = new Map<string, ForeignSettledPagingEntry>();
+const foreignSettledPagingListeners = new Set<() => void>();
+let foreignSettledPagingSnapshot: { hasMore: boolean; loading: boolean } = { hasMore: false, loading: false };
+
+function isForeignMachineOnline(machineId: string): boolean {
+  const slice = rootAppStoreApi.getState().crossMachineLanesByMachineId[machineId];
+  return slice?.online === true;
+}
+
+function emitForeignSettledPagingChange(): void {
+  let hasMore = false;
+  let loading = false;
+  for (const entry of foreignSettledPagingByMachineId.values()) {
+    if (!isForeignMachineOnline(entry.machineId)) continue;
+    if (entry.hasMore) hasMore = true;
+    if (entry.loading) loading = true;
+  }
+  if (
+    foreignSettledPagingSnapshot.hasMore === hasMore
+    && foreignSettledPagingSnapshot.loading === loading
+  ) {
+    return;
+  }
+  foreignSettledPagingSnapshot = { hasMore, loading };
+  for (const listener of foreignSettledPagingListeners) listener();
+}
+
+function clearForeignSettledPagingState(): void {
+  olderSettledForeignSessionsByBinding.clear();
+  foreignSettledPagingByMachineId.clear();
+  emitForeignSettledPagingChange();
+}
+
+function subscribeForeignSettledPaging(listener: () => void): () => void {
+  foreignSettledPagingListeners.add(listener);
+  return () => {
+    foreignSettledPagingListeners.delete(listener);
+  };
+}
+
+export function useForeignSettledPagingState(): { hasMore: boolean; loading: boolean } {
+  return useSyncExternalStore(
+    subscribeForeignSettledPaging,
+    () => foreignSettledPagingSnapshot,
+    () => foreignSettledPagingSnapshot,
+  );
+}
+
+registerAccountOwnedCache("crossMachineLanes: hydrated foreign sessions", () => {
+  hydratedForeignSessionsByBinding.clear();
+  clearForeignSettledPagingState();
+});
 
 const NO_LINKED_ROOTS: ReadonlySet<string> = new Set();
 
@@ -1028,44 +1119,101 @@ export function useCrossMachineSessionById(sessionId: string | null): TerminalSe
  * "orphaned session" named by the raw lane UUID. Chats and CLI/shell sessions
  * both reach this through {@link seedCrossMachineOptimisticSession}.
  */
-export function seedCrossMachineOptimisticSession(
+function insertSessionByStartedAtDesc(
+  sessions: readonly TerminalSessionSummary[],
+  inserted: TerminalSessionSummary,
+): TerminalSessionSummary[] {
+  const without = sessions.filter((candidate) => candidate.id !== inserted.id);
+  const insertedMs = Date.parse(inserted.startedAt);
+  if (!Number.isFinite(insertedMs)) return [...without, inserted];
+  const index = without.findIndex((candidate) => {
+    const candidateMs = Date.parse(candidate.startedAt);
+    return !Number.isFinite(candidateMs) || insertedMs >= candidateMs;
+  });
+  if (index === -1) return [...without, inserted];
+  return [...without.slice(0, index), inserted, ...without.slice(index)];
+}
+
+function projectForeignSessionIntoSlice(
   session: TerminalSessionSummary,
   binding: OpenProjectBinding,
-): void {
+  options: { forceOnline: boolean; prepend: boolean },
+): TerminalSessionSummary {
   const store = rootAppStoreApi.getState();
   const existing = machineEntryForBinding(store, binding);
-  const machineId = existing?.machineId ?? (
-    binding.kind === "remote" ? binding.targetId : THIS_MACHINE_ID
-  );
+  const machineId = existing?.machineId ?? unionSlotIdForBinding(binding);
   const machineName = existing?.machineName ?? (
     binding.kind === "remote" ? binding.runtimeName : THIS_MACHINE_NAME
   );
   // The caller resolved the lane name against the ACTIVE binding's lane list,
   // which by construction does not contain a foreign lane — so it fell back to
   // the raw id. The owning slice is the only list that can name it.
-  const optimistic = session.laneName.trim() && session.laneName !== session.laneId
+  const normalized = session.laneName.trim() && session.laneName !== session.laneId
     ? session
     : {
         ...session,
         laneName: existing?.lanes.find((lane) => lane.id === session.laneId)?.name
           ?? session.laneName,
       };
-  const pending = pendingForeignOptimisticSessionsByBinding.get(binding.key) ?? new Map();
-  pending.set(session.id, { session: optimistic, createdAtMs: Date.now() });
-  pendingForeignOptimisticSessionsByBinding.set(binding.key, pending);
+  const existingSessions = existing?.sessions ?? [];
+  const nextSessions = options.prepend
+    ? [normalized, ...existingSessions.filter((candidate) => candidate.id !== normalized.id)]
+    : insertSessionByStartedAtDesc(existingSessions, normalized);
   store.mergeCrossMachineLanes({
     machineId,
     machineName,
     targetId: binding.kind === "remote" ? binding.targetId : null,
     projectId: binding.kind === "remote" ? binding.projectId : null,
     binding,
-    online: true,
-    sessions: [
-      optimistic,
-      ...(existing?.sessions ?? []).filter((candidate) => candidate.id !== session.id),
-    ],
+    ...(options.forceOnline || !existing ? { online: true } : {}),
+    sessions: nextSessions,
     error: null,
   });
+  return normalized;
+}
+
+export function seedCrossMachineOptimisticSession(
+  session: TerminalSessionSummary,
+  binding: OpenProjectBinding,
+): void {
+  const optimistic = projectForeignSessionIntoSlice(session, binding, { forceOnline: true, prepend: true });
+  const pending = pendingForeignOptimisticSessionsByBinding.get(binding.key) ?? new Map();
+  pending.set(optimistic.id, { session: optimistic, createdAtMs: Date.now() });
+  pendingForeignOptimisticSessionsByBinding.set(binding.key, pending);
+}
+
+/**
+ * Retain a foreign session fetched on demand (e.g. an older settled parent
+ * chat outside the periodic `settledLimit` page) inside its owning machine's
+ * slice so Work can open it and keep it open across later union polls.
+ */
+export function retainCrossMachineHydratedSession(
+  session: TerminalSessionSummary,
+  binding: OpenProjectBinding,
+): void {
+  const hydrated = projectForeignSessionIntoSlice(session, binding, { forceOnline: false, prepend: false });
+  let bucket = hydratedForeignSessionsByBinding.get(binding.key);
+  if (!bucket) {
+    bucket = new Map();
+    hydratedForeignSessionsByBinding.set(binding.key, bucket);
+  }
+  touchLruMapEntry(bucket, hydrated.id, hydrated, MAX_HYDRATED_SESSIONS_PER_SCOPE);
+}
+
+function evictCrossMachineHydratedSessions(
+  binding: OpenProjectBinding,
+  sessionIds: readonly string[],
+): void {
+  const bucket = hydratedForeignSessionsByBinding.get(binding.key);
+  if (bucket?.size) {
+    for (const sessionId of sessionIds) bucket.delete(sessionId);
+    if (bucket.size === 0) hydratedForeignSessionsByBinding.delete(binding.key);
+  }
+  const older = olderSettledForeignSessionsByBinding.get(binding.key);
+  if (older?.size) {
+    for (const sessionId of sessionIds) older.delete(sessionId);
+    if (older.size === 0) olderSettledForeignSessionsByBinding.delete(binding.key);
+  }
 }
 
 /**
@@ -1083,11 +1231,21 @@ export function patchCrossMachineSessionsPinned(
   const held = pendingForeignPinsByBinding.get(binding.key) ?? new Map();
   const expiresAtMs = Date.now() + FOREIGN_PENDING_PIN_TTL_MS;
   const optimistic = pendingForeignOptimisticSessionsByBinding.get(binding.key);
+  const hydrated = hydratedForeignSessionsByBinding.get(binding.key);
+  const older = olderSettledForeignSessionsByBinding.get(binding.key);
   for (const id of sessionIds) {
     held.set(id, { pinned, expiresAtMs, writing });
     const entry = optimistic?.get(id);
     if (entry && Boolean(entry.session.pinned) !== pinned) {
       optimistic?.set(id, { ...entry, session: { ...entry.session, pinned } });
+    }
+    const hydratedRow = hydrated?.get(id);
+    if (hydratedRow && Boolean(hydratedRow.pinned) !== pinned) {
+      hydrated?.set(id, { ...hydratedRow, pinned });
+    }
+    const olderRow = older?.get(id);
+    if (olderRow && Boolean(olderRow.pinned) !== pinned) {
+      older?.set(id, { ...olderRow, pinned });
     }
   }
   pendingForeignPinsByBinding.set(binding.key, held);
@@ -1155,7 +1313,7 @@ export function seedCrossMachineOptimisticChatSession(
   );
 }
 
-/** Removes a foreign optimistic row after a successful pinned delete. */
+/** Removes a foreign optimistic or hydrated row after a successful pinned delete. */
 export function cancelCrossMachineOptimisticChatSession(
   binding: OpenProjectBinding,
   sessionId: string,
@@ -1164,6 +1322,16 @@ export function cancelCrossMachineOptimisticChatSession(
   pending?.delete(sessionId);
   if (pending && pending.size === 0) {
     pendingForeignOptimisticSessionsByBinding.delete(binding.key);
+  }
+  const hydrated = hydratedForeignSessionsByBinding.get(binding.key);
+  hydrated?.delete(sessionId);
+  if (hydrated && hydrated.size === 0) {
+    hydratedForeignSessionsByBinding.delete(binding.key);
+  }
+  const older = olderSettledForeignSessionsByBinding.get(binding.key);
+  older?.delete(sessionId);
+  if (older && older.size === 0) {
+    olderSettledForeignSessionsByBinding.delete(binding.key);
   }
   const store = rootAppStoreApi.getState();
   const existing = machineEntryForBinding(store, binding);
@@ -1176,30 +1344,74 @@ export function cancelCrossMachineOptimisticChatSession(
   }
 }
 
-/** Retains foreign optimistic rows across stale in-flight list responses. */
+/** Retains foreign optimistic and on-demand hydrated rows across periodic list responses. */
 export function reconcileCrossMachineOptimisticSessions(
   binding: OpenProjectBinding,
   incoming: TerminalSessionSummary[],
   nowMs: number = Date.now(),
+  options: { isFullFirstPage?: boolean } = {},
 ): TerminalSessionSummary[] {
   const sessions = applyPendingForeignPins(binding, incoming, nowMs);
   const pending = pendingForeignOptimisticSessionsByBinding.get(binding.key);
-  if (!pending?.size) return sessions;
-  const authoritativeIds = new Set(sessions.map((session) => session.id));
-  const retained: TerminalSessionSummary[] = [];
-  for (const [sessionId, entry] of pending) {
-    if (authoritativeIds.has(sessionId)) {
-      pending.delete(sessionId);
-    } else if (nowMs - entry.createdAtMs > FOREIGN_OPTIMISTIC_SESSION_TTL_MS) {
-      pending.delete(sessionId);
-    } else {
-      retained.push(entry.session);
+  const hydrated = hydratedForeignSessionsByBinding.get(binding.key);
+  const older = olderSettledForeignSessionsByBinding.get(binding.key);
+  if (!pending?.size && !hydrated?.size && !older?.size) return sessions;
+  const authoritativeById = new Map(sessions.map((session) => [session.id, session] as const));
+  const retainedOptimistic: TerminalSessionSummary[] = [];
+  const retainedHydrated: TerminalSessionSummary[] = [];
+  const retainedIds = new Set<string>();
+  if (pending?.size) {
+    for (const [sessionId, entry] of pending) {
+      if (authoritativeById.has(sessionId)) {
+        pending.delete(sessionId);
+      } else if (nowMs - entry.createdAtMs > FOREIGN_OPTIMISTIC_SESSION_TTL_MS) {
+        pending.delete(sessionId);
+      } else {
+        retainedOptimistic.push(entry.session);
+        retainedIds.add(sessionId);
+      }
+    }
+    if (pending.size === 0) {
+      pendingForeignOptimisticSessionsByBinding.delete(binding.key);
     }
   }
-  if (pending.size === 0) {
-    pendingForeignOptimisticSessionsByBinding.delete(binding.key);
+  if (hydrated?.size) {
+    for (const [sessionId, entry] of hydrated) {
+      const authoritative = authoritativeById.get(sessionId);
+      if (authoritative) {
+        // Refresh the retained snapshot so it stays fresh if it later drops past the settled cap.
+        hydrated.set(sessionId, authoritative);
+      } else if (!retainedIds.has(sessionId)) {
+        retainedHydrated.push(entry);
+        retainedIds.add(sessionId);
+      }
+    }
   }
-  return retained.length > 0 ? [...retained, ...sessions] : sessions;
+  if (older?.size) {
+    for (const [sessionId, entry] of older) {
+      const authoritative = authoritativeById.get(sessionId);
+      if (authoritative) {
+        // Retire from the older bucket ONLY when confirmed on a genuine full
+        // first-page list (never when reconciling a narrow cadence or event patch
+        // that echoed the already-merged slice back to us).
+        if (options.isFullFirstPage) {
+          older.delete(sessionId);
+        } else {
+          older.set(sessionId, authoritative);
+        }
+      } else if (!retainedIds.has(sessionId)) {
+        retainedHydrated.push(entry);
+        retainedIds.add(sessionId);
+      }
+    }
+    if (older.size === 0) olderSettledForeignSessionsByBinding.delete(binding.key);
+  }
+  const merged = retainedHydrated.length > 0
+    ? mergeSessionsByStartedAtDesc(sessions, applyPendingForeignPins(binding, retainedHydrated, nowMs))
+    : sessions;
+  return retainedOptimistic.length > 0
+    ? [...applyPendingForeignPins(binding, retainedOptimistic, nowMs), ...merged]
+    : merged;
 }
 
 /** `refs/heads/x`, `x`, and `  x  ` are the same branch (matches laneDivergence). */
@@ -2013,11 +2225,156 @@ function foreignSessionListArgs(machineId: string): ListSessionsArgs {
     : FOREIGN_SESSION_LIST_ARGS;
 }
 
-function noteForeignSessionPage(machineId: string, sessions: readonly TerminalSessionSummary[]): void {
-  if (runtime.legacySessionPageMachineIds.has(machineId)) return;
+function noteForeignSessionPage(
+  machineId: string,
+  sessions: readonly TerminalSessionSummary[],
+  binding?: OpenProjectBinding,
+  machineName?: string,
+): void {
   let settled = 0;
   for (const session of sessions) if (session.settledAt) settled += 1;
-  if (settled > FOREIGN_SETTLED_SESSION_LIMIT) runtime.legacySessionPageMachineIds.add(machineId);
+  if (!runtime.legacySessionPageMachineIds.has(machineId) && settled > FOREIGN_SETTLED_SESSION_LIMIT) {
+    runtime.legacySessionPageMachineIds.add(machineId);
+  }
+  if (!binding) return;
+  const isLegacy = runtime.legacySessionPageMachineIds.has(machineId);
+  const unsettled = sessions.length - settled;
+  const expectedSettledRoom = settledRoomFor(FOREIGN_SETTLED_SESSION_LIMIT, FOREIGN_SESSION_LIMIT, unsettled);
+  const existing = foreignSettledPagingByMachineId.get(machineId);
+  const pageWasFull = expectedSettledRoom > 0 && settled >= expectedSettledRoom;
+  if (isLegacy || !pageWasFull) {
+    if (existing) {
+      foreignSettledPagingByMachineId.set(machineId, {
+        ...existing,
+        binding,
+        machineName: machineName ?? existing.machineName,
+        hasMore: false,
+      });
+      emitForeignSettledPagingChange();
+    }
+    return;
+  }
+  const firstPageCursor = oldestSettledSessionCursor(sessions);
+  const hasOlderLoaded = (olderSettledForeignSessionsByBinding.get(binding.key)?.size ?? 0) > 0;
+  if (existing && existing.binding.key === binding.key && (existing.exhausted || hasOlderLoaded)) {
+    foreignSettledPagingByMachineId.set(machineId, {
+      ...existing,
+      binding,
+      machineName: machineName ?? existing.machineName,
+      hasMore: !existing.exhausted && existing.cursor != null,
+    });
+  } else {
+    foreignSettledPagingByMachineId.set(machineId, {
+      machineId,
+      machineName: machineName ?? machineId,
+      binding,
+      hasMore: firstPageCursor != null,
+      loading: existing?.loading ?? false,
+      ...(existing?.loadingToken !== undefined ? { loadingToken: existing.loadingToken } : {}),
+      exhausted: false,
+      cursor: firstPageCursor,
+    });
+  }
+  emitForeignSettledPagingChange();
+}
+
+/**
+ * Loads the next page of older top-level settled sessions from every online
+ * foreign machine that still has more settled history beyond its initial page.
+ */
+export async function loadMoreForeignSettledSessions(): Promise<void> {
+  const listSessions = window.ade?.sessions?.list;
+  if (!isAdeAvailable(listSessions)) return;
+  const candidates = [...foreignSettledPagingByMachineId.values()].filter(
+    (entry) => entry.hasMore && !entry.loading && !entry.exhausted && entry.cursor != null && isForeignMachineOnline(entry.machineId),
+  );
+  if (candidates.length === 0) return;
+  await Promise.all(
+    candidates.map(async (entry) => {
+      const current = foreignSettledPagingByMachineId.get(entry.machineId);
+      if (!current || current.loading || !current.hasMore || !current.cursor || !isForeignMachineOnline(entry.machineId)) return;
+      const requestedCursor = current.cursor;
+      const requestedBindingKey = current.binding.key;
+      const requestToken = ++foreignSettledLoadingTokenSeq;
+      foreignSettledPagingByMachineId.set(entry.machineId, { ...current, loading: true, loadingToken: requestToken });
+      emitForeignSettledPagingChange();
+      try {
+        const timeoutMs = entry.binding.kind === "remote"
+          ? machineReadTimeoutMs(entry.binding.targetId, "light")
+          : MACHINE_READ_TIMEOUT_MS;
+        const raw = await withTimeout(
+          trackMachineCall(
+            entry.machineId,
+            listSessions(
+              {
+                limit: FOREIGN_SETTLED_SESSION_LIMIT,
+                settledLimit: FOREIGN_SETTLED_SESSION_LIMIT,
+                includeArchived: false,
+                excludeSettledSubagents: true,
+                settledOnly: true,
+                settledBefore: requestedCursor,
+              },
+              entry.binding,
+              { authoritative: true },
+            ),
+          ),
+          timeoutMs,
+          `session.list older settled on ${entry.machineName}`,
+        );
+        // Scope changes clear `foreignSettledPagingByMachineId`, so checking
+        // `latest.binding.key` and `latest.loadingToken` guards against stale
+        // scopes without discarding valid reads across 10s background refreshes.
+        const latest = foreignSettledPagingByMachineId.get(entry.machineId);
+        if (!latest || latest.binding.key !== requestedBindingKey || latest.loadingToken !== requestToken) return;
+        const decoded = decodeForeignSessions(raw).filter((session) => Boolean(session.settledAt));
+        const store = rootAppStoreApi.getState();
+        const existingSlice = store.crossMachineLanesByMachineId[entry.machineId];
+        const existingIds = new Set((existingSlice?.sessions ?? []).map((session) => session.id));
+        const newlyAdded = decoded.filter((session) => !existingIds.has(session.id));
+        let olderBucket = olderSettledForeignSessionsByBinding.get(entry.binding.key);
+        if (newlyAdded.length > 0) {
+          if (!olderBucket) {
+            olderBucket = new Map();
+            olderSettledForeignSessionsByBinding.set(entry.binding.key, olderBucket);
+          }
+          for (const row of newlyAdded) {
+            olderBucket.set(row.id, row);
+            if (olderBucket.size > MAX_OLDER_SETTLED_SESSIONS_PER_BINDING) {
+              const oldestKey = olderBucket.keys().next().value;
+              if (oldestKey !== undefined) olderBucket.delete(oldestKey);
+            }
+          }
+          if (existingSlice) {
+            store.mergeCrossMachineLanes({
+              machineId: entry.machineId,
+              machineName: existingSlice.machineName,
+              sessions: mergeSessionsByStartedAtDesc(existingSlice.sessions, newlyAdded),
+            });
+          }
+        }
+        const pageOldestCursor = oldestSettledSessionCursor(decoded);
+        const advanced = isSettledCursorStrictlyOlder(pageOldestCursor, requestedCursor);
+        const nextCursor = advanced ? pageOldestCursor : requestedCursor;
+        const reachedCap = (olderBucket?.size ?? 0) >= MAX_OLDER_SETTLED_SESSIONS_PER_BINDING;
+        const exhausted = !advanced || decoded.length < FOREIGN_SETTLED_SESSION_LIMIT || reachedCap;
+        foreignSettledPagingByMachineId.set(entry.machineId, {
+          ...latest,
+          loading: false,
+          exhausted,
+          hasMore: !exhausted && nextCursor != null,
+          cursor: nextCursor,
+        });
+      } catch {
+        // Handled by finally: releases loading if this request still owns the slot.
+      } finally {
+        const latest = foreignSettledPagingByMachineId.get(entry.machineId);
+        if (latest && latest.loading && latest.loadingToken === requestToken) {
+          foreignSettledPagingByMachineId.set(entry.machineId, { ...latest, loading: false });
+        }
+        emitForeignSettledPagingChange();
+      }
+    }),
+  );
 }
 
 function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
@@ -2293,7 +2650,6 @@ async function readMachine(
     if (generation !== runtime.generation) return;
     const sessions = decodeForeignSessions(sessionsAnswer.result);
     if (sessionsAnswer.full) {
-      noteForeignSessionPage(machineId, sessions);
       sessionFeeds.noteFullSessionList(machineId, targetId, previousSessions, sessions);
     }
     // A chat is rendered under its lane, so a chat launched on a lane this
@@ -2340,11 +2696,15 @@ async function readMachine(
       // Same retention contract as lanes: a PR read that failed or was not due
       // this tick omits the key, so the machine keeps what it last reported.
       ...(prResult ? { prs: prResult } : {}),
-      sessions: reconcileCrossMachineOptimisticSessions(binding, sessions),
+      sessions: reconcileCrossMachineOptimisticSessions(binding, sessions, Date.now(), {
+        isFullFirstPage: sessionsAnswer.full,
+      }),
       error: null,
     });
-    // Only a full page can say a launched chat is absent from it.
+    // Only a full page can say a launched chat is absent from it, and paging
+    // availability must publish AFTER the online slice commits to the store.
     if (sessionsAnswer.full) {
+      noteForeignSessionPage(machineId, sessions, binding, machineName);
       noteChatLaunchSourceRead(chatLaunchBindingKey(binding), readStartedAtMs, new Set(sessions.map((session) => session.id)));
     }
   } catch (error) {
@@ -2465,7 +2825,6 @@ async function readThisMachine(
       lanesDue ? readPrs() : null,
     ]);
     if (generation !== runtime.generation) return;
-    noteForeignSessionPage(slotId, sessions);
     sessionFeeds.noteListedSessions(slotId, sessions);
     const lanes = await resolveLaneCadence(
       slotId,
@@ -2489,9 +2848,12 @@ async function readThisMachine(
       online: true,
       ...(lanes ? { lanes } : {}),
       ...(prs ? { prs } : {}),
-      sessions: reconcileCrossMachineOptimisticSessions(binding, sessions),
+      sessions: reconcileCrossMachineOptimisticSessions(binding, sessions, Date.now(), {
+        isFullFirstPage: true,
+      }),
       error: null,
     });
+    noteForeignSessionPage(slotId, sessions, binding, THIS_MACHINE_NAME);
     noteChatLaunchSourceRead(chatLaunchBindingKey(binding), readStartedAtMs, new Set(sessions.map((session) => session.id)));
   } catch (error) {
     if (generation !== runtime.generation) return;
@@ -2665,6 +3027,9 @@ const sessionFeeds = createSessionFeeds({
       machineName,
       sessions: reconcileCrossMachineOptimisticSessions(binding, sessions),
     });
+  },
+  onSessionsDropped: (binding, sessionIds) => {
+    evictCrossMachineHydratedSessions(binding, sessionIds);
   },
   callInFlight: (machineId) => machineCallsInFlight.has(machineId),
   trackCall: trackMachineCall,
@@ -3155,6 +3520,11 @@ function applyReachability(): void {
       forgetLaneReads(machineId);
       runtime.unresolvedLaneIdsByMachineId.delete(machineId);
       runtime.legacySessionPageMachineIds.delete(machineId);
+      const pagingEntry = foreignSettledPagingByMachineId.get(machineId);
+      if (pagingEntry) {
+        olderSettledForeignSessionsByBinding.delete(pagingEntry.binding.key);
+        foreignSettledPagingByMachineId.delete(machineId);
+      }
     }
     store.dropCrossMachineLanes(forgotten);
   }
@@ -3162,6 +3532,7 @@ function applyReachability(): void {
   const dimmed = Object.entries(store.crossMachineLanesByMachineId).some(([machineId, entry]) =>
     entry.online && machineIdOfSlot(machineId) !== THIS_MACHINE_ID && !reachableIds.has(machineId) && !forgotten.includes(machineId));
   store.setCrossMachineMachinesOnline(reachable);
+  emitForeignSettledPagingChange();
   // Reconnecting: held through a drop (inside its redial floor, still online),
   // or dimmed past the floor while this app still redials it fast. Both are
   // listed with what they last sent, marked as not current; a machine given
@@ -3748,6 +4119,8 @@ function resetMachineTracking(): void {
   runtime.laneStatusReadAtMsByMachineId.clear();
   runtime.unresolvedLaneIdsByMachineId.clear();
   runtime.legacySessionPageMachineIds.clear();
+  hydratedForeignSessionsByBinding.clear();
+  clearForeignSettledPagingState();
   runtime.connectionsReadSignature = null;
 }
 
@@ -4131,6 +4504,8 @@ export function resetCrossMachineLaneSyncForTest(): void {
   forgetKeptSlices();
   runtime.connections = [];
   pendingForeignOptimisticSessionsByBinding.clear();
+  hydratedForeignSessionsByBinding.clear();
+  clearForeignSettledPagingState();
   pendingForeignPinsByBinding.clear();
   clearRetainedSlots();
   projectListReadAtMs.clear();

@@ -17076,6 +17076,7 @@ export function createAgentChatService(args: {
   const persistedReadOnlyStateFacts = createStampedFileFactCache<{
     state: PersistedChatState;
     hasExplicitSdkSessionId: boolean;
+    fromRecovery?: boolean;
   } | null>({ maxEntries: 2_000 });
   const LAST_PERSISTED_CONTENT_MAX_ENTRIES = 2_000;
   const lastPersistedContentByPath = new Map<string, {
@@ -26642,6 +26643,73 @@ export function createAgentChatService(args: {
     });
   };
 
+  const lastSyncedSpawnLineageKey = new Map<string, string>();
+
+  const syncSpawnLineageIfChanged = (
+    sessionId: string,
+    orchestrationParentSessionId: string | null | undefined,
+    spawnKind: AgentChatSpawnKind | null | undefined,
+    isHidden: boolean = false,
+  ): void => {
+    const parentId = typeof orchestrationParentSessionId === "string" && orchestrationParentSessionId.trim().length > 0
+      ? orchestrationParentSessionId.trim()
+      : null;
+    const normalizedKind: AgentChatSpawnKind | null = spawnKind === "subagent" || spawnKind === "peer"
+      ? spawnKind
+      : null;
+    const fingerprint = `${parentId ?? ""}\u0000${normalizedKind ?? ""}\u0000${isHidden ? "1" : "0"}`;
+    if (lastSyncedSpawnLineageKey.get(sessionId) === fingerprint) return;
+    try {
+      sessionService.upsertSpawnLineage?.([{
+        sessionId,
+        orchestrationParentSessionId: parentId,
+        spawnKind: normalizedKind,
+        isHidden,
+      }]);
+      lastSyncedSpawnLineageKey.set(sessionId, fingerprint);
+    } catch {
+      // Best-effort local index update; lazy backfill retries on next list read.
+    }
+  };
+
+  /**
+   * Read only the spawn lineage (parent id + spawnKind + hidden flag) for the
+   * requested chat session ids without constructing full chat summaries. Used
+   * for one-time lazy backfill of the local SQLite `session_spawn_lineage` index.
+   */
+  const readSpawnLineage = (
+    sessionIds: readonly string[],
+  ): Array<{
+    sessionId: string;
+    orchestrationParentSessionId: string | null;
+    spawnKind: AgentChatSpawnKind | null;
+    isHidden: boolean;
+  }> => {
+    const entries: Array<{
+      sessionId: string;
+      orchestrationParentSessionId: string | null;
+      spawnKind: AgentChatSpawnKind | null;
+      isHidden: boolean;
+    }> = [];
+    for (const rawId of sessionIds) {
+      const id = typeof rawId === "string" ? rawId.trim() : "";
+      if (!id) continue;
+      const live = managedSessions.get(id)?.session;
+      const source = live ?? readPersistedStateReadOnly(id, undefined, { primaryOnly: true });
+      if (!source) continue;
+      const parentId = typeof source.orchestrationParentSessionId === "string"
+        && source.orchestrationParentSessionId.trim().length > 0
+        ? source.orchestrationParentSessionId.trim()
+        : null;
+      const spawnKind: AgentChatSpawnKind | null = source.spawnKind === "subagent" || source.spawnKind === "peer"
+        ? source.spawnKind
+        : null;
+      const isHidden = Boolean(source.identityKey || source.sideChatParentSessionId);
+      entries.push({ sessionId: id, orchestrationParentSessionId: parentId, spawnKind, isHidden });
+    }
+    return entries;
+  };
+
   const persistChatState = (
     managed: ManagedChatSession,
     options: { fsync?: boolean; sync?: boolean } = {},
@@ -27116,6 +27184,13 @@ export function createAgentChatService(args: {
       ...(historyGeneration > 1 ? { historyGeneration } : {}),
       updatedAt: nowIso()
     };
+
+    syncSpawnLineageIfChanged(
+      managed.session.id,
+      payload.orchestrationParentSessionId,
+      payload.spawnKind,
+      Boolean(payload.identityKey || payload.sideChatParentSessionId),
+    );
 
     const currentPointerState = persistedPointerState(payload);
     const currentPointerFingerprint = pointerFingerprint(currentPointerState);
@@ -27920,6 +27995,7 @@ export function createAgentChatService(args: {
   const readPersistedStateReadOnly = (
     sessionId: string,
     scope?: SummaryCallScope,
+    options?: { primaryOnly?: boolean },
   ): PersistedChatState | null => {
     flushCoalescedPersist(sessionId);
     const filePath = metadataPathFor(sessionId);
@@ -27953,11 +28029,12 @@ export function createAgentChatService(args: {
       const hydrated = hydratePersistedChatStateRecord(sessionId, rawValue, scope);
       if (!hydrated) return { fact: null, cacheable: false };
       return {
-        fact: { state: hydrated, hasExplicitSdkSessionId },
+        fact: { state: hydrated, hasExplicitSdkSessionId, fromRecovery: source === "previous" },
         cacheable: source === "primary" && hasExplicitUpdatedAt,
       };
     });
     if (!fact) return null;
+    if (options?.primaryOnly && fact.fromRecovery) return null;
     if (fact.state.provider === "claude" && !fact.hasExplicitSdkSessionId) {
       const pointerSessionId = claudeResumePointer(
         sessionId,
@@ -89723,7 +89800,20 @@ export function createAgentChatService(args: {
     // Summarizing a row also repairs its orphan, so only the rows left
     // unsummarized are repaired here. An unnamed list summarizes every row.
     if (namedIds) repairOrphanedChildren(chatRows, namedIds);
-    const summarizedRows = namedIds ? chatRows.filter((row) => namedIds.has(row.id)) : chatRows;
+    let summarizedRows = namedIds ? chatRows.filter((row) => namedIds.has(row.id)) : chatRows;
+    // If the caller explicitly named sessionIds outside the newest-500 window
+    // (for example an older settled cursor page), fetch those rows directly by
+    // primary key so older pages still receive full chat projection.
+    if (namedIds && summarizedRows.length < namedIds.size && typeof sessionService.getByIds === "function") {
+      const present = new Set(summarizedRows.map((row) => row.id));
+      const missingIds = [...namedIds].filter((id) => !present.has(id));
+      if (missingIds.length > 0) {
+        const extra = sessionService.getByIds(missingIds).filter((row) => (
+          isChatToolType(row.toolType) && (!laneId || row.laneId === laneId)
+        ));
+        if (extra.length > 0) summarizedRows = [...summarizedRows, ...extra];
+      }
+    }
     const includeIdentity = options?.includeIdentity === true;
     const includeAutomation = options?.includeAutomation === true;
     const includeArchived = options?.includeArchived !== false;
@@ -97522,6 +97612,7 @@ export function createAgentChatService(args: {
     cancelCoalescedPersist(trimmedSessionId);
     lastPersistedContentByPath.delete(metadataPathFor(trimmedSessionId));
     lastPersistedPointerFingerprints.delete(trimmedSessionId);
+    lastSyncedSpawnLineageKey.delete(trimmedSessionId);
     releaseRemoteWorkOfEndedChat(trimmedSessionId, "deleted");
     forgetRemoteWork(trimmedSessionId);
     quietTurnHandler.forget(trimmedSessionId);
@@ -107229,6 +107320,7 @@ ${schedule.prompt}`
       return cli ? agentCliActions.regenerateSessionMetadata(cli, args) : regenerateSessionMetadata(args);
     },
     setSpawnKind,
+    readSpawnLineage,
     requestQuietReport,
     setParent,
     dismissSubagentTakeoverPrompt,

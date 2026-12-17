@@ -11,7 +11,18 @@ import { buildAllMachineLanes, createLaneMachineRouter } from "./laneMachineRout
 import { rowShowsConnected } from "./cloudRestingRows";
 import { refreshCloudSavedChats } from "./cloudSavedChatsSync";
 import { useCloudMachines } from "../components/remoteTargets/useCloudMachines";
-import { buildCrossMachineLaneRows, resetCrossMachineLaneSyncForTest, selectOtherMachineBranchStates, useRetainedCrossMachineSlices, startCrossMachineLaneSync } from "./crossMachineLanes";
+import {
+  buildCrossMachineLaneRows,
+  cancelCrossMachineOptimisticChatSession,
+  reconcileCrossMachineOptimisticSessions,
+  resetCrossMachineLaneSyncForTest,
+  retainCrossMachineHydratedSession,
+  selectOtherMachineBranchStates,
+  startCrossMachineLaneSync,
+  useRetainedCrossMachineSlices,
+} from "./crossMachineLanes";
+import { publishAccountStatus } from "../lib/account";
+import { accountScope } from "./accountScopedStorage";
 import { forgetKeptSlices } from "./crossMachineLaneMemory";
 
 const originalAde = globalThis.window.ade;
@@ -588,5 +599,39 @@ describe("a chat after its ADE Cloud computer moved", () => {
     expect(holders.map((row) => (row.binding?.kind === "remote" ? row.binding.targetId : null))).toEqual([owner]);
     expect(holders[0]!.sessions.find((session) => session.id === "chat-1")!.cloudSavedCopy === true).toBe(savedCopy);
     expect(rowShowsConnected(holders[0]!)).toBe(looksConnected);
+  });
+
+  it("retains hydrated foreign sessions in startedAt order, evicts on delete, and clears on account drop", () => {
+    const binding = bindingOf("target-studio");
+    const newer = makeSession({ id: "newer-live", startedAt: "2026-07-20T12:00:00.000Z" });
+    const olderHydrated = makeSession({
+      id: "older-parent",
+      startedAt: "2026-07-20T08:00:00.000Z",
+      settledAt: "2026-07-20T11:00:00.000Z",
+    });
+
+    useAppStore.getState().mergeCrossMachineLanes({
+      machineId: "target-studio",
+      machineName: "Studio",
+      targetId: "target-studio",
+      projectId: "proj",
+      binding,
+      online: true,
+      lanes: [makeLane()],
+      sessions: [newer],
+    });
+
+    retainCrossMachineHydratedSession(olderHydrated, binding);
+    const mergedAfterPoll = reconcileCrossMachineOptimisticSessions(binding, [newer]);
+    expect(mergedAfterPoll.map((row) => row.id)).toEqual(["newer-live", "older-parent"]);
+
+    cancelCrossMachineOptimisticChatSession(binding, "older-parent");
+    expect(reconcileCrossMachineOptimisticSessions(binding, [newer]).map((row) => row.id)).toEqual(["newer-live"]);
+
+    retainCrossMachineHydratedSession(olderHydrated, binding);
+    accountScope();
+    publishAccountStatus({ signedIn: true, userId: "user-a", email: null, name: null, expiresAt: null, provider: null, imageUrl: null } as never);
+    publishAccountStatus({ signedIn: false, userId: null, email: null, name: null, expiresAt: null, provider: null, imageUrl: null } as never);
+    expect(reconcileCrossMachineOptimisticSessions(binding, [newer]).map((row) => row.id)).toEqual(["newer-live"]);
   });
 });

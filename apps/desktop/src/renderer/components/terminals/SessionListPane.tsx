@@ -737,6 +737,7 @@ function StickyGroupHeader({
   label,
   namingLaneId,
   count,
+  countSuffix = "",
   collapsed,
   onToggleCollapsed,
   onContextMenu,
@@ -769,6 +770,7 @@ function StickyGroupHeader({
   /** Local lane whose fallback identity should be masked while auto naming. */
   namingLaneId?: string;
   count: number;
+  countSuffix?: string;
   collapsed: boolean;
   onToggleCollapsed: () => void;
   onContextMenu?: (e: React.MouseEvent<HTMLElement>) => void;
@@ -1024,7 +1026,7 @@ function StickyGroupHeader({
                 title={laneHeaderTitle}
               >
                 <LaneNamingLabel laneName={label} naming={namingLane} />
-                {showInlineCount ? ` (${count})` : null}
+                {showInlineCount ? ` (${count}${countSuffix})` : null}
               </span>
               {/* Branch sits immediately right of the label and expands to fill
                   whatever space is free, truncating only when it runs out. */}
@@ -1305,6 +1307,9 @@ export const SessionListPane = React.memo(function SessionListPane({
   handoffJobs = [],
   crossMachineSyncActive = true,
   firstLoadRetrying = false,
+  hasMoreSettled = false,
+  loadingMoreSettled = false,
+  onLoadMoreSettled,
   resolveSessionRuntimePin,
 }: {
   lanes: LaneSummary[];
@@ -1454,6 +1459,10 @@ export const SessionListPane = React.memo(function SessionListPane({
   handoffJobs?: HandoffLaunchJob[];
   crossMachineSyncActive?: boolean;
   /** The list has never loaded and is still trying, so an empty list says nothing yet. */
+  /** True when local or connected machines have older top-level settled rows beyond the initial page. */
+  hasMoreSettled?: boolean;
+  loadingMoreSettled?: boolean;
+  onLoadMoreSettled?: () => void;
   firstLoadRetrying?: boolean;
   /**
    * The machine a chat runs on: the tab's copy for its own lanes, `null` when
@@ -3526,10 +3535,13 @@ export const SessionListPane = React.memo(function SessionListPane({
 
     const renderSingleCard = (session: TerminalSessionSummary) => {
       const subagents = markNesting.subagentsByParentId.get(session.id);
-      if (!subagents?.length) return renderCardCore(session, cardOptions);
+      if (!subagents?.length && !session.settledSubagentCount) return renderCardCore(session, cardOptions);
       return renderCardCore(session, {
         ...cardOptions,
-        subagentMark: stableSubagentMark(session.id, nestedSubagentMark(subagents, foreignFilingNowMs)),
+        subagentMark: stableSubagentMark(
+          session.id,
+          nestedSubagentMark(subagents ?? EMPTY_SESSIONS, foreignFilingNowMs, session.settledSubagentCount),
+        ),
       });
     };
 
@@ -3889,6 +3901,21 @@ export const SessionListPane = React.memo(function SessionListPane({
     );
   };
 
+  const renderLoadMoreSettledButton = () => {
+    if (!hasMoreSettled || !onLoadMoreSettled) return null;
+    return (
+      <button
+        type="button"
+        disabled={loadingMoreSettled}
+        onClick={() => onLoadMoreSettled()}
+        data-testid="load-more-settled-sessions"
+        className="mx-1 mt-1 flex w-[calc(100%-0.5rem)] items-center justify-center rounded-md px-2 py-1.5 text-[11px] font-medium text-muted-foreground transition-colors hover:bg-muted/60 hover:text-foreground disabled:cursor-default disabled:opacity-60"
+      >
+        {loadingMoreSettled ? "Loading older…" : "Show older settled"}
+      </button>
+    );
+  };
+
   const renderSettledStatusSection = () => {
     if (isByLane || flatLists.settled.length === 0) return null;
     const collapsed = isQuietShelfCollapsed(workCollapsedSectionIds, "status:settled");
@@ -3900,10 +3927,16 @@ export const SessionListPane = React.memo(function SessionListPane({
         variant="quiet-shelf"
         tone="settled"
         count={flatLists.settled.length}
+        countSuffix={hasMoreSettled ? "+" : ""}
         collapsed={collapsed}
         onToggleCollapsed={() => toggleWorkSectionCollapsed(quietShelfOpenMarker("status:settled"))}
       >
-        {collapsed ? null : renderCards(flatLists.settled)}
+        {collapsed ? null : (
+          <>
+            {renderCards(flatLists.settled)}
+            {renderLoadMoreSettledButton()}
+          </>
+        )}
       </StickyGroupHeader>
     );
   };
@@ -4009,6 +4042,7 @@ export const SessionListPane = React.memo(function SessionListPane({
           {renderSettledStatusSection()}
         </>
       ))}
+      {flatLists.settled.length === 0 ? renderLoadMoreSettledButton() : null}
     </div>
     );
   };
@@ -5325,8 +5359,11 @@ export const SessionListPane = React.memo(function SessionListPane({
       machineMarker: member.machineMarker,
       nesting: member.nesting,
       markNesting: member.markNesting,
-      subagentMark: subs?.length
-        ? stableSubagentMark(member.session.id, nestedSubagentMark(subs, foreignFilingNowMs))
+      subagentMark: subs?.length || member.session.settledSubagentCount
+        ? stableSubagentMark(
+            member.session.id,
+            nestedSubagentMark(subs ?? EMPTY_SESSIONS, foreignFilingNowMs, member.session.settledSubagentCount),
+          )
         : null,
     });
   };
@@ -6002,6 +6039,7 @@ export const SessionListPane = React.memo(function SessionListPane({
                 tone="settled"
                 heading
                 count={effectiveSettledShelfCount}
+                countSuffix={hasMoreSettled ? "+" : ""}
                 collapsed={settledShelfCollapsed}
                 onToggleCollapsed={() => toggleWorkSectionCollapsed(quietShelfOpenMarker("lane-shelf:settled"))}
               >
@@ -6012,6 +6050,7 @@ export const SessionListPane = React.memo(function SessionListPane({
                       clusteredShelfItems(ungroupedSettledLaneItems, workGroupBuckets.groupedSessionIds),
                       SHELF_BODY_STACK_CLASS,
                     )}
+                    {renderLoadMoreSettledButton()}
                   </div>
                 )}
               </StickyGroupHeader>
@@ -6019,6 +6058,7 @@ export const SessionListPane = React.memo(function SessionListPane({
           );
         })(),
       )}
+      {effectiveSettledShelfCount === 0 ? renderLoadMoreSettledButton() : null}
     </div>
   );
 
@@ -6080,6 +6120,7 @@ export const SessionListPane = React.memo(function SessionListPane({
             {renderSettledStatusSection()}
           </>
         ))}
+        {flatLists.settled.length === 0 ? renderLoadMoreSettledButton() : null}
       </div>
     );
   };
