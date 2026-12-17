@@ -164,6 +164,8 @@ export type AgentLedgerStoredEntry = {
   sessionId: string;
   key: string;
   machineKey: string | null;
+  resolvedAt: number | null;
+  resolvedNote: string | null;
   category: AgentLedgerCategory;
   source: AgentLedgerSource;
   status: AgentLedgerStatus;

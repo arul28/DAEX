@@ -16417,12 +16417,18 @@ function AgentChatPaneContent({
           if (targetLaneId === laneId && canRefreshPinnedProject(options.pin)) void refreshSessions({ force: true });
         }).catch(() => { /* warmup is best-effort */ });
       }
-      if (options.notify) notifySessionCreated(created, options.notifyOptions);
+      if (options.notify) {
+        notifySessionCreated(created, options.pin ? {
+          ...options.notifyOptions,
+          runtimePin: options.pin,
+          laneName: handoffLaneLabel(targetLaneId) ?? targetLaneId,
+        } : options.notifyOptions);
+      }
       if (!options.sendFollows && targetLaneId === laneId && canRefreshPinnedProject(options.pin)) {
         void refreshSessions({ force: true }).catch(() => {});
       }
       return created;
-  }, [adoptCreatedLaneSession, canRefreshPinnedProject, laneId, notifySessionCreated, refreshSessions, setSelectedSessionId, takeLaneCreateRequest]);
+  }, [adoptCreatedLaneSession, canRefreshPinnedProject, handoffLaneLabel, laneId, notifySessionCreated, refreshSessions, setSelectedSessionId, takeLaneCreateRequest]);
 
   /** `machine`: the draft's computer at Enter; the pane may show another computer's chat by now. */
   const createSession = useCallback(async (machine?: OpenProjectBinding | null): Promise<string | null> => {
