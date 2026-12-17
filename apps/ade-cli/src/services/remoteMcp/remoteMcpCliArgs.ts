@@ -33,16 +33,45 @@ function extractDaexWords(input: Record<string, unknown>): string[] | null {
   return null;
 }
 
+/** Value-taking CLI options skipped when locating the positional subcommand (e.g. `cloud --machine-key k resize`). */
+const SUBCOMMAND_OPTION_VALUE_FLAGS: ReadonlySet<string> = new Set([
+  "--machine",
+  "--machine-key",
+  "--machine-project",
+  "--project",
+  "--lane",
+  "--session",
+  "--launch-id",
+  "--size",
+  "--os",
+  "--provider",
+  "--model",
+  "--from",
+  "--on",
+  "--branch-name",
+  "--existing-branch",
+  "--name",
+  "--origin",
+  "--disk",
+  "--free",
+  "--need-free",
+  "--timeout-ms",
+  "--socket",
+  "--dir",
+  "--cwd",
+  "-C",
+]);
+
 function commandAndSubcommand(words: readonly string[]): { cmd: string; sub: string } {
   const start = words[0] === "daex" || words[0] === "ade" ? 1 : 0;
   const cmd = words[start] ?? "";
-  // Skip leading flags (e.g. `cloud --json work-state`) so the subcommand is
-  // resolved consistently regardless of flag order.
+  // Skip leading flags and their values (e.g. `cloud --machine-key k resize`)
+  // so the subcommand is resolved consistently regardless of flag order.
   let sub = "";
   for (let i = start + 1; i < words.length; i += 1) {
     const word = words[i]!;
     if (word === "--") break;
-    if (VALUE_FLAGS_SKIP.has(word)) {
+    if (VALUE_FLAGS_SKIP.has(word) || SUBCOMMAND_OPTION_VALUE_FLAGS.has(word)) {
       i += 1;
       continue;
     }
@@ -51,6 +80,26 @@ function commandAndSubcommand(words: readonly string[]): { cmd: string; sub: str
     break;
   }
   return { cmd, sub };
+}
+
+/** True only for new cloud lane launches (`chat create|launch`, `lanes create`), not brain-local `launch-status`/`launch-cancel`. */
+function isCloudLaneStartSubcommand(cmd: string, sub: string): boolean {
+  if (cmd === "chat" || cmd === "chats") return sub === "create" || sub === "launch";
+  if (cmd === "lanes" || cmd === "lane") return sub === "create";
+  return false;
+}
+
+/**
+ * True when a `daex` tool call targets DAEX Cloud (`daex cloud ...` or a
+ * `--machine cloud` lane command) and may block on a 5-minute approval card
+ * plus cloud launch provisioning.
+ */
+export function isCloudApprovalTimeoutDaexCall(input: Record<string, unknown>): boolean {
+  const words = extractDaexWords(input);
+  if (!words || words.length === 0) return false;
+  const { cmd, sub } = commandAndSubcommand(words);
+  if (cmd === "cloud") return true;
+  return isCloudLaneSubcommand(cmd, sub) && hasCloudMachineFlag(words);
 }
 
 /** True when `words` contains `--machine cloud` or `--machine=cloud` before `--`, ignoring free-text flag values. */
@@ -121,14 +170,16 @@ export function isMachineAgnosticDaexCall(input: Record<string, unknown>): boole
   if (cmd === "cloud") {
     const effectiveSub = sub || "status";
     if (CLOUD_LOCAL_ONLY_SUBCOMMANDS.has(effectiveSub)) return false;
-    // `cloud resize --free|--disk` grows the local cloud computer's disk, so it needs `machine`.
-    if (effectiveSub === "resize" && hasFlag(words, ["--free", "--disk"])) return false;
+    // `cloud resize --free|--need-free|--disk` grows the local cloud computer's disk, so it needs `machine`.
+    if (effectiveSub === "resize" && hasFlag(words, ["--free", "--need-free", "--disk"])) return false;
     // `cloud project` without `--origin`/`--project` inspects the local checkout.
     if (effectiveSub === "project" && !hasFlag(words, ["--origin", "--project"]) && !nonEmptyString(input.project)) return false;
     return true;
   }
-  // `--machine cloud` lane launches and status/cancel target DAEX Cloud, not one existing computer.
-  if (isCloudLaneSubcommand(cmd, sub) && hasCloudMachineFlag(words)) {
+  // `--machine cloud` lane starts target DAEX Cloud, not one existing computer.
+  // `launch-status` and `launch-cancel` remain machine-scoped because launch
+  // records live on the brain that started the launch.
+  if (isCloudLaneStartSubcommand(cmd, sub) && hasCloudMachineFlag(words)) {
     return true;
   }
   if (nonEmptyString(input.project)) return false;

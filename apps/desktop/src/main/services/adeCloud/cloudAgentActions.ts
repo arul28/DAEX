@@ -298,6 +298,7 @@ export const CLOUD_AGENT_NO_COMPUTER_MESSAGE =
   + "or ask the person to make the computer in DAEX (Settings › DAEX Cloud).";
 
 const NO_DESKTOP = `This ${BRAND.NAME} can't make ${BRAND.CLOUD_NAME} machines: it isn't signed in to your ${BRAND.NAME} account.`;
+const OPEN_DESKTOP_TO_MAKE = `Open ${BRAND.NAME} Desktop on the machine handling this request to approve the new ${BRAND.CLOUD_NAME} machine's sign-in (or run from a ${BRAND.NAME} chat or the phone app).`;
 
 /**
  * New machines unattended agents started from this brain today, kept for the
@@ -641,7 +642,11 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
           return null;
         })
       : null;
+    const macLimits = card.macStart === true && (viaAdeMcp || viaCli || automation || level === "full-auto") ? preReadLimits : null;
+    const macStartAlone = macLimits != null && macLimits.fallback !== true
+      && macLimits.unattendedSpend === true && macLimits.allowMacStart === true;
     const matchedAlwaysAllow = canUseAlwaysAllow && laneStart && preReadLimits && preReadLimits.fallback !== true
+      && (!viaCli || !card.macStart || macStartAlone)
       ? findMatchingCloudAlwaysAllow(preReadLimits.alwaysAllow, {
           os: laneStart.os,
           callerKind: callerIdentity?.kind ?? "chat",
@@ -694,9 +699,6 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
     // A Mac start a full-auto chat, automation, terminal CLI or DAEX MCP call
     // may make alone: only while the account's limits say both yes
     // (`unattendedSpend` and `allowMacStart`).
-    const macLimits = card.macStart === true && (viaAdeMcp || viaCli || automation || level === "full-auto") ? preReadLimits : null;
-    const macStartAlone = macLimits != null && macLimits.fallback !== true
-      && macLimits.unattendedSpend === true && macLimits.allowMacStart === true;
     let limitNotice: string | null = alwaysAllowBlockNotice;
     let limitBlocksAlwaysAllow = alwaysAllowBlockNotice != null;
     const personDecides = card.action === "person_only" || card.tierChange === true || card.makesComputer === true
@@ -780,6 +782,12 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
           notice(`${BRAND.NAME} said no to "${card.title}" in ${where}: ${why}`);
           throw new CloudDeclined(`${card.title}: declined. ${why} ${change}`.trim());
         };
+        if (limits && (viaCli || viaAdeMcp) && limits.fallback === true) {
+          if (!personPresent) refuse(`${BRAND.NAME} couldn't verify your ${BRAND.CLOUD_NAME} spending limits right now.`);
+          limitNotice = `${BRAND.NAME} couldn't verify your ${BRAND.CLOUD_NAME} spending limits right now, so it asked first.`;
+          limitBlocksAlwaysAllow = true;
+          return null;
+        }
         if (limits && !limits.unattendedSpend) {
           if (!personPresent) refuse("your settings say unattended agents ask before anything that uses credits.");
           return null;
@@ -1047,14 +1055,27 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
     throw new CloudDeclined(`${card.title}: the person said no, so nothing was done.`, { saidNo: true });
   };
 
-  /** True when nothing here can make a machine for this caller. */
-  const cannotMake = (approval?: CloudApproval, background = false) => {
-    if (deps.desktop() && !background) return false;
-    if (!deps.maker) return true;
-    if (background) return false;
+  /** Tracks verified terminal CLI / DAEX MCP starters by launch ID so polling returns `approvalUrl` only to its starter. */
+  const externalLaunchStarters = new Map<string, "cli" | "mcp">();
+  const rememberExternalLaunchStarter = (id: string | null | undefined, starter: "cli" | "mcp"): void => {
+    const key = typeof id === "string" ? id.trim().toLowerCase() : "";
+    if (!key) return;
+    if (externalLaunchStarters.size >= 500 && !externalLaunchStarters.has(key)) {
+      const oldest = externalLaunchStarters.keys().next().value;
+      if (oldest) externalLaunchStarters.delete(oldest);
+    }
+    externalLaunchStarters.set(key, starter);
+  };
+
+  /** Error when nothing here can make a machine for this caller, else null. */
+  const makeUnavailableMessage = (approval?: CloudApproval, background = false): string | null => {
+    if (deps.desktop() && !background) return null;
+    if (!deps.maker) return NO_DESKTOP;
+    if (background) return null;
     // Without an attached desktop, the join-approval link goes to the caller's chat.
     // An external CLI/MCP caller has no chat, so require an attached desktop.
-    return approval?.by === "agent" && !approval.chatSessionId;
+    if (approval?.by === "agent" && !approval.chatSessionId) return OPEN_DESKTOP_TO_MAKE;
+    return null;
   };
 
   /**
@@ -1195,7 +1216,8 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
       // The lane size of this shape (the sizes are the server's; a Small one never uses hours).
       const account = await newComputerCheck(cloudTierOfShape({ type: cloudInstanceType(kind), cpu: shape.cpu, memoryGb: shape.memoryGb }, cloudTiers(cloudCatalogOf(null)))?.id ?? null);
       await outsideAgentCheck(approval, account);
-      if (cannotMake(approval, args.background === true)) throw new Error(NO_DESKTOP);
+      const makeBlocked = makeUnavailableMessage(approval, args.background === true);
+      if (makeBlocked) throw new Error(makeBlocked);
       // The size's name for this kind ("an X-Large full computer"), else a plain new one.
       const sizeName = cloudSizeName(kind, shape, cloudCatalogOf(account)) ?? "new";
       const yes = await approve(approval, {
@@ -1354,7 +1376,8 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
       const shapeId = shapeArg(args);
       const approval = readApproval(args);
       await outsideAgentCheck(approval, await newComputerCheck(cloudTierOfMachine(box, cloudTiers(cloudCatalogOf(null)))?.id ?? null));
-      if (cannotMake(approval, args.background === true)) throw new Error(NO_DESKTOP);
+      const makeBlocked = makeUnavailableMessage(approval, args.background === true);
+      if (makeBlocked) throw new Error(makeBlocked);
       const rate = box.hoursRate != null ? formatCloudHoursRate(box.hoursRate, cloudUnitWords(all.account)) : null;
       const yes = await approve(approval, {
         action: "spend",
@@ -1387,7 +1410,8 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
       const shapeId = shapeArg(args);
       const approval = readApproval(args);
       await outsideAgentCheck(approval, await hoursCheck({ kind: to, shape: shapeId ?? box.shapeId }));
-      if (cannotMake(approval, args.background === true)) throw new Error(NO_DESKTOP);
+      const makeBlocked = makeUnavailableMessage(approval, args.background === true);
+      if (makeBlocked) throw new Error(makeBlocked);
       const name = box.name ?? box.instanceId;
       const yes = await approve(approval, {
         action: "delete",
@@ -1511,6 +1535,18 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
       if (problem) throw new AdeExpectedError(problem, "user");
       const account = saved ? await retryCheck(startSize, startsMac ? "mac" : null) : await newComputerCheck(startSize, startsMac ? "mac" : null);
       await outsideAgentCheck(approval, account);
+      const repoLabel = startArgs.originUrl ? shortCloudProjectLabel(startArgs.originUrl) : null;
+      const laneLabel = typeof launch.laneName === "string" && launch.laneName.trim() ? launch.laneName.trim() : null;
+      const targetPrefix = repoLabel && laneLabel
+        ? `${repoLabel} (${laneLabel}): `
+        : repoLabel
+          ? `${repoLabel}: `
+          : laneLabel
+            ? `Lane ${laneLabel}: `
+            : "";
+      const externalStarter: "cli" | "mcp" | null = approval.by === "agent" && !approval.chatSessionId && !approval.automation
+        ? (approval.viaAdeMcp ? "mcp" : approval.viaCli ? "cli" : null)
+        : null;
       if (startsMac) {
         // The server decides whether this account has a Mac (`catalog.mac`, behind `mac_computers`).
         const offer = cloudMacOfferOf(account);
@@ -1524,7 +1560,7 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
         const yes = await approve(approval, {
           action: "spend",
           title: `Start a lane on a ${CLOUD_MAC_NAME}`,
-          body: `${BRAND.NAME} starts a ${CLOUD_MAC_NAME} (${offer.cpu} CPU, ${offer.memoryGb} GB, ${offer.driveGb} GB drive) for this lane alone, gets the repository there and ${startsLaneOnly ? "sets up the lane" : "starts the chat on it"}. It uses ${macRate} while it runs.${offer.keeps ? ` ${offer.keeps}` : ""}`,
+          body: `${targetPrefix}${BRAND.NAME} starts a ${CLOUD_MAC_NAME} (${offer.cpu} CPU, ${offer.memoryGb} GB, ${offer.driveGb} GB drive) for this lane alone, gets the repository there and ${startsLaneOnly ? "sets up the lane" : "starts the chat on it"}. It uses ${macRate} while it runs.${offer.keeps ? ` ${offer.keeps}` : ""}`,
           confirm: "Start the Mac",
           newMachine: true,
           macStart: true,
@@ -1540,6 +1576,10 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
         });
         try {
           const started = await host.start({ ...startArgs, madeByAgent: yes.maker });
+          if (externalStarter) {
+            rememberExternalLaunchStarter(launchId, externalStarter);
+            rememberExternalLaunchStarter(started.status.launch.launchId, externalStarter);
+          }
           if (started.created || (replaces && started.status.launch.phase !== "failed")) yes.counted();
           return started.status;
         } finally {
@@ -1562,7 +1602,7 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
       const yes = await approve(approval, {
         action: "spend",
         title: `Start a lane on ${BRAND.CLOUD_NAME}`,
-        body: `${BRAND.NAME} makes a new ${tier.label} computer (${tier.cpu} CPU, ${tier.memoryGb} GB) for this lane alone, gets the repository there and ${startsLaneOnly ? "sets up the lane" : "starts the chat on it"}.${shape ? ` ${describeCloudHoursUse(kind, shape.id, catalog, words)}` : ""}${mayMoveUp ? ` If this repository's setup needs more than ${CLOUD_AUTO_SIZE.fromMemoryGb} GB, DAEX uses ${moveUpTier?.label ?? CLOUD_AUTO_SIZE.toLabel}${moveUpRate ? ` (it ${moveUpRate})` : ""} instead and remembers that.` : ""}`,
+        body: `${targetPrefix}${BRAND.NAME} makes a new ${tier.label} computer (${tier.cpu} CPU, ${tier.memoryGb} GB) for this lane alone, gets the repository there and ${startsLaneOnly ? "sets up the lane" : "starts the chat on it"}.${shape ? ` ${describeCloudHoursUse(kind, shape.id, catalog, words)}` : ""}${mayMoveUp ? ` If this repository's setup needs more than ${CLOUD_AUTO_SIZE.fromMemoryGb} GB, DAEX uses ${moveUpTier?.label ?? CLOUD_AUTO_SIZE.toLabel}${moveUpRate ? ` (it ${moveUpRate})` : ""} instead and remembers that.` : ""}`,
         confirm: "Start it",
         newMachine: true,
         shape: shape?.id ?? null,
@@ -1589,6 +1629,10 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
       }
       try {
         const started = await host.start({ ...startArgs, madeByAgent: yes.maker });
+        if (externalStarter) {
+          rememberExternalLaunchStarter(launchId, externalStarter);
+          rememberExternalLaunchStarter(started.status.launch.launchId, externalStarter);
+        }
         // A retry counts once it is on its way again, as a first start counts once made.
         if (started.created || (replaces && started.status.launch.phase !== "failed")) yes.counted();
         // The server refused an outside agent (`outside_agent_free_plan`) already: its sentence is the tool's error, word for word.
@@ -1767,12 +1811,17 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
       const args = record(rawArgs);
       const launchId = text(args, "launchId");
       if (!launchId) throw new Error("Pass the launch id.");
-      const status = (await deps.laneLaunch?.()?.status(launchId.toLowerCase())) ?? null;
+      const normalizedLaunchId = launchId.toLowerCase();
+      const status = (await deps.laneLaunch?.()?.status(normalizedLaunchId)) ?? null;
       if (!status) return null;
       const approval = readApproval(args);
+      const viaCli = approval.by === "agent" && !approval.viaAdeMcp && !approval.automation && !approval.chatSessionId && approval.viaCli === true;
+      const recordedStarter = externalLaunchStarters.get(normalizedLaunchId) ?? null;
       const starter = approval.by === "person"
         || (approval.chatSessionId != null && approval.chatSessionId === status.madeByChat)
-        || (approval.automation === true && approval.chatSessionId == null && status.madeByChat == null && status.madeByAgent === "automation");
+        || (approval.automation === true && approval.chatSessionId == null && status.madeByChat == null && status.madeByAgent === "automation")
+        || (approval.by === "agent" && approval.viaAdeMcp === true && status.madeByChat == null && (recordedStarter === "mcp" || status.madeByAgent === "mcp"))
+        || (viaCli && status.madeByChat == null && recordedStarter === "cli");
       if (starter) return status;
       return {
         launch: status.launch,

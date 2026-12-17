@@ -223,9 +223,13 @@ describe("isMachineAgnosticDaexCall", () => {
     expect(isMachineAgnosticDaexCall({ args: ["cloud", "limits", "--json"] })).toBe(true);
     expect(isMachineAgnosticDaexCall({ args: ["chat", "create", "--machine", "cloud", "--prompt", "hi"] })).toBe(true);
     expect(isMachineAgnosticDaexCall({ args: ["lanes", "create", "--machine=cloud", "--name", "demo"] })).toBe(true);
-    expect(isMachineAgnosticDaexCall({ args: ["chat", "launch-cancel", "l1", "--machine", "cloud"] })).toBe(true);
-    // Machine-local cloud disk resize must still target a specific machine.
+    // Brain-local launch status/cancel must still target the brain that owns the launch.
+    expect(isMachineAgnosticDaexCall({ args: ["chat", "launch-status", "l1", "--machine", "cloud"] })).toBe(false);
+    expect(isMachineAgnosticDaexCall({ args: ["chat", "launch-cancel", "l1", "--machine", "cloud"] })).toBe(false);
+    // Machine-local cloud disk resize (including --need-free and leading value options) must still target a specific machine.
     expect(isMachineAgnosticDaexCall({ args: ["cloud", "resize", "--free"] })).toBe(false);
+    expect(isMachineAgnosticDaexCall({ args: ["cloud", "resize", "--need-free", "5"] })).toBe(false);
+    expect(isMachineAgnosticDaexCall({ args: ["cloud", "--machine-key", "k", "resize", "--disk", "32"] })).toBe(false);
     expect(isMachineAgnosticDaexCall({ args: ["cloud", "resize", "--disk", "32"] })).toBe(false);
     expect(isMachineAgnosticDaexCall({ args: ["lanes", "list", "--text"] })).toBe(false);
   });

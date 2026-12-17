@@ -3429,6 +3429,10 @@ export function createPushPublisherService(deps: PushPublisherDeps) {
     hasRegisteredDevices(): boolean {
       return deps.store.hasRegisteredDevices();
     },
+    canDeliverActionableAlerts(): boolean {
+      if (isGated()) return false;
+      return deps.store.listDevices().some((device) => Boolean(device.apnsToken));
+    },
 
     // Exposed for tests / diagnostics.
     _debug: {

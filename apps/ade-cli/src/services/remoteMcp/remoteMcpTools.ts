@@ -115,7 +115,7 @@ export type TypedTool = {
 const CLOUD_SIZE = { type: "string", enum: ["small", "medium", "large", "xlarge"], description: "DAEX Cloud size." };
 const CLOUD_OS = { type: "string", enum: ["linux", "mac"], description: "DAEX Cloud OS." };
 /** 5 min approval card wait + 5 min cloud launch so a late approval still finishes. */
-const CLOUD_LAUNCH_TIMEOUT_MS = 10 * 60_000;
+export const CLOUD_LAUNCH_TIMEOUT_MS = 10 * 60_000;
 
 export const CLOUD_START_INTERNAL_INPUT = "__adeCloudStart";
 
@@ -527,7 +527,13 @@ export const TYPED_TOOLS: readonly TypedTool[] = [
     },
     next: (result) => {
       const id = isRecord(result) ? nonEmptyString(result.id) ?? nonEmptyString(result.laneId) : null;
-      return id ? `Pass lane "${id}" to chat_start to start an agent in it.` : null;
+      if (!id) return null;
+      const machineName = isRecord(result)
+        ? nonEmptyString(result.machineName) ?? (isRecord(result.machine) ? nonEmptyString(result.machine.name) : null)
+        : null;
+      return machineName
+        ? `Pass lane "${id}" and machine "${machineName}" to chat_start to start an agent in it.`
+        : `Pass lane "${id}" to chat_start to start an agent in it.`;
     },
   },
   // result: the CLI's lane detail
@@ -1363,6 +1369,14 @@ export const TYPED_TOOLS: readonly TypedTool[] = [
       }
       if (cloud && lane.value) {
         return { error: "`machine: \"cloud\"` makes a new cloud lane; omit `lane`, or pass the cloud computer's name as `machine`." };
+      }
+      if (cloud && (
+        (Array.isArray(input.images) && input.images.length > 0)
+        || (Array.isArray(input.attach) && input.attach.length > 0)
+        || nonEmptyString(input.attach) !== null
+        || stagedPicturesOf(input).length > 0
+      )) {
+        return { error: "Cloud lane starts don't support image or file attachments yet. Start the cloud chat with text first, then send attachments once it's running." };
       }
       if (lane.value && (text(input, "lane_name") || text(input, "base"))) {
         return { error: "`lane` runs in an existing lane; `lane_name` and `base` are for a new one." };

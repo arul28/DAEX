@@ -5611,7 +5611,7 @@ export async function createAdeRuntime(args: {
       // Only advertise availability when a live desktop window or a locally
       // paired iPhone with actionable `ADE_CLOUD_APPROVAL` push can actually
       // answer; otherwise callers decline immediately instead of waiting 5 min.
-      isAvailable: () => Boolean(desktopBridgeAttached() || (publishPushEvents && pushPublisherService.hasRegisteredDevices())),
+      isAvailable: () => Boolean(desktopBridgeAttached() || (publishPushEvents && pushPublisherService.canDeliverActionableAlerts())),
       onChange: (pending) => {
         if (desktopBridgeAttached()) {
           void desktopBridgeHolder.cloud?.notifyExternalApprovals?.(pending)?.catch((error: unknown) => {
@@ -5622,7 +5622,7 @@ export async function createAdeRuntime(args: {
         }
       },
       onPush: (request) => {
-        if (!publishPushEvents || !pushPublisherService.hasRegisteredDevices()) return;
+        if (!publishPushEvents || !pushPublisherService.canDeliverActionableAlerts()) return;
         const machineKey = cloudRelayStore.getMachineIdentity().machineKey?.trim() || "";
         const baseLink = `${BRAND.LINK_SCHEME_FOR_NEW_LINKS}://settings/integrations.ade-cloud`;
         const deepLink = machineKey ? `${baseLink}?machine=${encodeURIComponent(machineKey)}` : baseLink;
@@ -6274,13 +6274,11 @@ export async function createAdeRuntime(args: {
           .then(() => {
             if (!desktopBridgeAttached()) return;
             const pending = cloudExternalApprovalBroker.listPending();
-            if (pending.length > 0) {
-              void desktopBridgeHolder.cloud?.notifyExternalApprovals?.(pending)?.catch((error: unknown) => {
-                logger.warn("cloud.external_approval_bridge_notify_failed", {
-                  error: error instanceof Error ? error.message : String(error),
-                });
+            void desktopBridgeHolder.cloud?.notifyExternalApprovals?.(pending)?.catch((error: unknown) => {
+              logger.warn("cloud.external_approval_bridge_notify_failed", {
+                error: error instanceof Error ? error.message : String(error),
               });
-            }
+            });
           });
       },
       eventBuffer,

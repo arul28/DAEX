@@ -18,6 +18,7 @@ import {
   commandForLog,
   forwardedCall,
   hoistCliMachineFlag,
+  isCloudApprovalTimeoutDaexCall,
   isMachineAgnosticDaexCall,
   LEGACY_TOOL_NAME,
   TOOL_NAME,
@@ -34,6 +35,7 @@ import {
 } from "./remoteMcpRunner";
 import {
   buildTypedToolResult,
+  CLOUD_LAUNCH_TIMEOUT_MS,
   CLOUD_START_INTERNAL_INPUT,
   EVERY_PROJECT_INPUT,
   explicitTargetRefusal,
@@ -370,6 +372,14 @@ export function createRemoteMcpProtocol(deps: {
     let stdin: string | null = null;
     if (typed) {
       if (typed.attachments) {
+        // Reject unsupported cloud-launch attachments before staging local files or asking for approval.
+        if (typed.name === "chat_start" && input[CLOUD_START_INTERNAL_INPUT] === true && (
+          (Array.isArray(input.images) && input.images.length > 0)
+          || (Array.isArray(input.attach) && input.attach.length > 0)
+          || nonEmptyString(input.attach) !== null
+        )) {
+          return refuseHere("", "Cloud lane starts don't support image or file attachments yet. Start the cloud chat with text first, then send attachments once it's running.");
+        }
         // Pictures sent inline, saved where the desktop saves a pasted one (callTool deletes them when the call fails).
         const saved = await stagePictures(input, resolved.project?.rootPath ?? null);
         if ("error" in saved) return refuseHere("", saved.error);
@@ -400,7 +410,11 @@ export function createRemoteMcpProtocol(deps: {
     const loggedCommand = Array.isArray(words) ? redactedCommandForLog(words.filter((w): w is string => typeof w === "string")) : "";
     if (!verdict.ok) return refuseHere(loggedCommand, verdict.reason);
     const logged = { ...logBase, ...(projectName ? { project: projectName } : {}), command: loggedCommand };
-    const timeoutMs = typed?.timeoutMs ? typed.timeoutMs(input) : clampTimeoutSeconds(input.timeout_seconds) * 1000;
+    const timeoutMs = typed?.timeoutMs
+      ? typed.timeoutMs(input)
+      : (input.timeout_seconds === undefined && isCloudApprovalTimeoutDaexCall(input)
+          ? CLOUD_LAUNCH_TIMEOUT_MS
+          : clampTimeoutSeconds(input.timeout_seconds) * 1000);
     // Aborts when the app cancels this call (`notifications/cancelled`).
     const signal = cancels.signal();
     const runIn = (cwd: string, project: RemoteMcpProject | null) => runAdeForRemote({
@@ -812,7 +826,15 @@ export function createRemoteMcpProtocol(deps: {
   /** The forwarded call's budget: the tool's own timeout plus room for the trip, at most 10 minutes. */
   const forwardTimeoutMs = (name: string, input: Record<string, unknown>): number => {
     const typed = name === TOOL_NAME ? null : findTypedTool(name);
-    const toolMs = typed?.timeoutMs ? typed.timeoutMs(input) : clampTimeoutSeconds(input.timeout_seconds) * 1000;
+    const isForwardedCloudStart = (name === "chat_start" || name === "lanes_create")
+      && nonEmptyString(input.machine)?.toLowerCase() === CLOUD_LANE_MACHINE;
+    const toolMs = isForwardedCloudStart
+      ? CLOUD_LAUNCH_TIMEOUT_MS
+      : typed?.timeoutMs
+        ? typed.timeoutMs(input)
+        : (input.timeout_seconds === undefined && isCloudApprovalTimeoutDaexCall(input)
+            ? CLOUD_LAUNCH_TIMEOUT_MS
+            : clampTimeoutSeconds(input.timeout_seconds) * 1000);
     return Math.min(MAX_FORWARD_MS, toolMs + FORWARD_EXTRA_MS);
   };
 

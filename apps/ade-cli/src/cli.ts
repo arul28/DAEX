@@ -38066,16 +38066,57 @@ async function runServe(
         import("../../desktop/src/main/services/adeCloud/cloudExternalApprovalBroker"),
         import("./services/builtInBrowser/cloudDesktopBridgeClient"),
         import("./services/push/pushPublisherService"),
+        import("./services/push/pushRegistrationStore"),
+        import("./services/push/pushRelayClient"),
+        import("./services/sync/deviceRegistryService"),
+        import("./services/sync/machineIdFile"),
         import("./services/runtime/brainIdleMemory"),
         import("../../desktop/src/shared/cloudExternalApproval"),
       ]).then(([
         { cloudExternalApprovalBroker },
         { createCloudDesktopBridgeClient },
-        { peekSharedPushPublisherService, resolvePushRelayStateFile },
+        { getSharedPushPublisherService, resolvePushRelayStateFile },
+        { createPushRegistrationStore },
+        { createPushRelayClient },
+        { resolveDeviceDisplayName },
+        { readMachineIdFile },
         { readBrainClientPresence },
         { CLOUD_APPROVAL_NOTIFICATION_CATEGORY },
       ]) => {
         const pushStateFile = resolvePushRelayStateFile(layout.secretsDir);
+        const syncDeviceIdPath = path.join(layout.secretsDir, "sync-device-id");
+        // Initialize the shared publisher at machine scope so phone approvals
+        // work after a brain restart even when no project or Desktop is open.
+        const machinePushPublisher = getSharedPushPublisherService(pushStateFile, () => {
+          const store = createPushRegistrationStore({ filePath: pushStateFile, logger: headlessProjectLogger });
+          return {
+            logger: headlessProjectLogger,
+            store,
+            relayClient: createPushRelayClient({
+              store,
+              logger: headlessProjectLogger,
+              getAccountAccessToken: brainAccountAccessToken,
+              getAccountUserId: () => {
+                const status = brainAccountAuthService.getStatus();
+                return status.signedIn ? status.userId?.trim() || null : null;
+              },
+            }),
+            machineName: () => resolveDeviceDisplayName(),
+            getAccountOwnerId: () => {
+              const status = brainAccountAuthService.getStatus();
+              return status.signedIn ? status.userId?.trim() || null : null;
+            },
+            getAccountMachineIdentity: () => {
+              const { machineKey } = machineCloudRelayStore.getMachineIdentity();
+              return { machineKey, deviceId: readMachineIdFile(syncDeviceIdPath) };
+            },
+          };
+        });
+        void machinePushPublisher.start().catch((error: unknown) => {
+          headlessProjectLogger.warn("push.machine_start_failed", {
+            error: error instanceof Error ? error.message : String(error),
+          });
+        });
         let cachedBridgeSocket: string | null = null;
         let cachedBridgeClient: ReturnType<typeof createCloudDesktopBridgeClient> | null = null;
         const getMachineDesktopCloudClient = () => {
@@ -38091,8 +38132,7 @@ async function runServe(
         cloudExternalApprovalBroker.registerHooks({
           isAvailable: () => {
             if (readBrainClientPresence().desktopClients > 0 && Boolean(desktopBridgeSocketPath())) return true;
-            const publisher = peekSharedPushPublisherService(pushStateFile);
-            return Boolean(publisher?.hasRegisteredDevices());
+            return machinePushPublisher.canDeliverActionableAlerts();
           },
           onChange: (pending) => {
             const client = getMachineDesktopCloudClient();
@@ -38104,12 +38144,11 @@ async function runServe(
             });
           },
           onPush: (request) => {
-            const publisher = peekSharedPushPublisherService(pushStateFile);
-            if (!publisher?.hasRegisteredDevices()) return;
+            if (!machinePushPublisher.canDeliverActionableAlerts()) return;
             const machineKey = machineCloudRelayStore.getMachineIdentity().machineKey?.trim() || "";
             const baseLink = `${BRAND.LINK_SCHEME_FOR_NEW_LINKS}://settings/integrations.ade-cloud`;
             const deepLink = machineKey ? `${baseLink}?machine=${encodeURIComponent(machineKey)}` : baseLink;
-            publisher.handleSessionNotice({
+            machinePushPublisher.handleSessionNotice({
               sessionId: null,
               dedupeKey: `cloud-approval:${request.id}`,
               title: request.question,
