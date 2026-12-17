@@ -2285,7 +2285,6 @@ function noteForeignSessionPage(
 export async function loadMoreForeignSettledSessions(): Promise<void> {
   const listSessions = window.ade?.sessions?.list;
   if (!isAdeAvailable(listSessions)) return;
-  const generation = runtime.generation;
   const candidates = [...foreignSettledPagingByMachineId.values()].filter(
     (entry) => entry.hasMore && !entry.loading && !entry.exhausted && entry.cursor != null && isForeignMachineOnline(entry.machineId),
   );
@@ -2322,7 +2321,9 @@ export async function loadMoreForeignSettledSessions(): Promise<void> {
           timeoutMs,
           `session.list older settled on ${entry.machineName}`,
         );
-        if (generation !== runtime.generation) return;
+        // Scope changes clear `foreignSettledPagingByMachineId`, so checking
+        // `latest.binding.key` and `latest.loadingToken` guards against stale
+        // scopes without discarding valid reads across 10s background refreshes.
         const latest = foreignSettledPagingByMachineId.get(entry.machineId);
         if (!latest || latest.binding.key !== requestedBindingKey || latest.loadingToken !== requestToken) return;
         const decoded = decodeForeignSessions(raw).filter((session) => Boolean(session.settledAt));
