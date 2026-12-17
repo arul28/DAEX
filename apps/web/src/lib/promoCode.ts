@@ -97,14 +97,21 @@ export function useKeptPromo(): KeptPromo | null {
 
 /** Adds the kept code to a link into the web app; a friend's invite on the link stays. */
 export function decorateWebClientLinkWithPromo(target: Element): void {
-  const code = current()?.code;
-  const anchor = code ? target.closest("a[href]") : null;
-  if (!code || !(anchor instanceof HTMLAnchorElement)) return;
+  const code = current()?.code ?? null;
+  const anchor = target.closest("a[href]");
+  if (!(anchor instanceof HTMLAnchorElement)) return;
+  // A code this added before is replaced by the one kept now (another tab's newer code), or taken off when none is.
+  const added = anchor.dataset.daexPromo ?? null;
+  if (!code && !added) return;
   try {
     const url = new URL(anchor.href);
-    if (url.origin !== new URL(LINKS.webClient).origin || url.searchParams.has("invite")) return;
-    url.searchParams.set("invite", code);
+    if (url.origin !== new URL(LINKS.webClient).origin) return;
+    if (url.searchParams.has("invite") && url.searchParams.get("invite") !== added) return;
+    if (code) url.searchParams.set("invite", code);
+    else url.searchParams.delete("invite");
     anchor.href = url.toString();
+    if (code) anchor.dataset.daexPromo = code;
+    else delete anchor.dataset.daexPromo;
   } catch {
     // Not a web address.
   }
