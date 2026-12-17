@@ -19,6 +19,7 @@ import { markExpected } from "../../../shared/expectedError";
 import path from "node:path";
 import { createDemoEngineSet, type DemoEngineSet } from "../demoVideo/demoEngines";
 import type { Logger } from "../logging/logger";
+import type { CuaWatchFire, CuaWatchInfo, CuaWatchPredicate } from "../../../shared/types/cuaFrameRing";
 import {
   MAC_DESKTOP_BRAIN_CAPABILITIES,
   MAC_DESKTOP_DEFAULT_RESOLUTION,
@@ -81,6 +82,14 @@ import {
   type MacDesktopTypeArgs,
   type MacDesktopWaitArgs,
   type MacDesktopWaitResult,
+  type MacDesktopWatchArgs,
+  type MacDesktopWatchesArgs,
+  type MacDesktopWatchFiredEvent,
+  type MacDesktopWatchListResult,
+  type MacDesktopUnwatchArgs,
+  type MacDesktopUnwatchResult,
+  type MacDesktopSettleArgs,
+  type MacDesktopSettleResult,
   type MacDesktopWindow,
   type MacDesktopWindowActionArgs,
   type MacDesktopWindowActionResult,
@@ -109,7 +118,6 @@ import {
   MAC_DESKTOP_DRIVER_OPS,
   MAC_DESKTOP_DRIVER_RETIRED_REASON,
   MacDesktopDriverError,
-  type MacDesktopDriverClient,
 } from "./macDesktopDriverClient";
 import { createMacDesktopLeaseRegistry } from "./macDesktopLease";
 import {
@@ -310,6 +318,11 @@ export type MacDesktopServiceDeps = {
    * deliberate stop of every lane. Mac only.
    */
   handOffAppsOnExit?: boolean | null;
+  /**
+   * Optional hook invoked when a lane's frame-ring watch predicate fires,
+   * enabling Scout/chat wake-up delivery (L-05).
+   */
+  onWatchFired?: ((fire: CuaWatchFire, context: { chatSessionId: string | null }) => void) | null;
 };
 
 type DriverDisplayReply = MacDesktopDisplay & { displayId?: number | null };
@@ -617,6 +630,7 @@ export function createMacDesktopService(serviceDeps: MacDesktopServiceDeps): Mac
   let windowsLongOperationInFlight = 0;
 
   const lastClose = new Map<string, MacDesktopDisplayDestroyedReason>();
+  const watchFiredListeners = new Set<(event: MacDesktopWatchFiredEvent) => void>();
   /**
    * The persistent record of what happened to each lane's display.
    *
@@ -855,6 +869,7 @@ export function createMacDesktopService(serviceDeps: MacDesktopServiceDeps): Mac
     pushLease,
   });
 
+  let frameRingsRef: ReturnType<typeof createMacDesktopFrameRings> | null = null;
   const input = createMacDesktopInput({
     activeProvider,
     now,
@@ -873,23 +888,25 @@ export function createMacDesktopService(serviceDeps: MacDesktopServiceDeps): Mac
     noteStreamActivity: (laneId) => streamServer.noteActivity(laneId),
     toServiceError,
     serviceError: (code, message) => new MacDesktopError(code, message),
+    frameAgeMs: (laneId) => frameRingsRef?.frameAgeMs(laneId) ?? null,
     onAgentActed: () => {
       captureOutcome("agent_drove");
       // An agent really used this lane's screen, not just that it opened.
       markFeatureFound("private-desktop");
     },
   });
-  // The frame rings sample through the running helper only: a ring never
-  // starts one, and a Linux seat (no `frame.sample`) gets none.
+  // The frame rings sample through the running helper across Mac, Windows, and
+  // Linux seats (L-05): a ring never spawns a cold helper on its own.
   const frameRings = createMacDesktopFrameRings({
     logger: deps.logger,
     now,
-    hasDisplay: (laneId) => seatSupported && !isLinuxSeat && ownership.hasDisplay(laneId),
+    hasDisplay: (laneId) => seatSupported && ownership.hasDisplay(laneId),
     requestSample: (laneId, full) => driverLifecycle.activeClient()?.request(
       MAC_DESKTOP_DRIVER_OPS.frameSample, { laneId, full }, { timeoutMs: 5_000 },
     ) ?? null,
     observe: (laneId) => input.observe({ laneId, limit: 400, background: true }),
   });
+  frameRingsRef = frameRings;
   /** Marks the ring before an action, so its effect is measured from the tiles. */
   const markAction = (args: { laneId?: string | null }, label: string) => {
     const laneId = args.laneId?.trim();
@@ -1091,6 +1108,12 @@ export function createMacDesktopService(serviceDeps: MacDesktopServiceDeps): Mac
     const wasStreaming = streamServer.isStreaming(laneId);
     const hadLease = leases.get(laneId) != null;
     const liveRecording = recordings.get(laneId);
+    // O-09: immediately reject any in-flight driver requests scoped to this
+    // dropped lane instead of leaving them hanging until the 20s timeout.
+    driverLifecycle.activeClient()?.cancelLane?.(
+      laneId,
+      `The lane's ${productName} screen ended (${reason}).`,
+    );
     streaming.forgetLane(laneId);
     observations.forgetLane(laneId);
     frameRings.forgetLane(laneId);
@@ -1565,6 +1588,10 @@ export function createMacDesktopService(serviceDeps: MacDesktopServiceDeps): Mac
       observations.forgetLane(laneId);
       frameRings.forgetLane(laneId);
       leases.releaseLane(laneId);
+      driverLifecycle.activeClient()?.cancelLane?.(
+        laneId,
+        `The lane's ${productName} screen is stopping (${reason}).`,
+      );
       let releasedWindows = ownership.windowCount(laneId);
       // The helper quits the app instances this lane launched before the
       // display goes; an app that stays (it asked to save) moved to the main
@@ -2065,6 +2092,117 @@ export function createMacDesktopService(serviceDeps: MacDesktopServiceDeps): Mac
       return await input.wait(args);
     },
 
+    async watch(args: MacDesktopWatchArgs): Promise<CuaWatchInfo> {
+      assertSupported();
+      const laneId = args.laneId.trim();
+      requireDisplay(laneId);
+      await ensureProvider();
+      const base = args.predicate ?? {};
+      const predicate: CuaWatchPredicate = {
+        ...(base.appBundleOrProcess != null ? { appBundleOrProcess: base.appBundleOrProcess } : {}),
+        ...(base.windowTitleRegex != null ? { windowTitleRegex: base.windowTitleRegex } : {}),
+        ...(base.textRegex != null ? { textRegex: base.textRegex } : {}),
+        ...(base.region != null ? { region: base.region } : {}),
+        ...(base.requireSettledMs != null ? { requireSettledMs: base.requireSettledMs } : {}),
+        ...(base.debounceMs != null ? { debounceMs: base.debounceMs } : {}),
+        ...(base.cooldownMs != null ? { cooldownMs: base.cooldownMs } : {}),
+        ...(base.maxFires != null ? { maxFires: base.maxFires } : {}),
+        ...(args.appBundleOrProcess != null ? { appBundleOrProcess: args.appBundleOrProcess } : {}),
+        ...(args.windowTitleRegex != null ? { windowTitleRegex: args.windowTitleRegex } : {}),
+        ...(args.textRegex != null ? { textRegex: args.textRegex } : {}),
+        ...(args.region != null ? { region: args.region } : {}),
+        ...(args.requireSettledMs != null ? { requireSettledMs: args.requireSettledMs } : {}),
+        ...(args.debounceMs != null ? { debounceMs: args.debounceMs } : {}),
+        ...(args.cooldownMs != null ? { cooldownMs: args.cooldownMs } : {}),
+        ...(args.maxFires != null ? { maxFires: args.maxFires } : {}),
+      };
+      const chatSessionId = args.chatSessionId?.trim() || null;
+      const info = frameRings.watch(laneId, {
+        predicate,
+        ...(args.ttlMs != null ? { ttlMs: args.ttlMs } : {}),
+        onFire: (fire) => {
+          const event: MacDesktopWatchFiredEvent = {
+            type: "watch-fired",
+            laneId,
+            fire,
+            ...(chatSessionId ? { chatSessionId } : {}),
+          };
+          for (const listener of [...watchFiredListeners]) {
+            try {
+              listener(event);
+            } catch (error) {
+              deps.logger.debug("mac_desktop.watch_fired_listener_failed", {
+                laneId,
+                watchId: fire.watchId,
+                error: error instanceof Error ? error.message : String(error),
+              });
+            }
+          }
+          try {
+            deps.onWatchFired?.(fire, { chatSessionId });
+          } catch (error) {
+            deps.logger.debug("mac_desktop.watch_fired_hook_failed", {
+              laneId,
+              watchId: fire.watchId,
+              error: error instanceof Error ? error.message : String(error),
+            });
+          }
+        },
+      });
+      if (!info) {
+        throw new MacDesktopError(
+          "MAC_DESKTOP_DISPLAY_UNAVAILABLE",
+          `Frame-ring watches are not available for lane ${laneId}'s current display.`,
+        );
+      }
+      return info;
+    },
+
+    async watches(args: MacDesktopWatchesArgs): Promise<MacDesktopWatchListResult> {
+      assertSupported();
+      const laneId = args.laneId.trim();
+      return {
+        laneId,
+        watches: frameRings.listWatches(laneId),
+      };
+    },
+
+    async unwatch(args: MacDesktopUnwatchArgs): Promise<MacDesktopUnwatchResult> {
+      assertSupported();
+      const laneId = args.laneId.trim();
+      const watchId = args.watchId.trim();
+      return {
+        laneId,
+        watchId,
+        cancelled: frameRings.cancelWatch(laneId, watchId),
+      };
+    },
+
+    async settle(args: MacDesktopSettleArgs): Promise<MacDesktopSettleResult> {
+      assertSupported();
+      const laneId = args.laneId.trim();
+      requireDisplay(laneId);
+      await ensureProvider();
+      const result = await frameRings.settle(laneId, {
+        ...(args.quietMs != null ? { quietMs: args.quietMs } : {}),
+        ...(args.timeoutMs != null ? { timeoutMs: args.timeoutMs } : {}),
+        ...(args.ignoreOscillating != null ? { ignoreOscillating: args.ignoreOscillating } : {}),
+        ...(args.region != null ? { region: args.region } : {}),
+      });
+      if (!result) {
+        throw new MacDesktopError(
+          "MAC_DESKTOP_DISPLAY_UNAVAILABLE",
+          `Frame-ring settle is not available for lane ${laneId}'s current display.`,
+        );
+      }
+      return {
+        laneId,
+        ...result,
+        settleMs: result.waitedMs,
+        frameAgeMs: frameRings.frameAgeMs(laneId),
+      };
+    },
+
     async screenshot(args: MacDesktopScreenshotArgs): Promise<MacDesktopScreenshotResult> {
       assertSupported();
       const shot = await input.screenshot(args);
@@ -2247,6 +2385,13 @@ export function createMacDesktopService(serviceDeps: MacDesktopServiceDeps): Mac
       };
     },
 
+    subscribeWatchFired(listener: (event: MacDesktopWatchFiredEvent) => void): () => void {
+      watchFiredListeners.add(listener);
+      return () => {
+        watchFiredListeners.delete(listener);
+      };
+    },
+
     dispose(): void {
       if (disposed) return;
       disposed = true;
@@ -2258,6 +2403,7 @@ export function createMacDesktopService(serviceDeps: MacDesktopServiceDeps): Mac
       streaming.dispose();
       frameRings.dispose();
       driverLifecycle.dispose();
+      watchFiredListeners.clear();
       ownership.clear();
       linuxLaunchEnvs.clear();
       lifecycleTails.clear();

@@ -1,7 +1,8 @@
 # Live Screen Co-Pilot
 
 A Scout draws and acts on the screen the person looks at, on the same
-computer, with `daex copilot`. The person's hand stops it at once.
+computer, with `daex screen-control` (alias `daex copilot`). The person's hand
+stops it at once.
 
 It is the one computer-use surface that uses the person's own screen. Every
 other surface has a screen of its own (`daex screen`, `daex apple`, …).
@@ -100,7 +101,9 @@ DAEX's own windows (a Scout must not answer its own cards).
   - `copilotNative.ts`: starts the two processes; an old helper is read for the
     mode's flag and never started to find out.
   - `copilotRisk.ts`, `copilotActionDomain.ts` (the `copilot` domain), `copilotTelemetry.ts`.
-- `apps/ade-cli/src/cliCopilot.ts`: `daex copilot`.
+- `apps/ade-cli/src/cliCopilot.ts`: `daex screen-control` (alias `daex copilot`),
+  with macOS ↔ Windows parity for `strokes` (freehand overlay paths), `say`,
+  `drag` (2-point or multi-point `--points`), and focus/target inspection (`Inspect`/`VerifyFocus`).
 - `apps/desktop/native/ADECaptureHelper/…/Copilot*.swift` (brake),
   `ADENotchHelper/…/Copilot*` (stage), `ADECaptureHelperWin/src/copilot_*.h`
   (`core` the wire and the rules, `brake`, `eyes`, `hands`, `stage`).

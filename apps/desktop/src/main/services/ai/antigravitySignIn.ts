@@ -27,7 +27,7 @@
  * credentials in the agent's environment for this run only; later chats get
  * the same variables from `antigravityCredentialEnv`.
  *
- * Every method ends with one `session/new` that proves the login works.
+ * Every method ends with one probe session that proves the login works.
  * One flow per process: a new start replaces a running one.
  */
 
@@ -48,6 +48,7 @@ import {
   AcpRpcError,
   type AcpConnection,
 } from "../chat/acpHost/acpConnection";
+import { openAcpProbeSession } from "../chat/acpHost/acpProbeSession";
 import { ACP_METHOD } from "../chat/acpHost/acpProtocolTypes";
 import { antigravityDialect, antigravitySpawnEnv, buildAntigravitySpawnPlan } from "../chat/acpHost/acpDialects/antigravity";
 import { allocateAcpScratchDir, prepareAcpScratchDir, removeAcpScratchDir } from "../chat/acpHost/acpScratchDirs";
@@ -316,7 +317,7 @@ async function pinnedExecutable(): Promise<AcpExecutableResolution> {
   return requirePinnedProviderExecutable("antigravity", () => resolveAntigravityExecutable());
 }
 
-/** One `session/new` on a fresh agent: the proof that the new login works. */
+/** One probe session on a fresh agent: the proof that the new login works. */
 async function verifySession(flow: Flow, executable: AcpExecutableResolution): Promise<void> {
   const spawnPlan = buildAntigravitySpawnPlan({
     binaryPath: executable.path,
@@ -329,7 +330,7 @@ async function verifySession(flow: Flow, executable: AcpExecutableResolution): P
   connection.onExit(() => {
     if (!flow.done) finish(flow, "failed", "Antigravity stopped before the sign-in finished. Start sign-in again.");
   });
-  await initializeAcpConnection({ connection, dialect: antigravityDialect, timeoutMs: HANDSHAKE_TIMEOUT_MS });
+  const init = await initializeAcpConnection({ connection, dialect: antigravityDialect, timeoutMs: HANDSHAKE_TIMEOUT_MS });
   if (flow.done) return;
   const remaining = Math.max(1_000, flow.expiresAtMs - Date.now());
   if (!browserMethod(flow.method) || flow.method === "oauth-business") {
@@ -345,11 +346,13 @@ async function verifySession(flow: Flow, executable: AcpExecutableResolution): P
   flow.message = "Checking Antigravity access.";
   // `authenticate` succeeds for an API-key method even without a key; the
   // real check is a session.
-  await connection.request(
-    ACP_METHOD.sessionNew,
-    { cwd: os.homedir(), mcpServers: [] },
-    { timeoutMs: Math.min(VERIFY_TIMEOUT_MS, remaining) },
-  );
+  await openAcpProbeSession({
+    connection,
+    dialect: antigravityDialect,
+    agentCapabilities: init.agentCapabilities,
+    cwd: os.homedir(),
+    timeoutMs: Math.min(VERIFY_TIMEOUT_MS, remaining),
+  });
 }
 
 /**

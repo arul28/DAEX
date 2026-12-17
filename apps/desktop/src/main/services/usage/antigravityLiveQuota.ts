@@ -22,7 +22,8 @@
  *       { "window": "5h", "remaining_fraction": 1, "reset_time": "1970-01-01T00:00:00Z" } ] } ] } } }
  *
  * Models in one group share its limits. A bucket nobody has used yet reads
- * `remaining_fraction` 1 with the epoch as its reset.
+ * `remaining_fraction` 1 with the epoch as its reset, or with no `reset_time`
+ * at all (1.5.32).
  *
  * Each read also runs `agy -p /credits --output-format json` right after, for
  * the account's AI credits (no conversation, no turns, no quota):
@@ -93,7 +94,7 @@ export type AntigravityUsageBucket = {
   window: string;
   /** 0..1, what is left. */
   remainingFraction: number;
-  /** Null when agy names no reset (an unused bucket: the epoch). */
+  /** Null when agy names no reset (an unused bucket: the epoch, or no time). */
   resetsAtMs: number | null;
 };
 

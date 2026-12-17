@@ -224,6 +224,18 @@ export function wrapAndroidInput(
         if (event.action === "down") autoRecord.note({ laneId: args.laneId, chatSessionId: null, kind: "tap", x: event.x, y: event.y, atMs, source: "user" });
       }
     },
+    touchPath: async (args) => {
+      invalidateUi(args.laneId);
+      const first = args.points[0];
+      const last = args.points[args.points.length - 1];
+      return autoRecord.around(args.laneId, args, () => rawInput.touchPath(args), (atMs) => ({
+        kind: "drag",
+        x: first?.x ?? 0,
+        y: first?.y ?? 0,
+        to: { x: last?.x ?? 0, y: last?.y ?? 0 },
+        seconds: (Date.now() - atMs) / 1000,
+      }));
+    },
     tap: async (args) => {
       invalidateUi(args.laneId);
       await autoRecord.around(args.laneId, args, () => rawInput.tap(args), () => ({ kind: "tap", x: args.x, y: args.y }));
@@ -245,10 +257,21 @@ export function wrapAndroidInput(
       await autoRecord.beforeInput(args.laneId, args);
       const chatSessionId = args.chatSessionId ?? null;
       const text = typeof args.text === "string" ? args.text : "";
+      let checkedFirstPiece = false;
       const typed = text
-        ? await autoRecord.typePaced(args.laneId, text, (piece) => rawInput.sendText({ laneId: args.laneId, text: piece }))
+        ? await autoRecord.typePaced(args.laneId, text, (piece) => {
+          const checkThisPiece = !checkedFirstPiece;
+          checkedFirstPiece = true;
+          return rawInput.sendText({
+            laneId: args.laneId,
+            text: piece,
+            source: args.source,
+            allowUnfocused: args.allowUnfocused,
+            checkFocus: checkThisPiece ? args.checkFocus : false,
+          });
+        })
         : { atMs: Date.now(), seconds: 0 };
-      if (args.submit === true) await rawInput.sendText({ laneId: args.laneId, text: "", submit: true });
+      if (args.submit === true) await rawInput.sendText({ laneId: args.laneId, text: "", submit: true, checkFocus: false });
       if (text) {
         autoRecord.note({ laneId: args.laneId, chatSessionId, kind: "type", atMs: typed.atMs, ...(typed.seconds ? { seconds: typed.seconds } : {}), source: args.source });
       }

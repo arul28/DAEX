@@ -143,6 +143,9 @@ const DOMAIN_ALIASES: Readonly<Record<string, ComputerUseDomain>> = {
   desk: "screen",
   "windows-desktop": "screen",
   "windows-desk": "screen",
+  copilot: "screen",
+  "co-pilot": "screen",
+  "screen-control": "screen",
   "app-control": "app-control",
   app: "app-control",
   apps: "app-control",
@@ -517,7 +520,15 @@ const VERBS: Readonly<Record<string, VerbSpec>> = {
   relaunch: { past: "Opened", progressive: "Opening", infinitive: "open", target: "app" },
   terminate: { past: "Closed", progressive: "Closing", infinitive: "close", target: "app" },
   focus: { past: "Focused", progressive: "Focusing", infinitive: "focus", target: "app" },
+  tile: { past: "Tiled", progressive: "Tiling", infinitive: "tile", target: "app" },
   close: { past: "Closed", progressive: "Closing", infinitive: "close", target: "app" },
+  ring: { past: "Highlighted", progressive: "Highlighting", infinitive: "highlight", target: "element" },
+  arrow: { past: "Pointed at", progressive: "Pointing at", infinitive: "point at", target: "element" },
+  ripple: { past: "Marked", progressive: "Marking", infinitive: "mark", target: "element" },
+  cursor: { past: "Moved cursor to", progressive: "Moving cursor to", infinitive: "move cursor to", target: "element" },
+  strokes: { past: "Drew on", progressive: "Drawing on", infinitive: "draw on", target: "element" },
+  say: { past: "Showed note", progressive: "Showing note", infinitive: "show note", target: "typed" },
+  do: { past: "Ran", progressive: "Running", infinitive: "run", target: "typed" },
   wait: { past: "Waited for", progressive: "Waiting for", infinitive: "find", target: "element", passive: true },
   "wait-for-element": { past: "Waited for", progressive: "Waiting for", infinitive: "find", target: "element", passive: true },
   "assert-visible": { past: "Saw", progressive: "Checking for", infinitive: "see", target: "element", passive: true },
@@ -565,6 +576,11 @@ function resolveVerb(invocation: ParsedInvocation): { key: string; spec: VerbSpe
   // `apple start` names the device, which later rows in the run borrow.
   if (first === "start" && invocation.domain === "apple") {
     return { key: "start", spec: { past: "Started", progressive: "Starting", infinitive: "start", target: "none", passive: true } };
+  }
+  if (isScreenControlAlias(invocation.alias)) {
+    if (first === "look") return { key: "observe", spec: VERBS.observe! };
+    if (first === "start") return { key: "start", spec: { past: "Started", progressive: "Starting", infinitive: "start", target: "none", passive: true } };
+    if (first === "stop") return { key: "stop", spec: { past: "Stopped", progressive: "Stopping", infinitive: "stop", target: "none", passive: true } };
   }
   const spec = VERBS[first];
   return spec ? { key: first, spec } : null;
@@ -785,7 +801,7 @@ function describeTarget(
   appName: string | null,
 ): TargetShape {
   const shape: TargetShape = { target: null, quoted: true, direction: null, point: false };
-  const elementFlag = flagValue(invocation, "--label", "--text-match", "--text", "--name", "--title", "--test-id", "--element", "--placeholder", "--role-name");
+  const elementFlag = flagValue(invocation, "--on", "--label", "--text-match", "--text", "--name", "--title", "--test-id", "--element", "--placeholder", "--role-name");
   switch (spec.target) {
     case "element": {
       shape.target = parsed.hitName
@@ -906,8 +922,12 @@ function buildSummary(invocations: ParsedInvocation[], output: string, input: Co
       missingProof = "No proof was filed.";
     }
   }
+  const typedCopilotError = outcome === "failed" && !parsed.errorMessage
+    ? output.split(/\r?\n/).map((line) => line.trim()).find((line) => /^(?:copilot_[a-z_]+|human_hold_active):\s*\S/.test(line)) ?? null
+    : null;
   const failureReason = outcome === "failed"
     ? parsed.errorMessage
+      ?? typedCopilotError
       ?? (parsed.okFalse ? parsed.values.get("message") ?? readString(json?.message) : null)
       ?? (input.status === "interrupted" ? "Stopped before it finished." : null)
       ?? missingProof
@@ -940,7 +960,7 @@ function buildSummary(invocations: ParsedInvocation[], output: string, input: Co
     appName = flagValue(invocation, "--app")
       ?? fromWindow
       ?? parsed.values.get("app")
-      ?? (verb.key === "open" ? invocation.positionals[0] ?? null : null)
+      ?? (verb.key === "open" || verb.key === "focus" || verb.key === "tile" ? invocation.positionals[0] ?? null : null)
       ?? (distinctApps.length === 1 ? distinctApps[0]! : null)
       ?? readString(json?.appName);
   } else if (domain === "app-control") {
@@ -1018,7 +1038,7 @@ function buildSummary(invocations: ParsedInvocation[], output: string, input: Co
     hostLabel,
     device,
     screenProduct: /^windows/.test(invocation.alias) ? "windows" : /^(mac|desk)/.test(invocation.alias) ? "mac" : null,
-    machine: invocation.machine,
+    machine: invocation.machine ?? (isScreenControlAlias(invocation.alias) ? "Screen control" : null),
     outcome,
     reason: reason ? clip(reason, 240) : null,
     proof: verb.key.startsWith("proof")
@@ -1044,6 +1064,10 @@ export function launchesAppControl(verb: string, domain: string): boolean {
 
 /** Verbs that file one proof record and print its id. */
 const FILES_PROOF = new Set(["proof", "proof capture", "proof attach"]);
+
+function isScreenControlAlias(alias: string): boolean {
+  return alias === "copilot" || alias === "co-pilot" || alias === "screen-control";
+}
 
 
 function numberFlag(invocation: ParsedInvocation, name: string): number | null {

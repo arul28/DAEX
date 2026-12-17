@@ -28,11 +28,12 @@ import { BRAND } from "../../../../desktop/src/shared/brand";
  */
 
 /**
- * Long enough for a paired desktop on its idle poll (5s) to hear the request
- * and answer; the local poll is under a second. Only the no-desktop case waits
- * the whole of it.
+ * Long enough for a targeted wait (`WORK_TOOL_SHOW_RETARGET_MS`) plus at least
+ * `WORK_TOOL_SHOW_RETARGET_POST_WAIT_MS` (6 s, exceeding the 5 s paired desktop
+ * poll interval) so a retargeted request reaches every paired desktop before
+ * timing out as `no_desktop`.
  */
-export const WORK_TOOL_SHOW_ACK_TIMEOUT_MS = 8_000;
+export const WORK_TOOL_SHOW_ACK_TIMEOUT_MS = 10_500;
 
 /**
  * A `held` answer means one window has the project but not the chat. A second
@@ -51,10 +52,17 @@ export const WORK_TOOL_SHOW_HELD_GRACE_MS = 600;
 export const WORK_TOOL_SHOW_RETARGET_MS = 4_000;
 
 /**
- * After the targeted desktop answers `held`, how long the others get to answer
- * `shown`: their own on-screen wait is up to 3 s.
+ * Minimum time given AFTER retargeting to all desktops: must exceed the 5 s
+ * paired desktop idle poll interval so secondary desktops hear the broadcast.
  */
-export const WORK_TOOL_SHOW_RETARGET_HELD_GRACE_MS = 3_500;
+export const WORK_TOOL_SHOW_RETARGET_POST_WAIT_MS = 6_000;
+
+/**
+ * After the targeted desktop answers `held`, how long the others get to answer
+ * `shown`: exceeds the 5 s paired poll interval so a paired desktop showing
+ * the chat can answer before settling on `held`.
+ */
+export const WORK_TOOL_SHOW_RETARGET_HELD_GRACE_MS = 6_000;
 
 /**
  * One automatic float offer per chat and device in this window. An agent taps
@@ -261,16 +269,23 @@ export function createWorkToolShowRequests(args: {
       }
       if (disposed) throw new Error("work_tools.show is not available while this runtime shuts down.");
       const request = buildRequest(surface, chatSessionId, trimmedOrNull(record.laneId), false);
+      const effectiveTimeoutMs = request.targetClientId && args.ackTimeoutMs === undefined
+        ? Math.max(ackTimeoutMs, retargetMs + WORK_TOOL_SHOW_RETARGET_POST_WAIT_MS)
+        : ackTimeoutMs;
       return await new Promise<WorkToolShowResult>((resolve) => {
-        const timer = setTimeout(() => {
-          const entry = pending.get(request.requestId);
-          if (!entry) return;
-          // A window that holds the request is a real answer even when the
-          // grace for a better one has not run out.
-          if (entry.held) finish(request.requestId, "held", entry.held.desktopLabel, entry.held.opened);
-          else finish(request.requestId, "no_desktop", null);
-        }, ackTimeoutMs);
-        timer.unref?.();
+        const armOuterTimer = (delayMs: number) => {
+          const t = setTimeout(() => {
+            const entry = pending.get(request.requestId);
+            if (!entry) return;
+            // A window that holds the request is a real answer even when the
+            // grace for a better one has not run out.
+            if (entry.held) finish(request.requestId, "held", entry.held.desktopLabel, entry.held.opened);
+            else finish(request.requestId, "no_desktop", null);
+          }, delayMs);
+          t.unref?.();
+          return t;
+        };
+        const timer = armOuterTimer(effectiveTimeoutMs);
         // Nobody answered the desktop it was meant for: ask every desktop.
         // Same request id, so the target, if it was only slow, ignores the repeat.
         const retargetTimer = request.targetClientId
@@ -279,6 +294,12 @@ export function createWorkToolShowRequests(args: {
             if (!entry) return;
             entry.retargetTimer = null;
             publish({ ...request, targetClientId: null });
+            // Ensure at least `WORK_TOOL_SHOW_RETARGET_POST_WAIT_MS` remains
+            // after retarget when caller did not pin a shorter custom timeout.
+            if (args.ackTimeoutMs === undefined) {
+              clearTimeout(entry.timer);
+              entry.timer = armOuterTimer(WORK_TOOL_SHOW_RETARGET_POST_WAIT_MS);
+            }
           }, retargetMs)
           : null;
         retargetTimer?.unref?.();

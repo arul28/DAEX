@@ -1019,9 +1019,6 @@
     "apps/desktop/src/renderer/lib/useGithubAppUserAuth.ts": {
       "ade-ui/no-pin-object-effect-dep": 2
     },
-    "apps/desktop/src/renderer/lib/workToolShowRequests.ts": {
-      "ade-ui/no-pin-object-effect-dep": 1
-    },
     "apps/desktop/src/renderer/state/repositoryScope.ts": {
       "ade-ui/no-pin-object-effect-dep": 1
     },

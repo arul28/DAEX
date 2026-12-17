@@ -37,7 +37,9 @@ read local files.
   with per registry server (target and credential fingerprint, the names the
   provider runs it under), for the "Refresh chat" and "needs sign-in" chips.
 - `main/services/shared/esmWithCjsFallback.ts`: loads the MCP SDK in packaged
-  Electron (ESM `import()`, falling back to `require`).
+  Electron (ESM `import()`, falling back to the bundle's own `require`, which
+  in a fast-update layer is the boot shim's locked require; never a require
+  anchored at the layer's folder).
 - `main/services/mcp/mcpProviderConfigScan.ts`: reads provider CLI configs.
 - `main/services/mcp/mcpServerRequest.ts`: agent add/remove requests.
 - `main/services/chat/mcpRegistryLaunch.ts` (`resolveMcpRegistryForLaunch`):

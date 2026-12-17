@@ -535,6 +535,25 @@ export type AppControlAgentWaitArgs = AppControlAgentActionArgs & AppControlElem
   networkIdleMs?: number | null;
 };
 
+export type AppControlSettleArgs = AppControlAgentActionArgs & {
+  /** Quiet duration (ms) required after DOM mutations and pending fetch/XHR settle. Defaults to 120ms. */
+  quietMs?: number | null;
+  /** Maximum settle wait ceiling (ms). Defaults to 5000ms. */
+  timeoutMs?: number | null;
+  /** When true, ignore pending fetch/XHR requests and wait only on DOM mutations + rAF paint. */
+  ignoreNetwork?: boolean | null;
+};
+
+export type AppControlSettleResult = AppControlAgentActionResult & {
+  settled: boolean;
+  reason: "quiet" | "timeout" | "navigation" | "context_destroyed";
+  elapsedMs: number;
+  quietMs: number;
+  mutationCount: number;
+  pendingNetworkCount: number;
+  framesPainted: number;
+};
+
 export type AppControlActionTraceEntry = AgentActionTraceEntry & { cdpTargetId: string | null };
 
 export type AppControlTraceArgs = AppControlSessionTargetArgs & {

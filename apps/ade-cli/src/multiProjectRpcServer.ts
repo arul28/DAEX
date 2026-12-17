@@ -214,10 +214,12 @@ import {
   foreignCallerSessionId,
   isAgentRemoteClientName,
   isRemoteBrainCallerClientName,
+  parseForeignCallerSessionId,
 } from "../../desktop/src/shared/runtimeClientNames";
 import type { AgentMachineBridge } from "./services/account/agentMachineBridge";
 import type { CrossScopeChats } from "./services/chat/crossScopeChats";
 import {
+  externalChatContext,
   rememberChildWakeToken,
   noteExternalChatTurn,
   rememberExternalChat,
@@ -1011,6 +1013,7 @@ export async function readMachineUpdateImpact(args: BootedRuntimeSources & {
 
 const RUNTIME_METHODS = new Set([
   "chats.locate",
+  "chats.foreignMachine",
   "machines.call",
   "machines.list",
   "machines.deliverWake",
@@ -5674,6 +5677,20 @@ export function createMultiProjectRpcRequestHandler(
         ...(summary?.archivedAt ? { archived: true } : {}),
         scope: { kind: "project", projectId: scope.projectId, name: record?.displayName ?? null, rootPath: record?.rootPath ?? null },
       };
+    }
+
+    // The account machine a `remote:<device>:<chat>` caller came from, as
+    // that machine stamped it (`RemoteCallerClaim.machineKey`) when it called
+    // here. The `<device>` segment is the caller's per-pairing sync id, which
+    // the account directory never lists, so `daex chat message
+    // $ADE_PARENT_CHAT_SESSION_ID` routes by this record instead. Local
+    // callers only: another machine's agents are refused above.
+    if (method === "chats.foreignMachine") {
+      const sessionId = typeof params.sessionId === "string" ? params.sessionId.trim() : "";
+      if (!parseForeignCallerSessionId(sessionId)?.chatSessionId) {
+        throw new JsonRpcError(JsonRpcErrorCode.invalidParams, "chats.foreignMachine requires a remote:<machine>:<chat> session id.");
+      }
+      return { machineKey: externalChatContext(sessionId)?.machineKey ?? null };
     }
 
     /**

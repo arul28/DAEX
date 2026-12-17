@@ -39,8 +39,11 @@ const API_ERROR = /Error (\d{3}), Message: (.+?), Status: ([A-Z_]+)/s;
 const STATUS_ERROR = /(?<![A-Z_])([A-Z_]+) \(code (\d{3})\): (\P{Cc}+)/u;
 /** Also Gemini Enterprise's `reason:GEMINI_ENTERPRISE_USER_QUOTA_EXHAUSTED`. */
 const QUOTA_EXHAUSTED = /\breason:(?:[A-Z]+_)*QUOTA_EXHAUSTED\b/;
-/** agy's own sentence for a used-up model quota. */
-const QUOTA_SENTENCE = /You have exhausted your quota on this model\./;
+/**
+ * agy's own sentence for a used-up model quota, and Google's for the Claude
+ * and GPT allowance, which 1.5.32 counts as used up even with no error details.
+ */
+const QUOTA_SENTENCE = /You have exhausted your quota on this model\.|\bthird-party quota reached\b/i;
 /**
  * A turn the account cannot pay for, which no wait fixes: agy's own sentences
  * (an empty Gemini Enterprise prepaid wallet, 1.5.17; AI credits), or a

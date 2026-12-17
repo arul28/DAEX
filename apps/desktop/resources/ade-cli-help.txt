@@ -88,7 +88,8 @@ Agent-focused command-line interface for DAEX.
     $ daex proof status | list | screenshot | record Manage proof and computer-use artifacts
     $ daex apple devices | apps | launch | tap     Control Apple simulators, capture, and input
     $ daex android status | create | start | tap   Drive this lane's Android emulator
-    $ daex copilot start | look | ring | click     A scout on the user's own screen, on the same computer
+    $ daex screen-control start | look | ring | click
+                                                    Screen control on the user's own screen (alias: copilot)
     $ daex app-control launch | observe | click | record
                                                     Drive this lane's Electron app, record it, file proof
     $ daex browser open | tabs | screenshot        Use DAEX's built-in browser pane
@@ -1064,7 +1065,8 @@ Agent-focused command-line interface for DAEX.
     $ daex proof status | list | screenshot | record Manage proof and computer-use artifacts
     $ daex apple devices | apps | launch | tap     Control Apple simulators, capture, and input
     $ daex android status | create | start | tap   Drive this lane's Android emulator
-    $ daex copilot start | look | ring | click     A scout on the user's own screen, on the same computer
+    $ daex screen-control start | look | ring | click
+                                                    Screen control on the user's own screen (alias: copilot)
     $ daex app-control launch | observe | click | record
                                                     Drive this lane's Electron app, record it, file proof
     $ daex browser open | tabs | screenshot        Use DAEX's built-in browser pane
@@ -1395,7 +1397,8 @@ Agent-focused command-line interface for DAEX.
     $ daex proof status | list | screenshot | record Manage proof and computer-use artifacts
     $ daex apple devices | apps | launch | tap     Control Apple simulators, capture, and input
     $ daex android status | create | start | tap   Drive this lane's Android emulator
-    $ daex copilot start | look | ring | click     A scout on the user's own screen, on the same computer
+    $ daex screen-control start | look | ring | click
+                                                    Screen control on the user's own screen (alias: copilot)
     $ daex app-control launch | observe | click | record
                                                     Drive this lane's Electron app, record it, file proof
     $ daex browser open | tabs | screenshot        Use DAEX's built-in browser pane
@@ -1630,7 +1633,10 @@ Apple Development
     $ daex apple screenshot --out shot.png --text Capture a screenshot (filed as proof; prints cite:)
     $ daex apple screenshot --no-proof --text    A scratch shot that files nothing
     $ daex apple proof --caption "<what>" --text  Screenshot into the proof drawer
-    $ daex apple snapshot --text                 Capture selectable UI context
+    $ daex apple snapshot --text                 Capture selectable UI context (--diff for compact changes, --full for full)
+    $ daex apple batch --steps '[...]' --text    Guarded multi-step batch (click/tap, fill, type, press, drag/path, scroll, wait, settle)
+    $ daex apple do "<goal>" --text              Run a bounded reflex goal on the simulator
+    $ daex apple scroll-to --label "<text>" --text Scroll an offscreen element into view
     $ daex apple inspector --text                Show current inspector data
     $ daex apple inspect --x 120 --y 420 --text  Inspect a point in the simulator
     $ daex apple preview-status --text          Xcode MCP readiness for Preview Lab
@@ -1973,7 +1979,10 @@ Android Emulator
 
   Read the screen and act on elements:
     $ daex android snapshot --text                 The screen's elements: ref, role, name, center
-                                                   (--fresh reads again; a read is kept 5 s)
+                                                   (--fresh reads again; --diff for compact changes; kept 5 s)
+    $ daex android batch --steps '[...]' --text    Guarded multi-step batch (click/tap, fill, type, press, drag/path, scroll, wait, settle)
+    $ daex android do "<goal>" --text              Run a bounded reflex goal on the emulator
+    $ daex android scroll-to --text "Item" --text  Scroll an offscreen element into view
     $ daex android find-element --label "Sign in" --text
     $ daex android tap-element --ref text:greet --text
                                                    (--hold-ms <ms> for a long press)

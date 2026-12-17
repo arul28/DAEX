@@ -25,7 +25,7 @@ pinned CLI when a pin moves.
 | `…/acpHost/acpDialects/` | One dialect per provider: `qwen.ts` (+ `qwenSkillDefaults.ts`, `qwenUsageLedger.ts`), `kimi.ts`, `grok.ts` (+ `grokTelemetry.ts`), `devin.ts`, `devinCloud.ts`, Antigravity files, `acpAccounts.ts`, `shared.ts`. |
 | `…/acpHost/mockAcpAgent.ts`, `fixtures/` | Mock agent and captured handshakes for tests. |
 | `apps/desktop/src/main/services/ai/acpExecutables.ts` | Pinned-binary resolution. |
-| `apps/desktop/src/main/services/ai/acpAuthProbe.ts` | Auth probe (`initialize` + `session/new`). |
+| `apps/desktop/src/main/services/ai/acpAuthProbe.ts` | Auth probe (`initialize` + `session/new`; Antigravity reuses one saved session, `acpHost/acpProbeSession.ts`). |
 | `apps/desktop/src/main/services/ai/grokPermissionPreflight.ts` | Grok supervision self-attestation. |
 | `apps/desktop/src/main/services/chat/agentChatService.ts` | Host wiring (`commitChatEvent`, launch, resume, Stop). |
 
@@ -102,7 +102,7 @@ Pins: `apps/ade-cli/scripts/pins/<tool>.json`.
 | qwen | 0.29.1 | 0.28.7 | 0.29.1: handshake identical to 0.28.7 apart from the version (fixture re-captured), the same unauthenticated `session/new` error, no `session/close`, and the ACP extensions DAEX uses (`craft/drainMidTurnQueue`, rewind snapshots/rewind, goal/get, task status/cancel) present with byte-identical parsers; release notes for 0.29.0 and 0.29.1 list no breaking change. 0.28.7 (2026-11-28): config options, resume/load of a 0.25.0 session, cancel, close, fork, stdio MCP injection; no live turn | 2026-11-29 |
 | kimi | 2.8.1 | 2.3.1 | Handshake, config options, fork/close/resume/load across 2.3.1↔2.8.1 homes, stdio MCP injection (API-key provider on a dead loopback endpoint); no login, no live turn | 2026-11-28 |
 | devin | 3000.15.14 | 3000.11.3 | Handshake, methods without a prompt, set mode, unauthenticated prompt (auth error), signed-in session new/close/delete, each of the five chat modes set and read back, one Ask turn refusing an edit, terminal modes (`--permission-mode` footers, Normal asking before a write, `/ask`, `/plan`); no other signed-in chat turn | 2026-11-28 |
-| antigravity | 1.5.19 | 1.5.6 | Handshake, signed-in turns (edit and command permissions, a subagent, a background and a daemon command, a large read, a stdio MCP tool, cancel, an API error), usage, terminal modes; no resume/load ([antigravity-provider.md](antigravity-provider.md)) | 2026-11-28 |
+| antigravity | 1.5.32 | 1.5.19 | 1.5.32: handshake identical to 1.5.30 apart from the version (fixture re-captured), signed-in edit, command, subagent, steer and `/usage`, resume/load of an empty session, the terminal's trust dialog. 1.5.19: handshake, signed-in turns (edit and command permissions, a subagent, a background and a daemon command, a large read, a stdio MCP tool, cancel, an API error), usage, terminal modes ([antigravity-provider.md](antigravity-provider.md)) | 2026-12-16 |
 
 ## Architecture
 
@@ -554,7 +554,8 @@ effort.
 
 - **Picker list.** `acpModelDiscovery.ts` warms each downloaded, signed-in
   provider in the background (`initialize`, `session/new`, `session/close`, no
-  prompt; `devin models list` for Devin), one at a time, cached in
+  prompt; Antigravity reopens its saved probe session; `devin models list` for
+  Devin), one at a time, cached in
   `userData/acp-model-catalog-cache.json` for 6 h; failures retry after 5 min.
   It probes only pins already on disk. With a live list, `modelRegistry.ts`
   serves exactly it (curated rows keep their metadata; unnamed curated rows are

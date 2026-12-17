@@ -24,11 +24,12 @@
  * - Google credential variables are removed and only the recorded method's
  *   are put back (`antigravityCredentialEnv`).
  *
- * ## Verified (2026-11-11, agy 1.5.6; re-checked 1.5.19/1.5.20; 1.5.27 on 2026-12-09)
+ * ## Verified (2026-11-11, agy 1.5.6; re-checked 1.5.19/1.5.20; 1.5.27 on 2026-12-09;
+ * 1.5.32 on 2026-12-16)
  *
  * `fixtures/antigravity.initialize.json` holds the captured `initialize`
- * (1.5.27, 2026-12-09, Windows x64): adds `promptCapabilities.audio: true`
- * (1.5.27), `sessionCapabilities.fork` (1.5.23), `mcpCapabilities.http: true`
+ * (1.5.32, 2026-12-16, Windows x64; the same as 1.5.30 but for the version).
+ * Since 1.5.20 it has gained `promptCapabilities.audio: true` (1.5.27), `sessionCapabilities.fork` (1.5.23), `mcpCapabilities.http: true`
  * in default single-process mode (1.5.26), and `_meta.antigravity.autoReview`
  * (1.5.25).
  *
@@ -50,7 +51,16 @@
  * compacted log is not verified yet (copies of real logs had nothing to
  * reclaim).
  *
- * 1. ACP v1 (1.5.30). `authMethods`: oauth-personal, gemini-api-key,
+ * 1.5.32 (checked signed in, 2026-12-16): an edit, a command, a subagent, a
+ * steer and the terminal's trust dialog behave as before. A model picked with
+ * no effort opens on Google's default for it (Gemini high, Claude medium;
+ * before 1.5.31 always medium). agy answers -32601 to ACP's `session/options`,
+ * `auth/status`, `session/set_title` and `session/delete`, so the model list
+ * and the sign-in check read one saved session (`acpProbeSession.ts`). Before
+ * 1.5.32, an `--add-dir` folder that sorted ahead of the launch folder became the
+ * terminal's main folder.
+ *
+ * 1. ACP v1 (1.5.32). `authMethods`: oauth-personal, gemini-api-key,
  *    agent-platform. `authenticate` opens the OS browser by itself and waits
  *    on a `localhost` listener without printing the link, so ADE does not use
  *    it for the Google account.
@@ -467,6 +477,8 @@ export const antigravityDialect = defineAcpDialect({
   // A session agy cannot read fails every `session/load` with -32603, and one
   // that takes agy down does so on every try: either opens a new session.
   loadFailureOpensNewSession: true,
+  // agy saves every session as a conversation, and has no ACP delete (1.5.32).
+  probeReusesSession: true,
   // `ask_question` ends the turn; the answer is the next message.
   asyncQuestions: antigravityAskQuestions,
   // Subagent cards, read from agy's session logs (antigravityChildWork.ts).

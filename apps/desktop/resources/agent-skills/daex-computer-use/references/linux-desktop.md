@@ -24,5 +24,6 @@
 - **Windows:** `focus`, `minimize` and `close --window <id>` work as on
   Windows. There is no `claim`, `release` or "Bring to my screen": every window
   on the lane's screen is already the lane's.
+- **Frame ring, `watch`/`settle` & cropped `--window`:** `daex screen watch|watches|unwatch|settle` and `observe --window <id> [--map]` work identically to macOS and Windows (64×64 FNV-1a tile hashes, `frameSeq`, `imageWidth`/`imageHeight`/`screenshotScale`/`windowBounds`).
 - **Recording and the live view need ffmpeg.** Without it, everything else
   works and `record start` says what is missing.

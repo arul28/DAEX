@@ -261,7 +261,7 @@ function buildCommandFamilyVerbs(): ReadonlyMap<string, ReadonlySet<string>> {
     release release-display request-lease resolution reveal screenshot scroll setup show snapshot start
     status stop stream stream-status take-over takeover tap type type-text wait wait-for windows`));
   add(["android"], ANDROID_VERBS);
-  add(["copilot", "co-pilot"], words("arrow clear click cursor do help look press ring ripple scroll start status stop type"));
+  add(["copilot", "co-pilot", "screen-control"], words("arrow clear click cursor do drag focus help look open press review-decision ring ripple say scroll start status stop strokes tile type"));
   add(["browser"], [...words(`
     actions activate approve-origin attach authorize claim clear-selection close close-tab connect detach
     dev-server dev-servers devservers disconnect eval evaluate exec go hand-off handoff help inspect

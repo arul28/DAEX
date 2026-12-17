@@ -29,6 +29,7 @@ import type {
   IosSimulatorProofBundleArgs,
   IosSimulatorPushArgs,
   IosSimulatorScreenshot,
+  IosSimulatorScrollToElementArgs,
   IosSimulatorSetAccessibilityArgs,
   IosSimulatorSetAppearanceArgs,
   IosSimulatorSetContentSizeArgs,
@@ -57,9 +58,11 @@ import {
   describeMatchChoice,
   describeQuery,
   elementTapPoint,
+  isElementInViewport,
   isInferredElement,
   isUnplacedElement,
   matchElements,
+  scrollDirectionTowardElement,
 } from "./iosSemanticActions";
 import { BRAND } from "../../../shared/brand";
 import { resolveLaneAdeDir } from "../../../shared/adeDirNames";
@@ -94,10 +97,16 @@ const DEFAULT_WAIT_TIMEOUT_MS = 5_000;
 const MAX_WAIT_TIMEOUT_MS = 60_000;
 const WAIT_POLL_INTERVAL_MS = 350;
 const PROOF_LOG_ROW_DEFAULT = 50;
+/** Time the app gets to claim keyboard focus after `fill-element` taps a field. */
+const FILL_FOCUS_SETTLE_MS = 100;
 /** Time the app gets to show typed text before `fill-element` reads the field back. */
 const FILL_READBACK_SETTLE_MS = 150;
 /** One more read after this when the first did not see the text: a slow app, not a lost focus. */
 const FILL_READBACK_RETRY_MS = 350;
+/** Maximum bounded auto-scroll strokes to bring an offscreen element into the viewport. */
+const MAX_AUTO_SCROLL_STEPS = 4;
+const MAX_EXPLICIT_SCROLL_STEPS = 10;
+const AUTO_SCROLL_SETTLE_MS = 150;
 
 function pause(ms: number): Promise<void> {
   return new Promise<void>((resolve) => {
@@ -161,6 +170,8 @@ export type IosDeviceHubDeps = {
   tapWithEffect?: (args: { deviceUdid: string; x: number; y: number; noRecord?: boolean | null }) => Promise<typeof APPLE_ACTION_EFFECT>;
   /** A press held at one point (`tap-element --hold-ms`). */
   longPress: (args: { deviceUdid?: string | null; x: number; y: number; durationMs: number; noRecord?: boolean | null }) => Promise<unknown>;
+  /** Viewport scroll, used to bring offscreen elements into view before tapping/filling. */
+  scroll?: (args: { deviceUdid?: string | null; direction: "up" | "down" | "left" | "right"; amount?: number | null; noRecord?: boolean | null }) => Promise<unknown>;
   /** `secure`: the field is known (a password field or not), so the recording knows whether to show the text. */
   typeText: (args: { deviceUdid?: string | null; text: string; noRecord?: boolean | null; secure?: boolean }) => Promise<unknown>;
   /**
@@ -380,7 +391,19 @@ export function createIosDeviceHub(deps: IosDeviceHubDeps) {
       laneId: args.laneId ?? null,
     }, options.tap ? args.query : undefined);
     const outcome = matchElements(snapshot.elements, args.query, options);
-    if (!outcome.selected) return { match: null, reason: outcome.reason, choice: null, snapshot };
+    if (!outcome.selected) {
+      const truncatedProvider = snapshot.providers.find((provider) => provider.truncated);
+      const isTruncated = snapshot.truncated === true || Boolean(truncatedProvider?.truncated);
+      const truncatedNote = isTruncated
+        ? ` Accessibility tree was truncated${
+          truncatedProvider?.truncatedBy?.length ? ` (${truncatedProvider.truncatedBy.join(", ")})` : ""
+        } at ${snapshot.elements.length} elements; the target may be further down the tree — scroll or narrow the query.`
+        : "";
+      const reason = outcome.reason
+        ? `${outcome.reason}${truncatedNote}`
+        : (truncatedNote.trim() || null);
+      return { match: null, reason, choice: null, snapshot };
+    }
     return {
       match: {
         ref: buildElementRef(outcome.selected),
@@ -391,6 +414,77 @@ export function createIosDeviceHub(deps: IosDeviceHubDeps) {
       reason: null,
       choice: describeMatchChoice(outcome, args.query),
       snapshot,
+    };
+  };
+
+  /**
+   * Ensures a matched element's tap center sits inside the visible viewport.
+   * When offscreen, performs up to `maxSteps` bounded scrolls, reacquires the
+   * element by identity (durable ref first, else the original query), and
+   * verifies viewport containment before returning.
+   */
+  const ensureElementInViewport = async (
+    args: IosSimulatorFindElementArgs & { noRecord?: boolean | null },
+    initial: { match: IosSimulatorElementMatch; choice: string | null; snapshot: IosScreenSnapshot },
+    maxSteps = MAX_AUTO_SCROLL_STEPS,
+  ): Promise<
+    | { ok: true; match: IosSimulatorElementMatch; choice: string | null; snapshot: IosScreenSnapshot; scrolledSteps: number }
+    | { ok: false; match: IosSimulatorElementMatch | null; snapshot: IosScreenSnapshot; message: string; scrolledSteps: number }
+  > => {
+    let current = initial;
+    if (isElementInViewport(current.match.element, current.snapshot.screen)) {
+      return { ok: true, ...current, scrolledSteps: 0 };
+    }
+    if (!deps.scroll) {
+      return {
+        ok: false,
+        match: current.match,
+        snapshot: current.snapshot,
+        message: `${describeElement(current.match.element)} is outside the viewport and automatic scrolling is unavailable.`,
+        scrolledSteps: 0,
+      };
+    }
+    const durableRef = current.match.ref && !current.match.ref.startsWith("pos:") ? current.match.ref : null;
+    for (let step = 1; step <= maxSteps; step += 1) {
+      const plan = scrollDirectionTowardElement(current.match.element, current.snapshot.screen);
+      if (!plan) {
+        return { ok: true, ...current, scrolledSteps: step - 1 };
+      }
+      const scale = current.snapshot.screen.scale > 0 ? current.snapshot.screen.scale : 1;
+      await deps.scroll({
+        deviceUdid: current.snapshot.deviceUdid,
+        direction: plan.direction,
+        amount: Math.round(plan.amountPoints * scale),
+        noRecord: args.noRecord,
+      });
+      await pause(AUTO_SCROLL_SETTLE_MS);
+      // Reacquire by durable ref first, falling back to the original query.
+      let next = durableRef
+        ? await findMatch({ ...args, query: { ref: durableRef } }, { labelPrefix: true })
+        : null;
+      if (!next?.match) {
+        next = await findMatch(args, { labelPrefix: true });
+      }
+      if (!next.match) {
+        return {
+          ok: false,
+          match: null,
+          snapshot: next.snapshot,
+          message: next.reason ?? `${describeQuery(args.query)} disappeared after scrolling ${step} time(s).`,
+          scrolledSteps: step,
+        };
+      }
+      current = { match: next.match, choice: next.choice, snapshot: next.snapshot };
+      if (isElementInViewport(current.match.element, current.snapshot.screen)) {
+        return { ok: true, ...current, scrolledSteps: step };
+      }
+    }
+    return {
+      ok: false,
+      match: current.match,
+      snapshot: current.snapshot,
+      message: `${describeElement(current.match.element)} remained outside the viewport after ${maxSteps} scroll(s).`,
+      scrolledSteps: maxSteps,
     };
   };
 
@@ -991,12 +1085,29 @@ export function createIosDeviceHub(deps: IosDeviceHubDeps) {
       if (holdMs !== null && (!Number.isFinite(holdMs) || holdMs <= 0)) {
         throw new Error("holdMs must be a positive number of milliseconds.");
       }
-      const { match, reason, choice, snapshot } = await findMatch(args, { labelPrefix: true, tap: true });
-      if (!match) {
-        return { ok: false, action: "tap", match: null, matchCount: 0, message: reason, waitedMs: null, effect: NOTHING_SENT_EFFECT };
+      const initial = await findMatch(args, { labelPrefix: true, tap: true });
+      if (!initial.match) {
+        return { ok: false, action: "tap", match: null, matchCount: 0, message: initial.reason, waitedMs: null, effect: NOTHING_SENT_EFFECT };
       }
-      const refused = inferredRefusal(match, "tap");
+      const refused = inferredRefusal(initial.match, "tap");
       if (refused) return refused;
+      const positioned = await ensureElementInViewport(args, {
+        match: initial.match,
+        choice: initial.choice,
+        snapshot: initial.snapshot,
+      });
+      if (!positioned.ok) {
+        return {
+          ok: false,
+          action: "tap",
+          match: positioned.match,
+          matchCount: positioned.match?.matchCount ?? 0,
+          message: positioned.message,
+          waitedMs: null,
+          effect: NOTHING_SENT_EFFECT,
+        };
+      }
+      const { match, choice, snapshot } = positioned;
       const point = elementTapPoint(match.element);
       if (!point) {
         return {
@@ -1034,12 +1145,29 @@ export function createIosDeviceHub(deps: IosDeviceHubDeps) {
     },
 
     async fillElement(args: IosSimulatorFillElementArgs): Promise<IosSimulatorElementActionResult> {
-      const { match, reason, choice, snapshot } = await findMatch(args, { labelPrefix: true });
-      if (!match) {
-        return { ok: false, action: "fill", match: null, matchCount: 0, message: reason, waitedMs: null, effect: NOTHING_SENT_EFFECT };
+      const initial = await findMatch(args, { labelPrefix: true });
+      if (!initial.match) {
+        return { ok: false, action: "fill", match: null, matchCount: 0, message: initial.reason, waitedMs: null, effect: NOTHING_SENT_EFFECT };
       }
-      const refused = inferredRefusal(match, "fill");
+      const refused = inferredRefusal(initial.match, "fill");
       if (refused) return refused;
+      const positioned = await ensureElementInViewport(args, {
+        match: initial.match,
+        choice: initial.choice,
+        snapshot: initial.snapshot,
+      });
+      if (!positioned.ok) {
+        return {
+          ok: false,
+          action: "fill",
+          match: positioned.match,
+          matchCount: positioned.match?.matchCount ?? 0,
+          message: positioned.message,
+          waitedMs: null,
+          effect: NOTHING_SENT_EFFECT,
+        };
+      }
+      const { match, choice, snapshot } = positioned;
       if (args.focusFirst !== false) {
         const point = elementTapPoint(match.element);
         if (!point) {
@@ -1054,6 +1182,7 @@ export function createIosDeviceHub(deps: IosDeviceHubDeps) {
           };
         }
         await deps.tap({ deviceUdid: args.deviceUdid ?? null, x: point.x, y: point.y, noRecord: args.noRecord });
+        await pause(FILL_FOCUS_SETTLE_MS);
       }
       await deps.typeText({ deviceUdid: args.deviceUdid ?? null, text: args.text, noRecord: args.noRecord, secure: isSecureField(match.element) });
       const check = await checkTyped(match.element, args.text, snapshot.deviceUdid);
@@ -1063,12 +1192,12 @@ export function createIosDeviceHub(deps: IosDeviceHubDeps) {
         snapshot.deviceUdid,
       );
       return {
-        ok: true,
+        ok: check.typed !== "not-seen",
         action: "fill",
         match,
         matchCount: match.matchCount,
         message: [
-          check.typed === "not-seen" ? `Warning: the text was not seen in the field. ${check.detail}` : null,
+          check.typed === "not-seen" ? `The text was not seen in the field after typing. ${check.detail}` : null,
           match.note,
           choice,
         ].filter(Boolean).join(" ") || null,
@@ -1076,6 +1205,116 @@ export function createIosDeviceHub(deps: IosDeviceHubDeps) {
         effect: APPLE_ACTION_EFFECT,
         typed: check.typed,
         typedDetail: check.detail,
+      };
+    },
+
+    async scrollToElement(args: IosSimulatorScrollToElementArgs): Promise<IosSimulatorElementActionResult> {
+      const direction = args.direction ?? "down";
+      const rawSteps = args.maxSteps ?? MAX_AUTO_SCROLL_STEPS;
+      const maxSteps = Math.max(1, Math.min(MAX_EXPLICIT_SCROLL_STEPS, Math.round(Number(rawSteps) || MAX_AUTO_SCROLL_STEPS)));
+      const initial = await findMatch(args, { labelPrefix: true });
+      if (initial.match) {
+        const positioned = await ensureElementInViewport(args, {
+          match: initial.match,
+          choice: initial.choice,
+          snapshot: initial.snapshot,
+        }, maxSteps);
+        if (!positioned.ok) {
+          return {
+            ok: false,
+            action: "scroll",
+            match: positioned.match,
+            matchCount: positioned.match?.matchCount ?? 0,
+            message: positioned.message,
+            waitedMs: null,
+            effect: APPLE_ACTION_EFFECT,
+          };
+        }
+        recordAction(
+          `Scrolled to ${describeElement(positioned.match.element)} (${positioned.scrolledSteps} scroll(s)).`,
+          `daex apple scroll-to ${describeQuery(args.query)}`,
+          positioned.snapshot.deviceUdid,
+        );
+        return {
+          ok: true,
+          action: "scroll",
+          match: positioned.match,
+          matchCount: positioned.match.matchCount,
+          message: [positioned.match.note, positioned.choice].filter(Boolean).join(" ") || null,
+          waitedMs: null,
+          effect: APPLE_ACTION_EFFECT,
+        };
+      }
+      if (!deps.scroll) {
+        return {
+          ok: false,
+          action: "scroll",
+          match: null,
+          matchCount: 0,
+          message: initial.reason ?? `No element matches ${describeQuery(args.query)} and scrolling is unavailable.`,
+          waitedMs: null,
+          effect: NOTHING_SENT_EFFECT,
+        };
+      }
+      let lastSnapshot = initial.snapshot;
+      let lastReason = initial.reason;
+      for (let step = 1; step <= maxSteps; step += 1) {
+        const scale = lastSnapshot.screen.scale > 0 ? lastSnapshot.screen.scale : 1;
+        const axisPoints = direction === "left" || direction === "right"
+          ? (lastSnapshot.screen.width || 390)
+          : (lastSnapshot.screen.height || 844);
+        await deps.scroll({
+          deviceUdid: lastSnapshot.deviceUdid,
+          direction,
+          amount: Math.round(axisPoints * 0.6 * scale),
+          noRecord: args.noRecord,
+        });
+        await pause(AUTO_SCROLL_SETTLE_MS);
+        const found = await findMatch(args, { labelPrefix: true });
+        lastSnapshot = found.snapshot;
+        lastReason = found.reason;
+        if (found.match) {
+          const remaining = maxSteps - step;
+          if (isElementInViewport(found.match.element, found.snapshot.screen) || remaining <= 0) {
+            const inView = isElementInViewport(found.match.element, found.snapshot.screen);
+            return {
+              ok: inView,
+              action: "scroll",
+              match: found.match,
+              matchCount: found.match.matchCount,
+              message: inView
+                ? ([found.match.note, found.choice].filter(Boolean).join(" ") || null)
+                : `${describeElement(found.match.element)} remained outside the viewport after ${maxSteps} scroll(s).`,
+              waitedMs: null,
+              effect: APPLE_ACTION_EFFECT,
+            };
+          }
+          const positioned = await ensureElementInViewport(args, {
+            match: found.match,
+            choice: found.choice,
+            snapshot: found.snapshot,
+          }, remaining);
+          return {
+            ok: positioned.ok,
+            action: "scroll",
+            match: positioned.match,
+            matchCount: positioned.match?.matchCount ?? 0,
+            message: positioned.ok
+              ? ([positioned.match.note, positioned.choice].filter(Boolean).join(" ") || null)
+              : positioned.message,
+            waitedMs: null,
+            effect: APPLE_ACTION_EFFECT,
+          };
+        }
+      }
+      return {
+        ok: false,
+        action: "scroll",
+        match: null,
+        matchCount: 0,
+        message: lastReason ?? `${describeQuery(args.query)} was not found after ${maxSteps} scroll(s) (${direction}).`,
+        waitedMs: null,
+        effect: APPLE_ACTION_EFFECT,
       };
     },
 

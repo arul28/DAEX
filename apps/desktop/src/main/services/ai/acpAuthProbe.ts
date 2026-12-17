@@ -3,7 +3,8 @@
  *
  * `authDetector` can only read a credential file off disk, so it reports
  * `verified: false` and says so. This module asks the agent itself: it spawns
- * the CLI with the dialect's own argv, runs `initialize`, then `session/new`.
+ * the CLI with the dialect's own argv, runs `initialize`, then `session/new`
+ * (Antigravity reopens its one saved probe session, `acpProbeSession.ts`).
  * A successful session is the proof. `authenticate` is only a fallback, and
  * only for methods that are not a TTY login — Qwen's `openai` method fails
  * that RPC when the key already lives in settings.json.
@@ -35,6 +36,7 @@ import {
   ACP_HANDSHAKE_TIMEOUT_MS,
 } from "../chat/acpHost/acpConnection";
 import { acpDialectFor } from "../chat/acpHost/acpDialects";
+import { openAcpProbeSession } from "../chat/acpHost/acpProbeSession";
 import { ACP_METHOD } from "../chat/acpHost/acpProtocolTypes";
 import type { Logger } from "../logging/logger";
 import {
@@ -271,7 +273,7 @@ export class AcpProbeLimitError extends Error {
  * Ask one ACP agent whether it can authenticate.
  *
  * The probe never sends a prompt: `initialize` proves the binary runs and
- * speaks the protocol, and `session/new` proves the credential is live.
+ * speaks the protocol, and an opened session proves the sign-in.
  * `authenticate` is a fallback for agents that still need it after session/new
  * fails as auth. An agent that answers `-32601` to `authenticate` in that
  * fallback is still unsigned-in, because session/new already failed.
@@ -351,16 +353,18 @@ export async function probeAcpProviderAuth(
       const advertised = response.authMethods ?? [];
       const methodId = dialect.authProbe.methodId ?? advertised[0]?.id ?? null;
 
-      // `session/new` is the real gate. Qwen 0.24.0 advertises `openai` and
+      // Opening a session is the real gate. Qwen 0.24.0 advertises `openai` and
       // `openai-responses`, and answers `authenticate` with "Missing API key" even when the key
       // already lives in settings.json — that RPC is how you *submit* a key,
-      // not how you prove one is present. A successful session/new is enough.
+      // not how you prove one is present. An opened session is enough.
       try {
-        await connection.request(
-          ACP_METHOD.sessionNew,
-          { cwd, mcpServers: [] },
-          { timeoutMs: within(ACP_DEFAULT_REQUEST_TIMEOUT_MS) },
-        );
+        await openAcpProbeSession({
+          connection,
+          dialect,
+          agentCapabilities: response.agentCapabilities,
+          cwd,
+          timeoutMs: within(ACP_DEFAULT_REQUEST_TIMEOUT_MS),
+        });
         return { state: "ready", message: null };
       } catch (error) {
         if (ranOutOfLimit(error)) {

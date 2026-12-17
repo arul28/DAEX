@@ -6,6 +6,11 @@ export type ReflexElement = {
   ref: string;
   label: string;
   role?: string;
+  tagName?: string;
+  context?: string;
+  placeholder?: string;
+  editable?: boolean;
+  options?: readonly { value: string; label: string }[];
   bounds?: ReflexRect;
   disabled?: boolean;
   checked?: boolean;
@@ -16,14 +21,22 @@ export type ReflexObservation = {
   revision: string;
   /** An unexpected modal or changed app precludes even model selection. */
   blocked?: boolean;
+  /** True when the accessibility tree was truncated or stalled; OCR/vision may ground missing controls. */
+  incompleteTree?: boolean;
   elements: readonly ReflexElement[];
   /** Optional visible state, e.g. a calculator display. Never logged. */
   context?: string;
+  /** `performance.timeOrigin` of the captured document (web/CDP surfaces), for recycled/reloaded document safety. */
+  timeOrigin?: number;
 };
 
 export type ReflexFrame = { bytes: Uint8Array; width: number; height: number };
-export type ReflexAction = { kind: "click"; ref: string } | { kind: "click"; point: ReflexPoint };
-export type ReflexEffect = "observed" | "done" | "unconfirmed" | "blocked";
+export type ReflexAction =
+  | { kind: "click"; ref: string }
+  | { kind: "click"; point: ReflexPoint }
+  | { kind: "fill"; ref: string; value: string }
+  | { kind: "select"; ref: string; option: string; optionValue?: string };
+export type ReflexEffect = "observed" | "done" | "unconfirmed" | "blocked" | "stale";
 
 /**
  * Bound to one surface and scope. All points/bounds are full-frame pixels,
@@ -51,8 +64,14 @@ export type ReflexStep = {
 
 export interface ReflexMuscleMemoryAdapter {
   /** Only return hits revalidated against this observation. Carry the recorded risk head. */
-  match(step: ReflexStep): { status: "miss" | "mismatch" | "blocked" | "skip" | "done" } | {
-    status: "hit"; ref: string; label: string; risky: number; finalToggle?: boolean;
+  match(step: ReflexStep): { status: "miss" | "mismatch" | "blocked" | "skip" | "done"; reason?: string } | {
+    status: "hit";
+    ref: string;
+    label: string;
+    risky: number;
+    action?: "click" | "fill" | "select";
+    context?: string;
+    finalToggle?: boolean;
   };
   /** Buffer confirmed actions until completion of the entire goal. */
   recordStep?(step: ReflexStep, action: ReflexAction, risky: number): void;
@@ -74,7 +93,12 @@ export interface ReflexPerceptionAdapter {
   cropZoomRegion?(frame: ReflexFrame, region: ReflexRect): Promise<ReflexFrame | null>;
 }
 
-export type ReflexResult = { steps: number; tier?: CuaExecutionTier } & (
+export type ReflexResult = {
+  steps: number;
+  tier?: CuaExecutionTier;
+  detail?: string;
+  cause?: string;
+} & (
   | { status: "done" }
   | { status: "blocked_safety"; reason: "risky" | "destructive_mismatch" | "driver_blocked"; candidateLabel: string }
   | { status: "escalate"; reason: "invalid_input" | "uncertain" | "unconfirmed" | "driver_failed" | "step_limit" }

@@ -16,6 +16,7 @@ pub mod code {
     pub const NO_WINDOW: &str = "MAC_DESKTOP_NO_WINDOW";
     pub const WINDOW_NOT_FOUND: &str = "MAC_DESKTOP_WINDOW_NOT_FOUND";
     pub const HANDLE_EXPIRED: &str = "MAC_DESKTOP_HANDLE_EXPIRED";
+    pub const FOCUS_REQUIRED: &str = "focus_required";
     pub const RECORDING_NOT_RUNNING: &str = "MAC_DESKTOP_RECORDING_NOT_RUNNING";
     pub const LANE_STOPPING: &str = "lane_stopping";
     pub const UNKNOWN_OP: &str = "unknown_op";

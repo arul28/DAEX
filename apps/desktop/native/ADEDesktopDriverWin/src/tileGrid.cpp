@@ -37,6 +37,7 @@ int TileGrid::update(const Frame& frame, const std::vector<RECT>* dirty) {
     for (int row = 0; row < rows; ++row)
       for (int col = 0; col < cols; ++col) hashes[static_cast<size_t>(row) * cols + col] = hashTile(frame, col, row);
     unreported = cols * rows;
+    ++frameSeq;
     return cols * rows;
   }
   std::vector<uint8_t> touched;
@@ -64,6 +65,7 @@ int TileGrid::update(const Frame& frame, const std::vector<RECT>* dirty) {
     }
   }
   unreported = std::min(cols * rows, unreported + changed);
+  if (changed > 0) ++frameSeq;
   return changed;
 }
 

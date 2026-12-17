@@ -31,26 +31,29 @@ int main() {
   frame.resize(130, 70);
   std::fill(frame.bgra.begin(), frame.bgra.end(), uint8_t{200});
   TileGrid grid;
-  assert(grid.update(frame, nullptr) == 6 && grid.cols == 3 && grid.rows == 2);
-  assert(grid.update(frame, nullptr) == 0);
+  assert(grid.frameSeq == 0);
+  assert(grid.update(frame, nullptr) == 6 && grid.cols == 3 && grid.rows == 2 && grid.frameSeq == 1);
+  assert(grid.update(frame, nullptr) == 0 && grid.frameSeq == 1);
 
   // A one-pixel caret in the bottom-right edge tile flips exactly that tile.
   paint(frame, 129, 69, 0);
-  assert(grid.update(frame, nullptr) == 1);
+  assert(grid.update(frame, nullptr) == 1 && grid.frameSeq == 2);
 
   // With DXGI's rectangles, only the tiles they touch are rehashed: a change
   // outside them is not looked at (DXGI is the authority), one inside is.
   paint(frame, 10, 10, 1);
   paint(frame, 70, 10, 1);
   std::vector<RECT> dirty = {RECT{64, 0, 65, 1}};
-  assert(grid.update(frame, &dirty) == 1);
-  assert(grid.update(frame, nullptr) == 1);
+  assert(grid.update(frame, &dirty) == 1 && grid.frameSeq == 3);
+  assert(grid.update(frame, nullptr) == 1 && grid.frameSeq == 4);
 
   // A resize rehashes everything.
   Frame bigger;
   bigger.resize(200, 70);
-  assert(grid.update(bigger, &dirty) == 8);
+  assert(grid.update(bigger, &dirty) == 8 && grid.frameSeq == 5);
   assert(grid.base64().size() == ((8 * 4 + 2) / 3) * 4);
+  grid.reset();
+  assert(grid.frameSeq == 0 && grid.empty());
 
   HRESULT hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
   assert(SUCCEEDED(hr));
@@ -76,8 +79,10 @@ int main() {
     assert(direct["frameHash"].str() == observed["frameHash"].str());
 
     // A single-window still never moves the whole-lane tile grid.
+    const uint64_t seqBeforeWindow = ring.tiles.frameSeq;
     ring.next.resize(40, 40);
-    assert(ring.adopt(HWND_MESSAGE, false, sampled) && ring.changedTiles == 0 && ring.tiles.cols == 3);
+    assert(ring.adopt(HWND_MESSAGE, false, sampled) && ring.changedTiles == 0 && ring.tiles.cols == 3 &&
+           ring.tiles.frameSeq == seqBeforeWindow);
 
     // A screenshot between two samples moves the grid, but the change stays
     // unreported until a sample takes it: a watch never misses it.

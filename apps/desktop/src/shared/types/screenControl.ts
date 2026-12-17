@@ -29,6 +29,10 @@ export type ScreenControlState = {
   /** The mode of the session that runs now; null with none. */
   session: ScreenControlActiveMode | null;
   phase: ScreenControlPhase | null;
+  /** True whenever a person hold is active on this Scout's screen, even if the helper exited. */
+  heldByPerson?: boolean;
+  /** Label of the pending review action, when `phase === "review"`. */
+  reviewLabel?: string | null;
   /** Why the last start did not work, for the person. */
   problem: string | null;
   /** The active modes this build has. */
@@ -74,6 +78,8 @@ export function readScreenControlState(value: unknown): ScreenControlState | nul
     choice: isScreenControlMode(raw.choice) ? raw.choice : null,
     session: active(raw.session),
     phase: SCREEN_CONTROL_PHASES.find((phase) => phase === raw.phase) ?? null,
+    ...(typeof raw.heldByPerson === "boolean" ? { heldByPerson: raw.heldByPerson } : {}),
+    ...(typeof raw.reviewLabel === "string" && raw.reviewLabel ? { reviewLabel: raw.reviewLabel.slice(0, 200) } : {}),
     problem: typeof raw.problem === "string" && raw.problem ? raw.problem.slice(0, 600) : null,
     modes: Array.isArray(raw.modes) ? raw.modes.map(active).filter((mode): mode is ScreenControlActiveMode => mode !== null) : [],
   };

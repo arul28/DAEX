@@ -152,6 +152,7 @@ final class WindowControl {
     /// is running, and re-rendering eight PNGs on every refresh of a picker
     /// that refreshes on every `windows-changed` is pure waste.
     private var iconCache: [String: String?] = [:]
+    private var singleInstanceCache: [String: Bool] = [:]
 
     private var originalFrames: [CGWindowID: CGRect] = [:]
     var reparkAttempts: [CGWindowID: Int] = [:]
@@ -344,6 +345,18 @@ final class WindowControl {
         // One icon per app per reply: the renderer joins it across the app's
         // other rows, so forty windows of eight apps cost eight PNGs.
         var iconSentFor: Set<String> = []
+        // Snapshot active display bounds once per listing instead of querying
+        // WindowServer (`CGGetActiveDisplayList` + `CGDisplayBounds`) for every
+        // entry in `raw`.
+        let activeDisplays = Self.activeDisplayBounds()
+        // Reuse `NSRunningApplication` lookups across windows of the same pid.
+        var runningAppsByPid: [pid_t: NSRunningApplication?] = [:]
+        func runningApp(for pid: pid_t) -> NSRunningApplication? {
+            if let cached = runningAppsByPid[pid] { return cached }
+            let app = NSRunningApplication(processIdentifier: pid)
+            runningAppsByPid[pid] = app
+            return app
+        }
         for entry in raw {
             guard let layer = entry[kCGWindowLayer as String] as? Int else { continue }
             guard let windowNumber = entry[kCGWindowNumber as String] as? UInt32 else { continue }
@@ -366,14 +379,15 @@ final class WindowControl {
             let boundsDict = entry[kCGWindowBounds as String] as? [String: Any]
             let frame = boundsDict.flatMap { CGRect(dictionaryRepresentation: $0 as CFDictionary) } ?? .zero
             let needsDisplay = laneId != nil && ownedBy == nil
+            let entryDisplayId = needsDisplay ? Self.displayId(containing: frame, in: activeDisplays) : nil
             guard scope.admits(
                 windowId: windowId,
                 ownerPid: ownerPid,
                 ownedBy: ownedBy,
-                displayId: needsDisplay ? displayId(containing: frame) : nil,
+                displayId: entryDisplayId,
                 laneDisplayId: laneDisplay
             ) else { continue }
-            let application = NSRunningApplication(processIdentifier: ownerPid)
+            let application = runningApp(for: ownerPid)
             let bundleId = application?.bundleIdentifier
             // Only in a lane's listing, where the scope has already kept just
             // what sits on the lane's display: the panel service's windows on
@@ -508,9 +522,9 @@ final class WindowControl {
                     frame: frame,
                     laneId: ownedBy,
                     origin: origins[windowId] ?? "adopted",
-                    onDisplayId: displayId(containing: frame),
+                    onDisplayId: entryDisplayId ?? Self.displayId(containing: frame, in: activeDisplays),
                     minimized: minimized,
-                    singleInstance: Self.isSingleInstance(bundleId: bundleId, application: application),
+                    singleInstance: isSingleInstanceCached(bundleId: bundleId, application: application),
                     layer: layer,
                     sheetOf: sheetOf,
                     iconPng: iconPng
@@ -738,18 +752,49 @@ final class WindowControl {
         listWindows(windowIds: [windowId]).first
     }
 
-    private func displayId(containing frame: CGRect) -> CGDirectDisplayID? {
-        guard frame.width > 0 else { return nil }
+    private static func activeDisplayBounds() -> [(id: CGDirectDisplayID, bounds: CGRect)] {
         var displays = [CGDirectDisplayID](repeating: 0, count: 16)
         var count: UInt32 = 0
-        guard CGGetActiveDisplayList(16, &displays, &count) == .success else { return nil }
-        let point = CGPoint(x: frame.midX, y: frame.midY)
+        guard CGGetActiveDisplayList(16, &displays, &count) == .success else { return [] }
+        var result: [(id: CGDirectDisplayID, bounds: CGRect)] = []
+        result.reserveCapacity(Int(count))
         for index in 0..<Int(count) {
-            if CGDisplayBounds(displays[index]).contains(point) {
-                return displays[index]
-            }
+            let id = displays[index]
+            result.append((id: id, bounds: CGDisplayBounds(id)))
+        }
+        return result
+    }
+
+    private static func displayId(
+        containing frame: CGRect,
+        in displays: [(id: CGDirectDisplayID, bounds: CGRect)]
+    ) -> CGDirectDisplayID? {
+        guard frame.width > 0 else { return nil }
+        let point = CGPoint(x: frame.midX, y: frame.midY)
+        for display in displays where display.bounds.contains(point) {
+            return display.id
         }
         return nil
+    }
+
+    private func displayId(containing frame: CGRect) -> CGDirectDisplayID? {
+        Self.displayId(containing: frame, in: Self.activeDisplayBounds())
+    }
+
+    private func isSingleInstanceCached(bundleId: String?, application: NSRunningApplication?) -> Bool {
+        guard let bundleId else { return false }
+        if Self.knownSingleInstanceBundleIds.contains(bundleId) { return true }
+        lock.lock()
+        if let cached = singleInstanceCache[bundleId] {
+            lock.unlock()
+            return cached
+        }
+        lock.unlock()
+        let value = Self.isSingleInstance(bundleId: bundleId, application: application)
+        lock.lock()
+        singleInstanceCache[bundleId] = value
+        lock.unlock()
+        return value
     }
 
     static func isSingleInstance(bundleId: String?, application: NSRunningApplication?) -> Bool {
@@ -791,8 +836,8 @@ final class WindowControl {
         log("\(appName) did not answer accessibility within \(AXTimeouts.walkRead)s while \(activity); skipping it for \(Int(stalls.cooldown))s")
     }
 
-    func axWindow(for window: DesktopWindow) -> AXUIElement? {
-        guard let elements = axWindowElements(pid: window.pid) else { return nil }
+    func axWindow(for window: DesktopWindow, cachedElements: [AXUIElement]? = nil) -> AXUIElement? {
+        guard let elements = cachedElements ?? axWindowElements(pid: window.pid) else { return nil }
 
         if AXWindowBridge.isAvailable {
             for element in elements where AXWindowBridge.windowId(of: element) == window.id {
