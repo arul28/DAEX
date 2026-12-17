@@ -2,11 +2,15 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { createRequire } from "node:module";
+import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { createLaneWorktreeLockService } from "../lanes/laneWorktreeLockService";
 import { pathKey } from "../shared/pathCompare";
-import { openKvDb } from "./kvDb";
+import { openKvDb, packSchemaFastPathUserVersion } from "./kvDb";
+import { getKvDbSchemaFingerprint } from "./kvDbSchemaFingerprint";
 import { isCrsqliteAvailable } from "./crsqliteExtension";
+import { computeKvDbSchemaFingerprintFromRepo } from "../../../../../../scripts/build/kvDbSchemaFingerprint";
+import { createSessionService } from "../sessions/sessionService";
 
 const require = createRequire(import.meta.url);
 
@@ -734,6 +738,125 @@ describe("kvDb migrations - worker agent schema", () => {
     expectIndexes(db, expectedIndexes);
     } finally {
       db.close();
+    }
+  });
+});
+
+describe("kvDb migrations - schema fast-path fingerprint", () => {
+  it("migrates legacy rev-2 stamped databases that lack session_spawn_lineage and keeps warm-open fast path safe", async () => {
+    const dbPath = makeDbPath("ade-kvdb-legacy-rev2-fastpath-");
+    const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../../../../..");
+
+    // Runtime fingerprint must match the build-time plugin helper byte-for-byte
+    // so bundled desktop and CLI binaries share the exact same fast-path stamp.
+    const runtimeFingerprint = getKvDbSchemaFingerprint();
+    const buildFingerprint = computeKvDbSchemaFingerprintFromRepo(repoRoot);
+    expect(runtimeFingerprint).toBe(buildFingerprint);
+    expect(runtimeFingerprint).toMatch(/^[0-9a-f]{64}$/);
+    expect(packSchemaFastPathUserVersion(42, true, null)).toBeNull();
+
+    const initial = await openKvDb(dbPath, createLogger());
+    const crsqliteActive = Boolean(initial.sync.isAvailable?.());
+    initial.close();
+
+    // Simulate a v1.2.147 / v1.2.148-beta.1 database: drop the #3488 table and
+    // indexes, then stamp PRAGMA user_version with the old rev-2 bit-packed
+    // format `((2 & 0x3f) << 25) | (crsqlite << 24) | (schemaVersion & 0xffffff)`.
+    const { DatabaseSync } = require("node:sqlite") as {
+      DatabaseSync: new (p: string) => {
+        exec: (sql: string) => void;
+        prepare: (sql: string) => { get: () => Record<string, unknown> | undefined; run: (...params: unknown[]) => void };
+        close: () => void;
+      };
+    };
+    const raw = new DatabaseSync(dbPath);
+    try {
+      raw.exec("drop table if exists session_spawn_lineage");
+      raw.exec("drop index if exists idx_terminal_sessions_settled_at");
+      raw.exec("drop index if exists idx_terminal_sessions_active_settled");
+      const schemaVersion = Number(raw.prepare("pragma schema_version").get()?.schema_version ?? 0);
+      const legacyRev2Stamp = ((2 & 0x3f) << 25) | ((crsqliteActive ? 1 : 0) << 24) | (schemaVersion & 0x00ff_ffff);
+      raw.exec(`pragma user_version = ${legacyRev2Stamp}`);
+    } finally {
+      raw.close();
+    }
+
+    let stampedUserVersion = 0;
+    let stampedSchemaVersion = -1;
+    let postUpgradeDbVersion = 0;
+    const upgraded = await openKvDb(dbPath, createLogger());
+    try {
+      expectTables(upgraded, ["session_spawn_lineage"]);
+      expectIndexes(upgraded, [
+        "idx_session_spawn_lineage_parent",
+        "idx_terminal_sessions_settled_at",
+        "idx_terminal_sessions_active_settled",
+      ]);
+      // Must stay local-only (not converted to a CRR).
+      const clockTable = upgraded.get<{ name: string }>(
+        "select name from sqlite_master where type = 'table' and name = 'session_spawn_lineage__crsql_clock' limit 1",
+      );
+      expect(clockTable).toBeNull();
+
+      stampedUserVersion = Number(upgraded.get<{ user_version: number }>("pragma user_version")?.user_version ?? 0);
+      stampedSchemaVersion = Number(upgraded.get<{ schema_version: number }>("pragma schema_version")?.schema_version ?? -1);
+      expect(stampedUserVersion).toBeLessThan(0);
+      expect(stampedUserVersion).toBe(packSchemaFastPathUserVersion(stampedSchemaVersion, Boolean(upgraded.sync.isAvailable?.())));
+
+      // Exercise the exact sessionService path that crashed on upgraded DBs.
+      const now = "2026-12-17T14:00:00.000Z";
+      upgraded.run(
+        "insert into projects(id, root_path, display_name, default_base_ref, created_at, last_opened_at) values (?, ?, ?, ?, ?, ?)",
+        ["proj-1", "/repo", "Repo", "main", now, now],
+      );
+      upgraded.run(
+        "insert into lanes(id, project_id, name, lane_type, base_ref, branch_ref, worktree_path, status, created_at) values (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        ["lane-1", "proj-1", "Lane 1", "feature", "main", "feat/test", "/repo/.ade/worktrees/lane-1", "idle", now],
+      );
+      upgraded.run(
+        "insert into terminal_sessions(id, lane_id, title, started_at, transcript_path, status, tool_type) values (?, ?, ?, ?, ?, ?, ?)",
+        ["sess-1", "lane-1", "Test chat", now, "/tmp/transcript.jsonl", "running", "claude-chat"],
+      );
+      const sessionService = createSessionService({ db: upgraded, logger: createLogger() });
+      expect(sessionService.get("sess-1")?.id).toBe("sess-1");
+      postUpgradeDbVersion = upgraded.sync.getDbVersion();
+    } finally {
+      upgraded.close();
+    }
+
+    // Reopening without DDL changes takes the fast path: user_version,
+    // schema_version, and crsql_db_version stay unchanged and no writes occur.
+    const warm = await openKvDb(dbPath, createLogger());
+    let warmUserVersion: number;
+    try {
+      warmUserVersion = Number(warm.get<{ user_version: number }>("pragma user_version")?.user_version ?? 0);
+      const warmSchemaVersion = Number(warm.get<{ schema_version: number }>("pragma schema_version")?.schema_version ?? -1);
+      const warmTotalChanges = Number(warm.get<{ changes: number }>("select total_changes() as changes")?.changes ?? -1);
+      expect(warmUserVersion).toBe(stampedUserVersion);
+      expect(warmSchemaVersion).toBe(stampedSchemaVersion);
+      expect(warm.sync.getDbVersion()).toBe(postUpgradeDbVersion);
+      expect(warmTotalChanges).toBe(0);
+    } finally {
+      warm.close();
+    }
+
+    // Out-of-band DDL bumps schema_version, invalidates the fast path, and
+    // recreates dropped tables on next open.
+    const rawDrop = new DatabaseSync(dbPath);
+    try {
+      rawDrop.exec("drop table session_spawn_lineage");
+    } finally {
+      rawDrop.close();
+    }
+
+    const repaired = await openKvDb(dbPath, createLogger());
+    try {
+      expectTables(repaired, ["session_spawn_lineage"]);
+      const repairedUserVersion = Number(repaired.get<{ user_version: number }>("pragma user_version")?.user_version ?? 0);
+      expect(repairedUserVersion).toBeLessThan(0);
+      expect(repairedUserVersion).not.toBe(warmUserVersion);
+    } finally {
+      repaired.close();
     }
   });
 });

@@ -736,6 +736,81 @@ export function checkLightPlaceholderList(root = DEFAULT_ROOT) {
   );
 }
 
+const KV_DB_SCHEMA_FINGERPRINT_BUILD_REL = "scripts/build/kvDbSchemaFingerprint.ts";
+const KV_DB_SCHEMA_FINGERPRINT_RUNTIME_REL = "apps/desktop/src/main/services/state/kvDbSchemaFingerprint.ts";
+const KV_DB_DDL_IMPORT_RE = /\b(?:create\s+(?:unique\s+|virtual\s+|temp(?:orary)?\s+)?(?:table|index|view|trigger)|alter\s+table|drop\s+(?:table|index|view|trigger))\b/i;
+
+/**
+ * Ensures the automatic kvDb warm-open schema fingerprint cannot silently drift:
+ * - Both desktop and ade-cli tsup configs must wire `kvDbSchemaFingerprintPlugin`.
+ * - The build plugin and runtime module must list the exact same source files.
+ * - Every relative non-type module imported by `kvDb.ts` that contains SQL DDL
+ *   must be included in `KV_DB_SCHEMA_FINGERPRINT_FILES`.
+ */
+export function checkKvDbSchemaFingerprintCoverage(root = DEFAULT_ROOT) {
+  const buildPath = path.join(root, KV_DB_SCHEMA_FINGERPRINT_BUILD_REL);
+  const runtimePath = path.join(root, KV_DB_SCHEMA_FINGERPRINT_RUNTIME_REL);
+  const kvDbPath = path.join(root, KV_DB_REL);
+  if (!fs.existsSync(buildPath) || !fs.existsSync(runtimePath) || !fs.existsSync(kvDbPath)) return [];
+
+  const errors = [];
+  const buildSrc = fs.readFileSync(buildPath, "utf8");
+  const runtimeSrc = fs.readFileSync(runtimePath, "utf8");
+
+  const buildFilesMatch = buildSrc.match(/KV_DB_SCHEMA_FINGERPRINT_FILES\s*=\s*\[([\s\S]*?)\]\s*as\s+const/);
+  const buildFiles = buildFilesMatch
+    ? [...buildFilesMatch[1].matchAll(/["']([^"']+)["']/g)].map((m) => m[1])
+    : [];
+  const runtimeFiles = [...runtimeSrc.matchAll(/repoPath:\s*["']([^"']+)["']/g)].map((m) => m[1]);
+
+  if (buildFiles.length === 0) {
+    errors.push(`${KV_DB_SCHEMA_FINGERPRINT_BUILD_REL}: KV_DB_SCHEMA_FINGERPRINT_FILES is missing or empty.`);
+    return errors;
+  }
+  if (JSON.stringify(buildFiles) !== JSON.stringify(runtimeFiles)) {
+    errors.push(
+      `${KV_DB_SCHEMA_FINGERPRINT_RUNTIME_REL}: KV_DB_SCHEMA_FINGERPRINT_ENTRIES (${JSON.stringify(runtimeFiles)}) ` +
+      `must match KV_DB_SCHEMA_FINGERPRINT_FILES (${JSON.stringify(buildFiles)}) in ${KV_DB_SCHEMA_FINGERPRINT_BUILD_REL}.`,
+    );
+  }
+  for (const rel of buildFiles) {
+    if (!fs.existsSync(path.join(root, rel))) {
+      errors.push(`${KV_DB_SCHEMA_FINGERPRINT_BUILD_REL}: listed file \`${rel}\` does not exist.`);
+    }
+  }
+  for (const tsupRel of ["apps/desktop/tsup.config.ts", "apps/ade-cli/tsup.config.ts"]) {
+    const tsupPath = path.join(root, tsupRel);
+    if (!fs.existsSync(tsupPath)) continue;
+    const tsupSrc = fs.readFileSync(tsupPath, "utf8");
+    if (!tsupSrc.includes("kvDbSchemaFingerprintPlugin(")) {
+      errors.push(`${tsupRel}: must wire kvDbSchemaFingerprintPlugin(...) so desktop and CLI share the exact kvDb fast-path stamp.`);
+    }
+  }
+
+  const covered = new Set(buildFiles);
+  const kvDbDir = path.dirname(kvDbPath);
+  const kvDbSrc = fs.readFileSync(kvDbPath, "utf8");
+  for (const match of kvDbSrc.matchAll(/^import\s+(?!type\b)[\s\S]*?\sfrom\s+["'](\.[^"']+)["']\s*;?/gm)) {
+    const specifier = match[1];
+    const resolvedBase = path.resolve(kvDbDir, specifier);
+    const candidate = [`${resolvedBase}.ts`, `${resolvedBase}.mts`, path.join(resolvedBase, "index.ts")].find((p) =>
+      fs.existsSync(p),
+    );
+    if (!candidate) continue;
+    const rel = path.relative(root, candidate).replace(/\\/g, "/");
+    if (rel === KV_DB_SCHEMA_FINGERPRINT_RUNTIME_REL || covered.has(rel)) continue;
+    const importedSrc = fs.readFileSync(candidate, "utf8");
+    if (KV_DB_DDL_IMPORT_RE.test(importedSrc)) {
+      errors.push(
+        `${KV_DB_REL} imports DDL-bearing module \`${rel}\`, which is missing from ` +
+        `KV_DB_SCHEMA_FINGERPRINT_FILES in ${KV_DB_SCHEMA_FINGERPRINT_BUILD_REL} (and ${KV_DB_SCHEMA_FINGERPRINT_RUNTIME_REL}).`,
+      );
+    }
+  }
+
+  return errors;
+}
+
 export function runRepoInvariantsCheck(root = DEFAULT_ROOT, options = {}) {
   return [
     ...checkNoSubAppSelfInstall(root),
@@ -745,6 +820,7 @@ export function runRepoInvariantsCheck(root = DEFAULT_ROOT, options = {}) {
     ...checkPackagedAdeCliHelp(root),
     ...checkIosMinimumConsistency(root),
     ...checkDestructiveKvDbMigrations(root, { baseRef: options.baseRef ?? null }),
+    ...checkKvDbSchemaFingerprintCoverage(root),
     ...checkAgentSkillFreshness(root),
     ...checkSkillAppleExpoCliVerbs(root),
     ...checkLightPlaceholderList(root),
