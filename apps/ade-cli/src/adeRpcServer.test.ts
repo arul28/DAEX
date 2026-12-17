@@ -2626,12 +2626,16 @@ describe("adeRpcServer", () => {
   it.each([
     { callerIdentityKey: "cto", childAllowed: true },
     { callerIdentityKey: null, childAllowed: false },
-  ])("lets the CTO's shell continue its own child on another account (caller $callerIdentityKey)", async ({ callerIdentityKey, childAllowed }) => {
+  ])("lets the CTO's shell continue or demote its own child (caller $callerIdentityKey)", async ({ callerIdentityKey, childAllowed }) => {
     const fixture = createRuntime();
     const continueUsageLimitOnAlternate = vi.fn(async (args: { sessionId: string }) => ({ sessionId: args.sessionId, continued: true }));
+    const setSpawnKind = vi.fn((args: { sessionId: string; spawnKind: string }) => ({ id: args.sessionId, spawnKind: args.spawnKind }));
     const chat = fixture.runtime.agentChatService as any;
     chat.continueUsageLimitOnAlternate = continueUsageLimitOnAlternate;
-    chat.getChatParentSessionId = vi.fn((sessionId: string) => (sessionId === "child-1" ? "cto-chat" : null));
+    chat.setSpawnKind = setSpawnKind;
+    chat.getChatParentSessionId = vi.fn((sessionId: string) => (
+      sessionId === "child-1" ? "cto-chat" : sessionId === "grandchild-1" ? "child-1" : null
+    ));
     chat.getSessionSummary = vi.fn(async (id: string) => ({ id, identityKey: id === "cto-chat" ? callerIdentityKey : null }));
     const handler = createAdeRpcRequestHandler({ runtime: fixture.runtime, serverVersion: "test" });
     // The CTO's Bash runs `daex` as a chat-bound agent, not as a CTO client.
@@ -2651,6 +2655,18 @@ describe("adeRpcServer", () => {
     expect(child?.isError).toBe(childAllowed ? undefined : true);
     expect(unrelated?.isError).toBe(true);
     expect(continueUsageLimitOnAlternate.mock.calls.map(([args]) => args.sessionId)).toEqual(childAllowed ? ["child-1"] : []);
+
+    // `daex chat demote <child>`: only its direct child, and only to stop reports.
+    const spawnKindCall = (sessionId: string, spawnKind: string) => callTool(handler, "run_ade_action", {
+      domain: "chat",
+      action: "setSpawnKind",
+      args: { sessionId, spawnKind },
+    });
+    expect((await spawnKindCall("child-1", "peer"))?.isError).toBe(childAllowed ? undefined : true);
+    expect((await spawnKindCall("child-1", "subagent"))?.isError).toBe(true);
+    expect((await spawnKindCall("grandchild-1", "peer"))?.isError).toBe(true);
+    expect((await spawnKindCall("other-chat", "peer"))?.isError).toBe(true);
+    expect(setSpawnKind.mock.calls.map(([args]) => args.sessionId)).toEqual(childAllowed ? ["child-1"] : []);
   });
 
   it("scopes PTY and terminal writes to the caller's lane or chat, and lets it read any terminal", async () => {

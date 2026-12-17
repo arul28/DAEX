@@ -683,4 +683,47 @@ describe("createCtoOperatorTools", () => {
     expect(runAction).toHaveBeenNthCalledWith(2, expect.objectContaining({ isThisMachine: false }), expect.objectContaining({ domain: "cloud_phone", action: "installApp", args: { appPath: "/tmp/App.app" } }));
   });
 
+  it("switches reporting on its own child chat with no card, and still asks for any other chat", async () => {
+    const studio = { machineId: "studio-id", name: "Studio", isThisMachine: false };
+    const parents: Record<string, { orchestrationParentSessionId?: string; reportingTakenOver?: boolean }> = {
+      // A child started from the home machine stores the CTO under its foreign id there.
+      "own-child": { orchestrationParentSessionId: "remote:home-device:cto-current" },
+      "own-taken-over": { orchestrationParentSessionId: "cto-current", reportingTakenOver: true },
+      "other-child": { orchestrationParentSessionId: "someone-else" },
+    };
+    const runAction = vi.fn(async (_target: unknown, call: { action: string; args?: { sessionId?: string } }) =>
+      call.action === "getSessionSummary" ? { sessionId: call.args?.sessionId, ...parents[call.args?.sessionId ?? ""] } : { ok: true });
+    const requestApproval = vi.fn(async () => ({ approved: false, reason: "No" }));
+    const tools = createCtoOperatorTools(buildDeps({
+      crossMachine: {
+        homeMachine: () => studio,
+        resolveMachine: vi.fn(async () => studio),
+        listMachines: vi.fn(async () => ({ state: "ok", projectOrigin: null, machines: [] })),
+        runAction,
+        listActions: vi.fn(async () => ({ count: 0, actions: [] })),
+        peekRoster: () => null,
+      } as any,
+      requestApproval,
+    }));
+    const setSpawnKind = (sessionId: string, spawnKind: string, purpose?: string) => tools.runMachineAction!.execute({
+      machine: "Studio",
+      domain: "chat",
+      action: "setSpawnKind",
+      args: { sessionId, spawnKind },
+      ...(purpose ? { purpose } : {}),
+    } as never) as Promise<any>;
+
+    expect(await setSpawnKind("own-child", "peer")).toMatchObject({ success: true });
+    expect(await setSpawnKind("own-child", "subagent")).toMatchObject({ success: true });
+    expect(requestApproval).not.toHaveBeenCalled();
+    expect(runAction).toHaveBeenCalledWith(studio, expect.objectContaining({ action: "setSpawnKind", args: { sessionId: "own-child", spawnKind: "peer" } }));
+
+    // Another parent's chat, or reports back on for a chat marked taken over: the card as before.
+    expect(await setSpawnKind("other-child", "peer")).toMatchObject({ success: false, error: expect.stringContaining("changes something") });
+    expect(await setSpawnKind("other-child", "peer", "stop its reports")).toMatchObject({ success: false, error: "Declined by the user: No" });
+    expect(await setSpawnKind("own-taken-over", "subagent", "turn its reports back on")).toMatchObject({ success: false });
+    expect(requestApproval).toHaveBeenCalledTimes(2);
+    expect(runAction).not.toHaveBeenCalledWith(studio, expect.objectContaining({ args: expect.objectContaining({ sessionId: "other-child", spawnKind: "peer" }) }));
+  });
+
 });

@@ -27,6 +27,7 @@ import {
   type CtoRemoteActionCall,
 } from "./ctoCrossMachine";
 import { BRAND } from "../../../../shared/brand";
+import { parentChatRowId } from "../../../../shared/runtimeClientNames";
 import {
   isCloudSelfApprovedAction,
   isMachineLocalCloudSelfApprovedAction,
@@ -544,12 +545,38 @@ export function createCtoCrossMachineToolKit(deps: CtoCrossMachineToolDeps) {
     },
   });
 
+  /**
+   * `chat.setSpawnKind` on a chat that reports to this CTO or scout: whether
+   * its own child reports back is bookkeeping it can undo, so no card. Handing
+   * reports back to a chat marked taken over still asks, since the person may
+   * have taken it. Any doubt (an unreadable chat, another parent) asks.
+   */
+  const reportingSwitchOfOwnChild = async (
+    cross: CtoCrossMachineDeps,
+    target: CtoMachineTarget,
+    args: Record<string, unknown> | undefined,
+  ): Promise<boolean> => {
+    const sessionId = typeof args?.sessionId === "string" ? args.sessionId.trim() : "";
+    const spawnKind = args?.spawnKind;
+    const caller = deps.currentSessionId?.trim();
+    if (!sessionId || !caller || (spawnKind !== "peer" && spawnKind !== "subagent")) return false;
+    try {
+      const chat = await cross.runAction(target, { domain: "chat", action: "getSessionSummary", args: { sessionId } });
+      if (!isRecord(chat) || typeof chat.orchestrationParentSessionId !== "string") return false;
+      if (parentChatRowId(chat.orchestrationParentSessionId) !== caller) return false;
+      return spawnKind === "peer" || chat.reportingTakenOver !== true;
+    } catch {
+      return false;
+    }
+  };
+
   const runMachineAction = executableTool({
     description:
       "Run one DAEX action on any machine on the account (your full remote surface: everything `daex actions run` exposes), "
       + "in this project's checkout on that machine. The machine's own policy decides what is allowed and its refusal is "
       + "returned verbatim. Reads run straight away; anything else asks the user to confirm first, with your `purpose` as the "
-      + "question, so pass it for anything that changes something. Actions that return secrets or tokens are refused. Use it to answer questions about another machine "
+      + "question, so pass it for anything that changes something. Switching whether a chat you started reports back "
+      + "(chat.setSpawnKind) runs without asking. Actions that return secrets or tokens are refused. Use it to answer questions about another machine "
       + "directly; prefer the typed tools (listLanes, spawnChat, …) when one fits. Call listMachineActions to find the action "
       + "and its input.",
     inputSchema: z.object({
@@ -602,8 +629,10 @@ export function createCtoCrossMachineToolKit(deps: CtoCrossMachineToolDeps) {
         const selfApprovedCloud = isCloudSelfApprovedAction(normalizedDomain, normalizedAction);
         const machineLocalCloud = isMachineLocalCloudSelfApprovedAction(normalizedDomain, normalizedAction);
         const readOnly = actionKind !== "write";
+        // Whether a chat reports back is checked once the machine is known.
+        const reportingSwitch = normalizedDomain === "chat" && normalizedAction === "setSpawnKind";
         // A person can't decide on an action's name, so the card needs the reason.
-        if (actionKind !== "read" && !selfApprovedCloud && !purpose) {
+        if (actionKind !== "read" && !selfApprovedCloud && !reportingSwitch && !purpose) {
           return missingPurposeError();
         }
         const resolvedTarget = await targetFor(deps.crossMachine, machine);
@@ -615,7 +644,9 @@ export function createCtoCrossMachineToolKit(deps: CtoCrossMachineToolDeps) {
         // this scout's home chat, so remote machine-local calls confirm once at
         // home via `confirmDestructive`.
         const delegatesApprovalToCloud = selfApprovedCloud && (!machineLocalCloud || resolvedTarget.isThisMachine);
-        const needsApproval = actionKind !== "read" && !delegatesApprovalToCloud;
+        const ownChildReporting = reportingSwitch
+          && await reportingSwitchOfOwnChild(deps.crossMachine, resolvedTarget, args);
+        const needsApproval = actionKind !== "read" && !delegatesApprovalToCloud && !ownChildReporting;
         if (needsApproval && !purpose) {
           return missingPurposeError();
         }

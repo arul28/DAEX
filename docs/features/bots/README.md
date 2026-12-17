@@ -506,7 +506,11 @@ run at once, except sensitive personal-data reads (`SENSITIVE_READ_ADE_ACTIONS`:
 which ask with `"Access on <machine>"`. Declared writes and unknown actions ask
 with `"A change on <machine>"`. Both require a `purpose` in plain words; the
 card shows the scout's face, "<name> wants to <purpose>.", and a quiet line from
-the app naming the computer and action.
+the app naming the computer and action. One exception: `chat.setSpawnKind` on a
+chat whose parent is the caller runs with no card (read first with
+`chat.getSessionSummary` on that machine); turning reports back on for a chat
+marked taken over still asks. The CTO's own shell may likewise run
+`daex chat demote <child>` on its direct children.
 
 ### Asking a scout
 
