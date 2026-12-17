@@ -63,7 +63,10 @@ final class DriverRuntime: NSObject {
         log: log
     )
     lazy var displayReconfiguration = DisplayReconfigurationWatcher(
-        onChange: { [weak self] in self?.relocateMovedDisplays() },
+        onChange: { [weak self] in
+            self?.capture.invalidateDisplayFilters()
+            self?.relocateMovedDisplays()
+        },
         log: log
     )
 
@@ -722,7 +725,7 @@ final class DriverRuntime: NSObject {
     private func cleanupLaneState(laneId: String, reason: String) {
         _ = leases.clear(laneId: laneId)
         realInput.cleanupLane(laneId: laneId)
-        capture.forgetLane(laneId: laneId)
+        capture.forgetLane(laneId: laneId, displayId: displays.handle(forLane: laneId)?.displayId)
         recordingCaptions.removeValue(forKey: laneId)
         lastActivity.removeValue(forKey: laneId)
         let dropped = gestures.cancelLane(laneId)
@@ -976,17 +979,20 @@ final class DriverRuntime: NSObject {
         let captureWindowId = requestedWindowId ?? (handle.displayId == 0 ? parked.first?.id : nil)
         let captureWindow = captureWindowId.flatMap { id in parked.first(where: { $0.id == id }) }
         var size = (width: 0, height: 0)
+        var capturedImage: CGImage?
         var captureFailure: String?
         let wantsImage = request.bool("skipScreenshot") != true || request.bool("map") == true
         if wantsImage {
             do {
-                size = try capture.screenshot(
+                let shot = try capture.screenshotReturningImage(
                     laneId: laneId,
                     displayId: handle.displayId,
                     windowId: captureWindowId,
                     path: screenshotPath,
                     budget: CaptureEngine.observeScreenshotBudget
                 )
+                capturedImage = shot.image
+                size = (shot.width, shot.height)
             } catch {
                 // An observation without a frame is still worth returning: the
                 // element tree is the half an agent acts on, and a missing Screen
@@ -1039,13 +1045,23 @@ final class DriverRuntime: NSObject {
                 mapPlacement = handle.placement
             }
             do {
-                try capture.writeElementMap(
-                    laneId: laneId,
-                    screenshotPath: screenshotPath,
-                    mapPath: path,
-                    display: mapPlacement,
-                    elements: observation.elements
-                )
+                if let capturedImage {
+                    try capture.writeElementMap(
+                        laneId: laneId,
+                        baseImage: capturedImage,
+                        mapPath: path,
+                        display: mapPlacement,
+                        elements: observation.elements
+                    )
+                } else {
+                    try capture.writeElementMap(
+                        laneId: laneId,
+                        screenshotPath: screenshotPath,
+                        mapPath: path,
+                        display: mapPlacement,
+                        elements: observation.elements
+                    )
+                }
                 mapPath = .string(path)
             } catch {
                 log("element map for lane \(laneId) failed: \(error)")

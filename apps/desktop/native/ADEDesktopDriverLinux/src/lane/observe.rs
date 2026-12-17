@@ -120,11 +120,14 @@ impl Lane {
         let limit = req.i64_field("limit").unwrap_or(200).clamp(1, 2000) as usize;
         let window_filter = req.i64_field("windowId").map(|w| w as u32);
         let windows = self.windows();
-        if let Some(wid) = window_filter {
-            if !windows.iter().any(|w| w.id == wid) {
-                fail!(code::WINDOW_NOT_FOUND, "Window {wid} is not on this lane's screen.");
+        let target_window: Option<WinInfo> = if let Some(wid) = window_filter {
+            match windows.iter().find(|w| w.id == wid).cloned() {
+                Some(win) => Some(win),
+                None => fail!(code::WINDOW_NOT_FOUND, "Window {wid} is not on this lane's screen."),
             }
-        }
+        } else {
+            None
+        };
         let walk_started = Instant::now();
         let walk = self.walk(WALK_BUDGET);
         let walk_ms = walk_started.elapsed().as_millis() as u64;
@@ -172,20 +175,47 @@ impl Lane {
         };
         let capture_started = Instant::now();
         let mut frame_source: Option<&'static str> = None;
+        let mut captured_dims: Option<(u32, u32)> = None;
         let shot = if req.bool_field("skipScreenshot") && map_path.is_none() {
             None
         } else {
             let shot = screenshot_path.clone().unwrap_or_else(|| self.dir.join(format!("observe-{obs_id}.png")).display().to_string());
-            let (pixels, source) = self.write_screenshot(Path::new(&shot), map_path.is_some())?;
-            frame_source = Some(source.as_str());
-            if let (Some(mp), Some((w, h, mut rgb))) = (map_path.as_ref(), pixels) {
-                let mut canvas = Canvas { w: w as i32, h: h as i32, rgb: &mut rgb };
-                for (i, e) in elements.iter().enumerate() {
-                    let c = PALETTE[i % PALETTE.len()];
-                    canvas.rect(e.x, e.y, e.width, e.height, c);
-                    canvas.label(e.x, (e.y - 14).max(0), i, c);
+            if let Some(win) = target_window.as_ref() {
+                let (fw, fh, full_rgb, source) = self.x.lock().unwrap().capture_rgb()?;
+                frame_source = Some(source.as_str());
+                let crop_x0 = win.x.clamp(0, fw as i32);
+                let crop_y0 = win.y.clamp(0, fh as i32);
+                let (cw, ch, mut cropped) = super::windows::crop_rgb(&full_rgb, fw, fh, win.x, win.y, win.width, win.height);
+                write_png(Path::new(&shot), cw, ch, &cropped)?;
+                captured_dims = Some((cw, ch));
+                if let Some(mp) = map_path.as_ref() {
+                    let mut canvas = Canvas { w: cw as i32, h: ch as i32, rgb: &mut cropped };
+                    for (i, e) in elements.iter().enumerate() {
+                        let c = PALETTE[i % PALETTE.len()];
+                        let lx = e.x - crop_x0;
+                        let ly = e.y - crop_y0;
+                        canvas.rect(lx, ly, e.width, e.height, c);
+                        canvas.label(lx.max(0), (ly - 14).max(0), i, c);
+                    }
+                    write_png(Path::new(mp), cw, ch, &cropped)?;
                 }
-                write_png(Path::new(mp), w, h, &rgb)?;
+            } else {
+                let (pixels, source) = self.write_screenshot(Path::new(&shot), map_path.is_some())?;
+                frame_source = Some(source.as_str());
+                if let Some((w, h, _)) = pixels.as_ref() {
+                    captured_dims = Some((*w, *h));
+                } else {
+                    captured_dims = Some((self.width, self.height));
+                }
+                if let (Some(mp), Some((w, h, mut rgb))) = (map_path.as_ref(), pixels) {
+                    let mut canvas = Canvas { w: w as i32, h: h as i32, rgb: &mut rgb };
+                    for (i, e) in elements.iter().enumerate() {
+                        let c = PALETTE[i % PALETTE.len()];
+                        canvas.rect(e.x, e.y, e.width, e.height, c);
+                        canvas.label(e.x, (e.y - 14).max(0), i, c);
+                    }
+                    write_png(Path::new(mp), w, h, &rgb)?;
+                }
             }
             Some(shot)
         };
@@ -198,21 +228,35 @@ impl Lane {
         }
         let truncated = walk.truncated_reason.is_some() || element_count > kept;
         let reason = walk.truncated_reason.or(if element_count > kept { Some("limit") } else { None });
+        let logical_w = target_window.as_ref().filter(|w| w.width > 0).map(|w| w.width as u32).unwrap_or(self.width);
+        let logical_h = target_window.as_ref().filter(|w| w.height > 0).map(|w| w.height as u32).unwrap_or(self.height);
+        let (image_w, image_h) = captured_dims.unwrap_or((logical_w, logical_h));
+        let screenshot_scale = if logical_w > 0 { image_w as f64 / logical_w as f64 } else { 1.0 };
+        let listed_windows: Vec<Value> = match target_window.as_ref() {
+            Some(win) => vec![self.window_json(win)],
+            None => windows.iter().map(|w| self.window_json(w)).collect(),
+        };
         self.touch();
-        Ok(json!({
+        let mut out = json!({
             "id": obs_id,
             "laneId": self.lane_id,
             "capturedAt": iso_now(),
             "screenshotPath": shot,
             "mapPath": map_path,
+            "imageWidth": image_w,
+            "imageHeight": image_h,
+            "screenshotScale": screenshot_scale,
             "display": {
-                "width": self.width,
-                "height": self.height,
+                "width": image_w,
+                "height": image_h,
+                "imageWidth": image_w,
+                "imageHeight": image_h,
                 "scale": 1,
+                "screenshotScale": screenshot_scale,
                 "origin": {"x": 0, "y": 0},
                 "bounds": {"x": 0, "y": 0, "width": self.width, "height": self.height},
             },
-            "windows": windows.iter().map(|w| self.window_json(w)).collect::<Vec<_>>(),
+            "windows": listed_windows,
             "elements": elements_json,
             "elementCount": element_count,
             "truncated": truncated,
@@ -227,7 +271,18 @@ impl Lane {
                 "totalMs": started.elapsed().as_millis() as u64,
                 "frame": frame_source,
             },
-        }))
+        });
+        if let Some(win) = target_window.as_ref() {
+            if win.width > 0 && win.height > 0 {
+                if let Some(map) = out.as_object_mut() {
+                    map.insert(
+                        "windowBounds".into(),
+                        json!({"x": win.x, "y": win.y, "width": win.width, "height": win.height}),
+                    );
+                }
+            }
+        }
+        Ok(out)
     }
 
     /// One frame-ring sample using XDamage + MIT-SHM/GetImage 64x64 FNV-1a tile

@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <cstdint>
 #include <cwchar>
 #include <cwctype>
 #include <functional>
@@ -225,6 +226,33 @@ class Eyes {
            SUCCEEDED(element->get_CurrentIsPassword(&secret)) && secret;
   }
 
+  // True when the currently focused control accepts text input.
+  bool FocusedEditable() {
+    Com<IUIAutomationElement> element;
+    if (!Ready() || FAILED(uia_->GetFocusedElement(element.Out())) || !element) return false;
+    BOOL secret = TRUE, enabled = FALSE;
+    CONTROLTYPEID type = 0;
+    if (FAILED(element->get_CurrentIsPassword(&secret)) || secret) return false;
+    if (FAILED(element->get_CurrentIsEnabled(&enabled)) || !enabled) return false;
+    if (FAILED(element->get_CurrentControlType(&type))) return false;
+    return type == UIA_EditControlTypeId || type == UIA_DocumentControlTypeId || type == UIA_ComboBoxControlTypeId;
+  }
+
+  // Verifies the foreground window before keyboard acts (matching macOS CopilotInput.verifyFocus).
+  std::string VerifyFocus(uint32_t expected_pid, uint64_t expected_window_id, bool require_editable) {
+    const HWND fg = GetForegroundWindow();
+    const HWND root = fg ? (GetAncestor(fg, GA_ROOT) ? GetAncestor(fg, GA_ROOT) : fg) : nullptr;
+    DWORD pid = 0;
+    if (root) GetWindowThreadProcessId(root, &pid);
+    if (!root || !pid || ProtectedApp(ExeName(pid))) return "app_refused";
+    if (expected_pid != 0 && pid != expected_pid) return "focus_mismatch";
+    if (expected_window_id != 0 && static_cast<uint64_t>(reinterpret_cast<uintptr_t>(root)) != expected_window_id) {
+      return "focus_mismatch";
+    }
+    if (require_editable && !FocusedEditable()) return "focus_not_editable";
+    return "";
+  }
+
   // Resolve a child hit to its actionable control in both inspection
   // and dispatch. A hosted app may have a different PID from its frame.
   bool Control(std::optional<Point> at, Com<IUIAutomationElement>& element, DWORD& pid) {
@@ -295,6 +323,11 @@ class Eyes {
     }
     std::string fields = "\"trusted\":true,\"owner\":\"" + JsonEscape(Utf8From(ExeName(pid))) + "\"";
     fields += ",\"pid\":" + std::to_string(pid);
+    const HWND raw_win = at ? WindowFromPoint(POINT{at->x, at->y}) : GetForegroundWindow();
+    const HWND root_win = raw_win ? (GetAncestor(raw_win, GA_ROOT) ? GetAncestor(raw_win, GA_ROOT) : raw_win) : nullptr;
+    if (root_win) {
+      fields += ",\"windowId\":" + std::to_string(static_cast<uint64_t>(reinterpret_cast<uintptr_t>(root_win)));
+    }
     fields += std::string(",\"secureInput\":") + (!at && PasswordFocused() ? "true" : "false");
     BOOL enabled = TRUE;
     if (SUCCEEDED(element->get_CurrentIsEnabled(&enabled)) && !enabled) fields += ",\"enabled\":false";
@@ -302,6 +335,9 @@ class Eyes {
     element->get_CurrentControlType(&type);
     BOOL secret = TRUE;
     if (FAILED(element->get_CurrentIsPassword(&secret))) return "\"refused\":true";
+    const bool editable = !secret && enabled &&
+                          (type == UIA_EditControlTypeId || type == UIA_DocumentControlTypeId || type == UIA_ComboBoxControlTypeId);
+    fields += std::string(",\"editable\":") + (editable ? "true" : "false");
     BSTR aria = nullptr;
     element->get_CurrentAriaProperties(&aria);
     const bool multiline = TakeBstr(aria).find(L"multiline=true") != std::wstring::npos;

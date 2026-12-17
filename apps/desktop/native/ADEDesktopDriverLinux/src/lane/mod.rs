@@ -114,6 +114,47 @@ impl FrameTileState {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::FrameTileState;
+
+    #[test]
+    fn fnv1a_tile_hash_matches_macos_windows_and_ts() {
+        let mut state = FrameTileState::default();
+        let bgrx = [1u8, 2, 3, 255, 4, 5, 6, 0];
+        let (changed, rects) = state.update_bgrx(2, 1, &bgrx);
+        assert_eq!(changed, 1);
+        assert_eq!(rects, vec![(0, 0, 2, 1)]);
+        assert_eq!(state.hashes, vec![0x651a_a218]);
+    }
+
+    #[test]
+    fn tile_grid_tracks_single_pixel_diff_idle_and_resize() {
+        let mut state = FrameTileState::default();
+        let mut frame = vec![200u8; 130 * 70 * 4];
+        let (changed, _) = state.update_bgrx(130, 70, &frame);
+        assert_eq!(changed, 6);
+        assert_eq!((state.cols, state.rows), (3, 2));
+
+        let (idle_changed, idle_rects) = state.update_bgrx(130, 70, &frame);
+        assert_eq!(idle_changed, 0);
+        assert!(idle_rects.is_empty());
+
+        // One-pixel change in bottom-right tile (129, 69) flips exactly 1 tile.
+        let idx = (69 * 130 + 129) * 4;
+        frame[idx] = 0;
+        let (one_changed, one_rects) = state.update_bgrx(130, 70, &frame);
+        assert_eq!(one_changed, 1);
+        assert_eq!(one_rects, vec![(128, 64, 2, 6)]);
+
+        // Resize rehashes every tile and base64 matches little-endian u32 layout.
+        let bigger = vec![100u8; 200 * 70 * 4];
+        let (resized, _) = state.update_bgrx(200, 70, &bigger);
+        assert_eq!(resized, 8);
+        assert_eq!(state.base64().len(), (8 * 4usize).div_ceil(3) * 4);
+    }
+}
+
 pub struct Lane {
     pub lane_id: String,
     pub name: String,

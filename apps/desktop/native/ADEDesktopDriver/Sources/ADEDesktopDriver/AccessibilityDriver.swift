@@ -137,11 +137,13 @@ struct ObservationResult {
 /// after the walk's budget was spent.
 struct AXWalkReader {
     let deadline: Date
+    private let deadlineAbsolute: CFAbsoluteTime
     private(set) var timedOut = false
     private(set) var outOfTime = false
 
     init(deadline: Date) {
         self.deadline = deadline
+        self.deadlineAbsolute = deadline.timeIntervalSinceReferenceDate
     }
 
     // Only a walk reader is scoped to one node. The dialog button search
@@ -151,12 +153,27 @@ struct AXWalkReader {
         kAXValueAttribute, kAXIdentifierAttribute, kAXHelpAttribute, kAXEnabledAttribute,
         kAXFocusedAttribute, kAXPositionAttribute, kAXSizeAttribute, kAXChildrenAttribute,
     ]
-    private var batch: [String: AnyObject]?
+    private static let attributesCF: CFArray = attributes as CFArray
+
+    private static let roleIndex = 0
+    private static let subroleIndex = 1
+    private static let titleIndex = 2
+    private static let descriptionIndex = 3
+    private static let valueIndex = 4
+    private static let identifierIndex = 5
+    private static let helpIndex = 6
+    private static let enabledIndex = 7
+    private static let focusedIndex = 8
+    private static let positionIndex = 9
+    private static let sizeIndex = 10
+    private static let childrenIndex = 11
+
+    private var batchValues: [AnyObject]?
 
     mutating func readNode(_ element: AXUIElement) {
-        guard Date() < deadline else { outOfTime = true; return }
+        guard CFAbsoluteTimeGetCurrent() < deadlineAbsolute else { outOfTime = true; return }
         var values: CFArray?
-        let result = AXUIElementCopyMultipleAttributeValues(element, Self.attributes as CFArray, [], &values)
+        let result = AXUIElementCopyMultipleAttributeValues(element, Self.attributesCF, [], &values)
         if AXCallResult.classify(rawError: result.rawValue) == .timedOut {
             timedOut = true
             return
@@ -165,29 +182,41 @@ struct AXWalkReader {
         // result carries per-attribute NSNull/AXError placeholders instead.
         guard result == .success, let values = values as? [AnyObject],
               values.count == Self.attributes.count else { return }
-        batch = Dictionary(uniqueKeysWithValues: zip(Self.attributes, values))
+        batchValues = values
+    }
+
+    private mutating func unwrapBatchSlot(_ slot: AnyObject) -> CFTypeRef? {
+        if slot is NSNull { return nil }
+        if CFGetTypeID(slot) == AXValueGetTypeID() {
+            let value = slot as! AXValue
+            if AXValueGetType(value) == .axError {
+                var error = AXError.success
+                if AXValueGetValue(value, .axError, &error),
+                   AXCallResult.classify(rawError: error.rawValue) == .timedOut {
+                    timedOut = true
+                }
+                return nil
+            }
+        }
+        return slot
+    }
+
+    private mutating func slot(_ index: Int, element: AXUIElement, attribute: String) -> CFTypeRef? {
+        guard !timedOut, !outOfTime else { return nil }
+        if let batchValues {
+            return unwrapBatchSlot(batchValues[index])
+        }
+        return copy(element, attribute)
     }
 
     mutating func copy(_ element: AXUIElement, _ attribute: String) -> CFTypeRef? {
         guard !timedOut, !outOfTime else { return nil }
-        if Date() >= deadline {
+        if let batchValues, let idx = Self.attributes.firstIndex(of: attribute) {
+            return unwrapBatchSlot(batchValues[idx])
+        }
+        if CFAbsoluteTimeGetCurrent() >= deadlineAbsolute {
             outOfTime = true
             return nil
-        }
-        if let batch {
-            guard let slot = batch[attribute], !(slot is NSNull) else { return nil }
-            if CFGetTypeID(slot) == AXValueGetTypeID() {
-                let value = slot as! AXValue
-                if AXValueGetType(value) == .axError {
-                    var error = AXError.success
-                    if AXValueGetValue(value, .axError, &error),
-                       AXCallResult.classify(rawError: error.rawValue) == .timedOut {
-                        timedOut = true
-                    }
-                    return nil
-                }
-            }
-            return slot
         }
         var value: CFTypeRef?
         let result = AXUIElementCopyAttributeValue(element, attribute as CFString, &value)
@@ -210,8 +239,40 @@ struct AXWalkReader {
         (copy(element, attribute) as? NSNumber)?.boolValue
     }
 
+    mutating func role(_ element: AXUIElement) -> String? {
+        slot(Self.roleIndex, element: element, attribute: kAXRoleAttribute) as? String
+    }
+
+    mutating func subrole(_ element: AXUIElement) -> String? {
+        slot(Self.subroleIndex, element: element, attribute: kAXSubroleAttribute) as? String
+    }
+
+    mutating func title(_ element: AXUIElement) -> String? {
+        slot(Self.titleIndex, element: element, attribute: kAXTitleAttribute) as? String
+    }
+
+    mutating func label(_ element: AXUIElement) -> String? {
+        slot(Self.descriptionIndex, element: element, attribute: kAXDescriptionAttribute) as? String
+    }
+
+    mutating func identifier(_ element: AXUIElement) -> String? {
+        slot(Self.identifierIndex, element: element, attribute: kAXIdentifierAttribute) as? String
+    }
+
+    mutating func help(_ element: AXUIElement) -> String? {
+        slot(Self.helpIndex, element: element, attribute: kAXHelpAttribute) as? String
+    }
+
+    mutating func enabled(_ element: AXUIElement) -> Bool? {
+        (slot(Self.enabledIndex, element: element, attribute: kAXEnabledAttribute) as? NSNumber)?.boolValue
+    }
+
+    mutating func focused(_ element: AXUIElement) -> Bool? {
+        (slot(Self.focusedIndex, element: element, attribute: kAXFocusedAttribute) as? NSNumber)?.boolValue
+    }
+
     mutating func value(_ element: AXUIElement) -> String? {
-        let value = copy(element, kAXValueAttribute)
+        let value = slot(Self.valueIndex, element: element, attribute: kAXValueAttribute)
         if let text = value as? String { return text }
         if let number = value as? NSNumber { return number.stringValue }
         return nil
@@ -219,6 +280,10 @@ struct AXWalkReader {
 
     mutating func actions(_ element: AXUIElement) -> [String] {
         guard !timedOut, !outOfTime else { return [] }
+        if CFAbsoluteTimeGetCurrent() >= deadlineAbsolute {
+            outOfTime = true
+            return []
+        }
         var names: CFArray?
         let result = AXUIElementCopyActionNames(element, &names)
         if AXCallResult.classify(rawError: result.rawValue) == .timedOut {
@@ -229,8 +294,8 @@ struct AXWalkReader {
     }
 
     mutating func frame(_ element: AXUIElement) -> CGRect? {
-        guard let position = copy(element, kAXPositionAttribute),
-              let size = copy(element, kAXSizeAttribute),
+        guard let position = slot(Self.positionIndex, element: element, attribute: kAXPositionAttribute),
+              let size = slot(Self.sizeIndex, element: element, attribute: kAXSizeAttribute),
               CFGetTypeID(position) == AXValueGetTypeID(),
               CFGetTypeID(size) == AXValueGetTypeID()
         else { return nil }
@@ -243,7 +308,7 @@ struct AXWalkReader {
     }
 
     mutating func children(_ element: AXUIElement) -> [AXUIElement] {
-        copy(element, kAXChildrenAttribute) as? [AXUIElement] ?? []
+        slot(Self.childrenIndex, element: element, attribute: kAXChildrenAttribute) as? [AXUIElement] ?? []
     }
 }
 
@@ -306,6 +371,8 @@ final class AccessibilityDriver {
         // A sheet listed as its own window is walked as a root; its parent's
         // walk then skips it, or every one of its elements would appear twice.
         var walkedSheets: [AXUIElement] = []
+        // Reuse `kAXWindowsAttribute` reads across multiple windows of the same app.
+        var axWindowsByPid: [pid_t: [AXUIElement]?] = [:]
 
         windowLoop: for window in windows {
             if budget.remaining(now: Date()) <= 0 {
@@ -317,7 +384,15 @@ final class AccessibilityDriver {
                 budget.noteStall(pid: window.pid, appName: window.appName)
                 continue
             }
-            guard let root = windowControl.axWindow(for: window) else {
+            let cachedElements: [AXUIElement]?
+            if let existing = axWindowsByPid[window.pid] {
+                cachedElements = existing
+            } else {
+                let fetched = windowControl.axWindowElements(pid: window.pid)
+                axWindowsByPid[window.pid] = fetched
+                cachedElements = fetched
+            }
+            guard let root = windowControl.axWindow(for: window, cachedElements: cachedElements) else {
                 // The lookup itself is where a stalled app is usually found.
                 if windowControl.stalls.isStalled(pid: window.pid) {
                     budget.noteStall(pid: window.pid, appName: window.appName)
@@ -379,6 +454,12 @@ final class AccessibilityDriver {
                     // (possibly shortened) read timeout.
                     AXUIElementSetMessagingTimeout(node.element, AXTimeouts.global)
                     elements.append(node.element)
+                } else if !wrapper && total > records.count {
+                    // Once we have filled `limit` elements and verified at
+                    // least one more non-wrapper element exists, stop walking
+                    // instead of spending thousands of AX IPCs just to count
+                    // truncated tail nodes.
+                    break windowLoop
                 }
                 for child in children {
                     if !walkedSheets.isEmpty, node.depth == 0,
@@ -501,19 +582,19 @@ final class AccessibilityDriver {
         window: DesktopWindow,
         pid: pid_t
     ) -> ObservedElement? {
-        guard let role = reader.string(element, kAXRoleAttribute) else { return nil }
+        guard let role = reader.role(element) else { return nil }
         let record = ObservedElement(
             index: index,
             handle: HandleRegistry.handle(observationId: observationId, index: index),
             role: role,
-            subrole: reader.string(element, kAXSubroleAttribute),
-            title: reader.string(element, kAXTitleAttribute),
-            label: reader.string(element, kAXDescriptionAttribute),
+            subrole: reader.subrole(element),
+            title: reader.title(element),
+            label: reader.label(element),
             value: reader.value(element),
-            identifier: reader.string(element, kAXIdentifierAttribute),
-            help: reader.string(element, kAXHelpAttribute),
-            enabled: reader.bool(element, kAXEnabledAttribute) ?? true,
-            focused: reader.bool(element, kAXFocusedAttribute) ?? false,
+            identifier: reader.identifier(element),
+            help: reader.help(element),
+            enabled: reader.enabled(element) ?? true,
+            focused: reader.focused(element) ?? false,
             actions: reader.actions(element),
             frame: reader.frame(element) ?? .zero,
             windowId: window.id,

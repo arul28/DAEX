@@ -78,18 +78,33 @@ impl Lane {
     pub fn screenshot(&self, req: &Value) -> DResult<Value> {
         let path = req.req_str("path")?;
         let (w, h, rgb, _) = self.x.lock().unwrap().capture_rgb()?;
+        let mut target_window: Option<WinInfo> = None;
         let (w, h, rgb) = match req.i64_field("windowId") {
             Some(id) => {
                 let Some(win) = self.windows().into_iter().find(|x| x.id as i64 == id) else {
                     fail!(code::WINDOW_NOT_FOUND, "Window {id} is not on this lane's screen.");
                 };
-                crop_rgb(&rgb, w, h, win.x, win.y, win.width, win.height)
+                let cropped = crop_rgb(&rgb, w, h, win.x, win.y, win.width, win.height);
+                target_window = Some(win);
+                cropped
             }
             None => (w, h, rgb),
         };
         let bytes = write_png(Path::new(&path), w, h, &rgb)?;
         self.touch();
-        Ok(json!({"laneId": self.lane_id, "filePath": path, "width": w, "height": h, "capturedAt": iso_now(), "bytes": bytes}))
+        let mut out = json!({"laneId": self.lane_id, "filePath": path, "width": w, "height": h, "capturedAt": iso_now(), "bytes": bytes});
+        if let Some(win) = target_window {
+            if win.width > 0 && win.height > 0 {
+                if let Some(map) = out.as_object_mut() {
+                    map.insert("windowWidth".into(), json!(win.width));
+                    map.insert(
+                        "windowBounds".into(),
+                        json!({"x": win.x, "y": win.y, "width": win.width, "height": win.height}),
+                    );
+                }
+            }
+        }
+        Ok(out)
     }
 
     pub fn windows_signature(&self) -> (String, Value) {
@@ -99,7 +114,7 @@ impl Lane {
     }
 }
 
-fn crop_rgb(rgb: &[u8], w: u32, h: u32, x: i32, y: i32, cw: i32, ch: i32) -> (u32, u32, Vec<u8>) {
+pub(crate) fn crop_rgb(rgb: &[u8], w: u32, h: u32, x: i32, y: i32, cw: i32, ch: i32) -> (u32, u32, Vec<u8>) {
     let x0 = x.clamp(0, w as i32) as u32;
     let y0 = y.clamp(0, h as i32) as u32;
     let x1 = (x + cw).clamp(0, w as i32) as u32;
@@ -113,4 +128,28 @@ fn crop_rgb(rgb: &[u8], w: u32, h: u32, x: i32, y: i32, cw: i32, ch: i32) -> (u3
     }
     out.resize((ow * oh * 3) as usize, 0);
     (ow, oh, out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::crop_rgb;
+
+    #[test]
+    fn crop_rgb_extracts_window_region_and_clamps_negative_origin() {
+        // 4x3 RGB image where each pixel encodes (x, y, 255).
+        let mut rgb = Vec::with_capacity(4 * 3 * 3);
+        for y in 0..3u8 {
+            for x in 0..4u8 {
+                rgb.extend_from_slice(&[x, y, 255]);
+            }
+        }
+        let (ow, oh, cropped) = crop_rgb(&rgb, 4, 3, 1, 1, 2, 2);
+        assert_eq!((ow, oh), (2, 2));
+        assert_eq!(cropped, vec![1, 1, 255, 2, 1, 255, 1, 2, 255, 2, 2, 255]);
+
+        // Negative origin clamps to 0 without panicking.
+        let (nw, nh, neg) = crop_rgb(&rgb, 4, 3, -2, -1, 4, 3);
+        assert_eq!((nw, nh), (2, 2));
+        assert_eq!(neg, vec![0, 0, 255, 1, 0, 255, 0, 1, 255, 1, 1, 255]);
+    }
 }

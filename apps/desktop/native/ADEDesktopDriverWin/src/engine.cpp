@@ -982,6 +982,7 @@ Json Engine::frameSample(const Json& req) {
   result["laneId"] = lane->laneId;
   result["capturedAtMs"] = static_cast<int64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
       std::chrono::system_clock::now().time_since_epoch()).count());
+  result["frameSeq"] = static_cast<int64_t>(still.tiles.frameSeq);
   result["width"] = still.latest.width;
   result["height"] = still.latest.height;
   result["tileSize"] = kTileSize;
@@ -1025,6 +1026,8 @@ Json Engine::observe(const Json& req) {
   }
   int limit = static_cast<int>(std::max<int64_t>(1, std::min<int64_t>(2000, req["limit"].asInt(200))));
   auto windows = laneWindows(*lane);
+  HWND onlyWindow = nullptr;
+  WinInfo targetWindow{};
   if (req["windowId"].isNumber()) {
     HWND want = hwndFromId(req["windowId"].asInt());
     windows.erase(std::remove_if(windows.begin(), windows.end(), [&](const WinInfo& w) { return w.hwnd != want; }),
@@ -1032,6 +1035,8 @@ Json Engine::observe(const Json& req) {
     if (windows.empty()) {
       fail(code::kWindowNotFound, "Window " + std::to_string(windowIdOf(want)) + " is not on lane " + laneId + ".");
     }
+    onlyWindow = want;
+    targetWindow = windows.front();
   }
   std::wstring shotPath = widen(req["screenshotPath"].str());
   const bool wantsImage = !req["skipScreenshot"].asBool() || req["map"].asBool();
@@ -1042,7 +1047,7 @@ Json Engine::observe(const Json& req) {
   }
   Json out = Json::object();
   std::string captureError;
-  const bool captured = wantsImage && captureStill(*lane, nullptr, shotPath, out, captureError);
+  const bool captured = wantsImage && captureStill(*lane, onlyWindow, shotPath, out, captureError);
   const Frame& frame = lane->still.latest;
 
   UiaObservation obs = uia_.observe(windows, limit, 6000);
@@ -1052,11 +1057,18 @@ Json Engine::observe(const Json& req) {
   if (req["map"].asBool() && captured) {
     std::wstring path = widen(req["mapPath"].str());
     if (path.empty()) path = shotPath.substr(0, shotPath.size() - 4) + L"-map.png";
+    // When observing a single window (--window <id> --map), the screenshot was
+    // captured via PrintWindow (whose origin is GetWindowRect(onlyWindow)), so
+    // project element boxes into the window's local coordinates.
+    RECT originRect = lane->area;
+    if (onlyWindow) {
+      if (!GetWindowRect(onlyWindow, &originRect)) originRect = targetWindow.frame;
+    }
     std::vector<MapBox> boxes;
     for (auto& e : obs.elements) {
       if (e.actions.empty() && e.title.empty()) continue;
       RECT r = e.frame;
-      OffsetRect(&r, -lane->area.left, -lane->area.top);
+      OffsetRect(&r, -originRect.left, -originRect.top);
       boxes.push_back(MapBox{r, e.index});
     }
     std::string err;
@@ -1064,15 +1076,37 @@ Json Engine::observe(const Json& req) {
     else out["errorCode"] = "map_failed";
   }
   touch(*lane);
+  const int targetW = onlyWindow ? static_cast<int>(targetWindow.frame.right - targetWindow.frame.left) : lane->width;
+  const int targetH = onlyWindow ? static_cast<int>(targetWindow.frame.bottom - targetWindow.frame.top) : lane->height;
+  const int logicalW = targetW > 0 ? targetW : lane->width;
+  const int logicalH = targetH > 0 ? targetH : lane->height;
+  const int imageW = captured && frame.width > 0 ? frame.width : logicalW;
+  const int imageH = captured && frame.height > 0 ? frame.height : logicalH;
+  const double screenshotScale = logicalW > 0 ? static_cast<double>(imageW) / static_cast<double>(logicalW) : 1.0;
+
   out["id"] = obs.id;
   out["laneId"] = laneId;
   out["capturedAt"] = isoNow();
   out["screenshotPath"] = captured ? Json(narrow(shotPath)) : Json();
   out["mapPath"] = mapPath;
+  out["imageWidth"] = imageW;
+  out["imageHeight"] = imageH;
+  out["screenshotScale"] = screenshotScale;
+  if (onlyWindow && targetW > 0 && targetH > 0) {
+    out["windowBounds"] = Json::Object{
+        {"x", static_cast<int>(targetWindow.frame.left)},
+        {"y", static_cast<int>(targetWindow.frame.top)},
+        {"width", targetW},
+        {"height", targetH},
+    };
+  }
   Json display = Json::object();
-  display["width"] = captured ? frame.width : lane->width;
-  display["height"] = captured ? frame.height : lane->height;
+  display["width"] = imageW;
+  display["height"] = imageH;
+  display["imageWidth"] = imageW;
+  display["imageHeight"] = imageH;
   display["scale"] = 1;
+  display["screenshotScale"] = screenshotScale;
   display["origin"] = Json::Object{
       {"x", static_cast<int>(lane->area.left)},
       {"y", static_cast<int>(lane->area.top)},

@@ -126,6 +126,10 @@ class Hands {
       case Act::Kind::Press: {
         const auto key = KeyCode(act.text);
         if (!key) return "unknown_key";
+        if (!dry_run_) {
+          const std::string focus_err = eyes_.VerifyFocus(act.pid, act.window_id, false);
+          if (!focus_err.empty()) return focus_err;
+        }
         if (Secret()) return "secure_field";
         std::vector<INPUT> events;
         Modifiers(act, true, &events);
@@ -135,6 +139,10 @@ class Hands {
         return Gesture(epoch, events) ? "" : kHeld;
       }
       case Act::Kind::Type: {
+        if (!dry_run_) {
+          const std::string focus_err = eyes_.VerifyFocus(act.pid, act.window_id, act.require_editable);
+          if (!focus_err.empty()) return focus_err;
+        }
         const std::wstring text = WideFrom(act.text);
         for (size_t i = 0; i < text.size(); ++i) {
           // A password field can take the focus in the middle of a text.
