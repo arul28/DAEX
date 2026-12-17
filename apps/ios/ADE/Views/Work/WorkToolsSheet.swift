@@ -334,6 +334,11 @@ struct WorkToolsSheet: View {
       laneGeneration += 1
     }
     #if DEBUG
+    // The pane stays mounted under the cover. Switching back can change the
+    // requested viewport without triggering either page's geometry callback.
+    .onChange(of: browserExpanded) { _, expanded in
+      if !expanded { refreshPreviewFrameIfNeeded() }
+    }
     .onChange(of: loaded) { _, isLoaded in
       guard isLoaded, let id = previewPendingCloseTabId,
         let tab = state?.browser?.tabs.first(where: { $0.id == id })
