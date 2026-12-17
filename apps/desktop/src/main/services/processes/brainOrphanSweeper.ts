@@ -664,7 +664,7 @@ export async function sweepBrainOrphanProcesses(
     platform,
     selfPid,
     graceMs,
-    isAlive,
+    isAlive: deps.isAlive,
     waitMs: deps.waitMs,
     kill: deps.kill,
     killTree: deps.killTree,

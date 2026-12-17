@@ -583,7 +583,7 @@ export async function terminateMatchedProcesses<T extends TerminableProcessTarge
   }
 
   const isAlive = args.isAlive ?? processIsAlive;
-  const usesRealOsAlive = args.isAlive == null;
+  const usesRealOsAlive = args.isAlive == null || args.isAlive === processIsAlive;
   const isProcessGroupAlive = (pgid: number): boolean => {
     if (pgid <= 1) return false;
     try {
