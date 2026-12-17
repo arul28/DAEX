@@ -4,7 +4,10 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { runSentryCli, sourceMapsRequested, warn } from "../../../scripts/sentry/sentry-cli.mjs";
-import { formatSignedHex, repairDarwinX64MachOThreadBss } from "./darwin-x64-macho-tls.mjs";
+import {
+  prepareDarwinX64MachOForPostject,
+  verifyDarwinX64MachONoRelocation,
+} from "./darwin-x64-macho-sea.mjs";
 
 const execFileAsync = promisify(execFile);
 const packageRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -705,6 +708,22 @@ async function main() {
         await fs.chmod(targetBinaryPath, 0o755);
         await removeSignatureIfNeeded(targetBinaryPath);
 
+        // Official darwin-x64 Node 24.24+ leaves only 128 B of Mach-O load-command
+        // slack, causing postject (152 B) to shift __TEXT/__DATA and break TLS and
+        // chained fixups. Reclaim 40 B of empty optional metadata before postject
+        // when slack < 168 B (152 B NODE_SEA + 16 B LC_CODE_SIGNATURE); no-op when
+        // sufficient slack already exists.
+        if (args.target === "darwin-x64") {
+          const preflight = await prepareDarwinX64MachOForPostject(targetBinaryPath);
+          if (preflight.compacted) {
+            process.stdout.write(
+              `[build-static] Freed ${preflight.bytesFreed} B darwin-x64 Mach-O header slack `
+              + `(${preflight.slackBefore} B -> ${preflight.slackAfter} B): `
+              + `${preflight.changes.join(", ")}.\n`,
+            );
+          }
+        }
+
         const postjectArgs = [
           targetBinaryPath,
           "NODE_SEA_BLOB",
@@ -720,21 +739,13 @@ async function main() {
         } else {
           await run(path.join(packageRoot, "node_modules", ".bin", "postject"), postjectArgs);
         }
-        // postject (via LIEF) shifts darwin-x64 __DATA and __thread_data when
-        // inserting NODE_SEA on Node 24.24+, but leaves S_THREAD_LOCAL_ZEROFILL
-        // (__thread_bss) at its pre-relocation vmaddr. Repair before signing;
-        // no-op when postject already kept the relative layout intact.
         if (args.target === "darwin-x64") {
-          const repair = await repairDarwinX64MachOThreadBss(sourceNodeBinary, targetBinaryPath);
-          if (repair.repaired) {
-            for (const edit of repair.edits) {
-              process.stdout.write(
-                `[build-static] Repaired ${edit.segname},${edit.sectname} addr `
-                + `0x${edit.previousAddr.toString(16)} -> 0x${edit.repairedAddr.toString(16)} `
-                + `(segment delta ${formatSignedHex(edit.segmentDelta)}).\n`,
-              );
-            }
-          }
+          const verified = await verifyDarwinX64MachONoRelocation(sourceNodeBinary, targetBinaryPath);
+          process.stdout.write(
+            `[build-static] Verified darwin-x64 Mach-O layout unchanged across `
+            + `${verified.verifiedSectionCount} original sections `
+            + `(${verified.remainingSlack} B slack remaining for codesign).\n`,
+          );
         }
         await adHocSignIfNeeded(targetBinaryPath, args.target === "darwin-x64" ? binaryName : undefined);
 
