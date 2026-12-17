@@ -62423,6 +62423,8 @@ export function createAgentChatService(args: {
       if (spawnKind === "subagent" && reportingTakenOver(session)) {
         throw new Error("The user took this chat over, so it can't report back to you without asking them.");
       }
+      // Already not reporting: nothing to release, and a takeover stays one.
+      if (spawnKind === "peer" && session.spawnKind === "peer") return session;
     }
     return applySpawnKindChange({
       sessionId,
