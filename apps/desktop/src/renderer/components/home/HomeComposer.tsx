@@ -64,7 +64,6 @@ import { HomeProjectPicker, type HomeProjectAction } from "./HomeProjectPicker";
 import { HOME_CLOUD_OPTION_ID, HomeCloudSlot, homeCloudGate, useHomeCloudRepoAccess, useHomeCloudTarget, type HomeMachineChoice } from "./homeCloudTarget";
 import { captureHomePromptSent } from "./homeAnalytics";
 import { HOME_SHELF_TRIGGER_CLASS } from "./homeShelfStyles";
-import { isHeldAttachmentPath } from "../chat/heldChatAttachments";
 import { showToast } from "../app/toast/toastStore";
 import {
   HOME_PROJECTLESS_CHAT_LABEL,
@@ -640,19 +639,16 @@ export default function HomeComposer({
   // Files save where the chat will run, as they do in a Work draft. With no
   // destination yet, desktop keeps them on this computer.
   const attachmentBinding = destinationBinding && !(pick?.kind === "remote" && pick.needsConnection) ? destinationBinding : null;
-  // Files stay on this device, and Work saves them when it sends, for a
-  // destination this window can't write to yet: a local project with no open
-  // tab, and on the web a personal chat or a computer still to connect. A
-  // DAEX Cloud lane has no computer until the send makes one, and a cloud tab
-  // can't take files before that, as in Work: they are attached in the chat.
+  // Files stay on this device until Send for destinations this window can't
+  // write to directly: DAEX Cloud (its computer is created on Send, and main
+  // uploads held bytes straight to DAEX Cloud), a local project with no open
+  // tab, and on the web a personal chat or a computer still to connect.
   const openTabRoots = useAppStore((state) => state.openProjectTabRoots);
-  const holdFilesOnDevice = !isCloudTarget && (
-    (webMode && selected != null && !attachmentBinding)
+  const holdFilesOnDevice = isCloudTarget
+    || (webMode && selected != null && !attachmentBinding)
     || (destinationBinding?.kind === "local"
-      && !openTabRoots.some((root) => arePathsEqual(root, destinationBinding.rootPath))));
-  const attachmentUnavailable = isCloudTarget
-    ? `Attach files once the ${BRAND.CLOUD_NAME} chat starts.`
-    : webMode && !selected ? "Pick a project to add files." : null;
+      && !openTabRoots.some((root) => arePathsEqual(root, destinationBinding.rootPath)));
+  const attachmentUnavailable = webMode && !selected ? "Pick a project to add files." : null;
 
   const triggerSend = async () => {
     if (sendInFlightRef.current || locked) return;
@@ -664,16 +660,6 @@ export default function HomeComposer({
       // DAEX Cloud says why above the box while it adds the project; a Run-on
       // choice that went away (its computer left) says nothing on its own.
       else if (!syntheticCloudChosen) setSendHint("Pick where it runs first.");
-      return;
-    }
-    // Files kept on this device for another destination have no copy on this
-    // computer for a DAEX Cloud launch to upload.
-    if (isCloudTarget && attachments.some((attachment) => isHeldAttachmentPath(attachment.path))) {
-      showToast({
-        tone: "warning",
-        title: `${BRAND.CLOUD_NAME} can't take these files yet`,
-        message: "Remove them and send, then attach them in the chat.",
-      });
       return;
     }
     sendInFlightRef.current = true;

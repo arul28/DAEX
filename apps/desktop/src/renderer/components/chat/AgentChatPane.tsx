@@ -783,6 +783,7 @@ import {
 } from "./launch/chatLaunchSynthetic";
 import { buildAccountCloudDraftStart, buildNewLaneLaunchArgs } from "./launch/newLaneLaunchArgs";
 import { adeCloudStartBranchReady, startAdeCloudLaunch } from "./launch/adeCloudLaunch";
+import { hasLocalCloudDraftBytes, readCloudDraftAttachmentBytes } from "./launch/cloudLaunchAttachmentSources";
 import { cloudLaunchScope, laneOnLaunchMachine } from "./launch/cloudLaunchScope";
 import { useDraftCloudPick } from "./useDraftCloudPick";
 import {
@@ -6268,6 +6269,7 @@ function AgentChatPaneContent({
   const [adeCloudLaneId, setAdeCloudLaneId] = useState<string | null>(null);
   /** The effective mode (pick and access), written where `adeCloudMode` is derived. */
   const adeCloudModeRef = useRef(false);
+  const launchRunsOnAdeCloudRef = useRef(false);
   const adeCloudLaneIdRef = useRef(adeCloudLaneId);
   adeCloudLaneIdRef.current = adeCloudLaneId;
   /**
@@ -14489,19 +14491,23 @@ function AgentChatPaneContent({
     const attachmentOwnerBinding = selectedSessionIdRef.current
       ? chatRuntimePinRef.current
       : draftExecutionBindingRef.current;
-    if (!selectedSessionIdRef.current && draftExecutionBindingRequiredRef.current && !attachmentOwnerBinding) {
+    const holdScreenshotOnDevice = (!selectedSessionIdRef.current && adeCloudModeRef.current)
+      || launchRunsOnAdeCloudRef.current;
+    if (!selectedSessionIdRef.current && !holdScreenshotOnDevice && draftExecutionBindingRequiredRef.current && !attachmentOwnerBinding) {
       setError({ message: `Reconnect the selected machine project or choose another machine before adding ${args.surfaceLabel} context.`, kind: "status" });
       return { path: null, cancelled: true };
     }
     try {
       const apiPin = chatApiPin(attachmentOwnerBinding, isBoundScopePaneRef.current);
-      const isRestingOrOffline = isAccountAnsweredPin(apiPin) || chatComputerRestingRef.current;
+      const isRestingOrOffline = holdScreenshotOnDevice || isAccountAnsweredPin(apiPin) || chatComputerRestingRef.current;
       const rawBase64 = stripDataUrlPrefix(args.dataUrl);
       const heldPath = isRestingOrOffline
         ? holdAttachmentBytes({ data: rawBase64, filename: args.filename, mimeType: "image/png" })
         : null;
       if (isRestingOrOffline && !heldPath) {
-        throw new Error("This screenshot is too large to attach while the computer is asleep.");
+        throw new Error(holdScreenshotOnDevice
+          ? "This screenshot is too large to keep on this device until you send."
+          : "This screenshot is too large to attach while the computer is asleep.");
       }
       const saved = heldPath
         ? { path: heldPath }
@@ -17530,10 +17536,13 @@ function AgentChatPaneContent({
       return false;
     }
     const prepared = prepareDraftLaunch(snapshot);
-    // Only images can be read back from the machine that holds them; another file would be lost on the way.
-    const notImages = prepared.selectedAttachments.filter((file) => file.type === "file").map((file) => file.path.split(/[\\/]/).pop() || "file");
+    // Files kept on this device (`ade-held:` or in-window bytes) upload directly;
+    // only non-image files stranded on another machine have no remote reader.
+    const notImages = prepared.selectedAttachments
+      .filter((file) => file.type === "file" && !hasLocalCloudDraftBytes(file))
+      .map((file) => file.path.split(/[\\/]/).pop() || "file");
     if (notImages.length) {
-      setError({ message: `A new ${BRAND.CLOUD_NAME} chat from here can carry images, not other files. Remove ${notImages.join(", ")} to start it.`, kind: "status" });
+      setError({ message: `A new ${BRAND.CLOUD_NAME} chat from here can carry images or files attached in this window, not other files saved on another machine. Remove ${notImages.join(", ")} to start it.`, kind: "status" });
       return false;
     }
     let built: ReturnType<typeof buildChatCreateArgs>;
@@ -17546,12 +17555,15 @@ function AgentChatPaneContent({
     const laneName = configuredLane?.name.trim()
       || createDeterministicAutoLaneName(buildDraftLaunchNamingSeed(snapshot), { genericSuffix: autoLaneGenericSuffix() });
     const list = readAccountProjectList();
-    // The files sit on the machine the composer saved them to: each is read back from
-    // there (its pin) and sent to ADE Cloud before the start names it.
+    // Held/pasted files read straight from this window; remote images fall back
+    // to the machine that staged them.
     const filesPin = draftAttachmentOwnerBindingRef.current ?? draftExecutionBindingRef.current;
     const files = prepared.selectedAttachments
       .filter((file) => file.type !== "image-url")
-      .map((file) => ({ name: file.path.split(/[\\/]/).pop() || "file", read: () => readMachineFile(file.path, filesPin) }));
+      .map((file) => ({
+        name: file.path.split(/[\\/]/).pop() || "file",
+        read: () => readCloudDraftAttachmentBytes(file, filesPin, readMachineFile),
+      }));
     let start: ReturnType<typeof buildAccountCloudDraftStart>;
     try {
       start = buildAccountCloudDraftStart({
@@ -17686,6 +17698,7 @@ function AgentChatPaneContent({
         ...(cloud.os === "mac" ? { os: "mac" as const } : {}),
         originUrl: cloud.originUrl,
         binding: launchBinding,
+        attachmentOwner: draftAttachmentOwnerBindingRef.current ?? draftExecutionBindingRef.current,
         draftSnapshot: snapshot,
         cli,
         ...(newDraftMarkAtSend ? { newDraftMarkAtSend } : {}),
@@ -17914,6 +17927,7 @@ function AgentChatPaneContent({
           machineRests: false,
           machineName: draftMachineDisplayNameRef.current,
           copySavedElsewhere: true,
+          fallbackAttachmentOwner: draftAttachmentOwnerBindingRef.current,
         });
         snapshot = { ...snapshot, attachments: deviceHeld.attachments };
         for (const path of deviceHeld.stagedHeldPaths) launchHeldAttachmentPathsRef.current.add(path);
@@ -18052,6 +18066,31 @@ function AgentChatPaneContent({
         return;
       }
       setError(null);
+      if (snapshot.attachments.some((attachment) => !isPortableDraftAttachment(attachment) || isHeldAttachmentPath(attachment.path))) {
+        try {
+          const deviceHeld = await prepareDeviceHeldForSend({
+            api: agentChatApiRef.current,
+            sessionId: null,
+            pin: laneBinding,
+            attachments: snapshot.attachments,
+            carriesComments: false,
+            machineRests: false,
+            machineName: cloudLane.laneName,
+            copySavedElsewhere: true,
+            fallbackAttachmentOwner: draftAttachmentOwnerBindingRef.current ?? draftExecutionBindingRef.current,
+          });
+          snapshot = { ...snapshot, attachments: deviceHeld.attachments };
+          for (const path of deviceHeld.stagedHeldPaths) launchHeldAttachmentPathsRef.current.add(path);
+        } catch (heldError) {
+          draftLaunchInFlightKeysRef.current.delete(cloudRequestKey);
+          setError({ message: heldError instanceof Error ? heldError.message : String(heldError), kind: "failure" });
+          return;
+        }
+        if (!paneMountedRef.current) {
+          draftLaunchInFlightKeysRef.current.delete(cloudRequestKey);
+          return;
+        }
+      }
       await ensureHarnessPresetOnBrain(draftLaunchBrainRef.current.presetId, { targetsAnotherMachine: true });
       void copyPromptForLaunch(snapshot.text);
       await runRendererOwnedDraftLaunch({
@@ -20142,6 +20181,8 @@ function AgentChatPaneContent({
           displayText: queuedDisplayText,
           attachments: queuedAttachments,
           ...(queuedContextAttachments.length ? { contextAttachments: queuedContextAttachments } : {}),
+        }, {
+          attachmentOwner: draftAttachmentOwnerBindingRef.current ?? activeComposerRuntimeBinding,
         });
         if (!issueContextKept) {
           // An older DAEX on the chat's computer queued the words but not the issues.
@@ -23575,6 +23616,8 @@ function AgentChatPaneContent({
   // An ADE Cloud launch still being set up runs on its new computer, not here:
   // no local sign-in to ask for, as for the draft that started it.
   const launchRunsOnAdeCloud = Boolean(chatLaunch?.cloud != null && (launchAwaitingSession || !selectedSession));
+  launchRunsOnAdeCloudRef.current = launchRunsOnAdeCloud;
+  const holdCloudFilesOnDevice = (!selectedSessionId && adeCloudMode) || launchRunsOnAdeCloud;
   const draftSkipsLocalSignIn = launchRunsOnAdeCloud
     || (!selectedSessionId && (adeCloudMode || cursorCloudMode || devinCloudMode || isWorkCliLaunchDraft));
   // An open Cursor Cloud or Devin chat runs in its cloud too: this computer's
@@ -24186,7 +24229,7 @@ function AgentChatPaneContent({
     pending: draftAttachmentTransferPending,
     blockedReason: draftAttachmentTransferBlockedReason,
   } = useDraftAttachmentTransfer({
-    enabled: showDraftLaunchControls,
+    enabled: showDraftLaunchControls && !adeCloudMode,
     machine: draftAttachmentMachine,
     scopeKey: composerDraftStorageKeyValue,
     scopeReady: draftMachineSelectionReconciled,
@@ -24217,7 +24260,7 @@ function AgentChatPaneContent({
   }, [draftAttachmentTransferPending, draftLaneCatalogLoading, selectedDraftMachineId, takeDraftSendAfter]);
   const draftAttachmentUnavailableReason = showDraftLaunchControls && !draftMachineSelectionReconciled
     ? "Restoring this project's selected machine."
-    : showDraftLaunchControls && !draftExecutionBinding
+    : showDraftLaunchControls && !adeCloudMode && !draftExecutionBinding
       ? "Reconnect the selected machine project or choose another machine before attaching files."
       : draftAttachmentTransferPending
         ? "Moving attached images to the selected machine."
@@ -26650,6 +26693,7 @@ function AgentChatPaneContent({
             attachmentDraftIds={attachmentDraftIds}
             annotationHandlers={draftAnnotationHandlers}
             composerMachineBinding={composerMachineBinding}
+            holdFilesOnDevice={holdCloudFilesOnDevice}
             composerMachineLabel={launchRunsOnAdeCloud ? ADE_CLOUD_NAME : null}
             machineChipAction={machineChipAction}
             laneMove={laneMoveSource}

@@ -107,4 +107,67 @@ describe("ADE Cloud launch files from another machine", () => {
       if (file.here != null) expect(fs.readFileSync(abs(file.at), "utf8")).toBe(file.here);
     }
   });
+
+  it("materializes held device bytes, local snapshots, and per-attachment remote images even on a local tab", async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "cloud-launch-sources-"));
+    roots.push(root);
+    const dir = path.join(root, "copies");
+    const localOriginal = path.join(root, "spec.md");
+    fs.writeFileSync(localOriginal, "# original spec");
+
+    const heldPath = "ade-held:abc123/pasted-prompt.txt";
+    const winPastedPath = "C:\\Users\\arul2\\Documents\\Programming\\ADE\\.ade\\attachments\\pasted.txt";
+    const winDroppedPath = "C:\\Users\\arul2\\Documents\\Programming\\ADE\\.ade\\attachments\\spec.md";
+    const winRemoteImage = "C:\\Users\\arul2\\Documents\\Programming\\ADE\\.ade\\attachments\\shot.png";
+
+    const copies = await copyLaunchFilesFromSource({
+      attachments: [
+        { type: "file", path: heldPath, intent: "user_prompt" },
+        { type: "file", path: winPastedPath, intent: "user_prompt" },
+        { type: "file", path: winDroppedPath },
+        { type: "image", path: winRemoteImage },
+      ],
+      dir,
+      attachmentSources: {
+        [heldPath]: { kind: "bytes", data: Buffer.from("long pasted prompt").toString("base64"), filename: "pasted-prompt.txt", mimeType: "text/plain" },
+        [winPastedPath]: { kind: "bytes", data: Buffer.from("pasted while on windows").toString("base64"), filename: "pasted.txt" },
+        [winDroppedPath]: { kind: "local", sourcePath: localOriginal, filename: "spec.md" },
+        [winRemoteImage]: { kind: "remote", targetId: "win-1", projectId: "proj-1", rootPath: "C:\\Users\\arul2\\Documents\\Programming\\ADE" },
+      },
+      // Local tab: no tab-level remote reader.
+      readSourceImage: null,
+      readRemoteImage: async (remote, filePath) => {
+        expect(remote.targetId).toBe("win-1");
+        expect(filePath).toBe(winRemoteImage);
+        return `data:image/png;base64,${Buffer.from("png-from-windows").toString("base64")}`;
+      },
+    });
+
+    expect(fs.readFileSync(copies[heldPath]!, "utf8")).toBe("long pasted prompt");
+    expect(launchFileName(heldPath, copies[heldPath]!)).toBe("pasted-prompt.txt");
+    expect(fs.readFileSync(copies[winPastedPath]!, "utf8")).toBe("pasted while on windows");
+    expect(launchFileName(winPastedPath, copies[winPastedPath]!)).toBe("pasted.txt");
+    // Deleting the original local file after Send must not break the snapshot copy.
+    fs.rmSync(localOriginal);
+    expect(fs.readFileSync(copies[winDroppedPath]!, "utf8")).toBe("# original spec");
+    expect(fs.readFileSync(copies[winRemoteImage]!, "utf8")).toBe("png-from-windows");
+  });
+
+  it("fails fast with a plain sentence for evicted held paths or foreign paths missing on a local tab", async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "cloud-launch-missing-"));
+    roots.push(root);
+    const dir = path.join(root, "copies");
+
+    await expect(copyLaunchFilesFromSource({
+      attachments: [{ type: "file", path: "ade-held:gone/prompt.txt" }],
+      dir,
+      readSourceImage: null,
+    })).rejects.toThrow(/prompt\.txt.*kept on this device.*attach it again/);
+
+    await expect(copyLaunchFilesFromSource({
+      attachments: [{ type: "file", path: "C:\\Users\\arul2\\Documents\\Programming\\ADE\\.ade\\attachments\\missing.txt" }],
+      dir,
+      readSourceImage: null,
+    })).rejects.toThrow(/missing\.txt isn't on this computer/);
+  });
 });

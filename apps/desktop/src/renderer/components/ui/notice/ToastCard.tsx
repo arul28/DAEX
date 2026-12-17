@@ -221,7 +221,38 @@ export function ToastCard({
               {model.message}
             </div>
           ) : null}
-          {model.content ? <div data-ph-mask="" style={{ minWidth: 0 }}>{model.content}</div> : null}
+          {!model.content ? (
+            <>
+              {model.error ? (
+                <div role="alert" style={{ fontSize: 11.5, fontWeight: 500, color: noticeTone("error").text }}>
+                  {model.error}
+                </div>
+              ) : null}
+              {failure.body}
+              <NoticeActions
+                actions={actions}
+                tone={model.tone}
+                size="md"
+                onAfterClick={onAction}
+                style={{ justifyContent: "flex-end", marginTop: 3 }}
+              />
+            </>
+          ) : null}
+        </div>
+      </div>
+      {model.content ? (
+        <div
+          style={{
+            minWidth: 0,
+            marginTop: 8,
+            paddingTop: 6,
+            borderTop: "1px solid color-mix(in srgb, var(--color-fg) 7%, transparent)",
+            display: "flex",
+            flexDirection: "column",
+            gap: 5,
+          }}
+        >
+          <div data-ph-mask="" style={{ minWidth: 0 }}>{model.content}</div>
           {model.error ? (
             <div role="alert" style={{ fontSize: 11.5, fontWeight: 500, color: noticeTone("error").text }}>
               {model.error}
@@ -233,10 +264,10 @@ export function ToastCard({
             tone={model.tone}
             size="md"
             onAfterClick={onAction}
-            style={{ justifyContent: "flex-end", marginTop: 3 }}
+            style={{ justifyContent: "flex-end", marginTop: 2 }}
           />
         </div>
-      </div>
+      ) : null}
     </div>
   );
 }

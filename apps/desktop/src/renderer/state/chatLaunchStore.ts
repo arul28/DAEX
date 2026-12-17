@@ -153,6 +153,8 @@ export type ChatLaunchCliParams = Omit<WorkPtyLaunchArgs, "laneId" | "pin" | "di
 export type ChatLaunchLocalRecord = {
   args: ChatLaunchArgs;
   pin: OpenProjectBinding | null;
+  /** The machine that staged the draft's attachments, when different from `pin` (e.g. DAEX Cloud). */
+  attachmentOwner?: OpenProjectBinding | null;
   draftSnapshot: DraftLaunchSnapshot | null;
   cli: ChatLaunchCliParams | null;
   /** The new-chat box's mark at Send; a late CLI start does not take the screen after a new draft. */

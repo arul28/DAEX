@@ -182,7 +182,7 @@ import type {
   CloudKeptLaneRestorePreviewArgs,
   CloudKeptLaneRestoreRecord,
 } from "../shared/cloudKeptLaneRestore";
-import type { CloudLaneLaunchCallRequest, CloudLaneLaunchCallResult, CloudLaneLaunchMethod } from "../shared/cloudLaneLaunch";
+import type { CloudLaneLaunchAttachmentSource, CloudLaneLaunchCallRequest, CloudLaneLaunchCallResult, CloudLaneLaunchMethod } from "../shared/cloudLaneLaunch";
 import { normalizeGitRemoteIdentity } from "../shared/crossMachineHandoff";
 import {
   APP_CONTROL_FRAME_ALL_LANES,
@@ -3613,8 +3613,14 @@ async function callCloudLaneLaunch(
   method: CloudLaneLaunchMethod,
   args: unknown,
   source?: CloudLaneLaunchCallRequest["source"],
+  attachmentSources?: Record<string, CloudLaneLaunchAttachmentSource> | null,
 ): Promise<CloudLaneLaunchCallResult> {
-  const request: CloudLaneLaunchCallRequest = { method, args, ...(source !== undefined ? { source } : {}) };
+  const request: CloudLaneLaunchCallRequest = {
+    method,
+    args,
+    ...(source !== undefined ? { source } : {}),
+    ...(attachmentSources ? { attachmentSources } : {}),
+  };
   return (await ipcRenderer.invoke(IPC.cloudLaneLaunchCall, request)) as CloudLaneLaunchCallResult;
 }
 
@@ -3638,11 +3644,17 @@ async function callChatLaunchById<T>(
   action: string,
   args: { launchId: string },
   pin: OpenProjectBinding | null | undefined,
+  attachmentSources?: Record<string, CloudLaneLaunchAttachmentSource> | null,
 ): Promise<T> {
   const launchId = typeof args?.launchId === "string" ? args.launchId : "";
   if (!launchId || !runtimeOwnedLaunchIds.has(launchId) || cloudOwnedLaunchIds.has(launchId)) {
-    // A queued message's files are saved on the pin's machine: main fetches the ones not on this computer.
-    const owned = await callCloudLaneLaunch(method, args, method === "queueMessage" ? cloudLaneLaunchSource(pin) : undefined);
+    // A queued message's files are saved on the pin's machine (or held on this device): main materializes them.
+    const owned = await callCloudLaneLaunch(
+      method,
+      args,
+      method === "queueMessage" ? cloudLaneLaunchSource(pin) : undefined,
+      method === "queueMessage" ? attachmentSources : undefined,
+    );
     if (owned.owned) {
       rememberCloudLaunch(owned.result as ChatLaunchSnapshot | null);
       return owned.result as T;
@@ -9708,10 +9720,14 @@ const adeBridge = {
      * app owns it until the computer's brain takes over. The pin (or the tab's
      * project) only names the repository to clone there.
      */
-    start: async (args: ChatLaunchArgs, pin?: OpenProjectBinding | null): Promise<ChatLaunchSnapshot> => {
+    start: async (
+      args: ChatLaunchArgs,
+      pin?: OpenProjectBinding | null,
+      attachmentSources?: Record<string, CloudLaneLaunchAttachmentSource> | null,
+    ): Promise<ChatLaunchSnapshot> => {
       const withPreset = args.chat ? { ...args, chat: { ...args.chat, create: await withPresetSnapshot(args.chat.create) } } : args;
       if (args.cloud) {
-        const started = await callCloudLaneLaunch("start", withPreset, cloudLaneLaunchSource(pin));
+        const started = await callCloudLaneLaunch("start", withPreset, cloudLaneLaunchSource(pin), attachmentSources);
         noteCloudSourceIdentity(pin, started);
         const snapshot = started.result as ChatLaunchSnapshot;
         rememberCloudLaunch(snapshot);
@@ -9751,8 +9767,12 @@ const adeBridge = {
       callChatLaunchById<ChatLaunchSnapshot | null>("retry", "retryLaunch", args, pin),
     startNow: (args: ChatLaunchIdArgs, pin?: OpenProjectBinding | null): Promise<ChatLaunchSnapshot | null> =>
       callChatLaunchById<ChatLaunchSnapshot | null>("startNow", "startLaunchNow", args, pin),
-    queueMessage: (args: ChatLaunchQueueMessageArgs, pin?: OpenProjectBinding | null): Promise<ChatLaunchSnapshot> =>
-      callChatLaunchById<ChatLaunchSnapshot>("queueMessage", "queueLaunchMessage", args, pin),
+    queueMessage: (
+      args: ChatLaunchQueueMessageArgs,
+      pin?: OpenProjectBinding | null,
+      attachmentSources?: Record<string, CloudLaneLaunchAttachmentSource> | null,
+    ): Promise<ChatLaunchSnapshot> =>
+      callChatLaunchById<ChatLaunchSnapshot>("queueMessage", "queueLaunchMessage", args, pin, attachmentSources),
     completeClient: (args: ChatLaunchCompleteClientArgs, pin?: OpenProjectBinding | null): Promise<ChatLaunchSnapshot | null> =>
       callChatLaunchById<ChatLaunchSnapshot | null>("completeClient", "completeLaunchClient", args, pin),
     /**

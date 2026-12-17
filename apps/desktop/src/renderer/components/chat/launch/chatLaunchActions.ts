@@ -36,6 +36,7 @@ import { CLOUD_COMPUTER_SLEEPING_CODE } from "../../../../../../account-director
 import { CLOUD_WAKE_WAIT_MS } from "../../../../shared/adeCloud";
 import { BRAND } from "../../../../shared/brand";
 import type { ChatLaunchLocalRecord } from "../../../state/chatLaunchStore";
+import { resolveCloudLaunchAttachmentSources } from "./cloudLaunchAttachmentSources";
 
 /**
  * Every button a launch surface offers (thread card, slide-out, sidebar) goes
@@ -192,7 +193,18 @@ export function startChatLaunch(
   if (!api) return Promise.resolve(fail(new Error("New-lane launches are not available in this window.")));
   let request: Promise<ChatLaunchSnapshot>;
   try {
-    request = api.start(record.args, requireChatPin(record.pin));
+    const pin = requireChatPin(record.pin);
+    const cloudAttachments = record.args.cloud
+      ? [
+        ...(record.args.attachments ?? []),
+        ...(record.args.chat?.message?.attachments ?? []),
+      ]
+      : [];
+    request = cloudAttachments.length > 0
+      ? resolveCloudLaunchAttachmentSources(cloudAttachments, record.attachmentOwner ?? null).then((attachmentSources) => (
+        attachmentSources ? api.start(record.args, pin, attachmentSources) : api.start(record.args, pin)
+      ))
+      : api.start(record.args, pin);
   } catch (error) {
     return Promise.resolve(fail(error));
   }
@@ -361,6 +373,7 @@ export function queueChatLaunchMessage(
     attachments?: AgentChatFileRef[];
     contextAttachments?: AgentChatContextAttachment[];
   },
+  options: { attachmentOwner?: OpenProjectBinding | null } = {},
 ): Promise<{ issueContextKept: boolean }> {
   const clientSendId = newClientSendId();
   const optimisticId = `local:${clientSendId}`;
@@ -369,7 +382,14 @@ export function queueChatLaunchMessage(
   const send = async (): Promise<{ issueContextKept: boolean }> => {
     await whenHostAccepted(launchId);
     const { id: _id, createdAt: _createdAt, ...fields } = queued;
-    const snapshot = await window.ade.chatLaunch.queueMessage({ launchId, ...fields, clientSendId }, requireChatPin(pinFor(launchId)));
+    const pin = requireChatPin(pinFor(launchId));
+    const isCloudLaunch = getChatLaunchEntry(launchId)?.snapshot.cloud != null;
+    const attachmentSources = isCloudLaunch && fields.attachments?.length
+      ? await resolveCloudLaunchAttachmentSources(fields.attachments, options.attachmentOwner ?? null)
+      : null;
+    const snapshot = attachmentSources
+      ? await window.ade.chatLaunch.queueMessage({ launchId, ...fields, clientSendId }, pin, attachmentSources)
+      : await window.ade.chatLaunch.queueMessage({ launchId, ...fields, clientSendId }, pin);
     // An older host answers an unknown launch with null instead of throwing.
     if (!snapshot) throw new Error(LAUNCH_NOT_FOUND_MESSAGE);
     // The host's copy (its own id) replaces the stand-in.

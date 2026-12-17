@@ -19,6 +19,8 @@ import { useAppearanceStore } from "../../state/appearanceStore";
 import { plainErrorText } from "../../lib/plainError";
 import { BRAND } from "../../../shared/brand";
 import { readAttachmentImageDataUrl } from "../../lib/attachmentImage";
+import { base64ToBytes } from "../../lib/base64";
+import { hydrateHeldAttachment, isHeldAttachmentPath } from "./heldChatAttachments";
 import type { ChatAttachmentAnnotateCallbacks } from "./chatAttachmentAnnotationTypes";
 import type { ImageAnnotatorSaveResult } from "./ImageAnnotator";
 
@@ -29,6 +31,13 @@ import type { ImageAnnotatorSaveResult } from "./ImageAnnotator";
 const ImageAnnotator = lazy(() => import("./ImageAnnotator").then((module) => ({ default: module.ImageAnnotator })));
 
 const IMAGE_PATH_PATTERN = /\.(png|jpe?g|gif|webp|bmp|avif)$/i;
+const HELD_TEXT_PATH_PATTERN = /\.(txt|md|markdown|json|jsonl|csv|tsv|log|xml|yaml|yml|toml|ini|env|sh|bash|zsh|ps1|bat|js|jsx|ts|tsx|mjs|cjs|py|rb|go|rs|java|kt|swift|c|cc|cpp|h|hpp|cs|php|html|css|scss|sql|graphql|diff|patch)$/i;
+
+function isHeldTextPreviewable(filename: string, mimeType: string | null): boolean {
+  const mime = mimeType?.trim().toLowerCase() ?? "";
+  if (mime.startsWith("text/") || mime === "application/json" || mime === "application/xml") return true;
+  return HELD_TEXT_PATH_PATTERN.test(filename);
+}
 
 /** `shot.jpg` → `shot.png`: the annotator always writes a PNG. */
 function annotatedFilename(title: string): string {
@@ -41,6 +50,8 @@ function annotatedFilename(title: string): string {
 type ResolveState =
   | { status: "loading" }
   | { status: "ready"; target: AttachmentViewerTarget }
+  | { status: "held-image"; dataUrl: string }
+  | { status: "held-text"; text: string }
   | { status: "error"; message: string };
 
 /**
@@ -116,6 +127,30 @@ export function ChatAttachmentPreviewModal({
 
   useEffect(() => {
     let cancelled = false;
+    if (isHeldAttachmentPath(attachmentPath)) {
+      setState({ status: "loading" });
+      void hydrateHeldAttachment(attachmentPath).then((entry) => {
+        if (cancelled) return;
+        if (!entry) {
+          setState({ status: "error", message: "This file is kept on this device until you send, and its bytes are no longer available. Remove it and attach it again." });
+          return;
+        }
+        const mime = entry.mimeType?.trim().toLowerCase() ?? "";
+        if (mime.startsWith("image/") || IMAGE_PATH_PATTERN.test(entry.filename)) {
+          setState({ status: "held-image", dataUrl: `data:${entry.mimeType || "image/png"};base64,${entry.data}` });
+          return;
+        }
+        if (isHeldTextPreviewable(entry.filename, entry.mimeType)) {
+          const text = new TextDecoder("utf-8", { fatal: false }).decode(base64ToBytes(entry.data));
+          setState({ status: "held-text", text });
+          return;
+        }
+        setState({ status: "error", message: "This file is kept on this device until you send and will be uploaded when you press Send." });
+      });
+      return () => {
+        cancelled = true;
+      };
+    }
     if (personalChat) {
       setState({ status: "error", message: "This attachment can't be previewed in this chat." });
       return undefined;
@@ -352,6 +387,18 @@ export function ChatAttachmentPreviewModal({
             </div>
           ) : state.status === "loading" ? (
             <Centered>Opening {title}…</Centered>
+          ) : state.status === "held-image" ? (
+            <div className="flex h-full items-center justify-center p-4">
+              <img
+                src={state.dataUrl}
+                alt={title}
+                className="max-h-full max-w-full rounded object-contain"
+              />
+            </div>
+          ) : state.status === "held-text" ? (
+            <pre className="h-full w-full overflow-auto whitespace-pre-wrap break-words p-4 font-mono text-[12px] leading-relaxed text-fg/85">
+              {state.text}
+            </pre>
           ) : state.status === "error" ? (
             fallbackImageDataUrl ? (
               <div className="flex h-full items-center justify-center p-4">

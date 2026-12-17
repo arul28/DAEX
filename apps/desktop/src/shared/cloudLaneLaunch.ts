@@ -426,6 +426,20 @@ export type CloudLaneLaunchMethod =
   | "queueMessage"
   | "completeClient";
 
+/**
+ * Where a cloud launch attachment's bytes come from, keyed by `attachment.path`
+ * on `CloudLaneLaunchCallRequest`:
+ * - `bytes`: held on this device (`ade-held:`) or pasted in this window.
+ * - `local`: a real file on THIS computer's disk (even if the draft staged a
+ *   copy on another machine).
+ * - `remote`: the exact remote machine that holds this file (even when the tab
+ *   itself is local on this computer).
+ */
+export type CloudLaneLaunchAttachmentSource =
+  | { kind: "bytes"; data: string; filename: string; mimeType?: string | null }
+  | { kind: "local"; sourcePath: string; filename?: string }
+  | { kind: "remote"; targetId: string; projectId: string; rootPath: string };
+
 export type CloudLaneLaunchCallRequest = {
   method: CloudLaneLaunchMethod;
   args?: unknown;
@@ -443,6 +457,8 @@ export type CloudLaneLaunchCallRequest = {
      */
     remote?: { targetId: string; projectId: string; rootPath?: string } | null;
   } | null;
+  /** Per-attachment source hints for `start` and `queueMessage`, keyed by `attachment.path`. */
+  attachmentSources?: Record<string, CloudLaneLaunchAttachmentSource> | null;
 };
 
 /**

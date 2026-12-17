@@ -313,7 +313,7 @@ export const CloudLaneJobCard = React.memo(function CloudLaneJobCard({
               trailing={<StageTime stage={stage} />}
             />
             {(stage.status === "failed" || stage.status === "warning") && stage.error ? (
-              <StageErrorCallout error={stage.error} className={metaSize} />
+              <StageErrorCallout error={stage.error} compact={compact} className={metaSize} />
             ) : null}
           </li>
         ))}

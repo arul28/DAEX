@@ -118,15 +118,15 @@ const LaunchRow = React.memo(function LaunchRow({ launch }: { launch: ChatLaunch
     <li
       data-testid="chat-launch-row"
       data-launch-id={launch.launchId}
-      className={cn("px-3 py-2.5 transition-colors", expanded ? "bg-fg/[0.025]" : "hover:bg-fg/[0.03]")}
+      className={cn("py-2 first:pt-0.5 last:pb-0.5 transition-colors", expanded ? "" : "rounded-md px-1 hover:bg-fg/[0.03]")}
     >
       <button
         type="button"
         onClick={() => setExpanded((value) => !value)}
         aria-expanded={expanded}
-        className="flex w-full min-w-0 flex-col gap-1.5 text-left"
+        className="flex w-full min-w-0 flex-col gap-1 text-left"
       >
-        <span className="flex w-full min-w-0 items-start gap-2.5">
+        <span className="flex w-full min-w-0 items-start gap-2">
           <span className="relative shrink-0" aria-hidden>
             {cloudRunning ? (
               // The ADE Cloud tile while its computer is made (LaneSetupCard).
@@ -146,7 +146,7 @@ const LaunchRow = React.memo(function LaunchRow({ launch }: { launch: ChatLaunch
               )}
             </span>
           </span>
-          <span className="line-clamp-2 min-w-0 flex-1 text-[12.5px] font-medium leading-snug text-fg" title={launch.title || launch.prompt.text}>
+          <span className="line-clamp-2 min-w-0 flex-1 text-[12px] font-medium leading-snug text-fg" title={launch.title || launch.prompt.text}>
             {launch.title || launch.prompt.text}
           </span>
           <span className="shrink-0 rounded-full border border-fg/[0.09] bg-fg/[0.04] px-1.5 py-px text-[10px] text-muted-fg">
@@ -159,9 +159,9 @@ const LaunchRow = React.memo(function LaunchRow({ launch }: { launch: ChatLaunch
             className={cn("mt-1 shrink-0 self-start text-muted-fg/70 transition-transform duration-150", expanded && "rotate-90")}
           />
         </span>
-        <span className="flex w-full min-w-0 items-start gap-2 pl-[32px] text-[11px]">
+        <span className="flex w-full min-w-0 items-center gap-1.5 pl-[30px] text-[11px]">
           <span
-            className="line-clamp-2 min-w-0 flex-1 leading-snug"
+            className="min-w-0 truncate leading-snug"
             style={{ color: failed || succeeded ? noticeTone(tone).text : "var(--color-muted-fg)" }}
             data-testid="chat-launch-row-status"
           >
@@ -173,13 +173,15 @@ const LaunchRow = React.memo(function LaunchRow({ launch }: { launch: ChatLaunch
               </>
             ) : statusLine}
           </span>
+          <span className="shrink-0 text-fg/25" aria-hidden>·</span>
+          <span className="flex min-w-0 shrink items-center gap-1 text-muted-fg" title={launch.laneName}>
+            <LaneIcon size={10} className="shrink-0" style={{ color: noticeTone("accent").text }} />
+            <span className="min-w-0 truncate">{launch.laneName}</span>
+          </span>
+          <span className="ml-auto" aria-hidden />
           <LaunchElapsed launch={launch} />
         </span>
-        <span className="flex min-w-0 items-center gap-1 pl-[32px] text-[11px] text-muted-fg" title={launch.laneName}>
-          <LaneIcon size={10} style={{ color: noticeTone("accent").text }} />
-          <span className="min-w-0 truncate">{launch.laneName}</span>
-        </span>
-        <span className="block w-full pl-[32px]" title={`${done} of ${total} steps`}>
+        <span className="block w-full pl-[30px] pt-0.5" title={`${done} of ${total} steps`}>
           <LaunchProgressRail stages={launch.stages} cloud={launch.cloud != null} />
         </span>
       </button>
@@ -193,7 +195,7 @@ const LaunchRow = React.memo(function LaunchRow({ launch }: { launch: ChatLaunch
             transition={{ duration: 0.18, ease: STANDARD_EASE }}
             className="overflow-hidden"
           >
-            <div className="ml-[32px] mt-2.5 rounded-lg border border-fg/[0.07] bg-fg/[0.03] px-2.5 pt-0.5 pb-1">
+            <div className="mt-2 border-t border-fg/[0.06] pt-1.5">
               <LaneSetupCard snapshot={launch} variant="compact" showTitle={false} onOpen={open} />
             </div>
           </motion.div>
@@ -242,6 +244,8 @@ export function ChatLaunchesSlideOut() {
             ))}
           </ul>
         ),
+        // Each launch row carries its own error detail, Copy details, Retry and Cancel.
+        report: false,
         closeLabel: "Dismiss launches",
         closeTitle: "Dismiss",
       }}

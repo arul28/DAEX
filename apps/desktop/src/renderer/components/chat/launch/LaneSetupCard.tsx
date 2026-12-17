@@ -329,6 +329,7 @@ const StageRow = React.memo(function StageRow({
       {(stage.status === "failed" || stage.status === "warning") && stage.error ? (
         <StageErrorCallout
           error={launchErrorText(stage.error)}
+          compact={compact}
           className={compact ? "text-[10.5px]" : "text-[length:calc(var(--chat-font-size)*11/14)]"}
         />
       ) : null}
@@ -432,6 +433,7 @@ export function LaneSetupCard({
   const reduceMotion = useReducedMotion();
   const hostReady = useChatLaunchHostReady(snapshot.launchId);
   const [detailsOpen, setDetailsOpen] = useState(false);
+  const [showPendingInCompact, setShowPendingInCompact] = useState(false);
   const [busy, setBusy] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
@@ -543,6 +545,16 @@ export function LaneSetupCard({
   const signIn = snapshot.phase === "running" ? snapshot.cloud?.signIn ?? null : null;
   const textSize = compact ? "text-[11.5px]" : "text-[length:calc(var(--chat-font-size)*12/14)]";
   const metaSize = compact ? "text-[10.5px]" : "text-[length:calc(var(--chat-font-size)*11/14)]";
+  // In compact failure panels (the corner slide-out), collapse untouched trailing
+  // pending stages by default so the failed step, its error and Retry/Cancel stay
+  // immediately visible without scrolling.
+  const canFoldPending = compact && failed && !refused;
+  const hiddenPendingCount = canFoldPending && !showPendingInCompact
+    ? snapshot.stages.filter((stage) => stage.status === "pending").length
+    : 0;
+  const visibleStages = hiddenPendingCount > 0
+    ? snapshot.stages.filter((stage) => stage.status !== "pending")
+    : snapshot.stages;
   const showActions = hasDetails || (envStage?.steps?.length ?? 0) > 0 || Boolean(onOpen) || Boolean(approvalUrl)
     || actions.startNow || actions.retry || actions.startAnyway || actions.delete || actions.cancel;
 
@@ -569,28 +581,50 @@ export function LaneSetupCard({
 
       {refused ? (
         <div data-testid="lane-setup-refusal" className="mt-2">
-          <StageErrorCallout error={snapshot.error?.trim() || `${BRAND.NAME} couldn't start this launch.`} className={metaSize} />
+          <StageErrorCallout error={snapshot.error?.trim() || `${BRAND.NAME} couldn't start this launch.`} compact={compact} className={metaSize} />
         </div>
       ) : (
-        <ul className="divide-y divide-fg/[0.045]" aria-label="Lane setup stages">
-          {snapshot.stages.map((stage) => (
-            <StageRow
-              key={stage.id}
-              stage={stage}
-              kind={snapshot.kind}
-              templateName={snapshot.templateName}
-              compact={compact}
-              showSteps={showEnvSteps}
-              cloud={cloudLaunch}
-            />
-          ))}
-        </ul>
+        <>
+          <ul className="divide-y divide-fg/[0.045]" aria-label="Lane setup stages">
+            {visibleStages.map((stage) => (
+              <StageRow
+                key={stage.id}
+                stage={stage}
+                kind={snapshot.kind}
+                templateName={snapshot.templateName}
+                compact={compact}
+                showSteps={showEnvSteps}
+                cloud={cloudLaunch}
+              />
+            ))}
+          </ul>
+          {canFoldPending && snapshot.stages.some((stage) => stage.status === "pending") ? (
+            <button
+              type="button"
+              onClick={() => setShowPendingInCompact((open) => !open)}
+              className={cn(
+                "mt-0.5 inline-flex items-center gap-1 rounded px-1 py-0.5 text-fg/40 transition-colors hover:bg-fg/[0.04] hover:text-fg/70",
+                metaSize,
+              )}
+            >
+              <CaretRight
+                size={9}
+                weight="bold"
+                aria-hidden
+                className={cn("transition-transform duration-150", showPendingInCompact && "rotate-90")}
+              />
+              {showPendingInCompact
+                ? "Hide remaining steps"
+                : `${hiddenPendingCount} remaining ${hiddenPendingCount === 1 ? "step" : "steps"}`}
+            </button>
+          ) : null}
+        </>
       )}
 
       {failed && !refused && snapshot.error?.trim() && !snapshot.stages.some((stage) => stage.status === "failed") ? (
         // A failure no row holds (a cloud launch the server ended in its sign-in step): its sentence under the rows.
         <div data-testid="lane-setup-failure" className="mt-1.5">
-          <StageErrorCallout error={launchErrorText(snapshot.error)} className={metaSize} />
+          <StageErrorCallout error={launchErrorText(snapshot.error)} compact={compact} className={metaSize} />
         </div>
       ) : null}
 

@@ -5020,7 +5020,10 @@ function AgentChatComposerImpl({
         return;
       }
       rememberPreviewUrl(tempPath, localPreview);
-      if (!heldPath) rememberAttachmentMachine(tempPath, attachmentApiPin);
+      if (!heldPath) {
+        rememberDraftAttachmentSource(tempPath, { kind: "bytes", data: image.data, filename });
+        rememberAttachmentMachine(tempPath, attachmentApiPin);
+      }
       onAddAttachment({ path: tempPath, type: inferAttachmentType(tempPath, image.mimeType) });
       queueAttachmentChip(tempPath, pendingChipPlacement);
       dropPendingImageAttachment(pendingImage.id);
