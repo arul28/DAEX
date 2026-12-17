@@ -376,3 +376,201 @@ enum HubLayoutStore {
     ADESharedContainer.defaults.set(data, forKey: defaultsKey(connectionKey))
   }
 }
+
+// MARK: - Background card rebuild
+
+struct HubBuildComputer {
+  let accountKey: String?
+  let name: String
+  let reachable: Bool
+}
+
+struct HubCardResult {
+  let merge: HubFleetMerge
+  let presentations: [HubProjectPresentation]
+  let pass: HubAccountCardPass?
+  let identities: [String: String]
+  let sections: [HubLocalSectionModel]
+  let hidden: [HubHiddenEntry]
+}
+
+struct HubCardBuild {
+  let focusedRosters: [(project: MobileProjectSummary, roster: RemoteRosterProject?)]
+  let states: [(active: Bool, switching: Bool)]
+  let machines: [MachineFleet.Machine]
+  let focusedKey: String?
+  let computers: [String: HubBuildComputer]
+  let governsHub: Bool
+  let live: [AccountProject]
+  let removed: [AccountProject]
+  let merged: [String: String]
+  let display: [String: AccountProjectDisplay]
+  let directory: [AccountMachine]
+  let hidden: Set<String>
+  let hasOwnComputer: Bool
+
+  func build() -> HubCardResult? {
+    guard !Task.isCancelled else { return nil }
+    // Only machines that are connected (the user's set or the open project's):
+    // a disconnected machine's last roster would keep its projects on the hub
+    // (and hide the no-machine state).
+    // Signed in, the account decides which folders are one project.
+    let resolver: HubAccountResolver? = governsHub
+      ? hubAccountResolver(
+          live: live,
+          removed: removed,
+          merged: merged,
+          accountMachineKey: { computers[$0]?.accountKey }
+        )
+      : nil
+    let merge = hubMergeFleetRosters(
+      focused: focusedRosters,
+      // An asleep ADE Cloud computer lists its saved work too, also when this
+      // phone never connected to it, when no other computer is connected, and
+      // when it was paired for a project that is no longer open.
+      machines: machines
+        .map(hubMachineWithListedWork),
+      resolver: resolver,
+      focusedMachineKey: focusedKey
+    )
+    guard !Task.isCancelled else { return nil }
+    var nextPresentations = zip(focusedRosters, states).map { entry, state in
+      buildHubProjectPresentation(
+        project: entry.project,
+        roster: merge.mergedRosters[entry.project.id] ?? entry.roster,
+        isActive: state.active,
+        isSwitching: state.switching
+      )
+    }
+    nextPresentations += merge.extraProjects.map { extra in
+      buildHubProjectPresentation(
+        project: extra.summary,
+        roster: extra.roster,
+        isActive: false,
+        isSwitching: false
+      )
+    }
+
+    // The account list: match each card to its account project, hide cards of
+    // removed projects, and add a card for every project no machine shows.
+    var accountPass: HubAccountCardPass?
+    var local: [HubProjectPresentation] = []
+    var hiddenMatched: [HubHiddenEntry] = []
+    var holdersByCard: [String: [(key: String, name: String)]] = [:]
+    // Owner first, then folded copies. Extra cards have synthetic ids, so
+    // use the owner's checkout id for both legacy and stable hide keys.
+    func folderHiddenKeys(_ cardId: String) -> Set<String> {
+      var matches = Set<String>()
+      var seen = Set<String>()
+      func visit(_ phone: String?, _ checkout: String) {
+        let computer = phone.flatMap { computers[$0] }
+        let key = computer?.accountKey ?? phone ?? "focused"
+        if let computer, computer.reachable, seen.insert(key).inserted {
+          holdersByCard[cardId, default: []].append((key, computer.name))
+        }
+        guard !hidden.isEmpty else { return }
+        let stable = hubHiddenFolderKey(computerKey: phone ?? key, projectId: checkout)
+        if hidden.contains(stable) { matches.insert(stable) }
+        if key != phone {
+          let legacy = hubHiddenFolderKey(computerKey: key, projectId: checkout)
+          if hidden.contains(legacy) { matches.insert(legacy) }
+        }
+      }
+      let owner = merge.projectOwners[cardId]
+      visit(owner?.machineKey ?? focusedKey, owner?.project.id ?? cardId)
+      for copy in merge.projectLocations[cardId] ?? [] { visit(copy.machineKey, copy.project.id) }
+      return matches
+    }
+    let cards = hubAccountJoinCards(
+      focused: focusedRosters,
+      merge: merge,
+      focusedAccountKey: focusedKey.flatMap { computers[$0]?.accountKey },
+      accountMachineKey: { computers[$0]?.accountKey }
+    )
+    // Each card's GitHub `owner/name`: the folder's own, else its roster's
+    // origin (a card from another computer's roster has only that).
+    var identities: [String: String] = [:]
+    for card in cards { if let identity = card.gitHubIdentity { identities[card.cardId] = identity } }
+    for presentation in nextPresentations {
+      if let slug = presentation.project.hubRepositorySlug { identities[presentation.project.id] = slug }
+    }
+    guard !Task.isCancelled else { return nil }
+    if governsHub {
+      // The account list is the one source of the main list: one card per
+      // project, whatever the machines show. Folders that are no account
+      // project go to "Only on <computer>".
+      let pass = hubAccountCardPass(
+        presentations: nextPresentations,
+        cards: cards,
+        live: live,
+        removed: removed,
+        merged: merged,
+        display: display,
+        machines: directory,
+        hiddenOnPhone: hidden,
+        hasOwnComputer: hasOwnComputer
+      )
+      nextPresentations = pass.presentations
+      accountPass = pass
+      for project in live where hidden.contains(hubHiddenAccountKey(project.id)) {
+        hiddenMatched.append(HubHiddenEntry(key: hubHiddenAccountKey(project.id), name: project.name, computerKey: nil))
+      }
+      for presentation in pass.localPresentations {
+        // A throwaway folder in a temp location is no project anyone returns to.
+        if hubIsSystemTempPath(presentation.project.rootPath) { continue }
+        let keys = folderHiddenKeys(presentation.project.id)
+        if let key = keys.sorted().first {
+          // Listed while any computer that holds it is reachable, as the
+          // "Only on" row is.
+          if let computer = holdersByCard[presentation.project.id]?.first {
+            hiddenMatched.append(HubHiddenEntry(key: key, name: "\(presentation.project.displayName) on \(computer.name)", computerKey: computer.key, keys: keys))
+          }
+        } else {
+          local.append(presentation)
+        }
+      }
+    } else {
+      // The machine-only Hub (signed out, or an older server): every folder
+      // is a card, less the ones removed from this list.
+      nextPresentations = nextPresentations.filter { presentation in
+        let keys = folderHiddenKeys(presentation.project.id)
+        guard let key = keys.sorted().first else { return true }
+        hiddenMatched.append(HubHiddenEntry(key: key, name: presentation.project.displayName, computerKey: nil, keys: keys))
+        return false
+      }
+    }
+
+    /// "Only on <computers>": the folders that are no account project, grouped
+    /// by the reachable computers that hold them. The fleet merge folds one
+    /// repository (or folder name) on two computers into one card, so that
+    /// card goes under both names, never under one. A folder shows while any
+    /// computer that holds it is reachable.
+    func hubLocalSections(_ local: [HubProjectPresentation]) -> [HubLocalSectionModel] {
+      var byComputer: [String: (name: String, presentations: [HubProjectPresentation])] = [:]
+      for presentation in local {
+        var holders = holdersByCard[presentation.project.id] ?? []
+        guard !holders.isEmpty else { continue }
+        holders.sort { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+        let key = holders.map(\.key).joined(separator: "+")
+        byComputer[key, default: (hubRemovalNames(holders.map(\.name)), [])].presentations.append(presentation)
+      }
+      return byComputer
+        .map { key, entry in
+          HubLocalSectionModel(
+            computerKey: key,
+            computerName: entry.name,
+            presentations: entry.presentations.sorted {
+              $0.project.displayName.localizedCaseInsensitiveCompare($1.project.displayName) == .orderedAscending
+            }
+          )
+        }
+        .sorted { $0.computerName.localizedCaseInsensitiveCompare($1.computerName) == .orderedAscending }
+    }
+
+    hiddenMatched.sort { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+    return HubCardResult(
+      merge: merge, presentations: nextPresentations, pass: accountPass,
+      identities: identities, sections: hubLocalSections(local), hidden: hiddenMatched
+    )
+  }
+}

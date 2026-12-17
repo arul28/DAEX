@@ -139,31 +139,26 @@ extension HubScreen {
     return hubCardComputer(phoneKey: focused, project: project)
   }
 
-  /// "Only on <computers>": the folders that are no account project, grouped
-  /// by the reachable computers that hold them. The fleet merge folds one
-  /// repository (or folder name) on two computers into one card, so that
-  /// card goes under both names, never under one. A folder shows while any
-  /// computer that holds it is reachable.
-  func hubLocalSections(_ local: [HubProjectPresentation], merge: HubFleetMerge) -> [HubLocalSectionModel] {
-    var byComputer: [String: (name: String, presentations: [HubProjectPresentation])] = [:]
-    for presentation in local {
-      var holders = reachableHolders(presentation.project.id, merge: merge).map { (key: $0.key, name: $0.name) }
-      guard !holders.isEmpty else { continue }
-      holders.sort { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
-      let key = holders.map(\.key).joined(separator: "+")
-      byComputer[key, default: (hubRemovalNames(holders.map(\.name)), [])].presentations.append(presentation)
+  /// Match the first directory row for a device, as machine(forFleetKey:)
+  /// does. Address, site and name fallbacks have no account identity.
+  func hubComputerIndex(keys: Set<String>, directory: [AccountMachine]) -> [String: HubBuildComputer] {
+    var byDevice: [String: AccountMachine] = [:]
+    for machine in directory {
+      guard let id = machine.deviceId?.folding(options: .caseInsensitive, locale: nil),
+            byDevice[id] == nil else { continue }
+      byDevice[id] = machine
     }
-    return byComputer
-      .map { key, entry in
-        HubLocalSectionModel(
-          computerKey: key,
-          computerName: entry.name,
-          presentations: entry.presentations.sorted {
-            $0.project.displayName.localizedCaseInsensitiveCompare($1.project.displayName) == .orderedAscending
-          }
-        )
+    var index: [String: HubBuildComputer] = [:]
+    for key in keys {
+      let machine = HiddenMachineStore.identity(fromFleetKey: key).flatMap {
+        byDevice[$0.folding(options: .caseInsensitive, locale: nil)]
       }
-      .sorted { $0.computerName.localizedCaseInsensitiveCompare($1.computerName) == .orderedAscending }
+      let name = machine?.displayName
+        ?? (key == syncService.focusedMachineKey ? syncService.focusedMachineDisplayName : machineFleet.machine(for: key)?.name)
+        ?? "Another computer"
+      index[key] = HubBuildComputer(accountKey: machine?.machineKey, name: name, reachable: syncService.startOnIsLive(key))
+    }
+    return index
   }
 
   /// The reachable computers that hold a card's folder: its owner first,

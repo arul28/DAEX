@@ -151,10 +151,10 @@ final class WorkChatTranscriptHeightCache {
   /// that simply stays in the transcript kept one entry per revision it was
   /// ever measured at — the cache grew for the whole session. An entry
   /// survives only while its row is still present AND still at that revision.
-  func prune(keeping live: [String: Int], contentRevision: Int) {
+  func prune(keeping live: [String: WorkChatTranscriptRow], contentRevision: Int) {
     guard heights.count > 4096 else { return }
     heights = heights.filter { key, _ in
-      guard let rowRevision = live[key.rowId] else { return false }
+      guard let rowRevision = live[key.rowId]?.revision else { return false }
       return WorkChatTranscriptHeightKey(
         rowId: key.rowId,
         width: key.width,
@@ -417,9 +417,7 @@ struct WorkChatTranscriptCollectionView: UIViewControllerRepresentable {
     controller.onViewportChange = onViewportChange
     controller.onRowsApplied = onRowsApplied
     controller.setContentInsets(top: topInset, bottom: bottomInset)
-    Self.isApplyingRows = true
-    defer { Self.isApplyingRows = false }
-    controller.apply(
+    controller.enqueue(
       rows: rows,
       contentRevision: contentRevision,
       interactionRevision: interactionRevision
@@ -619,6 +617,8 @@ final class WorkChatTranscriptController: UIViewController {
   }
 
   func teardown() {
+    pendingRows = nil
+    lastRows = []
     settleWorkItem?.cancel()
     settleWorkItem = nil
     heightCache.removeAll()
@@ -789,35 +789,74 @@ final class WorkChatTranscriptController: UIViewController {
 
   // MARK: Snapshot
 
+  private var pendingRows: (rows: [WorkChatTranscriptRow], content: Int, interaction: Int)?
+  private var lastRows: [WorkChatTranscriptRow] = []
+
+  func enqueue(rows: [WorkChatTranscriptRow], contentRevision: Int, interactionRevision: Int) {
+    guard isViewLoaded else { return }
+    // First paint establishes geometry synchronously. After that, consume the
+    // latest complete frame once per burst, including a return to the old frame.
+    guard hasAppliedFirstNonEmptySnapshot else {
+      apply(rows: rows, contentRevision: contentRevision, interactionRevision: interactionRevision)
+      return
+    }
+    let scheduled = pendingRows != nil
+    pendingRows = (rows, contentRevision, interactionRevision)
+    guard !scheduled else { return }
+    DispatchQueue.main.async { [weak self] in
+      guard let self, let pending = self.pendingRows else { return }
+      self.pendingRows = nil
+      self.apply(rows: pending.rows, contentRevision: pending.content, interactionRevision: pending.interaction)
+    }
+  }
+
   func apply(
     rows incoming: [WorkChatTranscriptRow],
     contentRevision revision: Int,
     interactionRevision nextInteractionRevision: Int = 0
   ) {
     guard isViewLoaded else { return }
+    let revisionChanged = revision != contentRevision
+    let interactionChanged = nextInteractionRevision != interactionRevision
+    // Array equality short-circuits shared storage. Fresh arrays require
+    // checking every row revision: even a middle row can change independently.
+    if !revisionChanged, !interactionChanged, unresolvedRowIds.isEmpty, incoming == lastRows { return }
+    WorkChatTranscriptCollectionView.isApplyingRows = true
+    defer { WorkChatTranscriptCollectionView.isApplyingRows = false }
     let diagnosticsStart = CACurrentMediaTime()
     defer { ScrollDiagnostics.shared.record(.transcriptApply, since: diagnosticsStart) }
-    // Both `Dictionary(uniqueKeysWithValues:)` below and the diffable snapshot
-    // trap on a repeated id, and one split assistant message mints row ids by
-    // string concatenation (`<entryId>-<blockId>`), so uniqueness is a property
-    // of the producer rather than a guarantee. A duplicate is a rendering bug
-    // worth fixing at the source; it is never worth crashing the transcript.
-    var seenRowIds = Set<String>()
-    seenRowIds.reserveCapacity(incoming.count)
-    let rows = incoming.filter { seenRowIds.insert($0.id).inserted }
-    let nextIds = rows.map(\.id)
-    let revisionChanged = revision != contentRevision
-    let changedRowIds: [String] = rows.compactMap { row in
-      guard let previous = rowsById[row.id] else { return nil }
-      return previous.revision == row.revision ? nil : row.id
+    // The producer keeps a permanent gutter at the end. Validate the
+    // entire prefix and suffix before mutating anything, including uniqueness
+    // against old ids and within the inserted slice.
+    let gutter = lastRows.last?.kind == .tail ? 1 : 0
+    let insertion = lastRows.count - gutter
+    var incremental = !lastRows.isEmpty && incoming.count >= lastRows.count
+      && incoming.suffix(gutter).elementsEqual(lastRows.suffix(gutter))
+    var changedRows: [WorkChatTranscriptRow] = []
+    if incremental {
+      for index in 0..<insertion {
+        let row = incoming[index]
+        guard row.id == lastRows[index].id else { incremental = false; break }
+        if row != lastRows[index] { changedRows.append(row) }
+      }
     }
-    let orderChanged = nextIds != orderedRowIds
-    let unresolved = unresolvedRowIds.intersection(nextIds)
-    let interactionChanged = nextInteractionRevision != interactionRevision
-    guard orderChanged || revisionChanged || interactionChanged
-      || !changedRowIds.isEmpty || !unresolved.isEmpty else {
-      return
+    var inserted: [String] = []
+    if incremental, incoming.count > lastRows.count {
+      inserted = incoming[insertion..<(incoming.count - gutter)].map(\.id)
+      incremental = Set(inserted).count == inserted.count && inserted.allSatisfy { rowsById[$0] == nil }
     }
+    var rows = incoming
+    if !incremental {
+      // Split messages can collide. Keep the first row before building
+      // either the dictionary or the diffable snapshot.
+      var seen = Set<String>()
+      rows = incoming.filter { seen.insert($0.id).inserted }
+      changedRows = rows.compactMap { row in
+        guard let previous = rowsById[row.id] else { return nil }
+        return previous.revision == row.revision ? nil : row
+      }
+    }
+    let changedRowIds = changedRows.map(\.id)
     layoutWorkDepth += 1
     isApplyingSnapshot = true
     defer {
@@ -833,16 +872,32 @@ final class WorkChatTranscriptController: UIViewController {
 
     contentRevision = revision
     interactionRevision = nextInteractionRevision
-    rowsById = Dictionary(uniqueKeysWithValues: rows.map { ($0.id, $0) })
-    orderedRowIds = nextIds
-    heightCache.prune(
-      keeping: Dictionary(rows.map { ($0.id, $0.revision) }, uniquingKeysWith: { first, _ in first }),
-      contentRevision: revision
-    )
-
-    var snapshot = NSDiffableDataSourceSnapshot<Section, String>()
-    snapshot.appendSections([.main])
-    snapshot.appendItems(nextIds, toSection: .main)
+    var snapshot: NSDiffableDataSourceSnapshot<Section, String>
+    if incremental {
+      snapshot = dataSource.snapshot()
+      for row in changedRows { rowsById[row.id] = row }
+      if !inserted.isEmpty {
+        for row in rows[insertion..<(insertion + inserted.count)] { rowsById[row.id] = row }
+        if gutter == 1 {
+          snapshot.insertItems(inserted, beforeItem: orderedRowIds[insertion])
+        } else {
+          snapshot.appendItems(inserted, toSection: .main)
+        }
+        orderedRowIds.insert(contentsOf: inserted, at: insertion)
+      }
+    } else {
+      rowsById = Dictionary(uniqueKeysWithValues: rows.map { ($0.id, $0) })
+      orderedRowIds = rows.map(\.id)
+      snapshot = NSDiffableDataSourceSnapshot()
+      snapshot.appendSections([.main])
+      snapshot.appendItems(orderedRowIds, toSection: .main)
+    }
+    lastRows = rows
+    if !incremental || revisionChanged || !changedRowIds.isEmpty {
+      heightCache.prune(keeping: rowsById, contentRevision: revision)
+    }
+    let nextIds = orderedRowIds
+    let unresolved = unresolvedRowIds.filter { rowsById[$0] != nil }
     var reconfigure = changedRowIds
     if !unresolved.isEmpty {
       reconfigure.append(contentsOf: unresolved.subtracting(changedRowIds))
@@ -869,8 +924,17 @@ final class WorkChatTranscriptController: UIViewController {
     ScrollDiagnostics.shared.measure(.transcriptSnapshotApply) {
       dataSource.apply(snapshot, animatingDifferences: false)
     }
-    ScrollDiagnostics.shared.measure(.transcriptApplyLayout) {
-      collectionView.layoutIfNeeded()
+    // A settled follower pins from handleLayoutPass after UIKit measures.
+    // First paint, active gestures and reader anchors need geometry now.
+    let deferPin = hasAppliedFirstNonEmptySnapshot && follow.following
+      && !follow.inUserSession && !animatingToLatest
+    if deferPin {
+      followPinNeeded = true
+      collectionView.setNeedsLayout()
+    } else {
+      ScrollDiagnostics.shared.measure(.transcriptApplyLayout) {
+        collectionView.layoutIfNeeded()
+      }
     }
 
     let isFirstContent = !hasAppliedFirstNonEmptySnapshot && !nextIds.isEmpty
@@ -891,7 +955,7 @@ final class WorkChatTranscriptController: UIViewController {
       // Appends while following land at the tail. Everything else the pass
       // moved is below the reader by construction.
       followPinNeeded = true
-      if !animatingToLatest, !follow.inUserSession {
+      if !deferPin, !animatingToLatest, !follow.inUserSession {
         performScrollWrite(
           .pinToBottom(animated: false),
           reason: isFirstContent ? "initial-content" : "content-append"
