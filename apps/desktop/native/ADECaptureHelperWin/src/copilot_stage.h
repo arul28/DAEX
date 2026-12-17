@@ -546,8 +546,20 @@ class Stage {
       Remove([](const Sprite& item) { return item.kind == Sprite::Kind::Effect && item.id == "reply"; });
       Sprite sprite;
       sprite.id = "reply";
-      sprite.frame = Box{static_cast<int>((screen.bounds.left + screen.bounds.right - box.w) / 2),
-                         static_cast<int>(screen.bounds.bottom - 96 * scale) - box.h / 2, box.w, box.h};
+      Box frame{static_cast<int>((screen.bounds.left + screen.bounds.right - box.w) / 2),
+                static_cast<int>(screen.bounds.bottom - 96 * scale) - box.h / 2, box.w, box.h};
+      frame = Inside(frame, screen.bounds, static_cast<int>(std::lround(8 * scale)));
+      for (const auto& existing : sprites_) {
+        if (existing->kind != Sprite::Kind::Annotation) continue;
+        const Box& h = existing->hot;
+        const bool overlaps = frame.x < h.x + h.w && frame.x + frame.w > h.x &&
+                              frame.y < h.y + h.h && frame.y + frame.h > h.y;
+        if (overlaps) {
+          frame.y = h.y - frame.h - static_cast<int>(std::lround(10 * scale));
+          frame = Inside(frame, screen.bounds, static_cast<int>(std::lround(8 * scale)));
+        }
+      }
+      sprite.frame = frame;
       sprite.lifetime = 4;
       sprite.paint = [words, box, scale](Gdiplus::Graphics& g, double) { Pill(g, words, box, Tone::Cyan, scale); };
       Add(std::move(sprite));
@@ -600,7 +612,7 @@ class Stage {
     if (!screen) return;
     const double s = screen->scale;
     const RECT& b = screen->bounds;
-    const double line_w = std::clamp(c.stroke_width, 1.5, 24.0) * s;
+    const double line_w = std::clamp(c.stroke_width, 1.0, 24.0) * s;
     const int pad = static_cast<int>(std::ceil(line_w * 2.0 + 10.0 * s));
     const Box bounds{min_x, min_y, std::max(1, max_x - min_x), std::max(1, max_y - min_y)};
     Box drawn = Grow(bounds, pad);

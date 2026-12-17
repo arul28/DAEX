@@ -199,8 +199,9 @@ void postDrag(HWND hwnd, POINT from, POINT to, int durationMs) {
   postDragPath(hwnd, {from, to}, durationMs);
 }
 
-void postDragPath(HWND hwnd, const std::vector<POINT>& path, int durationMs) {
-  if (path.size() < 2) return;
+void postDragPath(HWND hwnd, const std::vector<POINT>& path, int durationMs, const std::atomic<bool>* running) {
+  if (path.size() < 2 || !IsWindow(hwnd)) return;
+  if (running && !running->load()) return;
   const int duration = std::max(50, std::min(10'000, durationMs));
   POINT c = path.front();
   ScreenToClient(hwnd, &c);
@@ -256,6 +257,7 @@ void postDragPath(HWND hwnd, const std::vector<POINT>& path, int durationMs) {
 
   const DWORD sleepMs = static_cast<DWORD>(std::max(1, duration / std::max(1, static_cast<int>(steps.size()))));
   for (const POINT& pt : steps) {
+    if ((running && !running->load()) || !IsWindow(hwnd)) return;
     POINT s = pt;
     ScreenToClient(hwnd, &s);
     PostMessageW(hwnd, WM_MOUSEMOVE, MK_LBUTTON, MAKELPARAM(s.x, s.y));

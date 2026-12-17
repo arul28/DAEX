@@ -1588,6 +1588,10 @@ export function createMacDesktopService(serviceDeps: MacDesktopServiceDeps): Mac
       observations.forgetLane(laneId);
       frameRings.forgetLane(laneId);
       leases.releaseLane(laneId);
+      driverLifecycle.activeClient()?.cancelLane?.(
+        laneId,
+        `The lane's ${productName} screen is stopping (${reason}).`,
+      );
       let releasedWindows = ownership.windowCount(laneId);
       // The helper quits the app instances this lane launched before the
       // display goes; an app that stays (it asked to save) moved to the main
