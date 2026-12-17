@@ -1722,6 +1722,17 @@ export async function resolveAccountCreatedAt(
   return createdAt;
 }
 
+/**
+ * The same date for a rule on the account's age, or null when Clerk can't be
+ * asked: the fallback can be today's date for an account years old, so a rule
+ * that only new accounts pass waits instead of taking it.
+ */
+export async function readableAccountCreatedAt(...args: Parameters<typeof resolveAccountCreatedAt>): Promise<number | null> {
+  const [env, account] = args;
+  const createdAt = await resolveAccountCreatedAt(...args);
+  return env.CLERK_SECRET_KEY?.trim() && account.account_created_at == null ? null : createdAt;
+}
+
 /** The hours past the plan's that extra hours bill: what earned hours don't cover. */
 export function extraUsedMilli(account: EarnedAccount, liveUsed: number): number {
   return Math.max(0, liveUsed - account.included_milli - earnedDrawMilli(account, liveUsed));

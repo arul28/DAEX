@@ -268,8 +268,8 @@ struct SignInHero: View {
           Label(!PendingInvite.isPromo(heldCode)
             ? "You were invited. Sign up and your invite is added."
             : promoOffer == .closed
-              ? "The code \(heldCode) doesn't work any more. You can still sign up."
-              : "Sign up and your code \(heldCode) is added.", systemImage: "gift.fill")
+              ? "This code has ended. You can still sign in."
+              : "\(heldCode) is added when you sign up.", systemImage: "gift.fill")
             .font(.footnote.weight(.medium))
             .foregroundStyle(ADEColor.accentText)
             .padding(.top, 6)

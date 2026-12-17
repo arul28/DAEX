@@ -46,6 +46,8 @@ export type ToastCardModel = {
   eyebrow?: ReactNode;
   /** Small colour dot before the title (a lane). */
   colorDot?: string;
+  /** One small tag beside a short title (a promo code). */
+  titleTag?: ReactNode;
   chips?: ToastChip[];
   /** Live custom body (a progress list). Rendered under the message. */
   content?: ReactNode;
@@ -183,6 +185,7 @@ export function ToastCard({
                 >
                   {model.title}
                 </span>
+                {model.titleTag}
               </div>
             </div>
             {model.dismissible === false || !onClose ? null : (

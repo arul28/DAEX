@@ -218,7 +218,7 @@ import { markPrivacyPolicyNoticeSeen } from "./lib/privacyPolicyNotice";
 import { markUnaskedShown } from "./onboarding/unaskedBudget";
 import { MOCK_STREAM_URL, createMockAndroidEmulator } from "./browserMockAndroid";
 import { createMockMacScreen } from "./browserMockMacScreen";
-import { MOCK_PROMO_MILLI, applyBrowserMockCloud, mockPromoBuys } from "./browserMockCloud";
+import { MOCK_PROMO_MILLI, applyBrowserMockCloud } from "./browserMockCloud";
 import { applyBrowserMockGithubConnect } from "./browserMockGithubConnect";
 import { applyBrowserMockProjectMove } from "./browserMockProjectMove";
 import { applyBrowserMockProviderLogins } from "./browserMockProviderLogins";
@@ -8909,7 +8909,7 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
         cancelDeviceLogin: async () => status(),
         promoOffer: async (code: string) => {
           const milli = MOCK_PROMO_MILLI[code];
-          return milli ? { state: "open" as const, credits: String(milli / 100), buys: mockPromoBuys(milli, true) } : { state: "closed" as const };
+          return milli ? { state: "open" as const, credits: String(milli / 100) } : { state: "closed" as const };
         },
         signOut: async () => {
           setSignedOut(true);

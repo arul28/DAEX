@@ -56,7 +56,7 @@ import type {
   CloudReferralSummary,
 } from "../../../account-directory/src/cloud/contract";
 import { BRAND } from "./brand";
-import { promoRewardWords } from "./promoReward";
+import { promoRewardWords, type PromoRewardWords } from "./promoReward";
 import { displayLegacyDefaultName } from "./legacyDefaultNames";
 export {
   CLOUD_ALWAYS_ALLOW_MAX_RULES,
@@ -1289,17 +1289,12 @@ function readCloudPromoUse(value: unknown): CloudPromoUse | null {
   const raw = value as Record<string, unknown>;
   if (typeof raw.code !== "string" || !raw.code) return null;
   if (raw.state !== "pending" && raw.state !== "paid" && raw.state !== "refused") return null;
-  return { code: raw.code, milli: finite(raw.milli), state: raw.state, ...(typeof raw.buys === "string" && raw.buys ? { buys: raw.buys } : {}) };
+  return { code: raw.code, milli: finite(raw.milli), state: raw.state };
 }
 
-/** What a promo code did, in a title and a few short sentences (`promoRewardWords`). `credits` is its amount as the account's app shows it ("300"). */
-export function cloudPromoNotice(promo: CloudPromoUse, credits: string): { title: string; message: string } {
-  if (promo.state === "refused") {
-    return { title: `Code ${promo.code} can't add credits`, message: `This computer already gave another ${BRAND.NAME} account free credits.` };
-  }
-  const { title, buys, when, keeps } = promoRewardWords({ credits, buys: promo.buys, paid: promo.state === "paid" });
-  return { title, message: [buys, when, keeps].filter(Boolean).join(" ") };
-}
+/** What a promo code did: its reward, or one line on why it can't pay. `credits` is its amount as the account's app shows it ("300"). */
+export const cloudPromoNotice = (promo: CloudPromoUse, credits: string): PromoRewardWords =>
+  promo.state === "refused" ? { title: "This computer already got free credits", when: null } : promoRewardWords(credits, promo.state === "paid");
 
 /** `POST /cloud/referrals/redeem`'s answer when it took the invite, or null when the answer isn't one. */
 export function readCloudInviteRedeemResult(value: unknown): CloudInviteRedeemResult | null {

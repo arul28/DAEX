@@ -270,7 +270,7 @@ enum CloudPreviews {
     func referral(_ state: String?) -> [String: Any] {
       ["code": "K7Q2M9XD", "link": "https://ade-app.dev/invite/K7Q2M9XD", "friendsJoined": 0, "rewardsPaid": 0, "rewardsLeft": 10,
        "rewardLimit": 10, "rewardMilli": 20_000, "hoursEarnedMilli": 0, "canEnterCode": state == nil, "enterCodeUntil": 1_795_651_200_000.0,
-       "hasReferrer": false, "promo": state.map { ["code": "SHIPIOS", "milli": 30_000, "state": $0, "buys": "About 60 min of Cloud Mac or iPhone, or 30 hours on Medium Linux."] as [String: Any] } ?? NSNull()]
+       "hasReferrer": false, "promo": state.map { ["code": "SHIPIOS", "milli": 30_000, "state": $0] as [String: Any] } ?? NSNull()]
     }
     func decoded(_ state: String?) -> CloudPhoneReferral? {
       (try? JSONSerialization.data(withJSONObject: referral(state))).flatMap { try? JSONDecoder().decode(CloudPhoneReferral.self, from: $0) }
@@ -290,23 +290,23 @@ enum CloudPreviews {
     root["account"] = account
     guard let data = try? JSONSerialization.data(withJSONObject: root), let list = try? JSONDecoder().decode(CloudPhoneList.self, from: data) else { return nil }
     let refusals = [
-      "ENDED": ("code_ended", "The code ENDED has ended, so it can't be added."),
-      "USEDUP": ("code_used_up", "The code USEDUP has been used as many times as it can be, so it can't be added."),
-      "SHARED": ("computer_used", "This computer already gave another DAEX account free credits, so a code can't add more here."),
-      "LATE": ("too_late", "Codes can be added only in the first 30 days after you make your DAEX account."),
-      "INVITED": ("already_referred", "This account already used a friend's invite. Each account gets one code, so this one can't be added."),
+      "ENDED": ("code_ended", "This code has ended"),
+      "USEDUP": ("code_used_up", "This code has run out"),
+      "SHARED": ("computer_used", "This computer already got free credits"),
+      "LATE": ("too_late", "Codes are for new accounts"),
+      "INVITED": ("already_referred", "You've already used an invite"),
     ]
     let answer: (String) async -> CloudPhoneInviteOutcome = { typed in
       let code = PendingInvite.code(from: typed) ?? ""
       if code == "SHIPIOS" { return CloudPhoneInviteOutcome(ok: true, rewarded: false, referral: decoded("pending"), reason: nil, message: nil) }
-      let (reason, message) = refusals[code] ?? ("unknown_code", "DAEX doesn't know that code. Check it and try again.")
+      let (reason, message) = refusals[code] ?? ("unknown_code", "DAEX doesn't know this code")
       return CloudPhoneInviteOutcome(ok: false, rewarded: nil, referral: nil, reason: reason, message: message)
     }
     let words = CloudBalanceWords(list.account)
     let sync = SyncService.shared ?? SyncService()
     if parts.first == "toast" {
       let outcome = known == nil
-        ? CloudPhoneInviteOutcome(ok: false, rewarded: nil, referral: nil, reason: "code_ended", message: "The code SHIPIOS has ended, so it can't be added.")
+        ? CloudPhoneInviteOutcome(ok: false, rewarded: nil, referral: nil, reason: "code_ended", message: "This code has ended")
         : CloudPhoneInviteOutcome(ok: true, rewarded: nil, referral: box, reason: nil, message: nil, words: words)
       return AnyView(PromoToastFixture(outcome: outcome))
     }

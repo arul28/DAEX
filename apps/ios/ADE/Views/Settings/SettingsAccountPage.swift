@@ -704,7 +704,7 @@ struct SettingsInviteSection: View {
         if let promo = referral.promo, promo.state != "refused" {
           CloudPromoState(promo: promo, words: words)
         } else {
-          Text(referral.promo.map { "\($0.refusal.title). \($0.refusal.detail)" } ?? Self.unavailableText(referral))
+          Text(referral.promo == nil ? Self.unavailableText(referral) : CloudPhonePromoUse.refusal)
             .font(.system(size: 13))
             .foregroundStyle(ADEColor.textMuted)
             .fixedSize(horizontal: false, vertical: true)
@@ -726,6 +726,6 @@ struct SettingsInviteSection: View {
       default: return "Your invite is added. You and your friend both get free \(Brand.cloudName) credits when your first chat runs there."
       }
     }
-    return "Codes can be added only in the first 30 days after an account is made, so this one can't be added here."
+    return "Codes are for new accounts"
   }
 }

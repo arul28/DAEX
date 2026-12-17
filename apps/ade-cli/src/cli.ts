@@ -25593,8 +25593,8 @@ function formatCloudInvite(value: unknown): string {
     `${referral.friendsJoined} ${referral.friendsJoined === 1 ? "friend" : "friends"} joined, ${referral.rewardsPaid} of ${referral.rewardLimit} invites used, ${formatCloudHours(referral.hoursEarnedMilli, scale)} credits from invites.`,
   ];
   if (referral.promo) {
-    const { title, message } = cloudPromoNotice(referral.promo, formatCloudHours(referral.promo.milli, scale));
-    lines.push(`${title}${referral.promo.state === "refused" ? "" : ` from code ${referral.promo.code}`}. ${message}`);
+    const { title, when } = cloudPromoNotice(referral.promo, formatCloudHours(referral.promo.milli, scale));
+    lines.push(`Code ${referral.promo.code}: ${[title, when].filter(Boolean).join(". ")}.`);
   }
   if (referral.canEnterCode && referral.enterCodeUntil != null) {
     lines.push(`You can still enter an invite or a promo code until ${new Date(referral.enterCodeUntil).toISOString().slice(0, 10)}. ${CLOUD_ENTER_INVITE_HINT}`);

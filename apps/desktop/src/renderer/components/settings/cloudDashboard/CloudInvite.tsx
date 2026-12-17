@@ -1,7 +1,6 @@
 import { useState } from "react";
 import { Check, Copy, Gift } from "@phosphor-icons/react";
 import {
-  CLOUD_REFERRAL_ENTER_DAYS,
   CLOUD_REFERRAL_REWARD_MILLI,
   cloudPromoNotice,
   cloudReferralOf,
@@ -16,19 +15,23 @@ import { captureInviteAnalytics } from "../../../lib/invitePill";
 import { clearPendingInvite } from "../../../lib/pendingInvite";
 import { notePromo } from "../../../lib/promoNotices";
 import { isAdeAvailable } from "../../../lib/adeAvailability";
-import { GiftMark, PromoReward } from "../../ui/PromoReward";
-import { READABLE_TOAST_DURATION_MS, showToast } from "../../app/toast/toastStore";
+import { GiftMark, PromoCode, PromoReward } from "../../ui/PromoReward";
+import { showToast } from "../../app/toast/toastStore";
 import "./cloudDashboard.css";
 import { cloudUnitWords } from "../../../../shared/cloudUnitWords";
 import { BRAND } from "../../../../shared/brand";
-import { promoRewardWords } from "../../../../shared/promoReward";
 
 /** The toast for where an account's promo code stands; kept as said, so `PendingInviteRedeemer` doesn't say it again. */
 export function showPromoToast(promo: CloudPromoUse, accountCode: string, scale: number) {
   notePromo(accountCode, promo.code, promo.state);
-  const said = cloudPromoNotice(promo, formatCloudHours(promo.milli, scale));
-  if (promo.state === "refused") showToast({ tone: "info", ...said });
-  else showToast({ tone: "accent", icon: <GiftMark />, chips: [{ label: promo.code, color: "var(--color-accent)" }], durationMs: READABLE_TOAST_DURATION_MS, ...said });
+  const { title, when } = cloudPromoNotice(promo, formatCloudHours(promo.milli, scale));
+  if (promo.state === "refused") showToast({ tone: "info", title });
+  else showToast({
+    tone: "accent",
+    icon: <GiftMark />,
+    title,
+    ...(when ? { titleTag: <PromoCode code={promo.code} />, message: when } : {}),
+  });
 }
 
 /** The toast for a code this account just took (the Settings box, or the code held at sign-in). */
@@ -64,12 +67,10 @@ function referredStateLine(referral: CloudReferralSummary, reward: string, noun:
 
 /** An account's promo code: its reward (waiting for a first DAEX Cloud use, or paid), or one plain line on why it can't pay. */
 export function AccountPromo({ promo, scale }: { promo: CloudPromoUse; scale: number }) {
-  const credits = formatCloudHours(promo.milli, scale);
-  if (promo.state === "refused") {
-    const { title, message } = cloudPromoNotice(promo, credits);
-    return <p className="adecd-invite-note" data-promo="refused">{`${title}. ${message}`}</p>;
-  }
-  return <PromoReward code={promo.code} words={promoRewardWords({ credits, buys: promo.buys, paid: promo.state === "paid" })} />;
+  const words = cloudPromoNotice(promo, formatCloudHours(promo.milli, scale));
+  return promo.state === "refused"
+    ? <p className="adecd-invite-note" data-promo="refused">{words.title}</p>
+    : <PromoReward code={promo.code} words={words} />;
 }
 
 /**
@@ -254,7 +255,7 @@ export function AccountInviteFact({ account, inviteParam }: { account: CloudAcco
             ? `A promo code or a friend's invite adds free cloud ${noun} that never expire. Each account gets one.${referral.enterCodeUntil ? ` Add it by ${formatCloudDate(referral.enterCodeUntil)}.` : ""}`
             : referral.hasReferrer
               ? referredStateLine(referral, reward, noun)
-              : `Invites can be added only in the first ${CLOUD_REFERRAL_ENTER_DAYS} days after an account is made, so this one can't be added here.`}
+              : "Codes are for new accounts"}
         </span>}
         {canTake ? <InviteCodeBox key={inviteParam ?? ""} initialCode={inviteParam ?? ""} onDone={(after) => { refreshCloudAccount(); if (!after?.promo) setDone(true); }} noun={noun} scale={scale} /> : null}
       </dd>

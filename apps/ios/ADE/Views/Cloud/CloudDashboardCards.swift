@@ -1256,7 +1256,7 @@ struct CloudSizesCard: View {
 // MARK: A promo code's reward
 
 /// A promo code's credits as the gift they are (the desktop's `PromoReward`):
-/// the amount, the code they came from, what they buy and when they land.
+/// the amount with its code, and one muted line on when they land; once paid, the amount alone.
 struct PromoRewardCard: View {
   let code: String
   let words: PromoRewardWords
@@ -1270,30 +1270,27 @@ struct PromoRewardCard: View {
   private var shape: RoundedRectangle { RoundedRectangle(cornerRadius: 14, style: .continuous) }
 
   var body: some View {
-    HStack(alignment: .top, spacing: 12) {
+    HStack(spacing: 14) {
       if !typeSize.isAccessibilitySize {
         Image(systemName: "gift.fill")
-          .font(.system(size: 18, weight: .medium))
+          .font(.system(size: 19, weight: .medium))
           .foregroundStyle(tint)
-          .frame(width: 40, height: 40)
+          .frame(width: 44, height: 44)
           .background(tint.opacity(0.18), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
           .accessibilityHidden(true)
       }
-      VStack(alignment: .leading, spacing: 3) {
-        ViewThatFits(in: .horizontal) {
-          HStack(spacing: 8) { title; PromoCodeChip(code: code, tint: tint) }
-          VStack(alignment: .leading, spacing: 5) { title; PromoCodeChip(code: code, tint: tint) }
-        }
-        .padding(.bottom, 2)
-        if let buys = words.buys {
-          Text(buys).foregroundStyle(text)
-        }
+      VStack(alignment: .leading, spacing: 4) {
         if let when = words.when {
-          Text(when).foregroundStyle(text2)
+          // Large text sizes only: the code goes under the amount rather than off the edge.
+          ViewThatFits(in: .horizontal) {
+            HStack(spacing: 10) { title; PromoCodeChip(code: code, tint: tint).fixedSize() }
+            VStack(alignment: .leading, spacing: 5) { title; PromoCodeChip(code: code, tint: tint) }
+          }
+          Text(when).font(.footnote).foregroundStyle(text2)
+        } else {
+          title
         }
-        Text(words.keeps).foregroundStyle(text2)
       }
-      .font(.footnote)
       .multilineTextAlignment(.leading)
       .fixedSize(horizontal: false, vertical: true)
       .frame(maxWidth: .infinity, alignment: .leading)
@@ -1307,20 +1304,20 @@ struct PromoRewardCard: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .padding(.top, -10)
+        .padding(.vertical, -6)
         .padding(.trailing, -12)
-        .padding(.leading, -12)
+        .padding(.leading, -14)
         .accessibilityLabel("Remove the code \(code)")
       }
     }
-    .padding(12)
+    .padding(14)
     .background(tint.opacity(0.1), in: shape)
     .overlay(shape.strokeBorder(tint.opacity(0.36), lineWidth: 1))
   }
 
   private var title: some View {
     Text(words.title)
-      .font(.subheadline.weight(.semibold))
+      .font(.headline.weight(.bold))
       .foregroundStyle(text)
   }
 }
@@ -1352,7 +1349,7 @@ struct CloudPromoState: View {
     if let reward = promo.reward(words) {
       PromoRewardCard(code: promo.code, words: reward)
     } else {
-      Text("\(promo.refusal.title). \(promo.refusal.detail)")
+      Text(CloudPhonePromoUse.refusal)
         .font(.system(size: 12.5))
         .foregroundStyle(ADEColor.textSecondary)
         .fixedSize(horizontal: false, vertical: true)
@@ -1718,13 +1715,13 @@ extension ADEToastMessage {
   /// The toast for the code entered right after sign-in, and for a promo code that paid (`SyncService.signInInviteOutcome`).
   static func inviteAtSignIn(_ outcome: CloudPhoneInviteOutcome) -> ADEToastMessage {
     guard outcome.ok else {
-      return ADEToastMessage(text: "Your code wasn't added", kind: .info, detail: outcome.message ?? "That code didn't work.")
+      return ADEToastMessage(text: outcome.message ?? "That code didn't work", kind: .info)
     }
     if let promo = outcome.referral?.promo {
       guard let reward = promo.reward(outcome.words) else {
-        return ADEToastMessage(text: promo.refusal.title, kind: .info, detail: promo.refusal.detail)
+        return ADEToastMessage(text: CloudPhonePromoUse.refusal, kind: .info)
       }
-      return ADEToastMessage(text: reward.title, detail: reward.detail, giftCode: promo.code)
+      return ADEToastMessage(text: reward.title, detail: reward.when, giftCode: promo.code)
     }
     switch outcome.rewardState {
     case "rewarded":

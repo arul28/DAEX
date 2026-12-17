@@ -8,12 +8,11 @@ import {
 } from "../../lib/pendingInvite";
 import { isWebClientMode } from "../../lib/webClientMode";
 import { BRAND } from "../../../shared/brand";
-import { promoRewardWords, type PromoOffer } from "../../../shared/promoReward";
+import { promoRewardWords } from "../../../shared/promoReward";
 import { usePromoOffer } from "../../lib/promoOffer";
 import { GiftMark, PromoReward } from "../ui/PromoReward";
 
-/** A promo code's reward before sign-in, once its lookup says it can be used (`usePromoOffer`). */
-const offerWords = (offer: PromoOffer & { state: "open" }) => promoRewardWords({ credits: offer.credits, buys: offer.buys, beforeSignIn: true });
+const CLOSED = "This code doesn't work. You can still sign in.";
 
 /** On the page a computer's sign-in opens: the code that computer sent along. Nothing to edit here. */
 export function SignInPromoCard({ code }: { code: string }) {
@@ -21,9 +20,9 @@ export function SignInPromoCard({ code }: { code: string }) {
   if (!offer) return null;
   return (
     <div className="ade-glass-invite">
-      {offer.state === "open" ? <PromoReward code={code} words={offerWords(offer)} />
-        : offer.state === "unavailable" ? <p className="ade-glass-invite-note">{`Your code ${code} comes along for a new account.`}</p>
-          : <p className="ade-glass-invite-note">{`The code ${code} doesn't work any more. You can still sign in.`}</p>}
+      {offer.state === "open" ? <PromoReward code={code} words={promoRewardWords(offer.credits)} />
+        : offer.state === "unavailable" ? <p className="ade-glass-invite-note">{`${code} is added when you sign up.`}</p>
+          : <p className="ade-glass-invite-note">{CLOSED}</p>}
     </div>
   );
 }
@@ -80,7 +79,7 @@ export function SignInInviteField() {
   if (code?.kind === "promo" && offer?.state === "open") {
     return (
       <div className="ade-glass-invite" data-testid="sign-in-invite">
-        <PromoReward code={code.code} words={offerWords(offer)} onRemove={() => edit("")} />
+        <PromoReward code={code.code} words={promoRewardWords(offer.credits)} onRemove={() => edit("")} />
       </div>
     );
   }
@@ -145,18 +144,18 @@ export function SignInInviteField() {
             </div>
             <p id="ade-sign-in-invite-note" className="ade-glass-invite-note" role={invalid || pasteError ? "alert" : undefined}>
               {pasteError
-                ? "Couldn't paste a code. Type it, or paste the invite link yourself."
+                ? "Couldn't paste. Type the code instead."
                 : invalid
-                  ? "That isn't a promo code or an invite. Codes are 4 to 24 letters and numbers."
+                  ? "That isn't a code or an invite link."
                   : code?.kind === "invite"
                     ? `You and your friend both get free ${BRAND.CLOUD_NAME} credits once your first chat runs there.`
                     : code && !offer
                       ? "Checking your code…"
                     : offer?.state === "closed"
-                      ? `${BRAND.NAME} doesn't know that code, or it has ended. You can still sign in without it.`
+                      ? CLOSED
                     : code
-                      ? `${BRAND.NAME} checks this code when you sign in. Its credits arrive when you first use ${BRAND.CLOUD_NAME}, and they never expire.`
-                      : `A promo code or a friend's invite adds free ${BRAND.CLOUD_NAME} credits that never expire.`}
+                      ? `${BRAND.NAME} checks this code when you sign in.`
+                      : `Adds free ${BRAND.CLOUD_NAME} credits that never expire.`}
             </p>
           </div>
         ) : null}

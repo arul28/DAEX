@@ -1877,8 +1877,9 @@ All server-enforced (`referrals.ts`, `freePlan.ts`, `freePlanGithub.ts`).
   shape, so no promo code may look like an invite code.
   - One code per account: an invite or a promo code, first accepted wins. The
     inserts check each other's table, so two requests at once can't save both.
-  - Within 30 days of making the account, as for invites. When the sign-up date
-    can't be read, the server answers 503 and the app keeps the code for later.
+  - Within 30 days of making the account, as for invites. For both, when the
+    sign-up date can't be read (`readableAccountCreatedAt`), the server answers
+    503 and the app keeps the code for later.
   - Accepted is `pending`; the credits land when DAEX Cloud is first used (a
     computer or Mac that was made, a DAEX Cloud iPhone session, or a saved cloud
     chat), as one `cloud_earned_hours` grant with reason `promo_code`. The
@@ -1890,11 +1891,10 @@ All server-enforced (`referrals.ts`, `freePlan.ts`, `freePlanGithub.ts`).
     rules limit repeat accounts.
   - Switching a code off or reaching its cap stops new uses; an accepted
     code still pays.
-  - The reward line ("About 75 min of Cloud Mac or iPhone, or 37 hours on
-    Medium Linux, with ads on.") is written by the server from the live rates
-    (`creditsBuy.ts`), as `buys`. A signed-in account gets its own rates. The
-    public `GET /invites/<CODE>` uses a new Free account's where the request
-    comes from, and the apps' sign-in boxes and the website read it there.
+  - Every surface says it in at most two short lines (`promoRewardWords`,
+    `PromoRewardWords` on iPhone): "300 free credits" with the code, "Added on
+    your first cloud use"; once paid, only "300 free credits added". Before
+    sign-in the amount comes from the public `GET /invites/<CODE>`.
 - **Promo code from an ad's link** (`https://daex.dev/ios-apps?code=SHIPIOS`): the
   site keeps it 30 days (`apps/web/src/lib/promoCode.ts`), adds `invite=<CODE>` to
   links into the web app, and `daex.dev/continue` adds it to a desktop or CLI

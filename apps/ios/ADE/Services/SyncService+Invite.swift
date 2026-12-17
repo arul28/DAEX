@@ -68,27 +68,26 @@ enum PendingInvite {
 /// server's public `GET /invites/<CODE>` (the desktop's `lookUpPromoOffer`).
 /// Sends nothing but the code.
 enum PromoOffer: Equatable {
-  case open(credits: String?, buys: String?)
+  case open(credits: String?)
   case closed
   case unavailable
 
   var reward: PromoRewardWords? {
-    guard case .open(let credits, let buys) = self else { return nil }
-    return PromoRewardWords(credits: credits, buys: buys, beforeSignIn: true)
+    guard case .open(let credits) = self else { return nil }
+    return PromoRewardWords(credits: credits)
   }
 
   private struct Answer: Decodable {
     struct Promo: Decodable {
       let credits: Int?
-      let buys: String?
     }
     let promo: Promo?
   }
 
   static func lookUp(_ code: String) async -> PromoOffer {
     #if DEBUG
-    // `-adePromoOffer <sentence>` at launch answers a 300-credit code, for previews with no server.
-    if let buys = UserDefaults.standard.string(forKey: "adePromoOffer") { return .open(credits: "300", buys: buys) }
+    // `-adePromoOffer <credits>` at launch answers every code with that amount ("closed": none), for previews with no server.
+    if let credits = UserDefaults.standard.string(forKey: "adePromoOffer") { return credits == "closed" ? .closed : .open(credits: credits) }
     #endif
     guard let baseURL = AccountConfig.directoryBaseURL else { return .unavailable }
     var request = URLRequest(url: baseURL.appendingPathComponent("invites").appendingPathComponent(code))
@@ -96,7 +95,7 @@ enum PromoOffer: Equatable {
     guard let (data, response) = try? await URLSession.adeAccount.data(for: request), let http = response as? HTTPURLResponse else { return .unavailable }
     if http.statusCode == 404 { return .closed }
     guard http.statusCode == 200, let promo = (try? JSONDecoder().decode(Answer.self, from: data))?.promo else { return .unavailable }
-    return .open(credits: promo.credits.map { $0.formatted(.number.locale(Locale(identifier: "en_US"))) }, buys: promo.buys)
+    return .open(credits: promo.credits.map { $0.formatted(.number.locale(Locale(identifier: "en_US"))) })
   }
 }
 

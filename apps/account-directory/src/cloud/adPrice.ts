@@ -1874,7 +1874,7 @@ export async function handlePublicPricing(request: Request, env: GravityEnv): Pr
 let publicSettings: { at: number; settings: CloudSettings } | null = null;
 const PUBLIC_SETTINGS_MS = 15_000;
 
-export async function publicPricing(env: GravityEnv, request: Request): Promise<CloudPublicPricing> {
+async function publicPricing(env: GravityEnv, request: Request): Promise<CloudPublicPricing> {
   const now = Date.now();
   if (!publicSettings || now - publicSettings.at > PUBLIC_SETTINGS_MS || now < publicSettings.at) publicSettings = { at: now, settings: await readCloudSettings(env) };
   const { settings } = publicSettings;

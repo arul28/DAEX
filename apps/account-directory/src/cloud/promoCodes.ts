@@ -2,7 +2,7 @@ import { captureCloudPromo, type CloudWaitUntil } from "./analytics";
 import { CLOUD_PROMO_REASON, CLOUD_REFERRAL_ENTER_DAYS, type CloudInviteRefusalReason, type CloudPromoUse } from "./contract";
 import { fail, json } from "./http";
 import { parseCloudCode } from "./inviteCode";
-import { GRANT_LANDED_SQL, loadAccount, logCloud, reportCloudFailure, resolveAccountCreatedAt, type CloudEnv } from "./store";
+import { GRANT_LANDED_SQL, loadAccount, logCloud, readableAccountCreatedAt, reportCloudFailure, type CloudEnv } from "./store";
 
 /**
  * Promo codes (README, "Referrals and the free plan"): one per ad theme, each
@@ -75,8 +75,10 @@ async function computerPaidAnother(env: CloudEnv, userId: string): Promise<boole
 }
 
 /** What an account that already has a promo code hears when it enters another code of either kind. */
-export const promoUsedMessage = (code: string): string =>
-  `This account already used the code ${code}. Each account gets one code, and it can't be changed.`;
+export const promoUsedMessage = (code: string): string => `You've already used ${code}`;
+
+/** No answer to a code of either kind: the account's age couldn't be read, so the app keeps the code and tries again. */
+export const AGE_UNKNOWN_MESSAGE = "Couldn't check this code. Try again soon.";
 
 /**
  * Accepts `code` for the account, or says why not. Writes at most one row.
@@ -96,26 +98,23 @@ export async function redeemPromoCode(env: CloudEnv, userId: string, code: strin
     const own = await readPromoUse(env, userId);
     if (own) return own.code === code ? { ok: true } : refuse("code_used", promoUsedMessage(own.code));
     const invited = await env.DB.prepare("select 1 as invited from cloud_referrals where friend_user_id = ?").bind(userId).first();
-    return invited ? refuse("already_referred", "This account already used a friend's invite. Each account gets one code, so this one can't be added.") : null;
+    return invited ? refuse("already_referred", "You've already used an invite") : null;
   };
   const before = await alreadyHas();
   if (before) return before;
-  const ended = `The code ${code} has ended, so it can't be added.`;
-  if (!promo || account.deleted_at != null) return refuse("unknown_code", "DAEX doesn't know that code. Check it and try again.");
+  const ended = "This code has ended";
+  if (!promo || account.deleted_at != null) return refuse("unknown_code", "DAEX doesn't know this code");
   if (promo.enabled !== 1) return refuse("code_ended", ended);
-  const createdAt = await resolveAccountCreatedAt(env, account, ctx.now, CREATED_AT_SCOPE);
-  // These codes are public, so a guess is not enough: with Clerk down, the DAEX Cloud row's own date stands in, and it
-  // can be today's for an account years old. A sign-up's own event is about a new account, whatever Clerk answers.
-  if (via === "app" && env.CLERK_SECRET_KEY?.trim() && account.account_created_at == null) {
+  const createdAt = await readableAccountCreatedAt(env, account, ctx.now, CREATED_AT_SCOPE);
+  // A sign-up's own event is about a new account, whatever Clerk answers.
+  if (createdAt == null && via === "app") {
     logCloud("cloud.promo.age_unknown", { userId, code });
-    return { ok: false, reason: "age_unknown", message: "DAEX couldn't check your account just now. Try the code again in a few minutes." };
+    return { ok: false, reason: "age_unknown", message: AGE_UNKNOWN_MESSAGE };
   }
-  if (ctx.now >= createdAt + ENTER_WINDOW_MS) {
-    return refuse("too_late", `Codes can be added only in the first ${CLOUD_REFERRAL_ENTER_DAYS} days after you make your DAEX account.`);
-  }
+  if (createdAt != null && ctx.now >= createdAt + ENTER_WINDOW_MS) return refuse("too_late", "Codes are for new accounts");
   // Said now, with nothing written: the account can still use a code from a computer of its own.
   if (account.free_refused_at != null || await computerPaidAnother(env, userId)) {
-    return refuse("computer_used", "This computer already gave another DAEX account free credits, so a code can't add more here.");
+    return refuse("computer_used", "This computer already got free credits");
   }
   const inserted = await env.DB.prepare(`
     insert into cloud_promo_redemptions (user_id, code, milli, state, redeemed_at)
@@ -130,7 +129,7 @@ export async function redeemPromoCode(env: CloudEnv, userId: string, code: strin
     if (raced) return raced;
     const latest = await env.DB.prepare("select enabled from cloud_promo_codes where code = ?").bind(code).first<{ enabled: number }>();
     return latest?.enabled === 1
-      ? refuse("code_used_up", `The code ${code} has been used as many times as it can be, so it can't be added.`)
+      ? refuse("code_used_up", "This code has run out")
       : refuse("code_ended", ended);
   }
   logCloud("cloud.promo.code_accepted", { userId, code, via });

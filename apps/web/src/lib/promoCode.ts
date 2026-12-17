@@ -12,7 +12,7 @@
 import { useEffect, useState, useSyncExternalStore } from "react";
 import { accountDirectoryBase } from "./accountDirectory";
 import { LINKS } from "./links";
-import { lookUpPromoOffer, promoRewardWords, type PromoOffer, type PromoRewardWords } from "../../../desktop/src/shared/promoReward";
+import { lookUpPromoOffer, type PromoOffer } from "../../../desktop/src/shared/promoReward";
 import { parseCloudCode } from "../../../account-directory/src/cloud/inviteCode";
 
 export const PROMO_STORAGE_KEY = "daex.promoCode.v1";
@@ -114,9 +114,4 @@ export function usePromoOffer(code: string | null): PromoOffer | null {
     };
   }, [code]);
   return code ? offers.get(code) ?? null : null;
-}
-
-/** The code's reward in words (the same as the apps'), or null until the server says it can be used. */
-export function promoRewardOf(offer: PromoOffer | null): PromoRewardWords | null {
-  return offer?.state === "open" ? promoRewardWords({ credits: offer.credits, buys: offer.buys, beforeSignIn: true }) : null;
 }

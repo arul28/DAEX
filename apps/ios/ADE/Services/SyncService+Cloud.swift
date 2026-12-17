@@ -744,40 +744,30 @@ struct CloudPhonePromoUse: Decodable, Equatable {
   let code: String
   let milli: Int
   let state: String
-  /// What the credits buy at the account's rates now: the server's own
-  /// sentence (`creditsBuy.ts`). Nil when refused, or from an older server.
-  var buys: String? = nil
 
   /// The credits as a reward, or nil when the code can't pay. `words` gives the
   /// amount at the account's credit scale; without it the amount is left out.
   func reward(_ words: CloudBalanceWords?) -> PromoRewardWords? {
-    state == "refused" ? nil : PromoRewardWords(credits: words?.number(milli), buys: buys, paid: state == "paid")
+    state == "refused" ? nil : PromoRewardWords(credits: words?.number(milli), paid: state == "paid")
   }
 
   /// Why a refused code can't pay (`cloudPromoNotice`, adeCloud.ts).
-  var refusal: (title: String, detail: String) {
-    ("Code \(code) can't add credits", "A computer you use already gave another \(Brand.name) account free credits.")
-  }
+  static let refusal = "Your computer already got free credits"
 }
 
 /// A promo code's reward in the words every surface shows (the desktop's
 /// `promoRewardWords`, promoReward.ts; change both together).
 struct PromoRewardWords: Equatable {
   let title: String
-  let buys: String?
+  /// One short line, or nil once it is paid.
   let when: String?
-  let keeps = "They never expire."
 
-  /// `beforeSignIn`: only a new account gets them, and that is said.
-  init(credits: String?, buys: String?, paid: Bool = false, beforeSignIn: Bool = false) {
-    let amount = credits.map { "\($0) free credits" }
-    title = paid ? "\(amount ?? "Your free credits") added" : "You've got \(amount ?? "free credits")"
-    self.buys = buys
-    when = paid ? nil : "\(beforeSignIn ? "For new accounts. " : "")They arrive the first time you use \(Brand.cloudName)."
+  /// `credits` is nil while the amount isn't known.
+  init(credits: String?, paid: Bool = false) {
+    let amount = credits.map { "\($0) free credits" } ?? "Free credits"
+    title = paid ? "\(amount) added" : amount
+    when = paid ? nil : "Added on your first cloud use"
   }
-
-  /// Everything under the title, for a toast.
-  var detail: String { [buys, when, keeps].compactMap { $0 }.joined(separator: " ") }
 }
 
 /// `invite_redeem`'s answer: accepted (and whether both got their hours at

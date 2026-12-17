@@ -131,7 +131,7 @@ struct ADEToastMessage: Equatable, Identifiable {
   /// Why, in one plain line under the headline. Keep the headline short and
   /// put the reason here rather than joining both with a colon.
   var detail: String? = nil
-  /// A promo code whose free credits this toast announces: it shows the gift and the code, and stays to be read.
+  /// A promo code whose free credits this toast announces: it shows the gift and the code, and stays a little longer.
   var giftCode: String? = nil
 
   static func == (lhs: ADEToastMessage, rhs: ADEToastMessage) -> Bool {
@@ -158,7 +158,7 @@ struct ADEToastMessage: Equatable, Identifiable {
 
   /// A failure stays long enough to read its reason.
   var duration: Duration {
-    if giftCode != nil { return .seconds(9) }
+    if giftCode != nil { return .seconds(6) }
     if action != nil { return .seconds(6) }
     return kind == .failure ? .seconds(5) : .seconds(3)
   }
@@ -189,18 +189,24 @@ private struct ADEToastPill: View {
         .foregroundStyle(message.tint)
         .accessibilityHidden(true)
       VStack(alignment: .leading, spacing: 3) {
-        Text(message.text)
-          .font(.subheadline.weight(.semibold))
+        let title = Text(message.text)
+          .font(message.giftCode == nil ? .subheadline.weight(.semibold) : .headline.weight(.bold))
           .foregroundStyle(ADEColor.textPrimary)
           .lineLimit(typeSize.isAccessibilitySize ? nil : 2)
-        if let code = message.giftCode {
-          PromoCodeChip(code: code).padding(.vertical, 2)
+        // The code beside the amount while its credits are still to come.
+        if let code = message.giftCode, message.detail != nil {
+          ViewThatFits(in: .horizontal) {
+            HStack(spacing: 10) { title; PromoCodeChip(code: code).fixedSize() }
+            VStack(alignment: .leading, spacing: 5) { title; PromoCodeChip(code: code) }
+          }
+        } else {
+          title
         }
         if let detail = message.detail, !detail.isEmpty {
           Text(detail)
             .font(.footnote)
             .foregroundStyle(ADEColor.textSecondary)
-            .lineLimit(typeSize.isAccessibilitySize || message.giftCode != nil ? nil : 2)
+            .lineLimit(typeSize.isAccessibilitySize ? nil : 2)
         }
       }
       .fixedSize(horizontal: false, vertical: true)

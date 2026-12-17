@@ -80,7 +80,7 @@ export function PendingInviteRedeemer() {
         } else {
           captureInviteAnalytics({ action: "invite_code_entered", outcome: `refused_at_sign_in_${outcome.reason}` });
           if (isPromo) notePromo(referral.code, code, "not_added");
-          showToast({ tone: "info", title: isPromo ? `Code ${code} wasn't added` : "Your invite wasn't added", message: outcome.message });
+          showToast({ tone: "info", title: outcome.message });
         }
       } catch {
         keepForLater("threw");

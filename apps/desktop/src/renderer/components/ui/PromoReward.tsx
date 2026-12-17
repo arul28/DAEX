@@ -1,4 +1,4 @@
-import type { PromoRewardWords } from "../../../shared/promoReward";
+import { PROMO_KEEPS, type PromoRewardWords } from "../../../shared/promoReward";
 import "./promoReward.css";
 
 /** The gift, drawn here: the signed-out web entry stays free of the shared icon chunks. */
@@ -11,11 +11,14 @@ export function GiftMark({ size = 16 }: { size?: number }) {
   );
 }
 
+/** The code as a coupon stub. */
+export const PromoCode = ({ code }: { code: string }) => <span className="ade-reward-code">{code}</span>;
+
 /**
- * A promo code's credits as the gift they are: the amount, the code it came
- * from, what it buys and when it lands. One card on the sign-in screens, the
- * DAEX Cloud page and Settings; each host gives it its own colours through
- * `--reward-*` (`promoReward.css`).
+ * A promo code's credits as the gift they are: the amount with its code, and
+ * one muted line on when they land; once paid, the amount alone. One card on
+ * the sign-in screens, the DAEX Cloud page and Settings; each host gives it its
+ * own colours through `--reward-*` (`promoReward.css`).
  */
 export function PromoReward({ code, words, onRemove }: {
   code: string;
@@ -24,16 +27,14 @@ export function PromoReward({ code, words, onRemove }: {
   onRemove?: () => void;
 }) {
   return (
-    <div className="ade-reward" role="status" data-testid="promo-reward">
+    <div className="ade-reward" role="status" title={PROMO_KEEPS} data-testid="promo-reward">
       <span className="ade-reward-tile"><GiftMark size={20} /></span>
       <div className="ade-reward-body">
         <div className="ade-reward-head">
           <strong>{words.title}</strong>
-          <span className="ade-reward-code">{code}</span>
+          {words.when ? <PromoCode code={code} /> : null}
         </div>
-        {words.buys ? <p>{words.buys}</p> : null}
         {words.when ? <p>{words.when}</p> : null}
-        <p className="ade-reward-keeps">{words.keeps}</p>
       </div>
       {onRemove ? (
         <button type="button" className="ade-reward-remove" aria-label={`Remove the code ${code}`} title="Remove code" onClick={onRemove}>

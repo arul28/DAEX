@@ -1,33 +1,23 @@
-import { BRAND } from "./brand";
-
 /**
  * A promo code's reward, in the words every surface shows (website, sign-in,
- * the DAEX Cloud page, Settings, toasts, the CLI; the iPhone has its own copy
- * in `CloudPromoReward.swift`). `buys` is the server's own sentence, from the
- * person's live rates (`apps/account-directory/src/cloud/creditsBuy.ts`).
+ * the DAEX Cloud page, Settings, toasts, the CLI; the iPhone's copy is
+ * `PromoRewardWords` in SyncService+Cloud.swift). Two short lines at most, one
+ * once it is paid: each must fit its box without wrapping.
  */
-export type PromoRewardWords = { title: string; buys: string | null; when: string | null; keeps: string };
+export type PromoRewardWords = { title: string; when: string | null };
 
-export function promoRewardWords({ credits, buys, paid = false, beforeSignIn = false }: {
-  /** As the app shows them ("300"); null while the amount isn't known. */
-  credits: string | null;
-  buys?: string | null;
-  paid?: boolean;
-  /** Nobody is signed in: only a new account gets them, and that is said. */
-  beforeSignIn?: boolean;
-}): PromoRewardWords {
-  const amount = credits ? `${credits} free credits` : "free credits";
-  return {
-    title: paid ? `${credits ? amount : "Your free credits"} added` : `You've got ${amount}`,
-    buys: buys || null,
-    when: paid ? null : `${beforeSignIn ? "For new accounts. " : ""}They arrive the first time you use ${BRAND.CLOUD_NAME}.`,
-    keeps: "They never expire.",
-  };
+/** `credits` as the app shows them ("300"); null while the amount isn't known. */
+export function promoRewardWords(credits: string | null, paid = false): PromoRewardWords {
+  const title = credits ? `${credits} free credits` : "Free credits";
+  return paid ? { title: `${title} added`, when: null } : { title, when: "Added on your first cloud use" };
 }
+
+/** The reward card's tooltip: true, but not worth a line of the message. */
+export const PROMO_KEEPS = "These credits never expire";
 
 /** A promo code's public answer: what it gives a new account, that it can't be used now, or no answer. */
 export type PromoOffer =
-  | { state: "open"; credits: string | null; buys: string | null }
+  | { state: "open"; credits: string | null }
   | { state: "closed" }
   | { state: "unavailable" };
 
@@ -43,14 +33,10 @@ export async function lookUpPromoOffer(directoryBaseUrl: string | null, code: st
       signal: AbortSignal.timeout(8_000),
     });
     if (response.status === 404) return { state: "closed" };
-    const body = response.ok ? (await response.json()) as { promo?: { credits?: unknown; buys?: unknown } } : null;
+    const body = response.ok ? (await response.json()) as { promo?: { credits?: unknown } } : null;
     if (!body?.promo) return { state: "unavailable" };
-    const { credits, buys } = body.promo;
-    return {
-      state: "open",
-      credits: typeof credits === "number" && credits > 0 ? credits.toLocaleString("en-US") : null,
-      buys: typeof buys === "string" && buys ? buys : null,
-    };
+    const { credits } = body.promo;
+    return { state: "open", credits: typeof credits === "number" && credits > 0 ? credits.toLocaleString("en-US") : null };
   } catch {
     return { state: "unavailable" };
   }

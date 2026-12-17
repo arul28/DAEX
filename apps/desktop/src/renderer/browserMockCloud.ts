@@ -121,10 +121,8 @@ function mockBackup(facts: Pick<CloudLaneBackupFacts, "branchRef" | "laneName" |
 }
 import { CLOUD_PLAN_SEEN_STORAGE_KEY } from "./components/settings/cloudDashboard/cloudPlanMoment";
 
-/** The launch codes, in thousandths, and what they buy (`creditsBuyLine`). */
+/** The launch codes, in thousandths. */
 export const MOCK_PROMO_MILLI: Record<string, number | undefined> = { SHIPIOS: 30_000, CLOUDMAC: 30_000, FREECLOUD: 10_000, ALLFREE: 10_000 };
-export const mockPromoBuys = (milli: number, withAds: boolean): string =>
-  `About ${Math.floor(milli / (withAds ? 400 : 500))} min of Cloud Mac or iPhone, or ${Math.floor(milli / (withAds ? 800 : 1000))} hours on Medium Linux${withAds ? ", with ads on" : ""}.`;
 
 type Scenario = "free" | "empty" | "plus" | "pro" | "max" | "downgrade" | "over" | "full" | "blocked" | "idle" | "idlepaid" | "idleheld" | "pastdue" | "limit" | "upgraded" | "emptyplus";
 const SCENARIOS: readonly Scenario[] = ["free", "empty", "plus", "pro", "max", "downgrade", "over", "full", "blocked", "idle", "idlepaid", "idleheld", "pastdue", "limit", "upgraded", "emptyplus"];
@@ -619,7 +617,7 @@ function account(fix: Fixture, machines: CloudLaneMachine[], now: number): Cloud
   };
   const promoState = param("mockPromo");
   if (promoState === "pending" || promoState === "paid" || promoState === "refused") {
-    Object.assign(extra.referral as object, { canEnterCode: false, enterCodeUntil: null, promo: { code: "SHIPIOS", milli: 30_000, state: promoState, buys: mockPromoBuys(30_000, param("mockPricing") !== "off") } });
+    Object.assign(extra.referral as object, { canEnterCode: false, enterCodeUntil: null, promo: { code: "SHIPIOS", milli: 30_000, state: promoState } });
     if (promoState === "paid") extra.earnedHours = { leftMilli: 30_000, usedThisPeriodMilli: 0, grantedMilli: 30_000 };
   }
   return {
@@ -1337,27 +1335,27 @@ export function applyBrowserMockCloud(ade: any): void {
       if (entered?.kind === "promo") {
         // The account server's own sentences (`promoCodes.ts`).
         const refusals: Record<string, [CloudInviteRefusalReason, string]> = {
-          ENDED: ["code_ended", "The code ENDED has ended, so it can't be added."],
-          USEDUP: ["code_used_up", "The code USEDUP has been used as many times as it can be, so it can't be added."],
-          SHARED: ["computer_used", "This computer already gave another DAEX account free credits, so a code can't add more here."],
-          LATE: ["too_late", "Codes can be added only in the first 30 days after you make your DAEX account."],
-          INVITED: ["already_referred", "This account already used a friend's invite. Each account gets one code, so this one can't be added."],
+          ENDED: ["code_ended", "This code has ended"],
+          USEDUP: ["code_used_up", "This code has run out"],
+          SHARED: ["computer_used", "This computer already got free credits"],
+          LATE: ["too_late", "Codes are for new accounts"],
+          INVITED: ["already_referred", "You've already used an invite"],
         };
         const refusal = refusals[entered.code];
         if (refusal) return { ok: false, reason: refusal[0], message: refusal[1] };
         if (entered.code === "OFFLINE") return { ok: false, reason: "unavailable", message: `${BRAND.NAME} couldn't reach its account server. Try again in a moment.` };
         const used = current.referral?.promo;
         if (used && used.code !== entered.code) {
-          return { ok: false, reason: "code_used", message: `This account already used the code ${used.code}. Each account gets one code, and it can't be changed.` };
+          return { ok: false, reason: "code_used", message: `You've already used ${used.code}` };
         }
         const milli = MOCK_PROMO_MILLI[entered.code];
         if (milli && current.referral) {
-          const referral: CloudReferralSummary = { ...current.referral, canEnterCode: false, enterCodeUntil: null, promo: { code: entered.code, milli, state: "pending", buys: mockPromoBuys(milli, param("mockPricing") !== "off") } };
+          const referral: CloudReferralSummary = { ...current.referral, canEnterCode: false, enterCodeUntil: null, promo: { code: entered.code, milli, state: "pending" } };
           state = { ...state, referral };
           return { ok: true, rewarded: false, referral };
         }
       }
-      if (!code.trim().toUpperCase().includes("FRIEND")) return { ok: false, reason: "unknown_code", message: "DAEX doesn't know that code. Check it and try again." };
+      if (!code.trim().toUpperCase().includes("FRIEND")) return { ok: false, reason: "unknown_code", message: "DAEX doesn't know this code" };
       return { ok: true, rewarded: false, referral: (state as { referral?: unknown }).referral ?? null };
     },
   };

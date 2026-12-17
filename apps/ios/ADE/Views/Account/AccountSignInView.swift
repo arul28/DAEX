@@ -407,13 +407,13 @@ struct AccountSignInView: View {
   }
 
   private func inviteNote(code: String?, invalid: Bool) -> String {
-    if invalid { return "That isn't a promo code or an invite. Codes are 4 to 24 letters and numbers." }
-    guard let code else { return "A promo code or a friend's invite adds free \(Brand.cloudName) credits that never expire." }
+    if invalid { return "That isn't a code or an invite link." }
+    guard let code else { return "Adds free \(Brand.cloudName) credits that never expire." }
     if PendingInvite.isPromo(code) {
       switch promoOffer {
       case nil: return "Checking your code…"
-      case .closed: return "\(Brand.name) doesn't know that code, or it has ended. You can still sign in without it."
-      default: return "\(Brand.name) checks this code when you sign in. Its credits arrive when you first use \(Brand.cloudName), and they never expire."
+      case .closed: return "This code doesn't work. You can still sign in."
+      default: return "\(Brand.name) checks this code when you sign in."
       }
     }
     return "You and your friend both get free \(Brand.cloudName) credits once your first chat runs there."

@@ -19,10 +19,11 @@ import {
 import { readClerkUser } from "./email";
 import { UNREADABLE_REQUEST_MESSAGE, fail, json, readJson } from "./http";
 import { isCloudBlocked } from "./blocks";
-import { accountCreditsBuy, visitorPromoReward } from "./creditsBuy";
-import { openPromoCode, payPromoQuietly, promoUseOf, promoUsedMessage, readPromoUse, redeemPromoCode } from "./promoCodes";
+import { SHOWN_CREDIT_MILLI } from "./plans";
+import { pricingV3Mode } from "./sponsoredSwitch";
+import { AGE_UNKNOWN_MESSAGE, openPromoCode, payPromoQuietly, promoUseOf, promoUsedMessage, readPromoUse, redeemPromoCode } from "./promoCodes";
 import { checkDeviceRateLimit } from "../deviceAuthorization";
-import { GRANT_LANDED_SQL, loadAccount, logCloud, reportCloudFailure, resolveAccountCreatedAt, type AccountRow, type CloudEnv } from "./store";
+import { GRANT_LANDED_SQL, loadAccount, logCloud, readableAccountCreatedAt, reportCloudFailure, resolveAccountCreatedAt, type AccountRow, type CloudEnv } from "./store";
 
 /**
  * The referral program (README, "Referrals and the free plan"), and the one
@@ -147,29 +148,20 @@ export async function referralSummary(env: CloudEnv, account: AccountRow, now: n
   };
 }
 
-/** The summary as its own answer: with what a promo code's credits buy, which the account read adds itself. */
-async function summaryFor(request: Request, env: CloudEnv, userId: string, now: number): Promise<CloudReferralSummary> {
-  const account = await loadAccount(env, userId, now);
-  const summary = await referralSummary(env, account, now);
-  const { promo } = summary;
-  const buys = promo && promo.state !== "refused" ? await accountCreditsBuy(env, account, request, promo.milli, now) : null;
-  return promo && buys ? { ...summary, promo: { ...promo, buys } } : summary;
-}
-
 /* ---- Redeem ---- */
 
 const REFUSALS: Record<CloudInviteRefusalReason, { status: number; message: string }> = {
-  invalid_code: { status: 400, message: "That isn't a DAEX code. Paste an invite link, or type an invite or promo code." },
-  unknown_code: { status: 404, message: "DAEX doesn't know that code. Check it and try again." },
-  own_code: { status: 400, message: "That's your own invite code. Send it to a friend instead." },
-  already_referred: { status: 409, message: "This account already used an invite code, and it can't be changed." },
-  mutual: { status: 409, message: "That account already used your invite code, so you can't use theirs." },
-  too_late: { status: 403, message: `Invite codes can be entered for ${CLOUD_REFERRAL_ENTER_DAYS} days after you make your DAEX account.` },
-  rate_limited: { status: 429, message: "Too many tries. Wait a minute and try again." },
-  code_used: { status: 409, message: "This account already used a promo code. Each account gets one code, and it can't be changed." },
-  code_ended: { status: 410, message: "That code has ended, so it can't be added." },
-  code_used_up: { status: 410, message: "That code has been used as many times as it can be, so it can't be added." },
-  computer_used: { status: 403, message: "This computer already gave another DAEX account free credits, so a code can't add more here." },
+  invalid_code: { status: 400, message: "That isn't a code or an invite link" },
+  unknown_code: { status: 404, message: "DAEX doesn't know this code" },
+  own_code: { status: 400, message: "That's your own invite" },
+  already_referred: { status: 409, message: "You've already used an invite" },
+  mutual: { status: 409, message: "This friend already used your invite" },
+  too_late: { status: 403, message: "Codes are for new accounts" },
+  rate_limited: { status: 429, message: "Too many tries. Wait a minute." },
+  code_used: { status: 409, message: "You've already used a code" },
+  code_ended: { status: 410, message: "This code has ended" },
+  code_used_up: { status: 410, message: "This code has run out" },
+  computer_used: { status: 403, message: "This computer already got free credits" },
 };
 
 /** Codes one account may try in a minute: enough for typos, too few to guess codes. */
@@ -196,13 +188,13 @@ function refused(env: CloudEnv, userId: string, reason: CloudInviteRefusalReason
 }
 
 /** A promo code entered where an invite is (`promoCodes.ts`), paid at once when the account already used DAEX Cloud. */
-async function redeemPromo(request: Request, env: CloudEnv, userId: string, code: string, ctx: Ctx): Promise<Response> {
+async function redeemPromo(env: CloudEnv, userId: string, code: string, ctx: Ctx): Promise<Response> {
   const outcome = await redeemPromoCode(env, userId, code, "app", ctx);
   if (!outcome.ok && outcome.reason === "age_unknown") return fail("account_age_unknown", outcome.message, 503);
   if (!outcome.ok) return fail("invite_refused", outcome.message, REFUSALS[outcome.reason].status, { reason: outcome.reason });
   // A failed payment never loses the accepted code: the next account read pays it.
   const rewarded = (await payPromoQuietly(env, userId, ctx)) === "paid";
-  const referral = await summaryFor(request, env, userId, ctx.now);
+  const referral = await referralSummary(env, await loadAccount(env, userId, ctx.now), ctx.now);
   // An app from before promo codes names `rewardMilli` in its "added" notice, so here it is the code's own amount.
   return json({ result: "accepted", rewarded, referral: { ...referral, rewardMilli: referral.promo?.milli ?? referral.rewardMilli } } satisfies CloudInviteRedeemResult);
 }
@@ -213,7 +205,7 @@ async function redeem(request: Request, env: CloudEnv, userId: string, ctx: Ctx)
   if (!admitRedeemTry(userId, ctx.now)) return refused(env, userId, "rate_limited", ctx);
   const entered = parseCloudCode(body.code);
   if (!entered) return refused(env, userId, "invalid_code", ctx);
-  if (entered.kind === "promo") return redeemPromo(request, env, userId, entered.code, ctx);
+  if (entered.kind === "promo") return redeemPromo(env, userId, entered.code, ctx);
   const { code } = entered;
   const owner = await env.DB.prepare("select user_id from cloud_invite_codes where code = ?").bind(code).first<{ user_id: string }>();
   // A blocked inviter has no code to give: the same answer as no code at all.
@@ -234,7 +226,12 @@ async function redeem(request: Request, env: CloudEnv, userId: string, ctx: Ctx)
   if (await env.DB.prepare("select 1 as mutual from cloud_referrals where friend_user_id = ? and referrer_user_id = ?").bind(owner.user_id, userId).first()) {
     return refused(env, userId, "mutual", ctx);
   }
-  if (ctx.now >= (await accountCreatedAt(env, account, ctx.now)) + ENTER_WINDOW_MS) return refused(env, userId, "too_late", ctx);
+  const createdAt = await readableAccountCreatedAt(env, account, ctx.now, REFERRAL_CREATED_AT_SCOPE);
+  if (createdAt == null) {
+    logCloud("cloud.referral.age_unknown", { userId });
+    return fail("account_age_unknown", AGE_UNKNOWN_MESSAGE, 503);
+  }
+  if (ctx.now >= createdAt + ENTER_WINDOW_MS) return refused(env, userId, "too_late", ctx);
   // The primary key keeps one referrer however many redeems race here, a
   // promo code accepted meanwhile keeps this out, and the reverse-pair check runs inside the same statement, so two accounts
   // entering each other's codes at once can't both be saved.
@@ -377,7 +374,7 @@ export async function rewardAfterCloudChat(env: CloudEnv, userId: string, now: n
 export async function routeReferrals(request: Request, path: string, env: CloudEnv, userId: string, ctx: Ctx): Promise<Response | null> {
   if (path === CLOUD_PATHS.referrals) {
     if (request.method !== "GET") return fail("not_found", "DAEX Cloud has no such route.", 404);
-    return json(await summaryFor(request, env, userId, ctx.now));
+    return json(await referralSummary(env, await loadAccount(env, userId, ctx.now), ctx.now));
   }
   if (path === CLOUD_PATHS.referralsRedeem) {
     if (request.method !== "POST") return fail("not_found", "DAEX Cloud has no such route.", 404);
@@ -427,7 +424,9 @@ export async function handleInviteLookup(request: Request, env: CloudEnv): Promi
   if (entered?.kind === "promo") {
     const promo = await openPromoCode(env, entered.code);
     if (!promo) return answer(404, { error: { code: "not_found", message: "That code isn't valid." } });
-    return answer(200, { firstName: null, promo: { ...promo, ...(await visitorPromoReward(env, request, promo.milli)) } } satisfies CloudInviteLookup);
+    // The amount as a new account's app shows it.
+    const credits = Math.round(promo.milli / ((await pricingV3Mode(env)) === "all" ? SHOWN_CREDIT_MILLI : 1000));
+    return answer(200, { firstName: null, promo: { ...promo, credits } } satisfies CloudInviteLookup);
   }
   const code = entered?.code ?? null;
   const owner = code ? await env.DB.prepare("select user_id from cloud_invite_codes where code = ?").bind(code).first<{ user_id: string }>() : null;

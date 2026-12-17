@@ -1,19 +1,17 @@
 import { useEffect, useState } from "react";
 import { useLocation } from "react-router-dom";
 import { ArrowRight, Gift, X } from "lucide-react";
-import { BRAND } from "../../../desktop/src/shared/brand";
 import { MARKETING_CTA_LABELS, MARKETING_CTA_POSITIONS } from "../lib/marketingAnalytics";
 import {
   closePromoBar,
   decorateWebClientLinkWithPromo,
   forgetPromoCode,
   keepPromoCodeFrom,
-  promoRewardOf,
   useKeptPromo,
   usePromoOffer,
 } from "../lib/promoCode";
 import { CLOUD_SIGNUP_HREF } from "./dx/ctas";
-import { PromoCodeChip, PromoGiftTile } from "./PromoGift";
+import { PromoGift } from "./PromoGift";
 
 /** Link and card pages: they hand off to the app, or carry a friend's own invite. */
 const QUIET_PATHS = /^\/(_og|open|pair|device|invite)(\/|$)/;
@@ -61,26 +59,17 @@ export function PromoCodeBar() {
     return (
       <aside role="status" className={shell}>
         <Gift className="h-5 w-5 shrink-0 text-[#c9b8ff]" aria-hidden />
-        <p className="m-0 text-[14px] leading-snug">The code {ended} doesn't work any more. You can still sign up free.</p>
+        <p className="m-0 text-[14px] leading-snug">This code has ended. You can still sign up free.</p>
         {close(() => setEnded(null))}
       </aside>
     );
   }
   // Wait for the server's word, so the bar never promises credits and then takes them back.
   if (!promo || promo.closed || !offer || offer.state === "closed") return null;
-  const reward = promoRewardOf(offer);
   return (
-    <aside aria-label="Promo code" className={`${shell} max-sm:flex-wrap sm:gap-4 sm:py-3.5`}>
-      <PromoGiftTile className="max-sm:hidden" />
+    <aside aria-label="Promo code" className={`${shell} max-sm:flex-wrap sm:gap-6 sm:py-3`}>
       <div className="min-w-0 max-sm:flex-1">
-        <p className="m-0 flex flex-wrap items-center gap-x-2.5 gap-y-1 text-[17px] font-semibold leading-snug tracking-[-0.01em]">
-          {reward?.title ?? `Your code adds free ${BRAND.CLOUD_NAME} credits`}
-          <PromoCodeChip code={promo.code} />
-        </p>
-        {reward?.buys && <p className="m-0 mt-1 text-[13.5px] leading-snug text-white/90">{reward.buys}</p>}
-        <p className="m-0 mt-0.5 text-[12.5px] leading-snug text-white/65">
-          {reward?.when ?? `For new accounts. They arrive the first time you use ${BRAND.CLOUD_NAME}.`} {reward?.keeps ?? "They never expire."}
-        </p>
+        <PromoGift code={promo.code} offer={offer} />
       </div>
       <a
         href={CLOUD_SIGNUP_HREF}

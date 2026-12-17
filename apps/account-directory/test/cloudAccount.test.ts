@@ -3134,7 +3134,7 @@ describe("ADE Cloud earned hours, referrals and the free plan per computer", () 
     expect(grants(OWNER)).toHaveLength(1);
   });
 
-  it("a promo code is only for an account's first 30 days, by its sign-up date and never by a date that only looks new", async () => {
+  it("a promo code and a friend's invite are only for an account's first 30 days, by its sign-up date and never by a date that only looks new", async () => {
     harness.env.CLERK_SECRET_KEY = "sk_test_clerk";
     const inner = globalThis.fetch;
     let signedUpAt: number | null = null;
@@ -3154,12 +3154,15 @@ describe("ADE Cloud earned hours, referrals and the free plan per computer", () 
     clock = testClock;
 
     signedUpAt = clock - 30 * DAY;
-    expect(await redeem(old, "SHIPIOS")).toEqual({ refused: "too_late" });
+    const { code: invite } = (await (await harness.send(old, "GET", "/cloud/referrals")).json()) as { code: string };
+    const { code: theirs } = (await (await harness.send(OTHER, "GET", "/cloud/referrals")).json()) as { code: string };
+    for (const code of ["SHIPIOS", theirs]) expect(await redeem(old, code)).toEqual({ refused: "too_late" });
     signedUpAt = clock - 30 * DAY + HOUR;
     expect(await redeem(fresh, "SHIPIOS")).toMatchObject({ result: "accepted" });
     // The sign-up date can't be read: no answer yet, so the app keeps the code and nothing is written.
     signedUpAt = null;
-    expect((await harness.send(unread, "POST", "/cloud/referrals/redeem", { code: "SHIPIOS" })).status).toBe(503);
+    for (const code of ["SHIPIOS", invite]) expect((await harness.send(unread, "POST", "/cloud/referrals/redeem", { code })).status).toBe(503);
+    expect(harness.rows("select 1 from cloud_referrals")).toEqual([]);
     expect(uses()).toEqual([{ user_id: fresh, code: "SHIPIOS", state: "pending" }]);
   });
 
@@ -15739,17 +15742,11 @@ describe("Pricing v3's ad price", () => {
         clock += MINUTE; // past the read's settings cache
         return (await handlePublicPricing(new Request("https://directory.test/public/pricing"), harness.env)).json();
       };
-      // What a promo code's credits buy, as the ad's visitor reads it: the same rates and switches.
-      const promo = async (cf?: Row) => {
-        const request = new Request("https://directory.test/invites/SHIPIOS");
-        if (cf) Object.defineProperty(request, "cf", { value: cf });
-        return ((await (await handleInviteLookup(request, harness.env)).json()) as { promo: unknown }).promo;
-      };
+      // A promo code's amount, as the ad's visitor reads it: in the unit their new account will show.
+      const promo = async () => ((await (await handleInviteLookup(new Request("https://directory.test/invites/SHIPIOS"), harness.env)).json()) as { promo: unknown }).promo;
       expect((await account()).catalog.mac).toMatchObject({ creditMilliPerMinute: 500, adCreditMilliPerMinute: 400 });
       expect(await site()).toMatchObject({ pricingV3: true, mac: true });
-      expect(await promo()).toMatchObject({ credits: 300, buys: "About 60 min of Cloud Mac, or 30 hours on Medium Linux." });
-      // Where ads start on by default, the price with ads, and it says so.
-      expect(await promo({ country: "US", regionCode: "TX", asn: HOME })).toMatchObject({ credits: 300, buys: "About 75 min of Cloud Mac, or 37 hours on Medium Linux, with ads on." });
+      expect(await promo()).toEqual({ code: "SHIPIOS", milli: 30_000, credits: 300 });
       // Testers only: the website shows no Mac.
       setting("mac_computers", "testers");
       expect(await site()).toMatchObject({ pricingV3: true, mac: false });
@@ -15770,7 +15767,7 @@ describe("Pricing v3's ad price", () => {
       expect(today.catalog).not.toHaveProperty("creditScale");
       expect(today).not.toHaveProperty("pricing");
       expect(await site()).toEqual({ pricingV3: false });
-      expect(await promo()).toMatchObject({ credits: 30, buys: "About 30 hours on Medium Linux." });
+      expect(await promo()).toMatchObject({ credits: 30 });
     });
 
     describe("its screen (POST /cloud/instances/:id/mac-view)", () => {
