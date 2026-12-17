@@ -14,7 +14,8 @@ import type {
   CreateLaneFromPrBranchPreflightResult,
   LaneSummary,
 } from "../../../shared/types";
-import { buildDeeplink, type DeeplinkEnvelope } from "../../../shared/deeplinks";
+import { buildDeeplink, machineHintOfNavigationTarget, type DeeplinkEnvelope } from "../../../shared/deeplinks";
+import { isWebClientMode } from "../../lib/webClientMode";
 import { accountMachineDisplayName } from "../../../shared/accountDirectory";
 import { sameMachineKey } from "../../../shared/machineAddress";
 import { useAccountMachines } from "../../lib/account";
@@ -121,16 +122,6 @@ function targetEnvelope(target: AppNavigationTarget): DeeplinkEnvelope | null {
   return null;
 }
 
-/**
- * The computer a chat link names without its project (`accountMachineKey`
- * alone), or null. A link with the pair was routed to that project already.
- */
-function chatLinkMachineHint(target: AppNavigationTarget): string | null {
-  if (target.kind !== "work" && target.kind !== "chat") return null;
-  if (target.ownership?.accountMachineKey && target.ownership.projectId) return null;
-  return target.accountMachineKey?.trim() || null;
-}
-
 /** The link again, for the owner routing: it asks that computer which project holds the chat. */
 function chatLinkUrl(target: AppNavigationTarget, accountMachineKey: string): string | null {
   if ((target.kind !== "work" && target.kind !== "chat") || !target.sessionId) return null;
@@ -161,6 +152,8 @@ export function InboundDeeplinkModal({
   const [loading, setLoading] = React.useState(false);
   const [busy, setBusy] = React.useState(false);
   const [error, setError] = React.useState<string | null>(null);
+  /** A step the person takes on the chat's computer, when this one can't open it there. */
+  const [openThereStep, setOpenThereStep] = React.useState<string | null>(null);
   const branchTarget = currentTarget.kind === "branch" ? currentTarget : null;
   const isBranchOnly = branchTarget ? !branchTarget.prNumber : false;
   const laneImportAvailable = typeof window.ade?.lanes?.importBranch === "function";
@@ -168,7 +161,7 @@ export function InboundDeeplinkModal({
   const tabCopyPin = useTabCopyPin();
   const tabCopyPinKey = tabCopyPin?.key ?? null;
   // A chat link that names its computer: the box says which one, and whether it is online.
-  const machineHint = currentTarget.kind === "foreign" ? chatLinkMachineHint(currentTarget.original) : null;
+  const machineHint = currentTarget.kind === "foreign" ? machineHintOfNavigationTarget(currentTarget.original) : null;
   const thisMachineKey = useThisMachineKey(machineHint != null);
   const { machines: accountMachines } = useAccountMachines(machineHint != null);
 
@@ -343,53 +336,51 @@ export function InboundDeeplinkModal({
 
     if (currentTarget.kind !== "foreign") return null;
     const remoteHint = machineHint && !(thisMachineKey && sameMachineKey(machineHint, thisMachineKey)) ? machineHint : null;
-    if (remoteHint) {
-      const machine = accountMachines.find((entry) => sameMachineKey(entry.machineKey, remoteHint)) ?? null;
-      const name = (machine && accountMachineDisplayName(machine)) || "another computer";
-      const linked = currentTarget.original;
-      if ((linked.kind === "work" || linked.kind === "chat") && linked.missingOnMachine) {
-        return renderFrame(
-          "Chat not found",
-          <div style={{ fontFamily: SANS_FONT, fontSize: 13, color: COLORS.textPrimary, lineHeight: 1.5 }}>
-            {machine ? name : "Its computer"} doesn't have this chat. It may have been archived or deleted.
-          </div>,
-          [{ label: "Close", onClick: onClose, variant: "secondary" }],
-        );
-      }
-      const url = chatLinkUrl(currentTarget.original, remoteHint);
+    const remoteMachine = remoteHint ? accountMachines.find((entry) => sameMachineKey(entry.machineKey, remoteHint)) ?? null : null;
+    const remoteName = (remoteMachine && accountMachineDisplayName(remoteMachine)) || "another computer";
+    const original = currentTarget.original;
+    // Its computer answered that it has no such chat.
+    const missingThere = (original.kind === "work" || original.kind === "chat") && Boolean(original.missingOnMachine);
+    if (remoteHint && !missingThere) {
+      const url = chatLinkUrl(original, remoteHint);
       const openThere = async () => {
         const handOff = window.ade?.app?.openOwnedDeeplink;
+        const step = `Open ${BRAND.NAME} on ${remoteName} to see this chat.`;
         if (!url || !handOff) {
-          setError(`Open ${BRAND.NAME} on ${name} to see this chat.`);
+          setOpenThereStep(step);
           return;
         }
         setBusy(true);
         setError(null);
         try {
-          if (!(await handOff(url))) setError(`Open ${BRAND.NAME} on ${name} to see this chat.`);
-          else onClose();
+          if (await handOff(url)) onClose();
+          else setOpenThereStep(step);
         } catch (err) {
           setError(formatActionError(err));
         } finally {
           setBusy(false);
         }
       };
-      const detail = !machine
+      // The web client can't ask a computer where its chat is, so it can't open it there.
+      const canOpenThere = Boolean(remoteMachine) && !isWebClientMode();
+      const detail = openThereStep ?? (!remoteMachine
         ? `That computer isn't on your ${BRAND.NAME} account here. Sign it in, then try again.`
-        : machine.online
-          ? `${BRAND.NAME} couldn't open it from here yet.`
-          : `${name} is offline. Open ${BRAND.NAME} on it, then try again.`;
+        : !remoteMachine.online
+          ? `${remoteName} is offline. Open ${BRAND.NAME} on it, then try again.`
+          : canOpenThere
+            ? `${BRAND.NAME} couldn't open it from here yet.`
+            : `Open ${BRAND.NAME} on ${remoteName} to see this chat.`);
       return renderFrame(
         "Chat on another computer",
         <>
-          <div style={{ fontFamily: SANS_FONT, fontSize: 13, color: COLORS.textPrimary, lineHeight: 1.5 }}>This chat is on {name}.</div>
+          <div style={{ fontFamily: SANS_FONT, fontSize: 13, color: COLORS.textPrimary, lineHeight: 1.5 }}>This chat is on {remoteName}.</div>
           <div style={{ fontFamily: SANS_FONT, fontSize: 12, color: COLORS.textSecondary, lineHeight: 1.5 }}>{detail}</div>
         </>,
         [
           { label: "Close", onClick: onClose, disabled: busy, variant: "secondary" },
-          ...(machine
+          ...(remoteMachine && canOpenThere
             ? [{
-              label: busy ? "Opening..." : machine.online ? `Open on ${name}` : "Try again",
+              label: busy ? "Opening..." : remoteMachine.online ? `Open on ${remoteName}` : "Try again",
               onClick: () => void openThere(),
               disabled: busy || !url,
               variant: "solid" as const,
@@ -401,16 +392,19 @@ export function InboundDeeplinkModal({
     const envelope = currentTarget.envelope;
     const repoLabel = envelope?.repoOwner && envelope.repoName ? `${envelope.repoOwner}/${envelope.repoName}` : null;
     // A link that names its machine and project was routed to that project, so
-    // what it points at is gone from it, not somewhere else.
-    const original = currentTarget.original;
-    const owned = (original.kind === "lane" || original.kind === "chat" || original.kind === "work")
-      && Boolean(original.ownership?.accountMachineKey && original.ownership.projectId);
-    const headline = owned
-      ? `This ${currentTarget.entity} is no longer in this project. It may have been archived or deleted.`
-      : repoLabel
-        ? `This ${currentTarget.entity} lives in ${repoLabel} on another machine.`
-        // No repo and no connected machine holds it: do not claim where it lives.
-        : `${BRAND.NAME} cannot find this ${currentTarget.entity} on this machine or on a connected machine.`;
+    // what it points at is gone from it, not somewhere else. So is a chat its
+    // computer says it doesn't have.
+    const owned = missingThere || ((original.kind === "lane" || original.kind === "chat" || original.kind === "work")
+      && Boolean(original.ownership?.accountMachineKey && original.ownership.projectId));
+    const missingOn = !remoteHint ? "This computer" : remoteMachine ? remoteName : "Its computer";
+    const headline = missingThere
+      ? `${missingOn} doesn't have this chat. It may have been archived or deleted.`
+      : owned
+        ? `This ${currentTarget.entity} is no longer in this project. It may have been archived or deleted.`
+        : repoLabel
+          ? `This ${currentTarget.entity} lives in ${repoLabel} on another machine.`
+          // No repo and no connected machine holds it: do not claim where it lives.
+          : `${BRAND.NAME} cannot find this ${currentTarget.entity} on this machine or on a connected machine.`;
     const hasRepo = Boolean(envelope?.repoOwner && envelope.repoName);
     const actions: React.ReactNode[] = [];
     if (hasRepo && envelope?.branch) {

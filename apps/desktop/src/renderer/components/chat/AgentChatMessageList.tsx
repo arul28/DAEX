@@ -7286,8 +7286,8 @@ function AgentChatMessageListMain({
   // does not hold.
   const scopeLaneName = chatScope.lane?.id === laneId ? chatScope.lane?.name ?? null : null;
   const createIssueFromSelection = useCallback((text: string) => {
-    requestIssueCreate(issueCreateRequestFromSelection(text, { sessionId: sessionId ?? null, laneId: laneId ?? null, laneName: scopeLaneName }));
-  }, [laneId, scopeLaneName, sessionId]);
+    requestIssueCreate(issueCreateRequestFromSelection(text, { sessionId: sessionId ?? null, laneId: laneId ?? null, laneName: scopeLaneName, binding: chatScope.binding }));
+  }, [chatScope.binding, laneId, scopeLaneName, sessionId]);
   const contentWrapperRef = useRef<HTMLDivElement | null>(null);
   const olderHistorySentinelRef = useRef<HTMLDivElement | null>(null);
   const lastHandledScrollToRowRequestIdRef = useRef<number | null>(null);

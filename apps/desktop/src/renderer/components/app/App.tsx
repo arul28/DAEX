@@ -1,4 +1,5 @@
 import { globalVoiceRecorder } from "../../services/globalVoiceRecorder";
+import { logRendererDebugEvent } from "../../lib/debugLog";
 import { sameRepositoryNow } from "../../state/accountProjectListStore";
 import React from "react";
 import { useAccountSettingsSync } from "../../lib/useAccountSettingsSync";
@@ -401,14 +402,18 @@ const LazyFallback = RouteLoadingFallback;
 /** How long a window that just opened for a link waits for its project. */
 const LINK_WINDOW_BINDING_WAIT_MS = 8_000;
 
+/** A request that names its computer (and project): main sent it to a window for that project. */
+function namesOwner(target: AppNavigationTarget): boolean {
+  return "ownership" in target && Boolean(target.ownership?.accountMachineKey);
+}
+
 /**
  * Main sends a link that names its computer to a window it has just bound to
  * that project, and the binding can reach this window a beat after the link.
  * The link waits for it (briefly), so it opens in that project, not in none.
  */
 function whenWindowBoundFor(target: AppNavigationTarget): Promise<void> {
-  const owned = "ownership" in target && Boolean(target.ownership?.accountMachineKey);
-  if (!owned || useAppStore.getState().projectBinding) return Promise.resolve();
+  if (!namesOwner(target) || useAppStore.getState().projectBinding) return Promise.resolve();
   return new Promise((resolve) => {
     let done = false;
     const finish = () => {
@@ -1777,14 +1782,17 @@ function AppNavigationBridge() {
   }, [location.pathname, location.search]);
   const lastProjectBindingKeyRef = React.useRef<string | null>(projectBinding?.key ?? null);
   const expectedProgrammaticBindingKeyRef = React.useRef<string | null>(null);
+  /** A link main sent before this window had a project: its first binding is the link's, not a switch. */
+  const linkAwaitsFirstBindingRef = React.useRef(false);
   React.useEffect(() => {
     const nextBindingKey = projectBinding?.key ?? null;
     if (nextBindingKey !== lastProjectBindingKeyRef.current) {
-      // A window getting its first project (one opened for a link) left no
-      // project, so a request waiting in it goes on.
-      const firstBinding = lastProjectBindingKeyRef.current == null;
+      // A window opened for a link gets that link's project first: the link
+      // waiting in it goes on.
+      const linkBinding = lastProjectBindingKeyRef.current == null && linkAwaitsFirstBindingRef.current;
       lastProjectBindingKeyRef.current = nextBindingKey;
-      if (firstBinding) {
+      if (linkBinding) {
+        linkAwaitsFirstBindingRef.current = false;
         if (expectedProgrammaticBindingKeyRef.current === nextBindingKey) expectedProgrammaticBindingKeyRef.current = null;
         return;
       }
@@ -1839,7 +1847,10 @@ function AppNavigationBridge() {
       if (activeBindingMatchesOwner()) return true;
       const binding = useAppStore.getState().projectBinding ?? projectBindingRef.current;
       if (!ownerMachineKey || !binding || binding.kind === "local") return false;
-      const snapshot = await window.ade?.remoteRuntime?.getConnectionSnapshot?.().catch(() => null);
+      const snapshot = await window.ade?.remoteRuntime?.getConnectionSnapshot?.().catch((error: unknown) => {
+        logRendererDebugEvent("deeplink.connection_snapshot_failed", { error: error instanceof Error ? error.message : String(error) });
+        return null;
+      });
       const machineKey = snapshot?.connections
         ?.find((conn) => conn.target.id === binding.targetId)
         ?.target.pairedMachine?.machineKey?.trim();
@@ -2488,7 +2499,14 @@ function AppNavigationBridge() {
       // tags those `deeplink:*`) that landed on its target. A notification's
       // own jump is not a link someone opened.
       const isLink = request.source?.startsWith("deeplink:") === true;
-      void whenWindowBoundFor(request.target).then(() => dispatchLatest(request.target)).then((landed) => {
+      const seqAtArrival = navigationSeqRef.current;
+      if (namesOwner(request.target) && lastProjectBindingKeyRef.current == null) linkAwaitsFirstBindingRef.current = true;
+      void whenWindowBoundFor(request.target).then(() => {
+        // No project came: a later one the person picks is theirs.
+        if (!useAppStore.getState().projectBinding) linkAwaitsFirstBindingRef.current = false;
+        // The person went elsewhere while the window waited for its project.
+        return navigationSeqRef.current === seqAtArrival ? dispatchLatest(request.target) : false;
+      }).then((landed) => {
         if (landed && isLink) markFoundHere("deep-links");
       });
     });
@@ -2561,7 +2579,7 @@ function AppNavigationBridge() {
           id: "deeplink-unreadable",
           tone: "error",
           title: `${BRAND.NAME} can't read this link`,
-          message: "Part of it is missing. Ask for a new one.",
+          message: "Ask for a new link, or update DAEX.",
           report: false,
         });
         return;

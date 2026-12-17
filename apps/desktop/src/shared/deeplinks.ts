@@ -160,8 +160,19 @@ export function accountProjectIdOfTarget(target: DeeplinkTarget | null | undefin
 }
 
 /** A session link's lone computer (`accountMachineKey` without `projectId`), or null. */
-export function machineHintOfTarget(target: DeeplinkTarget | null | undefined): string | null {
+function machineHintOfTarget(target: DeeplinkTarget | null | undefined): string | null {
   if (target?.kind !== "session" || target.ownership) return null;
+  return target.accountMachineKey?.trim() || null;
+}
+
+/**
+ * The same, for a chat navigation: the computer a chat link names without its
+ * project, or null (no chat, or the link carries the pair and was routed to
+ * that project already).
+ */
+export function machineHintOfNavigationTarget(target: AppNavigationTarget): string | null {
+  if ((target.kind !== "work" && target.kind !== "chat") || !target.sessionId?.trim()) return null;
+  if (target.ownership?.accountMachineKey?.trim() && target.ownership.projectId?.trim()) return null;
   return target.accountMachineKey?.trim() || null;
 }
 

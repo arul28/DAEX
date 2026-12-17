@@ -405,21 +405,22 @@ export function IssueCreateDialog({ request, onClose }: { request: IssueCreateRe
   }, [insertAtCursor, provider]);
 
   /* Create */
-  // The issue is read outside DAEX: its chat link names this computer and
-  // project, so it opens on the right computer from anywhere.
+  // The issue is read outside DAEX: its chat link names the chat's computer
+  // and project, so it opens on the right computer from anywhere.
   const [chatLinkOwnership, setChatLinkOwnership] = useState<DeeplinkOwnership | null>(null);
   const contextSessionId = request.context?.sessionId ?? null;
+  const contextBinding = request.context?.binding ?? null;
   useEffect(() => {
     setChatLinkOwnership(null);
     if (!contextSessionId) return;
     let cancelled = false;
-    void linkOwnershipFor(pinRef.current).then((ownership) => {
+    void linkOwnershipFor(contextBinding ?? pinRef.current).then((ownership) => {
       if (!cancelled) setChatLinkOwnership(ownership);
     });
     return () => {
       cancelled = true;
     };
-  }, [contextSessionId, pinKey]);
+  }, [contextBinding, contextSessionId, pinKey]);
   const contextFooter = useMemo(() => {
     const sessionId = request.context?.sessionId;
     if (!sessionId) return "";

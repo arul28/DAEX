@@ -1159,6 +1159,8 @@ import {
 } from "../../../../../ade-cli/src/services/account/sharedAccountAuthService";
 import { switchDesktopUpdateTrack } from "../updates/accountTrackSync";
 import { readLocalAccountMachineKey } from "../../../../../ade-cli/src/services/account/accountMachineSignOut";
+import { chatLocateSaysMissing, readChatLocateScope, unwrapChatLocateAnswer } from "../../../shared/chatLocateAnswer";
+import type { ChatLocateAnswer } from "../deeplinks/ownerAwareNavigation";
 import { readMachinesForgottenAt, recordMachinesForgotten } from "../remoteRuntime/machinesForgottenMarker";
 import { setCloudApiMachineIdentity } from "../../../shared/cloudApiClient";
 import { resolveMachineAdeLayout } from "../../../../../ade-cli/src/services/projects/machineLayout";
@@ -1969,10 +1971,6 @@ function prChatLinkBoolean(raw: unknown, field: string): boolean | undefined {
 const ATTENTION_ACCOUNT_READ_MS = 6_000;
 /** How long a link waits for a computer to say which project holds a chat. */
 const CHAT_LOCATE_TIMEOUT_MS = 5_000;
-/** A computer's answer to `chats.locate`: the project holding the chat, or that it has none. */
-type ChatLocateAnswer =
-  | { state: "found"; projectId: string; rootPath: string | null }
-  | { state: "missing" };
 /** A live computer on a list read this recently wins over a missing saved-chat answer. */
 const SAVED_CHAT_LIVE_LIST_MS = 5 * 60_000;
 
@@ -16021,13 +16019,10 @@ export function registerIpc({
       const id = sessionId.trim();
       if (!key || !id) return null;
       const readScope = (answer: unknown): ChatLocateAnswer | null => {
-        const value = answer && typeof answer === "object" && "result" in answer ? (answer as { result: unknown }).result : answer;
-        if (value && typeof value === "object" && (value as { found?: unknown }).found === false) return { state: "missing" };
-        const scope = value && typeof value === "object" ? (value as { scope?: unknown }).scope : null;
-        if (!scope || typeof scope !== "object") return null;
-        const record = scope as { kind?: unknown; projectId?: unknown; rootPath?: unknown };
-        if (record.kind !== "project" || typeof record.projectId !== "string" || !record.projectId.trim()) return null;
-        return { state: "found", projectId: record.projectId.trim(), rootPath: typeof record.rootPath === "string" ? record.rootPath : null };
+        const value = unwrapChatLocateAnswer(answer);
+        if (chatLocateSaysMissing(value)) return { state: "missing" };
+        const scope = readChatLocateScope(value);
+        return scope?.kind === "project" ? { state: "found", projectId: scope.projectId } : null;
       };
       try {
         if (sameMachineKey(key, runtimeBridge.getLocalMachineIdentity().machineKey)) {

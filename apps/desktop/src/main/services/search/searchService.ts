@@ -98,7 +98,7 @@ export type SearchServiceDeps = {
   chatTranscriptsDir: string;
   logger?: Logger | null;
   repoSlug?: () => Promise<{ owner: string; name: string } | null>;
-  /** This computer and project, so a result's chat link opens here from any computer. */
+  /** This computer and project, so a result's chat link opens here from any computer. Never throws. */
   linkOwnership?: () => DeeplinkOwnership | null;
   sessions: {
     list: () => Promise<TerminalSessionSummary[]>;
@@ -226,16 +226,21 @@ function chatEventSteerId(envelope: AgentChatEventEnvelope): string | null {
 
 export type SearchService = ReturnType<typeof createSearchService>;
 
+/** How long one read of this project's link ownership serves search links. */
+const LINK_OWNERSHIP_READ_MS = 30_000;
+
 export function createSearchService(deps: SearchServiceDeps) {
-  const linkOwnershipNow = (): DeeplinkOwnership | null => {
-    try {
-      return deps.linkOwnership?.() ?? null;
-    } catch {
-      return null;
-    }
-  };
   const logger = deps.logger ?? null;
   const now = deps.now ?? (() => new Date());
+  // One read per short window: indexing calls this for every session, and it reads a file.
+  let linkOwnershipRead: { at: number; value: DeeplinkOwnership | null } | null = null;
+  const linkOwnershipNow = (): DeeplinkOwnership | null => {
+    const at = now().getTime();
+    if (!linkOwnershipRead || at - linkOwnershipRead.at > LINK_OWNERSHIP_READ_MS) {
+      linkOwnershipRead = { at, value: deps.linkOwnership?.() ?? null };
+    }
+    return linkOwnershipRead.value;
+  };
 
   let index: SearchIndexDb | null = null;
   let disposed = false;

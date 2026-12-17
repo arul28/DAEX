@@ -1558,7 +1558,7 @@ import {
 } from "../ai/providerRuntimeHealth";
 import { savedSignInPresent } from "../ai/providerConnectionStatus";
 import { resolveAdeLayout } from "../../../shared/adeLayout";
-import { buildDeeplink, type DeeplinkOwnership, type DeeplinkTarget } from "../../../shared/deeplinks";
+import { buildDeeplink, type BuildOptions, type DeeplinkOwnership, type DeeplinkTarget } from "../../../shared/deeplinks";
 import {
   MCP_APP_RESOURCE_MIME_TYPE,
   MCP_APP_TOOL_CALL_METADATA_KEY,
@@ -14615,7 +14615,7 @@ export function createAgentChatService(args: {
    * This computer and project, for links to this project's chats in notices
    * (a subagent waiting on the user, a plan handed to a new chat): with the
    * project, another computer opens the chat without searching for it. Null
-   * or absent for a runtime with no project (personal chats).
+   * or absent for a runtime with no project (personal chats). Never throws.
    */
   getLinkOwnership?: () => DeeplinkOwnership | null;
   prService?: ReturnType<typeof createPrService> | null;
@@ -63897,13 +63897,12 @@ export function createAgentChatService(args: {
       return name;
     })
     .catch(() => null);
-  const childChatLink = (child: ManagedChatSession): string => sessionLinkFromHere(child.session);
   /** The host name without its network suffix ("Mac.lan" → "Mac"): the last resort. */
   const shortHostName = (): string => localMachineName("this computer").replace(/\.(?:lan|local|home|localdomain)$/i, "");
   /** Now, for a notice that can't wait: the account's name once read, else the short host name. */
   const childChatWhereaboutsNow = (child: ManagedChatSession): { link: string; machine: string } => {
     if (accountMachineNameForNotices == null) void refreshNoticeMachineName();
-    return { link: childChatLink(child), machine: accountMachineNameForNotices ?? shortHostName() };
+    return { link: sessionLinkFromHere(child.session), machine: accountMachineNameForNotices ?? shortHostName() };
   };
   // A takeover, reparenting or an answer can land while we look up the machine.
   const childCardStillReportable = (child: ManagedChatSession, itemId: string, parentId: string): boolean =>
@@ -67546,22 +67545,16 @@ export function createAgentChatService(args: {
    */
   function sessionLinkFromHere(
     session: Pick<AgentChatSession, "id" | "laneId" | "surface">,
-    options?: Parameters<typeof buildDeeplink>[1],
+    options?: BuildOptions,
   ): string {
-    let ownership: DeeplinkOwnership | null = null;
-    if (!isPersonalSession(session)) {
-      try {
-        ownership = args.getLinkOwnership?.() ?? null;
-      } catch {
-        ownership = null;
-      }
-    }
-    const machineKey = ownership ? "" : localCrossMachineKey();
+    const ownership = isPersonalSession(session) ? null : args.getLinkOwnership?.() ?? null;
+    const machineKey = localCrossMachineKey();
+    const place = ownership ? { ownership } : machineKey ? { accountMachineKey: machineKey } : {};
     return buildDeeplink({
       kind: "session",
       sessionId: session.id,
       ...(session.laneId ? { laneId: session.laneId } : {}),
-      ...(ownership ? { ownership } : machineKey ? { accountMachineKey: machineKey } : {}),
+      ...place,
     }, options);
   }
   /**
