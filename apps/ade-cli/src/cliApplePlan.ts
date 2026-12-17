@@ -241,6 +241,9 @@ export function parseApplePlanArgs(
       i = taken.nextIdx;
       continue;
     }
+    if (/^--configuration(?:=|$)/.test(token)) {
+      throw new Error("Apple plans do not select a build configuration. Use daex apple launch --configuration <Debug|Release>.");
+    }
     if (token.startsWith("-")) {
       const name = token.split("=")[0]!;
       const near = nearestFlag(name, PLAN_FLAGS);
@@ -248,6 +251,11 @@ export function parseApplePlanArgs(
     }
     const lower = token.toLowerCase();
     if (!intent) {
+      if (lower === "run" || lower === "launch") {
+        process.stderr.write(`daex apple plan ${lower} is an alias. Use preview: daex apple plan preview\n`);
+        intent = "preview";
+        continue;
+      }
       if (!isMobilePlanIntent(lower)) {
         const near = nearestFlag(lower, MOBILE_PLAN_INTENTS);
         throw new Error(`Unknown plan intent '${token}'.${near ? ` Did you mean ${near}?` : ""} Expected one of: ${MOBILE_PLAN_INTENTS.join(", ")}.`);

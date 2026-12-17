@@ -26,6 +26,7 @@ function brand(title) {
 }
 
 export const Anthropic = brand("Anthropic");
+export const Antigravity = brand("Antigravity");
 export const Claude = brand("Claude");
 export const Codex = brand("Codex");
 export const Cursor = brand("Cursor");

@@ -303,8 +303,9 @@ npx wrangler d1 create ade-push-relay   # one time; put the id in wrangler.jsonc
 npm run deploy                          # checks the schema, applies D1 migrations and triggers, deploys
 ```
 
-Wrangler reads `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID` (from
-`ade secrets get …`). Do not print the values.
+To use the project secrets, run
+`daex secrets exec --env CLOUDFLARE_API_TOKEN,CLOUDFLARE_ACCOUNT_ID -- npm run deploy`.
+Do not print the values.
 
 ### APNs signing key
 

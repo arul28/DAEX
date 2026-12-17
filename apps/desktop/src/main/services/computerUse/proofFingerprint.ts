@@ -40,16 +40,18 @@ export class ProofDuplicateError extends Error {
   readonly existingArtifactId: string | null;
   readonly cite: string | null;
 
-  constructor(existing: DuplicateProofMatch) {
-    const cite = existing.artifactId ? proofCitationMarkdown(existing.artifactId, existing.title) : null;
-    // The earlier proof's own cite: a shot ADE filed when it was taken is
-    // shown by citing that row, which keeps its original time and caption.
+  // Fingerprinting is project-wide. Only the authenticated RPC boundary
+  // can decide whether the earlier row is readable by this caller.
+  constructor(existing: DuplicateProofMatch, visible = false, owner?: { ownerKind: string; ownerId: string } | null) {
+    const cite = visible && existing.artifactId ? proofCitationMarkdown(existing.artifactId, existing.title) : null;
+    const scope = owner ? `${owner.ownerKind === "lane" ? "lane" : "chat"} ${owner.ownerId}` : "another chat or lane";
     super(encodeCodedErrorMessage(
       PROOF_DUPLICATE_CODE,
-      `Same bytes as "${existing.title}" (filed ${formatLocalWhen(existing.createdAt)}). `
-      + (cite
-        ? `This file is already proof; to show it, cite the earlier one:\ncite: ${cite}`
-        : "This file is already proof. Record a new one, or report that recording failed."),
+      cite
+        ? `Same bytes as "${existing.title}" (filed ${formatLocalWhen(existing.createdAt)}). Use the earlier proof.\ncite: ${cite}`
+        : existing.artifactId
+          ? `These bytes are already proof in ${scope}, outside your proof scope. Record fresh proof here.`
+          : "This file is already proof. Record a new one, or report that recording failed.",
     ));
     this.name = "ProofDuplicateError";
     this.existing = existing;

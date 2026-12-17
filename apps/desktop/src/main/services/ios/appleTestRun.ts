@@ -23,6 +23,53 @@ const APPLE_TEST_RUN_MAX_TIMEOUT_MS = 2 * 60 * 60_000;
 const KEEP_RESULT_BUNDLES = 3;
 const KEEP_LOGS = 10;
 
+const CODESIGN_DETRITUS_RE = /resource fork,\s*Finder information,\s*or similar detritus/i;
+
+export const CODESIGN_DETRITUS_NEXT_ACTION = "macOS codesign rejected extended attributes (FinderInfo / resource fork detritus) on simulator build products even after clearing DerivedData xattrs. Run `xattr -cr` on the project folder or move the repo out of an iCloud/cloud-synced directory, then try again.";
+
+export function isCodesignDetritusError(output: string): boolean {
+  return CODESIGN_DETRITUS_RE.test(output);
+}
+
+/**
+ * Strip macOS extended attributes (`FinderInfo`, resource forks, file-provider
+ * detritus) from a lane's simulator DerivedData build products before retrying
+ * a failed `-sdk iphonesimulator` build or test run. Strictly macOS-only and
+ * contained inside `derivedDataPath` (never follows symlinks outside it).
+ */
+export async function stripSimulatorDerivedDataDetritus(
+  derivedDataPath: string,
+  options: {
+    platform?: NodeJS.Platform;
+    runXattr: (target: string) => Promise<void>;
+  },
+): Promise<boolean> {
+  if ((options.platform ?? process.platform) !== "darwin") return false;
+  let realDerived: string;
+  try {
+    realDerived = fs.realpathSync(derivedDataPath);
+  } catch {
+    return false;
+  }
+  const productsDir = path.join(derivedDataPath, "Build", "Products");
+  const candidate = fs.existsSync(productsDir) ? productsDir : derivedDataPath;
+  let realTarget: string;
+  try {
+    realTarget = fs.realpathSync(candidate);
+  } catch {
+    return false;
+  }
+  if (realTarget !== realDerived && !realTarget.startsWith(`${realDerived}${path.sep}`)) {
+    return false;
+  }
+  try {
+    await options.runXattr(realTarget);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 type AppleTestRunSpec = {
   projectPath: string;
   scheme: string;
@@ -79,7 +126,7 @@ function summarizeXcodebuildTestLog(
     }
     : null;
   const failingLines = output.split(/\r?\n/).filter((line) => (
-    /Test Case .* failed|Test case '.*' failed|: error:|\*\* TEST (FAILED|BUILD FAILED)|\*\* BUILD FAILED|Test .* recorded an issue|Test (?!run with).* failed after/.test(line)
+    /Test Case .* failed|Test case '.*' failed|: error:|\*\* TEST (FAILED|BUILD FAILED)|\*\* BUILD FAILED|Test .* recorded an issue|Test (?!run with).* failed after|resource fork,\s*Finder information,\s*or similar detritus/i.test(line)
   ));
   const summary = [
     run.timedOut ? `Timed out after ${Math.round(run.timeoutMs / 60_000)} min.` : null,
@@ -268,6 +315,9 @@ export function testRunFailureReason(output: string, run: {
     : "";
   if (run.exitCode !== 0) {
     if ((run.testsFailed ?? 0) > 0) return `${run.testsFailed} test${run.testsFailed === 1 ? "" : "s"} failed.`;
+    if (isCodesignDetritusError(output)) {
+      return `codesign failed due to macOS extended attributes (resource fork, Finder information, or similar detritus not allowed). ${CODESIGN_DETRITUS_NEXT_ACTION}`;
+    }
     // xcodebuild's own `xcodebuild: error: …` first (a bad scheme or
     // -only-testing target), then a compiler or linker `error:`.
     const lines = output.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
@@ -316,6 +366,7 @@ export async function runXcodebuildTests(input: {
   derivedDataPath: string;
   testArgs: Pick<AppleRunTestsArgs, "testPlan" | "onlyTesting" | "skipTesting" | "buildOnly" | "timeoutMs">;
   spawnProcess: typeof spawn;
+  platform?: NodeJS.Platform;
 }): Promise<AppleRunTestsResult> {
   const cacheRoot = path.dirname(input.derivedDataPath);
   const resultsDir = path.join(cacheRoot, "test-results");
@@ -340,41 +391,72 @@ export async function runXcodebuildTests(input: {
     APPLE_TEST_RUN_MAX_TIMEOUT_MS,
   );
   const startedAt = Date.now();
-  let timedOut = false;
-  const log = fs.createWriteStream(logPath);
-  // A full disk mid-run must not become an uncaught error in the brain; the
-  // run's own result still comes from xcodebuild's exit code.
-  log.on("error", () => undefined);
-  const child = input.spawnProcess("xcodebuild", argv, { cwd: input.projectRoot, stdio: ["ignore", "pipe", "pipe"], detached: true });
-  child.stdout?.pipe(log, { end: false });
-  child.stderr?.pipe(log, { end: false });
-  let exitCode: number | null;
-  try {
-    exitCode = await new Promise<number | null>((resolve, reject) => {
-      const timer = setTimeout(() => {
-        timedOut = true;
-        signalChildProcessTree(child, "SIGTERM");
-      }, timeoutMs);
-      child.once("error", (error) => {
-        clearTimeout(timer);
-        reject(error);
+  const executeAttempt = async (): Promise<{ exitCode: number | null; timedOut: boolean; output: string }> => {
+    let timedOut = false;
+    const log = fs.createWriteStream(logPath);
+    // A full disk mid-run must not become an uncaught error in the brain; the
+    // run's own result still comes from xcodebuild's exit code.
+    log.on("error", () => undefined);
+    const child = input.spawnProcess("xcodebuild", argv, { cwd: input.projectRoot, stdio: ["ignore", "pipe", "pipe"], detached: true });
+    child.stdout?.pipe(log, { end: false });
+    child.stderr?.pipe(log, { end: false });
+    let exitCode: number | null;
+    try {
+      exitCode = await new Promise<number | null>((resolve, reject) => {
+        const timer = setTimeout(() => {
+          timedOut = true;
+          signalChildProcessTree(child, "SIGTERM");
+        }, timeoutMs);
+        child.once("error", (error) => {
+          clearTimeout(timer);
+          reject(error);
+        });
+        child.once("close", (code) => {
+          clearTimeout(timer);
+          resolve(typeof code === "number" ? code : null);
+        });
       });
-      child.once("close", (code) => {
-        clearTimeout(timer);
-        resolve(typeof code === "number" ? code : null);
-      });
+    } finally {
+      // Closed or failed, either ends the wait: a stream that errored never closes cleanly.
+      if (!log.destroyed) {
+        await new Promise<void>((resolve) => {
+          log.once("close", () => resolve());
+          log.once("error", () => resolve());
+          log.end();
+        });
+      }
+    }
+    const output = await fs.promises.readFile(logPath, "utf8").catch(() => "");
+    return { exitCode, timedOut, output };
+  };
+
+  let attempt = await executeAttempt();
+  if (!attempt.timedOut && attempt.exitCode !== 0 && isCodesignDetritusError(attempt.output)) {
+    const stripped = await stripSimulatorDerivedDataDetritus(input.derivedDataPath, {
+      platform: input.platform,
+      runXattr: (target) => new Promise<void>((resolve, reject) => {
+        const xattr = input.spawnProcess("xattr", ["-cr", target], { stdio: "ignore" });
+        const timer = setTimeout(() => {
+          signalChildProcessTree(xattr, "SIGTERM");
+          reject(new Error("xattr timed out"));
+        }, 30_000);
+        xattr.once("error", (err) => {
+          clearTimeout(timer);
+          reject(err);
+        });
+        xattr.once("close", (code) => {
+          clearTimeout(timer);
+          if (code === 0) resolve();
+          else reject(new Error(`xattr exited ${code ?? "unknown"}`));
+        });
+      }),
     });
-  } finally {
-    // Closed or failed, either ends the wait: a stream that errored never closes cleanly.
-    if (!log.destroyed) {
-      await new Promise<void>((resolve) => {
-        log.once("close", () => resolve());
-        log.once("error", () => resolve());
-        log.end();
-      });
+    if (stripped) {
+      await fs.promises.rm(resultBundlePath, { recursive: true, force: true }).catch(() => undefined);
+      attempt = await executeAttempt();
     }
   }
-  const output = await fs.promises.readFile(logPath, "utf8").catch(() => "");
+  const { exitCode, timedOut, output } = attempt;
   const summary = summarizeXcodebuildTestLog(output, { timedOut, timeoutMs });
   const reason = testRunFailureReason(output, {
     exitCode,

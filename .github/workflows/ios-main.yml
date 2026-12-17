@@ -56,6 +56,13 @@ jobs:
   build-and-test:
     needs: gate
     if: needs.gate.outputs.run == 'true'
+    # Job-level (not workflow-level) concurrency: a non-iOS push skips this job
+    # and never cancels an in-flight iOS build, while a newer iOS push on main
+    # supersedes the older iOS build instead of stacking 2-3 builds on the
+    # 5-slot macOS runner pool.
+    concurrency:
+      group: ios-main-build
+      cancel-in-progress: true
     runs-on: xcode-27
     timeout-minutes: 60
     permissions:

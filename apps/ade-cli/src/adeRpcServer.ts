@@ -258,6 +258,7 @@ import { parseSessionInputOrigin } from "../../desktop/src/shared/sessionInputOr
 import { isSyntheticCallerId } from "../../desktop/src/shared/syntheticCallerId";
 import { isRunningRemoteRun } from "./services/remoteMcp/remoteMcpRunner";
 import { hasDrawerOwner, PROOF_DUPLICATE_CODE } from "../../desktop/src/shared/proofProvenance";
+import { ensureSpawnLineageIndexed } from "../../desktop/src/main/services/sessions/chatSessionProjection";
 import { ProofDuplicateError } from "../../desktop/src/main/services/computerUse/proofFingerprint";
 import {
   ADE_CAPTURE_ACTIONS,
@@ -3094,6 +3095,20 @@ async function resolveAuthorizedComputerUseIngestRoot(
   };
 }
 
+function scopedProofDuplicate(runtime: AdeRuntime, session: SessionState, error: unknown): unknown {
+  if (error instanceof ProofDuplicateError && error.existing.artifactId) {
+    const broker = runtime.computerUseArtifactBrokerService;
+    const id = error.existing.artifactId;
+    const visible = isProjectWideProofMaintenanceAuthorized(session)
+      ? broker.listArtifacts({ artifactId: id, ...PROOF_LISTING_ARTIFACT_FILTER, limit: 1 })[0]
+      : broker.findProofForOwners({ ids: [id], owners: resolveAuthorizedProofOwners(runtime, session, "read") })[0];
+    const owner = visible ? null : broker.listArtifacts({ artifactId: id, limit: 1 })[0]?.links
+      ?.find((link) => link.ownerKind === "chat_session" || link.ownerKind === "lane");
+    return new ProofDuplicateError(error.existing, !!visible, owner);
+  }
+  return error;
+}
+
 function isProjectWideProofMaintenanceAuthorized(session: SessionState): boolean {
   return (session.identity.role === "cto" && isUserClientSession(session))
     || isUnboundAdeCliCaller(session);
@@ -3102,6 +3117,7 @@ function isProjectWideProofMaintenanceAuthorized(session: SessionState): boolean
 function resolveAuthorizedProofOwners(
   runtime: AdeRuntime,
   session: SessionState,
+  scope: "own" | "read" = "own",
 ): ComputerUseArtifactOwner[] {
   const owners: ComputerUseArtifactOwner[] = [];
   const add = (kind: ComputerUseArtifactOwner["kind"], id: string | null | undefined) => {
@@ -3113,6 +3129,37 @@ function resolveAuthorizedProofOwners(
   add("chat_session", session.identity.chatSessionId);
   add("lane", resolveChatSessionLaneId(runtime, session));
   add("automation_run", session.identity.runId);
+  // Only read/review/publication inherit subagent chat links. Never inherit
+  // their lanes (other chats share them), or grant delete or ingest rights.
+  const caller = session.identity.chatSessionId;
+  if (scope === "read" && caller && runtime.db && runtime.agentChatService?.readSpawnLineage) {
+    ensureSpawnLineageIndexed(runtime, { includeArchived: true });
+    // UNION also terminates a cycle in the local lineage index.
+    const children = runtime.db.all<{ id: string }>(
+      `with recursive tree(id) as (
+         select ?
+         union
+         select s.session_id from session_spawn_lineage s
+         join tree on s.orchestration_parent_session_id = tree.id
+         where s.spawn_kind = 'subagent'
+       ) select id from tree where id <> ?`, [caller, caller],
+    );
+    // The index finds candidates. Recheck every edge against current chat
+    // state so a stale index cannot keep a detached or demoted subtree visible.
+    const descendants = new Map<string, string[]>();
+    for (const child of runtime.agentChatService.readSpawnLineage(children.map(({ id }) => id))) {
+      const parent = child.orchestrationParentSessionId;
+      if (!parent || child.spawnKind !== "subagent" || child.isHidden) continue;
+      const ids = descendants.get(parent) ?? [];
+      ids.push(child.sessionId);
+      descendants.set(parent, ids);
+    }
+    const tree = new Set([caller]);
+    for (const parent of tree) {
+      for (const id of descendants.get(parent) ?? []) tree.add(id);
+    }
+    for (const id of tree) add("chat_session", id);
+  }
   return owners;
 }
 
@@ -7788,7 +7835,8 @@ async function runTool(args: {
     ) {
       // Deleting a simulator is the user's call, made from the device picker.
       scopeAccessDenied(
-        `${domain}.${action} is limited to user clients${androidUserOnlyReason(domain, action)}`,
+        `${domain}.${action} is limited to user clients${androidUserOnlyReason(domain, action)}`
+          + (domain === "project_secret" && action === "get" ? ". Agents use it by name: daex secrets exec --env NAME -- <cmd>" : ""),
         `run_ade_action:${domain}.${action}`,
       );
     }
@@ -10363,7 +10411,7 @@ async function runTool(args: {
 
   if (name === "list_computer_use_artifacts") {
     const projectWideAuthorized = isProjectWideProofMaintenanceAuthorized(session);
-    const authorizedOwners = resolveAuthorizedProofOwners(runtime, session);
+    const authorizedOwners = resolveAuthorizedProofOwners(runtime, session, "read");
     const requestedOwnerKind = asOptionalTrimmedString(toolArgs.ownerKind) as ComputerUseArtifactOwner["kind"] | null;
     const requestedOwnerId = asOptionalTrimmedString(toolArgs.ownerId);
     if (!projectWideAuthorized && !authorizedOwners.length) {
@@ -10473,7 +10521,7 @@ async function runTool(args: {
     const window = proofReviewWindow(toolArgs);
     // The same owner rule as listing: a caller reviews only proof it can see.
     const projectWide = isProjectWideProofMaintenanceAuthorized(session);
-    const owners = resolveAuthorizedProofOwners(runtime, session);
+    const owners = resolveAuthorizedProofOwners(runtime, session, "read");
     if (!projectWide && !owners.length) {
       throw new JsonRpcError(JsonRpcErrorCode.methodNotFound, "Proof review requires an authenticated owner scope.");
     }
@@ -10597,9 +10645,9 @@ async function runTool(args: {
     if (!ids.length || !prUrl) {
       throw new JsonRpcError(JsonRpcErrorCode.invalidParams, "Provide artifactIds and prUrl.");
     }
-    // The same owner rule as deletion: a caller links only its own proof.
+    // A coordinator may publish the same proof it can review.
     if (!isProjectWideProofMaintenanceAuthorized(session)) {
-      const authorizedOwners = resolveAuthorizedProofOwners(runtime, session);
+      const authorizedOwners = resolveAuthorizedProofOwners(runtime, session, "read");
       if (!authorizedOwners.length) {
         throw new JsonRpcError(JsonRpcErrorCode.methodNotFound, "Linking proof to a PR requires an authenticated owner scope.");
       }
@@ -11818,7 +11866,8 @@ export function createAdeRpcRequestHandler(args: {
         noteFileWatchAction(actionName, actionArgs, result);
         noteCuaCall?.({ result });
         return result;
-      } catch (error) {
+      } catch (caught) {
+        const error = scopedProofDuplicate(runtime, session, caught);
         noteCuaCall?.({ error });
         const rawMessage = error instanceof Error ? error.message : String(error);
         // undici's bare `fetch failed` keeps its reason only in the cause

@@ -505,3 +505,26 @@ describe("built-in browser handoff session listener", () => {
     expect(clearAttentionRequest).not.toHaveBeenCalled();
   });
 });
+
+describe("built-in browser find-in-page highlight cleanup", () => {
+  it("clears active find highlights on main-frame navigation and tab close", async () => {
+    const { service, tabId } = await serviceWithOwnedTab();
+    const wc = fakes.webContentsInstances[0]!;
+    wc.emit("did-start-navigation", { isMainFrame: true, isSameDocument: false, url: "https://example.test/no-find" });
+    expect(wc.stopFindCalls).toEqual([]);
+
+    await service.findInPage({ tabId, text: "hello", chatSessionId: "chat-1" });
+    wc.stopFindCalls.length = 0;
+
+    wc.emit("did-start-navigation", { isMainFrame: true, isSameDocument: true, url: "https://example.test/#hash" });
+    expect(wc.stopFindCalls).toEqual([]);
+
+    wc.emit("did-start-navigation", { isMainFrame: true, isSameDocument: false, url: "https://example.test/next" });
+    expect(wc.stopFindCalls).toEqual(["clearSelection"]);
+
+    await service.findInPage({ tabId, text: "again", chatSessionId: "chat-1" });
+    wc.stopFindCalls.length = 0;
+    await service.closeTab({ tabId, chatSessionId: "chat-1" });
+    expect(wc.stopFindCalls).toEqual(["clearSelection"]);
+  });
+});

@@ -10,6 +10,7 @@ import { openKvDb, packSchemaFastPathUserVersion } from "./kvDb";
 import { getKvDbSchemaFingerprint } from "./kvDbSchemaFingerprint";
 import { isCrsqliteAvailable } from "./crsqliteExtension";
 import { computeKvDbSchemaFingerprintFromRepo } from "../../../../../../scripts/build/kvDbSchemaFingerprint";
+import { listDrafts } from "../chat/draftService";
 import { createSessionService } from "../sessions/sessionService";
 
 const require = createRequire(import.meta.url);
@@ -857,6 +858,108 @@ describe("kvDb migrations - schema fast-path fingerprint", () => {
       expect(repairedUserVersion).not.toBe(warmUserVersion);
     } finally {
       repaired.close();
+    }
+  });
+
+  it("upgrades a minimal prior-release user DB and serves core startup service queries without losing rows", async () => {
+    const dbPath = makeDbPath("ade-kvdb-golden-upgrade-smoke-");
+    fs.mkdirSync(path.dirname(dbPath), { recursive: true });
+    const now = "2026-06-01T12:00:00.000Z";
+
+    // Seed a realistic pre-upgrade database containing only legacy core tables
+    // and existing user rows (no newer columns or tables) plus a legacy positive
+    // user_version stamp so both schema migration and fast-path invalidation run.
+    const { DatabaseSync } = require("node:sqlite") as { DatabaseSync: new (p: string) => RawDb };
+    const raw = new DatabaseSync(dbPath);
+    try {
+      raw.exec(`
+        create table projects (
+          id text primary key,
+          root_path text not null,
+          display_name text not null,
+          default_base_ref text not null,
+          created_at text not null,
+          last_opened_at text not null
+        );
+        create table lanes (
+          id text primary key,
+          project_id text not null,
+          name text not null,
+          description text,
+          lane_type text not null default 'worktree',
+          base_ref text not null,
+          branch_ref text not null,
+          worktree_path text not null,
+          attached_root_path text,
+          is_edit_protected integer not null default 0,
+          parent_lane_id text,
+          color text,
+          icon text,
+          tags_json text,
+          folder text,
+          status text not null,
+          created_at text not null,
+          archived_at text
+        );
+        create table terminal_sessions (
+          id text primary key,
+          lane_id text not null,
+          pty_id text,
+          tracked integer not null default 1,
+          goal text,
+          tool_type text,
+          pinned integer not null default 0,
+          title text not null,
+          started_at text not null,
+          ended_at text,
+          exit_code integer,
+          transcript_path text not null,
+          head_sha_start text,
+          head_sha_end text,
+          status text not null,
+          last_output_preview text,
+          last_output_at text,
+          summary text
+        );
+        create table settings (
+          key text primary key,
+          value_json text not null
+        );
+        insert into projects values ('proj-legacy', '/repo/legacy', 'Legacy Repo', 'main', '${now}', '${now}');
+        insert into lanes(id, project_id, name, lane_type, base_ref, branch_ref, worktree_path, status, created_at)
+          values ('lane-legacy', 'proj-legacy', 'feat-upgrade', 'feature', 'main', 'feat/upgrade', '/repo/legacy/.ade/worktrees/feat-upgrade', 'idle', '${now}');
+        insert into terminal_sessions(id, lane_id, title, started_at, transcript_path, status, tool_type)
+          values ('sess-legacy', 'lane-legacy', 'Existing chat', '${now}', '/tmp/legacy.chat.jsonl', 'ended', 'claude-chat');
+        insert into settings values ('theme', '"dark"');
+        pragma user_version = 1;
+      `);
+    } finally {
+      raw.close();
+    }
+
+    const upgraded = await openKvDb(dbPath, createLogger());
+    try {
+      const sessionService = createSessionService({ db: upgraded, logger: createLogger() });
+      expect(sessionService.get("sess-legacy")?.title).toBe("Existing chat");
+      expect(sessionService.getByIds(["sess-legacy"]).map((s) => s.id)).toEqual(["sess-legacy"]);
+      expect(sessionService.listWorkGroups()).toEqual([]);
+      expect(sessionService.listClaudeSessionPointers()).toEqual([]);
+      expect(listDrafts(upgraded)).toEqual([]);
+      expect(upgraded.get<{ display_name: string }>("select display_name from projects where id = ?", ["proj-legacy"])?.display_name).toBe("Legacy Repo");
+      expect(upgraded.get<{ name: string }>("select name from lanes where id = ?", ["lane-legacy"])?.name).toBe("feat-upgrade");
+      expect(upgraded.get<{ value_json: string }>("select value_json from settings where key = ?", ["theme"])?.value_json).toBe('"dark"');
+    } finally {
+      upgraded.close();
+    }
+
+    // Second open exercises the warm fast path on the newly upgraded database.
+    const warm = await openKvDb(dbPath, createLogger());
+    try {
+      const sessionService = createSessionService({ db: warm, logger: createLogger() });
+      expect(sessionService.get("sess-legacy")?.id).toBe("sess-legacy");
+      expect(listDrafts(warm)).toEqual([]);
+    } finally {
+      warm.close();
     }
   });
 });

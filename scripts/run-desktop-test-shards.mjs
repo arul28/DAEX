@@ -3,8 +3,8 @@
 import { spawnSync } from "node:child_process";
 import { resolveNpmInvocation } from "./dev-shared.mjs";
 
-const shardCount = Number.parseInt(process.env.ADE_DESKTOP_TEST_SHARDS ?? "8", 10);
-const totalShards = Number.isFinite(shardCount) && shardCount > 0 ? shardCount : 8;
+const shardCount = Number.parseInt(process.env.ADE_DESKTOP_TEST_SHARDS ?? "6", 10);
+const totalShards = Number.isFinite(shardCount) && shardCount > 0 ? shardCount : 6;
 
 for (let shard = 1; shard <= totalShards; shard += 1) {
   process.stdout.write(`[ade] desktop test shard ${shard}/${totalShards}\n`);

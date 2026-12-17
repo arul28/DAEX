@@ -4935,8 +4935,10 @@ function createBuiltInBrowserWindowService(args: {
       if (action?.navigation) action.navigation = "ready";
     });
     wc.on("did-start-navigation", (details) => {
-      if (!details.isMainFrame || details.isSameDocument || details.url === "about:blank") return;
+      if (!details.isMainFrame || details.isSameDocument) return;
       const tab = tabForWebContents(wc);
+      if (tab) clearTabFindInPage(tab);
+      if (details.url === "about:blank") return;
       const action = tab && actionEffectTrackers.get(tab);
       if (action) action.navigation = "loading";
       if (!tab?.sleeping) return;
@@ -4961,6 +4963,7 @@ function createBuiltInBrowserWindowService(args: {
     wc.on("found-in-page", (_event, result) => {
       const tab = tabForWebContents(wc);
       if (!tab) return;
+      if (typeof result.requestId === "number") tab.findRequestId = result.requestId;
       emit({
         type: "found-in-page",
         tabId: tab.id,
@@ -8947,7 +8950,19 @@ function createBuiltInBrowserWindowService(args: {
     detachDebuggerNow(tab.webContents);
   };
 
+  const clearTabFindInPage = (tab: BrowserTabState): void => {
+    if (tab.findRequestId === null && tab.findWaiters.size === 0) return;
+    tab.findRequestId = null;
+    if (tab.webContents.isDestroyed()) return;
+    try {
+      tab.webContents.stopFindInPage("clearSelection");
+    } catch {
+      // ignore destroyed/no-active-find races
+    }
+  };
+
   const teardownTabCapabilities = (tab: BrowserTabState): void => {
+    clearTabFindInPage(tab);
     // A tab that is going away can never be handed back, so close the handoff
     // here — the single choke point for close, crash-prune and dispose — rather
     // than leaving the chat's hand raised against a tab that no longer exists.

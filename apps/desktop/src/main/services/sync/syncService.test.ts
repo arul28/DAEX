@@ -3,7 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { isCrsqliteAvailable } from "../state/crsqliteExtension";
-import { openKvDb } from "../state/kvDb";
+import { openFreshKvDb as openKvDb } from "../../../test/freshKvDb";
 import { createSyncService } from "./syncService";
 import { windowsScaledTimeout } from "../../../../vitest.timeouts";
 import { PREFERRED_PORT_BIND_RETRY_DELAY_MS } from "../../../../../ade-cli/src/services/sync/syncListenerBind";

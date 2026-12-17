@@ -288,6 +288,16 @@ function killChildQuietly(child: ChildProcess | null, signal: NodeJS.Signals): v
   }
 }
 
+it("keeps destructive delete previews entirely off the RPC path", () => {
+  for (const command of ["chat", "lanes"]) {
+    const preview = expectStaticPlan(buildCliPlan([command, "delete", "target", "--dry-run", "--force"]));
+    expect(preview.value).toMatchObject({
+      dryRun: true,
+      input: command === "chat" ? { sessionId: "target" } : { laneId: "target", force: true },
+    });
+  }
+});
+
 describe("ADE CLI", () => {
   useNoAmbientChatSession();
 
