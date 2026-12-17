@@ -113,9 +113,7 @@ const SIGNUP_ANON_ID = /^[A-Za-z0-9_-]{16,128}$/;
 
 /** Random anonymous PostHog distinct id suggested at sign-up for pre-sign-up stitching; rejects account ids and PII. */
 export function signupAnonId(data: ClerkUserData | undefined): string | null {
-  const metadata = typeof data?.unsafe_metadata === "object" && data.unsafe_metadata !== null
-    ? data.unsafe_metadata as Record<string, unknown>
-    : {};
+  const metadata = signupMetadata(data);
   const raw = metadata.daex_signup_anon_id;
   if (typeof raw !== "string") return null;
   const trimmed = raw.trim();
@@ -197,9 +195,7 @@ export function signupOrigin(data: ClerkUserData | undefined): {
   /** `signup_campaign` and `first_utm_*`, only those that are slugs. */
   attribution: Record<string, string>;
 } {
-  const metadata = typeof data?.unsafe_metadata === "object" && data.unsafe_metadata !== null
-    ? data.unsafe_metadata as Record<string, unknown>
-    : {};
+  const metadata = signupMetadata(data);
   const pick = (value: unknown, allowed: ReadonlySet<string>): string =>
     typeof value === "string" && allowed.has(value) ? value : "unknown";
   return {

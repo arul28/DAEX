@@ -36,8 +36,8 @@ create table if not exists cloud_promo_redemptions (
 );
 create index if not exists idx_cloud_promo_redemptions_code on cloud_promo_redemptions (code, state);
 
--- Computers (the HMAC of `cloud_account_computers`) an account was seen on when
--- its promo code paid: each pays for one account. Kept when the account is
+-- Computers (the HMAC of `cloud_account_computers`) of an account whose promo
+-- code paid, seen before or after: each pays for one account. Kept when the account is
 -- deleted, re-keyed to its hash, so making it again doesn't pay again.
 create table if not exists cloud_promo_computers (
   computer_hash text primary key,

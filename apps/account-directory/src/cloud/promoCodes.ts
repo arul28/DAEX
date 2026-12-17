@@ -24,7 +24,9 @@ import { GRANT_LANDED_SQL, loadAccount, logCloud, readableAccountCreatedAt, repo
  *   checks, so a code never gets around the free plan's rules. Each start and
  *   chat save asks, and so does each account read (`payPromoQuietly`), so a
  *   payment that failed is made by the next one.
- * - Each computer pays for one account, also after that account is deleted.
+ * - Each computer pays for one account, also after that account is deleted:
+ *   the ones it was seen on when the code paid, and each it is seen on later
+ *   (`keepPaidPromoComputer`), as after a web sign-up that sent no computer.
  */
 
 const ENTER_WINDOW_MS = CLOUD_REFERRAL_ENTER_DAYS * 24 * 60 * 60_000;
@@ -72,6 +74,15 @@ const COMPUTER_PAID_ANOTHER_SQL = `exists (
 export async function computerPaidAnother(env: CloudEnv, userId: string): Promise<boolean> {
   const row = await env.DB.prepare(`select ${COMPUTER_PAID_ANOTHER_SQL} as used`).bind(userId, userId).first<{ used: number }>();
   return row?.used === 1;
+}
+
+/** Keeps a computer an account was just first seen on from paying another account, when this one's code already paid. */
+export function keepPaidPromoComputer(env: CloudEnv, userId: string, computerHash: string, now: number): D1PreparedStatement {
+  return env.DB.prepare(`
+    insert into cloud_promo_computers (computer_hash, user_id, claimed_at)
+    select ?, user_id, ? from cloud_promo_redemptions where user_id = ? and state = 'paid'
+    on conflict (computer_hash) do nothing
+  `).bind(computerHash, now, userId);
 }
 
 /** What an account that already has a promo code hears when it enters another code of either kind. */

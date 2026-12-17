@@ -1870,7 +1870,7 @@ All server-enforced (`referrals.ts`, `freePlan.ts`, `freePlanGithub.ts`).
   on DAEX Cloud; cap 10; refused when the two shared a computer. Redeeming is
   user-only. The same code again on the same account answers `accepted` and
   writes nothing, so a retry after a lost answer is safe.
-- **Promo codes** (`promoCodes.ts`, migration 0125): one per ad, each giving bonus
+- **Promo codes** (`promoCodes.ts`, migration 0126): one per ad, each giving bonus
   credits (`cloud_promo_codes`: amount, on/off switch, optional cap; changed with
   `scripts/cloud-owner.mjs promo`, no deploy). Entered in the same box and
   through the same route as an invite; `parseCloudCode` tells the two apart by
@@ -1886,7 +1886,8 @@ All server-enforced (`referrals.ts`, `freePlan.ts`, `freePlanGithub.ts`).
     payment is one batch under a token, so retries and two first uses pay once.
     Every account read pays one that is due but was missed.
   - A computer pays for one account only (`cloud_promo_computers`, the
-    HMAC of `x-ade-computer`), also after that account is deleted. The web app
+    HMAC of `x-ade-computer`), also after that account is deleted: each one the
+    paid account was seen on by then, and each it is first seen on later. The web app
     and the iPhone send no computer id: there only the free plan's GitHub
     rules limit repeat accounts.
   - Switching a code off or reaching its cap stops new uses; an accepted

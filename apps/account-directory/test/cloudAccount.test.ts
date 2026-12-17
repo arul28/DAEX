@@ -3180,6 +3180,9 @@ describe("ADE Cloud earned hours, referrals and the free plan per computer", () 
     await stateOf(OTHER);
     expect(uses()).toEqual([{ user_id: OTHER, code: "SHIPIOS", state: "refused" }, { user_id: OWNER, code: "SHIPIOS", state: "paid" }].sort((a, b) => (a.user_id < b.user_id ? -1 : 1)));
     expect(grants(OTHER)).toEqual([]);
+    // A computer the paid account is first seen on only later (a web sign-up sends none) is its own too.
+    const late = from("c".repeat(64));
+    await harness.send(OWNER, "GET", "/cloud/account", undefined, late);
 
     await deleteCloudAccount({ ...harness.env, PUSH_RELAY_URL: "https://relay.test", DIRECTORY_AUTH_SECRET: "directory-secret", ACTIVITY_RELAY: { fetch: async () => new Response(JSON.stringify({ ok: true }), { status: 200 }) } } as never, OWNER);
     const again = NEWCOMER;
@@ -3187,6 +3190,8 @@ describe("ADE Cloud earned hours, referrals and the free plan per computer", () 
     harness.insert("cloud_account_computers", { user_id: again, computer_hash: "shared", first_seen_at: NOW });
     expect(await (await harness.send(again, "GET", "/cloud/referrals")).json()).toMatchObject({ canEnterCode: false });
     expect(await redeem(again, "SHIPIOS")).toEqual({ refused: "computer_used" });
+    harness.exec("delete from cloud_account_computers where user_id = ?", again);
+    expect(await (await harness.send(again, "GET", "/cloud/referrals", undefined, late)).json()).toMatchObject({ canEnterCode: false });
     expect(JSON.stringify(harness.rows("select * from cloud_promo_redemptions")) + JSON.stringify(harness.rows("select * from cloud_promo_computers"))).not.toContain(OWNER);
   });
 

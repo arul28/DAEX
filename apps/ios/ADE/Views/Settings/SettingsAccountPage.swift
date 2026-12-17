@@ -706,6 +706,6 @@ struct SettingsInviteSection: View {
       }
     }
     if referral.enterCodeUntil == nil { return "Couldn't check this code. Try again soon." }
-    return referral.pastCodeDeadline ? "Codes are for new accounts" : "This computer already got free credits"
+    return referral.pastCodeDeadline ? "Codes are for new accounts" : CloudPhonePromoUse.refusal
   }
 }

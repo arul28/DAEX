@@ -882,7 +882,7 @@ export function WebClientRoot({
           setPhase({
             kind: "signed-out",
             SignIn: function ComputerSignIn() {
-              return <WebSignInScreen clerk={setup} subtitle={`Sign in to finish setting up ${BRAND.NAME} on your computer.${handoffPromo ? ` Your code ${handoffPromo} comes along for a new account.` : ""}`} />;
+              return <WebSignInScreen clerk={setup} subtitle={`Sign in to finish setting up ${BRAND.NAME} on your computer.`} promoCode={handoffPromo} />;
             },
           });
           return;
