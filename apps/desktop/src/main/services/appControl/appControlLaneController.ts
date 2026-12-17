@@ -2064,6 +2064,7 @@ export function createAppControlLaneController(context: AppControlLaneController
       });
     }
     appPidCache = null;
+    closeWarmCdpClient();
     await stopScreencast();
     // For terminal-backed sessions, keep state as "stopping" — the PTY onExit
     // callback will publish the final "stopped"/"exited"/"failed" state when
@@ -2405,6 +2406,34 @@ export function createAppControlLaneController(context: AppControlLaneController
     return activeSession;
   };
 
+  const APP_CONTROL_CDP_WARM_IDLE_MS = 3_000;
+  let warmCdpClient: CdpClient | null = null;
+  let warmCdpEndpoint: string | null = null;
+  let warmCdpTargetId: string | null = null;
+  let warmCdpSessionId: string | null = null;
+  let warmCdpBorrows = 0;
+  let warmCdpTimer: ReturnType<typeof setTimeout> | null = null;
+  const pageDomainEnabledClients = new WeakSet<CdpClient>();
+
+  const clearWarmCdpTimer = (): void => {
+    if (warmCdpTimer) {
+      clearTimeout(warmCdpTimer);
+      warmCdpTimer = null;
+    }
+  };
+
+  const closeWarmCdpClient = (): void => {
+    clearWarmCdpTimer();
+    const client = warmCdpClient;
+    warmCdpClient = null;
+    warmCdpEndpoint = null;
+    warmCdpTargetId = null;
+    warmCdpSessionId = null;
+    if (client && !client.isClosed()) {
+      void client.close();
+    }
+  };
+
   const withCdp = async <T>(fn: (client: CdpClient, session: AppControlSession) => Promise<T>): Promise<T> => {
     const session = await ensureConnectedSession();
     if (!session.cdpEndpoint) throw new Error("Active App Control session has no CDP endpoint.");
@@ -2423,16 +2452,53 @@ export function createAppControlLaneController(context: AppControlLaneController
     ) {
       return await fn(screencastClient, session);
     }
-    const client = await CdpClient.connect(session.cdpEndpoint);
+    // Reuse a short-lived warm CDP socket across rapid sequential agent calls
+    // when no screencast client is active, avoiding a WebSocket handshake per RPC.
+    if (
+      warmCdpClient
+      && (warmCdpClient.isClosed()
+        || warmCdpSessionId !== session.id
+        || warmCdpTargetId !== session.cdpTargetId
+        || warmCdpEndpoint !== session.cdpEndpoint)
+    ) {
+      closeWarmCdpClient();
+    }
+    clearWarmCdpTimer();
+    const client = warmCdpClient ?? await CdpClient.connect(session.cdpEndpoint);
+    warmCdpClient = client;
+    warmCdpSessionId = session.id;
+    warmCdpTargetId = session.cdpTargetId;
+    warmCdpEndpoint = session.cdpEndpoint;
+    warmCdpBorrows += 1;
     try {
       return await fn(client, session);
+    } catch (error) {
+      if (client.isClosed() && warmCdpClient === client) closeWarmCdpClient();
+      throw error;
     } finally {
-      void client.close();
+      warmCdpBorrows = Math.max(0, warmCdpBorrows - 1);
+      if (warmCdpBorrows === 0 && warmCdpClient === client) {
+        if (disposed || client.isClosed()) {
+          closeWarmCdpClient();
+        } else {
+          warmCdpTimer = setTimeout(() => {
+            warmCdpTimer = null;
+            if (warmCdpBorrows === 0) closeWarmCdpClient();
+          }, APP_CONTROL_CDP_WARM_IDLE_MS);
+          warmCdpTimer.unref?.();
+        }
+      }
     }
   };
 
   const enablePageDomain = async (client: CdpClient): Promise<void> => {
-    await client.send("Page.enable").catch(() => {});
+    if (pageDomainEnabledClients.has(client)) return;
+    try {
+      await client.send("Page.enable");
+      pageDomainEnabledClients.add(client);
+    } catch {
+      pageDomainEnabledClients.delete(client);
+    }
   };
 
   const setWindowState = async (windowState: "normal" | "minimized"): Promise<{ ok: true }> => {
@@ -3184,6 +3250,7 @@ export function createAppControlLaneController(context: AppControlLaneController
       startCdpHealthCheck(sessionId, cdpPort);
       throw new Error(`No CDP target with id '${id}' is currently debuggable.`);
     }
+    closeWarmCdpClient();
     await stopScreencast();
     const updated = updateSession({
       cdpEndpoint: target.webSocketDebuggerUrl,
@@ -3269,6 +3336,7 @@ export function createAppControlLaneController(context: AppControlLaneController
     agentPress,
     agentScroll,
     agentWait,
+    settle,
     getTrace,
   } = agentActions;
 
@@ -3381,6 +3449,7 @@ export function createAppControlLaneController(context: AppControlLaneController
     agentPress,
     agentScroll,
     agentWait,
+    settle,
     getTrace,
     windows,
     switchWindow,
@@ -3391,6 +3460,7 @@ export function createAppControlLaneController(context: AppControlLaneController
     diagnostics,
     dispose: (): void => {
       disposed = true;
+      closeWarmCdpClient();
       unsubscribePtyExit?.();
       flushDiagnostics();
       stopCdpPoller();

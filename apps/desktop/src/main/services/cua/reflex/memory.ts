@@ -4,7 +4,12 @@ import {
   fingerprintElement, lookupFlow, matchStep, recordFlow, recordHealedStep, recordReplayOutcome,
 } from "../muscleMemory/cuaMuscleMemory";
 
-export type ReplayScreen = { nodes: CuaLiveElement[]; dialogs: string[] };
+export type ReplayScreen = {
+  nodes: CuaLiveElement[];
+  dialogs: string[];
+  /** Live document `performance.timeOrigin` (web/CDP surfaces), for recycled/reloaded document safety. */
+  timeOrigin?: number | null;
+};
 
 // Keep the pre-action screen until the next observe, even if act has already
 // read the next one. A failed run must never create a partial recording.
@@ -16,18 +21,60 @@ export function reflexMemory(key: CuaFlowKey, screen: () => ReplayScreen, typed:
   let replayed = 0;
   let satisfied = 0;
   let expectedClickHash: string | undefined;
+  let boundTimeOrigin: number | null = null;
   const memory: ReflexMuscleMemoryAdapter = {
     match({ observation, step }) {
       expectedClickHash = undefined;
       started = performance.now();
       const saved = flow?.steps[step];
-      if (!saved || saved.risky == null || (saved.action !== "click" && saved.action !== "toggle")) return { status: "miss" };
-      const { nodes, dialogs } = screen();
-      const match = matchStep(saved, nodes, { surface: key.surface, dialogs });
-      if (!match.matched) return { status: match.reason === "missing_target" ? "mismatch" : "blocked" };
+      if (
+        !saved
+        || saved.risky == null
+        || (saved.action !== "click" && saved.action !== "toggle" && saved.action !== "fill" && saved.action !== "select")
+      ) {
+        return { status: "miss" };
+      }
+      const { nodes, dialogs, timeOrigin: screenTimeOrigin } = screen();
+      const liveTimeOrigin = typeof observation.timeOrigin === "number" && Number.isFinite(observation.timeOrigin)
+        ? observation.timeOrigin
+        : (typeof screenTimeOrigin === "number" && Number.isFinite(screenTimeOrigin) ? screenTimeOrigin : null);
+      if (
+        typeof observation.timeOrigin === "number"
+        && Number.isFinite(observation.timeOrigin)
+        && typeof screenTimeOrigin === "number"
+        && Number.isFinite(screenTimeOrigin)
+        && observation.timeOrigin !== screenTimeOrigin
+      ) {
+        return { status: "mismatch", reason: "document_reloaded" };
+      }
+      if (step === 0 && liveTimeOrigin != null) {
+        boundTimeOrigin = liveTimeOrigin;
+      }
+      const match = matchStep(saved, nodes, {
+        surface: key.surface,
+        dialogs,
+        timeOrigin: liveTimeOrigin,
+        expectedTimeOrigin: step > 0 ? boundTimeOrigin : null,
+      });
+      if (!match.matched) {
+        if (match.reason === "missing_target" || match.reason === "context_changed" || match.reason === "document_reloaded") {
+          return { status: "mismatch", reason: match.reason };
+        }
+        return { status: "blocked", reason: match.reason };
+      }
       if (!match.element || match.toggle === "unknown") return { status: "blocked" };
       const target = observation.elements[nodes.indexOf(match.element)];
-      if (!target || target.disabled || !target.label || (saved.action === "toggle") !== (target.checked != null)) return { status: "blocked" };
+      if (!target || target.disabled || !target.label || (saved.action === "toggle") !== (target.checked != null)) {
+        return { status: "blocked" };
+      }
+      // Re-verify row/container context against the observation element itself
+      // so a recycled row between screen capture and replay dispatch never fires.
+      const savedContext = saved.target.context ?? "";
+      const liveObsContext = (target.context ?? "").replace(/\s+/g, " ").trim().toLowerCase();
+      const liveNodeContext = (match.element.context ?? "").replace(/\s+/g, " ").trim().toLowerCase();
+      if (liveObsContext !== liveNodeContext || (savedContext && liveObsContext !== savedContext)) {
+        return { status: "mismatch", reason: "context_changed" };
+      }
       if (match.toggle === "already_set") {
         if (steps.length === step) steps.push(saved);
         satisfied++;
@@ -35,8 +82,16 @@ export function reflexMemory(key: CuaFlowKey, screen: () => ReplayScreen, typed:
       }
       if (saved.action === "click" && step + 1 === flow?.steps.length) expectedClickHash = saved.expect?.stateHash;
       replayed++;
-      return { status: "hit", ref: target.ref, label: target.label, risky: saved.risky,
-        finalToggle: saved.action === "toggle" && step + 1 === flow?.steps.length };
+      const replayAction = saved.action === "fill" ? "fill" : saved.action === "select" ? "select" : "click";
+      return {
+        status: "hit",
+        ref: target.ref,
+        label: target.label,
+        risky: saved.risky,
+        action: replayAction,
+        ...(target.context ? { context: target.context } : {}),
+        finalToggle: saved.action === "toggle" && step + 1 === flow?.steps.length,
+      };
     },
     recordStep({ observation, step }, action, risky) {
       if (steps.length !== step || !("ref" in action)) return;
@@ -45,10 +100,15 @@ export function reflexMemory(key: CuaFlowKey, screen: () => ReplayScreen, typed:
       const node = nodes[index];
       if (!node) return;
       const checked = observation.elements[index]?.checked;
-      const toggle = typeof checked === "boolean";
-      const result = fingerprintElement(toggle ? "toggle" : "click", node, nodes, { surface: key.surface, dialogs, typed });
+      const toggle = action.kind === "click" && typeof checked === "boolean";
+      const stepAction = action.kind === "fill" ? "fill" : action.kind === "select" ? "select" : toggle ? "toggle" : "click";
+      const result = fingerprintElement(stepAction, node, nodes, { surface: key.surface, dialogs, typed });
       if (!result.ok) return;
-      steps.push({ target: result.fingerprint, risky, ...(toggle ? { action: "toggle", to: !checked } : { action: "click" }) });
+      if (toggle) {
+        steps.push({ target: result.fingerprint, risky, action: "toggle", to: !checked });
+      } else {
+        steps.push({ target: result.fingerprint, risky, action: stepAction });
+      }
     },
     recordHealedStep({ step }) {
       if (steps[step]) heals.set(step, performance.now() - started);

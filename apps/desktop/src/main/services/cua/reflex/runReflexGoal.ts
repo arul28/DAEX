@@ -7,6 +7,7 @@ import type {
 } from "../../../../shared/types/cuaReflex";
 import { recordCuaAction, recordCuaError, recordCuaFallback } from "../../analytics/cuaProductAnalytics";
 import { type DecisionContext, locate, MIN_CONFIDENCE, pick, probability, RISK_LIMIT } from "./decisions";
+import { normalizeLocalLabel, parseLocalGoalPlan, resolveLocalClause, type LocalGoalClause } from "./localPlan";
 
 export type ReflexGoal = DecisionContext & {
   goal: string;
@@ -59,7 +60,11 @@ function unauthorized(goal: string, label: string): boolean {
 
 function check(goal: string, decision: Decision): Decision | null {
   if (decision.risky >= RISK_LIMIT) return { ...decision, blocked: "risky" };
-  if (decision.candidate && unauthorized(goal, decision.candidate.label)) {
+  if (
+    decision.candidate
+    && decision.candidate.action.kind === "click"
+    && unauthorized(goal, decision.candidate.label)
+  ) {
     return { ...decision, blocked: "destructive_mismatch" };
   }
   if (decision.done >= MIN_CONFIDENCE || (decision.candidate && decision.candidate.confidence >= MIN_CONFIDENCE)) {
@@ -165,39 +170,37 @@ async function vision(
   return null;
 }
 
-// An explicit path (`A -> B`) or a direct single-control command (`click Save`)
-// names each click. Only exact, unique labels qualify. Unlike free-form goals it
-// needs no model inference, but it still passes through the destructive-action
-// check and the same live dispatch guard.
-const DIRECT_CLICK_GOAL_RE = /^(?:please\s+)?(?:click|tap|press|select|open)\s+["'“”]?(.+?)["'“”]?[.!]?$/iu;
-
-function matchUniqueControl(step: ReflexStep, name: string): Decision | null {
-  const matches = step.observation.elements.filter((el) => !el.disabled && normalize(el.label) === normalize(name));
-  const el = matches[0];
-  if (!el || matches.length !== 1 || !el.label.trim()) return null;
+// An explicit path (`A -> B`) or a deterministic 1-4 step imperative goal
+// (`click Save`, `fill Email with ada@test.com and click Submit`, `pick alerts,
+// fill date 2026-12-25, and click Save`) names each step. Only exact, unique
+// controls qualify. Unlike free-form goals it needs no model inference, while
+// still passing through the destructive-action check and live dispatch guards.
+function explicitLocalStep(
+  step: ReflexStep,
+  localPlan: { kind: "path" | "imperative"; clauses: LocalGoalClause[] } | null,
+): Decision | null | undefined {
+  if (!localPlan) return undefined;
+  const clause = localPlan.clauses[step.step];
+  if (!clause) return localPlan.kind === "path" ? null : undefined;
+  const matched = resolveLocalClause(step, clause);
+  if (!matched) {
+    return localPlan.kind === "path" ? null : undefined;
+  }
   return check(step.goal, {
     tier: "local",
     done: 0,
     risky: 0,
-    candidate: { label: el.label, confidence: 1, action: { kind: "click", ref: el.ref } },
+    candidate: { label: matched.label, confidence: 1, action: matched.action },
   });
 }
 
-function explicitPath(step: ReflexStep): Decision | null | undefined {
-  const path = step.goal.split(/\s*(?:->|→)\s*/u);
-  if (path.length >= 2) {
-    const name = path[step.step];
-    return name ? matchUniqueControl(step, name) : null;
-  }
-  if (step.step === 0) {
-    const target = DIRECT_CLICK_GOAL_RE.exec(step.goal.trim())?.[1]?.trim();
-    if (target) return matchUniqueControl(step, target) ?? undefined;
-  }
-  return undefined;
-}
-
-async function decide(args: ReflexGoal, step: ReflexStep, history: HistoryEntry[]): Promise<Decision | null> {
-  const explicit = explicitPath(step);
+async function decide(
+  args: ReflexGoal,
+  step: ReflexStep,
+  history: HistoryEntry[],
+  localPlan: { kind: "path" | "imperative"; clauses: LocalGoalClause[] } | null,
+): Promise<Decision | null> {
+  const explicit = explicitLocalStep(step, localPlan);
   if (explicit !== undefined) return explicit;
   const { surface, perception, driver } = args;
   const { elements, revision } = step.observation;
@@ -261,7 +264,7 @@ export async function runReflexGoal(args: ReflexGoal): Promise<ReflexResult> {
   }
   const path = goal.split(/\s*(?:->|→)\s*/u);
   if (path.some((part) => !part.trim())) return { status: "escalate", reason: "invalid_input", steps };
-  const directSingleTarget = path.length === 1 ? DIRECT_CLICK_GOAL_RE.exec(goal.trim())?.[1]?.trim() : undefined;
+  const localPlan = parseLocalGoalPlan(goal);
   let tier: CuaExecutionTier | undefined;
   let retriedStep0 = false;
   let staleRetries = 0;
@@ -293,15 +296,54 @@ export async function runReflexGoal(args: ReflexGoal): Promise<ReflexResult> {
       if (replay?.status === "hit") {
         const ref = replay.ref;
         const el = observation.elements.find((item) => item.ref === ref);
-        if (el && el.ref.trim() && !el.disabled && el.label.trim() && el.label === replay.label && probability(replay.risky)) {
-          decision = check(goal, {
-            tier: "replay", risky: replay.risky, done: 0,
-            candidate: { action: { kind: "click", ref: el.ref }, label: el.label, confidence: 1 },
-          });
+        const contextOk = replay.context == null || (el?.context ?? null) === replay.context;
+        if (el && contextOk && el.ref.trim() && !el.disabled && el.label.trim() && el.label === replay.label && probability(replay.risky)) {
+          const plannedClause = localPlan?.clauses[position];
+          let replayAction: ReflexAction | null = null;
+          if (replay.action === "fill") {
+            if (plannedClause?.kind === "fill") {
+              replayAction = { kind: "fill", ref: el.ref, value: plannedClause.value };
+            }
+          } else if (replay.action === "select") {
+            if (plannedClause?.kind === "select") {
+              const matchedOpt = el.options?.find(
+                (opt) => normalizeLocalLabel(opt.value) === normalizeLocalLabel(plannedClause.option)
+                  || normalizeLocalLabel(opt.label) === normalizeLocalLabel(plannedClause.option),
+              );
+              replayAction = {
+                kind: "select",
+                ref: el.ref,
+                option: matchedOpt?.label ?? plannedClause.option,
+                ...(matchedOpt ? { optionValue: matchedOpt.value } : {}),
+              };
+            }
+          } else {
+            replayAction = { kind: "click", ref: el.ref };
+          }
+          if (replayAction) {
+            decision = check(goal, {
+              tier: "replay", risky: replay.risky, done: 0,
+              candidate: { action: replayAction, label: el.label, confidence: 1 },
+            });
+          }
         }
       }
+      // On replay mismatch (e.g. recycled row context_changed or document_reloaded),
+      // take a fresh observation before falling back to local/model resolution.
+      if (replay?.status === "mismatch" && !decision) {
+        const refreshed = await driver.observe();
+        if (!refreshed.revision.trim()) {
+          return { status: "escalate", reason: "invalid_input", steps, detail: "Driver returned an empty observation revision after replay mismatch." };
+        }
+        if (refreshed.blocked) {
+          recordCuaAction({ surface, tier: "local", kind: "click", safetyBlocked: true, durationMs: performance.now() - started });
+          return { status: "blocked_safety", reason: "driver_blocked", candidateLabel: "", steps, tier: "local" };
+        }
+        observation = refreshed;
+        step = { goal, surface, scopeKey, step: position, observation: refreshed };
+      }
       const heal = replay && replay.status !== "miss" && !decision;
-      decision ??= await decide(args, step, history);
+      decision ??= await decide(args, step, history, localPlan);
       if (!decision && steps === 0 && !retriedStep0) {
         retriedStep0 = true;
         await new Promise((resolve) => setTimeout(resolve, STEP0_SETTLE_DELAY_MS));
@@ -320,7 +362,7 @@ export async function runReflexGoal(args: ReflexGoal): Promise<ReflexResult> {
         ) {
           observation = settled;
           step = { goal, surface, scopeKey, step: position, observation: settled };
-          decision = await decide(args, step, history);
+          decision = await decide(args, step, history, localPlan);
         }
       }
       if (!decision) {
@@ -336,7 +378,7 @@ export async function runReflexGoal(args: ReflexGoal): Promise<ReflexResult> {
       const consecutiveReplay = tier === "replay" && decision.tier === "replay";
       tier = decision.tier;
       const { candidate, blocked, risky, done } = decision;
-      const fact = { surface, kind: "click" as const, tier, confidence: candidate?.confidence };
+      const fact = { surface, kind: (candidate?.action.kind ?? "click") as "click" | "fill" | "select", tier, confidence: candidate?.confidence };
       if (blocked) {
         recordCuaAction({ ...fact, safetyBlocked: true, durationMs: performance.now() - started });
         return { status: "blocked_safety", reason: blocked, candidateLabel: candidate?.label ?? "", steps, tier };
@@ -390,15 +432,23 @@ export async function runReflexGoal(args: ReflexGoal): Promise<ReflexResult> {
           reportMemoryFailure("write");
         }
       }
-      const directSingleDone = Boolean(
-        directSingleTarget
+      const lastClause = localPlan?.clauses[position - 1];
+      const matchesLastClause = Boolean(
+        lastClause
+        && (
+          (lastClause.kind === "click" && candidate.action.kind === "click" && normalize(candidate.label) === normalize(lastClause.target))
+          || (lastClause.kind === "fill" && candidate.action.kind === "fill")
+          || (lastClause.kind === "select" && (candidate.action.kind === "select" || candidate.action.kind === "click"))
+        ),
+      );
+      const localPlanDone = Boolean(
+        localPlan
         && (tier === "local" || tier === "replay")
-        && position === 1
-        && normalize(candidate.label) === normalize(directSingleTarget),
+        && position === localPlan.clauses.length
+        && (localPlan.kind === "path" || matchesLastClause),
       );
       if (effect === "done" || (tier === "replay" && replay?.status === "hit" && replay.finalToggle)
-          || (path.length > 1 && position === path.length)
-          || directSingleDone) {
+          || localPlanDone) {
         return { status: "done", steps, tier };
       }
     }

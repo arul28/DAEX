@@ -3562,6 +3562,9 @@ describe("createBuiltInBrowserService — runaway tab flood isolation & backpres
       if (method === "Runtime.evaluate" && params?.expression === editableFocus) {
         return { result: { value: editing } };
       }
+      if (method === "Runtime.evaluate" && typeof params?.expression === "string" && params.expression.includes('return "insert_text"')) {
+        return { result: { value: editing ? "insert_text" : "not_editable" } };
+      }
       if (method === "Input.insertText" && acceptTyping && typeof params?.text === "string") {
         fieldValue += params.text;
         return {};
