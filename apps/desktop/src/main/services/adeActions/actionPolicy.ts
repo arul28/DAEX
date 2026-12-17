@@ -331,6 +331,10 @@ export const ADE_ACTION_CTO_ONLY: Partial<Record<AdeActionDomain, CtoOnlyRule>> 
       "startCodexRealtime",
       "stopCodexRealtime",
       "getCodexRealtimeState",
+      "startGeminiVoice",
+      "executeGeminiVoiceTool",
+      "syncGeminiVoiceState",
+      "stopGeminiVoice",
     ],
   },
   // ── Domain-coverage decisions (deliberately NOT added here) ──
@@ -502,6 +506,15 @@ export const ADE_ACTION_USER_ONLY: Partial<Record<AdeActionDomain, readonly stri
     // that set one would speak for them. Phone and web send it through the
     // sync command `chat.reactToMessage`, which this list does not gate.
     "reactToMessage",
+    // Voice sessions control the person's microphone and paid voice tokens;
+    // no agent (including a Scout/CTO) may start, tool-drive, sync, or stop them.
+    "startCodexRealtime",
+    "stopCodexRealtime",
+    "getCodexRealtimeState",
+    "startGeminiVoice",
+    "executeGeminiVoiceTool",
+    "syncGeminiVoiceState",
+    "stopGeminiVoice",
   ],
   // Granting an outside AI app this computer is the person's call. `ade mcp`
   // in their own terminal reaches the same service through `remoteMcp.call`.
@@ -1206,6 +1219,10 @@ export const ADE_ACTION_ALLOWLIST: Partial<Record<AdeActionDomain, readonly stri
     "startCodexRealtime",
     "stopCodexRealtime",
     "getCodexRealtimeState",
+    "startGeminiVoice",
+    "executeGeminiVoiceTool",
+    "syncGeminiVoiceState",
+    "stopGeminiVoice",
     "getCodexGoal",
     "resetCodexMemory",
     "terminateCodexBackgroundTerminal",

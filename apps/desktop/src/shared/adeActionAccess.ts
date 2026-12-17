@@ -215,6 +215,7 @@ export const ADE_ACTION_ACCESS: AdeActionAccessTable = {
       "dispatchSteer", "editSteer", "ensureCtoSession", "moveSteer", "setCodexGoal",
       "setCodexGoalStatus", "clearCodexGoal", "setGoal", "editGoal", "pauseGoal", "resumeGoal", "clearGoal",
       "startCodexRealtime", "stopCodexRealtime",
+      "startGeminiVoice", "executeGeminiVoiceTool", "syncGeminiVoiceState", "stopGeminiVoice",
       "resetCodexMemory", "terminateCodexBackgroundTerminal", "interrupt",
       "interruptWithQueueMode", "stopTask", "backgroundCommand", "messageSubagent", "controlSubagent", "restartSession", "armWait", "cancelWait", "armWebhook", "listWebhooks", "cancelWebhook",
       "holdBackgroundWork", "recoverTurn", "recoverCodexTurn", "resolveUnprocessedMessage", "reactToMessage",
@@ -1098,6 +1099,7 @@ const NON_WAKING_CLOUD_WRITES = new Set<string>([
   "chat.killDroidWorker",
   "chat.terminateCodexBackgroundTerminal",
   "chat.stopCodexRealtime",
+  "chat.stopGeminiVoice",
   // AI passive usage / refreshes / cancellations / stops
   "ai.getCursorAgentUsage",
   "ai.refreshModelsDev",

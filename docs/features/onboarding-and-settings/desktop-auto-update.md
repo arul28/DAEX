@@ -355,10 +355,13 @@ Beta is an update track of the normal install, not a separate app: same
     and boots the built-in bundle.
   - **Wire contract** (shared with the Traffic Cop and CI layer builder):
     `GET /updates/manifest?appId&platform&track&currentVersion&shellVersion[&layerId]`
-    answers `{ version, layerOffer }` (ring-only: served only to explicitly
-    assigned non-default rings such as `founder` / `friends` on `darwin` or
-    `win32`; `default`, signed-out callers, halts, and revocations always get
-    `null`). `layerOffer` is UNSIGNED: `{ schema: 1,
+    answers `{ version, layerOffer }` (signed-in only, on `darwin` or
+    `win32`: a named ring's own pin such as `founder` / `friends`, or on
+    `beta` the `default` pin, so every signed-in Beta account gets fast layers
+    once the owner offers them there. Stable `default` stays full-update only
+    until Stable graduates; signed-out callers, halts, and revocations always
+    get `null`. A signed-out machine never asks: it cannot send the health
+    check-ins the auto-brake reads, so it keeps full updates). `layerOffer` is UNSIGNED: `{ schema: 1,
     kind: "renderer_only" | "desktop_and_brain" | "brain_only", version, seq,
     releaseUrl, signatureUrl, layerId?, downloadBytes? }`. The client fetches
     `layer-release.json` (≤ 256 KB) and its detached `.sig`, verifies the

@@ -721,3 +721,69 @@ export function captureJevBonus(env: AnalyticsEnv, waitUntil: CloudWaitUntil, us
     });
   })());
 }
+
+/* ---- DAEX Voice (`daexVoice.ts`) ---- */
+
+const VOICE_REFUSAL_KEYS_MAX = 1_000;
+/** Refusals this isolate already sent this hour so client retry loops cost one PostHog event. */
+const voiceRefusalsSent = new Set<string>();
+
+export type DaexVoiceAnalyticsEvent = {
+  route: string;
+  status: number;
+  reason?: string;
+  plan?: CloudPlanId;
+  durationSeconds?: number;
+  estimatedCostMicros?: number;
+  latencyMs: number;
+  /** Optional private dedupe seed (hashed into `uuid`, never sent as a property). */
+  seedKey?: string;
+};
+
+/**
+ * One `ade_daex_voice` event per session start/refusal (rate-limited to one per
+ * account, route, reason, and hour) or settled usage report. Closed fields
+ * only: never transcripts, prompts, keys, or interaction IDs.
+ */
+export function captureDaexVoice(
+  env: AnalyticsEnv,
+  waitUntil: CloudWaitUntil,
+  userId: string,
+  event: DaexVoiceAnalyticsEvent,
+  now: number,
+): void {
+  if (!env.POSTHOG_PROJECT_TOKEN?.trim()) return;
+  const refusalKey = event.reason
+    ? `${userId}:${event.route}:${event.reason}:${Math.floor(now / HOUR_MS)}`
+    : null;
+  if (refusalKey) {
+    if (voiceRefusalsSent.has(refusalKey)) return;
+    if (voiceRefusalsSent.size >= VOICE_REFUSAL_KEYS_MAX) voiceRefusalsSent.clear();
+    voiceRefusalsSent.add(refusalKey);
+  }
+  const dedupeSeed = refusalKey
+    ? `ade-daex-voice-refusal-v1:${refusalKey}`
+    : event.seedKey
+      ? `ade-daex-voice-v1:${userId}:${event.seedKey}`
+      : null;
+  hold(waitUntil, (async () => {
+    await sendAnalyticsEvent(env, {
+      event: "ade_daex_voice",
+      distinct_id: await accountDistinctId(userId),
+      uuid: dedupeSeed ? await uuidFromSeed(dedupeSeed) : crypto.randomUUID(),
+      timestamp: new Date(now).toISOString(),
+      properties: {
+        client: "account",
+        route: event.route,
+        result: event.reason ? "refused" : "ok",
+        status: event.status,
+        ...(event.reason ? { reason: event.reason } : {}),
+        ...(event.plan ? { plan: event.plan } : {}),
+        ...(event.durationSeconds != null ? { duration_seconds: event.durationSeconds } : {}),
+        ...(event.estimatedCostMicros != null ? { estimated_cost_micros: event.estimatedCostMicros } : {}),
+        latency_ms: event.latencyMs,
+        $geoip_disable: true,
+      },
+    });
+  })());
+}

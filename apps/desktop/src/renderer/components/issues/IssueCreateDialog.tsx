@@ -3,7 +3,8 @@ import { buildJiraLaunchIssue } from "../../lib/linearBatchLaunch";
 import { requestIssueLaunch } from "../../lib/issueLaunchRequests";
 import { CircleNotch, DotsThree, GithubLogo, Image as ImageIcon, X } from "@phosphor-icons/react";
 import type { GitHubIssueAttachmentInput, LinearIssueCreateOptions, LinearProjectMilestone } from "../../../shared/types";
-import { buildDeeplink } from "../../../shared/deeplinks";
+import { buildDeeplink, type DeeplinkOwnership } from "../../../shared/deeplinks";
+import { linkOwnershipFor } from "../../lib/linkOwnership";
 import type { GitHubIssueFormAnswers, GitHubIssueTemplate } from "../../../shared/githubIssueTemplates";
 import { isMacRuntimeTarget } from "../../lib/platform";
 import { openIssueRef } from "../../lib/issueNavigation";
@@ -404,13 +405,34 @@ export function IssueCreateDialog({ request, onClose }: { request: IssueCreateRe
   }, [insertAtCursor, provider]);
 
   /* Create */
+  // The issue is read outside DAEX: its chat link names the chat's computer
+  // and project, so it opens on the right computer from anywhere.
+  const [chatLinkOwnership, setChatLinkOwnership] = useState<DeeplinkOwnership | null>(null);
+  const contextSessionId = request.context?.sessionId ?? null;
+  const contextBinding = request.context?.binding ?? null;
+  useEffect(() => {
+    setChatLinkOwnership(null);
+    if (!contextSessionId) return;
+    let cancelled = false;
+    void linkOwnershipFor(contextBinding ?? pinRef.current).then((ownership) => {
+      if (!cancelled) setChatLinkOwnership(ownership);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [contextBinding, contextSessionId, pinKey]);
   const contextFooter = useMemo(() => {
     const sessionId = request.context?.sessionId;
     if (!sessionId) return "";
-    const chatLink = buildDeeplink({ kind: "session", sessionId, ...(request.context?.laneId ? { laneId: request.context.laneId } : {}) });
+    const chatLink = buildDeeplink({
+      kind: "session",
+      sessionId,
+      ...(request.context?.laneId ? { laneId: request.context.laneId } : {}),
+      ...(chatLinkOwnership ? { ownership: chatLinkOwnership } : {}),
+    });
     const lane = request.context?.laneName ? ` in lane **${request.context.laneName}**` : "";
     return `\n\n<details><summary>Context</summary>\n\nStarted from [a ${BRAND.NAME} chat](${chatLink})${lane}.\n\n</details>`;
-  }, [request.context]);
+  }, [request.context, chatLinkOwnership]);
 
   const reset = () => {
     setTitle("");

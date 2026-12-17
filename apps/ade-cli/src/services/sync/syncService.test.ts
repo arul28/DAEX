@@ -3,7 +3,8 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { openKvDb, type AdeDb } from "../../../../desktop/src/main/services/state/kvDb";
+import type { AdeDb } from "../../../../desktop/src/main/services/state/kvDb";
+import { openFreshKvDb as openKvDb } from "../../../../desktop/src/test/freshKvDb";
 import {
   createSyncService,
   shouldReclaimStaleViewerDraftAfterTransportFailure,

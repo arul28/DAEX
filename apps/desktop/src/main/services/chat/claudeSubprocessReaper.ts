@@ -5,7 +5,7 @@ import path from "node:path";
 import type { Readable, Writable } from "node:stream";
 import type { SpawnOptions, SpawnedProcess } from "@anthropic-ai/claude-agent-sdk";
 import type { Logger } from "../logging/logger";
-import { killWindowsProcessTreeAsync, resolveCliSpawnInvocation } from "../shared/processExecution";
+import { killWindowsProcessTree, killWindowsProcessTreeAsync, resolveCliSpawnInvocation } from "../shared/processExecution";
 import { signalProcessGroup } from "../shared/utils";
 import { resolveMachineAdeLayout } from "../../../../../ade-cli/src/services/projects/machineLayout";
 import { createPrivateKeyStreamFilter, scrubOutputTail } from "../../../shared/sentry/scrub";
@@ -746,13 +746,44 @@ export function createClaudeSubprocessReaper(args: {
     pid: number,
     entry: LiveClaudeSubprocess,
     reason: string,
+    options?: { immediate?: boolean },
   ): void => {
+    const immediate = options?.immediate === true;
     const child = entry.process;
     // `child.killed` only means "a signal was sent", not "the process exited" —
     // gate on exit/signal codes so a hung child still gets the SIGKILL escalation.
     const exited = () => child.exitCode !== null || (child as { signalCode?: string | null }).signalCode != null;
-    if (exited() || entry.killTimer) return;
+    if (exited()) {
+      live.delete(pid);
+      removeRegistryPid(pid);
+      return;
+    }
+    if (entry.killTimer) {
+      if (!immediate) return;
+      clearTimeout(entry.killTimer);
+      entry.killTimer = null;
+    }
     adeTerminatedAt.set(entry.record.sessionId, Date.now());
+    if (immediate) {
+      logger.warn("agent_chat.claude_subprocess_kill", {
+        pid,
+        sessionId: entry.record.sessionId,
+        reason,
+        immediate: true,
+      });
+      try {
+        if (isWindows) {
+          killWindowsProcessTree(pid);
+          try { child.kill("SIGKILL"); } catch { /* ignore */ }
+        } else {
+          signalPosixTree(pid, "SIGKILL", child, entry.groupLeader);
+        }
+      } catch {
+        // Best effort during forced shutdown.
+      }
+      removeRegistryPid(pid);
+      return;
+    }
     logger.warn("agent_chat.claude_subprocess_terminate", {
       pid,
       sessionId: entry.record.sessionId,
@@ -805,9 +836,9 @@ export function createClaudeSubprocessReaper(args: {
     }
   };
 
-  const reapAll = (reason: string): void => {
+  const reapAll = (reason: string, options?: { immediate?: boolean }): void => {
     for (const [pid, entry] of live) {
-      terminateLiveEntry(pid, entry, reason);
+      terminateLiveEntry(pid, entry, reason, options);
     }
   };
 

@@ -1,5 +1,5 @@
 import React from "react";
-import { Claude, Codex, Cursor, GithubCopilot, Grok, Kimi, OpenCode, Qwen } from "@lobehub/icons";
+import { Claude, Codex, Cursor, GithubCopilot, Grok, Kimi, OpenCode, Qwen } from "../../lib/lobeIcons";
 import type { TerminalToolType } from "../../../shared/types";
 import { cn } from "../ui/cn";
 import { toneText } from "../lanes/laneDesignTokens";

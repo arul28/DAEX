@@ -1,12 +1,8 @@
-import { readdirSync, readFileSync } from "node:fs";
-import { createRequire } from "node:module";
-import { dirname, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { handleGithubAppRequest, type GithubAppEnv } from "../src/githubApp/routes";
 import { runGithubAppCron } from "../src/githubApp/grants";
 import { ISSUER, jwksEndpoint, mintToken, OAUTH_CLIENT_ID } from "./jwks";
-import { D1_LIMITS } from "./sqliteD1";
+import { openMigratedMemoryDb } from "./sqliteD1";
 
 /**
  * The account's GitHub App sign-in, through its routes, on the real
@@ -14,22 +10,9 @@ import { D1_LIMITS } from "./sqliteD1";
  * thing faked, at the network boundary.
  */
 
-// Loaded at run time: the test runner's resolver does not know `node:sqlite`.
-const { DatabaseSync } = createRequire(import.meta.url)("node:sqlite") as {
-  DatabaseSync: new (path: string, options?: { limits?: { column?: number } }) => {
-    exec(sql: string): void;
-    prepare(sql: string): { get(...v: unknown[]): unknown; all(...v: unknown[]): unknown[]; run(...v: unknown[]): { changes: number | bigint } };
-  };
-};
-
-const MIGRATIONS = resolve(dirname(fileURLToPath(import.meta.url)), "../migrations");
-
 /** The slice of D1 the App routes use, over an in-memory SQLite with every migration applied. */
 function sqliteD1() {
-  const db = new DatabaseSync(":memory:", D1_LIMITS);
-  for (const file of readdirSync(MIGRATIONS).filter((name) => name.endsWith(".sql")).sort()) {
-    db.exec(readFileSync(resolve(MIGRATIONS, file), "utf8"));
-  }
+  const db = openMigratedMemoryDb();
   // One-shot failures, as D1 gives them: "before" fails the statement,
   // "after" commits it and then loses the answer. With `act`, the entry runs
   // another writer's change at that moment instead of failing.

@@ -80,6 +80,7 @@ jobs:
           - { item: droid-sdk, kind: sdk, package: "@factory/droid-sdk" }
           - { item: copilot-sdk, kind: sdk, package: "@microsoft/copilot-sdk" }
           - { item: muse-sdk, kind: sdk, package: "@muse-code/sdk" }
+          - { item: google-genai, kind: sdk, package: "@google/genai" }
     env:
       ITEM: ${{ matrix.item }}
       KIND: ${{ matrix.kind }}
@@ -95,6 +96,7 @@ jobs:
         with:
           ref: main
           fetch-depth: 0
+          filter: blob:none
 
       - uses: actions/setup-node@v4
         with:

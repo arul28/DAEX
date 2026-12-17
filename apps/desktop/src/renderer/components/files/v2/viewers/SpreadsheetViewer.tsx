@@ -47,6 +47,8 @@ export function SpreadsheetViewer(props: ViewerProps) {
     >
       {(workbook) => (
         <WorkbookGrid
+          files={files}
+          workspaceId={workspaceId}
           workbook={workbook}
           rootPath={rootPath}
           pathPin={pathPin}
@@ -66,6 +68,8 @@ type SheetState =
   | { status: "ready"; window: SpreadsheetWindow };
 
 function WorkbookGrid({
+  files,
+  workspaceId,
   workbook,
   rootPath,
   pathPin,
@@ -74,6 +78,8 @@ function WorkbookGrid({
   mimeType,
   size,
 }: {
+  files: ViewerProps["files"];
+  workspaceId: string;
   workbook: SpreadsheetWorkbook;
   rootPath: string;
   pathPin: ViewerProps["pathPin"];
@@ -124,6 +130,8 @@ function WorkbookGrid({
           // the workbook is fine, so this is the shared card with the sheet
           // tabs still under it — not a second hand-rolled failure state.
           <DocumentSurface
+            files={files}
+            workspaceId={workspaceId}
             rootPath={rootPath}
             pathPin={pathPin}
             relativePath={relativePath}

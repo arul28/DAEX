@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { createToolHoldChatEffects, createToolHolds, joinMachineToolHolds, type ToolHoldChatServices } from "./toolHolds";
+import { createToolHoldActions, createToolHoldChatEffects, createToolHolds, joinMachineToolHolds, type ToolHoldChatServices } from "./toolHolds";
 
 /**
  * The PR #3128 rule, for take over and hand back: no path here starts a turn.
@@ -110,6 +110,22 @@ describe("tool holds: hand back reaches the agent without starting a turn", () =
     abort.abort();
     await expect(waited).resolves.toMatchObject({ ended: false });
     expect(h.holds.list()).toHaveLength(1);
+  });
+
+  it("recovers a lost browser takeover reply without attributing a prior or replacement hold to the caller", () => {
+    const { holds } = harness({ status: "idle", provider: "claude", turnId: null });
+    const actions = createToolHoldActions(holds, null);
+    const tool = { chatSessionId: "chat-1", kind: "browser" };
+    actions.takeOver({ ...tool, acquisitionId: "first" }); // discard the reply
+    actions.takeOver({ ...tool, acquisitionId: "other" });
+    const [original] = actions.listHolds(tool).holds;
+    expect(original.acquisitionId).toBe("first");
+    actions.handBack({ ...tool, holdId: original.holdId, released: true });
+    const { hold: replacement } = actions.takeOver({ ...tool, acquisitionId: "later" });
+    expect(replacement.holdId).not.toBe(original.holdId);
+    actions.handBack({ ...tool, holdId: original.holdId, released: true });
+    expect(actions.listHolds(tool).holds).toEqual([replacement]);
+    holds.dispose();
   });
 
   it("never reaches back into a chat that ended, and a stale let-go never ends a newer hold", async () => {

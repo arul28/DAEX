@@ -6435,6 +6435,16 @@ export function createMultiProjectRpcRequestHandler(
       : null;
     const actionArgs = actionEnvelope ? safeParams(actionEnvelope.args) : {};
 
+    if (foreignCaller && actionDomain === "chat" && actionName === "armWait" && actionArgs.callerSessionId != null) {
+      if (actionArgs.callerSessionId !== claimField(params, "chatSessionId")) {
+        throw new JsonRpcError(JsonRpcErrorCode.invalidParams, "A remote chat can arm a wait only as itself.");
+      }
+      forwardedParams = {
+        ...forwardedParams,
+        arguments: { ...actionEnvelope, args: { ...actionArgs, callerSessionId: foreignCaller } },
+      };
+    }
+
     // The target project caps a chat this call starts or reconfigures at the
     // calling chat's own level, parent or not (`--no-parent`, `chat update`).
     // A caller in another project is unknown there and would read as `ask`,

@@ -93,7 +93,7 @@ for (const key of Object.keys(process.env)) {
 // above so it is the last word; a test that wants another home sets it itself.
 process.env.ADE_HOME = fs.mkdtempSync(path.join(os.tmpdir(), "ade-test-home-"));
 
-const claudeConfigDir = path.join(os.tmpdir(), "ade-vitest-claude-config");
+const claudeConfigDir = fs.mkdtempSync(path.join(os.tmpdir(), "ade-vitest-claude-config-"));
 
 fs.mkdirSync(path.join(claudeConfigDir, "debug"), { recursive: true });
 

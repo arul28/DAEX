@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { ArrowSquareOut, CaretRight, Copy, FloppyDisk, PushPin, SplitHorizontal, X, XCircle } from "@phosphor-icons/react";
+import { ArrowSquareOut, CaretRight, CircleNotch, Copy, CopySimple, DownloadSimple, FloppyDisk, PushPin, SplitHorizontal, X, XCircle } from "@phosphor-icons/react";
 import type { LaneSummary } from "../../../../shared/types";
 import { modifierKeyLabel, revealLabel } from "../../../lib/platform";
 import { getLaneAccent } from "../../lanes/laneColorPalette";
@@ -20,6 +20,12 @@ import type { EditorApi, EditorThemeMode } from "./viewers/types";
 import { joinDisplayPath } from "./pathDisplay";
 import { plainErrorText } from "../../../lib/plainError";
 import { BRAND } from "../../../../shared/brand";
+import { openCopyToResourceDialog } from "./copyToResourceStore";
+import {
+  basenameOfPath,
+  formatTransferSourceLabel,
+  runWorkspaceDownload,
+} from "./fileTransfer";
 
 export type EditorGroupProps = {
   /** Files API bound to the machine that owns these tabs. */
@@ -74,6 +80,7 @@ export function EditorGroup(props: EditorGroupProps) {
   const [dropZone, setDropZone] = useState<DropZone | null>(null);
   const [tabMenu, setTabMenu] = useState<{ x: number; y: number; tabId: string } | null>(null);
   const [diffTabIds, setDiffTabIds] = useState<Set<string>>(new Set());
+  const [downloadingTabId, setDownloadingTabId] = useState<string | null>(null);
 
   const displayTabs = useMemo(() => {
     const filtered = filterTabsForScope(group.tabs, props.tabScope, props.explorerLaneId, props.explorerWorkspaceId);
@@ -98,6 +105,37 @@ export function EditorGroup(props: EditorGroupProps) {
       return next;
     });
 
+  const downloadTab = useCallback(
+    async (tab: EditorTab, ctx: TabWorkspaceContext) => {
+      if (downloadingTabId) return;
+      setDownloadingTabId(tab.id);
+      try {
+        await runWorkspaceDownload({
+          files: props.files,
+          workspaceId: ctx.workspaceId,
+          path: tab.path,
+          fileName: basenameOfPath(tab.path, tab.title),
+        });
+      } finally {
+        setDownloadingTabId((current) => (current === tab.id ? null : current));
+      }
+    },
+    [downloadingTabId, props.files],
+  );
+
+  const openCopyForTab = useCallback(
+    (tab: EditorTab, ctx: TabWorkspaceContext) => {
+      openCopyToResourceDialog({
+        sourcePin: props.files.pin,
+        sourceWorkspaceId: ctx.workspaceId,
+        sourcePath: tab.path,
+        isDirectory: false,
+        sourceLabel: formatTransferSourceLabel(props.files.pin),
+      });
+    },
+    [props.files.pin],
+  );
+
   const tabMenuItems = (tabId: string): ContextMenuItem[] => {
     const tab = group.tabs.find((t) => t.id === tabId);
     if (!tab) return [];
@@ -110,6 +148,9 @@ export function EditorGroup(props: EditorGroupProps) {
       { type: "separator" },
       { type: "item", label: pinned ? "Pinned" : "Pin", icon: <PushPin size={13} weight={pinned ? "fill" : "regular"} />, onClick: () => props.onPinTab(group.id, tabId), disabled: pinned },
       { type: "item", label: "Split right", icon: <SplitHorizontal size={13} />, onClick: () => props.onSplitTab(group.id, tabId), disabled: group.tabs.length <= 1 },
+      { type: "separator" },
+      { type: "item", label: "Download…", icon: <DownloadSimple size={13} />, onClick: () => void downloadTab(tab, ctx), disabled: downloadingTabId !== null },
+      { type: "item", label: "Copy to…", icon: <CopySimple size={13} />, onClick: () => openCopyForTab(tab, ctx) },
       { type: "separator" },
       { type: "item", label: "Copy path", icon: <Copy size={13} />, onClick: () => void window.ade.app.writeClipboardText?.(joinDisplayPath(ctx.rootPath, tab.path)) },
       { type: "item", label: "Copy relative path", icon: <Copy size={13} />, onClick: () => void window.ade.app.writeClipboardText?.(tab.path) },
@@ -218,7 +259,7 @@ export function EditorGroup(props: EditorGroupProps) {
       {activeTab && activeContext ? (
         <div className="flex shrink-0 items-center gap-1 border-b px-2 py-1 text-xs" style={{ borderColor: COLORS.border }}>
           <Breadcrumb path={activeTab.path} />
-          <div className="ml-auto flex items-center gap-1">
+          <div className="ml-auto flex shrink-0 items-center gap-1">
             {diffAvailable ? (
               <div className="mr-1 inline-flex items-center overflow-hidden rounded" style={{ border: `1px solid ${COLORS.border}` }}>
                 {(["edit", "diff"] as const).map((m) => {
@@ -242,6 +283,33 @@ export function EditorGroup(props: EditorGroupProps) {
                 <FloppyDisk size={14} />
               </button>
             ) : null}
+            <button
+              type="button"
+              onClick={() => void downloadTab(activeTab, activeContext)}
+              disabled={downloadingTabId !== null}
+              title="Download…"
+              aria-label="Download file"
+              data-testid="files-editor-download"
+              className="rounded p-1 hover:bg-fg/5 disabled:opacity-45"
+              style={{ color: COLORS.textMuted }}
+            >
+              {downloadingTabId === activeTab.id ? (
+                <CircleNotch size={14} className="animate-spin" />
+              ) : (
+                <DownloadSimple size={14} />
+              )}
+            </button>
+            <button
+              type="button"
+              onClick={() => openCopyForTab(activeTab, activeContext)}
+              title="Copy to another computer or lane…"
+              aria-label="Copy to another computer or lane"
+              data-testid="files-editor-copy-to"
+              className="rounded p-1 hover:bg-fg/5"
+              style={{ color: COLORS.textMuted }}
+            >
+              <CopySimple size={14} />
+            </button>
             <button type="button" onClick={() => props.onSplit(group.id)} title="Split editor" className="rounded p-1 hover:bg-fg/5" style={{ color: COLORS.textMuted }}>
               <SplitHorizontal size={14} />
             </button>

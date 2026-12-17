@@ -1,4 +1,5 @@
 import { useLocation } from "react-router-dom";
+import type { OpenProjectBinding } from "../../../shared/types/core";
 import type { WorkSidebarTab } from "../../state/appStore";
 import { createPendingRequestChannel } from "../../lib/pendingRequestChannel";
 
@@ -56,5 +57,72 @@ export const clearPendingWorkToolRequest = channel.clearPending;
 
 export const subscribeWorkToolRequests = channel.subscribe;
 
+/**
+ * "Open this file's diff in the Work tab's Git panel" — a one-shot request channel
+ * mirroring `filesOpenRequests`, drained by `LaneGitActionsPane` once changes load.
+ */
+export type GitDiffOpenRequest = {
+  /** Workspace-relative forward-slash path, or null to open the lane's general Git view. */
+  path: string | null;
+  /** Lane that owns the diff, or null to match the active lane. */
+  laneId: string | null;
+  /** Originating runtime pin (null = window's active tab machine). Lane IDs are only unique per machine. */
+  pin: OpenProjectBinding | null;
+  nonce: string;
+};
+
+const gitDiffListeners = new Set<(request: GitDiffOpenRequest) => void>();
+let pendingGitDiff: GitDiffOpenRequest | null = null;
+let gitDiffNonce = 0;
+
+export function requestGitDiffOpenInTools(
+  path: string | null,
+  laneId: string | null,
+  pin: OpenProjectBinding | null = null,
+  options?: { openTool?: boolean },
+): void {
+  const normalized = path ? path.replace(/\\/g, "/").replace(/^\.\//, "").trim() || null : null;
+  gitDiffNonce += 1;
+  const req: GitDiffOpenRequest = { path: normalized, laneId, pin, nonce: `git-diff-open-${gitDiffNonce}` };
+  pendingGitDiff = req;
+  for (const listener of gitDiffListeners) listener(req);
+  if (options?.openTool !== false) {
+    requestWorkTool("git");
+  }
+}
+
+export function hasPendingGitDiffOpenRequest(
+  matches: (request: GitDiffOpenRequest) => boolean,
+): boolean {
+  return Boolean(pendingGitDiff && matches(pendingGitDiff));
+}
+
+export function takePendingGitDiffOpenRequest(
+  matches: (request: GitDiffOpenRequest) => boolean,
+): GitDiffOpenRequest | null {
+  if (!pendingGitDiff || !matches(pendingGitDiff)) return null;
+  const req = pendingGitDiff;
+  pendingGitDiff = null;
+  return req;
+}
+
+export function clearPendingGitDiffOpenRequest(nonce?: string): void {
+  if (!nonce || pendingGitDiff?.nonce === nonce) {
+    pendingGitDiff = null;
+  }
+}
+
+export function subscribeGitDiffOpenInTools(listener: (request: GitDiffOpenRequest) => void): () => void {
+  gitDiffListeners.add(listener);
+  return () => {
+    gitDiffListeners.delete(listener);
+  };
+}
+
 /** Test seam: drops queued state so one test cannot leak into the next. */
-export const resetWorkToolRequestsForTests = channel.resetForTests;
+export const resetWorkToolRequestsForTests = () => {
+  channel.resetForTests();
+  gitDiffListeners.clear();
+  pendingGitDiff = null;
+  gitDiffNonce = 0;
+};

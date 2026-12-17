@@ -47,4 +47,5 @@ export {
 } from "../settingsSectionUi";
 
 export { ModernPage, ModernRow, ModernRows, ModernSection } from "./SettingsModern";
+export { roveButtons } from "./roveButtons";
 

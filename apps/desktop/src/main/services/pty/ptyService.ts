@@ -1479,62 +1479,70 @@ function terminatePtyProcessTree(
     return;
   }
   if (process.platform === "win32") {
-    const runTaskkill = (force: boolean): void => {
-      const invocation = windowsTaskkillInvocation(rootPid, { force });
-      try {
-        execFile(
-          invocation.command,
-          invocation.args,
-          { timeout: 5_000, maxBuffer: 64 * 1024, windowsHide: true },
-          (error, _stdout, stderr) => {
-            if (error) {
-              // Kill behavior is unchanged (node-pty's own kill still runs);
-              // this only makes a failed tree kill visible.
-              logger.warn("pty.taskkill_failed", {
-                sessionId: entry.sessionId,
-                toolType: entry.toolTypeHint,
-                rootPid,
-                force,
-                code: (error as NodeJS.ErrnoException).code ?? null,
-                error: error.message.slice(0, 300),
-                stderr: String(stderr ?? "").trim().slice(0, 300),
-              });
-              return;
-            }
-            if (!force) return;
+    const killLeaderOnce = (() => {
+      let killed = false;
+      return () => {
+        if (killed) return;
+        killed = true;
+        try {
+          entry.pty.kill(signal);
+        } catch {
+          killPidBestEffort(rootPid, signal);
+        }
+      };
+    })();
+    // Always pass `/F` and wait for `taskkill /T /F` to finish BEFORE killing
+    // the ConPTY leader. A non-forced `taskkill /T` exits 128 on windowless
+    // console processes, and calling `entry.pty.kill()` immediately races with
+    // `taskkill` and removes the leader before descendants can be discovered.
+    const invocation = windowsTaskkillInvocation(rootPid, { force: true });
+    let settled = false;
+    const finishAfterTaskkill = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(fallbackTimer);
+      killLeaderOnce();
+    };
+    // Fallback exceeds taskkill's 5 s timeout so it never kills the ConPTY
+    // leader while taskkill is still enumerating descendants.
+    const fallbackTimer = setTimeout(finishAfterTaskkill, 5_500);
+    fallbackTimer.unref?.();
+    try {
+      execFile(
+        invocation.command,
+        invocation.args,
+        { timeout: 5_000, maxBuffer: 64 * 1024, windowsHide: true },
+        (error, _stdout, stderr) => {
+          if (error) {
+            logger.warn("pty.taskkill_failed", {
+              sessionId: entry.sessionId,
+              toolType: entry.toolTypeHint,
+              rootPid,
+              force: true,
+              code: (error as NodeJS.ErrnoException).code ?? null,
+              error: error.message.slice(0, 300),
+              stderr: String(stderr ?? "").trim().slice(0, 300),
+            });
+          } else {
             logger.warn("pty.process_tree_force_killed", {
               sessionId: entry.sessionId,
               toolType: entry.toolTypeHint,
               rootPid,
               pids: [rootPid],
             });
-          },
-        );
-      } catch (error) {
-        // taskkill may be unavailable; node-pty's own kill path still runs.
-        logger.warn("pty.taskkill_failed", {
-          sessionId: entry.sessionId,
-          rootPid,
-          force,
-          error: (error instanceof Error ? error.message : String(error)).slice(0, 300),
-        });
-      }
-    };
-
-    // Capture the process tree while the ConPTY leader still exists. Waiting
-    // until after node-pty kills the leader can orphan descendants, at which
-    // point `taskkill /PID <leader> /T` can no longer discover them.
-    runTaskkill(signal === "SIGKILL");
-    try {
-      entry.pty.kill(signal);
-    } catch {
-      killPidBestEffort(rootPid, signal);
+          }
+          finishAfterTaskkill();
+        },
+      );
+    } catch (error) {
+      logger.warn("pty.taskkill_failed", {
+        sessionId: entry.sessionId,
+        rootPid,
+        force: true,
+        error: (error instanceof Error ? error.message : String(error)).slice(0, 300),
+      });
+      finishAfterTaskkill();
     }
-    if (signal === "SIGKILL") return;
-    const timer = setTimeout(() => {
-      runTaskkill(true);
-    }, PTY_PROCESS_TREE_KILL_DELAY_MS);
-    timer.unref?.();
     return;
   }
 

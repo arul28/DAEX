@@ -26,9 +26,11 @@ function legacyNoticeFor(relativePath: string): string | null {
   return LEGACY_OFFICE_EXTENSIONS[lower.slice(dot)] ?? null;
 }
 
-export function DocumentViewer({ rootPath, pathPin, tab, content }: ViewerProps) {
+export function DocumentViewer({ files, workspaceId, rootPath, pathPin, tab, content }: ViewerProps) {
   return (
     <DocumentSurface
+      files={files}
+      workspaceId={workspaceId}
       rootPath={rootPath}
       pathPin={pathPin}
       relativePath={tab.path}

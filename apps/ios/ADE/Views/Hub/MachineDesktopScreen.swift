@@ -1,5 +1,4 @@
 import SwiftUI
-import Combine
 
 /// A desktop belongs to a computer. There is no project routing or offline
 /// queue on this path, even when the person switches projects mid-session.
@@ -27,7 +26,12 @@ struct MachineDesktopHost: Hashable {
     // The Windows helper types one character at a time and waits up to 120 s.
     // Keep the input queue waiting for that call before sending the next key.
     let typing = operation == "input" && (args["call"] as? [String: Any])?["kind"] as? String == "type"
-    let timeout: UInt64 = installs ? 1_860_000_000_000 : (operation == "start" || typing) ? 150_000_000_000 : 20_000_000_000
+    let timeout: UInt64
+    switch operation {
+    case "windows": timeout = 2_000_000_000 // Close must offer Keep running even on a slow host.
+    case "streamUnsubscribe": timeout = 1_500_000_000
+    default: timeout = installs ? 1_860_000_000_000 : (operation == "start" || typing) ? 150_000_000_000 : 20_000_000_000
+    }
     guard connected(service) else { throw DesktopFailure("Reconnect to this computer to continue.") }
     if key != service.focusedMachineKey {
       guard let connection = service.machineFleet?.connection(for: key), connection.isLive else {
@@ -123,15 +127,17 @@ struct MachineDesktopTarget: Hashable {
   }
 }
 
-private struct MachineDisplaySession: Decodable, Identifiable {
+struct MachineDisplaySession: Decodable, Identifiable {
   struct Display: Decodable { let width, height: Int }
+  struct Target: Decodable { let type: String; let id: Int }
   let sessionId, kind, label, state, platform: String
   let display: Display?
   let viewOnly, locked: Bool?
+  var target: Target? = nil
   var id: String { sessionId }
 }
 
-private struct MachineDisplayOptions: Decodable {
+struct MachineDisplayOptions: Decodable {
   struct Availability: Decodable {
     let supported: Bool
     let reason: String?
@@ -146,7 +152,7 @@ private struct MachineDisplayOptions: Decodable {
   let idleTimeoutMs: Int
   let `private`, physical: Availability
 
-  /// What "New private desktop" can do now.
+  /// What the extra/temporary display action can do now.
   enum PrivateState: Equatable {
     case ready
     /// Linux can install what is missing, after the person agrees.
@@ -158,7 +164,7 @@ private struct MachineDisplayOptions: Decodable {
   var privateState: PrivateState {
     let reason = `private`.reason?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
     guard `private`.supported else {
-      return .blocked(reason.isEmpty ? "Private desktops are unavailable on this computer." : reason)
+      return .blocked(reason.isEmpty ? "Temporary displays are unavailable on this computer." : reason)
     }
     if `private`.setupRequired == true {
       // The Linux reason is written for an agent, so the row uses its own words.
@@ -167,11 +173,20 @@ private struct MachineDisplayOptions: Decodable {
     }
     return reason.isEmpty ? .ready : .blocked(reason)
   }
+
+  var resolutions: [String] {
+    (`private`.fitSupported == true ? ["fit"] : []) + ["1080p", "1440p"]
+  }
+
+  func preferredResolution(_ pick: String? = nil) -> String {
+    let choices = resolutions
+    return pick.flatMap { choices.contains($0) ? $0 : nil } ?? choices[0]
+  }
 }
 
 /// The space a desktop gets on this device, and the desktop size that reads
 /// best in it while the trackpad is up.
-private struct MachineDesktopRoom: Equatable {
+struct MachineDesktopRoom: Equatable {
   /// The safe area, which is what the takeover stage lays out in.
   var size: CGSize = .zero
   /// The active fold, in the same space.
@@ -216,7 +231,7 @@ private struct MachineDesktopRoom: Equatable {
   }
 }
 
-private struct MachineDisplayTargets: Decodable {
+struct MachineDisplayTargets: Decodable {
   struct Display: Decodable, Identifiable {
     let id, width, height: Int
     let name: String
@@ -228,770 +243,591 @@ private struct MachineDisplayTargets: Decodable {
   }
   let displays: [Display]
   let windows: [Window]
+
+  var mainDisplay: Display? {
+    displays.first(where: \.primary) ?? displays.first
+  }
 }
 
-struct MachineDesktopScreen: View {
-  let machine: SettingsMachine
-  let service: SyncService
-  #if DEBUG
-  var preview = false
-  @State private var sample: LiveStage.Session?
-  #else
-  private var preview: Bool { false }
-  #endif
-  @State private var targets: MachineDisplayTargets?
-  @Environment(\.dismiss) private var dismiss
-  @State private var options: MachineDisplayOptions?
-  @State private var selected: MachineDisplaySession?
-  @State private var failure: String?
-  @State private var loading = false
-  /// The person's own pick; nil uses the computer's default choice.
-  @State private var size: String?
-  @State private var room = MachineDesktopRoom()
-  /// The command a person runs at the computer when setup cannot finish alone.
-  @State private var setupCommand: String?
-  @State private var confirmSetup = false
-  @State private var setup: Task<Void, Never>?
-  /// The row that shows the spinner while its desktop starts.
-  @State private var starting: String?
-  @State private var choosingWindow = false
-  @Environment(\.dynamicTypeSize) private var typeSize
-  @Environment(\.duoLayout) private var duo
+enum MachineDesktopSetupOutcome {
+  case installed
+  case needsUser(MachineScreensRemedy)
+  case failed(String)
+}
 
-  var body: some View {
-    GeometryReader { proxy in
-      let frame = proxy.frame(in: .global)
-      screen.onChange(of: MachineDesktopRoom(
-        size: proxy.size, fold: duo.fold.frame?.offsetBy(dx: -frame.minX, dy: -frame.minY)
-      ), initial: true) { _, next in room = next }
+/// Shared host calls for loading capabilities/targets, running Linux setup,
+/// and starting/switching displays.
+@MainActor
+enum MachineDesktopOperations {
+  static func runSetup(
+    host: MachineDesktopHost,
+    service: SyncService,
+    machineTitle: String
+  ) async throws -> MachineDesktopSetupOutcome {
+    let result = try await host.setUp(install: true, using: service)
+    guard !Task.isCancelled else { throw CancellationError() }
+    guard result.installed else {
+      let message = result.message ?? "Setup didn’t finish on \(machineTitle)."
+      if result.needsUser == true, let command = result.command, !command.isEmpty {
+        return .needsUser(MachineScreensRemedy(
+          title: "Finish setup on \(machineTitle)",
+          summary: message,
+          steps: [
+            "Run the command below on \(machineTitle).",
+            "Come back here and tap Refresh."
+          ],
+          commands: [.init(label: "Run on this computer", command: command)]
+        ))
+      }
+      return .failed(message)
     }
-    // An install goes on at the computer, but nothing opens for a closed page.
-    .onDisappear { setup?.cancel() }
+    return .installed
   }
 
-  private var screen: some View {
-    NavigationStack {
-      Group {
-        if let key = machine.machineKey {
-          let host = MachineDesktopHost(key: key)
-          if let selected, let display = selected.display {
-            MachineDesktopPlayer(
-              target: .init(host: host, id: selected.id), name: machine.title,
-              desktop: selected, display: display, fileLimits: options?.private.sendFile, service: service,
-              onStopped: { self.selected = nil; options = nil }, close: { dismiss() }
-            )
-            .id(selected.id)
-            .toolbar(.hidden, for: .navigationBar)
-          } else if !preview && !host.supported(service) {
-            ContentUnavailableView("Desktop unavailable", systemImage: "display",
-              description: Text("Update \(Brand.name) on \(machine.title) and pair this phone again."))
-              .toolbar { Button(role: .close) { dismiss() } }
-          } else {
-            chooser(host)
-              .navigationTitle(machine.title)
-              .navigationBarTitleDisplayMode(.large)
-              .toolbar {
-                ToolbarItem(placement: .cancellationAction) { Button(role: .close) { dismiss() } }
-                ToolbarItem(placement: .topBarTrailing) {
-                  Button("Refresh", systemImage: "arrow.clockwise") { Task { await load(host) } }
-                    .disabled(loading)
-                }
-              }
-              .task { if options == nil { await load(host) } }
-          }
-        } else {
-          ContentUnavailableView("Pair this computer first", systemImage: "desktopcomputer")
-            .toolbar { Button(role: .close) { dismiss() } }
+  static func fetchCapabilities(
+    host: MachineDesktopHost,
+    service: SyncService
+  ) async throws -> (options: MachineDisplayOptions, targets: MachineDisplayTargets?) {
+    let raw = try await host.call("capabilities", using: service)
+    let result = try service.decode(raw, as: MachineDisplayOptions.self)
+    guard !Task.isCancelled else { throw CancellationError() }
+    if result.physical.supported, result.physical.enabled == true,
+       result.physical.setupRequired != true, result.physical.targets?.isEmpty == false {
+      let response = try await host.call("targets", using: service)
+      guard !Task.isCancelled else { throw CancellationError() }
+      let decodedTargets = try service.decode(response, as: MachineDisplayTargets.self)
+      return (result, decodedTargets)
+    }
+    return (result, nil)
+  }
+
+  static func startSession(
+    host: MachineDesktopHost,
+    service: SyncService,
+    options: MachineDisplayOptions?,
+    room: MachineDesktopRoom,
+    kind: String,
+    resolutionPick: String? = nil,
+    source: String? = nil,
+    id: Int? = nil,
+    confirmedReplacement: String? = nil
+  ) async throws -> MachineDisplaySession {
+    if kind == "physical", let existing = options?.sessions.first(where: { $0.kind == "physical" }) {
+      if let source, let id,
+         existing.target?.type == source, existing.target?.id == id,
+         existing.state == "running", existing.display != nil {
+        return existing
+      }
+      guard confirmedReplacement == existing.sessionId else {
+        throw DesktopFailure("The shared screen changed. Refresh and select it again.")
+      }
+      do {
+        _ = try await host.call("stop", ["sessionId": existing.sessionId], using: service)
+      } catch {
+        let code = (error as NSError).userInfo["ADEErrorCode"] as? String
+        if code != "MACHINE_DESKTOP_SESSION_NOT_FOUND" { throw error }
+      }
+      guard !Task.isCancelled else { throw CancellationError() }
+    }
+    var args: [String: Any] = ["kind": kind]
+    if kind == "private", let options {
+      let choice = options.preferredResolution(resolutionPick)
+      args["resolution"] = choice
+      if choice == "fit" {
+        let fit = room.fit
+        args["fit"] = ["width": fit.width, "height": fit.height]
+      }
+    }
+    if let source, let id {
+      args["target"] = ["type": source, "id": id] as [String: Any]
+      args["viewerLabel"] = MacDesktopLiveSession.defaultViewerLabel()
+    }
+    let raw = try await host.call("start", args, using: service)
+    guard !Task.isCancelled else { throw CancellationError() }
+    let item = try service.decode(raw, as: MachineDisplaySession.self)
+    guard item.state == "running", item.display != nil else {
+      throw DesktopFailure("The display isn’t ready yet. Refresh to check its status.")
+    }
+    return item
+  }
+}
+
+/// Embedded single-entry screen section for the unified per-computer page.
+/// Opens the real main display (or resumes an active session, or adds on a
+/// headless/non-physical host) directly into the viewer; secondary displays,
+/// App window, and Add display live in the Displays selector inside the viewer.
+struct MachineScreensSection: View {
+  let machine: SettingsMachine
+  let service: SyncService
+  var viewportSize: CGSize = .zero
+  var viewportFold: CGRect? = nil
+  /// Incremented by the host page's pull-to-refresh or Refresh action.
+  var refreshToken: Int = 0
+  #if DEBUG
+  var previewScenario: MachineScreensPreviewScenario? = nil
+  #endif
+
+  @State private var targets: MachineDisplayTargets?
+  @State private var options: MachineDisplayOptions?
+  @Environment(\.machineViewerRequest) private var machineViewerRequest
+  @State private var localViewerRequest: MachineViewerRequest?
+  @State private var failure: String?
+  @State private var loading = false
+  @State private var confirmSetup = false
+  @State private var launchTask: Task<Void, Never>?
+  @State private var launchGeneration: UInt64 = 0
+  @State private var isPageActive = false
+  @State private var starting = false
+  @State private var settingUp = false
+  @State private var remedy: MachineScreensRemedy?
+
+  #if DEBUG
+  private var isPreview: Bool { previewScenario != nil }
+  #endif
+
+  private var room: MachineDesktopRoom {
+    let fallbackSize = viewportSize.width > 0 && viewportSize.height > 0
+      ? viewportSize
+      : CGSize(width: 393, height: 852)
+    return MachineDesktopRoom(size: fallbackSize, fold: viewportFold)
+  }
+
+  private var effectiveHost: MachineDesktopHost? {
+    if let key = machine.machineKey { return MachineDesktopHost(key: key) }
+    #if DEBUG
+    if previewScenario != nil { return MachineDesktopHost(key: "preview:\(machine.id)") }
+    #endif
+    return nil
+  }
+
+  var body: some View {
+    let host = effectiveHost
+    let viewerOpen = (machineViewerRequest ?? $localViewerRequest).wrappedValue != nil
+    VStack(alignment: .leading, spacing: 0) {
+      if let failure {
+        ADEFlatInlineNotice(
+          message: failure,
+          tint: ADEColor.danger,
+          retry: host.map { host in { Task { await load(host) } } }
+        )
+        .padding(.bottom, 12)
+      }
+      if loading && options == nil {
+        ADEFlatSectionHeader("Screen")
+          .padding(.bottom, 6)
+        MachineScreensSkeletonRow()
+      } else if let options, let host {
+        let platform = MachineScreensCopy.normalizedPlatform(options, machine: machine)
+        primaryScreenEntry(options, host: host, platform: platform)
+      }
+    }
+    .tint(ADEColor.accentText)
+    .onAppear { isPageActive = true }
+    .onDisappear {
+      isPageActive = false
+      invalidatePendingLaunch()
+    }
+    .onChange(of: "\(machine.id)-\(effectiveHost?.key ?? "")") { _, _ in
+      invalidatePendingLaunch()
+    }
+    // A fold can replace the original machine row behind the cover. Refresh
+    // the row that's visible when the viewer closes, not the one that opened it.
+    .task(id: "\(machine.id)-\(machine.machineKey ?? "")-\(refreshToken)-\(viewerOpen)") {
+      guard !viewerOpen, let host = effectiveHost else { return }
+      await load(host)
+    }
+    .sheet(item: $remedy) { item in
+      MachineScreensRemedySheet(remedy: item) {
+        remedy = nil
+        if let host = effectiveHost {
+          Task { await load(host) }
         }
       }
     }
+    .fullScreenCover(item: $localViewerRequest) { request in
+      request.content { localViewerRequest = nil }
+    }
+  }
+
+  private func openViewer(_ item: MachineDisplaySession?, host: MachineDesktopHost) {
+    let presentation = machineViewerRequest ?? $localViewerRequest
+    presentation.wrappedValue = MachineViewerRequest { close in
+      viewerSheet(initial: item, host: host, close: close)
+    }
+  }
+
+  private func viewerSheet(
+    initial: MachineDisplaySession?, host: MachineDesktopHost, close: @escaping () -> Void
+  ) -> MachineDesktopViewerSheet {
     #if DEBUG
-    .fullScreenCover(item: $sample) { MachineLiveScreen(session: $0) }
+    return MachineDesktopViewerSheet(
+      machine: machine, host: host, service: service, initialSession: initial,
+      initialOptions: options, initialTargets: targets, room: room,
+      previewScenario: previewScenario, onCloseToMachine: close
+    )
+    #else
+    return MachineDesktopViewerSheet(
+      machine: machine, host: host, service: service, initialSession: initial,
+      initialOptions: options, initialTargets: targets, room: room, onCloseToMachine: close
+    )
     #endif
   }
 
-  private func chooser(_ host: MachineDesktopHost) -> some View {
-    ScrollView {
-      VStack(alignment: .leading, spacing: 0) {
-        if let failure {
-          VStack(alignment: .leading, spacing: 10) {
-            Text(failure).foregroundStyle(ADEColor.textPrimary).textSelection(.enabled)
-            HStack(spacing: 20) {
-              Button("Try again") { Task { await load(host) } }
-                .disabled(loading)
-              if let setupCommand {
-                Button("Copy command") { UIPasteboard.general.string = setupCommand }
-              }
-            }
-            .fontWeight(.medium)
-          }
-          .padding(.vertical, 16)
-        }
-        if let options {
-          if !options.sessions.isEmpty {
-            header("Resume")
-            ForEach(options.sessions) { item in
-              if item.id != options.sessions.first?.id { MachineChoiceDivider() }
-              Button { selected = item } label: {
-                MachineChoiceLabel(
-                  machine: machine, symbol: item.kind == "private" ? "rectangle.on.rectangle" : "display",
-                  title: item.label, detail: item.state == "running" ? nil : item.state.capitalized
-                )
-              }
-              .disabled(item.state != "running" || item.display == nil || loading)
-            }
-            header("Open")
-          }
-          if options.sessions.contains(where: { $0.kind == "physical" }) {
-            note("End the current screen share to choose a different display or window.")
-          } else {
-            screens(options, host)
-          }
-          if options.sessions.filter({ $0.kind == "private" }).count < options.maxSessions {
-            if targets != nil || options.physical.supported { MachineChoiceDivider() }
-            privateDesktop(options, host)
-          }
-        }
-      }
-      .buttonStyle(.plain)
-      .frame(maxWidth: 640, alignment: .leading)
-      .frame(maxWidth: .infinity, alignment: .leading)
-      .scenePadding(.horizontal)
-      .padding(.bottom, 28)
-    }
-    // The asset accent is too dark for text on the dark backdrop.
-    .tint(ADEColor.accentText)
-    .adeAtmosphericBackground(.ambient)
-    .overlay { if loading && options == nil { ProgressView("Connecting…") } }
-    .refreshable { await load(host) }
-    .navigationDestination(isPresented: $choosingWindow) { windowList(host) }
-  }
-
-  private func header(_ title: String) -> some View {
-    Text(title)
-      .font(.subheadline.weight(.medium))
-      .foregroundStyle(ADEColor.textSecondary)
-      .accessibilityAddTraits(.isHeader)
-      .padding(.top, 20)
-      .padding(.bottom, 4)
-  }
-
-  private func note(_ text: String) -> some View {
-    Text(text)
-      .font(.callout)
-      .foregroundStyle(ADEColor.textSecondary)
-      .textSelection(.enabled)
-      .padding(.vertical, 16)
-  }
-
   @ViewBuilder
-  private func screens(_ options: MachineDisplayOptions, _ host: MachineDesktopHost) -> some View {
-    if let targets {
-      ForEach(targets.displays) { screen in
-        if screen.id != targets.displays.first?.id { MachineChoiceDivider() }
-        Button {
-          Task { await start(host, kind: "physical", source: "display", id: screen.id, row: "display-\(screen.id)") }
-        } label: {
-          MachineChoiceLabel(
-            machine: machine, symbol: screen.primary ? nil : "display", title: screen.name,
-            detail: detail(screen, among: targets.displays, viewOnly: options.physical.control == false),
-            busy: starting == "display-\(screen.id)"
-          )
-        }
-        .disabled(loading)
+  private func primaryScreenEntry(
+    _ options: MachineDisplayOptions,
+    host: MachineDesktopHost,
+    platform: SettingsMachinePlatform
+  ) -> some View {
+    // Keep an existing physical share intact. A temporary display can be
+    // resumed from Displays without displacing the Mac's own screen here.
+    let candidates = options.sessions.filter { $0.kind == "physical" || targets?.mainDisplay == nil }
+    let active = candidates.filter { $0.state == "running" && $0.display != nil }
+    if let running = active.first(where: { $0.kind == "physical" }) ?? active.first {
+      let title = MachineScreensCopy.sessionDisplayTitle(running, platform: platform)
+      let detailParts = ["Resume", title, running.viewOnly == true ? "View only" : nil].compactMap { $0 }
+      MachineOpenScreenButton(
+        title: "Open screen",
+        symbol: running.kind == "physical" ? "display" : "rectangle.on.rectangle",
+        detail: detailParts.joined(separator: " · "),
+        busy: starting
+      ) {
+        openViewer(running, host: host)
       }
-      if !targets.windows.isEmpty {
-        if !targets.displays.isEmpty { MachineChoiceDivider() }
-        Button { choosingWindow = true } label: {
-          MachineChoiceLabel(machine: machine, symbol: "macwindow.on.rectangle", title: "App window",
-                             busy: starting == "window")
+    } else if !candidates.isEmpty {
+      MachineOpenScreenButton(title: "Open screen", detail: "Starting…", busy: true) {}
+    } else if platform == .mac || options.physical.supported {
+      if let targets {
+        if let main = targets.mainDisplay {
+          let detail = options.physical.control == false ? "\(main.name) · View only" : main.name
+          VStack(alignment: .leading, spacing: 6) {
+            MachineOpenScreenButton(
+              title: "Open screen",
+              symbol: "display",
+              detail: detail,
+              busy: starting
+            ) {
+              beginLaunch(host: host) { generation in
+                await start(host, kind: "physical", source: "display", id: main.id, generation: generation)
+              }
+            }
+            if options.physical.control == false {
+              viewOnlyHint(options.physical.reason ?? "")
+            }
+          }
+        } else {
+          // Headless host (no physical display attached): allow adding a temporary
+          // display directly when ready, or surface why it is blocked.
+          headlessOrPrivateEntry(options, host: host, platform: platform, headless: true)
         }
-        .disabled(loading)
+      } else if options.privateState == .ready && options.maxSessions > 0 {
+        // A Mac can offer a temporary monitor while access to its own screens
+        // is off. Keep both choices in Displays and wait for an explicit pick.
+        MachineOpenScreenButton(
+          title: "Open screen",
+          detail: options.physical.supported ? "Set up screen sharing or add a display" : "Add a temporary display",
+          busy: starting
+        ) {
+          openViewer(nil, host: host)
+        }
+      } else if options.physical.supported {
+        let status = MachineScreensCopy.physicalStatus(options.physical, machineName: machine.title)
+        ADEFlatSectionHeader("Screen")
+          .padding(.bottom, 4)
+        MachineBlockedScreenRow(
+          machine: machine,
+          symbol: options.physical.reason?.localizedCaseInsensitiveContains("locked") == true ? "lock" : "display",
+          title: "This Mac’s screens",
+          line: status.line,
+          actionLabel: status.actionLabel,
+          accentAction: status.accentAction
+        ) {
+          remedy = status.remedy
+        }
+      } else {
+        ADEFlatSectionHeader("Screen")
+          .padding(.bottom, 4)
+        Text("This Mac doesn’t list real screens yet. Update \(Brand.name) on it.")
+          .font(.footnote)
+          .foregroundStyle(ADEColor.textSecondary)
+          .fixedSize(horizontal: false, vertical: true)
+          .padding(.vertical, 8)
       }
-      if targets.displays.isEmpty && targets.windows.isEmpty { note("No screens to share right now.") }
-    } else if options.physical.supported, let reason = options.physical.reason {
-      note(reason)
+    } else {
+      headlessOrPrivateEntry(options, host: host, platform: platform, headless: false)
     }
   }
 
-  /// One display needs only its name. Size appears when it tells two apart.
-  private func detail(_ screen: MachineDisplayTargets.Display, among all: [MachineDisplayTargets.Display],
-                      viewOnly: Bool) -> String? {
-    var parts: [String] = []
-    if all.count > 1 { parts.append(screen.primary ? "Main display" : "\(screen.width) × \(screen.height)") }
-    if viewOnly { parts.append("View only") }
-    return parts.isEmpty ? nil : parts.joined(separator: ", ")
-  }
-
   @ViewBuilder
-  private func privateDesktop(_ options: MachineDisplayOptions, _ host: MachineDesktopHost) -> some View {
-    let state = options.privateState
-    let layout = typeSize.isAccessibilitySize
-      ? AnyLayout(VStackLayout(alignment: .leading, spacing: 0)) : AnyLayout(HStackLayout(spacing: 8))
-    layout {
-      Button {
-        if state == .needsSetup { confirmSetup = true } else {
-          Task { await start(host, kind: "private", row: "private") }
+  private func headlessOrPrivateEntry(
+    _ options: MachineDisplayOptions,
+    host: MachineDesktopHost,
+    platform: SettingsMachinePlatform,
+    headless: Bool
+  ) -> some View {
+    let idleMins = MachineScreensCopy.idleMinutes(options)
+    switch options.privateState {
+    case .ready:
+      let detail: String = {
+        if headless { return "No monitor attached · temporary display · closes after \(idleMins) min away" }
+        switch platform {
+        case .windows: return "Windows desktop · closes after \(idleMins) min away"
+        case .linux: return "Virtual display · closes after \(idleMins) min away"
+        case .mac, .unknown: return "Temporary display · closes after \(idleMins) min away"
         }
-      } label: {
+      }()
+      MachineOpenScreenButton(
+        title: "Open screen",
+        symbol: "rectangle.badge.plus",
+        detail: detail,
+        busy: starting
+      ) {
+        beginLaunch(host: host) { generation in
+          await start(host, kind: "private", generation: generation)
+        }
+      }
+
+    case .needsSetup:
+      ADEFlatSectionHeader("Screen")
+        .padding(.bottom, 4)
+      HStack(spacing: 12) {
         MachineChoiceLabel(
-          machine: machine, symbol: "rectangle.badge.plus",
-          title: state == .needsSetup ? "Set up private desktop" : "New private desktop",
-          detail: privateDetail(state, options), busy: starting == "private" || starting == "setup",
-          busyDetail: starting == "setup" ? "Installing, this can take a few minutes" : "Connecting…",
+          machine: machine,
+          symbol: "rectangle.badge.plus",
+          title: "Set up Linux display",
+          detail: "Needs desktop packages installed on this computer",
+          busy: settingUp,
+          busyDetail: "Installing… may take a few minutes",
           chevron: false
         )
+        if !settingUp {
+          Button("Set up") { confirmSetup = true }
+            .buttonStyle(ADEKitButtonStyle(tone: .accent))
+            .fixedSize()
+            .disabled(loading)
+        }
       }
-      .confirmationDialog("Set up a desktop on \(machine.title)?", isPresented: $confirmSetup,
-                          titleVisibility: .visible) {
-        Button("Set up") { setup = Task { await setUp(host) } }
+      .confirmationDialog(
+        "Set up a display on \(machine.title)?",
+        isPresented: $confirmSetup,
+        titleVisibility: .visible
+      ) {
+        Button("Set up") {
+          beginLaunch(host: host) { generation in
+            await setUp(host, generation: generation)
+          }
+        }
         Button("Cancel", role: .cancel) {}
       } message: {
-        Text("\(Brand.name) will install missing desktop packages and a browser, then open the desktop.")
+        Text("\(Brand.name) will install missing Linux display packages and a browser, then open a temporary display.")
       }
-      if state == .ready || state == .needsSetup {
-        Picker("Resolution", selection: Binding { resolution(options) } set: { size = $0 }) {
-          ForEach(resolutions(options), id: \.self) { Text($0 == "fit" ? "Fit" : $0) }
+
+    case .blocked(let reason):
+      let info = MachineScreensCopy.temporaryDisplayBlocked(
+        platform: platform,
+        reason: reason,
+        setupRequired: options.private.setupRequired == true,
+        machineName: machine.title
+      )
+      let title: String = {
+        switch platform {
+        case .windows: return "Windows desktop"
+        case .linux: return "Linux display"
+        case .mac, .unknown: return "Display"
         }
-        .pickerStyle(.menu)
-        .labelsHidden()
-        .fixedSize()
-        .frame(minHeight: 44)
+      }()
+      ADEFlatSectionHeader("Screen")
+        .padding(.bottom, 4)
+      MachineBlockedScreenRow(
+        machine: machine,
+        symbol: "rectangle.badge.plus",
+        title: title,
+        line: info.line,
+        actionLabel: info.actionLabel,
+        accentAction: info.accentAction
+      ) {
+        remedy = info.remedy
       }
     }
-    .disabled(loading || (state != .ready && state != .needsSetup))
   }
 
-  private func privateDetail(_ state: MachineDisplayOptions.PrivateState, _ options: MachineDisplayOptions) -> String {
-    switch state {
-    case .ready: "Stops after \(max(1, options.idleTimeoutMs / 60_000)) min away"
-    case .needsSetup: "Requires Linux packages"
-    case .blocked(let reason): reason
-    }
-  }
-
-  private func resolutions(_ options: MachineDisplayOptions) -> [String] {
-    (options.private.fitSupported == true ? ["fit"] : []) + ["1080p", "1440p"]
-  }
-
-  private func resolution(_ options: MachineDisplayOptions) -> String {
-    let choices = resolutions(options)
-    return size.flatMap { choices.contains($0) ? $0 : nil } ?? choices[0]
-  }
-
-  private func windowList(_ host: MachineDesktopHost) -> some View {
-    let windows = targets?.windows ?? []
-    return ScrollView {
-      LazyVStack(alignment: .leading, spacing: 0) {
-        ForEach(windows) { window in
-          if window.id != windows.first?.id { Divider() }
-          Button {
-            // Go back first, so the chooser shows the progress and any failure.
-            choosingWindow = false
-            Task { await start(host, kind: "physical", source: "window", id: window.id, row: "window") }
-          } label: {
-            VStack(alignment: .leading, spacing: 3) {
-              Text(window.appName ?? "Window").font(.body.weight(.medium)).foregroundStyle(ADEColor.textPrimary)
-              if let title = window.title, !title.isEmpty, title != window.appName {
-                Text(title).font(.subheadline).foregroundStyle(ADEColor.textSecondary).lineLimit(2)
-              }
-            }
-            .padding(.vertical, 10)
-            .frame(maxWidth: .infinity, minHeight: 60, alignment: .leading)
-            .contentShape(Rectangle())
-          }
-          .disabled(loading)
-        }
+  private func viewOnlyHint(_ reason: String) -> some View {
+    let hintLine = reason.localizedCaseInsensitiveContains("accessibility")
+      ? "View only — allow Accessibility on this Mac to control"
+      : "View only — turn on control at this Mac to click or type"
+    return HStack(spacing: 8) {
+      Text(hintLine)
+        .font(.footnote)
+        .foregroundStyle(ADEColor.textSecondary)
+        .fixedSize(horizontal: false, vertical: true)
+      Spacer(minLength: 8)
+      Button("How to allow") {
+        remedy = MachineScreensCopy.physicalControlRemedy(machineName: machine.title, reason: reason)
       }
+      .font(.footnote.weight(.semibold))
+      .foregroundStyle(ADEColor.accentText)
       .buttonStyle(.plain)
-      .frame(maxWidth: 640, alignment: .leading)
-      .frame(maxWidth: .infinity, alignment: .leading)
-      .scenePadding(.horizontal)
-      .padding(.bottom, 28)
+      .frame(minHeight: 44)
     }
-    .adeAtmosphericBackground(.ambient)
-    .navigationTitle("App window")
-    .navigationBarTitleDisplayMode(.large)
   }
 
   private func load(_ host: MachineDesktopHost) async {
     guard !loading else { return }
     failure = nil
-    setupCommand = nil
     loading = true
     defer { loading = false }
     do {
       #if DEBUG
-      if preview {
-        // A Linux fixture opens on the setup row.
-        let platform = machine.platformHint ?? "darwin"
-        options = .init(platform: platform, sessions: [], maxSessions: 1, idleTimeoutMs: 900_000,
-                        private: .init(supported: true, reason: nil, enabled: nil, control: nil,
-                                       setupRequired: platform == "linux", fitSupported: true, targets: nil),
-                        physical: .init(supported: platform == "darwin", reason: nil, enabled: true, control: true,
-                                        setupRequired: false, fitSupported: nil, targets: ["display", "window"]))
-        guard platform == "darwin" else { return }
-        targets = .init(displays: [.init(id: 1, width: 1728, height: 1117, name: "Built-in Display", primary: true)],
-                        windows: [.init(id: 2, appName: "Safari", title: "Dashboard")])
+      if let previewScenario {
+        let sample = previewScenario.fixture(for: machine)
+        options = sample.options
+        targets = sample.targets
         return
       }
       #endif
-      let raw = try await host.call("capabilities", using: service)
-      let result = try service.decode(raw, as: MachineDisplayOptions.self)
+      let fetched = try await MachineDesktopOperations.fetchCapabilities(host: host, service: service)
       guard !Task.isCancelled else { return }
-      // Show both answers together, so the rows do not move after they appear.
-      defer { if !Task.isCancelled { options = result } }
-      if result.physical.supported, result.physical.enabled == true,
-         result.physical.setupRequired != true, result.physical.targets?.isEmpty == false {
-        let response = try await host.call("targets", using: service)
-        guard !Task.isCancelled else { return }
-        targets = try service.decode(response, as: MachineDisplayTargets.self)
-      } else {
-        targets = nil
-      }
+      options = fetched.options
+      targets = fetched.targets
     } catch {
+      guard !Task.isCancelled else { return }
       targets = nil
       failure = error.localizedDescription
     }
   }
 
-  /// Runs after the person agreed in the dialog, then opens the desktop.
-  private func setUp(_ host: MachineDesktopHost) async {
+  private func ownsLaunch(_ generation: UInt64, host: MachineDesktopHost) -> Bool {
+    let viewerOpen = (machineViewerRequest ?? $localViewerRequest).wrappedValue != nil
+    return !Task.isCancelled
+      && isPageActive
+      && !viewerOpen
+      && launchGeneration == generation
+      && effectiveHost == host
+  }
+
+  private func invalidatePendingLaunch() {
+    launchGeneration &+= 1
+    launchTask?.cancel()
+    launchTask = nil
+    if starting || settingUp {
+      starting = false
+      settingUp = false
+      loading = false
+    }
+  }
+
+  private func beginLaunch(
+    host: MachineDesktopHost,
+    operation: @escaping @MainActor (UInt64) async -> Void
+  ) {
+    guard isPageActive, effectiveHost == host else { return }
     #if DEBUG
-    if preview { return await start(host, kind: "private", row: "private") }
+    let allowWhileLoading = isPreview
+    #else
+    let allowWhileLoading = false
+    #endif
+    guard allowWhileLoading || !loading else { return }
+    launchTask?.cancel()
+    launchGeneration &+= 1
+    let generation = launchGeneration
+    launchTask = Task {
+      await operation(generation)
+      if launchGeneration == generation {
+        launchTask = nil
+      }
+    }
+  }
+
+  /// Runs after the person agreed in the dialog, then opens the temporary display.
+  private func setUp(_ host: MachineDesktopHost, generation: UInt64) async {
+    guard ownsLaunch(generation, host: host) else { return }
+    #if DEBUG
+    if isPreview { return await start(host, kind: "private", generation: generation) }
     #endif
     guard !loading else { return }
     loading = true
-    starting = "setup"
+    settingUp = true
     failure = nil
-    setupCommand = nil
+    let outcome: MachineDesktopSetupOutcome
     do {
-      defer { loading = false; starting = nil }
-      let result = try await host.setUp(install: true, using: service)
-      guard result.installed else {
-        failure = result.message ?? "Setup didn’t finish on \(machine.title)."
-        if result.needsUser == true { setupCommand = result.command }
-        return
+      defer {
+        if launchGeneration == generation {
+          loading = false
+          settingUp = false
+        }
       }
+      outcome = try await MachineDesktopOperations.runSetup(
+        host: host, service: service, machineTitle: machine.title
+      )
     } catch {
+      guard ownsLaunch(generation, host: host) else { return }
       failure = error.localizedDescription
       return
     }
-    guard !Task.isCancelled else { return }
-    await load(host)
-    guard !Task.isCancelled, failure == nil else { return }
-    guard options?.privateState == .ready else {
-      failure = "Setup finished, but this computer still can’t open a private desktop."
+    guard ownsLaunch(generation, host: host) else { return }
+    switch outcome {
+    case .installed:
+      break
+    case .needsUser(let userRemedy):
+      remedy = userRemedy
+      return
+    case .failed(let message):
+      failure = message
       return
     }
-    await start(host, kind: "private", row: "private")
+    await load(host)
+    guard ownsLaunch(generation, host: host), failure == nil else { return }
+    guard options?.privateState == .ready else {
+      failure = "Setup finished, but this computer still can’t start a display."
+      return
+    }
+    await start(host, kind: "private", generation: generation)
   }
 
-  private func start(_ host: MachineDesktopHost, kind: String, source: String? = nil, id: Int? = nil,
-                     row: String) async {
+  private func start(
+    _ host: MachineDesktopHost,
+    kind: String,
+    source: String? = nil,
+    id: Int? = nil,
+    generation: UInt64
+  ) async {
+    guard ownsLaunch(generation, host: host) else { return }
     #if DEBUG
-    if preview {
-      sample = LiveStage.Session(seed: .macDesktop(nil), laneId: machine.id,
-                                 chatSessionId: nil, fromPane: false, preview: .macDesktop(.watching))
+    if isPreview {
+      let display = targets?.displays.first { $0.id == id }
+      let window = targets?.windows.first { $0.id == id }
+      let item = MachineDisplaySession(
+        sessionId: "preview-\(kind)-\(id ?? 0)", kind: kind,
+        label: display?.name ?? window?.appName ?? "Temporary display",
+        state: "running", platform: options?.platform ?? "darwin",
+        display: .init(width: display?.width ?? 1440, height: display?.height ?? 900),
+        viewOnly: kind == "physical" && options?.physical.control != true, locked: false,
+        target: source.flatMap { src in id.map { .init(type: src, id: $0) } }
+      )
+      openViewer(item, host: host)
       return
     }
     #endif
     guard !loading else { return }
     loading = true
-    starting = row
+    starting = true
     failure = nil
-    setupCommand = nil
-    defer { loading = false; starting = nil }
+    defer {
+      if launchGeneration == generation {
+        loading = false
+        starting = false
+      }
+    }
     do {
-      var args: [String: Any] = ["kind": kind]
-      if kind == "private", let options {
-        let choice = resolution(options)
-        args["resolution"] = choice
-        if choice == "fit" {
-          // Measured once, here. A fold or a turn later never resizes it.
-          let fit = room.fit
-          args["fit"] = ["width": fit.width, "height": fit.height]
-        }
-      }
-      if let source, let id {
-        args["target"] = ["type": source, "id": id] as [String: Any]
-        args["viewerLabel"] = MacDesktopLiveSession.defaultViewerLabel()
-      }
-      let raw = try await host.call("start", args, using: service)
-      let item = try service.decode(raw, as: MachineDisplaySession.self)
-      guard item.state == "running", item.display != nil else {
-        throw DesktopFailure("The display isn’t ready yet. Refresh to check its status.")
-      }
-      selected = item
-    } catch { failure = error.localizedDescription }
-  }
-}
-
-private let machineChoiceSpacing: CGFloat = 12
-
-/// One choice on the chooser, in the same row shape as the machine picker.
-private struct MachineChoiceLabel: View {
-  let machine: SettingsMachine
-  /// Nil draws the computer's own glyph, the one the person tapped to get here.
-  let symbol: String?
-  let title: String
-  var detail: String?
-  var busy = false
-  var busyDetail = "Connecting…"
-  var chevron = true
-  @Environment(\.colorScheme) private var scheme
-  @Environment(\.colorSchemeContrast) private var contrast
-  @ScaledMetric(relativeTo: .body) private var iconSize: CGFloat = 38
-
-  var body: some View {
-    let size = min(iconSize, 54)
-    HStack(spacing: machineChoiceSpacing) {
-      Group {
-        if let symbol {
-          Image(systemName: symbol)
-            .symbolRenderingMode(.monochrome)
-            .font(.system(size: size * 0.55))
-            .foregroundStyle(settingsMachineInk(machine.colorKey, scheme: scheme, contrast: contrast))
-            .accessibilityHidden(true)
-        } else {
-          SettingsMachineAvatar(machine: machine, size: size)
-        }
-      }
-      .frame(width: size, height: size)
-      VStack(alignment: .leading, spacing: 3) {
-        Text(title).font(.body.weight(.medium)).foregroundStyle(ADEColor.textPrimary)
-        if let detail = busy ? busyDetail : detail {
-          Text(detail).font(.subheadline).foregroundStyle(ADEColor.textSecondary)
-        }
-      }
-      .fixedSize(horizontal: false, vertical: true)
-      Spacer(minLength: 0)
-      if busy {
-        ProgressView()
-      } else if chevron {
-        Image(systemName: "chevron.right").font(.footnote.weight(.semibold))
-          .foregroundStyle(ADEColor.textMuted).accessibilityHidden(true)
-      }
-    }
-    .multilineTextAlignment(.leading)
-    .padding(.vertical, 10)
-    .frame(maxWidth: .infinity, minHeight: 66, alignment: .leading)
-    .contentShape(Rectangle())
-  }
-}
-
-private struct MachineChoiceDivider: View {
-  @ScaledMetric(relativeTo: .body) private var iconSize: CGFloat = 38
-  var body: some View { Divider().padding(.leading, min(iconSize, 54) + machineChoiceSpacing) }
-}
-
-private struct MachineDesktopPlayer: View {
-  let target: MachineDesktopTarget
-  let name: String
-  let desktop: MachineDisplaySession
-  @State private var display: MachineDisplaySession.Display
-  let fileLimits: MachineDesktopFileLimits?
-  let service: SyncService
-  let onStopped: () -> Void
-  let close: () -> Void
-  @StateObject private var lease: MacDesktopControlHolder
-  @StateObject private var fileSend = MachineDesktopFileSend()
-  @Environment(\.scenePhase) private var phase
-  @AppStorage(MacDesktopInputMode.storageKey) private var inputMode = MacDesktopInputMode.trackpad
-  @ObservedObject private var publishes = SyncMenuSafePublisher.shared
-  @State private var session: MacDesktopLiveSession?
-  @State private var showControls = true
-  @State private var playing = false
-  @State private var controlAvailable = false
-  @State private var locked = false
-  @State private var refreshTarget: Task<Void, Never>?
-  @EnvironmentObject private var fleet: MachineFleet
-  @State private var confirmStop = false
-  @State private var offerBrowser = false
-  @State private var installing = false
-  @State private var install: Task<Void, Never>?
-  /// What a person runs at the computer when the install cannot finish alone.
-  @State private var manual: (message: String, command: String)?
-  @State private var failure: String?
-  @State private var busy = false
-
-  init(target: MachineDesktopTarget, name: String, desktop: MachineDisplaySession,
-       display: MachineDisplaySession.Display, fileLimits: MachineDesktopFileLimits?, service: SyncService,
-       onStopped: @escaping () -> Void, close: @escaping () -> Void) {
-    self.target = target
-    self.name = name
-    self.desktop = desktop
-    _display = State(initialValue: display)
-    self.fileLimits = fileLimits
-    self.service = service
-    self.onStopped = onStopped
-    self.close = close
-    _lease = StateObject(wrappedValue: MacDesktopControlHolder(machineDesktop: target))
-  }
-
-  /// Used only to observe connectivity in the shared gesture surface. No
-  /// transport call uses a lane id for a machine session.
-  private var routingKey: String { workRemoteLaneId(machineKey: target.host.key, laneId: target.id) }
-
-  private var active: Bool {
-    phase == .active && (target.host.key == publishes.service.focusedMachineKey
-      ? publishes.service.connectionState == .connected : fleet.isLive(target.host.key))
-  }
-
-  var body: some View {
-    GeometryReader { safe in
-      ZStack(alignment: .topTrailing) {
-        Color.black.ignoresSafeArea()
-        if let session {
-          MacDesktopTakeoverStage(
-            laneId: routingKey,
-            display: .init(name: name, width: display.width, height: display.height,
-                           mode: "virtual", origin: .init(x: 0, y: 0)),
-            session: session, lease: lease,
-            family: desktop.platform == "win32" ? .windows : desktop.platform == "linux" ? .linux : .mac,
-            inputMode: $inputMode, cornerRadius: 0, insets: safe.safeAreaInsets,
-            onTap: { showControls.toggle() }
-          )
-          .ignoresSafeArea(.container)
-          .overlay {
-            MacDesktopViewerStatusOverlay(session: session, hostError: nil) {
-              Task { await session.reconnect(using: service) }
-            }
-          }
-          .onReceive(session.$phase.removeDuplicates()) { newPhase in
-            if case .ended = newPhase {
-              detach()
-              onStopped()
-              return
-            }
-            playing = newPhase == .live
-            if !playing {
-              showControls = true
-              if lease.controlling || lease.busy { release() }
-            }
-          }
-          .onReceive(session.$pictureWidth.combineLatest(session.$pictureHeight)
-            .removeDuplicates { $0.0 == $1.0 && $0.1 == $1.1 }) { width, height in
-              guard desktop.kind == "physical", width != nil, height != nil else { return }
-              refreshGeometry(session)
-          }
-        } else {
-          ProgressView("Waiting for \(name)…").tint(.white)
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-        }
-        if showControls || lease.controlling || session == nil {
-          controls.padding(10)
-        }
-        if let status = fileSend.status {
-          MachineDesktopFileStatus(status: status, onCancel: { fileSend.cancel() },
-                                   onDismiss: { fileSend.dismissStatus() })
-            .frame(maxWidth: .infinity, alignment: .center)
-            .padding(.top, 68)
-        } else if let message = failure ?? lease.errorText ?? lease.notice {
-          Button {
-            failure = nil
-            lease.errorText = nil
-            lease.notice = nil
-          } label: {
-            Text(message).font(.callout).padding(12).background(.regularMaterial, in: .rect(cornerRadius: 14))
-          }
-          .buttonStyle(.plain)
-          .foregroundStyle(.primary)
-          .frame(maxWidth: .infinity, alignment: .center)
-          .padding(.top, 68)
-        } else if installing {
-          Text("Installing a browser, this can take a few minutes").font(.callout).padding(12)
-            .background(.regularMaterial, in: .rect(cornerRadius: 14))
-            .frame(maxWidth: .infinity, alignment: .center)
-            .padding(.top, 68)
-        }
-      }
-    }
-    .preferredColorScheme(.dark)
-    .task(id: active) {
-      if !active { detach(); return }
-      guard session == nil else { return }
-      let next = MacDesktopLiveSession(
-        laneId: routingKey, subscriptionId: UUID().uuidString, viewerLabel: MacDesktopLiveSession.defaultViewerLabel(),
-        hostName: name, machineDesktop: target
+      let item = try await MachineDesktopOperations.startSession(
+        host: host, service: service, options: options, room: room,
+        kind: kind, source: source, id: id
       )
-      session = next
-      service.registerMacDesktopStream(
-        machineKey: target.host.key, subscriptionId: next.subscriptionId, survivesProjectSwitch: true,
-        onRecord: { [weak next] in next?.consume($0) }, onEnded: { [weak next] in next?.noteEnded($0) }
-      )
-      await next.start(using: service)
+      guard ownsLaunch(generation, host: host) else { return }
+      openViewer(item, host: host)
+    } catch {
+      guard ownsLaunch(generation, host: host) else { return }
+      failure = error.localizedDescription
     }
-    .task(id: playing && active && desktop.kind == "physical") {
-      guard playing && active && desktop.kind == "physical" else { return }
-      while !Task.isCancelled {
-        do { try await Task.sleep(for: .seconds(3)) } catch { return }
-        guard let session, refreshTarget == nil else { continue }
-        refreshGeometry(session, resize: false)
-      }
-    }
-    .onDisappear {
-      install?.cancel()
-      detach()
-    }
-    .onChange(of: failure) { _, error in
-      if error != nil { fileSend.dismissStatus() }
-    }
-    .onChange(of: lease.controlling) { _, controlling in
-      // One message says that control ended.
-      if !controlling {
-        if fileSend.controlEnded() { lease.notice = nil }
-        else { fileSend.dismissStatus() }
-      }
-    }
-    .machineDesktopFileSend(fileSend, computer: name, route: { fileRoute })
-    .confirmationDialog(desktop.kind == "private" ? "Stop this private desktop?" : "Stop sharing for everyone?",
-                        isPresented: $confirmStop, titleVisibility: .visible) {
-      Button(desktop.kind == "private" ? "Stop desktop" : "Stop sharing", role: .destructive) { perform("stop") }
-    } message: {
-      Text(desktop.kind == "private" ? "Apps on this display may close. Save your work first."
-           : "This ends the current share on every device. To leave just this viewer, use Close.")
-    }
-    .confirmationDialog("Install a browser on \(name)?", isPresented: $offerBrowser, titleVisibility: .visible) {
-      Button("Install browser") { installBrowser() }
-    } message: {
-      Text("\(name) has no browser. \(Brand.name) installs one, and any other package a desktop needs, then opens it here.")
-    }
-    .alert("Finish at \(name)", isPresented: Binding { manual != nil } set: { if !$0 { manual = nil } },
-           presenting: manual) { manual in
-      Button("Copy command") { UIPasteboard.general.string = manual.command }
-      Button("OK", role: .cancel) {}
-    } message: { Text($0.message) }
-  }
-
-  private var controls: some View {
-    HStack(spacing: 8) {
-      Button(role: .close, action: close).accessibilityLabel("Close viewer")
-      if locked { Text("Mac locked").font(.callout).foregroundStyle(.white) }
-      if playing && (desktop.kind == "private" || controlAvailable) {
-        Button(lease.controlling ? "Stop control" : "Control") {
-          if lease.controlling { release() }
-          else { Task { await lease.take(laneId: routingKey, using: service) } }
-        }
-        .disabled(lease.busy || busy)
-      }
-      MachineDesktopActionsMenu(
-        name: name, isPrivate: desktop.kind == "private", sending: fileSend.isSending,
-        onSendFile: fileRoute == nil ? nil : { if fileRoute != nil { fileSend.pick() } },
-        onOpen: { perform("open", targetName: $0) }, onStop: { confirmStop = true }
-      )
-      .disabled(busy)
-    }
-    .buttonStyle(.glass)
-  }
-
-  /// Where a file may go now: a private desktop this phone controls, on a
-  /// computer that takes files. Control that ended and came back is a new route.
-  private var fileRoute: MachineDesktopFileRoute? {
-    guard let fileLimits, desktop.kind == "private", active, playing, lease.controlling else { return nil }
-    let takenAt = lease.takenAt
-    return .init(
-      limits: fileLimits, controllerId: lease.token,
-      call: { [target, service] in try await target.call($0, $1, using: service) },
-      stillAllowed: { [lease] in lease.controlling && lease.takenAt == takenAt }
-    )
-  }
-
-  /// The Linux launcher accepts these aliases directly. macOS resolves
-  /// bundle identifiers and Windows uses executable names.
-  private func appTarget(_ name: String) -> String {
-    switch desktop.platform {
-    case "darwin":
-      return ["browser": "com.apple.Safari", "terminal": "com.apple.Terminal", "files": "com.apple.finder"][name] ?? name
-    case "win32":
-      return ["browser": "msedge.exe", "terminal": "cmd.exe", "files": "explorer.exe"][name] ?? name
-    default: return name
-    }
-  }
-
-  private func perform(_ action: String, targetName: String? = nil) {
-    guard !busy else { return }
-    busy = true
-    Task {
-      defer { busy = false }
-      do {
-        _ = try await target.call(action, targetName.map { ["target": appTarget($0)] } ?? [:], using: service)
-        if action == "stop" { detach(); onStopped() }
-      } catch {
-        let message = error.localizedDescription
-        // A Linux server often has no browser. Ask the computer, which only
-        // reports here, and offer the install it would run.
-        if targetName == "browser", desktop.platform == "linux",
-           let report = try? await target.host.setUp(install: false, using: service),
-           report.browserMissing == true, report.command != nil {
-          offerBrowser = true
-        } else {
-          failure = message
-        }
-      }
-    }
-  }
-
-  /// Runs after the person agreed in the dialog, then opens the browser.
-  private func installBrowser() {
-    guard !busy else { return }
-    busy = true
-    installing = true
-    failure = nil
-    install = Task {
-      defer { busy = false; installing = false }
-      do {
-        let result = try await target.host.setUp(install: true, using: service)
-        guard result.installed else {
-          let message = result.message ?? "The browser install didn’t finish on \(name)."
-          if result.needsUser == true, let command = result.command { manual = (message, command) } else { failure = message }
-          return
-        }
-        guard !Task.isCancelled else { return }
-        _ = try await target.call("open", ["target": appTarget("browser")], using: service)
-      } catch {
-        if !Task.isCancelled { failure = error.localizedDescription }
-      }
-    }
-  }
-
-  /// Encoded pixels need not be points. Suspend input until we have the
-  /// host's current local coordinate space after a display or window resize.
-  private func refreshGeometry(_ current: MacDesktopLiveSession, resize: Bool = true) {
-    refreshTarget?.cancel()
-    if resize {
-      controlAvailable = false
-      if lease.controlling || lease.busy { release() }
-    }
-    refreshTarget = Task {
-      defer { if !Task.isCancelled { refreshTarget = nil } }
-      do {
-        let raw = try await target.call("status", using: service)
-        guard !Task.isCancelled, current === session else { return }
-        let info = try service.decode(raw, as: MachineDisplaySession.self)
-        guard info.id == target.id, let size = info.display else { return }
-        let changed = display.width != size.width || display.height != size.height
-        locked = info.locked == true
-        controlAvailable = info.viewOnly == false && !locked
-        if (changed || !controlAvailable) && (lease.controlling || lease.busy) { release() }
-        if changed { display = size }
-      } catch {
-        if resize, !Task.isCancelled { failure = error.localizedDescription }
-      }
-    }
-  }
-
-  private func release() { lease.release(laneId: routingKey, using: service) }
-
-  private func detach() {
-    refreshTarget?.cancel()
-    refreshTarget = nil
-    locked = false
-    playing = false
-    controlAvailable = false
-    fileSend.controlEnded()
-    release()
-    session?.stop(using: service)
-    session = nil
   }
 }

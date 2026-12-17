@@ -346,7 +346,7 @@ Lanes
                                                     env init before returning, a plain unarchive returns immediately
                                                     and restarts Docker in the background (watch lane env init events).
                                                     Run "daex lanes action initEnv --arg laneId=<lane>" for the full sequence
-    $ daex lanes delete <lane> [--delete-branch] [--delete-remote-branch] [--force]
+    $ daex lanes delete <lane> [--dry-run] [--delete-branch] [--delete-remote-branch] [--force]
                                                     Delete a lane and clean up its worktree (optionally also delete its local
                                                     and/or remote branch). Uncommitted files and commits no other branch or
                                                     remote holds are kept for 30 days
@@ -521,7 +521,7 @@ Pull requests
     $ daex prs create --lane <lane> --allow-dirty   Create it even with uncommitted or untracked files in the lane;
                                                     the PR holds the lane's commits only
     $ daex prs land <pr> --method squash            Merge; keeps the remote branch
-    $ daex prs land <pr> --delete-remote-branch     Merge and delete the head branch on the remote
+    $ daex prs land <pr> --method squash --delete-remote-branch     Merge and delete the head branch on the remote
     $ daex prs close <pr>                           Close on GitHub; the branch is kept and you can reopen it
     $ daex prs reopen <pr>                          Reopen a closed PR
     $ daex prs draft <pr>                           Convert an open PR back to a draft
@@ -751,6 +751,7 @@ Work chats
                                                     (--session <subagent>), never one the user raised.
                                                     Clear it when you asked and then kept working anyway, so the
                                                     row stops saying "Needs you" about a question nobody is on.
+    $ daex chat delete <id> --dry-run             Preview deletion without changing the chat
     $ daex chat deleted list --text                 Recently deleted chats this machine can still reopen (--query <text>)
     $ daex chat deleted reopen <id> [--lane <lane>]  Reopen one with its history; a chat whose lane is gone needs --lane
                                                     A deleted CLI session (AGENT "claude CLI") relaunches in its lane,
@@ -1562,10 +1563,10 @@ Proof and computer use
   Attaching a file that is already proof
 
   DAEX hashes every proof file. An attach whose bytes match earlier proof in
-  this project (a renamed copy included) fails with PROOF_DUPLICATE and names
-  the earlier proof with its cite: line. To show a shot DAEX already filed
-  (every "apple screenshot" is), paste that cite: line. Otherwise record a
-  new one, or report that recording failed.
+  this project (a renamed copy included) fails with PROOF_DUPLICATE. When you
+  can read the earlier proof, --text prints its cite: line on stdout. Otherwise
+  record fresh proof here. Coordinators can review and publish their spawned
+  subagents' proof across lanes.
   An attached video whose own creation time is before the chat's request is
   kept, marked older in the proof drawer, and the command prints a warning.
 
@@ -1704,6 +1705,7 @@ Apple Development
     $ daex apple tunnel 3000 --machine cloud    Reach local port 3000 from the DAEX Cloud iPhone
 
   Recording:
+    $ daex apple record-status --text            Check the active recording and its mode
     $ daex apple record-start --text             Start a manual recording
     $ daex apple record-stop --keep --text       Stop and keep (or --discard)
     $ daex apple record-list --text              List recordings for this lane

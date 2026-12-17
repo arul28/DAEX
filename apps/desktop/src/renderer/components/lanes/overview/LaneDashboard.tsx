@@ -3,6 +3,7 @@ import { useNavigate } from "react-router-dom";
 import type { GitCommitSummary, LaneSummary, OpenProjectBinding, PrSummary } from "../../../../shared/types";
 import { isWebClientMode } from "../../../lib/webClientMode";
 import { revealLaneWorktree } from "../../../lib/revealLaneWorktree";
+import { focusWorkSession } from "../../../lib/workSessionRequests";
 import { selectActiveProjectStateKey, useAppStore } from "../../../state/appStore";
 import { getLaneAccent } from "../laneColorPalette";
 import type { LaneAgent } from "../laneAgents";
@@ -262,13 +263,9 @@ function LaneDashboardOnMachine({
   );
 
   const openChat = useCallback((sessionId: string) => {
-    // The Work tab stays mounted, so its listener focuses the chat; the
-    // navigate switches the visible tab.
-    // `binding` names another machine's lane, so Work can reach a chat that
-    // is not in its roster instead of falling back to the tab's machine.
-    window.dispatchEvent(new CustomEvent("ade:work:select-session", {
-      detail: { sessionId, laneId, ...(machine ? { binding: machine.pin } : {}) },
-    }));
+    // Route through `focusWorkSession` so the selection and its owning machine
+    // pin survive both a mounted Work tab and a first-ever mount of Work.
+    focusWorkSession(sessionId, laneId, machine?.pin ?? null);
     navigate(`/work?${new URLSearchParams({ sessionId, laneId }).toString()}`);
   }, [laneId, machine, navigate]);
 

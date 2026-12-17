@@ -113,6 +113,7 @@ import {
   isAdeDeeplinkArg,
   registerAdeProtocolHandler,
 } from "./services/deeplinks/protocolHandler";
+import { registerLocalFileSaveIpc } from "./services/files/localFileSaveIpc";
 import { buildDeeplink, isAccountProjectId } from "../shared/deeplinks";
 import {
   createDesktopAlertPresenter,
@@ -127,6 +128,7 @@ import {
   createDeeplinkOpenGuard,
   dispatchOwnerAwareNavigation,
   resolveAccountProjectNavigation,
+  resolveMachineHintChatNavigation,
   ownerNavigationFailureCopy,
   withOpeningSign,
 } from "./services/deeplinks/ownerAwareNavigation";
@@ -2451,6 +2453,10 @@ app.whenReady().then(async () => {
       return { saved: true, path: choice.filePath };
     },
   );
+  registerLocalFileSaveIpc({
+    ipcMain,
+    isTrustedSender: isTrustedAdeRendererSender,
+  });
   app.on("will-quit", () => {
     void artifactMediaServer.close();
   });
@@ -6052,12 +6058,14 @@ app.whenReady().then(async () => {
     let laneServiceRef: ReturnType<typeof createLaneService> | null = null;
     let gitServiceRef: ReturnType<typeof createGitOperationsService> | null =
       null;
+    /** This computer and project, for links to this project's items. */
+    const projectLinkOwnership = () => localLinkOwnership(projectRoot, { logger });
     let linearIssueTrackerRef: LinearIssueTracker | null = null;
     let linearLiveStatusServiceRef: LinearLiveStatusService | null = null;
     const linearLiveStatusLaunchKeys = new Set<string>();
     const publishLinearChatCard = createLinearChatLinkPublisher({
       getIssueTracker: () => linearIssueTrackerRef,
-      linkOwnership: () => localLinkOwnership(projectRoot, { logger }),
+      linkOwnership: projectLinkOwnership,
       resolveEnvelope: async ({ laneId }) => {
         const repo = await githubService.getRepoOrThrow().catch(() => null);
         if (!repo) return null;
@@ -7017,12 +7025,15 @@ app.whenReady().then(async () => {
           return null;
         }
       },
+      // Notice links name this computer and project, so another computer opens the chat.
+      getLinkOwnership: projectLinkOwnership,
       callAppsMcp: async (input) => {
         const host = buildAdeActionRuntimeForAutomations();
         const call = host && getAdeActionDomainServices(host).composio_apps?.mcpCall;
         if (typeof call !== "function") throw new Error("Connected apps unavailable");
         return call(input);
       },
+      getVoiceActionServices: () => getAdeActionDomainServices(buildAdeActionRuntimeForAutomations()),
       machineAdeHome: machineAdeLayout.adeDir,
       resolveMcpAuthToken,
       runtimeBudget: chatRuntimeBudget,
@@ -7637,6 +7648,7 @@ app.whenReady().then(async () => {
     // Backfill starts well past the boot window so index writes never compete
     // with project startup.
     const searchService = createProjectSearchService({
+      linkOwnership: projectLinkOwnership,
       cacheDir: adePaths.cacheDir,
       transcriptsDir: adePaths.transcriptsDir,
       chatTranscriptsDir: adePaths.chatTranscriptsDir,
@@ -11110,9 +11122,17 @@ app.whenReady().then(async () => {
     }
 
     shutdownOpenCodeServersBestEffort();
-    // Chat disposal above leaves the shared Cursor one-shot workers, which
-    // belong to no session. The IPC dispose goes out now; the workers also
-    // exit on their own once this process is gone.
+    // Pooled ACP processes (Antigravity, Grok, Kimi, Devin) and one-shot ACP
+    // connections survive past chat teardown on a 60 s idle timer unless killed here.
+    void import("./services/chat/acpHost/acpSessionPool")
+      .then(({ acpSessionPool }) => acpSessionPool.disposeAll("shutdown", { immediate: true }))
+      .catch(() => {});
+    void import("./services/chat/acpHost/acpConnection")
+      .then(({ killAllLiveAcpConnectionsNow }) => killAllLiveAcpConnectionsNow())
+      .catch(() => {});
+    // Chat disposal above leaves shared SDK workers that belong to no session.
+    // The IPC dispose goes out now; the workers also exit on their own once
+    // this process is gone.
     if (shouldUseInProcessProjectRuntime()) {
       void import("./services/chat/cursorSdkPool")
         .then(({ disposeAllCursorSdkConnections }) => disposeAllCursorSdkConnections())
@@ -11121,6 +11141,18 @@ app.whenReady().then(async () => {
             error: error instanceof Error ? error.message : String(error),
           });
         });
+      void import("./services/chat/copilotSdkPool")
+        .then(({ disposeAllCopilotSdkConnections }) => disposeAllCopilotSdkConnections())
+        .catch(() => {});
+      void import("./services/chat/droidSdkPool")
+        .then(({ disposeAllDroidSdkConnections }) => disposeAllDroidSdkConnections())
+        .catch(() => {});
+      void import("./services/chat/piSdkPool")
+        .then(async ({ disposeAllPiSdkConnections, waitForPiSdkCredentialWrites }) => {
+          disposeAllPiSdkConnections();
+          await waitForPiSdkCredentialWrites();
+        })
+        .catch(() => {});
     }
     terminateLoginImportWorkersBestEffort();
     terminateOnboardingDiscoveryWorkersBestEffort();
@@ -11988,10 +12020,10 @@ app.whenReady().then(async () => {
             error: error instanceof Error ? error.message : String(error),
           });
         });
-      void import("./services/processes/orphanedAgentProcessReaper")
-        .then(({ recoverOrphanedAdeAgentProcesses }) => recoverOrphanedAdeAgentProcesses({ logger: getActiveContext().logger }))
+      void import("./services/processes/brainOrphanSweeper")
+        .then(({ sweepBrainOrphanProcesses }) => sweepBrainOrphanProcesses({ logger: getActiveContext().logger }))
         .catch((error: unknown) => {
-          getActiveContext().logger.warn("agent_process_orphan_recovery_failed", {
+          getActiveContext().logger.warn("brain_orphan_sweeper.startup_failed", {
             error: error instanceof Error ? error.message : String(error),
           });
         });
@@ -12490,11 +12522,18 @@ app.whenReady().then(async () => {
   dispatchAppNavigationRequest = (incoming) => {
     const signId = `deeplink-opening-${++openingSignSeq}`;
     const whileSlow = <T,>(work: Promise<T>): Promise<T> => withOpeningSign(work, () => showOpeningSign(signId));
+    // The request as routing settled it (a located chat gains its pair), for the failure notice.
+    let resolved = incoming;
     // The same link clicked again while its open still runs does nothing new.
     void deeplinkOpens.run(JSON.stringify(incoming.target), async () => {
       // A link that names an account project goes to a reachable copy of it,
       // or opens its tab with no machine (L33). Old links pass unchanged.
-      const request = await whileSlow(keptCloudLaneNavigation(incoming)) ?? await whileSlow(resolveAccountProjectNavigation(incoming, {
+      const request = await whileSlow(keptCloudLaneNavigation(incoming))
+        ?? await whileSlow(resolveMachineHintChatNavigation(incoming, {
+          locateChatOnMachine: async (machineKey, sessionId) => ipcBridge?.locateChatOnMachine(machineKey, sessionId) ?? null,
+          onLocated: (state) => logMachineEvent("info", "deeplink.machine_hint_located", { state }),
+        }))
+        ?? await whileSlow(resolveAccountProjectNavigation(incoming, {
         readAccountList: async () => ipcBridge?.readAccountProjectList() ?? { state: "not_loaded", projects: [] },
         getLocalMachineKey: () => ipcBridge?.getLocalMachineIdentity().machineKey ?? "",
         connectedMachineKeys: () => ipcBridge?.connectedMachineKeys() ?? [],
@@ -12506,6 +12545,7 @@ app.whenReady().then(async () => {
           return listed?.state === "ok" ? listed.machines.filter((machine) => machine.online).map((machine) => machine.machineKey) : [];
         },
       }));
+      resolved = request;
       const handledByOwner = await dispatchOwnerAwareNavigation(request, {
         getLocalMachineKey: () =>
           ipcBridge?.getLocalMachineIdentity().machineKey ?? "",
@@ -12592,7 +12632,7 @@ app.whenReady().then(async () => {
       targetWindow.focus();
       targetWindow.webContents.send(IPC.appNavigate, request);
     }).catch((error: unknown) => {
-      const ownership = appNavigationOwnership(incoming.target);
+      const ownership = appNavigationOwnership(resolved.target);
       getActiveContext().logger.warn("deeplink.dispatch_window_failed", {
         ...(ownership
           ? {

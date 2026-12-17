@@ -65,6 +65,7 @@ const CENTERED_COLUMN_TABS: ReadonlySet<SettingsTabId> = new Set<SettingsTabId>(
   "advanced",
   "appearance",
   "chat",
+  "voice",
   "keyboard",
   "apple",
   "android",

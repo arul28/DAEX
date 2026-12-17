@@ -3,7 +3,8 @@ import SwiftUI
 /// One live subscription: the session, registered for records and end notices.
 ///
 /// Both the tools card and the full-screen viewer mount this way. The
-/// subscription id is the caller's, so the two can never unsubscribe each other.
+/// id includes a mount nonce so late teardown cannot unsubscribe a new viewer,
+/// even when a card is dismissed and immediately reopened.
 @MainActor
 func mountMacDesktopLiveSession(
   laneId: String,
@@ -13,7 +14,7 @@ func mountMacDesktopLiveSession(
 ) -> MacDesktopLiveSession {
   let session = MacDesktopLiveSession(
     laneId: laneId,
-    subscriptionId: subscriptionId,
+    subscriptionId: workLiveStreamSubscriptionId(deviceId: UUID().uuidString, kind: "desktop", laneId: subscriptionId),
     viewerLabel: MacDesktopLiveSession.defaultViewerLabel(),
     hostName: hostName
   )
@@ -37,7 +38,7 @@ func mountBotScreenLiveSession(
 ) -> MacDesktopLiveSession {
   let session = MacDesktopLiveSession(
     laneId: ownerId,
-    subscriptionId: subscriptionId,
+    subscriptionId: workLiveStreamSubscriptionId(deviceId: UUID().uuidString, kind: "desktop", laneId: subscriptionId),
     viewerLabel: MacDesktopLiveSession.defaultViewerLabel(),
     hostName: hostName,
     botScreen: screen

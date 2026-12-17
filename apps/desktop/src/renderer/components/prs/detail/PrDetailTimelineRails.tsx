@@ -22,6 +22,7 @@ import type {
   UpdateBranchStrategy,
 } from "../../../../shared/types";
 import { PrTimeline, type PrTimelineRef } from "../shared/PrTimeline";
+import { usePrRuntimePin } from "../state/prMachines";
 import { PrCommandPalettes, type PaletteKind } from "../shared/PrCommandPalettes";
 import type { PrReviewEvent } from "../shared/PrReviewSubmitModal";
 import type { PrMergeDialogResult } from "../shared/PrMergeDialog";
@@ -725,6 +726,7 @@ export const PrDetailTimelineRails = forwardRef<PrDetailTimelineRailsRef, Props>
 
     const timelineRef = useRef<PrTimelineRef | null>(null);
     const navigate = useNavigate();
+    const prRuntimePin = usePrRuntimePin();
     const location = useLocation();
     const [paletteKind, setPaletteKind] = useState<PaletteKind | null>(null);
 
@@ -883,6 +885,7 @@ export const PrDetailTimelineRails = forwardRef<PrDetailTimelineRailsRef, Props>
               openFilePath: path,
               laneId: pr.laneId,
               mode: "diff",
+              ...(prRuntimePin ? { filesPin: prRuntimePin } : {}),
             },
           });
         }}
@@ -1098,6 +1101,9 @@ export const PrDetailTimelineRails = forwardRef<PrDetailTimelineRailsRef, Props>
       }));
     }, [onHandPrompt, pr]);
 
+    const prRuntimePinRef = useRef(prRuntimePin);
+    prRuntimePinRef.current = prRuntimePin;
+
     const markdownEnv = useMemo<PrMarkdownEnv>(() => {
       const prStateByNumber = new Map<number, PrWithConflicts["state"]>();
       for (const other of repoPrs) {
@@ -1113,7 +1119,14 @@ export const PrDetailTimelineRails = forwardRef<PrDetailTimelineRailsRef, Props>
             onOpenPrFile(path);
             return;
           }
-          navigate("/files", { state: { openFilePath: path, laneId: pr.laneId } });
+          const pin = prRuntimePinRef.current;
+          navigate("/files", {
+            state: {
+              openFilePath: path,
+              laneId: pr.laneId,
+              ...(pin ? { filesPin: pin } : {}),
+            },
+          });
         },
         onOpenPr: (number) => {
           void navigate({

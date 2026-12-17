@@ -200,9 +200,14 @@ export ADE_POSTHOG_PROJECT_TOKEN_SECRET="${ADE_POSTHOG_PROJECT_TOKEN:-}" ADE_POS
 
 # --- Archive and export ----------------------------------------------------
 log "archiving (log: $OUT/archive.log)"
+SPM_ARGS=()
+if [ -n "${IOS_CLONED_SOURCE_PACKAGES_DIR:-}" ]; then
+  SPM_ARGS=(-clonedSourcePackagesDirPath "$IOS_CLONED_SOURCE_PACKAGES_DIR")
+fi
 if ! xcodebuild archive -project "$PROJECT" -scheme "$SCHEME" -configuration "$CONFIGURATION" \
-    -destination generic/platform=iOS -archivePath "$ARCHIVE" "${AUTH[@]}" \
+    -destination generic/platform=iOS -archivePath "$ARCHIVE" "${AUTH[@]}" "${SPM_ARGS[@]}" \
     -xcconfig "$POSTHOG_XCCONFIG" \
+    COMPILER_INDEX_STORE_ENABLE=NO \
     "CURRENT_PROJECT_VERSION=$BN" "MARKETING_VERSION=$MV" > "$OUT/archive.log" 2>&1; then
   grep -E "error:|Signing|certificate|provisioning" "$OUT/archive.log" | tail -20 >&2 || true
   fail "archive failed (signing: $SIGNING); see $OUT/archive.log"

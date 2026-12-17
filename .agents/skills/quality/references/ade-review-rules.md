@@ -297,6 +297,68 @@ request, cross-target backing, refunded used window, or unbounded count is High.
 
 ---
 
+## 16. Upgraded / dirty user state & packaged-bundle parity
+
+**Class:** A change that passes every fresh-DB unit test and clean dev launch
+but crashes on an existing user's upgraded `ade.db`, N-1 brain, existing
+settings/config, or bundled CJS/SEA release build (e.g., PR #3488's `no such
+table: session_spawn_lineage` crash when a manual `kvDb` schema fast-path
+version skipped migrations on already-stamped user databases).
+
+**Check:** Whenever the diff touches `kvDb.ts`, SQLite tables/columns/indexes,
+migrations, persisted settings/files, fast-path/cache version stamps
+(`searchIndexDb`, `ChatLogStore`, roster/snapshot caches, iOS DBs), or bundling
+(`tsup`, `vite`, `electron-builder`):
+
+- **Existing user DB & fast-path stamps:** Trace opening an *already-migrated
+  prior-release* DB or cache (not a pristine empty one) — confirm fast-path
+  checks, `user_version` / automatic schema fingerprints, and `ALTER`/`CREATE`
+  DDL leave every core startup query working without data loss. Never introduce
+  a new manually-bumped schema/cache version integer where an automatic hash or
+  static invariant can prevent silent drift.
+- **Packaged bundle vs source tree:** Trace running from the bundled
+  `apps/desktop/dist` and `apps/ade-cli/dist` output without assuming repo
+  source files sit next to `__dirname`.
+- **Structural fix over unit-test bloat:** If a bug class is structural
+  ("remember to bump X when editing Y", missing wiring, forbidden import), add
+  a 10ms static invariant in `scripts/check-repo-invariants.mjs` rather than a
+  fragile unit test.
+
+---
+
+## 17. Warm multi-project renderer isolation (`<ProjectSurface>`)
+
+**Class:** `App.tsx` keeps up to 8 warm `<ProjectSurface>` tabs mounted at the
+same time. Any module-level renderer singleton, event bus, draft restore slot,
+timer, or `localStorage` key that is not scoped by `projectBinding.key` /
+`projectRoot` silently bleeds state across every open project tab (e.g., an
+unsent chat draft restoring into every mounted project window when a launch
+fails).
+
+**Check:** Whenever the diff adds or modifies module-level state, listeners,
+storage keys, or cross-component restore/event channels under
+`apps/desktop/src/renderer/**`, verify they are keyed by the owning project
+binding/root (and cleaned up on unmount), never broadcast globally across
+mounted `<ProjectSurface>` instances. Cross-project state bleed is High.
+
+---
+
+## 18. Never hide deterministic backend errors behind transient retry loops
+
+**Class:** Wrapping a backend/IPC call in a retry helper designed for transient
+disconnects or restarts (e.g., `runFirstLoadWithRetry` → `"Waiting for this
+machine to answer"`) catches deterministic SQLite, schema, permission, or logic
+crashes too, retrying forever while telling the user their local machine is
+hung or unreachable and delaying error surfacing for 30+ seconds.
+
+**Check:** Whenever the diff adds or modifies retry loops, backoff wrappers, or
+"waiting/reconnecting" UI states, confirm deterministic local/backend errors
+(SQL/schema errors, validation/invariant errors, non-transient IPC failures)
+fail fast, surface an honest error state, and report to Sentry immediately
+instead of looping behind a transient connectivity message.
+
+---
+
 ## Output
 
 Same per-finding shape as `correctness-security-review.md`: Severity / Location

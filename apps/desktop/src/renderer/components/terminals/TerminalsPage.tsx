@@ -40,8 +40,12 @@ import { NativeToolFeedsProvider } from "./NativeToolFeedsContext";
 import { useRemoteDeviceTabs } from "./useRemoteDeviceTabs";
 import { useWorkSidebarTool } from "./useWorkSidebarTool";
 import {
+  clearPendingGitDiffOpenRequest,
   clearPendingWorkToolRequest,
+  hasPendingGitDiffOpenRequest,
+  subscribeGitDiffOpenInTools,
   subscribeWorkToolRequests,
+  takePendingGitDiffOpenRequest,
   takePendingWorkToolRequest,
 } from "./workToolRequests";
 import { holdRemoteBrowserOpen, remoteBrowserOpenMatchesOwner } from "../../lib/pendingRemoteBrowserOpens";
@@ -111,6 +115,7 @@ import { confirmDialog } from "../ui/dialog/confirm";
 import { sortLanesForTabs } from "../lanes/laneUtils";
 import { invalidateSessionListCache } from "../../lib/sessionListCache";
 import {
+  projectStateKeyForBinding,
   selectActiveProjectRoot,
   selectActiveProjectStateKey,
   rootAppStoreApi,
@@ -598,6 +603,7 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
         : null;
       setSelectedSessionIds(keepEmptySet);
       setSelectionAnchorId(id);
+      pendingSessionFocusRef.current = null;
       work.setSelectedSessionId(id);
       work.openSessionTab(id);
       /* The board is an OVERVIEW, and opening a chat is diving out of it.
@@ -816,6 +822,10 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
     work.setSelectedSessionId(sessionId);
   });
 
+  // Read the latest `sessionsById` after an async refresh/hydration finishes so
+  // the `.then()` continuation never evaluates a stale closure map.
+  const hasLoadedSession = useLatestCallback((sessionId: string) => work.sessionsById.has(sessionId));
+
   // A jump to a chat the list had not loaded yet. The refresh resolves before
   // React renders the new list, so focusing right after it still reads the
   // old one; this waits for the next list instead, then focuses (and selects
@@ -868,24 +878,49 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
       }
       const laneHint = detail.laneId ?? null;
       const loaded = work.sessionsById.has(sessionId);
+      const isForeignTarget = Boolean(binding && binding.key !== projectBinding?.key);
+      // Start on-demand hydration BEFORE focusing so `hydratingSessionIds`
+      // protects this session from the open-tab pruner in the same render batch.
+      const hydrationPromise = !loaded
+        ? work.ensureSessionLoaded(sessionId, binding, laneHint)
+        : null;
       // Opening a chat dives out of the board and into its grid tile (or out
       // of the grid), as a row click does: otherwise it is selected and not shown.
       if (work.workViewMode === "board") work.setWorkViewMode("list");
       if (revealInFocusGrid(sessionId, true)) dropPendingGridReveal();
       else queueGridReveal(sessionId);
+      if (loaded) pendingSessionFocusRef.current = null;
       applySessionFocus(sessionId, laneHint);
-      // A chat created a moment ago (a cloud agent opened from its panel, often
-      // in a lane that is also new) is not in the loaded list yet. Load it,
-      // then focus again so the pane binds to the real session; the effect
-      // above repeats the focus once the new list renders.
+      // A chat created a moment ago or an older settled chat outside the
+      // bounded list page (e.g. opened from Lanes or "Open parent thread") is
+      // not in `sessionsById` yet. Hydrate it by id (and refresh local lists
+      // for local launches), then focus again once the row lands.
       if (!loaded) {
         const pending = { sessionId, laneHint, refreshed: false };
         pendingSessionFocusRef.current = pending;
         void Promise.all([
-          refreshLanes().catch(() => undefined),
-          work.refresh({ force: true }).catch(() => undefined),
-        ]).then(() => {
-          applySessionFocus(sessionId, laneHint);
+          hydrationPromise,
+          ...(isForeignTarget
+            ? []
+            : [
+                refreshLanes().catch(() => undefined),
+                work.refresh({ force: true }).catch(() => undefined),
+              ]),
+        ]).then(([hydrated]) => {
+          if (pendingSessionFocusRef.current !== pending) return;
+          const resolvedLaneHint = hydrated?.laneId ?? laneHint;
+          if (hydrated && binding) {
+            machineRouter.rememberSessionPin(
+              { id: sessionId, sessionId, laneId: resolvedLaneHint },
+              binding,
+            );
+          }
+          if (hydrated || hasLoadedSession(sessionId)) {
+            pendingSessionFocusRef.current = null;
+            applySessionFocus(sessionId, resolvedLaneHint);
+            return;
+          }
+          pending.laneHint = resolvedLaneHint;
           pending.refreshed = true;
         });
       }
@@ -896,7 +931,7 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
     const pendingSelection = takePendingWorkSessionSelection();
     if (pendingSelection) handler(new CustomEvent("ade:work:select-session", { detail: pendingSelection }));
     return () => window.removeEventListener("ade:work:select-session", handler as EventListener);
-  }, [applySessionFocus, dropPendingGridReveal, machineRouter, queueGridReveal, refreshLanes, resolveSessionRuntimePin, revealInFocusGrid, work]);
+  }, [applySessionFocus, dropPendingGridReveal, hasLoadedSession, machineRouter, projectBinding?.key, queueGridReveal, refreshLanes, resolveSessionRuntimePin, revealInFocusGrid, work]);
 
   // A pane that cannot mount the menu itself (the chat actions pane's shell
   // rows) asks for it here, so there is still exactly one menu host.
@@ -1105,6 +1140,9 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
       void deletion
         .then(async (result) => {
           invalidateSessionListCache();
+          if (pin && pin.key !== projectBinding?.key) {
+            cancelCrossMachineOptimisticChatSession(pin, session.id);
+          }
           work.removeSessionFromList(session.id);
           work.closeTab(session.id);
           setContextMenu((current) => (current?.session.id === session.id ? null : current));
@@ -1122,7 +1160,7 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
           setDeletingSessionId((current) => (current === session.id ? null : current));
         });
     },
-    [resolveSessionRuntimePin, setSessionActionError, showDeletedChatToast, work],
+    [projectBinding?.key, resolveSessionRuntimePin, setSessionActionError, showDeletedChatToast, work],
   );
 
   const handleStopAndDeleteSession = useCallback(
@@ -1154,6 +1192,9 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
             await (window.ade.sessions.delete({ sessionId: session.id }, requireChatPin(pin)));
           }
           invalidateSessionListCache();
+          if (pin && pin.key !== projectBinding?.key) {
+            cancelCrossMachineOptimisticChatSession(pin, session.id);
+          }
           work.removeSessionFromList(session.id);
           work.closeTab(session.id);
           setContextMenu((current) => (current?.session.id === session.id ? null : current));
@@ -1170,7 +1211,7 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
         }
       })();
     },
-    [resolveSessionRuntimePin, setSessionActionError, showDeletedChatToast, work],
+    [projectBinding?.key, resolveSessionRuntimePin, setSessionActionError, showDeletedChatToast, work],
   );
 
   const selectedSessions = useMemo(
@@ -1212,9 +1253,11 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
       if (isTrackedAgentCliSession(session)) {
         // Kept in Recently deleted, like a chat in the same selection.
         await deleteAgentCliSession(session.id, pin ?? null);
+        if (pin) cancelCrossMachineOptimisticChatSession(pin, session.id);
         return;
       }
       await (window.ade.sessions.delete({ sessionId: session.id }, requireChatPin(pin)));
+      if (pin) cancelCrossMachineOptimisticChatSession(pin, session.id);
     },
     [resolveSessionRuntimePin],
   );
@@ -1724,6 +1767,41 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
       setWorkSidebarTool("files");
     });
   }, [workContentActive, setWorkSidebarTool]);
+
+  // Open the Git tools pane once Work is showing the matching lane and machine
+  // for a pending `open_diff` request (including retained voice calls returning
+  // to their own chat/machine), so `LaneGitActionsPane` mounts and drains it.
+  useEffect(() => {
+    if (!workContentActive) return undefined;
+    const matchesActive = (req: { laneId: string | null; pin: OpenProjectBinding | null }) => {
+      if (req.laneId && req.laneId !== activeLaneId) return false;
+      const reqKey = projectStateKeyForBinding(
+        effectiveRuntimeBinding(req.pin, projectBinding),
+        projectRoot,
+      );
+      const activeKey = projectStateKeyForBinding(
+        effectiveRuntimeBinding(workToolsLanePin, projectBinding),
+        projectRoot,
+      );
+      return reqKey === activeKey;
+    };
+    if (hasPendingGitDiffOpenRequest(matchesActive)) {
+      if (!activeLaneId) takePendingGitDiffOpenRequest(matchesActive);
+      setWorkSidebarTool("git");
+    }
+    return subscribeGitDiffOpenInTools((req) => {
+      if (!matchesActive(req)) return;
+      if (!activeLaneId) clearPendingGitDiffOpenRequest(req.nonce);
+      setWorkSidebarTool("git");
+    });
+  }, [
+    activeLaneId,
+    projectBinding,
+    projectRoot,
+    setWorkSidebarTool,
+    workContentActive,
+    workToolsLanePin,
+  ]);
 
   // An issue link clicked anywhere while this page is the active one opens in
   // the tools pane's Issues tab, beside the chat. Registering only while active
@@ -2287,6 +2365,7 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
   const openFocusChatInWork = useLatestCallback((sessionId: string) => {
     setSelectedSessionIds(keepEmptySet);
     setSelectionAnchorId(sessionId);
+    pendingSessionFocusRef.current = null;
     work.setSelectedSessionId(sessionId);
     work.openSessionTab(sessionId);
     work.setWorkFocusGrid(false);
@@ -2440,6 +2519,9 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
             awaitingInputFiltered={work.awaitingInputFiltered}
             endedFiltered={work.endedFiltered}
             settledFiltered={work.settledFiltered}
+            hasMoreSettled={work.hasMoreSettled}
+            loadingMoreSettled={work.loadingMoreSettled}
+            onLoadMoreSettled={work.loadMoreSettled}
             snoozedFiltered={work.snoozedFiltered}
             effectiveFilingBuckets={work.effectiveFilingBuckets}
             allSessionsUnfiltered={work.sessions}

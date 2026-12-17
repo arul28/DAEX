@@ -8298,6 +8298,17 @@ struct SyncFileBlob: Codable, Equatable {
   var totalSize: Int? = nil
 }
 
+struct SyncFileRangeResult: Codable, Equatable {
+  var path: String
+  var encoding: String
+  var content: String
+  var rangeStart: Int
+  var rangeEnd: Int
+  var totalSize: Int
+  var nextOffset: Int?
+  var eof: Bool
+}
+
 struct ComputerUseArtifactSummary: Codable, Identifiable, Hashable {
   var id: String
   var artifactKind: String
@@ -8530,6 +8541,14 @@ struct TerminalSessionSummary: Codable, Identifiable, Equatable {
   /// Passive attribution only: it does not nest the row under the launcher.
   var launchedBySessionId: String? = nil
   var spawnKind: AgentChatSpawnKind? = nil
+  /// Host-computed count of settled same-lane nested subagents when a compact
+  /// `work.listSessions` page omits them (`excludeSettledSubagents: true`).
+  /// Absent on older hosts or when 0.
+  var settledSubagentCount: Int? = nil
+  /// True when this settled parent row was pulled into a capped Work page only
+  /// to keep an active/in-page subagent nested. Excluded from keyset cursor
+  /// calculation so "Show older settled" resumes at the true page boundary.
+  var rescuedSubagentParent: Bool? = nil
   /// The chat's side chat (`/side`) while it has one, projected by the host
   /// onto session rows and roster rows. Drives the row's side-chat mark.
   var sideChatSessionId: String? = nil
@@ -8639,6 +8658,8 @@ struct TerminalSessionSummary: Codable, Identifiable, Equatable {
       lhs.orchestrationParentSessionId == rhs.orchestrationParentSessionId,
       lhs.launchedBySessionId == rhs.launchedBySessionId,
       lhs.spawnKind == rhs.spawnKind,
+      lhs.settledSubagentCount == rhs.settledSubagentCount,
+      lhs.rescuedSubagentParent == rhs.rescuedSubagentParent,
       lhs.sideChatSessionId == rhs.sideChatSessionId,
       lhs.sideChatTurnsBehind == rhs.sideChatTurnsBehind,
       lhs.sideChatAnswering == rhs.sideChatAnswering,
@@ -8711,6 +8732,8 @@ extension TerminalSessionSummary {
     case orchestrationParentSessionId
     case launchedBySessionId
     case spawnKind
+    case settledSubagentCount
+    case rescuedSubagentParent
     case sideChatSessionId
     case sideChatTurnsBehind
     case sideChatAnswering
@@ -8779,6 +8802,8 @@ extension TerminalSessionSummary {
     orchestrationParentSessionId = try container.decodeIfPresent(String.self, forKey: .orchestrationParentSessionId)
     launchedBySessionId = try container.decodeIfPresent(String.self, forKey: .launchedBySessionId)
     spawnKind = try container.decodeIfPresent(AgentChatSpawnKind.self, forKey: .spawnKind)
+    settledSubagentCount = try? container.decodeIfPresent(Int.self, forKey: .settledSubagentCount)
+    rescuedSubagentParent = try? container.decodeIfPresent(Bool.self, forKey: .rescuedSubagentParent)
     sideChatSessionId = try? container.decodeIfPresent(String.self, forKey: .sideChatSessionId)
     sideChatTurnsBehind = try? container.decodeIfPresent(Int.self, forKey: .sideChatTurnsBehind)
     sideChatAnswering = try? container.decodeIfPresent(Bool.self, forKey: .sideChatAnswering)
@@ -11177,6 +11202,10 @@ struct WorkToolsBrowserTabFrame: Codable, Equatable {
   var unchanged: Bool? = nil
   /// When `unchanged == true`, echoes the matched `capturedAt` token.
   var frameCapturedAt: String? = nil
+  /// True when the host honors `viewport.mobile = false` (a desktop page at
+  /// the requested width/height rather than clearing emulation back to a
+  /// potentially narrow desktop sidebar pane). Nil on older hosts.
+  var supportsDesktopViewport: Bool? = nil
 }
 
 /// A tab's failed page load, from `WorkToolsBrowserTabFrame.loadError`.
@@ -11185,16 +11214,30 @@ struct WorkToolsBrowserTabLoadError: Codable, Equatable {
   var description: String?
 }
 
-/// The phone's picture of a tab, in points, and the screen scale. Sent with
-/// each `workTools.readBrowserTabFrame` so the desktop lays the page out at
-/// phone width while the phone watches; an older desktop ignores it.
+/// The viewer's requested layout for a tab, in CSS points, and the screen
+/// scale. Sent with `workTools.readBrowserTabFrame` so the desktop lays the
+/// page out at phone or desktop width while watching; an older desktop ignores
+/// it.
 struct WorkToolsBrowserViewport: Equatable {
   var width: Int
   var height: Int
   var deviceScaleFactor: Double
+  /// `false` asks for a desktop page (no touch, desktop UA); `true` or `nil`
+  /// asks for a phone/tablet touch layout.
+  var mobile: Bool? = nil
+  /// Set only when a controller explicitly took over the tab, allowing layout
+  /// changes even if an agent recently had presence on the tab.
+  var userControlled: Bool? = nil
 
   var payload: [String: Any] {
-    ["width": width, "height": height, "deviceScaleFactor": deviceScaleFactor]
+    var dict: [String: Any] = [
+      "width": width,
+      "height": height,
+      "deviceScaleFactor": deviceScaleFactor,
+    ]
+    if let mobile { dict["mobile"] = mobile }
+    if let userControlled { dict["userControlled"] = userControlled }
+    return dict
   }
 }
 

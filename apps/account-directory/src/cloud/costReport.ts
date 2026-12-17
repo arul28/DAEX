@@ -5,6 +5,7 @@ import { blockCommand, sendOwnerAlert } from "./blocks";
 import type { CloudPlanId } from "./contract";
 import { sendCloudEmail } from "./email";
 import { idleCleanupReportLine } from "./idleCleanup";
+import { voiceReportLine } from "../daexVoice";
 import { REVYL_COST_DAYS_BACK } from "./phoneRevyl";
 import { sponsoredReportLines } from "./sponsoredReport";
 import {
@@ -589,12 +590,16 @@ export async function runDailyCostReport(env: CloudEnv, day: string): Promise<vo
     reportCloudFailure("cloud.mac_report_failed", { message: error instanceof Error ? error.message : "unknown" });
     return null;
   });
+  const voiceLine = await voiceReportLine(env, monthStart, day).catch((error: unknown) => {
+    reportCloudFailure("cloud.voice_report_failed", { message: error instanceof Error ? error.message : "unknown" });
+    return null;
+  });
   const allCosts = await allCostsLines(env, day, monthCost, monthIncome).catch((error: unknown) => {
     reportCloudFailure("cloud.all_costs_report_failed", { message: error instanceof Error ? error.message : "unknown" });
     return [] as string[];
   });
   logCloud("cloud.daily_cost_report", { day, accounts: rows.length, dayCostMicros: dayCost, dayIncomeMicros: dayIncome, alarms: alarms.length });
-  if (rows.length === 0 && alarms.length === 0 && !safety.active && sponsored.length === 0) return;
+  if (rows.length === 0 && alarms.length === 0 && !safety.active && sponsored.length === 0 && !voiceLine) return;
 
   const worst = [...rows].sort((a, b) => (b.costMicros - b.incomeMicros) - (a.costMicros - a.incomeMicros)).slice(0, WORST_ACCOUNTS);
   const margin = (cost: number, income: number) => income > 0 ? `${Math.round(((income - cost) / income) * 100)}%` : "none";
@@ -608,6 +613,7 @@ export async function runDailyCostReport(env: CloudEnv, day: string): Promise<vo
       : `Free-use cap: $${owner.limitUsd}, ${Math.round((owner.freeCostMtdMicros / (owner.limitUsd * 1_000_000)) * 100)}% used${owner.reached ? " (reached: free accounts get no new computers or disk growth; paid accounts are not affected)" : ""}.`,
     ...(phoneLine ? [phoneLine] : []),
     ...(macLine ? [macLine] : []),
+    ...(voiceLine ? [voiceLine] : []),
     ...(idleLine ? [idleLine] : []),
     ...safety.lines,
     ...sponsored,

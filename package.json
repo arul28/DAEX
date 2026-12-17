@@ -8,6 +8,11 @@
     "apps/tunnel-relay",
     "apps/webhook-relay"
   ],
+  "devDependencies": {
+    "@vitest/runner": "4.1.10",
+    "@vitest/snapshot": "4.1.10",
+    "@vitest/spy": "4.1.10"
+  },
   "scripts": {
     "dev": "npm run dev:desktop",
     "dev:all": "node scripts/dev-all.mjs",

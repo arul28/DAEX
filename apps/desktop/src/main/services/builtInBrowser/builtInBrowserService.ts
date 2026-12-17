@@ -2907,7 +2907,9 @@ function createBuiltInBrowserWindowService(args: {
    * process-wide tracker for the fallback services the coordinator builds
    * before it has a window.
    */
-  presenceHolds?: Pick<BuiltInBrowserAgentPresenceTracker, "holdForTab" | "releaseHoldForTab">;
+  presenceHolds?: Pick<BuiltInBrowserAgentPresenceTracker, "holdForTab" | "releaseHoldForTab"> & {
+    presenceForProjectRoot: (projectRoot: string | null) => BuiltInBrowserAgentPresence[];
+  };
   /** Test seam for the hidden recording renderer. */
   createRecordingWindow?: (() => CaptureWindowLike) | null;
   /** Test seam that replaces the whole recorder (skips Electron entirely). */
@@ -4933,8 +4935,10 @@ function createBuiltInBrowserWindowService(args: {
       if (action?.navigation) action.navigation = "ready";
     });
     wc.on("did-start-navigation", (details) => {
-      if (!details.isMainFrame || details.isSameDocument || details.url === "about:blank") return;
+      if (!details.isMainFrame || details.isSameDocument) return;
       const tab = tabForWebContents(wc);
+      if (tab) clearTabFindInPage(tab);
+      if (details.url === "about:blank") return;
       const action = tab && actionEffectTrackers.get(tab);
       if (action) action.navigation = "loading";
       if (!tab?.sleeping) return;
@@ -4959,6 +4963,7 @@ function createBuiltInBrowserWindowService(args: {
     wc.on("found-in-page", (_event, result) => {
       const tab = tabForWebContents(wc);
       if (!tab) return;
+      if (typeof result.requestId === "number") tab.findRequestId = result.requestId;
       emit({
         type: "found-in-page",
         tabId: tab.id,
@@ -6354,17 +6359,13 @@ function createBuiltInBrowserWindowService(args: {
     // reading `.id` off a destroyed `webContents` is not safe.
     const owner = hostWebContentsId == null ? null : String(hostWebContentsId);
     let stoppedAny = false;
-    // These two paths drop subscriptions without going through
-    // `onPreviewWatchersChanged`, so they release the presence hold themselves.
     if (owner) {
       const ended = tabCapabilities.stopPreviewStreamsForOwner(owner);
-      for (const tabId of ended) presenceHolds.releaseHoldForTab(tabId);
       stoppedAny = ended.length > 0;
     } else {
       for (const tab of tabs) {
         if (!hasPreviewWatchers(tab.id)) continue;
         tabCapabilities.stopPreviewStreamsForTab(tab.id);
-        presenceHolds.releaseHoldForTab(tab.id);
         stoppedAny = true;
       }
     }
@@ -8949,7 +8950,19 @@ function createBuiltInBrowserWindowService(args: {
     detachDebuggerNow(tab.webContents);
   };
 
+  const clearTabFindInPage = (tab: BrowserTabState): void => {
+    if (tab.findRequestId === null && tab.findWaiters.size === 0) return;
+    tab.findRequestId = null;
+    if (tab.webContents.isDestroyed()) return;
+    try {
+      tab.webContents.stopFindInPage("clearSelection");
+    } catch {
+      // ignore destroyed/no-active-find races
+    }
+  };
+
   const teardownTabCapabilities = (tab: BrowserTabState): void => {
+    clearTabFindInPage(tab);
     // A tab that is going away can never be handed back, so close the handoff
     // here — the single choke point for close, crash-prune and dispose — rather
     // than leaving the chat's hand raised against a tab that no longer exists.
@@ -10294,7 +10307,9 @@ function createBuiltInBrowserWindowService(args: {
     statusForInput: (input) => scopeStatusForInput(getStatus(), input),
     getActiveTabId: () => activeTabId,
     getWindow: () => win,
-    getEmulationViewScale: () => emulationViewScale,
+    getEmulationViewScale: (tabId?: string) => (
+      tabId && (!visible || tabId !== activeTabId) ? 1 : emulationViewScale
+    ),
     tabById,
     targetTabFromInput,
     prepareTabCapability,
@@ -10319,17 +10334,10 @@ function createBuiltInBrowserWindowService(args: {
     // A tab that gains or loses its last watcher has to be re-placed: parked
     // just outside the window while somebody previews it, detached once nobody
     // does. `attachViewsToCurrentWindow` is the one place that decides that.
-    onPreviewWatchersChanged: (tabId) => {
-      // A preview/observe subscription is the other thing that runs for minutes
-      // with no command behind it — the Work tab's corner card watching a tab
-      // the agent set up and is now reading. Same hold API as a recording, and
-      // released the moment the last subscriber leaves.
-      if (tabCapabilities.hasPreviewWatchers(tabId)) {
-        presenceHolds.holdForTab(tabId);
-      } else {
-        presenceHolds.releaseHoldForTab(tabId);
-      }
-      attachViewsToCurrentWindow();
+    onPreviewWatchersChanged: () => attachViewsToCurrentWindow(),
+    onLocalPreviewChanged: (tabId, watching) => {
+      if (watching) presenceHolds.holdForTab(tabId);
+      else presenceHolds.releaseHoldForTab(tabId);
     },
     // A parked tab is boxed at its device's size (see `parkedPreviewRect`).
     onTabEmulationChanged: () => attachViewsToCurrentWindow(),
@@ -10343,6 +10351,20 @@ function createBuiltInBrowserWindowService(args: {
       && !win.isMinimized()
       && win.isFocused(),
     ),
+    isTabActiveInPane: (tabId) => Boolean(
+      tabId === activeTabId
+      && visible
+      && win
+      && !win.isDestroyed(),
+    ),
+    isAgentUsingTab: (tabId) => {
+      const tab = tabs.find((entry) => entry.id === tabId && !entry.webContents.isDestroyed());
+      if (!tab || tab.handoff) return false;
+      const entries = args.presenceHolds
+        ? args.presenceHolds.presenceForProjectRoot(args.collection.projectRoot)
+        : builtInBrowserAgentPresence.list({ projectRoot: args.collection.projectRoot });
+      return entries.some((entry) => entry.tabId == null || entry.tabId === tabId);
+    },
     onRemoteEmulationCleared: (tab) => refreshRecordingViewport(tab),
     isTabSurfaced: (tabId) => surfacedTabIds.has(tabId),
     holdCaptureSurface: async (tabId) => {

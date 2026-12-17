@@ -15,6 +15,7 @@
 import childProcess from "node:child_process";
 import { syncBuiltinESMExports } from "node:module";
 import { promisify } from "node:util";
+import { processIsAlive, startParentDeathWatchdog } from "../shared/processOrphans";
 
 let commandsPatched = false;
 
@@ -204,4 +205,46 @@ export function cursorSdkOwnerStillOwns(args: {
   if (args.proc.connected === false) return false;
   if (args.platform !== "win32" && args.proc.ppid !== args.ownerPid) return false;
   return args.isAlive(args.ownerPid);
+}
+
+/**
+ * Installs the shared shutdown path for forked SDK workers (Cursor, Pi, Droid,
+ * Copilot): bounded single-flight exit on `SIGINT`/`SIGTERM`/`disconnect` plus
+ * the parent-death watchdog for SIGKILLed owners.
+ */
+export function installSdkWorkerShutdownGuards(args: {
+  dispose: () => Promise<void>;
+  deadlineMs?: number;
+  onBeforeExit?: () => void;
+  exit?: (code: number) => void;
+}): { exitWorker: (code: number) => void; stopWatchdog: () => void } {
+  const exit = args.exit ?? ((code: number) => process.exit(code));
+  const exitWorker = createCursorSdkWorkerExit({
+    dispose: async () => {
+      args.onBeforeExit?.();
+      await args.dispose();
+    },
+    exit,
+    deadlineMs: args.deadlineMs,
+  });
+
+  for (const signal of ["SIGINT", "SIGTERM"] as const) {
+    process.on(signal, () => exitWorker(0));
+  }
+  process.once("disconnect", () => exitWorker(0));
+
+  const ownerPid = readCursorSdkOwnerPid(process.argv) ?? process.ppid;
+  const stopWatchdog = startParentDeathWatchdog({
+    parentPid: ownerPid,
+    intervalMs: CURSOR_SDK_OWNER_POLL_MS,
+    isAlive: (pid) => cursorSdkOwnerStillOwns({
+      ownerPid: pid,
+      proc: process,
+      platform: process.platform,
+      isAlive: processIsAlive,
+    }),
+    onParentGone: () => exitWorker(0),
+  });
+
+  return { exitWorker, stopWatchdog };
 }

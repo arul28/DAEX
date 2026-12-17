@@ -1,0 +1,386 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import type { Logger } from "../logging/logger";
+import { createGeminiVoiceSessions, type GeminiVoiceChat } from "./geminiVoiceSession";
+import { createVoiceLiveTraceStore } from "./voiceLiveTrace";
+
+const tempDirs: string[] = [];
+
+function makeTempWorktree(): string {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "daex-gemini-voice-test-"));
+  tempDirs.push(dir);
+  return dir;
+}
+
+afterEach(() => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop()!;
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+function createHarness(options: { running?: boolean; worktreePath?: string } = {}) {
+  let running = options.running ?? false;
+  const worktreePath = options.worktreePath ?? makeTempWorktree();
+  const chat: GeminiVoiceChat = {
+    session: { id: "chat-voice-1", provider: "claude", model: "claude-opus-4-7", laneId: "lane-1" },
+    laneWorktreePath: worktreePath,
+    recentConversationEntries: [{ role: "user", text: "Check the failing tests" }],
+  };
+  const emitted: unknown[] = [];
+  const sendMessage = vi.fn(async () => {
+    running = true;
+    return { ok: true };
+  });
+  const steer = vi.fn(async (): Promise<{ ok: boolean; queued?: boolean; steerId?: string; reason?: string }> => ({ ok: true }));
+  const interrupt = vi.fn(async () => {
+    running = false;
+    return { ok: true };
+  });
+  const trace = createVoiceLiveTraceStore();
+  const logger: Logger = {
+    debug: vi.fn(),
+    info: vi.fn(),
+    warn: vi.fn(),
+    error: vi.fn(),
+  } as unknown as Logger;
+
+  const sessions = createGeminiVoiceSessions<GeminiVoiceChat>({
+    logger,
+    projectRoot: worktreePath,
+    ensureChat: () => chat,
+    emitChatEvent: (_c, event) => emitted.push(event),
+    sendMessage,
+    steer,
+    interrupt,
+    chatIsRunning: () => running,
+    chatSummary: () => ({ title: "Fix auth", laneName: "feat/auth", spawnKind: null }),
+    renameChat: vi.fn(async () => {}),
+    readOtherChat: vi.fn(async () => ({ messages: [] })),
+    messageOtherChat: vi.fn(async () => {}),
+    getLiveTrace: (id) => trace.snapshot(id),
+    getActionServices: () => ({}),
+  });
+
+  return {
+    chat,
+    worktreePath,
+    emitted,
+    sendMessage,
+    steer,
+    interrupt,
+    trace,
+    sessions,
+    setRunning: (next: boolean) => {
+      running = next;
+    },
+  };
+}
+
+describe("DAEX Gemini Live 1 voice sessions", () => {
+  it("tracks followingCallTurn strictly for turns started in this call and emits a summary card", async () => {
+    // Opening a call on an already-busy chat MUST NOT pause the 30s idle timer.
+    const h = createHarness({ running: true });
+    const started = await h.sessions.start({ sessionId: h.chat.session.id });
+    expect(started.token).toBeTruthy();
+
+    const beforeHandoff = h.sessions.syncState({
+      sessionId: h.chat.session.id,
+      token: started.token,
+    });
+    expect(beforeHandoff.status).toBe("live");
+    expect(beforeHandoff.working).toBe(true);
+    expect(beforeHandoff.followingCallTurn).toBe(false);
+
+    // Steering/sending work during the call activates followingCallTurn.
+    const handoff = await h.sessions.executeTool({
+      sessionId: h.chat.session.id,
+      token: started.token,
+      callId: "call-1",
+      name: "send_to_chat",
+      arguments: { prompt: "Fix the failing auth test" },
+    });
+    expect(handoff.ok).toBe(true);
+    expect(h.steer).toHaveBeenCalledTimes(1);
+
+    const duringTurn = h.sessions.syncState({
+      sessionId: h.chat.session.id,
+      token: started.token,
+    });
+    expect(duringTurn.followingCallTurn).toBe(true);
+
+    // A second handoff that is refused or throws must preserve Turn A's follow & narration state.
+    h.steer.mockResolvedValueOnce({ ok: false, reason: "busy" });
+    const refusedHandoff = await h.sessions.executeTool({
+      sessionId: h.chat.session.id,
+      token: started.token,
+      callId: "call-1b",
+      name: "send_to_chat",
+      arguments: { prompt: "Also refactor billing" },
+    });
+    expect(refusedHandoff.ok).toBe(false);
+    expect(h.sessions.syncState({ sessionId: h.chat.session.id, token: started.token }).followingCallTurn).toBe(true);
+
+    // A queued handoff that is cancelled before Turn A finishes must not arm narration for a phantom turn.
+    h.steer.mockResolvedValueOnce({ ok: true, queued: true, steerId: "steer-cancelled-1" });
+    const queuedThenCancelled = await h.sessions.executeTool({
+      sessionId: h.chat.session.id,
+      token: started.token,
+      callId: "call-1c",
+      name: "send_to_chat",
+      arguments: { prompt: "Queue follow-up" },
+    });
+    expect(queuedThenCancelled.ok).toBe(true);
+    h.sessions.observeChatEvent(h.chat, {
+      type: "system_notice",
+      noticeKind: "info",
+      steerId: "steer-cancelled-1",
+      message: "Queued message cancelled.",
+    });
+
+    // Completing the followed turn queues narration, retained until acked, and clears followingCallTurn.
+    h.setRunning(false);
+    h.sessions.observeChatEvent(h.chat, { type: "done", turnId: "turn-1", status: "completed" });
+    const afterDone = h.sessions.syncState({
+      sessionId: h.chat.session.id,
+      token: started.token,
+    });
+    expect(afterDone.followingCallTurn).toBe(false);
+    expect(afterDone.working).toBe(false);
+    expect(afterDone.pendingInputs.length).toBeGreaterThan(0);
+    // Unacked sync retains outbound inputs; acking highest seq drains them.
+    const unackedRetry = h.sessions.syncState({
+      sessionId: h.chat.session.id,
+      token: started.token,
+    });
+    expect(unackedRetry.pendingInputs).toEqual(afterDone.pendingInputs);
+    const highestSeq = afterDone.pendingInputs[afterDone.pendingInputs.length - 1]!.seq!;
+    const afterAck = h.sessions.syncState({
+      sessionId: h.chat.session.id,
+      token: started.token,
+      ackOutboundSeq: highestSeq,
+      transcriptLines: [
+        { seq: 1, role: "user", text: "Fix the failing auth test" },
+        { seq: 2, role: "assistant", text: "Sent that to Claude." },
+      ],
+    });
+    expect(afterAck.pendingInputs).toEqual([]);
+
+    // Ending the call records lookups/handoffs/endReason in one VoiceSessionCard notice;
+    // replaying already-acked transcript seqs stays idempotent while preserving genuine repeats.
+    await h.sessions.executeTool({
+      sessionId: h.chat.session.id,
+      token: started.token,
+      callId: "call-2",
+      name: "inspect_active_turn",
+      arguments: {},
+    });
+    await h.sessions.stop({
+      sessionId: h.chat.session.id,
+      token: started.token,
+      endReason: "idle_timeout",
+      transcriptLines: [
+        { seq: 1, role: "user", text: "Fix the failing auth test" },
+        { seq: 2, role: "assistant", text: "Sent that to Claude." },
+        { seq: 3, role: "user", text: "Fix the failing auth test" },
+      ],
+    });
+
+    const notice = h.emitted.find((e) => (e as { status?: string }).status === "voice_session") as {
+      message: string;
+      voiceSession?: {
+        engine?: string;
+        endReason?: string;
+        handoffs: number;
+        lookups?: Array<{ tool: string }>;
+        transcript: Array<{ role: string; text: string }>;
+      };
+    } | undefined;
+    expect(notice).toBeDefined();
+    expect(notice?.voiceSession?.engine).toBe("daex");
+    expect(notice?.voiceSession?.endReason).toBe("idle_timeout");
+    expect(notice?.voiceSession?.handoffs).toBe(2);
+    expect(notice?.voiceSession?.lookups?.map((l) => l.tool)).toEqual(["inspect_active_turn"]);
+    expect(notice?.voiceSession?.transcript).toHaveLength(3);
+  });
+
+  it("refuses secret files and worktree escapes in repo_read while scrubbing secrets from live trace", async () => {
+    const h = createHarness();
+    fs.writeFileSync(path.join(h.worktreePath, ".env"), "GEMINI_API_KEY=AIzaSySecretKey12345678901234567890\n");
+    fs.writeFileSync(path.join(h.worktreePath, "server.pem"), "-----BEGIN PRIVATE KEY-----\n");
+    fs.mkdirSync(path.join(h.worktreePath, ".git"), { recursive: true });
+    fs.writeFileSync(path.join(h.worktreePath, ".git", "config"), "[remote \"origin\"]\n  url = https://user:secret@example.test/repo.git\n");
+    fs.writeFileSync(path.join(h.worktreePath, "notes.txt"), "line one\nline two\n");
+    const outsideFile = path.join(path.dirname(h.worktreePath), "outside-secret.txt");
+    fs.writeFileSync(outsideFile, "top secret outside worktree\n");
+    fs.symlinkSync(outsideFile, path.join(h.worktreePath, "escape-link.txt"));
+
+    const started = await h.sessions.start({ sessionId: h.chat.session.id });
+
+    // Refuse .env, .pem, .git/config, .daex/secrets, local.secret.yaml, and symlinks pointing outside the worktree.
+    fs.mkdirSync(path.join(h.worktreePath, ".daex", "secrets"), { recursive: true });
+    fs.writeFileSync(path.join(h.worktreePath, ".daex", "local.secret.yaml"), "webhook: top-secret-yaml\n");
+    fs.writeFileSync(path.join(h.worktreePath, ".daex", "secrets", "api.txt"), "top-secret-file\n");
+
+    const daexSecretYaml = await h.sessions.executeTool({
+      sessionId: h.chat.session.id,
+      token: started.token,
+      callId: "call-3-yaml",
+      name: "repo_read",
+      arguments: { op: "read_file", path: ".daex/local.secret.yaml" },
+    });
+    expect(daexSecretYaml.ok).toBe(false);
+    expect(JSON.stringify(daexSecretYaml)).not.toContain("top-secret-yaml");
+
+    const daexSecretsDir = await h.sessions.executeTool({
+      sessionId: h.chat.session.id,
+      token: started.token,
+      callId: "call-3-dir",
+      name: "repo_read",
+      arguments: { op: "read_file", path: ".daex/secrets/api.txt" },
+    });
+    expect(daexSecretsDir.ok).toBe(false);
+
+    const daexList = await h.sessions.executeTool({
+      sessionId: h.chat.session.id,
+      token: started.token,
+      callId: "call-3-list",
+      name: "repo_read",
+      arguments: { op: "list_files", path: ".daex" },
+    });
+    expect(daexList.ok).toBe(true);
+    const daexEntries = (daexList.result as { entries?: string[] }).entries ?? [];
+    expect(daexEntries).not.toContain("local.secret.yaml");
+    expect(daexEntries).not.toContain("secrets/");
+
+    const envRead = await h.sessions.executeTool({
+      sessionId: h.chat.session.id,
+      token: started.token,
+      callId: "call-3",
+      name: "repo_read",
+      arguments: { op: "read_file", path: ".env" },
+    });
+    expect(envRead.ok).toBe(false);
+    expect(JSON.stringify(envRead)).not.toContain("AIzaSySecretKey");
+
+    const pemRead = await h.sessions.executeTool({
+      sessionId: h.chat.session.id,
+      token: started.token,
+      callId: "call-4",
+      name: "repo_read",
+      arguments: { op: "read_file", path: "server.pem" },
+    });
+    expect(pemRead.ok).toBe(false);
+
+    const gitConfigRead = await h.sessions.executeTool({
+      sessionId: h.chat.session.id,
+      token: started.token,
+      callId: "call-4b",
+      name: "repo_read",
+      arguments: { op: "read_file", path: ".git/config" },
+    });
+    expect(gitConfigRead.ok).toBe(false);
+
+    const symlinkRead = await h.sessions.executeTool({
+      sessionId: h.chat.session.id,
+      token: started.token,
+      callId: "call-4c",
+      name: "repo_read",
+      arguments: { op: "read_file", path: "escape-link.txt" },
+    });
+    expect(symlinkRead.ok).toBe(false);
+    expect(JSON.stringify(symlinkRead)).not.toContain("top secret outside");
+
+    // Refuse path traversal outside worktree for both read_file and list_files.
+    const escapeRead = await h.sessions.executeTool({
+      sessionId: h.chat.session.id,
+      token: started.token,
+      callId: "call-5",
+      name: "repo_read",
+      arguments: { op: "read_file", path: "../outside.txt" },
+    });
+    expect(escapeRead.ok).toBe(false);
+
+    const escapeList = await h.sessions.executeTool({
+      sessionId: h.chat.session.id,
+      token: started.token,
+      callId: "call-5b",
+      name: "repo_read",
+      arguments: { op: "list_files", path: ".." },
+    });
+    expect(escapeList.ok).toBe(false);
+
+    // Allow normal file inside worktree while preserving line structure.
+    const okRead = await h.sessions.executeTool({
+      sessionId: h.chat.session.id,
+      token: started.token,
+      callId: "call-6",
+      name: "repo_read",
+      arguments: { op: "read_file", path: "notes.txt" },
+    });
+    expect(okRead.ok).toBe(true);
+    expect((okRead.result as { content?: string }).content).toBe("line one\nline two\n");
+
+    // Live trace scrubs API tokens and quoted ENV assignments, and clears stale turn state on new turn start.
+    h.trace.observe(h.chat.session.id, {
+      type: "command",
+      itemId: "cmd-1",
+      command: "API_KEY=\"quoted-secret-value\" curl -H 'Authorization: Bearer sk-ant-api03-secretsecretsecret' https://example.test",
+      cwd: h.worktreePath,
+      status: "failed",
+      exitCode: 1,
+      output: "failed with key AIzaSySecretKey12345678901234567890",
+    });
+    h.trace.observe(h.chat.session.id, {
+      type: "file_change",
+      itemId: "fc-1",
+      path: "notes.txt",
+      diff: "+line",
+      kind: "modify",
+    });
+    const inspected = await h.sessions.executeTool({
+      sessionId: h.chat.session.id,
+      token: started.token,
+      callId: "call-7",
+      name: "inspect_active_turn",
+      arguments: {},
+    });
+    expect(inspected.ok).toBe(true);
+    const serialized = JSON.stringify(inspected.result);
+    expect(serialized).not.toContain("quoted-secret-value");
+    expect(serialized).not.toContain("sk-ant-api03");
+    expect(serialized).not.toContain("AIzaSySecretKey");
+    expect(serialized).toContain("[redacted]");
+    expect((inspected.result as { editedFiles?: string[] }).editedFiles).toEqual(["notes.txt"]);
+
+    // Starting a new turn resets editedFiles/lastCommand/lastError so old state isn't reported as current.
+    h.trace.observe(h.chat.session.id, { type: "status", turnStatus: "started" });
+    const inspectedNextTurn = await h.sessions.executeTool({
+      sessionId: h.chat.session.id,
+      token: started.token,
+      callId: "call-8",
+      name: "inspect_active_turn",
+      arguments: {},
+    });
+    expect(inspectedNextTurn.ok).toBe(true);
+    expect((inspectedNextTurn.result as { editedFiles?: string[] }).editedFiles).toEqual([]);
+    expect((inspectedNextTurn.result as { lastCommand?: unknown }).lastCommand).toBeNull();
+
+    await h.sessions.stop({ sessionId: h.chat.session.id, token: started.token, endReason: "user" });
+
+    // A chat rooted at os.homedir() must never expose ~/ to repo_read.
+    const homeChat = createHarness({ worktreePath: os.homedir() });
+    const homeStarted = await homeChat.sessions.start({ sessionId: homeChat.chat.session.id });
+    const homeRead = await homeChat.sessions.executeTool({
+      sessionId: homeChat.chat.session.id,
+      token: homeStarted.token,
+      callId: "call-home",
+      name: "repo_read",
+      arguments: { op: "list_files" },
+    });
+    expect(homeRead.ok).toBe(false);
+    await homeChat.sessions.stop({ sessionId: homeChat.chat.session.id, token: homeStarted.token, endReason: "user" });
+  });
+});

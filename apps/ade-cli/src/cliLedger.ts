@@ -26,6 +26,7 @@ export const LEDGER_HELP = [
   "                     [--wish \"<text>\"] [--sentiment \"<text>\"] [--error \"<text>\"] [--session <id>]",
   "  daex ledger log|add|update ...  (aliases of record — upserts by --key in this chat)",
   "  daex ledger list [--session <id>]",
+  "  Only operators can select another chat. Agents use their own chat.",
   `  Limit: ${AGENT_LEDGER_MAX_ENTRIES_PER_SESSION} entries per chat. Use ledger list, then update an existing --key.`,
   "  daex ledger status [--refresh]",
   "  daex ledger flush",

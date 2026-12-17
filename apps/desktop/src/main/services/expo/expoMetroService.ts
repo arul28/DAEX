@@ -4,7 +4,7 @@ import net from "node:net";
 import path from "node:path";
 import type { Logger } from "../logging/logger";
 import { getPathEnvValue, setPathEnvValue } from "../ai/cliExecutableResolver";
-import { terminateProcessTreeAsync } from "../shared/processExecution";
+import { signalProcessGroup, terminateProcessTreeAsync, terminateProcessTreeSync } from "../shared/processExecution";
 import { resolveExpoNodeRuntime, type ExpoNodeRuntime } from "./expoNodeRuntime";
 
 /**
@@ -220,7 +220,7 @@ function signalTree(child: ChildProcess, signal: NodeJS.Signals): Promise<boolea
     return terminateProcessTreeAsync(child, signal);
   }
   try {
-    process.kill(-child.pid, signal);
+    signalProcessGroup(child.pid, signal);
   } catch {
     try {
       child.kill(signal);
@@ -234,7 +234,7 @@ function signalTree(child: ChildProcess, signal: NodeJS.Signals): Promise<boolea
 function killGroupLeftovers(child: ChildProcess): void {
   if (process.platform === "win32" || typeof child.pid !== "number") return;
   try {
-    process.kill(-child.pid, "SIGKILL");
+    signalProcessGroup(child.pid, "SIGKILL");
   } catch {
     // group already empty
   }
@@ -252,23 +252,53 @@ async function stopChild(child: ChildProcess): Promise<void> {
   }
 }
 
-type Running = { server: ExpoMetroServer; child: ChildProcess };
+/** Default idle timeout before stopping an unused Metro server (30 min; 0 disables). */
+const DEFAULT_METRO_IDLE_MS = 30 * 60_000;
 
-export function createExpoMetroService(deps: { logger?: Logger; resolveNode?: () => Promise<ExpoNodeRuntime>; fetchImpl?: typeof fetch } = {}) {
+function expoMetroIdleMs(env: NodeJS.ProcessEnv = process.env): number {
+  const raw = env.ADE_EXPO_METRO_IDLE_MINUTES?.trim();
+  if (!raw) return DEFAULT_METRO_IDLE_MS;
+  const minutes = Number(raw);
+  if (!Number.isFinite(minutes) || minutes < 0) return DEFAULT_METRO_IDLE_MS;
+  return minutes === 0 ? 0 : Math.round(minutes * 60_000);
+}
+
+/** Synchronous best-effort kill for `process.once("exit")`, where async kills cannot run. */
+function signalTreeSync(child: ChildProcess, signal: NodeJS.Signals): void {
+  terminateProcessTreeSync(child, signal);
+}
+
+type Running = { server: ExpoMetroServer; child: ChildProcess; idleTimer: NodeJS.Timeout | null };
+
+export function createExpoMetroService(deps: { logger?: Logger; resolveNode?: () => Promise<ExpoNodeRuntime>; fetchImpl?: typeof fetch; idleMs?: number } = {}) {
   const running = new Map<string, Running>();
   /** The last start/stop queued per key. */
   const queues = new Map<string, Promise<void>>();
   const resolveNode = deps.resolveNode ?? (() => resolveExpoNodeRuntime());
   const fetchImpl = deps.fetchImpl ?? fetch;
+  const idleMs = deps.idleMs ?? expoMetroIdleMs();
 
   /** Every CLI process from spawn until it exits, including ones still starting. */
   const children = new Set<ChildProcess>();
 
   // A DAEX process that exits must not leave Metro holding its port.
+  // Synchronous on purpose: async callbacks never run inside Node's `exit` hook.
   const killAllOnExit = () => {
-    for (const child of children) void signalTree(child, "SIGKILL");
+    for (const child of children) signalTreeSync(child, "SIGKILL");
   };
   process.once("exit", killAllOnExit);
+
+  function armIdleTimer(key: string, entry: Running): void {
+    if (entry.idleTimer) clearTimeout(entry.idleTimer);
+    entry.idleTimer = null;
+    if (idleMs <= 0) return;
+    entry.idleTimer = setTimeout(() => {
+      if (running.get(key) !== entry) return;
+      deps.logger?.info("expo.metro_idle_stop", { key, port: entry.server.port, pid: entry.server.pid, idleMs });
+      void stop(key).catch(() => undefined);
+    }, idleMs);
+    entry.idleTimer.unref?.();
+  }
 
   async function launch(key: string, input: StartExpoMetroInput): Promise<ExpoMetroServer> {
     const projectDir = path.resolve(input.projectDir);
@@ -309,6 +339,10 @@ export function createExpoMetroService(deps: { logger?: Logger; resolveNode?: ()
     const take = (stream: "stdout" | "stderr") => {
       let partial = "";
       return (chunk: Buffer) => {
+        // Any Metro output (bundle requests, HMR reloads, client connections)
+        // means the server is actively in use; push out the idle shutdown timer.
+        const current = running.get(key);
+        if (current?.child === child) armIdleTimer(key, current);
         const lines = `${partial}${chunk.toString("utf8")}`.split(/\r?\n/);
         partial = lines.pop() ?? "";
         for (const line of lines) {
@@ -384,7 +418,15 @@ export function createExpoMetroService(deps: { logger?: Logger; resolveNode?: ()
       killGroupLeftovers(child);
       throw new ExpoMetroError("Metro stopped right after it answered.", "exited", logs.slice(-40));
     }
-    running.set(key, { server, child });
+    const entry: Running = { server, child, idleTimer: null };
+    running.set(key, entry);
+    armIdleTimer(key, entry);
+    child.once("exit", () => {
+      if (entry.idleTimer) {
+        clearTimeout(entry.idleTimer);
+        entry.idleTimer = null;
+      }
+    });
     deps.logger?.info("expo.metro_ready", {
       key,
       port,
@@ -413,6 +455,10 @@ export function createExpoMetroService(deps: { logger?: Logger; resolveNode?: ()
   async function stopNow(key: string): Promise<void> {
     const entry = running.get(key);
     if (!entry) return;
+    if (entry.idleTimer) {
+      clearTimeout(entry.idleTimer);
+      entry.idleTimer = null;
+    }
     await stopChild(entry.child);
     if (running.get(key) === entry) running.delete(key);
   }
@@ -439,7 +485,10 @@ export function createExpoMetroService(deps: { logger?: Logger; resolveNode?: ()
         if (sameTarget && existing.child.exitCode === null && existing.child.signalCode === null) {
           const open = await readExpoOpenInfo(existing.server.port, input.platform ?? "ios", fetchImpl);
           input.signal?.throwIfAborted();
-          if (open) return { ...existing.server, open, reused: true };
+          if (open) {
+            armIdleTimer(key, existing);
+            return { ...existing.server, open, reused: true };
+          }
         }
         await stopNow(key);
       }

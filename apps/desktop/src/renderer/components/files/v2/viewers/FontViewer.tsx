@@ -607,6 +607,8 @@ export function FontViewer({ files, workspaceId, rootPath, pathPin, tab, content
   if (error || !info) {
     return (
       <DocumentSurface
+        files={files}
+        workspaceId={workspaceId}
         rootPath={rootPath}
         pathPin={pathPin}
         relativePath={tab.path}

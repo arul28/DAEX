@@ -273,6 +273,47 @@ struct WorkSessionDestinationView: View {
   /// This chat's child chats as the Work list holds them. Chat Info lists a
   /// nested subagent only from here, and opens a child through its lane id.
   @Environment(\.workChatChildRoster) var chatChildRoster
+  /// On-demand lane sessions hydrated when this parent chat has settled
+  /// subagents omitted from the compact Work list (`settledSubagentCount > 0`).
+  @State private var hydratedLaneSubagentSessions: [TerminalSessionSummary] = []
+  /// Memoized child roster merging `chatChildRoster` with `hydratedLaneSubagentSessions`
+  /// so streaming updates never rebuild the roster or copy `chatSummaryCache`.
+  @State private var mergedChatChildRoster: WorkChatChildRoster?
+
+  var effectiveChatChildRoster: WorkChatChildRoster {
+    mergedChatChildRoster ?? chatChildRoster
+  }
+
+  @MainActor
+  private func rebuildMergedChatChildRoster() {
+    guard !hydratedLaneSubagentSessions.isEmpty, let parent = session ?? initialSession else {
+      if mergedChatChildRoster != nil { mergedChatChildRoster = nil }
+      return
+    }
+    var combined = [parent]
+    var seen: Set<String> = [parent.id]
+    for child in chatChildRoster.childrenById.values where seen.insert(child.id).inserted {
+      combined.append(child)
+    }
+    for row in hydratedLaneSubagentSessions where seen.insert(row.id).inserted {
+      combined.append(row)
+    }
+    var scopedSummaries = chatChildRoster.summaries
+    for row in combined {
+      if let cached = syncService.chatSummaryCache[row.id] {
+        scopedSummaries[row.id] = cached
+      }
+    }
+    let next = workChatChildRoster(
+      parentId: sessionId,
+      sessions: combined,
+      chatSummaries: scopedSummaries,
+      now: Date()
+    )
+    if mergedChatChildRoster != next {
+      mergedChatChildRoster = next
+    }
+  }
 
   let sessionId: String
   let initialOpeningPrompt: String?
@@ -1345,7 +1386,12 @@ struct WorkSessionDestinationView: View {
   /// The sheet-shaped lane tools, embedded: no Done (the pane closes), same
   /// content and same poll.
   private func duoLaneToolSheet(_ tool: WorkToolsSheet.Tool) -> some View {
-    WorkToolsSheet(laneId: duoToolLaneId, tool: tool, embedded: true)
+    #if DEBUG
+    if tool == .browser, DuoPreviewRouter.requestedName == "duo-work-browser" {
+      return WorkToolsBrowserPreviewProvider.view(embedded: true)
+    }
+    #endif
+    return WorkToolsSheet(laneId: duoToolLaneId, tool: tool, embedded: true)
   }
 
   /// Builds the source-switching, ask-agent, and full-screen-to-pane docking context
@@ -1508,7 +1554,7 @@ struct WorkSessionDestinationView: View {
       sections: sections,
       sessionId: sessionId,
       subagentSnapshots: subagentSnapshots,
-      managedChildIds: chatChildRoster.managedIds,
+      managedChildIds: effectiveChatChildRoster.managedIds,
       scheduledWorkSnapshots: scheduledWorkSnapshots,
       scheduledWorkPaused: composerChatSummary?.scheduledWorkPaused == true,
       nextWakeAt: composerChatSummary?.nextWakeAt,
@@ -2822,7 +2868,32 @@ struct WorkSessionDestinationView: View {
         handleChatInfoPresentationChange(presented)
       }
       .onChange(of: chatChildRoster) { _, _ in
+        rebuildMergedChatChildRoster()
         refreshSubagentSnapshots()
+      }
+      .onChange(of: hydratedLaneSubagentSessions) { _, _ in
+        rebuildMergedChatChildRoster()
+        refreshSubagentSnapshots()
+      }
+      .task(id: "\(sessionId)|\((session ?? initialSession)?.laneId ?? "")|\((session ?? initialSession)?.settledSubagentCount ?? 0)|\(chatInfoPresented || duoPaneOpen)") {
+        let activeRow = session ?? initialSession
+        let settledCount = activeRow?.settledSubagentCount ?? 0
+        guard !isRemoteOnlyChat,
+              settledCount > 0,
+              let laneId = activeRow?.laneId,
+              !laneId.isEmpty,
+              !isWorkRemoteLaneId(laneId)
+        else {
+          if !hydratedLaneSubagentSessions.isEmpty {
+            hydratedLaneSubagentSessions = []
+          }
+          return
+        }
+        // Only fetch full lane subagents when Chat Info / Tools pane is open.
+        guard chatInfoPresented || duoPaneOpen else { return }
+        let fetched = await syncService.fetchLaneSessionsForSubagents(laneId: laneId)
+        guard !Task.isCancelled else { return }
+        hydratedLaneSubagentSessions = fetched
       }
       .onReceive(remoteRosterTitlePublisher) { title in
         followRemoteRosterTitle(title)
@@ -4451,7 +4522,7 @@ struct WorkSessionDestinationView: View {
   @MainActor
   func refreshSubagentSnapshots() {
     let local = buildWorkSubagentSnapshots(from: transcript)
-    let roster = chatChildRoster
+    let roster = effectiveChatChildRoster
     let next = workChatInfoSubagentsWithChildChats(
       mergeWorkSubagentSnapshots(local: local, remote: remoteSubagentSnapshots),
       roster: roster,
@@ -4558,7 +4629,7 @@ struct WorkSessionDestinationView: View {
   /// a nested one is listed nowhere but here. Tapping it opens it.
   @MainActor
   func handleSubagentSelection(_ snapshot: WorkSubagentSnapshot) async {
-    let childId = workChatInfoRosterChildId(snapshot, roster: chatChildRoster)
+    let childId = workChatInfoRosterChildId(snapshot, roster: effectiveChatChildRoster)
       ?? workChatInfoChildSessionId(snapshot)
     if let childId, openChildChat(childId) {
       return
@@ -4577,7 +4648,7 @@ struct WorkSessionDestinationView: View {
   @MainActor
   func openChildChat(_ childId: String) -> Bool {
     let laneId: String?
-    if let rowLaneId = chatChildRoster.childrenById[childId]?.laneId {
+    if let rowLaneId = effectiveChatChildRoster.childrenById[childId]?.laneId {
       laneId = rowLaneId
     } else if let location = syncService.fleetChatLocation(
       sessionId: childId,
@@ -4637,7 +4708,7 @@ struct WorkSessionDestinationView: View {
   /// A child chat's current title: its Work row, else another machine's roster.
   @MainActor
   func childChatTitle(_ childId: String) -> String? {
-    let title = chatChildRoster.childrenById[childId]?.title
+    let title = effectiveChatChildRoster.childrenById[childId]?.title
       ?? syncService.remoteMachineRosterChat(sessionId: childId)?.title
     let trimmed = title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
     return trimmed.isEmpty ? nil : trimmed

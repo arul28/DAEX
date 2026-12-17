@@ -297,7 +297,7 @@ const POST_ADMIN_HANDLERS: Readonly<Record<string, (ctx: PostAdminContext) => Pr
 
   // The release pipeline: moves a ring marked for automatic layer offers to
   // the new release (its full-update pins and its offer together). Never
-  // `default`, never a ring with no pin marked auto, never backwards.
+  // stable `default`, never a ring with no pin marked auto, never backwards.
   "sync-auto-ring": async ({ env, appId, body, now, options }) => {
     const track = normalizeTrack(body.track);
     if (!track) return fail("bad_request", "track must be 'stable' or 'beta'.", 400);

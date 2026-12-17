@@ -759,7 +759,7 @@ export function createGitOperationsService({
     }
   };
 
-  const maybeFetchAndSync = async (lane: LaneInfo, mode: GitSyncMode, baseRef: string): Promise<void> => {
+  const maybeFetchAndSync = async (lane: LaneInfo, mode: GitSyncMode, requestedBase: string): Promise<void> => {
     const dirty = await isWorktreeDirty(lane.worktreePath);
     if (dirty) {
       throw new AdeExpectedError("Lane has uncommitted changes. Commit or stash before sync.", "user");
@@ -768,6 +768,20 @@ export function createGitOperationsService({
     // Sync runs on the default 30 s action budget, so its fetch keeps the
     // short Fetch-button bound.
     await runGitWithGithubAuthFallbackOrThrow(["fetch", "--prune"], { cwd: lane.worktreePath, timeoutMs: GIT_FETCH_TIMEOUT_MS });
+
+    // Only fast-forward a stale local base. A stacked parent may have
+    // unpublished commits, and an explicit remote ref already names its tip.
+    let baseRef = requestedBase;
+    if (!requestedBase.startsWith("origin/") && !requestedBase.startsWith("refs/")) {
+      const counts = await runGit([
+        "rev-list", "--left-right", "--count",
+        `refs/heads/${requestedBase}...refs/remotes/origin/${requestedBase}`, "--",
+      ], { cwd: lane.worktreePath, timeoutMs: 5_000 });
+      if (counts.exitCode === 0 && !counts.timedOut) {
+        const [localOnly, remoteOnly] = counts.stdout.trim().split(/\s+/).map(Number);
+        if (localOnly === 0 && remoteOnly > 0) baseRef = `refs/remotes/origin/${requestedBase}`;
+      }
+    }
 
     const treatConflictAsSuccess = async (expected: Exclude<GitConflictState["kind"], null>): Promise<boolean> => {
       const gitDir = await getAbsoluteGitDir(lane.worktreePath);

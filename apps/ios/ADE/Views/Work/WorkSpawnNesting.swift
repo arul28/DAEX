@@ -364,20 +364,60 @@ func workAttachedShellGroupsByParentId(
   return WorkAttachedShellFiling(groupsByParentId: groups, filedShellIds: filedShellIds)
 }
 
-/// Each root parent's one mark for the subagents the index files under it.
-/// Mirrors desktop `nestedSubagentMark`.
+/// Each root parent's one mark for the subagents the index files under it,
+/// folded with `settledSubagentCount` when a compact list omits settled
+/// subagents. Mirrors desktop `nestedSubagentMark`.
 func workNestedSubagentMarks(
   from index: WorkSpawnNestingIndex,
+  sessions: [TerminalSessionSummary] = [],
   chatSummaries: [String: AgentChatSessionSummary],
   now: Date
 ) -> [String: WorkNestedSubagentMark] {
+  var hostSettledCountByParentId: [String: Int] = [:]
+  for session in sessions {
+    if let count = session.settledSubagentCount, count > 0 {
+      hostSettledCountByParentId[session.id] = count
+    }
+  }
+  var parentIds = Set(index.childrenByRootParentId.keys)
+  parentIds.formUnion(hostSettledCountByParentId.keys)
   var marks: [String: WorkNestedSubagentMark] = [:]
-  for (parentId, children) in index.childrenByRootParentId where !children.isEmpty {
-    let status = workNestedStatusAndCount(children, chatSummaries: chatSummaries, now: now)
+  for parentId in parentIds {
+    let children = index.childrenByRootParentId[parentId] ?? []
+    let hostSettled = hostSettledCountByParentId[parentId] ?? 0
+    if children.isEmpty && hostSettled == 0 { continue }
+    var inListSettled = 0
+    var worst = WorkNestedStatus.none
+    var statusCount = 0
+    for child in children {
+      let row = workSessionRowPresentation(
+        session: child,
+        summary: chatSummaries[child.id],
+        now: now
+      )
+      if row.phase == .settled { inListSettled += 1 }
+      let status: WorkNestedStatus
+      if let rowStatus = row.status, activityStatusShoutsLabel(glyph: rowStatus.glyph, tone: rowStatus.tone) {
+        status = rowStatus.tone == .red ? .failed : .needsYou
+      } else if row.phase == .running || row.phase == .starting {
+        status = .running
+      } else {
+        status = .none
+      }
+      if status > worst {
+        worst = status
+        statusCount = 1
+      } else if status == worst, status != .none {
+        statusCount += 1
+      }
+    }
+    let inListUnsettled = children.count - inListSettled
+    let totalCount = inListUnsettled + max(inListSettled, hostSettled)
+    guard totalCount > 0 else { continue }
     marks[parentId] = WorkNestedSubagentMark(
-      count: children.count,
-      status: status.status,
-      statusCount: status.count
+      count: totalCount,
+      status: worst,
+      statusCount: statusCount
     )
   }
   return marks

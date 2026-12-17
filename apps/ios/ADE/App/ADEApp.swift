@@ -1,6 +1,32 @@
 import SwiftUI
 
+#if DEBUG
 @main
+struct ADEAppLauncher {
+  static func main() {
+    // When Xcode launches ADE.app as the host for ADETests, skip booting the
+    // live UI tree, SyncService, MachineFleet, ClerkKit, and LiveActivity so
+    // the test host settles immediately without racing background sockets.
+    if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil {
+      ADETestHostApp.main()
+      return
+    }
+    ADEApp.main()
+  }
+}
+
+private struct ADETestHostApp: App {
+  var body: some Scene {
+    WindowGroup {
+      Color.clear
+    }
+  }
+}
+#endif
+
+#if !DEBUG
+@main
+#endif
 struct ADEApp: App {
   /// First of all stored properties: they start in order, and `syncService`
   /// below writes the device id `InstallHistory` reads as "ran before", after

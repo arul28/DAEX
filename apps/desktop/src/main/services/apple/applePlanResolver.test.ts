@@ -14,7 +14,7 @@ import {
   type MobilePlanFacts,
 } from "../../../shared/applePlan";
 import { isUserOnlyConsentCard } from "../../../shared/types/macDesktop";
-import { openKvDb } from "../state/kvDb";
+import { openFreshKvDb } from "../../../test/freshKvDb";
 import { detectAppleAppFact } from "./applePlanAppDetect";
 import {
   ApplePlanPreferenceWriteDeniedError,
@@ -298,8 +298,13 @@ describe("applePlanResolver topologies & safety contracts", () => {
     expect(test.facts.host.ageMs).toBe(250);
     expect(test.block?.code).toBe("no_xctest_target");
     fs.appendFileSync(pbx, '\nproductType = "com.apple.product-type.bundle.unit-test";');
+    const schemeDir = path.join(path.dirname(pbx), "xcshareddata", "xcschemes");
+    fs.mkdirSync(schemeDir, { recursive: true });
+    fs.writeFileSync(path.join(schemeDir, "App.xcscheme"), "<Scheme/>");
     const withTests = await resolver.plan({ ...scope, path: undefined, projectRoot: nested, intent: "test" });
-    expect(withTests.options[0]?.steps[0]?.argv).toContain(fs.realpathSync(nested));
+    const localTestArgv = withTests.options[0]?.steps[0]?.argv ?? [];
+    expect(localTestArgv).toContain(fs.realpathSync(nested));
+    expect(localTestArgv).toEqual(expect.arrayContaining(["--project", "App.xcodeproj", "--scheme", "App"]));
     expect(probePhysicalIphones).not.toHaveBeenCalled();
     const phone = await resolver.plan({ ...scope, intent: "my-iphone", ask: true });
     expect(phone.chosen?.optionId).toBe("physical-iphone:wifi");
@@ -508,7 +513,7 @@ describe("applePlanResolver topologies & safety contracts", () => {
   it("a card replaced while its answer is being checked saves nothing", async () => {
     const app = makeTempDir("apple-plan-replaced-");
     fs.writeFileSync(path.join(app, "package.json"), JSON.stringify({ dependencies: { expo: "^54.0.0" } }));
-    const db = await openKvDb(path.join(app, "ade.db"), { debug: () => {}, info: () => {}, warn: () => {}, error: () => {} } as Parameters<typeof openKvDb>[1]);
+    const db = await openFreshKvDb(path.join(app, "ade.db"), { debug: () => {}, info: () => {}, warn: () => {}, error: () => {} } as Parameters<typeof openFreshKvDb>[1]);
     try {
       const prefs = createApplePlanPrefsStore({ db });
       const gate: { release: (() => void) | null } = { release: null };
@@ -1067,12 +1072,12 @@ describe("applePlanAppDetect: IAP, Push, Widgets, dynamic app.config.ts, monorep
 describe("applePlanPrefs synced CRR table, precedence, agent write block, and --ask card", () => {
   it("enforces chat > lane > project precedence, blocks agent writes, and persists human card picks", async () => {
     const dir = makeTempDir("apple-plan-db-");
-    const db = await openKvDb(path.join(dir, "ade.db"), {
+    const db = await openFreshKvDb(path.join(dir, "ade.db"), {
       debug: () => {},
       info: () => {},
       warn: () => {},
       error: () => {},
-    } as Parameters<typeof openKvDb>[1]);
+    } as Parameters<typeof openFreshKvDb>[1]);
     try {
       const store = createApplePlanPrefsStore({ db });
 

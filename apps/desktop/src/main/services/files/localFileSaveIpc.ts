@@ -1,0 +1,339 @@
+import crypto from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+import type { IpcMain, IpcMainInvokeEvent } from "electron";
+import { app, BrowserWindow, dialog, shell } from "electron";
+import { IPC } from "../../../shared/ipc";
+import { BRAND } from "../../../shared/brand";
+import type {
+  FilesAbortLocalSaveArgs,
+  FilesBeginLocalSaveArgs,
+  FilesBeginLocalSaveResult,
+  FilesFinishLocalSaveArgs,
+  FilesFinishLocalSaveResult,
+  FilesRevealLocalPathArgs,
+  FilesWriteLocalSaveChunkArgs,
+} from "../../../shared/types/files";
+
+const MAX_CHUNK_BASE64_LENGTH = 4 * 1024 * 1024;
+const MAX_ACTIVE_SAVES_PER_SENDER = 16;
+const MAX_REVEALABLE_PATHS_PER_SENDER = 100;
+const WINDOWS_RESERVED_NAME_RE = /^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\.|$)/i;
+
+type ActiveLocalSave = {
+  saveId: string;
+  senderId: number;
+  targetPath: string;
+  tempPath: string;
+  stream: fs.WriteStream;
+  bytesWritten: number;
+  streamError: Error | null;
+  closed: boolean;
+};
+
+/**
+ * Sanitize a suggested download filename for both POSIX and Windows Save As
+ * dialogs. Always returns a single safe basename with no path separators.
+ */
+export function sanitizeLocalSaveFileName(raw: unknown, fallback = "download"): string {
+  const input = typeof raw === "string" ? raw : "";
+  const segments = input.split(/[\\/]+/).filter(Boolean);
+  const last = segments.length > 0 ? segments[segments.length - 1]! : "";
+  // eslint-disable-next-line no-control-regex
+  let cleaned = last.replace(/[\x00-\x1f\x7f<>:"/\\|?*]/g, "_").trim();
+  cleaned = cleaned.replace(/[. ]+$/g, "");
+  if (!cleaned || cleaned === "." || cleaned === "..") {
+    return fallback;
+  }
+  if (WINDOWS_RESERVED_NAME_RE.test(cleaned)) {
+    cleaned = `_${cleaned}`;
+  }
+  if (cleaned.length > 200) {
+    const extIdx = cleaned.lastIndexOf(".");
+    const ext = extIdx > 0 && cleaned.length - extIdx <= 20 ? cleaned.slice(extIdx) : "";
+    cleaned = `${cleaned.slice(0, 200 - ext.length)}${ext}`.replace(/[. ]+$/g, "");
+    if (!cleaned || cleaned === "." || cleaned === "..") {
+      return fallback;
+    }
+  }
+  return cleaned;
+}
+
+function unlinkQuietly(filePath: string): Promise<void> {
+  return fs.promises.unlink(filePath).catch(() => undefined);
+}
+
+async function closeStreamQuietly(save: ActiveLocalSave): Promise<void> {
+  save.closed = true;
+  if (save.stream.closed) return;
+  await new Promise<void>((resolve) => {
+    save.stream.once("close", () => resolve());
+    if (!save.stream.destroyed) {
+      save.stream.destroy();
+    }
+  });
+}
+
+function waitForDrain(stream: fs.WriteStream): Promise<void> {
+  return new Promise<void>((resolve, reject) => {
+    const cleanup = () => {
+      stream.off("drain", onDrain);
+      stream.off("error", onError);
+      stream.off("close", onClose);
+    };
+    const onDrain = () => {
+      cleanup();
+      resolve();
+    };
+    const onError = (err: Error) => {
+      cleanup();
+      reject(err);
+    };
+    const onClose = () => {
+      cleanup();
+      reject(new Error("The download stream closed before finishing."));
+    };
+    stream.once("drain", onDrain);
+    stream.once("error", onError);
+    stream.once("close", onClose);
+  });
+}
+
+/**
+ * Registers trusted local-disk streaming save IPC for downloading files and
+ * folder zips from any machine (local, paired remote, or DAEX Cloud) to this
+ * computer via the native Save As dialog (defaulting to Downloads).
+ */
+export function registerLocalFileSaveIpc(deps: {
+  ipcMain: IpcMain;
+  isTrustedSender: (event: IpcMainInvokeEvent) => boolean;
+}): void {
+  const { ipcMain, isTrustedSender } = deps;
+  const activeSaves = new Map<string, ActiveLocalSave>();
+  const revealablePathsBySender = new Map<number, Set<string>>();
+  const trackedSenders = new Set<number>();
+
+  const cleanupSender = (senderId: number): void => {
+    trackedSenders.delete(senderId);
+    revealablePathsBySender.delete(senderId);
+    for (const [saveId, save] of activeSaves) {
+      if (save.senderId !== senderId) continue;
+      activeSaves.delete(saveId);
+      void closeStreamQuietly(save).finally(() => unlinkQuietly(save.tempPath));
+    }
+  };
+
+  const trackSender = (event: IpcMainInvokeEvent): void => {
+    const senderId = event.sender.id;
+    if (trackedSenders.has(senderId)) return;
+    trackedSenders.add(senderId);
+    event.sender.once("destroyed", () => cleanupSender(senderId));
+  };
+
+  const rememberRevealablePath = (senderId: number, filePath: string): void => {
+    let paths = revealablePathsBySender.get(senderId);
+    if (!paths) {
+      paths = new Set<string>();
+      revealablePathsBySender.set(senderId, paths);
+    }
+    paths.delete(filePath);
+    paths.add(filePath);
+    while (paths.size > MAX_REVEALABLE_PATHS_PER_SENDER) {
+      const oldest = paths.values().next().value;
+      if (typeof oldest === "string") paths.delete(oldest);
+      else break;
+    }
+  };
+
+  const assertTrusted = (event: IpcMainInvokeEvent): void => {
+    if (!isTrustedSender(event)) {
+      throw new Error(`Downloading files is only available to the ${BRAND.NAME} window.`);
+    }
+  };
+
+  const getOwnedSave = (event: IpcMainInvokeEvent, saveId: unknown): ActiveLocalSave => {
+    if (typeof saveId !== "string" || !saveId) {
+      throw new Error("Missing download session identifier.");
+    }
+    const save = activeSaves.get(saveId);
+    if (!save || save.senderId !== event.sender.id) {
+      throw new Error("That download session is no longer active.");
+    }
+    return save;
+  };
+
+  ipcMain.handle(
+    IPC.filesBeginLocalSave,
+    async (event, arg: FilesBeginLocalSaveArgs): Promise<FilesBeginLocalSaveResult> => {
+      assertTrusted(event);
+      const senderId = event.sender.id;
+      let activeForSender = 0;
+      for (const save of activeSaves.values()) {
+        if (save.senderId === senderId) activeForSender += 1;
+      }
+      if (activeForSender >= MAX_ACTIVE_SAVES_PER_SENDER) {
+        throw new Error("Too many downloads are already in progress. Wait for one to finish and try again.");
+      }
+
+      const fileName = sanitizeLocalSaveFileName(arg?.defaultFileName);
+      const title = typeof arg?.title === "string" && arg.title.trim() ? arg.title.trim() : "Save file";
+      const downloadsDir = app.getPath("downloads");
+      const defaultPath = path.join(downloadsDir, fileName);
+      const win = BrowserWindow.fromWebContents(event.sender) ?? undefined;
+      const options = { title, defaultPath };
+      const choice = win ? await dialog.showSaveDialog(win, options) : await dialog.showSaveDialog(options);
+      if (choice.canceled || !choice.filePath || event.sender.isDestroyed?.()) {
+        return { canceled: true };
+      }
+
+      const targetPath = choice.filePath;
+      const targetDir = path.dirname(targetPath);
+      await fs.promises.mkdir(targetDir, { recursive: true });
+      const saveId = crypto.randomUUID();
+      const tempPath = path.join(targetDir, `.daex-save-${saveId}.tmp`);
+      const stream = fs.createWriteStream(tempPath, { flags: "wx" });
+      const record: ActiveLocalSave = {
+        saveId,
+        senderId,
+        targetPath,
+        tempPath,
+        stream,
+        bytesWritten: 0,
+        streamError: null,
+        closed: false,
+      };
+      stream.on("error", (err) => {
+        record.streamError = err instanceof Error ? err : new Error(String(err));
+      });
+      await new Promise<void>((resolve, reject) => {
+        const onOpen = () => {
+          stream.off("error", onOpenError);
+          resolve();
+        };
+        const onOpenError = (err: Error) => {
+          stream.off("open", onOpen);
+          reject(err);
+        };
+        stream.once("open", onOpen);
+        stream.once("error", onOpenError);
+      }).catch(async (err) => {
+        await closeStreamQuietly(record);
+        await unlinkQuietly(tempPath);
+        throw err;
+      });
+
+      if (event.sender.isDestroyed?.()) {
+        await closeStreamQuietly(record);
+        await unlinkQuietly(tempPath);
+        return { canceled: true };
+      }
+
+      trackSender(event);
+      activeSaves.set(saveId, record);
+      return { canceled: false, saveId, filePath: targetPath };
+    },
+  );
+
+  ipcMain.handle(
+    IPC.filesWriteLocalSaveChunk,
+    async (event, arg: FilesWriteLocalSaveChunkArgs): Promise<void> => {
+      assertTrusted(event);
+      const save = getOwnedSave(event, arg?.saveId);
+      if (save.closed) throw new Error("This download has already ended.");
+      if (save.streamError) throw save.streamError;
+      const chunkBase64 = typeof arg?.chunkBase64 === "string" ? arg.chunkBase64 : "";
+      if (chunkBase64.length > MAX_CHUNK_BASE64_LENGTH) {
+        throw new Error("Download chunk exceeded the safety limit.");
+      }
+      if (!chunkBase64.length) return;
+      const buf = Buffer.from(chunkBase64, "base64");
+      if (!buf.length) return;
+      save.bytesWritten += buf.length;
+      if (!save.stream.write(buf)) {
+        await waitForDrain(save.stream);
+      }
+      if (save.streamError) throw save.streamError;
+    },
+  );
+
+  ipcMain.handle(
+    IPC.filesFinishLocalSave,
+    async (event, arg: FilesFinishLocalSaveArgs): Promise<FilesFinishLocalSaveResult> => {
+      assertTrusted(event);
+      const save = getOwnedSave(event, arg?.saveId);
+      activeSaves.delete(save.saveId);
+      if (save.closed) {
+        await closeStreamQuietly(save);
+        await unlinkQuietly(save.tempPath);
+        throw new Error("This download has already ended.");
+      }
+      if (save.streamError) {
+        await closeStreamQuietly(save);
+        await unlinkQuietly(save.tempPath);
+        throw save.streamError;
+      }
+
+      try {
+        if (!save.stream.closed) {
+          await new Promise<void>((resolve, reject) => {
+            // Wait for "close" (not just "finish") so Windows releases the file
+            // handle completely before the atomic rename runs.
+            const onClose = () => {
+              save.stream.off("error", onError);
+              save.closed = true;
+              resolve();
+            };
+            const onError = (err: Error) => {
+              save.stream.off("close", onClose);
+              reject(err);
+            };
+            save.stream.once("close", onClose);
+            save.stream.once("error", onError);
+            save.stream.end();
+          });
+        } else {
+          save.closed = true;
+        }
+        await fs.promises.rename(save.tempPath, save.targetPath);
+      } catch (err) {
+        await closeStreamQuietly(save);
+        await unlinkQuietly(save.tempPath);
+        const code = (err as NodeJS.ErrnoException | null)?.code;
+        if (code === "EPERM" || code === "EBUSY" || code === "EACCES") {
+          const name = path.basename(save.targetPath);
+          throw new Error(`Could not overwrite "${name}" because it is open in another app or write-protected.`);
+        }
+        throw err;
+      }
+
+      rememberRevealablePath(save.senderId, save.targetPath);
+      return { path: save.targetPath, bytesWritten: save.bytesWritten };
+    },
+  );
+
+  ipcMain.handle(
+    IPC.filesAbortLocalSave,
+    async (event, arg: FilesAbortLocalSaveArgs): Promise<void> => {
+      assertTrusted(event);
+      if (typeof arg?.saveId !== "string" || !arg.saveId) return;
+      const save = activeSaves.get(arg.saveId);
+      if (!save || save.senderId !== event.sender.id) return;
+      activeSaves.delete(save.saveId);
+      await closeStreamQuietly(save);
+      await unlinkQuietly(save.tempPath);
+    },
+  );
+
+  ipcMain.handle(
+    IPC.filesRevealLocalPath,
+    async (event, arg: FilesRevealLocalPathArgs): Promise<void> => {
+      assertTrusted(event);
+      const targetPath = typeof arg?.path === "string" ? arg.path : "";
+      const allowed = revealablePathsBySender.get(event.sender.id);
+      if (!targetPath || !allowed?.has(targetPath)) {
+        throw new Error("Only files saved in this session can be revealed here.");
+      }
+      shell.showItemInFolder(targetPath);
+    },
+  );
+}
