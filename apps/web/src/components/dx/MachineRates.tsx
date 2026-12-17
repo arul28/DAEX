@@ -5,12 +5,12 @@ import { MachineMark } from "./MachineMark";
 type Rate = { value: string; note?: string };
 type Row = { id: string; kind: Machine["kind"]; name: string; specs: string; rates: Rate[] };
 
-/** "4 CPUs, 8 GB, Docker and Android" reads as "4 CPUs · 8 GB · Docker, Android"; a phone shows only the first two. */
-function Specs({ specs }: { specs: string }) {
+/** "4 CPUs · 8 GB · Full VM · Docker, Android"; a phone leaves out what comes after the size and "Full VM". */
+function Specs({ specs, vm }: { specs: string; vm: boolean }) {
   const [cpu, memory, ...more] = specs.split(", ");
   return (
     <span>
-      {memory ? `${cpu} · ${memory}` : cpu}
+      {[cpu, memory, vm ? "Full VM" : null].filter(Boolean).join(" · ")}
       {more.length ? <i> · {more.join(" · ").replace(" and ", ", ")}</i> : null}
     </span>
   );
@@ -41,7 +41,7 @@ export function MachineRates({ pricing }: { pricing: LivePricing }) {
     specs: SMALL_SIZE.specs,
     rates: views.map((view) => ({
       value: "Free",
-      note: view.freeSmall.now > 0 ? `${formatCount(view.freeSmall.now)} on Free plan` : undefined,
+      note: view.freeSmall.now > 0 ? `${formatCount(view.freeSmall.now)} on Free` : undefined,
     })),
   };
   const groups = [
@@ -77,13 +77,13 @@ export function MachineRates({ pricing }: { pricing: LivePricing }) {
                       <span className="machine-rates-name">
                         <MachineMark kind={row.kind} size={row.id} />
                         <b>{row.name}</b>
-                        <Specs specs={row.specs} />
+                        <Specs specs={row.specs} vm={PRICING_SIZES.some((size) => size.id === row.id && size.full)} />
                       </span>
                     </th>
                     {row.rates.map((rate, index) => (
                       <td key={columns[index]}>
                         {rate.value}
-                        {rate.note ? <small>{rate.note}</small> : null}
+                        {rate.note ? <small>{rate.note}<i> plan</i></small> : null}
                       </td>
                     ))}
                   </tr>
