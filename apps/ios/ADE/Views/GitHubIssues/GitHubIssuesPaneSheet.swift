@@ -136,6 +136,7 @@ struct GitHubIssueListScreen: View {
         VStack(spacing: 10) {
           if isGitHubAuth {
             GitHubAuthRecoveryControls(
+              showHostCliHintWhenConnected: true,
               onConnected: { await store.start() },
               onRetry: { Task { await store.start() } }
             )
@@ -338,7 +339,13 @@ struct GitHubIssueDetailScreen: View {
       }
       Button("OK", role: .cancel) { errorMessage = nil }
     } message: {
-      Text(errorMessage ?? "")
+      if let message = errorMessage,
+         isGitHubAuthErrorMessage(message),
+         GitHubAccountConnection.shared.state.isConnected {
+        Text("\(message)\n\nIf this computer uses GitHub CLI only, run gh auth login on that computer and retry.")
+      } else {
+        Text(errorMessage ?? "")
+      }
     }
     .task(id: issue.number) { await load() }
   }
@@ -476,10 +483,19 @@ struct GitHubIssueDetailScreen: View {
         .font(.caption)
         .foregroundStyle(ADEColor.textSecondary)
         .fixedSize(horizontal: false, vertical: true)
-      GitHubAuthRecoveryControls(onConnected: {
-        await store.start()
-        await load()
-      })
+      GitHubAuthRecoveryControls(
+        showHostCliHintWhenConnected: true,
+        onConnected: {
+          await store.start()
+          await load()
+        },
+        onRetry: {
+          Task {
+            await store.start()
+            await load()
+          }
+        }
+      )
     }
     .padding(12)
     .frame(maxWidth: .infinity, alignment: .leading)

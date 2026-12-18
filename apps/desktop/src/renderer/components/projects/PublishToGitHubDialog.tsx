@@ -21,6 +21,7 @@ import "./projectFlow.css";
 import "./PublishToGitHubDialog.css";
 import { useOnlineCopyPins } from "../../state/repositoryScope";
 import { BRAND } from "../../../shared/brand";
+import { githubStatusHasWriteCredential } from "../../lib/githubIntegrationStatus";
 import { showToast } from "../app/toast/toastStore";
 
 const GITHUB_CLASSIC_TOKEN_NEW_URL =
@@ -286,12 +287,13 @@ export function PublishToGitHubDialog({
         setStoreUnreadable(true);
         return;
       }
+      const writeSource = status.writeAuthSource ?? status.authSource;
       const hasNonAppWrite = Boolean(
         status.connected
-        && status.writeAuthSource
-        && status.writeAuthSource !== "none"
-        && status.writeAuthSource !== "account_app"
-        && status.writeAuthSource !== "app",
+        && githubStatusHasWriteCredential(status)
+        && writeSource !== "none"
+        && writeSource !== "app"
+        && writeSource !== "account_app",
       );
       if (hasNonAppWrite) {
         const login = publishLogin(status);

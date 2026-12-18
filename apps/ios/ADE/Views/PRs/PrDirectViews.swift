@@ -197,6 +197,7 @@ struct GitHubSignInInsteadButton: View {
 struct GitHubAuthRecoveryControls: View {
   @ObservedObject private var connection = GitHubAccountConnection.shared
   var forCloudLaunch: Bool = false
+  var showHostCliHintWhenConnected: Bool = false
   var connectAccessibilityIdentifier: String = "GitHub.AuthRecovery.Connect"
   var onConnected: (@MainActor () async -> Void)? = nil
   var onRetry: (() -> Void)? = nil
@@ -238,6 +239,13 @@ struct GitHubAuthRecoveryControls: View {
 
       GitHubSignInInsteadButton(forCloudLaunch: forCloudLaunch) {
         await onConnected?()
+      }
+
+      if showHostCliHintWhenConnected && connection.state.isConnected {
+        Text("If this computer uses GitHub CLI only, run gh auth login on that computer and retry.")
+          .font(.caption)
+          .foregroundStyle(ADEColor.textSecondary)
+          .fixedSize(horizontal: false, vertical: true)
       }
 
       if let problem = connection.problem {

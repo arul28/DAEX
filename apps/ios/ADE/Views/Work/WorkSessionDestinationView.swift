@@ -649,6 +649,7 @@ struct WorkSessionDestinationView: View {
   @State var prCreateCapabilities: PrCreateCapabilities?
   @State var createPrPresented = false
   @State var createPrErrorMessage: String?
+  @State var createPrPresentationToken = UUID()
   @State var createPrAfterDetailsDismiss = false
   @State var prDetailsPresented = false
   @State var prDetailsSnapshot: PullRequestSnapshot?
@@ -898,6 +899,9 @@ struct WorkSessionDestinationView: View {
     let isCloudChat = syncService.chatSendsThroughCloudAccount(sessionId: sessionId)
       || sessionCloudLaneState != nil
     if isCloudChat {
+      if hostReachable {
+        return .connected
+      }
       if syncService.cloudServerLastReadFailed {
         return .offline
       }
@@ -1058,6 +1062,20 @@ struct WorkSessionDestinationView: View {
 
   var sendWillQueueChatMessage: Bool {
     if !personalChat, syncService.chatSendsThroughCloudAccount(sessionId: sessionId) { return true }
+    return workChatSendWillQueueMessage(
+      isLive: isLive,
+      hostReachable: hostReachable,
+      chatSendQueueable: personalChat
+        ? syncService.isRemoteActionQueueable("personalChats.send")
+        : syncService.isChatRemoteActionQueueable("chat.send", sessionId: sessionId)
+    )
+  }
+
+  /// True only when a send will queue because the live connection is
+  /// reconnecting (never for an intentionally sleeping cloud chat whose
+  /// messages wake it through the cloud account queue).
+  var sendWillQueueForReconnect: Bool {
+    if !personalChat, syncService.chatSendsThroughCloudAccount(sessionId: sessionId) { return false }
     return workChatSendWillQueueMessage(
       isLive: isLive,
       hostReachable: hostReachable,
@@ -2376,8 +2394,14 @@ struct WorkSessionDestinationView: View {
     wizard.embedded = embedded
     return wizard
       .environmentObject(syncService)
-      .onAppear { createPrErrorMessage = nil }
-      .onDisappear { createPrErrorMessage = nil }
+      .onAppear {
+        createPrPresentationToken = UUID()
+        createPrErrorMessage = nil
+      }
+      .onDisappear {
+        createPrPresentationToken = UUID()
+        createPrErrorMessage = nil
+      }
       .task { await loadPrCreateCapabilitiesIfNeeded() }
   }
 
@@ -3699,7 +3723,7 @@ struct WorkSessionDestinationView: View {
       canComposeMessages: canComposeChatMessages,
       canSendMessages: canSendChatMessages,
       sendWillQueue: sendWillQueueChatMessage || shouldSteer,
-      sendWillQueueIsReconnect: sendWillQueueChatMessage,
+      sendWillQueueIsReconnect: sendWillQueueForReconnect,
       activeSendModesAvailable: activeSendModesAvailable,
       queueAwareStopAvailable: queueAwareStopAvailable,
       transportHealth: syncService.connectionHealth.transport,

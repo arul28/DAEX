@@ -5947,7 +5947,7 @@ struct WorkChatErrorAndReconnectingPreviewHarness: View {
             .foregroundStyle(ADEColor.textSecondary)
 
           if liveConnectionState != .connected && hasDraft {
-            Text("Draft saved locally · send once reconnected")
+            Text("Draft stays here · send once reconnected")
               .font(.caption2)
               .foregroundStyle(ADEColor.textMuted)
               .lineLimit(1)

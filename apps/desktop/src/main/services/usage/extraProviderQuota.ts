@@ -1321,7 +1321,7 @@ async function readCachedGhAuthToken(force: boolean): Promise<string | null> {
   return result.token;
 }
 
-function ghHostsPath(io: Pick<ResolvedExtraQuotaIo, "env" | "homeDir" | "platform">): string {
+function ghHostsPath(io: Pick<ResolvedIo, "env" | "homeDir" | "platform">): string {
   const configured = io.env.GH_CONFIG_DIR?.trim();
   if (configured) return path.join(configured, "hosts.yml");
   const xdg = io.env.XDG_CONFIG_HOME?.trim();

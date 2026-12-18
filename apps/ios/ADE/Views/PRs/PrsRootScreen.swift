@@ -47,6 +47,7 @@ struct PRsTabView: View, Equatable {
   @State private var createPresented = false
   @State private var createInitialLaneId: String?
   @State private var createPrErrorMessage: String?
+  @State private var createPrPresentationToken = UUID()
   @State private var refreshFeedbackToken = 0
   @State private var lastPrsLocalProjectionReload = Date.distantPast
   @State private var lastHandledPrsProjectionKey: String?
@@ -1441,6 +1442,14 @@ struct PRsTabView: View, Equatable {
       onCreateSingle: handleCreateSinglePr
     )
     .environmentObject(syncService)
+    .onAppear {
+      createPrPresentationToken = UUID()
+      createPrErrorMessage = nil
+    }
+    .onDisappear {
+      createPrPresentationToken = UUID()
+      createPrErrorMessage = nil
+    }
     .presentationDetents([.large])
     .presentationDragIndicator(.visible)
     .presentationContentInteraction(.scrolls)
@@ -1457,6 +1466,7 @@ struct PRsTabView: View, Equatable {
     reviewers: [String],
     strategy: String?
   ) async -> Bool {
+    let presentationToken = createPrPresentationToken
     createPrErrorMessage = nil
     return await performPrRootAction(
       "Creating pull request",
@@ -1473,12 +1483,14 @@ struct PRsTabView: View, Equatable {
         )
       },
       onSuccess: {
-        createPrErrorMessage = nil
-        createInitialLaneId = nil
-        createPresented = false
+        if createPrPresentationToken == presentationToken {
+          createPrErrorMessage = nil
+          createInitialLaneId = nil
+          createPresented = false
+        }
       },
       onFailure: { message in
-        if createPresented {
+        if createPresented, createPrPresentationToken == presentationToken {
           createPrErrorMessage = message
         }
       }

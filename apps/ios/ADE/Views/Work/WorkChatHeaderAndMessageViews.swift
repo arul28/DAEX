@@ -2095,6 +2095,9 @@ struct WorkTurnEndMarkerView: View {
     var parts: [String] = []
     if completed {
       parts.append("Turn ended at \(workTurnSeparatorTimeLabel(marker.time))")
+      if marker.mergedIntoErrorCard, let reason = marker.terminalReasonLabel, !reason.isEmpty {
+        parts.append(reason)
+      }
     } else {
       parts.append(contentsOf: [marker.modelLabel, "Turn \(status)", marker.terminalReasonLabel].compactMap { $0?.isEmpty == false ? $0 : nil })
     }
@@ -2177,6 +2180,10 @@ struct WorkTurnEndMarkerView: View {
       }
       if completed {
         Text(workTurnSeparatorTimeLabel(marker.time))
+        if marker.mergedIntoErrorCard, let reason = marker.terminalReasonLabel, !reason.isEmpty {
+          separator
+          Text(reason)
+        }
       } else {
         Text(status.adeSentenceCased).fontWeight(.medium)
         if let reason = marker.terminalReasonLabel {

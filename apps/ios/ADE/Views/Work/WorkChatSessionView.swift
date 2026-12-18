@@ -1345,6 +1345,10 @@ struct WorkChatSessionView: View {
   @State var composerDraftRef = WorkComposerDraftRef()
   @State var modelPickerPresented = false
   @State var accountSignInSheetPresented = false
+  /// Mirrors `AccountService.shared.isSignedIn` via a deduplicated publisher so
+  /// error cards drop their `Sign in` button immediately when sign-in completes
+  /// without subscribing the chat body to unrelated account refreshes.
+  @State var isAccountSignedIn = AccountService.shared.isSignedIn
   /// The Copilot tiers the picker reported for the selection in progress.
   @State var pickedCopilotTiers: (String, String?)? = nil
   @State var toolActivitySheet: WorkToolActivitySheetSelection?
@@ -1638,42 +1642,57 @@ struct WorkChatSessionView: View {
     }
   }
 
-  /// Finds the user prompt for `turnId` (or falls back to the latest non-empty
-  /// user message in the transcript) in a single reverse pass.
-  private func retryableUserMessage(turnId: String?) -> (String, [AgentChatFileRef])? {
+  /// Finds the starting user prompt for `turnId` (excluding queued/cancelled
+  /// follow-ups). When `allowFallback` is true (used by post-sign-in resend),
+  /// falls back to the latest non-queued user message in the transcript.
+  private func retryableUserMessage(
+    turnId: String?,
+    allowFallback: Bool
+  ) -> (String, [AgentChatFileRef])? {
     let targetTurnId = normalizedWorkTurnId(turnId)
+    var matchedTurnPrompt: (String, [AgentChatFileRef])?
     var latestFallback: (String, [AgentChatFileRef])?
-    for envelope in transcript.reversed() {
-      guard case .userMessage(let text, let attachments, let msgTurnId, _, _, _) = envelope.event else {
+    for envelope in transcript {
+      guard case .userMessage(let text, let attachments, let msgTurnId, let steerId, let deliveryState, _) = envelope.event else {
+        continue
+      }
+      if let steerId, !steerId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        continue
+      }
+      let normalizedState = deliveryState?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+      if normalizedState == "queued" || normalizedState == "cancelled" || normalizedState == "canceled" {
         continue
       }
       guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || attachments?.isEmpty == false else {
         continue
       }
       let candidate = (text, attachments ?? [])
-      if let targetTurnId, normalizedWorkTurnId(msgTurnId) == targetTurnId {
-        return candidate
-      }
-      if latestFallback == nil {
-        latestFallback = candidate
-        if targetTurnId == nil {
-          return candidate
-        }
+      latestFallback = candidate
+      if let targetTurnId, matchedTurnPrompt == nil, normalizedWorkTurnId(msgTurnId) == targetTurnId {
+        matchedTurnPrompt = candidate
       }
     }
-    return latestFallback
+    if let matchedTurnPrompt {
+      return matchedTurnPrompt
+    }
+    return allowFallback ? latestFallback : nil
   }
 
-  /// True when the transcript has a user prompt we can resend from a failed
-  /// turn's `Retry` pill.
-  var hasRetryableUserPrompt: Bool {
-    retryableUserMessage(turnId: nil) != nil
+  /// True when the transcript has a confirmed starting user prompt for `turnId`
+  /// that this error card's `Retry` pill can safely resend.
+  func hasRetryableUserPrompt(forTurnId turnId: String?) -> Bool {
+    retryableUserMessage(turnId: turnId, allowFallback: false) != nil
   }
 
-  /// Resends the user prompt that started `turnId` (falling back to the latest
-  /// non-empty user message in the transcript), preserving its host-held files.
-  func retryFailedTurn(turnId: String?, onFinished: ((Bool) -> Void)? = nil) {
-    guard let (text, refs) = retryableUserMessage(turnId: turnId) else {
+  /// Resends the user prompt that started `turnId` (or the latest non-queued
+  /// prompt when `allowFallback` is true), running through the cross-machine
+  /// handoff confirmation when needed and preserving host-held files.
+  func retryFailedTurn(
+    turnId: String?,
+    allowFallback: Bool = false,
+    onFinished: ((Bool) -> Void)? = nil
+  ) {
+    guard let (text, refs) = retryableUserMessage(turnId: turnId, allowFallback: allowFallback) else {
       onFinished?(false)
       return
     }
@@ -1686,7 +1705,12 @@ struct WorkChatSessionView: View {
         state: .ready
       )
     }
+    let gate = crossMachineSendGate
     Task { @MainActor in
+      if let gate, !(await gate(text)) {
+        onFinished?(false)
+        return
+      }
       let delivered = await onSend(text, attachments, .queue)
       onFinished?(delivered)
     }
@@ -1697,7 +1721,7 @@ struct WorkChatSessionView: View {
   /// `onFinished` gets whether the host took the message; a failed send keeps
   /// the card that offered it, so the person can try again.
   func resendAfterSignIn(onFinished: ((Bool) -> Void)? = nil) {
-    retryFailedTurn(turnId: nil, onFinished: onFinished)
+    retryFailedTurn(turnId: nil, allowFallback: true, onFinished: onFinished)
   }
 
   var shouldShowInterruptControl: Bool {
@@ -2021,7 +2045,7 @@ struct WorkChatSessionView: View {
         return nil
       }
       return headerConnectionState == .offline
-        ? "Offline · draft saved locally."
+        ? "Offline · draft stays here."
         : "Reconnecting…"
     }
     if !canSendMessages {
@@ -2493,6 +2517,10 @@ struct WorkChatSessionView: View {
     hasher.combine(isLive)
     hasher.combine(hostUnreachable)
     hasher.combine(actionInFlight)
+    hasher.combine(sendingSnapshot)
+    hasher.combine(canSend)
+    hasher.combine(isStreamingTurn)
+    hasher.combine(isAccountSignedIn)
     // Whether an answer's long press and pill can react.
     hasher.combine(onReactToAssistantMessage != nil)
     return hasher.finalize()
@@ -4152,6 +4180,9 @@ struct WorkChatSessionView: View {
         .sheet(isPresented: $accountSignInSheetPresented) {
           AccountSignInView(finishesOnSignIn: true)
         }
+        .onReceive(AccountService.shared.$phase.map { $0 == .signedIn }.removeDuplicates()) { signedIn in
+          isAccountSignedIn = signedIn
+        }
         .sheet(isPresented: $modelPickerPresented) {
           let currentModelId = chatSummaryContext.currentModelId
           WorkModelPickerSheet(
@@ -5140,7 +5171,7 @@ private struct WorkChatComposerDraftInput: View {
       }
 
       if showsDraftSavedHint {
-        Text("Draft saved locally · send once reconnected")
+        Text("Draft stays here · send once reconnected")
           .font(.caption2)
           .foregroundStyle(ADEColor.textMuted)
           .lineLimit(1)

@@ -101,9 +101,23 @@ func workIsRawTechnicalErrorText(_ text: String) -> Bool {
   if trimmed.hasPrefix("{") && trimmed.hasSuffix("}") {
     return true
   }
-  // CLI flag pattern like `--permission-mode` or `--model`.
+  // CLI flag pattern like `--permission-mode` or `--model` only when paired
+  // with a CLI rejection/diagnostic signal (so readable prose like "Run the
+  // agent with --verbose to see why startup failed" stays visible as-is).
   if trimmed.range(of: #"(?:^|\s)--[a-zA-Z][a-zA-Z0-9-]+"#, options: .regularExpression) != nil {
-    return true
+    let flagDiagnostics = [
+      "unknown option",
+      "invalid option",
+      "unrecognized option",
+      "is only supported",
+      "not supported",
+      "requires an argument",
+      "unexpected argument",
+      "usage:",
+    ]
+    if trimmed.hasPrefix("--") || flagDiagnostics.contains(where: { lower.contains($0) }) {
+      return true
+    }
   }
   let technicalMarkers = [
     "\n    at ",
@@ -156,7 +170,7 @@ func workFriendlyTurnErrorContent(
   let summary: String
   if normalizedCategory != "network"
     && normalizedCategory != "rate_limit"
-    && isGitHubAuthErrorMessage(trimmedBody) {
+    && workIsExplicitGitHubAuthError(trimmedBody) {
     summary = "Your GitHub connection needs to be refreshed."
   } else if lower.contains("permission-mode") || lower.contains("runs on the daemon") {
     summary = "This permission mode isn't supported on this runtime."
@@ -199,6 +213,26 @@ func workFriendlyTurnErrorContent(
   return WorkFriendlyTurnErrorContent(summary: summary, technicalDetails: combinedDetails)
 }
 
+/// Requires explicit GitHub evidence in general turn errors so a generic
+/// provider 401 (e.g., Kimi `token refresh unauthorized (status 401)`) is
+/// never misclassified as a GitHub connection problem.
+func workIsExplicitGitHubAuthError(_ message: String) -> Bool {
+  let lower = message.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+  guard !lower.isEmpty else { return false }
+  let explicitGitHubContext = [
+    "github",
+    "gh auth",
+    "gh cli",
+    "gh_token",
+    "git_credential_missing",
+    "github_app_not_installed",
+  ]
+  guard explicitGitHubContext.contains(where: { lower.contains($0) }) else {
+    return false
+  }
+  return isGitHubAuthErrorMessage(message)
+}
+
 /// Detects whether a failed turn error should surface a direct primary
 /// `Connect GitHub` or `Sign in` button.
 func workTurnErrorAuthAction(
@@ -212,9 +246,12 @@ func workTurnErrorAuthAction(
     return nil
   }
   let normalizedCategory = category.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+  if normalizedCategory == "network" || normalizedCategory == "rate_limit" {
+    return nil
+  }
   let combined = [title, body, technicalDetail ?? ""].joined(separator: " ")
   let lower = combined.lowercased()
-  if normalizedCategory != "network", normalizedCategory != "rate_limit", isGitHubAuthErrorMessage(combined) {
+  if workIsExplicitGitHubAuthError(combined) {
     return .connectGitHub
   }
   if normalizedCategory == "auth"

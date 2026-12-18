@@ -138,7 +138,8 @@ export function hasRecentBannerDismissal(
 /** Use the last discovered identity without fetching GitHub during shell startup. */
 export function hasDismissedGithubReminder(projectRoot: string): boolean {
   const map = readMap();
-  if (map[GITHUB_ACCOUNT_REMINDER_KEY]?.fingerprint === "setup") return true;
+  const accountEntry = map[GITHUB_ACCOUNT_REMINDER_KEY];
+  if (accountEntry) return accountEntry.fingerprint === "setup";
   const repo = map[`github-repo:${projectRoot}`]?.fingerprint;
   return repo ? map[`github-reminder:${repo}`]?.fingerprint === "setup"
     : hasRecentBannerDismissal(`github-cli:${projectRoot}`);

@@ -3121,6 +3121,10 @@ func workMergeFailedTurnEndMarkersIntoErrorCards(
         case .message(let message) where message.role.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "user":
           break
         case .eventCard(let card) where card.kind == "error":
+          let cardTurnId = normalizedWorkTurnId(card.turnId ?? updated[idx].turnId)
+          if let markerTurnId, let cardTurnId, cardTurnId != markerTurnId {
+            continue
+          }
           matchedErrorIndex = idx
         default:
           continue
@@ -3162,7 +3166,14 @@ func workMergeFailedTurnEndMarkersIntoErrorCards(
       return toolCount > 0 || fileCount > 0
     }()
 
-    if !hasProofOrSources && !hasUnfoldedWork {
+    let hasDisplayableUsage: Bool = {
+      guard let usage = marker.usage else { return false }
+      return workTurnTokenCount(usage.inputTokens) != nil
+        || workTurnTokenCount(usage.outputTokens) != nil
+        || workTurnTokenCount(usage.cacheReadTokens) != nil
+    }()
+
+    if !hasProofOrSources && !hasUnfoldedWork && !hasDisplayableUsage {
       droppedMarkerIndices.insert(markerIndex)
     } else {
       // Keep the row solely for its proof/sources/tool toggles, quieted so it

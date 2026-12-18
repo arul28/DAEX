@@ -1370,12 +1370,16 @@ extension SyncService {
     }
     // An account switch while it read: the answer is the old account's.
     guard !Task.isCancelled, AccountService.shared.isPairingCommitAuthorized(owner) else { return }
-    cloudServerLastReadFailed = instances == nil
+    let previousReadFailed = cloudServerLastReadFailed
+    let nextReadFailed = instances == nil
+    cloudServerLastReadFailed = nextReadFailed
     if instances != nil, !cloudServerReadFinished {
       // Views that tell own computers from cloud ones read again now. A
       // failed read leaves it unset: an unknown computer is not yet the
       // person's own.
       cloudServerReadFinished = true
+      objectWillChange.send()
+    } else if nextReadFailed != previousReadFailed {
       objectWillChange.send()
     }
     if let instances {

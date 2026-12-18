@@ -266,7 +266,8 @@ struct CreatePrWizardView: View {
   private var formScroll: some View {
     ScrollView {
       VStack(spacing: 10) {
-        if let displayedError = (externalErrorMessage ?? errorMessage),
+        if !isSubmitting,
+           let displayedError = (externalErrorMessage ?? errorMessage),
            displayedError != clearedErrorMessage,
            !syncService.connectionState.isHostUnreachable {
           let isGitHubAuth = isGitHubAuthErrorMessage(displayedError)

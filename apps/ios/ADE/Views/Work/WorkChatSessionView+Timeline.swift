@@ -789,13 +789,13 @@ extension WorkChatSessionView {
     } else if card.kind == "error" {
       WorkTurnErrorBlockView(
         card: card,
-        fallbackModelLabel: chatSummaryContext.model.isEmpty ? nil : chatSummaryContext.model,
+        fallbackModelLabel: nil,
         detailsExpanded: cardIsExpanded(card.id, entryId: entryId),
         onToggleDetails: { toggleCard(card.id, entryId: entryId) },
-        retryDisabled: !canSend || isStreamingTurn || sending,
-        onRetry: hasRetryableUserPrompt ? { retryFailedTurn(turnId: card.turnId) } : nil,
+        retryDisabled: !canSend || isStreamingTurn || sendingSnapshot,
+        onRetry: hasRetryableUserPrompt(forTurnId: card.turnId) ? { retryFailedTurn(turnId: card.turnId, allowFallback: false) } : nil,
         onSwitchModel: openModelPicker,
-        onSignIn: AccountService.shared.isSignedIn ? nil : { accountSignInSheetPresented = true }
+        onSignIn: isAccountSignedIn ? nil : { accountSignInSheetPresented = true }
       )
       .equatable()
     } else {
