@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { afterAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { mcpElicitationContent, mcpElicitationQuestions } from "../../mcpElicitation";
 import { elicitationToGrokAnswer, grokQuestionsToElicitation } from "./grokAskUserQuestion";
 import { grokAutoEditAllowOption as answer } from "./grok";
@@ -45,9 +45,13 @@ describe("Grok's ask_user_question on the shared answer card", () => {
 describe("Grok accept edits answer", () => {
   // Request shapes captured live from Grok 1.0.112 over stdio at `default`.
   const options = [{ optionId: "allow-edits-session" }, { optionId: "allow-once" }, { optionId: "reject-once" }];
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "grok-accept-edits-"));
-  const lane = path.join(root, "lane");
-  fs.mkdirSync(lane);
+  let root = "";
+  let lane = "";
+  beforeAll(() => {
+    root = fs.mkdtempSync(path.join(os.tmpdir(), "grok-accept-edits-"));
+    lane = path.join(root, "lane");
+    fs.mkdirSync(lane);
+  });
   afterAll(() => fs.rmSync(root, { recursive: true, force: true }));
   const edit = (
     filePath: string,

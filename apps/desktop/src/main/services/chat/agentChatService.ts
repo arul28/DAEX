@@ -46106,7 +46106,7 @@ export function createAgentChatService(args: {
       && resolveAcpPermissionMode(managed.session) === "auto-edit"
       && !permissionPolicyDeniesByFallback(managed.session)
     ) {
-      const editAllow = runtime.dialect.autoEditAllowOption?.(pending, { cwd: runtime.sessionCwd ?? managed.laneWorktreePath }) ?? null;
+      const editAllow = runtime.dialect.autoEditAllowOption?.(pending, { cwd: runtime.sessionCwd }) ?? null;
       if (editAllow && pending.options.some((option) => option.optionId === editAllow)) {
         pending.select(editAllow);
         return;
