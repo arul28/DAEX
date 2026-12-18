@@ -236,7 +236,7 @@
 		C1AD00000000000000AD0002 /* CloudAdPrice.swift in Sources */ = {isa = PBXBuildFile; fileRef = C1AD00000000000000AD0001 /* CloudAdPrice.swift */; };
 		C10D000000000000000B0005 /* CloudSignInsCard.swift in Sources */ = {isa = PBXBuildFile; fileRef = C10D000000000000000A0005 /* CloudSignInsCard.swift */; };
 		C10D000000000000000B0101 /* CloudComputerLimitSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = C10D000000000000000A0101 /* CloudComputerLimitSheet.swift */; };
-		C10D000000000000000B0102 /* CloudPlansCard.swift in Sources */ = {isa = PBXBuildFile; fileRef = C10D000000000000000A0102 /* CloudPlansCard.swift */; };
+		C10D000000000000000B0102 /* CloudAdsCards.swift in Sources */ = {isa = PBXBuildFile; fileRef = C10D000000000000000A0102 /* CloudAdsCards.swift */; };
 		C80C000000000000000B0001 /* CloudBrand.swift in Sources */ = {isa = PBXBuildFile; fileRef = C80C000000000000000A0001 /* CloudBrand.swift */; };
 		C80C000000000000000B00D1 /* CloudMachineCard.swift in Sources */ = {isa = PBXBuildFile; fileRef = C80C000000000000000A00D1 /* CloudMachineCard.swift */; };
 		C80C000000000000000B00D7 /* CloudPhoneProviderPicker.swift in Sources */ = {isa = PBXBuildFile; fileRef = C80C000000000000000A00D7 /* CloudPhoneProviderPicker.swift */; };
@@ -1240,7 +1240,7 @@
 		C1AD00000000000000AD0001 /* CloudAdPrice.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = CloudAdPrice.swift; path = ADE/Views/Cloud/CloudAdPrice.swift; sourceTree = "<group>"; };
 		C10D000000000000000A0005 /* CloudSignInsCard.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = CloudSignInsCard.swift; path = ADE/Views/Cloud/CloudSignInsCard.swift; sourceTree = "<group>"; };
 		C10D000000000000000A0101 /* CloudComputerLimitSheet.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = CloudComputerLimitSheet.swift; path = ADE/Views/Cloud/CloudComputerLimitSheet.swift; sourceTree = "<group>"; };
-		C10D000000000000000A0102 /* CloudPlansCard.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = CloudPlansCard.swift; path = ADE/Views/Cloud/CloudPlansCard.swift; sourceTree = "<group>"; };
+		C10D000000000000000A0102 /* CloudAdsCards.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = CloudAdsCards.swift; path = ADE/Views/Cloud/CloudAdsCards.swift; sourceTree = "<group>"; };
 		C80C000000000000000A0001 /* CloudBrand.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = CloudBrand.swift; path = ADE/Views/Cloud/CloudBrand.swift; sourceTree = "<group>"; };
 		C80C000000000000000A00D1 /* CloudMachineCard.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = CloudMachineCard.swift; path = ADE/Views/Cloud/CloudMachineCard.swift; sourceTree = "<group>"; };
 		C80C000000000000000A00D7 /* CloudPhoneProviderPicker.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = CloudPhoneProviderPicker.swift; path = ADE/Views/Cloud/CloudPhoneProviderPicker.swift; sourceTree = "<group>"; };
@@ -1530,7 +1530,7 @@
 				C1AD00000000000000AD0001 /* CloudAdPrice.swift */,
 				C10D000000000000000A0005 /* CloudSignInsCard.swift */,
 				C10D000000000000000A0101 /* CloudComputerLimitSheet.swift */,
-				C10D000000000000000A0102 /* CloudPlansCard.swift */,
+				C10D000000000000000A0102 /* CloudAdsCards.swift */,
 				C80C000000000000000A0001 /* CloudBrand.swift */,
 				C80C000000000000000A00D1 /* CloudMachineCard.swift */,
 				C80C000000000000000A00D7 /* CloudPhoneProviderPicker.swift */,
@@ -2899,7 +2899,7 @@
 				C1AD00000000000000AD0002 /* CloudAdPrice.swift in Sources */,
 				C10D000000000000000B0005 /* CloudSignInsCard.swift in Sources */,
 				C10D000000000000000B0101 /* CloudComputerLimitSheet.swift in Sources */,
-				C10D000000000000000B0102 /* CloudPlansCard.swift in Sources */,
+				C10D000000000000000B0102 /* CloudAdsCards.swift in Sources */,
 				C80C000000000000000B0001 /* CloudBrand.swift in Sources */,
 				C80C000000000000000B00D1 /* CloudMachineCard.swift in Sources */,
 				C80C000000000000000B00D7 /* CloudPhoneProviderPicker.swift in Sources */,

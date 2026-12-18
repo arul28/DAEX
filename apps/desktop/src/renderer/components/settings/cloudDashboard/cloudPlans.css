@@ -1,26 +1,17 @@
 /*
- * Plans: one card per plan, the price large and four facts with icons. The
- * current plan sits on its own patch of dusk sky with a gold edge; the next
- * plan up gets the main button. Every explanation lives once, in the "how it
- * works" panel under the cards, not under each box.
+ * Plans: the cards and the credits table are `shared/planCards`, the website's
+ * own; here are the desktop's colours for them. The current plan sits on its
+ * own patch of dusk sky with a gold edge; the next plan up gets the main button.
  */
-.adecd-plancard-section { container: adecdplans / inline-size; }
-.adecd-plancards {
-  display: grid;
-  grid-template-columns: repeat(var(--adecd-plan-cols, 4), minmax(0, 1fr));
-  gap: 10px;
+.adecd-plancard-section {
+  --pc-unit: 12.5px;
+  --pc-ink: var(--color-fg);
+  --pc-ink-2: var(--kit-text-2);
+  --pc-accent: var(--color-fg);
+  --pc-free: var(--color-success, #22c55e);
+  --pc-line: var(--kit-panel-edge);
 }
-.adecd-plancard {
-  position: relative;
-  isolation: isolate;
-  display: flex;
-  flex-direction: column;
-  gap: 12px;
-  min-width: 0;
-  padding: 16px 16px 14px;
-  overflow: hidden;
-  transition: border-color 160ms ease, transform 160ms ease;
-}
+.adecd-plancard { transition: border-color 160ms ease, transform 160ms ease; }
 .adecd-plancard[data-next] {
   border-color: color-mix(in srgb, var(--adec-400) 45%, transparent);
   background:
@@ -30,32 +21,22 @@
 .adecd-plancard[data-next]:hover { transform: translateY(-1px); }
 /* The current plan: its own patch of dusk with a gold edge, white text, in both themes. */
 .adecd-plancard[data-current] {
-  --adecd-fg: #f6f3ff;
-  --adecd-fg-2: rgba(226, 218, 255, 0.76);
+  --pc-ink: #f6f3ff;
+  --pc-ink-2: rgba(226, 218, 255, 0.76);
+  --pc-accent: var(--adec-lamp);
+  --pc-free: #86efac;
+  --pc-line: rgba(226, 218, 255, 0.16);
   border-color: rgba(255, 210, 122, 0.55);
-  background: linear-gradient(180deg, #120d33 0%, #22164d 70%, #3a1f63 100%);
-  color: var(--adecd-fg);
-  box-shadow: 0 0 0 1px rgba(255, 210, 122, 0.12), 0 16px 40px -22px rgba(139, 92, 246, 0.8);
-}
-.adecd-plancard-sky {
-  position: absolute;
-  inset: 0;
-  z-index: -1;
   background:
-    radial-gradient(1px 1px at 18% 22%, #fff, transparent 60%),
-    radial-gradient(1px 1px at 72% 14%, #fff, transparent 60%),
-    radial-gradient(1.4px 1.4px at 86% 34%, #fff, transparent 60%),
-    radial-gradient(1px 1px at 42% 8%, #fff, transparent 60%),
-    radial-gradient(80% 50% at 50% 100%, rgba(244, 114, 182, 0.28), transparent 70%);
-  opacity: 0.8;
+    radial-gradient(80% 50% at 50% 100%, rgba(244, 114, 182, 0.22), transparent 70%),
+    linear-gradient(180deg, #120d33 0%, #22164d 70%, #3a1f63 100%);
+  box-shadow: 0 0 0 1px rgba(255, 210, 122, 0.12), 0 16px 40px -22px rgba(139, 92, 246, 0.8);
 }
 /* A plan that just landed: its card glows gold a few times ("You're on Plus"). */
 .adecd-plancard[data-new] { animation: adecd-new-glow 1.8s ease-in-out 3; }
 @keyframes adecd-new-glow {
   50% { box-shadow: 0 0 0 2px rgba(255, 210, 122, 0.7), 0 0 34px 4px rgba(255, 210, 122, 0.35); }
 }
-.adecd-plancard-head { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; min-height: 22px; }
-.adecd-plancard-head b { font-size: 14px; font-weight: 600; margin-right: auto; }
 .adecd-plancard-tag {
   display: inline-flex;
   align-items: center;
@@ -69,38 +50,14 @@
   color: var(--kit-text-2);
   white-space: nowrap;
 }
-.adecd-plancard-tag[data-tone="next"] {
-  border-color: color-mix(in srgb, var(--adec-400) 45%, transparent);
-  background: color-mix(in srgb, var(--adec-500) 14%, transparent);
-  color: var(--adec-mark);
-}
 .adecd-plancard-tag[data-tone="current"],
 .adecd-plancard-tag[data-tone="new"] {
   border-color: rgba(255, 210, 122, 0.45);
   background: rgba(255, 210, 122, 0.12);
   color: var(--adec-lamp);
 }
-.adecd-plancard-price { display: flex; align-items: baseline; gap: 6px; }
-.adecd-plancard-price b { font-size: 32px; line-height: 36px; font-weight: 600; letter-spacing: -0.03em; }
-.adecd-plancard-price span { font-size: 12px; color: var(--kit-text-3); }
-.adecd-plancard[data-current] .adecd-plancard-price span { color: var(--adecd-fg-2); }
-.adecd-plancard-facts { display: flex; flex-direction: column; gap: 7px; margin: 0; padding: 0; list-style: none; }
-.adecd-plancard-facts li { display: flex; align-items: flex-start; gap: 8px; min-width: 0; font-size: 12px; color: var(--kit-text-2); }
-.adecd-plancard-facts li > svg { flex: none; margin-top: 2px; color: var(--adec-mark); opacity: 0.9; }
-.adecd-plancard-facts li > span { min-width: 0; }
-.adecd-plancard-facts .adecd-nowrap { white-space: nowrap; }
-.adecd-plancard-facts li b { font-weight: 600; color: var(--color-fg); }
-.adecd-plancard-facts li em { margin-left: 2px; font-style: normal; font-size: 10.5px; color: var(--kit-text-3); }
-.adecd-plancard-facts li[data-quiet] { color: var(--kit-text-3); }
-.adecd-plancard-sizes { display: block; margin-top: 1px; font-size: 10.5px; line-height: 1.4; color: var(--kit-text-3); }
-.adecd-plancard[data-current] .adecd-plancard-sizes { color: var(--adecd-fg-2); }
-.adecd-plancard[data-current] .adecd-plancard-facts li { color: var(--adecd-fg-2); }
-.adecd-plancard[data-current] .adecd-plancard-facts li b { color: var(--adecd-fg); }
-.adecd-plancard[data-current] .adecd-plancard-facts li em { color: var(--adecd-fg-2); }
-.adecd-plancard[data-current] .adecd-plancard-facts li > svg { color: var(--adec-lamp); }
-.adecd-plancard-foot { display: flex; align-items: center; min-height: 30px; margin-top: auto; padding-top: 2px; }
-.adecd-plancard-foot .adecd-cta { width: 100%; }
-.adecd-plancard-state { font-size: 11.5px; color: var(--adecd-fg-2); }
+.plan-card-action .adecd-cta { width: 100%; }
+.adecd-plancard-state { color: var(--pc-ink-2); }
 .adecd-plancard-state[data-tone="crit"] { color: #fca5a5; }
 .adecd-plancard-state[data-tone="warn"] { color: #fcd34d; }
 /* A plan button that isn't the main one: outlined in the brand tone, never the theme's cream ink. */
@@ -123,9 +80,6 @@
 .adecd-planbtn:focus-visible { outline: 2px solid var(--adec-400); outline-offset: 2px; }
 .adecd-planbtn:disabled { cursor: default; opacity: 0.6; }
 .adecd-plancard[data-current] .adecd-planbtn { color: var(--adec-lamp); border-color: rgba(255, 210, 122, 0.45); background: rgba(255, 210, 122, 0.1); }
-@container adecdplans (max-width: 640px) {
-  .adecd-plancards { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-}
 
 /* Extra credits: tiles in the cards' language. */
 .adecd-addons { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; margin-top: 12px; }

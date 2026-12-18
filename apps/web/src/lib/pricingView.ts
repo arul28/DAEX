@@ -18,6 +18,7 @@ import {
   CREDIT_SCALE,
   HOURLY_SIZES,
   INVITE_RULES,
+  PRICING_PLANS,
   MAC_MILLI_PER_MINUTE,
   PHONE_CREDITS_PER_MINUTE,
   PHONE_MILLI_PER_MINUTE_V3,
@@ -34,6 +35,7 @@ import {
 import { useAdsOn, useSiteOffer, useSiteOfferSettled, type SiteAds, type SiteOffer } from "./siteOffer";
 import { SMALL_NO_CARDS_RATE_MILLI } from "../../../account-directory/src/cloud/plans";
 import { BRAND } from "../../../desktop/src/shared/brand";
+import type { PlanCardPlan, PlanCardTerms } from "../../../desktop/src/shared/planCards/planCardModel";
 
 /** The ad price of a full price in shown credits (Pricing v3): the server's `adRateMilli`, in shown credits. */
 export const adPriceOf = (full: number, pct: number): number => adRateMilli(Math.round(full * SHOWN_CREDIT_MILLI), pct) / SHOWN_CREDIT_MILLI;
@@ -164,6 +166,23 @@ export function pricingViewFor(offer: SiteOffer, adsOnChoice: boolean): PricingV
   };
 }
 
+/** The plans and terms for the shared plan cards (`apps/desktop/src/shared/planCards`). */
+export function planCardInputs(view: PricingView): { plans: PlanCardPlan[]; terms: PlanCardTerms } {
+  return {
+    plans: PRICING_PLANS.map((plan) => ({
+      id: plan.id,
+      name: plan.name,
+      priceUsd: plan.priceUsd,
+      includedMilli: plan.hours * 1000,
+      extraCents: plan.extraHourCents ?? null,
+    })),
+    terms: {
+      scale: view.v3 ? CREDIT_SCALE : 1,
+      freeSmall: view.freeSmallFree ? "always" : view.ads ? "ads" : "never",
+    },
+  };
+}
+
 /** What the plan finder is asked: its sliders and its size. */
 export type FinderAsk = { computers: number; hoursEach: number; size: PricingSize; phoneMinutes: number; macMinutes: number };
 
@@ -227,10 +246,12 @@ function windowWords(minutes: number): string | null {
   return null;
 }
 
-/** When the ad price counts, in one line for the small print. */
-export function adPriceRuleSentence(ads: SiteAds): string {
-  const window = windowWords(ads.windowMinutes);
-  return `The ad price counts while you use a ${BRAND.CLOUD_NAME} chat on that computer, and for ${window ?? "a while"} after. Starting or waking the computer yourself counts as use too. CLI sessions, automations and work an outside agent starts always use the full price.`;
+/** When the ad price counts, as two short sentences for the small print under the machine rates. */
+export function adPriceRuleLines(ads: SiteAds): [string, string] {
+  return [
+    `Ad prices apply in a cloud chat, and for ${windowWords(ads.windowMinutes) ?? "a while"} after.`,
+    "Automations, CLI and outside agents pay no-ads rates.",
+  ];
 }
 
 /**

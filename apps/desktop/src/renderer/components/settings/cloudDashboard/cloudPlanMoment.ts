@@ -71,7 +71,7 @@ export function cloudPlanMomentWords(moment: CloudPlanMoment): { title: string; 
   const replaced = cloudPlanReplacedSentence(moment);
   return {
     title: `You're on ${moment.label}`,
-    detail: `${moment.computers} cloud computers, unlimited Small ones and ${formatCloudHours(moment.includedMilli, moment.scale)} ${moment.noun} a month for bigger ones. Renews ${formatCloudDate(moment.renewsAt)}.${replaced ? ` ${replaced}` : ""}`,
+    detail: `${moment.computers} cloud computers, unlimited Small Linux hours and ${formatCloudHours(moment.includedMilli, moment.scale)} ${moment.noun} a month for bigger ones. Renews ${formatCloudDate(moment.renewsAt)}.${replaced ? ` ${replaced}` : ""}`,
   };
 }
 

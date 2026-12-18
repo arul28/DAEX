@@ -13,7 +13,11 @@
     "jsx": "react-jsx",
     "strict": true,
     "types": ["vite/client", "node"],
-    "baseUrl": "."
+    "baseUrl": ".",
+    "paths": {
+      "react": ["./node_modules/@types/react"],
+      "react/*": ["./node_modules/@types/react/*"]
+    }
   },
   "include": ["src"]
 }

@@ -106,8 +106,10 @@ struct CloudPaneSheet: View {
                 .containerRelativeFrame(.vertical) { height, _ in max(0, height - 32) }
             } else {
               VStack(alignment: .leading, spacing: 16) {
-                CloudHero(store: store, showsBillingNotice: true, showsCapacityMeter: true)
+                CloudHero(store: store, showsBillingNotice: true)
                 CloudCodeRow(store: store)
+                // The Free Models switch and its daily allowance, as on the full page.
+                CloudFreeModelsCard(pageAccount: store.account, syncService: store.syncService)
               }
             }
           }

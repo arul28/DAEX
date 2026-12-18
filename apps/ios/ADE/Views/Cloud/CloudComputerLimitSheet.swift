@@ -498,7 +498,7 @@ struct CloudComputerLimitSheet: View {
           fact(CloudBalanceWords(account).planSentence(hours))
         }
         // A paid plan's Small never uses hours; a Free account's may now (sponsored cards off).
-        fact(account.flatMap(cloudSmallTierUsingHours) != nil ? "Unlimited Small computers" : "Small computers stay unlimited")
+        fact(account.flatMap(cloudSmallTierUsingHours) != nil ? "Unlimited Small Linux hours" : "Small Linux hours stay unlimited")
       }
     }
   }

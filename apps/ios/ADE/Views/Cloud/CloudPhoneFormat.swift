@@ -5,16 +5,16 @@ import SwiftUI
 // the `cloud*` text helpers every card shares (the desktop's
 // `cloudDashboardModel.ts` and `shared/cloudTiers.ts`).
 
-/// One line under the hours on the hero: a warning in words, or a short chip.
+/// One line under the hours on the hero: a warning in words, or bonus credits.
 struct CloudHoursNote: Hashable {
-  enum Tone: Hashable { case warn, chip, lamp, on, off }
+  enum Tone: Hashable { case warn, lamp }
   let text: String
   let tone: Tone
 }
 
 /// The hero's lines under the hours: why the free plan has no hours (warnings,
-/// in full), then short lines for earned hours, extra hours and the pace.
-@MainActor func cloudHoursNotes(_ account: CloudPhoneAccount, now: Date) -> [CloudHoursNote] {
+/// in full), then the bonus credits.
+@MainActor func cloudHoursNotes(_ account: CloudPhoneAccount) -> [CloudHoursNote] {
   let words = CloudBalanceWords(account)
   var notes: [CloudHoursNote] = []
   // The free plan's holds (another account's free plan here, the GitHub
@@ -33,10 +33,6 @@ struct CloudHoursNote: Hashable {
   }
   if let earned = account.earnedHours, earned.leftMilli > 0 {
     notes.append(.init(text: "+\(words.number(earned.leftMilli)) bonus \(words.unit). They never expire.", tone: .lamp))
-  }
-  // Extra credits have their own tile on the hero ("When credits run out").
-  if let forecast = cloudHoursForecast(account, now: now) {
-    notes.append(.init(text: forecast, tone: .chip))
   }
   return notes
 }
@@ -322,21 +318,6 @@ func cloudPhoneWords(_ message: String?) -> String? {
   return kept.isEmpty ? nil : kept.joined(separator: " ")
 }
 
-/// "At this pace your hours last until Nov 24", from the last days' use; nil
-/// when the server doesn't say or nothing was used (`hoursForecast`).
-func cloudHoursForecast(_ account: CloudPhoneAccount, now: Date) -> String? {
-  // Nothing used yet this period (a plan just bought, a month just reset): no pace to speak of.
-  guard let recent = account.recentUse, recent.days > 0, recent.usedMilli > 0, (account.hours.usedMilli ?? 1) > 0,
-        let periodEnd = account.billing?.periodEnd else { return nil }
-  let left = Double(account.hoursLeftMilli)
-  guard left > 0 else { return nil }
-  let perDay = recent.usedMilli / recent.days
-  let endsAt = now.timeIntervalSince1970 * 1000 + (left / perDay) * 86_400_000
-  let unit = CloudBalanceWords(account).unit
-  if endsAt >= periodEnd { return "At this pace your \(unit) last until they reset" }
-  return "At this pace your \(unit) last until \(cloudDate(endsAt))"
-}
-
 /// One mark at most, so the name keeps its room: the idle cleanup's warning,
 /// no lane, then unused, then safe to delete.
 func cloudMachineMark(_ machine: CloudPhoneMachine, idle: CloudPhoneAccount.IdleCleanup? = nil, now: Date) -> (text: String, tone: ADEKitTone)? {
@@ -598,22 +579,6 @@ func cloudSizeArticle(_ label: String) -> String {
   return "AEIOUX".contains(first) ? "an" : "a"
 }
 
-/// A plan's hours as time on each size that uses them, never a multiplier:
-/// "50 hours on a Medium · 20 on a Large · 12 on an X-Large" (whole hours,
-/// rounded down). Nil when no size uses hours or the catalog has none.
-/// A plan's line, so never Small: a plan's Small is unlimited, even when
-/// this account's Free Small uses hours (sponsored cards off).
-func cloudHoursOnSizes(_ milli: Int, tiers: [CloudPhoneTier]) -> String? {
-  let sized = tiers.filter { $0.id != "small" && $0.usesHours }
-  guard !sized.isEmpty else { return nil }
-  let parts = sized.enumerated().map { index, tier -> String in
-    let hours = Int((Double(max(0, milli)) / Double(tier.multiplierMilli)).rounded(.down))
-    let count = hours.formatted(.number.locale(Locale(identifier: "en_US")))
-    return index == 0 ? "\(count) \(hours == 1 ? "hour" : "hours") on \(tier.withArticle)" : "\(count) on \(tier.withArticle)"
-  }
-  return parts.joined(separator: " · ")
-}
-
 /// This account's Small size when it uses hours, or nil when Small is
 /// unlimited (`cloudSmallRateMilli`). Small uses hours only on Free with
 /// sponsored cards off while the server's `smallNeedsCards` rule is on: the
@@ -623,6 +588,20 @@ func cloudHoursOnSizes(_ milli: Int, tiers: [CloudPhoneTier]) -> String? {
   // Pricing v3: Free's Small is free at the ad price, while ads are on here.
   if let pricing = cloudPricing(), pricing.ads.available, pricing.ads.on, small.adMultiplierMilli == 0 { return nil }
   return small
+}
+
+/// What costs nothing on the plan (`planCardModel.ts` on the desktop and the
+/// website): Small on paid plans; on Free only with ads on, and not at all
+/// where there are none.
+@MainActor func cloudAlwaysFree(_ account: CloudPhoneAccount) -> String {
+  let small = "unlimited Small Linux hours"
+  let now = AccountCloudStore.shared.account ?? account
+  if now.currentPlanId != "free" || now.catalog?.freeSmallMilli == 0 { return small }
+  if let pricing = cloudPricing() {
+    return pricing.ads.available ? "\(small), with ads on" : "\(Brand.name) on your own computers"
+  }
+  guard let sponsored = now.sponsored else { return small }
+  return sponsored.smallOutsideUS ? "\(Brand.name) on your own computers" : "\(small), with sponsored cards on"
 }
 
 /// The small print beside the Small offer (`CLOUD_SMALL_FAIR_USE_SENTENCE`).
@@ -665,24 +644,6 @@ struct CloudBalanceWords: Equatable {
 
   /// Whole shown credits, rounded down.
   func wholeCredits(_ milli: Int) -> Int { max(0, milli) * scale / 1000 }
-
-  /// The parts of one total in whole credits that add up to the total's
-  /// whole credits (largest remainder). `fixed` keeps its own
-  /// rounded-down value (the balance the big number shows); the others share
-  /// what is left of the total. At the old unit each part is shown as is.
-  func wholeParts(_ millis: [Int], total: Int, fixed: Int?) -> [String] {
-    guard scale > 1 else { return millis.map(number) }
-    var shown = millis.map(wholeCredits)
-    let others = millis.indices.filter { $0 != fixed }
-    let target = wholeCredits(total) - (fixed.map { shown[$0] } ?? 0)
-    var missing = target - others.reduce(0) { $0 + shown[$1] }
-    let byRemainder = others.sorted { (max(0, millis[$0]) * scale) % 1000 > (max(0, millis[$1]) * scale) % 1000 }
-    for index in byRemainder where missing > 0 && (max(0, millis[index]) * scale) % 1000 > 0 {
-      shown[index] += 1
-      missing -= 1
-    }
-    return shown.map { $0.formatted(.number.locale(Locale(identifier: "en_US"))) }
-  }
 
   /// "credits".
   var unit: String { "credits" }
@@ -744,15 +705,7 @@ struct CloudBalanceWords: Equatable {
   }
 
   /// The offer, as every surface says it (`CLOUD_SMALL_UNLIMITED_SENTENCE`). Never "0 credits".
-  var smallUnlimitedSentence: String { "Unlimited Small computers. \(theyNeverUse)." }
-
-  /// What one of them is (`CLOUD_CREDIT_UNIT_SENTENCE`).
-  /// What one credit is at the old unit; nil under Pricing v3 (scale above 1),
-  /// whose plans card names the rates instead of a unit.
-  var unitSentence: String? {
-    guard scale == 1 else { return nil }
-    return "A credit is an hour on a Medium computer or a minute on the \(Brand.cloudName) iPhone. Small computers use none."
-  }
+  var smallUnlimitedSentence: String { "Unlimited Small Linux hours. \(theyNeverUse)." }
 
   /// A plan's month: "100 credits a month".
   func monthly(_ milli: Int) -> String { "\(number(milli)) \(unit) a month" }
@@ -763,12 +716,8 @@ struct CloudBalanceWords: Equatable {
   /// "of 600 credits".
   func of(_ milli: Int) -> String { "of \(amount(milli))" }
 
-  /// The plan table's unit under its big number: "credits a month".
-  var perMonth: String { "credits a month" }
   /// "credits until Dec 1".
   func until(_ date: String) -> String { "credits until \(date)" }
-  /// A plan's balance in one short line: "100 credits a month".
-  func planLine(_ milli: Int) -> String { "\(amount(milli)) a month" }
   /// "50 credits a month".
   func planSentence(_ milli: Int) -> String { "\(spelled(milli)) a month" }
 
@@ -784,22 +733,6 @@ struct CloudBalanceWords: Equatable {
 
   /// "Waking it uses ADE Cloud credits."
   var wakingUses: String { "Waking it uses \(cloudUnit)." }
-
-  /// "About 482 iPhone minutes, or 482 hours on a Medium computer.": what
-  /// the credits left buy, rounded down. The iPhone part only while it is on
-  /// for the account; nil with nothing to say it in.
-  func leftBuys(_ leftMilli: Int, medium: CloudPhoneTier?, phoneOn: Bool) -> String? {
-    func whole(_ value: Int) -> String { value.formatted(.number.locale(Locale(identifier: "en_US"))) }
-    let left = max(0, leftMilli)
-    let hours = medium.flatMap { $0.usesHours ? left / $0.multiplierMilli : nil }
-    let hoursPart = hours.map { "\(whole($0)) \($0 == 1 ? "hour" : "hours") on a Medium computer" }
-    if phoneOn {
-      let minutes = left / phoneMilliPerMinute
-      let minutesPart = "\(whole(minutes)) iPhone \(minutes == 1 ? "minute" : "minutes")"
-      return "About \(minutesPart)\(hoursPart.map { ", or \($0)" } ?? "")."
-    }
-    return hoursPart.map { "About \($0)." }
-  }
 
   // The ADE Cloud iPhone: a minute's rate of the credits.
 
@@ -1255,16 +1188,6 @@ enum CloudMacWords {
   /// "1 h 40 min", "45 min", "20 h". Pass every credit the person can spend.
   static func timeAt(_ offer: CloudMacOffer, leftMilli: Int, ad: CloudAdPriceWords? = nil) -> String {
     minutesText(leftMilli, per: rateNow(offer, ad: ad))
-  }
-
-  /// A plan's credits as time on a Mac, both ways: "up to 2 h 5 min of Mac with
-  /// ads · 1 h 40 min with no ads" while ads are on, "1 h 40 min of Mac" otherwise.
-  static func planLine(_ offer: CloudMacOffer, includedMilli: Int, ad: CloudAdPriceWords? = nil) -> String? {
-    guard includedMilli > 0 else { return nil }
-    let full = minutesText(includedMilli, per: offer.creditMilliPerMinute)
-    let now = rateNow(offer, ad: ad)
-    if now == offer.creditMilliPerMinute { return "\(full) of Mac" }
-    return "up to \(minutesText(includedMilli, per: now)) of Mac with ads · \(full) with no ads"
   }
 
   /// Why `provider` can't start on a Mac (`cloudMacProviderRefusal`), or nil.

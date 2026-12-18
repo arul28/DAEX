@@ -25774,7 +25774,7 @@ function formatCloudAccount(value: unknown): string {
   const unitLine = ` Medium computers use ${words.count(1)} an hour, Large ${words.count(2.5)}, X-Large ${words.count(4)}; the ${BRAND.CLOUD_NAME} iPhone ${words.count(words.phoneMilliPerMinute / 1000)} a minute.`;
   const smallLine = v3
     ? `\nSmall computers are free on paid plans, and on Free with ads. Each size's price: daex cloud status.${computers}`
-    : `\nUnlimited Small computers. They never use your credits.${unitLine}${computers}`;
+    : `\nUnlimited Small Linux hours. They never use your credits.${unitLine}${computers}`;
   // Earned hours (referrals), used after the plan's hours; and why a computer gets no free hours.
   const earned = cloudEarnedHoursOf(account as Pick<CloudAccountState, "earnedHours">);
   const earnedLine = earned.grantedMilli > 0 ? `\n${words.num(earned.leftMilli)} earned ${words.noun} left (they never expire).` : "";

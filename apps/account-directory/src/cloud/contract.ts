@@ -1128,7 +1128,7 @@ export type CloudPlanFacts = {
 };
 
 /** The offer, as every surface says it (`docs/features/ade-cloud/README.md`). Never "0 credits". */
-export const CLOUD_SMALL_UNLIMITED_SENTENCE = "Unlimited Small computers. They never use your credits.";
+export const CLOUD_SMALL_UNLIMITED_SENTENCE = "Unlimited Small Linux hours. They never use your credits.";
 /** The small print beside it: the owner may act on a rare outlier. */
 export const CLOUD_SMALL_FAIR_USE_SENTENCE = "Small computers are for your own work and fall under fair use.";
 /** What a credit buys. */

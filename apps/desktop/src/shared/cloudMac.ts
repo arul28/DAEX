@@ -152,22 +152,6 @@ export function cloudMacPlanLine(
 }
 
 /**
- * The short Mac part of a plan card's one time line, after its Medium part:
- * "up to 2 h 5 min of Mac" while ads are on (the time with ads, as "up to"
- * says on the Medium part), "1 h 40 min of Mac" otherwise. The card's title
- * keeps the full line (`cloudMacPlanLine`). Null for no credits.
- */
-export function cloudMacPlanShort(
-  offer: Pick<CloudMacOffer, "creditMilliPerMinute" | "adCreditMilliPerMinute">,
-  includedMilli: number,
-  view: CloudAdsView | null = null,
-): string | null {
-  if (!(includedMilli > 0)) return null;
-  const now = macRateNowMilli(offer, view);
-  return `${now === offer.creditMilliPerMinute ? "" : "up to "}${minutesText(includedMilli / now)} of Mac`;
-}
-
-/**
  * Where a Mac is, from the server's `mac` state (its `status` says only
  * starting, running and stopped). A start that ended with no Mac and a lost
  * drive are their own phases: each offers a different way on.
