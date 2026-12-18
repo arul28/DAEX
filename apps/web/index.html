@@ -94,6 +94,8 @@
                 kept.at < now + 10 * 60 * 1000
               ) {
                 target.searchParams.set("daex_gr", kept.v);
+                // When this link was made (`GRAVITY_LINK_TIME_PARAM`): lifts only a "no" the web app took before it.
+                target.searchParams.set("daex_gt", String(now));
               }
               // The person's own "no" here goes along (`GRAVITY_MEASURE_PARAM`): the sign-up isn't reported to Gravity.
               if (!analyticsOn || gpc) target.searchParams.set("daex_gm", "0");

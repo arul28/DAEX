@@ -31,6 +31,13 @@ export const GRAVITY_ATTRIBUTION_PARAM = "daex_gr";
  * app must not mark its sign-up for Gravity measurement either.
  */
 export const GRAVITY_MEASURE_PARAM = "daex_gm";
+/**
+ * `?daex_gt=<ms>` beside a `daex_gr` from daex.dev: when daex.dev added the
+ * click to this link, which it does only while it measures the browser. A
+ * link made after the web app took daex.dev's "no" shows the person turned
+ * website analytics back on there; an older saved link does not.
+ */
+export const GRAVITY_LINK_TIME_PARAM = "daex_gt";
 /** A click older than this is dropped everywhere (Gravity attributes within 7 days today; its docs say that can change). */
 export const GRAVITY_ATTRIBUTION_MAX_AGE_MS = 30 * 24 * 60 * 60_000;
 /** An encoded click longer than this is refused unread. */

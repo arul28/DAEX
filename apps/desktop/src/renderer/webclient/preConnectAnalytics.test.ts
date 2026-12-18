@@ -305,9 +305,11 @@ describe("preConnectAnalytics sign-up attribution", () => {
     // daex.dev's "no" (website analytics off or GPC) drops the kept click and stops measuring.
     const off = await land("daex_gm=0", "1", false);
     expect([off.webGravityAttribution(), off.webGravityMeasure(), window.localStorage.getItem("ade:web-gravity-attribution")]).toEqual([null, false, null]);
-    // Analytics back on at daex.dev: its next link carries a fresh click, which lifts the earlier "no".
-    const carried = encodeGravityAttribution({ click: { grclid: "9a1b2c3d-0000-4000-8000-000000000001" }, capturedAt: Date.now() });
-    const back = await land(`daex_gr=${carried}`, "1", false);
+    // A link daex.dev made before that "no" (saved, reopened) keeps it; one made after (analytics back on there) lifts it.
+    const carried = encodeGravityAttribution({ click: { grclid: "9a1b2c3d-0000-4000-8000-000000000001" }, capturedAt: Date.now() - 120_000 });
+    const old = await land(`daex_gr=${carried}&daex_gt=${Date.now() - 60_000}`, "1", false);
+    expect(old.webGravityAttribution()).toBeNull();
+    const back = await land(`daex_gr=${carried}&daex_gt=${Date.now() + 1}`, "1", false);
     expect(back.webGravityAttribution()).toBe(carried);
   });
 

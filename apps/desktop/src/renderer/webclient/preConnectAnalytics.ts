@@ -42,6 +42,7 @@ import {
   encodeGravityAttribution,
   GRAVITY_ATTRIBUTION_PARAM,
   GRAVITY_CLICK_PARAMS,
+  GRAVITY_LINK_TIME_PARAM,
   GRAVITY_MEASURE_PARAM,
   gravityClickFromSearch,
   sanitizeGravityAttribution,
@@ -829,6 +830,7 @@ export function rememberSignupSourceFromUrl(): void {
   }
   if (gravity) {
     url.searchParams.delete(GRAVITY_ATTRIBUTION_PARAM);
+    url.searchParams.delete(GRAVITY_LINK_TIME_PARAM);
     for (const key of GRAVITY_CLICK_PARAMS) url.searchParams.delete(key);
   }
   try {
@@ -923,14 +925,14 @@ export function webSignupEntry(): string | null {
   }
 }
 
-/** daex.dev's "no" (`?daex_gm=0`), held in memory too: a failed write still counts for this page. */
-let gravityOffFromSite = false;
+/** When daex.dev's "no" (`?daex_gm=0`) arrived, held in memory too: a failed write still counts for this page. */
+let gravityOffFromSiteAt: number | null = null;
 
 /** daex.dev passed this browser's "no" along: nothing more goes to Gravity from here, and any kept click is dropped. */
 function turnGravityOffFromSite(): void {
-  gravityOffFromSite = true;
+  gravityOffFromSiteAt = Date.now();
   try {
-    storage()?.setItem(GRAVITY_MEASURE_OFF_KEY, "1");
+    storage()?.setItem(GRAVITY_MEASURE_OFF_KEY, String(gravityOffFromSiteAt));
     storage()?.removeItem(GRAVITY_ATTRIBUTION_KEY);
     window.sessionStorage.removeItem(GRAVITY_PENDING_SESSION_KEY);
   } catch {
@@ -943,12 +945,36 @@ function turnGravityOffFromSite(): void {
  * signal, and no "no" carried from daex.dev. Unreadable storage counts as a no.
  */
 function gravityAllowed(): boolean {
-  if (!allowed() || gravityOffFromSite) return false;
+  if (!allowed() || gravityOffFromSiteAt !== null) return false;
   if (typeof navigator !== "undefined" && (navigator as Navigator & { globalPrivacyControl?: boolean }).globalPrivacyControl === true) return false;
   try {
-    return storage()?.getItem(GRAVITY_MEASURE_OFF_KEY) !== "1";
+    return storage()?.getItem(GRAVITY_MEASURE_OFF_KEY) == null;
   } catch {
     return false;
+  }
+}
+
+/**
+ * A "no" from daex.dev is lifted only by a click on a link daex.dev made after
+ * it (`?daex_gt=`), which it does only once website analytics is back on there.
+ * An older saved link, or a "no" whose time can't be read, keeps it.
+ */
+function liftGravityOffFromSite(url: URL, nowMs: number): void {
+  const linkTime = Number(url.searchParams.get(GRAVITY_LINK_TIME_PARAM));
+  if (!Number.isSafeInteger(linkTime) || linkTime > nowMs + 10 * 60_000) return;
+  let offAt = gravityOffFromSiteAt;
+  try {
+    const stored = storage()?.getItem(GRAVITY_MEASURE_OFF_KEY);
+    if (stored != null) offAt = Math.max(offAt ?? 0, /^\d{1,16}$/.test(stored) ? Number(stored) : Number.POSITIVE_INFINITY);
+  } catch {
+    return;
+  }
+  if (offAt !== null && linkTime <= offAt) return;
+  gravityOffFromSiteAt = null;
+  try {
+    storage()?.removeItem(GRAVITY_MEASURE_OFF_KEY);
+  } catch {
+    // The earlier "no" stays.
   }
 }
 
@@ -998,16 +1024,8 @@ function rememberGravityAttributionFromUrl(url: URL): boolean {
   const direct = GRAVITY_CLICK_PARAMS.some((key) => url.searchParams.has(key));
   if (carried === null && !direct) return false;
   const now = Date.now();
-  // daex.dev adds a click only while it measures this browser, so a fresh, valid one means its earlier
-  // "no" is gone (a "no" on this same address still wins). Cleared before the check below reads it.
-  if (carried !== null && url.searchParams.get(GRAVITY_MEASURE_PARAM) !== "0" && decodeGravityAttribution(carried, now)) {
-    gravityOffFromSite = false;
-    try {
-      storage()?.removeItem(GRAVITY_MEASURE_OFF_KEY);
-    } catch {
-      // The earlier "no" stays.
-    }
-  }
+  // A valid click on a link daex.dev made after its earlier "no" lifts that "no" (one on this same address still wins).
+  if (carried !== null && url.searchParams.get(GRAVITY_MEASURE_PARAM) !== "0" && decodeGravityAttribution(carried, now)) liftGravityOffFromSite(url, now);
   if (!gravityAllowed()) return true;
   const attribution = carried !== null
     ? decodeGravityAttribution(carried, now)

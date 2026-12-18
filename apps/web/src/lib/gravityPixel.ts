@@ -31,6 +31,7 @@ import {
   encodeGravityAttribution,
   GRAVITY_ATTRIBUTION_PARAM,
   GRAVITY_CLICK_PARAMS,
+  GRAVITY_LINK_TIME_PARAM,
   GRAVITY_MEASURE_PARAM,
   gravityClickFromSearch,
   sanitizeGravityAttribution,
@@ -305,11 +306,17 @@ export function decorateWebClientLinkWithGravity(target: Element, webClientOrigi
       const attribution = refreshFromPixel(nowMs);
       carried = attribution ? encodeGravityAttribution(attribution) : null;
     }
-    if (url.searchParams.get(GRAVITY_MEASURE_PARAM) === measure && url.searchParams.get(GRAVITY_ATTRIBUTION_PARAM) === carried) return;
+    if (carried === null && url.searchParams.get(GRAVITY_MEASURE_PARAM) === measure && !url.searchParams.has(GRAVITY_ATTRIBUTION_PARAM) && !url.searchParams.has(GRAVITY_LINK_TIME_PARAM)) return;
     if (measure === null) url.searchParams.delete(GRAVITY_MEASURE_PARAM);
     else url.searchParams.set(GRAVITY_MEASURE_PARAM, measure);
-    if (carried === null) url.searchParams.delete(GRAVITY_ATTRIBUTION_PARAM);
-    else url.searchParams.set(GRAVITY_ATTRIBUTION_PARAM, carried);
+    if (carried === null) {
+      url.searchParams.delete(GRAVITY_ATTRIBUTION_PARAM);
+      url.searchParams.delete(GRAVITY_LINK_TIME_PARAM);
+    } else {
+      url.searchParams.set(GRAVITY_ATTRIBUTION_PARAM, carried);
+      // When this link was made: only a link made after the web app took a "no" lifts it.
+      url.searchParams.set(GRAVITY_LINK_TIME_PARAM, String(nowMs));
+    }
     anchor.href = url.toString();
   } catch {
     // The link goes as it was.
