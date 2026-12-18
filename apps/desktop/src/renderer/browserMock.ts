@@ -4589,7 +4589,7 @@ const BROWSER_MOCK_APPLE_PLAN_CARDS: Record<string, any> = {
       },
       {
         "id": "watch-in-mobile",
-        "label": "Watch in DAEX Mobile",
+        "label": "Stream to DAEX Mobile",
         "subtitle": "Live from your Mac. Nothing to install.",
         "needs": [
           "Your Mac’s simulator, streamed to DAEX on your iPhone.",
@@ -4601,7 +4601,7 @@ const BROWSER_MOCK_APPLE_PLAN_CARDS: Record<string, any> = {
         "costKind": "free",
         "costBadge": "Free",
         "onPhone": {
-          "label": "Watch it here",
+          "label": "Stream it here",
           "subtitle": "Live from your Mac. Nothing to install.",
           "needs": [
             "Your Mac’s simulator, streamed here.",

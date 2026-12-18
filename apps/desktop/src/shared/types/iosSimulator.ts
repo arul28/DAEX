@@ -505,7 +505,7 @@ export type IosSimulatorLaunchArgs = {
   /**
    * After a successful start, post a "Watch on this iPhone" card in the
    * calling chat: DAEX Mobile opens the chat's live simulator from it (the
-   * plan's "Watch in DAEX Mobile" pick).
+   * plan's "Stream to DAEX Mobile" pick).
    */
   watchOnPhone?: boolean | null;
   /**
@@ -597,7 +597,7 @@ export type AppleExpoPreviewArgs = {
   /**
    * After a successful start, post a "Watch on this iPhone" card in the
    * calling chat: DAEX Mobile opens the chat's live simulator from it (the
-   * plan's "Watch in DAEX Mobile" pick).
+   * plan's "Stream to DAEX Mobile" pick).
    */
   watchOnPhone?: boolean | null;
   agentCaller?: boolean | null;

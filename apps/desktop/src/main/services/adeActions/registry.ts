@@ -6947,7 +6947,7 @@ function applePhoneLinkPosting(runtime: AdeRuntime): Record<string, unknown> {
       if (previewArgs?.physicalPreview === true && phone?.ready === true && laneId) {
         void post(previewArgs.chatSessionId, { kind: "expo_go", laneId, appName: phone.projectName ?? null });
       }
-      // The plan's "Watch in DAEX Mobile": the simulator preview is up, so the
+      // The plan's "Stream to DAEX Mobile": the simulator preview is up, so the
       // phone gets a card that opens the chat's live simulator.
       if (previewArgs?.watchOnPhone === true && laneId) {
         const projectDir = (result as { projectDir?: unknown }).projectDir;

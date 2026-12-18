@@ -19809,7 +19809,7 @@ function buildIosSimulatorPlan(
     // opened it unless told to keep it in the background.
     const foreground = readFlag(args, ["--foreground", "--open-simulator"]);
     const openDrawer = readFlag(args, ["--open-drawer", "--drawer"]);
-    // The plan's "Watch in DAEX Mobile": post a card that opens this simulator on the phone.
+    // The plan's "Stream to DAEX Mobile": post a card that opens this simulator on the phone.
     const watchOnPhone = readFlag(args, ["--watch-on-phone"]);
     const follow = readFlag(args, ["--follow"]);
     // Takeover of another chat's simulator session. The service validates the

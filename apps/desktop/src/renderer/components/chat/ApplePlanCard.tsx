@@ -247,7 +247,7 @@ function actionLabel(option: ApplePlanCardOption, paid: boolean, intent: string)
         : kind === "expo" ? "Open in Expo Go"
           : kind === "shot" ? "Make screenshots"
             : kind === "phone" ? "Install on my iPhone"
-            : kind === "watch" ? "Watch on my iPhone"
+            : kind === "watch" ? "Stream to my iPhone"
               // A wakeable cloud Mac shares the cloud tile; only the cloud iPhone is named so.
               : option.id === "cloud-iphone" && intent === "preview" ? `Open on ${BRAND.CLOUD_NAME} iPhone`
               // Paid: the price takes the place's room, so the button stays one line.

@@ -394,7 +394,7 @@ enum WorkApplePlanWords {
     // The plugged-in phone may not be the one in hand: never "this iPhone".
     case .phone: verb = "Install on my iPhone"
     // Answered here: the stream opens on this phone.
-    case .watch: verb = "Watch it here"
+    case .watch: verb = "Stream it here"
     case .cloud where intent == "preview": verb = "Open on \(Brand.cloudName) iPhone"
     case _ where intent == "test": verb = "Run tests on \(where_)"
     case _ where title.range(of: #"^(?:Upload|Run|Open|Create|Send|Check|Connect|Build|Install|Scan)\b"#, options: .regularExpression) != nil:
@@ -483,8 +483,8 @@ enum WorkApplePlanCardFixtures {
         opt(["id": "expo-go-phone", "label": "Expo Go", "subtitle": "Scan a code to open it.",
              "needs": ["Get Expo Go from the App Store.", "Scan the code with your camera.", "Anyone with the link can open it."],
              "eta": "About 1 min"]),
-        opt(["id": "watch-in-mobile", "label": "Watch in \(Brand.name) Mobile", "subtitle": "Live from your Mac. Nothing to install.",
-             "onPhone": ["label": "Watch it here", "subtitle": "Live from your Mac. Nothing to install.",
+        opt(["id": "watch-in-mobile", "label": "Stream to \(Brand.name) Mobile", "subtitle": "Live from your Mac. Nothing to install.",
+             "onPhone": ["label": "Stream it here", "subtitle": "Live from your Mac. Nothing to install.",
                          "needs": ["Your Mac’s simulator, streamed here.", "Tap and type on it like a phone.", "Camera and haptics act like a simulator.", "Keep your Mac on while you watch."]],
              "needs": ["Your Mac’s simulator, streamed to \(Brand.name) on your iPhone.", "Tap and type on it like a phone."],
              "eta": "About 1 min"]),

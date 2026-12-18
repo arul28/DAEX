@@ -1680,7 +1680,7 @@ export function resolveMobilePlan(input: {
     // Watch it in DAEX Mobile: the app runs on this Mac's simulator and the
     // phone streams it live (touch works). Nothing installs, any app, free.
     if (phone && iosApp && facts.host.platform === "darwin") {
-      const label = `Watch in ${BRAND.NAME} Mobile`;
+      const label = `Stream to ${BRAND.NAME} Mobile`;
       const steps = previewOrTestSteps({
         intent: "preview", app, explicitSubpath, workspaceRoot: input.workspaceRoot, laneId,
         workspaceCli: peerCli, target: { kind: "local" },
@@ -1697,7 +1697,7 @@ export function resolveMobilePlan(input: {
         ],
         // Read on the phone itself: it opens right here.
         onPhone: {
-          label: "Watch it here",
+          label: "Stream it here",
           subtitle: "Live from your Mac. Nothing to install.",
           needs: [
             "Your Mac’s simulator, streamed here.",
