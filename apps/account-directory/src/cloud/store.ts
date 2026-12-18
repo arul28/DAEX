@@ -407,7 +407,7 @@ export type AccountRow = {
   test_until?: number | null;
   test_note?: string | null;
   /**
-   * Owner-gifted real paid plan (migration 0130, `ownerAccounts.ts`): acts
+   * Owner-gifted real paid plan (migration 0131, `ownerAccounts.ts`): acts
    * like a real paying Plus/Pro/Max everywhere without touching Stripe billing.
    */
   comp_plan?: string | null;
@@ -1412,8 +1412,11 @@ export function groupByUser<T extends { user_id: string }>(rows: T[]): Map<strin
 /** SQL: the account holds an active owner-gifted plan (`comp_plan`). Always boolean (never SQL NULL). */
 export const COMP_PLAN_SQL = "(coalesce(comp_plan, '') in ('plus', 'pro', 'max'))";
 
+/** SQL: Stripe-only paid rules (`past_due` excluded). Matches {@link stripeRules}. */
+const STRIPE_PAID_RULES_SQL = "(plan = 'paid' and coalesce(stripe_status, '') <> 'past_due')";
+
 /** {@link accountRules} is `paid`, as SQL on a `cloud_accounts` row. Always boolean (never SQL NULL). The two must say the same. */
-export const PAID_RULES_SQL = "((plan = 'paid' and coalesce(stripe_status, '') <> 'past_due') or coalesce(comp_plan, '') in ('plus', 'pro', 'max'))";
+export const PAID_RULES_SQL = `(${STRIPE_PAID_RULES_SQL} or ${COMP_PLAN_SQL})`;
 
 /** The owner-gifted paid plan in force (`ownerAccounts.ts`), or null. */
 export function compPlanOf(account: Partial<Pick<AccountRow, "comp_plan">>): CloudPaidPlanId | null {
@@ -1461,13 +1464,20 @@ export function testPlanOf(account: Partial<TestFields>): CloudPlanId | null {
   return plan === "free" || isPaidPlanId(plan) ? plan : null;
 }
 
+/** When both an active gift and a paid Stripe plan exist, keep the higher-ranked tier so a lower gift never shrinks paid limits. */
+function higherPaidPlan(comp: CloudPaidPlanId | null, stripe: CloudPlanId): CloudPlanId {
+  if (!comp) return stripe;
+  if (stripe === "free") return comp;
+  return PAID_PLAN_RANK[comp] >= PAID_PLAN_RANK[stripe] ? comp : stripe;
+}
+
 /**
  * The plan whose limits are in force: an active gifted plan, else Stripe's
  * plan (`past_due` is Free until a paid invoice). The account test tool's plan
  * reaches only the paths that ask for it (`limitsPlanIdOf`, `shownPlanIdOf`).
  */
 export function planIdOf(account: Pick<AccountRow, "plan" | "stripe_status" | "paid_plan" | "comp_plan">): CloudPlanId {
-  return compPlanOf(account) ?? (stripeRules(account) === "free" ? "free" : paidPlanOf(account));
+  return higherPaidPlan(compPlanOf(account), stripeRules(account) === "free" ? "free" : paidPlanOf(account));
 }
 
 /** `planIdOf`, or the account test tool's plan: for limits only (outside agents), never billing. */
@@ -1505,7 +1515,7 @@ export function includedMilliOf(account: Pick<AccountRow, "included_milli"> & Pa
 
 /** The real plan in force (an owner-gifted plan, else what the person pays Stripe for, `past_due` included). */
 export function boughtPlanIdOf(account: Pick<AccountRow, "plan" | "paid_plan" | "comp_plan">): CloudPlanId {
-  return compPlanOf(account) ?? stripePlanIdOf(account);
+  return higherPaidPlan(compPlanOf(account), stripePlanIdOf(account));
 }
 
 /**
@@ -1712,7 +1722,7 @@ export function earnedLeftMilli(account: EarnedAccount, liveUsed: number): numbe
  * `used_milli`, for the statement that ends a period.
  */
 const EARNED_DRAW_SQL = `min(max(0, earned_granted_milli - earned_used_milli), max(0, used_milli - included_milli - (case
-  when ${PAID_RULES_SQL} then max(extra_reported_milli, extra_owed_milli, 0) else 0 end)))`;
+  when ${STRIPE_PAID_RULES_SQL} then max(extra_reported_milli, extra_owed_milli, 0) else 0 end)))`;
 
 /**
  * The account a grant just landed on: its balance recomputed, and its
@@ -2015,8 +2025,26 @@ type FreshPeriodOptions = {
   planChangeGuard?: {
     extras: ReadonlyArray<[keyof AccountRow, unknown]>;
     restoreSamePeriodUsedMilli?: number;
+    expiredBy?: number;
   };
 };
+
+/** Optimistic CAS guard shared by period resets, Stripe plan changes, and comp changes. */
+function planChangeCasGuard(account: AccountRow, expiredBy?: number): { sql: string; binds: Array<string | number | null> } {
+  const baseSql = "user_id = ? and period_start = ? and plan = ? and coalesce(stripe_status, '') = ? and coalesce(stripe_subscription_id, '') = ? and coalesce(comp_plan, '') = ?";
+  const baseBinds: Array<string | number | null> = [
+    account.user_id,
+    account.period_start,
+    account.plan,
+    account.stripe_status ?? "",
+    account.stripe_subscription_id ?? "",
+    account.comp_plan ?? "",
+  ];
+  if (expiredBy !== undefined) {
+    return { sql: `${baseSql} and comp_until is not null and comp_until <= ?`, binds: [...baseBinds, expiredBy] };
+  }
+  return { sql: baseSql, binds: baseBinds };
+}
 
 async function startFreshPeriod(
   env: CloudEnv,
@@ -2032,12 +2060,11 @@ async function startFreshPeriod(
   // Every statement in this batch shares one optimistic CAS predicate so if
   // another request changed `period_start`, `plan`, `stripe_status`,
   // `stripe_subscription_id`, or `comp_plan`, zero settlements, earned draws, or resets commit.
-  const accountGuardSql = planGuard
-    ? "user_id = ? and period_start = ? and plan = ? and coalesce(stripe_status, '') = ? and coalesce(stripe_subscription_id, '') = ? and coalesce(comp_plan, '') = ?"
-    : "user_id = ? and period_start = ? and coalesce(comp_plan, '') = ?";
-  const accountGuardBinds: Array<string | number | null> = planGuard
-    ? [account.user_id, account.period_start, account.plan, account.stripe_status ?? "", account.stripe_subscription_id ?? "", account.comp_plan ?? ""]
-    : [account.user_id, account.period_start, account.comp_plan ?? ""];
+  const cas = planGuard
+    ? planChangeCasGuard(account, planGuard.expiredBy)
+    : { sql: "user_id = ? and period_start = ? and coalesce(comp_plan, '') = ?", binds: [account.user_id, account.period_start, account.comp_plan ?? ""] as Array<string | number | null> };
+  const accountGuardSql = cas.sql;
+  const accountGuardBinds = cas.binds;
   const accountExistsSql = `exists (select 1 from cloud_accounts where ${accountGuardSql})`;
   // Each held to the row as read: a stop or a price move that charged the stretch since (a request, the
   // Mac tick beside the minute tick) is never charged again, and its new stretch isn't restarted.
@@ -2162,25 +2189,17 @@ async function startFreshPeriod(
 export async function rollPeriodIfDue(env: CloudEnv, account: AccountRow, now: number): Promise<AccountRow> {
   if (account.period_end > now) return account;
   const comp = compPlanOf(account);
+  // An expired gift must never roll another gifted month; `expireAccountComps` ends it cleanly.
+  if (comp != null && account.comp_until != null && account.comp_until <= now) return account;
   const cancelled = account.plan === "paid" && account.cancel_at_period_end === 1;
-  if (comp != null) {
-    // An expired gift must never roll another gifted month; `expireAccountComps` ends it cleanly.
-    if (account.comp_until != null && account.comp_until <= now) return account;
-    // A gift stacked on top of a live Stripe subscription lets Stripe's renewal roll the period.
-    if (stripeRules(account) === "paid" && !cancelled) return account;
-    const period = monthlyPeriodFor(account.comp_granted_at ?? account.period_start, now);
-    const nextPlan = cancelled ? "free" : account.plan === "paid" ? "paid" : "free";
-    return (await startFreshPeriod(env, account, { plan: nextPlan, start: period.start, end: period.end, included: CLOUD_PLANS[comp].includedMilli }, now, cancelled ? [
-      env.DB.prepare("update cloud_accounts set cancel_at_period_end = 0, extra_enabled = 0, stripe_status = null, updated_at = ? where user_id = ? and cancel_at_period_end = 1 and plan = 'free'")
-        .bind(now, account.user_id),
-    ] : [], { heldToPeriod: true })).account;
-  }
+  // A live Stripe subscription lets Stripe's renewal roll the period (including a gift stacked on top).
   if (stripeRules(account) === "paid" && !cancelled) return account;
-  const period = freePeriodFor(now);
+  const period = comp != null ? monthlyPeriodFor(account.comp_granted_at ?? account.period_start, now) : freePeriodFor(now);
+  const included: number | "free" = comp != null ? CLOUD_PLANS[comp].includedMilli : "free";
   // `past_due` stays a paid account underneath: only a cancel ends the plan here.
   const nextPlan = cancelled ? "free" : account.plan === "paid" ? "paid" : "free";
-  // The cancel ends only with this roll's free period: a roll that lost to another, or to a new plan, changes nothing.
-  return (await startFreshPeriod(env, account, { plan: nextPlan, start: period.start, end: period.end, included: "free" }, now, cancelled ? [
+  // The cancel ends only with this roll's period: a roll that lost to another, or to a new plan, changes nothing.
+  return (await startFreshPeriod(env, account, { plan: nextPlan, start: period.start, end: period.end, included }, now, cancelled ? [
     env.DB.prepare("update cloud_accounts set cancel_at_period_end = 0, extra_enabled = 0, stripe_status = null, updated_at = ? where user_id = ? and cancel_at_period_end = 1 and plan = 'free'")
       .bind(now, account.user_id),
   ] : [], { heldToPeriod: true })).account;
@@ -2353,19 +2372,9 @@ export async function applyCloudPlanChange(env: CloudEnv, userId: string, change
     }
     if (extras.length) {
       const sets = extras.map(([column]) => `${column} = ?`).join(", ");
-      const updated = await env.DB.prepare(`
-        update cloud_accounts set ${sets}, updated_at = ?
-        where user_id = ? and period_start = ? and plan = ? and coalesce(stripe_status, '') = ? and coalesce(stripe_subscription_id, '') = ? and coalesce(comp_plan, '') = ?
-      `).bind(
-        ...extras.map(([, value]) => value),
-        now,
-        account.user_id,
-        account.period_start,
-        account.plan,
-        account.stripe_status ?? "",
-        account.stripe_subscription_id ?? "",
-        account.comp_plan ?? "",
-      ).run();
+      const guard = planChangeCasGuard(account);
+      const updated = await env.DB.prepare(`update cloud_accounts set ${sets}, updated_at = ? where ${guard.sql}`)
+        .bind(...extras.map(([, value]) => value), now, ...guard.binds).run();
       if ((updated.meta?.changes ?? 0) === 0 && attempt < 2) continue;
     }
     const after = (await env.DB.prepare("select * from cloud_accounts where user_id = ?").bind(userId).first<AccountRow>()) ?? account;
@@ -2379,8 +2388,10 @@ export async function applyCloudPlanChange(env: CloudEnv, userId: string, change
 }
 
 export type CloudCompChange =
-  | { compPlan: CloudPaidPlanId; compUntil: number | null; compNote: string | null }
-  | { compPlan: null };
+  | { compPlan: CloudPaidPlanId; compUntil: number | null; compNote: string | null; force?: boolean }
+  | { compPlan: null; expiredBy?: number };
+
+export type CloudCompOwnerLog = { action: string; detail: Record<string, unknown> };
 
 /**
  * Grants, updates, or revokes an owner-gifted plan (`ownerAccounts.ts`) through
@@ -2392,103 +2403,110 @@ export async function applyCloudCompChange(
   userId: string,
   change: CloudCompChange,
   now = Date.now(),
-  alongside: D1PreparedStatement[] = [],
-): Promise<{ before: AccountRow; after: AccountRow; applied: boolean }> {
+  ownerLog?: CloudCompOwnerLog,
+): Promise<{ before: AccountRow; after: AccountRow; applied: boolean; conflict?: string }> {
   for (let attempt = 0; attempt < 3; attempt += 1) {
     const account = await loadAccount(env, userId, now);
     const prevComp = compPlanOf(account);
+    const underlyingStripePaid = stripeRules(account) === "paid";
+    const extras: Array<[keyof AccountRow, unknown]> = [];
+    let freshPeriod: FreshPeriod | null = null;
+    let expiredBy: number | undefined;
+
     if (change.compPlan == null) {
       if (prevComp == null) return { before: account, after: account, applied: false };
-      const extras: Array<[keyof AccountRow, unknown]> = [
-        ["comp_plan", null],
-        ["comp_until", null],
-        ["comp_note", null],
-        ["comp_granted_at", null],
-      ];
-      const underlyingStripePaid = stripeRules(account) === "paid";
+      if (change.expiredBy !== undefined) {
+        if (account.comp_until == null || account.comp_until > change.expiredBy) {
+          return { before: account, after: account, applied: false };
+        }
+        expiredBy = change.expiredBy;
+      }
+      extras.push(["comp_plan", null], ["comp_until", null], ["comp_note", null], ["comp_granted_at", null]);
       if (!underlyingStripePaid) {
         const free = freePeriodFor(now);
-        const started = await startFreshPeriod(env, account, { plan: account.plan, start: free.start, end: free.end, included: "free" }, now, alongside, {
-          planChangeGuard: { extras },
-        });
-        if (!started.applied && attempt < 2) continue;
-        if (started.applied) await diskDayStatement(env, started.account, now).run();
-        return { before: account, after: started.account, applied: started.applied };
+        extras.push(["extra_reported_milli", 0], ["extra_owed_milli", 0]);
+        freshPeriod = { plan: account.plan, start: free.start, end: free.end, included: "free" };
+      } else {
+        extras.push(["included_milli", CLOUD_PLANS[paidPlanOf(account)].includedMilli]);
       }
-      const included = CLOUD_PLANS[paidPlanOf(account)].includedMilli;
-      extras.push(["included_milli", included]);
-      const sets = extras.map(([column]) => `${column} = ?`).join(", ");
-      const updateStmt = env.DB.prepare(`
-        update cloud_accounts set ${sets}, updated_at = ?
-        where user_id = ? and period_start = ? and plan = ? and coalesce(stripe_status, '') = ? and coalesce(stripe_subscription_id, '') = ? and coalesce(comp_plan, '') = ?
-      `).bind(
-        ...extras.map(([, value]) => value),
-        now,
-        account.user_id,
-        account.period_start,
-        account.plan,
-        account.stripe_status ?? "",
-        account.stripe_subscription_id ?? "",
-        account.comp_plan ?? "",
+    } else {
+      const nextComp = change.compPlan;
+      // Re-checked inside the CAS loop (including retries) so a concurrent Checkout completion can never bypass the Stripe guard.
+      if (account.plan === "paid" && account.stripe_subscription_id != null) {
+        const stripePlan = paidPlanOf(account);
+        if (!change.force) {
+          return {
+            before: account,
+            after: account,
+            applied: false,
+            conflict: `This account is already paying for ${stripePlan} on Stripe (status: ${account.stripe_status ?? "active"}). Cancel their Stripe subscription first so they aren't still charged, or pass --force to stack a gift on top.`,
+          };
+        }
+        if (PAID_PLAN_RANK[nextComp] <= PAID_PLAN_RANK[stripePlan]) {
+          return {
+            before: account,
+            after: account,
+            applied: false,
+            conflict: `This account is already paying for ${stripePlan} on Stripe, which is equal to or higher than ${nextComp}. Cancel their Stripe subscription first instead of stacking a lower gift.`,
+          };
+        }
+      }
+      const included = CLOUD_PLANS[nextComp].includedMilli;
+      const grantedAt = prevComp != null ? (account.comp_granted_at ?? now) : now;
+      extras.push(
+        ["comp_plan", nextComp],
+        ["comp_until", change.compUntil],
+        ["comp_note", change.compNote],
+        ["comp_granted_at", grantedAt],
+        // Applying a real gift clears any older `act-as` test so nothing shadows the gift.
+        ["test_plan", null],
+        ["test_computers", null],
+        ["test_hours_milli", null],
+        ["test_until", null],
+        ["test_note", null],
       );
-      const results = await env.DB.batch([updateStmt, ...alongside]);
-      const applied = (results[0]?.meta?.changes ?? 0) > 0;
-      if (!applied && attempt < 2) continue;
-      const after = (await env.DB.prepare("select * from cloud_accounts where user_id = ?").bind(userId).first<AccountRow>()) ?? account;
-      if (applied) await diskDayStatement(env, after, now).run();
-      return { before: account, after, applied };
+      // Coming from Free (or past_due) into a gifted plan starts a fresh monthly cycle anchored on now.
+      if (prevComp == null && !underlyingStripePaid) {
+        const period = monthlyPeriodFor(now, now);
+        extras.push(["extra_reported_milli", 0], ["extra_owed_milli", 0]);
+        freshPeriod = { plan: account.plan, start: period.start, end: period.end, included };
+      } else {
+        const targetIncluded = underlyingStripePaid ? Math.max(included, CLOUD_PLANS[paidPlanOf(account)].includedMilli) : included;
+        extras.push(["included_milli", targetIncluded]);
+        if (targetIncluded > account.included_milli) {
+          extras.push(["warned_80_at", null], ["warned_95_at", null], ["warned_zero_at", null]);
+          if (account.warned_zero_at != null) extras.push(["hours_restored_at", now]);
+        }
+      }
     }
 
-    const nextComp = change.compPlan;
-    const included = CLOUD_PLANS[nextComp].includedMilli;
-    const grantedAt = prevComp != null ? (account.comp_granted_at ?? now) : now;
-    const extras: Array<[keyof AccountRow, unknown]> = [
-      ["comp_plan", nextComp],
-      ["comp_until", change.compUntil],
-      ["comp_note", change.compNote],
-      ["comp_granted_at", grantedAt],
-      // Applying a real gift clears any older `act-as` test so nothing shadows the gift.
-      ["test_plan", null],
-      ["test_computers", null],
-      ["test_hours_milli", null],
-      ["test_until", null],
-      ["test_note", null],
-    ];
-    // Coming from Free (or past_due) into a gifted plan starts a fresh monthly cycle anchored on now.
-    if (prevComp == null && stripeRules(account) !== "paid") {
-      const period = monthlyPeriodFor(now, now);
-      const started = await startFreshPeriod(env, account, { plan: account.plan, start: period.start, end: period.end, included }, now, alongside, {
-        planChangeGuard: { extras },
+    let applied = false;
+    let after = account;
+    if (freshPeriod) {
+      const started = await startFreshPeriod(env, account, freshPeriod, now, [], {
+        planChangeGuard: { extras, expiredBy },
       });
-      if (!started.applied && attempt < 2) continue;
-      if (started.applied) await diskDayStatement(env, started.account, now).run();
-      return { before: account, after: started.account, applied: started.applied };
+      applied = started.applied;
+      after = started.account;
+    } else {
+      const sets = extras.map(([column]) => `${column} = ?`).join(", ");
+      const guard = planChangeCasGuard(account, expiredBy);
+      const updated = await env.DB.prepare(`update cloud_accounts set ${sets}, updated_at = ? where ${guard.sql}`)
+        .bind(...extras.map(([, value]) => value), now, ...guard.binds).run();
+      applied = (updated.meta?.changes ?? 0) > 0;
+      if (applied || attempt === 2) {
+        after = (await env.DB.prepare("select * from cloud_accounts where user_id = ?").bind(userId).first<AccountRow>()) ?? account;
+      }
     }
-    const targetIncluded = stripeRules(account) === "paid" ? Math.max(included, CLOUD_PLANS[paidPlanOf(account)].includedMilli) : included;
-    extras.push(["included_milli", targetIncluded]);
-    if (targetIncluded > account.included_milli) {
-      extras.push(["warned_80_at", null], ["warned_95_at", null], ["warned_zero_at", null]);
-      if (account.warned_zero_at != null) extras.push(["hours_restored_at", now]);
-    }
-    const sets = extras.map(([column]) => `${column} = ?`).join(", ");
-    const updateStmt = env.DB.prepare(`
-      update cloud_accounts set ${sets}, updated_at = ?
-      where user_id = ? and period_start = ? and plan = ? and coalesce(stripe_status, '') = ? and coalesce(stripe_subscription_id, '') = ? and coalesce(comp_plan, '') = ?
-    `).bind(
-      ...extras.map(([, value]) => value),
-      now,
-      account.user_id,
-      account.period_start,
-      account.plan,
-      account.stripe_status ?? "",
-      account.stripe_subscription_id ?? "",
-      account.comp_plan ?? "",
-    );
-    const results = await env.DB.batch([updateStmt, ...alongside]);
-    const applied = (results[0]?.meta?.changes ?? 0) > 0;
     if (!applied && attempt < 2) continue;
-    const after = (await env.DB.prepare("select * from cloud_accounts where user_id = ?").bind(userId).first<AccountRow>()) ?? account;
-    if (applied) await diskDayStatement(env, after, now).run();
+    if (applied) {
+      await env.DB.batch([
+        diskDayStatement(env, after, now),
+        ...(ownerLog
+          ? [env.DB.prepare("insert into cloud_owner_log (at, action, user_id, detail) values (?, ?, ?, ?)").bind(now, ownerLog.action, userId, JSON.stringify(ownerLog.detail))]
+          : []),
+      ]);
+    }
     return { before: account, after, applied };
   }
   const latest = await loadAccount(env, userId, now);

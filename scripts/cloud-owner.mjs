@@ -310,8 +310,9 @@ switch (command) {
     break;
   }
   case "bonus": {
-    const amount = whole("credits", rest[1]);
-    if (amount == null || amount < 1) fail(`bonus takes an account and a positive whole number of credits.\n\n${USAGE}`);
+    const raw = rest[1];
+    const amount = raw && /^\d+$/.test(raw) ? Number(raw) : Number.NaN;
+    if (!Number.isSafeInteger(amount) || amount < 1) fail(`bonus takes an account and a positive whole number of credits.\n\n${USAGE}`);
     printAccount(await call("account", {
       ...accountRef(rest[0]),
       bonusCredits: amount,

@@ -14,7 +14,9 @@ import {
   computeCostMicrosFor,
   cloudSizeForTier,
   extraHoursIncomeMicros,
+  isPaidPlanId,
   utcDay,
+  type CloudPaidPlanId,
 } from "./plans";
 import {
   COMP_PLAN_SQL,
@@ -518,8 +520,9 @@ export async function runDailyCostReport(env: CloudEnv, day: string): Promise<vo
   }));
 
   const monthStart = monthStartDay(dayStart);
+  const monthStartMs = Date.parse(`${monthStart}T00:00:00Z`);
   const weekStart = utcDay(dayStart - 7 * 86_400_000);
-  const [monthRows, weekRows, owner, compAccounts] = await Promise.all([
+  const [monthRows, weekRows, owner, compLogRows] = await Promise.all([
     env.DB.prepare(`
       select user_id, max(plan_id) as plan_id, sum(cost_micros) as cost, sum(income_micros) as income
       from cloud_account_days where day >= ? and day <= ? group by user_id
@@ -527,7 +530,11 @@ export async function runDailyCostReport(env: CloudEnv, day: string): Promise<vo
     env.DB.prepare("select day, sum(cost_micros) as cost from cloud_account_days where day >= ? and day < ? group by day")
       .bind(weekStart, day).all<{ day: string; cost: number }>(),
     ownerLimitState(env),
-    env.DB.prepare(`select user_id, comp_plan from cloud_accounts where deleted_at is null and ${COMP_PLAN_SQL}`).all<{ user_id: string; comp_plan: string }>(),
+    // Accounts whose gift ended mid-month still have $0-income paid days in `cloud_account_days` this month.
+    env.DB.prepare(`
+      select distinct user_id from cloud_owner_log
+      where at >= ? and action in ('account_comp', 'account_comp_ended', 'account_comp_expired') and user_id is not null
+    `).bind(monthStartMs).all<{ user_id: string }>(),
   ]);
 
   const dayCost = rows.reduce((sum, row) => sum + row.costMicros, 0);
@@ -535,21 +542,25 @@ export async function runDailyCostReport(env: CloudEnv, day: string): Promise<vo
   const month = monthRows.results ?? [];
   const monthCost = month.reduce((sum, row) => sum + row.cost, 0);
   const monthIncome = month.reduce((sum, row) => sum + row.income, 0);
-  const compByUser = new Map<string, ReturnType<typeof compPlanOf>>();
-  for (const row of compAccounts.results ?? []) {
-    const plan = compPlanOf(row);
-    if (plan) compByUser.set(row.user_id, plan);
+  const compByUser = new Map<string, CloudPaidPlanId>();
+  for (const account of accountRows.results ?? []) {
+    const plan = compPlanOf(account);
+    if (plan) compByUser.set(account.user_id, plan);
   }
-  const compMonthCost = month.reduce((sum, row) => (compByUser.has(row.user_id) ? sum + row.cost : sum), 0);
-  const compLine = compByUser.size > 0
-    ? `Gifted plans this month: ${compByUser.size} account${compByUser.size === 1 ? "" : "s"}, ${usd(compMonthCost)} cost ($0 income).`
-    : null;
-
+  const compThisMonth = new Set((compLogRows.results ?? []).map((row) => row.user_id));
+  const compUsersInMonth = new Set<string>(compByUser.keys());
+  let compMonthCost = 0;
+  let compMonthIncome = 0;
   const alarms: string[] = [];
   for (const row of month) {
-    const compPlan = compByUser.get(row.user_id) ?? null;
-    if (compPlan && row.income === 0) {
-      // Gifted plans intentionally bring in $0; only alarm if their monthly cost exceeds their plan's list price.
+    const activeComp = compByUser.get(row.user_id) ?? null;
+    const endedComp = !activeComp && compThisMonth.has(row.user_id) && row.income === 0 && isPaidPlanId(row.plan_id) ? row.plan_id : null;
+    const compPlan = activeComp ?? endedComp;
+    if (compPlan) {
+      compUsersInMonth.add(row.user_id);
+      compMonthCost += row.cost;
+      compMonthIncome += row.income;
+      // Gifted plans intentionally bring in $0 (or stacked Stripe income); only alarm if monthly cost exceeds the gifted plan's list price.
       if (row.cost > CLOUD_PLANS[compPlan].priceUsd * 1_000_000) {
         alarms.push(`Gifted account ${row.user_id} (${compPlan}) cost ${usd(row.cost)} this month, past ${compPlan}'s $${CLOUD_PLANS[compPlan].priceUsd} price.`);
       }
@@ -559,6 +570,10 @@ export async function runDailyCostReport(env: CloudEnv, day: string): Promise<vo
       alarms.push(`Free account ${row.user_id} cost ${usd(row.cost)} this month.`);
     }
   }
+  const compIncomeNote = compMonthIncome > 0 ? `${usd(compMonthIncome)} Stripe income` : "$0 income";
+  const compLine = compUsersInMonth.size > 0
+    ? `Gifted plans this month: ${compUsersInMonth.size} account${compUsersInMonth.size === 1 ? "" : "s"}, ${usd(compMonthCost)} cost (${compIncomeNote}).`
+    : null;
   const week = weekRows.results ?? [];
   const weekMean = week.length ? week.reduce((sum, row) => sum + row.cost, 0) / week.length : 0;
   if (week.length && dayCost > DAY_JUMP_FLOOR_MICROS && dayCost > weekMean * DAY_JUMP_FACTOR) {

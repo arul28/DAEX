@@ -14,6 +14,7 @@ import { OWNER_PHONE_BETA_PATH, handleOwnerPhoneBeta } from "./phoneBeta";
 import { stopAccountPhones } from "./phones";
 import { CloudProviderError, TRY_AGAIN_CODE, type CloudProvider } from "./provider";
 import {
+  applyCloudCompChange,
   isPendingId,
   listComputers,
   logCloud,
@@ -266,9 +267,8 @@ export async function blockAccount(env: CloudEnv, provider: CloudProvider | null
   let cancelled = 0;
   let billingFailure: unknown = null;
   if (account) {
-    // End any owner-gifted plan immediately on block (even when there is no Stripe subscription).
-    await env.DB.prepare("update cloud_accounts set comp_plan = null, comp_until = null, comp_note = null, comp_granted_at = null, updated_at = ? where user_id = ? and comp_plan is not null")
-      .bind(now, userId).run();
+    // End any owner-gifted plan immediately on block and roll non-Stripe accounts back to Free credits.
+    await applyCloudCompChange(env, userId, { compPlan: null }, now);
     try {
       cancelled = await cancelAccountSubscription(env, account, now, "blocked_account");
     } catch (error) {

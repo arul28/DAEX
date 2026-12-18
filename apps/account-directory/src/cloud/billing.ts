@@ -262,6 +262,10 @@ export async function createCheckoutUrl(
     throw new CloudBillingError("plan_test", "This account is acting as another plan for a test. Reset the test before changing plans.", 409);
   }
   if (account.plan === "paid") {
+    // A stacked `--force` gift on top of an active Stripe subscription: avoid misleading in-place tier math/proration.
+    if (isCompAccount(account)) {
+      throw new CloudBillingError("already_paid", "Use Manage billing to change your subscription.", 409);
+    }
     // A build that knows one paid plan names none: it only ever buys, never switches.
     if (!requested) throw new CloudBillingError("already_paid", "You already have a paid plan.", 409);
     const current = paidPlanOf(account);

@@ -14,6 +14,7 @@ import {
   cloudCatalogOf,
   cloudExtraHourCentsOf,
   cloudFreePlanOf,
+  cloudHasStripeSubscription,
   cloudPlanIdOf,
   cloudPlanLabelOf,
   cloudPlanComputerLimitOf,
@@ -118,7 +119,7 @@ export function CloudPlans({ account, onChanged, newPlanId = null }: {
   const pastDue = account.billing.notice === "past_due";
   const { billing, extraHours, sponsored } = account;
   // Paid plans backed by Stripe change in place; paid plans with no Stripe subscription open normal Checkout so subscribing replaces them cleanly.
-  const hasStripeSubscription = billing.stripeStatus === "active" || billing.stripeStatus === "trialing" || billing.stripeStatus === "past_due";
+  const hasStripeSubscription = cloudHasStripeSubscription(account);
   // Shown where cards can show, and to an account that said yes, so a paid
   // plan can still take that yes back before a move to Free.
   // Under Pricing v3 the hero's Ads switch is the one switch (`CloudAdsBand`): this row stays away.
@@ -339,7 +340,7 @@ export function CloudPlans({ account, onChanged, newPlanId = null }: {
         {statusLine && !(paid && !pastDue && !billing.cancelAtPeriodEnd && !nextPlanId) ? (
           <span className="adecd-head-note" data-tone={pastDue ? "crit" : billing.cancelAtPeriodEnd ? "warn" : undefined}>{statusLine}</span>
         ) : null}
-        {hasStripeSubscription || pastDue ? (
+        {hasStripeSubscription ? (
           <button type="button" className="kit-card-head-action" disabled={busy} onClick={() => void run(bridge?.openBillingPortal)}>
             Manage billing <ArrowSquareOut size={11} />
           </button>

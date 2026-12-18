@@ -2,7 +2,7 @@ import { createHmac } from "node:crypto";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { handleCloudBillingPublicRequest } from "../src/cloud/billing";
 import type { CloudAccountState } from "../src/cloud/contract";
-import { runDailyCostReport } from "../src/cloud/costReport";
+import { freeCapRefuses, runDailyCostReport } from "../src/cloud/costReport";
 import { expireAccountComps } from "../src/cloud/ownerAccounts";
 import { handleCloudRequest } from "../src/cloud/routes";
 import { blockAccount } from "../src/cloud/safety";
@@ -68,6 +68,7 @@ describe("cloud gifted plans (`comp`) and owner bonus credits (`bonusCredits`)",
       STRIPE_MAX_PRICE_ID: "price_max",
       STRIPE_EXTRA_HOURS_PRICE_ID: "price_extra",
       CLOUD_PHONE_ACCESS: "all",
+      CLOUD_PHONE_REVYL: "on",
       NOMAC_API_KEY: "nomac-key",
       REVYL_PARTNER_API_KEY: "revyl-key",
     } as unknown as CloudEnv;
@@ -178,9 +179,13 @@ describe("cloud gifted plans (`comp`) and owner bonus credits (`bonusCredits`)",
     );
     db.exec(`insert into cloud_settings (key, value, updated_at) values ('owner_cost_limit_usd', '10', ?), ('free_cost_mtd_micros', '20000000', ?)`, NOW, NOW);
 
+    const releaseBefore = await send("POST", "/cloud/phone/call", { action: "build.release" });
+    const freeCapBefore = await freeCapRefuses(env, { user_id: OWNER, plan: "free", stripe_status: null, comp_plan: null }, clock);
+
     const granted = await (await owner("account", { userId: OWNER, comp: "max", note: "Founder gift" })).json() as { account: { comp: Row; test: unknown } };
     const state = await accountState();
-    const releaseCheck = await send("POST", "/cloud/phone/build", { kind: "release" });
+    const releaseAfter = await send("POST", "/cloud/phone/call", { action: "build.release" });
+    const freeCapAfter = await freeCapRefuses(env, { user_id: OWNER, plan: "free", stripe_status: null, comp_plan: "max" }, clock);
     const extraRes = await send("POST", "/cloud/billing/extra-hours", { enabled: true });
     const listed = await (await owner("comps", {})).json() as { comps: Array<{ userId: string; plan: string; until: number | null }> };
 
@@ -189,6 +194,8 @@ describe("cloud gifted plans (`comp`) and owner bonus credits (`bonusCredits`)",
     const renewed = await accountState();
 
     expect([
+      releaseBefore.status,
+      freeCapBefore,
       granted.account.comp,
       granted.account.test,
       state.plan,
@@ -198,7 +205,8 @@ describe("cloud gifted plans (`comp`) and owner bonus credits (`bonusCredits`)",
       state.hours.includedMilli,
       state.billing.stripeStatus,
       state.extraHours.available,
-      releaseCheck.status !== 402,
+      releaseAfter.status !== 402 && releaseAfter.status !== 404,
+      freeCapAfter,
       extraRes.status,
       listed.comps[0]?.plan,
       renewed.planId,
@@ -207,6 +215,8 @@ describe("cloud gifted plans (`comp`) and owner bonus credits (`bonusCredits`)",
       emails.some((e) => e.subject === "Your DAEX Cloud Max plan is active"),
       posthogEvents.some((e) => e.event === "ade_cloud_action" && e.properties.comp === true && (e.properties.$set as Row)?.cloud_comp === true),
     ]).toEqual([
+      402,
+      true,
       expect.objectContaining({ plan: "max", until: null, note: "Founder gift" }),
       null,
       "paid",
@@ -217,6 +227,7 @@ describe("cloud gifted plans (`comp`) and owner bonus credits (`bonusCredits`)",
       null,
       false,
       true,
+      false,
       403,
       "max",
       "max",
@@ -314,7 +325,7 @@ describe("cloud gifted plans (`comp`) and owner bonus credits (`bonusCredits`)",
     db.exec("update cloud_accounts set plan = 'free', stripe_subscription_id = null, stripe_status = null where user_id = ?", OWNER);
     expect((await owner("account", { userId: OWNER, comp: "pro", sendEmail: false })).status).toBe(200);
     await blockAccount(env, null, OWNER, "abuse", clock);
-    expect(row("select comp_plan from cloud_accounts where user_id = ?", OWNER)).toEqual({ comp_plan: null });
+    expect(row("select comp_plan, included_milli from cloud_accounts where user_id = ?", OWNER)).toEqual({ comp_plan: null, included_milli: 50_000 });
   });
 
   it("owner bonus credits add never-expiring earned credits, restore zero-credit accounts, survive period rolls, email and log PostHog", async () => {
@@ -327,14 +338,21 @@ describe("cloud gifted plans (`comp`) and owner bonus credits (`bonusCredits`)",
     const afterGrant = await accountState();
     setClock(afterGrant.billing.periodEnd + MINUTE);
     const nextPeriod = await accountState();
+    // Ex-Stripe stale `extra_reported_milli` must not prevent bonus-credit draw settlement on a gifted plan roll.
+    expect((await owner("account", { userId: OWNER, comp: "plus", sendEmail: false })).status).toBe(200);
+    db.exec("update cloud_accounts set extra_reported_milli = 50000, used_milli = included_milli + 20000 where user_id = ?", OWNER);
+    const beforeRoll = await accountState();
+    setClock(beforeRoll.billing.periodEnd + MINUTE);
+    const afterCompRoll = await accountState();
 
     expect([
       body.account.bonus.leftCredits,
       afterGrant.hours.state,
       afterGrant.earnedHours?.leftMilli,
       nextPeriod.earnedHours?.leftMilli,
+      afterCompRoll.earnedHours?.leftMilli,
       emails.some((e) => e.subject === "You received 50 bonus DAEX Cloud credits"),
       posthogEvents.some((e) => e.event === "ade_cloud_action" && e.properties.action === "owner_bonus" && e.properties.origin === "owner"),
-    ]).toEqual([50, "none", 50_000, 50_000, true, true]);
+    ]).toEqual([50, "none", 50_000, 50_000, 30_000, true, true]);
   });
 });

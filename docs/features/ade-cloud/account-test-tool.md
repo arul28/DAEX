@@ -8,7 +8,7 @@ next read (a few seconds in the apps). Nothing here touches Stripe.
 - Routes: `POST /cloud/owner/account`, `POST /cloud/owner/comps`, `POST /cloud/owner/settings`
   (`apps/account-directory/src/cloud/ownerAccounts.ts`)
 - Switches: `apps/account-directory/src/cloud/settings.ts`
-- Storage: `cloud_accounts.test_*` (migration 0056), `cloud_accounts.comp_*` (migration 0130), `cloud_earned_hours` (`owner_bonus`), `cloud_settings`, `cloud_owner_log`
+- Storage: `cloud_accounts.test_*` (migration 0056), `cloud_accounts.comp_*` (migration 0131), `cloud_earned_hours` (`owner_bonus`), `cloud_settings`, `cloud_owner_log`
 
 ## Who can use it
 
