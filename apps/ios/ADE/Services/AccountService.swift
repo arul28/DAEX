@@ -1698,6 +1698,9 @@ final class AccountService: ObservableObject {
   /// the `ade://github/auth` callback back via `.onOpenURL` — either while
   /// `ASWebAuthenticationSession` is still open or after it dismissed.
   func handleGithubOneStepAuthCallback(_ url: URL) {
+    guard let pending = pendingGithubOneStep else { return }
+    let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
+    guard items.first(where: { $0.name == "signIn" })?.value == pending.signInId else { return }
     if let continuation = githubOneStepContinuation {
       githubOneStepContinuation = nil
       let session = githubOneStepWebSession
@@ -1706,9 +1709,6 @@ final class AccountService: ObservableObject {
       continuation.resume(returning: url)
       return
     }
-    guard let pending = pendingGithubOneStep else { return }
-    let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
-    guard items.first(where: { $0.name == "signIn" })?.value == pending.signInId else { return }
     Task { @MainActor in
       do {
         try await redeemGithubOneStep(callbackURL: url, pending: pending)
