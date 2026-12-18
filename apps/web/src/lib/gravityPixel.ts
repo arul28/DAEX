@@ -38,7 +38,7 @@ import {
   type GravityAttribution,
   type GravityClick,
 } from "../../../desktop/src/shared/gravityAttribution";
-import { isMarketingAnalyticsEnabled } from "./marketingAnalyticsBrowser";
+import { isMarketingAnalyticsEnabled, isMarketingVisitorVerified, onMarketingVisitorVerified } from "./marketingAnalyticsBrowser";
 
 /** DAEX's advertiser pixel (Gravity Events Manager). Public: it can only record page views. */
 export const GRAVITY_PIXEL_ID = "04ab3f30-e2fd-4e3b-9106-c07e9762f27f";
@@ -348,13 +348,28 @@ export function refreshGravityAttributionSoon(): () => void {
 /**
  * A click on a download button, as the Pixel's own `file_download` engagement event (the Pixel only
  * finds one itself on a link that ends in a file name, and the site's are `/download/<platform>`).
- * Sent only while the Pixel is loaded, which already means ad measurement is allowed.
+ * Like X's "Download", it waits for the site's check that the visitor is a person (clicks before it
+ * count once), and asks again whether ad measurement is allowed just before sending.
  */
-export function trackGravityDownload(cta: string): void {
+let downloadWaiting = false;
+
+function sendGravityDownload(cta: string): void {
   if (!gravityMeasurementAllowed()) return;
   try {
     window.gravityPixel?.track?.("file_download", { cta, file_name: cta });
   } catch {
     // The Pixel's own failure never breaks the click.
   }
+}
+
+export function trackGravityDownload(cta: string): void {
+  if (!gravityMeasurementAllowed()) return;
+  if (isMarketingVisitorVerified()) return sendGravityDownload(cta);
+  if (downloadWaiting) return;
+  downloadWaiting = true;
+  const off = onMarketingVisitorVerified(() => {
+    off();
+    downloadWaiting = false;
+    sendGravityDownload(cta);
+  });
 }
