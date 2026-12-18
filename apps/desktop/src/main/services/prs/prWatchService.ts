@@ -673,10 +673,15 @@ export function createPrWatchService(deps: PrWatchServiceDeps) {
         }
         inFlight.add(record.id);
         try {
-          // Another tick may have completed while this batch was refreshing.
+          // The batch's PR snapshot and watch cursor belong together. If a
+          // faster pass won, discard both and coalesce any forced refresh.
           const current = store.get(record.id);
           if (current && !current.stoppedAt && current.startedAt === record.startedAt) {
-            await runPass(current, prs, options.force === true, refreshedPrIds.has(current.prId));
+            if (current.state.passSeq === record.state.passSeq) {
+              await runPass(current, prs, options.force === true, refreshedPrIds.has(current.prId));
+            } else if (options.force) {
+              rerun.add(current.id);
+            }
           }
         } catch (error) {
           logger.warn("prs.watch_pass_failed", { watchId: record.id, error: getErrorMessage(error) });

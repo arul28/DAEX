@@ -2025,6 +2025,9 @@ describe("adeRpcServer", () => {
       { sessionId: "cli-foreign", laneId: "lane-2" },
     ].filter((row) => !args.laneId || row.laneId === args.laneId));
     (fixture.runtime.agentChatService as any).listCliChildSessions = listCliChildSessions;
+    const lastActivityAt = "2026-03-17T19:10:00.000Z";
+    const getByIds = vi.fn(() => [{ id: "cli-own", lastActivityAt }]);
+    (fixture.runtime.sessionService as any).getByIds = getByIds;
     const getChatTranscript = vi.fn(async () => ({ sessionId: "cli-own", entries: [], truncated: false, totalEntries: 0 }));
     (fixture.runtime.agentChatService as any).getChatTranscript = getChatTranscript;
     const handler = createAdeRpcRequestHandler({ runtime: fixture.runtime, serverVersion: "test" });
@@ -2037,7 +2040,8 @@ describe("adeRpcServer", () => {
     });
     expect(listed.isError).toBeUndefined();
     expect(listCliChildSessions).toHaveBeenCalledWith(expect.objectContaining({ laneId: "lane-1" }));
-    expect(listed.result).toEqual([{ sessionId: "cli-own", laneId: "lane-1" }]);
+    expect(getByIds).toHaveBeenCalledWith(["cli-own"]);
+    expect(listed.result).toEqual([{ sessionId: "cli-own", laneId: "lane-1", lastActivityAt }]);
 
     const deniedList = await callTool(handler, "run_ade_action", {
       domain: "chat",

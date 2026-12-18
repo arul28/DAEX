@@ -5848,17 +5848,17 @@ describe("prService.setChatWatch on a PR whose lane is on another machine", () =
         // Both batches captured the upgraded watch. The slower refresh must
         // see the faster batch's committed cursor when it enters the worker.
         const stale = service.chatWatchStore.getForPair("pr-77", "chat-1")!;
-        const slow = watcher.evaluate({ force: true });
+        const slow = watcher.evaluate();
         await refreshing.promise;
         await watcher.evaluate({ force: true });
-        delayed.resolve([pr]);
+        delayed.resolve([{ ...pr, headSha: "stale-head", mergeConflicts: true }]);
         await slow;
         expect(service.chatWatchStore.commitPass({
           watchId: stale.id, expectedStartedAt: stale.startedAt, expectedPassSeq: 0, state: stale.state,
         })).toBe(false);
         expect(watchLogger.warn).not.toHaveBeenCalled();
         expect(service.chatWatchStore.getForPair("pr-77", "chat-1")).toMatchObject({
-          stoppedAt: null, state: { remarkIds: ["issue:bot", "review:bot"] },
+          stoppedAt: null, state: { headSha: "head-77", remarkIds: ["issue:bot", "review:bot"] },
         });
         expect(messageSession).toHaveBeenCalledTimes(1);
         comment.updatedAt = new Date(Date.parse(posted) + 1000).toISOString();

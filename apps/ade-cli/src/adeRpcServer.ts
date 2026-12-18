@@ -9055,6 +9055,16 @@ async function runTool(args: {
     }
     await rememberCaptureActionResult(runtime, domain, action, result, session);
     if (transformScopedResult) result = transformScopedResult(result);
+    if (domain === "chat" && action === "listCliChildSessions" && Array.isArray(result)) {
+      // CLI child summaries omit the PTY's last output time. Fetch it in one
+      // batch after lane scoping so active children rank correctly in chat list.
+      const ids = result.flatMap((row) => isRecord(row) && typeof row.sessionId === "string" ? [row.sessionId] : []);
+      const activity = new Map(runtime.sessionService.getByIds(ids).map((row) => [row.id, row.lastActivityAt]));
+      result = result.map((row) => {
+        const lastActivityAt = isRecord(row) && typeof row.sessionId === "string" && activity.get(row.sessionId);
+        return lastActivityAt ? { ...row, lastActivityAt } : row;
+      });
+    }
     // Any model-driven caller, whatever its role (a CTO, a run, an outside AI
     // app on ADE MCP), reads the screen as text; a person's client keeps the grid.
     if (domain === "terminal" && action === "preview" && activityCaller(session) === "agent") result = agentTerminalPreview(result);

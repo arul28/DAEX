@@ -239,8 +239,9 @@ const OWN_MACHINE_FLAG_PRIMARIES: ReadonlySet<string> = new Set(["machines", "he
  * copy in this chat's work copy there.
  */
 const MACHINE_CLONE_PRIMARIES: ReadonlySet<string> = new Set(["chat", "shell", "apple", "android", "files"]);
+const CLOUD_LANE_PRIMARIES: ReadonlySet<string> = new Set(["chat", "lanes", "lane", "link"]);
 /** Where `--project` means "the project on that machine" (apple uses it for an Xcode project). */
-const MACHINE_PROJECT_ALIAS_PRIMARIES: ReadonlySet<string> = new Set(["chat", "lanes", "lane", "link", "shell", "terminal", "files"]);
+const MACHINE_PROJECT_ALIAS_PRIMARIES: ReadonlySet<string> = new Set([...CLOUD_LANE_PRIMARIES, "shell", "terminal", "files"]);
 /** Flags whose value is free text that may itself look like a flag. */
 export const FREE_TEXT_VALUE_FLAGS: ReadonlySet<string> = new Set(["--text", "--prompt", "--message", "--note", "--title", "--reason"]);
 
@@ -489,9 +490,9 @@ function targetAsTyped(parsed: ParsedCli): ParsedCli {
     // A one-off command that needs no code: no copy of it, no repository there.
     if (flag === "--no-code" && inline == null && workCopyVerb && primary === "shell") { scratch = true; continue; }
     // The size of a new ADE Cloud computer (`--machine cloud`); no chat or lane verb has a --size of its own.
-    if (flag === "--size" && MACHINE_PROJECT_ALIAS_PRIMARIES.has(primary)) { cloudSize = takeValue(); continue; }
+    if (flag === "--size" && CLOUD_LANE_PRIMARIES.has(primary)) { cloudSize = takeValue(); continue; }
     // Linux or a DAEX Cloud Mac for the new computer; without it, Linux (a saved Mac default is the app's, for a person's own picks).
-    if (flag === "--os" && MACHINE_PROJECT_ALIAS_PRIMARIES.has(primary)) { cloudOs = takeValue().toLowerCase(); continue; }
+    if (flag === "--os" && CLOUD_LANE_PRIMARIES.has(primary)) { cloudOs = takeValue().toLowerCase(); continue; }
     if (flag === "--code" && workCopyVerb) {
       const value = takeValue();
       const sync = workCopySyncFromCode(value);
@@ -2288,7 +2289,13 @@ async function executePlanOnAllMachines(
   const rows = results.flat();
   if (kind === "usageLimits") return { readAt: null, chat, accounts: rows, notes };
   if (kind === "inbox") return { items: rows };
-  return kind === "chats" ? { sessions: limitChatRows(rows, plan.chatListLimit) } : kind === "projects" ? { projects: rows } : { lanes: rows };
+  if (kind === "chats") {
+    if (plan.chatListLimit === undefined) return { sessions: rows };
+    // A machine that failed to answer is a diagnostic, never a chat slot.
+    const sessions = limitChatRows(rows.filter((row) => !row.unavailable), plan.chatListLimit);
+    return { sessions: [...sessions, ...rows.filter((row) => row.unavailable)] };
+  }
+  return kind === "projects" ? { projects: rows } : { lanes: rows };
 }
 
 /**
