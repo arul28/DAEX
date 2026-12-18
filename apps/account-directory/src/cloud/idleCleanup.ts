@@ -716,8 +716,8 @@ async function claimDelete(env: CloudEnv, fresh: Fresh, now: number): Promise<bo
       and (last_active_at is null or last_active_at <= idle_claimed_at)
       and backup_rest_at is not null and backup_report_state = 'current'
       and not ${bookedWakeOf("cloud_computers", now)}
-      and exists (select 1 from cloud_accounts a where a.user_id = cloud_computers.user_id and a.deleted_at is null and a.hours_restored_at is ?)
-  `).bind(now, computer.instance_id, now, now - CLAIM_STALE_MS, computer.last_awake_at ?? null, computer.idle_kept_at ?? null, account.hours_restored_at ?? null).run();
+      and exists (select 1 from cloud_accounts a where a.user_id = cloud_computers.user_id and a.deleted_at is null and a.hours_restored_at is ? and a.plan = ? and a.comp_plan is ?)
+  `).bind(now, computer.instance_id, now, now - CLAIM_STALE_MS, computer.last_awake_at ?? null, computer.idle_kept_at ?? null, account.hours_restored_at ?? null, account.plan, account.comp_plan ?? null).run();
   return (claimed.meta?.changes ?? 0) === 1;
 }
 

@@ -10,7 +10,7 @@ import { accountEmail, sendCloudEmail } from "./email";
 import { json } from "./http";
 import { cloudReturnPageHtml } from "./returnPage";
 import { checkPlanCleanupPick, planCleanupFor, planCleanupTargetOf, recordPlanCleanupPick, waitingPlanOf, warnPlanCleanupAhead } from "./planCleanup";
-import { CLOUD_PLANS, type CloudPaidPlanId } from "./plans";
+import { CLOUD_PLANS, PAID_PLAN_RANK, type CloudPaidPlanId } from "./plans";
 import { reportGravityConversion } from "./gravityAdvertiser";
 import { ownerLogStatement } from "./settings";
 import {
@@ -262,12 +262,14 @@ export async function createCheckoutUrl(
     throw new CloudBillingError("plan_test", "This account is acting as another plan for a test. Reset the test before changing plans.", 409);
   }
   if (account.plan === "paid") {
-    // A stacked `--force` gift on top of an active Stripe subscription: avoid misleading in-place tier math/proration.
-    if (isCompAccount(account)) {
-      throw new CloudBillingError("already_paid", "Use Manage billing to change your subscription.", 409);
-    }
     // A build that knows one paid plan names none: it only ever buys, never switches.
     if (!requested) throw new CloudBillingError("already_paid", "You already have a paid plan.", 409);
+    // A stacked `--force` gift on an active Stripe sub: upgrading above the gift works normally;
+    // selecting the gifted tier or lower would misrepresent a Stripe upgrade as a downgrade.
+    const activeComp = compPlanOf(account);
+    if (activeComp && PAID_PLAN_RANK[plan] <= PAID_PLAN_RANK[activeComp]) {
+      throw new CloudBillingError("already_paid", "Your current plan already includes this tier. Cancel your subscription in Manage billing if you'd like to switch.", 409);
+    }
     const current = paidPlanOf(account);
     const pending = account.paid_plan_next;
     if (current === plan && pending == null) throw new CloudBillingError("already_paid", "You're already on that plan.", 409);

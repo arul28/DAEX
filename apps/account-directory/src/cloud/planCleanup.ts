@@ -19,7 +19,6 @@ import { CLOUD_PLANS, cloudSizeFor, isMeteredStatus, tierOf } from "./plans";
 import { CloudProviderError, type CloudProvider } from "./provider";
 import {
   boughtPlanIdOf,
-  compPlanOf,
   hasAccountTest,
   isCompAccount,
   countedDiskGb,
@@ -114,9 +113,7 @@ export type PlanCleanupChoice = CloudPlanCleanupPick & { planId: CloudPlanId; at
 export function cleanupPlanOf(account: Pick<AccountRow, "plan" | "paid_plan" | "stripe_status" | "comp_plan" | "test_plan" | "test_computers" | "test_hours_milli">): CloudPlanId | null {
   // An account test (`ownerAccounts.ts`) sets its own limits; the cleanup and its emails wait for it to end.
   if (hasAccountTest(account)) return null;
-  const comp = compPlanOf(account);
-  if (comp) return comp;
-  if (account.plan === "paid" && account.stripe_status === "past_due") return null;
+  if (!isCompAccount(account) && account.plan === "paid" && account.stripe_status === "past_due") return null;
   return boughtPlanIdOf(account);
 }
 

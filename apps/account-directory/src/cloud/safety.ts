@@ -266,9 +266,15 @@ export async function blockAccount(env: CloudEnv, provider: CloudProvider | null
   // and the block sent again only retries the cancel.
   let cancelled = 0;
   let billingFailure: unknown = null;
+  let compFailure: unknown = null;
   if (account) {
-    // End any owner-gifted plan immediately on block and roll non-Stripe accounts back to Free credits.
-    await applyCloudCompChange(env, userId, { compPlan: null }, now);
+    // End any owner-gifted plan and cancel any Stripe subscription independently so one failure never blocks the other or the block report.
+    try {
+      await applyCloudCompChange(env, userId, { compPlan: null }, now);
+    } catch (error) {
+      compFailure = error;
+      reportCloudFailure("cloud.block_comp_clear_failed", { userId, message: error instanceof Error ? error.message : "unknown" });
+    }
     try {
       cancelled = await cancelAccountSubscription(env, account, now, "blocked_account");
     } catch (error) {
@@ -277,10 +283,11 @@ export async function blockAccount(env: CloudEnv, provider: CloudProvider | null
   }
   const subscriptionCancelled = cancelled > 0;
   if (!alreadyBlocked) {
-    await reportCloudAbuse(env, "account_blocked", userId, { reason, computers: computers.length, stopped, failed, subscriptionCancelled, billingFailed: billingFailure != null }, now);
+    await reportCloudAbuse(env, "account_blocked", userId, { reason, computers: computers.length, stopped, failed, subscriptionCancelled, billingFailed: billingFailure != null || compFailure != null }, now);
     captureCloudSafety(env, waitUntil, userId, "blocked", "block", now);
   }
   if (billingFailure) throw billingFailure;
+  if (compFailure) throw compFailure;
   return { computers: computers.length, stopped, failed, subscriptionCancelled, alreadyBlocked };
 }
 

@@ -554,14 +554,14 @@ export async function runDailyCostReport(env: CloudEnv, day: string): Promise<vo
   const alarms: string[] = [];
   for (const row of month) {
     const activeComp = compByUser.get(row.user_id) ?? null;
-    const endedComp = !activeComp && compThisMonth.has(row.user_id) && row.income === 0 && isPaidPlanId(row.plan_id) ? row.plan_id : null;
+    const endedComp = !activeComp && compThisMonth.has(row.user_id) && isPaidPlanId(row.plan_id) ? row.plan_id : null;
     const compPlan = activeComp ?? endedComp;
     if (compPlan) {
       compUsersInMonth.add(row.user_id);
       compMonthCost += row.cost;
       compMonthIncome += row.income;
-      // Gifted plans intentionally bring in $0 (or stacked Stripe income); only alarm if monthly cost exceeds the gifted plan's list price.
-      if (row.cost > CLOUD_PLANS[compPlan].priceUsd * 1_000_000) {
+      // Gifted plans intentionally bring in $0 (or partial Stripe income if upgraded/stacked mid-month); only alarm past the gifted plan's list price (or Stripe income).
+      if (row.cost > Math.max(CLOUD_PLANS[compPlan].priceUsd * 1_000_000, row.income)) {
         alarms.push(`Gifted account ${row.user_id} (${compPlan}) cost ${usd(row.cost)} this month, past ${compPlan}'s $${CLOUD_PLANS[compPlan].priceUsd} price.`);
       }
     } else if (row.plan_id !== "free" && row.cost > row.income) {

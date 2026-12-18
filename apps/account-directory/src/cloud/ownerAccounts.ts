@@ -441,8 +441,8 @@ export async function handleOwnerAccount(env: CloudEnv, body: Record<string, unk
     }
     bonusCredits = rawBonusCredits;
   }
-  if (compChoice !== undefined && (reset || Object.keys(change).length > 0)) {
-    return fail("bad_request", "Change a gifted plan on its own, not alongside test fields.", 400);
+  if ((compChoice !== undefined || bonusCredits !== undefined) && (reset || Object.keys(change).length > 0)) {
+    return fail("bad_request", "Change a gifted plan or bonus credits on its own, not alongside test fields.", 400);
   }
 
   // A userId must name an account ADE Cloud knows (a typo makes no row); an
@@ -469,6 +469,8 @@ export async function handleOwnerAccount(env: CloudEnv, body: Record<string, unk
   }
   if (bonusCredits !== undefined) {
     await applyOwnerBonus(env, account, { bonusCredits, note, sendEmail }, now, waitUntil);
+    // Reload so any test-plan check in the same request sees the updated earned balance.
+    account = await loadAccount(env, who.userId, now);
     mutated = true;
   }
 
@@ -486,7 +488,7 @@ export async function handleOwnerAccount(env: CloudEnv, body: Record<string, unk
   if (reset) {
     statements.push(env.DB.prepare(`update cloud_accounts set test_plan = null, test_computers = null, test_hours_milli = null,
       test_until = null, test_note = null, updated_at = ? where user_id = ?`).bind(now, who.userId));
-  } else if (Object.keys(change).length || (note && hasAccountTest(account))) {
+  } else if (Object.keys(change).length || (note && compChoice === undefined && bonusCredits === undefined && hasAccountTest(account))) {
     const next = {
       plan: change.plan !== undefined ? change.plan : account.test_plan ?? null,
       computers: change.computers !== undefined ? change.computers : account.test_computers ?? null,
@@ -576,6 +578,7 @@ async function applyOwnerComp(
       )
     : await applyCloudCompChange(env, userId, { compPlan: null }, now, { action: "account_comp_ended", detail: note ? { note } : {} });
   if (result.conflict) return fail("conflict", result.conflict, 409);
+  if (result.retryExhausted) return fail("conflict", "That account changed while updating its gifted plan. Try again.", 409);
   if (!result.applied) return { applied: false, account };
 
   const after = result.after;
@@ -657,16 +660,20 @@ export async function handleOwnerComps(env: GravityEnv): Promise<Response> {
       select * from cloud_accounts
       where deleted_at is null and ${COMP_PLAN_SQL}
       order by coalesce(comp_granted_at, updated_at) desc limit ?
-    `).bind(LIST_LIMIT).all<AccountRow>(),
+    `).bind(LIST_LIMIT + 1).all<AccountRow>(),
     env.DB.prepare(`
       select * from cloud_accounts
       where deleted_at is null and (test_plan is not null or test_computers is not null or test_hours_milli is not null)
       order by coalesce(test_until, updated_at) asc limit ?
-    `).bind(LIST_LIMIT).all<AccountRow>(),
+    `).bind(LIST_LIMIT + 1).all<AccountRow>(),
     pricingV3Mode(env),
   ]);
-  const compList = compRows.results ?? [];
-  const testList = testRows.results ?? [];
+  const allComps = compRows.results ?? [];
+  const allTests = testRows.results ?? [];
+  const compsTruncated = allComps.length > LIST_LIMIT;
+  const testsTruncated = allTests.length > LIST_LIMIT;
+  const compList = compsTruncated ? allComps.slice(0, LIST_LIMIT) : allComps;
+  const testList = testsTruncated ? allTests.slice(0, LIST_LIMIT) : allTests;
   const testerIds = new Set<string>();
   if (v3Mode === "testers") {
     const ids = Array.from(new Set([...compList.map((r) => r.user_id), ...testList.filter((r) => r.test_hours_milli != null).map((r) => r.user_id)]));
@@ -706,7 +713,7 @@ export async function handleOwnerComps(env: GravityEnv): Promise<Response> {
       note: row.test_note ?? null,
     };
   });
-  return json({ ok: true, comps, tests });
+  return json({ ok: true, comps, tests, ...(compsTruncated ? { compsTruncated: true } : {}), ...(testsTruncated ? { testsTruncated: true } : {}) });
 }
 
 /** `POST /cloud/owner/settings`. The owner token was checked before this runs (`safety.ts`). */

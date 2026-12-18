@@ -101,6 +101,7 @@ import {
   reportCloudFailure,
   statusChangeStatements,
   statusGuard,
+  stripeRules,
   type CloudEnv,
   type ComputerRow,
 } from "./store";
@@ -3051,7 +3052,15 @@ async function stoppedLaunchSentence(env: CloudEnv, userId: string, reason: stri
   // The way out the out-of-credits refusal names for this account (`outOfHours` in routes.ts).
   const account = await loadAccount(env, userId, now);
   const currentPlan = boughtPlanIdOf(account);
-  if (currentPlan !== "free") return CLOUD_LAUNCH_OUT_OF_CREDITS + CLOUD_LAUNCH_OUT_OF_CREDITS_WAY_OUT[currentPlan === "max" ? "credits_top" : "credits"];
+  if (currentPlan !== "free") {
+    const canUseExtra = Boolean(account.stripe_subscription_id) && stripeRules(account) === "paid";
+    if (canUseExtra) {
+      return CLOUD_LAUNCH_OUT_OF_CREDITS + CLOUD_LAUNCH_OUT_OF_CREDITS_WAY_OUT[currentPlan === "max" ? "credits_top" : "credits"];
+    }
+    return currentPlan === "max"
+      ? `${CLOUD_LAUNCH_OUT_OF_CREDITS} Your credits renew automatically next period, or choose a plan in Settings › DAEX Cloud.`
+      : `${CLOUD_LAUNCH_OUT_OF_CREDITS} Upgrade your plan in Settings › DAEX Cloud, or wait for your credits to renew.`;
+  }
   if (account.free_github_hold != null) {
     const held = await freePlanGithubOf(env, account).catch(() => null);
     if (held && held.state !== "ok") return `${CLOUD_LAUNCH_OUT_OF_CREDITS} ${held.sentence}`;

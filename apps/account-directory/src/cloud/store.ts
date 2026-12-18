@@ -2026,24 +2026,56 @@ type FreshPeriodOptions = {
     extras: ReadonlyArray<[keyof AccountRow, unknown]>;
     restoreSamePeriodUsedMilli?: number;
     expiredBy?: number;
+    requireNotBlocked?: boolean;
+    ownerLog?: CloudCompOwnerLog;
   };
 };
 
+/** Guarded `cloud_owner_log` insert that commits iff the enclosing CAS guard matches the live row. */
+function guardedOwnerLogStatement(
+  env: CloudEnv,
+  userId: string,
+  now: number,
+  ownerLog: CloudCompOwnerLog,
+  guard: { sql: string; binds: Array<string | number | null> },
+): D1PreparedStatement {
+  return env.DB.prepare(`
+    insert into cloud_owner_log (at, action, user_id, detail)
+    select ?, ?, ?, ? where exists (select 1 from cloud_accounts where ${guard.sql})
+  `).bind(now, ownerLog.action, userId, JSON.stringify(ownerLog.detail), ...guard.binds);
+}
+
 /** Optimistic CAS guard shared by period resets, Stripe plan changes, and comp changes. */
-function planChangeCasGuard(account: AccountRow, expiredBy?: number): { sql: string; binds: Array<string | number | null> } {
-  const baseSql = "user_id = ? and period_start = ? and plan = ? and coalesce(stripe_status, '') = ? and coalesce(stripe_subscription_id, '') = ? and coalesce(comp_plan, '') = ?";
-  const baseBinds: Array<string | number | null> = [
+function planChangeCasGuard(
+  account: AccountRow,
+  options?: { expiredBy?: number; requireNotBlocked?: boolean },
+): { sql: string; binds: Array<string | number | null> } {
+  const parts = [
+    "user_id = ?",
+    "period_start = ?",
+    "plan = ?",
+    "paid_plan = ?",
+    "coalesce(stripe_status, '') = ?",
+    "coalesce(stripe_subscription_id, '') = ?",
+    "coalesce(comp_plan, '') = ?",
+  ];
+  const binds: Array<string | number | null> = [
     account.user_id,
     account.period_start,
     account.plan,
+    account.paid_plan,
     account.stripe_status ?? "",
     account.stripe_subscription_id ?? "",
     account.comp_plan ?? "",
   ];
-  if (expiredBy !== undefined) {
-    return { sql: `${baseSql} and comp_until is not null and comp_until <= ?`, binds: [...baseBinds, expiredBy] };
+  if (options?.expiredBy !== undefined) {
+    parts.push("comp_until is not null and comp_until <= ?");
+    binds.push(options.expiredBy);
   }
-  return { sql: baseSql, binds: baseBinds };
+  if (options?.requireNotBlocked) {
+    parts.push("not exists (select 1 from cloud_blocks where user_id = cloud_accounts.user_id)");
+  }
+  return { sql: parts.join(" and "), binds };
 }
 
 async function startFreshPeriod(
@@ -2061,7 +2093,7 @@ async function startFreshPeriod(
   // another request changed `period_start`, `plan`, `stripe_status`,
   // `stripe_subscription_id`, or `comp_plan`, zero settlements, earned draws, or resets commit.
   const cas = planGuard
-    ? planChangeCasGuard(account, planGuard.expiredBy)
+    ? planChangeCasGuard(account, { expiredBy: planGuard.expiredBy, requireNotBlocked: planGuard.requireNotBlocked })
     : { sql: "user_id = ? and period_start = ? and coalesce(comp_plan, '') = ?", binds: [account.user_id, account.period_start, account.comp_plan ?? ""] as Array<string | number | null> };
   const accountGuardSql = cas.sql;
   const accountGuardBinds = cas.binds;
@@ -2130,6 +2162,9 @@ async function startFreshPeriod(
   const usedValue = planGuard?.restoreSamePeriodUsedMilli ?? 0;
   const resetWhereSql = planGuard || options.heldToPeriod ? accountGuardSql : "user_id = ?";
   const resetWhereBinds = planGuard || options.heldToPeriod ? accountGuardBinds : [account.user_id];
+  if (planGuard?.ownerLog) {
+    statements.push(guardedOwnerLogStatement(env, account.user_id, now, planGuard.ownerLog, cas));
+  }
   const startStmtIndex = statements.length;
   statements.push(env.DB.prepare(`
     update cloud_accounts set plan = ?, included_milli = ${included},
@@ -2232,7 +2267,7 @@ function planTransition(
   state: { nextPlan: "free" | "paid"; nextPaidPlan: CloudPaidPlanId; nextComp: CloudPaidPlanId | null; wasPastDue: boolean; isPastDue: boolean; now: number },
 ): PlanTransition | null {
   const { nextPlan, nextPaidPlan, nextComp, wasPastDue, isPastDue, now } = state;
-  const effectivePaid = nextComp ?? nextPaidPlan;
+  const effectivePaid: CloudPaidPlanId = nextComp && PAID_PLAN_RANK[nextComp] > PAID_PLAN_RANK[nextPaidPlan] ? nextComp : nextPaidPlan;
   const paidIncluded = CLOUD_PLANS[effectivePaid].includedMilli;
   const free = freePeriodFor(now);
   if (!wasPastDue && isPastDue && account.plan === "paid") {
@@ -2242,6 +2277,10 @@ function planTransition(
   }
   if (wasPastDue && !isPastDue && nextPlan === "paid") {
     const stashEnd = account.past_due_period_end;
+    // If a gift kept the period open through `past_due` (so no stash was written) and Stripe recovers the same period, keep its usage.
+    if (stashEnd == null && (change.periodStart === undefined || change.periodStart === account.period_start)) {
+      return null;
+    }
     const end = change.periodEnd ?? stashEnd ?? free.end;
     return stashEnd != null && stashEnd > now && end === stashEnd
       // The same period comes back with the hours it had when the payment failed (an upgrade
@@ -2404,7 +2443,7 @@ export async function applyCloudCompChange(
   change: CloudCompChange,
   now = Date.now(),
   ownerLog?: CloudCompOwnerLog,
-): Promise<{ before: AccountRow; after: AccountRow; applied: boolean; conflict?: string }> {
+): Promise<{ before: AccountRow; after: AccountRow; applied: boolean; conflict?: string; retryExhausted?: boolean }> {
   for (let attempt = 0; attempt < 3; attempt += 1) {
     const account = await loadAccount(env, userId, now);
     const prevComp = compPlanOf(account);
@@ -2412,6 +2451,7 @@ export async function applyCloudCompChange(
     const extras: Array<[keyof AccountRow, unknown]> = [];
     let freshPeriod: FreshPeriod | null = null;
     let expiredBy: number | undefined;
+    let requireNotBlocked = false;
 
     if (change.compPlan == null) {
       if (prevComp == null) return { before: account, after: account, applied: false };
@@ -2427,10 +2467,17 @@ export async function applyCloudCompChange(
         extras.push(["extra_reported_milli", 0], ["extra_owed_milli", 0]);
         freshPeriod = { plan: account.plan, start: free.start, end: free.end, included: "free" };
       } else {
-        extras.push(["included_milli", CLOUD_PLANS[paidPlanOf(account)].includedMilli]);
+        // Preserve usage already covered by the gift so extra-hours metering never retroactively bills gift-covered time.
+        const liveUsed = liveUsedMilli(account, await listComputers(env, userId), now) + await unsettledPhoneMilli(env, account, now);
+        const stripeIncluded = CLOUD_PLANS[paidPlanOf(account)].includedMilli;
+        extras.push(["included_milli", Math.max(stripeIncluded, Math.min(account.included_milli, liveUsed))]);
       }
     } else {
       const nextComp = change.compPlan;
+      requireNotBlocked = true;
+      if (await env.DB.prepare("select 1 as one from cloud_blocks where user_id = ? limit 1").bind(userId).first()) {
+        return { before: account, after: account, applied: false, conflict: "This account is blocked." };
+      }
       // Re-checked inside the CAS loop (including retries) so a concurrent Checkout completion can never bypass the Stripe guard.
       if (account.plan === "paid" && account.stripe_subscription_id != null) {
         const stripePlan = paidPlanOf(account);
@@ -2484,32 +2531,31 @@ export async function applyCloudCompChange(
     let after = account;
     if (freshPeriod) {
       const started = await startFreshPeriod(env, account, freshPeriod, now, [], {
-        planChangeGuard: { extras, expiredBy },
+        planChangeGuard: { extras, expiredBy, requireNotBlocked, ownerLog },
       });
       applied = started.applied;
       after = started.account;
     } else {
       const sets = extras.map(([column]) => `${column} = ?`).join(", ");
-      const guard = planChangeCasGuard(account, expiredBy);
-      const updated = await env.DB.prepare(`update cloud_accounts set ${sets}, updated_at = ? where ${guard.sql}`)
-        .bind(...extras.map(([, value]) => value), now, ...guard.binds).run();
-      applied = (updated.meta?.changes ?? 0) > 0;
+      const guard = planChangeCasGuard(account, { expiredBy, requireNotBlocked });
+      const updateStmt = env.DB.prepare(`update cloud_accounts set ${sets}, updated_at = ? where ${guard.sql}`)
+        .bind(...extras.map(([, value]) => value), now, ...guard.binds);
+      if (ownerLog) {
+        const results = await env.DB.batch([guardedOwnerLogStatement(env, userId, now, ownerLog, guard), updateStmt]);
+        applied = (results[1]?.meta?.changes ?? 0) > 0;
+      } else {
+        const updated = await updateStmt.run();
+        applied = (updated.meta?.changes ?? 0) > 0;
+      }
       if (applied || attempt === 2) {
         after = (await env.DB.prepare("select * from cloud_accounts where user_id = ?").bind(userId).first<AccountRow>()) ?? account;
       }
     }
     if (!applied && attempt < 2) continue;
-    if (applied) {
-      await env.DB.batch([
-        diskDayStatement(env, after, now),
-        ...(ownerLog
-          ? [env.DB.prepare("insert into cloud_owner_log (at, action, user_id, detail) values (?, ?, ?, ?)").bind(now, ownerLog.action, userId, JSON.stringify(ownerLog.detail))]
-          : []),
-      ]);
-    }
-    return { before: account, after, applied };
+    if (applied) await diskDayStatement(env, after, now).run();
+    return { before: account, after, applied, ...(!applied ? { retryExhausted: true } : {}) };
   }
   const latest = await loadAccount(env, userId, now);
-  return { before: latest, after: latest, applied: false };
+  return { before: latest, after: latest, applied: false, retryExhausted: true };
 }
 

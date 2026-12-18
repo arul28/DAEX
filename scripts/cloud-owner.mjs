@@ -286,7 +286,7 @@ switch (command) {
     if (!comps.length) {
       console.log("No active gifted accounts.");
     } else {
-      console.log(`Gifted accounts (${comps.length}):`);
+      console.log(`Gifted accounts (${comps.length}${result.compsTruncated ? "+; showing first 200" : ""}):`);
       console.table(comps.map((row) => ({
         user: row.userId,
         plan: row.plan,
@@ -298,7 +298,7 @@ switch (command) {
       })));
     }
     if (tests.length) {
-      console.log(`\nActive act-as / limits tests (${tests.length}):`);
+      console.log(`\nActive act-as / limits tests (${tests.length}${result.testsTruncated ? "+; showing first 200" : ""}):`);
       console.table(tests.map((row) => ({
         user: row.userId,
         real: row.compPlan ? `${row.compPlan} (gifted)` : row.stripePlan,
