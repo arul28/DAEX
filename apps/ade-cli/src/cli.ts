@@ -761,6 +761,7 @@ import {
   formatExpoSkillsText,
   shapeAppleLeaseAnswer,
   xcodeGenNote,
+  WATCH_CARD_NOT_POSTED,
 } from "./cliAppleFormat";
 import {
   applePlanHelpText,
@@ -4172,6 +4173,7 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
     $ daex apple launch --here                   Use this Mac once without changing the chat default
     $ daex apple run --on my-iphone              Build and install directly (--on <UDID> to choose)
     $ daex expo preview --phone                  Publish an Expo Go relay for DAEX Mobile
+    $ daex apple launch --watch-on-phone         Also post a card that streams this simulator to DAEX Mobile
 
   Cloud iPhone tools (check apple status --machine cloud, repeat --slot <name> when used)
     $ daex apple extend --minutes 5 --machine cloud
@@ -19588,6 +19590,7 @@ function buildIosSimulatorPlan(
         "--expo-go": "expoGo", "--build": "build", "--dev-build": "build", "--install": "install", "--reinstall": "reinstall",
         "--phone": "phone", "--physical": "phone", "--on-phone": "phone",
         "--open-drawer": "openDrawer", "--drawer": "openDrawer", "--force": "force", "-f": "force", "--here": "here",
+        "--watch-on-phone": "watchOnPhone",
       },
     }, "one");
     if (strict.values.path && strict.positional) {
@@ -19599,6 +19602,9 @@ function buildIosSimulatorPlan(
     const build = strict.flags.build === true;
     if (expoGo && build) throw new CliUsageError("apple expo: pass --expo-go or --build, not both.");
     const phone = strict.flags.phone === true;
+    if (phone && strict.flags.watchOnPhone === true) {
+      throw new CliUsageError("expo preview: --watch-on-phone streams this Mac's simulator, so it can't be combined with --phone.");
+    }
     if (phone && process.platform !== "darwin" && !targetMachine) {
       if (build || strict.flags.install) {
         throw new CliUsageError("Install dependencies first. Phone-only Metro previews require an Expo Go compatible project.");
@@ -19642,6 +19648,7 @@ function buildIosSimulatorPlan(
           ...(strict.flags.install ? { install: true } : {}),
           ...(strict.flags.reinstall ? { reinstall: true } : {}),
           ...(strict.flags.openDrawer ? { openDrawer: true } : {}),
+          ...(strict.flags.watchOnPhone ? { watchOnPhone: true } : {}),
           ...(strict.flags.force ? { force: true } : {}),
           // Publish Metro on the relay for DAEX Mobile only when asked; a simulator preview stays local.
           ...(phone ? { physicalPreview: true } : {}),
@@ -19802,6 +19809,8 @@ function buildIosSimulatorPlan(
     // opened it unless told to keep it in the background.
     const foreground = readFlag(args, ["--foreground", "--open-simulator"]);
     const openDrawer = readFlag(args, ["--open-drawer", "--drawer"]);
+    // The plan's "Stream to DAEX Mobile": post a card that opens this simulator on the phone.
+    const watchOnPhone = readFlag(args, ["--watch-on-phone"]);
     const follow = readFlag(args, ["--follow"]);
     // Takeover of another chat's simulator session. The service validates the
     // new device/target before it evicts the owner, so this is the documented
@@ -19823,6 +19832,7 @@ function buildIosSimulatorPlan(
       mode: readValue(args, ["--mode"]) ?? "live",
       keepSimulatorInBackground: !foreground,
       ...(openDrawer ? { openDrawer: true } : {}),
+      ...(watchOnPhone ? { watchOnPhone: true } : {}),
       ...(force ? { force: true } : {}),
     };
     const minTimeoutMs = longRunningLocalRuntimeActionTimeoutMs(
@@ -45111,6 +45121,7 @@ function formatIosSimLaunch(value: unknown): string {
   }
   const generated = xcodeGenNote(session.generatedXcodeProjects);
   if (generated) lines.push(generated);
+  if (session.chatCardPosted === false) lines.push(WATCH_CARD_NOT_POSTED);
   return lines.join("\n");
 }
 

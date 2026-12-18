@@ -168,7 +168,7 @@ export type AdeCardPayload = {
 
 /**
  * What an `apple_phone_link` card opens on the phone. An install link carries
- * its https URL (Safari). An Expo Go preview never does: its link carries its
+ * its https URL (Safari). A simulator card opens the chat's live simulator. An Expo Go preview never does: its link carries its
  * own access token, so the phone fetches it for `laneId` with the
  * controller-only `apple.previewLink`, as the lane's mobile tools do.
  */
@@ -180,7 +180,12 @@ export type AdeCardPhoneLink =
     expiresAt?: string | null;
     /** The sync device id of the computer running the preview: the phone asks it (`machine:<id>`), not the chat's computer. */
     machineDeviceId?: string | null;
-  };
+  }
+  /**
+   * The app runs on the lane's simulator: the phone opens the chat's live
+   * simulator tool (stream and touch), nothing installs. No expiry.
+   */
+  | { kind: "simulator"; laneId: string };
 
 /** A `tool_handoff` card's hold (`./types/toolHolds.ts`), flat so every client decodes it without that module. */
 export type AdeCardToolHold = {

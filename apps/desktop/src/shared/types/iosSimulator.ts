@@ -503,6 +503,12 @@ export type IosSimulatorLaunchArgs = {
    */
   openDrawer?: boolean | null;
   /**
+   * After a successful start, post a "Watch on this iPhone" card in the
+   * calling chat: DAEX Mobile opens the chat's live simulator from it (the
+   * plan's "Stream to DAEX Mobile" pick).
+   */
+  watchOnPhone?: boolean | null;
+  /**
    * With `appBundlePath`: skip `simctl install` when the device already has
    * this exact build (same bundle id, version and build number). Expo Go uses
    * it so a warm preview starts in seconds.
@@ -588,6 +594,12 @@ export type AppleExpoPreviewArgs = {
    * this computer and nothing is reachable from the internet.
    */
   physicalPreview?: boolean | null;
+  /**
+   * After a successful start, post a "Watch on this iPhone" card in the
+   * calling chat: DAEX Mobile opens the chat's live simulator from it (the
+   * plan's "Stream to DAEX Mobile" pick).
+   */
+  watchOnPhone?: boolean | null;
   agentCaller?: boolean | null;
 };
 

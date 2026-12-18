@@ -15,6 +15,7 @@ import {
   LinkSimple,
   Plugs,
   Question,
+  Screencast,
   SpinnerGap,
   Warning,
 } from "@phosphor-icons/react";
@@ -41,7 +42,7 @@ import { MachineAvatar, machineFormFactor } from "../remoteTargets/MachineIdenti
 import { CloudLogo } from "../remoteTargets/cloudBrand";
 import "./applePlanCard.css";
 
-type TileKind = "mac" | "cloud" | "flight" | "link" | "expo" | "phone" | "shot" | "setup";
+type TileKind = "mac" | "cloud" | "flight" | "link" | "expo" | "phone" | "shot" | "setup" | "watch";
 
 function tileKind(option: ApplePlanCardOption): TileKind {
   const id = option.id;
@@ -53,6 +54,7 @@ function tileKind(option: ApplePlanCardOption): TileKind {
   if (id.startsWith("share-static-proof")) return "shot";
   if (id === "check-again" || id === "connect-asc" || id.startsWith("fix-")) return "setup";
   if (id.startsWith("expo-go")) return "expo";
+  if (id === "watch-in-mobile") return "watch";
   return id === "physical-iphone" || id.startsWith("physical-iphone:") ? "phone" : "mac";
 }
 
@@ -101,6 +103,7 @@ function OptionTile({ option }: { option: ApplePlanCardOption }) {
     phone: <DeviceMobile size={19} weight="fill" />,
     shot: <Camera size={18} weight="fill" />,
     setup: <Plugs size={18} weight="fill" />,
+    watch: <Screencast size={19} weight="fill" />,
   }[kind];
   return <span className="ade-apple-plan-tile" data-kind={kind} aria-hidden>{glyph}</span>;
 }
@@ -244,6 +247,7 @@ function actionLabel(option: ApplePlanCardOption, paid: boolean, intent: string)
         : kind === "expo" ? "Open in Expo Go"
           : kind === "shot" ? "Make screenshots"
             : kind === "phone" ? "Install on my iPhone"
+            : kind === "watch" ? "Stream to my iPhone"
               // A wakeable cloud Mac shares the cloud tile; only the cloud iPhone is named so.
               : option.id === "cloud-iphone" && intent === "preview" ? `Open on ${BRAND.CLOUD_NAME} iPhone`
               // Paid: the price takes the place's room, so the button stays one line.

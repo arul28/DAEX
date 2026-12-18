@@ -4,7 +4,8 @@ import UIKit
 // "Open on this iPhone": the card a computer posts into the chat when an agent
 // finishes an install link or a phone Expo preview (`ade_card`, variant
 // `apple_phone_link`, `AdeCardPhoneLink` in `shared/adeCard.ts`). An install
-// link opens in Safari; an Expo preview opens in Expo Go. One tap.
+// link opens in Safari; an Expo preview opens in Expo Go; an app on the
+// Mac's simulator opens the chat's live simulator tool. One tap.
 
 /// What the card opens. An install link carries its https URL. An Expo
 /// preview carries only its lane: the exp:// link holds an access token, so it
@@ -13,6 +14,8 @@ struct WorkApplePhoneLink: Hashable {
   enum Target: Hashable {
     case installLink(URL)
     case expoGo(laneId: String)
+    /// The app runs on the lane's simulator: open the chat's live stream.
+    case simulator(laneId: String)
   }
 
   let target: Target
@@ -24,6 +27,7 @@ struct WorkApplePhoneLink: Hashable {
   static let variant = "apple_phone_link"
 
   var isExpoGo: Bool { if case .expoGo = target { return true } else { return false } }
+  var isSimulator: Bool { if case .simulator = target { return true } else { return false } }
 
   init?(kind: String?, url: String?, laneId: String?, expiresAt: String?, machineDeviceId: String? = nil) {
     switch kind {
@@ -37,6 +41,9 @@ struct WorkApplePhoneLink: Hashable {
     case "expo_go":
       guard let lane = laneId?.trimmingCharacters(in: .whitespacesAndNewlines), !lane.isEmpty else { return nil }
       target = .expoGo(laneId: lane)
+    case "simulator":
+      guard let lane = laneId?.trimmingCharacters(in: .whitespacesAndNewlines), !lane.isEmpty else { return nil }
+      target = .simulator(laneId: lane)
     default:
       return nil
     }
@@ -62,6 +69,8 @@ struct WorkApplePhoneLinkCard: View {
   let link: WorkApplePhoneLink
   /// The chat it sits in, so an Expo tap asks the chat's own computer.
   var sessionId: String? = nil
+  /// Opens a lane's simulator live in this chat; nil where the chat has no tools.
+  @Environment(\.workWatchSimulator) private var watchSimulator
 
   @State private var opening = false
   /// Why the last tap didn't open, in plain words.
@@ -87,7 +96,7 @@ struct WorkApplePhoneLinkCard: View {
       HStack(alignment: .center, spacing: 12) {
         // The same tile the plan card drew for this choice.
         WorkApplePlanTile(option: WorkApplePlanOption(
-          id: link.isExpoGo ? "expo-go" : "appdrop",
+          id: link.isSimulator ? "watch-in-mobile" : link.isExpoGo ? "expo-go" : "appdrop",
           label: "", subtitle: "", costKind: "free", costBadge: "",
           recommended: false, requiresSpendConsent: false
         ))
@@ -109,7 +118,10 @@ struct WorkApplePhoneLinkCard: View {
       Button(action: open) {
         HStack(spacing: 6) {
           if opening { ProgressView().controlSize(.small).tint(.white) }
-          Label(expired ? "This link has expired" : "Open on this \(deviceName)", systemImage: expired ? "clock" : "iphone.and.arrow.forward")
+          Label(
+            expired ? "This link has expired" : link.isSimulator ? "Watch on this \(deviceName)" : "Open on this \(deviceName)",
+            systemImage: expired ? "clock" : link.isSimulator ? "play.fill" : "iphone.and.arrow.forward"
+          )
         }
           .font(.system(size: 15, weight: .semibold))
           .foregroundStyle(expired ? WorkApplePlanInk.offInk : Color.white)
@@ -118,11 +130,16 @@ struct WorkApplePhoneLinkCard: View {
           .contentShape(Capsule())
       }
       .buttonStyle(.plain)
-      .disabled(expired || opening)
-      .accessibilityHint(link.isExpoGo ? "Opens your app in Expo Go" : "Opens the install link in Safari")
+      .disabled(expired || opening || (link.isSimulator && watchSimulator == nil))
+      .accessibilityHint(link.isSimulator ? "Opens the Mac’s simulator live in this chat" : link.isExpoGo ? "Opens your app in Expo Go" : "Opens the install link in Safari")
 
       if expired {
         Text("Ask for a new one in this chat.")
+          .font(.system(size: 13))
+          .foregroundStyle(WorkApplePlanInk.ink2)
+          .oneLine()
+      } else if link.isSimulator && watchSimulator == nil {
+        Text("Can’t open the simulator here.")
           .font(.system(size: 13))
           .foregroundStyle(WorkApplePlanInk.ink2)
           .oneLine()
@@ -151,6 +168,14 @@ struct WorkApplePhoneLinkCard: View {
 
   private func open() {
     guard !opening else { return }
+    // The stream is the chat's own simulator tool: no link, nothing to fetch.
+    // The card's own lane, routed to the chat's computer: a saved device
+    // choice (another Mac, the Cloud iPhone) never replaces it.
+    if case .simulator(let laneId) = link.target {
+      ADEHaptics.light()
+      watchSimulator?(routedLaneId(laneId))
+      return
+    }
     ADEHaptics.light()
     problem = nil
     needsExpoGo = false
@@ -163,6 +188,8 @@ struct WorkApplePhoneLinkCard: View {
       case .expoGo(let laneId):
         guard let url = await expoUrl(laneId: routedLaneId(laneId)) else { return }
         if !(await UIApplication.shared.open(url)) { needsExpoGo = true }
+      case .simulator:
+        break
       }
     }
   }
@@ -210,5 +237,17 @@ struct WorkApplePhoneLinkCard: View {
       problem = message.localizedCaseInsensitiveContains("newer") ? "Update \(Brand.name) on your computer." : message
       return nil
     }
+  }
+}
+
+private struct WorkWatchSimulatorKey: EnvironmentKey {
+  static let defaultValue: ((String) -> Void)? = nil
+}
+
+extension EnvironmentValues {
+  /// Opens the named lane's simulator live, beside or over the thread (the chat screen sets it).
+  var workWatchSimulator: ((String) -> Void)? {
+    get { self[WorkWatchSimulatorKey.self] }
+    set { self[WorkWatchSimulatorKey.self] = newValue }
   }
 }

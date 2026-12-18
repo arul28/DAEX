@@ -1476,6 +1476,25 @@ struct WorkSessionDestinationView: View {
     }
   }
 
+  /// A "Watch on this iPhone" card: the simulator of the lane the card names,
+  /// pinned like a live pill tap, so the chat's saved device choice (another
+  /// Mac, the Cloud iPhone) never opens instead.
+  private func openWatchedSimulator(laneId: String) {
+    guard canUseWorkTools, !laneId.isEmpty else { return }
+    if let duoPane {
+      duoPane.open(.simulator, targetLaneId: laneId, targetIsRemote: laneId != duoToolLaneId)
+    } else {
+      LiveStage.shared.open(
+        .simulator(nil),
+        laneId: laneId,
+        chatSessionId: sessionId,
+        fromPane: false,
+        onClose: nil,
+        sourceContext: makeLiveStageSourceContext()
+      )
+    }
+  }
+
   /// Opens DAEX Cloud iPhone directly onto `LiveStage` (full-screen on iPhone,
   /// beside/above/fullScreen on iPad & foldable Duo — retiring the old modal sheet).
   private func openCloudIphoneOnLiveStage() {
@@ -3250,6 +3269,8 @@ struct WorkSessionDestinationView: View {
         .environment(\.workChatComposerMachineName, syncService.chatMachineName(sessionId: sessionId))
         // The label opens "Move this lane to" when the chat's lane can move.
         .environment(\.workChatComposerLaneMove, composerLaneMoveAction(for: session))
+        // A "Watch on this iPhone" card opens its lane's live simulator.
+        .environment(\.workWatchSimulator, canUseWorkTools ? { openWatchedSimulator(laneId: $0) } : nil)
         .id("main-\(session.id)-\(threadModel.key.description)")
     } else {
       connectingFrame
