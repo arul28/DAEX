@@ -159,6 +159,7 @@ export type GithubAppSignupMeta = {
   utmSource?: string | null;
   utmMedium?: string | null;
   utmCampaign?: string | null;
+  promoCode?: string | null;
   anonId?: string | null;
 };
 

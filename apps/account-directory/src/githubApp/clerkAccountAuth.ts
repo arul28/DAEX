@@ -35,6 +35,7 @@ const SIGNUP_META_SLUG_FIELDS: readonly [keyof Omit<GithubAppSignupMeta, "anonId
   ["utmSource", "daex_signup_utm_source"],
   ["utmMedium", "daex_signup_utm_medium"],
   ["utmCampaign", "daex_signup_utm_campaign"],
+  ["promoCode", "daex_signup_code"],
 ];
 
 function parseMatchedUser(raw: ClerkRawUser): ClerkMatchedUser | null {

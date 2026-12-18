@@ -577,6 +577,7 @@ export function useClerkSignIn(setup: ClerkSignInSetup) {
               utmSource: origin.attribution?.utm_source ?? null,
               utmMedium: origin.attribution?.utm_medium ?? null,
               utmCampaign: origin.attribution?.utm_campaign ?? null,
+              promoCode: origin.promoCode?.() ?? null,
               anonId: origin.anonId ?? null,
             },
           } : {}),
