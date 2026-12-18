@@ -3053,7 +3053,7 @@ async function stoppedLaunchSentence(env: CloudEnv, userId: string, reason: stri
   const account = await loadAccount(env, userId, now);
   const currentPlan = boughtPlanIdOf(account);
   if (currentPlan !== "free") {
-    const canUseExtra = Boolean(account.stripe_subscription_id) && stripeRules(account) === "paid";
+    const canUseExtra = stripeRules(account) === "paid";
     if (canUseExtra) {
       return CLOUD_LAUNCH_OUT_OF_CREDITS + CLOUD_LAUNCH_OUT_OF_CREDITS_WAY_OUT[currentPlan === "max" ? "credits_top" : "credits"];
     }

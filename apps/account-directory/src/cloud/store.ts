@@ -2467,10 +2467,11 @@ export async function applyCloudCompChange(
         extras.push(["extra_reported_milli", 0], ["extra_owed_milli", 0]);
         freshPeriod = { plan: account.plan, start: free.start, end: free.end, included: "free" };
       } else {
-        // Preserve usage already covered by the gift so extra-hours metering never retroactively bills gift-covered time.
+        // Preserve gift-covered usage without double-counting extra hours already billed to Stripe before the gift.
         const liveUsed = liveUsedMilli(account, await listComputers(env, userId), now) + await unsettledPhoneMilli(env, account, now);
+        const alreadyBilled = Math.max(account.extra_reported_milli, account.extra_owed_milli, 0);
         const stripeIncluded = CLOUD_PLANS[paidPlanOf(account)].includedMilli;
-        extras.push(["included_milli", Math.max(stripeIncluded, Math.min(account.included_milli, liveUsed))]);
+        extras.push(["included_milli", Math.max(stripeIncluded, Math.min(account.included_milli, Math.max(0, liveUsed - alreadyBilled)))]);
       }
     } else {
       const nextComp = change.compPlan;
