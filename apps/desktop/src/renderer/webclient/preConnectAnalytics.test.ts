@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 // @ts-expect-error Cloudflare Pages worker is plain ESM JS without a .d.ts file.
 import workerModule from "./public/_worker.js";
+import { encodeGravityAttribution } from "../../shared/gravityAttribution";
 
 const worker = workerModule as {
   fetch: (request: Request, env: { ASSETS: { fetch: (req: Request) => Promise<Response> } }) => Promise<Response>;
@@ -277,6 +278,39 @@ describe("preConnectAnalytics sign-up attribution", () => {
       utm_campaign: "free-machines-ad",
     });
     expect(window.history.replaceState).toHaveBeenCalledWith(null, "", "/?keep=1");
+  });
+
+  // Privacy policy, Ads section: a Gravity click is kept only in the US or Canada, and daex.dev's "no" drops it.
+  it("keeps a Gravity ad click only once /_r says the US or Canada, drops it elsewhere, and drops a kept one when daex.dev passes a no", async () => {
+    const click = "grclid=3f2b8c1e-5d4a-4b7e-9c1f-2a6d8e0b7c45&grcpid=camp-1&grsig=c2lnbmF0dXJl";
+    const land = async (query: string, region: "0" | "1", fresh = true) => {
+      if (fresh) {
+        installFakeBrowser(VALID_UA);
+        vi.stubGlobal("window", { ...window, sessionStorage: createMemoryStorage() });
+        vi.resetModules();
+      }
+      window.sessionStorage.setItem("ade:web-gravity-measure-region", region);
+      (window.location as { href: string }).href = `https://app.ade-app.dev/?${query}`;
+      const mod = await import("./preConnectAnalytics");
+      mod.rememberSignupSourceFromUrl();
+      return mod;
+    };
+    // Outside the US and Canada: nothing kept, anywhere.
+    const eu = await land(click, "0");
+    expect(eu.webGravityAttribution()).toBeNull();
+    expect([window.localStorage.length, window.sessionStorage.getItem("ade:web-gravity-pending-click")]).toEqual([0, null]);
+
+    const us = await land(click, "1");
+    expect(us.webGravityAttribution()).toEqual(expect.any(String));
+    // daex.dev's "no" (website analytics off or GPC) drops the kept click and stops measuring.
+    const off = await land("daex_gm=0", "1", false);
+    expect([off.webGravityAttribution(), off.webGravityMeasure(), window.localStorage.getItem("ade:web-gravity-attribution")]).toEqual([null, false, null]);
+    // A link daex.dev made before that "no" (saved, reopened) keeps it; one made after (analytics back on there) lifts it.
+    const carried = encodeGravityAttribution({ click: { grclid: "9a1b2c3d-0000-4000-8000-000000000001" }, capturedAt: Date.now() - 120_000 });
+    const old = await land(`daex_gr=${carried}&daex_gt=${Date.now() - 60_000}`, "1", false);
+    expect(old.webGravityAttribution()).toBeNull();
+    const back = await land(`daex_gr=${carried}&daex_gt=${Date.now() + 1}`, "1", false);
+    expect(back.webGravityAttribution()).toBe(carried);
   });
 
   it("treats a one-word daex_src outside the source list as a campaign", async () => {

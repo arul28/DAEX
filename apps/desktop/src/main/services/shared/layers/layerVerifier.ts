@@ -547,6 +547,20 @@ export function parseAndVerifyLayerManifest(input: VerifyLayerManifestInput): La
     return { ok: false, reason: "revoked", detail: `Layer "${manifest.id}" is revoked or quarantined.` };
   }
 
+  // Never execute a layer older than or equal to the built-in shell version!
+  // Check this before the monotonic anti-downgrade floor: a full shell upgrade
+  // raises both `shellVersion` and `bakedFloor`, so a previously active layer
+  // from an older release is simply superseded by the newer shell and must
+  // retire cleanly rather than failing with `seq_below_floor` on every boot.
+  const layerVsShell = compareLayerSemver(manifest.version, input.runtimeEnv.shellVersion);
+  if (layerVsShell !== null && layerVsShell <= 0) {
+    return {
+      ok: false,
+      reason: "layer_not_newer_than_shell",
+      detail: `Layer version ${manifest.version} is not newer than built-in shell ${input.runtimeEnv.shellVersion}.`,
+    };
+  }
+
   // Monotonic anti-downgrade floor: max(bakedFloor, storedFloor, newestAcceptedMinSeq).
   const bakedFloor = Math.max(0, Math.trunc(input.runtimeEnv.bakedFloor ?? 0));
   const storedFloor = Math.max(0, Math.trunc(input.storedFloor ?? 0));
@@ -598,19 +612,14 @@ export function parseAndVerifyLayerManifest(input: VerifyLayerManifestInput): La
     }
   }
 
-  // Never execute a layer older than or equal to the built-in shell version!
-  // A layer <= shellVersion is expected right after a full shell upgrade; do
-  // not emit a verification_failed telemetry event unless semver parsing failed.
-  const layerVsShell = compareLayerSemver(manifest.version, input.runtimeEnv.shellVersion);
-  if (layerVsShell === null || layerVsShell <= 0) {
-    if (layerVsShell === null) {
-      input.onEvent?.({
-        kind: "verification_failed",
-        component: manifest.component,
-        layerId: manifest.id,
-        reason: "layer_not_newer_than_shell",
-      });
-    }
+  // Reject unparseable layer/shell semver that could not be compared above.
+  if (layerVsShell === null) {
+    input.onEvent?.({
+      kind: "verification_failed",
+      component: manifest.component,
+      layerId: manifest.id,
+      reason: "layer_not_newer_than_shell",
+    });
     return {
       ok: false,
       reason: "layer_not_newer_than_shell",

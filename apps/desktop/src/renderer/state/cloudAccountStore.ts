@@ -4,6 +4,7 @@ import { adeCloudEnabled, useAdeCloudEnabled } from "./cloudAccess";
 import { BRAND } from "../../shared/brand";
 import { AdeExpectedError } from "../../shared/expectedError";
 import { registerAccountOwnedCache } from "./accountOwnedCaches";
+import { captureCloudAds } from "../lib/cloudAdsAnalytics";
 
 /**
  * The ADE Cloud account (plan, hours, disk, referral) for the always-on
@@ -185,8 +186,9 @@ export async function setCloudSponsoredConsent(consent: CloudSponsoredChoice, co
     if (current === generation) refreshCloudAccount();
     throw new AdeExpectedError(next.message, "user");
   }
-  // Another account signed in meanwhile: this answer was the old account's.
+  // Another account signed in meanwhile: this answer was the old account's, and is not counted under the new one.
   if (current !== generation) return;
+  if (consent === "granted" || consent === "declined") captureCloudAds({ action: "ads_answered", outcome: consent });
   noteCloudSponsoredState(next);
   // Pricing v3: the server holds the ads switch and every price in `pricing`.
   // The answer it just took shows at once (the switch, which price leads),

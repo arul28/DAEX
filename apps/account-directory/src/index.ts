@@ -73,6 +73,7 @@ import { runGithubAppCron } from "./githubApp/grants";
 import { retryGithubChecks } from "./cloud/freePlanGithub";
 import { runStripeBackstopCron } from "./cloud/stripeBackstop";
 import { handleUnsubscribeRequest, isUnsubscribeRequest, runWelcomeEmails, type WelcomeEmailEnv } from "./welcomeEmail";
+import { runGravityAdvertiserCron } from "./cloud/gravityAdvertiser";
 import { handleOwnerLifecycleRequest, isOwnerLifecycleRequest, runLifecycleEmails, type LifecycleEmailEnv } from "./lifecycleEmail/engine";
 import {
   cleanupUsageResearch,
@@ -346,6 +347,11 @@ export default Sentry.withSentry(sentryOptions, {
         // The day-2 getting-started email: minute 4 of every ten, up to 20
         // due rows. One indexed read when none is due; nothing on other ticks.
         settle("welcome_emails", () => runWelcomeEmails(env, event.scheduledTime)),
+        // Gravity conversions (`cloud/gravityAdvertiser.ts`): due sends and
+        // retries, one indexed read when none is due and nothing while
+        // `GRAVITY_ADVERTISER` is off; minute 29 deletes clicks past 30 days
+        // and sent rows past 3.
+        settle("gravity_advertiser", () => runGravityAdvertiserCron(env, event.scheduledTime)),
         // Lifecycle emails (`lifecycleEmail/`): minute 7 of every ten, the
         // campaigns the owner turned on (all start off). One read of the
         // switches when none is on or due; nothing on other ticks.

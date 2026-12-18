@@ -1,5 +1,6 @@
 import type { ModelUsage } from "@gravity-ai/api";
-import { isGravityUrl, type CloudSponsoredAd, type CloudSponsoredGravityAd, type CloudSponsoredPick, type CloudSponsoredRenderer } from "./contract";
+import { isGravityUrl, type CloudPaidPlanId, type CloudSponsoredAd, type CloudSponsoredGravityAd, type CloudSponsoredPick, type CloudSponsoredRenderer, type CloudSponsoredSurface } from "./contract";
+import type { AccountRow } from "./store";
 
 // Gravity's answers in DAEX's shapes (`gravity.ts` asks, this module reads):
 // an ad as a card (the checked links and copy, the design for Gravity's own
@@ -284,4 +285,38 @@ export function modelUsageOf(text: string | null): ModelUsage | null {
   } catch {
     return null;
   }
+}
+
+/**
+ * Publisher tags on each card request, for Gravity's cohort reports only (Gravity never targets ads on them;
+ * at most 10 keys of `[a-z0-9_]`). Nothing personal: the plan, the app, and the kind of chat.
+ */
+export type GravityUserTags = { plan: "free" | CloudPaidPlanId; surface: CloudSponsoredSurface; chat: "cloud" | "free_models" };
+
+export function gravityUserTags(account: Pick<AccountRow, "plan" | "paid_plan"> | null, surface: CloudSponsoredSurface, freeModel: boolean): GravityUserTags {
+  return { plan: account?.plan === "paid" ? account.paid_plan : "free", surface, chat: freeModel ? "free_models" : "cloud" };
+}
+
+/** EU member states, the rest of the EEA, the UK and Switzerland: GDPR (or its local twin) applies. */
+const GDPR_COUNTRIES = new Set([
+  "AT", "BE", "BG", "HR", "CY", "CZ", "DK", "EE", "FI", "FR", "DE", "GR", "HU", "IE", "IT", "LV", "LT", "LU",
+  "MT", "NL", "PL", "PT", "RO", "SK", "SI", "ES", "SE",
+  "IS", "LI", "NO",
+  "GB", "CH",
+]);
+
+export type GravityConsent = { gdprApplies?: boolean; usPrivacy?: string };
+
+/**
+ * The privacy signal Gravity asks every request to carry, for a person who already said yes to ads (or, in the
+ * US outside the states that ask first, saw DAEX's notice): no request goes for anyone who said no or whose
+ * browser sends Global Privacy Control. The US gets the IAB US Privacy string "1YNN" (notice given, not opted
+ * out of sale, not under the LSPA). GDPR countries say GDPR applies: DAEX runs no IAB consent tool, so with no
+ * TCF string Gravity serves those people contextual ads only, with no identifiers. Elsewhere, or when the
+ * country is unknown, nothing is sent.
+ */
+export function gravityConsentFor(country: string | null): GravityConsent | undefined {
+  if (country === "US") return { usPrivacy: "1YNN" };
+  if (country && GDPR_COUNTRIES.has(country)) return { gdprApplies: true };
+  return undefined;
 }

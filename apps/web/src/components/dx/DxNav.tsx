@@ -44,7 +44,7 @@ const PRODUCT: Array<{ title: string; items: Item[] }> = [
     title: "Agents & tools",
     items: [
       { label: "Agents and models", note: "13 agents, 200+ providers", to: "/models", icon: Layers },
-      { label: "Free Models", note: "DeepSeek & GLM, no key", to: "/models#free", icon: Sparkles },
+      { label: "Free Models", note: "GPT-6, DeepSeek & more, no key", to: "/models#free", icon: Sparkles },
       { label: "Scouts", note: "Always-on helpers on a clock", to: "/scouts", icon: Bot },
       { label: "Agent testing", note: "Browsers, simulators & proof", to: "/testing", icon: FlaskConical },
       { label: "PRs and automations", note: "Lanes, checks & merges", to: "/prs", icon: GitPullRequest },

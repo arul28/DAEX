@@ -1371,6 +1371,12 @@ export function createLayerStore(options: LayerStoreOptions): LayerStore {
         }
         continue;
       }
+      if (verified.reason === "seq_below_floor") {
+        // The anti-downgrade floor is monotonic, so a persisted selection below
+        // it can never pass verification again. Retire it after this fallback
+        // so it cannot keep tripping `layer_boot_fallback` on every boot.
+        supersededIds.push(candidate.id);
+      }
       if (!firstFailedId) {
         firstFailedId = candidate.id;
         firstFailureReason = verified.reason;

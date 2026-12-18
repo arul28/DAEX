@@ -2,8 +2,10 @@ import device from "../api/device.ts";
 import download from "../api/download.ts";
 import install from "../api/install.ts";
 import open from "../api/open.ts";
+import region from "../api/region.ts";
 import { FALLBACK_CACHE_CONTROL } from "../api/releaseAssets.ts";
 import { staticFile, type Assets } from "./assets.ts";
+import { gravityPixelProxy } from "./gravity.ts";
 
 const PAGES = new Set([
   "/pricing", "/ios", "/desktop", "/web", "/cloud", "/ios-apps", "/models", "/scouts", "/testing", "/prs",
@@ -34,7 +36,7 @@ function redirectOldSite(url: URL, request: Request): boolean {
       && !/(?:^|;\s*)ade_signed_in=1(?:;|$)/.test(request.headers.get("cookie") ?? "");
   }
   if (/^\/docs\/changelog\/v[^/]+$/.test(path)) return true;
-  return !path.includes(".") && !/^\/(open|pair|device|invite|link-status|download|api|_t)(\/|$)/.test(path);
+  return !path.includes(".") && !/^\/(open|pair|device|invite|link-status|download|api|_t|gr)(\/|$)/.test(path);
 }
 
 async function proxy(request: Request, url: URL, origin: string, path: string): Promise<Response> {
@@ -73,6 +75,7 @@ async function route(request: Request, env: { ASSETS: Assets }, url: URL): Promi
     const host = /^\/_t\/(static|array)\//.test(path) ? "https://us-assets.i.posthog.com" : "https://us.i.posthog.com";
     return proxy(request, url, host, path.slice(3));
   }
+  if (path.startsWith("/gr/")) return gravityPixelProxy(request, url);
   if (path === "/docs" || path.startsWith("/docs/")) return proxy(request, url, DOCS, path);
   if (path.startsWith("/media/current/")) return proxy(request, url, DOCS, "/docs" + path);
 
@@ -84,6 +87,7 @@ async function route(request: Request, env: { ASSETS: Assets }, url: URL): Promi
 
   if (path === "/open" || path === "/api/open") return open(request, env.ASSETS);
   if (path === "/device" || path === "/api/device") return device(url);
+  if (path === "/api/region") return region(request);
   if (path === "/install.sh") return install("sh");
   if (path === "/install.ps1") return install("ps1");
   if (path === "/api/install") return install(searchParams.get("script") ?? undefined);

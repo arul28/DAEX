@@ -88,6 +88,13 @@ export function signupClientIp(payload: unknown): string | null {
   return typeof ip === "string" && ip.trim() && ip.length <= 64 ? ip.trim().toLowerCase() : null;
 }
 
+/** The sign-up's browser user agent as Clerk saw it (`event_attributes.http_request.user_agent`), or null. */
+export function signupUserAgent(payload: unknown): string | null {
+  const attributes = (payload as { event_attributes?: { http_request?: { user_agent?: unknown } } } | null)?.event_attributes;
+  const ua = attributes?.http_request?.user_agent;
+  return typeof ua === "string" && ua.trim() ? ua.trim().slice(0, 512) : null;
+}
+
 let noKeyLogged = false;
 
 /**

@@ -37,7 +37,7 @@
  */
 
 import { signOutRelayMachine, type RelayAccountPurgeEnv } from "./activityRelay";
-import { alertSignupBurst, recordSignupIp, signupClientIp } from "./cloud/abuseSignals";
+import { alertSignupBurst, recordSignupIp, signupClientIp, signupUserAgent } from "./cloud/abuseSignals";
 import { eraseAccountData, recordAccountErasure } from "./accountErasure";
 import type { GithubAppEnv } from "./githubApp/grants";
 import { revokeSessionGrants, type MachineGrantRevokeEnv } from "./machineGrants";
@@ -48,6 +48,7 @@ import { verifyWebhookSignature } from "./webhookSignature";
 import { handleClerkEmailCreated } from "./newDeviceEmail";
 import { scheduleWelcomeEmail } from "./welcomeEmail";
 import type { CloudWaitUntil } from "./cloud/analytics";
+import { queueGravityConversion, recordGravityOrganicSignup, recordGravitySignupAttribution, reportWaitingFirstAgentRuns, type GravityAdvertiserEnv } from "./cloud/gravityAdvertiser";
 import { redeemCodeAtSignUp } from "./cloud/promoCodes";
 import { parseClerkUserData } from "./laneShares/clerkAccount";
 import { upsertClerkAccountCache } from "./laneShares/shareRows";
@@ -72,6 +73,11 @@ export type SignupAnalyticsEnv = RelayAccountPurgeEnv & Partial<Omit<GithubAppEn
   RESEND_API_KEY?: string;
   CLOUD_ALERT_EMAIL?: string;
   BILLING_RETURN_ORIGIN?: string;
+  /** A sign-up a Gravity ad brought is reported to Gravity (`cloud/gravityAdvertiser.ts`). */
+  GRAVITY_ADVERTISER_API_KEY?: string;
+  GRAVITY_ADVERTISER?: string;
+  GRAVITY_ADVERTISER_TEST_CODE?: string;
+  WEB_CLIENT_ORIGIN?: string;
 };
 
 const ROUTE = "/webhooks/clerk";
@@ -204,6 +210,41 @@ export function signupOrigin(data: ClerkUserData | undefined): {
     entry: pick(metadata.daex_signup_entry, SIGNUP_ENTRIES),
     attribution: signupAttribution(metadata),
   };
+}
+
+/**
+ * A sign-up that a Gravity ad brought (the web app passed the ad click as
+ * `unsafe_metadata.daex_gr`): the click is kept and the sign-up reported to
+ * Gravity (`cloud/gravityAdvertiser.ts`). Else one the web app marked for
+ * Gravity (`daex_gm: "1"`: the US or Canada, analytics on, no GPC) is reported
+ * without a click. Every other sign-up, and an internal one: nothing. A failed
+ * write throws, so the webhook asks Clerk to deliver again; a redelivery keeps
+ * the first click and saves the same event (`queueGravityConversion`).
+ */
+async function reportGravitySignup(
+  env: GravityAdvertiserEnv,
+  waitUntil: CloudWaitUntil,
+  userId: string,
+  data: ClerkUserData | undefined,
+  signupIp: string | null,
+  signupUa: string | null,
+  createdAtMs: number,
+): Promise<void> {
+  const metadata = typeof data?.unsafe_metadata === "object" && data.unsafe_metadata !== null
+    ? data.unsafe_metadata as Record<string, unknown>
+    : {};
+  const measure = metadata.daex_gm === "1";
+  if (metadata.daex_gr === undefined && !measure) return;
+  if (hasInternalFlag(data)) return;
+  const kept = metadata.daex_gr !== undefined
+    && await recordGravitySignupAttribution(env, { userId, encoded: metadata.daex_gr, signupIp, signupUserAgent: signupUa, signedUpAtMs: createdAtMs }) !== null;
+  if (!kept) {
+    if (!measure) return;
+    await recordGravityOrganicSignup(env, { userId, signupIp, signupUserAgent: signupUa, signedUpAtMs: createdAtMs });
+  }
+  await queueGravityConversion(env, waitUntil, { userId, eventName: "CompleteRegistration", eventKey: "signup", eventTimeMs: createdAtMs });
+  // An agent that already ran before this sign-up was recorded.
+  await reportWaitingFirstAgentRuns(env, waitUntil, userId);
 }
 
 function signupAttribution(metadata: Record<string, unknown>): Record<string, string> {
@@ -418,6 +459,14 @@ export async function handleSignupAnalyticsRequest(
         reportCloudFailure("cloud.promo.sign_up_failed", { userId, message: error instanceof Error ? error.message : "unknown" }, "signup");
         return json(502, { error: "promo_code_failed" });
       }
+    }
+    // After the promo step. A failed write asks Clerk to deliver again, like the steps above; the outbox key keeps
+    // the report to one.
+    try {
+      await reportGravitySignup({ ...env, DB: env.DB }, waitUntil, userId, payload.data, signupClientIp(payload), signupUserAgent(payload), createdAtMs);
+    } catch (error) {
+      reportCloudFailure("cloud.gravity_advertiser.signup_failed", { message: error instanceof Error ? error.message : "unknown" }, "signup");
+      return json(502, { error: "gravity_report_failed" });
     }
   }
   if (!analyticsToken) return payload.type === "user.deleted" ? json(200, { deleted: true }) : json(503, { error: "not_configured" });

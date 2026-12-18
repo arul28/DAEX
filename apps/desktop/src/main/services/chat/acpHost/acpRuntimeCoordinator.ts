@@ -48,6 +48,12 @@ export type AcpRuntimeState<TSteer = unknown> = {
    * spelling (Devin's own mode, `bypass`; every other agent's ACP ladder value).
    */
   openedModeValue?: string;
+  /**
+   * The folder the agent session was opened in. An ACP runtime is not rebuilt
+   * when the chat's folder changes, so checks about the agent's own folder
+   * (Grok's accept-edits answer) read this, not the chat's current one.
+   */
+  sessionCwd: string;
   /** Identity of the spawn this session was opened on. A change forces a restart. */
   invocationKey: string;
   /**
@@ -576,15 +582,19 @@ export async function createAcpRuntime<TSteer>(
    */
   const earlyPermissions: AcpPendingPermission[] = [];
   let session: AcpSession;
+  // Read once: the chat's folder can change while the session opens, and the
+  // runtime must record the folder the session actually opened in.
+  let sessionCwd: string;
   try {
     const resolvedMcp = args.resolveMcpServers ? await args.resolveMcpServers() : null;
     const mcpServers = resolvedMcp?.mcpServers ?? args.mcpServers ?? [];
     const registryMcpBridge = resolvedMcp?.registryMcpBridge ?? args.registryMcpBridge;
     const daexHttpMcpLeases = resolvedMcp?.daexHttpMcpLeases ?? args.daexHttpMcpLeases;
     const privateProcess = resolvedMcp?.privateProcess ?? args.privateProcess;
+    sessionCwd = args.owner.laneWorktreePath;
     session = await openAcpSession({
       dialect: args.dialect,
-      cwd: args.owner.laneWorktreePath,
+      cwd: sessionCwd,
       spawnPlan: args.spawnPlan,
       sessionToken: args.owner.session.id,
       existingSessionId: args.existingSessionId,
@@ -637,6 +647,7 @@ export async function createAcpRuntime<TSteer>(
     session,
     permissionMode: args.permissionMode,
     openedModeValue: args.nativeModeValue,
+    sessionCwd,
     invocationKey: args.invocationKey,
     invocationKeyWithoutEffortFlag: acpInvocationKeyWithout(args.spawnPlan, args.dialect.reasoningEffortOption?.spawnFlag),
     activeTurnId: null,
