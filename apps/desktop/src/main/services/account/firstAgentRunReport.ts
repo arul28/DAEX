@@ -1,12 +1,12 @@
 import { CloudApiError, createCloudApiClient } from "../../../shared/cloudApiClient";
-import type { AccountAuthService } from "../../../../../ade-cli/src/services/account/accountAuthService";
 import { ACCOUNT_REQUEST_TIMEOUT_MS, accountTokenWithin, DESKTOP_CLOUD_TOKEN_WAIT_MS } from "../adeCloud/cloudAccess";
 import type { AgentChatTurnSettledEvent } from "../chat/agentChatService";
 
 /** After a failed report, the next settled turn waits this long before trying again. */
 const RETRY_AFTER_MS = 10 * 60_000;
 
-type Account = Pick<AccountAuthService, "getStatus" | "getAccessToken">;
+/** The account service, as `cloudAccess` takes it (no import across the app boundary). */
+type Account = Parameters<typeof accountTokenWithin>[0];
 
 /** Process-wide: a host builds a reporter per project, and the report is per account. */
 const state = { reported: new Set<string>(), inFlight: false, retryAt: 0, unsupported: false };
