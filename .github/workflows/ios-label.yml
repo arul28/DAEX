@@ -31,7 +31,7 @@ jobs:
     runs-on: xcode-27
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           # Depth 2 keeps the PR merge commit's parents available for ios-gate.
           fetch-depth: 2
@@ -45,7 +45,7 @@ jobs:
 
       - name: Look for an earlier pass with the same iOS inputs
         id: earlier-pass
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v6
         with:
           path: .ios-pass
           key: ${{ steps.fingerprint.outputs.key }}
@@ -63,7 +63,7 @@ jobs:
         run: mkdir -p .ios-pass && echo "$GITHUB_SHA" > .ios-pass/sha
       - name: Save the pass
         if: steps.earlier-pass.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@v6
         with:
           path: .ios-pass
           key: ${{ steps.fingerprint.outputs.key }}

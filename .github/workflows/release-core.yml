@@ -74,7 +74,7 @@ jobs:
   verify:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ inputs.target_ref }}
           fetch-depth: 0
@@ -202,12 +202,12 @@ jobs:
       cancel-in-progress: true
     steps:
       # One commit; see build-mac-release.
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ inputs.target_ref }}
           fetch-depth: 1
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: 24
 
@@ -215,7 +215,7 @@ jobs:
         id: npm_cache_dir
         run: echo "dir=$(npm config get cache)" >> "$GITHUB_OUTPUT"
       - name: Restore npm download cache
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v6
         with:
           path: ${{ steps.npm_cache_dir.outputs.dir }}
           key: npm-dl-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('apps/ade-cli/package-lock.json') }}
@@ -295,7 +295,7 @@ jobs:
       # copies never reach a package: every platform packages the LF bytes the
       # brain layer carries. Hidden files: agent-skills/.claude-plugin.
       - name: Upload the built JS for the packaging jobs
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: ade-js-build-${{ inputs.release_tag }}
           path: |
@@ -311,7 +311,7 @@ jobs:
           retention-days: 7
 
       - name: Upload the JS layer assets
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: ade-js-layers-${{ inputs.release_tag }}
           path: release-layers/*
@@ -369,12 +369,12 @@ jobs:
       # One commit is enough: nothing in this job reads git history. The
       # release notes step fetches main on its own, and the verify job, which
       # does need history, keeps the full clone.
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ inputs.target_ref }}
           fetch-depth: 1
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: 24
 
@@ -388,7 +388,7 @@ jobs:
         shell: bash
         run: echo "dir=$(npm config get cache)" >> "$GITHUB_OUTPUT"
       - name: Restore npm download cache
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v6
         with:
           path: ${{ steps.npm_cache_dir.outputs.dir }}
           key: npm-dl-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('apps/ade-cli/package-lock.json') }}
@@ -559,12 +559,12 @@ jobs:
 
       # The JS of every platform is built once, by build-js-layers.
       - name: Download the JS built once
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: ade-js-build-${{ inputs.release_tag }}
           path: .
       - name: Download the JS layer assets
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: ade-js-layers-${{ inputs.release_tag }}
           path: ${{ runner.temp }}/js-layers
@@ -616,7 +616,7 @@ jobs:
       - name: Upload the packaged ADE CLI files for the x64 smoke
         if: ${{ matrix.arch == 'x64' }}
         continue-on-error: true
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: ade-cli-dist-${{ inputs.release_tag }}-x64
           path: apps/ade-cli/dist/*.cjs
@@ -632,7 +632,7 @@ jobs:
       # the DMG are compressed already, and recompressing them only cost time
       # here and in every download.
       - name: Upload ${{ matrix.arch }} artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: ade-mac-release-${{ inputs.release_tag }}-${{ matrix.arch }}
           path: |
@@ -642,7 +642,7 @@ jobs:
           compression-level: 0
 
       - name: Upload ${{ matrix.arch }} DMG
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: ade-mac-release-${{ inputs.release_tag }}-${{ matrix.arch }}-dmg
           path: apps/desktop/release/*.dmg
@@ -673,12 +673,12 @@ jobs:
       ADE_RELEASE_TAG: ${{ inputs.release_tag }}
     steps:
       # One commit; see build-mac-release.
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ inputs.target_ref }}
           fetch-depth: 1
           persist-credentials: false
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: 24
       - name: Install Linux build tools
@@ -689,7 +689,7 @@ jobs:
         id: npm_cache_dir
         run: echo "dir=$(npm config get cache)" >> "$GITHUB_OUTPUT"
       - name: Restore npm download cache
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v6
         with:
           path: ${{ steps.npm_cache_dir.outputs.dir }}
           key: npm-dl-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('apps/ade-cli/package-lock.json') }}
@@ -703,7 +703,7 @@ jobs:
           wait "$p1" || fail=1
           wait "$p2" || fail=1
           exit "$fail"
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: ade-runtime-linux-${{ matrix.arch }}
           path: apps/desktop/resources/runtime
@@ -740,12 +740,12 @@ jobs:
         run: cd apps/desktop && node scripts/prefetch-electron.mjs --platform=linux --arch=${{ matrix.arch }}
       # See the equivalent steps in build-mac-release.
       - name: Download the JS built once
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: ade-js-build-${{ inputs.release_tag }}
           path: .
       - name: Download the JS layer assets
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: ade-js-layers-${{ inputs.release_tag }}
           path: ${{ runner.temp }}/js-layers
@@ -762,7 +762,7 @@ jobs:
           unpacked="apps/desktop/release/linux-unpacked"
           [ "${{ matrix.arch }}" = arm64 ] && unpacked="apps/desktop/release/linux-arm64-unpacked"
           node scripts/release-tools/layers/verify-layer-release.mjs packaged --dir "$RUNNER_TEMP/js-layers" --resources "$unpacked/resources"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: ade-linux-release-${{ inputs.release_tag }}-${{ matrix.arch }}
           path: |
@@ -790,12 +790,12 @@ jobs:
       cancel-in-progress: true
     steps:
       # One commit; see build-mac-release.
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ inputs.target_ref }}
           fetch-depth: 1
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: 24
 
@@ -809,7 +809,7 @@ jobs:
         shell: bash
         run: echo "dir=$(npm config get cache)" >> "$GITHUB_OUTPUT"
       - name: Restore npm download cache
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v6
         with:
           path: ${{ steps.npm_cache_dir.outputs.dir }}
           key: npm-dl-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('apps/ade-cli/package-lock.json') }}
@@ -875,7 +875,7 @@ jobs:
 
       - name: Download all standalone runtime artifacts for proof
         if: ${{ inputs.windows_proof }}
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           pattern: ade-runtime-*
           path: ${{ runner.temp }}/ade-runtime-all
@@ -929,12 +929,12 @@ jobs:
 
       # See the equivalent steps in build-mac-release.
       - name: Download the JS built once
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: ade-js-build-${{ inputs.release_tag }}
           path: .
       - name: Download the JS layer assets
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: ade-js-layers-${{ inputs.release_tag }}
           path: ${{ runner.temp }}/js-layers
@@ -1007,7 +1007,7 @@ jobs:
         run: node apps/desktop/scripts/old-database-launch-check.mjs --app apps/desktop/release/win-unpacked
 
       - name: Upload validated Windows release artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: ade-win-release-${{ inputs.release_tag }}
           path: |
@@ -1102,7 +1102,7 @@ jobs:
 
       - name: Upload validated Windows proof bundle
         if: ${{ inputs.windows_proof }}
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: ade-win-proof-${{ inputs.release_tag }}
           # Clean-host evidence is reviewed by a human days or weeks after the
@@ -1162,12 +1162,12 @@ jobs:
       cancel-in-progress: true
     steps:
       # One commit; see build-mac-release.
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ inputs.target_ref }}
           fetch-depth: 1
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: 24
           check-latest: ${{ matrix.target == 'darwin-x64' }}
@@ -1179,7 +1179,7 @@ jobs:
       # Rust: no musl-tools needed.
       - name: Restore Linux desktop driver cargo cache
         if: ${{ startsWith(matrix.target, 'linux-') }}
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v6
         with:
           path: |
             ~/.cargo/registry/index
@@ -1214,13 +1214,13 @@ jobs:
         shell: bash
         run: echo "dir=$(npm config get cache)" >> "$GITHUB_OUTPUT"
       - name: Restore npm download cache
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v6
         with:
           path: ${{ steps.npm_cache_dir.outputs.dir }}
           key: npm-dl-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('apps/ade-cli/package-lock.json') }}
           restore-keys: npm-dl-v1-${{ runner.os }}-${{ runner.arch }}-
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         if: runner.os == 'macOS'
         with:
           python-version: "3.11"
@@ -1460,7 +1460,7 @@ jobs:
           )
 
       - name: Upload ADE runtime binary
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: ade-runtime-${{ matrix.target }}
           path: |
@@ -1516,12 +1516,12 @@ jobs:
       - build-runtime-binaries
     runs-on: macos-15-intel
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ inputs.target_ref }}
           fetch-depth: 1
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: 24
 
@@ -1555,14 +1555,14 @@ jobs:
       - name: Download the packaged ADE CLI files
         id: cli_dist
         continue-on-error: true
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: ade-cli-dist-${{ inputs.release_tag }}-x64
           path: apps/ade-cli/dist
 
       # The update zip and its manifest only; the DMG is its own artifact.
       - name: Download the x64 update zip
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: ade-mac-release-${{ inputs.release_tag }}-x64
           path: apps/desktop/release
@@ -1570,7 +1570,7 @@ jobs:
       # Standalone darwin-x64 runtime built by build-runtime-binaries; macOS
       # desktop bundles no longer carry Contents/Resources/runtime/.
       - name: Download the standalone darwin-x64 runtime artifact
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: ade-runtime-darwin-x64
           path: ${{ runner.temp }}/ade-runtime-darwin-x64
