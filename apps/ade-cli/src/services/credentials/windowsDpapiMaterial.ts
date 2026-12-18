@@ -37,6 +37,8 @@ const cachedKeyMaterial = new Map<string, Buffer>();
  * the timeout above. One in-flight read per key path serves them all.
  */
 const keyMaterialReadInFlight = new Map<string, Promise<Buffer>>();
+/** Concurrent read-only DPAPI warmups share one PowerShell child per key path. */
+const existingKeyMaterialReadInFlight = new Map<string, Promise<Buffer | null>>();
 /**
  * Bumped by every invalidation so a read that started before it cannot write
  * its now-stale material back into the cache.
@@ -342,16 +344,31 @@ export async function readExistingWindowsDpapiMaterialAsync(keyBindingDir: strin
   const keyPath = protectedKeyPath(keyBindingDir);
   const cached = cachedKeyMaterial.get(keyPath);
   if (cached) return cached;
+  const creating = keyMaterialReadInFlight.get(keyPath);
+  if (creating) return await creating;
+  const existing = existingKeyMaterialReadInFlight.get(keyPath);
+  if (existing) return await existing;
+
   const readEpoch = dpapiEpoch;
-  let material: Buffer;
+  const read = (async (): Promise<Buffer | null> => {
+    let material: Buffer;
+    try {
+      material = await unprotectKeyAsync(keyPath);
+    } catch (error) {
+      if (isNodeErrorCode(error, "ENOENT")) return null;
+      throw error;
+    }
+    if (readEpoch === dpapiEpoch) cachedKeyMaterial.set(keyPath, material);
+    return material;
+  })();
+  existingKeyMaterialReadInFlight.set(keyPath, read);
   try {
-    material = await unprotectKeyAsync(keyPath);
-  } catch (error) {
-    if (isNodeErrorCode(error, "ENOENT")) return null;
-    throw error;
+    return await read;
+  } finally {
+    if (existingKeyMaterialReadInFlight.get(keyPath) === read) {
+      existingKeyMaterialReadInFlight.delete(keyPath);
+    }
   }
-  if (readEpoch === dpapiEpoch) cachedKeyMaterial.set(keyPath, material);
-  return material;
 }
 
 /** Async counterpart used by brain-facing credential reads. */

@@ -25,7 +25,7 @@ function tail(text: string, max = CHECK_DETAIL_CHARS): string {
  */
 function checkEnv(extraEnv?: (env: NodeJS.ProcessEnv) => Record<string, string> | null): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = { ...process.env };
-  setPathEnvValue(env, augmentProcessPathWithShellAndKnownCliDirs({ env, includeInteractiveShell: true, preferShellOrder: true }));
+  setPathEnvValue(env, augmentProcessPathWithShellAndKnownCliDirs({ env, includeInteractiveShell: true, preferShellOrder: true, nonBlocking: true }));
   const stripped = stripHostRuntimeEnv(env);
   const patch = extraEnv?.(stripped);
   return patch ? { ...stripped, ...patch } : stripped;

@@ -20,6 +20,11 @@ import type { OpenProjectBinding } from "../../shared/types";
 import type { PinnedProviderToolStatus } from "../../shared/types/config";
 import { usePolling } from "./usePolling";
 import { BRAND } from "../../shared/brand";
+import { checkWebHostActionSupport } from "../webclient/adapter/hostCapabilities";
+import {
+  formatUnsupportedRemoteCommandMessage,
+  isUnsupportedRemoteCommandError,
+} from "../webclient/adapter/infra/commandCaller";
 
 /** How often a running download's progress is re-read. */
 const DOWNLOAD_POLL_MS = 1_000;
@@ -35,6 +40,10 @@ export type PinnedToolStatusHandle = {
   error: string | null;
   /** A Download/Retry call is in flight. */
   starting: boolean;
+  /** True when the connected Web host is known not to support `ai.pinnedToolDownload`. */
+  unsupportedOnHost: boolean;
+  /** Friendly "Update DAEX on <machine> to use this." copy when `unsupportedOnHost` is true. */
+  unsupportedMessage: string | null;
   download: () => Promise<void>;
 };
 
@@ -65,7 +74,21 @@ export function usePinnedToolStatus(
   const [settled, setSettled] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [starting, setStarting] = useState(false);
+  const [unsupportedOnHost, setUnsupportedOnHost] = useState(false);
+  const [unsupportedMessage, setUnsupportedMessage] = useState<string | null>(null);
   const watchedDownloadRef = useRef(false);
+
+  const syncDownloadSupport = useCallback((currentPin: OpenProjectBinding | null) => {
+    const support = checkWebHostActionSupport("ai.pinnedToolDownload", currentPin);
+    if (support.supported === false) {
+      setUnsupportedOnHost(true);
+      setUnsupportedMessage(formatUnsupportedRemoteCommandMessage(support.machineName));
+    } else if (support.supported === true) {
+      setUnsupportedOnHost(false);
+      setUnsupportedMessage(null);
+    }
+    return support;
+  }, []);
 
   const apply = useCallback((next: PinnedProviderToolStatus | null | undefined) => {
     if (!next) return;
@@ -84,23 +107,35 @@ export function usePinnedToolStatus(
   useEffect(() => {
     setStatus(null);
     setError(null);
+    setUnsupportedOnHost(false);
+    setUnsupportedMessage(null);
     watchedDownloadRef.current = false;
+    const support = syncDownloadSupport(pinRef.current);
     const read = window.ade?.ai?.pinnedToolStatus;
-    setSettled(!read);
-    if (!enabled || !provider || !read) return undefined;
+    setSettled(!read || support.supported === false);
+    if (!enabled || !provider || !read || support.supported === false) return undefined;
     let cancelled = false;
     void read(open ? { provider, open: true } : { provider }, pinRef.current)
       .then((next) => {
         if (!cancelled) apply(next);
       })
-      .catch(() => undefined)
+      .catch((err: unknown) => {
+        if (!cancelled && isUnsupportedRemoteCommandError(err)) {
+          const fallbackSupport = checkWebHostActionSupport("ai.pinnedToolDownload", pinRef.current);
+          setUnsupportedOnHost(true);
+          setUnsupportedMessage(formatUnsupportedRemoteCommandMessage(fallbackSupport.machineName));
+        }
+      })
       .finally(() => {
-        if (!cancelled) setSettled(true);
+        if (!cancelled) {
+          syncDownloadSupport(pinRef.current);
+          setSettled(true);
+        }
       });
     return () => {
       cancelled = true;
     };
-  }, [apply, enabled, open, pinKey, provider]);
+  }, [apply, enabled, open, pinKey, provider, syncDownloadSupport]);
 
   const downloading = status?.downloading === true || status?.state === "downloading";
   usePolling(async () => {
@@ -111,9 +146,14 @@ export function usePinnedToolStatus(
 
   const download = useCallback(async () => {
     if (!provider) return;
+    const support = syncDownloadSupport(pinRef.current);
+    if (support.supported === false) {
+      setError(formatUnsupportedRemoteCommandMessage(support.machineName));
+      return;
+    }
     const start = window.ade?.ai?.pinnedToolDownload;
     if (!start) {
-      setError(`This ${BRAND.NAME} build cannot download agents on that machine. Update ${BRAND.NAME} there and try again.`);
+      setError(formatUnsupportedRemoteCommandMessage(support.machineName));
       return;
     }
     setStarting(true);
@@ -124,13 +164,21 @@ export function usePinnedToolStatus(
       if (next && next.state === "ready" && !next.downloading) watchedDownloadRef.current = true;
       apply(next);
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      if (isUnsupportedRemoteCommandError(err)) {
+        const latestSupport = checkWebHostActionSupport("ai.pinnedToolDownload", pinRef.current);
+        const friendly = formatUnsupportedRemoteCommandMessage(latestSupport.machineName);
+        setUnsupportedOnHost(true);
+        setUnsupportedMessage(friendly);
+        setError(friendly);
+      } else {
+        setError(err instanceof Error ? err.message : String(err));
+      }
     } finally {
       setStarting(false);
     }
-  }, [apply, provider]);
+  }, [apply, provider, syncDownloadSupport]);
 
-  return { status, settled, error, starting, download };
+  return { status, settled, error, starting, unsupportedOnHost, unsupportedMessage, download };
 }
 
 export function capitalized(text: string): string {

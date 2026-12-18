@@ -55,6 +55,34 @@ describe("background provider homes", () => {
     job.close();
     expect(fs.existsSync(path.join(home, "mcp_config.json"))).toBe(true);
   });
+
+  it("never links or clobbers a case-mismatched Devin config directory on case-insensitive OSes", () => {
+    const configHome = path.join(root, "config-case");
+    const realDevinDir = path.join(configHome, "Devin");
+    fs.mkdirSync(realDevinDir, { recursive: true });
+    const originalConfig = JSON.stringify({ theme: "dark", mcpServers: { realServer: { command: "npx" } } });
+    fs.writeFileSync(path.join(realDevinDir, "config.json"), originalConfig);
+    fs.writeFileSync(path.join(realDevinDir, "mcp_config.json"), JSON.stringify({ mcpServers: { realServer: {} } }));
+
+    const job = openProviderTaskMcpOff("devin", { XDG_CONFIG_HOME: configHome, APPDATA: configHome });
+    const envKey = process.platform === "win32" ? "APPDATA" : "XDG_CONFIG_HOME";
+    const copyRoot = job.env[envKey];
+    expect(copyRoot).toBeTruthy();
+    if (process.platform === "win32" || process.platform === "darwin") {
+      // The copy's devin folder must be a real directory, never a symlink/junction into the user's real folder.
+      const copyDevin = path.join(copyRoot!, "devin");
+      expect(fs.lstatSync(copyDevin).isSymbolicLink()).toBe(false);
+      expect(JSON.parse(fs.readFileSync(path.join(copyDevin, "config.json"), "utf8"))).toMatchObject({
+        theme: "dark",
+        read_config_from: { cursor: false, claude: false },
+      });
+      expect(fs.existsSync(path.join(copyDevin, "mcp_config.json"))).toBe(false);
+    }
+    job.close();
+    // User's real config and MCP config remain completely intact.
+    expect(fs.readFileSync(path.join(realDevinDir, "config.json"), "utf8")).toBe(originalConfig);
+    expect(fs.existsSync(path.join(realDevinDir, "mcp_config.json"))).toBe(true);
+  });
 });
 
 describe("Grok background configuration", () => {

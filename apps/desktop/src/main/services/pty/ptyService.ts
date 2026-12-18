@@ -2598,6 +2598,7 @@ function withResolvedCliLaunchPath(
   setPathEnvValue(next, augmentProcessPathWithShellAndKnownCliDirs({
     env: next,
     includeInteractiveShell: options.includeInteractiveShell,
+    nonBlocking: true,
   }));
   return next;
 }

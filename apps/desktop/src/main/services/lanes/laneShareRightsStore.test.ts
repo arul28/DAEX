@@ -122,6 +122,27 @@ describe("lane share rights store", () => {
     expect(reopened.hasItem(GRANT, "draft", "draft-1")).toBe(false);
   });
 
+  it("tolerates a concurrent process adding lane_share_rights columns mid-migration", () => {
+    const older = new DatabaseSync(":memory:");
+    older.exec(`create table lane_share_rights (grant_id text primary key, lane_id text not null, receiver_email text,
+      rights_json text not null, total_count integer not null default 0, day_key text, day_count integer not null default 0,
+      created_at integer not null, updated_at integer not null)`);
+    let injectedRace = false;
+    const racingDb = {
+      run: (sql: string) => {
+        if (!injectedRace && /add column last_seen_at/i.test(sql)) {
+          injectedRace = true;
+          older.exec("alter table lane_share_rights add column last_seen_at integer");
+        }
+        older.prepare(sql).run();
+      },
+      all: <T extends Record<string, unknown>>(sql: string) => older.prepare(sql).all() as T[],
+    };
+    expect(() => ensureLaneShareRightsSchema(racingDb)).not.toThrow();
+    const cols = (older.prepare("pragma table_info(lane_share_rights)").all() as Array<{ name: string }>).map((c) => c.name);
+    expect(cols).toEqual(expect.arrayContaining(["missing_since", "created_by", "last_seen_at", "ends_on_pr_merge"]));
+  });
+
   it("refuses message N+1 against the total and gives back a refunded claim", () => {
     const { db } = openDb();
     const store = createLaneShareRightsStore({ db, now: () => Date.UTC(2026, 10, 10, 12) });

@@ -53,6 +53,7 @@ import { AdeExpectedError } from "../../../shared/expectedError";
 import { createAccountSettingsNamespace } from "./accountSettings";
 import { createWebBots } from "./bots";
 import { THIS_MACHINE_ID } from "../../../shared/machineIdentity";
+import { WEB_HOST_CAPABILITIES, type WebHostCapabilities } from "./hostCapabilities";
 
 /** Between two dials of a cloud computer that is coming up. */
 const WOKEN_CONNECT_RETRY_MS = 5_000;
@@ -1726,8 +1727,36 @@ export function createFederatedWebAdapter({
     return current;
   };
 
+  const hostCapabilities: WebHostCapabilities = {
+    checkAction: (action, pin) => {
+      if (pin && isAccountAnsweredPin(pin)) {
+        return {
+          supported: null,
+          machineName: pin.kind === "remote" && pin.runtimeName.trim() ? pin.runtimeName.trim() : null,
+        };
+      }
+      if (pin?.kind === "remote") {
+        const client = manager.getClient(pin.targetId);
+        const machineName = pin.runtimeName.trim() || client?.getStatus().hostName?.trim() || null;
+        if (!client) return { supported: null, machineName };
+        const descriptors = client.getCommandDescriptors();
+        if (descriptors.length === 0) return { supported: null, machineName };
+        return { supported: clientSupportsAction(client, action), machineName };
+      }
+      const activeCapabilities = (currentAdapter.ade as Window["ade"] & {
+        [WEB_HOST_CAPABILITIES]?: WebHostCapabilities;
+      })[WEB_HOST_CAPABILITIES];
+      return activeCapabilities
+        ? activeCapabilities.checkAction(action, pin)
+        : { supported: null, machineName: null };
+    },
+  };
+
   const surface = new Proxy({} as Window["ade"], {
-    get: (_target, property) => dynamicMember([property]),
+    get: (_target, property) => {
+      if (property === WEB_HOST_CAPABILITIES) return hostCapabilities;
+      return dynamicMember([property]);
+    },
   });
 
   /**

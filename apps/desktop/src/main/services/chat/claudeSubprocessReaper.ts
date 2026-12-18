@@ -122,24 +122,31 @@ function windowsExpectedImageNames(command: string): string[] {
   return [base, `${stem}.exe`, "cmd.exe", "powershell.exe", "pwsh.exe", "node.exe", "conhost.exe"];
 }
 
-function windowsPidImageName(pid: number): string | null {
-  try {
-    const result = spawnSync("tasklist.exe", ["/FI", `PID eq ${pid}`, "/FO", "CSV", "/NH"], {
-      encoding: "utf8",
-      windowsHide: true,
-      timeout: 5_000,
-    });
-    if (result.error || result.status !== 0) return null;
-    // CSV row: "image.exe","1234","Console","1","12,345 K"
-    const name = String(result.stdout ?? "").trim().match(/^"([^"]+)"/u)?.[1];
-    return name ? name.toLowerCase() : null;
-  } catch {
-    return null;
-  }
+async function windowsPidImageNameAsync(pid: number): Promise<string | null> {
+  return await new Promise<string | null>((resolve) => {
+    try {
+      execFile(
+        "tasklist.exe",
+        ["/FI", `PID eq ${pid}`, "/FO", "CSV", "/NH"],
+        { encoding: "utf8", windowsHide: true, timeout: 5_000 },
+        (error, stdout) => {
+          if (error) {
+            resolve(null);
+            return;
+          }
+          // CSV row: "image.exe","1234","Console","1","12,345 K"
+          const name = String(stdout ?? "").trim().match(/^"([^"]+)"/u)?.[1];
+          resolve(name ? name.toLowerCase() : null);
+        },
+      );
+    } catch {
+      resolve(null);
+    }
+  });
 }
 
-function windowsPidLooksLikeRecord(record: ClaudeSubprocessRecord): boolean {
-  const image = windowsPidImageName(record.pid);
+async function windowsPidLooksLikeRecordAsync(record: ClaudeSubprocessRecord): Promise<boolean> {
+  const image = await windowsPidImageNameAsync(record.pid);
   if (!image) return true;
   return windowsExpectedImageNames(record.command).includes(image);
 }
@@ -488,33 +495,36 @@ export function createClaudeSubprocessReaper(args: {
       return;
     }
     if (isWindows) {
+      // Remove immediately so concurrent reap calls do not double-process the
+      // same stale record while `tasklist.exe` runs off the event loop.
+      removeRegistryPid(record.pid);
       // This registry outlives the app, and Windows recycles PIDs far faster
       // than macOS, so a stale record can point at somebody else's process by
       // the time we read it. Only refuse when Windows positively names an image
       // that cannot be ours — an unreadable answer still gets reaped, because
       // leaking a Claude subprocess is the worse failure.
-      if (!windowsPidLooksLikeRecord(record)) {
-        logger.warn("agent_chat.claude_subprocess_pid_reused", {
+      void windowsPidLooksLikeRecordAsync(record).then((looksLike) => {
+        if (!looksLike) {
+          logger.warn("agent_chat.claude_subprocess_pid_reused", {
+            pid: record.pid,
+            sessionId: record.sessionId,
+            reason,
+          });
+          return;
+        }
+        logger.warn("agent_chat.claude_subprocess_terminate", {
           pid: record.pid,
           sessionId: record.sessionId,
           reason,
         });
-        removeRegistryPid(record.pid);
-        return;
-      }
-      logger.warn("agent_chat.claude_subprocess_terminate", {
-        pid: record.pid,
-        sessionId: record.sessionId,
-        reason,
+        // `process.kill(pid, "SIGTERM")` on Windows is an immediate, ungraceful
+        // TerminateProcess of that one PID — it leaves the Claude binary's own
+        // children (ripgrep, MCP servers, node) orphaned. There is no graceful
+        // stage to escalate from, so kill the whole tree in one step.
+        void killWindowsProcessTreeAsync(record.pid, (detail) => {
+          logger.warn("agent_chat.claude_subprocess_taskkill_failed", { ...detail, sessionId: record.sessionId });
+        });
       });
-      // `process.kill(pid, "SIGTERM")` on Windows is an immediate, ungraceful
-      // TerminateProcess of that one PID — it leaves the Claude binary's own
-      // children (ripgrep, MCP servers, node) orphaned. There is no graceful
-      // stage to escalate from, so kill the whole tree in one step.
-      void killWindowsProcessTreeAsync(record.pid, (detail) => {
-        logger.warn("agent_chat.claude_subprocess_taskkill_failed", { ...detail, sessionId: record.sessionId });
-      });
-      removeRegistryPid(record.pid);
       return;
     }
     // POSIX has no live handle here, so one `ps` read has to answer everything:

@@ -56,6 +56,30 @@ export type GeminiVoiceLiveHandle = {
 const CAPTION_LIMIT = 4;
 const MAX_DATACHANNEL_JPEG_BYTES = 44 * 1024;
 
+function isNormalLiveCloseError(error: unknown): boolean {
+  if (!error || typeof error !== "object") return false;
+  const closeCode = (error as { closeCode?: unknown }).closeCode
+    ?? (error as { code?: unknown }).code;
+  if (closeCode === 1000) return true;
+  if (error instanceof Error && /\bclosed with code 1000\b/i.test(error.message)) return true;
+  return false;
+}
+
+function closeConnectionQuietly(
+  conn: { detach?: () => void; close?: () => Promise<void> | void } | null | undefined,
+): void {
+  if (!conn) return;
+  try {
+    if (typeof conn.detach === "function") {
+      conn.detach();
+    } else if (typeof conn.close === "function") {
+      void Promise.resolve(conn.close()).catch(() => {});
+    }
+  } catch {
+    // Ignore connection teardown errors.
+  }
+}
+
 type ModalityEntry = { modality?: unknown; tokens?: unknown };
 
 function accumulateUsage(target: GeminiVoiceUsageCounters, rawUsage: unknown, cumulative: boolean): void {
@@ -299,6 +323,7 @@ export async function connectGeminiVoiceWebRTC(args: {
     if (resourcesCleaned) return;
     resourcesCleaned = true;
     detachRemoteMeter();
+    closeConnectionQuietly(connection);
     try {
       transport.close();
     } catch {
@@ -500,15 +525,19 @@ export async function connectGeminiVoiceWebRTC(args: {
         if (shouldReconnect && reconnectCount < 4) {
           reconnectCount += 1;
           reconnecting = true;
+          const prevConnection = connection;
           const prevTransport = transport;
-          // Close the previous transport BEFORE connecting its replacement so
-          // closing the old peer cannot clear `audio.srcObject` after the new
-          // peer attaches its remote stream.
+          // Detach the previous connection and close its transport BEFORE
+          // connecting its replacement so closing the old peer cannot fail
+          // `receive()` with code 1000 or clear `audio.srcObject` after the
+          // new peer attaches its remote stream.
+          closeConnectionQuietly(prevConnection);
           try { prevTransport.close(); } catch { /* ignore */ }
           if (loopEnded || resourcesCleaned) break;
           const nextTransport = makeTransport();
           const nextConn = await ai.interactions.connect(args.interactionId, { transport: nextTransport });
           if (loopEnded || resourcesCleaned) {
+            closeConnectionQuietly(nextConn);
             try { nextTransport.close(); } catch { /* ignore */ }
             break;
           }
@@ -531,12 +560,15 @@ export async function connectGeminiVoiceWebRTC(args: {
         notifyClosedOnce(null);
       }
     } catch (error) {
-      captureError(error, {
-        fingerprint: ["daex_voice", "webrtc_receive_failed"],
-        tags: { area: "daex_voice" },
-        handled: true,
-      });
-      if (!loopEnded) {
+      if (loopEnded || notifiedClosed || isNormalLiveCloseError(error)) {
+        loopEnded = true;
+        notifyClosedOnce(null);
+      } else {
+        captureError(error, {
+          fingerprint: ["daex_voice", "webrtc_receive_failed"],
+          tags: { area: "daex_voice" },
+          handled: true,
+        });
         loopEnded = true;
         notifyClosedOnce(error instanceof Error ? error.message : "Lost connection to DAEX Voice.");
       }
@@ -589,6 +621,7 @@ export async function connectGeminiVoiceWebRTC(args: {
       }
       loopEnded = true;
       markTerminal();
+      closeConnectionQuietly(connection);
       cleanupResources();
     },
   };

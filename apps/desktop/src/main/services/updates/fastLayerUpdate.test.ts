@@ -185,4 +185,108 @@ describe("fastLayerUpdate & layerTelemetry contracts", () => {
     captureLayerFailure("layer_offer_rejected", "desktop", "malformed_offer");
     expect(sentryCaptureMock).toHaveBeenCalledTimes(4);
   });
+
+  it("gates shell_too_old before downloading tar archives and suppresses Sentry spam", async () => {
+    const layersRootDir = fs.mkdtempSync(path.join(os.tmpdir(), "ade-fast-layer-minshell-"));
+    tempDirs.push(layersRootDir);
+
+    const { publicKey, privateKey } = crypto.generateKeyPairSync("ed25519");
+    const publicPem = publicKey.export({ type: "spki", format: "pem" }).toString();
+    const keySet: LayerPublicKeySet = { active: publicPem };
+
+    const releaseBody = JSON.stringify({
+      schema: 1,
+      appId: "daex",
+      platform: "darwin",
+      platforms: ["darwin", "win32"],
+      kind: "renderer_only",
+      version: "1.2.149-beta.1",
+      seq: 1002149001,
+      keyId: "active",
+      shellCompat: {
+        minShellVersion: "1.2.149-beta.1",
+        shellNativeHash: "native-same",
+        abiHash: "abi-1",
+        schemaFingerprint: "schema-1",
+        dbCompat: 1,
+        syncProtocol: { version: 3, minSupported: 2 },
+      },
+      components: {
+        desktop: {
+          layerId: "1002149001-layer",
+          tarSha256: "a".repeat(64),
+          tarSize: 100,
+          full: { url: "https://updates.ade-app.dev/layer.tar.zst", sha256: "b".repeat(64), size: 50 },
+          patches: [],
+        },
+        brain: null,
+      },
+      media: null,
+    });
+    const sigBase64 = crypto.sign(null, Buffer.from(releaseBody, "utf8"), privateKey).toString("base64");
+
+    const fetchArtifact = vi.fn(async (url: string) => {
+      if (url.endsWith(".sig")) return new Response(sigBase64, { status: 200 });
+      if (url.endsWith("layer-release.json")) return new Response(releaseBody, { status: 200 });
+      throw new Error(`Unexpected archive download: ${url}`);
+    });
+    const fetchOffer = vi.fn(async () => ({
+      kind: "ok" as const,
+      version: "1.2.149-beta.1",
+      layerOffer: {
+        schema: 1,
+        kind: "renderer_only",
+        version: "1.2.149-beta.1",
+        seq: 1002149001,
+        releaseUrl: "https://updates.ade-app.dev/layer-release.json",
+        signatureUrl: "https://updates.ade-app.dev/layer-release.json.sig",
+        layerId: "1002149001-layer",
+        downloadBytes: 50,
+      },
+    }));
+
+    const deps = {
+      surface: "desktop" as const,
+      platform: "darwin" as const,
+      trafficCopBaseUrl: "https://updates.ade-app.dev",
+      auth: { accessToken: "tok", machineId: "m1" },
+      track: "beta" as const,
+      effectiveVersion: "1.2.148-beta.6",
+      shellVersion: "1.2.148-beta.6",
+      activeLayerIds: { desktop: null, brain: null },
+      layersRootDir,
+      layerRuntime: {
+        keySet,
+        builtinShellCompat: {
+          schema: 1 as const,
+          shellVersion: "1.2.148-beta.6",
+          shellNativeHash: "native-same",
+          abiHash: "abi-1",
+          schemaFingerprint: "schema-1",
+          dbCompat: 1,
+          syncProtocol: { version: 3, minSupported: 2 },
+          electronVersion: "44.0.0",
+          modulesAbi: "140",
+        },
+        runtimeEnv: {
+          shellVersion: "1.2.148-beta.6",
+          shellNativeHash: "native-same",
+          abiHash: "abi-1",
+          requireShellCompatHashes: true,
+        },
+      },
+      fetchOffer,
+      fetchArtifact,
+    };
+
+    const first = await checkAndStageFastLayer(deps);
+    expect(first).toEqual({ kind: "fallback", stage: "gate", reason: "shell_too_old" });
+    expect(fetchArtifact).toHaveBeenCalledTimes(2);
+    expect(sentryCaptureMock).not.toHaveBeenCalled();
+
+    const second = await checkAndStageFastLayer(deps);
+    expect(second).toEqual({ kind: "fallback", stage: "gate", reason: "shell_too_old" });
+    expect(fetchArtifact).toHaveBeenCalledTimes(2);
+    expect(sentryCaptureMock).not.toHaveBeenCalled();
+  });
 });

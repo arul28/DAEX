@@ -369,9 +369,9 @@ export function patchBases(previous) {
   return [...betas, ...(stable ? [stable] : [])].sort((a, b) => b.release.seq - a.release.seq);
 }
 
-/** The oldest shell this layer runs on: walks back through releases whose shell is identical. */
+/** The oldest shell this layer runs on: walks back through same-track releases whose shell is identical. */
 export function resolveMinShellVersion(version, shellCompat, previous) {
-  const chain = compatibleChain(shellCompat, previous);
+  const chain = compatibleChain(shellCompat, previous, version);
   const oldest = chain[chain.length - 1];
   return oldest ? (oldest.release.shellCompat?.minShellVersion ?? oldest.release.version) : version;
 }
@@ -414,10 +414,31 @@ export function classifyKind(digests, chain) {
   return sameCode ? "renderer_only" : "desktop_and_brain";
 }
 
-/** Earlier releases whose shell is identical to this one, newest first (what a client may run). */
-export function compatibleChain(shellCompat, previous) {
+function isSameReleaseTrack(version, entry) {
+  if (!version) return true;
+  const targetVersion = String(version);
+  const entryVersion = String(entry?.release?.version ?? "");
+  const targetPrerelease = targetVersion.includes("-");
+  const entryPrerelease = typeof entry?.prerelease === "boolean"
+    ? entry.prerelease
+    : entryVersion.includes("-");
+  if (targetPrerelease !== entryPrerelease) return false;
+  if (!targetPrerelease) return true;
+  const targetChannel = /-([a-z]+)/i.exec(targetVersion)?.[1]?.toLowerCase() ?? "";
+  const entryChannel = /-([a-z]+)/i.exec(entryVersion)?.[1]?.toLowerCase() ?? "";
+  return targetChannel === entryChannel;
+}
+
+/**
+ * Earlier same-track releases whose shell is identical to this one, newest
+ * first (what a client may run). Other-track releases (for example a stable
+ * release published with a different shell between two betas) are skipped
+ * rather than breaking the chain.
+ */
+export function compatibleChain(shellCompat, previous, version = shellCompat?.shellVersion ?? null) {
   const chain = [];
   for (const entry of previous) {
+    if (!isSameReleaseTrack(version, entry)) continue;
     if (!shellCompatMatches(entry.release.shellCompat, shellCompat)) break;
     chain.push(entry);
   }
@@ -569,7 +590,7 @@ export async function buildSignedLayers({
   }
 
   const digests = codeDigests(allDesktop, brainFiles);
-  const kind = classifyKind(digests, compatibleChain(compat, previous));
+  const kind = classifyKind(digests, compatibleChain(compat, previous, version));
   const componentInfo = (component) => {
     const current = components[component];
     return {

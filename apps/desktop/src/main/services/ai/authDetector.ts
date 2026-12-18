@@ -412,6 +412,19 @@ function hasPattern(text: string, patterns: RegExp[]): boolean {
 /** The spawn ADE's copy of a CLI needs: its entry, plus a script for a JS CLI on a pinned Node. */
 type PinnedCliCommand = { command: string; leadingArgs: string[] };
 
+const PINNED_CURSOR_CLI_CACHE_TTL_MS = 10_000;
+let cachedPinnedCursorCli: { at: number; value: ReturnType<typeof resolvePinnedCursorAgentCli> } | null = null;
+
+function getCachedPinnedCursorAgentCli(): ReturnType<typeof resolvePinnedCursorAgentCli> {
+  const now = Date.now();
+  if (cachedPinnedCursorCli && now - cachedPinnedCursorCli.at < PINNED_CURSOR_CLI_CACHE_TTL_MS) {
+    return cachedPinnedCursorCli.value;
+  }
+  const value = resolvePinnedCursorAgentCli();
+  cachedPinnedCursorCli = { at: now, value };
+  return value;
+}
+
 /**
  * Where ADE's own copy of a provider CLI is, through the resolver that
  * provider's runtime uses, or null when this machine has none. Never a PATH,
@@ -428,7 +441,7 @@ function pinnedCliCommand(cli: CliName): PinnedCliCommand | null {
       case "copilot": return resolveCopilotSdkRuntime({ env });
       case "cursor": {
         // Diagnostic only: Cursor chat runs on the bundled @cursor/sdk.
-        const pinned = resolvePinnedCursorAgentCli();
+        const pinned = getCachedPinnedCursorAgentCli();
         return pinned ? { path: pinned.command, source: "tools-cache", args: pinned.leadingArgs } : null;
       }
       default: return resolveAcpExecutable(cli, { env });
@@ -443,7 +456,7 @@ function probeEnv(cli: CliName): NodeJS.ProcessEnv {
   return {
     ...process.env,
     ...providerSelfUpdateEnv(cli),
-    ...(cli === "cursor" ? resolvePinnedCursorAgentCli()?.env : {}),
+    ...(cli === "cursor" ? getCachedPinnedCursorAgentCli()?.env : {}),
   };
 }
 
@@ -452,6 +465,7 @@ async function refreshProcessPathFromShell(): Promise<void> {
     env: process.env,
     includeInteractiveShell: true,
     timeoutMs: 2_000,
+    nonBlocking: true,
   });
   if (nextPath) {
     // Collapse any case-variant `Path` duplicates (Windows) so callers that
@@ -1619,6 +1633,7 @@ export async function detectAllAuth(
 
 export function resetLocalProviderDetectionCache(): void {
   cachedLocalProviders = null;
+  cachedPinnedCursorCli = null;
   clearLocalProviderInspectionCache();
 }
 

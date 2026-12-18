@@ -87,6 +87,21 @@ export class UnsupportedRemoteCommandError extends Error {
   }
 }
 
+export function isUnsupportedRemoteCommandError(error: unknown): error is UnsupportedRemoteCommandError {
+  if (error instanceof UnsupportedRemoteCommandError) return true;
+  if (!error || typeof error !== "object") return false;
+  const record = error as { name?: unknown; code?: unknown };
+  return record.name === "UnsupportedRemoteCommandError" || record.code === "unsupported_action";
+}
+
+/** User-facing version-skew copy that never leaks raw internal RPC action names. */
+export function formatUnsupportedRemoteCommandMessage(machineName?: string | null): string {
+  const trimmed = machineName?.trim();
+  return trimmed
+    ? `Update ${BRAND.NAME} on ${trimmed} to use this.`
+    : `Update ${BRAND.NAME} on that machine to use this.`;
+}
+
 export class CommandCaller {
   private readonly readCache = createCoalescingReadCache(READ_CACHE_TTL_MS);
   private readonly lastSuccessfulReads = new Map<string, unknown>();

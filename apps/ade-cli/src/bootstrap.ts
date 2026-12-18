@@ -971,6 +971,7 @@ export function createHeadlessAdeCliAgentEnv(
     env: next,
     includeInteractiveShell: true,
     timeoutMs: 1_000,
+    nonBlocking: true,
   });
   if (nextPath) setPathEnvValue(next, nextPath);
   applyShellConfigEnv({
@@ -1232,16 +1233,22 @@ export async function createAdeRuntime(args: {
   assertLocalProjectDataAvailable(projectRoot);
   const projectAdeDir = resolveProjectAdeDir(projectRoot);
   const hadAdeDb = fs.existsSync(path.join(projectAdeDir, "ade.db"));
-  // On Windows each project's credential store is sealed with its own DPAPI
-  // key, decrypted in a PowerShell child on first read. Linear's status checks
-  // below read it synchronously, blocking the brain's event loop 440-690 ms
-  // for every project runtime it starts. Decrypt it off the loop here, beside
-  // the base-ref lookup; the key is cached, so those reads find it ready. Only an
-  // existing key is read (never created): a project without one is left as before.
+  const machineRuntimeLayout = resolveMachineAdeLayout();
+  // On Windows each project's and machine's credential store may be sealed with
+  // its own DPAPI key, decrypted in a PowerShell child on first read. Decrypt
+  // both off the event loop here, beside the base-ref lookup; the keys are
+  // cached, so synchronous reads find them ready. Only existing keys are read
+  // (never created): a store without one is left as before.
+  const projectSecretsDir = path.join(projectAdeDir, "secrets");
+  const warmMachineSecrets = process.platform === "win32"
+    && path.resolve(machineRuntimeLayout.secretsDir) !== path.resolve(projectSecretsDir);
   const [baseRef] = await Promise.all([
     detectDefaultBaseRef(projectRoot),
     process.platform === "win32"
-      ? readExistingOsBoundKeyMaterialAsync(path.join(projectAdeDir, "secrets")).catch(() => null)
+      ? readExistingOsBoundKeyMaterialAsync(projectSecretsDir).catch(() => null)
+      : null,
+    warmMachineSecrets
+      ? readExistingOsBoundKeyMaterialAsync(machineRuntimeLayout.secretsDir).catch(() => null)
       : null,
   ]);
   enterBootPhase("db_open");
@@ -1249,7 +1256,6 @@ export async function createAdeRuntime(args: {
   const runtimeSocketPath = typeof resolvedArgs.runtimeSocketPath === "string"
     ? resolvedArgs.runtimeSocketPath.trim() || paths.socketPath
     : paths.socketPath;
-  const machineRuntimeLayout = resolveMachineAdeLayout();
   // On Windows a machine brain also answers on its endpoint's older pipe names.
   const machineRuntimeEndpointNames = resolveMachineEndpointNames().runtime;
   const servesMachineEndpoint = servesMachineRuntimeEndpoint(runtimeSocketPath, machineRuntimeEndpointNames);

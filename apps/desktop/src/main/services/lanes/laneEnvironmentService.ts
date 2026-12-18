@@ -227,6 +227,7 @@ function laneSetupProcessEnv(overrides: Record<string, string> = {}): NodeJS.Pro
     env,
     includeInteractiveShell: true,
     preferShellOrder: true,
+    nonBlocking: true,
   }));
   return stripHostRuntimeEnv(env);
 }

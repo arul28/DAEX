@@ -67,6 +67,7 @@ import type { AdapterEvents, AdapterInfra } from "./types";
 import { guardPreloadPassPinnedMembers } from "./preloadPassPins";
 import { createSearchNamespace } from "./search";
 import { BRAND } from "../../../shared/brand";
+import { WEB_HOST_CAPABILITIES, type WebHostCapabilities } from "./hostCapabilities";
 
 export type AdeWebAdapter = {
   ade: Window["ade"];
@@ -169,7 +170,18 @@ export function createAdeWebAdapter(
   const githubDirect = createWebGithubDirectNamespace(accountClient);
   const accountSettings = createAccountSettingsNamespace(infra, accountClient);
 
+  const hostCapabilities: WebHostCapabilities = {
+    checkAction: (action, pin) => {
+      const machineName = (pin?.kind === "remote" ? pin.runtimeName?.trim() : null)
+        || client.getStatus().hostName?.trim()
+        || null;
+      if (!commands.knowsActions()) return { supported: null, machineName };
+      return { supported: commands.hasAction(action), machineName };
+    },
+  };
+
   const surface = {
+    [WEB_HOST_CAPABILITIES]: hostCapabilities,
     app: createAppNamespace(infra),
     account: createAccountNamespace(accountClient),
     accountSettings,
