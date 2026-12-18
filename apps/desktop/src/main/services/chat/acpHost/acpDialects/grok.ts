@@ -79,14 +79,15 @@
  *    something else, so the degradation note names it.
  */
 
-import fs from "node:fs";
 import path from "node:path";
 import { isPathInside } from "../../../shared/pathCompare";
-import type { AcpToolCallUpdate } from "../acpProtocolTypes";
+import { resolvePathWithinRoot } from "../../../shared/utils";
+import { stripExtendedLengthPrefix } from "../../../../../shared/pathContainment";
 import {
   capability,
   capabilityAbsent,
   defineAcpDialect,
+  type AcpAutoEditAllowOption,
   type AcpBackgroundReportTurn,
   type AcpExtensionNotificationReader,
   type AcpRewind,
@@ -176,33 +177,37 @@ export function grokPermissionModeFlags(permissionMode: string | null | undefine
 }
 
 /** Set in the spawn env of an Accept edits Grok chat; a pool key, never read by Grok. */
-export const GROK_ACCEPT_EDITS_POOL_ENV = "DAEX_GROK_ACCEPT_EDITS";
+const GROK_ACCEPT_EDITS_POOL_ENV = "DAEX_GROK_ACCEPT_EDITS";
 
 /** Grok's approval that allows every later edit inside the session folder. */
-export const GROK_ALLOW_EDITS_SESSION_OPTION = "allow-edits-session";
+const GROK_ALLOW_EDITS_SESSION_OPTION = "allow-edits-session";
 const GROK_EDIT_TOOL_KINDS: ReadonlySet<string> = new Set(["edit", "write"]);
-/** A `rawInput` key that names a file (`file_path`, `notebook_path`, `target`). */
-const GROK_PATH_INPUT_KEY = /(?:path|file|target|destination)$/i;
+/** The edit shapes measured live (1.0.112). Another shape asks the person. */
+const GROK_AUTO_EDIT_VARIANTS: ReadonlySet<string> = new Set(["Write", "SearchReplace"]);
 
 /**
- * The path with its existing ancestors' links resolved (the file itself may
- * not exist yet), so a link inside the folder that points out of it is judged
- * by where it points, as Grok judges it ("symlinks followed").
+ * Whether one edit path stays in the session folder. The spelling is checked
+ * first, so a path to another folder or a network share never touches the disk
+ * (a share's realpath can block for about 20 s). Then the shared link-aware
+ * walk judges a link by where it points, dangling or not, as Grok does
+ * ("symlinks followed"). A name Windows reads as another (`.git.`, `.git `,
+ * `name:stream`) and `~` ask instead.
  */
-function grokRealPath(target: string): string {
-  const resolved = path.resolve(target);
-  const trailing: string[] = [];
-  let current = resolved;
-  for (;;) {
-    try {
-      const real = fs.realpathSync.native(current);
-      return trailing.length ? path.join(real, ...trailing.reverse()) : real;
-    } catch {
-      const parent = path.dirname(current);
-      if (parent === current) return resolved;
-      trailing.push(path.basename(current));
-      current = parent;
-    }
+function grokEditPathStaysInLane(candidate: string, cwd: string): boolean {
+  const spelled = stripExtendedLengthPrefix(candidate.trim());
+  if (!spelled || spelled.startsWith("~")) return false;
+  if (!isPathInside(path.resolve(cwd, spelled), cwd)) return false;
+  const underGitOrAmbiguous = (relative: string) =>
+    relative.split(/[\\/]/).some((segment) => segment.toLowerCase() === ".git" || /[. ]$/.test(segment) || segment.includes(":"));
+  if (underGitOrAmbiguous(path.relative(cwd, path.resolve(cwd, spelled)))) return false;
+  try {
+    const realRoot = resolvePathWithinRoot(cwd, ".");
+    const real = resolvePathWithinRoot(cwd, spelled, { allowMissing: true });
+    return !underGitOrAmbiguous(path.relative(realRoot, real));
+  } catch {
+    // An escape, a broken link or an unreadable folder is not an error here:
+    // it only means the card shows and the person decides.
+    return false;
   }
 }
 
@@ -212,49 +217,36 @@ function grokRealPath(target: string): string {
  * "deny rules and protected files such as `.git/hooks` still apply" (Grok's
  * guide). Measured live on 1.0.112 with a signed-in account:
  *
- * - A write asks with `kind: "edit"`, `rawInput { variant, file_path, ... }`
- *   and the options `allow-edits-session`, `allow-once`, `reject-once`.
- *   Answering `allow-edits-session` let the next edit in the folder (a
- *   `search_replace`) run without a prompt.
+ * - A write asks with `kind: "edit"`, `rawInput { variant: "Write" |
+ *   "SearchReplace", file_path, ... }`, no `locations`, and the options
+ *   `allow-edits-session`, `allow-once`, `reject-once`. Answering
+ *   `allow-edits-session` let the next edit in the folder run without a prompt.
  * - Grok offers `allow-edits-session` for a file outside the folder too, and
  *   for a protected file, which it marks with `_meta { kind, description }`
  *   (`git_hooks` for `.git/hooks` and `.git/config`, `claude_settings` for
  *   `.claude/settings.json`), before and after the grant.
- * - The grant ends with the session: a `session/close` and `session/resume`
+ * - The grant ends with the session: `session/close` then `session/resume`
  *   in the same process asked again.
  *
- * So DAEX answers only an edit with no `_meta`, outside `.git`, whose every
- * named path is inside the chat's folder after links are resolved. Anything
- * else, and every command, shows the card. An edit Grok asks about after the
- * grant is one the grant does not cover, so it is never re-answered blindly.
+ * So DAEX answers only a measured edit shape with flat input, no `_meta`, and
+ * a `file_path` (and any `locations`) inside the session folder, outside
+ * `.git`. Everything else, and every command, shows the card. An edit Grok
+ * asks about after the grant is one the grant does not cover.
  */
-export function grokAutoEditAllowOption(
-  pending: {
-    toolCall: AcpToolCallUpdate;
-    options: readonly { optionId: string }[];
-    meta?: Readonly<Record<string, unknown>>;
-  },
-  context: { cwd: string },
-): string | null {
+export const grokAutoEditAllowOption: AcpAutoEditAllowOption = (pending, context) => {
   if (!GROK_EDIT_TOOL_KINDS.has(String(pending.toolCall.kind ?? ""))) return null;
   if (!pending.options.some((option) => option.optionId === GROK_ALLOW_EDITS_SESSION_OPTION)) return null;
   // Any note Grok attaches (a protected file) is for the person.
   if (pending.meta && Object.keys(pending.meta).length > 0) return null;
-  if (!context.cwd.trim()) return null;
-  const input = grokRecord(pending.toolCall.rawInput) ?? {};
-  const paths = [
-    ...Object.entries(input).filter(([key]) => GROK_PATH_INPUT_KEY.test(key)).map(([, value]) => value),
-    ...(pending.toolCall.locations ?? []).map((location) => location.path),
-  ];
-  if (!paths.length || !paths.every((value) => typeof value === "string" && value.trim().length > 0)) return null;
-  const root = grokRealPath(context.cwd);
-  const inside = (paths as string[]).every((candidate) => {
-    const real = grokRealPath(path.resolve(context.cwd, candidate));
-    if (!isPathInside(real, root)) return false;
-    return !path.relative(root, real).split(/[\\/]/).some((segment) => segment.toLowerCase() === ".git");
-  });
-  return inside ? GROK_ALLOW_EDITS_SESSION_OPTION : null;
-}
+  const input = grokRecord(pending.toolCall.rawInput);
+  if (!input || typeof input.variant !== "string" || !GROK_AUTO_EDIT_VARIANTS.has(input.variant)) return null;
+  if (Object.values(input).some((value) => value !== null && typeof value === "object")) return null;
+  if (typeof input.file_path !== "string" || !context.cwd.trim()) return null;
+  const paths = [input.file_path, ...(pending.toolCall.locations ?? []).map((location) => location.path)];
+  return paths.every((candidate) => typeof candidate === "string" && grokEditPathStaysInLane(candidate, context.cwd))
+    ? GROK_ALLOW_EDITS_SESSION_OPTION
+    : null;
+};
 
 const grokRecord = (value: unknown): Record<string, unknown> | null =>
   value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : null;

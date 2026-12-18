@@ -513,6 +513,16 @@ export type AcpAsyncQuestion = {
 /** Reads one turn's real outcome after `session/prompt` answers. Never throws. */
 export type AcpTurnOutcomeCheck = (response: AcpPromptResponse | null) => Promise<AcpTurnFailure | null>;
 
+/** See `AcpDialect.autoEditAllowOption`. `cwd` is the folder the agent session opened in. */
+export type AcpAutoEditAllowOption = (
+  pending: {
+    toolCall: AcpToolCallUpdate;
+    options: readonly { optionId: string }[];
+    meta?: Readonly<Record<string, unknown>>;
+  },
+  context: { cwd: string },
+) => string | null;
+
 /**
  * Read one usage payload. The host calls it with a `usage_update` as each one
  * arrives, and with the `session/prompt` result when the turn ends; a reader
@@ -904,11 +914,7 @@ export type AcpDialectBase = {
    * inside `cwd`, and never one for a request the agent marked for the person
    * (a protected file), may be returned.
    */
-  readonly autoEditAllowOption?: (pending: {
-    toolCall: AcpToolCallUpdate;
-    options: readonly { optionId: string }[];
-    meta?: Readonly<Record<string, unknown>>;
-  }, context: { cwd: string }) => string | null;
+  readonly autoEditAllowOption?: AcpAutoEditAllowOption;
 
   /**
    * How this agent loads extra skill folders for one session, for DAEX's

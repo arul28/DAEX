@@ -2350,6 +2350,17 @@ describe("pooling", () => {
     expect(forModel("grok-4")).not.toBe(forModel("grok-4-fast"));
   });
 
+  it("never shares a Grok process between Accept edits and Ask", () => {
+    // Grok 1.0.112 refuses `acceptEdits` off its daemon, so both spawn at
+    // `default`. Grok keeps the Accept edits grant in the process for a live
+    // session; a chat lowered to Ask must not rejoin that process.
+    const plan = (permissionMode: string) =>
+      grokDialect.buildSpawnPlan({ binaryPath: "/bin/grok", cwd: "/lane", baseEnv: {}, permissionMode });
+    expect(plan("auto-edit").args).toEqual(plan("default").args);
+    expect(hashPoolEnv(plan("auto-edit").env, grokDialect.poolEnvKeys))
+      .not.toBe(hashPoolEnv(plan("default").env, grokDialect.poolEnvKeys));
+  });
+
   it("hashes only the declared environment keys", () => {
     const base = hashPoolEnv({ QWEN_HOME: "/h", IRRELEVANT: "1" }, ["QWEN_HOME"]);
     const same = hashPoolEnv({ QWEN_HOME: "/h", IRRELEVANT: "2" }, ["QWEN_HOME"]);

@@ -48,6 +48,12 @@ export type AcpRuntimeState<TSteer = unknown> = {
    * spelling (Devin's own mode, `bypass`; every other agent's ACP ladder value).
    */
   openedModeValue?: string;
+  /**
+   * The folder the agent session was opened in. An ACP runtime is not rebuilt
+   * when the chat's folder changes, so checks about the agent's own folder
+   * (Grok's accept-edits answer) read this, not the chat's current one.
+   */
+  sessionCwd?: string;
   /** Identity of the spawn this session was opened on. A change forces a restart. */
   invocationKey: string;
   /**
@@ -637,6 +643,7 @@ export async function createAcpRuntime<TSteer>(
     session,
     permissionMode: args.permissionMode,
     openedModeValue: args.nativeModeValue,
+    sessionCwd: args.owner.laneWorktreePath,
     invocationKey: args.invocationKey,
     invocationKeyWithoutEffortFlag: acpInvocationKeyWithout(args.spawnPlan, args.dialect.reasoningEffortOption?.spawnFlag),
     activeTurnId: null,
