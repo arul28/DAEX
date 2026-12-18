@@ -619,13 +619,16 @@ export function createLaneEnvironmentService({
     command: string[],
     cwd: string,
     timeoutMs = 120_000,
-    options: { guardMemory?: boolean; lowPriority?: boolean; onLine?: (line: string) => void } = {}
+    options: { guardMemory?: boolean; lowPriority?: boolean; onLine?: (line: string) => void; laneId?: string } = {}
   ): Promise<SpawnResult> {
     const [cmd, ...args] = command;
     if (!cmd) {
       return { exitCode: 1, stdout: "", stderr: "Missing command", tail: "" };
     }
     const env = await laneSetupProcessEnv();
+    if (options.laneId && processes.isCleanupRequested(options.laneId)) {
+      return { exitCode: 1, stdout: "", stderr: CANCELLED_FOR_CLEANUP_MESSAGE, tail: CANCELLED_FOR_CLEANUP_MESSAGE };
+    }
     return runSpawn(resolveCliSpawnInvocation(cmd, args, env), cwd, env, timeoutMs, options);
   }
 
@@ -690,7 +693,7 @@ export function createLaneEnvironmentService({
       args.push(...docker.services);
     }
 
-    return execCommand(["docker", ...args], worktreePath, 300_000);
+    return execCommand(["docker", ...args], worktreePath, 300_000, { laneId });
   }
 
   // Any command runs here, like the setup script beside it. Both come only
@@ -866,7 +869,7 @@ export function createLaneEnvironmentService({
         }
       }
       const result = await timedCommand(progress, step, dep.command.join(" "), (onLine) =>
-        execCommand(dep.command, cwd, LANE_ENV_COMMAND_TIMEOUT_MS, { guardMemory: true, lowPriority: true, onLine }));
+        execCommand(dep.command, cwd, LANE_ENV_COMMAND_TIMEOUT_MS, { guardMemory: true, lowPriority: true, onLine, laneId }));
       if (processes.isCleanupRequested(laneId)) {
         failures.push(CANCELLED_FOR_CLEANUP_MESSAGE);
         break;
@@ -1036,6 +1039,7 @@ export function createLaneEnvironmentService({
     timeoutMs: number,
   ): Promise<string | null> {
     for (const command of commands) {
+      if (processes.isCleanupRequested(laneId)) return CANCELLED_FOR_CLEANUP_MESSAGE;
       const result = await timedCommand(progress, step, command.label, (onLine) =>
         runSpawn(command.invocation, worktreePath, env, timeoutMs, { guardMemory: true, lowPriority: true, onLine }));
       if (result.stoppedForMemory) {
@@ -1085,6 +1089,7 @@ export function createLaneEnvironmentService({
     laneId: string,
   ): Promise<string | null> {
     const env = await setupScriptEnv(resolved, laneVars);
+    if (processes.isCleanupRequested(laneId)) return CANCELLED_FOR_CLEANUP_MESSAGE;
     const commands: SetupInvocation[] = declared.commands.map(
       (line) => ({ label: line, invocation: resolveShellInvocation(line, env) }),
     );
