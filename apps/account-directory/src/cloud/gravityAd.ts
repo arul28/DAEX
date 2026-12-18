@@ -1,6 +1,6 @@
 import type { ModelUsage } from "@gravity-ai/api";
 import { isGravityUrl, type CloudPaidPlanId, type CloudSponsoredAd, type CloudSponsoredGravityAd, type CloudSponsoredPick, type CloudSponsoredRenderer, type CloudSponsoredSurface } from "./contract";
-import type { AccountRow } from "./store";
+import { boughtPlanIdOf, type AccountRow } from "./store";
 
 // Gravity's answers in DAEX's shapes (`gravity.ts` asks, this module reads):
 // an ad as a card (the checked links and copy, the design for Gravity's own
@@ -293,8 +293,8 @@ export function modelUsageOf(text: string | null): ModelUsage | null {
  */
 export type GravityUserTags = { plan: "free" | CloudPaidPlanId; surface: CloudSponsoredSurface; chat: "cloud" | "free_models" };
 
-export function gravityUserTags(account: Pick<AccountRow, "plan" | "paid_plan"> | null, surface: CloudSponsoredSurface, freeModel: boolean): GravityUserTags {
-  return { plan: account?.plan === "paid" ? account.paid_plan : "free", surface, chat: freeModel ? "free_models" : "cloud" };
+export function gravityUserTags(account: Pick<AccountRow, "plan" | "paid_plan" | "comp_plan"> | null, surface: CloudSponsoredSurface, freeModel: boolean): GravityUserTags {
+  return { plan: account ? boughtPlanIdOf(account) : "free", surface, chat: freeModel ? "free_models" : "cloud" };
 }
 
 /** EU member states, the rest of the EEA, the UK and Switzerland: GDPR (or its local twin) applies. */

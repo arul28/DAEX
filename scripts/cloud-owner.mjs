@@ -12,8 +12,16 @@
 const USAGE = `Usage: node scripts/cloud-owner.mjs <command> [args]
 
 Accounts (an email, or a Clerk user id that starts with user_):
-  show <account>                         the real plan, the test, what is in force, the change log
-  act-as <account> <free|plus|pro|max>   the account acts as that plan (limits, hours, cards); Stripe untouched
+  show <account>                         the real plan, gift, bonus credits, test, what is in force, the change log
+  comp <account> <plus|pro|max|off>      give a real paid plan everywhere (Revyl, App Store builds, monthly renewals,
+                                         idle cleanup) at $0 with no end date by default; off takes it back like a
+                                         normal downgrade. Options: --days N (optional end date), --note "why",
+                                         --force (stack on an active Stripe sub), --no-email (skip welcome email)
+  comp-list                              list every active gifted account and every active act-as/limits test
+  bonus <account> <credits>              add never-expiring bonus credits to any account (same bucket as promo codes
+                                         and referrals; credits in the account's app scale). Options: --note "why",
+                                         --no-email (skip notification email)
+  act-as <account> <free|plus|pro|max>   testing only: account acts as that plan (max 90 days); real-plan routes stay real
   limits <account> [--computers N] [--credits N | --hours N]
                                          its own computer limit and monthly credits this period
                                          (the iPhone draws from them; none: clear it; no option: clear both).
@@ -125,6 +133,8 @@ function fail(message) {
 
 /** The options each command takes; any other is refused before a request goes. */
 const COMMAND_OPTIONS = {
+  comp: ["days", "note", "force", "no-email"],
+  bonus: ["note", "no-email"],
   "act-as": ["days", "note"],
   limits: ["computers", "credits", "hours", "days", "note"],
   set: ["note"],
@@ -139,7 +149,7 @@ const COMMAND_OPTIONS = {
   "ledger-resolve": ["key", "entry", "before", "note", "reopen"],
 };
 /** Options that take no value. */
-const FLAG_OPTIONS = new Set(["confirm", "all", "json", "include-resolved", "reopen"]);
+const FLAG_OPTIONS = new Set(["confirm", "all", "json", "include-resolved", "reopen", "force", "no-email"]);
 
 function readOptions(command, args) {
   const allowed = COMMAND_OPTIONS[command] ?? [];
@@ -207,10 +217,18 @@ function printAccount({ account, warnings = [] }) {
   // Credits in the scale the account's DAEX app shows (10 under Pricing v3); an older server answers old units only.
   const scale = account.creditScale ?? 1;
   const credits = (part, key) => count(part[key === "used" ? "usedCredits" : "credits"] ?? part[key === "used" ? "usedHours" : "hours"]);
+  const realPlan = account.real.effectivePlan ?? account.real.plan;
+  const stripeLabel = account.real.stripeStatus ? `${account.real.plan} (${account.real.stripeStatus})` : "none";
   const lines = [
     `${account.email ?? account.userId} (${account.userId})`,
     `  Credits:    ${scale > 1 ? `Pricing v3 scale (x${scale}), as a current DAEX app shows them; an app before Pricing v3 shows a tenth` : "the old scale (Pricing v3 doesn't reach this account)"}`,
-    `  Real plan:  ${account.real.plan} · ${account.real.computers} computers · ${credits(account.real)} credits this period · Stripe ${account.real.stripeStatus ?? "none"}`,
+    `  Real plan:  ${realPlan} · ${account.real.computers} computers · ${credits(account.real)} credits this period · Stripe ${stripeLabel}`,
+    account.comp
+      ? `  Gifted:     ${account.comp.plan} · ${account.comp.until ? `ends ${when(account.comp.until)}` : "no end date"}${account.comp.note ? ` · "${account.comp.note}"` : ""}`
+      : "  Gifted:     none",
+    ...(account.bonus
+      ? [`  Bonus:      ${count(account.bonus.leftCredits ?? account.bonus.leftHours)} credits left (${count(account.bonus.grantedCredits ?? account.bonus.grantedHours)} granted, never expire)`]
+      : []),
     account.test
       ? `  Test:       ${[account.test.plan && `acts as ${account.test.plan}`, account.test.computers != null && `${account.test.computers} computers`, account.test.hours != null && `${credits(account.test)} credits`].filter(Boolean).join(" · ")} · ends ${when(account.test.until)}${account.test.note ? ` · "${account.test.note}"` : ""}`
       : "  Test:       none",
@@ -246,6 +264,63 @@ switch (command) {
   case "show":
     printAccount(await call("account", accountRef(rest[0])));
     break;
+  case "comp": {
+    const target = rest[1];
+    if (!["plus", "pro", "max", "off"].includes(target)) fail(`comp takes plus, pro, max or off.\n\n${USAGE}`);
+    const compDays = options.days !== undefined ? whole("days", options.days) : undefined;
+    if (compDays === 0) fail("--days must be at least 1.");
+    printAccount(await call("account", {
+      ...accountRef(rest[0]),
+      comp: target === "off" ? null : target,
+      ...(compDays !== undefined ? { compDays } : {}),
+      ...(options.note ? { note: options.note } : {}),
+      ...(options.force ? { force: true } : {}),
+      ...(options["no-email"] ? { sendEmail: false } : {}),
+    }));
+    break;
+  }
+  case "comp-list": {
+    const result = await call("comps", {});
+    const comps = result.comps ?? [];
+    const tests = result.tests ?? [];
+    if (!comps.length) {
+      console.log("No active gifted accounts.");
+    } else {
+      console.log(`Gifted accounts (${comps.length}${result.compsTruncated ? "+; showing first 200" : ""}):`);
+      console.table(comps.map((row) => ({
+        user: row.userId,
+        plan: row.plan,
+        stripe: row.stripeStatus ? `${row.stripePlan} (${row.stripeStatus})` : "none",
+        used: `${count(row.usedCredits)} / ${count(row.includedCredits)}`,
+        bonus: count(row.bonusCredits),
+        ends: row.until ? when(row.until) : "never",
+        note: row.note ?? "-",
+      })));
+    }
+    if (tests.length) {
+      console.log(`\nActive act-as / limits tests (${tests.length}${result.testsTruncated ? "+; showing first 200" : ""}):`);
+      console.table(tests.map((row) => ({
+        user: row.userId,
+        real: row.compPlan ? `${row.compPlan} (gifted)` : row.stripePlan,
+        test: [row.testPlan && `acts as ${row.testPlan}`, row.computers != null && `${row.computers} computers`, row.credits != null && `${count(row.credits)} credits`].filter(Boolean).join(" · "),
+        ends: when(row.until),
+        note: row.note ?? "-",
+      })));
+    }
+    break;
+  }
+  case "bonus": {
+    const raw = rest[1];
+    const amount = raw && /^\d+$/.test(raw) ? Number(raw) : Number.NaN;
+    if (!Number.isSafeInteger(amount) || amount < 1) fail(`bonus takes an account and a positive whole number of credits.\n\n${USAGE}`);
+    printAccount(await call("account", {
+      ...accountRef(rest[0]),
+      bonusCredits: amount,
+      ...(options.note ? { note: options.note } : {}),
+      ...(options["no-email"] ? { sendEmail: false } : {}),
+    }));
+    break;
+  }
   case "act-as": {
     const plan = rest[1];
     if (!["free", "plus", "pro", "max"].includes(plan)) fail(`act-as takes free, plus, pro or max.\n\n${USAGE}`);

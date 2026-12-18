@@ -40,6 +40,7 @@ import {
   groupByUser,
   hoursState,
   isOutOfHours,
+  isCompAccount,
   isOwnEnvironment,
   isPendingId,
   isProductionCloud,
@@ -747,7 +748,7 @@ async function captureDailyAnalytics(env: CloudEnv, waitUntil: CloudWaitUntil, c
   for (const account of accounts) {
     const entry = counts.get(account.user_id);
     if (!entry) continue;
-    captureCloudDay(env, waitUntil, account.user_id, day, planIdOf(account), { ...entry, computers: owned.get(account.user_id)?.length ?? 0 });
+    captureCloudDay(env, waitUntil, account.user_id, day, planIdOf(account), { ...entry, computers: owned.get(account.user_id)?.length ?? 0 }, isCompAccount(account));
   }
 }
 

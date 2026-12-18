@@ -405,3 +405,37 @@ export function freePeriodFor(now: number): { start: number; end: number } {
     end: Date.UTC(date.getUTCFullYear(), date.getUTCMonth() + 1, 1),
   };
 }
+
+/** Adds `months` UTC calendar months to `anchorMs`, clamping to the target month's last day (Jan 31 -> Feb 28/29 -> Mar 31). */
+function addUtcMonths(anchorMs: number, months: number): number {
+  const anchor = new Date(anchorMs);
+  const totalMonths = anchor.getUTCFullYear() * 12 + anchor.getUTCMonth() + months;
+  const year = Math.floor(totalMonths / 12);
+  const month = ((totalMonths % 12) + 12) % 12;
+  const lastDay = new Date(Date.UTC(year, month + 1, 0)).getUTCDate();
+  const day = Math.min(anchor.getUTCDate(), lastDay);
+  return Date.UTC(
+    year,
+    month,
+    day,
+    anchor.getUTCHours(),
+    anchor.getUTCMinutes(),
+    anchor.getUTCSeconds(),
+    anchor.getUTCMilliseconds(),
+  );
+}
+
+/**
+ * The monthly period holding `now`, anchored on `anchorMs` (like a monthly
+ * Stripe subscription: granted on the 18th, renews on the 18th each month).
+ */
+export function monthlyPeriodFor(anchorMs: number, now: number): { start: number; end: number } {
+  const base = Number.isFinite(anchorMs) && anchorMs > 0 ? anchorMs : now;
+  if (now < base) return { start: base, end: addUtcMonths(base, 1) };
+  const anchorDate = new Date(base);
+  const nowDate = new Date(now);
+  let months = Math.max(0, (nowDate.getUTCFullYear() - anchorDate.getUTCFullYear()) * 12 + (nowDate.getUTCMonth() - anchorDate.getUTCMonth()));
+  while (months > 0 && addUtcMonths(base, months) > now) months -= 1;
+  while (addUtcMonths(base, months + 1) <= now) months += 1;
+  return { start: addUtcMonths(base, months), end: addUtcMonths(base, months + 1) };
+}

@@ -13,6 +13,7 @@ import {
   usesHours,
   type CloudOffers,
   freePeriodFor,
+  monthlyPeriodFor,
   hoursMilliFor,
   isMeteredStatus,
   isRestingStatus,
@@ -405,6 +406,14 @@ export type AccountRow = {
   test_hours_milli?: number | null;
   test_until?: number | null;
   test_note?: string | null;
+  /**
+   * Owner-gifted real paid plan (migration 0131, `ownerAccounts.ts`): acts
+   * like a real paying Plus/Pro/Max everywhere without touching Stripe billing.
+   */
+  comp_plan?: string | null;
+  comp_until?: number | null;
+  comp_note?: string | null;
+  comp_granted_at?: number | null;
   /** Pricing v3 (migration 0084): when a reply's ad request delivered the ads notice to an account that never answered it (`adPrice.ts` `adsOnHere`). */
   ad_notice_shown_at?: number | null;
   /** Pricing v3 (migration 0084): the account's first counted proof, not a Free Models one (`adPrice.ts` `UNANSWERED_PROOF_MS`). */
@@ -1400,12 +1409,38 @@ export function groupByUser<T extends { user_id: string }>(rows: T[]): Map<strin
 
 /* ---- Accounts ---- */
 
-/** {@link accountRules} is `paid`, as SQL on a `cloud_accounts` row. The two must say the same. */
-export const PAID_RULES_SQL = "(plan = 'paid' and coalesce(stripe_status, '') <> 'past_due')";
+/** SQL: the account holds an active owner-gifted plan (`comp_plan`). Always boolean (never SQL NULL). */
+export const COMP_PLAN_SQL = "(coalesce(comp_plan, '') in ('plus', 'pro', 'max'))";
 
-/** `past_due` puts a paid account on free-plan rules until a paid invoice. */
-export function accountRules(account: Pick<AccountRow, "plan" | "stripe_status">): "free" | "paid" {
+/** SQL: Stripe-only paid rules (`past_due` excluded). Matches {@link stripeRules}. */
+const STRIPE_PAID_RULES_SQL = "(plan = 'paid' and coalesce(stripe_status, '') <> 'past_due')";
+
+/** {@link accountRules} is `paid`, as SQL on a `cloud_accounts` row. Always boolean (never SQL NULL). The two must say the same. */
+export const PAID_RULES_SQL = `(${STRIPE_PAID_RULES_SQL} or ${COMP_PLAN_SQL})`;
+
+/** The owner-gifted paid plan in force (`ownerAccounts.ts`), or null. */
+export function compPlanOf(account: Partial<Pick<AccountRow, "comp_plan">>): CloudPaidPlanId | null {
+  const plan = account.comp_plan;
+  return isPaidPlanId(plan) ? plan : null;
+}
+
+/** Whether the account is currently on an owner-gifted paid plan. */
+export const isCompAccount = (account: Partial<Pick<AccountRow, "comp_plan">>): boolean => compPlanOf(account) != null;
+
+/** Stripe-only paid rules (`past_due` puts a Stripe-paid account on free rules until a paid invoice). Never includes gifted plans. */
+export function stripeRules(account: Pick<AccountRow, "plan" | "stripe_status">): "free" | "paid" {
   return account.plan === "paid" && account.stripe_status !== "past_due" ? "paid" : "free";
+}
+
+/** What the person pays Stripe for (`past_due` included). Never includes gifted plans. */
+export function stripePlanIdOf(account: Pick<AccountRow, "plan" | "paid_plan">): CloudPlanId {
+  return account.plan === "paid" ? paidPlanOf(account) : "free";
+}
+
+/** `past_due` puts a Stripe-paid account on free-plan rules until a paid invoice; an active gift always uses paid rules. */
+export function accountRules(account: Pick<AccountRow, "plan" | "stripe_status" | "comp_plan">): "free" | "paid" {
+  if (compPlanOf(account) != null) return "paid";
+  return stripeRules(account);
 }
 
 /** Which paid plan the row names (the column defaults to Plus). */
@@ -1429,31 +1464,37 @@ export function testPlanOf(account: Partial<TestFields>): CloudPlanId | null {
   return plan === "free" || isPaidPlanId(plan) ? plan : null;
 }
 
+/** When both an active gift and a paid Stripe plan exist, keep the higher-ranked tier so a lower gift never shrinks paid limits. */
+function higherPaidPlan(comp: CloudPaidPlanId | null, stripe: CloudPlanId): CloudPlanId {
+  if (!comp) return stripe;
+  if (stripe === "free") return comp;
+  return PAID_PLAN_RANK[comp] >= PAID_PLAN_RANK[stripe] ? comp : stripe;
+}
+
 /**
- * The plan whose limits are in force: `past_due` is the free plan until a
- * paid invoice. The real plan: billing reads this. The
- * account test tool's plan reaches only the paths that ask for it
- * (`limitsPlanIdOf`, `shownPlanIdOf`).
+ * The plan whose limits are in force: an active gifted plan, else Stripe's
+ * plan (`past_due` is Free until a paid invoice). The account test tool's plan
+ * reaches only the paths that ask for it (`limitsPlanIdOf`, `shownPlanIdOf`).
  */
-export function planIdOf(account: Pick<AccountRow, "plan" | "stripe_status" | "paid_plan">): CloudPlanId {
-  return accountRules(account) === "free" ? "free" : paidPlanOf(account);
+export function planIdOf(account: Pick<AccountRow, "plan" | "stripe_status" | "paid_plan" | "comp_plan">): CloudPlanId {
+  return higherPaidPlan(compPlanOf(account), stripeRules(account) === "free" ? "free" : paidPlanOf(account));
 }
 
 /** `planIdOf`, or the account test tool's plan: for limits only (outside agents), never billing. */
-export function limitsPlanIdOf(account: Pick<AccountRow, "plan" | "stripe_status" | "paid_plan"> & Partial<TestFields>): CloudPlanId {
+export function limitsPlanIdOf(account: Pick<AccountRow, "plan" | "stripe_status" | "paid_plan" | "comp_plan"> & Partial<TestFields>): CloudPlanId {
   return testPlanOf(account) ?? planIdOf(account);
 }
 
 /**
  * The plan the person sees and its features follow (sponsored cards, the
- * catalog): the bought plan, `past_due` included, or the test plan.
+ * catalog): the real/gifted plan, `past_due` included, or the test plan.
  */
-export function shownPlanIdOf(account: Pick<AccountRow, "plan" | "paid_plan"> & Partial<TestFields>): CloudPlanId {
+export function shownPlanIdOf(account: Pick<AccountRow, "plan" | "paid_plan" | "comp_plan"> & Partial<TestFields>): CloudPlanId {
   return testPlanOf(account) ?? boughtPlanIdOf(account);
 }
 
 /** Free or paid rules as the person sees them: a test plan's, else `accountRules`. Never for billing. */
-export function shownRulesOf(account: Pick<AccountRow, "plan" | "stripe_status"> & Partial<TestFields>): "free" | "paid" {
+export function shownRulesOf(account: Pick<AccountRow, "plan" | "stripe_status" | "comp_plan"> & Partial<TestFields>): "free" | "paid" {
   const test = testPlanOf(account);
   return test ? (test === "free" ? "free" : "paid") : accountRules(account);
 }
@@ -1472,9 +1513,9 @@ export function includedMilliOf(account: Pick<AccountRow, "included_milli"> & Pa
   return test ? Math.max(CLOUD_PLANS[test].includedMilli, account.included_milli) : account.included_milli;
 }
 
-/** The plan the person pays for, `past_due` included. */
-export function boughtPlanIdOf(account: Pick<AccountRow, "plan" | "paid_plan">): CloudPlanId {
-  return account.plan === "paid" ? paidPlanOf(account) : "free";
+/** The real plan in force (an owner-gifted plan, else what the person pays Stripe for, `past_due` included). */
+export function boughtPlanIdOf(account: Pick<AccountRow, "plan" | "paid_plan" | "comp_plan">): CloudPlanId {
+  return higherPaidPlan(compPlanOf(account), stripePlanIdOf(account));
 }
 
 /**
@@ -1495,13 +1536,13 @@ export function cloudOffers(env: Pick<CloudEnv, "STRIPE_PLAN_PRICE_ID" | "STRIPE
  * until then: the person paid for it. Going over the cheaper plan at the
  * switch is the downgrade's cleanup (`planCleanup.ts`).
  */
-export function computerLimitOf(account: Pick<AccountRow, "plan" | "paid_plan"> & Partial<TestFields>): number {
+export function computerLimitOf(account: Pick<AccountRow, "plan" | "paid_plan" | "comp_plan"> & Partial<TestFields>): number {
   if (account.test_computers != null && account.test_computers >= 0) return account.test_computers;
   return CLOUD_PLANS[computerLimitPlanOf(account)].computerLimit;
 }
 
-/** The plan whose computer limit holds now (`computerLimitOf`): the bought plan, until the period ends, or the test plan. */
-export function computerLimitPlanOf(account: Pick<AccountRow, "plan" | "paid_plan"> & Partial<TestFields>): CloudPlanId {
+/** The plan whose computer limit holds now (`computerLimitOf`): the bought/gifted plan, until the period ends, or the test plan. */
+export function computerLimitPlanOf(account: Pick<AccountRow, "plan" | "paid_plan" | "comp_plan"> & Partial<TestFields>): CloudPlanId {
   return shownPlanIdOf(account);
 }
 
@@ -1617,7 +1658,7 @@ export async function accountDiskGb(env: CloudDb, userId: string, except = ""): 
   return row?.gb ?? 0;
 }
 
-export type DiskDayAccount = Pick<AccountRow, "user_id" | "plan" | "stripe_status">;
+export type DiskDayAccount = Pick<AccountRow, "user_id" | "plan" | "stripe_status" | "comp_plan">;
 
 /**
  * Raises today's peak disk for the account to what its computers hold now.
@@ -1653,16 +1694,16 @@ export function diskDayStatement(env: CloudDb, account: DiskDayAccount, now: num
  * (`startFreshPeriod`). Earned hours never expire.
  */
 
-type EarnedAccount = Pick<AccountRow, "plan" | "stripe_status" | "included_milli" | "extra_reported_milli" | "extra_owed_milli" | "earned_granted_milli" | "earned_used_milli">;
+type EarnedAccount = Pick<AccountRow, "plan" | "stripe_status" | "comp_plan" | "included_milli" | "extra_reported_milli" | "extra_owed_milli" | "earned_granted_milli" | "earned_used_milli">;
 
 /** Earned hours this period may draw from: every grant minus what ended periods drew. */
 export function earnedBalanceMilli(account: Pick<AccountRow, "earned_granted_milli" | "earned_used_milli">): number {
   return Math.max(0, account.earned_granted_milli - account.earned_used_milli);
 }
 
-/** Extra hours this period already billed or owes: never drawn from earned hours. Only paid rules bill them. */
+/** Extra hours this period already billed or owes: never drawn from earned hours. Only Stripe-paid rules bill them. */
 function billedExtraMilli(account: Pick<AccountRow, "plan" | "stripe_status" | "extra_reported_milli" | "extra_owed_milli">): number {
-  return accountRules(account) === "paid" ? Math.max(account.extra_reported_milli, account.extra_owed_milli, 0) : 0;
+  return stripeRules(account) === "paid" ? Math.max(account.extra_reported_milli, account.extra_owed_milli, 0) : 0;
 }
 
 /** What this period draws from earned hours with `liveUsed` used. */
@@ -1681,7 +1722,7 @@ export function earnedLeftMilli(account: EarnedAccount, liveUsed: number): numbe
  * `used_milli`, for the statement that ends a period.
  */
 const EARNED_DRAW_SQL = `min(max(0, earned_granted_milli - earned_used_milli), max(0, used_milli - included_milli - (case
-  when ${PAID_RULES_SQL} then max(extra_reported_milli, extra_owed_milli, 0) else 0 end)))`;
+  when ${STRIPE_PAID_RULES_SQL} then max(extra_reported_milli, extra_owed_milli, 0) else 0 end)))`;
 
 /**
  * The account a grant just landed on: its balance recomputed, and its
@@ -1751,7 +1792,7 @@ export function extraOwedMilli(account: AccountRow, liveUsed: number): number {
 }
 
 export function extraActive(account: AccountRow): boolean {
-  return accountRules(account) === "paid" && account.extra_enabled === 1;
+  return stripeRules(account) === "paid" && account.extra_enabled === 1;
 }
 
 /** `extraActive` as the limits see it: a test Free plan has no extra hours. Never for billing. */
@@ -1784,8 +1825,8 @@ export function isOutOfHours(account: AccountRow, liveUsed: number): boolean {
  * hours are 0, and once its earned hours are used it runs nothing, Small
  * computers included (`isOutOfHoursFor`).
  */
-export function hasNoFreePlan(account: Pick<AccountRow, "plan" | "free_refused_at" | "free_github_hold">): boolean {
-  return account.plan === "free" && (account.free_refused_at != null || account.free_github_hold != null);
+export function hasNoFreePlan(account: Pick<AccountRow, "plan" | "comp_plan" | "free_refused_at" | "free_github_hold">): boolean {
+  return account.plan === "free" && !isCompAccount(account) && (account.free_refused_at != null || account.free_github_hold != null);
 }
 
 /**
@@ -1944,12 +1985,12 @@ async function claimTesterInvites(env: CloudEnv, userId: string, now: number): P
  * wins.
  */
 async function raiseFreeHours(env: CloudEnv, account: AccountRow, now: number): Promise<AccountRow> {
-  if (account.plan !== "free" || account.free_refused_at != null || account.free_github_hold != null) return account;
+  if (account.plan !== "free" || isCompAccount(account) || account.free_refused_at != null || account.free_github_hold != null) return account;
   if (account.included_milli <= 0 || account.included_milli >= FREE_INCLUDED_MILLI) return account;
   const raised = await env.DB.prepare(`
     update cloud_accounts set included_milli = ?,
       warned_80_at = null, warned_95_at = null, warned_zero_at = null, hours_restored_at = case when warned_zero_at is not null then ? else hours_restored_at end, updated_at = ?
-    where user_id = ? and plan = 'free' and free_refused_at is null and free_github_hold is null and included_milli = ? and period_start = ?
+    where user_id = ? and plan = 'free' and comp_plan is null and free_refused_at is null and free_github_hold is null and included_milli = ? and period_start = ?
   `).bind(FREE_INCLUDED_MILLI, now, now, account.user_id, account.included_milli, account.period_start).run();
   if ((raised.meta?.changes ?? 0) !== 1) return account;
   logCloud("cloud.free_hours_raised", { userId: account.user_id, from: account.included_milli, to: FREE_INCLUDED_MILLI });
@@ -1984,8 +2025,58 @@ type FreshPeriodOptions = {
   planChangeGuard?: {
     extras: ReadonlyArray<[keyof AccountRow, unknown]>;
     restoreSamePeriodUsedMilli?: number;
+    expiredBy?: number;
+    requireNotBlocked?: boolean;
+    ownerLog?: CloudCompOwnerLog;
   };
 };
+
+/** Guarded `cloud_owner_log` insert that commits iff the enclosing CAS guard matches the live row. */
+function guardedOwnerLogStatement(
+  env: CloudEnv,
+  userId: string,
+  now: number,
+  ownerLog: CloudCompOwnerLog,
+  guard: { sql: string; binds: Array<string | number | null> },
+): D1PreparedStatement {
+  return env.DB.prepare(`
+    insert into cloud_owner_log (at, action, user_id, detail)
+    select ?, ?, ?, ? where exists (select 1 from cloud_accounts where ${guard.sql})
+  `).bind(now, ownerLog.action, userId, JSON.stringify(ownerLog.detail), ...guard.binds);
+}
+
+/** Optimistic CAS guard shared by period resets, Stripe plan changes, and comp changes. */
+function planChangeCasGuard(
+  account: AccountRow,
+  options?: { expiredBy?: number; requireNotBlocked?: boolean },
+): { sql: string; binds: Array<string | number | null> } {
+  const parts = [
+    "user_id = ?",
+    "period_start = ?",
+    "plan = ?",
+    "paid_plan = ?",
+    "coalesce(stripe_status, '') = ?",
+    "coalesce(stripe_subscription_id, '') = ?",
+    "coalesce(comp_plan, '') = ?",
+  ];
+  const binds: Array<string | number | null> = [
+    account.user_id,
+    account.period_start,
+    account.plan,
+    account.paid_plan,
+    account.stripe_status ?? "",
+    account.stripe_subscription_id ?? "",
+    account.comp_plan ?? "",
+  ];
+  if (options?.expiredBy !== undefined) {
+    parts.push("comp_until is not null and comp_until <= ?");
+    binds.push(options.expiredBy);
+  }
+  if (options?.requireNotBlocked) {
+    parts.push("not exists (select 1 from cloud_blocks where user_id = cloud_accounts.user_id)");
+  }
+  return { sql: parts.join(" and "), binds };
+}
 
 async function startFreshPeriod(
   env: CloudEnv,
@@ -1999,14 +2090,13 @@ async function startFreshPeriod(
   const statements: D1PreparedStatement[] = [];
   const planGuard = options.planChangeGuard;
   // Every statement in this batch shares one optimistic CAS predicate so if
-  // another request changed `period_start`, `plan`, `stripe_status`, or
-  // `stripe_subscription_id`, zero settlements, earned draws, or resets commit.
-  const accountGuardSql = planGuard
-    ? "user_id = ? and period_start = ? and plan = ? and coalesce(stripe_status, '') = ? and coalesce(stripe_subscription_id, '') = ?"
-    : "user_id = ? and period_start = ?";
-  const accountGuardBinds: Array<string | number | null> = planGuard
-    ? [account.user_id, account.period_start, account.plan, account.stripe_status ?? "", account.stripe_subscription_id ?? ""]
-    : [account.user_id, account.period_start];
+  // another request changed `period_start`, `plan`, `stripe_status`,
+  // `stripe_subscription_id`, or `comp_plan`, zero settlements, earned draws, or resets commit.
+  const cas = planGuard
+    ? planChangeCasGuard(account, { expiredBy: planGuard.expiredBy, requireNotBlocked: planGuard.requireNotBlocked })
+    : { sql: "user_id = ? and period_start = ? and coalesce(comp_plan, '') = ?", binds: [account.user_id, account.period_start, account.comp_plan ?? ""] as Array<string | number | null> };
+  const accountGuardSql = cas.sql;
+  const accountGuardBinds = cas.binds;
   const accountExistsSql = `exists (select 1 from cloud_accounts where ${accountGuardSql})`;
   // Each held to the row as read: a stop or a price move that charged the stretch since (a request, the
   // Mac tick beside the minute tick) is never charged again, and its new stretch isn't restarted.
@@ -2072,6 +2162,9 @@ async function startFreshPeriod(
   const usedValue = planGuard?.restoreSamePeriodUsedMilli ?? 0;
   const resetWhereSql = planGuard || options.heldToPeriod ? accountGuardSql : "user_id = ?";
   const resetWhereBinds = planGuard || options.heldToPeriod ? accountGuardBinds : [account.user_id];
+  if (planGuard?.ownerLog) {
+    statements.push(guardedOwnerLogStatement(env, account.user_id, now, planGuard.ownerLog, cas));
+  }
   const startStmtIndex = statements.length;
   statements.push(env.DB.prepare(`
     update cloud_accounts set plan = ?, included_milli = ${included},
@@ -2124,18 +2217,24 @@ async function startFreshPeriod(
 }
 
 /**
- * Free periods (and a paid plan cancelled at its end) roll here. A paid
- * renewal waits for the Stripe webhook so its dates come from Stripe.
+ * Free periods, gifted plans without a live Stripe renewal, and paid plans
+ * cancelled at period end roll here. A live Stripe-paid renewal waits for the
+ * Stripe webhook so its dates come from Stripe.
  */
 export async function rollPeriodIfDue(env: CloudEnv, account: AccountRow, now: number): Promise<AccountRow> {
   if (account.period_end > now) return account;
+  const comp = compPlanOf(account);
+  // An expired gift must never roll another gifted month; `expireAccountComps` ends it cleanly.
+  if (comp != null && account.comp_until != null && account.comp_until <= now) return account;
   const cancelled = account.plan === "paid" && account.cancel_at_period_end === 1;
-  if (accountRules(account) === "paid" && !cancelled) return account;
-  const period = freePeriodFor(now);
+  // A live Stripe subscription lets Stripe's renewal roll the period (including a gift stacked on top).
+  if (stripeRules(account) === "paid" && !cancelled) return account;
+  const period = comp != null ? monthlyPeriodFor(account.comp_granted_at ?? account.period_start, now) : freePeriodFor(now);
+  const included: number | "free" = comp != null ? CLOUD_PLANS[comp].includedMilli : "free";
   // `past_due` stays a paid account underneath: only a cancel ends the plan here.
   const nextPlan = cancelled ? "free" : account.plan === "paid" ? "paid" : "free";
-  // The cancel ends only with this roll's free period: a roll that lost to another, or to a new plan, changes nothing.
-  return (await startFreshPeriod(env, account, { plan: nextPlan, start: period.start, end: period.end, included: "free" }, now, cancelled ? [
+  // The cancel ends only with this roll's period: a roll that lost to another, or to a new plan, changes nothing.
+  return (await startFreshPeriod(env, account, { plan: nextPlan, start: period.start, end: period.end, included }, now, cancelled ? [
     env.DB.prepare("update cloud_accounts set cancel_at_period_end = 0, extra_enabled = 0, stripe_status = null, updated_at = ? where user_id = ? and cancel_at_period_end = 1 and plan = 'free'")
       .bind(now, account.user_id),
   ] : [], { heldToPeriod: true })).account;
@@ -2152,6 +2251,8 @@ export type CloudPlanChange = {
   stripeStatus?: string | null;
   cancelAtPeriodEnd?: boolean;
   extraEnabled?: boolean;
+  /** Clear any active owner-gifted plan (when the user starts paying via Stripe). */
+  clearComp?: boolean;
 };
 
 type PlanTransition = {
@@ -2163,27 +2264,36 @@ type PlanTransition = {
 function planTransition(
   account: AccountRow,
   change: CloudPlanChange,
-  state: { nextPlan: "free" | "paid"; nextPaidPlan: CloudPaidPlanId; wasPastDue: boolean; isPastDue: boolean; now: number },
+  state: { nextPlan: "free" | "paid"; nextPaidPlan: CloudPaidPlanId; nextComp: CloudPaidPlanId | null; wasPastDue: boolean; isPastDue: boolean; now: number },
 ): PlanTransition | null {
-  const { nextPlan, nextPaidPlan, wasPastDue, isPastDue, now } = state;
-  const paidIncluded = CLOUD_PLANS[nextPaidPlan].includedMilli;
+  const { nextPlan, nextPaidPlan, nextComp, wasPastDue, isPastDue, now } = state;
+  const effectivePaid: CloudPaidPlanId = nextComp && PAID_PLAN_RANK[nextComp] > PAID_PLAN_RANK[nextPaidPlan] ? nextComp : nextPaidPlan;
+  const paidIncluded = CLOUD_PLANS[effectivePaid].includedMilli;
   const free = freePeriodFor(now);
   if (!wasPastDue && isPastDue && account.plan === "paid") {
+    // An active gift keeps the account on its gifted credits even if an underlying Stripe subscription goes past due.
+    if (nextComp) return null;
     return { kind: "past_due", next: { plan: "paid", start: free.start, end: free.end, included: "free" } };
   }
   if (wasPastDue && !isPastDue && nextPlan === "paid") {
     const stashEnd = account.past_due_period_end;
+    // If a gift kept the period open through `past_due` (so no stash was written) and Stripe recovers the same period, keep its usage.
+    if (stashEnd == null && (change.periodStart === undefined || change.periodStart === account.period_start)) {
+      return null;
+    }
     const end = change.periodEnd ?? stashEnd ?? free.end;
     return stashEnd != null && stashEnd > now && end === stashEnd
       // The same period comes back with the hours it had when the payment failed (an upgrade
       // mid-period changed them); a stash from before that column falls back to the plan's.
-      ? { kind: "restored_same_period", next: { plan: "paid", start: change.periodStart ?? account.period_start, end, included: account.past_due_included_milli ?? CLOUD_PLANS[nextPaidPlan].includedMilli } }
+      ? { kind: "restored_same_period", next: { plan: "paid", start: change.periodStart ?? account.period_start, end, included: nextComp ? paidIncluded : account.past_due_included_milli ?? CLOUD_PLANS[nextPaidPlan].includedMilli } }
       : { kind: "restored_new_period", next: { plan: "paid", start: change.periodStart ?? now, end, included: paidIncluded } };
   }
   if (account.plan === "free" && nextPlan === "paid") {
     return { kind: "to_paid", next: { plan: "paid", start: change.periodStart ?? now, end: change.periodEnd ?? free.end, included: paidIncluded } };
   }
   if (account.plan === "paid" && nextPlan === "free") {
+    // An active gift keeps the account on its gifted plan and monthly period when an old Stripe subscription ends.
+    if (nextComp) return null;
     return { kind: "to_free", next: { plan: "free", start: free.start, end: free.end, included: "free" } };
   }
   if (nextPlan === "paid" && change.periodStart !== undefined && change.periodStart !== account.period_start && !isPastDue) {
@@ -2211,6 +2321,8 @@ export async function applyCloudPlanChange(env: CloudEnv, userId: string, change
     const isPastDue = nextStripeStatus === "past_due";
     const currentPaidPlan = paidPlanOf(account);
     const requestedPaidPlan = change.paidPlan ?? currentPaidPlan;
+    const clearingComp = change.clearComp === true && isCompAccount(account);
+    const nextComp = clearingComp ? null : compPlanOf(account);
     // A downgrade waits for the next period: the person paid for the higher plan's hours and disk until then.
     const newPeriod = change.periodStart !== undefined && change.periodStart !== account.period_start;
     const deferDowngrade = account.plan === "paid" && nextPlan === "paid" && !wasPastDue && !isPastDue
@@ -2225,6 +2337,9 @@ export async function applyCloudPlanChange(env: CloudEnv, userId: string, change
     if (change.stripeStatus !== undefined) extras.push(["stripe_status", change.stripeStatus]);
     if (change.cancelAtPeriodEnd !== undefined) extras.push(["cancel_at_period_end", change.cancelAtPeriodEnd ? 1 : 0]);
     if (nextPaidPlan !== account.paid_plan) extras.push(["paid_plan", nextPaidPlan]);
+    if (clearingComp) {
+      extras.push(["comp_plan", null], ["comp_until", null], ["comp_note", null], ["comp_granted_at", null]);
+    }
     if (deferDowngrade) {
       if (account.paid_plan_next !== requestedPaidPlan) extras.push(["paid_plan_next", requestedPaidPlan]);
     } else if ((change.paidPlan !== undefined || nextPlan === "free") && account.paid_plan_next != null) {
@@ -2232,7 +2347,16 @@ export async function applyCloudPlanChange(env: CloudEnv, userId: string, change
       extras.push(["paid_plan_next", null]);
     }
 
-    const transition = planTransition(account, change, { nextPlan, nextPaidPlan, wasPastDue, isPastDue, now });
+    const transition = planTransition(account, change, { nextPlan, nextPaidPlan, nextComp, wasPastDue, isPastDue, now });
+    // When an underlying Stripe subscription ends or goes past due under an active gift, update `plan` / `extra_enabled`
+    // without touching the gifted period or credits.
+    if (!transition && nextPlan !== account.plan) {
+      extras.push(["plan", nextPlan]);
+      if (nextPlan === "free") extras.push(["extra_enabled", 0]);
+    }
+    if (!transition && !wasPastDue && isPastDue && account.plan === "paid") {
+      extras.push(["extra_enabled", 0]);
+    }
     if (transition?.kind === "past_due") {
       // Read before the fresh start replaces them: a later paid invoice restores these.
       // Include live unsettled Cloud iPhone credits so `startFreshPeriod` advancing
@@ -2260,11 +2384,12 @@ export async function applyCloudPlanChange(env: CloudEnv, userId: string, change
         extras.push(["extra_enabled", 0]);
         break;
     }
-    // An upgrade, or back to the higher plan, inside a running period (no new period start): the
+    // An upgrade, back to the higher plan, or leaving a stacked gift inside a running period: the
     // hours used stay, and the plan's hours change now. An upgrade at 0 hours
     // gives hours back, so the warnings start over.
-    if (!transition && nextPlan === "paid" && account.plan === "paid" && !isPastDue && nextPaidPlan !== account.paid_plan) {
-      const included = CLOUD_PLANS[nextPaidPlan].includedMilli;
+    if (!transition && nextPlan === "paid" && account.plan === "paid" && !isPastDue && (nextPaidPlan !== account.paid_plan || clearingComp)) {
+      const targetPlan = nextComp ?? nextPaidPlan;
+      const included = nextComp ? Math.max(CLOUD_PLANS[nextPaidPlan].includedMilli, CLOUD_PLANS[nextComp].includedMilli) : CLOUD_PLANS[targetPlan].includedMilli;
       extras.push(["included_milli", included]);
       if (included > account.included_milli) {
         extras.push(["warned_80_at", null], ["warned_95_at", null], ["warned_zero_at", null]);
@@ -2279,23 +2404,159 @@ export async function applyCloudPlanChange(env: CloudEnv, userId: string, change
         planChangeGuard: { extras, restoreSamePeriodUsedMilli },
       });
       if (!started.applied && attempt < 2) continue;
-      if (started.applied || nextPaidPlan !== account.paid_plan || nextStripeStatus !== account.stripe_status) {
+      if (started.applied || nextPaidPlan !== account.paid_plan || nextStripeStatus !== account.stripe_status || clearingComp) {
         await diskDayStatement(env, started.account, now).run();
       }
       return started.account;
     }
     if (extras.length) {
       const sets = extras.map(([column]) => `${column} = ?`).join(", ");
-      await env.DB.prepare(`update cloud_accounts set ${sets}, updated_at = ? where user_id = ?`)
-        .bind(...extras.map(([, value]) => value), now, userId).run();
+      const guard = planChangeCasGuard(account);
+      const updated = await env.DB.prepare(`update cloud_accounts set ${sets}, updated_at = ? where ${guard.sql}`)
+        .bind(...extras.map(([, value]) => value), now, ...guard.binds).run();
+      if ((updated.meta?.changes ?? 0) === 0 && attempt < 2) continue;
     }
     const after = (await env.DB.prepare("select * from cloud_accounts where user_id = ?").bind(userId).first<AccountRow>()) ?? account;
     // Today's disk-day follows the plan as it is now (its free-use mark, for the owner's cost report).
-    if (nextPaidPlan !== account.paid_plan || nextStripeStatus !== account.stripe_status) {
+    if (nextPaidPlan !== account.paid_plan || nextStripeStatus !== account.stripe_status || clearingComp) {
       await diskDayStatement(env, after, now).run();
     }
     return after;
   }
   return await loadAccount(env, userId, now);
+}
+
+export type CloudCompChange =
+  | { compPlan: CloudPaidPlanId; compUntil: number | null; compNote: string | null; force?: boolean }
+  | { compPlan: null; expiredBy?: number };
+
+export type CloudCompOwnerLog = { action: string; detail: Record<string, unknown> };
+
+/**
+ * Grants, updates, or revokes an owner-gifted plan (`ownerAccounts.ts`) through
+ * the same atomic period-roll and CAS guard as Stripe plan changes. Never
+ * modifies Stripe columns.
+ */
+export async function applyCloudCompChange(
+  env: CloudEnv,
+  userId: string,
+  change: CloudCompChange,
+  now = Date.now(),
+  ownerLog?: CloudCompOwnerLog,
+): Promise<{ before: AccountRow; after: AccountRow; applied: boolean; conflict?: string; retryExhausted?: boolean }> {
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    const account = await loadAccount(env, userId, now);
+    const prevComp = compPlanOf(account);
+    const underlyingStripePaid = stripeRules(account) === "paid";
+    const extras: Array<[keyof AccountRow, unknown]> = [];
+    let freshPeriod: FreshPeriod | null = null;
+    let expiredBy: number | undefined;
+    let requireNotBlocked = false;
+
+    if (change.compPlan == null) {
+      if (prevComp == null) return { before: account, after: account, applied: false };
+      if (change.expiredBy !== undefined) {
+        if (account.comp_until == null || account.comp_until > change.expiredBy) {
+          return { before: account, after: account, applied: false };
+        }
+        expiredBy = change.expiredBy;
+      }
+      extras.push(["comp_plan", null], ["comp_until", null], ["comp_note", null], ["comp_granted_at", null]);
+      if (!underlyingStripePaid) {
+        const free = freePeriodFor(now);
+        extras.push(["extra_reported_milli", 0], ["extra_owed_milli", 0]);
+        freshPeriod = { plan: account.plan, start: free.start, end: free.end, included: "free" };
+      } else {
+        // Preserve gift-covered usage without double-counting extra hours already billed to Stripe before the gift.
+        const liveUsed = liveUsedMilli(account, await listComputers(env, userId), now) + await unsettledPhoneMilli(env, account, now);
+        const alreadyBilled = Math.max(account.extra_reported_milli, account.extra_owed_milli, 0);
+        const stripeIncluded = CLOUD_PLANS[paidPlanOf(account)].includedMilli;
+        extras.push(["included_milli", Math.max(stripeIncluded, Math.min(account.included_milli, Math.max(0, liveUsed - alreadyBilled)))]);
+      }
+    } else {
+      const nextComp = change.compPlan;
+      requireNotBlocked = true;
+      if (await env.DB.prepare("select 1 as one from cloud_blocks where user_id = ? limit 1").bind(userId).first()) {
+        return { before: account, after: account, applied: false, conflict: "This account is blocked." };
+      }
+      // Re-checked inside the CAS loop (including retries) so a concurrent Checkout completion can never bypass the Stripe guard.
+      if (account.plan === "paid" && account.stripe_subscription_id != null) {
+        const stripePlan = paidPlanOf(account);
+        if (!change.force) {
+          return {
+            before: account,
+            after: account,
+            applied: false,
+            conflict: `This account is already paying for ${stripePlan} on Stripe (status: ${account.stripe_status ?? "active"}). Cancel their Stripe subscription first so they aren't still charged, or pass --force to stack a gift on top.`,
+          };
+        }
+        if (PAID_PLAN_RANK[nextComp] <= PAID_PLAN_RANK[stripePlan]) {
+          return {
+            before: account,
+            after: account,
+            applied: false,
+            conflict: `This account is already paying for ${stripePlan} on Stripe, which is equal to or higher than ${nextComp}. Cancel their Stripe subscription first instead of stacking a lower gift.`,
+          };
+        }
+      }
+      const included = CLOUD_PLANS[nextComp].includedMilli;
+      const grantedAt = prevComp != null ? (account.comp_granted_at ?? now) : now;
+      extras.push(
+        ["comp_plan", nextComp],
+        ["comp_until", change.compUntil],
+        ["comp_note", change.compNote],
+        ["comp_granted_at", grantedAt],
+        // Applying a real gift clears any older `act-as` test so nothing shadows the gift.
+        ["test_plan", null],
+        ["test_computers", null],
+        ["test_hours_milli", null],
+        ["test_until", null],
+        ["test_note", null],
+      );
+      // Coming from Free (or past_due) into a gifted plan starts a fresh monthly cycle anchored on now.
+      if (prevComp == null && !underlyingStripePaid) {
+        const period = monthlyPeriodFor(now, now);
+        extras.push(["extra_reported_milli", 0], ["extra_owed_milli", 0]);
+        freshPeriod = { plan: account.plan, start: period.start, end: period.end, included };
+      } else {
+        const targetIncluded = underlyingStripePaid ? Math.max(included, CLOUD_PLANS[paidPlanOf(account)].includedMilli) : included;
+        extras.push(["included_milli", targetIncluded]);
+        if (targetIncluded > account.included_milli) {
+          extras.push(["warned_80_at", null], ["warned_95_at", null], ["warned_zero_at", null]);
+          if (account.warned_zero_at != null) extras.push(["hours_restored_at", now]);
+        }
+      }
+    }
+
+    let applied = false;
+    let after = account;
+    if (freshPeriod) {
+      const started = await startFreshPeriod(env, account, freshPeriod, now, [], {
+        planChangeGuard: { extras, expiredBy, requireNotBlocked, ownerLog },
+      });
+      applied = started.applied;
+      after = started.account;
+    } else {
+      const sets = extras.map(([column]) => `${column} = ?`).join(", ");
+      const guard = planChangeCasGuard(account, { expiredBy, requireNotBlocked });
+      const updateStmt = env.DB.prepare(`update cloud_accounts set ${sets}, updated_at = ? where ${guard.sql}`)
+        .bind(...extras.map(([, value]) => value), now, ...guard.binds);
+      if (ownerLog) {
+        const results = await env.DB.batch([guardedOwnerLogStatement(env, userId, now, ownerLog, guard), updateStmt]);
+        applied = (results[1]?.meta?.changes ?? 0) > 0;
+      } else {
+        const updated = await updateStmt.run();
+        applied = (updated.meta?.changes ?? 0) > 0;
+      }
+      if (applied || attempt === 2) {
+        after = (await env.DB.prepare("select * from cloud_accounts where user_id = ?").bind(userId).first<AccountRow>()) ?? account;
+      }
+    }
+    if (!applied && attempt < 2) continue;
+    if (applied) await diskDayStatement(env, after, now).run();
+    return { before: account, after, applied, ...(!applied ? { retryExhausted: true } : {}) };
+  }
+  const latest = await loadAccount(env, userId, now);
+  return { before: latest, after: latest, applied: false, retryExhausted: true };
 }
 

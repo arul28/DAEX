@@ -34,7 +34,7 @@ export async function deleteCloudAccount(
   if (account) {
     // First, so anything that lands while the rest runs is cleaned up too. Its subscriptions end in their own step,
     // after this one (`cancelDeletedAccountBilling`), so Stripe never holds back the data and the computers.
-    await env.DB.prepare("update cloud_accounts set deleted_at = coalesce(deleted_at, ?) where user_id = ?").bind(now, userId).run();
+    await env.DB.prepare("update cloud_accounts set deleted_at = coalesce(deleted_at, ?), comp_plan = null, comp_until = null, comp_note = null, comp_granted_at = null where user_id = ?").bind(now, userId).run();
   }
 
   const real = (await listComputers(env, userId)).filter((computer) => !isPendingId(computer.instance_id));

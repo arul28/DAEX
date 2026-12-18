@@ -52,7 +52,7 @@ import { barEmpty, chargeGravityCall, readFreeModelsBar, usageOfBar } from "./fr
 import { FALLBACK_STICKY_MS, callFallback, fallbackLimits, fallbackMode, servedOnOwnKey, type FallbackCall, type FallbackLimits } from "./freeModelsFallback";
 import { estimatedInputTokens, fitAttachments, lastUserText, textOnly } from "./freeModelsContent";
 import { readRefusal, relayHeaders, relayPlain, startedStream, tokenCount, usageReader, watchedStream, type UpstreamRefusal } from "./freeModelsStream";
-import { loadAccount, logCloud, planIdOf, reportCloudFailure, takeRequest, type AccountRow } from "./store";
+import { isCompAccount, loadAccount, logCloud, planIdOf, reportCloudFailure, takeRequest, type AccountRow } from "./store";
 
 /**
  * ADE Free Models: Gravity's hosted models (inference.trygravity.ai) and a
@@ -396,11 +396,12 @@ async function handleChat(request: Request, env: GravityEnv, userId: string, now
   };
   // The plan, once the account row is read: the refusal event carries it.
   let plan: FreeModelsRefusalEvent["plan"];
+  let comp = false;
   /** `ade_free_models_refused` for a 403, 424 or 429 (`captureFreeModelsRefusal`), after the answer. */
   const note = (code: FreeModelsRefusalCode, status: number, detail?: RefusalDetail): void => {
     if (status !== 403 && status !== 424 && status !== 429) return;
     captureFreeModelsRefusal(env, waitUntil, userId, {
-      code, httpStatus: status, scope: detail?.scope ?? defaultScope(code, status), upstream: detail?.upstream, plan,
+      code, httpStatus: status, scope: detail?.scope ?? defaultScope(code, status), upstream: detail?.upstream, plan, ...(comp ? { comp: true } : {}),
     }, now);
   };
   const refuse: Refuse = (code, message, status = STATUS[code], detail) => {
@@ -414,9 +415,12 @@ async function handleChat(request: Request, env: GravityEnv, userId: string, now
   const inference = await inferenceSwitch(env, settings);
   if (!(await inferenceReaches(env, userId, inference))) return refuse("free_models_off");
   // The stored hold (settled at the account read and each `/seen`): no GitHub call here. No row yet: nothing settled.
-  const lockFields = await env.DB.prepare("select plan, stripe_status, paid_plan, free_github_hold, free_card_unlocked_at, stripe_subscription_id from cloud_accounts where user_id = ?")
+  const lockFields = await env.DB.prepare("select plan, stripe_status, paid_plan, comp_plan, free_github_hold, free_card_unlocked_at, stripe_subscription_id from cloud_accounts where user_id = ?")
     .bind(userId).first<FreeModelsLockFields & Pick<AccountRow, "paid_plan">>();
-  if (lockFields) plan = planIdOf(lockFields);
+  if (lockFields) {
+    plan = planIdOf(lockFields);
+    comp = isCompAccount(lockFields);
+  }
   if (!lockFields || freeModelsHoldOf(lockFields)) return refuse("free_models_locked");
   const consent = await readFreeConsent(env, userId);
   if (!freeYesHolds(consent, MACHINE)) return refuse("free_models_consent");

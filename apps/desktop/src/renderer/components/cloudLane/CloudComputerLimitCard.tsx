@@ -6,6 +6,7 @@ import {
   cloudComputerLimitDetailOf,
   cloudComputerLimitTitle,
   cloudComputerLimitUpgradeLabel,
+  cloudHasStripeSubscription,
   cloudSmallUsesHours,
   formatCloudHours,
   type CloudAccountState,
@@ -137,7 +138,8 @@ function CloudComputerLimitCard({ given, onClose }: { given: CloudComputerLimitD
   const [deleteId, setDeleteId] = useState<string | null>(null);
   const [keepChats, setKeepChats] = useState(false);
   const canChange = cloudLaneChangesAvailable();
-  const onPaidPlan = (detail?.planId ?? "free") !== "free";
+  // Only Stripe-backed paid plans switch in place with proration; gifted paid plans open fresh Checkout.
+  const onPaidPlan = account ? cloudHasStripeSubscription(account) : (detail?.planId ?? "free") !== "free";
   const lanes = detail?.lanes ?? [];
   const withLane = lanes.filter((lane) => lane.hasLane !== false);
   const next = detail?.nextPlan ?? null;

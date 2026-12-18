@@ -3,7 +3,7 @@ import { captureFreeModelsBar, type CloudWaitUntil } from "./analytics";
 import type { CloudFreeModelsUsage } from "./contract";
 import { utcDay } from "./plans";
 import type { CloudSettings } from "./settings";
-import { planIdOf, reportCloudFailure, type AccountRow } from "./store";
+import { isCompAccount, planIdOf, reportCloudFailure, type AccountRow } from "./store";
 import { tokenCount } from "./freeModelsStream";
 
 /**
@@ -171,7 +171,7 @@ function noteBarSteps(env: GravityEnv, userId: string, day: string, after: Spend
   if (!crossed.length) return;
   const work = (async () => {
     const [account, top] = await Promise.all([
-      env.DB.prepare("select plan, stripe_status, paid_plan from cloud_accounts where user_id = ?").bind(userId).first<Pick<AccountRow, "plan" | "stripe_status" | "paid_plan">>(),
+      env.DB.prepare("select plan, stripe_status, paid_plan, comp_plan from cloud_accounts where user_id = ?").bind(userId).first<Pick<AccountRow, "plan" | "stripe_status" | "paid_plan" | "comp_plan">>(),
       env.DB.prepare(`select kind from cloud_sponsored_days where day = ? and user_id = ? and kind glob '${MODEL_KIND}*' order by count desc limit 1`)
         .bind(day, userId).first<{ kind: string }>(),
     ]);
@@ -187,7 +187,7 @@ function noteBarSteps(env: GravityEnv, userId: string, day: string, after: Spend
       ]);
       if (!first?.meta?.changes) continue;
       captureFreeModelsBar(env, waitUntil, userId, {
-        percent, day, plan: account ? planIdOf(account) : undefined, topModel: top?.kind.slice(MODEL_KIND.length),
+        percent, day, plan: account ? planIdOf(account) : undefined, ...(account && isCompAccount(account) ? { comp: true } : {}), topModel: top?.kind.slice(MODEL_KIND.length),
       }, now);
     }
   })().catch((error: unknown) => {

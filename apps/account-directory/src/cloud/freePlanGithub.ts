@@ -653,7 +653,7 @@ const cardOnFile = (account: Pick<AccountRow, "free_card_unlocked_at" | "stripe_
 /* ---- ADE Free Models (`freeModels.ts`) ---- */
 
 /** The account fields the ADE Free Models lock reads. */
-export type FreeModelsLockFields = Pick<AccountRow, "plan" | "stripe_status" | "free_github_hold" | "free_card_unlocked_at" | "stripe_subscription_id">;
+export type FreeModelsLockFields = Pick<AccountRow, "plan" | "stripe_status" | "comp_plan" | "free_github_hold" | "free_card_unlocked_at" | "stripe_subscription_id">;
 
 /**
  * ADE Free Models follow the free plan's GitHub rule: the hold that keeps

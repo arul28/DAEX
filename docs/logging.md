@@ -462,6 +462,18 @@ daily budget. `connections` / `cloud_lane_launch` and server-side
 `cold_queued` | `cold` | `none`) to measure warm per-repo snapshot hit rates and
 snapshot queue rates without paths, repo names, or IDs.
 
+**Gifted plans and owner bonus credits.** Server-side plan-bearing PostHog
+events (`ade_cloud_action`, `ade_cloud_day`, `ade_cloud_phone`,
+`ade_cloud_idle_cleanup`, `ade_free_models_refused`, `ade_free_models_bar`,
+`ade_jev_bonus`, `ade_daex_voice`) carry closed boolean `comp: true` whenever
+the account is on an owner-gifted plan (omitted for normal free or Stripe-paying
+accounts) so PostHog separates gifted usage from paying customers. Granting,
+revoking, expiring, or replacing a gifted plan via Stripe emits
+`ade_cloud_action` (`action: "plan_change"`, `origin: "owner" | "system" | "person"`)
+with person property `$set: { cloud_comp: true | false }`; owner bonus credit
+grants emit `ade_cloud_action` (`action: "owner_bonus"`, `origin: "owner"`).
+No notes, emails, or free-form strings are ever sent.
+
 **App Store Connect.** The brain service that saves the account's App Store
 Connect key records `ade_feature_used` with `feature: "connections"`, `action`
 `app_store_connect_connected`, `app_store_connect_verified` or

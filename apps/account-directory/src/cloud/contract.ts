@@ -1369,6 +1369,8 @@ export const CLOUD_REFERRAL_REFERRER_REASON = "referral_referrer";
 export const CLOUD_REFERRAL_FRIEND_REASON = "referral_friend";
 /** `cloud_earned_hours.reason` of a promo code's grant (`promoCodes.ts`); `reference` is the code. */
 export const CLOUD_PROMO_REASON = "promo_code";
+/** `cloud_earned_hours.reason` of an owner-granted bonus credit (`ownerAccounts.ts`); `reference` is a unique grant id. */
+export const CLOUD_OWNER_BONUS_REASON = "owner_bonus";
 
 /* ---- In-app survey rewards (`surveyRewards.ts`) ---- */
 

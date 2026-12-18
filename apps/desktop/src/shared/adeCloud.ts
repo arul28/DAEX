@@ -340,6 +340,12 @@ export function cloudCatalogHasMax(catalog: CloudCatalog): catalog is CloudCatal
 const PAID_PLAN_IDS: readonly CloudPaidPlanId[] = ["plus", "pro", "max"];
 export const isPaidPlanId = (value: unknown): value is CloudPaidPlanId => (PAID_PLAN_IDS as readonly unknown[]).includes(value);
 
+/** True when the account has an active, trialing, or past-due Stripe subscription (in-place plan changes and Manage billing apply). */
+export function cloudHasStripeSubscription(account: Pick<CloudAccountState, "billing"> | null | undefined): boolean {
+  const status = account?.billing?.stripeStatus;
+  return status === "active" || status === "trialing" || status === "past_due";
+}
+
 /** Which plan the account has: `plus` for a paid account from a server that predates Pro, or one naming a plan this build doesn't know. */
 export function cloudPlanIdOf(account: Pick<CloudAccountState, "plan" | "planId">): CloudPlanId {
   if (account.planId === "free" || isPaidPlanId(account.planId)) return account.planId;

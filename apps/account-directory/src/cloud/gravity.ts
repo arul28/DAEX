@@ -356,8 +356,8 @@ function surfaceOf(value: unknown, device: CloudSponsoredDevice): CloudSponsored
 
 
 /** The account's plan, for its tags; no row is a Free account that has not used DAEX Cloud yet. */
-async function readPlanOf(env: GravityEnv, userId: string): Promise<Pick<AccountRow, "plan" | "paid_plan"> | null> {
-  return env.DB.prepare("select plan, paid_plan from cloud_accounts where user_id = ?").bind(userId).first<Pick<AccountRow, "plan" | "paid_plan">>();
+async function readPlanOf(env: GravityEnv, userId: string): Promise<Pick<AccountRow, "plan" | "paid_plan" | "comp_plan"> | null> {
+  return env.DB.prepare("select plan, paid_plan, comp_plan from cloud_accounts where user_id = ?").bind(userId).first<Pick<AccountRow, "plan" | "paid_plan" | "comp_plan">>();
 }
 
 /* ---- Counting ---- */

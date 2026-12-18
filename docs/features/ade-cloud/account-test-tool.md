@@ -5,11 +5,10 @@ server switches without a deploy. Every change takes effect on the account's
 next read (a few seconds in the apps). Nothing here touches Stripe.
 
 - Script: `scripts/cloud-owner.mjs`
-- Routes: `POST /cloud/owner/account`, `POST /cloud/owner/settings`
+- Routes: `POST /cloud/owner/account`, `POST /cloud/owner/comps`, `POST /cloud/owner/settings`
   (`apps/account-directory/src/cloud/ownerAccounts.ts`)
 - Switches: `apps/account-directory/src/cloud/settings.ts`
-- Storage: `cloud_accounts.test_*`, `cloud_settings`, `cloud_owner_log`
-  (migration 0056)
+- Storage: `cloud_accounts.test_*` (migration 0056), `cloud_accounts.comp_*` (migration 0131), `cloud_earned_hours` (`owner_bonus`), `cloud_settings`, `cloud_owner_log`
 
 ## Who can use it
 
@@ -55,8 +54,11 @@ Name an account by its verified email or its Clerk user id (`user_…`).
 
 | Command | What it does |
 |---|---|
-| `show <account>` | The real plan, the test, what is in force now, and the last changes |
-| `act-as <account> free\|plus\|pro\|max` | The account acts as that plan: computer limit, outside agents, sponsored cards and their notices. Its credits are that plan's, or its own when it has more |
+| `show <account>` | The real plan, active gift, never-expiring bonus credits, any test, what is in force now, and the last changes |
+| `comp <account> plus\|pro\|max\|off` | Gives the account a **real** paid plan everywhere (limits, monthly auto-renewing credits at $0, Revyl backup iPhone, signed App Store builds, 10-day idle cleanup, no ads, no GitHub lock, exempt from the free-use cap). No end date by default (optional `--days N` up to 3,650, `--note "why"`, `--force` to stack on an active Stripe subscription, `--no-email` to skip the welcome email). `off` takes it back like a normal downgrade. Subscribing via Stripe Checkout replaces the gift immediately. Clears any old `act-as` test |
+| `comp-list` | Lists every active gifted account (`comp_plan`) and every active `act-as` / `limits` test |
+| `bonus <account> <credits>` | Adds never-expiring bonus credits (`cloud_earned_hours`, reason `owner_bonus`) straight to the account's balance, in the account's shown credit scale (same bucket as promo codes and referrals; spent after monthly plan credits). Optional `--note "why"`, `--no-email` |
+| `act-as <account> free\|plus\|pro\|max` | Owner testing tool (max 90 days): the account acts as that plan for limits, hours and cards, while real-plan routes (Revyl, signed builds, idle cleanup) stay on the real plan |
 | `limits <account> --computers N --credits N` | Its own computer limit and monthly credits this period, on top of the plan (`limits <account>` with no options clears both). `--credits` counts what the account's DAEX app shows: under Pricing v3 that is 10 per Medium-hour, so Plus reads 1,000. `--hours N` still works and counts old units, one Medium-hour each (`--hours 50` is 500 credits under Pricing v3). `show` prints credits in the account's scale and names it. The DAEX Cloud iPhone draws from those credits: there is no separate iPhone limit |
 | `phone <account> on\|off` | On the DAEX Cloud iPhone's beta list, or off it. Not a test: it stays until changed. While `CLOUD_PHONE_ACCESS` is `beta`, `off` stops a running phone (under `all`, the list doesn't decide access). A tester picks their own phones' provider (`auto`, NoMac or Revyl) in a DAEX beta build or with `daex cloud phone-provider` |
 | `tester <account> on\|off` | On or off the sponsored testers list |

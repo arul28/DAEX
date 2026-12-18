@@ -475,7 +475,7 @@ async function revylViewUrl(env: CloudEnv, userId: string, ref: string, origin: 
 /** Revyl's phone time: `cloud_phones.cost_micros` already counts it, so a day's other costs leave it out. */
 const PHONE_METER = "ios_simulator_seconds";
 
-type CostWorkspace = WorkspaceRow & { plan: string | null; stripe_status: string | null };
+type CostWorkspace = WorkspaceRow & { plan: string | null; stripe_status: string | null; comp_plan: string | null };
 type RevylCostEnv = Pick<CloudEnv, "DB" | "REVYL_PARTNER_API_KEY">;
 
 /** Revyl's price for each meter (`GET /partner/usage`), or null when it can't be read (reported). */
@@ -524,7 +524,7 @@ async function writeWorkspaceDays(env: RevylCostEnv, prices: Map<string, number>
         if (Number.isFinite(amount) && amount > 0) usd += amount * price;
       }
       const free = phoneFree.get(workspace.user_id)
-        ?? (accountRules({ plan: workspace.plan === "paid" ? "paid" : "free", stripe_status: workspace.stripe_status }) === "free" ? 1 : 0);
+        ?? (accountRules({ plan: workspace.plan === "paid" ? "paid" : "free", stripe_status: workspace.stripe_status, comp_plan: workspace.comp_plan }) === "free" ? 1 : 0);
       statements.push(env.DB.prepare(`
         insert into cloud_revyl_days (user_id, day, cost_micros, free, read_at) values (?, ?, ?, ?, ?)
         on conflict (user_id, day) do update set cost_micros = excluded.cost_micros, read_at = excluded.read_at
@@ -536,7 +536,7 @@ async function writeWorkspaceDays(env: RevylCostEnv, prices: Map<string, number>
 }
 
 const COST_WORKSPACES_SQL = `
-  select r.user_id, r.external_id, r.app_id, a.plan, a.stripe_status
+  select r.user_id, r.external_id, r.app_id, a.plan, a.stripe_status, a.comp_plan
   from cloud_phone_revyl r left join cloud_accounts a on a.user_id = r.user_id`;
 
 /**

@@ -140,16 +140,19 @@ import { macIdleStopMinutes, macReaches } from "./macSwitch";
 import {
   accountComputerCount,
   accountComputerCountSql,
+  boughtPlanIdOf,
   cloudOffers,
   computerLimitOf,
   computerLimitPlanOf,
   diskDayStatement,
   hasNoFreePlan,
+  isCompAccount,
   limitsPlanIdOf,
   planIdOf,
   logCloud,
   nameMachineAfterComputerStatement,
   reportCloudFailure,
+  stripeRules,
   PENDING_TIMEOUT_MS,
   AWAKE_CAP_COUNT_SQL,
   CLOUD_ENV_METADATA,
@@ -302,8 +305,8 @@ const agentLaneSentenceFor = (said: string, freeUnderV3: boolean): string | null
   return freeUnderV3 && said === outOfHoursSentence(false, null) ? agentLaneOutOfHours(null) : null;
 };
 /** Free with no free plan on this computer (`free_refused_at`, one free plan per computer): every size stops, so the refusal says why. */
-const refusedFreePlan = (account?: Pick<AccountRow, "plan" | "free_refused_at">): boolean => account?.plan === "free" && account.free_refused_at != null;
-const outOfHours = (account?: Pick<AccountRow, "plan" | "free_refused_at" | "free_github_hold">, smallFree = true, freeGithub: CloudFreePlanGithub | null = null, wayOut: keyof typeof SMALL_WAY_OUT | null = null) => fail(
+const refusedFreePlan = (account?: Pick<AccountRow, "plan" | "comp_plan" | "free_refused_at">): boolean => account?.plan === "free" && !isCompAccount(account) && account.free_refused_at != null;
+const outOfHours = (account?: Pick<AccountRow, "plan" | "comp_plan" | "free_refused_at" | "free_github_hold">, smallFree = true, freeGithub: CloudFreePlanGithub | null = null, wayOut: keyof typeof SMALL_WAY_OUT | null = null) => fail(
   "out_of_hours",
   freeGithub?.sentence ?? (refusedFreePlan(account)
     ? `You're out of DAEX Cloud credits for this period.${CLOUD_NO_FREE_PLAN_WAY_OUT}`
@@ -489,11 +492,11 @@ function overPlanLimits(env: CloudEnv, account: AccountRow, computers: ComputerR
   return over ? { response: fail("over_plan_limits", sentence(over), 403), refusal: "over_plan_limits" } : null;
 }
 
-/** The plan to label an event with, for a route that didn't load the account. */
-async function planIdFor(env: CloudEnv, userId: string): Promise<CloudPlanId> {
-  const row = await env.DB.prepare("select plan, paid_plan, stripe_status from cloud_accounts where user_id = ?")
-    .bind(userId).first<Pick<AccountRow, "plan" | "paid_plan" | "stripe_status">>();
-  return row ? planIdOf(row) : "free";
+/** The plan (and whether it is gifted) to label an event with, for a route that didn't load the account. */
+async function planFactsFor(env: CloudEnv, userId: string): Promise<{ plan: CloudPlanId; comp: boolean }> {
+  const row = await env.DB.prepare("select plan, paid_plan, stripe_status, comp_plan from cloud_accounts where user_id = ?")
+    .bind(userId).first<Pick<AccountRow, "plan" | "paid_plan" | "stripe_status" | "comp_plan">>();
+  return row ? { plan: planIdOf(row), comp: isCompAccount(row) } : { plan: "free", comp: false };
 }
 
 /** An agent's create or copy carries the chat that asked, or the agent that made it; a person's doesn't. */
@@ -591,7 +594,8 @@ const macOutOfHoursSentence = (way: string): string => `You're out of DAEX Cloud
 function macOutOfHours(account: AccountRow, smallFree: boolean, freeGithub: CloudFreePlanGithub | null, wayOut: keyof typeof SMALL_WAY_OUT | null): Response {
   // A GitHub hold names itself, for a Mac too.
   if (freeGithub?.sentence) return outOfHours(account, smallFree, freeGithub, wayOut);
-  const way = account.plan !== "free" ? MAC_WAY_OUT.credits
+  const way = stripeRules(account) === "paid" ? MAC_WAY_OUT.credits
+    : isCompAccount(account) ? MAC_WAY_OUT.small_free
     : refusedFreePlan(account) ? CLOUD_NO_FREE_PLAN_WAY_OUT
     : hasNoFreePlan(account) ? MAC_WAY_OUT.plan
       : smallFree ? MAC_WAY_OUT.small_free
@@ -1298,7 +1302,7 @@ export async function createComputer(env: CloudEnv, userId: string, provider: Cl
   const isMove = body.moveFromInstanceId !== undefined;
   const action = isMove ? "move" : "create";
   const { metadata, requestId } = withRequestId(env, clientMetadata);
-  const { track, refuse } = cloudActionTracker({ env, waitUntil, userId, plan: planIdOf(account), origin: originOf(clientMetadata), key: requestId, refusedAction: action, now });
+  const { track, refuse } = cloudActionTracker({ env, waitUntil, userId, plan: planIdOf(account), comp: isCompAccount(account), origin: originOf(clientMetadata), key: requestId, refusedAction: action, now });
   // The owner's kill switch (a move replaces a computer, so it still runs) and the hourly limit.
   const newWork = await newWorkRefusal(env, userId, isMove ? "move" : "create", now, waitUntil);
   if (newWork) return refused(newWork);
@@ -1505,7 +1509,7 @@ async function planFork(
   const no = (response: Response) => ({ ok: false as const, response });
   const { account, computers, outOfHoursFor } = await getAccountContext(env, computer.user_id, now);
   const { track, refuse } = cloudActionTracker({
-    env, waitUntil, userId: computer.user_id, plan: planIdOf(account), origin: originOf(metadataIn), key: computer.instance_id, refusedAction: "copy", now,
+    env, waitUntil, userId: computer.user_id, plan: planIdOf(account), comp: isCompAccount(account), origin: originOf(metadataIn), key: computer.instance_id, refusedAction: "copy", now,
   });
   const newWork = await newWorkRefusal(env, computer.user_id, "copy", now, waitUntil);
   if (newWork) return no(newWork);
@@ -1676,7 +1680,7 @@ async function handleResize(request: Request, env: CloudEnv, computer: ComputerR
   // The computer's own disk grower says so (`auto`), and an outside agent (`mcp`); anything else is a person or their agent.
   const origin: CloudActionOrigin = body.origin === "auto" ? "system" : body.origin === "mcp" ? "agent" : "person";
   const refusedAction: CloudRefusedAction = body.disk !== undefined ? "grow" : "tier_change";
-  const { track, refuse } = cloudActionTracker({ env, waitUntil, userId: computer.user_id, plan: planIdOf(account), origin, key: computer.instance_id, refusedAction, now });
+  const { track, refuse } = cloudActionTracker({ env, waitUntil, userId: computer.user_id, plan: planIdOf(account), comp: isCompAccount(account), origin, key: computer.instance_id, refusedAction, now });
   // An outside agent on the free plan: a resize may wake an asleep computer, as a start would.
   const outside = outsideAgentRefusal(account, body.origin === "mcp");
   if (outside) return refuse(outside);
@@ -1935,13 +1939,13 @@ async function handleStart(request: Request, env: CloudEnv, computer: ComputerRo
   }
   if (outside || blocked) {
     // Every wake is use, so none goes through at 0 hours (a Small computer's does). The lanes' work reads from their backups with no wake.
-    const { refuse } = cloudActionTracker({ env, waitUntil, userId: computer.user_id, plan: planIdOf(account), origin: outside ? "agent" : "person", key: computer.instance_id, refusedAction: "wake", now });
+    const { refuse } = cloudActionTracker({ env, waitUntil, userId: computer.user_id, plan: planIdOf(account), comp: isCompAccount(account), origin: outside ? "agent" : "person", key: computer.instance_id, refusedAction: "wake", now });
     return refuse((outside ?? blocked)!);
   }
   // At the awake cap, a wake waits a few seconds for another computer to sleep before it says so.
   const capped = await awakeRoom(env, computer, now, AWAKE_CAP_WAIT_MS);
   if (capped) {
-    const { refuse } = cloudActionTracker({ env, waitUntil, userId: computer.user_id, plan: planIdOf(account), origin: "person", key: computer.instance_id, refusedAction: "wake", now });
+    const { refuse } = cloudActionTracker({ env, waitUntil, userId: computer.user_id, plan: planIdOf(account), comp: isCompAccount(account), origin: "person", key: computer.instance_id, refusedAction: "wake", now });
     return refuse(capped);
   }
   // Before the provider is asked: an idle cleanup in flight sees this start before its delete.
@@ -2305,7 +2309,8 @@ export async function deleteComputerAsAsked(
   }
   const size = cloudSizeFor(computer.type, computer.cpu, computer.memory_gb);
   // An agent's delete names its chat; a person's desktop leaves `who` unset.
-  captureCloudAction(env, waitUntil, computer.user_id, { action: "delete", plan: await planIdFor(env, computer.user_id), origin: origin ?? (who ? "agent" : "person"), tier: tierOf(size) }, computer.instance_id, now);
+  const deletedPlan = await planFactsFor(env, computer.user_id);
+  captureCloudAction(env, waitUntil, computer.user_id, { action: "delete", plan: deletedPlan.plan, ...(deletedPlan.comp ? { comp: true } : {}), origin: origin ?? (who ? "agent" : "person"), tier: tierOf(size) }, computer.instance_id, now);
   return json({ deleted: true });
 }
 
@@ -2460,7 +2465,7 @@ async function handleList(env: CloudEnv, userId: string, provider: CloudProvider
 async function moveRefusal(env: CloudEnv, source: ComputerRow, size: CloudSize, { now, waitUntil }: CloudRequestContext): Promise<Response | null> {
   const userId = source.user_id;
   const { account, computers, outOfHoursFor } = await getAccountContext(env, userId, now);
-  const { refuse } = cloudActionTracker({ env, waitUntil, userId, plan: planIdOf(account), origin: "person", key: source.instance_id, refusedAction: "move", now });
+  const { refuse } = cloudActionTracker({ env, waitUntil, userId, plan: planIdOf(account), comp: isCompAccount(account), origin: "person", key: source.instance_id, refusedAction: "move", now });
   const newWork = await newWorkRefusal(env, userId, "move", now, waitUntil);
   if (newWork) return newWork;
   // The size it moves to: a move to a Small never uses hours.
@@ -2820,8 +2825,8 @@ async function routeCheckout(
   // A build from before Max reads a Max plan as Plus, so its "Move to Pro" would be a silent downgrade.
   // Builds that know Max say so (`knowsMax`); an older one changes a Max plan only in the billing portal.
   if (body.knowsMax !== true) {
-    const bought = await env.DB.prepare("select plan, paid_plan from cloud_accounts where user_id = ?").bind(userId).first<{ plan: string; paid_plan: string | null }>();
-    if (bought?.plan === "paid" && bought.paid_plan === "max") {
+    const bought = await env.DB.prepare("select plan, paid_plan, comp_plan from cloud_accounts where user_id = ?").bind(userId).first<Pick<AccountRow, "plan" | "paid_plan" | "comp_plan">>();
+    if (bought && boughtPlanIdOf(bought) === "max") {
       logCloud("cloud.plan_change_old_build_refused", { userId });
       return fail("update_needed", "Update DAEX to change your Max plan, or change it in Manage billing.", 409);
     }
@@ -3065,7 +3070,7 @@ function chatWakeFor(request: Request, env: CloudEnv, userId: string, provider: 
     }
     const outside = outsideAgentRefusal(account, outsideAgent);
     if (outside) {
-      cloudActionTracker({ env, waitUntil: ctx.waitUntil, userId: computer.user_id, plan: planIdOf(account), origin: "agent", key: computer.instance_id, refusedAction: "wake", now }).refuse(outside);
+      cloudActionTracker({ env, waitUntil: ctx.waitUntil, userId: computer.user_id, plan: planIdOf(account), comp: isCompAccount(account), origin: "agent", key: computer.instance_id, refusedAction: "wake", now }).refuse(outside);
       return outside.response;
     }
     return blocked?.response ?? null;

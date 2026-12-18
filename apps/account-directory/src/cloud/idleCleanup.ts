@@ -24,6 +24,7 @@ import { CloudProviderError, type CloudProvider } from "./provider";
 import {
   deleteComputer,
   groupByUser,
+  isCompAccount,
   isOutOfHoursFor,
   isPendingId,
   liveUsedMilli,
@@ -132,9 +133,9 @@ type IdleColumns = Pick<ComputerRow,
 /** The wait after the `count`th failure in a row: `base`, doubled each time, at most `max`. */
 const backoffMs = (base: number, max: number, count: number): number => Math.min(max, base * 2 ** Math.min(20, Math.max(0, count - 1)));
 
-/** Free rules for the free plan; a paid plan (one whose payment failed too) keeps the paid rules: never sooner than what the person pays for. */
-export function idleRuleOf(account: Pick<AccountRow, "plan">): IdleRule {
-  return account.plan === "paid" ? IDLE_CLEANUP.paid : IDLE_CLEANUP.free;
+/** Free rules for the free plan; a paid or gifted plan (a past-due paid plan too) keeps the paid rules. */
+export function idleRuleOf(account: Pick<AccountRow, "plan" | "comp_plan">): IdleRule {
+  return account.plan === "paid" || isCompAccount(account) ? IDLE_CLEANUP.paid : IDLE_CLEANUP.free;
 }
 
 /** When the idle clock started: the last real use, a "Keep it", or hours coming back. */
@@ -378,7 +379,7 @@ function idleDeletedEmail(computer: ComputerRow, branch: string | null, laneKept
 async function sendStepEmail(
   env: CloudEnv,
   waitUntil: CloudWaitUntil,
-  account: Pick<AccountRow, "user_id" | "plan" | "stripe_status" | "paid_plan">,
+  account: Pick<AccountRow, "user_id" | "plan" | "stripe_status" | "paid_plan" | "comp_plan">,
   computer: ComputerRow,
   kind: "warning" | "follow_up" | "held" | "deleted",
   email: { subject: string; text: string },
@@ -391,7 +392,7 @@ async function sendStepEmail(
   if (result === "failed") {
     reportCloudFailure("cloud.idle_cleanup_email_failed", { instanceId: computer.instance_id, emailKind: kind });
     await logStep(env, computer, "failed", `email_${kind}`, now);
-    captureCloudIdleCleanup(env, waitUntil, account.user_id, { step: "failed", plan: planIdOf(account), reason: "email_failed" }, computer.instance_id, now);
+    captureCloudIdleCleanup(env, waitUntil, account.user_id, { step: "failed", plan: planIdOf(account), ...(isCompAccount(account) ? { comp: true } : {}), reason: "email_failed" }, computer.instance_id, now);
   }
   return result;
 }
@@ -440,7 +441,7 @@ async function warn(env: CloudEnv, waitUntil: CloudWaitUntil, account: AccountRo
   computer.idle_emailed_at = now;
   logCloud("cloud.idle_cleanup_warned", { instanceId: computer.instance_id, deletesAt });
   await logStep(env, computer, "warned", state.rule === IDLE_CLEANUP.free ? "free" : "paid", now);
-  captureCloudIdleCleanup(env, waitUntil, account.user_id, { step: "warned", plan: planIdOf(account) }, computer.instance_id, now);
+  captureCloudIdleCleanup(env, waitUntil, account.user_id, { step: "warned", plan: planIdOf(account), ...(isCompAccount(account) ? { comp: true } : {}) }, computer.instance_id, now);
   // A failed send keeps the warning (it shows in ADE); the follow-ups and the delete still wait on their own times.
   await sendStepEmail(env, waitUntil, account, computer, "warning", idleWarningEmail(computer, { since: state.since, deletesAt }, now), now);
 }
@@ -461,7 +462,7 @@ async function followUp(env: CloudEnv, waitUntil: CloudWaitUntil, account: Accou
   const result = await sendStepEmail(env, waitUntil, account, computer, "follow_up", idleWarningEmail(computer, state, now), now);
   if (result === "failed") return;
   await logStep(env, computer, "emailed", null, now);
-  captureCloudIdleCleanup(env, waitUntil, account.user_id, { step: "emailed", plan: planIdOf(account) }, computer.instance_id, now);
+  captureCloudIdleCleanup(env, waitUntil, account.user_id, { step: "emailed", plan: planIdOf(account), ...(isCompAccount(account) ? { comp: true } : {}) }, computer.instance_id, now);
 }
 
 /**
@@ -483,7 +484,7 @@ export async function keepIdleComputer(env: CloudEnv, waitUntil: CloudWaitUntil,
   }
   logCloud("cloud.idle_cleanup_kept", { instanceId: computer.instance_id, how: "button", warned });
   await logStep(env, computer, "kept", "button", now);
-  captureCloudIdleCleanup(env, waitUntil, account.user_id, { step: "kept", plan: planIdOf(account), how: "button" }, computer.instance_id, now);
+  captureCloudIdleCleanup(env, waitUntil, account.user_id, { step: "kept", plan: planIdOf(account), ...(isCompAccount(account) ? { comp: true } : {}), how: "button" }, computer.instance_id, now);
   return true;
 }
 
@@ -532,7 +533,7 @@ export async function recordIdleUse(env: CloudEnv, computer: Pick<ComputerRow, "
  */
 async function clearMovedPast(env: CloudEnv, waitUntil: CloudWaitUntil, now: number): Promise<void> {
   const rows = (await env.DB.prepare(`
-    select c.instance_id, c.user_id, c.idle_warned_at, c.idle_held_at, a.plan, a.stripe_status, a.paid_plan,
+    select c.instance_id, c.user_id, c.idle_warned_at, c.idle_held_at, a.plan, a.stripe_status, a.paid_plan, a.comp_plan,
       case when coalesce(c.last_awake_at, c.created_at) > coalesce(c.idle_warned_at, c.idle_held_at) then 'used'
         when coalesce(a.hours_restored_at, 0) > coalesce(c.idle_warned_at, c.idle_held_at) then 'hours_back'
         else 'scheduled' end as how
@@ -542,7 +543,7 @@ async function clearMovedPast(env: CloudEnv, waitUntil: CloudWaitUntil, now: num
       and (coalesce(c.last_awake_at, c.created_at) > coalesce(c.idle_warned_at, c.idle_held_at)
         or coalesce(a.hours_restored_at, 0) > coalesce(c.idle_warned_at, c.idle_held_at)
         or ${bookedWakeOf("c", now)})
-  `).bind(now - CLAIM_STALE_MS).all<{ instance_id: string; user_id: string; idle_warned_at: number | null; idle_held_at: number | null; plan: "free" | "paid"; stripe_status: string | null; paid_plan: AccountRow["paid_plan"]; how: "used" | "hours_back" | "scheduled" }>()).results ?? [];
+  `).bind(now - CLAIM_STALE_MS).all<{ instance_id: string; user_id: string; idle_warned_at: number | null; idle_held_at: number | null; plan: "free" | "paid"; stripe_status: string | null; paid_plan: AccountRow["paid_plan"]; comp_plan: string | null; how: "used" | "hours_back" | "scheduled" }>()).results ?? [];
   for (const row of rows) {
     // Still moved past at the write: a list sent meanwhile that drops its last pull request (`PUT []`) keeps the warning.
     const cleared = await env.DB.prepare(`
@@ -556,7 +557,7 @@ async function clearMovedPast(env: CloudEnv, waitUntil: CloudWaitUntil, now: num
     if ((cleared.meta?.changes ?? 0) !== 1) continue;
     logCloud("cloud.idle_cleanup_kept", { instanceId: row.instance_id, how: row.how });
     await logStep(env, row, "kept", row.how, now);
-    captureCloudIdleCleanup(env, waitUntil, row.user_id, { step: "kept", plan: planIdOf(row), how: row.how }, row.instance_id, now);
+    captureCloudIdleCleanup(env, waitUntil, row.user_id, { step: "kept", plan: planIdOf(row), ...(isCompAccount(row) ? { comp: true } : {}), how: row.how }, row.instance_id, now);
   }
 }
 
@@ -715,8 +716,8 @@ async function claimDelete(env: CloudEnv, fresh: Fresh, now: number): Promise<bo
       and (last_active_at is null or last_active_at <= idle_claimed_at)
       and backup_rest_at is not null and backup_report_state = 'current'
       and not ${bookedWakeOf("cloud_computers", now)}
-      and exists (select 1 from cloud_accounts a where a.user_id = cloud_computers.user_id and a.deleted_at is null and a.hours_restored_at is ?)
-  `).bind(now, computer.instance_id, now, now - CLAIM_STALE_MS, computer.last_awake_at ?? null, computer.idle_kept_at ?? null, account.hours_restored_at ?? null).run();
+      and exists (select 1 from cloud_accounts a where a.user_id = cloud_computers.user_id and a.deleted_at is null and a.hours_restored_at is ? and a.plan = ? and a.comp_plan is ?)
+  `).bind(now, computer.instance_id, now, now - CLAIM_STALE_MS, computer.last_awake_at ?? null, computer.idle_kept_at ?? null, account.hours_restored_at ?? null, account.plan, account.comp_plan ?? null).run();
   return (claimed.meta?.changes ?? 0) === 1;
 }
 
@@ -742,13 +743,14 @@ async function markFailed(env: CloudEnv, waitUntil: CloudWaitUntil, fresh: Fresh
     reportCloudFailure("cloud.idle_cleanup_mark_failed_failed", { instanceId: computer.instance_id, message: error instanceof Error ? error.message : "unknown" });
   }
   await logStep(env, computer, "failed", code, now);
-  captureCloudIdleCleanup(env, waitUntil, account.user_id, { step: "failed", plan: planIdOf(account), reason: code }, computer.instance_id, now);
+  captureCloudIdleCleanup(env, waitUntil, account.user_id, { step: "failed", plan: planIdOf(account), ...(isCompAccount(account) ? { comp: true } : {}), reason: code }, computer.instance_id, now);
 }
 
 /** One computer, already claimed: deleted with its lane kept when it rests with every lane saved, else kept with the reason. Never woken. */
 async function saveAndDelete(env: CloudEnv, provider: CloudProvider, waitUntil: CloudWaitUntil, fresh: Fresh, now: number): Promise<void> {
   const { computer, account } = fresh;
   try {
+    const comp = isCompAccount(account);
     const plan = planIdOf(account);
     let work: Awaited<ReturnType<typeof saveBeforeDelete>>;
     try {
@@ -761,7 +763,7 @@ async function saveAndDelete(env: CloudEnv, provider: CloudProvider, waitUntil: 
       return;
     }
     await logStep(env, computer, "saved", null, now);
-    captureCloudIdleCleanup(env, waitUntil, account.user_id, { step: "saved", plan }, computer.instance_id, now);
+    captureCloudIdleCleanup(env, waitUntil, account.user_id, { step: "saved", plan, ...(comp ? { comp: true } : {}) }, computer.instance_id, now);
     const back = await cameBack(env, fresh, now);
     if (back) {
       logCloud("cloud.idle_cleanup_came_back", { instanceId: computer.instance_id, how: back });
@@ -788,9 +790,9 @@ async function saveAndDelete(env: CloudEnv, provider: CloudProvider, waitUntil: 
     }
     logCloud("cloud.idle_cleanup_deleted", { instanceId: computer.instance_id, keptLane: laneKept, resting: work.resting });
     await logStep(env, computer, "deleted", laneKept ? "lane_kept" : null, now);
-    captureCloudIdleCleanup(env, waitUntil, account.user_id, { step: "deleted", plan }, computer.instance_id, now);
+    captureCloudIdleCleanup(env, waitUntil, account.user_id, { step: "deleted", plan, ...(comp ? { comp: true } : {}) }, computer.instance_id, now);
     const size = cloudSizeFor(computer.type, computer.cpu, computer.memory_gb);
-    captureCloudAction(env, waitUntil, account.user_id, { action: "delete", plan, origin: "system", tier: tierOf(size) }, computer.instance_id, now);
+    captureCloudAction(env, waitUntil, account.user_id, { action: "delete", plan, ...(comp ? { comp: true } : {}), origin: "system", tier: tierOf(size) }, computer.instance_id, now);
     await sendStepEmail(env, waitUntil, account, computer, "deleted", idleDeletedEmail(computer, lane.branch, laneKept, now - fresh.state.since), now);
   } catch (error) {
     reportCloudFailure("cloud.idle_cleanup_run_failed", { instanceId: computer.instance_id, message: error instanceof Error ? error.message : "unknown" });
@@ -826,7 +828,7 @@ async function hold(env: CloudEnv, waitUntil: CloudWaitUntil, fresh: Fresh, reas
     reportCloudFailure(BACKUP_STATE_CODES.has(code) ? "cloud.idle_cleanup_not_saved" : "cloud.idle_cleanup_save_failed", { instanceId: computer.instance_id, code, first, count });
   }
   await logStep(env, computer, "push_refused", code, now);
-  captureCloudIdleCleanup(env, waitUntil, account.user_id, { step: "push_refused", plan: planIdOf(account), reason: code }, computer.instance_id, now);
+  captureCloudIdleCleanup(env, waitUntil, account.user_id, { step: "push_refused", plan: planIdOf(account), ...(isCompAccount(account) ? { comp: true } : {}), reason: code }, computer.instance_id, now);
   if (first && !neverSaved) await sendStepEmail(env, waitUntil, account, computer, "held", idleHeldEmail(computer, reason, retryAt, now, state.rule.days), now);
 }
 
