@@ -840,6 +840,9 @@ export function createWebCloudNamespace(
     sponsoredHide: async (input) => {
       await webAccountCloudApi(accountClient)?.sponsoredHide(input).catch(() => undefined);
     },
+    sponsoredFeedback: async (input) => {
+      await webAccountCloudApi(accountClient)?.sponsoredFeedback(input).catch(() => undefined);
+    },
     sponsoredAd: async (input) => {
       const api = webAccountCloudApi(accountClient);
       if (!api) return { ad: null, reason: "unavailable" };

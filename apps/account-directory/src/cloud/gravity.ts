@@ -4,6 +4,7 @@ import {
   CLOUD_PATHS,
   CLOUD_SPONSORED_CHOICES,
   CLOUD_SPONSORED_DEVICE_TYPES,
+  CLOUD_SPONSORED_FEEDBACK,
   CLOUD_SPONSORED_FORMATS,
   CLOUD_SPONSORED_MESSAGE_MAX_CHARS,
   CLOUD_SPONSORED_NEED_MAX_CHARS,
@@ -13,9 +14,12 @@ import {
   CLOUD_SPONSORED_TRACKING,
   SIDEBAR_KEY_PREFIX,
   TIMED_KEY_PREFIX,
+  isGravityUrl,
   type CloudSponsoredAdAnswer,
+  type CloudSponsoredAd,
   type CloudSponsoredConsent,
   type CloudSponsoredDevice,
+  type CloudSponsoredFeedbackAnswer,
   type CloudSponsoredFormat,
   type CloudSponsoredSurface,
   type CloudSponsoredIndexAnswer,
@@ -472,6 +476,12 @@ const IOS_APP_USER_AGENT = new RegExp(String.raw`^${PRODUCT_NAME_PATTERN}-iOS\/`
 /** A DAEX desktop app's own user agent (`DAEX/1.2.3`, `ADE/` before the rename). */
 const DESKTOP_APP_USER_AGENT = new RegExp(String.raw`^(?:${PRODUCT_NAME_PATTERN})\/`);
 
+/** The DAEX iPhone and iPad app's App Store bundle ID (`com.ade.ios`, kept from before the rename). */
+export const IOS_APP_BUNDLE_ID = "com.ade.ios";
+/** The DAEX iPhone and iPad app itself, by its own user agent: never the web on an iPhone, nor the desktop app. */
+export const isIosApp = (device: { os: string | null; ua?: string | null } | null): boolean =>
+  device?.os === "ios" && IOS_APP_USER_AGENT.test(device.ua ?? "");
+
 /**
  * The account's hashed email for Gravity, when this device may send it. The
  * DAEX iPhone and iPad app (its own `DAEX-iOS/` user agent, `ADE-iOS/` before
@@ -482,8 +492,7 @@ const DESKTOP_APP_USER_AGENT = new RegExp(String.raw`^(?:${PRODUCT_NAME_PATTERN}
  */
 export function hashedEmailFor(device: { os: string | null; ua?: string | null; tracking?: string | null } | null, emailHash: string | null): string | null {
   if (!emailHash) return null;
-  const iosApp = device?.os === "ios" && IOS_APP_USER_AGENT.test(device.ua ?? "");
-  if (iosApp && device?.tracking !== "authorized") return null;
+  if (isIosApp(device) && device?.tracking !== "authorized") return null;
   return emailHash;
 }
 
@@ -519,6 +528,7 @@ export async function routeSponsored(request: Request, path: string, env: Gravit
   if (path === CLOUD_PATHS.sponsoredAd) return request.method === "POST" ? handleAd(request, env, userId, now, waitUntil) : notFound();
   if (path === CLOUD_PATHS.sponsoredIndex) return request.method === "POST" ? handleIndex(request, env, userId, now) : notFound();
   if (path === CLOUD_PATHS.sponsoredHide) return request.method === "POST" ? handleHide(request, env, userId, now) : notFound();
+  if (path === CLOUD_PATHS.sponsoredFeedback) return request.method === "POST" ? handleFeedback(request, env, userId, now, waitUntil) : notFound();
   if (path === CLOUD_PATHS.sponsoredSent) return request.method === "POST" ? handleSent(request, env, userId, now, waitUntil) : notFound();
   if (path === CLOUD_PATHS.sponsoredStarted) return request.method === "POST" ? handleStarted(request, env, userId, now, waitUntil) : notFound();
   return null;
@@ -1731,6 +1741,8 @@ async function askGravity(env: GravityEnv, request: Request, ask: GravityAsk, no
             device_type: device.type,
             os: device.os,
             ...(device.osVersion ? { os_version: device.osVersion } : {}),
+            // Gravity returns native-compatible designs to a server-proxied mobile app that names its bundle.
+            ...(isIosApp(device) ? { bundle: IOS_APP_BUNDLE_ID } : {}),
           },
           ...(consent ? { consent } : {}),
         },
@@ -1953,6 +1965,81 @@ async function handleHide(request: Request, env: GravityEnv, userId: string, now
     env.DB.prepare(`update cloud_sponsored_turns set hidden_at = ? where ${unhidden}`).bind(now, userId, chatId, turnId, since),
   ]);
   return json({ ok: true, counted: (results[2]?.meta?.changes ?? 0) > 0 });
+}
+
+/** Gravity's endpoint for a person's thumbs up or down on an ad (`docs: engine/ad-feedback`). */
+export const FEEDBACK_URL = `${PLATFORM_URL}/ad-feedback`;
+/** Gravity's SDKs send this reason with a thumbs down; DAEX asks for no reason (one tap). */
+const THUMBS_DOWN_REASONS = ["not_interested"];
+
+/**
+ * The person's thumbs up or down on a card they were shown, forwarded to
+ * Gravity with the key (never a client's). Named as a hide names it: the
+ * server reads the card's view link (`impUrl`) and the Gravity session it was
+ * asked under from its own kept row, so a client can only react to a card
+ * this account got, within the day it is kept. One reaction per card (the
+ * first write wins), which also bounds the rate: never more than the account's
+ * cards. Nothing goes while the card's own ads are off: a DAEX Free Models
+ * chat's by that answer (`freeModelAdGate`), any other by the switch and the
+ * sponsored answer (a US browser's Global Privacy Control saved as a no). Gravity's answer never
+ * reaches the person (`waitUntil`); a failure is the owner's to hear of.
+ */
+async function handleFeedback(request: Request, env: GravityEnv, userId: string, now: number, waitUntil?: CloudWaitUntil): Promise<Response> {
+  const body = await readJson(request);
+  if (!body) return badRequest(UNREADABLE_REQUEST_MESSAGE);
+  const chatId = shortString(body.chatId, 160);
+  const turnId = shortString(body.turnId, 160);
+  const sentiment = CLOUD_SPONSORED_FEEDBACK.find((entry) => entry === body.sentiment);
+  if (!chatId || !ROW_ID.test(chatId) || !turnId || !ROW_ID.test(turnId) || !sentiment) return badRequest("Name the chat, its reply and a thumbs up or down.");
+  const answer = (recorded: boolean) => json({ ok: true, recorded } satisfies CloudSponsoredFeedbackAnswer);
+  if (!env.GRAVITY_API_KEY?.trim()) return answer(false);
+  const who = sponsoredRequester(request);
+  // A DAEX Free Models chat's card follows that answer (`freeModelAdGate`), any other card the sponsored one. A US
+  // browser's Global Privacy Control is saved as the account's no here too, as on every other ads route.
+  const free = await freeModelAdGate(env, userId, chatId, who, now);
+  if (!free || "reason" in free) {
+    const account = await loadAccount(env, userId, now);
+    if (!(await switchReaches(env, account, (await gravitySwitches(env)).mode))) return answer(false);
+    const consent = await honorGpc(env, account, await readConsent(env, userId), who, now);
+    if (consent?.consent === "declined" || gpcOverrides(consent, who)) return answer(false);
+  }
+  // The first reaction claims the kept card; a repeat (or a card this account never got) changes nothing.
+  const row = await env.DB.prepare(`
+    update cloud_sponsored_turns set feedback = ?
+    where user_id = ? and chat_id = ? and turn_id = ? and ad_json is not null and feedback is null and created_at >= ?
+    returning ad_json, session_chat_id
+  `).bind(sentiment, userId, chatId, turnId, now - TURN_TTL_MS).first<{ ad_json: string; session_chat_id: string | null }>();
+  if (!row) return answer(false);
+  let ad: CloudSponsoredAd | null = null;
+  try { ad = JSON.parse(row.ad_json) as CloudSponsoredAd; } catch { /* a row this server wrote: never unreadable */ }
+  const impUrl = [ad?.impUrl, ad?.gravity?.impUrl].find((url) => isGravityUrl(url));
+  if (!impUrl) return answer(false);
+  const ip = clientIp(request);
+  // A browser's or a DAEX app's own agent only, never a network library's (the iPhone app's requests carry CFNetwork's).
+  const ua = watcherUa(request.headers.get("user-agent")?.trim().slice(0, 512) ?? null);
+  const send = async () => {
+    const response = await fetch(FEEDBACK_URL, {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-api-key": env.GRAVITY_API_KEY!.trim() },
+      body: JSON.stringify({
+        sessionId: await gravitySessionId(userId, row.session_chat_id ?? chatId),
+        impUrl,
+        sentiment,
+        ...(sentiment === "thumbs_down" ? { reasons: THUMBS_DOWN_REASONS } : {}),
+        userId: await gravityUserId(userId),
+        ...(ip || ua ? { device: { ...(ip ? { ip } : {}), ...(ua ? { ua } : {}) } } : {}),
+      }),
+      signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+    });
+    if (!response.ok) reportCloudFailure("cloud.sponsored.feedback_failed", { status: response.status });
+  };
+  const work = Promise.all([
+    send().catch(() => reportCloudFailure("cloud.sponsored.feedback_failed", { status: 0 })),
+    count(env, now, userId, [`ad_feedback:${sentiment}`]).catch(() => reportCloudFailure("cloud.sponsored.count_failed", {})),
+  ]);
+  if (waitUntil) waitUntil(work);
+  else await work;
+  return answer(true);
 }
 
 /**

@@ -30,7 +30,7 @@ import {
   isCloudExternalApprovalChoice,
   type CloudExternalApprovalRequest,
 } from "../../../shared/cloudExternalApproval";
-import { isGravityUrl, type CloudMacViewLink, type CloudFreeModelsSeenRequest, type CloudFreeModelsState, type CloudAdProofAnswer, type CloudAdSentRequest, type CloudAdStartedRequest, type CloudSponsoredAdAnswer, type CloudSponsoredAdRequest, type CloudSponsoredHideRequest, type CloudSponsoredSeenRequest, type CloudSponsoredState, type CloudSponsoredRefusal } from "../../../shared/adeCloud";
+import { isGravityUrl, type CloudMacViewLink, type CloudFreeModelsSeenRequest, type CloudFreeModelsState, type CloudAdProofAnswer, type CloudAdSentRequest, type CloudAdStartedRequest, type CloudSponsoredAdAnswer, type CloudSponsoredAdRequest, type CloudSponsoredHideRequest, type CloudSponsoredFeedbackRequest, type CloudSponsoredSeenRequest, type CloudSponsoredState, type CloudSponsoredRefusal } from "../../../shared/adeCloud";
 import type { CloudPhoneState } from "../../../../../account-directory/src/cloud/contract";
 import { CloudApiError, cloudSponsoredRefusalOf, createCloudApiClient } from "../../../shared/cloudApiClient";
 import { CLOUD_CHAT_MESSAGE_ID_PATTERN, droppedControlsAnswer, type CloudChatSendAnswer } from "../../../shared/adeCloudMachine";
@@ -358,6 +358,17 @@ export function registerCloudIpc(args: {
       await accountApi().sponsoredHide({ chatId: arg.chatId, turnId: arg.turnId });
     } catch (error) {
       logger.info("cloud.sponsored_hide_failed", { error: getErrorMessage(error) });
+    }
+  });
+  // A thumbs up or down on a kept card: the account server reads the card itself and forwards it to Gravity.
+  ipcMain.handle(IPC.cloudSponsoredFeedback, async (event, arg: CloudSponsoredFeedbackRequest | undefined): Promise<void> => {
+    if (!isTrustedAdeRendererSenderOrWarn(event, logger, IPC.cloudSponsoredFeedback)) return;
+    if (!arg || typeof arg.chatId !== "string" || typeof arg.turnId !== "string") return;
+    if (arg.sentiment !== "thumbs_up" && arg.sentiment !== "thumbs_down") return;
+    try {
+      await accountApi().sponsoredFeedback({ chatId: arg.chatId, turnId: arg.turnId, sentiment: arg.sentiment });
+    } catch (error) {
+      logger.info("cloud.sponsored_feedback_failed", { error: getErrorMessage(error) });
     }
   });
   ipcMain.handle(IPC.cloudSponsoredAd, async (event, arg: CloudSponsoredAdRequest | undefined): Promise<CloudSponsoredAdAnswer> => {

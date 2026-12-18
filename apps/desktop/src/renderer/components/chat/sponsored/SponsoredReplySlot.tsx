@@ -808,7 +808,7 @@ function SponsoredReplySlotOn({
       card = <SponsoredInlineLine ad={ad.ad} test={test} onHide={hide} whyContext={replyWhy} />;
     } else if (gravityAd && isGravityUrl(gravityAd.clickUrl)) {
       // Gravity's own renderer and design, in the card's place.
-      card = <SponsoredGravityCard ad={gravityAd} place={GRAVITY_PLACE[ad.format]} brand={ad.ad.brand} onHide={hide} whyContext={replyWhy} />;
+      card = <SponsoredGravityCard ad={gravityAd} place={GRAVITY_PLACE[ad.format]} brand={ad.ad.brand} onHide={hide} whyContext={replyWhy} feedback={{ chatId: sessionId, turnId: ad.turnId }} />;
     } else if (ad.format === "above_prompt") {
       // An answer without Gravity's ad (an older account server): ADE's own card.
       card = <SponsoredDockCard ad={ad.ad} test={test} onHide={hide} whyContext={replyWhy} />;
@@ -819,7 +819,7 @@ function SponsoredReplySlotOn({
     const timedGravity = timedAd.ad.gravity;
     card = createPortal(
       timedGravity && isGravityUrl(timedGravity.clickUrl)
-        ? <SponsoredGravityCard ad={timedGravity} place="bottom_page" brand={timedAd.ad.brand} onHide={hideTimed} whyContext={timedWhy} />
+        ? <SponsoredGravityCard ad={timedGravity} place="bottom_page" brand={timedAd.ad.brand} onHide={hideTimed} whyContext={timedWhy} feedback={{ chatId: sessionId, turnId: timedAd.key }} />
         : <SponsoredDockCard ad={timedAd.ad} test={test} onHide={hideTimed} whyContext={timedWhy} />,
       dock,
     );

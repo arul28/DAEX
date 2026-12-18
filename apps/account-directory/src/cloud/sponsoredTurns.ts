@@ -179,15 +179,17 @@ export async function claimTurn(env: GravityEnv, userId: string, chatId: string,
  * taken over (`claimRetry`, after `STALE_CLAIM_MS`) never overwrites the
  * newer one. False when it didn't save. `fromSend`: the ask sent with the
  * message, whose no card the reply's end may ask about once more.
+ * `sessionChatId`: the chat whose Gravity session the card was asked under,
+ * when not `chatId` (a routed or sidebar card): its feedback goes under it.
  */
-export async function saveTurn(env: GravityEnv, userId: string, chatId: string, turnId: string, claimedAt: number, answer: CloudSponsoredAdAnswer, { fromSend = false, fromPrefetch = false, prefetchTargets }: { fromSend?: boolean; fromPrefetch?: boolean; prefetchTargets?: PrefetchTargets } = {}): Promise<boolean> {
+export async function saveTurn(env: GravityEnv, userId: string, chatId: string, turnId: string, claimedAt: number, answer: CloudSponsoredAdAnswer, { fromSend = false, fromPrefetch = false, prefetchTargets, sessionChatId }: { fromSend?: boolean; fromPrefetch?: boolean; prefetchTargets?: PrefetchTargets; sessionChatId?: string } = {}): Promise<boolean> {
   const reason = answer.ad
     ? (fromPrefetch ? encodePrefetchReason(prefetchTargets) : null)
     : fromSend && (answer.reason ?? "no_fill") === "no_fill" ? SEND_NO_FILL : answer.reason ?? "no_fill";
   const saved = await env.DB.prepare(`
-    update cloud_sponsored_turns set ad_json = ?, reason = ?
+    update cloud_sponsored_turns set ad_json = ?, reason = ?, session_chat_id = ?
     where user_id = ? and chat_id = ? and turn_id = ? and created_at = ? and ad_json is null and reason in (?, ?)
-  `).bind(answer.ad ? JSON.stringify(answer.ad) : null, reason, userId, chatId, turnId, claimedAt, PENDING_TURN, PENDING_RETRY).run();
+  `).bind(answer.ad ? JSON.stringify(answer.ad) : null, reason, sessionChatId && sessionChatId !== chatId ? sessionChatId : null, userId, chatId, turnId, claimedAt, PENDING_TURN, PENDING_RETRY).run();
   return (saved.meta?.changes ?? 0) === 1;
 }
 

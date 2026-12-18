@@ -575,6 +575,18 @@ enum CloudSponsoredTracking {
 }
 
 /// One message as an ad request sends it: the latest request and reply only.
+/// A person's reaction to a card (`POST /cloud/sponsored/feedback`).
+enum CloudSponsoredFeedback: String, Equatable {
+  case thumbsUp = "thumbs_up"
+  case thumbsDown = "thumbs_down"
+}
+
+/// A kept card as its hide names it: the chat it is kept under and the reply's turn (or the server's card key).
+struct CloudSponsoredFeedbackTarget: Equatable {
+  let chatId: String
+  let turnId: String
+}
+
 struct CloudSponsoredMessage: Encodable, Equatable {
   let role: String
   let content: String
@@ -601,6 +613,7 @@ extension CloudServerClient {
   private struct ConsentBody: Encodable { let consent: String; let confirmed: Bool?; let noticeSeen: Bool? }
   private struct SeenBody: Encodable { let instanceId: String; let device: CloudSponsoredDevice }
   private struct HideBody: Encodable { let chatId: String; let turnId: String }
+  private struct FeedbackBody: Encodable { let chatId: String; let turnId: String; let sentiment: String }
   /// `termsVersion` nil is left out: no sheet was shown with the answer.
   private struct FreeConsentBody: Encodable { let consent: String; let termsVersion: Int? }
   private struct FreeSeenBody: Encodable { let chatId: String; let device: CloudSponsoredDevice }
@@ -681,6 +694,13 @@ extension CloudServerClient {
   /// account call; counted once per reply for the formats' A/B test).
   func sponsoredHide(chatId: String, turnId: String) async throws {
     _ = try await send("POST", "cloud/sponsored/hide", body: try JSONEncoder().encode(HideBody(chatId: chatId, turnId: turnId)))
+  }
+
+  /// `POST /cloud/sponsored/feedback`: the person's thumbs up or down on a kept
+  /// card, named as a hide names it. The server reads the card from what it
+  /// kept and forwards the reaction to Gravity (the key never leaves it).
+  func sponsoredFeedback(chatId: String, turnId: String, sentiment: CloudSponsoredFeedback) async throws {
+    _ = try await send("POST", "cloud/sponsored/feedback", body: try JSONEncoder().encode(FeedbackBody(chatId: chatId, turnId: turnId, sentiment: sentiment.rawValue)))
   }
 
   /// `POST /cloud/sponsored/ad`: one card for a turn (at send, prefetch, reply end, timed, or routed).
@@ -887,6 +907,8 @@ final class CloudSponsoredStore: ObservableObject {
   @Published private(set) var askedFormats: [String: CloudSponsoredFormat] = [:]
   /// Turns whose card the person hid this run.
   @Published private(set) var hiddenTurns: Set<String> = []
+  /// Each card's thumbs up or down (by `turnKey`), one per card.
+  @Published private(set) var reactions: [String: CloudSponsoredFeedback] = [:]
   /// Sponsored picks (`sponsored_pick` cards, by card id) folded with Not now this run.
   @Published private(set) var foldedPicks: Set<String> = []
   /// Replies that showed the notice that cards are on, by `chatId:turnId`:
@@ -1207,6 +1229,31 @@ final class CloudSponsoredStore: ObservableObject {
     }
   }
 
+  func reaction(chatId: String, turnId: String) -> CloudSponsoredFeedback? {
+    reactions[Self.turnKey(chatId: chatId, turnId: turnId)]
+  }
+
+  /// The person's thumbs up or down on a card, once per card: kept at once (a
+  /// thumbs down's card is hidden by its caller), then reported, retried a few
+  /// times as a hide is (the server takes a card's first reaction only).
+  func react(chatId: String, turnId: String, sentiment: CloudSponsoredFeedback) {
+    let key = Self.turnKey(chatId: chatId, turnId: turnId)
+    guard reactions[key] == nil else { return }
+    reactions[key] = sentiment
+    Task {
+      for delay in [0, 5, 30] as [UInt64] {
+        if delay > 0 { try? await Task.sleep(nanoseconds: delay * 1_000_000_000) }
+        guard let client = await SyncMenuSafePublisher.shared.service.cloudServerClient() else { continue }
+        do {
+          try await client.sponsoredFeedback(chatId: chatId, turnId: turnId, sentiment: sentiment)
+          return
+        } catch {
+          cloudSponsoredLog.notice("sponsored feedback report failed error=\(CrashReporting.redactedErrorDescription(error), privacy: .public)")
+        }
+      }
+    }
+  }
+
   /// The notice that cards are on shows under this reply.
   func showNotice(turnKey: String) {
     guard noticeTurns[turnKey] == nil else { return }
@@ -1441,6 +1488,7 @@ final class CloudSponsoredStore: ObservableObject {
     ads = [:]
     askedFormats = [:]
     hiddenTurns = []
+    reactions = [:]
     foldedPicks = []
     noticeTurns = [:]
     adsNoticeAnswered = false
