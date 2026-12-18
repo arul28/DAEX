@@ -48,7 +48,7 @@ import { verifyWebhookSignature } from "./webhookSignature";
 import { handleClerkEmailCreated } from "./newDeviceEmail";
 import { scheduleWelcomeEmail } from "./welcomeEmail";
 import type { CloudWaitUntil } from "./cloud/analytics";
-import { queueGravityConversion, recordGravityOrganicSignup, recordGravitySignupAttribution, type GravityAdvertiserEnv } from "./cloud/gravityAdvertiser";
+import { queueGravityConversion, recordGravityOrganicSignup, recordGravitySignupAttribution, reportWaitingFirstAgentRuns, type GravityAdvertiserEnv } from "./cloud/gravityAdvertiser";
 import { redeemCodeAtSignUp } from "./cloud/promoCodes";
 import { parseClerkUserData } from "./laneShares/clerkAccount";
 import { upsertClerkAccountCache } from "./laneShares/shareRows";
@@ -243,6 +243,8 @@ async function reportGravitySignup(
     await recordGravityOrganicSignup(env, { userId, signupIp, signupUserAgent: signupUa, signedUpAtMs: createdAtMs });
   }
   await queueGravityConversion(env, waitUntil, { userId, eventName: "CompleteRegistration", eventKey: "signup", eventTimeMs: createdAtMs });
+  // An agent that already ran before this sign-up was recorded.
+  await reportWaitingFirstAgentRuns(env, waitUntil, userId);
 }
 
 function signupAttribution(metadata: Record<string, unknown>): Record<string, string> {

@@ -191,6 +191,9 @@ describe("Gravity advertiser conversions", () => {
     expect(await other?.text()).toBe("");
     expect(sent).toHaveLength(0);
 
+    // A run that arrives before the account's sign-up is recorded waits for it, then is reported with its own time.
+    expect((await run(USER))?.status).toBe(204);
+    expect(sent).toHaveLength(0);
     await handleSignupAnalyticsRequest(delivery(signup(kept())), env);
     // Every computer of the account reports its first run; only the first counts.
     for (let i = 0; i < 3; i += 1) expect((await run(USER))?.status).toBe(204);
@@ -198,6 +201,7 @@ describe("Gravity advertiser conversions", () => {
     expect(runs).toHaveLength(1);
     expect(runs[0]).toMatchObject({ action_source: "app", event_time: Math.floor(NOW / 1000), user_data: { ...CLICK, em: ["Person@Example.com"] } });
     expect(runs[0]).not.toHaveProperty("event_source_url");
+    expect(d1.rows("select user_id from ad_first_agent_runs")).toEqual([{ user_id: "user_organic" }]);
   });
 
   it("gives up on an event Gravity rejects, and account deletion removes the click and its reports", async () => {

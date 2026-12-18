@@ -997,8 +997,18 @@ function rememberGravityAttributionFromUrl(url: URL): boolean {
   const carried = url.searchParams.get(GRAVITY_ATTRIBUTION_PARAM);
   const direct = GRAVITY_CLICK_PARAMS.some((key) => url.searchParams.has(key));
   if (carried === null && !direct) return false;
-  if (!gravityAllowed()) return true;
   const now = Date.now();
+  // daex.dev adds a click only while it measures this browser, so a fresh, valid one means its earlier
+  // "no" is gone (a "no" on this same address still wins). Cleared before the check below reads it.
+  if (carried !== null && url.searchParams.get(GRAVITY_MEASURE_PARAM) !== "0" && decodeGravityAttribution(carried, now)) {
+    gravityOffFromSite = false;
+    try {
+      storage()?.removeItem(GRAVITY_MEASURE_OFF_KEY);
+    } catch {
+      // The earlier "no" stays.
+    }
+  }
+  if (!gravityAllowed()) return true;
   const attribution = carried !== null
     ? decodeGravityAttribution(carried, now)
     : sanitizeGravityAttribution({
@@ -1007,14 +1017,6 @@ function rememberGravityAttributionFromUrl(url: URL): boolean {
       landingUrl: `${url.origin}${url.pathname}`,
     }, now);
   if (!attribution) return true;
-  // A fresh click from daex.dev means daex.dev measures this browser again: its earlier "no" is gone.
-  if (carried !== null) {
-    try {
-      storage()?.removeItem(GRAVITY_MEASURE_OFF_KEY);
-    } catch {
-      // The earlier "no" stays.
-    }
-  }
   // Held for this session until `/_r` says where the visitor is (`settlePendingGravityClick`).
   try {
     window.sessionStorage.setItem(GRAVITY_PENDING_SESSION_KEY, encodeGravityAttribution(attribution));

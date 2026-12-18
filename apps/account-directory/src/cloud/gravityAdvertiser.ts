@@ -463,7 +463,13 @@ export async function runGravityAdvertiserCron(env: GravityAdvertiserEnv, schedu
     }
   }
   await queueMissedFirstPaidPlans(env, nowMs);
+  try {
+    await reportWaitingFirstAgentRuns(env, undefined, null, nowMs);
+  } catch (error) {
+    reportCloudFailure("cloud.gravity_advertiser.report_failed", { event: "FirstAgentRun", message: error instanceof Error ? error.message : "unknown" });
+  }
   if (new Date(scheduledTime).getUTCMinutes() !== 29) return;
+  await env.DB.prepare("delete from ad_first_agent_runs where ran_at < ?").bind(nowMs - FIRST_RUN_WAIT_MS).run();
   await env.DB.prepare(`delete from ad_attributions where user_id in (select user_id from ad_attributions where captured_at < ? limit ${PRUNE_ROWS_PER_TICK})`)
     .bind(nowMs - GRAVITY_ATTRIBUTION_MAX_AGE_MS).run();
   await env.DB.prepare(`delete from ad_conversion_outbox where event_key in (select event_key from ad_conversion_outbox where created_at < ? limit ${PRUNE_ROWS_PER_TICK})`)
@@ -477,10 +483,15 @@ export async function runGravityAdvertiserCron(env: GravityAdvertiserEnv, schedu
  * a paid account). One small indexed read per tick; the stable event key
  * makes a race with billing's own report a no-op.
  */
+/** How long a first agent run waits for its account's sign-up record (Clerk retries a webhook for about a day). */
+const FIRST_RUN_WAIT_MS = 3 * 24 * 60 * 60_000;
+
 async function queueMissedFirstPaidPlans(env: GravityAdvertiserEnv, nowMs: number): Promise<void> {
   const missed = (await env.DB.prepare(`
     select a.user_id, c.paid_plan from ad_attributions a join cloud_accounts c on c.user_id = a.user_id
-    where a.subscribed_at is null and a.captured_at >= ? and c.plan = 'paid' limit 10
+    where a.subscribed_at is null and a.captured_at >= ? and c.plan = 'paid'
+      and not exists (select 1 from cloud_sponsored_consent s where s.user_id = a.user_id and s.consent = 'declined')
+    limit 10
   `).bind(nowMs - GRAVITY_ATTRIBUTION_MAX_AGE_MS).all<{ user_id: string; paid_plan: string | null }>()).results ?? [];
   for (const row of missed) {
     const plan = paidPlanOf({ paid_plan: row.paid_plan as AccountRow["paid_plan"] });
@@ -515,6 +526,11 @@ export async function routeFirstAgentRun(
   if (request.method !== "POST") return fail("not_found", "DAEX Cloud has no such route.", 404);
   try {
     await queueGravityConversion(env, waitUntil, { userId, eventName: "FirstAgentRun", eventKey: "first-agent-run", eventTimeMs: nowMs }, nowMs);
+    // Its sign-up may not be recorded yet (a late webhook): the time waits for it, unless this run is already reported.
+    await env.DB.prepare(`
+      insert or ignore into ad_first_agent_runs (user_id, ran_at)
+      select ?, ? where not exists (select 1 from ad_attributions where user_id = ? and first_agent_run_at is not null)
+    `).bind(userId, nowMs, userId).run();
   } catch (error) {
     // Not saved: the computer tries again on a later turn. The same answer for every account, ad-brought or not.
     reportCloudFailure("cloud.gravity_advertiser.report_failed", { event: "FirstAgentRun", message: error instanceof Error ? error.message : "unknown" });
@@ -523,10 +539,30 @@ export async function routeFirstAgentRun(
   return new Response(null, { status: 204, headers: { "cache-control": "no-store" } });
 }
 
-/** Account deletion: the click and every queued or sent conversion of the account. */
+/** Account deletion: the click, a first agent run still waiting, and every queued or sent conversion of the account. */
 export async function deleteGravityAdvertiserAccount(db: D1Database, userId: string): Promise<void> {
   await db.batch([
     db.prepare("delete from ad_attributions where user_id = ?").bind(userId),
+    db.prepare("delete from ad_first_agent_runs where user_id = ?").bind(userId),
     db.prepare("delete from ad_conversion_outbox where user_id = ?").bind(userId),
   ]);
+}
+
+/**
+ * A first agent run kept by `routeFirstAgentRun` before the account's sign-up
+ * was recorded: reported once the sign-up is (with the run's own time), then
+ * forgotten. A run whose account never gets a sign-up record is pruned after
+ * 3 days. Throws when the report can't be saved, so the caller retries.
+ */
+export async function reportWaitingFirstAgentRuns(env: GravityAdvertiserEnv, waitUntil: CloudWaitUntil, userId: string | null, nowMs = Date.now()): Promise<void> {
+  const waiting = (await env.DB.prepare(`
+    select p.user_id, p.ran_at, a.first_agent_run_at from ad_first_agent_runs p join ad_attributions a on a.user_id = p.user_id
+    ${userId ? "where p.user_id = ?" : ""} limit 10
+  `).bind(...(userId ? [userId] : [])).all<{ user_id: string; ran_at: number; first_agent_run_at: number | null }>()).results ?? [];
+  for (const row of waiting) {
+    if (row.first_agent_run_at === null) {
+      await queueGravityConversion(env, waitUntil, { userId: row.user_id, eventName: "FirstAgentRun", eventKey: "first-agent-run", eventTimeMs: row.ran_at }, nowMs);
+    }
+    await env.DB.prepare("delete from ad_first_agent_runs where user_id = ?").bind(row.user_id).run();
+  }
 }

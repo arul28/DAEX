@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 // @ts-expect-error Cloudflare Pages worker is plain ESM JS without a .d.ts file.
 import workerModule from "./public/_worker.js";
+import { encodeGravityAttribution } from "../../shared/gravityAttribution";
 
 const worker = workerModule as {
   fetch: (request: Request, env: { ASSETS: { fetch: (req: Request) => Promise<Response> } }) => Promise<Response>;
@@ -304,6 +305,10 @@ describe("preConnectAnalytics sign-up attribution", () => {
     // daex.dev's "no" (website analytics off or GPC) drops the kept click and stops measuring.
     const off = await land("daex_gm=0", "1", false);
     expect([off.webGravityAttribution(), off.webGravityMeasure(), window.localStorage.getItem("ade:web-gravity-attribution")]).toEqual([null, false, null]);
+    // Analytics back on at daex.dev: its next link carries a fresh click, which lifts the earlier "no".
+    const carried = encodeGravityAttribution({ click: { grclid: "9a1b2c3d-0000-4000-8000-000000000001" }, capturedAt: Date.now() });
+    const back = await land(`daex_gr=${carried}`, "1", false);
+    expect(back.webGravityAttribution()).toBe(carried);
   });
 
   it("treats a one-word daex_src outside the source list as a campaign", async () => {

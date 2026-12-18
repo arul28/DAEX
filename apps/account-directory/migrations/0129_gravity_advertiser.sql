@@ -1,9 +1,10 @@
 -- DAEX as a Gravity advertiser (src/cloud/gravityAdvertiser.ts): the ad click
 -- that brought an account, and the conversions DAEX reports to Gravity's
 -- Conversions API. Additive only: apply this migration first, then deploy the
--- Worker. Nothing writes these tables for an account that neither arrived from
--- a Gravity ad nor signed up in the US or Canada with ad measurement allowed
--- (`organic`). Both are removed with the account (`accountErasure.ts`).
+-- Worker. Nothing writes the first two tables for an account that neither
+-- arrived from a Gravity ad nor signed up in the US or Canada with ad
+-- measurement allowed (`organic`); the third holds only the time of a first
+-- agent run, for 3 days. All are removed with the account (`accountErasure.ts`).
 
 -- The Gravity ad click of an account's sign-up, as the web app passed it
 -- (`unsafe_metadata.daex_gr`, re-checked in `gravityAttribution.ts`). One per
@@ -59,3 +60,16 @@ create index if not exists idx_ad_conversion_outbox_user
 
 create index if not exists idx_ad_conversion_outbox_created
   on ad_conversion_outbox (created_at);
+
+-- An account's first agent run (`POST /cloud/first-agent-run`) that arrived
+-- before its sign-up was recorded in `ad_attributions` (the sign-up webhook
+-- came late or is being redelivered). Only the time; reported once the sign-up
+-- lands (`signupAnalytics.ts`, and the cron), then deleted. Never sent on its
+-- own; deleted after 3 days and with the account.
+create table if not exists ad_first_agent_runs (
+  user_id text primary key,
+  ran_at integer not null
+);
+
+create index if not exists idx_ad_first_agent_runs_ran
+  on ad_first_agent_runs (ran_at);
