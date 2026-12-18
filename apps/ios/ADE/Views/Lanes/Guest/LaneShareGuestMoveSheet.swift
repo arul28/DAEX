@@ -42,6 +42,12 @@ struct LaneShareGuestMoveSheet: View {
 
   private var receiving: [LaneShareGuestMoveDestination] { destinations.filter(\.supportsMoveReceive) }
   private var packing: [LaneShareGuestMoveDestination] { destinations.filter(\.supportsMovePack) }
+  private var loadChatsTaskId: String {
+    let packKey = packing
+      .map { "\($0.id):\($0.machine.isFocused ? "1" : "0")" }
+      .joined(separator: ",")
+    return "\(destinationId ?? "")|\(packKey)"
+  }
 
   private var running: Bool { work != nil || cancelling || store.moveProgress != nil }
 
@@ -82,6 +88,15 @@ struct LaneShareGuestMoveSheet: View {
               .adeSettingsListRow()
           }
         }
+        if let warning = store.moveWarningMessage {
+          Section {
+            Label(warning, systemImage: "exclamationmark.triangle.fill")
+              .font(.system(size: 14, weight: .medium))
+              .foregroundStyle(ADEColor.warningText)
+              .fixedSize(horizontal: false, vertical: true)
+              .adeSettingsListRow()
+          }
+        }
         if let error = store.moveErrorMessage ?? localErrorMessage {
           Section {
             Label(error, systemImage: "exclamationmark.triangle.fill")
@@ -106,7 +121,7 @@ struct LaneShareGuestMoveSheet: View {
     .presentationDragIndicator(.visible)
     .interactiveDismissDisabled(running)
     .task { await store.refreshMoveStatus() }
-    .task(id: destinationId ?? "") { await loadChats() }
+    .task(id: loadChatsTaskId) { await loadChats() }
     .onChange(of: offer?.moveId, initial: true) { _, _ in
       guard let offer else { return }
       // Sync share-back selection when an incoming offer arrives: keep offered rights,
@@ -365,7 +380,11 @@ struct LaneShareGuestMoveSheet: View {
         confirmHighRisk: rights?.risk.level == .high,
         sync: syncService
       )
-      ADEHaptics.success()
+      if store.moveWarningMessage != nil {
+        ADEHaptics.warning()
+      } else {
+        ADEHaptics.success()
+      }
     }
   }
 

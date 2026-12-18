@@ -3936,8 +3936,21 @@ describe("adeRpcServer", () => {
     // for full access: the read-only one is refused all lane_share actions, including list.
     const readOnlyMcp = await connect({ callerId: "ade-cli:4243", role: "agent", remoteMcpConnectionId: "conn-read" }, { clientInfo: { name: "ade-cli" } });
     for (const action of ["create", "revoke", "list"]) expect(await callerOf(readOnlyMcp, action)).toBe("refused");
+    const readOnlyListed = await callTool(readOnlyMcp, "list_ade_actions", { domain: "lane_share" });
+    expect(readOnlyListed.structuredContent?.actions ?? readOnlyListed.actions ?? []).toEqual([]);
+    const readOnlyAll = await callTool(readOnlyMcp, "list_ade_actions", {});
+    expect((readOnlyAll.structuredContent?.actions ?? readOnlyAll.actions ?? []).filter((entry: any) => entry.domain === "lane_share")).toEqual([]);
     const fullMcp = await connect({ callerId: "ade-cli:4244", role: "cto", remoteMcpConnectionId: "conn-full" }, { clientInfo: { name: "ade-cli" } });
     expect(await callerOf(fullMcp, "create")).toBe("agent");
+    const fullMcpListed = await callTool(fullMcp, "list_ade_actions", { domain: "lane_share" });
+    expect((fullMcpListed.structuredContent?.actions ?? fullMcpListed.actions ?? []).map((entry: any) => entry.action).sort()).toEqual([
+      "create",
+      "laneSettings",
+      "links",
+      "list",
+      "listRequests",
+      "revoke",
+    ]);
     // An agent in a chat, and another machine's brain.
     const chatAgent = await connect({ callerId: "agent-a", role: "agent", chatSessionId: "chat-a" }, { clientInfo: { name: "ade-desktop-local" } });
     expect(await callerOf(chatAgent, "create")).toBe("agent");

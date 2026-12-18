@@ -93,6 +93,7 @@ final class LaneShareGuestStore {
   // Active Move-Chat state (mutated by `LaneShareGuestStore+Move.swift`)
   var moveProgress: LaneShareGuestMoveProgress?
   var moveOutcomeMessage: String?
+  var moveWarningMessage: String?
   var moveErrorMessage: String?
 
   // Active Wake state
@@ -177,6 +178,10 @@ final class LaneShareGuestStore {
   @ObservationIgnored private var pendingForceRefresh = false
   @ObservationIgnored private var boundUserId: String?
   @ObservationIgnored var accountEpoch: UInt64 = 0
+  @ObservationIgnored private var defaultRightsVersion = 0
+  @ObservationIgnored var pendingLandedConfirmationsByGrant: [String: PendingMoveLandedConfirmation] = [:]
+  @ObservationIgnored var retryingPendingLandedGrants: Set<String> = []
+  @ObservationIgnored var unresolvedPackMoveIdsByGrant: [String: String] = [:]
   @ObservationIgnored private var hostEndedGrants: Set<String> = []
   @ObservationIgnored private var seenOutgoingPendingJoinRequests: [String: LaneShareOutgoingRequest] = [:]
   @ObservationIgnored private var carriedApprovedJoinRequestIds: Set<String> = []
@@ -210,6 +215,10 @@ final class LaneShareGuestStore {
 
   func clearAllForAccountChange() {
     accountEpoch &+= 1
+    defaultRightsVersion &+= 1
+    pendingLandedConfirmationsByGrant.removeAll()
+    retryingPendingLandedGrants.removeAll()
+    unresolvedPackMoveIdsByGrant.removeAll()
     refreshTask?.cancel()
     refreshTask = nil
     pendingForceRefresh = false
@@ -278,6 +287,7 @@ final class LaneShareGuestStore {
       let previousPendingJoinRequests = self.seenOutgoingPendingJoinRequests
       let previousActiveGrantIds = self.knownActiveGrantIds
       let hadLoadedBefore = self.hasLoadedOnce
+      let defaultsVersionAtStart = self.defaultRightsVersion
 
       async let receivedRes = self.captureResult { try await self.directory.listReceived() }
       async let givenRes = self.captureResult { try await self.directory.listGiven() }
@@ -332,7 +342,9 @@ final class LaneShareGuestStore {
 
       switch rDefaults {
       case .success(let value):
-        self.defaultRights = value
+        if self.defaultRightsVersion == defaultsVersionAtStart {
+          self.defaultRights = value
+        }
       case .failure(let error):
         laneShareGuestStoreLog.warning("refreshAll getDefaultRights failed: \(error.localizedDescription, privacy: .public)")
       }
@@ -442,11 +454,15 @@ final class LaneShareGuestStore {
   func loadDefaultRights() async -> LaneShareDefaults {
     guard syncAccountBoundary() != nil else { return .fallback }
     let epoch = accountEpoch
+    let versionAtStart = defaultRightsVersion
     do {
       let loaded = try await directory.getDefaultRights()
       guard accountEpoch == epoch else { return .fallback }
-      defaultRights = loaded
-      return loaded
+      if defaultRightsVersion == versionAtStart {
+        defaultRights = loaded
+        return loaded
+      }
+      return defaultRights ?? loaded
     } catch {
       laneShareGuestStoreLog.warning("loadDefaultRights failed: \(error.localizedDescription, privacy: .public)")
       return defaultRights ?? .fallback
@@ -458,7 +474,11 @@ final class LaneShareGuestStore {
     guard syncAccountBoundary() != nil else {
       throw LaneShareGuestDirectoryError(code: "signed_out", message: "Sign in to change default sharing access.")
     }
+    let epoch = accountEpoch
+    defaultRightsVersion &+= 1
+    let writeVersion = defaultRightsVersion
     try await directory.setDefaultRights(defaults)
+    guard accountEpoch == epoch, defaultRightsVersion == writeVersion else { return }
     defaultRights = defaults
   }
 
@@ -625,6 +645,7 @@ final class LaneShareGuestStore {
     terminalExitCodeBySession = [:]
     moveProgress = nil
     moveOutcomeMessage = nil
+    moveWarningMessage = nil
     moveErrorMessage = nil
     wakeResponse = nil
   }
@@ -651,7 +672,10 @@ final class LaneShareGuestStore {
       let wasConnected = self.connectionState.isConnected
       self.connectionState = nextState
       if nextState.isConnected {
-        Task { await self.refreshGuestState() }
+        Task {
+          await self.retryPendingMoveLandedIfNeeded()
+          await self.refreshGuestState()
+        }
         if !wasConnected {
           if let chatId = self.activeChatSessionId { conn.subscribeChat(sessionId: chatId) }
           if let termId = self.activeTerminalSessionId { conn.subscribeTerminal(sessionId: termId) }
@@ -753,6 +777,9 @@ final class LaneShareGuestStore {
       Task { await self.refreshGuestState(withSessions: true) }
     }
 
+    if let pending = pendingLandedConfirmationsByGrant[entry.grantId] {
+      moveWarningMessage = "Saved on \(pending.destinationName), waiting for owner confirmation."
+    }
     activeConnection = conn
     conn.start()
   }

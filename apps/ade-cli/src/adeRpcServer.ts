@@ -7608,8 +7608,11 @@ async function runTool(args: {
       ? (Object.keys(services) as AdeActionDomain[])
       : [domain as AdeActionDomain];
     const cloudHidden = domains.includes("cloud") && !(await cloudActionsEnabled(runtime, services));
+    const laneShareHidden = Boolean(session.identity.remoteMcpConnectionId && session.identity.role !== "cto");
     const exposedDomains = domains.filter((entry) =>
-      !DISABLED_ADE_ACTION_DOMAINS.has(entry) && !(cloudHidden && entry === "cloud"));
+      !DISABLED_ADE_ACTION_DOMAINS.has(entry)
+      && !(cloudHidden && entry === "cloud")
+      && !(laneShareHidden && entry === "lane_share"));
     const callerIsCto = callerHasRoleAtLeast(callerCtx.role, "cto");
     const isUserClient = isUserClientSession(session);
     const remoteBrainCaller = isRemoteBrainCallerClientName(session.clientName);

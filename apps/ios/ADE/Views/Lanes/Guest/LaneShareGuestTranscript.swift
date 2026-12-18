@@ -98,6 +98,8 @@ func laneShareGuestTranscript(_ events: [AgentChatEventEnvelope]) -> [LaneShareG
 struct LaneShareGuestTranscriptView: View {
   let onComment: (LaneShareGuestTranscriptItem) -> Void
   @Binding var toast: ADEToastMessage?
+  @State private var isAtBottom = true
+  @State private var isUserScrolling = false
 
   private var store: LaneShareGuestStore { .shared }
 
@@ -150,7 +152,13 @@ struct LaneShareGuestTranscriptView: View {
               }
               .accessibilityElement(children: .combine)
             }
-            Color.clear.frame(height: 1).id("guest-transcript-bottom")
+            Color.clear
+              .frame(height: 1)
+              .id("guest-transcript-bottom")
+              .onAppear { isAtBottom = true }
+              .onDisappear {
+                if isUserScrolling { isAtBottom = false }
+              }
           }
         }
         .padding(.horizontal, 16)
@@ -158,7 +166,23 @@ struct LaneShareGuestTranscriptView: View {
       }
       .scrollDismissesKeyboard(.interactively)
       .defaultScrollAnchor(.bottom)
-      .onChange(of: items.last?.text.count) { _, _ in
+      .onScrollPhaseChange { _, phase in
+        isUserScrolling = (phase == .interacting || phase == .decelerating)
+      }
+      .onScrollGeometryChange(for: Bool.self) { geometry in
+        geometry.contentOffset.y + geometry.containerSize.height >= geometry.contentSize.height - 80
+      } action: { _, nearBottom in
+        if nearBottom {
+          isAtBottom = true
+        } else if isUserScrolling {
+          isAtBottom = false
+        }
+      }
+      .onChange(of: sessionId) { _, _ in
+        isAtBottom = true
+      }
+      .onChange(of: "\(items.last?.id ?? ""):\(items.last?.text.count ?? 0)") { _, _ in
+        guard isAtBottom else { return }
         proxy.scrollTo("guest-transcript-bottom", anchor: .bottom)
       }
       .refreshable {

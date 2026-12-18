@@ -56,19 +56,24 @@ enum LaneShareValidation {
     return trimmed.dropFirst(4).allSatisfy { ($0 >= "0" && $0 <= "9") || ($0 >= "a" && $0 <= "f") }
   }
 
-  /// Directory note limit (`LANE_SHARE_REQUEST_NOTE_MAX`, measured in UTF-16 code units like JS `.length`).
+  /// Directory note limit (`LANE_SHARE_REQUEST_NOTE_MAX`: 280 Unicode code points, 1120 raw UTF-16 units).
   static let maxRequestNoteUTF16 = 280
+  static let maxRequestNoteRawUTF16 = 1_120
 
-  /// Truncates `text` to at most `maxUnits` UTF-16 code units without splitting an extended grapheme cluster.
+  /// Truncates `text` to at most `maxUnits` Unicode scalars (and `maxRequestNoteRawUTF16` UTF-16 code units)
+  /// without splitting an extended grapheme cluster, matching the account-directory's note sanitizer.
   static func truncateUTF16(_ text: String, maxUnits: Int = maxRequestNoteUTF16) -> String {
-    guard text.utf16.count > maxUnits else { return text }
+    guard text.unicodeScalars.count > maxUnits || text.utf16.count > maxRequestNoteRawUTF16 else { return text }
     var out = ""
-    var units = 0
+    var scalars = 0
+    var utf16Units = 0
     for ch in text {
+      let chScalars = ch.unicodeScalars.count
       let chUnits = ch.utf16.count
-      if units + chUnits > maxUnits { break }
+      if scalars + chScalars > maxUnits || utf16Units + chUnits > maxRequestNoteRawUTF16 { break }
       out.append(ch)
-      units += chUnits
+      scalars += chScalars
+      utf16Units += chUnits
     }
     return out
   }
@@ -717,14 +722,14 @@ struct LaneShareGuestState: Decodable, Equatable, Sendable {
     limits = (try? c.decodeIfPresent(LaneShareGuestLimits.self, forKey: LaneShareKey("limits"))).flatMap { $0 } ?? LaneShareGuestLimits()
     machine = (try? c.decodeIfPresent(LaneShareGuestMachineInfo.self, forKey: LaneShareKey("machine"))).flatMap { $0 }
     cliTyping = (try? c.decodeIfPresent(LaneShareCliTyping.self, forKey: LaneShareKey("cliTyping"))).flatMap { $0 }
-    present = ((try? c.decodeIfPresent([LossyGuestPresence].self, forKey: LaneShareKey("present"))).flatMap { $0 } ?? []).compactMap(\.value)
+    present = ((try? c.decodeIfPresent([LossyLaneShareItem<LaneShareGuestPresence>].self, forKey: LaneShareKey("present"))).flatMap { $0 } ?? []).compactMap(\.value)
     move = (try? c.decodeIfPresent(LaneShareMoveView.self, forKey: LaneShareKey("move"))).flatMap { $0 }
   }
 }
 
-private struct LossyGuestPresence: Decodable {
-  let value: LaneShareGuestPresence?
-  init(from decoder: Decoder) throws { value = try? LaneShareGuestPresence(from: decoder) }
+private struct LossyLaneShareItem<T: Decodable>: Decodable {
+  let value: T?
+  init(from decoder: Decoder) throws { value = try? T(from: decoder) }
 }
 
 // MARK: - Guest Sessions & Connection State
@@ -817,36 +822,68 @@ enum LaneShareGuestTerminalEvent: Equatable, Sendable {
 
 /// Pending approval / question card in a shared chat (`chat.listPendingInputs`).
 struct LaneShareGuestPendingInput: Decodable, Equatable, Identifiable, Sendable {
+  struct Option: Decodable, Equatable, Identifiable, Sendable {
+    var label: String
+    var value: String
+    var description: String?
+    var id: String { "\(value)|\(label)" }
+    init(label: String, value: String? = nil, description: String? = nil) {
+      self.label = label; self.value = value ?? label; self.description = description
+    }
+    init(from decoder: Decoder) throws {
+      let c = try decoder.container(keyedBy: LaneShareKey.self)
+      let label = (try? c.decodeIfPresent(String.self, forKey: LaneShareKey("label"))).flatMap { $0 } ?? ""
+      guard !label.isEmpty else { throw DecodingError.dataCorrupted(.init(codingPath: decoder.codingPath, debugDescription: "Option needs label.")) }
+      self.label = label
+      let raw = (try? c.decodeIfPresent(String.self, forKey: LaneShareKey("value"))).flatMap { $0 }
+      value = (raw?.isEmpty == false ? raw : nil) ?? label
+      description = (try? c.decodeIfPresent(String.self, forKey: LaneShareKey("description"))).flatMap { $0 }
+    }
+  }
+
+  struct Question: Decodable, Equatable, Identifiable, Sendable {
+    var id: String
+    var header: String?
+    var prompt: String
+    var options: [Option]
+    var multiSelect: Bool
+    var allowsFreeform: Bool
+    init(id: String, header: String? = nil, prompt: String, options: [Option] = [], multiSelect: Bool = false, allowsFreeform: Bool = true) {
+      self.id = id; self.header = header; self.prompt = prompt; self.options = options; self.multiSelect = multiSelect; self.allowsFreeform = allowsFreeform
+    }
+    init(from decoder: Decoder) throws {
+      let c = try decoder.container(keyedBy: LaneShareKey.self)
+      func str(_ k: String) -> String? { (try? c.decodeIfPresent(String.self, forKey: LaneShareKey(k))).flatMap { $0 } }
+      guard let id = str("id"), !id.isEmpty else { throw DecodingError.dataCorrupted(.init(codingPath: decoder.codingPath, debugDescription: "Question needs id.")) }
+      self.id = id; header = str("header"); prompt = str("question") ?? str("prompt") ?? ""
+      options = ((try? c.decodeIfPresent([LossyLaneShareItem<Option>].self, forKey: LaneShareKey("options"))).flatMap { $0 } ?? []).compactMap(\.value)
+      multiSelect = (try? c.decodeIfPresent(Bool.self, forKey: LaneShareKey("multiSelect"))) == true
+      allowsFreeform = (try? c.decodeIfPresent(Bool.self, forKey: LaneShareKey("allowsFreeform"))) ?? true
+    }
+  }
+
   var id: String
   var kind: String
   var title: String?
   var message: String?
   var toolName: String?
   var ownerOnly: Bool
+  var questions: [Question]
 
-  init(id: String, kind: String, title: String? = nil, message: String? = nil, toolName: String? = nil, ownerOnly: Bool = false) {
-    self.id = id
-    self.kind = kind
-    self.title = title
-    self.message = message
-    self.toolName = toolName
-    self.ownerOnly = ownerOnly
+  init(id: String, kind: String, title: String? = nil, message: String? = nil, toolName: String? = nil, ownerOnly: Bool = false, questions: [Question] = []) {
+    self.id = id; self.kind = kind; self.title = title; self.message = message; self.toolName = toolName; self.ownerOnly = ownerOnly; self.questions = questions
   }
 
   init(from decoder: Decoder) throws {
     let c = try decoder.container(keyedBy: LaneShareKey.self)
-    func str(_ key: String) -> String? {
-      (try? c.decodeIfPresent(String.self, forKey: LaneShareKey(key))).flatMap { $0 }
-    }
-    guard let id = str("id") ?? str("itemId"), !id.isEmpty else {
+    func str(_ k: String) -> String? { (try? c.decodeIfPresent(String.self, forKey: LaneShareKey(k))).flatMap { $0 } }
+    guard let id = str("id") ?? str("itemId") ?? str("requestId"), !id.isEmpty else {
       throw DecodingError.dataCorrupted(.init(codingPath: decoder.codingPath, debugDescription: "Pending input needs id."))
     }
-    self.id = id
-    kind = str("kind") ?? "approval"
-    title = str("title")
-    message = str("message") ?? str("prompt")
-    toolName = str("toolName")
+    self.id = id; kind = str("kind") ?? "approval"; title = str("title")
+    message = str("message") ?? str("prompt") ?? str("description"); toolName = str("toolName")
     ownerOnly = (try? c.decodeIfPresent(Bool.self, forKey: LaneShareKey("ownerOnly"))) == true
+    questions = ((try? c.decodeIfPresent([LossyLaneShareItem<Question>].self, forKey: LaneShareKey("questions"))).flatMap { $0 } ?? []).compactMap(\.value)
   }
 }
 

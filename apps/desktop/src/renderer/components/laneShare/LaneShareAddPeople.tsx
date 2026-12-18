@@ -62,6 +62,7 @@ export function LaneShareAddPeople({
               setActive((index) => (Math.min(index, suggestions.length - 1) + (event.key === "ArrowDown" ? 1 : suggestions.length - 1)) % suggestions.length);
             } else if (event.key === "Enter") {
               event.preventDefault();
+              if (disabled || busy) return;
               const chosen = open && query.trim() && activeIndex >= 0 ? suggestions[activeIndex] : null;
               if (chosen && !(chosen.kind === "email" && chosen.email === query.trim())) onPick(chosen);
               else onSubmit();

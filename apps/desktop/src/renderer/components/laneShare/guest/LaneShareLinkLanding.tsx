@@ -330,9 +330,11 @@ function LaneShareLinkBody({ token, presentation, onClose }: { token: string; pr
   const withdraw = async () => {
     if (!asked) return;
     const withdrawToken = token;
+    const epoch = currentLaneShareAccountEpoch();
     setBusy(true);
     try {
       const updated = await withdrawOutgoingRequest(asked.id);
+      if (epoch !== currentLaneShareAccountEpoch()) return;
       const stillHere = mountedRef.current && tokenRef.current === withdrawToken;
       if (stillHere) setAsked(null);
       if (updated?.state === "approved") {
@@ -351,9 +353,13 @@ function LaneShareLinkBody({ token, presentation, onClose }: { token: string; pr
         showToast({ tone: "info", title: "Request withdrawn", report: false });
       }
     } catch (error) {
-      if (mountedRef.current && tokenRef.current === withdrawToken) setProblem(laneShareGuestProblem(error));
+      if (mountedRef.current && tokenRef.current === withdrawToken && epoch === currentLaneShareAccountEpoch()) {
+        setProblem(laneShareGuestProblem(error));
+      }
     } finally {
-      if (mountedRef.current && tokenRef.current === withdrawToken) setBusy(false);
+      if (mountedRef.current && tokenRef.current === withdrawToken && epoch === currentLaneShareAccountEpoch()) {
+        setBusy(false);
+      }
     }
   };
 

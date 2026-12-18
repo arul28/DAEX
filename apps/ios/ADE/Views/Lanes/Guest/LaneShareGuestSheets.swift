@@ -3,6 +3,7 @@ import SwiftUI
 // MARK: - Comments
 
 struct LaneShareGuestCommentsSheet: View {
+  let sessionId: String
   let message: LaneShareGuestTranscriptItem
   @Environment(\.dismiss) private var dismiss
   @State private var note = ""
@@ -12,10 +13,9 @@ struct LaneShareGuestCommentsSheet: View {
   @FocusState private var noteFocused: Bool
 
   private var store: LaneShareGuestStore { .shared }
-  private var sessionId: String? { store.activeChatSessionId }
 
   private var comments: [ChatThreadComment] {
-    guard let sessionId, let key = message.commentKey else { return [] }
+    guard let key = message.commentKey else { return [] }
     return (store.commentsBySession[sessionId] ?? []).filter { $0.messageKey == key }
   }
 
@@ -88,20 +88,22 @@ struct LaneShareGuestCommentsSheet: View {
     }
     .presentationDetents([.medium, .large])
     .task {
-      if let sessionId { await store.refreshComments(sessionId: sessionId) }
+      await store.refreshComments(sessionId: sessionId)
     }
   }
 
   private func save() async {
-    guard let sessionId, let key = message.commentKey else { return }
-    let body = note.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard let key = message.commentKey else { return }
+    let submittedNote = note
+    let body = submittedNote.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !body.isEmpty else { return }
+    let targetEditing = editing
     saving = true
     errorText = nil
     defer { saving = false }
     do {
-      if let editing {
-        try await store.updateComment(sessionId: sessionId, commentId: editing.id, body: body)
+      if let targetEditing {
+        try await store.updateComment(sessionId: sessionId, commentId: targetEditing.id, body: body)
       } else {
         try await store.createComment(
           sessionId: sessionId,
@@ -112,8 +114,12 @@ struct LaneShareGuestCommentsSheet: View {
         )
       }
       ADEHaptics.success()
-      note = ""
-      editing = nil
+      if note == submittedNote {
+        note = ""
+        if editing?.id == targetEditing?.id {
+          editing = nil
+        }
+      }
     } catch {
       ADEHaptics.error()
       errorText = laneShareGuestProblemFromError(error).message
@@ -121,7 +127,6 @@ struct LaneShareGuestCommentsSheet: View {
   }
 
   private func delete(_ comment: ChatThreadComment) async {
-    guard let sessionId else { return }
     do {
       try await store.deleteComment(sessionId: sessionId, commentId: comment.id)
       if editing?.id == comment.id {
@@ -213,9 +218,15 @@ struct LaneShareGuestDraftsSheet: View {
   }
 
   private func save(_ draft: DraftEntry) async {
+    let submittedText = editText
+    let trimmed = submittedText.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty else { return }
     do {
-      try await store.updateDraft(draftId: draft.id, text: editText.trimmingCharacters(in: .whitespacesAndNewlines))
-      editingId = nil
+      try await store.updateDraft(draftId: draft.id, text: trimmed)
+      if editingId == draft.id, editText == submittedText {
+        editingId = nil
+        editText = ""
+      }
       errorText = nil
     } catch {
       errorText = laneShareGuestProblemFromError(error).message
@@ -546,15 +557,18 @@ struct LaneShareGuestInfoSheet: View {
   }
 
   private func askForMore() async {
+    let submittedNote = askNote
     asking = true
     defer { asking = false }
     do {
       let note = LaneShareValidation.truncateUTF16(
-        askNote.trimmingCharacters(in: .whitespacesAndNewlines)
+        submittedNote.trimmingCharacters(in: .whitespacesAndNewlines)
       ).trimmingCharacters(in: .whitespacesAndNewlines)
       try await store.requestUpgrade(role: askRole, note: note.isEmpty ? nil : note)
       ADEHaptics.success()
-      askNote = ""
+      if askNote == submittedNote {
+        askNote = ""
+      }
       message = "Request sent to \(store.activeOwnerName)."
     } catch {
       ADEHaptics.error()

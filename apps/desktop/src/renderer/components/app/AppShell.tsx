@@ -652,7 +652,7 @@ ${githubReaderPin.key}`;
   }, [location.pathname, location.search]);
   const lastWorkspaceRouteRef = useRef<string | null>(null);
   if (!shareLinkRouteToken && !activityDeepLink) {
-    lastWorkspaceRouteRef.current = `${location.pathname}${location.search}`;
+    lastWorkspaceRouteRef.current = `${location.pathname}${location.search}${location.hash}`;
   }
   // Cold (no workspace route before it), the `/shared` page hosts the link.
   // Otherwise the shell does, and says so now, before the `/shared` route

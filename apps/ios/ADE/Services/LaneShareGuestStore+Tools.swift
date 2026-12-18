@@ -1,6 +1,11 @@
 import Foundation
 import os
 
+struct LaneShareGuestFilePatch: Equatable, Sendable {
+  let patch: String
+  let isTruncated: Bool
+}
+
 extension LaneShareGuestStore {
   // MARK: - Git, Diffs & PR Summary
 
@@ -38,13 +43,20 @@ extension LaneShareGuestStore {
     )
   }
 
-  /// Reads one changed file's unified patch (`mode`: `"unstaged"`, `"staged"`, or `"branch"`).
-  func loadFilePatch(path: String, mode: String) async throws -> String {
+  /// Reads one changed file's unified patch (`mode`: `"unstaged"`, `"staged"`, or `"branch"`),
+  /// preserving whether the host truncated the patch.
+  func loadFilePatch(path: String, mode: String) async throws -> LaneShareGuestFilePatch {
     let conn = try requireActiveConnection()
     let raw = try await conn.sendCommand(action: "git.getFilePatch", args: ["path": path, "mode": mode])
-    if let text = raw as? String { return text }
-    if let dict = raw as? [String: Any], let patch = dict["patch"] as? String { return patch }
-    return ""
+    if let text = raw as? String {
+      return LaneShareGuestFilePatch(patch: text, isTruncated: false)
+    }
+    if let dict = raw as? [String: Any] {
+      let patch = (dict["patch"] as? String) ?? ""
+      let isTruncated = (dict["isTruncated"] as? Bool) ?? ((dict["isTruncated"] as? NSNumber)?.boolValue ?? false)
+      return LaneShareGuestFilePatch(patch: patch, isTruncated: isTruncated)
+    }
+    return LaneShareGuestFilePatch(patch: "", isTruncated: false)
   }
 
   @discardableResult

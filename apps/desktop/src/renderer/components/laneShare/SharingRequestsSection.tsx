@@ -342,31 +342,36 @@ export function RequestsForYou() {
       unresolvedRequests.push(request);
       for (const target of routedPins) pinsToLookup.set(target.key, target);
     }
-    if (pinsToLookup.size > 0 && typeof window.ade.lanes?.list === "function") {
-      const lookupPins = [...pinsToLookup.values()];
-      const laneResults = await Promise.allSettled(lookupPins.map((target) => window.ade.lanes.list(undefined, target)));
-      if (seq !== loadSeq.current) return;
-      const lanesByPinKey = new Map<string, readonly { id: string; laneType?: string | null }[]>();
-      laneResults.forEach((result, index) => {
-        if (result.status === "fulfilled" && Array.isArray(result.value)) {
-          lanesByPinKey.set(lookupPins[index]!.key, result.value);
-        }
-      });
-      for (const request of unresolvedRequests) {
-        const routedPins = nextRoutes.get(request.id) ?? [];
-        for (const target of routedPins) {
-          const found = lanesByPinKey.get(target.key)?.find((lane) => lane.id === request.laneId);
-          if (found) {
-            if (found.laneType === "primary") nextPrimaryIds.add(request.id);
-            break;
-          }
-        }
-      }
-    }
     setRoutes(nextRoutes);
     setPrimaryRequestIds(nextPrimaryIds);
     setListened(fulfilledPins);
     setRequests(sortedRequests);
+    if (pinsToLookup.size > 0 && typeof window.ade.lanes?.list === "function") {
+      const lookupPins = [...pinsToLookup.values()];
+      void Promise.allSettled(lookupPins.map((target) => window.ade.lanes.list(undefined, target))).then((laneResults) => {
+        if (seq !== loadSeq.current) return;
+        const lanesByPinKey = new Map<string, readonly { id: string; laneType?: string | null }[]>();
+        laneResults.forEach((result, index) => {
+          if (result.status === "fulfilled" && Array.isArray(result.value)) {
+            lanesByPinKey.set(lookupPins[index]!.key, result.value);
+          }
+        });
+        const resolvedPrimaryIds = new Set(nextPrimaryIds);
+        for (const request of unresolvedRequests) {
+          const routedPins = nextRoutes.get(request.id) ?? [];
+          for (const target of routedPins) {
+            const found = lanesByPinKey.get(target.key)?.find((lane) => lane.id === request.laneId);
+            if (found) {
+              if (found.laneType === "primary") resolvedPrimaryIds.add(request.id);
+              break;
+            }
+          }
+        }
+        if (resolvedPrimaryIds.size !== nextPrimaryIds.size) {
+          setPrimaryRequestIds(resolvedPrimaryIds);
+        }
+      });
+    }
   }, []);
 
   React.useEffect(() => {

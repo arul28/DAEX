@@ -226,17 +226,26 @@ extension LaneShareGuestStore {
       return true
     }
 
+    let expectedGrantId = activeGrantId
+    let expectedEpoch = accountEpoch
     var args: [String: Any] = ["sessionId": sessionId, "text": trimmed]
     if let dispatchMode { args["dispatchMode"] = dispatchMode }
     do {
       _ = try await conn.sendCommand(action: "chat.steer", args: args)
+      guard activeGrantId == expectedGrantId, accountEpoch == expectedEpoch, activeConnection === conn else { return false }
       await refreshGuestState()
       return false
     } catch {
+      guard activeGrantId == expectedGrantId, accountEpoch == expectedEpoch, activeConnection === conn else { throw error }
       let code = (error as NSError).userInfo["ADEErrorCode"] as? String
       if (code == "lane_share_model_locked" || code == "lane_share_permission_locked"),
          rights?.speak.drafts == true {
         try await createDraft(originSessionId: sessionId, text: trimmed)
+        guard activeGrantId == expectedGrantId, accountEpoch == expectedEpoch else { return true }
+        activeNotice = LaneShareGuestProblem(
+          code: code,
+          message: "Saved as a draft for \(activeOwnerName) because this chat's model or mode is locked."
+        )
         return true
       }
       throw error
@@ -368,9 +377,13 @@ extension LaneShareGuestStore {
 
   func approvePendingInput(sessionId: String, itemId: String, decision: String, responseText: String? = nil) async throws {
     let conn = try requireActiveConnection()
+    let expectedGrantId = activeGrantId
+    let epoch = accountEpoch
     var args: [String: Any] = ["sessionId": sessionId, "itemId": itemId, "decision": decision]
     if let responseText, !responseText.isEmpty { args["responseText"] = responseText }
     _ = try await conn.sendCommand(action: "chat.approve", args: args)
+    guard activeGrantId == expectedGrantId, accountEpoch == epoch, activeConnection === conn else { return }
+    pendingInputsBySession[sessionId]?.removeAll { $0.id == itemId }
     await refreshPendingInputs(sessionId: sessionId)
   }
 
@@ -383,18 +396,26 @@ extension LaneShareGuestStore {
     planAction: String? = nil
   ) async throws {
     let conn = try requireActiveConnection()
+    let expectedGrantId = activeGrantId
+    let epoch = accountEpoch
     var args: [String: Any] = ["sessionId": sessionId, "itemId": itemId]
     if let decision { args["decision"] = decision }
     if let answers { args["answers"] = answers }
     if let responseText { args["responseText"] = responseText }
     if let planAction { args["planAction"] = planAction }
     _ = try await conn.sendCommand(action: "chat.respondToInput", args: args)
+    guard activeGrantId == expectedGrantId, accountEpoch == epoch, activeConnection === conn else { return }
+    pendingInputsBySession[sessionId]?.removeAll { $0.id == itemId }
     await refreshPendingInputs(sessionId: sessionId)
   }
 
   func dismissPendingInput(sessionId: String, itemId: String) async throws {
     let conn = try requireActiveConnection()
+    let expectedGrantId = activeGrantId
+    let epoch = accountEpoch
     _ = try await conn.sendCommand(action: "chat.dismissPendingInput", args: ["sessionId": sessionId, "itemId": itemId])
+    guard activeGrantId == expectedGrantId, accountEpoch == epoch, activeConnection === conn else { return }
+    pendingInputsBySession[sessionId]?.removeAll { $0.id == itemId }
     await refreshPendingInputs(sessionId: sessionId)
   }
 

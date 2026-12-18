@@ -23,7 +23,7 @@ struct LaneShareGuestScreen: View {
     case tools
     case move
     case drafts
-    case comments(LaneShareGuestTranscriptItem)
+    case comments(sessionId: String, message: LaneShareGuestTranscriptItem)
 
     var id: String {
       switch self {
@@ -31,7 +31,7 @@ struct LaneShareGuestScreen: View {
       case .tools: return "tools"
       case .move: return "move"
       case .drafts: return "drafts"
-      case .comments(let item): return "comments:\(item.id)"
+      case .comments(let sessionId, let item): return "comments:\(sessionId):\(item.id)"
       }
     }
   }
@@ -93,8 +93,8 @@ struct LaneShareGuestScreen: View {
         LaneShareGuestMoveSheet()
       case .drafts:
         LaneShareGuestDraftsSheet()
-      case .comments(let message):
-        LaneShareGuestCommentsSheet(message: message)
+      case .comments(let sessionId, let message):
+        LaneShareGuestCommentsSheet(sessionId: sessionId, message: message)
       }
     }
     .alert("Leave \(store.activeLaneName)?", isPresented: $confirmLeave) {
@@ -207,7 +207,14 @@ struct LaneShareGuestScreen: View {
   private var content: some View {
     switch store.connectionPhase {
     case .live:
-      LaneShareGuestTranscriptView(onComment: { sheet = .comments($0) }, toast: $toast)
+      LaneShareGuestTranscriptView(
+        onComment: { item in
+          if let sessionId = store.activeChatSessionId {
+            sheet = .comments(sessionId: sessionId, message: item)
+          }
+        },
+        toast: $toast
+      )
     case .idle:
       if let entry = store.activeEntry, entry.isPending {
         LaneShareGuestStateCard(

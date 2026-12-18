@@ -147,7 +147,7 @@ struct LaneShareGuestGitTab: View {
   private func files(_ list: [FileChange], mode: String) -> some View {
     ForEach(list) { file in
       NavigationLink {
-        LaneShareGuestPatchView(path: file.path, mode: mode)
+        LaneShareGuestPatchView(path: file.path, mode: mode, kind: file.kind)
       } label: {
         HStack(spacing: 10) {
           Text(laneShareGuestChangeLetter(file.kind))
@@ -243,7 +243,7 @@ private struct LaneShareGuestDiffCount: View {
 
 private func laneShareGuestChangeLetter(_ kind: String) -> String {
   switch kind {
-  case "added", "create", "untracked": return "A"
+  case "added", "create", "untracked", "??": return "A"
   case "deleted", "delete": return "D"
   case "renamed": return "R"
   default: return "M"
@@ -252,7 +252,7 @@ private func laneShareGuestChangeLetter(_ kind: String) -> String {
 
 private func laneShareGuestChangeColor(_ kind: String) -> Color {
   switch kind {
-  case "added", "create", "untracked": return ADEColor.success
+  case "added", "create", "untracked", "??": return ADEColor.success
   case "deleted", "delete": return ADEColor.danger
   default: return ADEColor.warning
   }
@@ -260,24 +260,37 @@ private func laneShareGuestChangeColor(_ kind: String) -> Color {
 
 /// One file's unified diff, colored by line.
 private struct LaneShareGuestPatchView: View {
+  private static let maxDisplayedLines = 4_000
+
   let path: String
   let mode: String
-  @State private var patch: String?
+  let kind: String
+  @State private var filePatch: LaneShareGuestFilePatch?
+  @State private var isBinary = false
   @State private var errorText: String?
 
   private var store: LaneShareGuestStore { .shared }
+  private var isUntracked: Bool { kind == "untracked" || kind == "??" }
 
   var body: some View {
     Group {
-      if let patch {
-        if patch.isEmpty {
+      if isBinary {
+        Text("Binary file cannot be displayed as text.")
+          .foregroundStyle(ADEColor.textMuted)
+          .frame(maxWidth: .infinity, maxHeight: .infinity)
+      } else if let filePatch {
+        if filePatch.patch.isEmpty {
           Text("No text changes.")
             .foregroundStyle(ADEColor.textMuted)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else {
+          let allLines = filePatch.patch.split(separator: "\n", omittingEmptySubsequences: false)
+          let locallyTruncated = allLines.count > Self.maxDisplayedLines
+          let displayedLines = locallyTruncated ? Array(allLines.prefix(Self.maxDisplayedLines)) : Array(allLines)
+          let isTruncated = filePatch.isTruncated || locallyTruncated
           ScrollView([.vertical, .horizontal]) {
             LazyVStack(alignment: .leading, spacing: 0) {
-              ForEach(Array(patch.split(separator: "\n", omittingEmptySubsequences: false).prefix(4_000).enumerated()), id: \.offset) { _, line in
+              ForEach(Array(displayedLines.enumerated()), id: \.offset) { _, line in
                 let hunk = line.hasPrefix("@@")
                 Text(line.isEmpty ? " " : String(line))
                   .font(.system(size: 11.5, weight: hunk ? .semibold : .regular, design: .monospaced))
@@ -293,6 +306,17 @@ private struct LaneShareGuestPatchView: View {
                       .frame(width: 2.5)
                   }
                   .padding(.top, hunk ? 6 : 0)
+              }
+              if isTruncated {
+                let caption = filePatch.isTruncated
+                  ? "Showing first \(displayedLines.count) lines of patch (truncated by host)."
+                  : "Showing first \(displayedLines.count) of \(allLines.count) lines of patch."
+                Text(caption)
+                  .font(.footnote)
+                  .foregroundStyle(ADEColor.textSecondary)
+                  .padding(.horizontal, 14)
+                  .padding(.top, 10)
+                  .padding(.bottom, 4)
               }
             }
             .padding(.vertical, 8)
@@ -313,11 +337,41 @@ private struct LaneShareGuestPatchView: View {
     .navigationBarTitleDisplayMode(.inline)
     .task {
       do {
-        patch = try await store.loadFilePatch(path: path, mode: mode)
+        if isUntracked {
+          let diff = try await store.loadFileDiff(path: path, mode: mode)
+          if diff.isBinary == true {
+            isBinary = true
+          } else {
+            filePatch = Self.formatUntrackedPatch(path: path, diff: diff)
+          }
+        } else {
+          filePatch = try await store.loadFilePatch(path: path, mode: mode)
+        }
       } catch {
         errorText = laneShareGuestProblemFromError(error).message
       }
     }
+  }
+
+  private static func formatUntrackedPatch(path: String, diff: FileDiff) -> LaneShareGuestFilePatch {
+    let truncated = diff.modified.isTruncated == true
+    guard diff.modified.exists, !diff.modified.text.isEmpty else {
+      return LaneShareGuestFilePatch(patch: "", isTruncated: truncated)
+    }
+    var rawLines = diff.modified.text.split(separator: "\n", omittingEmptySubsequences: false)
+    if rawLines.last?.isEmpty == true, rawLines.count > 1 {
+      rawLines.removeLast()
+    }
+    var out: [String] = [
+      "--- /dev/null",
+      "+++ b/\(path)",
+      "@@ -0,0 +1,\(rawLines.count) @@",
+    ]
+    out.reserveCapacity(rawLines.count + 3)
+    for line in rawLines {
+      out.append("+\(line)")
+    }
+    return LaneShareGuestFilePatch(patch: out.joined(separator: "\n"), isTruncated: truncated)
   }
 
   private func color(for line: Substring) -> Color {

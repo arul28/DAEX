@@ -2,6 +2,14 @@ import Foundation
 import os
 import Security
 
+struct PendingMoveLandedConfirmation: Equatable, Sendable {
+  let grantId: String
+  let moveId: String
+  let destinationName: String
+  let laneName: String?
+  let shareBackGrantId: String?
+}
+
 extension LaneShareGuestStore {
   // MARK: - Move-Chat Handoff (`laneShare.move` + Paired Machine Relay)
 
@@ -22,7 +30,44 @@ extension LaneShareGuestStore {
   }
 
   func refreshMoveStatus() async {
+    await retryPendingMoveLandedIfNeeded()
     await refreshGuestState()
+  }
+
+  /// Retries an unconfirmed `landed` ack when the guest connection comes back online.
+  func retryPendingMoveLandedIfNeeded() async {
+    guard let conn = activeConnection,
+          conn.state.isConnected,
+          let grantId = activeGrantId,
+          let pending = pendingLandedConfirmationsByGrant[grantId],
+          !retryingPendingLandedGrants.contains(grantId) else {
+      return
+    }
+    let epoch = accountEpoch
+    retryingPendingLandedGrants.insert(grantId)
+    defer {
+      if accountEpoch == epoch {
+        retryingPendingLandedGrants.remove(grantId)
+      }
+    }
+    do {
+      _ = try await conn.moveStep(op: "landed", args: [
+        "moveId": pending.moveId,
+        "laneName": pending.laneName ?? NSNull(),
+        "shareBackGrantId": pending.shareBackGrantId ?? NSNull(),
+      ])
+      guard accountEpoch == epoch else { return }
+      if pendingLandedConfirmationsByGrant[grantId]?.moveId == pending.moveId {
+        pendingLandedConfirmationsByGrant.removeValue(forKey: grantId)
+      }
+      if activeGrantId == grantId, activeConnection === conn {
+        moveWarningMessage = nil
+        let laneSuffix = pending.laneName.map { " as “\($0)”" } ?? ""
+        moveOutcomeMessage = "Moved to \(pending.destinationName)\(laneSuffix)."
+      }
+    } catch {
+      laneShareGuestStoreLog.warning("retry move landed ack failed: \(error.localizedDescription, privacy: .public)")
+    }
   }
 
   /// Declines an incoming owner move offer (`to_guest`).
@@ -31,6 +76,7 @@ extension LaneShareGuestStore {
     guard let move = activeMove, move.direction == .toGuest else { return }
     _ = try await conn.moveStep(op: "decline", args: ["moveId": move.moveId])
     moveOutcomeMessage = "You declined the move."
+    moveWarningMessage = nil
     moveErrorMessage = nil
     await refreshGuestState()
   }
@@ -77,6 +123,7 @@ extension LaneShareGuestStore {
 
     return try await runTrackedMove(epoch: epoch) { [self] in
       moveOutcomeMessage = nil
+      moveWarningMessage = nil
       moveErrorMessage = nil
       moveProgress = LaneShareGuestMoveProgress(label: "Checking \(destination.name)…")
 
@@ -210,6 +257,7 @@ extension LaneShareGuestStore {
         }
 
         // Notify owner's computer with brief retries.
+        var ownerConfirmed = false
         for delay in [0.0, 1.0, 2.0, 4.0] {
           if delay > 0 { try? await Task.sleep(for: .seconds(delay)) }
           guard accountEpoch == epoch, activeConnection === conn else { break }
@@ -219,6 +267,7 @@ extension LaneShareGuestStore {
               "laneName": finalResult.laneName ?? NSNull(),
               "shareBackGrantId": finalResult.shareBackGrantId ?? NSNull(),
             ])
+            ownerConfirmed = true
             break
           } catch {
             laneShareGuestStoreLog.warning("move landed ack failed: \(error.localizedDescription, privacy: .public)")
@@ -227,8 +276,22 @@ extension LaneShareGuestStore {
 
         guard accountEpoch == epoch else { throw CancellationError() }
         moveProgress = nil
-        let laneSuffix = finalResult.laneName.map { " as “\($0)”" } ?? ""
-        moveOutcomeMessage = "Moved to \(destination.name)\(laneSuffix)."
+        if ownerConfirmed {
+          pendingLandedConfirmationsByGrant.removeValue(forKey: grantId)
+          moveWarningMessage = nil
+          let laneSuffix = finalResult.laneName.map { " as “\($0)”" } ?? ""
+          moveOutcomeMessage = "Moved to \(destination.name)\(laneSuffix)."
+        } else {
+          pendingLandedConfirmationsByGrant[grantId] = PendingMoveLandedConfirmation(
+            grantId: grantId,
+            moveId: moveId,
+            destinationName: destination.name,
+            laneName: finalResult.laneName,
+            shareBackGrantId: finalResult.shareBackGrantId
+          )
+          moveOutcomeMessage = nil
+          moveWarningMessage = "Saved on \(destination.name), waiting for owner confirmation."
+        }
         await refreshGuestState()
         return finalResult
       } catch {
@@ -289,23 +352,48 @@ extension LaneShareGuestStore {
 
     return try await runTrackedMove(epoch: epoch) { [self] in
       moveOutcomeMessage = nil
+      moveWarningMessage = nil
       moveErrorMessage = nil
+      var packStarted = false
       var offered = false
+      var finishAttempted = false
       var finished = false
       var landed = false
+      var hostConfirmedNotLanded = false
 
       defer {
-        let didLand = landed
-        Task {
-          do {
-            _ = try await Self.sendPairedMoveCommand(
-              "laneShare.movePackRelease",
-              args: ["moveId": moveId, "landed": didLand, "toName": ownerName ?? NSNull()],
-              on: destination.machine,
-              sync: sync
-            )
-          } catch {
-            laneShareGuestStoreLog.warning("movePackRelease failed: \(error.localizedDescription, privacy: .public)")
+        if packStarted {
+          let releaseLanded: Bool?
+          if landed {
+            releaseLanded = true
+          } else if !finishAttempted || hostConfirmedNotLanded {
+            releaseLanded = false
+          } else {
+            // Landing status is unknown (e.g., network drop or timeout during/after `finish`):
+            // do not falsely report `landed: false`; preserve `moveId` instead.
+            releaseLanded = nil
+          }
+          if let didLand = releaseLanded {
+            if accountEpoch == epoch, unresolvedPackMoveIdsByGrant[grantId] == moveId {
+              unresolvedPackMoveIdsByGrant.removeValue(forKey: grantId)
+            }
+            Task {
+              do {
+                _ = try await Self.sendPairedMoveCommand(
+                  "laneShare.movePackRelease",
+                  args: ["moveId": moveId, "landed": didLand, "toName": ownerName ?? NSNull()],
+                  on: destination.machine,
+                  sync: sync
+                )
+              } catch {
+                laneShareGuestStoreLog.warning("movePackRelease failed: \(error.localizedDescription, privacy: .public)")
+              }
+            }
+          } else {
+            if accountEpoch == epoch {
+              unresolvedPackMoveIdsByGrant[grantId] = moveId
+            }
+            laneShareGuestStoreLog.warning("skipping movePackRelease with unknown landing status; preserving moveId=\(moveId, privacy: .public)")
           }
         }
       }
@@ -313,6 +401,7 @@ extension LaneShareGuestStore {
       do {
         try ensureMoveActive(epoch: epoch, conn: conn)
         moveProgress = LaneShareGuestMoveProgress(label: "Packing the work on \(destination.name)…")
+        packStarted = true
         _ = try await Self.sendPairedMoveCommand(
           "laneShare.movePackStart",
           args: ["moveId": moveId, "grantId": grantId, "sessionId": sessionId],
@@ -392,6 +481,7 @@ extension LaneShareGuestStore {
         }
 
         try ensureMoveActive(epoch: epoch, conn: conn)
+        finishAttempted = true
         _ = try await conn.moveStep(op: "finish", args: ["moveId": moveId])
         finished = true
 
@@ -412,6 +502,10 @@ extension LaneShareGuestStore {
         await refreshGuestState()
         return laneName
       } catch {
+        if let dirError = error as? LaneShareGuestDirectoryError,
+           dirError.directoryCode?.hasPrefix("host_stage_") == true {
+          hostConfirmedNotLanded = true
+        }
         let cancelled = Task.isCancelled || error is CancellationError || accountEpoch != epoch
         let msg = cancelled ? "Move cancelled." : laneShareGuestProblemFromError(error).message
         if offered && !landed && (!finished || cancelled) && activeConnection === conn {
@@ -498,7 +592,11 @@ extension LaneShareGuestStore {
       if targets.contains(view.stage) { return view }
       if view.stage.isFinal {
         let fallback = view.stage == .declined ? "The owner declined the move." : "The move \(view.stage == .expired ? "expired" : "ended")."
-        throw LaneShareGuestDirectoryError(code: "lane_share_move_failed", message: view.error ?? fallback)
+        throw LaneShareGuestDirectoryError(
+          code: "lane_share_move_failed",
+          message: view.error ?? fallback,
+          directoryCode: "host_stage_\(view.stage.rawValue)"
+        )
       }
       if Date() > deadline {
         throw LaneShareGuestDirectoryError(code: "timeout", message: "The move took too long. Start it again.")

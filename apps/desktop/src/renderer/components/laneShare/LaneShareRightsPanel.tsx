@@ -285,7 +285,7 @@ export function LaneShareRightsPanel({
                 ))}
               </div>
             </div>
-            {endsAt != null && !(pickedEnd != null && pickedEnd.at === endsAt) ? (
+            {endsAt != null ? (
               <div className="ade-ap-rowhint ade-ls-end-exact">{formatLaneShareEnd(endsAt)}</div>
             ) : null}
           </div>

@@ -421,6 +421,8 @@ private struct LaneShareGuestPendingInputs: View {
   let sessionId: String
   @Binding var toast: ADEToastMessage?
   @State private var answers: [String: String] = [:]
+  @State private var selectedOptions: [String: [String: [String]]] = [:]
+  @State private var customAnswers: [String: [String: String]] = [:]
   @State private var busyIds: Set<String> = []
 
   private var store: LaneShareGuestStore { .shared }
@@ -480,6 +482,8 @@ private struct LaneShareGuestPendingInputs: View {
           Button("Approve") { run(input) { try await store.approvePendingInput(sessionId: sessionId, itemId: input.id, decision: "accept") } }
             .buttonStyle(ADEKitButtonStyle(prominent: true))
         }
+      } else if !input.questions.isEmpty {
+        structuredQuestionsBody(input)
       } else {
         HStack(spacing: 8) {
           TextField("Your answer", text: Binding(
@@ -496,16 +500,7 @@ private struct LaneShareGuestPendingInputs: View {
           }
           .buttonStyle(ADEKitButtonStyle(prominent: true))
           .disabled((answers[input.id] ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-          Button {
-            run(input) { try await store.dismissPendingInput(sessionId: sessionId, itemId: input.id) }
-          } label: {
-            Image(systemName: "xmark")
-              .font(.system(size: 11, weight: .semibold))
-              .foregroundStyle(ADEColor.textMuted)
-              .frame(width: 30, height: 30)
-          }
-          .buttonStyle(.plain)
-          .accessibilityLabel("Dismiss")
+          dismissButton(input)
         }
       }
     }
@@ -516,6 +511,158 @@ private struct LaneShareGuestPendingInputs: View {
     .opacity(busyIds.contains(input.id) ? 0.6 : 1)
   }
 
+  private func structuredQuestionsBody(_ input: LaneShareGuestPendingInput) -> some View {
+    VStack(alignment: .leading, spacing: 10) {
+      ForEach(input.questions) { question in
+        VStack(alignment: .leading, spacing: 6) {
+          if let header = question.header, !header.isEmpty {
+            Text(header)
+              .font(.system(size: 11.5, weight: .semibold))
+              .foregroundStyle(ADEColor.textSecondary)
+          }
+          if !question.prompt.isEmpty {
+            Text(question.prompt)
+              .font(.system(size: 13.5, weight: .medium))
+              .foregroundStyle(ADEColor.textPrimary)
+              .fixedSize(horizontal: false, vertical: true)
+          }
+          if !question.options.isEmpty {
+            VStack(alignment: .leading, spacing: 6) {
+              ForEach(question.options) { option in
+                let isSelected = (selectedOptions[input.id]?[question.id] ?? []).contains(option.value)
+                Button {
+                  LaneShareMotion.selectionHaptic()
+                  toggleOption(option.value, inputId: input.id, question: question)
+                } label: {
+                  HStack(alignment: .top, spacing: 8) {
+                    Image(systemName: optionSymbol(selected: isSelected, multiSelect: question.multiSelect))
+                      .font(.system(size: 13, weight: .semibold))
+                      .foregroundStyle(isSelected ? ADEColor.accent : ADEColor.textMuted)
+                      .padding(.top, 1)
+                    VStack(alignment: .leading, spacing: 2) {
+                      Text(option.label)
+                        .font(.system(size: 13, weight: isSelected ? .semibold : .medium))
+                        .foregroundStyle(ADEColor.textPrimary)
+                      if let desc = option.description, !desc.isEmpty {
+                        Text(desc)
+                          .font(.system(size: 11.5))
+                          .foregroundStyle(ADEColor.textSecondary)
+                          .fixedSize(horizontal: false, vertical: true)
+                      }
+                    }
+                    Spacer(minLength: 0)
+                  }
+                  .padding(.horizontal, 10)
+                  .padding(.vertical, 8)
+                  .background(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                      .fill(isSelected ? ADEColor.accent.opacity(0.14) : ADEColor.textPrimary.opacity(0.05))
+                  )
+                  .overlay(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                      .strokeBorder(isSelected ? ADEColor.accent.opacity(0.55) : ADEKit.edge, lineWidth: isSelected ? 1 : 0.5)
+                  )
+                  .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                }
+                .buttonStyle(.plain)
+                .accessibilityAddTraits(isSelected ? [.isSelected] : [])
+              }
+            }
+          }
+          if question.allowsFreeform || question.options.isEmpty {
+            TextField(
+              question.options.isEmpty ? "Your answer" : "Other / add a note (optional)",
+              text: Binding(
+                get: { customAnswers[input.id]?[question.id] ?? "" },
+                set: { next in
+                  var map = customAnswers[input.id] ?? [:]
+                  map[question.id] = next
+                  customAnswers[input.id] = map
+                }
+              )
+            )
+            .font(.system(size: 13.5))
+            .padding(.horizontal, 10)
+            .padding(.vertical, 7)
+            .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(ADEColor.textPrimary.opacity(0.05)))
+          }
+        }
+      }
+      HStack(spacing: 8) {
+        Spacer(minLength: 0)
+        Button("Respond") {
+          let payload = structuredAnswersPayload(for: input)
+          run(input) {
+            try await store.respondToPendingInput(sessionId: sessionId, itemId: input.id, answers: payload)
+          }
+        }
+        .buttonStyle(ADEKitButtonStyle(prominent: true))
+        .disabled(!canSubmitStructured(input))
+        dismissButton(input)
+      }
+    }
+  }
+
+  private func dismissButton(_ input: LaneShareGuestPendingInput) -> some View {
+    Button {
+      run(input) { try await store.dismissPendingInput(sessionId: sessionId, itemId: input.id) }
+    } label: {
+      Image(systemName: "xmark")
+        .font(.system(size: 11, weight: .semibold))
+        .foregroundStyle(ADEColor.textMuted)
+        .frame(width: 30, height: 30)
+    }
+    .buttonStyle(.plain)
+    .accessibilityLabel("Dismiss")
+  }
+
+  private func optionSymbol(selected: Bool, multiSelect: Bool) -> String {
+    if multiSelect {
+      return selected ? "checkmark.square.fill" : "square"
+    }
+    return selected ? "checkmark.circle.fill" : "circle"
+  }
+
+  private func toggleOption(_ value: String, inputId: String, question: LaneShareGuestPendingInput.Question) {
+    var byQuestion = selectedOptions[inputId] ?? [:]
+    var current = byQuestion[question.id] ?? []
+    if question.multiSelect {
+      if let idx = current.firstIndex(of: value) {
+        current.remove(at: idx)
+      } else {
+        current.append(value)
+      }
+    } else {
+      current = (current == [value]) ? [] : [value]
+    }
+    byQuestion[question.id] = current
+    selectedOptions[inputId] = byQuestion
+  }
+
+  private func structuredAnswerValue(inputId: String, question: LaneShareGuestPendingInput.Question) -> String {
+    var parts = selectedOptions[inputId]?[question.id] ?? []
+    let custom = (customAnswers[inputId]?[question.id] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    if !custom.isEmpty && !parts.contains(custom) {
+      parts.append(custom)
+    }
+    return parts.joined(separator: ", ")
+  }
+
+  private func canSubmitStructured(_ input: LaneShareGuestPendingInput) -> Bool {
+    !input.questions.isEmpty && input.questions.allSatisfy { !structuredAnswerValue(inputId: input.id, question: $0).isEmpty }
+  }
+
+  private func structuredAnswersPayload(for input: LaneShareGuestPendingInput) -> [String: String] {
+    var out: [String: String] = [:]
+    for question in input.questions {
+      let value = structuredAnswerValue(inputId: input.id, question: question)
+      if !value.isEmpty {
+        out[question.id] = value
+      }
+    }
+    return out
+  }
+
   private func run(_ input: LaneShareGuestPendingInput, _ work: @escaping () async throws -> Void) {
     guard !busyIds.contains(input.id) else { return }
     busyIds.insert(input.id)
@@ -524,6 +671,8 @@ private struct LaneShareGuestPendingInputs: View {
       do {
         try await work()
         answers[input.id] = nil
+        selectedOptions[input.id] = nil
+        customAnswers[input.id] = nil
         ADEHaptics.success()
       } catch {
         ADEHaptics.error()
