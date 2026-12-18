@@ -50,23 +50,37 @@ extension LaneShareGuestStore {
         retryingPendingLandedGrants.remove(grantId)
       }
     }
+    let confirmed: Bool
     do {
       _ = try await conn.moveStep(op: "landed", args: [
         "moveId": pending.moveId,
         "laneName": pending.laneName ?? NSNull(),
         "shareBackGrantId": pending.shareBackGrantId ?? NSNull(),
       ])
-      guard accountEpoch == epoch else { return }
-      if pendingLandedConfirmationsByGrant[grantId]?.moveId == pending.moveId {
-        pendingLandedConfirmationsByGrant.removeValue(forKey: grantId)
-      }
-      if activeGrantId == grantId, activeConnection === conn {
-        moveWarningMessage = nil
-        let laneSuffix = pending.laneName.map { " as “\($0)”" } ?? ""
-        moveOutcomeMessage = "Moved to \(pending.destinationName)\(laneSuffix)."
-      }
+      confirmed = true
     } catch {
       laneShareGuestStoreLog.warning("retry move landed ack failed: \(error.localizedDescription, privacy: .public)")
+      confirmed = await isHostMoveDone(conn: conn, moveId: pending.moveId)
+    }
+    guard confirmed, accountEpoch == epoch else { return }
+    if pendingLandedConfirmationsByGrant[grantId]?.moveId == pending.moveId {
+      pendingLandedConfirmationsByGrant.removeValue(forKey: grantId)
+    }
+    if activeGrantId == grantId, activeConnection === conn {
+      moveWarningMessage = nil
+      let laneSuffix = pending.laneName.map { " as “\($0)”" } ?? ""
+      moveOutcomeMessage = "Moved to \(pending.destinationName)\(laneSuffix)."
+    }
+  }
+
+  private func isHostMoveDone(conn: LaneShareGuestConnection, moveId: String) async -> Bool {
+    do {
+      let raw = try await conn.moveStep(op: "status", args: ["moveId": moveId])
+      let stageStr = (raw as? [String: Any])?["stage"] as? String
+      return stageStr == LaneShareMoveStage.done.rawValue
+    } catch {
+      laneShareGuestStoreLog.warning("move status check after landed failure failed: \(error.localizedDescription, privacy: .public)")
+      return false
     }
   }
 
@@ -271,6 +285,10 @@ extension LaneShareGuestStore {
             break
           } catch {
             laneShareGuestStoreLog.warning("move landed ack failed: \(error.localizedDescription, privacy: .public)")
+            if await isHostMoveDone(conn: conn, moveId: moveId) {
+              ownerConfirmed = true
+              break
+            }
           }
         }
 

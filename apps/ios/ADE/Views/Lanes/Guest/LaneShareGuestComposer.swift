@@ -639,25 +639,27 @@ private struct LaneShareGuestPendingInputs: View {
     selectedOptions[inputId] = byQuestion
   }
 
-  private func structuredAnswerValue(inputId: String, question: LaneShareGuestPendingInput.Question) -> String {
-    var parts = selectedOptions[inputId]?[question.id] ?? []
+  private func structuredAnswerParts(inputId: String, question: LaneShareGuestPendingInput.Question) -> [String] {
+    var parts = (selectedOptions[inputId]?[question.id] ?? []).filter { !$0.isEmpty }
     let custom = (customAnswers[inputId]?[question.id] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-    if !custom.isEmpty && !parts.contains(custom) {
+    if !custom.isEmpty {
       parts.append(custom)
     }
-    return parts.joined(separator: ", ")
+    return parts
   }
 
   private func canSubmitStructured(_ input: LaneShareGuestPendingInput) -> Bool {
-    !input.questions.isEmpty && input.questions.allSatisfy { !structuredAnswerValue(inputId: input.id, question: $0).isEmpty }
+    !input.questions.isEmpty && input.questions.allSatisfy { !structuredAnswerParts(inputId: input.id, question: $0).isEmpty }
   }
 
-  private func structuredAnswersPayload(for input: LaneShareGuestPendingInput) -> [String: String] {
-    var out: [String: String] = [:]
+  private func structuredAnswersPayload(for input: LaneShareGuestPendingInput) -> [String: Any] {
+    var out: [String: Any] = [:]
     for question in input.questions {
-      let value = structuredAnswerValue(inputId: input.id, question: question)
-      if !value.isEmpty {
-        out[question.id] = value
+      let parts = structuredAnswerParts(inputId: input.id, question: question)
+      if parts.count == 1, let only = parts.first {
+        out[question.id] = only
+      } else if parts.count > 1 {
+        out[question.id] = parts
       }
     }
     return out
