@@ -183,6 +183,13 @@ async function refuseWorkOutsideTheFiles(cwd: string, workingTree: string, tipTr
     const index = await runGit(["write-tree"], { cwd, timeoutMs: 30_000, env: READ_ENV });
     if (index.exitCode === 0 && index.stdout.trim() && index.stdout.trim() !== tipTree) throw new LaneBackupRefused(CLOUD_BACKUP_STAGED_ONLY_SENTENCE, "failed");
   }
+  const adeTrackedDiff = await runGit(["diff", "--quiet", "HEAD", "--", ":(icase).ade", ":(icase).daex"], { cwd, timeoutMs: 30_000, env: READ_ENV });
+  if (adeTrackedDiff.exitCode !== 0) {
+    throw new LaneBackupRefused(
+      "This lane has unsaved edits to tracked .ade or .daex files that backups exclude. Commit or revert them before saving.",
+      "failed",
+    );
+  }
   if (!fs.existsSync(path.join(cwd, ".gitmodules"))) return;
   const status = await git(cwd, ["status", "--porcelain=v2", "--ignore-submodules=none"]);
   // Porcelain v2: `1|2|u <XY> <sub> ...`, where `<sub>` is `S<c><m><u>` for a submodule.

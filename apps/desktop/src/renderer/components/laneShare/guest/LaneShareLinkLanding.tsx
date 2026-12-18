@@ -324,7 +324,9 @@ function LaneShareLinkBody({ token, presentation, onClose }: { token: string; pr
         setProblem(laneShareGuestProblem(error));
       }
     } finally {
-      if (mountedRef.current && tokenRef.current === joinToken) setBusy(false);
+      if (mountedRef.current && tokenRef.current === joinToken && epoch === currentLaneShareAccountEpoch()) {
+        setBusy(false);
+      }
     }
   };
 

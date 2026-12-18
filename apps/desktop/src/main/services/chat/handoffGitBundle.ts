@@ -238,11 +238,11 @@ export async function readHandoffWorkingTreeSha(args: { worktreePath: string }):
         "--all",
         "--",
         ".",
-        ...ADE_DIR_NAMES.map((name) => `:(exclude)${name}`),
+        ...ADE_DIR_NAMES.map((name) => `:(exclude,icase)${name}`),
       ],
       env,
     );
-    await gitOut(topLevel, ["reset", "-q", "HEAD", "--", ...ADE_DIR_NAMES], env);
+    await gitOut(topLevel, ["reset", "-q", "HEAD", "--", ...ADE_DIR_NAMES.map((name) => `:(icase)${name}`)], env);
     return await gitOut(topLevel, ["write-tree"], env);
   } finally {
     removeTempDir(tempDir);

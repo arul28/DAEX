@@ -362,13 +362,18 @@ export function RequestsForYou() {
         const resolvedPrimaryIds = new Set(nextPrimaryIds);
         for (const request of unresolvedRequests) {
           const routedPins = nextRoutes.get(request.id) ?? [];
+          let resolved = false;
           for (const target of routedPins) {
             const found = lanesByPinKey.get(target.key)?.find((lane) => lane.id === request.laneId);
             if (found) {
+              resolved = true;
               if (found.laneType === "primary") resolvedPrimaryIds.add(request.id);
               break;
             }
           }
+          // If the lookup failed or omitted this lane, treat it conservatively as primary
+          // so Collaborate never drops the repository-root warning.
+          if (!resolved) resolvedPrimaryIds.add(request.id);
         }
         setUnresolvedLaneTypeIds(new Set());
         if (resolvedPrimaryIds.size !== nextPrimaryIds.size) {
