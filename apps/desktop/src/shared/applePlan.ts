@@ -399,6 +399,8 @@ export type MobilePlanStaleNotice = {
 };
 
 export type MobilePlan = {
+  /** Acknowledges the one-run request so a newer CLI can reject a legacy planner's saved choice. */
+  targetPreference?: string;
   schemaVersion: typeof MOBILE_PLAN_SCHEMA_VERSION;
   planId: string;
   generatedAt: string;

@@ -274,7 +274,7 @@ describe("runAppleLocalRelease", () => {
       const deps = makeBaseDeps(root, {
         run: async (_command, args, options) => {
           if (args.includes(stage === "archive" ? "archive" : "-exportArchive")) {
-            fs.writeFileSync(options!.logPath!, `CodeSign Demo.app\nDemo: error: broken resource myacinfo=private\n${"other output\n".repeat(100)}`);
+            fs.writeFileSync(options!.logPath!, `CodeSign /tmp/error-demo/Demo.app\nDemo: error: broken resource myacinfo=private\n${"other output\n".repeat(100)}`);
             throw Object.assign(new Error("xcodebuild failed"), {
               stdout: `resource fork, Finder information, or similar detritus not allowed\n${FAKE_PEM}`,
             });

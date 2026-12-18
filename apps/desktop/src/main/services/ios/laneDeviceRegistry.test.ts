@@ -14,7 +14,7 @@ import {
   parseAppleDeviceDiskUsage,
   pickAppleDeviceSpec,
 } from "./appleSimulatorCatalog";
-import { appleLaneDerivedDataPath, endLaneDeviceRow, releaseLaneAppleDevice } from "./laneDeviceRelease";
+import { appleLaneBuildDerivedDataPath, appleLaneDerivedDataPath, endLaneDeviceRow, releaseLaneAppleDevice } from "./laneDeviceRelease";
 import { appleRuntimeScore } from "../../../shared/appleRuntimeVersions";
 import { AppleDeviceAttachedNotDeletableError } from "./appleDeviceErrors";
 import type { LaneDeviceStore } from "./laneDeviceRows";
@@ -701,27 +701,36 @@ describe("laneDeviceRegistry device lifecycle", () => {
 });
 
 describe("releaseLaneAppleDevice", () => {
+  // DARWIN-GATE: File Provider relocation uses macOS Library roots and BSD ls extended attributes.
   it.skipIf(process.platform !== "darwin")("removes relocated build products for a deleted cloud lane without touching its sibling", async () => {
     const home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "apple-provider-")));
     const homeSpy = vi.spyOn(os, "homedir").mockReturnValue(home);
     try {
       const root = path.join(home, "Library", "CloudStorage", "Provider", "lane");
       fs.mkdirSync(root, { recursive: true });
-      const derived = appleLaneDerivedDataPath(root);
+      const derived = await appleLaneBuildDerivedDataPath(root);
+      const nested = await appleLaneBuildDerivedDataPath(path.join(root, "ios"), root);
       const sibling = appleLaneDerivedDataPath(root + "-other");
       expect(derived).toContain(path.join(home, "Library", "Caches", "DAEX", "ios-derived-data"));
       expect(path.relative(home, appleLaneDerivedDataPath(home))).toMatch(/^\.(?:ade|daex)\/cache\/ios-simulator\/DerivedData$/);
+      const release = path.join(path.dirname(derived), "ReleaseDerivedData");
+      const expo = path.join(path.dirname(nested), "ExpoDerivedData");
+      const logs = path.join(path.dirname(derived), "build-logs");
+      for (const dir of [derived, nested, release, expo, sibling, logs]) fs.mkdirSync(dir, { recursive: true });
       fs.rmdirSync(root);
-      const removed: string[] = [];
-      await releaseLaneAppleDevice({
+      const ending = releaseLaneAppleDevice({
         laneId: "lane", projectRoot: home, store: memoryStore(), removeRecordings: false,
         derivedDataDirectories: [appleLaneDerivedDataPath(root)],
-        removeDirectory: async (directory) => { removed.push(directory); },
+        removeDirectory: async (directory) => fs.promises.rm(directory, { recursive: true, force: true }),
         run: async () => ({ stdout: "", stderr: "" }), logger: noopLogger,
       });
-      expect(removed).toContain(derived);
-      expect(removed).toContain(path.join(path.dirname(derived), "ReleaseDerivedData"));
-      expect(removed).not.toContain(sibling);
+      // Restore immediately while the old lane's device is still being released.
+      for (const dir of [derived, nested, release, expo]) expect(fs.existsSync(dir)).toBe(false);
+      fs.mkdirSync(release);
+      fs.mkdirSync(expo);
+      await ending;
+      for (const dir of [release, expo, sibling, logs]) expect(fs.existsSync(dir)).toBe(true);
+      expect(fs.readdirSync(path.dirname(nested))).toEqual(["ExpoDerivedData"]);
     } finally {
       homeSpy.mockRestore();
       fs.rmSync(home, { recursive: true, force: true });

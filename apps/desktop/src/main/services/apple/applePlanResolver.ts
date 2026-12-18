@@ -736,18 +736,22 @@ function laneFlags(laneId: string | null | undefined): string[] {
 /** An option that isn't ready but can be: it has setup steps to show. */
 const settable = (option: MobilePlanOption) => Boolean(option.unavailable && option.setup?.length);
 
+function targetFlags(preference?: string): string[] {
+  return preference ? ["--target", preference] : [];
+}
+
 /**
  * Nothing can run yet, but something can be set up: the card still posts,
  * every row with its Set it up steps, and Check again plans afresh so a row
  * that's ready by then can be picked. The agent waits on it as on any card.
  */
-function checkAgainOption(intent: MobilePlanIntent, laneId: string | null | undefined, appPath: string | null | undefined): MobilePlanOption {
+function checkAgainOption(intent: MobilePlanIntent, laneId: string | null | undefined, appPath: string | null | undefined, preference?: string): MobilePlanOption {
   return {
     id: "check-again", label: "Check again",
     subtitle: "Looks again for what’s ready.",
     eta: "A few seconds",
     cost: { kind: "free", label: "Free", requiresSpendConsent: false }, recommended: false, caveats: [], requires: [],
-    steps: [{ label: "Check what's ready again", argv: ["daex", "apple", "plan", intent, ...laneFlags(laneId), ...pathFlags(appPath), "--ask"] }],
+    steps: [{ label: "Check what's ready again", argv: ["daex", "apple", "plan", intent, ...laneFlags(laneId), ...pathFlags(appPath), ...targetFlags(preference), "--ask"] }],
   };
 }
 
@@ -1088,6 +1092,7 @@ export function resolveMobilePlan(input: {
       generatedAt,
       validUntil,
       intent,
+      ...(input.targetPreference ? { targetPreference: input.targetPreference } : {}),
       mode: draft.mode,
       why: draft.why,
       facts: finalFacts,
@@ -1135,7 +1140,7 @@ export function resolveMobilePlan(input: {
       requires: [],
       steps: [{
         label: `Plan ${intent} for ${cand.name}`,
-        argv: ["daex", "apple", "plan", intent, ...laneFlags(laneId), "--path", cand.path, "--ask"],
+        argv: ["daex", "apple", "plan", intent, ...laneFlags(laneId), "--path", cand.path, ...targetFlags(input.targetPreference), "--ask"],
       }],
       prefWrite: { slot: "target_app", value: cand.path, label: cand.name },
     }));
@@ -1361,7 +1366,7 @@ export function resolveMobilePlan(input: {
     // Nothing usable yet, but something can be set up: the card shows how.
     if (available.length === 0 && options.some(settable)) {
       return finalize({
-        mode: "ask", why: SETUP_ONLY_WHY, options: [...options, checkAgainOption(intent, laneId, explicitSubpath)],
+        mode: "ask", why: SETUP_ONLY_WHY, options: [...options, checkAgainOption(intent, laneId, explicitSubpath, input.targetPreference)],
         rememberSlot: "sim_target", supportsSpendConsent: false,
       });
     }
@@ -1801,7 +1806,7 @@ export function resolveMobilePlan(input: {
     if (!available.length && options.some(settable)) {
       return finalize({
         mode: "ask", why: [...notices, SETUP_ONLY_WHY].join(" "),
-        options: options.some((o) => o.id === "check-again") ? options : [...options, checkAgainOption(intent, laneId, explicitSubpath)],
+        options: options.some((o) => o.id === "check-again") ? options : [...options, checkAgainOption(intent, laneId, explicitSubpath, input.targetPreference)],
         rememberSlot: slot, supportsSpendConsent: false,
       });
     }
@@ -3274,7 +3279,7 @@ export function createApplePlanResolver(deps: ApplePlanResolverDeps) {
           ...(laneId ? ["--lane", laneId] : []),
           ...(replayRoot ? ["--project-root", replayRoot] : []),
           ...(replayPath ? ["--path", replayPath] : []),
-          ...(rawArgs.targetPreference ? ["--target", rawArgs.targetPreference] : []),
+          ...targetFlags(rawArgs.targetPreference),
           "--ask"].map((word) => (/^[\w@%+=:,./-]+$/.test(word) ? word : quoteShellArg(word, { platform: process.platform }))).join(" ");
         const tell = deps.tellAgent;
         // On the next tick: a run that read the answer from the open card meanwhile wins.

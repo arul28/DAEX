@@ -1,5 +1,5 @@
-import { spawnSync } from "node:child_process";
-import { createHash } from "node:crypto";
+import { execFile } from "node:child_process";
+import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -63,38 +63,113 @@ function realBuildPath(value: string): string {
   }
 }
 
-function fileProviderRoot(root: string): boolean {
+const cacheKey = (root: string) => createHash("sha256").update(root).digest("hex");
+const providerProbes = new Map<string, Promise<boolean>>();
+const providerMounts = new Set<string>();
+
+function knownProviderRoot(root: string): boolean {
   const library = path.join(os.homedir(), "Library");
   for (const folder of ["CloudStorage", "Mobile Documents"]) {
     const base = path.join(library, folder);
     if (root === base || root.startsWith(base + path.sep)) return true;
   }
+  return providerMounts.has(root);
+}
+
+async function detectProviderRoot(root: string): Promise<boolean> {
+  if (knownProviderRoot(root)) return true;
+  const pending = providerProbes.get(root);
+  if (pending) return pending;
   // A provider can mount elsewhere, including on an external disk. Check
   // attribute names up to the mount root in one bounded, nonrecursive read.
   // FinderInfo alone also exists on ordinary local folders.
   const parents: string[] = [];
   for (let dir = root; dir !== path.dirname(dir); dir = path.dirname(dir)) parents.push(dir);
   if (!parents.length) return false;
-  const attrs = spawnSync("/bin/ls", ["-ldq@", ...parents], { encoding: "utf8", windowsHide: true, timeout: 500, maxBuffer: 64 * 1024 });
-  return /^\s+com\.apple\.fileprovider(?:[.#\s]|$)/im.test(attrs.stdout ?? "");
+  const probe = new Promise<boolean>((resolve) => {
+    execFile("/bin/ls", ["-ldq@", ...parents], { encoding: "utf8", windowsHide: true, timeout: 500, maxBuffer: 64 * 1024 }, (error, stdout) => {
+      const detected = /^[ \t]+com\.apple\.fileprovider(?:[.#\s]|$)/im.test(stdout);
+      if (detected) providerMounts.add(root);
+      // Reuse concurrent requests and recent misses. Retry a failed read on
+      // the next request, rather than caching a transient mount failure.
+      if (detected || error) providerProbes.delete(root);
+      else setTimeout(() => providerProbes.delete(root), 30_000).unref();
+      resolve(detected);
+    });
+  });
+  providerProbes.set(root, probe);
+  return probe;
 }
 
 /** Keep independent simulator, Expo and release caches under one per-root directory. */
 export function appleLaneDerivedDataPath(buildRoot: string): string {
   if (process.platform === "darwin") {
     const root = realBuildPath(buildRoot);
-    if (fileProviderRoot(root)) {
-      return path.join(providerCacheRoot(), createHash("sha256").update(root).digest("hex"), "DerivedData");
+    if (knownProviderRoot(root)) {
+      return path.join(providerCacheRoot(), cacheKey(root), "DerivedData");
     }
   }
   return path.join(resolveLaneAdeDir(path.resolve(buildRoot)), "cache", "ios-simulator", "DerivedData");
 }
 
-/** Only the lane-local cache needs a git ignore marker. */
-export function appleLaneBuildDerivedDataPath(buildRoot: string): string {
-  const directory = appleLaneDerivedDataPath(buildRoot);
-  if (!directory.startsWith(providerCacheRoot() + path.sep)) ignoreCacheFolder(resolveLaneAdeDir(path.resolve(buildRoot)));
-  return directory;
+/** Probe off the main thread before build or discovery. A lane can build
+ * several nested app folders, each with its own real-path cache key. Keep
+ * only hashes in a local index so teardown still works after checkout removal. */
+export async function appleLaneBuildDerivedDataPath(
+  buildRoot: string,
+  laneRoot = buildRoot,
+  use: "simulator" | "sibling" | "discovery" = "simulator",
+): Promise<string> {
+  if (process.platform === "darwin") {
+    const root = realBuildPath(buildRoot);
+    if (await detectProviderRoot(root)) {
+      const owner = realBuildPath(laneRoot);
+      if (use !== "discovery" && root.startsWith(owner + path.sep)) {
+        await fs.promises.mkdir(path.join(providerCacheRoot(), ".lanes", cacheKey(owner), cacheKey(root)), { recursive: true });
+      }
+      return path.join(providerCacheRoot(), cacheKey(root), "DerivedData");
+    }
+  }
+  if (use === "simulator") ignoreCacheFolder(resolveLaneAdeDir(path.resolve(buildRoot)));
+  return appleLaneDerivedDataPath(buildRoot);
+}
+
+/** Detach only rebuildable products before the first await. Lane restore
+ * can immediately reuse the original names while device removal runs. */
+function* detachBuildProducts(directory: string): Generator<string> {
+  if (process.platform !== "darwin") {
+    yield directory;
+    return;
+  }
+  const base = providerCacheRoot();
+  const cache = path.dirname(directory);
+  const relocated = path.dirname(cache) === base && /^[a-f0-9]{64}$/.test(path.basename(cache));
+  if (!relocated) yield directory;
+  // The sync teardown path may be local after a restart or after the
+  // provider mount disappeared. Recover the same key without probing it.
+  if (!relocated && path.basename(cache) !== "ios-simulator") return;
+  const key = relocated ? path.basename(cache) : cacheKey(realBuildPath(path.resolve(cache, "../../..")));
+  const index = path.join(base, ".lanes", key);
+  const nested = fs.existsSync(index) ? fs.readdirSync(index).filter((name) => /^[a-f0-9]{64}$/.test(name)) : [];
+  for (const id of [key, ...nested]) {
+    const folder = path.join(base, id);
+    if (!fs.lstatSync(folder, { throwIfNoEntry: false })?.isDirectory()) continue;
+    for (const product of ["DerivedData", "ReleaseDerivedData", "ExpoDerivedData"]) {
+      const source = path.join(folder, product);
+      const retired = path.join(folder, `.retired-${product}-${randomUUID()}`);
+      try {
+        fs.renameSync(source, retired);
+        yield retired;
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+      }
+    }
+  }
+  if (nested.length) {
+    const retired = `${index}-${randomUUID()}`;
+    fs.renameSync(index, retired);
+    yield retired;
+  }
 }
 
 /**
@@ -463,6 +538,15 @@ export async function releaseLaneAppleDevice(input: {
   if (!laneId) return result;
   const errorText = (error: unknown) => (error instanceof Error ? error.message : String(error));
 
+  const directories = new Set<string>();
+  for (const directory of input.derivedDataDirectories ?? []) {
+    try {
+      for (const retired of detachBuildProducts(directory)) directories.add(retired);
+    } catch (error) {
+      input.logger.warn("lane.end.apple_derived_data_detach_failed", { laneId, directory, error: errorText(error) });
+    }
+  }
+
   const ended = await endLaneDeviceRow({
     store: input.store,
     laneId,
@@ -484,15 +568,6 @@ export async function releaseLaneAppleDevice(input: {
     })
     : { deleted: [], failed: [] };
 
-  const directories = new Set(input.derivedDataDirectories);
-  for (const directory of input.derivedDataDirectories ?? []) {
-    const cache = path.dirname(directory);
-    if (path.dirname(cache) === providerCacheRoot() && /^[a-f0-9]{64}$/.test(path.basename(cache))) {
-      // Keep logs and exported IPAs. Only the rebuildable products belong to cleanup.
-      directories.add(path.join(cache, "ReleaseDerivedData"));
-      directories.add(path.join(cache, "ExpoDerivedData"));
-    }
-  }
   for (const directory of directories) {
     try {
       await input.removeDirectory(directory);

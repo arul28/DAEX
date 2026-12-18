@@ -1,4 +1,8 @@
+import fs from "node:fs";
 import path from "node:path";
+import { CliToolError, isActionRecord } from "./lib/cliActionResult";
+import { isLocalProjectId } from "./services/projects/accountProjectSelector";
+import { ProjectRegistry } from "./services/projects/projectRegistry";
 import { asString, resolveCliPathArg } from "./lib/cliRequest";
 import { nearestFlag } from "./cliStrictFlags";
 import {
@@ -201,6 +205,13 @@ export function parseApplePlanArgs(
       if (projectRoot) throw new Error("Pass one --project-root.");
       const taken = takeValue(rawArgs, i, token);
       projectRoot = taken.value.trim();
+      // A --machine alias can bypass the outer CLI's local ID lookup. Plans
+      // always use this machine's registry, including moves and folder precedence.
+      if (isLocalProjectId(projectRoot) && !fs.existsSync(resolveCliPathArg(projectRoot))) {
+        const record = new ProjectRegistry().getFollowingMoves(projectRoot);
+        if (!record) throw new Error(`No local project or folder named ${projectRoot}. Run ${BRAND.CLI} projects list to see project IDs.`);
+        projectRoot = record.rootPath;
+      }
       i = taken.nextIdx;
       continue;
     }
@@ -399,11 +410,20 @@ export function formatApplePlanText(raw: unknown): string {
 }
 
 /** 3 while the card has no answer (still open, or closed unanswered): never the same as a refusal. */
-export function applePlanExitCode(raw: unknown): number {
+export function applePlanExitCode(this: { steps: readonly { params?: unknown }[] } | void, raw: unknown): number {
   const value = raw && typeof raw === "object" && "result" in raw && !("planId" in raw)
     ? (raw as { result: unknown }).result : raw;
   const inner = value && typeof value === "object" && "result" in value && !("planId" in value)
     ? (value as { result: unknown }).result : value;
+  // The full CLI calls this on the execution plan before returning either
+  // JSON or text. A compatible older brain can ignore a new request field
+  // and return a previously authorized paid choice. Never print those steps.
+  const params = this?.steps[0]?.params;
+  const call = isActionRecord(params) ? params.arguments : null;
+  const requested = isActionRecord(call) && isActionRecord(call.args) ? call.args.targetPreference : null;
+  if (requested && (!isActionRecord(inner) || inner.targetPreference !== requested)) {
+    throw new CliToolError("The Apple planner did not confirm this target. Update the planning machine before using --target or --machine.", {});
+  }
   return inner && typeof inner === "object" && (inner as Partial<MobilePlan>).answerWait ? 3 : 0;
 }
 

@@ -358,7 +358,7 @@ export function buildExportOptionsPlist(options: {
 
 // Xcode streams the actual cause long before its final failure summary.
 // A plain "CodeSign /path" is a normal build step, not evidence it failed.
-const CODE_SIGN_FAILURE = /\bCodeSign\b.*(?:failed|error|denied)|(?:^|\s)codesign:\s/i;
+const CODE_SIGN_FAILURE = /\bCodeSign[ \t]+(?:failed|error|denied)\b|(?:^|\s)codesign:[ \t]/i;
 
 async function releaseStageFailure(
   error: unknown,

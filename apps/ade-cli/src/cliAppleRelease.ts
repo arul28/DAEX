@@ -102,7 +102,7 @@ function requireReleaseAction(flags: ParsedAppleReleasePayload, createUsageError
   throw createUsageError(
     "apple release archives the app and uploads it to TestFlight. "
     + "Choose --upload (alias --testflight), --export-only (Mac only), or --dry-run. "
-    + `To give up a simulator lease, use ${BRAND.CLI} apple lease release. To power it off, use ${BRAND.CLI} apple shutdown.`,
+    + `To give up a simulator lease, use ${BRAND.CLI} apple lease release. Use ${BRAND.CLI} apple shutdown to end the session or ${BRAND.CLI} apple stop to power off the device.`,
   );
 }
 

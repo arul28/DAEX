@@ -1576,7 +1576,8 @@ export const IOS_SIMULATOR_SUBCOMMAND_HELP: Record<string, string> = {
     --clean                Clean build first.
 
   Choose --upload (alias --testflight), --export-only or --dry-run.
-  Use apple lease release to free a lease or apple shutdown to stop a device.
+  Use apple lease release to free a lease, apple shutdown to end the session,
+  or apple stop to power off the device.
 
   Confirm app, team and upload first. A peer Mac syncs your checkout. Cloud
   uploads source and requires the default ASC key on a paid plan. Cloud

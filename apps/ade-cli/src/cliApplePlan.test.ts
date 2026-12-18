@@ -38,6 +38,8 @@ describe("cliApplePlan", () => {
     const plan = buildCliPlan(local.command, local.options);
     if (plan.kind !== "execute") throw new Error("Expected a local plan action");
     expect(plan.steps[0]?.params).toMatchObject({ arguments: { action: "plan", args: { targetPreference: "Mac Studio", ask: true } } });
+    expect(() => plan.exitCodeFromResult?.({ result: { planId: "legacy", mode: "auto" } })).toThrow(/did not confirm/);
+    expect(plan.exitCodeFromResult?.({ result: { planId: "current", targetPreference: "Mac Studio" } })).toBe(0);
     expect(extractApplePlanSubArgs(["--lane", "lane-1", "plan", "test", "--ask"])).toEqual([
       "--lane",
       "lane-1",

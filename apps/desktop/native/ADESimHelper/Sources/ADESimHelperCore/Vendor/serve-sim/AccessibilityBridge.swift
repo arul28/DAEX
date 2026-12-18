@@ -186,6 +186,7 @@ final class AccessibilityBridge: NSObject {
             remainingElements: &remainingElements,
             truncatedBy: &truncatedBy,
             depth: 0,
+            placement: placement,
             recordContext: placement.enabled,
             search: search
         ) else {
@@ -462,7 +463,7 @@ final class AccessibilityBridge: NSObject {
             // relative to its window until it is placed, or, SpringBoard's,
             // in the framebuffer's points.
             if currentTurn?.isTurned == true || placement?.enabled == true, isSystemElement(element) {
-                frame = currentTurn?.toScreen(frame) ?? frame
+                frame = placement?.systemFrame(frame) ?? currentTurn?.toScreen(frame) ?? frame
             } else if let placement, placement.enabled,
                let offset = placement.offset(context: Self.contextId(of: element), frame: frame, seed: point) {
                 frame = frame.offsetBy(dx: offset.x, dy: offset.y)
@@ -639,10 +640,10 @@ final class AccessibilityBridge: NSObject {
         let system = (currentTurn?.isTurned == true || placement?.enabled == true || recordContext)
             && isSystemElement(element)
         if system {
-            frame = currentTurn?.toScreen(frame) ?? frame
-        } else if recordContext, let context = Self.contextId(of: element) {
+            frame = placement?.systemFrame(frame) ?? currentTurn?.toScreen(frame) ?? frame
+        } else if recordContext {
             // Placed after the walk (`placeTree`).
-            dict["ADEContext"] = Int(context)
+            if let context = Self.contextId(of: element) { dict["ADEContext"] = Int(context) }
         } else if let placement, placement.enabled {
             let context = Self.contextId(of: element)
             // Kept until the end of the read, so the grabber check can move it too.

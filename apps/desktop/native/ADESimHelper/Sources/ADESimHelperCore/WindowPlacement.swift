@@ -48,6 +48,7 @@ final class WindowPlacement {
     static let maxHits = 500
 
     let enabled: Bool
+    let systemFrame: (CGRect) -> CGRect
     /// False for a point read (`ax-hit`, the focused element): it uses what is
     /// known and never searches, so a sweep of point reads stays fast.
     private let allowSearch: Bool
@@ -83,10 +84,12 @@ final class WindowPlacement {
         appLabel: String? = nil,
         allowSearch: Bool = true,
         foldable: Bool = false,
+        systemFrame: @escaping (CGRect) -> CGRect = { $0 },
         hitTest: @escaping (CGPoint) -> Hit?
     ) {
         self.udid = udid
         self.enabled = enabled
+        self.systemFrame = systemFrame
         self.appLabel = appLabel
         self.allowSearch = allowSearch
         self.hitTest = hitTest

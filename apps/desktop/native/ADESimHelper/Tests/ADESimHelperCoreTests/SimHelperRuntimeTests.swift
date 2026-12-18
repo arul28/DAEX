@@ -15,6 +15,8 @@ final class SimHelperRuntimeTests: XCTestCase {
         let window = CGRect(x: 0, y: 0, width: 360, height: 680)
         let button = CGRect(x: 30, y: 40, width: 80, height: 44)
         let probe = AccessibilityBridge.panelProbe(orientation: "landscape_left", screen: screen, fallback: window)
+        let systemFrame = AccessibilityBridge.panelSystemFrame(orientation: "landscape_left", screen: screen, fallback: window)
+        XCTAssertEqual(systemFrame(CGRect(x: 50, y: 470, width: 44, height: 80)), CGRect(x: 250, y: 50, width: 80, height: 44))
         let placement = WindowPlacement(
             udid: "duo", enabled: WindowPlacement.needed(rootFrame: window, screen: screen),
             rootFrame: window, screen: screen, foldable: true
@@ -25,6 +27,7 @@ final class SimHelperRuntimeTests: XCTestCase {
             return WindowPlacement.Hit(frame: button, context: 1)
         }
         defer { WindowPlacement.forget(udid: "duo") }
+        XCTAssertEqual(placement.offset(context: 1, frame: button, seed: CGPoint(x: 290, y: 72)), CGPoint(x: 220, y: 10))
         func node(_ rect: CGRect) -> [String: Any] {
             ["ADEContext": 1, "frame": ["x": rect.minX, "y": rect.minY, "width": rect.width, "height": rect.height]]
         }
