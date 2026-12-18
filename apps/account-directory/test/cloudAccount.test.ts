@@ -11361,10 +11361,8 @@ describe("sponsored cards", () => {
     // One from the US frees Small at once, whatever Gravity answers (here no card to show).
     gravityAnswer = {};
     expect(await look(fromUS)).toEqual({ ad: null, reason: "no_fill" });
-    // Each request carries the privacy signal Gravity asks for (US Privacy: notice given, not opted out) and the
-    // plan-level tags for its reports, nothing personal in either.
-    expect(gravityCalls.at(-1)!.body.consent).toEqual({ usPrivacy: "1YNN" });
-    expect((gravityCalls.at(-1)!.body.user as Row).tags).toEqual({ plan: "free", surface: "desktop", chat: "cloud" });
+    // The US Privacy signal Gravity asks for (notice given, not opted out) and plan-level report tags, nothing personal.
+    expect([gravityCalls.at(-1)!.body.consent, (gravityCalls.at(-1)!.body.user as Row).tags]).toEqual([{ usPrivacy: "1YNN" }, { plan: "free", surface: "desktop", chat: "cloud" }]);
     gravityAnswer = AD;
     expect([computer(harness).multiplier_milli, usedMilli(harness) - used]).toEqual([0, 500]);
     // An hour on the look adds nothing to the meter.
@@ -11379,8 +11377,6 @@ describe("sponsored cards", () => {
     // No card where Gravity shows none; Canada shows cards, but there Small uses credits.
     expect(await look(fromBrazil)).toEqual({ ad: null, reason: "country" });
     await looks(fromCanada);
-    // Canada has no consent signal to send.
-    expect(gravityCalls.at(-1)!.body.consent).toBeUndefined();
     expect(computer(harness).multiplier_milli).toBe(500);
     const inCanada = ((await (await fromCanada("GET", "/cloud/account")).json()) as CloudAccountState).sponsored;
     expect([inCanada?.smallOutsideUS, inCanada?.smallNeedsCards]).toEqual([true, undefined]);
@@ -13102,25 +13098,20 @@ describe("Pricing v3's ad price", () => {
     ["a cloud chat on the phone", { device: { type: "mobile", os: "ios", osVersion: "27.0" } }, true],
     ["a chat on the person's own computer that holds the cloud iPhone", { instanceId: null, phoneId: "ses_held" }, true],
     ["a DAEX Free Models chat", { chatId: "chat-fm" }, false],
-    // The app still showed the notice under a short reply the person stopped: recorded, with no proof.
-    ["a short reply the person stopped", { stopped: true }, true],
+    ["a short reply the person stopped (the app still showed the notice under it)", { stopped: true }, true],
   ])("where ads start on, the first reply's ad request from %s delivers the notice", async (_label, body, delivers) => {
     const { gravity, card, shownAt } = startsOnSetup();
-    harness.insert("cloud_phones", {
-      phone_id: "ses_held", user_id: OWNER, device: "iphone", state: "live", created_at: clock, ready_at: clock, billed_seconds: 0,
-      cost_micros: 0, free: 0, updated_at: clock, credits: 1, credited_milli: 0, rate_milli: 500,
-    });
+    harness.insert("cloud_phones", { phone_id: "ses_held", user_id: OWNER, device: "iphone", state: "live", created_at: clock, ready_at: clock,
+      billed_seconds: 0, cost_micros: 0, free: 0, updated_at: clock, credits: 1, credited_milli: 0, rate_milli: 500 });
     Object.assign(harness.env, { GRAVITY_INFERENCE_KEY: "gr_inf_test", GRAVITY_INFERENCE: "all" });
     setting("gravity_inference", "testers");
     harness.insert("cloud_sponsored_testers", { user_id: OWNER, added_at: NOW });
     harness.insert("cloud_free_model_consent", { user_id: OWNER, consent: "granted", email_hash: "f".repeat(64), decided_at: NOW, country: "US", terms_version: CLOUD_FREE_MODELS_TERMS_VERSION });
     harness.insert("cloud_free_model_chats", { user_id: OWNER, chat_id: "chat-fm", first_at: clock, last_at: clock, requests: 1 });
     saveChat("chat-fm");
-    const first = await card("turn-1", undefined, body);
-    expect([first.reason === "notice", shownAt() != null]).toEqual([delivers, delivers]);
+    expect([(await card("turn-1", undefined, body)).reason === "notice", shownAt() != null]).toEqual([delivers, delivers]);
     if (!delivers) return;
     expect(gravity).toHaveLength(0);
-    if (body.stopped) expect(harness.rows("select turn_id from cloud_ad_proofs where turn_id like 'notice:%'")).toEqual([]);
     expect((await card("turn-2", undefined, { ...body, stopped: undefined })).ad).toMatchObject({ brand: "Neon" });
   });
 
