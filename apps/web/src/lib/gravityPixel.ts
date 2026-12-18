@@ -263,7 +263,8 @@ const NO_PIXEL_PATH = /^\/(?:open|pair|invite|device|_og)(?:\/|$)/i;
  * Pixel extras that are on unless turned off, and that this site neither needs nor describes in its
  * privacy policy: hashing contact fields typed into forms (and `identify`), copying `window.dataLayer`
  * and other ad tags' conversion calls, and Chrome's Topics interests. Page views, engagement events and the ad click are unaffected; sign-ups reach Gravity from the account
- * server. Names from Gravity's docs ("Automatic events and capture") and gr-pix.js's own defaults.
+ * server. The Pixel's browser fingerprint (`enableFingerprinting`) stays on, by the owner's choice, for
+ * better matching; the privacy policy describes it. Names from Gravity's docs ("Automatic events and capture") and gr-pix.js's own defaults.
  */
 const PIXEL_EXTRAS_OFF = {
   autoCaptureIdentity: false,
