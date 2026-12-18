@@ -12,6 +12,12 @@ on:
   # branch impossible. Dispatching by ref produces the same check runs on
   # the same SHA, so the release gate stays honest rather than relaxed.
   workflow_dispatch:
+    inputs:
+      run_ios:
+        description: Run the Xcode iOS build and ADETests (opt-in to avoid saturating the 5-slot macOS pool).
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -123,10 +129,12 @@ jobs:
             exit 1
           fi
 
-      # On main, and on a pull request whose lockfile changed again.
+      # Save only on main: saving per-PR copies (including Dependabot lockfile
+      # PRs) duplicated 542 MB per open PR and pushed the repo over GitHub's
+      # 10 GB cache cap, evicting main's iOS DerivedData and SwiftPM caches.
       - name: Delete the node_modules entry this save replaces
         id: prune_core
-        if: steps.cache_core.outputs.cache-hit != 'true'
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.cache_core.outputs.cache-hit != 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           KEY: ${{ steps.cache_core.outputs.key }}
@@ -136,7 +144,7 @@ jobs:
           scripts/ci/prune-cache-entries.sh "nm-core-v2-${RUNNER_OS}-" "nm-core-v2-${RUNNER_OS}-none" || true
 
       - name: Save core node_modules cache
-        if: steps.cache_core.outputs.cache-hit != 'true' && steps.prune_core.outputs.save != 'false'
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.cache_core.outputs.cache-hit != 'true' && steps.prune_core.outputs.save != 'false'
         uses: actions/cache/save@v4
         with:
           path: ${{ steps.cache_core.outputs.paths }}
@@ -767,18 +775,18 @@ jobs:
           node-version: 24
           check-latest: ${{ matrix.target == 'darwin-x64' }}
 
-      # npm's download cache, restored on every run but saved only from main.
-      # setup-node's `cache: npm` saved a separate copy for every PR (a PR's
-      # cache is visible to that PR alone), which pushed the repo past its
-      # 10 GB cache limit and got main's own entries evicted.
-      # Ask npm where its cache is: hosted Windows runners move it to
-      # C:\npm\cache, so a hard-coded path silently caches nothing.
+      # npm's download cache for macOS/Windows only, restored on every run and
+      # saved only from main. Skip Linux: Linux npm ci takes ~15s cold while
+      # Linux X64 + ARM64 npm-dl caches consumed 2.24 GB of GitHub's 10 GB
+      # repo cache limit and helped evict main's iOS build caches.
       - name: Locate npm download cache
         id: npm_cache_dir
+        if: runner.os != 'Linux'
         shell: bash
         run: echo "dir=$(npm config get cache)" >> "$GITHUB_OUTPUT"
       - name: Restore npm download cache
         id: npm_cache
+        if: runner.os != 'Linux'
         uses: actions/cache/restore@v4
         with:
           path: ${{ steps.npm_cache_dir.outputs.dir }}
@@ -797,9 +805,16 @@ jobs:
       - name: Install ADE CLI dependencies
         run: cd apps/ade-cli && npm ci --no-audit --no-fund --maxsockets=50
 
+      - name: Delete retired Linux npm download caches on main
+        if: runner.os == 'Linux' && github.event_name == 'push' && github.ref == 'refs/heads/main'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: scripts/ci/prune-cache-entries.sh "npm-dl-v1-${{ runner.os }}-${{ runner.arch }}-" "npm-dl-v1-${{ runner.os }}-${{ runner.arch }}-none" || true
+
       - name: Delete main's npm download entry this save replaces
         id: prune_npm
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.npm_cache.outputs.cache-hit != 'true'
+        if: runner.os != 'Linux' && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.npm_cache.outputs.cache-hit != 'true'
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
@@ -807,7 +822,7 @@ jobs:
         run: scripts/ci/prune-cache-entries.sh "npm-dl-v1-${{ runner.os }}-${{ runner.arch }}-" "$KEY"
 
       - name: Save npm download cache
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.npm_cache.outputs.cache-hit != 'true' && steps.prune_npm.outputs.save != 'false'
+        if: runner.os != 'Linux' && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.npm_cache.outputs.cache-hit != 'true' && steps.prune_npm.outputs.save != 'false'
         uses: actions/cache/save@v4
         with:
           path: ${{ steps.npm_cache_dir.outputs.dir }}
@@ -1030,34 +1045,48 @@ jobs:
       actions: write
     uses: ./.github/workflows/windows-foundation.yml
 
-  # ── iOS build + unit tests ────────────────────────────────────────────
-  # The iOS app is otherwise the only ADE surface with zero CI coverage, and
-  # three consecutive merges (#1117, #1120, #1121) each landed a Swift compile
-  # break that stayed invisible until someone built locally. This job keeps the
-  # ADE scheme compiling and ADETests green on every pull request that can
-  # affect them.
+  # ── iOS build + unit tests (opt-in) ───────────────────────────────────
+  # GitHub's free OSS plan caps macOS concurrency at 5 runners total across the
+  # repo, and compiling the full Xcode iOS target takes 35–60 min cold on the
+  # 3-vCPU / 7 GB xcode-27 VM — saturating all 5 slots and queueing main's
+  # macOS native-helper and runtime-binary jobs for hours.
   #
-  # It always RUNS (ci-pass treats "skipped" as failure, deliberately), but when
-  # ios-gate says no, it exits success at once on Ubuntu, so the run pays only
-  # an Ubuntu spin-up. scripts/ci/ios-gate.sh decides for a pull request and
-  # for a dispatch on a pins/* branch, from the diff; it says no when the diff
-  # touches neither the app, the shared fixtures the Swift tests read, nor the
-  # iOS part of CI. Any other dispatch builds.
-  # A push to main is built by ios-main.yml (see its header).
+  # Therefore test-ios is opt-in (matching windows-foundation):
+  # - pull_request: runs only when the PR carries the `ios-ci` label AND
+  #   scripts/ci/ios-gate.sh says iOS inputs changed (and no earlier pass
+  #   exists for the same fingerprint). Adding `ios-ci` to an already-open PR
+  #   triggers ios-label.yml immediately (mirroring windows-label.yml).
+  # - workflow_dispatch: runs only when `inputs.run_ios` is true.
+  # - push to main: skips here (use ios-main.yml workflow_dispatch on demand).
   #
-  # A pull request also skips the build when an earlier run of the same pull
-  # request already passed it with the same iOS inputs: the iOS files and
-  # ci.yml in the merge commit (`ios-gate.sh --fingerprint`). test-ios saves a
-  # tiny `ios-pass-v1-<fingerprint>` cache entry after a pass, which only this
-  # pull request can see; a push that changes only docs or desktop code finds
-  # it and reuses the pass instead of compiling the app again for ~20 minutes.
+  # test-ios always RUNS (ci-pass treats "skipped" as failure), but when
+  # ios-gate says no it exits success at once on Ubuntu without touching a
+  # macOS runner.
   ios-gate:
     runs-on: ubuntu-latest
     outputs:
       run: ${{ steps.decide.outputs.run }}
       pass-key: ${{ steps.fingerprint.outputs.key }}
     steps:
+      - name: Check whether iOS CI is opted in
+        id: opt_in
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          HAS_IOS_LABEL: ${{ contains(github.event.pull_request.labels.*.name, 'ios-ci') }}
+          INPUT_RUN_IOS: ${{ inputs.run_ios }}
+        run: |
+          set -euo pipefail
+          if [[ "$EVENT_NAME" == "pull_request" && "$HAS_IOS_LABEL" == "true" ]]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          elif [[ "$EVENT_NAME" == "workflow_dispatch" && "$INPUT_RUN_IOS" == "true" ]]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            echo "Skipping iOS: opt-in only (add the ios-ci PR label or dispatch with run_ios=true)."
+          fi
+
       - uses: actions/checkout@v4
+        if: steps.opt_in.outputs.enabled == 'true'
         with:
           # Depth 2 keeps the PR merge commit's parents available, so the
           # gate can diff the merge against its base parent.
@@ -1066,20 +1095,16 @@ jobs:
 
       - name: Decide whether iOS is affected
         id: gate
+        if: steps.opt_in.outputs.enabled == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          if [[ "$GITHUB_EVENT_NAME" == "push" ]]; then
-            echo "run=false" >> "$GITHUB_OUTPUT"
-            echo "Skipping iOS: a push to main is built by ios-main.yml."
-            exit 0
-          fi
           scripts/ci/ios-gate.sh >> "$GITHUB_OUTPUT"
 
       - name: Fingerprint the iOS inputs
         id: fingerprint
-        if: steps.gate.outputs.run == 'true' && github.event_name == 'pull_request'
+        if: steps.opt_in.outputs.enabled == 'true' && steps.gate.outputs.run == 'true' && github.event_name == 'pull_request'
         run: echo "key=ios-pass-v1-$(scripts/ci/ios-gate.sh --fingerprint)" >> "$GITHUB_OUTPUT"
 
       - name: Look for an earlier pass with the same iOS inputs
@@ -1094,10 +1119,13 @@ jobs:
       - name: Decide
         id: decide
         env:
+          ENABLED: ${{ steps.opt_in.outputs.enabled }}
           AFFECTED: ${{ steps.gate.outputs.run }}
           EARLIER_PASS: ${{ steps.earlier-pass.outputs.cache-hit }}
         run: |
-          if [[ "$AFFECTED" == "true" && "$EARLIER_PASS" == "true" ]]; then
+          if [[ "$ENABLED" != "true" ]]; then
+            echo "run=false" >> "$GITHUB_OUTPUT"
+          elif [[ "$AFFECTED" == "true" && "$EARLIER_PASS" == "true" ]]; then
             echo "Skipping iOS: an earlier run of this pull request passed test-ios with the same iOS inputs."
             echo "run=false" >> "$GITHUB_OUTPUT"
           else
