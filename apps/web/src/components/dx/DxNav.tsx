@@ -8,7 +8,7 @@ import { MARKETING_CTA_LABELS, MARKETING_CTA_POSITIONS, MARKETING_FEATURES, type
 import { usePhone, usePlatform } from "../../lib/usePlatform";
 import { useInstallDialog } from "../install/InstallDialogProvider";
 import { BRAND } from "../../../../desktop/src/shared/brand";
-import { downloadCtaFor } from "./ctas";
+import { CLOUD_SIGNUP_HREF, downloadCtaFor, useAdVisitor } from "./ctas";
 
 /** The DAEX mark and wordmark, at a size that holds its own. */
 export function DxLogo({ className }: { className?: string }) {
@@ -86,13 +86,15 @@ function AnnouncementBar() {
 
 /**
  * The header for the home page and /pricing: the announcement strip, the
- * mark, a Product mega-menu, Pricing and Docs, then Open Web and Download.
+ * mark, a Product mega-menu, Pricing and Docs, then Open Web and Download
+ * (an ad visitor gets one "Start free" sign-up instead of both).
  */
 export function DxNav() {
   const { openInstall, openPhone } = useInstallDialog();
   const stars = useGithubStars();
   const platform = usePlatform();
   const phone = usePhone();
+  const adVisitor = useAdVisitor();
   const location = useLocation();
   const [mega, setMega] = useState(false);
   const [menu, setMenu] = useState(false);
@@ -185,27 +187,41 @@ export function DxNav() {
             <div className="hidden min-[960px]:flex">
               <GithubStars stars={stars} />
             </div>
-            <a
-              href={LINKS.webClient}
-              target="_blank"
-              rel="noreferrer"
-              data-ade-analytics-feature={MARKETING_FEATURES.OPEN_WEB_CLIENT}
-              data-ade-analytics-cta={MARKETING_CTA_LABELS.OPEN_WEB_CLIENT}
-              data-ade-analytics-position={MARKETING_CTA_POSITIONS.NAVBAR}
-              className="hidden h-10 items-center gap-1.5 rounded-full px-3.5 text-[14.5px] font-medium leading-none text-white/85 transition-colors hover:bg-white/[0.06] hover:text-white sm:inline-flex"
-            >
-              <Globe className="h-4 w-4" strokeWidth={2} /> Open Web
-            </a>
-            <button
-              type="button"
-              onClick={download}
-              data-ade-analytics-cta={downloadCtaFor(platform, phone)}
-              data-ade-analytics-position={MARKETING_CTA_POSITIONS.NAVBAR}
-              className="dx-btn dx-btn-violet dx-btn-sm !h-10 !rounded-full !px-4 leading-none"
-            >
-              <Download className="h-4 w-4" strokeWidth={2.2} />
-              {phone ? "Get the app" : "Download"}
-            </button>
+            {!adVisitor && (
+              <a
+                href={LINKS.webClient}
+                target="_blank"
+                rel="noreferrer"
+                data-ade-analytics-feature={MARKETING_FEATURES.OPEN_WEB_CLIENT}
+                data-ade-analytics-cta={MARKETING_CTA_LABELS.OPEN_WEB_CLIENT}
+                data-ade-analytics-position={MARKETING_CTA_POSITIONS.NAVBAR}
+                className="hidden h-10 items-center gap-1.5 rounded-full px-3.5 text-[14.5px] font-medium leading-none text-white/85 transition-colors hover:bg-white/[0.06] hover:text-white sm:inline-flex"
+              >
+                <Globe className="h-4 w-4" strokeWidth={2} /> Open Web
+              </a>
+            )}
+            {adVisitor ? (
+              <a
+                href={CLOUD_SIGNUP_HREF}
+                data-ade-analytics-cta={MARKETING_CTA_LABELS.CLOUD_SIGNUP}
+                data-ade-analytics-position={MARKETING_CTA_POSITIONS.NAVBAR}
+                className="dx-btn dx-btn-violet dx-btn-sm !h-10 !rounded-full !px-4 leading-none"
+              >
+                Start free
+                <ArrowRight className="h-4 w-4" strokeWidth={2.2} />
+              </a>
+            ) : (
+              <button
+                type="button"
+                onClick={download}
+                data-ade-analytics-cta={downloadCtaFor(platform, phone)}
+                data-ade-analytics-position={MARKETING_CTA_POSITIONS.NAVBAR}
+                className="dx-btn dx-btn-violet dx-btn-sm !h-10 !rounded-full !px-4 leading-none"
+              >
+                <Download className="h-4 w-4" strokeWidth={2.2} />
+                {phone ? "Get the app" : "Download"}
+              </button>
+            )}
             <button
               type="button"
               onClick={() => setMenu((v) => !v)}
