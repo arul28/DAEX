@@ -358,7 +358,7 @@ private struct LaneShareGuestPatchView: View {
     guard diff.modified.exists, !diff.modified.text.isEmpty else {
       return LaneShareGuestFilePatch(patch: "", isTruncated: truncated)
     }
-    var rawLines = diff.modified.text.split(separator: "\n", omittingEmptySubsequences: false)
+    var rawLines = diff.modified.text.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline)
     if rawLines.last?.isEmpty == true, rawLines.count > 1 {
       rawLines.removeLast()
     }

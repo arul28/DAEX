@@ -178,6 +178,7 @@ function LaneShareLinkBody({ token, presentation, onClose }: { token: string; pr
     setState({ kind: "loading" });
     setNote("");
     setAsked(null);
+    setBusy(false);
     setProblem(null);
     void window.ade.laneShareGuest.openLink({ token }).then(
       (visit) => {

@@ -31,7 +31,16 @@ export function LaneShareAddPeople({
 }) {
   const [focused, setFocused] = React.useState(false);
   const [active, setActive] = React.useState(0);
-  const open = focused && suggestions.length > 0;
+  const blurTimerRef = React.useRef<ReturnType<typeof setTimeout> | null>(null);
+  const clearBlurTimer = React.useCallback(() => {
+    if (blurTimerRef.current != null) {
+      clearTimeout(blurTimerRef.current);
+      blurTimerRef.current = null;
+    }
+  }, []);
+  React.useEffect(() => clearBlurTimer, [clearBlurTimer]);
+  const blocked = disabled || busy;
+  const open = focused && !blocked && suggestions.length > 0;
   React.useEffect(() => setActive(0), [query]);
   const activeIndex = open ? Math.min(active, suggestions.length - 1) : -1;
   const activeOptionId = activeIndex >= 0 ? `lane-share-sug-${activeIndex}` : undefined;
@@ -53,8 +62,17 @@ export function LaneShareAddPeople({
           role="combobox"
           value={query}
           disabled={disabled && !busy}
-          onFocus={() => setFocused(true)}
-          onBlur={() => setTimeout(() => setFocused(false), 120)}
+          onFocus={() => {
+            clearBlurTimer();
+            setFocused(true);
+          }}
+          onBlur={() => {
+            clearBlurTimer();
+            blurTimerRef.current = setTimeout(() => {
+              blurTimerRef.current = null;
+              setFocused(false);
+            }, 120);
+          }}
           onChange={(event) => onQuery(event.target.value)}
           onKeyDown={(event) => {
             if (open && (event.key === "ArrowDown" || event.key === "ArrowUp")) {
@@ -62,7 +80,7 @@ export function LaneShareAddPeople({
               setActive((index) => (Math.min(index, suggestions.length - 1) + (event.key === "ArrowDown" ? 1 : suggestions.length - 1)) % suggestions.length);
             } else if (event.key === "Enter") {
               event.preventDefault();
-              if (disabled || busy) return;
+              if (blocked) return;
               const chosen = open && query.trim() && activeIndex >= 0 ? suggestions[activeIndex] : null;
               if (chosen && !(chosen.kind === "email" && chosen.email === query.trim())) onPick(chosen);
               else onSubmit();
@@ -73,7 +91,7 @@ export function LaneShareAddPeople({
         <button
           type="button"
           className={cn("kit-btn ade-ls-add-btn", valid && "kit-btn-primary")}
-          disabled={disabled || !typed}
+          disabled={blocked || !typed}
           onClick={onSubmit}
           title={`Invite as ${roleLabel}`}
           data-testid="lane-share-invite"
@@ -89,9 +107,10 @@ export function LaneShareAddPeople({
                 type="button"
                 className="ade-ls-suggest-item"
                 data-active={index === activeIndex || undefined}
+                disabled={blocked}
                 onMouseDown={(event) => event.preventDefault()}
                 onMouseEnter={() => setActive(index)}
-                onClick={() => onPick(item)}
+                onClick={() => { if (!blocked) onPick(item); }}
               >
                 {item.kind === "github" && item.avatarUrl ? (
                   <img className="ade-ls-avatar-img" src={item.avatarUrl} alt="" width={20} height={20} />

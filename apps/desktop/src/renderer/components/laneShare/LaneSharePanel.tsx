@@ -322,6 +322,7 @@ export function LaneSharePanel(props: LaneSharePanelProps) {
   const primaryWarning = isPrimary && (laneShareStartsAgentWork(roleRights) || anyLiveStartsAgentWork);
 
   const invite = async (target: { email: string } | { github: { id: string; login: string } }) => {
+    if (busy != null) return;
     if (atLimit) {
       setLine({ text: `This lane is at its ${LANE_SHARE_MAX_GUESTS}-person limit. Remove someone first.`, tone: "crit" });
       return;
@@ -329,10 +330,10 @@ export function LaneSharePanel(props: LaneSharePanelProps) {
     const rights = forHost(withLaneSharePreset(defaults.rights, laneSharePresetOf(role), defaultModels));
     const who = "email" in target ? target.email : `@${target.github.login}`;
     const high = laneShareRiskLevel(rights).level === "high";
-    if (high && !(await confirmHighRiskShare(who, rights))) return;
     setBusy("invite");
     setLine(null);
     try {
+      if (high && !(await confirmHighRiskShare(who, rights))) return;
       const result = await window.ade.laneShare.create({
         laneId,
         ...("email" in target ? { receiverEmail: target.email } : { receiverGithub: target.github }),

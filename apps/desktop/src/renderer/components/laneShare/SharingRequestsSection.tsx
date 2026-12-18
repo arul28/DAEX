@@ -256,6 +256,7 @@ export function RequestsForYou() {
   const [requests, setRequests] = React.useState<LaneShareGiverRequestView[] | null>(null);
   const [routes, setRoutes] = React.useState<ReadonlyMap<string, readonly OpenProjectBinding[]>>(() => new Map());
   const [primaryRequestIds, setPrimaryRequestIds] = React.useState<ReadonlySet<string>>(() => new Set());
+  const [unresolvedLaneTypeIds, setUnresolvedLaneTypeIds] = React.useState<ReadonlySet<string>>(() => new Set());
   const [listened, setListened] = React.useState<readonly OpenProjectBinding[]>([]);
   const [busy, setBusy] = React.useState<string | null>(null);
   const [line, setLine] = React.useState<{ text: string; tone: "ok" | "crit" | null } | null>(null);
@@ -342,11 +343,13 @@ export function RequestsForYou() {
       unresolvedRequests.push(request);
       for (const target of routedPins) pinsToLookup.set(target.key, target);
     }
+    const shouldLookupLanes = pinsToLookup.size > 0 && typeof window.ade.lanes?.list === "function";
     setRoutes(nextRoutes);
     setPrimaryRequestIds(nextPrimaryIds);
+    setUnresolvedLaneTypeIds(shouldLookupLanes ? new Set(unresolvedRequests.map((entry) => entry.id)) : new Set());
     setListened(fulfilledPins);
     setRequests(sortedRequests);
-    if (pinsToLookup.size > 0 && typeof window.ade.lanes?.list === "function") {
+    if (shouldLookupLanes) {
       const lookupPins = [...pinsToLookup.values()];
       void Promise.allSettled(lookupPins.map((target) => window.ade.lanes.list(undefined, target))).then((laneResults) => {
         if (seq !== loadSeq.current) return;
@@ -367,6 +370,7 @@ export function RequestsForYou() {
             }
           }
         }
+        setUnresolvedLaneTypeIds(new Set());
         if (resolvedPrimaryIds.size !== nextPrimaryIds.size) {
           setPrimaryRequestIds(resolvedPrimaryIds);
         }
@@ -509,6 +513,7 @@ export function RequestsForYou() {
                 request={request}
                 answer={answer}
                 isPrimary={isPrimaryFor(request, answer)}
+                laneTypePending={unresolvedLaneTypeIds.has(request.id)}
                 disabled={busy != null}
                 busy={busy === request.id}
                 onDecide={(approve, targets, role) => { void decide(request, approve, targets, role); }}
@@ -522,10 +527,11 @@ export function RequestsForYou() {
 }
 
 /** One ask: who, for which lane, and its answer on the right. */
-function RequestItem({ request, answer, isPrimary, disabled, busy, onDecide }: {
+function RequestItem({ request, answer, isPrimary, laneTypePending, disabled, busy, onDecide }: {
   request: LaneShareGiverRequestView;
   answer: RequestAnswer;
   isPrimary: boolean;
+  laneTypePending: boolean;
   disabled: boolean;
   busy: boolean;
   onDecide: (approve: boolean, targets: readonly OpenProjectBinding[], role?: LaneShareRole) => void;
@@ -584,7 +590,7 @@ function RequestItem({ request, answer, isPrimary, disabled, busy, onDecide }: {
               className="ade-modern-btn"
               data-tone="primary"
               data-size="sm"
-              disabled={disabled}
+              disabled={disabled || (laneTypePending && giving === "collaborate")}
               onClick={() => onDecide(true, answer.pins, request.kind === "join" ? role : undefined)}
               aria-label={request.kind === "join" ? `Approve ${person.name} as ${laneShareRoleLabel(role)}` : undefined}
             >

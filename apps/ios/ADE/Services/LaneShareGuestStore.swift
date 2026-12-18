@@ -479,6 +479,7 @@ final class LaneShareGuestStore {
     let writeVersion = defaultRightsVersion
     try await directory.setDefaultRights(defaults)
     guard accountEpoch == epoch, defaultRightsVersion == writeVersion else { return }
+    defaultRightsVersion &+= 1
     defaultRights = defaults
   }
 

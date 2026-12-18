@@ -122,6 +122,9 @@ struct LaneShareGuestMoveSheet: View {
     .interactiveDismissDisabled(running)
     .task { await store.refreshMoveStatus() }
     .task(id: loadChatsTaskId) { await loadChats() }
+    .onChange(of: selected(in: packing)?.id) { _, _ in
+      chatId = nil
+    }
     .onChange(of: offer?.moveId, initial: true) { _, _ in
       guard let offer else { return }
       // Sync share-back selection when an incoming offer arrives: keep offered rights,
@@ -462,14 +465,26 @@ struct LaneShareGuestMoveSheet: View {
         }
       }
       .buttonStyle(LaneShareTactileButtonStyle(prominent: true, wide: true))
-      .disabled(selected(in: packing) == nil || chatId == nil)
+      .disabled(!canSendToOwner)
       .listRowBackground(Color.clear)
       .listRowInsets(EdgeInsets())
     }
   }
 
+  private var canSendToOwner: Bool {
+    guard let destination = selected(in: packing),
+          destination.machine.isFocused,
+          let chatId else {
+      return false
+    }
+    return chats.contains(where: { $0.id == chatId })
+  }
+
   private func send() {
-    guard let destination = selected(in: packing), let chatId else { return }
+    guard let destination = selected(in: packing),
+          destination.machine.isFocused,
+          let chatId,
+          chats.contains(where: { $0.id == chatId }) else { return }
     start {
       try await store.startMoveToOwner(destination: destination, sessionId: chatId, sync: syncService)
       ADEHaptics.success()
@@ -480,6 +495,7 @@ struct LaneShareGuestMoveSheet: View {
     guard let destination = selected(in: packing), destination.machine.isFocused else {
       chats = []
       lanes = []
+      chatId = nil
       return
     }
     let sessions: [TerminalSessionSummary]

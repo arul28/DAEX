@@ -242,7 +242,7 @@ export async function readHandoffWorkingTreeSha(args: { worktreePath: string }):
       ],
       env,
     );
-    await gitOut(topLevel, ["rm", "--cached", "-f", "--ignore-unmatch", "-r", "-q", "--", ...ADE_DIR_NAMES], env);
+    await gitOut(topLevel, ["reset", "-q", "HEAD", "--", ...ADE_DIR_NAMES], env);
     return await gitOut(topLevel, ["write-tree"], env);
   } finally {
     removeTempDir(tempDir);
