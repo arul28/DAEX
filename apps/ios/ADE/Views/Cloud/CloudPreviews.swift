@@ -7,7 +7,6 @@ import SwiftUI
 /// - `-adePreviewScreen duo-cloud`: the ADE Cloud page (the dashboard), for
 ///   an iPhone tester: the credits bar split Computers / iPhone, and the
 ///   tester provider pick (Debug and Beta builds only);
-/// - `duo-cloud-plans`: the same page scrolled to the plans and sizes;
 /// - `duo-cloud-upgraded`: the page a moment after a checkout from Free ("You're on Plus");
 /// - `duo-cloud-invite`: the invite card (link, Copy, Share, counts, the code box);
 /// - `duo-cloud-limits`: what agents may do alone;
@@ -19,18 +18,17 @@ import SwiftUI
 ///   cleanup kept (ADE-223), see `idleHeldView`.
 /// - `duo-cloud-mac`: the page with the DAEX Cloud Mac offered and a Mac lane in
 ///   each state (on, waiting for a Mac, stopped, couldn't start, drive lost);
-/// - `duo-cloud-mac-machine`: a stopped Mac's own page; `duo-cloud-mac-plans`:
-///   the plans and sizes with the Mac's line and row.
+/// - `duo-cloud-mac-machine`: a stopped Mac's own page.
 /// - `duo-cloud-no-github`: the page for a Free account whose free credits
 ///   wait on GitHub (the server sends 0 of them): the connect card.
 enum CloudPreviews {
   static let names: Set<String> = [
-    "duo-cloud", "duo-cloud-plans", "duo-cloud-sizes", "duo-cloud-upgraded", "duo-cloud-invite", "duo-cloud-limits", "duo-cloud-computer-limit", "duo-cloud-machine", "duo-providers-cloud", "duo-provider-signin", "duo-cloud-tier-request",
+    "duo-cloud", "duo-cloud-sizes", "duo-cloud-upgraded", "duo-cloud-invite", "duo-cloud-limits", "duo-cloud-computer-limit", "duo-cloud-machine", "duo-providers-cloud", "duo-provider-signin", "duo-cloud-tier-request",
     "duo-cloud-sponsored-consent", "duo-cloud-sponsored-small", "duo-cloud-sponsored-notice", "duo-cloud-sponsored-again", "duo-cloud-sponsored-ad", "duo-cloud-sponsored-pick", "duo-cloud-sponsored-settings", "duo-cloud-sponsored-settings-gpc", "duo-cloud-sponsored-settings-lapsed", "duo-cloud-sponsored-settings-abroad",
     "duo-cloud-sponsored-ad-below", "duo-cloud-sponsored-ad-above-prompt", "duo-cloud-sponsored-ad-inline",
     "duo-cloud-sponsored-ad-question", "duo-cloud-sponsored-ad-midturn",
     "duo-cloud-sponsored-asleep-question", "duo-cloud-sponsored-asleep-approval",
-    "duo-cloud-mac", "duo-cloud-mac-machine", "duo-cloud-mac-plans", "duo-cloud-no-github",
+    "duo-cloud-mac", "duo-cloud-mac-machine", "duo-cloud-no-github",
     "duo-cloud-lane-approval", "duo-cloud-lane-approval-mac", "duo-cloud-lane-approval-iphone",
   ]
 
@@ -214,21 +212,6 @@ enum CloudPreviews {
         .navigationTitle(Brand.cloudName)
         .navigationBarTitleDisplayMode(.inline)
       })
-    case "duo-cloud-plans", "duo-cloud-mac-plans":
-      return AnyView(NavigationStack {
-        ScrollView {
-          VStack(spacing: 16) {
-            if let account = store.account {
-              CloudPlansCard(account: account, tiers: store.tiers)
-              CloudSizesCard(account: account, tiers: store.tiers)
-            }
-          }
-          .padding(16)
-        }
-        .background(ADEColor.pageBackground.ignoresSafeArea())
-        .navigationTitle(Brand.cloudName)
-        .navigationBarTitleDisplayMode(.inline)
-      })
     case "duo-cloud-sizes":
       return AnyView(NavigationStack {
         ScrollView {
@@ -248,7 +231,7 @@ enum CloudPreviews {
   // MARK: Pricing v3 (the ad price)
 
   /// `-adePreviewScreen duo-cloud-v3-<plan>-<state>[-<surface>]`: the DAEX Cloud
-  /// page, the plans and sizes, one computer, or a chat's ads notice, with an
+  /// page, the sizes, one computer, or a chat's ads notice, with an
   /// account state that has `pricing` (the server's catalog at scale 10).
   /// - plan: `free`, `plus`, `pro`, `max`
   /// - state: `on` (US, ads on), `off` (asked region, answered no), `noads`
@@ -256,7 +239,7 @@ enum CloudPreviews {
   ///   `asked` (asked region, notice not seen), and a reason for the awake
   ///   Medium while ads are on: `cli`, `automation`, `outside`, `idle`, `unverified`;
   ///   `adtime`: ads off, yet the awake Medium keeps the ad price (an ad window still open)
-  /// - surface: none (the page), `plans`, `sizes`, `machine`, `notice`
+  /// - surface: none (the page), `sizes`, `machine`, `notice`
   /// - `-mac` anywhere after the state: the DAEX Cloud Mac offered at both
   ///   prices, with a Mac lane in each state (the On one priced by the server);
   ///   `machine` then opens the On Mac.
@@ -456,19 +439,6 @@ enum CloudPreviews {
     )
     let store = CloudPaneStore(syncService: sync, fixtureList: list, limits: limits, signIns: signInsFixture(), now: fixtureNow)
     switch surface {
-    case "plans":
-      return AnyView(NavigationStack {
-        ScrollView {
-          VStack(spacing: 16) {
-            CloudPlansCard(account: account, tiers: store.tiers)
-            CloudSizesCard(account: account, tiers: store.tiers)
-          }
-          .padding(16)
-        }
-        .background(ADEColor.pageBackground.ignoresSafeArea())
-        .navigationTitle(Brand.cloudName)
-        .navigationBarTitleDisplayMode(.inline)
-      })
     case "sizes":
       return AnyView(NavigationStack {
         ScrollView { CloudSizesCard(account: account, tiers: store.tiers).padding(16) }

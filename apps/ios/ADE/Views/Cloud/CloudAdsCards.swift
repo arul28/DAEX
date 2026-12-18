@@ -1,266 +1,7 @@
 import SwiftUI
 
-// The ADE Cloud page's plans card (`CloudDashboardScreen`).
-
-/// The plans side by side: what each includes, the current one on its own
-/// patch of dusk sky with a gold edge. No price, no button and no line on
-/// where to change a plan (App Store 3.1.1/3.1.3): the iPhone app states facts
-/// only. What Small computers and an hour are is said once, under the plans.
-/// Every number is the server catalog's. No disk (Pricing v2).
-struct CloudPlansCard: View {
-  let account: CloudPhoneAccount
-  /// The catalog's sizes: a plan's hours show as time on each.
-  var tiers: [CloudPhoneTier] = []
-  /// A plan that just landed ("You're on Plus"): the gold edge marks the new plan.
-  var newPlanId: String? = nil
-  /// The account server's own read wins over the page's: a yes or no lands there first.
-  @ObservedObject private var accountStore = AccountCloudStore.shared
-
-  private struct Column: Identifiable {
-    let id: String
-    let label: String
-    let facts: CloudPhoneAccount.PlanFacts
-  }
-
-  private var columns: [Column] {
-    guard let plans = account.catalog?.plans else { return [] }
-    var out: [Column] = [
-      Column(id: "free", label: "Free", facts: plans.free),
-      Column(id: "plus", label: "Plus", facts: plans.plus ?? plans.paid),
-    ]
-    if let pro = plans.pro { out.append(Column(id: "pro", label: "Pro", facts: pro)) }
-    if let max = plans.max { out.append(Column(id: "max", label: "Max", facts: max)) }
-    return out
-  }
-
-  var body: some View {
-    ADEKitCard(title: "Plans", symbol: "square.stack.3d.up") {
-      VStack(alignment: .leading, spacing: 12) {
-        // Two plans a row on a phone, all four side by side on an iPad.
-        LazyVGrid(columns: [GridItem(.adaptive(minimum: 140), spacing: 8, alignment: .top)], alignment: .leading, spacing: 8) {
-          ForEach(columns) { column in
-            planColumn(column)
-          }
-        }
-        howItWorks
-      }
-    }
-  }
-
-  /// Where the ad switch reaches this account (`sponsored` is sent), Free's
-  /// Small is unlimited only with sponsored cards on, in the US (`CloudPlans.tsx`).
-  private var freeSmallNeedsCards: Bool {
-    (accountStore.account.map { $0.sponsored } ?? account.sponsored) != nil
-  }
-
-  private var words: CloudBalanceWords { CloudBalanceWords(account) }
-  /// Pricing v3's words, from the phone's own read; nil while it doesn't reach the account.
-  private var adWords: CloudAdPriceWords? { CloudAdPriceWords(accountStore.account ?? account) }
-
-  /// A plan's Small: free on paid plans; on Free, "Free with ads" where ads
-  /// exist under Pricing v3 (today: unlimited with sponsored cards in the US).
-  private func smallFact(_ column: Column) -> String {
-    guard column.id == "free" else { return "Unlimited Small" }
-    if let adWords {
-      if adWords.pricing.ads.available { return "Free Small computers with ads" }
-      // No ads here: Small on Free charges unless the server says it is free for now.
-      return (accountStore.account ?? account).catalog?.freeSmallMilli == 0 ? "Free Small computers" : "Small uses \(words.unit)"
-    }
-    return freeSmallNeedsCards ? "Unlimited Small with cards (US)" : "Unlimited Small"
-  }
-
-  /// The one place for the explanations: what every plan includes.
-  private var howItWorks: some View {
-    VStack(alignment: .leading, spacing: 0) {
-      howRow("infinity", adWords != nil ? "Each lane has its own computer." : (freeSmallNeedsCards ? "Unlimited Small computers on paid plans, and on Free in the US with sponsored cards on and a \(Brand.cloudName) chat opened there each week." : words.smallUnlimitedSentence), adWords != nil ? "A Linux computer your agents work on. \(cloudSmallFairUseSentence)" : "Each lane has its own Linux computer your agents work on. \(cloudSmallFairUseSentence)")
-      Divider().overlay(ADEKit.edge)
-      // Pricing v3: the rates live in Sizes and prices, each plan's hours on its card.
-      howRow("clock", "\(words.title) run the bigger sizes", "and renew every month.\(adWords == nil ? unitLine : "")")
-      Divider().overlay(ADEKit.edge)
-      howRow("desktopcomputer", "Cloud computers", "count every lane's computer, asleep or awake. Free one up and its lane and chats stay.")
-      Divider().overlay(ADEKit.edge)
-      howRow("moon.stars", "Computers sleep on their own", "a few minutes after work stops, so your \(words.unit) only go to real work.")
-      // The ADE Cloud iPhone, only while it is on for the account: it draws
-      // from the credits, with no minutes of its own.
-      if account.phoneOn, adWords == nil {
-        Divider().overlay(ADEKit.edge)
-        howRow("iphone", "The \(Brand.cloudName) iPhone", "uses \(words.phoneRate), for agents to test your app on an iPhone simulator in the cloud.")
-      }
-    }
-    .background(ADEKit.track.opacity(0.45), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-    .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(ADEKit.edge, lineWidth: 0.75))
-  }
-
-  private func howRow(_ symbol: String, _ lead: String, _ rest: String) -> some View {
-    HStack(alignment: .top, spacing: 10) {
-      Image(systemName: symbol)
-        .font(.system(size: 12, weight: .medium))
-        .foregroundStyle(CloudBrandColor.mark)
-        .frame(width: 26, height: 26)
-        .background(CloudBrandColor.violet.opacity(0.14), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-      Text("\(Text(lead).fontWeight(.semibold).foregroundColor(ADEColor.textSecondary)) \(rest)")
-        .font(.system(size: 12))
-        .foregroundStyle(ADEColor.textMuted)
-        .fixedSize(horizontal: false, vertical: true)
-    }
-    .padding(.horizontal, 12)
-    .padding(.vertical, 10)
-  }
-
-  private func planColumn(_ column: Column) -> some View {
-    let current = column.id == account.currentPlanId
-    let isNew = column.id == newPlanId
-    // The plan that starts at the period end: a move down, or Free after a cancel.
-    let next = !current && (account.billing?.nextPlanId == column.id || (account.billing?.cancelAtPeriodEnd == true && column.id == "free"))
-    let shape = RoundedRectangle(cornerRadius: 14, style: .continuous)
-    // An account from before the new plans keeps its old hours and disk until its period ends.
-    // "then …" only when this plan carries on; a waiting move or cancel shows its own "From" column.
-    let staysOn = account.billing?.cancelAtPeriodEnd != true && (account.billing?.nextPlanId ?? column.id) == column.id
-    let end = account.billing?.periodEnd
-    return VStack(alignment: .leading, spacing: 10) {
-      HStack(spacing: 5) {
-        Text(column.label)
-          .font(.system(size: 14, weight: .semibold))
-          .foregroundStyle(current ? CloudBrandColor.skyText : ADEColor.textPrimary)
-        Spacer(minLength: 0)
-        if isNew {
-          planTag("New", gold: true)
-        } else if current {
-          planTag("Your plan", gold: true)
-        } else if next, let end {
-          planTag("From \(cloudDate(end))", gold: false)
-        }
-      }
-      VStack(alignment: .leading, spacing: 0) {
-        if let computers = computerLimit(column) {
-          bigFact("\(computers)", computers == 1 ? "cloud computer" : "cloud computers", current: current)
-        } else if current, let old = oldTermsHours(column), let end {
-          bigFact(words.number(old), staysOn ? "\(words.until(cloudDate(end))), then \(words.number(column.facts.includedMilli))" : words.until(cloudDate(end)), current: current)
-        } else {
-          bigFact(words.number(column.facts.includedMilli), words.perMonth, current: current)
-        }
-      }
-      VStack(alignment: .leading, spacing: 6) {
-        fact("infinity", smallFact(column), current: current)
-        if current, let old = oldTermsHours(column), let end {
-          fact("clock", "\(words.amount(old)) until \(cloudDate(end))\(staysOn ? ", then \(words.number(column.facts.includedMilli))" : "")", current: current)
-        } else {
-          fact("clock", words.planLine(column.facts.includedMilli), current: current)
-        }
-        // Pricing v3: what the month lasts on a Medium, at both prices ("Time on a plan"). The
-        // phone's plan columns are narrow, so the Mac's time stays off this one line (it would
-        // wrap to five); VoiceOver still reads it, and the sizes card's Mac row shows it.
-        if let adWords, let medium = tiers.first(where: { $0.id == "medium" }), let line = adWords.timeOn(column.facts.includedMilli, tier: medium) {
-          fact("hourglass", cloudCapitalized(line), current: current, lines: nil)
-        } else if let offer = account.macOffer, let macLine = CloudMacWords.planLine(offer, includedMilli: column.facts.includedMilli) {
-          // Before Pricing v3: a plan's credits as time on a DAEX Cloud Mac, from the catalog's rate.
-          fact("apple.logo", macLine, current: current)
-        }
-        fact("bolt", extraHoursSold(column) ? "\(words.extra) if on" : "No \(words.extra.lowercased())", current: current, quiet: !extraHoursSold(column))
-      }
-    }
-    .padding(12)
-    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-    .background {
-      if current {
-        CloudSky(moon: false, bank: false)
-      } else {
-        ADEKit.track.opacity(0.35)
-      }
-    }
-    .clipShape(shape)
-    .overlay(shape.strokeBorder(current || isNew ? CloudBrandColor.lamp.opacity(0.7) : ADEKit.edge, lineWidth: isNew ? 1.5 : 0.75))
-    .accessibilityElement(children: .combine)
-    .accessibilityLabel(accessibilityLabel(column, current: current, isNew: isNew))
-  }
-
-  private func planTag(_ text: String, gold: Bool) -> some View {
-    Text(text)
-      .font(.system(size: 10.5, weight: .medium))
-      .foregroundStyle(gold ? CloudBrandColor.lamp : ADEColor.textSecondary)
-      .lineLimit(1)
-      .padding(.horizontal, 7)
-      .frame(height: 19)
-      .background(gold ? CloudBrandColor.lamp.opacity(0.13) : Color.clear, in: Capsule())
-      .overlay(Capsule().strokeBorder(gold ? CloudBrandColor.lamp.opacity(0.45) : ADEKit.edge, lineWidth: 0.75))
-      .fixedSize()
-  }
-
-  private func bigFact(_ value: String, _ unit: String, current: Bool) -> some View {
-    VStack(alignment: .leading, spacing: 0) {
-      Text(value)
-        .font(.system(size: 26, weight: .semibold))
-        .tracking(-0.6)
-        .foregroundStyle(current ? CloudBrandColor.skyText : ADEColor.textPrimary)
-        .lineLimit(1)
-        .minimumScaleFactor(0.6)
-      Text(unit)
-        .font(.system(size: 11.5))
-        .foregroundStyle(current ? CloudBrandColor.skyText2 : ADEColor.textMuted)
-        .lineLimit(2)
-    }
-  }
-
-  private func fact(_ symbol: String, _ text: String, current: Bool, quiet: Bool = false, lines: Int? = 2) -> some View {
-    HStack(spacing: 7) {
-      Image(systemName: symbol)
-        .font(.system(size: 11, weight: .medium))
-        .foregroundStyle(current ? CloudBrandColor.lamp : CloudBrandColor.mark)
-        .frame(width: 14)
-      Text(text)
-        .font(.system(size: 12))
-        .foregroundStyle(current ? CloudBrandColor.skyText2 : (quiet ? ADEColor.textMuted : ADEColor.textSecondary))
-        .lineLimit(lines)
-        .fixedSize(horizontal: false, vertical: true)
-    }
-  }
-
-  /// The paid plan's hours this period when they aren't the table's (old terms), else nil.
-  private func oldTermsHours(_ column: Column) -> Int? {
-    guard account.plan == "paid", account.billing?.notice != "past_due" else { return nil }
-    let included = account.hours.includedMilli
-    return included > 0 && included != column.facts.includedMilli ? included : nil
-  }
-
-  /// The plan's cloud computers.
-  private func computerLimit(_ column: Column) -> Int? { column.facts.computerLimit }
-
-  /// Extra hours are sold on the plan: the catalog's price is set (never
-  /// shown), else every plan but Free, as older servers had it.
-  private func extraHoursSold(_ column: Column) -> Bool {
-    if let cents = column.facts.extraHourCents { return cents > 0 }
-    return column.id != "free"
-  }
-
-  /// The old unit's sentence and the current plan's hours, after "and renew every month."; empty under Pricing v3.
-  private var unitLine: String {
-    words.unitSentence.map { " \($0)\(currentHoursLine.map { " Your plan: \($0)." } ?? "")" } ?? ""
-  }
-
-  /// "100 hours on a Medium · 40 on a Large · 25 on an X-Large": the account's plan's hours.
-  private var currentHoursLine: String? {
-    guard let facts = columns.first(where: { $0.id == account.currentPlanId })?.facts else { return nil }
-    return cloudHoursOnSizes(facts.includedMilli, tiers: tiers)
-  }
-
-  private func accessibilityLabel(_ column: Column, current: Bool, isNew: Bool) -> String {
-    var parts: [String] = []
-    if let computers = computerLimit(column) {
-      parts.append(cloudComputersPhrase(computers))
-      parts.append(adWords != nil ? smallFact(column) : column.id == "free" && freeSmallNeedsCards ? "unlimited Small computers with sponsored cards, in the US, with a \(Brand.cloudName) chat there each week" : "unlimited Small computers")
-      parts.append(words.planSentence(column.facts.includedMilli))
-      parts.append(cloudHoursOnSizes(column.facts.includedMilli, tiers: tiers) ?? "\(words.number(column.facts.includedMilli)) credits a month")
-    } else {
-      parts.append("\(words.number(column.facts.includedMilli)) \(words.perMonth)")
-    }
-    if let offer = account.macOffer, let macLine = CloudMacWords.planLine(offer, includedMilli: column.facts.includedMilli, ad: adWords) {
-      parts.append(macLine)
-    }
-    parts.append(extraHoursSold(column) ? "\(words.extra.lowercased()) if on" : "no \(words.extra.lowercased())")
-    return "\(column.label)\(current ? ", your plan" : "")\(isNew ? ", new" : ""): \(parts.joined(separator: ", "))"
-  }
-
-}
+// The DAEX Cloud page's account switches: sponsored cards, DAEX Free Models
+// and, under Pricing v3, the one Ads switch (`CloudDashboardScreen`).
 
 /// "Sponsored cards" (`CloudPlans.tsx` add-on): the account's answer to the
 /// one-time question, on every device at once. Shown only while the server's
@@ -417,6 +158,7 @@ struct CloudSponsoredCard: View {
 /// picker, which says what Gravity receives before the yes.
 struct CloudFreeModelsCard: View {
   let pageAccount: CloudPhoneAccount?
+  let syncService: SyncService
   @ObservedObject private var accountStore = AccountCloudStore.shared
   @State private var saving = false
   @State private var failure: String?
@@ -448,6 +190,12 @@ struct CloudFreeModelsCard: View {
           .padding(.horizontal, ADEKit.inset)
           .padding(.top, -2)
           .padding(.bottom, failure == nil ? 12 : 4)
+        // Their own daily allowance, apart from the credits. The bar reads it again while it is on screen.
+        if let usage = state.usageInCards {
+          WorkFreeModelsDayBar(usage: usage, syncService: syncService)
+            .padding(.horizontal, ADEKit.inset)
+            .padding(.bottom, 14)
+        }
         if let failure {
           Text(failure)
             .font(.system(size: 12.5))

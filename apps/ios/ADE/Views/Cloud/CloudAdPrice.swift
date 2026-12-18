@@ -486,21 +486,6 @@ struct CloudAdPriceWords: Equatable {
     if pct == 0 { return freePlan ? "Automations use the full price. Small computers are free only in chats with ads." : nil }
     return "Automations use the full price. Chats cost \(pct)% less with ads."
   }
-
-  // MARK: Time on a plan
-
-  /// "up to 62 hours on a Medium with ads · 50 with no ads", or "50 hours on a
-  /// Medium" with ads off, no ads here or a discount of 0. Nil for a size that
-  /// uses no credits.
-  func timeOn(_ milli: Int, tier: CloudPhoneTier) -> String? {
-    guard tier.multiplierMilli > 0 else { return nil }
-    let full = cloudWholeHours(milli, per: tier.multiplierMilli)
-    let ad = tier.adMultiplierMilli.flatMap { $0 > 0 ? cloudWholeHours(milli, per: $0) : nil }
-    if pricing.showsTwoPrices, ads.on, let ad, ad != full {
-      return "up to \(cloudHoursCount(ad)) \(ad == 1 ? "hour" : "hours") on \(tier.withArticle) with ads · \(cloudHoursCount(full)) with no ads"
-    }
-    return "\(cloudHoursCount(full)) \(full == 1 ? "hour" : "hours") on \(tier.withArticle)"
-  }
 }
 
 /// Shown credits from thousandths at a scale: `milli / 1000 x scale`, whole
@@ -508,14 +493,6 @@ struct CloudAdPriceWords: Equatable {
 /// (`cloudHours` at scale 1).
 func cloudCredits(_ milli: Int, scale: Int) -> String {
   cloudHours(max(0, milli) * max(1, scale))
-}
-
-private func cloudWholeHours(_ milli: Int, per rate: Int) -> Int {
-  Int((Double(max(0, milli)) / Double(max(1, rate))).rounded(.down))
-}
-
-private func cloudHoursCount(_ hours: Int) -> String {
-  hours.formatted(.number.locale(Locale(identifier: "en_US")))
 }
 
 extension CloudAdPriceWords {

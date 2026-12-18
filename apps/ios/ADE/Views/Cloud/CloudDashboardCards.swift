@@ -2,10 +2,11 @@ import SwiftUI
 import UIKit
 
 // The ADE Cloud page's cards (`CloudDashboardScreen`), top to bottom: the
-// hero with the ads switch and the notices, lanes and computers, sizes and
-// prices, plans, invite friends, sign-ins and what agents may do. A wide page
-// puts the money (credits, plans, invites) left and the computers right. The
-// plans card is `CloudPlansCard.swift`, the sign-ins card
+// hero (your plan) with the ads switch and the notices, lanes and computers,
+// sizes and prices, invite friends, sign-ins and what agents may do. No other
+// plan is shown: one can't be bought or changed here (App Store 3.1.1). A wide
+// page puts the money (credits, invites) left and the computers right. The
+// switches are `CloudAdsCards.swift`, the sign-ins card
 // `CloudSignInsCard.swift`; the words they share are `CloudPhoneFormat.swift`.
 
 // MARK: - The page
@@ -49,12 +50,6 @@ struct CloudDashboardScreen: View {
     }
   }
 
-  @ViewBuilder private var plansRegion: some View {
-    if let account = store.account, account.catalog != nil {
-      CloudPlansCard(account: account, tiers: store.tiers, newPlanId: moment?.planId)
-    }
-  }
-
   /// The rest that is about the account: today's sponsored switch, DAEX Free Models and invites.
   @ViewBuilder private var moneyRest: some View {
     // Today's sponsored switch, only while Pricing v3 doesn't reach the account (`CloudAdsCard` replaces it).
@@ -62,7 +57,7 @@ struct CloudDashboardScreen: View {
       CloudSponsoredCard(pageAccount: store.account)
     }
     // DAEX Free Models keeps its own switch and words.
-    CloudFreeModelsCard(pageAccount: store.account)
+    CloudFreeModelsCard(pageAccount: store.account, syncService: store.syncService)
     if let referral = store.account?.referral {
       CloudInviteCard(referral: referral, syncService: store.syncService, words: CloudBalanceWords(store.account))
     }
@@ -108,7 +103,6 @@ struct CloudDashboardScreen: View {
               HStack(alignment: .top, spacing: 16) {
                 VStack(alignment: .leading, spacing: 16) {
                   creditsRegion
-                  plansRegion
                   moneyRest
                 }
                 VStack(alignment: .leading, spacing: 16) {
@@ -119,7 +113,6 @@ struct CloudDashboardScreen: View {
             } else {
               creditsRegion
               computersRegion
-              plansRegion
               moneyRest
               machinesRest
             }
@@ -232,8 +225,9 @@ struct CloudPlanMomentCard: View {
 
 // MARK: Hero
 
-/// The top block, on ADE Cloud's dusk sky (in both themes): the logo, the
-/// plan in gold, when it renews, the balance left, and the computers. The
+/// Your plan, on ADE Cloud's dusk sky (in both themes): the logo, the plan in
+/// gold, when it renews, the balance left, what is always free, and the
+/// computers in use. The
 /// numbers are said once on the page; nothing below repeats them. Plain
 /// labels and lines only: every line wraps, so nothing is cut off at a
 /// narrow width or a large text size.
@@ -244,10 +238,6 @@ struct CloudHero: View {
   /// The hero is the whole page: no payment notice below it, so it says a
   /// failed payment itself.
   var showsBillingNotice = false
-  /// The hero is the whole page: the lanes card is absent, so the hero owns
-  /// the computer capacity meter.
-  var showsCapacityMeter = false
-  @Environment(\.dynamicTypeSize) private var dynamicTypeSize
   /// The phone's own account read carries `pricing` (the ad price) for this phone's country.
   @ObservedObject private var accountStore = AccountCloudStore.shared
 
@@ -302,22 +292,18 @@ struct CloudHero: View {
               .fixedSize(horizontal: false, vertical: true)
               .saysPromo(account.referral?.promo?.state == "paid" ? account.referral?.promo?.noticeKey : nil)
           }
+          // The plan's computers stay in view while it waits for GitHub.
+          computersLine(account)
+            .font(.system(size: 13))
         } else {
           balance(account, words: words)
-          // No disk: each size has its own disk maximum, and only one
-          // computer's nearly full disk is ever shown (on its own page).
-          if accountStore.account?.pricing != nil {
-            // Pricing v3, each fact once: the computers header has the count and
-            // Sizes the hours at each size; what happens at zero is one line here.
-            if !account.outOfHours, let line = runOutSentence(account, words: words) {
-              Text(line)
-                .font(.system(size: 12))
-                .foregroundStyle(CloudBrandColor.skyText2)
-                .fixedSize(horizontal: false, vertical: true)
-            }
-          } else {
-            meters(account, words: words)
+          if !account.outOfHours, let line = runOutSentence(account, words: words) {
+            Text(line)
+              .font(.system(size: 12))
+              .foregroundStyle(CloudBrandColor.skyText2)
+              .fixedSize(horizontal: false, vertical: true)
           }
+          planFacts(account)
         }
       }
       .padding(16)
@@ -363,6 +349,34 @@ struct CloudHero: View {
       }
     }
     .accessibilityElement(children: .combine)
+  }
+
+  /// What costs nothing on the plan, then the computers in use: "1 of 2".
+  private func planFacts(_ account: CloudPhoneAccount) -> some View {
+    VStack(alignment: .leading, spacing: 8) {
+      Rectangle().fill(CloudBrandColor.skyText.opacity(0.14)).frame(height: 0.75)
+      Text("Always free: \(cloudAlwaysFree(account))")
+        .foregroundStyle(CloudBrandColor.skyText)
+        .fixedSize(horizontal: false, vertical: true)
+      computersLine(account)
+    }
+    .font(.system(size: 13))
+  }
+
+  /// "Cloud computers  1 of 2": every computer, awake or asleep, against the plan's limit.
+  @ViewBuilder
+  private func computersLine(_ account: CloudPhoneAccount) -> some View {
+    if let computers = account.computers {
+      HStack(alignment: .firstTextBaseline) {
+        Text("Cloud computers")
+        Spacer(minLength: 8)
+        Text(account.computerLimit.map { "\(computers.total) of \($0)" } ?? "\(computers.total)")
+          .fontWeight(.semibold)
+          .foregroundStyle(CloudBrandColor.skyText)
+      }
+      .foregroundStyle(CloudBrandColor.skyText2)
+      .accessibilityElement(children: .combine)
+    }
   }
 
   private enum PeriodTone: Equatable {
@@ -421,7 +435,7 @@ struct CloudHero: View {
 
   private func balance(_ account: CloudPhoneAccount, words: CloudBalanceWords) -> some View {
     let hours = account.hours
-    let notes = cloudHoursNotes(account, now: store.now)
+    let notes = cloudHoursNotes(account)
     return VStack(alignment: .leading, spacing: 8) {
       Text(words.leftTitle)
         .font(.system(size: 12))
@@ -444,29 +458,12 @@ struct CloudHero: View {
           .fixedSize(horizontal: false, vertical: true)
       }
       .accessibilityElement(children: .combine)
-      CloudCreditsBar(account: account)
-      // Every "hours left" counts all the credits the person can spend, the plan's and
-      // invites' (`hoursLeftMilli`), as the sizes list does; the big number stays the plan's own.
-      // Pricing v3 with ads on: the time it lasts on a Medium, at both prices ("Time on a plan").
-      // Ads off or not offered: today's line below.
-      if account.hoursLeftMilli > 0,
-         let adWords = CloudAdPriceWords(account), adWords.pricing.showsTwoPrices, adWords.pricing.ads.on,
-         let medium = store.tiers.first(where: { $0.id == "medium" }),
-         let line = adWords.timeOn(account.hoursLeftMilli, tier: medium) {
-        Text(cloudCapitalized(line) + ".")
-          .font(.system(size: 12.5))
-          .foregroundStyle(CloudBrandColor.skyText)
-          .fixedSize(horizontal: false, vertical: true)
-      } else if account.hoursLeftMilli > 0, let line = words.leftBuys(
-        account.hoursLeftMilli,
-        medium: store.tiers.first { $0.id == "medium" },
-        phoneOn: account.phoneOn
-      ) {
-        Text(line)
-          .font(.system(size: 12.5))
-          .foregroundStyle(CloudBrandColor.skyText)
-          .fixedSize(horizontal: false, vertical: true)
-      }
+      // What is left of the plan. The sizes list has what it buys.
+      ADEKitMeter(
+        fraction: Double(hours.leftMilli) / Double(max(1, hours.includedMilli)),
+        color: CloudBrandColor.violetLight,
+        height: 5
+      )
       // Keep the zero-balance explanation and the safety of running work together.
       let held = account.freeRulesApply && (account.freePlan?.state == "refused" || cloudFreeGithubLine(account) != nil)
       ForEach(notes.filter { $0.tone == .warn }, id: \.self) { note in
@@ -475,14 +472,14 @@ struct CloudHero: View {
           .foregroundStyle(Color(red: 0.988, green: 0.827, blue: 0.302))
           .fixedSize(horizontal: false, vertical: true)
       }
-      // Earned, extra and the pace: plain lines, never pills.
+      // Bonus credits: a plain line, never a pill.
       let facts = notes.filter { $0.tone != .warn }
       if !facts.isEmpty {
         VStack(alignment: .leading, spacing: 3) {
           ForEach(facts, id: \.self) { note in
             Text(note.text)
               .font(.system(size: 12))
-              .foregroundStyle(note.tone == .lamp || note.tone == .on ? CloudBrandColor.lamp : CloudBrandColor.skyText2)
+              .foregroundStyle(CloudBrandColor.lamp)
               .fixedSize(horizontal: false, vertical: true)
           }
         }
@@ -490,225 +487,25 @@ struct CloudHero: View {
         // Paid: the bonus credits line says it.
         .saysPromo(facts.contains { $0.tone == .lamp } && account.referral?.promo?.state == "paid" ? account.referral?.promo?.noticeKey : nil)
       }
-      // DAEX Free Models have their own daily allowance, apart from the credits.
-      // The account store's answer is the newest: the bar reads it again while it is on screen.
-      if let usage = (accountStore.account ?? account).freeModels?.usageInCards {
-        WorkFreeModelsDayBar(
-          usage: usage, syncService: store.syncService, title: "\(Brand.name) Free Models", color: CloudBrandColor.violetLight,
-          text: CloudBrandColor.skyText, secondaryText: CloudBrandColor.skyText2
-        )
-        .padding(.top, 8)
-      }
     }
   }
 
-  /// The lanes card owns capacity unless it is absent or its list is unread.
-  @ViewBuilder
-  private func meters(_ account: CloudPhoneAccount, words: CloudBalanceWords) -> some View {
-    let layout = dynamicTypeSize.isAccessibilitySize
-      ? AnyLayout(VStackLayout(alignment: .leading, spacing: 10))
-      : AnyLayout(HStackLayout(alignment: .top, spacing: 10))
-    layout {
-      if showsCapacityMeter || (store.machines.isEmpty && store.instancesError != nil),
-         let computers = account.computers {
-        // The plan's computer limit, asleep or not.
-        let limit = account.computerLimit
-        CloudMiniMeter(
-          label: "Cloud computers",
-          value: "\(computers.total)",
-          of: limit.map { "of \($0)" },
-          fraction: limit.map { Double(computers.total) / Double(max(1, $0)) },
-          note: "\(computers.awake) awake now"
-        )
-      }
-      // Small shows only when it uses the balance (Free, sponsored cards off);
-      // an unlimited Small is the plan's fact, not a meter.
-      if !account.outOfHours, let small = cloudSmallTierUsingHours(account) {
-        CloudMiniMeter(
-          label: "Small computers",
-          value: small.atPriceNow(cloudPricing()).hoursLeftLabel(account.hoursLeftMilli),
-          of: nil,
-          fraction: nil,
-          note: cloudPricing() != nil
-            ? "Left at this size"
-            : account.sponsored?.smallNeedsLook == true
-            ? "Left at this size. Opening a \(Brand.cloudName) chat in the US makes it unlimited again."
-            : account.sponsored?.smallUsesHoursWithoutCards == true ? "Left at this size. Sponsored cards make it unlimited." : "Left at this size"
-        )
-      }
-      if !account.outOfHours, let past = pastYourPlan(account, words: words) {
-        CloudMiniMeter(label: "When credits run out", value: past.value, of: nil, fraction: nil, note: past.note)
-      }
-    }
-    // The two tiles stand as tall as the taller one.
-    .fixedSize(horizontal: false, vertical: true)
-  }
-
-  /// Pricing v3: what happens when credits run out, as one sentence under
-  /// them. The phone drops the date and, for App
-  /// Store 3.1.1, the extra credits' price and its link; the words are
-  /// otherwise the desktop's.
+  /// What happens when credits run out, only where it isn't the
+  /// plain pause: extra credits are on, or the free plan's credits are held.
+  /// No price and no link (App Store 3.1.1).
   private func runOutSentence(_ account: CloudPhoneAccount, words: CloudBalanceWords) -> String? {
     let lead = "When \(words.unit) run out,"
-    // A Small that uses no credits keeps working (a paid plan's, or Free's with ads).
-    let pause = cloudSmallTierUsingHours(account) == nil
-      ? "\(lead) bigger computers pause until the plan renews. Small keeps working."
-      : "\(lead) cloud computers pause until the plan renews."
     if let extra = account.extraHours, extra.available {
-      guard extra.enabled else { return pause }
+      guard extra.enabled else { return nil }
       let used = extra.usedMilli ?? 0
       return "\(lead) computers keep going on extra \(words.unit), billed after use."
         + (used > 0 ? " \(words.number(used)) extra \(words.unit) this month." : "")
     }
-    guard account.freeRulesApply else { return nil }
-    if freeHoursHeld(account) {
-      let wait = "cloud computers wait until the free plan's check clears."
-      return (account.earnedHours?.leftMilli ?? 0) > 0
-        ? "\(lead) bonus \(words.unit) run them first; then \(wait)"
-        : "\(lead) \(wait)"
-    }
-    return pause
-  }
-
-  /// What happens past the plan's balance: extra on or off, or the free plan
-  /// stopping. No price here (App Store 3.1.1); the desktop shows it.
-  private func pastYourPlan(_ account: CloudPhoneAccount, words: CloudBalanceWords) -> (value: String, note: String)? {
-    if let extra = account.extraHours, extra.available {
-      guard extra.enabled else { return ("Pause", "Bigger computers pause until the plan renews") }
-      let used = extra.usedMilli ?? 0
-      return ("Keep going", used > 0 ? "\(words.amount(used)) extra this month" : "Extra \(words.unit), billed after use")
-    }
-    if account.freeRulesApply {
-      // Held free credits (GitHub check, or refused here) don't come back at the reset: say what clears the hold.
-      if freeHoursHeld(account) {
-        let wait = "cloud computers wait until the free plan's check clears"
-        return ("Pause", (account.earnedHours?.leftMilli ?? 0) > 0 ? "Bonus \(words.unit) run them first; then \(wait)" : "C" + wait.dropFirst())
-      }
-      // Free with sponsored cards off rates Small too: then every computer pauses.
-      return ("Pause", cloudSmallTierUsingHours(account) != nil ? "Cloud computers pause until next month" : "Bigger computers pause until next month")
-    }
-    return nil
-  }
-}
-
-/// Credits on the hero: the whole plan as one bar, the computers' and the
-/// iPhone's use as two segments and what is left as the rest, with a legend
-/// of the three numbers under it. The iPhone shows only while it is on for
-/// the account or used some this period.
-struct CloudCreditsBar: View {
-  let account: CloudPhoneAccount
-
-  private struct Part: Identifiable {
-    let id: String
-    let label: String
-    let milli: Int
-    let color: Color
-  }
-
-  private var parts: [Part] {
-    let hours = account.hours
-    let used = max(0, hours.usedMilli ?? max(0, hours.includedMilli - hours.leftMilli))
-    let phone = min(used, max(0, account.phone?.creditsUsedMilli ?? 0))
-    var parts = [Part(id: "computers", label: "Computers", milli: used - phone, color: CloudBrandColor.violetLight)]
-    if account.phoneOn || phone > 0 {
-      parts.append(Part(id: "iphone", label: "iPhone", milli: phone, color: CloudBrandColor.roseLight))
-    }
-    parts.append(Part(id: "left", label: "Left", milli: max(0, hours.leftMilli), color: Color.white.opacity(0.22)))
-    return parts
-  }
-
-  var body: some View {
-    let parts = parts
-    // The plan, or more when extra credits ran past it.
-    let total = max(1, max(account.hours.includedMilli, parts.reduce(0) { $0 + $1.milli }))
-    // Whole credits that add up to the total; Left keeps the big number's value.
-    let shown = CloudBalanceWords(account).wholeParts(parts.map(\.milli), total: parts.reduce(0) { $0 + $1.milli }, fixed: parts.firstIndex { $0.id == "left" })
-    VStack(alignment: .leading, spacing: 10) {
-      GeometryReader { geo in
-        HStack(spacing: 0) {
-          ForEach(parts) { part in
-            Rectangle()
-              .fill(part.color)
-              .frame(width: geo.size.width * Double(part.milli) / Double(total))
-          }
-        }
-        .frame(width: geo.size.width, alignment: .leading)
-        .background(Color.white.opacity(0.12))
-        .clipShape(Capsule())
-      }
-      .frame(height: 8)
-      .accessibilityHidden(true)
-      HStack(alignment: .top, spacing: 8) {
-        ForEach(Array(parts.enumerated()), id: \.element.id) { index, part in
-          VStack(alignment: .leading, spacing: 2) {
-            HStack(spacing: 5) {
-              Circle().fill(part.color).frame(width: 7, height: 7)
-              Text(part.label)
-                .font(.system(size: 11.5))
-                .foregroundStyle(CloudBrandColor.skyText2)
-                .fixedSize(horizontal: false, vertical: true)
-            }
-            Text(shown[index])
-              .font(.system(size: 15, weight: .medium))
-              .monospacedDigit()
-              .foregroundStyle(CloudBrandColor.skyText)
-              .fixedSize(horizontal: false, vertical: true)
-          }
-          .frame(maxWidth: .infinity, alignment: .leading)
-          .accessibilityElement(children: .ignore)
-          .accessibilityLabel("\(part.label): \(CloudBalanceWords(account).spelled(part.milli))")
-        }
-      }
-    }
-  }
-}
-
-/// The computers and Small on the sky: frosted glass, white text. Every
-/// line wraps; none is cut off.
-struct CloudMiniMeter: View {
-  let label: String
-  let value: String
-  let of: String?
-  /// Nil for a count with nothing to fill toward: the meter's row stays, empty, so the two line up.
-  let fraction: Double?
-  let note: String
-
-  var body: some View {
-    VStack(alignment: .leading, spacing: 5) {
-      Text(label)
-        .font(.system(size: 11.5))
-        .foregroundStyle(CloudBrandColor.skyText2)
-        .fixedSize(horizontal: false, vertical: true)
-      HStack(alignment: .firstTextBaseline, spacing: 4) {
-        Text(value)
-          .font(.system(size: 19, weight: .medium))
-          .foregroundStyle(CloudBrandColor.skyText)
-          .lineLimit(1)
-          .minimumScaleFactor(0.7)
-        if let of {
-          Text(of).font(.system(size: 11.5)).foregroundStyle(CloudBrandColor.skyText2)
-        }
-      }
-      if let fraction {
-        let percentLeft = (1 - min(1, fraction)) * 100
-        ADEKitMeter(
-          fraction: fraction,
-          color: ADEUsagePressure.color(percentLeft: percentLeft, fallback: CloudBrandColor.violetLight)
-        )
-      } else {
-        ADEKitMeter(fraction: 0, color: ADEKit.fill).hidden().accessibilityHidden(true)
-      }
-      Text(note)
-        .font(.system(size: 11))
-        .foregroundStyle(CloudBrandColor.skyText2)
-        .fixedSize(horizontal: false, vertical: true)
-    }
-    .padding(10)
-    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-    .background(.ultraThinMaterial.opacity(0.5), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-    .background(CloudBrandColor.glass, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-    .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(CloudBrandColor.glassEdge, lineWidth: 0.75))
-    .accessibilityElement(children: .combine)
+    guard account.freeRulesApply, freeHoursHeld(account) else { return nil }
+    let wait = "cloud computers wait until the free plan's check clears."
+    return (account.earnedHours?.leftMilli ?? 0) > 0
+      ? "\(lead) bonus \(words.unit) run them first; then \(wait)"
+      : "\(lead) \(wait)"
   }
 }
 
@@ -890,10 +687,7 @@ struct CloudLanesCard: View {
   @ObservedObject private var cloudStore = AccountCloudStore.shared
 
   private var hint: String? {
-    guard let account = store.account, let computers = account.computers else { return nil }
-    let capacity = account.computerLimit.map { "\(computers.total) of \($0) computers" }
-      ?? "\(computers.total) \(computers.total == 1 ? "computer" : "computers")"
-    return "\(capacity) · \(computers.awake) awake"
+    store.account?.computers.map { "\($0.awake) awake" }
   }
 
   var body: some View {
@@ -1096,6 +890,13 @@ struct CloudSizesCard: View {
             ADESettingsHairline()
             phoneRow(adWords, pair: CloudRatePair(fullMilli: rates.milliPerMinute, adMilli: rates.adMilliPerMinute))
           }
+          Text(cloudSmallFairUseSentence)
+            .font(.system(size: 11.5))
+            .foregroundStyle(ADEColor.textMuted)
+            .fixedSize(horizontal: false, vertical: true)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, ADEKit.inset)
+            .padding(.bottom, 12)
         }
       }
     }

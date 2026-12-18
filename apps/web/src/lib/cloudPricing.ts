@@ -22,7 +22,6 @@ import {
   CLOUD_REFERRAL_REWARD_MILLI,
   CLOUD_SMALL_FAIR_USE_SENTENCE,
   CLOUD_SMALL_UNLIMITED_SENTENCE,
-  cloudComputersPhrase,
   type CloudPlanId,
   type CloudTierId,
 } from "../../../account-directory/src/cloud/contract";
@@ -39,7 +38,7 @@ import {
 } from "../../../account-directory/src/cloud/plans";
 import { BRAND } from "../../../desktop/src/shared/brand";
 
-export { CLOUD_SMALL_FAIR_USE_SENTENCE, cloudComputersPhrase };
+export { CLOUD_SMALL_FAIR_USE_SENTENCE };
 /** Pricing v3's scale, rates and ad rounding, from the server's `plans.ts` (`pricingView.ts` builds the page's numbers from them). */
 export { CREDIT_SCALE, MAC_MILLI_PER_MINUTE, PHONE_MILLI_PER_MINUTE_V3, SHOWN_CREDIT_MILLI, adRateMilli, v3FullRateMilli };
 
@@ -69,7 +68,7 @@ export type CloudUnitWords = {
   title: string;
   /** "1 credit", "1,500 credits". */
   count: (value: number) => string;
-  /** "Unlimited Small computers. They never use your credits." */
+  /** "Unlimited Small Linux hours. They never use your credits." */
   smallUnlimited: string;
   /** The offer's two sentences apart, for a headline and its second line. */
   smallUnlimitedParts: readonly [string, string];
@@ -87,7 +86,7 @@ export type CloudUnitWords = {
   extra: string;
 };
 
-/** The offer's first sentence ("Unlimited Small computers.") and the rest. */
+/** The offer's first sentence ("Unlimited Small Linux hours.") and the rest. */
 function splitOffer(sentence: string): readonly [string, string] {
   const at = sentence.indexOf(". ");
   return at < 0 ? [sentence, ""] : [sentence.slice(0, at + 1), sentence.slice(at + 2)];
@@ -114,7 +113,7 @@ function cloudUnitWords(): CloudUnitWords {
 /** The site's unit words. */
 export const UNIT = cloudUnitWords();
 
-/** The offer's first sentence without its period, for a pill or a link: "Unlimited Small computers". */
+/** The offer's first sentence without its period, for a pill or a link: "Unlimited Small Linux hours". */
 export const CLOUD_SMALL_UNLIMITED_SHORT = UNIT.smallUnlimitedParts[0].replace(/\.$/, "");
 
 /** Hours are kept in thousandths of a Medium-hour. */

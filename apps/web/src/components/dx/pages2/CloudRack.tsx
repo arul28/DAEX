@@ -4,7 +4,7 @@ import { FREE_PLAN, PRICING_PLANS, SMALL_SIZE, formatCount } from "../../../lib/
 import { MARKETING_SCREENS } from "../../../lib/marketingAnalytics";
 import { StepCounter, useTrackStep } from "../../../app/pages/product/kit";
 import { AppleMark, LinuxMark } from "../../home/marks";
-import { useRateComparison } from "../CreditRuler";
+import { useRateComparison } from "../rateComparison";
 import { useArrive } from "./parts";
 
 type Machine = {

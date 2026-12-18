@@ -188,7 +188,7 @@ export function formatCloudStatus(value: unknown): string {
       : null;
     const facts = [
       computers,
-      pricing ? null : "unlimited Small computers",
+      pricing ? null : "unlimited Small Linux hours",
       planHours,
       includes.outsideAgents === false ? "no outside agents" : null,
     ].filter(Boolean).join(", ");

@@ -5,7 +5,7 @@ import { LINKS } from "../../lib/links";
 import { ANALYTICS_FEATURE_ATTRIBUTE, MARKETING_FEATURES } from "../../lib/marketingAnalytics";
 import { useDocumentTitle } from "../../lib/useDocumentTitle";
 
-const UPDATED_DATE = "November 30, 2026";
+const UPDATED_DATE = "December 16, 2026";
 
 /** The plain sections of the page, in order. The ads and project-docs cards follow them. */
 const sections: Array<{ title: string; body: string[] }> = [
@@ -106,7 +106,7 @@ export function TermsPage() {
                   </p>
                   <p>DAEX Cloud is for people 18 or older.</p>
                   <p>
-                    “Unlimited Small computers” is subject to fair use. DAEX may limit an account whose use is far
+                    “Unlimited Small Linux hours” is subject to fair use. DAEX may limit an account whose use is far
                     outside normal development work, for example running an always-on service, mining, or automated
                     traffic. DAEX gives notice where possible.
                   </p>

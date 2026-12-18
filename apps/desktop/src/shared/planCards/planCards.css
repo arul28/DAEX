@@ -1,0 +1,46 @@
+/*
+ * The plan cards, shared by the website and the desktop. The host sets --pc-ink, --pc-ink-2, --pc-accent, --pc-free,
+ * --pc-line and --pc-unit (the body text size, which the other sizes follow),
+ * and paints the card itself.
+ */
+.plan-card-box { container: plancards / inline-size; }
+.plan-card-grid {
+  display: grid;
+  grid-template-columns: repeat(var(--pc-cols, 4), minmax(0, 1fr));
+  gap: calc(var(--pc-unit, 14px) * 0.9);
+}
+@container plancards (max-width: 820px) { .plan-card-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+@container plancards (max-width: 460px) { .plan-card-grid { grid-template-columns: minmax(0, 1fr); } }
+
+/* Four shared rows, so the numbers, the free lines and the buttons line up across the cards. */
+.plan-card {
+  position: relative;
+  display: grid;
+  grid-row: span 4;
+  grid-template-rows: subgrid;
+  row-gap: calc(var(--pc-unit, 14px) * 1.15);
+  min-width: 0;
+  padding: calc(var(--pc-unit, 14px) * 1.4);
+  color: var(--pc-ink);
+  font-size: var(--pc-unit, 14px);
+  line-height: 1.4;
+  white-space: nowrap;
+}
+.plan-card p { margin: 0; }
+.plan-card-head { display: flex; align-items: center; gap: 0.5em; min-width: 0; }
+.plan-card-head h3 { margin: 0; font-size: 1.15em; font-weight: 600; letter-spacing: -0.02em; }
+.plan-card-head p { margin-left: auto; font-size: 1.15em; font-weight: 600; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.plan-card-head p span { font-size: 0.78em; font-weight: 400; color: var(--pc-ink-2); }
+.plan-card-credits > p:first-child { display: flex; flex-wrap: wrap; align-items: baseline; column-gap: 0.4em; }
+.plan-card-credits b { font-size: 2.45em; line-height: 1.1; font-weight: 600; letter-spacing: -0.045em; font-variant-numeric: tabular-nums; color: var(--pc-accent); }
+.plan-card-also { padding-top: calc(var(--pc-unit, 14px) * 1.1); border-top: 1px solid var(--pc-line); }
+.plan-card-free { font-weight: 500; color: var(--pc-free); }
+.plan-card .plan-card-note { margin-top: 0.35em; font-size: 0.9em; color: var(--pc-ink-2); }
+.plan-card-action { display: flex; flex-direction: column; justify-content: flex-end; }
+/* Four narrow cards: the number and its label stay on one line, and so does the free line. */
+@container plancards (min-width: 821px) and (max-width: 1140px) {
+  .plan-card { padding-inline: calc(var(--pc-unit, 14px) * 1.2); }
+  .plan-card-credits b { font-size: 2em; }
+  .plan-card-credits > p:first-child { font-size: 0.96em; column-gap: 0.3em; }
+  .plan-card-free { letter-spacing: -0.01em; }
+}
