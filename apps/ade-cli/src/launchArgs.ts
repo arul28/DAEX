@@ -241,12 +241,12 @@ export function readAgentSpawnLineage(
  * The one usage error every launch surface answers an unusable `provider` with:
  * an unknown spelling, or a value that is not even a string.
  */
-function launchProfileUsageError(allowShell: boolean): CliUsageError {
+function launchProfileUsageError(allowShell: boolean, value?: string): CliUsageError {
   const allowed = LAUNCH_PROFILES.filter((profile) => allowShell || profile !== "shell");
   const list = allowed
     .map((profile, index) => (index === allowed.length - 1 ? `or ${profile}` : profile))
     .join(", ");
-  return new CliUsageError(`provider must be one of ${list}.`);
+  return new CliUsageError(`provider must be one of ${list}.${providerHint(value)}`);
 }
 
 /**
@@ -271,7 +271,7 @@ export function requireLaunchProfile(
   const value = raw.trim().toLowerCase();
   if (!value) return null;
   if (!isLaunchProfile(value) || (!allowShell && value === "shell")) {
-    throw launchProfileUsageError(allowShell);
+    throw launchProfileUsageError(allowShell, value);
   }
   return value;
 }
@@ -578,12 +578,22 @@ export function requireChatProvider(raw: unknown): ChatProviderId | null {
   if (typeof raw !== "string") throw chatProviderUsageError();
   const value = raw.trim().toLowerCase();
   if (!value) return null;
-  if (!(CHAT_PROVIDER_IDS as readonly string[]).includes(value)) throw chatProviderUsageError();
+  if (!(CHAT_PROVIDER_IDS as readonly string[]).includes(value)) throw chatProviderUsageError(value);
   return value as ChatProviderId;
 }
 
-function chatProviderUsageError(): CliUsageError {
-  return new CliUsageError(`provider must be one of: ${CHAT_PROVIDER_IDS.join(", ")}.`);
+const PROVIDER_HINTS = new Map<string, ChatProviderId>([
+  ["gemini", "antigravity"], ["google", "antigravity"], ["anthropic", "claude"],
+  ["openai", "codex"], ["xai", "grok"], ["github", "copilot"],
+]);
+
+export function providerHint(value?: string): string {
+  const provider = value && PROVIDER_HINTS.get(value.trim().toLowerCase());
+  return provider ? ` Try --provider ${provider}.` : "";
+}
+
+function chatProviderUsageError(value?: string): CliUsageError {
+  return new CliUsageError(`provider must be one of: ${CHAT_PROVIDER_IDS.join(", ")}.${providerHint(value)}`);
 }
 
 /**

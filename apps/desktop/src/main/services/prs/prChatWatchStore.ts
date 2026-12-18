@@ -280,13 +280,17 @@ export function createPrChatWatchStore(args: { db: AdeDb; projectId: string; log
   const commitPass = (input: {
     watchId: string;
     expectedStartedAt: string;
+    expectedPassSeq: number;
     state: PrWatchState;
     told?: { summary: string; at: string } | null;
     stopReason?: PrWatchStopReason | null;
   }): boolean => {
     const now = nowIso();
     const sets = ["state_json = ?", "updated_at = ?"];
-    const params: SqlValue[] = [JSON.stringify(input.state), now];
+    // Mode changes preserve state. Compare its revision instead of the wall
+    // clock, which can also repeat across two commits in the same millisecond.
+    const state = { ...input.state, passSeq: input.expectedPassSeq + 1 };
+    const params: SqlValue[] = [JSON.stringify(state), now];
     if (input.told) {
       sets.push("last_told_at = ?", "last_told_summary = ?");
       params.push(input.told.at, input.told.summary);
@@ -295,12 +299,11 @@ export function createPrChatWatchStore(args: { db: AdeDb; projectId: string; log
       sets.push("stopped_at = ?", "stop_reason = ?");
       params.push(now, input.stopReason);
     }
-    const before = get(input.watchId);
-    if (!before || before.stoppedAt || before.startedAt !== input.expectedStartedAt) return false;
     return db.runChanged(
       `update pull_request_chat_watches set ${sets.join(", ")}
-        where id = ? and project_id = ? and started_at = ? and stopped_at is null`,
-      [...params, input.watchId, projectId, input.expectedStartedAt],
+        where id = ? and project_id = ? and started_at = ? and stopped_at is null
+          and coalesce(json_extract(case when json_valid(state_json) then state_json end, '$.passSeq'), 0) = ?`,
+      [...params, input.watchId, projectId, input.expectedStartedAt, input.expectedPassSeq],
     ) > 0;
   };
 

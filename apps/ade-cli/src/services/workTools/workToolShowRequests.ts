@@ -75,6 +75,7 @@ const WORK_TOOL_SHOW_SURFACE_LABELS: Record<WorkToolShowSurface, string> = {
   apple: "Apple device in the tools pane",
   "floating-apple": "floating Apple device",
   browser: "browser in the tools pane",
+  terminal: "terminal in the tools pane",
   proof: "proof drawer",
   "mac-desktop": "Mac Desktop in the tools pane",
   "floating-mac-desktop": "floating Mac Desktop",
@@ -269,6 +270,8 @@ export function createWorkToolShowRequests(args: {
       }
       if (disposed) throw new Error("work_tools.show is not available while this runtime shuts down.");
       const request = buildRequest(surface, chatSessionId, trimmedOrNull(record.laneId), false);
+      const terminalId = surface === "terminal" && trimmedOrNull(record.terminalId);
+      if (terminalId) request.terminalId = terminalId;
       const effectiveTimeoutMs = request.targetClientId && args.ackTimeoutMs === undefined
         ? Math.max(ackTimeoutMs, retargetMs + WORK_TOOL_SHOW_RETARGET_POST_WAIT_MS)
         : ackTimeoutMs;

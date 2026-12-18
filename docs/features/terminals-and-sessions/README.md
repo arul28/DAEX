@@ -288,6 +288,17 @@ The URL and password change per server start and are never persisted.
 `config-toml` means "use your own OpenCode configuration": DAEX sets no agent
 or permission policy.
 
+## Showing and closing a terminal
+
+Use `daex terminal show` to open the Work terminal pane. To select one of the
+chat's tabs, use `daex terminal show <id>` or `daex ui show terminal --terminal <id>`.
+The desktop checks ownership on the chat's machine before selecting a tab.
+A hidden pane can return `held` until the person opens the chat.
+
+`daex terminal stop <id>` sends SIGTERM and `daex terminal kill <id>` sends
+SIGKILL. `daex terminal dispose <id>` (also `close`) releases the PTY.
+Use `--machine <name> --project <project>` to target a specific remote checkout.
+
 ## Terminal watch (`daex terminal watch`)
 
 A chat can be woken when a terminal prints something new instead of polling.
