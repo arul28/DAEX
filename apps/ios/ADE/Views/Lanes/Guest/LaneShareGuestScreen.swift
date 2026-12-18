@@ -403,7 +403,6 @@ private struct LaneShareGuestWakeCard: View {
       switch response.outcome {
       case .woken, .awake:
         ADEHaptics.success()
-        store.reconnectActiveLane()
       case .asked:
         ADEHaptics.success()
         toast = ADEToastMessage(text: "Asked \(store.activeOwnerName) to wake computer", kind: .info)

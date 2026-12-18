@@ -593,26 +593,30 @@ export function LaneSharePanel(props: LaneSharePanelProps) {
                 </li>
               );
             })}
-            {shares.map((share) => (
-              <PersonRow
-                key={share.grantId}
-                share={share}
-                now={now}
-                isPrimary={isPrimary}
-                revokePending={revokePending[share.grantId] === true}
-                disabled={blocked || busy != null}
-                busy={busy === `role:${share.grantId}`}
-                role={share.rights ? laneShareRoleOf(laneShareRightsPreset(forHost(share.rights))) : laneShareRoleOf(share.preset)}
-                onRole={(next) => { void changeRole(share, next); }}
-                onCustomize={share.local && isLiveLaneShare(share) ? () => setCustomFor(share.grantId) : null}
-                onResend={share.local && (share.state === "pending" || share.state === "expired") ? () => { void resend(share); } : null}
-                onCopyInvite={share.link && share.state === "pending" ? () => { void copyLaneShareLink(share.link!, "Invite link copied"); } : null}
-                onMove={sessionId && share.state === "active" && share.local && share.rights
-                  ? () => { onClose(); void startLaneShareMove({ pin, share, sessionId }); }
-                  : null}
-                onRemove={isLiveLaneShare(share) ? () => remove(share) : null}
-              />
-            ))}
+            {shares.map((share) => {
+              const sharePreset = share.rights ? laneShareRightsPreset(forHost(share.rights)) : (share.preset ?? null);
+              return (
+                <PersonRow
+                  key={share.grantId}
+                  share={share}
+                  now={now}
+                  isPrimary={isPrimary}
+                  revokePending={revokePending[share.grantId] === true}
+                  disabled={blocked || busy != null}
+                  busy={busy === `role:${share.grantId}`}
+                  preset={sharePreset}
+                  role={laneShareRoleOf(sharePreset)}
+                  onRole={(next) => { void changeRole(share, next); }}
+                  onCustomize={share.local && isLiveLaneShare(share) ? () => setCustomFor(share.grantId) : null}
+                  onResend={share.local && (share.state === "pending" || share.state === "expired") ? () => { void resend(share); } : null}
+                  onCopyInvite={share.link && share.state === "pending" ? () => { void copyLaneShareLink(share.link!, "Invite link copied"); } : null}
+                  onMove={sessionId && share.state === "active" && share.local && share.rights
+                    ? () => { onClose(); void startLaneShareMove({ pin, share, sessionId }); }
+                    : null}
+                  onRemove={isLiveLaneShare(share) ? () => remove(share) : null}
+                />
+              );
+            })}
           </ul>
         </section>
       ) : null}
@@ -684,6 +688,7 @@ function PersonRow({
   share,
   now,
   isPrimary,
+  preset,
   role,
   revokePending,
   disabled,
@@ -698,6 +703,7 @@ function PersonRow({
   share: LaneShareGivenEntry;
   now: number;
   isPrimary: boolean;
+  preset: string | null;
   role: LaneShareRole | "custom";
   revokePending: boolean;
   disabled: boolean;
@@ -740,7 +746,7 @@ function PersonRow({
           busy={busy}
           compact
           isPrimary={isPrimary}
-          onChange={(next) => { if (next !== "custom" && next !== role) onRole(next); }}
+          onChange={(next) => { if (next !== "custom" && laneSharePresetOf(next) !== preset) onRole(next); }}
           onCustomize={onCustomize}
         />
       ) : (

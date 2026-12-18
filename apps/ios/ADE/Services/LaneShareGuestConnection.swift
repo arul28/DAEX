@@ -65,7 +65,7 @@ final class LaneShareGuestConnection {
   private let siteId: String
   private let deviceName: String
   /// Ephemeral in-memory P-256 keypair; never persisted to Keychain.
-  private let ephemeralSigningKey: P256.Signing.PrivateKey
+  private let ephemeralSigningKey: P256.Signing.PrivateKey // gitleaks:allow
 
   private var socket: URLSessionWebSocketTask?
   private var receiveTask: Task<Void, Never>?
@@ -585,12 +585,14 @@ final class LaneShareGuestConnection {
 
   /// Subscribes to a chat's transcript tail and live events. Skips redundant subscribes.
   func subscribeChat(sessionId: String) {
-    guard sessionsById[sessionId] != nil, !chatSubscriptions.contains(sessionId) else { return }
-    chatSubscriptions.insert(sessionId)
-    _ = sendEnvelope(
+    guard state.isConnected, socket != nil,
+          sessionsById[sessionId] != nil,
+          !chatSubscriptions.contains(sessionId) else { return }
+    guard sendEnvelope(
       type: "chat_subscribe",
       payload: ["sessionId": sessionId, "maxBytes": Self.chatSnapshotMaxBytes]
-    )
+    ) else { return }
+    chatSubscriptions.insert(sessionId)
   }
 
   func unsubscribeChat(sessionId: String) {
@@ -610,12 +612,14 @@ final class LaneShareGuestConnection {
 
   /// Subscribes to a CLI or shell session's transcript and live output. Skips redundant subscribes.
   func subscribeTerminal(sessionId: String) {
-    guard sessionsById[sessionId] != nil, !terminalSubscriptions.contains(sessionId) else { return }
-    terminalSubscriptions.insert(sessionId)
-    _ = sendEnvelope(
+    guard state.isConnected, socket != nil,
+          sessionsById[sessionId] != nil,
+          !terminalSubscriptions.contains(sessionId) else { return }
+    guard sendEnvelope(
       type: "terminal_subscribe",
       payload: ["sessionId": sessionId, "maxBytes": Self.terminalSnapshotMaxBytes]
-    )
+    ) else { return }
+    terminalSubscriptions.insert(sessionId)
   }
 
   func unsubscribeTerminal(sessionId: String) {

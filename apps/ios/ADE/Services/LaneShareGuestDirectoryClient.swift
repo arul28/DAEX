@@ -548,21 +548,24 @@ final class LaneShareGuestDirectoryClient {
     if status == 404 {
       let cleanPath = path.split(separator: "?").first.map(String.init) ?? path
       let parts = cleanPath.split(separator: "/").map { String($0).removingPercentEncoding ?? String($0) }
-      let isKnownResourceNotFoundPath: Bool = {
-        guard parts.first == "lane-shares" else { return false }
+      if parts.first == "lane-shares", directoryCode == "not_found" {
         if parts.count >= 2 && parts.count <= 3 && LaneShareValidation.isValidGrantId(parts[1]) {
-          return true
+          return LaneShareGuestDirectoryError(code: "not_found", message: message, directoryCode: directoryCode)
         }
         if parts.count >= 3 && parts.count <= 4 && parts[1] == "links" && LaneShareValidation.isValidLinkToken(parts[2]) {
-          return true
+          return LaneShareGuestDirectoryError(
+            code: "link_not_found",
+            message: "This share link is closed or no longer exists.",
+            directoryCode: directoryCode
+          )
         }
         if parts.count >= 3 && parts.count <= 4 && parts[1] == "requests" && LaneShareValidation.isValidRequestId(parts[2]) {
-          return true
+          return LaneShareGuestDirectoryError(
+            code: "request_not_found",
+            message: rawMessage?.isEmpty == false ? message : "This request is no longer active.",
+            directoryCode: directoryCode
+          )
         }
-        return false
-      }()
-      if isKnownResourceNotFoundPath && directoryCode == "not_found" {
-        return LaneShareGuestDirectoryError(code: "not_found", message: message, directoryCode: directoryCode)
       }
       return LaneShareGuestDirectoryError(
         code: "lane_sharing_unavailable",
@@ -618,7 +621,9 @@ final class LaneShareGuestDirectoryClient {
 
   private func cleanNote(_ value: String?) -> String? {
     guard let value else { return nil }
-    let trimmed = String(value.trimmingCharacters(in: .whitespacesAndNewlines).prefix(280))
+    let trimmed = LaneShareValidation.truncateUTF16(
+      value.trimmingCharacters(in: .whitespacesAndNewlines)
+    ).trimmingCharacters(in: .whitespacesAndNewlines)
     return trimmed.isEmpty ? nil : trimmed
   }
 

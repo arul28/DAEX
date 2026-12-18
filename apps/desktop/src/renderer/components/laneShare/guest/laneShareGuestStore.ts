@@ -157,7 +157,10 @@ function clearForAccountChange(): void {
   outgoingMutationSeq += 1;
   receivedInFlight = null;
   outgoingInFlight = null;
+  withdrawingRequestIds.clear();
+  awaitingApprovedGrants.clear();
   stopOutgoingPoll();
+  stopApprovedGrantRetry();
   receivedFailures = 0;
   for (const live of liveConnections.values()) live.dispose();
   liveConnections.clear();
@@ -307,12 +310,92 @@ export type LaneShareRequestAnswer = {
 
 /** How often waiting asks are read again, only while one waits and the window shows. */
 const OUTGOING_POLL_MS = 15_000;
+/** Retry cadence when an ask transitions to approved before its grant is readable. */
+const APPROVED_GRANT_RETRY_MS = 2_000;
+const MAX_APPROVED_GRANT_RETRIES = 10;
 let outgoingInFlight: Promise<void> | null = null;
 let outgoingTimer: number | null = null;
 /** Bumped on every local outgoing-request mutation so older `myRequests()` snapshots cannot clobber it. */
 let outgoingMutationSeq = 0;
+/** Requests currently being withdrawn so an in-flight `myRequests()` poll cannot flash them back into Waiting. */
+const withdrawingRequestIds = new Set<string>();
+/** Approved asks whose grant was not readable yet on the first read: retried briefly until resolved. */
+const awaitingApprovedGrants = new Map<string, { request: LaneShareRequestView; now: LaneShareRequestView; attempts: number }>();
+let approvedGrantTimer: number | null = null;
 /** Asks a link dialog is watching itself: on answer, the dialog handles it instead of a toast. */
 const dialogWatchedRequests = new Map<string, (answer: LaneShareRequestAnswer) => void>();
+
+function resolveApprovedGrantId(
+  request: Pick<LaneShareRequestView, "laneId" | "repoKey">,
+  now: LaneShareRequestView | null,
+  received: readonly LaneShareReceivedEntry[],
+): string | null {
+  return now?.resultGrantId
+    ?? received.find((entry) => entry.state === "active" && entry.laneId === request.laneId && (request.repoKey == null || entry.repoKey === request.repoKey))?.grantId
+    ?? null;
+}
+
+function stopApprovedGrantRetry(): void {
+  if (approvedGrantTimer === null) return;
+  window.clearTimeout(approvedGrantTimer);
+  approvedGrantTimer = null;
+}
+
+function scheduleApprovedGrantRetry(): void {
+  if (typeof window === "undefined") return;
+  if (awaitingApprovedGrants.size === 0) {
+    stopApprovedGrantRetry();
+    return;
+  }
+  if (approvedGrantTimer !== null) return;
+  const epoch = accountEpoch;
+  approvedGrantTimer = window.setTimeout(() => {
+    approvedGrantTimer = null;
+    if (epoch !== accountEpoch) return;
+    void retryAwaitingApprovedGrants(epoch);
+  }, APPROVED_GRANT_RETRY_MS);
+}
+
+function trackAwaitingApprovedGrant(request: LaneShareRequestView, now: LaneShareRequestView): void {
+  const existing = awaitingApprovedGrants.get(request.id);
+  if (existing) {
+    existing.now = now;
+  } else {
+    awaitingApprovedGrants.set(request.id, { request, now, attempts: 0 });
+  }
+  scheduleApprovedGrantRetry();
+}
+
+async function retryAwaitingApprovedGrants(epoch: number): Promise<void> {
+  if (epoch !== accountEpoch || awaitingApprovedGrants.size === 0) return;
+  const api = bridge();
+  if (!api) return;
+  await loadLaneShareReceived({ force: true });
+  if (epoch !== accountEpoch || awaitingApprovedGrants.size === 0) return;
+  const all = typeof api.myRequests === "function"
+    ? await api.myRequests().catch(() => null)
+    : null;
+  if (epoch !== accountEpoch || awaitingApprovedGrants.size === 0) return;
+  const received = useLaneShareGuestStore.getState().received ?? [];
+  for (const [id, pending] of [...awaitingApprovedGrants.entries()]) {
+    if (!awaitingApprovedGrants.has(id)) continue;
+    const latest = all?.find((candidate) => candidate.id === id) ?? pending.now;
+    const grantId = resolveApprovedGrantId(pending.request, latest, received);
+    if (grantId) {
+      awaitingApprovedGrants.delete(id);
+      const watcher = dialogWatchedRequests.get(id);
+      if (watcher) watcher({ request: pending.request, now: latest, grantId });
+      else toastApproved(pending.request, grantId);
+      continue;
+    }
+    pending.now = latest;
+    pending.attempts += 1;
+    if (pending.attempts >= MAX_APPROVED_GRANT_RETRIES) {
+      awaitingApprovedGrants.delete(id);
+    }
+  }
+  if (epoch === accountEpoch && awaitingApprovedGrants.size > 0) scheduleApprovedGrantRetry();
+}
 
 function onOutgoingVisibility(): void {
   if (typeof document !== "undefined" && document.visibilityState === "visible") void loadLaneShareOutgoing();
@@ -401,7 +484,7 @@ export async function loadLaneShareOutgoing(): Promise<void> {
         return;
       }
       const before = useLaneShareGuestStore.getState().outgoingRequests;
-      const waiting = pendingJoins(all);
+      const waiting = pendingJoins(all).filter((request) => !withdrawingRequestIds.has(request.id));
       const stillWaiting = new Set(waiting.map((request) => request.id));
       const answered = before.filter((request) => !stillWaiting.has(request.id));
       useLaneShareGuestStore.setState({ outgoingRequests: waiting });
@@ -415,21 +498,24 @@ export async function loadLaneShareOutgoing(): Promise<void> {
         const now = all.find((candidate) => candidate.id === request.id) ?? null;
         // Withdrawn (here, or on another device): the person did that themselves.
         if (now?.state === "withdrawn") {
+          if (awaitingApprovedGrants.delete(request.id) && awaitingApprovedGrants.size === 0) stopApprovedGrantRetry();
           dialogWatchedRequests.get(request.id)?.({ request, now, grantId: null });
           continue;
         }
         const grantId = now && now.state !== "approved"
           ? null
-          : now?.resultGrantId
-            ?? received.find((entry) => entry.state === "active" && entry.laneId === request.laneId && (request.repoKey == null || entry.repoKey === request.repoKey))?.grantId
-            ?? null;
+          : resolveApprovedGrantId(request, now, received);
+        if (now?.state === "approved" && !grantId) {
+          // Approved before resultGrantId / received is readable: keep retrying briefly
+          // so either the watching dialog or the approval toast resolves the grant.
+          trackAwaitingApprovedGrant(request, now);
+        }
         const watcher = dialogWatchedRequests.get(request.id);
         if (watcher) {
           watcher({ request, now, grantId });
           continue;
         }
         if (grantId) toastApproved(request, grantId);
-        // Approved with no readable grant yet: the received list shows it; no "no" toast.
         else if (now?.state !== "approved") toastNoLongerPending(request, now);
       }
     } catch (error) {
@@ -456,6 +542,7 @@ export function noteLaneShareOutgoingRequest(request: LaneShareRequestView, expe
 
 /** An ask the dialog saw answered (it opened the lane): no longer waiting, and no toast later. */
 export function forgetLaneShareOutgoingRequest(requestId: string): void {
+  if (awaitingApprovedGrants.delete(requestId) && awaitingApprovedGrants.size === 0) stopApprovedGrantRetry();
   const { outgoingRequests } = useLaneShareGuestStore.getState();
   if (!outgoingRequests.some((request) => request.id === requestId)) return;
   outgoingMutationSeq += 1;
@@ -481,17 +568,26 @@ export async function withdrawOutgoingRequest(requestId: string): Promise<LaneSh
   const before = useLaneShareGuestStore.getState().outgoingRequests;
   const epoch = accountEpoch;
   outgoingMutationSeq += 1;
+  withdrawingRequestIds.add(requestId);
+  if (awaitingApprovedGrants.delete(requestId) && awaitingApprovedGrants.size === 0) stopApprovedGrantRetry();
   useLaneShareGuestStore.setState({ outgoingRequests: before.filter((request) => request.id !== requestId) });
   syncOutgoingPoll();
   try {
     const result = await api.withdrawRequest({ requestId });
     const updated = result?.request ?? null;
-    if (updated?.state === "approved" && epoch === accountEpoch) {
-      await loadLaneShareReceived({ force: true });
+    if (epoch === accountEpoch) {
+      withdrawingRequestIds.delete(requestId);
+      // Bump again after server completion so an in-flight `myRequests()` poll
+      // started between optimistic removal and completion cannot re-insert it.
+      outgoingMutationSeq += 1;
+      if (updated?.state === "approved") {
+        await loadLaneShareReceived({ force: true });
+      }
     }
     return updated;
   } catch (error) {
     if (epoch === accountEpoch) {
+      withdrawingRequestIds.delete(requestId);
       const restored = before.find((request) => request.id === requestId);
       if (restored) noteLaneShareOutgoingRequest(restored, epoch);
     }
@@ -505,9 +601,7 @@ export async function withdrawOutgoingRequestWithToast(requestId: string): Promi
     const updated = await withdrawOutgoingRequest(requestId);
     if (updated?.state === "approved") {
       const received = useLaneShareGuestStore.getState().received ?? [];
-      const grantId = updated.resultGrantId
-        ?? received.find((entry) => entry.state === "active" && entry.laneId === updated.laneId && (updated.repoKey == null || entry.repoKey === updated.repoKey))?.grantId
-        ?? null;
+      const grantId = resolveApprovedGrantId(updated, updated, received);
       if (grantId) toastApproved(updated, grantId);
       else {
         showToast({

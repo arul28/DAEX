@@ -20,6 +20,7 @@ import { logRendererDebugEvent } from "../../lib/debugLog";
 import { formatLaneShareAgo, laneShareProblem } from "./laneShareModel";
 import { forgetLaneShareRequest, laneShareListKey } from "./laneShareStore";
 import { RolePicker } from "./LaneSharePanel";
+import { LaneSharePrimaryWarning } from "./laneShareUi";
 import {
   LaneShareAvatar,
   laneSharePresetOf,
@@ -184,6 +185,34 @@ type RequestAnswer =
   /** Its computer can't be reached: say which, and let a no go through any computer of the owner's. */
   | { kind: "away"; text: string; denyPin: OpenProjectBinding | null };
 
+function storeLaneTypeFor(
+  laneId: string,
+  pins: readonly OpenProjectBinding[],
+  activeBindingKey: string | null,
+  activeLanes: readonly { id: string; laneType?: string | null }[],
+  crossMachineSlices: Readonly<Record<string, { binding?: { key: string } | null; lanes: readonly { id: string; laneType?: string | null }[] }>>,
+): string | null {
+  for (const target of pins) {
+    if (activeBindingKey && target.key === activeBindingKey) {
+      const own = activeLanes.find((lane) => lane.id === laneId);
+      if (own) return own.laneType ?? null;
+    }
+    for (const slice of Object.values(crossMachineSlices)) {
+      if (slice.binding?.key === target.key) {
+        const matched = slice.lanes.find((lane) => lane.id === laneId);
+        if (matched) return matched.laneType ?? null;
+      }
+    }
+  }
+  const fallbackOwn = activeLanes.find((lane) => lane.id === laneId);
+  if (fallbackOwn) return fallbackOwn.laneType ?? null;
+  for (const slice of Object.values(crossMachineSlices)) {
+    const found = slice.lanes.find((lane) => lane.id === laneId);
+    if (found) return found.laneType ?? null;
+  }
+  return null;
+}
+
 /**
  * People asking for a lane of yours (a knock link, an upgrade, a wake), on
  * any computer: the account directory's list. Each is answered through the
@@ -193,6 +222,8 @@ type RequestAnswer =
 export function RequestsForYou() {
   const { boundKey, active, pin } = useBoundRuntimeReady();
   const activePin = active ? pin : null;
+  const activeLanes = useAppStore((s) => s.lanes);
+  const crossMachineLanesByMachineId = useRootAppStore((s) => s.crossMachineLanesByMachineId);
   const thisMachineKey = useThisMachineKey(true);
   const { snapshot } = useRemoteConnectionSnapshot(true);
   const accountList = useAccountProjectList();
@@ -224,6 +255,7 @@ export function RequestsForYou() {
 
   const [requests, setRequests] = React.useState<LaneShareGiverRequestView[] | null>(null);
   const [routes, setRoutes] = React.useState<ReadonlyMap<string, readonly OpenProjectBinding[]>>(() => new Map());
+  const [primaryRequestIds, setPrimaryRequestIds] = React.useState<ReadonlySet<string>>(() => new Set());
   const [listened, setListened] = React.useState<readonly OpenProjectBinding[]>([]);
   const [busy, setBusy] = React.useState<string | null>(null);
   const [line, setLine] = React.useState<{ text: string; tone: "ok" | "crit" | null } | null>(null);
@@ -287,9 +319,54 @@ export function RequestsForYou() {
       list.sort((a, b) => b.score - a.score);
       nextRoutes.set(id, list.map((entry) => entry.pin));
     }
+    const sortedRequests = [...byId.values()].sort((a, b) => b.createdAt - a.createdAt);
+    const nextPrimaryIds = new Set<string>();
+    const rootState = rootAppStoreApi.getState();
+    const pinsToLookup = new Map<string, OpenProjectBinding>();
+    const unresolvedRequests: LaneShareGiverRequestView[] = [];
+    for (const request of sortedRequests) {
+      if (request.kind === "wake") continue;
+      const routedPins = nextRoutes.get(request.id);
+      if (!routedPins || routedPins.length === 0) continue;
+      const knownType = storeLaneTypeFor(
+        request.laneId,
+        routedPins,
+        rootState.projectBinding?.key ?? null,
+        rootState.lanes,
+        rootState.crossMachineLanesByMachineId,
+      );
+      if (knownType != null) {
+        if (knownType === "primary") nextPrimaryIds.add(request.id);
+        continue;
+      }
+      unresolvedRequests.push(request);
+      for (const target of routedPins) pinsToLookup.set(target.key, target);
+    }
+    if (pinsToLookup.size > 0 && typeof window.ade.lanes?.list === "function") {
+      const lookupPins = [...pinsToLookup.values()];
+      const laneResults = await Promise.allSettled(lookupPins.map((target) => window.ade.lanes.list(undefined, target)));
+      if (seq !== loadSeq.current) return;
+      const lanesByPinKey = new Map<string, readonly { id: string; laneType?: string | null }[]>();
+      laneResults.forEach((result, index) => {
+        if (result.status === "fulfilled" && Array.isArray(result.value)) {
+          lanesByPinKey.set(lookupPins[index]!.key, result.value);
+        }
+      });
+      for (const request of unresolvedRequests) {
+        const routedPins = nextRoutes.get(request.id) ?? [];
+        for (const target of routedPins) {
+          const found = lanesByPinKey.get(target.key)?.find((lane) => lane.id === request.laneId);
+          if (found) {
+            if (found.laneType === "primary") nextPrimaryIds.add(request.id);
+            break;
+          }
+        }
+      }
+    }
     setRoutes(nextRoutes);
+    setPrimaryRequestIds(nextPrimaryIds);
     setListened(fulfilledPins);
-    setRequests([...byId.values()].sort((a, b) => b.createdAt - a.createdAt));
+    setRequests(sortedRequests);
   }, []);
 
   React.useEffect(() => {
@@ -402,6 +479,12 @@ export function RequestsForYou() {
     }
   };
 
+  const isPrimaryFor = (request: LaneShareGiverRequestView, answer: RequestAnswer): boolean => {
+    if (primaryRequestIds.has(request.id)) return true;
+    if (answer.kind !== "here") return false;
+    return storeLaneTypeFor(request.laneId, answer.pins, boundKey, activeLanes, crossMachineLanesByMachineId) === "primary";
+  };
+
   if (!requests || requests.length === 0) return null;
   return (
     <ModernSection
@@ -413,16 +496,20 @@ export function RequestsForYou() {
       <div className="ade-modern-stack" data-testid="sharing-requests">
         {line ? <div className="ade-shr-line-note" data-tone={line.tone ?? undefined} role={line.tone === "crit" ? "alert" : "status"}>{line.text}</div> : null}
         <ModernRows>
-          {requests.map((request) => (
-            <RequestItem
-              key={request.id}
-              request={request}
-              answer={answerOf(request)}
-              disabled={busy != null}
-              busy={busy === request.id}
-              onDecide={(approve, targets, role) => { void decide(request, approve, targets, role); }}
-            />
-          ))}
+          {requests.map((request) => {
+            const answer = answerOf(request);
+            return (
+              <RequestItem
+                key={request.id}
+                request={request}
+                answer={answer}
+                isPrimary={isPrimaryFor(request, answer)}
+                disabled={busy != null}
+                busy={busy === request.id}
+                onDecide={(approve, targets, role) => { void decide(request, approve, targets, role); }}
+              />
+            );
+          })}
         </ModernRows>
       </div>
     </ModernSection>
@@ -430,9 +517,10 @@ export function RequestsForYou() {
 }
 
 /** One ask: who, for which lane, and its answer on the right. */
-function RequestItem({ request, answer, disabled, busy, onDecide }: {
+function RequestItem({ request, answer, isPrimary, disabled, busy, onDecide }: {
   request: LaneShareGiverRequestView;
   answer: RequestAnswer;
+  isPrimary: boolean;
   disabled: boolean;
   busy: boolean;
   onDecide: (approve: boolean, targets: readonly OpenProjectBinding[], role?: LaneShareRole) => void;
@@ -470,14 +558,18 @@ function RequestItem({ request, answer, disabled, busy, onDecide }: {
         />
         {request.note ? <q className="ade-shr-note" title={request.note}>{request.note}</q> : null}
         {giving === "collaborate" && answer.kind === "here" ? (
-          <span className="ade-shr-caution">Collaborate lets them run agent turns and start chats.</span>
+          isPrimary ? (
+            <LaneSharePrimaryWarning />
+          ) : (
+            <span className="ade-shr-caution">Collaborate lets them run agent turns and start chats.</span>
+          )
         ) : null}
       </div>
       <div className="ade-shr-end ade-shr-req-actions">
         {answer.kind === "here" ? (
           <>
             {request.kind === "join" ? (
-              <RolePicker value={role} onChange={(next) => { if (next !== "custom") setRole(next); }} disabled={disabled} compact />
+              <RolePicker value={role} onChange={(next) => { if (next !== "custom") setRole(next); }} disabled={disabled} compact isPrimary={isPrimary} />
             ) : null}
             <button type="button" className="ade-modern-btn ade-shr-quiet" data-variant="ghost" data-size="sm" disabled={disabled} onClick={() => onDecide(false, answer.pins)}>
               Deny

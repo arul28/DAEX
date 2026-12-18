@@ -373,6 +373,10 @@ struct LaneShareGuestInfoSheet: View {
                   .padding(.horizontal, 12)
                   .padding(.vertical, 10)
                   .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(ADEColor.textPrimary.opacity(0.05)))
+                  .onChange(of: askNote) { _, next in
+                    let capped = LaneShareValidation.truncateUTF16(next)
+                    if capped != next { askNote = capped }
+                  }
                 Button {
                   Task { await askForMore() }
                 } label: {
@@ -545,7 +549,9 @@ struct LaneShareGuestInfoSheet: View {
     asking = true
     defer { asking = false }
     do {
-      let note = askNote.trimmingCharacters(in: .whitespacesAndNewlines)
+      let note = LaneShareValidation.truncateUTF16(
+        askNote.trimmingCharacters(in: .whitespacesAndNewlines)
+      ).trimmingCharacters(in: .whitespacesAndNewlines)
       try await store.requestUpgrade(role: askRole, note: note.isEmpty ? nil : note)
       ADEHaptics.success()
       askNote = ""
@@ -562,7 +568,6 @@ struct LaneShareGuestInfoSheet: View {
     do {
       let response = try await store.requestWake()
       message = response.message
-      if response.outcome == .woken || response.outcome == .awake { store.reconnectActiveLane() }
     } catch {
       message = laneShareGuestProblemFromError(error).message
     }

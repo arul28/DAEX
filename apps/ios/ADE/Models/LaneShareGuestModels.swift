@@ -56,6 +56,23 @@ enum LaneShareValidation {
     return trimmed.dropFirst(4).allSatisfy { ($0 >= "0" && $0 <= "9") || ($0 >= "a" && $0 <= "f") }
   }
 
+  /// Directory note limit (`LANE_SHARE_REQUEST_NOTE_MAX`, measured in UTF-16 code units like JS `.length`).
+  static let maxRequestNoteUTF16 = 280
+
+  /// Truncates `text` to at most `maxUnits` UTF-16 code units without splitting an extended grapheme cluster.
+  static func truncateUTF16(_ text: String, maxUnits: Int = maxRequestNoteUTF16) -> String {
+    guard text.utf16.count > maxUnits else { return text }
+    var out = ""
+    var units = 0
+    for ch in text {
+      let chUnits = ch.utf16.count
+      if units + chUnits > maxUnits { break }
+      out.append(ch)
+      units += chUnits
+    }
+    return out
+  }
+
   private static func isBase64UrlChar(_ ch: Character) -> Bool {
     (ch >= "A" && ch <= "Z") || (ch >= "a" && ch <= "z") || (ch >= "0" && ch <= "9") || ch == "-" || ch == "_"
   }
@@ -912,6 +929,19 @@ func laneShareGuestProblem(code: String?, fallbackMessage: String) -> LaneShareG
   }
   if let code, let text = laneShareErrorText(code: code) {
     return LaneShareGuestProblem(code: code, message: text)
+  }
+  if code == "link_not_found" {
+    return LaneShareGuestProblem(
+      code: "link_not_found",
+      message: "This share link is closed or no longer exists."
+    )
+  }
+  if code == "request_not_found" {
+    let clean = fallbackMessage.trimmingCharacters(in: .whitespacesAndNewlines)
+    return LaneShareGuestProblem(
+      code: "request_not_found",
+      message: clean.isEmpty ? "This request is no longer active." : clean
+    )
   }
   if code == "not_found" {
     return LaneShareGuestProblem(

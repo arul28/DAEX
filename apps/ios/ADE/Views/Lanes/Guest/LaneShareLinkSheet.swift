@@ -424,7 +424,8 @@ struct LaneShareLinkSheet: View {
           )
           .animation(.easeOut(duration: 0.15), value: noteFocused)
           .onChange(of: note) { _, next in
-            if next.count > 280 { note = String(next.prefix(280)) }
+            let capped = LaneShareValidation.truncateUTF16(next)
+            if capped != next { note = capped }
           }
         if let email = AccountService.shared.identity?.email?.nonEmpty {
           Text("Asking as \(email)")
@@ -626,7 +627,9 @@ struct LaneShareLinkSheet: View {
     errorText = nil
     defer { if gen == presentationGeneration { busy = false } }
     do {
-      let trimmed = note.trimmingCharacters(in: .whitespacesAndNewlines)
+      let trimmed = LaneShareValidation.truncateUTF16(
+        note.trimmingCharacters(in: .whitespacesAndNewlines)
+      ).trimmingCharacters(in: .whitespacesAndNewlines)
       let result = try await store.joinLink(token: token, note: trimmed.isEmpty ? nil : trimmed)
       guard gen == presentationGeneration, item.id == expectedId else { return }
       switch result {
@@ -755,38 +758,49 @@ struct LaneShareLinkSheet: View {
       guard !Task.isCancelled, gen == presentationGeneration, item.id == expectedId else { return }
       if let grantId = visit.grantId {
         await store.refreshAll(force: true)
-        guard gen == presentationGeneration, item.id == expectedId else { return }
+        guard !Task.isCancelled, gen == presentationGeneration, item.id == expectedId else { return }
         store.dismissApprovedBanner()
         enter(grantId)
         return
       }
       if let current = visit.request {
+        if current.id != request.id {
+          await store.refreshAll(force: true)
+          guard !Task.isCancelled, gen == presentationGeneration, item.id == expectedId else { return }
+          if current.state == "approved", let grantId = current.resultGrantId {
+            store.dismissApprovedBanner()
+            enter(grantId)
+          } else {
+            phase = resolvedPhase(for: visit)
+          }
+          return
+        }
         switch current.state {
         case "approved":
           if let grantId = current.resultGrantId {
             await store.refreshAll(force: true)
-            guard gen == presentationGeneration, item.id == expectedId else { return }
+            guard !Task.isCancelled, gen == presentationGeneration, item.id == expectedId else { return }
             store.dismissApprovedBanner()
             enter(grantId)
             return
           }
         case "denied":
           await store.refreshAll(force: true)
-          guard gen == presentationGeneration, item.id == expectedId else { return }
+          guard !Task.isCancelled, gen == presentationGeneration, item.id == expectedId else { return }
           phase = .failed(LaneShareGuestProblem(code: "denied", message: "\(firstName(current.ownerDisplayName)) declined for now. You can ask again tomorrow."))
           return
         case "expired", "withdrawn":
           await store.refreshAll(force: true)
-          guard gen == presentationGeneration, item.id == expectedId else { return }
+          guard !Task.isCancelled, gen == presentationGeneration, item.id == expectedId else { return }
           phase = .failed(LaneShareGuestProblem(code: current.state, message: "This request is no longer active."))
           return
         default:
           continue
         }
-      } else if visit.state != "open" {
+      } else {
         await store.refreshAll(force: true)
-        guard gen == presentationGeneration, item.id == expectedId else { return }
-        phase = .closed(visit)
+        guard !Task.isCancelled, gen == presentationGeneration, item.id == expectedId else { return }
+        phase = resolvedPhase(for: visit)
         return
       }
     }

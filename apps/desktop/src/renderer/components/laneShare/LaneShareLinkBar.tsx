@@ -118,9 +118,10 @@ export function LaneShareLinkBar({
     if (url && await copyLaneShareLink(url, "New link copied. Previous link revoked.")) flashCopied();
   };
   const turnOff = async () => {
-    if (!knock) return;
+    if (!knock || !links) return;
     const done = await run(() => window.ade.laneShare.revokeLink({ linkId: knock.id }, requirePin(pin, NO_PIN)));
     if (done) {
+      onLinks({ ...links, knock: null });
       await reload().catch(() => undefined);
       showToast({ tone: "success", title: "Link disabled." });
     }

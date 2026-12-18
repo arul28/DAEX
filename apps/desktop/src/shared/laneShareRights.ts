@@ -360,9 +360,16 @@ export function laneShareRiskSummary(
   level: LaneShareRiskLevel = laneShareRiskLevel(rights).level,
 ): string {
   if (level === "low") {
-    return rights.speak.comment || rights.speak.drafts
-      ? "Comments and drafts only. Nothing they do starts a turn."
-      : "Read-only access. Nothing they do starts a turn.";
+    if (rights.speak.comment && rights.speak.drafts) {
+      return "Comments and drafts only. Nothing they do starts a turn.";
+    }
+    if (rights.speak.comment) {
+      return "Comments only. Nothing they do starts a turn.";
+    }
+    if (rights.speak.drafts) {
+      return "Drafts only. Nothing they do starts a turn.";
+    }
+    return "Read-only access. Nothing they do starts a turn.";
   }
   if (level === "medium") {
     if (rights.speak.send || rights.speak.steer || rights.run.startChats) {
@@ -373,7 +380,20 @@ export function laneShareRiskSummary(
     if (rights.speak.interruptAnyTurn) return "Can stop or steer active turns in this lane.";
     if (rights.decide.questions) return "Can answer agent questions in this lane.";
     if (rights.see.historyBeforeShare) return "Can read lane history from before the share.";
-    return "Can read additional lane tools and data.";
+    const hasActiveToolReads = LANE_SHARE_TOOL_DOMAINS.some(
+      (domain) => domain !== "terminal" && rights.tools[domain] && LANE_SHARE_TOOL_READS[domain].length > 0,
+    );
+    if (hasActiveToolReads) return "Can read additional lane tools and data.";
+    const inactiveToolSwitches = LANE_SHARE_TOOL_DOMAINS.filter(
+      (domain) => domain !== "terminal" && rights.tools[domain] && LANE_SHARE_TOOL_READS[domain].length === 0,
+    );
+    if (inactiveToolSwitches.length === 1) {
+      return `The ${TOOL_LABELS[inactiveToolSwitches[0]!]} switch is on. It gives no access yet.`;
+    }
+    if (inactiveToolSwitches.length > 1) {
+      return "Tool switches are on, but they give no access yet.";
+    }
+    return "Medium-risk access configured.";
   }
   if (rights.run.typeInCliSessions || rights.run.startCliSessions || rights.tools.terminal) {
     return "Can run shell/CLI commands or tools on your computer.";

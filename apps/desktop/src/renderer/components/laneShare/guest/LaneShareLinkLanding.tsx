@@ -113,7 +113,7 @@ export function LaneShareLinkDialog({
         material="none"
         panelClassName="ade-lsl-card"
         bodyPadding={false}
-        scrollBody={false}
+        scrollBody={true}
         container={portalContainer}
         testId="lane-share-link-landing"
       >
@@ -164,6 +164,13 @@ function LaneShareLinkBody({ token, presentation, onClose }: { token: string; pr
   const [problem, setProblem] = React.useState<LaneShareGuestProblem | null>(null);
   /** Over the workspace, a jump adds a history entry (Back returns to it); as a page it replaces the link. */
   const replace = presentation === "page";
+  const mountedRef = React.useRef(true);
+  const tokenRef = React.useRef(token);
+  tokenRef.current = token;
+  React.useEffect(() => {
+    mountedRef.current = true;
+    return () => { mountedRef.current = false; };
+  }, []);
 
   React.useEffect(() => {
     let live = true;
@@ -189,6 +196,7 @@ function LaneShareLinkBody({ token, presentation, onClose }: { token: string; pr
   const askedId = asked?.id ?? null;
 
   const openGrant = React.useCallback((grantId: string, options: { skipReload?: boolean } = {}) => {
+    if (!mountedRef.current) return;
     if (askedId) forgetLaneShareOutgoingRequest(askedId);
     openLaneShareTab(grantId);
     if (!options.skipReload) void loadLaneShareReceived({ force: true });
@@ -295,48 +303,57 @@ function LaneShareLinkBody({ token, presentation, onClose }: { token: string; pr
   const join = async () => {
     if (busy) return;
     const epoch = currentLaneShareAccountEpoch();
+    const joinToken = token;
     setBusy(true);
     setProblem(null);
     try {
-      const result = await window.ade.laneShareGuest.joinLink({ token, note: note.trim() || null });
+      const result = await window.ade.laneShareGuest.joinLink({ token: joinToken, note: note.trim() || null });
       if (epoch !== currentLaneShareAccountEpoch()) return;
+      const stillHere = mountedRef.current && tokenRef.current === joinToken;
       if (result.outcome === "requested") {
-        setAsked(result.request);
         noteLaneShareOutgoingRequest(result.request, epoch);
-      } else if (result.outcome === "joined") openGrant(result.grant.grantId);
-      else openGrant(result.grantId);
+        if (stillHere) setAsked(result.request);
+      } else {
+        const grantId = result.outcome === "joined" ? result.grant.grantId : result.grantId;
+        if (stillHere) openGrant(grantId);
+        else void loadLaneShareReceived({ force: true });
+      }
     } catch (error) {
-      if (epoch === currentLaneShareAccountEpoch()) setProblem(laneShareGuestProblem(error));
+      if (mountedRef.current && tokenRef.current === joinToken && epoch === currentLaneShareAccountEpoch()) {
+        setProblem(laneShareGuestProblem(error));
+      }
     } finally {
-      setBusy(false);
+      if (mountedRef.current && tokenRef.current === joinToken) setBusy(false);
     }
   };
 
   const withdraw = async () => {
     if (!asked) return;
+    const withdrawToken = token;
     setBusy(true);
     try {
       const updated = await withdrawOutgoingRequest(asked.id);
-      setAsked(null);
+      const stillHere = mountedRef.current && tokenRef.current === withdrawToken;
+      if (stillHere) setAsked(null);
       if (updated?.state === "approved") {
         const received = useLaneShareGuestStore.getState().received ?? [];
         const grantId = updated.resultGrantId
           ?? received.find((entry) => entry.state === "active" && entry.laneId === updated.laneId && (updated.repoKey == null || entry.repoKey === updated.repoKey))?.grantId
           ?? null;
-        if (grantId) {
+        if (grantId && stillHere) {
           openGrant(grantId, { skipReload: true });
           return;
         }
         showToast({ tone: "info", title: "Already approved", message: "The owner approved this request before it could be withdrawn.", report: false });
       } else if (updated && updated.state !== "withdrawn") {
-        setProblem({ code: updated.state, message: updated.state === "denied" ? "The owner already denied this request." : "This request is no longer pending." });
+        if (stillHere) setProblem({ code: updated.state, message: updated.state === "denied" ? "The owner already denied this request." : "This request is no longer pending." });
       } else {
         showToast({ tone: "info", title: "Request withdrawn", report: false });
       }
     } catch (error) {
-      setProblem(laneShareGuestProblem(error));
+      if (mountedRef.current && tokenRef.current === withdrawToken) setProblem(laneShareGuestProblem(error));
     } finally {
-      setBusy(false);
+      if (mountedRef.current && tokenRef.current === withdrawToken) setBusy(false);
     }
   };
 

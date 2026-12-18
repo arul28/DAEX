@@ -179,6 +179,7 @@ final class LaneShareGuestStore {
   @ObservationIgnored var accountEpoch: UInt64 = 0
   @ObservationIgnored private var hostEndedGrants: Set<String> = []
   @ObservationIgnored private var seenOutgoingPendingJoinRequests: [String: LaneShareOutgoingRequest] = [:]
+  @ObservationIgnored private var carriedApprovedJoinRequestIds: Set<String> = []
   @ObservationIgnored private var knownActiveGrantIds: Set<String> = []
   @ObservationIgnored private var hasLoadedOnce = false
   @ObservationIgnored private var lastTerminalAppendCapBytes = 512 * 1024
@@ -225,6 +226,7 @@ final class LaneShareGuestStore {
     approvedBanner = nil
     hostEndedGrants.removeAll()
     seenOutgoingPendingJoinRequests.removeAll()
+    carriedApprovedJoinRequestIds.removeAll()
     knownActiveGrantIds.removeAll()
     hasLoadedOnce = false
   }
@@ -340,22 +342,63 @@ final class LaneShareGuestStore {
         self.lastRefreshedAt = Date()
       }
 
-      let currentActiveIds = Set(self.activeShares.map(\.grantId))
-      let currentPendingJoins = Dictionary(
+      var currentActiveIds = Set(self.activeShares.map(\.grantId))
+      var nextPendingJoins = Dictionary(
         uniqueKeysWithValues: self.pendingOutgoingRequests
           .filter { $0.kind == "join" }
           .map { ($0.id, $0) }
       )
 
       if hadLoadedBefore {
-        self.detectApprovedRequestBanner(
+        var matchedRequestId = self.detectApprovedRequestBanner(
           previousPendingJoinRequests: previousPendingJoinRequests,
           previousActiveGrantIds: previousActiveGrantIds,
           currentActiveIds: currentActiveIds
         )
+        var unmatchedApproved = self.unmatchedApprovedJoinRequests(
+          previousPendingJoinRequests: previousPendingJoinRequests,
+          currentActiveIds: currentActiveIds,
+          matchedRequestId: matchedRequestId
+        )
+        // If an outgoing join request transitioned to `approved` between the concurrent
+        // `listReceived` and `listOutgoingRequests` reads, its grant may not be in
+        // `received` yet. Re-fetch `received` once immediately and keep any still-unseen
+        // approved request tracked across one more refresh so the banner still fires.
+        if matchedRequestId == nil, !unmatchedApproved.isEmpty {
+          if case .success(let freshReceived) = await self.captureResult({ try await self.directory.listReceived() }),
+             self.accountEpoch == epoch {
+            let adjusted = self.applyingHostEnded(freshReceived.shares, fromDirectory: true)
+            self.received = adjusted
+            self.pendingInvitesUnavailable = freshReceived.pendingInvitesUnavailable
+            if let activeId = self.activeGrantId,
+               let updated = adjusted.first(where: { $0.grantId == activeId }) {
+              self.activeEntry = updated
+            }
+            currentActiveIds = Set(self.activeShares.map(\.grantId))
+            matchedRequestId = self.detectApprovedRequestBanner(
+              previousPendingJoinRequests: previousPendingJoinRequests,
+              previousActiveGrantIds: previousActiveGrantIds,
+              currentActiveIds: currentActiveIds
+            )
+            unmatchedApproved = self.unmatchedApprovedJoinRequests(
+              previousPendingJoinRequests: previousPendingJoinRequests,
+              currentActiveIds: currentActiveIds,
+              matchedRequestId: matchedRequestId
+            )
+          }
+          guard self.accountEpoch == epoch else { return }
+        }
+        var keptCarriedIds: Set<String> = []
+        for req in unmatchedApproved {
+          if self.carriedApprovedJoinRequestIds.insert(req.id).inserted {
+            nextPendingJoins[req.id] = req
+            keptCarriedIds.insert(req.id)
+          }
+        }
+        self.carriedApprovedJoinRequestIds = keptCarriedIds
       }
 
-      self.seenOutgoingPendingJoinRequests = currentPendingJoins
+      self.seenOutgoingPendingJoinRequests = nextPendingJoins
       self.knownActiveGrantIds = currentActiveIds
       self.hasLoadedOnce = true
     }
@@ -374,6 +417,17 @@ final class LaneShareGuestStore {
       pendingInvitesUnavailable = result.pendingInvitesUnavailable
       if let activeId = activeGrantId, let updated = received.first(where: { $0.grantId == activeId }) {
         activeEntry = updated
+      }
+      if hasLoadedOnce, !carriedApprovedJoinRequestIds.isEmpty {
+        let carriedRequests = seenOutgoingPendingJoinRequests.filter { carriedApprovedJoinRequestIds.contains($0.key) }
+        if let matchedId = detectApprovedRequestBanner(
+          previousPendingJoinRequests: carriedRequests,
+          previousActiveGrantIds: knownActiveGrantIds,
+          currentActiveIds: Set(activeShares.map(\.grantId))
+        ) {
+          seenOutgoingPendingJoinRequests.removeValue(forKey: matchedId)
+          carriedApprovedJoinRequestIds.remove(matchedId)
+        }
       }
       if force { lastRefreshedAt = Date() }
       problem = nil
@@ -793,12 +847,13 @@ final class LaneShareGuestStore {
     }
   }
 
+  @discardableResult
   private func detectApprovedRequestBanner(
     previousPendingJoinRequests: [String: LaneShareOutgoingRequest],
     previousActiveGrantIds: Set<String>,
     currentActiveIds: Set<String>
-  ) {
-    guard !previousPendingJoinRequests.isEmpty else { return }
+  ) -> String? {
+    guard !previousPendingJoinRequests.isEmpty else { return nil }
     // Case 1: An outgoing join request explicitly transitioned to `approved` with `resultGrantId`.
     if let approved = outgoingRequests.first(where: {
       $0.kind == "join"
@@ -812,18 +867,18 @@ final class LaneShareGuestStore {
         giverLabel: approved.ownerDisplayName,
         requestId: approved.id
       )
-      return
+      return approved.id
     }
     // Case 2: A previously pending join request disappeared (not denied/withdrawn/expired)
     // AND a newly active share appeared matching that join request's lane.
     let newlyActiveIds = currentActiveIds.subtracting(previousActiveGrantIds)
-    guard !newlyActiveIds.isEmpty else { return }
+    guard !newlyActiveIds.isEmpty else { return nil }
     let outgoingById = Dictionary(uniqueKeysWithValues: outgoingRequests.map { ($0.id, $0) })
     let vanishedJoins = previousPendingJoinRequests.values.filter { prev in
       guard let current = outgoingById[prev.id] else { return true }
       return current.state == "approved"
     }
-    guard !vanishedJoins.isEmpty else { return }
+    guard !vanishedJoins.isEmpty else { return nil }
     for newId in newlyActiveIds {
       guard let entry = activeShares.first(where: { $0.grantId == newId }) else { continue }
       if let matched = vanishedJoins.first(where: { req in
@@ -837,8 +892,24 @@ final class LaneShareGuestStore {
           giverLabel: entry.ownerDisplayName,
           requestId: matched.id
         )
-        return
+        return matched.id
       }
+    }
+    return nil
+  }
+
+  private func unmatchedApprovedJoinRequests(
+    previousPendingJoinRequests: [String: LaneShareOutgoingRequest],
+    currentActiveIds: Set<String>,
+    matchedRequestId: String?
+  ) -> [LaneShareOutgoingRequest] {
+    guard !previousPendingJoinRequests.isEmpty else { return [] }
+    return outgoingRequests.filter { req in
+      req.kind == "join"
+        && previousPendingJoinRequests[req.id] != nil
+        && req.state == "approved"
+        && req.id != matchedRequestId
+        && !(req.resultGrantId.map { currentActiveIds.contains($0) } ?? false)
     }
   }
 

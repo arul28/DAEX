@@ -33,6 +33,8 @@ export function LaneShareAddPeople({
   const [active, setActive] = React.useState(0);
   const open = focused && suggestions.length > 0;
   React.useEffect(() => setActive(0), [query]);
+  const activeIndex = open ? Math.min(active, suggestions.length - 1) : -1;
+  const activeOptionId = activeIndex >= 0 ? `lane-share-sug-${activeIndex}` : undefined;
   const typed = query.trim().length > 0;
   return (
     <div className="ade-ls-add">
@@ -47,6 +49,7 @@ export function LaneShareAddPeople({
           aria-label={`Invite by email or GitHub, as ${roleLabel}`}
           aria-expanded={open}
           aria-controls="lane-share-suggestions"
+          aria-activedescendant={activeOptionId}
           role="combobox"
           value={query}
           disabled={disabled && !busy}
@@ -56,10 +59,10 @@ export function LaneShareAddPeople({
           onKeyDown={(event) => {
             if (open && (event.key === "ArrowDown" || event.key === "ArrowUp")) {
               event.preventDefault();
-              setActive((index) => (index + (event.key === "ArrowDown" ? 1 : suggestions.length - 1)) % suggestions.length);
+              setActive((index) => (Math.min(index, suggestions.length - 1) + (event.key === "ArrowDown" ? 1 : suggestions.length - 1)) % suggestions.length);
             } else if (event.key === "Enter") {
               event.preventDefault();
-              const chosen = open && query.trim() ? suggestions[active] : null;
+              const chosen = open && query.trim() && activeIndex >= 0 ? suggestions[activeIndex] : null;
               if (chosen && !(chosen.kind === "email" && chosen.email === query.trim())) onPick(chosen);
               else onSubmit();
             }
@@ -80,11 +83,11 @@ export function LaneShareAddPeople({
       {open ? (
         <ul className="ade-ls-suggest" id="lane-share-suggestions" role="listbox" aria-label="Suggestions">
           {suggestions.map((item, index) => (
-            <li key={item.key} role="option" aria-selected={index === active}>
+            <li key={item.key} id={`lane-share-sug-${index}`} role="option" aria-selected={index === activeIndex}>
               <button
                 type="button"
                 className="ade-ls-suggest-item"
-                data-active={index === active || undefined}
+                data-active={index === activeIndex || undefined}
                 onMouseDown={(event) => event.preventDefault()}
                 onMouseEnter={() => setActive(index)}
                 onClick={() => onPick(item)}
