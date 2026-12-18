@@ -4172,6 +4172,7 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
     $ daex apple launch --here                   Use this Mac once without changing the chat default
     $ daex apple run --on my-iphone              Build and install directly (--on <UDID> to choose)
     $ daex expo preview --phone                  Publish an Expo Go relay for DAEX Mobile
+    $ daex apple launch --watch-on-phone         Also post a card that streams this simulator to DAEX Mobile
 
   Cloud iPhone tools (check apple status --machine cloud, repeat --slot <name> when used)
     $ daex apple extend --minutes 5 --machine cloud
