@@ -40,23 +40,27 @@ function currentModulePath(): string {
 
 let started = false;
 
-/** Local variables can hold anything; ADE never sends them. */
-const EXCLUDED_INTEGRATIONS = /^(?:LocalVariables)/;
+/**
+ * Local variables can hold anything; MCP tool traffic is auto-instrumented by
+ * `@sentry/node` 11.25+ on Node >=24.13 via runtime hooks and must never be captured.
+ */
+const EXCLUDED_INTEGRATIONS = /^(?:LocalVariables|McpServer)/;
 
-export function initBrainSentry(args: { mode: "serve" | "service" }): boolean {
-  if (started) return true;
-  // A dev brain, a source checkout and a bundle no release workflow built are
-  // all development (`brainBuild.ts`), whatever ADE_RUNTIME_PACKAGED says.
-  const packaged = brainReportsAsRelease(process.env, currentModulePath());
-  if (!shouldEnableSentry({ env: process.env, packaged, priorOptOut: hasPriorTelemetryOptOut() })) return false;
-  started = true;
-  const version = typeof __ADE_VERSION__ === "string" ? __ADE_VERSION__ : null;
+const BRAIN_SENTRY_DATA_COLLECTION = {
+  ...SENTRY_DATA_COLLECTION,
+  mcp: { inputs: false, outputs: false },
+} as const;
+
+export function buildBrainSentryInitOptions(args: {
+  env: NodeJS.ProcessEnv;
+  packaged: boolean;
+  version: string | null;
+}): Sentry.NodeOptions {
   const hooks = createSentryEventHooks();
-  const releaseChannel = resolveReleaseChannel({ env: process.env, packaged, version });
-  Sentry.init({
-    dsn: resolveSentryDsn("brain", process.env),
-    release: sentryReleaseName(version),
-    environment: resolveSentryEnvironment({ env: process.env, packaged, version }),
+  return {
+    dsn: resolveSentryDsn("brain", args.env),
+    release: sentryReleaseName(args.version),
+    environment: resolveSentryEnvironment({ env: args.env, packaged: args.packaged, version: args.version }),
     dist: sentryDist(process.platform, process.arch),
     // The shared rate, and no trace while the update gate blocks this build.
     tracesSampler: hooks.tracesSampler,
@@ -66,13 +70,25 @@ export function initBrainSentry(args: { mode: "serve" | "service" }): boolean {
     // The machine's name ("Ana's MacBook Pro") is personal; the user is the
     // pseudonymous id and nothing else.
     includeServerName: false,
-    dataCollection: SENTRY_DATA_COLLECTION,
+    dataCollection: BRAIN_SENTRY_DATA_COLLECTION,
     integrations: (defaults) => defaults.filter((integration) => !EXCLUDED_INTEGRATIONS.test(integration.name)),
     beforeSend: hooks.beforeSend,
     beforeBreadcrumb: hooks.beforeBreadcrumb,
     beforeSendSpan: hooks.beforeSendSpan,
     beforeSendLog: hooks.beforeSendLog,
-  });
+  };
+}
+
+export function initBrainSentry(args: { mode: "serve" | "service" }): boolean {
+  if (started) return true;
+  // A dev brain, a source checkout and a bundle no release workflow built are
+  // all development (`brainBuild.ts`), whatever ADE_RUNTIME_PACKAGED says.
+  const packaged = brainReportsAsRelease(process.env, currentModulePath());
+  if (!shouldEnableSentry({ env: process.env, packaged, priorOptOut: hasPriorTelemetryOptOut() })) return false;
+  started = true;
+  const version = typeof __ADE_VERSION__ === "string" ? __ADE_VERSION__ : null;
+  const releaseChannel = resolveReleaseChannel({ env: process.env, packaged, version });
+  Sentry.init(buildBrainSentryInitOptions({ env: process.env, packaged, version }));
   connectSentry(Sentry);
   // `machine_id` (`machineTelemetryId.ts`), once the start-up probe answers.
   const adeDir = resolveMachineAdeDir(process.env);
