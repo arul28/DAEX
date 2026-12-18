@@ -108,6 +108,62 @@ enum GitHubAccountState: Equatable {
   var isConnected: Bool { login != nil }
 }
 
+/// Detects whether a user-facing error from a live PR, Issue, or Git action
+/// indicates missing/expired GitHub authentication so the screen can offer an
+/// inline Connect GitHub recovery button alongside Retry.
+func isGitHubAuthErrorMessage(_ message: String) -> Bool {
+  let lower = message.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+  guard !lower.isEmpty else { return false }
+  let directMarkers = [
+    "bad credentials",
+    "git_credential_missing",
+    "github_app_not_installed",
+    "gh auth login",
+    "could not read username for 'https://github.com'",
+    "terminal prompts disabled",
+    "remote: invalid username or token",
+    "remote: invalid username or password",
+    "http 401",
+    "status 401",
+    "401 unauthorized",
+    "missing github",
+    "no github credential",
+    "no github token",
+    "github connection ended",
+    "github is not connected",
+    "github not connected",
+  ]
+  if directMarkers.contains(where: { lower.contains($0) }) {
+    return true
+  }
+  let mentionsGitHub = lower.contains("github") || lower.contains("gh cli")
+  let authMarkers = [
+    "not connected",
+    "not authenticated",
+    "unauthenticated",
+    "authentication failed",
+    "requires authentication",
+    "unauthorized",
+    "401",
+    "expired",
+    "reauth",
+    "reconnect",
+    "credential",
+    "access token",
+    "token is invalid",
+    "invalid token",
+    "token expired",
+    "sign in",
+    "sign-in",
+    "log in",
+    "login",
+  ]
+  if mentionsGitHub, authMarkers.contains(where: { lower.contains($0) }) {
+    return true
+  }
+  return false
+}
+
 /// Why no token: the same kinds as a direct read's error.
 enum GitHubAccountTokenFailure: Error, Equatable {
   case signedOut

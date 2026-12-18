@@ -2068,9 +2068,10 @@ struct WorkTurnEndMarkerView: View {
   }
 
   private var completed: Bool {
-    // A restart notice already says the turn was cut off: the line reads like
-    // any other turn end, not a second amber "Interrupted".
-    if marker.restartNotice, status == "interrupted" { return true }
+    // A restart notice (or a merged turn-error block when the marker stays only
+    // for proof/tools toggles) already explains why the turn stopped: keep the
+    // line quiet instead of repeating a second amber/red status.
+    if marker.restartNotice, (status == "interrupted" || status == "failed") { return true }
     return status.isEmpty || status == "completed" || status == "complete" || status == "succeeded" || status == "success"
   }
 

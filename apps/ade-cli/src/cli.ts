@@ -2682,7 +2682,8 @@ export const HELP_BY_COMMAND: Record<string, string> = lazyRecord(() => ({
       device-auth session lives in runtime memory; do not split start and poll
       across separate invocations in headless mode.
     - GitHub reads try an explicit environment token, the ${BRAND.NAME} GitHub App,
-      GitHub CLI, then a stored PAT. Writes skip the read-only GitHub App.
+      GitHub CLI, then a stored PAT. Writes use the ${BRAND.NAME} GitHub App once its
+      write permissions are approved, or fall back to GitHub CLI / a stored PAT.
       Authentication failures and rate limits can fall through to the next
       healthy credential while the failed source is in cooldown.
     - Read "state" from app-auth status, not "access token expires". An access

@@ -8,8 +8,8 @@
  * close/reopen, and app updates.
  *
  * Ordinary banners expire after a grace window and track the exact state.
- * GitHub setup reminders instead stay dismissed per repository until reset in
- * Settings. Credential failures have separate durable keys per failure, so a
+ * GitHub setup reminders stay dismissed account-wide until reset in Settings.
+ * Credential failures have separate durable keys per machine/repository, so a
  * new actionable problem can appear without re-arming an optional reminder.
  *
  * Modeled on `staleCliNoticeSnooze.ts` (see that file for the localStorage
@@ -21,7 +21,9 @@ import { useCallback, useEffect, useState } from "react";
 
 const DISMISSALS_CHANGED = "ade:banner-dismissals-changed";
 const persistentGithubKey = (key: string) => key.startsWith("github-reminder:") || key.startsWith("github-alarm:") || key.startsWith("github-working:") || key.startsWith("github-repo:");
-export const githubReminderKey = (repo: string) => `github-reminder:${repo.toLowerCase()}`;
+/** Account-wide dismissal key for optional GitHub setup reminders. */
+export const GITHUB_ACCOUNT_REMINDER_KEY = "github-reminder:account";
+export const githubReminderKey = (_repo?: string) => GITHUB_ACCOUNT_REMINDER_KEY;
 
 const STORAGE_KEY = "ade.bannerDismiss.v1";
 
@@ -136,16 +138,17 @@ export function hasRecentBannerDismissal(
 /** Use the last discovered identity without fetching GitHub during shell startup. */
 export function hasDismissedGithubReminder(projectRoot: string): boolean {
   const map = readMap();
+  if (map[GITHUB_ACCOUNT_REMINDER_KEY]?.fingerprint === "setup") return true;
   const repo = map[`github-repo:${projectRoot}`]?.fingerprint;
-  return repo ? map[githubReminderKey(repo)]?.fingerprint === "setup"
+  return repo ? map[`github-reminder:${repo}`]?.fingerprint === "setup"
     : hasRecentBannerDismissal(`github-cli:${projectRoot}`);
 }
 
-/** Carry older repo/path snoozes forward without reviving them after a healthy read. */
+/** Carry older repo/path snoozes forward to the account-wide reminder key without reviving them after a healthy read. */
 export function migrateGithubReminder(repo: string, projectRoot: string, machineId: string): void {
   const map = readMap();
   const normalized = repo.toLowerCase();
-  const key = githubReminderKey(normalized);
+  const key = GITHUB_ACCOUNT_REMINDER_KEY;
   const identityKey = `github-repo:${projectRoot}`;
   let changed = map[identityKey]?.fingerprint !== normalized;
   if (changed) map[identityKey] = { fingerprint: normalized, dismissedAt: Date.now() };
@@ -161,8 +164,16 @@ export function migrateGithubReminder(repo: string, projectRoot: string, machine
   }
   if (!map[key]) {
     const issueReminder = map["github-app-issues-permission"];
-    const legacy = Object.entries(map).find(([oldKey]) => oldKey.toLowerCase() === `github-app-repo:${normalized}`)?.[1]
-      ?? map[`github-cli:${projectRoot}`] ?? map["github-app-account"]
+    const legacyPerRepo = Object.entries(map).find(
+      ([oldKey, entry]) =>
+        oldKey !== key
+        && oldKey.startsWith("github-reminder:")
+        && entry.fingerprint === "setup",
+    )?.[1];
+    const legacy = legacyPerRepo
+      ?? Object.entries(map).find(([oldKey]) => oldKey.toLowerCase() === `github-app-repo:${normalized}`)?.[1]
+      ?? map[`github-cli:${projectRoot}`]
+      ?? map["github-app-account"]
       ?? (issueReminder?.fingerprint.toLowerCase().startsWith(`${normalized}:`) ? issueReminder : undefined);
     if (legacy) {
       map[key] = { fingerprint: "setup", dismissedAt: legacy.dismissedAt };
@@ -193,16 +204,22 @@ export function clearGithubAlarms(scope: string, bannerId?: string): void {
   if (changed) writeMap(map);
 }
 
-export function resetGithubReminders(repo: string, projectRoot?: string | null): void {
+export function resetGithubReminders(repo?: string | null, projectRoot?: string | null): void {
   const map = readMap();
-  const normalized = repo.toLowerCase();
+  const normalized = repo?.toLowerCase() ?? null;
   for (const key of Object.keys(map)) {
-    if (key === githubReminderKey(repo)
-      || key.toLowerCase() === `github-app-repo:${normalized}` || key === "github-app-account"
-      || (projectRoot && key === `github-cli:${projectRoot}`)) delete map[key];
+    if (
+      key === GITHUB_ACCOUNT_REMINDER_KEY
+      || key.startsWith("github-reminder:")
+      || (normalized && key.toLowerCase() === `github-app-repo:${normalized}`)
+      || key === "github-app-account"
+      || (projectRoot && key === `github-cli:${projectRoot}`)
+    ) {
+      delete map[key];
+    }
   }
-  // Keep a marker so legacy path snoozes from another worktree cannot re-migrate.
-  map[githubReminderKey(repo)] = { fingerprint: "enabled", dismissedAt: Date.now() };
+  // Keep a marker so legacy path/repo snoozes from another worktree cannot re-migrate.
+  map[GITHUB_ACCOUNT_REMINDER_KEY] = { fingerprint: "enabled", dismissedAt: Date.now() };
   writeMap(map);
 }
 

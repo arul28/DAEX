@@ -37,8 +37,10 @@ import { defaultCloudModel, resolveAdeCloudDraftModelIds, useCloudModelCatalog }
 import { localBindingFromRecent } from "../app/projectTabGrouping";
 import { AgentChatComposer } from "../chat/AgentChatComposer";
 import { adeCloudAccountBlock, runAdeCloudTrayAction, type AdeCloudTrayAction } from "../chat/useAdeCloudDraft";
+import type { CloudGitPreflight } from "../../../shared/cloudGitCredential";
 import { askToPublishToGitHub } from "../projects/accountProjectCopies";
 import { useGithubAccountApp } from "../../lib/useGithubAccountApp";
+import { useGithubConnectMode } from "../../lib/githubConnectMode";
 import { extractError } from "../../lib/format";
 import { readAccountLaunchDefaults } from "../chat/accountLaunchDefaults";
 import { buildChatAppearanceRootStyle, ChatChromeTintContext } from "../chat/chatAppearance";
@@ -467,6 +469,7 @@ export default function HomeComposer({
     if (selected) setSendHint(null);
   }, [selected, pickKey]);
   const github = useGithubAccountApp();
+  const githubCliOnly = useGithubConnectMode().mode === "cli_only";
   const cloudCatalog = useCloudModelCatalog(isCloudTarget).catalog;
   const cloudModels = useMemo(() => (isCloudTarget ? resolveAdeCloudDraftModelIds(cloudCatalog) : []), [cloudCatalog, isCloudTarget]);
   const destinationBinding = pick?.binding ?? null;
@@ -778,7 +781,39 @@ export default function HomeComposer({
         : null;
 
   // Picked DAEX Cloud, and something stands before Send (`homeCloudGate`).
-  const cloudRepoAccess = useHomeCloudRepoAccess(projectOrigin, isCloudTarget && projectOnGithub && github.connected);
+  // Check whether the account already carries a synced `gh` CLI or PAT
+  // credential (or the repo is public) before asking paid Cloud users to
+  // connect the GitHub App.
+  const [cloudGitPreflight, setCloudGitPreflight] = useState<{ originUrl: string; result: CloudGitPreflight | null } | null>(null);
+  const [cloudGitPreflightRead, setCloudGitPreflightRead] = useState(0);
+  const needCloudGitPreflight = isCloudTarget && projectOnGithub && !github.connected && Boolean(projectOrigin);
+  useEffect(() => {
+    if (!needCloudGitPreflight || !projectOrigin) return undefined;
+    const preflight = window.ade?.cloud?.gitPreflight;
+    if (typeof preflight !== "function") return undefined;
+    let cancelled = false;
+    void preflight({ originUrl: projectOrigin }).then(
+      (result) => {
+        if (!cancelled) setCloudGitPreflight({ originUrl: projectOrigin, result });
+      },
+      (error: unknown) => {
+        console.warn("[home] DAEX Cloud git preflight failed", error);
+      },
+    );
+    return () => {
+      cancelled = true;
+    };
+  }, [cloudGitPreflightRead, needCloudGitPreflight, projectOrigin]);
+  useEffect(() => {
+    if (!needCloudGitPreflight) return undefined;
+    return window.ade?.github?.onStatusChanged?.(() => setCloudGitPreflightRead((count) => count + 1)) ?? undefined;
+  }, [needCloudGitPreflight]);
+  const hasGitPreflightBridge = typeof window.ade?.cloud?.gitPreflight === "function";
+  const cloudGitPreflightResult = cloudGitPreflight?.originUrl === projectOrigin ? cloudGitPreflight.result : null;
+  const accountMissingCloudGit = hasGitPreflightBridge
+    ? cloudGitPreflightResult != null && !cloudGitPreflightResult.ok
+    : true;
+  const cloudRepoAccess = useHomeCloudRepoAccess(projectOrigin, isCloudTarget && projectOnGithub && github.connected && !githubCliOnly);
   const openProjectAndPublish = useCallback(async () => {
     const local = picks.find((candidate) => candidate.kind === "local");
     if (!local || local.kind !== "local") {
@@ -798,14 +833,31 @@ export default function HomeComposer({
     syntheticCloudChosen,
     projectOnGithub,
     hasPick: pick != null,
-    githubHold: cloudNotice?.hold?.reason === "no_github",
-    githubNeedsConnect: github.loaded && github.supported && !github.connected && !cloudPickOfProject && syntheticCloudChosen,
+    githubHold: !githubCliOnly && cloudNotice?.hold?.reason === "no_github",
+    githubNeedsConnect: !githubCliOnly
+      && github.loaded
+      && github.supported
+      && !github.connected
+      && !cloudPickOfProject
+      && syntheticCloudChosen
+      && accountMissingCloudGit,
     access: cloudRepoAccess,
     accountAddError,
   });
+  const effectiveCloudNotice = cloudNotice ?? (
+    githubCliOnly && isCloudTarget && cloudGitPreflightResult && !cloudGitPreflightResult.ok
+      ? {
+          tone: "blocked" as const,
+          message: cloudGitPreflightResult.message,
+          short: "Connect GitHub in Settings to clone this repository.",
+          actions: ["github" as const],
+        }
+      : null
+  );
   const onCloudTrayAction = (action: AdeCloudTrayAction) => {
     if (action === "publish") void openProjectAndPublish();
     else if (action === "retry") retryAccountAdd();
+    else if (action === "github" && githubCliOnly) navigate(settingsRouteFor("integrations.github"));
     else runAdeCloudTrayAction(action, navigate, "home_composer");
   };
 
@@ -866,9 +918,9 @@ export default function HomeComposer({
             modelSelectionLocked={locked}
             effortSelectionLocked={locked}
             permissionModeLocked={locked}
-            sendBlockedReason={cloudGate?.blocked ?? (cloudNotice?.tone === "blocked" ? cloudNotice.message : null)}
+            sendBlockedReason={cloudGate?.blocked ?? (effectiveCloudNotice?.tone === "blocked" ? effectiveCloudNotice.message : null)}
             aboveComposerSlot={(
-              <HomeCloudSlot gate={cloudGate} accountNotice={cloudNotice} sendHint={sendHint} onAction={onCloudTrayAction} />
+              <HomeCloudSlot gate={cloudGate} accountNotice={effectiveCloudNotice} sendHint={sendHint} onAction={onCloudTrayAction} />
             )}
             sessionProvider={provider}
             interactionMode={controls.interactionMode}

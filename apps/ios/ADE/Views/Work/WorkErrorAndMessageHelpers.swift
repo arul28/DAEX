@@ -35,6 +35,215 @@ func errorPresentation(for category: String) -> WorkErrorPresentation {
   }
 }
 
+enum WorkTurnErrorAuthAction: Equatable {
+  case connectGitHub
+  case signIn
+}
+
+struct WorkFriendlyTurnErrorContent: Equatable {
+  let summary: String
+  let technicalDetails: String?
+}
+
+/// Concise 1-line title for the compact turn-error block header.
+func workTurnErrorDisplayTitle(
+  _ rawTitle: String,
+  authAction: WorkTurnErrorAuthAction? = nil,
+  body: String? = nil,
+  technicalDetail: String? = nil
+) -> String {
+  if authAction == .connectGitHub {
+    let combined = [rawTitle, body ?? "", technicalDetail ?? ""]
+      .joined(separator: " ")
+      .lowercased()
+    if combined.contains("expired") || combined.contains("revoked") || combined.contains("401") {
+      return "GitHub sign-in expired"
+    }
+    return "GitHub needs reconnecting"
+  }
+  let trimmed = rawTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+  if trimmed.isEmpty || trimmed == "This turn stopped" {
+    return "Turn stopped"
+  }
+  return trimmed
+}
+
+/// Compact right-aligned metadata caption folded from the failed turn's end
+/// marker, e.g. `"Grok 4.5 · 2.7s"`.
+func workTurnErrorHeaderMeta(modelLabel: String?, durationLabel: String?) -> String? {
+  let parts = [modelLabel, durationLabel]
+    .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+    .filter { !$0.isEmpty }
+  return parts.isEmpty ? nil : parts.joined(separator: " · ")
+}
+
+/// Returns true when a turn error message looks like raw CLI/flag/daemon/stack
+/// output rather than plain user-facing prose.
+func workIsRawTechnicalErrorText(_ text: String) -> Bool {
+  let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+  guard !trimmed.isEmpty else { return false }
+  let lower = trimmed.lowercased()
+  let rawPrefixes = [
+    "error:",
+    "fatal:",
+    "unhandled",
+    "typeerror:",
+    "rangeerror:",
+    "syntaxerror:",
+    "referenceerror:",
+    "enoent",
+    "econn",
+    "err_",
+  ]
+  if rawPrefixes.contains(where: { lower.hasPrefix($0) }) {
+    return true
+  }
+  if trimmed.hasPrefix("{") && trimmed.hasSuffix("}") {
+    return true
+  }
+  // CLI flag pattern like `--permission-mode` or `--model`.
+  if trimmed.range(of: #"(?:^|\s)--[a-zA-Z][a-zA-Z0-9-]+"#, options: .regularExpression) != nil {
+    return true
+  }
+  let technicalMarkers = [
+    "\n    at ",
+    "runs on the daemon",
+    "exited with code",
+    "exit code ",
+    "json-rpc",
+    "rpc error",
+    "econnrefused",
+    "econnreset",
+    "etimedout",
+    "enotfound",
+    "epipe",
+    "sigkill",
+    "sigterm",
+    "traceback (most recent call last)",
+    ".ts:",
+    ".js:",
+    ".mjs:",
+    ".swift:",
+  ]
+  return technicalMarkers.contains { lower.contains($0) }
+}
+
+/// Maps a turn error's body + optional technical detail into a calm 1–2 line
+/// plain-English summary and an optional collapsible monospaced detail block.
+func workFriendlyTurnErrorContent(
+  body: String,
+  technicalDetail: String?,
+  category: String
+) -> WorkFriendlyTurnErrorContent {
+  let trimmedBody = body.trimmingCharacters(in: .whitespacesAndNewlines)
+  let trimmedDetail = technicalDetail?.trimmingCharacters(in: .whitespacesAndNewlines)
+  let nonEmptyDetail = (trimmedDetail?.isEmpty == false) ? trimmedDetail : nil
+
+  if trimmedBody.isEmpty {
+    return WorkFriendlyTurnErrorContent(
+      summary: workUnfinishedTurnFallbackBody,
+      technicalDetails: nonEmptyDetail
+    )
+  }
+
+  guard workIsRawTechnicalErrorText(trimmedBody) else {
+    let detail = (nonEmptyDetail != nil && nonEmptyDetail != trimmedBody) ? nonEmptyDetail : nil
+    return WorkFriendlyTurnErrorContent(summary: trimmedBody, technicalDetails: detail)
+  }
+
+  let lower = trimmedBody.lowercased()
+  let normalizedCategory = category.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+  let summary: String
+  if lower.contains("github") || lower.contains("gh auth") || lower.contains("gh_token") {
+    summary = "Your GitHub connection needs to be refreshed."
+  } else if lower.contains("permission-mode") || lower.contains("runs on the daemon") {
+    summary = "This permission mode isn't supported on this runtime."
+  } else if lower.contains("invalid option") || lower.contains("unknown option") || lower.contains("--") {
+    summary = "The agent rejected one of its launch options."
+  } else if lower.contains("not supported") || normalizedCategory == "configuration" {
+    summary = "This model couldn't start with the current settings."
+  } else if lower.contains("exited with code") || lower.contains("exit code ") {
+    summary = "The agent process exited unexpectedly."
+  } else if normalizedCategory == "auth"
+    || lower.contains("401")
+    || lower.contains("unauthorized")
+    || lower.contains("unauthenticated")
+    || lower.contains("invalid api key") {
+    summary = "Sign in again to continue this chat."
+  } else if normalizedCategory == "rate_limit"
+    || lower.contains("429")
+    || lower.contains("rate limit")
+    || lower.contains("quota") {
+    summary = "This model hit a temporary usage limit."
+  } else if normalizedCategory == "network"
+    || lower.contains("econn")
+    || lower.contains("etimedout")
+    || lower.contains("enotfound")
+    || lower.contains("fetch failed")
+    || lower.contains("socket") {
+    summary = "Lost connection while running this turn."
+  } else if normalizedCategory == "permission" {
+    summary = "This turn didn't have permission to run."
+  } else {
+    summary = "This turn ran into an unexpected error."
+  }
+
+  let combinedDetails: String
+  if let nonEmptyDetail, nonEmptyDetail != trimmedBody {
+    combinedDetails = "\(trimmedBody)\n\n\(nonEmptyDetail)"
+  } else {
+    combinedDetails = trimmedBody
+  }
+  return WorkFriendlyTurnErrorContent(summary: summary, technicalDetails: combinedDetails)
+}
+
+/// Detects whether a failed turn error should surface a direct primary
+/// `Connect GitHub` or `Sign in` button.
+func workTurnErrorAuthAction(
+  title: String,
+  body: String,
+  technicalDetail: String?,
+  category: String
+) -> WorkTurnErrorAuthAction? {
+  // The inline provider CLI sign-in card already takes over the composer below.
+  if body.trimmingCharacters(in: .whitespacesAndNewlines) == "Sign in below, and your message sends." {
+    return nil
+  }
+  let normalizedCategory = category.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+  let combined = [title, body, technicalDetail ?? ""]
+    .joined(separator: " ")
+    .lowercased()
+  let mentionsGitHub = combined.contains("github")
+    || combined.contains("gh auth")
+    || combined.contains("gh_token")
+    || combined.contains("gh cli")
+  let mentionsAuthProblem = normalizedCategory == "auth"
+    || combined.contains("auth")
+    || combined.contains("sign in")
+    || combined.contains("signed out")
+    || combined.contains("not signed in")
+    || combined.contains("connect")
+    || combined.contains("expired")
+    || combined.contains("token")
+    || combined.contains("401")
+    || combined.contains("403")
+    || combined.contains("credential")
+    || combined.contains("login")
+  if mentionsGitHub && mentionsAuthProblem {
+    return .connectGitHub
+  }
+  if normalizedCategory == "auth"
+    || title.lowercased().contains("authentication")
+    || combined.contains("unauthorized")
+    || combined.contains("not authenticated")
+    || combined.contains("session expired")
+    || combined.contains("sign in again")
+    || combined.contains("login required") {
+    return .signIn
+  }
+  return nil
+}
+
 func buildWorkChatMessages(from transcript: [WorkChatEnvelope]) -> [WorkChatMessage] {
   var fold = WorkChatMessageFold(hiddenSteerIds: workSteerIdsWithLatestQueuedRow(from: transcript))
   for envelope in transcript {

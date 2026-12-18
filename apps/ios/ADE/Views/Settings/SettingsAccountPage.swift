@@ -460,7 +460,7 @@ struct SettingsAccountPage: View {
       )
     default:
       githubConnectRow(
-        title: "See pull requests from this phone",
+        title: "Connect GitHub for Cloud, repos, and pull requests",
         hint: nil,
         symbol: "link",
         tint: .slate

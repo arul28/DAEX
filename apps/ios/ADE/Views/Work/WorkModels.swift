@@ -2479,6 +2479,17 @@ struct WorkEventCardModel: Identifiable, Hashable {
   /// `kind == "error"`: the chat's model can't go on, so the card offers the
   /// model picker (desktop "Switch model").
   var offersModelSwitch = false
+  /// `kind == "error"`: normalized failure category (`"auth"`, `"rate_limit"`,
+  /// `"network"`, `"permission"`, `"configuration"`, `"unknown"`).
+  var errorCategory: String? = nil
+  /// `kind == "error"`: model label folded from the failed turn's end marker
+  /// (e.g. `"Grok 4.5"`) so the redundant red footer line can be hidden.
+  var turnModelLabel: String? = nil
+  /// `kind == "error"`: worked duration folded from the failed turn's end marker
+  /// (e.g. `"2.7s"`).
+  var turnDurationLabel: String? = nil
+  /// `kind == "error"`: provider folded from the failed turn's end marker.
+  var turnProvider: String? = nil
 
   init(
     id: String,

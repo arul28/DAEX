@@ -5,6 +5,7 @@ import { describeGithubPatVerification } from "../../lib/githubIntegrationStatus
 import { isImeComposing } from "../../lib/imeComposition";
 import { COLORS, SANS_FONT } from "../lanes/laneDesignTokens";
 import { useGithubAccountApp } from "../../lib/useGithubAccountApp";
+import { useGithubConnectMode } from "../../lib/githubConnectMode";
 import { GitHubAccessCard } from "./GitHubAccessCard";
 import "./projectFlow.css";
 import { Banner, noticeKindModel, type NoticeKind } from "../ui/notice";
@@ -23,6 +24,7 @@ export function ConnectGithubPrompt({
   onConnected: () => void;
 }) {
   const github = useGithubAccountApp();
+  const githubCliOnly = useGithubConnectMode().mode === "cli_only";
   const [showToken, setShowToken] = useState(false);
   const [token, setToken] = useState("");
   const [pending, setPending] = useState(false);
@@ -52,7 +54,7 @@ export function ConnectGithubPrompt({
     }
   }, [onConnected, token]);
 
-  if (!showToken) {
+  if (!showToken && !githubCliOnly) {
     return (
       <div className="ade-project-form ade-project-connect">
         {/* The App is connected but the list still failed: no CLI detour, just retry. */}
@@ -139,14 +141,25 @@ export function ConnectGithubPrompt({
       ) : null}
 
       <div className="ade-project-actions">
-        <button
-          type="button"
-          className="kit-btn"
-          onClick={() => setShowToken(false)}
-          disabled={pending}
-        >
-          Back
-        </button>
+        {githubCliOnly ? (
+          <button
+            type="button"
+            className="kit-btn"
+            onClick={onConnected}
+            disabled={pending}
+          >
+            Check again
+          </button>
+        ) : (
+          <button
+            type="button"
+            className="kit-btn"
+            onClick={() => setShowToken(false)}
+            disabled={pending}
+          >
+            Back
+          </button>
+        )}
         <button
           type="button"
           className="kit-btn ade-project-primary"

@@ -17,6 +17,7 @@ import {
 import { ownQuestionValue } from "../../../shared/pendingInputAnswers";
 import { cardAskerFamily } from "../../../shared/pendingInputLabels";
 import { deviceAuthErrorCopy, deviceAuthMessageCopy } from "../../lib/githubIntegrationStatus";
+import { useGithubConnectMode } from "../../lib/githubConnectMode";
 import { navigateToAppTarget, openExternalUrl } from "../../lib/openExternal";
 import { integrationBrand, integrationThemeVars } from "../settings/integrations/integrationBrand";
 import { AppleIdSignInFlow, type ManualP8Prefill } from "../settings/integrations/AppleIdSignInFlow";
@@ -361,19 +362,22 @@ export function IntegrationConnectComposer({
   const brand = integrationBrand(card.provider);
   const scope = useChatRuntimeScope();
   const runsHere = useChatRunsHere();
+  const githubCliOnly = useGithubConnectMode().mode === "cli_only";
   // The host offers what can still help (GitHub drops its app once reads
   // work). A browser sign-in cannot finish for a chat on another computer, so
-  // it is left out there; the key methods stay.
+  // it is left out there; the key methods stay. In CLI-only mode, omit the
+  // GitHub App method so we never push App OAuth.
   const canAppleIdHere = Boolean(window.ade?.appStoreConnect?.appleIdStart) && runsHere;
   const methods = useMemo(
     () => spec.methods.filter((method) =>
       (!card.methods || card.methods.includes(method.id))
       && (method.signIn !== "browser" || runsHere)
-      && (method.signIn !== "apple_id" || canAppleIdHere)),
-    [canAppleIdHere, card.methods, runsHere, spec.methods],
+      && (method.signIn !== "apple_id" || canAppleIdHere)
+      && !(card.provider === "github" && githubCliOnly && method.id === "app")),
+    [canAppleIdHere, card.methods, card.provider, githubCliOnly, runsHere, spec.methods],
   );
-  const [methodId, setMethodId] = useState<ConnectMethodId>(methods[0]!.id);
-  const method: ConnectMethod = methods.find((candidate) => candidate.id === methodId) ?? methods[0]!;
+  const [methodId, setMethodId] = useState<ConnectMethodId>(() => methods[0]?.id ?? spec.methods[0]!.id);
+  const method: ConnectMethod | null = methods.find((candidate) => candidate.id === methodId) ?? methods[0] ?? null;
   const [values, setValues] = useState<Record<string, string>>({});
   const [appleSigningIn, setAppleSigningIn] = useState(false);
   const [cancellingApple, setCancellingApple] = useState(false);
@@ -389,7 +393,7 @@ export function IntegrationConnectComposer({
       }
     });
   }, []);
-  const files = useConnectFileFields({ fields: method.fields, setValues });
+  const files = useConnectFileFields({ fields: method?.fields ?? [], setValues });
 
   const signedInWith = useCallback((id: ConnectMethodId) => {
     onConnect(integrationConnectAnswers(id, {}));
@@ -401,12 +405,12 @@ export function IntegrationConnectComposer({
     || appleSigningIn;
   const busy = responding || signingIn || oauth.state.phase === "done" || device.state.phase === "done";
 
-  const selfRun = isSelfRunConnectMethod(method);
-  const filled = method.fields.every((field) => (values[field.id] ?? "").trim().length > 0);
-  const canConnect = !busy && (selfRun || filled);
+  const selfRun = method != null && isSelfRunConnectMethod(method);
+  const filled = method != null && method.fields.every((field) => (values[field.id] ?? "").trim().length > 0);
+  const canConnect = method != null && !busy && (selfRun || filled);
 
   const connect = useCallback(() => {
-    if (!canConnect) return;
+    if (!canConnect || !method) return;
     if (method.signIn === "browser") {
       oauth.start();
       return;
@@ -421,30 +425,30 @@ export function IntegrationConnectComposer({
   }, [canConnect, device, method, oauth, onConnect, values]);
 
   const switchMethod = useCallback((nextMethodId: ConnectMethodId) => {
-    if (nextMethodId === method.id) return;
-    if (method.id === "apple_id") {
+    if (nextMethodId === method?.id) return;
+    if (method?.id === "apple_id") {
       setAppleCancelSignal((n) => n + 1);
       setAppleSigningIn(false);
     }
     setMethodId(nextMethodId);
-  }, [method.id]);
+  }, [method?.id]);
 
   // Reset appleSigningIn whenever the Apple ID method is not mounted.
   useEffect(() => {
-    if (method.id !== "apple_id" && appleSigningIn) {
+    if (method?.id !== "apple_id" && appleSigningIn) {
       setAppleSigningIn(false);
     }
-  }, [appleSigningIn, method.id]);
+  }, [appleSigningIn, method?.id]);
 
   const cancelSignIn = useCallback(() => {
     oauth.cancel();
     device.cancel();
-    if (method.id === "apple_id") {
+    if (method?.id === "apple_id") {
       setAppleCancelSignal((n) => n + 1);
     } else {
       setAppleSigningIn(false);
     }
-  }, [device, method.id, oauth]);
+  }, [device, method?.id, oauth]);
 
   // A sign-in the host then refused ("still not connected") ends here: the
   // card is usable again, with the host's reason under it.
@@ -516,7 +520,11 @@ export function IntegrationConnectComposer({
       <div className="ade-icc-body">
         {card.reason ? <p className="ade-icc-reason">{card.reason}</p> : null}
 
-        {card.provider === "appstore" ? (
+        {method == null ? (
+          <p className="ade-icc-reason">
+            GitHub CLI only is enabled in Settings › GitHub. Sign in with <code>gh auth login</code> on this computer, or change the setting in GitHub settings.
+          </p>
+        ) : card.provider === "appstore" ? (
           <div className="ade-icc-asc-body">
             {!canAppleIdHere && <p className="ade-asc-trust">Sign in with Apple ID on your computer, or use an existing key here.</p>}
             {methods.length > 1 ? (

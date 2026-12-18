@@ -3019,7 +3019,9 @@ func workApplyingTurnFolds(
   }
   // A restart notice quiets its turn-end line even when the turn does not
   // fold, so the pass still runs for the notice alone.
-  guard !plans.isEmpty || !restartInterruptedTurnIds.isEmpty else { return entries }
+  guard !plans.isEmpty || !restartInterruptedTurnIds.isEmpty else {
+    return workMergeFailedTurnEndMarkersIntoErrorCards(entries, toolActivity: toolActivity)
+  }
 
   var foldByStart: [Int: WorkTurnFoldModel] = [:]
   var foldedMarkerIndices = Set<Int>()
@@ -3065,7 +3067,123 @@ func workApplyingTurnFolds(
     }
     result.append(entry)
   }
-  return result
+  return workMergeFailedTurnEndMarkersIntoErrorCards(result, toolActivity: toolActivity)
+}
+
+/// Folds a failed turn's end marker (`Grok 4.5 · ran 2.7s · Failed`) into its
+/// matching error block so the thread shows ONE compact error block with model
+/// + duration in its header row instead of duplicating a red `Failed` footer
+/// directly underneath it.
+func workMergeFailedTurnEndMarkersIntoErrorCards(
+  _ entries: [WorkTimelineEntry],
+  toolActivity: WorkTurnToolActivityIndex? = nil
+) -> [WorkTimelineEntry] {
+  guard entries.contains(where: {
+    if case .turnEndMarker(let marker) = $0.payload {
+      return !marker.usageLimitPaused
+        && marker.status.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "failed"
+    }
+    return false
+  }) else { return entries }
+
+  var updated = entries
+  var claimedErrorIndices = Set<Int>()
+  var droppedMarkerIndices = Set<Int>()
+
+  for markerIndex in updated.indices {
+    guard case .turnEndMarker(let marker) = updated[markerIndex].payload,
+          !marker.usageLimitPaused,
+          marker.status.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "failed"
+    else { continue }
+
+    let markerTurnId = marker.turnId.hasPrefix("fallback-")
+      ? nil
+      : normalizedWorkTurnId(marker.turnId)
+
+    var matchedErrorIndex: Int?
+    if let markerTurnId {
+      for idx in stride(from: markerIndex - 1, through: 0, by: -1) {
+        guard !claimedErrorIndices.contains(idx) else { continue }
+        if case .eventCard(let card) = updated[idx].payload,
+           card.kind == "error",
+           normalizedWorkTurnId(card.turnId ?? updated[idx].turnId) == markerTurnId {
+          matchedErrorIndex = idx
+          break
+        }
+      }
+    }
+    if matchedErrorIndex == nil {
+      for idx in stride(from: markerIndex - 1, through: 0, by: -1) {
+        guard !claimedErrorIndices.contains(idx) else { continue }
+        switch updated[idx].payload {
+        case .turnEndMarker:
+          break
+        case .message(let message) where message.role.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "user":
+          break
+        case .eventCard(let card) where card.kind == "error":
+          matchedErrorIndex = idx
+        default:
+          continue
+        }
+        break
+      }
+    }
+
+    guard let errorIndex = matchedErrorIndex,
+          case .eventCard(var card) = updated[errorIndex].payload else { continue }
+    claimedErrorIndices.insert(errorIndex)
+
+    let trimmedModel = marker.modelLabel.trimmingCharacters(in: .whitespacesAndNewlines)
+    if !trimmedModel.isEmpty {
+      card.turnModelLabel = trimmedModel
+    }
+    if let duration = marker.workedDurationLabel?.trimmingCharacters(in: .whitespacesAndNewlines),
+       !duration.isEmpty {
+      card.turnDurationLabel = duration
+    }
+    let trimmedProvider = marker.provider.trimmingCharacters(in: .whitespacesAndNewlines)
+    if !trimmedProvider.isEmpty {
+      card.turnProvider = trimmedProvider
+    }
+    let errorEntry = updated[errorIndex]
+    updated[errorIndex] = WorkTimelineEntry(
+      id: errorEntry.id,
+      timestamp: errorEntry.timestamp,
+      rank: errorEntry.rank,
+      payload: .eventCard(card),
+      turnId: errorEntry.turnId
+    )
+
+    let hasProofOrSources = marker.proofCount > 0 || marker.sourceCount > 0
+    let hasUnfoldedWork: Bool = {
+      guard !marker.workSummaryInFold else { return false }
+      let toolCount = toolActivity?.completedByTurnId[marker.turnId]?.members.count ?? 0
+      let fileCount = toolActivity?.completedFilesByTurnId[marker.turnId]?.files.count ?? 0
+      return toolCount > 0 || fileCount > 0
+    }()
+
+    if !hasProofOrSources && !hasUnfoldedWork {
+      droppedMarkerIndices.insert(markerIndex)
+    } else {
+      // Keep the row solely for its proof/sources/tool toggles, quieted so it
+      // never screams a duplicate red `Failed` under the error block.
+      var quietMarker = marker
+      quietMarker.restartNotice = true
+      let markerEntry = updated[markerIndex]
+      updated[markerIndex] = WorkTimelineEntry(
+        id: markerEntry.id,
+        timestamp: markerEntry.timestamp,
+        rank: markerEntry.rank,
+        payload: .turnEndMarker(quietMarker),
+        turnId: markerEntry.turnId
+      )
+    }
+  }
+
+  guard !droppedMarkerIndices.isEmpty else { return updated }
+  return updated.enumerated().compactMap { index, entry in
+    droppedMarkerIndices.contains(index) ? nil : entry
+  }
 }
 
 private extension WorkTurnFoldRole {
@@ -5515,7 +5633,7 @@ func eventCard(
           noticeKind: "auth"
         )
       }
-      return WorkEventCardModel(
+      var card = WorkEventCardModel(
         id: envelope.id,
         kind: "error",
         // The card below fixes it: a sign-in on the computer, or on ADE Cloud the account's Claude pass.
@@ -5529,6 +5647,8 @@ func eventCard(
         technicalDetail: detail ?? message,
         nextAction: nil
       )
+      card.errorCategory = "auth"
+      return card
     case .error(let message, let detail, _, _, _, _) where workAdeFreeDayIsUsed(message):
       // Every DAEX Free Model stops until midnight UTC: say when, in the person's own time.
       let reset = workAdeFreeNextReset(after: workParsedDate(envelope.timestamp) ?? Date())
@@ -5546,13 +5666,14 @@ func eventCard(
         nextAction: "Switch to another model to keep going in this chat."
       )
       card.offersModelSwitch = true
+      card.errorCategory = "rate_limit"
       return card
     case .error(let message, let detail, let category, _, let title, let nextAction):
       // Title, next action and the technical fold are already resolved on the
       // event — the host's presentation when it sent one, the per-category
       // derivation when it did not. Only the glyph and tint come from here.
       let errorStyle = errorPresentation(for: category)
-      return WorkEventCardModel(
+      var card = WorkEventCardModel(
         id: envelope.id,
         kind: "error",
         title: title,
@@ -5565,6 +5686,8 @@ func eventCard(
         technicalDetail: detail,
         nextAction: nextAction
       )
+      card.errorCategory = category
+      return card
     case .done:
       // Usage is drawn on the turn-end line. Avoid a generic event card here
       // because the host summary often contains raw JSON.

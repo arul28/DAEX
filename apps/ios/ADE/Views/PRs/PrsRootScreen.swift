@@ -46,6 +46,7 @@ struct PRsTabView: View, Equatable {
   @State private var githubRateLimitNotice: String?
   @State private var createPresented = false
   @State private var createInitialLaneId: String?
+  @State private var createPrErrorMessage: String?
   @State private var refreshFeedbackToken = 0
   @State private var lastPrsLocalProjectionReload = Date.distantPast
   @State private var lastHandledPrsProjectionKey: String?
@@ -384,6 +385,7 @@ struct PRsTabView: View, Equatable {
       githubExternalHistoryLoaded = false
       isLoadingExternalHistory = false
       errorMessage = nil
+      createPrErrorMessage = nil
       githubHistoryPageLimit = 2
       laneContextLaneId = nil
       duoSelectedPrId = nil
@@ -435,6 +437,7 @@ struct PRsTabView: View, Equatable {
     }
     .sheet(isPresented: $createPresented, onDismiss: {
       createInitialLaneId = nil
+      createPrErrorMessage = nil
     }) {
       createPrWizardSheet
     }
@@ -775,12 +778,38 @@ struct PRsTabView: View, Equatable {
             .adeFlatRow(separator: .hidden)
         }
         if let hydrationNotice {
-          ADEFlatInlineNotice(message: hydrationNotice.title, retry: { Task { await reload(refreshRemote: true) } })
-            .adeFlatRow(separator: .hidden)
+          let isGitHubAuth = isGitHubAuthErrorMessage(hydrationNotice.title)
+            || (prsStatus.lastError.map(isGitHubAuthErrorMessage) ?? false)
+          VStack(alignment: .leading, spacing: 8) {
+            ADEFlatInlineNotice(
+              message: hydrationNotice.title,
+              retry: isGitHubAuth ? nil : { Task { await reload(refreshRemote: true) } }
+            )
+            if isGitHubAuth {
+              GitHubAuthRecoveryControls(
+                onConnected: { await reload(refreshRemote: true) },
+                onRetry: { Task { await reload(refreshRemote: true) } }
+              )
+            }
+          }
+          .adeFlatRow(separator: .hidden)
         }
         if let viewError {
-          ADEFlatInlineNotice(message: viewError, tint: ADEColor.danger, retry: { Task { await reload(refreshRemote: true) } })
-            .adeFlatRow(separator: .hidden)
+          let isGitHubAuth = isGitHubAuthErrorMessage(viewError)
+          VStack(alignment: .leading, spacing: 8) {
+            ADEFlatInlineNotice(
+              message: viewError,
+              tint: ADEColor.danger,
+              retry: isGitHubAuth ? nil : { Task { await reload(refreshRemote: true) } }
+            )
+            if isGitHubAuth {
+              GitHubAuthRecoveryControls(
+                onConnected: { await reload(refreshRemote: true) },
+                onRetry: { Task { await reload(refreshRemote: true) } }
+              )
+            }
+          }
+          .adeFlatRow(separator: .hidden)
         }
         // The in-flight label reads from the durable service registry, so it
         // survives a tab switch and remount.
@@ -1407,6 +1436,7 @@ struct PRsTabView: View, Equatable {
       lanes: lanes,
       createCapabilities: mobileSnapshot?.createCapabilities,
       initialLaneId: createInitialLaneId,
+      externalErrorMessage: createPrErrorMessage,
       onCreateSingle: handleCreateSinglePr
     )
     .environmentObject(syncService)
@@ -1426,7 +1456,8 @@ struct PRsTabView: View, Equatable {
     reviewers: [String],
     strategy: String?
   ) async -> Bool {
-    await performPrRootAction(
+    createPrErrorMessage = nil
+    return await performPrRootAction(
       "Creating pull request",
       operation: {
         try await syncService.createPullRequest(
@@ -1441,8 +1472,12 @@ struct PRsTabView: View, Equatable {
         )
       },
       onSuccess: {
+        createPrErrorMessage = nil
         createInitialLaneId = nil
         createPresented = false
+      },
+      onFailure: { message in
+        createPrErrorMessage = message
       }
     )
   }
@@ -1565,7 +1600,8 @@ struct PRsTabView: View, Equatable {
   private func performPrRootAction(
     _ label: String,
     operation: @escaping () async throws -> Void,
-    onSuccess: @escaping @MainActor () -> Void = {}
+    onSuccess: @escaping @MainActor () -> Void = {},
+    onFailure: (@MainActor (String) -> Void)? = nil
   ) async -> Bool {
     let token = syncService.beginPrAction(key: Self.rootActionKey, label: label)
     defer { syncService.endPrAction(key: Self.rootActionKey, token: token) }
@@ -1577,6 +1613,7 @@ struct PRsTabView: View, Equatable {
       return true
     } catch {
       let message = error.localizedDescription
+      onFailure?(message)
       await reload(refreshRemote: false)
       toast = ADEToastMessage(text: message, kind: .failure)
       return false

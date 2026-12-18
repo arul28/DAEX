@@ -373,10 +373,14 @@ extension WorkChatSessionView {
 
   /// "A newer version is out", while the chat is still on the older one.
   /// The sign-in card takes the composer's place, and this with it. Hidden
-  /// while a turn runs, as on desktop: a model change then restarts the
-  /// chat's runtime and would stop the answer being written.
+  /// while a turn runs (as on desktop) and suppressed while reconnecting or
+  /// offline so non-urgent promo tabs never stack awkwardly over the composer.
   var shownModelUpgradeOffer: WorkModelUpgrade? {
-    guard inputLockMessage == nil, !isStreamingTurn, canSwitchChatModel, let modelUpgradeOffer,
+    guard inputLockMessage == nil,
+          !isStreamingTurn,
+          !isChatReconnectingOrOffline,
+          canSwitchChatModel,
+          let modelUpgradeOffer,
           modelUpgradeOffer.fromModelId == chatSummaryContext.currentModelId else { return nil }
     return modelUpgradeOffer
   }

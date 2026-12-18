@@ -886,6 +886,36 @@ struct WorkSessionDestinationView: View {
     )
   }
 
+  /// Connection state displayed flush inside the top navigation pill and on
+  /// the right-side cloud status dot. Intentionally sleeping DAEX Cloud
+  /// computers keep their own computer-power state unless the cloud API itself
+  /// is unreachable.
+  var sessionHeaderConnectionState: WorkChatHeaderConnectionState {
+    if workChatPreviewForcesReconnecting {
+      return .reconnecting
+    }
+    let isCloudChat = !personalChat && sessionCloudLaneState != nil
+    if isCloudChat {
+      if syncService.cloudServerLastReadFailed {
+        return .offline
+      }
+      if sessionCloudLaneState != .awake {
+        return .connected
+      }
+    }
+    switch syncService.connectionHealth.transport {
+    case .connecting:
+      return .reconnecting
+    case .disconnected, .unreachable:
+      return hostReachable ? .connected : .offline
+    case .connected:
+      if !hostReachable && !isCloudChat {
+        return .reconnecting
+      }
+      return .connected
+    }
+  }
+
   /// Summary the composer's model/permission controls render from. Every other
   /// status read coalesces `chatSummary ?? initialChatSummary`, but the composer
   /// context was the lone consumer reading bare `chatSummary` — so a
@@ -1188,7 +1218,11 @@ struct WorkSessionDestinationView: View {
     HStack(spacing: 8) {
       // An ADE Cloud chat's computer: asleep, waking or awake. Shown before
       // the chat's row loads too (an asleep chat with nothing cached).
-      CloudLaneHeaderStateButton(fleetKey: sessionCloudMachineKey, turnRunning: chatTurnRuns)
+      CloudLaneHeaderStateButton(
+        fleetKey: sessionCloudMachineKey,
+        turnRunning: chatTurnRuns,
+        connectionState: sessionHeaderConnectionState
+      )
       // The chat's machine is short of memory; hidden while it is healthy.
       MachineMemoryStressHeaderButton(fleetKey: sessionCloudMachineKey, machineName: syncService.chatMachineName(sessionId: sessionId))
       // The lane is shared: who has access, filled while a guest is here now.
@@ -1212,7 +1246,12 @@ struct WorkSessionDestinationView: View {
   /// The same controls as rail buttons (the Duo's outer display).
   @ViewBuilder
   var sessionRailControls: some View {
-    CloudLaneHeaderStateButton(fleetKey: sessionCloudMachineKey, inToolbar: true, turnRunning: chatTurnRuns)
+    CloudLaneHeaderStateButton(
+      fleetKey: sessionCloudMachineKey,
+      inToolbar: true,
+      turnRunning: chatTurnRuns,
+      connectionState: sessionHeaderConnectionState
+    )
     MachineMemoryStressHeaderButton(fleetKey: sessionCloudMachineKey, machineName: syncService.chatMachineName(sessionId: sessionId), inToolbar: true)
     if let shareState = chatLaneShareState {
       LaneShareHeaderButton(state: shareState, inToolbar: true)
@@ -2576,6 +2615,7 @@ struct WorkSessionDestinationView: View {
         mode: sessionChromeMode,
         title: sessionDestinationNavigationTitle,
         subtitle: sessionDestinationNavigationSubtitle,
+        connectionState: sessionHeaderConnectionState,
         leadingSymbol: "sidebar.left",
         leadingLabel: duoShowsSidebar ? "Hide chats" : "Show chats",
         leadingIdentifier: "Duo.Work.SidebarToggle",
@@ -5322,6 +5362,7 @@ private struct WorkSessionNavigationChromeModifier<TrailingControls: View>: View
   let mode: WorkSessionNavigationChrome
   let title: String
   let subtitle: String?
+  let connectionState: WorkChatHeaderConnectionState
   /// Overrides Back for `.column` and any other mode that supplies one. Nil
   /// keeps the pushed-detail dismiss.
   let onBack: (() -> Void)?
@@ -5373,6 +5414,7 @@ private struct WorkSessionNavigationChromeModifier<TrailingControls: View>: View
           WorkChatGlassHeader(
             title: title,
             subtitle: subtitle,
+            connectionState: connectionState,
             onBack: {
               if let onBack {
                 onBack()
@@ -5406,6 +5448,7 @@ private struct WorkSessionNavigationChromeModifier<TrailingControls: View>: View
           WorkChatGlassHeader(
             title: title,
             subtitle: subtitle,
+            connectionState: connectionState,
             onBack: { onBack?() },
             trailingControls: trailingControls,
             leadingSymbol: leadingSymbol,
@@ -5449,6 +5492,7 @@ extension View {
     mode: WorkSessionNavigationChrome,
     title: String,
     subtitle: String? = nil,
+    connectionState: WorkChatHeaderConnectionState = .connected,
     leadingSymbol: String = "chevron.left",
     leadingLabel: String = "Back",
     leadingIdentifier: String = "Work.Chat.Header.Back",
@@ -5461,6 +5505,7 @@ extension View {
         mode: mode,
         title: title,
         subtitle: subtitle,
+        connectionState: connectionState,
         onBack: onBack,
         leadingSymbol: leadingSymbol,
         leadingLabel: leadingLabel,
@@ -5472,6 +5517,46 @@ extension View {
   }
 }
 
+/// Live connection state shown flush inside the chat's top navigation pill and
+/// mirrored onto the right-side cloud status dot.
+enum WorkChatHeaderConnectionState: Equatable {
+  case connected
+  case reconnecting
+  case offline
+}
+
+/// Compact pulsing status dot whose layout footprint stays strictly `size × size`
+/// so the breathing halo never shifts adjacent caption text or inflates pill height.
+struct WorkPulsingStatusDot: View {
+  let color: Color
+  var size: CGFloat = 6
+  var pulsing: Bool = true
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
+  @Environment(\.scenePhase) private var scenePhase
+
+  var body: some View {
+    ZStack {
+      if pulsing && ADEMotion.allowsAnimation(reduceMotion: reduceMotion, scenePhase: scenePhase) {
+        Circle()
+          .fill(color.opacity(0.42))
+          .frame(width: size * 1.9, height: size * 1.9)
+          .phaseAnimator([false, true]) { mark, expanded in
+            mark
+              .scaleEffect(expanded ? 1.15 : 0.65)
+              .opacity(expanded ? 0.08 : 0.72)
+          } animation: { _ in
+            .easeInOut(duration: 1.15)
+          }
+      }
+      Circle()
+        .fill(color)
+        .frame(width: size, height: size)
+    }
+    .frame(width: size, height: size)
+    .accessibilityHidden(true)
+  }
+}
+
 /// The header's secondary line: the machine name, or nothing when unknown.
 func workChatHeaderSubtitle(machineName: String?) -> String? {
   guard let machine = machineName?.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -5480,13 +5565,14 @@ func workChatHeaderSubtitle(machineName: String?) -> String? {
 }
 
 /// The chat thread's header: an independent round glass back button, the
-/// title (one line) over the machine name in a glass capsule that takes the
-/// width between the back button and the trailing actions. No bar and no
-/// scrim behind it — the thread runs edge to edge, up under the status bar,
-/// and only the controls themselves are glass.
+/// title (one line) over the machine name (or flush `Reconnecting…` / `Offline`
+/// status) in a glass capsule that takes the width between the back button and
+/// the trailing actions. No bar and no scrim behind it — the thread runs edge
+/// to edge, up under the status bar, and only the controls themselves are glass.
 struct WorkChatGlassHeader<TrailingControls: View>: View {
   let title: String
   let subtitle: String?
+  var connectionState: WorkChatHeaderConnectionState = .connected
   let onBack: () -> Void
   let trailingControls: () -> TrailingControls
   /// The leading control. A pushed chat is a back chevron; a split column swaps
@@ -5494,6 +5580,8 @@ struct WorkChatGlassHeader<TrailingControls: View>: View {
   var leadingSymbol = "chevron.left"
   var leadingLabel = "Back"
   var leadingIdentifier = "Work.Chat.Header.Back"
+
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
   var body: some View {
     HStack(alignment: .center, spacing: 8) {
@@ -5520,6 +5608,10 @@ struct WorkChatGlassHeader<TrailingControls: View>: View {
     return subtitle
   }
 
+  private var showsSubtitleSlot: Bool {
+    connectionState != .connected || trimmedSubtitle != nil
+  }
+
   private var titleCapsule: some View {
     VStack(alignment: .leading, spacing: 0) {
       Text(title)
@@ -5527,12 +5619,8 @@ struct WorkChatGlassHeader<TrailingControls: View>: View {
         .foregroundStyle(ADEColor.textPrimary)
         .lineLimit(1)
         .truncationMode(.tail)
-      if let trimmedSubtitle {
-        Text(trimmedSubtitle)
-          .font(.caption2.weight(.medium))
-          .foregroundStyle(ADEColor.textSecondary)
-          .lineLimit(1)
-          .truncationMode(.middle)
+      if showsSubtitleSlot {
+        headerSubtitleSlot
       }
     }
     .padding(.horizontal, 16)
@@ -5542,8 +5630,44 @@ struct WorkChatGlassHeader<TrailingControls: View>: View {
     // text sizes keep a title that fits beside the back button.
     .dynamicTypeSize(...workComposerMaxDynamicType)
     .workChatGlass(in: Capsule(style: .continuous))
+    .animation(reduceMotion ? nil : .easeInOut(duration: 0.25), value: connectionState)
     .accessibilityElement(children: .combine)
     .accessibilityAddTraits(.isHeader)
+    .accessibilityIdentifier("Work.Chat.Header.TitleCapsule")
+  }
+
+  @ViewBuilder
+  private var headerSubtitleSlot: some View {
+    ZStack(alignment: .leading) {
+      if connectionState == .connected, let trimmedSubtitle {
+        Text(trimmedSubtitle)
+          .font(.caption2.weight(.medium))
+          .foregroundStyle(ADEColor.textSecondary)
+          .lineLimit(1)
+          .truncationMode(.middle)
+          .contentTransition(.opacity)
+          .transition(.opacity)
+          .accessibilityIdentifier("Work.Chat.Header.Subtitle")
+      } else if connectionState != .connected {
+        let isReconnecting = connectionState == .reconnecting
+        HStack(spacing: 5) {
+          WorkPulsingStatusDot(
+            color: ADEColor.warning,
+            size: 6,
+            pulsing: isReconnecting
+          )
+          Text(isReconnecting ? "Reconnecting…" : "Offline")
+            .font(.caption2.weight(.medium))
+            .foregroundStyle(isReconnecting ? ADEColor.warningText : ADEColor.textSecondary)
+            .lineLimit(1)
+            .truncationMode(.tail)
+        }
+        .contentTransition(.opacity)
+        .transition(.opacity)
+        .accessibilityIdentifier("Work.Chat.Header.ConnectionStatus")
+      }
+    }
+    .frame(maxWidth: .infinity, alignment: .leading)
   }
 }
 

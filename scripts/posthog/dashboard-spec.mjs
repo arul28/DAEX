@@ -29,6 +29,8 @@ export const EVENTS = Object.freeze({
   ACCOUNT_SESSION_UNREADABLE: "ade_account_session_unreadable",
   // One per resource-pressure episode, from the machine brain's five-minute sample.
   RESOURCE_PRESSURE: "ade_resource_pressure",
+  // Active GitHub auth method snapshot, emitted once on first resolved status and on change.
+  GITHUB_AUTH_RESOLVED: "ade_github_auth_resolved",
   // Computer use: half-hour rollups, so every sum weighs by `call_count`.
   CUA_OBSERVE: "cua_observe",
   CUA_ACTION: "cua_action",
@@ -266,7 +268,7 @@ const BACKGROUND_EVENT_NAMES = Object.freeze([
   EVENTS.UPDATE_AUTO_APPLIED, EVENTS.UPDATE_AUTO_APPLY_CANCELLED, EVENTS.UPDATE_PROMPTED,
   EVENTS.BRAIN_RECOVERED, EVENTS.RENDERER_RECOVERED, EVENTS.PUBLISH_FAILING, EVENTS.RELAY_SUPPRESSED,
   EVENTS.ACCOUNT_SESSION_UNREADABLE, EVENTS.TOOL_FETCHED, EVENTS.BRAIN_ACTION_FAILED,
-  EVENTS.RESOURCE_PRESSURE,
+  EVENTS.RESOURCE_PRESSURE, EVENTS.GITHUB_AUTH_RESOLVED,
   EVENTS.CUA_OBSERVE, EVENTS.CUA_ACTION, EVENTS.CUA_REPLAY, EVENTS.CUA_JEV_ROUTE,
   EVENTS.MOBILE_ERROR, EVENTS.EXCEPTION, "$identify",
 ]);

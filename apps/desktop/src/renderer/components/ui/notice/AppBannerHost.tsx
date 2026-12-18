@@ -1,10 +1,15 @@
-import { useCallback, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { createPortal } from "react-dom";
 import { CaretRight } from "@phosphor-icons/react";
 import { useBannerDismissals } from "../../../lib/bannerDismiss";
+import {
+  trackAppBannerClicked,
+  trackAppBannerDismissed,
+  trackAppBannerShown,
+} from "../../../lib/bannerAnalytics";
 import { FLOATS_OVER_BROWSER_PROPS } from "../overlayState";
 import { Z_LAYERS } from "../zLayers";
-import { Banner, isDurableDismiss } from "./Banner";
+import { Banner, isDurableDismiss, type BannerModel } from "./Banner";
 import { useAppBannerAnchor } from "./appBannerAnchor";
 import { useAppBannerEntries, type AppBannerEntry } from "./appBannerStore";
 import { NOTICE_TONE_RANK } from "./noticeTones";
@@ -25,7 +30,7 @@ import { NOTICE_TONE_RANK } from "./noticeTones";
  * they start to the right of the project sidebar instead of across it.
  */
 
-const MAX_DOCKED = 2;
+const MAX_DOCKED = 1;
 const MAX_FLOATING = 2;
 
 function byPriority(a: AppBannerEntry, b: AppBannerEntry): number {
@@ -58,12 +63,43 @@ export function AppBannerHost(): JSX.Element | null {
   }, [entries, dismissals]);
 
   const handleDurableDismiss = useCallback(
-    (d: { key: string; fingerprint: string }) => dismissals.dismiss(d.key, d.fingerprint),
+    (model: BannerModel, d: { key: string; fingerprint: string }) => {
+      trackAppBannerDismissed(model);
+      dismissals.dismiss(d.key, d.fingerprint);
+    },
     [dismissals],
   );
 
+  const instrumentModel = useCallback((model: BannerModel): BannerModel => ({
+    ...model,
+    actions: model.actions?.map((action) => ({
+      ...action,
+      onClick: action.onClick
+        ? () => {
+          trackAppBannerClicked(model);
+          action.onClick?.();
+        }
+        : undefined,
+    })),
+    dismiss: model.dismiss && "onDismiss" in model.dismiss
+      ? {
+        ...model.dismiss,
+        onDismiss: () => {
+          trackAppBannerDismissed(model);
+          if (model.dismiss && "onDismiss" in model.dismiss) model.dismiss.onDismiss();
+        },
+      }
+      : model.dismiss,
+  }), []);
+
   const visible = docked.slice(0, MAX_DOCKED);
   const overflow = docked.slice(MAX_DOCKED);
+
+  useEffect(() => {
+    for (const entry of [...visible, ...(expanded ? overflow : []), ...floating]) {
+      trackAppBannerShown(entry.model);
+    }
+  }, [visible, expanded, overflow, floating]);
 
   if (docked.length === 0 && floating.length === 0) return null;
 
@@ -79,7 +115,20 @@ export function AppBannerHost(): JSX.Element | null {
           style={{ display: "flex", flexDirection: "column", gap: 6, flexShrink: 0, margin: "6px 8px 0" }}
         >
           {visible.map((entry) => (
-            <Banner key={entry.id} model={entry.model} layout="docked" onDurableDismiss={handleDurableDismiss} />
+            <div
+              key={entry.id}
+              onClickCapture={(event) => {
+                if ((event.target as HTMLElement | null)?.closest?.("a[href]")) {
+                  trackAppBannerClicked(entry.model);
+                }
+              }}
+            >
+              <Banner
+                model={instrumentModel(entry.model)}
+                layout="docked"
+                onDurableDismiss={(d) => handleDurableDismiss(entry.model, d)}
+              />
+            </div>
           ))}
           {overflow.length > 0 ? (
             <>
@@ -114,7 +163,20 @@ export function AppBannerHost(): JSX.Element | null {
               </button>
               {expanded
                 ? overflow.map((entry) => (
-                    <Banner key={entry.id} model={entry.model} layout="docked" onDurableDismiss={handleDurableDismiss} />
+                    <div
+                      key={entry.id}
+                      onClickCapture={(event) => {
+                        if ((event.target as HTMLElement | null)?.closest?.("a[href]")) {
+                          trackAppBannerClicked(entry.model);
+                        }
+                      }}
+                    >
+                      <Banner
+                        model={instrumentModel(entry.model)}
+                        layout="docked"
+                        onDurableDismiss={(d) => handleDurableDismiss(entry.model, d)}
+                      />
+                    </div>
                   ))
                 : null}
             </>
@@ -141,8 +203,21 @@ export function AppBannerHost(): JSX.Element | null {
           }}
         >
           {floating.map((entry) => (
-            <div key={entry.id} {...FLOATS_OVER_BROWSER_PROPS} style={{ pointerEvents: "auto", maxWidth: "100%" }}>
-              <Banner model={entry.model} layout="floating" onDurableDismiss={handleDurableDismiss} />
+            <div
+              key={entry.id}
+              {...FLOATS_OVER_BROWSER_PROPS}
+              style={{ pointerEvents: "auto", maxWidth: "100%" }}
+              onClickCapture={(event) => {
+                if ((event.target as HTMLElement | null)?.closest?.("a[href]")) {
+                  trackAppBannerClicked(entry.model);
+                }
+              }}
+            >
+              <Banner
+                model={instrumentModel(entry.model)}
+                layout="floating"
+                onDurableDismiss={(d) => handleDurableDismiss(entry.model, d)}
+              />
             </div>
           ))}
         </div>

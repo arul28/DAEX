@@ -2316,6 +2316,8 @@ enum ADEPreviewScreen: String, CaseIterable {
   /// The preview card after the brain refused an answer: its options expired.
   case applePlanExpired = "apple-plan-expired"
   case applePlanLink = "apple-plan-link"
+  /// Side-by-side connected/reconnecting top nav pill + merged turn-error blocks.
+  case turnErrorReconnecting = "turn-error-reconnecting"
 
   /// `-adePreviewScreen <value>`. Matches the shape `simctl launch` and the
   /// Xcode scheme editor both use for launch arguments.
@@ -2936,6 +2938,7 @@ struct ADEPreviewScreenHost: View {
     case .applePlanLegacy: WorkApplePlanCardPreview(variant: "legacy")
     case .applePlanExpired: WorkApplePlanCardPreview(variant: "preview", expired: true)
     case .applePlanLink: WorkApplePhoneLinkPreview()
+    case .turnErrorReconnecting: WorkChatErrorAndReconnectingPreviewHarness()
     }
   }
 }

@@ -930,7 +930,7 @@ export function describeGithubCliBanner(status: GitHubStatus, cliOnly = false): 
       title: "GitHub write access isn't connected",
       detail: cliOnly
         ? "Give your GitHub CLI sign-in permission to change this repository, then check again."
-        : `The ${BRAND.NAME} GitHub App can keep pull request data fresh, but GitHub CLI or a personal access token is needed for create, update, and merge actions.`,
+        : `Approve write permissions on the ${BRAND.NAME} GitHub App, or connect GitHub CLI or a personal access token for create, update, and merge actions.`,
       action: "Connect GitHub",
       target: "github-settings",
     };

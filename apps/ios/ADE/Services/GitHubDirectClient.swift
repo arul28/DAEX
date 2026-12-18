@@ -509,10 +509,16 @@ final class GitHubDirectClient {
     rateLimit = nil
   }
 
-  /// The person changed the App's installations on GitHub.
-  func forgetInstallations() {
+  /// Clears the 5-minute repository access diagnosis caches so the next read
+  /// or permission check reflects changes made on GitHub.
+  func invalidateDiagnoses() {
     diagnoses = [:]
     batchDiagnoses = [:]
+  }
+
+  /// The person changed the App's installations on GitHub.
+  func forgetInstallations() {
+    invalidateDiagnoses()
   }
 
   /// When background reads may run again, or nil when they may run now.

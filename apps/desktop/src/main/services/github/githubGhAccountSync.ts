@@ -51,6 +51,10 @@ import {
   encodeUpdatedOffHereUserIds,
   isCloudComputerRuntime,
 } from "./accountGithubTokenItem";
+import {
+  GH_EXPIRY_REFRESH_LEAD_MS,
+  GH_UNKNOWN_EXPIRY_RECHECK_MS,
+} from "./ghCliAuth";
 import { BRAND } from "../../../shared/brand";
 
 /** The account's copy of a `gh` login, adopted on this machine. Holds nothing else. */
@@ -83,7 +87,24 @@ type Logger = {
   warn?(event: string, meta?: Record<string, unknown>): void;
 } | null | undefined;
 
-type AccountGhValue = { kind: "token"; token: string } | { kind: "removed" };
+type AccountGhValue =
+  | {
+    kind: "token";
+    token: string;
+    expiring: boolean;
+    expiresAt: string | null;
+    expiresAtMs: number | null;
+  }
+  | { kind: "removed" };
+
+function parseIsoTimestamp(raw: unknown): { iso: string; ms: number } | null {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const ms = Date.parse(trimmed);
+  if (!Number.isFinite(ms)) return null;
+  return { iso: new Date(ms).toISOString(), ms };
+}
 
 function decodeAccountGhValue(raw: string | null | undefined): AccountGhValue | null {
   if (!raw) return null;
@@ -92,10 +113,68 @@ function decodeAccountGhValue(raw: string | null | undefined): AccountGhValue | 
     if (!parsed || typeof parsed !== "object" || parsed.v !== 1) return null;
     if (parsed.removed === true) return { kind: "removed" };
     const token = typeof parsed.token === "string" ? parsed.token.trim() : "";
-    return token ? { kind: "token", token } : null;
+    if (!token) return null;
+    const expiry = parseIsoTimestamp(parsed.expiresAt);
+    const expiring = parsed.expiring === true || expiry !== null;
+    return {
+      kind: "token",
+      token,
+      expiring,
+      expiresAt: expiry?.iso ?? null,
+      expiresAtMs: expiry?.ms ?? null,
+    };
   } catch {
     return null;
   }
+}
+
+function encodeAccountGhTokenValue(
+  token: string,
+  meta?: { expiring?: boolean; expiresAt?: string | null },
+): { v: 1; token: string; expiring?: true; expiresAt?: string } {
+  const expiry = parseIsoTimestamp(meta?.expiresAt);
+  const expiring = meta?.expiring === true || expiry !== null;
+  if (!expiring) return { v: 1, token };
+  return {
+    v: 1,
+    token,
+    expiring: true,
+    ...(expiry ? { expiresAt: expiry.iso } : {}),
+  };
+}
+
+export type LocalGhTokenMeta = {
+  expiring?: boolean;
+  expiresAt?: string | null;
+};
+
+export type LocalGhTokenResult =
+  | string
+  | null
+  | {
+    token: string | null;
+    expiring?: boolean;
+    expiresAt?: string | null;
+  };
+
+type NormalizedLocalGhToken = {
+  token: string | null;
+  expiring: boolean;
+  expiresAt: string | null;
+  expiresAtMs: number | null;
+};
+
+function normalizeLocalGhToken(value: LocalGhTokenResult, meta?: LocalGhTokenMeta): NormalizedLocalGhToken {
+  if (typeof value === "string" || value == null) {
+    const token = value?.trim() || null;
+    const expiry = token ? parseIsoTimestamp(meta?.expiresAt) : null;
+    const expiring = Boolean(token && (meta?.expiring === true || expiry !== null));
+    return { token, expiring, expiresAt: expiry?.iso ?? null, expiresAtMs: expiry?.ms ?? null };
+  }
+  const token = value.token?.trim() || null;
+  const expiry = token ? parseIsoTimestamp(value.expiresAt ?? meta?.expiresAt) : null;
+  const expiring = Boolean(token && (value.expiring === true || meta?.expiring === true || expiry !== null));
+  return { token, expiring, expiresAt: expiry?.iso ?? null, expiresAtMs: expiry?.ms ?? null };
 }
 
 function tokenDigest(token: string): string {
@@ -156,9 +235,10 @@ export type GithubGhAccountSyncArgs = {
   logger?: Logger;
   /**
    * This machine's `gh` token, from the service's own cached lookup. `fresh`
-   * asks it to skip its success cache, because hosts.yml just changed.
+   * asks it to skip its success cache, because hosts.yml changed or an
+   * expiring token is approaching renewal.
    */
-  readLocalGhToken: (options: { fresh: boolean }) => Promise<string | null>;
+  readLocalGhToken: (options: { fresh: boolean }) => Promise<LocalGhTokenResult>;
   readGhHostsSignature?: () => Promise<string>;
   readGhLoginHost?: () => Promise<"github.com" | "other" | "unknown">;
   readEnvironmentTokens?: () => string[];
@@ -169,6 +249,8 @@ export type GithubGhAccountSyncArgs = {
   onChanged?: () => void;
   /** True on a DAEX Cloud computer (which always adopts account GitHub credentials and cannot opt out). */
   isCloudComputer?: () => boolean;
+  /** Clock seam for tests. */
+  now?: () => number;
 };
 
 export type GithubGhAccountState = {
@@ -227,20 +309,78 @@ export function createGithubGhAccountSync(args: GithubGhAccountSyncArgs) {
     }
   };
   const readEnvironmentTokens = args.readEnvironmentTokens ?? defaultEnvironmentTokens;
+  const now = args.now ?? (() => Date.now());
   const vaultRef = { scope: ACCOUNT_SCOPE_ALL, kind: GITHUB_GH_VAULT_KIND, key: GITHUB_GH_VAULT_KEY };
 
   // What this process last saw. `undefined` = never looked.
   let observedSignature: string | null = null;
   let observedToken: string | null | undefined;
+  let observedExpiring = false;
+  let observedExpiresAt: string | null = null;
+  let observedExpiresAtMs: number | null = null;
+  let observedAtMs = 0;
   let lastAccountStateUserId: string | null = null;
   let lastAccountState: "unknown" | "absent" | "active" | "removed" = "unknown";
   let lastAccountDigest: string | null = null;
   let collisionLogged = false;
   let hydrateInFlight: Promise<void> | null = null;
   let hydrateQueued = false;
+  let proactiveRefreshTimer: ReturnType<typeof setTimeout> | null = null;
+  let proactiveRefreshTargetMs: number | null = null;
+  let rejectedRefreshInFlight: { token: string; promise: Promise<string | null> } | null = null;
+  let lastRejectedRefresh: { token: string; at: number } | null = null;
   // Background syncs and the person's own changes run one at a time, so a
   // sync that read the vault before a removal cannot publish over it.
   let queue: Promise<unknown> = Promise.resolve();
+
+  const clearProactiveRefresh = (): void => {
+    if (proactiveRefreshTimer) {
+      clearTimeout(proactiveRefreshTimer);
+      proactiveRefreshTimer = null;
+    }
+    proactiveRefreshTargetMs = null;
+  };
+
+  const scheduleProactiveRefresh = (targetMs: number | null): void => {
+    if (targetMs === null || !accountUserId() || lastAccountState === "removed") {
+      clearProactiveRefresh();
+      return;
+    }
+    if (proactiveRefreshTargetMs !== null && Math.abs(proactiveRefreshTargetMs - targetMs) < 5_000) {
+      return;
+    }
+    clearProactiveRefresh();
+    const delayMs = Math.max(15_000, Math.min(targetMs - now(), 24 * 60 * 60_000));
+    proactiveRefreshTargetMs = targetMs;
+    proactiveRefreshTimer = setTimeout(() => {
+      proactiveRefreshTimer = null;
+      proactiveRefreshTargetMs = null;
+      void hydrate();
+    }, delayMs);
+    proactiveRefreshTimer.unref?.();
+  };
+
+  const syncProactiveRefreshSchedule = (userId: string | null): void => {
+    if (!userId || !observedToken || !observedExpiring || lastAccountState === "removed") {
+      clearProactiveRefresh();
+      return;
+    }
+    const published = readPublishedDigest(userId);
+    const ownsVaultCopy = Boolean(
+      published
+      && lastAccountStateUserId === userId
+      && lastAccountState === "active"
+      && lastAccountDigest === published,
+    );
+    if (!ownsVaultCopy) {
+      clearProactiveRefresh();
+      return;
+    }
+    const targetMs = observedExpiresAtMs !== null
+      ? observedExpiresAtMs - GH_EXPIRY_REFRESH_LEAD_MS
+      : observedAtMs + GH_UNKNOWN_EXPIRY_RECHECK_MS;
+    scheduleProactiveRefresh(targetMs);
+  };
 
   const safeGet = (key: string): string | null => {
     try {
@@ -299,27 +439,58 @@ export function createGithubGhAccountSync(args: GithubGhAccountSyncArgs) {
    * timed out) is not a sign-out, and releasing on it would take the account's
    * copy from every other machine until the next lookup works.
    */
-  const readShareableLocal = async (options: { fresh?: boolean } = {}): Promise<{ known: boolean; token: string | null }> => {
+  const readShareableLocal = async (options: { fresh?: boolean } = {}): Promise<{
+    known: boolean;
+    token: string | null;
+    expiring: boolean;
+    expiresAt: string | null;
+    expiresAtMs: number | null;
+  }> => {
     const signature = await readSignature();
     const host = await readLoginHost();
-    const hostsChanged = options.fresh === true || (observedToken !== undefined && signature !== observedSignature);
+    const currentNow = now();
+    // On macOS and Windows, `gh` v2.108+ refreshes expiring tokens inside the
+    // OS keyring without touching `hosts.yml`. Re-ask `gh` fresh once the
+    // token enters `gh`'s 10-minute refresh leeway (or periodically when no
+    // expiry timestamp was reported) so refreshed tokens are published.
+    const expiringRefreshDue = Boolean(
+      observedToken
+      && observedExpiring
+      && (
+        (observedExpiresAtMs !== null && currentNow >= observedExpiresAtMs - GH_EXPIRY_REFRESH_LEAD_MS)
+        || (observedExpiresAtMs === null && currentNow - observedAtMs >= GH_UNKNOWN_EXPIRY_RECHECK_MS)
+      ),
+    );
+    const hostsChanged = options.fresh === true
+      || (observedToken !== undefined && signature !== observedSignature)
+      || expiringRefreshDue;
     // A failed lookup (hosts.yml lists github.com, no token came back) is asked
     // again on each sync. It is not `fresh`, so the service's own failure
     // backoff decides whether that starts `gh`.
     const lookupFailed = observedToken === null && host === "github.com";
-    let token: string | null;
+    let local: NormalizedLocalGhToken;
     if (observedToken !== undefined && !hostsChanged && !lookupFailed) {
-      token = observedToken;
+      local = {
+        token: observedToken,
+        expiring: observedExpiring,
+        expiresAt: observedExpiresAt,
+        expiresAtMs: observedExpiresAtMs,
+      };
     } else {
-      token = (await args.readLocalGhToken({ fresh: hostsChanged })) ?? null;
+      local = normalizeLocalGhToken(await args.readLocalGhToken({ fresh: hostsChanged }));
       observedSignature = signature;
-      observedToken = token;
+      observedToken = local.token;
+      observedExpiring = local.expiring;
+      observedExpiresAt = local.expiresAt;
+      observedExpiresAtMs = local.expiresAtMs;
+      observedAtMs = now();
     }
-    if (token && readEnvironmentTokens().includes(token)) return { known: false, token: null };
-    if (host === "unknown") return { known: false, token: null };
-    if (host === "other") return { known: true, token: null };
+    const empty = { expiring: false, expiresAt: null, expiresAtMs: null };
+    if (local.token && readEnvironmentTokens().includes(local.token)) return { known: false, token: null, ...empty };
+    if (host === "unknown") return { known: false, token: null, ...empty };
+    if (host === "other") return { known: true, token: null, ...empty };
     // hosts.yml lists a github.com login: with no token, the lookup failed.
-    return token ? { known: true, token } : { known: false, token: null };
+    return local.token ? { known: true, ...local } : { known: false, token: null, ...empty };
   };
 
   // Each write names the account it was decided for; the vault refuses it
@@ -393,6 +564,12 @@ export function createGithubGhAccountSync(args: GithubGhAccountSyncArgs) {
     if (accountUserId() !== userId) return;
 
     let accountToken = remote?.kind === "token" ? remote.token : null;
+    const remoteExpired = Boolean(
+      remote?.kind === "token"
+      && remote.expiresAtMs !== null
+      && now() >= remote.expiresAtMs,
+    );
+    const localValidForFailover = local.expiresAtMs === null || local.expiresAtMs > now() + 60_000;
     const published = readPublishedDigest(userId);
     if (remote?.kind === "removed") {
       // Removed stays until a person shares again. Nothing is published, but
@@ -405,18 +582,29 @@ export function createGithubGhAccountSync(args: GithubGhAccountSyncArgs) {
     } else if (local.known && local.token) {
       const localDigest = tokenDigest(local.token);
       const accountDigest = accountToken ? tokenDigest(accountToken) : null;
-      if (accountDigest === localDigest) {
+      const missingExpiryMetadata = remote?.kind === "token"
+        && accountDigest === localDigest
+        && local.expiring
+        && (!remote.expiring || (local.expiresAt !== null && remote.expiresAt !== local.expiresAt));
+      if (accountDigest === localDigest && !missingExpiryMetadata) {
         // The account already holds this login: this machine owns that copy,
         // so a later logout here releases it.
         if (published !== localDigest) writePublishedDigest(userId, localDigest);
-      } else if (!accountToken || published !== localDigest) {
-        // No copy yet, or a new login here since this machine last published:
-        // the newest login becomes the account's copy.
-        if (await setVaultValue(vault, { v: 1, token: local.token }, userId, read.revision)) {
+      } else if (
+        !accountToken
+        || published !== localDigest
+        || missingExpiryMetadata
+        || (remoteExpired && localValidForFailover)
+      ) {
+        // No copy yet, a new/refreshed login here since this machine last
+        // published, missing expiry metadata, or the account's copy expired
+        // while its owner slept: publish this machine's fresh token.
+        const payload = encodeAccountGhTokenValue(local.token, local);
+        if (await setVaultValue(vault, payload, userId, read.revision)) {
           writePublishedDigest(userId, localDigest);
           accountToken = local.token;
           collisionLogged = false;
-          args.logger?.info?.("github.gh_account_published", {});
+          args.logger?.info?.("github.gh_account_published", { expiring: local.expiring });
         }
       } else if (!collisionLogged) {
         // Another machine published a newer login. It stays; no values logged.
@@ -441,6 +629,7 @@ export function createGithubGhAccountSync(args: GithubGhAccountSyncArgs) {
     lastAccountStateUserId = userId;
     lastAccountState = remote?.kind === "removed" ? "removed" : accountToken ? "active" : "absent";
     lastAccountDigest = accountToken ? tokenDigest(accountToken) : null;
+    syncProactiveRefreshSchedule(userId);
     // Keep the account's copy only when it is not this machine's own login,
     // also while that login cannot be read here (it is still the published one),
     // and only while this computer has not opted out of adopting it.
@@ -554,14 +743,26 @@ export function createGithubGhAccountSync(args: GithubGhAccountSyncArgs) {
 
     /**
      * A GitHub status read just looked up this machine's `gh` token. A token
-     * different from the last one seen (a sign-in, a sign-out, a switch) is
-     * reconciled with the account now; the same token costs nothing.
+     * different from the last one seen (a sign-in, a sign-out, a refresh, or a
+     * switch) is reconciled with the account now; the same token costs nothing
+     * unless new expiry metadata was just discovered for it.
      */
-    noteLocalGhToken(token: string | null): void {
-      const next = token?.trim() || null;
-      if (observedToken !== undefined && observedToken === next) return;
+    noteLocalGhToken(token: string | null, meta?: LocalGhTokenMeta): void {
+      const normalized = normalizeLocalGhToken(token, meta);
+      const tokenUnchanged = observedToken !== undefined && observedToken === normalized.token;
+      const metadataDiscovered = tokenUnchanged
+        && normalized.token !== null
+        && (
+          (normalized.expiring && !observedExpiring)
+          || (normalized.expiresAt !== null && normalized.expiresAt !== observedExpiresAt)
+        );
+      if (tokenUnchanged && !metadataDiscovered) return;
       const first = observedToken === undefined;
-      observedToken = next;
+      observedToken = normalized.token;
+      observedExpiring = normalized.expiring;
+      observedExpiresAt = normalized.expiresAt;
+      observedExpiresAtMs = normalized.expiresAtMs;
+      observedAtMs = now();
       if (!accountUserId()) {
         // Nothing to reconcile; look again once signed in.
         if (first) observedToken = undefined;
@@ -586,6 +787,37 @@ export function createGithubGhAccountSync(args: GithubGhAccountSyncArgs) {
       return readCopy();
     },
 
+    /**
+     * GitHub rejected the adopted account copy (likely because an expiring
+     * `gh` token rotated on its owner machine). Pull from the vault once
+     * (coalesced, max once per 30 s per rejected token) and return the newer
+     * token if one arrived.
+     */
+    async refreshAdoptedTokenOnRejected(rejectedToken: string): Promise<string | null> {
+      const rejected = rejectedToken.trim();
+      if (!rejected || !accountUserId() || isOffHere(accountUserId())) return null;
+      if (rejectedRefreshInFlight && rejectedRefreshInFlight.token === rejected) {
+        return await rejectedRefreshInFlight.promise;
+      }
+      const currentNow = now();
+      if (lastRejectedRefresh && lastRejectedRefresh.token === rejected && currentNow - lastRejectedRefresh.at < 30_000) {
+        const latest = readCopy();
+        return latest && latest !== rejected ? latest : null;
+      }
+      lastRejectedRefresh = { token: rejected, at: currentNow };
+      const promise = (async () => {
+        await hydrate();
+        const latest = isOffHere(accountUserId()) ? null : readCopy();
+        return latest && latest !== rejected ? latest : null;
+      })();
+      rejectedRefreshInFlight = { token: rejected, promise };
+      try {
+        return await promise;
+      } finally {
+        if (rejectedRefreshInFlight?.promise === promise) rejectedRefreshInFlight = null;
+      }
+    },
+
     /** Take the `gh` login off the account; every machine drops its copy and none shares one until asked. */
     async removeFromAccount(): Promise<void> {
       const userId = accountUserId();
@@ -605,6 +837,7 @@ export function createGithubGhAccountSync(args: GithubGhAccountSyncArgs) {
         lastAccountStateUserId = userId;
         lastAccountState = "removed";
         lastAccountDigest = null;
+        clearProactiveRefresh();
         dropCopy();
       });
     },
@@ -623,7 +856,8 @@ export function createGithubGhAccountSync(args: GithubGhAccountSyncArgs) {
             ? "This computer has no GitHub CLI sign-in for github.com. Run `gh auth login`, then try again."
             : `${BRAND.NAME} can't read this computer's GitHub CLI sign-in. Run \`gh auth status\` to check it, and unset GH_TOKEN, GITHUB_TOKEN or GH_HOST if one is set.`);
         }
-        const result = await vault.set(vaultRef.scope, vaultRef.kind, vaultRef.key, JSON.stringify({ v: 1, token: local.token }), {
+        const payload = encodeAccountGhTokenValue(local.token, local);
+        const result = await vault.set(vaultRef.scope, vaultRef.kind, vaultRef.key, JSON.stringify(payload), {
           expectedAccountUserId: userId,
         });
         if (!result.ok) throw new Error(result.message || VAULT_WRITE_FAILED_MESSAGE);
@@ -635,6 +869,7 @@ export function createGithubGhAccountSync(args: GithubGhAccountSyncArgs) {
         lastAccountStateUserId = userId;
         lastAccountState = "active";
         lastAccountDigest = digest;
+        syncProactiveRefreshSchedule(userId);
         dropCopy();
       });
     },
@@ -668,10 +903,12 @@ export function createGithubGhAccountSync(args: GithubGhAccountSyncArgs) {
     /** At sign-out: drop the adopted copy. The account keeps its copy; this machine's own gh login is untouched. */
     purgeAccountCredentials(): void {
       const before = changeKey();
+      clearProactiveRefresh();
       dropCopy();
       lastAccountStateUserId = null;
       lastAccountState = "unknown";
       lastAccountDigest = null;
+      lastRejectedRefresh = null;
       notifyIfChanged(before);
     },
 

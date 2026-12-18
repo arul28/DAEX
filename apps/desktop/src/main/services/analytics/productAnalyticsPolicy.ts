@@ -45,10 +45,17 @@ import { JEV_FEATURES, JEV_KEY_SKIP_REASONS } from "../../../shared/types/jev";
 import { ADE_ACTION_DOMAIN_NAMES } from "../adeActions/domains";
 import { APPLE_DEVICE_ANALYTICS_OUTCOMES } from "../../../shared/types/iosSimulator";
 import { ANDROID_DEVICE_ANALYTICS_OUTCOMES } from "../../../shared/types/androidEmulator";
-import type {
-  ProductAnalyticsCapture,
-  ProductAnalyticsEventName,
-  ProductAnalyticsPropertyValue,
+import {
+  APP_BANNER_ANALYTICS_ACTIONS,
+  APP_BANNER_ANALYTICS_IDS,
+  APP_BANNER_ANALYTICS_TONES,
+  GITHUB_AUTH_CONNECT_MODE_VALUES,
+  GITHUB_AUTH_METHOD_VALUES,
+  GITHUB_GH_EXPIRING_VALUES,
+  GITHUB_WRITE_METHOD_VALUES,
+  type ProductAnalyticsCapture,
+  type ProductAnalyticsEventName,
+  type ProductAnalyticsPropertyValue,
 } from "../../../shared/types/productAnalytics";
 
 /** The `jev` daily summary row's counters (`captureDailyJevAnalytics`); numbers only. */
@@ -81,6 +88,7 @@ export const INTERNAL_ONLY_EVENTS = new Set<ProductAnalyticsEventName>([
   "ade_tool_fetched",
   "ade_brain_action_failed",
   "ade_resource_pressure",
+  "ade_github_auth_resolved",
   // Rolled up from agents' calls in the brain or main.
   "cua_observe", "cua_action", "cua_replay", "cua_jev_route",
   // Recorded by the co-pilot's service in the brain.
@@ -144,6 +152,9 @@ export const EVENT_DAILY_BUDGETS: Record<ProductAnalyticsEventName, number> = {
   // One per episode, and the brain dedupes per kind for six hours, so a machine
   // that stays short of memory all day sends at most four.
   ade_resource_pressure: 4,
+  // Emitted once per process on first resolved GitHub status and again only
+  // when one of its four closed fields changes (`githubAuthTelemetry.ts`).
+  ade_github_auth_resolved: 12,
   // One per distinct set of dimensions per half hour (`cuaProductAnalytics.ts`),
   // whatever the number of calls in it.
   cua_observe: 150,
@@ -201,6 +212,7 @@ export const EVENT_MINUTE_BUDGETS: Record<ProductAnalyticsEventName, number> = {
   // ceiling is what stops the first minute of an outage from spending the day.
   ade_brain_action_failed: 3,
   ade_resource_pressure: 1,
+  ade_github_auth_resolved: 3,
   // A window is sent at once; what does not fit waits for the next one.
   cua_observe: 30,
   cua_action: 50,
@@ -229,6 +241,8 @@ const STRING_PROPERTIES = new Set([
   "cua_surface", "backend", "diff_mode", "action_kind", "effect_status", "execution_tier", "confidence_bucket",
   "route", "cap_hit_reason",
   "copilot_mode", "copilot_end_reason", "brake_cause", "annotation_kind",
+  "auth_method", "write_method", "gh_expiring", "connect_mode",
+  "banner_id", "banner_action", "banner_tone",
 ]);
 const NUMBER_PROPERTIES = new Set([
   "sent_count", "dropped_count", "interaction_count", "session_count", "chat_session_count",
@@ -786,6 +800,13 @@ const ANALYTICS_ONLY_ACTIONS = new Set([
   "cloud_computer_create",
   "free_plan_github_connect",
   "github_connect_fallback_used",
+  // App-wide banners (feature "app_banner", `renderer/lib/bannerAnalytics.ts`):
+  // impression (`shown`, mode automatic, deduped once per banner_id per session),
+  // primary/secondary action click (`clicked`), and dismissal (`dismissed`).
+  // Closed allowlisted `banner_id`, `banner_action`, and `banner_tone` only.
+  "banner_shown",
+  "banner_clicked",
+  "banner_dismissed",
 ]);
 
 const EVENT_PROPERTY_KEYS: Record<ProductAnalyticsEventName, ReadonlySet<string>> = {
@@ -815,6 +836,8 @@ const EVENT_PROPERTY_KEYS: Record<ProductAnalyticsEventName, ReadonlySet<string>
     "hot_spare", "background_setup", "cloud_snapshot",
     // The GitHub connect funnel (`free_plan_github_connect`): closed values only.
     ...GITHUB_CONNECT_FUNNEL_KEYS,
+    // App-wide banner impression/click/dismissal (`bannerAnalytics.ts`): closed values only.
+    "banner_id", "banner_action", "banner_tone",
   ]),
   ade_work_session_started: new Set(["feature", "action", "outcome", "source", "mode", "provider"]),
   // `trigger`: what started a chat's first settled turn (`TURN_TRIGGERS`).
@@ -881,6 +904,9 @@ const EVENT_PROPERTY_KEYS: Record<ProductAnalyticsEventName, ReadonlySet<string>
     // and how much of it ADE's own processes held. Numbers and one closed enum.
     "ram_gb_bucket", "available_pct", "ade_mb", "ade_pct_of_ram",
   ]),
+  // Active GitHub auth method snapshot (`githubAuthTelemetry.ts`): closed enums
+  // only — zero tokens, repo names, usernames, or paths.
+  ade_github_auth_resolved: new Set(["auth_method", "write_method", "gh_expiring", "connect_mode"]),
   // `cua_surface` is the screen an agent drove (`surface` is the DAEX client).
   // Closed words, an authored error code and means of numbers; never screen
   // text, labels, URLs, titles or app names.
@@ -1030,6 +1056,8 @@ const SAFE_STRING_VALUES: Partial<Record<string, ReadonlySet<string>>> = {
     "issue_report",
     // Adding a project to this computer (action "project_clone").
     "projects",
+    // App-wide banners (`bannerAnalytics.ts`: shown, clicked, dismissed).
+    "app_banner",
   ]),
   outcome: new Set([
     "success", "started", "completed", "failure", "timeout", "opened", "cancelled", "approved", "denied",
@@ -1330,6 +1358,12 @@ const SAFE_STRING_VALUES: Partial<Record<string, ReadonlySet<string>>> = {
   copilot_end_reason: new Set<string>(COPILOT_END_REASONS),
   brake_cause: new Set<string>(COPILOT_BRAKE_CAUSES),
   annotation_kind: new Set<string>(COPILOT_ANNOTATION_KINDS),
+  auth_method: new Set<string>(GITHUB_AUTH_METHOD_VALUES),
+  write_method: new Set<string>(GITHUB_WRITE_METHOD_VALUES),
+  gh_expiring: new Set<string>(GITHUB_GH_EXPIRING_VALUES),
+  banner_id: new Set<string>(APP_BANNER_ANALYTICS_IDS),
+  banner_action: new Set<string>(APP_BANNER_ANALYTICS_ACTIONS),
+  banner_tone: new Set<string>(APP_BANNER_ANALYTICS_TONES),
 };
 
 export function safeProductAnalyticsString(value: ProductAnalyticsPropertyValue): string | null {
@@ -1378,6 +1412,8 @@ export const FEATURE_FAILURE_REASONS: ReadonlySet<string> = new Set([
   "idle_timeout", "ceiling_timeout", "system_sleep", "voice", "user", "error", "other",
 ]);
 
+const GITHUB_AUTH_CONNECT_MODE_SET: ReadonlySet<string> = new Set(GITHUB_AUTH_CONNECT_MODE_VALUES);
+
 function safeStringProperty(
   event: ProductAnalyticsEventName,
   key: string,
@@ -1399,6 +1435,9 @@ function safeStringProperty(
   if (!safe) return null;
   if (key === "reason" && event === "ade_feature_used") {
     return FEATURE_FAILURE_REASONS.has(safe) ? safe : null;
+  }
+  if (key === "connect_mode" && event === "ade_github_auth_resolved") {
+    return GITHUB_AUTH_CONNECT_MODE_SET.has(safe) ? safe : null;
   }
   const allowlist = SAFE_STRING_VALUES[key];
   return !allowlist || allowlist.has(safe) ? safe : null;
@@ -1422,7 +1461,7 @@ const BACKGROUND_EVENTS = new Set<ProductAnalyticsEventName>([
   "ade_update_auto_applied", "ade_update_auto_apply_cancelled", "ade_update_prompted",
   "ade_brain_recovered", "ade_renderer_recovered", "ade_publish_failing", "ade_relay_suppressed",
   "ade_account_session_unreadable", "ade_tool_fetched", "ade_brain_action_failed",
-  "ade_resource_pressure",
+  "ade_resource_pressure", "ade_github_auth_resolved",
   "cua_observe", "cua_action", "cua_replay", "cua_jev_route",
   "copilot_session", "copilot_brake", "copilot_annotation",
   "$exception",

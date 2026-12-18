@@ -1,6 +1,8 @@
 import React, { useEffect, useMemo, useState } from "react";
 import { Check, CircleNotch, MagnifyingGlass, Rocket } from "@phosphor-icons/react";
 import { subscribeIssueCreated } from "../../lib/issueCreateRequests";
+import { connectGithubForCloud, openGithubSettings } from "../../lib/githubConnect";
+import { useGithubConnectMode } from "../../lib/githubConnectMode";
 import { relativeWhen } from "../../lib/format";
 import { LinearAssigneeAvatar } from "../app/LinearIssueBrowserRows";
 import { GitHubIssueStateIcon } from "../lanes/githubBrand";
@@ -39,6 +41,7 @@ const STATE_FILTERS: Array<{ value: GitHubIssueStateFilter; label: string }> = [
 ];
 
 const ANY = "";
+const MISSING_GITHUB_AUTH_RE = /github (?:auth|token) missing|github is not connected|github_not_connected|no github credential|sign in with `gh auth login`/i;
 
 function matches(issue: GitHubIssueDetail, query: string): boolean {
   if (!query) return true;
@@ -94,6 +97,8 @@ export function GitHubIssuesPane({
   const [selected, setSelected] = useState<number | null>(null);
   const list = useGitHubIssueList(repo, state);
   const { refresh } = list;
+  const githubCliOnly = useGithubConnectMode().mode === "cli_only";
+  const missingGithubAuth = Boolean(list.error && MISSING_GITHUB_AUTH_RE.test(list.error));
   // No machine online: the list is not read, and the pane says why.
   const pin = useGitHubIssuePin();
   const noMachine = pin == null;
@@ -203,10 +208,24 @@ export function GitHubIssuesPane({
                 layout="inline"
                 model={{
                   id: "github-issues-error",
-                  tone: "error",
-                  title: "Couldn't load issues",
+                  tone: missingGithubAuth ? "warning" : "error",
+                  report: missingGithubAuth ? false : undefined,
+                  title: missingGithubAuth ? "GitHub isn't connected" : "Couldn't load issues",
                   detail: list.error ?? "GitHub request failed.",
-                  actions: [{ label: "Retry", onClick: refresh }],
+                  actions: missingGithubAuth
+                    ? [
+                        {
+                          label: githubCliOnly ? "Open GitHub settings" : "Connect GitHub",
+                          variant: "primary",
+                          onClick: () => (
+                            githubCliOnly
+                              ? openGithubSettings()
+                              : connectGithubForCloud("tool_gate", { onDone: refresh })
+                          ),
+                        },
+                        { label: "Retry", variant: "secondary", onClick: refresh },
+                      ]
+                    : [{ label: "Retry", onClick: refresh }],
                 }}
               />
             </div>

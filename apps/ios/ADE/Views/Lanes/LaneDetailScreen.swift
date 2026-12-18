@@ -632,7 +632,18 @@ struct LaneDetailScreen: View {
 
   @ViewBuilder
   private func errorBanner(_ message: String) -> some View {
-    ADESettingsNotice(message: message, tone: .crit)
+    if isGitHubAuthErrorMessage(message) {
+      VStack(alignment: .leading, spacing: 8) {
+        ADESettingsNotice(message: message, tone: .crit)
+        GitHubAuthRecoveryControls(
+          onConnected: { await loadDetail(refreshRemote: true) },
+          onRetry: { Task { await loadDetail(refreshRemote: true) } }
+        )
+        .padding(.horizontal, 4)
+      }
+    } else {
+      ADESettingsNotice(message: message, tone: .crit)
+    }
   }
 
   @ViewBuilder

@@ -204,12 +204,9 @@ const PROVIDERS: Record<ConnectProviderId, ConnectProviderSpec> = {
         },
       },
       {
-        // ADE's GitHub app reads and edits issues, but cannot push or open
-        // PRs, so the token stays first. The host offers it only while reads
-        // do not work yet.
         id: "app",
         label: `${BRAND.NAME} app`,
-        hint: `Sign in with ${BRAND.NAME}'s GitHub app. It reads and edits issues, but cannot push or open PRs.`,
+        hint: `Sign in with ${BRAND.NAME}'s GitHub app. It reads repositories and supports pushes, pull requests, and issues once write permissions are approved.`,
         fields: [],
         signIn: "device",
       },

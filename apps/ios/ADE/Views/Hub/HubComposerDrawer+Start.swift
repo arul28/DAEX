@@ -92,6 +92,7 @@ extension HubInlineComposer {
     WorkComposerPreferences.save(composerSelection)
     busy = true
     errorMessage = nil
+    errorIsGitHubHold = false
     defer { busy = false }
 
     // A new lane and a plain chat: the machine owns the whole start in the
@@ -224,6 +225,7 @@ extension HubInlineComposer {
     case .refused(let sentence):
       ADEHaptics.error()
       errorMessage = sentence
+      errorIsGitHubHold = isCloudGitHubHoldActive || cloudStore.account?.needsGitHubForFreeCredits == true
       return .done(false)
     }
   }
@@ -317,6 +319,7 @@ extension HubInlineComposer {
     // Before anything starts: the time left, a CLI, or a sign-in only the desktop can make.
     if let refusal = cloudPick.refusal(opener: opener, cloudStore: cloudStore) {
       errorMessage = refusal
+      errorIsGitHubHold = isCloudGitHubHoldActive
       return false
     }
     guard let project = accountCloudProject else {
@@ -393,6 +396,7 @@ extension HubInlineComposer {
     if !isOnCloudFreeDefault { WorkComposerPreferences.save(composerSelection) }
     busy = true
     errorMessage = nil
+    errorIsGitHubHold = false
     // The issues go with the message in the desktop's shape; one that can't
     // be built stays in the text (Work's rule).
     let issueAttachments = issues.compactMap(\.contextAttachment)

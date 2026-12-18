@@ -42,6 +42,8 @@ export type GithubDirectStateContext = {
   changesUseOtherSignIn?: "gh" | "token" | null;
   /** What the list shows, for the body text. Defaults to "pull requests". */
   items?: GithubDirectItems;
+  /** Account opted into GitHub CLI only: omit GitHub App OAuth / install CTAs. */
+  cliOnly?: boolean;
 };
 
 const repoLabel = (ctx: GithubDirectStateContext): string =>
@@ -88,13 +90,29 @@ export function githubDirectStateCopy(error: GithubDirectError, ctx: GithubDirec
           secondary: null,
         };
       }
+      if (context.cliOnly) {
+        return {
+          title: "GitHub CLI only is enabled",
+          body: `Open ${BRAND.NAME} on a computer signed in with GitHub CLI to view ${items}, or change this in Settings › GitHub.`,
+          primary: null,
+          secondary: null,
+        };
+      }
       return {
         title: "Connect GitHub",
         body: `Connect GitHub to see ${items} and push from any device.`,
         primary: { label: "Connect GitHub", kind: "connect" },
-        secondary: { label: "Or paste a token", kind: "link", url: GITHUB_FINE_GRAINED_TOKEN_NEW_URL },
+        secondary: null,
       };
     case "sign_in_expired":
+      if (context.cliOnly) {
+        return {
+          title: "GitHub CLI only is enabled",
+          body: `Open ${BRAND.NAME} on a computer signed in with GitHub CLI to view ${items}, or change this in Settings › GitHub.`,
+          primary: null,
+          secondary: null,
+        };
+      }
       return {
         title: "GitHub connection ended",
         body: `Your GitHub connection ended. Connect GitHub again to keep working with ${items}.`,
@@ -102,6 +120,14 @@ export function githubDirectStateCopy(error: GithubDirectError, ctx: GithubDirec
         secondary: null,
       };
     case "app_not_installed":
+      if (context.cliOnly) {
+        return {
+          title: "GitHub CLI only is enabled",
+          body: `Open ${BRAND.NAME} on a computer signed in with GitHub CLI to view ${items} for ${repoLabel(context)}.`,
+          primary: null,
+          secondary: null,
+        };
+      }
       if (error.reason === "read_only") {
         return {
           title: "Read only",
@@ -117,6 +143,14 @@ export function githubDirectStateCopy(error: GithubDirectError, ctx: GithubDirec
         secondary: null,
       };
     case "rights_not_accepted": {
+      if (context.cliOnly) {
+        return {
+          title: "GitHub CLI only is enabled",
+          body: `Open ${BRAND.NAME} on a computer signed in with GitHub CLI to work with ${items} for ${repoLabel(context)}.`,
+          primary: null,
+          secondary: null,
+        };
+      }
       const until = context.changesUseOtherSignIn === "gh"
         ? `Until then, ${BRAND.NAME} uses your GitHub CLI sign-in for changes.`
         : context.changesUseOtherSignIn === "token"
@@ -133,6 +167,14 @@ export function githubDirectStateCopy(error: GithubDirectError, ctx: GithubDirec
       };
     }
     case "repo_not_reachable":
+      if (context.cliOnly) {
+        return {
+          title: "GitHub CLI only is enabled",
+          body: `Open ${BRAND.NAME} on a computer signed in with GitHub CLI to view ${items} for ${repoLabel(context)}.`,
+          primary: null,
+          secondary: null,
+        };
+      }
       if (error.sso) {
         return {
           title: "Single sign-on needed",

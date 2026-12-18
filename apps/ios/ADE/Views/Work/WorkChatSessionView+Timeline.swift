@@ -786,6 +786,18 @@ extension WorkChatSessionView {
         isExpanded: cardIsExpanded(card.id, entryId: entryId),
         onToggle: { toggleCard(card.id, entryId: entryId) }
       )
+    } else if card.kind == "error" {
+      WorkTurnErrorBlockView(
+        card: card,
+        fallbackModelLabel: chatSummaryContext.model.isEmpty ? nil : chatSummaryContext.model,
+        detailsExpanded: cardIsExpanded(card.id, entryId: entryId),
+        onToggleDetails: { toggleCard(card.id, entryId: entryId) },
+        retryDisabled: !canSend || isStreamingTurn || sending,
+        onRetry: hasRetryableUserPrompt ? { retryFailedTurn(turnId: card.turnId) } : nil,
+        onSwitchModel: openModelPicker,
+        onSignIn: { accountSignInSheetPresented = true }
+      )
+      .equatable()
     } else {
       WorkEventCardView(
         card: card,
@@ -798,7 +810,9 @@ extension WorkChatSessionView {
             errorMessage = "Couldn’t start compacting. Try again."
           }
         } },
-        onSwitchModel: openModelPicker
+        onRetry: hasRetryableUserPrompt ? { retryFailedTurn(turnId: card.turnId) } : nil,
+        onSwitchModel: openModelPicker,
+        onSignIn: { accountSignInSheetPresented = true }
       )
       .equatable()
     }

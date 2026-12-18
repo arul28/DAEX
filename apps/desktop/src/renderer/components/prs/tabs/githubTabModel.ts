@@ -158,7 +158,7 @@ export function formatGitHubSnapshotError(err: unknown): GitHubReadNotice {
     };
   }
   if (/github (token|auth) missing/i.test(message)) {
-    return { text: "Connect GitHub in Settings with gh auth or a PAT to sync pull requests.", kind: "failure" };
+    return { text: `Connect GitHub in Settings (${BRAND.NAME} for GitHub, gh CLI, or a token) to sync pull requests.`, kind: "failure" };
   }
   if (/rate limit/i.test(message)) {
     const resets = /resets at ([^)]+)\)/i.exec(message)?.[1]?.trim();

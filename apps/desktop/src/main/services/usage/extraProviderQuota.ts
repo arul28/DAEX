@@ -29,6 +29,14 @@ import { withCopilotCarriedEnv } from "../providerLogins/providerLoginCopilotEnv
 import { asRecord, finiteNumberOrNull, sha256Hex, toOptionalString } from "../shared/utils";
 import { runReapedCommand } from "../shared/runReapedCommand";
 import {
+  getPathEnvValue,
+  mergePathEntries,
+  resolveExecutableFromKnownLocations,
+  setPathEnvValue,
+} from "../ai/cliExecutableResolver";
+import { githubCliLoginEnv } from "../github/githubConnectMode";
+import { GH_AUTH_TOKEN_TIMEOUT_MS, parseGhAuthTokenMetadata } from "../github/ghCliAuth";
+import {
   parseCopilotIdentity,
   parseCopilotQuota,
   parseCursorUsageSummary,
@@ -891,20 +899,31 @@ export async function pollCopilotQuota(
     const hosts = await resolved.readText(copilotHostsPath(resolved));
     token = hosts ? readCopilotTokenFromHosts(hosts) : null;
   }
+  let tokenFromGh = false;
   if (!token) {
     const ghConfig = await resolved.readText(path.join(xdgConfigDir(resolved), "gh", "hosts.yml"));
     if (copilotConfig == null && ghConfig == null) return signedOut("copilot");
     token = await resolved.readGhToken(context.reason === "user");
+    tokenFromGh = Boolean(token);
   }
   if (!token) return signedOut("copilot");
-  const response = await fetchJson(resolved.fetchImpl, COPILOT_USAGE_URL, {
-    Authorization: `token ${token}`,
-    Accept: "application/json",
-    "Editor-Version": "vscode/1.96.2",
-    "Editor-Plugin-Version": "copilot-chat/0.26.7",
-    "User-Agent": "GitHubCopilotChat/0.26.7",
-    "X-Github-Api-Version": "2025-04-01",
-  });
+  const fetchCopilotUsage = (authToken: string) =>
+    fetchJson(resolved.fetchImpl, COPILOT_USAGE_URL, {
+      Authorization: `token ${authToken}`,
+      Accept: "application/json",
+      "Editor-Version": "vscode/1.96.2",
+      "Editor-Plugin-Version": "copilot-chat/0.26.7",
+      "User-Agent": "GitHubCopilotChat/0.26.7",
+      "X-Github-Api-Version": "2025-04-01",
+    });
+  let response = await fetchCopilotUsage(token);
+  if (!response.ok && response.status === 401 && tokenFromGh && context.reason !== "user") {
+    const refreshed = await resolved.readGhToken(true);
+    if (refreshed && refreshed !== token) {
+      token = refreshed;
+      response = await fetchCopilotUsage(token);
+    }
+  }
   if (!response.ok) return httpFailure("copilot", response);
   const identity = await quotaIdentity(
     "copilot",
@@ -1298,22 +1317,38 @@ export async function fetchFactorySessionCredits(
   return response.ok ? parseFactorySessionCredits(response.body) : null;
 }
 
-let ghTokenCache: { at: number; token: string | null } | null = null;
+let ghTokenCache: { at: number; token: string | null; expiresAtMs: number | null } | null = null;
 
 async function readCachedGhAuthToken(force: boolean): Promise<string | null> {
   const now = Date.now();
-  if (!force && ghTokenCache && now - ghTokenCache.at < GH_TOKEN_TTL_MS) return ghTokenCache.token;
-  const token = await spawnGhAuthToken();
-  ghTokenCache = { at: now, token };
-  return token;
+  const expired = ghTokenCache?.expiresAtMs != null && now >= ghTokenCache.expiresAtMs - 60_000;
+  if (!force && ghTokenCache && !expired && now - ghTokenCache.at < GH_TOKEN_TTL_MS) return ghTokenCache.token;
+  const result = await spawnGhAuthToken();
+  ghTokenCache = { at: Date.now(), token: result.token, expiresAtMs: result.expiresAtMs };
+  return result.token;
 }
 
-async function spawnGhAuthToken(): Promise<string | null> {
-  // Reaped: when the keychain hangs, gh exits but its `security` helper stays.
+async function spawnGhAuthToken(): Promise<{ token: string | null; expiresAtMs: number | null }> {
+  // Reaped: when the keychain hangs, gh exits after ~3 s and its `security`
+  // helper is reaped on exit. Polite SIGTERM on timeout past gh's 60 s refresh
+  // lock wait ensures `gh` v2.108+ is never SIGKILL'd mid-refresh.
   // Always github.com: without --hostname, gh picks GH_HOST, so a person
   // signed in to a GitHub Enterprise host would hand ADE that host's token.
-  const result = await runReapedCommand("gh", ["auth", "token", "--hostname", "github.com"], { timeoutMs: 2_000, maxBuffer: 64 * 1024 });
-  if (result.error || result.exitCode !== 0) return null;
+  const resolved = resolveExecutableFromKnownLocations("gh");
+  const executable = resolved?.path ?? "gh";
+  const env = { ...githubCliLoginEnv() };
+  if (resolved?.path) {
+    setPathEnvValue(env, mergePathEntries(getPathEnvValue(process.env), path.dirname(resolved.path)));
+  }
+  const result = await runReapedCommand(executable, ["auth", "token", "--hostname", "github.com"], {
+    timeoutMs: GH_AUTH_TOKEN_TIMEOUT_MS,
+    timeoutSignal: "SIGTERM",
+    maxBuffer: 64 * 1024,
+    env,
+  });
+  if (result.error || result.exitCode !== 0) return { token: null, expiresAtMs: null };
   const token = result.stdout.trim();
-  return token.length > 0 ? token : null;
+  if (token.length === 0) return { token: null, expiresAtMs: null };
+  const meta = parseGhAuthTokenMetadata(result.stderr);
+  return { token, expiresAtMs: meta.expiresAtMs };
 }

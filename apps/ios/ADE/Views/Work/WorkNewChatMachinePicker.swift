@@ -11,6 +11,9 @@ struct WorkNewChatMachineOption: Identifiable, Equatable {
   /// Why ADE Cloud can't start work now (blocked, out of hours): the
   /// server's sentence. The option still shows; it is off for new work.
   var refusal: String? = nil
+  /// True when the refusal is specifically the free-plan GitHub hold: tapping
+  /// the row connects GitHub directly instead of leaving a dead-end disabled row.
+  var needsGitHubForFreeCredits: Bool = false
   var isPrimary: Bool { machineKey == nil }
   var isCloud: Bool { machineKey == ADECloudMachine.id }
   var id: String { machineKey ?? "primary" }
@@ -20,13 +23,17 @@ struct WorkNewChatMachineOption: Identifiable, Equatable {
 /// answers: every account has ADE Cloud.
 @MainActor
 func workNewChatCloudOption(store: AccountCloudStore = .shared) -> WorkNewChatMachineOption {
-  WorkNewChatMachineOption(
+  let refusal = store.startRefusal(.unknown)
+  let isAccountBlocked = store.access.map { $0.readOnly || !$0.enabled } ?? false
+  let needsGitHub = !isAccountBlocked && store.account?.needsGitHubForFreeCredits == true && refusal != nil
+  return WorkNewChatMachineOption(
     machineKey: ADECloudMachine.id,
     name: ADECloudMachine.name,
     symbol: ADECloudMachine.symbol,
     isLive: true,
     // The size is not picked yet: only what stops every size turns the pick off.
-    refusal: store.startRefusal(.unknown)
+    refusal: refusal,
+    needsGitHubForFreeCredits: needsGitHub
   )
 }
 
@@ -193,6 +200,9 @@ struct WorkNewChatMachineDropdown: View {
   let selected: WorkNewChatMachineOption
   let onSelect: (WorkNewChatMachineOption) -> Void
   var computer: CloudComputerChoice? = nil
+  /// Called when the user taps the DAEX Cloud row while free credits are held
+  /// for GitHub. Defaults to running `GitHubAccountConnection.shared.connect(forCloudLaunch: true)`.
+  var onConnectGitHub: (() -> Void)? = nil
 
   @ScaledMetric(relativeTo: .subheadline) private var scaledText: CGFloat = 13
 
@@ -223,25 +233,44 @@ struct WorkNewChatMachineDropdown: View {
               }
             }
           }
-          // ADE Cloud is always here. When it can't start work now, the
-          // server's reason shows under it and the pick is off.
+          // ADE Cloud is always here. When free credits are held for GitHub,
+          // tapping connects GitHub right away instead of a disabled dead end.
           ForEach(options.filter(\.isCloud)) { option in
             Section {
-              Button {
-                onSelect(option)
-              } label: {
-                if let refusal = option.refusal {
+              if option.needsGitHubForFreeCredits {
+                Button {
+                  if let onConnectGitHub {
+                    onConnectGitHub()
+                  } else {
+                    Task { @MainActor in
+                      await GitHubAccountConnection.shared.connect(forCloudLaunch: true)
+                    }
+                  }
+                } label: {
                   Label {
                     Text(option.name)
-                    Text(refusal)
+                    Text("Tap to connect GitHub for free cloud computers")
                   } icon: {
                     Image(systemName: option.symbol)
                   }
-                } else {
-                  Label(option.name, systemImage: option.symbol)
                 }
+              } else {
+                Button {
+                  onSelect(option)
+                } label: {
+                  if let refusal = option.refusal {
+                    Label {
+                      Text(option.name)
+                      Text(refusal)
+                    } icon: {
+                      Image(systemName: option.symbol)
+                    }
+                  } else {
+                    Label(option.name, systemImage: option.symbol)
+                  }
+                }
+                .disabled(option.refusal != nil)
               }
-              .disabled(option.refusal != nil)
             }
           }
           let notLive = options.filter { !$0.isPrimary && !$0.isLive && !$0.isCloud }
@@ -355,6 +384,54 @@ struct WorkPillWrapLayout: Layout {
         at: CGPoint(x: bounds.minX + frame.minX, y: bounds.minY + frame.minY),
         proposal: ProposedViewSize(width: frame.width, height: frame.height)
       )
+    }
+  }
+}
+
+/// Prominent inline Connect GitHub control shown under composer cloud-hold
+/// refusals (matching `CloudTurnOnAdsButton`), with direct sign-in fallback
+/// and inline error feedback.
+struct CloudConnectGitHubInlineButton: View {
+  @ObservedObject private var github = GitHubAccountConnection.shared
+  var onConnected: (@MainActor () async -> Void)? = nil
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 6) {
+      Button {
+        Task { @MainActor in
+          await github.connect(forCloudLaunch: true)
+          if github.state.isConnected {
+            await onConnected?()
+          }
+        }
+      } label: {
+        HStack(spacing: 6) {
+          if github.connecting {
+            ProgressView().controlSize(.mini).tint(.white)
+          } else {
+            Image("ProviderGitHub")
+              .renderingMode(.template)
+              .resizable()
+              .aspectRatio(contentMode: .fit)
+              .frame(width: 14, height: 14)
+          }
+          Text(github.connecting ? "Connecting…" : "Connect GitHub")
+        }
+      }
+      .buttonStyle(ADEKitButtonStyle(prominent: true, brand: ADEColor.accentDeep))
+      .disabled(github.connecting)
+      .accessibilityIdentifier("Cloud.ConnectGitHub")
+
+      GitHubSignInInsteadButton(forCloudLaunch: true) {
+        await onConnected?()
+      }
+
+      if let problem = github.problem {
+        Text(problem)
+          .font(.caption)
+          .foregroundStyle(ADEColor.dangerText)
+          .fixedSize(horizontal: false, vertical: true)
+      }
     }
   }
 }
