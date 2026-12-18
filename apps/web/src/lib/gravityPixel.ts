@@ -292,6 +292,7 @@ export function loadGravityPixel(): void {
   script.id = PIXEL_SCRIPT_ID;
   script.async = true;
   script.src = PIXEL_SCRIPT_SRC;
+  script.addEventListener("load", flushDownloadsBeforePixel, { once: true });
   document.head.appendChild(script);
   window.gravity("init", GRAVITY_PIXEL_ID);
 }
@@ -353,13 +354,25 @@ export function refreshGravityAttributionSoon(): () => void {
  */
 let downloadWaiting = false;
 
+/** Download clicks made before the Pixel script has loaded, sent when it loads (a few at most). */
+const downloadsBeforePixel: string[] = [];
+
 function sendGravityDownload(cta: string): void {
   if (!gravityMeasurementAllowed()) return;
+  const track = window.gravityPixel?.track;
+  if (!track) {
+    if (downloadsBeforePixel.length < 5) downloadsBeforePixel.push(cta);
+    return;
+  }
   try {
-    window.gravityPixel?.track?.("file_download", { cta, file_name: cta });
+    track("file_download", { cta, file_name: cta });
   } catch {
     // The Pixel's own failure never breaks the click.
   }
+}
+
+function flushDownloadsBeforePixel(): void {
+  for (const cta of downloadsBeforePixel.splice(0)) sendGravityDownload(cta);
 }
 
 export function trackGravityDownload(cta: string): void {
