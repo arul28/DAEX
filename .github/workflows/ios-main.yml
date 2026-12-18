@@ -37,7 +37,7 @@ jobs:
       # Deletes the cache entries that this run's save replaces.
       actions: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
 

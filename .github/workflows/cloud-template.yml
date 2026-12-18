@@ -53,11 +53,11 @@ jobs:
     outputs:
       build: ${{ steps.build.outputs.build }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ env.TAG }}
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: 24
 
@@ -95,11 +95,11 @@ jobs:
       TAG: ${{ inputs.tag || github.event.release.tag_name }}
     steps:
       # The tag's own scripts go on the drive.
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ env.TAG }}
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: 24
 
@@ -142,9 +142,9 @@ jobs:
       BUILD: ${{ needs.build-template.outputs.build }}
     steps:
       # The workflow's own commit, not the tag: an older tag's script has no --channel.
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: 24
 
