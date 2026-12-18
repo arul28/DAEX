@@ -1979,9 +1979,9 @@ const THUMBS_DOWN_REASONS = ["not_interested"];
  * asked under from its own kept row, so a client can only react to a card
  * this account got, within the day it is kept. One reaction per card (the
  * first write wins), which also bounds the rate: never more than the account's
- * cards. An account whose ads are off (the switch, a no, or a US browser's
- * Global Privacy Control) sends nothing, outside a DAEX Free Models yes, whose
- * chats carry cards whatever the sponsored answer. Gravity's answer never
+ * cards. Nothing goes while the card's own ads are off: a DAEX Free Models
+ * chat's by that answer (`freeModelAdGate`), any other by the switch and the
+ * sponsored answer (a US browser's Global Privacy Control saved as a no). Gravity's answer never
  * reaches the person (`waitUntil`); a failure is the owner's to hear of.
  */
 async function handleFeedback(request: Request, env: GravityEnv, userId: string, now: number, waitUntil?: CloudWaitUntil): Promise<Response> {
@@ -1994,10 +1994,15 @@ async function handleFeedback(request: Request, env: GravityEnv, userId: string,
   const answer = (recorded: boolean) => json({ ok: true, recorded } satisfies CloudSponsoredFeedbackAnswer);
   if (!env.GRAVITY_API_KEY?.trim()) return answer(false);
   const who = sponsoredRequester(request);
-  const [account, consent, freeConsent] = await Promise.all([loadAccount(env, userId, now), readConsent(env, userId), readFreeConsent(env, userId)]);
-  const adsOff = !(await switchReaches(env, account, (await gravitySwitches(env)).mode))
-    || ((consent?.consent === "declined" || gpcOverrides(consent, who)) && !freeYesHolds(freeConsent, who));
-  if (adsOff) return answer(false);
+  // A DAEX Free Models chat's card follows that answer (`freeModelAdGate`), any other card the sponsored one. A US
+  // browser's Global Privacy Control is saved as the account's no here too, as on every other ads route.
+  const free = await freeModelAdGate(env, userId, chatId, who, now);
+  if (!free || "reason" in free) {
+    const account = await loadAccount(env, userId, now);
+    if (!(await switchReaches(env, account, (await gravitySwitches(env)).mode))) return answer(false);
+    const consent = await honorGpc(env, account, await readConsent(env, userId), who, now);
+    if (consent?.consent === "declined" || gpcOverrides(consent, who)) return answer(false);
+  }
   // The first reaction claims the kept card; a repeat (or a card this account never got) changes nothing.
   const row = await env.DB.prepare(`
     update cloud_sponsored_turns set feedback = ?
@@ -2010,7 +2015,8 @@ async function handleFeedback(request: Request, env: GravityEnv, userId: string,
   const impUrl = [ad?.impUrl, ad?.gravity?.impUrl].find((url) => isGravityUrl(url));
   if (!impUrl) return answer(false);
   const ip = clientIp(request);
-  const ua = request.headers.get("user-agent")?.trim().slice(0, 512);
+  // A browser's or a DAEX app's own agent only, never a network library's (the iPhone app's requests carry CFNetwork's).
+  const ua = watcherUa(request.headers.get("user-agent")?.trim().slice(0, 512) ?? null);
   const send = async () => {
     const response = await fetch(FEEDBACK_URL, {
       method: "POST",

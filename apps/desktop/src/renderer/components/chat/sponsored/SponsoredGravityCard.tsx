@@ -85,7 +85,8 @@ export function SponsoredGravityCard({ ad, place, brand, onHide, whyContext, fee
         </Suspense>
       </GravityAdBoundary>
       <div className="ade-sponsored-gravity-corner">
-        {feedback ? <SponsoredFeedbackButtons target={feedback} onHide={onHide} /> : null}
+        {/* Keyed by its card: a docked card replaced in place starts with no reaction of the last one. */}
+        {feedback ? <SponsoredFeedbackButtons key={`${feedback.chatId}\0${feedback.turnId}`} target={feedback} onHide={onHide} /> : null}
         {whyContext ? <SponsoredWhyButton context={whyContext} className="ade-sponsored-gravity-why" /> : null}
         <button type="button" className="ade-sponsored-gravity-hide" aria-label="Hide this sponsored card" title="Hide" onClick={onHide}>
           <X size={10} weight="bold" />
