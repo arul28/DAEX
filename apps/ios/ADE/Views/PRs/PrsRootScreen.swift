@@ -690,6 +690,7 @@ struct PRsTabView: View, Equatable {
       filterActive: directRepo == nil && hasActiveFilters,
       canCreate: canCreatePr,
       onCreate: {
+        createPrErrorMessage = nil
         createInitialLaneId = nil
         createPresented = true
       },
@@ -1477,7 +1478,9 @@ struct PRsTabView: View, Equatable {
         createPresented = false
       },
       onFailure: { message in
-        createPrErrorMessage = message
+        if createPresented {
+          createPrErrorMessage = message
+        }
       }
     )
   }

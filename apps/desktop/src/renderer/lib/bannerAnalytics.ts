@@ -95,6 +95,10 @@ function captureBannerEvent(
 
   const { action, outcome, mode, minimumIntervalMs } = BANNER_ACTION_CONFIG[bannerAction];
 
+  const releaseShownMarker = () => {
+    if (bannerAction === "shown") shownBannerIds.delete(bannerId);
+  };
+
   try {
     const result = capture({
       event: "ade_feature_used",
@@ -111,12 +115,26 @@ function captureBannerEvent(
       dedupeKey: `app_banner:${bannerAction}:${bannerId}`,
       minimumIntervalMs,
     });
-    if (result && typeof (result as Promise<unknown>).catch === "function") {
-      void (result as Promise<unknown>).catch(() => undefined);
+    if (result && typeof result === "object" && "accepted" in result && (result as { accepted?: unknown }).accepted === false) {
+      releaseShownMarker();
+      return false;
+    }
+    if (result && typeof (result as Promise<unknown>).then === "function") {
+      void (result as Promise<unknown>).then(
+        (resolved) => {
+          if (resolved && typeof resolved === "object" && "accepted" in resolved && (resolved as { accepted?: unknown }).accepted === false) {
+            releaseShownMarker();
+          }
+        },
+        () => {
+          releaseShownMarker();
+        },
+      );
     }
     return true;
   } catch {
     // Analytics must never interfere with banner rendering or actions.
+    releaseShownMarker();
     return false;
   }
 }

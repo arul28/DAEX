@@ -3890,6 +3890,8 @@ struct WorkSessionDestinationView: View {
     chatView.cloudComputerWords = sessionCloudComputerWords
     chatView.isStartingReplacementCloudComputer = sessionCloudReplacementInstance != nil
     chatView.cloudServerOffline = sessionCloudLaneState != nil && syncService.cloudServerLastReadFailed
+    chatView.headerConnectionState = sessionHeaderConnectionState
+    chatView.showsHeaderReconnectPill = sessionChromeMode != .embedded
     chatView.onWakeCloudComputer = sessionCloudWakeAction
     // A sleeping ADE Cloud computer kept the card: an answer wakes it first
     // (`SyncService.respondToChatInput`), so the card stays answerable.

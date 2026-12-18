@@ -509,9 +509,12 @@ final class GitHubDirectClient {
     rateLimit = nil
   }
 
-  /// Clears the 5-minute repository access diagnosis caches so the next read
-  /// or permission check reflects changes made on GitHub.
+  /// Clears the 5-minute repository access diagnosis caches (and cancels any
+  /// pre-change in-flight page fetches) so the next read or permission check
+  /// reflects changes made on GitHub.
   func invalidateDiagnoses() {
+    for task in inFlight.values { task.cancel() }
+    inFlight = [:]
     diagnoses = [:]
     batchDiagnoses = [:]
   }

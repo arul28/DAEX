@@ -207,7 +207,7 @@ struct GitHubAuthRecoveryControls: View {
         Button {
           Task { @MainActor in
             await connection.connect(forCloudLaunch: forCloudLaunch)
-            if connection.state.isConnected {
+            if connection.state.isConnected && connection.problem == nil {
               await onConnected?()
             }
           }

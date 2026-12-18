@@ -1313,6 +1313,9 @@ struct WorkChatSessionView: View {
   var isStartingReplacementCloudComputer = false
   /// True when the last account-server read failed while this cloud chat is resting.
   var cloudServerOffline = false
+  var headerConnectionState: WorkChatHeaderConnectionState = .connected
+  /// False in Duo `.embedded` mode where `WorkChatGlassHeader` is not drawn.
+  var showsHeaderReconnectPill = true
   /// Wakes this chat's DAEX Cloud computer from an empty or failed state.
   var onWakeCloudComputer: (() -> Void)? = nil
   /// Where the place under the last reply sits on screen. `@State`, not
@@ -1992,16 +1995,7 @@ struct WorkChatSessionView: View {
   /// draft caption only when a draft actually exists.
   var isChatReconnectingOrOffline: Bool {
     if workChatPreviewForcesReconnecting { return true }
-    let isCloudChat = syncServiceReference.service?.chatSendsThroughCloudAccount(sessionId: session.id) == true
-      || cloudLaneState != nil
-    if isCloudChat {
-      if cloudServerOffline { return true }
-      if cloudLaneState != .awake { return false }
-    }
-    return transportHealth == .connecting
-      || transportHealth.isHostUnreachable
-      || sendWillQueueIsReconnect
-      || (hostUnreachable && !isCloudChat)
+    return headerConnectionState != .connected || sendWillQueueIsReconnect
   }
 
   var composerFeedback: String? {
@@ -2015,15 +2009,20 @@ struct WorkChatSessionView: View {
       return "Sending message to machine..."
     }
     // A resting DAEX Cloud computer isn't reconnecting: its own line instead.
-    // Reconnecting/offline lives flush in the top navigation pill, never as a
-    // floating box over the thread.
+    // Reconnecting/offline lives flush in the top navigation pill whenever the
+    // header is drawn, never as a floating box over the thread.
     if syncServiceReference.service?.chatSendsThroughCloudAccount(sessionId: session.id) == true || cloudLaneState != nil,
        !cloudServerOffline,
        cloudLaneState != .awake {
       return cloudRestingComposerFeedback
     }
     if isChatReconnectingOrOffline {
-      return nil
+      if showsHeaderReconnectPill {
+        return nil
+      }
+      return headerConnectionState == .offline
+        ? "Offline · draft saved locally."
+        : "Reconnecting…"
     }
     if !canSendMessages {
       return "Waiting for the machine before sending."

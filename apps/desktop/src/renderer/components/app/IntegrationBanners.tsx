@@ -822,12 +822,14 @@ export function IntegrationBanners({
         model,
         options: {
           placement: "docked",
-          priority: model.id === "github-outage" || model.id === "this-computer-offline"
-            ? APP_BANNER_PRIORITY.outage
-            : APP_BANNER_PRIORITY.integration + index / 100,
+          priority: model.id === "github-cli" && githubStatus?.credentialStoreUnreadable === true
+            ? APP_BANNER_PRIORITY.app
+            : model.id === "github-outage" || model.id === "this-computer-offline"
+              ? APP_BANNER_PRIORITY.outage
+              : APP_BANNER_PRIORITY.integration + index / 100,
         },
       })),
-    [models],
+    [githubStatus?.credentialStoreUnreadable, models],
   );
   useAppBanners(registrations);
 

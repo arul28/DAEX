@@ -325,10 +325,13 @@ struct GitHubIssueDetailScreen: View {
         Button("Connect GitHub") {
           errorMessage = nil
           Task { @MainActor in
-            await GitHubAccountConnection.shared.connect()
-            if GitHubAccountConnection.shared.state.isConnected {
+            let github = GitHubAccountConnection.shared
+            await github.connect()
+            if github.state.isConnected && github.problem == nil {
               await store.start()
               await load()
+            } else if let problem = github.problem {
+              errorMessage = problem
             }
           }
         }

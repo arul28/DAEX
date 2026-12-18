@@ -706,10 +706,12 @@ export function createGithubGhAccountSync(args: GithubGhAccountSyncArgs) {
     };
   };
 
-  /** What a status shows from this module: the sharing state and which copy is adopted. */
+  /** What a status shows from this module: the sharing state, published digest, and adopted copy. */
   const changeKey = (): string => {
+    const userId = accountUserId();
     const state = readState();
     const copy = readCopy();
+    const published = userId ? readPublishedDigest(userId) : null;
     return [
       state.ghFromAccount,
       state.ghSharedFromHere,
@@ -717,6 +719,7 @@ export function createGithubGhAccountSync(args: GithubGhAccountSyncArgs) {
       state.ghOffHere,
       state.ghAvailableInAccount,
       copy ? tokenDigest(copy) : "",
+      published ?? "",
     ].join("|");
   };
   const notifyIfChanged = (before: string): void => {
@@ -835,9 +838,20 @@ export function createGithubGhAccountSync(args: GithubGhAccountSyncArgs) {
         return latest && latest !== rejected ? latest : null;
       }
       lastRejectedRefresh = { token: rejected, at: currentNow };
+      const initialUserId = accountUserId();
       const promise = (async () => {
+        const vault = resolveVault();
+        if (vault?.sync) {
+          try {
+            await vault.sync({ maxAgeMs: 0 });
+          } catch (error) {
+            logFailure("vault_sync", error);
+          }
+        }
+        if (accountUserId() !== initialUserId || isOffHere(initialUserId)) return null;
         await hydrate();
-        const latest = isOffHere(accountUserId()) ? null : readCopy();
+        if (accountUserId() !== initialUserId || isOffHere(initialUserId)) return null;
+        const latest = readCopy();
         return latest && latest !== rejected ? latest : null;
       })();
       rejectedRefreshInFlight = { token: rejected, promise };

@@ -226,7 +226,7 @@ extension HubInlineComposer {
     case .refused(let sentence):
       ADEHaptics.error()
       errorMessage = sentence
-      errorIsGitHubHold = isCloudGitHubHoldActive || cloudStore.account?.needsGitHubForFreeCredits == true
+      errorIsGitHubHold = isCloudGitHubHoldActive
       return .done(false)
     }
   }

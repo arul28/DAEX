@@ -235,6 +235,7 @@ struct WorkNewChatMachineDropdown: View {
             Section {
               if option.needsGitHubForFreeCredits {
                 Button {
+                  onSelect(option)
                   Task { @MainActor in
                     await GitHubAccountConnection.shared.connect(forCloudLaunch: true)
                   }

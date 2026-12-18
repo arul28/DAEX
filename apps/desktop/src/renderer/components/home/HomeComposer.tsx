@@ -813,6 +813,12 @@ export default function HomeComposer({
   const accountMissingCloudGit = hasGitPreflightBridge
     ? cloudGitPreflightResult != null && !cloudGitPreflightResult.ok
     : true;
+  useEffect(() => {
+    if (!needCloudGitPreflight || !accountMissingCloudGit || typeof window === "undefined") return undefined;
+    const onFocus = () => setCloudGitPreflightRead((count) => count + 1);
+    window.addEventListener("focus", onFocus);
+    return () => window.removeEventListener("focus", onFocus);
+  }, [accountMissingCloudGit, needCloudGitPreflight]);
   const cloudRepoAccess = useHomeCloudRepoAccess(projectOrigin, isCloudTarget && projectOnGithub && github.connected && !githubCliOnly);
   const openProjectAndPublish = useCallback(async () => {
     const local = picks.find((candidate) => candidate.kind === "local");

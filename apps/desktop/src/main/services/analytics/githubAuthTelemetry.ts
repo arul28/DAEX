@@ -98,15 +98,16 @@ export function reportGithubAuthMethodSnapshot(
       gh_expiring: ghExpiring,
       connect_mode: connectMode,
     },
-    dedupeKey: `github_auth_resolved:${fingerprint}`,
+    dedupeKey: `github_auth_resolved:${lastEmittedFingerprint ?? "init"}->${fingerprint}`,
     minimumIntervalMs: GITHUB_AUTH_DEDUPE_INTERVAL_MS,
   };
 
   try {
-    if (typeof capture === "function") {
-      capture(payload);
-    } else {
-      capture.captureInternal(payload);
+    const result = typeof capture === "function"
+      ? capture(payload)
+      : capture.captureInternal(payload);
+    if (result && typeof result === "object" && "accepted" in result && (result as { accepted?: unknown }).accepted === false) {
+      return false;
     }
     lastEmittedFingerprint = fingerprint;
     return true;

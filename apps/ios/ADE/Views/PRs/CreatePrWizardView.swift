@@ -280,7 +280,7 @@ struct CreatePrWizardView: View {
               action: isGitHubAuth ? {
                 Task { @MainActor in
                   await accountGitHub.connect()
-                  if accountGitHub.state.isConnected {
+                  if accountGitHub.state.isConnected && accountGitHub.problem == nil {
                     clearedErrorMessage = displayedError
                     errorMessage = nil
                   }

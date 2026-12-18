@@ -636,8 +636,7 @@ struct LaneDetailScreen: View {
       VStack(alignment: .leading, spacing: 8) {
         ADESettingsNotice(message: message, tone: .crit)
         GitHubAuthRecoveryControls(
-          onConnected: { await loadDetail(refreshRemote: true) },
-          onRetry: { Task { await loadDetail(refreshRemote: true) } }
+          onConnected: { await loadDetail(refreshRemote: true) }
         )
         .padding(.horizontal, 4)
       }
