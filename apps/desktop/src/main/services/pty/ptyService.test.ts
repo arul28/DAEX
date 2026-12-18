@@ -1773,8 +1773,15 @@ describe("ptyService", () => {
       // Past the 30 s backoff earlier tests' failed probes of this shell left.
       vi.useFakeTimers({ toFake: ["Date"] });
       vi.setSystemTime(Date.now() + 60_000);
-      mocks.execFileSync.mockImplementation((_file, args) =>
-        Array.isArray(args) && args[0] === "-lc" ? "__ADE_PATH_START__/login/bin:/usr/bin__ADE_PATH_END__" : "");
+      mocks.execFile.mockImplementation((...callArgs: unknown[]) => {
+        const args = callArgs[1];
+        const callback = callArgs.at(-1);
+        const stdout = Array.isArray(args) && args[0] === "-lc"
+          ? "__ADE_PATH_START__/login/bin:/usr/bin__ADE_PATH_END__"
+          : "";
+        if (typeof callback === "function") (callback as (...a: unknown[]) => void)(null, stdout, "");
+        return { kill: vi.fn(), stdin: { end: vi.fn() } };
+      });
       setPlatform(platform);
       try {
         const { service, loadPty } = createHarness();
@@ -1805,7 +1812,11 @@ describe("ptyService", () => {
         if (previousPath == null) delete process.env.PATH;
         else process.env.PATH = previousPath;
         vi.useRealTimers();
-        mocks.execFileSync.mockImplementation(() => "");
+        mocks.execFile.mockImplementation((...callArgs: unknown[]) => {
+          const callback = callArgs.at(-1);
+          if (typeof callback === "function") (callback as (...a: unknown[]) => void)(null, "", "");
+          return { kill: vi.fn(), stdin: { end: vi.fn() } };
+        });
       }
     });
 
@@ -1844,11 +1855,15 @@ describe("ptyService", () => {
       // probes of this shell failed; past that window this test probes afresh.
       vi.useFakeTimers({ toFake: ["Date"] });
       vi.setSystemTime(Date.now() + 60_000);
-      mocks.execFileSync.mockImplementation((_file, args) => {
+      mocks.execFile.mockImplementation((...callArgs: unknown[]) => {
+        const args = callArgs[1];
+        const callback = callArgs.at(-1);
         const shellFlag = Array.isArray(args) ? args[0] : null;
-        if (shellFlag === "-lc") return "__ADE_PATH_START__/login/bin:/usr/bin__ADE_PATH_END__";
-        if (shellFlag === "-ic") return "__ADE_PATH_START__/custom/nvm/bin:/usr/bin__ADE_PATH_END__";
-        return "";
+        let stdout = "";
+        if (shellFlag === "-lc") stdout = "__ADE_PATH_START__/login/bin:/usr/bin__ADE_PATH_END__";
+        if (shellFlag === "-ic") stdout = "__ADE_PATH_START__/custom/nvm/bin:/usr/bin__ADE_PATH_END__";
+        if (typeof callback === "function") (callback as (...a: unknown[]) => void)(null, stdout, "");
+        return { kill: vi.fn(), stdin: { end: vi.fn() } };
       });
       try {
         const { service, loadPty, mockPty } = createHarness();
@@ -1881,10 +1896,11 @@ describe("ptyService", () => {
           path.join(os.homedir(), ".asdf", "shims"),
           path.join(os.homedir(), ".mise", "shims"),
         ]));
-        expect(mocks.execFileSync).toHaveBeenCalledWith(
+        expect(mocks.execFile).toHaveBeenCalledWith(
           "/bin/zsh",
           ["-ic", expect.stringContaining("__ADE_PATH_START__")],
           expect.objectContaining({ env: expect.objectContaining({ SHELL: "/bin/zsh" }) }),
+          expect.any(Function),
         );
         expect(mockPty.write).toHaveBeenCalledWith("npm test\r");
       } finally {
@@ -1893,7 +1909,11 @@ describe("ptyService", () => {
         if (previousPath == null) delete process.env.PATH;
         else process.env.PATH = previousPath;
         vi.useRealTimers();
-        mocks.execFileSync.mockImplementation(() => "");
+        mocks.execFile.mockImplementation((...callArgs: unknown[]) => {
+          const callback = callArgs.at(-1);
+          if (typeof callback === "function") (callback as (...a: unknown[]) => void)(null, "", "");
+          return { kill: vi.fn(), stdin: { end: vi.fn() } };
+        });
       }
     });
 

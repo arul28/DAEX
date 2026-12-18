@@ -418,6 +418,24 @@ describe("Traffic Cop rollout rings, caching isolation, and kill switch", () => 
     }
     expect(limitedAsks).toBe(1);
 
+    // GitHub 403 rate-limit responses (x-ratelimit-remaining: 0 / retry-after) also emit 503 busy, not 502.
+    const empty403 = createUpstreamFeedCache({ now: () => clock, random: () => 0.5, openCache: async () => null });
+    let rateLimited403Asks = 0;
+    const rateLimited403 = async () => {
+      rateLimited403Asks += 1;
+      return { status: 403, body: "API rate limit exceeded", retryAfterS: 90, rateLimited: true };
+    };
+    for (let i = 0; i < 2; i += 1) {
+      const busy = await h.anon("GET", "/updates/feed/stable/latest-mac.yml", {
+        fetchUpstream: rateLimited403,
+        upstreamCache: empty403,
+      });
+      expect(busy.status).toBe(503);
+      expect(busy.headers.get("retry-after")).toBe("90");
+      expect(((await busy.json()) as { error: { code: string } }).error.code).toBe("upstream_busy");
+    }
+    expect(rateLimited403Asks).toBe(1);
+
     // A new isolate in the same colo honors that 429's rest without asking GitHub, and a
     // 429 after it is reported once an hour for the colo, not once per isolate.
     const kept = new Map<string, Response>();

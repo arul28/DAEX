@@ -41,7 +41,7 @@ export const FreeModelsEmptyState = memo(function FreeModelsEmptyState({
     onReady,
     enabled: opencodeInstalled !== true,
   });
-  const { status, error, starting, download } = tool;
+  const { status, error, starting, unsupportedMessage, download } = tool;
   const handleDownload = useCallback(() => {
     void download();
   }, [download]);
@@ -131,6 +131,15 @@ export const FreeModelsEmptyState = memo(function FreeModelsEmptyState({
     );
   }
 
+  if (unsupportedMessage) {
+    return (
+      <FreeModelsMessage
+        title="Free models"
+        body={unsupportedMessage}
+      />
+    );
+  }
+
   // Missing, or not read yet: the button works either way.
   return (
     <FreeModelsMessage
@@ -178,7 +187,7 @@ function FreeModelsMessage({
       {progress != null ? <ToolDownloadProgress percent={progress} /> : null}
       {error ? (
         <div className="w-full max-w-[300px] text-left">
-          <Banner layout="inline" model={{ id: "free-models-download-error", tone: "error", title: error }} />
+          <Banner layout="inline" model={{ id: "free-models-download-error", tone: "error", title: error, report: false }} />
         </div>
       ) : null}
     </PickerEmptyMessage>

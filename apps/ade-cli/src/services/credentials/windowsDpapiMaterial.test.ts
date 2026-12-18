@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { spawn } from "node:child_process";
 import {
   invalidateWindowsDpapiMaterial,
+  readExistingWindowsDpapiMaterialAsync,
   readOrCreateWindowsDpapiMaterialAsync,
 } from "./windowsDpapiMaterial";
 
@@ -101,6 +102,21 @@ describe("readOrCreateWindowsDpapiMaterialAsync", () => {
 
     const first = readOrCreateWindowsDpapiMaterialAsync(keyDir);
     const second = readOrCreateWindowsDpapiMaterialAsync(keyDir);
+    await vi.waitFor(() => expect(pendingChildren).toHaveLength(1));
+    pendingChildren[0]!.succeedWith(material);
+
+    expect(await first).toEqual(material);
+    expect(await second).toEqual(material);
+    expect(pendingChildren).toHaveLength(1);
+  });
+
+  it("coalesces concurrent readExistingWindowsDpapiMaterialAsync warmups into a single helper spawn", async () => {
+    const keyDir = path.join(tempDir, "dpapi-existing-dedup");
+    writeProtectedKeyFile(keyDir);
+    const material = Buffer.alloc(32, 4);
+
+    const first = readExistingWindowsDpapiMaterialAsync(keyDir);
+    const second = readExistingWindowsDpapiMaterialAsync(keyDir);
     await vi.waitFor(() => expect(pendingChildren).toHaveLength(1));
     pendingChildren[0]!.succeedWith(material);
 

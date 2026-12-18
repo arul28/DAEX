@@ -6,6 +6,7 @@ import type { BrowserAccountClient } from "../../account/client";
 import type { AdeSyncClient } from "../../sync";
 import type { WebMachineSessionManager } from "../../workspace/WebMachineSessionManager";
 import { createFederatedWebAdapter } from "../federated";
+import { getWebHostCapabilities } from "../hostCapabilities";
 import { createReconnectHold } from "../reconnectHold";
 import type * as WebCloudMachines from "../../workspace/webCloudMachines";
 import { noteCloudLaneMachines } from "../../../state/adeCloudLaneIndex";
@@ -1226,6 +1227,62 @@ describe("createFederatedWebAdapter", () => {
     expect(sent.get("machine-b")).toBeUndefined();
     federated.dispose();
     expect(liveChats.size).toBe(0);
+  });
+
+  it("reports per-host action support through WEB_HOST_CAPABILITIES without leaking unknown hosts as unsupported", () => {
+    const fixture = managerFixture();
+    Object.assign(fixture.manager.getClient("machine-a")!, {
+      getStatus: () => ({ state: "connected", readiness: "ready", hostName: "Old MacBook" }),
+      getCommandDescriptors: () => [{ action: "chat.send" }],
+    });
+    Object.assign(fixture.manager.getClient("machine-b")!, {
+      getStatus: () => ({ state: "connected", readiness: "ready", hostName: "New Mac Studio" }),
+      getCommandDescriptors: () => [{ action: "chat.send" }, { action: "ai.pinnedToolDownload" }],
+    });
+    const federated = createFederatedWebAdapter({
+      manager: fixture.manager,
+      accountClient: { getSnapshot: () => ({ machines: [], state: "signed_in" }), onMachinesChanged: () => () => {} } as unknown as BrowserAccountClient,
+      accountKey: "host-caps",
+      fallbackClient: fixture.fallbackClient,
+    });
+    const capabilities = getWebHostCapabilities(federated.ade);
+    expect(capabilities).not.toBeNull();
+
+    const oldPin: OpenProjectBinding = {
+      kind: "remote",
+      key: "remote:machine-a:p1",
+      targetId: "machine-a",
+      runtimeName: "Old MacBook",
+      projectId: "p1",
+      rootPath: "/repo",
+      displayName: "repo",
+    };
+    const newPin: OpenProjectBinding = {
+      ...oldPin,
+      key: "remote:machine-b:p1",
+      targetId: "machine-b",
+      runtimeName: "New Mac Studio",
+    };
+    const offlinePin: OpenProjectBinding = {
+      ...oldPin,
+      key: "remote:machine-offline:p1",
+      targetId: "machine-offline",
+      runtimeName: "Sleeping Box",
+    };
+
+    expect(capabilities!.checkAction("ai.pinnedToolDownload", oldPin)).toEqual({
+      supported: false,
+      machineName: "Old MacBook",
+    });
+    expect(capabilities!.checkAction("ai.pinnedToolDownload", newPin)).toEqual({
+      supported: true,
+      machineName: "New Mac Studio",
+    });
+    expect(capabilities!.checkAction("ai.pinnedToolDownload", offlinePin)).toEqual({
+      supported: null,
+      machineName: "Sleeping Box",
+    });
+    federated.dispose();
   });
 });
 

@@ -10,7 +10,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 
-import { buildSignedLayers, downloadWithRetry } from "./build-signed-layers.mjs";
+import { buildSignedLayers, classifyKind, compatibleChain, downloadWithRetry, eligibleReleasesForKind, resolveMinShellVersion } from "./build-signed-layers.mjs";
 import { collectSourceDdl, computeSchemaFingerprint } from "./compute-real-schema-hash.mjs";
 import {
   layerSeqForVersion,
@@ -417,4 +417,59 @@ test("layer downloads retry network errors and 5xx, fail fast on 404, and report
     /failed after 3 attempts: fetch failed <- UND_ERR_SOCKET: other side closed/,
   );
   assert.equal(down.calls.length, 3);
+});
+
+test("compatibleChain skips other-track releases so a stable release never resets a beta chain's minShellVersion", () => {
+  const betaShell = { ...SHELL_COMPAT, shellVersion: "1.2.149-beta.1", shellNativeHash: "1".repeat(64) };
+  const olderStableShell = { ...SHELL_COMPAT, shellVersion: "1.2.148", shellNativeHash: "2".repeat(64) };
+  const previous = [
+    // Newest seq first: stable 1.2.148 sits between 1.2.148-beta.6 and 1.2.149-beta.1 with a different shell.
+    { prerelease: false, release: { version: "1.2.148", seq: layerSeqForVersion("1.2.148"), shellCompat: { ...olderStableShell, minShellVersion: "1.2.148" } } },
+    { prerelease: true, release: { version: "1.2.148-beta.6", seq: layerSeqForVersion("1.2.148-beta.6"), shellCompat: { ...betaShell, minShellVersion: "1.2.148-beta.4" } } },
+    { prerelease: true, release: { version: "1.2.148-beta.3", seq: layerSeqForVersion("1.2.148-beta.3"), shellCompat: { ...olderStableShell, minShellVersion: "1.2.148-beta.1" } } },
+  ];
+
+  const chain = compatibleChain(betaShell, previous, "1.2.149-beta.1");
+  assert.deepEqual(chain.map((entry) => entry.release.version), ["1.2.148-beta.6"]);
+  assert.equal(resolveMinShellVersion("1.2.149-beta.1", betaShell, previous), "1.2.148-beta.4");
+
+  // Cross-track safety for classifyKind: if stable 1.2.148 shares the same
+  // shell as 1.2.149-beta.2 and falls within [minShellVersion, version) with
+  // different main/brain code, classifyKind must NOT emit renderer_only.
+  const crossTrackPrevious = [
+    {
+      prerelease: true,
+      release: {
+        version: "1.2.149-beta.1",
+        seq: layerSeqForVersion("1.2.149-beta.1"),
+        shellCompat: { ...betaShell, minShellVersion: "1.2.148-beta.4" },
+        desktop: { mainSha256: "main-new" },
+        brain: { brainSha256: "brain-new" },
+      },
+    },
+    {
+      prerelease: false,
+      release: {
+        version: "1.2.148",
+        seq: layerSeqForVersion("1.2.148"),
+        shellCompat: { ...betaShell, minShellVersion: "1.2.148" },
+        desktop: { mainSha256: "main-stable-old" },
+        brain: { brainSha256: "brain-stable-old" },
+      },
+    },
+    {
+      prerelease: true,
+      release: {
+        version: "1.2.148-beta.6",
+        seq: layerSeqForVersion("1.2.148-beta.6"),
+        shellCompat: { ...betaShell, minShellVersion: "1.2.148-beta.4" },
+        desktop: { mainSha256: "main-new" },
+        brain: { brainSha256: "brain-new" },
+      },
+    },
+  ];
+  const minShell = resolveMinShellVersion("1.2.149-beta.2", betaShell, crossTrackPrevious);
+  assert.equal(minShell, "1.2.148-beta.4");
+  const eligible = eligibleReleasesForKind(betaShell, crossTrackPrevious, minShell, "1.2.149-beta.2");
+  assert.equal(classifyKind({ mainSha256: "main-new", brainSha256: "brain-new" }, eligible), "desktop_and_brain");
 });

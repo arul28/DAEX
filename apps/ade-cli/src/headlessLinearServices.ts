@@ -14,7 +14,6 @@ import { ACCOUNT_SCOPE_ALL } from "../../desktop/src/shared/accountSettingsScope
 import { GITHUB_CONNECT_MODE_SETTING_KEY } from "../../desktop/src/shared/githubConnectMode";
 import { createGithubSessionEnv, readOwnEnvironmentGithubToken } from "../../desktop/src/main/services/github/githubSessionEnv";
 import { peekGithubRepoOwnerFromGitConfig, readOriginUrlFromGitConfig } from "../../desktop/src/main/services/github/gitConfigOrigin";
-import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import type { Logger } from "../../desktop/src/main/services/logging/logger";
@@ -455,19 +454,6 @@ async function readGhHostsFileTokenAsync(): Promise<string | null> {
   return null;
 }
 
-function resolveGhCliPath(): string {
-  const candidates = ["/opt/homebrew/bin/gh", "/usr/local/bin/gh", "/usr/bin/gh"];
-  for (const candidate of candidates) {
-    try {
-      fs.accessSync(candidate, fs.constants.X_OK);
-      return candidate;
-    } catch {
-      // try next
-    }
-  }
-  return "gh";
-}
-
 async function resolveGhCliPathAsync(): Promise<string> {
   const candidates = ["/opt/homebrew/bin/gh", "/usr/local/bin/gh", "/usr/bin/gh"];
   for (const candidate of candidates) {
@@ -543,38 +529,17 @@ function ghAuthToken(): Pick<HeadlessGitHubTokenLookup, "token" | "ghCliPath" | 
   }
   noteGhHostsSignature(readGhHostsFileSignatureSync());
   if (lastGhAuthFailure && !ghAuthFailureBackoff.canAttempt()) return lastGhAuthFailure;
-  // spawnSync cannot reap a helper gh leaves behind (see runReapedCommand), so
-  // a recent answer from the async lookup is reused instead of asking again.
-  if (lastGhAuthResult && Date.now() - lastGhAuthResult.at < GITHUB_CREDENTIAL_CACHE_TTL_MS) {
+  // Never spawn `gh auth token` synchronously on the Brain event loop (blocks
+  // up to 5 s on Windows and cannot reap a stuck keychain helper). Reuse the
+  // cached async answer and refresh asynchronously off the loop when cold or stale.
+  if (lastGhAuthResult) {
+    if (Date.now() - lastGhAuthResult.at >= GITHUB_CREDENTIAL_CACHE_TTL_MS) {
+      void ghAuthTokenAsync().catch(() => undefined);
+    }
     return lastGhAuthResult.result;
   }
-  const ghCliPath = resolveGhCliPath();
-  try {
-    // Always github.com: without --hostname, gh picks GH_HOST, so a person
-    // signed in to a GitHub Enterprise host would hand ADE that host's token.
-    const result = spawnSync(ghCliPath, ["auth", "token", "--hostname", "github.com"], {
-      encoding: "utf8",
-      timeout: 5_000,
-      windowsHide: true,
-      env: githubCliLoginEnv(),
-    });
-    const token = result.status === 0 ? (result.stdout?.trim() ?? "") : "";
-    if (token.length > 0) {
-      return noteGhAuthResult({ token, ghCliPath, ghAuthError: null });
-    }
-    const stderr = typeof result.stderr === "string" ? result.stderr.trim() : "";
-    return noteGhAuthResult({
-      token: null,
-      ghCliPath,
-      ghAuthError: stderr || "GitHub CLI is installed, but `gh auth token` did not return a token.",
-    });
-  } catch (error) {
-    return noteGhAuthResult({
-      token: null,
-      ghCliPath: null,
-      ghAuthError: error instanceof Error ? error.message : String(error),
-    });
-  }
+  void ghAuthTokenAsync().catch(() => undefined);
+  return { token: null, ghCliPath: null, ghAuthError: null };
 }
 
 type GhAuthTokenResult = Pick<HeadlessGitHubTokenLookup, "token" | "ghCliPath" | "ghAuthError">;

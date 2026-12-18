@@ -793,7 +793,7 @@ export function onShellPathRefreshed(listener: () => void): () => void {
   return () => shellPathRefreshListeners.delete(listener);
 }
 
-const shellPathRefreshesInFlight = new Set<string>();
+const shellPathRefreshesInFlight = new Map<string, Promise<void>>();
 
 function refreshShellPathInBackground(
   key: string,
@@ -801,51 +801,87 @@ function refreshShellPathInBackground(
   shellFlag: "-lc" | "-ic",
   timeoutMs: number,
   env?: NodeJS.ProcessEnv,
-): void {
-  if (shellPathRefreshesInFlight.has(key)) return;
-  shellPathRefreshesInFlight.add(key);
-  try {
-    const child = execFile(
-      shellPath,
-      shellPathProbeArgs(shellFlag),
-      { encoding: "utf-8", env, timeout: timeoutMs, killSignal: "SIGKILL", windowsHide: true },
-      (_error, stdout) => {
-        shellPathRefreshesInFlight.delete(key);
-        const resolved = parseShellPathProbeOutput(stdout);
-        const entry = shellPathCache.get(key);
-        // A failed refresh keeps the last answer; it is tried again after
-        // another TTL rather than on every call.
-        if (resolved !== null) {
-          rememberProbe(shellPathCache, key, resolved);
-          shellPathFailedAt.delete(key);
-        } else if (entry) entry.at = Date.now();
-        // A shell that never answers (including a cold non-blocking startup
-        // probe) records its failure timestamp so retries stay on backoff
-        // instead of respawning on every call.
-        else {
-          if (shellPathFailedAt.size >= ENVIRONMENT_PROBE_CACHE_MAX && !shellPathFailedAt.has(key)) {
-            shellPathFailedAt.clear();
+): Promise<void> {
+  const existing = shellPathRefreshesInFlight.get(key);
+  if (existing) return existing;
+  let settled = false;
+  const promise = new Promise<void>((resolve) => {
+    const finish = (): void => {
+      settled = true;
+      shellPathRefreshesInFlight.delete(key);
+      resolve();
+    };
+    try {
+      const child = execFile(
+        shellPath,
+        shellPathProbeArgs(shellFlag),
+        { encoding: "utf-8", env, timeout: timeoutMs, killSignal: "SIGKILL", windowsHide: true },
+        (_error, stdout) => {
+          const resolved = parseShellPathProbeOutput(stdout);
+          const entry = shellPathCache.get(key);
+          // A failed refresh keeps the last answer; it is tried again after
+          // another TTL rather than on every call.
+          if (resolved !== null) {
+            rememberProbe(shellPathCache, key, resolved);
+            shellPathFailedAt.delete(key);
+          } else if (entry) entry.at = Date.now();
+          // A shell that never answers (including a cold non-blocking startup
+          // probe) records its failure timestamp so retries stay on backoff
+          // instead of respawning on every call.
+          else {
+            if (shellPathFailedAt.size >= ENVIRONMENT_PROBE_CACHE_MAX && !shellPathFailedAt.has(key)) {
+              shellPathFailedAt.clear();
+            }
+            shellPathFailedAt.set(key, Date.now());
           }
-          shellPathFailedAt.set(key, Date.now());
-        }
-        if (resolved !== null && !sameShellProbeAnswer(resolved, entry?.value)) {
-          for (const listener of shellPathRefreshListeners) {
-            try {
-              listener();
-            } catch (error) {
-              // A listener's failure must not stop the others.
-              captureError(error, { fingerprint: ["shell-path-cache", "refresh-listener"] });
+          if (resolved !== null && !sameShellProbeAnswer(resolved, entry?.value)) {
+            for (const listener of shellPathRefreshListeners) {
+              try {
+                listener();
+              } catch (error) {
+                // A listener's failure must not stop the others.
+                captureError(error, { fingerprint: ["shell-path-cache", "refresh-listener"] });
+              }
             }
           }
-        }
-      },
-    );
-    // execFile cannot take `stdio`; an rc file that reads stdin must see EOF,
-    // as it does from the synchronous probe, not wait out the timeout.
-    child.stdin?.end();
-  } catch {
-    shellPathRefreshesInFlight.delete(key);
+          finish();
+        },
+      );
+      // execFile cannot take `stdio`; an rc file that reads stdin must see EOF,
+      // as it does from the synchronous probe, not wait out the timeout.
+      child.stdin?.end();
+    } catch {
+      finish();
+    }
+  });
+  if (!settled) shellPathRefreshesInFlight.set(key, promise);
+  return promise;
+}
+
+async function readShellPathAsync(
+  shellPath: string,
+  shellFlag: "-lc" | "-ic",
+  timeoutMs: number,
+  env?: NodeJS.ProcessEnv,
+): Promise<string | null> {
+  const source = env ?? process.env;
+  const key = shellProbeKey(shellPath, shellFlag, source.HOME ?? "");
+  const cached = shellPathCache.get(key);
+  if (cached) {
+    if (Date.now() - cached.at >= ENVIRONMENT_PROBE_TTL_MS) {
+      void refreshShellPathInBackground(key, shellPath, shellFlag, timeoutMs, env);
+    }
+    return cached.value.path;
   }
+  const failedAt = shellPathFailedAt.get(key);
+  if (failedAt !== undefined && Date.now() - failedAt < SHELL_PATH_FAILURE_BACKOFF_MS) {
+    if (Date.now() - failedAt >= SHELL_PATH_RETRY_GAP_MS) {
+      void refreshShellPathInBackground(key, shellPath, shellFlag, timeoutMs, env);
+    }
+    return null;
+  }
+  await refreshShellPathInBackground(key, shellPath, shellFlag, timeoutMs, env);
+  return shellPathCache.get(key)?.value.path ?? null;
 }
 
 function shellPathProbeArgs(shellFlag: "-lc" | "-ic"): string[] {
@@ -972,6 +1008,38 @@ export function augmentProcessPathWithShellAndKnownCliDirs(args?: {
     ? readShellPath(shellPath, "-ic", timeoutMs, env, nonBlocking)
     : null;
 
+  return augmentPathWithKnownCliDirs(
+    args?.preferShellOrder
+      ? mergePathEntries(interactivePath, loginPath, getPathEnvValue(env))
+      : mergePathEntries(getPathEnvValue(env), loginPath, interactivePath),
+    env,
+  );
+}
+
+/**
+ * Async counterpart to {@link augmentProcessPathWithShellAndKnownCliDirs}: on a
+ * cold macOS/Linux cache miss, awaits the off-thread `execFile` probe instead
+ * of either freezing the event loop (`execFileSync`) or returning an incomplete
+ * PATH before user tools (nvm, Homebrew, etc.) are discovered.
+ */
+export async function augmentProcessPathWithShellAndKnownCliDirsAsync(args?: {
+  env?: NodeJS.ProcessEnv;
+  includeInteractiveShell?: boolean;
+  timeoutMs?: number;
+  preferShellOrder?: boolean;
+}): Promise<string> {
+  const env = args?.env ?? process.env;
+  if (process.platform !== "darwin" && process.platform !== "linux") {
+    return augmentProcessPathWithShellAndKnownCliDirs(args);
+  }
+  const shellPath = env.SHELL?.trim() || "/bin/sh";
+  const timeoutMs = args?.timeoutMs ?? 1_000;
+  const [loginPath, interactivePath] = await Promise.all([
+    readShellPathAsync(shellPath, "-lc", timeoutMs, env),
+    args?.includeInteractiveShell
+      ? readShellPathAsync(shellPath, "-ic", timeoutMs, env)
+      : Promise.resolve(null),
+  ]);
   return augmentPathWithKnownCliDirs(
     args?.preferShellOrder
       ? mergePathEntries(interactivePath, loginPath, getPathEnvValue(env))
