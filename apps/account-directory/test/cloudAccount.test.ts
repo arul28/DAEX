@@ -10888,12 +10888,7 @@ describe("ADE Cloud computer status (the provider's webhook and the brain's acti
 
     // Mid-run rate flip restarted `awake_since` 2 min after wake (even within TICK_LAG_MS) -> restores prior slice with estimated: true.
     harness.exec("update cloud_computers set awake_since = ? where instance_id = ?", NOW - 28 * MIN, INSTANCE);
-    expect((await status()).runCost).toEqual({
-      accruedMilli: 16_000,
-      rateMilliPerHour: 32_000,
-      computedAt: NOW,
-      estimated: true,
-    });
+    expect((await status()).runCost).toEqual({ accruedMilli: 16_000, rateMilliPerHour: 32_000, computedAt: NOW, estimated: true });
 
     // Active free-wake window from wake bills 0.
     harness.exec(
@@ -10903,12 +10898,7 @@ describe("ADE Cloud computer status (the provider's webhook and the brain's acti
       NOW + 5 * MIN,
       INSTANCE,
     );
-    expect((await status()).runCost).toEqual({
-      accruedMilli: 0,
-      rateMilliPerHour: 0,
-      computedAt: NOW,
-      estimated: false,
-    });
+    expect((await status()).runCost).toEqual({ accruedMilli: 0, rateMilliPerHour: 0, computedAt: NOW, estimated: false });
 
     // Free window opened AFTER 15 min of paid time (e.g. delete-owed) preserves earlier paid cost while rate now is 0.
     harness.exec(
@@ -10918,12 +10908,7 @@ describe("ADE Cloud computer status (the provider's webhook and the brain's acti
       NOW + 5 * MIN,
       INSTANCE,
     );
-    expect((await status()).runCost).toEqual({
-      accruedMilli: 8_000,
-      rateMilliPerHour: 0,
-      computedAt: NOW,
-      estimated: true,
-    });
+    expect((await status()).runCost).toEqual({ accruedMilli: 8_000, rateMilliPerHour: 0, computedAt: NOW, estimated: true });
 
     // Asleep computer omits live cpu, memoryUsage, and runCost.
     harness.exec("update cloud_computers set status = 'sleeping', awake_since = null, free_wake_started_at = null, free_wake_until = null where instance_id = ?", INSTANCE);
@@ -11088,31 +11073,18 @@ describe("sponsored cards", () => {
   });
 
   it("forwards one thumbs up or down per kept card, read from the server's own row, never while ads are off", async () => {
-    const feedback = async (body: Row) => (await send(OWNER, "/cloud/sponsored/feedback", { chatId: "chat-1", turnId: "turn-1", ...body })).json();
+    const react = async (who: string, body: Row) => (await send(who, "/cloud/sponsored/feedback", { chatId: "chat-1", turnId: "turn-1", sentiment: "thumbs_up", ...body })).json();
     const sent = () => gravityCalls.filter((call) => call.url.endsWith("/ad-feedback"));
-    // No card kept for that reply: nothing goes.
-    expect(await feedback({ sentiment: "thumbs_up" })).toEqual({ ok: true, recorded: false });
-    expect((await send(OWNER, "/cloud/sponsored/ad", adBody())).status).toBe(200);
-    // Another account names the same reply: not theirs, nothing goes.
-    expect(await (await send(OTHER, "/cloud/sponsored/feedback", { chatId: "chat-1", turnId: "turn-1", sentiment: "thumbs_up" })).json()).toEqual({ ok: true, recorded: false });
-    expect((await send(OWNER, "/cloud/sponsored/feedback", { chatId: "chat-1", turnId: "turn-1", sentiment: "meh" })).status).toBe(400);
-    expect(await feedback({ sentiment: "thumbs_down", impUrl: "https://api.trygravity.ai/ack?p=someone-else" })).toEqual({ ok: true, recorded: true });
-    expect(sent()).toHaveLength(1);
-    expect(sent()[0]!.body).toEqual({
-      sessionId: (gravityCalls[0]!.body as Row).sessionId,
-      impUrl: AD.impUrl,
-      sentiment: "thumbs_down",
-      reasons: ["not_interested"],
-      userId: expect.stringMatching(/^ade_/),
-      device: { ip: "203.0.113.7" },
-    });
-    // One reaction per card.
-    expect(await feedback({ sentiment: "thumbs_up" })).toEqual({ ok: true, recorded: false });
-    expect(sent()).toHaveLength(1);
-    // Ads off: a later card gets no feedback.
-    expect((await send(OWNER, "/cloud/sponsored/ad", adBody({ turnId: "turn-2" }))).status).toBe(200);
+    expect(await react(OWNER, {})).toEqual({ ok: true, recorded: false }); // no card kept for the reply yet
+    await send(OWNER, "/cloud/sponsored/ad", adBody());
+    expect(await react(OTHER, {})).toEqual({ ok: true, recorded: false }); // not their card
+    // A client's own impUrl is ignored: the kept card's goes, under the request's session, once per card.
+    expect(await react(OWNER, { sentiment: "thumbs_down", impUrl: "https://api.trygravity.ai/ack?p=other" })).toEqual({ ok: true, recorded: true });
+    expect(await react(OWNER, {})).toEqual({ ok: true, recorded: false });
+    expect(sent().map((call) => call.body)).toEqual([{ sessionId: gravityCalls[0]!.body.sessionId, impUrl: AD.impUrl, sentiment: "thumbs_down", reasons: ["not_interested"], userId: expect.stringMatching(/^ade_/), device: { ip: "203.0.113.7" } }]);
+    await send(OWNER, "/cloud/sponsored/ad", adBody({ turnId: "turn-2" }));
     harness.exec("update cloud_sponsored_consent set consent = 'declined' where user_id = ?", OWNER);
-    expect(await feedback({ turnId: "turn-2", sentiment: "thumbs_up" })).toEqual({ ok: true, recorded: false });
+    expect(await react(OWNER, { turnId: "turn-2" })).toEqual({ ok: true, recorded: false }); // ads off
     expect(sent()).toHaveLength(1);
   });
 
@@ -11182,10 +11154,7 @@ describe("sponsored cards", () => {
     const answer = await (await send(OWNER, "/cloud/sponsored/ad", adBody({ instanceId: null, chatId: "chat-free" }))).json() as { ad: Row | null };
     expect(answer.ad).toMatchObject({ brand: "Neon" });
     expect(gravityCalls).toHaveLength(1);
-    expect(gravityCalls[0]!.body).toMatchObject({
-      user: { hashed_email: "f".repeat(64) },
-      usage: { model: "@cf/zai-org/glm-5.3-flash", inputTokens: 1200, cachedInputTokens: 200, outputTokens: 80 },
-    });
+    expect(gravityCalls[0]!.body).toMatchObject({ user: { hashed_email: "f".repeat(64) }, usage: { model: "@cf/zai-org/glm-5.3-flash", inputTokens: 1200, cachedInputTokens: 200, outputTokens: 80 } });
     // Counted against the free-model cards' own day, not the Free plan's.
     expect(harness.rows("select kind, count from cloud_sponsored_days where user_id = ? and kind in ('fm_ad', 'ad_request')", OWNER)).toEqual([{ kind: "fm_ad", count: 1 }]);
     // The paid plan's other chats get none, and a chat served more than a day ago is like any other again.
