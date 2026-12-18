@@ -244,7 +244,7 @@ export function MachinesScene({
         {machines.map((machine, index) => (
           <li key={machine.name} className="wns-machine" style={{ "--wns-order": index, "--wns-tint": machine.tint } as CSSProperties}>
             <span className="wns-row-icon" aria-hidden>{machine.icon}</span>
-            <span className="wns-machine-who">
+            <span className="wns-who">
               <b>{machine.name}</b>
               <span>{machine.detail}</span>
             </span>
@@ -260,7 +260,7 @@ export function MachinesScene({
       </ol>
       <div className="wns-machines-copy" style={{ "--wns-order": machines.length } as CSSProperties}>
         <span className="wns-row-icon" aria-hidden>{copy.icon}</span>
-        <span className="wns-machine-who">
+        <span className="wns-who">
           <b>{copy.name}</b>
           <span>{copy.route}</span>
         </span>
@@ -282,7 +282,7 @@ export function AppsScene({ hub, apps }: { hub: SceneItem & { chip: string }; ap
     <div className="wns-apps">
       <div className="wns-apps-hub">
         <span className="wns-row-icon" aria-hidden>{hub.icon}</span>
-        <span className="wns-machine-who">
+        <span className="wns-who">
           <b>{hub.name}</b>
           <span>{hub.detail}</span>
         </span>

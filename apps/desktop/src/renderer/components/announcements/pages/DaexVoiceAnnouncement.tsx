@@ -24,7 +24,7 @@ export default function DaexVoiceAnnouncement({ close }: AnnouncementPageProps) 
         { spot: "bottom-right", icon: <Waveform weight="bold" />, tint: TINT.sky, title: "31 voices", detail: "Pick one in Settings" },
       ]}
       action={{ tipId: "voice", label: "Turn on voice" }}
-      picture={{ src: picture, width: 1600, height: 1244, alt: "Settings, Voice: voice calls on with DAEX Voice, the engine, a Gemini key field and six of the 31 voices" }}
+      picture={{ src: picture, width: 1600, height: 1244, alt: `Settings, Voice: voice calls on with ${BRAND.NAME} Voice, the engine, a Gemini key field and six of the 31 voices` }}
     />
   );
 }

@@ -19,7 +19,7 @@ export default function ScoutsAnnouncement({ close }: AnnouncementPageProps) {
         { spot: "bottom-left", icon: <CloudCheck weight="fill" />, tint: TINT.sky, title: `Free on ${BRAND.CLOUD_NAME}`, detail: "Even with your computer off" },
       ]}
       action={{ tipId: "cto", label: `Meet your ${BRAND.BOTS_NOUN}` }}
-      picture={{ src: picture, width: 1600, height: 1000, alt: "Release Scout open beside Build, Research and Inbox Scouts: what it is working on, its pull requests and its proof" }}
+      picture={{ src: picture, width: 1600, height: 1000, alt: "Release Scout open beside Build Scout, Research Scout and Inbox Scout: what it is working on, its pull requests and its proof" }}
     />
   );
 }

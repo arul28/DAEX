@@ -632,17 +632,17 @@
   border: 1px solid rgba(196, 181, 253, 0.16);
   box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.05), 0 18px 40px -22px rgba(4, 2, 16, 0.9);
 }
-.wns-machine-who {
+.wns-who {
   display: flex;
   flex-direction: column;
   min-width: 0;
 }
-.wns-machine-who b {
+.wns-who b {
   font-size: 13px;
   font-weight: 650;
   color: #f6f3ff;
 }
-.wns-machine-who span {
+.wns-who span {
   overflow: hidden;
   font-size: 11.5px;
   color: rgba(233, 228, 255, 0.58);

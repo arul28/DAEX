@@ -25,7 +25,7 @@ export default function ScreenControlAnnouncement({ close }: AnnouncementPagePro
         { spot: "bottom-right", icon: <HandPalm weight="fill" />, tint: TINT.amber, title: "Your hand stops it", detail: "Risky steps wait for you" },
       ]}
       action={{ tipId: "cto", label: `Open ${BRAND.BOTS_NAME}` }}
-      picture={{ src: picture, width: 1600, height: 1000, alt: "A Scout's arrows and labels over a garden plan app: pick the page you want, then click Export" }}
+      picture={{ src: picture, width: 1600, height: 1000, alt: `A ${BRAND.BOT_NOUN}'s arrows and labels over a garden plan app: pick the page you want, then click Export` }}
     />
   );
 }
