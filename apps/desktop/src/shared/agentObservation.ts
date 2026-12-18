@@ -465,7 +465,7 @@ function(inputArg) {
   };
   const quoteAttr = (value) => String(value).replace(/\\/g, "\\\\").replace(/"/g, "\\\"");
   const selectorFor = (node) => {
-    const root = node.getRootNode();
+    const root = node.getRootNode?.() || node.ownerDocument;
     const parts = [];
     const unique = () => {
       try {
@@ -479,13 +479,15 @@ function(inputArg) {
         parts[0] += "#" + escapeIdent(current.id);
         if (unique()) break;
       }
+      let qualified = Boolean(current.id);
       for (const attr of ["data-testid", "data-test-id", "data-cy", "name", "type"]) {
         const value = current.getAttribute(attr);
         if (!value) continue;
+        qualified = true;
         parts[0] += "[" + attr + "=\"" + escapeIdent(value) + "\"]";
         if (unique()) return parts.join(" > ");
       }
-      if (unique()) break;
+      if (!qualified && unique()) break;
       const parent = current.parentNode;
       if (parent && parent.children.length > 1) {
         parts[0] += ":nth-child(" + (Array.prototype.indexOf.call(parent.children, current) + 1) + ")";
@@ -612,7 +614,9 @@ function(inputArg) {
   const labelFor = (node) => {
     const id = node.getAttribute("id");
     const explicitLabel = id ? normalizeText(findLabelForId(node, id)?.textContent) : "";
-    const implicitLabel = normalizeText(node.closest("label")?.textContent);
+    const label = node.closest("label");
+    const textEditor = node.localName === "textarea" || isContentEditableNode(node);
+    const implicitLabel = normalizeText(textEditor && label ? textOutsideInert(label, node) : label?.textContent);
     return normalizeText(
       node.getAttribute("aria-label")
       || labelledByText(node)
@@ -622,7 +626,7 @@ function(inputArg) {
       || node.getAttribute("title")
       || node.getAttribute("alt")
       || node.getAttribute("name")
-      || (!resolveEditableNode(node) || node.localName === "select" ? node.innerText || node.textContent : "")
+      || (textEditor ? "" : node.innerText || node.textContent)
     ).slice(0, 300) || null;
   };
   const testIdFor = (node) => node.getAttribute("data-testid")
@@ -645,10 +649,10 @@ function(inputArg) {
   // innerText and textContent both include inert text, so a container holding
   // a hidden panel would otherwise "contain" that panel's labels.
   const hasInertInside = (node) => typeof node.querySelector === "function" && Boolean(node.querySelector("[inert]"));
-  const textOutsideInert = (node) => {
+  const textOutsideInert = (node, exclude) => {
     const doc = node.ownerDocument || document;
     const walker = doc.createTreeWalker(node, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT, {
-      acceptNode: (current) => current.nodeType === Node.ELEMENT_NODE && current.hasAttribute("inert")
+      acceptNode: (current) => current === exclude || (current.nodeType === Node.ELEMENT_NODE && current.hasAttribute("inert"))
         ? NodeFilter.FILTER_REJECT
         : NodeFilter.FILTER_ACCEPT,
     });
@@ -668,7 +672,7 @@ function(inputArg) {
   };
   const PRIMARY_CONTEXT_SELECTOR = "[role='row'],tr,li,[role='listitem'],[role='dialog'],[role='alertdialog'],dialog";
   const FALLBACK_CONTEXT_SELECTOR = "article,section";
-  const extractContainerContext = (container, isSectionLike) => {
+  const extractContainerContext = (container, isSectionLike, editor) => {
     if (!container || container.nodeType !== Node.ELEMENT_NODE) return "";
     const tag = container.tagName ? container.tagName.toLowerCase() : "";
     const role = typeof container.getAttribute === "function" ? String(container.getAttribute("role") || "").toLowerCase() : "";
@@ -685,18 +689,20 @@ function(inputArg) {
         if (headingText) return headingText.slice(0, 140);
       }
     }
-    const raw = hasInertInside(container) ? textOutsideInert(container) : (container.innerText || container.textContent);
+    const raw = editor || hasInertInside(container)
+      ? textOutsideInert(container, editor) : (container.innerText || container.textContent);
     return normalizeText(raw).slice(0, 140);
   };
   const contextFor = (node, label, text) => {
     if (!node || !node.parentElement || typeof node.parentElement.closest !== "function") return null;
-    const selfLower = lowerText(label || text || "");
+    const editor = node.localName === "textarea" || isContentEditableNode(node) ? node : null;
+    const selfLower = lowerText(label || (!editor && text) || "");
     const trySelector = (selector, isSectionLike) => {
       let current = node.parentElement;
       for (let hops = 0; current && hops < 4; hops += 1) {
         const container = typeof current.closest === "function" ? current.closest(selector) : null;
         if (!container) return null;
-        const candidate = extractContainerContext(container, isSectionLike);
+        const candidate = extractContainerContext(container, isSectionLike, editor);
         if (candidate && lowerText(candidate) !== selfLower) return candidate;
         current = container.parentElement;
       }
@@ -1421,6 +1427,7 @@ function(inputArg) {
       if (isContentEditableNode(target)) {
         const editor = editableNode;
         editor.focus({ preventScroll: true });
+        if (deepActiveElement() !== editor) return { snapshot, target: null, error: "The editor lost focus before clearing." };
         const selection = view.getSelection();
         selection.selectAllChildren(editor);
         // The browser completes the edit through CDP, so the editor owns
@@ -1432,6 +1439,9 @@ function(inputArg) {
           : target.localName === "select" ? view.HTMLSelectElement.prototype : view.HTMLInputElement.prototype;
         Object.getOwnPropertyDescriptor(prototype, "value").set.call(target, "");
         target.dispatchEvent(new view.InputEvent("input", { bubbles: true, composed: true, inputType: "deleteContentBackward" }));
+        if (input.commitClear) target.dispatchEvent(new view.Event("change", { bubbles: true }));
+        // A controlled field can synchronously restore the previous value.
+        if (shouldSelect && target.value && typeof target.select === "function") target.select();
       }
     }
   }

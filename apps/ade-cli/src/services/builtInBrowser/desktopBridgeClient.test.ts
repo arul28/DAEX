@@ -535,7 +535,7 @@ describe("remote browser forwarder", () => {
       callTakenTimeoutMs: 20,
       broadcastWaitMs: { first: 30, known: 60 },
     });
-    const local = vi.fn(async (input: Record<string, unknown>) => ({ from: "here", tabId: input.tabId ?? null }));
+    const local = vi.fn(async (input: Record<string, unknown>) => ({ from: "here", targetTabId: input.tabId ?? null }));
     const bridge = withRemoteBrowserForwarding(makeBridge({
       click: local,
       listTabsForAgent: vi.fn(async () => ({ tabs: [], tabCount: 0, tabLimit: 20 })),
@@ -552,12 +552,19 @@ describe("remote browser forwarder", () => {
     expect(ran.at(-1)).toBe(`windows:click:${windowsTab}`);
     expect(ran).toHaveLength(3);
 
+    // A stale local route must not lose a command when its desktop has
+    // since gone away. Rediscover the tab without acting on any other tab.
+    await bridge.click({ chatSessionId: "chat-1", tabId: windowsTab, here: true } as never);
+    local.mockRejectedValueOnce(new DesktopBridgeUnavailableError("/sock/desktop-bridge.sock", "headless"));
+    await bridge.click({ chatSessionId: "chat-1" } as never);
+    expect(ran.at(-1)).toBe(`windows:click:${windowsTab}`);
+
     // The holder goes away: the command fails and runs nowhere else.
     online.set("windows", false);
     await expect(bridge.click({ chatSessionId: "chat-1", tabId: windowsTab } as never))
       .rejects.toThrow(/windows, which did not answer.*did not run anywhere/);
-    expect(local).not.toHaveBeenCalled();
-    expect(ran).toHaveLength(3);
+    expect(local).toHaveBeenCalledTimes(2);
+    expect(ran).toHaveLength(4);
   });
 
   it("stops waiting when no desktop answers, instead of failing the command", async () => {

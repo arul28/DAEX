@@ -1280,6 +1280,23 @@ describe("createBuiltInBrowserService — bounds and status dedupe", () => {
     }
   });
 
+  it("revokes a project preview when the owning tab closes", async () => {
+    const projectRoot = fs.mkdtempSync(path.join(os.tmpdir(), "browser-preview-tab-"));
+    const { service, openWindow } = projectScopedService(collector.onEvent);
+    try {
+      const localFile = path.join(projectRoot, "index.html");
+      fs.writeFileSync(localFile, "preview");
+      service.attachToWindow(openWindow(projectRoot).browserWin);
+      const { url, targetTabId } = await service.navigate({ projectRoot, localFile, url: "about:blank", newTab: true });
+      expect(await (await fetch(url!)).text()).toBe("preview");
+      await service.closeTab({ projectRoot, tabId: targetTabId! });
+      await expect(fetch(url!)).rejects.toThrow();
+    } finally {
+      service.dispose();
+      fs.rmSync(projectRoot, { recursive: true, force: true });
+    }
+  });
+
   it("routes project-scoped bridge calls to the matching project window", async () => {
     const scoped = projectScopedService(collector.onEvent);
     const service = scoped.service;

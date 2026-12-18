@@ -666,7 +666,7 @@ export function createRemoteBrowserForwarder(args: {
     const available = browsers.map(({ machine, tabCount }) => `${machine.name} (${tabCount} tabs)`).join(", ");
     unavailable.message += available
       ? ` Available browsers: ${available}. Run \`daex browser status\` and name the tab with --tab.`
-      : " No remote desktop answered. Open DAEX Desktop on a connected machine.";
+      : ` No remote desktop answered. Open ${BRAND.NAME} Desktop on a connected machine.`;
     throw unavailable;
   }
 

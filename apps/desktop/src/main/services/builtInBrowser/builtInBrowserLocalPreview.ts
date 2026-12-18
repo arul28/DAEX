@@ -6,7 +6,7 @@ import { createServer } from "node:http";
 import path from "node:path";
 import { pipeline } from "node:stream/promises";
 import { builtInBrowserUploadRoots, resolveBuiltInBrowserUploadPaths } from "./builtInBrowserCapabilities";
-import { isPathInside } from "../shared/pathCompare";
+import { isPathInside, pathsEqual } from "../shared/pathCompare";
 
 const assetTypes = new Map(Object.entries({
   ".html": "text/html", ".htm": "text/html", ".css": "text/css",
@@ -20,7 +20,7 @@ const assetTypes = new Map(Object.entries({
 /** One tab, one unguessable URL. Never expose a directory or the upload scratch roots. */
 export async function startBrowserLocalPreview(projectRoot: string | null, file: string) {
   if (!projectRoot) throw new Error("Browser --file needs a project worktree.");
-  const root = realpathSync.native(projectRoot);
+  const root = realpathSync.native(path.resolve(projectRoot));
   const roots = builtInBrowserUploadRoots({ projectRoot: root, observationRoot: null, tmpDir: root })
     .filter((candidate) => candidate === root);
   const resolveFile = (candidate: string) => {
@@ -30,7 +30,7 @@ export async function startBrowserLocalPreview(projectRoot: string | null, file:
     return real;
   };
   const entry = resolveFile(file);
-  if (!/\.html?$/i.test(entry)) throw new Error("Browser --file requires an HTML file.");
+  if (path.basename(entry).startsWith(".") || !/\.html?$/i.test(entry)) throw new Error("Browser --file requires an HTML file.");
   const base = path.dirname(entry);
   const prefix = "/" + randomUUID() + "/";
   const server = createServer(async (req, res) => {
@@ -45,12 +45,13 @@ export async function startBrowserLocalPreview(projectRoot: string | null, file:
       const mime = assetTypes.get(path.extname(candidate).toLowerCase());
       if (!mime || (mime === "text/html" && candidate !== entry)) throw new Error();
       const real = resolveFile(candidate);
-      if (!isPathInside(real, base) || real !== candidate) throw new Error();
+      if (!isPathInside(real, base) || !pathsEqual(real, candidate)) throw new Error();
       const handle = await open(real, "r");
       try {
         // Verify the open file too, in case a path was replaced during open.
         const stat = await handle.stat({ bigint: true });
-        const current = statSync(resolveFile(candidate), { bigint: true });
+        if (!pathsEqual(resolveFile(candidate), real)) throw new Error();
+        const current = statSync(real, { bigint: true });
         if (!stat.isFile() || stat.dev !== current.dev || stat.ino !== current.ino) throw new Error();
         res.writeHead(200, {
           "Content-Type": mime, "X-Content-Type-Options": "nosniff", "Cache-Control": "no-store",
@@ -75,9 +76,12 @@ export async function startBrowserLocalPreview(projectRoot: string | null, file:
     throw new Error("Could not bind the browser preview.");
   }
   const host = "127.0.0.1:" + address.port;
+  let closed = false;
   return {
     url: "http://" + host + prefix + encodeURIComponent(path.basename(entry)),
     close() {
+      if (closed) return;
+      closed = true;
       server.close();
       server.closeAllConnections();
     },

@@ -13,6 +13,8 @@ import {
 import { adeCardFallbackText, type AdeCardPayload, type AdeCardToolHold } from "../../../shared/adeCard";
 import { toolHoldNoun, toolHoldTitleNoun, type ToolHoldKind } from "../../../shared/types/toolHolds";
 import type { AgentChatEventEnvelope, OpenProjectBinding } from "../../../shared/types";
+import { rootAppStoreApi } from "../../state/appStore";
+import { collectOpenProjectBindings } from "../../lib/chatMachineRouting";
 import { useTicker } from "../../lib/ticker";
 import { handBackChatTool, openHeldTool, takeOverChatTool } from "../../lib/toolHoldActions";
 import { ipcErrorMessage } from "../../lib/format";
@@ -335,9 +337,24 @@ async function handBackBrowserSignIn(
     const send = window.ade?.workTools?.sendBrowserTabInput;
     if (send) {
       const event = { type: "handBack", startedAt, chatSessionId } as const;
-      const result = await (send as (args: { tabId: string; event: typeof event } | Parameters<typeof send>[0],
-        pin: OpenProjectBinding | null) => Promise<{ ok: boolean }>)({ tabId, event }, pin);
-      if (result.ok) return true;
+      type TabInput = Parameters<typeof send>[0] | { tabId: string; event: typeof event };
+      const sendInput = send as (input: TabInput, target: OpenProjectBinding | null) => Promise<{ ok: boolean }>;
+      // The chat's machine can be headless. Locate the specific tab in
+      // connected project browsers, without broadcasting the release.
+      if (hold.laneId) {
+        const state = rootAppStoreApi.getState();
+        const bindings = collectOpenProjectBindings({
+          activeBinding: pin,
+          remoteBindings: state.openRemoteProjectTabs,
+          additionalBindings: [state.projectBinding, ...Object.values(state.crossMachineLanesByMachineId).map((row) => row.binding)],
+        });
+        const matches = await Promise.all(bindings.map(async (binding) => {
+          const lane = await window.ade.workTools.getLaneState(hold.laneId!, binding).catch(() => null);
+          return lane?.browser?.tabs.some((tab) => tab.id === tabId && tab.handoffReason) ? binding : null;
+        }));
+        pin = matches.find((binding) => binding != null) ?? pin;
+      }
+      if ((await sendInput({ tabId, event }, pin)).ok) return true;
     }
     throw new Error("Open the browser pane on the computer with this tab to hand it back.");
   } catch (error) {

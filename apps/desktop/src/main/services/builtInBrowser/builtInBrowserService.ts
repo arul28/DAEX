@@ -711,6 +711,8 @@ function navigationApprovalEffect(
   };
 }
 
+type BrowserOpen = BuiltInBrowserNavigateArgs & { localFile?: string; keepRendering?: boolean };
+
 export type BrowserTabState = {
   id: string;
   view: WebContentsView | null;
@@ -2391,7 +2393,7 @@ export function createBuiltInBrowserService(args: {
       // collection is currently visible in the window.
       return serviceForInput(nextBounds, sourceWindow, { activateSource: nextBounds.visible }).setBounds(nextBounds);
     },
-    navigate(input: BuiltInBrowserNavigateArgs, sourceWindow?: BrowserWindow | null): Promise<BuiltInBrowserStatus> {
+    navigate(input: BrowserOpen, sourceWindow?: BrowserWindow | null): Promise<BuiltInBrowserStatus> {
       return serviceForInput(input, sourceWindow).navigate(input);
     },
     createTab(input: BuiltInBrowserCreateTabArgs = {}, sourceWindow?: BrowserWindow | null): Promise<BuiltInBrowserStatus> {
@@ -3013,6 +3015,10 @@ function createBuiltInBrowserWindowService(args: {
   };
   const keepRenderingTabs = new Set<string>();
   const localPreviews = new Map<string, Awaited<ReturnType<typeof startBrowserLocalPreview>>>();
+  const closeLocalPreview = (tabId: string) => {
+    localPreviews.get(tabId)?.close();
+    localPreviews.delete(tabId);
+  };
   const needsParkedSurface = (tabId: string): boolean =>
     keepRenderingTabs.has(tabId) || hasPreviewWatchers(tabId) || (captureHoldCounts.get(tabId) ?? 0) > 0 || warmCaptureSurfaceTimers.has(tabId);
   /**
@@ -4678,6 +4684,7 @@ function createBuiltInBrowserWindowService(args: {
       MANAGED_BROWSER_WEB_CONTENTS.delete(wc);
       const indexed = tabsByWebContentsId.get(wc.id);
       if (indexed && indexed.webContents === wc) {
+        closeLocalPreview(indexed.id);
         tabsByWebContentsId.delete(wc.id);
       }
     });
@@ -4907,6 +4914,8 @@ function createBuiltInBrowserWindowService(args: {
         // one, so a site without a favicon would otherwise keep wearing the
         // previous origin's icon.
         const nextOrigin = originOrNull(url);
+        const preview = localPreviews.get(tab.id);
+        if (preview && originOrNull(preview.url) !== nextOrigin) closeLocalPreview(tab.id);
         if (tab.faviconOrigin !== nextOrigin) {
           tab.faviconUrl = null;
           tab.faviconSourceUrl = null;
@@ -6862,13 +6871,6 @@ function createBuiltInBrowserWindowService(args: {
     if (!tab) return { ok: false };
     const wc = tab.webContents;
     const event = input.event;
-    if (event.type === "handBack") {
-      if (tab.handoff?.requestedByChatSessionId !== event.chatSessionId || tab.handoff.startedAt !== event.startedAt) {
-        return { ok: false };
-      }
-      endHandoff({ tabId: tab.id, endedBy: "human" });
-      return { ok: true };
-    }
     if (event.type === "httpAuth") {
       // Only the pending challenge's own id is answered: a viewer that saw an
       // older one (answered on the desktop, or replaced by a retry) is refused.
@@ -6897,11 +6899,18 @@ function createBuiltInBrowserWindowService(args: {
   /** One remote click, scroll, key or text, after every earlier one for this tab finished. */
   async function dispatchRemoteHumanInput(
     tab: BrowserTabState,
-    event: Exclude<BuiltInBrowserRemoteInputEvent, { type: "httpAuth" }>,
+    event: Exclude<RemoteHumanInput, { type: "httpAuth" }>,
   ): Promise<{ ok: boolean }> {
     // The tab may have closed while earlier input ran.
     if (tab.webContents.isDestroyed() || !tabs.includes(tab)) return { ok: false };
     const wc = tab.webContents;
+    if (event.type === "handBack") {
+      if (tab.handoff?.requestedByChatSessionId !== event.chatSessionId || tab.handoff.startedAt !== event.startedAt) {
+        return { ok: false };
+      }
+      endHandoff({ tabId: tab.id, endedBy: "human" });
+      return { ok: true };
+    }
     // Use the same navigation, lease and handoff rules as the desktop. The
     // phone cannot pick a new active tab or send arbitrary navigation options.
     if (event.type === "history" || event.type === "navigate") {
@@ -7590,25 +7599,25 @@ function createBuiltInBrowserWindowService(args: {
     return scopeStatusForInput(getStatus(), nextBounds);
   }
 
-  type BrowserOpen = BuiltInBrowserNavigateArgs & { localFile?: string; keepRendering?: boolean };
-
   async function navigate(input: BrowserOpen, waitFor: "started" | "settled" = "settled"): Promise<BuiltInBrowserStatus> {
     if (input.localFile == null) return navigateToUrl(input, waitFor);
+    // Don't inspect the filesystem or bind a socket before the browser grant.
+    await args.agentAccessController.requireUrlAccess("http://127.0.0.1", input,
+      "The agent requested a local HTML preview.", { waitBudgetMs: BUILT_IN_BROWSER_APPROVAL_CALL_BUDGET_MS });
     const preview = await startBrowserLocalPreview(args.collection.projectRoot, input.localFile);
     try {
-      const status = await navigateToUrl({ ...input, url: preview.url }, waitFor);
-      const tab = tabById(status.targetTabId);
-      if (!tab) throw new Error("The preview tab closed.");
-      localPreviews.get(tab.id)?.close();
-      localPreviews.set(tab.id, preview);
-      return status;
+      return await navigateToUrl({ ...input, url: preview.url }, waitFor, preview);
     } catch (error) {
       preview.close();
       throw error;
     }
   }
 
-  async function navigateToUrl(input: BrowserOpen, waitFor: "started" | "settled"): Promise<BuiltInBrowserStatus> {
+  async function navigateToUrl(
+    input: BrowserOpen,
+    waitFor: "started" | "settled",
+    preview?: Awaited<ReturnType<typeof startBrowserLocalPreview>>,
+  ): Promise<BuiltInBrowserStatus> {
     addSentryBreadcrumb("browser", "navigate: waiting for profile migration");
     await args.waitForProfileMigration();
     addSentryBreadcrumb("browser", "navigate: waiting for tab restore");
@@ -7714,6 +7723,11 @@ function createBuiltInBrowserWindowService(args: {
     tab.lastUsedAtMs = Date.now();
     bumpSurfaceEpoch(tab);
     if (lifecycleFrozenTabs.has(tab)) await ensureTabThawed(tab);
+    if (preview) {
+      if (!hasLiveTab(tab.id)) throw new Error("The preview tab closed.");
+      closeLocalPreview(tab.id);
+      localPreviews.set(tab.id, preview);
+    }
     if (input.keepRendering === true) keepRenderingTabs.add(tab.id);
     else keepRenderingTabs.delete(tab.id);
     setTabBackgroundThrottling(tab, false);
@@ -8609,7 +8623,7 @@ function createBuiltInBrowserWindowService(args: {
       const locatorInput = typeof input.value !== "string" && hasNonTextTarget
         ? { ...input, text: undefined }
         : input;
-      const element = await focusElementTarget(tab, locatorInput, { select: true, clear: true });
+      const element = await focusElementTarget(tab, locatorInput, { select: true, clear: true, commitClear: !text });
       const typing = demoTypingPlan(text);
       const recording = await noteDemoAction(tab, input, "type", { element, label: demoTypedLabel(text, element), seconds: typing.seconds });
       await insertTextForAction(tab, text, recording ? typing : null, {
@@ -8858,7 +8872,7 @@ function createBuiltInBrowserWindowService(args: {
   async function clear(input: BuiltInBrowserClearArgs): Promise<BuiltInBrowserAgentActionResult> {
     const tab = targetTabFromInput(input, "No active browser tab. Open a tab before clearing.");
     return runTracedAgentAction(tab, "clear", input, async () => {
-      await focusElementTarget(tab, input, { select: true, clear: true });
+      await focusElementTarget(tab, input, { select: true, clear: true, commitClear: true });
       emitStatus();
       return actionResult(tab, input);
     });
@@ -9012,8 +9026,7 @@ function createBuiltInBrowserWindowService(args: {
     // than leaving the chat's hand raised against a tab that no longer exists.
     endHandoffForClosedTab(tab);
     keepRenderingTabs.delete(tab.id);
-    localPreviews.get(tab.id)?.close();
-    localPreviews.delete(tab.id);
+    closeLocalPreview(tab.id);
     // Nothing may publish a tally or activity wakeup for a tab that is going away.
     cancelPendingTabDiagnostics(tab.id);
     cancelPendingTabActivityNotify(tab.id);
@@ -9923,7 +9936,7 @@ function createBuiltInBrowserWindowService(args: {
   const focusElementTarget = async (
     tab: BrowserTabState,
     input: BuiltInBrowserElementTargetInput,
-    options: { select?: boolean; clear?: boolean } = {},
+    options: { select?: boolean; clear?: boolean; commitClear?: boolean } = {},
   ): Promise<BuiltInBrowserElementSnapshot> => {
     if (!hasElementTarget(input)) {
       throw new Error("Browser element target requires selector, text, testId, elementIndex, or handle.");
@@ -9939,6 +9952,7 @@ function createBuiltInBrowserWindowService(args: {
       clear: options.clear === true,
       editableRequired: options.clear === true,
       cdpDelete: options.clear === true,
+      commitClear: options.commitClear === true,
       locate,
       ...(expectedTarget ? { expectedTarget } : {}),
       ...(tracker?.inputProbeSalt ? { inputProbeSalt: tracker.inputProbeSalt } : {}),
@@ -10113,7 +10127,7 @@ function createBuiltInBrowserWindowService(args: {
     tab: BrowserTabState,
     input: BuiltInBrowserAgentActionArgs,
   ): Promise<BuiltInBrowserAgentActionResult> => {
-    const closed = () => tab.webContents.isDestroyed() || !tabById(tab.id);
+    const closed = () => tab.webContents.isDestroyed() || !hasLiveTab(tab.id);
     const closedResult = (): BuiltInBrowserAgentActionResult => ({
       ok: true,
       observation: null,
@@ -10456,8 +10470,8 @@ function createBuiltInBrowserWindowService(args: {
       if (watching) presenceHolds.holdForTab(tabId);
       else presenceHolds.releaseHoldForTab(tabId);
     },
+    waitForObservationPaint: (tab) => withCaptureSurface(tab, () => waitForObservationPaint(tab), { flushCompositor: false }),
     // A parked tab is boxed at its device's size (see `parkedPreviewRect`).
-    waitForObservationPaint,
     onTabEmulationChanged: () => attachViewsToCurrentWindow(),
     // In front of the person: the pane's tab, in a window that has focus.
     isTabOnScreen: (tabId) => Boolean(

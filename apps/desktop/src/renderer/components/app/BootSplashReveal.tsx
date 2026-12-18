@@ -186,13 +186,14 @@ export function useBootSplashHold(booting: boolean): boolean {
   const held = remaining > 0;
 
   useEffect(() => {
+    if (!booting && !held) return;
     listeners.add(rerender);
     document.addEventListener("visibilitychange", rerender);
     return () => {
       document.removeEventListener("visibilitychange", rerender);
       listeners.delete(rerender);
     };
-  }, []);
+  }, [booting, held]);
 
   useEffect(() => {
     if (!held) return;
