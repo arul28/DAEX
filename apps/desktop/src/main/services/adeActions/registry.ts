@@ -30,6 +30,7 @@ import type { IntegrationConnectRequestResult } from "../../../shared/integratio
 import type { AdeCardPayload } from "../../../shared/adeCard";
 import type { AppleExpoSendToPhoneResult } from "../../../shared/types/iosSimulator";
 import { buildApplePhoneLinkCard } from "../apple/applePhoneLinkCard";
+import { expoAppDisplayName } from "../expo/expoProjectDetect";
 import type { AgentChatSetFallbackChainArgs } from "../../../shared/chatFallbackChain";
 import { readImageFileAsDataUrl } from "../chat/imageAttachmentConverter";
 import { createAttachmentPartStore, type AttachmentPartArgs, type AttachmentPartStore } from "../chat/chatAttachmentParts";
@@ -6949,8 +6950,8 @@ function applePhoneLinkPosting(runtime: AdeRuntime): Record<string, unknown> {
       // The plan's "Watch in DAEX Mobile": the simulator preview is up, so the
       // phone gets a card that opens the chat's live simulator.
       if (previewArgs?.watchOnPhone === true && laneId) {
-        const named = result as { projectName?: unknown; appName?: unknown };
-        const appName = typeof named.projectName === "string" ? named.projectName : typeof named.appName === "string" ? named.appName : null;
+        const projectDir = (result as { projectDir?: unknown }).projectDir;
+        const appName = typeof projectDir === "string" && projectDir ? expoAppDisplayName(projectDir) : null;
         const chatCardPosted = await post(previewArgs.chatSessionId, { kind: "simulator", laneId, appName });
         return result && typeof result === "object" ? { ...result, chatCardPosted } : result;
       }

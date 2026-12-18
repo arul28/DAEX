@@ -761,6 +761,7 @@ import {
   formatExpoSkillsText,
   shapeAppleLeaseAnswer,
   xcodeGenNote,
+  WATCH_CARD_NOT_POSTED,
 } from "./cliAppleFormat";
 import {
   applePlanHelpText,
@@ -19601,6 +19602,9 @@ function buildIosSimulatorPlan(
     const build = strict.flags.build === true;
     if (expoGo && build) throw new CliUsageError("apple expo: pass --expo-go or --build, not both.");
     const phone = strict.flags.phone === true;
+    if (phone && strict.flags.watchOnPhone === true) {
+      throw new CliUsageError("expo preview: --watch-on-phone streams this Mac's simulator, so it can't be combined with --phone.");
+    }
     if (phone && process.platform !== "darwin" && !targetMachine) {
       if (build || strict.flags.install) {
         throw new CliUsageError("Install dependencies first. Phone-only Metro previews require an Expo Go compatible project.");
@@ -45117,6 +45121,7 @@ function formatIosSimLaunch(value: unknown): string {
   }
   const generated = xcodeGenNote(session.generatedXcodeProjects);
   if (generated) lines.push(generated);
+  if (session.chatCardPosted === false) lines.push(WATCH_CARD_NOT_POSTED);
   return lines.join("\n");
 }
 

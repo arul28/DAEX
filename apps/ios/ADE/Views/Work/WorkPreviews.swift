@@ -5356,7 +5356,7 @@ struct WorkApplePhoneLinkPreview: View {
       WorkPreviewData.envelope(sequence: 7, event: .adeCard(watch)),
     ]
     return NavigationStack { workPreviewChatSessionView(transcript: transcript, artifacts: [], errorMessage: nil) }
-      .environment(\.workOpenChatTool, { _ in })
+      .environment(\.workWatchSimulator, { _ in })
   }
 }
 #endif

@@ -69,8 +69,8 @@ struct WorkApplePhoneLinkCard: View {
   let link: WorkApplePhoneLink
   /// The chat it sits in, so an Expo tap asks the chat's own computer.
   var sessionId: String? = nil
-  /// Opens one of the chat's tools (its simulator); nil where the chat has none.
-  @Environment(\.workOpenChatTool) private var openChatTool
+  /// Opens a lane's simulator live in this chat; nil where the chat has no tools.
+  @Environment(\.workWatchSimulator) private var watchSimulator
 
   @State private var opening = false
   /// Why the last tap didn't open, in plain words.
@@ -130,7 +130,7 @@ struct WorkApplePhoneLinkCard: View {
           .contentShape(Capsule())
       }
       .buttonStyle(.plain)
-      .disabled(expired || opening || (link.isSimulator && openChatTool == nil))
+      .disabled(expired || opening || (link.isSimulator && watchSimulator == nil))
       .accessibilityHint(link.isSimulator ? "Opens the Mac’s simulator live in this chat" : link.isExpoGo ? "Opens your app in Expo Go" : "Opens the install link in Safari")
 
       if expired {
@@ -138,8 +138,8 @@ struct WorkApplePhoneLinkCard: View {
           .font(.system(size: 13))
           .foregroundStyle(WorkApplePlanInk.ink2)
           .oneLine()
-      } else if link.isSimulator && openChatTool == nil {
-        Text("Open this chat to watch it.")
+      } else if link.isSimulator && watchSimulator == nil {
+        Text("Can’t open the simulator here.")
           .font(.system(size: 13))
           .foregroundStyle(WorkApplePlanInk.ink2)
           .oneLine()
@@ -169,9 +169,11 @@ struct WorkApplePhoneLinkCard: View {
   private func open() {
     guard !opening else { return }
     // The stream is the chat's own simulator tool: no link, nothing to fetch.
-    if link.isSimulator {
+    // The card's own lane, routed to the chat's computer: a saved device
+    // choice (another Mac, the Cloud iPhone) never replaces it.
+    if case .simulator(let laneId) = link.target {
       ADEHaptics.light()
-      openChatTool?(.simulator)
+      watchSimulator?(routedLaneId(laneId))
       return
     }
     ADEHaptics.light()
@@ -238,14 +240,14 @@ struct WorkApplePhoneLinkCard: View {
   }
 }
 
-private struct WorkOpenChatToolKey: EnvironmentKey {
-  static let defaultValue: ((DuoToolTab) -> Void)? = nil
+private struct WorkWatchSimulatorKey: EnvironmentKey {
+  static let defaultValue: ((String) -> Void)? = nil
 }
 
 extension EnvironmentValues {
-  /// Opens one of the chat's tools beside or over the thread (the chat screen sets it).
-  var workOpenChatTool: ((DuoToolTab) -> Void)? {
-    get { self[WorkOpenChatToolKey.self] }
-    set { self[WorkOpenChatToolKey.self] = newValue }
+  /// Opens the named lane's simulator live, beside or over the thread (the chat screen sets it).
+  var workWatchSimulator: ((String) -> Void)? {
+    get { self[WorkWatchSimulatorKey.self] }
+    set { self[WorkWatchSimulatorKey.self] = newValue }
   }
 }

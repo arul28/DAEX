@@ -325,9 +325,13 @@ export function formatExpoPreviewText(value: unknown): string {
       : `Phone preview: not published. ${asString(phone.reason) ?? ""}`.trim());
   }
   const reasons = Array.isArray(result.reasons) ? result.reasons.filter((reason): reason is string => typeof reason === "string" && reason.trim().length > 0) : [];
+  if (result.chatCardPosted === false) lines.push(WATCH_CARD_NOT_POSTED);
   if (reasons.length) lines.push("", "Why:", ...reasons.map((reason) => `- ${reason}`));
   return lines.join("\n");
 }
+
+/** Printed when `--watch-on-phone` was asked for but no chat took the card. */
+export const WATCH_CARD_NOT_POSTED = "The Watch on this iPhone card wasn't posted. Open the simulator from this chat's tools instead.";
 
 /** `device-delete`: which device went, or that the lane had none. */
 export function formatAppleDeviceDelete(value: unknown): string {
