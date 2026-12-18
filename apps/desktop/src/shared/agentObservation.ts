@@ -786,7 +786,7 @@ function(inputArg) {
         } catch {
           inner = null;
         }
-        if (inner && inner !== node.contentDocument.body) {
+        if (inner && (inner !== node.contentDocument.body || isContentEditableNode(inner))) {
           node = inner;
           continue;
         }

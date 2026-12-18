@@ -3182,7 +3182,8 @@ function createBuiltInBrowserWindowService(args: {
     if (!restoringTabs && args.onStateChange) {
       // An isolated tab's sign-in lives only in memory, so restoring its URL
       // after a restart would reopen it in the user's own profile.
-      const liveTabs = tabs.filter((tab) => !tab.webContents.isDestroyed() && !tab.isolation);
+      // A local preview's random URL is valid only for this tab's lifetime.
+      const liveTabs = tabs.filter((tab) => !tab.webContents.isDestroyed() && !tab.isolation && !localPreviews.has(tab.id));
       const activeIndex = Math.max(0, liveTabs.findIndex((tab) => tab.id === activeTabId));
       args.onStateChange({
         tabs: liveTabs.map((tab) => ({
@@ -4915,7 +4916,9 @@ function createBuiltInBrowserWindowService(args: {
         // previous origin's icon.
         const nextOrigin = originOrNull(url);
         const preview = localPreviews.get(tab.id);
-        if (preview && originOrNull(preview.url) !== nextOrigin) closeLocalPreview(tab.id);
+        // Sleep parks the renderer on about:blank and restores the same URL on wake.
+        const parkingForSleep = tab.sleeping && url === "about:blank";
+        if (preview && !parkingForSleep && originOrNull(preview.url) !== nextOrigin) closeLocalPreview(tab.id);
         if (tab.faviconOrigin !== nextOrigin) {
           tab.faviconUrl = null;
           tab.faviconSourceUrl = null;
