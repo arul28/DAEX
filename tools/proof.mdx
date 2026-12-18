@@ -1,0 +1,61 @@
+---
+title: "Proof"
+description: "Screenshots and videos an agent captures to show that its work does what it says."
+---
+
+Proof is a screenshot or recording an agent takes while it tests your app. You see the result in the chat instead of taking the agent's word for it.
+
+Agents capture proof from the places they can drive: the DAEX browser, an iPhone or Android simulator, an Electron app, or a lane's own desktop. They never capture your real screen.
+
+## Ask for proof
+
+Say what you want to see. The agent runs the app, takes the pictures and shows them in its reply.
+
+- `Fix the signup button, then show me a screenshot of it working on a phone-sized screen.`
+- `Record a short video of the checkout flow in the iOS simulator.`
+- `Compare the settings page before and after your change.`
+
+For how agents drive each surface, see [Browser](/tools/browser), [iOS apps](/build/ios-apps) and [Web apps](/build/web-apps).
+
+## See all proof for a chat
+
+<Steps>
+  <Step title="Open the progress drawer">
+    In a chat, click **Open chat progress** in the header. The icon shows a green count when the chat has proof.
+  </Step>
+  <Step title="Find the Proof section">
+    Proof items are grouped by the message that produced them. A chat with none says **This chat has no proof yet.**
+  </Step>
+  <Step title="Filter or search">
+    Choose **All**, **Pictures** or **Videos**. **In answers** keeps only proof the agent put in a reply. Click the magnifier to search.
+  </Step>
+</Steps>
+
+{/* IMAGE: proof-drawer.jpg | The chat progress drawer with the Proof section open, showing the All / Pictures / Videos filters and a few screenshots grouped by turn */}
+
+Click a thumbnail to enlarge it. Each item also has buttons to open it at its source, find it in its lane, and delete it. Use the refresh button if a new capture has not appeared.
+
+## Put proof in a pull request
+
+Ask the agent to add proof to the pull request:
+
+`Open a pull request and include the screenshots in the description.`
+
+Reviewers then see the pictures next to the code. See [Review and ship](/basics/review-and-ship).
+
+## Show a before and after
+
+Ask for a comparison. The agent can show two captures together in its reply. Try `Show me before and after screenshots of the header.`
+
+<Note>
+Proof belongs to the chat that made it. The delete button in the drawer removes an item.
+</Note>
+
+<CardGroup cols={2}>
+  <Card title="Review and ship" icon="code-pull-request" href="/basics/review-and-ship">
+    Check the work, then open a pull request.
+  </Card>
+  <Card title="Browser" icon="globe" href="/tools/browser">
+    The most common place agents capture proof.
+  </Card>
+</CardGroup>

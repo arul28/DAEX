@@ -1,0 +1,92 @@
+---
+title: "Your first chat"
+description: "Open a project, pick an agent, ask for one change, and see it in your files."
+icon: "comments"
+---
+
+This takes about five minutes. You will open a project, choose which agent does the work, and ask for one small change. You need DAEX installed and signed in. If not, start with [Install DAEX](/start/install).
+
+## Open a project
+
+1. After you sign in, DAEX shows **Choose your projects**. It lists Git projects already on this computer.
+2. Tick one, or select **Add a folder** or **Open from GitHub**.
+3. Select **Open 1 project**. If nothing is ticked, select **Continue to DAEX** and add one later. See [Projects](/basics/projects).
+
+You land on Home, with a prompt box in the middle.
+
+{/* IMAGE: first-chat-home.jpg | DAEX Home with a demo project selected: the prompt box with a short request typed in, the model name and permission chip under it, and below the box the project menu, the "New lane" menu. Current DAEX logo. */}
+
+## Pick an agent
+
+An agent is the AI that does the work. The model name at the bottom of the prompt box shows which one is selected. Choose one of two ways.
+
+### Sign in with a plan you already pay for
+
+Use this if you have Claude, ChatGPT or another plan.
+
+1. Open **Settings › Providers**.
+2. Open the agent you use, such as **Claude Code** or **Codex CLI**. If it says **Download**, select it first. DAEX gets its own copy.
+3. Select **Sign in** and finish in your browser.
+
+DAEX supports 13 agents. See [Pick an agent](/agents/pick-an-agent).
+
+### Or use a free model, with no AI account
+
+1. Select the model name at the bottom of the prompt box.
+2. Pick **Free models** in the list on the left, then choose a model.
+3. When the sheet **Use DAEX Free Models?** appears, select **Agree**.
+
+On a new account with nothing signed in, a new chat already starts on a free model. Free models show an ad after each reply and work in the US and Canada for now. See [How it's free](/start/how-its-free).
+
+## Ask for one change
+
+1. Check the project menu under the prompt box. It shows your project, or reads **Pick a project**. Choose your project.
+2. Leave the lane menu on **New lane**. A lane is a separate copy of your project on its own branch, so the agent never edits your main folder while it works.
+3. Type one small request, for example:
+
+```text
+Add a GET /health endpoint that returns { "status": "ok" } and add one test for it.
+```
+
+4. Select the send arrow.
+
+Pick a request that fits your project. A small, clear change is easiest to check.
+
+<Note>
+A new chat starts with its permission chip on **Bypass** or **Full auto**, depending on the agent. The agent edits files and runs commands without asking. Change the chip before you send if you want it to ask first, or choose **Plan** so it only reads and proposes. See [Permissions](/settings/permissions).
+</Note>
+
+## See the change
+
+DAEX opens the chat in **Work**. The agent's steps stream in: each file it reads, each command it runs. Select a step to expand it.
+
+When it finishes:
+
+1. Find the line **N files changed** at the end of the reply.
+2. Select **diff** to read what changed, line by line.
+3. Open the **Files** tab to browse the lane's files.
+
+{/* IMAGE: first-chat-result.jpg | A finished chat in Work: the agent's short summary and, below it, the "3 files changed +24 -0" line with its "diff" link; the open diff panel showing added lines in green. */}
+
+Something looks wrong? Select **Stop active turn** (`Ctrl+.`, or `Cmd+.` on Mac), then say what to change. Your main folder is untouched until you merge.
+
+## No install? Use the web
+
+1. Open [app.ade-app.dev](https://app.ade-app.dev) and sign in.
+2. On Home, in the **Get started with DAEX** card, select **Connect GitHub**, then **Add a project**.
+3. Open the project and type your request. The chat runs on **DAEX Cloud**.
+4. Send it. A setup card shows **Start the computer**, **Clone the repository**, a sign-in step for your agent, and **Send your message**.
+
+You can close the tab. The agent keeps working. See [Cloud computers](/cloud/computers).
+
+<CardGroup cols={3}>
+  <Card title="Chats" icon="comments" href="/basics/chats">
+    Steer an agent, attach files, and manage long chats.
+  </Card>
+  <Card title="Review and ship" icon="code-pull-request" href="/basics/review-and-ship">
+    Turn the change into a pull request.
+  </Card>
+  <Card title="Pick an agent" icon="robot" href="/agents/pick-an-agent">
+    All 13 agents and how to sign in to each.
+  </Card>
+</CardGroup>

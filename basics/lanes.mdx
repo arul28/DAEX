@@ -1,0 +1,103 @@
+---
+title: "Lanes"
+description: "Give each task its own branch and folder, so several agents can work on one project at the same time."
+icon: "code-branch"
+---
+
+A lane is one task's workspace: its own git branch, its own copy of your files, and its own chats. Agents in different lanes never overwrite each other or your main folder. Under the hood, a lane is a git worktree.
+
+Your project always has a **Main checkout**. It is the folder you opened, and you can't delete it. Everything else is a lane you create.
+
+<Frame caption="The Lanes tab: your lanes on the left, the selected lane's pull request, chats and changes on the right.">
+  <img src="/media/current/lanes.jpg" alt="The Lanes tab with a lane selected, showing its pull request, chats and files changed" />
+</Frame>
+
+## Start a lane from a chat
+
+Most of the time you don't need to do anything. In the box where you start a chat, the lane picker is set to **New lane**. Send your message, and DAEX makes a new lane and runs the chat in it.
+
+To use something else, open the lane picker and choose **Main checkout** or a lane you already have.
+
+## Make a lane yourself
+
+<Steps>
+  <Step title="Open the New lane dialog">
+    Open the **Lanes** tab and click **+** at the top of the lane list.
+  </Step>
+  <Step title="Name it">
+    Type a name in **Name this lane**, for example `fix-checkout`. The name becomes the branch name. Click the colored dot to change the lane's color.
+  </Step>
+  <Step title="Choose how it starts">
+    **Create new branch** makes a fresh branch. **Use existing branch** puts the lane on a branch you already have, with no new branch made.
+  </Step>
+  <Step title="Pick where to start from">
+    Under **Start from**, choose **Default branch**, **Main checkout's branch**, or any other branch. Then choose **Remote** (the latest pushed copy) or **Local**. If that branch is open in another lane with uncommitted changes, tick **Bring my uncommitted changes from** to copy them.
+  </Step>
+  <Step title="Create it">
+    Click **Create lane**, or press Ctrl+Enter (⌘ Enter on a Mac).
+  </Step>
+</Steps>
+
+{/* IMAGE: new-lane-dialog.jpg | The New lane dialog on a local computer with "Create new branch" selected, a name filled in, Branch showing the daex/ prefix, Start from "Default branch" with Remote/Local, and the Attach Linear issue and Use a template buttons. The existing new-lane-cloud.jpg matches the layout but shows an old "ade/" branch prefix. */}
+
+Under the form you can also click **Attach Linear issue** to name the branch after an issue, or **Use a template** to run setup steps in the new lane (install packages, copy env files). Manage templates in **Settings > Lanes**. If you have more than one computer connected, a **Machine** row lets you choose where the lane lives. Choose **DAEX Cloud** and the lane gets its own cloud computer. See [Cloud computers](/cloud/computers).
+
+New branches start with the prefix `daex/`. Change the prefix, or the default starting branch, in **Settings > Lanes**.
+
+## Find your lanes
+
+The lane list groups lanes by what they need, for example **Needs you**, **Active** and **Quiet**. Use **Filter lanes** to search, and the two buttons beside it to group by **State** or show one **List**.
+
+Click a lane to see its page:
+
+- Its branch, how far ahead of the base it is, and whether it has uncommitted changes.
+- **Pull request**, with the checks and review state.
+- **Chats** that ran in the lane.
+- **Files changed** and **Recent activity**.
+
+The icons at the top right start a new chat in the lane, open it in **Files**, show its commit history, and share it.
+
+## Bring a lane up to date
+
+When the base branch has moved on, a **Catch up** menu appears on the lane. It offers three choices:
+
+- **Ask an agent** drafts the steps in a chat. You read it, then send it.
+- **Rebase now** replays your work on the new base. It only appears for a branch you have not pushed.
+- **Merge main in** adds the base branch to your lane. The label names your actual base branch. It rewrites nothing, so it is safe on a pushed branch.
+
+Both direct choices are undone if they hit a conflict. Nothing is pushed.
+
+## Share a lane
+
+<Steps>
+  <Step title="Open the lane and click the Share lane icon">
+    It is the person icon at the top right of the lane's page.
+  </Step>
+  <Step title="Invite someone">
+    Type an email or a GitHub name in **Email or @github**, then choose their access: **View** (watch chats and terminals), **Feedback** (comment and draft messages) or **Collaborate** (run agent turns and start chats).
+  </Step>
+  <Step title="Or send a link">
+    Copy the link. **Ask to join** lets you approve each person. **Single-use** gives access to the first person who opens it and expires in 24 hours.
+  </Step>
+</Steps>
+
+A lane can have up to 5 guests. Email invites expire in 24 hours, and you can resend them. Change or remove access in the same panel, or in **Settings > Sharing**. The computer that holds the lane has to be online.
+
+## Archive or delete a lane
+
+Right-click a lane and choose **Manage lane**. The dialog has these tabs:
+
+- **Archive** hides the lane from your active list. **Archive and keep files** leaves the folder on disk. **Archive & reclaim** frees its disk space, and you type RECLAIM to confirm. Either way, the branch and chats are kept.
+- **Delete** lets you tick **Worktree**, **Local branch** and **Remote branch**, then click **Delete lane**. If the lane has uncommitted work, DAEX asks you to confirm discarding it and keeps a copy for 30 days. Find it in **Settings > Deleted & Archived**.
+- **Appearance** changes the lane's color and emoji.
+
+To rename the lane, click the pencil icon by its name in this dialog. Choose **Rename branch…** from the same right-click menu to rename the git branch.
+
+<CardGroup cols={2}>
+  <Card title="Review and ship" icon="code-pull-request" href="/basics/review-and-ship">
+    Commit, open a pull request and merge.
+  </Card>
+  <Card title="Chats" icon="comments" href="/basics/chats">
+    Start a chat in a lane.
+  </Card>
+</CardGroup>

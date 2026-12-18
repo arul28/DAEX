@@ -1,0 +1,58 @@
+---
+title: "Android apps"
+description: "Run your Android app on an emulator you can watch and tap, on your own computer or on a DAEX Cloud computer."
+icon: "android"
+---
+
+DAEX gives each lane its own Android emulator. An agent builds your app, installs it and drives it, and you watch it live beside the chat. It works on Mac, Windows and Linux.
+
+## Run your app on an emulator
+
+<Steps>
+  <Step title="Ask the agent to run it">
+    In a chat, write "run my app on Android". DAEX starts the emulator without a window and shows it in the **Android Development** tool beside your chat.
+  </Step>
+  <Step title="Finish setup if asked">
+    The first time, a card says **Set up Android** and lists what's missing: platform tools, command-line tools, a phone image. Click **Review licences & install**, read Google's licences and accept them yourself. DAEX never accepts them for you. Already have an Android SDK? Click **Use mine…**.
+  </Step>
+  <Step title="Wait for the first boot">
+    A new emulator takes about a minute to boot the first time, then about 20 seconds.
+  </Step>
+  <Step title="Tap, type and ask for changes">
+    Use the emulator in the pane like a phone. Ask the agent to change the app and it rebuilds and reinstalls it.
+  </Step>
+</Steps>
+
+{/* IMAGE: android-emulator-live.jpg | Desktop window: a chat on the left and the Android Development tool on the right with a running demo app on a Pixel-style emulator. */}
+
+You can also open the tool yourself: click **Tools** at the top of the tools pane and pick **Android Development**. Use **New device** to pick a phone, tablet or foldable.
+
+## Ask for what you need
+
+- "Take a screenshot and show me the sign-in screen." Screenshots and recordings land in the proof drawer ([Proof](/tools/proof)).
+- "Run the instrumented tests."
+- "Show me the logs from the last crash."
+- "Add a Pixel Tablet next to the phone." Each lane can have up to 2 extra devices.
+
+## Run it on DAEX Cloud
+
+An emulator uses 5 to 9 GB of memory. If your computer is low on memory, run the lane in the cloud instead.
+
+1. In a new chat, open the **Run on** menu and pick **DAEX Cloud**.
+2. Open the size menu and pick **Large** (4 CPUs, 8 GB) or **X-Large** (4 CPUs, 16 GB). Small and Medium can't run an emulator.
+3. Send your message. Then ask for the app on Android as above.
+
+Large uses 25 credits an hour and X-Large 40, or 20 and 32 with ads on. The first boot needs about 7 GB of free disk. DAEX grows the disk for you. See [Plans and credits](/cloud/plans-and-credits) and [Cloud computers](/cloud/computers).
+
+<Note>
+Each emulator is heavy. DAEX stops an emulator nobody uses after 20 minutes, and refuses to start one that would make the computer swap.
+</Note>
+
+<CardGroup cols={2}>
+  <Card title="iOS apps" icon="apple" href="/build/ios-apps">
+    The same flow for iPhone apps.
+  </Card>
+  <Card title="Proof" icon="camera" href="/tools/proof">
+    Screenshots and recordings of your app.
+  </Card>
+</CardGroup>

@@ -1,0 +1,84 @@
+---
+title: "Cloud computers"
+description: "Run agents on a computer in the cloud, so work keeps going when your laptop is closed and you can follow it from your phone."
+icon: "cloud"
+---
+
+Every DAEX account includes DAEX Cloud. When you run a chat there, DAEX gives that lane its own Linux computer. The agent works on it while your laptop sleeps, and you can follow along from the desktop app, the web or your iPhone.
+
+You never set up or manage these computers. One sleeps when its work stops and wakes when you send it something.
+
+<Frame caption="A new chat set to run on DAEX Cloud, with a new lane and the Small size.">
+  <img src="/media/current/composer-cloud.jpg" alt="The DAEX composer with Run on set to DAEX Cloud, Auto-create lane and size Small" />
+</Frame>
+
+## Start a chat on a cloud computer
+
+<Steps>
+  <Step title="Push your branch">
+    A cloud lane starts from the pushed copy of your branch on GitHub. Push anything the agent needs first. Uncommitted changes stay on your computer.
+  </Step>
+  <Step title="Open the Run on menu">
+    In a new chat, click the computer name under the message box (it says **This computer** by default). Pick **DAEX Cloud**.
+  </Step>
+  <Step title="Pick a size">
+    Leave it on **Small** (2 CPUs, 4 GB) for most work. Pick **Medium** for bigger builds. **Large** and **X-Large** are full computers for Docker or an Android emulator.
+  </Step>
+  <Step title="Send your message">
+    A setup card shows each step: the computer starts, DAEX clones your repository, then your message goes to the agent. If this agent isn't signed in on DAEX Cloud yet, the chat asks you to sign in once.
+  </Step>
+</Steps>
+
+<Frame caption="DAEX Cloud sits in the Run on menu next to your own computers.">
+  <img src="/media/current/run-on-menu.jpg" alt="The Run on menu listing This computer, Studio Mac and DAEX Cloud" />
+</Frame>
+
+From a terminal, or from an agent in another chat:
+
+```bash
+daex chat create --machine cloud --prompt "Fix the flaky login test"
+```
+
+Add `--size small|medium|large|xlarge` to pick a size.
+
+## Close the laptop
+
+Once the agent is working, close the tab, the app or the lid. The lane, its chats and its terminals live on the cloud computer.
+
+1. Open DAEX on your phone, the web ([app.ade-app.dev](https://app.ade-app.dev)) or another computer.
+2. Open the same chat to read it live, answer a question or send the next message.
+
+A computer sleeps a few minutes after its work stops. A chat waiting for your answer counts as stopped, so it may sleep while it waits. Your reply wakes it and the agent carries on.
+
+<Warning>
+Before you leave, pick a permission mode that lets the agent do what the task needs. An agent that stops to ask for approval waits for you.
+</Warning>
+
+## What sleeping and waking mean
+
+- **Reading never wakes a computer.** Saved chats, the last 5,000 lines of each terminal, the branch and its changed files, and pull requests all come from your account or GitHub.
+- **Sending wakes it.** A message, a command or a Git action wakes the computer, usually within 30 seconds. Close the tab and the message still arrives once.
+- **Before it sleeps**, DAEX saves each lane's chats and any work not on GitHub yet. Nothing is pushed for you.
+- **A sleeping computer uses no credits.** See [Plans and credits](/cloud/plans-and-credits).
+
+## Free a computer or move a lane
+
+- **Free a computer.** Open **Manage lane** and pick **Free computer**. DAEX pushes the lane's work to GitHub and removes the computer. The lane and its chats stay, and your next message makes a new computer.
+- **Delete a lane.** This removes the lane, its computer and its chats.
+- **Move to your own computer.** Open the computer name in one of the lane's chats and pick **Move this lane to**. DAEX lists the unpushed work first.
+
+## Details
+
+- **How many computers.** Free allows 2 cloud computers at a time, Plus 3, Pro 10 and Max 20, asleep or not. Each cloud lane has one. When they're all in use, DAEX offers the three choices above, or a bigger plan.
+- **Unused computers are removed.** After 3 days on Free or 10 days on a paid plan, with a warning first (**Keep it** stops it). Files git ignores, such as `.env`, are not kept.
+- **Faster second lanes.** After your first cloud lane in a repository, DAEX saves a warm copy for free: the repository and its packages, with no keys or sign-ins. Later lanes start from it.
+- **Agents ask first.** An agent asks in its chat before starting a cloud lane, unless you allow it in **Settings > DAEX Cloud > What agents may do**.
+
+<CardGroup cols={2}>
+  <Card title="Plans and credits" icon="credit-card" href="/cloud/plans-and-credits">
+    What each size costs and what each plan includes.
+  </Card>
+  <Card title="Cloud Mac and iPhone" icon="apple" href="/cloud/mac-and-iphone">
+    Build and test iOS apps with no Mac of your own.
+  </Card>
+</CardGroup>

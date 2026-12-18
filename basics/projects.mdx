@@ -1,0 +1,67 @@
+---
+title: "Projects"
+description: "Add a project from GitHub or a folder, connect GitHub, and switch between projects."
+icon: "folder-open"
+---
+
+A project is a Git repository you want agents to work on. Add it once and it shows on every computer and device you sign in to.
+
+## Add a GitHub repository
+
+This works on any computer, in the browser, and for DAEX Cloud.
+
+1. On Home, open the project menu at the bottom of the prompt box. It reads **Pick a project**.
+2. Select **Add project**. In the browser it reads **Add a GitHub repo**.
+3. Stay on the **GitHub repo** tab. Type `owner/repo` or paste a GitHub URL. Or select **Browse GitHub** and pick one.
+4. Under **Clone on**, tick the computers that should get a copy. This computer is ticked to start.
+5. Select **Add project**. DAEX shows **Cloning…**, then opens the project.
+
+Your repository stays on GitHub. DAEX works on a copy.
+
+{/* IMAGE: projects-add.jpg | The Add project dialog on the "GitHub repo" tab: tabs "GitHub repo", "Open folder", "New project"; the Repository field with a repo filled in; the "Clone on" computer list; the "Add project" button. */}
+
+## Connect GitHub
+
+Connect GitHub to browse your private repositories, open pull requests, and use DAEX Cloud. You can skip it for public repositories and local folders.
+
+1. In the **GitHub repo** tab, select **Connect GitHub**. You can also use the **Connect GitHub** step in the **Get started with DAEX** card on Home.
+2. GitHub opens in your browser. Pick the repositories DAEX may use, then authorize.
+3. Return to DAEX. Your repositories now appear under **Browse GitHub**.
+
+Manage the connection later in **Settings › Integrations › GitHub**.
+
+## Open a folder on your computer
+
+1. Select **Add project**, then the **Open folder** tab.
+2. Select **Choose folder…** and pick a folder with a Git repository.
+
+DAEX also finds projects your other coding agents already worked in the first time you sign in. The **Choose your projects** screen lists them. Tick the ones you want, or use **Add a folder** or **Open from GitHub**. Recent chats come in too if you leave their import ticked.
+
+## Start a new project
+
+1. Select **Add project**, then the **New project** tab.
+2. Enter a **Project name** and a **Parent folder**.
+3. Select **Create and open**.
+
+## Switch between projects
+
+Each open project is a tab at the top of the window. Select **+** to open another, or choose a project in the project menu on Home. The project menu also lists projects on your other computers and on DAEX Cloud.
+
+To remove a project in the desktop app, right-click its tab and choose **Remove project…**. You pick **From this list**, **From this computer** or **From my account**. To see which computers hold a copy, choose **Computers with a copy…** in the same menu.
+
+## What DAEX adds to your folder
+
+DAEX keeps its working files in a `.daex/` folder inside the project: lane copies, chat history and proof. Keep it out of your commits.
+
+<Tip>
+From a terminal, run `daex init` inside a folder to add it as a project.
+</Tip>
+
+<CardGroup cols={2}>
+  <Card title="Chats" icon="comments" href="/basics/chats">
+    Ask an agent to change the project.
+  </Card>
+  <Card title="Lanes" icon="code-branch" href="/basics/lanes">
+    Keep each task on its own branch.
+  </Card>
+</CardGroup>

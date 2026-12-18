@@ -1,0 +1,94 @@
+---
+title: "Plans and credits"
+description: "See what each DAEX Cloud plan costs, how many credits you get, and what a credit buys on each machine."
+icon: "credit-card"
+---
+
+DAEX is free on your own computers: Mac, Windows, Linux and iPhone. You only need a plan for **DAEX Cloud**, the computers, Macs and iPhones that run in the cloud.
+
+You pay with **credits**. Each plan gives you a pool every month. A machine uses credits only while it is awake, and a sleeping computer uses none.
+
+<Note>
+These numbers are current as of December 2026. The live prices are on [daex.dev/pricing](https://daex.dev/pricing).
+</Note>
+
+## The four plans
+
+| | Free | Plus | Pro | Max |
+|---|---|---|---|---|
+| **Price** | $0 | $5 a month | $20 a month | $50 a month |
+| **Credits each month** | 500 | 1,000 | 6,000 | 20,000 |
+| **Small Linux computers** | Free with ads on, otherwise 5 credits an hour | Free | Free | Free |
+| **When credits run out** | Bigger machines pause until next month | Optional extra credits, $4 for each 1,000 | Same | Same |
+
+Credits start over each month. Small Linux computers have no time limit on a paid plan.
+
+## What a credit buys
+
+Each machine has its own rate. With **ads on**, DAEX Cloud costs 20% less.
+
+| Machine | Credits, ads off | Credits, ads on | 500 credits last (ads off / on) |
+|---|---|---|---|
+| **Small Linux** (2 CPUs, 4 GB) | Free on paid plans, 5 an hour on Free | Free | 100 hours on Free / no limit |
+| **Medium Linux** (4 CPUs, 8 GB) | 10 an hour | 8 an hour | 50 hours / 62 hours |
+| **Large Linux** (full computer, 4 CPUs, 8 GB) | 25 an hour | 20 an hour | 20 hours / 25 hours |
+| **X-Large Linux** (full computer, 4 CPUs, 16 GB) | 40 an hour | 32 an hour | 12 hours / 15 hours |
+| **Cloud Mac** (6 CPUs, 8 GB, Xcode) | 5 a minute | 4 a minute | 100 minutes / 125 minutes |
+| **Cloud iPhone** | 5 a minute | 4 a minute | 100 minutes / 125 minutes |
+
+Plus has twice these totals, Pro 12 times and Max 40 times. The Cloud iPhone is charged by the second, a Cloud Mac by the whole minute. Large and X-Large are for Docker and the Android emulator. See [Cloud Mac and iPhone](/cloud/mac-and-iphone).
+
+{/* IMAGE: settings-daex-cloud.jpg | Settings > DAEX Cloud on the desktop app: the "Credits left" bar at the top and the four plan cards (Free, Plus, Pro, Max) below, with the Sponsored cards switch. */}
+
+## Ads and the lower price
+
+Where DAEX has ads, a chat on DAEX Cloud shows one sponsored card under each finished reply. In return, DAEX Cloud costs 20% less, and Small is free on the Free plan. Your plan's price and credits don't change.
+
+- Ads are on to start in the US, except California. In California, Canada, the UK and Australia, DAEX asks first. Elsewhere there are no ads and you pay the full price.
+- Switch them on or off any time in **Settings > DAEX Cloud**, under **Sponsored cards**. With them off, the full price starts at once.
+- The lower price applies while you use a DAEX Cloud chat, and for an hour after. CLI sessions, automations and work started by outside agents always use the full price.
+- Chats on your own computers never show ads.
+
+## Bonus credits
+
+Bonus credits never expire, and DAEX uses them after your plan's credits.
+
+- **Invite a friend.** In **Settings > DAEX Cloud**, copy your invite link. When your friend's first chat runs on DAEX Cloud, you both get 200 credits. This works for up to 10 friends.
+- **Enter a promo code.** Type it in the **Promo code or invite link** box at sign-in, or click **Have a promo code?** in the invite section of **Settings > DAEX Cloud**. You can use one code per account, within your first 30 days.
+
+## What happens at 0 credits
+
+- **On Free**, work that uses credits pauses until next month, or until you pick a paid plan. Small keeps working with ads on.
+- **On a paid plan**, Small keeps working. Turn on extra credits in **Settings > DAEX Cloud** and bigger machines keep going at $4 for each 1,000 credits, billed after use. Without extra credits, they pause.
+
+You can always read every chat while work is paused.
+
+## Start, change or cancel a plan
+
+<Steps>
+  <Step title="Open Settings > DAEX Cloud">
+    In the desktop app, or on the web at [app.ade-app.dev](https://app.ade-app.dev).
+  </Step>
+  <Step title="Click a plan">
+    A bigger plan starts right away, and you pay the difference for the rest of the month. A smaller plan, or cancelling, starts when your month ends.
+  </Step>
+  <Step title="Change your card or cancel">
+    Click **Manage billing**. It opens Stripe, where you update your card, see invoices and cancel. A cancelled plan stays until the end of the period you paid for.
+  </Step>
+</Steps>
+
+## Details
+
+- **The free plan.** You need a GitHub account at least 30 days old. With a newer one, add a card to start now. It isn't charged. You get one free plan for each GitHub account.
+- **Computers at a time.** Free allows 2 cloud computers, Plus 3, Pro 10 and Max 20, asleep or not. Lanes and chats are unlimited: free a lane's computer and it keeps its chats.
+- **Outside agents.** Agents outside DAEX can use DAEX Cloud through DAEX MCP on paid plans only.
+- **Disk.** There's no disk to buy. Each size has its own limit: 12 GB on Small, 20 GB on Medium, 50 GB on Large and 100 GB on X-Large.
+
+<CardGroup cols={2}>
+  <Card title="Cloud computers" icon="cloud" href="/cloud/computers">
+    How cloud lanes sleep, wake and keep your work.
+  </Card>
+  <Card title="Current prices" icon="tag" href="https://daex.dev/pricing">
+    The live pricing page, with a plan finder.
+  </Card>
+</CardGroup>

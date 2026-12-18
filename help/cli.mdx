@@ -1,0 +1,108 @@
+---
+title: "The daex command"
+description: "Run DAEX from a terminal: the common commands for lanes, chats, pull requests, cloud and your account."
+icon: "terminal"
+---
+
+`daex` is DAEX's command line. Everything you click in the app has a command, so you can script DAEX, or run it on a server with no screen. Agents inside DAEX use the same commands.
+
+The command used to be called `ade`. `ade` still works as an alias.
+
+## Install it
+
+- **With the desktop app:** open **Settings > Advanced**, find **Command line**, and click **Install for Terminal**.
+- **On a server or without the app:** run the install script.
+
+```bash
+# macOS and Linux
+curl -fsSL https://daex.dev/install.sh | sh
+
+# Windows (PowerShell)
+irm https://daex.dev/install.ps1 | iex
+```
+
+Then check that it works:
+
+```bash
+daex doctor --text
+```
+
+`daex doctor` reports what is healthy and what to fix. It changes nothing.
+
+## Read the output
+
+Add `--text` for a readable summary, or `--json` for output a script can parse. JSON is the default when output is piped. Run `daex <command> --help` for the flags of any command.
+
+## Common commands
+
+### Account and computers
+
+```bash
+daex login                       # sign in to your DAEX account
+daex connect                     # sign in, run in the background, show this computer in your list
+daex connect --headless          # sign in from your phone: QR code and short code
+daex machines list --text        # computers on your account
+daex logout                      # sign out
+```
+
+### Lanes and chats
+
+```bash
+daex init                        # add the current folder as a project
+daex lanes list --text
+daex lanes create --name fix-login --description "Repair login redirect"
+daex new chat --mode chat --lane <lane> --provider codex --prompt "Fix the tests"
+daex chat list --text
+```
+
+### Git and pull requests
+
+```bash
+daex git status --lane <lane> --text
+daex git commit --lane <lane> -m "Fix login redirect"
+daex git push --lane <lane>
+daex prs create --lane <lane> --base main --draft
+daex prs checks <pr> --text
+```
+
+### DAEX Cloud
+
+```bash
+daex cloud status --text         # your plan, credits, computers and whether a new lane can start
+daex cloud list --text           # your cloud computers and their state
+daex cloud lanes --text          # every cloud lane
+daex cloud hours --text          # credits left and when they reset
+```
+
+### Apps, secrets and search
+
+```bash
+daex apple plan preview --ask    # pick how to run an iOS app
+daex secrets list                # secrets for this project
+daex search "login bug" --text   # search chats, PRs, commits and files
+daex link lane <lane-id>         # a link you can share
+daex notify --title "Done"       # a push to your phone
+```
+
+### Keep DAEX healthy
+
+```bash
+daex doctor --text               # check this computer
+daex health --text               # this project's problems
+daex update                      # update DAEX and restart its background service
+daex brain status --text         # is the background service running
+daex report-issue                # a redacted report for support
+```
+
+## Find more
+
+`daex --help` lists every command group. `daex actions list --text` lists every action DAEX exposes. The full reference is in the [CLI README on GitHub](https://github.com/arul28/DAEX/blob/main/apps/ade-cli/README.md).
+
+<CardGroup cols={2}>
+  <Card title="Troubleshooting" icon="wrench" href="/help/troubleshooting">
+    Fixes for common problems.
+  </Card>
+  <Card title="Other computers" icon="server" href="/devices/other-computers">
+    Use `daex connect` on a server.
+  </Card>
+</CardGroup>

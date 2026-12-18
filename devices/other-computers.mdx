@@ -1,0 +1,96 @@
+---
+title: "Other computers"
+description: "Put a second Mac, PC or a server on your account, then run agents there from any DAEX app."
+icon: "server"
+---
+
+You can run agents on more than one computer. A desktop at home, a build server or a work laptop can all do the work. You pick where each chat runs, and you watch it from your laptop, the web or your phone.
+
+You never need this to use DAEX. [DAEX Cloud](/cloud/computers) is always in your list.
+
+{/* IMAGE: other-computers-list.jpg | Settings > Your computers with this computer, a Mac, a Windows PC and DAEX Cloud listed, each with a green Online dot */}
+
+## Add a computer with its own screen
+
+<Steps>
+  <Step title="Install DAEX on the other computer">
+    Download it from [daex.dev/download](https://daex.dev/download). See [Install DAEX](/start/install).
+  </Step>
+  <Step title="Sign in with the same account">
+    Use the same sign-in method as on your first computer.
+  </Step>
+  <Step title="Find it in your list">
+    On your first computer, open **Settings > Your computers**. The new computer shows up. Press **Connect** if it asks.
+  </Step>
+</Steps>
+
+If it does not show up, click **Add computer** on that page. DAEX can also **Find nearby** computers on the same Wi-Fi or Tailscale network, or pair with a **Pairing code**.
+
+## Add a server with no screen
+
+A Linux or Mac server runs DAEX without the desktop app. You sign in from your phone, so you never type a password on the server.
+
+<Steps>
+  <Step title="Install DAEX on the server">
+    Run `curl -fsSL https://daex.dev/install.sh | sh` over SSH. It needs no Node or npm.
+  </Step>
+  <Step title="Sign in from another device">
+    Run `daex connect --headless`. It prints a QR code, a link and a short code. Scan the QR code with your phone, or open the link on any device and enter the code.
+  </Step>
+  <Step title="Add your project">
+    In the project folder on the server, run `daex init`. Check it with `daex projects list --text`.
+  </Step>
+</Steps>
+
+The server now appears in the desktop app, at [app.ade-app.dev](https://app.ade-app.dev) and in the iPhone app. Chats you start there run on the server, with the server's files and sign-ins.
+
+<Warning>
+The server must stay on and keep DAEX running. If it stops, it shows as offline within a few minutes.
+</Warning>
+
+## Choose where a chat runs
+
+1. Start a new chat.
+2. Open the **Run on** menu above the message box.
+3. Pick **This computer**, another computer, or **DAEX Cloud**.
+
+A lane lives on the computer that made it. Its chats and terminals run there.
+
+In **Settings > Your computers**, open a computer to set **New work** to **Prefer**, **Normal**, **Less often** or **Manual only**. **Least loaded** in the pickers uses this. It never picks a **Manual only** computer.
+
+## How your devices reach each other
+
+DAEX picks the route on its own and tries them in this order:
+
+1. Your local network.
+2. Tailscale, if you use it.
+3. DAEX Relay, when you are away.
+
+No setup is needed for the first two. To see which route is in use, open **Settings > Account > Connections**.
+
+<Note>
+DAEX Relay passes traffic through DAEX servers and is not end-to-end encrypted. It stores none of your project data. A computer's page in **Settings > Your computers** has a **DAEX Relay** switch to keep it off the relay.
+</Note>
+
+## Remove a computer
+
+In **Settings > Account**, find the computer under **Your computers** and open its menu.
+
+- **Remove from account** signs it out of DAEX and removes it from every device. Its files stay on it.
+- **Forget** only hides it from your list. It stays signed in. Find it under **Forgotten computers** and choose **Show again**.
+
+## Use SSH instead
+
+For a machine you do not want on your account, choose **Add computer**, then **SSH**, and enter an address and a private key. DAEX sets itself up on the far side the first time you connect.
+
+<CardGroup cols={2}>
+  <Card title="iPhone app" icon="mobile-screen" href="/devices/iphone-app">
+    Watch your computers from your phone.
+  </Card>
+  <Card title="Web app" icon="globe" href="/devices/web-app">
+    Reach them from any browser.
+  </Card>
+  <Card title="Troubleshooting" icon="wrench" href="/help/troubleshooting">
+    A computer shows offline.
+  </Card>
+</CardGroup>

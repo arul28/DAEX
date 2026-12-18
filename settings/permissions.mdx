@@ -1,0 +1,83 @@
+---
+title: "Permissions"
+description: "Choose how much an agent may do without asking, and what DAEX asks you before changing."
+icon: "shield-check"
+---
+
+Agents edit files and run commands on your computer. DAEX lets you pick how often an agent must ask first, keeps each task in its own folder, and asks before an agent changes a risky setting.
+
+<Warning>
+Unless you picked another level before, a new chat starts with full access. The agent can run any command without asking, as you. Change the level before you send if you do not trust the repository or the task.
+</Warning>
+
+## Set a chat's permission level
+
+1. Open a chat, or start a new one.
+2. In the message box, click the **shield** button next to the model.
+3. Pick a level.
+
+The names differ a little by agent, but they group like this:
+
+| Level | What the agent does | Use it when |
+|---|---|---|
+| **Plan** | Reads and proposes. It does not edit. | You want a plan to review first. |
+| **Manual** or **Default** | Asks before edits, shell commands and other risky steps. | You are in an unfamiliar repository. |
+| **Accept edits** or **Edit** | Edits files freely. Still asks for risky commands. | You trust the task but want to approve commands. |
+| **Auto** | The agent's own safety check approves each step. | You want fewer prompts with some checking. |
+| **Full access** (called **Bypass** or **Full auto** for some agents) | No prompts, no sandbox. | A throwaway computer, a cloud computer or a task you trust. |
+
+A chat waiting for your answer pauses. On DAEX Cloud it may sleep while it waits, and your answer wakes it.
+
+Each agent adds its own modes. Droid has **Auto low**, **Auto medium** and **Auto high**. Open the shield menu to see the list for the agent you chose.
+
+{/* IMAGE: permission-picker.jpg | The open shield permission menu in the chat message box for a Claude chat, showing Manual, Auto, Accept edits, Plan mode and Bypass */}
+
+## Lanes keep tasks apart
+
+Each chat works in a lane, which is its own folder and branch. An agent in one lane does not touch another lane's files or your main checkout. See [Lanes](/basics/lanes).
+
+A lane is not a sandbox. The agent runs as your user account, so with full access it can read and write anything you can. Use a cloud computer when you want the work kept off your own machine.
+
+## Settings an agent asks you about
+
+An agent can read and change DAEX settings. For risky ones, a card appears in the chat:
+
+- **Change it** makes the change.
+- **Keep it as it is** leaves it alone. If nobody answers, nothing changes.
+
+The cards cover settings that:
+
+- Decide who can see your chats, such as **PR chat transcripts**.
+- Spend more of your money, such as **Fast mode** and spend caps.
+- Change what agents may do, such as **Let agents ask you questions**.
+- Change your computer, such as **Keep this computer awake** and automatic updates.
+- Delete work, such as **Archive idle lanes** and **Delete archived lanes**.
+
+Harmless settings, like font size, change with no card. To see which settings ask first, run `daex settings list`.
+
+<Note>
+The card guards agents that use DAEX's own commands. It is not a security wall. An agent with full access can change files on your computer directly.
+</Note>
+
+## Keep keys and logins private
+
+Store API keys and logins in **Settings > Passwords & Secrets**. Agents use them but never see the values. Do not put keys in a file in your repository or in an automation prompt.
+
+## Safe habits
+
+- Review the diff before you commit or push.
+- Be careful with force pushes, `.env` files and deploy commands.
+- Run unfamiliar repositories on **Plan** or **Manual** first.
+
+## Report a security problem
+
+Do not open a public issue. On the [DAEX repository's Security tab](https://github.com/arul28/DAEX/security), select **Report a vulnerability**.
+
+<CardGroup cols={2}>
+  <Card title="Settings" icon="sliders" href="/settings/settings">
+    Where each setting lives.
+  </Card>
+  <Card title="Pick an agent" icon="brain" href="/agents/pick-an-agent">
+    Modes for each agent.
+  </Card>
+</CardGroup>

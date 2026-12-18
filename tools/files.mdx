@@ -1,0 +1,69 @@
+---
+title: "Files"
+description: "Browse a lane's files, read what an agent changed, and fix small things yourself."
+---
+
+The **Files** tab shows the files of one lane, with an editor and a diff view. Use it to read what an agent changed before you ship it, or to fix a typo without writing another prompt.
+
+<Frame caption="Files: pick a lane at the top, browse the tree, open a file on the right.">
+  <img src="/media/current/files.jpg" alt="The Files tab with a lane picker, a file tree and an open README" />
+</Frame>
+
+## Open a file
+
+<Steps>
+  <Step title="Open Files">
+    Click **Files** in the project sidebar.
+  </Step>
+  <Step title="Pick the lane">
+    Use the picker at the top left of the tree. Each lane has its own copy of the files, so check the name before you edit.
+  </Step>
+  <Step title="Click a file">
+    A single click opens a preview tab, shown in italics. Double-click keeps it open.
+  </Step>
+</Steps>
+
+## Find a file
+
+Type in **Search files**. It matches file names and text inside files. Switch on **Include ignored files** to also search folders like `node_modules`.
+
+## Read what an agent changed
+
+Open a file the agent changed and use the **Edit** and **Diff** buttons above it. **Diff** shows the lines that changed.
+
+For commits, pull requests and merging, see [Review and ship](/basics/review-and-ship).
+
+## Edit a file
+
+1. Open the file and click in it.
+2. Make your change.
+3. Press **Ctrl+S** (**Cmd+S** on a Mac).
+
+To open two files side by side, click **Split editor**.
+
+## Create, rename and delete
+
+Right-click a file or folder in the tree for **New file…**, **New folder…**, **Rename…** and **Delete**.
+
+## Preview more than code
+
+Files opens many file types in a viewer instead of raw text:
+
+- Markdown, with **Preview** and **Source** buttons
+- Images, PDFs, audio and video
+- CSV files and spreadsheets, as tables
+- Word documents and slide decks
+- Diagrams (Mermaid), fonts and 3D models
+
+## Copy a file to another computer or lane
+
+Right-click a file and choose **Copy to…**, or click **Copy to another computer or lane**. Choose **Download…** to save a file to your computer. For a folder, choose **Download as zip…**.
+
+<CardGroup cols={2}>
+  <Card title="Review and ship" icon="code-pull-request" href="/basics/review-and-ship">
+    Commit, open a pull request and merge.
+  </Card>
+  <Card title="Lanes" icon="code-branch" href="/basics/lanes">
+    Why each lane has its own files.
+  </Card>
+</CardGroup>

@@ -1,0 +1,123 @@
+---
+title: "Pick an agent"
+description: "See the 13 coding agents DAEX runs, and connect the ones you already pay for with a sign-in or an API key."
+icon: "robot"
+---
+
+An agent is the program that does the work in a chat: it reads your code, edits files and runs commands. DAEX runs 13 of them. You do not install any. DAEX downloads its own copy the first time a computer needs one.
+
+You can start with none. DAEX Free Models and OpenCode Zen models work right after you sign in to DAEX. See [Free models](/agents/free-models).
+
+## The 13 agents
+
+| Agent | Connect it with | Good for |
+|---|---|---|
+| [Claude Code](#claude-code) | Claude Pro or Max sign-in, or an Anthropic API key | Claude models, several accounts |
+| [Codex](#codex) | ChatGPT sign-in, or an OpenAI API key | OpenAI models, several accounts |
+| [Cursor](#cursor) | Cursor sign-in, or a Cursor API key | Cursor's models and Cloud Agents |
+| [Droid](#droid) | Factory login, or a Factory API key | Factory's Droid and its spec mode |
+| [OpenCode](#opencode) | Nothing, a DAEX account, a sign-in or any provider's key | Free models, 200+ providers, local models |
+| [Pi](#pi) | Any provider Pi signs in to | Many providers in one small agent |
+| [Muse Code](#muse-code) | Meta sign-in, or a Meta API key | Meta's Muse models |
+| [Qwen Code](#qwen-code) | An OpenAI-compatible API key, or a Qwen account | Qwen on DashScope, OpenRouter or your own server |
+| [Kimi Code](#kimi-code) | Kimi sign-in, or a Moonshot API key | Moonshot's Kimi models |
+| [Grok](#grok) | Grok login, or an xAI API key | xAI's Grok models |
+| [GitHub Copilot](#github-copilot) | GitHub Copilot sign-in, or a GitHub token | Your Copilot plan |
+| [Devin](#devin) | Devin login, or a Windsurf API key | Cognition's Devin, in preview |
+| [Antigravity](#antigravity) | Google account, Gemini API key or Agent Platform | Google's Gemini models |
+
+<Frame caption="Settings > Providers: one tile per agent, and a machine picker at the top.">
+  <img src="/media/current/settings-providers.jpg" alt="Settings > Providers with 13 coding agents, five ready and eight not set up" />
+</Frame>
+
+## Connect an agent
+
+<Steps>
+  <Step title="Open Settings > Providers">
+    The page title says which computer you are setting up, for example **Providers on This computer**. Use the picker at the top to switch to another computer or to **DAEX Cloud**. A sign-in belongs to the computer that runs the agent.
+  </Step>
+  <Step title="Click the agent's tile">
+    If the tile says **Not downloaded**, click **Download** and wait for it to finish.
+  </Step>
+  <Step title="Sign in or add a key">
+    Click **Sign in** and follow the browser or code prompt. Or add a key in the page's **API keys** panel. If you already signed in to the agent's own command line on that computer, DAEX uses that sign-in.
+  </Step>
+  <Step title="Pick one of its models">
+    Click the model name in a chat. The agent's models now show as ready.
+  </Step>
+</Steps>
+
+You can also connect from a chat. If a chat's agent is signed out, the chat shows a sign-in card where the message box would be.
+
+Claude Code and Codex can hold several accounts on one computer. Click **Add account** on the agent's page. Turn on **Smart balance** to use the account with the most room left.
+
+## Claude Code
+
+Anthropic's coding agent. Sign in with a Claude Pro or Max plan, or add an Anthropic API key. On DAEX Cloud, DAEX does not copy your Claude login. Set up a Claude sign-in on the DAEX Cloud side of **Settings > Providers** once and cloud computers reuse it.
+
+## Codex
+
+OpenAI's coding agent. Sign in with ChatGPT, or add an OpenAI API key. A ChatGPT sign-in does not copy to other computers, so sign in on each one. On DAEX Cloud, save an OpenAI API key instead. On a Mac, DAEX can't read a Codex login kept in the Keychain. If you hit this, the chat tells you how to switch Codex to file storage.
+
+## Cursor
+
+Cursor's coding agent. Sign in with Cursor in the browser, or add a Cursor API key from your Cursor dashboard. DAEX can also start Cursor's hosted Cloud Agents if your Cursor plan includes them.
+
+## Droid
+
+Factory's coding agent. Click **Sign in** to use your Factory login, or add a Factory API key. Droid has a spec mode that plans first, then builds once you approve.
+
+## OpenCode
+
+An open source agent that can use almost any model. With nothing connected, it runs OpenCode Zen's free models, and DAEX Free Models use it too. You can add an opencode.ai sign-in, a subscription sign-in such as ChatGPT or GitHub Copilot, a key for any provider in its searchable catalog, a local server (LM Studio or Ollama), or any OpenAI-compatible or Anthropic-compatible endpoint. On DAEX Cloud, only the opencode.ai sign-in copies over. Save an OpenRouter key there for the rest.
+
+## Pi
+
+A small, open source agent that signs in to many providers. Open Pi's page, pick a provider and follow what Pi asks for. DAEX does not store what you type. DAEX never copies Pi's Anthropic sign-in to DAEX Cloud. Sign in again there, or save an OpenRouter key.
+
+## Muse Code
+
+Meta's coding agent. The first download is large. Click **Sign in to Muse** to use your Meta account, or add a Meta API key. A Muse sign-in does not copy to DAEX Cloud. Save a Meta API key there instead.
+
+## Qwen Code
+
+Alibaba's open source agent. It has no **Sign in** button. Add an `OPENAI_API_KEY` (and `OPENAI_BASE_URL` if you need one) in the **API keys** panel, pointed at DashScope, OpenRouter or any OpenAI-compatible server. For a Qwen account, start a Qwen CLI session and run `/auth`.
+
+## Kimi Code
+
+Moonshot AI's coding agent. Click **Sign in** and choose a region: global (kimi.ai) or mainland-cn (kimi.com). Or add a Moonshot API key. Your Kimi plan must include Kimi Code, or the page says "Your plan doesn't include Kimi Code." On Windows, Kimi needs Git for Windows.
+
+## Grok
+
+xAI's coding agent. Click **Sign in** and enter the code Grok shows, or add an xAI API key. If both are set, the login wins.
+
+## GitHub Copilot
+
+Runs on your GitHub Copilot plan. Click **Sign in** and approve the code GitHub shows. DAEX also reuses a GitHub token or a `gh` login on that computer. A classic `ghp_` token does not work. On DAEX Cloud, save a fine-grained token with the Copilot Requests permission.
+
+## Devin
+
+Cognition's coding agent, in preview. Click **Sign in**, open the link and paste the code back. Or add a Windsurf API key. Devin in DAEX has no organization Knowledge, Playbooks or Secrets in local sessions.
+
+## Antigravity
+
+Google's coding agent. Open its page, pick a method and click **Sign in**: **Google account**, **Gemini Enterprise**, **Gemini API key** or **Agent Platform**. For a Google account, approve in a browser on any computer and paste the code Google shows. That works for the web app, your phone and DAEX Cloud too.
+
+## Use a plan with a different agent
+
+A custom provider runs one agent on a model from somewhere else, with sign-ins you already have. For example, Claude Code on your ChatGPT plan.
+
+1. Open **Settings > Providers** and scroll to **Custom providers**.
+2. Under **Or start from what you have**, click **Create** on a starter built from your sign-ins. Or click **Add** to make a **New custom provider**.
+3. Check the agent and the model, then save it.
+
+Custom providers save to your DAEX account and show first in every model picker.
+
+<CardGroup cols={2}>
+  <Card title="Free models" icon="gift" href="/agents/free-models">
+    Start without connecting anything.
+  </Card>
+  <Card title="Permissions" icon="shield-check" href="/settings/permissions">
+    Choose how much each agent may do without asking.
+  </Card>
+</CardGroup>

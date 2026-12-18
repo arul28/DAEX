@@ -1,0 +1,121 @@
+---
+title: "iOS apps"
+description: "No Mac? Build iPhone apps free on your PC or ours, share a 1-tap link, ship to TestFlight."
+icon: "apple"
+---
+
+You can build an iPhone app in DAEX without owning a Mac. An agent writes the app, runs it on a virtual iPhone you can tap, puts it on your own iPhone, and uploads it to TestFlight when it's ready.
+
+## The short version
+
+1. Open **Settings > Integrations** and connect **App Store Connect**. You only need this to ship to TestFlight or the App Store.
+2. Open any chat and say what you want: "build me an iPhone app", "run it", "put it on my phone", "send it to TestFlight".
+3. The agent shows a card at each step. Pick an option, click its button, and the agent does the rest.
+
+This page walks the whole path in order. You can stop at any step: running and testing cost nothing but cloud credits, and only publishing needs an Apple developer account.
+
+<Note>
+**What you need.** DAEX on any Mac, Windows or Linux computer, signed in, with one agent connected (the free models work). To publish to TestFlight or the App Store you also need Apple's developer account, **$99 a year**, from [developer.apple.com](https://developer.apple.com/programs/).
+</Note>
+
+## 1. Start an app project
+
+1. In DAEX, click **New project** to make an empty project. Or pick **Open folder** if you already have an app.
+2. In the chat, say what you want. For example: "Make a SwiftUI app called Pulse that shows my daily water intake."
+3. The agent writes a starter app in a moment, then builds on it.
+
+Ask for **SwiftUI** for an iPhone-only app. Ask for **Expo** to get one codebase you can also use on Android.
+
+## 2. Run it
+
+1. Write "run my app" in the chat.
+2. A card appears: **Where should I open your app?** Each row shows what it costs and how long it takes.
+3. Pick a row, then click the **Open on** button. Tick **Use this next time** to skip the question later.
+4. If the row uses credits, confirm **Spend credits for this run**.
+
+{/* IMAGE: ios-run-card.jpg | Desktop chat showing the "Where should I open your app?" card with rows for the user's Mac, DAEX Cloud iPhone (credits a minute) and DAEX Cloud Mac, and the "Use this next time" checkbox. */}
+
+| Where it runs | Cost | Starts in |
+|---|---|---|
+| **A Mac you have** (this one, or another signed in to your account) | Free | About 1 to 4 minutes |
+| **DAEX Cloud iPhone** | 5 credits a minute, 4 with ads on | 1 to 2 minutes |
+| **DAEX Cloud Mac** | 5 credits a minute, 4 with ads on | 1 to 2 minutes |
+
+No Mac? Pick **DAEX Cloud iPhone**. The Free plan has 500 credits a month, which is 100 minutes of iPhone time (125 with ads on). See [Plans and credits](/cloud/plans-and-credits).
+
+## 3. Watch and use the simulator
+
+The app opens in the **Apple Development** tool beside your chat. If it doesn't, click **Tools** at the top of that pane and pick **Apple Development**.
+
+- **Tap and type on it** yourself, as on a real phone.
+- **Ask the agent to change the app.** Expo apps update in a second or two. Native apps rebuild and relaunch.
+- **Ask for a screenshot or a recording.** It lands in the proof drawer under your chat ([Proof](/tools/proof)).
+
+{/* IMAGE: ios-simulator-live.jpg | Desktop window: a chat on the left and the Apple Development tool on the right with a live demo app on the DAEX Cloud iPhone, and the "iPhone · On" button in the top bar. */}
+
+A cloud iPhone stops by itself after about 2 minutes with no commands or taps, and after 2 hours at most. Click **Keep on** when the pane offers it, or **Stop phone** when you're done. A stopped phone forgets its apps, so run the app again after a stop.
+
+## 4. Send the app to your iPhone
+
+1. Write "put this on my iPhone".
+2. The card **How do you want to test the app on your phone?** lists what works for your setup.
+3. Pick a row and click its button. The agent does the rest.
+
+| Option | What you need | Time |
+|---|---|---|
+| **Install link** | Any iPhone. First time: turn on Developer Mode, add the VPN profile it asks for, and use any Apple ID. A free Apple ID needs a refresh every 7 days. | 5 to 10 minutes the first time |
+| **Expo Go** | An Expo app, the free Expo Go app on your phone, and the same Expo account on both. Your computer stays on while you use it. | About 1 minute |
+| **Stream to DAEX Mobile** | A Mac. Your phone shows the Mac's simulator live and you can tap it. Nothing installs. | 1 to 4 minutes |
+| **Plug in your iPhone** | A cable to a Mac with Xcode, Developer Mode on, and a trusted, unlocked phone. A free Apple ID lasts 7 days. | 2 to 4 minutes |
+| **TestFlight** | A paid Apple developer account (step 5) | 15 to 30 minutes |
+
+**Install link** works with no Mac. DAEX builds the app in the cloud and uses no cloud iPhone time. Open the link in Safari on your phone. Anyone with the link can install the app, so share it only with people you trust.
+
+For Expo Go and Stream, a card lands in your chat. Open the DAEX app on your iPhone and tap **Open on this iPhone** or **Watch on this iPhone**. Expo Go links last 4 hours. Get the phone app at [daex.dev/ios](https://daex.dev/ios).
+
+{/* IMAGE: ios-phone-card.jpg | Desktop chat showing the "How do you want to test the app on your phone?" card with Install link, Open in Expo Go, Stream to DAEX Mobile, TestFlight rows. */}
+
+## 5. Push a build to TestFlight
+
+TestFlight is Apple's app for test builds. It needs the paid Apple developer account.
+
+1. Write "send this to TestFlight".
+2. The card **Send your app to TestFlight** shows **Before you can send it**, a checklist. Each open line has a button.
+3. Click **Connect** on the first line. Sign in with your Apple ID and confirm your team. DAEX makes its own key and never saves your password.
+4. Click the other buttons as they appear: **Fix it for me** (your app's own ID), **Set it up for me** (the app in App Store Connect), **Answer it for me** (Apple's encryption question), **Make one for me** (the app icon).
+5. Under **Where should I build it?**, pick **On your Mac** (15 to 30 minutes, free) or **In DAEX Cloud** (20 to 40 minutes, needs a paid plan).
+6. Click **Send to TestFlight**.
+
+{/* IMAGE: ios-testflight-card.jpg | Desktop chat showing the "Send your app to TestFlight" card with the "Before you can send it" checklist (some lines done, some with Fix it for me buttons) and the "Where should I build it?" rows. */}
+
+Apple then processes the build, which takes about 5 to 30 minutes. Your own team can install it from the TestFlight app after that. Outside testers wait for Apple's beta review, usually about a day.
+
+Manage the connection in **Settings > Integrations > App Store Connect**. You can connect more than one team there and choose which computers may use the key.
+
+## 6. Put it on the App Store
+
+Uploading to TestFlight doesn't submit your app for review. To publish:
+
+1. Write "get this ready for the App Store". The agent can write the listing text, make screenshots, set up in-app purchases and check what Apple still needs.
+2. Review what it plans to submit.
+3. Say "submit it for review". Agents confirm the app, team and build with you first.
+
+Apple reviews the app, often in about a day. You can ask the agent for the status, crash reports and customer reviews later.
+
+## Details
+
+- **Free plan limits.** The Free plan runs ordinary SwiftUI apps, tests, and Expo Go. Native Expo builds (custom native code) and cloud TestFlight builds need a paid plan. On your own Mac, nothing needs a plan.
+- **Your files.** A cloud install link or cloud build sends your app's source to DAEX's build service. The agent shows you its warnings before it uploads anything.
+- **Android too?** See [Android apps](/build/android-apps).
+
+<CardGroup cols={2}>
+  <Card title="Cloud Mac and iPhone" icon="cloud" href="/cloud/mac-and-iphone">
+    How the cloud iPhone and Mac start, stop and bill.
+  </Card>
+  <Card title="Connected apps" icon="plug" href="/tools/connected-apps">
+    Connect App Store Connect and other accounts.
+  </Card>
+  <Card title="DAEX on your iPhone" icon="mobile" href="/devices/iphone-app">
+    Watch and control your chats from your phone.
+  </Card>
+</CardGroup>
