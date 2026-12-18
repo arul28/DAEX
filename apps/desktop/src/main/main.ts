@@ -6509,6 +6509,7 @@ app.whenReady().then(async () => {
       onAppUserAuthChanged: () => {
         void automationIngressServiceRef?.pollNow().catch(() => undefined);
       },
+      productAnalyticsService,
     });
 
     const projectScaffoldService = createProjectScaffoldService({
@@ -9139,6 +9140,7 @@ app.whenReady().then(async () => {
         getSignedInAccountAccessToken(dormantAccountAuthService, options),
       getAccountUserId: () => dormantAccountAuthService.getStatus().userId,
       getAccountDirectoryBaseUrl: () => getSharedAccountDirectoryBaseUrl({ secretsDir: machineAdeLayout.secretsDir }) || null,
+      productAnalyticsService,
     });
     const dormantProjectScaffoldService = createProjectScaffoldService({
       logger,

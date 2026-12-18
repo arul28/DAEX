@@ -565,13 +565,16 @@ struct WorkCloudLaunchSetupCard: View {
 
   @ObservedObject private var syncPublishes = SyncMenuSafePublisher.shared
   @ObservedObject private var launches = AccountCloudLaunchStore.shared
+  @ObservedObject private var accountGitHub = GitHubAccountConnection.shared
   private var syncService: SyncService { syncPublishes.service }
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
   @Environment(\.openURL) private var openURL
+  @Environment(\.scenePhase) private var scenePhase
   @State private var busy: String?
   @State private var cancelError: String?
   @State private var cancelConfirmationPresented = false
   @State private var detailsExpanded = false
+  @State private var openedGitHubInstallURL = false
 
   private var record: CloudLaunchRecord? { entry.record }
   private var steps: CloudSetupStepStates { workCloudLaunchSteps(entry) }
@@ -699,9 +702,35 @@ struct WorkCloudLaunchSetupCard: View {
           .padding(.top, 8)
       }
       if entry.failed, !entry.cancelled, let github = entry.startGitHubAction {
-        // GitHub access is the blocker: one tap to the page that fixes it, then Retry.
-        WorkChatLaunchCapsuleButton(title: github.label, symbol: "arrow.up.right.square", primary: true) {
-          openURL(github.url)
+        VStack(alignment: .leading, spacing: 6) {
+          switch github.kind {
+          case .connectOAuth:
+            WorkChatLaunchCapsuleButton(
+              title: accountGitHub.connecting ? "Connecting…" : github.label,
+              symbol: "link",
+              primary: true,
+              busy: accountGitHub.connecting
+            ) {
+              Task { @MainActor in
+                await accountGitHub.connect(forCloudLaunch: true)
+              }
+            }
+            .disabled(accountGitHub.connecting)
+            GitHubSignInInsteadButton(forCloudLaunch: true)
+            if let problem = accountGitHub.problem {
+              Text(problem)
+                .font(.caption)
+                .foregroundStyle(ADEColor.dangerText)
+                .fixedSize(horizontal: false, vertical: true)
+            }
+          case .openInstallURL(let url):
+            // GitHub access is the blocker: one tap to the page that fixes it, then Retry.
+            WorkChatLaunchCapsuleButton(title: github.label, symbol: "arrow.up.right.square", primary: true) {
+              openedGitHubInstallURL = true
+              GitHubDirectClient.shared.invalidateDiagnoses()
+              openURL(url)
+            }
+          }
         }
         .padding(.top, 8)
       }
@@ -740,6 +769,11 @@ struct WorkCloudLaunchSetupCard: View {
       }
     }
     .animation(ADEMotion.quick(reduceMotion: reduceMotion), value: record)
+    .onChange(of: scenePhase) { _, phase in
+      guard phase == .active, openedGitHubInstallURL else { return }
+      openedGitHubInstallURL = false
+      GitHubDirectClient.shared.invalidateDiagnoses()
+    }
     .confirmationDialog(
       workCloudLaunchCancelTitle(entry),
       isPresented: $cancelConfirmationPresented,

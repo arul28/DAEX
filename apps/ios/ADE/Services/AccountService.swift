@@ -1500,6 +1500,7 @@ final class AccountService: ObservableObject {
   private func finishInteractiveSignIn() {
     guard accountSessionStatusAllowsAccess(Clerk.shared.session?.status),
           Clerk.shared.user != nil else { return }
+    lastError = nil
     isEndingAccountOwnership = false
     localSignOutState.clearAfterInteractiveSignIn()
     syncFromClerk()
@@ -1710,12 +1711,14 @@ final class AccountService: ObservableObject {
       return
     }
     Task { @MainActor in
+      lastError = nil
       do {
         try await redeemGithubOneStep(callbackURL: url, pending: pending)
       } catch {
         recordSignInFailure(provider: .github, error: error)
         if !AccountSignInCancellation.isUserCancellation(error) {
-          lastError = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+          let detail = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+          lastError = detail.isEmpty ? "GitHub sign-in didn't finish. Try again." : detail
         }
       }
     }

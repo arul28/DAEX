@@ -163,6 +163,17 @@ import {
 import { listGithubAutolinksOrExplain } from "../../desktop/src/shared/githubAutolinks";
 import { createGithubPatAccountSync } from "../../desktop/src/main/services/github/githubPatAccountSync";
 import { createGithubGhAccountSync, readGithubAccountCredentialState } from "../../desktop/src/main/services/github/githubGhAccountSync";
+import {
+  GH_AUTH_TOKEN_TIMEOUT_MS,
+  parseGhAuthTokenMetadata,
+  parseGhHostsFileToken,
+  resolve401TokenReplacement,
+} from "../../desktop/src/main/services/github/ghCliAuth";
+import { resolveExecutableFromKnownLocations } from "../../desktop/src/main/services/ai/cliExecutableResolver";
+import {
+  reportGithubAuthMethodSnapshot,
+  type GithubAuthTelemetryCapture,
+} from "../../desktop/src/main/services/analytics/githubAuthTelemetry";
 import { BRAND } from "../../desktop/src/shared/brand";
 
 type HeadlessGitHubStatus = GitHubStatus;
@@ -223,6 +234,7 @@ export type HeadlessLinearDeps = {
   getAccountVault?: () => AccountVaultBridge | null | undefined;
   getAccountUserId?: () => string | null;
   getAccountSetting?: (scope: string, key: string) => unknown;
+  productAnalyticsService?: GithubAuthTelemetryCapture | null;
   /** The account directory address, for the account's GitHub App sign-in. */
   getAccountDirectoryBaseUrl?: () => string | null;
   getDeviceId?: () => string | null;
@@ -413,19 +425,7 @@ class HeadlessGitHubTokenValidationError extends Error {
 function readGhHostsFileToken(): string | null {
   try {
     const raw = fs.readFileSync(path.join(ghConfigDir(), "hosts.yml"), "utf8");
-    let inGithubHost = false;
-    for (const line of raw.split(/\r?\n/)) {
-      if (/^\S/.test(line)) {
-        inGithubHost = /^github\.com\s*:/.test(line.trim());
-        continue;
-      }
-      if (!inGithubHost) continue;
-      const match = line.match(/^\s+oauth_token\s*:\s*(\S+)\s*$/);
-      if (match) {
-        const token = match[1].replace(/^["']|["']$/g, "").trim();
-        if (token) return token;
-      }
-    }
+    return parseGhHostsFileToken(raw);
   } catch {
     // No hosts.yml (keychain-stored creds or gh absent) — fall through.
   }
@@ -435,19 +435,7 @@ function readGhHostsFileToken(): string | null {
 async function readGhHostsFileTokenAsync(): Promise<string | null> {
   try {
     const raw = await fs.promises.readFile(path.join(ghConfigDir(), "hosts.yml"), "utf8");
-    let inGithubHost = false;
-    for (const line of raw.split(/\r?\n/)) {
-      if (/^\S/.test(line)) {
-        inGithubHost = /^github\.com\s*:/.test(line.trim());
-        continue;
-      }
-      if (!inGithubHost) continue;
-      const match = line.match(/^\s+oauth_token\s*:\s*(\S+)\s*$/);
-      if (match) {
-        const token = match[1].replace(/^["']|["']$/g, "").trim();
-        if (token) return token;
-      }
-    }
+    return parseGhHostsFileToken(raw);
   } catch {
     // No hosts.yml (keychain-stored creds or gh absent) — fall through.
   }
@@ -455,6 +443,8 @@ async function readGhHostsFileTokenAsync(): Promise<string | null> {
 }
 
 async function resolveGhCliPathAsync(): Promise<string> {
+  const resolved = resolveExecutableFromKnownLocations("gh");
+  if (resolved?.path) return resolved.path;
   const candidates = ["/opt/homebrew/bin/gh", "/usr/local/bin/gh", "/usr/bin/gh"];
   for (const candidate of candidates) {
     try {
@@ -470,7 +460,7 @@ async function resolveGhCliPathAsync(): Promise<string> {
 function runCommandAsync(
   executable: string,
   args: string[],
-  options: { cwd?: string; timeoutMs: number; maxBuffer?: number; env?: NodeJS.ProcessEnv },
+  options: { cwd?: string; timeoutMs: number; maxBuffer?: number; env?: NodeJS.ProcessEnv; timeoutSignal?: "SIGKILL" | "SIGTERM" },
 ): Promise<{ exitCode: number; stdout: string; stderr: string }> {
   // Reaped: `gh` leaves its keychain helper behind when the keychain hangs.
   // On Windows this runs off the event loop; `gh auth token` runs here (at most
@@ -479,6 +469,7 @@ function runCommandAsync(
     cwd: options.cwd,
     env: options.env,
     timeoutMs: options.timeoutMs,
+    timeoutSignal: options.timeoutSignal,
     maxBuffer: options.maxBuffer ?? 10 * 1024 * 1024,
   }).then(({ exitCode, stdout, stderr, error }) => ({
     exitCode: error ? 1 : exitCode ?? 1,
@@ -519,10 +510,13 @@ function noteGhAuthResult(result: GhAuthTokenResult): GhAuthTokenResult {
   return result;
 }
 
-function ghAuthToken(): Pick<HeadlessGitHubTokenLookup, "token" | "ghCliPath" | "ghAuthError"> {
+function ghAuthToken(): GhAuthTokenResult {
   if (process.env.ADE_DISABLE_GH_AUTH_FALLBACK === "1") {
     return { token: null, ghCliPath: null, ghAuthError: null };
   }
+  // Only returns a non-expiring plaintext `oauth_token` when `hosts.yml` has
+  // no `refreshable_oauth_token` entry; expiring and keyring logins always
+  // fall through to `gh auth token`.
   const hostsToken = readGhHostsFileToken();
   if (hostsToken) {
     return { token: hostsToken, ghCliPath: null, ghAuthError: null };
@@ -542,7 +536,10 @@ function ghAuthToken(): Pick<HeadlessGitHubTokenLookup, "token" | "ghCliPath" | 
   return { token: null, ghCliPath: null, ghAuthError: null };
 }
 
-type GhAuthTokenResult = Pick<HeadlessGitHubTokenLookup, "token" | "ghCliPath" | "ghAuthError">;
+type GhAuthTokenResult = Pick<HeadlessGitHubTokenLookup, "token" | "ghCliPath" | "ghAuthError"> & {
+  expiring?: boolean;
+  expiresAt?: string | null;
+};
 
 /**
  * One `gh` lookup per {@link GITHUB_CREDENTIAL_CACHE_TTL_MS} for the whole
@@ -591,6 +588,9 @@ async function ghAuthTokenAsync(): Promise<GhAuthTokenResult> {
 }
 
 async function readGhAuthTokenUncachedAsync(): Promise<GhAuthTokenResult> {
+  // Only returns a non-expiring plaintext `oauth_token` when `hosts.yml` has
+  // no `refreshable_oauth_token` entry; expiring and keyring logins always
+  // fall through to `gh auth token` so `gh` refreshes them itself.
   const hostsToken = await readGhHostsFileTokenAsync();
   if (hostsToken) {
     return { token: hostsToken, ghCliPath: null, ghAuthError: null };
@@ -599,13 +599,18 @@ async function readGhAuthTokenUncachedAsync(): Promise<GhAuthTokenResult> {
   const ghCliPath = await resolveGhCliPathAsync();
   // Always github.com: without --hostname, gh picks GH_HOST, so a person
   // signed in to a GitHub Enterprise host would hand ADE that host's token.
+  // Polite SIGTERM on timeout so `gh` v2.108+ is never SIGKILL'd mid-refresh.
   const result = await runCommandAsync(ghCliPath, ["auth", "token", "--hostname", "github.com"], {
-    timeoutMs: 5_000,
+    timeoutMs: GH_AUTH_TOKEN_TIMEOUT_MS,
+    timeoutSignal: "SIGTERM",
     maxBuffer: 64 * 1024,
     env: githubCliLoginEnv(),
   });
   const token = result.exitCode === 0 ? result.stdout.trim() : "";
-  if (token) return noteGhAuthResult({ token, ghCliPath, ghAuthError: null });
+  if (token) {
+    const meta = parseGhAuthTokenMetadata(result.stderr);
+    return noteGhAuthResult({ token, ghCliPath, ghAuthError: null, expiring: meta.expiring, expiresAt: meta.expiresAt });
+  }
   return noteGhAuthResult({
     token: null,
     ghCliPath,
@@ -942,15 +947,13 @@ export function createHeadlessGitHubService(
     onStatusChanged?: (status: HeadlessGitHubStatus) => void;
     githubRelaySecretReader?: GitHubRelaySecretReader | null;
     getAccountAccessToken?: ((options?: { forceRefresh?: boolean }) => Promise<string | null>) | null;
-    ghAuthTokenProvider?: (() => Pick<
-      HeadlessGitHubTokenLookup,
-      "token" | "ghCliPath" | "ghAuthError"
-    >) | null;
+    ghAuthTokenProvider?: (() => GhAuthTokenResult) | null;
     fetchImpl?: typeof fetch;
     /** For a pasted token to follow the owner's ADE account to their other machines. */
     getAccountVault?: () => AccountVaultBridge | null | undefined;
     getAccountUserId?: () => string | null;
     getAccountSetting?: (scope: string, key: string) => unknown;
+    productAnalyticsService?: GithubAuthTelemetryCapture | null;
     /**
      * The account directory address. With the account token and user id, it
      * turns on the account's GitHub App sign-in (`account_app`).
@@ -1139,8 +1142,8 @@ export function createHeadlessGitHubService(
 
   const readCredentialInventoryAsync = async (): Promise<HeadlessGitHubCredentialInventory> => {
     if (cliOnly()) {
-      const gh = await (options.ghAuthTokenProvider?.() ?? ghAuthTokenAsync());
-      ghAccountSync.noteLocalGhToken(gh.token);
+      const gh = await Promise.resolve(options.ghAuthTokenProvider?.() ?? ghAuthTokenAsync());
+      ghAccountSync.noteLocalGhToken(gh.token, { expiring: gh.expiring, expiresAt: gh.expiresAt });
       return githubCliCredentialInventory(gh, ghAccountSync.readAccountToken());
     }
     const patToken = await readStoredPatTokenAsync();
@@ -1159,9 +1162,9 @@ export function createHeadlessGitHubService(
     lastAccountAppToken = accountAppToken;
     const appStatus = appResult.status;
     const appToken = appResult.token;
-    // A different gh token than last time (a sign-in, sign-out or switch) is
-    // reconciled with the account now; the same token costs nothing.
-    ghAccountSync.noteLocalGhToken(gh.token);
+    // A different gh token than last time (a sign-in, sign-out, refresh or
+    // switch) is reconciled with the account now; the same token costs nothing.
+    ghAccountSync.noteLocalGhToken(gh.token, { expiring: gh.expiring, expiresAt: gh.expiresAt });
     const accountGhToken = ghAccountSync.readAccountToken();
     const candidates: HeadlessGitHubTokenCandidate[] = [];
     if (environmentToken) {
@@ -1674,6 +1677,7 @@ export function createHeadlessGitHubService(
     let lastAttemptError: HeadlessGithubCredentialAttemptError | null = null;
     let firstRateLimitError: HeadlessGithubCredentialAttemptError | null = null;
 
+    const retriedOn401 = new Set<string>();
     for (let candidateIndex = 0; candidateIndex < candidates.length; candidateIndex += 1) {
       const candidate = candidates[candidateIndex]!;
       if (
@@ -1816,11 +1820,25 @@ export function createHeadlessGitHubService(
         if (attemptError.authFailure.kind === "rate_limited") {
           firstRateLimitError ??= attemptError;
         }
-        // account_app: GitHub refused the account's token. Ask the account
-        // directory once for the current one and try it next.
-        if (response.status === 401 && !args.token && candidate.source === "account_app") {
-          const replacement = await accountApp.onRejected(candidate.token);
-          if (replacement) candidates.splice(candidateIndex + 1, 0, { ...candidate, token: replacement });
+        // account_app / gh / account_gh: GitHub refused a refreshable token
+        // (HTTP 401). Ask its owner once for a fresh token and try it next.
+        if (response.status === 401 && !args.token) {
+          const replacement = await resolve401TokenReplacement({
+            source: candidate.source,
+            rejectedToken: candidate.token,
+            retriedOn401,
+            onAccountAppRejected: (rejected) => accountApp.onRejected(rejected),
+            onGhRejected: async () => {
+              if (!options.ghAuthTokenProvider) clearGhAuthTokenCache();
+              const refreshed = await Promise.resolve(options.ghAuthTokenProvider?.() ?? ghAuthTokenAsync());
+              ghAccountSync.noteLocalGhToken(refreshed.token, { expiring: refreshed.expiring, expiresAt: refreshed.expiresAt });
+              return refreshed.token;
+            },
+            onAccountGhRejected: (rejected) => ghAccountSync.refreshAdoptedTokenOnRejected(rejected),
+          });
+          if (replacement) {
+            candidates.splice(candidateIndex + 1, 0, { ...candidate, token: replacement });
+          }
         }
         const canTryNext = !args.token
           && (
@@ -2256,11 +2274,12 @@ export function createHeadlessGitHubService(
     getAccountVault: options.getAccountVault,
     getAccountUserId: options.getAccountUserId,
     logger,
-    // The shared lookup is keyed on hosts.yml, so after a gh sign-in or
-    // sign-out it already answers fresh; `fresh` needs nothing more here.
-    readLocalGhToken: async () => {
+    // Clear the shared lookup cache when asked fresh (e.g., an expiring
+    // keyring token entering gh's refresh window with hosts.yml untouched).
+    readLocalGhToken: async ({ fresh }) => {
+      if (fresh && !options.ghAuthTokenProvider) clearGhAuthTokenCache();
       const gh = await Promise.resolve(options.ghAuthTokenProvider?.() ?? ghAuthTokenAsync());
-      return gh.token;
+      return { token: gh.token, expiring: gh.expiring, expiresAt: gh.expiresAt };
     },
     onChanged: () => {
       const previous = lastAccountGhToken;
@@ -2566,6 +2585,12 @@ export function createHeadlessGitHubService(
         cachedAt = Date.now();
         cachedStatusBinding = binding;
       }
+      reportGithubAuthMethodSnapshot(options.productAnalyticsService, {
+        authMethod: status.authSource,
+        writeMethod: status.writeAuthSource ?? "none",
+        ghExpiring: lastGhAuthResult?.result.expiring ?? null,
+        connectMode: cliOnly() ? "cli_only" : "default",
+      });
       return status;
     } finally {
       if (!forceRefresh && statusLookupInFlight?.promise === lookup) {

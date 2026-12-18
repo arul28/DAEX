@@ -2593,6 +2593,7 @@ extension WorkSessionDestinationView {
   }
 
   func presentCreateLanePr() {
+    createPrErrorMessage = nil
     // Wide: in the pane, where the PR will show once it exists (desktop).
     if let duoPane {
       duoPane.open(.createPr)
@@ -2635,6 +2636,7 @@ extension WorkSessionDestinationView {
     reviewers: [String],
     strategy: String?
   ) async -> Bool {
+    let presentationToken = createPrPresentationToken
     guard hostReachable else {
       errorMessage = "Connect to your desktop to create a pull request."
       return false
@@ -2651,9 +2653,12 @@ extension WorkSessionDestinationView {
         strategy: strategy,
         sessionId: sessionId
       )
-      createPrPresented = false
-      // In the pane: the new PR replaces the form.
-      if duoPane?.tab == .createPr { duoPane?.open(.pr) }
+      if createPrPresentationToken == presentationToken {
+        createPrErrorMessage = nil
+        createPrPresented = false
+        // In the pane: the new PR replaces the form.
+        if duoPane?.tab == .createPr { duoPane?.open(.pr) }
+      }
       try? await syncService.refreshPullRequestSnapshots()
       await syncService.refreshLaneGithubPrItems(force: true)
       await resolveLaneOpenPr(for: headerMenuLaneId, forceGithubRefresh: true)
@@ -2663,6 +2668,10 @@ extension WorkSessionDestinationView {
       await loadPrCreateCapabilitiesIfNeeded()
       return true
     } catch {
+      if createPrPresentationToken == presentationToken,
+         createPrPresented || duoPane?.tab == .createPr {
+        createPrErrorMessage = error.localizedDescription
+      }
       errorMessage = error.localizedDescription
       return false
     }

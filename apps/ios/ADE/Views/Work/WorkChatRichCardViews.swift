@@ -1645,9 +1645,468 @@ struct WorkFileChangeCardView: View, Equatable {
   }
 }
 
+/// Compact, calm native turn-error block that replaces the oversized
+/// `ADEInstructionErrorCard` + duplicate red `Failed` footer row:
+/// - Header row: 14pt warning/status icon + crisp 1-line title + right-aligned
+///   muted model & duration metadata (`Grok 4.5 · 2.7s`).
+/// - Concise 1–2 line plain-English summary (raw CLI/flag/daemon errors collapse
+///   into a plain summary with collapsible `Details ▸` monospaced block).
+/// - Real 1-tap pill buttons (`Retry`, `Switch model`, or `Connect GitHub` /
+///   `Sign in` for auth errors) instead of dead bullet text.
+struct WorkTurnErrorBlockView: View, Equatable {
+  nonisolated static func == (lhs: WorkTurnErrorBlockView, rhs: WorkTurnErrorBlockView) -> Bool {
+    lhs.card == rhs.card
+      && lhs.fallbackModelLabel == rhs.fallbackModelLabel
+      && lhs.detailsExpanded == rhs.detailsExpanded
+      && lhs.retryDisabled == rhs.retryDisabled
+      && lhs.canRetry == rhs.canRetry
+      && lhs.canSwitchModel == rhs.canSwitchModel
+      && lhs.canSignIn == rhs.canSignIn
+  }
+
+  let card: WorkEventCardModel
+  var fallbackModelLabel: String? = nil
+  /// Controlled expansion state (from `WorkCardExpansionState`) so expanding
+  /// `Details ▸` invalidates the transcript collection-view cell height cleanly.
+  /// Nil falls back to local `@State` for standalone previews.
+  var detailsExpanded: Bool? = nil
+  var onToggleDetails: (() -> Void)? = nil
+  var retryDisabled: Bool = false
+  var onRetry: (() -> Void)? = nil
+  var onSwitchModel: (() -> Void)? = nil
+  var onSignIn: (() -> Void)? = nil
+  var onConnectGitHub: (() -> Void)? = nil
+
+  let canRetry: Bool
+  let canSwitchModel: Bool
+  let canSignIn: Bool
+
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
+  @State private var localDetailsExpanded = false
+
+  init(
+    card: WorkEventCardModel,
+    fallbackModelLabel: String? = nil,
+    detailsExpanded: Bool? = nil,
+    onToggleDetails: (() -> Void)? = nil,
+    retryDisabled: Bool = false,
+    onRetry: (() -> Void)? = nil,
+    onSwitchModel: (() -> Void)? = nil,
+    onSignIn: (() -> Void)? = nil,
+    onConnectGitHub: (() -> Void)? = nil
+  ) {
+    self.card = card
+    self.fallbackModelLabel = fallbackModelLabel
+    self.detailsExpanded = detailsExpanded
+    self.onToggleDetails = onToggleDetails
+    self.retryDisabled = retryDisabled
+    self.onRetry = onRetry
+    self.onSwitchModel = onSwitchModel
+    self.onSignIn = onSignIn
+    self.onConnectGitHub = onConnectGitHub
+    self.canRetry = onRetry != nil
+    self.canSwitchModel = onSwitchModel != nil
+    self.canSignIn = onSignIn != nil
+  }
+
+  private var isDetailsOpen: Bool {
+    detailsExpanded ?? localDetailsExpanded
+  }
+
+  private var resolvedCategory: String {
+    card.errorCategory ?? card.metadata.first?.replacingOccurrences(of: " ", with: "_") ?? "unknown"
+  }
+
+  private var friendlyContent: WorkFriendlyTurnErrorContent {
+    workFriendlyTurnErrorContent(
+      body: card.body ?? workUnfinishedTurnFallbackBody,
+      technicalDetail: card.technicalDetail,
+      category: resolvedCategory
+    )
+  }
+
+  private var authAction: WorkTurnErrorAuthAction? {
+    workTurnErrorAuthAction(
+      title: card.title,
+      body: card.body ?? "",
+      technicalDetail: card.technicalDetail,
+      category: resolvedCategory
+    )
+  }
+
+  private var displayTitle: String {
+    workTurnErrorDisplayTitle(
+      card.title,
+      authAction: authAction,
+      body: card.body,
+      technicalDetail: card.technicalDetail
+    )
+  }
+
+  private var headerMeta: String? {
+    workTurnErrorHeaderMeta(
+      modelLabel: card.turnModelLabel ?? fallbackModelLabel,
+      durationLabel: card.turnDurationLabel
+    )
+  }
+
+  private var accentTint: Color {
+    switch card.tint {
+    case .danger:
+      return ADEColor.danger
+    case .warning:
+      return ADEColor.warning
+    default:
+      return ADEColor.warning
+    }
+  }
+
+  private func specificHostNextAction(summary: String) -> String? {
+    guard let raw = card.nextAction?.trimmingCharacters(in: .whitespacesAndNewlines),
+          !raw.isEmpty
+    else { return nil }
+    let lower = raw.lowercased()
+    if lower == "retry, or switch model." || lower == "retry or switch model." {
+      return nil
+    }
+    if lower == summary.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+      return nil
+    }
+    return raw
+  }
+
+  private var showsActionRow: Bool {
+    let hasAuthButton: Bool = {
+      switch authAction {
+      case .connectGitHub: return true
+      case .signIn: return onSignIn != nil
+      case nil: return false
+      }
+    }()
+    return hasAuthButton || onRetry != nil || onSwitchModel != nil
+  }
+
+  var body: some View {
+    let content = friendlyContent
+    let auth = authAction
+    VStack(alignment: .leading, spacing: 7) {
+      HStack(alignment: .firstTextBaseline, spacing: 6) {
+        Image(systemName: card.icon.isEmpty ? "exclamationmark.triangle.fill" : card.icon)
+          .font(.system(size: 13.5, weight: .semibold))
+          .foregroundStyle(accentTint)
+          .accessibilityHidden(true)
+        Text(displayTitle)
+          .font(.subheadline.weight(.semibold))
+          .foregroundStyle(ADEColor.textPrimary)
+          .lineLimit(1)
+          .truncationMode(.tail)
+        Spacer(minLength: 8)
+        if let headerMeta {
+          Text(headerMeta)
+            .font(.caption2.monospacedDigit())
+            .foregroundStyle(ADEColor.textMuted)
+            .lineLimit(1)
+            .truncationMode(.tail)
+            .layoutPriority(-1)
+            .accessibilityIdentifier("Work.TurnError.Meta")
+        }
+      }
+
+      Text(content.summary)
+        .font(.footnote)
+        .foregroundStyle(ADEColor.textSecondary)
+        .fixedSize(horizontal: false, vertical: true)
+        .frame(maxWidth: .infinity, alignment: .leading)
+
+      if let nextAction = specificHostNextAction(summary: content.summary) {
+        Text(nextAction)
+          .font(.caption)
+          .foregroundStyle(ADEColor.textMuted)
+          .fixedSize(horizontal: false, vertical: true)
+          .frame(maxWidth: .infinity, alignment: .leading)
+      }
+
+      if let technicalDetails = content.technicalDetails, !technicalDetails.isEmpty {
+        VStack(alignment: .leading, spacing: 6) {
+          Button {
+            ADEHaptics.light()
+            if let onToggleDetails {
+              onToggleDetails()
+            } else {
+              withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.2)) {
+                localDetailsExpanded.toggle()
+              }
+            }
+          } label: {
+            HStack(spacing: 4) {
+              Text(isDetailsOpen ? "Hide details" : "Details")
+              Image(systemName: isDetailsOpen ? "chevron.down" : "chevron.right")
+                .font(.system(size: 9, weight: .semibold))
+            }
+            .font(.caption.weight(.medium))
+            .foregroundStyle(ADEColor.textMuted)
+            .padding(.vertical, 2)
+            .contentShape(Rectangle())
+          }
+          .buttonStyle(.plain)
+          .accessibilityIdentifier("Work.TurnError.DetailsToggle")
+
+          if isDetailsOpen {
+            Text(technicalDetails)
+              .font(.system(.caption2, design: .monospaced))
+              .foregroundStyle(ADEColor.textSecondary)
+              .textSelection(.enabled)
+              .fixedSize(horizontal: false, vertical: true)
+              .frame(maxWidth: .infinity, alignment: .leading)
+              .padding(.horizontal, 9)
+              .padding(.vertical, 7)
+              .background(
+                ADEColor.recessedBackground.opacity(0.72),
+                in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+              )
+              .overlay(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                  .stroke(ADEColor.border.opacity(0.35), lineWidth: 0.5)
+              )
+              .transition(.opacity)
+              .accessibilityIdentifier("Work.TurnError.TechnicalDetails")
+          }
+        }
+      }
+
+      if showsActionRow {
+        actionRow(auth: auth)
+          .padding(.top, 2)
+      }
+    }
+    .padding(.horizontal, 12)
+    .padding(.vertical, 10)
+    .frame(maxWidth: .infinity, alignment: .leading)
+    .background(
+      ADEColor.surfaceBackground,
+      in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+    )
+    .overlay(
+      RoundedRectangle(cornerRadius: 12, style: .continuous)
+        .stroke(accentTint.opacity(0.22), lineWidth: 0.75)
+    )
+    .accessibilityElement(children: .contain)
+    .accessibilityLabel([displayTitle, headerMeta, content.summary].compactMap { $0 }.joined(separator: ". "))
+    .accessibilityIdentifier("Work.TurnError.Block")
+  }
+
+  @ViewBuilder
+  private func actionRow(auth: WorkTurnErrorAuthAction?) -> some View {
+    let hasVisibleAuthButton: Bool = {
+      switch auth {
+      case .connectGitHub: return true
+      case .signIn: return onSignIn != nil
+      case nil: return false
+      }
+    }()
+    VStack(alignment: .leading, spacing: 6) {
+      WorkPillWrapLayout(spacing: 8, lineSpacing: 8, wrapsBeforeCutting: true) {
+        if let auth, hasVisibleAuthButton {
+          switch auth {
+          case .connectGitHub:
+            WorkTurnErrorConnectGitHubButton(customAction: onConnectGitHub)
+          case .signIn:
+            if let onSignIn {
+              compactPillButton(
+                title: "Sign in",
+                systemImage: "person.badge.key",
+                prominence: .accent,
+                disabled: false,
+                identifier: "Work.TurnError.SignIn",
+                action: onSignIn
+              )
+            }
+          }
+          retryPill(prominence: .secondary)
+          if auth != .connectGitHub {
+            switchModelPill(prominence: .secondary)
+          }
+        } else if card.offersModelSwitch {
+          switchModelPill(prominence: .primary)
+          retryPill(prominence: .secondary)
+        } else {
+          retryPill(prominence: .primary)
+          switchModelPill(prominence: .secondary)
+        }
+      }
+      .frame(maxWidth: .infinity, alignment: .leading)
+
+      if auth == .connectGitHub {
+        WorkTurnErrorGitHubFeedbackRow()
+      }
+    }
+  }
+
+  @ViewBuilder
+  private func retryPill(prominence: PillProminence) -> some View {
+    if let onRetry {
+      compactPillButton(
+        title: "Retry",
+        systemImage: "arrow.clockwise",
+        prominence: prominence,
+        disabled: retryDisabled,
+        identifier: "Work.TurnError.Retry",
+        action: onRetry
+      )
+    }
+  }
+
+  @ViewBuilder
+  private func switchModelPill(prominence: PillProminence) -> some View {
+    if let onSwitchModel {
+      compactPillButton(
+        title: "Switch model",
+        systemImage: "arrow.left.arrow.right",
+        prominence: prominence,
+        disabled: false,
+        identifier: "Work.TurnError.SwitchModel",
+        action: onSwitchModel
+      )
+    }
+  }
+
+  private enum PillProminence {
+    case primary
+    case accent
+    case secondary
+  }
+
+  private func compactPillButton(
+    title: String,
+    systemImage: String,
+    prominence: PillProminence,
+    disabled: Bool,
+    identifier: String,
+    action: @escaping () -> Void
+  ) -> some View {
+    Button {
+      ADEHaptics.light()
+      action()
+    } label: {
+      HStack(spacing: 4) {
+        Image(systemName: systemImage)
+          .font(.system(size: 10.5, weight: .semibold))
+        Text(title)
+          .font(.caption.weight(prominence == .secondary ? .medium : .semibold))
+          .lineLimit(1)
+      }
+      .foregroundStyle(foreground(for: prominence))
+      .padding(.horizontal, 11)
+      .frame(minHeight: 28)
+      .background(background(for: prominence), in: Capsule(style: .continuous))
+      .overlay {
+        if prominence == .secondary {
+          Capsule(style: .continuous)
+            .stroke(ADEColor.border.opacity(0.6), lineWidth: 0.75)
+        }
+      }
+      .contentShape(Capsule(style: .continuous))
+    }
+    .buttonStyle(.plain)
+    .disabled(disabled)
+    .opacity(disabled ? 0.45 : 1)
+    .accessibilityIdentifier(identifier)
+  }
+
+  private func foreground(for prominence: PillProminence) -> Color {
+    switch prominence {
+    case .primary:
+      return ADEColor.pageBackground
+    case .accent:
+      return .white
+    case .secondary:
+      return ADEColor.textPrimary
+    }
+  }
+
+  private func background(for prominence: PillProminence) -> Color {
+    switch prominence {
+    case .primary:
+      return ADEColor.textPrimary
+    case .accent:
+      return ADEColor.accent
+    case .secondary:
+      return ADEColor.textPrimary.opacity(0.06)
+    }
+  }
+}
+
+/// Isolated GitHub connect pill so non-GitHub error blocks never observe
+/// `GitHubAccountConnection.shared`.
+private struct WorkTurnErrorConnectGitHubButton: View {
+  var customAction: (() -> Void)? = nil
+  @ObservedObject private var github = GitHubAccountConnection.shared
+
+  var body: some View {
+    Button {
+      ADEHaptics.light()
+      if let customAction {
+        customAction()
+      } else {
+        Task { @MainActor in
+          await github.connect()
+          if github.state.isConnected {
+            await SyncMenuSafePublisher.shared.service.refreshCloudServerInstances()
+          }
+        }
+      }
+    } label: {
+      HStack(spacing: 5) {
+        if github.connecting {
+          ProgressView()
+            .controlSize(.mini)
+            .tint(.white)
+        } else {
+          Image(systemName: "arrow.triangle.branch")
+            .font(.system(size: 10.5, weight: .semibold))
+        }
+        Text(github.connecting ? "Connecting…" : "Connect GitHub")
+          .font(.caption.weight(.semibold))
+          .lineLimit(1)
+      }
+      .foregroundStyle(.white)
+      .padding(.horizontal, 11)
+      .frame(minHeight: 28)
+      .background(ADEColor.accent, in: Capsule(style: .continuous))
+      .contentShape(Capsule(style: .continuous))
+    }
+    .buttonStyle(.plain)
+    .disabled(github.connecting)
+    .accessibilityIdentifier("Work.TurnError.ConnectGitHub")
+  }
+}
+
+/// Surfaces OAuth errors and the direct sign-in fallback below the GitHub
+/// connect pill without forcing non-GitHub error blocks to observe GitHub state.
+private struct WorkTurnErrorGitHubFeedbackRow: View {
+  @ObservedObject private var github = GitHubAccountConnection.shared
+
+  var body: some View {
+    if github.offersSignInInstead || github.problem != nil {
+      VStack(alignment: .leading, spacing: 6) {
+        GitHubSignInInsteadButton {
+          await SyncMenuSafePublisher.shared.service.refreshCloudServerInstances()
+        }
+        if let problem = github.problem {
+          Text(problem)
+            .font(.caption)
+            .foregroundStyle(ADEColor.dangerText)
+            .fixedSize(horizontal: false, vertical: true)
+        }
+      }
+    }
+  }
+}
+
 struct WorkEventCardView: View, Equatable {
   nonisolated static func == (lhs: WorkEventCardView, rhs: WorkEventCardView) -> Bool {
-    lhs.card == rhs.card && lhs.canSwitchModel == rhs.canSwitchModel
+    lhs.card == rhs.card
+      && lhs.canSwitchModel == rhs.canSwitchModel
   }
 
   let card: WorkEventCardModel
@@ -1692,15 +2151,6 @@ struct WorkEventCardView: View, Equatable {
       statusRibbonBody
     } else if isRibbonKind(card.kind) {
       ribbonBody
-    } else if card.kind == "error" {
-      ADEInstructionErrorCard(
-        title: card.title,
-        message: card.body ?? workUnfinishedTurnFallbackBody,
-        nextAction: card.nextAction,
-        technicalDetail: card.technicalDetail,
-        retryTitle: "Switch model",
-        retry: onSwitchModel
-      )
     } else {
       defaultBody
     }
@@ -5819,3 +6269,5 @@ func workAdeCardIconTone(_ icon: WorkAdeCardIcon, fallback: WorkAdeCardTone) -> 
   case .queued, .skipped, .info, .file: return fallback
   }
 }
+
+

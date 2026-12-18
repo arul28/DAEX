@@ -166,16 +166,94 @@ struct GitHubSignInInsteadButton: View {
 
   var body: some View {
     if connection.offersSignInInstead && !connection.connecting {
-      Button("Already installed? Sign in instead") {
-        Task { @MainActor in
-          await connection.connect(forCloudLaunch: forCloudLaunch, mode: .authorize)
-          if connection.state.isConnected { await onConnected() }
+      VStack(alignment: .leading, spacing: 6) {
+        Text("Already installed \(Brand.name) on GitHub? Sign in directly instead.")
+          .font(.caption)
+          .foregroundStyle(ADEColor.textSecondary)
+          .fixedSize(horizontal: false, vertical: true)
+        Button {
+          Task { @MainActor in
+            await connection.connect(forCloudLaunch: forCloudLaunch, mode: .authorize)
+            if connection.state.isConnected { await onConnected() }
+          }
+        } label: {
+          Label("Sign in directly with GitHub", systemImage: "arrow.right.circle")
+        }
+        .buttonStyle(ADEKitButtonStyle(prominent: false))
+        .overlay(
+          Capsule(style: .continuous)
+            .strokeBorder(ADEKit.edge, lineWidth: 0.75)
+            .allowsHitTesting(false)
+        )
+        .accessibilityIdentifier("GitHub.SignInDirectly")
+      }
+      .padding(.vertical, 4)
+    }
+  }
+}
+
+/// Inline Connect GitHub recovery controls shown alongside Retry whenever a
+/// live PR, Issue, or Git action fails with a GitHub authentication error.
+struct GitHubAuthRecoveryControls: View {
+  @ObservedObject private var connection = GitHubAccountConnection.shared
+  var forCloudLaunch: Bool = false
+  var showHostCliHintWhenConnected: Bool = false
+  var connectAccessibilityIdentifier: String = "GitHub.AuthRecovery.Connect"
+  var onConnected: (@MainActor () async -> Void)? = nil
+  var onRetry: (() -> Void)? = nil
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 6) {
+      HStack(spacing: 8) {
+        Button {
+          Task { @MainActor in
+            await connection.connect(forCloudLaunch: forCloudLaunch)
+            if connection.state.isConnected && connection.problem == nil {
+              await onConnected?()
+            }
+          }
+        } label: {
+          HStack(spacing: 6) {
+            if connection.connecting {
+              ProgressView().controlSize(.mini).tint(.white)
+            } else {
+              Image("ProviderGitHub")
+                .renderingMode(.template)
+                .resizable()
+                .aspectRatio(contentMode: .fit)
+                .frame(width: 13, height: 13)
+            }
+            Text(connection.connecting ? "Connecting…" : "Connect GitHub")
+          }
+        }
+        .buttonStyle(ADEKitButtonStyle(prominent: true, brand: ADEColor.accentDeep))
+        .disabled(connection.connecting)
+        .accessibilityIdentifier(connectAccessibilityIdentifier)
+
+        if let onRetry {
+          Button("Retry", action: onRetry)
+            .buttonStyle(ADEKitButtonStyle())
+            .disabled(connection.connecting)
         }
       }
-      .buttonStyle(.plain)
-      .font(.footnote.weight(.medium))
-      .foregroundStyle(.secondary)
-      .padding(.vertical, 6)
+
+      GitHubSignInInsteadButton(forCloudLaunch: forCloudLaunch) {
+        await onConnected?()
+      }
+
+      if showHostCliHintWhenConnected && connection.state.isConnected {
+        Text("If this computer uses GitHub CLI only, run gh auth login on that computer and retry.")
+          .font(.caption)
+          .foregroundStyle(ADEColor.textSecondary)
+          .fixedSize(horizontal: false, vertical: true)
+      }
+
+      if let problem = connection.problem {
+        Text(problem)
+          .font(.caption)
+          .foregroundStyle(ADEColor.dangerText)
+          .fixedSize(horizontal: false, vertical: true)
+      }
     }
   }
 }
@@ -184,8 +262,11 @@ struct GitHubSignInInsteadButton: View {
 /// starts the sign-in here; a link opens GitHub.
 struct GitHubStateCard: View {
   let copy: GitHubDirectStateCopy
+  var onReturnFromGitHub: (() -> Void)? = nil
   @ObservedObject private var connection = GitHubAccountConnection.shared
   @Environment(\.openURL) private var openURL
+  @Environment(\.scenePhase) private var scenePhase
+  @State private var openedGitHubLink = false
 
   var body: some View {
     VStack(alignment: .leading, spacing: 10) {
@@ -221,6 +302,12 @@ struct GitHubStateCard: View {
     .frame(maxWidth: .infinity, alignment: .leading)
     .adeKitCard(padding: nil)
     .accessibilityElement(children: .contain)
+    .onChange(of: scenePhase) { _, phase in
+      guard phase == .active, openedGitHubLink else { return }
+      openedGitHubLink = false
+      GitHubDirectClient.shared.invalidateDiagnoses()
+      onReturnFromGitHub?()
+    }
   }
 
   @ViewBuilder
@@ -249,8 +336,12 @@ struct GitHubStateCard: View {
       .buttonStyle(ADEKitButtonStyle(prominent: prominent))
       .disabled(connection.connecting)
     case .link(let label, let url):
-      Button(label) { openURL(url) }
-        .buttonStyle(ADEKitButtonStyle(prominent: prominent))
+      Button(label) {
+        openedGitHubLink = true
+        GitHubDirectClient.shared.invalidateDiagnoses()
+        openURL(url)
+      }
+      .buttonStyle(ADEKitButtonStyle(prominent: prominent))
     }
   }
 }
@@ -435,8 +526,10 @@ struct PrDirectPullRows: View {
       .adeFlatRow(separator: .hidden)
       if let error = model.error {
         if let copy = githubDirectStateCopy(error, owner: repo.owner, name: repo.name, githubLogin: connection.state.login) {
-          GitHubStateCard(copy: copy)
-            .adeFlatRow(separator: .hidden)
+          GitHubStateCard(copy: copy) {
+            Task { await model.load(repo, background: false) }
+          }
+          .adeFlatRow(separator: .hidden)
         } else {
           // A failure with no state of its own (GitHub refused the request).
           Text("GitHub did not return this list. Pull down to try again.")
@@ -552,7 +645,9 @@ struct PrDirectDetailScreen: View {
         header
         if let error {
           if let copy = githubDirectStateCopy(error, owner: repo.owner, name: repo.name, githubLogin: connection.state.login) {
-            GitHubStateCard(copy: copy)
+            GitHubStateCard(copy: copy) {
+              Task { await load() }
+            }
           } else {
             Text(detail == nil
               ? "GitHub did not return this PR. Pull down to try again."

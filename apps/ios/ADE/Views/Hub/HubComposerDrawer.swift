@@ -139,6 +139,7 @@ struct HubInlineComposer: View {
   @State private var composerTextHeight: CGFloat = 28
   @State var busy: Bool = false
   @State var errorMessage: String?
+  @State var errorIsGitHubHold: Bool = false
   @State private var modelPickerPresented = false
   @State private var destinationPickerPresented = false
   /// The picker opens as a sheet when the popover has no room above.
@@ -418,25 +419,47 @@ struct HubInlineComposer: View {
             .transition(.move(edge: .bottom).combined(with: .opacity))
         }
       }
-      if errorMessage == nil, let refusal = cloudPick.sendRefusal {
-        // Why Send is off, above the composer as the web's label says it.
-        Text(refusal)
-          .font(.caption)
-          .foregroundStyle(ADEColor.warningText)
-          .fixedSize(horizontal: false, vertical: true)
-          .frame(maxWidth: .infinity, alignment: .leading)
-          .padding(.horizontal, 4)
+      if errorMessage == nil, let refusal = cloudStartRefusal ?? cloudPick.sendRefusal {
+        VStack(alignment: .leading, spacing: 8) {
+          // Why Send is off, above the composer as the web's label says it.
+          Text(refusal)
+            .font(.caption)
+            .foregroundStyle(ADEColor.warningText)
+            .fixedSize(horizontal: false, vertical: true)
+            .frame(maxWidth: .infinity, alignment: .leading)
+          if cloudStartRefusal != nil, isCloudGitHubHoldActive {
+            GitHubAuthRecoveryControls(
+              forCloudLaunch: true,
+              connectAccessibilityIdentifier: "Cloud.ConnectGitHub"
+            ) {
+              errorMessage = nil
+              errorIsGitHubHold = false
+            }
+          }
+        }
+        .padding(.horizontal, 4)
       }
       if let errorMessage {
-        HStack(alignment: .firstTextBaseline, spacing: 8) {
-          Image(systemName: "exclamationmark.triangle.fill")
-            .font(.caption)
-            .foregroundStyle(ADEColor.dangerText)
-          Text(errorMessage)
-            .font(.footnote)
-            .fixedSize(horizontal: false, vertical: true)
-            .foregroundStyle(ADEColor.dangerText)
-            .frame(maxWidth: .infinity, alignment: .leading)
+        VStack(alignment: .leading, spacing: 8) {
+          HStack(alignment: .firstTextBaseline, spacing: 8) {
+            Image(systemName: "exclamationmark.triangle.fill")
+              .font(.caption)
+              .foregroundStyle(ADEColor.dangerText)
+            Text(errorMessage)
+              .font(.footnote)
+              .fixedSize(horizontal: false, vertical: true)
+              .foregroundStyle(ADEColor.dangerText)
+              .frame(maxWidth: .infinity, alignment: .leading)
+          }
+          if errorIsGitHubHold || isCloudGitHubHoldActive {
+            GitHubAuthRecoveryControls(
+              forCloudLaunch: true,
+              connectAccessibilityIdentifier: "Cloud.ConnectGitHub"
+            ) {
+              self.errorMessage = nil
+              self.errorIsGitHubHold = false
+            }
+          }
         }
         .padding(10)
         .background(ADEColor.danger.opacity(0.1), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
@@ -556,6 +579,12 @@ struct HubInlineComposer: View {
     .onChange(of: accountProjects.removedProjects.map(\.id)) { _, _ in reconcileDestination() }
     // A project added to the account (or read late) is the ADE Cloud pick when there is no primary.
     .onChange(of: accountProjects.liveProjects.map(\.id)) { _, _ in reconcileDestination() }
+    .onChange(of: cloudStore.account?.needsGitHubForFreeCredits) { _, needsGitHub in
+      if needsGitHub != true, errorIsGitHubHold {
+        errorMessage = nil
+        errorIsGitHubHold = false
+      }
+    }
     // No saved pick: the connected computer's own launch defaults fill the model.
     .task(id: "\(syncService.connectionState == .connected)|\(pickedMachineKey ?? "")") { await fillModelFromComputerIfNeeded() }
   }
@@ -1268,6 +1297,7 @@ struct HubInlineComposer: View {
     let laneId = selectedLaneId
     busy = true
     errorMessage = nil
+    errorIsGitHubHold = false
     onMachineSwitch(true)
     defer { onMachineSwitch(false) }
     let switched = await syncService.switchFocusKeepingPrevious(toMachineKey: key, wakeReason: .userMessage)
@@ -1391,6 +1421,16 @@ struct HubInlineComposer: View {
   /// ADE Cloud through the account server: `pickedProjectId` is then the
   /// account project's id.
   var pickedAccountCloud: Bool { pickedMachineKey == ADECloudMachine.id }
+
+  /// Upfront DAEX Cloud start refusal when DAEX Cloud is selected (e.g. free credits held for GitHub).
+  private var cloudStartRefusal: String? {
+    pickedAccountCloud ? cloudStore.startRefusal(cloudPick.startSize) : nil
+  }
+
+  /// True when DAEX Cloud is selected and blocked by the free-credits GitHub hold.
+  var isCloudGitHubHoldActive: Bool {
+    pickedAccountCloud && cloudStore.isBlockedByFreeCreditsGitHubHold(cloudPick.startSize)
+  }
 
   /// A new DAEX Cloud lane: the computer joins the destination pill once OS/size choices are shown.
   private var joinsCloudComputer: Bool { cloudPick.choice != nil }

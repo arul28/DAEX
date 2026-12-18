@@ -11,6 +11,7 @@ private let settingsIntegrationsLog = Logger(subsystem: "com.ade.ios", category:
 struct SettingsIntegrationsPage: View {
   let syncService: SyncService
   @Environment(\.openURL) private var openURL
+  @Environment(\.scenePhase) private var scenePhase
   @ObservedObject private var syncPublishes = SyncMenuSafePublisher.shared
   @ObservedObject private var accountGitHub = GitHubAccountConnection.shared
   @ObservedObject private var accountProjects = AccountProjectStore.shared
@@ -41,6 +42,10 @@ struct SettingsIntegrationsPage: View {
   @State private var repoDiagnosticsError: GitHubDirectError?
   @State private var repoDiagnosticsLoading = false
   @State private var repoDiagnosticsRequestSeq = 0
+  @State private var openedGitHubSettingsLink = false
+  @State private var confirmGitHubDisconnect = false
+  @State private var githubDisconnecting = false
+  @State private var githubRevokeURL: URL?
   @State private var jira: IntegrationSummary = .checking
   /// Linear's own status lives on `SyncService` (the Work pane reads it too),
   /// so a connect or disconnect on the pushed screen shows here on return.
@@ -83,13 +88,13 @@ struct SettingsIntegrationsPage: View {
         }
       }
     ) {
+      githubSection.id("github")
       SettingsMcpServersSection(syncService: syncService, store: mcpStore).id("mcp")
       composioAppsSection
       SettingsAppStoreConnectCard(syncService: syncService)
         // Tear down team status, pending confirmations and key material together.
         .id(connected ? syncService.activeHostProfile?.machineIdentity ?? syncService.machineDisplayName : "offline")
         .id("appstore")
-      githubSection.id("github")
       if !connected && !(keepMachineSectionsMounted && syncService.hasPairedHost) {
         ADESettingsNotice(message: SettingsPageCopy.connectMachine)
       } else {
@@ -113,6 +118,37 @@ struct SettingsIntegrationsPage: View {
     }
     .onChange(of: syncService.hasPairedHost) { _, paired in
       if !paired { keepMachineSectionsMounted = false }
+    }
+    .onChange(of: scenePhase) { _, phase in
+      guard phase == .active, openedGitHubSettingsLink else { return }
+      openedGitHubSettingsLink = false
+      GitHubDirectClient.shared.invalidateDiagnoses()
+      Task {
+        await accountGitHub.refreshStatus(force: true)
+        if connected { await loadGitHub() }
+        await loadRepoDiagnostics(force: true)
+      }
+    }
+    .onChange(of: accountGitHub.installationsRevision) { _, _ in
+      openedGitHubSettingsLink = false
+      GitHubDirectClient.shared.invalidateDiagnoses()
+      Task {
+        if connected { await loadGitHub() }
+        await loadRepoDiagnostics(force: true)
+      }
+    }
+    .confirmationDialog("Disconnect GitHub from \(Brand.name)?", isPresented: $confirmGitHubDisconnect, titleVisibility: .visible) {
+      Button("Disconnect", role: .destructive) {
+        Task {
+          githubDisconnecting = true
+          githubRevokeURL = await accountGitHub.disconnect()
+          githubDisconnecting = false
+          if connected { await loadGitHub() }
+        }
+      }
+      Button("Cancel", role: .cancel) {}
+    } message: {
+      Text("Your devices and computers stop using this GitHub sign-in. Computers with their own GitHub CLI sign-in or token keep using it.")
     }
     // One read per card, side by side: a slow GitHub check never holds up Jira.
     .task { await composioStore.load(sync: false) }
@@ -256,22 +292,27 @@ struct SettingsIntegrationsPage: View {
   // MARK: - GitHub
 
   private var githubCardStatus: IntegrationSummary? {
-    if connected && hasProject, let summary = projectStatus(github, readBy: "github.getStatus") {
-      return summary
-    }
+    let machineSummary = (connected && hasProject) ? projectStatus(github, readBy: "github.getStatus") : nil
     switch accountGitHub.state {
     case .connected(let login):
       return IntegrationSummary(label: "Connected as @\(login)", tone: .ok)
     case .needsReauth:
       return IntegrationSummary(label: "Reconnect needed", tone: .warn)
     case .notConnected:
-      return IntegrationSummary(label: "GitHub App not connected", tone: .neutral)
+      if machineSummary?.tone == .ok {
+        return IntegrationSummary(label: "Connected on computer", tone: .neutral)
+      }
+      return IntegrationSummary(label: "App not connected", tone: .neutral)
     case .unavailable:
+      if machineSummary?.tone == .ok {
+        return IntegrationSummary(label: "Connected on computer", tone: .neutral)
+      }
       return IntegrationSummary(label: "Couldn't check GitHub", tone: .warn)
     case .unknown:
+      if let machineSummary, machineSummary.tone != .ok { return machineSummary }
       return .checking
-    default:
-      return connected ? projectStatus(github, readBy: "github.getStatus") : nil
+    case .signedOut, .unsupported:
+      return machineSummary
     }
   }
 
@@ -297,11 +338,17 @@ struct SettingsIntegrationsPage: View {
       switch accountGitHub.state {
       case .connected(let login):
         SettingsIconRow(
-          "\(Brand.name) for GitHub",
+          title: "\(Brand.name) for GitHub",
           hint: "Connected as @\(login) on your \(Brand.name) account. \(Brand.cloudName) computers use it automatically.",
           symbol: "checkmark.circle",
           tint: .green
-        )
+        ) {
+          Button(githubDisconnecting ? "Disconnecting…" : "Disconnect") {
+            confirmGitHubDisconnect = true
+          }
+          .buttonStyle(ADEKitButtonStyle())
+          .disabled(githubDisconnecting)
+        }
         if accountGitHub.cloudLaunchReadyAfterConnect,
            let cloudAccount = cloudStore.account,
            cloudFreeGithubHoldLine(cloudAccount) == nil {
@@ -324,6 +371,7 @@ struct SettingsIntegrationsPage: View {
           tint: .slate
         ) {
           Button(accountGitHub.connecting ? "Connecting…" : (accountGitHub.state == .notConnected ? "Connect" : "Reconnect")) {
+            githubRevokeURL = nil
             Task {
               await accountGitHub.connect()
               if connected { await loadGitHub() }
@@ -346,6 +394,18 @@ struct SettingsIntegrationsPage: View {
         if connected, hasProject, github == .notConnected {
           SettingsIconRow("Connect on your computer", hint: "Settings › Integrations › GitHub", symbol: "desktopcomputer")
         }
+      }
+      if let githubRevokeURL, accountGitHub.state == .notConnected {
+        SettingsInlineNotice(
+          message: "GitHub is disconnected from \(Brand.name). To also remove \(Brand.name)'s access on GitHub, revoke it there.",
+          tone: .neutral,
+          actionTitle: "Revoke on GitHub",
+          action: { openURL(githubRevokeURL) },
+          dismiss: { self.githubRevokeURL = nil }
+        )
+      }
+      if let problem = accountGitHub.problem {
+        SettingsInlineNotice(message: problem, tone: .crit)
       }
       githubSharingRows
       githubRepoDiagnosticsRows
@@ -493,6 +553,8 @@ struct SettingsIntegrationsPage: View {
           ) {
             if let url = URL(string: issue.fixUrl) {
               Button(repoIssueActionLabel(issue.cause)) {
+                openedGitHubSettingsLink = true
+                GitHubDirectClient.shared.invalidateDiagnoses()
                 openURL(url)
               }
               .buttonStyle(ADEKitButtonStyle(prominent: false))
@@ -507,8 +569,12 @@ struct SettingsIntegrationsPage: View {
             tint: .slate
           ) {
             if let url = URL(string: githubInstallationsSettingsURLString) {
-              Button("GitHub") { openURL(url) }
-                .buttonStyle(ADEKitButtonStyle(prominent: false))
+              Button("GitHub") {
+                openedGitHubSettingsLink = true
+                GitHubDirectClient.shared.invalidateDiagnoses()
+                openURL(url)
+              }
+              .buttonStyle(ADEKitButtonStyle(prominent: false))
             }
           }
         }

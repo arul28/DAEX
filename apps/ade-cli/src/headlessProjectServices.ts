@@ -40,6 +40,7 @@ export function createHeadlessLinearServices(
       getAccountUserId: args.getAccountUserId,
       getAccountDirectoryBaseUrl: args.getAccountDirectoryBaseUrl,
       getAccountSetting: args.getAccountSetting,
+      productAnalyticsService: args.productAnalyticsService,
     },
   );
   const linearClient = createLinearClientImpl({

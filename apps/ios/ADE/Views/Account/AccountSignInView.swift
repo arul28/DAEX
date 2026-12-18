@@ -145,6 +145,13 @@ struct AccountSignInView: View {
         withAnimation(stepAnimation) { step = .machines }
         Task { await account.loadMachines() }
       }
+      .onChange(of: account.lastError) { _, newError in
+        guard let newError, !newError.isEmpty else { return }
+        withAnimation(stepAnimation) {
+          errorText = newError
+        }
+        ADEHaptics.error()
+      }
     }
   }
 
@@ -474,6 +481,7 @@ struct AccountSignInView: View {
           step = .identifier
           code = ""
           errorText = nil
+          account.lastError = nil
         }
       }
       .font(.caption.weight(.medium))
@@ -534,11 +542,12 @@ struct AccountSignInView: View {
 
   @ViewBuilder
   private var errorView: some View {
-    if let errorText {
-      Text(errorText)
+    if let displayedError = errorText ?? account.lastError {
+      Text(displayedError)
         .font(.caption)
         .foregroundStyle(ADEColor.dangerText)
         .frame(maxWidth: .infinity, alignment: .leading)
+        .fixedSize(horizontal: false, vertical: true)
         .transition(.opacity)
     }
   }
@@ -583,6 +592,7 @@ struct AccountSignInView: View {
     guard emailLooksValid, busy == nil else { return }
     busy = .email
     errorText = nil
+    account.lastError = nil
     do {
       try await account.sendEmailCode(to: email)
       withAnimation(stepAnimation) {
@@ -598,6 +608,7 @@ struct AccountSignInView: View {
     guard busy == nil else { return }
     busy = .verify
     errorText = nil
+    account.lastError = nil
     do {
       try await account.verifyEmailCode(code)
       // Phase change to .signedIn advances to the machines step via onChange.
@@ -611,6 +622,7 @@ struct AccountSignInView: View {
     guard busy == nil else { return }
     busy = kind
     errorText = nil
+    account.lastError = nil
     do {
       try await operation()
       ADEHaptics.success()
@@ -630,13 +642,19 @@ struct AccountSignInView: View {
     if kind == .apple,
        nsError.domain == ASAuthorizationError.errorDomain,
        nsError.code == ASAuthorizationError.unknown.rawValue {
-      message = "Sign in with Apple isn't available on this device. Enter your email above to sign in with a 6-digit code."
-      focusedField = .email
+      let emailPrompt = showEmailField
+        ? "Enter your email above to sign in with a 6-digit code."
+        : "Tap 'Use email instead' below to sign in with a 6-digit code."
+      message = "Sign in with Apple isn't available on this device. \(emailPrompt)"
+      if showEmailField { focusedField = .email }
     } else if kind == .github {
       let detail = (error as? LocalizedError)?.errorDescription ?? ""
+      let emailPrompt = showEmailField
+        ? "enter your email above to sign in with a 6-digit code."
+        : "tap 'Use email instead' below to sign in with a 6-digit code."
       message = detail.isEmpty
-        ? "GitHub sign-in didn't finish. Try again, or enter your email above to sign in with a 6-digit code."
-        : "\(detail) You can also enter your email above to sign in with a 6-digit code."
+        ? "GitHub sign-in didn't finish. Try again, or \(emailPrompt)"
+        : "\(detail) You can also \(emailPrompt)"
     } else {
       let raw = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
       message = raw.isEmpty ? "Something went wrong. Try again." : raw
@@ -703,13 +721,28 @@ struct AccountSocialProviderStack: View {
       }
 
       if showDirectGithubFallback {
-        Button("Already installed? Sign in directly") {
-          Task { await onGithub("authorize") }
+        VStack(spacing: 8) {
+          Text("Already installed \(Brand.name) on GitHub? Sign in directly instead.")
+            .font(.caption)
+            .foregroundStyle(ADEColor.textSecondary)
+            .multilineTextAlignment(.center)
+            .fixedSize(horizontal: false, vertical: true)
+          Button {
+            Task { await onGithub("authorize") }
+          } label: {
+            Label("Sign in directly with GitHub", systemImage: "arrow.right.circle")
+          }
+          .buttonStyle(ADEKitButtonStyle(prominent: false))
+          .accessibilityIdentifier("account-sign-in-github-direct")
         }
-        .font(.footnote.weight(.medium))
-        .foregroundStyle(ADEColor.accentText)
-        .buttonStyle(.plain)
-        .padding(.vertical, 2)
+        .frame(maxWidth: .infinity)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+        .background(ADEKit.surface.opacity(0.65), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .overlay(
+          RoundedRectangle(cornerRadius: 12, style: .continuous)
+            .strokeBorder(ADEKit.edge, lineWidth: 0.75)
+        )
       }
 
       AccountProviderButton(

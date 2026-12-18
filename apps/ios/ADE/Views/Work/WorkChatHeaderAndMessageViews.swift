@@ -2068,9 +2068,11 @@ struct WorkTurnEndMarkerView: View {
   }
 
   private var completed: Bool {
-    // A restart notice already says the turn was cut off: the line reads like
-    // any other turn end, not a second amber "Interrupted".
+    // A restart notice (or a merged turn-error block when the marker stays only
+    // for proof/tools toggles) already explains why the turn stopped: keep the
+    // line quiet instead of repeating a second amber/red status.
     if marker.restartNotice, status == "interrupted" { return true }
+    if marker.mergedIntoErrorCard, status == "failed" { return true }
     return status.isEmpty || status == "completed" || status == "complete" || status == "succeeded" || status == "success"
   }
 
@@ -2093,6 +2095,9 @@ struct WorkTurnEndMarkerView: View {
     var parts: [String] = []
     if completed {
       parts.append("Turn ended at \(workTurnSeparatorTimeLabel(marker.time))")
+      if marker.mergedIntoErrorCard, let reason = marker.terminalReasonLabel, !reason.isEmpty {
+        parts.append(reason)
+      }
     } else {
       parts.append(contentsOf: [marker.modelLabel, "Turn \(status)", marker.terminalReasonLabel].compactMap { $0?.isEmpty == false ? $0 : nil })
     }
@@ -2175,6 +2180,10 @@ struct WorkTurnEndMarkerView: View {
       }
       if completed {
         Text(workTurnSeparatorTimeLabel(marker.time))
+        if marker.mergedIntoErrorCard, let reason = marker.terminalReasonLabel, !reason.isEmpty {
+          separator
+          Text(reason)
+        }
       } else {
         Text(status.adeSentenceCased).fontWeight(.medium)
         if let reason = marker.terminalReasonLabel {

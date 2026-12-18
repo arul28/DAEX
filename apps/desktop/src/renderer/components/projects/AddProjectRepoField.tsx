@@ -4,7 +4,8 @@ import type { ListMyGitHubReposResult, MyGitHubRepoSummary } from "../../../shar
 import { githubDirectStateCopy } from "../../../shared/github/githubDirectStateCopy";
 import { extractError, relativeWhen } from "../../lib/format";
 import { useAccountGithubRepositories } from "../../lib/useAccountGithubReads";
-import { connectGithubForCloud } from "../../lib/githubConnect";
+import { connectGithubForCloud, openGithubSettings } from "../../lib/githubConnect";
+import { useGithubConnectMode } from "../../lib/githubConnectMode";
 import { chooseGithubRepositoriesOnGithub, useGithubAccountApp } from "../../lib/useGithubAccountApp";
 import { isWebClientMode } from "../../lib/webClientMode";
 import { Banner } from "../ui/notice";
@@ -108,7 +109,8 @@ export function RepoField({
 /** The account's GitHub repositories, with its GitHub sign-in when not connected. */
 function AccountRepoList({ onPick }: { onPick: (url: string) => void }) {
   const github = useGithubAccountApp();
-  const repos = useAccountGithubRepositories(github.connected);
+  const githubCliOnly = useGithubConnectMode().mode === "cli_only";
+  const repos = useAccountGithubRepositories(github.connected && !githubCliOnly);
   const [search, setSearch] = useState("");
   const shown = useMemo(() => {
     const needle = search.trim().toLowerCase();
@@ -122,6 +124,20 @@ function AccountRepoList({ onPick }: { onPick: (url: string) => void }) {
   const chooseRepos = () => chooseGithubRepositoriesOnGithub("repo_picker");
   // One page of the most recently pushed repositories.
   const truncated = repos.truncated && repos.repositories.length > 0;
+
+  if (githubCliOnly) {
+    return (
+      <div className="ade-project-repos">
+        <div className="ade-project-list-note" role="status">
+          <GithubLogo size={17} weight="fill" aria-hidden />
+          <span style={{ flex: 1 }}>GitHub CLI only is enabled. Enter owner/repo above, or update it in GitHub settings.</span>
+          <button type="button" className="kit-btn" onClick={openGithubSettings}>
+            GitHub settings
+          </button>
+        </div>
+      </div>
+    );
+  }
 
   if (!github.connected) {
     return signInFailed ? (
@@ -264,6 +280,7 @@ function RepoRow({ fullName, isPrivate, pushedAt, onPick }: {
 }
 
 function RepoList({ onPick }: { onPick: (repo: MyGitHubRepoSummary) => void }) {
+  const githubCliOnly = useGithubConnectMode().mode === "cli_only";
   const [search, setSearch] = useState("");
   const [debounced, setDebounced] = useState("");
   const [repos, setRepos] = useState<MyGitHubRepoSummary[]>([]);
@@ -318,8 +335,8 @@ function RepoList({ onPick }: { onPick: (repo: MyGitHubRepoSummary) => void }) {
       error={error ? { text: error, retry: () => setReload((value) => value + 1) } : null}
       empty={debounced ? "No repositories match." : "No repositories found."}
       // The App sees only the repositories it was given: the way to add one sits where it's missed, as on the web.
-      emptyAction={{ label: debounced ? MISSING_REPO_LABEL : "Choose repos on GitHub", onClick: () => chooseGithubRepositoriesOnGithub("repo_picker") }}
-      moreAction={debounced ? null : { label: MISSING_REPO_LABEL, onClick: () => chooseGithubRepositoriesOnGithub("repo_picker") }}
+      emptyAction={githubCliOnly ? null : { label: debounced ? MISSING_REPO_LABEL : "Choose repos on GitHub", onClick: () => chooseGithubRepositoriesOnGithub("repo_picker") }}
+      moreAction={githubCliOnly || debounced ? null : { label: MISSING_REPO_LABEL, onClick: () => chooseGithubRepositoriesOnGithub("repo_picker") }}
     >
       {repos.map((repo) => (
         <RepoRow

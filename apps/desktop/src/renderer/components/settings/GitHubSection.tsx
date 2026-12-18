@@ -781,8 +781,8 @@ export function GitHubSection() {
       {repoName ? (
         <IntegrationCard anchor="github-reminders" icon={<Bell size={16} weight="duotone" />} title="Reminders"
           hint={remindersDismissed
-            ? `Setup reminders are dismissed for ${repoName}, across its worktrees.`
-            : `Setup reminders are enabled for ${repoName}. Credential and Git transport failures are reported separately.`}
+            ? "Setup reminders are dismissed across your account."
+            : "Setup reminders are enabled across your account. Credential and Git transport failures are reported separately."}
           actions={(
             <button type="button" className="ade-modern-btn" onClick={() => {
               if (remindersDismissed) resetGithubReminders(repoName, projectRoot);
