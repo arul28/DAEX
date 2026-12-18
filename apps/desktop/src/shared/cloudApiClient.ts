@@ -160,6 +160,8 @@ import {
   type CloudFreeModelsConsentRequest,
   type CloudSponsoredSeenRequest,
   type CloudSponsoredHideRequest,
+  type CloudSponsoredFeedbackAnswer,
+  type CloudSponsoredFeedbackRequest,
   type CloudSponsoredState,
   type CloudPhoneState,
   type CloudRepoSnapshotDeleteResult,
@@ -565,6 +567,8 @@ export function createCloudApiClient(options: CloudApiClientOptions) {
     /** A person has a chat or terminal of this ADE Cloud computer open. */
     sponsoredSeen: (input: CloudSponsoredSeenRequest) => request<{ ok: boolean }>("POST", CLOUD_PATHS.sponsoredSeen, { body: input }),
     sponsoredHide: (input: CloudSponsoredHideRequest) => request<{ ok: boolean }>("POST", CLOUD_PATHS.sponsoredHide, { body: input }),
+    /** The person's thumbs up or down on a kept card (the server forwards it to Gravity). */
+    sponsoredFeedback: (input: CloudSponsoredFeedbackRequest) => request<CloudSponsoredFeedbackAnswer>("POST", CLOUD_PATHS.sponsoredFeedback, { body: input }),
     /** One card under a finished reply, or none (always a 200). */
     sponsoredAd: (input: CloudSponsoredAdRequest) => request<CloudSponsoredAdAnswer>("POST", CLOUD_PATHS.sponsoredAd, { body: input, timeoutMs: 10_000 }),
     /* ---- ADE Free Models (account level, `freeModels.ts`) ---- */

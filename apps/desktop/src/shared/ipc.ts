@@ -1412,6 +1412,7 @@ export const IPC = {
   cloudPhoneAccountState: "ade.cloud.phoneAccountState",
   cloudPhoneAccountStop: "ade.cloud.phoneAccountStop",
   cloudSponsoredHide: "ade.cloud.sponsoredHide",
+  cloudSponsoredFeedback: "ade.cloud.sponsoredFeedback",
   cloudSponsoredAd: "ade.cloud.sponsoredAd",
   cloudSponsoredSent: "ade.cloud.sponsoredSent",
   /** A person pressed Start, Wake or Try again on a cloud computer (renderer only: no runtime action, CLI verb or MCP tool reaches it). */

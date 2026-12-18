@@ -95,6 +95,8 @@ export type {
   CloudSponsoredFormat,
   CloudSponsoredGravityAd,
   CloudSponsoredHideRequest,
+  CloudSponsoredFeedback,
+  CloudSponsoredFeedbackRequest,
   CloudSponsoredIndexAnswer,
   CloudSponsoredIndexRequest,
   CloudSponsoredMessage,

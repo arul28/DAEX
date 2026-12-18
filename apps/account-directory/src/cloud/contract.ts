@@ -342,6 +342,12 @@ export const CLOUD_PATHS = {
   sponsoredIndex: "/cloud/sponsored/index",
   sponsoredHide: "/cloud/sponsored/hide",
   /**
+   * `POST` `CloudSponsoredFeedbackRequest`: the person's thumbs up or down on a
+   * kept card, forwarded to Gravity's `/ad-feedback` (the key stays on the
+   * server). Answers `CloudSponsoredFeedbackAnswer`.
+   */
+  sponsoredFeedback: "/cloud/sponsored/feedback",
+  /**
    * Pricing v3 (`adPrice.ts`): `POST` `CloudAdSentRequest`, a person sent a
    * message in a chat that uses DAEX Cloud. Answers `CloudAdProofAnswer`. Not
    * sent for CLI sessions, automations or outside agents. Answers 404 while
@@ -5815,6 +5821,18 @@ export type CloudSponsoredGravityAd = {
 };
 /** `POST /cloud/sponsored/hide`: the person hid this reply's card (counted once per reply, per format, for the A/B test). */
 export type CloudSponsoredHideRequest = { chatId: string; turnId: string };
+export const CLOUD_SPONSORED_FEEDBACK = ["thumbs_up", "thumbs_down"] as const;
+export type CloudSponsoredFeedback = (typeof CLOUD_SPONSORED_FEEDBACK)[number];
+/**
+ * `POST /cloud/sponsored/feedback`: the person's reaction to a kept card, named
+ * as a hide names it (`chatId`, and the reply's `turnId` or the card's `key`).
+ * The server reads the card's own view link and Gravity session from what it
+ * kept, so a client never names an ad it wasn't given. One reaction per card;
+ * a thumbs down also hides it (the client sends `sponsoredHide` too).
+ */
+export type CloudSponsoredFeedbackRequest = { chatId: string; turnId: string; sentiment: CloudSponsoredFeedback };
+/** `recorded`: this reaction was the card's first, and goes to Gravity; false for a repeat, or no such card. */
+export type CloudSponsoredFeedbackAnswer = { ok: true; recorded: boolean };
 /**
  * Why no card: the answer is still a 200, and a client shows nothing either
  * way. Pricing v3 adds `notice` (the account hasn't seen the ads notice yet:

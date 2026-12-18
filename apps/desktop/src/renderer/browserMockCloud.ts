@@ -1062,6 +1062,7 @@ export function applyBrowserMockCloud(ade: any): void {
     },
     freeModelsSeen: async () => true,
     sponsoredHide: async () => undefined,
+    sponsoredFeedback: async () => undefined,
     sponsoredViewed: async () => true,
     sponsoredAd: async (input?: { instanceId: string | null; phase?: string; messages?: Array<{ role: string; content: string }> }) => {
       await new Promise((resolve) => window.setTimeout(resolve, input?.phase === "prefetch" ? 80 : 300));
