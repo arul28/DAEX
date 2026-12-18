@@ -1677,6 +1677,48 @@ export function resolveMobilePlan(input: {
       if (expoGo) options.push(expoGo);
     }
 
+    // Watch it in DAEX Mobile: the app runs on this Mac's simulator and the
+    // phone streams it live (touch works). Nothing installs, any app, free.
+    if (phone && iosApp && facts.host.platform === "darwin") {
+      const label = `Watch in ${BRAND.NAME} Mobile`;
+      const steps = previewOrTestSteps({
+        intent: "preview", app, explicitSubpath, workspaceRoot: input.workspaceRoot, laneId,
+        workspaceCli: peerCli, target: { kind: "local" },
+      }).map((step) => ({ ...step, argv: [...step.argv.filter((arg) => arg !== "--text"), "--watch-on-phone", "--text"] }));
+      options.push({
+        id: "watch-in-mobile",
+        label,
+        subtitle: "Live from your Mac. Nothing to install.",
+        needs: [
+          `Your Mac’s simulator, streamed to ${BRAND.NAME} on your iPhone.`,
+          "Tap and type on it like a phone.",
+          "Camera and haptics act like a simulator.",
+          "Keep your Mac on while you watch.",
+        ],
+        // Read on the phone itself: it opens right here.
+        onPhone: {
+          label: "Watch it here",
+          subtitle: "Live from your Mac. Nothing to install.",
+          needs: [
+            "Your Mac’s simulator, streamed here.",
+            "Tap and type on it like a phone.",
+            "Camera and haptics act like a simulator.",
+            "Keep your Mac on while you watch.",
+          ],
+        },
+        eta: facts.host.hasLaneSimulator ? "About 1 min" : "2–4 min",
+        cost: free,
+        recommended: false,
+        caveats: capsCaveats,
+        requires: [],
+        ...(needsLane
+          ?? (localReady ? null : { unavailable: "No simulator here", setup: ["Install Xcode and an iPhone simulator.", "Then ask me again."] })
+          ?? {}),
+        steps,
+        prefWrite: { slot, value: "watch-in-mobile", label },
+      });
+    }
+
     // TestFlight: Apple's own app. Needs the person's paid Apple account;
     // without it, picking it leads to connecting that account first.
     if (iosApp) {
@@ -2112,6 +2154,7 @@ function receiptAction(intent: MobilePlanIntent, option: MobilePlanOption): stri
   if (option.id === "appdrop") return "Making an install link";
   if (option.id.includes("testflight")) return "Sending to TestFlight";
   if (option.id === "expo-go-phone") return "Opening in Expo Go";
+  if (option.id === "watch-in-mobile") return `Streaming to ${BRAND.NAME} Mobile`;
   if (intent === "ship") return `Sending to TestFlight ${option.label.replace(/^On /, "from ").replace(/^In /, "from ")}`;
   if (intent === "test") return `Running tests on ${option.label}`;
   if (intent === "my-iphone") return `Installing on ${option.label}`;

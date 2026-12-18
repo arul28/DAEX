@@ -3250,6 +3250,8 @@ struct WorkSessionDestinationView: View {
         .environment(\.workChatComposerMachineName, syncService.chatMachineName(sessionId: sessionId))
         // The label opens "Move this lane to" when the chat's lane can move.
         .environment(\.workChatComposerLaneMove, composerLaneMoveAction(for: session))
+        // A "Watch on this iPhone" card opens the chat's live simulator.
+        .environment(\.workOpenChatTool, canUseWorkTools ? { openChatTool($0) } : nil)
         .id("main-\(session.id)-\(threadModel.key.description)")
     } else {
       connectingFrame

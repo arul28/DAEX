@@ -6946,6 +6946,24 @@ function applePhoneLinkPosting(runtime: AdeRuntime): Record<string, unknown> {
       if (previewArgs?.physicalPreview === true && phone?.ready === true && laneId) {
         void post(previewArgs.chatSessionId, { kind: "expo_go", laneId, appName: phone.projectName ?? null });
       }
+      // The plan's "Watch in DAEX Mobile": the simulator preview is up, so the
+      // phone gets a card that opens the chat's live simulator.
+      if (previewArgs?.watchOnPhone === true && laneId) {
+        const named = result as { projectName?: unknown; appName?: unknown };
+        const appName = typeof named.projectName === "string" ? named.projectName : typeof named.appName === "string" ? named.appName : null;
+        const chatCardPosted = await post(previewArgs.chatSessionId, { kind: "simulator", laneId, appName });
+        return result && typeof result === "object" ? { ...result, chatCardPosted } : result;
+      }
+      return result;
+    },
+    launch: async (...callArgs: Parameters<typeof sim.launch>) => {
+      const result = await sim.launch(...callArgs);
+      const launchArgs = callArgs[0];
+      const laneId = result.laneId?.trim() || launchArgs?.laneId?.trim();
+      if (launchArgs?.watchOnPhone === true && laneId) {
+        const chatCardPosted = await post(launchArgs.chatSessionId, { kind: "simulator", laneId, appName: result.appName ?? null });
+        return { ...result, chatCardPosted };
+      }
       return result;
     },
     // The person's "Send to my iPhone" in a chat's tools pane: the same card in

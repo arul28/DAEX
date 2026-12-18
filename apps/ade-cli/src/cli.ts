@@ -19588,6 +19588,7 @@ function buildIosSimulatorPlan(
         "--expo-go": "expoGo", "--build": "build", "--dev-build": "build", "--install": "install", "--reinstall": "reinstall",
         "--phone": "phone", "--physical": "phone", "--on-phone": "phone",
         "--open-drawer": "openDrawer", "--drawer": "openDrawer", "--force": "force", "-f": "force", "--here": "here",
+        "--watch-on-phone": "watchOnPhone",
       },
     }, "one");
     if (strict.values.path && strict.positional) {
@@ -19642,6 +19643,7 @@ function buildIosSimulatorPlan(
           ...(strict.flags.install ? { install: true } : {}),
           ...(strict.flags.reinstall ? { reinstall: true } : {}),
           ...(strict.flags.openDrawer ? { openDrawer: true } : {}),
+          ...(strict.flags.watchOnPhone ? { watchOnPhone: true } : {}),
           ...(strict.flags.force ? { force: true } : {}),
           // Publish Metro on the relay for DAEX Mobile only when asked; a simulator preview stays local.
           ...(phone ? { physicalPreview: true } : {}),
@@ -19802,6 +19804,8 @@ function buildIosSimulatorPlan(
     // opened it unless told to keep it in the background.
     const foreground = readFlag(args, ["--foreground", "--open-simulator"]);
     const openDrawer = readFlag(args, ["--open-drawer", "--drawer"]);
+    // The plan's "Watch in DAEX Mobile": post a card that opens this simulator on the phone.
+    const watchOnPhone = readFlag(args, ["--watch-on-phone"]);
     const follow = readFlag(args, ["--follow"]);
     // Takeover of another chat's simulator session. The service validates the
     // new device/target before it evicts the owner, so this is the documented
@@ -19823,6 +19827,7 @@ function buildIosSimulatorPlan(
       mode: readValue(args, ["--mode"]) ?? "live",
       keepSimulatorInBackground: !foreground,
       ...(openDrawer ? { openDrawer: true } : {}),
+      ...(watchOnPhone ? { watchOnPhone: true } : {}),
       ...(force ? { force: true } : {}),
     };
     const minTimeoutMs = longRunningLocalRuntimeActionTimeoutMs(

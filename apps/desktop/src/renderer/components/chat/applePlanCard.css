@@ -274,6 +274,7 @@
 .ade-apple-plan-tile[data-kind="phone"] { background: linear-gradient(160deg, #5b5866, #2b2934); }
 .ade-apple-plan-tile[data-kind="shot"] { background: linear-gradient(160deg, #ff8fb1, #e5487a); }
 .ade-apple-plan-tile[data-kind="setup"] { background: linear-gradient(160deg, #ffc46b, #f08a12); }
+.ade-apple-plan-tile[data-kind="watch"] { background: linear-gradient(160deg, #a78bfa, #6d3ff0); }
 
 .ade-apple-plan-row-text {
   display: flex;

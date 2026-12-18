@@ -4588,6 +4588,32 @@ const BROWSER_MOCK_APPLE_PLAN_CARDS: Record<string, any> = {
         "publishes": true
       },
       {
+        "id": "watch-in-mobile",
+        "label": "Watch in DAEX Mobile",
+        "subtitle": "Live from your Mac. Nothing to install.",
+        "needs": [
+          "Your Mac’s simulator, streamed to DAEX on your iPhone.",
+          "Tap and type on it like a phone.",
+          "Camera and haptics act like a simulator.",
+          "Keep your Mac on while you watch."
+        ],
+        "eta": "About 1 min",
+        "costKind": "free",
+        "costBadge": "Free",
+        "onPhone": {
+          "label": "Watch it here",
+          "subtitle": "Live from your Mac. Nothing to install.",
+          "needs": [
+            "Your Mac’s simulator, streamed here.",
+            "Tap and type on it like a phone.",
+            "Camera and haptics act like a simulator.",
+            "Keep your Mac on while you watch."
+          ]
+        },
+        "recommended": false,
+        "requiresSpendConsent": false
+      },
+      {
         "id": "testflight-my-iphone",
         "label": "TestFlight",
         "subtitle": "Apple’s app. Lasts 90 days.",
@@ -5226,7 +5252,7 @@ function browserMockApplePlanCardEvents(sessionId: string, at: string): any[] | 
   // `phone-link`: the "Open on this iPhone" cards (`applePhoneLinkCard.ts`)
   // after a share and a phone preview. Desktop shows their fallback line.
   if (variant === "phone-link") {
-    const linkCard = (n: number, kind: "install_link" | "expo_go", fallbackText: string, phoneLink: Record<string, unknown>) => ({
+    const linkCard = (n: number, kind: "install_link" | "expo_go" | "simulator", fallbackText: string, phoneLink: Record<string, unknown>) => ({
       sessionId,
       timestamp: at,
       sequence: 990_010 + n,
@@ -5241,6 +5267,7 @@ function browserMockApplePlanCardEvents(sessionId: string, at: string): any[] | 
     return [
       linkCard(1, "install_link", "Habit Tracker is ready to install: https://appdrop.example/i/habit-tracker", { kind: "install_link", url: "https://appdrop.example/i/habit-tracker", expiresAt: null }),
       linkCard(2, "expo_go", `Habit Tracker is ready. Open it in ${BRAND.NAME} on your iPhone.`, { kind: "expo_go", laneId: "lane-mobile", expiresAt: null }),
+      linkCard(3, "simulator", `Habit Tracker is running on this Mac's simulator. Watch it live in ${BRAND.NAME} on your iPhone.`, { kind: "simulator", laneId: "lane-mobile" }),
     ];
   }
   const key = variant === "waiting" || variant === "replaced" ? "preview" : variant;

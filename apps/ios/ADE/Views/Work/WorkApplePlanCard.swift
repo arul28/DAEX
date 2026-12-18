@@ -128,6 +128,8 @@ struct WorkApplePlanTile: View {
       glyph("camera.fill", top: 0xFF8FB1, bottom: 0xE5487A, shape: shape)
     case .setup:
       glyph("powerplug.fill", top: 0xFFC46B, bottom: 0xF08A12, shape: shape)
+    case .watch:
+      glyph("rectangle.inset.filled.on.rectangle", top: 0xA78BFA, bottom: 0x6D3FF0, shape: shape)
     }
   }
 

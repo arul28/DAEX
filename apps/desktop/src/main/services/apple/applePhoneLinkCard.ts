@@ -13,10 +13,23 @@ const EXPO_PHONE_LINK_HOURS = 4;
 export function buildApplePhoneLinkCard(
   link:
     | { kind: "install_link"; url: string; appName?: string | null }
-    | { kind: "expo_go"; laneId: string; appName?: string | null; machineDeviceId?: string | null },
+    | { kind: "expo_go"; laneId: string; appName?: string | null; machineDeviceId?: string | null }
+    | { kind: "simulator"; laneId: string; appName?: string | null },
   now: Date = new Date(),
 ): AdeCardPayload {
   const app = link.appName?.trim() || "Your app";
+  if (link.kind === "simulator") {
+    return {
+      cardId: `apple-phone-link:simulator:${randomUUID()}`,
+      variant: "apple_phone_link",
+      state: "terminal",
+      title: `${app} is running`,
+      subtitle: "Live from your Mac. Nothing to install.",
+      actions: [{ id: "open_on_phone", label: "Watch on this iPhone", kind: "primary" }],
+      phoneLink: { kind: "simulator", laneId: link.laneId },
+      fallbackText: `${app} is running on this Mac's simulator. Watch it live in ${BRAND.NAME} on your iPhone.`,
+    };
+  }
   const phoneLink: AdeCardPhoneLink = link.kind === "install_link"
     ? { kind: "install_link", url: link.url, expiresAt: null }
     : {

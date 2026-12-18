@@ -284,7 +284,7 @@ enum WorkApplePlanPhoneWords {
 // MARK: - Words (desktop `ApplePlanCard.tsx`)
 
 enum WorkApplePlanTileKind {
-  case mac, cloud, flight, link, expo, phone, shot, setup
+  case mac, cloud, flight, link, expo, phone, shot, setup, watch
 }
 
 enum WorkApplePlanWords {
@@ -298,6 +298,7 @@ enum WorkApplePlanWords {
     if id.contains("testflight") || id.hasPrefix("release-") { return .flight }
     if id.hasPrefix("share-static-proof") { return .shot }
     if id.hasPrefix("expo-go") { return .expo }
+    if id == "watch-in-mobile" { return .watch }
     return id == "physical-iphone" || id.hasPrefix("physical-iphone:") ? .phone : .mac
   }
 
@@ -392,6 +393,8 @@ enum WorkApplePlanWords {
     case .shot: verb = "Make screenshots"
     // The plugged-in phone may not be the one in hand: never "this iPhone".
     case .phone: verb = "Install on my iPhone"
+    // Answered here: the stream opens on this phone.
+    case .watch: verb = "Watch it here"
     case .cloud where intent == "preview": verb = "Open on \(Brand.cloudName) iPhone"
     case _ where intent == "test": verb = "Run tests on \(where_)"
     case _ where title.range(of: #"^(?:Upload|Run|Open|Create|Send|Check|Connect|Build|Install|Scan)\b"#, options: .regularExpression) != nil:
@@ -479,6 +482,11 @@ enum WorkApplePlanCardFixtures {
              "eta": "5–10 min the first time", "recommended": true]),
         opt(["id": "expo-go-phone", "label": "Expo Go", "subtitle": "Scan a code to open it.",
              "needs": ["Get Expo Go from the App Store.", "Scan the code with your camera.", "Anyone with the link can open it."],
+             "eta": "About 1 min"]),
+        opt(["id": "watch-in-mobile", "label": "Watch in \(Brand.name) Mobile", "subtitle": "Live from your Mac. Nothing to install.",
+             "onPhone": ["label": "Watch it here", "subtitle": "Live from your Mac. Nothing to install.",
+                         "needs": ["Your Mac’s simulator, streamed here.", "Tap and type on it like a phone.", "Camera and haptics act like a simulator.", "Keep your Mac on while you watch."]],
+             "needs": ["Your Mac’s simulator, streamed to \(Brand.name) on your iPhone.", "Tap and type on it like a phone."],
              "eta": "About 1 min"]),
         opt(["id": "testflight", "label": "TestFlight", "subtitle": "From Apple’s TestFlight app.",
              "needs": testflightNeeds, "eta": "15–30 min", "costBadge": "Needs paid Apple account", "costOutside": true, "outsideReady": true]),
