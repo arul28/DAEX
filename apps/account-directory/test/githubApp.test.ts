@@ -72,6 +72,12 @@ function fakeGithub() {
   const exchanges: URLSearchParams[] = [];
   let installations = 0;
   let clerkUser: unknown = null;
+  let githubEmails: Array<{ email: string; verified: boolean; primary: boolean }> = [
+    { email: "octo@example.com", verified: true, primary: true },
+  ];
+  let clerkUsersByEmail: unknown[] = [];
+  let createdClerkUsers: Array<Record<string, unknown>> = [];
+  let ticketCounter = 0;
   let onRefresh: (() => void) | null = null;
   const issue = () => {
     issued += 1;
@@ -88,7 +94,8 @@ function fakeGithub() {
       else exchanges.push(form);
       return Response.json(issue());
     }
-    if (url === `${API}/user`) return Response.json({ id: 4242, login: "octo" });
+    if (url === `${API}/user`) return Response.json({ id: 4242, login: "octo", name: "Octo Cat", created_at: "2020-01-01T00:00:00Z" });
+    if (url === `${API}/user/emails`) return Response.json(githubEmails);
     if (url.startsWith(`${API}/user/installations`)) return Response.json({ total_count: installations, installations: [] });
     if (url.startsWith(`${API}/applications/`) && url.endsWith("/token") && init?.method === "POST") {
       return Response.json({ user: { id: 4242, login: "octo" } });
@@ -98,6 +105,19 @@ function fakeGithub() {
       deleted.push(token);
       live.delete(token);
       return new Response(null, { status: 204 });
+    }
+    if (url === "https://api.clerk.com/v1/sign_in_tokens" && init?.method === "POST") {
+      ticketCounter += 1;
+      const body = JSON.parse(String(init.body ?? "{}")) as { user_id?: string };
+      return Response.json({ id: `st_${ticketCounter}`, token: `clerk_ticket_${body.user_id}_${ticketCounter}` });
+    }
+    if (url === "https://api.clerk.com/v1/users" && init?.method === "POST") {
+      const body = JSON.parse(String(init.body ?? "{}")) as Record<string, unknown>;
+      createdClerkUsers.push(body);
+      return Response.json({ id: `user_new_${createdClerkUsers.length}` });
+    }
+    if (url.startsWith("https://api.clerk.com/v1/users?")) {
+      return Response.json(clerkUsersByEmail);
     }
     if (clerkUser && url.startsWith("https://api.clerk.com/v1/users/")) return Response.json(clerkUser);
     if (url.startsWith(WEB) || url.startsWith(API)) return new Response("unexpected", { status: 500 });
@@ -113,6 +133,13 @@ function fakeGithub() {
     setClerkUser: (user: unknown) => {
       clerkUser = user;
     },
+    setGithubEmails: (emails: Array<{ email: string; verified: boolean; primary: boolean }>) => {
+      githubEmails = emails;
+    },
+    setClerkUsersByEmail: (users: unknown[]) => {
+      clerkUsersByEmail = users;
+    },
+    createdClerkUsers,
     lastAccess: () => `ghu_access_${issued}`,
     isLive: (token: string) => live.has(token),
     onNextRefresh: (fn: () => void) => {
@@ -509,6 +536,127 @@ describe("GitHub App sign-in", () => {
       const again = await callback({ code: "install-code-2", setup_action: "install", state });
       expect(again.status).toBe(410);
       expect(github.exchanges).toHaveLength(1);
+    });
+  });
+
+  describe("One-step GitHub account auth", () => {
+    beforeEach(() => {
+      env.GITHUB_APP_INSTALL_CALLBACK_ORIGIN = BASE;
+      env.CLERK_SECRET_KEY = "sk_test_clerk";
+      env.WEB_CLIENT_ORIGIN = "https://app.daex.test";
+    });
+
+    async function startAuth(body: Record<string, unknown>) {
+      const res = await handleGithubAppRequest(new Request(`${BASE}/github/app/auth/start`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "cf-connecting-ip": "203.0.113.10" },
+        body: JSON.stringify(body),
+      }), env);
+      expect(res.status).toBe(201);
+      const data = await res.json() as { signInId: string; authorizeUrl: string; redeemSecret: string; connectMode: string };
+      return { ...data, url: new URL(data.authorizeUrl) };
+    }
+
+    async function redeemAuth(signInId: string, redeemSecret: string) {
+      return handleGithubAppRequest(new Request(`${BASE}/github/app/auth/redeem`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ signInId, redeemSecret }),
+      }), env);
+    }
+
+    async function authCallback(params: Record<string, string>) {
+      const qs = new URLSearchParams(params).toString();
+      return handleGithubAppRequest(new Request(`${BASE}/github/app/callback?${qs}`), env);
+    }
+
+    it("creates a Clerk account, saves the GitHub App grant, and hands out a single-use ticket", async () => {
+      const started = await startAuth({
+        client: "web",
+        returnTo: "https://app.daex.test/",
+        signupOrigin: { surface: "web_client", source: "direct" },
+      });
+      expect(started.connectMode).toBe("install_and_auth");
+      expect(`${started.url.origin}${started.url.pathname}`).toBe(`${WEB}/apps/daex-for-github/installations/new`);
+      const state = started.url.searchParams.get("state") ?? "";
+
+      const cb = await authCallback({ code: "new-user-code", installation_id: "99", setup_action: "install", state });
+      expect(cb.status).toBe(302);
+      const back = new URL(cb.headers.get("location") ?? "");
+      expect(back.origin).toBe("https://app.daex.test");
+      expect(back.searchParams.get("githubAuth")).toBe(started.signInId);
+      expect(back.searchParams.get("status")).toBe("ok");
+      // Ticket is never placed in URL query strings.
+      expect(back.searchParams.get("ticket")).toBeNull();
+      expect(github.createdClerkUsers).toHaveLength(1);
+      expect(github.createdClerkUsers[0]).toMatchObject({
+        email_address: ["octo@example.com"],
+        first_name: "Octo",
+        last_name: "Cat",
+        unsafe_metadata: { daex_signup_surface: "web_client", daex_signup_source: "direct" },
+      });
+
+      // Wrong redeemSecret is refused.
+      expect((await redeemAuth(started.signInId, "x".repeat(40))).status).toBe(404);
+
+      // Right redeemSecret yields the Clerk sign-in ticket once.
+      const redeemed = await redeemAuth(started.signInId, started.redeemSecret);
+      expect(redeemed.status).toBe(200);
+      expect(await redeemed.json()).toMatchObject({
+        status: "done",
+        resultCode: "ok",
+        ticket: "clerk_ticket_user_new_1_1",
+        githubLogin: "octo",
+        isNewAccount: true,
+        setupAction: "install",
+      });
+
+      // Second redeem cannot reuse the ticket.
+      const again = await redeemAuth(started.signInId, started.redeemSecret);
+      expect(await again.json()).toMatchObject({ status: "expired" });
+
+      // Grant is already saved on the newly created Clerk user.
+      const savedGrant = db.raw.prepare("select user_id, github_login from github_app_grants where user_id = ?").get("user_new_1") as { user_id: string; github_login: string } | undefined;
+      expect(savedGrant).toEqual({ user_id: "user_new_1", github_login: "octo" });
+    });
+
+    it("auto-links an existing Clerk account when verified email matches (no duplicate user)", async () => {
+      github.setClerkUsersByEmail([{
+        id: "user_existing_google",
+        email_addresses: [{ email_address: "octo@example.com", verification: { status: "verified" } }],
+      }]);
+      const started = await startAuth({ client: "ios", mode: "authorize" });
+      expect(started.connectMode).toBe("oauth_reauth");
+      expect(started.url.pathname).toBe("/login/oauth/authorize");
+      const state = started.url.searchParams.get("state") ?? "";
+
+      const cb = await authCallback({ code: "existing-user-code", state });
+      expect(cb.status).toBe(302);
+      expect(cb.headers.get("location")).toBe(`ade://github/auth?signIn=${started.signInId}&status=ok`);
+      expect(github.createdClerkUsers).toHaveLength(0);
+
+      const redeemed = await redeemAuth(started.signInId, started.redeemSecret);
+      expect(await redeemed.json()).toMatchObject({
+        status: "done",
+        ticket: "clerk_ticket_user_existing_google_1",
+        isNewAccount: false,
+        githubLogin: "octo",
+      });
+    });
+
+    it("refuses unverified GitHub emails and deletes the issued token", async () => {
+      github.setGithubEmails([{ email: "unverified@example.com", verified: false, primary: true }]);
+      const started = await startAuth({ client: "ios" });
+      const state = started.url.searchParams.get("state") ?? "";
+
+      const cb = await authCallback({ code: "unverified-code", setup_action: "install", state });
+      expect(cb.status).toBe(302);
+      expect(cb.headers.get("location")).toBe(`ade://github/auth?signIn=${started.signInId}&status=error&setup=install`);
+      expect(github.createdClerkUsers).toHaveLength(0);
+      expect(github.deleted).toContain(github.lastAccess());
+
+      const redeemed = await redeemAuth(started.signInId, started.redeemSecret);
+      expect(await redeemed.json()).toMatchObject({ status: "failed", resultCode: "no_verified_email" });
     });
   });
 });

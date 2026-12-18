@@ -1070,9 +1070,13 @@ struct WorkFreeModelsConsentSheet: View {
     error = nil
     Task { @MainActor in
       // Apple's question first, while the line that explains it is still on screen (once;
-      // nothing if already answered): the saved yes lets the chat send at once, and its
-      // first call must not reach the server before the answer does.
+      // nothing if already answered): if the user denies tracking, do NOT save consent
+      // and launch a doomed chat — let the parent gate switch straight to the recovery sheet.
       await CloudSponsoredStore.shared.askTrackingOnce()
+      if CloudSponsoredStore.shared.tracking != CloudSponsoredTracking.authorized {
+        busy = false
+        return
+      }
       error = await onAgree()
       busy = false
     }
@@ -1107,9 +1111,12 @@ struct WorkFreeModelsGateSheet: View {
   /// Not now saves the no (`WorkFreeModelsConsentSheet.onDecline`); nil only closes.
   var onDecline: (@MainActor () async -> String?)? = nil
   @ObservedObject private var accountStore = AccountCloudStore.shared
+  @ObservedObject private var sponsoredStore = CloudSponsoredStore.shared
+  @Environment(\.scenePhase) private var scenePhase
 
   private enum Phase: Equatable {
     case locked(CloudFreeModelsLock)
+    case trackingOff
     case consent
     case ready
     case gone
@@ -1117,6 +1124,7 @@ struct WorkFreeModelsGateSheet: View {
     var key: String {
       switch self {
       case .locked: return "locked"
+      case .trackingOff: return "tracking_off"
       case .consent: return "consent"
       case .ready: return "ready"
       case .gone: return "gone"
@@ -1127,6 +1135,13 @@ struct WorkFreeModelsGateSheet: View {
   private var phase: Phase {
     guard let state = accountStore.account?.freeModels, state.lists(modelId) else { return .gone }
     if let lock = state.locked { return .locked(lock) }
+    let tracking = sponsoredStore.tracking
+    if tracking != CloudSponsoredTracking.authorized && tracking != CloudSponsoredTracking.notDetermined {
+      return .trackingOff
+    }
+    if state.granted && tracking != CloudSponsoredTracking.authorized {
+      return .trackingOff
+    }
     return state.granted ? .ready : .consent
   }
 
@@ -1136,6 +1151,17 @@ struct WorkFreeModelsGateSheet: View {
       switch phase {
       case .locked(let lock):
         WorkFreeModelsLockSheet(lock: lock, modelName: modelName, onDone: onClose)
+      case .trackingOff:
+        WorkTrackingOffRecoverySheet(
+          onSwitchToOpenCodeZen: {
+            if let onDecline {
+              _ = await onDecline()
+            } else {
+              onClose()
+            }
+          },
+          onDone: onClose
+        )
       case .consent:
         WorkFreeModelsConsentSheet(modelName: modelName, onAgree: onAgree, onNotNow: onClose, onDecline: onDecline)
       case .ready, .gone:
@@ -1147,11 +1173,201 @@ struct WorkFreeModelsGateSheet: View {
       }
     }
     .animation(.smooth(duration: 0.2), value: phase.key)
+    .onChange(of: scenePhase) { _, next in
+      if next == .active { sponsoredStore.refreshTracking() }
+    }
     .task(id: phase.key) {
       switch phase {
       case .ready: onReady()
       case .gone: onClose()
       default: break
+      }
+    }
+  }
+}
+
+/// Custom recovery sheet shown whenever a person tries to send on an
+/// ad-supported DAEX Free Model while Apple App Tracking Transparency is off.
+/// Keeps their draft intact and offers three direct paths:
+/// 1. Switch & send with OpenCode Zen (free, no ads, no tracking) — primary filled CTA
+/// 2. Use your own AI subscription (Claude, Codex, Copilot, Cursor…) right from iPhone
+/// 3. Quiet "Tracking settings ›" footer link (asks ATT if not determined, else opens Settings)
+struct WorkTrackingOffRecoverySheet: View {
+  let onSwitchToOpenCodeZen: @MainActor () async -> Void
+  let onDone: () -> Void
+
+  @ObservedObject private var sponsoredStore = CloudSponsoredStore.shared
+  @Environment(\.scenePhase) private var scenePhase
+  @State private var switching = false
+  @State private var providerSignInOpen = false
+
+  var body: some View {
+    ScrollView {
+      VStack(alignment: .leading, spacing: 16) {
+        VStack(alignment: .leading, spacing: 6) {
+          Text("Ads keep this model free")
+            .font(.headline)
+            .foregroundStyle(ADEColor.textPrimary)
+            .fixedSize(horizontal: false, vertical: true)
+          Text("\(Brand.name) shows ads to pay for free models, and iPhone requires tracking permission to load them. Your message is kept.")
+            .font(.subheadline)
+            .foregroundStyle(ADEColor.textSecondary)
+            .fixedSize(horizontal: false, vertical: true)
+        }
+
+        // Option 1 (Primary filled): Allow tracking so ad-supported free models can run.
+        let canPromptTracking = sponsoredStore.tracking == CloudSponsoredTracking.notDetermined
+        Button {
+          ProductAnalytics.shared.captureOnboardingAction(.freeModelsTrackingRecovery, outcome: ADEAnalyticsTrackingRecoveryOutcome.settings.rawValue)
+          if canPromptTracking {
+            Task { @MainActor in
+              await sponsoredStore.askTrackingOnce()
+              if sponsoredStore.tracking == CloudSponsoredTracking.authorized {
+                onDone()
+              }
+            }
+          } else if let url = URL(string: UIApplication.openSettingsURLString) {
+            UIApplication.shared.open(url)
+          }
+        } label: {
+          HStack(spacing: 12) {
+            VStack(alignment: .leading, spacing: 2) {
+              Text(canPromptTracking ? "Allow tracking" : "Turn on tracking in Settings")
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(.white)
+              Text("Loads ads so \(Brand.name) free models work")
+                .font(.caption)
+                .foregroundStyle(Color.white.opacity(0.84))
+                .fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer(minLength: 8)
+            Text(canPromptTracking ? "Allow" : "Settings")
+              .font(.caption.weight(.semibold))
+              .foregroundStyle(.white)
+              .padding(.horizontal, 11)
+              .padding(.vertical, 6)
+              .background(Color.white.opacity(0.22), in: Capsule())
+          }
+          .padding(14)
+          .frame(maxWidth: .infinity, alignment: .leading)
+          .background(ADEColor.accentDeep, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .disabled(switching)
+        .accessibilityIdentifier("Work.TrackingOff.Settings")
+
+        // Option 2 (Secondary with OpenCode logo): Switch to OpenCode Zen — free, no ads, no tracking.
+        Button {
+          guard !switching else { return }
+          switching = true
+          ProductAnalytics.shared.captureOnboardingAction(.freeModelsTrackingRecovery, outcome: ADEAnalyticsTrackingRecoveryOutcome.opencodeZen.rawValue)
+          Task { @MainActor in
+            await onSwitchToOpenCodeZen()
+            switching = false
+          }
+        } label: {
+          HStack(spacing: 12) {
+            ADEBrandTile(brand: ADEBrand.provider("opencode"), size: 34)
+            VStack(alignment: .leading, spacing: 2) {
+              Text("OpenCode Zen")
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(ADEColor.textPrimary)
+              Text("Free · no ads or tracking")
+                .font(.caption)
+                .foregroundStyle(ADEColor.textSecondary)
+                .fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer(minLength: 8)
+            if switching {
+              ProgressView().controlSize(.small)
+            } else {
+              HStack(spacing: 4) {
+                Text("Switch")
+                  .font(.caption.weight(.semibold))
+                Image(systemName: "chevron.right")
+                  .font(.caption2.weight(.semibold))
+              }
+              .foregroundStyle(ADEColor.accentText)
+            }
+          }
+          .padding(14)
+          .frame(maxWidth: .infinity, alignment: .leading)
+          .background(ADEKit.surface.opacity(0.78), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+          .overlay {
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+              .strokeBorder(ADEKit.edge, lineWidth: 0.75)
+              .allowsHitTesting(false)
+          }
+        }
+        .buttonStyle(.plain)
+        .disabled(switching)
+        .accessibilityIdentifier("Work.TrackingOff.SwitchOpenCodeZen")
+
+        // Option 3 (Secondary): Sign into your own AI subscription directly from iPhone.
+        Button {
+          ProductAnalytics.shared.captureOnboardingAction(.freeModelsTrackingRecovery, outcome: ADEAnalyticsTrackingRecoveryOutcome.ownPlan.rawValue)
+          providerSignInOpen = true
+        } label: {
+          HStack(spacing: 12) {
+            VStack(alignment: .leading, spacing: 2) {
+              Text("Use your own plan")
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(ADEColor.textPrimary)
+              Text("Claude, Codex, Copilot & more")
+                .font(.caption)
+                .foregroundStyle(ADEColor.textSecondary)
+                .lineLimit(1)
+            }
+            Spacer(minLength: 8)
+            HStack(spacing: 4) {
+              Text("Sign in")
+                .font(.caption.weight(.semibold))
+              Image(systemName: "chevron.right")
+                .font(.caption2.weight(.semibold))
+            }
+            .foregroundStyle(ADEColor.accentText)
+          }
+          .padding(14)
+          .frame(maxWidth: .infinity, alignment: .leading)
+          .background(ADEKit.surface.opacity(0.78), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+          .overlay {
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+              .strokeBorder(ADEKit.edge, lineWidth: 0.75)
+              .allowsHitTesting(false)
+          }
+        }
+        .buttonStyle(.plain)
+        .disabled(switching)
+        .accessibilityIdentifier("Work.TrackingOff.UseOwnPlan")
+      }
+      .padding(20)
+      .frame(maxWidth: .infinity, alignment: .leading)
+    }
+    .adeScreenBackground()
+    .presentationDetents([.medium, .large])
+    .presentationDragIndicator(.visible)
+    .accessibilityElement(children: .contain)
+    .accessibilityLabel("Ads keep this model free")
+    .onAppear {
+      ProductAnalytics.shared.captureOnboardingAction(.freeModelsTrackingRecovery, outcome: ADEAnalyticsTrackingRecoveryOutcome.shown.rawValue)
+    }
+    .onChange(of: scenePhase) { _, next in
+      if next == .active { sponsoredStore.refreshTracking() }
+    }
+    .sheet(isPresented: $providerSignInOpen) {
+      NavigationStack {
+        let sync = SyncMenuSafePublisher.shared.service
+        if sync.connectionState == .connected {
+          SettingsProviderAccountsPage(syncService: sync)
+        } else {
+          ScrollView {
+            SettingsCloudAccountProviders(syncService: sync)
+              .padding(16)
+          }
+          .adeScreenBackground()
+          .navigationTitle("Providers")
+          .navigationBarTitleDisplayMode(.inline)
+        }
       }
     }
   }

@@ -522,6 +522,9 @@ struct WorkSessionDestinationView: View {
   /// again when the account's live phone changes and after each turn (a turn
   /// is when a chat takes the phone); nil with none.
   @State var sponsoredHeldPhoneId: String?
+  /// Held send payload when a person tries to send on a DAEX Free Model while iPhone ATT tracking is off.
+  @State var pendingTrackingOffSend: (text: String, attachments: [WorkChatInputAttachment], deliveryMode: WorkActiveSendMode)? = nil
+  @State var trackingOffRecoveryPresented = false
   /// Counts this chat's finished turns, so the held phone is read again after each.
   @State private var sponsoredTurnsEnded = 0
   // Last non-nil summary this mounted instance ever observed. The composer's
@@ -2526,6 +2529,27 @@ struct WorkSessionDestinationView: View {
       // downward swipe, so pulling down at the top of the thread (to load
       // older messages) closed the chat. Back is the button or the edge swipe.
       .adeAnalyticsScreen(.workSession)
+      .sheet(isPresented: $trackingOffRecoveryPresented) {
+        WorkTrackingOffRecoverySheet(
+          onSwitchToOpenCodeZen: {
+            let switched = await selectModel(workFreeModelFallbackDefaultId)
+            let pending = pendingTrackingOffSend
+            pendingTrackingOffSend = nil
+            trackingOffRecoveryPresented = false
+            if switched, let pending {
+              _ = await sendMessage(
+                pending.text,
+                attachments: pending.attachments,
+                deliveryMode: pending.deliveryMode
+              )
+            }
+          },
+          onDone: {
+            pendingTrackingOffSend = nil
+            trackingOffRecoveryPresented = false
+          }
+        )
+      }
       .sheet(item: $fullscreenImage) { image in
         WorkFullscreenImageView(image: image)
       }

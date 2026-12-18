@@ -80,6 +80,8 @@ export const grantAad = (userId: string, field: "access" | "refresh"): string =>
 export const signInAad = (signInId: string, userId: string): string => `ade.github-app.v1:sign-in:${signInId}:${userId}`;
 /** The additional data of the tokens a sign-in holds while it waits for the person's confirmation. */
 export const signInTokensAad = (signInId: string, userId: string): string => `ade.github-app.v1:sign-in-tokens:${signInId}:${userId}`;
+/** The additional data of a one-step account auth's sealed Clerk sign-in ticket. */
+export const signInTicketAad = (signInId: string): string => `ade.github-app.v1:sign-in-ticket:${signInId}`;
 
 export async function sha256Hex(value: string): Promise<string> {
   const digest = await crypto.subtle.digest("SHA-256", encoder.encode(value));

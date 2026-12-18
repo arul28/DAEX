@@ -181,6 +181,7 @@ function webClerkSignInSetup(accountClient: BrowserAccountClient, resumeOAuth: b
   if (!fapiBase) return undefined;
   return {
     fapiBase,
+    directoryBaseUrl: accountClient.getDirectoryBaseUrl(),
     fresh: accountClient.signedOutByUser(),
     oauthReturnUrl: `${window.location.origin}${WEB_CLIENT_SIGN_IN_RETURN_PATH}`,
     resumeOAuth,
@@ -870,6 +871,7 @@ export function WebClientRoot({
           const setup: ClerkSignInSetup | undefined = handoffFapiBase
             ? {
                 fapiBase: handoffFapiBase,
+                directoryBaseUrl: accountClient.getDirectoryBaseUrl(),
                 fresh: handoff.fresh,
                 oauthReturnUrl: `${window.location.origin}${WEB_CLIENT_SIGN_IN_RETURN_PATH}?continue=${encodeURIComponent(handoff.continueUrl)}${handoffSurface ? `&surface=${handoffSurface}` : ""}${handoffPromo ? `&invite=${handoffPromo}` : ""}`,
                 resumeOAuth: path === WEB_CLIENT_SIGN_IN_RETURN_PATH,

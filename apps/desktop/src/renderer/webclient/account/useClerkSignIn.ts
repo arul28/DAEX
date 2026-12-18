@@ -25,6 +25,8 @@ import { sendXSignupConversion } from "./xSignupConversion";
 export type ClerkSignInSetup = {
   /** Clerk's Frontend API origin, the same as the OAuth issuer. */
   fapiBase: string;
+  /** Account directory origin for 1-step GitHub App sign-in (`POST /github/app/auth/start`). */
+  directoryBaseUrl?: string | null;
   /** The person signed out: end the browser's Clerk session and ask again. */
   fresh: boolean;
   /** Where Google / GitHub / Apple send the browser back to. */
@@ -75,6 +77,71 @@ export type ClerkSignInStep =
 export type ClerkSignInBusy = null | "email" | "code" | "resend" | "switch" | `oauth_${string}`;
 
 const SELECT_ACCOUNT_STRATEGIES = new Set(["oauth_google", "oauth_github"]);
+const LAST_PROVIDER_KEY = "ade-web:last-sign-in-provider";
+const GITHUB_AUTH_PENDING_KEY = "ade-web:github-auth-pending";
+const GITHUB_AUTH_PENDING_TTL_MS = 15 * 60_000;
+
+export type LastSignInProvider = "oauth_github" | "oauth_google" | "oauth_apple" | "email";
+
+function readLastSignInProvider(): LastSignInProvider | null {
+  try {
+    const raw = window.localStorage.getItem(LAST_PROVIDER_KEY);
+    return raw === "oauth_github" || raw === "oauth_google" || raw === "oauth_apple" || raw === "email" ? raw : null;
+  } catch {
+    return null;
+  }
+}
+
+function saveLastSignInProvider(provider: LastSignInProvider): void {
+  try {
+    window.localStorage.setItem(LAST_PROVIDER_KEY, provider);
+  } catch {
+    // Storage unavailable; skip silently.
+  }
+}
+
+type PendingGithubAuth = { signInId: string; redeemSecret: string; savedAt: number };
+
+function savePendingGithubAuth(signInId: string, redeemSecret: string): void {
+  try {
+    const payload: PendingGithubAuth = { signInId, redeemSecret, savedAt: Date.now() };
+    window.localStorage.setItem(GITHUB_AUTH_PENDING_KEY, JSON.stringify(payload));
+  } catch {
+    // Storage unavailable.
+  }
+}
+
+function takePendingGithubAuth(signInId: string): PendingGithubAuth | null {
+  try {
+    const raw = window.localStorage.getItem(GITHUB_AUTH_PENDING_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<PendingGithubAuth>;
+    if (
+      typeof parsed.signInId !== "string"
+      || typeof parsed.redeemSecret !== "string"
+      || typeof parsed.savedAt !== "number"
+      || Date.now() - parsed.savedAt > GITHUB_AUTH_PENDING_TTL_MS
+      || parsed.signInId !== signInId
+    ) {
+      return null;
+    }
+    window.localStorage.removeItem(GITHUB_AUTH_PENDING_KEY);
+    return { signInId: parsed.signInId, redeemSecret: parsed.redeemSecret, savedAt: parsed.savedAt };
+  } catch {
+    return null;
+  }
+}
+
+function readGithubAuthReturnParams(rawUrl: string): { signInId: string; status: string | null } | null {
+  try {
+    const url = new URL(rawUrl);
+    const signInId = url.searchParams.get("githubAuth");
+    if (!signInId) return null;
+    return { signInId, status: url.searchParams.get("status") };
+  } catch {
+    return null;
+  }
+}
 
 function errorText(error: unknown, fallback: string): string {
   if (error instanceof ClerkApiError) return error.message;
@@ -153,6 +220,7 @@ export function useClerkSignIn(setup: ClerkSignInSetup) {
   const [environment, setEnvironment] = useState<ClerkEnvironment | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState<ClerkSignInBusy>(null);
+  const [lastUsedProvider] = useState<LastSignInProvider | null>(() => readLastSignInProvider());
   /** After "Use another account" (or a sign-out), Google and GitHub show their account picker. */
   const selectAccountRef = useRef(setup.fresh);
   const captchaBypassRef = useRef(false);
@@ -271,6 +339,63 @@ export function useClerkSignIn(setup: ClerkSignInSetup) {
         }
         setEnvironment(env);
         captchaBypassRef.current = initialClient.captchaBypass;
+
+        const landing = landingUrl ?? window.location.href;
+        const githubAuthReturn = readGithubAuthReturnParams(landing);
+        if (githubAuthReturn) {
+          setStep({ kind: "finishing", message: "Finishing GitHub sign-in…" });
+          try {
+            const directory = setupRef.current.directoryBaseUrl?.replace(/\/+$/, "");
+            const pending = takePendingGithubAuth(githubAuthReturn.signInId);
+            if (!directory || !pending) {
+              throw new ClerkApiError({ code: "github_auth_missing", message: "That GitHub sign-in expired. Try again.", status: 0 });
+            }
+            if (githubAuthReturn.status === "denied") {
+              throw new ClerkApiError({ code: "github_auth_denied", message: "GitHub sign-in was cancelled.", status: 0 });
+            }
+            if (githubAuthReturn.status === "requested") {
+              throw new ClerkApiError({
+                code: "github_auth_requested",
+                message: "Your organization needs to approve the DAEX GitHub App first. Sign in with another option or try again once approved.",
+                status: 0,
+              });
+            }
+            const res = await fetch(`${directory}/github/app/auth/redeem`, {
+              method: "POST",
+              headers: { "content-type": "application/json" },
+              body: JSON.stringify({ signInId: pending.signInId, redeemSecret: pending.redeemSecret }),
+            });
+            const data = await res.json().catch(() => null) as {
+              status?: string;
+              resultCode?: string | null;
+              ticket?: string;
+              isNewAccount?: boolean;
+            } | null;
+            if (!res.ok || !data || data.status !== "done" || !data.ticket) {
+              const message = data?.resultCode === "no_verified_email"
+                ? "GitHub didn't share a verified email address. Verify your email on GitHub or sign in another way."
+                : data?.resultCode === "denied"
+                  ? "GitHub sign-in was cancelled."
+                  : "GitHub sign-in didn't complete. Try again.";
+              throw new ClerkApiError({ code: data?.resultCode ?? "github_auth_failed", message, status: res.status });
+            }
+            if (initialClient.sessions.length > 0) await api.removeSessions();
+            const signedIn = await api.createSignIn({ strategy: "ticket", ticket: data.ticket });
+            if (signedIn.status === "complete" && signedIn.createdSessionId) {
+              saveLastSignInProvider("oauth_github");
+              if (data.isNewAccount) sendXSignupConversion();
+              await finish(signedIn.createdSessionId);
+              return;
+            }
+            throw new ClerkApiError({ code: "ticket_incomplete", message: "Sign-in didn't complete. Try again.", status: 200 });
+          } catch (cause) {
+            if (cancelled) return;
+            setError(errorText(cause, "GitHub sign-in didn't complete. Try again."));
+            setStep({ kind: "form" });
+          }
+          return;
+        }
+
         if (setupRef.current.resumeOAuth) {
           setStep({ kind: "finishing", message: "Finishing sign-in…" });
           try {
@@ -343,12 +468,74 @@ export function useClerkSignIn(setup: ClerkSignInSetup) {
     }
   }, [api]);
 
+  const startGithubOneStep = useCallback(async (mode: "install" | "authorize"): Promise<boolean> => {
+    const directory = setupRef.current.directoryBaseUrl?.replace(/\/+$/, "");
+    if (!directory) return false;
+    const origin = setupRef.current.signupOrigin;
+    const response = await fetch(`${directory}/github/app/auth/start`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        client: "web",
+        mode,
+        returnTo: setupRef.current.oauthReturnUrl,
+        ...(origin ? {
+          signupOrigin: {
+            surface: origin.surface,
+            source: origin.source ?? null,
+            entry: origin.entry ?? null,
+            campaign: origin.attribution?.campaign ?? null,
+            utmSource: origin.attribution?.utm_source ?? null,
+            utmMedium: origin.attribution?.utm_medium ?? null,
+            utmCampaign: origin.attribution?.utm_campaign ?? null,
+            anonId: origin.anonId ?? null,
+          },
+        } : {}),
+      }),
+    });
+    if (response.status === 503 || response.status === 404) return false;
+    const data = await response.json().catch(() => null) as { signInId?: string; authorizeUrl?: string; redeemSecret?: string; error?: { message?: string } } | null;
+    if (!response.ok || !data?.signInId || !data?.authorizeUrl || !data?.redeemSecret) {
+      throw new ClerkApiError({ code: "github_auth_start_failed", message: data?.error?.message ?? "GitHub sign-in isn't available right now.", status: response.status });
+    }
+    savePendingGithubAuth(data.signInId, data.redeemSecret);
+    saveLastSignInProvider("oauth_github");
+    window.location.assign(data.authorizeUrl);
+    await new Promise(() => undefined);
+    return true;
+  }, []);
+
+  const retryGithubDirectSignIn = useCallback(() => run("oauth_oauth_github", async () => {
+    const handled = await startGithubOneStep("authorize");
+    if (!handled) {
+      const returnUrl = setupRef.current.oauthReturnUrl;
+      const signIn = await withFreshClient(() => api.createSignIn({
+        strategy: "oauth_github",
+        redirect_url: returnUrl,
+        action_complete_redirect_url: returnUrl,
+      }));
+      const next = signIn.firstFactorVerification.externalVerificationRedirectUrl;
+      if (!next) throw new ClerkApiError({ code: "no_redirect", message: "GitHub sign-in isn't available right now.", status: 200 });
+      window.location.assign(next);
+      await new Promise(() => undefined);
+    }
+  }, "GitHub sign-in isn't available right now. Try another."), [api, run, startGithubOneStep, withFreshClient]);
+
   const continueWithProvider = useCallback((strategy: string) => {
     if (strategy === "oauth_google" && isEmbeddedInAppBrowser()) {
       setError(IN_APP_BROWSER_GOOGLE_HINT);
       return Promise.resolve();
     }
     return run(`oauth_${strategy}`, async () => {
+      if (strategy === "oauth_github") {
+        // Returning GitHub users go straight to 0-click authorize; new users hit 1-screen Install & Authorize.
+        const mode: "install" | "authorize" = lastUsedProvider === "oauth_github" && !selectAccountRef.current ? "authorize" : "install";
+        const handled = await startGithubOneStep(mode);
+        if (handled) return;
+      }
+      if (strategy === "oauth_github" || strategy === "oauth_google" || strategy === "oauth_apple") {
+        saveLastSignInProvider(strategy);
+      }
       const returnUrl = setupRef.current.oauthReturnUrl;
       const signIn = await withFreshClient(() => api.createSignIn({
         strategy,
@@ -362,7 +549,7 @@ export function useClerkSignIn(setup: ClerkSignInSetup) {
       // Keep the button busy while the browser leaves.
       await new Promise(() => undefined);
     }, "That sign-in option isn't available right now. Try another.");
-  }, [api, run, withFreshClient]);
+  }, [api, lastUsedProvider, run, startGithubOneStep, withFreshClient]);
 
   const startSignUp = useCallback(async (email: string): Promise<ClerkSignUp> => {
     const captcha = needsCaptcha(null) && environment ? await runClerkCaptcha(environment) : {};
@@ -402,7 +589,10 @@ export function useClerkSignIn(setup: ClerkSignInSetup) {
     if (!code) throw new ClerkApiError({ code: "code_required", message: "Enter the code from the email.", status: 0 });
     if (step.flow === "sign_in") {
       const result = await api.attemptSignInEmailCode(step.attemptId, code);
-      if (result.status === "complete" && result.createdSessionId) return finish(result.createdSessionId);
+      if (result.status === "complete" && result.createdSessionId) {
+        saveLastSignInProvider("email");
+        return finish(result.createdSessionId);
+      }
       if (result.status === "needs_second_factor") return handToHostedPage();
       throw new ClerkApiError({ code: "sign_in_incomplete", message: "Your account needs another step. Try Google, GitHub or Apple.", status: 0 });
     }
@@ -420,6 +610,7 @@ export function useClerkSignIn(setup: ClerkSignInSetup) {
     }
     const result = await api.attemptSignUpEmailCode(step.attemptId, code);
     if (result.status === "complete" && result.createdSessionId) {
+      saveLastSignInProvider("email");
       sendXSignupConversion();
       return finish(result.createdSessionId);
     }
@@ -461,7 +652,9 @@ export function useClerkSignIn(setup: ClerkSignInSetup) {
     environment,
     error,
     busy,
+    lastUsedProvider,
     continueWithProvider,
+    retryGithubDirectSignIn,
     submitEmail,
     submitCode,
     resendCode,

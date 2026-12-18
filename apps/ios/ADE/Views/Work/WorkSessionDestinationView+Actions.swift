@@ -114,6 +114,13 @@ extension WorkSessionDestinationView {
     // the message from the comments alone.
     guard !text.isEmpty || includeThreadComments else { return false }
     guard canSendChatMessages else { return false }
+    // Hard block: never send on an ad-supported DAEX Free Model while ATT tracking is off.
+    if sponsoredFreeModels != nil,
+       CloudSponsoredStore.shared.tracking != CloudSponsoredTracking.authorized {
+      pendingTrackingOffSend = (text: text, attachments: inputAttachments, deliveryMode: deliveryMode)
+      trackingOffRecoveryPresented = true
+      return false
+    }
     if workChatBlocksManualCompactSend(
       text: text,
       shouldSteer: useSteer,

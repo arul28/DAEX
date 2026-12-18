@@ -108,6 +108,21 @@ enum HubAccountPreviewData {
       AccountService.shared.seedPreviewMachines(shape.machines)
       store.seedPreview(projects: shape.projects, display: display, phase: .ready, lastSuccessAt: Date())
     case "empty":
+      HubGuidedStartCard.previewRepos = nil
+      GitHubAccountConnection.shared.seedPreview(state: .notConnected)
+      AccountService.shared.seedPreviewMachines([])
+      store.seedPreview(projects: [], display: [:], phase: .ready, lastSuccessAt: Date())
+    case "empty-connected":
+      let now = Date()
+      let iso = ISO8601DateFormatter()
+      GitHubAccountConnection.shared.seedPreview(state: .connected(login: "sam-rivera"))
+      HubGuidedStartCard.previewRepos = [
+        GitHubDirectRepository(owner: "sam-rivera", name: "acme-web", fullName: "sam-rivera/acme-web", isPrivate: true, defaultBranch: "main", pushedAt: iso.string(from: now.addingTimeInterval(-1_800))),
+        GitHubDirectRepository(owner: "sam-rivera", name: "billing-api", fullName: "sam-rivera/billing-api", isPrivate: true, defaultBranch: "main", pushedAt: iso.string(from: now.addingTimeInterval(-10_800))),
+        GitHubDirectRepository(owner: "northwind", name: "design-system", fullName: "northwind/design-system", isPrivate: false, defaultBranch: "main", pushedAt: iso.string(from: now.addingTimeInterval(-86_400))),
+        GitHubDirectRepository(owner: "sam-rivera", name: "mobile-ios", fullName: "sam-rivera/mobile-ios", isPrivate: true, defaultBranch: "main", pushedAt: iso.string(from: now.addingTimeInterval(-172_800))),
+        GitHubDirectRepository(owner: "sam-rivera", name: "docs", fullName: "sam-rivera/docs", isPrivate: false, defaultBranch: "main", pushedAt: iso.string(from: now.addingTimeInterval(-432_000))),
+      ]
       AccountService.shared.seedPreviewMachines([])
       store.seedPreview(projects: [], display: [:], phase: .ready, lastSuccessAt: Date())
     case "loading":
@@ -362,6 +377,21 @@ enum AccountProjectScreenPreviews {
       return AnyView(AccountSettingsPreviewHost())
     case "duo-account-prs":
       return AnyView(AccountDirectPrsPreviewHost())
+    case "duo-account-gate":
+      return AnyView(MobileAccessGateView(
+        accountConfigured: true,
+        accountLoading: false,
+        accountSignedIn: false,
+        hasPairedHost: false,
+        onContinue: {}
+      ))
+    case "duo-account-tracking-recovery":
+      return AnyView(AccountSheetPreviewHost {
+        WorkTrackingOffRecoverySheet(
+          onSwitchToOpenCodeZen: {},
+          onDone: {}
+        )
+      })
     default:
       return nil
     }

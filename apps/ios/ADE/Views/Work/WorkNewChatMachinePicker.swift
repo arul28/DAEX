@@ -203,66 +203,73 @@ struct WorkNewChatMachineDropdown: View {
 
   var body: some View {
     let joined = computer != nil && selected.isCloud
+    let singleCloudOnly = options.count == 1 && selected.isCloud && selected.refusal == nil
     CloudJoinedPill(computer: joined ? computer : nil, textSize: textSize, pillHeight: pillHeight) {
-      ADEMenu {
-        let connected = options.filter { !$0.isCloud && ($0.isPrimary || $0.isLive) }
-        if !connected.isEmpty {
-          Section("Connected") {
-            ForEach(connected) { option in
-              Button {
-                onSelect(option)
-              } label: {
-                Label(option.name, systemImage: option.symbol)
-              }
-            }
-          }
-        }
-        // ADE Cloud is always here. When it can't start work now, the
-        // server's reason shows under it and the pick is off.
-        ForEach(options.filter(\.isCloud)) { option in
-          Section {
-            Button {
-              onSelect(option)
-            } label: {
-              if let refusal = option.refusal {
-                Label {
-                  Text(option.name)
-                  Text(refusal)
-                } icon: {
-                  Image(systemName: option.symbol)
+      if singleCloudOnly {
+        machineLabel(joined: joined, showChevron: false)
+          .accessibilityLabel("Machine")
+          .accessibilityValue(selected.name)
+      } else {
+        ADEMenu {
+          let connected = options.filter { !$0.isCloud && ($0.isPrimary || $0.isLive) }
+          if !connected.isEmpty {
+            Section("Connected") {
+              ForEach(connected) { option in
+                Button {
+                  onSelect(option)
+                } label: {
+                  Label(option.name, systemImage: option.symbol)
                 }
-              } else {
-                Label(option.name, systemImage: option.symbol)
               }
             }
-            .disabled(option.refusal != nil)
           }
-        }
-        let notLive = options.filter { !$0.isPrimary && !$0.isLive && !$0.isCloud }
-        if !notLive.isEmpty {
-          Section("Not connected · tap to reconnect") {
-            ForEach(notLive) { option in
+          // ADE Cloud is always here. When it can't start work now, the
+          // server's reason shows under it and the pick is off.
+          ForEach(options.filter(\.isCloud)) { option in
+            Section {
               Button {
                 onSelect(option)
               } label: {
-                Label(option.name, systemImage: option.symbol)
+                if let refusal = option.refusal {
+                  Label {
+                    Text(option.name)
+                    Text(refusal)
+                  } icon: {
+                    Image(systemName: option.symbol)
+                  }
+                } else {
+                  Label(option.name, systemImage: option.symbol)
+                }
+              }
+              .disabled(option.refusal != nil)
+            }
+          }
+          let notLive = options.filter { !$0.isPrimary && !$0.isLive && !$0.isCloud }
+          if !notLive.isEmpty {
+            Section("Not connected · tap to reconnect") {
+              ForEach(notLive) { option in
+                Button {
+                  onSelect(option)
+                } label: {
+                  Label(option.name, systemImage: option.symbol)
+                }
               }
             }
           }
+        } label: {
+          machineLabel(joined: joined, showChevron: true)
         }
-      } label: {
-        machineLabel(joined: joined)
+        .buttonStyle(CloudPillZonePressStyle(edge: joined ? .leading : .both, pillHeight: pillHeight))
+        .accessibilityLabel("Machine")
+        .accessibilityValue(selected.name)
+        .accessibilityHint("Choose where this chat runs.")
       }
-      .buttonStyle(CloudPillZonePressStyle(edge: joined ? .leading : .both, pillHeight: pillHeight))
-      .accessibilityLabel("Machine")
-      .accessibilityValue(selected.name)
-      .accessibilityHint("Choose where this chat runs.")
     }
     .frame(minHeight: joined ? max(44, pillHeight) : pillHeight)
     .adeInspectable(joined ? "Work.NewChat.CloudPill" : "Work.NewChat.MachinePill")
   }
 
-  private func machineLabel(joined: Bool) -> some View {
+  private func machineLabel(joined: Bool, showChevron: Bool) -> some View {
     HStack(spacing: ((joined ? 5 : 6) * scale).rounded()) {
       if joined {
         // DAEX Cloud's own mark: the pill is part of DAEX Cloud.
@@ -280,7 +287,7 @@ struct WorkNewChatMachineDropdown: View {
         .fixedSize(horizontal: true, vertical: false)
         .foregroundStyle(selected.isLive ? ADEColor.textPrimary : ADEColor.textMuted)
         .lineLimit(1)
-      if !joined {
+      if !joined && showChevron {
         Image(systemName: "chevron.up.chevron.down")
           .font(.system(size: (9 * scale).rounded(), weight: .semibold))
           .foregroundStyle(ADEColor.textMuted)

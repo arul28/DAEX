@@ -121,13 +121,15 @@ function LanePicker({ value, cloud, lanes, lanesLoading, lanesFailed, onRetryLan
   const [open, setOpen] = useState(false);
   const options: Array<{ value: HomeLaneChoice; label: string; detail: string | null; icon: typeof GitFork; color?: string | null; disabled?: boolean }> = [
     { value: "new-lane", label: "New lane", detail: "New branch and worktree", icon: GitFork },
-    {
-      value: "primary",
-      label: PRIMARY_LANE_DISPLAY_NAME,
-      detail: cloud ? `Each ${BRAND.CLOUD_NAME} chat starts its own lane` : "The project's current checkout",
-      icon: GitBranch,
-      disabled: cloud,
-    },
+    // On DAEX Cloud every chat runs in its own lane; hide the disabled Primary row there.
+    ...(cloud
+      ? []
+      : [{
+          value: "primary" as HomeLaneChoice,
+          label: PRIMARY_LANE_DISPLAY_NAME,
+          detail: "The project's current checkout",
+          icon: GitBranch,
+        }]),
     ...lanes.map((lane) => {
       const branch = lane.branchRef.replace(/^refs\/heads\//, "");
       const name = laneDisplayName(lane);
@@ -145,6 +147,20 @@ function LanePicker({ value, cloud, lanes, lanesLoading, lanesFailed, onRetryLan
   const selectedKey = laneChoiceKey(value);
   const current = options.find((option) => laneChoiceKey(option.value) === selectedKey) ?? options[0];
   const Icon = current.icon;
+  // Progressive disclosure: on Cloud with no existing lanes, there is only one
+  // valid choice ("New lane"). Show a calm self-explanatory chip instead of a
+  // single-option dropdown.
+  if (cloud && lanes.length === 0 && !lanesLoading && !lanesFailed) {
+    return (
+      <span
+        className="inline-flex h-7 items-center gap-1.5 rounded-md px-2 font-sans text-[11.5px] font-medium text-muted-fg"
+        title="Each lane gets its own git branch and workspace"
+      >
+        <GitFork size={13} aria-hidden className="shrink-0 opacity-75" />
+        <span className="truncate">New lane · own branch</span>
+      </span>
+    );
+  }
   const row = (option: (typeof options)[number]) => (
     <DropdownMenu.Item
       key={laneChoiceKey(option.value)}
@@ -929,20 +945,29 @@ export default function HomeComposer({
             onClosed={() => setFocusRequest((current) => current + 1)}
           />
           {selected && (personal || pick || syntheticCloudChosen) ? (
-            <DraftMachinePicker
-              machines={machineOptions}
-              selectedMachineId={selectedMachineOptionId}
-              onChange={(key) => {
-                if (personal || key === HOME_PERSONAL_OPTION_ID) return;
-                setMachine({ project: selected.id, key });
-                // Lanes belong to one computer's copy.
-                if (typeof laneChoice === "object") setLaneChoice("new-lane");
-              }}
-              disabled={locked}
-              side="bottom"
-              menuLabel="Run on"
-              showWhenSingle
-            />
+            machineOptions.length <= 1 && isCloudTarget ? (
+              <span
+                className="inline-flex h-7 items-center gap-1.5 rounded-md px-2 font-sans text-[11.5px] font-medium text-muted-fg"
+                title={`${BRAND.CLOUD_NAME} spins up a fresh cloud computer for your chat`}
+              >
+                <span className="truncate">{BRAND.CLOUD_NAME}</span>
+              </span>
+            ) : (
+              <DraftMachinePicker
+                machines={machineOptions}
+                selectedMachineId={selectedMachineOptionId}
+                onChange={(key) => {
+                  if (personal || key === HOME_PERSONAL_OPTION_ID) return;
+                  setMachine({ project: selected.id, key });
+                  // Lanes belong to one computer's copy.
+                  if (typeof laneChoice === "object") setLaneChoice("new-lane");
+                }}
+                disabled={locked}
+                side="bottom"
+                menuLabel="Run on"
+                showWhenSingle={false}
+              />
+            )
           ) : null}
           {selected && !personal && (pick || syntheticCloudChosen) ? (
             <>

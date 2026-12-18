@@ -36,6 +36,8 @@
 export const GITHUB_APP_PATHS = {
   root: "/github/app",
   signIn: "/github/app/sign-in",
+  authStart: "/github/app/auth/start",
+  authRedeem: "/github/app/auth/redeem",
   callback: "/github/app/callback",
   token: "/github/app/token",
   status: "/github/app/status",
@@ -67,6 +69,10 @@ export const GITHUB_APP_TOKEN_MARGIN_MS = 20 * 60_000;
 export const GITHUB_APP_CLIENT_SAFETY_SEC = 30;
 /** Sign-ins one account may start in ten minutes. */
 export const GITHUB_APP_SIGN_IN_LIMIT_PER_10_MIN = 10;
+/** Unauthenticated 1-step GitHub auth starts per IP in ten minutes. */
+export const GITHUB_APP_AUTH_START_LIMIT_PER_10_MIN = 20;
+/** Lifetime of a one-time Clerk sign-in ticket minted after 1-step GitHub auth. */
+export const GITHUB_APP_AUTH_TICKET_TTL_SEC = 300;
 /** Token requests one account may make in an hour. */
 export const GITHUB_APP_TOKEN_LIMIT_PER_HOUR = 120;
 /** Adopt and retire requests one account may make in an hour (each). */
@@ -140,6 +146,55 @@ export type GithubAppSignInReadResponse = {
   resultCode: "ok" | "denied" | "error" | "requested" | null;
   githubLogin: string | null;
   /** GitHub's `setup_action` when the person came back from the install page; null after a plain sign-in. */
+  setupAction?: GithubAppSetupAction | null;
+  connectMode?: GithubAppConnectMode;
+};
+
+/** Optional attribution metadata carried into Clerk `unsafe_metadata` when 1-step GitHub auth creates a new account. */
+export type GithubAppSignupMeta = {
+  surface?: string | null;
+  source?: string | null;
+  entry?: string | null;
+  campaign?: string | null;
+  utmSource?: string | null;
+  utmMedium?: string | null;
+  utmCampaign?: string | null;
+  anonId?: string | null;
+};
+
+export type GithubAppAccountAuthStartRequest = {
+  client: GithubAppClientKind;
+  /** `install` (default): one-screen Install & Authorize; `authorize`: sign-in only (returning user or direct fallback). */
+  mode?: "install" | "authorize";
+  /** Web only: must start with a trusted web client origin + "/". */
+  returnTo?: string;
+  /** iOS only: callback URL scheme (`ade` or `ade-beta`). */
+  clientScheme?: "ade" | "ade-beta";
+  /** Optional sign-up attribution stored in Clerk `unsafe_metadata` if a new account is created. */
+  signupOrigin?: GithubAppSignupMeta | null;
+};
+
+export type GithubAppAccountAuthStartResponse = {
+  signInId: string;
+  authorizeUrl: string;
+  /** Held only by the originating client and sent back to `POST /github/app/auth/redeem`. */
+  redeemSecret: string;
+  expiresAt: number;
+  connectMode: GithubAppConnectMode;
+};
+
+export type GithubAppAccountAuthRedeemRequest = {
+  signInId: string;
+  redeemSecret: string;
+};
+
+export type GithubAppAccountAuthRedeemResponse = {
+  status: GithubAppSignInStatus;
+  resultCode: "ok" | "denied" | "error" | "requested" | "no_verified_email" | null;
+  /** Single-use Clerk `sign_in_token` (present only once when `status === "done"`). */
+  ticket?: string;
+  githubLogin?: string | null;
+  isNewAccount?: boolean;
   setupAction?: GithubAppSetupAction | null;
   connectMode?: GithubAppConnectMode;
 };

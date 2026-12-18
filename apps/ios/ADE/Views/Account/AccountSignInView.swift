@@ -22,8 +22,11 @@ struct AccountSignInView: View {
   /// which lists the account's projects with or without a computer. The
   /// machines step stays for a sheet opened to look at the computers.
   var finishesOnSignIn = false
+  /// Opens with the email input expanded and focused ("Use email instead" on the launch gate).
+  var startWithEmail = false
 
   @ObservedObject private var account = AccountService.shared
+  @Environment(\.colorScheme) private var scheme
   @Environment(\.dismiss) private var dismiss
   @Environment(\.horizontalSizeClass) private var horizontalSizeClass
   @Environment(\.pixelLength) private var pixel
@@ -49,6 +52,8 @@ struct AccountSignInView: View {
   @State private var promoOffer: PromoOffer?
   @State private var inviteHeldAtOpen = false
   @State private var showInviteField = false
+  @State private var showEmailField = AccountService.lastSignInProvider == "email"
+  @State private var showDirectGithubFallback = false
   @FocusState private var focusedField: Field?
 
   private enum Field { case email, code, invite }
@@ -132,6 +137,10 @@ struct AccountSignInView: View {
         }
       }
       .onAppear {
+        if startWithEmail {
+          showEmailField = true
+          focusedField = .email
+        }
         guard account.isSignedIn, step != .machines else { return }
         withAnimation(stepAnimation) { step = .machines }
         Task { await account.loadMachines() }
@@ -197,23 +206,29 @@ struct AccountSignInView: View {
   // MARK: - Identifier step (email + social)
 
   private var identifierStep: some View {
-    VStack(spacing: 12) {
+    let lastUsed = AccountService.lastSignInProvider
+    return VStack(spacing: 12) {
       VStack(spacing: 10) {
-        Text("Recommended")
-          .font(.caption2.weight(.medium))
-          .foregroundStyle(ADEColor.textSecondary)
-          .padding(.horizontal, 8)
-          .padding(.vertical, 3)
-          .background(ADEKit.track, in: Capsule())
-          .padding(.bottom, -4)
         AccountProviderButton(
           label: "Continue with GitHub",
           identifier: "account-sign-in-github",
           asset: "ProviderGitHub",
-          foreground: ADEColor.textPrimary,
+          foreground: scheme == .dark ? ADEColor.pageBackground : .white,
+          prominent: true,
+          badge: lastUsed == "github" ? "Last used" : nil,
           isBusy: busy == .github
         ) {
-          await signIn(.github) { try await account.signInWithOAuth(.github) }
+          await signInGithubOneStep(mode: nil)
+        }
+
+        if showDirectGithubFallback {
+          Button("Already installed? Sign in directly") {
+            Task { await signInGithubOneStep(mode: "authorize") }
+          }
+          .font(.footnote.weight(.medium))
+          .foregroundStyle(ADEColor.accentText)
+          .buttonStyle(.plain)
+          .padding(.vertical, 2)
         }
 
         AccountProviderButton(
@@ -221,6 +236,7 @@ struct AccountSignInView: View {
           identifier: "account-sign-in-apple",
           system: "apple.logo",
           foreground: ADEColor.textPrimary,
+          badge: lastUsed == "apple" ? "Last used" : nil,
           isBusy: busy == .apple
         ) {
           await signIn(.apple) { try await account.signInWithApple() }
@@ -231,48 +247,58 @@ struct AccountSignInView: View {
           identifier: "account-sign-in-google",
           glyph: .google,
           foreground: ADEColor.textPrimary,
+          badge: lastUsed == "google" ? "Last used" : nil,
           isBusy: busy == .google
         ) {
           await signIn(.google) { try await account.signInWithOAuth(.google) }
         }
       }
 
-      dividerLabel
+      if showEmailField {
+        dividerLabel
 
-      VStack(spacing: 10) {
-        HStack(spacing: 10) {
-          Image(systemName: "envelope")
-            .font(.body.weight(.medium))
-            .foregroundStyle(ADEColor.textSecondary)
-            .frame(width: 20)
-            .accessibilityHidden(true)
-          TextField(
-            "you@example.com", text: $email,
-            prompt: Text("you@example.com").foregroundStyle(ADEColor.textSecondary)
-          )
-            // Agents drive this screen first, and an element with no identity
-            // leaves them tapping coordinates — the one query tier that
-            // survives nothing. See `ade-apple`.
-            .accessibilityIdentifier("account-sign-in-email")
-            .textInputAutocapitalization(.never)
-            .autocorrectionDisabled()
-            .keyboardType(.emailAddress)
-            .textContentType(.emailAddress)
-            .submitLabel(.continue)
-            .focused($focusedField, equals: .email)
-            .onSubmit { Task { await continueWithEmail() } }
-        }
-        .signInControl(edge: focusedField == .email ? ADEColor.accent : ADEKit.edge)
-        .onTapGesture { focusedField = .email }
+        VStack(spacing: 10) {
+          HStack(spacing: 10) {
+            Image(systemName: "envelope")
+              .font(.body.weight(.medium))
+              .foregroundStyle(ADEColor.textSecondary)
+              .frame(width: 20)
+              .accessibilityHidden(true)
+            TextField(
+              "you@example.com", text: $email,
+              prompt: Text("you@example.com").foregroundStyle(ADEColor.textSecondary)
+            )
+              .accessibilityIdentifier("account-sign-in-email")
+              .textInputAutocapitalization(.never)
+              .autocorrectionDisabled()
+              .keyboardType(.emailAddress)
+              .textContentType(.emailAddress)
+              .submitLabel(.continue)
+              .focused($focusedField, equals: .email)
+              .onSubmit { Task { await continueWithEmail() } }
+          }
+          .signInControl(edge: focusedField == .email ? ADEColor.accent : ADEKit.edge)
+          .onTapGesture { focusedField = .email }
 
-        primaryButton(
-          title: "Continue with email",
-          identifier: "account-sign-in-continue-email",
-          isBusy: busy == .email,
-          disabled: !emailLooksValid
-        ) {
-          await continueWithEmail()
+          primaryButton(
+            title: "Continue with email",
+            identifier: "account-sign-in-continue-email",
+            isBusy: busy == .email,
+            disabled: !emailLooksValid
+          ) {
+            await continueWithEmail()
+          }
         }
+      } else {
+        Button("Use email instead") {
+          withAnimation(stepAnimation) { showEmailField = true }
+          focusedField = .email
+        }
+        .font(.footnote.weight(.medium))
+        .foregroundStyle(ADEColor.textSecondary)
+        .frame(minHeight: 40)
+        .buttonStyle(.plain)
+        .accessibilityIdentifier("account-sign-in-use-email")
       }
 
       VStack(spacing: 12) {
@@ -281,7 +307,7 @@ struct AccountSignInView: View {
         legalAgreement
       }
     }
-    .disabled(busy != nil)
+    .disabled(busy != nil && !showDirectGithubFallback)
     .onAppear {
       guard inviteText.isEmpty, let held = SyncService.shared?.pendingInviteCode else { return }
       inviteText = held
@@ -292,6 +318,20 @@ struct AccountSignInView: View {
       inviteText = held
       inviteHeldAtOpen = true
     }
+  }
+
+  private func signInGithubOneStep(mode: String?) async {
+    showDirectGithubFallback = false
+    let timer = Task { @MainActor in
+      try? await Task.sleep(for: .seconds(6))
+      guard !Task.isCancelled, busy == .github else { return }
+      withAnimation(stepAnimation) { showDirectGithubFallback = true }
+    }
+    defer {
+      timer.cancel()
+      showDirectGithubFallback = false
+    }
+    await signIn(.github) { try await account.signInWithGithubOneStep(mode: mode) }
   }
 
   /// A held link or a draft stays visible. Only an empty, optional field
@@ -686,6 +726,8 @@ struct AccountProviderButton: View {
   var asset: String?
   var glyph: Glyph = .none
   let foreground: Color
+  var prominent: Bool = false
+  var badge: String? = nil
   let isBusy: Bool
   let action: () async -> Void
 
@@ -696,6 +738,8 @@ struct AccountProviderButton: View {
     asset: String? = nil,
     glyph: Glyph = .none,
     foreground: Color,
+    prominent: Bool = false,
+    badge: String? = nil,
     isBusy: Bool,
     action: @escaping () async -> Void
   ) {
@@ -705,12 +749,19 @@ struct AccountProviderButton: View {
     self.asset = asset
     self.glyph = glyph
     self.foreground = foreground
+    self.prominent = prominent
+    self.badge = badge
     self.isBusy = isBusy
     self.action = action
   }
 
+  @Environment(\.colorScheme) private var scheme
+
   var body: some View {
-    Button {
+    let prominentFill = scheme == .dark ? Color.white : ADEColor.accentDeep
+    let prominentInk = scheme == .dark ? ADEColor.pageBackground : Color.white
+    let secondaryFill = ADEKit.surface.opacity(scheme == .dark ? 0.52 : 0.85)
+    return Button {
       Task { await action() }
     } label: {
       HStack(spacing: 10) {
@@ -718,17 +769,33 @@ struct AccountProviderButton: View {
           .frame(width: 20, height: 20)
         Text(label)
           .font(.subheadline.weight(.semibold))
-          .foregroundStyle(foreground)
+          .foregroundStyle(prominent ? prominentInk : foreground)
           .multilineTextAlignment(.center)
           .padding(.vertical, 8)
           .frame(maxWidth: .infinity)
-        Color.clear
-          .frame(width: 20, height: 20)
-          .overlay {
-            if isBusy { ProgressView().controlSize(.small) }
+        Group {
+          if isBusy {
+            ProgressView().controlSize(.small).tint(prominent ? prominentInk : nil)
+              .frame(width: 20, height: 20)
+          } else if let badge {
+            Text(badge)
+              .font(.caption2.weight(.semibold))
+              .foregroundStyle(prominent ? prominentInk : ADEColor.accentText)
+              .padding(.horizontal, 7)
+              .padding(.vertical, 3)
+              .background(
+                prominent ? prominentInk.opacity(0.14) : ADEColor.accent.opacity(0.14),
+                in: Capsule()
+              )
+          } else {
+            Color.clear.frame(width: 20, height: 20)
           }
+        }
       }
-      .signInControl(fill: ADEKit.surface.opacity(0.78))
+      .signInControl(
+        fill: prominent ? prominentFill : secondaryFill,
+        edge: prominent ? .clear : ADEKit.edge
+      )
     }
     .buttonStyle(.plain)
     .accessibilityLabel(label)

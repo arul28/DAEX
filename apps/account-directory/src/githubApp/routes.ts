@@ -7,6 +7,8 @@ import { readBoundedBody, readBoundedFormData } from "../sinkUtils";
 import { matchTrustedWebClientOrigin, trustedWebClientOrigins } from "../trustedOrigin";
 import {
   GITHUB_APP_ADOPT_LIMIT_PER_HOUR,
+  GITHUB_APP_AUTH_START_LIMIT_PER_10_MIN,
+  GITHUB_APP_AUTH_TICKET_TTL_SEC,
   GITHUB_APP_CONFIRM_TTL_MS,
   GITHUB_APP_MAX_BODY_BYTES,
   GITHUB_APP_PATHS,
@@ -17,6 +19,8 @@ import {
   GITHUB_APP_SIGN_IN_TTL_MS,
   GITHUB_APP_TOKEN_LIMIT_PER_HOUR,
   isGithubAppSetupAction,
+  type GithubAppAccountAuthRedeemResponse,
+  type GithubAppAccountAuthStartResponse,
   type GithubAppAdoptResponse,
   type GithubAppClientKind,
   type GithubAppClientReturnStatus,
@@ -25,6 +29,7 @@ import {
   type GithubAppSignInReadResponse,
   type GithubAppSetupAction,
   type GithubAppSignInStartResponse,
+  type GithubAppSignupMeta,
   type GithubAppStatusResponse,
   type GithubAppTokenResponse,
 } from "./contract";
@@ -42,9 +47,10 @@ import {
 import { recordGithubAccountCreated } from "../cloud/freePlanGithub";
 import { captureGithubAppConnect, type GithubAppConnectEvent } from "../cloud/analytics";
 import { GITHUB_APP_INSTALL_PATH } from "../../../desktop/src/shared/github/githubAppIdentity";
-import { checkToken, countUserInstallations, deleteToken, exchangeCode, readGithubUser, refreshTokens, type GithubTokens, type GithubUser } from "./oauth";
+import { checkToken, countUserInstallations, deleteToken, exchangeCode, readGithubUser, readGithubVerifiedEmails, refreshTokens, type GithubTokens, type GithubUser } from "./oauth";
+import { mintClerkSignInTicket, resolveOrCreateClerkUserForGithub, sanitizeSignupMeta } from "./clerkAccountAuth";
 import { confirmPage, connectedPage, failurePage, installRequestedPage, installedPage, maskEmail, type FailureKind } from "./pages";
-import { constantTimeEqual, randomBase64Url, randomHex, seal, sha256Base64Url, sha256Hex, signInAad, signInTokensAad, unseal } from "./seal";
+import { constantTimeEqual, randomBase64Url, randomHex, seal, sha256Base64Url, sha256Hex, signInAad, signInTicketAad, signInTokensAad, unseal } from "./seal";
 
 export type { GithubAppEnv } from "./grants";
 
@@ -67,6 +73,8 @@ export function isGithubAppRequest(url: URL): boolean {
 type Route =
   | { kind: "signIn" }
   | { kind: "signInRead"; id: string }
+  | { kind: "authStart" }
+  | { kind: "authRedeem" }
   | { kind: "callback" }
   | { kind: "token" }
   | { kind: "status" }
@@ -78,6 +86,8 @@ type Route =
 function matchRoute(path: string): Route | null {
   switch (path) {
     case GITHUB_APP_PATHS.signIn: return { kind: "signIn" };
+    case GITHUB_APP_PATHS.authStart: return { kind: "authStart" };
+    case GITHUB_APP_PATHS.authRedeem: return { kind: "authRedeem" };
     case GITHUB_APP_PATHS.callback: return { kind: "callback" };
     case GITHUB_APP_PATHS.token: return { kind: "token" };
     case GITHUB_APP_PATHS.status: return { kind: "status" };
@@ -186,6 +196,14 @@ export async function handleGithubAppRequest(request: Request, env: GithubAppEnv
 
 async function routeRequest(request: Request, env: GithubAppEnv, route: Route | null, waitUntil?: WaitUntil): Promise<Response> {
   if (!route || !methodsFor(route).includes(request.method)) return notFound();
+  if (route.kind === "authStart" || route.kind === "authRedeem") {
+    const rt = await githubAppRuntime(env);
+    if (!rt || !env.CLERK_SECRET_KEY?.trim()) return notConfigured();
+    const now = Date.now();
+    return route.kind === "authStart"
+      ? handleAccountAuthStart(request, env, rt, now, waitUntil)
+      : handleAccountAuthRedeem(request, rt, now);
+  }
   const caller = await authenticate(request, env);
   if (!caller.ok) {
     return caller.reason === "authentication unavailable"
@@ -259,6 +277,7 @@ function parseReturnTo(raw: unknown, allowedOrigins: readonly string[]): string 
     if (!allowedOrigins.includes(url.origin) || url.username || url.password) return false;
     url.hash = "";
     url.searchParams.delete("githubSignIn");
+    url.searchParams.delete("githubAuth");
     url.searchParams.delete("status");
     url.searchParams.delete("setup");
     return url.toString();
@@ -404,7 +423,7 @@ type SignInRow = {
   return_to: string | null;
   redirect_uri: string;
   status: "pending" | "exchanging" | "confirming" | "done" | "failed" | "expired";
-  result_code: "ok" | "denied" | "error" | "requested" | null;
+  result_code: "ok" | "denied" | "error" | "requested" | "no_verified_email" | null;
   github_login: string | null;
   github_user_id: number | null;
   tokens_sealed: string | null;
@@ -412,6 +431,11 @@ type SignInRow = {
   expires_at: number;
   connect_mode: GithubAppConnectMode;
   setup_action: GithubAppSetupAction | null;
+  flow_kind?: "connect" | "account_auth" | null;
+  redeem_secret_hash?: string | null;
+  ticket_sealed?: string | null;
+  is_new_account?: number | null;
+  signup_meta_json?: string | null;
 };
 
 async function handleSignInRead(rt: GithubAppRuntime, userId: string, id: string, now: number): Promise<Response> {
@@ -424,7 +448,7 @@ async function handleSignInRead(rt: GithubAppRuntime, userId: string, id: string
   else status = "pending";
   const response: GithubAppSignInReadResponse = {
     status,
-    resultCode: row.result_code,
+    resultCode: row.result_code === "no_verified_email" ? "error" : row.result_code,
     githubLogin: row.github_login,
     setupAction: row.setup_action,
     connectMode: row.connect_mode,
@@ -453,12 +477,14 @@ function clientReturn(
   status: GithubAppClientReturnStatus,
   setup: GithubAppSetupAction | null = row.setup_action,
 ): string | null {
+  const isAccountAuth = row.flow_kind === "account_auth";
   if (row.client_kind === "ios") {
-    return `${iosSchemeOf(row)}://github/connected?signIn=${encodeURIComponent(row.id)}&status=${status}${setup ? `&setup=${setup}` : ""}`;
+    const path = isAccountAuth ? "github/auth" : "github/connected";
+    return `${iosSchemeOf(row)}://${path}?signIn=${encodeURIComponent(row.id)}&status=${status}${setup ? `&setup=${setup}` : ""}`;
   }
   if (row.client_kind === "web" && row.return_to) {
     const url = new URL(row.return_to);
-    url.searchParams.set("githubSignIn", row.id);
+    url.searchParams.set(isAccountAuth ? "githubAuth" : "githubSignIn", row.id);
     url.searchParams.set("status", status);
     if (setup) url.searchParams.set("setup", setup);
     return url.toString();
@@ -474,9 +500,14 @@ function returnTarget(row: SignInRow): string | null {
 }
 
 /** Ends a sign-in that did not save a grant, and drops the tokens it held. */
-async function finishSignIn(rt: GithubAppRuntime, row: SignInRow, status: "failed" | "expired", resultCode: "denied" | "error" | "requested" | null): Promise<void> {
+async function finishSignIn(
+  rt: GithubAppRuntime,
+  row: SignInRow,
+  status: "failed" | "expired",
+  resultCode: "denied" | "error" | "requested" | "no_verified_email" | null,
+): Promise<void> {
   await rt.db.prepare(`
-    update github_app_sign_ins set status = ?, result_code = ?, tokens_sealed = null, confirm_hash = null
+    update github_app_sign_ins set status = ?, result_code = ?, tokens_sealed = null, confirm_hash = null, ticket_sealed = null
     where id = ? and status in ('pending', 'exchanging', 'confirming')
   `).bind(status, resultCode, row.id).run();
 }
@@ -661,6 +692,11 @@ async function handleCallback(request: Request, env: GithubAppEnv, url: URL, wai
   await recordGithubAccountCreated(rt.db, user.user, Date.now()).catch((error: unknown) => {
     logGithubApp({ event: "github_app.account_age_save_failed", userId: row.user_id, message: error instanceof Error ? error.message : "unknown" });
   });
+
+  if (row.flow_kind === "account_auth") {
+    return finishAccountAuthCallback(env, rt, row, user.user, exchanged.tokens, waitUntil);
+  }
+
   const confirm = randomBase64Url(32);
   // Held sealed on the row before anything else is asked, so a request that dies leaves the token to the hourly sweep.
   const held = await rt.db.prepare(`
@@ -972,4 +1008,284 @@ async function handleRetire(request: Request, rt: GithubAppRuntime, userId: stri
   if (!(await deleteToken(rt.config, accessToken))) return githubUnavailable(60);
   logGithubApp({ event: "github_app.retired", userId });
   return new Response(null, { status: 204, headers: { "cache-control": "no-store" } });
+}
+
+// ---------------------------------------------------------------------------
+// One-step GitHub account sign-in (Install & Authorize -> Clerk ticket)
+
+const REDEEM_SECRET_SHAPE = /^[A-Za-z0-9_-]{32,128}$/;
+
+async function authRateKey(request: Request): Promise<string> {
+  const ip = request.headers.get("cf-connecting-ip")?.trim()
+    || request.headers.get("x-forwarded-for")?.split(",")[0]?.trim()
+    || "unknown";
+  return `ip:${(await sha256Hex(ip)).slice(0, 32)}`;
+}
+
+async function handleAccountAuthStart(
+  request: Request,
+  env: GithubAppEnv,
+  rt: GithubAppRuntime,
+  now: number,
+  waitUntil?: WaitUntil,
+): Promise<Response> {
+  const body = await readBody(request);
+  if (body === "too_large") return fail("too_large", "That request is too large.", 413);
+  if (!body) return badRequest(UNREADABLE_REQUEST_MESSAGE);
+  const client = typeof body.client === "string" && CLIENT_KINDS.has(body.client as GithubAppClientKind)
+    ? body.client as GithubAppClientKind
+    : null;
+  if (!client) return badRequest("Say which DAEX app is signing in: desktop, web, ios or cli.");
+
+  let returnTo: string | null = null;
+  if (client === "web") {
+    const parsed = parseReturnTo(body.returnTo, trustedWebClientOrigins(env));
+    if (parsed === false) return badRequest("The return address must be a page of the DAEX web app.");
+    returnTo = parsed;
+  }
+  if (client === "ios") {
+    if (body.clientScheme !== undefined && body.clientScheme !== null && !isIosClientScheme(body.clientScheme)) {
+      return badRequest("The client scheme must be ade or ade-beta.");
+    }
+    returnTo = body.clientScheme === "ade-beta" ? "ade-beta" : null;
+  }
+
+  const requested = body.mode === undefined || body.mode === null
+    ? "install"
+    : body.mode === "install" || body.mode === "authorize" ? body.mode : null;
+  if (!requested) return badRequest("The mode must be install or authorize.");
+
+  const wait = await overLimit(rt.db, await authRateKey(request), "auth_start", GITHUB_APP_AUTH_START_LIMIT_PER_10_MIN, 10 * 60_000, now);
+  if (wait) return rateLimited(wait);
+
+  const installCallback = installCallbackOrigin(env);
+  const connectMode: GithubAppConnectMode = !installCallback || requested === "authorize"
+    ? "oauth_reauth"
+    : "install_and_auth";
+
+  const id = `gs_${randomHex(16)}`;
+  const placeholderUserId = `anon:${id}`;
+  const state = randomBase64Url(32);
+  const verifier = randomBase64Url(32);
+  const redeemSecret = randomBase64Url(32);
+  const signupMeta = sanitizeSignupMeta(body.signupOrigin);
+  const redirectUri = `${connectMode === "install_and_auth" && installCallback ? installCallback : new URL(request.url).origin}${GITHUB_APP_PATHS.callback}`;
+  const expiresAt = now + GITHUB_APP_SIGN_IN_TTL_MS;
+
+  await rt.db.prepare(`
+    insert into github_app_sign_ins (
+      id, state_hash, user_id, code_verifier_sealed, client_kind, return_to, redirect_uri,
+      status, created_at, expires_at, connect_mode, flow_kind, redeem_secret_hash, signup_meta_json
+    )
+    values (?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, 'account_auth', ?, ?)
+  `).bind(
+    id,
+    await sha256Hex(state),
+    placeholderUserId,
+    await seal(rt.key, verifier, signInAad(id, placeholderUserId)),
+    client,
+    returnTo,
+    redirectUri,
+    now,
+    expiresAt,
+    connectMode,
+    await sha256Hex(redeemSecret),
+    signupMeta ? JSON.stringify(signupMeta) : null,
+  ).run();
+
+  let authorize: URL;
+  if (connectMode === "install_and_auth") {
+    authorize = new URL(`${rt.config.webBase}${GITHUB_APP_INSTALL_PATH}`);
+    authorize.searchParams.set("state", state);
+  } else {
+    authorize = new URL(`${rt.config.webBase}/login/oauth/authorize`);
+    authorize.searchParams.set("client_id", rt.config.clientId);
+    authorize.searchParams.set("redirect_uri", redirectUri);
+    authorize.searchParams.set("state", state);
+    authorize.searchParams.set("code_challenge", await sha256Base64Url(verifier));
+    authorize.searchParams.set("code_challenge_method", "S256");
+  }
+
+  logGithubApp({ event: "github_app.account_auth_started", userId: placeholderUserId, client, connectMode, requested });
+  captureGithubAppConnect(env, waitUntil, placeholderUserId, { step: "started", client, connectMode }, id, now);
+  const response: GithubAppAccountAuthStartResponse = {
+    signInId: id,
+    authorizeUrl: authorize.toString(),
+    redeemSecret,
+    expiresAt,
+    connectMode,
+  };
+  return json(response, 201);
+}
+
+async function finishAccountAuthCallback(
+  env: GithubAppEnv,
+  rt: GithubAppRuntime,
+  row: SignInRow,
+  user: GithubUser,
+  tokens: GithubTokens,
+  waitUntil?: WaitUntil,
+): Promise<Response> {
+  const dropToken = async () => {
+    const dropped = deleteToken(rt.config, tokens.accessToken);
+    if (waitUntil) waitUntil(dropped); else await dropped;
+  };
+
+  let emailsRead = await readGithubVerifiedEmails(rt.config, tokens.accessToken);
+  if (!emailsRead.ok && emailsRead.kind === "transient") {
+    await pause(EXCHANGE_RETRY_DELAY_MS);
+    emailsRead = await readGithubVerifiedEmails(rt.config, tokens.accessToken);
+  }
+  const verifiedEmails = emailsRead.ok ? emailsRead.emails : [];
+
+  let signupMeta: GithubAppSignupMeta | null = null;
+  if (row.signup_meta_json) {
+    try {
+      signupMeta = sanitizeSignupMeta(JSON.parse(row.signup_meta_json));
+    } catch {
+      signupMeta = null;
+    }
+  }
+
+  const resolved = await resolveOrCreateClerkUserForGithub(env, rt.db, user, verifiedEmails, signupMeta);
+  if (!resolved.ok) {
+    await dropToken();
+    const code = resolved.kind === "no_verified_email" ? "no_verified_email" : "error";
+    await finishSignIn(rt, row, "failed", code);
+    logGithubApp({
+      event: "github_app.account_auth_failed",
+      userId: row.user_id,
+      client: row.client_kind,
+      kind: resolved.kind,
+      connectMode: row.connect_mode,
+    });
+    return failureResponse(row, resolved.kind === "transient" ? "github_busy" : "error");
+  }
+
+  const { userId, isNewAccount } = resolved;
+  const { saved, previous } = await saveGrant(rt, userId, user, tokens, "web_flow", Date.now());
+  if (!saved) {
+    await dropToken();
+    await finishSignIn(rt, row, "failed", "error");
+    return failureResponse(row, "error");
+  }
+  if (previous) {
+    const cleanup = deletePreviousToken(rt, previous, saved.access_token_sha256);
+    if (waitUntil) waitUntil(cleanup); else await cleanup;
+  }
+
+  const ticket = await mintClerkSignInTicket(env, userId);
+  if (!ticket) {
+    await finishSignIn(rt, row, "failed", "error");
+    logGithubApp({ event: "github_app.account_auth_failed", userId, client: row.client_kind, kind: "ticket_failed", connectMode: row.connect_mode });
+    return failureResponse(row, "error");
+  }
+
+  const sealedTicket = await seal(rt.key, ticket, signInTicketAad(row.id));
+  const ticketExpiresAt = Date.now() + GITHUB_APP_AUTH_TICKET_TTL_SEC * 1000;
+  await rt.db.prepare(`
+    update github_app_sign_ins
+    set status = 'done', result_code = 'ok', user_id = ?, github_login = ?, github_user_id = ?,
+        tokens_sealed = null, ticket_sealed = ?, is_new_account = ?, expires_at = ?
+    where id = ? and status = 'exchanging'
+  `).bind(userId, user.login, user.id, sealedTicket, isNewAccount ? 1 : 0, ticketExpiresAt, row.id).run();
+
+  logGithubApp({
+    event: "github_app.account_auth_completed",
+    userId,
+    client: row.client_kind,
+    connectMode: row.connect_mode,
+    setupAction: row.setup_action ?? undefined,
+    isNewAccount,
+  });
+  captureGithubAppConnect(env, waitUntil, userId, {
+    step: "connected",
+    client: row.client_kind,
+    connectMode: row.connect_mode,
+    setupAction: row.setup_action,
+  }, row.id, Date.now());
+
+  const location = clientReturn(row, "ok");
+  if (location) return redirect(location, 302);
+  return connectedPage({ githubLogin: user.login, adeAccount: null }, null, row.setup_action === "request");
+}
+
+async function handleAccountAuthRedeem(request: Request, rt: GithubAppRuntime, now: number): Promise<Response> {
+  const body = await readBody(request);
+  if (body === "too_large") return fail("too_large", "That request is too large.", 413);
+  if (!body) return badRequest(UNREADABLE_REQUEST_MESSAGE);
+  const id = typeof body.signInId === "string" ? body.signInId : "";
+  const redeemSecret = typeof body.redeemSecret === "string" ? body.redeemSecret : "";
+  if (!GITHUB_APP_SIGN_IN_ID_PATTERN.test(id) || !REDEEM_SECRET_SHAPE.test(redeemSecret)) {
+    return notFound();
+  }
+  const row = await rt.db.prepare("select * from github_app_sign_ins where id = ? and flow_kind = 'account_auth'")
+    .bind(id).first<SignInRow>();
+  if (!row?.redeem_secret_hash || !constantTimeEqual(await sha256Hex(redeemSecret), row.redeem_secret_hash)) {
+    return notFound();
+  }
+  if (row.status === "pending" || row.status === "exchanging") {
+    if (row.expires_at <= now) {
+      await finishSignIn(rt, row, "expired", null);
+      const expired: GithubAppAccountAuthRedeemResponse = {
+        status: "expired", resultCode: null, setupAction: row.setup_action, connectMode: row.connect_mode,
+      };
+      return json(expired);
+    }
+    const pending: GithubAppAccountAuthRedeemResponse = {
+      status: "pending", resultCode: null, setupAction: row.setup_action, connectMode: row.connect_mode,
+    };
+    return json(pending);
+  }
+  if (row.status === "failed" || row.status === "expired") {
+    const ended: GithubAppAccountAuthRedeemResponse = {
+      status: row.status,
+      resultCode: row.result_code,
+      githubLogin: row.github_login,
+      setupAction: row.setup_action,
+      connectMode: row.connect_mode,
+    };
+    return json(ended);
+  }
+  if (!row.ticket_sealed || row.expires_at <= now) {
+    const expired: GithubAppAccountAuthRedeemResponse = {
+      status: "expired",
+      resultCode: null,
+      githubLogin: row.github_login,
+      setupAction: row.setup_action,
+      connectMode: row.connect_mode,
+    };
+    return json(expired);
+  }
+
+  // Strictly single-use: clear the sealed ticket atomically before returning it.
+  const consumed = await rt.db.prepare(
+    "update github_app_sign_ins set ticket_sealed = null where id = ? and ticket_sealed is not null",
+  ).bind(row.id).run();
+  if ((consumed.meta?.changes ?? 0) !== 1) {
+    const spent: GithubAppAccountAuthRedeemResponse = {
+      status: "expired", resultCode: null, githubLogin: row.github_login, setupAction: row.setup_action, connectMode: row.connect_mode,
+    };
+    return json(spent);
+  }
+
+  let ticket: string;
+  try {
+    ticket = await unseal(rt.key, row.ticket_sealed, signInTicketAad(row.id));
+  } catch {
+    const err: GithubAppAccountAuthRedeemResponse = {
+      status: "failed", resultCode: "error", setupAction: row.setup_action, connectMode: row.connect_mode,
+    };
+    return json(err);
+  }
+  const done: GithubAppAccountAuthRedeemResponse = {
+    status: "done",
+    resultCode: "ok",
+    ticket,
+    githubLogin: row.github_login,
+    isNewAccount: row.is_new_account === 1,
+    setupAction: row.setup_action,
+    connectMode: row.connect_mode,
+  };
+  return json(done);
 }

@@ -980,7 +980,7 @@ final class CloudSponsoredStore: ObservableObject {
     refreshTracking()
   }
 
-  private func refreshTracking() {
+  func refreshTracking() {
     let now = CloudSponsoredTracking.status
     if tracking != now { tracking = now }
   }
