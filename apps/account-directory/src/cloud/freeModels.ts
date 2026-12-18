@@ -615,7 +615,7 @@ async function handleChat(request: Request, env: GravityEnv, userId: string, now
     // more, under every account's minute at Gravity as any call.
     if (upstream.status === 403) {
       refused = await readRefusal(upstream);
-      const watcher = { ip: viewer.ip, ua: viewer.ua, os: viewer.os, tracking: viewer.tracking };
+      const watcher = { ip: viewer.ip, ua: viewer.ua, os: viewer.os, tracking: viewer.tracking, country: viewer.country };
       // The minute first: with no room for the second call, no card request goes for it either.
       if (isUncovered(refused)) minuteFull = !(await takeRequest(env, ALL, "free_models_all", now));
       if (isUncovered(refused) && !minuteFull && (await coverCall(env, { userId, chatId, watcher, emailHash, text: lastUserText(body.messages), live: inference.live, settings }, now, waitUntil))) {

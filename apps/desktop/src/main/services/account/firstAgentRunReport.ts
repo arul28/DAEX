@@ -8,6 +8,13 @@ const RETRY_AFTER_MS = 10 * 60_000;
 /** The account service, as `cloudAccess` takes it (no import across the app boundary). */
 type Account = Parameters<typeof accountTokenWithin>[0];
 
+class AccountChangedError extends Error {}
+
+function signedInAs(account: Account): string | null {
+  const status = account.getStatus();
+  return status?.signedIn ? status.userId : null;
+}
+
 /** Process-wide: a host builds a reporter per project, and the report is per account. */
 const state = { reported: new Set<string>(), inFlight: false, retryAt: 0, unsupported: false };
 
@@ -38,10 +45,17 @@ export function createFirstAgentRunReporter(deps: {
       await createCloudApiClient({
         baseUrl,
         timeoutMs: ACCOUNT_REQUEST_TIMEOUT_MS,
-        accessToken: (options) => accountTokenWithin(account, DESKTOP_CLOUD_TOKEN_WAIT_MS, options),
+        accessToken: async (options) => {
+          const token = await accountTokenWithin(account, DESKTOP_CLOUD_TOKEN_WAIT_MS, options);
+          // A token refresh that waited through a sign-in to another account returns that account's token.
+          if (signedInAs(account) !== userId) throw new AccountChangedError();
+          return token;
+        },
       }).reportFirstAgentRun();
       state.reported.add(userId);
     } catch (error) {
+      // Another account signed in meanwhile: nothing was sent for it, and the first stays unreported for a later turn.
+      if (error instanceof AccountChangedError) return;
       if (error instanceof CloudApiError && error.status === 404) state.unsupported = true;
       else state.retryAt = now() + RETRY_AFTER_MS;
       deps.logger?.info("account.first_agent_run_report_failed", {
@@ -59,8 +73,7 @@ export function createFirstAgentRunReporter(deps: {
     try {
       if (!deps.analyticsEnabled()) return;
       const account = deps.account();
-      const status = account?.getStatus();
-      const userId = status?.signedIn ? status.userId : null;
+      const userId = account ? signedInAs(account) : null;
       if (!account || !userId || state.reported.has(userId)) return;
       const baseUrl = deps.baseUrl();
       if (!baseUrl) return;

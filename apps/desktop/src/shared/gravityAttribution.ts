@@ -150,7 +150,23 @@ export function sanitizeGravityAttribution(value: unknown, nowMs: number): Gravi
   if (context) out.clientContext = context;
   const landingUrl = cleanLandingUrl(source.landingUrl);
   if (landingUrl) out.landingUrl = landingUrl;
-  return out;
+  return fitWithinWireLimit(out);
+}
+
+/**
+ * Every reader refuses a `?daex_gr=` value over `GRAVITY_ATTRIBUTION_MAX_ENCODED`,
+ * so an attribution that would encode longer sheds its optional fields, the
+ * least useful first; a click that is too long on its own is no click.
+ */
+function fitWithinWireLimit(attribution: GravityAttribution): GravityAttribution | null {
+  const fits = (value: GravityAttribution) => encodeGravityAttribution(value).length <= GRAVITY_ATTRIBUTION_MAX_ENCODED;
+  let out = attribution;
+  for (const field of ["clientContext", "landingUrl", "sessionId", "visitorId"] as const) {
+    if (fits(out)) return out;
+    const { [field]: _dropped, ...rest } = out;
+    out = rest;
+  }
+  return fits(out) ? out : null;
 }
 
 function base64UrlEncode(text: string): string {

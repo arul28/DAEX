@@ -1185,10 +1185,11 @@ async function handleAd(request: Request, env: GravityEnv, userId: string, now: 
     const stoppedStatus = await stoppedTurnCheck(env, userId, chatId, turnId, targets, now);
     if (stoppedStatus !== "ok") {
       // The app shows the notice under a short stopped turn too: the server records it as shown, so the next
-      // reply's request is a normal one. It is no proof of use, and nothing goes to Gravity.
+      // reply's request is a normal one. It is no proof of use, and nothing goes to Gravity. A stop upload not
+      // recorded yet stays `unavailable` (the app asks again, and then a turn that ran long enough is proof).
       if (deliversNotice && !isPrefetch) {
         await markNoticeShown(env, userId, now);
-        return none("notice");
+        if (stoppedStatus !== "unavailable") return none("notice");
       }
       return none(stoppedStatus);
     }
@@ -1779,7 +1780,7 @@ async function askGravity(env: GravityEnv, request: Request, ask: GravityAsk, no
 const FREE_MODEL_COVER_DAILY: DailyRequest = { kind: "fm_cover_request", limit: ACCOUNT_DAILY_FREE_MODEL_ADS / 2 };
 
 /** The person watching a DAEX Free Models chat, as `/cloud/free-models/seen` (or a launch) last recorded them. */
-type FreeModelWatcher = { ip: string; ua: string | null; os: string | null; tracking: string | null };
+type FreeModelWatcher = { ip: string; ua: string | null; os: string | null; tracking: string | null; country: string | null };
 
 /**
  * A user agent Gravity may see for the watcher: a browser's, or a DAEX app's. A launch's stand-in record
@@ -1850,8 +1851,8 @@ export async function askFreeModelCoverage(
       freeModel: true,
       usage: null,
       tags: gravityUserTags(await readPlanOf(env, userId), surface, true),
-      // The watcher's country is not known here: no privacy signal, as for any unknown country.
-      country: null,
+      // The country the watcher's device was last seen in: its privacy signal, as on the reply's own requests.
+      country: input.watcher.country,
       kind: "cover",
     }, now, waitUntil);
     // No targets kept with it: the reply that shows it backs what its own request verifies (`backCard`).

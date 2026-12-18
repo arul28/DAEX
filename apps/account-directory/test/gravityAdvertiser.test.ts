@@ -141,7 +141,7 @@ describe("Gravity advertiser conversions", () => {
     const stale = kept({ capturedAt: NOW - 31 * 24 * 3_600_000 });
     expect((await handleSignupAnalyticsRequest(delivery(signup(stale, { daex_gm: "1" })), env)).status).toBe(200);
     // Any other value is no mark.
-    expect((await handleSignupAnalyticsRequest(delivery({ ...signup(undefined, { daex_gm: "true" }), data: { ...signup().data, id: "user_other" } }, "msg_2"), env)).status).toBe(200);
+    expect((await handleSignupAnalyticsRequest(delivery((() => { const marked = signup(undefined, { daex_gm: "true" }); return { ...marked, data: { ...marked.data, id: "user_other" } }; })(), "msg_2"), env)).status).toBe(200);
 
     expect(sent).toHaveLength(1);
     const [event] = (sent[0] as { data: Array<Record<string, unknown>> }).data;
@@ -210,5 +210,33 @@ describe("Gravity advertiser conversions", () => {
     await deleteGravityAdvertiserAccount(env.DB, USER);
     expect(d1.rows("select user_id from ad_attributions")).toEqual([]);
     expect(d1.rows("select user_id from ad_conversion_outbox")).toEqual([]);
+  });
+  it("sends nothing Clerk has not confirmed is a real outside account, asks Clerk to redeliver a sign-up it could not save, and reports a purchase made before the sign-up arrived", async () => {
+    // Clerk down through the last try: given up, never sent unchecked.
+    const realFetch = globalThis.fetch;
+    vi.stubGlobal("fetch", vi.fn(async (url: string, init: RequestInit) => (
+      url.startsWith("https://api.clerk.com/v1/users/") ? new Response("down", { status: 503 }) : realFetch(url, init))));
+    await handleSignupAnalyticsRequest(delivery(signup(kept())), env);
+    for (let hours = 1; hours <= 41; hours += 1) await runGravityAdvertiserCron(env, NOW + hours * 3_600_000, NOW + hours * 3_600_000);
+    expect(sent).toHaveLength(0);
+    expect(String(d1.rows("select last_status from ad_conversion_outbox")[0]?.last_status)).toMatch(/^gave_up:/);
+    vi.stubGlobal("fetch", realFetch);
+
+    // A failed save answers 502, so Clerk delivers again; the redelivery reports it once.
+    d1.exec("delete from ad_attributions");
+    d1.exec("delete from ad_conversion_outbox");
+    d1.exec("alter table ad_conversion_outbox rename to outbox_away");
+    expect((await handleSignupAnalyticsRequest(delivery(signup(kept()), "msg_2"), env)).status).toBe(502);
+    d1.exec("alter table outbox_away rename to ad_conversion_outbox");
+    await handleSignupAnalyticsRequest(delivery(signup(kept()), "msg_3"), env);
+    await handleSignupAnalyticsRequest(delivery(signup(kept()), "msg_4"), env);
+    const names = () => sent.map((body) => (body.data as Array<Record<string, unknown>>)[0]?.event_name);
+    expect(names()).toEqual(["CompleteRegistration"]);
+
+    // The account already paid when its sign-up was kept: the cron reports the first paid plan.
+    d1.exec(`insert into cloud_accounts (user_id, plan, paid_plan, included_milli, period_start, period_end, created_at, updated_at) values (?, 'paid', 'pro', 0, ?, ?, ?, ?)`, USER, NOW, NOW + 30 * 86_400_000, NOW, NOW);
+    await runGravityAdvertiserCron(env, NOW + 60_000, NOW + 60_000);
+    await runGravityAdvertiserCron(env, NOW + 120_000, NOW + 120_000);
+    expect(names()).toEqual(["CompleteRegistration", "Subscribe"]);
   });
 });

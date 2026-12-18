@@ -28,10 +28,12 @@ import { decorateWebClientLink } from "../lib/signupSource";
 import {
   captureGravityClickFromUrl,
   decorateWebClientLinkWithGravity,
-  forgetGravityAttribution,
   loadGravityPixel,
   refreshGravityAttributionSoon,
   resolveGravityRegion,
+  resumeGravityMeasurement,
+  stopGravityMeasurement,
+  syncGravityMeasurementChoice,
 } from "../lib/gravityPixel";
 
 /** Session replay starts once the page is idle, so the SDK never competes with first paint. */
@@ -53,6 +55,7 @@ export function MarketingAnalyticsBridge() {
     // Gravity ad measurement (`gravityPixel.ts`), once the visitor's region is known: the click on the
     // landing URL first (read now, before any navigation changes it), then the Pixel.
     const landing = { search: window.location.search, pathname: window.location.pathname };
+    syncGravityMeasurementChoice();
     let gravityStopped = false;
     let cancelGravityRefresh = () => {};
     void resolveGravityRegion().then(() => {
@@ -66,8 +69,10 @@ export function MarketingAnalyticsBridge() {
     const cancelReplayStart = whenIdle(syncMarketingReplay, isMarketingVisitorVerified() ? 500 : 5_000);
     const offPreference = onMarketingAnalyticsPreferenceChange((enabled) => {
       syncMarketingReplay();
-      if (enabled) loadGravityPixel();
-      else forgetGravityAttribution();
+      if (enabled) {
+        resumeGravityMeasurement();
+        loadGravityPixel();
+      } else stopGravityMeasurement();
     });
     // Replay waits for a person (link scanners load pages too), then starts.
     const offVerified = onMarketingVisitorVerified(syncMarketingReplay);
@@ -103,6 +108,19 @@ export function MarketingAnalyticsBridge() {
       window.removeEventListener("unhandledrejection", onUnhandledRejection);
     };
   }, []);
+
+  // A visit that starts on a link page (no Pixel there) and moves on inside the site gets the Pixel
+  // on the first page that allows it. `loadGravityPixel` checks the page, the person's choice and
+  // the region, and loads once.
+  useEffect(() => {
+    let stale = false;
+    void resolveGravityRegion().then(() => {
+      if (!stale) loadGravityPixel();
+    });
+    return () => {
+      stale = true;
+    };
+  }, [location.pathname]);
 
   // A layout effect, so /open and /pair are marked for text masking before the
   // recorder sees their content.

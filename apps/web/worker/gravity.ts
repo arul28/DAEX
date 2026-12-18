@@ -9,7 +9,8 @@
  * Pixel's own cookies (named `_gr…`) cross, either way. Redirects come back to
  * the browser instead of being followed, and nothing is cached. The
  * visitor's address goes as `X-Forwarded-For`, which Gravity uses to match
- * the visit to its ad click.
+ * the visit to its ad click. Nothing is forwarded for a browser that sends
+ * Global Privacy Control or carries the site's `daex_gr_off` cookie.
  */
 
 const GRAVITY_PROXY = "https://api.trygravity.com/proxy/";
@@ -25,7 +26,15 @@ function gravityCookies(cookieHeader: string | null): string | null {
   return kept.length > 0 ? kept.join("; ") : null;
 }
 
+/** Set by the site when the person turns analytics off (`GRAVITY_OFF_COOKIE` in `src/lib/gravityPixel.ts`). */
+const OFF_COOKIE = /(?:^|;\s*)daex_gr_off=1(?:;|$)/;
+
 export async function gravityPixelProxy(request: Request, url: URL): Promise<Response> {
+  // The person said no (analytics off on /privacy, or Global Privacy Control): a Pixel still
+  // running on an open page sends nothing more to Gravity.
+  if (request.headers.get("Sec-GPC") === "1" || OFF_COOKIE.test(request.headers.get("cookie") ?? "")) {
+    return new Response(null, { status: 204, headers: { "Cache-Control": "no-store" } });
+  }
   const rest = url.pathname.slice("/gr/".length);
   // No way back out of Gravity's proxy path (`/gr/../x` is already resolved by URL, encoded dots are not).
   if (/(^|\/)(\.|%2e){1,2}(\/|$)/i.test(rest)) return new Response("Not Found", { status: 404 });

@@ -30,10 +30,12 @@ import {
   decodeGravityAttribution,
   encodeGravityAttribution,
   GRAVITY_ATTRIBUTION_PARAM,
+  GRAVITY_CLICK_PARAMS,
   GRAVITY_MEASURE_PARAM,
   gravityClickFromSearch,
   sanitizeGravityAttribution,
   type GravityAttribution,
+  type GravityClick,
 } from "../../../desktop/src/shared/gravityAttribution";
 import { isMarketingAnalyticsEnabled } from "./marketingAnalyticsBrowser";
 
@@ -149,13 +151,51 @@ function writeStored(attribution: GravityAttribution): void {
   }
 }
 
-/** Deletes the kept click (analytics turned off). */
-export function forgetGravityAttribution(): void {
+/**
+ * While this cookie is set, this site's `/gr/` path (`worker/gravity.ts`)
+ * forwards nothing to Gravity. A Pixel already running on an open page keeps
+ * trying to send after the person turns analytics off, and Gravity offers no
+ * call to stop it; this is what makes the "no" hold at once, on every open tab.
+ */
+export const GRAVITY_OFF_COOKIE = "daex_gr_off";
+
+/**
+ * Website analytics turned off (or Global Privacy Control): deletes the kept
+ * click and stops the Pixel's sends. Also run at every page load, so an
+ * earlier "no" holds for a Pixel on a tab opened before it.
+ */
+export function stopGravityMeasurement(): void {
   try {
     window.localStorage.removeItem(GRAVITY_ATTRIBUTION_STORAGE_NAME);
   } catch {
     // Nothing kept.
   }
+  try {
+    document.cookie = `${GRAVITY_OFF_COOKIE}=1; Path=/; Max-Age=${400 * 24 * 60 * 60}; SameSite=Lax${window.location.protocol === "https:" ? "; Secure" : ""}`;
+  } catch {
+    // Cookies blocked: the Pixel's own cookies are blocked too.
+  }
+}
+
+/** Website analytics turned back on: `/gr/` forwards again. The Pixel still loads only where `loadGravityPixel` allows. */
+export function resumeGravityMeasurement(): void {
+  try {
+    document.cookie = `${GRAVITY_OFF_COOKIE}=; Path=/; Max-Age=0; SameSite=Lax${window.location.protocol === "https:" ? "; Secure" : ""}`;
+  } catch {
+    // Nothing set.
+  }
+}
+
+/** At page load: the cookie follows the person's current choice. */
+export function syncGravityMeasurementChoice(): void {
+  if (navigator.globalPrivacyControl === true || !isMarketingAnalyticsEnabled()) stopGravityMeasurement();
+  else if (document.cookie.split(";").some((part) => part.trim().startsWith(`${GRAVITY_OFF_COOKIE}=`))) resumeGravityMeasurement();
+}
+
+/** The same ad click: the same `grclid`, or, for a campaign-only click, every field the same. */
+function sameGravityClick(kept: GravityClick, incoming: GravityClick): boolean {
+  if (kept.grclid || incoming.grclid) return kept.grclid === incoming.grclid;
+  return GRAVITY_CLICK_PARAMS.every((key) => kept[key] === incoming[key]);
 }
 
 /**
@@ -170,7 +210,7 @@ export function captureGravityClickFromUrl(
   const click = gravityClickFromSearch(landing.search);
   if (!click) return;
   const existing = readStored(nowMs);
-  if (existing?.click.grclid && existing.click.grclid === click.grclid) return;
+  if (existing && sameGravityClick(existing.click, click)) return;
   const attribution = sanitizeGravityAttribution({
     click,
     capturedAt: nowMs,
@@ -181,12 +221,14 @@ export function captureGravityClickFromUrl(
 
 /**
  * Adds the Pixel's visitor and session ids and device context to the kept
- * click, and adopts the Pixel's own kept click (`_gr_click`, from an earlier
- * landing) when this module has none. `getCAPIData()` is null before the
- * Pixel loads and for a visitor it holds no consent for.
+ * click. Only a click this module kept counts: the Pixel's own copy carries no
+ * capture time, so adopting it could bring back a click older than 30 days.
+ * `getCAPIData()` is null before the Pixel loads and for a visitor it holds no
+ * consent for.
  */
 function refreshFromPixel(nowMs: number): GravityAttribution | null {
   const existing = readStored(nowMs);
+  if (!existing) return null;
   let data: GravityCapiData = null;
   try {
     data = window.gravityPixel?.getCAPIData?.() ?? null;
@@ -196,9 +238,9 @@ function refreshFromPixel(nowMs: number): GravityAttribution | null {
   if (!data || typeof data !== "object") return existing;
   const userData = data.user_data && typeof data.user_data === "object" ? data.user_data : {};
   const next = sanitizeGravityAttribution({
-    click: existing?.click ?? userData,
-    capturedAt: existing?.capturedAt ?? nowMs,
-    landingUrl: existing?.landingUrl ?? (typeof data.event_source_url === "string" ? data.event_source_url : undefined),
+    click: existing.click,
+    capturedAt: existing.capturedAt,
+    landingUrl: existing.landingUrl ?? (typeof data.event_source_url === "string" ? data.event_source_url : undefined),
     visitorId: userData.visitor_id,
     sessionId: userData.session_id,
     clientContext: data.client_context,
@@ -214,7 +256,7 @@ function refreshFromPixel(nowMs: number): GravityAttribution | null {
  * on one. The site has no link from a marketing page to them, so a Pixel
  * loaded elsewhere never follows into one.
  */
-const NO_PIXEL_PATH = /^\/(?:open|pair|invite|device|_og)(?:\/|$)/;
+const NO_PIXEL_PATH = /^\/(?:open|pair|invite|device|_og)(?:\/|$)/i;
 
 /** Loads the Pixel once, only while ad measurement is allowed and not on a link page. */
 export function loadGravityPixel(): void {
@@ -252,16 +294,22 @@ export function decorateWebClientLinkWithGravity(target: Element, webClientOrigi
   try {
     const url = new URL(anchor.href);
     if (url.origin !== new URL(webClientOrigin).origin) return;
-    // The person's own "no" here goes along, so the web app doesn't mark the sign-up for Gravity either.
+    // Decided afresh at every click: a link decorated earlier (opened in a new tab, say) must not
+    // keep a click after the person turns analytics off, nor keep their old "no" after they turn it on.
+    let measure: string | null = null;
+    let carried: string | null = null;
     if (navigator.globalPrivacyControl === true || !isMarketingAnalyticsEnabled()) {
-      url.searchParams.set(GRAVITY_MEASURE_PARAM, "0");
-      anchor.href = url.toString();
-      return;
+      // The person's own "no" here goes along, so the web app doesn't mark the sign-up for Gravity either.
+      measure = "0";
+    } else if (gravityMeasurementAllowed()) {
+      const attribution = refreshFromPixel(nowMs);
+      carried = attribution ? encodeGravityAttribution(attribution) : null;
     }
-    if (!gravityMeasurementAllowed()) return;
-    const attribution = refreshFromPixel(nowMs);
-    if (!attribution) return;
-    url.searchParams.set(GRAVITY_ATTRIBUTION_PARAM, encodeGravityAttribution(attribution));
+    if (url.searchParams.get(GRAVITY_MEASURE_PARAM) === measure && url.searchParams.get(GRAVITY_ATTRIBUTION_PARAM) === carried) return;
+    if (measure === null) url.searchParams.delete(GRAVITY_MEASURE_PARAM);
+    else url.searchParams.set(GRAVITY_MEASURE_PARAM, measure);
+    if (carried === null) url.searchParams.delete(GRAVITY_ATTRIBUTION_PARAM);
+    else url.searchParams.set(GRAVITY_ATTRIBUTION_PARAM, carried);
     anchor.href = url.toString();
   } catch {
     // The link goes as it was.

@@ -56,7 +56,8 @@ import { CLOUD_PATHS } from "./contract";
 import { fail } from "./http";
 import type { CloudWaitUntil } from "./analytics";
 import { lookupClerkUser, type CloudEmailEnv } from "./email";
-import { logCloud, reportCloudFailure } from "./store";
+import { CLOUD_PLANS } from "./plans";
+import { logCloud, paidPlanOf, reportCloudFailure, type AccountRow } from "./store";
 
 export type GravityAdvertiserEnv = Pick<CloudEmailEnv, "CLERK_SECRET_KEY"> & {
   DB: D1Database;
@@ -189,19 +190,19 @@ export async function recordGravitySignupAttribution(
 /**
  * Keeps a sign-up with no ad click that the web app marked for Gravity
  * (`unsafe_metadata.daex_gm`), so its conversions are reported without click
- * parameters. A click kept first stays. Answers whether it is kept.
+ * parameters. A row kept first (a click, or an earlier delivery of this
+ * sign-up) stays, and the caller still reports: the outbox key makes a
+ * repeated report a no-op, so a redelivery recovers a report that failed.
  */
 export async function recordGravityOrganicSignup(
   env: Pick<GravityAdvertiserEnv, "DB">,
   args: { userId: string; signupIp: string | null; signupUserAgent: string | null; signedUpAtMs: number },
-): Promise<boolean> {
+): Promise<void> {
   const inserted = await env.DB.prepare(`
     insert or ignore into ad_attributions (user_id, click_json, organic, signup_ip, signup_user_agent, captured_at, created_at)
     values (?, '{}', 1, ?, ?, ?, ?)
   `).bind(args.userId, args.signupIp, args.signupUserAgent, args.signedUpAtMs, args.signedUpAtMs).run();
-  if (!inserted.meta?.changes) return false;
-  logCloud("cloud.gravity_advertiser.organic_kept", {});
-  return true;
+  if (inserted.meta?.changes) logCloud("cloud.gravity_advertiser.organic_kept", {});
 }
 
 /** Turning ads off is the account's "sale/sharing" opt-out (privacy policy, Ads section): nothing more goes to Gravity. */
@@ -252,38 +253,55 @@ function userDataOf(attribution: GravityAttribution | null, signupIp: string | n
   };
 }
 
+type ConversionArgs = {
+  userId: string;
+  eventName: GravityConversionName;
+  /** Stable for this conversion: a retry or a second webhook must give the same one. No personal data. */
+  eventKey: string;
+  eventTimeMs: number;
+  value?: number;
+  currency?: string;
+  contentName?: string;
+};
+
 /**
  * Reports one conversion of an account that arrived from a Gravity ad or was
- * marked for Gravity at sign-up; does nothing for any other account. Never throws: a failure is reported, and the
- * caller (a webhook, a billing change) goes on.
+ * marked for Gravity at sign-up; does nothing for any other account. Never
+ * throws: a failure is reported, and the caller (a billing change) goes on.
+ * A first paid plan lost that way is queued again by the cron
+ * (`queueMissedFirstPaidPlans`).
  */
 export async function reportGravityConversion(
   env: GravityAdvertiserEnv,
   waitUntil: CloudWaitUntil,
-  args: {
-    userId: string;
-    eventName: GravityConversionName;
-    /** Stable for this conversion: a retry or a second webhook must give the same one. No personal data. */
-    eventKey: string;
-    eventTimeMs: number;
-    value?: number;
-    currency?: string;
-    contentName?: string;
-  },
+  args: ConversionArgs,
   nowMs = Date.now(),
 ): Promise<void> {
   try {
+    await queueGravityConversion(env, waitUntil, args, nowMs);
+  } catch (error) {
+    reportCloudFailure("cloud.gravity_advertiser.report_failed", { event: args.eventName, message: error instanceof Error ? error.message : "unknown" });
+  }
+}
+
+/**
+ * `reportGravityConversion`, but a failure to save the event throws, so a
+ * caller that can be asked again (the sign-up webhook, the first agent run)
+ * answers with a retryable error instead of losing the report.
+ */
+export async function queueGravityConversion(
+  env: GravityAdvertiserEnv,
+  waitUntil: CloudWaitUntil,
+  args: ConversionArgs,
+  nowMs = Date.now(),
+): Promise<void> {
+  {
     const found = await readAttribution(env, args.userId, args.eventTimeMs);
     if (!found) return;
     if (await optedOut(env, args.userId)) return;
     // Only the first paid plan counts (a cancel and a new plan later is not a
     // new customer), and only the first agent run (every computer reports it).
     const firstColumn = args.eventName === "Subscribe" ? "subscribed_at" : args.eventName === "FirstAgentRun" ? "first_agent_run_at" : null;
-    if (firstColumn) {
-      const first = await env.DB.prepare(`update ad_attributions set ${firstColumn} = ? where user_id = ? and ${firstColumn} is null`)
-        .bind(nowMs, args.userId).run();
-      if (!first.meta?.changes) return;
-    }
     const conversion = CONVERSIONS[args.eventName];
     const externalId = await gravityExternalId(args.userId);
     const eventId = `${conversion.idPrefix}-${(await sha256Hex(`daex-gravity-event-v1:${args.userId}:${args.eventKey}`)).slice(0, 40)}`;
@@ -308,11 +326,24 @@ export async function reportGravityConversion(
         : {}),
     };
     const eventKey = `${args.eventName}:${eventId}`;
-    const inserted = await env.DB.prepare(`
+    // The event is saved only while the account's attribution still exists (an
+    // erasure that ran since the read above wins), and a first-only event's
+    // claim and its event commit together: one D1 batch is one transaction, so
+    // a failed insert leaves the claim unmade and a retry can still report.
+    // The insert runs first, only while the claim is still open; the claim follows in the same batch.
+    const insert = env.DB.prepare(`
       insert or ignore into ad_conversion_outbox (event_key, user_id, event_json, created_at, attempts, next_attempt_at)
-      values (?, ?, ?, ?, 0, ?)
-    `).bind(eventKey, args.userId, JSON.stringify(event), nowMs, nowMs).run();
-    if (!inserted.meta?.changes) return;
+      select ?, ?, ?, ?, 0, ? where exists (
+        select 1 from ad_attributions where user_id = ?${firstColumn ? ` and ${firstColumn} is null` : ""}
+      )
+    `).bind(eventKey, args.userId, JSON.stringify(event), nowMs, nowMs, args.userId);
+    const results = firstColumn
+      ? await env.DB.batch([
+        insert,
+        env.DB.prepare(`update ad_attributions set ${firstColumn} = ? where user_id = ? and ${firstColumn} is null`).bind(nowMs, args.userId),
+      ])
+      : [await insert.run()];
+    if (!results[0]?.meta?.changes) return;
     logCloud("cloud.gravity_advertiser.conversion_queued", { event: args.eventName, organic: found.attribution === null });
     if (!gravityAdvertiserSending(env)) return;
     const row: OutboxRow = { event_key: eventKey, user_id: args.userId, event_json: JSON.stringify(event), created_at: nowMs, attempts: 0, next_attempt_at: nowMs };
@@ -321,8 +352,6 @@ export async function reportGravityConversion(
     });
     if (waitUntil) waitUntil(send);
     else await send;
-  } catch (error) {
-    reportCloudFailure("cloud.gravity_advertiser.report_failed", { event: args.eventName, message: error instanceof Error ? error.message : "unknown" });
   }
 }
 
@@ -362,12 +391,20 @@ async function sendRow(env: GravityAdvertiserEnv, row: OutboxRow, nowMs: number)
   if (await optedOut(env, row.user_id)) return finish(env, row, nowMs, "opted_out", false);
   const code = testCode(env);
   const lookup = await lookupClerkUser(env, row.user_id).catch(() => ({ kind: "unavailable" as const }));
-  if (lookup.kind === "missing") return finish(env, row, nowMs, "account_gone", false);
-  if (lookup.kind === "found" && lookup.user.internal && !code) return finish(env, row, nowMs, "internal", false);
-  // Clerk unreachable: try again, since the email is Gravity's strongest match key. The last try goes without it.
-  const lastTry = RETRY_DELAYS_MS[row.attempts] === undefined || nowMs - row.created_at >= SEND_GIVE_UP_AGE_MS - SEND_LEASE_MS;
-  if (lookup.kind === "unavailable" && !lastTry) return retryLater(env, row, nowMs, "clerk_unavailable", 0);
-  const email = lookup.kind === "found" ? lookup.user.email : null;
+  if (lookup.kind === "missing") {
+    // A sign-up webhook delivered again after the account was deleted can have
+    // kept its click and IP again: nothing of the account stays.
+    await deleteGravityAdvertiserAccount(env.DB, row.user_id);
+    return;
+  }
+  // Nothing goes out without Clerk confirming the account is a real, outside
+  // one: an unreachable or unconfigured Clerk waits for the next try, and
+  // past the last one the event is given up, never sent unchecked.
+  if (lookup.kind !== "found") return retryLater(env, row, nowMs, lookup.kind === "unavailable" ? "clerk_unavailable" : "clerk_not_configured", 0);
+  if (lookup.user.internal && !code) return finish(env, row, nowMs, "internal", false);
+  // Ads turned off while Clerk answered: still nothing goes out.
+  if (await optedOut(env, row.user_id)) return finish(env, row, nowMs, "opted_out", false);
+  const email = lookup.user.email;
 
   const stored = JSON.parse(row.event_json) as StoredEvent;
   const event = { ...stored, user_data: { ...stored.user_data, ...(email ? { em: [email] } : {}) } };
@@ -425,11 +462,38 @@ export async function runGravityAdvertiserCron(env: GravityAdvertiserEnv, schedu
       await sendRow(env, row, nowMs);
     }
   }
+  await queueMissedFirstPaidPlans(env, nowMs);
   if (new Date(scheduledTime).getUTCMinutes() !== 29) return;
   await env.DB.prepare(`delete from ad_attributions where user_id in (select user_id from ad_attributions where captured_at < ? limit ${PRUNE_ROWS_PER_TICK})`)
     .bind(nowMs - GRAVITY_ATTRIBUTION_MAX_AGE_MS).run();
   await env.DB.prepare(`delete from ad_conversion_outbox where event_key in (select event_key from ad_conversion_outbox where created_at < ? limit ${PRUNE_ROWS_PER_TICK})`)
     .bind(nowMs - OUTBOX_KEEP_MS).run();
+}
+
+/**
+ * A paid account whose first paid plan was never reported: its sign-up
+ * webhook arrived after the purchase (so billing found no attribution), or
+ * billing's report failed after the plan changed (a Checkout retry then sees
+ * a paid account). One small indexed read per tick; the stable event key
+ * makes a race with billing's own report a no-op.
+ */
+async function queueMissedFirstPaidPlans(env: GravityAdvertiserEnv, nowMs: number): Promise<void> {
+  const missed = (await env.DB.prepare(`
+    select a.user_id, c.paid_plan from ad_attributions a join cloud_accounts c on c.user_id = a.user_id
+    where a.subscribed_at is null and a.captured_at >= ? and c.plan = 'paid' limit 10
+  `).bind(nowMs - GRAVITY_ATTRIBUTION_MAX_AGE_MS).all<{ user_id: string; paid_plan: string | null }>()).results ?? [];
+  for (const row of missed) {
+    const plan = paidPlanOf({ paid_plan: row.paid_plan as AccountRow["paid_plan"] });
+    await reportGravityConversion(env, undefined, {
+      userId: row.user_id,
+      eventName: "Subscribe",
+      eventKey: "first-paid-plan",
+      eventTimeMs: nowMs,
+      value: CLOUD_PLANS[plan].priceUsd,
+      currency: "USD",
+      contentName: `DAEX Cloud ${CLOUD_PLANS[plan].label}`,
+    }, nowMs);
+  }
 }
 
 /**
@@ -449,7 +513,13 @@ export async function routeFirstAgentRun(
 ): Promise<Response | null> {
   if (path !== CLOUD_PATHS.firstAgentRun) return null;
   if (request.method !== "POST") return fail("not_found", "DAEX Cloud has no such route.", 404);
-  await reportGravityConversion(env, waitUntil, { userId, eventName: "FirstAgentRun", eventKey: "first-agent-run", eventTimeMs: nowMs }, nowMs);
+  try {
+    await queueGravityConversion(env, waitUntil, { userId, eventName: "FirstAgentRun", eventKey: "first-agent-run", eventTimeMs: nowMs }, nowMs);
+  } catch (error) {
+    // Not saved: the computer tries again on a later turn. The same answer for every account, ad-brought or not.
+    reportCloudFailure("cloud.gravity_advertiser.report_failed", { event: "FirstAgentRun", message: error instanceof Error ? error.message : "unknown" });
+    return fail("unavailable", "Try again later.", 503);
+  }
   return new Response(null, { status: 204, headers: { "cache-control": "no-store" } });
 }
 

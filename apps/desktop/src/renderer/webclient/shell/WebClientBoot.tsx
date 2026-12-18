@@ -70,7 +70,7 @@ function webClerkSignInSetup(accountClient: BrowserAccountClient, resumeOAuth: b
       entry: webSignupEntry(),
       attribution: webSignupAttribution(),
       anonId: webSignupAnonId(),
-      gravity: webGravityAttribution(),
+      gravity: webGravityAttribution,
     },
     finish: async (decorate) => {
       await accountClient.startSignIn({ clerkSessionReady: true, decorateAuthorizeUrl: decorate });
@@ -180,7 +180,7 @@ export function WebClientBoot() {
                       entry: webSignupEntry(),
                       attribution: webSignupAttribution(),
                       anonId: webSignupAnonId(),
-                      gravity: webGravityAttribution(),
+                      gravity: webGravityAttribution,
                     },
                   }
                 : {}),

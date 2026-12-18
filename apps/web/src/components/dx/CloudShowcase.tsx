@@ -25,8 +25,9 @@ const CYCLE_MS = 11000;
 /** The free models, beside the free computers. */
 function FreeModelsCard({ className }: { className?: string }) {
   return (
-    <Link to="/models#free" data-from="right" className={cn("dx-glide group flex min-h-[56px] items-center gap-3.5 rounded-[16px] bg-white/[0.07] py-2 pl-3 pr-5 ring-1 ring-white/[0.12] backdrop-blur-md transition-colors hover:bg-white/[0.11]", className)}>
-      <span className="flex shrink-0 items-center -space-x-2">
+    <Link to="/models#free" data-from="right" className={cn("dx-glide group flex min-h-[56px] max-w-full items-center gap-3.5 rounded-[16px] bg-white/[0.07] py-2 pl-3 pr-5 ring-1 ring-white/[0.12] backdrop-blur-md transition-colors hover:bg-white/[0.11]", className)}>
+      {/* Below 420px the logos give their room to the model names, which never break mid-name. */}
+      <span className="hidden shrink-0 items-center -space-x-2 min-[420px]:flex">
         {FREE_MODEL_LOGOS.map((id) => (
           <span key={id} className="grid h-9 w-9 place-items-center rounded-full bg-[#241d42] ring-2 ring-[#1a1530]">
             <ProviderMark provider={providerById(id)} className="h-[20px] w-[20px]" />

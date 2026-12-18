@@ -32,9 +32,10 @@
  * site, or Gravity's own click parameters when an ad lands here directly;
  * `gravityAttribution.ts`), under the same consent plus Global Privacy
  * Control, for the account server to report that sign-up to Gravity. A
- * sign-up with no click is marked for Gravity too (`daex_gm`), under the same
- * consent, only in the US and Canada (`/_r`), and never after daex.dev passed
- * this browser's analytics-off or GPC along (`?daex_gm=0`).
+ * sign-up with no click is marked for Gravity too (`daex_gm`). Both happen
+ * only in the US and Canada (`/_r`; a click waits in session storage until it
+ * answers, and is dropped anywhere else), and never after daex.dev passed this
+ * browser's analytics-off or GPC along (`?daex_gm=0`).
  */
 import {
   decodeGravityAttribution,
@@ -63,10 +64,12 @@ const SIGNUP_SOURCE_PARAM = "daex_src";
 const SIGNUP_ENTRY_KEY = "ade:web-signup-entry";
 const SIGNUP_ENTRY_PARAM = "daex_entry";
 const GRAVITY_ATTRIBUTION_KEY = "ade:web-gravity-attribution";
-/** `"1"`: daex.dev said this browser turned website analytics off or sends GPC (`?daex_gm=0`). Kept for good. */
+/** `"1"`: daex.dev said this browser turned website analytics off or sends GPC (`?daex_gm=0`). Kept until daex.dev passes a fresh click. */
 const GRAVITY_MEASURE_OFF_KEY = "ade:web-gravity-measure-off";
 /** This session's `/_r` answer: `"1"` the US or Canada, `"0"` anywhere else or unknown. */
 const GRAVITY_REGION_SESSION_KEY = "ade:web-gravity-measure-region";
+/** A click that arrived this session, held until the region answer says it may be kept. */
+const GRAVITY_PENDING_SESSION_KEY = "ade:web-gravity-pending-click";
 const SIGNUP_ATTRIBUTION_KEY = "ade:web-signup-attribution";
 const SIGNUP_CAMPAIGN_PARAM = "daex_campaign";
 const SIGNUP_ANON_ID_PARAM = "daex_aid";
@@ -809,15 +812,9 @@ export function rememberSignupSourceFromUrl(): void {
   const entry = url.searchParams.get(SIGNUP_ENTRY_PARAM);
   const anonId = url.searchParams.get(SIGNUP_ANON_ID_PARAM);
   const attribution = signupAttributionFromParams(url.searchParams, source);
+  // daex.dev's "no" first, so it also covers a click on this same address and any click kept before.
+  if (url.searchParams.get(GRAVITY_MEASURE_PARAM) === "0") turnGravityOffFromSite();
   const gravity = rememberGravityAttributionFromUrl(url);
-  const measureOff = url.searchParams.get(GRAVITY_MEASURE_PARAM) === "0";
-  if (measureOff) {
-    try {
-      storage()?.setItem(GRAVITY_MEASURE_OFF_KEY, "1");
-    } catch {
-      // Without storage nothing is reported either: `webGravityMeasure` needs storage too.
-    }
-  }
   if (
     !url.searchParams.has(GRAVITY_MEASURE_PARAM)
     && source === null
@@ -926,10 +923,68 @@ export function webSignupEntry(): string | null {
   }
 }
 
-/** Gravity measurement needs the same consent, and no Global Privacy Control signal. */
+/** daex.dev's "no" (`?daex_gm=0`), held in memory too: a failed write still counts for this page. */
+let gravityOffFromSite = false;
+
+/** daex.dev passed this browser's "no" along: nothing more goes to Gravity from here, and any kept click is dropped. */
+function turnGravityOffFromSite(): void {
+  gravityOffFromSite = true;
+  try {
+    storage()?.setItem(GRAVITY_MEASURE_OFF_KEY, "1");
+    storage()?.removeItem(GRAVITY_ATTRIBUTION_KEY);
+    window.sessionStorage.removeItem(GRAVITY_PENDING_SESSION_KEY);
+  } catch {
+    // The in-memory "no" holds for this page.
+  }
+}
+
+/**
+ * Gravity measurement needs the same consent, no Global Privacy Control
+ * signal, and no "no" carried from daex.dev. Unreadable storage counts as a no.
+ */
 function gravityAllowed(): boolean {
-  if (!allowed()) return false;
-  return !(typeof navigator !== "undefined" && (navigator as Navigator & { globalPrivacyControl?: boolean }).globalPrivacyControl === true);
+  if (!allowed() || gravityOffFromSite) return false;
+  if (typeof navigator !== "undefined" && (navigator as Navigator & { globalPrivacyControl?: boolean }).globalPrivacyControl === true) return false;
+  try {
+    return storage()?.getItem(GRAVITY_MEASURE_OFF_KEY) !== "1";
+  } catch {
+    return false;
+  }
+}
+
+/** The visitor's region answer (`/_r`, once per session): "1" for the US or Canada, "0" otherwise or unknown. */
+function gravityRegion(): "1" | "0" | null {
+  try {
+    const value = window.sessionStorage.getItem(GRAVITY_REGION_SESSION_KEY);
+    return value === "1" || value === "0" ? value : null;
+  } catch {
+    return "0";
+  }
+}
+
+/**
+ * Moves a click that waited for the region answer into the kept one, or drops
+ * it: a click is kept only for a visitor in the US or Canada (the campaign's
+ * countries; never the EU, the EEA, the UK or Switzerland).
+ */
+function settlePendingGravityClick(): void {
+  try {
+    const pending = window.sessionStorage.getItem(GRAVITY_PENDING_SESSION_KEY);
+    if (pending === null) return;
+    const region = gravityRegion();
+    if (region === null) return;
+    window.sessionStorage.removeItem(GRAVITY_PENDING_SESSION_KEY);
+    if (region !== "1" || !gravityAllowed()) return;
+    const attribution = decodeGravityAttribution(pending, Date.now());
+    if (!attribution) return;
+    // A newer click kept before stays (`capturedAt`).
+    const keptValue = storage()?.getItem(GRAVITY_ATTRIBUTION_KEY) ?? null;
+    const kept = keptValue ? decodeGravityAttribution(keptValue, Date.now()) : null;
+    if (kept && kept.capturedAt > attribution.capturedAt) return;
+    storage()?.setItem(GRAVITY_ATTRIBUTION_KEY, pending);
+  } catch {
+    // Without storage the sign-up carries no click.
+  }
 }
 
 /**
@@ -952,17 +1007,27 @@ function rememberGravityAttributionFromUrl(url: URL): boolean {
       landingUrl: `${url.origin}${url.pathname}`,
     }, now);
   if (!attribution) return true;
+  // A fresh click from daex.dev means daex.dev measures this browser again: its earlier "no" is gone.
+  if (carried !== null) {
+    try {
+      storage()?.removeItem(GRAVITY_MEASURE_OFF_KEY);
+    } catch {
+      // The earlier "no" stays.
+    }
+  }
+  // Held for this session until `/_r` says where the visitor is (`settlePendingGravityClick`).
   try {
-    storage()?.setItem(GRAVITY_ATTRIBUTION_KEY, encodeGravityAttribution(attribution));
+    window.sessionStorage.setItem(GRAVITY_PENDING_SESSION_KEY, encodeGravityAttribution(attribution));
   } catch {
     // Without storage the sign-up carries no click.
   }
+  settlePendingGravityClick();
   return true;
 }
 
 /** The kept Gravity ad click (`?daex_gr=` form), for the sign-up's metadata; the account server checks it again. */
 export function webGravityAttribution(): string | null {
-  if (!gravityAllowed()) return null;
+  if (!gravityAllowed() || gravityRegion() !== "1") return null;
   try {
     const value = storage()?.getItem(GRAVITY_ATTRIBUTION_KEY) ?? null;
     if (!value) return null;
@@ -971,16 +1036,6 @@ export function webGravityAttribution(): string | null {
     return null;
   } catch {
     return null;
-  }
-}
-
-/** Whether Gravity measurement is on here and daex.dev didn't pass this browser's "no" along. */
-function gravityMeasureOpen(): boolean {
-  if (!gravityAllowed()) return false;
-  try {
-    return storage()?.getItem(GRAVITY_MEASURE_OFF_KEY) !== "1";
-  } catch {
-    return false;
   }
 }
 
@@ -993,7 +1048,7 @@ function gravityMeasureOpen(): boolean {
 export function resolveWebGravityRegion(): void {
   if (!import.meta.env.PROD || typeof window === "undefined") return;
   if (window.location.protocol !== "https:" || !FIRST_PARTY_HOSTS.has(window.location.hostname)) return;
-  if (!gravityMeasureOpen()) return;
+  if (!gravityAllowed()) return;
   try {
     if (window.sessionStorage.getItem(GRAVITY_REGION_SESSION_KEY) !== null) return;
   } catch {
@@ -1008,6 +1063,7 @@ export function resolveWebGravityRegion(): void {
       } catch {
         // Asked again next load.
       }
+      settlePendingGravityClick();
     });
 }
 
@@ -1017,18 +1073,14 @@ export function resolveWebGravityRegion(): void {
  * no "no" carried from daex.dev, and a visitor in the US or Canada.
  */
 export function webGravityMeasure(): boolean {
-  if (!gravityMeasureOpen()) return false;
-  try {
-    return window.sessionStorage.getItem(GRAVITY_REGION_SESSION_KEY) === "1";
-  } catch {
-    return false;
-  }
+  return gravityAllowed() && gravityRegion() === "1";
 }
 
 /** A finished sign-in or sign-up used the kept click (or the person already had an account): it is not used again. */
 export function forgetWebGravityAttribution(): void {
   try {
     storage()?.removeItem(GRAVITY_ATTRIBUTION_KEY);
+    window.sessionStorage.removeItem(GRAVITY_PENDING_SESSION_KEY);
   } catch {
     // Nothing kept.
   }

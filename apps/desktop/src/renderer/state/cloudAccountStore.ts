@@ -186,9 +186,9 @@ export async function setCloudSponsoredConsent(consent: CloudSponsoredChoice, co
     if (current === generation) refreshCloudAccount();
     throw new AdeExpectedError(next.message, "user");
   }
-  if (consent === "granted" || consent === "declined") captureCloudAds({ action: "ads_answered", outcome: consent });
-  // Another account signed in meanwhile: this answer was the old account's.
+  // Another account signed in meanwhile: this answer was the old account's, and is not counted under the new one.
   if (current !== generation) return;
+  if (consent === "granted" || consent === "declined") captureCloudAds({ action: "ads_answered", outcome: consent });
   noteCloudSponsoredState(next);
   // Pricing v3: the server holds the ads switch and every price in `pricing`.
   // The answer it just took shows at once (the switch, which price leads),
