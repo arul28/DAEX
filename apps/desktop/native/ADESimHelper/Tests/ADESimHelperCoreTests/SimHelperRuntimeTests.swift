@@ -10,6 +10,33 @@ import XCTest
 /// sessions were BUILT, which is the thing a reset has to change: the live bug
 /// (2026-09-23) was a session built against the previous boot being reused.
 final class SimHelperRuntimeTests: XCTestCase {
+    func testLetterboxedTreeUsesLivePanelForTurnedHitTests() {
+        let screen = CGSize(width: 800, height: 700)
+        let window = CGRect(x: 0, y: 0, width: 360, height: 680)
+        let button = CGRect(x: 30, y: 40, width: 80, height: 44)
+        let probe = AccessibilityBridge.panelProbe(orientation: "landscape_left", screen: screen, fallback: window)
+        let placement = WindowPlacement(
+            udid: "duo", enabled: WindowPlacement.needed(rootFrame: window, screen: screen),
+            rootFrame: window, screen: screen, foldable: true
+        ) { point in
+            // The button is at (250, 50) on the picture, or (50, 470)
+            // through (94, 550) in the panel's unturned probe space.
+            guard CGRect(x: 50, y: 470, width: 44, height: 80).contains(probe(point)) else { return nil }
+            return WindowPlacement.Hit(frame: button, context: 1)
+        }
+        defer { WindowPlacement.forget(udid: "duo") }
+        func node(_ rect: CGRect) -> [String: Any] {
+            ["ADEContext": 1, "frame": ["x": rect.minX, "y": rect.minY, "width": rect.width, "height": rect.height]]
+        }
+        var tree = node(window)
+        tree["children"] = [node(button)]
+        let placed = AccessibilityBridge.placeTree(tree, placement: placement)
+        let child = (placed["children"] as? [[String: Any]])?.first
+        let frame = child?["frame"] as? [String: CGFloat]
+        XCTAssertEqual(frame?["x"], 250)
+        XCTAssertEqual(frame?["y"], 50)
+    }
+
     private final class Recorder: @unchecked Sendable {
         private let lock = NSLock()
         private var events: [[String: Any]] = []

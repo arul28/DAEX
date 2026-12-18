@@ -224,18 +224,22 @@ final class AccessibilityBridge: NSObject {
         // match skips grid hit-testing.
         let exactIdHit = gridSkipSearch?.foundExactIdentifier == true
         let needsGrid = !exactIdHit && (gridSkipSearch?.found != true || coverage.mayHideControls(in: screenFrame))
+        // A placed window is already in picture coordinates. Convert the
+        // final screen point (including its offset) back to the panel once.
+        let gridProbe = screenTurn.map { turn in { turn.toFrame($0) } }
+            ?? Self.panelProbe(orientation: displayOrientation, screen: displaySize, fallback: screenFrame)
         if needsGrid, screenFrame.width > 1, screenFrame.height > 1 {
             var children = (root["children"] as? [[String: Any]]) ?? []
             // A rigid device samples the screen and turns each point onto its
             // framebuffer for the hit-test; a foldable's panel keeps its own
             // probe space (`probeToFrame`).
-            let rigid = screenTurn
+            let panelGrid = screenTurn == nil && !placement.enabled
             let discovered = discoverByGrid(
                 token: token,
                 bounds: screenFrame,
                 displayId: displayId,
-                toFrame: rigid == nil ? Self.probeToFrame(orientation: displayOrientation, bounds: screenFrame) : { $0 },
-                toProbe: rigid.map { turn in { turn.toFrame($0) } } ?? { $0 },
+                toFrame: panelGrid ? Self.probeToFrame(orientation: displayOrientation, bounds: screenFrame) : { $0 },
+                toProbe: panelGrid ? { $0 } : gridProbe,
                 coverage: &coverage,
                 visited: &visited,
                 remainingElements: &remainingElements,
@@ -260,7 +264,7 @@ final class AccessibilityBridge: NSObject {
                     bounds: screenFrame.offsetBy(dx: shift.x, dy: shift.y),
                     displayId: displayId,
                     toFrame: { $0 },
-                    toProbe: screenTurn.map { turn in { turn.toFrame($0) } } ?? { $0 },
+                    toProbe: gridProbe,
                     coverage: &coverage,
                     visited: &visited,
                     remainingElements: &remainingElements,
@@ -294,7 +298,7 @@ final class AccessibilityBridge: NSObject {
     /// `/appstate` SSE clients (the SpringBoard log stream is edge-triggered
     /// so a fresh subscriber sees nothing until the user re-foregrounds an
     /// app). Throws when SpringBoard hasn't surfaced an app yet.
-    func frontmostApp(udid: String) throws -> [String: Any] {
+    func frontmostApp(udid: String, displayId: UInt32) throws -> [String: Any] {
         try ensureLoaded()
 
         guard let device = FrameCapture.findSimDevice(udid: udid) else {
@@ -315,7 +319,7 @@ final class AccessibilityBridge: NSObject {
             throw AccessibilityError.translatorUnavailable
         }
         let frontmost = unsafeBitCast(frontmostIMP, to: FrontmostFunc.self)
-        guard let translation = frontmost(translator, frontmostSel, 0, token as NSString) as? NSObject else {
+        guard let translation = frontmost(translator, frontmostSel, displayId, token as NSString) as? NSObject else {
             throw AccessibilityError.noFrontmostApplication
         }
         translation.setValue(token, forKey: "bridgeDelegateToken")

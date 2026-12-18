@@ -1,3 +1,4 @@
+import { ASC_WEB_SESSION_NOTE } from "../../../shared/applePlan";
 import { CONNECT_FIELD_IDS, normalizeConnectSiteInput, type ConnectProviderId } from "../../../shared/integrationConnect";
 import type { JiraConnectArgs, JiraConnectionStatus } from "../../../shared/types/jira";
 import type { GitHubStatus } from "../../../shared/types/git";
@@ -240,7 +241,7 @@ function appStoreConnectAdapter(services: IntegrationConnectServices): Integrati
       return {
         connected: status.connected,
         account: account(status),
-        detail: status.connected ? null : status.offHere ? APP_STORE_CONNECT_OFF_HERE : "No key saved.",
+        detail: status.connected ? ASC_WEB_SESSION_NOTE : status.offHere ? APP_STORE_CONNECT_OFF_HERE : `No key saved. ${ASC_WEB_SESSION_NOTE}`,
         storedOnThisMachine: status.storageNote,
         // A new key from here would still be kept off this computer.
         blocked: status.offHere ? APP_STORE_CONNECT_OFF_HERE : null,

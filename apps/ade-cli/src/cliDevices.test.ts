@@ -179,7 +179,7 @@ describe("daex apple --machine cloud builds the --project-root folder", () => {
   it.each([
     ["before apple", (root: string) => ["--project-root", root, "apple", "build", "--machine", "cloud"]],
     ["after the verb", (root: string) => ["apple", "build", "--machine", "cloud", "--project-root", root]],
-    ["after the verb, with =", (root: string) => ["apple", "release", "--machine", "cloud", `--project-root=${root}`, "--build-number", "7"]],
+    ["after the verb, with =", (root: string) => ["apple", "release", "--upload", "--machine", "cloud", `--project-root=${root}`, "--build-number", "7"]],
   ])("%s", async (_name, argv) => {
     const brain = await startBrain();
     const root = fs.realpathSync(fs.mkdtempSync(path.join(dir, "app-")));

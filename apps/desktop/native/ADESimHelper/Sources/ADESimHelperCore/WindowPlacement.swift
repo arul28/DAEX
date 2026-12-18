@@ -30,9 +30,7 @@ import CoreGraphics
 /// container answers with its children, so a hit counts when it is in the
 /// same context and its frame lies inside the element's.
 ///
-/// It runs only when the front app does not fill the display: an iPhone, an
-/// iPad app in full screen and the iPhone Duo's turned inner panel never pay a
-/// single extra hit.
+/// Full-screen apps skip placement, including on a foldable panel.
 final class WindowPlacement {
     struct Hit {
         let frame: CGRect
@@ -57,6 +55,7 @@ final class WindowPlacement {
     private let udid: String
     private let hitTest: (CGPoint) -> Hit?
     private let searchBounds: CGRect
+    private let centeredOffset: CGPoint?
     private let step: CGFloat
     private var offsets: [UInt32: CGPoint] = [:]
     private var failed: Set<UInt32> = []
@@ -65,13 +64,10 @@ final class WindowPlacement {
     private static let lock = NSLock()
     private static var known: [String: [UInt32: CGPoint]] = [:]
 
-    /// False when the app fills the display, the picture is turned (the
-    /// iPhone Duo's inner panel, whose probe space is not the frame space), or
-    /// the display's size is unknown: a full-screen iPhone must never pay the
-    /// search on a guess.
-    static func needed(rootFrame: CGRect, screen: CGSize?, turned: Bool) -> Bool {
-        if turned { return false }
-        guard let display = screen, display.width > 1, display.height > 1 else { return false }
+    /// Never probe a full-screen app or guess from unknown geometry.
+    static func needed(rootFrame: CGRect, screen: CGSize?) -> Bool {
+        guard rootFrame.width > 1, rootFrame.height > 1,
+              let display = screen, display.width > 1, display.height > 1 else { return false }
         func fills(_ width: CGFloat, _ height: CGFloat) -> Bool {
             abs(rootFrame.width - width) <= 1 && abs(rootFrame.height - height) <= 1
         }
@@ -86,6 +82,7 @@ final class WindowPlacement {
         screen: CGSize?,
         appLabel: String? = nil,
         allowSearch: Bool = true,
+        foldable: Bool = false,
         hitTest: @escaping (CGPoint) -> Hit?
     ) {
         self.udid = udid
@@ -97,6 +94,11 @@ final class WindowPlacement {
             searchBounds = CGRect(origin: .zero, size: display)
         } else {
             searchBounds = CGRect(x: 0, y: 0, width: 1400, height: 1400)
+        }
+        if foldable, searchBounds.width >= rootFrame.width - 1, searchBounds.height >= rootFrame.height - 1 {
+            centeredOffset = CGPoint(x: searchBounds.midX - rootFrame.midX, y: searchBounds.midY - rootFrame.midY)
+        } else {
+            centeredOffset = nil
         }
         let shortest = min(rootFrame.width, rootFrame.height)
         step = min(120, max(40, shortest / 3))
@@ -164,6 +166,9 @@ final class WindowPlacement {
         // screen points, and its centre is the window's corner. Looked for
         // where the remembered offset, no offset, or another window's offset
         // puts it; it gives the origin exactly.
+        // A phone-sized app on the inner panel is normally centered. Verify
+        // with live hits before trusting it, even across folds of the same app.
+        if let centered = centeredOffset, confirmed(centered) { return remember(centered, context) }
         let cachedOffset = Self.cached(udid: udid, context: context)
         if isWindow {
             for guess in ([cachedOffset, .zero].compactMap { $0 } + hypotheses()) {
@@ -366,6 +371,9 @@ final class WindowPlacement {
         if let measured = offsets[context] { return measured }
         let coversSeed: (CGPoint) -> Bool = { offset in
             seed.map { frame.offsetBy(dx: offset.x, dy: offset.y).insetBy(dx: -1, dy: -1).contains($0) } ?? true
+        }
+        if let centered = centeredOffset, coversSeed(centered), answers(at: centered, context: context, frame: frame) {
+            return remember(centered, context: context)
         }
         if let cached = Self.cached(udid: udid, context: context), coversSeed(cached),
            answers(at: cached, context: context, frame: frame) {

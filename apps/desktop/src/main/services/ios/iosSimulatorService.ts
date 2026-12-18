@@ -206,6 +206,7 @@ import { APPLE_RELEASES_FEED_URL, createAppleRuntimeManager, type AppleRuntimeMa
 import { createXcodeDerivedData, type XcodeDerivedData } from "./xcodeDerivedData";
 import { looksLikeAdeDeviceName, readAppleDeviceMarker } from "./appleDeviceMarker";
 
+import { withDeadline } from "../shared/withTimeout";
 import { appleAppOnDevice, appleLaneBuildDerivedDataPath, appleLaneDerivedDataPath, healMovedDerivedData } from "./laneDeviceRelease";
 import {
   CODESIGN_DETRITUS_NEXT_ACTION,
@@ -5733,6 +5734,16 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
         source: "derived-data",
       };
     }
+    if (!target && launchArgs.scheme && !launchArgs.projectPath) {
+      const matches = targets.filter((candidate) => candidate.kind === "project" && candidate.scheme === launchArgs.scheme);
+      if (matches.length > 1) {
+        throw new AdeExpectedError(
+          `Scheme "${launchArgs.scheme}" matches multiple projects. Pass --project with one of: ${matches.map((match) => match.projectPath).join(", ")}.`,
+          "user",
+        );
+      }
+      target = matches[0] ?? null;
+    }
     if (!target && (launchArgs.projectPath || launchArgs.scheme)) {
       const projectPath = normalizeProjectPath(projectRoot, launchArgs.projectPath ?? ADE_IOS_PROJECT);
       if (!projectPath) {
@@ -6029,6 +6040,40 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     return getStatus({ laneId: rekeyed.laneId, chatSessionId: nextChatSessionId });
   };
 
+  const readFrontmost = async (udid: string): Promise<IosSimulatorForegroundApp> => {
+    let payload: Record<string, unknown>;
+    try {
+      payload = await helper().send({ type: "ax-frontmost", udid });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      if (/frontmost application|not booted/i.test(message)) return null;
+      throw error;
+    }
+    const app = payload.app;
+    if (!app || typeof app !== "object") return null;
+    const bundleId = (app as { bundleId?: unknown }).bundleId;
+    if (typeof bundleId !== "string" || !bundleId || bundleId === "com.apple.springboard") return null;
+    const pid = (app as { pid?: unknown }).pid;
+    return { bundleId, pid: typeof pid === "number" && pid > 0 ? pid : null, checkedAt: nowIso() };
+  };
+
+  // simctl returns before AX stops reporting SpringBoard or the previous app.
+  // Readiness is advisory, including when the helper has not started yet.
+  const waitForLaunchForeground = async (udid: string, bundleId: string) => {
+    if (!helperToolInfo().present || helperClient?.refusedProtocol() != null) return;
+    const deadline = Date.now() + 1_000;
+    while (!disposed && Date.now() < deadline) {
+      try {
+        const app = await withDeadline(readFrontmost(udid), deadline - Date.now());
+        if (app?.bundleId === bundleId) break;
+      } catch (error) {
+        args.logger.warn("ios_simulator.launch_foreground_unavailable", { udid, error: getErrorMessage(error) });
+        break;
+      }
+      await delay(Math.min(100, Math.max(0, deadline - Date.now())));
+    }
+  };
+
   const launch = async (launchArgs: IosSimulatorLaunchArgs = {}): Promise<IosSimulatorLaunchResult> => {
     assertDarwin();
     // A launch belongs to the lane the caller named. An unnamed one (a folder
@@ -6298,6 +6343,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
         env: childEnv,
         timeoutMs: 60_000,
       });
+      await waitForLaunchForeground(device.udid, bundleId);
       emitLaunchProgress(launchId, "launch-app", "complete", "App launched.", bundleId, { deviceUdid: device.udid, targetId: target.target.id });
       emitLaunchProgress(launchId, "ready", "complete", "iOS simulator drawer is ready.", device.name, { deviceUdid: device.udid, targetId: target.target.id });
       emit({ type: "session-started", session });
@@ -10654,26 +10700,10 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     ): Promise<IosSimulatorForegroundApp> => {
       assertDarwin();
       const udid = await resolveControlDeviceUdid(arg.deviceUdid, resolveRuntime(arg));
-      const readFrontmost = async (): Promise<IosSimulatorForegroundApp> => {
-        let payload: Record<string, unknown>;
-        try {
-          payload = await helper().send({ type: "ax-frontmost", udid });
-        } catch (error) {
-          const message = error instanceof Error ? error.message : String(error);
-          if (/frontmost application|not booted/i.test(message)) return null;
-          throw error;
-        }
-        const app = payload.app;
-        if (!app || typeof app !== "object") return null;
-        const bundleId = (app as { bundleId?: unknown }).bundleId;
-        if (typeof bundleId !== "string" || !bundleId || bundleId === "com.apple.springboard") return null;
-        const pid = (app as { pid?: unknown }).pid;
-        return { bundleId, pid: typeof pid === "number" && pid > 0 ? pid : null, checkedAt: nowIso() };
-      };
       const waitMs = Math.min(Math.max(Number(arg.waitMs) || 0, 0), 30_000);
       const deadline = Date.now() + waitMs;
       for (;;) {
-        const app = await readFrontmost();
+        const app = await readFrontmost(udid);
         if (app || Date.now() >= deadline) return app;
         await delay(Math.min(500, Math.max(0, deadline - Date.now())));
       }

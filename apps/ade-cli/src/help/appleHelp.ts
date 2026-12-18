@@ -14,8 +14,9 @@ export const IOS_SIMULATOR_SUBCOMMAND_HELP: Record<string, string> = {
   Inspects local Mac readiness, peer Macs, DAEX Cloud iPhone eligibility,
   app stack & capabilities, App Store Connect state, saved preferences,
   and physical iPhone availability. Plan always runs on this computer
-  (--here is accepted and changes nothing) and lists remote targets. Put
-  --machine on the action, or --here to run the action on this Mac once.
+  and lists remote targets. On preview and test plans, --target <machine|here>
+  (alias --machine) selects a free, ready Mac for this run. Other choices
+  require a card. The plan itself always runs here.
 
     $ daex apple plan preview --ask --text
     $ daex apple plan <preview|my-iphone|share|ship|test> [--ask] [--json|--text]
@@ -1002,7 +1003,7 @@ export const IOS_SIMULATOR_SUBCOMMAND_HELP: Record<string, string> = {
   Flags:
     --extra                      An extra device; the lane keeps its own.
     --runtime <id|name>          Runtime, e.g. "iOS 26.3".
-    --device-type, --model <id|name>  Device type, e.g. "iPhone 17 Pro".
+    --device-type, --model <id|name>  Use --device-type "iPhone Duo" for the foldable. Lane names do not select a model.
     --from, --simulator <id>     Copy this installed simulator's model and runtime (not its data).
     --name <name>                Device name; defaults to "DAEX · <lane>".
     --lane, --lane-id <id>       Lane that will own the device.
@@ -1083,6 +1084,7 @@ export const IOS_SIMULATOR_SUBCOMMAND_HELP: Record<string, string> = {
 
     $ daex apple start --text
     $ daex apple start --udid <udid> --text
+    $ daex apple start --device-type "iPhone Duo" --text    Choose Duo explicitly, regardless of lane name
     $ daex apple start --runtime "iOS 26.3" --device-type "iPhone 17e" --text
 
   Flags:
@@ -1562,9 +1564,9 @@ export const IOS_SIMULATOR_SUBCOMMAND_HELP: Record<string, string> = {
   TestFlight. Needs a Mac: this one, --machine "<Mac>", or --machine cloud.
 
     $ daex apple release --dry-run --text        Check project, key and plan; builds nothing
-    $ daex apple release --text                  Archive, sign and upload
+    $ daex apple release --upload --text         Archive, sign and upload
     $ daex apple release --export-only --text    Signed .ipa only, no upload
-    $ daex apple release --machine cloud --text  On ${BRAND.CLOUD_NAME}
+    $ daex apple release --upload --machine cloud --text  On ${BRAND.CLOUD_NAME}
 
   Flags:
     --path <dir>           The app; --scheme, --workspace | --project, --configuration.
@@ -1572,6 +1574,9 @@ export const IOS_SIMULATOR_SUBCOMMAND_HELP: Record<string, string> = {
     --out-dir <dir>        Where the exported .ipa goes (--export-only).
     --install              npm install first when node_modules is missing.
     --clean                Clean build first.
+
+  Choose --upload (alias --testflight), --export-only or --dry-run.
+  Use apple lease release to free a lease or apple shutdown to stop a device.
 
   Confirm app, team and upload first. A peer Mac syncs your checkout. Cloud
   uploads source and requires the default ASC key on a paid plan. Cloud
@@ -1581,7 +1586,7 @@ export const IOS_SIMULATOR_SUBCOMMAND_HELP: Record<string, string> = {
   --team selects an ASC issuer. In cloud, --team is an alias for the
   Developer team ID. --machine cloud takes only --path, --scheme,
   --configuration, --xcode, --bundle-id, --team-id | --team, --build-number,
-  --clean, --dry-run and --testflight. Flags are checked before anything
+  --clean, --dry-run and --upload (alias --testflight). Flags are checked before anything
   else, on every OS.
 `,
   expo: `${ADE_BANNER}

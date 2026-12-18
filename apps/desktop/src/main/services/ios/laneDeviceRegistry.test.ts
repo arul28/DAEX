@@ -14,7 +14,7 @@ import {
   parseAppleDeviceDiskUsage,
   pickAppleDeviceSpec,
 } from "./appleSimulatorCatalog";
-import { endLaneDeviceRow, releaseLaneAppleDevice } from "./laneDeviceRelease";
+import { appleLaneDerivedDataPath, endLaneDeviceRow, releaseLaneAppleDevice } from "./laneDeviceRelease";
 import { appleRuntimeScore } from "../../../shared/appleRuntimeVersions";
 import { AppleDeviceAttachedNotDeletableError } from "./appleDeviceErrors";
 import type { LaneDeviceStore } from "./laneDeviceRows";
@@ -701,6 +701,33 @@ describe("laneDeviceRegistry device lifecycle", () => {
 });
 
 describe("releaseLaneAppleDevice", () => {
+  it.skipIf(process.platform !== "darwin")("removes relocated build products for a deleted cloud lane without touching its sibling", async () => {
+    const home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "apple-provider-")));
+    const homeSpy = vi.spyOn(os, "homedir").mockReturnValue(home);
+    try {
+      const root = path.join(home, "Library", "CloudStorage", "Provider", "lane");
+      fs.mkdirSync(root, { recursive: true });
+      const derived = appleLaneDerivedDataPath(root);
+      const sibling = appleLaneDerivedDataPath(root + "-other");
+      expect(derived).toContain(path.join(home, "Library", "Caches", "DAEX", "ios-derived-data"));
+      expect(path.relative(home, appleLaneDerivedDataPath(home))).toMatch(/^\.(?:ade|daex)\/cache\/ios-simulator\/DerivedData$/);
+      fs.rmdirSync(root);
+      const removed: string[] = [];
+      await releaseLaneAppleDevice({
+        laneId: "lane", projectRoot: home, store: memoryStore(), removeRecordings: false,
+        derivedDataDirectories: [appleLaneDerivedDataPath(root)],
+        removeDirectory: async (directory) => { removed.push(directory); },
+        run: async () => ({ stdout: "", stderr: "" }), logger: noopLogger,
+      });
+      expect(removed).toContain(derived);
+      expect(removed).toContain(path.join(path.dirname(derived), "ReleaseDerivedData"));
+      expect(removed).not.toContain(sibling);
+    } finally {
+      homeSpy.mockRestore();
+      fs.rmSync(home, { recursive: true, force: true });
+    }
+  });
+
   it("does not delete an ADE device if another lane binds it during power-off", async () => {
     const store = memoryStore({
       "lane-1": {

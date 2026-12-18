@@ -1,4 +1,7 @@
+import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { ignoreCacheFolder } from "./cacheFolderIgnore";
 import type { AppleLaneDevice } from "../../../shared/types/iosSimulator";
@@ -41,15 +44,57 @@ type ReleaseLogger = {
 /** The wait between the last uninstall and the power-off; see `endLaneDeviceOnDisk`. */
 const UNINSTALL_SETTLE_MS = 5_000;
 
-/** Where `daex apple` builds and tests put DerivedData for one build root (a lane worktree). */
+function providerCacheRoot(): string {
+  return path.join(os.homedir(), "Library", "Caches", "DAEX", "ios-derived-data");
+}
+
+/** Resolve aliases even after a lane's worktree has already been removed. */
+function realBuildPath(value: string): string {
+  let existing = path.resolve(value);
+  const rest: string[] = [];
+  while (!fs.existsSync(existing) && path.dirname(existing) !== existing) {
+    rest.unshift(path.basename(existing));
+    existing = path.dirname(existing);
+  }
+  try {
+    return path.join(fs.realpathSync.native(existing), ...rest);
+  } catch {
+    return path.resolve(value);
+  }
+}
+
+function fileProviderRoot(root: string): boolean {
+  const library = path.join(os.homedir(), "Library");
+  for (const folder of ["CloudStorage", "Mobile Documents"]) {
+    const base = path.join(library, folder);
+    if (root === base || root.startsWith(base + path.sep)) return true;
+  }
+  // A provider can mount elsewhere, including on an external disk. Check
+  // attribute names up to the mount root in one bounded, nonrecursive read.
+  // FinderInfo alone also exists on ordinary local folders.
+  const parents: string[] = [];
+  for (let dir = root; dir !== path.dirname(dir); dir = path.dirname(dir)) parents.push(dir);
+  if (!parents.length) return false;
+  const attrs = spawnSync("/bin/ls", ["-ldq@", ...parents], { encoding: "utf8", windowsHide: true, timeout: 500, maxBuffer: 64 * 1024 });
+  return /^\s+com\.apple\.fileprovider(?:[.#\s]|$)/im.test(attrs.stdout ?? "");
+}
+
+/** Keep independent simulator, Expo and release caches under one per-root directory. */
 export function appleLaneDerivedDataPath(buildRoot: string): string {
+  if (process.platform === "darwin") {
+    const root = realBuildPath(buildRoot);
+    if (fileProviderRoot(root)) {
+      return path.join(providerCacheRoot(), createHash("sha256").update(root).digest("hex"), "DerivedData");
+    }
+  }
   return path.join(resolveLaneAdeDir(path.resolve(buildRoot)), "cache", "ios-simulator", "DerivedData");
 }
 
-/** The same folder, for a build about to write there: its cache folder is kept out of git first (never on a read or a delete). */
+/** Only the lane-local cache needs a git ignore marker. */
 export function appleLaneBuildDerivedDataPath(buildRoot: string): string {
-  ignoreCacheFolder(resolveLaneAdeDir(path.resolve(buildRoot)));
-  return appleLaneDerivedDataPath(buildRoot);
+  const directory = appleLaneDerivedDataPath(buildRoot);
+  if (!directory.startsWith(providerCacheRoot() + path.sep)) ignoreCacheFolder(resolveLaneAdeDir(path.resolve(buildRoot)));
+  return directory;
 }
 
 /**
@@ -76,21 +121,8 @@ export function healMovedDerivedData(
   const dropped: string[] = [];
   // Compared through real paths: /tmp is /private/tmp on a Mac, and a
   // project opened through a symlink names the same folder two ways.
-  const real = (value: string): string => {
-    let existing = path.resolve(value);
-    const rest: string[] = [];
-    while (!fs.existsSync(existing) && path.dirname(existing) !== existing) {
-      rest.unshift(path.basename(existing));
-      existing = path.dirname(existing);
-    }
-    try {
-      return path.join(fs.realpathSync.native(existing), ...rest);
-    } catch {
-      return path.resolve(value);
-    }
-  };
-  const dd = real(derivedDataPath);
-  const root = real(buildRoot);
+  const dd = realBuildPath(derivedDataPath);
+  const root = realBuildPath(buildRoot);
   const inside = (candidate: string, parent: string) => {
     const relative = path.relative(parent, candidate);
     return relative === "" || (!relative.startsWith("..") && !path.isAbsolute(relative));
@@ -99,7 +131,7 @@ export function healMovedDerivedData(
   const statePath = path.join(sourcePackages, "workspace-state.json");
   const stalePath = (value: string): boolean => {
     if (!path.isAbsolute(value)) return false;
-    const resolved = real(value);
+    const resolved = realBuildPath(value);
     if (/[\\/]SourcePackages([\\/]|$)/u.test(resolved) && !inside(resolved, sourcePackages)) return true;
     if (inside(resolved, dd) || inside(resolved, root)) return false;
     return !fs.existsSync(value);
@@ -134,7 +166,7 @@ export function healMovedDerivedData(
   try {
     const info = fs.readFileSync(infoPath, "utf8");
     const workspace = /<key>WorkspacePath<\/key>\s*<string>([^<]+)<\/string>/u.exec(info)?.[1];
-    if (workspace && path.isAbsolute(workspace) && !inside(real(workspace), root)) {
+    if (workspace && path.isAbsolute(workspace) && !inside(realBuildPath(workspace), root)) {
       fs.rmSync(infoPath, { force: true });
       dropped.push(infoPath);
       logger?.info("ios_simulator.derived_data_info_dropped", { derivedDataPath: dd, workspacePath: workspace });
@@ -452,7 +484,16 @@ export async function releaseLaneAppleDevice(input: {
     })
     : { deleted: [], failed: [] };
 
+  const directories = new Set(input.derivedDataDirectories);
   for (const directory of input.derivedDataDirectories ?? []) {
+    const cache = path.dirname(directory);
+    if (path.dirname(cache) === providerCacheRoot() && /^[a-f0-9]{64}$/.test(path.basename(cache))) {
+      // Keep logs and exported IPAs. Only the rebuildable products belong to cleanup.
+      directories.add(path.join(cache, "ReleaseDerivedData"));
+      directories.add(path.join(cache, "ExpoDerivedData"));
+    }
+  }
+  for (const directory of directories) {
     try {
       await input.removeDirectory(directory);
       result.removedDerivedData += 1;

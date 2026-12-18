@@ -267,6 +267,30 @@ describe("runAppleLocalRelease", () => {
     expect(prebuildCall?.args).toEqual(expect.arrayContaining(["prebuild", "--platform", "ios", "--no-install"]));
   });
 
+  it("surfaces the first archive or export diagnostic without exposing signing material", async () => {
+    const root = makeTempDir();
+    fs.mkdirSync(path.join(root, "Demo.xcodeproj"));
+    for (const stage of ["archive", "export"] as const) {
+      const deps = makeBaseDeps(root, {
+        run: async (_command, args, options) => {
+          if (args.includes(stage === "archive" ? "archive" : "-exportArchive")) {
+            fs.writeFileSync(options!.logPath!, `CodeSign Demo.app\nDemo: error: broken resource myacinfo=private\n${"other output\n".repeat(100)}`);
+            throw Object.assign(new Error("xcodebuild failed"), {
+              stdout: `resource fork, Finder information, or similar detritus not allowed\n${FAKE_PEM}`,
+            });
+          }
+          return { stdout: "", stderr: "" };
+        },
+      });
+      const failure = await runAppleLocalRelease({ scheme: "Demo" }, deps).then(() => null, (error: Error) => error);
+      expect(failure).toMatchObject({ code: `${stage}_failed` });
+      expect(failure?.message).toMatch(/CodeSign.*Finder information[\s\S]*broken resource[\s\S]*Full log:/);
+      expect(failure?.message).toContain(`-${stage}.log`);
+      expect(failure?.message).not.toContain("myacinfo=private");
+      expect(failure?.message).not.toContain(FAKE_PEM_BODY_SNIPPET);
+    }
+  });
+
   it("redacts raw private key PEM in fallback diagnostics, strips ambient ASC env, and inherits lane owner project keys", async () => {
     // Fallback diagnostic path (no fixed keyword match) must still redact raw PEM material
     const fallback = diagnoseAppleReleaseError(`Unexpected compiler error:\n${FAKE_PEM}`, "archive");

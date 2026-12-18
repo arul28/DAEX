@@ -476,7 +476,11 @@ export type MobilePlanAnswerWait = {
   message: string;
 };
 
+export const ASC_WEB_SESSION_NOTE = "The .p8 API key covers App Store Connect API access. Commands under `asc web` use a separate local Apple Account web session.";
+
 export type ApplePlanRequestArgs = {
+  /** A one-run preview/test preference. Never authorizes cloud spend. */
+  targetPreference?: string;
   intent: MobilePlanIntent;
   ask?: boolean;
   path?: string | null;

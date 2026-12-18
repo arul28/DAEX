@@ -493,7 +493,7 @@ public actor SimHelperRuntime {
                 }
                 trees[udid] = nil
                 let metrics = await displayMetrics(udid)
-                let displaySize = metrics.map { CGSize(width: $0.pointWidth, height: $0.pointHeight) }
+                let displaySize = Self.displayPointSize(metrics: metrics, stamp: ctx.isFoldable ? stamp : nil, orientation: display.orientation)
                 let screenTurn = Self.rigidScreenTurn(from: ctx, displaySize: displaySize)
                 let description = try await offMainThread {
                     SimFrameworks.load()
@@ -522,29 +522,10 @@ public actor SimHelperRuntime {
                 // Populate screen geometry for BOTH rigid and foldable devices so
                 // `apple snapshot` never triggers a fallback `simctl io screenshot`
                 // just to learn screen dimensions.
-                let resolvedScreen: (width: Double, height: Double, scale: Double)?
-                if let size = screenTurn?.screen, let metrics, metrics.scale > 0 {
-                    resolvedScreen = (Double(size.width), Double(size.height), metrics.scale)
-                } else if let metrics, metrics.scale > 0 {
-                    if let stamp, stamp.width > 0, stamp.height > 0 {
-                        let rawW = Double(stamp.width) / metrics.scale
-                        let rawH = Double(stamp.height) / metrics.scale
-                        let turns = Self.rotationTurns(orientation: display.orientation, width: stamp.width, height: stamp.height)
-                        let w = turns % 2 == 1 ? rawH : rawW
-                        let h = turns % 2 == 1 ? rawW : rawH
-                        resolvedScreen = (w, h, metrics.scale)
-                    } else if metrics.pointWidth > 0, metrics.pointHeight > 0 {
-                        resolvedScreen = (metrics.pointWidth, metrics.pointHeight, metrics.scale)
-                    } else {
-                        resolvedScreen = nil
-                    }
-                } else {
-                    resolvedScreen = nil
-                }
-                if let screen = resolvedScreen {
-                    payload["pointWidth"] = screen.width
-                    payload["pointHeight"] = screen.height
-                    payload["scale"] = screen.scale
+                if let screen = screenTurn?.screen ?? displaySize, let metrics, metrics.scale > 0 {
+                    payload["pointWidth"] = Double(screen.width)
+                    payload["pointHeight"] = Double(screen.height)
+                    payload["scale"] = metrics.scale
                     // A walk across a transition belongs to neither frame.
                     if let stamp, description.populated, description.truncatedBy.isEmpty,
                        !description.unplaced,
@@ -566,7 +547,7 @@ public actor SimHelperRuntime {
             case let .axHit(_, udid, x, y):
                 let ctx = await displayContext(udid: udid)
                 let display = Self.accessibilityDisplay(from: ctx)
-                let displaySize = await displayPointSize(udid)
+                let displaySize = await displayPointSize(udid, context: ctx)
                 let screenTurn = Self.rigidScreenTurn(from: ctx, displaySize: displaySize)
                 let json = try await offMainThread {
                     SimFrameworks.load()
@@ -590,13 +571,14 @@ public actor SimHelperRuntime {
             case let .axFocused(_, udid):
                 let ctx = await displayContext(udid: udid)
                 let display = Self.accessibilityDisplay(from: ctx)
-                let displaySize = await displayPointSize(udid)
+                let displaySize = await displayPointSize(udid, context: ctx)
                 let screenTurn = Self.rigidScreenTurn(from: ctx, displaySize: displaySize)
                 let focus = try await offMainThread {
                     SimFrameworks.load()
                     return try AccessibilityBridge.shared.focusedElement(
                         udid: udid,
                         displayId: display.id,
+                        displayOrientation: display.orientation,
                         displaySize: displaySize,
                         screenTurn: screenTurn
                     )
@@ -607,9 +589,10 @@ public actor SimHelperRuntime {
                 ]))
 
             case let .axFrontmost(_, udid):
+                let display = Self.accessibilityDisplay(from: await displayContext(udid: udid))
                 let info = try await offMainThread {
                     SimFrameworks.load()
-                    return try AccessibilityBridge.shared.frontmostApp(udid: udid)
+                    return try AccessibilityBridge.shared.frontmostApp(udid: udid, displayId: display.id)
                 }
                 emit(.ok(id: id, payload: ["app": info]))
 
@@ -749,14 +732,24 @@ public actor SimHelperRuntime {
     /// changes), read once per device.
     private var knownMetrics: [String: DeviceMetrics] = [:]
 
-    /// The device's screen in points: how the accessibility reads tell a
-    /// window from a full-screen app. A running session's metrics follow a
-    /// foldable's live panel; with none, the device type's, without making a
-    /// session just to ask. Nil when neither is known, and then no window
-    /// placement runs.
-    private func displayPointSize(_ udid: String) async -> CGSize? {
-        guard let metrics = await displayMetrics(udid) else { return nil }
+    /// Device-type metrics can still describe the cover panel after unfolding.
+    /// Use the same live, oriented point size for placement and the snapshot.
+    private static func displayPointSize(metrics: DeviceMetrics?, stamp: FrameCapture.FrameStamp?, orientation: String?) -> CGSize? {
+        guard let metrics else { return nil }
+        if let stamp, stamp.width > 0, stamp.height > 0, metrics.scale > 0 {
+            let w = Double(stamp.width) / metrics.scale
+            let h = Double(stamp.height) / metrics.scale
+            let turns = rotationTurns(orientation: orientation, width: stamp.width, height: stamp.height)
+            return turns % 2 == 1 ? CGSize(width: h, height: w) : CGSize(width: w, height: h)
+        }
+        guard metrics.pointWidth > 0, metrics.pointHeight > 0 else { return nil }
         return CGSize(width: metrics.pointWidth, height: metrics.pointHeight)
+    }
+
+    private func displayPointSize(_ udid: String, context: CachedDisplayContext) async -> CGSize? {
+        let display = Self.accessibilityDisplay(from: context)
+        let stamp = context.isFoldable ? await sessions[udid]?.currentFrameStamp(preferredScreenID: display.id) : nil
+        return Self.displayPointSize(metrics: await displayMetrics(udid), stamp: stamp, orientation: display.orientation)
     }
 
     private func displayMetrics(_ udid: String) async -> DeviceMetrics? {
