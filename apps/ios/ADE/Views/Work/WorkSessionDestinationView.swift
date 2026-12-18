@@ -522,8 +522,8 @@ struct WorkSessionDestinationView: View {
   /// again when the account's live phone changes and after each turn (a turn
   /// is when a chat takes the phone); nil with none.
   @State var sponsoredHeldPhoneId: String?
-  /// Held send payload when a person tries to send on a DAEX Free Model while iPhone ATT tracking is off.
-  @State var pendingTrackingOffSend: (text: String, attachments: [WorkChatInputAttachment], deliveryMode: WorkActiveSendMode)? = nil
+  /// Resumes the suspended `sendMessage` call once the user resolves or dismisses the tracking-off recovery sheet.
+  @State var trackingOffRecoveryContinuation: CheckedContinuation<Bool, Never>? = nil
   @State var trackingOffRecoveryPresented = false
   /// Counts this chat's finished turns, so the held phone is read again after each.
   @State private var sponsoredTurnsEnded = 0
@@ -848,6 +848,25 @@ struct WorkSessionDestinationView: View {
     guard let state = accountCloud.account?.freeModels, state.available, state.granted,
           let summary = composerChatSummary else { return nil }
     return state.lists(summary.modelId ?? "") || state.lists(summary.model) ? state : nil
+  }
+
+  /// Resolves whether an outgoing send will actually run on a sponsored DAEX
+  /// Free Model: idle or resting-cloud sends carry any held model pick, whereas
+  /// active-turn steers still run on the active turn's model.
+  func sponsoredFreeModelsForOutgoingSend(useSteer: Bool) -> CloudFreeModelsState? {
+    guard let state = accountCloud.account?.freeModels, state.available, state.granted else { return nil }
+    let summary = useSteer
+      ? composerChatSummary
+      : workSummaryShowingHeldPick(composerChatSummary, heldModelPick(for: sessionId))
+    guard let summary else { return nil }
+    return state.lists(summary.modelId ?? "") || state.lists(summary.model) ? state : nil
+  }
+
+  func finishTrackingOffRecovery(shouldSend: Bool) {
+    let continuation = trackingOffRecoveryContinuation
+    trackingOffRecoveryContinuation = nil
+    trackingOffRecoveryPresented = false
+    continuation?.resume(returning: shouldSend)
   }
 
   var sessionCloudMachineKey: String? {
@@ -2529,24 +2548,17 @@ struct WorkSessionDestinationView: View {
       // downward swipe, so pulling down at the top of the thread (to load
       // older messages) closed the chat. Back is the button or the edge swipe.
       .adeAnalyticsScreen(.workSession)
-      .sheet(isPresented: $trackingOffRecoveryPresented) {
+      .sheet(
+        isPresented: $trackingOffRecoveryPresented,
+        onDismiss: { finishTrackingOffRecovery(shouldSend: false) }
+      ) {
         WorkTrackingOffRecoverySheet(
           onSwitchToOpenCodeZen: {
             let switched = await selectModel(workFreeModelFallbackDefaultId)
-            let pending = pendingTrackingOffSend
-            pendingTrackingOffSend = nil
-            trackingOffRecoveryPresented = false
-            if switched, let pending {
-              _ = await sendMessage(
-                pending.text,
-                attachments: pending.attachments,
-                deliveryMode: pending.deliveryMode
-              )
-            }
+            finishTrackingOffRecovery(shouldSend: switched)
           },
-          onDone: {
-            pendingTrackingOffSend = nil
-            trackingOffRecoveryPresented = false
+          onAuthorized: {
+            finishTrackingOffRecovery(shouldSend: true)
           }
         )
       }
@@ -2933,6 +2945,7 @@ struct WorkSessionDestinationView: View {
         await adoptRemoteRosterRowWhenListed()
       }
       .onDisappear {
+        finishTrackingOffRecovery(shouldSend: false)
         chatDestinationVisible = false
         syncService.noteChatDestinationDisappeared(sessionId: sessionId)
         detachThreadModel()

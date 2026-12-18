@@ -163,10 +163,11 @@ export type GithubAppSignupMeta = {
 };
 
 export type GithubAppAccountAuthStartRequest = {
-  client: GithubAppClientKind;
+  /** Only clients with a verified callback destination may run 1-step account auth. */
+  client: "web" | "ios";
   /** `install` (default): one-screen Install & Authorize; `authorize`: sign-in only (returning user or direct fallback). */
   mode?: "install" | "authorize";
-  /** Web only: must start with a trusted web client origin + "/". */
+  /** Web only (required for `web`): must start with a trusted web client origin + "/". */
   returnTo?: string;
   /** iOS only: callback URL scheme (`ade` or `ade-beta`). */
   clientScheme?: "ade" | "ade-beta";
@@ -177,7 +178,7 @@ export type GithubAppAccountAuthStartRequest = {
 export type GithubAppAccountAuthStartResponse = {
   signInId: string;
   authorizeUrl: string;
-  /** Held only by the originating client and sent back to `POST /github/app/auth/redeem`. */
+  /** Held only by the originating client and sent back alongside `callbackCode` to `POST /github/app/auth/redeem`. */
   redeemSecret: string;
   expiresAt: number;
   connectMode: GithubAppConnectMode;
@@ -186,11 +187,13 @@ export type GithubAppAccountAuthStartResponse = {
 export type GithubAppAccountAuthRedeemRequest = {
   signInId: string;
   redeemSecret: string;
+  /** Single-use code delivered only to the trusted callback redirect (`?code=...`). */
+  callbackCode: string;
 };
 
 export type GithubAppAccountAuthRedeemResponse = {
   status: GithubAppSignInStatus;
-  resultCode: "ok" | "denied" | "error" | "requested" | "no_verified_email" | null;
+  resultCode: "ok" | "denied" | "error" | "requested" | "no_verified_email" | "two_factor_required" | "account_locked" | null;
   /** Single-use Clerk `sign_in_token` (present only once when `status === "done"`). */
   ticket?: string;
   githubLogin?: string | null;

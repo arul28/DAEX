@@ -24,7 +24,6 @@ const PROVIDER_LABEL: Record<string, string> = {
   oauth_apple: "Apple",
 };
 const RESEND_COOLDOWN_SEC = 30;
-const DIRECT_SIGN_IN_HINT_DELAY_MS = 6_000;
 
 // Loads only when an error shows, like the rest of the card's notices.
 const Banner = lazy(() => import("../ui/notice/Banner").then((module) => ({ default: module.Banner })));
@@ -79,10 +78,9 @@ export function ClerkSignInPanel({
   onUnavailable: () => void;
 }) {
   const flow = useClerkSignIn(setup);
-  const { step, environment, error, busy, lastUsedProvider } = flow;
+  const { step, environment, error, busy, lastUsedProvider, showDirectGithubFallback } = flow;
   const [email, setEmail] = useState("");
   const [emailOpen, setEmailOpen] = useState(() => lastUsedProvider === "email");
-  const [showDirectGithubFallback, setShowDirectGithubFallback] = useState(false);
   const [code, setCode] = useState("");
   const [copiedLink, setCopiedLink] = useState(false);
   const copyTimerRef = useRef<number | null>(null);
@@ -90,13 +88,6 @@ export function ClerkSignInPanel({
   const emailInputRef = useRef<HTMLInputElement | null>(null);
   const codeKey = step.kind === "code" ? step.attemptId : null;
   const resendLeft = useCountdown(RESEND_COOLDOWN_SEC, step.kind === "code" ? `${step.attemptId}:${step.sends}` : null);
-
-  useEffect(() => {
-    setShowDirectGithubFallback(false);
-    if (busy !== "oauth_oauth_github") return;
-    const timer = window.setTimeout(() => setShowDirectGithubFallback(true), DIRECT_SIGN_IN_HINT_DELAY_MS);
-    return () => window.clearTimeout(timer);
-  }, [busy]);
 
   useEffect(() => {
     if (emailOpen) emailInputRef.current?.focus();
@@ -286,7 +277,7 @@ export function ClerkSignInPanel({
             })}
           </div>
         ) : null}
-        {showDirectGithubFallback ? (
+        {showDirectGithubFallback && !anyBusy ? (
           <button
             type="button"
             className="ade-glass-link ade-clerk-centered"

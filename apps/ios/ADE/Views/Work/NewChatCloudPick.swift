@@ -68,11 +68,12 @@ struct NewChatCloudPick {
     os = onMac ? "mac" : nil
     sizeId = onMac || !isNewLane ? nil : pickedSizeId.wrappedValue
     sizeChoice = onMac || !isNewLane ? nil : (sizePicked.wrappedValue ? "picked" : "default")
-    // Progressive disclosure: on a brand-new free-plan user's very first cloud
-    // launch (zero cloud computers, zero active launches, no manual size/Mac pick),
-    // default silently to Linux Small instead of confronting them with an OS/size
-    // decision before they've sent a single message.
-    let isFirstTimeFreeCloud = (account?.currentPlanId ?? "free") == "free"
+    // Progressive disclosure: once the account has loaded, on a brand-new free-plan
+    // user's very first cloud launch (zero cloud computers, zero active launches,
+    // no manual size/Mac pick), default silently to Linux Small instead of confronting
+    // them with an OS/size decision before they've sent a single message.
+    let isFirstTimeFreeCloud = account != nil
+      && account?.currentPlanId == "free"
       && (account?.computers?.total ?? 0) == 0
       && cloudLaunches.entries.isEmpty
       && !sizePicked.wrappedValue

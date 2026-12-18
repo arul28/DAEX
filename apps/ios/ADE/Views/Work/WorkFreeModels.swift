@@ -1110,6 +1110,9 @@ struct WorkFreeModelsGateSheet: View {
   let onClose: () -> Void
   /// Not now saves the no (`WorkFreeModelsConsentSheet.onDecline`); nil only closes.
   var onDecline: (@MainActor () async -> String?)? = nil
+  /// Local-only switch to OpenCode Zen from the tracking-off recovery sheet.
+  /// Never revokes an already-granted account consent on the server.
+  var onSwitchToOpenCodeZen: (@MainActor () async -> Void)? = nil
   @ObservedObject private var accountStore = AccountCloudStore.shared
   @ObservedObject private var sponsoredStore = CloudSponsoredStore.shared
   @Environment(\.scenePhase) private var scenePhase
@@ -1154,13 +1157,12 @@ struct WorkFreeModelsGateSheet: View {
       case .trackingOff:
         WorkTrackingOffRecoverySheet(
           onSwitchToOpenCodeZen: {
-            if let onDecline {
-              _ = await onDecline()
+            if let onSwitchToOpenCodeZen {
+              await onSwitchToOpenCodeZen()
             } else {
               onClose()
             }
-          },
-          onDone: onClose
+          }
         )
       case .consent:
         WorkFreeModelsConsentSheet(modelName: modelName, onAgree: onAgree, onNotNow: onClose, onDecline: onDecline)
@@ -1189,15 +1191,16 @@ struct WorkFreeModelsGateSheet: View {
 /// Custom recovery sheet shown whenever a person tries to send on an
 /// ad-supported DAEX Free Model while Apple App Tracking Transparency is off.
 /// Keeps their draft intact and offers three direct paths:
-/// 1. Switch & send with OpenCode Zen (free, no ads, no tracking) — primary filled CTA
-/// 2. Use your own AI subscription (Claude, Codex, Copilot, Cursor…) right from iPhone
-/// 3. Quiet "Tracking settings ›" footer link (asks ATT if not determined, else opens Settings)
+/// 1. Allow tracking (asks ATT if not determined, else opens Settings) — primary filled CTA
+/// 2. Switch to OpenCode Zen (free, no ads or tracking, with OpenCode mark)
+/// 3. Use your own AI subscription (Claude, Codex, Copilot, Cursor…) right from iPhone
 struct WorkTrackingOffRecoverySheet: View {
   let onSwitchToOpenCodeZen: @MainActor () async -> Void
-  let onDone: () -> Void
+  /// Invoked when ATT tracking becomes authorized (prompt accepted or enabled in Settings).
+  /// Leave nil inside `WorkFreeModelsGateSheet` so its phase transition advances to `.ready` / `onReady()`.
+  var onAuthorized: (() -> Void)? = nil
 
   @ObservedObject private var sponsoredStore = CloudSponsoredStore.shared
-  @Environment(\.scenePhase) private var scenePhase
   @State private var switching = false
   @State private var providerSignInOpen = false
 
@@ -1223,7 +1226,7 @@ struct WorkTrackingOffRecoverySheet: View {
             Task { @MainActor in
               await sponsoredStore.askTrackingOnce()
               if sponsoredStore.tracking == CloudSponsoredTracking.authorized {
-                onDone()
+                onAuthorized?()
               }
             }
           } else if let url = URL(string: UIApplication.openSettingsURLString) {
@@ -1257,7 +1260,14 @@ struct WorkTrackingOffRecoverySheet: View {
         .accessibilityIdentifier("Work.TrackingOff.Settings")
 
         // Option 2 (Secondary with OpenCode logo): Switch to OpenCode Zen — free, no ads, no tracking.
-        Button {
+        secondaryOptionRow(
+          title: "OpenCode Zen",
+          subtitle: "Free · no ads or tracking",
+          cta: "Switch",
+          brand: ADEBrand.provider("opencode"),
+          busy: switching,
+          identifier: "Work.TrackingOff.SwitchOpenCodeZen"
+        ) {
           guard !switching else { return }
           switching = true
           ProductAnalytics.shared.captureOnboardingAction(.freeModelsTrackingRecovery, outcome: ADEAnalyticsTrackingRecoveryOutcome.opencodeZen.rawValue)
@@ -1265,80 +1275,20 @@ struct WorkTrackingOffRecoverySheet: View {
             await onSwitchToOpenCodeZen()
             switching = false
           }
-        } label: {
-          HStack(spacing: 12) {
-            ADEBrandTile(brand: ADEBrand.provider("opencode"), size: 34)
-            VStack(alignment: .leading, spacing: 2) {
-              Text("OpenCode Zen")
-                .font(.subheadline.weight(.semibold))
-                .foregroundStyle(ADEColor.textPrimary)
-              Text("Free · no ads or tracking")
-                .font(.caption)
-                .foregroundStyle(ADEColor.textSecondary)
-                .fixedSize(horizontal: false, vertical: true)
-            }
-            Spacer(minLength: 8)
-            if switching {
-              ProgressView().controlSize(.small)
-            } else {
-              HStack(spacing: 4) {
-                Text("Switch")
-                  .font(.caption.weight(.semibold))
-                Image(systemName: "chevron.right")
-                  .font(.caption2.weight(.semibold))
-              }
-              .foregroundStyle(ADEColor.accentText)
-            }
-          }
-          .padding(14)
-          .frame(maxWidth: .infinity, alignment: .leading)
-          .background(ADEKit.surface.opacity(0.78), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-          .overlay {
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-              .strokeBorder(ADEKit.edge, lineWidth: 0.75)
-              .allowsHitTesting(false)
-          }
         }
-        .buttonStyle(.plain)
-        .disabled(switching)
-        .accessibilityIdentifier("Work.TrackingOff.SwitchOpenCodeZen")
 
         // Option 3 (Secondary): Sign into your own AI subscription directly from iPhone.
-        Button {
+        secondaryOptionRow(
+          title: "Use your own plan",
+          subtitle: "Claude, Codex, Copilot & more",
+          cta: "Sign in",
+          brand: nil,
+          busy: false,
+          identifier: "Work.TrackingOff.UseOwnPlan"
+        ) {
           ProductAnalytics.shared.captureOnboardingAction(.freeModelsTrackingRecovery, outcome: ADEAnalyticsTrackingRecoveryOutcome.ownPlan.rawValue)
           providerSignInOpen = true
-        } label: {
-          HStack(spacing: 12) {
-            VStack(alignment: .leading, spacing: 2) {
-              Text("Use your own plan")
-                .font(.subheadline.weight(.semibold))
-                .foregroundStyle(ADEColor.textPrimary)
-              Text("Claude, Codex, Copilot & more")
-                .font(.caption)
-                .foregroundStyle(ADEColor.textSecondary)
-                .lineLimit(1)
-            }
-            Spacer(minLength: 8)
-            HStack(spacing: 4) {
-              Text("Sign in")
-                .font(.caption.weight(.semibold))
-              Image(systemName: "chevron.right")
-                .font(.caption2.weight(.semibold))
-            }
-            .foregroundStyle(ADEColor.accentText)
-          }
-          .padding(14)
-          .frame(maxWidth: .infinity, alignment: .leading)
-          .background(ADEKit.surface.opacity(0.78), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-          .overlay {
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-              .strokeBorder(ADEKit.edge, lineWidth: 0.75)
-              .allowsHitTesting(false)
-          }
         }
-        .buttonStyle(.plain)
-        .disabled(switching)
-        .accessibilityIdentifier("Work.TrackingOff.UseOwnPlan")
       }
       .padding(20)
       .frame(maxWidth: .infinity, alignment: .leading)
@@ -1351,8 +1301,10 @@ struct WorkTrackingOffRecoverySheet: View {
     .onAppear {
       ProductAnalytics.shared.captureOnboardingAction(.freeModelsTrackingRecovery, outcome: ADEAnalyticsTrackingRecoveryOutcome.shown.rawValue)
     }
-    .onChange(of: scenePhase) { _, next in
-      if next == .active { sponsoredStore.refreshTracking() }
+    .onChange(of: sponsoredStore.tracking) { _, next in
+      if next == CloudSponsoredTracking.authorized {
+        onAuthorized?()
+      }
     }
     .sheet(isPresented: $providerSignInOpen) {
       NavigationStack {
@@ -1370,6 +1322,56 @@ struct WorkTrackingOffRecoverySheet: View {
         }
       }
     }
+  }
+
+  private func secondaryOptionRow(
+    title: String,
+    subtitle: String,
+    cta: String,
+    brand: ADEBrand?,
+    busy: Bool,
+    identifier: String,
+    action: @escaping () -> Void
+  ) -> some View {
+    Button(action: action) {
+      HStack(spacing: 12) {
+        if let brand {
+          ADEBrandTile(brand: brand, size: 34)
+        }
+        VStack(alignment: .leading, spacing: 2) {
+          Text(title)
+            .font(.subheadline.weight(.semibold))
+            .foregroundStyle(ADEColor.textPrimary)
+          Text(subtitle)
+            .font(.caption)
+            .foregroundStyle(ADEColor.textSecondary)
+            .fixedSize(horizontal: false, vertical: true)
+        }
+        Spacer(minLength: 8)
+        if busy {
+          ProgressView().controlSize(.small)
+        } else {
+          HStack(spacing: 4) {
+            Text(cta)
+              .font(.caption.weight(.semibold))
+            Image(systemName: "chevron.right")
+              .font(.caption2.weight(.semibold))
+          }
+          .foregroundStyle(ADEColor.accentText)
+        }
+      }
+      .padding(14)
+      .frame(maxWidth: .infinity, alignment: .leading)
+      .background(ADEKit.surface.opacity(0.78), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+      .overlay {
+        RoundedRectangle(cornerRadius: 14, style: .continuous)
+          .strokeBorder(ADEKit.edge, lineWidth: 0.75)
+          .allowsHitTesting(false)
+      }
+    }
+    .buttonStyle(.plain)
+    .disabled(switching)
+    .accessibilityIdentifier(identifier)
   }
 }
 
@@ -1608,15 +1610,26 @@ struct WorkCloudFreeModelsAskSheet: ViewModifier {
 
   func body(content: Content) -> some View {
     content.sheet(item: $ask) { ask in
-      WorkFreeModelsGateSheet(modelId: ask.modelId, modelName: ask.modelName) {
-        await answer(ask, CloudSponsoredState.granted)
-      } onReady: {
-        finish(ask, CloudSponsoredState.granted)
-      } onClose: {
-        finish(ask, nil)
-      } onDecline: {
-        await answer(ask, CloudSponsoredState.declined)
-      }
+      WorkFreeModelsGateSheet(
+        modelId: ask.modelId,
+        modelName: ask.modelName,
+        onAgree: {
+          await answer(ask, CloudSponsoredState.granted)
+        },
+        onReady: {
+          finish(ask, CloudSponsoredState.granted)
+        },
+        onClose: {
+          finish(ask, nil)
+        },
+        onDecline: {
+          await answer(ask, CloudSponsoredState.declined)
+        },
+        onSwitchToOpenCodeZen: {
+          // Local switch for this draft only — do not overwrite an existing account-wide consent.
+          finish(ask, CloudSponsoredState.declined)
+        }
+      )
       .onDisappear { ask.answer(nil) }
     }
   }

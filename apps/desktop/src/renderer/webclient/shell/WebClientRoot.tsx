@@ -868,6 +868,12 @@ export function WebClientRoot({
           const handoffSurface = handoffSignupSurface(window.location.search);
           const handoffCode = parseCloudCode(new URLSearchParams(window.location.search).get("invite"));
           const handoffPromo = handoffCode?.kind === "promo" ? handoffCode.code : null;
+          const handoffLandingUrl = window.location.href;
+          if (window.location.search.includes("githubAuth=")) {
+            const clean = new URL(window.location.href);
+            for (const key of ["githubAuth", "status", "setup", "code"]) clean.searchParams.delete(key);
+            window.history.replaceState(null, "", `${clean.pathname}${clean.search}`);
+          }
           const setup: ClerkSignInSetup | undefined = handoffFapiBase
             ? {
                 fapiBase: handoffFapiBase,
@@ -875,7 +881,8 @@ export function WebClientRoot({
                 fresh: handoff.fresh,
                 oauthReturnUrl: `${window.location.origin}${WEB_CLIENT_SIGN_IN_RETURN_PATH}?continue=${encodeURIComponent(handoff.continueUrl)}${handoffSurface ? `&surface=${handoffSurface}` : ""}${handoffPromo ? `&invite=${handoffPromo}` : ""}`,
                 resumeOAuth: path === WEB_CLIENT_SIGN_IN_RETURN_PATH,
-                ...(handoffSurface ? { signupOrigin: { surface: handoffSurface, promoCode: () => handoffPromo, source: webSignupSource(), entry: webSignupEntry(), attribution: webSignupAttribution() } } : {}),
+                landingUrl: handoffLandingUrl,
+                ...(handoffSurface ? { signupOrigin: { surface: handoffSurface, promoCode: () => handoffPromo, source: webSignupSource(), entry: webSignupEntry(), attribution: webSignupAttribution(), anonId: webSignupAnonId() } } : {}),
                 finish: (decorate) => {
                   window.location.assign(decorate(handoff.continueUrl));
                 },

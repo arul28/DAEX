@@ -119,9 +119,9 @@ function LanePicker({ value, cloud, lanes, lanesLoading, lanesFailed, onRetryLan
   onChange: (value: HomeLaneChoice) => void;
 }) {
   const [open, setOpen] = useState(false);
-  const options: Array<{ value: HomeLaneChoice; label: string; detail: string | null; icon: typeof GitFork; color?: string | null; disabled?: boolean }> = [
+  const baseOptions: Array<{ value: HomeLaneChoice; label: string; detail: string | null; icon: typeof GitFork; color?: string | null }> = [
     { value: "new-lane", label: "New lane", detail: "New branch and worktree", icon: GitFork },
-    // On DAEX Cloud every chat runs in its own lane; hide the disabled Primary row there.
+    // On DAEX Cloud every chat runs in its own lane; hide Primary there.
     ...(cloud
       ? []
       : [{
@@ -130,20 +130,21 @@ function LanePicker({ value, cloud, lanes, lanesLoading, lanesFailed, onRetryLan
           detail: "The project's current checkout",
           icon: GitBranch,
         }]),
-    ...lanes.map((lane) => {
-      const branch = lane.branchRef.replace(/^refs\/heads\//, "");
-      const name = laneDisplayName(lane);
-      const value: HomeLaneChoice = { laneId: lane.id };
-      return {
-        value,
-        label: name,
-        // The branch, when the lane's name does not already say it.
-        detail: branch && branch !== name ? branch : null,
-        icon: GitBranch,
-        color: lane.color,
-      };
-    }),
   ];
+  const laneOptions: typeof baseOptions = lanes.map((lane) => {
+    const branch = lane.branchRef.replace(/^refs\/heads\//, "");
+    const name = laneDisplayName(lane);
+    const value: HomeLaneChoice = { laneId: lane.id };
+    return {
+      value,
+      label: name,
+      // The branch, when the lane's name does not already say it.
+      detail: branch && branch !== name ? branch : null,
+      icon: GitBranch,
+      color: lane.color,
+    };
+  });
+  const options = [...baseOptions, ...laneOptions];
   const selectedKey = laneChoiceKey(value);
   const current = options.find((option) => laneChoiceKey(option.value) === selectedKey) ?? options[0];
   const Icon = current.icon;
@@ -164,8 +165,7 @@ function LanePicker({ value, cloud, lanes, lanesLoading, lanesFailed, onRetryLan
   const row = (option: (typeof options)[number]) => (
     <DropdownMenu.Item
       key={laneChoiceKey(option.value)}
-      disabled={option.disabled}
-      className={cn(MENU_ITEM_CLASS, "text-[12px] outline-none data-[disabled]:opacity-45")}
+      className={cn(MENU_ITEM_CLASS, "text-[12px] outline-none")}
       onSelect={() => onChange(option.value)}
     >
       {option.color ? (
@@ -199,7 +199,7 @@ function LanePicker({ value, cloud, lanes, lanesLoading, lanesFailed, onRetryLan
           className={cn(POPOVER_SURFACE_CLASS, "flex w-[260px] flex-col overflow-hidden p-1 font-sans")}
           style={{ zIndex: Z_LAYERS.popover, maxHeight: "min(380px, var(--radix-dropdown-menu-content-available-height))" }}
         >
-          {options.slice(0, 2).map(row)}
+          {baseOptions.map(row)}
           {lanesLoading ? (
             <>
               <DropdownMenu.Separator className="my-1 h-px shrink-0 bg-fg/[0.07]" />
@@ -219,12 +219,12 @@ function LanePicker({ value, cloud, lanes, lanesLoading, lanesFailed, onRetryLan
                 <span className="shrink-0 text-[11px] text-fg/80">Try again</span>
               </DropdownMenu.Item>
             </>
-          ) : lanes.length > 0 ? (
+          ) : laneOptions.length > 0 ? (
             <>
               <DropdownMenu.Separator className="my-1 h-px shrink-0 bg-fg/[0.07]" />
               <DropdownMenu.Label className={MENU_LABEL_CLASS}>Lanes</DropdownMenu.Label>
               <div className={cn(MENU_SCROLL_CLASS, "min-h-0 flex-1 overflow-y-auto")}>
-                {options.slice(2).map(row)}
+                {laneOptions.map(row)}
               </div>
             </>
           ) : null}
@@ -970,21 +970,19 @@ export default function HomeComposer({
             )
           ) : null}
           {selected && !personal && (pick || syntheticCloudChosen) ? (
-            <>
-              <LanePicker
-                value={laneControlValue}
-                cloud={isCloudTarget}
-                lanes={destinationLanes}
-                lanesLoading={destinationLanesLoading}
-                lanesFailed={destinationLanesFailed}
-                onRetryLanes={() => {
-                  setLanesEntry(null);
-                  setLaneReadAttempt((attempt) => attempt + 1);
-                }}
-                disabled={locked}
-                onChange={setLaneChoice}
-              />
-            </>
+            <LanePicker
+              value={laneControlValue}
+              cloud={isCloudTarget}
+              lanes={destinationLanes}
+              lanesLoading={destinationLanesLoading}
+              lanesFailed={destinationLanesFailed}
+              onRetryLanes={() => {
+                setLanesEntry(null);
+                setLaneReadAttempt((attempt) => attempt + 1);
+              }}
+              disabled={locked}
+              onChange={setLaneChoice}
+            />
           ) : null}
           {selected && !personal && !isCloudTarget && pick && onShelfAction ? (
             <div className="ml-auto flex shrink-0 items-center gap-1">

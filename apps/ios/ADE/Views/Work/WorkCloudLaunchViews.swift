@@ -611,7 +611,7 @@ struct WorkCloudLaunchSetupCard: View {
           .padding(.vertical, 4)
         }
         .buttonStyle(.plain)
-        if inlineCancelOnly {
+        if canCancel {
           Text("·")
             .font(.caption)
             .foregroundStyle(ADEColor.textMuted.opacity(0.5))
@@ -917,25 +917,19 @@ struct WorkCloudLaunchSetupCard: View {
 
   // MARK: Actions
 
-  /// While a cloud launch is simply starting (no Open/Retry/Hide action yet),
-  /// Cancel lives quietly inline beside Details so the card doesn't render an
-  /// empty hairline footer strip at the bottom.
-  private var inlineCancelOnly: Bool {
-    let canCancel = !entry.failed && !running && record != nil
-    let canRetry = entry.failed && !entry.cancelled && !launches.isReplaced(entry.launchId, instances: syncService.cloudServerInstances)
-    let canOpen = showsOpen && running && !entry.isLane && record?.sessionId != nil
-    let canHide = entry.failed || (running && entry.isLane)
-    return canCancel && !canRetry && !canOpen && !canHide
+  /// While a cloud launch is actively starting, Cancel lives quietly inline
+  /// beside Details so the card doesn't render an empty hairline footer strip.
+  private var canCancel: Bool {
+    !entry.failed && !running && record != nil
   }
 
   @ViewBuilder
   private var footer: some View {
-    let canCancel = !entry.failed && !running && record != nil && !inlineCancelOnly
     // A failed launch a later one replaced is not retried (a second computer).
     let canRetry = entry.failed && !entry.cancelled && !launches.isReplaced(entry.launchId, instances: syncService.cloudServerInstances)
     let canOpen = showsOpen && running && !entry.isLane && record?.sessionId != nil
     let canHide = entry.failed || (running && entry.isLane)
-    if canCancel || canRetry || canOpen || canHide {
+    if canRetry || canOpen || canHide {
       VStack(alignment: .leading, spacing: 0) {
         WorkChatLaunchHairline()
           .padding(.top, 8)
@@ -962,15 +956,6 @@ struct WorkCloudLaunchSetupCard: View {
           }
           if canHide {
             WorkChatLaunchCapsuleButton(title: "Hide", symbol: "eye.slash") { launches.hide(entry.launchId) }
-          }
-          if canCancel {
-            WorkChatLaunchCapsuleButton(
-              title: entry.isLane ? "Stop" : "Cancel",
-              symbol: "xmark",
-              busy: busy == "cancel"
-            ) {
-              cancelConfirmationPresented = true
-            }
           }
         }
         .disabled(busy != nil)

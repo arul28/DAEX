@@ -796,11 +796,21 @@ struct HubGuidedStartCard: View {
       }
 
       if let errorText {
-        Text(errorText)
-          .font(.caption)
-          .foregroundStyle(ADEColor.dangerText)
-          .multilineTextAlignment(.center)
-          .fixedSize(horizontal: false, vertical: true)
+        VStack(spacing: 6) {
+          Text(errorText)
+            .font(.caption)
+            .foregroundStyle(ADEColor.dangerText)
+            .multilineTextAlignment(.center)
+            .fixedSize(horizontal: false, vertical: true)
+          if github.state.isConnected && repos.isEmpty && !loadingRepos {
+            Button("Try again") {
+              Task { await loadRepos() }
+            }
+            .font(.caption.weight(.semibold))
+            .foregroundStyle(ADEColor.accentText)
+            .buttonStyle(.plain)
+          }
+        }
       }
 
       if github.state.isConnected {
@@ -831,9 +841,14 @@ struct HubGuidedStartCard: View {
   private func loadRepos() async {
     guard !loadingRepos else { return }
     loadingRepos = true
+    errorText = nil
     defer { loadingRepos = false }
-    if case .success(let list) = await GitHubDirectClient.shared.listRepositories() {
+    switch await GitHubDirectClient.shared.listRepositories() {
+    case .success(let list):
       repos = list.sorted { ($0.pushedAt ?? "") > ($1.pushedAt ?? "") }
+    case .failure(let error):
+      let detail = (error as? LocalizedError)?.errorDescription ?? ""
+      errorText = detail.isEmpty ? "Couldn't load your GitHub repositories." : detail
     }
   }
 
@@ -855,15 +870,26 @@ struct HubGuidedStartCard: View {
     }
   }
 
-  private func relativePushed(_ iso: String?) -> String? {
-    guard let iso, !iso.isEmpty else { return nil }
+  private static let isoFractionalParser: ISO8601DateFormatter = {
     let parser = ISO8601DateFormatter()
     parser.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-    let date = parser.date(from: iso) ?? ISO8601DateFormatter().date(from: iso)
-    guard let date else { return nil }
+    return parser
+  }()
+
+  private static let isoPlainParser = ISO8601DateFormatter()
+
+  private static let relativeDateFormatter: RelativeDateTimeFormatter = {
     let formatter = RelativeDateTimeFormatter()
     formatter.unitsStyle = .abbreviated
-    return formatter.localizedString(for: date, relativeTo: Date())
+    return formatter
+  }()
+
+  private func relativePushed(_ iso: String?) -> String? {
+    guard let iso, !iso.isEmpty else { return nil }
+    guard let date = Self.isoFractionalParser.date(from: iso) ?? Self.isoPlainParser.date(from: iso) else {
+      return nil
+    }
+    return Self.relativeDateFormatter.localizedString(for: date, relativeTo: Date())
   }
 }
 

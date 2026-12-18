@@ -104,7 +104,7 @@ extension WorkSessionDestinationView {
         return await openSideChatFromComposer(prompt: side.prompt)
       }
     }
-    let useSteer = shouldSteerActiveTurn
+    var useSteer = shouldSteerActiveTurn
     guard !sending || useSteer else { return false }
     // Pending thread comments marked for the next send ride this message. A
     // manual `/compact` is a command, not a reply, so it never takes them.
@@ -115,11 +115,25 @@ extension WorkSessionDestinationView {
     guard !text.isEmpty || includeThreadComments else { return false }
     guard canSendChatMessages else { return false }
     // Hard block: never send on an ad-supported DAEX Free Model while ATT tracking is off.
-    if sponsoredFreeModels != nil,
+    // Suspend inside `sendMessage` while the recovery sheet is open so switching to
+    // OpenCode Zen or turning on tracking completes the send in-place and clears the composer draft.
+    if sponsoredFreeModelsForOutgoingSend(useSteer: useSteer) != nil,
        CloudSponsoredStore.shared.tracking != CloudSponsoredTracking.authorized {
-      pendingTrackingOffSend = (text: text, attachments: inputAttachments, deliveryMode: deliveryMode)
-      trackingOffRecoveryPresented = true
-      return false
+      finishTrackingOffRecovery(shouldSend: false)
+      let shouldSend = await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
+        trackingOffRecoveryContinuation = continuation
+        trackingOffRecoveryPresented = true
+      }
+      guard shouldSend else { return false }
+      // Refresh steer/send preconditions after suspending across the recovery sheet.
+      useSteer = shouldSteerActiveTurn
+      guard !sending || useSteer, canSendChatMessages else { return false }
+      // Re-verify after recovery: if the outgoing send is still on an ad-supported
+      // model without tracking authorized, refuse to send.
+      if sponsoredFreeModelsForOutgoingSend(useSteer: useSteer) != nil,
+         CloudSponsoredStore.shared.tracking != CloudSponsoredTracking.authorized {
+        return false
+      }
     }
     if workChatBlocksManualCompactSend(
       text: text,

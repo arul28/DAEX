@@ -254,7 +254,10 @@ function formatElapsedMmSs(ms: number): string {
   return `${min}:${sec < 10 ? "0" : ""}${sec}`;
 }
 
-function liveStepHeadline(rows: readonly SetupStep[], repoLabel: string | null): string {
+function liveStepHeadline(rows: readonly SetupStep[], repoLabel: string | null, phase: CardPhase): string {
+  if (phase === "cancelled") return "Cancelled";
+  if (phase === "failed") return "Couldn't start";
+  if (phase === "ready") return "Ready";
   const active = rows.find((row) => row.state === "running" || row.state === "waiting")
     ?? rows.find((row) => row.state === "failed")
     ?? rows.find((row) => row.state === "todo");
@@ -399,12 +402,12 @@ function firstWords(text: string): string {
 }
 
 /** 4-segment progress bar + single live status line, with full step list tucked under Details. */
-function CompactSteps({ rows, repoLabel }: { rows: readonly SetupStep[]; repoLabel: string | null }) {
+function CompactSteps({ rows, repoLabel, phase }: { rows: readonly SetupStep[]; repoLabel: string | null; phase: CardPhase }) {
   const [detailsOpen, setDetailsOpen] = useState(false);
   const waitingSignIn = rows.find((row) => row.id === "sign-in" && row.state === "waiting" && row.detail);
-  const waitingApproval = rows.find((row) => row.id === "computer" && row.state === "waiting" && row.detail);
-  const activeDetail = waitingSignIn ?? waitingApproval ?? null;
-  const headline = liveStepHeadline(rows, repoLabel);
+  const computerDetail = rows.find((row) => row.id === "computer" && (row.state === "waiting" || row.state === "running") && row.detail);
+  const activeDetail = waitingSignIn ?? computerDetail ?? null;
+  const headline = liveStepHeadline(rows, repoLabel, phase);
 
   return (
     <div className="flex flex-col gap-2">
@@ -442,7 +445,12 @@ function CompactSteps({ rows, repoLabel }: { rows: readonly SetupStep[]; repoLab
         <div className="px-0.5">{activeDetail.detail}</div>
       ) : null}
       {detailsOpen ? (
-        <SetupSteps steps={rows} label={`Getting ${BRAND.CLOUD_NAME} ready`} />
+        <SetupSteps
+          steps={activeDetail?.detail
+            ? rows.map((row) => (row.id === activeDetail.id ? { ...row, detail: undefined } : row))
+            : rows}
+          label={`Getting ${BRAND.CLOUD_NAME} ready`}
+        />
       ) : null}
     </div>
   );
@@ -483,10 +491,7 @@ export function CloudSetupCard({
   entry: AccountCloudLaunchEntry;
   /** The started chat's state, when known; the ready line says it. */
   chatState?: LaunchChatState | null;
-  /**
-   * Above a composer, where height is short: only the step that is happening
-   * now (or failed), with how many are done, and no closing note.
-   */
+  /** Above a composer, where height is tight: omits the closing reassurance note. */
   compact?: boolean;
   /** Opens the chat on the cloud computer once it exists. */
   onOpenChat?: (record: CloudLaunchRecord) => void;
@@ -608,7 +613,7 @@ export function CloudSetupCard({
         ) : null}
       </header>
       <div className="kit-card-body flex flex-col gap-2.5" style={{ paddingTop: 4 }}>
-        <CompactSteps rows={rows} repoLabel={repoLabel} />
+        <CompactSteps rows={rows} repoLabel={repoLabel} phase={phase} />
         {!failed && phase !== "cancelled" && shouldShowFirstLaunchSnapshotNotice(record?.snapshot) ? (
           <p
             data-testid="cloud-setup-snapshot-notice"

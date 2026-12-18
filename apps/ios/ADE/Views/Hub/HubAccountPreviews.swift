@@ -388,8 +388,7 @@ enum AccountProjectScreenPreviews {
     case "duo-account-tracking-recovery":
       return AnyView(AccountSheetPreviewHost {
         WorkTrackingOffRecoverySheet(
-          onSwitchToOpenCodeZen: {},
-          onDone: {}
+          onSwitchToOpenCodeZen: {}
         )
       })
     default:

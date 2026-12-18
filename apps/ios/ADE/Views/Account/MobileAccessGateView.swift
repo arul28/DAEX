@@ -1,4 +1,3 @@
-import AuthenticationServices
 import SwiftUI
 
 struct MobileAccessGateView: View {
@@ -24,14 +23,12 @@ struct MobileAccessGateView: View {
   private var syncService: SyncService { syncPublishes.service }
   @State private var presentedSheet: MobileAccessGateSheet?
   @State private var openSignInWithEmail = false
-  @State private var gateSignInBusy: GateSignInBusy?
+  @State private var gateSignInBusy: ADEAnalyticsSignInProvider?
   @State private var gateDirectGithubFallback = false
   @State private var accountConnectionError: String?
   @State private var pinPreset: PinPreset?
   @State private var pinSetupRoute: PinSetupRoute?
   @State private var appeared = false
-
-  private enum GateSignInBusy: Equatable { case github, apple, google }
 
   var body: some View {
     // Lift the single column slightly when showing a single CTA; keep balanced when the full sign-in stack is on the gate.
@@ -132,8 +129,7 @@ struct MobileAccessGateView: View {
   }
 
   private var accountActions: some View {
-    let lastUsed = AccountService.lastSignInProvider
-    return VStack(spacing: 12) {
+    VStack(spacing: 12) {
       if accountLoading {
         HStack(spacing: 8) {
           ProgressView().controlSize(.small)
@@ -159,48 +155,14 @@ struct MobileAccessGateView: View {
         .disabled(!accountConfigured)
       } else if accountConfigured {
         VStack(spacing: 10) {
-          AccountProviderButton(
-            label: "Continue with GitHub",
-            identifier: "account-sign-in-github",
-            asset: "ProviderGitHub",
-            foreground: scheme == .dark ? ADEColor.pageBackground : .white,
-            prominent: true,
-            badge: lastUsed == "github" ? "Last used" : nil,
-            isBusy: gateSignInBusy == .github
-          ) {
-            await gateSignInGithub(mode: nil)
-          }
-
-          if gateDirectGithubFallback {
-            Button("Already installed? Sign in directly") {
-              Task { await gateSignInGithub(mode: "authorize") }
-            }
-            .font(.footnote.weight(.medium))
-            .foregroundStyle(ADEColor.accentText)
-            .buttonStyle(.plain)
-          }
-
-          AccountProviderButton(
-            label: "Continue with Apple",
-            identifier: "account-sign-in-apple",
-            system: "apple.logo",
-            foreground: ADEColor.textPrimary,
-            badge: lastUsed == "apple" ? "Last used" : nil,
-            isBusy: gateSignInBusy == .apple
-          ) {
-            await gateSignIn(.apple) { try await account.signInWithApple() }
-          }
-
-          AccountProviderButton(
-            label: "Continue with Google",
-            identifier: "account-sign-in-google",
-            glyph: .google,
-            foreground: ADEColor.textPrimary,
-            badge: lastUsed == "google" ? "Last used" : nil,
-            isBusy: gateSignInBusy == .google
-          ) {
-            await gateSignIn(.google) { try await account.signInWithOAuth(.google) }
-          }
+          AccountSocialProviderStack(
+            lastUsed: AccountService.lastSignInProvider,
+            busyProvider: gateSignInBusy,
+            showDirectGithubFallback: gateDirectGithubFallback,
+            onGithub: { mode in await gateSignInGithub(mode: mode) },
+            onApple: { await gateSignIn(.apple) { try await account.signInWithApple() } },
+            onGoogle: { await gateSignIn(.google) { try await account.signInWithOAuth(.google) } }
+          )
 
           Button("Use email instead") {
             accountConnectionError = nil
@@ -213,7 +175,7 @@ struct MobileAccessGateView: View {
           .buttonStyle(.plain)
           .accessibilityIdentifier("account-sign-in-use-email")
         }
-        .disabled(gateSignInBusy != nil && !gateDirectGithubFallback)
+        .disabled(gateSignInBusy != nil)
       } else {
         Text("Account sign-in is not configured on this device.")
           .font(.footnote)
@@ -289,20 +251,16 @@ struct MobileAccessGateView: View {
   }
 
   private func gateSignInGithub(mode: String?) async {
-    gateDirectGithubFallback = false
-    let timer = Task { @MainActor in
-      try? await Task.sleep(for: .seconds(6))
-      guard !Task.isCancelled, gateSignInBusy == .github else { return }
+    let attemptedInstall = (mode ?? (AccountService.lastSignInProvider == .github ? "authorize" : "install")) == "install"
+    await gateSignIn(.github) { try await account.signInWithGithubOneStep(mode: mode) }
+    if !account.isSignedIn, attemptedInstall {
       gateDirectGithubFallback = true
-    }
-    defer {
-      timer.cancel()
+    } else if account.isSignedIn {
       gateDirectGithubFallback = false
     }
-    await gateSignIn(.github) { try await account.signInWithGithubOneStep(mode: mode) }
   }
 
-  private func gateSignIn(_ kind: GateSignInBusy, _ operation: @escaping () async throws -> Void) async {
+  private func gateSignIn(_ kind: ADEAnalyticsSignInProvider, _ operation: @escaping () async throws -> Void) async {
     guard gateSignInBusy == nil else { return }
     gateSignInBusy = kind
     accountConnectionError = nil
@@ -310,11 +268,7 @@ struct MobileAccessGateView: View {
       try await operation()
       ADEHaptics.success()
     } catch {
-      let nsError = error as NSError
-      let cancelled = error is CancellationError
-        || (nsError.domain == ASAuthorizationError.errorDomain && nsError.code == ASAuthorizationError.canceled.rawValue)
-        || (nsError.domain == ASWebAuthenticationSessionError.errorDomain && nsError.code == ASWebAuthenticationSessionError.Code.canceledLogin.rawValue)
-      if !cancelled {
+      if !AccountSignInCancellation.isUserCancellation(error) {
         let detail = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
         accountConnectionError = detail.isEmpty ? "Sign-in didn't finish. Try again." : detail
         ADEHaptics.error()

@@ -557,11 +557,11 @@ describe("GitHub App sign-in", () => {
       return { ...data, url: new URL(data.authorizeUrl) };
     }
 
-    async function redeemAuth(signInId: string, redeemSecret: string) {
+    async function redeemAuth(signInId: string, redeemSecret: string, callbackCode?: string) {
       return handleGithubAppRequest(new Request(`${BASE}/github/app/auth/redeem`, {
         method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ signInId, redeemSecret }),
+        headers: { "content-type": "application/json", "cf-connecting-ip": "203.0.113.10" },
+        body: JSON.stringify({ signInId, redeemSecret, ...(callbackCode !== undefined ? { callbackCode } : {}) }),
       }), env);
     }
 
@@ -570,7 +570,17 @@ describe("GitHub App sign-in", () => {
       return handleGithubAppRequest(new Request(`${BASE}/github/app/callback?${qs}`), env);
     }
 
-    it("creates a Clerk account, saves the GitHub App grant, and hands out a single-use ticket", async () => {
+    it("rejects clients without a verified callback target, proves both redeemSecret and callbackCode before touching Clerk/grants, and hands out a single-use ticket", async () => {
+      // Unverified targets (desktop, cli, web without trusted returnTo) are refused at start.
+      for (const badBody of [{ client: "desktop" }, { client: "cli" }, { client: "web" }]) {
+        const res = await handleGithubAppRequest(new Request(`${BASE}/github/app/auth/start`, {
+          method: "POST",
+          headers: { "content-type": "application/json", "cf-connecting-ip": "203.0.113.10" },
+          body: JSON.stringify(badBody),
+        }), env);
+        expect(res.status).toBe(400);
+      }
+
       const started = await startAuth({
         client: "web",
         returnTo: "https://app.daex.test/",
@@ -586,21 +596,28 @@ describe("GitHub App sign-in", () => {
       expect(back.origin).toBe("https://app.daex.test");
       expect(back.searchParams.get("githubAuth")).toBe(started.signInId);
       expect(back.searchParams.get("status")).toBe("ok");
-      // Ticket is never placed in URL query strings.
+      const callbackCode = back.searchParams.get("code") ?? "";
+      expect(callbackCode.length).toBeGreaterThanOrEqual(32);
+      // Ticket is never placed in URL query strings, and callback NEVER creates Clerk users or grants before redeem.
       expect(back.searchParams.get("ticket")).toBeNull();
-      expect(github.createdClerkUsers).toHaveLength(1);
-      expect(github.createdClerkUsers[0]).toMatchObject({
-        email_address: ["octo@example.com"],
-        first_name: "Octo",
-        last_name: "Cat",
-        unsafe_metadata: { daex_signup_surface: "web_client", daex_signup_source: "direct" },
-      });
+      expect(github.createdClerkUsers).toHaveLength(0);
+      expect(db.raw.prepare("select count(*) as n from github_app_grants").get()).toEqual({ n: 0 });
 
-      // Wrong redeemSecret is refused.
-      expect((await redeemAuth(started.signInId, "x".repeat(40))).status).toBe(404);
+      // Wrong redeemSecret, missing callbackCode, wrong callbackCode, and POST /callback confirm bypass are all refused.
+      expect((await redeemAuth(started.signInId, "x".repeat(40), callbackCode)).status).toBe(403);
+      expect((await redeemAuth(started.signInId, started.redeemSecret)).status).toBe(403);
+      expect((await redeemAuth(started.signInId, started.redeemSecret, "y".repeat(40))).status).toBe(403);
+      const bypass = await handleGithubAppRequest(new Request("https://account.test/github/app/callback", {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({ signIn: started.signInId, confirm: callbackCode, choice: "connect" }).toString(),
+      }), env);
+      expect(bypass.status).toBe(400);
+      expect(github.createdClerkUsers).toHaveLength(0);
+      expect(db.raw.prepare("select count(*) as n from github_app_grants").get()).toEqual({ n: 0 });
 
-      // Right redeemSecret yields the Clerk sign-in ticket once.
-      const redeemed = await redeemAuth(started.signInId, started.redeemSecret);
+      // Right redeemSecret + callbackCode creates the Clerk account, saves the grant, and yields a single-use ticket.
+      const redeemed = await redeemAuth(started.signInId, started.redeemSecret, callbackCode);
       expect(redeemed.status).toBe(200);
       expect(await redeemed.json()).toMatchObject({
         status: "done",
@@ -610,17 +627,25 @@ describe("GitHub App sign-in", () => {
         isNewAccount: true,
         setupAction: "install",
       });
+      expect(github.createdClerkUsers).toHaveLength(1);
+      expect(github.createdClerkUsers[0]).toMatchObject({
+        email_address: ["octo@example.com"],
+        first_name: "Octo",
+        last_name: "Cat",
+        unsafe_metadata: { daex_signup_surface: "web_client", daex_signup_source: "direct" },
+      });
 
-      // Second redeem cannot reuse the ticket.
-      const again = await redeemAuth(started.signInId, started.redeemSecret);
-      expect(await again.json()).toMatchObject({ status: "expired" });
+      // Second redeem cannot reuse the ticket or secret.
+      const again = await redeemAuth(started.signInId, started.redeemSecret, callbackCode);
+      expect(again.status).toBe(200);
+      expect(await again.json()).toMatchObject({ status: "expired", resultCode: null });
 
-      // Grant is already saved on the newly created Clerk user.
+      // Grant is saved on the newly created Clerk user.
       const savedGrant = db.raw.prepare("select user_id, github_login from github_app_grants where user_id = ?").get("user_new_1") as { user_id: string; github_login: string } | undefined;
       expect(savedGrant).toEqual({ user_id: "user_new_1", github_login: "octo" });
     });
 
-    it("auto-links an existing Clerk account when verified email matches (no duplicate user)", async () => {
+    it("auto-links an existing Clerk account when verified email matches, and refuses 2FA accounts without bypassing MFA", async () => {
       github.setClerkUsersByEmail([{
         id: "user_existing_google",
         email_addresses: [{ email_address: "octo@example.com", verification: { status: "verified" } }],
@@ -632,31 +657,53 @@ describe("GitHub App sign-in", () => {
 
       const cb = await authCallback({ code: "existing-user-code", state });
       expect(cb.status).toBe(302);
-      expect(cb.headers.get("location")).toBe(`ade://github/auth?signIn=${started.signInId}&status=ok`);
-      expect(github.createdClerkUsers).toHaveLength(0);
+      const back = new URL(cb.headers.get("location") ?? "");
+      expect(`${back.protocol}//${back.host}${back.pathname}`).toBe("ade://github/auth");
+      expect(back.searchParams.get("signIn")).toBe(started.signInId);
+      expect(back.searchParams.get("status")).toBe("ok");
+      const callbackCode = back.searchParams.get("code") ?? "";
+      expect(callbackCode.length).toBeGreaterThanOrEqual(32);
 
-      const redeemed = await redeemAuth(started.signInId, started.redeemSecret);
+      const redeemed = await redeemAuth(started.signInId, started.redeemSecret, callbackCode);
       expect(await redeemed.json()).toMatchObject({
         status: "done",
         ticket: "clerk_ticket_user_existing_google_1",
         isNewAccount: false,
         githubLogin: "octo",
       });
+      expect(github.createdClerkUsers).toHaveLength(0);
+
+      // Matched account with 2FA enabled must NEVER receive a 1-step ticket (must fall back to Clerk MFA).
+      db.raw.prepare("delete from github_app_grants").run();
+      github.setClerkUsersByEmail([{
+        id: "user_mfa",
+        two_factor_enabled: true,
+        email_addresses: [{ email_address: "octo@example.com", verification: { status: "verified" } }],
+      }]);
+      const mfaStarted = await startAuth({ client: "ios", mode: "authorize" });
+      const mfaCb = await authCallback({ code: "mfa-code", state: mfaStarted.url.searchParams.get("state") ?? "" });
+      const mfaCode = new URL(mfaCb.headers.get("location") ?? "").searchParams.get("code") ?? "";
+      const mfaRedeem = await redeemAuth(mfaStarted.signInId, mfaStarted.redeemSecret, mfaCode);
+      expect(await mfaRedeem.json()).toMatchObject({ status: "failed", resultCode: "two_factor_required" });
+      expect(github.deleted).toContain(github.lastAccess());
+      expect(db.raw.prepare("select count(*) as n from github_app_grants where user_id = 'user_mfa'").get()).toEqual({ n: 0 });
     });
 
-    it("refuses unverified GitHub emails and deletes the issued token", async () => {
+    it("refuses unverified GitHub emails at redeem and deletes the issued token", async () => {
       github.setGithubEmails([{ email: "unverified@example.com", verified: false, primary: true }]);
       const started = await startAuth({ client: "ios" });
       const state = started.url.searchParams.get("state") ?? "";
 
       const cb = await authCallback({ code: "unverified-code", setup_action: "install", state });
       expect(cb.status).toBe(302);
-      expect(cb.headers.get("location")).toBe(`ade://github/auth?signIn=${started.signInId}&status=error&setup=install`);
+      const back = new URL(cb.headers.get("location") ?? "");
+      const callbackCode = back.searchParams.get("code") ?? "";
+      expect(callbackCode.length).toBeGreaterThanOrEqual(32);
+
+      const redeemed = await redeemAuth(started.signInId, started.redeemSecret, callbackCode);
+      expect(await redeemed.json()).toMatchObject({ status: "failed", resultCode: "no_verified_email" });
       expect(github.createdClerkUsers).toHaveLength(0);
       expect(github.deleted).toContain(github.lastAccess());
-
-      const redeemed = await redeemAuth(started.signInId, started.redeemSecret);
-      expect(await redeemed.json()).toMatchObject({ status: "failed", resultCode: "no_verified_email" });
     });
   });
 });
