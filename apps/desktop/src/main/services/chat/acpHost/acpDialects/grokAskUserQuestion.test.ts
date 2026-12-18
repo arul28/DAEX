@@ -77,6 +77,8 @@ describe("Grok accept edits answer", () => {
     for (const gitPath of [".git/hooks/pre-commit", ".GIT/config", ".git./hooks/pre-commit", ".git ", "a.txt:stream"]) {
       expect(answer(edit(gitPath), { cwd: lane }), gitPath).toBeNull();
     }
+    // Off Windows a backslash is part of a name, which the shared walk would split.
+    expect(answer(edit("src\\generated/a.ts"), { cwd: lane })).toBe(process.platform === "win32" ? "allow-edits-session" : null);
     expect(answer(edit(".claude/settings.json", { meta: { kind: "claude_settings" } }), { cwd: lane })).toBeNull();
     expect(answer(edit("a.sh", { kind: "execute" }), { cwd: lane })).toBeNull();
     expect(answer(edit("a.ts", { variant: "MultiEdit" }), { cwd: lane })).toBeNull();

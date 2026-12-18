@@ -191,11 +191,13 @@ const GROK_AUTO_EDIT_VARIANTS: ReadonlySet<string> = new Set(["Write", "SearchRe
  * (a share's realpath can block for about 20 s). Then the shared link-aware
  * walk judges a link by where it points, dangling or not, as Grok does
  * ("symlinks followed"). A name Windows reads as another (`.git.`, `.git `,
- * `name:stream`) and `~` ask instead.
+ * `name:stream`), `~`, and off Windows any backslash (a filename character
+ * there, but a separator to the shared walk) ask instead.
  */
 function grokEditPathStaysInLane(candidate: string, cwd: string): boolean {
   const spelled = stripExtendedLengthPrefix(candidate.trim());
   if (!spelled || spelled.startsWith("~")) return false;
+  if (process.platform !== "win32" && spelled.includes("\\")) return false;
   if (!isPathInside(path.resolve(cwd, spelled), cwd)) return false;
   const underGitOrAmbiguous = (relative: string) =>
     relative.split(/[\\/]/).some((segment) => segment.toLowerCase() === ".git" || /[. ]$/.test(segment) || segment.includes(":"));
