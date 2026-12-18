@@ -450,9 +450,9 @@ html[data-motion="reduced"] .ade-gate *::after {
 
 .ade-clerk-provider {
   height: 44px;
-  justify-content: flex-start;
-  gap: 12px;
-  padding: 0 16px 0 18px;
+  justify-content: center;
+  gap: 10px;
+  padding: 0 16px;
 }
 
 .ade-clerk-provider:disabled {
@@ -460,9 +460,9 @@ html[data-motion="reduced"] .ade-gate *::after {
   cursor: not-allowed;
 }
 
-/* A quiet tag at the end of a provider row (e.g. "Last used"). */
+/* A quiet tag beside a provider label (e.g. "Last used"). */
 .ade-clerk-recommended {
-  margin-left: auto;
+  margin-left: 2px;
   padding: 2px 8px;
   border-radius: 999px;
   background: color-mix(in srgb, var(--gate-violet) 16%, transparent);
