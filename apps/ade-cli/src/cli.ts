@@ -23007,7 +23007,8 @@ function buildBrowserPlanWithLiteralTail(args: string[], literalTail: string[]):
         ],
       };
     }
-    if (isBrowserSessionActionMode(mode)) {
+    const action = mode === "tap" ? "click" : mode;
+    if (isBrowserSessionActionMode(action)) {
       const explicitSessionId = readValue(args, ["--browser-session", "--browser-session-id"]);
       // Exactly one positional: everything after it belongs to the wrapped
       // command, and the fenced tail is forwarded untouched unless the id had
@@ -23021,7 +23022,7 @@ function buildBrowserPlanWithLiteralTail(args: string[], literalTail: string[]):
         "browserSessionId",
       );
       return buildBrowserPlanWithLiteralTail(
-        [mode, "--browser-session", sessionId, ...args],
+        [action, "--browser-session", sessionId, ...args],
         wrappedTail,
       );
     }

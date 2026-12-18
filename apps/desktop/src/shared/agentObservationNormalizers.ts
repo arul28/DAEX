@@ -15,6 +15,7 @@
 
 import {
   agentEffectElementKey,
+  canIgnoreEditorText,
   compareAgentEffectFingerprints,
   formatObservationElementHandle,
   notCheckedEffect,
@@ -422,7 +423,7 @@ export function checkObservedPointerTarget(
     throw new Error("The observed control is covered or out of view. Observe again before clicking.");
   }
   const keys = ["tagName", "role", "testId", "href", "label", "text"] as const;
-  if (keys.some((key) => !(key === "text" && observed.editable && current.editable) && observed[key] !== current[key])
+  if (keys.some((key) => !(key === "text" && canIgnoreEditorText(observed) && current.editable) && observed[key] !== current[key])
     || JSON.stringify(observed.framePath ?? []) !== JSON.stringify(current.framePath ?? [])
     || JSON.stringify(observed.shadowPath ?? []) !== JSON.stringify(current.shadowPath ?? [])) {
     throw new Error("The observed control changed. Observe again before clicking.");

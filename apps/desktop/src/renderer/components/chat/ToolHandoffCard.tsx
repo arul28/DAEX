@@ -328,7 +328,7 @@ async function handBackBrowserSignIn(
         if (tab.handoff?.startedAt !== startedAt || tab.handoff.requestedByChatSessionId !== chatSessionId) {
           throw new Error("This sign-in request is no longer active.");
         }
-        await api.endHandoff({ ...scope, tabId, endedBy: "human" });
+        await api.endHandoff({ ...scope, tabId, chatSessionId, sessionId: "handoff:" + startedAt, endedBy: "human" });
         return true;
       }
     }

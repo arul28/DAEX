@@ -3751,7 +3751,7 @@ function createBuiltInBrowserWindowService(args: {
     if (tab.id === activeTabId || tab.agentActionsInFlight > 0) return true;
     if (Date.now() - tab.lastUsedAtMs < TAB_SLEEP_AFTER_MS) return true;
     if (tab.handoff || tab.recording || tab.emulation || tab.devToolsMode || tab.networkLoggingEnabled) return true;
-    if (tabCapabilities.hasPreviewWatchers(tab.id)) return true;
+    if (keepRenderingTabs.has(tab.id) || tabCapabilities.hasPreviewWatchers(tab.id)) return true;
     if (wc.isLoading() || wc.isCurrentlyAudible() || BACKGROUND_AUDIO_WEB_CONTENTS.has(wc)) return true;
     return !/^https?:\/\//i.test(wc.getURL());
   };
@@ -7375,7 +7375,14 @@ function createBuiltInBrowserWindowService(args: {
   }
 
   function endHandoff(input: BuiltInBrowserEndHandoffArgs = {}): BuiltInBrowserHandoffResult {
-    const tab = targetTabFromInput(input, "No active browser tab to hand back.");
+    // The sign-in card targets a particular handoff session. An ordinary
+    // browser session id still selects its tab through targetTabFromInput.
+    const signIn = input.sessionId?.startsWith("handoff:") ? input.sessionId.slice("handoff:".length) : null;
+    const tab = targetTabFromInput(signIn == null ? input : { ...input, sessionId: null }, "No active browser tab to hand back.");
+    if (signIn != null && (!input.tabId || !input.chatSessionId || tab.handoff?.startedAt !== signIn
+      || tab.handoff.requestedByChatSessionId !== input.chatSessionId)) {
+      throw new Error("This sign-in request is no longer active.");
+    }
     const endedBy: BuiltInBrowserHandoffEndedBy = input.endedBy === "auto-offer" ? "auto-offer" : "human";
     const result = endHandoffInternal(tab, endedBy);
     if (result) emitStatus();

@@ -6822,6 +6822,7 @@ function AgentChatPaneContent({
    * any new turns arriving while detached) instead of the old slice on screen.
    */
   const detachedSponsoredTailBySessionRef = useRef<Record<string, AgentChatEventEnvelope[]>>({});
+  const [detachedHandBackVersion, setDetachedHandBackVersion] = useState(0);
   const [detachedSponsoredTailVersion, setDetachedSponsoredTailVersion] = useState(0);
   /**
    * Reactive mirror of `detachedHistorySessionsRef`, so the sponsored slot and
@@ -11261,7 +11262,24 @@ function AgentChatPaneContent({
     noteHistoryNavigation(sessionId);
     detachedHistorySessionsRef.current.add(sessionId);
     setDetachedHistorySessionIds(new Set(detachedHistorySessionsRef.current));
-    const seed = detachedLiveBufferSeed(held, deriveRuntimeState(held));
+    const pending = new Set(detachedLiveBufferSeed(held, deriveRuntimeState(held)));
+    // Keep the latest sign-in per tab and the message ordering across a
+    // jump into history. Only later messages should offer hand-back.
+    const seenSignIns = new Set<string>();
+    let lastMessage: AgentChatEventEnvelope | undefined;
+    for (let i = held.length - 1; i >= 0; i--) {
+      const row = held[i]!;
+      const { event } = row;
+      if (event.type === "user_message") lastMessage ??= row;
+      if (event.type !== "ade_card" || event.variant !== "browser_login_handoff") continue;
+      const tabId = event.toolHold?.tabId;
+      if (!tabId || seenSignIns.has(tabId)) continue;
+      seenSignIns.add(tabId);
+      if (event.state !== "live") continue;
+      pending.add(row);
+      if (lastMessage) pending.add(lastMessage);
+    }
+    const seed = held.filter((row) => pending.has(row));
     if (seed.length) detachedLiveEventsBySessionRef.current[sessionId] = seed;
     else delete detachedLiveEventsBySessionRef.current[sessionId];
     const sponsoredSeed = compactSponsoredTailEvents(held);
@@ -13592,6 +13610,10 @@ function AgentChatPaneContent({
           ...detachedLiveEventsBySessionRef.current,
           [sessionId]: liveEvents,
         };
+        if (sessionId === renderedSessionIdRef.current && sessionQueue.some(({ event }) =>
+          event.type === "user_message" || (event.type === "ade_card" && event.variant === "browser_login_handoff"))) {
+          setDetachedHandBackVersion((version) => version + 1);
+        }
         const sponsoredTail = detachedSponsoredTailBySessionRef.current[sessionId] ?? [];
         const mergedSponsoredTail = mergeAgentChatLiveEvents(sponsoredTail, sessionQueue);
         if (mergedSponsoredTail !== sponsoredTail) {
@@ -24376,8 +24398,13 @@ function AgentChatPaneContent({
   const cloudTierRequestCards = useCloudTierRequestCards(
     selectedSessionId && renderedSessionId === selectedSessionId ? selectedEvents : EMPTY_CHAT_EVENTS,
   );
-  const handBackHold = useMemo(() => selectedSessionId && renderedSessionId === selectedSessionId
-    ? browserHandBackPrompt(selectedEvents) : null, [selectedSessionId, renderedSessionId, selectedEvents]);
+  const handBackHold = useMemo(() => {
+    if (!selectedSessionId || renderedSessionId !== selectedSessionId) return null;
+    void detachedHandBackVersion;
+    return browserHandBackPrompt(selectedDetachedFromTail
+      ? detachedLiveEventsBySessionRef.current[selectedSessionId] ?? EMPTY_CHAT_EVENTS
+      : selectedEvents);
+  }, [selectedSessionId, renderedSessionId, selectedEvents, selectedDetachedFromTail, detachedHandBackVersion]);
   const composerAboveSlot = useMemo(() => {
     const cloudTray = adeCloudNotice ? <AdeCloudTray notice={adeCloudNotice} entry="new_chat" onAction={openAdeCloudSettings} /> : null;
     // The chat's ADE Cloud lane job (`chatLaneJob`, from the chat's own binding and lane), the one its Send reads too.

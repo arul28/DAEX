@@ -212,13 +212,19 @@ export type ObservedHandleBinding = {
   timeOrigin?: number | null;
 };
 
+/** A positional selector alone cannot distinguish two reordered, unnamed editors. */
+export function canIgnoreEditorText(element: AgentElementSnapshot): boolean {
+  return Boolean(element.editable && (element.label || element.context
+    || (element.selector && !/:nth-(?:child|of-type)\(/.test(element.selector))));
+}
+
 /** Serializes an `ObservedHandleBinding` for atomic in-page pre-mutation verification inside `AGENT_DOM_COLLECTOR_FUNCTION`. */
 export function observedTargetBindingForCollector(observed: ObservedHandleBinding | null) {
   if (!observed) return undefined;
   return {
     url: observed.url ?? null,
     timeOrigin: typeof observed.timeOrigin === "number" && Number.isFinite(observed.timeOrigin) ? observed.timeOrigin : null,
-    editable: observed.element.editable === true,
+    editable: canIgnoreEditorText(observed.element),
     tagName: observed.element.tagName ?? null,
     role: observed.element.role ?? null,
     testId: observed.element.testId ?? null,
@@ -272,7 +278,7 @@ export function verifyAgentElementTarget(
     const baseKeys = ["tagName", "role", "testId", "href", "label", "text"] as const;
     if (
       baseKeys.some((key) => {
-        if (key === "text" && observed.element.editable && current.editable) return false;
+        if (key === "text" && canIgnoreEditorText(observed.element) && current.editable) return false;
         return (observed.element[key] ?? null) !== (current[key] ?? null);
       })
       || JSON.stringify(observed.element.framePath ?? []) !== JSON.stringify(current.framePath ?? [])

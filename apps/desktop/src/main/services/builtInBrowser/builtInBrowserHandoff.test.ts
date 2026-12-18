@@ -291,9 +291,9 @@ describe("built-in browser login handoff — ownership flip", () => {
 
   it("restores the same lease with a fresh TTL on hand back", async () => {
     const { service, tabId, collector, lifecycle } = await serviceWithOwnedTab();
-    service.startHandoff({ tabId, laneId: "lane-1", chatSessionId: "chat-1", reason: "sign in" });
+    const { handoff } = service.startHandoff({ tabId, laneId: "lane-1", chatSessionId: "chat-1", reason: "sign in" });
 
-    const ended = service.endHandoff({ tabId });
+    const ended = service.endHandoff({ tabId, chatSessionId: "chat-1", sessionId: "handoff:" + handoff!.startedAt });
 
     expect(ended.handoff?.reason).toBe("sign in");
     const tab = tabOf(service, tabId);
@@ -310,6 +310,7 @@ describe("built-in browser login handoff — ownership flip", () => {
     const { service, tabId } = await serviceWithOwnedTab();
     const { handoff } = service.startHandoff({ tabId, chatSessionId: "chat-1", reason: "sign in" });
     const event = { type: "handBack", chatSessionId: "chat-1", startedAt: handoff!.startedAt };
+    expect(() => service.endHandoff({ tabId, chatSessionId: "chat-1", sessionId: "handoff:stale" })).toThrow(/no longer active/);
     expect(await service.sendTabInputForRuntime({ tabId, event: { ...event, startedAt: "stale" } })).toEqual({ ok: false });
     expect(await service.sendTabInputForRuntime({ tabId, event: { ...event, chatSessionId: "other" } })).toEqual({ ok: false });
     expect(tabOf(service, tabId)?.handoff).toBeTruthy();

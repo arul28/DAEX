@@ -43,7 +43,7 @@ export async function startBrowserLocalPreview(projectRoot: string | null, file:
       if (/[\\:\0]/.test(relative) || relative.split("/").some((part) => !part || part.startsWith("."))) throw new Error();
       const candidate = path.join(base, relative);
       const mime = assetTypes.get(path.extname(candidate).toLowerCase());
-      if (!mime || (mime === "text/html" && candidate !== entry)) throw new Error();
+      if (!mime || (mime === "text/html" && !pathsEqual(candidate, entry))) throw new Error();
       const real = resolveFile(candidate);
       if (!isPathInside(real, base) || !pathsEqual(real, candidate)) throw new Error();
       const handle = await open(real, "r");
