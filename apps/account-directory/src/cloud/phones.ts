@@ -105,12 +105,14 @@ import {
   hasNoFreePlan,
   hoursState,
   includedMilliOf,
+  isCompAccount,
   listComputers,
   liveUsedMilli,
   loadAccount,
   logCloud,
   planIdOf,
   reportCloudFailure,
+  stripeRules,
   testPlanOf,
   type AccountRow,
   type CloudEnv,
@@ -368,8 +370,8 @@ async function updatePhone(env: CloudEnv, session: PhoneSession, now: number): P
   const provider = session.provider ?? "nomac";
   const [account, candidateReservation] = userId
     ? await Promise.all([
-        env.DB.prepare("select plan, stripe_status from cloud_accounts where user_id = ? and deleted_at is null")
-          .bind(userId).first<Pick<AccountRow, "plan" | "stripe_status">>(),
+        env.DB.prepare("select plan, stripe_status, comp_plan from cloud_accounts where user_id = ? and deleted_at is null")
+          .bind(userId).first<Pick<AccountRow, "plan" | "stripe_status" | "comp_plan">>(),
         env.DB.prepare("select * from cloud_phone_start_reservations where user_id = ? and slot = ? and provider = ? and deleted_tombstone = 0")
           .bind(userId, slot, provider).first<StartReservationRow>(),
       ])
@@ -1286,7 +1288,9 @@ function startRefusal(context: PhoneContext): { code: string; message: string } 
   if (allowedMinutes(usage) > 0) return null;
   const next = accountRules(account) === "free"
     ? "Pick a plan in Settings › DAEX Cloud for more"
-    : "Turn on extra credits in Settings › DAEX Cloud to keep going";
+    : stripeRules(account) === "paid"
+      ? "Turn on extra credits in Settings › DAEX Cloud to keep going"
+      : "Pick a plan in Settings › DAEX Cloud to add extra credits";
   // No rate in the words: it is a credit a minute before Pricing v3, and 5 shown credits (half an old one) under it.
   return { code: "phone_credits_out", message: `Your DAEX Cloud credits are used up, so the iPhone can't start. ${next}, or wait until ${formatDay(account.period_end)}.` };
 }
@@ -1981,7 +1985,7 @@ async function startPhone(
   if (session && body.attach !== true && builds.length && gapped.has(provider) && (!picked || !strict)) {
     const refused = (answer: Response, reason: string): Response => {
       logCloud("cloud.phone_start_refused", { userId, code: reason, builds, provider });
-      captureCloudPhone(env, waitUntil, userId, { step: "refused", plan, reason }, reason, now);
+      captureCloudPhone(env, waitUntil, userId, { step: "refused", plan, ...(isCompAccount(context.account) ? { comp: true } : {}), reason }, reason, now);
       return answer;
     };
     const held = await newPhoneRefusal(env, context, now, { freeCap: false });
@@ -2005,7 +2009,7 @@ async function startPhone(
     const refusal = await newPhoneRefusal(env, context, now, { freeCap: true, waitUntil });
     if (refusal) {
       logCloud("cloud.phone_start_refused", { userId, code: refusal.reason, left: context.usage.left, used: context.usage.used });
-      captureCloudPhone(env, waitUntil, userId, { step: "refused", plan, reason: refusal.reason }, refusal.reason, now);
+      captureCloudPhone(env, waitUntil, userId, { step: "refused", plan, ...(isCompAccount(context.account) ? { comp: true } : {}), reason: refusal.reason }, refusal.reason, now);
       return refusal.answer;
     }
     // A live phone in this slot whose provider couldn't answer for now may still be running: ask again, or stop it.
@@ -2017,7 +2021,7 @@ async function startPhone(
     if (planned instanceof Response) {
       const code = await refusalCode(planned);
       logCloud("cloud.phone_start_refused", { userId, code, ...(needs.length ? { needs } : {}), ...(device ? { device } : {}) });
-      captureCloudPhone(env, waitUntil, userId, { step: "refused", plan, reason: code }, code, now);
+      captureCloudPhone(env, waitUntil, userId, { step: "refused", plan, ...(isCompAccount(context.account) ? { comp: true } : {}), reason: code }, code, now);
       return planned;
     }
     const { revylLeft } = planned;
@@ -2026,7 +2030,7 @@ async function startPhone(
     if (routed instanceof Response) {
       const code = await refusalCode(routed);
       logCloud("cloud.phone_start_refused", { userId, code, builds });
-      captureCloudPhone(env, waitUntil, userId, { step: "refused", plan, reason: code }, code, now);
+      captureCloudPhone(env, waitUntil, userId, { step: "refused", plan, ...(isCompAccount(context.account) ? { comp: true } : {}), reason: code }, code, now);
       return routed;
     }
     // One start per account at a time, across providers and machines: enforces `count(live) < max_phones` atomically
@@ -2334,6 +2338,7 @@ async function startPhone(
       captureCloudPhone(env, waitUntil, userId, {
         step: "started",
         plan,
+        ...(isCompAccount(context.account) ? { comp: true } : {}),
         device: session.device ?? "iphone",
         minutesLeft: context.usage.left,
         extra: context.usage.left === 0,
@@ -2474,8 +2479,8 @@ async function routePhoneCall(request: Request, env: RelayEnv, userId: string, p
 async function captureBuildEnd(env: CloudEnv, userId: string, end: RevylBuildEnd, job: string, now: number, waitUntil?: CloudWaitUntil): Promise<void> {
   if (!env.POSTHOG_PROJECT_TOKEN?.trim()) return;
   // Read before the answer goes back (the send itself is held by `waitUntil`); a failed read never fails the call.
-  const account = await env.DB.prepare("select plan, paid_plan, stripe_status from cloud_accounts where user_id = ?").bind(userId)
-    .first<Pick<AccountRow, "plan" | "paid_plan" | "stripe_status">>()
+  const account = await env.DB.prepare("select plan, paid_plan, stripe_status, comp_plan from cloud_accounts where user_id = ?").bind(userId)
+    .first<Pick<AccountRow, "plan" | "paid_plan" | "stripe_status" | "comp_plan">>()
     .catch((error: unknown) => {
       logCloud("cloud.phone_build_capture_failed", { message: error instanceof Error ? error.message : "unknown" });
       return null;
@@ -2483,6 +2488,7 @@ async function captureBuildEnd(env: CloudEnv, userId: string, end: RevylBuildEnd
   captureCloudPhone(env, waitUntil, userId, {
     step: "built",
     plan: account ? planIdOf(account) : "free",
+    ...(account && isCompAccount(account) ? { comp: true } : {}),
     reason: end.outcome,
     billedMinutes: Math.ceil(end.seconds / 60),
     provider: "revyl",
@@ -2699,11 +2705,12 @@ export async function handleNomacWebhook(request: Request, env: CloudEnv, now: n
       const session = given && reason && !given.ended?.reason ? { ...given, ended: { ...given.ended, reason } } : given;
       const known = session ? await updatePhone(env, session, now) : null;
       if (session && known && type === "phone.ended" && !known.wasEnded) {
-        const account = await env.DB.prepare("select plan, paid_plan, stripe_status from cloud_accounts where user_id = ?")
-          .bind(known.userId).first<Pick<AccountRow, "plan" | "paid_plan" | "stripe_status">>();
+        const account = await env.DB.prepare("select plan, paid_plan, stripe_status, comp_plan from cloud_accounts where user_id = ?")
+          .bind(known.userId).first<Pick<AccountRow, "plan" | "paid_plan" | "stripe_status" | "comp_plan">>();
         captureCloudPhone(env, waitUntil, known.userId, {
           step: "ended",
           plan: account ? planIdOf(account) : "free",
+          ...(account && isCompAccount(account) ? { comp: true } : {}),
           device: session.device ?? "iphone",
           reason: endReasonOf(session) ?? "stopped",
           billedMinutes: Math.ceil(Number(session.cost?.billed_seconds ?? 0) / 60),
@@ -2855,8 +2862,8 @@ async function reconcileStartReservations(env: CloudEnv, now: number): Promise<v
     `).bind(claimToken, now + 120_000, res.user_id, res.slot, res.idempotency_key, now).run();
     if ((claimed.meta?.changes ?? 0) !== 1) continue;
     try {
-      const account = await env.DB.prepare("select user_id, deleted_at, plan, stripe_status from cloud_accounts where user_id = ?")
-        .bind(res.user_id).first<{ user_id: string; deleted_at: number | null; plan: string; stripe_status: string | null }>();
+      const account = await env.DB.prepare("select user_id, deleted_at, plan, stripe_status, comp_plan from cloud_accounts where user_id = ?")
+        .bind(res.user_id).first<{ user_id: string; deleted_at: number | null; plan: string; stripe_status: string | null; comp_plan: string | null }>();
       const isDeleted = res.deleted_tombstone === 1 || !account || account.deleted_at != null;
       const expired = res.created_at <= now - UNSURE_START_MS && res.updated_at <= now - UNSURE_START_MS;
       const requestedMinutes = res.requested_minutes && res.requested_minutes > 0 ? res.requested_minutes : CLOUD_PHONE_MAX_MINUTES;
@@ -2921,7 +2928,7 @@ async function reconcileStartReservations(env: CloudEnv, now: number): Promise<v
           const rateMilli = res.rate_milli ?? await phoneStartRate(env, res.user_id);
           const createdMs = isoMs(orphan.created_at) ?? res.created_at;
           const saved = await savePhone(env, res.user_id, { ...orphan, provider: "revyl" }, now, {
-            free: accountRules({ plan: account.plan === "paid" ? "paid" : "free", stripe_status: account.stripe_status }) === "free",
+            free: accountRules({ plan: account.plan === "paid" ? "paid" : "free", stripe_status: account.stripe_status, comp_plan: account.comp_plan }) === "free",
             onlyLiveAccount: true,
             rateMilli,
             slot: res.slot,
@@ -3008,7 +3015,7 @@ async function reconcileStartReservations(env: CloudEnv, now: number): Promise<v
           const rateMilli = res.rate_milli ?? await phoneStartRate(env, res.user_id);
           const createdMs = sessionCreatedMs ?? res.created_at;
           const saved = await savePhone(env, res.user_id, { ...session, provider: "nomac" }, now, {
-            free: accountRules({ plan: account.plan === "paid" ? "paid" : "free", stripe_status: account.stripe_status }) === "free",
+            free: accountRules({ plan: account.plan === "paid" ? "paid" : "free", stripe_status: account.stripe_status, comp_plan: account.comp_plan }) === "free",
             onlyLiveAccount: true,
             rateMilli,
             slot: res.slot,

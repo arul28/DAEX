@@ -1,3 +1,6 @@
+import { captureCloudAction, type CloudWaitUntil } from "./analytics";
+import { isCloudBlocked } from "./blocks";
+import { sendCloudEmail } from "./email";
 import { macMode } from "./macSwitch";
 import { isSponsoredFormat, type GravityEnv } from "./gravity";
 import { sponsoredAbReport } from "./sponsoredReport";
@@ -8,11 +11,11 @@ import { freeModelsHoldOf } from "./freePlanGithub";
 import { PAUSE_AFTER_CALLS, SLOW_AFTER_CALLS, readFreeModelMeter, throttleOf } from "./freeModelsMeter";
 import { fallbackCeilingLabel, fallbackMode } from "./freeModelsFallback";
 import { fail, json } from "./http";
-import { CLOUD_SPONSORED_FORMATS, type CloudSponsoredFormat } from "./contract";
+import { CLOUD_OWNER_BONUS_REASON, CLOUD_SPONSORED_FORMATS, type CloudSponsoredFormat } from "./contract";
 import { accountWithUnsettledPhones } from "./credits";
 import { clerkUserIdsFor, handleOwnerPhoneBeta } from "./phoneBeta";
 import { enforcePhoneAllowance, periodPhones, phoneAccess, phoneCreditsFor, phoneUsageOf } from "./phones";
-import { CLOUD_PLANS, CREDIT_SCALE, isPaidPlanId } from "./plans";
+import { CLOUD_PLANS, CREDIT_SCALE, isPaidPlanId, type CloudPaidPlanId } from "./plans";
 import {
   CLOUD_SETTINGS,
   heldUnder,
@@ -23,19 +26,26 @@ import {
   writeCloudSetting,
 } from "./settings";
 import {
+  COMP_PLAN_SQL,
+  GRANT_LANDED_SQL,
   accountRules,
-  boughtPlanIdOf,
+  applyCloudCompChange,
+  compPlanOf,
   computerLimitOf,
   earnedBalanceMilli,
   extraActive,
   hasAccountTest,
   hoursState,
   includedMilliOf,
+  isCompAccount,
   isOutOfHours,
   loadAccount,
   logCloud,
+  paidPlanOf,
+  planIdOf,
   reportCloudFailure,
   shownPlanIdOf,
+  stripePlanIdOf,
   testPlanOf,
   type AccountRow,
   type CloudEnv,
@@ -86,6 +96,7 @@ import {
  */
 
 export const OWNER_ACCOUNT_PATH = "/cloud/owner/account";
+export const OWNER_COMPS_PATH = "/cloud/owner/comps";
 export const OWNER_SETTINGS_PATH = "/cloud/owner/settings";
 export const OWNER_AB_PATH = "/cloud/owner/ab";
 export const OWNER_AD_PRICE_PATH = "/cloud/owner/ad-price";
@@ -107,9 +118,14 @@ export async function handleOwnerAb(env: GravityEnv, body: Record<string, unknow
 /** How long a test lasts when the owner names no length, and the longest one. */
 const DEFAULT_TEST_DAYS = 7;
 const MAX_TEST_DAYS = 90;
+/** Longest optional end date on a gifted plan (10 years); omitted means no end date. */
+const MAX_COMP_DAYS = 3_650;
+/** Largest single owner bonus credit grant (in shown credits). */
+const MAX_BONUS_CREDITS = 100_000;
 const DAY_MS = 24 * 60 * 60_000;
 const MAX_NOTE = 200;
 const LOG_ROWS = 10;
+const LIST_LIMIT = 200;
 /** The most hours or computers a test may give: well past Max, never a typo's billion. */
 const MAX_TEST_HOURS = 10_000;
 const MAX_TEST_COMPUTERS = 100;
@@ -198,20 +214,38 @@ async function describeAccount(env: CloudEnv, account: AccountRow, email: string
   ]);
   const phoneUsage = phoneUsageOf(account, phoneUse, now, await phoneCreditsFor(env, account, now));
   const testing = hasAccountTest(account);
+  const compPlan = compPlanOf(account);
+  const stripePlan = stripePlanIdOf(account);
   const scale = await creditScaleOf(env, account.user_id);
+  const bonusLeftMilli = earnedBalanceMilli(account);
   return {
     userId: account.user_id,
     email,
     // `credits` fields are in the scale the account's DAEX app shows (10 under Pricing v3); `hours` keep the old units.
     creditScale: scale,
     real: {
-      plan: boughtPlanIdOf(account),
+      plan: stripePlan,
+      effectivePlan: planIdOf(account),
       rules: accountRules(account),
       stripeStatus: account.stripe_status,
       periodEnd: account.period_end,
       hours: hoursOf(account.included_milli),
       credits: creditsOf(account.included_milli, scale),
-      computers: CLOUD_PLANS[boughtPlanIdOf(account)].computerLimit,
+      computers: CLOUD_PLANS[planIdOf(account)].computerLimit,
+    },
+    comp: compPlan
+      ? {
+        plan: compPlan,
+        until: account.comp_until ?? null,
+        grantedAt: account.comp_granted_at ?? null,
+        note: account.comp_note ?? null,
+      }
+      : null,
+    bonus: {
+      leftHours: hoursOf(bonusLeftMilli),
+      leftCredits: creditsOf(bonusLeftMilli, scale),
+      grantedHours: hoursOf(account.earned_granted_milli),
+      grantedCredits: creditsOf(account.earned_granted_milli, scale),
     },
     test: testing
       ? {
@@ -343,7 +377,7 @@ async function resetAdsChoice(env: CloudEnv, userId: string, freeModels: boolean
 }
 
 /** `POST /cloud/owner/account`. The owner token was checked before this runs (`safety.ts`). */
-export async function handleOwnerAccount(env: CloudEnv, body: Record<string, unknown>, now: number): Promise<Response> {
+export async function handleOwnerAccount(env: CloudEnv, body: Record<string, unknown>, now: number, waitUntil?: CloudWaitUntil): Promise<Response> {
   const who = await resolveUserId(env, body);
   if (who instanceof Response) return who;
   const change = readChange(body);
@@ -371,6 +405,23 @@ export async function handleOwnerAccount(env: CloudEnv, body: Record<string, unk
   }
   const meterChoice = body.freeModelsMeter as (typeof METER_CHOICES)[number] | undefined;
   const reset = body.reset === true;
+  if (body.comp !== undefined && body.comp !== null && !isPaidPlanId(body.comp)) {
+    return fail("bad_request", "comp is plus, pro, max or null.", 400);
+  }
+  const compChoice = body.comp as CloudPaidPlanId | null | undefined;
+  if (body.compDays !== undefined && body.compDays !== null && (typeof body.compDays !== "number" || !Number.isInteger(body.compDays) || body.compDays < 1 || body.compDays > MAX_COMP_DAYS)) {
+    return fail("bad_request", `compDays is a whole number from 1 to ${MAX_COMP_DAYS}, or null.`, 400);
+  }
+  const compDays = body.compDays === undefined ? undefined : (body.compDays as number | null);
+  const force = body.force === true;
+  const sendEmail = body.sendEmail !== false;
+  if (body.bonusCredits !== undefined && (typeof body.bonusCredits !== "number" || !Number.isInteger(body.bonusCredits) || body.bonusCredits < 1 || body.bonusCredits > MAX_BONUS_CREDITS)) {
+    return fail("bad_request", `bonusCredits is a whole number from 1 to ${MAX_BONUS_CREDITS}.`, 400);
+  }
+  const bonusCredits = body.bonusCredits as number | undefined;
+  if (compChoice !== undefined && (reset || Object.keys(change).length > 0)) {
+    return fail("bad_request", "Change a gifted plan on its own, not alongside test fields.", 400);
+  }
 
   // A userId must name an account ADE Cloud knows (a typo makes no row); an
   // email Clerk verified may create it (on Free), as its first read would.
@@ -378,6 +429,113 @@ export async function handleOwnerAccount(env: CloudEnv, body: Record<string, unk
     return fail("not_found", "DAEX Cloud has no account with that userId.", 404);
   }
   let account = await loadAccount(env, who.userId, now);
+  let mutated = false;
+
+  if (compChoice !== undefined) {
+    if (account.deleted_at != null) return fail("conflict", "This account is deleted.", 409);
+    if (compChoice !== null) {
+      if (await isCloudBlocked(env, who.userId)) return fail("conflict", "This account is blocked.", 409);
+      if (account.plan === "paid" && account.stripe_subscription_id != null && !force) {
+        return fail(
+          "conflict",
+          `This account is already paying for ${paidPlanOf(account)} on Stripe (status: ${account.stripe_status ?? "active"}). Cancel their Stripe subscription first so they aren't still charged, or pass --force to stack a gift on top.`,
+          409,
+        );
+      }
+      const compUntil = compDays != null ? now + compDays * DAY_MS : null;
+      const compNote = note ?? account.comp_note ?? null;
+      const prevComp = compPlanOf(account);
+      const logDetail = {
+        comp: compChoice,
+        ...(compDays != null ? { days: compDays } : {}),
+        ...(force ? { force: true } : {}),
+        ...(note ? { note } : {}),
+      };
+      const result = await applyCloudCompChange(env, who.userId, { compPlan: compChoice, compUntil, compNote }, now, [
+        ownerLogStatement(env, now, "account_comp", who.userId, logDetail),
+      ]);
+      if (result.applied) {
+        mutated = true;
+        account = result.after;
+        await syncCompSideEffects(env, account, now);
+        captureCloudAction(
+          env,
+          waitUntil,
+          who.userId,
+          { action: "plan_change", plan: compChoice, origin: "owner", comp: true, setCompPerson: true },
+          `comp:${compChoice}:${now}`,
+          now,
+        );
+        logCloud("cloud.owner_comp_changed", { userId: who.userId, comp: compChoice, days: compDays ?? null, force });
+        if (sendEmail && prevComp !== compChoice) {
+          const scale = await creditScaleOf(env, who.userId);
+          const planMeta = CLOUD_PLANS[compChoice];
+          const creditsLabel = creditsOf(planMeta.includedMilli, scale).toLocaleString("en-US");
+          await sendCloudEmail(env, {
+            userId: who.userId,
+            subject: `Your DAEX Cloud ${planMeta.label} plan is active`,
+            text: `You're now on DAEX Cloud ${planMeta.label} — with ${creditsLabel} monthly credits, up to ${planMeta.computerLimit} cloud computers, unlimited Small Linux computers, and full Cloud iPhone access. Your credits renew automatically every month.`,
+            kind: "comp_granted",
+          });
+        }
+      }
+    } else {
+      const result = await applyCloudCompChange(env, who.userId, { compPlan: null }, now, [
+        ownerLogStatement(env, now, "account_comp_ended", who.userId, note ? { note } : {}),
+      ]);
+      if (result.applied) {
+        mutated = true;
+        account = result.after;
+        await syncCompSideEffects(env, account, now);
+        captureCloudAction(
+          env,
+          waitUntil,
+          who.userId,
+          { action: "plan_change", plan: planIdOf(account), origin: "owner", setCompPerson: false },
+          `comp:off:${now}`,
+          now,
+        );
+        logCloud("cloud.owner_comp_ended", { userId: who.userId, toPlan: planIdOf(account) });
+      }
+    }
+  }
+
+  if (bonusCredits !== undefined) {
+    if (account.deleted_at != null) return fail("conflict", "This account is deleted.", 409);
+    if (await isCloudBlocked(env, who.userId)) return fail("conflict", "This account is blocked.", 409);
+    const scale = await creditScaleOf(env, who.userId);
+    const milli = Math.round((bonusCredits * 1000) / scale);
+    const grantId = crypto.randomUUID();
+    await env.DB.batch([
+      env.DB.prepare(`insert into cloud_earned_hours (user_id, milli, reason, reference, created_at) values (?, ?, '${CLOUD_OWNER_BONUS_REASON}', ?, ?)`)
+        .bind(who.userId, milli, grantId, now),
+      env.DB.prepare(`${GRANT_LANDED_SQL} where user_id = ? and deleted_at is null`).bind(now, now, who.userId),
+      ownerLogStatement(env, now, "account_bonus", who.userId, { credits: bonusCredits, milli, scale, ...(note ? { note } : {}) }),
+    ]);
+    mutated = true;
+    account = await loadAccount(env, who.userId, now);
+    await holdPhoneToAllowance(env, who.userId, now);
+    await restartPassedWarnings(env, who.userId, now);
+    captureCloudAction(
+      env,
+      waitUntil,
+      who.userId,
+      { action: "owner_bonus", plan: planIdOf(account), ...(isCompAccount(account) ? { comp: true } : {}), origin: "owner" },
+      grantId,
+      now,
+    );
+    logCloud("cloud.owner_bonus_granted", { userId: who.userId, credits: bonusCredits, milli, scale });
+    if (sendEmail) {
+      const label = bonusCredits.toLocaleString("en-US");
+      await sendCloudEmail(env, {
+        userId: who.userId,
+        subject: `You received ${label} bonus DAEX Cloud credits`,
+        text: `${label} bonus DAEX Cloud credits have been added to your account. Bonus credits never expire and are used automatically after your monthly plan credits run out.`,
+        kind: "owner_bonus",
+      });
+    }
+  }
+
   if (change.credits !== undefined) {
     // Credits as the account's app shows them: a tenth of an old unit each under Pricing v3.
     const scale = await creditScaleOf(env, who.userId);
@@ -456,9 +614,57 @@ export async function handleOwnerAccount(env: CloudEnv, body: Record<string, unk
     if (!listed.ok) return listed;
   }
   if (adsReset) await resetAdsChoice(env, who.userId, adsReset === "ads_and_free_models", now);
-  if (testChanged || phoneChoice !== undefined || adsReset) account = await loadAccount(env, who.userId, now);
+  if (testChanged || mutated || phoneChoice !== undefined || adsReset) account = await loadAccount(env, who.userId, now);
   const warnings = await testWarnings(env, account, now);
   return json({ ok: true, account: await describeAccount(env, account, who.email, now), ...(warnings.length ? { warnings } : {}) });
+}
+
+/** `POST /cloud/owner/comps`: every active gifted account and every active `act-as` / limits test. */
+export async function handleOwnerComps(env: CloudEnv): Promise<Response> {
+  const [compRows, testRows] = await Promise.all([
+    env.DB.prepare(`
+      select * from cloud_accounts
+      where deleted_at is null and ${COMP_PLAN_SQL}
+      order by coalesce(comp_granted_at, updated_at) desc limit ?
+    `).bind(LIST_LIMIT).all<AccountRow>(),
+    env.DB.prepare(`
+      select * from cloud_accounts
+      where deleted_at is null and (test_plan is not null or test_computers is not null or test_hours_milli is not null)
+      order by coalesce(test_until, updated_at) asc limit ?
+    `).bind(LIST_LIMIT).all<AccountRow>(),
+  ]);
+  const v3Mode = await pricingV3Mode(env as GravityEnv);
+  const scaleFor = async (userId: string) => (await pricingV3Reaches(env as GravityEnv, userId, v3Mode) ? CREDIT_SCALE : 1);
+  const comps = await Promise.all((compRows.results ?? []).map(async (row) => {
+    const scale = await scaleFor(row.user_id);
+    return {
+      userId: row.user_id,
+      plan: compPlanOf(row),
+      stripePlan: stripePlanIdOf(row),
+      stripeStatus: row.stripe_status,
+      until: row.comp_until ?? null,
+      grantedAt: row.comp_granted_at ?? null,
+      note: row.comp_note ?? null,
+      creditScale: scale,
+      usedCredits: creditsOf(row.used_milli, scale),
+      includedCredits: creditsOf(row.included_milli, scale),
+      bonusCredits: creditsOf(earnedBalanceMilli(row), scale),
+    };
+  }));
+  const tests = await Promise.all((testRows.results ?? []).map(async (row) => {
+    const scale = await scaleFor(row.user_id);
+    return {
+      userId: row.user_id,
+      stripePlan: stripePlanIdOf(row),
+      compPlan: compPlanOf(row),
+      testPlan: testPlanOf(row),
+      computers: row.test_computers ?? null,
+      credits: row.test_hours_milli == null ? null : creditsOf(row.test_hours_milli, scale),
+      until: row.test_until ?? null,
+      note: row.test_note ?? null,
+    };
+  }));
+  return json({ ok: true, comps, tests });
 }
 
 /** `POST /cloud/owner/settings`. The owner token was checked before this runs (`safety.ts`). */
@@ -509,6 +715,52 @@ async function holdPhoneToAllowance(env: CloudEnv, userId: string, now: number):
   } catch (error) {
     reportCloudFailure("cloud.owner_phone_enforce_failed", { userId, message: error instanceof Error ? error.message : "unknown" });
   }
+}
+
+/** Post-change side effects after a gifted plan is granted, updated, or ended. */
+async function syncCompSideEffects(env: CloudEnv, account: AccountRow, now: number): Promise<void> {
+  try {
+    await syncSmallRates(env, account, now);
+  } catch (error) {
+    reportCloudFailure("cloud.owner_comp_post_sync_failed", { userId: account.user_id, step: "small_rates", message: error instanceof Error ? error.message : "unknown" });
+  }
+  await holdPhoneToAllowance(env, account.user_id, now);
+  await restartPassedWarnings(env, account.user_id, now);
+}
+
+/**
+ * The minute tick: gifted plans with an optional end date (`comp_until`) end
+ * cleanly, dropping the account back to its underlying real plan (normal
+ * downgrade flow). One indexed read when none is due.
+ */
+export async function expireAccountComps(env: CloudEnv, now: number, waitUntil?: CloudWaitUntil): Promise<number> {
+  const due = await env.DB.prepare("select user_id from cloud_accounts where comp_until is not null and comp_until <= ? and deleted_at is null limit 50")
+    .bind(now).all<{ user_id: string }>();
+  let ended = 0;
+  for (const { user_id: userId } of due.results ?? []) {
+    try {
+      const current = await env.DB.prepare("select comp_until from cloud_accounts where user_id = ? and deleted_at is null").bind(userId).first<{ comp_until: number | null }>();
+      if (!current || current.comp_until == null || current.comp_until > now) continue;
+      const result = await applyCloudCompChange(env, userId, { compPlan: null }, now, [
+        ownerLogStatement(env, now, "account_comp_expired", userId, {}),
+      ]);
+      if (!result.applied) continue;
+      ended += 1;
+      await syncCompSideEffects(env, result.after, now);
+      captureCloudAction(
+        env,
+        waitUntil,
+        userId,
+        { action: "plan_change", plan: planIdOf(result.after), origin: "system", setCompPerson: false },
+        `comp:expired:${now}`,
+        now,
+      );
+    } catch (error) {
+      reportCloudFailure("cloud.owner_comp_expire_failed", { userId, message: error instanceof Error ? error.message : "unknown" });
+    }
+  }
+  if (ended) logCloud("cloud.account_comps_ended", { count: ended });
+  return ended;
 }
 
 /**

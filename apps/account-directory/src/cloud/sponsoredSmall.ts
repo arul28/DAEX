@@ -141,7 +141,7 @@ async function smallRule(env: GravityEnv, account: AccountRow, settings: CloudSe
 }
 
 /** SQL over `cloud_accounts a`: `freeRuleCharges`. */
-const FREE_RULE_SQL = "(a.plan != 'paid' and coalesce(a.test_plan, 'free') not in ('plus', 'pro', 'max'))";
+const FREE_RULE_SQL = "(a.plan != 'paid' and coalesce(a.comp_plan, '') not in ('plus', 'pro', 'max') and coalesce(a.test_plan, 'free') not in ('plus', 'pro', 'max'))";
 /** SQL over `cloud_accounts a`, binding the ad switch's mode twice: the switch reaches the account (`switchReaches`). */
 const SWITCH_REACHES_SQL = "(? = 'all' or (? = 'testers' and exists (select 1 from cloud_sponsored_testers t where t.user_id = a.user_id)))";
 /** SQL over a `cloud_computers` alias, binding `SMALL_SHAPE`'s cpu and memory: a Small computer. */

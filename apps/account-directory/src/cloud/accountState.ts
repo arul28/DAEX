@@ -32,12 +32,14 @@ import {
   extraUsedMilli,
   hoursState,
   includedMilliOf,
+  isCompAccount,
   liveUsedMilli,
   loadAccount,
   percentUsed,
   reportCloudFailure,
   shownPlanIdOf,
   shownRulesOf,
+  stripeRules,
   withBotLinks,
   type AccountRow,
   type CloudEnv,
@@ -55,6 +57,7 @@ const BILLING_RESTORED_NOTICE_MS = 3 * 24 * 60 * 60_000;
 
 /** The banner for the account: a failed payment, or a plan that just came back. */
 function billingNotice(account: AccountRow, now: number): "past_due" | "restored" | null {
+  if (isCompAccount(account)) return null;
   if (account.plan !== "paid") return null;
   if (account.stripe_status === "past_due") return "past_due";
   return account.billing_restored_at != null && now - account.billing_restored_at < BILLING_RESTORED_NOTICE_MS ? "restored" : null;
@@ -230,7 +233,7 @@ export async function buildAccountState(
       state: hoursState(account, live),
     },
     extraHours: {
-      available: rules === "paid",
+      available: rules === "paid" && Boolean(account.stripe_subscription_id) && stripeRules(account) === "paid",
       enabled: extraActiveForLimits(account),
       usedMilli: extraUsedMilli(account, live),
     },
@@ -267,8 +270,8 @@ export async function buildAccountState(
       periodStart: account.period_start,
       periodEnd: account.period_end,
       stripeStatus: account.stripe_status,
-      cancelAtPeriodEnd: account.cancel_at_period_end === 1,
-      nextPlanId: account.plan === "paid" ? account.paid_plan_next : null,
+      cancelAtPeriodEnd: !isCompAccount(account) && account.cancel_at_period_end === 1,
+      nextPlanId: !isCompAccount(account) && account.plan === "paid" ? account.paid_plan_next : null,
       notice: billingNotice(account, now),
     },
     // What a cheaper plan's limits free, before and after (`planCleanup.ts`), and cancelled timed wakes.

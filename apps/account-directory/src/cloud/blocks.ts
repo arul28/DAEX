@@ -3,7 +3,7 @@ import { trustedHttpsOrigin } from "../trustedOrigin";
 import { captureCloudSafety, type CloudSafetyStep, type CloudWaitUntil } from "./analytics";
 import { sendCloudEmail, type CloudEmailEnv } from "./email";
 import { fail } from "./http";
-import { planIdOf, reportCloudAbuse, reportCloudFailure, type AccountRow, type CloudDb, type CloudEnv } from "./store";
+import { compPlanOf, planIdOf, reportCloudAbuse, reportCloudFailure, type AccountRow, type CloudDb, type CloudEnv } from "./store";
 
 /**
  * The reads and refusals of ADE Cloud's safety rules (README, "ADE Cloud
@@ -227,17 +227,18 @@ const ageText = (ms: number): string => {
 /** The facts every owner alert carries about an account: id, plan, ADE account age, GitHub login and its age. Never an email address. */
 async function accountAlertLines(env: CloudDb, userId: string, now: number): Promise<string[]> {
   const row = await env.DB.prepare(`
-    select a.plan, a.paid_plan, a.stripe_status, coalesce(a.account_created_at, a.created_at) as created_at,
+    select a.plan, a.paid_plan, a.stripe_status, a.comp_plan, coalesce(a.account_created_at, a.created_at) as created_at,
       g.github_login, g.github_user_id, ga.github_created_at
     from (select 1) one
     left join cloud_accounts a on a.user_id = ?
     left join github_app_grants g on g.user_id = ?
     left join github_account_ages ga on ga.github_user_id = g.github_user_id
   `).bind(userId, userId).first<{
-    plan: AccountRow["plan"] | null; paid_plan: AccountRow["paid_plan"] | null; stripe_status: string | null; created_at: number | null;
+    plan: AccountRow["plan"] | null; paid_plan: AccountRow["paid_plan"] | null; stripe_status: string | null; comp_plan: string | null; created_at: number | null;
     github_login: string | null; github_user_id: number | null; github_created_at: number | null;
   }>();
-  const plan = row?.plan ? planIdOf({ plan: row.plan, paid_plan: row.paid_plan ?? "plus", stripe_status: row.stripe_status }) : "free (no DAEX Cloud account row yet)";
+  const basePlan = row?.plan ? planIdOf({ plan: row.plan, paid_plan: row.paid_plan ?? "plus", stripe_status: row.stripe_status, comp_plan: row.comp_plan }) : null;
+  const plan = basePlan ? `${basePlan}${row && compPlanOf(row) ? " (gifted)" : ""}` : "free (no DAEX Cloud account row yet)";
   const github = row?.github_login
     ? `${row.github_login} (GitHub id ${row.github_user_id}${row.github_created_at != null ? `, GitHub account ${ageText(now - row.github_created_at)} old` : ", age unknown"})`
     : "not connected";

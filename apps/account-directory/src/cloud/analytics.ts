@@ -15,9 +15,9 @@ import { logCloud, type CloudEnv } from "./store";
  * time bucket, so a retry or a repeat inside the bucket stays one event.
  */
 
-export type CloudAction = "create" | "move" | "copy" | "tier_change" | "grow" | "delete" | "plan_change" | "refused" | "survey_reward";
-/** Who an action came from. `stripe_backstop`: a plan change the Stripe backstop applied for an event that never came. */
-export type CloudActionOrigin = "person" | "agent" | "system" | "stripe_backstop";
+export type CloudAction = "create" | "move" | "copy" | "tier_change" | "grow" | "delete" | "plan_change" | "refused" | "survey_reward" | "owner_bonus";
+/** Who an action came from. `stripe_backstop`: a plan change the Stripe backstop applied for an event that never came; `owner`: the owner tool. */
+export type CloudActionOrigin = "person" | "agent" | "system" | "stripe_backstop" | "owner";
 /** The refusals worth counting, as the codes and reasons the routes answer with. */
 export type CloudRefusal =
   | "out_of_hours"
@@ -37,6 +37,10 @@ export type CloudActionEvent = {
   action: CloudAction;
   plan: CloudPlanId;
   origin: CloudActionOrigin;
+  /** True when the account is on an owner-gifted plan (non-paying), so PostHog can separate gifted use from paying customers. */
+  comp?: boolean;
+  /** Explicit person-property update (`cloud_comp`) on comp transitions (gift granted, revoked, expired, or replaced by Stripe). */
+  setCompPerson?: boolean;
   /** The computer's size in the main list; `other` for the other four. */
   tier?: CloudTierId | "other" | null;
   refusal?: CloudRefusal;
@@ -101,6 +105,8 @@ export function captureCloudAction(env: CloudEnv, waitUntil: CloudWaitUntil, use
         action: event.action,
         plan: event.plan,
         origin: event.origin,
+        ...(event.comp ? { comp: true } : {}),
+        ...(event.setCompPerson !== undefined ? { $set: { cloud_comp: event.setCompPerson } } : {}),
         ...(event.tier ? { tier: event.tier } : {}),
         ...(event.refusal ? { refusal: event.refusal } : {}),
         ...(event.refusedAction ? { refused_action: event.refusedAction } : {}),
@@ -124,17 +130,18 @@ export function cloudActionTracker(args: {
   waitUntil: CloudWaitUntil;
   userId: string;
   plan: CloudPlanId;
+  comp?: boolean;
   origin: CloudActionOrigin;
   /** What it was done to, hashed into the uuid. */
   key: string;
   refusedAction: CloudRefusedAction;
   now: number;
 }): CloudActionTracker {
-  const { env, waitUntil, userId, plan, origin, key, refusedAction, now } = args;
+  const { env, waitUntil, userId, plan, comp, origin, key, refusedAction, now } = args;
   return {
-    track: (event) => captureCloudAction(env, waitUntil, userId, { ...event, plan, origin }, key, now),
+    track: (event) => captureCloudAction(env, waitUntil, userId, { ...event, plan, ...(comp ? { comp: true } : {}), origin }, key, now),
     refuse: (refused) => {
-      captureCloudAction(env, waitUntil, userId, { action: "refused", refusal: refused.refusal, refusedAction, plan, origin }, key, now);
+      captureCloudAction(env, waitUntil, userId, { action: "refused", refusal: refused.refusal, refusedAction, plan, ...(comp ? { comp: true } : {}), origin }, key, now);
       return refused.response;
     },
   };
@@ -146,7 +153,7 @@ const DAY_COUNT_CAP = 1000;
 export type CloudDayCounts = { wakes: number; sleeps: number; stops: number; starts: number; computers: number };
 
 /** One `ade_cloud_day` per account and UTC day, from the daily run: how often its computers woke and slept. */
-export function captureCloudDay(env: CloudEnv, waitUntil: CloudWaitUntil, userId: string, day: string, plan: CloudPlanId, counts: CloudDayCounts): void {
+export function captureCloudDay(env: CloudEnv, waitUntil: CloudWaitUntil, userId: string, day: string, plan: CloudPlanId, counts: CloudDayCounts, comp = false): void {
   if (!env.POSTHOG_PROJECT_TOKEN?.trim()) return;
   const cap = (value: number) => Math.min(DAY_COUNT_CAP, Math.max(0, Math.floor(value)));
   hold(waitUntil, (async () => {
@@ -158,6 +165,7 @@ export function captureCloudDay(env: CloudEnv, waitUntil: CloudWaitUntil, userId
       properties: {
         client: "account",
         plan,
+        ...(comp ? { comp: true } : {}),
         wakes: cap(counts.wakes),
         sleeps: cap(counts.sleeps),
         stops: cap(counts.stops),
@@ -408,6 +416,7 @@ export type CloudIdleCleanupStep = "warned" | "emailed" | "saved" | "push_refuse
 export type CloudIdleCleanupEvent = {
   step: CloudIdleCleanupStep;
   plan: CloudPlanId;
+  comp?: boolean;
   /** `push_refused` and `failed`: the closed code (`push_left_work`, `prepare_stop_failed`, `wake_timeout`, `delete_failed` ...). */
   reason?: string;
   /** `kept`: how. */
@@ -428,6 +437,7 @@ export function captureCloudIdleCleanup(env: CloudEnv, waitUntil: CloudWaitUntil
         client: "account",
         step: event.step,
         plan: event.plan,
+        ...(event.comp ? { comp: true } : {}),
         ...(event.reason ? { reason: event.reason } : {}),
         ...(event.how ? { how: event.how } : {}),
         $geoip_disable: true,
@@ -490,6 +500,7 @@ export type CloudPhoneEvent = {
   /** `built`: a build on a provider's runners ended (`reason`: how; `billedMinutes`: runner minutes; `route`: with a phone up or before one). */
   step: "started" | "ended" | "refused" | "built";
   plan: CloudPlanId;
+  comp?: boolean;
   device?: string;
   reason?: string;
   minutesLeft?: number;
@@ -513,6 +524,7 @@ export function captureCloudPhone(env: CloudEnv, waitUntil: CloudWaitUntil, user
         client: "account",
         step: event.step,
         plan: event.plan,
+        ...(event.comp ? { comp: true } : {}),
         ...(event.device ? { device: event.device } : {}),
         ...(event.reason ? { reason: event.reason } : {}),
         ...(event.minutesLeft != null ? { minutes_left: event.minutesLeft } : {}),
@@ -550,6 +562,7 @@ export type FreeModelsRefusalEvent = {
   upstream?: "gravity" | "fallback";
   /** The account's plan when the refusal read it (`planIdOf`); absent before that read. */
   plan?: CloudPlanId;
+  comp?: boolean;
 };
 
 /** Events one account sends a UTC day for one code and scope: enough to say which refusal fired, never a retry loop's every call. */
@@ -597,6 +610,7 @@ export function captureFreeModelsRefusal(
         scope: event.scope,
         ...(event.upstream ? { upstream: event.upstream } : {}),
         ...(event.plan ? { plan: event.plan } : {}),
+        ...(event.comp ? { comp: true } : {}),
         $geoip_disable: true,
       },
     });
@@ -604,7 +618,7 @@ export function captureFreeModelsRefusal(
 }
 
 /** An account's daily bar crossed a step (`freeModelsBar.ts`). `topModel` is a DAEX Free Model's alias. */
-export type FreeModelsBarEvent = { percent: 50 | 80 | 100; day: string; plan?: CloudPlanId; topModel?: string };
+export type FreeModelsBarEvent = { percent: 50 | 80 | 100; day: string; plan?: CloudPlanId; comp?: boolean; topModel?: string };
 
 /**
  * One `ade_free_models_bar` per account, UTC day and step: how many people
@@ -623,6 +637,7 @@ export function captureFreeModelsBar(env: AnalyticsEnv, waitUntil: CloudWaitUnti
         client: "account",
         percent_used: event.percent,
         ...(event.plan ? { plan: event.plan } : {}),
+        ...(event.comp ? { comp: true } : {}),
         ...(event.topModel ? { top_model: event.topModel } : {}),
         $geoip_disable: true,
       },
@@ -713,6 +728,7 @@ export type JevBonusCall = {
   /** Why the call got no answer; absent on an answer. */
   reason?: string;
   plan?: CloudPlanId;
+  comp?: boolean;
   mode?: "text" | "vision";
   inputTokens?: number;
   durationMs: number;
@@ -747,6 +763,7 @@ export function captureJevBonus(env: AnalyticsEnv, waitUntil: CloudWaitUntil, us
         status: call.status,
         ...(call.reason ? { reason: call.reason } : {}),
         ...(call.plan ? { plan: call.plan } : {}),
+        ...(call.comp ? { comp: true } : {}),
         ...(call.mode ? { mode: call.mode } : {}),
         ...(call.inputTokens !== undefined ? { input_tokens: call.inputTokens } : {}),
         latency_ms: call.durationMs,
@@ -768,6 +785,7 @@ export type DaexVoiceAnalyticsEvent = {
   status: number;
   reason?: string;
   plan?: CloudPlanId;
+  comp?: boolean;
   durationSeconds?: number;
   estimatedCostMicros?: number;
   latencyMs: number;
@@ -814,6 +832,7 @@ export function captureDaexVoice(
         status: event.status,
         ...(event.reason ? { reason: event.reason } : {}),
         ...(event.plan ? { plan: event.plan } : {}),
+        ...(event.comp ? { comp: true } : {}),
         ...(event.durationSeconds != null ? { duration_seconds: event.durationSeconds } : {}),
         ...(event.estimatedCostMicros != null ? { estimated_cost_micros: event.estimatedCostMicros } : {}),
         latency_ms: event.latencyMs,

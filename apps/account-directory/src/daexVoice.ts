@@ -14,7 +14,7 @@ import {
 import { authenticate, type CallerTokenEnv, type CallerTokenFailureReason } from "./callerToken";
 import { captureDaexVoice, type CloudWaitUntil } from "./cloud/analytics";
 import type { CloudPlanId } from "./cloud/contract";
-import { limitsPlanIdOf, type AccountRow } from "./cloud/store";
+import { isCompAccount, limitsPlanIdOf, type AccountRow } from "./cloud/store";
 import { logDaexVoiceRequest } from "./logging";
 import { refuseSignedOutMachine } from "./machineGrants";
 import { dailyLimitVar, readBoundedJson, secondsUntilNextUtcDay, utcDayKey } from "./sinkUtils";
@@ -236,11 +236,11 @@ export function estimateGeminiLiveCostMicros(usage: DaexVoiceUsagePayload): numb
   return Math.max(0, Math.round(tokenCost));
 }
 
-async function planOf(env: DaexVoiceEnv, userId: string): Promise<CloudPlanId> {
+async function planOf(env: DaexVoiceEnv, userId: string): Promise<{ plan: CloudPlanId; comp: boolean }> {
   const account = await env.DB.prepare(
-    "select plan, paid_plan, stripe_status, test_plan, test_computers, test_hours_milli from cloud_accounts where user_id = ?",
-  ).bind(userId).first<Pick<AccountRow, "plan" | "paid_plan" | "stripe_status" | "test_plan" | "test_computers" | "test_hours_milli">>();
-  return account ? limitsPlanIdOf(account) : "free";
+    "select plan, paid_plan, stripe_status, comp_plan, test_plan, test_computers, test_hours_milli from cloud_accounts where user_id = ?",
+  ).bind(userId).first<Pick<AccountRow, "plan" | "paid_plan" | "stripe_status" | "comp_plan" | "test_plan" | "test_computers" | "test_hours_milli">>();
+  return account ? { plan: limitsPlanIdOf(account), comp: isCompAccount(account) } : { plan: "free", comp: false };
 }
 
 function capsOf(env: DaexVoiceEnv) {
@@ -498,6 +498,7 @@ export async function handleDaexVoiceRequest(
   const routeName = pathname.slice(DAEX_VOICE_PREFIX.length + 1) || "unknown";
   let caller: string | null = null;
   let plan: CloudPlanId | undefined;
+  let comp = false;
   let upstreamStatus: number | undefined;
   let usageForLog: { durationSeconds?: number; estimatedCostMicros?: number } = {};
   let analyticsSeedKey: string | undefined;
@@ -522,6 +523,7 @@ export async function handleDaexVoiceRequest(
         status: response.status,
         reason,
         plan,
+        ...(comp ? { comp: true } : {}),
         durationSeconds: usageForLog.durationSeconds,
         estimatedCostMicros: usageForLog.estimatedCostMicros,
         latencyMs: durationMs,
@@ -551,7 +553,7 @@ export async function handleDaexVoiceRequest(
     if (request.method !== "GET") {
       return finish(json({ error: DAEX_VOICE_ERRORS.methodNotAllowed }, 405, { allow: "GET" }), "method_not_allowed");
     }
-    plan = await planOf(env, caller);
+    ({ plan, comp } = await planOf(env, caller));
     const configured = Boolean(apiKey && apiBase);
     const eligible = plan !== "free";
     let capped = false;
@@ -623,7 +625,7 @@ export async function handleDaexVoiceRequest(
     return finish(json({ ok: true }, 200));
   }
 
-  plan = await planOf(env, caller);
+  ({ plan, comp } = await planOf(env, caller));
   if (plan === "free") {
     return finish(json({ error: DAEX_VOICE_ERRORS.requiresPaidPlan, planId: plan }, 403), "requires_paid_plan");
   }

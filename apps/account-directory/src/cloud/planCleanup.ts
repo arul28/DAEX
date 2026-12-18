@@ -19,7 +19,9 @@ import { CLOUD_PLANS, cloudSizeFor, isMeteredStatus, tierOf } from "./plans";
 import { CloudProviderError, type CloudProvider } from "./provider";
 import {
   boughtPlanIdOf,
+  compPlanOf,
   hasAccountTest,
+  isCompAccount,
   countedDiskGb,
   deleteComputer,
   groupByUser,
@@ -109,16 +111,18 @@ export type PlanCleanupChoice = CloudPlanCleanupPick & { planId: CloudPlanId; at
  * The plan whose limits hold the account now: what it pays for. Null while
  * `past_due` (Stripe still tries the card, and its computers keep working).
  */
-export function cleanupPlanOf(account: Pick<AccountRow, "plan" | "paid_plan" | "stripe_status" | "test_plan" | "test_computers" | "test_hours_milli">): CloudPlanId | null {
-  if (account.plan === "paid" && account.stripe_status === "past_due") return null;
+export function cleanupPlanOf(account: Pick<AccountRow, "plan" | "paid_plan" | "stripe_status" | "comp_plan" | "test_plan" | "test_computers" | "test_hours_milli">): CloudPlanId | null {
   // An account test (`ownerAccounts.ts`) sets its own limits; the cleanup and its emails wait for it to end.
   if (hasAccountTest(account)) return null;
+  const comp = compPlanOf(account);
+  if (comp) return comp;
+  if (account.plan === "paid" && account.stripe_status === "past_due") return null;
   return boughtPlanIdOf(account);
 }
 
 /** The cheaper plan a downgrade or a cancel waits for at the period end, or null. */
-export function waitingPlanOf(account: Pick<AccountRow, "plan" | "stripe_status" | "cancel_at_period_end" | "paid_plan_next" | "test_plan" | "test_computers" | "test_hours_milli">): CloudPlanId | null {
-  if (account.plan !== "paid" || account.stripe_status === "past_due" || hasAccountTest(account)) return null;
+export function waitingPlanOf(account: Pick<AccountRow, "plan" | "stripe_status" | "comp_plan" | "cancel_at_period_end" | "paid_plan_next" | "test_plan" | "test_computers" | "test_hours_milli">): CloudPlanId | null {
+  if (isCompAccount(account) || account.plan !== "paid" || account.stripe_status === "past_due" || hasAccountTest(account)) return null;
   if (account.cancel_at_period_end === 1) return "free";
   return account.paid_plan_next ?? null;
 }
@@ -126,7 +130,7 @@ export function waitingPlanOf(account: Pick<AccountRow, "plan" | "stripe_status"
 type PlanRoom = { planId: CloudPlanId; computerLimit: number };
 
 /** What a cleanup reads of the account: its plan. */
-type CleanupAccount = Pick<AccountRow, "plan" | "paid_plan" | "stripe_status">;
+type CleanupAccount = Pick<AccountRow, "plan" | "paid_plan" | "stripe_status" | "comp_plan">;
 
 /**
  * What `planId` lets an account hold: its computer limit, asleep or not. The

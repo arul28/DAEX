@@ -11,7 +11,7 @@ import { runAccountErasureRepeats } from "./accountErasure";
 import { settleStoppedCalls } from "./cloud/freeModelsFallback";
 import { pruneSponsored } from "./cloud/sponsoredReport";
 import { syncAllSmallRates } from "./cloud/sponsoredSmall";
-import { expireAccountTests } from "./cloud/ownerAccounts";
+import { expireAccountComps, expireAccountTests } from "./cloud/ownerAccounts";
 import { expireCloudLaunches, failUnjoinedLaunches } from "./cloud/launches";
 import { runProjectComputerDeletes } from "./cloud/projectComputers";
 import { runCloudMoves } from "./cloud/moves";
@@ -323,6 +323,7 @@ export default Sentry.withSentry(sentryOptions, {
         //   Small runs at the wrong rate after a switch flipped. One read when
         //   none is wrong.
         settle("cloud_account", async () => {
+          await settle("cloud_account_comps", () => expireAccountComps(env, event.scheduledTime, (promise) => ctx.waitUntil(promise)));
           await settle("cloud_account_tests", () => expireAccountTests(env, event.scheduledTime));
           await settle("cloud_small_rates", () => syncAllSmallRates(env, Date.now(), { waitUntil: (promise) => ctx.waitUntil(promise) }));
           await runCloudMinuteCron(env, { waitUntil: (promise) => ctx.waitUntil(promise) });

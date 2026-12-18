@@ -358,7 +358,7 @@ const CONNECT_GITHUB_URL = campaignUrl(`${WEB_APP}?cloudPlan=free`, NO_GITHUB_DA
  */
 const missingGithubSql = (alias: string): string => `(
   exists (select 1 from cloud_accounts a where a.user_id = ${alias}.user_id and a.free_github_hold = 'no_github'
-    and a.plan <> 'paid' and a.free_refused_at is null and a.deleted_at is null)
+    and a.plan <> 'paid' and coalesce(a.comp_plan, '') not in ('plus', 'pro', 'max') and a.free_refused_at is null and a.deleted_at is null)
   and not exists (select 1 from cloud_blocks b where b.user_id = ${alias}.user_id)
   and not exists (select 1 from github_app_grants g where g.user_id = ${alias}.user_id and g.state = 'active')
   and not exists (select 1 from cloud_free_github_claims gc where gc.user_id = ${alias}.user_id))`;

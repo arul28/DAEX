@@ -3050,11 +3050,12 @@ async function stoppedLaunchSentence(env: CloudEnv, userId: string, reason: stri
   if (reason !== "out_of_hours") return CLOUD_LAUNCH_COMPUTER_STOPPED;
   // The way out the out-of-credits refusal names for this account (`outOfHours` in routes.ts).
   const account = await loadAccount(env, userId, now);
+  const currentPlan = boughtPlanIdOf(account);
+  if (currentPlan !== "free") return CLOUD_LAUNCH_OUT_OF_CREDITS + CLOUD_LAUNCH_OUT_OF_CREDITS_WAY_OUT[currentPlan === "max" ? "credits_top" : "credits"];
   if (account.free_github_hold != null) {
     const held = await freePlanGithubOf(env, account).catch(() => null);
     if (held && held.state !== "ok") return `${CLOUD_LAUNCH_OUT_OF_CREDITS} ${held.sentence}`;
   }
-  if (account.plan !== "free") return CLOUD_LAUNCH_OUT_OF_CREDITS + CLOUD_LAUNCH_OUT_OF_CREDITS_WAY_OUT[boughtPlanIdOf(account) === "max" ? "credits_top" : "credits"];
   if (hasNoFreePlan(account)) return CLOUD_LAUNCH_OUT_OF_CREDITS + CLOUD_LAUNCH_OUT_OF_CREDITS_WAY_OUT.plan;
   const gravity = env as Parameters<typeof smallUsesNoHours>[0];
   if (await smallUsesNoHours(gravity, account)) return CLOUD_LAUNCH_OUT_OF_CREDITS + CLOUD_LAUNCH_OUT_OF_CREDITS_WAY_OUT.small_free;
