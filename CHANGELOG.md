@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.2.148] - 2026-12-18
+
+DAEX Voice on Gemini Live 1, cross-computer file transfers and iPhone export, 1-step GitHub onboarding, and hardened database upgrades, draft isolation, and fast-layer updates.
+
+### Desktop and web
+
+- Voice and files: DAEX Voice on Gemini Live 1 with workspace lookups, CLI delegation, auto-look gating, and mid-call thread syncing; file downloads, cross-computer copy, iOS export, and cross-machine link routing (#3502, #3507, #3526).
+- Onboarding, pricing, and cloud: 1-step GitHub sign-in and first-run UX, updated free-first plan cards, promo codes for bonus DAEX Cloud credits, terminal CLI and MCP cloud launches with native approval cards, local cloud launch attachments, and Gravity advertiser conversions (#3152, #3486, #3487, #3501, #3512, #3531).
+- Reliability and updates: automatic kvDb, search index, and iOS cache schema fingerprinting; scoped unsent draft restores and warm project surfaces with truthful first-load error UI and Sentry tagging; clean boot retirement for shell-superseded and below-floor fast layers; Beta default fast-layer ring; process leak prevention; chat link routing; settled parent hydration; foreign chat pinning; WSL and update feed hardening; and CLI delete/PR/proof safeguards (#3488, #3508, #3510, #3515, #3516, #3518, #3522, #3523, #3524, #3528, #3529, #3530, #3536).
+- Packaging, dependencies, and CI: Intel Mac Mach-O header slack and atomic runtime staging, faster CI and opt-in iOS CI, and dependency updates for electron-updater, electron-builder, Sentry SDKs, and workers (#3503, #3511, #3517, #3519, #3525, #3527, #3532, #3533, #3534).
+
+### iOS
+
+- File export from iPhone, unbroken desktop streams when folding iPhone Duo with more chat tool space, reduced replay disk writes and stalls in Hub and chat, and 1-step GitHub sign-in with ATT recovery (#3504, #3507, #3509, #3520, #3531).
+
 ## [1.2.147] - 2026-12-17
 
 Pop-out chat and Scout windows, computer screens from iPhone, streaming dictation, faster computer use on every OS, and two more free GPT models.
@@ -3144,7 +3159,8 @@ ADE is now DAEX. Existing projects, chats and the `ade` command keep working.
 
 - Initial public release.
 
-[Unreleased]: https://github.com/arul28/DAEX/compare/v1.2.147...HEAD
+[Unreleased]: https://github.com/arul28/DAEX/compare/v1.2.148...HEAD
+[1.2.148]: https://github.com/arul28/DAEX/compare/v1.2.147...v1.2.148
 [1.2.147]: https://github.com/arul28/DAEX/compare/v1.2.146...v1.2.147
 [1.2.146]: https://github.com/arul28/DAEX/compare/v1.2.145...v1.2.146
 [1.2.145]: https://github.com/arul28/DAEX/compare/v1.2.144...v1.2.145
