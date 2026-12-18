@@ -5,6 +5,7 @@ import { gzipSync } from "node:zlib";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { TerminalSessionSummary } from "../../../shared/types/sessions";
 import { createSearchService, type SearchService } from "./searchService";
+import { openSearchIndexDb, openSearchIndexDbReadOnly } from "./searchIndexDb";
 import { parseSearchQuery } from "./searchQueryParser";
 import {
   RANK_TIER_BODY,
@@ -1437,5 +1438,33 @@ describe("searchService PR indexing stays off GitHub", () => {
 
     service.dispose();
     fs.rmSync(root, { recursive: true, force: true });
+  });
+
+  it("recreates search-index.db when ddlHash mismatches even if schemaVersion still matches", () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "ade-search-ddl-hash-"));
+    try {
+      const cacheDir = path.join(root, "cache");
+      const first = openSearchIndexDb(cacheDir);
+      first.db.prepare(
+        "INSERT INTO sources (source_id, kind, cursor, doc_seq) VALUES ('src:1', 'chat', 1, 1)",
+      ).run();
+      first.db.prepare("UPDATE meta SET value = 'stale-ddl-hash' WHERE key = 'ddlHash'").run();
+      first.close();
+
+      expect(openSearchIndexDbReadOnly(cacheDir)).toEqual({ status: "unusable" });
+
+      const reopened = openSearchIndexDb(cacheDir);
+      try {
+        const remaining = reopened.db.prepare("SELECT count(*) as count FROM sources").get() as { count: number };
+        expect(remaining.count).toBe(0);
+      } finally {
+        reopened.close();
+      }
+      const ro = openSearchIndexDbReadOnly(cacheDir);
+      expect(ro.status).toBe("open");
+      if (ro.status === "open") ro.index.close();
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
   });
 });

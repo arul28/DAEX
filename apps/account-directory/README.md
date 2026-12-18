@@ -36,6 +36,26 @@ The Worker also hosts ADE's device-authorization bridge for headless sign-in:
   until `POST /device/token` redeems it once (with a `pairing_grant` when the
   request declared a `machine_key`) or the code expires.
 
+## Owner feedback sweeps
+
+Run `node scripts/cloud-owner.mjs ledger-pull --all --json` with owner credentials
+to page through unresolved reports from the last seven days. Use
+`--include-resolved` for history or `--status resolved` for closed reports only.
+The owner endpoint `POST /cloud/owner/ledger` accepts `includeResolved: true` on
+`pull` and returns `resolvedAt` (epoch milliseconds) and `resolvedNote`.
+
+Use `ledger-resolve --key lost-row --before 2026-12-17T00:00:00Z --note "Fixed in PR 123"`
+to close older reports across accounts. Repeat `--key` or `--entry user_id:session_id:key`
+to match any of up to 100 selectors combined. The optional exclusive cutoff applies
+to all matches. **Using --before alone selects every older report.** The API action
+`resolve` takes `keys`, `entries` (objects with `userId`, `sessionId`, `key`),
+`before` (ISO or epoch milliseconds), `note` (200 characters) and `reopen`.
+Use `--reopen` to clear resolution and return closed reports to open.
+Resolution preserves report order and retention. Owner closures survive
+same-session retries. Reopening ignores status updates dated at or before the
+reopen time. A newer report can change a client-only resolution, and a new
+session can report the same issue again.
+
 ## Which install a machine row is
 
 Stable (`~/.ade`) and Alpha (`~/.ade-alpha`) on one computer are two machines
@@ -435,7 +455,7 @@ for both Beta and Stable without waiting on GitHub CDN caching.
 | Route | Auth | What it does |
 | --- | --- | --- |
 | `GET/HEAD /updates/feed/:track/:filename` | Optional account bearer | Serves electron-updater YAML (`latest-mac.yml`, `latest.yml`, `latest-linux.yml`, `latest-linux-arm64.yml`) or JSON (`release-manifest.json`, `beta.json`) from D1 for the caller's ring (`default` when `Authorization` is omitted; invalid/expired tokens answer `401`), falling back to GitHub with absolutized asset URLs when unpinned. `503 rollout_halted` on halt, `410 release_revoked` on revocation. |
-| `GET /updates/manifest` | Optional account bearer | Structured JSON policy + manifest for `(appId, track, platform)` (`default` when `Authorization` is omitted; invalid/expired tokens answer `401`), plus ring-only `layerOffer` on `darwin` / `win32` (always `null` for `default`, signed-out callers, fallback, halts, and revocations). |
+| `GET /updates/manifest` | Optional account bearer | Structured JSON policy + manifest for `(appId, track, platform)` (`default` when `Authorization` is omitted; invalid/expired tokens answer `401`), plus a signed-in `layerOffer` on `darwin` / `win32` from the answering pin: a named ring's own pin, or on `beta` the `default` pin (unassigned accounts, and named rings that fall back to `default`). Always `null` for stable `default`, signed-out callers, the upstream feed, halts, and revocations. |
 | `GET /updates/policy` | Required account bearer | Account's canonical `track`, `ring`, `halted`, `revokedVersions`, and `effectiveTargets`. |
 | `PUT /updates/track` | Required account bearer | Sets the account's canonical `account_update_tracks` (`stable` or `beta`). |
 | `GET /updates/admin/{status,pinned-tags}` | `CLOUD_OWNER_TOKEN` | Rollout overview and distinct pinned versions/tags (for CI prune protection). |
@@ -443,7 +463,7 @@ for both Beta and Stable without waiting on GitHub CDN caching.
 | `GET /updates/admin/health?track=&version=` | `CLOUD_OWNER_TOKEN` | Unique-machine counts per ring and platform, top failure reasons, auto-brake status and promotion readiness (every version pinned on the track when `version` is omitted). |
 | `GET /updates/admin/policy`, `POST /updates/admin/policy` | `CLOUD_OWNER_TOKEN` | Read or change a track's auto-brake / auto-promotion switches and thresholds. |
 | `POST /updates/admin/evaluate-rollouts` | `CLOUD_OWNER_TOKEN` | One auto-brake + auto-promotion pass (`dryRun` defaults to `true`). |
-| `POST /updates/admin/{assign-account,remove-account,pin-release,unpin-release,promote-ring,set-layer-offer,clear-layer-offer,sync-auto-ring,revoke,unrevoke,halt,resume}` | `CLOUD_OWNER_TOKEN` | Manage ring memberships, release pins, ring promotions, ring-only `darwin`/`win32` fast-layer offers (`--platform darwin\|win32 [--auto] [--only-if-auto]`), revocations, and halts (`scripts/release-tools/rollout-rings.mjs`). `sync-auto-ring` (what `beta.yml` runs, for `founder` only) moves a non-default ring with a pin marked auto to a new release: its full-update pins and its auto layer offer in one batch, never backwards, keeping the auto marks. `promote-ring` carries the source pins' layer offers onto target pins marked auto; `includeLayerOffers` (`--include-layers`) carries them onto every promoted pin, and `autoLayerOffer` (`--auto`) marks those pins so later manual and automatic promotions carry them too. Friends get canary protection and fast layers with one setup step, even before `friends` has a pin: `promote-ring beta founder friends --include-layers --auto`. Into `default` an offer is refused. |
+| `POST /updates/admin/{assign-account,remove-account,pin-release,unpin-release,promote-ring,set-layer-offer,clear-layer-offer,sync-auto-ring,revoke,unrevoke,halt,resume}` | `CLOUD_OWNER_TOKEN` | Manage ring memberships, release pins, ring promotions, `darwin`/`win32` fast-layer offers on any ring except stable `default` (`--platform darwin\|win32 [--auto] [--only-if-auto]`), revocations, and halts (`scripts/release-tools/rollout-rings.mjs`). `sync-auto-ring` (what `beta.yml` runs, for beta `default` and `founder`) moves a ring with a pin marked auto to a new release: its full-update pins and its auto layer offer in one batch, never backwards, keeping the auto marks. `promote-ring` carries the source pins' layer offers onto target pins marked auto; `includeLayerOffers` (`--include-layers`) carries them onto every promoted pin, and `autoLayerOffer` (`--auto`) marks those pins so later manual and automatic promotions carry them too. Friends get canary protection and fast layers with one setup step, even before `friends` has a pin: `promote-ring beta founder friends --include-layers --auto`. Beta `default` takes offers like any ring: once it is pinned, `set-layer-offer beta default <v> --auto` graduates every signed-in Beta account with no ring of its own (and named rings that fall back to `default` for a platform) to fast layers; `clear-layer-offer beta default --no-auto`, `revoke <v>` or `halt --track beta` each turn them off in one command. Stable `default` refuses every offer until Stable graduates. |
 
 - **Caching invariant:** Authenticated responses always set
   `Cache-Control: private, no-store` + `Vary: Authorization`, and ring-resolved
@@ -455,7 +475,10 @@ for both Beta and Stable without waiting on GitHub CDN caching.
   isolate (2 minutes fresh) and the colo's Cache API (up to 6 hours). A GitHub
   `429`, `5xx` or timeout serves the last good (`2xx`) copy and rests that URL
   for a jittered 30 s–5 min, never shorter than GitHub's `Retry-After` (up to
-  an hour). A kept `404` answers only while fresh. Revocations,
+  an hour). A `429`'s rest is shared through the colo's Cache API, so a new
+  isolate does not ask again, and one URL's `429` is reported once an hour per
+  colo; other failures rest only the isolate that saw them. A kept `404`
+  answers only while fresh. Revocations,
   halts and the account's ring are checked against the kept body on every
   read, so a revoked build is never served from the cache. With no copy, the
   feed answers `503 upstream_busy` with `Retry-After` for a `429` and while
@@ -511,7 +534,7 @@ for both Beta and Stable without waiting on GitHub CDN caching.
     (refusing if the source pin or a halt changed since the checks). A target
     pin marked `auto_layer_offer` takes the source pin's layer offer (checked
     inside the write, keeping the mark); every other pin's offer is cleared,
-    and `default` never gets an offer or a mark. The healthy count is
+    and stable `default` never gets an offer or a mark. The healthy count is
     across platforms; `healthyByPlatform` shows which ones were tested. Observe mode reports
     `ready_to_promote`.
   - Owner CLI: `rollout-rings.mjs health [version] [--track beta]`,
@@ -694,7 +717,7 @@ account bearer. The plan rules, hours, disk and cleanups are in
 | `/cloud/instances/:id/messages…`, `/cloud/chats…`, `/cloud/sessions…`, `/cloud/git…`, `/cloud/mentions…`, `/cloud/capsules…`, `/cloud/backups…`, `/cloud/projects/overview` | [Saved copies](#saved-chats-and-other-saved-copies) and [the queue](#the-message-queue-of-an-existing-chat-or-cli) |
 | `/cloud/launches…`, `/cloud/sign-ins…`, `/cloud/models` | [Launches](#launches-from-the-web-and-the-phone) |
 | `POST /cloud/billing/{checkout,portal,extra-hours,plan-cleanup,free-unlock}` | [Payments](#payments) |
-| `GET /cloud/referrals`, `POST /cloud/referrals/redeem` | Referral summary and invite redeem (entering the code the account already has answers `accepted` and writes nothing) |
+| `GET /cloud/referrals`, `POST /cloud/referrals/redeem` | Referral summary and code redeem: a friend's invite or a promo code, one per account (entering the code the account already has answers `accepted` and writes nothing) |
 | `GET /cloud/lanes/without-computer`, `POST /cloud/projects/computers/delete`, `/cloud/automations…` | Kept lanes, a project's computers (with `dryRun`), automations whose home is ADE Cloud |
 
 - `cloud_computers` records each computer's owner. A call for another
@@ -986,6 +1009,14 @@ least 30 days old, one free plan per GitHub account).
   in force, so `hours` reaches it too; `phone` sets the account's place on
   the iPhone beta list.
   Every change goes to `cloud_owner_log`.
+- **Promo codes.** `POST /cloud/owner/promo` `{ code?, credits?, enabled?, maxUses? }`
+  (`scripts/cloud-owner.mjs promo`): makes a code or changes its amount, its
+  switch or its cap, and lists every code with its uses. No deploy. Don't make
+  a code that another one starts with (`FREE` beside `FREECLOUD`): the sign-in
+  box takes a valid code as soon as typing pauses. Before a rollback to a
+  Worker from before 0127, switch every code off. That Worker's account
+  deletions leave the promo rows, so once the new one is back, run the
+  deletion again for each account that has a promo row and a `deleted_at`.
 - **The iPhone beta list.** `POST /cloud/owner/phone-beta` `{ "email": "…" }`
   or `{ "userId": "user_…" }` adds an account (an email is looked up in Clerk
   once; the row keeps the id, and the address for the owner's reading). An
@@ -1700,7 +1731,8 @@ the account (`accountErasure.ts`: lane shares, the getting-started email,
 projects, the GitHub App grant, then `cloud/accountDeletion.ts`, which ends
 with the push relay's purge). The machine list and the computers' logs go too
 (`forgetDeletedAccountComputers`). Some rows stay under the one-way hash
-`deleted:<sha256>`: the anti-abuse claims, blocks and referrals, and the
+`deleted:<sha256>`: the anti-abuse claims, blocks, referrals and paid promo
+codes (with the hashes of the computers the account was seen on), and the
 computers' usage and cost rows for the cost report. The `cloud_accounts` row
 stays under the account ID, marked deleted, so the minute cron deletes a
 computer whose create was still running.

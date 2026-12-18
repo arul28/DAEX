@@ -153,6 +153,10 @@ public enum DriverErrorCode {
     /// ⌘W on a window the lane claimed from the user: it is the user's
     /// document, so the lane releases it instead of closing it.
     public static let windowBelongsToUser = "MAC_DESKTOP_WINDOW_BELONGS_TO_USER"
+    /// A Command shortcut or real typing requires an active, focused lane
+    /// window/responder (or active-tab focus for multi-tab ⌘W) so it never
+    /// triggers macOS error beeps or stray single-key shortcuts.
+    public static let focusRequired = "focus_required"
 
     /// Helper-local faults. The service turns these into `MAC_DESKTOP_DRIVER_*`
     /// messages; they are separate so a bad line and a bad display are not the

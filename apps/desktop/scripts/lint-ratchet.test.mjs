@@ -8,7 +8,10 @@ import {
   compareCounts,
   countRatchetViolations,
   isEntryScript,
+  loadLintCache,
   parseBaseline,
+  partitionCachedFiles,
+  saveLintCache,
   serializeBaseline,
 } from "./lint-ratchet.mjs";
 
@@ -102,5 +105,44 @@ describe("lint ratchet", () => {
     const { grown, dropped } = compareCounts({ "a.tsx": { "ade-ui/x": 2 } }, { "a.tsx": { "ade-ui/x": 1 } });
     assert.deepEqual(grown, []);
     assert.equal(dropped, 1);
+  });
+
+  it("reuses cached lint results by content hash and invalidates edited files", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ratchet-cache-"));
+    try {
+      const a = path.join(dir, "a.ts");
+      const b = path.join(dir, "b.ts");
+      const cacheFile = path.join(dir, "cache", "lint.json");
+      fs.writeFileSync(a, "export const a = 1;\n");
+      fs.writeFileSync(b, "export const b = 2;\n");
+
+      const first = partitionCachedFiles([a, b], loadLintCache(cacheFile), dir);
+      assert.equal(first.cachedResults.length, 0);
+      assert.deepEqual(first.uncachedFiles, [a, b]);
+
+      saveLintCache(
+        cacheFile,
+        [
+          { filePath: a, errorCount: 0, fatalErrorCount: 0, warningCount: 1, messages: [{ ruleId: "ade-ui/x" }], suppressedMessages: [] },
+          { filePath: b, errorCount: 0, fatalErrorCount: 0, warningCount: 0, messages: [], suppressedMessages: [] },
+        ],
+        first.hashes,
+        dir,
+        "fp-v1",
+      );
+
+      // Edit b, leave a untouched: a hits cache, b must be re-linted.
+      fs.writeFileSync(b, "export const b = 3;\n");
+      const second = partitionCachedFiles([a, b], loadLintCache(cacheFile, "fp-v1"), dir);
+      assert.equal(second.cachedResults.length, 1);
+      assert.equal(second.cachedResults[0].filePath, a);
+      assert.deepEqual(second.cachedResults[0].messages, [{ ruleId: "ade-ui/x" }]);
+      assert.deepEqual(second.uncachedFiles, [b]);
+
+      // Changing the ESLint config/rules fingerprint invalidates all entries.
+      assert.deepEqual(loadLintCache(cacheFile, "fp-v2"), {});
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

@@ -2,12 +2,15 @@
 // drive ends up running. It runs the real env.sh and update.sh in a made-up
 // home, with a stand-in `ade` binary and file:// feeds.
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
 import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { test } from "node:test";
+import { describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
+
+const execFileAsync = promisify(execFile);
 
 const drive = path.join(path.dirname(fileURLToPath(import.meta.url)), "drive");
 const target = ["arm64", "aarch64"].includes(execFileSync("uname", ["-m"], { encoding: "utf8" }).trim()) ? "darwin-arm64" : "darwin-x64";
@@ -61,9 +64,9 @@ function feed(root, name, tag) {
   return `file://${file}`;
 }
 
-function runUpdate(root, { beta, stable, env = {} }) {
+async function runUpdate(root, { beta, stable, env = {} }) {
   const calls = path.join(root, "calls");
-  const output = execFileSync("/bin/bash", ["-c", '. "$HOME/drive/.daex/env.sh"; . "$HOME/drive/.daex/update.sh"; daex_update_at_start "$HOME/update.log"; rc=$?; daex_pick; echo "$rc $daex_running_version"'], {
+  const { stdout } = await execFileAsync("/bin/bash", ["-c", '. "$HOME/drive/.daex/env.sh"; . "$HOME/drive/.daex/update.sh"; daex_update_at_start "$HOME/update.log"; rc=$?; daex_pick; echo "$rc $daex_running_version"'], {
     encoding: "utf8",
     env: {
       PATH: process.env.PATH,
@@ -73,8 +76,8 @@ function runUpdate(root, { beta, stable, env = {} }) {
       DAEX_STABLE_FEED_URL: feed(root, "stable.json", stable),
       ...env,
     },
-  }).trim();
-  const [rc, running] = output.split(" ");
+  });
+  const [rc, running] = stdout.trim().split(" ");
   return { rc: Number(rc), running, installs: existsSync(calls) ? readFileSync(calls, "utf8").trim().split("\n") : [] };
 }
 
@@ -93,35 +96,12 @@ const cases = [
   { name: "an unreadable feed and a floor below the drive install nothing", template: "1.2.138-beta.21", env: { ADE_MIN_VERSION: "1.2.138-beta.7" }, want: { rc: 1, running: "1.2.138-beta.21", installs: [] } },
 ];
 
-for (const { name, template, home, beta, stable, env, want } of cases) {
-  test(name, () => {
-    const root = setUp({ template, home });
-    try {
-      assert.deepEqual(runUpdate(root, { beta, stable, env }), want);
-    } finally {
-      rmSync(root, { recursive: true, force: true });
-    }
-  });
-}
-
-test("an update past its bound is stopped and leaves no status or partial download", () => {
-  const root = setUp({ template: "1.2.138-beta.7" });
-  try {
-    const result = runUpdate(root, { beta: "v1.2.138-beta.21", env: { FAKE_STEPS: "staging:30", DAEX_UPDATE_SECONDS: "3", DAEX_UPDATE_APPLY_SECONDS: "1" } });
-    assert.deepEqual(result, { rc: 1, running: "1.2.138-beta.7", installs: ["1.2.138-beta.21"] });
-    assert.equal(existsSync(path.join(root, ".ade", "runtime", "update-status.json")), false);
-    assert.equal(existsSync(path.join(root, ".ade", "runtime", "updates")), false);
-  } finally {
-    rmSync(root, { recursive: true, force: true });
-  }
-});
-
 // Supervisor startup sequence (`supervise.sh`): update to the channel's newest
 // build before starting the brain (`daex_update_at_start`), clearing any stale
 // `mac-update-due`; only when the start update fails does it note the target
 // (`daex_note_update_target`) so the brain can retry once at an idle moment
 // (`daex_update_when_asked`).
-function runStart(root, { beta, stable, env = {}, asked = null, tried = 0, failStart = false }) {
+async function runStart(root, { beta, stable, env = {}, asked = null, tried = 0, failStart = false }) {
   const calls = path.join(root, "calls");
   const due = path.join(root, ".ade", "runtime", "mac-update-due");
   const startEnv = failStart ? 'FAKE_STEPS="staging:30" DAEX_UPDATE_SECONDS=3 DAEX_UPDATE_APPLY_SECONDS=1 ' : "";
@@ -134,11 +114,11 @@ function runStart(root, { beta, stable, env = {}, asked = null, tried = 0, failS
     asked ? `mkdir -p "$ADE_HOME/runtime"; echo ${asked} > "$ADE_HOME/runtime/mac-update-now"; daex_update_when_asked "$HOME/update.log"` : "true",
     'daex_pick; echo "$started $daex_running_version"',
   ].join("\n");
-  const output = execFileSync("/bin/bash", ["-c", script], {
+  const { stdout } = await execFileAsync("/bin/bash", ["-c", script], {
     encoding: "utf8",
     env: { PATH: process.env.PATH, HOME: root, FAKE_CALLS: calls, DAEX_BETA_FEED_URL: feed(root, "beta.json", beta), DAEX_STABLE_FEED_URL: feed(root, "stable.json", stable), ...env },
-  }).trim();
-  const [started, running] = output.split(" ");
+  });
+  const [started, running] = stdout.trim().split(" ");
   return {
     started,
     running,
@@ -158,13 +138,40 @@ const startCases = [
   { name: "a second failed idle install gives up until the next start", template: "1.2.150", stable: "v1.2.152", failStart: true, asked: "1.2.152", tried: 1, env: { FAKE_STEPS: "staging:30", DAEX_UPDATE_SECONDS: "3", DAEX_UPDATE_APPLY_SECONDS: "1" }, want: { started: "1.2.150", running: "1.2.150", due: null, installs: ["1.2.152", "1.2.152"] } },
 ];
 
-for (const { name, template, beta, stable, env, asked, tried, failStart, want } of startCases) {
-  test(name, () => {
-    const root = setUp({ template });
+describe("ade-cloud-mac update", { concurrency: true }, () => {
+  for (const { name, template, home, beta, stable, env, want } of cases) {
+    test(name, async () => {
+      const root = setUp({ template, home });
+      try {
+        assert.deepEqual(await runUpdate(root, { beta, stable, env }), want);
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
+    });
+  }
+
+  test("an update past its bound is stopped and leaves no status or partial download", async () => {
+    const root = setUp({ template: "1.2.138-beta.7" });
     try {
-      assert.deepEqual(runStart(root, { beta, stable, env, asked, tried, failStart }), want);
+      const result = await runUpdate(root, { beta: "v1.2.138-beta.21", env: { FAKE_STEPS: "staging:30", DAEX_UPDATE_SECONDS: "3", DAEX_UPDATE_APPLY_SECONDS: "1" } });
+      assert.deepEqual(result, { rc: 1, running: "1.2.138-beta.7", installs: ["1.2.138-beta.21"] });
+      assert.equal(existsSync(path.join(root, ".ade", "runtime", "update-status.json")), false);
+      assert.equal(existsSync(path.join(root, ".ade", "runtime", "updates")), false);
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
   });
-}
+
+  for (const { name, template, beta, stable, env, asked, tried, failStart, want } of startCases) {
+    test(name, async () => {
+      const root = setUp({ template });
+      try {
+        assert.deepEqual(await runStart(root, { beta, stable, env, asked, tried, failStart }), want);
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
+    });
+  }
+});
+
+

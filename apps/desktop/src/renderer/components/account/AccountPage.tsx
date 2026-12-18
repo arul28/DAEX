@@ -402,10 +402,10 @@ function AccountDetailsSection({
       icon={<UserCircle size={15} weight="bold" />}
       tone="violet"
     >
-      <dl className="ade-acct-facts">
-        {/* Email, its sign-in method and the account ID are in the banner above (ADE-227). */}
-        <AccountInviteFact account={cloudAccount} inviteParam={inviteParam} />
-        {showRepoBridge ? (
+      <AccountInviteFact account={cloudAccount} inviteParam={inviteParam} />
+      {/* Email, its sign-in method and the account ID are in the banner above (ADE-227). */}
+      {showRepoBridge ? (
+        <dl className="ade-acct-facts">
           <div className="ade-acct-fact">
             <dt><GithubLogo size={13} weight="fill" />GitHub</dt>
             <dd>
@@ -418,8 +418,8 @@ function AccountDetailsSection({
               </SmartTooltip>
             </dd>
           </div>
-        ) : null}
-      </dl>
+        </dl>
+      ) : null}
       <div className="ade-acct-signout">
         <span className="ade-acct-fact-note">Signing out only affects this computer. Your other computers and phones stay signed in.</span>
         <span style={{ display: "inline-flex", alignItems: "center", gap: 6, flexShrink: 0 }}>

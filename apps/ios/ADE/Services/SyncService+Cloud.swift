@@ -731,9 +731,47 @@ struct CloudPhoneReferral: Decodable, Equatable {
   let hasReferrer: Bool
   /// `pending`, `rewarded` or `refused` once this account entered a code.
   let referredState: String?
+  /// The promo code the account used; nil for none, or an older server.
+  let promo: CloudPhonePromoUse?
 
-  /// "Were you invited?" shows only while the account may still enter a code.
-  var offersCodeBox: Bool { canEnterCode && !hasReferrer }
+  /// The "Have a promo code?" line shows only while the account may still add a code: one of either kind.
+  var offersCodeBox: Bool { canEnterCode && !hasReferrer && promo == nil && !pastCodeDeadline }
+  var pastCodeDeadline: Bool { enterCodeUntil.map { $0 <= Date().timeIntervalSince1970 * 1000 } ?? false }
+}
+
+/// The promo code an account used (`CloudPromoUse`): `pending` until the
+/// account first uses DAEX Cloud, then `paid`, or `refused`.
+struct CloudPhonePromoUse: Decodable, Equatable {
+  let code: String
+  let milli: Int
+  let state: String
+
+  /// The credits as a reward, or nil when the code can't pay. `words` gives the
+  /// amount at the account's credit scale; without it the amount is left out.
+  func reward(_ words: CloudBalanceWords?) -> PromoRewardWords? {
+    state == "refused" ? nil : PromoRewardWords(credits: words?.number(milli), paid: state == "paid")
+  }
+
+  /// The state is part of it: a page still showing "waiting" never hides that the code paid.
+  var noticeKey: String { "\(code):\(state)" }
+
+  /// Why a refused code can't pay (`cloudPromoNotice`, adeCloud.ts).
+  static let refusal = "Your computer already got free credits"
+}
+
+/// A promo code's reward in the words every surface shows (the desktop's
+/// `promoRewardWords`, promoReward.ts; change both together).
+struct PromoRewardWords: Equatable {
+  let title: String
+  /// One short line, or nil once it is paid.
+  let when: String?
+
+  /// `credits` is nil while the amount isn't known.
+  init(credits: String?, paid: Bool = false) {
+    let amount = credits.map { "\($0) free credits" } ?? "Free credits"
+    title = paid ? "\(amount) added" : amount
+    when = paid ? nil : "Added on your first cloud use"
+  }
 }
 
 /// `invite_redeem`'s answer: accepted (and whether both got their hours at
@@ -744,6 +782,10 @@ struct CloudPhoneInviteOutcome: Decodable {
   let referral: CloudPhoneReferral?
   let reason: String?
   let message: String?
+  /// The account's credit scale, for a promo code's amount; not in the answer.
+  var words: CloudBalanceWords? = nil
+
+  private enum CodingKeys: String, CodingKey { case ok, rewarded, referral, reason, message }
 }
 
 struct CloudPhoneList: Decodable {

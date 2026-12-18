@@ -44,6 +44,7 @@ const BLOCKED_COMMANDS: ReadonlyMap<string, string> = new Map([
   ["account", "Account tokens outlive DAEX MCP, so they are created on the machine itself."],
   ["copilot", "Screen control is for a Scout on the computer the person sits at."],
   ["co-pilot", "Screen control is for a Scout on the computer the person sits at."],
+  ["screen-control", "Screen control is for a Scout on the computer the person sits at."],
   ["ledger", "The internal DAEX feedback ledger is managed on this machine and is not available remotely."],
 ]);
 
@@ -259,7 +260,7 @@ export function checkRemoteAdeCommand(
       ok: false,
       reason: movesChat
         ? "Moving a chat to another machine (`--to`) is not available through DAEX MCP. Use the tool's `machine` input to work on another machine."
-        : "Use the tool's `machine` input to run on another machine (machines_list names them), not --machine. Only a new DAEX Cloud lane takes it: exactly `--machine cloud` on `chat create`, `lanes create` or `chat launch-status`.",
+        : "Use the tool's `machine` input to run on another machine (machines_list names them), not --machine. Only a DAEX Cloud lane takes `--machine cloud` on `chat create|launch|launch-status|launch-cancel` or `lanes create`.",
     };
   }
   const devicesVerdict = checkDevicesCommand(command, args);
@@ -401,11 +402,12 @@ function checkDevicesCommand(command: string, args: readonly string[]): RemoteCo
  * launch (`cloud.lane_launch_status`); it never reaches a computer that
  * exists. The brain answers an ADE MCP app as an unattended agent: within the
  * agent limits and the account's hours, never as the person
- * (cloudAgentActions.ts). Cancelling a launch stays with the person.
+ * (cloudAgentActions.ts). Cancelling a launch (`launch-cancel`) requires a
+ * person's approval on a native out-of-chat card.
  */
 const CLOUD_LANE_SUBCOMMANDS: ReadonlyMap<string, ReadonlySet<string>> = new Map([
-  ["chat", new Set(["create", "launch-status"])],
-  ["chats", new Set(["create", "launch-status"])],
+  ["chat", new Set(["create", "launch", "launch-status", "launch-cancel"])],
+  ["chats", new Set(["create", "launch", "launch-status", "launch-cancel"])],
   ["lanes", new Set(["create"])],
   ["lane", new Set(["create"])],
 ]);

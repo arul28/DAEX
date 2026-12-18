@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <cstdint>
 #include <cwchar>
 #include <cwctype>
 #include <functional>
@@ -225,6 +226,66 @@ class Eyes {
            SUCCEEDED(element->get_CurrentIsPassword(&secret)) && secret;
   }
 
+  // True when the currently focused control accepts text input.
+  bool FocusedEditable() {
+    Com<IUIAutomationElement> element;
+    if (!Ready() || FAILED(uia_->GetFocusedElement(element.Out())) || !element) return false;
+    BOOL secret = TRUE, enabled = FALSE;
+    CONTROLTYPEID type = 0;
+    if (FAILED(element->get_CurrentIsPassword(&secret)) || secret) return false;
+    if (FAILED(element->get_CurrentIsEnabled(&enabled)) || !enabled) return false;
+    if (FAILED(element->get_CurrentControlType(&type))) return false;
+    return type == UIA_EditControlTypeId || type == UIA_DocumentControlTypeId || type == UIA_ComboBoxControlTypeId;
+  }
+
+  // Verifies the foreground window before keyboard acts (matching macOS CopilotInput.verifyFocus).
+  // Hosted/UWP apps (e.g. ApplicationFrameHost) own the root window under one
+  // PID while the focused control belongs to the hosted process PID, so check
+  // both root and focused-control PIDs against protected apps and `expected_pid`.
+  std::string VerifyFocus(uint32_t expected_pid, uint64_t expected_window_id, bool require_editable) {
+    const HWND fg = GetForegroundWindow();
+    const HWND root = fg ? (GetAncestor(fg, GA_ROOT) ? GetAncestor(fg, GA_ROOT) : fg) : nullptr;
+    DWORD root_pid = 0;
+    if (root) GetWindowThreadProcessId(root, &root_pid);
+    if (!root || !root_pid || ProtectedApp(ExeName(root_pid))) return "app_refused";
+    if (expected_window_id != 0 && static_cast<uint64_t>(reinterpret_cast<uintptr_t>(root)) != expected_window_id) {
+      return "focus_mismatch";
+    }
+    DWORD fg_pid = 0;
+    if (fg) GetWindowThreadProcessId(fg, &fg_pid);
+    if (fg_pid && fg_pid != root_pid && ProtectedApp(ExeName(fg_pid))) return "app_refused";
+    DWORD control_pid = 0;
+    Com<IUIAutomationElement> focused;
+    if (Ready() && SUCCEEDED(uia_->GetFocusedElement(focused.Out())) && focused) {
+      int actual = 0;
+      if (SUCCEEDED(focused->get_CurrentProcessId(&actual)) && actual > 0) {
+        control_pid = static_cast<DWORD>(actual);
+        if (ProtectedApp(ExeName(control_pid))) return "app_refused";
+      }
+    }
+    if (expected_pid != 0) {
+      const bool matches_pid = (control_pid != 0 && control_pid == expected_pid) ||
+                               (fg_pid != 0 && fg_pid == expected_pid) ||
+                               root_pid == expected_pid;
+      if (!matches_pid) return "focus_mismatch";
+    }
+    if (require_editable) {
+      if (focused) {
+        BOOL secret = TRUE, enabled = FALSE;
+        CONTROLTYPEID type = 0;
+        const bool ok = SUCCEEDED(focused->get_CurrentIsPassword(&secret)) && !secret &&
+                        SUCCEEDED(focused->get_CurrentIsEnabled(&enabled)) && enabled &&
+                        SUCCEEDED(focused->get_CurrentControlType(&type)) &&
+                        (type == UIA_EditControlTypeId || type == UIA_DocumentControlTypeId ||
+                         type == UIA_ComboBoxControlTypeId);
+        if (!ok) return "focus_not_editable";
+      } else if (!FocusedEditable()) {
+        return "focus_not_editable";
+      }
+    }
+    return "";
+  }
+
   // Resolve a child hit to its actionable control in both inspection
   // and dispatch. A hosted app may have a different PID from its frame.
   bool Control(std::optional<Point> at, Com<IUIAutomationElement>& element, DWORD& pid) {
@@ -295,6 +356,11 @@ class Eyes {
     }
     std::string fields = "\"trusted\":true,\"owner\":\"" + JsonEscape(Utf8From(ExeName(pid))) + "\"";
     fields += ",\"pid\":" + std::to_string(pid);
+    const HWND raw_win = at ? WindowFromPoint(POINT{at->x, at->y}) : GetForegroundWindow();
+    const HWND root_win = raw_win ? (GetAncestor(raw_win, GA_ROOT) ? GetAncestor(raw_win, GA_ROOT) : raw_win) : nullptr;
+    if (root_win) {
+      fields += ",\"windowId\":" + std::to_string(static_cast<uint64_t>(reinterpret_cast<uintptr_t>(root_win)));
+    }
     fields += std::string(",\"secureInput\":") + (!at && PasswordFocused() ? "true" : "false");
     BOOL enabled = TRUE;
     if (SUCCEEDED(element->get_CurrentIsEnabled(&enabled)) && !enabled) fields += ",\"enabled\":false";
@@ -302,6 +368,9 @@ class Eyes {
     element->get_CurrentControlType(&type);
     BOOL secret = TRUE;
     if (FAILED(element->get_CurrentIsPassword(&secret))) return "\"refused\":true";
+    const bool editable = !secret && enabled &&
+                          (type == UIA_EditControlTypeId || type == UIA_DocumentControlTypeId || type == UIA_ComboBoxControlTypeId);
+    fields += std::string(",\"editable\":") + (editable ? "true" : "false");
     BSTR aria = nullptr;
     element->get_CurrentAriaProperties(&aria);
     const bool multiline = TakeBstr(aria).find(L"multiline=true") != std::wstring::npos;
@@ -389,6 +458,8 @@ inline void Look(const StageCommand& c) {
   const int out_width = std::max(1, static_cast<int>(std::lround(width * share)));
   const int out_height = std::max(1, static_cast<int>(std::lround(height * share)));
   bool ok = false;
+  int ocr_width = 0;
+  int ocr_height = 0;
   const HDC desktop = GetDC(nullptr);
   const HDC memory = CreateCompatibleDC(desktop);
   const HBITMAP bitmap = CreateCompatibleBitmap(desktop, width, height);
@@ -407,6 +478,27 @@ inline void Look(const StageCommand& c) {
         ok = g.DrawImage(&source, Gdiplus::Rect(0, 0, out_width, out_height), 0, 0, width, height, Gdiplus::UnitPixel) == Gdiplus::Ok;
       }
       ok = ok && scaled.Save(WideFrom(c.path).c_str(), &png, nullptr) == Gdiplus::Ok;
+      if (ok && !c.ocr_path.empty() && (out_width < width || out_height < height)) {
+        const double ocr_share = std::min(1.0, 8192.0 / std::max(width, height));
+        const int target_ocr_w = std::max(1, static_cast<int>(std::lround(width * ocr_share)));
+        const int target_ocr_h = std::max(1, static_cast<int>(std::lround(height * ocr_share)));
+        if (target_ocr_w == width && target_ocr_h == height) {
+          if (source.Save(WideFrom(c.ocr_path).c_str(), &png, nullptr) == Gdiplus::Ok) {
+            ocr_width = width;
+            ocr_height = height;
+          }
+        } else {
+          Gdiplus::Bitmap ocr_scaled(target_ocr_w, target_ocr_h, PixelFormat24bppRGB);
+          Gdiplus::Graphics og(&ocr_scaled);
+          og.SetInterpolationMode(Gdiplus::InterpolationModeHighQualityBicubic);
+          og.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHalf);
+          if (og.DrawImage(&source, Gdiplus::Rect(0, 0, target_ocr_w, target_ocr_h), 0, 0, width, height, Gdiplus::UnitPixel) == Gdiplus::Ok
+              && ocr_scaled.Save(WideFrom(c.ocr_path).c_str(), &png, nullptr) == Gdiplus::Ok) {
+            ocr_width = target_ocr_w;
+            ocr_height = target_ocr_h;
+          }
+        }
+      }
     }
   }
   if (bitmap) DeleteObject(bitmap);
@@ -414,9 +506,13 @@ inline void Look(const StageCommand& c) {
   ReleaseDC(nullptr, desktop);
   // Windows gives no picture of the lock screen or an administrator prompt.
   if (!ok) return EmitFailed(c.id, "capture_failed");
+  std::string extra;
+  if (ocr_width > 0 && ocr_height > 0) {
+    extra = ",\"ocrImageWidth\":" + std::to_string(ocr_width) + ",\"ocrImageHeight\":" + std::to_string(ocr_height);
+  }
   EmitOk(c.id, "\"displayId\":" + std::to_string(screen->id) + ",\"imageWidth\":" + std::to_string(out_width) +
                    ",\"imageHeight\":" + std::to_string(out_height) + ",\"x\":" + std::to_string(b.left) + ",\"y\":" + std::to_string(b.top) +
-                   ",\"width\":" + std::to_string(width) + ",\"height\":" + std::to_string(height));
+                   ",\"width\":" + std::to_string(width) + ",\"height\":" + std::to_string(height) + extra);
 }
 
 }  // namespace copilot

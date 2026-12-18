@@ -7,6 +7,7 @@ import type {
 } from "../../../../shared/types/cuaReflex";
 import { recordCuaAction, recordCuaError, recordCuaFallback } from "../../analytics/cuaProductAnalytics";
 import { type DecisionContext, locate, MIN_CONFIDENCE, pick, probability, RISK_LIMIT } from "./decisions";
+import { normalizeLocalLabel, parseLocalGoalPlan, resolveLocalClause, type LocalGoalClause } from "./localPlan";
 
 export type ReflexGoal = DecisionContext & {
   goal: string;
@@ -22,6 +23,8 @@ type Choice = Pick<Candidate, "action" | "label">;
 type HistoryEntry = { step: number; label: string; kind: ReflexAction["kind"] };
 const MIN_OCR_LEGIBILITY = 0.3;
 const MAX_CHOICES = 180;
+const STEP0_SETTLE_DELAY_MS = 350;
+const MAX_STALE_RETRIES = 2;
 const reportedMemoryFailures = new Set<"read" | "write">();
 
 function reportMemoryFailure(operation: "read" | "write") {
@@ -57,7 +60,14 @@ function unauthorized(goal: string, label: string): boolean {
 
 function check(goal: string, decision: Decision): Decision | null {
   if (decision.risky >= RISK_LIMIT) return { ...decision, blocked: "risky" };
-  if (decision.candidate && unauthorized(goal, decision.candidate.label)) {
+  if (
+    decision.candidate
+    && (
+      (decision.candidate.action.kind === "click" && unauthorized(goal, decision.candidate.label))
+      || (decision.candidate.action.kind === "select"
+        && (unauthorized(goal, decision.candidate.label) || unauthorized(goal, decision.candidate.action.option)))
+    )
+  ) {
     return { ...decision, blocked: "destructive_mismatch" };
   }
   if (decision.done >= MIN_CONFIDENCE || (decision.candidate && decision.candidate.confidence >= MIN_CONFIDENCE)) {
@@ -163,23 +173,45 @@ async function vision(
   return null;
 }
 
-// An explicit path names each click. Only exact, unique labels qualify.
-// Unlike free-form goals it needs no model inference, but it still passes
-// through the destructive-action check and the same live dispatch guard.
-function explicitPath(step: ReflexStep): Decision | null | undefined {
-  const path = step.goal.split(/\s*(?:->|→)\s*/u);
-  if (path.length < 2) return undefined;
-  const name = path[step.step];
-  if (!name) return null;
-  const matches = step.observation.elements.filter((el) => !el.disabled && normalize(el.label) === normalize(name));
-  const el = matches[0];
-  if (!el || matches.length !== 1 || !el.label.trim()) return null;
-  return check(step.goal, { tier: "local", done: 0, risky: 0,
-    candidate: { label: el.label, confidence: 1, action: { kind: "click", ref: el.ref } } });
+// An explicit path (`A -> B`) or a deterministic 1-4 step imperative goal
+// (`click Save`, `fill Email with ada@test.com and click Submit`, `pick alerts,
+// fill date 2026-12-25, and click Save`) names each step. Only exact, unique
+// controls qualify. Unlike free-form goals it needs no model inference, while
+// still passing through the destructive-action check and live dispatch guards.
+function explicitLocalStep(
+  step: ReflexStep,
+  localPlan: { kind: "path" | "imperative"; clauses: LocalGoalClause[] } | null,
+): Decision | null | undefined {
+  if (!localPlan) return undefined;
+  const clause = localPlan.clauses[step.step];
+  if (!clause) return localPlan.kind === "path" ? null : undefined;
+  const matched = resolveLocalClause(step, clause);
+  if (!matched) {
+    // Only a single-clause `click` imperative at step 0 falls back to model
+    // inference (e.g. `"Open private-goal"`). Paths, multi-step plans, or
+    // fill/select clauses abort cleanly instead of falling through to a
+    // click-only model after partial local execution.
+    const allowModelFallback = localPlan.kind === "imperative"
+      && localPlan.clauses.length === 1
+      && step.step === 0
+      && clause.kind === "click";
+    return allowModelFallback ? undefined : null;
+  }
+  return check(step.goal, {
+    tier: "local",
+    done: 0,
+    risky: 0,
+    candidate: { label: matched.label, confidence: 1, action: matched.action },
+  });
 }
 
-async function decide(args: ReflexGoal, step: ReflexStep, history: HistoryEntry[]): Promise<Decision | null> {
-  const explicit = explicitPath(step);
+async function decide(
+  args: ReflexGoal,
+  step: ReflexStep,
+  history: HistoryEntry[],
+  localPlan: { kind: "path" | "imperative"; clauses: LocalGoalClause[] } | null,
+): Promise<Decision | null> {
+  const explicit = explicitLocalStep(step, localPlan);
   if (explicit !== undefined) return explicit;
   const { surface, perception, driver } = args;
   const { elements, revision } = step.observation;
@@ -193,7 +225,11 @@ async function decide(args: ReflexGoal, step: ReflexStep, history: HistoryEntry[
   const tree = await choose(args, state, "jev_text", buttons, history.length > 0);
   if (tree || !driver.captureFrame) return tree;
 
-  recordCuaFallback({ surface, kind: "tree", reason: buttons.length ? "low_confidence" : "empty_tree" });
+  recordCuaFallback({
+    surface,
+    kind: "tree",
+    reason: step.observation.incompleteTree ? "incomplete_tree" : buttons.length ? "low_confidence" : "empty_tree",
+  });
   const frame = await driver.captureFrame(revision);
   if (!frame || !Number.isSafeInteger(frame.width) || !Number.isSafeInteger(frame.height)
     || frame.width <= 0 || frame.height <= 0) return null;
@@ -239,12 +275,18 @@ export async function runReflexGoal(args: ReflexGoal): Promise<ReflexResult> {
   }
   const path = goal.split(/\s*(?:->|→)\s*/u);
   if (path.some((part) => !part.trim())) return { status: "escalate", reason: "invalid_input", steps };
+  const localPlan = parseLocalGoalPlan(goal);
+  let localPlanActive = Boolean(localPlan);
   let tier: CuaExecutionTier | undefined;
+  let retriedStep0 = false;
+  let staleRetries = 0;
   try {
     while (steps < maxSteps) {
-      const observation = await driver.observe();
-      if (!observation.revision.trim()) return { status: "escalate", reason: "invalid_input", steps };
-      const step = { goal, surface, scopeKey, step: position, observation };
+      let observation = await driver.observe();
+      if (!observation.revision.trim()) {
+        return { status: "escalate", reason: "invalid_input", steps, detail: "Driver returned an empty observation revision." };
+      }
+      let step = { goal, surface, scopeKey, step: position, observation };
       const started = performance.now();
       let replay: ReturnType<ReflexMuscleMemoryAdapter["match"]> | undefined;
       try {
@@ -257,8 +299,8 @@ export async function runReflexGoal(args: ReflexGoal): Promise<ReflexResult> {
         recordCuaAction({ surface, tier, kind: "click", safetyBlocked: true, durationMs: performance.now() - started });
         return { status: "blocked_safety", reason: "driver_blocked", candidateLabel: "", steps, tier };
       }
-      if (replay?.status === "done") return { status: "done", steps, tier: "replay" };
-      if (replay?.status === "skip") {
+      if (!observation.incompleteTree && replay?.status === "done") return { status: "done", steps, tier: "replay" };
+      if (!observation.incompleteTree && replay?.status === "skip") {
         if (++position >= 32) return { status: "escalate", reason: "step_limit", steps, tier: "replay" };
         continue;
       }
@@ -266,44 +308,146 @@ export async function runReflexGoal(args: ReflexGoal): Promise<ReflexResult> {
       if (replay?.status === "hit") {
         const ref = replay.ref;
         const el = observation.elements.find((item) => item.ref === ref);
-        if (el && el.ref.trim() && !el.disabled && el.label.trim() && el.label === replay.label && probability(replay.risky)) {
-          decision = check(goal, {
-            tier: "replay", risky: replay.risky, done: 0,
-            candidate: { action: { kind: "click", ref: el.ref }, label: el.label, confidence: 1 },
-          });
+        const contextOk = replay.context == null || (el?.context ?? null) === replay.context;
+        if (el && contextOk && el.ref.trim() && !el.disabled && el.label.trim() && el.label === replay.label && probability(replay.risky)) {
+          const plannedClause = localPlanActive ? localPlan?.clauses[position] : undefined;
+          let replayAction: ReflexAction | null = null;
+          if (replay.action === "fill") {
+            if (plannedClause?.kind === "fill") {
+              replayAction = { kind: "fill", ref: el.ref, value: plannedClause.value };
+            }
+          } else if (replay.action === "select") {
+            if (plannedClause?.kind === "select") {
+              if (el.options && el.options.length > 0) {
+                const needle = normalizeLocalLabel(plannedClause.option);
+                const matchedOpts = el.options.filter(
+                  (opt) => normalizeLocalLabel(opt.value) === needle || normalizeLocalLabel(opt.label) === needle,
+                );
+                if (matchedOpts.length === 1) {
+                  replayAction = {
+                    kind: "select",
+                    ref: el.ref,
+                    option: matchedOpts[0]!.label,
+                    optionValue: matchedOpts[0]!.value,
+                  };
+                }
+              } else {
+                replayAction = {
+                  kind: "select",
+                  ref: el.ref,
+                  option: plannedClause.option,
+                };
+              }
+            }
+          } else {
+            replayAction = { kind: "click", ref: el.ref };
+          }
+          if (replayAction) {
+            decision = check(goal, {
+              tier: "replay", risky: replay.risky, done: 0,
+              candidate: { action: replayAction, label: el.label, confidence: 1 },
+            });
+          }
         }
       }
+      // On replay mismatch (e.g. recycled row context_changed or document_reloaded),
+      // take a fresh observation before falling back to local/model resolution.
+      if (replay?.status === "mismatch" && !decision) {
+        const refreshed = await driver.observe();
+        if (!refreshed.revision.trim()) {
+          return { status: "escalate", reason: "invalid_input", steps, detail: "Driver returned an empty observation revision after replay mismatch." };
+        }
+        if (refreshed.blocked) {
+          recordCuaAction({ surface, tier: "local", kind: "click", safetyBlocked: true, durationMs: performance.now() - started });
+          return { status: "blocked_safety", reason: "driver_blocked", candidateLabel: "", steps, tier: "local" };
+        }
+        observation = refreshed;
+        step = { goal, surface, scopeKey, step: position, observation: refreshed };
+      }
       const heal = replay && replay.status !== "miss" && !decision;
-      decision ??= await decide(args, step, history);
-      if (!decision) return { status: "escalate", reason: "uncertain", steps };
+      const activePlan = localPlanActive ? localPlan : null;
+      decision ??= await decide(args, step, history, activePlan);
+      if (!decision && steps === 0 && !retriedStep0) {
+        retriedStep0 = true;
+        await new Promise((resolve) => setTimeout(resolve, STEP0_SETTLE_DELAY_MS));
+        const settled = await driver.observe();
+        if (!settled.revision.trim()) {
+          return { status: "escalate", reason: "invalid_input", steps, detail: "Driver returned an empty observation revision after settle." };
+        }
+        if (settled.blocked) {
+          recordCuaAction({ surface, tier: "local", kind: "click", safetyBlocked: true, durationMs: performance.now() - started });
+          return { status: "blocked_safety", reason: "driver_blocked", candidateLabel: "", steps, tier: "local" };
+        }
+        if (
+          settled.revision !== observation.revision
+          || settled.elements.length !== observation.elements.length
+          || settled.context !== observation.context
+        ) {
+          observation = settled;
+          step = { goal, surface, scopeKey, step: position, observation: settled };
+          decision = await decide(args, step, history, activePlan);
+        }
+      }
+      if (!decision) {
+        return {
+          status: "escalate",
+          reason: "uncertain",
+          steps,
+          detail: observation.elements.length === 0
+            ? "No actionable controls were observed."
+            : "Could not match the goal to a confident control.",
+        };
+      }
       const consecutiveReplay = tier === "replay" && decision.tier === "replay";
       tier = decision.tier;
+      if (decision.tier !== "local" && decision.tier !== "replay") {
+        localPlanActive = false;
+      }
       const { candidate, blocked, risky, done } = decision;
-      const fact = { surface, kind: "click" as const, tier, confidence: candidate?.confidence };
+      const fact = { surface, kind: (candidate?.action.kind ?? "click") as "click" | "fill" | "select", tier, confidence: candidate?.confidence };
       if (blocked) {
         recordCuaAction({ ...fact, safetyBlocked: true, durationMs: performance.now() - started });
         return { status: "blocked_safety", reason: blocked, candidateLabel: candidate?.label ?? "", steps, tier };
       }
       if (done >= MIN_CONFIDENCE) return { status: "done", steps, tier };
-      if (!candidate) return { status: "escalate", reason: "uncertain", steps };
+      if (!candidate) {
+        return { status: "escalate", reason: "uncertain", steps, detail: "Decision returned no candidate action." };
+      }
       if ("ref" in candidate.action) {
         const { ref } = candidate.action;
         if (observation.elements.filter((item) => item.ref === ref).length !== 1) {
-          return { status: "escalate", reason: "uncertain", steps, tier };
+          return { status: "escalate", reason: "uncertain", steps, tier, detail: "Target ref was not unique in the observation." };
         }
       }
       const effect = consecutiveReplay
         ? await driver.act(candidate.action, observation.revision, true)
         : await driver.act(candidate.action, observation.revision);
+      if (effect === "stale") {
+        recordCuaAction({ ...fact, durationMs: performance.now() - started, safetyBlocked: false, effect: "unconfirmed" });
+        if (staleRetries < MAX_STALE_RETRIES) {
+          staleRetries += 1;
+          continue;
+        }
+        return {
+          status: "escalate",
+          reason: "unconfirmed",
+          steps,
+          tier,
+          detail: `Target changed before dispatch after ${MAX_STALE_RETRIES} re-observe retries.`,
+        };
+      }
       const observed = effect === "done" || effect === "observed";
       recordCuaAction({
         ...fact, durationMs: performance.now() - started, safetyBlocked: effect === "blocked",
         effect: effect === "blocked" ? "waiting_for_approval" : observed ? "observed" : "unconfirmed",
       });
       if (effect === "blocked") return { status: "blocked_safety", reason: "driver_blocked", candidateLabel: candidate.label, steps, tier };
+      staleRetries = 0;
       steps++;
       position++;
-      if (!observed) return { status: "escalate", reason: "unconfirmed", steps, tier };
+      if (!observed) {
+        return { status: "escalate", reason: "unconfirmed", steps, tier, detail: "The dispatched action produced no observable screen change." };
+      }
       history.push({ step: step.step, label: redactSecrets(candidate.label).slice(0, 120), kind: candidate.action.kind });
       if (history.length > 10) history.shift();
       if (memory) {
@@ -314,12 +458,38 @@ export async function runReflexGoal(args: ReflexGoal): Promise<ReflexResult> {
           reportMemoryFailure("write");
         }
       }
+      const lastClause = localPlanActive ? localPlan?.clauses[position - 1] : undefined;
+      const matchesLastClause = Boolean(
+        lastClause
+        && (
+          (lastClause.kind === "click" && candidate.action.kind === "click" && normalize(candidate.label) === normalize(lastClause.target))
+          || (lastClause.kind === "fill" && candidate.action.kind === "fill")
+          || (lastClause.kind === "select" && (candidate.action.kind === "select" || candidate.action.kind === "click"))
+        ),
+      );
+      const localPlanDone = Boolean(
+        localPlanActive
+        && localPlan
+        && (tier === "local" || tier === "replay")
+        && position === localPlan.clauses.length
+        && (localPlan.kind === "path" || matchesLastClause),
+      );
       if (effect === "done" || (tier === "replay" && replay?.status === "hit" && replay.finalToggle)
-          || (path.length > 1 && position === path.length)) return { status: "done", steps, tier };
+          || localPlanDone) {
+        return { status: "done", steps, tier };
+      }
     }
-    return { status: "escalate", reason: "step_limit", steps, tier };
-  } catch {
+    return { status: "escalate", reason: "step_limit", steps, tier, detail: `Reached step limit (${maxSteps}).` };
+  } catch (error) {
     recordCuaError({ surface, errorCode: "cua_driver_failed" });
-    return { status: "escalate", reason: "driver_failed", steps, tier };
+    const raw = error instanceof Error ? error.message : String(error ?? "");
+    const cause = redactSecrets(raw).replace(/\s+/g, " ").trim().slice(0, 240) || undefined;
+    return {
+      status: "escalate",
+      reason: "driver_failed",
+      steps,
+      tier,
+      ...(cause ? { detail: cause, cause } : {}),
+    };
   }
 }

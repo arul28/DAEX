@@ -195,6 +195,8 @@ import { resolveAdeLayout } from "../../../shared/adeLayout";
 import { pruneKeptDeletedChatFiles, readLaneChatRecords, recordChatsDeletedWithLane } from "../chat/deletedChats";
 import { chatOwnFilePaths, keepDeletedChatFiles } from "../chat/deletedChatFiles";
 import { retireCursorSdkWorkspace } from "../chat/cursorSdkPool";
+import { acpSessionPool } from "../chat/acpHost/acpSessionPool";
+import { reapLaneFolderProcesses } from "../processes/laneFolderProcessReaper";
 import { releaseOpenCodeDirectory } from "../opencode/openCodeServer";
 import { requireNormalizedUuid } from "../../../shared/uuid";
 import {
@@ -5929,6 +5931,77 @@ export function createLaneService({
       });
   };
 
+  const evictAndReapLaneFolderProcesses = async (
+    laneId: string,
+    worktreePath: string | null | undefined,
+    reason: string,
+    logPrefix: "lane.archive" | "lane.delete" | "lane.reclaim",
+  ): Promise<void> => {
+    if (!worktreePath) return;
+    const normalizedTarget = normAbs(worktreePath);
+    if (protectedRootPaths.has(normalizedTarget) || protectedRootPaths.has(canonicalPath(normalizedTarget))) {
+      return;
+    }
+    // Never reap processes in a worktree still shared with another active lane
+    // or enclosing a nested active lane. Do NOT treat an outer parent lane (such
+    // as the primary lane at `projectRoot`, which contains `.ade/worktrees/*`)
+    // as a conflict: reaping `normalizedTarget` only stops processes inside
+    // `normalizedTarget` itself.
+    const otherActiveLanes = db.all<{ worktree_path: string }>(
+      "select worktree_path from lanes where project_id = ? and id != ? and status != 'archived'",
+      [projectId, laneId],
+    );
+    const targetCanon = canonicalPath(normalizedTarget);
+    const sharedWithOtherActiveLane = otherActiveLanes.some((other) => {
+      if (!other.worktree_path) return false;
+      const otherNorm = normAbs(other.worktree_path);
+      const otherCanon = canonicalPath(otherNorm);
+      return pathsEqual(otherNorm, normalizedTarget)
+        || pathsEqual(otherCanon, targetCanon)
+        || isPathInside(otherNorm, normalizedTarget)
+        || isPathInside(otherCanon, targetCanon);
+    });
+    if (sharedWithOtherActiveLane) return;
+
+    // For adopted/external worktrees outside DAEX's managed worktrees root,
+    // verify the directory is still a git worktree belonging to this repo if
+    // it exists on disk so we never reap processes in a user directory that
+    // later replaced an externally removed worktree.
+    const managedPath = residualWorktreeCleanup.isDirectManagedWorktreePath(normalizedTarget);
+    if (!managedPath && fs.existsSync(normalizedTarget)) {
+      let isSymlink = false;
+      try {
+        isSymlink = fs.lstatSync(normalizedTarget).isSymbolicLink();
+      } catch {
+        isSymlink = false;
+      }
+      if (isSymlink || !(await isExpectedGitWorktreeRoot(normalizedTarget))) {
+        logger.warn(`${logPrefix}.folder_process_reap_skipped_unrecognized_root`, {
+          laneId,
+          worktreePath: normalizedTarget,
+        });
+        return;
+      }
+    }
+
+    try {
+      acpSessionPool.evictForWorkspace(worktreePath, reason, { immediate: true });
+    } catch (error) {
+      logger.warn(`${logPrefix}.acp_evict_failed`, {
+        laneId,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+    try {
+      await reapLaneFolderProcesses(worktreePath, { logger });
+    } catch (error) {
+      logger.warn(`${logPrefix}.folder_process_reap_failed`, {
+        laneId,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  };
+
   /**
    * The archive itself: stop the lane's running work, run whatever the caller
    * wants done between that and the status write, then write the archived
@@ -5953,6 +6026,9 @@ export function createLaneService({
     // owned rather than hidden with live processes behind it.
     await stopLaneRuntimeWork(laneId);
     await options.afterStopWork?.();
+    if (row.lane_type !== "primary" && row.worktree_path) {
+      await evictAndReapLaneFolderProcesses(laneId, row.worktree_path, "lane archived", "lane.archive");
+    }
 
     const now = new Date().toISOString();
     db.run("update lanes set status = 'archived', archived_at = ? where id = ? and project_id = ?", [now, laneId, projectId]);
@@ -6415,6 +6491,11 @@ export function createLaneService({
         } catch (error) {
           logger.warn("lane.delete.cursor_workers_stop_failed", { laneId, error: error instanceof Error ? error.message : String(error) });
         }
+        try {
+          acpSessionPool.evictForWorkspace(row.worktree_path, "lane deleting", { immediate: true });
+        } catch (error) {
+          logger.warn("lane.delete.acp_evict_failed", { laneId, error: error instanceof Error ? error.message : String(error) });
+        }
       }
 
       await runStep("stop_chats", async () => {
@@ -6506,7 +6587,12 @@ export function createLaneService({
       // Not a named step either (the dialog's step list is shared). OpenCode
       // servers outlive the lane's chats and keep watchers in its folder;
       // Windows then refuses the rename below for as long as they run.
-      if (hasWorktree && row.worktree_path) await releaseOpenCodeLaneFolder(laneId, row.worktree_path);
+      if (hasWorktree && row.worktree_path) {
+        await releaseOpenCodeLaneFolder(laneId, row.worktree_path);
+        // Stop any remaining background servers, browsers, watchers or shells
+        // running inside this lane folder before renaming or removing it.
+        await evictAndReapLaneFolderProcesses(laneId, row.worktree_path, "lane deleting", "lane.delete");
+      }
 
       // Brief grace period so kernel-level handle releases settle on macOS before
       // git tries to unlink the worktree directory.
@@ -9539,18 +9625,27 @@ export function createLaneService({
              updated_at = excluded.updated_at`,
           [args.laneId, projectId, row.worktree_path, risk.reclaimableBytes, now],
         );
-        await stopLaneRuntimeWork(args.laneId);
-        if (runtimeOpts?.teardownEnv) {
-          try {
-            await runtimeOpts.teardownEnv();
-          } catch (error) {
-            warnings.push(`Environment cleanup did not finish: ${error instanceof Error ? error.message : String(error)}`);
-          }
+        let endReclaimCursorRetire: ((outcome: "deleted" | "kept") => void) | null = null;
+        try {
+          endReclaimCursorRetire = await retireCursorSdkWorkspace(normalizedWorktree);
+        } catch (error) {
+          logger.warn("lane.reclaim.cursor_workers_stop_failed", { laneId: args.laneId, error: error instanceof Error ? error.message : String(error) });
         }
-        await releaseOpenCodeLaneFolder(args.laneId, normalizedWorktree);
+        let worktreeRemoved = false;
+        try {
+          await stopLaneRuntimeWork(args.laneId);
+          if (runtimeOpts?.teardownEnv) {
+            try {
+              await runtimeOpts.teardownEnv();
+            } catch (error) {
+              warnings.push(`Environment cleanup did not finish: ${error instanceof Error ? error.message : String(error)}`);
+            }
+          }
+          await releaseOpenCodeLaneFolder(args.laneId, normalizedWorktree);
+          await evictAndReapLaneFolderProcesses(args.laneId, normalizedWorktree, "lane reclaiming", "lane.reclaim");
 
-        let worktreeRemoved = !fs.existsSync(normalizedWorktree);
-        if (!worktreeRemoved) {
+          worktreeRemoved = !fs.existsSync(normalizedWorktree);
+          if (!worktreeRemoved) {
           const initialStat = await fs.promises.lstat(normalizedWorktree);
           if (!initialStat.isDirectory() || initialStat.isSymbolicLink()) {
             throw new Error("The lane worktree is no longer a safe managed folder.");
@@ -9701,6 +9796,9 @@ export function createLaneService({
             }
           });
           worktreeRemoved = !fs.existsSync(normalizedWorktree);
+        }
+        } finally {
+          endReclaimCursorRetire?.(worktreeRemoved ? "deleted" : "kept");
         }
         if (!worktreeRemoved) throw new Error("The managed worktree folder could not be removed.");
 

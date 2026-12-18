@@ -54,7 +54,8 @@ changing it.
 | `apps/ade-cli/src/terminalInputEscapes.ts` | The escapes `daex terminal write --data` decodes (`\r`, `\xNN`); `--raw` skips them, `--submit` presses Enter as its own key. |
 | `main/utils/terminalPreview.ts` | The one-line preview: a column-cursor model over cells, not an ANSI stripper. |
 | `sessions/sessionService.ts` | `terminal_sessions` CRUD, resume metadata, reconcile, stranded-row close, settle/snooze/attention/failure marks, `reopen` and stale-detach repair. |
-| `sessions/chatSessionProjection.ts` | Projects chat summaries onto session rows for every list/detail read; hydration failure reads quiet. |
+| `shared/sessionPagination.ts` (re-exported at `sessions/sessionPagination.ts`) | Shared `limit`/`settledLimit` page bounds, settled-recency comparators, and `settledBefore` keyset cursor helpers for `sessionService.ts`, `chatSessionProjection.ts`, and Work list pagination. |
+| `sessions/chatSessionProjection.ts` | Projects chat summaries onto session rows for every list/detail read, rescues truncated same-lane subagent parents within page bounds, and reads quiet on hydration failure. |
 | `sessions/sessionToolUseRecord.ts` | The per-session "tool in use" record behind `TerminalSessionSummary.toolUse` ([Tool-use marks](./ui-surfaces.md#tool-use-marks)). |
 | `sessions/settleLifecycleWriter.ts` | The one writer of the settle tuple ([design §3a, §6d](./settle-teardown-design.md)). |
 | `sessions/settleTerminalSession.ts`, `settleTurnCheck.ts`, `settleWiring.ts` | The settle transaction, its turn check and host wiring. |

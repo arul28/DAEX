@@ -104,13 +104,15 @@ public enum SimHelperCommand: Equatable, Sendable {
     case captureStop(id: String, udid: String)
     case touch(id: String, udid: String, phase: TouchPhase, point: DevicePoint)
     case multiTouch(id: String, udid: String, phase: TouchPhase, first: DevicePoint, second: DevicePoint)
+    case swipe(id: String, udid: String, start: DevicePoint, end: DevicePoint, durationMs: Int, checkEffect: Bool = false)
+    case touchPath(id: String, udid: String, points: [TouchPathPoint], space: PointSpace, durationMs: Int?, checkEffect: Bool = false)
     case button(id: String, udid: String, name: String)
     case key(id: String, udid: String, phase: KeyPhase, usage: Int)
     /// `paceMs`: the pause between keys a running recording asked for, so a
     /// video shows typing; 0 keeps the shortest gap the keyboard takes.
     case type(id: String, udid: String, text: String, paceMs: Int = 0)
     /// `space` is the anchor's and the delta's.
-    case scroll(id: String, udid: String, deltaX: Double, deltaY: Double, anchor: DevicePoint?, space: PointSpace)
+    case scroll(id: String, udid: String, deltaX: Double, deltaY: Double, anchor: DevicePoint?, space: PointSpace, checkEffect: Bool = false)
     case orientation(id: String, udid: String, value: Int)
     /// A foldable's pose: one of `DevicePosture.poses`, or a raw hinge angle in degrees (0–180).
     case posture(id: String, udid: String, pose: String?, angle: Double?)
@@ -118,8 +120,11 @@ public enum SimHelperCommand: Equatable, Sendable {
     case postureGet(id: String, udid: String)
     case axDescribe(id: String, udid: String)
     case axFind(id: String, udid: String, query: [String: String])
-    case inputFrame(id: String, udid: String, before: String?)
+    case inputFrame(id: String, udid: String, before: String?, timeoutMs: Int? = nil, settleMs: Int? = nil)
+    case tap(id: String, udid: String, point: DevicePoint, checkEffect: Bool = true)
     case checkedTap(id: String, udid: String, point: DevicePoint)
+    case settle(id: String, udid: String, quietMs: Int, timeoutMs: Int, waitForChange: Bool)
+    case watchFrame(id: String, udid: String, sinceHash: Int?, sinceSeq: UInt64?, timeoutMs: Int, settleMs: Int)
     /// The one element at a point (screen space, the tree's own points) and
     /// its children: a cheap re-read of a field after typing, no tree walk and
     /// no grid probe.
@@ -127,7 +132,7 @@ public enum SimHelperCommand: Equatable, Sendable {
     /// The element with keyboard focus in the frontmost app, or none.
     case axFocused(id: String, udid: String)
     case axFrontmost(id: String, udid: String)
-    case screenshot(id: String, udid: String, path: String)
+    case screenshot(id: String, udid: String, path: String, ifUnchangedHash: Int? = nil, ifUnchangedSeq: UInt64? = nil)
     case recordStart(
         id: String,
         udid: String,
@@ -155,19 +160,24 @@ public enum SimHelperCommand: Equatable, Sendable {
         case let .captureStop(id, _): return id
         case let .touch(id, _, _, _): return id
         case let .multiTouch(id, _, _, _, _): return id
+        case let .swipe(id, _, _, _, _, _): return id
+        case let .touchPath(id, _, _, _, _, _): return id
         case let .button(id, _, _): return id
         case let .key(id, _, _, _): return id
         case let .type(id, _, _, _): return id
-        case let .scroll(id, _, _, _, _, _): return id
+        case let .scroll(id, _, _, _, _, _, _): return id
         case let .orientation(id, _, _): return id
         case let .posture(id, _, _, _): return id
         case let .postureGet(id, _): return id
-        case let .inputFrame(id, _, _): return id
+        case let .inputFrame(id, _, _, _, _): return id
+        case let .tap(id, _, _, _): return id
+        case let .settle(id, _, _, _, _): return id
+        case let .watchFrame(id, _, _, _, _, _): return id
         case let .axDescribe(id, _), let .axFind(id, _, _), let .checkedTap(id, _, _): return id
         case let .axHit(id, _, _, _): return id
         case let .axFocused(id, _): return id
         case let .axFrontmost(id, _): return id
-        case let .screenshot(id, _, _): return id
+        case let .screenshot(id, _, _, _, _): return id
         case let .recordStart(id, _, _, _, _, _, _): return id
         case let .recordStop(id, _): return id
         case let .overlayTap(id, _, _): return id
@@ -185,24 +195,39 @@ public enum SimHelperCommand: Equatable, Sendable {
         case let .captureStop(_, udid): return udid
         case let .touch(_, udid, _, _): return udid
         case let .multiTouch(_, udid, _, _, _): return udid
+        case let .swipe(_, udid, _, _, _, _): return udid
+        case let .touchPath(_, udid, _, _, _, _): return udid
         case let .button(_, udid, _): return udid
         case let .key(_, udid, _, _): return udid
         case let .type(_, udid, _, _): return udid
-        case let .scroll(_, udid, _, _, _, _): return udid
+        case let .scroll(_, udid, _, _, _, _, _): return udid
         case let .orientation(_, udid, _): return udid
         case let .posture(_, udid, _, _): return udid
         case let .postureGet(_, udid): return udid
-        case let .inputFrame(_, udid, _): return udid
+        case let .inputFrame(_, udid, _, _, _): return udid
+        case let .tap(_, udid, _, _): return udid
+        case let .settle(_, udid, _, _, _): return udid
+        case let .watchFrame(_, udid, _, _, _, _): return udid
         case let .axDescribe(_, udid), let .axFind(_, udid, _), let .checkedTap(_, udid, _): return udid
         case let .axHit(_, udid, _, _): return udid
         case let .axFocused(_, udid): return udid
         case let .axFrontmost(_, udid): return udid
-        case let .screenshot(_, udid, _): return udid
+        case let .screenshot(_, udid, _, _, _): return udid
         case let .recordStart(_, udid, _, _, _, _, _): return udid
         case let .recordStop(_, udid): return udid
         case let .overlayTap(_, udid, _): return udid
         case let .overlayText(_, udid, _, _): return udid
         case let .deviceReset(_, udid): return udid
+        }
+    }
+
+    /// True for read-only frame observation commands (`settle`, `watch-frame`)
+    /// that wait for UI quiescence or changes and must not block subsequent
+    /// mutating input or device-reset commands on the same device.
+    public var isNonBlockingObserver: Bool {
+        switch self {
+        case .settle, .watchFrame: return true
+        default: return false
         }
     }
 }
@@ -271,6 +296,19 @@ public enum SimHelperCommandParser {
         }
 
         do {
+            func clampedInt(_ key: String, default fallback: Int, min lower: Int, max upper: Int) -> Int {
+                guard let raw = number(key), raw.isFinite else { return fallback }
+                let bounded = Swift.max(Double(lower), Swift.min(Double(upper), raw))
+                return Int(bounded.rounded())
+            }
+            func safeUInt64(_ key: String, min lower: UInt64 = 0) throws -> UInt64? {
+                guard let value = dictionary[key], !(value is NSNull) else { return nil }
+                guard let raw = number(key), raw.isFinite, raw >= Double(lower), raw <= 9_007_199_254_740_991 else {
+                    throw Invalid.message("`\(key)` must be a safe non-negative integer.")
+                }
+                return UInt64(raw.rounded())
+            }
+
             switch type {
             case "list-devices":
                 return .success(.listDevices(id: id))
@@ -324,6 +362,68 @@ public enum SimHelperCommandParser {
                     second: try requirePoint("x2", "y2")
                 ))
 
+            case "swipe":
+                let udid = try requireUdid()
+                let space = try pointSpace()
+                let start = DevicePoint(x: try requireNumber("startX"), y: try requireNumber("startY"), space: space)
+                let end = DevicePoint(x: try requireNumber("endX"), y: try requireNumber("endY"), space: space)
+                let rawDuration = number("durationMs") ?? 180
+                guard rawDuration.isFinite, rawDuration > 0 else {
+                    throw Invalid.message("`durationMs` must be a positive finite number.")
+                }
+                let durationMs = max(SwipePacer.minSwipeDurationMs, min(SwipePacer.maxDurationMs, Int(rawDuration.rounded())))
+                let checkEffect = (dictionary["checkEffect"] as? NSNumber)?.boolValue ?? false
+                return .success(.swipe(
+                    id: id,
+                    udid: udid,
+                    start: start,
+                    end: end,
+                    durationMs: durationMs,
+                    checkEffect: checkEffect
+                ))
+
+            case "touch-path":
+                let udid = try requireUdid()
+                let space = try pointSpace()
+                guard let rawPoints = dictionary["points"] as? [[String: Any]], rawPoints.count >= 2 else {
+                    throw Invalid.message("`points` must be an array of at least 2 points.")
+                }
+                guard rawPoints.count <= SwipePacer.maxPathPoints else {
+                    throw Invalid.message("`points` cannot exceed \(SwipePacer.maxPathPoints) points.")
+                }
+                var parsedPoints: [TouchPathPoint] = []
+                parsedPoints.reserveCapacity(rawPoints.count)
+                for (index, rawPoint) in rawPoints.enumerated() {
+                    guard let x = (rawPoint["x"] as? NSNumber)?.doubleValue, x.isFinite,
+                          let y = (rawPoint["y"] as? NSNumber)?.doubleValue, y.isFinite else {
+                        throw Invalid.message("`points[\(index)]` requires finite numeric `x` and `y`.")
+                    }
+                    var atMs: Int?
+                    if let rawAt = (rawPoint["atMs"] as? NSNumber)?.doubleValue ?? (rawPoint["tMs"] as? NSNumber)?.doubleValue {
+                        guard rawAt.isFinite, rawAt >= 0, rawAt <= Double(SwipePacer.maxDurationMs) else {
+                            throw Invalid.message("`points[\(index)].atMs` must be between 0 and \(SwipePacer.maxDurationMs).")
+                        }
+                        atMs = Int(rawAt.rounded())
+                    }
+                    parsedPoints.append(TouchPathPoint(x: x, y: y, atMs: atMs))
+                }
+                var durationMs: Int?
+                if let rawDuration = number("durationMs") {
+                    guard rawDuration.isFinite, rawDuration > 0, rawDuration <= Double(SwipePacer.maxDurationMs) else {
+                        throw Invalid.message("`durationMs` must be between 1 and \(SwipePacer.maxDurationMs).")
+                    }
+                    durationMs = Int(rawDuration.rounded())
+                }
+                let checkEffect = (dictionary["checkEffect"] as? NSNumber)?.boolValue ?? false
+                return .success(.touchPath(
+                    id: id,
+                    udid: udid,
+                    points: parsedPoints,
+                    space: space,
+                    durationMs: durationMs,
+                    checkEffect: checkEffect
+                ))
+
             case "button":
                 let udid = try requireUdid()
                 guard let name = dictionary["name"] as? String, !name.isEmpty else {
@@ -360,13 +460,15 @@ public enum SimHelperCommandParser {
                 }
                 let space = try pointSpace()
                 let anchor = anchorX.flatMap { x in anchorY.map { DevicePoint(x: x, y: $0, space: space) } }
+                let checkEffect = (dictionary["checkEffect"] as? NSNumber)?.boolValue ?? false
                 return .success(.scroll(
                     id: id,
                     udid: udid,
                     deltaX: try requireNumber("deltaX"),
                     deltaY: try requireNumber("deltaY"),
                     anchor: anchor,
-                    space: space
+                    space: space,
+                    checkEffect: checkEffect
                 ))
 
             case "orientation":
@@ -396,9 +498,49 @@ public enum SimHelperCommandParser {
                 return .success(.postureGet(id: id, udid: try requireUdid()))
 
             case "input-frame":
-                return .success(.inputFrame(id: id, udid: try requireUdid(), before: dictionary["before"] as? String))
+                let timeoutMs = number("timeoutMs").flatMap { $0.isFinite && $0 >= 0 ? Int(min($0, 5_000).rounded()) : nil }
+                let settleMs = number("settleMs").flatMap { $0.isFinite && $0 >= 0 ? Int(min($0, 1_000).rounded()) : nil }
+                return .success(.inputFrame(
+                    id: id,
+                    udid: try requireUdid(),
+                    before: dictionary["before"] as? String,
+                    timeoutMs: timeoutMs,
+                    settleMs: settleMs
+                ))
+            case "tap":
+                let checkEffect = (dictionary["checkEffect"] as? NSNumber)?.boolValue ?? true
+                return .success(.tap(id: id, udid: try requireUdid(), point: try requirePoint("x", "y"), checkEffect: checkEffect))
+
             case "checked-tap":
                 return .success(.checkedTap(id: id, udid: try requireUdid(), point: try requirePoint("x", "y")))
+
+            case "settle":
+                let udid = try requireUdid()
+                let quietMs = clampedInt("quietMs", default: FrameSettler.defaultQuietMs, min: FrameSettler.minQuietMs, max: FrameSettler.maxQuietMs)
+                let timeoutMs = clampedInt("timeoutMs", default: FrameSettler.defaultTimeoutMs, min: FrameSettler.minTimeoutMs, max: FrameSettler.maxTimeoutMs)
+                let waitForChange = (dictionary["waitForChange"] as? NSNumber)?.boolValue ?? false
+                return .success(.settle(
+                    id: id,
+                    udid: udid,
+                    quietMs: quietMs,
+                    timeoutMs: timeoutMs,
+                    waitForChange: waitForChange
+                ))
+
+            case "watch-frame":
+                let udid = try requireUdid()
+                let sinceHash = (dictionary["sinceHash"] as? String).flatMap { Int($0) }
+                let sinceSeq = try safeUInt64("sinceSeq", min: 0)
+                let timeoutMs = clampedInt("timeoutMs", default: FrameSettler.defaultTimeoutMs, min: FrameSettler.minTimeoutMs, max: FrameSettler.maxTimeoutMs)
+                let settleMs = clampedInt("settleMs", default: 0, min: 0, max: FrameSettler.maxQuietMs)
+                return .success(.watchFrame(
+                    id: id,
+                    udid: udid,
+                    sinceHash: sinceHash,
+                    sinceSeq: sinceSeq,
+                    timeoutMs: timeoutMs,
+                    settleMs: settleMs
+                ))
 
             case "ax-find":
                 guard let query = dictionary["query"] as? [String: String], !query.isEmpty,
@@ -426,7 +568,15 @@ public enum SimHelperCommandParser {
                 guard let path = dictionary["path"] as? String, !path.isEmpty else {
                     throw Invalid.message("`path` is required for screenshot.")
                 }
-                return .success(.screenshot(id: id, udid: udid, path: path))
+                let ifUnchangedHash = (dictionary["ifUnchangedHash"] as? String).flatMap { Int($0) }
+                let ifUnchangedSeq = try safeUInt64("ifUnchangedSeq", min: 1)
+                return .success(.screenshot(
+                    id: id,
+                    udid: udid,
+                    path: path,
+                    ifUnchangedHash: ifUnchangedHash,
+                    ifUnchangedSeq: ifUnchangedSeq
+                ))
 
             case "record-start":
                 let udid = try requireUdid()

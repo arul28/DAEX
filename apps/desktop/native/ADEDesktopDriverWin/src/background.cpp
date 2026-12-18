@@ -4,6 +4,7 @@
 #include "parkedwindows.h"
 
 #include <algorithm>
+#include <cmath>
 #include <thread>
 #include <vector>
 
@@ -195,17 +196,77 @@ void postClick(HWND hwnd, int screenX, int screenY, const std::string& button, i
 }
 
 void postDrag(HWND hwnd, POINT from, POINT to, int durationMs) {
-  POINT c = from;
+  postDragPath(hwnd, {from, to}, durationMs);
+}
+
+void postDragPath(HWND hwnd, const std::vector<POINT>& path, int durationMs, const std::atomic<bool>* running) {
+  if (path.size() < 2 || !IsWindow(hwnd)) return;
+  if (running && !running->load()) return;
+  const int duration = std::max(50, std::min(10'000, durationMs));
+  POINT c = path.front();
   ScreenToClient(hwnd, &c);
   PostMessageW(hwnd, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(c.x, c.y));
-  for (int i = 1; i <= 12; ++i) {
-    POINT s = {from.x + (to.x - from.x) * i / 12, from.y + (to.y - from.y) * i / 12};
+
+  POINT reached = path.front();
+  bool buttonDown = true;
+  struct ReleaseGuard {
+    HWND target;
+    POINT& at;
+    bool& down;
+    ~ReleaseGuard() {
+      if (down) {
+        POINT up = at;
+        ScreenToClient(target, &up);
+        PostMessageW(target, WM_LBUTTONUP, 0, MAKELPARAM(up.x, up.y));
+      }
+    }
+  } guard{hwnd, reached, buttonDown};
+
+  const int totalSteps = std::max(static_cast<int>(path.size()) - 1, std::max(12, std::min(240, duration / 16)));
+  std::vector<double> lengths(path.size() - 1, 0.0);
+  double totalLength = 0.0;
+  for (size_t i = 0; i + 1 < path.size(); ++i) {
+    lengths[i] = std::hypot(static_cast<double>(path[i + 1].x - path[i].x),
+                            static_cast<double>(path[i + 1].y - path[i].y));
+    totalLength += lengths[i];
+  }
+
+  std::vector<POINT> steps;
+  steps.reserve(static_cast<size_t>(totalSteps));
+  const size_t segments = path.size() - 1;
+  int remaining = totalSteps;
+  for (size_t i = 0; i < segments; ++i) {
+    const int minAfter = static_cast<int>(segments - 1 - i);
+    int segSteps = 1;
+    if (i == segments - 1) {
+      segSteps = std::max(1, remaining);
+    } else {
+      const double share = totalLength > 0.0 ? (lengths[i] / totalLength) : (1.0 / static_cast<double>(segments));
+      const int ideal = static_cast<int>(std::llround(share * static_cast<double>(totalSteps)));
+      segSteps = std::max(1, std::min(remaining - minAfter, ideal));
+    }
+    remaining -= segSteps;
+    for (int s = 1; s <= segSteps; ++s) {
+      const double t = static_cast<double>(s) / static_cast<double>(segSteps);
+      steps.push_back(POINT{
+          static_cast<int>(std::llround(path[i].x + (path[i + 1].x - path[i].x) * t)),
+          static_cast<int>(std::llround(path[i].y + (path[i + 1].y - path[i].y) * t)),
+      });
+    }
+  }
+
+  const DWORD sleepMs = static_cast<DWORD>(std::max(1, duration / std::max(1, static_cast<int>(steps.size()))));
+  for (const POINT& pt : steps) {
+    if ((running && !running->load()) || !IsWindow(hwnd)) return;
+    POINT s = pt;
     ScreenToClient(hwnd, &s);
     PostMessageW(hwnd, WM_MOUSEMOVE, MK_LBUTTON, MAKELPARAM(s.x, s.y));
-    Sleep(std::max(1, durationMs / 12));
+    reached = pt;
+    Sleep(sleepMs);
   }
-  POINT e = to;
+  POINT e = path.back();
   ScreenToClient(hwnd, &e);
+  buttonDown = false;
   PostMessageW(hwnd, WM_LBUTTONUP, 0, MAKELPARAM(e.x, e.y));
 }
 

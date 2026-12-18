@@ -10,7 +10,7 @@ import type { GitBranchSummary, GitCommitSummary } from "../../../shared/types/g
 import type { PrSummary } from "../../../shared/types/prs";
 import type { TerminalSessionSummary } from "../../../shared/types/sessions";
 import type { Logger } from "../logging/logger";
-import { createSearchService, type SearchService } from "./searchService";
+import { createSearchService, type SearchService, type SearchServiceDeps } from "./searchService";
 
 /**
  * Host-level assembly for the universal search service, shared by the desktop
@@ -27,6 +27,8 @@ import { createSearchService, type SearchService } from "./searchService";
  */
 
 export type ProjectSearchServiceArgs = {
+  /** This computer and project, for result chat links (`SearchServiceDeps.linkOwnership`). */
+  linkOwnership?: SearchServiceDeps["linkOwnership"];
   cacheDir: string;
   transcriptsDir: string;
   chatTranscriptsDir: string;
@@ -94,6 +96,7 @@ export function createProjectSearchService(args: ProjectSearchServiceArgs): Sear
     chatTranscriptsDir: args.chatTranscriptsDir,
     logger: args.logger,
     repoSlug: args.repoSlug,
+    linkOwnership: args.linkOwnership,
     sessions: {
       list: async () => sessionService.list({ limit: null }),
       get: async (sessionId) => sessionService.get(sessionId)

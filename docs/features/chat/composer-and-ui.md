@@ -40,7 +40,7 @@ Unqualified files are in `apps/desktop/src/renderer/components/chat/`.
 | `ChatComputerUsePanel.tsx`, `ChatAppControlPanel.tsx`, `ChatIosSimulatorPanel.tsx`, `ChatBuiltInBrowserPanel.tsx` | Proof drawer and Work tool panels; every call uses the chat's `runtimePin`. |
 | `chatSessionRetention.ts`, `chatCompanionUiState.ts`, `chatPromptHistory.ts`, `ChatUserMinimap.tsx` | Retained subscriptions, per-chat pane state, prompt history, minimap. |
 | `chatMarkdownBlock.tsx`, `chatMarkdown.tsx`, `MarkdownTable.tsx`, `tableClipboard.ts`, `tablePng.ts`, `threadEntities.tsx`, `AssistantTextBody.tsx`, `textReveal.ts`, `useRevealedText.ts`, `chatWorkspacePaths.tsx`, `ChatRenderBoundary.tsx` | Markdown rendering (including settled `markdown`/`md` fence Code/Preview toggle, depth-1 cap), hover/focus table copy (GFM Markdown, aligned text, PNG), thread entities, paced reveal, workspace paths, render-error containment. |
-| `CodexVoice.tsx`, `VoiceSessionCard.tsx`, `main/services/chat/codexVoice*.ts`, `shared/codexVoice.ts` | Voice conversations. |
+| `CodexVoice.tsx`, `voiceCallConnection.ts`, `VoiceCallBar.tsx`, `geminiVoiceTransport.ts`, `VoiceSessionCard.tsx`, `main/services/voice/daexVoiceMainService.ts`, `main/services/chat/codexVoice*.ts`, `main/services/chat/geminiVoice*.ts`, `main/services/chat/voiceLiveTrace.ts`, `shared/codexVoice.ts`, `shared/daexVoiceProtocol.ts` | Live voice conversations (DAEX Voice via Gemini Live 1 and Codex Voice). |
 | `VoiceDictationButton.tsx`, `renderer/services/globalVoiceRecorder.ts`, `main/services/transcription/*` | Dictation (local Parakeet model). |
 | `chatSurfaceTheme.ts` | `chatAccentForRenderedChat`. |
 | `renderer/components/app/cloudAgents/`, `main/services/chat/cloudAgentsService.ts` | Devin Cloud / Cursor Cloud panels and service. |
@@ -467,8 +467,9 @@ by itself.
 
 ### Voice
 
-- **Dictation** starts capturing 16 kHz mono audio on mic press. The composer
-  shows a live preview once audio arrives. A warm local Parakeet Ultra worker
+- **Dictation** opens the microphone on press. The dune rises immediately,
+  then follows the first 16 kHz mono audio samples without restarting the
+  animation. The timer starts with those samples. A warm local Parakeet Ultra worker
   decodes overlapping previews. Done transcribes the complete recording so a
   pause or a mid-word split cannot change the final wording. A complete preview
   followed only by digital silence can be reused. Older binaries still work on Done.
@@ -720,21 +721,44 @@ it.
 
 ## Voice conversations
 
-Voice runs on the Codex app server's realtime API (`thread/realtime/*`,
-protocol `v3`, WebRTC) with the user's ChatGPT sign-in, desktop only.
+Desktop live voice calls support two engines behind one docked Bar D composer
+strip (`VoiceCallBar.tsx`, `useCodexVoice` in `CodexVoice.tsx`, and
+module-scoped lifecycle in `voiceCallConnection.ts`), configured in **Settings
+→ Voice** (`VoiceSettingsSection.tsx`, `VoiceConversationSection.tsx`,
+`DictationSection.tsx`):
 
-- Shown when "Voice conversations" is on, Codex is signed in on the chat's
-  machine, and the composer is not a grid tile or parallel launch.
-- The renderer (`useCodexVoice`) owns mic, peer connection and playback; only
-  the SDP offer goes to the brain (`chat.startCodexRealtime`). Do not trim the
-  offer (CRLF); always send `version: "v3"`.
-- `startCodexRealtime`, `stopCodexRealtime`, `getCodexRealtimeState` carry the
-  chat's pin for the whole call.
+1. **DAEX Voice (default, `gemini-live-1` over WebRTC):** Included on paid DAEX
+   plans (`plus`, `pro`, `max`) via `apps/account-directory/src/daexVoice.ts`
+   (with silent daily user/fleet safety caps and per-session settlement in
+   `voice_usage_days` / `voice_sessions`), or with a user's own Gemini API key
+   stored in the OS credential store (macOS Keychain, Windows DPAPI, Linux
+   keyring) via `daexVoiceMainService.ts`. Desktop Main exchanges the single
+   `:webrtc` SDP offer/answer so `rendererCsp.ts` stays locked down; audio and
+   events flow directly peer-to-peer between Chromium and Google via
+   `@google/genai/web` (`geminiVoiceTransport.ts`). The voice speaks in first
+   person as the active chat agent or Scout (with prior written thread history
+   embedded in `systemInstruction`), runs curated read-only workspace tools and
+   reversible UI/watch actions in-process on the chat's owning brain
+   (`geminiVoiceTools.ts`, `voiceLiveTrace.ts`), supports on-demand single-frame
+   surface looks (`look_at_surface`), and hands mutating work off to the
+   backing chat via `send_to_chat`.
+2. **Codex Voice (`thread/realtime/*`, protocol `v3`, WebRTC):** Uses the
+   user's ChatGPT Plus/Pro sign-in on the chat's machine. Automatic fallback
+   switches between engines when the preferred engine is unavailable.
+
+- Shown when "Voice button in chats" is on, either DAEX Voice or Codex is ready,
+  and the composer is not a grid tile, parallel launch, resting Cloud Scout, or
+  hosted web client.
+- Voice chat actions (`startCodexRealtime`, `stopCodexRealtime`,
+  `getCodexRealtimeState`, `startGeminiVoice`, `executeGeminiVoiceTool`,
+  `syncGeminiVoiceState`, `stopGeminiVoice`) are `ADE_ACTION_USER_ONLY` and
+  carry the chat's pin for the whole call.
 
 | Mode | Chats | How a request reaches the chat |
 |---|---|---|
-| native | Codex | Codex runs each hand-off as a turn on the chat's thread; DAEX adopts it. |
-| host | every other provider | A private `codex app-server` (MCP off, `codexMcpOff.ts`) with a relay thread (`codexVoiceHost.ts`); DAEX sends the spoken text to the real chat and narrates its turn. |
+| DAEX Voice (`daex`) | any provider / Scout | Brain-side `geminiVoiceSession.ts` serves read-only lookups directly and delegates edits/writes/tests/orchestration via `send_to_chat` (`user_message` with `metadata.voiceInput`). |
+| Codex native | Codex | Codex runs each hand-off as a turn on the chat's thread; DAEX adopts it. |
+| Codex host | every other provider | A private `codex app-server` (MCP off, `codexMcpOff.ts`) with a relay thread (`codexVoiceHost.ts`); DAEX sends the spoken text to the real chat and narrates its turn. |
 
 - `clientManagedHandoffs: true`: DAEX alone decides what voice says. Spoken
   requests are `user_message` with `metadata.voiceInput`.
@@ -744,9 +768,15 @@ protocol `v3`, WebRTC) with the user's ChatGPT sign-in, desktop only.
   isolated fragments like “into” stay in the transcript without steering it.
 - Narration (`codexVoiceNarration.ts`) speaks sentence by sentence, drops code,
   and yields to the user (`BARGE_IN_HOLD_MS`). "End the call" closes it.
+- Connection-owned sync heartbeats, 30-second idle hangup (paused only while
+  following a turn started during the call, with a 10-minute silent ceiling),
+  and OS sleep/screen-lock hangup (`powerMonitor` → `IPC.voiceSystemSuspend`)
+  stay attached across tab/pane switches (`retainedInWindowCalls`).
 - A finished session leaves a `system_notice` `status: "voice_session"`
-  (`VoiceSessionCard`).
-- One session per chat; switching chats or closing ends it.
+  (`VoiceSessionCard`) summarizing duration, lookups, handoffs, end reason, and
+  expandable transcript.
+- One live call at a time per window; starting a new call cleanly ends any
+  parked call on another chat.
 
 ## Chips
 

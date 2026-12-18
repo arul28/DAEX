@@ -21,7 +21,8 @@ import {
   cloudDomainEnabled,
   isMachineLocalCloudSelfApprovedAction,
 } from "../../desktop/src/shared/adeCloud";
-import { isVerifiedAdeMcpWriteRunCaller, stampCloudApprovalArgs } from "./services/account/cloudApprovalStamp";
+import { canStampViaCli, isVerifiedAdeMcpWriteRunCaller, stampCloudApprovalArgs } from "./services/account/cloudApprovalStamp";
+import { runWithExternalApprovalSignal } from "../../desktop/src/main/services/adeCloud/cloudExternalApprovalBroker";
 import { withRespondToInputAttribution } from "./services/personalChats/chatIngressGuards";
 import { CLOUD_PHONE_SPEND_ACTIONS as CLOUD_PHONE_SPEND_ACTION_NAMES } from "../../desktop/src/shared/cloudPhone";
 import { createDemoEngineSet } from "../../desktop/src/main/services/demoVideo/demoEngines";
@@ -33,6 +34,7 @@ import { QUESTION_DECLINED_MODEL_MESSAGE, answersForModel } from "../../desktop/
 import { THREAD_COMMENT_ACTION_NAMES } from "../../desktop/src/shared/threadComments";
 import { personOnlyAccountSettingRefusal } from "../../desktop/src/main/services/adeActions/actionPolicy";
 import { ownerOnlyProjectConfigChange } from "../../desktop/src/shared/settingsAgentAccess";
+import { terminateProcessTree } from "../../desktop/src/main/services/shared/processExecution";
 import { settingValueSpec } from "../../desktop/src/shared/settingValues";
 import { CLAUDE_PLUGIN_UI_ACTION_NAMES } from "../../desktop/src/shared/claudePluginUi";
 import { COPILOT_SHELL_AUTH_ACTION_NAMES } from "../../desktop/src/shared/copilotShellAuth";
@@ -256,7 +258,9 @@ import {
 import { parseSessionInputOrigin } from "../../desktop/src/shared/sessionInputOrigin";
 import { isSyntheticCallerId } from "../../desktop/src/shared/syntheticCallerId";
 import { isRunningRemoteRun } from "./services/remoteMcp/remoteMcpRunner";
-import { hasDrawerOwner } from "../../desktop/src/shared/proofProvenance";
+import { hasDrawerOwner, PROOF_DUPLICATE_CODE } from "../../desktop/src/shared/proofProvenance";
+import { ensureSpawnLineageIndexed } from "../../desktop/src/main/services/sessions/chatSessionProjection";
+import { ProofDuplicateError } from "../../desktop/src/main/services/computerUse/proofFingerprint";
 import {
   ADE_CAPTURE_ACTIONS,
   createAdeCaptureRegistry,
@@ -3092,6 +3096,20 @@ async function resolveAuthorizedComputerUseIngestRoot(
   };
 }
 
+function scopedProofDuplicate(runtime: AdeRuntime, session: SessionState, error: unknown): unknown {
+  if (error instanceof ProofDuplicateError && error.existing.artifactId) {
+    const broker = runtime.computerUseArtifactBrokerService;
+    const id = error.existing.artifactId;
+    const visible = isProjectWideProofMaintenanceAuthorized(session)
+      ? broker.listArtifacts({ artifactId: id, ...PROOF_LISTING_ARTIFACT_FILTER, limit: 1 })[0]
+      : broker.findProofForOwners({ ids: [id], owners: resolveAuthorizedProofOwners(runtime, session, "read") })[0];
+    const owner = visible ? null : broker.listArtifacts({ artifactId: id, limit: 1 })[0]?.links
+      ?.find((link) => link.ownerKind === "chat_session" || link.ownerKind === "lane");
+    return new ProofDuplicateError(error.existing, !!visible, owner);
+  }
+  return error;
+}
+
 function isProjectWideProofMaintenanceAuthorized(session: SessionState): boolean {
   return (session.identity.role === "cto" && isUserClientSession(session))
     || isUnboundAdeCliCaller(session);
@@ -3100,6 +3118,7 @@ function isProjectWideProofMaintenanceAuthorized(session: SessionState): boolean
 function resolveAuthorizedProofOwners(
   runtime: AdeRuntime,
   session: SessionState,
+  scope: "own" | "read" = "own",
 ): ComputerUseArtifactOwner[] {
   const owners: ComputerUseArtifactOwner[] = [];
   const add = (kind: ComputerUseArtifactOwner["kind"], id: string | null | undefined) => {
@@ -3111,6 +3130,37 @@ function resolveAuthorizedProofOwners(
   add("chat_session", session.identity.chatSessionId);
   add("lane", resolveChatSessionLaneId(runtime, session));
   add("automation_run", session.identity.runId);
+  // Only read/review/publication inherit subagent chat links. Never inherit
+  // their lanes (other chats share them), or grant delete or ingest rights.
+  const caller = session.identity.chatSessionId;
+  if (scope === "read" && caller && runtime.db && runtime.agentChatService?.readSpawnLineage) {
+    ensureSpawnLineageIndexed(runtime, { includeArchived: true });
+    // UNION also terminates a cycle in the local lineage index.
+    const children = runtime.db.all<{ id: string }>(
+      `with recursive tree(id) as (
+         select ?
+         union
+         select s.session_id from session_spawn_lineage s
+         join tree on s.orchestration_parent_session_id = tree.id
+         where s.spawn_kind = 'subagent'
+       ) select id from tree where id <> ?`, [caller, caller],
+    );
+    // The index finds candidates. Recheck every edge against current chat
+    // state so a stale index cannot keep a detached or demoted subtree visible.
+    const descendants = new Map<string, string[]>();
+    for (const child of runtime.agentChatService.readSpawnLineage(children.map(({ id }) => id))) {
+      const parent = child.orchestrationParentSessionId;
+      if (!parent || child.spawnKind !== "subagent" || child.isHidden) continue;
+      const ids = descendants.get(parent) ?? [];
+      ids.push(child.sessionId);
+      descendants.set(parent, ids);
+    }
+    const tree = new Set([caller]);
+    for (const parent of tree) {
+      for (const id of descendants.get(parent) ?? []) tree.add(id);
+    }
+    for (const id of tree) add("chat_session", id);
+  }
   return owners;
 }
 
@@ -3831,6 +3881,25 @@ function remoteCallerCapturesFor(runtime: AdeRuntime): RemoteCallerCaptures {
   return registry;
 }
 
+/** Paths from a capture action result that were already auto-filed in the proof drawer. */
+function alreadyFiledCapturePaths(result: Record<string, unknown>, filePaths: string[]): Set<string> {
+  const filed = new Set<string>();
+  const hasTopLevelProof = Boolean(asOptionalTrimmedString(result.proofArtifactId))
+    || (Array.isArray(result.proofArtifactIds) && result.proofArtifactIds.some((id) => Boolean(asOptionalTrimmedString(id))));
+  if (hasTopLevelProof) {
+    for (const filePath of filePaths) filed.add(filePath);
+    return filed;
+  }
+  if (Array.isArray(result.shots)) {
+    for (const shot of result.shots) {
+      if (!isRecord(shot)) continue;
+      const shotPath = asOptionalTrimmedString(shot.filePath);
+      if (shotPath && asOptionalTrimmedString(shot.proofArtifactId)) filed.add(shotPath);
+    }
+  }
+  return filed;
+}
+
 /** Remember the file a capture action just wrote. Never fails the action. */
 async function rememberCaptureActionResult(
   runtime: AdeRuntime,
@@ -3844,11 +3913,16 @@ async function rememberCaptureActionResult(
   const filePaths = capture.paths(result)
     .map((value) => asOptionalTrimmedString(value))
     .filter((value): value is string => value != null);
+  const alreadyFiled = alreadyFiledCapturePaths(result, filePaths);
   // Only the caller the action ran for may read these back: its own session.
   const foreignOwner = asOptionalTrimmedString(session?.identity.chatSessionId);
   const remoteOwner = foreignOwner && parseForeignCallerSessionId(foreignOwner) ? foreignOwner : null;
   for (const filePath of filePaths) {
     if (remoteOwner) remoteCallerCapturesFor(runtime).remember(filePath, remoteOwner);
+    // Do not register captures that were already auto-filed as proof: doing so
+    // would lift duplicate refusal on a subsequent `proof attach` and silently
+    // create a second duplicate proof row.
+    if (alreadyFiled.has(filePath)) continue;
     try {
       await captureRegistryFor(runtime).remember(filePath, capture.source);
     } catch (error) {
@@ -4752,6 +4826,9 @@ const CTO_CHILD_USAGE_LIMIT_ACTIONS: ReadonlySet<string> = new Set([
   "continueUsageLimitOnAlternate",
 ]);
 
+/** Chat actions that check whether the caller is the CTO thread before the scope runs. */
+const CTO_TRUSTED_CHILD_ACTIONS: ReadonlySet<string> = new Set([...CTO_CHILD_USAGE_LIMIT_ACTIONS, "setSpawnKind"]);
+
 /**
  * Chat actions whose caller the runtime stamps as `runtimeActor`: everything
  * an agent can use to create a chat, change its permissions, or start a CLI
@@ -4881,6 +4958,11 @@ function scopeChatAdeActionArgs(
     }
     return { ...parentArgs, sessionId: requestedSessionId, actingAgentSessionId: callerChatSessionId };
   }
+  if (action === "setSpawnKind") {
+    // The release marker is stamped below for the CTO's own child, never taken from a caller.
+    const { actingAgentSessionId: _callerSent, ...spawnKindArgs } = chatArgs;
+    chatArgs = spawnKindArgs;
+  }
   const spawnKindUpdate = action === "updateSession" && chatUpdateSessionMutatesSpawnKind(chatArgs);
   if (!SCOPED_CHAT_ACTIONS.has(action) && !spawnKindUpdate) return chatArgs;
   if (isUnboundAdeCliCaller(session)) {
@@ -4922,15 +5004,22 @@ function scopeChatAdeActionArgs(
   // The service only lowers a hand an agent raised, never a person's.
   const requestedDescendant = (): boolean => requestedSessionId != null
     && crossMachineMoveRelation(callerChatSessionId, requestedSessionId, (sessionId) =>
-      runtime.agentChatService?.getChatParentSessionId?.(sessionId)
-        ?? runtime.sessionService.get(sessionId)?.orchestrationParentSessionId
-        ?? null) === "descendant";
+      directParentSessionId(runtime, sessionId)) === "descendant";
   const requestedDescendantAsk = action === "clearAsk" && requestedDescendant();
   // The CTO (or a scout) continues a usage-limited chat it started, from its
   // shell, as its own `runMachineAction` already can: only its descendants.
   const requestedCtoChildUsageLimit = options.callerIsCtoThread === true
     && CTO_CHILD_USAGE_LIMIT_ACTIONS.has(action)
     && requestedDescendant();
+  // The CTO (or a scout) stops a chat it started from reporting back
+  // (`daex chat demote <child>`); its `runMachineAction` may also turn reports
+  // back on. Only a chat whose parent is the caller itself, and only "peer".
+  const requestedCtoChildDemote = options.callerIsCtoThread === true
+    && action === "setSpawnKind"
+    && chatArgs.spawnKind === "peer"
+    && requestedSessionId != null
+    && callerChatSessionId != null
+    && directParentSessionId(runtime, requestedSessionId) === callerChatSessionId;
   if (
     !callerChatSessionId
     || (
@@ -4939,11 +5028,13 @@ function scopeChatAdeActionArgs(
       && !requestedOwnedTerminal
       && !requestedDescendantAsk
       && !requestedCtoChildUsageLimit
+      && !requestedCtoChildDemote
     )
   ) {
     chatAccessDenied(method, { callerChatSessionId, requestedSessionId });
   }
   if (!requestedSessionId) scopedArgs.sessionId = callerChatSessionId;
+  if (requestedCtoChildDemote) scopedArgs.actingAgentSessionId = callerChatSessionId;
   return scopedArgs;
 }
 
@@ -7243,6 +7334,7 @@ async function runTool(args: {
     return await new Promise<{ stdout: string; stderr: string }>((resolve, reject) => {
       const child = spawn(command, commandArgs, {
         cwd: runtime.projectRoot,
+        detached: process.platform !== "win32",
         windowsHide: true,
         stdio: ["ignore", "pipe", "pipe"],
         // `open -a` hands this environment to the app it starts.
@@ -7262,7 +7354,7 @@ async function runTool(args: {
       };
       const timer = setTimeout(() => {
         try {
-          child.kill("SIGKILL");
+          terminateProcessTree(child, "SIGKILL");
         } catch {
           // ignore
         }
@@ -7761,7 +7853,8 @@ async function runTool(args: {
     ) {
       // Deleting a simulator is the user's call, made from the device picker.
       scopeAccessDenied(
-        `${domain}.${action} is limited to user clients${androidUserOnlyReason(domain, action)}`,
+        `${domain}.${action} is limited to user clients${androidUserOnlyReason(domain, action)}`
+          + (domain === "project_secret" && action === "get" ? ". Agents use it by name: daex secrets exec --env NAME -- <cmd>" : ""),
         `run_ade_action:${domain}.${action}`,
       );
     }
@@ -7946,10 +8039,18 @@ async function runTool(args: {
         ?? asOptionalTrimmedString(trustedChatSessionId)
         ?? null;
       const viaAdeMcp = isVerifiedAdeMcpWriteRun(session, callerCtx);
+      const viaCli = canStampViaCli({
+        callerIsPerson,
+        chatSessionId: stampedChatSessionId,
+        viaAdeMcp,
+        userClient: isUserClientSession(session),
+        remoteMcpConnectionId: session.identity.remoteMcpConnectionId,
+      });
       scopedObjectArgs = stampCloudApprovalArgs(rawObjectArgs, {
         callerIsPerson,
         chatSessionId: stampedChatSessionId,
         viaAdeMcp,
+        viaCli,
       });
     }
     if ((domain === "settings" && (action === "set" || action === "reset")) || (domain === "lane" && action === "deleteTemplate")) {
@@ -8235,7 +8336,7 @@ async function runTool(args: {
           kind: "auto",
         };
       } else {
-        const callerIsCtoThread = CTO_CHILD_USAGE_LIMIT_ACTIONS.has(action)
+        const callerIsCtoThread = CTO_TRUSTED_CHILD_ACTIONS.has(action)
           && callerSessionId != null
           && await chatIsTrustedCtoThread(runtime, callerSessionId);
         scopedObjectArgs = scopeChatAdeActionArgs(
@@ -8686,6 +8787,19 @@ async function runTool(args: {
       const { connectionSignal: _callerSupplied, ...leaseArgs } = scopedObjectArgs;
       scopedObjectArgs = session.connectionSignal ? { ...leaseArgs, connectionSignal: session.connectionSignal } : leaseArgs;
     }
+    if ((domain === "ios_simulator" || domain === "android_emulator") && action === "screenshot" && !argsList && !hasScalarArg) {
+      // Scratch vs Proof: `screenshot --out <path>` without `--caption` (and
+      // without explicit `proof: true`) writes a scratch file instead of
+      // auto-filing a generic proof row. With `--caption` it files proof cleanly.
+      const hasOutPath = Boolean(
+        asOptionalTrimmedString(scopedObjectArgs.outPath)
+        || asOptionalTrimmedString(scopedObjectArgs.copyToCallerPath),
+      );
+      const hasCaption = Boolean(asOptionalTrimmedString(scopedObjectArgs.caption));
+      if (hasOutPath && !hasCaption && scopedObjectArgs.proof !== true && scopedObjectArgs.proof !== false) {
+        scopedObjectArgs = { ...scopedObjectArgs, proof: false };
+      }
+    }
     // Who makes a lane is the runtime's to say (`callerLaneCreator`); a value
     // the caller sent is replaced across every argument envelope (object args,
     // scalar `arg` object, or positional `argsList[0]`).
@@ -8856,17 +8970,22 @@ async function runTool(args: {
     }
     try {
       if (!scopedResultHandled) {
-        // Keep in step with `firstDispatchedAdeActionArg`, which guards read.
-        if (dispatchArgsList) {
-          result = await (callable as (...params: unknown[]) => Promise<unknown>).apply(service, dispatchArgsList);
-        } else if (hasScalarArg) {
-          result = await (callable as (arg: unknown) => Promise<unknown>).call(service, dispatchScalarArg);
-        } else {
-          result = await (callable as (args?: Record<string, unknown>) => Promise<unknown>).call(
+        const invokeAction = async (): Promise<unknown> => {
+          // Keep in step with `firstDispatchedAdeActionArg`, which guards read.
+          if (dispatchArgsList) {
+            return await (callable as (...params: unknown[]) => Promise<unknown>).apply(service, dispatchArgsList);
+          }
+          if (hasScalarArg) {
+            return await (callable as (arg: unknown) => Promise<unknown>).call(service, dispatchScalarArg);
+          }
+          return await (callable as (args?: Record<string, unknown>) => Promise<unknown>).call(
             service,
             Object.keys(scopedObjectArgs).length > 0 ? scopedObjectArgs : undefined,
           );
-        }
+        };
+        result = domain === "cloud"
+          ? await runWithExternalApprovalSignal(session.connectionSignal, invokeAction)
+          : await invokeAction();
       }
       if (
         laneCreateAdmission
@@ -9938,7 +10057,7 @@ async function runTool(args: {
     if (displayId) commandArgs.push(`-D${displayId}`);
     commandArgs.push(artifactPath);
     await runLocalCommand("screencapture", commandArgs);
-    await captureRegistryFor(runtime).remember(artifactPath, "ade-capture");
+    if (!proof) await captureRegistryFor(runtime).remember(artifactPath, "ade-capture");
     return await ingestLocalComputerUseArtifact({
       sessionState: session,
       toolName: name,
@@ -9975,7 +10094,7 @@ async function runTool(args: {
     const recordedFrom = new Date().toISOString();
     await runLocalCommand("screencapture", commandArgs, { timeoutMs: (durationSec + 30) * 1_000 });
     const recordedTo = new Date().toISOString();
-    await captureRegistryFor(runtime).remember(artifactPath, "ade-recorder");
+    if (!proof) await captureRegistryFor(runtime).remember(artifactPath, "ade-recorder");
     return await ingestLocalComputerUseArtifact({
       sessionState: session,
       toolName: name,
@@ -10323,7 +10442,7 @@ async function runTool(args: {
 
   if (name === "list_computer_use_artifacts") {
     const projectWideAuthorized = isProjectWideProofMaintenanceAuthorized(session);
-    const authorizedOwners = resolveAuthorizedProofOwners(runtime, session);
+    const authorizedOwners = resolveAuthorizedProofOwners(runtime, session, "read");
     const requestedOwnerKind = asOptionalTrimmedString(toolArgs.ownerKind) as ComputerUseArtifactOwner["kind"] | null;
     const requestedOwnerId = asOptionalTrimmedString(toolArgs.ownerId);
     if (!projectWideAuthorized && !authorizedOwners.length) {
@@ -10433,7 +10552,7 @@ async function runTool(args: {
     const window = proofReviewWindow(toolArgs);
     // The same owner rule as listing: a caller reviews only proof it can see.
     const projectWide = isProjectWideProofMaintenanceAuthorized(session);
-    const owners = resolveAuthorizedProofOwners(runtime, session);
+    const owners = resolveAuthorizedProofOwners(runtime, session, "read");
     if (!projectWide && !owners.length) {
       throw new JsonRpcError(JsonRpcErrorCode.methodNotFound, "Proof review requires an authenticated owner scope.");
     }
@@ -10557,9 +10676,9 @@ async function runTool(args: {
     if (!ids.length || !prUrl) {
       throw new JsonRpcError(JsonRpcErrorCode.invalidParams, "Provide artifactIds and prUrl.");
     }
-    // The same owner rule as deletion: a caller links only its own proof.
+    // A coordinator may publish the same proof it can review.
     if (!isProjectWideProofMaintenanceAuthorized(session)) {
-      const authorizedOwners = resolveAuthorizedProofOwners(runtime, session);
+      const authorizedOwners = resolveAuthorizedProofOwners(runtime, session, "read");
       if (!authorizedOwners.length) {
         throw new JsonRpcError(JsonRpcErrorCode.methodNotFound, "Linking proof to a PR requires an authenticated owner scope.");
       }
@@ -11778,7 +11897,8 @@ export function createAdeRpcRequestHandler(args: {
         noteFileWatchAction(actionName, actionArgs, result);
         noteCuaCall?.({ result });
         return result;
-      } catch (error) {
+      } catch (caught) {
+        const error = scopedProofDuplicate(runtime, session, caught);
         noteCuaCall?.({ error });
         const rawMessage = error instanceof Error ? error.message : String(error);
         // undici's bare `fetch failed` keeps its reason only in the cause
@@ -11818,6 +11938,21 @@ export function createAdeRpcRequestHandler(args: {
         // the error it rebuilds has no stack of the brain's. Additive; older
         // callers ignore it.
         const frames = !expected && !movedAway && !(error instanceof JsonRpcError) ? brainStackFrames(error) : [];
+        const isDuplicateProof = error instanceof ProofDuplicateError
+          || (adeCode === PROOF_DUPLICATE_CODE && isRecord(error));
+        const duplicateExistingId = isDuplicateProof
+          ? (error instanceof ProofDuplicateError
+            ? error.existingArtifactId
+            : asOptionalTrimmedString((error as { existingArtifactId?: unknown }).existingArtifactId)
+              ?? (isRecord((error as { existing?: unknown }).existing)
+                ? asOptionalTrimmedString(((error as { existing?: Record<string, unknown> }).existing)?.artifactId)
+                : null))
+          : null;
+        const duplicateCite = isDuplicateProof
+          ? (error instanceof ProofDuplicateError
+            ? error.cite
+            : asOptionalTrimmedString((error as { cite?: unknown }).cite))
+          : null;
         return {
           ok: false,
           error: {
@@ -11831,6 +11966,10 @@ export function createAdeRpcRequestHandler(args: {
               sessionId: error.sessionId,
               destinationSessionId: error.targetSessionId,
               targetMachineName: error.targetMachineName,
+            } : {}),
+            ...(isDuplicateProof ? {
+              existingArtifactId: duplicateExistingId,
+              cite: duplicateCite,
             } : {}),
             ...(error instanceof JsonRpcError && error.data !== undefined
               ? { data: error.data }

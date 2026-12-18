@@ -172,4 +172,35 @@ describe("check-test-hygiene", () => {
     });
     assert.equal(regressed.grown.length, 2);
   });
+
+  it("flags new tsx tests, splinter files, kitchen-sink files, and Swift UI/sleep bloat", () => {
+    const splinterTsx = `
+      it("one", () => expect(1).toBe(1));
+      it("two", () => expect(2).toBe(2));
+    `;
+    assert.deepEqual(analyzeTestSource(splinterTsx, "apps/desktop/src/Foo.test.tsx"), {
+      "no-tsx-test-file": 1,
+      "no-splinter-test-file": 1,
+    });
+
+    const kitchenSink = `${"it(\"case\", () => expect(1).toBe(1));\n".repeat(1600)}`;
+    assert.deepEqual(analyzeTestSource(kitchenSink, "apps/desktop/src/Big.test.ts"), {
+      "no-kitchen-sink-test": 1,
+    });
+
+    const swiftBloat = `
+      import SwiftUI
+      final class FooTests: XCTestCase {
+        func testOne() async throws {
+          try XCTSkipUnless(false, "dormant")
+          let _ = UIHostingController(rootView: EmptyView())
+          try await Task.sleep(nanoseconds: 1)
+        }
+      }
+    `;
+    assert.deepEqual(analyzeTestSource(swiftBloat, "apps/ios/ADETests/FooTests.swift"), {
+      "no-ios-ui-or-sleep-test": 3,
+      "no-splinter-test-file": 1,
+    });
+  });
 });

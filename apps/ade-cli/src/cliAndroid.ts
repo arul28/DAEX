@@ -126,20 +126,29 @@ export const ANDROID_VALUE_FLAGS: readonly string[] = [
   "--lines",
   "--longitude",
   "--max-seconds",
+  "--max-steps",
   "--method",
   "--module",
   "--name",
   "--out",
   "--package",
+  "--points",
+  "--poll-ms",
   "--profile",
+  "--quiet-ms",
   "--ref",
+  "--require-settled-ms",
   "--role",
   "--show-taps",
   "--since",
-  // `--text <value>` (an element's text). A bare `--text` is the output mode,
-  // and the global parser keeps it out of the command's args.
+  "--steps",
+  // `--text <value>` (and `--text-match <value>` alias) for an element's text.
+  // A bare `--text` is the output mode, and the global parser keeps it out of
+  // the command's args.
   "--text",
+  "--text-match",
   "--text-size",
+  "--timeout",
   "--timeout-ms",
   "--token",
   "--ttl",
@@ -182,8 +191,8 @@ const ANDROID_VERB_VALUE_CARRIER_FLAGS = new Map<string, ValueCarrierFlags>([
   ["key", ANDROID_KEY_VALUE_CARRIER_FLAGS],
 ]);
 
-/** The element query flags, `ade apple`'s (`--text` is the element's text). */
-const ANDROID_QUERY_FLAGS = ["--ref", "--identifier", "--label", "--text", "--role", "--index"] as const;
+/** The element query flags, `ade apple`'s (`--text` / `--text-match` is the element's text). */
+const ANDROID_QUERY_FLAGS = ["--ref", "--identifier", "--label", "--text", "--text-match", "--role", "--index"] as const;
 const ANDROID_INSTALL_FLAGS = ["--apk", "--gradle", "--module", "--variant"] as const;
 /** Launch arguments and intent extras, on `launch` and `relaunch`; `-- <words>` too. */
 const ANDROID_LAUNCH_EXTRA_FLAGS = ["--extra", "--extra-string", "--launch-arg"] as const;
@@ -211,9 +220,10 @@ const ANDROID_VERB_FLAGS: Readonly<Record<string, readonly string[]>> = {
   screenshot: ["--out", "--caption", "--no-proof"],
   tap: ["--x", "--y"],
   swipe: ["--duration-ms"],
+  "touch-path": ["--points", "--duration-ms"],
   button: ["--name"],
   rotate: [],
-  type: ["--value", "--submit"],
+  type: ["--value", "--submit", "--allow-unfocused"],
   // Parity: one key with modifiers held (`key a --ctrl`, or `key ctrl+a`).
   key: ANDROID_KEY_MODIFIER_FLAGS.flatMap(([, names]) => names),
   // `ade apple render`'s spellings, so one render verb reads the same on both.
@@ -237,10 +247,12 @@ const ANDROID_VERB_FLAGS: Readonly<Record<string, readonly string[]>> = {
   scroll: ["--direction", "--amount", "--anchor-x", "--anchor-y"],
   do: ["--max-steps", "--no-replay"],
   batch: ["--steps"],
-  snapshot: ["--fresh", "--diff"],
+  snapshot: ["--fresh", "--diff", "--no-screenshot", "--screenshot", "--include-screenshot"],
+  settle: ["--quiet-ms", "--require-settled-ms", "--timeout-ms", "--timeout", "--poll-ms"],
   "find-element": [...ANDROID_QUERY_FLAGS],
   "tap-element": [...ANDROID_QUERY_FLAGS, "--hold-ms"],
   "fill-element": [...ANDROID_QUERY_FLAGS, "--value", "--no-focus"],
+  "scroll-to": [...ANDROID_QUERY_FLAGS, "--direction", "--max-scrolls", "--max-steps"],
   "wait-for-element": [...ANDROID_QUERY_FLAGS, "--timeout-ms", "--gone"],
   "assert-visible": [...ANDROID_QUERY_FLAGS],
   log: ["--package", "--level", "--since", "--lines"],
@@ -295,8 +307,8 @@ export const ANDROID_VERBS: ReadonlySet<string> = new Set([
  * start an automatic recording. A recording that runs still shows it.
  */
 const ANDROID_NO_RECORD_VERBS: ReadonlySet<string> = new Set([
-  "tap", "swipe", "button", "type", "key", "open-url", "long-press", "drag", "scroll", "tap-element", "fill-element",
-  "select",
+  "tap", "swipe", "touch-path", "button", "type", "key", "open-url", "long-press", "drag", "scroll", "tap-element", "fill-element",
+  "scroll-to", "select", "batch", "do",
 ]);
 
 /** `ade apple`'s button names (hyphens), each to the service's key. */
@@ -531,6 +543,14 @@ export function onAndroidDevice(plan: CliPlan & { kind: "execute" }, verb: strin
 }
 
 export function buildAndroidPlan(args: string[], options: { remote?: boolean } = {}): CliPlan {
+  // Normalize `--text-match` alias to `--text` (before `--`) so every query
+  // parser accepts both `daex apple`'s `--text-match` and `--text`.
+  for (let i = 0; i < args.length; i += 1) {
+    const token = args[i]!;
+    if (token === "--") break;
+    if (token === "--text-match") args[i] = "--text";
+    else if (token.startsWith("--text-match=")) args[i] = `--text=${token.slice("--text-match=".length)}`;
+  }
   const typedSub = firstStandalonePositional(args, ANDROID_VALUE_CARRIER_FLAGS) ?? "status";
   const sub = ownEntry(ANDROID_VERB_ALIASES, typedSub) ?? typedSub;
   // `launch … -- <am words>`: everything after `--` is the launch's, as `ade apple launch -- <args>`.
@@ -591,11 +611,11 @@ export function buildAndroidPlan(args: string[], options: { remote?: boolean } =
 
   if (sub === "do") return {
     kind: "execute", label: "android do", exitCodeFromResult: batchExitCode,
-    steps: [actionStep("result", ANDROID_EMULATOR_DOMAIN, "do", { ...laneClaim(), ...readCuaGoal(args) }, callerRootArgs)],
+    steps: [actionStep("result", ANDROID_EMULATOR_DOMAIN, "do", { ...laneClaim(), ...readCuaGoal(args), ...(noRecord ? { noRecord: true } : {}) }, callerRootArgs)],
   };
   if (sub === "batch") return {
     kind: "execute", label: "android batch", exitCodeFromResult: batchExitCode,
-    steps: [actionStep("result", ANDROID_EMULATOR_DOMAIN, "batch", { ...laneClaim(), steps: readCuaSteps(args) }, callerRootArgs)],
+    steps: [actionStep("result", ANDROID_EMULATOR_DOMAIN, "batch", { ...laneClaim(), steps: readCuaSteps(args), ...(noRecord ? { noRecord: true } : {}) }, callerRootArgs)],
   };
   if (sub === "status")
     return androidAction("android status", "getStatus", laneClaim(), "android-status");
@@ -774,10 +794,16 @@ export function buildAndroidPlan(args: string[], options: { remote?: boolean } =
   if (sub === "type") {
     // `--submit` presses Enter after the text (`ade apple type --submit`); with no text, Enter alone.
     const submit = readFlag(args, ["--submit"]);
+    const allowUnfocused = readFlag(args, ["--allow-unfocused"]);
     const raw = readValue(args, ["--value"]) ?? positionals()[0] ?? null;
     // Typed exactly as given: a leading or trailing space is part of the text.
     const text = submit && (raw == null || raw === "") ? "" : requireTypedText(raw, "text");
-    return androidAction("android type", "sendText", { ...laneClaim(), text, ...(submit ? { submit: true } : {}) }, "android-action", {
+    return androidAction("android type", "sendText", {
+      ...laneClaim(),
+      text,
+      ...(submit ? { submit: true } : {}),
+      ...(allowUnfocused ? { allowUnfocused: true } : {}),
+    }, "android-action", {
       shapeResult: withAsked({ ...laneClaim(), action: "type", characters: text.length, ...(submit ? { submit: true } : {}) }),
     });
   }

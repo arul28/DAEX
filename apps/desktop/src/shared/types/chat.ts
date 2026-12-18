@@ -904,6 +904,25 @@ export type AgentChatNoticeDetailSection = {
  * structured numbers ride beside it, where a decoder that does not know the
  * field simply ignores it.
  */
+export type AgentChatVoiceLookup = {
+  id: string;
+  tool: string;
+  /** Short human label, e.g. `git log (today)` or `iOS Simulator`. */
+  label: string;
+  /** Crisp one-line result, e.g. `3 commits`. */
+  detail?: string;
+  ok: boolean;
+  durationMs?: number;
+};
+
+export type AgentChatVoiceEndReason =
+  | "user"
+  | "voice"
+  | "idle_timeout"
+  | "ceiling_timeout"
+  | "system_sleep"
+  | "error";
+
 export type AgentChatVoiceSession = {
   durationMs: number;
   /** Spoken turns the user took. */
@@ -914,6 +933,14 @@ export type AgentChatVoiceSession = {
   endedByVoice: boolean;
   /** Why the call ended, when it was not the user ending it. */
   error?: string | null;
+  /** Which voice engine carried the call (`daex` = Gemini Live 1, `codex` = Codex realtime). */
+  engine?: "daex" | "codex";
+  /** Present when the call fell back from the user's preferred engine. */
+  fallbackFrom?: "daex" | "codex" | null;
+  /** Structured end reason for crisp summary text (e.g. `Ended after 30s idle`). */
+  endReason?: AgentChatVoiceEndReason | null;
+  /** Quick lookups and surface looks Voice ran during the call without cluttering the thread. */
+  lookups?: AgentChatVoiceLookup[];
   transcript: Array<{ role: "user" | "assistant"; text: string }>;
 };
 
@@ -5609,18 +5636,25 @@ export type AgentChatHandoffArgs = {
   targetModelId: ModelId;
   mode?: "brief" | "fork";
   /**
-   * Lane for the new chat. Brief handoffs may target any lane in the same
-   * project (the renderer creates a new lane first when the user picks
-   * "new lane"). Fork handoffs must stay in the source lane because provider
-   * transcripts are keyed to the lane worktree; a differing value is rejected.
+   * Lane for the new chat. Both brief and fork handoffs may target any active
+   * lane in the same project (the renderer creates a new lane first when the
+   * user picks "new lane"). Forking into a different lane replays the kept
+   * transcript onto a fresh provider thread rooted in that lane's worktree.
    */
   targetLaneId?: string | null;
+  /**
+   * Set when the caller just made `targetLaneId` for this handoff, with a
+   * placeholder name and temporary branch. A fork with no `handoffNote` then
+   * renames that lane once from the new chat's first message, unless a person
+   * renamed it first (`expectedName` is the placeholder it checks against).
+   */
+  autoNamedTargetLane?: { expectedName: string; temporaryBranch: string } | null;
   /** Optional user-authored note appended to the handoff prompt. Blank notes are ignored. */
   handoffNote?: string | null;
   /**
-   * Fork only: keep the conversation through this finished turn and drop the
-   * later ones ("Fork from here"). Omitted, or the latest turn, forks the
-   * whole chat.
+   * Keep the conversation through this finished turn and drop later turns
+   * ("Fork from here"). Applies to both fork and brief handoffs of chats (not
+   * CLI sessions). Omitted, or the latest turn, uses the whole chat.
    */
   throughTurnId?: string | null;
   /** Who made the call; see `AgentChatRuntimeActor`. Absent means a person. */
@@ -5671,6 +5705,13 @@ export type AgentChatHandoffResult = {
    * id, so the brief carries the terminal's last output instead.
    */
   cliContextSource?: "provider_transcript" | "terminal_output";
+  /**
+   * Task seed derived strictly from the handoff's kept scope (pre-cutoff
+   * brief/transcript plus any handoff note), used by callers that auto-created
+   * a new lane to run background AI lane naming without leaking post-cutoff
+   * source turns.
+   */
+  laneNamingPrompt?: string;
 };
 
 /**
@@ -6644,6 +6685,8 @@ export type AgentChatSuggestLaneNameArgs = {
   attachments?: AgentChatFileRef[];
   /** Values typed for the branch pattern's custom variables; the AI never overwrites them. */
   branchVars?: Record<string, string> | null;
+  /** Existing lane names (e.g. the source lane on a handoff/fork) the new lane must not copy. */
+  avoidLaneNames?: string[];
 };
 
 export type AutoLaneIdentitySuggestion = {
@@ -8080,6 +8123,178 @@ export type AgentChatCodexRealtimeState = {
   error: string | null;
 };
 
+/** Safe, reversible UI navigation directives Gemini Voice may return to the Desktop renderer. */
+export type VoiceUiAction =
+  | { kind: "open_file"; path: string; line?: number }
+  | { kind: "open_diff"; path?: string }
+  | { kind: "open_pr"; prNumber?: number }
+  | { kind: "open_url"; url: string }
+  | { kind: "open_panel"; panel: "browser" | "app_control" | "ios" | "android" | "files" | "git" }
+  | { kind: "switch_lane"; laneId: string };
+
+export type VoiceSurfaceKind = "browser" | "app_control" | "ios" | "android";
+
+export type GeminiVoiceToolDeclaration =
+  | { type: "google_search" }
+  | {
+    type: "function";
+    name: string;
+    description: string;
+    parameters: Record<string, unknown>;
+  };
+
+export type AgentChatGeminiVoiceStartArgs = {
+  sessionId: string;
+  preferences?: CodexVoicePreferences | null;
+  fallbackFrom?: "daex" | "codex" | null;
+  /** Open inspectable surfaces reported by the renderer for this lane. */
+  openSurfaces?: VoiceSurfaceKind[];
+};
+
+export type AgentChatGeminiVoiceStartResult = {
+  token: string;
+  systemInstruction: string;
+  tools: GeminiVoiceToolDeclaration[];
+  voice: string;
+  language: string;
+  isScout: boolean;
+  working: boolean;
+};
+
+export type AgentChatGeminiVoiceToolArgs = {
+  sessionId: string;
+  token: string;
+  callId: string;
+  name: string;
+  arguments?: Record<string, unknown>;
+};
+
+export type AgentChatGeminiVoiceToolResult = {
+  ok: boolean;
+  /** Structured result sent back to Gemini in `function_result`. */
+  result: Record<string, unknown>;
+  /** Crisp one-line lookup metadata for Bar D and the end-of-call card. */
+  lookup: AgentChatVoiceLookup;
+  /** Optional safe UI navigation action for the Desktop renderer. */
+  uiAction?: VoiceUiAction;
+  /** Optional image frame (JPEG ≤44 KiB or PNG/data URL compressed in the renderer before DataChannel send). */
+  videoFrame?: { mimeType: "image/jpeg" | "image/png"; dataBase64: string; surfaceLabel: string };
+  /** True when the tool asked the call to end (e.g. `end_call`). */
+  shouldEndCall?: boolean;
+  /** True when this tool call handed work to the backing chat (`send_to_chat`). */
+  followedTurnStarted?: boolean;
+};
+
+export type AgentChatGeminiVoiceTranscriptLine = {
+  /** Monotonic per-call sequence number for idempotent sync/stop retries. */
+  seq?: number;
+  role: "user" | "assistant";
+  text: string;
+};
+
+export type AgentChatGeminiVoiceSyncArgs = {
+  sessionId: string;
+  token: string;
+  /** Newly finalized transcript lines from the WebRTC DataChannel to persist in the call record. */
+  transcriptLines?: AgentChatGeminiVoiceTranscriptLine[];
+  /** Highest outbound input sequence accepted by the renderer's active transport. */
+  ackOutboundSeq?: number;
+  /** True when user spoke since last sync (resets narration barge-in timer). */
+  userSpokeText?: string;
+  /** True when model spoke audio since last sync. */
+  modelSpoke?: boolean;
+};
+
+export type AgentChatGeminiVoiceOutboundInput = {
+  /** Monotonic per-call sequence number retained until acknowledged by the renderer. */
+  seq?: number;
+  mode: "queue" | "silent";
+  text: string;
+};
+
+export type AgentChatGeminiVoiceSyncResult = {
+  status: "live" | "ended";
+  working: boolean;
+  /** True ONLY while following a turn requested during this call (pauses 30s idle timer). */
+  followingCallTurn: boolean;
+  handoffs: number;
+  pendingInputs: AgentChatGeminiVoiceOutboundInput[];
+  error: string | null;
+};
+
+export type AgentChatGeminiVoiceStopArgs = {
+  sessionId: string;
+  token?: string;
+  endReason?: AgentChatVoiceEndReason;
+  error?: string | null;
+  transcriptLines?: AgentChatGeminiVoiceTranscriptLine[];
+};
+
+export type DaexVoiceStatusResult = {
+  signedIn: boolean;
+  eligible: boolean;
+  planId: "free" | "plus" | "pro" | "max";
+  configured: boolean;
+  capped: boolean;
+  hasByoKey: boolean;
+  byoKeyHint: string | null;
+  model: string;
+};
+
+export type DaexVoiceMintSessionArgs = {
+  systemInstruction: string;
+  tools: GeminiVoiceToolDeclaration[];
+  voice: string;
+  language?: string;
+  provider?: string;
+  sessionId?: string;
+};
+
+export type DaexVoiceMintSessionResult =
+  | {
+    ok: true;
+    interactionId: string;
+    authToken: string;
+    expiresAt: string;
+    source: "daex" | "byo";
+    planId?: "free" | "plus" | "pro" | "max";
+    model: string;
+  }
+  | {
+    ok: false;
+    code: "requires_paid_plan" | "safety_cap" | "not_configured" | "signed_out" | "upstream_failed" | "bad_request";
+    message: string;
+    planId?: "free" | "plus" | "pro" | "max";
+  };
+
+export type DaexVoiceUsageReportArgs = {
+  source: "daex" | "byo";
+  engine: "daex" | "codex";
+  callId?: string;
+  interactionId?: string;
+  /** True when settling a pre-live aborted mint (releases spend reservation without emitting an ended-call analytics event). */
+  skipAnalytics?: boolean;
+  fallbackFrom?: "daex" | "codex" | null;
+  endReason?: AgentChatVoiceEndReason | null;
+  durationSeconds: number;
+  lookupCount: number;
+  handoffCount: number;
+  inputAudioTokens: number;
+  inputVideoTokens: number;
+  inputTextTokens: number;
+  cachedInputTokens: number;
+  outputAudioTokens: number;
+  outputTextTokens: number;
+  provider?: string;
+  sessionId?: string;
+};
+
+export type DaexVoiceSampleResult = {
+  audioBase64: string;
+  mimeType: string;
+  voice: string;
+};
+
 export type AgentChatCodexSetGoalStatusArgs = {
   sessionId: string;
   status: Extract<CodexThreadGoalStatus, "active" | "paused" | "blocked" | "complete">;
@@ -8185,6 +8400,14 @@ export type AgentChatArchiveArgs = {
 export type AgentChatSetSpawnKindArgs = {
   sessionId: string;
   spawnKind: AgentChatSpawnKind;
+  /**
+   * The CTO or scout that started the chat, stopping its reports itself: set
+   * by the runtime or the CTO's tool after it proves it is the chat's parent.
+   * Equal to the chat's parent, a "peer" change is a release, not a takeover
+   * by the person, and a "subagent" change is refused on a chat the person
+   * took over. Any other actor is refused.
+   */
+  actingAgentSessionId?: string;
 };
 
 /**

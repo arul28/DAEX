@@ -903,6 +903,10 @@ export function createBotAgentChatApi(botId: BotId, home: BotChatHome): MachineB
       realtimeStart: (args) => callVoice("startCodexRealtime", args),
       realtimeState: (args) => callVoice("getCodexRealtimeState", args),
       realtimeStop: (args) => callVoice("stopCodexRealtime", args),
+      geminiStart: (args) => callVoice("startGeminiVoice", args),
+      geminiTool: (args) => callVoice("executeGeminiVoiceTool", args),
+      geminiSync: (args) => callVoice("syncGeminiVoiceState", args),
+      geminiStop: (args) => callVoice("stopGeminiVoice", args),
     },
     list: async () => (home.resting
       ? (home.restingSummary ? [home.restingSummary] : [])

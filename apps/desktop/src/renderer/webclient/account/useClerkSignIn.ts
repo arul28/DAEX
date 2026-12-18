@@ -46,11 +46,13 @@ export type ClerkSignInSetup = {
    * Where a sign-up this card makes comes from, sent to Clerk as
    * `unsafe_metadata` (`daex_signup_surface`, `daex_signup_source`,
    * `daex_signup_entry`). Only a
-   * suggestion: the account server's Clerk webhook keeps a value only when it
+   * suggestion (as is `daex_signup_code`): the account server's Clerk webhook keeps a value only when it
    * is on its own closed list (`signupOrigin` in signupAnalytics.ts).
    */
   signupOrigin?: {
     surface: "web_client" | "desktop" | "cli";
+    /** The promo code in this sign-up, read when the account is made (it can be typed until then); the account server checks it. */
+    promoCode?: () => string | null;
     source?: string | null;
     entry?: string | null;
     /** `campaign` and `utm_source` / `utm_medium` / `utm_campaign` slugs (`webSignupAttribution`). */
@@ -120,11 +122,13 @@ function emailCodeFactor(signIn: ClerkSignIn): string | null {
 }
 
 /** The sign-up's `unsafe_metadata` param (a JSON string, as clerk-js sends it), or nothing. */
-function signupMetadataParam(origin: ClerkSignInSetup["signupOrigin"]): { unsafe_metadata?: string } {
+function signupMetadataParam(origin: ClerkSignInSetup["signupOrigin"], promoCode: string | null): { unsafe_metadata?: string } {
   if (!origin) return {};
   return {
     unsafe_metadata: JSON.stringify({
       daex_signup_surface: origin.surface,
+      // Null, not left out: it also clears an earlier one.
+      daex_signup_code: promoCode,
       ...(origin.source ? { daex_signup_source: origin.source } : {}),
       ...(origin.entry ? { daex_signup_entry: origin.entry } : {}),
       ...(origin.attribution?.campaign ? { daex_signup_campaign: origin.attribution.campaign } : {}),
@@ -155,13 +159,20 @@ export function useClerkSignIn(setup: ClerkSignInSetup) {
   const setupRef = useRef(setup);
   setupRef.current = setup;
   const finishedRef = useRef(false);
+  /** The promo code the sign-up carries now. */
+  const signUpPromoRef = useRef<string | null>(null);
 
   /** A sign-up with where it came from; never lost to that metadata. */
   const createSignUp = useCallback(async (params: Record<string, string | boolean | undefined>) => {
-    const metadata = signupMetadataParam(setupRef.current.signupOrigin);
+    const origin = setupRef.current.signupOrigin;
+    const promoCode = origin?.promoCode?.() ?? null;
+    const metadata = signupMetadataParam(origin, promoCode);
+    signUpPromoRef.current = null;
     if (!metadata.unsafe_metadata) return await api.createSignUp(params);
     try {
-      return await api.createSignUp({ ...params, ...metadata });
+      const created = await api.createSignUp({ ...params, ...metadata });
+      signUpPromoRef.current = promoCode;
+      return created;
     } catch (cause) {
       if (!refusedMetadataParam(cause)) throw cause;
       return await api.createSignUp(params);
@@ -394,6 +405,18 @@ export function useClerkSignIn(setup: ClerkSignInSetup) {
       if (result.status === "complete" && result.createdSessionId) return finish(result.createdSessionId);
       if (result.status === "needs_second_factor") return handToHostedPage();
       throw new ClerkApiError({ code: "sign_in_incomplete", message: "Your account needs another step. Try Google, GitHub or Apple.", status: 0 });
+    }
+    // The code box stays open while the email is checked: the account gets the promo code it shows now, not the one it had then.
+    const origin = setupRef.current.signupOrigin;
+    const promoCode = origin?.promoCode?.() ?? null;
+    if (origin && promoCode !== signUpPromoRef.current) {
+      try {
+        await api.updateSignUp(step.attemptId, signupMetadataParam(origin, promoCode));
+        signUpPromoRef.current = promoCode;
+      } catch (cause) {
+        // Never worth the account: the sign-up goes on with what it has.
+        captureError(cause, { fingerprint: ["web", "clerk_sign_up_promo_update"], tags: { area: "web_sign_in" }, level: "warning", handled: true });
+      }
     }
     const result = await api.attemptSignUpEmailCode(step.attemptId, code);
     if (result.status === "complete" && result.createdSessionId) {

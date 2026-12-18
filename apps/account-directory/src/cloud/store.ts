@@ -1710,16 +1710,28 @@ export async function resolveAccountCreatedAt(
     reportCloudFailure(logScope.failureEvent, { message: error instanceof Error ? error.name : "unknown" }, logScope.fingerprint);
     return null;
   });
-  if (!facts) {
+  // An answer without the date is no date either: saving the fallback would pass an old account as new for good.
+  const createdAt = facts?.createdAt ?? null;
+  if (createdAt == null) {
     logCloud(logScope.fallbackEvent, { userId: account.user_id });
     if (clerkAccountCreatedRetryAt.size > 10_000) clerkAccountCreatedRetryAt.clear();
     clerkAccountCreatedRetryAt.set(account.user_id, now + CLERK_ACCOUNT_CREATED_RETRY_MS);
     return account.created_at;
   }
-  const createdAt = facts.createdAt ?? account.created_at;
   await env.DB.prepare("update cloud_accounts set account_created_at = ? where user_id = ?").bind(createdAt, account.user_id).run();
   account.account_created_at = createdAt;
   return createdAt;
+}
+
+/**
+ * The same date for a rule on the account's age, or null when Clerk can't be
+ * asked: the fallback can be today's date for an account years old, so a rule
+ * that only new accounts pass waits instead of taking it.
+ */
+export async function readableAccountCreatedAt(...args: Parameters<typeof resolveAccountCreatedAt>): Promise<number | null> {
+  const [env, account] = args;
+  const createdAt = await resolveAccountCreatedAt(...args);
+  return env.CLERK_SECRET_KEY?.trim() && account.account_created_at == null ? null : createdAt;
 }
 
 /** The hours past the plan's that extra hours bill: what earned hours don't cover. */

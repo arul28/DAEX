@@ -121,7 +121,7 @@ export async function runWithSecrets(input: {
   const cwd = resolved && isWindowsUncLikePath(resolved) && !isWindowsUncLikePath(requested) ? requested : resolved;
   if (!cwd) {
     // Where the caller ran it (ADE-BRAIN-92): the answer says where it works.
-    throw new AdeExpectedError("`ade secrets exec` runs only inside this project or one of its lanes.", "user");
+    throw new AdeExpectedError(`daex secrets exec runs only inside this project or one of its lanes. Set --cwd within one of these roots: ${input.allowedRoots.join(", ")}.`, "user");
   }
   if (!fs.statSync(cwd, { throwIfNoEntry: false })?.isDirectory()) {
     throw new AdeExpectedError(`The folder to run in no longer exists: ${cwd}`, "user");

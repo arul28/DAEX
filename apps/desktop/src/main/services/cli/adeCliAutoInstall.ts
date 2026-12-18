@@ -1,7 +1,9 @@
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import type { Logger } from "../logging/logger";
-import { pathsEqual } from "../shared/pathCompare";
+import { isPathInside, pathsEqual } from "../shared/pathCompare";
+import { defaultHomeSpellings } from "../../../shared/adeDirNames";
 import type { AdeCliAutoInstall, GlobalState } from "../state/globalState";
 import { runningAppImagePath } from "../native/runningAppImage";
 import type { createAdeCliService } from "./adeCliService";
@@ -64,6 +66,7 @@ type AdeCliAutoInstallArgs = {
    */
   repairRequestPath?: string;
   env?: NodeJS.ProcessEnv;
+  platform?: NodeJS.Platform;
   now?: () => Date;
 };
 
@@ -140,18 +143,76 @@ export async function runAdeCliAutoInstall(
   }
 }
 
+/**
+ * True when this launch is isolated (custom `ADE_HOME` / `DAEX_HOME`, test
+ * machine flag, or a macOS `.app` running from a scratch/temp location outside
+ * `/Applications` and `~/Applications`). Such launches must never overwrite
+ * the user's global `~/.local/bin/ade` or `~/.local/bin/daex` shims.
+ */
+function isIsolatedOrScratchLaunch(
+  env: NodeJS.ProcessEnv,
+  bundledBinDir: string | null | undefined,
+  platform: NodeJS.Platform = process.platform,
+): boolean {
+  if (env.ADE_DEV_TEST_MACHINE === "1" || env.DAEX_DEV_TEST_MACHINE === "1") return true;
+  const customHome = (env.ADE_HOME ?? env.DAEX_HOME ?? "").trim();
+  if (customHome) {
+    const channel = env.ADE_PACKAGE_CHANNEL?.trim().toLowerCase() || null;
+    const defaultSpellings = defaultHomeSpellings(channel, os.homedir());
+    const resolvedCustom = path.resolve(customHome);
+    if (!defaultSpellings.some((spelling) => pathsEqual(resolvedCustom, path.resolve(spelling), platform))) {
+      return true;
+    }
+  }
+  if (bundledBinDir) {
+    const normalized = path.resolve(bundledBinDir).replace(/\\/g, "/");
+    if (/(?:^|\/)(?:scratch|ade-test-home-[^/]+)(?:\/|$)/i.test(normalized)) {
+      return true;
+    }
+    if (platform === "darwin") {
+      const appMatch = /^(.*?\/[^/]+\.app)(?:\/|$)/i.exec(normalized);
+      if (appMatch) {
+        const appBundlePath = appMatch[1]!;
+        const systemApps = "/Applications";
+        const userApps = path.join(os.homedir(), "Applications");
+        if (!isPathInside(appBundlePath, systemApps, platform) && !isPathInside(appBundlePath, userApps, platform)) {
+          return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
+/** True when `filePath` exists and (if it is a symlink) resolves to an existing target. */
+function targetPathResolvesToLiveFile(filePath: string): boolean {
+  try {
+    return fs.existsSync(filePath);
+  } catch {
+    return false;
+  }
+}
+
 async function attemptAdeCliAutoInstall(
   args: AdeCliAutoInstallArgs,
 ): Promise<AdeCliAutoInstallOutcome> {
   const env = args.env ?? process.env;
+  const platform = args.platform ?? process.platform;
   if (env.ADE_DISABLE_CLI_AUTO_INSTALL === "1") return "disabled";
+  if (isIsolatedOrScratchLaunch(env, null, platform)) return "disabled";
 
   const repairRequested = args.repairRequestPath != null && fs.existsSync(args.repairRequestPath);
   const appImage = runningAppImagePath(env);
+  let cachedStatus: Awaited<ReturnType<AdeCliAutoInstallArgs["adeCli"]["getStatus"]>> | null = null;
+  const readStatus = async () => {
+    cachedStatus ??= await args.adeCli.getStatus();
+    return cachedStatus;
+  };
   let staleAppImageShim = false;
   let foreignChannelShim = false;
-  if (appImage != null || process.platform === "win32") {
-    const { terminalCommandPath, installTargetPath, bundledBinDir, installAvailable } = await args.adeCli.getStatus();
+  if (appImage != null || platform === "win32") {
+    const { terminalCommandPath, installTargetPath, bundledBinDir, installAvailable } = await readStatus();
+    if (isIsolatedOrScratchLaunch(env, bundledBinDir, platform)) return "disabled";
     if (appImage != null) {
       // Another `ade` first on PATH is the user's choice; installing would reorder it.
       staleAppImageShim = (terminalCommandPath == null || isSameFile(terminalCommandPath, installTargetPath))
@@ -165,8 +226,8 @@ async function attemptAdeCliAutoInstall(
   const repair = repairRequested || staleAppImageShim || foreignChannelShim;
   const state = args.readState();
   if (state.adeCliAutoInstall && !repair) {
-    await ensureDaexAlias(args, state.adeCliAutoInstall);
-    return "already-settled";
+    const aliasResult = await ensureDaexAlias(args, state.adeCliAutoInstall, readStatus);
+    return aliasResult === "disabled" ? "disabled" : "already-settled";
   }
 
   const settle = (marker: AdeCliAutoInstall): void => {
@@ -179,9 +240,19 @@ async function attemptAdeCliAutoInstall(
   };
   const completedAt = (args.now ?? (() => new Date()))().toISOString();
 
-  const status = await args.adeCli.getStatus();
+  const status = await readStatus();
+  if (isIsolatedOrScratchLaunch(env, status.bundledBinDir, platform)) {
+    args.logger.debug("ade_cli.auto_install_skipped", {
+      command: status.command,
+      reason: "isolated_or_scratch_bundle",
+      bundledBinDir: status.bundledBinDir,
+    });
+    return "disabled";
+  }
   // A half-written shim still resolves on PATH, so a repair skips this check.
-  if (status.terminalInstalled && !repair) {
+  // Also check `installTargetPath` directly: a GUI `.app` on macOS often lacks
+  // `~/.local/bin` on its inherited PATH even when a live shim is already there.
+  if ((status.terminalInstalled || targetPathResolvesToLiveFile(status.installTargetPath)) && !repair) {
     settle({ completedAt, outcome: "already-available", command: status.command });
     return "already-available";
   }
@@ -260,8 +331,12 @@ function isDaexOwnCommand(filePath: string): boolean {
  * runs at most once per app version (`daexAliasAttemptVersion`), so one that
  * fails or writes no `daex` waits for an update.
  */
-async function ensureDaexAlias(args: AdeCliAutoInstallArgs, marker: AdeCliAutoInstall): Promise<void> {
-  if (marker.daexAliasCheckedV2At) return;
+async function ensureDaexAlias(
+  args: AdeCliAutoInstallArgs,
+  marker: AdeCliAutoInstall,
+  readStatus?: () => Promise<Awaited<ReturnType<AdeCliAutoInstallArgs["adeCli"]["getStatus"]>>>,
+): Promise<"done" | "disabled"> {
+  if (marker.daexAliasCheckedV2At) return "done";
   const checkedAt = (args.now ?? (() => new Date()))().toISOString();
   const updateMarker = (fields: Partial<AdeCliAutoInstall>): void => {
     const current = args.readState();
@@ -269,21 +344,29 @@ async function ensureDaexAlias(args: AdeCliAutoInstallArgs, marker: AdeCliAutoIn
     args.writeState({ ...current, adeCliAutoInstall: { ...current.adeCliAutoInstall, ...fields } });
   };
   const markChecked = (): void => updateMarker({ daexAliasCheckedV2At: checkedAt });
-  const status = await args.adeCli.getStatus();
+  const status = await (readStatus ? readStatus() : args.adeCli.getStatus());
+  if (isIsolatedOrScratchLaunch(args.env ?? process.env, status.bundledBinDir, args.platform ?? process.platform)) {
+    args.logger.debug("ade_cli.auto_install_skipped", {
+      command: status.command,
+      reason: "isolated_or_scratch_bundle",
+      bundledBinDir: status.bundledBinDir,
+    });
+    return "disabled";
+  }
   const aliasPath = status.aliasInstallTargetPath;
   if (!status.aliasCommand || !aliasPath) {
     markChecked();
-    return;
+    return "done";
   }
   // A `daex` is there already (ours, or another install's that stays as it is),
   // or the `ade` there is not ours (Homebrew and install.sh add `daex` themselves).
   if (pathEntryExists(aliasPath) || !isDaexOwnCommand(status.installTargetPath)) {
     markChecked();
-    return;
+    return "done";
   }
   // This build cannot install: an update retries.
-  if (!status.installAvailable) return;
-  if (marker.daexAliasAttemptVersion === args.appVersion) return;
+  if (!status.installAvailable) return "done";
+  if (marker.daexAliasAttemptVersion === args.appVersion) return "done";
   // Files only: a folder the person took off PATH, leaving its `ade`, stays off.
   const result = await args.adeCli.installForUser({ keepPath: true });
   if (result.ok && pathEntryExists(aliasPath)) {
@@ -292,7 +375,7 @@ async function ensureDaexAlias(args: AdeCliAutoInstallArgs, marker: AdeCliAutoIn
       command: status.aliasCommand,
       aliasInstallTargetPath: aliasPath,
     });
-    return;
+    return "done";
   }
   updateMarker({ daexAliasAttemptVersion: args.appVersion });
   args.logger.warn("ade_cli.daex_alias_failed", {
@@ -301,4 +384,5 @@ async function ensureDaexAlias(args: AdeCliAutoInstallArgs, marker: AdeCliAutoIn
     appVersion: args.appVersion,
     message: result.ok ? "the installer ran but did not write the daex command" : result.message,
   });
+  return "done";
 }

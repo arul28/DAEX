@@ -11,6 +11,7 @@ import {
   removeTrashInBackground,
   sweepDeletingTrash,
 } from "../shared/deletingTrash";
+import { reapLaneFolderProcesses } from "../processes/laneFolderProcessReaper";
 import { BRAND } from "../../../shared/brand";
 
 /**
@@ -104,7 +105,16 @@ export function sweepLaneDeletingTrash(parentDir: string, logger: Logger): Promi
     // A folder Git still has metadata for was never pruned — its move back
     // failed, or Git kept a locked worktree. That checkout is not trash.
     keep: gitAdminDirStillExists,
-    removeInBackground: (trashPath) => removeLaneTrashInBackground(trashPath, logger),
+    removeInBackground: (trashPath) => {
+      void reapLaneFolderProcesses(trashPath, { logger })
+        .catch((error) => {
+          logger.warn("lane.delete.trash_process_reap_failed", {
+            trashPath,
+            error: error instanceof Error ? error.message : String(error),
+          });
+        })
+        .finally(() => removeLaneTrashInBackground(trashPath, logger));
+    },
   });
 }
 

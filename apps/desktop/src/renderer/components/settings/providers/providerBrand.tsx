@@ -9,7 +9,7 @@
  * text color, so it stays readable on light and dark themes alike.
  */
 import type { CSSProperties, ReactNode } from "react";
-import { Antigravity, Claude, Codex, Cursor, GithubCopilot, Grok, Kimi, Qwen } from "@lobehub/icons";
+import { Antigravity, Claude, Codex, Cursor, GithubCopilot, Grok, Kimi, Qwen } from "../../../lib/lobeIcons";
 import { DevinMark, MuseLogo } from "../../shared/ProviderLogos";
 import claudeArt from "./banners/claude-art.webp";
 import codexBanner from "./banners/codex.webp";

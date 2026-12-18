@@ -323,6 +323,8 @@ import { VoiceDictationButton } from "./VoiceDictationButton";
 import { DictationDune } from "../ui/dictation-dune";
 import { openChatInWork } from "../../lib/workSessionRequests";
 import { globalVoiceRecorder, useDictation, type DictationTarget } from "../../services/globalVoiceRecorder";
+import { isDaexVoiceReady, useDaexVoiceStatus } from "../../lib/daexVoiceStatusCache";
+import type { VoiceSurfaceKind } from "../../../shared/types";
 import { CodexVoiceBar, CodexVoiceButton, useCodexVoice } from "./CodexVoice";
 import { useProviderAuthStatus } from "../shared/ModelPicker/useProviderAuthStatus";
 import { ProviderLogo, DevinLogo } from "../shared/ProviderLogos";
@@ -333,7 +335,13 @@ import {
   providerChatAccent,
 } from "./chatSurfaceTheme";
 import { pendingInputHeaderLabel, providerDisplayLabel } from "../../../shared/pendingInputLabels";
-import { useAppStore, useRootAppStore } from "../../state/appStore";
+import {
+  laneWorkViewScopeKey,
+  projectStateKeyForBinding,
+  selectActiveProjectStateKey,
+  useAppStore,
+  useRootAppStore,
+} from "../../state/appStore";
 import { reasoningModelIdForLaunchTarget, resolveHarnessLaunchTarget } from "../settings/harnesses/harnessLaunchTarget";
 import { harnessBodyLabel, harnessEffortTiers, type HarnessPresetBody } from "../../../shared/harnessPresets";
 import type { ModelPickerSelection } from "../shared/ModelPicker/ModelPickerContent";
@@ -2583,6 +2591,7 @@ function AgentChatComposerImpl({
   annotationHandlers,
   composerMachineBinding = null,
   holdFilesOnDevice = false,
+  holdFilesMaxBytes,
   composerMachineLabel = null,
   scheduledSendContext = null,
   machineChipAction = null,
@@ -2890,6 +2899,8 @@ function AgentChatComposerImpl({
    * yet (a local project with no open tab).
    */
   holdFilesOnDevice?: boolean;
+  /** Override byte limit for held files when the destination accepts more than the 10 MB legacy RPC cap (e.g. DAEX Cloud's 25 MB limit). */
+  holdFilesMaxBytes?: number;
   /**
    * Where the chat runs when its binding cannot say yet: an ADE Cloud launch
    * still being set up runs on its new computer, not on the tab's machine.
@@ -3970,20 +3981,61 @@ function AgentChatComposerImpl({
   const chatRuntimePinKey = chatRuntimePin?.key ?? null;
   const voicePin = projectChatPane ? chatRuntimePin : chatPaneScope?.agentChat.codex.voiceSettingsPin;
   const codexAuth = useProviderAuthStatus({ runtimePin: voicePin, loadStatus: !!voicePin && codexVoicePreferences.enabled }).status.openai;
-  const codexVoiceOffered = Boolean(
+  const daexVoiceStatus = useDaexVoiceStatus(Boolean(sessionId && codexVoicePreferences.enabled && !isWebClientMode()));
+  const daexVoiceReady = isDaexVoiceReady(daexVoiceStatus);
+  const activeProjectStateKey = useAppStore(selectActiveProjectStateKey);
+  const voiceToolStateKey = projectStateKeyForBinding(chatRuntimePin, activeProjectStateKey) || activeProjectStateKey;
+  const voiceLaneScopeKey = laneWorkViewScopeKey(voiceToolStateKey, sessionLaneId);
+  const workSidebarAndroidOpen = useAppStore((s) => {
+    const view = (voiceLaneScopeKey ? s.laneWorkViewByScope?.[voiceLaneScopeKey] : undefined)
+      ?? (voiceToolStateKey ? s.workViewByProject?.[voiceToolStateKey] : undefined)
+      ?? (activeProjectStateKey ? s.workViewByProject?.[activeProjectStateKey] : undefined);
+    return view?.workSidebarTool === "android" || Boolean(view?.workSidebarOpenTools?.includes("android"));
+  });
+  const openVoiceSurfaces = useMemo<VoiceSurfaceKind[]>(() => {
+    const list: VoiceSurfaceKind[] = [];
+    if (appControlOpen) list.push("app_control");
+    if (iosSimulatorOpen) list.push("ios");
+    if (workSidebarAndroidOpen) list.push("android");
+    return list;
+  }, [appControlOpen, iosSimulatorOpen, workSidebarAndroidOpen]);
+  const voiceChatProvider = useMemo(
+    () => (resolveModelDescriptorWithRuntimeCatalog(modelId, modelCatalogScopeKey) ?? getModelById(modelId))?.family,
+    [modelCatalogScopeKey, modelId],
+  );
+  const voiceHostEligible = Boolean(
     sessionId
     && voicePin
     && (projectChatPane || (chatPaneScope?.kind === "bot" && !chatPaneScope.resting))
     && !isWebClientMode()
-    && codexVoicePreferences.enabled
-    && codexAuth === "ok"
     && !parallelChatMode
     && layoutVariant !== "grid-tile",
   );
+  const codexVoiceOffered = Boolean(
+    voiceHostEligible
+    && codexVoicePreferences.enabled
+    && (daexVoiceReady || codexAuth === "ok"),
+  );
   const codexVoice = useCodexVoice({
-    sessionId: codexVoiceOffered ? sessionId ?? null : null,
+    sessionId: voiceHostEligible ? sessionId ?? null : null,
+    laneId: sessionLaneId,
+    provider: voiceChatProvider,
     runtimePin: chatRuntimePin,
     preferences: codexVoicePreferences,
+    openSurfaces: openVoiceSurfaces,
+    onUiAction: (action) => {
+      if (action.kind === "open_panel") {
+        if (action.panel === "app_control" && onToggleAppControl) {
+          if (!appControlOpen) onToggleAppControl();
+          return true;
+        }
+        if (action.panel === "ios" && onToggleIosSimulator) {
+          if (!iosSimulatorOpen) onToggleIosSimulator();
+          return true;
+        }
+      }
+      return false;
+    },
     onError: setVoiceError,
   });
 
@@ -4729,7 +4781,7 @@ function AgentChatComposerImpl({
       // machine, and asking again mid-batch would only widen the window in
       // which half the files were staged under a different contract.
       // Held files go as bytes: no machine is asked how it stages.
-      const stagingMode = holdFilesOnDevice
+      const stagingMode = holdWritesOnDevice
         ? CONSERVATIVE_ATTACHMENT_STAGING_MODE
         : await readAttachmentStagingMode(attachmentApiPin, attachmentApi);
       for (const file of pickedFiles) {
@@ -4750,6 +4802,7 @@ function AgentChatComposerImpl({
           mode: stagingMode,
           sourcePath: window.ade?.project?.getDroppedPath?.(file) ?? null,
           requiresByteConversion: isHeicUpload,
+          ...(holdFilesOnDevice && holdFilesMaxBytes != null ? { holdMaxBytes: holdFilesMaxBytes } : {}),
         });
 
         const rejection = attachmentPlanRejection(
@@ -4985,7 +5038,8 @@ function AgentChatComposerImpl({
       // sleeping cloud computer or stalls for 30 s on a dropped link).
       let heldPath: string | null = null;
       if (holdWritesOnDevice) {
-        if (image.data.length > maxBase64EncodedLength(LEGACY_MAX_CHAT_ATTACHMENT_BYTES)) {
+        const heldByteCap = holdFilesOnDevice && holdFilesMaxBytes != null ? holdFilesMaxBytes : LEGACY_MAX_CHAT_ATTACHMENT_BYTES;
+        if (image.data.length > maxBase64EncodedLength(heldByteCap)) {
           throw new Error(holdFilesOnDevice
             ? "This image is too large to keep on this device until you send. Paste a smaller image."
             : "This image is too large to attach while the computer is asleep or offline. Wake it first or paste a smaller image.");
@@ -5020,7 +5074,10 @@ function AgentChatComposerImpl({
         return;
       }
       rememberPreviewUrl(tempPath, localPreview);
-      if (!heldPath) rememberAttachmentMachine(tempPath, attachmentApiPin);
+      if (!heldPath) {
+        rememberDraftAttachmentSource(tempPath, { kind: "bytes", data: image.data, filename });
+        rememberAttachmentMachine(tempPath, attachmentApiPin);
+      }
       onAddAttachment({ path: tempPath, type: inferAttachmentType(tempPath, image.mimeType) });
       queueAttachmentChip(tempPath, pendingChipPlacement);
       dropPendingImageAttachment(pendingImage.id);
@@ -9765,7 +9822,7 @@ function AgentChatComposerImpl({
       />
 
       {/* Codex voice: talk with this chat. */}
-      {codexVoiceOffered ? <CodexVoiceButton voice={codexVoice} /> : null}
+      {(codexVoiceOffered || codexVoice.phase !== "idle") ? <CodexVoiceButton voice={codexVoice} /> : null}
 
       {/* Voice dictation — paired just left of the send control. */}
       {voiceInputEnabled && !composerInputLocked && !parallelChatMode ? (
@@ -9774,7 +9831,7 @@ function AgentChatComposerImpl({
             forceEnabled
             content={{
               label: "Voice model not installed",
-              description: "Tap to download the on-device voice model in Settings → Chat.",
+              description: "Tap to download the on-device voice model in Settings → Voice.",
             }}
           >
             <button

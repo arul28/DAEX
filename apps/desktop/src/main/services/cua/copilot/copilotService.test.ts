@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -87,13 +87,17 @@ let holds: ToolHold[];
 let origin: SessionInputOrigin | null;
 let say: (chat: string, origin: SessionInputOrigin | null) => void;
 
+let lastTakeOverArgs: Record<string, unknown>[] = [];
+
 function build(overrides: { cloud?: boolean } = {}): CopilotService {
   return createCopilotService({
     holds: {
-      takeOver: ({ chatSessionId }) => {
+      takeOver: (input) => {
+        lastTakeOverArgs.push(input as unknown as Record<string, unknown>);
+        const { chatSessionId } = input;
         const open = holds.find((hold) => hold.chatSessionId === chatSessionId);
         if (open) return open;
-        const hold = { holdId: `h${holds.length}`, kind: "screen", chatSessionId, laneId: null, origin: "person" } as unknown as ToolHold;
+        const hold = { holdId: `h${holds.length}`, kind: "screen", chatSessionId, laneId: null, origin: "person", quiet: input.quiet } as unknown as ToolHold;
         holds.push(hold);
         return hold;
       },
@@ -121,6 +125,7 @@ function build(overrides: { cloud?: boolean } = {}): CopilotService {
 
 beforeEach(() => {
   holds = [];
+  lastTakeOverArgs.length = 0;
   origin = { clientId: "desk", local: true };
   service = build();
   for (const chat of [SCOUT, "scout-other"]) service.noteTurnStarted(chat);
@@ -166,6 +171,7 @@ describe("who may use the person's own screen", () => {
   it("stops the step in progress when the next message comes from a phone", async () => {
     const call = { chatSessionId: SCOUT };
     await service.start(call, { mode: "drive" });
+    native.control = { owner: "com.example.app", role: "AXTextField", label: "Note" };
     const steps = [service.input(call, { op: "type", text: "twelve chars" }), service.input(call, { op: "press", key: "tab" })];
     const refused = Promise.all(steps.map((step) => expect(step).rejects.toThrow("copilot_local_only")));
     while (native.posts.length < 4) await new Promise((resolve) => setImmediate(resolve));
@@ -309,6 +315,7 @@ describe("what screen control may do", () => {
 
   it("ends a step that takes too long, so a second try cannot mix with it", async () => {
     await service.start(call, { mode: "drive" });
+    native.control = { owner: "com.example.app", role: "AXTextField", label: "Note" };
     const ask = native.ask.bind(native);
     let late: Promise<unknown> = Promise.resolve();
     native.ask = async (command) => {
@@ -341,6 +348,7 @@ describe("what screen control may do", () => {
 
   it("gives the screen back when the person writes from this computer, and not from another one", async () => {
     await service.start(call, { mode: "drive" });
+    native.control = { owner: "com.example.app", role: "AXTextField", label: "Note" };
     await service.input(call, { op: "press", key: "tab" });
     // A look that waits behind this step must not see the screen after the stop.
     const step = service.input(call, { op: "type", text: "twelve chars" });
@@ -365,6 +373,160 @@ describe("what screen control may do", () => {
     expect(holds).toHaveLength(1);
     expect(service.status(call).active).toBe(false);
   });
+
+  it("refines drive risk, requires explicit Allow for unverified non-editable typing, and settles via reviewDecision", async () => {
+    const started = await service.start(call, { mode: "drive", targetContext: { app: "Notes", owner: "com.example.app", profile: "work" } });
+    expect(started.capabilities?.modes.background.windowControl).toBe(false);
+    expect(started.capabilities?.modes.drive.drag).toBe(true);
+    expect(started.targetContext).toMatchObject({ app: "Notes", owner: "com.example.app", profile: "work" });
+
+    // Non-editable target: typing MUST require explicit Allow (never auto-execute on countdown expiry).
+    native.control = { owner: "com.example.app", role: "AXButton", label: "Next" };
+    native.answer = "expired";
+    await expect(service.input(call, { op: "type", text: "hello" })).rejects.toThrow("copilot_cancelled");
+    expect(native.sent.filter((c) => c.type === "countdown").at(-1)).toMatchObject({ requireAllow: true });
+    expect(native.posts).toEqual([]);
+
+    // Explicit reviewDecision("allow") resolves a pending review without needing native click.
+    native.answer = null;
+    const pending = service.input(call, { op: "type", text: "ok" });
+    await vi.waitFor(() => expect(service.status(call).pendingReview).not.toBeNull());
+    expect(service.reviewDecision(call, { decision: "allow" })).toMatchObject({ decided: true, decision: "allow" });
+    await expect(pending).resolves.toMatchObject({ done: true, reviewed: true });
+
+    // Safe navigation shortcuts ([ , ] , r) and editable AXWebArea go through without review.
+    native.control = { owner: "com.example.app", role: "AXWebArea", editable: true, label: "Editor" };
+    for (const key of ["[", "]", "r"]) {
+      await expect(service.input(call, { op: "press", key, modifiers: ["cmd"] })).resolves.toMatchObject({ reviewed: false });
+    }
+    await expect(service.input(call, { op: "type", text: "draft" })).resolves.toMatchObject({ reviewed: false });
+
+    // Clean control.label is not poisoned by stray neighbor OCR in seenText.
+    await service.look(call, {});
+    native.control = { owner: "com.example.app", role: "AXButton", label: "Next" };
+    await expect(service.input(call, { op: "click", target: { text: "Next" } })).resolves.toMatchObject({ reviewed: false });
+
+    // Preserved targetContext rejects actions if another owner is focused.
+    const escalated = await service.start(call, { mode: "assist" });
+    expect(escalated.targetContext).toMatchObject({ app: "Notes", owner: "com.example.app", profile: "work" });
+    native.control = { owner: "com.example.other", role: "AXButton", label: "Next" };
+    await expect(service.input(call, { op: "press", key: "tab" })).rejects.toThrow("copilot_target_changed");
+  });
+
+  it("releases 30-min person holds cleanly on stop and turn-end without emitting screen cards, and handles URL/ambiguity/motion/bounds", async () => {
+    await service.start(call, { mode: "drive" });
+    // URL targets redirect clearly to `daex browser` instead of falling into Reflex.
+    await expect(service.window(call, { op: "open", app: "https://example.com" })).rejects.toThrow("daex browser");
+    await expect(service.do(call, { goal: "open github.com in Safari", maxSteps: 2 }, {})).rejects.toThrow("daex browser");
+
+    // Structured app_ambiguous surfaces candidate list.
+    const baseAsk = native.ask.bind(native);
+    native.ask = async (cmd) => {
+      if (cmd.type === "act" && cmd.op === "window") {
+        return { ok: false, code: "app_ambiguous", candidates: [{ name: "Chrome", bundleId: "com.google.Chrome" }, { name: "Chrome", bundleId: "com.google.Chrome.canary" }] };
+      }
+      return baseAsk(cmd);
+    };
+    await expect(service.window(call, { op: "focus", app: "Chrome" })).rejects.toThrow("copilot_app_ambiguous");
+    native.ask = baseAsk;
+
+    // Clamped annotate result & strokes + drag dispatch.
+    await service.look(call, {});
+    const edgeRing = await service.annotate(call, { kind: "ring", target: { x: 1, y: 1 }, width: 40, height: 20 });
+    expect(edgeRing).toMatchObject({ visible: true, clipped: true, state: "clipped" });
+    expect(edgeRing.rect!.x).toBeGreaterThanOrEqual(10);
+    const drawnStrokes = await service.annotate(call, { kind: "strokes", strokes: [[{ x: 10, y: 10 }, { x: 50, y: 50 }]] });
+    expect(drawnStrokes).toMatchObject({ visible: true, state: "visible" });
+    await expect(service.input(call, { op: "drag", points: [{ x: 10, y: 10 }, { x: 80, y: 80 }] })).resolves.toMatchObject({ op: "drag", done: true });
+
+    // Takeover sets `quiet: true` (no bogus "Open screen" card) and `stop` releases the hold.
+    native.control = { owner: "com.example.app", role: "AXTextField", label: "Note" };
+    const typing = service.input(call, { op: "type", text: "twelve chars" });
+    const rejected = expect(typing).rejects.toThrow("human_hold_active");
+    while (native.posts.length < 2) await new Promise((resolve) => setImmediate(resolve));
+    native.touch("mouse_move");
+    await vi.waitFor(() => expect(holds).toHaveLength(1));
+    await rejected;
+    expect(lastTakeOverArgs.at(-1)?.quiet).toBe(true);
+    service.stop(call, { person: true });
+    expect(holds).toHaveLength(0);
+  });
+
+  it("runs OCR at native resolution on ultrawide displays while keeping the 1568 model image and persisting look PNGs past stop", async () => {
+    let ultrawideNative!: FakeNative;
+    const ocrPaths: string[] = [];
+    const customService = createCopilotService({
+      holds: {
+        takeOver: () => ({ holdId: "h0", kind: "screen", chatSessionId: SCOUT, laneId: null, origin: "person" } as unknown as ToolHold),
+        handBack: () => null,
+        list: () => [],
+      },
+      isScout: (chat) => chat.startsWith("scout"),
+      inputOrigin: () => ({ clientId: "desk", local: true }),
+      cloud: false,
+      platform: "darwin",
+      startNative: async (handlers) => {
+        ultrawideNative = new FakeNative(handlers);
+        const origAsk = ultrawideNative.ask.bind(ultrawideNative);
+        ultrawideNative.ask = async (command) => {
+          if (command.type === "look") {
+            ultrawideNative.sent.push(command);
+            const maxSide = Number(command.maxSide ?? 1_568);
+            const scale = Math.min(1, maxSide / 5_120);
+            const imageWidth = Math.round(5_120 * scale);
+            const imageHeight = Math.round(1_440 * scale);
+            writeFileSync(String(command.path), `png-${imageWidth}x${imageHeight}`);
+            const ocrPath = typeof command.ocrPath === "string" ? command.ocrPath : null;
+            if (ocrPath) {
+              writeFileSync(ocrPath, "png-5120x1440");
+              return {
+                ok: true, displayId: 1, imageWidth, imageHeight,
+                ocrImageWidth: 5_120, ocrImageHeight: 1_440,
+                x: 0, y: 0, width: 5_120, height: 1_440,
+              };
+            }
+            return { ok: true, displayId: 1, imageWidth, imageHeight, x: 0, y: 0, width: 5_120, height: 1_440 };
+          }
+          return origAsk(command);
+        };
+        return ultrawideNative;
+      },
+      ocr: async (file) => {
+        ocrPaths.push(file);
+        return {
+          ok: true,
+          available: true,
+          ocrMs: 2,
+          imgW: 5_120,
+          imgH: 1_440,
+          boxes: [{ text: "Deploy", cx: 2_560, cy: 720, w: 320, h: 64, confidence: 0.99 }],
+        };
+      },
+    });
+    customService.noteTurnStarted(SCOUT);
+    const call = { chatSessionId: SCOUT };
+    let lookPath = "";
+    try {
+      await customService.start(call, { mode: "teach" });
+      const look = await customService.look(call, {});
+      lookPath = look.screenshotPath;
+      // Model-facing screenshot stays capped at 1568, while OCR ran on native 5120x1440 and projected back.
+      expect(look.width).toBe(1_568);
+      expect(look.height).toBe(441);
+      expect(look.textsRead).toBe(true);
+      expect(look.texts).toContainEqual({ text: "Deploy", x: 784, y: 221, width: 98, height: 20 });
+      // Single capture produces both the 1568 model image and the native 5120x1440 OCR image.
+      expect(ultrawideNative.sent.filter((c) => c.type === "look").map((c) => c.maxSide)).toEqual([1_568]);
+      expect(ocrPaths).toHaveLength(1);
+      expect(existsSync(ocrPaths[0]!)).toBe(false);
+
+      customService.stop(call);
+      expect(existsSync(look.screenshotPath)).toBe(true);
+    } finally {
+      customService.dispose();
+      if (lookPath) rmSync(path.dirname(lookPath), { recursive: true, force: true });
+    }
+  });
 });
 
 it("posts nothing after the person takes over, in 200 random rounds", async () => {
@@ -374,6 +536,7 @@ it("posts nothing after the person takes over, in 200 random rounds", async () =
   let interrupted = 0;
   for (let round = 0; round < 200; round++) {
     await service.start({ chatSessionId: SCOUT }, { mode: "drive" });
+    native.answer = "allow";
     native.control = random() < 0.3
       ? { owner: "com.example.mail", role: "AXButton", label: "Send" }
       : { owner: "com.example.app", role: "AXTextField", label: "Name" };

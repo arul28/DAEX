@@ -60,6 +60,18 @@ static HWND payloadWindow(const std::vector<WinInfo>& windows, const Json& paylo
   fail(code::kWindowNotFound, "Window " + std::to_string(payload["windowId"].asInt()) + " is not on this lane's screen.");
 }
 
+// Guard against closing a user-owned claimed window via Alt+F4 on the shared seat.
+static bool isWindowCloseShortcut(const std::string& key, const std::vector<std::string>& modifiers) {
+  const std::string k = lowerA(key);
+  if (k != "f4") return false;
+  bool hasAlt = false;
+  for (const auto& m : modifiers) {
+    const std::string nm = lowerA(m);
+    if (nm == "alt" || nm == "option" || nm == "opt") hasAlt = true;
+  }
+  return hasAlt;
+}
+
 // ---------------------------------------------------------------------------
 // Input
 // ---------------------------------------------------------------------------
@@ -371,18 +383,36 @@ Json Engine::realInput(Lane& lane, const std::string& command, const Json& paylo
       postClick(w, p.x, p.y, button, count);
     }
   } else if (command == "drag") {
-    POINT from = point("from");
-    POINT to = point("to");
+    std::vector<POINT> path;
+    if (payload["path"].isArray()) {
+      const auto& items = payload["path"].items();
+      if (items.size() < 2 || items.size() > 128) {
+        fail(code::kInvalidArgument, "drag path requires between 2 and 128 points.");
+      }
+      path.reserve(items.size());
+      for (const auto& entry : items) {
+        if (!entry.isObject() || !entry["x"].isNumber() || !entry["y"].isNumber()) {
+          fail(code::kInvalidArgument, "Each drag path point needs numeric x and y.");
+        }
+        POINT p{static_cast<LONG>(entry["x"].asDouble()), static_cast<LONG>(entry["y"].asDouble())};
+        p.x = std::max<LONG>(lane.area.left, std::min<LONG>(lane.area.right - 1, p.x));
+        p.y = std::max<LONG>(lane.area.top, std::min<LONG>(lane.area.bottom - 1, p.y));
+        path.push_back(p);
+      }
+    } else {
+      path.push_back(point("from"));
+      path.push_back(point("to"));
+    }
     int duration = static_cast<int>(payload["durationMs"].asInt(300));
     if (priv) {
-      failIfElevatedWindow(WindowFromPoint(from), false);
-      // A drop on an admin window would block the button-up and leave it held.
-      failIfElevatedWindow(WindowFromPoint(to), false);
-      ok = sendDrag(from.x, from.y, to.x, to.y, duration);
+      // Check waypoints so a stroke crossing or ending on an admin window
+      // never strands the left mouse button held down.
+      for (const POINT& wp : path) failIfElevatedWindow(WindowFromPoint(wp), false);
+      ok = sendDragPath(path, duration, &running_);
     } else {
-      HWND w = windowAt(from);
+      HWND w = windowAt(path.front());
       checkPosted(w, PostedInput::Drag, payload, out);
-      postDrag(w, from, to, duration);
+      postDragPath(w, path, duration, &running_);
     }
   } else if (command == "scroll") {
     POINT p = point("at");
@@ -405,10 +435,22 @@ Json Engine::realInput(Lane& lane, const std::string& command, const Json& paylo
     HWND target = explicitTarget ? element.window : nullptr;
     if (!target) target = payloadWindow(windows, payload);
     if (!target) target = currentForeground();
-    if (std::none_of(windows.begin(), windows.end(), [&](const WinInfo& w) { return w.hwnd == target; }))
-      target = windows.empty() ? nullptr : windows.front().hwnd;
+    if (windows.empty()) fail(code::kNoWindow, "This lane has no window to receive input.");
+    const bool fgInLane = target && std::any_of(windows.begin(), windows.end(), [&](const WinInfo& w) { return w.hwnd == target; });
+    if (!fgInLane) {
+      if (command == "type" && !explicitTarget) {
+        fail(code::kFocusRequired, "Focus a lane window before typing without a target.");
+      }
+      target = windows.front().hwnd;
+    }
     HWND user = priv ? nullptr : currentForeground();
-    if (!target) fail(code::kNoWindow, "This lane has no window to receive input.");
+    if (command == "press" && !priv && isWindowCloseShortcut(payload["key"].str(), stringList(payload["modifiers"]))) {
+      auto originIt = lane.origin.find(target);
+      if (originIt != lane.origin.end() && originIt->second == "claimed") {
+        fail(code::kWindowBelongsToUser,
+             "That window was claimed from the user's screen, so Alt+F4 was refused. Release it instead of closing it.");
+      }
+    }
     failIfElevatedWindow(target, false);
     if (!forceForeground(target) || currentForeground() != target) {
       failIfElevatedWindow(target);

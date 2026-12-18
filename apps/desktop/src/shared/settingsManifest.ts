@@ -38,6 +38,7 @@ export const SETTINGS_TAB_IDS = [
   // Every project on the account and its copies on each computer.
   "projects",
   "chat",
+  "voice",
   "agents",
   // GitHub, Linear, Jira and the MCP servers, on one page. It took in the
   // MCP servers tab; that id aliases here.
@@ -213,6 +214,7 @@ export const SETTINGS_TABS: readonly SettingsTab[] = [
   { id: "keyboard", label: "Keyboard", description: "Shortcuts, Quick slots and screen capture.", group: "you" },
 
   { id: "chat", label: "Chat", description: "How chats read, and what the composer does.", group: "agents" },
+  { id: "voice", label: "Voice", description: "Live voice calls and on-device dictation.", group: "agents" },
   { id: "agents", label: "Providers", group: "agents" },
   { id: "integrations", label: "Integrations", description: `Connect apps and services your ${BRAND.NAME} chats, bots, and devices use.`, group: "agents" },
   // The account's vault, synced to every computer, read on this one (where
@@ -1535,9 +1537,9 @@ export const SETTINGS_ENTRIES: readonly SettingEntry[] = [
   },
   {
     id: "agents.dictation",
-    label: "Voice input",
-    keywords: ["dictation", "microphone", "speech", "whisper", "transcribe"],
-    tab: "chat",
+    label: "Dictation",
+    keywords: ["voice input", "dictation", "microphone", "speech", "whisper", "transcribe"],
+    tab: "voice",
     anchor: "voice-input",
     scope: "account",
     web: "hidden",
@@ -1559,9 +1561,9 @@ export const SETTINGS_ENTRIES: readonly SettingEntry[] = [
   },
   {
     id: "chat.voice-conversations",
-    label: "Voice conversations",
-    keywords: ["voice", "talk", "speak", "realtime", "codex voice", "personality", "call", "conversation"],
-    tab: "chat",
+    label: "Voice calls",
+    keywords: ["voice", "voice conversations", "daex voice", "gemini", "gemini live", "talk", "speak", "realtime", "codex voice", "api key", "engine", "sample", "personality", "call", "conversation"],
+    tab: "voice",
     anchor: "voice-conversations",
     scope: "account",
     web: "hidden",
@@ -1847,6 +1849,8 @@ export const SETTINGS_ENTRIES: readonly SettingEntry[] = [
       "cloud", "machine", "box", "vm", "linux", "sandbox", "ade cloud",
       // The machines themselves live in Your computers; the page header opens it.
       "sleep", "wake", "resize", "back up", "backup", "delete box", "hours", "credits", "plan", "extra hours", "extra credits", "billing", "suspended",
+      // The code line is at the top of the page, under the plan.
+      "promo code", "promo", "coupon", "redeem code", "bonus credits",
     ],
     tab: "ade-cloud",
     anchor: "cloud-connection",
@@ -1895,7 +1899,7 @@ export const SETTINGS_ENTRIES: readonly SettingEntry[] = [
     keywords: ["invite", "invite friends", "referral", "refer", "free hours", "free credits", "invite code", "earn hours", "earn credits"],
     tab: "ade-cloud",
     anchor: "cloud-invite",
-    // The account's invite link and code box; the Work sidebar's invite pill lands here.
+    // The account's invite link; the Work sidebar's invite pill lands here.
     scope: "account",
     web: "account",
     group: `${BRAND.CLOUD_NAME}`,

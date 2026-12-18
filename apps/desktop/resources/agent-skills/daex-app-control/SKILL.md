@@ -5,25 +5,31 @@ description: "Run/drive local Electron or desktop app (`daex app-control`): laun
 
 # DAEX App Control
 
-Drive Electron through its renderer in the background. Use `"$DAEX_CLI_PATH"` for `daex`. One session per lane. Leave chat and lane implicit. Never drive another lane, use `--headless`, start or repair a brain, install a service or run npm install for DAEX errors. Retry an old CLI through the launched path and report persistent failures.
+Drive Electron apps through their CDP renderer in the background (no cursor, no focus stealing). Always invoke `"$DAEX_CLI_PATH"` (PowerShell: `& "$env:DAEX_CLI_PATH"`). One session per lane; leave chat and lane implicit. Never drive another lane, use `--headless`, type secrets/answer personal prompts, start/repair a brain, install a service, or run `npm install` for DAEX errors.
+
+## Golden Loop
+1. **Check, launch or connect** (`status` → reuse existing session, else `launch` or `connect --cdp-port`). Use `--force` only to replace your own lane's session intentionally.
+2. **Observe & verify handle + row context** (`observe --text` / `--diff` / `snapshot --text` — fresh handles verify URL, `timeOrigin`, row/container `context`, and overlay coverage; newest 3 observations kept).
+3. **Act or batch** (`click`, `right-click`, `fill`, `drag --path`, unified `batch` with `settle`, or multi-step local `do "<clauses>"`).
+4. **Settle & verify** (`hit:`/`effect:`, `batch` `settle`, `wait --text-match` / `--load-state network-idle`, `logs`, `trace`) — report only verified changes.
+5. **Proof & cleanup** (`proof --caption` / `record start|stop` per **daex-proof-artifacts**; save needed work before `stop`).
 
 ```bash
 daex app-control status --text
 daex app-control launch --command "npm run dev" --text
-daex app-control observe --text
-# daex app-control do "<goal>" — see references/guide.md
-# Guarded batch and observe --diff in references/guide.md
+daex app-control observe --text                       # --diff for compact delta, --map for targets
 daex app-control click --handle <handle> --text
 daex app-control fill --selector "#name" --value "Ada" --text
 daex app-control wait --text-match "Saved" --text
 ```
 
-Reuse an existing session. Launch only if needed or `connect --cdp-port <port>` to an authorized running app. Only replace your own session intentionally with `--force`. Launch normally reuses its terminal. Check `windows` and `targets` before switching.
+Use `logs` for terminal output, `terminal write --data "y" --submit` for ordinary prompts, and `show` (`--floating`) to display the app. Respect holds (`human_hold_active` → `daex ui wait --text`). `screenshot --out shot.png` is scratch; dismiss distractions only with controls that hide them before `proof` or `record start`. `stop` kills a launched process tree or detaches a connected app.
 
-`observe --text` includes compact interactive elements. `snapshot --text` gives the outline. Add `--screenshot` for pixels, `--map` for numbered targets or `observe --no-dom` for just the picture. Use handles, `--text-match`, `--test-id` or `--selector`. Try `right-click`, `hover`, `clear`, `type`, `scroll`, `wait --load-state network-idle` and `trace`. Read hit, effect and resulting state after each step. Report only verified changes.
+## Read on demand (`references/`)
 
-Use `logs` for terminal output, `terminal write --data "…" --submit` for ordinary prompts and `show` to display the session. Never type secrets or answer a personal prompt. Respect holds and wait for the person. See `references/guide.md` for debug flags, installed apps, terminal signals, source context, window placement, DAEX development builds and troubleshooting.
-
-Use `screenshot --out shot.png` for scratch. For people read **daex-proof-artifacts** first. Dismiss distractions without accepting, upgrading, starting a trial or deleting. Use `proof --caption "…"` or `record start --caption "…"`, `record status`, verify the final screen and `record stop`. Check the resulting proof. Report failures and never substitute an older file.
-
-Save needed work before `daex app-control stop --text`. This ends a launched process tree or detaches from a connected app. Leave other people's apps alone.
+| Topic | File |
+|---|---|
+| `launch`, `connect`, debug flags, installed apps, windows/targets, `logs`/terminal, `show`, DAEX dev builds | `references/launch-and-lifecycle.md` |
+| `observe`/`snapshot`, recycled-row `--handle` & covered-target safety, forms (`date`/`contenteditable`), `drag --path`, `inspect`/`select` | `references/targeting-and-safety.md` |
+| Unified `batch` + event-driven `settle`, compact `--diff`/`--full`, multi-step local `do`, `--fast`/`--session` | `references/batch-and-speed.md` |
+| `proof`, `record start|status|stop` (demo videos & `--plain`), CDP & restart troubleshooting | `references/proof-and-troubleshooting.md` |

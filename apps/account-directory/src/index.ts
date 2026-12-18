@@ -51,6 +51,7 @@ import {
   type MusicDeveloperTokenEnv,
 } from "./musicDeveloperToken";
 import { cleanupJevBonusDays, handleJevBonusRequest, isJevBonusRequest, type JevBonusEnv } from "./jevBonus";
+import { cleanupVoiceUsageDays, handleDaexVoiceRequest, isDaexVoiceRequest, type DaexVoiceEnv } from "./daexVoice";
 import { handleSignupAnalyticsRequest, isSignupAnalyticsRequest, type SignupAnalyticsEnv } from "./signupAnalytics";
 import { cleanupLaneShares, handleLaneShareRequest, isLaneShareRequest, type LaneShareEnv } from "./laneShares/routes";
 import { handleAccountProjectRequest, isAccountProjectRequest, type AccountProjectEnv } from "./accountProjects/routes";
@@ -80,7 +81,7 @@ import {
   type UsageResearchEnv,
 } from "./usageResearch";
 
-type WorkerEnv = DiagnosticsEnv & UsageResearchEnv & ModelRegistryEnv & MusicDeveloperTokenEnv & JevBonusEnv
+type WorkerEnv = DiagnosticsEnv & UsageResearchEnv & ModelRegistryEnv & MusicDeveloperTokenEnv & JevBonusEnv & DaexVoiceEnv
   & SignupAnalyticsEnv & SentryEnv & PostHogLogsEnv & CloudEnv & LaneShareEnv & AccountProjectEnv & GithubAppEnv
   & ComposioEnv & LatestReleasesEnv & UpdatesEnv & WelcomeEmailEnv & MachineGrantEnv & LifecycleEmailEnv;
 
@@ -119,6 +120,9 @@ function route(request: Request, env: WorkerEnv, ctx?: ExecutionContext): Promis
   // The Jev bonus: account bearer, POST only, no CORS — the ADE brain is the
   // only caller. It forwards to TypeSafe with ADE's key under a daily cap.
   if (isJevBonusRequest(url)) return handleJevBonusRequest(request, env, Date.now(), held.waitUntil);
+  // DAEX Voice (`gemini-live-1`): account bearer, no CORS — desktop main & iOS
+  // mint ephemeral Live Interactions tokens and settle call usage here.
+  if (isDaexVoiceRequest(url)) return handleDaexVoiceRequest(request, env, Date.now(), held.waitUntil);
   // The newest ADE build on each track, for the phone's and the web's
   // "Update & restart" on other machines: account bearer, GET only, the
   // directory's exact-origin CORS for the web client.
@@ -150,7 +154,7 @@ function route(request: Request, env: WorkerEnv, ctx?: ExecutionContext): Promis
   if (isCloudBillingPublicRequest(url)) return handleCloudBillingPublicRequest(request, env, held.waitUntil);
   // Clerk's sign-up webhook: Svix-signed, POST only, no CORS (Clerk is the
   // only caller). It records one `ade_signed_up` per account.
-  if (isSignupAnalyticsRequest(url)) return handleSignupAnalyticsRequest(request, env);
+  if (isSignupAnalyticsRequest(url)) return handleSignupAnalyticsRequest(request, env, held.waitUntil);
   // The getting-started email's unsubscribe link (`welcomeEmail.ts`): signed,
   // no bearer, no CORS. GET shows a button; only POST records the opt-out.
   if (isUnsubscribeRequest(url)) return handleUnsubscribeRequest(request, env);
@@ -287,6 +291,8 @@ export default Sentry.withSentry(sentryOptions, {
         settle("model_registry", () => runModelRegistryCron(env)),
         // Jev bonus: per-account day counts past a week.
         settle("jev_bonus_days", () => cleanupJevBonusDays(env)),
+        // DAEX Voice: daily usage & estimated Gemini spend rows past 45 days.
+        settle("voice_usage_days", () => cleanupVoiceUsageDays(env)),
         // Spend cap: turn rows past 15 days (500 a tick) and day counts past a week.
         settle("account_spend", () => cleanupAccountSpend(env)),
         // Agent feedback ledger: entries past 90 days (500 a tick) and day counts past a week.

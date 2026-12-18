@@ -159,6 +159,32 @@ export function accountProjectIdOfTarget(target: DeeplinkTarget | null | undefin
   return isAccountProjectId(id) ? id : null;
 }
 
+/** A session link's lone computer (`accountMachineKey` without `projectId`), or null. */
+function machineHintOfTarget(target: DeeplinkTarget | null | undefined): string | null {
+  if (target?.kind !== "session" || target.ownership) return null;
+  return target.accountMachineKey?.trim() || null;
+}
+
+/**
+ * The same, for a chat navigation: the computer a chat link names without its
+ * project, or null (no chat, or the link carries the pair and was routed to
+ * that project already).
+ */
+export function machineHintOfNavigationTarget(target: AppNavigationTarget): string | null {
+  if ((target.kind !== "work" && target.kind !== "chat") || !target.sessionId?.trim()) return null;
+  if (target.ownership?.accountMachineKey?.trim() && target.ownership.projectId?.trim()) return null;
+  return target.accountMachineKey?.trim() || null;
+}
+
+/**
+ * Whether a link says where its item lives: the computer and project, the
+ * account project, or (a session link) the computer alone. Such a link goes
+ * through the owner routing, which opens it on that computer from anywhere.
+ */
+export function deeplinkNamesItsPlace(target: DeeplinkTarget | null | undefined): boolean {
+  return Boolean(ownershipOfTarget(target) || accountProjectIdOfTarget(target) || machineHintOfTarget(target));
+}
+
 export type DeeplinkLaneTarget = {
   kind: "lane";
   laneId: string;

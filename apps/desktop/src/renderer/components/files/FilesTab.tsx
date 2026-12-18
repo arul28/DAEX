@@ -18,11 +18,15 @@ export type FilesTabProps = {
 type FilesNavigationState = {
   openFilePath?: unknown;
   laneId?: unknown;
+  /** Exact workspace id when resolved to a non-lane workspace (e.g. external workspace). */
+  workspaceId?: unknown;
   startLine?: unknown;
   startColumn?: unknown;
   openPathType?: unknown;
   /** Machine that owns the file, when it is not this tab's machine. */
   filesPin?: unknown;
+  /** Prefer the primary/project-root workspace when `laneId` is absent. */
+  preferPrimary?: unknown;
   /** Set instead of a path when the clicked name matched several files. */
   searchQuery?: unknown;
 };
@@ -77,6 +81,9 @@ export const FilesTab = React.memo(function FilesTab(props: FilesTabProps) {
     // at a machine that does not exist.
     const navigationPin = readOpenProjectBinding(navigationState?.filesPin);
     const navigationLaneId = typeof navigationState?.laneId === "string" ? navigationState.laneId : null;
+    const navigationWorkspaceId = typeof navigationState?.workspaceId === "string" && navigationState.workspaceId.length > 0
+      ? navigationState.workspaceId
+      : null;
     // A lane with no file, on any machine: Files moves there and shows the lane
     // (the Lanes tab's "Open files", a finished turn's "Review changes").
     const laneOnlyRequest = Boolean(navigationLaneId);
@@ -84,11 +91,13 @@ export const FilesTab = React.memo(function FilesTab(props: FilesTabProps) {
     return {
       path: navigationOpenPath,
       laneId: navigationLaneId,
+      ...(navigationWorkspaceId ? { workspaceId: navigationWorkspaceId } : {}),
       nonce: location.key,
       line: readPositiveInteger(navigationState?.startLine),
       column: readPositiveInteger(navigationState?.startColumn),
       pathType: navigationState?.openPathType === "directory" ? "directory" : "file",
       pin: navigationPin,
+      ...(navigationState?.preferPrimary === true ? { preferPrimary: true } : {}),
       ...(navigationSearchQuery ? { searchQuery: navigationSearchQuery } : {}),
     };
   }, [location.key, location.state]);

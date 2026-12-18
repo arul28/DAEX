@@ -383,17 +383,22 @@ function findTarget<E extends CuaLiveElement>(
   if (action === "press" && !target.role && !target.label && !target.identifier && !target.context) return { ok: true, element: null };
 
   let found: E | null = null;
+  let sawContextMismatch = false;
   for (const element of liveElements) {
     const role = roleOf(element);
     if (target.role && role !== target.role) continue;
     if (target.identifier && identifierOf(element) !== target.identifier) continue;
     // A name or a row the recording did not have also means another control.
     if (!isNamed(nameOf(action, element, role), target.label ?? "")) continue;
-    if (!isNamed(element.context, target.context ?? "")) continue;
+    if (!isNamed(element.context, target.context ?? "")) {
+      if (target.identifier && target.context) sawContextMismatch = true;
+      continue;
+    }
     if (found && !isListedTwice(found, element, liveElements)) return { ok: false, reason: "ambiguous_target" };
     found ??= element;
   }
-  return found && !isDisabled(found) ? { ok: true, element: found } : { ok: false, reason: "missing_target" };
+  if (!found) return { ok: false, reason: sawContextMismatch ? "context_changed" : "missing_target" };
+  return !isDisabled(found) ? { ok: true, element: found } : { ok: false, reason: "missing_target" };
 }
 
 /**
@@ -405,6 +410,15 @@ export function matchStep<E extends CuaLiveElement>(
   liveElements: readonly E[],
   opts: CuaMatchOptions,
 ): CuaStepMatch<E> {
+  if (
+    typeof opts.expectedTimeOrigin === "number"
+    && Number.isFinite(opts.expectedTimeOrigin)
+    && typeof opts.timeOrigin === "number"
+    && Number.isFinite(opts.timeOrigin)
+    && opts.expectedTimeOrigin !== opts.timeOrigin
+  ) {
+    return { matched: false, reason: "document_reloaded" };
+  }
   const open = openDialogs(liveElements, opts);
   if (!open) return { matched: false, reason: "dialogs_unknown" };
   const found = findTarget(step.action, step.target, liveElements, open);

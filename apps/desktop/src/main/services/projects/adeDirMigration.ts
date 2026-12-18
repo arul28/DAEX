@@ -12,6 +12,7 @@ import {
   projectAdeDirHoldsState,
 } from "../../../shared/adeDirNames";
 import { isPathInside } from "../shared/pathCompare";
+import { isWindowsUncLikePath } from "../shared/utils";
 import { runGit } from "../git/git";
 import { forgetResolvedAdeLayouts } from "../../../shared/adeLayout";
 
@@ -48,6 +49,9 @@ import { forgetResolvedAdeLayouts } from "../../../shared/adeLayout";
  *    commit the rename to the team's repository, and a `git stash` or
  *    `checkout -- .` would put a real `.ade` back beside `.daex`. It keeps
  *    `.ade` (reason `tracked-files`; DAEX-TRACKED-ADE).
+ * 7. On Windows a folder written as a `\\server\...` path (a WSL distribution,
+ *    a share) never moves: junctions are local-only, so the link of rule 4
+ *    cannot be made. It keeps `.ade` (reason `unlinkable-volume`).
  *
  * DAEX-WINDOW: when the window ends, delete this module and its callers, and
  * the `.ade` links it made (one cleanup pass that removes a link only when it
@@ -80,7 +84,9 @@ export type AdeDirKeepReason =
    * DAEX-TRACKED-ADE: the repository tracks files in `.ade/`, so the project
    * keeps its folder (rule 6). Permanent until the person moves it.
    */
-  | "tracked-files";
+  | "tracked-files"
+  /** Rule 7. Permanent while the folder is there. */
+  | "unlinkable-volume";
 
 type MigrationLogger = {
   info?: (event: string, data: Record<string, unknown>) => void;
@@ -114,6 +120,11 @@ function errorCode(error: unknown): string | undefined {
 }
 
 const knownTrackedProjects = new Set<string>();
+
+/** Rule 7: a folder written as a `\\server\...` path, where Windows can make no junction. */
+function isUnlinkableWindowsPath(folder: string): boolean {
+  return process.platform === "win32" && isWindowsUncLikePath(path.resolve(folder));
+}
 
 /**
  * DAEX-TRACKED-ADE: whether the repository at `projectRoot` tracks any file
@@ -157,6 +168,7 @@ function createLegacyAdeDirLink(currentPath: string, legacyPath: string): void {
 function ensureLegacyLink(currentPath: string, legacyPath: string, logger: MigrationLogger | null | undefined): boolean {
   const legacy = lstatOrNull(legacyPath);
   if (legacy) return legacy.isSymbolicLink() && linkLeadsTo(legacyPath, currentPath);
+  if (isUnlinkableWindowsPath(path.dirname(legacyPath))) return false;
   try {
     createLegacyAdeDirLink(currentPath, legacyPath);
     return true;
@@ -428,6 +440,11 @@ export async function migrateAdeDir(args: AdeDirMigrationArgs, attempt = 0): Pro
   if (!legacyStat.isDirectory()) {
     logger?.warn?.("daex_dir.unexpected_entry", { path: legacyPath });
     return { action: "kept-legacy", reason: "unexpected-entry" };
+  }
+
+  if (isUnlinkableWindowsPath(args.parentDir)) {
+    logger?.info?.("daex_dir.move_skipped", { parentDir: args.parentDir, reason: "unlinkable-volume" });
+    return { action: "kept-legacy", reason: "unlinkable-volume" };
   }
 
   if (args.kind === "project") {

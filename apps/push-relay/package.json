@@ -26,10 +26,10 @@
     "@types/node": "^20.11.30",
     "typescript": "^5.7.3",
     "vitest": "^0.34.6",
-    "wrangler": "^4.53.0"
+    "wrangler": "^4.173.1"
   },
   "dependencies": {
     "@sentry/cloudflare": "^11.7.0",
-    "jose": "^6.2.4"
+    "jose": "^6.3.1"
   }
 }

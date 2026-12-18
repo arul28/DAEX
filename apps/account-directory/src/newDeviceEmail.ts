@@ -26,8 +26,9 @@
  * Log lines never carry the address, the recipient or the device.
  */
 
-import { escapeHtml, FONT, FROM_ADDRESS, isExampleAddress, readResendRefusal, REQUEST_TIMEOUT_MS, RESEND_URL } from "./cloud/email";
+import { FROM_ADDRESS, isExampleAddress, readResendRefusal, REQUEST_TIMEOUT_MS, RESEND_URL } from "./cloud/email";
 import { logCloud, reportCloudFailure } from "./cloud/store";
+import { escapeHtml, paragraph, renderEmailPage, rows } from "./emailFrame";
 
 const NEW_DEVICE_TEMPLATE = "new_device_sign_in";
 /** How long after its join a computer's own sign-in stays quiet. The sign-in follows the join within seconds. */
@@ -160,35 +161,29 @@ type Notice = { subject: string; text: string; html: string };
 function renderNotice(email: ClerkEmail, vars: Record<string, unknown>, at: number): Notice {
   const app = vars.app && typeof vars.app === "object" ? vars.app as Record<string, unknown> : {};
   const appName = text(app.name, 60) ?? text(vars["app.name"], 60) ?? "DAEX";
+  const details: Array<{ title: string; detail: string }> = [];
+  const add = (title: string, detail: string | null) => { if (detail) details.push({ title, detail }); };
+  add("Sign-in type", text(vars.sign_in_method, 80));
   const browser = text(vars.browser_name, 80);
   const system = text(vars.operating_system, 80);
-  const rows: Array<[string, string]> = [];
-  const method = text(vars.sign_in_method, 80);
-  if (method) rows.push(["Sign-in type", method]);
-  if (browser || system) rows.push(["Device", [browser ?? "Unknown browser", system ?? "an unknown system"].join(" on ")]);
-  const location = text(vars.location, 120);
-  if (location) rows.push(["Location", location]);
-  const address = text(vars.ip_address, 64);
-  if (address) rows.push(["IP address", address]);
-  rows.push(["Time", signInTimeText(at)]);
+  if (browser || system) add("Device", `${browser ?? "Unknown browser"} on ${system ?? "an unknown system"}`);
+  add("Location", text(vars.location, 120));
+  add("IP address", text(vars.ip_address, 64));
+  add("Time", signInTimeText(at));
   const support = text(vars.support_email, 200);
-  const intro = `A new device signed in to your ${appName} account.`;
+  const heading = `New sign-in to your ${appName} account`;
   const ok = "If this was you, there's nothing to do.";
-  const act = `If you don't recognize it, change the password of the account you sign in with, then open ${appName}, go to Account > Your computers, and remove any computer you don't know.`;
+  const act = `Not you? Change the password of the account you sign in with. Then, in ${appName}, go to Account > Your computers and remove any computer you don't know.`;
   const help = support ? `Questions? Write to ${support}.` : null;
   const subject = (text(email.subject, 200) ?? `New device signed in to your ${appName} account`).replace(/\s+/g, " ");
-  const plain = [intro, "", ...rows.map(([label, value]) => `${label}: ${value}`), "", ok, act, ...(help ? ["", help] : [])].join("\n");
-  const cell = (value: string, style: string) => `<td style="${style}">${escapeHtml(value)}</td>`;
-  const table = rows.map(([label, value]) => `<tr>${cell(label, "padding:4px 16px 4px 0;color:#6b7280;white-space:nowrap;vertical-align:top;")}${cell(value, "padding:4px 0;color:#111827;font-weight:600;")}</tr>`).join("");
-  const paragraph = (value: string) => `<p style="margin:0 0 16px;font:15px/22px ${FONT};color:#111827;">${escapeHtml(value)}</p>`;
-  const html = `<!doctype html><html><body style="margin:0;padding:24px;background:#ffffff;">
-<div style="max-width:560px;margin:0 auto;font:15px/22px ${FONT};color:#111827;">
-${paragraph(intro)}
-<table role="presentation" cellpadding="0" cellspacing="0" border="0" style="margin:0 0 20px;font:14px/20px ${FONT};">${table}</table>
-${paragraph(ok)}
-${paragraph(act)}
-${help ? paragraph(help) : ""}
-</div></body></html>`;
+  const plain = [heading, "", ...details.map(({ title, detail }) => `${title}: ${detail}`), "", ok, act, ...(help ? ["", help] : [])].join("\n");
+  const html = renderEmailPage({
+    subject,
+    preheader: ok,
+    heading,
+    body: [rows(details), "<div style=\"height:20px;line-height:20px;font-size:0;\">&nbsp;</div>", ...[ok, act, ...(help ? [help] : [])].map((line) => paragraph(escapeHtml(line)))].join("\n"),
+    footer: `${appName} account security notice.`,
+  });
   return { subject, text: plain, html };
 }
 

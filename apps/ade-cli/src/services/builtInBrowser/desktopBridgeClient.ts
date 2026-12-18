@@ -288,7 +288,7 @@ function readFiniteTimeoutMs(params: unknown): number | null {
 
 export function bridgeCallTimeoutMs(method: string, params: unknown): number {
   if (method === "stopRecording") return DEMO_RECORDING_STOP_TIMEOUT_MS + REQUEST_TIMEOUT_MS;
-  if (method === "wait") {
+  if (method === "wait" || method === "settle") {
     const requested = readFiniteTimeoutMs(params);
     if (requested === null) return REQUEST_TIMEOUT_MS;
     const window = Math.min(MAX_BROWSER_WAIT_TIMEOUT_MS, Math.max(0, requested));

@@ -260,8 +260,9 @@ it("uses enabled iOS refs in order and stops after the Electron status confirms 
   const saved = await drive("app_control", "Save Appearance", (method) => {
     if (method === "observe") return observation();
     if (method === "getSnapshot") return { url, session, elements: [
-      { role: "textbox", value: "private-input" }, { role: "status", label: "Appearance updated" },
-      { role: null, tagName: "div", value: null, label: "Saved: Dark Mode On" },
+      { role: "textbox", value: "private-input" },
+      { role: "status", label: saves ? "Appearance updated" : "Appearance pending" },
+      { role: null, tagName: "div", value: null, label: saves ? "Saved: Dark Mode On" : "Unsaved changes" },
     ] };
     saves++;
     return { ok: true, observation: observation() };
@@ -338,8 +339,11 @@ it("keeps Electron context optional while refusing a changed target before the n
     const reply = await drive("app_control", "Open settings and view details", (method, args) => {
       if (method === "getSnapshot") {
         if (!changed) throw new Error("Renderer temporarily unavailable");
-        switched = true;
-        return { session: { id: "s", cdpTargetId: "other" }, url };
+        if (clicks.length > 0) {
+          switched = true;
+          return { session: { id: "s", cdpTargetId: "other" }, url };
+        }
+        return { session: { id: "s", cdpTargetId: "window" }, url, elements: [] };
       }
       if (method === "agentClick") {
         clicks.push(args.handle);
@@ -430,6 +434,94 @@ it("chains confirmed AX buttons with native checks and stops the chain on a shee
   }
 });
 
+it("falls back to OCR on a truncated accessibility tree, retries stale dispatches up to 2x, settles slow step-0 pages, and reports driver cause", async () => {
+  // 1. O-04: truncated accessibility tree falls through to OCR instead of aborting at 0 steps.
+  const png = new PNG({ width: 360, height: 360 });
+  png.data.fill(255);
+  const dataUrl = "data:image/png;base64," + PNG.sync.write(png).toString("base64");
+  const ocr = vi.spyOn(localPerceptionService, "ocr").mockResolvedValue({
+    ok: true, available: true, imgW: 360, imgH: 360, ocrMs: 1,
+    boxes: [{ text: "Continue", confidence: 0.9, cx: 180, cy: 180, w: 80, h: 30 }],
+  });
+  const taps: Fields[] = [];
+  const truncatedResult = await drive("ios_simulator", "Continue", (method, args) => {
+    if (method === "getForegroundApp") return { bundleId: "com.example.app" };
+    if (method === "getScreenSnapshot") {
+      return {
+        deviceUdid: "device",
+        truncated: true,
+        viewport: { width: 180, height: 180 },
+        elements: taps.length ? [{ role: "Button", ref: "done", label: "Finished" }] : [],
+      };
+    }
+    if (method === "frame") return { dataUrl, width: 360, height: 360 };
+    taps.push({ method, ...args });
+    return { ok: true };
+  }, (state) => (taps.length ? { choice: "none", done: 1 } : state.includes('"e1":"Continue"') ? { choice: "e1", confidence: 0.95 } : { choice: "none" }));
+  expect(truncatedResult).toMatchObject({ result: { status: "done", steps: 1 } });
+  expect(taps).toHaveLength(1);
+  ocr.mockRestore();
+
+  // 2. Stale vs blocked: stale retries up to 2x and succeeds; exhausted stale escalates (not blocked_safety).
+  vi.stubGlobal("fetch", async () => answer(button));
+  let staleCount = 0;
+  const staleDriver: ReflexSurfaceDriver = {
+    observe: async () => ({ revision: "v" + staleCount, elements: [{ ref: "ok", label: "Go back" }] }),
+    act: async () => (++staleCount <= 2 ? "stale" : "done"),
+  };
+  expect(await runReflexGoal({ ...base, jev: service(), driver: staleDriver }))
+    .toMatchObject({ status: "done", steps: 1 });
+  expect(staleCount).toBe(3);
+
+  const alwaysStale: ReflexSurfaceDriver = {
+    observe: async () => ({ revision: "v", elements: [{ ref: "ok", label: "Go back" }] }),
+    act: async () => "stale",
+  };
+  expect(await runReflexGoal({ ...base, jev: service(), driver: alwaysStale }))
+    .toMatchObject({ status: "escalate", reason: "unconfirmed", steps: 0, detail: expect.stringMatching(/retries/i) });
+
+  // 3. Step-0 settle retry recovers when an initially empty page hydrates.
+  let step0Reads = 0;
+  const slowDriver: ReflexSurfaceDriver = {
+    observe: async () => (++step0Reads === 1
+      ? { revision: "loading", elements: [] }
+      : { revision: "ready", elements: [{ ref: "btn", label: "Go back" }] }),
+    act: async () => "done",
+  };
+  expect(await runReflexGoal({ ...base, jev: service(), driver: slowDriver }))
+    .toMatchObject({ status: "done", steps: 1 });
+  expect(step0Reads).toBe(2);
+
+  // 4. Structured cause/detail returned on driver_failed instead of swallowed error.
+  const failingDriver: ReflexSurfaceDriver = {
+    observe: async () => { throw new Error("CDP target closed unexpectedly"); },
+    act: async () => "done",
+  };
+  expect(await runReflexGoal({ ...base, jev: service(), driver: failingDriver }))
+    .toMatchObject({ status: "escalate", reason: "driver_failed", cause: "CDP target closed unexpectedly", detail: "CDP target closed unexpectedly" });
+
+  // 5. Direct single-control goal completes on replay without looping to a missing step 1.
+  let replayedClicked = false;
+  const replayDriver: ReflexSurfaceDriver = {
+    observe: async () => ({
+      revision: replayedClicked ? "r2" : "r1",
+      elements: replayedClicked ? [] : [{ ref: "ready", label: "Continue to Drafts" }],
+    }),
+    act: async () => { replayedClicked = true; return "observed"; },
+  };
+  const replayMemory: NonNullable<ReflexGoal["memory"]> = {
+    match: () => ({ status: "hit", ref: "ready", label: "Continue to Drafts", risky: 0 }),
+    recordHealedStep: async () => {},
+  };
+  expect(await runReflexGoal({
+    ...base,
+    goal: "click Continue to Drafts",
+    jev: service(),
+    driver: replayDriver,
+    memory: replayMemory,
+  })).toMatchObject({ status: "done", steps: 1, tier: "replay" });
+});
+
 it("backs off both capped routes, keeps fallback on the session provider and sends only closed telemetry", async () => {
   // This scenario opens process-wide breakers. Keep them out of other cases.
   vi.resetModules();
@@ -474,4 +566,102 @@ it("backs off both capped routes, keeps fallback on the session provider and sen
   ]));
   expect(captureProblem).toHaveBeenCalledTimes(1);
   expect(JSON.stringify([sent, captureProblem.mock.calls])).not.toMatch(/private-|https:|test-account/);
+});
+
+it("resolves multi-step deterministic fill/select/click goals locally with zero LLM calls and refuses recycled-row replay", async () => {
+  const fetchSpy = vi.fn();
+  vi.stubGlobal("fetch", fetchSpy);
+  const dispatched: unknown[] = [];
+  let rev = 1;
+  const driver: ReflexSurfaceDriver = {
+    observe: async () => ({
+      revision: "r" + rev++,
+      timeOrigin: 1000,
+      elements: [
+        { ref: "e-email", label: "Email", tagName: "input", editable: true },
+        {
+          ref: "e-cat",
+          label: "Category",
+          tagName: "select",
+          options: [
+            { value: "alerts", label: "Alerts" },
+            { value: "billing", label: "Billing" },
+          ],
+        },
+        { ref: "e-date", label: "Date", tagName: "input", editable: true },
+        { ref: "e-save", label: "Save", tagName: "button" },
+        { ref: "e-submit", label: "Submit", tagName: "button" },
+      ],
+    }),
+    act: async (action) => {
+      dispatched.push(action);
+      return "observed";
+    },
+  };
+
+  // 1. Two-step fill + click completes locally with zero model/vision calls.
+  expect(await runReflexGoal({
+    ...base,
+    maxSteps: 6,
+    surface: "browser",
+    goal: "fill Email with ada@test.com and click Submit",
+    driver,
+  })).toMatchObject({ status: "done", steps: 2, tier: "local" });
+  expect(dispatched).toEqual([
+    { kind: "fill", ref: "e-email", value: "ada@test.com" },
+    { kind: "click", ref: "e-submit" },
+  ]);
+  expect(fetchSpy).not.toHaveBeenCalled();
+
+  // 2. Three-step pick + fill date + click Save completes locally with zero model calls.
+  dispatched.length = 0;
+  expect(await runReflexGoal({
+    ...base,
+    maxSteps: 6,
+    surface: "browser",
+    goal: "pick alerts, fill date 2026-12-25, and click Save",
+    driver,
+  })).toMatchObject({ status: "done", steps: 3, tier: "local" });
+  expect(dispatched).toEqual([
+    { kind: "select", ref: "e-cat", option: "Alerts", optionValue: "alerts" },
+    { kind: "fill", ref: "e-date", value: "2026-12-25" },
+    { kind: "click", ref: "e-save" },
+  ]);
+  expect(fetchSpy).not.toHaveBeenCalled();
+
+  // 3. Replay mismatch (recycled row context_changed) triggers fresh observe and never clicks the stale slot.
+  let observeCalls = 0;
+  const mismatchActs: unknown[] = [];
+  const mismatchDriver: ReflexSurfaceDriver = {
+    observe: async () => {
+      observeCalls += 1;
+      return {
+        revision: "m" + observeCalls,
+        timeOrigin: 2000,
+        elements: observeCalls === 1
+          ? [{ ref: "slot0", label: "Open", context: "Bob Chen bob@example.com" }]
+          : [
+              { ref: "slot0", label: "Open", context: "Bob Chen bob@example.com" },
+              { ref: "slot1", label: "Continue", context: "Alice Rivera alice@example.com" },
+            ],
+      };
+    },
+    act: async (action) => {
+      mismatchActs.push(action);
+      return "done";
+    },
+  };
+  const mismatchMemory: NonNullable<ReflexGoal["memory"]> = {
+    match: () => ({ status: "mismatch", reason: "context_changed" }),
+    recordHealedStep: async () => {},
+  };
+  expect(await runReflexGoal({
+    ...base,
+    surface: "browser",
+    goal: "click Continue",
+    driver: mismatchDriver,
+    memory: mismatchMemory,
+  })).toMatchObject({ status: "done", steps: 1, tier: "local" });
+  expect(observeCalls).toBe(2);
+  expect(mismatchActs).toEqual([{ kind: "click", ref: "slot1" }]);
 });

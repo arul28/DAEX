@@ -141,7 +141,7 @@
       ],
       "owner": "apps/desktop/src/main/services/analytics/featureProductAnalytics.ts",
       "source": "desktop_policy",
-      "purpose": "A product decision or mutation with an allowlisted feature/action/outcome; the main feature-adoption event (also the account_sign_in funnel). The hosted web client's way in, before any computer connects, comes from the browser itself (apps/desktop/src/renderer/webclient/preConnectAnalytics.ts): feature onboarding, action web_gate_viewed, web_signed_in, web_no_machine, web_machine_picked or web_cloud_started, source web_pre_connect, signed_in. Onboarding and activation flows: provider_setup (feature onboarding: shown | completed | failed with provider and coarse reason/error_code, never prompts or keys), cloud_computer_create (feature connections: started | failed with coarse reason/error_code), free_plan_github_connect (feature onboarding: the Connect GitHub funnel from every surface: started with entry_surface header_meter | home_composer | new_chat | onboarding | free_models | cloud_dashboard | ios | home_card | settings | repo_picker | first_run | tool_gate and connect_mode install_and_auth | oauth_reauth when the click forced one; returned with return_status ok | denied | error | expired | requested and setup_action install | update | request | none; then unlocked | held (reason github_too_new | github_used | github_checking | github_missing) | connected (not on the free rules) with repos_visible_count_bucket 0 | 1_5 | 6_plus once the account and the repositories were read again; failed with coarse reason, including requested and in_progress), and github_connect_fallback_used (feature onboarding: gh_cli | pat | grant_repos_retry, with entry_surface). Machine membership (feature connections): machine_removed, machine_forgotten (Forget hides a computer, it stays signed in), machine_unforgotten (Show again) and this_computer_removed (Sign out and remove on this computer), each completed | failed and deduped per outcome per hour; feature account, action signed_out_removed (completed): a computer removed from the account signed itself out. Never a machine key, a name or an account id. Scouts (feature cto, from the brain): scout_hosted (started, automatic, once a day: this computer hosts a scout) and scout_ask (completed, mode automatic from an agent or manual from a terminal, once an hour per mode); never the scout, its name, project or model, the question or the asker. New-chat page (feature work, from the renderer, once a day per value): project_page_layout (layout_focus | layout_top | layout_bottom) and project_widget_added (pw_<widget type>); never a project, machine, lane or widget setting. Automatic update deferrals (feature updates, mode automatic, once per outcome every four hours): auto_apply_deferred and install_on_quit_deferred with closed defer_* outcomes (defer_os_active, defer_runtime_busy, defer_unsaved_editors, defer_voice_dictation, defer_recording, defer_remote_interaction, defer_scheduled_work, defer_power_event, defer_safety_check, defer_agents_running, defer_work_unknown). Rollout & crash-referee safety (feature updates): crash_referee (mode automatic: crash_strike | quarantined | rolled_back | rollback_failed), update_blocked (mode automatic, 4h dedupe: revoked | halted), account_track_switch (mode manual: to_stable | to_beta), brain_quiet_auto_update (mode automatic, 4h dedupe: completed | failed | skipped_compat | skipped_halted | skipped_revoked), canary_fleet_update (mode manual, renderer, 1h dedupe: completed | canary_failed | canary_timeout | cancelled; canary-first Update all of two or more other machines), brain_kickstart_restart (mode automatic, 1h dedupe: completed | fallback | failed), automatic_whats_new (mode automatic|manual, 1h dedupe: suppressed | opened | dismissed), ui_origin_migration (mode automatic, 24h dedupe: migrated | fresh_profile | failed | timed_out), layer_boot_fallback (mode automatic, 1h dedupe: to_previous_good | to_builtin | fallback), layer_quarantined (mode automatic, 1h dedupe: pre_window_boot_failure | boot_exception | native_crash | quarantined), and macOS/Windows fast signed-layer updates (desktop | cli, 1h dedupe): layer_staged (mode automatic: renderer_only | desktop_and_brain | brain_only), layer_applied (mode automatic|manual: renderer_only | desktop_and_brain | brain_only), layer_fallback_to_full (gate_rejected | download_failed | verify_failed | stage_failed | apply_failed) and layer_reverted (mode automatic: revoked | halted); never versions, layer IDs or URLs. Team board (feature work, from the renderer, once a day per kind): team_board_opened (team_antigravity | team_claude); never the team, chat, member or post.",
+      "purpose": "A product decision or mutation with an allowlisted feature/action/outcome; the main feature-adoption event (also the account_sign_in funnel). The hosted web client's way in, before any computer connects, comes from the browser itself (apps/desktop/src/renderer/webclient/preConnectAnalytics.ts): feature onboarding, action web_gate_viewed, web_signed_in, web_no_machine, web_machine_picked or web_cloud_started, source web_pre_connect, signed_in. Onboarding and activation flows: provider_setup (feature onboarding: shown | completed | failed with provider and coarse reason/error_code, never prompts or keys), cloud_computer_create (feature connections: started | failed with coarse reason/error_code), free_plan_github_connect (feature onboarding: the Connect GitHub funnel from every surface: started with entry_surface header_meter | home_composer | new_chat | onboarding | free_models | cloud_dashboard | ios | home_card | settings | repo_picker | first_run | tool_gate and connect_mode install_and_auth | oauth_reauth when the click forced one; returned with return_status ok | denied | error | expired | requested and setup_action install | update | request | none; then unlocked | held (reason github_too_new | github_used | github_checking | github_missing) | connected (not on the free rules) with repos_visible_count_bucket 0 | 1_5 | 6_plus once the account and the repositories were read again; failed with coarse reason, including requested and in_progress), and github_connect_fallback_used (feature onboarding: gh_cli | pat | grant_repos_retry, with entry_surface). Machine membership (feature connections): machine_removed, machine_forgotten (Forget hides a computer, it stays signed in), machine_unforgotten (Show again) and this_computer_removed (Sign out and remove on this computer), each completed | failed and deduped per outcome per hour; feature account, action signed_out_removed (completed): a computer removed from the account signed itself out. Never a machine key, a name or an account id. Scouts (feature cto, from the brain): scout_hosted (started, automatic, once a day: this computer hosts a scout) and scout_ask (completed, mode automatic from an agent or manual from a terminal, once an hour per mode); never the scout, its name, project or model, the question or the asker. New-chat page (feature work, from the renderer, once a day per value): project_page_layout (layout_focus | layout_top | layout_bottom) and project_widget_added (pw_<widget type>); never a project, machine, lane or widget setting. Automatic update deferrals (feature updates, mode automatic, once per outcome every four hours): auto_apply_deferred and install_on_quit_deferred with closed defer_* outcomes (defer_os_active, defer_runtime_busy, defer_unsaved_editors, defer_voice_dictation, defer_recording, defer_remote_interaction, defer_scheduled_work, defer_power_event, defer_safety_check, defer_agents_running, defer_work_unknown). Rollout & crash-referee safety (feature updates): crash_referee (mode automatic: crash_strike | quarantined | rolled_back | rollback_failed), update_blocked (mode automatic, 4h dedupe: revoked | halted), account_track_switch (mode manual: to_stable | to_beta), brain_quiet_auto_update (mode automatic, 4h dedupe: completed | failed | skipped_compat | skipped_halted | skipped_revoked), canary_fleet_update (mode manual, renderer, 1h dedupe: completed | canary_failed | canary_timeout | cancelled; canary-first Update all of two or more other machines), brain_kickstart_restart (mode automatic, 1h dedupe: completed | fallback | failed), automatic_whats_new (mode automatic|manual, 1h dedupe: suppressed | opened | dismissed), ui_origin_migration (mode automatic, 24h dedupe: migrated | fresh_profile | failed | timed_out), layer_boot_fallback (mode automatic, 1h dedupe: to_previous_good | to_builtin | fallback), layer_quarantined (mode automatic, 1h dedupe: pre_window_boot_failure | boot_exception | native_crash | quarantined), and macOS/Windows fast signed-layer updates (desktop | cli, 1h dedupe): layer_staged (mode automatic: renderer_only | desktop_and_brain | brain_only), layer_applied (mode automatic|manual: renderer_only | desktop_and_brain | brain_only), layer_fallback_to_full (gate_rejected | download_failed | verify_failed | stage_failed | apply_failed) and layer_reverted (mode automatic: revoked | halted); never versions, layer IDs or URLs. Team board (feature work, from the renderer, once a day per kind): team_board_opened (team_antigravity | team_claude); never the team, chat, member or post. Voice calls (feature chat): voice_conversation_started and voice_conversation_ended with mode (daex_voice | daex_voice_byo | codex_voice), reason (user | voice | idle_timeout | ceiling_timeout | system_sleep | error), optional cause (fallback_from_daex | fallback_from_codex), duration_ms, call_count (lookups), interaction_count (handoffs), and token counts; never audio, transcript, or voice prompts.",
       "properties": [
         "feature",
         "action",
@@ -155,6 +155,12 @@
         "error_kind",
         "reason",
         "error_code",
+        "cause",
+        "duration_ms",
+        "call_count",
+        "interaction_count",
+        "input_token_count",
+        "output_token_count",
         "bytes_freed",
         "files_compressed",
         "count_bucket",
@@ -1050,6 +1056,23 @@
       ]
     },
     {
+      "name": "ade_cloud_promo_code",
+      "platforms": [
+        "server"
+      ],
+      "owner": "apps/account-directory/src/cloud/analytics.ts",
+      "source": "server",
+      "purpose": "One step of a DAEX Cloud promo code: redeemed (accepted), refused, paid (its credits landed on the first DAEX Cloud use) or payout_refused. promo_code is only ever a code DAEX made; text a person typed that isn't one is never sent, nor an email.",
+      "properties": [
+        "client",
+        "step",
+        "promo_code",
+        "credits_milli",
+        "reason",
+        "via"
+      ]
+    },
+    {
       "name": "ade_cloud_free_plan",
       "platforms": [
         "server"
@@ -1193,6 +1216,26 @@
         "input_tokens",
         "latency_ms",
         "sample_weight"
+      ]
+    },
+    {
+      "name": "ade_daex_voice",
+      "platforms": [
+        "server"
+      ],
+      "owner": "apps/account-directory/src/cloud/analytics.ts",
+      "source": "server",
+      "purpose": "A DAEX Voice (Gemini Live 1) server request on POST /voice/session or POST /voice/usage, on the account's distinct id. result: ok or refused with closed reason (requires_paid_plan, user_call_cap, fleet_call_cap, user_spend_cap, fleet_spend_cap, budget_unavailable, not_configured, upstream_unreachable, upstream_key_refused, upstream_rate_limited, upstream_rejected, upstream_failed, bad_request, not_found, machine_signed_out, method_not_allowed). Refusals are deduplicated to one event per account, route, reason, and hour. Never audio, transcript, tokens, interaction IDs, or prompts.",
+      "properties": [
+        "client",
+        "route",
+        "result",
+        "status",
+        "reason",
+        "plan",
+        "duration_seconds",
+        "estimated_cost_micros",
+        "latency_ms"
       ]
     },
     {

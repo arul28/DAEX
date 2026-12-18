@@ -229,10 +229,22 @@ parsing. External pictures are never fetched; links open in DAEX's browser
 (http, https, mailto). `.doc` / `.xls` / `.ppt` (OLE2) and encrypted packages
 show the open-externally card. What a preview cannot draw is counted.
 
+## Download and copy between computers
+
+Every file in Files (including PDFs, Office documents, media, binaries, and code), the chat attachment preview modal, changed-file rows, sent file chips, and inline chat file links can be downloaded to the current device or copied directly to another connected computer/lane:
+
+- **Desktop:** `main/services/files/localFileSaveIpc.ts` opens the native Save As dialog (defaulting to `Downloads`) and streams `files.readFileRange` chunks directly into an atomic staged temp file beside the target (`beginLocalSave` / `writeLocalSaveChunk` / `finishLocalSave` / `abortLocalSave`), then offers a sender-scoped `revealLocalPath` action in the completion toast. Folders stream into a `.zip` archive via `fflate.Zip`.
+- **Web:** Streams chunks into a `Blob` and triggers a browser download (both single files and `.zip` folders).
+- **Copy to another computer or lane:** `v2/CopyToResourceDialog.tsx` and `v2/fileTransfer.ts` stream binary chunks (`readFileRange` -> `writeText` with `encoding: "base64"` and byte `offset`) between any two connected workspaces, preserving the source relative path by default with conflict resolution (**Replace** / **Keep both** / **Cancel**).
+- **Sleeping DAEX Cloud lanes:** `shared/adeCloud/accountReader.ts` serves `file.readFileRange` from GitHub so files on resting cloud lanes can stream and download without waking the computer.
+- **iOS:** `FilesDetailScreen` streams any file (including PDFs and binaries) through `SyncService.readFileRange` to a temporary file and opens the native iOS Share / Save to Files sheet.
+
 ## Trust boundary
 
 Nothing from `node:fs` or `node:path` reaches the renderer. Paths resolve in
 the runtime through `resolvePathWithinRoot` (refuses `..`, null bytes, `.git`).
-`files.openExternalPath` is local only and takes no pin. A pin from router
+`files.openExternalPath` and the `files.*LocalSave*` / `files.revealLocalPath`
+channels are local only and take no pin; `revealLocalPath` only reveals paths
+saved by that sender in the current session. A pin from router
 state is untrusted: `FilesTab` accepts only a well-formed `OpenProjectBinding`.
 See [file-watcher-and-trust.md](./file-watcher-and-trust.md).

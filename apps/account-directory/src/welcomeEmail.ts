@@ -7,12 +7,10 @@
  * agent chat. It comes in two forms, picked when it is sent:
  *
  * - `start`: the account has no computer yet, of its own or in ADE Cloud.
- *   It offers both ways in, the browser first because it needs no install:
- *   ADE on the web with an ADE Cloud computer (free: the free plan has
- *   unlimited Small Linux hours, `CLOUD_SMALL_UNLIMITED_SENTENCE`), or the
- *   desktop app on the person's own computer.
+ *   The button opens DAEX on the web, which needs no install; a link under it
+ *   offers the desktop app.
  * - `first_chat`: a computer is signed in (its own, or an ADE Cloud one).
- *   The first two steps show as done and the email is about the chat.
+ *   The email is only about starting a chat.
  *
  * The flow:
  *
@@ -46,20 +44,17 @@ import { constantTimeEqual } from "./githubApp/seal";
 import { sendAnalyticsEvent } from "./cloud/analytics";
 import { workerKeyedHash } from "./cloud/freePlan";
 import {
-  escapeHtml,
-  FONT,
   FROM_ADDRESS,
   isExampleAddress,
-  LOGO_URL,
   lookupClerkUser,
   readResendRefusal,
   REQUEST_TIMEOUT_MS,
   type ClerkUserLookup,
   RESEND_URL,
   type ResendRefusal,
-  SITE_URL,
 } from "./cloud/email";
 import { logCloud, reportCloudFailure, warnCloud } from "./cloud/store";
+import { BAND_IMAGE_URL, COLORS, escapeHtml, FONT, LOGO_URL, renderEmailPage, SITE_URL, type EmailAction } from "./emailFrame";
 import { accountDistinctId, uuidFromSeed } from "./sinkUtils";
 import { trustedHttpsOrigin } from "./trustedOrigin";
 import { accountWorkSql } from "./lifecycleEmail/campaigns";
@@ -336,71 +331,10 @@ async function captureSent(env: WelcomeEmailEnv, userId: string, variant: Welcom
 // ---------------------------------------------------------------------------
 // The email
 
-type Step = { title: string; body: string; done: boolean };
-
-/** One way to start, in the `start` email: where ADE runs, and its button. */
-type Choice = { title: string; body: string; label: string; url: string; primary: boolean };
-
 type RenderedWelcomeEmail = { subject: string; text: string; html: string };
 
-export const COLORS = {
-  page: "#0a0a0f",
-  card: "#16161e",
-  border: "#27273a",
-  heading: "#f5f5f7",
-  body: "#c9c9d4",
-  muted: "#8b8b9a",
-  faint: "#6b6b7a",
-  accent: "#7c3aed",
-  accentBright: "#a78bfa",
-  done: "#22c55e",
-};
-
 function signupDay(signedUpAtMs: number): string {
-  return new Date(signedUpAtMs).toLocaleDateString("en-US", { month: "long", day: "numeric", timeZone: "UTC" });
-}
-
-/** A version's own body: its rows as HTML and as text. */
-type Body = { html: string; text: string[] };
-
-/** `start`: two ways in, the browser (ADE Cloud) first. */
-function startBody(): Body {
-  const choices: Choice[] = [
-    {
-      title: "In your browser",
-      // The free plan's offer (Pricing v2): Small computers never use hours.
-      body: "Nothing to install. Runs free on DAEX Cloud, with unlimited Small Linux hours. Works from your phone too.",
-      label: "Start in the browser",
-      url: WEB_APP_URL,
-      primary: true,
-    },
-    { title: "On your computer", body: "Mac, Windows or Linux.", label: "Download DAEX", url: DOWNLOAD_URL, primary: false },
-  ];
-  const after = "Then open a repo, pick an agent you use, and ask it something.";
-  return {
-    html: `${rowsTable(choices.map((choice, index) => choiceCard(choice, index === choices.length - 1)))}
-<p style="margin:20px 0 0;font:15px/22px ${FONT};color:${COLORS.muted};">${escapeHtml(after)}</p>`,
-    text: [...choices.flatMap((choice) => [`${choice.title}: ${choice.body}`, `${choice.label}: ${choice.url}`, ""]), after],
-  };
-}
-
-/** `first_chat`: the first two steps done, then one button. */
-function firstChatBody(): Body {
-  const steps: Step[] = [
-    { title: "Set up DAEX", body: "On a computer or DAEX Cloud.", done: true },
-    { title: "Sign in", body: "Use this account.", done: true },
-    { title: "Start a chat", body: "Open a repo, pick an agent you use, and ask it something.", done: false },
-  ];
-  const action = { label: "Open DAEX", url: WEB_APP_URL };
-  return {
-    html: `${rowsTable(steps.map((step, index) => stepRow(step, index, index === steps.length - 1)))}
-<div style="margin:28px 0 0;">${button(action.label, action.url, true)}</div>`,
-    text: [
-      ...steps.map((step, index) => `${index + 1}. ${step.title}${step.done ? " (done)" : ""}: ${step.body}`),
-      "",
-      `${action.label}: ${action.url}`,
-    ],
-  };
+  return new Date(signedUpAtMs).toLocaleDateString("en-US", { month: "long", day: "numeric", timeZone: "UTC" }).replace(" ", "\u00A0");
 }
 
 /** The email for one account. Pure: everything it shows comes in. Kept short on purpose. */
@@ -414,76 +348,36 @@ function renderWelcomeEmail(input: {
   const name = input.firstName?.trim() || null;
   const start = input.variant === "start";
   const subject = start ? "Run your first agent in DAEX" : "One step left in DAEX";
-  const heading = start
-    ? `${name ? `Hi ${name}, let’s` : "Let’s"} run your first agent`
-    : `${name ? `Hi ${name}, one` : "One"} step left`;
-  const intro = start ? "Pick where DAEX runs. You don’t need your own computer." : "DAEX is set up. Now start a chat.";
-  const body = start ? startBody() : firstChatBody();
-  const footer = `You signed up for DAEX on ${signupDay(input.signedUpAtMs)}. This is our only getting-started email.`;
-  const text = [heading, intro, "", ...body.text, "", "--", footer, `Unsubscribe: ${input.unsubscribeUrl}`].join("\n");
-  return { subject, text, html: renderHtml({ subject, heading, intro, body: body.html, footer, unsubscribeUrl: input.unsubscribeUrl }) };
-}
-
-export function rowsTable(rows: string[]): string {
-  return `<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0">
-${rows.join("\n")}
-</table>`;
-}
-
-function stepRow(step: Step, index: number, last: boolean): string {
-  const marker = step.done
-    ? `<td width="24" height="24" align="center" valign="middle" bgcolor="${COLORS.done}" style="width:24px;height:24px;background:${COLORS.done};border-radius:12px;font:700 13px/24px ${FONT};color:#0a0a0f;">&#10003;</td>`
-    : `<td width="22" height="22" align="center" valign="middle" style="width:22px;height:22px;border:1px solid ${COLORS.accentBright};border-radius:12px;font:600 12px/22px ${FONT};color:${COLORS.accentBright};">${index + 1}</td>`;
-  return `<tr><td style="padding:0 0 ${last ? 0 : 16}px;">
-<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0"><tr>
-<td width="36" valign="top" style="width:36px;"><table role="presentation" cellpadding="0" cellspacing="0" border="0"><tr>${marker}</tr></table></td>
-<td valign="top" style="font:16px/24px ${FONT};color:${step.done ? COLORS.faint : COLORS.body};">
-<span style="font-weight:600;color:${step.done ? COLORS.muted : COLORS.heading};">${escapeHtml(step.title)}</span>&nbsp;&nbsp;${escapeHtml(step.body)}
-</td></tr></table>
-</td></tr>`;
-}
-
-/** A filled (primary) or outlined button. */
-export function button(label: string, url: string, primary: boolean): string {
-  const cell = primary
-    ? `bgcolor="${COLORS.accent}" style="background:${COLORS.accent};border-radius:10px;"`
-    : `style="border:1px solid ${COLORS.accentBright};border-radius:10px;"`;
-  const pad = primary ? "12px 20px" : "11px 19px";
-  return `<table role="presentation" cellpadding="0" cellspacing="0" border="0"><tr><td ${cell}><a href="${escapeHtml(url)}" style="display:inline-block;padding:${pad};font:600 15px/20px ${FONT};color:#ffffff;text-decoration:none;">${escapeHtml(label)}</a></td></tr></table>`;
-}
-
-/** A way to start, as a card; the primary one has the accent edge. */
-function choiceCard(choice: Choice, last: boolean): string {
-  const edge = choice.primary ? COLORS.accent : COLORS.border;
-  return `<tr><td style="padding:0 0 ${last ? 0 : 12}px;">
-<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0"><tr><td style="border:1px solid ${edge};border-radius:12px;padding:18px 20px;">
-<p style="margin:0 0 4px;font:600 16px/22px ${FONT};color:${COLORS.heading};">${escapeHtml(choice.title)}</p>
-<p style="margin:0 0 14px;font:15px/22px ${FONT};color:${COLORS.muted};">${escapeHtml(choice.body)}</p>
-${button(choice.label, choice.url, choice.primary)}
-</td></tr></table>
-</td></tr>`;
-}
-
-/** The welcome email's page; a lifecycle email passes its own `homeUrl` (the logo's link, with its UTM). */
-/** Without a `heading` (a plain letter), `intro` is only the inbox preview. */
-export function renderHtml(email: { subject: string; heading?: string; intro: string; body: string; footer: string; unsubscribeUrl: string; homeUrl?: string }): string {
-  return `<!doctype html>
-<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<meta name="color-scheme" content="dark"><meta name="supported-color-schemes" content="dark"><title>${escapeHtml(email.subject)}</title></head>
-<body style="margin:0;padding:0;background:${COLORS.page};">
-<div style="display:none;max-height:0;overflow:hidden;opacity:0;">${escapeHtml(email.intro)}</div>
-<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" bgcolor="${COLORS.page}" style="background:${COLORS.page};"><tr><td align="center" style="padding:40px 16px;">
-<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="max-width:480px;">
-<tr><td style="padding:0 4px 20px;"><a href="${escapeHtml(email.homeUrl ?? `${SITE_URL}/?${UTM}`)}" style="text-decoration:none;"><img src="${LOGO_URL}" width="72" height="35" alt="DAEX" style="display:block;border:0;font:700 24px ${FONT};color:${COLORS.heading};"></a></td></tr>
-<tr><td bgcolor="${COLORS.card}" style="background:${COLORS.card};border:1px solid ${COLORS.border};border-radius:14px;padding:32px;">
-${email.heading ? `<h1 style="margin:0 0 8px;font:700 24px/31px ${FONT};color:${COLORS.heading};">${escapeHtml(email.heading)}</h1>
-<p style="margin:0 0 24px;font:16px/24px ${FONT};color:${COLORS.muted};">${escapeHtml(email.intro)}</p>
-` : ""}${email.body}
-</td></tr>
-<tr><td style="padding:20px 4px 0;font:12px/18px ${FONT};color:${COLORS.faint};">${escapeHtml(email.footer)}
-<a href="${escapeHtml(email.unsubscribeUrl)}" style="color:${COLORS.muted};text-decoration:underline;">Unsubscribe</a></td></tr>
-</table></td></tr></table>
-</body></html>`;
+  const heading: [string, string] = start
+    ? [name ? `${name}, run your` : "Run your", "first agent"]
+    : [name ? `${name}, one step left` : "One step left", "Start a chat"];
+  const line = start ? "Start free in your browser. Nothing to install." : "Open a repo, pick an agent and ask it something.";
+  const action: EmailAction = { label: start ? "Start in your browser" : "Open DAEX", url: WEB_APP_URL };
+  const secondary: EmailAction | undefined = start ? { label: "Or download the desktop app", url: DOWNLOAD_URL } : undefined;
+  const footer = `You signed up for DAEX on ${signupDay(input.signedUpAtMs)}. This is a one-time email.`;
+  const text = [
+    heading.join(" "),
+    line,
+    "",
+    ...[action, ...(secondary ? [secondary] : [])].map(({ label, url }) => `${label}: ${url}`),
+    "",
+    footer,
+    `Unsubscribe: ${input.unsubscribeUrl}`,
+  ].join("\n");
+  const html = renderEmailPage({
+    subject,
+    preheader: line,
+    homeUrl: DOWNLOAD_URL,
+    art: "linux",
+    heading,
+    line,
+    action,
+    secondary,
+    body: "",
+    footer,
+    footerLink: { label: "Unsubscribe", url: input.unsubscribeUrl },
+  });
+  return { subject, text, html };
 }
 
 // ---------------------------------------------------------------------------
@@ -496,15 +390,15 @@ export function isUnsubscribeRequest(url: URL): boolean {
 /** A page with up to two buttons; the first is filled, the second outlined. */
 function page(status: number, title: string, body: string, forms: Array<{ action: string; label: string }> = []): Response {
   const button = forms.map((form, index) => {
-    const look = index === 0 ? `border:0;background:${COLORS.accent};` : `border:1px solid ${COLORS.accentBright};background:transparent;`;
-    return `<form method="post" action="${escapeHtml(form.action)}" style="margin:${index === 0 ? 24 : 12}px 0 0;"><button type="submit" style="cursor:pointer;${look}color:#fff;border-radius:10px;padding:12px 20px;font:600 15px/20px ${FONT};">${escapeHtml(form.label)}</button></form>`;
+    const look = index === 0 ? `border:0;background:${COLORS.violet};` : "border:1px solid rgba(201,184,255,.5);background:transparent;";
+    return `<form method="post" action="${escapeHtml(form.action)}" style="margin:${index === 0 ? 24 : 12}px 0 0;"><button type="submit" style="cursor:pointer;${look}color:#fff;border-radius:12px;padding:13px 22px;font:600 15px/20px ${FONT};">${escapeHtml(form.label)}</button></form>`;
   }).join("");
   const html = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex"><title>${escapeHtml(title)}</title></head>
-<body style="margin:0;background:${COLORS.page};"><div style="max-width:480px;margin:80px auto;padding:0 16px;">
-<img src="${LOGO_URL}" width="72" height="35" alt="DAEX" style="display:block;margin:0 0 20px;">
-<div style="background:${COLORS.card};border:1px solid ${COLORS.border};border-radius:14px;padding:32px;">
-<h1 style="margin:0 0 12px;font:700 22px/30px ${FONT};color:${COLORS.heading};">${escapeHtml(title)}</h1>
-<p style="margin:0;font:15px/23px ${FONT};color:${COLORS.body};">${escapeHtml(body)}</p>${button}
+<body style="margin:0;min-height:100vh;background:${COLORS.night} url('${BAND_IMAGE_URL}') 50% 100%/cover no-repeat;"><div style="max-width:480px;margin:0 auto;padding:72px 16px;">
+<img src="${LOGO_URL}" width="90" height="44" alt="DAEX" style="display:block;margin:0 0 20px;">
+<div style="background:rgba(17,15,26,.88);border:1px solid rgba(201,184,255,.22);border-radius:22px;padding:32px;">
+<h1 style="margin:0 0 10px;font:600 26px/32px ${FONT};letter-spacing:-.02em;color:#fff;">${escapeHtml(title)}</h1>
+<p style="margin:0;font:16px/24px ${FONT};color:#c8c4d6;">${escapeHtml(body)}</p>${button}
 </div></div></body></html>`;
   return new Response(html, {
     status,

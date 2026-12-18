@@ -178,3 +178,266 @@ final class FrameStreamServerTests: XCTestCase {
         XCTAssertEqual(server.readerCount, 0)
     }
 }
+
+final class InputPacingAndEffectTests: XCTestCase {
+    func testSwipePacerStepsAtHighRateWithCrispReleaseVelocity() {
+        let points = SwipePacer.planSwipe(
+            start: DevicePoint(x: 330, y: 430, space: .screen),
+            end: DevicePoint(x: 70, y: 430, space: .screen),
+            durationMs: 180
+        )
+        // 180ms at ~100Hz -> 18 move steps + 1 start point = 19 points.
+        XCTAssertGreaterThanOrEqual(points.count, 13)
+        XCTAssertLessThanOrEqual(points.count, 25)
+        XCTAssertEqual(points.first?.x ?? -1, 330, accuracy: 0.001)
+        XCTAssertEqual(points.first?.atMs, 0)
+        XCTAssertEqual(points.last?.x ?? -1, 70, accuracy: 0.001)
+        XCTAssertEqual(points.last?.atMs, 180)
+        // Last two points must have non-zero movement (no stationary end dwell).
+        let penult = points[points.count - 2]
+        let last = points[points.count - 1]
+        XCTAssertGreaterThan(abs(last.x - penult.x), 5.0)
+    }
+
+    func testAdvanceIndexDropsStaleIntermediateMovesButNeverFinalPoint() {
+        let waypoints = [
+            ScheduledTouchPoint(x: 0, y: 0, atMs: 0),
+            ScheduledTouchPoint(x: 25, y: 0, atMs: 10),
+            ScheduledTouchPoint(x: 50, y: 0, atMs: 20),
+            ScheduledTouchPoint(x: 75, y: 0, atMs: 30),
+            ScheduledTouchPoint(x: 100, y: 0, atMs: 40),
+        ]
+        // At elapsed 80ms, waypoints 1, 2, 3 are all stale; index jumps to 3 (or 4) without dropping final point 4.
+        let (nextIdx, dropped) = SwipePacer.advanceIndex(from: 1, waypoints: waypoints, elapsedMs: 80)
+        XCTAssertGreaterThan(dropped, 0)
+        XCTAssertLessThanOrEqual(nextIdx, waypoints.count - 1)
+        XCTAssertEqual(waypoints.last?.x, 100)
+    }
+
+    func testFrameHashMasksTopStatusBarBand() {
+        let width = 100
+        let height = 200
+        let bytesPerRow = width * 4
+        let bufferA = [UInt8](repeating: 42, count: height * bytesPerRow)
+        var bufferB = bufferA
+        // Modify pixels inside top 6% status bar (rows 0..11) — hash MUST stay identical.
+        for row in 0..<12 {
+            bufferB[row * bytesPerRow + 10] = 255
+        }
+        let hashA = bufferA.withUnsafeBytes { ptr in
+            FrameHashMask.hashBGRA(baseAddress: ptr.baseAddress!, width: width, height: height, bytesPerRow: bytesPerRow)
+        }
+        let hashB = bufferB.withUnsafeBytes { ptr in
+            FrameHashMask.hashBGRA(baseAddress: ptr.baseAddress!, width: width, height: height, bytesPerRow: bytesPerRow)
+        }
+        XCTAssertNotNil(hashA)
+        XCTAssertEqual(hashA, hashB, "Clock/status-bar pixel changes in top 6% must not alter frame hash")
+
+        // Modify a pixel well below status bar (row 50) — hash MUST change.
+        bufferB[50 * bytesPerRow + 10] = 200
+        let hashC = bufferB.withUnsafeBytes { ptr in
+            FrameHashMask.hashBGRA(baseAddress: ptr.baseAddress!, width: width, height: height, bytesPerRow: bytesPerRow)
+        }
+        XCTAssertNotEqual(hashA, hashC, "Content pixel changes below status bar must alter frame hash")
+    }
+
+    func testRubberBandSnapBackDoesNotFalsePositiveAsObserved() async {
+        // Simulates Photos edge swipe: baseline 10 -> bounce 11, 12 -> snaps back to 10 and stays at 10.
+        final class FakeClock: @unchecked Sendable {
+            var ms: Double = 0
+            var idx = 0
+            let seq = [11, 12, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10]
+        }
+        let clock = FakeClock()
+        let result = await InputEffectPoller.waitForEffect(
+            before: 10,
+            budgetMs: 400,
+            settleMs: 120,
+            pollIntervalMs: 16,
+            nowMs: { clock.ms },
+            sleepMs: { step in clock.ms += Double(step) },
+            readHash: {
+                let value = clock.seq[min(clock.idx, clock.seq.count - 1)]
+                clock.idx += 1
+                return value
+            }
+        )
+        XCTAssertFalse(result.changed, "Rubber-band snap-back must not report observed change")
+        XCTAssertEqual(result.finalHash, 10)
+        // Early-exited once settled back at baseline, well under 400ms.
+        XCTAssertLessThan(clock.ms, 300)
+    }
+
+    func testGenuineSettledSwipeEarlyExitsAsObserved() async {
+        final class FakeClock: @unchecked Sendable {
+            var ms: Double = 0
+            var idx = 0
+            let seq = [11, 12, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20]
+        }
+        let clock = FakeClock()
+        let result = await InputEffectPoller.waitForEffect(
+            before: 10,
+            budgetMs: 400,
+            settleMs: 120,
+            pollIntervalMs: 16,
+            nowMs: { clock.ms },
+            sleepMs: { step in clock.ms += Double(step) },
+            readHash: {
+                let value = clock.seq[min(clock.idx, clock.seq.count - 1)]
+                clock.idx += 1
+                return value
+            }
+        )
+        XCTAssertTrue(result.changed)
+        XCTAssertEqual(result.finalHash, 20)
+        XCTAssertLessThan(clock.ms, 300)
+    }
+
+    func testAccessibilitySearchMatchesAnyRolePastCap() {
+        let search = AccessibilitySearch(["label": "Privacy", "type": "Cell"])
+        XCTAssertTrue(search.matchesAnyRole(["type": "Cell", "AXLabel": "Privacy & Security"]))
+        XCTAssertFalse(search.matchesAnyRole(["type": "Cell", "AXLabel": "Privately"]))
+        XCTAssertFalse(search.matchesAnyRole(["type": "Button", "AXLabel": "Privacy"]))
+    }
+
+    func testAdaptiveEarlyExitSettleForSnappyTapAndRubberBandSafety() async {
+        // Snappy tap: changes on frame 2 and stabilizes for 2 consecutive frames -> exits in ~64ms (well under 400ms).
+        final class TapClock: @unchecked Sendable {
+            var ms: Double = 0
+            var idx = 0
+            let seq = [10, 20, 20, 20, 20]
+        }
+        let tapClock = TapClock()
+        let tapResult = await InputEffectPoller.waitForEffect(
+            before: 10,
+            budgetMs: 400,
+            settleMs: 0,
+            pollIntervalMs: 16,
+            adaptiveSettleMs: InputEffectPoller.defaultTapMinSettleMs,
+            minStableFrames: 2,
+            nowMs: { tapClock.ms },
+            sleepMs: { step in tapClock.ms += Double(step) },
+            readHash: {
+                let value = tapClock.seq[min(tapClock.idx, tapClock.seq.count - 1)]
+                tapClock.idx += 1
+                return value
+            }
+        )
+        XCTAssertTrue(tapResult.changed)
+        XCTAssertEqual(tapResult.finalHash, 20)
+        XCTAssertLessThanOrEqual(tapResult.elapsedMs, 80)
+
+        // Active push-navigation animation on tap (every frame distinct): exits in ~64ms once 3 distinct frames confirm transition.
+        final class PushClock: @unchecked Sendable {
+            var ms: Double = 0
+            var idx = 0
+            let seq = [10, 21, 22, 23, 24, 25, 26]
+        }
+        let pushClock = PushClock()
+        let pushResult = await InputEffectPoller.waitForEffect(
+            before: 10,
+            budgetMs: 400,
+            settleMs: 0,
+            pollIntervalMs: 16,
+            adaptiveSettleMs: InputEffectPoller.defaultTapMinSettleMs,
+            minStableFrames: 2,
+            allowActiveTransitionExit: true,
+            nowMs: { pushClock.ms },
+            sleepMs: { step in pushClock.ms += Double(step) },
+            readHash: {
+                let value = pushClock.seq[min(pushClock.idx, pushClock.seq.count - 1)]
+                pushClock.idx += 1
+                return value
+            }
+        )
+        XCTAssertTrue(pushResult.changed)
+        XCTAssertLessThanOrEqual(pushResult.elapsedMs, 80)
+
+        // Rubber-band snap-back with adaptive swipe settle: bounces 11 -> 12 -> snaps back to 10.
+        final class BounceClock: @unchecked Sendable {
+            var ms: Double = 0
+            var idx = 0
+            let seq = [11, 12, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10]
+        }
+        let bounceClock = BounceClock()
+        let bounceResult = await InputEffectPoller.waitForEffect(
+            before: 10,
+            budgetMs: 400,
+            settleMs: InputEffectPoller.defaultSwipeSettleMs,
+            pollIntervalMs: 16,
+            adaptiveSettleMs: InputEffectPoller.defaultAdaptiveSwipeMinSettleMs,
+            minStableFrames: 2,
+            nowMs: { bounceClock.ms },
+            sleepMs: { step in bounceClock.ms += Double(step) },
+            readHash: {
+                let value = bounceClock.seq[min(bounceClock.idx, bounceClock.seq.count - 1)]
+                bounceClock.idx += 1
+                return value
+            }
+        )
+        XCTAssertFalse(bounceResult.changed, "Adaptive swipe settle must still reject rubber-band snap-back")
+        XCTAssertEqual(bounceResult.finalHash, 10)
+    }
+
+    func testFrameSettlerWaitsForQuiescenceAndWatchDetectsChange() async {
+        final class SeqClock: @unchecked Sendable {
+            var ms: Double = 0
+            var idx = 0
+            let stamps: [FrameStampSample]
+            init(_ stamps: [FrameStampSample]) { self.stamps = stamps }
+            func next() -> FrameStampSample {
+                let s = stamps[min(idx, stamps.count - 1)]
+                idx += 1
+                return s
+            }
+        }
+        // Screen animates (10 -> 11 -> 12) then stabilizes at 12.
+        let settleClock = SeqClock([
+            .init(hash: 10, frameSeq: 1),
+            .init(hash: 11, frameSeq: 2),
+            .init(hash: 12, frameSeq: 3),
+            .init(hash: 12, frameSeq: 3),
+            .init(hash: 12, frameSeq: 3),
+            .init(hash: 12, frameSeq: 3),
+            .init(hash: 12, frameSeq: 3),
+            .init(hash: 12, frameSeq: 3),
+        ])
+        let settled = await FrameSettler.waitForSettle(
+            quietMs: 64,
+            timeoutMs: 1_000,
+            waitForChange: true,
+            pollIntervalMs: 16,
+            nowMs: { settleClock.ms },
+            sleepMs: { step in settleClock.ms += Double(step) },
+            readStamp: { settleClock.next() }
+        )
+        XCTAssertTrue(settled.settled)
+        XCTAssertTrue(settled.changed)
+        XCTAssertEqual(settled.hash, 12)
+        XCTAssertEqual(settled.frameSeq, 3)
+        XCTAssertEqual(settled.changes, 2)
+
+        // Watch waits for frame change from baseline hash 10 and settles at 20.
+        let watchClock = SeqClock([
+            .init(hash: 10, frameSeq: 1),
+            .init(hash: 10, frameSeq: 1),
+            .init(hash: 20, frameSeq: 2),
+            .init(hash: 20, frameSeq: 2),
+            .init(hash: 20, frameSeq: 2),
+            .init(hash: 20, frameSeq: 2),
+        ])
+        let watched = await FrameSettler.waitForChange(
+            sinceHash: 10,
+            timeoutMs: 1_000,
+            settleMs: 32,
+            pollIntervalMs: 16,
+            nowMs: { watchClock.ms },
+            sleepMs: { step in watchClock.ms += Double(step) },
+            readStamp: { watchClock.next() }
+        )
+        XCTAssertTrue(watched.changed)
+        XCTAssertTrue(watched.settled)
+        XCTAssertEqual(watched.hash, 20)
+        XCTAssertEqual(watched.frameSeq, 2)
+    }
+}

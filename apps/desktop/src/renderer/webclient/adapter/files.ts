@@ -205,16 +205,22 @@ export function createFilesNamespace(infra: AdapterInfra): AdeNamespace<"files">
     readFileRange: async (args: unknown, pin?: RuntimePinArg): Promise<FilesReadFileRangeResult> => {
       guardPin("readFileRange", pin);
       const record = asRecord(args);
-      return await requestResult("readFileRange", args, {
-        path: stringField(record, "path"),
-        encoding: "utf-8",
-        content: "",
-        rangeStart: numberField(record, "offset") ?? 0,
-        rangeEnd: numberField(record, "offset") ?? 0,
-        nextOffset: null,
-        totalSize: 0,
-        eof: true,
-      });
+      return await requestResult(
+        "readFileRange",
+        args,
+        {
+          path: stringField(record, "path"),
+          encoding: "utf-8",
+          content: "",
+          rangeStart: numberField(record, "offset") ?? 0,
+          rangeEnd: numberField(record, "offset") ?? 0,
+          nextOffset: null,
+          totalSize: 0,
+          eof: true,
+        },
+        // Surface transport errors so streamed previews and downloads never silently truncate.
+        { surfaceErrors: true },
+      );
     },
     readHarnessArtifact: async (args: unknown, pin?: RuntimePinArg): Promise<HarnessArtifactContent> => {
       guardPin("readHarnessArtifact", pin);

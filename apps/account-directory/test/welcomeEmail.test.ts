@@ -145,8 +145,6 @@ describe("day-2 welcome email", () => {
     const okCall = resendCalls.find((call) => call.account === "ok")!;
     expect(resendCalls.filter((call) => call.account === "ok")).toHaveLength(1);
     expect(okCall.from).toBe("DAEX <notifications@daex.dev>");
-    expect(okCall.html).toContain("https://daex.dev/logo.png");
-    expect(okCall.html).toContain("https://daex.dev/?utm_source=email");
     expect(resendCalls.filter((call) => call.account === "resend_down")).toHaveLength(3);
   });
 

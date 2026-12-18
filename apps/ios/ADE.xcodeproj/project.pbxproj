@@ -316,6 +316,8 @@
 		A36F58C3E472C4D78D537CD3 /* DeviceActions.swift in Sources */ = {isa = PBXBuildFile; fileRef = F3F88FBFE47ACEBD521D3D70 /* DeviceActions.swift */; };
 		E1000000000000000000AB0E /* AppleDeviceViewerModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = D1000000000000000000AB0E /* AppleDeviceViewerModel.swift */; };
 		E2000000000000000000AD01 /* AndroidDeviceViewer.swift in Sources */ = {isa = PBXBuildFile; fileRef = D2000000000000000000AD01 /* AndroidDeviceViewer.swift */; };
+		BD72E25379D5281737F3308A /* WorkToolsBrowserPreviewFixture.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3A19387D67F40AA300190EE1 /* WorkToolsBrowserPreviewFixture.swift */; };
+		70C8970411A89B854EEF21C9 /* DevicePaneControls.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3F19E2DB18C2A3D6E13D7035 /* DevicePaneControls.swift */; };
 		E2000000000000000000AD02 /* AndroidDeviceViewerModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = D2000000000000000000AD02 /* AndroidDeviceViewerModel.swift */; };
 		E2000000000000000000AD1A /* AppleStreamSession.swift in Sources */ = {isa = PBXBuildFile; fileRef = D2000000000000000000AD1A /* AppleStreamSession.swift */; };
 		E1000000000000000000AB0C /* AppleDeviceControl.swift in Sources */ = {isa = PBXBuildFile; fileRef = D1000000000000000000AB0C /* AppleDeviceControl.swift */; };
@@ -484,6 +486,7 @@
 		B1D40000000000000000A001 /* GlobalDictationPill.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1D40000000000000000A002 /* GlobalDictationPill.swift */; };
 		D1C7A70000000000000002B1 /* LiveDictationView.swift in Sources */ = {isa = PBXBuildFile; fileRef = D1C7A70000000000000002A1 /* LiveDictationView.swift */; };
 		7B70BE6839672E5D2D006B28 /* ADETests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 14C0DF7FEB4C2EB854BAC888 /* ADETests.swift */; };
+		2D0D325A4842B988D42EBBB1 /* MachineDesktopLifecycleTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = D0BB8B2BA3D13B1F0427E276 /* MachineDesktopLifecycleTests.swift */; };
 		D30000000000000000000011 /* ActivityDrawerModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = D30000000000000000000001 /* ActivityDrawerModel.swift */; };
 		D30000000000000000000012 /* ActivityBellButton.swift in Sources */ = {isa = PBXBuildFile; fileRef = D30000000000000000000002 /* ActivityBellButton.swift */; };
 		D30000000000000000000013 /* ActivityDrawerSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = D30000000000000000000003 /* ActivityDrawerSheet.swift */; };
@@ -693,6 +696,12 @@
 		E2000000000000000000DE12 /* PrDirectViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = D2000000000000000000DE12 /* PrDirectViews.swift */; };
 		E2000000000000000000DE0A /* StartOnPicker.swift in Sources */ = {isa = PBXBuildFile; fileRef = D2000000000000000000DE0A /* StartOnPicker.swift */; };
 		E2000000000000000000DE0B /* DeleteProjectSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = D2000000000000000000DE0B /* DeleteProjectSheet.swift */; };
+		A3E139A8A294A85873649223 /* MachineDesktopViewerSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = 443AC0FE4FA495164F501988 /* MachineDesktopViewerSheet.swift */; };
+		C6D648C10B45E28DE8EF53AE /* MachineDesktopPlayerChrome.swift in Sources */ = {isa = PBXBuildFile; fileRef = 49CFFBE31D3844B55D8777B7 /* MachineDesktopPlayerChrome.swift */; };
+		846F132C7645509E9F7A5AA8 /* MachineScreensCopy.swift in Sources */ = {isa = PBXBuildFile; fileRef = DD7DDA915970366BAC067F40 /* MachineScreensCopy.swift */; };
+		5E18B3F8389B8E3C63286C56 /* MachineDesktopPlayerPreviews.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8797ED9F9A93DF21AD805380 /* MachineDesktopPlayerPreviews.swift */; };
+		07EB501631CEFD5898A63612 /* MachineDesktopPlayer.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8665D73C478342C46783932F /* MachineDesktopPlayer.swift */; };
+		4C443CF2901A52D269EA17E7 /* MachineDesktopLifecycle.swift in Sources */ = {isa = PBXBuildFile; fileRef = C7DF70DAA24BC2BB0CEDAE1E /* MachineDesktopLifecycle.swift */; };
 		E2000000000000000000DE0C /* ProjectLocationScreen.swift in Sources */ = {isa = PBXBuildFile; fileRef = D2000000000000000000DE0C /* ProjectLocationScreen.swift */; };
 		E20000000000000000000F04 /* WorkRemoteMachineRows.swift in Sources */ = {isa = PBXBuildFile; fileRef = D20000000000000000000F04 /* WorkRemoteMachineRows.swift */; };
 		5E0000000000000000000B01 /* Sentry in Frameworks */ = {isa = PBXBuildFile; productRef = 5E0000000000000000000A02 /* Sentry */; };
@@ -961,6 +970,8 @@
 		F3F88FBFE47ACEBD521D3D70 /* DeviceActions.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = DeviceActions.swift; path = ADE/Views/Work/DeviceActions.swift; sourceTree = "<group>"; };
 		D1000000000000000000AB0E /* AppleDeviceViewerModel.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = AppleDeviceViewerModel.swift; path = ADE/Views/Work/AppleDeviceViewerModel.swift; sourceTree = "<group>"; };
 		D2000000000000000000AD01 /* AndroidDeviceViewer.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = AndroidDeviceViewer.swift; path = ADE/Views/Work/AndroidDeviceViewer.swift; sourceTree = "<group>"; };
+		3A19387D67F40AA300190EE1 /* WorkToolsBrowserPreviewFixture.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = WorkToolsBrowserPreviewFixture.swift; path = ADE/Views/Work/WorkToolsBrowserPreviewFixture.swift; sourceTree = "<group>"; };
+		3F19E2DB18C2A3D6E13D7035 /* DevicePaneControls.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = DevicePaneControls.swift; path = ADE/Views/Work/DevicePaneControls.swift; sourceTree = "<group>"; };
 		D2000000000000000000AD02 /* AndroidDeviceViewerModel.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = AndroidDeviceViewerModel.swift; path = ADE/Views/Work/AndroidDeviceViewerModel.swift; sourceTree = "<group>"; };
 		D2000000000000000000AD1A /* AppleStreamSession.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = AppleStreamSession.swift; path = ADE/Views/Work/AppleStreamSession.swift; sourceTree = "<group>"; };
 		D1000000000000000000AB0C /* AppleDeviceControl.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = AppleDeviceControl.swift; path = ADE/Views/Work/AppleDeviceControl.swift; sourceTree = "<group>"; };
@@ -1158,6 +1169,7 @@
 		D2000000000000000000C0F1 /* HubComposerFleetDestination.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = HubComposerFleetDestination.swift; path = ADE/Views/Hub/HubComposerFleetDestination.swift; sourceTree = "<group>"; };
 		F40000000000000000000002 /* PersonalChatsScreen.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = PersonalChatsScreen.swift; path = ADE/Views/PersonalChats/PersonalChatsScreen.swift; sourceTree = "<group>"; };
 		14C0DF7FEB4C2EB854BAC888 /* ADETests.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = ADETests.swift; path = ADETests/ADETests.swift; sourceTree = "<group>"; };
+		D0BB8B2BA3D13B1F0427E276 /* MachineDesktopLifecycleTests.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = MachineDesktopLifecycleTests.swift; path = ADETests/MachineDesktopLifecycleTests.swift; sourceTree = "<group>"; };
 		D30000000000000000000001 /* ActivityDrawerModel.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = ActivityDrawerModel.swift; path = ADE/Views/Activity/ActivityDrawerModel.swift; sourceTree = "<group>"; };
 		D30000000000000000000002 /* ActivityBellButton.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = ActivityBellButton.swift; path = ADE/Views/Activity/ActivityBellButton.swift; sourceTree = "<group>"; };
 		D30000000000000000000003 /* ActivityDrawerSheet.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = ActivityDrawerSheet.swift; path = ADE/Views/Activity/ActivityDrawerSheet.swift; sourceTree = "<group>"; };
@@ -1415,6 +1427,12 @@
 		D2000000000000000000DE12 /* PrDirectViews.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = PrDirectViews.swift; path = ADE/Views/PRs/PrDirectViews.swift; sourceTree = "<group>"; };
 		D2000000000000000000DE0A /* StartOnPicker.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = StartOnPicker.swift; path = ADE/Views/Components/StartOnPicker.swift; sourceTree = "<group>"; };
 		D2000000000000000000DE0B /* DeleteProjectSheet.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = DeleteProjectSheet.swift; path = ADE/Views/Hub/DeleteProjectSheet.swift; sourceTree = "<group>"; };
+		443AC0FE4FA495164F501988 /* MachineDesktopViewerSheet.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = MachineDesktopViewerSheet.swift; path = ADE/Views/Hub/MachineDesktopViewerSheet.swift; sourceTree = "<group>"; };
+		49CFFBE31D3844B55D8777B7 /* MachineDesktopPlayerChrome.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = MachineDesktopPlayerChrome.swift; path = ADE/Views/Hub/MachineDesktopPlayerChrome.swift; sourceTree = "<group>"; };
+		DD7DDA915970366BAC067F40 /* MachineScreensCopy.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = MachineScreensCopy.swift; path = ADE/Views/Hub/MachineScreensCopy.swift; sourceTree = "<group>"; };
+		8797ED9F9A93DF21AD805380 /* MachineDesktopPlayerPreviews.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = MachineDesktopPlayerPreviews.swift; path = ADE/Views/Hub/MachineDesktopPlayerPreviews.swift; sourceTree = "<group>"; };
+		8665D73C478342C46783932F /* MachineDesktopPlayer.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = MachineDesktopPlayer.swift; path = ADE/Views/Hub/MachineDesktopPlayer.swift; sourceTree = "<group>"; };
+		C7DF70DAA24BC2BB0CEDAE1E /* MachineDesktopLifecycle.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = MachineDesktopLifecycle.swift; path = ADE/Views/Hub/MachineDesktopLifecycle.swift; sourceTree = "<group>"; };
 		D2000000000000000000DE0C /* ProjectLocationScreen.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = ProjectLocationScreen.swift; path = ADE/Views/Hub/ProjectLocationScreen.swift; sourceTree = "<group>"; };
 		D20000000000000000000F04 /* WorkRemoteMachineRows.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = WorkRemoteMachineRows.swift; path = ADE/Views/Work/WorkRemoteMachineRows.swift; sourceTree = "<group>"; };
 		5E0000000000000000000C01 /* CrashReporting.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = CrashReporting.swift; path = ADE/Services/CrashReporting.swift; sourceTree = "<group>"; };
@@ -1688,6 +1706,12 @@
 				D2000000000000000000DE0F /* HubPhoneLayout.swift */,
 				D2000000000000000000DE0A /* StartOnPicker.swift */,
 				D2000000000000000000DE0B /* DeleteProjectSheet.swift */,
+				443AC0FE4FA495164F501988 /* MachineDesktopViewerSheet.swift */,
+				49CFFBE31D3844B55D8777B7 /* MachineDesktopPlayerChrome.swift */,
+				DD7DDA915970366BAC067F40 /* MachineScreensCopy.swift */,
+				8797ED9F9A93DF21AD805380 /* MachineDesktopPlayerPreviews.swift */,
+				8665D73C478342C46783932F /* MachineDesktopPlayer.swift */,
+				C7DF70DAA24BC2BB0CEDAE1E /* MachineDesktopLifecycle.swift */,
 				D2000000000000000000DE0C /* ProjectLocationScreen.swift */,
 				AC8000000000000000000001 /* ProjectHostRecoveryScreen.swift */,
 				A1E700000000000000000003 /* UpdateGateViews.swift */,
@@ -1968,6 +1992,8 @@
 				F3F88FBFE47ACEBD521D3D70 /* DeviceActions.swift */,
 				D1000000000000000000AB0E /* AppleDeviceViewerModel.swift */,
 				D2000000000000000000AD01 /* AndroidDeviceViewer.swift */,
+				3A19387D67F40AA300190EE1 /* WorkToolsBrowserPreviewFixture.swift */,
+				3F19E2DB18C2A3D6E13D7035 /* DevicePaneControls.swift */,
 				D2000000000000000000AD02 /* AndroidDeviceViewerModel.swift */,
 				D2000000000000000000AD1A /* AppleStreamSession.swift */,
 				D1000000000000000000AB0C /* AppleDeviceControl.swift */,
@@ -2377,6 +2403,7 @@
 			isa = PBXGroup;
 			children = (
 				14C0DF7FEB4C2EB854BAC888 /* ADETests.swift */,
+				D0BB8B2BA3D13B1F0427E276 /* MachineDesktopLifecycleTests.swift */,
 				AC8000000000000000000002 /* ProjectHostRecoveryTests.swift */,
 				B70000000000000000000003 /* SyncRecoveryPolicyTests.swift */,
 				B7000000000000000000001F /* PairedHostCredentialStateTests.swift */,
@@ -2932,6 +2959,12 @@
 				E2000000000000000000DE0F /* HubPhoneLayout.swift in Sources */,
 				E2000000000000000000DE0A /* StartOnPicker.swift in Sources */,
 				E2000000000000000000DE0B /* DeleteProjectSheet.swift in Sources */,
+				A3E139A8A294A85873649223 /* MachineDesktopViewerSheet.swift in Sources */,
+				C6D648C10B45E28DE8EF53AE /* MachineDesktopPlayerChrome.swift in Sources */,
+				846F132C7645509E9F7A5AA8 /* MachineScreensCopy.swift in Sources */,
+				5E18B3F8389B8E3C63286C56 /* MachineDesktopPlayerPreviews.swift in Sources */,
+				07EB501631CEFD5898A63612 /* MachineDesktopPlayer.swift in Sources */,
+				4C443CF2901A52D269EA17E7 /* MachineDesktopLifecycle.swift in Sources */,
 				E2000000000000000000DE0C /* ProjectLocationScreen.swift in Sources */,
 				AC8100000000000000000001 /* ProjectHostRecoveryScreen.swift in Sources */,
 				A1E700000000000000000004 /* UpdateGateViews.swift in Sources */,
@@ -3223,6 +3256,8 @@
 				A36F58C3E472C4D78D537CD3 /* DeviceActions.swift in Sources */,
 				E1000000000000000000AB0E /* AppleDeviceViewerModel.swift in Sources */,
 				E2000000000000000000AD01 /* AndroidDeviceViewer.swift in Sources */,
+				BD72E25379D5281737F3308A /* WorkToolsBrowserPreviewFixture.swift in Sources */,
+				70C8970411A89B854EEF21C9 /* DevicePaneControls.swift in Sources */,
 				E2000000000000000000AD02 /* AndroidDeviceViewerModel.swift in Sources */,
 				E2000000000000000000AD1A /* AppleStreamSession.swift in Sources */,
 				E1000000000000000000AB0C /* AppleDeviceControl.swift in Sources */,
@@ -3340,6 +3375,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				7B70BE6839672E5D2D006B28 /* ADETests.swift in Sources */,
+				2D0D325A4842B988D42EBBB1 /* MachineDesktopLifecycleTests.swift in Sources */,
 				AC8100000000000000000002 /* ProjectHostRecoveryTests.swift in Sources */,
 				B70000000000000000000004 /* SyncRecoveryPolicyTests.swift in Sources */,
 				B7000000000000000000002F /* PairedHostCredentialStateTests.swift in Sources */,
@@ -3589,7 +3625,7 @@
 				GCC_WARN_UNUSED_VARIABLE = YES;
 				MTL_ENABLE_DEBUG_INFO = NO;
 				MTL_FAST_MATH = YES;
-				MARKETING_VERSION = 1.1.17;
+				MARKETING_VERSION = 1.1.18;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SWIFT_OPTIMIZATION_LEVEL = "-Owholemodule";
 				SWIFT_VERSION = 5.0;
@@ -3646,7 +3682,7 @@
 				GCC_WARN_UNUSED_VARIABLE = YES;
 				MTL_ENABLE_DEBUG_INFO = NO;
 				MTL_FAST_MATH = YES;
-				MARKETING_VERSION = 1.1.17;
+				MARKETING_VERSION = 1.1.18;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SWIFT_COMPILATION_MODE = singlefile;
 				SWIFT_OPTIMIZATION_LEVEL = "-O";
@@ -3775,7 +3811,7 @@
 				MTL_ENABLE_DEBUG_INFO = INCLUDE_SOURCE;
 				MTL_FAST_MATH = YES;
 				ONLY_ACTIVE_ARCH = YES;
-				MARKETING_VERSION = 1.1.17;
+				MARKETING_VERSION = 1.1.18;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SWIFT_ACTIVE_COMPILATION_CONDITIONS = DEBUG;
 				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
@@ -3872,7 +3908,7 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				MARKETING_VERSION = 1.1.17;
+				MARKETING_VERSION = 1.1.18;
 				PRODUCT_BUNDLE_IDENTIFIER = com.ade.ios.Clip;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SDKROOT = iphoneos;
@@ -3905,7 +3941,7 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				MARKETING_VERSION = 1.1.17;
+				MARKETING_VERSION = 1.1.18;
 				PRODUCT_BUNDLE_IDENTIFIER = com.ade.ios.Clip;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SDKROOT = iphoneos;
@@ -3939,7 +3975,7 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				MARKETING_VERSION = 1.1.17;
+				MARKETING_VERSION = 1.1.18;
 				PRODUCT_BUNDLE_IDENTIFIER = com.ade.ios.Clip;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SDKROOT = iphoneos;

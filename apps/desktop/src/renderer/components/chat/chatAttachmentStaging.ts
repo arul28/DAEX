@@ -44,6 +44,8 @@ export function planAttachmentStaging(args: {
   mode: ChatAttachmentStagingMode;
   sourcePath: string | null | undefined;
   requiresByteConversion: boolean;
+  /** Custom byte cap when bytes are held locally for a destination with its own limit (e.g. DAEX Cloud's 25 MB upload cap). */
+  holdMaxBytes?: number;
 }): AttachmentStagingPlan {
   const sourcePath = args.sourcePath?.trim() ?? "";
   if (
@@ -53,7 +55,7 @@ export function planAttachmentStaging(args: {
   ) {
     return {
       transport: "bytes",
-      maxBytes: Math.min(args.mode.maxBytes, LEGACY_MAX_CHAT_ATTACHMENT_BYTES),
+      maxBytes: args.holdMaxBytes ?? Math.min(args.mode.maxBytes, LEGACY_MAX_CHAT_ATTACHMENT_BYTES),
     };
   }
   return { transport: "path", sourcePath, maxBytes: args.mode.maxBytes };

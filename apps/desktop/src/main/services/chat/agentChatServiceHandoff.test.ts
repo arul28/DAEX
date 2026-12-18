@@ -438,7 +438,8 @@ describe("createAgentChatService", () => {
       expect(mockState.sessions.size).toBe(1);
     });
 
-    it("fork handoff rejects a differing target lane", async () => {
+    it("fork handoff into a differing target lane uses portable replay instead of a source-worktree native fork", async () => {
+      installRealTranscriptParser();
       const { service } = createService();
       const source = await service.createSession({
         laneId: "lane-1",
@@ -447,15 +448,34 @@ describe("createAgentChatService", () => {
         modelId: "openai/gpt-5.5",
       });
       source.threadId = "source-thread-1";
+      writeTestTranscriptEnvelopes(source.id, [
+        { sessionId: source.id, timestamp: "2026-07-10T11:01:00.000Z", event: { type: "user_message", messageId: "m-1", text: "Audit the lane routing.", turnId: "turn-1" } },
+        { sessionId: source.id, timestamp: "2026-07-10T11:01:10.000Z", event: { type: "text", messageId: "m-2", text: "Audited lane routing.", turnId: "turn-1" } },
+        { sessionId: source.id, timestamp: "2026-07-10T11:01:20.000Z", event: { type: "done", turnId: "turn-1", status: "completed" } },
+      ] as AgentChatEventEnvelope[]);
+
+      const beforeRequests = mockState.codexRequestPayloads.length;
+      const result = await service.handoffSession({
+        sourceSessionId: source.id,
+        targetModelId: "openai/gpt-5.5",
+        mode: "fork",
+        targetLaneId: "lane-2",
+      });
+
+      expect(result.session.laneId).toBe("lane-2");
+      expect(result.session.threadId ?? null).not.toBe("source-thread-1");
+      const methods = mockState.codexRequestPayloads.slice(beforeRequests).map((payload) => String(payload.method ?? ""));
+      expect(methods).not.toContain("thread/fork");
+      const persisted = readPersistedChatState(result.session.id);
+      expect(persisted?.pendingTranscriptReplay).toContain("Audit the lane routing.");
+      expect(persisted?.pendingTranscriptReplay).toContain("separate git worktree and branch");
 
       await expect(service.handoffSession({
         sourceSessionId: source.id,
         targetModelId: "openai/gpt-5.5",
         mode: "fork",
-        targetLaneId: "lane-2",
-      })).rejects.toThrow("keeps the new chat in the source lane");
-      expect(source.laneId).toBe("lane-1");
-      expect(mockState.sessions.size).toBe(1);
+        targetLaneId: "lane-nope",
+      })).rejects.toThrow("Unknown or unavailable lane");
     });
 
     it("does not seed Codex brief handoffs as provider goals", async () => {
@@ -657,9 +677,9 @@ describe("createAgentChatService", () => {
       expect((await service.getSessionSummary(source.id))?.instanceId).toBe(work.id);
     });
 
-    it("forks from an earlier turn with only the turns through it", async () => {
+    it("cuts off later turns and post-cutoff metadata/artifacts for both fork and brief handoffs", async () => {
       installRealTranscriptParser();
-      const { service } = createService();
+      const { service, sessionService } = createService();
       const source = await service.createSession({
         laneId: "lane-1",
         provider: "codex",
@@ -667,26 +687,66 @@ describe("createAgentChatService", () => {
         modelId: "openai/gpt-5.5",
       });
       source.threadId = "source-thread-fork-point";
-      const turn = (turnId: string, minute: number, text: string): AgentChatEventEnvelope[] => [
+      sessionService.updateMeta({
+        sessionId: source.id,
+        title: "POST-CUTOFF-TITLE",
+        goal: "POST-CUTOFF-GOAL",
+      });
+      const sourceRow = mockState.sessions.get(source.id);
+      if (sourceRow) {
+        sourceRow.summary = "POST-CUTOFF-SUMMARY";
+        sourceRow.lastOutputPreview = "POST-CUTOFF-PREVIEW";
+      }
+      const turn = (turnId: string, minute: number, text: string, command: string): AgentChatEventEnvelope[] => [
         { sessionId: source.id, timestamp: `2026-07-10T11:0${minute}:00.000Z`, event: { type: "user_message", messageId: `${turnId}-user`, text: `${text} question`, turnId } },
+        { sessionId: source.id, timestamp: `2026-07-10T11:0${minute}:05.000Z`, event: { type: "command", itemId: `${turnId}-cmd`, command, output: "", status: "completed", exitCode: 0, turnId } },
         { sessionId: source.id, timestamp: `2026-07-10T11:0${minute}:10.000Z`, event: { type: "text", messageId: `${turnId}-reply`, text: `${text} answer`, turnId } },
         { sessionId: source.id, timestamp: `2026-07-10T11:0${minute}:20.000Z`, event: { type: "done", turnId, status: "completed" } },
       ] as AgentChatEventEnvelope[];
-      writeTestTranscriptEnvelopes(source.id, [...turn("turn-1", 1, "KEEP-ONE"), ...turn("turn-2", 2, "DROP-TWO")]);
+      writeTestTranscriptEnvelopes(source.id, [
+        ...turn("turn-1", 1, "KEEP-ONE", "npm run keep-check"),
+        ...turn("turn-2", 2, "DROP-TWO", "npm run drop-secret-check"),
+      ]);
 
-      const result = await service.handoffSession({
+      const forkResult = await service.handoffSession({
         sourceSessionId: source.id,
         targetModelId: "openai/gpt-5.5",
         mode: "fork",
         throughTurnId: "turn-1",
       });
 
-      const targetTranscript = path.join(tmpRoot, ".ade", "transcripts", "chat", `${result.session.id}.jsonl`);
+      const targetTranscript = path.join(tmpRoot, ".ade", "transcripts", "chat", `${forkResult.session.id}.jsonl`);
       await vi.waitFor(() => {
         const copied = fs.readFileSync(targetTranscript, "utf8");
         expect(copied).toContain("KEEP-ONE answer");
         expect(copied).not.toContain("DROP-TWO");
       });
+      expect(forkResult.laneNamingPrompt ?? "").not.toContain("DROP-TWO");
+      expect(forkResult.laneNamingPrompt ?? "").not.toContain("POST-CUTOFF");
+
+      const briefStart = mockState.codexRequestPayloads.length;
+      const briefResult = await service.handoffSession({
+        sourceSessionId: source.id,
+        targetModelId: "openai/gpt-5.5",
+        mode: "brief",
+        throughTurnId: "turn-1",
+      });
+      const briefPayloads = mockState.codexRequestPayloads.slice(briefStart);
+      const briefTurnStart = briefPayloads.find((payload) => payload.method === "turn/start") as {
+        params?: { input?: Array<{ text?: unknown }> };
+      } | undefined;
+      const briefInput = briefTurnStart?.params?.input?.map((entry) => String(entry.text ?? "")).join("\n") ?? "";
+      expect(briefInput).toContain("KEEP-ONE");
+      expect(briefInput).toContain("npm run keep-check");
+      expect(briefInput).not.toContain("DROP-TWO");
+      expect(briefInput).not.toContain("npm run drop-secret-check");
+      expect(briefInput).not.toContain("POST-CUTOFF-GOAL");
+      expect(briefInput).not.toContain("POST-CUTOFF-SUMMARY");
+      expect(briefInput).not.toContain("POST-CUTOFF-TITLE");
+      expect(briefInput).not.toContain("POST-CUTOFF-PREVIEW");
+      expect(briefResult.laneNamingPrompt ?? "").not.toContain("DROP-TWO");
+      expect(briefResult.laneNamingPrompt ?? "").not.toContain("POST-CUTOFF");
+
       await expect(service.handoffSession({
         sourceSessionId: source.id,
         targetModelId: "openai/gpt-5.5",
@@ -697,8 +757,107 @@ describe("createAgentChatService", () => {
         sourceSessionId: source.id,
         targetModelId: "openai/gpt-5.5",
         mode: "brief",
-        throughTurnId: "turn-1",
-      })).rejects.toThrow(/only applies to a fork/i);
+        throughTurnId: "turn-missing",
+      })).rejects.toThrow(/finished turn/i);
+    });
+
+    /** A lane service whose auto-identity keeps the real rule: it renames only a lane still on the expected name. */
+    function installLaneIdentityMutation(laneService: unknown, names: Map<string, string>) {
+      const gates: Array<Promise<void>> = [];
+      const applyAutoLaneIdentity = vi.fn(async (args: { laneId: string; expectedLaneName: string; laneTitle: string; temporaryBranch: string }) => {
+        const gate = gates.shift();
+        if (gate) await gate;
+        if (names.get(args.laneId) !== args.expectedLaneName) {
+          return { laneRenameOutcome: "skipped" as const, branchRenameOutcome: "skipped" as const, branchRef: args.temporaryBranch };
+        }
+        names.set(args.laneId, args.laneTitle);
+        return { laneRenameOutcome: "renamed" as const, branchRenameOutcome: "skipped" as const, branchRef: args.temporaryBranch };
+      });
+      (laneService as { applyAutoLaneIdentity?: unknown }).applyAutoLaneIdentity = applyAutoLaneIdentity;
+      return { applyAutoLaneIdentity, holdNext: (gate: Promise<void>) => gates.push(gate) };
+    }
+
+    async function forkIntoMadeLane(service: ReturnType<typeof createService>["service"], sourceText: string) {
+      const source = await service.createSession({ laneId: "lane-1", provider: "codex", model: "gpt-5.5", modelId: "openai/gpt-5.5" });
+      source.threadId = `source-thread-${source.id}`;
+      writeTestTranscriptEnvelopes(source.id, [
+        { sessionId: source.id, timestamp: "2026-07-10T11:01:00.000Z", event: { type: "user_message", messageId: "m-1", text: sourceText, turnId: "turn-1" } },
+        { sessionId: source.id, timestamp: "2026-07-10T11:01:10.000Z", event: { type: "text", messageId: "m-2", text: "Done.", turnId: "turn-1" } },
+        { sessionId: source.id, timestamp: "2026-07-10T11:01:20.000Z", event: { type: "done", turnId: "turn-1", status: "completed" } },
+      ] as AgentChatEventEnvelope[]);
+      const result = await service.handoffSession({
+        sourceSessionId: source.id,
+        targetModelId: "openai/gpt-5.5",
+        mode: "fork",
+        targetLaneId: "lane-2",
+        autoNamedTargetLane: { expectedName: "Selected", temporaryBranch: "feature/selected" },
+      });
+      return result.session;
+    }
+
+    it("renames a fork's lane from its first message after an in-flight provisional rename, and keeps a person's rename", async () => {
+      installRealTranscriptParser();
+      const { service, laneService } = createService();
+      const names = new Map([["lane-2", "Selected"]]);
+      const { applyAutoLaneIdentity, holdNext } = installLaneIdentityMutation(laneService, names);
+      const fork = await forkIntoMadeLane(service, "Audit the lane routing table.");
+
+      let release!: () => void;
+      holdNext(new Promise<void>((resolve) => { release = resolve; }));
+      const provisional = service.generateAutoLaneIdentity({
+        laneId: "lane-2",
+        prompt: "Audit the lane routing table",
+        modelId: "openai/gpt-5.5",
+        fallbackName: "Selected",
+        temporaryBranch: "feature/selected",
+      });
+      await vi.waitFor(() => expect(applyAutoLaneIdentity).toHaveBeenCalledTimes(1));
+      // The first message lands while the provisional rename is mid-apply.
+      await service.sendMessage({ sessionId: fork.id, text: "Now port the routing table to the mobile app." }, { awaitDispatch: true });
+      release();
+      const provisionalResult = await provisional;
+      expect(provisionalResult.laneRenameOutcome).toBe("renamed");
+
+      await vi.waitFor(() => expect(applyAutoLaneIdentity).toHaveBeenCalledTimes(2));
+      const refinement = applyAutoLaneIdentity.mock.calls[1]![0];
+      expect(refinement.expectedLaneName).toBe(provisionalResult.laneTitle);
+      await vi.waitFor(() => expect(names.get("lane-2")).toBe(refinement.laneTitle));
+      expect(refinement.laneTitle).not.toBe(provisionalResult.laneTitle);
+      // A renderer call after the first message changes nothing.
+      const late = await service.generateAutoLaneIdentity({ laneId: "lane-2", prompt: "Late", modelId: "openai/gpt-5.5", fallbackName: "Selected" });
+      expect(late.laneRenameOutcome).toBe("skipped");
+      expect(names.get("lane-2")).toBe(refinement.laneTitle);
+
+      // A person renames the next fork's lane before its first message: kept.
+      names.set("lane-2", "Selected");
+      const second = await forkIntoMadeLane(service, "Fix the flaky upload test.");
+      names.set("lane-2", "My own name");
+      const callsBefore = applyAutoLaneIdentity.mock.calls.length;
+      await service.sendMessage({ sessionId: second.id, text: "Start with the retry path." }, { awaitDispatch: true });
+      await vi.waitFor(() => expect(applyAutoLaneIdentity).toHaveBeenCalledTimes(callsBefore + 1));
+      await applyAutoLaneIdentity.mock.results[callsBefore]!.value;
+      expect(names.get("lane-2")).toBe("My own name");
+    });
+
+    it("generateAutoLaneIdentity takes no account or env from its caller", async () => {
+      vi.mocked(detectAllAuth).mockResolvedValue([
+        { type: "api-key", provider: "openai" },
+        { type: "cli-subscription", cli: "codex", authenticated: true },
+        { type: "cli-subscription", cli: "claude", authenticated: true },
+      ] as any);
+      const { service, laneService, aiIntegrationService } = createService();
+      installLaneIdentityMutation(laneService, new Map([["lane-2", "Selected"]]));
+      const generate = service.generateAutoLaneIdentity as unknown as (args: unknown, extra: unknown) => Promise<unknown>;
+      await generate(
+        { laneId: "lane-2", prompt: "Audit the lane routing table", modelId: "openai/gpt-5.5", provider: "codex", fallbackName: "Selected" },
+        { providerAccount: { instanceId: "smuggled", env: { LEAKED_TOKEN: "secret-value" } }, shouldStop: () => true },
+      );
+      const calls = vi.mocked(aiIntegrationService.summarizeTerminal).mock.calls as unknown as Array<[unknown]>;
+      expect(calls.length).toBeGreaterThan(0);
+      for (const [request] of calls) {
+        expect(JSON.stringify(request)).not.toContain("secret-value");
+        expect(JSON.stringify(request)).not.toContain("smuggled");
+      }
     });
 
     it("seeds local fork history with handoff provenance", async () => {

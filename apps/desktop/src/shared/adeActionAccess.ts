@@ -215,6 +215,7 @@ export const ADE_ACTION_ACCESS: AdeActionAccessTable = {
       "dispatchSteer", "editSteer", "ensureCtoSession", "moveSteer", "setCodexGoal",
       "setCodexGoalStatus", "clearCodexGoal", "setGoal", "editGoal", "pauseGoal", "resumeGoal", "clearGoal",
       "startCodexRealtime", "stopCodexRealtime",
+      "startGeminiVoice", "executeGeminiVoiceTool", "syncGeminiVoiceState", "stopGeminiVoice",
       "resetCodexMemory", "terminateCodexBackgroundTerminal", "interrupt",
       "interruptWithQueueMode", "stopTask", "backgroundCommand", "messageSubagent", "controlSubagent", "restartSession", "armWait", "cancelWait", "armWebhook", "listWebhooks", "cancelWebhook",
       "holdBackgroundWork", "recoverTurn", "recoverCodexTurn", "resolveUnprocessedMessage", "reactToMessage",
@@ -409,12 +410,12 @@ export const ADE_ACTION_ACCESS: AdeActionAccessTable = {
       "access", "status", "list", "hours", "referral", "make_status", "limits", "cloud_sign_in_status", "lane_launch_status", "saved_chat_machine",
       "health",
       "lanes", "lane_show", "lane_git", "saved_chats_list", "saved_chats_read", "sessions_list", "session_read", "backups_list", "snapshots_list", "jobs_list", "project_overview",
-      "kept_lane_move_preview", "kept_lane_move_status",
+      "kept_lane_move_preview", "kept_lane_move_status", "pending_approvals",
     ],
     write: [
       "create", "sleep", "wake", "resize", "copy", "move", "delete", "invite_redeem", "phone_provider",
       "kept_lane_move",
-      "update", "set_limits", "lane_launch", "lane_launch_cancel", "tier_request", "tier_request_answer", "recommend",
+      "update", "set_limits", "lane_launch", "lane_launch_cancel", "tier_request", "tier_request_answer", "respond_approval", "recommend",
       "clear_caches", "grow_disk",
       "lane_delete", "lane_free", "lane_start", "lane_keep", "saved_chat_delete", "session_delete", "backup_forget", "snapshot_delete", "job_cancel",
       "cloud_sign_in_start", "cloud_sign_in_code", "cloud_sign_in_cancel", "cloud_sign_in_save_key", "cloud_sign_in_remove",
@@ -422,7 +423,8 @@ export const ADE_ACTION_ACCESS: AdeActionAccessTable = {
     ],
     // Claude's sign-in for new machines is a terminal the brain keeps open.
     // A kept lane's move to this machine is a job in the brain.
-    live: ["cloud_sign_in_start", "cloud_sign_in_code", "cloud_sign_in_cancel", "cloud_sign_in_keep", "kept_lane_move_preview", "kept_lane_move", "kept_lane_move_status"],
+    // Out-of-chat approval cards live in the running brain's in-memory broker.
+    live: ["cloud_sign_in_start", "cloud_sign_in_code", "cloud_sign_in_cancel", "cloud_sign_in_keep", "kept_lane_move_preview", "kept_lane_move", "kept_lane_move_status", "pending_approvals", "respond_approval"],
   },
   mcp_registry: {
     live: ["request", "remove", "chatStatus"],
@@ -672,6 +674,7 @@ export const ADE_ACTION_ACCESS: AdeActionAccessTable = {
     read: [
       "getStatus", "listDevices", "listLaunchTargets", "deviceList", "getStreamStatus",
       "getAppState", "getForegroundApp", "getScreenSnapshot", "getInspectorSnapshot",
+      "settle", "watchFrame",
       "getDeviceSettings", "getEventLog", "recordList", "recordingsTotalBytes",
       "getPreviewCapability", "listPreviewTargets", "resolvePreviewMatch", "getDeviceSession",
       "runtimeList", "getPosture", "getDuoModel", "deviceLeaseStatus", "getAutoRecord", "derivedDataList", "expoPreviewStatus",
@@ -682,7 +685,7 @@ export const ADE_ACTION_ACCESS: AdeActionAccessTable = {
       "claim", "attachToChatSession", "deviceLease", "deviceLeaseRelease", "deviceCreate", "deviceAttach", "deviceStart",
       "deviceStop", "deviceDetach", "devicePromote", "deviceDelete", "deviceCleanup", "runTests", "startStream",
       "stopStream", "frame", "launch", "relaunchApp", "terminateApp", "uninstallApp", "openUrl",
-      "tap", "longPress", "typeText", "pressKey", "drag", "swipe", "scroll", "pressButton", "rotate", "setPosture", "duoAppStoreScreenshots", "addDuoSkill", "attachRenderProof", "requestRender", "renderAck", "renderComplete", "selectPoint",
+      "tap", "longPress", "typeText", "pressKey", "drag", "swipe", "scroll", "touch", "touchPath", "scrollToElement", "pressButton", "rotate", "setPosture", "duoAppStoreScreenshots", "addDuoSkill", "attachRenderProof", "requestRender", "renderAck", "renderComplete", "selectPoint",
       "inspectPoint", "findElement", "tapElement", "fillElement", "waitForElement",
       "assertVisible", "setAppearance", "setContentSize", "setAccessibilityOption",
       "setLocation", "clearLocation", "setPermission", "sendPushNotification", "setStatusBar",
@@ -699,13 +702,13 @@ export const ADE_ACTION_ACCESS: AdeActionAccessTable = {
   mac_desktop: {
     live: "all",
     read: [
-      "getStatus", "listWindows", "getStreamStatus",
+      "getStatus", "listWindows", "getStreamStatus", "watches",
     ],
     write: [
       "recheckPermissions", "requestPermission", "start", "stop", "open", "claimWindow",
       "releaseWindow", "quitApp", "focusWindow", "minimizeWindow", "closeWindow",
       "requestSharedDesktop", "observe", "click", "type", "press", "scroll", "drag", "move",
-      "wait", "screenshot", "startRecording", "stopRecording", "requestInputLease", "present",
+      "wait", "watch", "unwatch", "settle", "screenshot", "startRecording", "stopRecording", "requestInputLease", "present",
       "startStream", "stopStream", "takeControl", "returnControl", "renewLease", "setupWindows",
       "takeoverWindows", "useSharedDesktop",
     ],
@@ -720,7 +723,7 @@ export const ADE_ACTION_ACCESS: AdeActionAccessTable = {
     read: [
       "getStatus", "listDevices", "getStreamStatus",
       // P1 agent suite: reads that change nothing on the device.
-      "listApps", "getScreenSnapshot", "findElement", "waitForElement", "assertVisible",
+      "listApps", "getScreenSnapshot", "settle", "findElement", "waitForElement", "assertVisible",
       "readLog", "recordList", "deviceLeaseStatus", "getDeviceSettings",
       // P3 fold and the Compose preview list.
       "getPosture", "listComposePreviews",
@@ -743,7 +746,7 @@ export const ADE_ACTION_ACCESS: AdeActionAccessTable = {
       "setDeviceColor", "requestRender", "renderAck", "renderComplete", "attachRenderProof",
       // P1 agent suite.
       "installApp", "launchApp", "terminateApp", "uninstallApp", "openUrl", "longPress", "drag",
-      "scroll", "tapElement", "fillElement", "recordStart", "recordStop", "recordDelete",
+      "scroll", "tapElement", "fillElement", "scrollToElement", "touchPath", "recordStart", "recordStop", "recordDelete",
       "deviceLease", "deviceLeaseRelease", "setLocation", "setAppearance", "setPermission",
       "captureProofBundle", "setDeviceSetting",
       // P3 fold and Compose previews (a render writes images and files proof).
@@ -770,7 +773,7 @@ export const ADE_ACTION_ACCESS: AdeActionAccessTable = {
       "claim", "launch", "launchInTerminal", "connect", "stop", "focusWindow", "minimizeWindow",
       "screenshot", "inspectPoint", "selectPoint", "click", "typeText", "scroll", "dispatchKey",
       "attachToTarget", "writeTerminal", "signalTerminal", "observe", "agentClick", "agentHover",
-      "agentFill", "agentClear", "agentType", "agentPress", "agentScroll", "agentWait",
+      "agentFill", "agentClear", "agentType", "agentPress", "agentScroll", "agentWait", "settle",
       "windows", "switchWindow", "startRecording", "stopRecording", "captureProof",
     ],
   },
@@ -787,7 +790,7 @@ export const ADE_ACTION_ACCESS: AdeActionAccessTable = {
       "requestOriginAccess", "claim", "startHandoff", "waitForHandoff", "startSession",
       "endSession", "showPanel", "setBounds", "navigate", "createTab", "switchTab", "closeTab",
       "reload", "goBack", "goForward", "stop", "observe", "click", "typeText", "dispatchKey",
-      "scroll", "fill", "signin", "signup", "messagesSend", "clear", "wait", "startInspect", "stopInspect", "captureScreenshot",
+      "scroll", "fill", "signin", "signup", "messagesSend", "clear", "wait", "settle", "startInspect", "stopInspect", "captureScreenshot",
       "selectPoint", "selectCurrent", "clearSelection", "setEmulation", "setZoom", "findInPage",
       "stopFindInPage", "setDevTools", "setNetworkLogging", "exportHar", "hover", "drag",
       "selectOption", "uploadFile", "dropFiles", "paste", "writeClipboard", "startRecording", "stopRecording", "noteDemoStep",
@@ -1096,6 +1099,7 @@ const NON_WAKING_CLOUD_WRITES = new Set<string>([
   "chat.killDroidWorker",
   "chat.terminateCodexBackgroundTerminal",
   "chat.stopCodexRealtime",
+  "chat.stopGeminiVoice",
   // AI passive usage / refreshes / cancellations / stops
   "ai.getCursorAgentUsage",
   "ai.refreshModelsDev",

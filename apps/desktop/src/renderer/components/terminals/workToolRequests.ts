@@ -1,5 +1,6 @@
 import { useLocation } from "react-router-dom";
-import type { WorkSidebarTab } from "../../state/appStore";
+import type { OpenProjectBinding } from "../../../shared/types/core";
+import { rootAppStoreApi, selectActiveProjectRoot, type WorkSidebarTab } from "../../state/appStore";
 import { createPendingRequestChannel } from "../../lib/pendingRequestChannel";
 
 /**
@@ -19,6 +20,8 @@ import { createPendingRequestChannel } from "../../lib/pendingRequestChannel";
 export type WorkToolRequest = {
   /** The tool to open, or null to return the pane to its picker page. */
   tool: WorkSidebarTab | null;
+  /** Originating project surface scope (`projectBinding.key ?? projectRoot`) for warm-surface isolation. */
+  projectScopeKey?: string | null;
   /**
    * Distinguishes two requests for the same tool, so asking twice re-opens it
    * rather than being swallowed as a duplicate.
@@ -26,10 +29,22 @@ export type WorkToolRequest = {
   nonce: string;
 };
 
-const channel = createPendingRequestChannel<{ tool: WorkSidebarTab | null }>("work-tool");
+function activeRootProjectScopeKey(): string | null {
+  try {
+    const state = rootAppStoreApi.getState();
+    return state.projectBinding?.key?.trim() || selectActiveProjectRoot(state)?.trim() || null;
+  } catch {
+    return null;
+  }
+}
 
-export function requestWorkTool(tool: WorkSidebarTab | null): void {
-  channel.request({ tool });
+const channel = createPendingRequestChannel<{ tool: WorkSidebarTab | null; projectScopeKey?: string | null }>("work-tool");
+
+export function requestWorkTool(tool: WorkSidebarTab | null, projectScopeKey?: string | null): void {
+  const resolvedScope = projectScopeKey !== undefined
+    ? (projectScopeKey?.trim() || null)
+    : activeRootProjectScopeKey();
+  channel.request({ tool, ...(resolvedScope ? { projectScopeKey: resolvedScope } : {}) });
 }
 
 /**
@@ -56,5 +71,83 @@ export const clearPendingWorkToolRequest = channel.clearPending;
 
 export const subscribeWorkToolRequests = channel.subscribe;
 
+/**
+ * "Open this file's diff in the Work tab's Git panel" — a one-shot request channel
+ * mirroring `filesOpenRequests`, drained by `LaneGitActionsPane` once changes load.
+ */
+export type GitDiffOpenRequest = {
+  /** Workspace-relative forward-slash path, or null to open the lane's general Git view. */
+  path: string | null;
+  /** Lane that owns the diff, or null to match the active lane. */
+  laneId: string | null;
+  /** Originating runtime pin (null = window's active tab machine). Lane IDs are only unique per machine. */
+  pin: OpenProjectBinding | null;
+  /** Originating project surface scope (`projectBinding.key ?? projectRoot`) when `pin` is null. */
+  projectScopeKey?: string | null;
+  nonce: string;
+};
+
+const gitDiffListeners = new Set<(request: GitDiffOpenRequest) => void>();
+let pendingGitDiff: GitDiffOpenRequest | null = null;
+let gitDiffNonce = 0;
+
+export function requestGitDiffOpenInTools(
+  path: string | null,
+  laneId: string | null,
+  pin: OpenProjectBinding | null = null,
+  options?: { openTool?: boolean; projectScopeKey?: string | null },
+): void {
+  const normalized = path ? path.replace(/\\/g, "/").replace(/^\.\//, "").trim() || null : null;
+  const projectScopeKey = options?.projectScopeKey !== undefined
+    ? (options.projectScopeKey?.trim() || null)
+    : activeRootProjectScopeKey();
+  gitDiffNonce += 1;
+  const req: GitDiffOpenRequest = {
+    path: normalized,
+    laneId,
+    pin,
+    ...(projectScopeKey ? { projectScopeKey } : {}),
+    nonce: `git-diff-open-${gitDiffNonce}`,
+  };
+  pendingGitDiff = req;
+  for (const listener of gitDiffListeners) listener(req);
+  if (options?.openTool !== false) {
+    requestWorkTool("git", projectScopeKey);
+  }
+}
+
+export function hasPendingGitDiffOpenRequest(
+  matches: (request: GitDiffOpenRequest) => boolean,
+): boolean {
+  return Boolean(pendingGitDiff && matches(pendingGitDiff));
+}
+
+export function takePendingGitDiffOpenRequest(
+  matches: (request: GitDiffOpenRequest) => boolean,
+): GitDiffOpenRequest | null {
+  if (!pendingGitDiff || !matches(pendingGitDiff)) return null;
+  const req = pendingGitDiff;
+  pendingGitDiff = null;
+  return req;
+}
+
+export function clearPendingGitDiffOpenRequest(nonce?: string): void {
+  if (!nonce || pendingGitDiff?.nonce === nonce) {
+    pendingGitDiff = null;
+  }
+}
+
+export function subscribeGitDiffOpenInTools(listener: (request: GitDiffOpenRequest) => void): () => void {
+  gitDiffListeners.add(listener);
+  return () => {
+    gitDiffListeners.delete(listener);
+  };
+}
+
 /** Test seam: drops queued state so one test cannot leak into the next. */
-export const resetWorkToolRequestsForTests = channel.resetForTests;
+export const resetWorkToolRequestsForTests = () => {
+  channel.resetForTests();
+  gitDiffListeners.clear();
+  pendingGitDiff = null;
+  gitDiffNonce = 0;
+};

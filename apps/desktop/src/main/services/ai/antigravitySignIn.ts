@@ -53,6 +53,7 @@ import { ACP_METHOD } from "../chat/acpHost/acpProtocolTypes";
 import { antigravityDialect, antigravitySpawnEnv, buildAntigravitySpawnPlan } from "../chat/acpHost/acpDialects/antigravity";
 import { allocateAcpScratchDir, prepareAcpScratchDir, removeAcpScratchDir } from "../chat/acpHost/acpScratchDirs";
 import { resolveAntigravityExecutable, type AcpExecutableResolution } from "./acpExecutables";
+import { terminateChildProcessTree } from "../shared/utils";
 import {
   ANTIGRAVITY_AGENT_PLATFORM_KEY_CREDENTIAL,
   inspectAntigravityCredentials,
@@ -219,7 +220,9 @@ async function snapshot(flow: Flow | null): Promise<AntigravitySignInState> {
 function stopChild(flow: Flow): void {
   const child = flow.child;
   flow.child = null;
-  if (child && child.exitCode === null && child.signalCode === null) child.kill();
+  if (child && child.exitCode === null && child.signalCode === null) {
+    terminateChildProcessTree(child, null, 1_500).unref?.();
+  }
   if (flow.scratchDir) removeAcpScratchDir(flow.scratchDir);
   flow.scratchDir = null;
 }
@@ -376,6 +379,7 @@ function runTerminalLogin(flow: Flow, executable: AcpExecutableResolution): Prom
         cwd: os.homedir(),
         env,
         stdio: ["pipe", "pipe", "pipe"],
+        detached: process.platform !== "win32",
         windowsHide: true,
       });
     } catch (error) {

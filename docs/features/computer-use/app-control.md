@@ -113,10 +113,11 @@ attaches diagnostics. Files go to
 `<projectRoot>/.ade/cache/app-control-observations/<sessionId>/` (newest 3 per
 session; older than 30 minutes swept). A hidden page adds a `warnings` entry.
 
-`agentClick`, `agentHover`, `agentFill`, `agentClear`, `agentPress` and
-`agentWait` resolve a target from a handle, selector, text, test id, element
-index, or `x`/`y` (click and hover). A text match prefers exact, then the
-smallest element carrying the text, lifted to its clickable ancestor. Disabled
+`agentClick`, `agentHover`, `agentFill`, `agentClear`, `agentPress`, `agentWait`,
+and event-driven `settle` (`quietMs`, `timeoutMs`, `ignoreNetwork`, usable in
+`batch` as `{"action":"settle"}`) resolve a target from a handle, selector, text,
+test id, element index, or `x`/`y` (click and hover). A text match prefers exact,
+then the smallest element carrying the text, lifted to its clickable ancestor. Disabled
 targets are refused; `fill`/`clear` need an editable target. `agentType` types
 into the focused element; `agentScroll` takes coordinates. Each action records a
 redacted trace entry (last 80) and answers with a post-action observation after
@@ -125,11 +126,16 @@ shared `hit:` / `effect:` lines ([README.md](./README.md#one-action-answer)).
 `switchWindow` re-attaches and resets the trace; a handle from another window is
 refused.
 
-The built-in browser and App Control both check saved handles when resolving
-a click or hover. If the label, link, role, text or frame changed, or the
-center is covered, observe again. Moving the same control is allowed.
-Coordinates and explicit selectors don't carry that saved identity. A page
-can still change between target resolution and delivery of the mouse event.
+The built-in browser and App Control both verify saved handles on click, hover,
+and fill: if the URL, document `timeOrigin`, label, link, role, text,
+`framePath`/`shadowPath`, or row/container `context` (recycled or reordered list
+item) changed, or the center is covered by a blocker (`targetReachable` /
+`targetBlocker`), DAEX refuses and asks the agent to observe again. Moving the
+same control is allowed. `fill` and `type` also support structured inputs
+(`<input type="date|time|datetime-local|month|week|color">`) and
+`contenteditable` editors, while refusing `aria-disabled="true"` controls.
+Coordinates and explicit selectors don't carry that saved identity. A page can
+still change between target resolution and delivery of the mouse event.
 
 Keys go through `keyEventsForAgentInput`: `keyDown` with `text` for typing keys
 (Enter types `"\r"`), `rawKeyDown` otherwise, plus modifiers. Live-frame input

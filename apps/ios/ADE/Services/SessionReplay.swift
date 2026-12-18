@@ -161,12 +161,22 @@ enum SessionReplay {
     // SwiftUI is recorded only as screenshots; every text, input, image and
     // system view is painted over before a frame leaves the device.
     replay.screenshotMode = true
+    // 3.93.3 fixes encoder quality at 0.3. Scale is relative to native
+    // pixels and debouncerDelay is a deprecated alias for throttleDelay.
+    replay.screenshotScale = 0.2
+    replay.throttleDelay = 3
     replay.maskAllTextInputs = true
     replay.maskAllImages = true
     replay.maskAllSandboxedViews = true
     replay.captureNetworkTelemetry = false
     replay.captureLogs = false
 
+    // Bound the offline backlog separately from cumulative queue writes.
+    config.maxQueueSize = 100
+    config.flushAt = 10
+    config.maxBatchSize = 20
+    config.flushIntervalSeconds = 30
+    let budget = ReplayWriteBudget()
     config.setBeforeSend { event in
       guard event.event == "$snapshot" else { return nil }
       let isIdentified = ProductAnalytics.shared.currentDistinctId()?.hasPrefix("ade_user_") == true
@@ -176,6 +186,9 @@ enum SessionReplay {
         event.properties["$process_person_profile"] = false
       }
       event.properties["$geoip_disable"] = true
+      guard let data = try? JSONSerialization.data(withJSONObject: event.properties),
+            budget.admit(bytes: data.count + event.distinctId.utf8.count + projectToken.utf8.count + 512)
+      else { return nil }
       return event
     }
 
@@ -209,5 +222,49 @@ extension View {
   /// terminals, device and desktop streams, video, web scenes.
   func adeReplayMasked() -> some View {
     postHogMask()
+  }
+}
+
+/// Charge before PostHog persists each snapshot, including touches. At most
+/// 25 hourly buckets overlap any 24 hours (300 MiB), leaving room for replay
+/// buffer migration, file overhead and other app writes. Reserve in chunks
+/// so relaunches cannot reset the allowance or require a write per frame.
+final class ReplayWriteBudget: @unchecked Sendable {
+  private let lock = NSLock()
+  private let defaults: UserDefaults
+  private let key = "ade.replay.writeReservation"
+  private var hour = -1
+  private var reserved = 0
+  private var remaining = 0
+
+  init(defaults: UserDefaults = .standard) {
+    self.defaults = defaults
+    if let saved = defaults.dictionary(forKey: key) as? [String: Int] {
+      hour = saved["hour"] ?? -1
+      reserved = saved["bytes"] ?? 0
+    }
+  }
+
+  func admit(bytes: Int, now: Date = Date()) -> Bool {
+    lock.withLock {
+      let current = Int(now.timeIntervalSince1970 / 3600)
+      if current > hour {
+        hour = current
+        reserved = 0
+        remaining = 0
+      }
+      // Round up to a file block, including the event envelope above.
+      let charge = ((bytes + 4095) / 4096) * 4096
+      let available = 12 * 1024 * 1024 - reserved
+      guard charge <= remaining + available else { return false }
+      if charge > remaining {
+        let chunk = min(available, max(256 * 1024, charge - remaining))
+        reserved += chunk
+        remaining += chunk
+        defaults.set(["hour": hour, "bytes": reserved], forKey: key)
+      }
+      remaining -= charge
+      return true
+    }
   }
 }

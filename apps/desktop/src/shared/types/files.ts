@@ -143,6 +143,8 @@ export type FilesReadFileRangeArgs = {
   offset: number;
   /** Bytes to read, clamped to [1, 512KB]. Defaults to 256KB. */
   length?: number;
+  /** Return exact raw bytes as base64 even for text extensions (lossless transfers). */
+  raw?: boolean;
 };
 
 export type FilesReadFileRangeResult = {
@@ -207,6 +209,38 @@ export type FilesOpenExternalPathResult = {
   /** Relative file path to open, or null when the external path is a directory. */
   openPath: string | null;
   pathType: "file" | "directory";
+};
+
+export type FilesBeginLocalSaveArgs = {
+  defaultFileName: string;
+  title?: string;
+};
+
+export type FilesBeginLocalSaveResult =
+  | { canceled: true }
+  | { canceled: false; saveId: string; filePath: string };
+
+export type FilesWriteLocalSaveChunkArgs = {
+  saveId: string;
+  /** Base64-encoded bytes to append to the staged local save. */
+  chunkBase64: string;
+};
+
+export type FilesFinishLocalSaveArgs = {
+  saveId: string;
+};
+
+export type FilesFinishLocalSaveResult = {
+  path: string;
+  bytesWritten: number;
+};
+
+export type FilesAbortLocalSaveArgs = {
+  saveId: string;
+};
+
+export type FilesRevealLocalPathArgs = {
+  path: string;
 };
 
 export type FilesWriteTextArgs = {

@@ -27,7 +27,8 @@ export type RawMap = { mappings: string; [field: string]: unknown };
 const NON_ASCII = /[^\x00-\x7f]/g;
 const ESCAPE_GROWTH = "\\u0000".length - 1;
 const BASE64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-const BASE64_VALUE = new Map([...BASE64].map((char, index) => [char, index]));
+const BASE64_VALUE = new Int8Array(128).fill(-1);
+for (let i = 0; i < BASE64.length; i += 1) BASE64_VALUE[BASE64.charCodeAt(i)] = i;
 
 function encodeVlq(value: number): string {
   let rest = value < 0 ? (-value << 1) | 1 : value << 1;
@@ -41,40 +42,80 @@ function encodeVlq(value: number): string {
   return out;
 }
 
+/** Count entries in sorted `escapedColumns` strictly less than `column`. */
+function countEscapesBefore(escapedColumns: readonly number[], column: number): number {
+  let lo = 0;
+  let hi = escapedColumns.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (escapedColumns[mid] < column) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo;
+}
+
 /**
  * esbuild's map with each generated column moved past the escapes before it.
  * Only a segment's first field (its column, relative within the line) changes;
  * the source, line, column and name fields are relative to the previous
  * segment, and the segments stay the same, so they are kept as written.
+ *
+ * Scans lines and segments by index instead of `split(",").map(...)` to avoid
+ * allocating millions of temporary strings on minified 40+ MB sourcemaps.
  */
 export function shiftMap(original: RawMap, escapedColumnsByLine: Map<number, number[]>, expansion = ESCAPE_GROWTH): RawMap {
-  const mappings = original.mappings.split(";").map((line, lineIndex) => {
+  const src = original.mappings;
+  const totalLen = src.length;
+  const lineChunks: string[] = [];
+  let lineIndex = 0;
+  let lineStart = 0;
+
+  while (lineStart <= totalLen) {
+    const semi = src.indexOf(";", lineStart);
+    const lineEnd = semi === -1 ? totalLen : semi;
     const escapedColumns = escapedColumnsByLine.get(lineIndex);
-    if (!escapedColumns) return line;
-    let column = 0;
-    let previousShifted = 0;
-    return line.split(",").map((segment) => {
-      if (!segment) return segment;
-      let shift = 0;
-      let value = 0;
-      let length = 0;
-      for (const char of segment) {
-        const digit = BASE64_VALUE.get(char) ?? 0;
-        value += (digit & 31) << shift;
-        length += 1;
-        if (!(digit & 32)) break;
-        shift += 5;
+    if (!escapedColumns || lineStart === lineEnd) {
+      lineChunks.push(src.slice(lineStart, lineEnd));
+    } else {
+      let column = 0;
+      let previousShifted = 0;
+      let segOut = "";
+      let pos = lineStart;
+      while (pos <= lineEnd) {
+        const comma = src.indexOf(",", pos);
+        const segEnd = comma === -1 || comma > lineEnd ? lineEnd : comma;
+        if (pos > lineStart) segOut += ",";
+        if (segEnd > pos) {
+          let shift = 0;
+          let value = 0;
+          let cursor = pos;
+          while (cursor < segEnd) {
+            const code = src.charCodeAt(cursor);
+            const digit = code < 128 ? BASE64_VALUE[code] : 0;
+            const d = digit < 0 ? 0 : digit;
+            value += (d & 31) << shift;
+            cursor += 1;
+            if (!(d & 32)) break;
+            shift += 5;
+          }
+          column += value & 1 ? -(value >>> 1) : value >>> 1;
+          const growth = countEscapesBefore(escapedColumns, column) * expansion;
+          const shifted = column + growth;
+          segOut += encodeVlq(shifted - previousShifted);
+          if (cursor < segEnd) segOut += src.slice(cursor, segEnd);
+          previousShifted = shifted;
+        }
+        if (segEnd === lineEnd) break;
+        pos = segEnd + 1;
       }
-      column += value & 1 ? -(value >>> 1) : value >>> 1;
-      let growth = 0;
-      for (const escaped of escapedColumns) if (escaped < column) growth += expansion;
-      const shifted = column + growth;
-      const out = encodeVlq(shifted - previousShifted) + segment.slice(length);
-      previousShifted = shifted;
-      return out;
-    }).join(",");
-  });
-  return { ...original, mappings: mappings.join(";") };
+      lineChunks.push(segOut);
+    }
+    if (semi === -1) break;
+    lineStart = semi + 1;
+    lineIndex += 1;
+  }
+
+  return { ...original, mappings: lineChunks.join(";") };
 }
 
 export function asciiBundleSource() {

@@ -12,6 +12,7 @@ import {
   type CloudAccountBanner,
   cloudAccountComputers,
   cloudEarnedHoursOf,
+  cloudReferralOf,
   cloudCreditsWaitingForGithub,
   cloudExtraHourCentsOf,
   cloudFreePlanOf,
@@ -60,7 +61,9 @@ import { CloudAdsBand } from "./CloudAdsBand";
 import { CloudMacExplainer } from "./CloudMacExplainer";
 import { CloudMacRowNote } from "./CloudMacRowNote";
 import { CloudSignIns } from "./CloudSignIns";
-import { CloudInviteCard } from "./CloudInvite";
+import { AccountCode, CloudInviteCard } from "./CloudInvite";
+import { usePromoInView } from "../../../lib/promoInView";
+import { refreshCloudAccount } from "../../../state/cloudAccountStore";
 import { CloudFreeModelsCard } from "./CloudFreeModelsCard";
 import { useHasOwnComputer, useOwnWebComputers } from "../../../state/ownComputers";
 import { useWebMachines } from "../../../webclient/workspace/WebWorkspaceContext";
@@ -92,7 +95,7 @@ import { cloudLanePendingPower, useCloudLanePendingVersion } from "../../cloudLa
 import { BRAND } from "../../../../shared/brand";
 import { keepCardInViewWhileSettling } from "../../../lib/settingsAnchorLanding";
 
-/** The dashboard's element id. */
+/** The dashboard's element id; also looked up by `PendingInviteRedeemer`, which must not load this page. */
 export const CLOUD_DASHBOARD_ID = "ade-cloud-dashboard";
 
 const NO_MACHINES: CloudLaneMachine[] = [];
@@ -315,6 +318,8 @@ export function CloudDashboard({ account, machines }: { account: CloudAccountSta
   const banner = accountBanner?.id === CLOUD_FREE_GITHUB_BANNER_ID || accountBanner?.id === CLOUD_FREE_REFUSED_BANNER_ID ? null : accountBanner;
   // The plan's computer limit, asleep or not.
   const computers = cloudAccountComputers(account);
+  const referral = cloudReferralOf(account);
+  const unitWords = cloudUnitWords(account);
   // "You're on Plus", while this session shows it (cloudPlanMoment.ts).
   const moment = useCloudPlanMomentState();
   const openBillingPortal = async () => {
@@ -335,6 +340,8 @@ export function CloudDashboard({ account, machines }: { account: CloudAccountSta
         status={banner}
         onUpdateCard={window.ade.cloud?.openBillingPortal ? () => void openBillingPortal() : null}
       />
+      {/* Paid: the plan card's bonus credits line says it. */}
+      {referral && referral.promo?.state !== "paid" ? <AccountCode referral={referral} onDone={refreshCloudAccount} noun={unitWords.noun} scale={unitWords.scale} /> : null}
 
       <PlanNotices account={account} onChanged={refresh} />
       <CloudIdleCleanupNotices account={account} now={now} onChanged={refresh} />
@@ -475,6 +482,9 @@ function CloudHero({
   const catalog = cloudCatalogOf(account);
   const hours = account.hours;
   const earned = cloudEarnedHoursOf(account).leftMilli;
+  const promo = cloudReferralOf(account)?.promo;
+  // Paid: the bonus credits line says it, so no toast repeats it.
+  const bonusRef = usePromoInView<HTMLLIElement>(earned > 0 && promo?.state === "paid" ? promo : null);
   const hoursPct = hours.includedMilli > 0 ? (hours.leftMilli / hours.includedMilli) * 100 : 0;
   // Small is free unless the account's catalog rates it (Free, sponsored cards off): then its time left shows too.
   const smallRateMilli = cloudSmallRateMilli(catalog);
@@ -499,7 +509,7 @@ function CloudHero({
   // Held credits aren't spent ones: no amber or red "running low" on a balance nobody used.
   const level = held ? null : usageLeftLevel(hoursPct);
   // No GitHub yet: the plan's free credits waiting for it (never "0 of 500"), and the one click that turns them on.
-  // Invite credits keep their own line below (they run computers now).
+  // Bonus credits (invites, promo codes) keep their own line below (they run computers now).
   const waitingForGithub = cloudCreditsWaitingForGithub(account);
   const noGithub = waitingForGithub.totalMilli > 0;
   const scrollTo = (id: string) => {
@@ -523,11 +533,11 @@ function CloudHero({
   // Free credits held (GitHub rules, or another account used them here) don't come back at the reset, and nothing runs.
   const pauseLine = noGithub
     ? earned > 0
-      ? "Your credits from invites run your computers now. Once GitHub is connected, the free credits do too."
+      ? "Your bonus credits run your computers now. Once GitHub is connected, the free credits do too."
       : "Once GitHub is connected, cloud computers run on your free credits."
     : held
     ? earned > 0
-      ? "Your credits from invites run your computers. Once they're used, cloud computers wait until the free plan's check clears, or you pick a paid plan."
+      ? "Your bonus credits run your computers. Once they're used, cloud computers wait until the free plan's check clears, or you pick a paid plan."
       : "Cloud computers wait until the free plan's check clears, or you pick a paid plan."
     : !smallFreeNow
     ? `When credits run out, cloud computers pause until the plan renews on ${formatCloudDate(account.billing.periodEnd)}.`
@@ -573,8 +583,8 @@ function CloudHero({
             {/* No GitHub yet: the line about it is the "when" line below, with its Connect GitHub link (the plan card's banner says the rest). */}
             {githubLine && !noGithub ? <li data-tone="warn">{githubLine} <button type="button" className="adecd-linkish" onClick={toPlans}>See how</button></li> : null}
             {worth || forecast ? <li>{[worth, forecast].filter(Boolean).join(" ")}</li> : null}
-            {/* No GitHub yet: invite credits run computers first (the "when" line says so). */}
-            {earned > 0 ? <li data-tone="lamp">{`${words.milli(earned)} from invites${noGithub ? "" : ", used after your plan's"}. They never expire.`}</li> : null}
+            {/* No GitHub yet: bonus credits run computers first (the "when" line says so). */}
+            {earned > 0 ? <li ref={bonusRef} data-tone="lamp">{`${words.num(earned)} bonus ${words.noun}${noGithub ? "" : ", used after your plan's"}. They never expire.`}</li> : null}
             {/* What happens at zero: one line, with the same link the old card had. */}
             <li className="adecd-hero-when" data-on={keepsGoing || undefined}>
               {keepsGoing

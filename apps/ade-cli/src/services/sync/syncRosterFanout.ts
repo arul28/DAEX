@@ -127,12 +127,24 @@ export function priorityRosterProject(project: SyncRosterProject, cap = ROSTER_P
       keep.add(chat.id);
     }
   }
+  const byId = new Map(project.chats.map((chat) => [chat.id, chat]));
+  // Quiet same-lane subagents of a chat parent collapse under their parent row
+  // on every client: skip them while filling the head cap so one lane with 40
+  // settled subagents cannot crowd other Done lanes out of the initial roster.
+  const isQuietNestedSubagent = (chat: SyncRosterChat): boolean => {
+    if (chat.spawnKind !== "subagent") return false;
+    const parentId = chat.orchestrationParentSessionId?.trim();
+    if (!parentId || parentId === chat.id) return false;
+    const parent = byId.get(parentId);
+    if (!parent || parent.laneId !== chat.laneId || parent.archived) return false;
+    return !keep.has(chat.id);
+  };
   const byRecency = [...project.chats].sort((a, b) => (b.lastActivityAt ?? "").localeCompare(a.lastActivityAt ?? ""));
   for (const chat of byRecency) {
     if (keep.size >= cap) break;
+    if (isQuietNestedSubagent(chat)) continue;
     keep.add(chat.id);
   }
-  const byId = new Map(project.chats.map((chat) => [chat.id, chat]));
   for (const id of [...keep]) {
     let parentId = byId.get(id)?.chatSessionId ?? byId.get(id)?.orchestrationParentSessionId ?? null;
     let guard = 0;

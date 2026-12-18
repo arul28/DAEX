@@ -46,6 +46,8 @@ export type ToastCardModel = {
   eyebrow?: ReactNode;
   /** Small colour dot before the title (a lane). */
   colorDot?: string;
+  /** One small tag beside a short title (a promo code). */
+  titleTag?: ReactNode;
   chips?: ToastChip[];
   /** Live custom body (a progress list). Rendered under the message. */
   content?: ReactNode;
@@ -108,6 +110,24 @@ export function ToastCard({
   const actions: ToastCardAction[] | undefined = failure.action
     ? [...(model.actions ?? []), { ...failure.action, keepOpen: true }]
     : model.actions;
+
+  const renderFooter = (actionsMarginTop: number) => (
+    <>
+      {model.error ? (
+        <div role="alert" style={{ fontSize: 11.5, fontWeight: 500, color: noticeTone("error").text }}>
+          {model.error}
+        </div>
+      ) : null}
+      {failure.body}
+      <NoticeActions
+        actions={actions}
+        tone={model.tone}
+        size="md"
+        onAfterClick={onAction}
+        style={{ justifyContent: "flex-end", marginTop: actionsMarginTop }}
+      />
+    </>
+  );
 
   return (
     <div
@@ -183,6 +203,7 @@ export function ToastCard({
                 >
                   {model.title}
                 </span>
+                {model.titleTag}
               </div>
             </div>
             {model.dismissible === false || !onClose ? null : (
@@ -221,22 +242,25 @@ export function ToastCard({
               {model.message}
             </div>
           ) : null}
-          {model.content ? <div data-ph-mask="" style={{ minWidth: 0 }}>{model.content}</div> : null}
-          {model.error ? (
-            <div role="alert" style={{ fontSize: 11.5, fontWeight: 500, color: noticeTone("error").text }}>
-              {model.error}
-            </div>
-          ) : null}
-          {failure.body}
-          <NoticeActions
-            actions={actions}
-            tone={model.tone}
-            size="md"
-            onAfterClick={onAction}
-            style={{ justifyContent: "flex-end", marginTop: 3 }}
-          />
+          {!model.content ? renderFooter(3) : null}
         </div>
       </div>
+      {model.content ? (
+        <div
+          style={{
+            minWidth: 0,
+            marginTop: 8,
+            paddingTop: 6,
+            borderTop: "1px solid color-mix(in srgb, var(--color-fg) 7%, transparent)",
+            display: "flex",
+            flexDirection: "column",
+            gap: 5,
+          }}
+        >
+          <div data-ph-mask="" style={{ minWidth: 0 }}>{model.content}</div>
+          {renderFooter(2)}
+        </div>
+      ) : null}
     </div>
   );
 }

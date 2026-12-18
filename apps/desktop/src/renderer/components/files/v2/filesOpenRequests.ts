@@ -1,5 +1,6 @@
 import type { OpenProjectBinding } from "../../../../shared/types/core";
 import { createPendingRequestChannel } from "../../../lib/pendingRequestChannel";
+import { rootAppStoreApi, selectActiveProjectRoot, useAppStore } from "../../../state/appStore";
 
 /**
  * "Open this path in the Work tab's Files panel" — a one-shot request channel.
@@ -33,6 +34,11 @@ export type FilesOpenRequest = {
   line?: number;
   column?: number;
   /**
+   * Originating project surface scope (`projectBinding.key ?? projectRoot`) so
+   * parked warm surfaces never steal or clear another project's pending file open.
+   */
+  projectScopeKey?: string | null;
+  /**
    * Distinguishes two requests for the same path so clicking the same filename
    * twice re-opens it, rather than being swallowed as a duplicate.
    */
@@ -47,8 +53,30 @@ const channel = createPendingRequestChannel<FilesOpenRequest>("files-open");
  */
 export const nextFilesOpenNonce = channel.nextNonce;
 
+function activeRootProjectScopeKey(): string | null {
+  try {
+    const state = rootAppStoreApi.getState();
+    return state.projectBinding?.key?.trim() || selectActiveProjectRoot(state)?.trim() || null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Returns the owning project tab's scope key (`projectBinding.key ?? projectRoot`)
+ * from the surrounding `ProjectSurface`. Callers that resolve paths asynchronously
+ * should capture this value before awaiting so switching projects mid-lookup never
+ * stamps the request with the newly active project's scope.
+ */
+export function useFilesOpenProjectScopeKey(): string | null {
+  return useAppStore((state) => state.projectBinding?.key?.trim() || selectActiveProjectRoot(state)?.trim() || null);
+}
+
 export function requestFilesOpenInTools(request: FilesOpenRequest): void {
-  channel.request(request);
+  const projectScopeKey = request.projectScopeKey !== undefined
+    ? (request.projectScopeKey?.trim() || null)
+    : activeRootProjectScopeKey();
+  channel.request(projectScopeKey ? { ...request, projectScopeKey } : request);
 }
 
 /**

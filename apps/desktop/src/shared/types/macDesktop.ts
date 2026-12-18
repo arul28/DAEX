@@ -21,6 +21,13 @@
  */
 
 import type { AgentActionTraceEntry, AgentFrame, ComputerUseActionEffect } from "./agentObservation";
+import type {
+  CuaFrameRect,
+  CuaFrameSettleResult,
+  CuaWatchFire,
+  CuaWatchInfo,
+  CuaWatchPredicate,
+} from "./cuaFrameRing";
 import { PROJECT_SECRET_REQUEST_METADATA_KEY } from "../projectSecretRequest";
 import { PASSWORD_LOGIN_REQUEST_METADATA_KEY } from "../passwordLoginRequest";
 import { MESSAGES_SEND_APPROVAL_METADATA_KEY } from "../messagesSendApproval";
@@ -148,6 +155,7 @@ export type MacDesktopErrorCode =
  */
 export const MAC_DESKTOP_ANSWER_CODES: ReadonlySet<string> = new Set<string>([
   "invalid_argument",
+  "focus_required",
   "MAC_DESKTOP_QUIT_WOULD_CLOSE_USER_WINDOWS",
   "MAC_DESKTOP_WINDOW_BELONGS_TO_USER",
   MAC_DESKTOP_UNSUPPORTED_PLATFORM_CODE,
@@ -550,6 +558,16 @@ export type MacDesktopObservation = {
   platform?: NodeJS.Platform;
   /** Windows only: the seat this lane's screen is. */
   seatMode?: WindowsDesktopSeatMode | null;
+  /** Window bounds in global screen coordinates when window-scoped (O-07). */
+  windowBounds?: AgentFrame | null;
+  displayBounds?: AgentFrame | null;
+  screenshotSize?: { width: number; height: number };
+  screenshotScale?: number;
+  coordinateSpace?: string;
+  /** Wall-clock ms spent on this observation. */
+  observeMs?: number;
+  /** Age in ms of the newest frame-ring sample for this lane, or null if unsampled. */
+  frameAgeMs?: number | null;
 };
 
 /** `WalkStop` in the driver, by its wire spelling. */
@@ -728,10 +746,24 @@ export type MacDesktopScrollArgs = MacDesktopTarget & MacDesktopControllerArgs &
   chatSessionId?: string | null;
 };
 
+export type MacDesktopDragPoint = {
+  x: number;
+  y: number;
+  local?: boolean | null;
+};
+
 export type MacDesktopDragArgs = MacDesktopControllerArgs & MacDesktopSilentArgs & {
   laneId: string;
-  from: MacDesktopTarget;
-  to: MacDesktopTarget;
+  from?: MacDesktopTarget | null;
+  to?: MacDesktopTarget | null;
+  /**
+   * Optional multi-point polyline stroke (2..128 points). Executes as one
+   * continuous gesture (mouseDown -> interpolated moves -> mouseUp) with one
+   * post-observation instead of splitting into separate drags (O-10).
+   */
+  path?: MacDesktopDragPoint[] | null;
+  /** Interpret `path` coordinates as display-local points. */
+  local?: boolean | null;
   durationMs?: number | null;
   /**
    * `real` for a drop onto another app or the Dock. Otherwise a drag is a
@@ -859,6 +891,12 @@ export type MacDesktopActionResult = {
    * this is that button's title. Absent when the key was posted.
    */
   pressedButton?: string;
+  /** Wall-clock ms spent dispatching the input command to the driver. */
+  dispatchMs?: number;
+  /** Wall-clock ms spent on the post-action observation. */
+  observeMs?: number;
+  /** Age in ms of the newest frame-ring sample for this lane, or null if unsampled. */
+  frameAgeMs?: number | null;
 };
 
 /**
@@ -876,6 +914,7 @@ export type MacDesktopSilentActionResult = {
   resolved: null;
   observation: null;
   trace: null;
+  dispatchMs?: number;
 };
 
 /** What every acting command returns: the observed result, or the silent one. */
@@ -887,6 +926,64 @@ export type MacDesktopWaitResult = {
   /** Null when the wait timed out. */
   matched: MacDesktopElement | null;
   observation: MacDesktopObservation;
+};
+
+export type MacDesktopWatchArgs = {
+  laneId: string;
+  predicate?: CuaWatchPredicate | null;
+  /** Convenience shorthands accepted alongside `predicate`. */
+  appBundleOrProcess?: string | null;
+  windowTitleRegex?: string | null;
+  textRegex?: string | null;
+  region?: CuaFrameRect | null;
+  requireSettledMs?: number | null;
+  debounceMs?: number | null;
+  cooldownMs?: number | null;
+  maxFires?: number | null;
+  ttlMs?: number | null;
+  chatSessionId?: string | null;
+};
+
+export type MacDesktopWatchesArgs = {
+  laneId: string;
+};
+
+export type MacDesktopWatchListResult = {
+  laneId: string;
+  watches: CuaWatchInfo[];
+};
+
+export type MacDesktopUnwatchArgs = {
+  laneId: string;
+  watchId: string;
+};
+
+export type MacDesktopUnwatchResult = {
+  laneId: string;
+  watchId: string;
+  cancelled: boolean;
+};
+
+export type MacDesktopWatchFiredEvent = {
+  type: "watch-fired";
+  laneId: string;
+  fire: CuaWatchFire;
+  chatSessionId?: string | null;
+};
+
+export type MacDesktopSettleArgs = {
+  laneId: string;
+  quietMs?: number | null;
+  timeoutMs?: number | null;
+  ignoreOscillating?: boolean | null;
+  region?: CuaFrameRect | null;
+  chatSessionId?: string | null;
+};
+
+export type MacDesktopSettleResult = CuaFrameSettleResult & {
+  laneId: string;
+  settleMs: number;
+  frameAgeMs: number | null;
 };
 
 // ---------------------------------------------------------------------------
@@ -1099,7 +1196,7 @@ export type MacDesktopRecordingStatus = {
   demoNote?: string | null;
 };
 
-export type MacDesktopRecordingStopReason = "requested" | "cap" | "idle" | "disk";
+export type MacDesktopRecordingStopReason = "requested" | "cap" | "idle" | "disk" | "interrupted";
 
 /**
  * The caption the pane gives what a person captures from it.
@@ -1159,6 +1256,12 @@ export type MacDesktopScreenshotResult = {
   proofArtifactId?: string | null;
   /** Size of the image, when the host could read it. */
   bytes?: number | null;
+  /** Window bounds in global screen coordinates when window-scoped (O-07). */
+  windowBounds?: AgentFrame | null;
+  displayBounds?: AgentFrame | null;
+  screenshotSize?: { width: number; height: number };
+  screenshotScale?: number;
+  coordinateSpace?: string;
 };
 
 // ---------------------------------------------------------------------------
@@ -2026,7 +2129,7 @@ export const MAC_DESKTOP_IDLE_RELEASE_MS = 10 * 60_000;
  * `releaseCursor` alone left that path with no way out at all.
  */
 export const MAC_DESKTOP_REAL_INPUT_COMMANDS = [
-  "move", "click", "drag", "scroll", "press", "type", "releaseCursor", "releaseInput",
+  "move", "click", "mouseDown", "mouseUp", "drag", "scroll", "press", "type", "releaseCursor", "releaseInput",
 ] as const;
 
 export type MacDesktopRealInputCommand = (typeof MAC_DESKTOP_REAL_INPUT_COMMANDS)[number];
@@ -2238,6 +2341,10 @@ export type MacDesktopServiceApi = {
    */
   pointerButton?(args: MacDesktopPointerButtonArgs): Promise<MacDesktopInputResult>;
   wait(args: MacDesktopWaitArgs): Promise<MacDesktopWaitResult>;
+  watch(args: MacDesktopWatchArgs): Promise<CuaWatchInfo>;
+  watches(args: MacDesktopWatchesArgs): Promise<MacDesktopWatchListResult>;
+  unwatch(args: MacDesktopUnwatchArgs): Promise<MacDesktopUnwatchResult>;
+  settle(args: MacDesktopSettleArgs): Promise<MacDesktopSettleResult>;
 
   screenshot(args: MacDesktopScreenshotArgs): Promise<MacDesktopScreenshotResult>;
   startRecording(args: MacDesktopRecordStartArgs): Promise<MacDesktopRecordingStatus>;
@@ -2275,6 +2382,8 @@ export type MacDesktopServiceApi = {
    * or move a pointer.
    */
   subscribe(listener: (event: MacDesktopEventPayload) => void): () => void;
+  /** Subscribe to frame-ring watch-fired triggers for Scout/chat wake-ups. */
+  subscribeWatchFired?(listener: (event: MacDesktopWatchFiredEvent) => void): () => void;
 
   dispose(): void;
 };

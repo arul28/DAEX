@@ -736,6 +736,23 @@ export function createBotHostRouter(deps: BotHostRouterDeps) {
           inputOrigin: args.inputOrigin,
         });
       }
+      case "reviewScreenControl": {
+        const control = host.runtime.screenControl;
+        if (!control) throw new BotCallError("Screen control isn't available here.", "unavailable");
+        if (!caller.userClient || !caller.thisDesktop) {
+          throw new BotCallError(`Only the ${BRAND.NAME} app on the computer this ${BRAND.BOT_NOUN} runs on can answer a screen control review.`, "policy_refused", "policy");
+        }
+        const decision = args.decision;
+        if (decision !== "allow" && decision !== "cancel") {
+          throw new BotCallError("bots.reviewScreenControl needs decision: allow or cancel.", "invalid_params", "params");
+        }
+        return await control.reviewDecision({
+          botId,
+          chatSessionId: await scoutSessionId(botId, host, { create: false }),
+          decision,
+          ...(typeof args.id === "string" && args.id.trim() ? { id: args.id.trim() } : {}),
+        });
+      }
       case "ask":
         // An ask is always an ask, whatever its request id: never the person's message.
         return await host.chat.acceptBotAsk(args as unknown as BotAskArgs);
@@ -801,6 +818,31 @@ export function createBotHostRouter(deps: BotHostRouterDeps) {
         return name === "getCodexRealtimeState"
           ? chat.getCodexRealtimeState({ sessionId, token })
           : await chat.stopCodexRealtime({ sessionId, token });
+      }
+      case "startGeminiVoice":
+      case "executeGeminiVoiceTool":
+      case "syncGeminiVoiceState":
+      case "stopGeminiVoice": {
+        if (!caller.userClient) throw new BotCallError("Voice requires the user's client.", "policy_refused", "policy");
+        if (name === "startGeminiVoice") {
+          return await chat.startGeminiVoice({ ...args, sessionId });
+        }
+        const token = requiredArg(args, "token", name);
+        if (name === "executeGeminiVoiceTool") {
+          return await chat.executeGeminiVoiceTool({
+            sessionId,
+            token,
+            callId: requiredArg(args, "callId", name),
+            name: requiredArg(args, "name", name),
+            arguments: args.arguments && typeof args.arguments === "object" && !Array.isArray(args.arguments)
+              ? args.arguments as Record<string, unknown>
+              : undefined,
+          });
+        }
+        if (name === "syncGeminiVoiceState") {
+          return chat.syncGeminiVoiceState({ ...args, sessionId, token });
+        }
+        return await chat.stopGeminiVoice({ ...args, sessionId, token });
       }
       case "read":
         return await chat.readTranscript(sessionId, limit, typeof args.since === "string" ? args.since : undefined);

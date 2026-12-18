@@ -93,7 +93,25 @@ final class ADEAppDelegate: NSObject, UIApplicationDelegate {
             intentIdentifiers: [],
             options: []
         )
-        UNUserNotificationCenter.current().setNotificationCategories([category, laneShareRequest])
+        // Out-of-chat DAEX Cloud approval (terminal CLI or DAEX MCP): Approve/Decline
+        // sent back to the brain via `cloud.respondExternalApproval`.
+        let cloudApprove = UNNotificationAction(
+            identifier: ADEAppDelegate.cloudApproveActionIdentifier,
+            title: "Approve",
+            options: [.authenticationRequired]
+        )
+        let cloudDecline = UNNotificationAction(
+            identifier: ADEAppDelegate.cloudDeclineActionIdentifier,
+            title: "Decline",
+            options: [.authenticationRequired, .destructive]
+        )
+        let cloudApproval = UNNotificationCategory(
+            identifier: ADEAppDelegate.cloudApprovalCategoryIdentifier,
+            actions: [cloudApprove, cloudDecline],
+            intentIdentifiers: [],
+            options: []
+        )
+        UNUserNotificationCenter.current().setNotificationCategories([category, laneShareRequest, cloudApproval])
     }
 
     // Identifiers shared with the brain's APNs payload contract.
@@ -103,6 +121,9 @@ final class ADEAppDelegate: NSObject, UIApplicationDelegate {
     static let laneShareRequestCategoryIdentifier = "ADE_LANE_SHARE_REQUEST"
     static let laneShareApproveActionIdentifier = "ADE_LANE_SHARE_APPROVE"
     static let laneShareDenyActionIdentifier = "ADE_LANE_SHARE_DENY"
+    static let cloudApprovalCategoryIdentifier = "ADE_CLOUD_APPROVAL"
+    static let cloudApproveActionIdentifier = "ADE_CLOUD_APPROVE"
+    static let cloudDeclineActionIdentifier = "ADE_CLOUD_DECLINE"
 
     // MARK: - Background refresh
 
@@ -322,6 +343,33 @@ extension ADEAppDelegate: UNUserNotificationCenterDelegate {
                 payload["accountMachineKey"] = machineKey
             }
             await ADEIntentCommandRegistry.dispatch(approve ? .approveLaneShareRequest : .denyLaneShareRequest, payload: payload)
+        case ADEAppDelegate.cloudApproveActionIdentifier where !itemId.isEmpty,
+             ADEAppDelegate.cloudDeclineActionIdentifier where !itemId.isEmpty:
+            let approve = response.actionIdentifier == ADEAppDelegate.cloudApproveActionIdentifier
+            await MainActor.run {
+                PushNotificationService.shared.notePushReceived()
+                ProductAnalytics.shared.captureFeature(
+                    .pushAction,
+                    outcome: approve ? .approved : .denied,
+                    source: approve ? .notificationApprove : .notificationDeny
+                )
+            }
+            var payload: [String: Any] = ["itemId": itemId]
+            let directMachineKey = (userInfo["accountMachineKey"] as? String)?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let linkMachineKey: String? = {
+                guard let rawLink = userInfo["deepLink"] as? String,
+                      let components = URLComponents(string: rawLink),
+                      let value = components.queryItems?.first(where: { $0.name == "machine" })?.value else {
+                    return nil
+                }
+                let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+                return trimmed.isEmpty ? nil : trimmed
+            }()
+            if let machineKey = (directMachineKey?.isEmpty == false ? directMachineKey : linkMachineKey) {
+                payload["accountMachineKey"] = machineKey
+            }
+            await ADEIntentCommandRegistry.dispatch(approve ? .approveCloudApproval : .declineCloudApproval, payload: payload)
         default:
             // Default tap (and any action we don't handle) routes through the
             // existing deep-link navigation, which knows the payload keys.

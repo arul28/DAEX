@@ -2218,6 +2218,10 @@ written after, since the notice is the dedupe anchor.
 
 - **Takeover:** `spawnKind` is mutable. Taking over (`daex chat demote`, banner,
   menu) sets `peer` and posts `spawn_takeover`; promoting restores `subagent`.
+  The parent itself (the CTO or a scout, stamped as `actingAgentSessionId`)
+  stopping reports is a release instead: wakes are dropped the same way, but
+  no `spawn_takeover` note, `reportingTakenOver` stays false, and its next
+  dispatch may turn reports back on.
   Talking to a child leaves reporting on. After takeover, a later parent
   dispatch cannot turn reports back on. Local batches and the Scout hourly
   queue drop pending wakes for that child while preserving sibling reports.

@@ -1,0 +1,141 @@
+import XCTest
+@testable import ADE
+
+/// Contracts for the real machine desktop stream lifecycle and temporary
+/// display close semantics:
+/// - Brief `.inactive` transitions (fold/unfold, Control Center, system sheets)
+///   keep one stream connection alive with zero reload.
+/// - `.background` releases control and pauses the stream without ending the display.
+/// - Real disconnects and focused <-> fleet route changes clean up and restart.
+/// - Explicit close of a temporary display always confirms before ending it
+///   (even when the window snapshot is empty) so unsaved work is protected,
+///   distinct from background and switching displays.
+final class MachineDesktopLifecycleTests: XCTestCase {
+  func testBriefInactivePreservesSingleConnectionWithoutReload() {
+    var policy = MachineDesktopStreamPolicy()
+    XCTAssertEqual(policy.update(scene: .active, route: .focused), .start)
+    XCTAssertTrue(policy.streamRunning)
+
+    // Fold/unfold, Control Center, or system sheet transitions briefly through `.inactive`.
+    XCTAssertEqual(policy.update(scene: .inactive, route: .focused), .none)
+    XCTAssertTrue(policy.streamRunning)
+
+    XCTAssertEqual(policy.update(scene: .active, route: .focused), .none)
+    XCTAssertTrue(policy.streamRunning)
+
+    // Repeated redundant notifications stay no-ops.
+    XCTAssertEqual(policy.update(scene: .active, route: .focused), .none)
+  }
+
+  func testBackgroundPausesStreamAndForegroundResumesOnce() {
+    var policy = MachineDesktopStreamPolicy()
+    XCTAssertEqual(policy.update(scene: .active, route: .fleet), .start)
+
+    // Entering background via `.inactive` -> `.background` pauses only at `.background`.
+    XCTAssertEqual(policy.update(scene: .inactive, route: .fleet), .none)
+    XCTAssertEqual(policy.update(scene: .background, route: .fleet), .pauseForBackground)
+    XCTAssertFalse(policy.streamRunning)
+
+    // Subsequent disconnected updates while backgrounded are no-ops.
+    XCTAssertEqual(policy.update(scene: .background, route: .disconnected), .none)
+
+    // Returning to foreground waits for a live route, then starts once.
+    XCTAssertEqual(policy.update(scene: .active, route: .disconnected), .none)
+    XCTAssertEqual(policy.update(scene: .active, route: .fleet), .start)
+    XCTAssertEqual(policy.update(scene: .active, route: .fleet), .none)
+  }
+
+  func testRealDisconnectAndRouteSwitchCleanUpAndRestart() {
+    var policy = MachineDesktopStreamPolicy()
+    XCTAssertEqual(policy.update(scene: .active, route: .fleet), .start)
+
+    // Real disconnect tears down local stream state; reconnect restarts cleanly.
+    XCTAssertEqual(policy.update(scene: .active, route: .disconnected), .handleDisconnect)
+    XCTAssertFalse(policy.streamRunning)
+    XCTAssertEqual(policy.update(scene: .active, route: .disconnected), .none)
+    XCTAssertEqual(policy.update(scene: .active, route: .fleet), .start)
+
+    // Promotion from fleet socket to focused socket restarts on the new transport.
+    XCTAssertEqual(policy.update(scene: .active, route: .focused), .restartForRouteChange)
+    XCTAssertTrue(policy.streamRunning)
+    XCTAssertEqual(policy.update(scene: .active, route: .focused), .none)
+  }
+
+  func testTeardownBlocksLaterLifecycleEventsUntilReattached() {
+    var policy = MachineDesktopStreamPolicy()
+    XCTAssertEqual(policy.update(scene: .active, route: .focused), .start)
+    XCTAssertTrue(policy.teardown())
+    XCTAssertEqual(policy.update(scene: .active, route: .focused), .none)
+    XCTAssertEqual(policy.update(scene: .background, route: .disconnected), .none)
+
+    policy.resetForAttach()
+    XCTAssertEqual(policy.update(scene: .active, route: .focused), .start)
+  }
+
+  func testExplicitCloseOfTemporaryDisplayVsBackgroundVsSwitchDisplay() {
+    let openWindows = [
+      MachineDesktopWindowInfo(id: 1, appName: "Safari", title: "Docs"),
+      MachineDesktopWindowInfo(id: 2, appName: "Terminal", title: "zsh"),
+    ]
+
+    // Background and switching displays NEVER end a temporary display.
+    XCTAssertEqual(
+      MachineDesktopClosePolicy.decide(isPrivate: true, intent: .background, hostConnected: true, windows: []),
+      .leaveViewerOnly
+    )
+    XCTAssertEqual(
+      MachineDesktopClosePolicy.decide(isPrivate: true, intent: .switchDisplay, hostConnected: true, windows: []),
+      .leaveViewerOnly
+    )
+    XCTAssertEqual(
+      MachineDesktopClosePolicy.decide(isPrivate: true, intent: .switchDisplay, hostConnected: true, windows: openWindows),
+      .leaveViewerOnly
+    )
+
+    // Explicit close on a temporary display confirms even when the window snapshot is empty,
+    // because a window can open after the snapshot or an app can hold unsaved work.
+    let emptySnapshot = MachineDesktopClosePolicy.decide(
+      isPrivate: true, intent: .explicitClose, hostConnected: true, windows: []
+    )
+    if case .confirmUnsavedWork(let prompt) = emptySnapshot {
+      XCTAssertEqual(prompt.openApps, [])
+      XCTAssertEqual(prompt.endActionTitle, "End display")
+      XCTAssertEqual(prompt.keepRunningActionTitle, "Keep running")
+    } else {
+      XCTFail("Expected unsaved-work confirmation even when window snapshot is empty, got \(emptySnapshot)")
+    }
+
+    // Explicit close with open windows protects unsaved work with clear actions.
+    let withOpenApps = MachineDesktopClosePolicy.decide(
+      isPrivate: true, intent: .explicitClose, hostConnected: true, windows: openWindows
+    )
+    if case .confirmUnsavedWork(let prompt) = withOpenApps {
+      XCTAssertEqual(prompt.openApps, ["Safari", "Terminal"])
+      XCTAssertNotNil(prompt.keepRunningActionTitle)
+    } else {
+      XCTFail("Expected unsaved-work confirmation when windows are open, got \(withOpenApps)")
+    }
+
+    // Unknown window list (timeout/error) also confirms rather than silently discarding work.
+    let unknownWindows = MachineDesktopClosePolicy.decide(
+      isPrivate: true, intent: .explicitClose, hostConnected: true, windows: nil
+    )
+    if case .confirmUnsavedWork(let prompt) = unknownWindows {
+      XCTAssertNotNil(prompt.keepRunningActionTitle)
+    } else {
+      XCTFail("Expected unsaved-work confirmation when windows are unknown, got \(unknownWindows)")
+    }
+
+    // Offline explicit close never traps the viewer.
+    XCTAssertEqual(
+      MachineDesktopClosePolicy.decide(isPrivate: true, intent: .explicitClose, hostConnected: false, windows: nil),
+      .leaveViewerOnly
+    )
+
+    // Explicit close on a physical share only leaves this viewer.
+    XCTAssertEqual(
+      MachineDesktopClosePolicy.decide(isPrivate: false, intent: .explicitClose, hostConnected: true, windows: []),
+      .leaveViewerOnly
+    )
+  }
+}

@@ -22,13 +22,15 @@ namespace copilot {
 
 /* ───────────────────────────── JSON ───────────────────────────── */
 
-// The wire is one flat object per line. Nested objects are refused.
+// The wire is one JSON object per line with bounded nesting (depth <= 4) for
+// polyline points and stroke paths.
 struct Json {
-  enum class Kind { Null, Bool, Number, String, List } kind = Kind::Null;
+  enum class Kind { Null, Bool, Number, String, Array, Object } kind = Kind::Null;
   bool flag = false;
   double number = 0;
   std::string text;
-  std::vector<std::string> list;
+  std::vector<Json> items;
+  std::map<std::string, Json> object;
 };
 using JsonObject = std::map<std::string, Json>;
 
@@ -38,19 +40,25 @@ class JsonReader {
 
   std::optional<JsonObject> Object() {
     JsonObject out;
-    if (!Eat('{')) return std::nullopt;
-    if (Eat('}')) return End(out);
-    do {
-      std::string key;
-      Json value;
-      if (!String(&key) || !Eat(':') || !Value(&value)) return std::nullopt;
-      out[key] = value;
-    } while (Eat(','));
-    if (!Eat('}')) return std::nullopt;
+    if (!ReadObject(&out, 0)) return std::nullopt;
     return End(out);
   }
 
  private:
+  static constexpr int kMaxDepth = 4;
+
+  bool ReadObject(JsonObject* out, int depth) {
+    if (depth > kMaxDepth) return false;
+    if (!Eat('{')) return false;
+    if (Eat('}')) return true;
+    do {
+      std::string key;
+      Json value;
+      if (!String(&key) || !Eat(':') || !Value(&value, depth + 1)) return false;
+      (*out)[key] = std::move(value);
+    } while (Eat(','));
+    return Eat('}');
+  }
   std::optional<JsonObject> End(JsonObject& out) {
     Space();
     if (at_ != s_.size()) return std::nullopt;
@@ -71,7 +79,8 @@ class JsonReader {
     at_ += w.size();
     return true;
   }
-  bool Value(Json* out) {
+  bool Value(Json* out, int depth) {
+    if (depth > kMaxDepth) return false;
     Space();
     if (at_ >= s_.size()) return false;
     const char c = s_[at_];
@@ -79,14 +88,18 @@ class JsonReader {
       out->kind = Json::Kind::String;
       return String(&out->text);
     }
+    if (c == '{') {
+      out->kind = Json::Kind::Object;
+      return ReadObject(&out->object, depth);
+    }
     if (c == '[') {
       ++at_;
-      out->kind = Json::Kind::List;
+      out->kind = Json::Kind::Array;
       if (Eat(']')) return true;
       do {
-        std::string item;
-        if (!String(&item)) return false;
-        out->list.push_back(item);
+        Json item;
+        if (!Value(&item, depth + 1)) return false;
+        out->items.push_back(std::move(item));
       } while (Eat(','));
       return Eat(']');
     }
@@ -207,8 +220,19 @@ class Fields {
     return static_cast<int>(std::lround(*n));
   }
   std::vector<std::string> List(const char* key) const {
-    const Json* v = Find(key, Json::Kind::List);
-    return v ? v->list : std::vector<std::string>();
+    const Json* v = Find(key, Json::Kind::Array);
+    if (!v) return {};
+    std::vector<std::string> out;
+    out.reserve(v->items.size());
+    for (const Json& item : v->items) {
+      if (item.kind != Json::Kind::String) return {};
+      out.push_back(item.text);
+    }
+    return out;
+  }
+  const Json* Raw(const char* key) const {
+    const auto it = values_.find(key);
+    return it == values_.end() ? nullptr : &it->second;
   }
   bool Has(const char* key) const { return values_.count(key) > 0; }
 
@@ -371,15 +395,61 @@ inline size_t CodePoints(const std::string& utf8) {
   return static_cast<size_t>(std::count_if(utf8.begin(), utf8.end(), [](char c) { return (c & 0xC0) != 0x80; }));
 }
 
+// Single-line text without control characters or Unicode bidi overrides,
+// trimmed and capped to `max_chars` UTF-8 code points (mirroring macOS
+// `CopilotCommand.text(_:max:)`).
+inline std::string SanitizeLine(const std::string& raw, size_t max_chars) {
+  std::string out;
+  out.reserve(raw.size());
+  for (size_t i = 0; i < raw.size(); ++i) {
+    const unsigned char ch = static_cast<unsigned char>(raw[i]);
+    if (ch == '\r' || ch == '\n' || ch == '\t') {
+      out.push_back(' ');
+    } else if (ch == 0xE2 && i + 2 < raw.size()) {
+      const unsigned char b1 = static_cast<unsigned char>(raw[i + 1]);
+      const unsigned char b2 = static_cast<unsigned char>(raw[i + 2]);
+      // Strip Unicode bidi marks/overrides: U+200E..U+200F, U+202A..U+202E, U+2066..U+2069.
+      const bool bidi = (b1 == 0x80 && ((b2 >= 0x8E && b2 <= 0x8F) || (b2 >= 0xAA && b2 <= 0xAE))) ||
+                        (b1 == 0x81 && (b2 >= 0xA6 && b2 <= 0xA9));
+      if (bidi) {
+        i += 2;
+        continue;
+      }
+      out.push_back(static_cast<char>(ch));
+    } else if (ch >= 0x20 && ch != 0x7F) {
+      out.push_back(static_cast<char>(ch));
+    }
+  }
+  const size_t first = out.find_first_not_of(' ');
+  if (first == std::string::npos) return "";
+  const size_t last = out.find_last_not_of(' ');
+  out = out.substr(first, last - first + 1);
+  if (max_chars == 0) return "";
+  if (CodePoints(out) <= max_chars) return out;
+  size_t count = 0;
+  size_t cut = 0;
+  while (cut < out.size()) {
+    if ((static_cast<unsigned char>(out[cut]) & 0xC0) != 0x80) {
+      if (count + 1 >= max_chars) break;
+      ++count;
+    }
+    ++cut;
+  }
+  return out.substr(0, cut) + "\xE2\x80\xA6";
+}
+
 struct Act {
-  enum class Kind { Click, Type, Press, Scroll, Window, Background } kind = Kind::Click;
+  enum class Kind { Click, Drag, Type, Press, Scroll, Window, Background } kind = Kind::Click;
   std::string action;
   std::string app;
   std::string placement;
   std::string label;
   uint32_t pid = 0;
+  uint64_t window_id = 0;
+  bool require_editable = false;
   bool has_point = false;
   Point at;
+  std::vector<Point> points;
   bool right = false;
   int count = 1;
   std::set<std::string> modifiers;
@@ -394,11 +464,14 @@ struct StageCommand {
   std::string label;
   std::string detail;
   std::string path;
+  std::string ocr_path;
   Tone tone = Tone::Cyan;
   BorderState border = BorderState::Off;
   Box rect;
   std::optional<Point> at;
   std::optional<Point> from;
+  std::vector<std::vector<Point>> strokes;
+  double stroke_width = 3.5;
   double seconds = 0;
   bool require_allow = false;
   bool hide_target = false;
@@ -409,6 +482,65 @@ struct StageCommand {
   std::optional<int64_t> display;
   Act act;
 };
+
+inline std::optional<Point> PointFromJson(const Json& item) {
+  auto coord = [](const Json& v) -> std::optional<int> {
+    if (v.kind != Json::Kind::Number || !std::isfinite(v.number) || std::fabs(v.number) > 100000) return std::nullopt;
+    return static_cast<int>(std::lround(v.number));
+  };
+  if (item.kind == Json::Kind::Object) {
+    const auto ix = item.object.find("x");
+    const auto iy = item.object.find("y");
+    if (ix == item.object.end() || iy == item.object.end()) return std::nullopt;
+    const auto px = coord(ix->second);
+    const auto py = coord(iy->second);
+    if (!px || !py) return std::nullopt;
+    return Point{*px, *py};
+  }
+  if (item.kind == Json::Kind::Array && item.items.size() == 2) {
+    const auto px = coord(item.items[0]);
+    const auto py = coord(item.items[1]);
+    if (!px || !py) return std::nullopt;
+    return Point{*px, *py};
+  }
+  return std::nullopt;
+}
+
+inline std::optional<std::vector<Point>> PointsFromJson(const Json& array, size_t max_points = 256) {
+  if (array.kind != Json::Kind::Array || array.items.size() < 2 || array.items.size() > max_points) return std::nullopt;
+  std::vector<Point> pts;
+  pts.reserve(array.items.size());
+  for (const Json& item : array.items) {
+    const auto p = PointFromJson(item);
+    if (!p) return std::nullopt;
+    pts.push_back(*p);
+  }
+  return pts;
+}
+
+inline std::optional<std::vector<std::vector<Point>>> StrokesOf(const Fields& f) {
+  constexpr size_t kMaxStrokes = 64;
+  constexpr size_t kMaxTotalPoints = 4096;
+  if (const Json* raw = f.Raw("strokes"); raw && raw->kind == Json::Kind::Array && !raw->items.empty() && raw->items.size() <= kMaxStrokes) {
+    std::vector<std::vector<Point>> out;
+    out.reserve(raw->items.size());
+    size_t total = 0;
+    for (const Json& stroke : raw->items) {
+      auto pts = PointsFromJson(stroke, kMaxTotalPoints);
+      if (!pts) return std::nullopt;
+      total += pts->size();
+      if (total > kMaxTotalPoints) return std::nullopt;
+      out.push_back(std::move(*pts));
+    }
+    return out;
+  }
+  if (const Json* raw_points = f.Raw("points")) {
+    auto pts = PointsFromJson(*raw_points, kMaxTotalPoints);
+    if (!pts) return std::nullopt;
+    return std::vector<std::vector<Point>>{std::move(*pts)};
+  }
+  return std::nullopt;
+}
 
 inline std::optional<Point> PointOf(const Fields& f, const char* x = "x", const char* y = "y") {
   const auto px = f.Coordinate(x);
@@ -428,6 +560,9 @@ inline std::optional<Act> ActOf(const Fields& f) {
   const auto at = PointOf(f);
   const auto pid = f.Integer("pid").value_or(0);
   if (pid > 0 && pid <= std::numeric_limits<uint32_t>::max()) act.pid = static_cast<uint32_t>(pid);
+  const auto wid = f.Integer("windowId").value_or(0);
+  if (wid > 0) act.window_id = static_cast<uint64_t>(wid);
+  act.require_editable = f.Flag("requireEditable");
   if (op == "window") {
     act.kind = Act::Kind::Window;
     act.app = f.Text("app");
@@ -457,6 +592,21 @@ inline std::optional<Act> ActOf(const Fields& f) {
     act.right = f.Text("button") == "right";
     act.count = static_cast<int>(std::clamp(f.Number("count").value_or(1), 1.0, 3.0));
     return act;
+  }
+  if (op == "drag") {
+    if (const Json* raw = f.Raw("points")) {
+      auto pts = PointsFromJson(*raw, 256);
+      if (!pts) return std::nullopt;
+      act.kind = Act::Kind::Drag;
+      act.points = std::move(*pts);
+      return act;
+    }
+    if (const auto from = PointOf(f, "fromX", "fromY"); from && at) {
+      act.kind = Act::Kind::Drag;
+      act.points = {*from, *at};
+      return act;
+    }
+    return std::nullopt;
   }
   if (op == "type") {
     act.kind = Act::Kind::Type;
@@ -491,9 +641,9 @@ inline std::optional<StageCommand> ParseStageCommand(const std::string& line) {
   const Fields& f = *parsed;
   StageCommand c;
   c.type = f.Text("type");
-  c.id = f.Text("id").substr(0, 64);
-  c.label = f.Text("label");
-  c.detail = f.Text("detail");
+  c.id = SanitizeLine(f.Text("id"), 64);
+  c.label = SanitizeLine(f.Text("label"), kMaxLabel);
+  c.detail = SanitizeLine(f.Text("detail"), kMaxLabel);
   c.path = f.Text("path");
   c.at = PointOf(f);
   c.from = PointOf(f, "fromX", "fromY");
@@ -522,6 +672,14 @@ inline std::optional<StageCommand> ParseStageCommand(const std::string& line) {
   }
   if (c.type == "ring") return has_id && has_rect ? std::optional<StageCommand>(c) : std::nullopt;
   if (c.type == "arrow") return has_id && c.at ? std::optional<StageCommand>(c) : std::nullopt;
+  if (c.type == "strokes") {
+    auto strokes = StrokesOf(f);
+    if (!has_id || !strokes) return std::nullopt;
+    c.strokes = std::move(*strokes);
+    const double raw_width = f.Number("width").value_or(f.Number("strokeWidth").value_or(3.5));
+    c.stroke_width = std::clamp(raw_width, 1.0, 24.0);
+    return c;
+  }
   if (c.type == "ripple") return c.at ? std::optional<StageCommand>(c) : std::nullopt;
   if (c.type == "cursor") {
     c.seconds = std::clamp(f.Number("ms").value_or(180) / 1000.0, 0.0, 3.0);
@@ -554,6 +712,7 @@ inline std::optional<StageCommand> ParseStageCommand(const std::string& line) {
   if (c.type == "look") {
     if (!has_id || c.path.empty()) return std::nullopt;
     c.max_side = static_cast<int>(std::clamp(f.Number("maxSide").value_or(1568), 320.0, 8192.0));
+    c.ocr_path = f.Text("ocrPath");
     return c;
   }
   if (c.type == "say" && !c.label.empty()) return c;

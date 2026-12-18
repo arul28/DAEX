@@ -38,6 +38,7 @@ const shared = {
 const sharedResolveAlias = [
   { find: /^@emoji-mart\/data(?:\/.*)?$/, replacement: emojiDataStub },
   { find: "@lobehub/icons", replacement: lobeIconsStub },
+  { find: /^.*\/lib\/lobeIcons(?:\.ts)?$/, replacement: lobeIconsStub },
   { find: "virtual:ade-scene-three", replacement: sceneThreeStub },
   { find: /^.*browser-mock-ade-snapshot\.generated\.json$/, replacement: browserMockSnapshotStub },
 ];

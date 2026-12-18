@@ -5873,6 +5873,94 @@ describe("createSyncHostService LAN discovery", () => {
     }
   });
 
+  it("retries LAN announcement with a default-export Bonjour constructor after an invalid export without module reset", async () => {
+    const { projectRoot, cleanup } = createTempProjectRoot();
+    const defaultPublish = vi.fn(() => ({ on: vi.fn(), stop: vi.fn() }));
+    const defaultDestroy = vi.fn();
+    const defaultCtor = vi.fn(function () {
+      return {
+        publish: defaultPublish,
+        destroy: defaultDestroy,
+      };
+    });
+    const bonjourModuleState: { Bonjour?: unknown; default?: unknown } = {
+      Bonjour: undefined,
+      default: undefined,
+    };
+    const previousBindHost = process.env.ADE_SYNC_BIND_HOST;
+    let host: ReturnType<typeof createSyncHostService> | null = null;
+
+    try {
+      // Enable wildcard bind on the freshly loaded module so LAN Bonjour
+      // announcement actually runs (top-level tests force 127.0.0.1 loopback).
+      process.env.ADE_SYNC_BIND_HOST = "0.0.0.0";
+      vi.resetModules();
+      vi.doMock("bonjour-service", () => ({
+        get Bonjour() {
+          return bonjourModuleState.Bonjour;
+        },
+        get default() {
+          return bonjourModuleState.default;
+        },
+      }));
+
+      const { createSyncHostService: createFreshSyncHostService } = await import("./syncHostService");
+      const hostArgs = createHostArgs(projectRoot, [createDiscoveryProject({ id: "project-1" })]);
+      host = createFreshSyncHostService({
+        ...hostArgs,
+        port: 0,
+        loopbackProbe: async (port: number, expectedNonce: string): Promise<SyncLoopbackProbeResult> => ({
+          ok: true,
+          port,
+          statusCode: 426,
+          statusMessage: "Upgrade Required",
+          markerValue: expectedNonce,
+          checkedAt: new Date().toISOString(),
+          reason: null,
+        }),
+      } as unknown as Parameters<typeof createSyncHostService>[0]);
+
+      const port = await host.waitUntilListening();
+      await vi.waitFor(() => {
+        expect(hostArgs.logger.warn).toHaveBeenCalledWith(
+          "sync_host.discovery_error",
+          expect.objectContaining({
+            error: expect.stringMatching(/did not export a Bonjour constructor/i),
+          }),
+        );
+      });
+      expect(defaultCtor).not.toHaveBeenCalled();
+      expect(defaultPublish).not.toHaveBeenCalled();
+
+      // Switch to default-only export and retry through the same syncHostService module (no reset).
+      bonjourModuleState.default = defaultCtor;
+      host.refreshLanDiscovery({ forceLan: true });
+
+      await vi.waitFor(() => {
+        expect(defaultPublish).toHaveBeenCalledWith(expect.objectContaining({
+          type: "ade-sync",
+          protocol: "tcp",
+          port,
+        }));
+      });
+      expect(defaultCtor).toHaveBeenCalledTimes(1);
+    } finally {
+      if (host) {
+        await host.dispose();
+      }
+      cleanup();
+      if (previousBindHost === undefined) {
+        delete process.env.ADE_SYNC_BIND_HOST;
+      } else {
+        process.env.ADE_SYNC_BIND_HOST = previousBindHost;
+      }
+      vi.doMock("bonjour-service", () => ({
+        Bonjour: bonjourConstructorMock,
+      }));
+      vi.resetModules();
+    }
+  });
+
   it("closes inbound sockets that never authenticate", async () => {
     const { projectRoot, cleanup } = createTempProjectRoot();
     const host = createSyncHostService({
@@ -6446,6 +6534,7 @@ describe("CTO-gated Linear sync commands", () => {
         // Making, waking, resizing or deleting a cloud machine spends or
         // deletes: the phone's controller only, never a read-only viewer.
         "cloud.write",
+        "cloud.respondExternalApproval",
         // Moving a kept ADE Cloud lane here brings its branch and chats and forgets it on ADE Cloud.
         "cloud.restoreKeptLane",
         // An MCP App request runs a tool or reads a resource on the host, so a
@@ -6488,6 +6577,7 @@ describe("CTO-gated Linear sync commands", () => {
         "appStoreConnect.removeTeam",
         "appStoreConnect.setProjectTeam",
         "cloud.restoreKeptLane",
+        "cloud.respondExternalApproval",
         "github.setAccountCredentialOnComputer",
         "laneShare.create",
         "laneShare.updateRights",
@@ -6594,6 +6684,7 @@ describe("CTO-gated Linear sync commands", () => {
           // the provider is the account's, so any brain answers the phone's page.
           "cloud.read",
           "cloud.write",
+          "cloud.respondExternalApproval",
           // An agent's sign-in lands in the machine's home, never a project.
           "ai.cliLoginStart",
           "ai.cliLoginStatus",

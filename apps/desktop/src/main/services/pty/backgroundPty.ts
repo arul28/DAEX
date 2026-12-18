@@ -1,6 +1,6 @@
 import type * as ptyNs from "node-pty";
 import type { Logger } from "../logging/logger";
-import { killWindowsProcessTree, killWindowsProcessTreeAsync } from "../shared/processExecution";
+import { killWindowsProcessTree, killWindowsProcessTreeAsync, signalProcessGroup } from "../shared/processExecution";
 import { createSupervisedPtyLoader, type HostedPty } from "./supervisedPtyHost";
 
 type PtySpawner = Pick<typeof ptyNs, "spawn">;
@@ -66,6 +66,13 @@ export function stopBackgroundPty(
     }
   };
   if (process.platform !== "win32" || !(pty.pid > 0)) {
+    if (process.platform !== "win32" && typeof pty.pid === "number") {
+      try {
+        signalProcessGroup(pty.pid, "SIGTERM");
+      } catch {
+        // Group may not be led by pty.pid; fall through to pty.kill().
+      }
+    }
     kill();
   } else if (options.sync) {
     killWindowsProcessTree(pty.pid);

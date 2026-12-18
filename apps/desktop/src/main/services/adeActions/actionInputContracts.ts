@@ -294,7 +294,7 @@ const ADE_ACTION_INPUT_CONTRACTS: AdeActionInputContractTable = {
       example: "daex cloud hours --text",
     },
     referral: {
-      description: `The account's DAEX Cloud invite link and what it earned: {code, link, friendsJoined, rewardsPaid, rewardsLeft, rewardLimit, rewardMilli, hoursEarnedMilli, canEnterCode, enterCodeUntil, hasReferrer, referredState, creditScale}. A friend who enters the link gets rewardMilli's worth of credits, and so does this account when the friend's first chat runs on DAEX Cloud (${CLOUD_REFERRAL_REWARD_LIMIT} invites at most). A friend's invite is entered in Settings › Account, never from the CLI. Milli values are thousandths of a Medium-hour; credits are milli / 1000 x creditScale (10 under Pricing v3, else 1).`,
+      description: `The account's DAEX Cloud invite link and what it earned: {code, link, friendsJoined, rewardsPaid, rewardsLeft, rewardLimit, rewardMilli, hoursEarnedMilli, canEnterCode, enterCodeUntil, hasReferrer, referredState, promo: {code, milli, state: pending | paid | refused} | null, creditScale}. A friend who enters the link gets rewardMilli's worth of credits, and so does this account when the friend's first chat runs on DAEX Cloud (${CLOUD_REFERRAL_REWARD_LIMIT} invites at most). A friend's invite or a promo code (one per account) is entered in Settings › Account, never from the CLI. Milli values are thousandths of a Medium-hour; credits are milli / 1000 x creditScale (10 under Pricing v3, else 1).`,
       input: "no input",
       example: "daex cloud invite --text",
     },
@@ -304,8 +304,8 @@ const ADE_ACTION_INPUT_CONTRACTS: AdeActionInputContractTable = {
       example: "daex cloud phone-provider revyl",
     },
     invite_redeem: {
-      description: `Enter a friend's DAEX Cloud invite for this account: the invite link or its 8-character code. Once per account, never changed, within ${CLOUD_REFERRAL_ENTER_DAYS} days of making the account. Returns {ok: true, rewarded, referral} or {ok: false, reason (${CLOUD_INVITE_REFUSAL_REASONS.join(" | ")}), message}. The person's own call from the DAEX app (Settings › Account, desktop or phone): an agent, a DAEX MCP app and the CLI are refused.`,
-      input: "object { code: string (the link https://ade-app.dev/invite/<CODE>, daex://invite/<CODE> or ade://invite/<CODE>, or the bare code) }",
+      description: `Enter a code for this account: a friend's DAEX Cloud invite (the link or its 8-character code) or a promo code. One of either per account, never changed, within ${CLOUD_REFERRAL_ENTER_DAYS} days of making the account. Returns {ok: true, rewarded, referral} or {ok: false, reason (${CLOUD_INVITE_REFUSAL_REASONS.join(" | ")}), message}. The person's own call from the DAEX app (Settings › Account, desktop or phone): an agent, a DAEX MCP app and the CLI are refused.`,
+      input: "object { code: string (the link https://ade-app.dev/invite/<CODE>, daex://invite/<CODE> or ade://invite/<CODE>, or the bare invite or promo code) }",
       example: "App only: Settings › Account (desktop or phone). A terminal is refused.",
     },
     update: {
@@ -1099,6 +1099,26 @@ const ADE_ACTION_INPUT_CONTRACTS: AdeActionInputContractTable = {
         + "Captions contain spoken words, so this read is CTO-only.",
       input: "object { sessionId: string, token: string }",
     },
+    startGeminiVoice: {
+      description:
+        "Start a DAEX Voice (Gemini Live 1) session on a chat, returning the prepared system prompt, "
+        + "curated tool declarations, and recent history for WebRTC setup. CTO-only.",
+      input: "object { sessionId: string, preferences?: CodexVoicePreferences | null, fallbackFrom?: \"daex\" | \"codex\" | null, openSurfaces?: string[] }",
+    },
+    executeGeminiVoiceTool: {
+      description:
+        "Execute one curated read-only, navigation, surface-look, or chat-handoff tool call from an active DAEX Voice session. CTO-only.",
+      input: "object { sessionId: string, token: string, callId: string, name: string, arguments?: Record<string, unknown> }",
+    },
+    syncGeminiVoiceState: {
+      description:
+        "Sync live transcript lines and drain queued narration/status updates for an active DAEX Voice session. CTO-only.",
+      input: "object { sessionId: string, token: string, transcriptLines?: Array<{ role: \"user\" | \"assistant\", text: string }>, userSpokeText?: string, modelSpoke?: boolean }",
+    },
+    stopGeminiVoice: {
+      description: "Stop the current DAEX Voice (Gemini Live 1) session and write its post-call summary card. CTO-only.",
+      input: "object { sessionId: string, token?: string, endReason?: string, error?: string | null, transcriptLines?: Array<{ role: \"user\" | \"assistant\", text: string }> }",
+    },
     launchCli: {
       description: "Start a tracked provider CLI session in a lane and type the kickoff prompt into it (what the phone's New CLI does). "
         + "An agent names the model; presetId is a Custom provider's id (`daex harness providers --text`).",
@@ -1108,10 +1128,12 @@ const ADE_ACTION_INPUT_CONTRACTS: AdeActionInputContractTable = {
     },
     handoffSession: {
       description:
-        "Hand a chat to a different model. \"brief\" writes a summary and starts a fresh thread (any lane in the project); "
-        + "\"fork\" carries the full transcript and must stay in the source lane. "
+        "Hand a chat to a different model or lane. \"brief\" writes a summary and starts a fresh thread; "
+        + "\"fork\" carries the full transcript (using the provider's native fork on the same provider and lane, "
+        + "or portable transcript replay when switching provider or lane). Both modes accept targetLaneId (any active lane in the project) "
+        + "and throughTurnId (cut off later turns on a chat). "
         + "The source may be an agent CLI session too: it hands off into a new chat, and an empty targetModelId keeps the CLI's model.",
-      input: "object { sourceSessionId: string, targetModelId: string, mode?: \"brief\" | \"fork\", targetLaneId?: string | null, handoffNote?: string | null, reasoningEffort?: string | null }",
+      input: "object { sourceSessionId: string, targetModelId: string, mode?: \"brief\" | \"fork\", targetLaneId?: string | null, throughTurnId?: string | null, handoffNote?: string | null, reasoningEffort?: string | null }",
       example: "daex actions run chat.handoffSession --input-json '{\"sourceSessionId\":\"chat-123\",\"targetModelId\":\"openai/gpt-5.6-sol\",\"mode\":\"brief\"}' --json",
     },
     startSideChat: {
@@ -1931,6 +1953,11 @@ const ADE_ACTION_INPUT_CONTRACTS: AdeActionInputContractTable = {
       input: "object { }",
       example: "daex actions run app_control.getSnapshot --input-json '{}' --json",
     },
+    settle: {
+      description: "Wait using an in-page MutationObserver, requestAnimationFrame, and pending fetch/XHR quiet detector until dynamic app content stabilizes.",
+      input: "object { sessionId?, quietMs?, timeoutMs?, ignoreNetwork?, observe?, includeScreenshot? }",
+      example: "daex actions run app_control.settle --input-json '{\"quietMs\":120,\"timeoutMs\":5000}' --json",
+    },
   },
   built_in_browser: {
     getStatus: {
@@ -1947,6 +1974,11 @@ const ADE_ACTION_INPUT_CONTRACTS: AdeActionInputContractTable = {
       description: "Read one browser session's recorded trace: navigations, console output, and network summary.",
       input: "object { sessionId: string }",
       example: "daex actions run built_in_browser.getTrace --input-json '{\"sessionId\":\"browser-1\"}' --json",
+    },
+    settle: {
+      description: "Wait using an in-page MutationObserver, requestAnimationFrame, and pending fetch/XHR quiet detector until dynamic page content stabilizes.",
+      input: "object { tabId?, quietMs?, timeoutMs?, ignoreNetwork?, observe?, includeScreenshot? }",
+      example: "daex actions run built_in_browser.settle --input-json '{\"quietMs\":120,\"timeoutMs\":5000}' --json",
     },
   },
   computer_use_artifacts: {

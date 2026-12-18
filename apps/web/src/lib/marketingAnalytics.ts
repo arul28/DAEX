@@ -173,6 +173,8 @@ export const MARKETING_CTA_POSITIONS = {
   HOME_FINAL: "home_final",
   // A product page (/cloud, /scouts, ...): its header and its last band. The page view names the page.
   PRODUCT_PAGE: "product_page",
+  // The bar that shows an ad's promo code (`PromoCodeBar`); the code itself is never sent.
+  PROMO_BAR: "promo_bar",
 } as const;
 
 export type MarketingCtaPosition =

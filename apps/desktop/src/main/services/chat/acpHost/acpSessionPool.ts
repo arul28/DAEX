@@ -26,6 +26,7 @@
 
 import { createHash } from "node:crypto";
 import type { Logger } from "../../logging/logger";
+import { isPathInside } from "../../shared/pathCompare";
 import {
   createAcpConnection,
   initializeAcpConnection,
@@ -107,6 +108,7 @@ export type AcpPooledConnection = {
 
 type PoolEntry = {
   providerId: string;
+  cwd: string;
   connection: AcpConnection;
   generation: number;
   refCount: number;
@@ -121,7 +123,12 @@ export type AcpSessionPool = {
   /** True when the key currently holds a live connection. */
   has(poolKey: string): boolean;
   /** End every connection. Call on shutdown. */
-  disposeAll(reason: string): void;
+  disposeAll(reason: string, options?: { immediate?: boolean }): void;
+  /**
+   * End every pooled connection whose working directory is inside
+   * `workspacePath` (lane delete or archive/reclaim). Returns how many ended.
+   */
+  evictForWorkspace(workspacePath: string, reason?: string, options?: { immediate?: boolean }): number;
   /**
    * End this provider's unused connections now instead of after the idle
    * window: its login changed, so a warm process holds the old one. A
@@ -161,11 +168,11 @@ export function createAcpSessionPool(): AcpSessionPool {
   const building = new Map<string, Promise<PoolEntry>>();
   let generationCounter = 0;
 
-  const dropEntry = (poolKey: string, entry: PoolEntry, reason: string) => {
+  const dropEntry = (poolKey: string, entry: PoolEntry, reason: string, options?: { immediate?: boolean }) => {
     if (entries.get(poolKey) !== entry) return;
     entries.delete(poolKey);
     if (entry.idleTimer) clearTimeout(entry.idleTimer);
-    entry.connection.dispose(reason);
+    entry.connection.dispose(reason, options);
   };
 
   const startIdleTimer = (poolKey: string, entry: PoolEntry) => {
@@ -235,6 +242,7 @@ export function createAcpSessionPool(): AcpSessionPool {
     generationCounter += 1;
     const entry: PoolEntry = {
       providerId: args.dialect.providerId,
+      cwd: args.spawnPlan.cwd,
       connection,
       generation: generationCounter,
       refCount: 0,
@@ -284,11 +292,20 @@ export function createAcpSessionPool(): AcpSessionPool {
     },
     size: () => entries.size,
     has: (poolKey: string) => entries.get(poolKey)?.connection.isAlive() === true,
-    disposeAll: (reason: string) => {
+    disposeAll: (reason: string, options?: { immediate?: boolean }) => {
       for (const [poolKey, entry] of [...entries.entries()]) {
-        dropEntry(poolKey, entry, reason);
+        dropEntry(poolKey, entry, reason, options);
       }
       entries.clear();
+    },
+    evictForWorkspace: (workspacePath: string, reason = "workspace retired", options?: { immediate?: boolean }) => {
+      let ended = 0;
+      for (const [poolKey, entry] of [...entries.entries()]) {
+        if (!isPathInside(entry.cwd, workspacePath)) continue;
+        dropEntry(poolKey, entry, reason, options);
+        ended += 1;
+      }
+      return ended;
     },
     disposeIdle: (providerId: string | null, reason: string) => {
       let ended = 0;

@@ -3,7 +3,7 @@ import { AdeExpectedError } from "../../../shared/expectedError";
 import { encodeCodedErrorMessage } from "../../../shared/codedError";
 import { hostname } from "node:os";
 import path from "node:path";
-import { app, BrowserWindow, ipcMain, powerMonitor } from "electron";
+import { app, BrowserWindow, ipcMain, Notification, powerMonitor } from "electron";
 import {
   cloudKindLabel,
   cloudMadeByMetadata,
@@ -26,6 +26,10 @@ import {
 import { type CloudSignInStatus } from "../../../shared/cloudSignIns";
 import type { CloudGitPreflight } from "../../../shared/cloudGitCredential";
 import { IPC } from "../../../shared/ipc";
+import {
+  isCloudExternalApprovalChoice,
+  type CloudExternalApprovalRequest,
+} from "../../../shared/cloudExternalApproval";
 import { isGravityUrl, type CloudMacViewLink, type CloudFreeModelsSeenRequest, type CloudFreeModelsState, type CloudAdProofAnswer, type CloudAdSentRequest, type CloudAdStartedRequest, type CloudSponsoredAdAnswer, type CloudSponsoredAdRequest, type CloudSponsoredHideRequest, type CloudSponsoredSeenRequest, type CloudSponsoredState, type CloudSponsoredRefusal } from "../../../shared/adeCloud";
 import type { CloudPhoneState } from "../../../../../account-directory/src/cloud/contract";
 import { CloudApiError, cloudSponsoredRefusalOf, createCloudApiClient } from "../../../shared/cloudApiClient";
@@ -1005,6 +1009,85 @@ export function registerCloudIpc(args: {
     // desktop bridge) forgets the deleted source's connection here.
     ...(args.forgetMachineConnections ? { forgetMachineConnections: args.forgetMachineConnections } : {}),
   };
+  let latestExternalApprovals: CloudExternalApprovalRequest[] = [];
+  let externalApprovalRevision = 0;
+  const seenExternalApprovalIds = new Set<string>();
+  const publishExternalApprovals = (next: CloudExternalApprovalRequest[]): void => {
+    externalApprovalRevision += 1;
+    latestExternalApprovals = next;
+    sendToAllWindows(IPC.cloudExternalApprovalsChanged, next);
+    const activeIds = new Set(next.map((item) => item.id));
+    for (const oldId of [...seenExternalApprovalIds]) {
+      if (!activeIds.has(oldId)) seenExternalApprovalIds.delete(oldId);
+    }
+    const fresh = next.filter((item) => !seenExternalApprovalIds.has(item.id));
+    for (const item of fresh) seenExternalApprovalIds.add(item.id);
+    if (fresh.length > 0 && Notification.isSupported()) {
+      const anyFocused = BrowserWindow.getAllWindows().some((win) => !win.isDestroyed() && win.isFocused());
+      if (!anyFocused) {
+        const first = fresh[0]!;
+        const notification = new Notification({
+          title: first.question,
+          body: first.body.slice(0, 160),
+        });
+        notification.on("click", () => {
+          const target = BrowserWindow.getAllWindows().find((win) => !win.isDestroyed());
+          if (target) {
+            if (target.isMinimized()) target.restore();
+            target.show();
+            target.focus();
+          }
+        });
+        notification.show();
+      }
+    }
+  };
+
+  ipcMain.handle(IPC.cloudListExternalApprovals, async (event): Promise<CloudExternalApprovalRequest[]> => {
+    if (!isTrustedAdeRendererSenderOrWarn(event, logger, IPC.cloudListExternalApprovals)) return [];
+    const startRevision = externalApprovalRevision;
+    try {
+      const result = await args.brainAction("pending_approvals") as { approvals?: CloudExternalApprovalRequest[] } | null;
+      // Only adopt the polled snapshot if no live push arrived while in flight.
+      if (Array.isArray(result?.approvals) && externalApprovalRevision === startRevision) {
+        latestExternalApprovals = result.approvals;
+        for (const item of result.approvals) seenExternalApprovalIds.add(item.id);
+      }
+    } catch (error) {
+      logger.warn("cloud.external_approvals_list_failed", {
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+    return latestExternalApprovals;
+  });
+
+  ipcMain.handle(
+    IPC.cloudRespondExternalApproval,
+    async (
+      event,
+      arg: { id?: unknown; decision?: unknown; choice?: unknown } | undefined,
+    ): Promise<{ resolved: boolean }> => {
+      if (!isTrustedAdeRendererSenderOrWarn(event, logger, IPC.cloudRespondExternalApproval)) return { resolved: false };
+      const id = typeof arg?.id === "string" ? arg.id.trim() : "";
+      const decision = arg?.decision;
+      if (!id || (decision !== "accept" && decision !== "decline" && decision !== "cancel")) {
+        return { resolved: false };
+      }
+      if (arg?.choice !== undefined && !isCloudExternalApprovalChoice(arg.choice)) {
+        logger.warn("cloud.external_approval_invalid_choice", { id, choice: String(arg.choice) });
+        return { resolved: false };
+      }
+      const choice = isCloudExternalApprovalChoice(arg?.choice) ? arg.choice : undefined;
+      const result = await args.brainAction("respond_approval", {
+        id,
+        decision,
+        ...(choice ? { choice } : {}),
+      }) as { resolved?: boolean } | null;
+      publishExternalApprovals(latestExternalApprovals.filter((item) => item.id !== id));
+      return { resolved: Boolean(result?.resolved) };
+    },
+  );
+
   // The CLI and agents make, copy and move machines through this app (the
   // new machine signs in through its approval window), over the desktop bridge.
   setCloudDesktopActions({
@@ -1032,6 +1115,9 @@ export function registerCloudIpc(args: {
       const result = await moveCloudMachine(copyDeps, input, () => undefined);
       sendToAllWindows(IPC.cloudStatusChanged);
       return result;
+    },
+    notifyExternalApprovals: (approvals) => {
+      publishExternalApprovals(approvals);
     },
   });
 

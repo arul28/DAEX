@@ -40,6 +40,8 @@ type SessionFeedDeps = {
   slice: (machineId: string) => CrossMachineMachineLanes | undefined;
   /** Writes a machine's patched session list into its slice. */
   mergeSessions: (machineId: string, machineName: string, binding: OpenProjectBinding, sessions: TerminalSessionSummary[]) => void;
+  /** Called when feed reads confirm sessions were deleted or archived. */
+  onSessionsDropped?: (binding: OpenProjectBinding, sessionIds: readonly string[]) => void;
   callInFlight: (machineId: string) => boolean;
   trackCall: <T>(machineId: string, promise: Promise<T>) => Promise<T>;
   withTimeout: <T>(promise: Promise<T>, ms: number, label: string) => Promise<T>;
@@ -106,15 +108,17 @@ function patchSessions(
   current: readonly TerminalSessionSummary[],
   lanes: readonly { id: string }[],
   read: ReadonlyMap<string, TerminalSessionSummary | null>,
-): { sessions: TerminalSessionSummary[]; needsListRead: boolean; unlistedChats: TerminalSessionSummary[] } {
+): { sessions: TerminalSessionSummary[]; needsListRead: boolean; unlistedChats: TerminalSessionSummary[]; droppedIds: string[] } {
   const knownLaneIds = new Set(lanes.map((lane) => lane.id));
   const added: TerminalSessionSummary[] = [];
   const replaced = new Map<string, TerminalSessionSummary | null>();
   const currentIds = new Set(current.map((session) => session.id));
   let needsListRead = false;
   const unlistedChats: TerminalSessionSummary[] = [];
+  const droppedIds: string[] = [];
   for (const [sessionId, session] of read) {
     const keep = session && !session.archivedAt ? session : null;
+    if (!keep) droppedIds.push(sessionId);
     if (keep && !currentIds.has(sessionId) && isChatToolType(keep.toolType)) {
       unlistedChats.push(keep);
       continue;
@@ -132,7 +136,7 @@ function patchSessions(
     const next = replaced.get(session.id);
     if (next) sessions.push(next);
   }
-  return { sessions, needsListRead, unlistedChats };
+  return { sessions, needsListRead, unlistedChats, droppedIds };
 }
 
 /** The feed API the union holds (`createSessionFeeds`). */
@@ -264,7 +268,7 @@ export function createSessionFeeds(deps: SessionFeedDeps): SessionFeeds {
     const { withTimeout } = deps;
     const timeoutMs = deps.readTimeoutMs(binding);
     const fresh = await Promise.all(sessionIds.map((sessionId) => withTimeout(
-      track(getSession(sessionId, binding)),
+      track(getSession(sessionId, binding, { authoritative: true })),
       timeoutMs,
       `session.get on ${machineName}`,
     ).then((session) => (session ?? null) as TerminalSessionSummary | null)));
@@ -304,7 +308,9 @@ export function createSessionFeeds(deps: SessionFeedDeps): SessionFeeds {
     if (runningRowReadAtMs.size > 1_000) runningRowReadAtMs.clear();
     for (const sessionId of picked) runningRowReadAtMs.set(rowKey(sessionId), nowMs);
     const current = deps.slice(machineId) ?? slice;
-    return patchSessions(current.sessions, current.lanes, read).sessions;
+    const patched = patchSessions(current.sessions, current.lanes, read);
+    if (patched.droppedIds.length > 0) deps.onSessionsDropped?.(binding, patched.droppedIds);
+    return patched.sessions;
   }
 
   /**
@@ -339,6 +345,7 @@ export function createSessionFeeds(deps: SessionFeedDeps): SessionFeeds {
     if (!current) return;
     const patched = patchSessions(current.sessions, current.lanes, read);
     const { sessions } = patched;
+    if (patched.droppedIds.length > 0) feedDeps.onSessionsDropped?.(binding, patched.droppedIds);
     let needsListRead = patched.needsListRead;
     if (patched.unlistedChats.length > 0) {
       const memory = unlistedChatsOf(machineId);

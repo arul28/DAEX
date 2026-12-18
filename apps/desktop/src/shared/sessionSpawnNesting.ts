@@ -91,6 +91,20 @@ export function emptySpawnNestingIndex<
  * chats; tracked CLI subagents are not. Owned here because filing lives in
  * shared, not the renderer.
  */
+/**
+ * The person took this chat over (Stop reports), the one rule the chat service
+ * and the CTO's tools read. Older peers recorded only the banner timestamp:
+ * that counts while the parent is live, so another coordinator may still
+ * adopt a legacy orphan whose parent is gone.
+ */
+export function spawnReportingTakenOver(
+  session: { spawnKind?: string | null; reportingTakenOver?: boolean | null; subagentTakeoverPromptShownAt?: string | null },
+  parentLive = true,
+): boolean {
+  return session.spawnKind === "peer"
+    && (session.reportingTakenOver ?? (parentLive && Boolean(session.subagentTakeoverPromptShownAt)));
+}
+
 export function isChatToolType(toolType: string | null | undefined): boolean {
   if (!toolType) return false;
   const normalized = toolType.trim().toLowerCase();
@@ -467,8 +481,11 @@ const NESTED_SUBAGENT_STATUS_RANK: Record<NestedSubagentStatus, number> = {
  * usage-limit resume that remaps a failed phase off red counts as nothing.
  * Ended and done children add nothing.
  */
-function nestedSubagentStatus(child: SpawnNestingSession, nowMs: number): NestedSubagentStatus | null {
-  const phase = spawnNestingPhase(child, nowMs);
+function nestedSubagentStatus(
+  child: SpawnNestingSession,
+  nowMs: number,
+  phase: CanonicalSessionPhase = spawnNestingPhase(child, nowMs),
+): NestedSubagentStatus | null {
   const presentation = sessionStatusPresentation(
     phase,
     { snoozed: isSessionFiledAsSnoozed(child, phase, nowMs) },
@@ -499,12 +516,21 @@ export type NestedSubagentMark = {
 export function nestedSubagentMark(
   children: readonly SpawnNestingSession[],
   nowMs: number = Date.now(),
+  settledSubagentCount?: number | null,
 ): NestedSubagentMark | null {
-  if (children.length === 0) return null;
+  const hostSettledCount = typeof settledSubagentCount === "number"
+    && Number.isFinite(settledSubagentCount)
+    && settledSubagentCount > 0
+    ? Math.trunc(settledSubagentCount)
+    : 0;
+  if (children.length === 0 && hostSettledCount === 0) return null;
   let status: NestedSubagentStatus | null = null;
   let statusCount = 0;
+  let inListSettled = 0;
   for (const child of children) {
-    const childStatus = nestedSubagentStatus(child, nowMs);
+    const phase = spawnNestingPhase(child, nowMs);
+    if (phase === "settled") inListSettled += 1;
+    const childStatus = nestedSubagentStatus(child, nowMs, phase);
     if (!childStatus) continue;
     if (!status || NESTED_SUBAGENT_STATUS_RANK[childStatus] > NESTED_SUBAGENT_STATUS_RANK[status]) {
       status = childStatus;
@@ -513,7 +539,10 @@ export function nestedSubagentMark(
       statusCount += 1;
     }
   }
-  return { count: children.length, status, statusCount };
+  const inListUnsettled = children.length - inListSettled;
+  const count = inListUnsettled + Math.max(inListSettled, hostSettledCount);
+  if (count <= 0) return null;
+  return { count, status, statusCount };
 }
 
 const MARK_STATUS_WORDS: Record<NestedSubagentStatus, [one: string, many: string]> = {

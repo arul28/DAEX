@@ -598,9 +598,10 @@ final class SettingsMachineController: ObservableObject {
 
   /// "Remove from account": the server signs that computer out of DAEX and
   /// takes it off every device's list; this phone drops its pairing too.
-  func removeFromAccount(_ machine: SettingsMachine) {
+  func removeFromAccount(_ machine: SettingsMachine, onSuccess: (@MainActor () -> Void)? = nil) {
     guard let accountMachine = machine.account else { return }
-    run(machine, success: AccountMachineActionCopy.removedToast(machine.name)) {
+    errors[machine.id] = nil
+    run(machine, success: AccountMachineActionCopy.removedToast(machine.name), onSuccess: onSuccess) {
       do {
         try await AccountService.shared.removeMachineFromAccount(accountMachine)
       } catch {
@@ -622,9 +623,10 @@ final class SettingsMachineController: ObservableObject {
 
   /// "Sign out and wipe": the account server revokes it now; the computer
   /// wipes its DAEX data the next time it is online.
-  func wipeFromAccount(_ machine: SettingsMachine) {
+  func wipeFromAccount(_ machine: SettingsMachine, onSuccess: (@MainActor () -> Void)? = nil) {
     guard let accountMachine = machine.account else { return }
-    run(machine, success: "\(machine.name) signed out. It wipes when it is next online.") {
+    errors[machine.id] = nil
+    run(machine, success: "\(machine.name) signed out. It wipes when it is next online.", onSuccess: onSuccess) {
       do {
         // The account changed while it was sent: the wipe stands, but this
         // phone's state now belongs to another account.
@@ -647,9 +649,10 @@ final class SettingsMachineController: ObservableObject {
   /// "Forget": the machine leaves the machine list on every device and stays
   /// signed in. This phone drops its pairing without hiding it, so "Show
   /// again" brings it back here too.
-  func forgetOnAccount(_ machine: SettingsMachine) {
+  func forgetOnAccount(_ machine: SettingsMachine, onSuccess: (@MainActor () -> Void)? = nil) {
     guard let accountMachine = machine.account else { return }
-    run(machine, success: AccountMachineActionCopy.forgottenToast(machine.name)) {
+    errors[machine.id] = nil
+    run(machine, success: AccountMachineActionCopy.forgottenToast(machine.name), onSuccess: onSuccess) {
       do {
         try await AccountService.shared.forgetMachineOnAccount(accountMachine)
       } catch {
@@ -696,8 +699,13 @@ final class SettingsMachineController: ObservableObject {
     }
   }
 
-  private func run(_ machine: SettingsMachine, success: String, _ body: @escaping () async -> Bool) {
-    run(machine, successToast: { success }, body)
+  private func run(
+    _ machine: SettingsMachine,
+    success: String,
+    onSuccess: (@MainActor () -> Void)? = nil,
+    _ body: @escaping () async -> Bool
+  ) {
+    run(machine, successToast: { success }, onSuccess: onSuccess, body)
   }
 
   /// `successToast` is read when the action finishes, so it can describe what
@@ -705,6 +713,7 @@ final class SettingsMachineController: ObservableObject {
   private func run(
     _ machine: SettingsMachine,
     successToast: @escaping () -> String,
+    onSuccess: (@MainActor () -> Void)? = nil,
     _ body: @escaping () async -> Bool
   ) {
     busyMachineIds.insert(machine.id)
@@ -714,6 +723,7 @@ final class SettingsMachineController: ObservableObject {
       if ok {
         ADEHaptics.success()
         toast = ADEToastMessage(text: successToast())
+        onSuccess?()
       } else {
         ADEHaptics.error()
         if errors[machine.id] == nil, let syncService {

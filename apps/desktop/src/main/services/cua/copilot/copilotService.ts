@@ -1,5 +1,7 @@
 import { createHash } from "node:crypto";
-import { readFile, rm } from "node:fs/promises";
+import fs from "node:fs";
+import { lstat, readdir, readFile, rm } from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { captureProblem } from "../../../../shared/sentry/capture";
@@ -9,12 +11,18 @@ import type { LocalOcrResult, OcrBox } from "../../../../shared/types/cuaPercept
 import {
   COPILOT_BRAKE_CAUSES,
   type CopilotAnnotateArgs,
+  type CopilotAnnotateResult,
   type CopilotBrakeCause,
+  type CopilotCapabilities,
   type CopilotEndReason,
   type CopilotInputArgs,
   type CopilotInputResult,
   type CopilotLook,
   type CopilotMode,
+  type CopilotModeCapability,
+  type CopilotPoint,
+  type CopilotReviewDecisionResult,
+  type CopilotTargetContext,
   type CopilotWindowArgs,
   type CopilotStatus,
   type CopilotTarget,
@@ -27,7 +35,7 @@ import { authorizeLocalScoutCopilot } from "./authorizeLocalScoutCopilot";
 import { CopilotError, personTookOver } from "./copilotErrors";
 import { startCopilotNative, type CopilotNative, type CopilotNativeEvent, type StartCopilotNative } from "./copilotNative";
 import { controls, inside, match, mergeLabels, plain, project, reflexElements, type Located, type Point, type Rect } from "./copilotTargets";
-import { refusedOwner, riskOf, soundsRisky, type CopilotControl } from "./copilotRisk";
+import { isDaexOwner, isTextBox, refusedOwner, riskOf, soundsRisky, type CopilotControl } from "./copilotRisk";
 import type { CopilotTelemetry } from "./copilotTelemetry";
 
 /** The person's last message must be this recent for a session to start. */
@@ -47,6 +55,14 @@ const ACT_TIMEOUT_MS = 60_000;
 const ACT_TIMEOUT_PER_CHARACTER_MS = 100;
 const LOOK_MAX_AGE_MS = 60_000;
 const LOOK_MAX_SIDE = 1_568;
+/** Native helper cap for full-resolution OCR captures on high-res/ultrawide displays. */
+const OCR_MAX_SIDE = 8_192;
+/** Downscale ratio below which OCR runs against a native-resolution capture instead of the 1568 look PNG. */
+const OCR_DOWNSCALE_THRESHOLD = 0.75;
+const LOOKS_ROOT_DIR_NAME = "daex-copilot-looks";
+/** How long session look PNGs survive after capture so `proof attach` still works after `copilot stop`. */
+const LOOK_RETENTION_MS = 30 * 60_000;
+const LOOK_MAX_RETAINED_SESSIONS = 20;
 const MAX_TEXTS = 200;
 /** A text is looked up in a picture at most this old. */
 const TEXT_LOOK_MAX_AGE_MS = 2_000;
@@ -55,13 +71,24 @@ const ASSIST_RELAX_MS = 2_500;
 /** Drawings of a lesson stay this long after the turn, so the person can follow them. */
 const LESSON_AFTER_TURN_MS = 10 * 60_000;
 
-type Look = CopilotLook & { owner?: string; boxes: OcrBox[]; screen: Rect; at: number; /** The screen changed under it. */ acted: boolean };
+type Look = CopilotLook & {
+  owner?: string;
+  boxes: OcrBox[];
+  screen: Rect;
+  at: number;
+  /** The screen changed under it. */
+  acted: boolean;
+  /** Same-frame high-res capture written by the native helper for OCR; deleted once read. */
+  ocrImage?: { path: string; width: number; height: number } | null;
+};
 type Armed = { epoch: number; idleMs: number; at: number };
 
 type Session = {
   chat: string;
   mode: CopilotMode;
   native: CopilotNative;
+  /** Surviving private folder for look PNGs so proof attach still works after `copilot stop`. */
+  looksFolder: string;
   startedAt: number;
   /** A takeover or the end raises it, and every step in progress stops at its next line. */
   generation: number;
@@ -75,10 +102,12 @@ type Session = {
   unreadReported: boolean;
   field?: { point: Point; pid: number; label: string };
   drawings: number;
+  activeAnnotations: Set<string>;
+  targetContext: CopilotTargetContext | null;
   windowIds: number[];
   steps: number;
   arming: { epoch: number; settle: (event: CopilotNativeEvent | null) => void } | null;
-  review: { id: string; settle: (choice: string | null) => void } | null;
+  review: { id: string; label: string; settle: (choice: string | null) => void } | null;
   lesson: ReturnType<typeof setTimeout> | null;
   relax: ReturnType<typeof setTimeout> | null;
   /** One step at a time. */
@@ -88,7 +117,7 @@ type Session = {
 };
 
 type Holds = {
-  takeOver(input: { chatSessionId: string; kind: "screen"; laneId: null }): ToolHold;
+  takeOver(input: { chatSessionId: string; kind: "screen"; laneId: null; quiet?: boolean }): ToolHold;
   handBack(input: { chatSessionId: string; kind: "screen"; holdId: string }): ToolHoldEnded | null;
   list(input: { chatSessionId: string }): ToolHold[];
 };
@@ -114,6 +143,58 @@ export type CopilotGoalServices = Pick<ReflexGoal, "jev" | "modelFallback">;
 /** This computer. A caller is either here or not known to be. */
 const HERE = "this-computer";
 
+function createSessionLooksFolder(): { root: string; folder: string } {
+  const uid = typeof process.getuid === "function" ? `-${process.getuid()}` : "";
+  const root = path.join(os.tmpdir(), `${LOOKS_ROOT_DIR_NAME}${uid}`);
+  fs.mkdirSync(root, { recursive: true, mode: 0o700 });
+  const folder = fs.mkdtempSync(path.join(root, "session-"));
+  return { root, folder };
+}
+
+async function pruneExpiredLookDirs(root: string, activeFolder: string): Promise<void> {
+  const activeName = path.basename(activeFolder);
+  const cutoff = Date.now() - LOOK_RETENTION_MS;
+  const entries = await readdir(root).catch(() => [] as string[]);
+  const dirs: Array<{ full: string; mtimeMs: number }> = [];
+  for (const name of entries) {
+    if (!name.startsWith("session-") || name === activeName) continue;
+    const full = path.join(root, name);
+    const stat = await lstat(full).catch(() => null);
+    if (!stat || stat.isSymbolicLink() || !stat.isDirectory()) continue;
+    if (stat.mtimeMs < cutoff) {
+      await rm(full, { recursive: true, force: true }).catch(() => undefined);
+    } else {
+      dirs.push({ full, mtimeMs: stat.mtimeMs });
+    }
+  }
+  dirs.sort((a, b) => b.mtimeMs - a.mtimeMs);
+  for (const extra of dirs.slice(Math.max(0, LOOK_MAX_RETAINED_SESSIONS - 1))) {
+    await rm(extra.full, { recursive: true, force: true }).catch(() => undefined);
+  }
+}
+
+function needsNativeResolutionOcr(look: Pick<Look, "width" | "height" | "screen">): boolean {
+  return look.screen.width > 0
+    && look.screen.height > 0
+    && look.width > 0
+    && look.height > 0
+    && (look.width / look.screen.width < OCR_DOWNSCALE_THRESHOLD
+      || look.height / look.screen.height < OCR_DOWNSCALE_THRESHOLD);
+}
+
+function scaleOcrBoxes(boxes: readonly OcrBox[], fromW: number, fromH: number, toW: number, toH: number): OcrBox[] {
+  if (fromW === toW && fromH === toH) return [...boxes];
+  const scaleX = toW / fromW;
+  const scaleY = toH / fromH;
+  return boxes.map((box) => ({
+    ...box,
+    cx: Math.round(box.cx * scaleX),
+    cy: Math.round(box.cy * scaleY),
+    w: Math.max(1, Math.round(box.w * scaleX)),
+    h: Math.max(1, Math.round(box.h * scaleY)),
+  }));
+}
+
 /**
  * One screen, one hand: every runtime of the brain shares this seat. `handed`
  * keeps the holds that the person's hand made, so their next message ends them.
@@ -126,6 +207,137 @@ const machine: {
   turns: Set<string>;
 } = { session: null, starting: null, handed: new Map(), turns: new Set() };
 
+/**
+ * Shared voice-to-copilot invalidation hook: cancels any pending review and
+ * interrupts queued/in-flight screen control steps for `chatSessionId` before
+ * they can dispatch against stale spoken intent.
+ */
+export function invalidateActiveCopilotForChat(chatSessionId: string): boolean {
+  const session = machine.session;
+  if (!session || session.chat !== chatSessionId) return false;
+  session.generation += 1;
+  session.armed = null;
+  session.stopped = session.epoch;
+  session.look = null;
+  session.field = undefined;
+  session.native.stage({ type: "gate_close" });
+  if (session.review) {
+    const { id, settle } = session.review;
+    session.review = null;
+    session.native.stage({ type: "clear", id });
+    settle("cancel");
+  }
+  session.arming?.settle(null);
+  return true;
+}
+
+const MODE_CAPABILITIES: Record<CopilotMode, CopilotModeCapability> = {
+  teach: {
+    draw: true,
+    foregroundInput: false,
+    backgroundInput: false,
+    windowControl: false,
+    scrollAndKeys: false,
+    drag: false,
+    notes: "Draws rings, arrows, strokes, and notes only; all input and window operations are refused.",
+  },
+  background: {
+    draw: true,
+    foregroundInput: false,
+    backgroundInput: true,
+    windowControl: false,
+    scrollAndKeys: false,
+    drag: false,
+    notes: "Control-specific AX/UIA press and text field/combo-box edits only; no keyboard shortcuts, scrolling, right-click, drag, or window management.",
+  },
+  assist: {
+    draw: true,
+    foregroundInput: true,
+    backgroundInput: false,
+    windowControl: true,
+    scrollAndKeys: true,
+    drag: true,
+    notes: "Previews actions and shows review countdowns on risky steps while sharing the screen with the person.",
+  },
+  drive: {
+    draw: true,
+    foregroundInput: true,
+    backgroundInput: false,
+    windowControl: true,
+    scrollAndKeys: true,
+    drag: true,
+    notes: "Full-speed foreground input and window control; destructive, send, payment, auth, and unverified non-editable typing remain guarded.",
+  },
+};
+
+function capabilitiesOf(platform: NodeJS.Platform, mode: CopilotMode | null): CopilotCapabilities {
+  return {
+    platform,
+    modes: MODE_CAPABILITIES,
+    current: mode ? MODE_CAPABILITIES[mode] : null,
+  };
+}
+
+/** Recognizes web URLs or site hosts so `open`/`do` redirects cleanly to `daex browser` instead of falling into Reflex. */
+function extractUrlTarget(raw: string): string | null {
+  const trimmed = raw.trim().replace(/^["“]|["”]$/g, "");
+  if (!trimmed) return null;
+  if (/^https?:\/\/\S+$/i.test(trimmed)) return trimmed;
+  if (/^localhost(?::\d+)?(?:\/\S*)?$/i.test(trimmed)) return `http://${trimmed}`;
+  if (/^www\.[a-z0-9-]+(?:\.[a-z0-9-]+)+(?:\/\S*)?$/i.test(trimmed)) return `https://${trimmed}`;
+  // Domain with a web TLD (explicitly excluding `.app` which is a macOS application bundle).
+  if (/^[a-z0-9-]+(?:\.[a-z0-9-]+)*\.(?:com|org|net|io|ai|dev|co|gov|edu|xyz|me|gg|tv|so|uk|de|fr|jp|ca)(?::\d+)?(?:\/\S*)?$/i.test(trimmed)) {
+    return `https://${trimmed}`;
+  }
+  return null;
+}
+
+function clampRectToScreen(rect: Rect, screen: Rect | undefined, inset = 7, margin = 10): { rect: Rect; visible: boolean; clipped: boolean; state: "visible" | "clipped" | "off_screen" } {
+  const expanded: Rect = { x: rect.x - inset, y: rect.y - inset, width: rect.width + inset * 2, height: rect.height + inset * 2 };
+  if (!screen || screen.width <= margin * 2 || screen.height <= margin * 2) {
+    return { rect: expanded, visible: true, clipped: false, state: "visible" };
+  }
+  const visible = expanded.x + expanded.width > screen.x
+    && expanded.x < screen.x + screen.width
+    && expanded.y + expanded.height > screen.y
+    && expanded.y < screen.y + screen.height;
+  const safeMinX = screen.x + margin;
+  const safeMinY = screen.y + margin;
+  const safeMaxX = screen.x + screen.width - margin;
+  const safeMaxY = screen.y + screen.height - margin;
+  const minSide = Math.min(12, safeMaxX - safeMinX, safeMaxY - safeMinY);
+  let minX = Math.max(safeMinX, Math.min(expanded.x, safeMaxX - minSide));
+  let minY = Math.max(safeMinY, Math.min(expanded.y, safeMaxY - minSide));
+  let maxX = Math.min(safeMaxX, Math.max(expanded.x + expanded.width, minX + minSide));
+  let maxY = Math.min(safeMaxY, Math.max(expanded.y + expanded.height, minY + minSide));
+  if (maxX - minX < minSide) {
+    minX = Math.max(safeMinX, safeMaxX - minSide);
+    maxX = Math.min(safeMaxX, minX + minSide);
+  }
+  if (maxY - minY < minSide) {
+    minY = Math.max(safeMinY, safeMaxY - minSide);
+    maxY = Math.min(safeMaxY, minY + minSide);
+  }
+  const clamped: Rect = { x: minX, y: minY, width: Math.max(0, maxX - minX), height: Math.max(0, maxY - minY) };
+  const clipped = Math.abs(clamped.x - expanded.x) > 0.5
+    || Math.abs(clamped.y - expanded.y) > 0.5
+    || Math.abs((clamped.x + clamped.width) - (expanded.x + expanded.width)) > 0.5
+    || Math.abs((clamped.y + clamped.height) - (expanded.y + expanded.height)) > 0.5;
+  return { rect: clamped, visible, clipped, state: !visible ? "off_screen" : clipped ? "clipped" : "visible" };
+}
+
+function mergeTargetContext(prev: CopilotTargetContext | null, patch?: CopilotTargetContext | null): CopilotTargetContext | null {
+  if (!patch) return prev;
+  const merged: CopilotTargetContext = { ...(prev ?? {}) };
+  if (patch.app !== undefined) merged.app = patch.app;
+  if (patch.owner !== undefined) merged.owner = patch.owner;
+  if (patch.pid !== undefined) merged.pid = patch.pid;
+  if (patch.windowId !== undefined) merged.windowId = patch.windowId;
+  if (patch.profile !== undefined) merged.profile = patch.profile;
+  if (patch.account !== undefined) merged.account = patch.account;
+  return Object.keys(merged).length > 0 ? merged : null;
+}
+
 export type CopilotService = ReturnType<typeof createCopilotService>;
 
 export function createCopilotService(deps: CopilotServiceDeps) {
@@ -133,6 +345,23 @@ export function createCopilotService(deps: CopilotServiceDeps) {
   const startNative = deps.startNative ?? startCopilotNative;
   const ocr = deps.ocr ?? ((file) => localPerceptionService.ocr(file));
   const own = new Set<Session>();
+  const lookExpiryTimers = new Set<ReturnType<typeof setTimeout>>();
+
+  function scheduleLooksExpiry(folder: string): void {
+    const timer = setTimeout(() => {
+      lookExpiryTimers.delete(timer);
+      void rm(folder, { recursive: true, force: true }).catch(() => undefined);
+    }, LOOK_RETENTION_MS);
+    timer.unref?.();
+    lookExpiryTimers.add(timer);
+  }
+  function releaseHandedHold(chat: string): void {
+    const handed = machine.handed.get(chat);
+    if (!handed) return;
+    machine.handed.delete(chat);
+    deps.holds.handBack({ chatSessionId: chat, kind: "screen", holdId: handed.holdId });
+  }
+
   // From this computer, the message gives the screen back to the Scout, also in the middle of a turn.
   // From anywhere else, nobody is known to sit here any more, so everything in progress stops.
   const stopListening = deps.onPersonMessage?.((chat, origin) => {
@@ -141,10 +370,7 @@ export function createCopilotService(deps: CopilotServiceDeps) {
       if (session?.chat === chat && own.has(session)) end(session, "person_ended");
       return;
     }
-    const handed = machine.handed.get(chat);
-    if (!handed) return;
-    machine.handed.delete(chat);
-    deps.holds.handBack({ chatSessionId: chat, kind: "screen", holdId: handed.holdId });
+    releaseHandedHold(chat);
   });
 
   function authorize(call: CopilotCall, starting: boolean): string {
@@ -219,11 +445,31 @@ export function createCopilotService(deps: CopilotServiceDeps) {
     // Also for a lost brake: on Windows that is how a finger on the screen looks.
     interrupt(session);
     // The stage does the same when it reads the latch first.
+    session.activeAnnotations.clear();
     session.native.stage({ type: "clear" });
     session.native.stage({ type: "cursor" });
     session.native.stage({ type: "border", state: "takeover" });
-    const hold = deps.holds.takeOver({ chatSessionId: session.chat, kind: "screen", laneId: null });
+    // `quiet: true` suppresses bogus "Open screen" handoff cards with `laneId: null` in Scout chat.
+    const hold = deps.holds.takeOver({ chatSessionId: session.chat, kind: "screen", laneId: null, quiet: true });
     machine.handed.set(session.chat, { holdId: hold.holdId });
+  }
+
+  function clearStaleOverlaysOnMotion(session: Session, epoch: number): void {
+    if (machine.session !== session) return;
+    if (session.mode === "teach") {
+      if (session.epoch !== epoch) return;
+      session.generation += 1;
+      session.look = null;
+      session.activeAnnotations.clear();
+      session.native.stage({ type: "clear" });
+      return;
+    }
+    // In assist/drive/background, clear stale annotations and invalidate look instead of leaving marks frozen.
+    if (session.activeAnnotations.size > 0) {
+      session.activeAnnotations.clear();
+      session.native.stage({ type: "clear" });
+    }
+    session.look = null;
   }
 
   function onNativeEvent(session: Session, event: CopilotNativeEvent): void {
@@ -242,13 +488,38 @@ export function createCopilotService(deps: CopilotServiceDeps) {
       case "decision":
         if (session.review?.id === event.id) session.review?.settle(String(event.choice));
         return;
-      case "lesson_motion":
-        if (session.mode === "teach" && session.epoch === event.epoch) {
-          session.generation += 1;
-          session.look = null;
-          session.native.stage({ type: "clear" });
+      case "closed": {
+        const closedId = typeof event.id === "string" ? event.id : null;
+        if (closedId) {
+          session.activeAnnotations.delete(closedId);
+          if (session.review?.id === closedId) session.review.settle("cancel");
         }
         return;
+      }
+      case "lesson_motion": {
+        const motionEpoch = typeof event.epoch === "number" ? event.epoch : session.epoch;
+        if (session.mode === "teach" && session.epoch !== motionEpoch) return;
+        const explicitDaex = event.inDaex === true
+          || (typeof event.owner === "string" && isDaexOwner(event.owner))
+          || (typeof event.windowId === "number" && session.windowIds.includes(event.windowId));
+        if (explicitDaex) return;
+        if (event.inDaex === false || typeof event.owner === "string") {
+          clearStaleOverlaysOnMotion(session, motionEpoch);
+          return;
+        }
+        // When the brake did not identify the window owner, check whether motion happened inside DAEX's own Scout/popout window.
+        if (session.mode === "teach") {
+          void session.native.ask({ type: "inspect" }, 200)
+            .then((reply) => {
+              if (reply.ok && typeof reply.owner === "string" && isDaexOwner(reply.owner)) return;
+              clearStaleOverlaysOnMotion(session, motionEpoch);
+            })
+            .catch(() => clearStaleOverlaysOnMotion(session, motionEpoch));
+        } else {
+          clearStaleOverlaysOnMotion(session, motionEpoch);
+        }
+        return;
+      }
       case "windows":
         if (Array.isArray(event.windowIds)) session.windowIds = event.windowIds.filter((id): id is number => Number.isSafeInteger(id));
     }
@@ -296,11 +567,18 @@ export function createCopilotService(deps: CopilotServiceDeps) {
     own.delete(session);
     if (session.lesson) clearTimeout(session.lesson);
     if (session.relax) clearTimeout(session.relax);
+    session.activeAnnotations.clear();
     session.native.dispose();
+    scheduleLooksExpiry(session.looksFolder);
+    // Release any 30-min person hold when screen control is explicitly stopped, turn ends, or chat closes.
+    // Keep it on `person_ended` (a remote client ended the session; the local person still holds this screen).
+    if (reason === "stopped" || reason === "turn_ended" || reason === "chat_closed") {
+      releaseHandedHold(session.chat);
+    }
     session.telemetry?.session({ mode: session.mode, reason, durationMs: Date.now() - session.startedAt, steps: session.steps });
   }
 
-  async function start(call: CopilotCall, input: { mode: CopilotMode }): Promise<CopilotStatus> {
+  async function start(call: CopilotCall, input: { mode: CopilotMode; targetContext?: CopilotTargetContext | null }): Promise<CopilotStatus> {
     const chat = authorizeStep(call, true);
     const current = machine.session;
     if (current && current.chat !== chat || machine.starting) {
@@ -310,6 +588,7 @@ export function createCopilotService(deps: CopilotServiceDeps) {
       return inTurn(current, async (generation) => {
         current.mode = input.mode;
         current.field = undefined;
+        current.targetContext = mergeTargetContext(current.targetContext, input.targetContext);
         current.native.stage({ type: "gate_close" });
         await arm(current, "teach", generation);
         current.native.stage({ type: "border", state: "watching" });
@@ -337,9 +616,19 @@ export function createCopilotService(deps: CopilotServiceDeps) {
           ? new CopilotError("copilot_not_started", "The turn ended while screen control started.")
           : new CopilotError("copilot_native_failed", "The screen control helper ended while it started.");
       }
+      let looksRoot: string;
+      let looksFolder: string;
+      try {
+        ({ root: looksRoot, folder: looksFolder } = createSessionLooksFolder());
+      } catch (error) {
+        native.dispose();
+        throw error;
+      }
+      void pruneExpiredLookDirs(looksRoot, looksFolder);
       session = {
-        chat, mode: input.mode, native, startedAt: Date.now(), generation: 0, epoch: 0, armed: null, stopped: 0, look: null, looks: 0, unreadReported: false,
-        drawings: 0, windowIds: [], steps: 0, arming: null, review: null, lesson: null, relax: null, tail: Promise.resolve(),
+        chat, mode: input.mode, native, looksFolder, startedAt: Date.now(), generation: 0, epoch: 0, armed: null, stopped: 0, look: null, looks: 0, unreadReported: false,
+        drawings: 0, activeAnnotations: new Set(), targetContext: mergeTargetContext(null, input.targetContext),
+        windowIds: [], steps: 0, arming: null, review: null, lesson: null, relax: null, tail: Promise.resolve(),
         telemetry: deps.telemetry ?? null,
       };
       machine.session = session;
@@ -355,14 +644,18 @@ export function createCopilotService(deps: CopilotServiceDeps) {
   function status(call: CopilotCall): CopilotStatus {
     const session = machine.session;
     const mine = session != null && session.chat === call.chatSessionId;
+    const activeMode = session?.mode ?? null;
     return {
       supported: !deps.cloud && (platform === "darwin" || platform === "win32"),
       active: session != null,
-      mode: session?.mode ?? null,
+      mode: activeMode,
       mine,
       heldByPerson: call.chatSessionId != null && heldByPerson(call.chatSessionId),
       overlayWindowIds: session?.windowIds ?? [],
       startedAt: session ? new Date(session.startedAt).toISOString() : null,
+      capabilities: capabilitiesOf(platform, mine ? activeMode : null),
+      targetContext: mine ? session?.targetContext ?? null : null,
+      pendingReview: mine && session?.review ? { id: session.review.id, label: session.review.label } : null,
     };
   }
 
@@ -374,7 +667,10 @@ export function createCopilotService(deps: CopilotServiceDeps) {
     windows_update_required: () => new CopilotError("copilot_unsupported_platform", "Screen control needs Windows 10 version 2004 or later, because older versions show its drawings in screenshots."),
     app_refused: () => new CopilotError("copilot_target_refused", "DAEX, password managers and security prompts are reserved for the person."),
     app_missing: () => new CopilotError("copilot_invalid", "No matching application or window. Use the exact installed app name."),
+    app_ambiguous: () => new CopilotError("copilot_app_ambiguous", "Multiple matching applications were found. Specify the exact application name or bundle ID."),
     focus_required: () => new CopilotError("copilot_target_refused", "This control requires foreground input. Ask the person before switching to assist or drive. Check the screen before trying again."),
+    focus_mismatch: () => new CopilotError("copilot_target_changed", "The focused application or window changed before input was sent. Focus the target window and look again."),
+    focus_not_editable: () => new CopilotError("copilot_target_refused", "The focused responder is not an editable text control. Click the target field first and look again."),
     target_changed: () => new CopilotError("copilot_target_changed", "The target changed. Look again before acting."),
     activation_denied: () => new CopilotError("copilot_target_refused", "Windows did not allow activation. Ask the person to bring the app forward."),
     window_failed: () => new CopilotError("copilot_native_failed", "The window operation did not finish. The app may have launched or the window may have partly moved. Look again before continuing."),
@@ -407,33 +703,113 @@ export function createCopilotService(deps: CopilotServiceDeps) {
     return { owner, complete: reply.complete === true, nodes: reply.ok && !refusedOwner(owner) ? controls(reply.elements) : [] };
   }
 
-  async function capture(session: Session, displayId: number | null, generation: number, snapshot?: Awaited<ReturnType<typeof tree>>): Promise<Look> {
-    const file = path.join(session.native.folder, `look-${(session.looks += 1)}.png`);
+  async function capture(
+    session: Session,
+    displayId: number | null,
+    generation: number,
+    snapshot?: Awaited<ReturnType<typeof tree>>,
+    options: { withOcr?: boolean } = {},
+  ): Promise<Look> {
+    const withOcr = options.withOcr !== false;
+    const lookIndex = (session.looks += 1);
+    const file = path.join(session.looksFolder, `look-${lookIndex}.png`);
+    const ocrPath = withOcr ? path.join(session.native.folder, `ocr-${lookIndex}.png`) : null;
     const [{ nodes, owner }, reply] = await Promise.all([
       snapshot ?? tree(session, displayId, generation),
-      session.native.ask({ type: "look", maxSide: LOOK_MAX_SIDE, path: file, ...(displayId != null ? { displayId } : {}) }, 15_000),
+      session.native.ask(
+        { type: "look", maxSide: LOOK_MAX_SIDE, path: file, ...(ocrPath ? { ocrPath } : {}), ...(displayId != null ? { displayId } : {}) },
+        15_000,
+      ),
     ]);
     check(session, generation);
-    if (!reply.ok) throw nativeProblem(reply.code);
+    if (!reply.ok) {
+      if (ocrPath) void rm(ocrPath, { force: true }).catch(() => undefined);
+      throw nativeProblem(reply.code);
+    }
     // Keep the one before it: the Scout may still compare them.
-    void rm(path.join(session.native.folder, `look-${session.looks - 2}.png`), { force: true }).catch(() => undefined);
+    void rm(path.join(session.looksFolder, `look-${lookIndex - 2}.png`), { force: true }).catch(() => undefined);
+    // Drop any unconsumed same-frame OCR file from a superseded look.
+    if (session.look?.ocrImage) {
+      void rm(session.look.ocrImage.path, { force: true }).catch(() => undefined);
+      session.look.ocrImage = null;
+    }
     const width = Number(reply.imageWidth), height = Number(reply.imageHeight);
     const screen = { x: Number(reply.x), y: Number(reply.y), width: Number(reply.width), height: Number(reply.height) };
+    const ocrW = Number(reply.ocrImageWidth), ocrH = Number(reply.ocrImageHeight);
+    const ocrImage = ocrPath && Number.isFinite(ocrW) && Number.isFinite(ocrH) && ocrW > 0 && ocrH > 0
+      ? { path: ocrPath, width: ocrW, height: ocrH }
+      : null;
     const elements = project(nodes, screen, width, height);
     const look: Look = {
       screenshotPath: file, width, height, screen, elements, owner, displayId: Number(reply.displayId),
-      texts: [], boxes: [], textsRead: false, at: Date.now(), acted: false,
+      texts: [], boxes: [], textsRead: false, at: Date.now(), acted: false, ocrImage,
     };
     session.look = look;
     return look;
   }
 
   async function readLabels(session: Session, look: Look): Promise<void> {
-    const read = await ocr(look.screenshotPath).catch(() => null);
-    if (session.look !== look) return;
-    if (read?.ok && read.imgW === look.width && read.imgH === look.height) {
+    let read: LocalOcrResult | null = null;
+    let expectedW = look.width;
+    let expectedH = look.height;
+    const sameFrameOcr = look.ocrImage ?? null;
+    look.ocrImage = null;
+    if (sameFrameOcr) {
+      try {
+        if (needsNativeResolutionOcr(look)) {
+          const nativeRead = await ocr(sameFrameOcr.path).catch(() => null);
+          if (session.look !== look) return;
+          if (nativeRead?.ok && nativeRead.imgW === sameFrameOcr.width && nativeRead.imgH === sameFrameOcr.height) {
+            read = nativeRead;
+            expectedW = sameFrameOcr.width;
+            expectedH = sameFrameOcr.height;
+          }
+        }
+      } finally {
+        await rm(sameFrameOcr.path, { force: true }).catch(() => undefined);
+      }
+    } else if (needsNativeResolutionOcr(look)) {
+      // Fallback for older installed native helpers that ignore `ocrPath`: request a high-res frame once.
+      const ocrFile = path.join(session.native.folder, `ocr-${session.looks}.png`);
+      const nativeMaxSide = Math.min(OCR_MAX_SIDE, Math.max(look.screen.width, look.screen.height));
+      try {
+        const ocrReply = await session.native.ask(
+          { type: "look", maxSide: nativeMaxSide, path: ocrFile, displayId: look.displayId },
+          15_000,
+        ).catch(() => null);
+        if (session.look !== look) return;
+        if (
+          ocrReply?.ok
+          && Number(ocrReply.x) === look.screen.x
+          && Number(ocrReply.y) === look.screen.y
+          && Number(ocrReply.width) === look.screen.width
+          && Number(ocrReply.height) === look.screen.height
+        ) {
+          const ocrW = Number(ocrReply.imageWidth);
+          const ocrH = Number(ocrReply.imageHeight);
+          if (ocrW > 0 && ocrH > 0) {
+            const nativeRead = await ocr(ocrFile).catch(() => null);
+            if (session.look !== look) return;
+            if (nativeRead?.ok && nativeRead.imgW === ocrW && nativeRead.imgH === ocrH) {
+              read = nativeRead;
+              expectedW = ocrW;
+              expectedH = ocrH;
+            }
+          }
+        }
+      } finally {
+        await rm(ocrFile, { force: true }).catch(() => undefined);
+      }
+    }
+    if (!read) {
+      read = await ocr(look.screenshotPath).catch(() => null);
+      if (session.look !== look) return;
+      expectedW = look.width;
+      expectedH = look.height;
+    }
+    if (read?.ok && read.imgW === expectedW && read.imgH === expectedH) {
       look.textsRead = true;
-      look.boxes = read.boxes;
+      look.boxes = scaleOcrBoxes(read.boxes, read.imgW, read.imgH, look.width, look.height);
     } else {
       reportUnreadTexts(session, read?.ok ? "invalid_image" : read?.reason ?? "failed");
     }
@@ -509,48 +885,114 @@ export function createCopilotService(deps: CopilotServiceDeps) {
     });
   }
 
-  function annotate(call: CopilotCall, input: CopilotAnnotateArgs): Promise<{ id: string | null }> {
+  function annotate(call: CopilotCall, input: CopilotAnnotateArgs): Promise<CopilotAnnotateResult> {
     const session = sessionOf(call);
     return inTurn(session, (generation) => draw(session, input, generation));
   }
 
-  async function draw(session: Session, input: CopilotAnnotateArgs, generation: number): Promise<{ id: string | null }> {
+  async function draw(session: Session, input: CopilotAnnotateArgs, generation: number): Promise<CopilotAnnotateResult> {
+    if (input.kind === "strokes") {
+      return paintStrokes(session, input);
+    }
+    if (!input.target) throw new CopilotError("copilot_invalid", `A ${input.kind} needs a position or a text.`);
     const located = await resolve(session, input.target, generation);
     check(session, generation);
     return paint(session, input, located!);
   }
 
-  function paint(session: Session, input: CopilotAnnotateArgs, { point, size, scale }: Located): { id: string | null } {
+  function paintStrokes(session: Session, input: CopilotAnnotateArgs): CopilotAnnotateResult {
+    const look = session.look;
+    if (!look || Date.now() - look.at > LOOK_MAX_AGE_MS) {
+      throw new CopilotError("copilot_look_first", "Run `daex copilot look` first. Stroke points are pixels of the newest screenshot.");
+    }
+    const rawStrokes = input.strokes;
+    if (!rawStrokes || rawStrokes.length === 0) {
+      throw new CopilotError("copilot_invalid", "strokes requires at least one polyline with 2 or more points.");
+    }
+    const sx = look.screen.width / look.width;
+    const sy = look.screen.height / look.height;
+    let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+    let clipped = false;
+    const screenStrokes: CopilotPoint[][] = [];
+    for (const stroke of rawStrokes) {
+      if (stroke.length < 2) throw new CopilotError("copilot_invalid", "Each stroke needs at least 2 points.");
+      const mapped: CopilotPoint[] = [];
+      for (const pt of stroke) {
+        if (!Number.isFinite(pt.x) || !Number.isFinite(pt.y)) throw new CopilotError("copilot_invalid", "Stroke points must be finite numbers.");
+        const rx = look.screen.x + pt.x * sx;
+        const ry = look.screen.y + pt.y * sy;
+        const cx = Math.min(Math.max(rx, look.screen.x + 4), look.screen.x + look.screen.width - 4);
+        const cy = Math.min(Math.max(ry, look.screen.y + 4), look.screen.y + look.screen.height - 4);
+        if (Math.abs(cx - rx) > 0.5 || Math.abs(cy - ry) > 0.5) clipped = true;
+        minX = Math.min(minX, cx);
+        minY = Math.min(minY, cy);
+        maxX = Math.max(maxX, cx);
+        maxY = Math.max(maxY, cy);
+        mapped.push({ x: cx, y: cy });
+      }
+      screenStrokes.push(mapped);
+    }
+    const id = input.id ?? `a${(session.drawings += 1)}`;
     const tone = input.tone ?? "cyan";
     const label = input.label?.trim() || undefined;
-    // A drawn ring stays, so it has an id. A ripple and the pointer do not.
+    const width = input.strokeWidth ?? 3.5;
+    session.native.stage({ type: "strokes", id, strokes: screenStrokes, width, label, tone });
+    session.activeAnnotations.add(id);
+    session.telemetry?.annotation(session.mode, "strokes");
+    const rect: Rect = { x: minX, y: minY, width: Math.max(1, maxX - minX), height: Math.max(1, maxY - minY) };
+    return { id, visible: true, clipped, rect, state: clipped ? "clipped" : "visible" };
+  }
+
+  function paint(session: Session, input: CopilotAnnotateArgs, { point, size, scale }: Located): CopilotAnnotateResult {
+    const tone = input.tone ?? "cyan";
+    const label = input.label?.trim() || undefined;
+    // A drawn ring, arrow, or strokes stays, so it has an id. A ripple and the pointer do not.
     const id = input.kind === "ring" || input.kind === "arrow" ? input.id ?? `a${(session.drawings += 1)}` : null;
+    const screen = session.look?.screen;
+    let result: CopilotAnnotateResult = { id, visible: true, clipped: false, rect: null, state: "transient" };
     switch (input.kind) {
       case "ring": {
-        const width = input.width ? input.width * scale : (size?.width ?? 64) + 16;
-        const height = input.height ? input.height * scale : (size?.height ?? 36) + 12;
-        session.native.stage({ type: "ring", id, x: point.x - width / 2, y: point.y - height / 2, width, height, label, tone });
+        // Pass exact control bounds; native drawing owns the single 7pt inset padding (no double padding).
+        const width = input.width ? input.width * scale : (size?.width ?? 64);
+        const height = input.height ? input.height * scale : (size?.height ?? 36);
+        const rawRect: Rect = { x: point.x - width / 2, y: point.y - height / 2, width, height };
+        const bounds = clampRectToScreen(rawRect, screen);
+        session.native.stage({ type: "ring", id, x: rawRect.x, y: rawRect.y, width: rawRect.width, height: rawRect.height, label, tone });
+        if (id) session.activeAnnotations.add(id);
+        result = { id, visible: bounds.visible, clipped: bounds.clipped, rect: bounds.rect, state: bounds.state };
         break;
       }
-      case "arrow":
+      case "arrow": {
+        const arrowRect: Rect = { x: point.x - 12, y: point.y - 12, width: 24, height: 24 };
+        const bounds = clampRectToScreen(arrowRect, screen, 0, 8);
         session.native.stage({ type: "arrow", id, x: point.x, y: point.y, label, tone });
+        if (id) session.activeAnnotations.add(id);
+        result = { id, visible: bounds.visible, clipped: bounds.clipped, rect: bounds.rect, state: bounds.state };
         break;
+      }
       case "ripple":
         session.native.stage({ type: "ripple", x: point.x, y: point.y, tone });
+        result = { id: null, visible: true, clipped: false, rect: { x: point.x - 34, y: point.y - 34, width: 68, height: 68 }, state: "transient" };
         break;
       case "cursor":
         session.native.stage({ type: "cursor", x: point.x, y: point.y, ms: 350 });
+        result = { id: null, visible: true, clipped: false, rect: { x: point.x, y: point.y, width: 16, height: 24 }, state: "transient" };
+        break;
     }
     session.telemetry?.annotation(session.mode, input.kind);
-    return { id };
+    return result;
   }
 
-  function say(call: CopilotCall, label: string) {
+  function say(call: CopilotCall, label: string): Promise<CopilotAnnotateResult & { submitted: true }> {
     const session = sessionOf(call);
     if (!label.trim() || label.length > 120 || /[\p{Cc}\p{Cf}]/u.test(label)) throw new CopilotError("copilot_invalid", "Use one line of up to 120 characters.");
     return inTurn(session, async () => {
       session.native.stage({ type: "say", label, displayId: session.look?.displayId });
-      return { submitted: true };
+      const screen = session.look?.screen;
+      const rect: Rect | null = screen
+        ? { x: screen.x + screen.width / 2 - 140, y: Math.max(screen.y + 8, screen.y + screen.height - 113), width: 280, height: 34 }
+        : null;
+      return { id: null, submitted: true, visible: true, clipped: false, rect, state: "transient" };
     });
   }
 
@@ -558,6 +1000,8 @@ export function createCopilotService(deps: CopilotServiceDeps) {
     authorize(call, false);
     const session = machine.session;
     if (session?.chat === call.chatSessionId) {
+      if (input.id) session.activeAnnotations.delete(input.id);
+      else session.activeAnnotations.clear();
       session.native.stage(input.id ? { type: "clear", id: input.id } : { type: "clear" });
       if (!input.id) session.native.stage({ type: "cursor" });
     }
@@ -575,11 +1019,28 @@ export function createCopilotService(deps: CopilotServiceDeps) {
     const control: CopilotControl = {
       owner: text("owner"), role: text("role"), subrole: text("subrole"), label: text("label"), defaultButton: text("defaultButton"),
       secureInput: reply.secureInput === true, pid: Number(reply.pid) || undefined,
+      windowId: Number(reply.windowId) || undefined,
+      editable: typeof reply.editable === "boolean" ? reply.editable : undefined,
       enabled: reply.enabled !== false,
     };
     const refusal = refusedOwner(control.owner);
     if (refusal) throw new CopilotError("copilot_target_refused", refusal);
     return control;
+  }
+
+  /** Verifies that `control` still matches any explicit target context pinned on the session. */
+  function verifyTargetContext(session: Session, control: CopilotControl): void {
+    const ctx = session.targetContext;
+    if (!ctx) return;
+    if (ctx.pid != null && control.pid != null && control.pid !== ctx.pid) {
+      throw new CopilotError("copilot_target_changed", `Expected target process ${ctx.app ?? ctx.pid}, but another application is focused. Focus the target app and look again.`);
+    }
+    if (ctx.owner && control.owner && control.owner.toLowerCase() !== ctx.owner.toLowerCase()) {
+      throw new CopilotError("copilot_target_changed", `Expected target application "${ctx.app ?? ctx.owner}", but "${control.owner}" is at the target. Focus the target app and look again.`);
+    }
+    if (ctx.windowId != null && control.windowId != null && control.windowId !== ctx.windowId) {
+      throw new CopilotError("copilot_target_changed", "The target window changed before acting. Look again before continuing.");
+    }
   }
 
   /** The amber countdown. Returns when the step may go; throws when the person said no. */
@@ -593,14 +1054,14 @@ export function createCopilotService(deps: CopilotServiceDeps) {
       const seconds = needsAllow ? ALLOW_SECONDS : COUNTDOWN_SECONDS;
       // The stage answers by itself. No answer is a no.
       const timer = setTimeout(() => resolve("cancel"), seconds * 1_000 + 5_000);
-      session.review = { id, settle: (value) => {
+      session.review = { id, label, settle: (value) => {
         clearTimeout(timer);
         resolve(value);
       } };
       session.native.stage({
         // A shortcut has no screen target. Keep the review card and its timer.
         type: "countdown", id, hideTarget: point === null, x: at.x - 60, y: at.y - 22, width: 120, height: 44,
-        label, detail: needsAllow ? "Nobody is here, so your Scout waits for you." : "Your Scout does this next.", seconds, requireAllow: needsAllow,
+        label, detail: needsAllow ? "Your Scout waits for your explicit Allow." : "Your Scout does this next.", seconds, requireAllow: needsAllow,
       });
     });
     session.review = null;
@@ -612,6 +1073,21 @@ export function createCopilotService(deps: CopilotServiceDeps) {
     session.native.stage({ type: "clear", id });
     await arm(session, "teach", generation);
     throw new CopilotError("copilot_cancelled", "The person did not allow this step, so nothing was done. Do not try it again: ask them what they want.");
+  }
+
+  function reviewDecision(call: CopilotCall, input: { decision: "allow" | "cancel"; id?: string | null }): CopilotReviewDecisionResult {
+    authorize(call, false);
+    const session = machine.session;
+    if (!session || session.chat !== call.chatSessionId || !session.review) {
+      return { decided: false, id: null, decision: input.decision };
+    }
+    if (input.id && session.review.id !== input.id) {
+      return { decided: false, id: session.review.id, decision: input.decision };
+    }
+    const { id, settle } = session.review;
+    session.native.stage({ type: "clear", id });
+    settle(input.decision);
+    return { decided: true, id, decision: input.decision };
   }
 
   async function perform(session: Session, input: CopilotInputArgs, generation: number, resolved?: Located): Promise<boolean> {
@@ -627,13 +1103,33 @@ export function createCopilotService(deps: CopilotServiceDeps) {
     }
     const background = session.mode === "background";
     const field = background && input.op === "type" ? session.field : undefined;
-    if (background && (input.op === "press" || input.op === "scroll" || input.button === "right" || (input.count ?? 1) !== 1 || input.modifiers?.length)) {
+    if (background && (input.op === "press" || input.op === "scroll" || input.op === "drag" || input.button === "right" || (input.count ?? 1) !== 1 || input.modifiers?.length)) {
       throw nativeProblem("focus_required");
     }
-    const target = resolved ?? (input.target ? await resolve(session, input.target, generation) : null);
+    let dragScreenPoints: CopilotPoint[] | undefined;
+    let target = resolved ?? (input.target ? await resolve(session, input.target, generation) : null);
+    if (input.op === "drag") {
+      const look = session.look;
+      if (!look || Date.now() - look.at > LOOK_MAX_AGE_MS) {
+        throw new CopilotError("copilot_look_first", "Run `daex copilot look` first. Drag points are pixels of the newest screenshot.");
+      }
+      if (!input.points || input.points.length < 2) {
+        throw new CopilotError("copilot_invalid", "A drag needs at least 2 points.");
+      }
+      const sx = look.screen.width / look.width;
+      const sy = look.screen.height / look.height;
+      dragScreenPoints = input.points.map((pt) => {
+        if (!(pt.x >= 0 && pt.y >= 0 && pt.x < look.width && pt.y < look.height)) {
+          throw new CopilotError("copilot_invalid", `Each drag point must be inside the newest screenshot (${look.width} x ${look.height}).`);
+        }
+        return { x: look.screen.x + pt.x * sx, y: look.screen.y + pt.y * sy };
+      });
+      target = locate(session, input.points[0]!, false);
+    }
     check(session, generation);
     const point = target?.point ?? field?.point ?? null;
     const control = await inspect(session, point, generation);
+    verifyTargetContext(session, control);
     if (control.enabled === false || target?.enabled === false) throw new CopilotError("copilot_target_refused", "That control is disabled.");
     if (field && (field.pid !== control.pid || field.label !== control.label)) throw nativeProblem("target_changed");
     if (background && !control.pid) throw nativeProblem("focus_required");
@@ -655,7 +1151,9 @@ export function createCopilotService(deps: CopilotServiceDeps) {
     };
     if (risk) {
       const idleMs = armed.idleMs + Date.now() - armed.at;
-      await review(session, risk, point, idleMs > AWAY_MS, generation);
+      // Never silently auto-execute typing into an unverified non-editable target without explicit Allow.
+      const needsExplicitAllow = idleMs > AWAY_MS || (input.op === "type" && !isTextBox(control));
+      await review(session, risk, point, needsExplicitAllow, generation);
       armed = await arm(session, "acting", generation);
       await unchanged();
     } else if (Date.now() - armingAt > 60) {
@@ -665,24 +1163,39 @@ export function createCopilotService(deps: CopilotServiceDeps) {
     if (point && session.mode === "assist" && armed.idleMs + Date.now() - armed.at < WATCHING_IDLE_MS) {
       const size = target?.size ?? { width: 44, height: 28 };
       session.native.stage({ type: "cursor", x: point.x, y: point.y, ms: PREVIEW_MS });
+      // Native drawing owns the single 7pt inset padding (no double padding).
       session.native.stage({
         type: "ring", id: "next", tone: "emerald",
-        x: point.x - size.width / 2 - 8, y: point.y - size.height / 2 - 6, width: size.width + 16, height: size.height + 12,
+        x: point.x - size.width / 2, y: point.y - size.height / 2, width: size.width, height: size.height,
       });
       await delay(PREVIEW_MS);
       check(session, generation);
       try { await unchanged(); } finally { session.native.stage({ type: "clear", id: "next" }); }
     }
     const { op, text, key, button, count, modifiers, dx, dy } = input;
-    const action = { op, ...(point ?? {}), text, key, button, count, modifiers, dx, dy, pid: control.pid };
+    const action = {
+      op,
+      ...(point ?? {}),
+      ...(dragScreenPoints ? { points: dragScreenPoints } : {}),
+      text,
+      key,
+      button,
+      count,
+      modifiers,
+      dx,
+      dy,
+      pid: control.pid,
+      windowId: control.windowId ?? session.targetContext?.windowId,
+      ...(op === "type" ? { requireEditable: isTextBox(control) } : {}),
+    };
     await dispatch(session, background ? { ...action, op: "background", action: op, label: control.label } : action, armed.epoch, generation, text?.length);
     if (background && op === "click") {
-      session.field = point && control.pid && /TextField|TextArea/i.test(control.role) ? { point, pid: control.pid, label: control.label } : undefined;
+      session.field = point && control.pid && /TextField|TextArea|ComboBox/i.test(control.role) ? { point, pid: control.pid, label: control.label } : undefined;
     }
     return risk != null;
   }
 
-  async function dispatch(session: Session, command: Record<string, unknown>, epoch: number, generation: number, length = 0) {
+  async function dispatch(session: Session, command: Record<string, unknown>, epoch: number, generation: number, length = 0): Promise<Record<string, unknown> | null> {
     check(session, generation);
     session.native.stage({ type: "gate", epoch });
     const reply = await session.native.ask({ ...command, type: "act", epoch }, command.op === "background" ? 5_000 : ACT_TIMEOUT_MS + length * ACT_TIMEOUT_PER_CHARACTER_MS);
@@ -699,11 +1212,29 @@ export function createCopilotService(deps: CopilotServiceDeps) {
       throw new CopilotError("copilot_native_failed", "The step took too long, so DAEX stopped it. A part of it may be done: look before you try again.");
     }
     if (!reply.ok) {
-      if (reply.code === "app_missing" && command.op === "window") return false;
+      if (reply.code === "app_missing" && command.op === "window") return null;
+      if (reply.code === "app_ambiguous") {
+        const candidates = Array.isArray(reply.candidates)
+          ? reply.candidates.map((item) => {
+              if (typeof item === "string") return item;
+              if (item && typeof item === "object") {
+                const rec = item as Record<string, unknown>;
+                const name = typeof rec.name === "string" ? rec.name : "";
+                const bundleId = typeof rec.bundleId === "string" ? rec.bundleId : "";
+                return bundleId ? `${name} (${bundleId})` : name;
+              }
+              return "";
+            }).filter(Boolean)
+          : [];
+        const detail = candidates.length
+          ? `Multiple matching applications found: ${candidates.join(", ")}. Specify the exact application name or bundle ID.`
+          : "Multiple matching applications were found. Specify the exact application name or bundle ID.";
+        throw new CopilotError("copilot_app_ambiguous", detail);
+      }
       throw nativeProblem(reply.code);
     }
     session.steps += 1;
-    return true;
+    return reply;
   }
 
   async function windowStep(session: Session, { op, app, placement }: CopilotWindowArgs, generation: number) {
@@ -711,6 +1242,13 @@ export function createCopilotService(deps: CopilotServiceDeps) {
     if (session.mode === "background") throw nativeProblem("focus_required");
     if (session.relax) clearTimeout(session.relax);
     const name = app.trim().normalize("NFKC");
+    const urlTarget = extractUrlTarget(name);
+    if (urlTarget) {
+      throw new CopilotError(
+        "copilot_invalid",
+        `"${name}" is a web URL or site, not a desktop application. Use \`daex browser open ${urlTarget}\` for websites, or open a browser app by name (such as "Safari" or "Google Chrome") first.`,
+      );
+    }
     if (!/^[\p{L}\p{N}][\p{L}\p{N} ._+&'()-]{0,79}$/u.test(name) || name.includes("..")) {
       throw new CopilotError("copilot_invalid", "Use an installed application name without a path or arguments.");
     }
@@ -722,9 +1260,18 @@ export function createCopilotService(deps: CopilotServiceDeps) {
       await delay(PREVIEW_MS);
       check(session, generation);
     }
-    const found = await dispatch(session, { op: "window", action: op, app: name, placement }, armed.epoch, generation);
-    if (!found) return null;
-    return { submitted: true, op, app: name, placement, next: "Check the window with a fresh look. The OS may still be applying the request." };
+    const reply = await dispatch(session, { op: "window", action: op, app: name, placement }, armed.epoch, generation);
+    if (!reply) return null;
+    const pid = typeof reply.pid === "number" && Number.isFinite(reply.pid) ? reply.pid : undefined;
+    const owner = typeof reply.owner === "string" && reply.owner ? reply.owner : undefined;
+    const windowId = typeof reply.windowId === "number" && Number.isFinite(reply.windowId) ? reply.windowId : undefined;
+    const resolvedApp = typeof reply.app === "string" && reply.app ? reply.app : name;
+    // Update target context when switching/opening apps, preserving any profile/account metadata.
+    session.targetContext = mergeTargetContext(
+      session.targetContext ? { profile: session.targetContext.profile, account: session.targetContext.account } : null,
+      { app: resolvedApp, ...(owner ? { owner } : {}), ...(pid ? { pid } : {}), ...(windowId ? { windowId } : {}) },
+    );
+    return { submitted: true, op, app: resolvedApp, placement, targetContext: session.targetContext, next: "Check the window with a fresh look. The OS may still be applying the request." };
   }
 
   /** Assist: between steps the person may use the mouse again. The gate is shut first, and the next step arms it anew. */
@@ -765,7 +1312,7 @@ export function createCopilotService(deps: CopilotServiceDeps) {
         if (!after.complete || !after.owner || refusedOwner(after.owner)) continue;
         if (after.owner === hit.owner && JSON.stringify(after.nodes) === before) continue;
       } else if (look) {
-        const after = await capture(session, look.displayId, generation);
+        const after = await capture(session, look.displayId, generation, undefined, { withOcr: false });
         // This verification frame has no OCR. Don't reuse it as a fresh look.
         after.acted = true;
         const bytes = await readFile(after.screenshotPath);
@@ -788,11 +1335,22 @@ export function createCopilotService(deps: CopilotServiceDeps) {
     return inTurn<ReflexResult & { detail?: string }>(session, async (generation) => {
       const app = /^(?:please )?(open|switch to|focus)\s+(.+)$/i.exec(goal);
       const unquote = (name: string) => name.replace(/^["“](.+)["”]$/, "$1");
-      if (app && !/\b(?:the|menu|tab|and|then|in|from)\b|->|→/i.test(app[2]!)) {
-        const opened = await windowStep(session, { op: plain(app[1]!) === "open" ? "open" : "focus", app: unquote(app[2]!) }, generation);
-        // Only a definite miss may name an in-app control. Never retry an
-        // attempted launch, refusal, takeover or an inconclusive activation.
-        if (opened) return { status: "done", steps: 1, tier: "local" };
+      if (app) {
+        const rawTarget = unquote(app[2]!.trim());
+        const urlWithBrowser = /^(\S+)\s+in\s+(.+)$/i.exec(rawTarget);
+        const directUrl = extractUrlTarget(urlWithBrowser ? urlWithBrowser[1]! : rawTarget);
+        if (directUrl) {
+          throw new CopilotError(
+            "copilot_invalid",
+            `"${urlWithBrowser ? urlWithBrowser[1] : rawTarget}" is a web URL or site, not a desktop application. Use \`daex browser open ${directUrl}\` for websites, or open the browser app by name first.`,
+          );
+        }
+        if (!/\b(?:the|menu|tab|and|then|in|from)\b|->|→/i.test(app[2]!)) {
+          const opened = await windowStep(session, { op: plain(app[1]!) === "open" ? "open" : "focus", app: rawTarget }, generation);
+          // Only a definite miss may name an in-app control. Never retry an
+          // attempted launch, refusal, takeover or an inconclusive activation.
+          if (opened) return { status: "done", steps: 1, tier: "local" };
+        }
       }
       let initial: Look | null = null;
       if (direct && !/->|→/.test(goal)) {
@@ -925,11 +1483,15 @@ export function createCopilotService(deps: CopilotServiceDeps) {
     },
     clear,
     input,
+    reviewDecision,
     do: runGoal,
 
     stop(call: CopilotCall, options: { person?: boolean } = {}): CopilotStatus {
       const session = machine.session;
       if (session && (options.person || session.chat === call.chatSessionId)) end(session, "stopped");
+      if (call.chatSessionId && (options.person || !session || session.chat === call.chatSessionId)) {
+        releaseHandedHold(call.chatSessionId);
+      }
       return status(call);
     },
 
@@ -942,6 +1504,7 @@ export function createCopilotService(deps: CopilotServiceDeps) {
     noteTurnEnded(chat: string): void {
       machine.turns.delete(chat);
       if (machine.starting?.chat === chat) machine.starting.over = true;
+      releaseHandedHold(chat);
       const session = machine.session;
       if (session?.chat !== chat) return;
       if (session.mode === "teach") keepLesson(session, true);
@@ -949,7 +1512,7 @@ export function createCopilotService(deps: CopilotServiceDeps) {
     },
 
     noteChatClosed(chat: string): void {
-      machine.handed.delete(chat);
+      releaseHandedHold(chat);
       machine.turns.delete(chat);
       if (machine.starting?.chat === chat) machine.starting.over = true;
       if (machine.session?.chat === chat) end(machine.session, "chat_closed");
@@ -958,6 +1521,9 @@ export function createCopilotService(deps: CopilotServiceDeps) {
     dispose(): void {
       stopListening?.();
       for (const session of [...own]) end(session, "stopped");
+      for (const timer of lookExpiryTimers) clearTimeout(timer);
+      lookExpiryTimers.clear();
+      for (const chat of [...machine.handed.keys()]) releaseHandedHold(chat);
     },
   };
 }

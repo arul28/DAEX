@@ -53,6 +53,7 @@ import {
   normalizeVersion,
   parseStoredLayerOffer,
   RingValidationError,
+  ringTakesLayerOffers,
   safeParseJson,
   type EffectiveTrackTarget,
   type LayerOffer,
@@ -129,6 +130,20 @@ function readUpstream(url: string, options: UpdatesRequestOptions): Promise<Upst
   return fetchUpstream(url).then((answer) => (answer ? upstreamAnswer(answer) : null));
 }
 
+/**
+ * A status no kept copy covers goes to the host's failure report. A 429 this
+ * colo already reported in the last hour is only a log line: GitHub is busy,
+ * the caller is told when to come back, and one report says so.
+ */
+function reportUpstreamStatus(
+  options: UpdatesRequestOptions,
+  event: string,
+  upstream: Extract<UpstreamFeedRead, { kind: "answer" }>,
+  meta: { appId: string; track: UpdateTrack; filename: string },
+): void {
+  reportUpdatesFailure(upstream.rateLimitReported ? undefined : options.onFailure, event, { ...meta, code: `http_${upstream.status}` });
+}
+
 /** A rate-limited (or resting) feed with no kept copy: busy, with when to come back. */
 function upstreamBusy(retryAfterS: number | undefined): Response {
   const busy = fail("upstream_busy", "The release feed is busy right now. Try again in a few minutes.", 503);
@@ -172,11 +187,12 @@ async function authenticateOptional(request: Request, env: UpdatesEnv): Promise<
 }
 
 /**
- * The ring pin's layer offer, served ONLY to an account explicitly assigned
- * to a non-default ring whose own pin answered (never `default`, a fallback
- * to `default`, signed-out callers or the upstream feed). Halts and
- * revocations already ended resolution before `kind: "ring"`; a revocation of
- * the offered layer version itself suppresses the offer too.
+ * The answering ring pin's layer offer: an account's own named-ring pin, or
+ * on `beta` the `default` pin (an unassigned account, or a named ring that
+ * falls back to `default` for this platform). Stable's `default`, the
+ * upstream feed and signed-out callers (the caller gates on auth) never get
+ * one. Halts and revocations already ended resolution before `kind: "ring"`;
+ * a revocation of the offered layer version itself suppresses the offer too.
  */
 export function ringLayerOffer(
   resolution: RingResolution,
@@ -184,10 +200,12 @@ export function ringLayerOffer(
   onFailure?: UpdatesRequestOptions["onFailure"],
 ): LayerOffer | null {
   if (resolution.kind !== "ring") return null;
-  if (resolution.requestedRing === DEFAULT_RING_NAME) return null;
-  if (resolution.resolvedRing !== resolution.requestedRing || resolution.row.ring_name !== resolution.requestedRing) return null;
-  const offer = parseStoredLayerOffer(resolution.row.layer_offer_json, () => {
-    const payload = { ring: resolution.row.ring_name, track: resolution.row.track, platform: resolution.row.platform };
+  const { row } = resolution;
+  const answeredByOwnOrDefaultPin = row.ring_name === resolution.requestedRing || row.ring_name === DEFAULT_RING_NAME;
+  if (resolution.resolvedRing !== row.ring_name || !answeredByOwnOrDefaultPin) return null;
+  if (!ringTakesLayerOffers(row.track, row.ring_name)) return null;
+  const offer = parseStoredLayerOffer(row.layer_offer_json, () => {
+    const payload = { ring: row.ring_name, track: row.track, platform: row.platform };
     reportUpdatesFailure(onFailure, "updates.layer_offer_invalid", payload);
   });
   if (!offer) return null;
@@ -374,7 +392,7 @@ async function handleFeedRequest(
     return withNoStoreCorsHeaders(fail("not_found", "Release manifest not found.", 404), auth.authenticated, corsOrigin);
   }
   if (upstream.status < 200 || upstream.status >= 300) {
-    reportUpdatesFailure(options.onFailure, "updates.upstream_feed_status", { appId, track, filename, code: `http_${upstream.status}` });
+    reportUpstreamStatus(options, "updates.upstream_feed_status", upstream, { appId, track, filename });
     // A rate limit is busy, never a gateway error; anything else is a real upstream fault.
     return withNoStoreCorsHeaders(
       upstream.status === 429
@@ -588,7 +606,7 @@ async function handleManifestRequest(
   const upstream = upstreamUrl ? await readUpstream(upstreamUrl, options) : null;
   if (!upstream || upstream.kind === "resting" || upstream.status < 200 || upstream.status >= 300) {
     if (upstream?.kind === "answer" && upstream.status !== 404) {
-      reportUpdatesFailure(options.onFailure, "updates.upstream_manifest_status", { appId, track, filename: spec.filename, code: `http_${upstream.status}` });
+      reportUpstreamStatus(options, "updates.upstream_manifest_status", upstream, { appId, track, filename: spec.filename });
     }
     return buildManifest({});
   }

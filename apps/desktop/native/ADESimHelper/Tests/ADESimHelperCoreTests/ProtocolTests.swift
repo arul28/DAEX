@@ -28,7 +28,7 @@ final class ProtocolTests: XCTestCase {
         let screenTouch = try command(#"{"type":"touch","id":"b","udid":"U","phase":"begin","x":1,"y":2,"space":"screen"}"#)
         guard case let .touch(_, _, _, screenPoint) = screenTouch else { return XCTFail("Expected a touch") }
         XCTAssertEqual(screenPoint.space, .screen)
-        guard case let .success(.scroll(_, _, _, _, anchor, scrollSpace)) = parse(
+        guard case let .success(.scroll(_, _, _, _, anchor, scrollSpace, _)) = parse(
             #"{"type":"scroll","id":"c","udid":"U","deltaX":0,"deltaY":1,"anchorX":5,"anchorY":6,"space":"screen"}"#
         ) else { return XCTFail("Expected a scroll") }
         XCTAssertEqual(scrollSpace, .screen)
@@ -45,6 +45,12 @@ final class ProtocolTests: XCTestCase {
             #"{"type":"capture-stop","id":"3","udid":"U"}"#,
             #"{"type":"touch","id":"4","udid":"U","phase":"end","x":1,"y":2}"#,
             #"{"type":"multi-touch","id":"5","udid":"U","phase":"move","x1":1,"y1":2,"x2":3,"y2":4}"#,
+            #"{"type":"swipe","id":"18","udid":"U","startX":300,"startY":400,"endX":80,"endY":400,"durationMs":180,"space":"screen","checkEffect":true}"#,
+            #"{"type":"touch-path","id":"19","udid":"U","points":[{"x":10,"y":20,"atMs":0},{"x":40,"y":60,"atMs":16},{"x":90,"y":120,"atMs":32}],"space":"screen","checkEffect":true}"#,
+            #"{"type":"tap","id":"20","udid":"U","x":120,"y":240,"space":"screen","checkEffect":true}"#,
+            #"{"type":"settle","id":"21","udid":"U","quietMs":120,"timeoutMs":3000,"waitForChange":true}"#,
+            #"{"type":"watch-frame","id":"22","udid":"U","sinceHash":"42","timeoutMs":4000,"settleMs":80}"#,
+            #"{"type":"screenshot","id":"23","udid":"U","path":"/tmp/b.png","ifUnchangedHash":"99","ifUnchangedSeq":7}"#,
             #"{"type":"button","id":"6","udid":"U","name":"home"}"#,
             #"{"type":"key","id":"7","udid":"U","phase":"down","usage":40}"#,
             #"{"type":"type","id":"8","udid":"U","text":"hi"}"#,
@@ -160,10 +166,34 @@ final class ProtocolTests: XCTestCase {
         guard case .failure(.invalid) = parse(#"{"type":"scroll","id":"1","udid":"U","deltaX":0,"deltaY":1,"anchorX":5}"#) else {
             return XCTFail("Expected invalid")
         }
-        guard case let .success(.scroll(_, _, _, _, anchor, _)) = parse(
+        guard case let .success(.scroll(_, _, _, _, anchor, _, _)) = parse(
             #"{"type":"scroll","id":"1","udid":"U","deltaX":0,"deltaY":1,"anchorX":5,"anchorY":6}"#
         ) else { return XCTFail("Expected success") }
         XCTAssertEqual(anchor, DevicePoint(x: 5, y: 6))
+    }
+
+    func testParsesSwipeAndTouchPathContracts() throws {
+        let swipe = try command(#"{"type":"swipe","id":"s","udid":"U","startX":330,"startY":430,"endX":70,"endY":430,"durationMs":180,"space":"screen","checkEffect":true}"#)
+        guard case let .swipe(_, _, start, end, durationMs, checkEffect) = swipe else {
+            return XCTFail("Expected swipe")
+        }
+        XCTAssertEqual(start, DevicePoint(x: 330, y: 430, space: .screen))
+        XCTAssertEqual(end, DevicePoint(x: 70, y: 430, space: .screen))
+        XCTAssertEqual(durationMs, 180)
+        XCTAssertTrue(checkEffect)
+
+        let path = try command(#"{"type":"touch-path","id":"p","udid":"U","points":[{"x":10,"y":20,"atMs":0},{"x":50,"y":80,"atMs":24}],"space":"screen"}"#)
+        guard case let .touchPath(_, _, points, space, _, _) = path else {
+            return XCTFail("Expected touch-path")
+        }
+        XCTAssertEqual(space, .screen)
+        XCTAssertEqual(points.count, 2)
+        XCTAssertEqual(points[1].atMs, 24)
+
+        // Fewer than 2 points must be refused.
+        guard case .failure(.invalid) = parse(#"{"type":"touch-path","id":"bad","udid":"U","points":[{"x":1,"y":2}]}"#) else {
+            return XCTFail("Expected touch-path with < 2 points to fail")
+        }
     }
 
     func testEventsEncodeAsSingleNdjsonLines() throws {
@@ -199,5 +229,36 @@ final class ProtocolTests: XCTestCase {
         )
         XCTAssertEqual(object["path"] as? String, "/tmp/x.png")
         XCTAssertEqual(object["id"] as? String, "9")
+    }
+
+    func testOversizedNumbersInSettleWatchAndScreenshotDoNotTrap() throws {
+        // Oversized timeout/quiet values clamp safely instead of trapping Int(...).
+        let settleCmd = try command(#"{"type":"settle","id":"s1","udid":"U","quietMs":1e100,"timeoutMs":1e100}"#)
+        guard case let .settle(_, _, quietMs, timeoutMs, _) = settleCmd else {
+            return XCTFail("Expected settle")
+        }
+        XCTAssertEqual(quietMs, FrameSettler.maxQuietMs)
+        XCTAssertEqual(timeoutMs, FrameSettler.maxTimeoutMs)
+        XCTAssertTrue(settleCmd.isNonBlockingObserver)
+
+        // Oversized sinceSeq / ifUnchangedSeq must return .invalid instead of trapping UInt64(...).
+        guard case .failure(.invalid) = parse(#"{"type":"watch-frame","id":"w1","udid":"U","sinceSeq":1e100}"#) else {
+            return XCTFail("Expected watch-frame with oversized sinceSeq to fail")
+        }
+        guard case .failure(.invalid) = parse(#"{"type":"screenshot","id":"sc1","udid":"U","path":"/tmp/x.png","ifUnchangedSeq":1e100}"#) else {
+            return XCTFail("Expected screenshot with oversized ifUnchangedSeq to fail")
+        }
+
+        let watchCmd = try command(#"{"type":"watch-frame","id":"w2","udid":"U","sinceSeq":42,"timeoutMs":1e100,"settleMs":1e100}"#)
+        guard case let .watchFrame(_, _, _, sinceSeq, watchTimeout, watchSettle) = watchCmd else {
+            return XCTFail("Expected watch-frame")
+        }
+        XCTAssertEqual(sinceSeq, 42)
+        XCTAssertEqual(watchTimeout, FrameSettler.maxTimeoutMs)
+        XCTAssertEqual(watchSettle, FrameSettler.maxQuietMs)
+        XCTAssertTrue(watchCmd.isNonBlockingObserver)
+
+        let tapCmd = try command(#"{"type":"tap","id":"t1","udid":"U","x":10,"y":20}"#)
+        XCTAssertFalse(tapCmd.isNonBlockingObserver)
     }
 }

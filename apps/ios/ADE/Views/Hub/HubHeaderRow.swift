@@ -42,38 +42,42 @@ struct HubHeaderRow<Title: View>: View {
   @ViewBuilder
   private func row(_ tier: HubHeaderTier) -> some View {
     GlassEffectContainer(spacing: tier.spacing) {
-      HStack(spacing: tier.spacing) {
-        if tier.titleSharesCapsule {
-          // The tightest bands: the machines and the icons in one capsule.
-          HStack(spacing: 0) {
-            titleView(tier)
-              .padding(.leading, 4)
-            icons(tier)
-          }
-          .padding(.trailing, 2)
+    if tier.titleSharesCapsule {
+      // The tightest bands: the machines and all four icons in one capsule so
+      // Settings and Add project never hide behind a menu.
+      HStack(spacing: 0) {
+        titleView(tier)
+          .padding(.leading, 4)
+        icons(tier)
+        addButton(tier)
+      }
+      .padding(.trailing, 2)
+      .glassEffect(.regular.interactive(), in: .capsule)
+    } else {
+      // Reserve the controls first, then give the menu the remaining
+      // width before the spacer takes any surplus. Use explicit gaps instead
+      // of HStack spacing around Spacer so tight bands never waste a double gap.
+      HStack(spacing: 0) {
+        titleView(tier)
+          .padding(.horizontal, tier.titlePadding)
           .glassEffect(.regular.interactive(), in: .capsule)
-        } else {
-          // Reserve the controls first, then give the menu the remaining
-          // width before the spacer takes any surplus.
-          titleView(tier)
-            .padding(.horizontal, tier.titlePadding)
-            .glassEffect(.regular.interactive(), in: .capsule)
-            .layoutPriority(tier.titlePriority)
-          Spacer(minLength: 0)
-          HStack(spacing: 0) {
-            icons(tier)
-            if tier.addPlacement == .group { addButton(tier) }
-          }
-          .padding(.horizontal, tier.iconGroupPadding)
-          .glassEffect(.regular.interactive(), in: .capsule)
-          .layoutPriority(tier.iconsPriority)
-          if tier.addPlacement == .own {
-            addButton(tier)
-              .glassEffect(.regular.interactive(), in: .circle)
-              .layoutPriority(tier.iconsPriority)
-          }
+          .layoutPriority(tier.titlePriority)
+        Spacer(minLength: tier.spacing)
+        HStack(spacing: 0) {
+          icons(tier)
+          if tier.addPlacement == .group { addButton(tier) }
+        }
+        .padding(.horizontal, tier.iconGroupPadding)
+        .glassEffect(.regular.interactive(), in: .capsule)
+        .layoutPriority(tier.iconsPriority)
+        if tier.addPlacement == .own {
+          addButton(tier)
+            .glassEffect(.regular.interactive(), in: .circle)
+            .padding(.leading, tier.spacing)
+            .layoutPriority(tier.iconsPriority)
         }
       }
+    }
     }
     .frame(height: tier.height)
   }
@@ -104,21 +108,8 @@ struct HubHeaderRow<Title: View>: View {
       ? "\(Brand.botsTabLabel), \(actions.chatsAttentionCount) need attention"
       : Brand.botsTabLabel)
     .accessibilityHint("Opens your \(Brand.botsNoun) and the chats that aren't linked to a project.")
-    if tier.addPlacement == .menu {
-      ADEMenu {
-        Button("Add project", systemImage: "plus", action: actions.onAdd)
-        Button("Settings", systemImage: "gearshape", action: actions.onOpenSettings)
-      } label: {
-        Image(systemName: "ellipsis")
-          .font(.system(size: tier.glyphSize, weight: .semibold))
-          .frame(minWidth: tier.iconWidth, maxWidth: tier.iconMaxWidth, minHeight: tier.height)
-          .contentShape(Rectangle())
-      }
-      .accessibilityLabel("More actions")
-    } else {
-      icon("gearshape", tier: tier, action: actions.onOpenSettings)
-        .accessibilityLabel("Settings")
-    }
+    icon("gearshape", tier: tier, action: actions.onOpenSettings)
+      .accessibilityLabel("Settings")
   }
 
   private func addButton(_ tier: HubHeaderTier) -> some View {
@@ -172,15 +163,16 @@ enum HubHeaderTier: Equatable {
   case inlineBrand
   /// No wordmark.
   case inline
-  /// Add joins the icon group.
+  /// Add joins the icon group; all four actions stay directly visible.
   case inlineGrouped
-  /// Add shares a menu with Settings, so the other icons keep their size.
+  /// Tighter padding and spacing so Machines + Activity + Scouts + Settings + Add
+  /// all fit beside the clock on the Duo cover using the gap beside Machines.
   case inlineTight
-  /// The machines and the icons share one capsule, and the machine count
-  /// moves into the menu.
+  /// The machines and all four icons share one capsule, and the machine count
+  /// drops so every action stays directly tappable.
   case inlineTightest
 
-  enum AddPlacement { case own, group, menu }
+  enum AddPlacement { case own, group }
 
   var height: CGFloat {
     self == .full ? 48 : 40
@@ -188,12 +180,20 @@ enum HubHeaderTier: Equatable {
 
   /// The narrowest an icon gets in this tier: the width the tier is measured
   /// at when the row picks one.
-  var iconWidth: CGFloat { height }
+  var iconWidth: CGFloat {
+    switch self {
+    case .full: return 48
+    case .inlineBrand, .inline: return 40
+    case .inlineGrouped: return 38
+    case .inlineTight: return 34
+    case .inlineTightest: return 33
+    }
+  }
 
-  /// The three icon targets, the machine menu (including its spinner),
+  /// The four icon targets, the machine glyph (including its spinner),
   /// capsule padding and the 16 + 8 point margins beside the clock.
   static var minimumInlineBand: CGFloat {
-    3 * inlineTightest.iconWidth + 48 + 6 + 24
+    4 * inlineTightest.iconWidth + 44 + 6 + 24
   }
 
   /// The widest an icon grows into spare room beside it. Wider than this and
@@ -203,16 +203,26 @@ enum HubHeaderTier: Equatable {
   }
 
   /// One glyph size beside the clock: a narrower band takes width between the
-  /// icons, never the icons' size.
+  /// icons, never the icons' size, until the tightest shared capsule.
   var glyphSize: CGFloat {
-    self == .full ? 19 : 17
+    switch self {
+    case .full: return 19
+    case .inlineTightest: return 16
+    default: return 17
+    }
   }
 
   var spacing: CGFloat {
-    self == .full ? 8 : 6
+    switch self {
+    case .full: return 8
+    case .inlineTight, .inlineTightest: return 4
+    default: return 6
+    }
   }
 
-  var titlePadding: CGFloat { 6 }
+  var titlePadding: CGFloat {
+    self == .inlineTight || self == .inlineTightest ? 4 : 6
+  }
 
   var iconGroupPadding: CGFloat {
     self == .full ? 4 : 0
@@ -237,8 +247,7 @@ enum HubHeaderTier: Equatable {
   var addPlacement: AddPlacement {
     switch self {
     case .full, .inlineBrand, .inline: return .own
-    case .inlineGrouped: return .group
-    case .inlineTight, .inlineTightest: return .menu
+    case .inlineGrouped, .inlineTight, .inlineTightest: return .group
     }
   }
 

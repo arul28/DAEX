@@ -18,6 +18,7 @@ import {
 } from "./lib/cliRequest";
 export { asString, automaticProjectRegistrationParams, isPlainStandaloneFolder, proofCallerRootArgs } from "./lib/cliRequest";
 import { isCliMainArgv } from "./lib/cliDelegation";
+import { parseCoordinatePair, parseDragPath } from "./lib/cliDragPath";
 import type { CrossMachineHandoffTransport } from "../../desktop/src/main/services/chat/crossMachineHandoffOrchestrator";
 import type { AccountRollupFetcher } from "../../desktop/src/main/services/usage/usageTrackingService";
 import type { AccountResetCreditSpender } from "../../desktop/src/main/services/usage/accountUsageLiveRefresh";
@@ -53,7 +54,7 @@ import {
 import { LANE_SHARE_GRANT_ID_PATTERN } from "../../desktop/src/shared/laneShareDirectory";
 import { parseLaneLinearIssueValue } from "../../desktop/src/shared/laneLinearIssue";
 import { adeFreeResetTime, adeFreeUsageNow } from "../../desktop/src/shared/adeFreeModels";
-import { cloudAccountComputers, formatCloudHoursRate, CLOUD_REFERRAL_ENTER_DAYS, CLOUD_REFERRAL_REWARD_LIMIT, cloudCatalogOf, cloudEarnedHoursOf, cloudFreePlanOf, cloudPlanLabelOf, formatCloudHours, readCloudReferralSummary, type CloudAccountState, type CloudCatalog } from "../../desktop/src/shared/adeCloud";
+import { cloudAccountComputers, formatCloudHoursRate, CLOUD_REFERRAL_ENTER_DAYS, CLOUD_REFERRAL_REWARD_LIMIT, cloudCatalogOf, cloudEarnedHoursOf, cloudPromoNotice, cloudFreePlanOf, cloudPlanLabelOf, formatCloudHours, readCloudReferralSummary, type CloudAccountState, type CloudCatalog } from "../../desktop/src/shared/adeCloud";
 import { cloudUnitWords } from "../../desktop/src/shared/cloudUnitWords";
 import { isCloudMacInstanceId } from "../../desktop/src/shared/cloudMac";
 import type { AccountDomainRuntime } from "../../desktop/src/main/services/adeActions/registry";
@@ -319,12 +320,13 @@ import {
 import {
   browserTargetLine, cell, deviceNoticeLines, firstArray, firstRecord, formatActionAnswerLines,
   formatAppControlAction, formatAppControlObservation, formatAppleAction, formatBrowserAction,
-  formatBrowserObservation, formatIosSimSnapshot, isRecord, omitIosPreview, renderKeyValues, renderTable, truncateCell,
+  formatBrowserObservation, formatBrowserStatus, formatBrowserText, formatIosSimSnapshot, isRecord,
+  omitIosPreview, renderKeyValues, renderTable, truncateCell,
 } from "./cliObservationFormat";
 export { firstArray, firstRecord, formatActionAnswerLines, isRecord, renderKeyValues, renderTable } from "./cliObservationFormat";
 import { customNotificationProblem, describeCustomNotificationResult } from "../../desktop/src/shared/types/attention";
 import { buildPairingQrPayload } from "../../desktop/src/shared/pairingQr";
-import { buildWebClientPairUrl, withWebSignInSurface } from "../../desktop/src/shared/webClientUrl";
+import { buildWebClientPairUrl, withSiteAttributionHop, withWebSignInSurface } from "../../desktop/src/shared/webClientUrl";
 import { abbreviatePathTail } from "../../desktop/src/shared/pathDisplay";
 import { isUuid } from "../../desktop/src/shared/uuid";
 import { proofCitationMarkdown } from "../../desktop/src/shared/proofCitation";
@@ -335,7 +337,7 @@ import type {
 } from "./proofPublish";
 import { prBriefHints } from "../../desktop/src/shared/prBrief";
 import { PR_THREAD_CLOSEOUT_RULE } from "../../desktop/src/shared/prWatch";
-import { prBodyProofIds } from "../../desktop/src/shared/prBodyProof";
+import { prBodyHasUploadedProof, prBodyProofIds } from "../../desktop/src/shared/prBodyProof";
 import { effectiveCursorModeId } from "../../desktop/src/shared/cursorModes";
 import { stripInheritedProviderHomeEnv, stripParentClaudeSessionEnv } from "../../desktop/src/shared/parentAgentEnv";
 import {
@@ -375,7 +377,6 @@ import { resolveOpenCodeBinaryPath } from "../../desktop/src/main/services/openc
 import type { SyncHostStartupLoopDeps } from "./services/sync/syncHostStartupLoop";
 import type { ProjectSecretStorage } from "../../desktop/src/shared/types/projectSecrets";
 import type { SyncHostReadinessSnapshot } from "../../desktop/src/shared/types/syncHostRecovery";
-import type { LaneScreenOpenResult } from "../../desktop/src/shared/types/macDesktop";
 import type { SyncHostSingletonConflict } from "./services/sync/syncHostSingleton";
 import { legacyPermissionModeFromDevinPermissionMode } from "../../desktop/src/shared/modelPermissions";
 import {
@@ -553,9 +554,6 @@ import {
   toolHoldNoun,
   type ToolHoldKind,
 } from "../../desktop/src/shared/types/toolHolds";
-import {
-  httpAuthChallengeTarget,
-} from "../../desktop/src/shared/types/builtInBrowser";
 import { parseLinearGraphQLInput } from "../../desktop/src/main/services/cto/linearGraphQLInput";
 import { longRunningLocalRuntimeActionTimeoutMs, REMOTE_MACHINE_UPDATE_TIMEOUT_MS } from "../../desktop/src/main/services/localRuntime/localRuntimeTimeoutPolicy";
 import { CARD_REQUEST_DEFAULT_TIMEOUT_MS } from "../../desktop/src/main/services/chat/chatCardRequest";
@@ -1018,7 +1016,7 @@ import { createHelpCatalog, filterHelpTextForScope } from "./help/catalog";
 import { remoteCommandAvailability } from "./services/remoteMcp/remoteMcpCommandPolicy";
 import { runMcpStdioBridge } from "./cliMcpBridge";
 import { isSyntheticCallerId } from "../../desktop/src/shared/syntheticCallerId";
-import { formatProofDuration, hasDrawerOwner, proofIdleCutLabel } from "../../desktop/src/shared/proofProvenance";
+import { formatProofDuration, hasDrawerOwner, PROOF_DUPLICATE_CODE, proofIdleCutLabel } from "../../desktop/src/shared/proofProvenance";
 import { ADE_DIR_NAMES, defaultHomeSpellings, hasAdeDirIn, resolveLaneAdeDir, resolveProjectAdeDir } from "../../desktop/src/shared/adeDirNames";
 
 /** The catalogue's names for the `mcp servers` help, wrapped to fit the terminal's usual width. */
@@ -1174,7 +1172,7 @@ export type InvocationStep = {
   method: string;
   params?: JsonObject | ((values: JsonObject) => JsonObject);
   /** Awaited before `params` is read, in the same try (a lookup `params` cannot wait for). */
-  prepare?: (values: JsonObject) => Promise<void>;
+  prepare?: (values: JsonObject) => Promise<void | "skip">;
   unwrapToolResult?: boolean;
   optional?: boolean;
   /** An optional step's budget: after this long it counts as failed, and the plan goes on. */
@@ -1357,6 +1355,7 @@ export type FormatterId =
   | "browser-attach"
   | "browser-handoff"
   | "browser-status"
+  | "browser-tab-action"
   | "browser-dev-servers"
   | "browser-dev-server-stop"
   | "browser-text"
@@ -2016,7 +2015,8 @@ const TOP_LEVEL_HELP = `${ADE_BANNER}
     $ daex proof status | list | screenshot | record Manage proof and computer-use artifacts
     $ daex apple devices | apps | launch | tap     Control Apple simulators, capture, and input
     $ daex android status | create | start | tap   Drive this lane's Android emulator
-    $ daex copilot start | look | ring | click     A ${BRAND.BOT_NOUN} on the user's own screen, on the same computer
+    $ daex screen-control start | look | ring | click
+                                                    Screen control on the user's own screen (alias: copilot)
     $ daex app-control launch | observe | click | record
                                                     Drive this lane's Electron app, record it, file proof
     $ daex browser open | tabs | screenshot        Use ${BRAND.NAME}'s built-in browser pane
@@ -2182,10 +2182,14 @@ function commandHelpText(key: string): string | undefined {
     // Mac-only name keeps its own.
     return HELP_BY_COMMAND["screen"];
   }
+  if (key === "screen-control" || key === "co-pilot") {
+    return HELP_BY_COMMAND["copilot"];
+  }
   return withoutHiddenCloudHelp(HELP_BY_COMMAND[key]);
 }
 
 function helpCatalogTopic(key: string): string {
+  if (key === "screen-control" || key === "co-pilot") return "copilot";
   if (key === "windows-desktop" || key === "windows-desk") return "screen";
   if (
     (process.platform === "win32" || process.platform === "linux")
@@ -2215,13 +2219,12 @@ function cuaBatchHelp(key: string): string | null {
   const target = surface === "browser" ? " --tab <id>" : "";
   if (verb === "do") return `    $ daex ${surface} do "<goal>"${target} [--max-steps 1..32] [--no-replay] [--text|--json]\n`;
   if (verb !== "batch") return null;
-  return `    $ daex ${surface} batch${target} --steps '[{"action":"type","text":"Ada"},{"action":"key","key":"Enter"}]'
+  return `    $ daex ${surface} batch${target} --steps '[{"action":"fill","selector":"#name","value":"Ada"},{"action":"click","selector":"#save"},{"action":"wait","text":"Saved"}]'
     $ daex ${surface} ${mobile ? "snapshot" : "observe"}${target} --diff
 
-  Use --steps - to read JSON from stdin. Run 1–32 steps or up to 64 drags on one target.
-  Draw with {"action":"drag","fromX":10,"fromY":40,"toX":50,"toY":80}
-  or {"action":"drag","points":[[10,40],[20,60],[50,80]]}.
-  On a detected dialog or navigation change check stoppedAt
+  Use --steps - to read JSON from stdin. Run 1–32 steps or up to 64 drag/touchPath/swipe steps on one target.
+  Unified actions across surfaces: click/tap, fill, type, press/key, drag/touchPath/swipe (with path or points), scroll, wait, settle.
+  On a detected dialog or navigation change check completedCount, failedStep, stoppedReason, and stoppedAt
   and observe before continuing. Never replay a batch after a disconnect.
 `;
 }
@@ -3111,7 +3114,7 @@ ${LANES_CLOUD_HELP}  daex lanes defaults [--text|--json]
                                                     env init before returning, a plain unarchive returns immediately
                                                     and restarts Docker in the background (watch lane env init events).
                                                     Run "daex lanes action initEnv --arg laneId=<lane>" for the full sequence
-    $ daex lanes delete <lane> [--delete-branch] [--delete-remote-branch] [--force]
+    $ daex lanes delete <lane> [--dry-run] [--delete-branch] [--delete-remote-branch] [--force]
                                                     Delete a lane and clean up its worktree (optionally also delete its local
                                                     and/or remote branch). Uncommitted files and commits no other branch or
                                                     remote holds are kept for ${DELETED_LANE_KEEP_DAYS} days
@@ -3247,7 +3250,7 @@ ${LANES_CLOUD_HELP}  daex lanes defaults [--text|--json]
     $ daex prs create --lane <lane> --allow-dirty   Create it even with uncommitted or untracked files in the lane;
                                                     the PR holds the lane's commits only
     $ daex prs land <pr> --method squash            Merge; keeps the remote branch
-    $ daex prs land <pr> --delete-remote-branch     Merge and delete the head branch on the remote
+    $ daex prs land <pr> --method squash --delete-remote-branch     Merge and delete the head branch on the remote
     $ daex prs close <pr>                           Close on GitHub; the branch is kept and you can reopen it
     $ daex prs reopen <pr>                          Reopen a closed PR
     $ daex prs draft <pr>                           Convert an open PR back to a draft
@@ -3543,6 +3546,7 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
                                                     (--session <subagent>), never one the user raised.
                                                     Clear it when you asked and then kept working anyway, so the
                                                     row stops saying "Needs you" about a question nobody is on.
+    $ daex chat delete <id> --dry-run             Preview deletion without changing the chat
     $ daex chat deleted list --text                 Recently deleted chats this machine can still reopen (--query <text>)
     $ daex chat deleted reopen <id> [--lane <lane>]  Reopen one with its history; a chat whose lane is gone needs --lane
                                                     A deleted CLI session (AGENT "claude CLI") relaunches in its lane,
@@ -3623,7 +3627,8 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
     $ daex chat handoff <session> --model openai/gpt-5.6-sol --note "focus on tests"
                                                     Start a new chat with an extra handoff note
     $ daex chat handoff <session> --model openai/gpt-5.6-sol --target-lane <lane-id>
-                                                    Brief handoff into a different lane (same project)
+                                                    Brief handoff into a different lane (same project; accepts --through-turn too;
+                                                    neither flag works with --to)
     $ daex chat handoff <session> --to "Mac mini" --model anthropic/claude-opus-5 --prompt "run the UI tests next"
                                                     Move the chat to another machine on your account (brief by
                                                     default; --fork carries full history). --to names the
@@ -3655,8 +3660,8 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
                                                     --brief). --all includes CLIs.
     $ daex chat move --status <batch-id>             Show batch progress and per-item state
     $ daex chat move --retry <batch-id>              Resume remaining batch items
-    $ daex chat fork <session> --model openai/gpt-5.6-sol
-                                                    Carry this conversation into a new chat (same provider)
+    $ daex chat fork <session> --model openai/gpt-5.6-sol [--target-lane <lane-id>]
+                                                    Carry this conversation into a new chat (same or different provider/lane)
     $ daex chat fork <cli-session> [--model <model>]  A CLI session (Claude Code, Codex, …) forks into a new chat from its
                                                     own conversation file; without --model it keeps the CLI's model.
                                                     handoff <cli-session> sends a brief instead (its terminal output when
@@ -3756,13 +3761,14 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
     reasoning tiers and fast-mode support.
 
   Handoff notes:
-    fork stays on the source provider and in the source lane; brief summarizes
-    the chat, can switch provider, and accepts --target-lane.
-    Claude, Codex, OpenCode, and Droid fork through the provider's own fork.
-    Cursor has no fork surface, so ${BRAND.NAME} forks it by replaying this conversation
-    into a fresh Cursor agent instead of copying a provider thread; the oldest
-    turns drop if the transcript exceeds the target model's context window or
-    provider input limit.
+    Both brief and fork accept --target-lane (any active lane in the project)
+    and --through-turn (cut off later turns on a chat), on this computer only;
+    a move with --to refuses both.
+    Same-provider, same-lane forks use the provider's own native fork where
+    available; switching provider or lane replays the transcript onto a fresh
+    thread in the target lane's worktree, dropping oldest turns only if the
+    transcript exceeds the replay budget (a share of the target model's context
+    window) or the provider input limit.
 
   Personal chats attach to the machine-owned ${BRAND.NAME} brain and never register a
   project. They work with a desktopless brain and through the same
@@ -4148,10 +4154,10 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
   Attaching a file that is already proof
 
   ${BRAND.NAME} hashes every proof file. An attach whose bytes match earlier proof in
-  this project (a renamed copy included) fails with PROOF_DUPLICATE and names
-  the earlier proof with its cite: line. To show a shot ${BRAND.NAME} already filed
-  (every "apple screenshot" is), paste that cite: line. Otherwise record a
-  new one, or report that recording failed.
+  this project (a renamed copy included) fails with PROOF_DUPLICATE. When you
+  can read the earlier proof, --text prints its cite: line on stdout. Otherwise
+  record fresh proof here. Coordinators can review and publish their spawned
+  subagents' proof across lanes.
   An attached video whose own creation time is before the chat's request is
   kept, marked older in the proof drawer, and the command prints a warning.
 `,
@@ -4223,7 +4229,10 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
     $ daex apple screenshot --out shot.png --text Capture a screenshot (filed as proof; prints cite:)
     $ daex apple screenshot --no-proof --text    A scratch shot that files nothing
     $ daex apple proof --caption "<what>" --text  Screenshot into the proof drawer
-    $ daex apple snapshot --text                 Capture selectable UI context
+    $ daex apple snapshot --text                 Capture selectable UI context (--diff for compact changes, --full for full)
+    $ daex apple batch --steps '[...]' --text    Guarded multi-step batch (click/tap, fill, type, press, drag/path, scroll, wait, settle)
+    $ daex apple do "<goal>" --text              Run a bounded reflex goal on the simulator
+    $ daex apple scroll-to --label "<text>" --text Scroll an offscreen element into view
     $ daex apple inspector --text                Show current inspector data
     $ daex apple inspect --x 120 --y 420 --text  Inspect a point in the simulator
     $ daex apple preview-status --text          Xcode MCP readiness for Preview Lab
@@ -4289,6 +4298,7 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
     $ daex apple tunnel 3000 --machine cloud    Reach local port 3000 from the DAEX Cloud iPhone
 
   Recording:
+    $ daex apple record-status --text            Check the active recording and its mode
     $ daex apple record-start --text             Start a manual recording
     $ daex apple record-stop --keep --text       Stop and keep (or --discard)
     $ daex apple record-list --text              List recordings for this lane
@@ -4514,6 +4524,8 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
                                                     Drag inside a window (--real: onto another app)
     $ daex screen present main | display --text     Show the lane's windows on the user's screen, and back (Mac)
     $ daex screen wait --label "Done" --timeout 8000 --text
+    $ daex screen watch --pattern "Build succeeded" --text
+                                                    Watch for a settled screen change (also watches, unwatch, settle)
 
   Modifier keys: --ctrl, --alt, --shift, and --win (Windows key on Windows, Super on Linux).
   On Windows --cmd is sent as Ctrl and --opt as Alt; on a Mac --cmd is ⌘.
@@ -4526,7 +4538,7 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
 
   Capture:
     $ daex screen screenshot --out shot.png --text  Capture without filing proof
-    $ daex screen record start --caption "<what>"   Record; a caption files it
+    $ daex screen record start --caption "<what>"   Record; a caption files it (--plain / --keep-idle, --max-seconds <n>)
     $ daex proof step "<what happens next>"         A caption and chapter in the video
     $ daex screen record stop --text                Prints the duration and a cite line
     $ daex screen proof --caption "<what>" --text   Capture, re-observe, file proof
@@ -4564,7 +4576,7 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
   For the full Mac surface, run \`daex mac-desktop --help\`; the verbs match.
 `,
   "copilot": `${ADE_BANNER}
-  Screen control
+  Screen control (alias: daex screen-control, daex copilot)
 
   A ${BRAND.BOT_NOUN} draws and acts on the screen the person looks at. It works only
   in a ${BRAND.BOT_NOUN}'s own chat, on the Mac or Windows computer the person sits at.
@@ -4757,7 +4769,10 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
 
   Read the screen and act on elements:
     $ daex android snapshot --text                 The screen's elements: ref, role, name, center
-                                                   (--fresh reads again; a read is kept 5 s)
+                                                   (--fresh reads again; --diff for compact changes; kept 5 s)
+    $ daex android batch --steps '[...]' --text    Guarded multi-step batch (click/tap, fill, type, press, drag/path, scroll, wait, settle)
+    $ daex android do "<goal>" --text              Run a bounded reflex goal on the emulator
+    $ daex android scroll-to --text "Item" --text  Scroll an offscreen element into view
     $ daex android find-element --label "Sign in" --text
     $ daex android tap-element --ref text:greet --text
                                                    (--hold-ms <ms> for a long press)
@@ -5954,7 +5969,7 @@ ${ASC_HELP}`,
                                                     Anyone else is refused by ${BRAND.CLOUD_NAME}.
     $ daex cloud work-state --text                On a cloud computer: which lanes have work not on GitHub yet
     $ daex cloud invite --text                    Your invite link: friends joined, rewards left, credits earned
-                                                    (enter a friend's invite in Settings › Account)
+                                                    (enter an invite or promo code in Settings › Account)
     $ daex cloud create --kind vm --shape large --name "android vm"
                                                     A computer with no lane. An agent never makes one alone: it asks
                                                     you on a card in its chat, and with nobody to ask the answer is no.
@@ -5999,8 +6014,9 @@ ${ASC_HELP}`,
 
   Invites: a friend who enters your link gets extra free cloud credits (daex cloud invite says how many), and
   so do you once their first chat runs on ${BRAND.CLOUD_NAME} (${CLOUD_REFERRAL_REWARD_LIMIT} invites at most).
-  A friend's invite is entered in Settings › Account, within ${CLOUD_REFERRAL_ENTER_DAYS} days of signing up.
-  Credits from invites never expire; they are used after the plan's credits and before
+  A friend's invite or a promo code is entered in Settings › Account, within ${CLOUD_REFERRAL_ENTER_DAYS} days of signing up.
+  An account takes one of either; a promo code's credits arrive when it first uses ${BRAND.CLOUD_NAME}.
+  Credits from invites and promo codes never expire; they are used after the plan's credits and before
   extra credits. The free plan is given once per computer and once per GitHub
   account, which must be at least 30 days old (or add a card, no charge).
 
@@ -6018,17 +6034,13 @@ ${ASC_HELP}`,
   Outside agents (${BRAND.NAME} MCP) may start ${BRAND.CLOUD_NAME} work on paid plans only.
 
   Asks first: create, resize, update, copy, move, delete,
-  raising the limits, a new lane (--machine cloud). The card shows in your chat and gives up
-  after 5 minutes. In a full-auto chat or an automation ${BRAND.NAME} answers it with
-  the person's limits (balanced: 3 new machines a day, up to 4x16), and says
-  no to deleting a machine that chat didn't make. create, copy and move are
-  the exception: an agent's always shows the card, also in a full-auto chat,
-  and with nobody to ask (an automation, ${BRAND.NAME} MCP) the answer is no. They work
-  from any of your signed-in machines; without a ${BRAND.NAME} window there, your chat
-  gets a link to approve the new machine joining your account.
-  From a terminal with no ${BRAND.NAME} chat, what asks first is refused: ${BRAND.NAME} can't
-  tell a person there from an agent. Start a lane in the ${BRAND.NAME} app (Run on:
-  ${BRAND.CLOUD_NAME}) or ask for it in a ${BRAND.NAME} chat.
+  raising the limits, a new lane (--machine cloud). In a ${BRAND.NAME} chat the card shows in
+  that chat and gives up after 5 minutes. From a terminal with no ${BRAND.NAME} chat or over
+  ${BRAND.NAME} MCP, ${BRAND.NAME} applies the account's agent limits (including allowMacStart
+  when unattendedSpend is on); whenever a person's yes is required (above limits, unattendedSpend
+  off, Mac without allowMacStart, resize, delete, create/copy/move), ${BRAND.NAME} opens a
+  native approval card in the ${BRAND.NAME} desktop app and sends an actionable push to your
+  signed-in phones, waiting up to 5 minutes for your answer.
   To move one chat and its lane to another computer: daex chat move.
 `,
   "mcp servers": `${ADE_BANNER}
@@ -6839,7 +6851,7 @@ export function firstStandalonePositional(
       previousTokenWasValueCarrier = false;
       continue;
     }
-    if (token.startsWith("-")) {
+    if (token.startsWith("-") && !/^-\d+(?:\.\d+)?,-?\d+(?:\.\d+)?$/.test(token)) {
       const flagName = token.includes("=")
         ? token.slice(0, token.indexOf("="))
         : token;
@@ -7274,12 +7286,15 @@ export function readCuaSteps(args: string[]): unknown[] {
     try {
       // Windows PowerShell can prefix a UTF-8 stream with a byte order mark.
       const steps: unknown = JSON.parse(raw.replace(/^\uFEFF/, ""));
-      if (Array.isArray(steps) && steps.length && (steps.length <= 32 || (steps.length <= 64 && steps.every((step) => isRecord(step) && step.action === "drag")))) return steps;
+      const allDrags = Array.isArray(steps) && steps.every(
+        (step) => isRecord(step) && (step.action === "drag" || step.action === "touchPath" || step.action === "swipe"),
+      );
+      if (Array.isArray(steps) && steps.length && (steps.length <= 32 || (steps.length <= 64 && allDrags))) return steps;
     } catch {
       throw new CliUsageError("batch --steps requires a JSON array.");
     }
   }
-  throw new CliUsageError("batch --steps requires 1–32 actions or up to 64 drags.");
+  throw new CliUsageError("batch --steps requires 1–32 actions or up to 64 drag/touchPath/swipe steps.");
 }
 
 /**
@@ -7296,8 +7311,11 @@ function readBrowserObservationOnlyArgs(args: string[]): JsonObject {
   const skipDiagnostics = readFlag(args, ["--no-diagnostics", "--without-diagnostics"]);
   const includeElementMap = readFlag(args, ["--map", "--ui-map", "--element-map"]);
   const maxElements = readNumberOption(args, ["--max-elements", "--element-limit"]);
+  const wantDiff = readFlag(args, ["--diff"]);
+  const wantFull = readFlag(args, ["--full"]);
+  if (wantDiff && wantFull) throw new CliUsageError("Use either --diff or --full, not both.");
   return {
-    ...(readFlag(args, ["--diff"]) ? { diff: true } : {}),
+    ...(wantDiff ? { diff: true } : wantFull ? { diff: false } : {}),
     ...(keepCount == null ? {} : { keepCount }),
     ...(includeDom ? { includeDom: true } : {}),
     ...(skipDom ? { includeDom: false } : {}),
@@ -7384,8 +7402,11 @@ function readAppControlObservationArgs(args: string[]): JsonObject {
   const skipDiagnostics = readFlag(args, ["--no-diagnostics", "--without-diagnostics"]);
   const includeElementMap = readFlag(args, ["--map", "--ui-map", "--element-map"]);
   const maxElements = readNumberOption(args, ["--max-elements", "--element-limit"]);
+  const wantDiff = readFlag(args, ["--diff"]);
+  const wantFull = readFlag(args, ["--full"]);
+  if (wantDiff && wantFull) throw new CliUsageError("Use either --diff or --full, not both.");
   return {
-    ...(readFlag(args, ["--diff"]) ? { diff: true } : {}),
+    ...(wantDiff ? { diff: true } : wantFull ? { diff: false } : {}),
     ...readAppControlSessionArgs(args),
     ...(keepCount == null ? {} : { keepCount }),
     ...(includeDom ? { includeDom: true } : {}),
@@ -9354,6 +9375,15 @@ function buildLaneSharePlan(args: string[]): CliPlan {
   };
 }
 
+// Consume preview flags before an incomplete --lane or --session can take
+// one as its value. Never forward an ambiguous preview as a live delete.
+function readDeletePreview(args: string[]): boolean {
+  if (args.some((token) => /^--(?:dry-run|print-config)=/.test(token))) {
+    throw new CliUsageError("Use --dry-run without a value to preview deletion.");
+  }
+  return readFlag(args, ["--dry-run", "--print-config"]);
+}
+
 function buildLanePlan(args: string[]): CliPlan {
   const sub = firstPositional(args) ?? "list";
   if (sub === "actions") {
@@ -10024,26 +10054,24 @@ function buildLanePlan(args: string[]): CliPlan {
     throw new CliUsageError("lanes deleted supports list or restore <id>.");
   }
   if (sub === "delete" || sub === "rm") {
+    const dryRun = readDeletePreview(args);
     const laneId = requireValue(
       readLaneId(args) ?? firstPositional(args),
       "laneId",
     );
+    const input = collectGenericObjectArgs(args, {
+      laneId,
+      force: readFlag(args, ["--force"]),
+      deleteBranch: readFlag(args, ["--delete-branch"]),
+      deleteRemoteBranch: readFlag(args, ["--delete-remote-branch"]),
+    });
+    if (dryRun) {
+      return { kind: "static", value: { ok: true, dryRun: true, action: "lane.delete", input }, formatter: "action-result" };
+    }
     return {
       kind: "execute",
       label: "lane delete",
-      steps: [
-        actionStep(
-          "result",
-          "lane",
-          "delete",
-          collectGenericObjectArgs(args, {
-            laneId,
-            force: readFlag(args, ["--force"]),
-            deleteBranch: readFlag(args, ["--delete-branch"]),
-            deleteRemoteBranch: readFlag(args, ["--delete-remote-branch"]),
-          }),
-        ),
-      ],
+      steps: [actionStep("result", "lane", "delete", input)],
     };
   }
   return refuseUnknownSubcommand("lanes", "lane", sub);
@@ -11974,6 +12002,7 @@ function proofIntoPrBodySteps(options: {
   // The login the upload will use reads the text too: the App token may not see the repository.
   let uploadPlan: ProofUploadPlan = { mode: "gh-attach", env: process.env };
   let hostedUrls: Map<string, string> | undefined;
+  let ids = options.ids ?? [];
   return [
     {
       key: "proofList",
@@ -11996,16 +12025,20 @@ function proofIntoPrBodySteps(options: {
           cwd: roots().cwd,
           resolveReadToken: resolveCliProofGithubToken,
         }).catch(fail);
-      },
-      params: (values) => {
-        let ids = options.ids ?? [];
         if (!options.ids) {
           try {
-            ids = prBodyProofIds(requireLoadedProofPublish().readPullRequestBody(options.pr(values), { cwd: roots().cwd, env: uploadPlan.env }).body);
+            const { url, body } = requireLoadedProofPublish().readPullRequestBody(options.pr(values), { cwd: roots().cwd, env: uploadPlan.env });
+            ids = prBodyProofIds(body);
+            if (!ids.length && prBodyHasUploadedProof(body)) {
+              values.publish = { prUrl: url, alreadyUploaded: true, posted: [], skipped: [], warnings: [] };
+              return "skip";
+            }
           } catch (error) {
             fail(error);
           }
         }
+      },
+      params: () => {
         if (!ids.length) {
           throw new CliToolError(
             "proof publish failed — the PR text cites no proof. Write ![caption](ade-proof://<id>) or a ```proof-compare block where the proof belongs, then run this again.",
@@ -12017,6 +12050,7 @@ function proofIntoPrBodySteps(options: {
     },
     {
       key: "proofLink",
+      skipWhen: (values) => isRecord(values.publish) && values.publish.alreadyUploaded === true,
       method: "ade/actions/call",
       unwrapToolResult: true,
       // The text is already rewritten when this runs. A failed link must not
@@ -12530,7 +12564,12 @@ function buildPrPlan(args: string[], explicitProjectRoot: string | null = null):
       // handed a `method: null` they have no field for (ClosePrArgs and
       // ReopenPrArgs are `{ prId }`), which is noise in every log and audit of
       // the call and reads like the action supports something it does not.
-      input.method = readValue(args, ["--method"]);
+      refuseRemovedFlags(args, { "--merge-method": "--method merge|squash|rebase" });
+      const methods = readRepeatedValues(args, ["--method"]);
+      if (methods.length !== 1 || !["merge", "squash", "rebase"].includes(methods[0]!)) {
+        throw new CliUsageError("daex prs land requires exactly one --method merge|squash|rebase.");
+      }
+      input.method = methods[0];
       // Deleting the head branch on the remote is opt-in. The merge used to do
       // it unconditionally; a branch someone may still want is not ours to drop.
       // One spelling only. `--delete-branch` already means the LOCAL branch in
@@ -12542,7 +12581,7 @@ function buildPrPlan(args: string[], explicitProjectRoot: string | null = null):
       kind: "execute",
       label: `PR ${sub}`,
       steps: [
-        actionStep("result", "pr", actionBySub[sub]!, collectGenericObjectArgs(args, input)),
+        actionStep("result", "pr", actionBySub[sub]!, { ...collectGenericObjectArgs(args, input), ...input }),
       ],
     };
   }
@@ -14510,6 +14549,7 @@ function buildChatPlan(args: string[]): CliPlan {
     || sub === "launch-status" || sub === "launch-cancel";
   // `fallback show|set|clear [session]`: the verb comes first, then the session.
   const fallbackSub = sub === "fallback" || sub === "fallback-chain";
+  const dryRun = (sub === "delete" || sub === "rm") && readDeletePreview(args);
   const explicitSessionId = readValue(args, ["--session", "--session-id"]);
   const sessionId =
     explicitSessionId ??
@@ -15816,6 +15856,9 @@ function buildChatPlan(args: string[]): CliPlan {
       if (readValue(args, ["--target-lane", "--target-lane-id"]) !== null) {
         throw new CliUsageError("--target-lane is for a handoff on this machine. The other machine picks or creates the lane.");
       }
+      if (readValue(args, ["--through-turn"]) !== null) {
+        throw new CliUsageError("--through-turn is for a handoff on this machine; a move to another machine carries the whole chat.");
+      }
       const target = readHandoffTarget(args, sub, { modelOptional: true });
       return {
         kind: "execute",
@@ -15843,13 +15886,7 @@ function buildChatPlan(args: string[]): CliPlan {
     // model it ran; a chat without one is refused by the runtime.
     const { mode, targetModelId, settings } = readHandoffTarget(args, sub, { modelOptional: true });
     const targetLaneId = readValue(args, ["--target-lane", "--target-lane-id"]);
-    if (targetLaneId !== null && mode === "fork") {
-      throw new CliUsageError("chat fork stays in the source lane; --target-lane is only valid for brief handoffs.");
-    }
     const throughTurnId = readValue(args, ["--through-turn"]);
-    if (throughTurnId !== null && mode !== "fork") {
-      throw new CliUsageError("--through-turn only applies to chat fork.");
-    }
     return {
       kind: "execute",
       label: mode === "fork" ? "chat fork" : "chat handoff",
@@ -16063,12 +16100,17 @@ function buildChatPlan(args: string[]): CliPlan {
       ],
     };
   }
-  if (sub === "delete" || sub === "rm")
+  if (sub === "delete" || sub === "rm") {
+    const input = withSession();
+    if (dryRun) {
+      return { kind: "static", value: { ok: true, dryRun: true, action: "chat.deleteSession", input }, formatter: "action-result" };
+    }
     return {
       kind: "execute",
       label: "chat delete",
-      steps: [actionStep("result", "chat", "deleteSession", withSession())],
+      steps: [actionStep("result", "chat", "deleteSession", input)],
     };
+  }
   if (sub === "models") {
     const provider = readValue(args, ["--provider"]);
     return {
@@ -17241,6 +17283,7 @@ function buildPersonalChatPlan(sub: string, args: string[]): CliPlan {
     throw new CliUsageError(`Personal chats support actions, action, list, create, show, read, send, steer, ask, note, activity, update, models, model-catalog, interrupt, stop-task, background-command, restore-queue, recover, resolve-unprocessed, archive, unarchive, or delete; got '${sub}'.`);
   }
 
+  const dryRun = (sub === "delete" || sub === "rm") && readDeletePreview(args);
   const sessionId = requireValue(
     readValue(args, ["--session", "--session-id"]) ?? firstStandalonePositional(args),
     "sessionId",
@@ -17402,10 +17445,14 @@ function buildPersonalChatPlan(sub: string, args: string[]): CliPlan {
   }
   if (sub === "archive" || sub === "unarchive" || sub === "delete" || sub === "rm") {
     const action = sub === "rm" ? "delete" : sub;
+    const input = collectGenericObjectArgs(args, { sessionId });
+    if (dryRun) {
+      return { kind: "static", value: { ok: true, dryRun: true, action: "personalChats.delete", input }, formatter: "action-result" };
+    }
     return {
       ...base,
       label: `personal chat ${action}`,
-      steps: [personalChatStep(action, collectGenericObjectArgs(args, { sessionId }))],
+      steps: [personalChatStep(action, input)],
     };
   }
   if (sub === "show" || sub === "status") {
@@ -19538,7 +19585,7 @@ function buildIosSimulatorPlan(
         "--project-root": "projectRoot", "--root": "projectRoot",
       },
       booleans: {
-        "--expo-go": "expoGo", "--build": "build", "--dev-build": "build", "--install": "install",
+        "--expo-go": "expoGo", "--build": "build", "--dev-build": "build", "--install": "install", "--reinstall": "reinstall",
         "--phone": "phone", "--physical": "phone", "--on-phone": "phone",
         "--open-drawer": "openDrawer", "--drawer": "openDrawer", "--force": "force", "-f": "force", "--here": "here",
       },
@@ -19593,6 +19640,7 @@ function buildIosSimulatorPlan(
           mode: expoGo ? "expo-go" : build ? "build" : "auto",
           ...(port != null ? { port } : {}),
           ...(strict.flags.install ? { install: true } : {}),
+          ...(strict.flags.reinstall ? { reinstall: true } : {}),
           ...(strict.flags.openDrawer ? { openDrawer: true } : {}),
           ...(strict.flags.force ? { force: true } : {}),
           // Publish Metro on the relay for DAEX Mobile only when asked; a simulator preview stays local.
@@ -19841,9 +19889,9 @@ function buildIosSimulatorPlan(
     };
   }
   if (sub === "screenshot" || sub === "capture") {
-    // Filed as proof by default; `--no-proof` is a scratch shot for an agent's
-    // own eyes, so a validation loop does not flood the proof drawer.
+    // Filed as proof by default unless `--no-proof` or scratch `--out` without `--caption`.
     const noProof = readFlag(args, ["--no-proof"]);
+    const caption = readValue(args, ["--caption", "--description", "--desc"]);
     // Resolved against the caller's directory: the copy runs here, not on the brain.
     const outValue = readValue(args, ["--out", "--out-path", "--output"]);
     const outPath = outValue ? path.resolve(outValue) : null;
@@ -19852,6 +19900,7 @@ function buildIosSimulatorPlan(
         deviceUdid: readIosSimulatorDevice(args),
         ...rootArgs(),
         ...(noProof ? { proof: false } : {}),
+        ...(caption ? { caption } : {}),
         // Read by a `--machine` call (cliMachineTargeting), which brings the
         // shot back here into --out; taken off before the call leaves here.
         ...(outPath ? { copyToCallerPath: outPath } : {}),
@@ -20028,11 +20077,28 @@ function buildIosSimulatorPlan(
   }
   // `look` is the Cloud iPhone's word for the same read.
   if (sub === "snapshot" || sub === "look" || sub === "screen" || sub === "elements") {
+    const wantDiff = readFlag(args, ["--diff"]);
+    const wantFull = readFlag(args, ["--full"]);
+    if (wantDiff && wantFull) throw new CliUsageError("apple snapshot: use either --diff or --full, not both.");
+    const withScreenshot = readFlag(args, ["--screenshot", "--include-screenshot"]);
+    const noScreenshot = readFlag(args, ["--no-screenshot"]);
+    if (withScreenshot && noScreenshot) throw new CliUsageError("apple snapshot: use either --screenshot or --no-screenshot, not both.");
     return iosAction("iOS simulator screen snapshot", "getScreenSnapshot", {
-      ...(readFlag(args, ["--diff"]) ? { diff: true } : {}),
-      ...(readFlag(args, ["--screenshot", "--include-screenshot"]) ? { includeScreenshot: true } : {}),
+      ...(wantDiff ? { diff: true } : wantFull ? { diff: false } : {}),
+      ...(withScreenshot ? { includeScreenshot: true } : noScreenshot ? { includeScreenshot: false } : {}),
       deviceUdid: readIosSimulatorDevice(args),
       ...rootArgs(),
+    });
+  }
+  if (sub === "settle") {
+    const quietMs = readNumberOption(args, ["--quiet-ms", "--require-settled-ms"]);
+    const timeoutMs = readNumberOption(args, ["--timeout-ms", "--timeout"]);
+    const ignoreOscillating = readFlag(args, ["--ignore-oscillating"]);
+    return iosAction("Apple device settle", "settle", {
+      deviceUdid: readIosSimulatorDevice(args),
+      ...(quietMs == null ? {} : { quietMs }),
+      ...(timeoutMs == null ? {} : { timeoutMs }),
+      ...(ignoreOscillating ? { ignoreOscillating: true } : {}),
     });
   }
   if (sub === "inspect" || sub === "hit-test" || sub === "hover") {
@@ -20595,15 +20661,69 @@ function buildIosSimulatorPlan(
       ...(holdMs == null ? {} : { holdMs }),
     });
   }
+  if (sub === "scroll-to" || sub === "scroll-to-element") {
+    const maxSteps = readNumberOption(args, ["--max-scrolls", "--max-steps"]);
+    return iosAction("iOS simulator scroll to element", "scrollToElement", {
+      ...elementTargetArgs(),
+      ...(maxSteps == null ? {} : { maxSteps }),
+    });
+  }
   if (sub === "fill-element" || sub === "fill") {
     const noFocus = readFlag(args, ["--no-focus"]);
     // Read the query first: it claims `--text <value>`, so the fill value has
     // to be read after it or the two flags fight over the same token.
     const target = elementTargetArgs();
-    const text = requireTypedText(
-      readValue(args, ["--value", "--input-text"]) ?? firstPositional(args),
-      "text",
-    );
+    const explicit = readValue(args, ["--value", "--input-text"]);
+    if (explicit === "") {
+      if (noFocus) throw new CliUsageError("Clearing a field requires tapping it first. Omit --no-focus.");
+      // Empty typing is a no-op. Check before tapping (a query could match
+      // a button), then confirm the tap still hit that field before sending keys.
+      const device = {
+        deviceUdid: target.deviceUdid,
+        ...(target.projectRoot ? { projectRoot: target.projectRoot } : {}),
+        ...(laneId ? { laneId } : {}),
+      };
+      const fieldRef = (value: unknown): string => {
+        const answer = unwrapActionEnvelope(value);
+        const match = isRecord(answer) && answer.ok === true && isRecord(answer.match) ? answer.match : null;
+        const element = match?.element;
+        const editable = isRecord(element) && (
+          (isRecord(element.metadata) && element.metadata.editable === true)
+          || [element.role, element.elementType].some((role) =>
+            typeof role === "string" && /^(?:ax)?(?:securetextfield|textfield|textview|textarea|searchfield|combobox)$/i.test(role))
+        );
+        const ref = editable && asString(match?.ref);
+        if (!ref) throw new CliToolError("Could not identify an editable field. No keys sent.", {});
+        return ref;
+      };
+      return {
+        kind: "execute",
+        label: "Apple clear field",
+        steps: [
+          iosStep("field", "findElement", { ...target, ...device }),
+          {
+            ...iosStep("focus", "tapElement", { ...target, ...device }),
+            prepare: async (values) => { fieldRef(values.field); },
+          },
+          {
+            ...iosStep("select", "pressKey", { ...device, key: "a", modifiers: ["cmd"] }),
+            prepare: async (values) => {
+              if (fieldRef(values.focus) !== fieldRef(values.field)) {
+                throw new CliToolError("The field changed before focus. No keys sent.", {});
+              }
+            },
+          },
+          {
+            ...iosStep("result", "pressKey", { ...device, key: "backspace" }),
+            prepare: async (values) => {
+              const selected = unwrapActionEnvelope(values.select);
+              if (!isRecord(selected) || selected.ok !== true) throw new CliToolError("Select All failed. No deletion sent.", {});
+            },
+          },
+        ],
+      };
+    }
+    const text = requireTypedText(explicit ?? firstPositional(args), "text");
     return iosAction("iOS simulator fill element", "fillElement", {
       ...target,
       text,
@@ -20906,6 +21026,17 @@ function buildIosSimulatorPlan(
         ...readIgnoreOwnershipArg(args),
       }),
       formatter: "apple-device-detach" as const,
+    };
+  }
+  if (sub === "record-status") {
+    return {
+      ...iosAction("Apple recording status", "getStatus"),
+      formatText: (value) => {
+        const recording = isRecord(value) ? value.recording : null;
+        return isRecord(recording)
+          ? `Recording ${recording.id} (${recording.mode}) since ${recording.startedAt}`
+          : "No active recording.";
+      },
     };
   }
   if (sub === "record-start") {
@@ -21831,6 +21962,60 @@ function buildAppControlSubcommandPlan(args: string[]): CliPlan {
             ...targetArgs,
             ...(x == null ? {} : { x }),
             ...(y == null ? {} : { y }),
+            scale: readNumberOption(args, ["--scale"]),
+            coordinateSpace: readValue(args, ["--coordinate-space", "--coords"]),
+          }),
+        ),
+      ],
+    };
+  }
+  if (sub === "drag") {
+    const actionArgs = readAppControlAgentActionArgs(args);
+    const fromPair = readValue(args, ["--from"]);
+    const toPair = readValue(args, ["--to"]);
+    const rawPath = readValue(args, ["--path"]);
+    const parsedPath = rawPath
+      ? parseDragPath(rawPath, "app-control drag", (msg) => new CliUsageError(msg)).map(({ x: px, y: py }) => ({ x: px, y: py }))
+      : null;
+    const fromPt = parseCoordinatePair(fromPair) ?? (parsedPath ? parsedPath[0]! : null);
+    const toPt = parseCoordinatePair(toPair) ?? (parsedPath ? parsedPath[parsedPath.length - 1]! : null);
+    const destination = readBrowserDragDestinationArgs(args);
+    const x = readNumberOption(args, ["--x", "--from-x"]) ?? fromPt?.x ?? null;
+    const y = readNumberOption(args, ["--y", "--from-y"]) ?? fromPt?.y ?? null;
+    const toX = (typeof destination.toX === "number" ? destination.toX : null) ?? toPt?.x ?? null;
+    const toY = (typeof destination.toY === "number" ? destination.toY : null) ?? toPt?.y ?? null;
+    const targetArgs = {
+      ...readBrowserClickTargetArgs(args),
+      ...(fromPair && !parseCoordinatePair(fromPair) ? { handle: fromPair } : {}),
+    };
+    const destArgs = {
+      ...destination,
+      ...(toX != null && toY != null ? { toX, toY } : {}),
+      ...(toPair && !parseCoordinatePair(toPair) ? { toHandle: toPair } : {}),
+    };
+    const hasCoords = x != null || y != null;
+    if (hasCoords && (x == null || y == null)) {
+      throw new CliUsageError("app-control drag requires both --from-x and --from-y (or --from x,y).");
+    }
+    if (!hasCoords && Object.keys(targetArgs).length === 0) {
+      throw new CliUsageError("app-control drag requires a source: --from x,y, --path x1,y1;x2,y2, --from-x/--from-y, --selector, --text-match, --test-id, --element, or --handle.");
+    }
+    if (Object.keys(destArgs).length === 0) {
+      throw new CliUsageError("app-control drag requires a destination: --to x,y, --path x1,y1;x2,y2, --to-x/--to-y, --to-selector, --to-text-match, --to-test-id, --to-element, or --to-handle.");
+    }
+    const dragPath = parsedPath ?? (x != null && y != null && toX != null && toY != null ? [{ x, y }, { x: toX, y: toY }] : undefined);
+    return {
+      kind: "execute",
+      label: "App Control drag",
+      steps: [
+        appControlStep("result", "agentClick",
+          collectGenericObjectArgs(args, {
+            ...actionArgs,
+            ...targetArgs,
+            ...destArgs,
+            ...(x == null ? {} : { x }),
+            ...(y == null ? {} : { y }),
+            ...(dragPath ? { dragPath } : {}),
             scale: readNumberOption(args, ["--scale"]),
             coordinateSpace: readValue(args, ["--coordinate-space", "--coords"]),
           }),
@@ -22895,6 +23080,7 @@ function buildBrowserPlanWithLiteralTail(args: string[], literalTail: string[]):
     const newTab = readFlag(args, ["--new-tab"]);
     const isolation = readBrowserIsolationArgs(args);
     const showPanel = readFlag(args, ["--panel", "--show-panel", "--reveal-panel"]);
+    const background = readFlag(args, ["--background", "--bg"]);
     const noPanel = readFlag(args, ["--no-panel", "--hidden"]);
     const claimArgs = {
       ...readToolClaimArgs(args),
@@ -22919,9 +23105,10 @@ function buildBrowserPlanWithLiteralTail(args: string[], literalTail: string[]):
       url,
       tabId,
       newTab: newTab && !activeTab ? true : undefined,
-      activate: agentOwnedCall && !activeTab && !showPanel ? false : undefined,
+      activate: background || (agentOwnedCall && !activeTab && !showPanel) ? false : undefined,
+      background: background ? true : undefined,
       reuseOwnedTab: autoReuseOwnedTab ? true : undefined,
-      openPanel: showPanel || (!noPanel && !agentOwnedCall),
+      openPanel: background ? false : showPanel || (!noPanel && !agentOwnedCall),
       ...isolation,
       ...claimArgs,
       ...genericArgs,
@@ -22963,7 +23150,7 @@ function buildBrowserPlanWithLiteralTail(args: string[], literalTail: string[]):
     return { kind: "execute", label: "browser open", steps: [navigateStep] };
   }
   if (sub === "new-tab" || sub === "tab" || sub === "new") {
-    const background = readFlag(args, ["--background"]);
+    const background = readFlag(args, ["--background", "--bg"]);
     const isolation = readBrowserIsolationArgs(args);
     const showPanel = readFlag(args, ["--panel", "--show-panel", "--reveal-panel"]);
     const noPanel = readFlag(args, ["--no-panel", "--hidden"]);
@@ -23078,6 +23265,7 @@ function buildBrowserPlanWithLiteralTail(args: string[], literalTail: string[]):
             ...(x == null ? {} : { x }),
             ...(y == null ? {} : { y }),
             ...targetArgs,
+            coordinateSpace: readValue(args, ["--coordinate-space", "--coords"]),
             button: readValue(args, ["--button"]),
             clickCount: readNumberOption(args, ["--click-count", "--count"]),
           }),
@@ -23121,7 +23309,6 @@ function buildBrowserPlanWithLiteralTail(args: string[], literalTail: string[]):
     // --literal` fills the literal string rather than "-- --literal".
     const text = explicitValue ?? browserPositionals(args).join(" ");
     if (explicitValue == null && !text.length) throw new CliUsageError("browser fill requires text.");
-    const fillPayloadKey = typeof targetArgs.text === "string" ? "value" : "text";
     return {
       kind: "execute",
       label: "browser fill",
@@ -23133,7 +23320,7 @@ function buildBrowserPlanWithLiteralTail(args: string[], literalTail: string[]):
           collectGenericObjectArgs(args, {
             ...actionArgs,
             ...targetArgs,
-            [fillPayloadKey]: text,
+            value: text,
           }),
         ),
       ],
@@ -23567,20 +23754,36 @@ function buildBrowserPlanWithLiteralTail(args: string[], literalTail: string[]):
     };
   }
   if (isBrowserSubcommand(sub, "drag")) {
-    const destination = readBrowserDragDestinationArgs(args);
-    const x = readNumberOption(args, ["--x", "--from-x"]);
-    const y = readNumberOption(args, ["--y", "--from-y"]);
+    const fromPair = readValue(args, ["--from"]);
+    const toPair = readValue(args, ["--to"]);
+    const rawPath = readValue(args, ["--path"]);
+    const dragPath = rawPath
+      ? parseDragPath(rawPath, "browser drag", (msg) => new CliUsageError(msg)).map(({ x: px, y: py }) => ({ x: px, y: py }))
+      : null;
+    const fromPt = parseCoordinatePair(fromPair) ?? (dragPath ? dragPath[0]! : null);
+    const toPt = parseCoordinatePair(toPair) ?? (dragPath ? dragPath[dragPath.length - 1]! : null);
+    const destination = {
+      ...readBrowserDragDestinationArgs(args),
+      ...(toPt ? { toX: toPt.x, toY: toPt.y } : {}),
+      ...(toPair && !parseCoordinatePair(toPair) ? { toHandle: toPair } : {}),
+    };
+    const x = readNumberOption(args, ["--x", "--from-x"]) ?? fromPt?.x ?? null;
+    const y = readNumberOption(args, ["--y", "--from-y"]) ?? fromPt?.y ?? null;
     const steps = readNumberOption(args, ["--steps"]);
-    const targetArgs = readBrowserClickTargetArgs(args);
+    const coordinateSpace = readValue(args, ["--coordinate-space", "--coords"]);
+    const targetArgs = {
+      ...readBrowserClickTargetArgs(args),
+      ...(fromPair && !parseCoordinatePair(fromPair) ? { handle: fromPair } : {}),
+    };
     const hasCoordinates = x != null || y != null;
     if (hasCoordinates && (x == null || y == null)) {
       throw new CliUsageError("browser drag requires both --x and --y when using source coordinates.");
     }
     if (!hasCoordinates && Object.keys(targetArgs).length === 0) {
-      throw new CliUsageError("browser drag requires a source: --x/--y, --selector, --text-match, --test-id, --element, or --handle.");
+      throw new CliUsageError("browser drag requires a source: --from x,y, --path x1,y1;x2,y2, --x/--y, --from-x/--from-y, --selector, --text-match, --test-id, --element, or --handle.");
     }
     if (Object.keys(destination).length === 0) {
-      throw new CliUsageError("browser drag requires a destination: --to-x/--to-y, --to-selector, --to-text-match, --to-test-id, --to-element, or --to-handle.");
+      throw new CliUsageError("browser drag requires a destination: --to x,y, --path x1,y1;x2,y2, --to-x/--to-y, --to-selector, --to-text-match, --to-test-id, --to-element, or --to-handle.");
     }
     return {
       kind: "execute",
@@ -23596,6 +23799,8 @@ function buildBrowserPlanWithLiteralTail(args: string[], literalTail: string[]):
             ...(y == null ? {} : { y }),
             ...targetArgs,
             ...destination,
+            ...(dragPath ? { dragPath } : {}),
+            ...(coordinateSpace ? { coordinateSpace } : {}),
             ...(steps == null ? {} : { steps }),
           }),
         ),
@@ -23804,10 +24009,28 @@ function buildBrowserPlanWithLiteralTail(args: string[], literalTail: string[]):
   }
   if (isBrowserSubcommand(sub, "record")) {
     const mode = (firstBrowserPositional(args) ?? "status").toLowerCase();
+    if (mode === "status") {
+      return {
+        kind: "execute",
+        label: "browser record status",
+        steps: [
+          actionStep(
+            "result",
+            "built_in_browser",
+            "getStatus",
+            collectGenericObjectArgs(args, readBrowserOwnedTabTargetArgs(args)),
+          ),
+        ],
+      };
+    }
     if (mode === "start" || mode === "begin") {
       const fps = readNumberOption(args, ["--fps", "--frame-rate"]);
       const caption = readValue(args, ["--caption", "--description", "--desc"]);
-      const plain = readFlag(args, ["--plain"]);
+      const plain = readFlag(args, ["--plain", "--keep-idle"]);
+      const maxSeconds = readNumberOption(args, ["--max-seconds"]);
+      if (maxSeconds != null && maxSeconds <= 0) {
+        throw new CliUsageError("browser record start --max-seconds must be greater than 0.");
+      }
       return {
         kind: "execute",
         label: "browser record start",
@@ -23820,7 +24043,8 @@ function buildBrowserPlanWithLiteralTail(args: string[], literalTail: string[]):
               ...readBrowserOwnedTabTargetArgs(args),
               ...(fps == null ? {} : { fps }),
               ...(caption ? { caption } : {}),
-              ...(plain ? { plain: true } : {}),
+              ...(plain ? { plain: true, keepIdle: true } : {}),
+              ...(maxSeconds == null ? {} : { maxSeconds }),
             }),
           ),
         ],
@@ -23829,7 +24053,7 @@ function buildBrowserPlanWithLiteralTail(args: string[], literalTail: string[]):
     if (mode === "stop" || mode === "end" || mode === "finish") {
       const ownerBase = readProofOwnerBase(args);
       const titleFlag = readValue(args, ["--title", "--name"]);
-      const plain = readFlag(args, ["--plain"]);
+      const plain = readFlag(args, ["--plain", "--keep-idle"]);
       return {
         kind: "execute",
         label: "browser record stop",
@@ -23840,7 +24064,7 @@ function buildBrowserPlanWithLiteralTail(args: string[], literalTail: string[]):
             "stopRecording",
             collectGenericObjectArgs(args, {
               ...readBrowserOwnedTabTargetArgs(args),
-              ...(plain ? { plain: true } : {}),
+              ...(plain ? { plain: true, keepIdle: true } : {}),
             }),
           ),
           {
@@ -23850,13 +24074,14 @@ function buildBrowserPlanWithLiteralTail(args: string[], literalTail: string[]):
             params: (values) => {
               // A caption supplied at `record start` is the opt-in signal that
               // this recording is reviewer-facing evidence. Without one the file
-              // stays scratch and nothing reaches the proof drawer.
+              // stays scratch and nothing reaches the proof drawer. If an
+              // auto-stop already filed it (`proofArtifactId`), skip duplicate ingest.
               const recording = unwrapActionEnvelope(values.result);
               const caption = isRecord(recording) ? asString(recording.caption) : null;
               const filePath = isRecord(recording) ? asString(recording.path) : null;
-              // How the demo was made; the proof keeps it at `metadata.demo`.
+              const alreadyFiledId = isRecord(recording) ? asString(recording.proofArtifactId) : null;
               const demo = isRecord(recording) && isRecord(recording.demo) ? recording.demo : null;
-              const shouldIngest = Boolean(caption && filePath);
+              const shouldIngest = Boolean(caption && filePath && !alreadyFiledId);
               return {
                 name: "ingest_computer_use_artifacts",
                 arguments: {
@@ -25576,8 +25801,8 @@ function freeModelsLine(freeModels: unknown): string {
   return `\nFree Models: ${now.leftPercent}% left, resets ${adeFreeResetTime(now.resetsAt)}${now.leftPercent === 0 ? ` (${BRAND.NAME} Free Models don't run until then)` : ""}`;
 }
 
-/** Where the person enters a friend's invite: the app only, never a terminal. */
-const CLOUD_ENTER_INVITE_HINT = "Enter an invite in Settings › Account.";
+/** Where the person enters a code: the app only, never a terminal. */
+const CLOUD_ENTER_INVITE_HINT = "Enter an invite or promo code in Settings › Account.";
 
 /** `ade cloud invite`: the link, then what it earned. */
 function formatCloudInvite(value: unknown): string {
@@ -25591,8 +25816,12 @@ function formatCloudInvite(value: unknown): string {
     `A friend who enters it gets ${formatCloudHours(referral.rewardMilli, scale)} extra free cloud credits, and so do you once their first chat runs on ${BRAND.CLOUD_NAME}.`,
     `${referral.friendsJoined} ${referral.friendsJoined === 1 ? "friend" : "friends"} joined, ${referral.rewardsPaid} of ${referral.rewardLimit} invites used, ${formatCloudHours(referral.hoursEarnedMilli, scale)} credits from invites.`,
   ];
+  if (referral.promo) {
+    const { title, when } = cloudPromoNotice(referral.promo, formatCloudHours(referral.promo.milli, scale));
+    lines.push(`Code ${referral.promo.code}: ${[title, when].filter(Boolean).join(". ")}.`);
+  }
   if (referral.canEnterCode && referral.enterCodeUntil != null) {
-    lines.push(`You can still enter a friend's invite until ${new Date(referral.enterCodeUntil).toISOString().slice(0, 10)}. ${CLOUD_ENTER_INVITE_HINT}`);
+    lines.push(`You can still enter an invite or a promo code until ${new Date(referral.enterCodeUntil).toISOString().slice(0, 10)}. ${CLOUD_ENTER_INVITE_HINT}`);
   }
   return lines.join("\n");
 }
@@ -28952,7 +29181,7 @@ function buildCliPlanAsTyped(command: string[], options: CliPlanOptions): CliPla
     primary === "windows-desk"
   )
     return buildMacDesktopPlan(args);
-  if (primary === "copilot" || primary === "co-pilot") return buildCopilotPlan(args);
+  if (primary === "copilot" || primary === "co-pilot" || primary === "screen-control") return buildCopilotPlan(args);
   if (primary === "android") return buildAndroidPlan(args, { remote: Boolean(options.machine?.trim()) });
   if (
     primary === "app-control" ||
@@ -37834,6 +38063,115 @@ async function runServe(
           headlessProjectLogger.warn("cloud.join_approval_push_failed", { error: error instanceof Error ? error.message : String(error) });
         });
       });
+      // Machine-level fallback hook for out-of-chat DAEX Cloud approval cards
+      // when no project scope is open yet (e.g. `daex cloud wake` while desktop
+      // is on Home/Settings). When a project scope is active, its hook runs
+      // first (registered later) and handles the attached bridge directly.
+      void Promise.all([
+        import("../../desktop/src/main/services/adeCloud/cloudExternalApprovalBroker"),
+        import("./services/builtInBrowser/cloudDesktopBridgeClient"),
+        import("./services/push/pushPublisherService"),
+        import("./services/push/pushRegistrationStore"),
+        import("./services/push/pushRelayClient"),
+        import("./services/sync/deviceRegistryService"),
+        import("./services/sync/machineIdFile"),
+        import("./services/runtime/brainIdleMemory"),
+        import("../../desktop/src/shared/cloudExternalApproval"),
+      ]).then(([
+        { cloudExternalApprovalBroker },
+        { createCloudDesktopBridgeClient },
+        { getSharedPushPublisherService, resolvePushRelayStateFile },
+        { createPushRegistrationStore },
+        { createPushRelayClient },
+        { resolveDeviceDisplayName },
+        { readMachineIdFile },
+        { readBrainClientPresence },
+        { CLOUD_APPROVAL_NOTIFICATION_CATEGORY },
+      ]) => {
+        const pushStateFile = resolvePushRelayStateFile(layout.secretsDir);
+        const syncDeviceIdPath = path.join(layout.secretsDir, "sync-device-id");
+        // Initialize the shared publisher at machine scope so phone approvals
+        // work after a brain restart even when no project or Desktop is open.
+        const machinePushPublisher = getSharedPushPublisherService(pushStateFile, () => {
+          const store = createPushRegistrationStore({ filePath: pushStateFile, logger: headlessProjectLogger });
+          return {
+            logger: headlessProjectLogger,
+            store,
+            relayClient: createPushRelayClient({
+              store,
+              logger: headlessProjectLogger,
+              getAccountAccessToken: brainAccountAccessToken,
+              getAccountUserId: () => {
+                const status = brainAccountAuthService.getStatus();
+                return status.signedIn ? status.userId?.trim() || null : null;
+              },
+            }),
+            machineName: () => resolveDeviceDisplayName(),
+            getAccountOwnerId: () => {
+              const status = brainAccountAuthService.getStatus();
+              return status.signedIn ? status.userId?.trim() || null : null;
+            },
+            getAccountMachineIdentity: () => {
+              const { machineKey } = machineCloudRelayStore.getMachineIdentity();
+              return { machineKey, deviceId: readMachineIdFile(syncDeviceIdPath) };
+            },
+            activityRosterProvider,
+          };
+        });
+        machinePushPublisher.setActivityRosterProvider(activityRosterProvider);
+        void machinePushPublisher.start().catch((error: unknown) => {
+          headlessProjectLogger.warn("push.machine_start_failed", {
+            error: error instanceof Error ? error.message : String(error),
+          });
+        });
+        let cachedBridgeSocket: string | null = null;
+        let cachedBridgeClient: ReturnType<typeof createCloudDesktopBridgeClient> | null = null;
+        const getMachineDesktopCloudClient = () => {
+          if (readBrainClientPresence().desktopClients <= 0) return null;
+          const socket = desktopBridgeSocketPath();
+          if (!socket) return null;
+          if (cachedBridgeClient && cachedBridgeSocket === socket) return cachedBridgeClient;
+          cachedBridgeClient?.dispose();
+          cachedBridgeSocket = socket;
+          cachedBridgeClient = createCloudDesktopBridgeClient({ socketPath: socket });
+          return cachedBridgeClient;
+        };
+        cloudExternalApprovalBroker.registerHooks({
+          isAvailable: () => {
+            if (readBrainClientPresence().desktopClients > 0 && Boolean(desktopBridgeSocketPath())) return true;
+            return machinePushPublisher.canDeliverActionableAlerts();
+          },
+          onChange: (pending) => {
+            const client = getMachineDesktopCloudClient();
+            if (!client) return;
+            void client.notifyExternalApprovals?.(pending)?.catch((error: unknown) => {
+              headlessProjectLogger.warn("cloud.external_approval_machine_bridge_notify_failed", {
+                error: error instanceof Error ? error.message : String(error),
+              });
+            });
+          },
+          onPush: (request) => {
+            if (!machinePushPublisher.canDeliverActionableAlerts()) return;
+            const machineKey = machineCloudRelayStore.getMachineIdentity().machineKey?.trim() || "";
+            const baseLink = `${BRAND.LINK_SCHEME_FOR_NEW_LINKS}://settings/integrations.ade-cloud`;
+            const deepLink = machineKey ? `${baseLink}?machine=${encodeURIComponent(machineKey)}` : baseLink;
+            machinePushPublisher.handleSessionNotice({
+              sessionId: null,
+              dedupeKey: `cloud-approval:${request.id}`,
+              title: request.question,
+              body: request.body.slice(0, 220),
+              deepLink,
+              itemId: request.id,
+              category: CLOUD_APPROVAL_NOTIFICATION_CATEGORY,
+              collapseId: `cloud-approval:${request.id}`,
+            });
+          },
+        });
+      }).catch((error: unknown) => {
+        headlessProjectLogger.warn("cloud.external_approval_machine_hook_failed", {
+          error: error instanceof Error ? error.message : String(error),
+        });
+      });
       const resumeTimer = setTimeout(() => {
         void (async () => {
           const { resumeCloudLaneLaunches } = await import("../../desktop/src/main/services/adeActions/registry");
@@ -39026,8 +39364,11 @@ async function runServe(
   // Set first thing in shutdown: the projects-after-crash opens stop, so no
   // project opens after `disposeAll` took its list of open scopes.
   let serveShutdownStarted = false;
+  let stopBrainOrphanSweeper: (() => void) | null = null;
   const disposeServeResources = async () => {
     serveShutdownStarted = true;
+    stopBrainOrphanSweeper?.();
+    stopBrainOrphanSweeper = null;
     // Notify connected desktops/phones/web synchronously over live `host_health`
     // before tearing down the tunnel and sync hosts so they learn immediately.
     setHostGoingAwayState("quit");
@@ -39037,6 +39378,8 @@ async function runServe(
     cloudKeepAwake?.dispose();
     const { disposeCloudPhoneService } = await import("../../desktop/src/main/services/adeActions/registry");
     disposeCloudPhoneService();
+    const { cloudExternalApprovalBroker } = await import("../../desktop/src/main/services/adeCloud/cloudExternalApprovalBroker");
+    cloudExternalApprovalBroker.cancelAll();
     cloudMemoryGuard?.dispose();
     releaseAccountPublisherAuthoritySubscription?.();
     releaseAccountPublisherAuthoritySubscription = null;
@@ -39103,12 +39446,29 @@ async function runServe(
     // The dev stores' folder holds a copy of the vault: it goes with the brain.
     if (devAccountStoresDir) fs.rmSync(devAccountStoresDir, { recursive: true, force: true });
     try {
-      // Scope disposal ends chat sessions, but the shared Cursor one-shot
-      // workers belong to no session, so release them here.
-      const { disposeAllCursorSdkConnections } = await import("../../desktop/src/main/services/chat/cursorSdkPool");
+      // Scope disposal ends chat sessions, but shared SDK workers and pooled
+      // ACP servers outlive sessions on idle timers unless ended here.
+      const [
+        { disposeAllCursorSdkConnections },
+        { disposeAllCopilotSdkConnections },
+        { disposeAllDroidSdkConnections },
+        { disposeAllPiSdkConnections, waitForPiSdkCredentialWrites },
+        { acpSessionPool },
+      ] = await Promise.all([
+        import("../../desktop/src/main/services/chat/cursorSdkPool"),
+        import("../../desktop/src/main/services/chat/copilotSdkPool"),
+        import("../../desktop/src/main/services/chat/droidSdkPool"),
+        import("../../desktop/src/main/services/chat/piSdkPool"),
+        import("../../desktop/src/main/services/chat/acpHost/acpSessionPool"),
+      ]);
       await disposeAllCursorSdkConnections();
+      disposeAllCopilotSdkConnections();
+      disposeAllDroidSdkConnections();
+      disposeAllPiSdkConnections();
+      await waitForPiSdkCredentialWrites();
+      acpSessionPool.disposeAll("shutdown", { immediate: true });
     } catch {
-      // Best effort: the workers also exit on their own once the IPC channel closes.
+      // Best effort: workers also exit on their own once the IPC channel closes.
     }
     try {
       // The shared OpenCode server outlives its last chat by an idle timer that
@@ -40143,10 +40503,32 @@ async function runServe(
   }
 
   // A brain that died without unwinding (the loop watchdog SIGKILLs it) left
-  // its Cursor SDK workers behind. Reap the ones whose owning brain is gone.
+  // SDK workers, OpenCode servers, ACP children, or deleted-lane servers behind.
+  // Reap dead-owner orphans on startup and periodically in the background.
   void import("../../desktop/src/main/services/chat/cursorSdkWorkerOrphans")
     .then(({ recoverCursorSdkWorkerOrphans }) => recoverCursorSdkWorkerOrphans({ logger: headlessProjectLogger }))
-    .catch(() => {});
+    .catch((error) => {
+      headlessProjectLogger.warn("brain.startup.cursor_sdk_orphan_sweep_failed", {
+        error: error instanceof Error ? error.message : String(error),
+      });
+    });
+  void import("../../desktop/src/main/services/opencode/openCodeServer")
+    .then(({ recoverManagedOpenCodeOrphans }) => recoverManagedOpenCodeOrphans({ force: true, logger: headlessProjectLogger }))
+    .catch((error) => {
+      headlessProjectLogger.warn("brain.startup.opencode_orphan_sweep_failed", {
+        error: error instanceof Error ? error.message : String(error),
+      });
+    });
+  void import("../../desktop/src/main/services/processes/brainOrphanSweeper")
+    .then(({ startPeriodicBrainOrphanSweeper }) => {
+      if (serveShutdownStarted) return;
+      stopBrainOrphanSweeper = startPeriodicBrainOrphanSweeper({ logger: headlessProjectLogger });
+    })
+    .catch((error) => {
+      headlessProjectLogger.warn("brain.startup.orphan_sweeper_start_failed", {
+        error: error instanceof Error ? error.message : String(error),
+      });
+    });
 
   const serviceCommand = resolveAdeServeCommand();
   const preparedServiceCommand = prepareMachineRuntimeDaemonCommand(serviceCommand);
@@ -44523,6 +44905,7 @@ function proofArtifactCitation(artifact: JsonObject): string | null {
 }
 
 function formatProofPublished(value: unknown): string {
+  if (isRecord(value) && value.alreadyUploaded) return "Proof already uploaded on GitHub, nothing to upload.";
   const record = isRecord(value) ? value : {};
   const posted = firstArray(record, ["posted"]);
   const skipped = firstArray(record, ["skipped"]);
@@ -45274,27 +45657,6 @@ function formatBrowserAttach(value: unknown): string {
   ].join("\n");
 }
 
-/** The chat's attachment to the user's own browser, as `browser status` shows it. */
-function formatUserBrowserStatus(userBrowser: JsonObject): string {
-  const tab = firstRecord(userBrowser, ["tab"]);
-  const available = firstArray(userBrowser, ["available"]);
-  const rows: Array<[string, unknown]> = userBrowser.attached === true
-    ? [
-      ["attached", `${asString(userBrowser.browserLabel) ?? "browser"} on ${asString(userBrowser.machine) ?? "this computer"}`],
-      ["tab", tab?.title],
-      ["url", tab?.url],
-      ["since", userBrowser.attachedAt],
-    ]
-    : [
-      ["attached", `no — this chat uses ${BRAND.NAME}'s browser`],
-      [
-        "remote debugging on",
-        available.filter((entry) => entry.remoteDebugging === true).map((entry) => entry.label).join(", ") || "none",
-      ],
-    ];
-  return renderKeyValues("Your browser", rows);
-}
-
 /**
  * `ade browser handoff`: one sentence for what happened, not each step's
  * JSON. With the wait, a second sentence for how it ended.
@@ -45330,290 +45692,6 @@ function formatBrowserHandoff(value: unknown): string {
   return lines.join("\n");
 }
 
-function formatBrowserStatus(value: unknown): string {
-  const status = isRecord(value) ? value : {};
-  const userBrowser = firstRecord(status, ["userBrowser"]);
-  if (userBrowser) {
-    const { userBrowser: _userBrowser, builtInUnavailable, ...builtIn } = status;
-    const unavailable = asString(builtInUnavailable);
-    const rest = unavailable
-      ? `${BRAND.NAME} browser: ${unavailable}`
-      : Object.keys(builtIn).length ? formatBrowserStatus(builtIn) : "";
-    return [formatUserBrowserStatus(userBrowser), ...(rest ? ["", rest] : [])].join("\n");
-  }
-  // This machine has no desktop attached, so there is no browser here to
-  // report on: the daemon handed the URL to a desktop that has this lane
-  // pinned, which opens it over a tunnel back to this machine's localhost.
-  if (status.status === "forwarded_to_desktop") {
-    const desktop = asString(status.desktopLabel);
-    const reason = asString(status.reason);
-    // A scout has no lane to pin; the brain's next step says what it does instead.
-    const nextStep = asString(status.nextStep);
-    const noLaneToPin = Boolean(nextStep && !nextStep.startsWith("Or "));
-    return renderKeyValues(`${BRAND.NAME} browser`, [
-      ["url", status.url],
-      [
-        "opened",
-        // A first-use tunnel port needs a human "Allow" on the desktop, which
-        // cannot happen inside the 5s ack window. The desktop acks immediately
-        // with `awaitingApproval` instead of leaving the CLI to print a
-        // failure for a request that is very much alive.
-        status.awaitingApproval === true
-          ? `waiting for approval on ${desktop ?? "the attached desktop"} — reaching this port needs a yes in ${BRAND.NAME}`
-          : status.acknowledged === true
-            ? `on ${desktop ?? "the attached desktop"} via tunnel`
-            : noLaneToPin
-              ? "no desktop is attached to this machine"
-              : `no desktop is attached to this machine; open ${BRAND.NAME} Desktop with this lane pinned`,
-      ],
-      ["request", status.requestId],
-      ["note", reason],
-      ["screen", asString(status.screenError) ? `could not open it on this lane's screen: ${asString(status.screenError)}` : null],
-      ...(status.acknowledged === true ? [] : [["next", nextStep] as [string, unknown]]),
-    ], ["next"]);
-  }
-  // No desktop took the page, so the brain opened it on the lane's own screen
-  // (a virtual display on this machine, which the person watches from the web
-  // app, the phone or the desktop app). Page work continues with `screen`.
-  if (status.status === "opened_on_lane_screen") {
-    const opened = status as Partial<LaneScreenOpenResult>;
-    const windows = Array.isArray(opened.windows) ? opened.windows.filter(isRecord) : [];
-    return renderKeyValues(`${BRAND.NAME} browser`, [
-      ["url", status.url],
-      ["opened", `on this lane's own screen (${asString(opened.appName) ?? "browser"}); no ${BRAND.NAME} Desktop took the page`],
-      ["windows", windows.map((window) => asString(window.title) ?? `#${String(window.id)}`).join(", ") || null],
-      ["next", opened.browserAttached === true
-        ? `${BRAND.CLI} browser observe --text, then ${BRAND.CLI} browser click / fill / type on what it lists (this chat drives that page over CDP)`
-        : `${BRAND.CLI} screen observe --text, then ${BRAND.CLI} screen click / type / press on what it lists`],
-    ], ["next"]);
-  }
-  const ownTabs = Array.isArray(status.tabs) ? status.tabs.filter(isRecord) : [];
-  const otherBrowsers = Array.isArray(status.otherBrowsers) ? status.otherBrowsers.filter(isRecord) : [];
-  const tabs = [
-    ...ownTabs,
-    ...otherBrowsers.flatMap((browser) => (Array.isArray(browser.tabs) ? browser.tabs.filter(isRecord) : [])),
-  ];
-  const activeTabId = asString(status.activeTabId);
-  const machineLabel = (machine: unknown): string | null => {
-    if (!isRecord(machine)) return null;
-    const name = asString(machine.name) ?? "?";
-    if (machine.userComputer === true) return `${name} (the user's)`;
-    return machine.here === true ? `${name} (here)` : name;
-  };
-  // Collection occupancy, not the list: an agent needs to see that one more
-  // tab hits the limit. Per machine when the runtime listed several.
-  const usage = (count: unknown, limit: unknown): string => {
-    const tabCount = typeof count === "number" ? count : 0;
-    if (typeof limit !== "number" || limit <= 0) return String(tabCount);
-    return `${tabCount} of ${limit}${tabCount >= limit ? " (full)" : ""}`;
-  };
-  const ownCount = typeof status.tabCount === "number" ? status.tabCount : ownTabs.length;
-  const tabUsage = otherBrowsers.length > 0 || isRecord(status.machine)
-    ? [
-      `${machineLabel(status.machine) ?? "this chat's browser"}: ${usage(ownCount, status.tabLimit)}`,
-      ...otherBrowsers.map((browser) => `${machineLabel(browser.machine) ?? "?"}: ${usage(browser.tabCount, browser.tabLimit)}`),
-    ].join("; ")
-    : typeof status.tabLimit === "number"
-      ? `${ownCount} of ${status.tabLimit}${ownCount >= status.tabLimit ? " — at the limit; close one of your tabs or a free one before opening another" : ""}`
-      : String(ownCount);
-  // How long since the owner last touched it. A tab with a live lease can
-  // still be stale, and "idle 24m" is what tells an agent to reuse or close it
-  // instead of opening another.
-  const idleForTab = (tab: Record<string, unknown>): string | null => {
-    const last = asString(tab.ownerLastActiveAt);
-    if (!last) return null;
-    const elapsed = Date.now() - Date.parse(last);
-    if (!Number.isFinite(elapsed) || elapsed < 60_000) return null;
-    const minutes = Math.round(elapsed / 60_000);
-    return minutes < 60 ? `idle ${minutes}m` : `idle ${Math.round(minutes / 60)}h`;
-  };
-  const callerChatSessionId = process.env.ADE_CHAT_SESSION_ID?.trim() || null;
-  // `claimable` is free (no owner, or a lease that
-  // lapsed): claim it to drive it. `heldByOtherChat` is another chat's: leave
-  // it alone unless the task needs it. Full ids, never truncated ones that
-  // look copyable and are not.
-  const ownerForTab = (tab: Record<string, unknown>): string => {
-    const id = asString(tab.id) ?? "<id>";
-    const lane = asString(tab.ownerLaneId);
-    const chat = asString(tab.ownerChatSessionId);
-    if (asString(tab.ownerChatSessionId) === callerChatSessionId && callerChatSessionId) {
-      const idle = idleForTab(tab);
-      return idle ? `this chat · ${idle}` : "this chat";
-    }
-    if (tab.claimable === true) {
-      if (chat || lane) return `free (its chat went idle) — daex browser claim --tab ${id}`;
-      // The user's own page is free too, but it is theirs: ask before using it.
-      return asString(tab.openedBy) === "human" || tab.keptByPerson === true
-        ? `free (the user's tab; ask first) — daex browser claim --tab ${id}`
-        : `free — daex browser claim --tab ${id}`;
-    }
-    const chatTitle = asString(tab.ownerChatTitle);
-    const laneName = asString(tab.ownerLaneName);
-    const holder = [
-      chat ? (chatTitle ? `"${chatTitle}"` : `chat ${chat}`) : null,
-      lane ? `lane ${laneName ?? lane}` : null,
-    ].filter(Boolean).join(" · ");
-    const idle = idleForTab(tab);
-    const text = [holder || (isRecord(tab.handoff) ? "the user (signing in)" : "free"), idle].filter(Boolean).join(" · ");
-    return tab.heldByOtherChat === true ? `${text} (held)` : text;
-  };
-  // Who created the tab, independent of who holds it now: a tab an agent
-  // opened and released still says so.
-  const openedForTab = (tab: Record<string, unknown>): string => {
-    const by = asString(tab.openedBy);
-    if (by === "chat") {
-      const chat = asString(tab.openedByChatSessionId);
-      if (chat && chat === callerChatSessionId) return "this chat";
-      const title = asString(tab.openedByChatTitle);
-      return title ? `"${title}"` : chat ? `chat ${chat}` : "an agent";
-    }
-    if (by === "human") return "the user";
-    return "";
-  };
-  const signInForTab = (tab: Record<string, unknown>): string => {
-    const profile = asString(tab.isolatedProfile);
-    const base = profile ? `isolated "${profile}"` : "shared";
-    return isRecord(tab.pendingHttpAuth) ? `${base} (sign-in needed)` : base;
-  };
-  // A failed main-frame load shows as a plain white page, which a screenshot
-  // cannot explain; the status names the failure instead.
-  const loadFailureForTab = (tab: Record<string, unknown> | null | undefined): string | null => {
-    const failure = isRecord(tab?.loadError) ? tab.loadError : null;
-    return failure ? asString(failure.description) ?? "the page did not load" : null;
-  };
-  // An HTTP sign-in (Basic auth) the page waits on: only a person answers it.
-  const httpSignInForTab = (tab: Record<string, unknown> | null | undefined): string | null => {
-    const challenge = isRecord(tab?.pendingHttpAuth) ? tab.pendingHttpAuth : null;
-    if (!challenge) return null;
-    const target = httpAuthChallengeTarget({
-      isProxy: challenge.isProxy === true,
-      origin: asString(challenge.origin) ?? null,
-      host: asString(challenge.host) ?? "this page",
-      port: typeof challenge.port === "number" ? challenge.port : 0,
-    });
-    const realm = asString(challenge.realm);
-    return `${target}${realm ? ` (realm "${realm}")` : ""} waits for a person to sign in; ask the user, or open another page to cancel`;
-  };
-  // `close` says whose tab it closed, so a close of another chat's tab is
-  // never silent.
-  const closedTab = isRecord(status.closedTab) ? status.closedTab : null;
-  const closedLine = closedTab
-    ? `closed: ${asString(closedTab.id) ?? "?"}${asString(closedTab.url) ? ` ${asString(closedTab.url)}` : ""} (opened by ${openedForTab(closedTab) || "?"}; held by ${ownerForTab({ ...closedTab, claimable: undefined, heldByOtherChat: undefined }) || "nobody"})`
-    : null;
-  // `open` / `new-tab` name the tab they drove in one line, so the agent does
-  // not have to pick it out of the table (an agent's tab is not the active
-  // one: agent opens do not take the human's focus).
-  const targetTabId = asString(status.targetTabId);
-  const targetTab = targetTabId ? ownTabs.find((tab) => asString(tab.id) === targetTabId) ?? null : null;
-  const targetLine = targetTabId
-    ? `${status.targetTabCreated === true ? "opened" : "navigated"}: ${targetTabId}${
-      asString(targetTab?.url) ? ` ${asString(targetTab?.url)}` : ""
-    }`
-    : null;
-  // `open` / `new-tab` report only the tab they drove. The panel state and every
-  // other chat's tab are `browser status`'s job; printing them here buried the
-  // one line the caller needed under twenty lines of tabs it may not touch.
-  if (targetLine) {
-    const otherTabs = ownTabs.length - (targetTab ? 1 : 0);
-    return [
-      targetLine,
-      "",
-      renderKeyValues(`${BRAND.NAME} browser`, [
-        ["title", targetTab?.title],
-        ["loading", targetTab?.isLoading ?? targetTab?.loading],
-        ["load failed", loadFailureForTab(targetTab)],
-        ["sign-in needed", httpSignInForTab(targetTab)],
-        ["owner", targetTab ? ownerForTab(targetTab) : null],
-        ["sign-in", targetTab ? signInForTab(targetTab) : null],
-        ["other tabs", otherTabs > 0 ? `${otherTabs} (daex browser status lists them)` : null],
-      ], ["sign-in needed"]),
-    ].join("\n");
-  }
-  const route = isRecord(status.route) ? status.route : null;
-  const relevant = tabs.filter((tab) => tab.id === activeTabId || tab.pendingHttpAuth ||
-    (callerChatSessionId && tab.ownerChatSessionId === callerChatSessionId));
-  const listed = tabs.length <= 3 ? tabs : relevant.length ? relevant : tabs.slice(0, 3);
-  const showMachines = listed.some((tab) => isRecord(tab.machine));
-  const pendingSignInSummaries = ownTabs
-    .map((tab) => {
-      const note = httpSignInForTab(tab);
-      if (!note) return null;
-      const tabId = asString(tab.id);
-      return tabId && tabId !== activeTabId ? `${tabId}: ${note}` : note;
-    })
-    .filter((entry): entry is string => entry !== null);
-  const signInNeededSummary = pendingSignInSummaries.length > 0
-    ? pendingSignInSummaries.join("; ")
-    : null;
-  return [
-    ...(closedLine ? [closedLine, ""] : []),
-    renderKeyValues(`${BRAND.NAME} browser`, [
-      ["route", route ? `${machineLabel(route.browser) ?? "?"} — ${asString(route.reason) ?? ""}` : null],
-      ["isolated tabs", route?.isolatedTabs],
-      ["--tab commands", route?.tabCommands],
-      ["fallback", route?.fallback],
-      ["tabs", tabUsage],
-      ["visible", status.visible],
-      ["attached", status.attached],
-      ["active tab", activeTabId],
-      ["url", status.url],
-      ["title", status.title],
-      ["loading", status.isLoading ?? status.loading],
-      ["load failed", loadFailureForTab(ownTabs.find((tab) => asString(tab.id) === activeTabId))],
-      ["sign-in needed", signInNeededSummary],
-      ["back", status.canGoBack],
-      ["forward", status.canGoForward],
-      ["inspecting", status.isInspecting ?? status.inspecting],
-      ["selection", status.hasSelection],
-      ["active tab owner lane", status.ownerLaneId],
-      ["active tab owner chat", status.ownerChatSessionId],
-      ["active tab owner claimed", status.ownerClaimedAt],
-    ], ["route", "isolated tabs", "--tab commands", "fallback", "tabs", "sign-in needed"]),
-    "",
-    renderTable(
-      ["active", "tab", ...(showMachines ? ["machine"] : []), "owner", "opened by", "sign-in", "title", "url"],
-      listed.map((tab) => [
-        asString(tab.id) === activeTabId && ownTabs.includes(tab) ? "*" : "",
-        tab.id,
-        ...(showMachines ? [machineLabel(tab.machine) ?? ""] : []),
-        ownerForTab(tab),
-        openedForTab(tab),
-        signInForTab(tab),
-        tab.title,
-        tab.url,
-      ]),
-      "Browser tabs\n(no browser tabs)",
-      { fullColumns: ["tab", "machine", "owner"] },
-    ),
-    ...(tabs.length > listed.length ? [`${tabs.length - listed.length} more tabs (browser status --json lists all).`] : []),
-    ...(tabs.length > 0
-      ? ["", "Close your own tabs when done. Any agent may close any tab, but check the owner first: prefer this chat's tabs and free ones, leave a tab another chat holds unless the task needs it, and never close a tab the user opened or kept without asking."]
-      : []),
-  ].join("\n");
-}
-
-/**
- * Dev servers ADE noticed in its own terminal output. Detection is passive, so
- * an empty list means "nothing printed a ready line ADE recognised", not
- * "nothing is listening" — the empty-state line says so rather than leaving an
- * agent to conclude its server failed to start.
- */
-/** The page text itself, under one line saying which slice of how much it is. */
-function formatBrowserText(value: unknown): string {
-  const result = isRecord(value) ? value : {};
-  const text = asString(result.text) ?? "";
-  const offset = typeof result.offset === "number" ? result.offset : 0;
-  const total = typeof result.totalChars === "number" ? result.totalChars : text.length;
-  const nextOffset = typeof result.nextOffset === "number" ? result.nextOffset : null;
-  const header = [
-    asString(result.title) ?? asString(result.url) ?? `${BRAND.NAME} browser text`,
-    `chars ${offset}-${offset + text.length} of ${total} (${asString(result.source) ?? "body"})`,
-  ];
-  const footer = nextOffset == null
-    ? []
-    : ["", `(more: daex browser text --offset ${nextOffset}${result.tabId ? ` --tab ${String(result.tabId)}` : ""})`];
-  return [...header, "", text || "(no text on this page)", ...footer].join("\n");
-}
 
 function formatBrowserConsole(value: unknown): string {
   const result = isRecord(value) ? value : {};
@@ -47255,6 +47333,8 @@ function formatTextOutput(
       return formatAppControlRecording(value);
     case "browser-status":
       return formatBrowserStatus(value);
+    case "browser-tab-action":
+      return formatBrowserStatus(value, "browser-tab-action");
     case "browser-attach":
       return formatBrowserAttach(value);
     case "browser-handoff":
@@ -47589,14 +47669,18 @@ function inferFormatter(
     return "app-control-action";
   if (
     label === "browser status" ||
-    label === "browser claim" ||
     label === "browser panel" ||
     label === "browser open" ||
     label === "browser new tab" ||
-    label === "browser switch" ||
     label === "browser close"
   )
     return "browser-status";
+  if (
+    label === "browser claim" ||
+    label === "browser switch" ||
+    label === "browser reload"
+  )
+    return "browser-tab-action";
   if (label === "browser dev servers") return "browser-dev-servers";
   if (label === "browser dev server stop") return "browser-dev-server-stop";
   if (label === "browser text") return "browser-text";
@@ -47840,6 +47924,11 @@ function summarizeExecution(args: {
   values: JsonObject;
 }): unknown {
   const { plan, connection, values } = args;
+  if (plan.label === "Apple recording status") {
+    const status = unwrapActionEnvelope(values.result);
+    const recording = isRecord(status) ? status.recording ?? null : null;
+    return { active: !!recording, recording };
+  }
   if (plan.summary === "status") {
     return {
       ok: true,
@@ -47931,6 +48020,7 @@ function summarizeExecution(args: {
       throw new CliToolError(cause ?? "proof publish failed — nothing was posted", {});
     }
     const published = values.publish;
+    if (published.alreadyUploaded) return { ok: true, ...published, linked: 0, inBody: true };
     const linkFailure = isRecord(link) && link.ok === false
       ? asString(link.error) ?? "the runtime refused the link"
       : null;
@@ -48476,9 +48566,10 @@ async function runAccountLogin(
 
     const start = await runAccountAction("startLogin", { projectRoot });
     const sessionId = asString(start.sessionId);
-    // A sign-up on DAEX Web's sign-in page records the CLI as where it came from.
+    // A sign-up on DAEX Web's sign-in page records the CLI as where it came from, and goes through daex.dev
+    // first so a sign-up after a Gravity ad on the site is counted (`withSiteAttributionHop`).
     const startedUrl = asString(start.authorizeUrl);
-    const authorizeUrl = startedUrl ? withWebSignInSurface(startedUrl, "cli") : startedUrl;
+    const authorizeUrl = startedUrl ? withSiteAttributionHop(withWebSignInSurface(startedUrl, "cli")) : startedUrl;
     const expiresAt = asString(start.expiresAt);
     if (!sessionId || !authorizeUrl) {
       throw new CliExecutionError(`${BRAND.NAME} account login did not start.`, { start });
@@ -49171,10 +49262,15 @@ async function followShellToExit(
   // A read can end inside a screen code; its start waits for the next read
   // so the pipe never gets half a code the stripper could not match.
   let heldCode = "";
-  const writeText = (data: string, last: boolean): void => {
+  let pipeClosed = false;
+  const onOutputError = (error: NodeJS.ErrnoException) => {
+    if (error.code !== "EPIPE" && error.code !== "ERR_STREAM_DESTROYED") throw error;
+    pipeClosed = true;
+  };
+  const writeText = async (data: string, last: boolean): Promise<void> => {
     if (!options.text) return;
     if (process.stdout.isTTY) {
-      if (data) process.stdout.write(data);
+      if (data) await writeProcessOutput(process.stdout, data);
       return;
     }
     let text = `${heldCode}${data}`;
@@ -49184,19 +49280,19 @@ async function followShellToExit(
       heldCode = text.slice(partial.index);
       text = text.slice(0, partial.index);
     }
-    if (text) process.stdout.write(stripAnsiWithOptions(text, { preserveCarriageReturns: true }));
+    if (text) await writeProcessOutput(process.stdout, stripAnsiWithOptions(text, { preserveCarriageReturns: true }));
   };
   const readMore = async (last = false): Promise<JsonObject | null> => {
     const read = await call("terminal", "read", { terminalId, ...(since !== undefined ? { since } : {}) });
     if (!isRecord(read)) {
-      if (last) writeText("", true);
+      if (last) await writeText("", true);
       return null;
     }
     const data = typeof read.data === "string" ? read.data : "";
     // To a pipe (an agent reading it), without the screen codes a terminal
     // adds (Windows' console sends a title, clear screen and mode switches
     // around the first line of output).
-    if (data || last) writeText(data, last);
+    if (data || last) await writeText(data, last);
     if (data) {
       output = `${output}${data}`.slice(-FOLLOW_SHELL_MAX_OUTPUT_CHARS);
       lastOutputAt = Date.now();
@@ -49204,43 +49300,50 @@ async function followShellToExit(
     if (typeof read.nextSince === "number") since = read.nextSince;
     return read;
   };
-  let quietNoticeSent = false;
-  for (;;) {
-    const read = await readMore();
-    // A brain older than the read's status falls back to the terminal list.
-    const state = read && typeof read.status === "string"
-      ? read
-      : await call("terminal", "list", { limit: 200 }).then((listed) => (Array.isArray(listed)
-        ? listed.find((entry) => isRecord(entry) && entry.terminalId === terminalId)
-        : null));
-    if (!isRecord(state) || state.status !== "running") {
-      // One last read: output written just before the end.
-      await readMore(true);
-      const exitCode = isRecord(state) && typeof state.exitCode === "number" ? state.exitCode : null;
-      return {
-        ...created,
-        terminalId,
-        status: isRecord(state) ? state.status ?? null : "missing",
-        exitCode,
-        ...(options.text ? {} : { output }),
-      };
+  process.stdout.on("error", onOutputError);
+  try {
+    let quietNoticeSent = false;
+    for (;;) {
+      const read = await readMore();
+      if (pipeClosed || process.stdout.destroyed) return { terminalId, detached: true, exitCode: 0 };
+      // A brain older than the read's status falls back to the terminal list.
+      const state = read && typeof read.status === "string"
+        ? read
+        : await call("terminal", "list", { limit: 200 }).then((listed) => (Array.isArray(listed)
+          ? listed.find((entry) => isRecord(entry) && entry.terminalId === terminalId)
+          : null));
+      if (!isRecord(state) || state.status !== "running") {
+        // One last read: output written just before the end.
+        await readMore(true);
+        if (pipeClosed || process.stdout.destroyed) return { terminalId, detached: true, exitCode: 0 };
+        const exitCode = isRecord(state) && typeof state.exitCode === "number" ? state.exitCode : null;
+        return {
+          ...created,
+          terminalId,
+          status: isRecord(state) ? state.status ?? null : "missing",
+          exitCode,
+          ...(options.text ? {} : { output }),
+        };
+      }
+      const quietMs = Date.now() - lastOutputAt;
+      if (quietMs >= FOLLOW_SHELL_QUIET_LIMIT_MS) {
+        throw new CliToolError(
+          `The command printed nothing for ${Math.round(FOLLOW_SHELL_QUIET_LIMIT_MS / 60_000)} minutes and still runs, so ${BRAND.NAME} stopped waiting for it. `
+            + `It can wait for input (a pager or a prompt). ${readAndStop}`,
+          { terminalId, ...(ptyId ? { ptyId } : {}), status: "running" },
+        );
+      }
+      if (!quietNoticeSent && quietMs >= FOLLOW_SHELL_QUIET_NOTICE_MS) {
+        quietNoticeSent = true;
+        process.stderr.write(
+          `\n· the command printed nothing for ${Math.round(FOLLOW_SHELL_QUIET_NOTICE_MS / 60_000)} minutes and still runs. `
+            + `It can wait for input (a pager or a prompt). ${readAndStop}\n`,
+        );
+      }
+      await new Promise((resolve) => setTimeout(resolve, FOLLOW_SHELL_POLL_MS));
     }
-    const quietMs = Date.now() - lastOutputAt;
-    if (quietMs >= FOLLOW_SHELL_QUIET_LIMIT_MS) {
-      throw new CliToolError(
-        `The command printed nothing for ${Math.round(FOLLOW_SHELL_QUIET_LIMIT_MS / 60_000)} minutes and still runs, so ${BRAND.NAME} stopped waiting for it. `
-          + `It can wait for input (a pager or a prompt). ${readAndStop}`,
-        { terminalId, ...(ptyId ? { ptyId } : {}), status: "running" },
-      );
-    }
-    if (!quietNoticeSent && quietMs >= FOLLOW_SHELL_QUIET_NOTICE_MS) {
-      quietNoticeSent = true;
-      process.stderr.write(
-        `\n· the command printed nothing for ${Math.round(FOLLOW_SHELL_QUIET_NOTICE_MS / 60_000)} minutes and still runs. `
-          + `It can wait for input (a pager or a prompt). ${readAndStop}\n`,
-      );
-    }
-    await new Promise((resolve) => setTimeout(resolve, FOLLOW_SHELL_POLL_MS));
+  } finally {
+    process.stdout.off("error", onOutputError);
   }
 }
 
@@ -49408,7 +49511,7 @@ async function executePlan(
     for (const step of plan.steps) {
       if (step.skipWhen?.(values)) continue;
       try {
-        await step.prepare?.(values);
+        if (await step.prepare?.(values) === "skip") continue;
         const resolvedParams =
           typeof step.params === "function" ? step.params(values) : step.params;
         const params = step.injectProjectRootIntoArgs
@@ -49475,6 +49578,8 @@ async function executePlan(
             );
           }
           if (plan.proofFiling) {
+            const details = error instanceof CliToolError && isRecord(error.details) ? error.details : null;
+            const duplicate = details?.code === PROOF_DUPLICATE_CODE ? details : null;
             // Every way a filing command can fail says "failed" in one line,
             // whether the runtime refused the path, the roots, or the caller
             // root. A caller that only greps stderr must not have to know
@@ -49486,6 +49591,7 @@ async function executePlan(
             // tail of the output alone reads as a failure.
             throw new CliToolError(failure, {
               ok: false,
+              ...(duplicate ? { code: duplicate.code, cite: duplicate.cite, existingArtifactId: duplicate.existingArtifactId } : {}),
               command: plan.proofFiling.command,
               step: step.key,
               error: failure,
@@ -51053,6 +51159,7 @@ async function runParsedCli(
         exitCode: 0,
       };
     }
+    if (plan.followShell && isRecord(result) && result.detached === true) return { output: "", exitCode: 0 };
     if (plan.rawOutput && !isMachineFanOutResult(result)) {
       const streams = plan.rawOutput(result);
       if (streams.stderr) process.stderr.write(streams.stderr);
@@ -51305,11 +51412,15 @@ async function main(): Promise<void> {
     if (error instanceof CliToolError) {
       const rawArgs = process.argv.slice(2);
       const textMode = wantsTextErrorOutput(rawArgs);
+      const duplicateCite = textMode && isRecord(error.details) && error.details.code === PROOF_DUPLICATE_CODE
+        ? asString(error.details.cite) : null;
+      if (duplicateCite) await writeProcessOutput(process.stdout, `cite: ${duplicateCite}\n`);
+      const diagnostic = duplicateCite ? error.message.replace(`\ncite: ${duplicateCite}`, "") : error.message;
       // Mac Desktop errors arrive as `MAC_DESKTOP_*: sentence`; the code is the
       // hint table's key, not something a reader needs to see twice.
       await writeProcessOutput(
         process.stderr,
-        `daex: ${error.message.replace(/^MAC_DESKTOP_[A-Z0-9_]+:\s*/, "")}\n`,
+        `daex: ${diagnostic.replace(/^MAC_DESKTOP_[A-Z0-9_]+:\s*/, "")}\n`,
       );
       const iosHint = iosSimulatorErrorHint(
         error.message,
@@ -51327,7 +51438,7 @@ async function main(): Promise<void> {
       if (machineHint) await writeProcessOutput(process.stderr, `${machineHint}\n`);
       const systemHint = await otherSystemRefusalHint(error.message, refusedOnOtherMachine ? String((error.details as JsonObject).machine) : null);
       if (systemHint) await writeProcessOutput(process.stderr, `${systemHint}\n`);
-      if (error.details !== undefined) {
+      if (error.details !== undefined && !duplicateCite) {
         if (error.detailsOnStdout || !textMode) {
           // Even if a command explicitly writes structured details to stdout under `--text`,
           // keep internal brain stack frames (`function:line`) out of text output.

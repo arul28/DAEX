@@ -426,6 +426,86 @@ export type CloudLaneLaunchMethod =
   | "queueMessage"
   | "completeClient";
 
+/** Stand-in path prefix for attachments held on this device until Send (`heldChatAttachments.ts`). */
+export const HELD_ATTACHMENT_PATH_PREFIX = "ade-held:";
+
+/** Plain message shown when a device-held attachment's bytes are no longer available. */
+export function heldAttachmentGoneMessage(filePath: string): string {
+  const name = filePath.split(/[\\/]/).pop() || "a file";
+  return `"${name}" was kept on this device until you sent, and its file isn't here anymore. Remove it and attach it again.`;
+}
+
+/** Known MIME types for cloud launch attachment uploads, by lowercase file extension. */
+export const CLOUD_LAUNCH_CONTENT_TYPES: Readonly<Record<string, string>> = {
+  ".png": "image/png",
+  ".jpg": "image/jpeg",
+  ".jpeg": "image/jpeg",
+  ".gif": "image/gif",
+  ".webp": "image/webp",
+  ".heic": "image/heic",
+  ".pdf": "application/pdf",
+  ".txt": "text/plain",
+  ".md": "text/markdown",
+  ".json": "application/json",
+  ".csv": "text/csv",
+};
+
+/**
+ * Where a cloud launch attachment's bytes come from, keyed by `attachment.path`
+ * on `CloudLaneLaunchCallRequest`:
+ * - `bytes`: held on this device (`ade-held:`) or pasted in this window.
+ * - `local`: a real file on THIS computer's disk (even if the draft staged a
+ *   copy on another machine).
+ * - `remote`: the exact remote machine that holds this file (even when the tab
+ *   itself is local on this computer).
+ */
+export type CloudLaneLaunchAttachmentSource =
+  | { kind: "bytes"; data: string; filename: string; mimeType?: string | null }
+  | { kind: "local"; sourcePath: string; filename?: string }
+  | { kind: "remote"; targetId: string; projectId: string; rootPath: string };
+
+/** Validates wire-supplied per-attachment source hints into a null-prototype map. */
+export function parseCloudLaneLaunchAttachmentSources(
+  raw: unknown,
+): Record<string, CloudLaneLaunchAttachmentSource> | null {
+  if (!isPlainRecord(raw)) return null;
+  const parsed = Object.create(null) as Record<string, CloudLaneLaunchAttachmentSource>;
+  let count = 0;
+  for (const [key, value] of Object.entries(raw)) {
+    if (!key || !isPlainRecord(value)) continue;
+    if (value.kind === "bytes" && typeof value.data === "string" && typeof value.filename === "string") {
+      parsed[key] = {
+        kind: "bytes",
+        data: value.data,
+        filename: value.filename,
+        ...(typeof value.mimeType === "string" ? { mimeType: value.mimeType } : {}),
+      };
+      count += 1;
+    } else if (value.kind === "local" && typeof value.sourcePath === "string" && value.sourcePath.trim()) {
+      parsed[key] = {
+        kind: "local",
+        sourcePath: value.sourcePath,
+        ...(typeof value.filename === "string" ? { filename: value.filename } : {}),
+      };
+      count += 1;
+    } else if (
+      value.kind === "remote"
+      && typeof value.targetId === "string" && value.targetId.trim()
+      && typeof value.projectId === "string" && value.projectId.trim()
+      && typeof value.rootPath === "string" && value.rootPath.trim()
+    ) {
+      parsed[key] = {
+        kind: "remote",
+        targetId: value.targetId,
+        projectId: value.projectId,
+        rootPath: value.rootPath,
+      };
+      count += 1;
+    }
+  }
+  return count > 0 ? parsed : null;
+}
+
 export type CloudLaneLaunchCallRequest = {
   method: CloudLaneLaunchMethod;
   args?: unknown;
@@ -443,6 +523,8 @@ export type CloudLaneLaunchCallRequest = {
      */
     remote?: { targetId: string; projectId: string; rootPath?: string } | null;
   } | null;
+  /** Per-attachment source hints for `start` and `queueMessage`, keyed by `attachment.path`. */
+  attachmentSources?: Record<string, CloudLaneLaunchAttachmentSource> | null;
 };
 
 /**

@@ -10198,21 +10198,13 @@ describe("ptyService", () => {
           chatSessionId: "chat-signal-windows-stubborn",
           signal: "SIGTERM",
         });
-        expect(mockPty.kill).toHaveBeenCalledWith("SIGTERM");
-        expect(mocks.execFile).toHaveBeenCalledWith(
-          "taskkill.exe",
-          ["/PID", "12345", "/T"],
-          expect.objectContaining({ windowsHide: true }),
-          expect.any(Function),
-        );
-
-        await vi.advanceTimersByTimeAsync(1_500);
         expect(mocks.execFile).toHaveBeenCalledWith(
           "taskkill.exe",
           ["/PID", "12345", "/T", "/F"],
           expect.objectContaining({ windowsHide: true }),
           expect.any(Function),
         );
+        expect(mockPty.kill).toHaveBeenCalledWith("SIGTERM");
         expect(mocks.spawnSync).not.toHaveBeenCalled();
       } finally {
         setPlatform(originalPlatform);

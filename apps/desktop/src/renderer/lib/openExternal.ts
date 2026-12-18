@@ -6,6 +6,7 @@ import { isMacRuntimeTarget } from "./platform";
 import { resolveLinkOpenTarget, type LinkOpenModifiers } from "./linkOpenTarget";
 import { holdBrowserLinkOpen } from "./pendingBrowserLinkOpens";
 import { issueRefFromUrl } from "../../shared/issueRefs";
+import { looksLikeAdeDeeplink } from "../../shared/deeplinks";
 import { openIssueRef } from "./issueNavigation";
 
 export const ADE_OPEN_BUILT_IN_BROWSER_EVENT = "ade:open-built-in-browser";
@@ -340,6 +341,13 @@ export function openLinkFromUi(
   // ADE's browser, so the web page is always one modifier away.
   const isMac = isMacRuntimeTarget();
   const modPressed = isMac ? Boolean(modifiers?.metaKey) : Boolean(modifiers?.ctrlKey);
+  // A DAEX link (`daex://…`, `https://ade-app.dev/open?…`) opens in DAEX, not
+  // on the web page that would only hand it back. Mod+Click still opens it
+  // in a browser.
+  if (!modPressed && looksLikeAdeDeeplink(normalized)) {
+    openAdeDeeplink(normalized);
+    return;
+  }
   if (!modPressed && !modifiers?.shiftKey) {
     const issueRef = issueRefFromUrl(normalized);
     if (issueRef && openIssueRef({ ref: issueRef, source: "chat-link", pin: context?.runtimePin ?? null })) return;

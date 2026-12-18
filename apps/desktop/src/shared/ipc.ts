@@ -651,6 +651,23 @@ export const IPC = {
   agentChatCodexListVoices: "ade.agentChat.codex.listVoices",
   agentChatCodexRealtimeStop: "ade.agentChat.codex.realtime.stop",
   agentChatCodexRealtimeState: "ade.agentChat.codex.realtime.state",
+  agentChatGeminiVoiceStart: "ade.agentChat.gemini.voice.start",
+  agentChatGeminiVoiceTool: "ade.agentChat.gemini.voice.tool",
+  agentChatGeminiVoiceSync: "ade.agentChat.gemini.voice.sync",
+  agentChatGeminiVoiceStop: "ade.agentChat.gemini.voice.stop",
+  // Desktop-main DAEX Voice service (`daexVoiceMainService.ts`): plan status,
+  // ephemeral WebRTC token minting, BYO Gemini key, voice sample preview, usage
+  // reporting, and OS sleep/lock auto-hangup broadcast.
+  voiceStatus: "ade.voice.status",
+  voiceSaveByoKey: "ade.voice.saveByoKey",
+  voiceRemoveByoKey: "ade.voice.removeByoKey",
+  voiceVerifyByoKey: "ade.voice.verifyByoKey",
+  voiceMintSession: "ade.voice.mintSession",
+  voiceExchangeWebRtcSdp: "ade.voice.exchangeWebRtcSdp",
+  voiceRevokeToken: "ade.voice.revokeToken",
+  voiceReportUsage: "ade.voice.reportUsage",
+  voiceSample: "ade.voice.sample",
+  voiceSystemSuspend: "ade.voice.systemSuspend",
   agentChatCodexResetMemory: "ade.agentChat.codex.memory.reset",
   agentChatCodexTerminateBackgroundTerminal: "ade.agentChat.codex.backgroundTerminals.terminate",
   // Scenes — agent-authored HTML rendered in a sandboxed frame. `prepare` mints
@@ -1020,6 +1037,11 @@ export const IPC = {
   filesListTreeChildren: "ade.files.listTreeChildren",
   filesRefreshGitDecorations: "ade.files.refreshGitDecorations",
   filesOpenExternalPath: "ade.files.openExternalPath",
+  filesBeginLocalSave: "ade.files.beginLocalSave",
+  filesWriteLocalSaveChunk: "ade.files.writeLocalSaveChunk",
+  filesFinishLocalSave: "ade.files.finishLocalSave",
+  filesAbortLocalSave: "ade.files.abortLocalSave",
+  filesRevealLocalPath: "ade.files.revealLocalPath",
   filesReadFile: "ade.files.readFile",
   filesReadFileRange: "ade.files.readFileRange",
   filesReadHarnessArtifact: "ade.files.readHarnessArtifact",
@@ -1298,6 +1320,7 @@ export const IPC = {
   accountStartDeviceLogin: "ade.account.startDeviceLogin",
   accountPollDeviceLogin: "ade.account.pollDeviceLogin",
   accountCancelDeviceLogin: "ade.account.cancelDeviceLogin",
+  accountPromoOffer: "ade.account.promoOffer",
   accountSignOut: "ade.account.signOut",
   /** Deletes the signed-in ADE account (`POST /account/delete`), then signs out. Account level: no pin. */
   accountDelete: "ade.account.delete",
@@ -1346,6 +1369,10 @@ export const IPC = {
   cloudCreateProgress: "cloud:createProgress",
   cloudCancelCreate: "ade.cloud.cancelCreate",
   cloudStatusChanged: "cloud:statusChanged",
+  /** Native out-of-chat approval cards (terminal CLI and DAEX MCP). */
+  cloudListExternalApprovals: "ade.cloud.externalApprovals.list",
+  cloudRespondExternalApproval: "ade.cloud.externalApprovals.respond",
+  cloudExternalApprovalsChanged: "cloud:externalApprovalsChanged",
   /**
    * ADE Cloud lane launches: one call for every `chatLaunch` method, answered
    * by this app while it owns the launch (`cloudLaneLaunchService.ts`), and

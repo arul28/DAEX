@@ -166,6 +166,10 @@ struct LiveStageMenuButton<Panel: View>: View {
   let symbolName: String
   /// Drawn with a warning ring (Control is on).
   var alert = false
+  /// Small red dot on the top-trailing edge (recording or unseen error).
+  var badge = false
+  /// Initial vertical resting fraction (0 top, 1 bottom) before the user moves it.
+  var defaultY: CGFloat = 0.12
   /// The drawn picture's shape and its gap to the stage, to find the empty
   /// space beside it.
   var pictureAspect: CGFloat? = nil
@@ -192,9 +196,9 @@ struct LiveStageMenuButton<Panel: View>: View {
     LiveStageButtonSpot.besidePicture(container: container, insets: insets, aspect: pictureAspect, gap: pictureGap)
   }
 
-  /// Beside a picture it starts on the left of it; over one, top right.
+  /// Beside a picture it starts on the left of it; over one, trailing at `defaultY`.
   private var spot: LiveStageButtonSpot {
-    stored ?? LiveStageButtonSpot(trailing: beside == nil)
+    stored ?? LiveStageButtonSpot(trailing: beside == nil, y: defaultY)
   }
 
   /// The menu opens away from the picture when the button rests beside it,
@@ -217,8 +221,8 @@ struct LiveStageMenuButton<Panel: View>: View {
           .accessibilityHidden(true)
         panel()
           .frame(
-            maxWidth: max(0, min(300, container.width - insets.leading - insets.trailing - 24)),
-            maxHeight: max(180, container.height - insets.top - insets.bottom - 24)
+            maxWidth: max(0, min(300, container.width - insets.leading - insets.trailing - 16)),
+            maxHeight: max(180, container.height - insets.top - insets.bottom - 20)
           )
           .onGeometryChange(for: CGSize.self) { $0.size } action: { panelSize = $0 }
           .position(panelCenter(button: center))
@@ -251,6 +255,15 @@ struct LiveStageMenuButton<Panel: View>: View {
       .overlay {
         Circle()
           .strokeBorder(alert ? ADEColor.warning : Color.white.opacity(0.25), lineWidth: alert ? 2 : 1)
+      }
+      .overlay(alignment: .topTrailing) {
+        if badge {
+          Circle()
+            .fill(ADEColor.danger)
+            .frame(width: 9, height: 9)
+            .overlay(Circle().strokeBorder(Color.black.opacity(0.65), lineWidth: 1.5))
+            .offset(x: -2, y: 2)
+        }
       }
       .shadow(color: .black.opacity(0.35), radius: 8, y: 3)
       .scaleEffect(dragging ? 1.12 : 1)
@@ -612,11 +625,14 @@ struct LiveStageHintChip: View {
       .font(.caption.weight(.semibold))
       .foregroundStyle(.white)
       .multilineTextAlignment(.center)
+      .lineLimit(2)
+      .truncationMode(.tail)
       .padding(.horizontal, 14)
-      .padding(.vertical, 8)
-      .background(Color(white: 0.16).opacity(0.92), in: Capsule())
+      .padding(.vertical, 7)
+      .background(Color(white: 0.14).opacity(0.94), in: Capsule())
       .overlay(Capsule().strokeBorder(Color.white.opacity(0.14), lineWidth: 1))
-      .padding(.horizontal, padded ? 24 : 0)
+      .frame(maxWidth: 280)
+      .padding(.horizontal, padded ? 16 : 0)
       .transition(.opacity)
       .allowsHitTesting(false)
   }

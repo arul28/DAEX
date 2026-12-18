@@ -629,7 +629,7 @@ export const MarkdownBlock = React.memo(function MarkdownBlock({
           runnable={runnableCode && !sceneLive && !bubble && !thought}
         />
       ) : workspacePath ? (
-        <WorkspacePathLink code neutral={neu} copyText={text.trim()} onOpen={() => openWorkspacePath(workspacePath)}>
+        <WorkspacePathLink code neutral={neu} copyText={text.trim()} workspacePath={workspacePath} onOpen={() => openWorkspacePath(workspacePath)}>
           {children}
         </WorkspacePathLink>
       ) : (
@@ -682,7 +682,7 @@ export const MarkdownBlock = React.memo(function MarkdownBlock({
       const workspacePath = resolveWorkspacePathFromHref(href);
       if (workspacePath) {
         return (
-          <WorkspacePathLink code={false} neutral={neu} copyText={workspacePath.path} onOpen={() => openWorkspacePath(workspacePath)}>
+          <WorkspacePathLink code={false} neutral={neu} copyText={workspacePath.path} workspacePath={workspacePath} onOpen={() => openWorkspacePath(workspacePath)}>
             {children}
           </WorkspacePathLink>
         );

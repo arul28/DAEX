@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Banner } from "../../ui/notice";
-import { ArrowSquareOut, Copy, File as FileIcon, FilePlus, FolderPlus, Path, PencilSimple, TextT, Trash } from "@phosphor-icons/react";
+import { ArrowSquareOut, Copy, CopySimple, DownloadSimple, File as FileIcon, FilePlus, FolderPlus, Path, PencilSimple, TextT, Trash } from "@phosphor-icons/react";
 import type { FileChangeEvent, FileContent, FilesWorkspace } from "../../../../shared/types";
 import type { OpenProjectBinding } from "../../../../shared/types/core";
 import { localProjectBindingForRoot, useAppStore, useRootAppStore } from "../../../state/appStore";
@@ -15,6 +15,11 @@ import {
   setRemoteDirtyEditorCountForScope,
 } from "../../../lib/dirtyWorkspaceBuffers";
 import { ContextMenu, type ContextMenuItem } from "./ContextMenu";
+import { openCopyToResourceDialog } from "./copyToResourceStore";
+import {
+  formatTransferSourceLabel,
+  runWorkspaceDownload,
+} from "./fileTransfer";
 import {
   defaultFilesWorkspaceId,
   filesProjectSessionKey,
@@ -76,6 +81,7 @@ import {
   clearPendingFilesOpenRequest,
   subscribeFilesOpenInTools,
   takePendingFilesOpenRequest,
+  useFilesOpenProjectScopeKey,
   type FilesOpenRequest,
 } from "./filesOpenRequests";
 import { LaneMachineMarker } from "../../terminals/LaneMachineMarker";
@@ -133,6 +139,8 @@ export type FilesNavigationOpenRequest = {
   /** Null when the request carries a `searchQuery` instead of a file. */
   path: string | null;
   laneId: string | null;
+  /** Exact workspace id when resolved to an external or specific workspace without a laneId. */
+  workspaceId?: string | null;
   nonce: string;
   line?: number;
   column?: number;
@@ -145,6 +153,8 @@ export type FilesNavigationOpenRequest = {
    * addressed to that machine rather than rebinding the whole window.
    */
   pin?: OpenProjectBinding | null;
+  /** Prefer the primary/project-root workspace when `laneId` is absent. */
+  preferPrimary?: boolean;
   /** Open the search panel with this query instead of a file (ambiguous name). */
   searchQuery?: string;
 };
@@ -262,6 +272,7 @@ function FilesWorkbenchOnCopy({
   // A pin that names the tab's own copy is not "another machine": the state
   // below stays null for it, and every call still names the tab's copy.
   const boundBindingKey = boundProjectBinding.key;
+  const surfaceProjectScopeKey = useFilesOpenProjectScopeKey();
   const [machinePin, setMachinePin] = useState<OpenProjectBinding | null>(
     () => otherCopyPin(seedPin, boundBindingKey),
   );
@@ -994,6 +1005,16 @@ function FilesWorkbenchOnCopy({
     // A file open waits for its own workspace to be selected. Following the
     // selected lane now would move away from it and strand the open.
     if (pendingWorkspaceOpenRef.current) return;
+    // Likewise, an explicit navigation request with a machine pin is about to
+    // resolve against that machine's roster — do not reset the pin back to local.
+    if (
+      navigationOpenRequest
+      && navigationOpenRequest.pin
+      && appliedNavigationPinRef.current === navigationOpenRequest.nonce
+      && workspacesListedCacheKey !== projectCacheKey
+    ) {
+      return;
+    }
     // The selected lane is a lane on the tab's machine. While Files reads
     // another machine, that id must not be matched against its roster (a lane
     // id can exist on both); go back to the tab's machine for it instead.
@@ -1295,7 +1316,7 @@ function FilesWorkbenchOnCopy({
       setSelectedNodePath(path);
       setEmbeddedSurface("editor");
       if (opts.line && opts.line > 0) {
-        setPendingReveal(path, { line: opts.line, column: opts.column }, workspaceId);
+        setPendingReveal(path, { line: opts.line, column: opts.column }, workspaceId, surfaceProjectScopeKey);
       }
       try {
         // The viewer reads the same LRU through useFileContent, so a cached
@@ -1337,7 +1358,7 @@ function FilesWorkbenchOnCopy({
         setError(formatFilesError(err));
       }
     },
-    [files, workspace, workspaceId, applyGroups, recentSessionKey, revalidateOpenedFile],
+    [files, workspace, workspaceId, applyGroups, recentSessionKey, revalidateOpenedFile, surfaceProjectScopeKey],
   );
 
   const handleActivateTab = useCallback(
@@ -1396,14 +1417,24 @@ function FilesWorkbenchOnCopy({
    */
   const resolveOpenTargetWorkspace = useCallback((
     laneId: string | null,
-    options?: { allowFallback?: boolean },
+    options?: { workspaceId?: string | null; allowFallback?: boolean; preferPrimary?: boolean },
   ): { kind: "ready"; workspace: FilesWorkspace } | { kind: "wait" } | { kind: "unknown" } => {
+    if (options?.workspaceId) {
+      const exact = workspaces.find((candidate) => candidate.id === options.workspaceId);
+      if (exact) return { kind: "ready", workspace: exact };
+      if (workspacesListedCacheKey !== projectCacheKey) return { kind: "wait" };
+    }
     if (laneId) {
       const owned = workspaces.find((candidate) => candidate.laneId === laneId);
       if (owned) return { kind: "ready", workspace: owned };
       return workspacesListedCacheKey === projectCacheKey ? { kind: "unknown" } : { kind: "wait" };
     }
     if (options?.allowFallback === false) return { kind: "unknown" };
+    if (options?.preferPrimary) {
+      const primary = workspaces.find((candidate) => candidate.kind === "primary");
+      if (primary) return { kind: "ready", workspace: primary };
+      if (workspacesListedCacheKey !== projectCacheKey) return { kind: "wait" };
+    }
     const fallback = workspace
       ?? workspaces.find((candidate) => candidate.id === defaultFilesWorkspaceId(workspaces, globalLaneId))
       ?? workspaces[0];
@@ -1451,12 +1482,16 @@ function FilesWorkbenchOnCopy({
 
   useEffect(() => {
     if (!active || !navigationOpenRequest?.searchQuery || !workspacesLoaded) return;
+    if ((otherCopyPin(navigationOpenRequest.pin, boundBindingKey)?.key ?? null) !== (machinePin?.key ?? null)) return;
     const key = `navigation-search:${navigationOpenRequest.nonce}:${navigationOpenRequest.searchQuery}`;
     if (handledOpenKeysRef.current.has(key)) return;
-    // The search runs against ONE workspace, so it has to be the lane the click
+    // The search runs against ONE workspace, so it has to be the lane/workspace the click
     // came from. Without this the query ran against whichever lane the Files tab
     // happened to be showing and found nothing.
-    const resolved = resolveOpenTargetWorkspace(navigationOpenRequest.laneId, { allowFallback: false });
+    const resolved = resolveOpenTargetWorkspace(navigationOpenRequest.laneId, {
+      workspaceId: navigationOpenRequest.workspaceId,
+      allowFallback: false,
+    });
     if (resolved.kind === "wait") return;
     markOpenRequestHandled(key);
     if (resolved.kind === "ready") setWorkspaceId(resolved.workspace.id);
@@ -1465,17 +1500,20 @@ function FilesWorkbenchOnCopy({
     // typed themselves.
     setSearchQuery(navigationOpenRequest.searchQuery);
     setOverlay({ kind: "search" });
-  }, [active, markOpenRequestHandled, navigationOpenRequest, resolveOpenTargetWorkspace, workspacesLoaded]);
+  }, [active, boundBindingKey, machinePin?.key, markOpenRequestHandled, navigationOpenRequest, resolveOpenTargetWorkspace, workspacesLoaded]);
 
   useEffect(() => {
     if (!active || !navigationOpenRequest?.path || navigationOpenRequest.searchQuery || !workspacesLoaded) return;
     // Still on the previous machine's roster; the pin effect above re-runs this
     // once the switch has landed.
     if ((otherCopyPin(navigationOpenRequest.pin, boundBindingKey)?.key ?? null) !== (machinePin?.key ?? null)) return;
-    const key = `navigation:${navigationOpenRequest.nonce}:${navigationOpenRequest.laneId ?? ""}:${navigationOpenRequest.path}:${navigationOpenRequest.line ?? ""}:${navigationOpenRequest.column ?? ""}`;
+    const key = `navigation:${navigationOpenRequest.nonce}:${navigationOpenRequest.workspaceId ?? ""}:${navigationOpenRequest.laneId ?? ""}:${navigationOpenRequest.path}:${navigationOpenRequest.line ?? ""}:${navigationOpenRequest.column ?? ""}`;
     if (handledOpenKeysRef.current.has(key)) return;
 
-    const resolved = resolveOpenTargetWorkspace(navigationOpenRequest.laneId);
+    const resolved = resolveOpenTargetWorkspace(navigationOpenRequest.laneId, {
+      workspaceId: navigationOpenRequest.workspaceId,
+      preferPrimary: navigationOpenRequest.preferPrimary,
+    });
     if (resolved.kind === "wait") return;
     if (resolved.kind === "unknown") {
       markOpenRequestHandled(key);
@@ -1516,20 +1554,33 @@ function FilesWorkbenchOnCopy({
   // mount listens; the routed Files tab is reached by navigation instead.
   useEffect(() => {
     if (!embedded) return undefined;
+    const surfaceScopeKey = boundBindingKey?.trim() || boundProjectRootPath?.trim() || null;
+    const matchesSurface = (request: FilesOpenRequest): boolean => {
+      const targetScope = request.projectScopeKey?.trim() || null;
+      if (targetScope && surfaceScopeKey && targetScope !== surfaceScopeKey) return false;
+      const requestPinKey = otherCopyPin(request.pin, boundBindingKey)?.key ?? null;
+      return requestPinKey === (machinePin?.key ?? null);
+    };
     const apply = (request: FilesOpenRequest) => {
-      // This mount owns the request now; drop the channel's hold so a later
-      // mount cannot drain it again and re-open the file unprompted.
-      clearPendingFilesOpenRequest();
+      if (!matchesSurface(request)) return;
+      // This mount owns the request now; drop ONLY this nonce from the channel
+      // hold so another project's pending open is never cleared by a parked pane.
+      clearPendingFilesOpenRequest(request.nonce);
       setPendingToolsOpen(request);
     };
-    const queued = takePendingFilesOpenRequest();
+    const queued = takePendingFilesOpenRequest(matchesSurface);
     if (queued) apply(queued);
     return subscribeFilesOpenInTools(apply);
-  }, [embedded]);
+  }, [boundBindingKey, boundProjectRootPath, embedded, machinePin]);
 
   useEffect(() => {
     if (!embedded || !pendingToolsOpen || !workspacesLoaded) return;
     const request = pendingToolsOpen;
+    // Only consume a request aimed at the machine this embedded pane reads.
+    const requestPinKey = otherCopyPin(request.pin, boundBindingKey)?.key ?? null;
+    if (requestPinKey !== (machinePin?.key ?? null)) {
+      return;
+    }
     const resolved = resolveOpenTargetWorkspace(request.laneId);
     if (resolved.kind === "wait") return;
     if (resolved.kind === "unknown") {
@@ -1553,7 +1604,9 @@ function FilesWorkbenchOnCopy({
       column: request.column,
     });
   }, [
+    boundBindingKey,
     embedded,
+    machinePin,
     pendingToolsOpen,
     resolveOpenTargetWorkspace,
     workspacesLoaded,
@@ -1765,17 +1818,60 @@ function FilesWorkbenchOnCopy({
   const dirForNode = (menu: FilesExplorerContextMenuEvent): string =>
     menu.nodeType === "directory" ? menu.nodePath : menu.nodePath.includes("/") ? menu.nodePath.slice(0, menu.nodePath.lastIndexOf("/")) : "";
 
+  const downloadTreeNode = useCallback(
+    async (nodePath: string, nodeType: "file" | "directory", name: string) => {
+      if (!workspaceId) return;
+      await runWorkspaceDownload({
+        files,
+        workspaceId,
+        path: nodePath,
+        isDirectory: nodeType === "directory",
+        fileName: name,
+      });
+    },
+    [files, workspaceId],
+  );
+
   const treeMenuItems = useMemo<ContextMenuItem[]>(() => {
     if (!treeMenu) return [];
     const path = treeMenu.nodePath;
     const baseDir = dirForNode(treeMenu);
     const fullPath = joinDisplayPath(rootPath, path);
     const name = path.split("/").filter(Boolean).pop() ?? path;
+    const isDir = treeMenu.nodeType === "directory";
+    const sourceLabel = [
+      currentMachineChip?.machineName ?? null,
+      workspace?.name ?? null,
+    ].filter(Boolean).join(" · ") || formatTransferSourceLabel(projectBinding, workspace?.name);
     const items: ContextMenuItem[] = [];
     if (treeMenu.nodeType === "file") {
       items.push({ type: "item", label: "Open", icon: <FileIcon size={14} />, onClick: () => void openFile(path, { preview: false }) });
       items.push({ type: "separator" });
     }
+    items.push({
+      type: "item",
+      label: isDir ? "Download as zip…" : "Download…",
+      icon: <DownloadSimple size={14} />,
+      onClick: () => void downloadTreeNode(path, treeMenu.nodeType, name),
+      disabled: !workspaceId,
+    });
+    items.push({
+      type: "item",
+      label: isDir ? "Copy folder to…" : "Copy to…",
+      icon: <CopySimple size={14} />,
+      onClick: () => {
+        if (!workspaceId) return;
+        openCopyToResourceDialog({
+          sourcePin: files.pin,
+          sourceWorkspaceId: workspaceId,
+          sourcePath: path,
+          isDirectory: isDir,
+          sourceLabel,
+        });
+      },
+      disabled: !workspaceId,
+    });
+    items.push({ type: "separator" });
     items.push({ type: "item", label: "New file…", icon: <FilePlus size={14} />, onClick: () => setOverlay({ kind: "create", create: "file", baseDir }) });
     items.push({ type: "item", label: "New folder…", icon: <FolderPlus size={14} />, onClick: () => setOverlay({ kind: "create", create: "directory", baseDir }) });
     items.push({ type: "separator" });
@@ -1793,7 +1889,7 @@ function FilesWorkbenchOnCopy({
       disabled: !canRevealInFinder,
     });
     return items;
-  }, [treeMenu, openFile, deletePath, rootPath, canRevealInFinder, revealPin]);
+  }, [treeMenu, openFile, deletePath, rootPath, canRevealInFinder, revealPin, downloadTreeNode, workspaceId, files.pin, currentMachineChip?.machineName, projectBinding, workspace?.name]);
 
   const createInWorkspace = useCallback(
     async (kind: "file" | "directory", baseDir: string, name: string) => {

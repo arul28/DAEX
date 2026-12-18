@@ -13,6 +13,7 @@ import {
   readJsonOrNull,
 } from "../expo/expoProjectDetect";
 import { appleWorkspacePath } from "./appleWorkspace";
+import { isPathInside } from "../shared/pathCompare";
 import { resolveExpoCliScript } from "../expo/expoMetroService";
 
 const MAX_DYNAMIC_CONFIG_BYTES = 256 * 1024;
@@ -96,6 +97,18 @@ async function hasNodeModules(appRoot: string): Promise<boolean> {
   let dir = path.resolve(appRoot);
   for (let depth = 0; depth < 5; depth += 1) {
     if (await isDir(path.join(dir, "node_modules"))) return true;
+    const parent = path.dirname(dir);
+    if (parent === dir) break;
+    dir = parent;
+  }
+  return false;
+}
+
+async function hasInstalledPackage(appRoot: string, packageName: string): Promise<boolean> {
+  const parts = packageName.split("/");
+  let dir = path.resolve(appRoot);
+  for (let depth = 0; depth < 5; depth += 1) {
+    if (await isDir(path.join(dir, "node_modules", ...parts))) return true;
     const parent = path.dirname(dir);
     if (parent === dir) break;
     dir = parent;
@@ -233,9 +246,31 @@ async function collectFiles(
 
 type XcodeSource = "project" | "xcodegen" | "package";
 
+async function detectSharedXcodeScheme(containerPath: string): Promise<string | null> {
+  const schemesDir = path.join(containerPath, "xcshareddata", "xcschemes");
+  const entries = await listSubEntries(schemesDir);
+  const schemes = entries
+    .filter((item) => item.isFile() && item.name.endsWith(".xcscheme"))
+    .map((item) => item.name.slice(0, -".xcscheme".length).trim())
+    .filter(Boolean)
+    .sort((a, b) => a.localeCompare(b));
+  if (schemes.length === 1) return schemes[0]!;
+  if (schemes.length > 1) {
+    const baseName = path.basename(containerPath).replace(/\.(?:xcodeproj|xcworkspace)$/, "");
+    const exact = schemes.find((name) => name === baseName);
+    if (exact) return exact;
+  }
+  return null;
+}
+
 /** Native build runners cd to the selected folder. Retain the folder that
  * actually owns the container/spec, including an app's nested ios directory. */
-async function detectXcodeSource(dir: string): Promise<{ kind: XcodeSource; root: string } | null> {
+async function detectXcodeSource(dir: string): Promise<{
+  kind: XcodeSource;
+  root: string;
+  projectPath?: string;
+  scheme?: string | null;
+} | null> {
   const entries = await listSubEntries(dir);
   const folders = [{ root: dir, entries }];
   if (entries.some((item) => item.name === "ios" && item.isDirectory())) {
@@ -243,8 +278,33 @@ async function detectXcodeSource(dir: string): Promise<{ kind: XcodeSource; root
     folders.push({ root, entries: await listSubEntries(root) });
   }
   for (const folder of folders) {
-    if (folder.entries.some((item) => item.isDirectory() && /\.(?:xcodeproj|xcworkspace)$/.test(item.name))) {
-      return { kind: "project", root: folder.root };
+    const containers = folder.entries
+      .filter((item) => item.isDirectory() && /\.(?:xcodeproj|xcworkspace)$/.test(item.name))
+      .sort((a, b) => {
+        const aWs = a.name.endsWith(".xcworkspace") ? 0 : 1;
+        const bWs = b.name.endsWith(".xcworkspace") ? 0 : 1;
+        return aWs - bWs || a.name.localeCompare(b.name);
+      });
+    if (containers.length > 0) {
+      const primary = containers[0]!;
+      const projectPath = path.join(folder.root, primary.name);
+      let scheme = await detectSharedXcodeScheme(projectPath);
+      if (!scheme && primary.name.endsWith(".xcworkspace")) {
+        // CocoaPods and similar workspaces often keep shared schemes in the sibling .xcodeproj.
+        const wsBase = primary.name.slice(0, -".xcworkspace".length);
+        const siblingProjects = containers
+          .filter((item) => item.name.endsWith(".xcodeproj"))
+          .sort((a, b) => {
+            const aMatch = a.name.slice(0, -".xcodeproj".length) === wsBase ? 0 : 1;
+            const bMatch = b.name.slice(0, -".xcodeproj".length) === wsBase ? 0 : 1;
+            return aMatch - bMatch || a.name.localeCompare(b.name);
+          });
+        for (const sibling of siblingProjects) {
+          scheme = await detectSharedXcodeScheme(path.join(folder.root, sibling.name));
+          if (scheme) break;
+        }
+      }
+      return { kind: "project", root: folder.root, projectPath, scheme };
     }
   }
   for (const folder of folders) {
@@ -530,10 +590,49 @@ async function classifySingleAppDir(
 
   let minXcodeVersion: string | null = null;
   let hasXCTestTarget = false;
-  const jsTestRunners = ["jest", "vitest"].filter((runner) =>
-    runner in allDeps || (runner === "jest" && "jest-expo" in allDeps)
-    || Object.values(pkg?.scripts ?? {}).some((script) =>
-      typeof script === "string" && script.split(/\s+/).includes(runner)));
+  const jsTestRunners: string[] = [];
+  const modulesPresentForTests = await hasNodeModules(dir);
+  const scriptMentions = (runner: string) =>
+    Object.values(pkg?.scripts ?? {}).some((script) =>
+      typeof script === "string" && script.split(/\s+/).includes(runner));
+  const jestDeclared = "jest" in allDeps || "jest-expo" in allDeps;
+  const jestMentioned = jestDeclared || scriptMentions("jest");
+  if (jestMentioned) {
+    const needsReactTestRenderer = expoDetection.isExpo || "react-native" in allDeps;
+    const installHint = expoDetection.isExpo
+      ? "`npx expo install jest-expo jest react-test-renderer -- --save-dev`"
+      : "`npm install --save-dev jest react-test-renderer`";
+    if (modulesPresentForTests) {
+      const [hasJest, hasRtr] = await Promise.all([
+        hasInstalledPackage(dir, "jest"),
+        needsReactTestRenderer ? hasInstalledPackage(dir, "react-test-renderer") : Promise.resolve(true),
+      ]);
+      if (hasJest && hasRtr) {
+        jsTestRunners.push("jest");
+      } else {
+        const missing = [!hasJest ? "jest" : null, !hasRtr ? "react-test-renderer" : null].filter(Boolean);
+        reasons.push(
+          `Jest test dependencies (${missing.join(", ")}) are missing from node_modules; install with ${installHint} before running \`npm test\`.`,
+        );
+      }
+    } else {
+      const hasRtrDeclared = !needsReactTestRenderer || "react-test-renderer" in allDeps;
+      if (jestDeclared && hasRtrDeclared) {
+        jsTestRunners.push("jest");
+      } else {
+        const missing = [!jestDeclared ? "jest" : null, !hasRtrDeclared ? "react-test-renderer" : null].filter(Boolean);
+        reasons.push(
+          `Jest test dependencies (${missing.join(", ")}) are not installed; install with ${installHint} before running \`npm test\`.`,
+        );
+      }
+    }
+  }
+  const vitestDeclared = "vitest" in allDeps;
+  if (vitestDeclared || scriptMentions("vitest")) {
+    if (modulesPresentForTests ? await hasInstalledPackage(dir, "vitest") : vitestDeclared) {
+      jsTestRunners.push("vitest");
+    }
+  }
 
   for await (const { filePath, text } of readAppleFiles(appleFiles)) {
     const base = path.basename(filePath);
@@ -668,11 +767,22 @@ async function classifySingleAppDir(
   // The same check `expo preview` makes before it says deps_missing (Expo's own CLI is installed).
   const dependenciesInstalled = expoDetection.isExpo ? resolveExpoCliScript(dir) !== null : undefined;
 
+  const appRoot = stack === "swiftui-xcode" && xcodeSource ? xcodeSource.root : dir;
+  let xcodeProjectPath: string | null = null;
+  if (xcodeSource?.projectPath && isPathInside(xcodeSource.projectPath, appRoot)) {
+    const rel = path.relative(appRoot, xcodeSource.projectPath).split(path.sep).join("/");
+    if (rel && !rel.startsWith("..") && !path.isAbsolute(rel)) {
+      xcodeProjectPath = rel;
+    }
+  }
+
   return {
-    root: stack === "swiftui-xcode" && xcodeSource ? xcodeSource.root : dir,
+    root: appRoot,
     stack,
     ...(dependenciesInstalled !== undefined ? { dependenciesInstalled } : {}),
     xcodeSource: xcodeSource?.kind ?? null,
+    ...(xcodeProjectPath ? { xcodeProjectPath } : {}),
+    ...(xcodeSource?.scheme ? { xcodeScheme: xcodeSource.scheme } : {}),
     hasXCTestTarget,
     jsTestRunners,
     bundleIdentifier,

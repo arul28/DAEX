@@ -142,6 +142,11 @@ final class DeviceActions: ObservableObject {
   private var fallbackBundleId: () -> String? = { nil }
   /// Runs after each action, so the viewer's status follows at once.
   private var onDone: () async -> Void = {}
+  /// Tracks whether the last rotate request asked for landscape, so a
+  /// simulator whose framebuffer stayed portrait can still toggle back to portrait.
+  private var lastRequestedLandscape = false
+  private var lastRotatedDeviceId: String?
+  private var lastObservedPictureWide: Bool?
 
   init(platform: DevicePlatform) {
     self.platform = platform
@@ -161,6 +166,9 @@ final class DeviceActions: ObservableObject {
     self.deviceUdid = deviceUdid
     self.fallbackBundleId = fallbackBundleId
     self.onDone = onDone
+    lastRequestedLandscape = false
+    lastRotatedDeviceId = nil
+    lastObservedPictureWide = nil
   }
 
   func isRunning(_ operation: Operation) -> Bool { running.contains(operation) }
@@ -259,11 +267,35 @@ final class DeviceActions: ObservableObject {
   /// turn is `LiveStageTurns`.
   func rotate(pictureIsWide: Bool) {
     perform(.rotate) { [self] in
-      let next = pictureIsWide ? "portrait" : (platform == .apple ? "landscape-left" : "landscape")
+      let currentDeviceId = nonEmptyTrimmed(deviceUdid())
+      if currentDeviceId != lastRotatedDeviceId {
+        lastRotatedDeviceId = currentDeviceId
+        lastRequestedLandscape = false
+        lastObservedPictureWide = pictureIsWide
+      } else if let prevWide = lastObservedPictureWide, prevWide != pictureIsWide {
+        // The device rotated externally (on the host or via app transition);
+        // resync toggle state to observed orientation.
+        lastRequestedLandscape = pictureIsWide
+        lastObservedPictureWide = pictureIsWide
+      } else {
+        lastObservedPictureWide = pictureIsWide
+      }
+      let currentlyLandscape = pictureIsWide || lastRequestedLandscape
+      let wantsLandscape = !currentlyLandscape
+      let next = wantsLandscape ? (platform == .apple ? "landscape-left" : "landscape") : "portrait"
       let answer = try await invoke("rotate", scoped(["orientation": next])) as? [String: Any]
-      // An app that keeps its own orientation: the host says so in `detail`.
       if answer?["applied"] as? Bool == false {
-        flash(nonEmptyTrimmed(answer?["detail"] as? String) ?? "This app does not rotate.", warning: true)
+        let reason = answer?["reason"] as? String
+        if reason == "APPLE_ROTATE_NOT_ADOPTED" {
+          // The hardware rotated even though the foreground screen stayed on
+          // its own axis; remember it so a second tap restores portrait cleanly.
+          lastRequestedLandscape = wantsLandscape
+          flash(wantsLandscape ? "This app stays portrait." : "Returned to portrait.", warning: wantsLandscape)
+        } else {
+          flash("This app does not rotate.", warning: true)
+        }
+      } else {
+        lastRequestedLandscape = wantsLandscape
       }
     }
   }
@@ -344,7 +376,9 @@ final class DeviceActions: ObservableObject {
   }
 
   func sentence(for error: Error) -> String {
-    platform == .apple ? SyncUserFacingError.message(for: error) : androidErrorSentence(error)
+    platform == .apple
+      ? appleSanitizedErrorMessage(SyncUserFacingError.message(for: error))
+      : androidErrorSentence(error)
   }
 
   private func flash(_ text: String, warning: Bool = false) {

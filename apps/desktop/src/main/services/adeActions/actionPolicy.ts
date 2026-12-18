@@ -331,6 +331,10 @@ export const ADE_ACTION_CTO_ONLY: Partial<Record<AdeActionDomain, CtoOnlyRule>> 
       "startCodexRealtime",
       "stopCodexRealtime",
       "getCodexRealtimeState",
+      "startGeminiVoice",
+      "executeGeminiVoiceTool",
+      "syncGeminiVoiceState",
+      "stopGeminiVoice",
     ],
   },
   // ── Domain-coverage decisions (deliberately NOT added here) ──
@@ -481,8 +485,8 @@ export const ADE_ACTION_USER_ONLY: Partial<Record<AdeActionDomain, readonly stri
   // (`clear_caches` is not here: an agent may ask, and the action asks the person with a card.)
   // Moving a kept ADE Cloud lane to this machine brings its branch and every chat here and
   // then forgets the lane on ADE Cloud: the person's call, as a batch move of chats is.
-  // Answering an agent's size request is the person's: an agent never answers its own card.
-  cloud: [...CLOUD_SIGN_IN_WRITES, "invite_redeem", "kept_lane_move", "tier_request_answer"],
+  // Answering an agent's size request or out-of-chat approval card is the person's: an agent never answers its own card.
+  cloud: [...CLOUD_SIGN_IN_WRITES, "invite_redeem", "kept_lane_move", "tier_request_answer", "pending_approvals", "respond_approval"],
   // An agent asking to move a chat or batch must not approve its own request.
   // Only a person's client hosts an MCP App, so only it may pass an app's call on.
   chat: [
@@ -502,6 +506,15 @@ export const ADE_ACTION_USER_ONLY: Partial<Record<AdeActionDomain, readonly stri
     // that set one would speak for them. Phone and web send it through the
     // sync command `chat.reactToMessage`, which this list does not gate.
     "reactToMessage",
+    // Voice sessions control the person's microphone and paid voice tokens;
+    // no agent (including a Scout/CTO) may start, tool-drive, sync, or stop them.
+    "startCodexRealtime",
+    "stopCodexRealtime",
+    "getCodexRealtimeState",
+    "startGeminiVoice",
+    "executeGeminiVoiceTool",
+    "syncGeminiVoiceState",
+    "stopGeminiVoice",
   ],
   // Granting an outside AI app this computer is the person's call. `ade mcp`
   // in their own terminal reaches the same service through `remoteMcp.call`.
@@ -581,6 +594,7 @@ export const ADE_ACTION_MACHINE_SCOPED = {
   cloud: [
     "access", "status", "list", "hours", "limits", "sleep", "wake", "health", "referral", "invite_redeem", "phone_provider", "cloud_sign_in_status", "saved_chat_machine", ...CLOUD_SIGN_IN_WRITES,
     "lanes", "lane_show", "lane_git", "lane_keep", "saved_chats_list", "saved_chats_read", "sessions_list", "session_read", "backups_list", "snapshots_list", "jobs_list", "project_overview",
+    "pending_approvals", "respond_approval",
   ],
   account_vault: ["get", "set", "remove", "list", "sync", "setWhere"],
   // The account's settings (the MCP servers, presets, notifications), from a
@@ -796,6 +810,7 @@ export const BOTS_CALL_PERSON_ONLY_METHODS = [
   "tidyMemory", "testEventTrigger",
   // How far a scout may go on the person's own screen.
   "setScreenControl",
+  "reviewScreenControl",
   // A scout's cards and its chat's lifetime are the person's: no agent answers or deletes for them.
   "chat.approve", "chat.respondToInput", "chat.dismissPendingInput", "chat.archive", "chat.unarchive", "chat.delete",
   // A new scout's first message is the person's own words: no agent sends it as them.
@@ -1204,6 +1219,10 @@ export const ADE_ACTION_ALLOWLIST: Partial<Record<AdeActionDomain, readonly stri
     "startCodexRealtime",
     "stopCodexRealtime",
     "getCodexRealtimeState",
+    "startGeminiVoice",
+    "executeGeminiVoiceTool",
+    "syncGeminiVoiceState",
+    "stopGeminiVoice",
     "getCodexGoal",
     "resetCodexMemory",
     "terminateCodexBackgroundTerminal",
@@ -1579,7 +1598,7 @@ export const ADE_ACTION_ALLOWLIST: Partial<Record<AdeActionDomain, readonly stri
     "lane_launch", "lane_launch_status", "lane_launch_cancel",
     // An agent asks the person for a tier change: a card in its chat; it changes nothing.
     // The person's client answers it on the chat's machine (user-only, above), and the agent is told.
-    "tier_request", "tier_request_answer",
+    "tier_request", "tier_request_answer", "pending_approvals", "respond_approval",
     // An agent's Index search on ADE Cloud Free: a Sponsored card in its chat; it installs nothing.
     "recommend",
     // Clear a cloud computer's caches: the person from the dashboard; an agent asks the person with a card.
@@ -1927,6 +1946,10 @@ export const ADE_ACTION_ALLOWLIST: Partial<Record<AdeActionDomain, readonly stri
     "drag",
     "move",
     "wait",
+    "watch",
+    "watches",
+    "unwatch",
+    "settle",
     "screenshot",
     "startRecording",
     "stopRecording",
@@ -1943,12 +1966,13 @@ export const ADE_ACTION_ALLOWLIST: Partial<Record<AdeActionDomain, readonly stri
     "useSharedDesktop",
   ],
   // The person's own screen, for a Scout on the same computer. The RPC server
-  // stamps the Scout's chat, and the service refuses everyone else.
+  // stamps the Scout's chat, and the service refuses everyone else. Human
+  // allow/cancel decisions go strictly through person-only `bots.reviewScreenControl`.
   copilot: ["getStatus", "start", "stop", "look", "annotate", "clear", "input", "do"],
   // ONE pair of lists, in `shared/types/androidEmulator.ts`, as for iOS. The
   // user-only half is allowlisted for viewing clients and CTO-only above.
   android_emulator: [...ANDROID_AGENT_ACTIONS, ...ANDROID_USER_ONLY_ACTIONS],
-  app_control: ["getStatus", "claim", "launch", "launchInTerminal", "connect", "stop", "focusWindow", "minimizeWindow", "screenshot", "getSnapshot", "inspectPoint", "selectPoint", "click", "typeText", "scroll", "dispatchKey", "listTargets", "attachToTarget", "readTerminal", "writeTerminal", "signalTerminal", "listDrivers", "observe", "agentClick", "agentHover", "agentFill", "agentClear", "agentType", "agentPress", "agentScroll", "agentWait", "getTrace", "windows", "switchWindow", "startRecording", "stopRecording", "getRecordingStatus", "captureProof", "getLatestFrame"],
+  app_control: ["getStatus", "claim", "launch", "launchInTerminal", "connect", "stop", "focusWindow", "minimizeWindow", "screenshot", "getSnapshot", "inspectPoint", "selectPoint", "click", "typeText", "scroll", "dispatchKey", "listTargets", "attachToTarget", "readTerminal", "writeTerminal", "signalTerminal", "listDrivers", "observe", "agentClick", "agentHover", "agentFill", "agentClear", "agentType", "agentPress", "agentScroll", "agentWait", "settle", "getTrace", "windows", "switchWindow", "startRecording", "stopRecording", "getRecordingStatus", "captureProof", "getLatestFrame"],
   // `acknowledgeRemoteRequest` is not a `BuiltInBrowserService` method: it is
   // served by the runtime daemon itself, so a desktop that took a forwarded
   // `ade browser open` can tell the machine that asked. Absent on a desktop's

@@ -1,3 +1,4 @@
+import { createRequire } from "node:module";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
@@ -80,6 +81,13 @@ const {
   resolveIngestProvenance,
 } = await import("./adeRpcServer");
 const { createAdeCaptureRegistry } = await import("./services/proof/adeCaptureRegistry");
+const {
+  createProofFingerprintJudge,
+  hashFile,
+  ProofDuplicateError,
+} = await import("../../desktop/src/main/services/computerUse/proofFingerprint");
+const { createSimRecordingService } = await import("../../desktop/src/main/services/ios/recording/simRecordingService");
+const { createMacDesktopRecording } = await import("../../desktop/src/main/services/macDesktop/macDesktopRecording");
 
 let projectRoot = "";
 const createdRoots: string[] = [];
@@ -155,6 +163,48 @@ describe("explicit proof capture", () => {
     });
     return handler;
   }
+
+  it("inherits only spawned chat proof across lanes, without inheriting deletion rights", async () => {
+    const { DatabaseSync } = createRequire(import.meta.url)("node:sqlite") as typeof import("node:sqlite");
+    const db = new DatabaseSync(":memory:");
+    try {
+      db.exec(`create table session_spawn_lineage(session_id primary key, orchestration_parent_session_id, spawn_kind);
+        insert into session_spawn_lineage values ('child','chat-1','subagent'), ('stale','child','subagent'),
+          ('peer','chat-1','peer'), ('other','unrelated','subagent');`);
+      const fixture = createRuntime();
+      fixture.runtime.db.all = (sql: string, args: string[]) => db.prepare(sql).all(...args);
+      // The leaf predates the index. Another chat has since been detached.
+      fixture.runtime.sessionService.listMissingSpawnLineageSessionIds = () => ["leaf"];
+      fixture.runtime.sessionService.upsertSpawnLineage = (entries: Array<{ sessionId: string; orchestrationParentSessionId: string; spawnKind: string }>) => {
+        for (const entry of entries) db.prepare("insert or replace into session_spawn_lineage values (?, ?, ?)")
+          .run(entry.sessionId, entry.orchestrationParentSessionId, entry.spawnKind);
+      };
+      fixture.runtime.agentChatService = { readSpawnLineage: (ids: string[]) => ids.map((sessionId) => ({
+        sessionId, spawnKind: "subagent", isHidden: false,
+        orchestrationParentSessionId: sessionId === "stale" ? null : sessionId === "leaf" ? "child" : "chat-1",
+      })) };
+      const broker = fixture.runtime.computerUseArtifactBrokerService;
+      const item = { id: "shot", laneId: "lane-2", links: [{ ownerKind: "chat_session", ownerId: "leaf" }] };
+      broker.listArtifacts = () => [item];
+      broker.linkArtifactsToPullRequest = () => [item];
+      const handler = await handlerFor(fixture);
+      const list = (ownerId: string, ownerKind = "chat_session") =>
+        callTool(handler, "list_computer_use_artifacts", { ownerKind, ownerId });
+      expect((await list("leaf")).structuredContent.artifacts).toEqual([item]);
+      expect((await list("stale")).isError).toBe(true);
+      expect((await list("peer")).isError).toBe(true);
+      expect((await list("other")).isError).toBe(true);
+      expect((await list("lane-2", "lane")).isError).toBe(true);
+      const publish = await callTool(handler, "link_computer_use_artifacts_to_pr", {
+        artifactIds: ["shot"], prUrl: "https://github.com/example/repo/pull/1",
+      });
+      expect(publish.structuredContent.artifacts).toEqual([item]);
+      const remove = await callTool(handler, "delete_computer_use_artifacts", { artifactIds: ["shot"] });
+      expect(remove.error.message).toMatch(/not owned/i);
+    } finally {
+      db.close();
+    }
+  });
 
   it("files no proof-drawer record for a bare screenshot_environment call", async () => {
     const fixture = createRuntime();
@@ -832,5 +882,289 @@ describe("resolveIngestProvenance", () => {
     expect(kept.provenance).toMatchObject({ source: "ade-capture", capturedSha256: [sha256Of(still)] });
     expect((await resolveIngestProvenance(registry, [{ kind: "screenshot", path: still }], dir)).provenance)
       .toEqual({ source: "attached" });
+  });
+});
+
+describe("proof dedupe, scratch separation, and unfiled Apple recordings", () => {
+  async function laneHandler(fixture: ReturnType<typeof createRuntime>) {
+    const laneRoot = path.join(projectRoot, ".ade", "worktrees", "lane-7");
+    fs.mkdirSync(laneRoot, { recursive: true });
+    fixture.runtime.laneService.list = vi.fn(async () => [
+      { id: "lane-7", worktreePath: laneRoot, attachedRootPath: null },
+    ]);
+    const handler = createAdeRpcRequestHandler({ runtime: fixture.runtime, serverVersion: "test" });
+    await handler({
+      jsonrpc: "2.0",
+      id: 1,
+      method: "ade/initialize",
+      params: { identity: { callerId: "ade-cli:4242", role: "agent" } },
+    });
+    return { handler, laneRoot };
+  }
+
+  it("keeps apple/android screenshot --out scratch unless --caption or explicit proof: true is passed", async () => {
+    const fixture = createRuntime();
+    const { handler, laneRoot } = await laneHandler(fixture);
+    const shotPath = path.join(laneRoot, "shot.png");
+    const iosScreenshot = vi.fn(async (args: Record<string, unknown>) => {
+      fs.writeFileSync(shotPath, "ios-pixels");
+      return { filePath: shotPath, deviceUdid: "SIM-1", receivedProof: args.proof };
+    });
+    const androidScreenshot = vi.fn(async (args: Record<string, unknown>) => {
+      fs.writeFileSync(shotPath, "android-pixels");
+      return { path: shotPath, receivedProof: args.proof };
+    });
+    fixture.runtime.iosSimulatorService = { screenshot: iosScreenshot };
+    fixture.runtime.androidEmulatorService = { screenshot: androidScreenshot };
+
+    // --out without caption -> scratch (proof: false)
+    await callTool(handler, "run_ade_action", {
+      domain: "ios_simulator",
+      action: "screenshot",
+      args: { copyToCallerPath: shotPath },
+      callerRoot: laneRoot,
+    });
+    expect(iosScreenshot.mock.calls[0]?.[0]).toMatchObject({ proof: false });
+
+    // --out WITH caption -> files proof (does not force proof: false)
+    await callTool(handler, "run_ade_action", {
+      domain: "ios_simulator",
+      action: "screenshot",
+      args: { copyToCallerPath: shotPath, caption: "Checkout state" },
+      callerRoot: laneRoot,
+    });
+    expect(iosScreenshot.mock.calls[1]?.[0]?.proof).toBeUndefined();
+
+    // Android --out without caption -> scratch (proof: false)
+    await callTool(handler, "run_ade_action", {
+      domain: "android_emulator",
+      action: "screenshot",
+      args: { outPath: shotPath },
+      callerRoot: laneRoot,
+    });
+    expect(androidScreenshot.mock.calls[0]?.[0]).toMatchObject({ proof: false });
+
+    // Android --out WITH caption -> files proof
+    await callTool(handler, "run_ade_action", {
+      domain: "android_emulator",
+      action: "screenshot",
+      args: { outPath: shotPath, caption: "Login screen" },
+      callerRoot: laneRoot,
+    });
+    expect(androidScreenshot.mock.calls[1]?.[0]?.proof).toBeUndefined();
+  });
+
+  it("does not register already-auto-filed captures in captureRegistry and returns structured duplicate details", async () => {
+    const fixture = createRuntime();
+    const { handler, laneRoot } = await laneHandler(fixture);
+    const shotPath = path.join(laneRoot, "already-filed.png");
+    fixture.runtime.iosSimulatorService = {
+      screenshot: vi.fn(async () => {
+        fs.writeFileSync(shotPath, "filed-pixels");
+        return { filePath: shotPath, deviceUdid: "SIM-1", proofArtifactId: "artifact-existing" };
+      }),
+    };
+
+    await callTool(handler, "run_ade_action", {
+      domain: "ios_simulator",
+      action: "screenshot",
+      args: { caption: "Home" },
+      callerRoot: laneRoot,
+    });
+
+    fixture.runtime.computerUseArtifactBrokerService.listArtifacts = () => [{ id: "artifact-existing" }];
+    // Simulate broker duplicate refusal when proof attach runs on the already-filed file.
+    fixture.ingest.mockImplementationOnce(() => {
+      throw new ProofDuplicateError({
+        artifactId: "artifact-existing",
+        title: "Home",
+        createdAt: "2026-01-01T12:00:00.000Z",
+      });
+    });
+
+    const attach = await callTool(handler, "ingest_computer_use_artifacts", {
+      backendStyle: "manual",
+      backendName: "ade-cli",
+      toolName: "proof attach",
+      callerRoot: laneRoot,
+      inputs: [{ kind: "screenshot", title: "Home again", path: shotPath }],
+    });
+
+    // Must be classified as `attached` (not `ade-capture` with refuseDuplicates: false).
+    const [[request]] = fixture.ingest.mock.calls as unknown as Array<[{ provenance?: Record<string, unknown> }]>;
+    expect(request?.provenance).toEqual({ source: "attached" });
+    expect(attach.isError).toBe(true);
+    expect(attach.error).toMatchObject({
+      code: "PROOF_DUPLICATE",
+      existingArtifactId: "artifact-existing",
+      cite: "![Home](ade-proof://artifact-existing)",
+    });
+  });
+
+  it("allows attaching an unfiled Apple recording while still refusing a filed one", async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "ade-apple-rec-fp-"));
+    createdRoots.push(root);
+    const laneDir = path.join(root, ".ade", "artifacts", "apple-recordings", "lane-1");
+    fs.mkdirSync(laneDir, { recursive: true });
+
+    const unfiledPath = path.join(laneDir, "rec-unfiled.mp4");
+    const unfiledCopy = path.join(root, "unfiled-copy.mp4");
+    fs.writeFileSync(unfiledPath, "unfiled-recording-bytes");
+    fs.writeFileSync(unfiledCopy, "unfiled-recording-bytes");
+    fs.writeFileSync(
+      path.join(laneDir, "rec-unfiled.json"),
+      JSON.stringify({ id: "rec-unfiled", label: "Draft clip", proof: false, proofArtifactId: null }),
+    );
+
+    const filedPath = path.join(laneDir, "rec-filed.mp4");
+    const filedCopy = path.join(root, "filed-copy.mp4");
+    fs.writeFileSync(filedPath, "filed-recording-bytes");
+    fs.writeFileSync(filedCopy, "filed-recording-bytes");
+    fs.writeFileSync(
+      path.join(laneDir, "rec-filed.json"),
+      JSON.stringify({ id: "rec-filed", label: "Filed clip", proof: true, proofArtifactId: "art-rec-1", startedAt: "2026-01-01T12:00:00.000Z" }),
+    );
+
+    const judge = createProofFingerprintJudge({
+      db: { all: () => [], run: () => {} } as any,
+      projectId: "project-1",
+      resolveStoredFilePath: () => null,
+      projectRoot: root,
+    });
+    const policy = judge.policyFor([], { refuseDuplicates: true, flagOlderMedia: false, toolName: "proof attach" });
+
+    // Unfiled Apple recording (`proofArtifactId: null`) must NOT be falsely blocked.
+    const unfiledFp = await hashFile(unfiledCopy);
+    expect(() => judge.judgeInput({
+      storedFilePath: unfiledCopy,
+      fromCallerFile: true,
+      fingerprint: unfiledFp,
+      earlier: [],
+      policy,
+    })).not.toThrow();
+
+    // The fingerprint judge refuses reuse even without an authorized citation.
+    const filedFp = await hashFile(filedCopy);
+    let caught: unknown = null;
+    try {
+      judge.judgeInput({
+        storedFilePath: filedCopy,
+        fromCallerFile: true,
+        fingerprint: filedFp,
+        earlier: [],
+        policy,
+      });
+    } catch (error) {
+      caught = error;
+    }
+    expect(caught).toBeInstanceOf(ProofDuplicateError);
+    expect(caught).toMatchObject({
+      code: "PROOF_DUPLICATE",
+      existingArtifactId: "art-rec-1",
+      cite: null,
+    });
+  });
+
+  it("recovers uncollected auto-stopped recordings with true stopReason preserved across Apple and Mac Desktop", async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "ade-rec-uncollected-"));
+    createdRoots.push(root);
+
+    // 1. Apple: helperExited stats .raw.mp4, preserves stopReason: "helper-exited",
+    //    and lets a subsequent stop() collect it cleanly without losing the file.
+    let writtenRawPath = "";
+    const simService = createSimRecordingService({
+      projectRoot: root,
+      transport: {
+        send: vi.fn(async (msg: Record<string, unknown>) => {
+          if (msg.type === "record-start") {
+            writtenRawPath = String(msg.path);
+            fs.writeFileSync(writtenRawPath, "partial-raw-mp4-bytes");
+            return { ok: true };
+          }
+          return { ok: true };
+        }),
+      } as any,
+      artifactFiler: null,
+      demoEngines: { engines: () => [] },
+    });
+    const started = await simService.start({ laneId: "lane-1", udid: "SIM-1", chatSessionId: "chat-1" });
+    expect(writtenRawPath.endsWith(".raw.mp4")).toBe(true);
+    const exited = simService.helperExited();
+    expect(exited).toHaveLength(1);
+    expect(exited[0]).toMatchObject({
+      id: started.id,
+      path: writtenRawPath,
+      bytes: "partial-raw-mp4-bytes".length,
+      stopReason: "helper-exited",
+      proof: false,
+    });
+    // Collecting the auto-stopped recording via stop() returns it once with its true stopReason.
+    const collectedSim = await simService.stop({ laneId: "lane-1", chatSessionId: "chat-1" });
+    expect(collectedSim).toMatchObject({
+      id: started.id,
+      path: writtenRawPath,
+      stopReason: "helper-exited",
+    });
+    expect(await simService.stop({ laneId: "lane-1", chatSessionId: "chat-1" })).toBeNull();
+    simService.dispose();
+
+    // 2. Mac Desktop: interruptRecording preserves stopReason: "interrupted" (not "requested")
+    //    and lets a subsequent stopRecording() collect the finished recording instead of throwing.
+    let desktopRawPath = "";
+    const desktopRec = createMacDesktopRecording({
+      logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() } as any,
+      now: () => 1_700_000_000_000,
+      isDarwin: true,
+      emit: vi.fn(),
+      observations: {
+        artifactPath: (prefix: string, ext: string) => path.join(root, `${prefix}.${ext}`),
+        ingestProof: vi.fn(async () => ({ artifacts: [{ id: "art-desk-1" }], links: [] })),
+      } as any,
+      ensureProvider: async () => ({
+        startRecording: async (args: { filePath: string }) => {
+          desktopRawPath = args.filePath;
+          fs.writeFileSync(desktopRawPath, "desktop-raw-bytes");
+          return {};
+        },
+        stopRecording: async () => ({ filePath: desktopRawPath, durationMs: 2500, wallDurationMs: 2500, idleCutMs: 0 }),
+      }) as any,
+      activeProvider: () => null,
+      requireDisplay: () => {},
+      assertPermission: () => {},
+      recordingNotRunning: (laneId: string) => new Error(`not recording: ${laneId}`),
+      demoEngines: {
+        engines: () => [{
+          id: "ffmpeg",
+          canRead: () => true,
+          analyze: async () => ({
+            version: 1,
+            width: 1280,
+            height: 720,
+            durationSeconds: 2.5,
+            frames: [{ t: 0, changed: 1 }, { t: 2.5, changed: 0.2, box: [0.1, 0.1, 0.5, 0.5] }],
+          }),
+          render: async (req: { output: string }) => {
+            fs.writeFileSync(req.output, "rendered-demo-mp4");
+            return { bytes: "rendered-demo-mp4".length, durationSeconds: 2.5, frames: 75 };
+          },
+          contactSheet: async () => ({ path: "", width: 0, height: 0 }),
+        }],
+      } as any,
+      seatPlatform: "darwin",
+    });
+    await desktopRec.startRecording({ laneId: "lane-1", chatSessionId: "chat-1", caption: "Flow" });
+    desktopRec.interruptRecording("lane-1", "encoder exited");
+    // Collecting the interrupted recording returns it with stopReason: "interrupted" (never "requested").
+    const collectedDesktop = await desktopRec.stopRecording({ laneId: "lane-1", chatSessionId: "chat-1" });
+    expect(collectedDesktop).toMatchObject({
+      laneId: "lane-1",
+      running: false,
+      filePath: path.join(root, "mac-desktop-recording-lane-1.mp4"),
+      proofArtifactId: "art-desk-1",
+      stopReason: "interrupted",
+    });
+    // A second stop after collection properly reports not running.
+    await expect(desktopRec.stopRecording({ laneId: "lane-1", chatSessionId: "chat-1" })).rejects.toThrow("not recording");
+    desktopRec.clear();
   });
 });

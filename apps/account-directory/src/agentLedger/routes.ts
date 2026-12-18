@@ -53,7 +53,8 @@ import { refuseSignedOutMachine } from "../machineGrants";
  * Owner route (`POST /cloud/owner/ledger`, `CLOUD_OWNER_TOKEN` checked by `safety.ts`):
  * - `{ action: "set_account", email | userId, enabled?: boolean, note? }`
  * - `{ action: "list_accounts" }`
- * - `{ action: "pull", days?, since?, category?, status?, source?, severity?, provider?, os?, userId?, limit?, cursor? }`
+ * - `{ action: "resolve", keys?, entries?, before?, reopen?, note? }`
+ * - `{ action: "pull", includeResolved?, days?, since?, category?, status?, source?, severity?, provider?, os?, userId?, limit?, cursor? }`
  * - `{ action: "delete_account", userId }`
  */
 
@@ -80,7 +81,7 @@ function utcDay(ms: number): string {
   return new Date(ms).toISOString().slice(0, 10);
 }
 
-type ParsedEntry = Omit<AgentLedgerStoredEntry, "userId" | "machineKey">;
+type ParsedEntry = Omit<AgentLedgerStoredEntry, "userId" | "machineKey" | "resolvedAt" | "resolvedNote">;
 
 function parseEntry(value: unknown, now: number): ParsedEntry | null {
   if (!value || typeof value !== "object" || Array.isArray(value)) return null;
@@ -147,6 +148,8 @@ type StoredRow = {
   category: string;
   source: string;
   status: string;
+  resolved_at: number | null;
+  resolved_note: string | null;
   severity: string;
   surface: string;
   summary: string;
@@ -173,6 +176,8 @@ function rowToStoredEntry(row: StoredRow): AgentLedgerStoredEntry {
     sessionId: row.session_id,
     key: row.entry_key,
     machineKey: row.machine_key,
+    resolvedAt: row.resolved_at,
+    resolvedNote: row.resolved_note,
     category: isAgentLedgerCategory(row.category) ? row.category : "other",
     source: isAgentLedgerSource(row.source) ? row.source : "agent_friction",
     status: isAgentLedgerStatus(row.status) ? row.status : "open",
@@ -370,7 +375,12 @@ async function handleReportEntries(
         machine_key = coalesce(excluded.machine_key, agent_feedback_ledger.machine_key),
         category = excluded.category,
         source = excluded.source,
-        status = excluded.status,
+        status = case
+          when agent_feedback_ledger.resolved_at is not null then 'resolved'
+          when excluded.updated_at <= agent_feedback_ledger.reopened_at then 'open'
+          when agent_feedback_ledger.status = 'resolved' and excluded.updated_at = agent_feedback_ledger.updated_at then 'resolved'
+          else excluded.status
+        end,
         severity = excluded.severity,
         surface = excluded.surface,
         summary = excluded.summary,
@@ -603,6 +613,58 @@ async function ownerDeleteAccount(env: CloudEnv, body: Record<string, unknown>, 
   return json({ ok: true, userId, deleted, clearGeneration });
 }
 
+async function ownerResolveEntries(env: CloudEnv, body: Record<string, unknown>, now: number): Promise<Response> {
+  const { keys = [], entries = [], reopen = false, before } = body;
+  if (!Array.isArray(keys) || !Array.isArray(entries) || keys.length + entries.length > 100) {
+    return badRequest("Supply arrays with at most 100 keys and entries combined.");
+  }
+  if (typeof reopen !== "boolean") return badRequest("Invalid reopen flag.");
+
+  const selectors: string[] = [];
+  const binds: Array<string | number> = [];
+  // Bind lists as JSON so even 100 exact triples fit D1's parameter limit.
+  if (keys.length) {
+    const normalized = keys.map(key => typeof key === "string" ? normalizeAgentLedgerKey(key) : "");
+    if (normalized.some(key => !AGENT_LEDGER_KEY_PATTERN.test(key))) return badRequest("Invalid ledger key.");
+    selectors.push("entry_key in (select value from json_each(?))");
+    binds.push(JSON.stringify(normalized));
+  }
+  if (entries.length) {
+    const triples = [];
+    for (const entry of entries) {
+      const key = typeof entry?.key === "string" ? normalizeAgentLedgerKey(entry.key) : "";
+      if (!AGENT_LEDGER_KEY_PATTERN.test(key)
+        || typeof entry.userId !== "string" || !CLERK_USER_ID_PATTERN.test(entry.userId)
+        || typeof entry.sessionId !== "string" || !AGENT_LEDGER_SESSION_ID_PATTERN.test(entry.sessionId)) {
+        return badRequest("Invalid ledger entry selector.");
+      }
+      triples.push([entry.userId, entry.sessionId, key]);
+    }
+    selectors.push(`(user_id, session_id, entry_key) in (
+      select json_extract(value, '$[0]'), json_extract(value, '$[1]'), json_extract(value, '$[2]') from json_each(?)
+    )`);
+    binds.push(JSON.stringify(triples));
+  }
+
+  const where = selectors.length ? [`(${selectors.join(" or ")})`] : [];
+  if (before !== undefined) {
+    const cutoff = typeof before === "string" && /^\d{4}-\d{2}-\d{2}(T|$)/.test(before) ? Date.parse(before) : before;
+    if (typeof cutoff !== "number" || !Number.isSafeInteger(cutoff) || cutoff <= 0) return badRequest("Invalid before cutoff.");
+    where.push("updated_at < ?");
+    binds.push(cutoff);
+  }
+  if (!where.length) return badRequest("Specify keys, entries or before.");
+  if (reopen) where.push("status = 'resolved'");
+
+  // updated_at tracks reports for pagination and retention, independent of owner actions.
+  const status = reopen ? "open" : "resolved";
+  const result = await env.DB.prepare(`
+    update agent_feedback_ledger set status = ?, resolved_at = ?, reopened_at = ?, resolved_note = ?
+    where ${where.join(" and ")}
+  `).bind(status, reopen ? null : now, reopen ? now : null, reopen ? null : clippedText(body.note, AGENT_LEDGER_NOTE_MAX), ...binds).run();
+  return json({ ok: true, updated: result.meta.changes, status });
+}
+
 async function ownerPullEntries(env: CloudEnv, body: Record<string, unknown>, now: number): Promise<Response> {
   const where: string[] = [];
   const binds: Array<string | number> = [];
@@ -625,6 +687,8 @@ async function ownerPullEntries(env: CloudEnv, body: Record<string, unknown>, no
     if (!isAgentLedgerStatus(body.status)) return badRequest("Invalid status filter.");
     where.push("status = ?");
     binds.push(body.status);
+  } else if (body.includeResolved !== true) {
+    where.push("status <> 'resolved'");
   }
   if (body.source !== undefined) {
     if (!isAgentLedgerSource(body.source)) return badRequest("Invalid source filter.");
@@ -682,7 +746,7 @@ async function ownerPullEntries(env: CloudEnv, body: Record<string, unknown>, no
       surface, summary, wish, user_sentiment, command_or_error,
       hit_count, daex_version, channel, os, arch,
       provider, model, chat_mode, is_cloud, is_remote,
-      first_seen_at, updated_at
+      first_seen_at, updated_at, resolved_at, resolved_note
     from agent_feedback_ledger
     ${whereClause}
     order by updated_at desc, user_id desc, session_id desc, entry_key desc
@@ -705,6 +769,7 @@ export async function handleOwnerLedger(
   if (action === "list_accounts") return ownerListAccounts(env);
   if (action === "set_account") return ownerSetAccount(env, body, now);
   if (action === "delete_account") return ownerDeleteAccount(env, body, now);
+  if (action === "resolve") return ownerResolveEntries(env, body, now);
   if (action === "pull") return ownerPullEntries(env, body, now);
   return badRequest("Unknown ledger owner action.");
 }

@@ -187,7 +187,7 @@ describe("Droid SDK pool", () => {
     expect(forkMock).toHaveBeenCalledTimes(1);
     expect(forkMock).toHaveBeenCalledWith(
       expect.any(String),
-      [],
+      [`--ade-owner-pid=${process.pid}`],
       expect.objectContaining({
         env: expect.objectContaining({
           PATH: "/tmp/ade-cli/bin",

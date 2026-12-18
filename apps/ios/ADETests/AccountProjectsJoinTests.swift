@@ -220,6 +220,30 @@ final class AccountProjectsJoinTests: XCTestCase {
     XCTAssertEqual(plain.projectLocations["project_f"]?.map(\.project.id), ["project_2"])
   }
 
+  func testBackgroundMergeHidesFoldedCheckoutsByBothMachineIdentities() throws {
+    let stable = hubHiddenFolderKey(computerKey: "machine:one", projectId: "p1")
+    let legacy = hubHiddenFolderKey(computerKey: "account-two", projectId: "p2")
+    let input = HubCardBuild(
+      focusedRosters: [], states: [],
+      machines: [
+        fleetMachine("machine:one", [rosterProject("p1", folder: "work", origin: nil, sentId: nil)]),
+        fleetMachine("machine:two", [rosterProject("p2", folder: "work", origin: nil, sentId: nil)]),
+      ],
+      focusedKey: nil,
+      computers: [
+        "machine:one": HubBuildComputer(accountKey: "account-one", name: "First", reachable: true),
+        "machine:two": HubBuildComputer(accountKey: "account-two", name: "Second", reachable: true),
+      ],
+      governsHub: true, live: [], removed: [], merged: [:], display: [:], directory: [],
+      hidden: [stable, legacy], hasOwnComputer: true
+    )
+    let result = try XCTUnwrap(input.build())
+    XCTAssertEqual(result.hidden.count, 1)
+    XCTAssertEqual(result.hidden.first?.keys, [stable, legacy])
+    XCTAssertEqual(result.hidden.first?.computerKey, "account-one")
+    XCTAssertTrue(result.sections.isEmpty)
+  }
+
   func testOldAndNewBrainRowsDecode() throws {
     let old = #"{"projectId":"p","displayName":"ade","booted":false,"runningCount":0,"attentionCount":0,"lanes":[],"chats":[]}"#
     let new = #"{"projectId":"p","displayName":"ade","booted":false,"runningCount":0,"attentionCount":0,"lanes":[],"chats":[],"accountProjectId":"ap_1","githubRepoId":42}"#

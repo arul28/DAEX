@@ -572,7 +572,6 @@ html[data-motion="reduced"] .adecd-hero-plan[data-celebrate] { animation: none !
 .adecd-hours-notes li[data-tone="warn"] { color: #fcd34d; }
 .adecd-hours-notes li[data-tone="lamp"] { color: var(--adec-lamp); }
 
-
 .adecd-linkish {
   padding: 0;
   border: 0;
@@ -861,15 +860,9 @@ html[data-motion="reduced"] .adecd-hero-plan[data-celebrate] { animation: none !
 .adecd-invite-stats > div { padding: 10px 12px; }
 .adecd-invite-stats dt { font-size: 11px; color: var(--kit-text-3); }
 .adecd-invite-stats dd { margin: 2px 0 0; font-size: 17px; font-weight: 500; }
-.adecd-invite-friend { grid-column: 1 / -1; display: flex; flex-direction: column; gap: 4px; padding-top: 12px; border-top: 1px solid var(--kit-rule); }
-.adecd-invite-friend b { font-size: 12.5px; font-weight: 500; }
-.adecd-invite-friend small { font-size: 11.5px; color: var(--kit-text-3); }
 .adecd-invite-note { grid-column: 1 / -1; margin: 0; font-size: 12px; color: var(--kit-text-2); }
-.adecd-invite-enter { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 4px; }
-.adecd-invite-enter .kit-input { flex: 1 1 220px; min-width: 0; }
-.adecd-invite-error { flex-basis: 100%; font-size: 11.5px; color: var(--kit-crit); }
-/* The same box in Settings › Account. */
-.adecd-acct-invite { display: flex; flex-direction: column; align-items: stretch; gap: 4px; }
+.adecd-invite-promo { grid-column: 1 / -1; }
+.adecd-invite-promo:empty { display: none; }
 @container adecd (max-width: 700px) { .adecd-invite-body { grid-template-columns: 1fr; } }
 
 /* A row's ⋯ menu: beside its option (an option can't hold a button), over the row's last column. */

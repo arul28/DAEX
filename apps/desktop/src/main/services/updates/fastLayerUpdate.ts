@@ -201,6 +201,8 @@ export function captureLayerFailure(
     tags: {
       area: "auto_update",
       surface: surface === "desktop" ? "fast_layer_desktop" : "fast_layer_brain",
+      // Matches the health check-in's update_kind; ring and shell_version come from the scope.
+      update_kind: "layer_fast",
       platform,
       step,
       reason: tagReason,

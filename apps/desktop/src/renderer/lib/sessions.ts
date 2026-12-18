@@ -520,3 +520,17 @@ export function sessionActivityInstant(
 ): string {
   return session.lastActivityAt ?? session.settledAt ?? session.endedAt ?? session.startedAt;
 }
+
+/** Per-scope LRU cap for sessions hydrated on demand past the bounded list page. */
+export const MAX_HYDRATED_SESSIONS_PER_SCOPE = 24;
+
+/** Refresh or insert an entry at the tail of an LRU-bounded `Map`. */
+export function touchLruMapEntry<K, V>(map: Map<K, V>, key: K, value: V, maxSize: number): void {
+  map.delete(key);
+  map.set(key, value);
+  while (map.size > maxSize) {
+    const oldestKey = map.keys().next().value;
+    if (oldestKey === undefined) break;
+    map.delete(oldestKey);
+  }
+}
