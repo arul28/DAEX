@@ -38,7 +38,7 @@ import {
   type GravityAttribution,
   type GravityClick,
 } from "../../../desktop/src/shared/gravityAttribution";
-import { isMarketingAnalyticsEnabled } from "./marketingAnalyticsBrowser";
+import { isMarketingAnalyticsEnabled, isMarketingVisitorVerified, onMarketingVisitorVerified } from "./marketingAnalyticsBrowser";
 
 /** DAEX's advertiser pixel (Gravity Events Manager). Public: it can only record page views. */
 export const GRAVITY_PIXEL_ID = "04ab3f30-e2fd-4e3b-9106-c07e9762f27f";
@@ -61,7 +61,7 @@ declare global {
     gravity?: GravityQueue;
     GravityPixelObject?: string;
     GRAVITY_PIXEL_CONFIG?: Record<string, unknown>;
-    gravityPixel?: { getCAPIData?: () => GravityCapiData };
+    gravityPixel?: { getCAPIData?: () => GravityCapiData; track?: (eventType: string, metadata?: Record<string, unknown>) => void };
   }
   interface Navigator {
     globalPrivacyControl?: boolean;
@@ -259,11 +259,26 @@ function refreshFromPixel(nowMs: number): GravityAttribution | null {
  */
 const NO_PIXEL_PATH = /^\/(?:open|pair|invite|device|_og)(?:\/|$)/i;
 
+/**
+ * Pixel extras that are on unless turned off, and that this site neither needs nor describes in its
+ * privacy policy: hashing contact fields typed into forms (and `identify`), copying `window.dataLayer`
+ * and other ad tags' conversion calls, and Chrome's Topics interests. Page views, engagement events and the ad click are unaffected; sign-ups reach Gravity from the account
+ * server. The Pixel's browser fingerprint (`enableFingerprinting`) stays on, by the owner's choice, for
+ * better matching; the privacy policy describes it. Names from Gravity's docs ("Automatic events and capture") and gr-pix.js's own defaults.
+ */
+const PIXEL_EXTRAS_OFF = {
+  autoCaptureIdentity: false,
+  hashIdentityFields: false,
+  autoMirrorDataLayer: false,
+  autoMirrorTags: false,
+  enablePrivacySandbox: false,
+} as const;
+
 /** Loads the Pixel once, only while ad measurement is allowed and not on a link page. */
 export function loadGravityPixel(): void {
   if (!gravityMeasurementAllowed() || NO_PIXEL_PATH.test(window.location.pathname)) return;
   if (document.getElementById(PIXEL_SCRIPT_ID)) return;
-  window.GRAVITY_PIXEL_CONFIG = { ...(window.GRAVITY_PIXEL_CONFIG ?? {}), proxyEndpoint: PIXEL_PROXY_PATH };
+  window.GRAVITY_PIXEL_CONFIG = { ...(window.GRAVITY_PIXEL_CONFIG ?? {}), proxyEndpoint: PIXEL_PROXY_PATH, ...PIXEL_EXTRAS_OFF };
   // Gravity's own snippet, unminified: a queue stub first, so the `init` below waits for the async script.
   window.GravityPixelObject = "gravity";
   window.gravity =
@@ -278,6 +293,7 @@ export function loadGravityPixel(): void {
   script.id = PIXEL_SCRIPT_ID;
   script.async = true;
   script.src = PIXEL_SCRIPT_SRC;
+  script.addEventListener("load", flushDownloadsBeforePixel, { once: true });
   document.head.appendChild(script);
   window.gravity("init", GRAVITY_PIXEL_ID);
 }
@@ -329,4 +345,45 @@ export function refreshGravityAttributionSoon(): () => void {
     if (gravityMeasurementAllowed()) refreshFromPixel(Date.now());
   }, 4_000);
   return () => window.clearTimeout(id);
+}
+
+/**
+ * A click on a download button, as the Pixel's own `file_download` engagement event (the Pixel only
+ * finds one itself on a link that ends in a file name, and the site's are `/download/<platform>`).
+ * Like X's "Download", it waits for the site's check that the visitor is a person (clicks before it
+ * count once), and asks again whether ad measurement is allowed just before sending.
+ */
+let downloadWaiting = false;
+
+/** Download clicks made before the Pixel script has loaded, sent when it loads (a few at most). */
+const downloadsBeforePixel: string[] = [];
+
+function sendGravityDownload(cta: string): void {
+  if (!gravityMeasurementAllowed()) return;
+  const track = window.gravityPixel?.track;
+  if (!track) {
+    if (downloadsBeforePixel.length < 5) downloadsBeforePixel.push(cta);
+    return;
+  }
+  try {
+    track("file_download", { cta, file_name: cta });
+  } catch {
+    // The Pixel's own failure never breaks the click.
+  }
+}
+
+function flushDownloadsBeforePixel(): void {
+  for (const cta of downloadsBeforePixel.splice(0)) sendGravityDownload(cta);
+}
+
+export function trackGravityDownload(cta: string): void {
+  if (!gravityMeasurementAllowed()) return;
+  if (isMarketingVisitorVerified()) return sendGravityDownload(cta);
+  if (downloadWaiting) return;
+  downloadWaiting = true;
+  const off = onMarketingVisitorVerified(() => {
+    off();
+    downloadWaiting = false;
+    sendGravityDownload(cta);
+  });
 }
