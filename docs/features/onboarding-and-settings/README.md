@@ -566,9 +566,13 @@ with a still for reduce motion) or one picture of the app's real screens
 (1600x1120 by default) floating on a tilt. Up to three callouts (each one thing
 the feature does) land on the picture's edges, and a scout can peek over it.
 Never draw a screen: show the real feature, and use made-up data only inside
-it. A feature that is a number or lives outside the window draws a scene
-instead (`pages/whatsNewScenes.tsx`: before and after, an update rollout, a
-grid of small features, the MacBook notch), from real measurements only.
+it. A feature that is a number, spans several computers or apps, or lives
+outside the window draws a scene instead (`pages/whatsNewScenes.tsx`: DAEX
+against other apps on a published benchmark with each app's own mark, a grid
+of small features, an app going from any computer onto an iPhone, one chat's
+run across your computers, the AI apps that sign in to DAEX MCP, the MacBook
+notch). Numbers come from real measurements only, and logos are the makers'
+own.
 
 The window is always daex.dev's dusk sky (`WhatsNewSky.tsx`), whatever the
 theme: `announcements.css` sets dark tokens on the panel. Its clouds move with
