@@ -72,7 +72,16 @@ CI (`node scripts/check-test-hygiene.mjs`) mechanically ratchets and blocks new:
 2. `no-over-mocked-test` — files where `vi.mock(` count exceeds `expect(` count;
 3. `no-dom-render-test` — `@vitest-environment jsdom`/`happy-dom`, `@testing-library/react`, `renderToStaticMarkup`, or `renderToString` tests;
 4. `no-wall-clock-sleep` — wall-clock `setTimeout` promise sleeps or `sleep(` waits in tests;
-5. `no-skipped-test` — committed `it.skip`/`test.skip`/`describe.skip`/`it.todo`/`test.todo`/`.only` blocks (use `skipIf` only for real OS/capability gates).
+5. `no-skipped-test` — committed `it.skip`/`test.skip`/`describe.skip`/`it.todo`/`test.todo`/`.only` blocks (use `skipIf` only for real OS/capability gates);
+6. `no-tsx-test-file` — React component render suites (`*.test.tsx`);
+7. `no-splinter-test-file` — 1–2 test splinter files instead of extending an existing contract suite;
+8. `no-kitchen-sink-test` — bloated `>1,500`-line test files;
+9. `no-ios-ui-or-sleep-test` — SwiftUI hosting/presentation tests or `Task.sleep`/`Thread.sleep` waits in `apps/ios/ADETests`.
+
+**Decision order (stop at the first match):**
+1. **10ms static invariant first:** If the bug class is structural (missing schema bump, missing wiring, forbidden import, bundle mismatch), enforce it in `scripts/check-repo-invariants.mjs` or ESLint — zero runtime cost and 100% coverage forever.
+2. **Upgraded/dirty-state or real-seam contract test:** Add or extend a test ONLY if it guards one of the six critical classes below through the public seam — and for persistence/schema/config changes, exercise *yesterday's upgraded user state*, not just a pristine empty DB.
+3. **Zero new tests (default):** Decline PR review-bot (CodeRabbit/Greptile) or agent requests to add unit tests outside those six classes in one line: `"No test: <reason>; validated by <how>."`
 
 In addition, enforce this bright-line **Allowed vs. Never write these** split:
 

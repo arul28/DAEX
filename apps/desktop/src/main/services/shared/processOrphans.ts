@@ -11,6 +11,93 @@
 export type ProcessRow = { pid: number; ppid: number; command: string };
 
 /**
+ * True while `pid` exists (`kill(pid, 0)` succeeds or throws `EPERM`).
+ * Shared across desktop main services and SDK workers without cross-app imports.
+ */
+export function processIsAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException | null)?.code !== "ESRCH";
+  }
+}
+
+export const DEFAULT_PARENT_DEATH_POLL_MS = 3_000;
+
+export type ParentDeathWatchdogOptions = {
+  /** Pid of the process that owns this child/runtime. */
+  parentPid: number;
+  /** Poll period. Kept coarse — this trades seconds of orphan life for ~zero cost. */
+  intervalMs?: number;
+  /** Injectable for tests; defaults to a `process.kill(pid, 0)` probe. */
+  isAlive?: (pid: number) => boolean;
+  /** Called once, when the parent is first observed gone. */
+  onParentGone: () => void;
+  onInvalidParent?: (reason: string) => void;
+};
+
+/**
+ * Rejects pids that must never be probed.
+ *
+ * `pid <= 0` is the dangerous case: on POSIX `process.kill(0, sig)` signals
+ * the caller's entire process group and a negative pid signals that group.
+ * Self-pid is rejected because it can never be observed dead.
+ */
+export function validateParentPid(
+  parentPid: number,
+  selfPid: number = process.pid,
+): { ok: true } | { ok: false; reason: string } {
+  if (!Number.isInteger(parentPid)) {
+    return { ok: false, reason: `parent pid must be an integer, got ${String(parentPid)}` };
+  }
+  if (parentPid <= 0) {
+    return { ok: false, reason: `parent pid must be positive, got ${parentPid}` };
+  }
+  if (parentPid === selfPid) {
+    return { ok: false, reason: "parent pid is this process — the watchdog could never fire" };
+  }
+  return { ok: true };
+}
+
+/**
+ * Periodically checks whether `parentPid` is still alive and calls
+ * `onParentGone` once it disappears. Unref'd so it never keeps a worker alive.
+ */
+export function startParentDeathWatchdog(options: ParentDeathWatchdogOptions): () => void {
+  const {
+    parentPid,
+    intervalMs = DEFAULT_PARENT_DEATH_POLL_MS,
+    isAlive = processIsAlive,
+    onParentGone,
+    onInvalidParent,
+  } = options;
+
+  const validation = validateParentPid(parentPid);
+  if (!validation.ok) {
+    onInvalidParent?.(validation.reason);
+    return () => {};
+  }
+
+  let stopped = false;
+  const timer = setInterval(() => {
+    if (stopped) return;
+    if (isAlive(parentPid)) return;
+    stopped = true;
+    clearInterval(timer);
+    onParentGone();
+  }, Math.max(250, Math.floor(intervalMs)));
+  timer.unref?.();
+
+  return () => {
+    if (stopped) return;
+    stopped = true;
+    clearInterval(timer);
+  };
+}
+
+/**
  * Parses `ps -axo pid=,ppid=,command=` output.
  *
  * Also parses `<pid>\t<ppid>\t<command line>` rows, which is what a Windows

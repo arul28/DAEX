@@ -1,29 +1,19 @@
 name: iOS main
 
-# Builds and tests the iOS app for each push to main that touches iOS, and
-# saves the caches that pull requests restore (only main's are visible to
-# every pull request).
+# Manual on-demand iOS build and ADETests workflow (and optional cache warmer
+# for main). Previously triggered on every push to main, which held one of
+# GitHub Free OSS's 5 macOS runner slots for 35–60 min per merge and starved
+# main's native-helper, runtime-binary, and beta macOS jobs.
 #
-# ci.yml's test-ios job does not build on main: the pull request already
-# passed it, and ci-pass gates the betas, so main's green does not wait for a
-# second iOS build. This workflow is the second build. It catches a break
-# that two green iOS pull requests make together. It is not part of ci.yml
-# because beta.yml starts when the CI workflow completes, and a job in CI
-# would make every beta wait for it.
+# Dispatch manually when you want to run ADETests on GitHub's xcode-27 runner
+# or refresh main's iOS caches. Only a run on main saves caches. The `cold`
+# input skips the restore of the build folder so everything compiles once and
+# starts a fresh chain.
 #
-# A failure here does not block ci-pass, a desktop beta or a release. It
-# opens (or comments on) the "iOS main failed" issue, and ios-testflight.yml
-# makes no TestFlight build while the newest build of this workflow on main
-# failed (a forced TestFlight dispatch still builds). The next passing build
-# closes the issue.
-#
-# A dispatch always builds. Only a run on main saves caches. The `cold`
-# input skips the restore of the build folder, so everything compiles once
-# and the saved folder starts a fresh chain.
+# A failure here does not block ci-pass, a desktop beta, TestFlight, or a
+# release; on main it still opens (or closes) the "iOS main failed" issue.
 
 on:
-  push:
-    branches: [main]
   workflow_dispatch:
     inputs:
       cold:
@@ -35,27 +25,11 @@ on:
 permissions:
   contents: read
 
-# No concurrency group: a group keeps one pending run and cancels the others,
-# which would drop the check of a pending commit.
 jobs:
-  gate:
-    runs-on: ubuntu-latest
-    outputs:
-      run: ${{ steps.gate.outputs.run }}
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          # The push's commit and its parent, for the diff.
-          fetch-depth: 2
-          persist-credentials: false
-
-      - name: Decide whether iOS is affected
-        id: gate
-        run: scripts/ci/ios-gate.sh >> "$GITHUB_OUTPUT"
-
   build-and-test:
-    needs: gate
-    if: needs.gate.outputs.run == 'true'
+    concurrency:
+      group: ios-main-build
+      cancel-in-progress: true
     runs-on: xcode-27
     timeout-minutes: 60
     permissions:
@@ -75,7 +49,7 @@ jobs:
           cold: ${{ inputs.cold && 'true' || 'false' }}
 
   report:
-    needs: [gate, build-and-test]
+    needs: [build-and-test]
     # A run that did not build (gate said no, or it was cancelled) changes
     # nothing in the issue.
     if: >-
@@ -128,7 +102,7 @@ jobs:
             fi
             exit 0
           fi
-          body="$(printf 'Run: %s\nCommit: %s\n\nThe iOS build or ADETests failed on main. ci-pass, the desktop beta and releases are not blocked. ios-testflight.yml makes no TestFlight build until a run of this workflow on main passes. The next pull request that touches iOS will fail on the same break.\n' \
+          body="$(printf 'Run: %s\nCommit: %s\n\nThe manual iOS build or ADETests failed on main. ci-pass, the desktop beta, TestFlight, and releases are not blocked.\n' \
             "$RUN_URL" "$SHA")"
           if [ -n "$issue" ]; then
             gh issue comment "$issue" --body "$body"

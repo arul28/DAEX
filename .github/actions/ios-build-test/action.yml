@@ -102,7 +102,7 @@ runs:
         COLD: ${{ inputs.cold }}
       run: |
         set -euo pipefail
-        prefix="ios-dd-v1-$XCODE_BUILD-"
+        prefix="ios-dd-v2-$XCODE_BUILD-"
         key="$prefix$GITHUB_SHA"
         if [[ "$COLD" == "true" ]]; then key="$key-cold-$GITHUB_RUN_ID"; fi
         echo "prefix=$prefix" >> "$GITHUB_OUTPUT"
@@ -161,9 +161,11 @@ runs:
         if [[ "$SPM_EXACT_HIT" == "true" ]]; then flags="$flags -skipPackageUpdates"; fi
         echo "ADE_IOS_PACKAGE_FLAGS=$flags" >> "$GITHUB_ENV"
 
-    # The simulator cold boot took 4-8 minutes when it started after the
-    # build; booting it now overlaps the build.
-    - name: Pick and boot the simulator
+    # Pick the pinned simulator now so xcodebuild targets a concrete simulator
+    # destination (avoiding x86_64 builds), but defer booting it until after
+    # build-for-testing: booting the iOS 27 Simulator beforehand consumes
+    # ~2.5 GB of the hosted 7 GB VM's RAM during Swift compilation.
+    - name: Pick the simulator
       shell: bash
       run: |
         set -euo pipefail
@@ -186,7 +188,6 @@ runs:
         fi
         echo "Simulator: $dest_name ($dest_id)"
         echo "IOS_SIM_ID=$dest_id" >> "$GITHUB_ENV"
-        xcrun simctl boot "$dest_id" || true
 
     # A concrete simulator destination builds only the arch the tests run on;
     # 'generic/platform=iOS Simulator' also compiled x86_64. The index store
@@ -207,6 +208,14 @@ runs:
         # shows the errors, a warning count and the timing summary.
         log="$RUNNER_TEMP/ios-build.log"
         status=0
+        # Keep singlefile incremental compilation so PRs only recompile changed
+        # Swift files and hosted 7 GB VMs do not swap-thrash compiling the whole
+        # ADE module in one frontend process. Turning off Previews, Debug Dylib,
+        # and DWARF debug info (-gnone via xcconfig so SDK-conditional
+        # OTHER_SWIFT_FLAGS keep inheriting) skips __preview.dylib / .debug.dylib
+        # thunks and shrinks the cached build folder with zero extra RAM cost.
+        ci_xcconfig="$RUNNER_TEMP/ios-ci.xcconfig"
+        printf 'OTHER_SWIFT_FLAGS = $(inherited) -gnone\n' > "$ci_xcconfig"
         # shellcheck disable=SC2086 # the package flags are separate words
         (cd apps/ios && xcodebuild \
           -project ADE.xcodeproj \
@@ -218,7 +227,14 @@ runs:
           -skipMacroValidation \
           -skipPackagePluginValidation \
           -showBuildTimingSummary \
+          -xcconfig "$ci_xcconfig" \
           COMPILER_INDEX_STORE_ENABLE=NO \
+          ONLY_ACTIVE_ARCH=YES \
+          ENABLE_PREVIEWS=NO \
+          ENABLE_DEBUG_DYLIB=NO \
+          GCC_GENERATE_DEBUGGING_SYMBOLS=NO \
+          DEBUG_INFORMATION_FORMAT= \
+          SWIFT_OPTIMIZATION_LEVEL=-Onone \
           build-for-testing 2>&1) \
           | perl -MPOSIX -ne 'BEGIN { $| = 1 } print strftime("%H:%M:%S ", localtime), $_' > "$log" || status=$?
         echo "Warnings: $(grep -c ': warning: ' "$log" || true)"
@@ -234,7 +250,8 @@ runs:
       run: |
         set -euo pipefail
         cd apps/ios
-        echo "Waiting for the simulator from $(date +%T)"
+        echo "Booting simulator at $(date +%T)"
+        xcrun simctl boot "$IOS_SIM_ID" || true
         xcrun simctl bootstatus "$IOS_SIM_ID" -b > /dev/null
         echo "Simulator ready at $(date +%T)"
         xcodebuild \
@@ -369,6 +386,7 @@ runs:
           --jq '.actions_caches[]
             | select(.ref == "refs/heads/main" and .created_at < env.KEPT_AT and
                 (((.key | startswith(env.DD_PREFIX)) and .key != env.KEEP_DD)
+                 or (.key | startswith("ios-dd-v1-"))
                  or (env.SPM_LISTED == "true" and (.key | startswith("spm-v1-")) and .key != env.KEEP_SPM)))
             | "\(.id) \(.key)"' > "$RUNNER_TEMP/ios-stale-caches.txt"; then
           echo "::warning::Could not list the cache entries; nothing deleted."
@@ -380,8 +398,8 @@ runs:
           gh api -X DELETE "repos/$GITHUB_REPOSITORY/actions/caches/$id" || echo "::warning::Could not delete $key"
         done < "$RUNNER_TEMP/ios-stale-caches.txt"
 
-    - name: Upload test results on failure
-      if: failure()
+    - name: Upload test results on failure or timeout
+      if: failure() || cancelled()
       uses: actions/upload-artifact@v4
       with:
         name: ios-test-results

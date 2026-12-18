@@ -15,11 +15,14 @@ function inlineSmallSvgs(limit = 12 * 1024): Plugin {
   return {
     name: "ade-inline-small-svgs",
     enforce: "pre",
-    async load(id) {
-      if (!id.endsWith(".svg")) return null;
-      const content = await fs.readFile(id);
-      if (content.length > limit) return null;
-      return `export default ${JSON.stringify(`data:image/svg+xml;base64,${content.toString("base64")}`)};`;
+    load: {
+      filter: { id: /\.svg$/ },
+      async handler(id) {
+        if (!id.endsWith(".svg")) return null;
+        const content = await fs.readFile(id);
+        if (content.length > limit) return null;
+        return `export default ${JSON.stringify(`data:image/svg+xml;base64,${content.toString("base64")}`)};`;
+      },
     },
   };
 }

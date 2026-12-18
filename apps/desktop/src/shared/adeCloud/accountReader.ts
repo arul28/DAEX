@@ -28,6 +28,7 @@ import type {
   FileContent,
   FilesGitStatusEvent,
   FilesListTreeChildrenResult,
+  FilesReadFileRangeResult,
   FilesWorkspace,
   FileTreeChangeStatus,
   FileTreeNode,
@@ -80,6 +81,7 @@ const WORKSPACE_PREFIX = "ade-cloud-lane:";
 const DEFAULT_BRANCH_WORKSPACE = "~default";
 const OVERVIEW_TTL_MS = 15_000;
 const SUMMARY_TTL_MS = 15_000;
+const FILE_CONTENT_TTL_MS = 30_000;
 const TREE_PAGE_DEFAULT = 500;
 /** Larger files open as "too large" instead of as text (GitHub gives 1 MB at most here). */
 const TEXT_PREVIEW_MAX_BYTES = 1024 * 1024;
@@ -178,12 +180,28 @@ function languageOf(path: string): string {
   return known[extension] ?? "plaintext";
 }
 
+/** Decode base64 to raw bytes, ignoring any whitespace GitHub inserts. */
+function bytesOfBase64(base64: string): Uint8Array {
+  const binary = atob(base64.replace(/\s+/g, ""));
+  const bytes = new Uint8Array(binary.length);
+  for (let index = 0; index < binary.length; index += 1) bytes[index] = binary.charCodeAt(index);
+  return bytes;
+}
+
+/** Encode raw bytes to base64 in chunks so large slices never overflow the call stack. */
+function base64OfBytes(bytes: Uint8Array): string {
+  const CHUNK = 0x8000;
+  let binary = "";
+  for (let offset = 0; offset < bytes.length; offset += CHUNK) {
+    binary += String.fromCharCode(...bytes.subarray(offset, offset + CHUNK));
+  }
+  return btoa(binary);
+}
+
 /** Base64 to text; null when the bytes are not UTF-8 text. */
 function textOfBase64(base64: string): string | null {
   try {
-    const binary = atob(base64);
-    const bytes = new Uint8Array(binary.length);
-    for (let index = 0; index < binary.length; index += 1) bytes[index] = binary.charCodeAt(index);
+    const bytes = bytesOfBase64(base64);
     if (bytes.includes(0)) return null;
     return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
   } catch {
@@ -197,6 +215,7 @@ export function createAdeCloudAccountReader(deps: AdeCloudAccountReaderDeps) {
   const now = deps.now ?? (() => Date.now());
   const overviews = new Map<string, Cached<CloudProjectOverview | null>>();
   const summaries = new Map<string, Cached<CloudGitSummary | null>>();
+  const fileContents = new Map<string, Cached<GithubDirectData["getFileContent"]>>();
   // Linear and Jira reads of the account (`integrationReads.ts`); writes stay unhandled.
   const integrations = createAdeCloudIntegrationReads(() => deps.accountCall?.() ?? null);
 
@@ -348,6 +367,43 @@ export function createAdeCloudAccountReader(deps: AdeCloudAccountReaderDeps) {
     return { content: text, encoding: "utf-8", size: file.size, totalSize: file.size, languageId, isBinary: false, previewKind: "text" };
   };
 
+  const readFileRange = async (scope: AdeCloudReadScope, args: Record<string, unknown>): Promise<FilesReadFileRangeResult> => {
+    const laneId = laneIdOfAdeCloudWorkspace(args.workspaceId);
+    const path = stringField(args, "path");
+    if (!laneId || !path) throw readFailure(`${BRAND.CLOUD_NAME} can't find this file.`);
+    const { repo, branch } = await refAt(scope, laneId);
+    const rawOffset = typeof args.offset === "number" && Number.isFinite(args.offset) ? Math.max(0, Math.trunc(args.offset)) : 0;
+    const rawLength = typeof args.length === "number" && Number.isFinite(args.length) ? Math.trunc(args.length) : 256 * 1024;
+    const contentKey = `${repo.owner}/${repo.name}\0${branch ?? ""}\0${path}`;
+    // Refresh on a new transfer starting at offset 0, then serve all subsequent
+    // chunks from the same cached snapshot so a branch push mid-download can't
+    // splice bytes from two versions of the file.
+    if (rawOffset === 0) fileContents.delete(contentKey);
+    const file = await cachedRead(fileContents, contentKey, FILE_CONTENT_TTL_MS, () =>
+      github({ op: "getFileContent", params: { ...repo, path, ref: branch } }),
+    );
+    if (file.tooLarge || (file.size > 0 && !file.content)) {
+      throw readFailure("This file is too large to read while the cloud computer is asleep. Open the lane's chat to wake it.");
+    }
+    const bytes = file.content ? bytesOfBase64(file.content) : new Uint8Array(0);
+    const totalSize = bytes.length;
+    const length = Math.max(1, Math.min(512 * 1024, rawLength));
+    const rangeStart = Math.min(rawOffset, totalSize);
+    const rangeEnd = Math.min(rangeStart + length, totalSize);
+    const slice = bytes.subarray(rangeStart, rangeEnd);
+    const eof = rangeEnd >= totalSize;
+    return {
+      path,
+      encoding: "base64",
+      content: base64OfBytes(slice),
+      rangeStart,
+      rangeEnd,
+      totalSize,
+      nextOffset: eof ? null : rangeEnd,
+      eof,
+    };
+  };
+
   const gitDecorations = async (scope: AdeCloudReadScope, args: Record<string, unknown>): Promise<FilesGitStatusEvent> => {
     const workspaceId = stringField(args, "workspaceId") ?? "";
     const laneId = laneIdOfAdeCloudWorkspace(workspaceId);
@@ -436,6 +492,8 @@ export function createAdeCloudAccountReader(deps: AdeCloudAccountReaderDeps) {
       }
       case "file.readFile":
         return { handled: true, result: await readFile(scope, args) };
+      case "file.readFileRange":
+        return { handled: true, result: await readFileRange(scope, args) };
       case "file.refreshGitDecorations":
         return { handled: true, result: await gitDecorations(scope, args) };
       case "file.quickOpen":

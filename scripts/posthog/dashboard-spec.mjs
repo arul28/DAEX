@@ -48,6 +48,7 @@ export const EVENTS = Object.freeze({
   CLOUD_ACTION: "ade_cloud_action",
   CLOUD_DAY: "ade_cloud_day",
   CLOUD_REFERRAL: "ade_cloud_referral",
+  CLOUD_PROMO_CODE: "ade_cloud_promo_code",
   CLOUD_FREE_PLAN: "ade_cloud_free_plan",
   CLOUD_SIGN_IN_STEP: "ade_cloud_sign_in_step",
   // The account's GitHub App connect (`githubApp/routes.ts`, captured in `cloud/analytics.ts`).
@@ -58,6 +59,7 @@ export const EVENTS = Object.freeze({
   FREE_MODELS_REFUSED: "ade_free_models_refused",
   FREE_MODELS_BAR: "ade_free_models_bar",
   JEV_BONUS: "ade_jev_bonus",
+  DAEX_VOICE: "ade_daex_voice",
   UPDATE_CONTROL: "ade_update_control",
   MARKETING_APP_OPENED: "ade_marketing_app_opened",
   MARKETING_SCREEN_VIEWED: "ade_marketing_screen_viewed",
@@ -401,7 +403,7 @@ const NON_APP_EVENTS = Object.freeze([
   EVENTS.MARKETING_APP_OPENED, EVENTS.MARKETING_SCREEN_VIEWED, EVENTS.MARKETING_CTA_CLICKED,
   EVENTS.MARKETING_FEATURE_USED, EVENTS.MARKETING_ERROR, EVENTS.MARKETING_ANALYTICS_BUDGET,
   EVENTS.SIGNED_UP, EVENTS.ACCOUNT_DELETED, EVENTS.WELCOME_EMAIL_SENT, EVENTS.LIFECYCLE_EMAIL_SENT,
-  EVENTS.CLOUD_ACTION, EVENTS.CLOUD_DAY, EVENTS.CLOUD_REFERRAL, EVENTS.CLOUD_FREE_PLAN,
+  EVENTS.CLOUD_ACTION, EVENTS.CLOUD_DAY, EVENTS.CLOUD_REFERRAL, EVENTS.CLOUD_PROMO_CODE, EVENTS.CLOUD_FREE_PLAN,
   EVENTS.CLOUD_SIGN_IN_STEP, EVENTS.CLOUD_IDLE_CLEANUP, EVENTS.CLOUD_SAFETY, EVENTS.CLOUD_PHONE,
   EVENTS.GITHUB_APP_CONNECT,
   EVENTS.FREE_MODELS_REFUSED, EVENTS.FREE_MODELS_BAR, EVENTS.JEV_BONUS,
@@ -804,6 +806,44 @@ export const dashboardSpec = Object.freeze({
             properties: [eventProperty(PROPERTIES.SUMMARY_KIND, "model")],
           }),
         ),
+        insight(
+          "voice-calls-by-engine",
+          "Voice calls by engine",
+          "Started live voice calls split by engine and credential source (DAEX Voice included, DAEX Voice BYO key, or Codex Voice).",
+          trends({
+            series: [
+              eventNode(EVENTS.FEATURE_USED, "Voice calls", {
+                properties: [
+                  eventProperty(PROPERTIES.FEATURE, "chat"),
+                  eventProperty(PROPERTIES.ACTION, "voice_conversation_started"),
+                  eventProperty(PROPERTIES.OUTCOME, "completed"),
+                ],
+              }),
+            ],
+            breakdown: PROPERTIES.MODE,
+            interval: "day",
+            dateFrom: "-30d",
+          }),
+        ),
+        insight(
+          "voice-call-end-reasons",
+          "Voice call end reasons",
+          "Finished live voice calls split by closed end reason (user hangup, spoken end, 30s idle, 10m ceiling, OS sleep/lock, or error).",
+          trends({
+            series: [
+              eventNode(EVENTS.FEATURE_USED, "Ended calls", {
+                properties: [
+                  eventProperty(PROPERTIES.FEATURE, "chat"),
+                  eventProperty(PROPERTIES.ACTION, "voice_conversation_ended"),
+                ],
+              }),
+            ],
+            breakdown: PROPERTIES.REASON,
+            dateFrom: "-30d",
+            interval: "month",
+            display: "ActionsBarValue",
+          }),
+        ),
       ],
     },
     {
@@ -1174,6 +1214,17 @@ export const dashboardSpec = Object.freeze({
           trends({
             series: [eventNode(EVENTS.UPDATE_PROMPTED, "Update decisions")],
             breakdown: PROPERTIES.USER_ACTION,
+            interval: "day",
+            dateFrom: "-30d",
+          }),
+        ),
+        insight(
+          "daex-voice-server-outcomes",
+          "DAEX Voice server mint & refusal outcomes",
+          "Server-side POST /voice/session and /voice/usage events from account-directory split by result and closed refusal reason (caps, plan gate, upstream errors). Refusals are deduplicated to one per account, route, reason, and hour.",
+          trends({
+            series: [eventNode(EVENTS.DAEX_VOICE, "Voice server requests")],
+            breakdowns: [PROPERTIES.RESULT, PROPERTIES.REASON],
             interval: "day",
             dateFrom: "-30d",
           }),

@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { afterAll, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   basicMachineHardware,
   recordedMachineHealth,
@@ -13,6 +13,18 @@ import {
 } from "./diagnosticReportService";
 
 const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), "ade-diag-report-"));
+const emptyHome = path.join(tempRoot, "empty-home");
+fs.mkdirSync(emptyHome, { recursive: true });
+
+beforeEach(() => {
+  // Isolate from the host machine's LaunchAgents / systemd user units so the
+  // collector never spawns real `launchctl` / `log show` / `journalctl` commands.
+  vi.spyOn(os, "homedir").mockReturnValue(emptyHome);
+});
+
+afterEach(() => {
+  vi.restoreAllMocks();
+});
 
 afterAll(() => {
   fs.rmSync(tempRoot, { recursive: true, force: true });
@@ -28,9 +40,15 @@ function deps() {
     userDataPath: path.join(tempRoot, "userData"),
     reportsDir: path.join(tempRoot, "reports"),
     installId: "install-abc",
-    env: { ADE_HOME: path.join(tempRoot, "adeHome-default") },
+    env: {
+      ADE_HOME: path.join(tempRoot, "adeHome-default"),
+      HOME: emptyHome,
+      XDG_CONFIG_HOME: path.join(emptyHome, ".config"),
+    },
     readMachineHealth: async (runtimeDir: string) => recordedMachineHealth(runtimeDir),
     readMachineHardware: async () => basicMachineHardware(),
+    runDiagnosticCommand: () => null,
+    readOsProductVersion: async () => null,
   };
 }
 

@@ -66,6 +66,7 @@ import type {
   TerminalSessionStatus,
 } from "../../../shared/types";
 import { requireChatPin } from "../chat/chatMachinePin";
+import { isMachineScopePin } from "../../../shared/machineScope";
 import { isAccountOwnedCopyKey, registerAccountOwnedCache } from "../../state/accountOwnedCaches";
 
 type XtermTheme = NonNullable<ConstructorParameters<typeof Terminal>[0]>["theme"];
@@ -2631,6 +2632,16 @@ function flushHydrationData(
   }
 }
 
+/**
+ * Whether the terminal's machine keeps a session record and transcript to read
+ * back. A Settings sign-in or install terminal runs on a computer's machine
+ * route (`machineScope.ts`), which answers no session or transcript read: it
+ * shows live output only.
+ */
+function keepsSessionRecord(runtime: CachedRuntime): boolean {
+  return !isMachineScopePin(runtime.runtimePin);
+}
+
 async function readPreviewHydrationData(
   runtime: CachedRuntime,
   options: PreviewHydrationOptions = {},
@@ -2656,6 +2667,7 @@ async function readPreviewHydrationData(
 }
 
 async function readTerminalInputModeRefreshData(runtime: CachedRuntime): Promise<string> {
+  if (!keepsSessionRecord(runtime)) return "";
   let transcript = "";
   try {
     const args = {
@@ -2730,6 +2742,7 @@ function canReplayOverLiveData(runtime: CachedRuntime): boolean {
 }
 
 async function readInitialHydrationData(runtime: CachedRuntime): Promise<InitialHydrationData> {
+  if (!keepsSessionRecord(runtime)) return { source: "empty", text: "" };
   // Determine disposed-ness via sessions.get so we work for chat-CLI sessions
   // too (terminal.preview rejects isPersistedChatToolType records and would
   // otherwise force us into the snapshot/transcript fallback).
@@ -2890,7 +2903,7 @@ async function normalizeHydrationData(
 }
 
 function scheduleHydrationBackfill(runtime: CachedRuntime, options: HydrationBackfillOptions = {}) {
-  if (!needsHydrationBackfill(runtime)) return;
+  if (!needsHydrationBackfill(runtime) || !keepsSessionRecord(runtime)) return;
   if (runtime.hydrationBackfillAttempts >= HYDRATION_BACKFILL_MAX_ATTEMPTS) return;
   if (runtime.hydrationBackfillTimer) {
     if (!options.replaceExistingTimer) return;

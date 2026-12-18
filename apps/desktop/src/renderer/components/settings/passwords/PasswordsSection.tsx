@@ -175,6 +175,7 @@ export function PasswordsSection() {
 function PasswordsSectionBody() {
   const location = useLocation();
   const openProjectRoot = useAppStore((state) => state.project?.rootPath ?? null);
+  const openProjectBindingKey = useAppStore((state) => state.projectBinding?.key ?? null);
 
   const [status, setStatus] = useState<PasswordsStatus | null>(null);
   const [items, setItems] = useState<PasswordItemSummary[]>([]);
@@ -217,8 +218,15 @@ function PasswordsSectionBody() {
   // The `.env` tip: a file in a main checkout, maybe on another machine. Its
   // names and lengths come from that machine (the pin); so does the import.
   useEffect(() => {
+    const matchesProject = (request: LaneEnvImportRequest) => {
+      if (!openProjectBindingKey && !openProjectRoot) return true;
+      if (openProjectBindingKey && request.pin.key) {
+        return request.pin.key === openProjectBindingKey;
+      }
+      return Boolean(openProjectRoot && request.pin.rootPath === openProjectRoot);
+    };
     const open = () => {
-      const request = takeLaneEnvImport();
+      const request = takeLaneEnvImport(matchesProject);
       if (!request) return;
       setTab("secrets");
       void window.ade.passwords.previewLaneEnv({ path: request.path }, request.pin).then(
@@ -234,7 +242,7 @@ function PasswordsSectionBody() {
     };
     open();
     return subscribeLaneEnvImport(open);
-  }, []);
+  }, [openProjectBindingKey, openProjectRoot]);
 
   // A deeplink (`#passwords-secrets`, an old `?tab=secrets`) opens the view it
   // names.

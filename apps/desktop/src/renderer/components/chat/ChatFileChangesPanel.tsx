@@ -2,6 +2,8 @@ import React, { Suspense, lazy, useCallback, useMemo, useRef, useState } from "r
 import {
   ArrowSquareOut,
   CaretRight,
+  CircleNotch,
+  DownloadSimple,
   FileCode,
   FilePlus,
   FileX,
@@ -20,7 +22,12 @@ import { cn } from "../ui/cn";
 import { useAgentChatApi, useChatPaneScope } from "./agentChatApi";
 import { BottomDrawerSection } from "./BottomDrawerSection";
 import { useChatRuntimeScope } from "./ChatRuntimeScope";
-import { useChatWorkspacePathOpener } from "./chatWorkspacePaths";
+import { resolveChatTransferTarget, useChatWorkspacePaths } from "./chatWorkspacePaths";
+import {
+  basenameOfPath,
+  runWorkspaceDownload,
+  showDownloadErrorToast,
+} from "../files/v2/fileTransfer";
 import {
   CHAT_CARD_WIDTH_CLASS,
   ChatCardDiffStat,
@@ -30,11 +37,6 @@ import {
 import { chatApiPin, withChatPin } from "./chatMachinePin";
 
 /* ── Helpers ── */
-
-function basename(filePath: string): string {
-  const normalized = filePath.replace(/\\/g, "/");
-  return normalized.split("/").pop() ?? normalized;
-}
 
 /** Lane-relative directory for `filePath`, or `null` when it sits at the root. */
 function dirname(filePath: string): string | null {
@@ -206,7 +208,39 @@ const FileChangesBrowser = React.memo(function FileChangesBrowser({
 }: FileChangesBrowserProps) {
   const scope = useChatRuntimeScope();
   const boundPane = useChatPaneScope() != null;
-  const openWorkspacePath = useChatWorkspacePathOpener();
+  const workspacePaths = useChatWorkspacePaths();
+  const openWorkspacePath = workspacePaths?.openWorkspacePath ?? null;
+  const scopeBindingRef = useRef(scope.binding);
+  scopeBindingRef.current = scope.binding;
+  const [downloadingPath, setDownloadingPath] = useState<string | null>(null);
+
+  const handleDownloadChangedFile = useCallback(
+    async (filePath: string) => {
+      if (downloadingPath || !workspacePaths?.resolveWorkspacePath) return;
+      const name = basenameOfPath(filePath);
+      setDownloadingPath(filePath);
+      try {
+        const target = await resolveChatTransferTarget({
+          target: filePath,
+          resolveWorkspacePath: workspacePaths.resolveWorkspacePath,
+          fallbackPin: scopeBindingRef.current,
+        });
+        if (!target) return;
+        await runWorkspaceDownload({
+          files: target.files,
+          workspaceId: target.resolved.workspaceId,
+          path: target.resolved.path,
+          isDirectory: target.resolved.pathType === "directory",
+          fileName: name,
+        });
+      } catch (err) {
+        showDownloadErrorToast(name, err);
+      } finally {
+        setDownloadingPath((current) => (current === filePath ? null : current));
+      }
+    },
+    [downloadingPath, workspacePaths],
+  );
   // The pane's chat API. A scope without turn diffs (a personal chat) lists
   // the changed files but offers no diff.
   const agentChatApi = useAgentChatApi();
@@ -297,7 +331,7 @@ const FileChangesBrowser = React.memo(function FileChangesBrowser({
               disabled={!diffAvailable}
               className={cn(
                 "flex w-full items-center gap-2 px-3 py-2 text-left transition-colors",
-                openWorkspacePath ? "group-hover/file:pr-8 group-focus-within/file:pr-8" : null,
+                openWorkspacePath ? "group-hover/file:pr-14 group-focus-within/file:pr-14" : null,
                 isSelected ? "bg-fg/[0.05]" : diffAvailable ? "hover:bg-fg/[0.03]" : "cursor-default",
               )}
               onClick={() => void handleSelectFile(file.path)}
@@ -312,7 +346,7 @@ const FileChangesBrowser = React.memo(function FileChangesBrowser({
                 {dirname(file.path) ? (
                   <span className="min-w-0 shrink truncate text-[12px] text-fg/35">{dirname(file.path)}/</span>
                 ) : null}
-                <span className="min-w-0 shrink-[0.2] truncate text-[12px] text-fg/60">{basename(file.path)}</span>
+                <span className="min-w-0 shrink-[0.2] truncate text-[12px] text-fg/60">{basenameOfPath(file.path)}</span>
               </span>
               <div className="flex shrink-0 items-center gap-1.5 max-sm:hidden">
                 {file.additions > 0 && <span className="text-[11px] text-emerald-400/70">+{file.additions}</span>}
@@ -321,15 +355,34 @@ const FileChangesBrowser = React.memo(function FileChangesBrowser({
               </div>
             </button>
             {openWorkspacePath ? (
-              <button
-                type="button"
-                aria-label={`Open ${file.path}`}
-                title={`Open ${file.path}`}
-                onClick={() => openWorkspacePath(file.path)}
-                className="absolute right-1.5 top-1/2 -translate-y-1/2 rounded p-1 text-fg/40 opacity-0 transition-opacity hover:text-accent focus-visible:opacity-100 group-hover/file:opacity-100"
+              <div
+                className={cn(
+                  "absolute right-1.5 top-1/2 flex -translate-y-1/2 items-center gap-0.5 transition-opacity focus-within:opacity-100 group-hover/file:opacity-100",
+                  downloadingPath === file.path ? "opacity-100" : "opacity-0",
+                )}
               >
-                <ArrowSquareOut size={12} />
-              </button>
+                {file.status !== "D" && workspacePaths?.resolveWorkspacePath ? (
+                  <button
+                    type="button"
+                    disabled={downloadingPath !== null}
+                    aria-label={`Download ${file.path}`}
+                    title={`Download ${file.path}`}
+                    onClick={() => void handleDownloadChangedFile(file.path)}
+                    className="rounded p-1 text-fg/40 hover:text-accent disabled:opacity-45"
+                  >
+                    {downloadingPath === file.path ? <CircleNotch size={12} className="animate-spin" /> : <DownloadSimple size={12} />}
+                  </button>
+                ) : null}
+                <button
+                  type="button"
+                  aria-label={`Open ${file.path}`}
+                  title={`Open ${file.path}`}
+                  onClick={() => openWorkspacePath(file.path)}
+                  className="rounded p-1 text-fg/40 hover:text-accent"
+                >
+                  <ArrowSquareOut size={12} />
+                </button>
+              </div>
             ) : null}
             </div>
           );

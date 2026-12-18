@@ -458,6 +458,8 @@ inline void Look(const StageCommand& c) {
   const int out_width = std::max(1, static_cast<int>(std::lround(width * share)));
   const int out_height = std::max(1, static_cast<int>(std::lround(height * share)));
   bool ok = false;
+  int ocr_width = 0;
+  int ocr_height = 0;
   const HDC desktop = GetDC(nullptr);
   const HDC memory = CreateCompatibleDC(desktop);
   const HBITMAP bitmap = CreateCompatibleBitmap(desktop, width, height);
@@ -476,6 +478,27 @@ inline void Look(const StageCommand& c) {
         ok = g.DrawImage(&source, Gdiplus::Rect(0, 0, out_width, out_height), 0, 0, width, height, Gdiplus::UnitPixel) == Gdiplus::Ok;
       }
       ok = ok && scaled.Save(WideFrom(c.path).c_str(), &png, nullptr) == Gdiplus::Ok;
+      if (ok && !c.ocr_path.empty() && (out_width < width || out_height < height)) {
+        const double ocr_share = std::min(1.0, 8192.0 / std::max(width, height));
+        const int target_ocr_w = std::max(1, static_cast<int>(std::lround(width * ocr_share)));
+        const int target_ocr_h = std::max(1, static_cast<int>(std::lround(height * ocr_share)));
+        if (target_ocr_w == width && target_ocr_h == height) {
+          if (source.Save(WideFrom(c.ocr_path).c_str(), &png, nullptr) == Gdiplus::Ok) {
+            ocr_width = width;
+            ocr_height = height;
+          }
+        } else {
+          Gdiplus::Bitmap ocr_scaled(target_ocr_w, target_ocr_h, PixelFormat24bppRGB);
+          Gdiplus::Graphics og(&ocr_scaled);
+          og.SetInterpolationMode(Gdiplus::InterpolationModeHighQualityBicubic);
+          og.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHalf);
+          if (og.DrawImage(&source, Gdiplus::Rect(0, 0, target_ocr_w, target_ocr_h), 0, 0, width, height, Gdiplus::UnitPixel) == Gdiplus::Ok
+              && ocr_scaled.Save(WideFrom(c.ocr_path).c_str(), &png, nullptr) == Gdiplus::Ok) {
+            ocr_width = target_ocr_w;
+            ocr_height = target_ocr_h;
+          }
+        }
+      }
     }
   }
   if (bitmap) DeleteObject(bitmap);
@@ -483,9 +506,13 @@ inline void Look(const StageCommand& c) {
   ReleaseDC(nullptr, desktop);
   // Windows gives no picture of the lock screen or an administrator prompt.
   if (!ok) return EmitFailed(c.id, "capture_failed");
+  std::string extra;
+  if (ocr_width > 0 && ocr_height > 0) {
+    extra = ",\"ocrImageWidth\":" + std::to_string(ocr_width) + ",\"ocrImageHeight\":" + std::to_string(ocr_height);
+  }
   EmitOk(c.id, "\"displayId\":" + std::to_string(screen->id) + ",\"imageWidth\":" + std::to_string(out_width) +
                    ",\"imageHeight\":" + std::to_string(out_height) + ",\"x\":" + std::to_string(b.left) + ",\"y\":" + std::to_string(b.top) +
-                   ",\"width\":" + std::to_string(width) + ",\"height\":" + std::to_string(height));
+                   ",\"width\":" + std::to_string(width) + ",\"height\":" + std::to_string(height) + extra);
 }
 
 }  // namespace copilot

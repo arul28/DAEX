@@ -24,6 +24,7 @@
  * The npm scripts launch via `scripts/run-node-sized.mjs` (RAM-scaled heap),
  * like `npm run lint`.
  */
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -116,16 +117,129 @@ export function compareCounts(baseline, current) {
 }
 
 function parseArgs(argv) {
-  const args = { update: false, baseline: DEFAULT_BASELINE, warnings: false };
+  const args = { update: false, baseline: DEFAULT_BASELINE, warnings: false, cacheFile: null };
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
     if (arg === "--update") args.update = true;
     else if (arg === "--warnings") args.warnings = true;
     else if (arg === "--baseline") args.baseline = path.resolve(argv[++i] ?? "");
     else if (arg.startsWith("--baseline=")) args.baseline = path.resolve(arg.slice("--baseline=".length));
+    else if (arg === "--cache-file") args.cacheFile = path.resolve(argv[++i] ?? "");
+    else if (arg.startsWith("--cache-file=")) args.cacheFile = path.resolve(arg.slice("--cache-file=".length));
     else throw new Error(`Unknown argument: ${arg}`);
   }
   return args;
+}
+
+const CACHE_VERSION = 1;
+
+function sha256File(filePath) {
+  return createHash("sha256").update(fs.readFileSync(filePath)).digest("base64url");
+}
+
+/**
+ * Computes a deterministic SHA-256 fingerprint of the ESLint config, custom
+ * rules, ratchet script, and lockfile so `--cache-file` automatically
+ * invalidates whenever lint rules, plugins, or ESLint config change (both in
+ * CI and during local `--cache-file` runs).
+ */
+export function computeLintConfigFingerprint(dir = desktopDir) {
+  const hash = createHash("sha256");
+  const candidates = [
+    path.join(dir, "eslint.config.mjs"),
+    path.join(dir, "package-lock.json"),
+    path.join(dir, "scripts", "lint-ratchet.mjs"),
+  ];
+  const rulesDir = path.join(dir, "eslint-rules");
+  const walkRules = (current) => {
+    if (!fs.existsSync(current)) return;
+    for (const entry of fs.readdirSync(current, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+      const full = path.join(current, entry.name);
+      if (entry.isDirectory()) walkRules(full);
+      else if (entry.isFile() && !/\.test\.[cm]?js$/.test(entry.name)) candidates.push(full);
+    }
+  };
+  walkRules(rulesDir);
+  for (const filePath of candidates) {
+    if (!fs.existsSync(filePath)) continue;
+    hash.update(path.relative(dir, filePath).split(path.sep).join("/"));
+    hash.update("\0");
+    hash.update(fs.readFileSync(filePath));
+    hash.update("\0");
+  }
+  return hash.digest("hex");
+}
+
+/**
+ * Loads a content-hashed ESLint result cache produced by a prior run.
+ * Every rule in `eslint.config.mjs` is single-file (no TypeScript `project`),
+ * so unchanged file bytes under the same config/rules fingerprint produce
+ * identical ESLint messages and ratchet counts.
+ */
+export function loadLintCache(cacheFile, configFingerprint = null) {
+  if (!cacheFile) return {};
+  try {
+    const parsed = JSON.parse(fs.readFileSync(cacheFile, "utf8"));
+    if (
+      parsed
+      && parsed.version === CACHE_VERSION
+      && (configFingerprint == null || parsed.configFingerprint === configFingerprint)
+      && parsed.files
+      && typeof parsed.files === "object"
+    ) {
+      return parsed.files;
+    }
+  } catch {
+    // Missing or unreadable cache falls back to a full lint.
+  }
+  return {};
+}
+
+export function partitionCachedFiles(files, cacheEntries, root = repoRoot) {
+  const hashes = new Map();
+  const cachedResults = [];
+  const uncachedFiles = [];
+  for (const filePath of files) {
+    const rel = repoRelative(filePath, root);
+    const sha256 = sha256File(filePath);
+    hashes.set(rel, sha256);
+    const entry = cacheEntries[rel];
+    if (entry && entry.sha256 === sha256) {
+      cachedResults.push({
+        filePath,
+        errorCount: entry.errorCount ?? 0,
+        fatalErrorCount: entry.fatalErrorCount ?? 0,
+        warningCount: entry.warningCount ?? 0,
+        fixableErrorCount: 0,
+        fixableWarningCount: 0,
+        messages: entry.messages ?? [],
+        suppressedMessages: entry.suppressedMessages ?? [],
+        usedDeprecatedRules: [],
+      });
+    } else {
+      uncachedFiles.push(filePath);
+    }
+  }
+  return { hashes, cachedResults, uncachedFiles };
+}
+
+export function saveLintCache(cacheFile, results, hashes, root = repoRoot, configFingerprint = null) {
+  const files = {};
+  for (const result of results) {
+    const rel = repoRelative(result.filePath, root);
+    const sha256 = hashes.get(rel);
+    if (!sha256) continue;
+    files[rel] = {
+      sha256,
+      errorCount: result.errorCount ?? 0,
+      fatalErrorCount: result.fatalErrorCount ?? 0,
+      warningCount: result.warningCount ?? 0,
+      messages: result.messages ?? [],
+      suppressedMessages: result.suppressedMessages ?? [],
+    };
+  }
+  fs.mkdirSync(path.dirname(cacheFile), { recursive: true });
+  fs.writeFileSync(cacheFile, JSON.stringify({ version: CACHE_VERSION, configFingerprint, files }));
 }
 
 function plural(n, word) {
@@ -223,8 +337,26 @@ async function main() {
   // Each ESLint worker thread creates its own V8 isolate + TS parser (~2.2 GB),
   // on top of the main thread, brain, agent CLI, and OS (~3.5 GB base headroom).
   const maxWorkersByMem = Math.max(1, Math.floor((totalMemGb + swapGb * 0.5 - 3.5) / 2.2));
-  const workers = Math.max(1, Math.min(os.availableParallelism(), MAX_WORKERS, maxWorkersByMem, files.length));
-  const results = await lintAll(files, workers, eslint);
+  let results;
+  let workers = 0;
+  let cacheNote = "";
+  if (args.cacheFile) {
+    const configFingerprint = computeLintConfigFingerprint();
+    const cacheEntries = loadLintCache(args.cacheFile, configFingerprint);
+    const { hashes, cachedResults, uncachedFiles } = partitionCachedFiles(files, cacheEntries);
+    if (uncachedFiles.length > 0) {
+      workers = Math.max(1, Math.min(os.availableParallelism(), MAX_WORKERS, maxWorkersByMem, uncachedFiles.length));
+      const freshResults = await lintAll(uncachedFiles, workers, eslint);
+      results = [...cachedResults, ...freshResults].sort((a, b) => comparePaths(a.filePath, b.filePath));
+    } else {
+      results = cachedResults.sort((a, b) => comparePaths(a.filePath, b.filePath));
+    }
+    saveLintCache(args.cacheFile, results, hashes, repoRoot, configFingerprint);
+    cacheNote = `, ${cachedResults.length} cached / ${uncachedFiles.length} linted`;
+  } else {
+    workers = Math.max(1, Math.min(os.availableParallelism(), MAX_WORKERS, maxWorkersByMem, files.length));
+    results = await lintAll(files, workers, eslint);
+  }
   const seconds = ((Date.now() - started) / 1000).toFixed(1);
 
   const formatter = await eslint.loadFormatter("stylish");
@@ -235,7 +367,7 @@ async function main() {
 
   const errorCount = results.reduce((sum, r) => sum + r.errorCount + r.fatalErrorCount, 0);
   const warningCount = results.reduce((sum, r) => sum + r.warningCount, 0);
-  console.log(`eslint: ${plural(results.length, "file")} in ${seconds}s (${plural(workers, "worker")}), ${plural(errorCount, "error")}, ${plural(warningCount, "warning")}${args.warnings ? "" : " (--warnings to list them)"}`);
+  console.log(`eslint: ${plural(results.length, "file")} in ${seconds}s (${plural(workers, "worker")}${cacheNote}), ${plural(errorCount, "error")}, ${plural(warningCount, "warning")}${args.warnings ? "" : " (--warnings to list them)"}`);
 
   const current = countRatchetViolations(results);
   const relativeBaseline = repoRelative(args.baseline);

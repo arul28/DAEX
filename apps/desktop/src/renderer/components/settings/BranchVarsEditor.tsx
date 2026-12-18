@@ -1,5 +1,6 @@
-import { useState, type KeyboardEvent, type ReactNode } from "react";
+import { useState, type ReactNode } from "react";
 import { ArrowRight, PlugsConnected, X } from "@phosphor-icons/react";
+import { roveButtons } from "./primitives";
 import {
   DEFAULT_LANE_BRANCH_PATTERN,
   LANE_BRANCH_ISSUE_FIELDS,
@@ -24,23 +25,6 @@ import {
 } from "../lanes/branchVarDisplay";
 import "../lanes/createLaneComposer.css";
 import "../lanes/branchVarTones.css";
-
-/** Arrow keys, Home and End move between the buttons of one role in a group, and pick the one they land on. */
-function roveButtons(event: KeyboardEvent<HTMLElement>, role: "tab" | "radio") {
-  let step = 0;
-  if (event.key === "ArrowRight" || event.key === "ArrowDown") step = 1;
-  else if (event.key === "ArrowLeft" || event.key === "ArrowUp") step = -1;
-  else if (event.key !== "Home" && event.key !== "End") return;
-  const buttons = Array.from(event.currentTarget.querySelectorAll<HTMLButtonElement>(`button[role="${role}"]:not(:disabled)`));
-  const current = buttons.indexOf(event.target as HTMLButtonElement);
-  if (current < 0) return;
-  event.preventDefault();
-  let index = (current + step + buttons.length) % buttons.length;
-  if (event.key === "Home") index = 0;
-  if (event.key === "End") index = buttons.length - 1;
-  buttons[index]?.focus();
-  buttons[index]?.click();
-}
 
 /**
  * Settings › Lanes › New lanes › Branch names → Custom: one tab per custom

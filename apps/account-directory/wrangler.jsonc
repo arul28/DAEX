@@ -154,7 +154,7 @@
   // Conversions API for accounts a Gravity ad brought: the sign-up and the
   // first paid plan. Gravity gives one unscoped key per account, which can also
   // create campaigns and spend, so only this Worker holds it. Set out of band,
-  // here and with `--env production`; apply migrations/0121_gravity_advertiser.sql
+  // here and with `--env production`; apply migrations/0128_gravity_advertiser.sql
   // first. Vars: GRAVITY_ADVERTISER (`on` sends; unset or anything else keeps
   // the ad clicks and sends nothing), GRAVITY_ADVERTISER_TEST_CODE (optional:
   // the code Gravity's Events Manager shows on "Start test"; while set, every
@@ -226,6 +226,18 @@
   // and `--env production`). Apply migrations/0094_composio_connections.sql and
   // 0100_composio_project_scope.sql first. Unset, `/composio/connections`
   // returns `configured: false` and `/composio/connections/connect` answers 503.
+  //
+  // OPTIONAL SECRET — GEMINI_API_KEY (DAEX Voice, src/daexVoice.ts)
+  // Google Gemini API key used to create `gemini-live-1` interactions and mint
+  // short-lived ephemeral WebRTC auth tokens for paid DAEX plans (`plus`/`pro`/`max`).
+  // Held strictly on this Worker — never shipped to clients. Set out of band:
+  //   wrangler secret put GEMINI_API_KEY
+  //   wrangler secret put GEMINI_API_KEY --env production
+  // Apply migrations/0125_daex_voice_usage.sql first. Unset, `/voice/status`
+  // returns `configured: false` and `/voice/session` answers 503 `voice_not_configured`.
+  // Optional silent safety-cap overrides (vars, never surfaced in UI):
+  //   DAEX_VOICE_DAILY_USER_CAP_USD, DAEX_VOICE_DAILY_FLEET_CAP_USD,
+  //   DAEX_VOICE_DAILY_USER_CALL_CAP, DAEX_VOICE_DAILY_FLEET_CALL_CAP.
   // "Remove from account" signs the computer out (src/machineGrants.ts): the
   // server keeps the first refresh token of each computer's Clerk OAuth grant,
   // sealed with MACHINE_GRANT_SEAL_KEY (32 random bytes, base64,
@@ -350,7 +362,13 @@
     // local run can point at a fake GitHub; leave them at GitHub's own.
     "GITHUB_APP_CLIENT_ID": "Iv23liy35Ed4L0oQODtl",
     "GITHUB_WEB_BASE_URL": "https://github.com",
-    "GITHUB_API_BASE_URL": "https://api.github.com"
+    "GITHUB_API_BASE_URL": "https://api.github.com",
+    // DAEX Voice (`src/daexVoice.ts`) silent daily safety caps. Setting any cap
+    // to `"0"` pauses new sessions immediately without a code deploy.
+    "DAEX_VOICE_DAILY_USER_CAP_USD": "5",
+    "DAEX_VOICE_DAILY_FLEET_CAP_USD": "100",
+    "DAEX_VOICE_DAILY_USER_CALL_CAP": "120",
+    "DAEX_VOICE_DAILY_FLEET_CALL_CAP": "2000"
   },
   // REQUIRED, not optional. Cloudflare refuses a Worker's fetch to another
   // Worker of the same account through its workers.dev URL (error 1042): the
@@ -493,7 +511,12 @@
         // src/githubApp/routes.ts). The workers.dev hostname every client calls, so the sign-in's own callback (already registered) is it.
         "GITHUB_APP_INSTALL_CALLBACK_ORIGIN": "https://ade-account-directory-production.arulsharma1028.workers.dev",
         "GITHUB_WEB_BASE_URL": "https://github.com",
-        "GITHUB_API_BASE_URL": "https://api.github.com"
+        "GITHUB_API_BASE_URL": "https://api.github.com",
+        // DAEX Voice silent safety caps (restated: wrangler environments do not inherit vars).
+        "DAEX_VOICE_DAILY_USER_CAP_USD": "5",
+        "DAEX_VOICE_DAILY_FLEET_CAP_USD": "100",
+        "DAEX_VOICE_DAILY_USER_CALL_CAP": "120",
+        "DAEX_VOICE_DAILY_FLEET_CALL_CAP": "2000"
       },
       "services": [{ "binding": "ACTIVITY_RELAY", "service": "ade-push-relay" }],
       "d1_databases": [

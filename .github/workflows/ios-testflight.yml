@@ -16,11 +16,8 @@ name: iOS TestFlight
 # iOS changes from the next one. A weekly schedule also checks freshness so
 # TestFlight never silently expires even if desktop betas pause.
 #
-# It also skips when the newest build of ios-main.yml on main failed (the
-# iOS build and tests of main, which ci-pass and the beta do not wait for),
-# so a main whose Swift tests fail gets no TestFlight build. A forced
-# dispatch skips this check. When the check cannot read the runs, or finds
-# no build in the newest 100 finished runs, the build goes ahead.
+# TestFlight archives the iOS app itself on xcode-27, so it does not gate on
+# ios-main.yml (which is manual-dispatch only).
 #
 # It never fails or blocks the desktop beta. The feed does not wait for it,
 # the TestFlight step and its job continue on error, and a failure opens (or
@@ -82,8 +79,6 @@ jobs:
     continue-on-error: true
     permissions:
       contents: read
-      # Reads the newest run of ios-main.yml.
-      actions: read
     outputs:
       run: ${{ steps.gate.outputs.run }}
       sha: ${{ steps.gate.outputs.sha }}
@@ -93,6 +88,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+          filter: blob:none
           persist-credentials: false
 
       - name: Decide whether iOS changed or TestFlight is nearing expiry
@@ -104,7 +100,6 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           FORCE: ${{ inputs.force && 'true' || '' }}
           IOS_TESTFLIGHT_MAX_AGE_DAYS: "75"
-          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           if [ -n "$INPUT_SHA" ]; then
@@ -149,45 +144,6 @@ jobs:
           run=false
           if [ -n "$FORCE" ] || [ "$changed" -gt 0 ] || [ "$expiring" = true ]; then run=true; fi
           [ -n "$FORCE" ] && reason="forced; $reason"
-          # A red ios-main.yml on main means main's Swift tests fail. The
-          # check walks the newest 100 finished runs, newest first, and stops
-          # at the first whose build job ended in success or failure. Most
-          # runs skip the build (their gate says no) and still finish with
-          # success, so the check reads each run's jobs instead of its
-          # conclusion. Only a failure stops the build; a failed lookup, or
-          # no build in 100 runs, lets it go ahead.
-          if [ "$run" = true ] && [ -z "$FORCE" ]; then
-            main_conclusion=""
-            main_url=""
-            lookup="none"
-            if runs="$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ios-main.yml/runs?branch=main&status=completed&per_page=100" \
-                --jq '.workflow_runs[] | "\(.id) \(.html_url)"' 2>/dev/null)"; then
-              while read -r run_id run_url; do
-                [ -n "$run_id" ] || continue
-                if ! job="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run_id/jobs" \
-                    --jq '[.jobs[] | select(.name == "build-and-test")][0].conclusion // empty' 2>/dev/null)"; then
-                  lookup="failed"
-                  break
-                fi
-                case "$job" in
-                  success | failure) main_conclusion="$job"; main_url="$run_url"; break ;;
-                esac
-              done <<< "$runs"
-            else
-              lookup="failed"
-            fi
-            if [ "$main_conclusion" = failure ]; then
-              run=false
-              reason="the newest iOS main build failed ($main_url); $reason"
-              echo "::warning::Skipping the TestFlight build: $reason"
-            elif [ -n "$main_conclusion" ]; then
-              echo "The newest iOS main build passed ($main_url)."
-            elif [ "$lookup" = failed ]; then
-              echo "Could not read the iOS main runs; building anyway."
-            else
-              echo "No iOS main build in the newest 100 finished runs; building anyway."
-            fi
-          fi
           {
             echo "run=$run"
             echo "sha=$sha"
@@ -242,6 +198,16 @@ jobs:
           chmod +x "$bin/asc"
           echo "$bin" >> "$GITHUB_PATH"
 
+      # Reuse main's SwiftPM package cache (same path and key as
+      # ios-build-test/action.yml) so TestFlight builds skip cloning ClerkKit,
+      # Sentry, PostHog, etc. from GitHub.
+      - name: Restore SwiftPM package cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/spm-packages
+          key: spm-v1-${{ hashFiles('apps/ios/ADE.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved') }}
+          restore-keys: spm-v1-
+
       - name: Build ADE Beta and give it to testers
         id: build
         continue-on-error: true
@@ -263,6 +229,7 @@ jobs:
           DRY_RUN: ${{ inputs.dry_run && 'true' || '' }}
         run: |
           set -euo pipefail
+          export IOS_CLONED_SOURCE_PACKAGES_DIR="$HOME/spm-packages"
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           args=(--label "$LABEL" --sha "$SHA")

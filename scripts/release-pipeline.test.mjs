@@ -26,6 +26,12 @@ import {
 } from "./release-tools/check-ios-minimum.mjs";
 import { buildReleaseManifest } from "./release-tools/release-manifest.mjs";
 import { assertMachOArchitectures } from "../apps/desktop/scripts/validate-macho-arch.mjs";
+import {
+  prepareDarwinX64MachOForPostject,
+  verifyDarwinX64MachONoRelocation,
+} from "../apps/ade-cli/scripts/darwin-x64-macho-sea.mjs";
+import { runStaticBinaryStaging } from "../apps/ade-cli/scripts/build-static.mjs";
+import runtimeResourceTargets from "../apps/desktop/scripts/runtime-resource-targets.cjs";
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -674,5 +680,486 @@ test("every platform packages the JS built once and proves the app holds the sig
   const pkg = JSON.parse(fs.readFileSync(path.join(repoRoot, "apps", "desktop", "package.json"), "utf8"));
   for (const script of ["prebuild", "build"]) {
     assert.match(pkg.scripts[script], /prebuilt-js\.mjs check \|\| \(node \.\/scripts\/prebuilt-js\.mjs assert-not-prebuilt && /);
+  }
+});
+
+// Builds a thin 64-bit Mach-O executable with arbitrary load commands and exact
+// slack before the first file-backed section (__TEXT,__text) for testing
+// darwin-x64 pre-postject header compaction and post-postject no-relocation checks.
+function lcSegment64({ segname, vmaddr, vmsize, fileoff = 0n, filesize = 0n, sections = [] }) {
+  const cmdsize = 72 + sections.length * 80;
+  const buf = Buffer.alloc(cmdsize);
+  buf.writeUInt32LE(0x19, 0); // LC_SEGMENT_64
+  buf.writeUInt32LE(cmdsize, 4);
+  buf.write(segname, 8, Math.min(16, segname.length), "ascii");
+  buf.writeBigUInt64LE(vmaddr, 24);
+  buf.writeBigUInt64LE(vmsize, 32);
+  buf.writeBigUInt64LE(fileoff, 40);
+  buf.writeBigUInt64LE(filesize, 48);
+  buf.writeUInt32LE(sections.length, 64);
+  sections.forEach((sect, index) => {
+    const base = 72 + index * 80;
+    buf.write(sect.sectname, base, Math.min(16, sect.sectname.length), "ascii");
+    const sectSeg = sect.segname ?? segname;
+    buf.write(sectSeg, base + 16, Math.min(16, sectSeg.length), "ascii");
+    buf.writeBigUInt64LE(sect.addr, base + 32);
+    buf.writeBigUInt64LE(sect.size, base + 40);
+    buf.writeUInt32LE(sect.offset ?? 0, base + 48);
+    buf.writeUInt32LE(sect.align ?? 3, base + 52);
+    buf.writeUInt32LE(sect.flags ?? 0, base + 64);
+  });
+  return buf;
+}
+
+function lcUuid(hex = "0123456789abcdef0123456789abcdef") {
+  const buf = Buffer.alloc(24);
+  buf.writeUInt32LE(0x1b, 0); // LC_UUID
+  buf.writeUInt32LE(24, 4);
+  Buffer.from(hex, "hex").copy(buf, 8, 0, 16);
+  return buf;
+}
+
+function lcSourceVersion(version = 0n) {
+  const buf = Buffer.alloc(16);
+  buf.writeUInt32LE(0x2a, 0); // LC_SOURCE_VERSION
+  buf.writeUInt32LE(16, 4);
+  buf.writeBigUInt64LE(version, 8);
+  return buf;
+}
+
+function lcDataInCode(dataoff = 0, datasize = 0) {
+  const buf = Buffer.alloc(16);
+  buf.writeUInt32LE(0x29, 0); // LC_DATA_IN_CODE
+  buf.writeUInt32LE(16, 4);
+  buf.writeUInt32LE(dataoff, 8);
+  buf.writeUInt32LE(datasize, 12);
+  return buf;
+}
+
+function lcBuildVersion({ platform = 1, minos = 0x000d0500, sdk = 0x000f0200, tools = [{ tool: 3, version: 0x045b0000 }] } = {}) {
+  const cmdsize = 24 + tools.length * 8;
+  const buf = Buffer.alloc(cmdsize);
+  buf.writeUInt32LE(0x32, 0); // LC_BUILD_VERSION
+  buf.writeUInt32LE(cmdsize, 4);
+  buf.writeUInt32LE(platform, 8);
+  buf.writeUInt32LE(minos, 12);
+  buf.writeUInt32LE(sdk, 16);
+  buf.writeUInt32LE(tools.length, 20);
+  tools.forEach((entry, index) => {
+    buf.writeUInt32LE(entry.tool, 24 + index * 8);
+    buf.writeUInt32LE(entry.version, 28 + index * 8);
+  });
+  return buf;
+}
+
+function lcCodeSignature(dataoff = 0, datasize = 0) {
+  const buf = Buffer.alloc(16);
+  buf.writeUInt32LE(0x1d, 0); // LC_CODE_SIGNATURE
+  buf.writeUInt32LE(16, 4);
+  buf.writeUInt32LE(dataoff, 8);
+  buf.writeUInt32LE(datasize, 12);
+  return buf;
+}
+
+function buildDarwinX64Fixture({
+  cputype = 0x01000007,
+  filetype = 2,
+  slack = 128,
+  uuidHex = "11223344556677889900aabbccddeeff",
+  sourceVersion = 0n,
+  dataInCodeSize = 0,
+  buildVersionTools = [{ tool: 3, version: 0x045b0000 }],
+  includeCodeSignature = false,
+  includeOptionalMetadata = true,
+  includeSeaSegment = false,
+  firstSectionOffset: explicitFirstSectionOffset = null,
+  textVmaddr = 0x100000000n,
+  dataVmaddr = 0x105c3b000n,
+  threadDataAddr = 0x105c62ec8n,
+  threadBssAddr = 0x105c62ed0n,
+  threadBssSize = 0x100n,
+  linkeditVmaddr = 0x105c7b000n,
+} = {}) {
+  const dummyText = lcSegment64({
+    segname: "__TEXT",
+    vmaddr: textVmaddr,
+    vmsize: 0x2000n,
+    fileoff: 0n,
+    filesize: 0x1000n,
+    sections: [{ sectname: "__text", addr: textVmaddr + 0xa00n, size: 0x100n, offset: 0xa00, flags: 0x80000400 }],
+  });
+  const dataSeg = lcSegment64({
+    segname: "__DATA",
+    vmaddr: dataVmaddr,
+    vmsize: 0x40000n,
+    sections: [
+      { sectname: "__thread_data", addr: threadDataAddr, size: 0x8n, offset: 0xb00, flags: 0x11 },
+      { sectname: "__thread_bss", addr: threadBssAddr, size: threadBssSize, offset: 0, flags: 0x12 },
+      { sectname: "__bss", addr: dataVmaddr + 0x28000n, size: 0x200n, offset: 0, flags: 0x1 },
+    ],
+  });
+  const linkeditSeg = lcSegment64({ segname: "__LINKEDIT", vmaddr: linkeditVmaddr, vmsize: 0x4000n });
+
+  const cmds = [
+    lcSegment64({ segname: "__PAGEZERO", vmaddr: 0n, vmsize: 0x100000000n }),
+    dummyText,
+    dataSeg,
+  ];
+  if (includeSeaSegment) {
+    cmds.push(lcSegment64({
+      segname: "NODE_SEA",
+      vmaddr: dataVmaddr + 0x40000n,
+      vmsize: 0x1000n,
+      sections: [{ sectname: "__NODE_SEA_BLOB", addr: dataVmaddr + 0x40000n, size: 0x10n, offset: 0xc00, flags: 0 }],
+    }));
+  }
+  cmds.push(
+    linkeditSeg,
+    lcUuid(uuidHex),
+    lcBuildVersion({ tools: includeOptionalMetadata ? buildVersionTools : [] }),
+  );
+  if (includeOptionalMetadata) {
+    cmds.push(
+      lcSourceVersion(sourceVersion),
+      lcDataInCode(0, dataInCodeSize),
+    );
+  }
+  if (includeCodeSignature) cmds.push(lcCodeSignature(0, 0));
+
+  const cmdsBytes = Buffer.concat(cmds);
+  const firstSectionOffset = explicitFirstSectionOffset ?? (32 + cmdsBytes.length + slack);
+  // Patch __TEXT,__text offset (and __thread_data / NODE_SEA offsets) to match exact slack.
+  const textCmdOffset = 32 + cmds[0].length;
+  const full = Buffer.alloc(Math.max(0x1000, firstSectionOffset + 0x400), 0xaa);
+  full.fill(0, 0, firstSectionOffset);
+  full.writeUInt32LE(0xfeedfacf, 0);
+  full.writeUInt32LE(cputype, 4);
+  full.writeUInt32LE(filetype, 12);
+  full.writeUInt32LE(cmds.length, 16);
+  full.writeUInt32LE(cmdsBytes.length, 20);
+  cmdsBytes.copy(full, 32);
+  // Rewrite __TEXT,__text.offset (sect 0 at +72+48) to firstSectionOffset.
+  full.writeUInt32LE(firstSectionOffset, textCmdOffset + 72 + 48);
+  // Rewrite __DATA,__thread_data.offset (sect 0 at +72+48) to firstSectionOffset + 0x100.
+  const dataCmdOffset = textCmdOffset + cmds[1].length;
+  full.writeUInt32LE(firstSectionOffset + 0x100, dataCmdOffset + 72 + 48);
+  if (includeSeaSegment) {
+    const seaCmdOffset = dataCmdOffset + cmds[2].length;
+    full.writeUInt32LE(firstSectionOffset + 0x200, seaCmdOffset + 72 + 48);
+  }
+  return { buffer: full, ncmds: cmds.length, sizeofcmds: cmdsBytes.length, firstSectionOffset };
+}
+
+test("darwin-x64 Mach-O preflight frees 40 B of optional metadata when slack < 168 B and no-ops when >= 168 B", async () => {
+  const dir = tempDir("ade-macho-sea-preflight-");
+  try {
+    // 1. Node 24.24.0-like 128 B slack: frees 16 + 16 + 8 = 40 B -> 168 B, preserves LC_UUID & zeroes vacated bytes.
+    const tight = buildDarwinX64Fixture({ slack: 128 });
+    const tightPath = path.join(dir, "node-24.24");
+    fs.writeFileSync(tightPath, tight.buffer);
+    const originalPayloadTail = Buffer.from(tight.buffer.subarray(32 + tight.sizeofcmds));
+
+    const result = await prepareDarwinX64MachOForPostject(tightPath);
+    assert.equal(result.compacted, true);
+    assert.equal(result.slackBefore, 128);
+    assert.equal(result.bytesFreed, 40);
+    assert.equal(result.slackAfter, 168);
+    assert.equal(result.changes.length, 3);
+
+    const compacted = fs.readFileSync(tightPath);
+    assert.equal(compacted.readUInt32LE(16), tight.ncmds - 2, "omitted 2 commands, trimmed LC_BUILD_VERSION in place");
+    assert.equal(compacted.readUInt32LE(20), tight.sizeofcmds - 40);
+    // Vacated 40 bytes are zeroed and bytes at/after old cmdsEnd are untouched.
+    assert.equal(
+      compacted.subarray(32 + tight.sizeofcmds - 40, 32 + tight.sizeofcmds).equals(Buffer.alloc(40, 0)),
+      true,
+    );
+    assert.equal(compacted.subarray(32 + tight.sizeofcmds).equals(originalPayloadTail), true);
+
+    // Inspect compacted commands: LC_UUID preserved, LC_BUILD_VERSION keeps platform/minos/sdk with ntools=0.
+    let foundBuildVersion = false;
+    let foundUuid = false;
+    let off = 32;
+    const cmdsEnd = 32 + compacted.readUInt32LE(20);
+    while (off < cmdsEnd) {
+      const cmd = compacted.readUInt32LE(off);
+      const cmdsize = compacted.readUInt32LE(off + 4);
+      assert.notEqual(cmd, 0x2a, "empty LC_SOURCE_VERSION removed");
+      assert.notEqual(cmd, 0x29, "empty LC_DATA_IN_CODE removed");
+      if (cmd === 0x1b) {
+        foundUuid = true;
+        assert.equal(compacted.subarray(off + 8, off + 24).toString("hex"), "11223344556677889900aabbccddeeff");
+      }
+      if (cmd === 0x32) {
+        foundBuildVersion = true;
+        assert.equal(cmdsize, 24);
+        assert.equal(compacted.readUInt32LE(off + 8), 1);
+        assert.equal(compacted.readUInt32LE(off + 12), 0x000d0500);
+        assert.equal(compacted.readUInt32LE(off + 16), 0x000f0200);
+        assert.equal(compacted.readUInt32LE(off + 20), 0);
+      }
+      off += cmdsize;
+    }
+    assert.equal(foundUuid, true);
+    assert.equal(foundBuildVersion, true);
+
+    // Re-running preflight on compacted binary is a zero-write no-op.
+    const rerun = await prepareDarwinX64MachOForPostject(tightPath);
+    assert.equal(rerun.compacted, false);
+    assert.equal(rerun.slackBefore, 168);
+    assert.equal(fs.readFileSync(tightPath).equals(compacted), true);
+
+    // 2. Node 24.23.0-like >= 168 B slack: untouched no-op even when optional metadata exists.
+    const roomy = buildDarwinX64Fixture({ slack: 168 });
+    const roomyPath = path.join(dir, "node-24.23");
+    fs.writeFileSync(roomyPath, roomy.buffer);
+    const noop = await prepareDarwinX64MachOForPostject(roomyPath);
+    assert.equal(noop.compacted, false);
+    assert.equal(noop.bytesFreed, 0);
+    assert.equal(fs.readFileSync(roomyPath).equals(roomy.buffer), true);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("darwin-x64 Mach-O preflight fails closed on malformed, signed, non-empty optional data, and insufficient slack", async () => {
+  const dir = tempDir("ade-macho-sea-fail-");
+  try {
+    const valid = buildDarwinX64Fixture({ slack: 128 });
+    const cases = [
+      ["fat universal binary", machO([0x01000007, 0x0100000c]), /fat\/universal/],
+      ["arm64 thin binary", buildDarwinX64Fixture({ cputype: 0x0100000c, slack: 128 }).buffer, /cputype/],
+      ["non-MH_EXECUTE filetype", buildDarwinX64Fixture({ filetype: 6, slack: 128 }).buffer, /filetype/],
+      ["truncated load commands", valid.buffer.subarray(0, 64), /invalid Mach-O load commands range/],
+      ["signed Mach-O with LC_CODE_SIGNATURE", buildDarwinX64Fixture({ slack: 128, includeCodeSignature: true }).buffer, /LC_CODE_SIGNATURE/],
+      ["non-zero LC_SOURCE_VERSION preserved -> insufficient slack", buildDarwinX64Fixture({ slack: 128, sourceVersion: 0x0001000000000000n }).buffer, /Insufficient darwin-x64 Mach-O load-command slack/],
+      ["non-zero LC_DATA_IN_CODE preserved -> insufficient slack", buildDarwinX64Fixture({ slack: 128, dataInCodeSize: 16 }).buffer, /Insufficient darwin-x64 Mach-O load-command slack/],
+      ["non-ld LC_BUILD_VERSION tool preserved -> insufficient slack", buildDarwinX64Fixture({ slack: 128, buildVersionTools: [{ tool: 1, version: 1 }] }).buffer, /Insufficient darwin-x64 Mach-O load-command slack/],
+      ["multi-tool LC_BUILD_VERSION preserved -> insufficient slack", buildDarwinX64Fixture({ slack: 128, buildVersionTools: [{ tool: 3, version: 1 }, { tool: 1, version: 2 }] }).buffer, /Insufficient darwin-x64 Mach-O load-command slack/],
+      ["slack still < 168 even after freeing 40 B", buildDarwinX64Fixture({ slack: 120 }).buffer, /Insufficient darwin-x64 Mach-O load-command slack/],
+    ];
+
+    for (const [label, buf, pattern] of cases) {
+      const targetPath = path.join(dir, label.replace(/[^a-z0-9]/gi, "_"));
+      fs.writeFileSync(targetPath, buf);
+      await assert.rejects(prepareDarwinX64MachOForPostject(targetPath), pattern, label);
+      assert.equal(fs.readFileSync(targetPath).equals(buf), true, `${label} left file untouched`);
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("darwin-x64 post-postject verification passes when original sections stay fixed and fails closed on relocation", async () => {
+  const dir = tempDir("ade-macho-sea-verify-");
+  try {
+    const src = buildDarwinX64Fixture({ slack: 112, includeCodeSignature: true });
+    const srcPath = path.join(dir, "node-src");
+    fs.writeFileSync(srcPath, src.buffer);
+
+    // Valid postject output: 40 B optional metadata compacted before postject, NODE_SEA (+152 B) added,
+    // __LINKEDIT moved past NODE_SEA, all original sections fixed at exact offsets, 16 B slack left.
+    const good = buildDarwinX64Fixture({
+      includeOptionalMetadata: false,
+      includeSeaSegment: true,
+      firstSectionOffset: src.firstSectionOffset,
+      linkeditVmaddr: 0x105c7c000n,
+    });
+    const goodPath = path.join(dir, "postject-good");
+    fs.writeFileSync(goodPath, good.buffer);
+    const verified = await verifyDarwinX64MachONoRelocation(srcPath, goodPath);
+    assert.equal(verified.verifiedSectionCount, 4);
+    assert.equal(verified.remainingSlack, 16);
+
+    const badCases = [
+      [
+        "relocated __DATA segment",
+        buildDarwinX64Fixture({
+          includeOptionalMetadata: false,
+          includeSeaSegment: true,
+          firstSectionOffset: src.firstSectionOffset,
+          dataVmaddr: 0x105c3f000n,
+          threadDataAddr: 0x105c66ec8n,
+          threadBssAddr: 0x105c62ed0n,
+        }).buffer,
+        /Segment '__DATA' relocated/,
+      ],
+      [
+        "relocated __thread_bss section",
+        buildDarwinX64Fixture({
+          includeOptionalMetadata: false,
+          includeSeaSegment: true,
+          firstSectionOffset: src.firstSectionOffset,
+          threadBssAddr: 0x105c66ed0n,
+        }).buffer,
+        /Section '__DATA,__thread_bss' relocated/,
+      ],
+      [
+        "changed __thread_bss size",
+        buildDarwinX64Fixture({
+          includeOptionalMetadata: false,
+          includeSeaSegment: true,
+          firstSectionOffset: src.firstSectionOffset,
+          threadBssSize: 0x120n,
+        }).buffer,
+        /Section '__DATA,__thread_bss' size changed/,
+      ],
+      [
+        "shifted __TEXT,__text file offset",
+        buildDarwinX64Fixture({
+          includeOptionalMetadata: false,
+          includeSeaSegment: true,
+          firstSectionOffset: src.firstSectionOffset + 0x4000,
+        }).buffer,
+        /Section '__TEXT,__text' file offset changed/,
+      ],
+      [
+        "missing NODE_SEA segment",
+        buildDarwinX64Fixture({
+          includeOptionalMetadata: false,
+          includeSeaSegment: false,
+          firstSectionOffset: src.firstSectionOffset,
+        }).buffer,
+        /missing NODE_SEA/,
+      ],
+      [
+        "altered LC_UUID",
+        buildDarwinX64Fixture({
+          includeOptionalMetadata: false,
+          includeSeaSegment: true,
+          firstSectionOffset: src.firstSectionOffset,
+          uuidHex: "ffeeddccbbaa00998877665544332211",
+        }).buffer,
+        /LC_UUID changed/,
+      ],
+    ];
+
+    for (const [label, buf, pattern] of badCases) {
+      const badPath = path.join(dir, `bad-${label.replace(/[^a-z0-9]/gi, "_")}`);
+      fs.writeFileSync(badPath, buf);
+      await assert.rejects(verifyDarwinX64MachONoRelocation(srcPath, badPath), pattern, label);
+    }
+
+    // Remaining slack < 16 B after postject (no room left for LC_CODE_SIGNATURE) fails closed.
+    const tightSrc = buildDarwinX64Fixture({ slack: 104, includeCodeSignature: true });
+    const tightSrcPath = path.join(dir, "tight-src");
+    fs.writeFileSync(tightSrcPath, tightSrc.buffer);
+    const tightPostject = buildDarwinX64Fixture({
+      includeOptionalMetadata: false,
+      includeSeaSegment: true,
+      firstSectionOffset: tightSrc.firstSectionOffset,
+      linkeditVmaddr: 0x105c7c000n,
+    });
+    const tightPostjectPath = path.join(dir, "tight-postject");
+    fs.writeFileSync(tightPostjectPath, tightPostject.buffer);
+    await assert.rejects(
+      verifyDarwinX64MachONoRelocation(tightSrcPath, tightPostjectPath),
+      /Insufficient load-command slack remaining for codesign after postject: 8 B/,
+    );
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("darwin-x64 static staging publishes atomically only after full build and never pairs prior binary on failure or hard kill", async () => {
+  const dir = tempDir("ade-darwin-x64-staging-");
+  try {
+    const finalPath = path.join(dir, "ade-darwin-x64");
+    const stagedPath = path.join(dir, ".ade-darwin-x64.staging");
+    const archivePath = path.join(dir, "ade-darwin-x64.native.tar.gz");
+    const nativeDir = path.join(dir, "ade-darwin-x64.native");
+
+    // 1. Success: stages in the same directory so native sibling path resolves during --version,
+    //    keeps finalPath absent until build finishes, and publishes atomically via rename.
+    fs.writeFileSync(finalPath, "old-binary");
+    fs.writeFileSync(archivePath, "old-archive");
+    let seenStagedPath = null;
+    const published = await runStaticBinaryStaging({
+      target: "darwin-x64",
+      outDir: dir,
+      binaryName: "ade-darwin-x64",
+      build: async (targetBinaryPath) => {
+        seenStagedPath = targetBinaryPath;
+        assert.notEqual(targetBinaryPath, finalPath);
+        assert.equal(path.dirname(targetBinaryPath), dir);
+        assert.equal(fs.existsSync(finalPath), false, "prior final binary removed before build");
+        fs.writeFileSync(targetBinaryPath, "new-repaired-binary");
+        fs.mkdirSync(nativeDir, { recursive: true });
+        fs.writeFileSync(archivePath, "new-archive");
+        // Verify same-directory native path resolution during --version check.
+        assert.equal(fs.existsSync(path.join(path.dirname(targetBinaryPath), "ade-darwin-x64.native")), true);
+        assert.equal(fs.existsSync(finalPath), false, "final binary stays unpublished until build completes");
+      },
+    });
+    assert.equal(published.binaryPath, finalPath);
+    assert.equal(seenStagedPath, stagedPath);
+    assert.equal(fs.readFileSync(finalPath, "utf8"), "new-repaired-binary");
+    assert.equal(fs.existsSync(stagedPath), false);
+
+    // 2. Old archive + prior binary + --version failure: removes prior binary, cleans up staged
+    //    binary, rethrows the version error, and never pairs prior binary with newly written archive.
+    await assert.rejects(
+      runStaticBinaryStaging({
+        target: "darwin-x64",
+        outDir: dir,
+        binaryName: "ade-darwin-x64",
+        build: async (targetBinaryPath) => {
+          fs.writeFileSync(targetBinaryPath, "unverified-binary");
+          fs.writeFileSync(archivePath, "newer-archive-after-old");
+          throw new Error("Static ADE runtime version mismatch: simulated --version failure");
+        },
+      }),
+      /simulated --version failure/,
+    );
+    assert.equal(fs.existsSync(finalPath), false, "failed --version leaves no final binary");
+    assert.equal(fs.existsSync(stagedPath), false, "failed --version removes staged binary");
+    assert.deepEqual(runtimeResourceTargets.diffRuntimeArtifacts(dir, ["darwin-x64"]).missing, ["ade-darwin-x64"]);
+
+    // 3. Hard interruption bypassing finally (process.exit(137)): prior final binary is gone before
+    //    new archive/staged bytes are written, so finalPath stays absent and diffRuntimeArtifacts flags missing.
+    fs.writeFileSync(finalPath, "prior-final-binary");
+    fs.writeFileSync(archivePath, "prior-archive");
+    const buildStaticUrl = new URL("../apps/ade-cli/scripts/build-static.mjs", import.meta.url).href;
+    const child = spawnSync(
+      process.execPath,
+      [
+        "--input-type=module",
+        "-e",
+        `import fs from "node:fs"; import path from "node:path"; import { runStaticBinaryStaging } from ${JSON.stringify(buildStaticUrl)};
+         await runStaticBinaryStaging({
+           target: "darwin-x64",
+           outDir: ${JSON.stringify(dir)},
+           binaryName: "ade-darwin-x64",
+           build: async (targetBinaryPath) => {
+             fs.writeFileSync(targetBinaryPath, "half-injected-binary");
+             fs.writeFileSync(path.join(${JSON.stringify(dir)}, "ade-darwin-x64.native.tar.gz"), "new-archive");
+             process.exit(137);
+           },
+         });`,
+      ],
+      { encoding: "utf8" },
+    );
+    assert.equal(child.status, 137);
+    assert.equal(fs.existsSync(finalPath), false, "hard kill leaves no final binary");
+    assert.equal(fs.existsSync(stagedPath), true, "hard kill bypassed finally, leaving only non-final staging file");
+    assert.deepEqual(runtimeResourceTargets.diffRuntimeArtifacts(dir, ["darwin-x64"]).missing, ["ade-darwin-x64"]);
+
+    // 4. Non-Intel targets bypass staging and write directly to the final path unchanged.
+    const armPath = path.join(dir, "ade-darwin-arm64");
+    let armTargetPath = null;
+    await runStaticBinaryStaging({
+      target: "darwin-arm64",
+      outDir: dir,
+      binaryName: "ade-darwin-arm64",
+      build: async (targetBinaryPath) => {
+        armTargetPath = targetBinaryPath;
+        fs.writeFileSync(targetBinaryPath, "arm64-binary");
+      },
+    });
+    assert.equal(armTargetPath, armPath);
+    assert.equal(fs.readFileSync(armPath, "utf8"), "arm64-binary");
+    assert.equal(fs.existsSync(path.join(dir, ".ade-darwin-arm64.staging")), false);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
   }
 });

@@ -94,10 +94,13 @@ export function linearPreloadHelperPlugin(): Plugin {
     name: "ade:linear-preload-helper",
     apply: "build",
     enforce: "pre",
-    load(id) {
-      if (id !== PRELOAD_HELPER_ID) return null;
-      used = true;
-      return { code: HELPER_SOURCE, moduleSideEffects: false };
+    load: {
+      filter: { id: /^\0vite\/preload-helper\.js$/ },
+      handler(id) {
+        if (id !== PRELOAD_HELPER_ID) return null;
+        used = true;
+        return { code: HELPER_SOURCE, moduleSideEffects: false };
+      },
     },
     generateBundle(_options, bundle) {
       // Vite's helper walks the links per chunk; this one builds a Map of them once per call.

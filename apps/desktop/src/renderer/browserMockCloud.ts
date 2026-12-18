@@ -25,6 +25,10 @@
  * On `free`, Get Plus lands the plan a moment later, as a checkout coming back does.
  * `&mockCloudAccess=off` answers "no ADE Cloud" (the hidden state); `&mockCloudUnread=1` answers
  * the plan with the computer list unread (the web app's failed `GET /cloud/instances`).
+ * `&mockPromo=pending|paid|refused` gives the account the promo code SHIPIOS in that state;
+ * `&mockCodeDays=-1` is an account past its days to enter a code.
+ * The code box takes SHIPIOS, CLOUDMAC, FREECLOUD and ALLFREE; ENDED, USEDUP, SHARED, LATE and
+ * OFFLINE answer those refusals, and an invite with FRIEND in it is taken as a friend's.
  * Every account answers in credits (one balance the iPhone draws from too);
  * `&mockPhone=on` gives a Free account the ADE Cloud iPhone; and
  * `&mockPhoneProvider=auto|nomac|revyl` makes the account a tester with that pick.
@@ -46,9 +50,12 @@ import {
   formatCloudFreeGithubDay,
   type CloudFreeModelsLock,
   type CloudFreePlanGithubState,
+  parseCloudCode,
   planCleanupSentence,
   type CloudAccountState,
   type CloudIgnoredFiles,
+  type CloudInviteRefusalReason,
+  type CloudReferralSummary,
   type CloudMachine,
   type CloudMachinesResult,
   type CloudPlanCleanup,
@@ -114,6 +121,9 @@ function mockBackup(facts: Pick<CloudLaneBackupFacts, "branchRef" | "laneName" |
   };
 }
 import { CLOUD_PLAN_SEEN_STORAGE_KEY } from "./components/settings/cloudDashboard/cloudPlanMoment";
+
+/** The launch codes, in thousandths. */
+export const MOCK_PROMO_MILLI: Record<string, number | undefined> = { SHIPIOS: 30_000, CLOUDMAC: 30_000, FREECLOUD: 10_000, ALLFREE: 10_000 };
 
 type Scenario = "free" | "empty" | "plus" | "pro" | "max" | "downgrade" | "over" | "full" | "blocked" | "idle" | "idlepaid" | "idleheld" | "pastdue" | "limit" | "upgraded" | "emptyplus";
 const SCENARIOS: readonly Scenario[] = ["free", "empty", "plus", "pro", "max", "downgrade", "over", "full", "blocked", "idle", "idlepaid", "idleheld", "pastdue", "limit", "upgraded", "emptyplus"];
@@ -601,10 +611,16 @@ function account(fix: Fixture, machines: CloudLaneMachine[], now: number): Cloud
     rewardMilli: 20_000,
     hoursEarnedMilli: fix.earnedMilli ?? 0,
     canEnterCode: fix.planId === "free",
-    enterCodeUntil: fix.planId === "free" ? now + 21 * DAY : null,
+    enterCodeUntil: fix.planId === "free" ? now + (Number(param("mockCodeDays")) || 21) * DAY : null,
     hasReferrer: false,
     referredState: null,
+    promo: null,
   };
+  const promoState = param("mockPromo");
+  if (promoState === "pending" || promoState === "paid" || promoState === "refused") {
+    Object.assign(extra.referral as object, { canEnterCode: false, enterCodeUntil: null, promo: { code: "SHIPIOS", milli: 30_000, state: promoState } });
+    if (promoState === "paid") extra.earnedHours = { leftMilli: 30_000, usedThisPeriodMilli: 0, grantedMilli: 30_000 };
+  }
   return {
     plan: fix.planId === "free" ? "free" : "paid",
     rules: fix.planId === "free" || fix.pastDue ? "free" : "paid",
@@ -1315,7 +1331,38 @@ export function applyBrowserMockCloud(ade: any): void {
     ...mockCtoCloudHome(fix.planId !== "free", param("mockCtoCloud") === "fail"),
     redeemInvite: async (code: string) => {
       console.info(`[browser mock] cloud.redeemInvite (${code.length} chars)`);
-      if (!code.trim().toUpperCase().includes("FRIEND")) return { ok: false, reason: "unknown_code", message: "That invite code doesn't exist. Check it and try again." };
+      const entered = parseCloudCode(code);
+      const current = state as { referral?: CloudReferralSummary };
+      if (entered?.kind === "promo") {
+        // The account server's own sentences (`promoCodes.ts`).
+        const refusals: Record<string, [CloudInviteRefusalReason, string]> = {
+          ENDED: ["code_ended", "This code has ended"],
+          USEDUP: ["code_used_up", "This code has run out"],
+          SHARED: ["computer_used", "This computer already got free credits"],
+          LATE: ["too_late", "Codes are for new accounts"],
+          INVITED: ["already_referred", "You've already used an invite"],
+        };
+        const refusal = refusals[entered.code];
+        if (refusal) {
+          // As the server answers next: these accounts can't add a code any more.
+          if (["LATE", "SHARED"].includes(entered.code) && current.referral) {
+            state = { ...state, referral: { ...current.referral, canEnterCode: false, ...(entered.code === "LATE" ? { enterCodeUntil: Date.now() - 1 } : {}) } };
+          }
+          return { ok: false, reason: refusal[0], message: refusal[1] };
+        }
+        if (entered.code === "OFFLINE") return { ok: false, reason: "unavailable", message: `${BRAND.NAME} couldn't reach its account server. Try again in a moment.` };
+        const used = current.referral?.promo;
+        if (used && used.code !== entered.code) {
+          return { ok: false, reason: "code_used", message: `You've already used ${used.code}` };
+        }
+        const milli = MOCK_PROMO_MILLI[entered.code];
+        if (milli && current.referral) {
+          const referral: CloudReferralSummary = { ...current.referral, canEnterCode: false, enterCodeUntil: null, promo: { code: entered.code, milli, state: "pending" } };
+          state = { ...state, referral };
+          return { ok: true, rewarded: false, referral };
+        }
+      }
+      if (!code.trim().toUpperCase().includes("FRIEND")) return { ok: false, reason: "unknown_code", message: "DAEX doesn't know this code" };
       return { ok: true, rewarded: false, referral: (state as { referral?: unknown }).referral ?? null };
     },
   };

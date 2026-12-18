@@ -7,6 +7,7 @@ import { fileURLToPath } from "node:url";
 import path from "node:path";
 import { gzipSync } from "node:zlib";
 import { asciiBundleSource } from "../../scripts/build/asciiBundleSource";
+import { kvDbSchemaFingerprintPlugin } from "../../scripts/build/kvDbSchemaFingerprint";
 import { sharedNodeBuiltins } from "../../scripts/build/sharedNodeBuiltins";
 
 const external = [
@@ -39,6 +40,7 @@ const droidSdkOwnZod: Plugin = {
   },
 };
 const packageRoot = path.dirname(fileURLToPath(import.meta.url));
+const repoRoot = path.resolve(packageRoot, "..", "..");
 // Keep the generated tool pins inside each standalone CJS/SEA entry, but
 // avoid parsing the entire multi-platform table before a tool is requested.
 const toolPins = gzipSync(readFileSync(path.join(packageRoot, "src/services/tools/toolsManifest.generated.json"))).toString("base64");
@@ -131,6 +133,7 @@ export default defineConfig([
     // (scripts/build/sharedNodeBuiltins.ts). The plugin strips `node:` itself,
     // because tsup's own plugin would run first and claim those imports.
     esbuildPlugins: [
+      kvDbSchemaFingerprintPlugin(repoRoot),
       droidSdkOwnZod,
       sharedNodeBuiltins(),
       // A SEA has no sibling JS files. The standalone executable embeds one

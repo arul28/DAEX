@@ -1,3 +1,17 @@
+import type {
+  AgentChatGeminiVoiceStartArgs,
+  AgentChatGeminiVoiceStartResult,
+  AgentChatGeminiVoiceStopArgs,
+  AgentChatGeminiVoiceSyncArgs,
+  AgentChatGeminiVoiceSyncResult,
+  AgentChatGeminiVoiceToolArgs,
+  AgentChatGeminiVoiceToolResult,
+  DaexVoiceMintSessionArgs,
+  DaexVoiceMintSessionResult,
+  DaexVoiceSampleResult,
+  DaexVoiceStatusResult,
+  DaexVoiceUsageReportArgs,
+} from "../shared/types/chat";
 import type { SlowLinkPreference } from "../shared/slowLinkMode";
 import { supportsMacPasswordAutofill } from "../shared/macPasswordAutofill";
 import type { ProviderMachineSettingsSnapshot, ProviderMachineSettingsUpdate, ProviderMachineSettingsUpdateResult } from "../shared/providerMachineSettings";
@@ -226,6 +240,7 @@ import type {
   CtoCloudHomeMethod,
 } from "../shared/ctoCloudHome";
 import type { CloudAccountState, CloudAgentLimits, CloudComputerStatus, CloudCreateProgress, CloudInviteRedeemOutcome, CloudMachineActionArgs, CloudMachineActionResult, CloudMachinesResult, CloudOpenCheckoutResult, CloudPaidPlanId, CloudPlanCleanupPick, CloudPlanId, CloudAdProofAnswer, CloudAdSentRequest, CloudAdStartedRequest, CloudSponsoredAdAnswer, CloudSponsoredAdRequest, CloudSponsoredChoice, CloudSponsoredConsent, CloudSponsoredHideRequest, CloudSponsoredSeenRequest, CloudSponsoredState, CloudSponsoredRefusal, CloudStatus, CloudFreeModelsSeenRequest, CloudFreeModelsState } from "../shared/adeCloud";
+import type { CloudExternalApprovalInput, CloudExternalApprovalRequest } from "../shared/cloudExternalApproval";
 import type { CloudSavedChatDeleteArgs, CloudSavedChatList, CloudSavedChatPage, CloudSavedChatProofArgs, CloudSavedChatProofResult, CloudSavedChatReadArgs, CloudSavedChatsListArgs, CloudSavedChatsSettleArgs, CloudSavedChatsSettleResult, CloudSavedLaneDeleteArgs } from "../shared/cloudSavedChats";
 import type { CloudSignInEnd, CloudSignInClaudeStartArgs, CloudSignInId, CloudSignInStatus } from "../shared/cloudSignIns";
 import type { CloudAccessIpcAnswer, CloudChatSendAnswer, CloudChatSendRequest } from "../shared/adeCloudMachine";
@@ -681,6 +696,13 @@ import type {
   FilesListWorkspacesArgs,
   FilesOpenExternalPathArgs,
   FilesOpenExternalPathResult,
+  FilesAbortLocalSaveArgs,
+  FilesBeginLocalSaveArgs,
+  FilesBeginLocalSaveResult,
+  FilesFinishLocalSaveArgs,
+  FilesFinishLocalSaveResult,
+  FilesRevealLocalPathArgs,
+  FilesWriteLocalSaveChunkArgs,
   FilesQuickOpenArgs,
   FilesQuickOpenItem,
   FilesReadFileArgs,
@@ -1554,6 +1576,7 @@ import type { DatabaseCopiesBridge } from "../shared/types/startupRecovery";
 import type { ProductSurveyBridge } from "../shared/types/productSurveys";
 import { HOME_WIDGETS_IPC, type HomeClipboardState, type HomeNowPlayingCommand, type HomeNowPlayingState, type HomeWidgetsBridge } from "../shared/types/homeWidgets";
 import { BRAND } from "../shared/brand";
+import type { PromoOffer } from "../shared/promoReward";
 
 // Renderer errors reach Sentry through main over this bridge, so the
 // renderer's CSP never has to allow Sentry's host (see main/sentry/initMain.ts).
@@ -2960,6 +2983,7 @@ const CHAT_HOST_READS = new Set<string>([
   "getDraft",
   "listThreadComments",
   "getCodexRealtimeState",
+  "syncGeminiVoiceState",
   // Mod UI is live state of a Claude process on the chat's host; this window's
   // own process has none.
   "getClaudePluginUi",
@@ -6233,6 +6257,7 @@ const ptyExitEventFanout = createIpcEventFanout<PtyExitEvent>(IPC.ptyExit);
 // its own callback, so two subscriptions of one function stay two.
 const laneLifecycleEventFanout = createIpcEventFanout<LaneLifecycleEvent>(IPC.lanesLifecycleEvent);
 const cloudStatusChangedFanout = createIpcEventFanout<unknown>(IPC.cloudStatusChanged);
+const cloudExternalApprovalsFanout = createIpcEventFanout<CloudExternalApprovalRequest[]>(IPC.cloudExternalApprovalsChanged);
 // A sign-in or sign-out, another account, or a computer that rested and saved
 // again: the ADE Cloud reads kept for this window are stale. The one fanout
 // listener serves this and every `onChanged` subscriber.
@@ -11044,6 +11069,35 @@ const adeBridge = {
         callPinnedOrBoundRuntimeActionOr(pin, "chat", "getCodexRealtimeState", { args }, () =>
           ipcRenderer.invoke(IPC.agentChatCodexRealtimeState, args),
         ) as Promise<AgentChatCodexRealtimeState>,
+      geminiStart: async (
+        args: AgentChatGeminiVoiceStartArgs,
+        pin?: OpenProjectBinding | null,
+      ): Promise<AgentChatGeminiVoiceStartResult> =>
+        callPinnedOrBoundRuntimeActionOr(pin, "chat", "startGeminiVoice", { args }, () =>
+          ipcRenderer.invoke(IPC.agentChatGeminiVoiceStart, args),
+        ) as Promise<AgentChatGeminiVoiceStartResult>,
+      geminiTool: async (
+        args: AgentChatGeminiVoiceToolArgs,
+        pin?: OpenProjectBinding | null,
+      ): Promise<AgentChatGeminiVoiceToolResult> =>
+        callPinnedOrBoundRuntimeActionOr(pin, "chat", "executeGeminiVoiceTool", { args }, () =>
+          ipcRenderer.invoke(IPC.agentChatGeminiVoiceTool, args),
+        ) as Promise<AgentChatGeminiVoiceToolResult>,
+      geminiSync: async (
+        args: AgentChatGeminiVoiceSyncArgs,
+        pin?: OpenProjectBinding | null,
+      ): Promise<AgentChatGeminiVoiceSyncResult> =>
+        callPinnedOrBoundRuntimeActionOr(pin, "chat", "syncGeminiVoiceState", { args }, () =>
+          ipcRenderer.invoke(IPC.agentChatGeminiVoiceSync, args),
+        ) as Promise<AgentChatGeminiVoiceSyncResult>,
+      geminiStop: async (
+        args: AgentChatGeminiVoiceStopArgs,
+        pin?: OpenProjectBinding | null,
+      ): Promise<void> => {
+        await callPinnedOrBoundRuntimeActionOr(pin, "chat", "stopGeminiVoice", { args }, () =>
+          ipcRenderer.invoke(IPC.agentChatGeminiVoiceStop, args),
+        );
+      },
       resetMemory: async (
         args: AgentChatCodexResetMemoryArgs,
         pin?: OpenProjectBinding | null,
@@ -11066,6 +11120,36 @@ const adeBridge = {
       limit?: number;
       since?: string;
     }) => ipcRenderer.invoke(IPC.agentChatReadTranscript, args),
+  },
+  /** DAEX Voice (`gemini-live-1`): desktop-main status, ephemeral token minting, BYO Gemini key, sample preview, and OS sleep guard. */
+  voice: {
+    getStatus: (args?: { forceRefresh?: boolean }): Promise<DaexVoiceStatusResult> =>
+      ipcRenderer.invoke(IPC.voiceStatus, args),
+    saveByoKey: (key: string): Promise<{ hasByoKey: boolean; byoKeyHint: string | null; liveModelConfirmed: boolean }> =>
+      ipcRenderer.invoke(IPC.voiceSaveByoKey, { key }),
+    removeByoKey: (): Promise<{ hasByoKey: boolean; byoKeyHint: string | null }> =>
+      ipcRenderer.invoke(IPC.voiceRemoveByoKey),
+    verifyByoKey: (): Promise<{ ok: true; model: string; liveModelConfirmed: boolean } | { ok: false; message: string }> =>
+      ipcRenderer.invoke(IPC.voiceVerifyByoKey),
+    mintSession: (args: DaexVoiceMintSessionArgs): Promise<DaexVoiceMintSessionResult> =>
+      ipcRenderer.invoke(IPC.voiceMintSession, args),
+    exchangeWebRtcSdp: (args: { interactionId: string; authToken: string; offerSdp: string }): Promise<{ status: number; body: string }> =>
+      ipcRenderer.invoke(IPC.voiceExchangeWebRtcSdp, args),
+    revokeToken: (args: { interactionId: string; authToken: string; source: "daex" | "byo" }): Promise<void> =>
+      ipcRenderer.invoke(IPC.voiceRevokeToken, args),
+    reportUsage: (args: DaexVoiceUsageReportArgs): Promise<void> =>
+      ipcRenderer.invoke(IPC.voiceReportUsage, args),
+    sample: (voice: string): Promise<DaexVoiceSampleResult> =>
+      ipcRenderer.invoke(IPC.voiceSample, { voice }),
+    onSystemSuspend: (listener: (payload: { reason: "suspend" | "lock-screen" }) => void): (() => void) => {
+      const handler = (_event: Electron.IpcRendererEvent, payload: { reason: "suspend" | "lock-screen" }) => {
+        listener(payload);
+      };
+      ipcRenderer.on(IPC.voiceSystemSuspend, handler);
+      return () => {
+        ipcRenderer.removeListener(IPC.voiceSystemSuspend, handler);
+      };
+    },
   },
   /**
    * Scenes — agent-authored HTML rendered in a sandboxed frame.
@@ -13660,6 +13744,21 @@ const adeBridge = {
     openExternalPath: async (args: FilesOpenExternalPathArgs): Promise<FilesOpenExternalPathResult> => {
       return ipcRenderer.invoke(IPC.filesOpenExternalPath, args);
     },
+    beginLocalSave: async (args: FilesBeginLocalSaveArgs): Promise<FilesBeginLocalSaveResult> => {
+      return ipcRenderer.invoke(IPC.filesBeginLocalSave, args);
+    },
+    writeLocalSaveChunk: async (args: FilesWriteLocalSaveChunkArgs): Promise<void> => {
+      await ipcRenderer.invoke(IPC.filesWriteLocalSaveChunk, args);
+    },
+    finishLocalSave: async (args: FilesFinishLocalSaveArgs): Promise<FilesFinishLocalSaveResult> => {
+      return ipcRenderer.invoke(IPC.filesFinishLocalSave, args);
+    },
+    abortLocalSave: async (args: FilesAbortLocalSaveArgs): Promise<void> => {
+      await ipcRenderer.invoke(IPC.filesAbortLocalSave, args);
+    },
+    revealLocalPath: async (args: FilesRevealLocalPathArgs): Promise<void> => {
+      await ipcRenderer.invoke(IPC.filesRevealLocalPath, args);
+    },
     readFile: async (
       args: FilesReadFileArgs,
       pin?: OpenProjectBinding | null,
@@ -14866,6 +14965,9 @@ const adeBridge = {
       ipcRenderer.invoke(IPC.accountPollDeviceLogin, args),
     cancelDeviceLogin: (args: { sessionId: string }): Promise<AdeAccountStatus> =>
       ipcRenderer.invoke(IPC.accountCancelDeviceLogin, args),
+    // Signed out, account level: no pin.
+    promoOffer: (code: string): Promise<PromoOffer> =>
+      ipcRenderer.invoke(IPC.accountPromoOffer, { code }),
     signOut: (): Promise<AdeAccountStatus> =>
       ipcRenderer.invoke(IPC.accountSignOut),
     // Account level, no pin: main deletes the account with its own token.
@@ -15054,6 +15156,16 @@ const adeBridge = {
       ipcRenderer.invoke(IPC.cloudReconnectMachine, args),
     /** ADE Cloud's status changed; read it again. */
     onStatusChanged: (cb: () => void): (() => void) => cloudStatusChangedFanout(() => cb()),
+    /** Pending out-of-chat approval cards (terminal CLI and DAEX MCP). */
+    listExternalApprovals: (): Promise<CloudExternalApprovalRequest[]> =>
+      ipcRenderer.invoke(IPC.cloudListExternalApprovals),
+    respondExternalApproval: (
+      id: string,
+      answer: CloudExternalApprovalInput,
+    ): Promise<{ resolved: boolean }> =>
+      ipcRenderer.invoke(IPC.cloudRespondExternalApproval, { id, decision: answer.decision, ...(answer.choice ? { choice: answer.choice } : {}) }),
+    onExternalApprovalsChanged: (cb: (approvals: CloudExternalApprovalRequest[]) => void): (() => void) =>
+      cloudExternalApprovalsFanout((approvals) => cb(Array.isArray(approvals) ? approvals : [])),
     /** Saved chats: account-level, so no pin. Reads a computer's copy while it can't answer. */
     savedChats: {
       list: (args: CloudSavedChatsListArgs): Promise<CloudSavedChatList | null> => ipcRenderer.invoke(IPC.cloudSavedChatsList, args),

@@ -50,6 +50,18 @@ import {
   type AppOpenSystemSettingsPaneResult,
 } from "../../../shared/types/systemSettings";
 import { createBuiltInBrowserIpcArgParsers } from "./builtInBrowserIpcArgs";
+import { createDaexVoiceMainService } from "../voice/daexVoiceMainService";
+import type {
+  AgentChatGeminiVoiceStartArgs,
+  AgentChatGeminiVoiceStartResult,
+  AgentChatGeminiVoiceStopArgs,
+  AgentChatGeminiVoiceSyncArgs,
+  AgentChatGeminiVoiceSyncResult,
+  AgentChatGeminiVoiceToolArgs,
+  AgentChatGeminiVoiceToolResult,
+  DaexVoiceMintSessionArgs,
+  DaexVoiceUsageReportArgs,
+} from "../../../shared/types";
 import type {
   KeepAwakeFixResult,
   KeepAwakeSnapshot,
@@ -1159,6 +1171,8 @@ import {
 } from "../../../../../ade-cli/src/services/account/sharedAccountAuthService";
 import { switchDesktopUpdateTrack } from "../updates/accountTrackSync";
 import { readLocalAccountMachineKey } from "../../../../../ade-cli/src/services/account/accountMachineSignOut";
+import { chatLocateSaysMissing, readChatLocateScope, unwrapChatLocateAnswer } from "../../../shared/chatLocateAnswer";
+import type { ChatLocateAnswer } from "../deeplinks/ownerAwareNavigation";
 import { readMachinesForgottenAt, recordMachinesForgotten } from "../remoteRuntime/machinesForgottenMarker";
 import { setCloudApiMachineIdentity } from "../../../shared/cloudApiClient";
 import { resolveMachineAdeLayout } from "../../../../../ade-cli/src/services/projects/machineLayout";
@@ -1291,6 +1305,8 @@ import { buildPublicIssueUrl, osFamilyOf } from "../../../shared/publicIssueLink
 import { listWebhookAutomations } from "../automations/webhookAutomationFactory";
 import { rendererCspHookCounts } from "../../rendererCsp";
 import { BRAND } from "../../../shared/brand";
+import type { PromoOffer } from "../../../shared/promoReward";
+import { parseCloudCode } from "../../../../../account-directory/src/cloud/inviteCode";
 import { ADE_DIR_NAME_PATTERN, resolveDefaultAdeHome } from "../../../shared/adeDirNames";
 
 const APP_RESOURCE_USAGE_CACHE_MS = 900;
@@ -1967,6 +1983,8 @@ function prChatLinkBoolean(raw: unknown, field: string): boolean | undefined {
 
 /** How long an Activity open waits on one account read before it goes on without it. */
 const ATTENTION_ACCOUNT_READ_MS = 6_000;
+/** How long a link waits for a computer to say which project holds a chat. */
+const CHAT_LOCATE_TIMEOUT_MS = 5_000;
 /** A live computer on a list read this recently wins over a missing saved-chat answer. */
 const SAVED_CHAT_LIVE_LIST_MS = 5 * 60_000;
 
@@ -10666,6 +10684,47 @@ export function registerIpc({
     return ctx.agentChatService.getCodexRealtimeState({ sessionId: arg.sessionId, token: arg.token });
   });
 
+  handle(IPC.agentChatGeminiVoiceStart, async (_event, arg: AgentChatGeminiVoiceStartArgs): Promise<AgentChatGeminiVoiceStartResult> => {
+    const ctx = ensureAgentChatContext();
+    if (!arg || typeof arg.sessionId !== "string") throw new Error("A chat session id is required.");
+    return ctx.agentChatService.startGeminiVoice({
+      sessionId: arg.sessionId,
+      preferences: arg.preferences ?? null,
+      fallbackFrom: arg.fallbackFrom ?? null,
+      openSurfaces: Array.isArray(arg.openSurfaces) ? arg.openSurfaces : undefined,
+    });
+  });
+
+  handle(IPC.agentChatGeminiVoiceTool, async (_event, arg: AgentChatGeminiVoiceToolArgs): Promise<AgentChatGeminiVoiceToolResult> => {
+    const ctx = ensureAgentChatContext();
+    if (!arg || typeof arg.sessionId !== "string" || typeof arg.token !== "string" || typeof arg.name !== "string") {
+      throw new Error("A chat session id, voice token, and tool name are required.");
+    }
+    return ctx.agentChatService.executeGeminiVoiceTool({
+      sessionId: arg.sessionId,
+      token: arg.token,
+      callId: typeof arg.callId === "string" ? arg.callId : "",
+      name: arg.name,
+      arguments: arg.arguments && typeof arg.arguments === "object" && !Array.isArray(arg.arguments)
+        ? arg.arguments
+        : undefined,
+    });
+  });
+
+  handle(IPC.agentChatGeminiVoiceSync, async (_event, arg: AgentChatGeminiVoiceSyncArgs): Promise<AgentChatGeminiVoiceSyncResult> => {
+    const ctx = ensureAgentChatContext();
+    if (!arg || typeof arg.sessionId !== "string" || typeof arg.token !== "string") {
+      throw new Error("A chat session id and voice token are required.");
+    }
+    return ctx.agentChatService.syncGeminiVoiceState(arg);
+  });
+
+  handle(IPC.agentChatGeminiVoiceStop, async (_event, arg: AgentChatGeminiVoiceStopArgs): Promise<void> => {
+    const ctx = ensureAgentChatContext();
+    if (!arg || typeof arg.sessionId !== "string") throw new Error("A chat session id is required.");
+    await ctx.agentChatService.stopGeminiVoice(arg);
+  });
+
   handle(IPC.agentChatGoalControl, async (_event, arg: { op?: unknown; args?: AgentChatGoalArgs }): Promise<ChatGoal | null> => {
     const ctx = ensureAgentChatContext();
     const args = withoutRendererRuntimeActor(arg?.args ?? ({} as AgentChatGoalArgs));
@@ -14238,6 +14297,65 @@ export function registerIpc({
     approval: await composioClient.resolveApproval(args.requestId, args.decision),
   }));
 
+  // DAEX Voice (`gemini-live-1`): ephemeral token minting via account-directory
+  // (paid plans) or BYO Gemini API key stored via `apiKeyStore`, plus usage
+  // settlement, sample preview, and OS sleep/screen-lock auto-hangup.
+  const daexVoiceMain = createDaexVoiceMainService({
+    getDirectoryBaseUrl: () => accountBridge.directoryBaseUrl(),
+    getAccountToken: async () => (accountBridge.status().signedIn ? await accountBridge.getAccessToken().catch(() => null) : null),
+    isSignedIn: () => accountBridge.status().signedIn,
+    getMachineKey: () => {
+      try {
+        return getOrCreateLocalAccountMachineIdentity().machineKey;
+      } catch {
+        return null;
+      }
+    },
+    sampleCacheDir: path.join(app.getPath("userData"), "voice-samples-v2"),
+    logger: getCtx().logger,
+    analytics: productAnalyticsService ?? null,
+  });
+  handle(IPC.voiceStatus, async (_event, args?: { forceRefresh?: boolean }) =>
+    await daexVoiceMain.getStatus(args),
+  );
+  handle(IPC.voiceSaveByoKey, async (_event, args: { key: string }) =>
+    await daexVoiceMain.saveByoKey(typeof args?.key === "string" ? args.key : ""),
+  );
+  handle(IPC.voiceRemoveByoKey, async () => await daexVoiceMain.removeByoKey());
+  handle(IPC.voiceVerifyByoKey, async () => await daexVoiceMain.verifyByoKey());
+  handle(IPC.voiceMintSession, async (_event, args: DaexVoiceMintSessionArgs) =>
+    await daexVoiceMain.mintSession(args),
+  );
+  handle(IPC.voiceExchangeWebRtcSdp, async (_event, args: { interactionId: string; authToken: string; offerSdp: string }) =>
+    await daexVoiceMain.exchangeWebRtcSdp(args),
+  );
+  handle(IPC.voiceRevokeToken, async (_event, args: { interactionId: string; authToken: string; source: "daex" | "byo" }) => {
+    await daexVoiceMain.revokeToken(args);
+  });
+  handle(IPC.voiceReportUsage, async (_event, args: DaexVoiceUsageReportArgs) => {
+    await daexVoiceMain.reportUsage(args);
+  });
+  handle(IPC.voiceSample, async (_event, args: { voice: string }) =>
+    await daexVoiceMain.sampleVoice(typeof args?.voice === "string" ? args.voice : ""),
+  );
+
+  // Auto-hangup any live desktop voice call when the OS sleeps or locks screen (macOS & Windows).
+  const broadcastVoiceSuspend = (reason: "suspend" | "lock-screen") => {
+    for (const win of BrowserWindow.getAllWindows()) {
+      if (!win.isDestroyed()) {
+        win.webContents.send(IPC.voiceSystemSuspend, { reason });
+      }
+    }
+  };
+  const onVoiceSuspend = () => broadcastVoiceSuspend("suspend");
+  const onVoiceLockScreen = () => broadcastVoiceSuspend("lock-screen");
+  powerMonitor.on("suspend", onVoiceSuspend);
+  powerMonitor.on("lock-screen", onVoiceLockScreen);
+  app.once("will-quit", () => {
+    powerMonitor.removeListener("suspend", onVoiceSuspend);
+    powerMonitor.removeListener("lock-screen", onVoiceLockScreen);
+  });
+
   const accountMigrationRunner = createAccountMigrationRunner({
     accountBridge,
     getAccountMigrationGeneration: () => accountBridge.getMigrationGeneration(),
@@ -14423,6 +14541,12 @@ export function registerIpc({
       return accountBridge.status();
     },
   );
+
+  // Main asks, not the renderer: the packaged page's policy (`rendererCsp.ts`) keeps it off the network.
+  handle(IPC.accountPromoOffer, async (_event, arg: { code?: unknown }): Promise<PromoOffer> => {
+    const code = parseCloudCode(arg?.code);
+    return code?.kind === "promo" ? await accountBridge.promoOffer(code.code) : { state: "closed" };
+  });
 
   handle(IPC.accountSignOut, async (): Promise<AdeAccountStatus> => {
     const status = accountBridge.signOut();
@@ -16004,6 +16128,41 @@ export function registerIpc({
     resolveTargetNameForMachineKey: runtimeBridge.resolveTargetNameForMachineKey,
     readRemoteArtifactRange: runtimeBridge.readRemoteArtifactRange,
     remoteLinkRoundTripMs: runtimeBridge.remoteLinkRoundTripMs,
+    /**
+     * Which project holds a chat on one of the account's computers (`chats.locate`
+     * on that computer's brain), for a link that names the computer but not the
+     * project. Pairs as an Activity open does; never wakes a sleeping cloud
+     * computer. Null when it can't say (not there, offline, an older brain).
+     */
+    async locateChatOnMachine(machineKey: string, sessionId: string): Promise<ChatLocateAnswer | null> {
+      const key = machineKey.trim();
+      const id = sessionId.trim();
+      if (!key || !id) return null;
+      const readScope = (answer: unknown): ChatLocateAnswer | null => {
+        const value = unwrapChatLocateAnswer(answer);
+        if (chatLocateSaysMissing(value)) return { state: "missing" };
+        const scope = readChatLocateScope(value);
+        return scope?.kind === "project" ? { state: "found", projectId: scope.projectId } : null;
+      };
+      try {
+        if (sameMachineKey(key, runtimeBridge.getLocalMachineIdentity().machineKey)) {
+          const pool = localRuntimeConnectionPool;
+          return pool ? readScope(await pool.callSync<unknown>("chats.locate", { sessionId: id }, { timeoutMs: CHAT_LOCATE_TIMEOUT_MS })) : null;
+        }
+        const reached = await machineConnector.connect(key, { connect: false });
+        if (!reached.ok || reached.address.kind !== "remote") return null;
+        if (await cloudMachineAsleep(key) === true) return null;
+        return readScope(await runtimeBridge.callMachineMethod<unknown>(
+          reached.address.targetId,
+          "chats.locate",
+          { sessionId: id },
+          { timeoutMs: CHAT_LOCATE_TIMEOUT_MS },
+        ));
+      } catch (error) {
+        getCtx().logger.info("deeplink.chat_locate_failed", { error: getErrorMessage(error) });
+        return null;
+      }
+    },
     async openAttentionProject(args: {
       machineKey: string;
       projectId: string;

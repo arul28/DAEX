@@ -131,12 +131,17 @@ struct ADEToastMessage: Equatable, Identifiable {
   /// Why, in one plain line under the headline. Keep the headline short and
   /// put the reason here rather than joining both with a colon.
   var detail: String? = nil
+  /// A promo code whose free credits this toast announces: it shows the gift and the code, and stays a little longer.
+  var giftCode: String? = nil
+  /// Where a promo code stands (`CloudPhonePromoUse.noticeKey`): a page showing the same in view replaces this toast.
+  var promoKey: String? = nil
 
   static func == (lhs: ADEToastMessage, rhs: ADEToastMessage) -> Bool {
     lhs.id == rhs.id
   }
 
   var symbol: String {
+    if giftCode != nil { return "gift.fill" }
     switch kind {
     case .success: return "checkmark.circle.fill"
     case .failure: return "exclamationmark.circle.fill"
@@ -145,6 +150,7 @@ struct ADEToastMessage: Equatable, Identifiable {
   }
 
   var tint: Color {
+    if giftCode != nil { return CloudBrandColor.lampText }
     switch kind {
     case .success: return ADEColor.success
     case .failure: return ADEColor.danger
@@ -154,6 +160,7 @@ struct ADEToastMessage: Equatable, Identifiable {
 
   /// A failure stays long enough to read its reason.
   var duration: Duration {
+    if giftCode != nil { return .seconds(6) }
     if action != nil { return .seconds(6) }
     return kind == .failure ? .seconds(5) : .seconds(3)
   }
@@ -184,10 +191,19 @@ private struct ADEToastPill: View {
         .foregroundStyle(message.tint)
         .accessibilityHidden(true)
       VStack(alignment: .leading, spacing: 3) {
-        Text(message.text)
-          .font(.subheadline.weight(.semibold))
+        let title = Text(message.text)
+          .font(message.giftCode == nil ? .subheadline.weight(.semibold) : .headline.weight(.bold))
           .foregroundStyle(ADEColor.textPrimary)
           .lineLimit(typeSize.isAccessibilitySize ? nil : 2)
+        // The code beside the amount while its credits are still to come.
+        if let code = message.giftCode, message.detail != nil {
+          ViewThatFits(in: .horizontal) {
+            HStack(spacing: 10) { title; PromoCodeChip(code: code).fixedSize() }
+            VStack(alignment: .leading, spacing: 5) { title; PromoCodeChip(code: code) }
+          }
+        } else {
+          title
+        }
         if let detail = message.detail, !detail.isEmpty {
           Text(detail)
             .font(.footnote)
@@ -225,9 +241,11 @@ private struct ADEToastModifier: ViewModifier {
   var bottomInset: CGFloat = 0
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
+  private var saidOnPage: Bool { message?.promoKey.map(PromoInView.shared.shows) ?? false }
+
   func body(content: Content) -> some View {
     content.overlay(alignment: .bottom) {
-      if let message {
+      if let message, !saidOnPage {
         ADEToastPill(message: message) {
           message.action?.perform()
           self.message = nil
@@ -255,10 +273,44 @@ private struct ADEToastModifier: ViewModifier {
       }
     }
     .animation(ADEMotion.emphasis(reduceMotion: reduceMotion), value: message)
+    .onChange(of: saidOnPage) { _, said in if said { message = nil } }
+  }
+}
+
+/// The promo code states now readable on a page, so a toast doesn't repeat
+/// them (the desktop's `promoInView.ts`).
+@MainActor @Observable
+final class PromoInView {
+  static let shared = PromoInView()
+  private var keys: [UUID: String] = [:]
+
+  func shows(_ key: String) -> Bool { keys.values.contains(key) }
+  func set(_ key: String?, for id: UUID) {
+    if keys[id] != key { keys[id] = key }
+  }
+}
+
+private struct PromoInViewModifier: ViewModifier {
+  /// Nil: this view says nothing about a promo code.
+  let key: String?
+  @State private var id = UUID()
+  @State private var visible = false
+
+  func body(content: Content) -> some View {
+    content
+      .onScrollVisibilityChange(threshold: 0.5) { visible = $0 }
+      .onChange(of: visible ? key : nil, initial: true) { _, shown in PromoInView.shared.set(shown, for: id) }
+      .onDisappear {
+        visible = false
+        PromoInView.shared.set(nil, for: id)
+      }
   }
 }
 
 extension View {
+  /// Marks the view that says where a promo code stands, while it is scrolled into view.
+  func saysPromo(_ key: String?) -> some View { modifier(PromoInViewModifier(key: key)) }
+
   /// Shows `message` as a floating pill for 3 s (5 s for a failure, 6 s
   /// with an action). `bottomInset` lifts it
   /// above a bar the screen keeps at the bottom.

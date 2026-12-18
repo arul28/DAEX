@@ -211,6 +211,41 @@ export function captureCloudReferral(env: CloudEnv, waitUntil: CloudWaitUntil, u
   })());
 }
 
+export type CloudPromoEvent = {
+  /** `redeemed`: accepted. `refused`: not accepted. `paid`: the credits landed. `payout_refused`: they can't. */
+  step: "redeemed" | "refused" | "paid" | "payout_refused";
+  /** A code DAEX made (`cloud_promo_codes`), never what a person typed. */
+  code?: string;
+  milli?: number;
+  /** Why it was refused (`CloudInviteRefusalReason`). */
+  reason?: string;
+  /** How the code arrived: a person's app, or the sign-up that carried it. */
+  via?: "app" | "sign_up";
+};
+
+/** One `ade_cloud_promo_code` per account, step, code and reason, and hour for a refusal, so a retry stays one event. */
+export function captureCloudPromo(env: CloudEnv, waitUntil: CloudWaitUntil, userId: string, event: CloudPromoEvent, now: number): void {
+  if (!env.POSTHOG_PROJECT_TOKEN?.trim()) return;
+  const bucket = event.step === "refused" ? Math.floor(now / HOUR_MS) * HOUR_MS : 0;
+  hold(waitUntil, (async () => {
+    await sendAnalyticsEvent(env, {
+      event: "ade_cloud_promo_code",
+      distinct_id: await accountDistinctId(userId),
+      uuid: await uuidFromSeed(`ade-cloud-promo-v1:${userId}:${event.step}:${event.code ?? ""}:${event.reason ?? ""}:${bucket}`),
+      timestamp: new Date(now).toISOString(),
+      properties: {
+        client: "account",
+        step: event.step,
+        ...(event.code ? { promo_code: event.code } : {}),
+        ...(event.milli !== undefined ? { credits_milli: event.milli } : {}),
+        ...(event.reason ? { reason: event.reason } : {}),
+        ...(event.via ? { via: event.via } : {}),
+        $geoip_disable: true,
+      },
+    });
+  })());
+}
+
 /**
  * - `claimed`: a computer's free plan went to this account.
  * - `restored`: an account refused before claimed a computer of its own.
@@ -716,6 +751,72 @@ export function captureJevBonus(env: AnalyticsEnv, waitUntil: CloudWaitUntil, us
         ...(call.inputTokens !== undefined ? { input_tokens: call.inputTokens } : {}),
         latency_ms: call.durationMs,
         sample_weight: refusalKey ? 1 : JEV_SAMPLE_WEIGHT,
+        $geoip_disable: true,
+      },
+    });
+  })());
+}
+
+/* ---- DAEX Voice (`daexVoice.ts`) ---- */
+
+const VOICE_REFUSAL_KEYS_MAX = 1_000;
+/** Refusals this isolate already sent this hour so client retry loops cost one PostHog event. */
+const voiceRefusalsSent = new Set<string>();
+
+export type DaexVoiceAnalyticsEvent = {
+  route: string;
+  status: number;
+  reason?: string;
+  plan?: CloudPlanId;
+  durationSeconds?: number;
+  estimatedCostMicros?: number;
+  latencyMs: number;
+  /** Optional private dedupe seed (hashed into `uuid`, never sent as a property). */
+  seedKey?: string;
+};
+
+/**
+ * One `ade_daex_voice` event per session start/refusal (rate-limited to one per
+ * account, route, reason, and hour) or settled usage report. Closed fields
+ * only: never transcripts, prompts, keys, or interaction IDs.
+ */
+export function captureDaexVoice(
+  env: AnalyticsEnv,
+  waitUntil: CloudWaitUntil,
+  userId: string,
+  event: DaexVoiceAnalyticsEvent,
+  now: number,
+): void {
+  if (!env.POSTHOG_PROJECT_TOKEN?.trim()) return;
+  const refusalKey = event.reason
+    ? `${userId}:${event.route}:${event.reason}:${Math.floor(now / HOUR_MS)}`
+    : null;
+  if (refusalKey) {
+    if (voiceRefusalsSent.has(refusalKey)) return;
+    if (voiceRefusalsSent.size >= VOICE_REFUSAL_KEYS_MAX) voiceRefusalsSent.clear();
+    voiceRefusalsSent.add(refusalKey);
+  }
+  const dedupeSeed = refusalKey
+    ? `ade-daex-voice-refusal-v1:${refusalKey}`
+    : event.seedKey
+      ? `ade-daex-voice-v1:${userId}:${event.seedKey}`
+      : null;
+  hold(waitUntil, (async () => {
+    await sendAnalyticsEvent(env, {
+      event: "ade_daex_voice",
+      distinct_id: await accountDistinctId(userId),
+      uuid: dedupeSeed ? await uuidFromSeed(dedupeSeed) : crypto.randomUUID(),
+      timestamp: new Date(now).toISOString(),
+      properties: {
+        client: "account",
+        route: event.route,
+        result: event.reason ? "refused" : "ok",
+        status: event.status,
+        ...(event.reason ? { reason: event.reason } : {}),
+        ...(event.plan ? { plan: event.plan } : {}),
+        ...(event.durationSeconds != null ? { duration_seconds: event.durationSeconds } : {}),
+        ...(event.estimatedCostMicros != null ? { estimated_cost_micros: event.estimatedCostMicros } : {}),
+        latency_ms: event.latencyMs,
         $geoip_disable: true,
       },
     });

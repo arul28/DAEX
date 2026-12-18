@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from "react";
 import Papa from "papaparse";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { CaretDown, CaretUp, Code, MagnifyingGlass, Table } from "@phosphor-icons/react";
+import { plainErrorText } from "../../../../lib/plainError";
 import { COLORS, fgTint } from "../../../lanes/laneDesignTokens";
 import { CodeViewer } from "./CodeViewer";
 import type { ViewerProps } from "./types";
@@ -35,6 +36,8 @@ export function CsvViewer(props: ViewerProps) {
   const [rows, setRows] = useState<string[][]>([]);
   const [parsing, setParsing] = useState(true);
   const [truncated, setTruncated] = useState(false);
+  const [streamError, setStreamError] = useState<string | null>(null);
+  const [retryNonce, setRetryNonce] = useState(0);
   const [filter, setFilter] = useState("");
   const [sort, setSort] = useState<SortState>(null);
   const scrollRef = useRef<HTMLDivElement | null>(null);
@@ -55,18 +58,25 @@ export function CsvViewer(props: ViewerProps) {
     let cancelled = false;
     setParsing(true);
     setTruncated(false);
+    setStreamError(null);
     (async () => {
       const live = liveText;
       let text = live ?? content.content;
       let next: number | null = live == null && content.isPartial ? content.nextOffset ?? null : null;
       let guard = 0;
-      while (next != null) {
-        const page = await files.readFileRange({ workspaceId, path: tab.path, offset: next, length: 512 * 1024 });
+      try {
+        while (next != null) {
+          const page = await files.readFileRange({ workspaceId, path: tab.path, offset: next, length: 512 * 1024 });
+          if (cancelled) return;
+          text += page.content;
+          next = page.nextOffset;
+          if (++guard > 10_000) break;
+        }
+      } catch (err) {
         if (cancelled) return;
-        text += page.content;
-        next = page.nextOffset;
-        if (++guard > 10_000) break;
+        setStreamError(plainErrorText(err, "Could not load the rest of this CSV."));
       }
+      if (cancelled) return;
       Papa.parse<string[]>(text, {
         delimiter,
         worker: true,
@@ -89,7 +99,7 @@ export function CsvViewer(props: ViewerProps) {
     return () => {
       cancelled = true;
     };
-  }, [files, workspaceId, tab.id, tab.path, content.content, content.isPartial, content.nextOffset, delimiter, liveText, mode, registry]);
+  }, [files, workspaceId, tab.id, tab.path, content.content, content.isPartial, content.nextOffset, delimiter, liveText, mode, registry, retryNonce]);
 
   const header = rows[0] ?? [];
   const bodyRows = useMemo(() => rows.slice(1), [rows]);
@@ -169,9 +179,25 @@ export function CsvViewer(props: ViewerProps) {
             style={{ borderColor: COLORS.border, color: COLORS.textPrimary, minWidth: 180 }}
           />
         </div>
-        <span className="ml-auto text-xs" style={{ color: COLORS.textDim }}>
-          {visibleIndexes.length.toLocaleString()} / {bodyRows.length.toLocaleString()} rows
-          {truncated ? ` · capped at ${MAX_ROWS.toLocaleString()}` : ""}
+        <span className="ml-auto flex items-center gap-2 text-xs" style={{ color: COLORS.textDim }}>
+          {streamError ? (
+            <>
+              <span style={{ color: COLORS.danger }}>{streamError}</span>
+              <button
+                type="button"
+                onClick={() => setRetryNonce((n) => n + 1)}
+                className="underline hover:opacity-80"
+                style={{ color: COLORS.textPrimary }}
+              >
+                Retry
+              </button>
+              <span>·</span>
+            </>
+          ) : null}
+          <span>
+            {visibleIndexes.length.toLocaleString()} / {bodyRows.length.toLocaleString()} rows
+            {truncated ? ` · capped at ${MAX_ROWS.toLocaleString()}` : ""}
+          </span>
         </span>
       </div>
 

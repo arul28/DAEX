@@ -25,6 +25,7 @@ import {
   Sparkle,
   UserCircle,
   UsersThree,
+  Waveform,
   Wrench,
   X,
 } from "@phosphor-icons/react";
@@ -53,6 +54,7 @@ const TAB_ICONS: Record<SettingsTabId, PhosphorIcon> = {
   appearance: Palette,
   keyboard: Keyboard,
   chat: ChatCircle,
+  voice: Waveform,
   agents: Sparkle,
   integrations: PuzzlePiece,
   passwords: Password,
@@ -80,6 +82,7 @@ const TAB_TONES: Record<SettingsTabId, SettingsTone> = {
   appearance: "pink",
   keyboard: "slate",
   chat: "green",
+  voice: "teal",
   agents: "violet",
   integrations: "amber",
   passwords: "amber",

@@ -705,6 +705,7 @@ import {
   chatReportsToParent,
   isAdeFreeModelId,
 } from "../../../shared/adeFreeModels";
+import { spawnReportingTakenOver } from "../../../shared/sessionSpawnNesting";
 import type { FreeModelsRelay, FreeModelsRelayRegistration } from "../freeModels/freeModelsRelay";
 import {
   ADE_FREE_MODELS_SIGN_IN_MESSAGE,
@@ -761,6 +762,10 @@ import {
   resolvePinnedCursorAgentCli,
 } from "../ai/pinnedProviderTools";
 import { createCodexVoiceSessions } from "./codexVoiceSession";
+import { createGeminiVoiceSessions } from "./geminiVoiceSession";
+import { sessionLaneDisplayName } from "../../../shared/laneDisplayName";
+import type { VoiceActionServicesMap } from "./geminiVoiceTools";
+import { createVoiceLiveTraceStore } from "./voiceLiveTrace";
 import type { FeatureAnalytics } from "../analytics/featureProductAnalytics";
 import { reportCtoLearning } from "../analytics/ctoLearningProductAnalytics";
 import { parseStructuredOutput, withTimeout } from "../ai/utils";
@@ -1558,7 +1563,7 @@ import {
 } from "../ai/providerRuntimeHealth";
 import { savedSignInPresent } from "../ai/providerConnectionStatus";
 import { resolveAdeLayout } from "../../../shared/adeLayout";
-import { buildDeeplink, type DeeplinkTarget } from "../../../shared/deeplinks";
+import { buildDeeplink, type BuildOptions, type DeeplinkOwnership, type DeeplinkTarget } from "../../../shared/deeplinks";
 import {
   MCP_APP_RESOURCE_MIME_TYPE,
   MCP_APP_TOOL_CALL_METADATA_KEY,
@@ -6351,6 +6356,9 @@ function signalChildProcessTree(
   child: ChildProcessWithoutNullStreams,
   signal: NodeJS.Signals,
 ): boolean {
+  if ((child.exitCode ?? null) !== null || (child.signalCode ?? null) !== null) {
+    return false;
+  }
   if (process.platform === "win32") {
     return terminateProcessTree(child, signal);
   }
@@ -14515,6 +14523,8 @@ export function createAgentChatService(args: {
   museQuota?: MuseQuotaStore;
   /** The owning runtime supplies its own connected-apps approval domain and transport. */
   callAppsMcp?: (input: Record<string, unknown>) => Promise<unknown>;
+  /** Late-bound in-process ADE action domain services for DAEX Voice's curated tools. */
+  getVoiceActionServices?: () => VoiceActionServicesMap | null;
   pipeMcp?: (stream: import("node:stream").Duplex, target:
     | { url: string; headers?: Record<string, string> }
     | { serverName: string; projectRoot: string; cwd: string; isPersonalChat: boolean }
@@ -14611,6 +14621,13 @@ export function createAgentChatService(args: {
    * two synced brains from both sending the same row.
    */
   getLocalMachineKey?: () => string | null;
+  /**
+   * This computer and project, for links to this project's chats in notices
+   * (a subagent waiting on the user, a plan handed to a new chat): with the
+   * project, another computer opens the chat without searching for it. Null
+   * or absent for a runtime with no project (personal chats). Never throws.
+   */
+  getLinkOwnership?: () => DeeplinkOwnership | null;
   prService?: ReturnType<typeof createPrService> | null;
   /**
    * The id this project's events carry in the DAEX MCP event hub (the brain
@@ -17076,6 +17093,7 @@ export function createAgentChatService(args: {
   const persistedReadOnlyStateFacts = createStampedFileFactCache<{
     state: PersistedChatState;
     hasExplicitSdkSessionId: boolean;
+    fromRecovery?: boolean;
   } | null>({ maxEntries: 2_000 });
   const LAST_PERSISTED_CONTENT_MAX_ENTRIES = 2_000;
   const lastPersistedContentByPath = new Map<string, {
@@ -26642,6 +26660,73 @@ export function createAgentChatService(args: {
     });
   };
 
+  const lastSyncedSpawnLineageKey = new Map<string, string>();
+
+  const syncSpawnLineageIfChanged = (
+    sessionId: string,
+    orchestrationParentSessionId: string | null | undefined,
+    spawnKind: AgentChatSpawnKind | null | undefined,
+    isHidden: boolean = false,
+  ): void => {
+    const parentId = typeof orchestrationParentSessionId === "string" && orchestrationParentSessionId.trim().length > 0
+      ? orchestrationParentSessionId.trim()
+      : null;
+    const normalizedKind: AgentChatSpawnKind | null = spawnKind === "subagent" || spawnKind === "peer"
+      ? spawnKind
+      : null;
+    const fingerprint = `${parentId ?? ""}\u0000${normalizedKind ?? ""}\u0000${isHidden ? "1" : "0"}`;
+    if (lastSyncedSpawnLineageKey.get(sessionId) === fingerprint) return;
+    try {
+      sessionService.upsertSpawnLineage?.([{
+        sessionId,
+        orchestrationParentSessionId: parentId,
+        spawnKind: normalizedKind,
+        isHidden,
+      }]);
+      lastSyncedSpawnLineageKey.set(sessionId, fingerprint);
+    } catch {
+      // Best-effort local index update; lazy backfill retries on next list read.
+    }
+  };
+
+  /**
+   * Read only the spawn lineage (parent id + spawnKind + hidden flag) for the
+   * requested chat session ids without constructing full chat summaries. Used
+   * for one-time lazy backfill of the local SQLite `session_spawn_lineage` index.
+   */
+  const readSpawnLineage = (
+    sessionIds: readonly string[],
+  ): Array<{
+    sessionId: string;
+    orchestrationParentSessionId: string | null;
+    spawnKind: AgentChatSpawnKind | null;
+    isHidden: boolean;
+  }> => {
+    const entries: Array<{
+      sessionId: string;
+      orchestrationParentSessionId: string | null;
+      spawnKind: AgentChatSpawnKind | null;
+      isHidden: boolean;
+    }> = [];
+    for (const rawId of sessionIds) {
+      const id = typeof rawId === "string" ? rawId.trim() : "";
+      if (!id) continue;
+      const live = managedSessions.get(id)?.session;
+      const source = live ?? readPersistedStateReadOnly(id, undefined, { primaryOnly: true });
+      if (!source) continue;
+      const parentId = typeof source.orchestrationParentSessionId === "string"
+        && source.orchestrationParentSessionId.trim().length > 0
+        ? source.orchestrationParentSessionId.trim()
+        : null;
+      const spawnKind: AgentChatSpawnKind | null = source.spawnKind === "subagent" || source.spawnKind === "peer"
+        ? source.spawnKind
+        : null;
+      const isHidden = Boolean(source.identityKey || source.sideChatParentSessionId);
+      entries.push({ sessionId: id, orchestrationParentSessionId: parentId, spawnKind, isHidden });
+    }
+    return entries;
+  };
+
   const persistChatState = (
     managed: ManagedChatSession,
     options: { fsync?: boolean; sync?: boolean } = {},
@@ -27116,6 +27201,13 @@ export function createAgentChatService(args: {
       ...(historyGeneration > 1 ? { historyGeneration } : {}),
       updatedAt: nowIso()
     };
+
+    syncSpawnLineageIfChanged(
+      managed.session.id,
+      payload.orchestrationParentSessionId,
+      payload.spawnKind,
+      Boolean(payload.identityKey || payload.sideChatParentSessionId),
+    );
 
     const currentPointerState = persistedPointerState(payload);
     const currentPointerFingerprint = pointerFingerprint(currentPointerState);
@@ -27920,6 +28012,7 @@ export function createAgentChatService(args: {
   const readPersistedStateReadOnly = (
     sessionId: string,
     scope?: SummaryCallScope,
+    options?: { primaryOnly?: boolean },
   ): PersistedChatState | null => {
     flushCoalescedPersist(sessionId);
     const filePath = metadataPathFor(sessionId);
@@ -27953,11 +28046,12 @@ export function createAgentChatService(args: {
       const hydrated = hydratePersistedChatStateRecord(sessionId, rawValue, scope);
       if (!hydrated) return { fact: null, cacheable: false };
       return {
-        fact: { state: hydrated, hasExplicitSdkSessionId },
+        fact: { state: hydrated, hasExplicitSdkSessionId, fromRecovery: source === "previous" },
         cacheable: source === "primary" && hasExplicitUpdatedAt,
       };
     });
     if (!fact) return null;
+    if (options?.primaryOnly && fact.fromRecovery) return null;
     if (fact.state.provider === "claude" && !fact.hasExplicitSdkSessionId) {
       const pointerSessionId = claudeResumePointer(
         sessionId,
@@ -33391,7 +33485,9 @@ export function createAgentChatService(args: {
     modelRouter?.observe(managed.session.id, normalizedEvent, managed.session);
     observeSessionActivity(managed, normalizedEvent);
     agentShellOutput.observe({ sessionId: managed.session.id, laneId: managed.session.laneId ?? null }, normalizedEvent);
+    voiceLiveTrace.observe(managed.session.id, normalizedEvent);
     codexVoice.observeChatEvent(managed, normalizedEvent);
+    geminiVoice.observeChatEvent(managed, normalizedEvent);
     const eventTurnId = (normalizedEvent as { turnId?: unknown }).turnId;
     if (typeof eventTurnId === "string" && eventTurnId.length > 0) {
       lastTurnIdBySession.set(managed.session.id, eventTurnId);
@@ -33681,6 +33777,86 @@ export function createAgentChatService(args: {
       return { executable, env };
     },
     chatSummary: (sessionId) => sessionService.get(sessionId) ?? null,
+  });
+
+  const voiceLiveTrace = createVoiceLiveTraceStore();
+  const geminiVoice = createGeminiVoiceSessions<ManagedChatSession>({
+    logger,
+    analytics: args.analytics,
+    projectRoot: args.projectRoot,
+    ensureChat: (sessionId) => ensureManagedSession(sessionId),
+    emitChatEvent: (managed, event) => emitChatEvent(managed, event),
+    sendMessage: async (sendArgs) => {
+      const managed = ensureManagedSession(sendArgs.sessionId);
+      const beforeAccepted = managed.acceptedSends ?? 0;
+      const res = await sendMessage(sendArgs, { routeActiveToSteer: true });
+      if (res && typeof res === "object") return res;
+      const accepted = (managed.acceptedSends ?? 0) > beforeAccepted;
+      return accepted ? { ok: true, dispatched: true } : { ok: false, dispatched: false, reason: "refused" };
+    },
+    steer: (steerArgs) => steer(steerArgs),
+    interrupt: (interruptArgs) => stopRequestedOrCliInterrupt({
+      ...interruptArgs,
+      expectedTurnId: activeTurnIdForManaged(ensureManagedSession(interruptArgs.sessionId)) ?? undefined,
+    }),
+    chatIsRunning: (managed) => canRouteActiveSendToSteer(managed),
+    chatSummary: (sessionId) => {
+      const row = sessionService.get(sessionId);
+      const managed = managedSessions.get(sessionId);
+      if (!row && !managed) return null;
+      const persisted = managed ? null : readPersistedState(sessionId);
+      const botId = managed?.session.botId?.trim() || persisted?.botId?.trim() || null;
+      const isScout = managed?.session.identityKey === "cto"
+        || persisted?.identityKey === "cto"
+        || Boolean(botId);
+      let scoutName: string | null = null;
+      let scoutPersona: string | null = null;
+      if (isScout) {
+        try {
+          const scoutState = managed
+            ? scoutServicesForManaged(managed).state
+            : scoutServicesFor(botId).state;
+          const identity = scoutState?.getIdentity();
+          if (identity?.name?.trim()) scoutName = identity.name.trim();
+          const personaParts = [identity?.persona?.trim(), identity?.systemPromptExtension?.trim()].filter(Boolean);
+          if (personaParts.length > 0) scoutPersona = personaParts.join(" ").slice(0, 600);
+        } catch {
+          // Best-effort scout identity lookup.
+        }
+      }
+      const modelId = managed?.session.modelId ?? row?.modelId ?? null;
+      const rawModel = managed?.session.model ?? row?.model ?? null;
+      const modelDisplayName = (modelId ? getModelById(modelId)?.displayName : null)
+        ?? (rawModel ? getModelById(rawModel)?.displayName : null)
+        ?? rawModel;
+      return {
+        title: row?.title ?? null,
+        laneName: row?.laneName ? sessionLaneDisplayName({ laneName: row.laneName, laneType: row.laneType }) : null,
+        spawnKind: row?.spawnKind ?? null,
+        isScout,
+        scoutName,
+        scoutPersona,
+        modelDisplayName,
+      };
+    },
+    renameChat: async (sessionId, title) => {
+      await updateSession({ sessionId, title });
+    },
+    readOtherChat: async (targetSessionId, limit = 24) => {
+      const clamped = Math.min(60, Math.max(4, Math.floor(limit)));
+      const entries = await readTranscript(targetSessionId, clamped);
+      return entries.slice(-clamped).map((entry) => ({
+        role: entry.role,
+        text: typeof (entry.displayText ?? entry.text) === "string"
+          ? (entry.displayText ?? entry.text).slice(0, 1_000)
+          : "",
+      }));
+    },
+    messageOtherChat: async (targetSessionId, text) => {
+      await sendMessage({ sessionId: targetSessionId, text }, { routeActiveToSteer: true });
+    },
+    getLiveTrace: (sessionId) => voiceLiveTrace.snapshot(sessionId),
+    getActionServices: () => args.getVoiceActionServices?.() ?? null,
   });
 
   /**
@@ -38141,7 +38317,9 @@ export function createAgentChatService(args: {
       // on the conversation, and a preserved teardown must not lose it.
       if (preserveProviderResumeState) persistChatState(managed);
       // `close` is idempotent. It sends `session/close` where the dialect has
-      // it, and ends the private process where it does not (Kimi).
+      // it, and ends the private process where it does not (Kimi). On shutdown
+      // we do not wait on a 60s warm idle window: pool disposal right after
+      // tears the connection down immediately.
       void rt.session.close(openCodeReason).catch((error) => {
         logger.warn("agent_chat.acp_close_failed", {
           sessionId: managed.session.id,
@@ -38163,12 +38341,16 @@ export function createAgentChatService(args: {
       for (const settle of rt.turnWaiters.values()) settle({ terminal: "cancelled", reason: "teardown" });
       rt.turnWaiters.clear();
       rt.unsubscribe();
-      void rt.host.close().catch((error) => {
-        logger.warn("agent_chat.muse_close_failed", {
-          sessionId: managed.session.id,
-          error: error instanceof Error ? error.message : String(error),
+      if (openCodeReason === "shutdown") {
+        rt.host.killNow();
+      } else {
+        void rt.host.close().catch((error) => {
+          logger.warn("agent_chat.muse_close_failed", {
+            sessionId: managed.session.id,
+            error: error instanceof Error ? error.message : String(error),
+          });
         });
-      });
+      }
       managed.runtime = null;
     }
     // A saved queue this teardown cancelled leaves the file now. The last
@@ -44979,11 +45161,13 @@ export function createAgentChatService(args: {
         ? (spawnOffThread(invocation.command, invocation.args, {
             cwd: managed.laneWorktreePath,
             env: withDaexEnvAliases({ ...env }),
+            detached: process.platform !== "win32",
             windowsVerbatimArguments: invocation.windowsVerbatimArguments,
           }) as unknown as ChildProcessWithoutNullStreams)
         : spawn(invocation.command, invocation.args, {
             cwd: managed.laneWorktreePath,
             env: withDaexEnvAliases({ ...env }),
+            detached: process.platform !== "win32",
             windowsHide: true,
             windowsVerbatimArguments: invocation.windowsVerbatimArguments,
             stdio: ["ignore", "pipe", "pipe"],
@@ -62099,11 +62283,8 @@ export function createAgentChatService(args: {
     }
   };
 
-  // Older peers recorded only the banner timestamp. Protect a live link,
-  // but let another coordinator adopt a legacy orphan whose parent is gone.
   const reportingTakenOver = (session: AgentChatSession, parentLive = true): boolean =>
-    session.spawnKind === "peer"
-    && (session.reportingTakenOver ?? (parentLive && Boolean(session.subagentTakeoverPromptShownAt)));
+    spawnReportingTakenOver(session, parentLive);
 
   const applySpawnKindChange = ({
     sessionId,
@@ -62112,7 +62293,7 @@ export function createAgentChatService(args: {
   }: {
     sessionId: string;
     spawnKind: AgentChatSpawnKind;
-    source: "takeover" | "promote" | "parent_dispatch" | "orphan";
+    source: "takeover" | "parent_release" | "promote" | "parent_dispatch" | "orphan";
   }): AgentChatSession => {
     const managed = ensureManagedSession(sessionId);
     const parentSessionId = managed.session.orchestrationParentSessionId?.trim() || "";
@@ -62144,7 +62325,9 @@ export function createAgentChatService(args: {
       spawnKind,
       source,
     });
-    if (spawnKind === "peer" && previous !== "peer" && source === "takeover") {
+    // A takeover by the person, or the parent releasing its own child: either
+    // way the parent stops waiting on it. Only a takeover tells the parent.
+    if (spawnKind === "peer" && previous !== "peer" && (source === "takeover" || source === "parent_release")) {
       parentWakes.withdraw(parentSessionId, sessionId);
       ctoChildReportWakes.withdraw(parentSessionId, sessionId);
       const held = ctoHeldChildReports.get(parentSessionId);
@@ -62159,7 +62342,7 @@ export function createAgentChatService(args: {
         }
         saveHeldCtoChildReports();
       }
-      if (parentChatStillExists(parentSessionId)) {
+      if (source === "takeover" && parentChatStillExists(parentSessionId)) {
         postSpawnTakeoverNote(managed, parentSessionId);
       }
     }
@@ -62220,14 +62403,33 @@ export function createAgentChatService(args: {
     return true;
   };
 
-  const setSpawnKind = ({ sessionId, spawnKind }: AgentChatSetSpawnKindArgs): AgentChatSession => {
+  const setSpawnKind = ({ sessionId, spawnKind, actingAgentSessionId }: AgentChatSetSpawnKindArgs): AgentChatSession => {
     if (spawnKind !== "subagent" && spawnKind !== "peer") {
       throw new Error(`Spawn type must be "subagent" (reports back) or "peer" (does not report back).`);
+    }
+    // The chat's own parent (the CTO or a scout) stopping its reports is no
+    // takeover by the person: no "took over" note, and its next message to
+    // the chat may turn reports back on.
+    // A stale actor (the parent changed since the caller checked) is refused,
+    // never recorded as the person's takeover.
+    // The parent turning reports back on is checked here too, at the change:
+    // a takeover by the person since its check is never undone without asking.
+    const actor = actingAgentSessionId?.trim();
+    if (actor) {
+      const session = ensureManagedSession(sessionId).session;
+      if (actor !== session.orchestrationParentSessionId?.trim()) {
+        throw new Error("This chat no longer reports to you, so you can't change whether it reports back.");
+      }
+      if (spawnKind === "subagent" && reportingTakenOver(session)) {
+        throw new Error("The user took this chat over, so it can't report back to you without asking them.");
+      }
+      // Already not reporting: nothing to release, and a takeover stays one.
+      if (spawnKind === "peer" && session.spawnKind === "peer") return session;
     }
     return applySpawnKindChange({
       sessionId,
       spawnKind,
-      source: spawnKind === "peer" ? "takeover" : "promote",
+      source: spawnKind === "peer" ? (actor ? "parent_release" : "takeover") : "promote",
     });
   };
 
@@ -63890,22 +64092,12 @@ export function createAgentChatService(args: {
       return name;
     })
     .catch(() => null);
-  const childChatLink = (child: ManagedChatSession): string => {
-    // The computer hint lets a parent on another computer open it there.
-    const machineKey = localCrossMachineKey();
-    return buildDeeplink({
-      kind: "session",
-      sessionId: child.session.id,
-      ...(child.session.laneId ? { laneId: child.session.laneId } : {}),
-      ...(machineKey ? { accountMachineKey: machineKey } : {}),
-    });
-  };
   /** The host name without its network suffix ("Mac.lan" → "Mac"): the last resort. */
   const shortHostName = (): string => localMachineName("this computer").replace(/\.(?:lan|local|home|localdomain)$/i, "");
   /** Now, for a notice that can't wait: the account's name once read, else the short host name. */
   const childChatWhereaboutsNow = (child: ManagedChatSession): { link: string; machine: string } => {
     if (accountMachineNameForNotices == null) void refreshNoticeMachineName();
-    return { link: childChatLink(child), machine: accountMachineNameForNotices ?? shortHostName() };
+    return { link: sessionLinkFromHere(child.session), machine: accountMachineNameForNotices ?? shortHostName() };
   };
   // A takeover, reparenting or an answer can land while we look up the machine.
   const childCardStillReportable = (child: ManagedChatSession, itemId: string, parentId: string): boolean =>
@@ -67540,6 +67732,26 @@ export function createAgentChatService(args: {
   });
   /** This machine's account key, or "" when it can't be identified. */
   const localCrossMachineKey = (): string => args.getLocalMachineKey?.()?.trim() || "";
+  /**
+   * A link to a chat on this computer that opens it from any of the account's
+   * computers: a project chat names this computer and project (another
+   * computer opens that project here, no search), a personal chat this
+   * computer alone. Without a machine identity it is a plain local link.
+   */
+  function sessionLinkFromHere(
+    session: Pick<AgentChatSession, "id" | "laneId" | "surface">,
+    options?: BuildOptions,
+  ): string {
+    const ownership = isPersonalSession(session) ? null : args.getLinkOwnership?.() ?? null;
+    const machineKey = localCrossMachineKey();
+    const place = ownership ? { ownership } : machineKey ? { accountMachineKey: machineKey } : {};
+    return buildDeeplink({
+      kind: "session",
+      sessionId: session.id,
+      ...(session.laneId ? { laneId: session.laneId } : {}),
+      ...place,
+    }, options);
+  }
   /**
    * This machine's name as the account lists it ("p1 test vm"), so a moved
    * chat says where it came from in the person's words. The host name is the
@@ -89723,7 +89935,20 @@ export function createAgentChatService(args: {
     // Summarizing a row also repairs its orphan, so only the rows left
     // unsummarized are repaired here. An unnamed list summarizes every row.
     if (namedIds) repairOrphanedChildren(chatRows, namedIds);
-    const summarizedRows = namedIds ? chatRows.filter((row) => namedIds.has(row.id)) : chatRows;
+    let summarizedRows = namedIds ? chatRows.filter((row) => namedIds.has(row.id)) : chatRows;
+    // If the caller explicitly named sessionIds outside the newest-500 window
+    // (for example an older settled cursor page), fetch those rows directly by
+    // primary key so older pages still receive full chat projection.
+    if (namedIds && summarizedRows.length < namedIds.size && typeof sessionService.getByIds === "function") {
+      const present = new Set(summarizedRows.map((row) => row.id));
+      const missingIds = [...namedIds].filter((id) => !present.has(id));
+      if (missingIds.length > 0) {
+        const extra = sessionService.getByIds(missingIds).filter((row) => (
+          isChatToolType(row.toolType) && (!laneId || row.laneId === laneId)
+        ));
+        if (extra.length > 0) summarizedRows = [...summarizedRows, ...extra];
+      }
+    }
     const includeIdentity = options?.includeIdentity === true;
     const includeAutomation = options?.includeAutomation === true;
     const includeArchived = options?.includeArchived !== false;
@@ -95264,7 +95489,7 @@ export function createAgentChatService(args: {
       }
     };
     const link = (sessionId: string) =>
-      buildDeeplink({ kind: "session", sessionId, laneId: managed.session.laneId }, { form: "ade" });
+      sessionLinkFromHere({ id: sessionId, laneId: managed.session.laneId, surface: managed.session.surface }, { form: "ade" });
     try {
       return await planDecisions.handoff({
         sessionId: input.sessionId,
@@ -97061,6 +97286,8 @@ export function createAgentChatService(args: {
     const managed = ensureManagedSession(sessionId);
     abortActiveBashControllers(managed, "Session disposed.");
     codexVoice.endForChat(managed, "The chat closed.");
+    geminiVoice.endForChat(managed, "The chat closed.");
+    voiceLiveTrace.clear(managed.session.id);
 
     // Interrupt active codex turn before teardown
     if (managed.runtime?.kind === "codex") {
@@ -97522,6 +97749,7 @@ export function createAgentChatService(args: {
     cancelCoalescedPersist(trimmedSessionId);
     lastPersistedContentByPath.delete(metadataPathFor(trimmedSessionId));
     lastPersistedPointerFingerprints.delete(trimmedSessionId);
+    lastSyncedSpawnLineageKey.delete(trimmedSessionId);
     releaseRemoteWorkOfEndedChat(trimmedSessionId, "deleted");
     forgetRemoteWork(trimmedSessionId);
     quietTurnHandler.forget(trimmedSessionId);
@@ -97869,6 +98097,12 @@ export function createAgentChatService(args: {
       }
     }
     await flushAllQueuedTranscriptWrites();
+    codexAppServerPool.disposeAll();
+    if (args.acpSessionPool) {
+      args.acpSessionPool.disposeAll("dispose_all");
+    } else {
+      acpSessionPool.evictForWorkspace(projectRoot, "dispose_all");
+    }
     claudeSubprocessReaper.reapAll("dispose_all");
     // The Pi workers stopped above may still be saving a refreshed sign-in;
     // the caller's exit would kill them mid-write. Bounded, and immediate when
@@ -97883,6 +98117,7 @@ export function createAgentChatService(args: {
     beginDispose();
     disposeModelManifestListener();
     codexVoice.endAll((sessionId) => managedSessions.get(sessionId));
+    geminiVoice.endAll((sessionId) => managedSessions.get(sessionId));
     for (const sessionId of [...sessionTurnCollectors.keys()]) {
       rejectActiveSessionTurnCollector(sessionId, `Chat session '${sessionId}' was closed during shutdown.`);
     }
@@ -97907,7 +98142,13 @@ export function createAgentChatService(args: {
     }
     managedSessions.clear();
     void flushAllQueuedTranscriptWrites();
-    claudeSubprocessReaper.reapAll("force_dispose_all");
+    codexAppServerPool.disposeAll({ immediate: true });
+    if (args.acpSessionPool) {
+      args.acpSessionPool.disposeAll("force_dispose_all", { immediate: true });
+    } else {
+      acpSessionPool.evictForWorkspace(projectRoot, "force_dispose_all", { immediate: true });
+    }
+    claudeSubprocessReaper.reapAll("force_dispose_all", { immediate: true });
   };
 
   /**
@@ -106878,6 +107119,10 @@ ${schedule.prompt}`
     startCodexRealtime: codexVoice.start,
     stopCodexRealtime: codexVoice.stop,
     getCodexRealtimeState: codexVoice.getState,
+    startGeminiVoice: geminiVoice.start,
+    executeGeminiVoiceTool: geminiVoice.executeTool,
+    syncGeminiVoiceState: geminiVoice.syncState,
+    stopGeminiVoice: geminiVoice.stop,
     resetCodexMemory,
     terminateCodexBackgroundTerminal,
     runSessionTurn,
@@ -107229,6 +107474,7 @@ ${schedule.prompt}`
       return cli ? agentCliActions.regenerateSessionMetadata(cli, args) : regenerateSessionMetadata(args);
     },
     setSpawnKind,
+    readSpawnLineage,
     requestQuietReport,
     setParent,
     dismissSubagentTakeoverPrompt,

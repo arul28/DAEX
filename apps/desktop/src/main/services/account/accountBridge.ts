@@ -88,6 +88,7 @@ import {
   sendLaneShareDirectoryRequest,
 } from "../../../../../ade-cli/src/services/sync/laneShareGrantService";
 import { BRAND } from "../../../shared/brand";
+import { lookUpPromoOffer, type PromoOffer } from "../../../shared/promoReward";
 import { withSiteAttributionHop, withWebSignInSurface } from "../../../shared/webClientUrl";
 
 type AccountBridgeOptions = {
@@ -514,6 +515,8 @@ export type AccountBridge = {
   startDeviceLogin(): Promise<AdeAccountDeviceLoginStart>;
   pollDeviceLogin(sessionId: string): Promise<AdeAccountDeviceLoginPoll>;
   cancelDeviceLogin(sessionId: string): Promise<void>;
+  /** What a promo code gives a new account: the account server's public lookup, with no token. */
+  promoOffer(code: string): Promise<PromoOffer>;
   signOut(): AdeAccountStatus;
   /**
    * Deletes the signed-in account (`POST /account/delete`) with this
@@ -975,6 +978,8 @@ export function createAccountBridge(options: AccountBridgeOptions): AccountBridg
       }
       return { ...progress, authStatus };
     },
+
+    promoOffer: async (code: string): Promise<PromoOffer> => await lookUpPromoOffer(resolveDirectoryBaseUrl(options.getProjectRoot()), code),
 
     cancelDeviceLogin: async (sessionId: string): Promise<void> => {
       // Routed to the brain's `cancelLogin`, which cancels BOTH the loopback

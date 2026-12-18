@@ -66,6 +66,46 @@ actor ChatLogStore {
   static let shared = ChatLogStore()
 
   static let schemaVersion: Int32 = 1
+  private static let schemaDDL = """
+    create table if not exists chat_log_sessions (
+      machine_key text not null,
+      session_id text not null,
+      scope_key text not null,
+      generation integer,
+      max_sequence integer,
+      oldest_sequence integer,
+      has_older integer not null default 0,
+      older_cursor integer,
+      bytes integer not null default 0,
+      event_count integer not null default 0,
+      last_opened_at real not null,
+      primary key (machine_key, session_id, scope_key)
+    );
+    create index if not exists chat_log_sessions_lru on chat_log_sessions(last_opened_at);
+    create table if not exists chat_log_events (
+      machine_key text not null,
+      session_id text not null,
+      scope_key text not null,
+      sequence integer not null,
+      timestamp text not null,
+      dedupe_key text,
+      payload blob not null
+    );
+    create unique index if not exists chat_log_events_key on chat_log_events(machine_key, session_id, scope_key, sequence);
+    """
+
+  /// Deterministic positive 31-bit FNV-1a stamp over `schemaVersion` + `schemaDDL`.
+  /// Any DDL edit automatically invalidates existing disposable caches without
+  /// relying on a manual `schemaVersion` bump.
+  static let schemaStamp: Int32 = {
+    var hash: UInt32 = 2_166_136_261
+    for byte in "\(schemaVersion)\0\(schemaDDL)".utf8 {
+      hash ^= UInt32(byte)
+      hash &*= 16_777_619
+    }
+    let masked = Int32(hash & 0x7fff_ffff)
+    return masked == 0 ? 1 : masked
+  }()
   static let fileName = "chat-log.sqlite"
   static let flushDelayNanoseconds: UInt64 = 250_000_000
   static let flushByteThreshold = 256 * 1024
@@ -831,8 +871,8 @@ actor ChatLogStore {
       return false
     })
     guard versionOK, version >= 0 else { return false }
-    if version != 0 && version != Self.schemaVersion {
-      chatLogLog.info("schema version \(version, privacy: .public) != \(Self.schemaVersion, privacy: .public); recreating")
+    if version != 0 && version != Self.schemaStamp {
+      chatLogLog.info("schema stamp \(version, privacy: .public) != \(Self.schemaStamp, privacy: .public); recreating")
       return false
     }
 
@@ -841,32 +881,8 @@ actor ChatLogStore {
 
     if version == 0 {
       let schema = """
-      create table if not exists chat_log_sessions (
-        machine_key text not null,
-        session_id text not null,
-        scope_key text not null,
-        generation integer,
-        max_sequence integer,
-        oldest_sequence integer,
-        has_older integer not null default 0,
-        older_cursor integer,
-        bytes integer not null default 0,
-        event_count integer not null default 0,
-        last_opened_at real not null,
-        primary key (machine_key, session_id, scope_key)
-      );
-      create index if not exists chat_log_sessions_lru on chat_log_sessions(last_opened_at);
-      create table if not exists chat_log_events (
-        machine_key text not null,
-        session_id text not null,
-        scope_key text not null,
-        sequence integer not null,
-        timestamp text not null,
-        dedupe_key text,
-        payload blob not null
-      );
-      create unique index if not exists chat_log_events_key on chat_log_events(machine_key, session_id, scope_key, sequence);
-      pragma user_version = \(Self.schemaVersion);
+      \(Self.schemaDDL)
+      pragma user_version = \(Self.schemaStamp);
       """
       guard exec("begin immediate") else { return false }
       guard exec(schema), exec("commit") else {
@@ -1009,7 +1025,7 @@ actor ChatLogStore {
     let message = db.map { String(cString: sqlite3_errmsg($0)) } ?? "no connection"
     chatLogLog.error("\(context, privacy: .public) failed (\(rc, privacy: .public)): \(message, privacy: .public)")
     let primary = rc & 0xff
-    if primary == SQLITE_CORRUPT || primary == SQLITE_NOTADB {
+    if primary == SQLITE_CORRUPT || primary == SQLITE_NOTADB || (primary == SQLITE_ERROR && context == "prepare") {
       needsReset = true
     }
   }

@@ -64,6 +64,8 @@ export type ToolHoldOrigin = "person" | "agent";
 export type ToolHoldPhase = "waiting" | "held";
 
 export type ToolHold = {
+  /** The attempt that first took this tool, for scoped recovery after a lost reply. */
+  acquisitionId?: string;
   holdId: string;
   kind: ToolHoldKind;
   chatSessionId: string;
@@ -118,6 +120,7 @@ export type ToolHoldListResult = {
 };
 
 export type ToolHoldTakeOverArgs = {
+  acquisitionId?: string;
   chatSessionId: string;
   kind: ToolHoldKind;
   laneId?: string | null;

@@ -6,6 +6,7 @@
  */
 
 import type { CloudAgentMaker, CloudCreateMachineArgs, CloudCreateMachineResult, CloudMachineKind, CloudShapeId } from "../../../shared/adeCloud";
+import type { CloudExternalApprovalRequest } from "../../../shared/cloudExternalApproval";
 import type { CloudMoveResult } from "./cloudMachineCopy";
 
 /** Who asked for a new machine over the bridge: written on it, so the agents' daily limit counts it. */
@@ -15,6 +16,8 @@ export type CloudDesktopActions = {
   create(args: CloudCreateMachineArgs & CloudMadeBy): Promise<CloudCreateMachineResult>;
   copy(args: { instanceId: string; name?: string | null; shape?: CloudShapeId | null } & CloudMadeBy): Promise<CloudCreateMachineResult & { copiedFrom: string; forkMs: number }>;
   move(args: { instanceId: string; machineKey?: string | null; to: CloudMachineKind; shape?: CloudShapeId | null; selfApprove?: boolean } & CloudMadeBy): Promise<CloudMoveResult>;
+  /** Broadcast pending out-of-chat approval requests (terminal CLI / DAEX MCP) to desktop windows. */
+  notifyExternalApprovals?: (approvals: CloudExternalApprovalRequest[]) => void | Promise<void>;
 };
 
 let actions: CloudDesktopActions | null = null;

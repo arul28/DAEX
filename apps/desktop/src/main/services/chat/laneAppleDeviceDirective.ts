@@ -47,7 +47,7 @@ export function buildLaneAppleDeviceLines(device: LaneAppleDeviceRef): string[] 
   const name = cleanDeviceField(device.name, 80) || "Apple simulator";
   return [
     `This lane's Apple device is ${name} (${udid}), shown live in the DAEX tools pane. Drive it with \`"$DAEX_CLI_PATH" apple <command>\` (skill \`daex-apple\`; \`"$DAEX_CLI_PATH" apple --help\`); \`$DAEX_CLI_PATH\` is the DAEX that launched you.`,
-    "Video proof: `\"$DAEX_CLI_PATH\" apple record-start --text`, then `\"$DAEX_CLI_PATH\" apple record-stop --text` (files to this chat's proof drawer automatically). Screenshot: `\"$DAEX_CLI_PATH\" apple screenshot --out shot.png --text`.",
+    "Video proof: `\"$DAEX_CLI_PATH\" apple record-start --text`, then `\"$DAEX_CLI_PATH\" apple record-stop --text` (files to this chat's proof drawer automatically). To look at the screen: `\"$DAEX_CLI_PATH\" apple snapshot --screenshot --text`. A screenshot for the person: `\"$DAEX_CLI_PATH\" apple screenshot --caption \"<what it shows>\" --text` (prints a cite: line). Never save shots into the project.",
     "Never run `open -a Simulator`, AppleScript/System Events, or `xcrun simctl io … recordVideo`/`screenshot` for this device.",
     "Tests: `\"$DAEX_CLI_PATH\" apple test --scheme <scheme> --text` runs xcodebuild test on this device. Never make a simulator with `simctl create`/`clone`; this lane has one. If you run `xcodebuild` yourself, pass `-derivedDataPath .ade/cache/ios-simulator/DerivedData` so the build stays in this lane.",
     "If recording fails, say so. Never attach an older recording or a file you did not just record.",

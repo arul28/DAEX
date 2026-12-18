@@ -1,0 +1,69 @@
+name: iOS label
+
+# Runs the Xcode iOS build and ADETests when the `ios-ci` label is added to an
+# open pull request. ci.yml reads labels only from the event that started its
+# run, and `daex prs create --label ios-ci` adds the label after the PR opens,
+# so without this the label waited for the next push. This run is not part of
+# ci-pass; see the windows-foundation comment in ci.yml for why ci.yml does not
+# trigger on `labeled`.
+#
+# Also listens on `synchronize`, `unlabeled`, and `closed` solely to cancel an
+# obsolete in-flight `ios-label` macOS build via the shared PR concurrency
+# group (a new push runs under ci.yml directly; removing `ios-ci` or closing
+# the PR frees the macOS slot immediately). Unrelated label edits get a unique
+# noop group so they never cancel an active iOS build.
+
+on:
+  pull_request:
+    types: [labeled, unlabeled, synchronize, closed]
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ ((github.event.action == 'labeled' || github.event.action == 'unlabeled') && github.event.label.name != 'ios-ci') && format('ios-label-noop-{0}', github.run_id) || format('ios-label-{0}', github.event.pull_request.number) }}
+  cancel-in-progress: true
+
+jobs:
+  ios-label:
+    if: github.event.action == 'labeled' && github.event.label.name == 'ios-ci' && github.event.pull_request.state == 'open'
+    runs-on: xcode-27
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # Depth 2 keeps the PR merge commit's parents available for ios-gate.
+          fetch-depth: 2
+          # xcodebuild executes PR-controlled build phases; never leave the
+          # token in .git/config.
+          persist-credentials: false
+
+      - name: Fingerprint the iOS inputs
+        id: fingerprint
+        run: echo "key=ios-pass-v1-$(scripts/ci/ios-gate.sh --fingerprint)" >> "$GITHUB_OUTPUT"
+
+      - name: Look for an earlier pass with the same iOS inputs
+        id: earlier-pass
+        uses: actions/cache/restore@v4
+        with:
+          path: .ios-pass
+          key: ${{ steps.fingerprint.outputs.key }}
+          lookup-only: true
+
+      - name: Build and test
+        if: steps.earlier-pass.outputs.cache-hit != 'true'
+        uses: ./.github/actions/ios-build-test
+
+      # Save the same ios-pass-v1 entry ci.yml looks up so subsequent
+      # non-iOS pushes on this PR do not rebuild iOS again.
+      - name: Record the pass
+        if: steps.earlier-pass.outputs.cache-hit != 'true'
+        shell: bash
+        run: mkdir -p .ios-pass && echo "$GITHUB_SHA" > .ios-pass/sha
+      - name: Save the pass
+        if: steps.earlier-pass.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: .ios-pass
+          key: ${{ steps.fingerprint.outputs.key }}

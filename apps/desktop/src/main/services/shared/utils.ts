@@ -861,6 +861,20 @@ export async function secureCopyPathIntoRoot(
     return prepareMutationTargetWithinRoot(root, candidate).targetPath;
   }
   const initialTarget = prepareMutationTargetWithinRoot(root, candidate);
+  // Fast path for fresh lane copies: atomic exclusive clone directly into
+  // `targetPath` avoids creating + renaming a `.tmp` file for every single
+  // file in large `node_modules` trees, cutting macOS `fseventsd` event volume
+  // in half while staying safe against symlink races (O_EXCL).
+  try {
+    await nonAsarFs.promises.copyFile(
+      effectiveSourcePath,
+      initialTarget.targetPath,
+      nonAsarFs.constants.COPYFILE_FICLONE | nonAsarFs.constants.COPYFILE_EXCL,
+    );
+    return initialTarget.targetPath;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException | undefined)?.code !== "EEXIST") throw error;
+  }
   const tmpPath = path.join(
     initialTarget.parentPath,
     `.${path.basename(initialTarget.targetPath) || "tmp"}.${randomUUID()}.tmp`,
@@ -883,6 +897,21 @@ export function secureRenameWithinRoot(root: string, sourceCandidate: string, ta
 } {
   const sourcePath = resolvePathWithinRoot(root, sourceCandidate, { allowMissing: false });
   const { targetPath } = prepareMutationTargetWithinRoot(root, targetCandidate);
+  // Staged file copies (`fileTransfer.ts`) write to a sibling `.daex-copy-*.tmp`
+  // file and rename over the destination on completion. Preserve an existing
+  // destination's POSIX permission bits (e.g. `0755` scripts, `0600` secrets)
+  // before replacing it so umask defaults never strip or widen permissions.
+  const sourceBase = path.basename(sourcePath);
+  if (sourceBase.startsWith(".daex-copy-") && sourceBase.endsWith(".tmp")) {
+    const mode = existingFileMode(targetPath);
+    if (mode !== undefined) {
+      try {
+        nonAsarFs.chmodSync(sourcePath, mode);
+      } catch {
+        // Best-effort on filesystems without POSIX permission bits.
+      }
+    }
+  }
   nonAsarFs.renameSync(sourcePath, targetPath);
   return { sourcePath, targetPath };
 }

@@ -12,6 +12,21 @@ final class ProductAnalyticsPolicyTests: XCTestCase {
     super.tearDown()
   }
 
+  func testReplayReservationsSurviveRelaunchAndRecoverNextHour() throws {
+    let suite = UUID().uuidString
+    defaultsSuites.append(suite)
+    let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+    let now = Date(timeIntervalSince1970: 3600)
+    let budget = ReplayWriteBudget(defaults: defaults)
+    let mib = 1024 * 1024
+    XCTAssertTrue(budget.admit(bytes: 11 * mib, now: now))
+    let relaunched = ReplayWriteBudget(defaults: defaults)
+    XCTAssertFalse(relaunched.admit(bytes: mib + 1, now: now))
+    XCTAssertTrue(relaunched.admit(bytes: mib, now: now))
+    XCTAssertFalse(relaunched.admit(bytes: 1, now: now.addingTimeInterval(-1)))
+    XCTAssertTrue(relaunched.admit(bytes: mib, now: now.addingTimeInterval(3600)))
+  }
+
   func testCanonicalEventAllowlistUsesOnlyClosedUnderscoreNames() {
     XCTAssertEqual(
       ProductAnalytics.allowedEventNames,

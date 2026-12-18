@@ -22,6 +22,7 @@ import type {
   RemoteProjectRemovalInspection,
 } from "../shared/projectRemoval";
 import type { CloudAccountState, CloudAgentLimits, CloudComputerStatus, CloudCreateProgress, CloudInviteRedeemOutcome, CloudMachineActionArgs, CloudMachineActionResult, CloudMachinesResult, CloudOpenCheckoutResult, CloudPaidPlanId, CloudPlanCleanupPick, CloudPlanId, CloudAdProofAnswer, CloudAdSentRequest, CloudAdStartedRequest, CloudSponsoredAdAnswer, CloudSponsoredAdRequest, CloudSponsoredChoice, CloudSponsoredConsent, CloudSponsoredHideRequest, CloudSponsoredSeenRequest, CloudSponsoredState, CloudSponsoredRefusal, CloudStatus, CloudFreeModelsSeenRequest, CloudFreeModelsState } from "../shared/adeCloud";
+import type { CloudExternalApprovalInput, CloudExternalApprovalRequest } from "../shared/cloudExternalApproval";
 import type { CloudSignInEnd, CloudSignInClaudeStartArgs, CloudSignInId, CloudSignInStatus } from "../shared/cloudSignIns";
 import type { CloudAccessIpcAnswer, CloudChatSendAnswer, CloudChatSendRequest } from "../shared/adeCloudMachine";
 import type { AdeCloudBridge } from "../shared/adeCloud/chatQueue";
@@ -255,6 +256,7 @@ import type {
   AdeAccountThisComputerRemovalResult,
   MachineConnectionRoutes,
 } from "../shared/types/account";
+import type { PromoOffer } from "../shared/promoReward";
 import type {
   AdeCleanupResult,
   AdeProjectEvent,
@@ -374,6 +376,13 @@ import type {
   FilesListWorkspacesArgs,
   FilesOpenExternalPathArgs,
   FilesOpenExternalPathResult,
+  FilesAbortLocalSaveArgs,
+  FilesBeginLocalSaveArgs,
+  FilesBeginLocalSaveResult,
+  FilesFinishLocalSaveArgs,
+  FilesFinishLocalSaveResult,
+  FilesRevealLocalPathArgs,
+  FilesWriteLocalSaveChunkArgs,
   FilesQuickOpenArgs,
   FilesQuickOpenItem,
   FilesReadFileArgs,
@@ -3701,6 +3710,22 @@ declare global {
             args: AgentChatCodexRealtimeStateArgs,
             pin: OpenProjectBinding,
           ) => Promise<AgentChatCodexRealtimeState>;
+          geminiStart?: (
+            args: import("../shared/types/chat").AgentChatGeminiVoiceStartArgs,
+            pin: OpenProjectBinding,
+          ) => Promise<import("../shared/types/chat").AgentChatGeminiVoiceStartResult>;
+          geminiTool?: (
+            args: import("../shared/types/chat").AgentChatGeminiVoiceToolArgs,
+            pin: OpenProjectBinding,
+          ) => Promise<import("../shared/types/chat").AgentChatGeminiVoiceToolResult>;
+          geminiSync?: (
+            args: import("../shared/types/chat").AgentChatGeminiVoiceSyncArgs,
+            pin: OpenProjectBinding,
+          ) => Promise<import("../shared/types/chat").AgentChatGeminiVoiceSyncResult>;
+          geminiStop?: (
+            args: import("../shared/types/chat").AgentChatGeminiVoiceStopArgs,
+            pin: OpenProjectBinding,
+          ) => Promise<void>;
           resetMemory: (
             args: AgentChatCodexResetMemoryArgs,
             pin: OpenProjectBinding,
@@ -3715,6 +3740,19 @@ declare global {
           limit?: number;
           since?: string;
         }) => Promise<unknown>;
+      };
+      /** Desktop-main DAEX Voice (`gemini-live-1`) bridge. Unavailable in web client. */
+      voice?: {
+        getStatus: (args?: { forceRefresh?: boolean }) => Promise<import("../shared/types/chat").DaexVoiceStatusResult>;
+        saveByoKey: (key: string) => Promise<{ hasByoKey: boolean; byoKeyHint: string | null; liveModelConfirmed: boolean }>;
+        removeByoKey: () => Promise<{ hasByoKey: boolean; byoKeyHint: string | null }>;
+        verifyByoKey: () => Promise<{ ok: true; model: string; liveModelConfirmed: boolean } | { ok: false; message: string }>;
+        mintSession: (args: import("../shared/types/chat").DaexVoiceMintSessionArgs) => Promise<import("../shared/types/chat").DaexVoiceMintSessionResult>;
+        exchangeWebRtcSdp: (args: { interactionId: string; authToken: string; offerSdp: string }) => Promise<{ status: number; body: string }>;
+        revokeToken: (args: { interactionId: string; authToken: string; source: "daex" | "byo" }) => Promise<void>;
+        reportUsage: (args: import("../shared/types/chat").DaexVoiceUsageReportArgs) => Promise<void>;
+        sample: (voice: string) => Promise<import("../shared/types/chat").DaexVoiceSampleResult>;
+        onSystemSuspend: (listener: (payload: { reason: "suspend" | "lock-screen" }) => void) => () => void;
       };
       /**
        * Agent-authored scenes. Local-only; see `shared/chatScene.ts`.
@@ -5167,6 +5205,22 @@ declare global {
         openExternalPath: (
           args: FilesOpenExternalPathArgs,
         ) => Promise<FilesOpenExternalPathResult>;
+        /** Local-only: stream downloaded bytes to a user-chosen path on this computer. */
+        beginLocalSave?: (
+          args: FilesBeginLocalSaveArgs,
+        ) => Promise<FilesBeginLocalSaveResult>;
+        writeLocalSaveChunk?: (
+          args: FilesWriteLocalSaveChunkArgs,
+        ) => Promise<void>;
+        finishLocalSave?: (
+          args: FilesFinishLocalSaveArgs,
+        ) => Promise<FilesFinishLocalSaveResult>;
+        abortLocalSave?: (
+          args: FilesAbortLocalSaveArgs,
+        ) => Promise<void>;
+        revealLocalPath?: (
+          args: FilesRevealLocalPathArgs,
+        ) => Promise<void>;
         readFile: (
           args: FilesReadFileArgs,
           pin: OpenProjectBinding,
@@ -5591,6 +5645,8 @@ declare global {
         startDeviceLogin: () => Promise<AdeAccountDeviceLoginStart>;
         pollDeviceLogin: (args: { sessionId: string }) => Promise<AdeAccountDeviceLoginPoll>;
         cancelDeviceLogin: (args: { sessionId: string }) => Promise<AdeAccountStatus>;
+        /** What a promo code gives a new account, for the sign-in card: a public lookup, no sign-in. Never rejects for a bad answer. */
+        promoOffer?: (code: string) => Promise<PromoOffer>;
         signOut: () => Promise<AdeAccountStatus>;
         /**
          * Deletes the signed-in ADE account (computers, saved chats, vault,
@@ -5699,6 +5755,9 @@ declare global {
         /** Sleep, wake, resize, back up or delete one box, on the provider. No pin, as above. */
         machineAction?: (args: CloudMachineActionArgs) => Promise<CloudMachineActionResult | null>;
         onStatusChanged?: (cb: () => void) => () => void;
+        listExternalApprovals?: () => Promise<CloudExternalApprovalRequest[]>;
+        respondExternalApproval?: (id: string, answer: CloudExternalApprovalInput) => Promise<{ resolved: boolean }>;
+        onExternalApprovalsChanged?: (cb: (approvals: CloudExternalApprovalRequest[]) => void) => () => void;
         /**
          * C4: can a new cloud computer clone this repository? The account's
          * GitHub sign-in, else the repository is public. Account-level, so

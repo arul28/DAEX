@@ -46,6 +46,7 @@ struct AccountSignInView: View {
   @State private var errorText: String?
   /// The invite box: filled from a held invite (`SyncService.pendingInviteCode`).
   @State private var inviteText = ""
+  @State private var promoOffer: PromoOffer?
   @State private var inviteHeldAtOpen = false
   @State private var showInviteField = false
   @FocusState private var focusedField: Field?
@@ -287,8 +288,7 @@ struct AccountSignInView: View {
       inviteHeldAtOpen = true
     }
     // An invite link opened while the sheet shows fills the box too.
-    .onReceive(SyncService.shared?.$pendingInviteCode.eraseToAnyPublisher() ?? Empty().eraseToAnyPublisher()) { held in
-      guard let held, PendingInvite.code(from: inviteText) != held else { return }
+    .onReceive(PendingInvite.fromLink) { held in
       inviteText = held
       inviteHeldAtOpen = true
     }
@@ -299,8 +299,13 @@ struct AccountSignInView: View {
   private var inviteField: some View {
     let hasInvite = inviteHeldAtOpen || !inviteText.isEmpty
     return VStack(spacing: 4) {
-      if hasInvite {
-        Label(inviteHeldAtOpen ? "You were invited" : "Invite code", systemImage: "gift")
+      if let promoCode, let reward = promoOffer?.reward {
+        PromoRewardCard(code: promoCode, words: reward) {
+          withAnimation(stepAnimation) { inviteText = "" }
+        }
+        .transition(.opacity)
+      } else if hasInvite {
+        Label(PendingInvite.code(from: inviteText).map { !PendingInvite.isPromo($0) } == true ? "You were invited" : "Promo or invite code", systemImage: "gift")
           .font(.footnote.weight(.semibold))
           .foregroundStyle(ADEColor.accentText)
           .frame(minHeight: 44)
@@ -310,7 +315,7 @@ struct AccountSignInView: View {
         } label: {
           HStack(spacing: 6) {
             Image(systemName: "gift")
-            Text("Have an invite code?")
+            Text("Have a promo or invite code?")
             Image(systemName: "chevron.down")
               .font(.caption2.weight(.semibold))
               .rotationEffect(.degrees(showInviteField ? 180 : 0))
@@ -321,14 +326,25 @@ struct AccountSignInView: View {
           .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .accessibilityLabel("Have an invite code?")
+        .accessibilityLabel("Have a promo or invite code?")
         .accessibilityValue(showInviteField ? "Expanded" : "Collapsed")
         .accessibilityIdentifier("account-sign-in-invite-toggle")
       }
-      if hasInvite || showInviteField {
+      if promoOffer?.reward == nil, hasInvite || showInviteField {
         inviteInput
           .transition(.opacity)
       }
+    }
+    // What a promo code gives, asked once typing pauses. A changed code drops the old answer at once.
+    .task(id: promoCode) {
+      promoOffer = nil
+      guard let promoCode else { return }
+      try? await Task.sleep(for: .milliseconds(450))
+      guard !Task.isCancelled else { return }
+      let offer = await PromoOffer.lookUp(promoCode)
+      guard !Task.isCancelled else { return }
+      if offer.reward != nil { focusedField = nil }
+      withAnimation(stepAnimation) { promoOffer = offer }
     }
     .onChange(of: showInviteField) { _, expanded in
       if expanded { focusedField = .invite }
@@ -345,14 +361,19 @@ struct AccountSignInView: View {
     }
   }
 
+  /// The box's text as a promo code; nil for a friend's invite or no code.
+  private var promoCode: String? {
+    PendingInvite.code(from: inviteText).flatMap { PendingInvite.isPromo($0) ? $0 : nil }
+  }
+
   private var inviteInput: some View {
     let code = PendingInvite.code(from: inviteText)
     let invalid = !inviteText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && code == nil
     return VStack(alignment: .leading, spacing: 8) {
       HStack(spacing: 8) {
         TextField(
-          "Invite link or code", text: $inviteText,
-          prompt: Text("Invite link or code").foregroundStyle(ADEColor.textSecondary)
+          "Promo code, or invite link or code", text: $inviteText,
+          prompt: Text("Promo code or invite link").foregroundStyle(ADEColor.textSecondary)
         )
           .accessibilityIdentifier("account-sign-in-invite")
           .textInputAutocapitalization(.characters)
@@ -360,11 +381,12 @@ struct AccountSignInView: View {
           .font(.adeMono(14))
           .focused($focusedField, equals: .invite)
           .submitLabel(.done)
-        if code != nil {
+        // Only the server knows a promo code: no tick while it is asked, or when it says no.
+        if code != nil, promoCode == nil || promoOffer == .unavailable {
           Image(systemName: "checkmark.circle.fill")
             .foregroundStyle(ADEColor.success)
-            .accessibilityLabel("Invite code added")
-        } else {
+            .accessibilityLabel("Code added")
+        } else if code == nil {
           PasteButton(payloadType: String.self) { strings in
             guard let first = strings.first else { return }
             Task { @MainActor in inviteText = first }
@@ -377,13 +399,24 @@ struct AccountSignInView: View {
         }
       }
       .signInControl(edge: focusedField == .invite ? ADEColor.accent : ADEKit.edge)
-      Text(invalid
-        ? "That isn't an invite link or code. Codes are 8 letters and numbers."
-        : "You and your friend both get free \(Brand.cloudName) credits once your first chat runs there.")
+      Text(inviteNote(code: code, invalid: invalid))
         .font(.caption)
         .foregroundStyle(invalid ? ADEColor.dangerText : ADEColor.textSecondary)
         .fixedSize(horizontal: false, vertical: true)
     }
+  }
+
+  private func inviteNote(code: String?, invalid: Bool) -> String {
+    if invalid { return "That isn't a code or an invite link." }
+    guard let code else { return "Adds free \(Brand.cloudName) credits that never expire." }
+    if PendingInvite.isPromo(code) {
+      switch promoOffer {
+      case nil: return "Checking your code…"
+      case .closed: return "This code doesn't work. You can still sign in."
+      default: return "\(Brand.name) checks this code when you sign in."
+      }
+    }
+    return "You and your friend both get free \(Brand.cloudName) credits once your first chat runs there."
   }
 
   /// Every sign-up on the phone passes this step, so the agreement lives here.

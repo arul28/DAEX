@@ -121,6 +121,8 @@ export type VoiceNarrator = {
   beginTurn: (waitForNextTurn: boolean) => void;
   endTurn: () => void;
   isFollowing: () => boolean;
+  /** True only while actively narrating the currently running turn (false while queued via `waitForNextTurn`). */
+  isFollowingActiveTurn: () => boolean;
   /** The chat's own events. Called for every one, in both transports. */
   observeChatEvent: (event: AgentChatEvent) => void;
   /** The user said this. Takes the floor, and honours or calls off an ending. */
@@ -625,6 +627,7 @@ export function createVoiceNarration(options: {
     beginTurn,
     endTurn,
     isFollowing: () => turn !== null,
+    isFollowingActiveTurn: () => Boolean(turn && !turn.waitForNextTurn),
     observeChatEvent,
     noteUserSpoke,
     noteModelSpoke: () => { lastSpokeAt = Date.now(); },

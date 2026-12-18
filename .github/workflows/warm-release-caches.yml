@@ -129,12 +129,7 @@ jobs:
         run: |
           set -euo pipefail
           cd apps/desktop
-          node scripts/build-mac-desktop-driver.mjs
-          node scripts/build-capture-helper.mjs
-          node scripts/build-notch-helper.mjs
-          node scripts/build-sim-helper.mjs
-          node scripts/build-ade-media.mjs
-          node scripts/build-music-host-mac.mjs
+          npm run build:mac-native
           while read -r helper; do lipo -archs "../../$helper"; done <<< "$HELPER_PATHS"
 
       - name: Attest native helpers

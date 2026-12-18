@@ -2392,10 +2392,10 @@ export type SyncFileRequest =
   | { action: "listTreeChildren"; args: { workspaceId: string; parentPath: string; offset?: number; limit?: number; includeIgnored?: boolean } }
   | { action: "refreshGitDecorations"; args: { workspaceId: string; forceFresh?: boolean } }
   | { action: "readFile"; args: { workspaceId: string; path: string } }
-  | { action: "readFileRange"; args: { workspaceId: string; path: string; offset: number; length?: number } }
+  | { action: "readFileRange"; args: { workspaceId: string; path: string; offset: number; length?: number; raw?: boolean } }
   | { action: "readHarnessArtifact"; args: import("../harnessArtifactPaths").FilesReadHarnessArtifactArgs }
   | { action: "gitBlame"; args: { workspaceId: string; path: string; startLine?: number; endLine?: number } }
-  | { action: "writeText"; args: { workspaceId: string; path: string; text: string } }
+  | { action: "writeText"; args: { workspaceId: string; path: string; text: string; encoding?: "utf8" | "base64"; offset?: number } }
   | { action: "createFile"; args: { workspaceId: string; path: string; content?: string } }
   | { action: "createDirectory"; args: { workspaceId: string; path: string } }
   | { action: "rename"; args: { workspaceId: string; oldPath: string; newPath: string } }
@@ -3900,6 +3900,7 @@ export type SyncRemoteCommandAction =
   | "laneShare.listRequests"
   | "laneShare.approveRequest"
   | "laneShare.denyRequest"
+  | "cloud.respondExternalApproval"
   | "laneShare.laneSettings"
   | "laneShare.setLaneSettings"
   | "providerLogins.status"

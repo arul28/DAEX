@@ -1,4 +1,5 @@
 import type { OpenProjectBinding, TerminalSessionSummary } from "../../shared/types";
+import { rootAppStoreApi, selectActiveProjectRoot } from "../state/appStore";
 import { navigateToAppTarget } from "./openExternal";
 
 /**
@@ -17,11 +18,23 @@ export type WorkSessionSelection = {
   sessionId: string;
   laneId: string | null;
   binding?: OpenProjectBinding;
+  /** Project surface scope (`projectBinding.key ?? projectRoot`) that originated this focus request. */
+  projectScopeKey?: string | null;
 };
 
 /** How long a select request waits for the Work tab to mount, and for its chat to load there. */
 export const PENDING_SELECTION_TTL_MS = 30_000;
-let pendingSelection: { selection: WorkSessionSelection; at: number } | null = null;
+const MAX_PENDING_SELECTIONS = 16;
+let pendingSelections: Array<{ selection: WorkSessionSelection; at: number }> = [];
+
+function activeRootProjectScopeKey(): string | null {
+  try {
+    const state = rootAppStoreApi.getState();
+    return state.projectBinding?.key?.trim() || selectActiveProjectRoot(state)?.trim() || null;
+  } catch {
+    return null;
+  }
+}
 
 /**
  * Focus a session in the Work tab. The same contract `navigateToSpawnedChat`
@@ -36,24 +49,65 @@ export function focusWorkSession(
   sessionId: string | null | undefined,
   laneId?: string | null,
   binding?: OpenProjectBinding | null,
+  projectScopeKey?: string | null,
 ): void {
   if (!sessionId) return;
-  const selection: WorkSessionSelection = { sessionId, laneId: laneId ?? null, ...(binding ? { binding } : {}) };
+  const resolvedScopeKey = projectScopeKey !== undefined
+    ? (projectScopeKey?.trim() || null)
+    : activeRootProjectScopeKey();
+  const selection: WorkSessionSelection = {
+    sessionId,
+    laneId: laneId ?? null,
+    ...(binding ? { binding } : {}),
+    ...(resolvedScopeKey ? { projectScopeKey: resolvedScopeKey } : {}),
+  };
   let heard = false;
   try {
     heard = !window.dispatchEvent(new CustomEvent("ade:work:select-session", { detail: selection, cancelable: true }));
   } catch {
     /* no-op */
   }
-  pendingSelection = heard ? null : { selection, at: Date.now() };
+  if (heard) {
+    if (resolvedScopeKey) {
+      pendingSelections = pendingSelections.filter((entry) => entry.selection.projectScopeKey !== resolvedScopeKey);
+    } else {
+      pendingSelections = [];
+    }
+    return;
+  }
+  const now = Date.now();
+  pendingSelections = pendingSelections.filter((entry) => (
+    now - entry.at <= PENDING_SELECTION_TTL_MS
+    && (!resolvedScopeKey || entry.selection.projectScopeKey !== resolvedScopeKey)
+  ));
+  pendingSelections.push({ selection, at: now });
+  if (pendingSelections.length > MAX_PENDING_SELECTIONS) {
+    pendingSelections = pendingSelections.slice(-MAX_PENDING_SELECTIONS);
+  }
 }
 
-/** The select request no Work tab heard, for the Work tab mounting now; once. */
-export function takePendingWorkSessionSelection(): WorkSessionSelection | null {
-  const pending = pendingSelection;
-  pendingSelection = null;
-  if (!pending || Date.now() - pending.at > PENDING_SELECTION_TTL_MS) return null;
-  return pending.selection;
+/**
+ * The select request no Work tab heard, for the Work tab mounting now; once.
+ * When `matches` is provided, only drains a matching project's pending request.
+ */
+export function takePendingWorkSessionSelection(
+  matches?: (selection: WorkSessionSelection) => boolean,
+): WorkSessionSelection | null {
+  const now = Date.now();
+  pendingSelections = pendingSelections.filter((entry) => now - entry.at <= PENDING_SELECTION_TTL_MS);
+  if (!matches) {
+    const latest = pendingSelections.pop();
+    pendingSelections = [];
+    return latest?.selection ?? null;
+  }
+  for (let i = pendingSelections.length - 1; i >= 0; i -= 1) {
+    const candidate = pendingSelections[i]!;
+    if (matches(candidate.selection)) {
+      pendingSelections.splice(i, 1);
+      return candidate.selection;
+    }
+  }
+  return null;
 }
 
 /**

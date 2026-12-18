@@ -437,7 +437,8 @@ export function createLaneDeviceMaintenance(deps: LaneDeviceMaintenanceDeps) {
     });
     if (!options.force && idleMs <= 0) return done();
     const devices = deps.laneDevices.list().filter((device) => (
-      isAdeOwnedLaneDevice(device.origin) && (!options.onlyUdids || options.onlyUdids.has(device.udid))
+      (isAdeOwnedLaneDevice(device.origin) || readBootedBy(device.udid) !== null)
+      && (!options.onlyUdids || options.onlyUdids.has(device.udid))
     ));
     if (!devices.length) return done();
     let states: Map<string, { state: string; lastBootedAtMs?: number | null }>;
@@ -468,8 +469,8 @@ export function createLaneDeviceMaintenance(deps: LaneDeviceMaintenanceDeps) {
       }
       if (listed?.state !== "Booted") continue;
       // An agent's `apple start` leaves its stream running with nobody watching;
-      // that must not keep a settled chat's device on.
-      if (deps.isBusyHere(device.udid, { onlyWatchedStreams: Boolean(options.onlyBootedBy) })) {
+      // that must not keep an idle or settled chat's device booted indefinitely.
+      if (deps.isBusyHere(device.udid, { onlyWatchedStreams: true })) {
         touch(device.udid);
         continue;
       }

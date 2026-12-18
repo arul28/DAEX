@@ -720,7 +720,11 @@ html[data-motion="reduced"] .ade-gate *::after {
 /* The optional invitation sits below all sign-in methods. */
 .ade-glass-invite {
   margin-top: 8px;
+  --reward-accent: var(--gate-accent-text);
+  --reward-text-2: var(--gate-text-2);
 }
+
+.ade-glass-invite:has(> .ade-reward) { margin-top: 16px; }
 
 .ade-glass-invite + .ade-glass-legal {
   margin-top: 12px;

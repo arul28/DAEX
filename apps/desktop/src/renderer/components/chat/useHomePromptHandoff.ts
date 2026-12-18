@@ -221,12 +221,14 @@ export function useHomePromptHandoff(args: {
     args.accountProjectId,
   ]);
 
-  // Once sent, the cover lifts when the chat draws the prompt itself. Leaving
-  // draft mode is too early: the draft still shows until the chat paints.
-  const submittedId = cover?.phase === "submitted" ? cover.handoff.id : null;
+  // Once sent, the cover lifts when the matching project's chat draws the
+  // prompt itself. Scoped via `coverMatches` so parked warm surfaces showing
+  // unrelated chats cannot prematurely clear another project's send cover.
+  const coverMatchesTarget = Boolean(cover && args.coverMatches(cover.handoff.target));
+  const submittedId = coverMatchesTarget && cover?.phase === "submitted" ? cover.handoff.id : null;
   useEffect(() => {
     if (submittedId && (args.chatShowing || args.stopped)) clearHomeSendCover(submittedId);
   }, [args.chatShowing, args.stopped, submittedId]);
 
-  return cover && args.coverAllowed && args.coverMatches(cover.handoff.target) ? cover.handoff : null;
+  return coverMatchesTarget && args.coverAllowed && cover ? cover.handoff : null;
 }

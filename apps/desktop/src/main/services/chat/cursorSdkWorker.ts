@@ -73,18 +73,11 @@ import {
 import { loadCursorSdk } from "../ai/cursorSdkLoader";
 import { buildCursorCloudCreateCloudExtras } from "./cursorCloudCreateOptions";
 import {
-  CURSOR_SDK_OWNER_POLL_MS,
-  createCursorSdkWorkerExit,
-  cursorSdkOwnerStillOwns,
   ensureCursorSdkWorkerCommandsAreWindowless,
   ignoreCursorSdkWorkerPipeErrors,
-  readCursorSdkOwnerPid,
+  installSdkWorkerShutdownGuards,
   sendToCursorSdkParent,
 } from "./cursorSdkWorkerGuards";
-import {
-  processIsAlive,
-  startParentDeathWatchdog,
-} from "../../../../../ade-cli/src/services/runtime/parentDeathWatchdog";
 import { BRAND } from "../../../shared/brand";
 import { withDaexEnvAliases } from "../../../shared/envAliases";
 
@@ -1836,10 +1829,7 @@ function reportRequestFailure(requestId: string, error: unknown): void {
 
 // Every exit trigger goes through here. See cursorSdkWorkerGuards.ts for why
 // each path needs a timer deadline and not only `dispose().finally(exit)`.
-const exitWorker = createCursorSdkWorkerExit({
-  dispose,
-  exit: (code) => process.exit(code),
-});
+const { exitWorker } = installSdkWorkerShutdownGuards({ dispose });
 
 function scheduleExitAfterUnhandled(): void {
   if (unhandledExitScheduled) return;
@@ -1921,28 +1911,6 @@ process.on("uncaughtException", (error) => {
 });
 
 ignoreCursorSdkWorkerPipeErrors(process, [process.stdout, process.stderr]);
-
-for (const signal of ["SIGINT", "SIGTERM"] as const) {
-  process.on(signal, () => exitWorker(0));
-}
-
-process.on("disconnect", () => exitWorker(0));
-
-// Second guard for the `disconnect` event: poll the owner too. The pool puts
-// the owner pid in argv; a worker started some other way falls back to the
-// parent it booted under.
-const ownerPid = readCursorSdkOwnerPid(process.argv) ?? process.ppid;
-startParentDeathWatchdog({
-  parentPid: ownerPid,
-  intervalMs: CURSOR_SDK_OWNER_POLL_MS,
-  isAlive: (pid) => cursorSdkOwnerStillOwns({
-    ownerPid: pid,
-    proc: process,
-    platform: process.platform,
-    isAlive: processIsAlive,
-  }),
-  onParentGone: () => exitWorker(0),
-});
 
 post({
   type: "log",

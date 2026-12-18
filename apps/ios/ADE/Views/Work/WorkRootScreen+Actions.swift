@@ -396,7 +396,7 @@ extension WorkRootListScreen {
     // New computer) lists its chats once the account's machines and ADE Cloud
     // computers are read again.
     async let cloud = syncService.readCloudForPull()
-    await reload(refreshRemote: true)
+    await reload(refreshRemote: true, clearRetainedWorkSessions: true)
     let cloudRead = await cloud
     if cloudReadFailed == cloudRead { cloudReadFailed = !cloudRead }
     if errorMessage == nil {
@@ -430,7 +430,7 @@ extension WorkRootListScreen {
   #endif
 
   @MainActor
-  func reload(refreshRemote: Bool = false) async {
+  func reload(refreshRemote: Bool = false, clearRetainedWorkSessions: Bool = false) async {
     #if DEBUG
     if installPreviewFixtureIfActive() { return }
     #endif
@@ -449,7 +449,10 @@ extension WorkRootListScreen {
     let remote = refreshRemote && linkLive
     do {
       if remote {
-        try? await syncService.refreshWorkSessions()
+        try? await syncService.refreshWorkSessions(clearRetained: clearRetainedWorkSessions)
+        if selectedStatus == .archived {
+          await syncService.loadArchivedWorkSessions()
+        }
         guard requestedProjectId == syncService.activeProjectId else { return }
       }
       guard var projection = try await loadPersistedWorkProjection(for: requestedProjectId) else { return }

@@ -37,7 +37,7 @@ runs:
     - id: entry
       shell: bash
       env:
-        KEY: nm-core-v2-${{ runner.os }}-${{ hashFiles('apps/desktop/package-lock.json','apps/ade-cli/package-lock.json') }}
+        KEY: nm-core-v4-${{ runner.os }}-${{ hashFiles('apps/desktop/package-lock.json','apps/ade-cli/package-lock.json') }}
       run: |
         echo "key=$KEY" >> "$GITHUB_OUTPUT"
         {

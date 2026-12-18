@@ -54,7 +54,7 @@ import {
 import { LANE_SHARE_GRANT_ID_PATTERN } from "../../desktop/src/shared/laneShareDirectory";
 import { parseLaneLinearIssueValue } from "../../desktop/src/shared/laneLinearIssue";
 import { adeFreeResetTime, adeFreeUsageNow } from "../../desktop/src/shared/adeFreeModels";
-import { cloudAccountComputers, formatCloudHoursRate, CLOUD_REFERRAL_ENTER_DAYS, CLOUD_REFERRAL_REWARD_LIMIT, cloudCatalogOf, cloudEarnedHoursOf, cloudFreePlanOf, cloudPlanLabelOf, formatCloudHours, readCloudReferralSummary, type CloudAccountState, type CloudCatalog } from "../../desktop/src/shared/adeCloud";
+import { cloudAccountComputers, formatCloudHoursRate, CLOUD_REFERRAL_ENTER_DAYS, CLOUD_REFERRAL_REWARD_LIMIT, cloudCatalogOf, cloudEarnedHoursOf, cloudPromoNotice, cloudFreePlanOf, cloudPlanLabelOf, formatCloudHours, readCloudReferralSummary, type CloudAccountState, type CloudCatalog } from "../../desktop/src/shared/adeCloud";
 import { cloudUnitWords } from "../../desktop/src/shared/cloudUnitWords";
 import { isCloudMacInstanceId } from "../../desktop/src/shared/cloudMac";
 import type { AccountDomainRuntime } from "../../desktop/src/main/services/adeActions/registry";
@@ -337,7 +337,7 @@ import type {
 } from "./proofPublish";
 import { prBriefHints } from "../../desktop/src/shared/prBrief";
 import { PR_THREAD_CLOSEOUT_RULE } from "../../desktop/src/shared/prWatch";
-import { prBodyProofIds } from "../../desktop/src/shared/prBodyProof";
+import { prBodyHasUploadedProof, prBodyProofIds } from "../../desktop/src/shared/prBodyProof";
 import { effectiveCursorModeId } from "../../desktop/src/shared/cursorModes";
 import { stripInheritedProviderHomeEnv, stripParentClaudeSessionEnv } from "../../desktop/src/shared/parentAgentEnv";
 import {
@@ -1016,7 +1016,7 @@ import { createHelpCatalog, filterHelpTextForScope } from "./help/catalog";
 import { remoteCommandAvailability } from "./services/remoteMcp/remoteMcpCommandPolicy";
 import { runMcpStdioBridge } from "./cliMcpBridge";
 import { isSyntheticCallerId } from "../../desktop/src/shared/syntheticCallerId";
-import { formatProofDuration, hasDrawerOwner, proofIdleCutLabel } from "../../desktop/src/shared/proofProvenance";
+import { formatProofDuration, hasDrawerOwner, PROOF_DUPLICATE_CODE, proofIdleCutLabel } from "../../desktop/src/shared/proofProvenance";
 import { ADE_DIR_NAMES, defaultHomeSpellings, hasAdeDirIn, resolveLaneAdeDir, resolveProjectAdeDir } from "../../desktop/src/shared/adeDirNames";
 
 /** The catalogue's names for the `mcp servers` help, wrapped to fit the terminal's usual width. */
@@ -1172,7 +1172,7 @@ export type InvocationStep = {
   method: string;
   params?: JsonObject | ((values: JsonObject) => JsonObject);
   /** Awaited before `params` is read, in the same try (a lookup `params` cannot wait for). */
-  prepare?: (values: JsonObject) => Promise<void>;
+  prepare?: (values: JsonObject) => Promise<void | "skip">;
   unwrapToolResult?: boolean;
   optional?: boolean;
   /** An optional step's budget: after this long it counts as failed, and the plan goes on. */
@@ -3114,7 +3114,7 @@ ${LANES_CLOUD_HELP}  daex lanes defaults [--text|--json]
                                                     env init before returning, a plain unarchive returns immediately
                                                     and restarts Docker in the background (watch lane env init events).
                                                     Run "daex lanes action initEnv --arg laneId=<lane>" for the full sequence
-    $ daex lanes delete <lane> [--delete-branch] [--delete-remote-branch] [--force]
+    $ daex lanes delete <lane> [--dry-run] [--delete-branch] [--delete-remote-branch] [--force]
                                                     Delete a lane and clean up its worktree (optionally also delete its local
                                                     and/or remote branch). Uncommitted files and commits no other branch or
                                                     remote holds are kept for ${DELETED_LANE_KEEP_DAYS} days
@@ -3250,7 +3250,7 @@ ${LANES_CLOUD_HELP}  daex lanes defaults [--text|--json]
     $ daex prs create --lane <lane> --allow-dirty   Create it even with uncommitted or untracked files in the lane;
                                                     the PR holds the lane's commits only
     $ daex prs land <pr> --method squash            Merge; keeps the remote branch
-    $ daex prs land <pr> --delete-remote-branch     Merge and delete the head branch on the remote
+    $ daex prs land <pr> --method squash --delete-remote-branch     Merge and delete the head branch on the remote
     $ daex prs close <pr>                           Close on GitHub; the branch is kept and you can reopen it
     $ daex prs reopen <pr>                          Reopen a closed PR
     $ daex prs draft <pr>                           Convert an open PR back to a draft
@@ -3546,6 +3546,7 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
                                                     (--session <subagent>), never one the user raised.
                                                     Clear it when you asked and then kept working anyway, so the
                                                     row stops saying "Needs you" about a question nobody is on.
+    $ daex chat delete <id> --dry-run             Preview deletion without changing the chat
     $ daex chat deleted list --text                 Recently deleted chats this machine can still reopen (--query <text>)
     $ daex chat deleted reopen <id> [--lane <lane>]  Reopen one with its history; a chat whose lane is gone needs --lane
                                                     A deleted CLI session (AGENT "claude CLI") relaunches in its lane,
@@ -4153,10 +4154,10 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
   Attaching a file that is already proof
 
   ${BRAND.NAME} hashes every proof file. An attach whose bytes match earlier proof in
-  this project (a renamed copy included) fails with PROOF_DUPLICATE and names
-  the earlier proof with its cite: line. To show a shot ${BRAND.NAME} already filed
-  (every "apple screenshot" is), paste that cite: line. Otherwise record a
-  new one, or report that recording failed.
+  this project (a renamed copy included) fails with PROOF_DUPLICATE. When you
+  can read the earlier proof, --text prints its cite: line on stdout. Otherwise
+  record fresh proof here. Coordinators can review and publish their spawned
+  subagents' proof across lanes.
   An attached video whose own creation time is before the chat's request is
   kept, marked older in the proof drawer, and the command prints a warning.
 `,
@@ -4297,6 +4298,7 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
     $ daex apple tunnel 3000 --machine cloud    Reach local port 3000 from the DAEX Cloud iPhone
 
   Recording:
+    $ daex apple record-status --text            Check the active recording and its mode
     $ daex apple record-start --text             Start a manual recording
     $ daex apple record-stop --keep --text       Stop and keep (or --discard)
     $ daex apple record-list --text              List recordings for this lane
@@ -5967,7 +5969,7 @@ ${ASC_HELP}`,
                                                     Anyone else is refused by ${BRAND.CLOUD_NAME}.
     $ daex cloud work-state --text                On a cloud computer: which lanes have work not on GitHub yet
     $ daex cloud invite --text                    Your invite link: friends joined, rewards left, credits earned
-                                                    (enter a friend's invite in Settings › Account)
+                                                    (enter an invite or promo code in Settings › Account)
     $ daex cloud create --kind vm --shape large --name "android vm"
                                                     A computer with no lane. An agent never makes one alone: it asks
                                                     you on a card in its chat, and with nobody to ask the answer is no.
@@ -6012,8 +6014,9 @@ ${ASC_HELP}`,
 
   Invites: a friend who enters your link gets extra free cloud credits (daex cloud invite says how many), and
   so do you once their first chat runs on ${BRAND.CLOUD_NAME} (${CLOUD_REFERRAL_REWARD_LIMIT} invites at most).
-  A friend's invite is entered in Settings › Account, within ${CLOUD_REFERRAL_ENTER_DAYS} days of signing up.
-  Credits from invites never expire; they are used after the plan's credits and before
+  A friend's invite or a promo code is entered in Settings › Account, within ${CLOUD_REFERRAL_ENTER_DAYS} days of signing up.
+  An account takes one of either; a promo code's credits arrive when it first uses ${BRAND.CLOUD_NAME}.
+  Credits from invites and promo codes never expire; they are used after the plan's credits and before
   extra credits. The free plan is given once per computer and once per GitHub
   account, which must be at least 30 days old (or add a card, no charge).
 
@@ -6031,17 +6034,13 @@ ${ASC_HELP}`,
   Outside agents (${BRAND.NAME} MCP) may start ${BRAND.CLOUD_NAME} work on paid plans only.
 
   Asks first: create, resize, update, copy, move, delete,
-  raising the limits, a new lane (--machine cloud). The card shows in your chat and gives up
-  after 5 minutes. In a full-auto chat or an automation ${BRAND.NAME} answers it with
-  the person's limits (balanced: 3 new machines a day, up to 4x16), and says
-  no to deleting a machine that chat didn't make. create, copy and move are
-  the exception: an agent's always shows the card, also in a full-auto chat,
-  and with nobody to ask (an automation, ${BRAND.NAME} MCP) the answer is no. They work
-  from any of your signed-in machines; without a ${BRAND.NAME} window there, your chat
-  gets a link to approve the new machine joining your account.
-  From a terminal with no ${BRAND.NAME} chat, what asks first is refused: ${BRAND.NAME} can't
-  tell a person there from an agent. Start a lane in the ${BRAND.NAME} app (Run on:
-  ${BRAND.CLOUD_NAME}) or ask for it in a ${BRAND.NAME} chat.
+  raising the limits, a new lane (--machine cloud). In a ${BRAND.NAME} chat the card shows in
+  that chat and gives up after 5 minutes. From a terminal with no ${BRAND.NAME} chat or over
+  ${BRAND.NAME} MCP, ${BRAND.NAME} applies the account's agent limits (including allowMacStart
+  when unattendedSpend is on); whenever a person's yes is required (above limits, unattendedSpend
+  off, Mac without allowMacStart, resize, delete, create/copy/move), ${BRAND.NAME} opens a
+  native approval card in the ${BRAND.NAME} desktop app and sends an actionable push to your
+  signed-in phones, waiting up to 5 minutes for your answer.
   To move one chat and its lane to another computer: daex chat move.
 `,
   "mcp servers": `${ADE_BANNER}
@@ -9376,6 +9375,15 @@ function buildLaneSharePlan(args: string[]): CliPlan {
   };
 }
 
+// Consume preview flags before an incomplete --lane or --session can take
+// one as its value. Never forward an ambiguous preview as a live delete.
+function readDeletePreview(args: string[]): boolean {
+  if (args.some((token) => /^--(?:dry-run|print-config)=/.test(token))) {
+    throw new CliUsageError("Use --dry-run without a value to preview deletion.");
+  }
+  return readFlag(args, ["--dry-run", "--print-config"]);
+}
+
 function buildLanePlan(args: string[]): CliPlan {
   const sub = firstPositional(args) ?? "list";
   if (sub === "actions") {
@@ -10046,26 +10054,24 @@ function buildLanePlan(args: string[]): CliPlan {
     throw new CliUsageError("lanes deleted supports list or restore <id>.");
   }
   if (sub === "delete" || sub === "rm") {
+    const dryRun = readDeletePreview(args);
     const laneId = requireValue(
       readLaneId(args) ?? firstPositional(args),
       "laneId",
     );
+    const input = collectGenericObjectArgs(args, {
+      laneId,
+      force: readFlag(args, ["--force"]),
+      deleteBranch: readFlag(args, ["--delete-branch"]),
+      deleteRemoteBranch: readFlag(args, ["--delete-remote-branch"]),
+    });
+    if (dryRun) {
+      return { kind: "static", value: { ok: true, dryRun: true, action: "lane.delete", input }, formatter: "action-result" };
+    }
     return {
       kind: "execute",
       label: "lane delete",
-      steps: [
-        actionStep(
-          "result",
-          "lane",
-          "delete",
-          collectGenericObjectArgs(args, {
-            laneId,
-            force: readFlag(args, ["--force"]),
-            deleteBranch: readFlag(args, ["--delete-branch"]),
-            deleteRemoteBranch: readFlag(args, ["--delete-remote-branch"]),
-          }),
-        ),
-      ],
+      steps: [actionStep("result", "lane", "delete", input)],
     };
   }
   return refuseUnknownSubcommand("lanes", "lane", sub);
@@ -11996,6 +12002,7 @@ function proofIntoPrBodySteps(options: {
   // The login the upload will use reads the text too: the App token may not see the repository.
   let uploadPlan: ProofUploadPlan = { mode: "gh-attach", env: process.env };
   let hostedUrls: Map<string, string> | undefined;
+  let ids = options.ids ?? [];
   return [
     {
       key: "proofList",
@@ -12018,16 +12025,20 @@ function proofIntoPrBodySteps(options: {
           cwd: roots().cwd,
           resolveReadToken: resolveCliProofGithubToken,
         }).catch(fail);
-      },
-      params: (values) => {
-        let ids = options.ids ?? [];
         if (!options.ids) {
           try {
-            ids = prBodyProofIds(requireLoadedProofPublish().readPullRequestBody(options.pr(values), { cwd: roots().cwd, env: uploadPlan.env }).body);
+            const { url, body } = requireLoadedProofPublish().readPullRequestBody(options.pr(values), { cwd: roots().cwd, env: uploadPlan.env });
+            ids = prBodyProofIds(body);
+            if (!ids.length && prBodyHasUploadedProof(body)) {
+              values.publish = { prUrl: url, alreadyUploaded: true, posted: [], skipped: [], warnings: [] };
+              return "skip";
+            }
           } catch (error) {
             fail(error);
           }
         }
+      },
+      params: () => {
         if (!ids.length) {
           throw new CliToolError(
             "proof publish failed — the PR text cites no proof. Write ![caption](ade-proof://<id>) or a ```proof-compare block where the proof belongs, then run this again.",
@@ -12039,6 +12050,7 @@ function proofIntoPrBodySteps(options: {
     },
     {
       key: "proofLink",
+      skipWhen: (values) => isRecord(values.publish) && values.publish.alreadyUploaded === true,
       method: "ade/actions/call",
       unwrapToolResult: true,
       // The text is already rewritten when this runs. A failed link must not
@@ -12552,7 +12564,12 @@ function buildPrPlan(args: string[], explicitProjectRoot: string | null = null):
       // handed a `method: null` they have no field for (ClosePrArgs and
       // ReopenPrArgs are `{ prId }`), which is noise in every log and audit of
       // the call and reads like the action supports something it does not.
-      input.method = readValue(args, ["--method"]);
+      refuseRemovedFlags(args, { "--merge-method": "--method merge|squash|rebase" });
+      const methods = readRepeatedValues(args, ["--method"]);
+      if (methods.length !== 1 || !["merge", "squash", "rebase"].includes(methods[0]!)) {
+        throw new CliUsageError("daex prs land requires exactly one --method merge|squash|rebase.");
+      }
+      input.method = methods[0];
       // Deleting the head branch on the remote is opt-in. The merge used to do
       // it unconditionally; a branch someone may still want is not ours to drop.
       // One spelling only. `--delete-branch` already means the LOCAL branch in
@@ -12564,7 +12581,7 @@ function buildPrPlan(args: string[], explicitProjectRoot: string | null = null):
       kind: "execute",
       label: `PR ${sub}`,
       steps: [
-        actionStep("result", "pr", actionBySub[sub]!, collectGenericObjectArgs(args, input)),
+        actionStep("result", "pr", actionBySub[sub]!, { ...collectGenericObjectArgs(args, input), ...input }),
       ],
     };
   }
@@ -14532,6 +14549,7 @@ function buildChatPlan(args: string[]): CliPlan {
     || sub === "launch-status" || sub === "launch-cancel";
   // `fallback show|set|clear [session]`: the verb comes first, then the session.
   const fallbackSub = sub === "fallback" || sub === "fallback-chain";
+  const dryRun = (sub === "delete" || sub === "rm") && readDeletePreview(args);
   const explicitSessionId = readValue(args, ["--session", "--session-id"]);
   const sessionId =
     explicitSessionId ??
@@ -16082,12 +16100,17 @@ function buildChatPlan(args: string[]): CliPlan {
       ],
     };
   }
-  if (sub === "delete" || sub === "rm")
+  if (sub === "delete" || sub === "rm") {
+    const input = withSession();
+    if (dryRun) {
+      return { kind: "static", value: { ok: true, dryRun: true, action: "chat.deleteSession", input }, formatter: "action-result" };
+    }
     return {
       kind: "execute",
       label: "chat delete",
-      steps: [actionStep("result", "chat", "deleteSession", withSession())],
+      steps: [actionStep("result", "chat", "deleteSession", input)],
     };
+  }
   if (sub === "models") {
     const provider = readValue(args, ["--provider"]);
     return {
@@ -17260,6 +17283,7 @@ function buildPersonalChatPlan(sub: string, args: string[]): CliPlan {
     throw new CliUsageError(`Personal chats support actions, action, list, create, show, read, send, steer, ask, note, activity, update, models, model-catalog, interrupt, stop-task, background-command, restore-queue, recover, resolve-unprocessed, archive, unarchive, or delete; got '${sub}'.`);
   }
 
+  const dryRun = (sub === "delete" || sub === "rm") && readDeletePreview(args);
   const sessionId = requireValue(
     readValue(args, ["--session", "--session-id"]) ?? firstStandalonePositional(args),
     "sessionId",
@@ -17421,10 +17445,14 @@ function buildPersonalChatPlan(sub: string, args: string[]): CliPlan {
   }
   if (sub === "archive" || sub === "unarchive" || sub === "delete" || sub === "rm") {
     const action = sub === "rm" ? "delete" : sub;
+    const input = collectGenericObjectArgs(args, { sessionId });
+    if (dryRun) {
+      return { kind: "static", value: { ok: true, dryRun: true, action: "personalChats.delete", input }, formatter: "action-result" };
+    }
     return {
       ...base,
       label: `personal chat ${action}`,
-      steps: [personalChatStep(action, collectGenericObjectArgs(args, { sessionId }))],
+      steps: [personalChatStep(action, input)],
     };
   }
   if (sub === "show" || sub === "status") {
@@ -20645,10 +20673,57 @@ function buildIosSimulatorPlan(
     // Read the query first: it claims `--text <value>`, so the fill value has
     // to be read after it or the two flags fight over the same token.
     const target = elementTargetArgs();
-    const text = requireTypedText(
-      readValue(args, ["--value", "--input-text"]) ?? firstPositional(args),
-      "text",
-    );
+    const explicit = readValue(args, ["--value", "--input-text"]);
+    if (explicit === "") {
+      if (noFocus) throw new CliUsageError("Clearing a field requires tapping it first. Omit --no-focus.");
+      // Empty typing is a no-op. Check before tapping (a query could match
+      // a button), then confirm the tap still hit that field before sending keys.
+      const device = {
+        deviceUdid: target.deviceUdid,
+        ...(target.projectRoot ? { projectRoot: target.projectRoot } : {}),
+        ...(laneId ? { laneId } : {}),
+      };
+      const fieldRef = (value: unknown): string => {
+        const answer = unwrapActionEnvelope(value);
+        const match = isRecord(answer) && answer.ok === true && isRecord(answer.match) ? answer.match : null;
+        const element = match?.element;
+        const editable = isRecord(element) && (
+          (isRecord(element.metadata) && element.metadata.editable === true)
+          || [element.role, element.elementType].some((role) =>
+            typeof role === "string" && /^(?:ax)?(?:securetextfield|textfield|textview|textarea|searchfield|combobox)$/i.test(role))
+        );
+        const ref = editable && asString(match?.ref);
+        if (!ref) throw new CliToolError("Could not identify an editable field. No keys sent.", {});
+        return ref;
+      };
+      return {
+        kind: "execute",
+        label: "Apple clear field",
+        steps: [
+          iosStep("field", "findElement", { ...target, ...device }),
+          {
+            ...iosStep("focus", "tapElement", { ...target, ...device }),
+            prepare: async (values) => { fieldRef(values.field); },
+          },
+          {
+            ...iosStep("select", "pressKey", { ...device, key: "a", modifiers: ["cmd"] }),
+            prepare: async (values) => {
+              if (fieldRef(values.focus) !== fieldRef(values.field)) {
+                throw new CliToolError("The field changed before focus. No keys sent.", {});
+              }
+            },
+          },
+          {
+            ...iosStep("result", "pressKey", { ...device, key: "backspace" }),
+            prepare: async (values) => {
+              const selected = unwrapActionEnvelope(values.select);
+              if (!isRecord(selected) || selected.ok !== true) throw new CliToolError("Select All failed. No deletion sent.", {});
+            },
+          },
+        ],
+      };
+    }
+    const text = requireTypedText(explicit ?? firstPositional(args), "text");
     return iosAction("iOS simulator fill element", "fillElement", {
       ...target,
       text,
@@ -20951,6 +21026,17 @@ function buildIosSimulatorPlan(
         ...readIgnoreOwnershipArg(args),
       }),
       formatter: "apple-device-detach" as const,
+    };
+  }
+  if (sub === "record-status") {
+    return {
+      ...iosAction("Apple recording status", "getStatus"),
+      formatText: (value) => {
+        const recording = isRecord(value) ? value.recording : null;
+        return isRecord(recording)
+          ? `Recording ${recording.id} (${recording.mode}) since ${recording.startedAt}`
+          : "No active recording.";
+      },
     };
   }
   if (sub === "record-start") {
@@ -25715,8 +25801,8 @@ function freeModelsLine(freeModels: unknown): string {
   return `\nFree Models: ${now.leftPercent}% left, resets ${adeFreeResetTime(now.resetsAt)}${now.leftPercent === 0 ? ` (${BRAND.NAME} Free Models don't run until then)` : ""}`;
 }
 
-/** Where the person enters a friend's invite: the app only, never a terminal. */
-const CLOUD_ENTER_INVITE_HINT = "Enter an invite in Settings › Account.";
+/** Where the person enters a code: the app only, never a terminal. */
+const CLOUD_ENTER_INVITE_HINT = "Enter an invite or promo code in Settings › Account.";
 
 /** `ade cloud invite`: the link, then what it earned. */
 function formatCloudInvite(value: unknown): string {
@@ -25730,8 +25816,12 @@ function formatCloudInvite(value: unknown): string {
     `A friend who enters it gets ${formatCloudHours(referral.rewardMilli, scale)} extra free cloud credits, and so do you once their first chat runs on ${BRAND.CLOUD_NAME}.`,
     `${referral.friendsJoined} ${referral.friendsJoined === 1 ? "friend" : "friends"} joined, ${referral.rewardsPaid} of ${referral.rewardLimit} invites used, ${formatCloudHours(referral.hoursEarnedMilli, scale)} credits from invites.`,
   ];
+  if (referral.promo) {
+    const { title, when } = cloudPromoNotice(referral.promo, formatCloudHours(referral.promo.milli, scale));
+    lines.push(`Code ${referral.promo.code}: ${[title, when].filter(Boolean).join(". ")}.`);
+  }
   if (referral.canEnterCode && referral.enterCodeUntil != null) {
-    lines.push(`You can still enter a friend's invite until ${new Date(referral.enterCodeUntil).toISOString().slice(0, 10)}. ${CLOUD_ENTER_INVITE_HINT}`);
+    lines.push(`You can still enter an invite or a promo code until ${new Date(referral.enterCodeUntil).toISOString().slice(0, 10)}. ${CLOUD_ENTER_INVITE_HINT}`);
   }
   return lines.join("\n");
 }
@@ -37973,6 +38063,115 @@ async function runServe(
           headlessProjectLogger.warn("cloud.join_approval_push_failed", { error: error instanceof Error ? error.message : String(error) });
         });
       });
+      // Machine-level fallback hook for out-of-chat DAEX Cloud approval cards
+      // when no project scope is open yet (e.g. `daex cloud wake` while desktop
+      // is on Home/Settings). When a project scope is active, its hook runs
+      // first (registered later) and handles the attached bridge directly.
+      void Promise.all([
+        import("../../desktop/src/main/services/adeCloud/cloudExternalApprovalBroker"),
+        import("./services/builtInBrowser/cloudDesktopBridgeClient"),
+        import("./services/push/pushPublisherService"),
+        import("./services/push/pushRegistrationStore"),
+        import("./services/push/pushRelayClient"),
+        import("./services/sync/deviceRegistryService"),
+        import("./services/sync/machineIdFile"),
+        import("./services/runtime/brainIdleMemory"),
+        import("../../desktop/src/shared/cloudExternalApproval"),
+      ]).then(([
+        { cloudExternalApprovalBroker },
+        { createCloudDesktopBridgeClient },
+        { getSharedPushPublisherService, resolvePushRelayStateFile },
+        { createPushRegistrationStore },
+        { createPushRelayClient },
+        { resolveDeviceDisplayName },
+        { readMachineIdFile },
+        { readBrainClientPresence },
+        { CLOUD_APPROVAL_NOTIFICATION_CATEGORY },
+      ]) => {
+        const pushStateFile = resolvePushRelayStateFile(layout.secretsDir);
+        const syncDeviceIdPath = path.join(layout.secretsDir, "sync-device-id");
+        // Initialize the shared publisher at machine scope so phone approvals
+        // work after a brain restart even when no project or Desktop is open.
+        const machinePushPublisher = getSharedPushPublisherService(pushStateFile, () => {
+          const store = createPushRegistrationStore({ filePath: pushStateFile, logger: headlessProjectLogger });
+          return {
+            logger: headlessProjectLogger,
+            store,
+            relayClient: createPushRelayClient({
+              store,
+              logger: headlessProjectLogger,
+              getAccountAccessToken: brainAccountAccessToken,
+              getAccountUserId: () => {
+                const status = brainAccountAuthService.getStatus();
+                return status.signedIn ? status.userId?.trim() || null : null;
+              },
+            }),
+            machineName: () => resolveDeviceDisplayName(),
+            getAccountOwnerId: () => {
+              const status = brainAccountAuthService.getStatus();
+              return status.signedIn ? status.userId?.trim() || null : null;
+            },
+            getAccountMachineIdentity: () => {
+              const { machineKey } = machineCloudRelayStore.getMachineIdentity();
+              return { machineKey, deviceId: readMachineIdFile(syncDeviceIdPath) };
+            },
+            activityRosterProvider,
+          };
+        });
+        machinePushPublisher.setActivityRosterProvider(activityRosterProvider);
+        void machinePushPublisher.start().catch((error: unknown) => {
+          headlessProjectLogger.warn("push.machine_start_failed", {
+            error: error instanceof Error ? error.message : String(error),
+          });
+        });
+        let cachedBridgeSocket: string | null = null;
+        let cachedBridgeClient: ReturnType<typeof createCloudDesktopBridgeClient> | null = null;
+        const getMachineDesktopCloudClient = () => {
+          if (readBrainClientPresence().desktopClients <= 0) return null;
+          const socket = desktopBridgeSocketPath();
+          if (!socket) return null;
+          if (cachedBridgeClient && cachedBridgeSocket === socket) return cachedBridgeClient;
+          cachedBridgeClient?.dispose();
+          cachedBridgeSocket = socket;
+          cachedBridgeClient = createCloudDesktopBridgeClient({ socketPath: socket });
+          return cachedBridgeClient;
+        };
+        cloudExternalApprovalBroker.registerHooks({
+          isAvailable: () => {
+            if (readBrainClientPresence().desktopClients > 0 && Boolean(desktopBridgeSocketPath())) return true;
+            return machinePushPublisher.canDeliverActionableAlerts();
+          },
+          onChange: (pending) => {
+            const client = getMachineDesktopCloudClient();
+            if (!client) return;
+            void client.notifyExternalApprovals?.(pending)?.catch((error: unknown) => {
+              headlessProjectLogger.warn("cloud.external_approval_machine_bridge_notify_failed", {
+                error: error instanceof Error ? error.message : String(error),
+              });
+            });
+          },
+          onPush: (request) => {
+            if (!machinePushPublisher.canDeliverActionableAlerts()) return;
+            const machineKey = machineCloudRelayStore.getMachineIdentity().machineKey?.trim() || "";
+            const baseLink = `${BRAND.LINK_SCHEME_FOR_NEW_LINKS}://settings/integrations.ade-cloud`;
+            const deepLink = machineKey ? `${baseLink}?machine=${encodeURIComponent(machineKey)}` : baseLink;
+            machinePushPublisher.handleSessionNotice({
+              sessionId: null,
+              dedupeKey: `cloud-approval:${request.id}`,
+              title: request.question,
+              body: request.body.slice(0, 220),
+              deepLink,
+              itemId: request.id,
+              category: CLOUD_APPROVAL_NOTIFICATION_CATEGORY,
+              collapseId: `cloud-approval:${request.id}`,
+            });
+          },
+        });
+      }).catch((error: unknown) => {
+        headlessProjectLogger.warn("cloud.external_approval_machine_hook_failed", {
+          error: error instanceof Error ? error.message : String(error),
+        });
+      });
       const resumeTimer = setTimeout(() => {
         void (async () => {
           const { resumeCloudLaneLaunches } = await import("../../desktop/src/main/services/adeActions/registry");
@@ -39165,8 +39364,11 @@ async function runServe(
   // Set first thing in shutdown: the projects-after-crash opens stop, so no
   // project opens after `disposeAll` took its list of open scopes.
   let serveShutdownStarted = false;
+  let stopBrainOrphanSweeper: (() => void) | null = null;
   const disposeServeResources = async () => {
     serveShutdownStarted = true;
+    stopBrainOrphanSweeper?.();
+    stopBrainOrphanSweeper = null;
     // Notify connected desktops/phones/web synchronously over live `host_health`
     // before tearing down the tunnel and sync hosts so they learn immediately.
     setHostGoingAwayState("quit");
@@ -39176,6 +39378,8 @@ async function runServe(
     cloudKeepAwake?.dispose();
     const { disposeCloudPhoneService } = await import("../../desktop/src/main/services/adeActions/registry");
     disposeCloudPhoneService();
+    const { cloudExternalApprovalBroker } = await import("../../desktop/src/main/services/adeCloud/cloudExternalApprovalBroker");
+    cloudExternalApprovalBroker.cancelAll();
     cloudMemoryGuard?.dispose();
     releaseAccountPublisherAuthoritySubscription?.();
     releaseAccountPublisherAuthoritySubscription = null;
@@ -39242,12 +39446,29 @@ async function runServe(
     // The dev stores' folder holds a copy of the vault: it goes with the brain.
     if (devAccountStoresDir) fs.rmSync(devAccountStoresDir, { recursive: true, force: true });
     try {
-      // Scope disposal ends chat sessions, but the shared Cursor one-shot
-      // workers belong to no session, so release them here.
-      const { disposeAllCursorSdkConnections } = await import("../../desktop/src/main/services/chat/cursorSdkPool");
+      // Scope disposal ends chat sessions, but shared SDK workers and pooled
+      // ACP servers outlive sessions on idle timers unless ended here.
+      const [
+        { disposeAllCursorSdkConnections },
+        { disposeAllCopilotSdkConnections },
+        { disposeAllDroidSdkConnections },
+        { disposeAllPiSdkConnections, waitForPiSdkCredentialWrites },
+        { acpSessionPool },
+      ] = await Promise.all([
+        import("../../desktop/src/main/services/chat/cursorSdkPool"),
+        import("../../desktop/src/main/services/chat/copilotSdkPool"),
+        import("../../desktop/src/main/services/chat/droidSdkPool"),
+        import("../../desktop/src/main/services/chat/piSdkPool"),
+        import("../../desktop/src/main/services/chat/acpHost/acpSessionPool"),
+      ]);
       await disposeAllCursorSdkConnections();
+      disposeAllCopilotSdkConnections();
+      disposeAllDroidSdkConnections();
+      disposeAllPiSdkConnections();
+      await waitForPiSdkCredentialWrites();
+      acpSessionPool.disposeAll("shutdown", { immediate: true });
     } catch {
-      // Best effort: the workers also exit on their own once the IPC channel closes.
+      // Best effort: workers also exit on their own once the IPC channel closes.
     }
     try {
       // The shared OpenCode server outlives its last chat by an idle timer that
@@ -40282,10 +40503,32 @@ async function runServe(
   }
 
   // A brain that died without unwinding (the loop watchdog SIGKILLs it) left
-  // its Cursor SDK workers behind. Reap the ones whose owning brain is gone.
+  // SDK workers, OpenCode servers, ACP children, or deleted-lane servers behind.
+  // Reap dead-owner orphans on startup and periodically in the background.
   void import("../../desktop/src/main/services/chat/cursorSdkWorkerOrphans")
     .then(({ recoverCursorSdkWorkerOrphans }) => recoverCursorSdkWorkerOrphans({ logger: headlessProjectLogger }))
-    .catch(() => {});
+    .catch((error) => {
+      headlessProjectLogger.warn("brain.startup.cursor_sdk_orphan_sweep_failed", {
+        error: error instanceof Error ? error.message : String(error),
+      });
+    });
+  void import("../../desktop/src/main/services/opencode/openCodeServer")
+    .then(({ recoverManagedOpenCodeOrphans }) => recoverManagedOpenCodeOrphans({ force: true, logger: headlessProjectLogger }))
+    .catch((error) => {
+      headlessProjectLogger.warn("brain.startup.opencode_orphan_sweep_failed", {
+        error: error instanceof Error ? error.message : String(error),
+      });
+    });
+  void import("../../desktop/src/main/services/processes/brainOrphanSweeper")
+    .then(({ startPeriodicBrainOrphanSweeper }) => {
+      if (serveShutdownStarted) return;
+      stopBrainOrphanSweeper = startPeriodicBrainOrphanSweeper({ logger: headlessProjectLogger });
+    })
+    .catch((error) => {
+      headlessProjectLogger.warn("brain.startup.orphan_sweeper_start_failed", {
+        error: error instanceof Error ? error.message : String(error),
+      });
+    });
 
   const serviceCommand = resolveAdeServeCommand();
   const preparedServiceCommand = prepareMachineRuntimeDaemonCommand(serviceCommand);
@@ -44662,6 +44905,7 @@ function proofArtifactCitation(artifact: JsonObject): string | null {
 }
 
 function formatProofPublished(value: unknown): string {
+  if (isRecord(value) && value.alreadyUploaded) return "Proof already uploaded on GitHub, nothing to upload.";
   const record = isRecord(value) ? value : {};
   const posted = firstArray(record, ["posted"]);
   const skipped = firstArray(record, ["skipped"]);
@@ -47680,6 +47924,11 @@ function summarizeExecution(args: {
   values: JsonObject;
 }): unknown {
   const { plan, connection, values } = args;
+  if (plan.label === "Apple recording status") {
+    const status = unwrapActionEnvelope(values.result);
+    const recording = isRecord(status) ? status.recording ?? null : null;
+    return { active: !!recording, recording };
+  }
   if (plan.summary === "status") {
     return {
       ok: true,
@@ -47771,6 +48020,7 @@ function summarizeExecution(args: {
       throw new CliToolError(cause ?? "proof publish failed — nothing was posted", {});
     }
     const published = values.publish;
+    if (published.alreadyUploaded) return { ok: true, ...published, linked: 0, inBody: true };
     const linkFailure = isRecord(link) && link.ok === false
       ? asString(link.error) ?? "the runtime refused the link"
       : null;
@@ -49012,10 +49262,15 @@ async function followShellToExit(
   // A read can end inside a screen code; its start waits for the next read
   // so the pipe never gets half a code the stripper could not match.
   let heldCode = "";
-  const writeText = (data: string, last: boolean): void => {
+  let pipeClosed = false;
+  const onOutputError = (error: NodeJS.ErrnoException) => {
+    if (error.code !== "EPIPE" && error.code !== "ERR_STREAM_DESTROYED") throw error;
+    pipeClosed = true;
+  };
+  const writeText = async (data: string, last: boolean): Promise<void> => {
     if (!options.text) return;
     if (process.stdout.isTTY) {
-      if (data) process.stdout.write(data);
+      if (data) await writeProcessOutput(process.stdout, data);
       return;
     }
     let text = `${heldCode}${data}`;
@@ -49025,19 +49280,19 @@ async function followShellToExit(
       heldCode = text.slice(partial.index);
       text = text.slice(0, partial.index);
     }
-    if (text) process.stdout.write(stripAnsiWithOptions(text, { preserveCarriageReturns: true }));
+    if (text) await writeProcessOutput(process.stdout, stripAnsiWithOptions(text, { preserveCarriageReturns: true }));
   };
   const readMore = async (last = false): Promise<JsonObject | null> => {
     const read = await call("terminal", "read", { terminalId, ...(since !== undefined ? { since } : {}) });
     if (!isRecord(read)) {
-      if (last) writeText("", true);
+      if (last) await writeText("", true);
       return null;
     }
     const data = typeof read.data === "string" ? read.data : "";
     // To a pipe (an agent reading it), without the screen codes a terminal
     // adds (Windows' console sends a title, clear screen and mode switches
     // around the first line of output).
-    if (data || last) writeText(data, last);
+    if (data || last) await writeText(data, last);
     if (data) {
       output = `${output}${data}`.slice(-FOLLOW_SHELL_MAX_OUTPUT_CHARS);
       lastOutputAt = Date.now();
@@ -49045,43 +49300,50 @@ async function followShellToExit(
     if (typeof read.nextSince === "number") since = read.nextSince;
     return read;
   };
-  let quietNoticeSent = false;
-  for (;;) {
-    const read = await readMore();
-    // A brain older than the read's status falls back to the terminal list.
-    const state = read && typeof read.status === "string"
-      ? read
-      : await call("terminal", "list", { limit: 200 }).then((listed) => (Array.isArray(listed)
-        ? listed.find((entry) => isRecord(entry) && entry.terminalId === terminalId)
-        : null));
-    if (!isRecord(state) || state.status !== "running") {
-      // One last read: output written just before the end.
-      await readMore(true);
-      const exitCode = isRecord(state) && typeof state.exitCode === "number" ? state.exitCode : null;
-      return {
-        ...created,
-        terminalId,
-        status: isRecord(state) ? state.status ?? null : "missing",
-        exitCode,
-        ...(options.text ? {} : { output }),
-      };
+  process.stdout.on("error", onOutputError);
+  try {
+    let quietNoticeSent = false;
+    for (;;) {
+      const read = await readMore();
+      if (pipeClosed || process.stdout.destroyed) return { terminalId, detached: true, exitCode: 0 };
+      // A brain older than the read's status falls back to the terminal list.
+      const state = read && typeof read.status === "string"
+        ? read
+        : await call("terminal", "list", { limit: 200 }).then((listed) => (Array.isArray(listed)
+          ? listed.find((entry) => isRecord(entry) && entry.terminalId === terminalId)
+          : null));
+      if (!isRecord(state) || state.status !== "running") {
+        // One last read: output written just before the end.
+        await readMore(true);
+        if (pipeClosed || process.stdout.destroyed) return { terminalId, detached: true, exitCode: 0 };
+        const exitCode = isRecord(state) && typeof state.exitCode === "number" ? state.exitCode : null;
+        return {
+          ...created,
+          terminalId,
+          status: isRecord(state) ? state.status ?? null : "missing",
+          exitCode,
+          ...(options.text ? {} : { output }),
+        };
+      }
+      const quietMs = Date.now() - lastOutputAt;
+      if (quietMs >= FOLLOW_SHELL_QUIET_LIMIT_MS) {
+        throw new CliToolError(
+          `The command printed nothing for ${Math.round(FOLLOW_SHELL_QUIET_LIMIT_MS / 60_000)} minutes and still runs, so ${BRAND.NAME} stopped waiting for it. `
+            + `It can wait for input (a pager or a prompt). ${readAndStop}`,
+          { terminalId, ...(ptyId ? { ptyId } : {}), status: "running" },
+        );
+      }
+      if (!quietNoticeSent && quietMs >= FOLLOW_SHELL_QUIET_NOTICE_MS) {
+        quietNoticeSent = true;
+        process.stderr.write(
+          `\n· the command printed nothing for ${Math.round(FOLLOW_SHELL_QUIET_NOTICE_MS / 60_000)} minutes and still runs. `
+            + `It can wait for input (a pager or a prompt). ${readAndStop}\n`,
+        );
+      }
+      await new Promise((resolve) => setTimeout(resolve, FOLLOW_SHELL_POLL_MS));
     }
-    const quietMs = Date.now() - lastOutputAt;
-    if (quietMs >= FOLLOW_SHELL_QUIET_LIMIT_MS) {
-      throw new CliToolError(
-        `The command printed nothing for ${Math.round(FOLLOW_SHELL_QUIET_LIMIT_MS / 60_000)} minutes and still runs, so ${BRAND.NAME} stopped waiting for it. `
-          + `It can wait for input (a pager or a prompt). ${readAndStop}`,
-        { terminalId, ...(ptyId ? { ptyId } : {}), status: "running" },
-      );
-    }
-    if (!quietNoticeSent && quietMs >= FOLLOW_SHELL_QUIET_NOTICE_MS) {
-      quietNoticeSent = true;
-      process.stderr.write(
-        `\n· the command printed nothing for ${Math.round(FOLLOW_SHELL_QUIET_NOTICE_MS / 60_000)} minutes and still runs. `
-          + `It can wait for input (a pager or a prompt). ${readAndStop}\n`,
-      );
-    }
-    await new Promise((resolve) => setTimeout(resolve, FOLLOW_SHELL_POLL_MS));
+  } finally {
+    process.stdout.off("error", onOutputError);
   }
 }
 
@@ -49249,7 +49511,7 @@ async function executePlan(
     for (const step of plan.steps) {
       if (step.skipWhen?.(values)) continue;
       try {
-        await step.prepare?.(values);
+        if (await step.prepare?.(values) === "skip") continue;
         const resolvedParams =
           typeof step.params === "function" ? step.params(values) : step.params;
         const params = step.injectProjectRootIntoArgs
@@ -49316,6 +49578,8 @@ async function executePlan(
             );
           }
           if (plan.proofFiling) {
+            const details = error instanceof CliToolError && isRecord(error.details) ? error.details : null;
+            const duplicate = details?.code === PROOF_DUPLICATE_CODE ? details : null;
             // Every way a filing command can fail says "failed" in one line,
             // whether the runtime refused the path, the roots, or the caller
             // root. A caller that only greps stderr must not have to know
@@ -49327,6 +49591,7 @@ async function executePlan(
             // tail of the output alone reads as a failure.
             throw new CliToolError(failure, {
               ok: false,
+              ...(duplicate ? { code: duplicate.code, cite: duplicate.cite, existingArtifactId: duplicate.existingArtifactId } : {}),
               command: plan.proofFiling.command,
               step: step.key,
               error: failure,
@@ -50894,6 +51159,7 @@ async function runParsedCli(
         exitCode: 0,
       };
     }
+    if (plan.followShell && isRecord(result) && result.detached === true) return { output: "", exitCode: 0 };
     if (plan.rawOutput && !isMachineFanOutResult(result)) {
       const streams = plan.rawOutput(result);
       if (streams.stderr) process.stderr.write(streams.stderr);
@@ -51146,11 +51412,15 @@ async function main(): Promise<void> {
     if (error instanceof CliToolError) {
       const rawArgs = process.argv.slice(2);
       const textMode = wantsTextErrorOutput(rawArgs);
+      const duplicateCite = textMode && isRecord(error.details) && error.details.code === PROOF_DUPLICATE_CODE
+        ? asString(error.details.cite) : null;
+      if (duplicateCite) await writeProcessOutput(process.stdout, `cite: ${duplicateCite}\n`);
+      const diagnostic = duplicateCite ? error.message.replace(`\ncite: ${duplicateCite}`, "") : error.message;
       // Mac Desktop errors arrive as `MAC_DESKTOP_*: sentence`; the code is the
       // hint table's key, not something a reader needs to see twice.
       await writeProcessOutput(
         process.stderr,
-        `daex: ${error.message.replace(/^MAC_DESKTOP_[A-Z0-9_]+:\s*/, "")}\n`,
+        `daex: ${diagnostic.replace(/^MAC_DESKTOP_[A-Z0-9_]+:\s*/, "")}\n`,
       );
       const iosHint = iosSimulatorErrorHint(
         error.message,
@@ -51168,7 +51438,7 @@ async function main(): Promise<void> {
       if (machineHint) await writeProcessOutput(process.stderr, `${machineHint}\n`);
       const systemHint = await otherSystemRefusalHint(error.message, refusedOnOtherMachine ? String((error.details as JsonObject).machine) : null);
       if (systemHint) await writeProcessOutput(process.stderr, `${systemHint}\n`);
-      if (error.details !== undefined) {
+      if (error.details !== undefined && !duplicateCite) {
         if (error.detailsOnStdout || !textMode) {
           // Even if a command explicitly writes structured details to stdout under `--text`,
           // keep internal brain stack frames (`function:line`) out of text output.

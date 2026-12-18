@@ -1,4 +1,5 @@
 import { deleteAccountPhone } from "./phones";
+import { voiceSampleRowKey } from "../daexVoice";
 import { purgeRelayAccountData, type RelayAccountPurgeEnv } from "../activityRelay";
 import { deleteAllAccountChats } from "./chats";
 import { deleteAccountLaunches } from "./launches";
@@ -174,6 +175,11 @@ export async function deleteCloudAccount(
     env.DB.prepare("update cloud_earned_hours set user_id = ? where user_id = ?").bind(gone, userId),
     // A referral grant's reference is the friend's account.
     env.DB.prepare(`update cloud_earned_hours set reference = ? where reference = ? and reason in ('${CLOUD_REFERRAL_REFERRER_REASON}', '${CLOUD_REFERRAL_FRIEND_REASON}')`).bind(gone, userId),
+    // Promo codes (`promoCodes.ts`): a code not paid yet goes with the account, which frees its use under the cap. A paid
+    // one and the computers it paid on stay under the hash, so a re-made account on the same computer isn't paid again.
+    env.DB.prepare("delete from cloud_promo_redemptions where user_id = ? and state <> 'paid'").bind(userId),
+    env.DB.prepare("update cloud_promo_redemptions set user_id = ? where user_id = ?").bind(gone, userId),
+    env.DB.prepare("update cloud_promo_computers set user_id = ? where user_id = ?").bind(gone, userId),
     // Keep computer_hash on survey reward claims so deleting and recreating an account cannot re-claim on the same computer.
     env.DB.prepare("update cloud_survey_rewards set user_id = ? where user_id = ?").bind(gone, userId),
   ]);
@@ -225,6 +231,8 @@ export async function forgetDeletedAccountComputers(env: Pick<CloudEnv, "DB">, u
     env.DB.prepare("delete from machine_grants where user_id = ?").bind(userId),
     env.DB.prepare("delete from cloud_jobs where user_id = ?").bind(userId),
     env.DB.prepare("delete from jev_bonus_days where user_id = ?").bind(userId),
+    env.DB.prepare("delete from voice_usage_days where user_id in (?, ?)").bind(userId, voiceSampleRowKey(userId)),
+    env.DB.prepare("delete from voice_sessions where user_id = ?").bind(userId),
     env.DB.prepare("delete from cloud_power_log where user_id = ?").bind(userId),
     env.DB.prepare("delete from cloud_delete_log where user_id = ?").bind(userId),
     env.DB.prepare("delete from cloud_idle_cleanup_log where user_id = ?").bind(userId),

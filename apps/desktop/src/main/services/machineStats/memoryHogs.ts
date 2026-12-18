@@ -9,6 +9,7 @@ import type {
 } from "../../../shared/types/machineStats";
 import { memoryHogBytes } from "../../../shared/types/machineStats";
 import { BRAND } from "../../../shared/brand";
+import { AdeExpectedError } from "../../../shared/expectedError";
 import { resolveTrustedWindowsTool } from "../../../../../ade-cli/src/lib/trustedWindowsTools";
 import { windowsPowerShellCommand } from "../shared/processExecution";
 import { runHostTool } from "./hostMemorySignals";
@@ -527,11 +528,15 @@ function publicGroup(group: ProcessHogGroup): MemoryHogGroup {
   return rest;
 }
 
-/** The biggest memory users on this machine, by app. Throws when the listing could not be read. */
+/**
+ * The biggest memory users on this machine, by app. Throws an expected error
+ * when the listing could not be read (a machine too loaded to answer in time):
+ * every client, the iPhone app too, shows its failed state for a throw.
+ */
 export async function readMemoryHogs(options: { limit?: number } & MemoryHogDeps = {}): Promise<MachineMemoryHogs> {
   const context = contextOf(options);
   const processes = await listMachineProcesses(options);
-  if (!processes) throw new Error("Couldn't list this machine's processes.");
+  if (!processes) throw new AdeExpectedError("Couldn't list this machine's processes.", "environment");
   const limit = Math.max(1, Math.min(20, Math.floor(options.limit ?? 6)));
   return {
     at: (options.now ?? Date.now)(),

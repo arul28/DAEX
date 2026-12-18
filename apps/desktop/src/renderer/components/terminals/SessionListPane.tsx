@@ -737,6 +737,7 @@ function StickyGroupHeader({
   label,
   namingLaneId,
   count,
+  countSuffix = "",
   collapsed,
   onToggleCollapsed,
   onContextMenu,
@@ -769,6 +770,7 @@ function StickyGroupHeader({
   /** Local lane whose fallback identity should be masked while auto naming. */
   namingLaneId?: string;
   count: number;
+  countSuffix?: string;
   collapsed: boolean;
   onToggleCollapsed: () => void;
   onContextMenu?: (e: React.MouseEvent<HTMLElement>) => void;
@@ -1024,7 +1026,7 @@ function StickyGroupHeader({
                 title={laneHeaderTitle}
               >
                 <LaneNamingLabel laneName={label} naming={namingLane} />
-                {showInlineCount ? ` (${count})` : null}
+                {showInlineCount ? ` (${count}${countSuffix})` : null}
               </span>
               {/* Branch sits immediately right of the label and expands to fill
                   whatever space is free, truncating only when it runs out. */}
@@ -1305,6 +1307,11 @@ export const SessionListPane = React.memo(function SessionListPane({
   handoffJobs = [],
   crossMachineSyncActive = true,
   firstLoadRetrying = false,
+  firstLoadFailure = null,
+  onRetryFirstLoad,
+  hasMoreSettled = false,
+  loadingMoreSettled = false,
+  onLoadMoreSettled,
   resolveSessionRuntimePin,
 }: {
   lanes: LaneSummary[];
@@ -1454,7 +1461,13 @@ export const SessionListPane = React.memo(function SessionListPane({
   handoffJobs?: HandoffLaunchJob[];
   crossMachineSyncActive?: boolean;
   /** The list has never loaded and is still trying, so an empty list says nothing yet. */
+  /** True when local or connected machines have older top-level settled rows beyond the initial page. */
+  hasMoreSettled?: boolean;
+  loadingMoreSettled?: boolean;
+  onLoadMoreSettled?: () => void;
   firstLoadRetrying?: boolean;
+  firstLoadFailure?: { kind: "waiting" | "error"; detail: string } | null;
+  onRetryFirstLoad?: () => void;
   /**
    * The machine a chat runs on: the tab's copy for its own lanes, `null` when
    * no machine is known. Asks which machine owns a chat whose lane is missing,
@@ -3526,10 +3539,13 @@ export const SessionListPane = React.memo(function SessionListPane({
 
     const renderSingleCard = (session: TerminalSessionSummary) => {
       const subagents = markNesting.subagentsByParentId.get(session.id);
-      if (!subagents?.length) return renderCardCore(session, cardOptions);
+      if (!subagents?.length && !session.settledSubagentCount) return renderCardCore(session, cardOptions);
       return renderCardCore(session, {
         ...cardOptions,
-        subagentMark: stableSubagentMark(session.id, nestedSubagentMark(subagents, foreignFilingNowMs)),
+        subagentMark: stableSubagentMark(
+          session.id,
+          nestedSubagentMark(subagents ?? EMPTY_SESSIONS, foreignFilingNowMs, session.settledSubagentCount),
+        ),
       });
     };
 
@@ -3889,6 +3905,21 @@ export const SessionListPane = React.memo(function SessionListPane({
     );
   };
 
+  const renderLoadMoreSettledButton = () => {
+    if (!hasMoreSettled || !onLoadMoreSettled) return null;
+    return (
+      <button
+        type="button"
+        disabled={loadingMoreSettled}
+        onClick={() => onLoadMoreSettled()}
+        data-testid="load-more-settled-sessions"
+        className="mx-1 mt-1 flex w-[calc(100%-0.5rem)] items-center justify-center rounded-md px-2 py-1.5 text-[11px] font-medium text-muted-foreground transition-colors hover:bg-muted/60 hover:text-foreground disabled:cursor-default disabled:opacity-60"
+      >
+        {loadingMoreSettled ? "Loading older…" : "Show older settled"}
+      </button>
+    );
+  };
+
   const renderSettledStatusSection = () => {
     if (isByLane || flatLists.settled.length === 0) return null;
     const collapsed = isQuietShelfCollapsed(workCollapsedSectionIds, "status:settled");
@@ -3900,10 +3931,16 @@ export const SessionListPane = React.memo(function SessionListPane({
         variant="quiet-shelf"
         tone="settled"
         count={flatLists.settled.length}
+        countSuffix={hasMoreSettled ? "+" : ""}
         collapsed={collapsed}
         onToggleCollapsed={() => toggleWorkSectionCollapsed(quietShelfOpenMarker("status:settled"))}
       >
-        {collapsed ? null : renderCards(flatLists.settled)}
+        {collapsed ? null : (
+          <>
+            {renderCards(flatLists.settled)}
+            {renderLoadMoreSettledButton()}
+          </>
+        )}
       </StickyGroupHeader>
     );
   };
@@ -4009,6 +4046,7 @@ export const SessionListPane = React.memo(function SessionListPane({
           {renderSettledStatusSection()}
         </>
       ))}
+      {flatLists.settled.length === 0 ? renderLoadMoreSettledButton() : null}
     </div>
     );
   };
@@ -5325,8 +5363,11 @@ export const SessionListPane = React.memo(function SessionListPane({
       machineMarker: member.machineMarker,
       nesting: member.nesting,
       markNesting: member.markNesting,
-      subagentMark: subs?.length
-        ? stableSubagentMark(member.session.id, nestedSubagentMark(subs, foreignFilingNowMs))
+      subagentMark: subs?.length || member.session.settledSubagentCount
+        ? stableSubagentMark(
+            member.session.id,
+            nestedSubagentMark(subs ?? EMPTY_SESSIONS, foreignFilingNowMs, member.session.settledSubagentCount),
+          )
         : null,
     });
   };
@@ -6002,6 +6043,7 @@ export const SessionListPane = React.memo(function SessionListPane({
                 tone="settled"
                 heading
                 count={effectiveSettledShelfCount}
+                countSuffix={hasMoreSettled ? "+" : ""}
                 collapsed={settledShelfCollapsed}
                 onToggleCollapsed={() => toggleWorkSectionCollapsed(quietShelfOpenMarker("lane-shelf:settled"))}
               >
@@ -6012,6 +6054,7 @@ export const SessionListPane = React.memo(function SessionListPane({
                       clusteredShelfItems(ungroupedSettledLaneItems, workGroupBuckets.groupedSessionIds),
                       SHELF_BODY_STACK_CLASS,
                     )}
+                    {renderLoadMoreSettledButton()}
                   </div>
                 )}
               </StickyGroupHeader>
@@ -6019,6 +6062,7 @@ export const SessionListPane = React.memo(function SessionListPane({
           );
         })(),
       )}
+      {effectiveSettledShelfCount === 0 ? renderLoadMoreSettledButton() : null}
     </div>
   );
 
@@ -6080,6 +6124,7 @@ export const SessionListPane = React.memo(function SessionListPane({
             {renderSettledStatusSection()}
           </>
         ))}
+        {flatLists.settled.length === 0 ? renderLoadMoreSettledButton() : null}
       </div>
     );
   };
@@ -6497,8 +6542,29 @@ export const SessionListPane = React.memo(function SessionListPane({
         data-onboarding-anchor="session-list"
       >
         {boardReplacesList ? (
-          boardElement
-        ) : !hasAnySessions && !hasForeignSessions && chipFiltersActive ? (
+          firstLoadFailure?.kind === "error" ? (
+            <div className="flex h-full min-h-0 flex-col">
+              <div className="mx-2 mb-1.5 flex shrink-0 items-start gap-2 rounded-md border border-amber-500/20 bg-amber-500/[0.06] px-2.5 py-2 text-[11px] text-fg/80">
+                <div className="min-w-0 flex-1">
+                  <div className="font-medium text-fg/90">Couldn't load this machine's chats</div>
+                  <div className="mt-0.5 text-[10px] leading-snug text-muted-fg/75">{firstLoadFailure.detail}</div>
+                </div>
+                {onRetryFirstLoad ? (
+                  <button
+                    type="button"
+                    className="shrink-0 rounded px-1.5 py-0.5 text-[10px] font-medium text-fg/80 transition-colors hover:bg-fg/[0.08] hover:text-fg"
+                    onClick={onRetryFirstLoad}
+                  >
+                    Try again
+                  </button>
+                ) : null}
+              </div>
+              <div className="min-h-0 flex-1">{boardElement}</div>
+            </div>
+          ) : (
+            boardElement
+          )
+        ) : !hasAnySessions && !hasForeignSessions && chipFiltersActive && firstLoadFailure?.kind !== "error" ? (
           // Chip filters persist across restarts, so an empty list has to say
           // WHY it is empty — otherwise a filter left on last week reads as
           // "all my work is gone". Another machine's matching rows still count:
@@ -6531,6 +6597,8 @@ export const SessionListPane = React.memo(function SessionListPane({
                 ? tabFix.title
                 : !tabCopyPin
                 ? "No computer connected"
+                : firstLoadFailure?.kind === "error"
+                ? "Couldn't load chats"
                 : firstLoadRetrying ? "Waiting for this machine to answer"
                 // The first read has not answered yet (a tab on another machine
                 // over a slow link): "No chats yet" is only for an answer.
@@ -6545,10 +6613,20 @@ export const SessionListPane = React.memo(function SessionListPane({
                 ? tabFix.detail
                 : !tabCopyPin
                 ? "Connect a computer to see this project's chats"
+                : firstLoadFailure?.kind === "error"
+                ? firstLoadFailure.detail
                 : firstLoadRetrying ? "Your chats will show up as soon as it does"
                 : loading ? "Reading this project's chats from its machine" : "Start one from the prompt box"}
             </div>
-            {!tabCopyPin && !reconnectingMachineName ? (
+            {firstLoadFailure?.kind === "error" && onRetryFirstLoad ? (
+              <button
+                type="button"
+                className="mt-2.5 rounded-md px-2 py-1 text-[10px] font-medium text-muted-fg/70 transition-colors hover:bg-fg/[0.06] hover:text-fg"
+                onClick={onRetryFirstLoad}
+              >
+                Try again
+              </button>
+            ) : !tabCopyPin && !reconnectingMachineName ? (
               <button
                 type="button"
                 className="mt-2.5 rounded-md px-2 py-1 text-[10px] font-medium text-muted-fg/70 transition-colors hover:bg-fg/[0.06] hover:text-fg"
@@ -6560,6 +6638,23 @@ export const SessionListPane = React.memo(function SessionListPane({
           </div>
         ) : (
           <SessionListViewportProvider scrollContainerRef={listScrollRef} enabled={virtualizeSessionList}>
+            {firstLoadFailure?.kind === "error" ? (
+              <div className="mx-2 mb-1.5 flex items-start gap-2 rounded-md border border-amber-500/20 bg-amber-500/[0.06] px-2.5 py-2 text-[11px] text-fg/80">
+                <div className="min-w-0 flex-1">
+                  <div className="font-medium text-fg/90">Couldn't load this machine's chats</div>
+                  <div className="mt-0.5 text-[10px] leading-snug text-muted-fg/75">{firstLoadFailure.detail}</div>
+                </div>
+                {onRetryFirstLoad ? (
+                  <button
+                    type="button"
+                    className="shrink-0 rounded px-1.5 py-0.5 text-[10px] font-medium text-fg/80 transition-colors hover:bg-fg/[0.08] hover:text-fg"
+                    onClick={onRetryFirstLoad}
+                  >
+                    Try again
+                  </button>
+                ) : null}
+              </div>
+            ) : null}
             {isByTime
               ? renderByTimeList()
               : isByLane

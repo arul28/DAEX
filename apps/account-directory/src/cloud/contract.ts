@@ -214,6 +214,7 @@ export {
   CLOUD_INVITE_DEEPLINK_BASE,
   CLOUD_INVITE_URL_BASE,
   cloudInviteLink,
+  parseCloudCode,
   parseCloudInviteCode,
 } from "./inviteCode";
 
@@ -1360,6 +1361,8 @@ export const CLOUD_REFERRAL_ENTER_DAYS = 30;
 /** `cloud_earned_hours.reason` of a referral's two grants; each one's `reference` is the friend's account. */
 export const CLOUD_REFERRAL_REFERRER_REASON = "referral_referrer";
 export const CLOUD_REFERRAL_FRIEND_REASON = "referral_friend";
+/** `cloud_earned_hours.reason` of a promo code's grant (`promoCodes.ts`); `reference` is the code. */
+export const CLOUD_PROMO_REASON = "promo_code";
 
 /* ---- In-app survey rewards (`surveyRewards.ts`) ---- */
 
@@ -1553,7 +1556,7 @@ export type CloudReferralSummary = {
   rewardMilli: number;
   /** Every hour this account earned from referrals (as referrer and as friend). */
   hoursEarnedMilli: number;
-  /** Whether this account may still enter someone's code (no referrer yet, inside its window). */
+  /** Whether this account may still enter a code: no code of either kind yet, inside its window, and on no computer that already gave another account credits. False while its age can't be read. */
   canEnterCode: boolean;
   /** When the window to enter a code closes (ms); null when unknown or already referred. */
   enterCodeUntil: number | null;
@@ -1561,14 +1564,29 @@ export type CloudReferralSummary = {
   hasReferrer: boolean;
   /** Where this account's own entered code stands, or null without one. */
   referredState: "pending" | "rewarded" | "refused" | null;
+  /** The promo code this account used (`promoCodes.ts`), or null. Older servers leave it out. */
+  promo?: CloudPromoUse | null;
 };
+
+/**
+ * A promo code an account used. An account has a friend's invite or a promo
+ * code, never both. `pending` until it first uses DAEX Cloud, then `paid`, or
+ * `refused` when its computer already gave another account credits.
+ */
+export type CloudPromoUse = { code: string; milli: number; state: "pending" | "paid" | "refused" };
 
 /**
  * Why `POST /cloud/referrals/redeem` refused a code (`error.reason`, code
  * `invite_refused`); `error.message` is the sentence to show.
  */
-export const CLOUD_INVITE_REFUSAL_REASONS = ["invalid_code", "unknown_code", "own_code", "already_referred", "mutual", "too_late", "rate_limited"] as const;
-/** `mutual`: the code's owner already entered this account's code; two accounts can't refer each other. */
+export const CLOUD_INVITE_REFUSAL_REASONS = ["invalid_code", "unknown_code", "own_code", "already_referred", "mutual", "too_late", "rate_limited",
+  "code_used", "code_ended", "code_used_up", "computer_used"] as const;
+/**
+ * `mutual`: the code's owner already entered this account's code; two accounts can't refer each other.
+ * `already_referred`: the account has a friend's invite; `code_used`: it has a promo code.
+ * `code_ended`: the promo code is switched off; `code_used_up`: it is at its cap.
+ * `computer_used`: this computer already gave another account free credits.
+ */
 export type CloudInviteRefusalReason = (typeof CLOUD_INVITE_REFUSAL_REASONS)[number];
 
 export type CloudInviteRedeemResult = {
@@ -1579,7 +1597,11 @@ export type CloudInviteRedeemResult = {
 };
 
 /** `GET /invites/<code>` (public, rate-limited): the inviter's first name, or null when Clerk has none. */
-export type CloudInviteLookup = { firstName: string | null };
+export type CloudInviteLookup = {
+  firstName: string | null;
+  /** Set when the code is a promo code that can be used now: what it gives, in thousandths and as a new account's app shows it. */
+  promo?: { code: string; milli: number; credits?: number };
+};
 
 /** One computer a cheaper plan's limits may free: its lane (when it holds one), the branch its work goes to, its disk. */
 export type CloudPlanCleanupComputer = {

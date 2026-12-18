@@ -66,6 +66,7 @@ export type FeatureAnalyticsAction =
   | "turn_retried"
   | "new_lane_launch"
   | "voice_conversation_started"
+  | "voice_conversation_ended"
   | "session_continue_chat"
   | "session_copy_chat"
   | "session_continue_cli"

@@ -68,6 +68,7 @@ import {
   ShowMoreRow,
   relativeFilePathForResult,
   useUniversalSearch,
+  type UniversalSearchHit,
 } from "./commandPaletteSearch";
 import {
   LANGUAGE_SWATCHES,
@@ -1811,7 +1812,7 @@ export function CommandPalette({
   );
 
   const activateResult = useCallback(
-    (item: SearchResultItem) => {
+    (item: UniversalSearchHit) => {
       switch (item.kind) {
         case "chat":
         case "terminal": {
@@ -1883,30 +1884,19 @@ export function CommandPalette({
           break;
         }
         case "file": {
-          // The Files tab only opens absolute paths via its external-open param,
-          // and result paths are repo-relative — resolve against the matched
-          // lane's worktree when the search was lane-scoped, else the project
-          // root. Content hits carry a line anchor the editor reveals on open.
+          // Route through Files navigation state (never local-only externalPath)
+          // so files open reliably on both local and remote-bound project tabs,
+          // carrying the responding machine's pin when the hit came from another computer.
           const relative = relativeFilePathForResult(item);
-          const laneWorktree = item.laneId
-            ? (lanes.find((lane) => lane.id === item.laneId)?.worktreePath ??
-              null)
-            : null;
-          const root = laneWorktree ?? project?.rootPath ?? null;
-          if (relative && root) {
-            const separator = root.includes("\\") ? "\\" : "/";
-            const absolute = `${root}${
-              root.endsWith(separator) ? "" : separator
-            }${relative.path}`;
-            const line =
-              relative.line && relative.line > 0
-                ? `&line=${relative.line}`
-                : "";
-            navigate(
-              `/files?externalPath=${encodeURIComponent(
-                absolute,
-              )}&externalOpen=${Date.now()}${line}`,
-            );
+          if (relative) {
+            navigate("/files", {
+              state: {
+                openFilePath: relative.path,
+                ...(item.laneId ? { laneId: item.laneId } : { preferPrimary: true }),
+                ...(item.sourcePin ? { filesPin: item.sourcePin } : {}),
+                ...(relative.line && relative.line > 0 ? { startLine: relative.line } : {}),
+              },
+            });
           } else {
             navigate("/files");
           }

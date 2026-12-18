@@ -28,6 +28,7 @@ import {
   type PiSdkWorkerResponse,
 } from "./piSdkProtocol";
 import { materializeWorkerImages, withOmittedImageHints } from "./workerAttachmentImages";
+import { installSdkWorkerShutdownGuards } from "./cursorSdkWorkerGuards";
 import { authorizedSessionFileForId, forkSession, validatedSessionFile } from "./piSdkWorkerFork";
 import { createPiWorkerAuth } from "./piSdkWorkerAuth";
 import {
@@ -1169,6 +1170,9 @@ process.on("message", (raw: unknown) => {
     });
 });
 
-process.once("disconnect", () => {
-  void disposeWorker().finally(() => process.exit(0));
+// Exceed Pi's 15 s credential-settle budget so a refreshed OAuth token write
+// is never truncated mid-flush.
+installSdkWorkerShutdownGuards({
+  dispose: disposeWorker,
+  deadlineMs: 16_000,
 });

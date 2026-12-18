@@ -32,7 +32,7 @@ struct CloudHoursNote: Hashable {
     notes.append(.init(text: cloudOutOfCreditsLine(account), tone: .warn))
   }
   if let earned = account.earnedHours, earned.leftMilli > 0 {
-    notes.append(.init(text: "+\(words.amount(earned.leftMilli)) from invites", tone: .lamp))
+    notes.append(.init(text: "+\(words.number(earned.leftMilli)) bonus \(words.unit). They never expire.", tone: .lamp))
   }
   // Extra credits have their own tile on the hero ("When credits run out").
   if let forecast = cloudHoursForecast(account, now: now) {

@@ -28,7 +28,7 @@ import {
   openIssueTab,
   useIssueTabs,
 } from "./issueTabsStore";
-import { useActiveProjectRoot } from "../../state/appStore";
+import { useActiveProjectRoot, useAppStore } from "../../state/appStore";
 import { useLinearIssuePeek } from "./linearIssueStore";
 import { jiraIssueToContextAttachment, useJiraIssuePeek } from "./jiraIssueStore";
 
@@ -56,18 +56,25 @@ export function IssuesToolPanel({
   onAttachToChat?: (attachment: AgentChatContextAttachment) => void;
 }) {
   const projectRoot = useActiveProjectRoot();
+  const bindingKey = useAppStore((s) => s.projectBinding?.key ?? null);
+  const surfaceScopeKey = bindingKey?.trim() || projectRoot?.trim() || null;
   const scope = issueTabsScopeKey(projectRoot, laneId);
   const tabs = useIssueTabs(scope);
   const { refs, activeKey } = tabs;
 
   useEffect(() => {
-    const pending = takePendingIssueToolRequest();
+    const matchesSurface = (req: { projectScopeKey?: string | null }) => {
+      const target = req.projectScopeKey?.trim() || null;
+      return !target || (surfaceScopeKey != null && target === surfaceScopeKey);
+    };
+    const pending = takePendingIssueToolRequest(matchesSurface);
     if (pending) openIssueTab(scope, pending.ref, pending.pin);
     return subscribeIssueToolRequests((request) => {
-      clearPendingIssueToolRequest();
+      if (!matchesSurface(request)) return;
+      clearPendingIssueToolRequest(request.nonce);
       openIssueTab(scope, request.ref, request.pin);
     });
-  }, [scope]);
+  }, [scope, surfaceScopeKey]);
 
   const active = refs.find((ref) => issueRefKey(ref) === activeKey) ?? refs[refs.length - 1] ?? null;
   const activePin = active ? tabs.pins?.[issueRefKey(active)] ?? null : null;

@@ -1389,8 +1389,8 @@ An `install` job restores or installs each dependency group, then parallel
 jobs: secret scan, typecheck (desktop and CLI), `lint-desktop`
 (`npm run lint:ci`, the `ade-ui/*` ratchet), sharded desktop tests, CLI tests,
 `packages`, runtime binaries, `native-helpers` (compiles the macOS and Windows
-helpers on every push to main, and on a pull request that changes one), `test-ios` (path-gated by
-`scripts/ci/ios-gate.sh`), `build`, and the label-gated `windows-foundation` (it calls
+helpers on every push to main, and on a pull request that changes one), `test-ios` (opt-in via the
+`ios-ci` PR label and path-gated by `scripts/ci/ios-gate.sh`), `build`, and the label-gated `windows-foundation` (it calls
 `windows-foundation.yml`). The `ci-pass` gate requires every job; a skipped job
 counts as a failure except the unlabeled Windows job. `windows-label.yml` runs
 the same Windows matrix when the `windows` label is added to an open PR,

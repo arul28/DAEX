@@ -533,6 +533,28 @@ function nativeProjectRootFlags(appRoot: string | null | undefined, explicitSubp
   return root ? ["--project-root", root] : [];
 }
 
+function localTestProjectFlags(app: MobilePlanFacts["app"], effectiveProjectRoot?: string | null): string[] {
+  const rel = app.xcodeProjectPath?.trim();
+  if (!rel || path.isAbsolute(rel) || !/\.(?:xcodeproj|xcworkspace)$/u.test(rel)) return [];
+  if (rel.split(/[\\/]/).includes("..")) return [];
+  let projectArg = rel;
+  if (app.root) {
+    const resolved = path.resolve(app.root, rel);
+    if (!isPathInside(resolved, app.root)) return [];
+    const baseRoot = effectiveProjectRoot?.trim();
+    if (baseRoot && path.resolve(baseRoot) !== path.resolve(app.root)) {
+      if (!isPathInside(resolved, baseRoot)) return [];
+      const fromBase = path.relative(baseRoot, resolved).split(path.sep).join("/");
+      if (!fromBase || path.isAbsolute(fromBase) || fromBase.split("/").includes("..")) return [];
+      projectArg = fromBase;
+    }
+  }
+  const flags = ["--project", projectArg];
+  const scheme = app.xcodeScheme?.trim();
+  if (scheme) flags.push("--scheme", scheme);
+  return flags;
+}
+
 function isPhoneReady(device: ApplePlanPhysicalIphone): boolean {
   return device.paired && device.developerModeEnabled !== false && device.transport !== "unknown"
     && (device.readiness ?? "ready") === "ready";
@@ -740,6 +762,7 @@ function previewOrTestSteps(input: {
   intent: "preview" | "test";
   app: MobilePlanFacts["app"];
   explicitSubpath: string | null;
+  workspaceRoot?: string | null;
   laneId?: string | null;
   workspaceCli: string[];
   target: { kind: "local" } | { kind: "cloud-iphone" } | { kind: "peer" | "cloud-mac"; machineTarget: string; label: string; cli: string[] };
@@ -753,7 +776,11 @@ function previewOrTestSteps(input: {
   if (input.target.kind === "local") {
     const local = localSimulatorFlags(input.laneId);
     if (input.intent === "test") {
-      return [{ label: "Run tests on this Mac's simulator", argv: ["daex", "apple", "test", ...local, ...nativeRootFlags, "--text"] }];
+      const projectFlags = localTestProjectFlags(
+        input.app,
+        nativeRootFlags.length > 0 ? input.app.root : input.workspaceRoot,
+      );
+      return [{ label: "Run tests on this Mac's simulator", argv: ["daex", "apple", "test", ...local, ...nativeRootFlags, ...projectFlags, "--text"] }];
     }
     if (isExpo) {
       // A fresh app with no node_modules fails `deps_missing` without it.
@@ -1191,6 +1218,7 @@ export function resolveMobilePlan(input: {
           intent,
           app: facts.app,
           explicitSubpath,
+          workspaceRoot: input.workspaceRoot,
           laneId,
           workspaceCli: peerCli,
           target: { kind: "local" },
@@ -1213,7 +1241,9 @@ export function resolveMobilePlan(input: {
         needs: macNeeds(intent, place, false),
         recommended: !off && lead(),
         cost: { kind: "free", label: "Free", requiresSpendConsent: false },
-        caveats: peer.xcodeMeetsProject ? capsCaveats : [...capsCaveats, `Verify Xcode version on ${peer.name}.`],
+        // A known too-old Xcode makes the row unavailable (peerUnavailable); an
+        // unknown version is no reason to warn: the build says so if it fails.
+        caveats: capsCaveats,
         requires: [],
         machineKey: peer.machineKey,
         ...(off ? off : {}),

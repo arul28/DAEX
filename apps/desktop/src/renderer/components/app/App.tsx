@@ -1,4 +1,5 @@
 import { globalVoiceRecorder } from "../../services/globalVoiceRecorder";
+import { logRendererDebugEvent } from "../../lib/debugLog";
 import { sameRepositoryNow } from "../../state/accountProjectListStore";
 import React from "react";
 import { useAccountSettingsSync } from "../../lib/useAccountSettingsSync";
@@ -54,8 +55,21 @@ const InboundDeeplinkModal = React.lazy(() => import("./InboundDeeplinkModal").t
 const PendingInviteRedeemer = React.lazy(() => import("../settings/cloudDashboard/PendingInviteRedeemer").then((module) => ({ default: module.PendingInviteRedeemer })));
 const InviteFriendsDialogHost = React.lazy(() => import("../settings/cloudDashboard/InviteFriendsDialogHost").then((module) => ({ default: module.InviteFriendsDialogHost })));
 import { useHarnessArtifactPreviewRequest } from "../chat/harnessArtifactPreviewStore";
+import { useCopyToResourceRequest } from "../files/v2/copyToResourceStore";
 const LaneShareSheetHost = React.lazy(() => import("../laneShare/LaneShareSheetHost").then((module) => ({ default: module.LaneShareSheetHost })));
 const HarnessArtifactPreviewModal = React.lazy(() => import("../chat/HarnessArtifactPreviewModal").then((module) => ({ default: module.HarnessArtifactPreviewModal })));
+const CopyToResourceDialog = React.lazy(() => import("../files/v2/CopyToResourceDialog").then((module) => ({ default: module.CopyToResourceDialog })));
+
+function CopyToResourceDialogHost() {
+  const request = useCopyToResourceRequest();
+  if (!request) return null;
+  const dialogKey = `${request.sourcePin.key}:${request.sourceWorkspaceId}:${request.sourcePath}:${request.isDirectory ? "d" : "f"}`;
+  return (
+    <React.Suspense fallback={null}>
+      <CopyToResourceDialog key={dialogKey} />
+    </React.Suspense>
+  );
+}
 
 function HarnessArtifactPreviewHost() {
   const request = useHarnessArtifactPreviewRequest();
@@ -67,6 +81,7 @@ function HarnessArtifactPreviewHost() {
   );
 }
 const BrowserAgentAccessPromptHost = React.lazy(() => import("./BrowserAgentAccessPrompt").then((module) => ({ default: module.BrowserAgentAccessPromptHost })));
+const CloudExternalApprovalHost = React.lazy(() => import("./CloudExternalApprovalHost").then((module) => ({ default: module.CloudExternalApprovalHost })));
 const QuitPromptHost = React.lazy(() => import("./QuitPromptHost").then((module) => ({ default: module.QuitPromptHost })));
 const GitFolderTrustPromptHost = React.lazy(() => import("./GitFolderTrustPrompt").then((module) => ({ default: module.GitFolderTrustPromptHost })));
 const LeftoverWorktreeDialogHost = React.lazy(() => import("../lanes/LeftoverWorktreeDialogHost").then((module) => ({ default: module.LeftoverWorktreeDialogHost })));
@@ -292,10 +307,9 @@ import {
   type GithubRepoSlug,
 } from "../../../shared/githubRemote";
 import {
-  accountProjectIdOfTarget,
+  deeplinkNamesItsPlace,
   deeplinkToNavigationTarget,
   isValidRepoRelativePath,
-  ownershipOfTarget,
   parseDeeplink,
 } from "../../../shared/deeplinks";
 import { dismissToast, READABLE_TOAST_DURATION_MS, showToast } from "./toast/toastStore";
@@ -310,6 +324,7 @@ import { BootSplashReveal, useBootSplashHold } from "./BootSplashReveal";
 import { connectOnlineUnconnectedMachinesForTarget, findOnOtherMachines, lookupSavedCopyForSession, readOtherMachines, waitForSavedCopyListing, type OtherMachines } from "../../lib/otherMachineNavigation";
 import { currentSavedChatsAccountGeneration, hydrateSavedChatRowInUnion } from "../../state/cloudSavedChatsSync";
 import { sameMachineKey } from "../../../shared/machineAddress";
+import { machineIdForBinding } from "../../../shared/machineIdentity";
 import { savedChatsMachineKey, type CloudSavedChatRow } from "../../../shared/cloudSavedChats";
 import { useThisMachineKey } from "../../state/accountProjectListStore";
 import { SAVED_CHAT_OPEN_FAILED_MESSAGE } from "../../../shared/savedChatRoute";
@@ -398,6 +413,40 @@ const GuardLoadingFallback =
   isWebClientMode() || import.meta.env.MODE === "demo" ? RouteLoadingFallback : StartupSplashScreen;
 
 const LazyFallback = RouteLoadingFallback;
+
+/** How long a window that just opened for a link waits for its project. */
+const LINK_WINDOW_BINDING_WAIT_MS = 8_000;
+
+/** A request that names its computer (and project): main sent it to a window for that project. */
+function namesOwner(target: AppNavigationTarget): boolean {
+  return "ownership" in target && Boolean(target.ownership?.accountMachineKey);
+}
+
+/**
+ * Main sends a link that names its computer to a window it has just bound to
+ * that project, and the binding can reach this window a beat after the link.
+ * The link waits for it (briefly), so it opens in that project, not in none.
+ */
+function whenWindowBoundFor(target: AppNavigationTarget): Promise<void> {
+  if (!namesOwner(target) || useAppStore.getState().projectBinding) return Promise.resolve();
+  return new Promise((resolve) => {
+    let done = false;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      window.clearTimeout(timer);
+      unsubscribe();
+      resolve();
+    };
+    const timer = window.setTimeout(finish, LINK_WINDOW_BINDING_WAIT_MS);
+    const unsubscribe = useAppStore.subscribe((state) => {
+      if (state.projectBinding) finish();
+    });
+  });
+}
+
+/** Routes a window starts on and redirects away from by itself (to Work). */
+const SHELL_START_PATHS: ReadonlySet<string> = new Set(["/", "/startup", "/onboarding"]);
 
 function isWorkRoutePath(pathname: string): boolean {
   return pathname === "/work" || pathname.startsWith("/work/") || isCtoPathname(pathname);
@@ -1739,16 +1788,29 @@ function AppNavigationBridge() {
   React.useEffect(() => {
     const nextLocationKey = `${location.pathname}${location.search}`;
     if (nextLocationKey !== lastLocationKeyRef.current) {
+      // A window that just opened for a link redirects from its start route on
+      // its own: that is not the person moving on, so the link keeps opening.
+      const fromStartRoute = SHELL_START_PATHS.has(lastLocationKeyRef.current.split("?", 1)[0] ?? "");
       lastLocationKeyRef.current = nextLocationKey;
-      navigationSeqRef.current += 1;
+      if (!fromStartRoute) navigationSeqRef.current += 1;
     }
   }, [location.pathname, location.search]);
   const lastProjectBindingKeyRef = React.useRef<string | null>(projectBinding?.key ?? null);
   const expectedProgrammaticBindingKeyRef = React.useRef<string | null>(null);
+  /** A link main sent before this window had a project: its first binding is the link's, not a switch. */
+  const linkAwaitsFirstBindingRef = React.useRef(false);
   React.useEffect(() => {
     const nextBindingKey = projectBinding?.key ?? null;
     if (nextBindingKey !== lastProjectBindingKeyRef.current) {
+      // A window opened for a link gets that link's project first: the link
+      // waiting in it goes on.
+      const linkBinding = lastProjectBindingKeyRef.current == null && linkAwaitsFirstBindingRef.current;
       lastProjectBindingKeyRef.current = nextBindingKey;
+      if (linkBinding) {
+        linkAwaitsFirstBindingRef.current = false;
+        if (expectedProgrammaticBindingKeyRef.current === nextBindingKey) expectedProgrammaticBindingKeyRef.current = null;
+        return;
+      }
       // Switching to a Cloud tab initiated by our own deeplink handoff is
       // expected and must NOT cancel the in-flight saved-copy open; any other
       // user-initiated project switch immediately bumps `navigationSeqRef`.
@@ -1793,6 +1855,21 @@ function AppNavigationBridge() {
         (entry?.accountMachineKey && sameMachineKey(entry.accountMachineKey, ownerMachineKey))
         || (entry?.targetId && sameMachineKey(entry.targetId, ownerMachineKey)),
       );
+    };
+    // A window that just opened for a link may not have read its connections
+    // yet: it asks for them once before deciding its computer isn't the link's.
+    const bindingMatchesOwnerNow = async (): Promise<boolean> => {
+      if (activeBindingMatchesOwner()) return true;
+      const binding = useAppStore.getState().projectBinding ?? projectBindingRef.current;
+      if (!ownerMachineKey || !binding || binding.kind === "local") return false;
+      const snapshot = await window.ade?.remoteRuntime?.getConnectionSnapshot?.().catch((error: unknown) => {
+        logRendererDebugEvent("deeplink.connection_snapshot_failed", { error: error instanceof Error ? error.message : String(error) });
+        return null;
+      });
+      const machineKey = snapshot?.connections
+        ?.find((conn) => conn.target.id === binding.targetId)
+        ?.target.pairedMachine?.machineKey?.trim();
+      return Boolean(machineKey && sameMachineKey(machineKey, ownerMachineKey));
     };
     const laneById = (laneId: string | null | undefined) => {
       if (!laneId) return null;
@@ -1942,6 +2019,11 @@ function AppNavigationBridge() {
           offset: target.offset,
         });
       }
+      // Its computer already answered that it has no such chat.
+      if (target.sessionId && target.missingOnMachine && !options.forceLocal) {
+        setInboundTarget({ kind: "foreign", entity: "chat", envelope: target.envelope ?? null, original: target });
+        return true;
+      }
       if (target.sessionId && !options.forceLocal) {
         const sessionId = target.sessionId;
         // One answer for this request: the copy it was addressed to. A project
@@ -1959,7 +2041,7 @@ function AppNavigationBridge() {
         // Work lists the chats of every connected machine, so a chat that one
         // of them holds opens there like a local one — constrained to the
         // explicit owner machine whenever ownership is declared on the link.
-        const allowLocalMatch = activeBindingMatchesOwner();
+        const allowLocalMatch = await bindingMatchesOwnerNow();
         let found = readOtherMachinesNow().hasSession(sessionId, allowedOwnerMachines);
         if (!found && ((allowLocalMatch && requestPin) || mayWaitForOtherMachines)) {
           let cancelled = false;
@@ -2068,26 +2150,106 @@ function AppNavigationBridge() {
       // app/navigate RPC path bypasses URL parsing — never compose a path
       // that could escape the resolved root.
       if (!isValidRepoRelativePath(target.path)) return true;
-      let lane = laneById(target.laneId);
-      if (target.laneId && !lane) {
-        // An explicit lane must never silently degrade to the project root —
-        // the same relative path exists in every worktree.
-        lane = await waitForLane(() => laneById(target.laneId));
-        if (!lane) {
-          if (options.suppressUnresolved) return false;
-          navigate("/files");
+      const requestProjectKey = useAppStore.getState().projectBinding?.key ?? null;
+      const fileState = (opts: { laneId?: string | null; filesPin?: OpenProjectBinding | null; preferPrimary?: boolean }) => ({
+        openFilePath: target.path,
+        ...(opts.laneId ? { laneId: opts.laneId } : {}),
+        ...(opts.preferPrimary ? { preferPrimary: true } : {}),
+        ...(target.line != null ? { startLine: target.line } : {}),
+        ...(opts.filesPin ? { filesPin: opts.filesPin } : {}),
+      });
+
+      // Explicit pin from the caller (e.g., a chat chip on another machine) wins.
+      if (target.filesPin) {
+        navigate("/files", {
+          state: fileState({
+            laneId: target.laneId,
+            filesPin: target.filesPin,
+            preferPrimary: !target.laneId,
+          }),
+        });
+        return true;
+      }
+
+      const activeBinding = useAppStore.getState().projectBinding ?? null;
+      const activeMachineId = activeBinding ? machineIdForBinding(activeBinding) : null;
+      const bindingForMachineId = (machineId: string | null | undefined): OpenProjectBinding | null => {
+        if (!machineId) return null;
+        const entries = rootAppStoreApi.getState().crossMachineLanesByMachineId ?? {};
+        const direct = entries[machineId];
+        if (direct?.binding) return direct.binding;
+        for (const entry of Object.values(entries)) {
+          if (
+            entry.machineId === machineId
+            || entry.targetId === machineId
+            || (entry.accountMachineKey && sameMachineKey(entry.accountMachineKey, machineId))
+          ) {
+            if (entry.binding) return entry.binding;
+          }
+        }
+        if (activeBinding && activeMachineId === machineId) {
+          return activeBinding;
+        }
+        return null;
+      };
+
+      const targetsOtherMachine = Boolean(target.machineId && target.machineId !== activeMachineId);
+      const explicitMachinePin = target.machineId ? bindingForMachineId(target.machineId) : null;
+      const local = localLane(target.laneId, target.machineId);
+      if (local && !explicitMachinePin && !targetsOtherMachine) {
+        navigate("/files", { state: fileState({ laneId: local.id }) });
+        return true;
+      }
+
+      if (target.laneId) {
+        const fileMachineId = await otherMachineIdForLane(target.laneId, target.machineId, allowedOwnerMachines);
+        if (superseded() || (requestProjectKey != null && (useAppStore.getState().projectBinding?.key ?? null) !== requestProjectKey)) {
           return true;
         }
+        if (fileMachineId) {
+          const pin = bindingForMachineId(fileMachineId);
+          if (pin) {
+            navigate("/files", { state: fileState({ laneId: target.laneId, filesPin: pin }) });
+            return true;
+          }
+        }
+        if (!targetsOtherMachine) {
+          const waitedLocal = await waitForLane(() => localLane(target.laneId, target.machineId));
+          if (superseded() || (requestProjectKey != null && (useAppStore.getState().projectBinding?.key ?? null) !== requestProjectKey)) {
+            return true;
+          }
+          if (waitedLocal) {
+            navigate("/files", { state: fileState({ laneId: waitedLocal.id }) });
+            return true;
+          }
+        }
+        if (explicitMachinePin) {
+          navigate("/files", { state: fileState({ laneId: target.laneId, filesPin: explicitMachinePin }) });
+          return true;
+        }
+        if (options.suppressUnresolved) return false;
       }
-      const root = lane?.worktreePath || projectRootRef.current || "";
-      const localPath = root
-        ? `${root.replace(/\/+$/, "")}/${target.path.replace(/^\/+/, "")}`
-        : target.path;
-      const params = new URLSearchParams();
-      params.set("externalPath", localPath);
-      params.set("externalOpen", String(Date.now()));
-      if (target.line != null) params.set("line", String(target.line));
-      navigate(`/files?${params.toString()}`);
+
+      // Never fall through to the local tab when the link explicitly targeted
+      // another machine whose binding could not be resolved — lane ids are only
+      // unique per machine, so opening locally could show the wrong file.
+      if (targetsOtherMachine && !explicitMachinePin) {
+        showToast({
+          tone: "info",
+          title: "Computer not connected",
+          message: "That file lives on another computer that isn't reachable right now.",
+          report: false,
+        });
+        return true;
+      }
+
+      navigate("/files", {
+        state: fileState({
+          laneId: target.laneId ?? null,
+          filesPin: explicitMachinePin,
+          preferPrimary: !target.laneId,
+        }),
+      });
       return true;
     }
 
@@ -2432,7 +2594,14 @@ function AppNavigationBridge() {
       // tags those `deeplink:*`) that landed on its target. A notification's
       // own jump is not a link someone opened.
       const isLink = request.source?.startsWith("deeplink:") === true;
-      void dispatchLatest(request.target).then((landed) => {
+      const seqAtArrival = navigationSeqRef.current;
+      if (namesOwner(request.target) && lastProjectBindingKeyRef.current == null) linkAwaitsFirstBindingRef.current = true;
+      void whenWindowBoundFor(request.target).then(() => {
+        // No project came: a later one the person picks is theirs.
+        if (!useAppStore.getState().projectBinding) linkAwaitsFirstBindingRef.current = false;
+        // The person went elsewhere while the window waited for its project.
+        return navigationSeqRef.current === seqAtArrival ? dispatchLatest(request.target) : false;
+      }).then((landed) => {
         if (landed && isLink) markFoundHere("deep-links");
       });
     });
@@ -2499,11 +2668,22 @@ function AppNavigationBridge() {
       const url = (event as CustomEvent<OpenDeeplinkDetail>).detail?.url;
       if (!url) return;
       const parsed = parseDeeplink(url);
-      if (!parsed.ok) return;
+      if (!parsed.ok) {
+        // In-app link clicks come here instead of a browser, so a broken one says so.
+        showToast({
+          id: "deeplink-unreadable",
+          tone: "error",
+          title: `${BRAND.NAME} can't read this link`,
+          message: "Ask for a new link, or update DAEX.",
+          report: false,
+        });
+        return;
+      }
       const target = deeplinkToNavigationTarget(parsed.target);
       // A link that names an account project goes through main too: main
-      // reads the account list and picks the copy (L33).
-      if (!ownershipOfTarget(parsed.target) && !accountProjectIdOfTarget(parsed.target)) {
+      // reads the account list and picks the copy (L33). So does a chat link
+      // that names only its computer: main asks that computer for the project.
+      if (!deeplinkNamesItsPlace(parsed.target)) {
         void openLink(target);
         return;
       }
@@ -2752,12 +2932,14 @@ export function App() {
             <SpotlightHost />
             <LaneShareSheetHost />
             <HarnessArtifactPreviewHost />
+            <CopyToResourceDialogHost />
             {import.meta.env.MODE !== "demo" ? <InviteFriendsDialogHost /> : null}
             {/* The invite held at sign-in, entered once the account is signed in. */}
             {import.meta.env.MODE !== "demo" ? <PendingInviteRedeemer /> : null}
             {!isWebClientMode() ? (
               <>
                 <BrowserAgentAccessPromptHost />
+                <CloudExternalApprovalHost />
                 <QuitPromptHost />
                 <LeftoverWorktreeDialogHost />
               </>

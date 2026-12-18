@@ -1,4 +1,4 @@
-import type { NormalizedLinearIssue } from "../../shared/types";
+import type { NormalizedLinearIssue, OpenProjectBinding } from "../../shared/types";
 import { createPendingRequestChannel } from "./pendingRequestChannel";
 
 /** Linear fields a new issue starts with (a list group's "+": its status, assignee, project, ...). */
@@ -37,7 +37,8 @@ export type IssueCreateRequest = {
     linear?: LinearIssuePrefill | null;
   };
   /** Where the issue was started from, for its "Context" footer. */
-  context?: { sessionId?: string | null; laneId?: string | null; laneName?: string | null } | null;
+  /** `binding`: the copy the chat runs on, so its link names that computer and project. */
+  context?: { sessionId?: string | null; laneId?: string | null; laneName?: string | null; binding?: OpenProjectBinding | null } | null;
   /**
    * "pane": started from a top-bar pane, which shows the new issue itself.
    * Anything else opens it where the user is (`openIssueRef`).
@@ -61,7 +62,7 @@ export const clearPendingIssueCreateRequest = channel.clearPending;
  */
 export function issueCreateRequestFromSelection(
   text: string,
-  context: { sessionId?: string | null; laneId?: string | null; laneName?: string | null },
+  context: NonNullable<IssueCreateRequest["context"]>,
 ): IssueCreateRequest {
   const trimmed = text.trim();
   const firstLine = trimmed.split("\n").find((line) => line.trim())?.trim() ?? "";

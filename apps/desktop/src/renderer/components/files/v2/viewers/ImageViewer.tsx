@@ -3,12 +3,11 @@ import {
   Check,
   Code,
   Copy,
-  DownloadSimple,
   Eye,
   GridFour,
 } from "@phosphor-icons/react";
 import { showToast } from "../../../app/toast/toastStore";
-import { copyPictureToClipboard, saveMediaAs } from "../../../ui/MediaLightbox";
+import { copyPictureToClipboard } from "../../../ui/MediaLightbox";
 import { COLORS, fgTint } from "../../../lanes/laneDesignTokens";
 import { formatBytes } from "../../../../../shared/formatting";
 import { LEGACY_MAX_CHAT_ATTACHMENT_BYTES } from "../../../../../shared/chatAttachmentLimits";
@@ -165,7 +164,6 @@ function ImageToolbar({
   src,
   copied,
   onCopy,
-  onDownload,
 }: {
   isSvg: boolean;
   mode: Mode;
@@ -182,7 +180,6 @@ function ImageToolbar({
   src: string | null;
   copied: boolean;
   onCopy: () => void;
-  onDownload: () => void;
 }) {
   return (
     <div
@@ -247,16 +244,6 @@ function ImageToolbar({
             className="rounded p-1 hover:bg-fg/5 disabled:opacity-40"
           >
             {copied ? <Check size={15} weight="bold" /> : <Copy size={15} />}
-          </button>
-          <button
-            type="button"
-            disabled={!src}
-            onClick={onDownload}
-            title="Download"
-            aria-label="Download"
-            className="rounded p-1 hover:bg-fg/5 disabled:opacity-40"
-          >
-            <DownloadSimple size={15} />
           </button>
         </>
       ) : null}
@@ -422,7 +409,6 @@ export function ImageViewer(props: ViewerProps) {
     isConverted,
   ]);
 
-  const fileName = tab.path.split(/[\\/]/).pop() || tab.title;
   const copy = async () => {
     if (!src) return;
     try {
@@ -452,13 +438,15 @@ export function ImageViewer(props: ViewerProps) {
   if (error && (isConverted || isSvg)) {
     return (
       <DocumentSurface
+        files={files}
+        workspaceId={workspaceId}
         rootPath={rootPath}
         pathPin={pathPin}
         relativePath={tab.path}
         title={`${tab.title} can't be previewed`}
         mimeType={mimeType}
         size={content.size}
-        notice={`${error} Open externally to view this image.`}
+        notice={`${error} Download or open externally to view this image.`}
       />
     );
   }
@@ -481,9 +469,6 @@ export function ImageViewer(props: ViewerProps) {
         src={src}
         copied={copied}
         onCopy={() => void copy()}
-        onDownload={() => {
-          if (src) saveMediaAs(src, fileName);
-        }}
       />
       {mode === "source" && isSvg && svgContent ? (
         <CodeViewer {...props} content={svgContent} readOnly />

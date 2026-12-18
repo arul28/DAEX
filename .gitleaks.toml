@@ -69,6 +69,11 @@ regexes = [
   # A synthetic vault item key in apps/push-relay/test/accountVault.test.ts
   # (a provider-login name, not a credential); generic-api-key flags its entropy.
   '''^antigravity/default$''',
+  # Synthetic fake tokens in geminiVoiceSession.test.ts (present in PR history
+  # as well as HEAD) that prove repo_read refuses .env and voiceLiveTrace scrubs
+  # Google/Anthropic keys before sending context to Gemini Live.
+  '''AIzaSySecretKey12345678901234567890''',
+  '''sk-ant-api03-secretsecretsecret''',
 ]
 paths = [
   '''\.env\.example$''',

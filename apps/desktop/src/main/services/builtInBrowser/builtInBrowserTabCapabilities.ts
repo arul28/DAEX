@@ -333,8 +333,8 @@ export type BuiltInBrowserTabCapabilityDeps = {
   getActiveTabId: () => string | null;
   /** The window the pane lives in, or `null` before it is attached. */
   getWindow: () => BrowserWindow | null;
-  /** How far the pane had to shrink an emulated device to fit. */
-  getEmulationViewScale: () => number;
+  /** How far the pane had to shrink an emulated device to fit (1 when the tab is parked). */
+  getEmulationViewScale: (tabId?: string) => number;
   /** The project this collection belongs to; an upload root. */
   getCollectionProjectRoot: () => string | null;
   /** Logs a page action for the tab's demo track; true while the tab records. */
@@ -352,6 +352,8 @@ export type BuiltInBrowserTabCapabilityDeps = {
    * attach pass rather than this module reaching into the view.
    */
   onPreviewWatchersChanged?: (tabId: string) => void;
+  /** Remote frame reads need a surface, but never extend an agent's presence. */
+  onLocalPreviewChanged?: (tabId: string, watching: boolean) => void;
   /** A device preset changed the size this tab is drawn at, so a parked view must be re-placed. */
   onTabEmulationChanged?: (tabId: string) => void;
   /**
@@ -360,6 +362,10 @@ export type BuiltInBrowserTabCapabilityDeps = {
    * yields to the desktop's own size.
    */
   isTabOnScreen?: (tabId: string) => boolean;
+  /** The tab is currently attached inside the desktop browser pane (even if unfocused). */
+  isTabActiveInPane?: (tabId: string) => boolean;
+  /** An agent is actively browsing this tab right now. */
+  isAgentUsingTab?: (tabId: string) => boolean;
   /** A phone-size layout came off the tab: put the recording viewport back if it applies. */
   onRemoteEmulationCleared?: (tab: BrowserTabState) => void;
   /**
@@ -504,7 +510,7 @@ export function createBuiltInBrowserTabCapabilities(deps: BuiltInBrowserTabCapab
 
   const win = (): BrowserWindow | null => deps.getWindow();
   const activeTabId = (): string | null => deps.getActiveTabId();
-  const emulationViewScale = (): number => deps.getEmulationViewScale();
+  const emulationViewScale = (tabId?: string): number => deps.getEmulationViewScale(tabId);
 
   /* ── Device emulation ──────────────────────────────────────────────────── */
 
@@ -549,7 +555,7 @@ export function createBuiltInBrowserTabCapabilities(deps: BuiltInBrowserTabCapab
       return;
     }
     const metrics = builtInBrowserEmulationMetrics(next);
-    const scale = clampBuiltInBrowserEmulationViewScale(emulationViewScale());
+    const scale = clampBuiltInBrowserEmulationViewScale(emulationViewScale(tab.id));
     await sendDebuggerCommand(wc, "Emulation.setDeviceMetricsOverride", {
       width: metrics.width,
       height: metrics.height,
@@ -609,7 +615,7 @@ export function createBuiltInBrowserTabCapabilities(deps: BuiltInBrowserTabCapab
 
   /** The scale Chromium draws an emulating tab at: what its override last applied. */
   const emulationInputScale = (tab: BrowserTabState): number => (
-    appliedEmulationScales.get(tab) ?? clampBuiltInBrowserEmulationViewScale(emulationViewScale())
+    appliedEmulationScales.get(tab) ?? clampBuiltInBrowserEmulationViewScale(emulationViewScale(tab.id))
   );
 
   async function setEmulation(
@@ -1484,6 +1490,8 @@ export function createBuiltInBrowserTabCapabilities(deps: BuiltInBrowserTabCapab
   const latestPreviewFrames = new Map<string, { dataUrl: string; width: number; height: number; capturedAt: string }>();
   /** Watchers on another machine: their frames are wanted even while this window is hidden. */
   const remoteWatchedTabs = new Set<string>();
+  const remoteOwner = "remote";
+  const captureFailures = new WeakSet<BrowserTabState>();
   const previewStreams = createBuiltInBrowserPreviewStreams({
     capture: async (tabId, maxWidth) => {
       const tab = tabById(tabId);
@@ -1511,7 +1519,41 @@ export function createBuiltInBrowserTabCapabilities(deps: BuiltInBrowserTabCapab
       // only for the frames before the surface exists, and ask to stay hidden
       // for every frame after it.
       const surfaced = deps.isTabSurfaced?.(tabId) === true;
-      const image = await tab.webContents.capturePage(undefined, { stayHidden: surfaced });
+      let image: Electron.NativeImage | null = null;
+      // When an emulated tab is attached inside the desktop pane (e.g., an
+      // unfocused narrow pane), `capturePage` crops or letterboxes to the pane
+      // bounds rather than the emulated layout. Capture via CDP when the
+      // emulation debugger hold is attached so remote viewers receive the exact
+      // requested Phone/Desktop layout, falling back to `capturePage` on error.
+      if (
+        tab.emulation
+        && deps.isTabActiveInPane?.(tabId) === true
+        && tab.webContents.debugger?.isAttached?.()
+        && typeof electronModule.nativeImage?.createFromBuffer === "function"
+      ) {
+        try {
+          const result = await sendDebuggerCommand(tab.webContents, "Page.captureScreenshot", {
+            format: "jpeg",
+            quality: BUILT_IN_BROWSER_PREVIEW_JPEG_QUALITY,
+            fromSurface: true,
+          }) as { data?: string } | null;
+          if (result && typeof result.data === "string" && result.data.length > 0) {
+            const candidate = electronModule.nativeImage.createFromBuffer(Buffer.from(result.data, "base64"));
+            if (!candidate.isEmpty()) {
+              image = candidate;
+              captureFailures.delete(tab);
+            }
+          }
+        } catch (error) {
+          if (!captureFailures.has(tab)) {
+            captureFailures.add(tab);
+            logger()?.warn("built_in_browser.cdp_preview_capture_failed", { tabId, err: errorMessage(error) });
+          }
+        }
+      }
+      if (!image) {
+        image = await tab.webContents.capturePage(undefined, { stayHidden: surfaced });
+      }
       if (image.isEmpty()) return null;
       const size = image.getSize();
       // Downscale in main, not in the renderer: shipping a full-resolution
@@ -1535,7 +1577,7 @@ export function createBuiltInBrowserTabCapabilities(deps: BuiltInBrowserTabCapab
       // Only broadcast preview frames over local Electron IPC when a local
       // renderer subscriber exists; remote-only watches read `latestPreviewFrames`
       // directly and should not flood local renderers with base64 JPEGs.
-      if (!previewStreams.hasOtherOwner(frame.tabId, "remote")) return;
+      if (!hasLocalPreview(frame.tabId)) return;
       emit({
         type: "preview-frame",
         tabId: frame.tabId,
@@ -1573,11 +1615,16 @@ export function createBuiltInBrowserTabCapabilities(deps: BuiltInBrowserTabCapab
     },
   });
 
+  function hasLocalPreview(tabId: string): boolean {
+    return previewStreams.hasOtherOwner(tabId, remoteOwner);
+  }
+
   function startPreviewStream(
     input: BuiltInBrowserStartPreviewStreamArgs = {},
     owner?: string | null,
   ): BuiltInBrowserPreviewStreamResult {
     const tab = targetTabFromInput(input, "No active browser tab to preview.");
+    const firstLocal = owner !== remoteOwner && !hasLocalPreview(tab.id);
     const result = previewStreams.start(tab.id, {
       fps: input.fps,
       maxWidth: input.maxWidth,
@@ -1588,6 +1635,7 @@ export function createBuiltInBrowserTabCapabilities(deps: BuiltInBrowserTabCapab
     });
     // Before the first tick, not after: the service parks the view so the very
     // first capture has a surface to read.
+    if (firstLocal) deps.onLocalPreviewChanged?.(tab.id, true);
     if (result.subscribers === 1) deps.onPreviewWatchersChanged?.(tab.id);
     return result;
   }
@@ -1602,7 +1650,9 @@ export function createBuiltInBrowserTabCapabilities(deps: BuiltInBrowserTabCapab
     if (!tabId) {
       return { tabId: "", fps: 0, maxWidth: 0, subscribers: 0 };
     }
+    const hadLocal = owner !== remoteOwner && hasLocalPreview(tabId);
     const { hadStream, ...result } = previewStreams.stop(tabId, owner);
+    if (hadLocal && !hasLocalPreview(tabId)) deps.onLocalPreviewChanged?.(tabId, false);
     // Only the last one out unparks the view; a second watcher is still
     // looking, and an unpaired stop was never watching anything at all.
     if (hadStream && result.subscribers === 0) {
@@ -1685,19 +1735,19 @@ export function createBuiltInBrowserTabCapabilities(deps: BuiltInBrowserTabCapab
         if (bucket.maxWidth > nextMaxWidth) nextMaxWidth = bucket.maxWidth;
       }
       if (nextFps !== entry.activeFps || nextMaxWidth !== entry.activeMaxWidth) {
-        const updated = previewStreams.updateOwner(tabId, "remote", { fps: nextFps, maxWidth: nextMaxWidth });
+        const updated = previewStreams.updateOwner(tabId, remoteOwner, { fps: nextFps, maxWidth: nextMaxWidth });
         if (!updated) {
-          startPreviewStream({ tabId, fps: nextFps, maxWidth: nextMaxWidth }, "remote");
+          startPreviewStream({ tabId, fps: nextFps, maxWidth: nextMaxWidth }, remoteOwner);
         }
         entry.activeFps = nextFps;
         entry.activeMaxWidth = nextMaxWidth;
-      } else if (!previewStreams.hasOwner(tabId, "remote")) {
-        startPreviewStream({ tabId, fps: entry.activeFps, maxWidth: entry.activeMaxWidth }, "remote");
+      } else if (!previewStreams.hasOwner(tabId, remoteOwner)) {
+        startPreviewStream({ tabId, fps: entry.activeFps, maxWidth: entry.activeMaxWidth }, remoteOwner);
       }
     } else {
       remoteWatchedTabs.add(tabId);
       try {
-        startPreviewStream({ tabId, fps: reqFps, maxWidth: reqWidth }, "remote");
+        startPreviewStream({ tabId, fps: reqFps, maxWidth: reqWidth }, remoteOwner);
       } catch (error) {
         remoteWatchedTabs.delete(tabId);
         throw error;
@@ -1706,7 +1756,7 @@ export function createBuiltInBrowserTabCapabilities(deps: BuiltInBrowserTabCapab
     const timer = setTimeout(() => {
       remoteWatches.delete(tabId);
       remoteWatchedTabs.delete(tabId);
-      stopPreviewStream({ tabId }, "remote");
+      stopPreviewStream({ tabId }, remoteOwner);
       remoteViewport.end(tabId);
     }, REMOTE_WATCH_LEASE_MS);
     (timer as { unref?: () => void }).unref?.();
@@ -1731,7 +1781,7 @@ export function createBuiltInBrowserTabCapabilities(deps: BuiltInBrowserTabCapab
       remoteWatches.delete(tabId);
       remoteWatchedTabs.delete(tabId);
       try {
-        stopPreviewStream({ tabId }, "remote");
+        stopPreviewStream({ tabId }, remoteOwner);
       } catch {
         // tab already gone
       }
@@ -1745,6 +1795,7 @@ export function createBuiltInBrowserTabCapabilities(deps: BuiltInBrowserTabCapab
     tabById,
     isWatched: (tabId) => remoteWatches.has(tabId),
     isTabOnScreen: deps.isTabOnScreen,
+    isAgentUsingTab: deps.isAgentUsingTab,
     acquireDebuggerHold,
     releaseDebuggerHold,
     sendEmulationCommands,
@@ -2297,6 +2348,7 @@ export function createBuiltInBrowserTabCapabilities(deps: BuiltInBrowserTabCapab
     stopRecording,
     /** Drops any preview stream watching a tab the service just closed. */
     stopPreviewStreamsForTab: (tabId: string): void => {
+      if (hasLocalPreview(tabId)) deps.onLocalPreviewChanged?.(tabId, false);
       previewStreams.stopTab(tabId);
       latestPreviewFrames.delete(tabId);
       const remoteEntry = remoteWatches.get(tabId);
@@ -2313,8 +2365,15 @@ export function createBuiltInBrowserTabCapabilities(deps: BuiltInBrowserTabCapab
      * Owner-scoped rather than a sweep: a crashed renderer must not take down a
      * card another, healthy renderer is still watching.
      */
-    stopPreviewStreamsForOwner: (owner: string): string[] =>
-      previewStreams.stopOwner(owner).filter((entry) => entry.ended).map((entry) => entry.tabId),
+    stopPreviewStreamsForOwner: (owner: string): string[] => {
+      const released = previewStreams.stopOwner(owner);
+      for (const { tabId } of released) {
+        if (owner !== remoteOwner && !hasLocalPreview(tabId)) {
+          deps.onLocalPreviewChanged?.(tabId, false);
+        }
+      }
+      return released.filter((entry) => entry.ended).map((entry) => entry.tabId);
+    },
     /**
      * Whether a preview stream is watching this tab.
      *
