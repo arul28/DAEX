@@ -446,7 +446,10 @@ export function logGithubApp(args: {
     | "github_app.install_requested"
     | "github_app.installed_elsewhere"
     | "github_app.clerk_read_failed"
-    | "github_app.auto_mode_unknown";
+    | "github_app.auto_mode_unknown"
+    | "github_app.account_auth_started"
+    | "github_app.account_auth_completed"
+    | "github_app.account_auth_failed";
   userId: string;
   [field: string]: string | number | boolean | undefined;
 }): void {
@@ -459,12 +462,13 @@ export function logGithubApp(args: {
   const failed = event === "github_app.refresh_failed"
     || event === "github_app.refresh_unpersisted"
     || event === "github_app.refresh_unpersisted_dropped"
-    || event === "github_app.account_age_save_failed";
+    || event === "github_app.account_age_save_failed"
+    || event === "github_app.account_auth_failed";
   (failed ? console.error : console.log)(JSON.stringify(line));
   // Worker logs keep one request in ten, so a failed sign-in can leave no
   // record of GitHub's reason. Sentry keeps every one. Kind and GitHub's
   // short code only, never a token, code, state or verifier.
-  if (event === "github_app.sign_in_failed") {
+  if (event === "github_app.sign_in_failed" || event === "github_app.account_auth_failed") {
     const kind = typeof fields.kind === "string" ? fields.kind.slice(0, 64) : "unknown";
     const oauthError = typeof fields.oauthError === "string" ? fields.oauthError.slice(0, 64) : null;
     Sentry.captureMessage(`${event}: ${kind}`, {

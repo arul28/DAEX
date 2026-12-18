@@ -16,8 +16,8 @@ import { BRAND } from "../../../shared/brand";
  * no second step (the account server reads the GitHub account from Clerk),
  * where Google or email still have to connect GitHub later.
  */
-const PROVIDER_ORDER = ["oauth_github", "oauth_google", "oauth_apple"] as const;
-const RECOMMENDED_PROVIDER = "oauth_github";
+const PROVIDER_ORDER = ["oauth_github", "oauth_apple", "oauth_google"] as const;
+const PRIMARY_PROVIDER = "oauth_github";
 const PROVIDER_LABEL: Record<string, string> = {
   oauth_google: "Google",
   oauth_github: "GitHub",
@@ -78,14 +78,20 @@ export function ClerkSignInPanel({
   onUnavailable: () => void;
 }) {
   const flow = useClerkSignIn(setup);
-  const { step, environment, error, busy } = flow;
+  const { step, environment, error, busy, lastUsedProvider, showDirectGithubFallback } = flow;
   const [email, setEmail] = useState("");
+  const [emailOpen, setEmailOpen] = useState(() => lastUsedProvider === "email");
   const [code, setCode] = useState("");
   const [copiedLink, setCopiedLink] = useState(false);
   const copyTimerRef = useRef<number | null>(null);
   const codeInputRef = useRef<HTMLInputElement | null>(null);
+  const emailInputRef = useRef<HTMLInputElement | null>(null);
   const codeKey = step.kind === "code" ? step.attemptId : null;
   const resendLeft = useCountdown(RESEND_COOLDOWN_SEC, step.kind === "code" ? `${step.attemptId}:${step.sends}` : null);
+
+  useEffect(() => {
+    if (emailOpen) emailInputRef.current?.focus();
+  }, [emailOpen]);
 
   useEffect(() => () => {
     if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
@@ -248,11 +254,13 @@ export function ClerkSignInPanel({
           <div className="ade-clerk-providers">
             {providers.map((strategy) => {
               const googleBlocked = inAppBrowser && strategy === "oauth_google";
+              const isPrimary = strategy === PRIMARY_PROVIDER;
+              const isLastUsed = lastUsedProvider === strategy;
               return (
                 <button
                   key={strategy}
                   type="button"
-                  className="ade-glass-secondary ade-clerk-provider"
+                  className={isPrimary ? "ade-glass-primary ade-clerk-provider" : "ade-glass-secondary ade-clerk-provider"}
                   disabled={anyBusy || googleBlocked}
                   aria-describedby={googleBlocked ? "ade-clerk-in-app-hint" : undefined}
                   onClick={() => { noteWebClientHumanInteraction(); void flow.continueWithProvider(strategy); }}
@@ -263,11 +271,20 @@ export function ClerkSignInPanel({
                     <ProviderIcon strategy={strategy} />
                   )}
                   Continue with {PROVIDER_LABEL[strategy]}
-                  {strategy === RECOMMENDED_PROVIDER ? <span className="ade-clerk-recommended">Recommended</span> : null}
+                  {isLastUsed ? <span className="ade-clerk-recommended">Last used</span> : null}
                 </button>
               );
             })}
           </div>
+        ) : null}
+        {showDirectGithubFallback && !anyBusy ? (
+          <button
+            type="button"
+            className="ade-glass-link ade-clerk-centered"
+            onClick={() => { noteWebClientHumanInteraction(); void flow.retryGithubDirectSignIn(); }}
+          >
+            Already installed? Sign in directly
+          </button>
         ) : null}
         {showInAppGoogleHint ? (
           <div id="ade-clerk-in-app-hint" className="ade-clerk-in-app-hint" role="note" data-ph-unmask>
@@ -285,29 +302,40 @@ export function ClerkSignInPanel({
           </div>
         ) : null}
         {environment?.emailCodeEnabled ? (
-          <>
-            {providers.length > 0 ? <div className="ade-clerk-divider"><span>or</span></div> : null}
-            <form className="ade-clerk-stack" onSubmit={onSubmitEmail} noValidate>
-              <label className="ade-clerk-sr" htmlFor="ade-clerk-email">Email address</label>
-              <input
-                id="ade-clerk-email"
-                className="ade-clerk-input"
-                type="email"
-                inputMode="email"
-                autoComplete="email"
-                spellCheck={false}
-                placeholder="you@example.com"
-                value={email}
-                onChange={(event) => setEmail(event.target.value)}
-                disabled={anyBusy}
-              />
-              <button type="submit" className="ade-glass-primary" disabled={anyBusy || !email.trim()}>
-                {busy === "email" ? <CircleNotch size={16} weight="bold" className="animate-spin" /> : null}
-                Continue with email
-                {busy === "email" ? null : <ArrowRight size={16} weight="bold" className="ade-glass-primary-arrow" />}
-              </button>
-            </form>
-          </>
+          providers.length === 0 || emailOpen ? (
+            <>
+              {providers.length > 0 ? <div className="ade-clerk-divider"><span>or</span></div> : null}
+              <form className="ade-clerk-stack" onSubmit={onSubmitEmail} noValidate>
+                <label className="ade-clerk-sr" htmlFor="ade-clerk-email">Email address</label>
+                <input
+                  id="ade-clerk-email"
+                  ref={emailInputRef}
+                  className="ade-clerk-input"
+                  type="email"
+                  inputMode="email"
+                  autoComplete="email"
+                  spellCheck={false}
+                  placeholder="you@example.com"
+                  value={email}
+                  onChange={(event) => setEmail(event.target.value)}
+                  disabled={anyBusy}
+                />
+                <button type="submit" className={providers.length === 0 ? "ade-glass-primary" : "ade-glass-secondary"} disabled={anyBusy || !email.trim()}>
+                  {busy === "email" ? <CircleNotch size={16} weight="bold" className="animate-spin" /> : null}
+                  Continue with email
+                </button>
+              </form>
+            </>
+          ) : (
+            <button
+              type="button"
+              className="ade-glass-link ade-clerk-centered"
+              disabled={anyBusy}
+              onClick={() => { noteWebClientHumanInteraction(); setEmailOpen(true); }}
+            >
+              Use email instead
+            </button>
+          )
         ) : null}
         <p className="ade-clerk-foot">New to {BRAND.NAME}? The same steps create your account.</p>
       </div>

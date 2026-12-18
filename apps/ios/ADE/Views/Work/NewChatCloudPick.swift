@@ -68,7 +68,17 @@ struct NewChatCloudPick {
     os = onMac ? "mac" : nil
     sizeId = onMac || !isNewLane ? nil : pickedSizeId.wrappedValue
     sizeChoice = onMac || !isNewLane ? nil : (sizePicked.wrappedValue ? "picked" : "default")
-    choice = isCloud && isNewLane
+    // Progressive disclosure: once the account has loaded, on a brand-new free-plan
+    // user's very first cloud launch (zero cloud computers, zero active launches,
+    // no manual size/Mac pick), default silently to Linux Small instead of confronting
+    // them with an OS/size decision before they've sent a single message.
+    let isFirstTimeFreeCloud = account != nil
+      && account?.currentPlanId == "free"
+      && (account?.computers?.total ?? 0) == 0
+      && cloudLaunches.entries.isEmpty
+      && !sizePicked.wrappedValue
+      && !mac.wrappedValue
+    choice = isCloud && isNewLane && !isFirstTimeFreeCloud
       ? CloudComputerChoice(
           offer: offer,
           tiers: cloudPhoneTiers(account?.catalog),
@@ -203,8 +213,9 @@ extension NewChatCloudPick {
     cloudLaunches: AccountCloudLaunchStore,
     into ask: Binding<WorkCloudFreeModelsAsk?>
   ) async -> FreeModelsAnswer {
+    let trackingOff = CloudSponsoredStore.shared.tracking != CloudSponsoredTracking.authorized
     guard workAdeFreeModel(modelId: modelId) != nil, let free = cloudStore.account?.freeModels,
-          free.available, free.locked == nil, !free.granted else { return .send }
+          free.available, free.locked == nil, (!free.granted || trackingOff) else { return .send }
     switch await workAskCloudFreeModels(modelId: modelId, modelName: modelName, into: ask) {
     case CloudSponsoredState.granted?:
       return .send

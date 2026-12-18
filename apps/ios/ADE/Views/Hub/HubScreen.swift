@@ -845,7 +845,10 @@ struct HubScreen: View {
         kind: hubAccountEmptyKind(statusInputs),
         onRetryList: { Task { await reloadAccount() } },
         onConnectComputer: { syncService.presentSettings(.machines) },
-        onAddProject: { addProjectSheetPresented = true }
+        onAddProject: { addProjectSheetPresented = true },
+        onRepoAdded: {
+          withAnimation(hubComposerSpring) { composerExpanded = true }
+        }
       )
       .frame(maxWidth: 460)
       .frame(maxWidth: .infinity)

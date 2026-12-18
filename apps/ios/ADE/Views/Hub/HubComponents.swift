@@ -1876,7 +1876,7 @@ struct HubEmptyProjectsCard: View {
     ADEEmptyStateView(
       symbol: "folder.badge.plus",
       title: "No projects on \(syncService.hostName ?? "this computer")",
-      message: "Add a project to start vibecoding from your phone.",
+      message: "Add a project to start working from your phone.",
       centered: true
     )
   }

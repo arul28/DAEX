@@ -338,6 +338,9 @@ struct HubInlineComposer: View {
   var body: some View {
     destinationObservers(selectionObservers(composerChrome))
     .cloudComputerMenuSheet(isPresented: $cloudComputerMenuOpen, choice: cloudPick.choice)
+    .onChange(of: expanded) { _, isOpen in
+      if isOpen { composerFocused = true }
+    }
     .workCloudFreeModelsAsk($cloudFreeModelsAsk)
     .sheet(isPresented: $addProjectPresented) {
       RemoteProjectAddSheet().environmentObject(syncService)
@@ -660,9 +663,9 @@ struct HubInlineComposer: View {
   private var laneTag: some View {
     if isAutoCreateLane {
       HStack(spacing: 4) {
-        Image(systemName: "sparkles")
+        Image(systemName: "arrow.triangle.branch")
           .font(.system(size: 10, weight: .semibold))
-        Text("New lane")
+        Text(lanesForPickedProject.isEmpty ? "New lane · own branch" : "New lane")
           .font(.system(size: 12.5, weight: .medium))
           .lineLimit(1)
       }
@@ -1081,7 +1084,7 @@ struct HubInlineComposer: View {
             set: { composerFocused = $0 }
           ),
           measuredHeight: $composerTextHeight,
-          placeholder: "Type to vibecode…",
+          placeholder: pickedProject.map { "Ask anything about \($0.displayName)…" } ?? "Ask anything…",
           acceptsPastedImages: attachmentsAvailable,
           onPasteImages: { images in
             workChatInputPasteImages(images, into: $attachments)
@@ -1389,8 +1392,8 @@ struct HubInlineComposer: View {
   /// account project's id.
   var pickedAccountCloud: Bool { pickedMachineKey == ADECloudMachine.id }
 
-  /// A new DAEX Cloud lane: the computer joins the destination pill.
-  private var joinsCloudComputer: Bool { pickedAccountCloud && isAutoCreateLane }
+  /// A new DAEX Cloud lane: the computer joins the destination pill once OS/size choices are shown.
+  private var joinsCloudComputer: Bool { cloudPick.choice != nil }
 
   /// What DAEX Cloud's pick means for this start (`NewChatCloudPick`).
   var cloudPick: NewChatCloudPick {

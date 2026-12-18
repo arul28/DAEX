@@ -110,7 +110,7 @@ export function GetStartedCard({
   const { github, projects, githubDone, projectDone, chatDone } = state;
   const repos = useAccountGithubRepositories(githubDone && !projectDone);
   const [addingRepo, setAddingRepo] = useState<string | null>(null);
-  const recentRepos = useMemo(() => repos.repositories.slice(0, 3), [repos.repositories]);
+  const recentRepos = useMemo(() => repos.repositories.slice(0, 5), [repos.repositories]);
   const connecting = github.connecting;
 
   const addRepo = async (repo: { fullName: string; htmlUrl: string | null; owner: string; name: string }) => {

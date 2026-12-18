@@ -1590,14 +1590,17 @@ every row of the account.
 ## GitHub App sign-in
 
 The account holds one ADE GitHub App sign-in (`src/githubApp`, tables in
-migration 0029, shapes in `src/githubApp/contract.ts`). This Worker keeps the
-refresh token sealed and renews the access token. Clients get the access
-token only. The refresh token and the client secret never leave the Worker.
+migration 0029 + 1-step account auth columns in migration 0128, shapes in
+`src/githubApp/contract.ts`). This Worker keeps the refresh token sealed and
+renews the access token. Clients get the access token only. The refresh token
+and the client secret never leave the Worker.
 
 | Route | Who calls it | What it does |
 | --- | --- | --- |
 | `POST /github/app/sign-in` | desktop, CLI, web, phone | Starts a connect and returns the GitHub URL and its `connectMode` (below). 10 per account per 10 minutes. |
-| `GET /github/app/callback` | the browser, from GitHub | Spends the state (once, 60 minutes), exchanges the code, then asks the person to confirm (`POST`, 10 minutes), unless the GitHub user is the one Clerk verified for the account (below). Desktop and CLI get a page; the phone gets `ade://github/connected?signIn&status[&setup]`; the web gets its `returnTo` with `githubSignIn`, `status` and `setup`. |
+| `POST /github/app/auth/start` | web, phone (unauthenticated) | Starts 1-step "Continue with GitHub" (`src/githubApp/accountAuthRoutes.ts`): creates a `flow_kind = 'account_auth'` row, returns `authorizeUrl` (`install` or `authorize` mode) + `redeemSecret`. Requires a trusted web `returnTo` or iOS scheme; IP rate-limited. |
+| `POST /github/app/auth/redeem` | web, phone (unauthenticated) | Atomically claims a confirmed `account_auth` row matching both `redeemSecret` and the callback's one-time `callbackCode`, resolves/creates the Clerk account (`src/githubApp/clerkAccountAuth.ts`, blocking 2FA bypass and locked accounts), mints a single-use Clerk sign-in ticket, saves the `github_app_grants` row, and returns the ticket. IP rate-limited. |
+| `GET /github/app/callback` | the browser, from GitHub | Spends the state (once, 60 minutes), exchanges the code. For `connect`, asks the person to confirm (`POST`, 10 minutes) unless the GitHub user is Clerk-verified for the account. For `account_auth`, seals the GitHub tokens under `status = 'confirming'` (cleaned up by cron if abandoned) and redirects ONLY to the verified client target with a one-time `code` (`callbackCode`). Desktop and CLI get a page; the phone gets `ade://github/connected?...` or `ade://github/auth?...`; the web gets its `returnTo` with `githubSignIn`/`githubAuth`, `status`, `setup`, and (for `account_auth`) `code`. |
 | `GET /github/app/sign-in/:id` | the client that started it | `pending`, `done`, `failed` or `expired`, with `setupAction` and `connectMode`. Another account gets 404. |
 | `POST /github/app/token` | every signed-in client | The access token and `useForSec`. Renews it when due. 120 per account per hour. |
 | `GET /github/app/status` | every signed-in client | Connected or not, the state, and the GitHub login. No token. |

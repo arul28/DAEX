@@ -110,6 +110,21 @@ enum ADEAnalyticsFeature: String, CaseIterable {
   /// ended: action `canary_fleet_update`, outcome from
   /// `ADEAnalyticsCanaryFleetOutcome` (the desktop's words).
   case updates
+  /// First-run onboarding and iOS ATT recovery funnel actions on the phone.
+  case onboarding
+}
+
+/// Closed actions & outcomes for `feature: onboarding` on iOS (`ade_mobile_feature_used`).
+enum ADEAnalyticsOnboardingAction: String, CaseIterable {
+  case startCardRepoTapped = "start_card_repo_tapped"
+  case freeModelsTrackingRecovery = "free_models_tracking_recovery"
+}
+
+enum ADEAnalyticsTrackingRecoveryOutcome: String, CaseIterable {
+  case shown
+  case opencodeZen = "opencode_zen"
+  case ownPlan = "own_plan"
+  case settings
 }
 
 /// How a canary-first "Update all" ended. Never a machine, a version or the reason.
@@ -1211,6 +1226,15 @@ final class ProductAnalytics {
       .featureUsed,
       properties: properties,
       foregroundDeduplicationKey: "feature:\(deduplicationKey)"
+    )
+  }
+
+  /// First-run Start Card and iOS ATT recovery funnel (`feature: onboarding`).
+  func captureOnboardingAction(_ action: ADEAnalyticsOnboardingAction, outcome: String) {
+    capture(
+      .featureUsed,
+      properties: ["feature": ADEAnalyticsFeature.onboarding.rawValue, "action": action.rawValue, "outcome": outcome],
+      foregroundDeduplicationKey: "onboarding:\(action.rawValue):\(outcome)"
     )
   }
 

@@ -1005,7 +1005,7 @@ final class ADEImageCache {
 // MARK: - Feedback
 
 /// A small, bounded glow behind the glyph, with a brighter arc facing the light.
-private struct ADEStateMedallion: View {
+struct ADEStateMedallion: View {
   let tint: Color
   let diameter: CGFloat
   var symbol: String? = nil

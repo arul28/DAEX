@@ -119,37 +119,53 @@ function LanePicker({ value, cloud, lanes, lanesLoading, lanesFailed, onRetryLan
   onChange: (value: HomeLaneChoice) => void;
 }) {
   const [open, setOpen] = useState(false);
-  const options: Array<{ value: HomeLaneChoice; label: string; detail: string | null; icon: typeof GitFork; color?: string | null; disabled?: boolean }> = [
+  const baseOptions: Array<{ value: HomeLaneChoice; label: string; detail: string | null; icon: typeof GitFork; color?: string | null }> = [
     { value: "new-lane", label: "New lane", detail: "New branch and worktree", icon: GitFork },
-    {
-      value: "primary",
-      label: PRIMARY_LANE_DISPLAY_NAME,
-      detail: cloud ? `Each ${BRAND.CLOUD_NAME} chat starts its own lane` : "The project's current checkout",
-      icon: GitBranch,
-      disabled: cloud,
-    },
-    ...lanes.map((lane) => {
-      const branch = lane.branchRef.replace(/^refs\/heads\//, "");
-      const name = laneDisplayName(lane);
-      const value: HomeLaneChoice = { laneId: lane.id };
-      return {
-        value,
-        label: name,
-        // The branch, when the lane's name does not already say it.
-        detail: branch && branch !== name ? branch : null,
-        icon: GitBranch,
-        color: lane.color,
-      };
-    }),
+    // On DAEX Cloud every chat runs in its own lane; hide Primary there.
+    ...(cloud
+      ? []
+      : [{
+          value: "primary" as HomeLaneChoice,
+          label: PRIMARY_LANE_DISPLAY_NAME,
+          detail: "The project's current checkout",
+          icon: GitBranch,
+        }]),
   ];
+  const laneOptions: typeof baseOptions = lanes.map((lane) => {
+    const branch = lane.branchRef.replace(/^refs\/heads\//, "");
+    const name = laneDisplayName(lane);
+    const value: HomeLaneChoice = { laneId: lane.id };
+    return {
+      value,
+      label: name,
+      // The branch, when the lane's name does not already say it.
+      detail: branch && branch !== name ? branch : null,
+      icon: GitBranch,
+      color: lane.color,
+    };
+  });
+  const options = [...baseOptions, ...laneOptions];
   const selectedKey = laneChoiceKey(value);
   const current = options.find((option) => laneChoiceKey(option.value) === selectedKey) ?? options[0];
   const Icon = current.icon;
+  // Progressive disclosure: on Cloud with no existing lanes, there is only one
+  // valid choice ("New lane"). Show a calm self-explanatory chip instead of a
+  // single-option dropdown.
+  if (cloud && lanes.length === 0 && !lanesLoading && !lanesFailed) {
+    return (
+      <span
+        className="inline-flex h-7 items-center gap-1.5 rounded-md px-2 font-sans text-[11.5px] font-medium text-muted-fg"
+        title="Each lane gets its own git branch and workspace"
+      >
+        <GitFork size={13} aria-hidden className="shrink-0 opacity-75" />
+        <span className="truncate">New lane · own branch</span>
+      </span>
+    );
+  }
   const row = (option: (typeof options)[number]) => (
     <DropdownMenu.Item
       key={laneChoiceKey(option.value)}
-      disabled={option.disabled}
-      className={cn(MENU_ITEM_CLASS, "text-[12px] outline-none data-[disabled]:opacity-45")}
+      className={cn(MENU_ITEM_CLASS, "text-[12px] outline-none")}
       onSelect={() => onChange(option.value)}
     >
       {option.color ? (
@@ -183,7 +199,7 @@ function LanePicker({ value, cloud, lanes, lanesLoading, lanesFailed, onRetryLan
           className={cn(POPOVER_SURFACE_CLASS, "flex w-[260px] flex-col overflow-hidden p-1 font-sans")}
           style={{ zIndex: Z_LAYERS.popover, maxHeight: "min(380px, var(--radix-dropdown-menu-content-available-height))" }}
         >
-          {options.slice(0, 2).map(row)}
+          {baseOptions.map(row)}
           {lanesLoading ? (
             <>
               <DropdownMenu.Separator className="my-1 h-px shrink-0 bg-fg/[0.07]" />
@@ -203,12 +219,12 @@ function LanePicker({ value, cloud, lanes, lanesLoading, lanesFailed, onRetryLan
                 <span className="shrink-0 text-[11px] text-fg/80">Try again</span>
               </DropdownMenu.Item>
             </>
-          ) : lanes.length > 0 ? (
+          ) : laneOptions.length > 0 ? (
             <>
               <DropdownMenu.Separator className="my-1 h-px shrink-0 bg-fg/[0.07]" />
               <DropdownMenu.Label className={MENU_LABEL_CLASS}>Lanes</DropdownMenu.Label>
               <div className={cn(MENU_SCROLL_CLASS, "min-h-0 flex-1 overflow-y-auto")}>
-                {options.slice(2).map(row)}
+                {laneOptions.map(row)}
               </div>
             </>
           ) : null}
@@ -929,37 +945,44 @@ export default function HomeComposer({
             onClosed={() => setFocusRequest((current) => current + 1)}
           />
           {selected && (personal || pick || syntheticCloudChosen) ? (
-            <DraftMachinePicker
-              machines={machineOptions}
-              selectedMachineId={selectedMachineOptionId}
-              onChange={(key) => {
-                if (personal || key === HOME_PERSONAL_OPTION_ID) return;
-                setMachine({ project: selected.id, key });
-                // Lanes belong to one computer's copy.
-                if (typeof laneChoice === "object") setLaneChoice("new-lane");
-              }}
-              disabled={locked}
-              side="bottom"
-              menuLabel="Run on"
-              showWhenSingle
-            />
-          ) : null}
-          {selected && !personal && (pick || syntheticCloudChosen) ? (
-            <>
-              <LanePicker
-                value={laneControlValue}
-                cloud={isCloudTarget}
-                lanes={destinationLanes}
-                lanesLoading={destinationLanesLoading}
-                lanesFailed={destinationLanesFailed}
-                onRetryLanes={() => {
-                  setLanesEntry(null);
-                  setLaneReadAttempt((attempt) => attempt + 1);
+            machineOptions.length <= 1 && isCloudTarget ? (
+              <span
+                className="inline-flex h-7 items-center gap-1.5 rounded-md px-2 font-sans text-[11.5px] font-medium text-muted-fg"
+                title={`${BRAND.CLOUD_NAME} spins up a fresh cloud computer for your chat`}
+              >
+                <span className="truncate">{BRAND.CLOUD_NAME}</span>
+              </span>
+            ) : (
+              <DraftMachinePicker
+                machines={machineOptions}
+                selectedMachineId={selectedMachineOptionId}
+                onChange={(key) => {
+                  if (personal || key === HOME_PERSONAL_OPTION_ID) return;
+                  setMachine({ project: selected.id, key });
+                  // Lanes belong to one computer's copy.
+                  if (typeof laneChoice === "object") setLaneChoice("new-lane");
                 }}
                 disabled={locked}
-                onChange={setLaneChoice}
+                side="bottom"
+                menuLabel="Run on"
+                showWhenSingle={false}
               />
-            </>
+            )
+          ) : null}
+          {selected && !personal && (pick || syntheticCloudChosen) ? (
+            <LanePicker
+              value={laneControlValue}
+              cloud={isCloudTarget}
+              lanes={destinationLanes}
+              lanesLoading={destinationLanesLoading}
+              lanesFailed={destinationLanesFailed}
+              onRetryLanes={() => {
+                setLanesEntry(null);
+                setLaneReadAttempt((attempt) => attempt + 1);
+              }}
+              disabled={locked}
+              onChange={setLaneChoice}
+            />
           ) : null}
           {selected && !personal && !isCloudTarget && pick && onShelfAction ? (
             <div className="ml-auto flex shrink-0 items-center gap-1">

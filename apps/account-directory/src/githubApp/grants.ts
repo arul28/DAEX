@@ -631,9 +631,14 @@ async function dropAbandonedConfirm(
     return "unreadable";
   }
   // A confirm whose grant was saved but whose last write (marking it done)
-  // failed: the account uses this token, so it is not deleted.
+  // failed: the account uses this token, so it is not deleted. Also check by
+  // `access_token_sha256` directly so an `account_auth` row (whose `user_id` is
+  // still `anon:gs_*` until the final done write) never revokes a newly saved grant.
+  const tokenSha = await sha256Hex(tokens.accessToken);
   const grant = await loadGrant(rt.db, row.user_id);
-  if (grant && grant.access_token_sha256 === await sha256Hex(tokens.accessToken)) {
+  const savedByToken = grant?.access_token_sha256 === tokenSha
+    || Boolean(await rt.db.prepare("select 1 from github_app_grants where access_token_sha256 = ? limit 1").bind(tokenSha).first());
+  if (savedByToken) {
     await clearTokens("done");
     return "kept";
   }
