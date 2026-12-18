@@ -15,6 +15,7 @@ import { forgetReadyAd, getReadyAd, prefetchTurnAd, rememberReadyAd, sponsoredSu
 import { SPONSORED_TURN_FRESH_MS, lastFinishedTurn, runningTurnMessages, sentMessageText, sentTurn, sponsoredDevice, turnStartedAt } from "./sponsoredTurn";
 import { evictOldest, hiddenSponsoredKeys, whyContextFor } from "./sponsoredView";
 import { useDocumentVisible, useSponsoredViewer } from "./useSponsoredViewer";
+import { captureCloudAds } from "../../../lib/cloudAdsAnalytics";
 import "./sponsored.css";
 
 export { turnOnSponsoredCards };
@@ -760,7 +761,12 @@ function SponsoredReplySlotOn({
 
   // The notice, shown: saved once (so cards and free Small follow on every machine), and kept on this reply.
   useEffect(() => {
-    if (!holds || showing !== "consent" || !told || !turnKey) return;
+    if (!holds || showing !== "consent" || !turnKey) return;
+    // Counted by the card on screen: Pricing v3's card is a notice only where ads start on, else the
+    // question; the old card is the notice while it shows (it stays after the account saves it).
+    const noticeCard = pricingV3 ? adsNotice?.view.startsOn === true : noticeShowing;
+    captureCloudAds(noticeCard ? { action: "ads_notice_shown", outcome: "starts_on" } : { action: "ads_question_shown", outcome: "ask_first" });
+    if (!told) return;
     if (!noticeTurns.has(turnKey)) {
       noticeTurns.set(turnKey, false);
       evictOldest(noticeTurns, ANSWER_CACHE_LIMIT);
@@ -768,7 +774,7 @@ function SponsoredReplySlotOn({
     }
     // Pricing v3 saves only the person's answer (`noticeSeen`), never the showing.
     if (!pricingV3) noteSponsoredNoticeShown();
-  }, [holds, showing, told, turnKey, pricingV3]);
+  }, [holds, showing, told, turnKey, pricingV3, adsNotice?.view.startsOn, noticeShowing]);
   const dismissNotice = () => {
     if (!turnKey) return;
     noticeTurns.set(turnKey, true);

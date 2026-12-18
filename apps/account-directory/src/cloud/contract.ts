@@ -234,6 +234,8 @@ export const CLOUD_PATHS = {
   referralsRedeem: "/cloud/referrals/redeem",
   /** `POST CloudSurveyRewardRequest`: claims earned DAEX Cloud hours for a genuine in-app survey response. */
   surveysReward: "/cloud/surveys/reward",
+  /** `POST`, no body: a computer signed in to the account finished its first agent turn. Always 204 (`gravityAdvertiser.ts`). */
+  firstAgentRun: "/cloud/first-agent-run",
   /** The server launcher (`launches.ts`): a lane on a new computer for a caller with no computer. */
   launches: "/cloud/launches",
   /** A computer moved to the other kind by the server (`moves.ts`): `GET` the list, `GET`/`DELETE` `/:move`. Started with `POST /cloud/instances/:id/move`. */

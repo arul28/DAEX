@@ -13,6 +13,7 @@ import { createAccountNamespace } from "../adapter/account";
 import {
   captureWebClientOpened,
   captureWebPreConnectStep,
+  webGravityAttribution,
   webSignupAnonId,
   webSignupAttribution,
   webSignupEntry,
@@ -70,6 +71,7 @@ function webClerkSignInSetup(accountClient: BrowserAccountClient, resumeOAuth: b
       entry: webSignupEntry(),
       attribution: webSignupAttribution(),
       anonId: webSignupAnonId(),
+      gravity: webGravityAttribution,
     },
     finish: async (decorate) => {
       await accountClient.startSignIn({ clerkSessionReady: true, decorateAuthorizeUrl: decorate });
@@ -188,6 +190,7 @@ export function WebClientBoot() {
                       entry: webSignupEntry(),
                       attribution: webSignupAttribution(),
                       anonId: webSignupAnonId(),
+                      gravity: webGravityAttribution,
                     },
                   }
                 : {}),

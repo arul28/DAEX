@@ -112,6 +112,12 @@ export type CloudEnv = CallerTokenEnv & CloudEmailEnv & {
   STRIPE_PORTAL_CONFIG_ID?: string;
   /** A clean https origin on this Worker for Stripe's return pages (`https://account.ade-app.dev`). Unset: the request's own origin. */
   BILLING_RETURN_ORIGIN?: string;
+  /** Secret. DAEX's Gravity advertiser key: conversions to Gravity's Conversions API (`gravityAdvertiser.ts`). */
+  GRAVITY_ADVERTISER_API_KEY?: string;
+  /** `on` sends Gravity conversions (`gravityAdvertiser.ts`); anything else sends nothing. */
+  GRAVITY_ADVERTISER?: string;
+  /** Gravity Events Manager's CAPI test code: conversions go as tests while it is set. */
+  GRAVITY_ADVERTISER_TEST_CODE?: string;
   /** Server-side product analytics (`analytics.ts`); unset sends nothing. */
   POSTHOG_PROJECT_TOKEN?: string;
   POSTHOG_HOST?: string;

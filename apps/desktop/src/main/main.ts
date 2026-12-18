@@ -189,6 +189,7 @@ import {
   captureClaudePluginsIgnoredAnalytics,
   captureSessionMetadataRegeneratedAnalytics,
 } from "./services/analytics/agentTurnProductAnalytics";
+import { createFirstAgentRunReporter } from "./services/account/firstAgentRunReport";
 import { reportCtoMessageReaction, reportScoutAsk } from "./services/analytics/ctoHomeProductAnalytics";
 import { captureChatAccountSwitchedAnalytics, captureFallbackChainAnalytics, captureFeatureUsedAnalytics, capturePendingInputDismissedAnalytics, captureSessionImportAnalytics, captureTurnResumedAnalytics, captureTurnRecoveryAnalytics } from "./services/analytics/featureProductAnalytics";
 import { initPerfRunFromEnv } from "./services/perf/perfLog";
@@ -3471,6 +3472,13 @@ app.whenReady().then(async () => {
   setSentryUserResolver(() => productAnalyticsService.getDistinctId());
   setSentryEventMirror(createExceptionAnalyticsMirror({ analytics: productAnalyticsService, surface: "desktop" }));
   connectCuaAnalytics(productAnalyticsService, "desktop");
+  // A Gravity ad that brought the account is credited with its first agent run (`firstAgentRunReport.ts`).
+  const reportFirstAgentRun = createFirstAgentRunReporter({
+    analyticsEnabled: () => productAnalyticsService.getStatus().enabled,
+    account: () => getSharedAccountAuthService({ secretsDir: machineAdeLayout.secretsDir }),
+    baseUrl: () => getSharedAccountDirectoryBaseUrl({ secretsDir: machineAdeLayout.secretsDir }),
+    logger: getMachineMainLogger(),
+  });
   if (bootHandle) {
     flushLayerBootTelemetry({
       events: bootHandle.drainBootEvents(),
@@ -7114,6 +7122,7 @@ app.whenReady().then(async () => {
           projectId,
           event,
         });
+        reportFirstAgentRun(event);
       },
       requestSessionAttention: (request) =>
         requestSessionAttentionForRuntime(buildAdeActionRuntimeForAutomations(), request),

@@ -1,6 +1,7 @@
 /**
- * Cloudflare Pages worker for the web client's hashed files and its analytics
- * path. `_routes.json` sends it `/assets/*` and `/_t/*` only; every other path
+ * Cloudflare Pages worker for the web client's hashed files, its analytics
+ * path and `/_r` (below). `_routes.json` sends it `/assets/*`, `/_t/*` and
+ * `/_r` only; every other path
  * stays static, with `_headers` and the SPA fallback in `_redirects`.
  *
  * A deploy removes the old build's chunks. Without this worker, the SPA
@@ -172,10 +173,27 @@ async function analyticsResponse(request, url) {
   }
 }
 
+/**
+ * `/_r`: whether a sign-up from this visitor may be reported to Gravity even
+ * without an ad click, which DAEX does only in the US and Canada
+ * (`webGravityMeasure` in preConnectAnalytics.ts). Answers only that one
+ * boolean, from Cloudflare's own country for the request; never the country.
+ */
+const GRAVITY_MEASURE_COUNTRIES = new Set(["US", "CA"]);
+
+function regionResponse(request) {
+  const country = typeof request.cf?.country === "string" ? request.cf.country.toUpperCase() : "";
+  return new Response(JSON.stringify({ gravityMeasure: GRAVITY_MEASURE_COUNTRIES.has(country) }), {
+    status: 200,
+    headers: { "Cache-Control": "private, no-store", "Content-Type": "application/json", "X-Content-Type-Options": "nosniff" },
+  });
+}
+
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
     if (url.pathname.startsWith("/_t/")) return analyticsResponse(request, url);
+    if (url.pathname === "/_r") return regionResponse(request);
     const response = await env.ASSETS.fetch(request);
     try {
       return assetResponse(response);

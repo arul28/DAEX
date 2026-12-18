@@ -11,6 +11,7 @@ import {
 } from "./clerkFrontendApi";
 import { runClerkCaptcha, signUpNeedsCaptcha } from "./clerkCaptcha";
 import { captureError } from "../../../shared/sentry/capture";
+import { forgetWebGravityAttribution, webGravityMeasure } from "../preConnectAnalytics";
 import { IN_APP_BROWSER_GOOGLE_HINT, isEmbeddedInAppBrowser } from "./inAppBrowser";
 import { sendXSignupConversion } from "./xSignupConversion";
 import {
@@ -67,6 +68,11 @@ export type ClerkSignInSetup = {
     attribution?: Record<string, string> | null;
     /** Random anonymous PostHog id carried from `daex.dev` / `app.daex.dev` (`webSignupAnonId`). */
     anonId?: string | null;
+    /**
+     * The kept Gravity ad click (`?daex_gr=` form, `webGravityAttribution`), read when the sign-up is sent, so an
+     * opt-out or a used click since the page opened counts; the account server checks it again.
+     */
+    gravity?: () => string | null;
   };
 };
 
@@ -219,9 +225,14 @@ function emailCodeFactor(signIn: ClerkSignIn): string | null {
     ?.emailAddressId ?? null;
 }
 
-/** The sign-up's `unsafe_metadata` param (a JSON string, as clerk-js sends it), or nothing. */
+/**
+ * The sign-up's `unsafe_metadata` param (a JSON string, as clerk-js sends it),
+ * or nothing. `daex_gm: "1"` lets the account server report the sign-up to
+ * Gravity without an ad click (`webGravityMeasure`).
+ */
 function signupMetadataParam(origin: ClerkSignInSetup["signupOrigin"], promoCode: string | null): { unsafe_metadata?: string } {
   if (!origin) return {};
+  const gravity = origin.gravity?.() ?? null;
   return {
     unsafe_metadata: JSON.stringify({
       daex_signup_surface: origin.surface,
@@ -234,6 +245,9 @@ function signupMetadataParam(origin: ClerkSignInSetup["signupOrigin"], promoCode
       ...(origin.attribution?.utm_medium ? { daex_signup_utm_medium: origin.attribution.utm_medium } : {}),
       ...(origin.attribution?.utm_campaign ? { daex_signup_utm_campaign: origin.attribution.utm_campaign } : {}),
       ...(origin.anonId ? { daex_signup_anon_id: origin.anonId } : {}),
+      ...(gravity ? { daex_gr: gravity } : {}),
+      // Read at submit, after this session's region lookup has answered.
+      ...(webGravityMeasure() ? { daex_gm: "1" } : {}),
     }),
   };
 }
@@ -294,6 +308,8 @@ export function useClerkSignIn(setup: ClerkSignInSetup) {
     setStep({ kind: "finishing", message: "Signing you in…" });
     try {
       if (sessionId) await api.touchSession(sessionId);
+      // The kept ad click served this sign-up, or this person already had an account: it is not used again.
+      forgetWebGravityAttribution();
       await setupRef.current.finish((url) => api.decorateNavigationUrl(url));
     } catch (cause) {
       finishedRef.current = false;

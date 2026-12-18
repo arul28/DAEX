@@ -81,16 +81,13 @@ jobs:
         id: filter
         with:
           filters: |
+            # The site and its worker import shared code from both apps (plans, plan cards, promo codes,
+            # the free-model list, Gravity attribution, legal links, …) and those import further files,
+            # so any change there redeploys it rather than leave a stale copy live.
             website:
               - "apps/web/**"
-              - "apps/account-directory/src/cloud/plans.ts"
-              - "apps/account-directory/src/cloud/contract.ts"
-              - "apps/account-directory/src/cloud/inviteCode.ts"
-              - "apps/account-directory/src/cloud/billingPaths.ts"
-              - "apps/account-directory/src/cloud/pricingHeader.ts"
-              - "apps/account-directory/src/cloud/errorCodes.ts"
-              - "apps/desktop/src/shared/brandNames.ts"
-              - "apps/desktop/src/shared/brand.ts"
+              - "apps/account-directory/src/**"
+              - "apps/desktop/src/shared/**"
               - "package-lock.json"
             webclient:
               - "apps/desktop/src/renderer/**"

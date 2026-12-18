@@ -10,6 +10,7 @@ import {
 } from "./contract";
 import type { CloudWaitUntil } from "./analytics";
 import type { GravityAsk, GravityEnv } from "./gravity";
+import { gravityUserTags } from "./gravityAd";
 import { json, knowsPricingV3, shortString } from "./http";
 import { readCloudSettings, type CloudSettings } from "./settings";
 import { readConsent, requestNetwork, sponsoredRequester, yesHolds, type ConsentRow, type SponsoredRequester } from "./sponsoredConsent";
@@ -188,6 +189,8 @@ async function serveBackgroundCard(
     live: switches.live,
     freeModel: false,
     usage: null,
+    tags: gravityUserTags(account, deps.surfaceOf(body.surface, device), false),
+    country: who.country,
     kind: "card",
   };
   const answer = await deps.askGravity(env, request, cardAsk, now, waitUntil) ?? { ad: null, reason: "unavailable" as const };

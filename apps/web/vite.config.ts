@@ -55,8 +55,8 @@ export default defineConfig(({ mode }) => {
       allowedHosts: [".trycloudflare.com"],
       // The pricing facts come from the account directory's plan files
       // (`src/lib/cloudPricing.ts`), and the product names from the desktop
-      // app's brand file and plan cards, all outside this app's folder.
-      fs: { allow: [searchForWorkspaceRoot(process.cwd()), "../account-directory/src/cloud", "../desktop/src/shared/brand.ts", "../desktop/src/shared/planCards"] },
+      // app's brand file, Gravity attribution names and plan cards, all outside this app's folder.
+      fs: { allow: [searchForWorkspaceRoot(process.cwd()), "../account-directory/src/cloud", "../desktop/src/shared/brand.ts", "../desktop/src/shared/gravityAttribution.ts", "../desktop/src/shared/planCards"] },
     },
     // The plan cards live in the desktop app's folder: their React is this app's, the only one its build installs.
     resolve: { dedupe: ["react", "react-dom"] },

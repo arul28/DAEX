@@ -48622,6 +48622,8 @@ async function runAccountLogin(
     }
     process.stderr.write(
       `\nSign in or create your ${BRAND.NAME} account in your browser. If it did not open, visit:\n  ${authorizeUrl}\n` +
+      // The daex.dev hop is a nicety for ad measurement; DAEX Web's own sign-in works without it.
+      (startedUrl && startedUrl !== authorizeUrl ? `If that page does not load, use:\n  ${withWebSignInSurface(startedUrl, "cli")}\n` : "") +
       (otherDevice ? `\n${deviceSignInInstructions("Or, to sign in on another device", otherDevice)}` : "") +
       "\nWaiting for sign-in…\n",
     );

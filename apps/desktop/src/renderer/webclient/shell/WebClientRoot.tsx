@@ -73,6 +73,7 @@ import {
   captureWebPreConnectStep,
   identifyWebClientAccount,
   resetWebClientAnalyticsIdentity,
+  webGravityAttribution,
   webSignupAnonId,
   webSignupAttribution,
   webSignupEntry,
@@ -193,6 +194,7 @@ function webClerkSignInSetup(accountClient: BrowserAccountClient, resumeOAuth: b
       entry: webSignupEntry(),
       attribution: webSignupAttribution(),
       anonId: webSignupAnonId(),
+      gravity: webGravityAttribution,
     },
     finish: async (decorate) => {
       await accountClient.startSignIn({ clerkSessionReady: true, decorateAuthorizeUrl: decorate });
@@ -882,7 +884,7 @@ export function WebClientRoot({
                 oauthReturnUrl: `${window.location.origin}${WEB_CLIENT_SIGN_IN_RETURN_PATH}?continue=${encodeURIComponent(handoff.continueUrl)}${handoffSurface ? `&surface=${handoffSurface}` : ""}${handoffPromo ? `&invite=${handoffPromo}` : ""}`,
                 resumeOAuth: path === WEB_CLIENT_SIGN_IN_RETURN_PATH,
                 landingUrl: handoffLandingUrl,
-                ...(handoffSurface ? { signupOrigin: { surface: handoffSurface, promoCode: () => handoffPromo, source: webSignupSource(), entry: webSignupEntry(), attribution: webSignupAttribution(), anonId: webSignupAnonId() } } : {}),
+                ...(handoffSurface ? { signupOrigin: { surface: handoffSurface, promoCode: () => handoffPromo, source: webSignupSource(), entry: webSignupEntry(), attribution: webSignupAttribution(), anonId: webSignupAnonId(), gravity: webGravityAttribution } } : {}),
                 finish: (decorate) => {
                   window.location.assign(decorate(handoff.continueUrl));
                 },
