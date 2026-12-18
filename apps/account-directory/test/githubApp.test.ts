@@ -691,7 +691,7 @@ describe("GitHub App sign-in", () => {
       // Cross-account repo-only grant must NEVER allow that GitHub account to sign into the victim's DAEX account.
       db.raw.prepare(`
         insert into github_app_grants (user_id, github_user_id, github_login, access_token_sealed, access_token_sha256, access_expires_at, refresh_token_sealed, refresh_expires_at, state, generation, origin, created_at, updated_at)
-        values ('user_victim', 42, 'octo', 's', '0000000000000000000000000000000000000000000000000000000000000000', 1, 's', 1, 'active', 1, 'web_flow', 1, 9999999999999)
+        values ('user_victim', 4242, 'octo', 's', '0000000000000000000000000000000000000000000000000000000000000000', 1, 's', 1, 'active', 1, 'web_flow', 1, 9999999999999)
       `).run();
       github.setClerkUser({
         id: "user_victim",
