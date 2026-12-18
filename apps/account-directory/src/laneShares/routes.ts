@@ -206,7 +206,7 @@ async function routeRequest(request: Request, env: LaneShareEnv, route: Route | 
   const now = Date.now();
   switch (route.kind) {
     case "invite":
-      return handleInvite(request, env, userId, now);
+      return handleInvite(request, env, userId, now, options);
     case "given":
       return handleGiven(env, userId, now);
     case "received":

@@ -133,7 +133,18 @@ export function laneShareQuickEnds(now: number): LaneShareQuickEnd[] {
 const dateTime = new Intl.DateTimeFormat(undefined, { timeZone: "UTC", month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
 
 export function formatLaneShareEnd(endsAt: number | null): string {
-  return endsAt == null ? "No end date" : `Ends ${dateTime.format(wallClockAsUtc(new Date(endsAt)))}`;
+  return endsAt == null ? "No end" : `Ends ${dateTime.format(wallClockAsUtc(new Date(endsAt)))}`;
+}
+
+/** Compact relative time ("just now", "6m ago", "2h ago", "3d ago") so narrow rows never clip. */
+export function formatLaneShareAgo(ms: number, now: number): string {
+  const minutes = Math.max(0, Math.round((now - ms) / 60_000));
+  if (minutes < 1) return "just now";
+  if (minutes < 60) return `${minutes}m ago`;
+  const hours = Math.round(minutes / 60);
+  if (hours < 24) return `${hours}h ago`;
+  const days = Math.round(hours / 24);
+  return `${days}d ago`;
 }
 
 /** "12 of 50 today", "12 of 200", "12 messages", or null when nothing was counted here. */

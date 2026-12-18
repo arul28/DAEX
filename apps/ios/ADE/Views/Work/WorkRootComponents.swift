@@ -1445,6 +1445,10 @@ struct WorkSessionListRow: View {
       } label: {
         Label("Go to lane", systemImage: "arrow.triangle.branch")
       }
+      // Share the chat's lane (the main checkout too), on its own computer.
+      if let lane, let shareTarget = SyncMenuSafePublisher.shared.service.laneShareMenuTarget(for: lane) {
+        LaneShareMenuButton(target: shareTarget)
+      }
       if let lane, let laneMenu {
         if laneMenu.restsOnCloud(lane) {
           if laneMenu.hasCloudComputer(lane) {

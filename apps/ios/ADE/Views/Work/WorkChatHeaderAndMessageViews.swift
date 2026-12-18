@@ -220,15 +220,23 @@ struct WorkChatActionsMenuItems: View {
   var onTogglePinned: () -> Void
   var onRestartAgent: (() -> Void)?
   @Environment(\.workSessionActionsMenu) private var provider
+  /// The chat's lane when the phone can share it (set by the open chat).
+  @Environment(\.laneShareMenuTarget) private var shareTarget
 
   var body: some View {
     if let provider, let session {
       WorkSessionActionsMenuContent(row: row(provider, session), includesSelect: false)
     } else {
-      if model.showsLaneActions, model.laneAvailable {
+      let goesToLane = model.showsLaneActions && model.laneAvailable
+      if goesToLane || shareTarget != nil {
         Section {
-          Button(action: onOpenLane) {
-            Label("Go to lane", systemImage: "arrow.triangle.branch")
+          if goesToLane {
+            Button(action: onOpenLane) {
+              Label("Go to lane", systemImage: "arrow.triangle.branch")
+            }
+          }
+          if let shareTarget {
+            LaneShareMenuButton(target: shareTarget)
           }
         }
       }

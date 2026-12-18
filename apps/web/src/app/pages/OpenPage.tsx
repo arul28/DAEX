@@ -439,8 +439,8 @@ function describeTarget(target: OpenTarget): { title: string; summary: string; v
       };
     case "lane-share-link":
       return {
-        title: `Open a shared lane in ${BRAND.NAME}`,
-        summary: `Someone shared a lane link with you. Open ${BRAND.NAME} to request access or join.`,
+        title: `Join a shared lane in ${BRAND.NAME}`,
+        summary: `Open in ${BRAND.NAME} to view or join this shared lane.`,
       };
     case "unknown":
       return {
@@ -544,6 +544,12 @@ function isAppleMobile(): boolean {
     || (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
 }
 
+/** Android devices, where DAEX has no Beta app. */
+function isAndroid(): boolean {
+  if (typeof navigator === "undefined") return false;
+  return /Android/i.test(navigator.userAgent);
+}
+
 function readOpenPreference(): OpenPreference | null {
   try {
     const value = window.localStorage.getItem(OPEN_PREFERENCE_KEY);
@@ -623,19 +629,19 @@ export function OpenPage() {
   const [remember, setRemember] = useState(true);
   const [appAttempt, setAppAttempt] = useState<AppAttempt>("idle");
   const [attemptCount, setAttemptCount] = useState(0);
-  // The Beta iPhone app registers `ade-beta://` (newer ones also
-  // `daex-beta://`) instead of `ade://`.
+  const appleMobile = useMemo(() => isAppleMobile(), []);
+  const android = useMemo(() => isAndroid(), []);
+  // Beta desktop and TestFlight iOS register `daex-beta://` (and `ade-beta://`); Android has no Beta app.
   const betaUrl = useMemo(
-    () => (adeUrl ? `${LINK_SCHEME}-beta:${adeUrl.slice(LINK_SCHEME.length + 1)}` : null),
-    [adeUrl],
+    () => (adeUrl && !android ? `${LINK_SCHEME}-beta:${adeUrl.slice(LINK_SCHEME.length + 1)}` : null),
+    [adeUrl, android],
   );
-  const offerBeta = useMemo(() => isAppleMobile(), []);
   const autoOpenUrl = autoOpen === "web" ? webUrl : autoOpen === "app" ? adeUrl : autoOpen === "app-beta" ? betaUrl : null;
   const counting = autoOpenUrl != null && appAttempt === "idle";
   // The computers matter only while the choices are on screen, and only on a
   // computer: on a phone "the ADE app" is the phone's own app.
   const { status: linkStatus, frame: linkStatusFrame } = useLinkStatus(
-    !counting && target.kind !== "unknown" && Boolean(adeUrl) && !offerBeta,
+    !counting && target.kind !== "unknown" && Boolean(adeUrl) && !appleMobile,
   );
 
   useDocumentTitle(title);
@@ -770,7 +776,7 @@ export function OpenPage() {
       onClick={openInBrowser}
     />
   ) : null;
-  const betaChoice = betaUrl && offerBeta ? (
+  const betaChoice = betaUrl && appleMobile ? (
     <OpenChoice
       key="beta"
       icon={<AppWindow className={CHOICE_ICON} />}
@@ -875,15 +881,27 @@ export function OpenPage() {
                 />
                 Remember my choice on this browser
               </label>
-              {appFailed || !preference ? (
-                <Link
-                  to="/"
-                  data-ade-analytics-feature={MARKETING_FEATURES.VIEW_DOWNLOAD_PAGE}
-                  className="focus-ring inline-flex items-center gap-1 rounded-sm font-medium underline-offset-4 transition-colors hover:text-fg hover:underline"
-                >
-                  <Download className="h-3.5 w-3.5" /> Get the {BRAND.NAME} app
-                </Link>
-              ) : null}
+              <div className="flex flex-wrap items-center gap-x-4 gap-y-1">
+                {betaUrl && !appleMobile && !android ? (
+                  <button
+                    type="button"
+                    data-ade-analytics-feature={MARKETING_FEATURES.OPEN_IN_DESKTOP}
+                    onClick={() => openInApp("app-beta")}
+                    className="focus-ring rounded-sm font-medium underline-offset-4 transition-colors hover:text-fg hover:underline"
+                  >
+                    Open in {BRAND.BETA_NAME}
+                  </button>
+                ) : null}
+                {appFailed || !preference ? (
+                  <Link
+                    to="/"
+                    data-ade-analytics-feature={MARKETING_FEATURES.VIEW_DOWNLOAD_PAGE}
+                    className="focus-ring inline-flex items-center gap-1 rounded-sm font-medium underline-offset-4 transition-colors hover:text-fg hover:underline"
+                  >
+                    <Download className="h-3.5 w-3.5" /> Get the {BRAND.NAME} app
+                  </Link>
+                ) : null}
+              </div>
             </div>
           </div>
         ) : null}

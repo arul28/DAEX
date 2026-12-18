@@ -876,12 +876,23 @@ function trimLaneShareGuestResult(
   }
 }
 
+function isVisibleGuestGitPathEntry(entry: unknown): boolean {
+  if (typeof entry === "string") return !laneShareIsAdeStatePath(entry);
+  if (!entry || typeof entry !== "object") return false;
+  const entryPath = rowField(entry, "path");
+  if (typeof entryPath === "string" && laneShareIsAdeStatePath(entryPath)) return false;
+  const oldPath = rowField(entry, "oldPath");
+  if (typeof oldPath === "string" && laneShareIsAdeStatePath(oldPath)) return false;
+  return true;
+}
+
 /**
  * Session lists keep only rows of the granted lane whose kind the rights see,
  * even though the gate already pinned `laneId`: a service that ignores the
- * filter must not leak. Session rows and chat summaries keep only the fields
- * a guest may read (`trimLaneShareGuestResult`). Model names are hidden later,
- * on the way out (`laneShareHideModels`).
+ * filter must not leak. Git file lists drop `.ade/` / `.daex/` entries so
+ * primary checkout state never leaks. Session rows and chat summaries keep
+ * only the fields a guest may read (`trimLaneShareGuestResult`). Model names
+ * are hidden later, on the way out (`laneShareHideModels`).
  */
 export function filterLaneShareGuestCommandResult(
   action: string,
@@ -889,6 +900,48 @@ export function filterLaneShareGuestCommandResult(
   role: LaneShareGuestRole,
   resolveSession: LaneShareSessionResolver,
 ): unknown {
+  if (action === "git.getChanges") {
+    if (!result || typeof result !== "object" || Array.isArray(result)) return { unstaged: [], staged: [] };
+    const record = result as Record<string, unknown>;
+    return {
+      ...record,
+      unstaged: Array.isArray(record.unstaged) ? record.unstaged.filter(isVisibleGuestGitPathEntry) : [],
+      staged: Array.isArray(record.staged) ? record.staged.filter(isVisibleGuestGitPathEntry) : [],
+    };
+  }
+  if (action === "git.getBranchChanges") {
+    if (!result || typeof result !== "object" || Array.isArray(result)) return result;
+    const record = result as Record<string, unknown>;
+    if (!Array.isArray(record.files)) return record;
+    const keptFiles: unknown[] = [];
+    let droppedAdditions = 0;
+    let droppedDeletions = 0;
+    for (const entry of record.files) {
+      if (isVisibleGuestGitPathEntry(entry)) {
+        keptFiles.push(entry);
+      } else {
+        const add = rowField(entry, "additions");
+        const del = rowField(entry, "deletions");
+        if (typeof add === "number" && Number.isFinite(add)) droppedAdditions += add;
+        if (typeof del === "number" && Number.isFinite(del)) droppedDeletions += del;
+      }
+    }
+    if (keptFiles.length === record.files.length) return record;
+    return {
+      ...record,
+      files: keptFiles,
+      ...(typeof record.additions === "number" ? { additions: Math.max(0, record.additions - droppedAdditions) } : {}),
+      ...(typeof record.deletions === "number" ? { deletions: Math.max(0, record.deletions - droppedDeletions) } : {}),
+    };
+  }
+  if (action === "git.listCommitFiles") {
+    if (Array.isArray(result)) return result.filter(isVisibleGuestGitPathEntry);
+    if (result && typeof result === "object" && Array.isArray((result as { files?: unknown }).files)) {
+      const record = result as Record<string, unknown> & { files: unknown[] };
+      return { ...record, files: record.files.filter(isVisibleGuestGitPathEntry) };
+    }
+    return [];
+  }
   if (action !== "work.listSessions" && action !== "chat.listSessions") {
     return trimLaneShareGuestResult(action, result, role, resolveSession);
   }

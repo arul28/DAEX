@@ -5,6 +5,7 @@ import type {
   LaneShareLinkView,
   LaneShareLinksResult,
 } from "../shared/types/laneShare";
+import { ADE_NAVIGATE_TARGET_EVENT } from "./lib/openExternal";
 
 /**
  * Lane sharing in the browser preview with `?mockLaneShare=1`: the first
@@ -37,6 +38,32 @@ function mockLaneShareLaneQuery(): string {
 
 const HOUR = 3_600_000;
 const hex = (n: number) => Array.from({ length: n }, () => Math.floor(Math.random() * 16).toString(16)).join("");
+
+/**
+ * `?mockLaneShareLink=<token>`: a moment after load, open that share link the
+ * way a `daex://lane-share-link/<token>` click inside the app does, so the
+ * preview shows the link dialog over the workspace (`lo_…` is a one-time link).
+ */
+function scheduleMockLaneShareLinkOpen(): void {
+  let token: string | null = null;
+  try {
+    token = new URLSearchParams(window.location.search).get("mockLaneShareLink");
+  } catch {
+    token = null;
+  }
+  if (!token) return;
+  const route = `/shared?link=${encodeURIComponent(token)}`;
+  // The app's listener mounts late in a cold Vite load: ask again until the dialog shows.
+  let tries = 0;
+  const timer = window.setInterval(() => {
+    tries += 1;
+    if (document.querySelector('[data-testid="lane-share-link-landing"]') || tries > 30) {
+      window.clearInterval(timer);
+      return;
+    }
+    window.dispatchEvent(new CustomEvent(ADE_NAVIGATE_TARGET_EVENT, { detail: { target: { kind: "route", route } } }));
+  }, 2_000);
+}
 
 export function createBrowserMockLaneShare(lanes: ReadonlyArray<{ id: string; name?: string; laneType?: string }>) {
   const query = mockLaneShareLaneQuery();
@@ -232,6 +259,9 @@ export function createBrowserMockLaneShare(lanes: ReadonlyArray<{ id: string; na
     acceptedAt: now - 2 * HOUR,
   };
   let upgradeAsked = false;
+  // My own asks through a share link (`/shared?link=`), so the dialog's
+  // Request sent state, Settings › Sharing and the `/shared` rail show Waiting.
+  let myJoins: LaneShareGiverRequestView[] = [];
 
   const laneShareGuest = {
     listReceived: async () => ({ shares: [received], pendingInvitesUnavailable: false }),
@@ -245,26 +275,50 @@ export function createBrowserMockLaneShare(lanes: ReadonlyArray<{ id: string; na
     leave: async (args: { grantId: string }) => ({ grantId: args.grantId, state: "left" }),
     // No ticket: the owner's computer is offline.
     connect: async () => ({ laneId: received.laneId, ticket: null, relayUrl: null }) as never,
-    openLink: async () => ({
-      kind: "knock" as const,
+    // A one-use token (`lo_…`) is a one-time link; any other is a knock link.
+    // `?mockLaneShare=collab` makes the link give Collaborate.
+    openLink: async (args: { token: string }) => ({
+      kind: args.token.startsWith("lo_") ? "once" as const : "knock" as const,
       state: "open" as const,
       isOwner: false,
-      giverLabel: "Arul",
-      projectLabel: "storefront",
+      giverLabel: "Harris Khan",
+      projectLabel: "finance",
       laneLabel,
-      preset: "suggest" as const,
-      request: null,
+      preset: mockLaneShareLaneQuery().includes("collab") ? "collaborate" as const : "suggest" as const,
+      request: myJoins[0] ?? null,
       grantId: null,
     }),
-    joinLink: async () => ({ outcome: "requested" as const, request: { ...requests[0]!, state: "pending" as const } }),
+    joinLink: async () => {
+      const asked: LaneShareGiverRequestView = {
+        ...requests[0]!,
+        id: `lr_${hex(32)}`,
+        kind: "join",
+        state: "pending",
+        laneLabel,
+        projectLabel: "finance",
+        giverLabel: "Harris Khan",
+        wantedPreset: mockLaneShareLaneQuery().includes("collab") ? "collaborate" : "suggest",
+        createdAt: Date.now(),
+      };
+      myJoins = [asked, ...myJoins];
+      return { outcome: "requested" as const, request: asked };
+    },
     knock: async () => {
       upgradeAsked = true;
       return { request: { ...requests[0]!, kind: "upgrade" as const, grantId: received.grantId, wantedPreset: "collaborate" as const } };
     },
-    myRequests: async () => (upgradeAsked ? [{ ...requests[0]!, kind: "upgrade" as const, grantId: received.grantId, wantedPreset: "collaborate" as const }] : []),
-    withdrawRequest: async () => ({ request: { ...requests[0]!, state: "withdrawn" as const } }),
+    myRequests: async () => [
+      ...myJoins,
+      ...(upgradeAsked ? [{ ...requests[0]!, kind: "upgrade" as const, grantId: received.grantId, wantedPreset: "collaborate" as const }] : []),
+    ],
+    withdrawRequest: async (args: { requestId: string }) => {
+      const mine = myJoins.find((request) => request.id === args.requestId);
+      myJoins = myJoins.filter((request) => request.id !== args.requestId);
+      return { request: { ...(mine ?? requests[0]!), state: "withdrawn" as const } };
+    },
     givenRequests: async () => requests,
     wake: async () => ({ outcome: "asked" as const, request: null, message: "Sam gets a note to wake it.", minutesLeftToday: null }),
   };
+  scheduleMockLaneShareLinkOpen();
   return { laneShare, laneShareGuest };
 }

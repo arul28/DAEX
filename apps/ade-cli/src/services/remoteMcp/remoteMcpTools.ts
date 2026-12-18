@@ -9,6 +9,7 @@ import { spawnedChatAccess } from "../../../../desktop/src/shared/permissionLadd
 import type { RemoteMcpToolResult } from "./remoteMcpForward";
 import { MAX_OUTPUT_BYTES, MAX_STDIN_BYTES, type RemoteRunResult } from "./remoteMcpRunner";
 import { ADE_DIR_NAME_PATTERN } from "../../../../desktop/src/shared/adeDirNames";
+import { LANE_SHARE_GRANT_ID_PATTERN } from "../../../../desktop/src/shared/laneShareDirectory";
 import {
   MAX_SEND_ATTACHMENTS,
   MAX_SEND_IMAGE_BYTES,
@@ -548,6 +549,59 @@ export const TYPED_TOOLS: readonly TypedTool[] = [
       if ("error" in lane) return lane;
       return { argv: ["lanes", "show", lane.value, "--json"] };
     },
+  },
+  // result: lane share list, new Watch share, or revoke outcome (plain text; full-access only)
+  {
+    name: "lane_share",
+    title: "Share a lane",
+    description: "List, start a Watch share, or revoke lane shares.",
+    write: true,
+    properties: {
+      action: { type: "string", enum: ["list", "create_watch", "revoke"] },
+      lane: LANE,
+      receiverEmail: { type: "string" },
+      grantId: { type: "string" },
+    },
+    required: ["action"],
+    build: (input) => {
+      const action = text(input, "action");
+      if (action !== "list" && action !== "create_watch" && action !== "revoke") {
+        return { error: 'Pass `action`: "list", "create_watch", or "revoke".' };
+      }
+      if (action === "list") {
+        const lane = optionalWord(input, "lane");
+        if ("error" in lane) return lane;
+        return {
+          argv: lane.value
+            ? ["lanes", "share", "--lane", lane.value, "--json"]
+            : ["actions", "run", "lane_share.list", "--json"],
+        };
+      }
+      if (action === "create_watch") {
+        const lane = word(input, "lane");
+        if ("error" in lane) return lane;
+        const email = word(input, "receiverEmail");
+        if ("error" in email) return email;
+        return { argv: ["lanes", "share", "--lane", lane.value, "--add", email.value, "--access", "watch", "--json"] };
+      }
+      const lane = optionalWord(input, "lane");
+      if ("error" in lane) return lane;
+      const grant = optionalWord(input, "grantId");
+      if ("error" in grant) return grant;
+      const email = optionalWord(input, "receiverEmail");
+      if ("error" in email) return email;
+      if (lane.value) {
+        const target = grant.value ?? email.value;
+        if (!target) return { error: "Pass `grantId` or `receiverEmail` to revoke." };
+        return { argv: ["lanes", "share", "--lane", lane.value, "--remove", target, "--json"] };
+      }
+      if (grant.value) {
+        if (!LANE_SHARE_GRANT_ID_PATTERN.test(grant.value)) return { error: "That lane share id is not valid." };
+        return { argv: ["actions", "run", "lane_share.revoke", "--arg", `grantId=${grant.value}`, "--json"] };
+      }
+      return { error: "Pass `grantId`, or `lane` and `receiverEmail` to revoke." };
+    },
+    shape: (value) => unwrap(value),
   },
   // result: the CLI's file tree
   {

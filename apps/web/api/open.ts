@@ -301,8 +301,8 @@ function describe(target: OpenTarget): { title: string; description: string } {
       };
     case "lane-share-link":
       return {
-        title: "Open a shared lane in DAEX",
-        description: "Someone shared a lane link with you. Open DAEX to request access or join.",
+        title: "Join a shared lane in DAEX",
+        description: "Open in DAEX to view or join this shared lane.",
       };
     case "settings":
       return {

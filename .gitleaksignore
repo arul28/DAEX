@@ -114,3 +114,8 @@ bf19c8eb8f9162be096bdf21b226411125c47181:apps/desktop/src/main/services/chat/age
 # A localStorage name in a constant then called GRAVITY_ATTRIBUTION_STORAGE_KEY (PR #3152), not a secret;
 # renamed in 8492b162f. Scoped to that commit so the PR commit-range scan passes.
 560f9da6dea299c664c378ea7334078db774ddef:apps/web/src/lib/gravityPixel.ts:generic-api-key:39
+
+# Swift P256.Signing.PrivateKey property type annotation (not a secret; subsequently
+# renamed to ephemeralSigningKey). Scoped to the original commit so the PR scan passes.
+4f0c42015d2a4f5c9263f7970dd1e1646bdb3add:apps/ios/ADE/Services/LaneShareGuestConnection.swift:generic-api-key:152
+182b2ab33cb37c69fc5004c3b35e2ca6c0d8f0b4:apps/ios/ADE/Services/LaneShareGuestConnection.swift:generic-api-key:68

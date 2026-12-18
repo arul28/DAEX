@@ -1,7 +1,9 @@
 import React from "react";
-import { CaretDown, CaretRight } from "@phosphor-icons/react";
-import type { LaneShareReceivedEntry } from "../../../../shared/types/laneShare";
+import { CaretDown, CaretRight, Hourglass } from "@phosphor-icons/react";
+import type { LaneShareReceivedEntry, LaneShareRequestView } from "../../../../shared/types/laneShare";
 import { cn } from "../../ui/cn";
+import { laneShareRoleLabel, laneShareRoleOf } from "../laneShareIdentity";
+import { formatLaneShareAgo } from "../laneShareModel";
 import { useActiveRepositoryTab } from "../../../state/repositoryScope";
 import type { LaneShareGuestSession } from "./laneShareGuestConnection";
 import {
@@ -11,6 +13,7 @@ import {
   selectLaneShareInWork,
   useLaneShareGuestStore,
   useLaneShareGuestLaneName,
+  withdrawOutgoingRequestWithToast,
 } from "./laneShareGuestStore";
 import { laneShareConnectionLabel, laneShareGuestSessionIcon } from "./LaneShareGuestView";
 
@@ -45,6 +48,11 @@ export function useLaneShareGuestShelfShares(): LaneShareReceivedEntry[] {
   );
 }
 
+/** How many outgoing join requests wait for owner approval, so the sidebar shelf mounts even with no accepted shares yet. */
+export function useLaneShareGuestWaitingCount(): number {
+  return useLaneShareGuestStore((state) => state.outgoingRequests.length);
+}
+
 /**
  * One shared lane and its sessions, as a tree: the Work sidebar's group and
  * the Shared with me page both use it. Expanding it opens the connection.
@@ -77,7 +85,7 @@ export function LaneShareGuestLaneTree({
       key={session.sessionId}
       type="button"
       className={cn(
-        "flex w-full min-w-0 items-center gap-1.5 rounded-md py-1 pr-2 text-left text-[11.5px] text-fg/75 hover:bg-fg/[0.05]",
+        "flex w-full min-w-0 items-center gap-1.5 rounded-md py-1 pr-2 text-left text-[11.5px] text-fg/75 transition-colors duration-150 hover:bg-fg/[0.05]",
         selected?.grantId === entry.grantId && selected.sessionId === session.sessionId && "bg-fg/[0.07] text-fg",
       )}
       style={{ paddingLeft: 22 + depth * 12 }}
@@ -90,7 +98,7 @@ export function LaneShareGuestLaneTree({
 
   return (
     <div className="flex min-w-0 flex-col" data-testid="lane-share-shelf-lane">
-      <div className={cn("flex min-w-0 items-center gap-1 rounded-md pr-1 hover:bg-fg/[0.04]", laneSelected && "bg-fg/[0.07]")}>
+      <div className={cn("flex min-w-0 items-center gap-1 rounded-lg pr-1 transition-colors duration-150 hover:bg-fg/[0.045]", laneSelected && "bg-fg/[0.075]")}>
         <button
           type="button"
           className="shrink-0 p-1 text-fg/45"
@@ -105,9 +113,10 @@ export function LaneShareGuestLaneTree({
           className="flex min-w-0 flex-1 flex-col py-1 text-left"
           onClick={() => onSelect(entry.grantId, null)}
         >
-          <span className="min-w-0 truncate text-[12px] text-fg/85" title={laneName ?? undefined}>{laneName ?? "Shared lane"}</span>
-          <span className="min-w-0 truncate text-[10.5px] text-fg/45" title={entry.giverLabel ?? undefined}>
-            {connectionState && connectionState.kind !== "connected" ? label.text : `From ${entry.giverLabel ?? "another account"}`}
+          <span className="ade-ls-shelf-title" title={laneName ?? undefined}>{laneName ?? "Shared lane"}</span>
+          <span className="ade-ls-shelf-sub inline-flex items-center gap-1.5" title={entry.giverLabel ?? undefined}>
+            {connectionState?.kind === "connected" ? <span className="kit-dot shrink-0" data-state="ok" aria-label="Connected" /> : null}
+            <span className="min-w-0 truncate">{connectionState && connectionState.kind !== "connected" ? label.text : `From ${entry.giverLabel ?? "another account"}`}</span>
           </span>
         </button>
       </div>
@@ -141,6 +150,59 @@ export function LaneShareGuestShelfRows({ shares, onSelect }: {
   return (
     <div className="flex min-w-0 flex-col gap-0.5 px-1" data-testid="shelf-body-shared-with-me">
       {shares.map((entry) => <LaneShareGuestLaneTree key={entry.grantId} entry={entry} selected={selected} onSelect={onSelect} />)}
+      <LaneShareWaitingRows />
+    </div>
+  );
+}
+
+/**
+ * "Waiting": my asks to join a lane (share links) the owner has not answered
+ * yet, each with Withdraw, so an ask left behind with Keep working is never
+ * lost. Renders nothing when none waits (the store polls only while one does).
+ */
+export function LaneShareWaitingRows({ className }: { className?: string }) {
+  const waiting = useLaneShareGuestStore((state) => state.outgoingRequests);
+  if (waiting.length === 0) return null;
+  return (
+    <div className={cn("flex min-w-0 flex-col gap-0.5", className)} data-testid="lane-share-waiting">
+      <span className="ade-ls-shelf-label">Waiting</span>
+      {waiting.map((request) => <LaneShareWaitingRow key={request.id} request={request} />)}
+    </div>
+  );
+}
+
+function LaneShareWaitingRow({ request }: { request: LaneShareRequestView }) {
+  const [busy, setBusy] = React.useState(false);
+  const owner = request.giverLabel?.trim() || "the owner";
+  const lane = request.laneLabel?.trim() || "Shared lane";
+  const role = laneShareRoleOf(request.wantedPreset);
+  const withdraw = async () => {
+    setBusy(true);
+    const ok = await withdrawOutgoingRequestWithToast(request.id);
+    if (!ok) setBusy(false);
+  };
+  return (
+    <div className="group flex w-full min-w-0 items-center gap-2 rounded-lg px-2 py-1 transition-colors duration-150 hover:bg-fg/[0.045]" data-testid="lane-share-waiting-row">
+      <Hourglass size={12} weight="bold" className="ade-ls-waiting-glyph" aria-hidden />
+      <span className="flex min-w-0 flex-1 flex-col">
+        <span className="ade-ls-shelf-title" title={lane}>{lane}</span>
+        <span
+          className="ade-ls-shelf-sub"
+          title={`Waiting for ${owner}${role !== "custom" ? `, asked for ${laneShareRoleLabel(role)}` : ""}${request.projectLabel ? ` in ${request.projectLabel}` : ""}`}
+        >
+          Waiting for {owner}, {formatLaneShareAgo(request.createdAt, Date.now())}
+        </span>
+      </span>
+      <button
+        type="button"
+        className="kit-btn kit-btn-ghost shrink-0 opacity-70 group-hover:opacity-100 focus-visible:opacity-100"
+        data-size="xs"
+        disabled={busy}
+        onClick={() => { void withdraw(); }}
+        title="Withdraw the request"
+      >
+        {busy ? "Withdrawing…" : "Withdraw"}
+      </button>
     </div>
   );
 }

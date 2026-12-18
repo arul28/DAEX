@@ -203,12 +203,12 @@ struct SendToMacTarget: Equatable, Identifiable {
     switch kind {
     case .lane(let id):
       if let repo = envelope?.repoSlug {
-        return "This lane lives in \(repo) on another machine."
+        return "In \(repo) on another computer."
       }
       return "Lane \(shortenedLaneId(id))"
     case .session(let id):
       if let repo = envelope?.repoSlug {
-        return "This chat lives in \(repo) on another machine."
+        return "In \(repo) on another computer."
       }
       return "Session \(id)"
     case .file(let path, let line):
@@ -233,7 +233,7 @@ struct SendToMacTarget: Equatable, Identifiable {
       }
       return identifier
     case .automationRun:
-      return "Open its history in Automations on your computer."
+      return "Open in Automations on your computer."
     case .other:
       return url.absoluteString
     }
@@ -248,7 +248,7 @@ struct SendToMacTarget: Equatable, Identifiable {
 
   private func shortenedOpaqueId(_ id: String) -> String {
     guard id.count > 12 else { return id }
-    return "\(id.prefix(12))..."
+    return "\(id.prefix(12))…"
   }
 
   var usesMonospacedDetail: Bool {
@@ -293,38 +293,52 @@ struct SendToMacCard: View {
   @State private var sendOutcome: SyncRemoteCommandDelivery?
 
   var body: some View {
-    VStack(spacing: 20) {
-      header
-      targetCard
-      machineRow
-      actions
+    // Top-aligned in a scroll view: at the medium detent the content used to
+    // centre vertically and overflow upward, so the glyph sat under the
+    // drag indicator. The top inset now clears the grabber on every detent.
+    ScrollView {
+      VStack(spacing: 18) {
+        header
+        targetCard
+        machineRow
+        actions
+      }
+      .frame(maxWidth: .infinity)
+      .padding(.horizontal, 20)
+      .padding(.top, 34)
+      .padding(.bottom, 24)
     }
-    .padding(.horizontal, 20)
-    .padding(.top, 22)
-    .padding(.bottom, 24)
+    .scrollBounceBehavior(.basedOnSize)
+    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
     .background(ADEColor.pageBackground)
-    .presentationDetents([.medium])
+    .presentationDetents([.medium, .large])
     .presentationDragIndicator(.visible)
   }
 
   private var header: some View {
     VStack(spacing: 6) {
       Image(systemName: "laptopcomputer.and.arrow.down")
-        .font(.system(size: 26, weight: .regular))
-        .foregroundStyle(ADEColor.textSecondary)
-        .padding(.bottom, 4)
+        .font(.system(size: 21, weight: .medium))
+        .foregroundStyle(machineOffline ? ADEColor.textSecondary : ADEColor.accent)
+        .frame(width: 54, height: 54)
+        .background(Circle().fill((machineOffline ? ADEColor.textPrimary : ADEColor.accent).opacity(machineOffline ? 0.06 : 0.12)))
+        .background(Circle().fill((machineOffline ? ADEColor.textPrimary : ADEColor.accent).opacity(0.04)).padding(-7))
+        .padding(.bottom, 8)
+        .accessibilityHidden(true)
 
       Text("Open on your computer")
-        .font(.system(.title3, design: .rounded).weight(.semibold))
+        .font(.title3.weight(.semibold))
+        .tracking(-0.3)
         .foregroundStyle(ADEColor.textPrimary)
         .multilineTextAlignment(.center)
 
-      Text("Send it to your computer and it opens there.")
-        .font(.system(.footnote, design: .rounded))
+      Text("Send this link to open it on your computer.")
+        .font(.system(size: 14))
         .foregroundStyle(ADEColor.textSecondary)
         .multilineTextAlignment(.center)
         .fixedSize(horizontal: false, vertical: true)
     }
+    .frame(maxWidth: .infinity)
   }
 
   private var targetCard: some View {
@@ -347,6 +361,7 @@ struct SendToMacCard: View {
       }
       Spacer(minLength: 0)
     }
+    .frame(maxWidth: .infinity, alignment: .leading)
     .adeKitCard(padding: 12)
   }
 
@@ -367,7 +382,7 @@ struct SendToMacCard: View {
 
   private var machineRow: some View {
     HStack(spacing: 10) {
-      ADEKitDot(tone: machineTone, size: 7)
+      LaneSharePresenceDot(live: syncService.connectionState == .connected, tone: machineTone, size: 7)
       Image(systemName: "desktopcomputer")
         .font(.system(size: 13, weight: .semibold))
         .foregroundStyle(ADEColor.textSecondary)
@@ -385,7 +400,20 @@ struct SendToMacCard: View {
       }
       Spacer(minLength: 0)
     }
+    .frame(maxWidth: .infinity, alignment: .leading)
     .adeKitField(padding: 10)
+  }
+
+  /// The computer can't take it now: the send waits, muted, until it connects.
+  private var machineOffline: Bool {
+    switch syncService.connectionState {
+    case .connected, .connecting: return false
+    case .error, .disconnected: return true
+    }
+  }
+
+  private var hasMachineName: Bool {
+    !(syncService.hostName?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
   }
 
   /// Display name for the paired computer. Prefers the live `hostName` published
@@ -401,7 +429,7 @@ struct SendToMacCard: View {
     // TODO: thread the paired-device record through here once SyncService
     // exposes a richer "last paired" identity; today `hostName` is the only
     // stable display string we have.
-    return "Your computer"
+    return "Paired computer"
   }
 
   private var machineSecondaryLabel: String? {
@@ -437,18 +465,29 @@ struct SendToMacCard: View {
               .progressViewStyle(.circular)
               .controlSize(.small)
               .tint(.white)
-          } else if sendCompleted {
-            Image(systemName: "checkmark")
-              .font(.system(size: 14, weight: .semibold))
           } else {
-            Image(systemName: "paperplane.fill")
+            Image(systemName: sendCompleted ? "checkmark" : (machineOffline ? "wifi.slash" : "paperplane.fill"))
               .font(.system(size: 14, weight: .semibold))
+              .contentTransition(.symbolEffect(.replace))
           }
           Text(sendButtonTitle)
+            .contentTransition(.interpolate)
         }
       }
-      .buttonStyle(ADEKitButtonStyle(prominent: true, wide: true))
-      .disabled(isSending || sendCompleted)
+      .buttonStyle(LaneShareTactileButtonStyle(prominent: !machineOffline || sendCompleted, tone: sendCompleted ? .ok : .neutral, wide: true))
+      .animation(LaneShareMotion.select, value: sendCompleted)
+      .animation(LaneShareMotion.select, value: isSending)
+      .disabled(isSending || sendCompleted || machineOffline)
+      .opacity(machineOffline && !sendCompleted ? 0.7 : 1)
+      .accessibilityHint(machineOffline ? (hasMachineName ? "\(machineLabel) is offline. Connect it to send." : "Your computer is offline. Connect it to send.") : "")
+
+      if machineOffline && !sendCompleted && sendOutcome == nil {
+        Text(hasMachineName ? "Connect \(machineLabel) to open this link." : "Connect your computer to open this link.")
+          .font(.system(.footnote, design: .rounded))
+          .foregroundStyle(ADEColor.textSecondary)
+          .multilineTextAlignment(.center)
+          .fixedSize(horizontal: false, vertical: true)
+      }
 
       externalActions
 
@@ -463,7 +502,7 @@ struct SendToMacCard: View {
       Button(action: onDismiss) {
         Text(sendCompleted ? "Done" : "Cancel")
       }
-      .buttonStyle(ADEKitButtonStyle(wide: true))
+      .buttonStyle(LaneShareTactileButtonStyle(wide: true))
     }
   }
 
@@ -505,25 +544,27 @@ struct SendToMacCard: View {
       if case .queued = sendOutcome { return "Queued" }
       return "Sent"
     }
+    if machineOffline { return "Computer offline" }
     if case .dropped = sendOutcome { return "Try again" }
     if let repo = target.envelope?.repoSlug,
        let branch = target.envelope?.branch,
        !repo.isEmpty,
        !branch.isEmpty {
-      return "Send to computer to create a lane from \(branch)"
+      return "Create lane from \(branch)"
     }
     return "Send to computer"
   }
 
   private var sendStatusMessage: String? {
     guard let sendOutcome else { return nil }
+    let computer = hasMachineName ? machineLabel : "your computer"
     switch sendOutcome {
     case .dispatched:
-      return "Sent to your computer."
+      return "Sent to \(computer)."
     case .queued:
-      return "Queued for when your computer reconnects."
+      return "Queued until \(computer) reconnects."
     case .dropped(let message):
-      return message.isEmpty ? "This command could not be sent." : message
+      return message.isEmpty ? "Couldn’t send link." : message
     }
   }
 
@@ -597,7 +638,7 @@ struct MachineWakeCard: View {
           )
 
         VStack(alignment: .leading, spacing: 4) {
-          Text("This chat lives on \(request.machineName)")
+          Text("This chat is on \(request.machineName)")
             .font(.system(.body, design: .rounded).weight(.semibold))
             .foregroundStyle(ADEColor.textPrimary)
             .fixedSize(horizontal: false, vertical: true)
@@ -674,7 +715,7 @@ struct MachineWakeCard: View {
   private func statusLine(_ request: SyncMachineWakeRequest) -> String {
     switch request.stage {
     case .confirm: return request.need.statusLabel
-    case .waking: return "Waking it up\u{2026}"
+    case .waking: return "Waking up\u{2026}"
     case .failed(let message): return message
     }
   }

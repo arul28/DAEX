@@ -3,7 +3,11 @@ import os from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
 import { buildCliPlan } from "../../cli";
-import { findTypedTool, TYPED_TOOLS, withToolImage, type TypedTool } from "./remoteMcpTools";
+import type { RemoteMcpConnectionSummary, RemoteMcpScope } from "../../../../desktop/src/shared/types/remoteMcp";
+import type { RemoteMcpEvents } from "./remoteMcpEvents";
+import type { RemoteMcpMachineRouter } from "./remoteMcpForward";
+import { createRemoteMcpProtocol } from "./remoteMcpProtocol";
+import { findTypedTool, TOOLS_WITH_VIEWS, TYPED_TOOLS, withToolImage, type TypedTool } from "./remoteMcpTools";
 import { symlinksSupported } from "../../test/symlinks";
 
 /** One value for every input a tool declares, so each flag it can emit is emitted. */
@@ -100,6 +104,82 @@ describe("ADE MCP typed tools", () => {
       size: "large",
     });
     expect("error" in refused).toBe(true);
+  });
+
+  it("lane_share is full-access only (hidden and refused for read scope), plain text, and cannot escalate create_watch above Watch", async () => {
+    const tool = findTypedTool("lane_share");
+    expect(tool).toBeTruthy();
+    expect(tool!.write).toBe(true);
+    expect(TOOLS_WITH_VIEWS.has("lane_share")).toBe(false);
+
+    // Valid argv for list (with and without lane), create_watch, and revoke.
+    const grantId = `ls_${"a".repeat(32)}`;
+    const listWithLane = tool!.build({ action: "list", lane: "lane-1" });
+    expect(listWithLane).toEqual({ argv: ["lanes", "share", "--lane", "lane-1", "--json"] });
+    expect(() => buildCliPlan((listWithLane as { argv: string[] }).argv)).not.toThrow();
+
+    const listAll = tool!.build({ action: "list" });
+    expect(listAll).toEqual({ argv: ["actions", "run", "lane_share.list", "--json"] });
+    expect(() => buildCliPlan((listAll as { argv: string[] }).argv)).not.toThrow();
+
+    // Extra escalation fields are never forwarded; argv always enforces `--access watch`.
+    const createWatch = tool!.build({
+      action: "create_watch",
+      lane: "lane-1",
+      receiverEmail: "guest@example.com",
+      preset: "collaborate",
+      access: "feedback",
+      rights: { speak: { send: true } },
+    });
+    expect(createWatch).toEqual({
+      argv: ["lanes", "share", "--lane", "lane-1", "--add", "guest@example.com", "--access", "watch", "--json"],
+    });
+    expect(() => buildCliPlan((createWatch as { argv: string[] }).argv)).not.toThrow();
+
+    // Unknown actions cannot escalate.
+    expect("error" in tool!.build({ action: "create_collaborate", lane: "lane-1", receiverEmail: "guest@example.com" })).toBe(true);
+
+    const revokeWithLane = tool!.build({ action: "revoke", lane: "lane-1", receiverEmail: "guest@example.com" });
+    expect(revokeWithLane).toEqual({ argv: ["lanes", "share", "--lane", "lane-1", "--remove", "guest@example.com", "--json"] });
+    expect(() => buildCliPlan((revokeWithLane as { argv: string[] }).argv)).not.toThrow();
+
+    const revokeByGrant = tool!.build({ action: "revoke", grantId });
+    expect(revokeByGrant).toEqual({ argv: ["actions", "run", "lane_share.revoke", "--arg", `grantId=${grantId}`, "--json"] });
+    expect(() => buildCliPlan((revokeByGrant as { argv: string[] }).argv)).not.toThrow();
+
+    // Protocol enforcement: read-only connection must not see or call lane_share (including list).
+    const machines: RemoteMcpMachineRouter = {
+      thisMachine: () => ({ key: "k-this", name: "Mac mini" }),
+      roster: async () => [],
+      resolve: async () => ({ kind: "error", message: "" }),
+      unavailableReason: () => null,
+      forward: async () => ({ content: [] }),
+    };
+    const protocol = createRemoteMcpProtocol({
+      machineName: () => "Mac mini",
+      listProjects: () => [],
+      record: () => {},
+      machines,
+      events: {} as RemoteMcpEvents,
+    });
+    const listNames = async (scope: RemoteMcpScope) => {
+      const connection = { id: `conn-${scope}`, label: scope, scope } as RemoteMcpConnectionSummary;
+      const response = await protocol.handleRpc(connection, { jsonrpc: "2.0", id: 1, method: "tools/list", params: {} });
+      return ((response?.result as { tools?: Array<{ name: string }> })?.tools ?? []).map((entry) => entry.name);
+    };
+    expect(await listNames("read")).not.toContain("lane_share");
+    expect(await listNames("write")).toContain("lane_share");
+
+    const readConn = { id: "conn-read", label: "read", scope: "read" } as RemoteMcpConnectionSummary;
+    const callRes = await protocol.handleRpc(readConn, {
+      jsonrpc: "2.0",
+      id: 2,
+      method: "tools/call",
+      params: { name: "lane_share", arguments: { action: "list", lane: "lane-1" } },
+    });
+    const result = callRes?.result as { isError?: boolean; content?: Array<{ text?: string }> };
+    expect(result?.isError).toBe(true);
+    expect(result?.content?.[0]?.text ?? "").toMatch(/read-only/i);
   });
 });
 

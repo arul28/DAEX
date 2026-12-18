@@ -1,8 +1,8 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useLocation, useNavigate } from "react-router-dom";
-import { LANE_SHARE_GRANT_ID_PATTERN } from "../../../shared/laneShareDirectory";
+import { LANE_SHARE_GRANT_ID_PATTERN, laneShareLinkTokenOf } from "../../../shared/laneShareDirectory";
 import { openLaneShareTab } from "../laneShare/guest/laneShareGuestStore";
-import { LANE_SHARE_GUEST_ROUTE } from "../laneShare/guest/laneShareGuestRoute";
+import { LANE_SHARE_GUEST_ROUTE, claimShellLaneShareLink, releaseShellLaneShareLink } from "../laneShare/guest/laneShareGuestRoute";
 import { AccountSignedOutBanner } from "../account/AccountSignedOutBanner";
 import { IssueSheetHost } from "../issues/IssueSheetHost";
 import { IssueCreateHost } from "../issues/IssueCreateHost";
@@ -96,6 +96,7 @@ import { CloudPlanMomentWatcher } from "../settings/cloudDashboard/CloudPlanMome
 // shell stays small on initial mount.
 const CommandPalette = React.lazy(() => import("./CommandPalette").then((m) => ({ default: m.CommandPalette })));
 const ActivityPane = React.lazy(() => import("../activity/ActivityPane").then((m) => ({ default: m.ActivityPane })));
+const LaneShareLinkDialog = React.lazy(() => import("../laneShare/guest/LaneShareLinkLanding").then((m) => ({ default: m.LaneShareLinkDialog })));
 const ChatLaunchesSlideOut = React.lazy(() => import("./ChatLaunchesSlideOut").then((m) => ({ default: m.ChatLaunchesSlideOut })));
 const CloudLaneJobsSlideOut = React.lazy(() => import("../cloudLane/CloudLaneJobsSlideOut").then((m) => ({ default: m.CloudLaneJobsSlideOut })));
 const ProjectMoveHost = React.lazy(() => import("../projectMove/ProjectMoveHost").then((m) => ({ default: m.ProjectMoveHost })));
@@ -636,6 +637,70 @@ ${githubReaderPin.key}`;
     setActivityPaneOpen(true);
     navigate(lastNonActivityRouteRef.current, { replace: true });
   }, [activityDeepLink, navigate]);
+
+  // A share link (`daex://lane-share-link/<token>` → `/shared?link=<token>`)
+  // opened from inside the app is a dialog over the workspace the person was
+  // in, like Activity: the URL goes back to that route and the shell holds
+  // the dialog, so closing it leaves them where they were. Opened cold (the
+  // first route of a browser tab) the `/shared` page shows the same dialog.
+  const [shareLinkToken, setShareLinkToken] = useState<string | null>(null);
+  const shareLinkRouteToken = useMemo(() => {
+    if (location.pathname !== LANE_SHARE_GUEST_ROUTE) return null;
+    const params = new URLSearchParams(location.search);
+    if (LANE_SHARE_GRANT_ID_PATTERN.test(params.get("grant")?.trim() ?? "")) return null;
+    return laneShareLinkTokenOf(params.get("link"));
+  }, [location.pathname, location.search]);
+  const lastWorkspaceRouteRef = useRef<string | null>(null);
+  if (!shareLinkRouteToken && !activityDeepLink) {
+    lastWorkspaceRouteRef.current = `${location.pathname}${location.search}${location.hash}`;
+  }
+  // Cold (no workspace route before it), the `/shared` page hosts the link.
+  // Otherwise the shell does, and says so now, before the `/shared` route
+  // below renders, so that route shows (and reads) nothing for this token
+  // while the URL goes back. Never two dialogs, never two reads.
+  const claimedShareLinkRef = useRef<string | null>(null);
+  const shellHostsLinkToken = shareLinkRouteToken && lastWorkspaceRouteRef.current ? shareLinkRouteToken : null;
+  if (shellHostsLinkToken) {
+    claimShellLaneShareLink(shellHostsLinkToken);
+    claimedShareLinkRef.current = shellHostsLinkToken;
+  }
+  React.useLayoutEffect(() => {
+    const back = lastWorkspaceRouteRef.current;
+    if (!shareLinkRouteToken || !back) return;
+    claimedShareLinkRef.current = shareLinkRouteToken;
+    claimShellLaneShareLink(shareLinkRouteToken, true);
+    setShareLinkToken(shareLinkRouteToken);
+    navigate(back, { replace: true });
+  }, [navigate, shareLinkRouteToken]);
+  // Tie the module-level claim to committed dialog state so closing, switching
+  // tokens, or unmounting AppShell while open always releases it.
+  React.useLayoutEffect(() => {
+    if (!shareLinkToken) return undefined;
+    claimedShareLinkRef.current = shareLinkToken;
+    claimShellLaneShareLink(shareLinkToken, true);
+    return () => {
+      releaseShellLaneShareLink(shareLinkToken);
+      if (claimedShareLinkRef.current === shareLinkToken) claimedShareLinkRef.current = null;
+    };
+  }, [shareLinkToken]);
+  // If a render claimed a token that never committed to dialog state, release it.
+  React.useLayoutEffect(() => {
+    if (!shareLinkToken && !shellHostsLinkToken && claimedShareLinkRef.current) {
+      releaseShellLaneShareLink(claimedShareLinkRef.current);
+      claimedShareLinkRef.current = null;
+    }
+  });
+  useEffect(() => () => {
+    if (claimedShareLinkRef.current) {
+      releaseShellLaneShareLink(claimedShareLinkRef.current);
+      claimedShareLinkRef.current = null;
+    }
+  }, []);
+  const closeShareLink = React.useCallback(() => {
+    if (shareLinkToken) releaseShellLaneShareLink(shareLinkToken);
+    if (claimedShareLinkRef.current === shareLinkToken) claimedShareLinkRef.current = null;
+    setShareLinkToken(null);
+  }, [shareLinkToken]);
 
   useEffect(() => {
     isLanesRouteRef.current = isLanesRoute;
@@ -1565,6 +1630,11 @@ ${githubReaderPin.key}`;
       {activityPaneOpen ? (
         <React.Suspense fallback={null}>
           <ActivityPane open={activityPaneOpen} onClose={() => setActivityPaneOpen(false)} />
+        </React.Suspense>
+      ) : null}
+      {shareLinkToken ? (
+        <React.Suspense fallback={null}>
+          <LaneShareLinkDialog key={shareLinkToken} token={shareLinkToken} onClose={closeShareLink} />
         </React.Suspense>
       ) : null}
 

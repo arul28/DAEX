@@ -58,6 +58,7 @@ export function LaneShareSheetHost() {
               listKey={request.listKey}
               machineName={request.machineName}
               focusGrantId={request.grantId ?? null}
+              isPrimary={request.isPrimary}
               onClose={closeLaneShareSheet}
             />
           </Suspense>

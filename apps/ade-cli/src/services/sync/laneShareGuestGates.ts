@@ -10,6 +10,7 @@ import type { Logger } from "../../../../desktop/src/main/services/logging/logge
 import type { createAgentChatService } from "../../../../desktop/src/main/services/chat/agentChatService";
 import type { LaneShareMessageClaim, LaneShareRightsStore } from "../../../../desktop/src/main/services/lanes/laneShareRightsStore";
 import { toOptionalString } from "../../../../desktop/src/main/services/shared/utils";
+import { laneDisplayName } from "../../../../desktop/src/shared/laneDisplayName";
 import type { LaneShareEvent } from "../../../../desktop/src/shared/types/laneShare";
 import {
   laneShareCliTypingFor,
@@ -540,8 +541,8 @@ export function createLaneShareGuestGates(deps: LaneShareGuestGatesDeps) {
   } = laneShareGuestCommandPrep;
 
   /** The lane's name and branch as a guest sees them (nothing else of the host's row). */
-  function guestLaneView(info: { name: string; branch: string } | null): { name: string; branch: string } | null {
-    return info ? { name: info.name, branch: info.branch } : null;
+  function guestLaneView(info: { name: string; branch: string; type?: string | null } | null): { name: string; branch: string } | null {
+    return info ? { name: laneDisplayName({ name: info.name, laneType: info.type }), branch: info.branch } : null;
   }
 
   /** What the guest may know of its own share: rights, limits, locks, presence, pause. */

@@ -104,9 +104,9 @@ const READ_ONLY_COMMANDS: ReadonlyMap<string, ReadonlySet<string> | true> = new 
   ["devices", true],
   ["projects", new Set(["list"])],
   // `defaults` reads the new-lane defaults; `defaults set` is refused below.
-  // `share` lists a lane's shares in its read form only (`isLaneShareListForm`).
-  ["lanes", new Set(["list", "show", "actions", "reclaim-preview", "defaults", "share"])],
-  ["lane", new Set(["list", "show", "actions", "reclaim-preview", "defaults", "share"])],
+  // `lanes share` (including list) requires full access.
+  ["lanes", new Set(["list", "show", "actions", "reclaim-preview", "defaults"])],
+  ["lane", new Set(["list", "show", "actions", "reclaim-preview", "defaults"])],
   // `ade lanes deleted list` reads Recently deleted; `restore` creates a lane.
   ["lanes deleted", new Set(["list", "ls"])],
   ["lane deleted", new Set(["list", "ls"])],
@@ -640,6 +640,9 @@ function checkActionsCommand(words: readonly string[], scope: RemoteMcpScope, ar
     return { ok: false, reason: `\`${name}\` is not available remotely. ${SERVICE_SIGN_IN_REASON}` };
   }
   if (scope === "read") {
+    if (target.domain === "lane_share") {
+      return { ok: false, reason: "Lane sharing requires a full-access DAEX MCP connection." };
+    }
     const access = Object.hasOwn(ADE_ACTION_ACCESS, target.domain) ? ADE_ACTION_ACCESS[target.domain] : undefined;
     if (!access?.read.includes(target.action)) {
       return { ok: false, reason: `This connection is read-only, and \`${name}\` changes things.` };
@@ -754,11 +757,6 @@ function checkReadOnly(args: string[], words: readonly string[]): RemoteCommandV
   // `lanes defaults set` changes the project's new-lane defaults. Look past
   // the global flags (`--json`, `--pretty`) the CLI strips before it parses.
   if ((command === "lanes" || command === "lane") && sub === "defaults" && args.slice(2).includes("set")) return refuse();
-  // `lanes share` lists the shares only in its read form; anything else
-  // (`--add`, `--remove`, or a flag this check does not know) is full access.
-  if ((command === "lanes" || command === "lane") && sub === "share" && !isLaneShareListForm(args.slice(2))) {
-    return refuse();
-  }
   // `cloud limits` reads what agents may do alone; a preset or a value flag
   // (`--per-day`, `--max-shape`, `--unattended`) sets it, which is full access.
   if (command === "cloud" && sub === "limits" && args.slice(2).some((word) => !CLOUD_LIMITS_READ_FLAGS.has(word))) return refuse();
@@ -820,43 +818,6 @@ function isKnownCloudReadFlag(word: string): boolean {
   const equals = word.indexOf("=");
   const name = equals > 0 ? word.slice(0, equals) : word;
   return CLOUD_ACCOUNT_VALUE_FLAGS.has(name) || (equals < 0 && CLOUD_ACCOUNT_SWITCH_FLAGS.has(name));
-}
-
-/** The flags of the read form of `ade lanes share`, and whether each takes a value. */
-const LANE_SHARE_LIST_FLAGS: ReadonlyMap<string, boolean> = new Map([
-  ["--lane", true],
-  ["--lane-id", true],
-  ["--project-root", true],
-  ["--requests", false],
-  ["--link", false],
-  ["--text", false],
-  ["--json", false],
-  ["--pretty", false],
-  ["--compact", false],
-]);
-
-/**
- * Whether the words after `lanes share` are the list form: an allow list, so
- * a write flag, an alias, an abbreviation or a stray word all read as a write.
- */
-function isLaneShareListForm(words: readonly string[]): boolean {
-  for (let index = 0; index < words.length; index += 1) {
-    const word = words[index]!;
-    const equals = word.indexOf("=");
-    const name = equals > 0 ? word.slice(0, equals) : word;
-    const takesValue = LANE_SHARE_LIST_FLAGS.get(name);
-    if (takesValue === undefined) return false;
-    if (equals > 0) {
-      if (!takesValue) return false;
-      continue;
-    }
-    if (takesValue) {
-      const value = words[index + 1];
-      if (value === undefined || value.startsWith("-")) return false;
-      index += 1;
-    }
-  }
-  return true;
 }
 
 /** `ade search` flags that rebuild the index instead of reading it. */

@@ -7,6 +7,7 @@ import { isAdeCloudComputer } from "../../../../desktop/src/main/services/adeClo
 import path from "node:path";
 import { randomInt } from "node:crypto";
 import { resolveAdeLayout } from "../../../../desktop/src/shared/adeLayout";
+import { laneDisplayName } from "../../../../desktop/src/shared/laneDisplayName";
 import {
   createSyncAccountDirectoryHealth,
   type SyncCloudRelayStatus,
@@ -766,7 +767,14 @@ export function createSyncService(args: SyncServiceArgs) {
     getRepoKey: readLaneShareRepoKey,
     isOwnRepoKey: isLaneShareRepoKey,
     getProjectLabel: () => path.basename(args.projectRoot) || null,
-    getLaneLabel: (laneId) => args.laneService.findLaneIdentity(laneId)?.name ?? null,
+    getLaneLabel: (laneId) => {
+      const info = laneShareRights.laneInfo(laneId);
+      if (info) {
+        const display = laneDisplayName({ name: info.name, laneType: info.type });
+        return display || null;
+      }
+      return args.laneService.findLaneIdentity(laneId)?.name ?? null;
+    },
     refreshGrants: () => laneShareGrants.refresh(),
     subscribeGrants: (listener) => laneShareGrants.subscribe(listener),
     notifyRequest: args.notifyLaneShareRequest,
@@ -1184,6 +1192,7 @@ export function createSyncService(args: SyncServiceArgs) {
     cloudActions: args.cloudActions,
     cloudPhoneActions: args.cloudPhoneActions,
     laneShareService,
+    laneShareMoveService: laneShareMoves,
     otherLaneShareServices: args.otherLaneShareServices,
     cloudAgentsService: args.cloudAgentsService,
     personalChatScope: args.personalChatScope,

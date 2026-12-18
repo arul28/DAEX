@@ -164,7 +164,7 @@ function route(request: Request, env: WorkerEnv, ctx?: ExecutionContext): Promis
   if (isInviteLookupRequest(url)) return handleInviteLookup(request, env);
   // Lane sharing (src/laneShares): account bearer, the directory's exact-origin
   // CORS for the web client, none for the host read (machines only).
-  if (isLaneShareRequest(url)) return handleLaneShareRequest(request, env, { wakeComputer: laneShareGuestWake(env) });
+  if (isLaneShareRequest(url)) return handleLaneShareRequest(request, env, { wakeComputer: laneShareGuestWake(env), waitUntil: held.waitUntil });
   // The account's project list (src/accountProjects): account bearer, the
   // directory's exact-origin CORS for the web client, none for the copies
   // route (machines only). Matched before the directory, which owns only

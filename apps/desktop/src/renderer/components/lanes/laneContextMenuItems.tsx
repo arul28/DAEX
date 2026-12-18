@@ -501,7 +501,6 @@ export function buildLaneMenuGroups(args: LaneMenuArgs): LaneMenuGroup[] {
         key: "share-lane",
         label: "Share lane…",
         icon: ShareNetwork,
-        ...(share.disabledReason ? { disabledReason: share.disabledReason } : {}),
         onSelect: () => { onClose(); share.onShare(); },
       },
     ];

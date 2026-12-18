@@ -86,10 +86,10 @@ struct DuoWindowPresentations: ViewModifier {
     } action: { landscape in
       adeWithoutAnimation { isLandscape = landscape }
     }
-    .sheet(isPresented: shown(syncService.bindings.settingsPresented, when: !settingsWindow)) {
+    .sheet(isPresented: shown(syncService.bindings.settingsPresented, when: !settingsWindow), onDismiss: { rootSheetDismissed("settings") }) {
       settings
     }
-    .fullScreenCover(isPresented: shown(syncService.bindings.settingsPresented, when: settingsWindow)) {
+    .fullScreenCover(isPresented: shown(syncService.bindings.settingsPresented, when: settingsWindow), onDismiss: { rootSheetDismissed("settings") }) {
       settings
     }
     // Settings opens on its list each time it is opened.
@@ -102,15 +102,16 @@ struct DuoWindowPresentations: ViewModifier {
       settingsOpenPage = page
       syncService.settingsRequestedPage = nil
     }
-    .sheet(isPresented: shown(syncService.bindings.attentionDrawerPresented, when: activitySheet)) {
+    .sheet(isPresented: shown(syncService.bindings.attentionDrawerPresented, when: activitySheet), onDismiss: { rootSheetDismissed("activity") }) {
       ActivityDrawerSheet()
         .environmentObject(syncService)
         .environmentObject(syncService.attentionDrawer)
+        .laneShareRootSheet("activity")
     }
-    .sheet(isPresented: shown(syncService.bindings.linearPanePresented, when: !duo.isWide)) {
+    .sheet(isPresented: shown(syncService.bindings.linearPanePresented, when: !duo.isWide), onDismiss: { rootSheetDismissed("linear") }) {
       linear
     }
-    .fullScreenCover(isPresented: shown(syncService.bindings.linearPanePresented, when: duo.isWide)) {
+    .fullScreenCover(isPresented: shown(syncService.bindings.linearPanePresented, when: duo.isWide), onDismiss: { rootSheetDismissed("linear") }) {
       linear
     }
   }
@@ -122,11 +123,18 @@ struct DuoWindowPresentations: ViewModifier {
       // over this sheet. A host on the pushed page itself leaves on the push
       // (`onDisappear`), and the root under this sheet can't present.
       .cloudLaneActionsHost()
+      .laneShareRootSheet("settings")
   }
 
   private var linear: some View {
     LinearPaneSheet(syncService: syncService)
       .environmentObject(syncService)
+      .laneShareRootSheet("linear")
+  }
+
+  /// A root sheet has fully closed: a guest link or lane waiting on it presents now.
+  @MainActor private func rootSheetDismissed(_ name: String) {
+    LaneShareGuestPresenter.shared.rootSheetDismissed(name)
   }
 
   /// One flag, two presentations: this one shows the flag only while

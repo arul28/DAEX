@@ -2706,6 +2706,7 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
     cursorCloudFleetService: args.cursorCloudFleetService,
     cloudActions: args.cloudActions,
     cloudPhoneActions: args.cloudPhoneActions,
+    laneShareMoveService: args.laneShareMoves,
     cloudAgentsService: args.cloudAgentsService,
     personalChatScope: args.personalChatScope,
     aiIntegrationService: args.aiIntegrationService,

@@ -7608,8 +7608,11 @@ async function runTool(args: {
       ? (Object.keys(services) as AdeActionDomain[])
       : [domain as AdeActionDomain];
     const cloudHidden = domains.includes("cloud") && !(await cloudActionsEnabled(runtime, services));
+    const laneShareHidden = Boolean(session.identity.remoteMcpConnectionId && session.identity.role !== "cto");
     const exposedDomains = domains.filter((entry) =>
-      !DISABLED_ADE_ACTION_DOMAINS.has(entry) && !(cloudHidden && entry === "cloud"));
+      !DISABLED_ADE_ACTION_DOMAINS.has(entry)
+      && !(cloudHidden && entry === "cloud")
+      && !(laneShareHidden && entry === "lane_share"));
     const callerIsCto = callerHasRoleAtLeast(callerCtx.role, "cto");
     const isUserClient = isUserClientSession(session);
     const remoteBrainCaller = isRemoteBrainCallerClientName(session.clientName);
@@ -8719,12 +8722,12 @@ async function runTool(args: {
         throw new JsonRpcError(JsonRpcErrorCode.invalidParams, `lane_share.${action} takes one object argument.`);
       }
       // A read-only ADE MCP connection runs the CLI as role agent, full
-      // access as cto (remoteMcpRunner). The command policy refuses its
-      // writes first; this holds even if a flag gets past that parse.
-      if (session.identity.remoteMcpConnectionId && session.identity.role !== "cto" && action !== "list") {
+      // access as cto (remoteMcpRunner). The command policy refuses lane
+      // sharing first; this holds even if a flag gets past that parse.
+      if (session.identity.remoteMcpConnectionId && session.identity.role !== "cto") {
         throw new JsonRpcError(
           JsonRpcErrorCode.policyDenied,
-          "This DAEX MCP connection is read-only, so it can list a lane's shares but not make or stop one. Ask the person for full access in DAEX Settings → DAEX MCP.",
+          "Lane sharing requires a full-access DAEX MCP connection. Ask the person for full access in DAEX Settings → DAEX MCP.",
         );
       }
       const { callerClass: _callerSent, ...shareArgs } = scopedObjectArgs;

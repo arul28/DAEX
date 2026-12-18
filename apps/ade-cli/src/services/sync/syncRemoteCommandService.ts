@@ -117,6 +117,7 @@ import { codedError, encodeCodedErrorMessage, parseCodedErrorMessage } from "../
 import { carryExpected } from "../../../../desktop/src/shared/expectedError";
 import { LaneShareError } from "./laneShareError";
 import type { LaneShareHostService } from "./laneShareHostService";
+import type { LaneShareMoveService } from "./laneShareMoveService";
 import { cloudMoveSendRefusal, isSyncMachineWork, isSyncTurnStart } from "../power/cloudMoveMark";
 import { cloudFreezeRefusalError } from "../power/cloudDeleteFreeze";
 import { resolveMachineAdeDir } from "../projects/machineLayout";
@@ -757,6 +758,8 @@ type SyncRemoteCommandServiceArgs = {
    * the phone's share sheet and Settings › Sharing. Null: no sync service.
    */
   laneShareService?: LaneShareHostService | null;
+  /** Moving a shared chat onto or off of this machine (`laneShareMoveService.ts`), for paired phone-driven moves. */
+  laneShareMoveService?: LaneShareMoveService | null;
   /** The lane sharing of the brain's other open projects (`SyncServiceArgs.otherLaneShareServices`). */
   otherLaneShareServices?: () => Promise<LaneShareHostService[]>;
   cloudAgentsService?: CloudAgentsService | null;
@@ -9883,6 +9886,7 @@ export function createSyncRemoteCommandService(args: SyncRemoteCommandServiceArg
     await laneShareCall((service) => service.create({
       laneId: payload.laneId,
       receiverEmail: payload.receiverEmail,
+      receiverGithub: payload.receiverGithub,
       rights: payload.rights,
       endsAt: payload.endsAt,
       confirmHighRisk: payload.confirmHighRisk,
@@ -9960,6 +9964,82 @@ export function createSyncRemoteCommandService(args: SyncRemoteCommandServiceArg
       guestWake: payload.guestWake,
       guestWakeMinutes: payload.guestWakeMinutes,
     }, "person")));
+
+  // Phone-driven Move Chat handoff steps on this computer (the user's own
+  // paired machine acting as destination or source for a shared lane's move).
+  // Controller-only, never queued, never on a guest's command allowlist.
+  const laneShareMoveCall = async <T>(call: (service: LaneShareMoveService) => T | Promise<T>): Promise<T> => {
+    const service = args.laneShareMoveService;
+    if (!service) throw new Error("Moving shared chats is not available on this computer. Turn on sync here.");
+    try {
+      return await call(service);
+    } catch (error) {
+      if (error instanceof LaneShareError) {
+        throw carryExpected(error, codedError(encodeCodedErrorMessage(error.wireCode, error.message), error.wireCode));
+      }
+      throw error;
+    }
+  };
+  const laneShareMovePolicy = { viewerAllowed: false, controllerAllowed: true, queueable: false } as const;
+  register("laneShare.moveReceivePrepare", laneShareMovePolicy, async (payload) =>
+    await laneShareMoveCall((moves) => moves.receivePrepare({
+      moveId: payload.moveId,
+      grantId: payload.grantId,
+      repoKey: payload.repoKey,
+      modelHint: payload.modelHint,
+      expiresAt: payload.expiresAt,
+    })));
+  register("laneShare.moveReceiveBegin", laneShareMovePolicy, async (payload) =>
+    await laneShareMoveCall((moves) => moves.receiveBegin({
+      moveId: payload.moveId,
+      grantId: payload.grantId,
+      payload: payload.payload,
+    })));
+  register("laneShare.moveReceiveChunk", laneShareMovePolicy, async (payload) =>
+    await laneShareMoveCall((moves) => moves.receiveChunk({
+      moveId: payload.moveId,
+      grantId: payload.grantId,
+      index: payload.index,
+      data: payload.data,
+    })));
+  register("laneShare.moveReceiveLand", laneShareMovePolicy, async (payload) =>
+    await laneShareMoveCall((moves) => moves.receiveLand({
+      moveId: payload.moveId,
+      grantId: payload.grantId,
+      fromName: payload.fromName,
+      shareBack: payload.shareBack,
+    })));
+  register("laneShare.moveReceiveStatus", laneShareMovePolicy, async (payload) =>
+    await laneShareMoveCall((moves) => moves.receiveStatus({
+      moveId: payload.moveId,
+      grantId: payload.grantId,
+    })));
+  register("laneShare.moveReceiveCancel", laneShareMovePolicy, async (payload) =>
+    await laneShareMoveCall((moves) => moves.receiveCancel({
+      moveId: payload.moveId,
+      grantId: payload.grantId,
+    })));
+  register("laneShare.movePackStart", laneShareMovePolicy, async (payload) =>
+    await laneShareMoveCall((moves) => moves.packStart({
+      moveId: payload.moveId,
+      grantId: payload.grantId,
+      sessionId: payload.sessionId,
+    })));
+  register("laneShare.movePackStatus", laneShareMovePolicy, async (payload) =>
+    await laneShareMoveCall((moves) => moves.packStatus({
+      moveId: payload.moveId,
+    })));
+  register("laneShare.movePackChunk", laneShareMovePolicy, async (payload) =>
+    await laneShareMoveCall((moves) => moves.packChunk({
+      moveId: payload.moveId,
+      index: payload.index,
+    })));
+  register("laneShare.movePackRelease", laneShareMovePolicy, async (payload) =>
+    await laneShareMoveCall((moves) => moves.packRelease({
+      moveId: payload.moveId,
+      landed: payload.landed,
+      toName: payload.toName,
+    })));
 
   register("account.getMachineInventory", { viewerAllowed: true }, async (payload) => {
     const machineKey = asTrimmedString(payload.machineKey);

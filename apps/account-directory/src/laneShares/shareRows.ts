@@ -38,6 +38,9 @@ export type LaneShareEnv = CallerTokenEnv & ClerkAccountEnv & CloudEmailEnv & {
   WEB_CLIENT_EXTRA_ORIGINS?: string;
   /** Shared secret with `ade-tunnel-relay` for sealing opaque `/connect/g1.<token>` relay URLs. */
   GUEST_RELAY_ADMISSION_SECRET?: string;
+  PUSH_RELAY_URL?: string;
+  ACTIVITY_RELAY?: { fetch: typeof fetch };
+  DIRECTORY_AUTH_SECRET?: string;
 };
 
 export const PREFIX = LANE_SHARE_PATHS.root;
@@ -395,6 +398,13 @@ async function readClerkAccountCache(
   }
 }
 
+/** Consumes one slot of `userId`'s hourly Clerk Backend API read budget; false when spent. */
+export async function claimClerkReadBudget(env: LaneShareEnv, userId: string, now: number): Promise<boolean> {
+  const ok = await claimDay(env, utcDayKey(now), clerkSubject(userId, now), LANE_SHARE_HOURLY_CLERK_READS_PER_USER);
+  if (!ok) logLaneShare({ event: "lane_share.refused", userId, code: "clerk_budget" });
+  return ok;
+}
+
 /**
  * `clerkAccount` behind a D1 cache (updated by Clerk `user.updated` webhooks)
  * and a per-account hourly budget, so one account cannot spend the Worker's
@@ -414,8 +424,7 @@ export async function budgetedClerkAccount(
     if (cached && (!options.retryLiveIf || !options.retryLiveIf(cached))) return cached;
   }
   const payer = options.budgetUserId ?? userId;
-  if (!(await claimDay(env, utcDayKey(now), clerkSubject(payer, now), LANE_SHARE_HOURLY_CLERK_READS_PER_USER))) {
-    logLaneShare({ event: "lane_share.refused", userId: payer, code: "clerk_budget" });
+  if (!(await claimClerkReadBudget(env, payer, now))) {
     return "over_budget";
   }
   const fresh = await clerkAccount(env, userId);

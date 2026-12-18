@@ -61,33 +61,38 @@ enum LaneSharePreviewFixtures {
     )
   }
 
-  /// Settings › Sharing across two computers.
+  /// The main checkout, for its inline Collaborate note.
+  static let primaryTarget = LaneShareTarget(
+    machine: ProjectCopyMachine(id: "", name: "Mac Studio", projectId: nil, rootPath: nil),
+    laneId: "lane-main",
+    navigationLaneId: "lane-main",
+    laneName: "main",
+    isPrimary: true
+  )
+
   @MainActor
-  static func sharingPage() -> (SharingEverywhereStore, [ProjectCopyMachine]) {
-    let studio = target.machine
-    let laptop = ProjectCopyMachine(id: "fleet-laptop", name: "MacBook Air", projectId: "p", rootPath: nil)
-    var studioShares = shares
-    for index in studioShares.indices { studioShares[index].laneLabel = "checkout-redesign" }
-    let laptopShare = LaneShareGivenEntry(
-      grantId: "ls_00000000000000000000000000000009", laneId: "lane-9", receiverEmail: "jo@example.com",
-      state: "active", laneLabel: "perf-pass", rights: LaneSharePreset.comment.rights
-    )
-    let store = SharingEverywhereStore(
-      machines: [studio, laptop],
-      reads: [
-        "": .init(value: LaneShareListResult(shares: studioShares), done: true),
-        "fleet-laptop": .init(value: LaneShareListResult(shares: [laptopShare]), done: true),
-      ],
-      requests: requests.map { .init(machine: studio, request: $0) } + [
-        .init(machine: laptop, request: LaneShareRequest(
-          id: "lr_00000000000000000000000000000002", kind: "upgrade", laneId: "lane-9", laneLabel: "perf-pass",
-          wantedPreset: "collaborate", createdAt: now - 52 * 60_000, requesterLabel: "Jo Park", requesterEmail: "jo@example.com"
-        )),
-      ],
+  static func primaryModel() -> LaneShareSheetModel {
+    let model = LaneShareSheetModel(
+      target: primaryTarget,
+      sync: SyncMenuSafePublisher.shared.service,
+      list: LaneShareListResult(shares: [], cliTyping: LaneShareCliTyping(available: true, reason: nil)),
+      links: LaneShareLinks(),
       frozen: true
     )
-    return (store, [studio, laptop])
+    model.newRights = LaneSharePreset.collaborate.rights
+    return model
   }
+
+  static let linkVisit = LaneShareLinkVisit(
+    kind: "knock", state: "open", giverLabel: "Harris Lee", projectLabel: "finance-app",
+    laneLabel: "quarterly-close", preset: "suggest"
+  )
+
+  /// A Collaborate link, for the warm pass.
+  static let collaborateVisit = LaneShareLinkVisit(
+    kind: "once", state: "open", giverLabel: "Harris Lee", projectLabel: "finance-app",
+    laneLabel: "quarterly-close", preset: "collaborate"
+  )
 }
 
 /// Fixture screens for the simulator:
@@ -110,12 +115,19 @@ enum LaneSharePreviews {
     case "duo-lane-share-more":
       return AnyView(LaneShareRightsFixture())
     case "duo-settings-sharing":
-      let (store, machines) = LaneSharePreviewFixtures.sharingPage()
       return AnyView(NavigationStack {
-        SettingsSharingPage(syncService: SyncMenuSafePublisher.shared.service, store: store, machines: machines)
+        SettingsSharingPage(syncService: SyncMenuSafePublisher.shared.service)
+      })
+    case "duo-lane-share-primary":
+      return AnyView(LaneShareSheet(target: LaneSharePreviewFixtures.primaryTarget, model: LaneSharePreviewFixtures.primaryModel()))
+    case "lane-share-link-sheet", "duo-lane-share-link":
+      return AnyView(Color.clear.sheet(isPresented: .constant(true)) {
+        LaneShareLinkSheet(item: .preview(LaneSharePreviewFixtures.linkVisit))
       })
     case "duo-lane-share-header":
       return AnyView(LaneShareHeaderFixture())
+    case "lane-share-role-picker", "duo-lane-share-role-picker":
+      return AnyView(LaneShareRolePickerFixture())
     default:
       return nil
     }
@@ -158,6 +170,37 @@ private struct LaneShareRightsFixture: View {
   }
 }
 
+/// The shared role control, live: tap a segment to watch the thumb spring.
+private struct LaneShareRolePickerFixture: View {
+  @State private var role: LaneShareRole? = .feedback
+  var body: some View {
+    NavigationStack {
+      List {
+        Section {
+          LaneShareRolePicker(selection: $role)
+        } header: {
+          Text("Access")
+        }
+        Section {
+          LaneShareRolePicker(selection: $role, disabled: true)
+        } header: {
+          Text("Disabled")
+        }
+        Section {
+          HStack(spacing: 8) {
+            LaneShareWaitingChip(count: 2)
+            LaneSharePresenceDot()
+            LaneSharePresenceDot(live: false)
+          }
+        } header: {
+          Text("Presence")
+        }
+      }
+      .navigationTitle("Role control")
+    }
+  }
+}
+
 /// The chat header mark: shared, and shared with a guest here now.
 private struct LaneShareHeaderFixture: View {
   var body: some View {
@@ -184,6 +227,34 @@ private struct LaneShareHeaderFixture: View {
   Color.clear.sheet(isPresented: .constant(true)) {
     LaneShareSheet(target: LaneSharePreviewFixtures.target, model: LaneSharePreviewFixtures.model())
   }
+}
+
+#Preview("Main checkout") {
+  Color.clear.sheet(isPresented: .constant(true)) {
+    LaneShareSheet(target: LaneSharePreviewFixtures.primaryTarget, model: LaneSharePreviewFixtures.primaryModel())
+  }
+}
+
+#Preview("Link visit") {
+  Color.clear.sheet(isPresented: .constant(true)) {
+    LaneShareLinkSheet(item: .preview(LaneSharePreviewFixtures.linkVisit))
+  }
+}
+
+#Preview("Link visit, dark") {
+  Color.clear.sheet(isPresented: .constant(true)) {
+    LaneShareLinkSheet(item: .preview(LaneSharePreviewFixtures.collaborateVisit))
+  }
+  .preferredColorScheme(.dark)
+}
+
+#Preview("Role control") {
+  LaneShareRolePickerFixture()
+}
+
+#Preview("Role control, dark") {
+  LaneShareRolePickerFixture()
+    .preferredColorScheme(.dark)
 }
 
 #Preview("Person") {

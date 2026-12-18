@@ -267,8 +267,15 @@ extension ADEAppDelegate: UNUserNotificationCenterDelegate {
         willPresent notification: UNNotification
     ) async -> UNNotificationPresentationOptions {
         let userInfo = notification.request.content.userInfo
+        let isLaneSharePush = Self.isLaneShareNotification(
+            userInfo: userInfo,
+            categoryIdentifier: notification.request.content.categoryIdentifier
+        )
         Task { @MainActor in
             await AccountService.shared.refreshAttentionSnapshot()
+            if isLaneSharePush {
+                await LaneShareGuestStore.shared.refreshAll(force: true)
+            }
         }
         return await MainActor.run {
             PushNotificationService.shared.notePushReceived()
@@ -290,8 +297,15 @@ extension ADEAppDelegate: UNUserNotificationCenterDelegate {
         let userInfo = response.notification.request.content.userInfo
         let sessionId = (userInfo["sessionId"] as? String) ?? ""
         let itemId = (userInfo["itemId"] as? String) ?? ""
+        let isLaneSharePush = Self.isLaneShareNotification(
+            userInfo: userInfo,
+            categoryIdentifier: response.notification.request.content.categoryIdentifier
+        )
         Task { @MainActor in
             await AccountService.shared.refreshAttentionSnapshot()
+            if isLaneSharePush {
+                await LaneShareGuestStore.shared.refreshAll(force: true)
+            }
         }
 
         // Both ids are required to target the pending approval — a payload
@@ -415,6 +429,30 @@ extension ADEAppDelegate: UNUserNotificationCenterDelegate {
             return components.first.flatMap { $0.removingPercentEncoding ?? $0 }
         }
         return nil
+    }
+
+    /// True when an APNs payload belongs to lane sharing (incoming request, invite,
+    /// or knock-approved notification), so the app refreshes `LaneShareGuestStore`
+    /// alongside the attention snapshot.
+    static func isLaneShareNotification(
+        userInfo: [AnyHashable: Any],
+        categoryIdentifier: String
+    ) -> Bool {
+        if categoryIdentifier == ADEAppDelegate.laneShareRequestCategoryIdentifier {
+            return true
+        }
+        if let grantId = (userInfo["grantId"] as? String) ?? (userInfo["laneShareGrantId"] as? String),
+           !grantId.isEmpty {
+            return true
+        }
+        if let deepLink = userInfo["deepLink"] as? String,
+           let url = URL(string: deepLink),
+           ADEDeepLinkURLParsing.isADELinkScheme(url.scheme),
+           let host = url.host?.lowercased(),
+           host == "lane-share" || host == "lane-share-link" || host == "lane-share-request" {
+            return true
+        }
+        return false
     }
 }
 

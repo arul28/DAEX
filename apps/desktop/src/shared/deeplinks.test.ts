@@ -585,8 +585,20 @@ describe("parseDeeplink — automation-run", () => {
 });
 
 describe("looksLikeAdeDeeplink", () => {
-  it("matches ade:// urls", () => {
+  it("matches ade://, daex://, ade-beta://, and daex-beta:// urls", () => {
     expect(looksLikeAdeDeeplink("ade://lane/abc")).toBe(true);
+    expect(looksLikeAdeDeeplink("daex://lane/abc")).toBe(true);
+    expect(looksLikeAdeDeeplink("daex-beta://lane/abc")).toBe(true);
+    expect(looksLikeAdeDeeplink("ade-beta://lane/abc")).toBe(true);
+    expect(expectOk(parseDeeplink(`daex-beta://lane/${UUID}`))).toEqual({ kind: "lane", laneId: UUID });
+    expect(expectOk(parseDeeplink(`ade-beta://lane-share/ls_${"a".repeat(32)}`))).toEqual({
+      kind: "lane-share",
+      grantId: `ls_${"a".repeat(32)}`,
+    });
+    expect(expectOk(parseDeeplink(`daex-beta://lane-share-link/lk_${"b".repeat(32)}`))).toEqual({
+      kind: "lane-share-link",
+      token: `lk_${"b".repeat(32)}`,
+    });
   });
 
   it("matches https://ade-app.dev/open and https://daex.dev/open urls", () => {
