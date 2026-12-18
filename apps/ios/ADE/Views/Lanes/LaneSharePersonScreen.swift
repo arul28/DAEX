@@ -123,7 +123,8 @@ struct LaneSharePersonScreen: View {
       }
 
       Section {
-        if entry.local && !pending && (entry.state == "pending" || entry.inviteExpired()) {
+        let hasEmail = !(entry.receiverEmail?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+        if entry.local && !pending && hasEmail && (entry.state == "pending" || entry.inviteExpired()) {
           ADESettingsActionRow(title: "Resend invite", symbol: "envelope.arrow.triangle.branch", disabled: model.isBusy || model.blocked) {
             Task {
               if let sentGrantId = await model.resend(entry, sync: syncService) {

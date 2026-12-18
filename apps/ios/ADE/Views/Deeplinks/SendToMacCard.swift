@@ -327,7 +327,7 @@ struct SendToMacCard: View {
         .accessibilityHidden(true)
 
       Text("Open on your computer")
-        .font(.system(size: 20, weight: .semibold))
+        .font(.title3.weight(.semibold))
         .tracking(-0.3)
         .foregroundStyle(ADEColor.textPrimary)
         .multilineTextAlignment(.center)

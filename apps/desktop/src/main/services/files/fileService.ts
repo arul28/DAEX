@@ -1128,11 +1128,16 @@ export function createFileService({
     return cached?.snapshot ?? emptyGitStatusSnapshot;
   };
 
+  const isUnsharedLanePath = (rel: string): boolean => {
+    const segments = rel.replace(/\\/g, "/").split("/");
+    return isAdeDirName(segments[0] ?? "") || segments.some((seg) => seg.toLowerCase() === ".git");
+  };
+
   /**
    * A lane-sharing guest's read (`refuseIgnored`): refuses a file under
-   * `.ade/` (ADE's own state), a file git ignores (`.env`, keys, build
-   * output), and a link that resolves to either. Git answers fresh, not from
-   * the tree's cache; when git cannot answer, the read is refused.
+   * `.ade/` / `.daex/` (ADE's own state), `.git/`, a file git ignores (`.env`,
+   * keys, build output), and a link that resolves to any of them. Git answers
+   * fresh, not from the tree's cache; when git cannot answer, the read is refused.
    */
   const assertSharedReadable = async (rootPath: string, normalizedRel: string, absPath: string): Promise<void> => {
     const refuse = (): never => {
@@ -1147,7 +1152,7 @@ export function createFileService({
       refuse();
     }
     for (const rel of candidates) {
-      if (isAdeDirName(rel.split("/")[0] ?? "")) refuse();
+      if (isUnsharedLanePath(rel)) refuse();
     }
     const ignored = await runGitCheckIgnoreBatch({ cwd: rootPath, paths: [...candidates], noIndex: true });
     if (!ignored || [...candidates].some((rel) => ignored.has(normalizeRelative(rel)))) refuse();
@@ -1155,14 +1160,15 @@ export function createFileService({
 
   /**
    * Filters search/quick-open results for a lane-sharing guest (`refuseIgnored`):
-   * drops `.ade/` paths and asks git fresh so tracked-but-gitignored files
-   * (returned by `git grep`) never leak. Fails closed if git cannot answer.
+   * drops `.ade/` / `.daex/` and `.git/` paths and asks git fresh so
+   * tracked-but-gitignored files (returned by `git grep`) never leak. Fails
+   * closed if git cannot answer.
    */
   const filterSharedVisibleItems = async <T extends { path: string }>(rootPath: string, items: T[]): Promise<T[]> => {
     const normalized: Array<{ item: T; rel: string }> = [];
     for (const item of items) {
       const rel = normalizeRelative(item.path);
-      if (rel && !isAdeDirName(rel.split("/")[0] ?? "")) normalized.push({ item, rel });
+      if (rel && !isUnsharedLanePath(rel)) normalized.push({ item, rel });
     }
     if (normalized.length === 0) return [];
     const uniquePaths = [...new Set(normalized.map((entry) => entry.rel))];

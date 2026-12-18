@@ -23,6 +23,9 @@
 //    writes the same shape from the 256 px PNG inside icon.beta.icns, so no
 //    image tool is needed on the runner. build-music-host-win.mjs embeds the
 //    same file, so the music host's icon follows the track too.
+// 4. build.protocols[0].schemes gains "ade-beta" and "daex-beta" so Beta
+//    packages register the beta URL schemes while Stable builds only register
+//    "ade" and "daex".
 //
 // productName and appId are never touched: both tracks are the same app.
 import fs from "node:fs";
@@ -79,6 +82,12 @@ export function applyBuildTrack({ tag, root = desktopRoot }) {
   const appId = pkg.build?.appId;
   pkg.build.detectUpdateChannel = false;
   pkg.build.mac = { ...pkg.build.mac, icon: "build/icon.beta.icns" };
+  if (Array.isArray(pkg.build.protocols) && pkg.build.protocols[0] && Array.isArray(pkg.build.protocols[0].schemes)) {
+    const schemes = new Set(pkg.build.protocols[0].schemes);
+    schemes.add("ade-beta");
+    schemes.add("daex-beta");
+    pkg.build.protocols[0].schemes = [...schemes];
+  }
   fs.writeFileSync(packagePath, `${JSON.stringify(pkg, null, 2)}\n`);
   if (pkg.build.productName !== productName || pkg.build.appId !== appId) {
     throw new Error("Beta packaging must keep productName and appId.");
@@ -90,7 +99,7 @@ export function applyBuildTrack({ tag, root = desktopRoot }) {
   const png = square.find((entry) => entry.type === "ic08") ?? square[0];
   if (!png) throw new Error("build/icon.beta.icns has no 256x256 PNG entry to build the Windows icon from.");
   fs.writeFileSync(path.join(root, "build", "icon.ico"), icoFromPng256(png.data));
-  console.log(`[build-track] ${tag} is a Beta build: detectUpdateChannel=false, orange mac icon, orange build/icon.ico (${png.type}).`);
+  console.log(`[build-track] ${tag} is a Beta build: detectUpdateChannel=false, beta schemes, orange mac icon, orange build/icon.ico (${png.type}).`);
   return true;
 }
 

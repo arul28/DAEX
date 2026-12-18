@@ -123,7 +123,7 @@ import { LaneEmojiGlyph } from "../lanes/LaneEmojiGlyph";
 import { useShowHeldPage } from "../app/projectSidebar/ProjectSidebarSlot";
 import { SmartTooltip } from "../ui/SmartTooltip";
 import { cn } from "../ui/cn";
-import { LaneShareGuestShelfRows, useLaneShareGuestShelfShares } from "../laneShare/guest/LaneShareGuestShelf";
+import { LaneShareGuestShelfRows, useLaneShareGuestShelfShares, useLaneShareGuestWaitingCount } from "../laneShare/guest/LaneShareGuestShelf";
 import { branchNameFromRef } from "../prs/shared/laneBranchTargets";
 import { buildPrsRouteSearch } from "../prs/prsRouteState";
 import { bindingChipLabel, fireBinding, getEffectiveBinding } from "../../lib/keybindings";
@@ -1757,6 +1757,8 @@ export const SessionListPane = React.memo(function SessionListPane({
   // the board draws elsewhere and this pane keeps behaving as a list.
   const boardReplacesList = isBoard && boardHost === undefined;
   const guestShares = useLaneShareGuestShelfShares();
+  const guestWaitingCount = useLaneShareGuestWaitingCount();
+  const guestShelfCount = guestShares.length + guestWaitingCount;
   const normalizedFilterLaneId = filterLaneId.trim();
   const laneFilterActive = normalizedFilterLaneId.length > 0 && normalizedFilterLaneId !== "all";
   const chipFiltersActive = !isWorkSessionFilterEmpty(workSessionFilters);
@@ -6662,9 +6664,9 @@ export const SessionListPane = React.memo(function SessionListPane({
                 : renderGroupedByStatusList()}
           </SessionListViewportProvider>
         )}
-        {/* Lanes other accounts share with this one. Their own group, keyed by
-            grant, never mixed with this project's lanes. Absent with no share. */}
-        {!boardReplacesList && guestShares.length > 0 ? (
+        {/* Lanes other accounts share with this one (and pending join asks).
+            Their own group, keyed by grant, never mixed with this project's lanes. */}
+        {!boardReplacesList && guestShelfCount > 0 ? (
           <div className={cn(SESSION_LIST_BLEED_CLASS, "px-1 pb-2")}>
             <StickyGroupHeader
               sectionId="lane-shelf:shared-with-me"
@@ -6672,7 +6674,7 @@ export const SessionListPane = React.memo(function SessionListPane({
               label="Shared with me"
               variant="quiet-shelf"
               heading
-              count={guestShares.length}
+              count={guestShelfCount}
               collapsed={isQuietShelfCollapsed(workCollapsedSectionIds, "lane-shelf:shared-with-me")}
               onToggleCollapsed={() => toggleWorkSectionCollapsed(quietShelfOpenMarker("lane-shelf:shared-with-me"))}
             >

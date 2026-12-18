@@ -2,8 +2,8 @@ import { UNREADABLE_REQUEST_MESSAGE, fail, json } from "../cloud/http";
 import { boundedDisplayText } from "../displayText";
 import { logLaneShare } from "../logging";
 import { sha256Hex, utcDayKey } from "../sinkUtils";
-import { trustedHttpsOrigin } from "../trustedOrigin";
 import { budgetedClerkProfile, type ClerkProfile } from "./clerkProfile";
+import { hasGuestPushRelay, notifyLaneShareGuest, scheduleGuestPush } from "./guestPush";
 import {
   LANE_SHARE_GRANT_ID_PATTERN as GRANT_ID,
   LANE_SHARE_MAX_GUESTS_PER_LANE,
@@ -99,78 +99,6 @@ export type LaneShareLinkOptions = {
   wakeComputer?: LaneShareGuestWake;
   waitUntil?: (promise: Promise<unknown>) => void;
 };
-
-/**
- * Runs a best-effort guest push in the background via Cloudflare's `waitUntil`
- * so invite and approval responses never block on Clerk lookups or relay I/O
- * (eliminating both latency and an account-existence timing oracle).
- */
-export function scheduleGuestPush(
-  options: Pick<LaneShareLinkOptions, "waitUntil"> | undefined,
-  task: () => Promise<unknown>,
-): void {
-  const promise = Promise.resolve().then(task).catch(() => {});
-  if (options?.waitUntil) {
-    options.waitUntil(promise);
-  }
-}
-
-type LaneShareRelayEnv = LaneShareEnv & {
-  PUSH_RELAY_URL?: string;
-  ACTIVITY_RELAY?: { fetch: typeof fetch };
-  DIRECTORY_AUTH_SECRET?: string;
-};
-
-const GUEST_NOTIFY_TIMEOUT_MS = 5_000;
-
-/** True when the Worker has the push-relay service binding and shared auth secret to notify a guest account. */
-export function hasGuestPushRelay(env: LaneShareEnv): boolean {
-  const relayEnv = env as LaneShareRelayEnv;
-  return Boolean(
-    trustedHttpsOrigin(relayEnv.PUSH_RELAY_URL)
-    && relayEnv.ACTIVITY_RELAY
-    && relayEnv.DIRECTORY_AUTH_SECRET?.trim(),
-  );
-}
-
-/**
- * Best-effort account push to a lane-share guest through `ade-push-relay`
- * (`POST /directory/accounts/<userId>/notify`). Degrades silently when the
- * relay is unconfigured, unreachable, or the recipient has no registered push device.
- */
-export async function notifyLaneShareGuest(
-  env: LaneShareEnv,
-  receiverUserId: string,
-  note: { title: string; body: string; grantId: string },
-): Promise<void> {
-  const relayEnv = env as LaneShareRelayEnv;
-  const base = trustedHttpsOrigin(relayEnv.PUSH_RELAY_URL);
-  const relay = relayEnv.ACTIVITY_RELAY;
-  const secret = relayEnv.DIRECTORY_AUTH_SECRET?.trim();
-  const targetUserId = receiverUserId.trim();
-  if (!base || !relay || !secret || !targetUserId) return;
-  try {
-    const response = await relay.fetch(`${base}/directory/accounts/${encodeURIComponent(targetUserId)}/notify`, {
-      method: "POST",
-      headers: {
-        accept: "application/json",
-        "content-type": "application/json",
-        "x-ade-directory-auth": secret,
-      },
-      body: JSON.stringify({
-        title: note.title.slice(0, 120),
-        body: note.body.slice(0, 400),
-        deepLink: `daex://lane-share/${encodeURIComponent(note.grantId)}`,
-        kind: "needs_you",
-      }),
-      redirect: "manual",
-      signal: AbortSignal.timeout(GUEST_NOTIFY_TIMEOUT_MS),
-    });
-    await response.body?.cancel().catch(() => {});
-  } catch {
-    // Non-fatal: push delivery never blocks an invite or approval.
-  }
-}
 
 type LinkRow = {
   id: string;
@@ -1197,12 +1125,15 @@ async function handleApprove(
   }
   logLaneShare({ event: "lane_share.request_approved", userId, grantId: grantId ?? undefined, code: row.kind });
   if (grantId && (row.kind === "join" || row.kind === "upgrade") && hasGuestPushRelay(env)) {
-    const owner = row.giver_label?.trim() || "Someone";
-    const lane = row.lane_label?.trim() || "a lane";
+    // Lock-screen privacy: never include user-controlled lane or project labels in APNs payloads.
     const note = row.kind === "join"
-      ? { title: `${owner} let you into ${lane}`, body: "Open DAEX to view the shared lane.", grantId }
-      : { title: `${owner} updated your access on ${lane}`, body: "Open DAEX to continue collaborating.", grantId };
-    scheduleGuestPush(options, () => notifyLaneShareGuest(env, row.requester_user_id, note));
+      ? { title: "Lane access approved", body: "Open DAEX to view this shared lane.", grantId }
+      : { title: "Lane access updated", body: "Open DAEX to view this shared lane.", grantId };
+    scheduleGuestPush(
+      options,
+      () => notifyLaneShareGuest(env, row.requester_user_id, note),
+      { userId: row.requester_user_id, grantId },
+    );
   }
   const decision: LaneShareRequestDecision = {
     request: giverRequestView(await reloadRequest(env, row.id), now),

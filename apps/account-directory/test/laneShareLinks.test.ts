@@ -411,12 +411,13 @@ describe("one person, one state per lane", () => {
       url: `https://relay.test/directory/accounts/${encodeURIComponent(SECOND)}/notify`,
       auth: "dir-secret",
       body: {
-        title: "Gia shared Fix login",
-        body: "Open DAEX to accept the invite.",
+        title: "Shared lane invite",
+        body: "Someone shared a lane with you. Open DAEX to view.",
         deepLink: `daex://lane-share/${directGrant.id}`,
         kind: "needs_you",
       },
     });
+    expect(JSON.stringify(pushed[0]!.body)).not.toContain(LINK_BASE.laneLabel);
 
     // 2. Approving a guest's knock request returns before push-relay completes.
     const link = await makeLink("knock");
@@ -436,12 +437,13 @@ describe("one person, one state per lane", () => {
       url: `https://relay.test/directory/accounts/${encodeURIComponent(KNOCKER)}/notify`,
       auth: "dir-secret",
       body: {
-        title: "Gia let you into Fix login",
-        body: "Open DAEX to view the shared lane.",
+        title: "Lane access approved",
+        body: "Open DAEX to view this shared lane.",
         deepLink: `daex://lane-share/${approved.grant!.id}`,
         kind: "needs_you",
       },
     });
+    expect(JSON.stringify(pushed[1]!.body)).not.toContain(LINK_BASE.laneLabel);
 
     // 3. Push relay failure never breaks invite creation or leaks rejections into waitUntil.
     failPush = true;

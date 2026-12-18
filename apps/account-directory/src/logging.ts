@@ -374,7 +374,9 @@ export function logLaneShare(args: {
     | "lane_share.recovery_failed"
     | "lane_share.clerk_cache_write_failed"
     | "lane_share.clerk_cache_delete_failed"
-    | "lane_share.clerk_cache_read_failed";
+    | "lane_share.clerk_cache_read_failed"
+    | "lane_share.guest_push_failed"
+    | "lane_share.guest_push_lookup_failed";
   userId: string;
   grantId?: string;
   code?: string;

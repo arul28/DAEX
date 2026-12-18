@@ -1,4 +1,7 @@
+import os
 import SwiftUI
+
+private let laneShareLinkSheetLog = Logger(subsystem: "com.ade.ios", category: "laneShareLink")
 
 // The guest's side of a share link or invite on the phone, and the app-root
 // host that presents every guest surface (`laneShareGuestHost()`):
@@ -34,180 +37,6 @@ enum LaneShareGuestSheetItem: Identifiable, Equatable {
   }
 }
 
-private struct LaneShareGuestCoverItem: Identifiable {
-  let id: String
-}
-
-/// Opens a shared lane from a sheet or Settings: closes what covers the root
-/// first, then presents the lane from the last sheet's `onDismiss` (a cover
-/// presented into a closing sheet is dropped).
-@MainActor
-func laneShareEnterGuestLaneClosingSettings(_ grantId: String, sync: SyncService) {
-  LaneShareGuestPresenter.shared.afterClosingRootSheets(sync: sync) {
-    LaneShareGuestPresenter.shared.enterGuestLane(grantId: grantId)
-  }
-}
-
-/// Root sheets report themselves to `LaneShareGuestPresenter`, so a guest
-/// surface waits for the last one to finish closing.
-extension View {
-  /// Marks this as the content of a root sheet or cover named `name`; pair it
-  /// with `onDismiss: { LaneShareGuestPresenter.shared.rootSheetDismissed(name) }`.
-  /// Gone without its own `onDismiss` (closed with a sheet it sat on): no
-  /// longer counted, so nothing waits on it forever.
-  @MainActor func laneShareRootSheet(_ name: String) -> some View {
-    onAppear { LaneShareGuestPresenter.shared.rootSheetAppeared(name) }
-      .onDisappear { LaneShareGuestPresenter.shared.rootSheetDisappeared(name) }
-  }
-}
-
-private struct LaneShareGuestHost: ViewModifier {
-  @EnvironmentObject private var accountService: AccountService
-  @ObservedObject private var syncPublishes = SyncMenuSafePublisher.shared
-  @Environment(\.scenePhase) private var scenePhase
-  @Environment(\.accessibilityReduceMotion) private var reduceMotion
-
-  private var presenter: LaneShareGuestPresenter { .shared }
-  private var store: LaneShareGuestStore { .shared }
-  private static let linkSheet = "lane-share-link"
-
-  private var sheetItem: LaneShareGuestSheetItem? {
-    if let token = presenter.pendingLinkToken { return .link(token) }
-    if let grantId = presenter.pendingInviteGrantId { return .invite(grantId) }
-    return nil
-  }
-
-  /// The account and the app coming to the front: each change reads the directory again.
-  private var refreshKey: String {
-    "\(accountService.isSignedIn)|\(accountService.identity?.userId ?? "")|\(scenePhase == .active)"
-  }
-
-  func body(content: Content) -> some View {
-    content
-      .sheet(item: Binding(
-        get: { sheetItem },
-        set: { next in
-          guard next == nil else { return }
-          presenter.dismissLink()
-          presenter.dismissInvite()
-        }
-      ), onDismiss: { presenter.rootSheetDismissed(Self.linkSheet) }) { item in
-        LaneShareLinkSheet(item: item)
-          .laneShareRootSheet(Self.linkSheet)
-      }
-      .fullScreenCover(item: Binding(
-        get: { presenter.activeGuestGrantId.map(LaneShareGuestCoverItem.init(id:)) },
-        set: { if $0 == nil { presenter.dismissGuest() } }
-      ), onDismiss: { presenter.rootSheetDismissed(LaneShareGuestPresenter.guestLaneSheet) }) { cover in
-        LaneShareGuestScreen(grantId: cover.id)
-          .laneShareRootSheet(LaneShareGuestPresenter.guestLaneSheet)
-      }
-      .overlay(alignment: .top) {
-        approvalBanner
-          .animation(reduceMotion ? nil : .spring(response: 0.35, dampingFraction: 0.86), value: store.approvedBanner)
-      }
-      .task(id: refreshKey) {
-        store.syncAccountBoundary()
-        guard accountService.isSignedIn else {
-          presenter.dismissAll()
-          return
-        }
-        guard scenePhase == .active else { return }
-        await store.refreshAll(force: true)
-        // While in front: a request waiting on someone is read every minute,
-        // so its approval (and the Hub's pill) shows without a pull.
-        while !Task.isCancelled {
-          try? await Task.sleep(for: .seconds(60))
-          guard !Task.isCancelled else { return }
-          await store.refreshAll(force: !store.pendingOutgoingRequests.isEmpty || store.actionNeededCount > 0)
-        }
-      }
-  }
-
-  @ViewBuilder
-  private var approvalBanner: some View {
-    if let banner = store.approvedBanner, presenter.activeGuestGrantId != banner.grantId {
-      LaneShareGuestApprovalToast(
-        banner: banner,
-        onOpen: {
-          store.dismissApprovedBanner()
-          laneShareEnterGuestLaneClosingSettings(banner.grantId, sync: syncPublishes.service)
-        },
-        onDismiss: { store.dismissApprovedBanner() }
-      )
-      .padding(.horizontal, 20)
-      .padding(.top, 8)
-      .transition(.move(edge: .top).combined(with: .opacity))
-      .task(id: banner.id) {
-        try? await Task.sleep(for: .seconds(10))
-        if store.approvedBanner?.id == banner.id { store.dismissApprovedBanner() }
-      }
-    }
-  }
-}
-
-extension View {
-  /// Presents the guest's link sheet, invite sheet and shared lane, and the
-  /// approval banner; reads the directory on sign-in and coming to the front.
-  func laneShareGuestHost() -> some View {
-    modifier(LaneShareGuestHost())
-  }
-}
-
-/// "✓ Harris let you into Finance", with Open, on faintly emerald glass.
-private struct LaneShareGuestApprovalToast: View {
-  let banner: LaneShareGuestApprovalBanner
-  let onOpen: () -> Void
-  let onDismiss: () -> Void
-  @Environment(\.accessibilityReduceMotion) private var reduceMotion
-  @State private var arrived = 0
-
-  var body: some View {
-    HStack(spacing: 10) {
-      Image(systemName: "checkmark.circle.fill")
-        .font(.system(size: 17, weight: .semibold))
-        .foregroundStyle(ADEColor.success)
-        .symbolEffect(.bounce, value: arrived)
-        .accessibilityHidden(true)
-      Text("\(banner.giverLabel) let you into \(banner.laneLabel)")
-        .font(.system(.footnote, design: .rounded).weight(.semibold))
-        .foregroundStyle(ADEColor.textPrimary)
-        .lineLimit(2)
-      Spacer(minLength: 4)
-      Button(action: onOpen) {
-        Text("Open")
-          .font(.footnote.weight(.semibold))
-          .foregroundStyle(.white)
-          .padding(.horizontal, 14)
-          .frame(minHeight: 30)
-          .background(ADEColor.accent, in: Capsule())
-          .frame(minHeight: 44)
-          .contentShape(Rectangle())
-      }
-      .buttonStyle(.plain)
-      .accessibilityLabel("Open \(banner.laneLabel)")
-      Button(action: onDismiss) {
-        Image(systemName: "xmark")
-          .font(.system(size: 11, weight: .semibold))
-          .foregroundStyle(ADEColor.textMuted)
-          .frame(width: 30, height: 44)
-          .contentShape(Rectangle())
-      }
-      .buttonStyle(.plain)
-      .accessibilityLabel("Dismiss")
-    }
-    .padding(.leading, 14)
-    .padding(.trailing, 6)
-    .glassEffect(.regular.tint(ADEColor.success.opacity(0.08)).interactive(), in: Capsule())
-    .shadow(color: .black.opacity(0.12), radius: 14, y: 6)
-    .accessibilityElement(children: .contain)
-    .onAppear {
-      ADEHaptics.success()
-      if !reduceMotion { arrived += 1 }
-    }
-  }
-}
-
 // MARK: - Link and invite sheet
 
 /// The guest's invitation pass. One elevated card carries the owner, the lane
@@ -223,6 +52,7 @@ struct LaneShareLinkSheet: View {
   @State private var note = ""
   @State private var busy = false
   @State private var errorText: String?
+  @State private var presentationGeneration = 0
   /// Bumped when "Request sent" lands, to bounce its check.
   @State private var sentBounce = 0
   /// The sent emblem's halo, grown in once.
@@ -330,6 +160,12 @@ struct LaneShareLinkSheet: View {
   // MARK: Loading
 
   private func load() async {
+    presentationGeneration += 1
+    let gen = presentationGeneration
+    let expectedItemId = item.id
+    phase = .loading
+    busy = false
+    note = ""
     errorText = nil
     switch item {
     case .preview(let visit):
@@ -337,18 +173,20 @@ struct LaneShareLinkSheet: View {
     case .link(let token):
       do {
         let visit = try await store.visitLink(token: token)
+        guard gen == presentationGeneration, item.id == expectedItemId else { return }
         phase = resolvedPhase(for: visit)
       } catch {
+        guard gen == presentationGeneration, item.id == expectedItemId else { return }
         phase = .failed(laneShareGuestProblemFromError(error))
       }
     case .invite(let grantId):
       var entry = store.received.first { $0.grantId == grantId }
       if entry == nil {
         await store.refreshReceived()
+        guard gen == presentationGeneration, item.id == expectedItemId else { return }
         entry = store.received.first { $0.grantId == grantId }
       }
       guard let entry else {
-        // Not in this account's list (yet): the lane screen asks the directory itself.
         enter(grantId)
         return
       }
@@ -586,7 +424,7 @@ struct LaneShareLinkSheet: View {
           )
           .animation(.easeOut(duration: 0.15), value: noteFocused)
           .onChange(of: note) { _, next in
-            if next.count > 500 { note = String(next.prefix(500)) }
+            if next.count > 280 { note = String(next.prefix(280)) }
           }
         if let email = AccountService.shared.identity?.email?.nonEmpty {
           Text("Asking as \(email)")
@@ -730,9 +568,8 @@ struct LaneShareLinkSheet: View {
       }
       .buttonStyle(LaneShareTactileButtonStyle(wide: true))
     }
-    .task(id: visit.ownerLaneId ?? "") {
+    .task(id: "\(visit.ownerLaneId ?? "")|\(machine?.id ?? "")|\(syncService.connectionState == .connected)") {
       guard let machine, let laneId else { return }
-      // Off to the lane once this sheet has gone (from its `onDismiss`).
       let sync = syncService
       let request = LaneNavigationRequest(laneId: machine.navigationLaneId(laneId), projectName: visit.projectLabel)
       presenter.afterClosingRootSheets(sync: sync) { sync.requestedLaneNavigation = request }
@@ -784,12 +621,15 @@ struct LaneShareLinkSheet: View {
 
   private func requestAccess(_ visit: LaneShareLinkVisit) async {
     guard let token = linkToken, !busy else { return }
+    let (gen, expectedId) = (presentationGeneration, item.id)
     busy = true
     errorText = nil
-    defer { busy = false }
+    defer { if gen == presentationGeneration { busy = false } }
     do {
       let trimmed = note.trimmingCharacters(in: .whitespacesAndNewlines)
-      switch try await store.joinLink(token: token, note: trimmed.isEmpty ? nil : trimmed) {
+      let result = try await store.joinLink(token: token, note: trimmed.isEmpty ? nil : trimmed)
+      guard gen == presentationGeneration, item.id == expectedId else { return }
+      switch result {
       case .requested(let request):
         ADEHaptics.success()
         phase = .sent(owner: owner(visit), lane: lane(visit), request: request)
@@ -800,6 +640,7 @@ struct LaneShareLinkSheet: View {
         enter(grantId)
       }
     } catch {
+      guard gen == presentationGeneration, item.id == expectedId else { return }
       ADEHaptics.error()
       errorText = laneShareGuestProblemFromError(error).message
     }
@@ -807,11 +648,14 @@ struct LaneShareLinkSheet: View {
 
   private func join(_ visit: LaneShareLinkVisit) async {
     guard let token = linkToken, !busy else { return }
+    let (gen, expectedId) = (presentationGeneration, item.id)
     busy = true
     errorText = nil
-    defer { busy = false }
+    defer { if gen == presentationGeneration { busy = false } }
     do {
-      switch try await store.joinLink(token: token) {
+      let result = try await store.joinLink(token: token)
+      guard gen == presentationGeneration, item.id == expectedId else { return }
+      switch result {
       case .joined(let entry):
         ADEHaptics.success()
         enter(entry.grantId)
@@ -821,6 +665,7 @@ struct LaneShareLinkSheet: View {
         phase = .sent(owner: owner(visit), lane: lane(visit), request: request)
       }
     } catch {
+      guard gen == presentationGeneration, item.id == expectedId else { return }
       ADEHaptics.error()
       errorText = laneShareGuestProblemFromError(error).message
     }
@@ -828,14 +673,17 @@ struct LaneShareLinkSheet: View {
 
   private func withdraw(_ request: LaneShareOutgoingRequest) async {
     guard !busy else { return }
+    let (gen, expectedId) = (presentationGeneration, item.id)
     busy = true
     errorText = nil
-    defer { busy = false }
+    defer { if gen == presentationGeneration { busy = false } }
     do {
       try await store.withdrawRequest(requestId: request.id)
+      guard gen == presentationGeneration, item.id == expectedId else { return }
       ADEHaptics.success()
       close()
     } catch {
+      guard gen == presentationGeneration, item.id == expectedId else { return }
       ADEHaptics.error()
       errorText = laneShareGuestProblemFromError(error).message
     }
@@ -843,14 +691,17 @@ struct LaneShareLinkSheet: View {
 
   private func accept(_ entry: LaneShareReceivedEntry) async {
     guard !busy else { return }
+    let (gen, expectedId) = (presentationGeneration, item.id)
     busy = true
     errorText = nil
-    defer { busy = false }
+    defer { if gen == presentationGeneration { busy = false } }
     do {
       try await store.acceptInvite(grantId: entry.grantId)
+      guard gen == presentationGeneration, item.id == expectedId else { return }
       ADEHaptics.success()
       enter(entry.grantId)
     } catch {
+      guard gen == presentationGeneration, item.id == expectedId else { return }
       ADEHaptics.error()
       errorText = laneShareGuestProblemFromError(error).message
     }
@@ -858,50 +709,97 @@ struct LaneShareLinkSheet: View {
 
   private func decline(_ entry: LaneShareReceivedEntry) async {
     guard !busy else { return }
+    let (gen, expectedId) = (presentationGeneration, item.id)
     busy = true
     errorText = nil
-    defer { busy = false }
+    defer { if gen == presentationGeneration { busy = false } }
     do {
       try await store.leaveShare(grantId: entry.grantId)
+      guard gen == presentationGeneration, item.id == expectedId else { return }
       ADEHaptics.success()
       close()
     } catch {
+      guard gen == presentationGeneration, item.id == expectedId else { return }
       ADEHaptics.error()
       errorText = laneShareGuestProblemFromError(error).message
     }
   }
 
-  /// Reads the directory every few seconds while "Request sent" shows; opens
-  /// the lane once it is approved, and says so if they said no.
+  /// Polls `GET /lane-shares/links/:token` every 15s while "Request sent" shows;
+  /// refreshes full directory lists only once approved/answered.
   private func watchApproval(of request: LaneShareOutgoingRequest) async {
     if case .preview = item { return }
+    let (gen, expectedId) = (presentationGeneration, item.id)
     while !Task.isCancelled {
-      try? await Task.sleep(for: .seconds(5))
-      guard !Task.isCancelled else { return }
-      await store.refreshAll(force: true)
-      if let banner = store.approvedBanner, banner.requestId == request.id {
+      guard gen == presentationGeneration, item.id == expectedId else { return }
+      if let banner = store.approvedBanner, bannerMatches(banner, request: request) {
         store.dismissApprovedBanner()
         enter(banner.grantId)
         return
       }
-      guard let current = store.outgoingRequests.first(where: { $0.id == request.id }) else { continue }
-      switch current.state {
-      case "approved":
-        if let grantId = current.resultGrantId {
-          store.dismissApprovedBanner()
-          enter(grantId)
-          return
-        }
-      case "denied":
-        phase = .failed(LaneShareGuestProblem(code: "denied", message: "\(firstName(current.ownerDisplayName)) declined for now. You can ask again tomorrow."))
+      try? await Task.sleep(for: .seconds(15))
+      guard !Task.isCancelled, gen == presentationGeneration, item.id == expectedId else { return }
+      if let banner = store.approvedBanner, bannerMatches(banner, request: request) {
+        store.dismissApprovedBanner()
+        enter(banner.grantId)
         return
-      case "expired", "withdrawn":
-        phase = .failed(LaneShareGuestProblem(code: current.state, message: "This request is no longer active."))
-        return
-      default:
+      }
+      guard let token = linkToken else { continue }
+      let visit: LaneShareLinkVisit
+      do {
+        visit = try await store.visitLink(token: token)
+      } catch {
+        laneShareLinkSheetLog.warning("watchApproval visitLink failed: \(error.localizedDescription, privacy: .public)")
         continue
       }
+      guard !Task.isCancelled, gen == presentationGeneration, item.id == expectedId else { return }
+      if let grantId = visit.grantId {
+        await store.refreshAll(force: true)
+        guard gen == presentationGeneration, item.id == expectedId else { return }
+        store.dismissApprovedBanner()
+        enter(grantId)
+        return
+      }
+      if let current = visit.request {
+        switch current.state {
+        case "approved":
+          if let grantId = current.resultGrantId {
+            await store.refreshAll(force: true)
+            guard gen == presentationGeneration, item.id == expectedId else { return }
+            store.dismissApprovedBanner()
+            enter(grantId)
+            return
+          }
+        case "denied":
+          await store.refreshAll(force: true)
+          guard gen == presentationGeneration, item.id == expectedId else { return }
+          phase = .failed(LaneShareGuestProblem(code: "denied", message: "\(firstName(current.ownerDisplayName)) declined for now. You can ask again tomorrow."))
+          return
+        case "expired", "withdrawn":
+          await store.refreshAll(force: true)
+          guard gen == presentationGeneration, item.id == expectedId else { return }
+          phase = .failed(LaneShareGuestProblem(code: current.state, message: "This request is no longer active."))
+          return
+        default:
+          continue
+        }
+      } else if visit.state != "open" {
+        await store.refreshAll(force: true)
+        guard gen == presentationGeneration, item.id == expectedId else { return }
+        phase = .closed(visit)
+        return
+      }
     }
+  }
+
+  private func bannerMatches(_ banner: LaneShareGuestApprovalBanner, request: LaneShareOutgoingRequest) -> Bool {
+    if let bannerReqId = banner.requestId {
+      return bannerReqId == request.id
+    }
+    if let grantId = request.resultGrantId ?? request.grantId, banner.grantId == grantId {
+      return true
+    }
+    return banner.laneLabel == request.laneDisplayName && banner.giverLabel == request.ownerDisplayName
   }
 }
 

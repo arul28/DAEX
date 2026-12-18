@@ -37,13 +37,19 @@ final class LaneShareGuestDirectoryClient {
     return grants.compactMap { row -> LaneShareGivenDirectoryEntry? in
       guard let obj = row as? [String: Any],
             let id = obj["id"] as? String,
-            LaneShareValidation.isValidGrantId(id),
-            let data = try? JSONSerialization.data(withJSONObject: obj),
-            var entry = try? JSONDecoder().decode(LaneShareGivenDirectoryEntry.self, from: data) else {
+            LaneShareValidation.isValidGrantId(id) else {
+        laneShareDirectoryLog.warning("listGiven dropped row with missing or invalid grant id")
         return nil
       }
-      entry.local = false
-      return entry
+      do {
+        let data = try JSONSerialization.data(withJSONObject: obj)
+        var entry = try JSONDecoder().decode(LaneShareGivenDirectoryEntry.self, from: data)
+        entry.local = false
+        return entry
+      } catch {
+        laneShareDirectoryLog.warning("listGiven dropped malformed grant id=\(id, privacy: .public) error=\(error.localizedDescription, privacy: .public)")
+        return nil
+      }
     }
   }
 
@@ -56,12 +62,17 @@ final class LaneShareGuestDirectoryClient {
     return list.compactMap { row -> LaneShareRequest? in
       guard let obj = row as? [String: Any],
             let id = obj["id"] as? String,
-            LaneShareValidation.isValidRequestId(id),
-            let data = try? JSONSerialization.data(withJSONObject: obj),
-            let req = try? JSONDecoder().decode(LaneShareRequest.self, from: data) else {
+            LaneShareValidation.isValidRequestId(id) else {
+        laneShareDirectoryLog.warning("listIncomingRequests dropped row with missing or invalid request id")
         return nil
       }
-      return req
+      do {
+        let data = try JSONSerialization.data(withJSONObject: obj)
+        return try JSONDecoder().decode(LaneShareRequest.self, from: data)
+      } catch {
+        laneShareDirectoryLog.warning("listIncomingRequests dropped malformed request id=\(id, privacy: .public) error=\(error.localizedDescription, privacy: .public)")
+        return nil
+      }
     }
   }
 
@@ -106,12 +117,17 @@ final class LaneShareGuestDirectoryClient {
     let shares = grants.compactMap { row -> LaneShareReceivedEntry? in
       guard let obj = row as? [String: Any],
             let id = obj["id"] as? String,
-            LaneShareValidation.isValidGrantId(id),
-            let data = try? JSONSerialization.data(withJSONObject: obj),
-            let entry = try? JSONDecoder().decode(LaneShareReceivedEntry.self, from: data) else {
+            LaneShareValidation.isValidGrantId(id) else {
+        laneShareDirectoryLog.warning("listReceived dropped row with missing or invalid grant id")
         return nil
       }
-      return entry
+      do {
+        let data = try JSONSerialization.data(withJSONObject: obj)
+        return try JSONDecoder().decode(LaneShareReceivedEntry.self, from: data)
+      } catch {
+        laneShareDirectoryLog.warning("listReceived dropped malformed grant id=\(id, privacy: .public) error=\(error.localizedDescription, privacy: .public)")
+        return nil
+      }
     }
     return LaneShareReceivedResult(shares: shares, pendingInvitesUnavailable: pendingUnavailable)
   }
@@ -155,15 +171,23 @@ final class LaneShareGuestDirectoryClient {
   func visitLink(token rawToken: String) async throws -> LaneShareLinkVisit {
     let token = try cleanLinkToken(rawToken)
     let raw = try await sendJSON(method: "GET", path: "/lane-shares/links/\(encodePathSegment(token))")
-    guard let dict = raw as? [String: Any],
-          let data = try? JSONSerialization.data(withJSONObject: dict),
-          let visit = try? JSONDecoder().decode(LaneShareLinkVisit.self, from: data) else {
+    guard let dict = raw as? [String: Any] else {
+      laneShareDirectoryLog.warning("visitLink received non-object response")
       throw LaneShareGuestDirectoryError(
         code: "unavailable",
         message: "The account directory answer could not be read."
       )
     }
-    return visit
+    do {
+      let data = try JSONSerialization.data(withJSONObject: dict)
+      return try JSONDecoder().decode(LaneShareLinkVisit.self, from: data)
+    } catch {
+      laneShareDirectoryLog.warning("visitLink decode failed: \(error.localizedDescription, privacy: .public)")
+      throw LaneShareGuestDirectoryError(
+        code: "unavailable",
+        message: "The account directory answer could not be read."
+      )
+    }
   }
 
   /// Knocks on a knock link (with optional note) or claims a one-time link (`POST /lane-shares/links/:token/join`).
@@ -408,7 +432,9 @@ final class LaneShareGuestDirectoryClient {
       do {
         (data, response) = try await session.data(for: request)
       } catch {
-        laneShareDirectoryLog.warning("directory request failed path=\(path, privacy: .public) error=\(error.localizedDescription, privacy: .public)")
+        let route = Self.sanitizedLogPath(path)
+        let errCode = (error as NSError).code
+        laneShareDirectoryLog.warning("directory request failed route=\(route, privacy: .public) code=\(errCode, privacy: .public)")
         throw LaneShareGuestDirectoryError(
           code: "unavailable",
           message: "The \(Brand.name) account directory can't be reached right now. Try again in a moment."
@@ -431,9 +457,14 @@ final class LaneShareGuestDirectoryClient {
       }
 
       if http.statusCode == 401, attempt == 0 {
-        if let refreshed = try? await account.freshRelaySession(expectedAuthorization: authorization) {
+        do {
+          let refreshed = try await account.freshRelaySession(expectedAuthorization: authorization)
           token = refreshed.token
           continue
+        } catch {
+          let route = Self.sanitizedLogPath(path)
+          let errCode = (error as NSError).code
+          laneShareDirectoryLog.warning("directory 401 session refresh failed route=\(route, privacy: .public) code=\(errCode, privacy: .public)")
         }
       }
 
@@ -441,7 +472,19 @@ final class LaneShareGuestDirectoryClient {
         throw LaneShareGuestDirectoryError(code: "unavailable", message: "The account directory response was too large.")
       }
 
-      let parsed: Any? = data.isEmpty ? nil : (try? JSONSerialization.jsonObject(with: data))
+      let parsed: Any?
+      if data.isEmpty {
+        parsed = nil
+      } else {
+        do {
+          parsed = try JSONSerialization.jsonObject(with: data)
+        } catch {
+          let route = Self.sanitizedLogPath(path)
+          let errCode = (error as NSError).code
+          laneShareDirectoryLog.warning("directory JSON parse failed route=\(route, privacy: .public) status=\(http.statusCode, privacy: .public) code=\(errCode, privacy: .public)")
+          parsed = nil
+        }
+      }
       guard (200..<300).contains(http.statusCode) else {
         throw Self.mapDirectoryError(status: http.statusCode, body: parsed, path: path)
       }
@@ -463,6 +506,36 @@ final class LaneShareGuestDirectoryClient {
     return value.addingPercentEncoding(withAllowedCharacters: allowed) ?? value
   }
 
+  /// Strips query parameters and redacts dynamic grant/request IDs and live share tokens
+  /// so transport logs never expose `lk_...` / `lo_...` tokens or resource IDs.
+  private static func sanitizedLogPath(_ path: String) -> String {
+    let cleanPath = path.split(separator: "?").first.map(String.init) ?? path
+    let parts = cleanPath.split(separator: "/").map(String.init)
+    guard parts.first == "lane-shares" else { return "/<redacted>" }
+    var out: [String] = ["lane-shares"]
+    for (index, rawPart) in parts.dropFirst().enumerated() {
+      let decoded = rawPart.removingPercentEncoding ?? rawPart
+      if index == 0 {
+        if decoded == "given" || decoded == "received" || decoded == "links" || decoded == "requests" {
+          out.append(decoded)
+        } else {
+          out.append("<id>")
+        }
+      } else if index == 1, parts.count >= 3, parts[1] == "links" {
+        out.append("<token>")
+      } else if index == 1, parts.count >= 3, parts[1] == "requests" {
+        out.append("<id>")
+      } else if LaneShareValidation.isValidLinkToken(decoded) {
+        out.append("<token>")
+      } else if LaneShareValidation.isValidGrantId(decoded) || LaneShareValidation.isValidRequestId(decoded) {
+        out.append("<id>")
+      } else {
+        out.append(decoded)
+      }
+    }
+    return "/" + out.joined(separator: "/")
+  }
+
   private static func mapDirectoryError(status: Int, body: Any?, path: String) -> LaneShareGuestDirectoryError {
     let errDict = (body as? [String: Any])?["error"] as? [String: Any]
     let directoryCode = (errDict?["code"] as? String).map { String($0.prefix(64)) }
@@ -474,11 +547,21 @@ final class LaneShareGuestDirectoryClient {
     }
     if status == 404 {
       let cleanPath = path.split(separator: "?").first.map(String.init) ?? path
-      let parts = cleanPath.split(separator: "/").map(String.init)
-      let isOneGrantPath = parts.count >= 2 && parts.count <= 3
-        && parts[0] == "lane-shares"
-        && LaneShareValidation.isValidGrantId(parts[1])
-      if isOneGrantPath && directoryCode == "not_found" {
+      let parts = cleanPath.split(separator: "/").map { String($0).removingPercentEncoding ?? String($0) }
+      let isKnownResourceNotFoundPath: Bool = {
+        guard parts.first == "lane-shares" else { return false }
+        if parts.count >= 2 && parts.count <= 3 && LaneShareValidation.isValidGrantId(parts[1]) {
+          return true
+        }
+        if parts.count >= 3 && parts.count <= 4 && parts[1] == "links" && LaneShareValidation.isValidLinkToken(parts[2]) {
+          return true
+        }
+        if parts.count >= 3 && parts.count <= 4 && parts[1] == "requests" && LaneShareValidation.isValidRequestId(parts[2]) {
+          return true
+        }
+        return false
+      }()
+      if isKnownResourceNotFoundPath && directoryCode == "not_found" {
         return LaneShareGuestDirectoryError(code: "not_found", message: message, directoryCode: directoryCode)
       }
       return LaneShareGuestDirectoryError(
@@ -540,14 +623,32 @@ final class LaneShareGuestDirectoryClient {
   }
 
   private func decodeReceivedEntry(_ raw: Any?) -> LaneShareReceivedEntry? {
-    guard let obj = raw as? [String: Any],
-          let data = try? JSONSerialization.data(withJSONObject: obj) else { return nil }
-    return try? JSONDecoder().decode(LaneShareReceivedEntry.self, from: data)
+    guard let raw, !(raw is NSNull) else { return nil }
+    guard let obj = raw as? [String: Any] else {
+      laneShareDirectoryLog.warning("decodeReceivedEntry dropped non-object row")
+      return nil
+    }
+    do {
+      let data = try JSONSerialization.data(withJSONObject: obj)
+      return try JSONDecoder().decode(LaneShareReceivedEntry.self, from: data)
+    } catch {
+      laneShareDirectoryLog.warning("decodeReceivedEntry dropped malformed row: \(error.localizedDescription, privacy: .public)")
+      return nil
+    }
   }
 
   private func decodeOutgoingRequest(_ raw: Any?) -> LaneShareOutgoingRequest? {
-    guard let obj = raw as? [String: Any],
-          let data = try? JSONSerialization.data(withJSONObject: obj) else { return nil }
-    return try? JSONDecoder().decode(LaneShareOutgoingRequest.self, from: data)
+    guard let raw, !(raw is NSNull) else { return nil }
+    guard let obj = raw as? [String: Any] else {
+      laneShareDirectoryLog.warning("decodeOutgoingRequest dropped non-object row")
+      return nil
+    }
+    do {
+      let data = try JSONSerialization.data(withJSONObject: obj)
+      return try JSONDecoder().decode(LaneShareOutgoingRequest.self, from: data)
+    } catch {
+      laneShareDirectoryLog.warning("decodeOutgoingRequest dropped malformed row: \(error.localizedDescription, privacy: .public)")
+      return nil
+    }
   }
 }

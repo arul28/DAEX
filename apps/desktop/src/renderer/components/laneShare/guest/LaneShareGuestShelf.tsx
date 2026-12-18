@@ -2,20 +2,18 @@ import React from "react";
 import { CaretDown, CaretRight, Hourglass } from "@phosphor-icons/react";
 import type { LaneShareReceivedEntry, LaneShareRequestView } from "../../../../shared/types/laneShare";
 import { cn } from "../../ui/cn";
-import { showToast } from "../../app/toast/toastStore";
-import { formatAgo } from "../../../lib/format";
 import { laneShareRoleLabel, laneShareRoleOf } from "../laneShareIdentity";
+import { formatLaneShareAgo } from "../laneShareModel";
 import { useActiveRepositoryTab } from "../../../state/repositoryScope";
 import type { LaneShareGuestSession } from "./laneShareGuestConnection";
 import {
   activeLaneShares,
-  laneShareGuestProblem,
   loadLaneShareReceived,
   retainLaneShareGuestConnection,
   selectLaneShareInWork,
   useLaneShareGuestStore,
   useLaneShareGuestLaneName,
-  withdrawOutgoingRequest,
+  withdrawOutgoingRequestWithToast,
 } from "./laneShareGuestStore";
 import { laneShareConnectionLabel, laneShareGuestSessionIcon } from "./LaneShareGuestView";
 
@@ -48,6 +46,11 @@ export function useLaneShareGuestShelfShares(): LaneShareReceivedEntry[] {
     () => (repoKeys ? activeLaneShares(received).filter((entry) => entry.repoKey != null && repoKeys.includes(entry.repoKey)) : []),
     [received, repoKeys],
   );
+}
+
+/** How many outgoing join requests wait for owner approval, so the sidebar shelf mounts even with no accepted shares yet. */
+export function useLaneShareGuestWaitingCount(): number {
+  return useLaneShareGuestStore((state) => state.outgoingRequests.length);
 }
 
 /**
@@ -175,13 +178,8 @@ function LaneShareWaitingRow({ request }: { request: LaneShareRequestView }) {
   const role = laneShareRoleOf(request.wantedPreset);
   const withdraw = async () => {
     setBusy(true);
-    try {
-      await withdrawOutgoingRequest(request.id);
-      showToast({ tone: "info", title: "Request withdrawn", report: false });
-    } catch (error) {
-      showToast({ tone: "error", title: "Couldn't withdraw the request", message: laneShareGuestProblem(error).message, report: false });
-      setBusy(false);
-    }
+    const ok = await withdrawOutgoingRequestWithToast(request.id);
+    if (!ok) setBusy(false);
   };
   return (
     <div className="group flex w-full min-w-0 items-center gap-2 rounded-lg px-2 py-1 transition-colors duration-150 hover:bg-fg/[0.045]" data-testid="lane-share-waiting-row">
@@ -192,7 +190,7 @@ function LaneShareWaitingRow({ request }: { request: LaneShareRequestView }) {
           className="ade-ls-shelf-sub"
           title={`Waiting for ${owner}${role !== "custom" ? `, asked for ${laneShareRoleLabel(role)}` : ""}${request.projectLabel ? ` in ${request.projectLabel}` : ""}`}
         >
-          Waiting for {owner}, {formatAgo(request.createdAt, Date.now())}
+          Waiting for {owner}, {formatLaneShareAgo(request.createdAt, Date.now())}
         </span>
       </span>
       <button

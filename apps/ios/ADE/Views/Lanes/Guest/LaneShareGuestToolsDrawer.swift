@@ -1,4 +1,7 @@
+import os
 import SwiftUI
+
+private let laneShareToolsLog = Logger(subsystem: "com.ade.ios", category: "laneShareGuestTools")
 
 // The shared lane's tools on the phone: chats, git, files, CLI and move, in
 // one segmented sheet (like the Work tools drawer). Mirrors the panes of
@@ -38,7 +41,9 @@ struct LaneShareGuestToolsDrawer: View {
   private var tabs: [Tab] {
     let rights = store.rights
     var tabs: [Tab] = [.chats]
-    if rights?.tool("git") == true || rights?.tool("diff") == true { tabs.append(.git) }
+    if rights?.tool("git") == true || rights?.tool("diff") == true || rights?.tool("pr") == true {
+      tabs.append(.git)
+    }
     if rights?.tool("file") == true { tabs.append(.files) }
     if rights?.see.cliSessions == true || rights?.see.shells == true { tabs.append(.cli) }
     if store.guestState?.mayMove == true || store.activeMove != nil { tabs.append(.move) }
@@ -218,7 +223,13 @@ private struct LaneShareGuestChatsTab: View {
       }
     }
     .adeSettingsList()
-    .refreshable { _ = try? await store.refreshSessions() }
+    .refreshable {
+      do {
+        _ = try await store.refreshSessions()
+      } catch {
+        laneShareToolsLog.warning("guest tools drawer refreshSessions failed: \(error.localizedDescription, privacy: .public)")
+      }
+    }
   }
 
   private func newChat() async {
@@ -234,304 +245,6 @@ private struct LaneShareGuestChatsTab: View {
     } catch {
       errorText = laneShareGuestProblemFromError(error).message
     }
-  }
-}
-
-// MARK: - Git
-
-private struct LaneShareGuestGitTab: View {
-  @State private var loading = false
-  @State private var errorText: String?
-
-  private var store: LaneShareGuestStore { .shared }
-
-  var body: some View {
-    List {
-      if let pr = store.lanePr {
-        Section {
-          Group {
-            if let url = URL(string: pr.githubUrl) {
-              Link(destination: url) { prRow(pr) }
-            } else {
-              prRow(pr)
-            }
-          }
-          .adeSettingsListRow()
-        } header: {
-          ADESettingsHeader("Pull request")
-        }
-      }
-      if let changes = store.gitChanges, !(changes.staged.isEmpty && changes.unstaged.isEmpty) {
-        if !changes.staged.isEmpty {
-          Section {
-            files(changes.staged, mode: "staged")
-          } header: {
-            ADESettingsHeader("Staged")
-          }
-        }
-        if !changes.unstaged.isEmpty {
-          Section {
-            files(changes.unstaged, mode: "unstaged")
-          } header: {
-            ADESettingsHeader("Unstaged")
-          }
-        }
-      }
-      if let branch = store.branchChanges, !branch.files.isEmpty {
-        Section {
-          files(branch.files, mode: "branch")
-        } header: {
-          ADESettingsHeader(title: "Against \(branch.baseRef)", inList: true, trailing: {
-            LaneShareGuestDiffCount(additions: branch.additions, deletions: branch.deletions)
-          })
-        }
-      }
-      if !store.recentCommits.isEmpty {
-        Section {
-          ForEach(store.recentCommits.prefix(20)) { commit in
-            HStack(alignment: .firstTextBaseline, spacing: 10) {
-              Text(commit.shortSha)
-                .font(.system(size: 11.5, weight: .medium, design: .monospaced))
-                .foregroundStyle(ADEColor.textSecondary)
-                .padding(.horizontal, 6)
-                .padding(.vertical, 2)
-                .background(RoundedRectangle(cornerRadius: 5, style: .continuous).fill(ADEColor.textPrimary.opacity(0.06)))
-              VStack(alignment: .leading, spacing: 2) {
-                Text(commit.subject)
-                  .font(.system(size: 14.5))
-                  .foregroundStyle(ADEColor.textPrimary)
-                  .lineLimit(2)
-                Text(commit.authorName)
-                  .font(.system(size: 12))
-                  .foregroundStyle(ADEColor.textSecondary)
-              }
-            }
-            .adeSettingsListRow()
-          }
-        } header: {
-          ADESettingsHeader("Recent commits")
-        }
-      }
-      if loading && store.gitChanges == nil {
-        HStack { Spacer(); ProgressView(); Spacer() }
-          .listRowBackground(Color.clear)
-      } else if !loading && isEmpty {
-        Text("No changes yet.")
-          .font(.system(size: 14))
-          .foregroundStyle(ADEColor.textSecondary)
-          .adeSettingsListRow()
-      }
-      if let errorText {
-        Text(errorText)
-          .font(.footnote)
-          .foregroundStyle(ADEColor.warningText)
-      }
-    }
-    .adeSettingsList()
-    .task { await load() }
-    .refreshable { await load() }
-  }
-
-  private var isEmpty: Bool {
-    (store.gitChanges.map { $0.staged.isEmpty && $0.unstaged.isEmpty } ?? true)
-      && (store.branchChanges?.files.isEmpty ?? true)
-      && store.recentCommits.isEmpty
-      && store.lanePr == nil
-  }
-
-  private func prRow(_ pr: PrSummary) -> some View {
-    HStack(spacing: 12) {
-      Image(systemName: "arrow.triangle.pull")
-        .font(.system(size: 13, weight: .semibold))
-        .foregroundStyle(ADEColor.accent)
-        .frame(width: 32, height: 32)
-        .background(Circle().fill(ADEColor.accent.opacity(0.12)))
-      VStack(alignment: .leading, spacing: 4) {
-        Text("#\(pr.githubPrNumber) \(pr.title)")
-          .font(.system(size: 14.5, weight: .medium))
-          .foregroundStyle(ADEColor.textPrimary)
-          .lineLimit(2)
-        HStack(spacing: 6) {
-          LaneShareRoleBadge(title: pr.state.capitalized)
-          if pr.checksStatus != "none" {
-            Text("Checks \(pr.checksStatus)")
-              .font(.system(size: 12))
-              .foregroundStyle(ADEColor.textSecondary)
-          }
-        }
-      }
-    }
-  }
-
-  private func files(_ list: [FileChange], mode: String) -> some View {
-    ForEach(list) { file in
-      NavigationLink {
-        LaneShareGuestPatchView(path: file.path, mode: mode)
-      } label: {
-        HStack(spacing: 10) {
-          Text(laneShareGuestChangeLetter(file.kind))
-            .font(.system(size: 10.5, weight: .bold, design: .monospaced))
-            .foregroundStyle(laneShareGuestChangeColor(file.kind))
-            .frame(width: 20, height: 20)
-            .background(RoundedRectangle(cornerRadius: 5, style: .continuous).fill(laneShareGuestChangeColor(file.kind).opacity(0.12)))
-          VStack(alignment: .leading, spacing: 1) {
-            Text((file.path as NSString).lastPathComponent)
-              .font(.system(size: 14, weight: .medium))
-              .foregroundStyle(ADEColor.textPrimary)
-              .lineLimit(1)
-            let folder = (file.path as NSString).deletingLastPathComponent
-            if !folder.isEmpty {
-              Text(folder)
-                .font(.system(size: 11.5, design: .monospaced))
-                .foregroundStyle(ADEColor.textMuted)
-                .lineLimit(1)
-                .truncationMode(.head)
-            }
-          }
-          Spacer(minLength: 0)
-          if let add = file.additions, let del = file.deletions {
-            LaneShareGuestDiffCount(additions: add, deletions: del)
-          }
-        }
-      }
-      .adeSettingsListRow()
-    }
-  }
-
-  private func load() async {
-    loading = true
-    errorText = nil
-    defer { loading = false }
-    do {
-      try await store.loadGitChanges()
-    } catch {
-      errorText = laneShareGuestProblemFromError(error).message
-    }
-    _ = try? await store.loadBranchChanges()
-    _ = try? await store.loadRecentCommits(limit: 20)
-    _ = try? await store.loadPullRequest()
-  }
-}
-
-/// "+12 −3", each side in its colour.
-private struct LaneShareGuestDiffCount: View {
-  let additions: Int
-  let deletions: Int
-
-  var body: some View {
-    HStack(spacing: 5) {
-      Text("+\(additions)")
-        .foregroundStyle(ADEColor.successText)
-      Text("−\(deletions)")
-        .foregroundStyle(ADEColor.dangerText)
-    }
-    .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
-    .accessibilityElement(children: .ignore)
-    .accessibilityLabel("\(additions) added, \(deletions) removed")
-  }
-}
-
-private func laneShareGuestChangeLetter(_ kind: String) -> String {
-  switch kind {
-  case "added", "create", "untracked": return "A"
-  case "deleted", "delete": return "D"
-  case "renamed": return "R"
-  default: return "M"
-  }
-}
-
-private func laneShareGuestChangeColor(_ kind: String) -> Color {
-  switch kind {
-  case "added", "create", "untracked": return ADEColor.success
-  case "deleted", "delete": return ADEColor.danger
-  default: return ADEColor.warning
-  }
-}
-
-/// One file's unified diff, colored by line.
-private struct LaneShareGuestPatchView: View {
-  let path: String
-  let mode: String
-  @State private var patch: String?
-  @State private var errorText: String?
-
-  private var store: LaneShareGuestStore { .shared }
-
-  var body: some View {
-    Group {
-      if let patch {
-        if patch.isEmpty {
-          Text("No text changes.")
-            .foregroundStyle(ADEColor.textMuted)
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-        } else {
-          ScrollView([.vertical, .horizontal]) {
-            LazyVStack(alignment: .leading, spacing: 0) {
-              ForEach(Array(patch.split(separator: "\n", omittingEmptySubsequences: false).prefix(4_000).enumerated()), id: \.offset) { _, line in
-                let hunk = line.hasPrefix("@@")
-                Text(line.isEmpty ? " " : String(line))
-                  .font(.system(size: 11.5, weight: hunk ? .semibold : .regular, design: .monospaced))
-                  .foregroundStyle(color(for: line))
-                  .padding(.leading, 14)
-                  .padding(.trailing, 12)
-                  .padding(.vertical, hunk ? 4 : 0.5)
-                  .frame(maxWidth: .infinity, alignment: .leading)
-                  .background(background(for: line))
-                  .overlay(alignment: .leading) {
-                    Rectangle()
-                      .fill(edge(for: line))
-                      .frame(width: 2.5)
-                  }
-                  .padding(.top, hunk ? 6 : 0)
-              }
-            }
-            .padding(.vertical, 8)
-            .textSelection(.enabled)
-          }
-          .background(ADEColor.recessedBackground)
-        }
-      } else if let errorText {
-        Text(errorText)
-          .foregroundStyle(ADEColor.warningText)
-          .padding()
-      } else {
-        ProgressView()
-      }
-    }
-    .background(ADEColor.pageBackground)
-    .navigationTitle((path as NSString).lastPathComponent)
-    .navigationBarTitleDisplayMode(.inline)
-    .task {
-      do {
-        patch = try await store.loadFilePatch(path: path, mode: mode)
-      } catch {
-        errorText = laneShareGuestProblemFromError(error).message
-      }
-    }
-  }
-
-  private func color(for line: Substring) -> Color {
-    if line.hasPrefix("+++") || line.hasPrefix("---") { return ADEColor.textSecondary }
-    if line.hasPrefix("+") { return ADEColor.successText }
-    if line.hasPrefix("-") { return ADEColor.dangerText }
-    if line.hasPrefix("@@") { return ADEColor.accentText }
-    return ADEColor.textPrimary
-  }
-
-  private func background(for line: Substring) -> Color {
-    if line.hasPrefix("+++") || line.hasPrefix("---") { return .clear }
-    if line.hasPrefix("+") { return ADEColor.success.opacity(0.10) }
-    if line.hasPrefix("-") { return ADEColor.danger.opacity(0.09) }
-    if line.hasPrefix("@@") { return ADEColor.accent.opacity(0.08) }
-    return .clear
-  }
-
-  /// A slim rule on the leading edge of added and removed lines.
-  private func edge(for line: Substring) -> Color {
-    if line.hasPrefix("+++") || line.hasPrefix("---") { return .clear }
-    if line.hasPrefix("+") { return ADEColor.success.opacity(0.7) }
-    if line.hasPrefix("-") { return ADEColor.danger.opacity(0.7) }
-    return .clear
   }
 }
 
@@ -621,17 +334,29 @@ private struct LaneShareGuestFilesTab: View {
       }
     }
     .task(id: "\(mode.rawValue)|\(trimmedQuery)") {
-      guard !trimmedQuery.isEmpty else { return }
+      let expectedQuery = trimmedQuery
+      let expectedMode = mode
+      guard !expectedQuery.isEmpty else {
+        nameHits = []
+        textHits = []
+        errorText = nil
+        return
+      }
       try? await Task.sleep(for: .milliseconds(250))
-      guard !Task.isCancelled else { return }
+      guard !Task.isCancelled, trimmedQuery == expectedQuery, mode == expectedMode else { return }
       do {
-        if mode == .name {
-          nameHits = try await store.quickOpenFiles(query: trimmedQuery)
+        if expectedMode == .name {
+          let hits = try await store.quickOpenFiles(query: expectedQuery)
+          guard !Task.isCancelled, trimmedQuery == expectedQuery, mode == expectedMode else { return }
+          nameHits = hits
         } else {
-          textHits = try await store.searchFiles(query: trimmedQuery)
+          let hits = try await store.searchFiles(query: expectedQuery)
+          guard !Task.isCancelled, trimmedQuery == expectedQuery, mode == expectedMode else { return }
+          textHits = hits
         }
         errorText = nil
       } catch {
+        guard !Task.isCancelled, trimmedQuery == expectedQuery, mode == expectedMode else { return }
         errorText = laneShareGuestProblemFromError(error).message
       }
     }
@@ -646,6 +371,7 @@ private struct LaneShareGuestTreeRow: View {
   let depth: Int
   @State private var expanded = false
   @State private var children: [FileTreeNode]?
+  @State private var loadError: String?
 
   private var store: LaneShareGuestStore { .shared }
   private var isFolder: Bool { node.type == "directory" || node.type == "dir" || node.type == "folder" }
@@ -655,13 +381,7 @@ private struct LaneShareGuestTreeRow: View {
       Button {
         expanded.toggle()
         if expanded && children == nil {
-          Task {
-            if let inline = node.children, !inline.isEmpty {
-              children = inline
-            } else {
-              children = (try? await store.listFileTreeChildren(parentPath: node.path)) ?? []
-            }
-          }
+          Task { await loadChildren() }
         }
       } label: {
         label(symbol: expanded ? "folder.fill" : "folder", chevron: expanded ? "chevron.down" : "chevron.right")
@@ -672,6 +392,20 @@ private struct LaneShareGuestTreeRow: View {
           ForEach(children) { child in
             LaneShareGuestTreeRow(node: child, depth: depth + 1)
           }
+        } else if let loadError {
+          HStack(spacing: 8) {
+            Text(loadError)
+              .font(.caption)
+              .foregroundStyle(ADEColor.warningText)
+            Spacer(minLength: 4)
+            Button("Retry") {
+              Task { await loadChildren() }
+            }
+            .font(.caption.weight(.semibold))
+            .buttonStyle(.plain)
+            .foregroundStyle(ADEColor.accentText)
+          }
+          .padding(.leading, CGFloat(depth + 1) * 14)
         } else {
           ProgressView().padding(.leading, CGFloat(depth + 1) * 14)
         }
@@ -682,6 +416,20 @@ private struct LaneShareGuestTreeRow: View {
       } label: {
         label(symbol: "doc.text", chevron: nil)
       }
+    }
+  }
+
+  private func loadChildren() async {
+    loadError = nil
+    if let inline = node.children, !inline.isEmpty {
+      children = inline
+      return
+    }
+    do {
+      children = try await store.listFileTreeChildren(parentPath: node.path)
+    } catch {
+      laneShareToolsLog.warning("listFileTreeChildren failed path=\(node.path, privacy: .public) error=\(error.localizedDescription, privacy: .public)")
+      loadError = laneShareGuestProblemFromError(error).message
     }
   }
 
@@ -726,18 +474,29 @@ private struct LaneShareGuestFileViewer: View {
             .foregroundStyle(ADEColor.textMuted)
             .padding()
         } else {
-          let lines = Array(blob.content.split(separator: "\n", omittingEmptySubsequences: false).prefix(6_000).enumerated())
+          let allLines = blob.content.split(separator: "\n", omittingEmptySubsequences: false)
+          let maxVisibleLines = 6_000
+          let startIndex: Int = {
+            guard allLines.count > maxVisibleLines, let targetLine = line, targetLine > 0 else { return 0 }
+            let targetZero = min(targetLine - 1, allLines.count - 1)
+            let half = maxVisibleLines / 2
+            return max(0, min(targetZero - half, allLines.count - maxVisibleLines))
+          }()
+          let endIndex = min(allLines.count, startIndex + maxVisibleLines)
+          let visibleLines = allLines[startIndex..<endIndex].enumerated().map {
+            (lineNumber: startIndex + $0.offset + 1, text: $0.element)
+          }
           ScrollViewReader { proxy in
             ScrollView([.vertical, .horizontal]) {
               LazyVStack(alignment: .leading, spacing: 0) {
-                ForEach(lines, id: \.offset) { index, text in
-                  let current = index + 1 == line
+                ForEach(visibleLines, id: \.lineNumber) { entry in
+                  let current = entry.lineNumber == line
                   HStack(alignment: .firstTextBaseline, spacing: 12) {
-                    Text("\(index + 1)")
+                    Text("\(entry.lineNumber)")
                       .font(.system(size: 11, weight: current ? .semibold : .regular, design: .monospaced))
                       .foregroundStyle(current ? ADEColor.accentText : ADEColor.textMuted.opacity(0.8))
                       .frame(width: 40, alignment: .trailing)
-                    Text(text.isEmpty ? " " : String(text))
+                    Text(entry.text.isEmpty ? " " : String(entry.text))
                       .font(.system(size: 12, design: .monospaced))
                       .foregroundStyle(ADEColor.textPrimary)
                   }
@@ -750,7 +509,7 @@ private struct LaneShareGuestFileViewer: View {
                       Rectangle().fill(ADEColor.accent).frame(width: 2.5)
                     }
                   }
-                  .id(index + 1)
+                  .id(entry.lineNumber)
                 }
               }
               .padding(.vertical, 10)
@@ -827,7 +586,13 @@ private struct LaneShareGuestCliTab: View {
       }
     }
     .adeSettingsList()
-    .refreshable { _ = try? await store.refreshSessions() }
+    .refreshable {
+      do {
+        _ = try await store.refreshSessions()
+      } catch {
+        laneShareToolsLog.warning("guest tools drawer refreshSessions failed: \(error.localizedDescription, privacy: .public)")
+      }
+    }
   }
 }
 

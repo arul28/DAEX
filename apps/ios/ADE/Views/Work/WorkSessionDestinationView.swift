@@ -1149,17 +1149,23 @@ struct WorkSessionDestinationView: View {
     let plainId = workParseRemoteLaneId(laneId)?.laneId ?? laneId
     let lane = lanes.first { $0.id == laneId || $0.id == plainId }
     if let lane, lane.archivedAt != nil { return nil }
+    let isPrimary = syncService.laneShareLaneIsPrimary(laneId: laneId, laneName: current.laneName, loaded: lane)
+    let displayLaneName = isPrimary ? "Main checkout" : (lane?.displayName ?? laneShareDisplayLaneName(current.laneName))
     return syncService.laneShareMenuTarget(
       laneId: laneId,
-      laneName: lane?.displayName ?? current.laneName,
-      isPrimary: syncService.laneShareLaneIsPrimary(laneId: laneId, laneName: current.laneName, loaded: lane)
+      laneName: displayLaneName,
+      isPrimary: isPrimary
     )
   }
 
   /// The chat lane's share mark: nil while the lane is not shared.
   var chatLaneShareState: LaneShareHeaderState? {
     guard let laneId = chatLaneShareLaneId, let current = session ?? initialSession else { return nil }
-    return syncService.laneShareHeaderState(laneId: laneId, laneName: current.laneName)
+    let plainId = workParseRemoteLaneId(laneId)?.laneId ?? laneId
+    let lane = lanes.first { $0.id == laneId || $0.id == plainId }
+    let isPrimary = syncService.laneShareLaneIsPrimary(laneId: laneId, laneName: current.laneName, loaded: lane)
+    let displayLaneName = isPrimary ? "Main checkout" : (lane?.displayName ?? laneShareDisplayLaneName(current.laneName))
+    return syncService.laneShareHeaderState(laneId: laneId, laneName: displayLaneName, isPrimary: isPrimary)
   }
 
   /// This chat's turn runs now: the header's Sleep asks first without

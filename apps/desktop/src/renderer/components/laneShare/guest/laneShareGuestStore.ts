@@ -7,7 +7,7 @@ import { LANE_SHARE_ERROR_TEXT, LANE_SHARE_PRESET_LABELS, laneShareRightsPreset,
 import { logRendererDebugEvent } from "../../../lib/debugLog";
 import { fetchAccountStatus, subscribeAccountStatus } from "../../../lib/account";
 import { navigateToAppTarget } from "../../../lib/openExternal";
-import { showToast } from "../../app/toast/toastStore";
+import { READABLE_TOAST_DURATION_MS, showToast } from "../../app/toast/toastStore";
 import { laneShareGuestPath } from "./laneShareGuestRoute";
 import {
   LaneShareGuestConnection,
@@ -154,6 +154,7 @@ function accountOf(status: { signedIn: boolean; userId: string | null }): string
 /** Closes every guest connection and clears the store: the account changed. */
 function clearForAccountChange(): void {
   accountEpoch += 1;
+  outgoingMutationSeq += 1;
   receivedInFlight = null;
   outgoingInFlight = null;
   stopOutgoingPoll();
@@ -162,6 +163,12 @@ function clearForAccountChange(): void {
   liveConnections.clear();
   useLaneShareGuestStore.setState({ ...EMPTY_GUEST_STORE });
   writeStoredShareTabs([]);
+}
+
+/** Current account epoch: callers capture this before an async ask so late replies from a prior account are dropped. */
+export function currentLaneShareAccountEpoch(): number {
+  watchAccount();
+  return accountEpoch;
 }
 
 /** Starts, once, the watch that clears everything on a sign-out or another account. */
@@ -291,12 +298,21 @@ export async function loadLaneShareReceived(options: { force?: boolean; retry?: 
 
 // ── My own asks (outgoing requests) ───────────────────────────────────────
 
+/** What `loadLaneShareOutgoing` hands a link dialog watching one of its asks. */
+export type LaneShareRequestAnswer = {
+  request: LaneShareRequestView;
+  now: LaneShareRequestView | null;
+  grantId: string | null;
+};
+
 /** How often waiting asks are read again, only while one waits and the window shows. */
 const OUTGOING_POLL_MS = 15_000;
 let outgoingInFlight: Promise<void> | null = null;
 let outgoingTimer: number | null = null;
-/** Asks a link dialog is watching itself (it opens the lane on approve): no toast for those. */
-const dialogWatchedRequests = new Set<string>();
+/** Bumped on every local outgoing-request mutation so older `myRequests()` snapshots cannot clobber it. */
+let outgoingMutationSeq = 0;
+/** Asks a link dialog is watching itself: on answer, the dialog handles it instead of a toast. */
+const dialogWatchedRequests = new Map<string, (answer: LaneShareRequestAnswer) => void>();
 
 function onOutgoingVisibility(): void {
   if (typeof document !== "undefined" && document.visibilityState === "visible") void loadLaneShareOutgoing();
@@ -336,7 +352,8 @@ function toastApproved(request: LaneShareRequestView, grantId: string): void {
     tone: "success",
     title: `${owner} let you into ${lane}`,
     report: false,
-    durationMs: 12_000,
+    replayMask: { title: true },
+    durationMs: READABLE_TOAST_DURATION_MS,
     actions: [{
       label: "Open",
       onClick: () => {
@@ -358,6 +375,7 @@ function toastNoLongerPending(request: LaneShareRequestView, now: LaneShareReque
     title: denied && owner ? `${owner} didn't approve your request` : `Your request to join ${lane} is no longer pending`,
     message: denied ? `You asked to join ${lane}. You can ask again later.` : now?.state === "expired" ? "It expired before the owner answered." : undefined,
     report: false,
+    replayMask: { title: true, message: true },
   });
 }
 
@@ -372,10 +390,16 @@ export async function loadLaneShareOutgoing(): Promise<void> {
   if (!api || typeof api.myRequests !== "function") return;
   if (outgoingInFlight) return await outgoingInFlight;
   const epoch = accountEpoch;
+  const mutationSeq = outgoingMutationSeq;
   const read = (async () => {
+    let mutatedDuringFetch = false;
     try {
       const all = await api.myRequests();
       if (epoch !== accountEpoch) return;
+      if (mutationSeq !== outgoingMutationSeq) {
+        mutatedDuringFetch = true;
+        return;
+      }
       const before = useLaneShareGuestStore.getState().outgoingRequests;
       const waiting = pendingJoins(all);
       const stillWaiting = new Set(waiting.map((request) => request.id));
@@ -388,15 +412,22 @@ export async function loadLaneShareOutgoing(): Promise<void> {
       if (epoch !== accountEpoch) return;
       const received = useLaneShareGuestStore.getState().received ?? [];
       for (const request of answered) {
-        if (dialogWatchedRequests.has(request.id)) continue;
         const now = all.find((candidate) => candidate.id === request.id) ?? null;
         // Withdrawn (here, or on another device): the person did that themselves.
-        if (now?.state === "withdrawn") continue;
+        if (now?.state === "withdrawn") {
+          dialogWatchedRequests.get(request.id)?.({ request, now, grantId: null });
+          continue;
+        }
         const grantId = now && now.state !== "approved"
           ? null
           : now?.resultGrantId
             ?? received.find((entry) => entry.state === "active" && entry.laneId === request.laneId && (request.repoKey == null || entry.repoKey === request.repoKey))?.grantId
             ?? null;
+        const watcher = dialogWatchedRequests.get(request.id);
+        if (watcher) {
+          watcher({ request, now, grantId });
+          continue;
+        }
         if (grantId) toastApproved(request, grantId);
         // Approved with no readable grant yet: the received list shows it; no "no" toast.
         else if (now?.state !== "approved") toastNoLongerPending(request, now);
@@ -405,6 +436,7 @@ export async function loadLaneShareOutgoing(): Promise<void> {
       logRendererDebugEvent("lane_share.guest_my_requests_failed", { error: error instanceof Error ? error.message : String(error) });
     } finally {
       if (epoch === accountEpoch) outgoingInFlight = null;
+      if (mutatedDuringFetch && epoch === accountEpoch) void loadLaneShareOutgoing();
     }
   })();
   outgoingInFlight = read;
@@ -412,8 +444,10 @@ export async function loadLaneShareOutgoing(): Promise<void> {
 }
 
 /** A link dialog just asked: show it as waiting now, without another read. */
-export function noteLaneShareOutgoingRequest(request: LaneShareRequestView): void {
+export function noteLaneShareOutgoingRequest(request: LaneShareRequestView, expectedEpoch?: number): void {
   if (request.kind !== "join" || request.state !== "pending") return;
+  if (expectedEpoch !== undefined && expectedEpoch !== accountEpoch) return;
+  outgoingMutationSeq += 1;
   useLaneShareGuestStore.setState((state) => ({
     outgoingRequests: [request, ...state.outgoingRequests.filter((entry) => entry.id !== request.id)],
   }));
@@ -424,32 +458,76 @@ export function noteLaneShareOutgoingRequest(request: LaneShareRequestView): voi
 export function forgetLaneShareOutgoingRequest(requestId: string): void {
   const { outgoingRequests } = useLaneShareGuestStore.getState();
   if (!outgoingRequests.some((request) => request.id === requestId)) return;
+  outgoingMutationSeq += 1;
   useLaneShareGuestStore.setState({ outgoingRequests: outgoingRequests.filter((request) => request.id !== requestId) });
   syncOutgoingPoll();
 }
 
-/** While a link dialog shows an ask, it opens the lane itself on approve; the toast stays quiet. */
-export function watchLaneShareRequestInDialog(requestId: string): () => void {
-  dialogWatchedRequests.add(requestId);
-  return () => { dialogWatchedRequests.delete(requestId); };
+/** While a link dialog shows an ask, `loadLaneShareOutgoing` hands the answer to `onAnswered` instead of raising a toast. */
+export function watchLaneShareRequestInDialog(
+  requestId: string,
+  onAnswered: (answer: LaneShareRequestAnswer) => void,
+): () => void {
+  dialogWatchedRequests.set(requestId, onAnswered);
+  return () => {
+    if (dialogWatchedRequests.get(requestId) === onAnswered) dialogWatchedRequests.delete(requestId);
+  };
 }
 
-/** Withdraws one of my waiting asks. The row goes at once; it comes back if the call fails. */
-export async function withdrawOutgoingRequest(requestId: string): Promise<void> {
+/** Withdraws one of my waiting asks. The row goes at once; it comes back if the call fails. Returns the server's final request view. */
+export async function withdrawOutgoingRequest(requestId: string): Promise<LaneShareRequestView | null> {
   const api = bridge();
   if (!api) throw new Error("lane_share_unavailable: Lane sharing isn't available here.");
   const before = useLaneShareGuestStore.getState().outgoingRequests;
   const epoch = accountEpoch;
+  outgoingMutationSeq += 1;
   useLaneShareGuestStore.setState({ outgoingRequests: before.filter((request) => request.id !== requestId) });
   syncOutgoingPoll();
   try {
-    await api.withdrawRequest({ requestId });
+    const result = await api.withdrawRequest({ requestId });
+    const updated = result?.request ?? null;
+    if (updated?.state === "approved" && epoch === accountEpoch) {
+      await loadLaneShareReceived({ force: true });
+    }
+    return updated;
   } catch (error) {
     if (epoch === accountEpoch) {
       const restored = before.find((request) => request.id === requestId);
-      if (restored) noteLaneShareOutgoingRequest(restored);
+      if (restored) noteLaneShareOutgoingRequest(restored, epoch);
     }
     throw error;
+  }
+}
+
+/** Withdraws one of my waiting asks and reports the outcome as a toast. Returns true when settled. */
+export async function withdrawOutgoingRequestWithToast(requestId: string): Promise<boolean> {
+  try {
+    const updated = await withdrawOutgoingRequest(requestId);
+    if (updated?.state === "approved") {
+      const received = useLaneShareGuestStore.getState().received ?? [];
+      const grantId = updated.resultGrantId
+        ?? received.find((entry) => entry.state === "active" && entry.laneId === updated.laneId && (updated.repoKey == null || entry.repoKey === updated.repoKey))?.grantId
+        ?? null;
+      if (grantId) toastApproved(updated, grantId);
+      else {
+        showToast({
+          id: `lane-share-approved:${updated.id}`,
+          tone: "info",
+          title: "Already approved",
+          message: "The owner approved this request before it could be withdrawn.",
+          report: false,
+          durationMs: READABLE_TOAST_DURATION_MS,
+        });
+      }
+    } else if (updated && updated.state !== "withdrawn") {
+      toastNoLongerPending(updated, updated);
+    } else {
+      showToast({ tone: "info", title: "Request withdrawn", report: false });
+    }
+    return true;
+  } catch (error) {
+    showToast({ tone: "error", title: "Couldn't withdraw the request", message: laneShareGuestProblem(error).message, report: false });
+    return false;
   }
 }
 

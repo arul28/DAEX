@@ -24,6 +24,16 @@
 		7C0FFEE00000000000005A23 /* LaneShareGuestScreen.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7C0FFEE00000000000005A22 /* LaneShareGuestScreen.swift */; };
 		7C0FFEE00000000000005A25 /* LaneShareGuestToolsDrawer.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7C0FFEE00000000000005A24 /* LaneShareGuestToolsDrawer.swift */; };
 		7C0FFEE00000000000005A27 /* LaneShareGuestMoveSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7C0FFEE00000000000005A26 /* LaneShareGuestMoveSheet.swift */; };
+		7C0FFEE00000000000005A31 /* LaneShareGuestProtocol.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7C0FFEE00000000000005A30 /* LaneShareGuestProtocol.swift */; };
+		7C0FFEE00000000000005A33 /* LaneShareGuestStore+Tools.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7C0FFEE00000000000005A32 /* LaneShareGuestStore+Tools.swift */; };
+		7C0FFEE00000000000005A35 /* LaneShareGuestStore+Move.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7C0FFEE00000000000005A34 /* LaneShareGuestStore+Move.swift */; };
+		7C0FFEE00000000000005A41 /* LaneShareGuestStore+Chat.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7C0FFEE00000000000005A40 /* LaneShareGuestStore+Chat.swift */; };
+		7C0FFEE00000000000005A37 /* LaneShareSheetModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7C0FFEE00000000000005A36 /* LaneShareSheetModel.swift */; };
+		7C0FFEE00000000000005A39 /* LaneShareGuestGitTab.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7C0FFEE00000000000005A38 /* LaneShareGuestGitTab.swift */; };
+		7C0FFEE00000000000005A3B /* LaneShareGuestTranscript.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7C0FFEE00000000000005A3A /* LaneShareGuestTranscript.swift */; };
+		7C0FFEE00000000000005A3D /* LaneShareGuestComposer.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7C0FFEE00000000000005A3C /* LaneShareGuestComposer.swift */; };
+		7C0FFEE00000000000005A3F /* LaneShareGuestSheets.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7C0FFEE00000000000005A3E /* LaneShareGuestSheets.swift */; };
+		7C0FFEE00000000000005A43 /* LaneShareGuestHost.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7C0FFEE00000000000005A42 /* LaneShareGuestHost.swift */; };
 		C1AE00000000000000B00012 /* LaneMoveSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = C1AE00000000000000A00012 /* LaneMoveSheet.swift */; };
 		C1AE00000000000000B00013 /* LaneMoveModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = C1AE00000000000000A00013 /* LaneMoveModel.swift */; };
 		C1AE00000000000000B00014 /* LaneMoveRuns.swift in Sources */ = {isa = PBXBuildFile; fileRef = C1AE00000000000000A00014 /* LaneMoveRuns.swift */; };
@@ -769,6 +779,16 @@
 		7C0FFEE00000000000005A22 /* LaneShareGuestScreen.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = LaneShareGuestScreen.swift; path = ADE/Views/Lanes/Guest/LaneShareGuestScreen.swift; sourceTree = "<group>"; };
 		7C0FFEE00000000000005A24 /* LaneShareGuestToolsDrawer.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = LaneShareGuestToolsDrawer.swift; path = ADE/Views/Lanes/Guest/LaneShareGuestToolsDrawer.swift; sourceTree = "<group>"; };
 		7C0FFEE00000000000005A26 /* LaneShareGuestMoveSheet.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = LaneShareGuestMoveSheet.swift; path = ADE/Views/Lanes/Guest/LaneShareGuestMoveSheet.swift; sourceTree = "<group>"; };
+		7C0FFEE00000000000005A30 /* LaneShareGuestProtocol.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = LaneShareGuestProtocol.swift; path = ADE/Services/LaneShareGuestProtocol.swift; sourceTree = "<group>"; };
+		7C0FFEE00000000000005A32 /* LaneShareGuestStore+Tools.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = "LaneShareGuestStore+Tools.swift"; path = "ADE/Services/LaneShareGuestStore+Tools.swift"; sourceTree = "<group>"; };
+		7C0FFEE00000000000005A34 /* LaneShareGuestStore+Move.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = "LaneShareGuestStore+Move.swift"; path = "ADE/Services/LaneShareGuestStore+Move.swift"; sourceTree = "<group>"; };
+		7C0FFEE00000000000005A40 /* LaneShareGuestStore+Chat.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = "LaneShareGuestStore+Chat.swift"; path = "ADE/Services/LaneShareGuestStore+Chat.swift"; sourceTree = "<group>"; };
+		7C0FFEE00000000000005A36 /* LaneShareSheetModel.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = LaneShareSheetModel.swift; path = ADE/Views/Lanes/LaneShareSheetModel.swift; sourceTree = "<group>"; };
+		7C0FFEE00000000000005A38 /* LaneShareGuestGitTab.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = LaneShareGuestGitTab.swift; path = ADE/Views/Lanes/Guest/LaneShareGuestGitTab.swift; sourceTree = "<group>"; };
+		7C0FFEE00000000000005A3A /* LaneShareGuestTranscript.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = LaneShareGuestTranscript.swift; path = ADE/Views/Lanes/Guest/LaneShareGuestTranscript.swift; sourceTree = "<group>"; };
+		7C0FFEE00000000000005A3C /* LaneShareGuestComposer.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = LaneShareGuestComposer.swift; path = ADE/Views/Lanes/Guest/LaneShareGuestComposer.swift; sourceTree = "<group>"; };
+		7C0FFEE00000000000005A3E /* LaneShareGuestSheets.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = LaneShareGuestSheets.swift; path = ADE/Views/Lanes/Guest/LaneShareGuestSheets.swift; sourceTree = "<group>"; };
+		7C0FFEE00000000000005A42 /* LaneShareGuestHost.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = LaneShareGuestHost.swift; path = ADE/Views/Lanes/Guest/LaneShareGuestHost.swift; sourceTree = "<group>"; };
 		C1AE00000000000000A00012 /* LaneMoveSheet.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = LaneMoveSheet.swift; path = ADE/Views/Lanes/LaneMoveSheet.swift; sourceTree = "<group>"; };
 		C1AE00000000000000A00013 /* LaneMoveModel.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = LaneMoveModel.swift; path = ADE/Views/Lanes/LaneMoveModel.swift; sourceTree = "<group>"; };
 		C1AE00000000000000A00014 /* LaneMoveRuns.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = LaneMoveRuns.swift; path = ADE/Services/LaneMoveRuns.swift; sourceTree = "<group>"; };
@@ -1639,6 +1659,11 @@
 				7C0FFEE00000000000005A22 /* LaneShareGuestScreen.swift */,
 				7C0FFEE00000000000005A24 /* LaneShareGuestToolsDrawer.swift */,
 				7C0FFEE00000000000005A26 /* LaneShareGuestMoveSheet.swift */,
+				7C0FFEE00000000000005A38 /* LaneShareGuestGitTab.swift */,
+				7C0FFEE00000000000005A3A /* LaneShareGuestTranscript.swift */,
+				7C0FFEE00000000000005A3C /* LaneShareGuestComposer.swift */,
+				7C0FFEE00000000000005A3E /* LaneShareGuestSheets.swift */,
+				7C0FFEE00000000000005A42 /* LaneShareGuestHost.swift */,
 			);
 			name = Guest;
 			sourceTree = "<group>";
@@ -1667,6 +1692,7 @@
 				A1000000000000000000000F /* LaneManageSheet.swift */,
 				C1AE00000000000000A00012 /* LaneMoveSheet.swift */,
 				7C0FFEE00000000000005A05 /* LaneShareSheet.swift */,
+				7C0FFEE00000000000005A36 /* LaneShareSheetModel.swift */,
 				7C0FFEE00000000000005A0D /* LaneShareRows.swift */,
 				7C0FFEE00000000000005A0F /* LaneSharePersonScreen.swift */,
 				7C0FFEE00000000000005A09 /* LaneShareRightsEditor.swift */,
@@ -2189,7 +2215,11 @@
 				7C0FFEE00000000000005A03 /* SyncService+LaneShare.swift */,
 				7C0FFEE00000000000005A15 /* LaneShareGuestDirectoryClient.swift */,
 				7C0FFEE00000000000005A17 /* LaneShareGuestConnection.swift */,
+				7C0FFEE00000000000005A30 /* LaneShareGuestProtocol.swift */,
 				7C0FFEE00000000000005A19 /* LaneShareGuestStore.swift */,
+				7C0FFEE00000000000005A32 /* LaneShareGuestStore+Tools.swift */,
+				7C0FFEE00000000000005A34 /* LaneShareGuestStore+Move.swift */,
+				7C0FFEE00000000000005A40 /* LaneShareGuestStore+Chat.swift */,
 				D20000000000000000000F10 /* SyncService+RemoteLanes.swift */,
 				D1000000000000000000AB0D /* SyncService+AppleDevice.swift */,
 				D2000000000000000000AD03 /* SyncService+AndroidDevice.swift */,
@@ -2881,7 +2911,11 @@
 				7C0FFEE00000000000005A04 /* SyncService+LaneShare.swift in Sources */,
 				7C0FFEE00000000000005A16 /* LaneShareGuestDirectoryClient.swift in Sources */,
 				7C0FFEE00000000000005A18 /* LaneShareGuestConnection.swift in Sources */,
+				7C0FFEE00000000000005A31 /* LaneShareGuestProtocol.swift in Sources */,
 				7C0FFEE00000000000005A1A /* LaneShareGuestStore.swift in Sources */,
+				7C0FFEE00000000000005A33 /* LaneShareGuestStore+Tools.swift in Sources */,
+				7C0FFEE00000000000005A35 /* LaneShareGuestStore+Move.swift in Sources */,
+				7C0FFEE00000000000005A41 /* LaneShareGuestStore+Chat.swift in Sources */,
 				E20000000000000000000F10 /* SyncService+RemoteLanes.swift in Sources */,
 				E1000000000000000000AB0D /* SyncService+AppleDevice.swift in Sources */,
 				E2000000000000000000AD03 /* SyncService+AndroidDevice.swift in Sources */,
@@ -3035,12 +3069,18 @@
 				B1000000000000000000000F /* LaneManageSheet.swift in Sources */,
 				C1AE00000000000000B00012 /* LaneMoveSheet.swift in Sources */,
 				7C0FFEE00000000000005A06 /* LaneShareSheet.swift in Sources */,
+				7C0FFEE00000000000005A37 /* LaneShareSheetModel.swift in Sources */,
 				7C0FFEE00000000000005A0E /* LaneShareRows.swift in Sources */,
 				7C0FFEE00000000000005A10 /* LaneSharePersonScreen.swift in Sources */,
 				7C0FFEE00000000000005A21 /* LaneShareLinkSheet.swift in Sources */,
 				7C0FFEE00000000000005A23 /* LaneShareGuestScreen.swift in Sources */,
 				7C0FFEE00000000000005A25 /* LaneShareGuestToolsDrawer.swift in Sources */,
 				7C0FFEE00000000000005A27 /* LaneShareGuestMoveSheet.swift in Sources */,
+				7C0FFEE00000000000005A39 /* LaneShareGuestGitTab.swift in Sources */,
+				7C0FFEE00000000000005A3B /* LaneShareGuestTranscript.swift in Sources */,
+				7C0FFEE00000000000005A3D /* LaneShareGuestComposer.swift in Sources */,
+				7C0FFEE00000000000005A3F /* LaneShareGuestSheets.swift in Sources */,
+				7C0FFEE00000000000005A43 /* LaneShareGuestHost.swift in Sources */,
 				7C0FFEE00000000000005A0A /* LaneShareRightsEditor.swift in Sources */,
 				7C0FFEE00000000000005A0C /* LaneSharePreviews.swift in Sources */,
 				C1AE00000000000000B00013 /* LaneMoveModel.swift in Sources */,

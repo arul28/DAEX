@@ -229,9 +229,7 @@
         "name": "DAEX link",
         "schemes": [
           "ade",
-          "daex",
-          "ade-beta",
-          "daex-beta"
+          "daex"
         ],
         "role": "Viewer"
       }

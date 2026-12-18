@@ -8,6 +8,7 @@ import {
   LANE_SHARE_TOOL_DOMAINS,
   LANE_SHARE_TOOL_READS,
   laneShareRiskLevel,
+  laneShareRiskSummary,
   type LaneShareCliTyping,
   type LaneShareCliTypingUnavailableReason,
   type LaneShareRights,
@@ -60,36 +61,11 @@ function toolDomainHint(reads: readonly string[], hasUi: boolean): string | unde
 /** The reasoning levels ADE's providers name. A saved level outside this list still shows. */
 const REASONING_LEVELS: readonly string[] = ["low", "medium", "high", "xhigh", "max"];
 
-/** One crisp sentence summarizing the risk level, without multi-line walls of text. */
-function conciseRiskDetail(rights: LaneShareRights, level: "low" | "medium" | "high"): string {
-  if (level === "low") {
-    return rights.speak.comment || rights.speak.drafts
-      ? "Comments and drafts only. Nothing they do starts a turn."
-      : "Read-only access. Nothing they do starts a turn.";
-  }
-  if (level === "medium") {
-    if (rights.speak.send || rights.speak.steer || rights.run.startChats) {
-      return rights.run.startChats
-        ? "Can run agent turns and start chats using your sign-ins."
-        : "Can run agent turns using your sign-ins.";
-    }
-    if (rights.speak.interruptAnyTurn) return "Can stop or steer active turns in this lane.";
-    if (rights.decide.questions) return "Can answer agent questions in this lane.";
-    if (rights.see.historyBeforeShare) return "Can read lane history from before the share.";
-    return "Can read additional lane tools and data.";
-  }
-  if (rights.run.typeInCliSessions || rights.run.startCliSessions || rights.tools.terminal) {
-    return "Can run shell/CLI commands or tools on your computer.";
-  }
-  if (rights.decide.approvals) return "Can approve agent commands and file edits on your computer.";
-  return "Can run agent turns without your approval.";
-}
-
 /** The risk of a rights object as one crisp line: a status dot, the level, and a short summary. */
 export function LaneShareRiskSummary({ rights }: { rights: LaneShareRights }) {
   const risk = laneShareRiskLevel(rights);
   const tone = risk.level === "high" ? "crit" : risk.level === "medium" ? "warn" : "ok";
-  const summary = conciseRiskDetail(rights, risk.level);
+  const summary = laneShareRiskSummary(rights, risk.level);
   const fullDetails = risk.reasons.length > 0 ? risk.reasons.join(" ") : undefined;
   return (
     <div className="ade-ls-risk" data-testid="lane-share-risk" data-level={risk.level} role="status" title={fullDetails}>

@@ -23,6 +23,7 @@ struct SettingsSharingPage: View {
   @State private var pendingStop: LaneShareGivenEntry?
   /// Requests answered here: a refresh that started before the answer can't bring them back.
   @State private var answeredRequestIds: Set<String> = []
+  @State private var loadingDefaults = false
 
   init(syncService: SyncService) {
     self.syncService = syncService
@@ -37,8 +38,10 @@ struct SettingsSharingPage: View {
     ScrollViewReader { proxy in
       page
         .task {
+          loadingDefaults = store.defaultRights == nil
           await store.refreshAll(force: true)
           if store.defaultRights == nil { await store.loadDefaultRights() }
+          loadingDefaults = false
           scrollToRequestsIfAsked(proxy)
         }
         .onChange(of: syncService.settingsRequestedAnchor) { _, _ in
@@ -67,7 +70,10 @@ struct SettingsSharingPage: View {
       needsActionSection
       sharedWithYouSection
       lanesYouSharedSection
-      SettingsSharingDefaultsSection(toast: $toast)
+      SettingsSharingDefaultsSection(
+        toast: $toast,
+        loadingDefaults: store.defaultRights == nil && (loadingDefaults || store.isLoading)
+      )
     }
     .adeSettingsList()
     .adeSettingsPageTitle(SettingsRoute.sharing.title)
@@ -146,15 +152,26 @@ struct SettingsSharingPage: View {
           .adeSettingsListRow(insets: EdgeInsets(top: 13, leading: ADEKit.inset, bottom: 11, trailing: ADEKit.inset))
         }
         ForEach(requests) { request in
-          let machine = syncService.laneShareLiveMachine(accountMachineKey: request.machineKey)
+          let isWake = request.kind == "wake"
+          let liveMachine = isWake
+            ? ProjectCopyMachine.everyLiveCopy(sync: syncService).first
+            : syncService.laneShareLiveMachine(accountMachineKey: request.machineKey)
+          let sameProject = isWake || syncService.laneShareMatchesOpenProject(repoKey: request.repoKey)
+          let machine = sameProject ? liveMachine : nil
+          let differentProjectName: String? = (!isWake && liveMachine != nil && !sameProject)
+            ? (request.projectLabel?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "")
+            : nil
+          let offlineName: String? = liveMachine == nil
+            ? (isWake ? "Computer offline" : (syncService.laneShareMachineName(accountMachineKey: request.machineKey) ?? "Computer offline"))
+            : nil
           LaneShareRequestRow(
             request: request,
             context: request.laneLabel,
             busy: running == "request:\(request.id)",
             disabled: running != nil,
-            offlineMachineName: machine == nil
-              ? (syncService.laneShareMachineName(accountMachineKey: request.machineKey) ?? "Computer offline")
-              : nil,
+            offlineMachineName: offlineName,
+            differentProjectName: differentProjectName,
+            isPrimaryLane: syncService.laneShareLaneIsPrimary(laneId: request.laneId, laneName: request.laneLabel, loaded: nil),
             onApprove: { role in
               guard let machine else { return }
               Task { await approve(request, role: role, on: machine) }
@@ -249,19 +266,22 @@ struct SettingsSharingPage: View {
           .adeSettingsListRow()
       }
       ForEach(groups) { group in
-        let machine = syncService.laneShareLiveMachine(accountMachineKey: group.machineKey)
+        let liveMachine = syncService.laneShareLiveMachine(accountMachineKey: group.machineKey)
+        let sameProject = syncService.laneShareMatchesOpenProject(repoKey: group.repoKey)
+        let editableMachine = sameProject ? liveMachine : nil
         Button {
-          open(group, on: machine)
+          open(group, on: editableMachine)
         } label: {
           SettingsSharingLaneHeaderRow(
             group: group,
-            machineName: machine?.name ?? syncService.laneShareMachineName(accountMachineKey: group.machineKey),
-            live: machine != nil
+            machineName: liveMachine?.name ?? syncService.laneShareMachineName(accountMachineKey: group.machineKey),
+            live: liveMachine != nil,
+            sameProject: sameProject
           )
           .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .disabled(machine == nil || running != nil)
+        .disabled(editableMachine == nil || running != nil)
         .adeSettingsListRow()
         ForEach(group.entries) { entry in
           LaneSharePersonRow(
@@ -289,12 +309,13 @@ struct SettingsSharingPage: View {
   }
 
   private func open(_ group: SettingsSharingLaneGroup, on machine: ProjectCopyMachine?) {
-    guard let machine else { return }
+    guard let machine, syncService.laneShareMatchesOpenProject(repoKey: group.repoKey) else { return }
     sheetTarget = syncService.laneShareTarget(
       machine: machine,
       laneId: group.laneId,
       navigationLaneId: machine.navigationLaneId(group.laneId),
-      laneName: group.laneLabel
+      laneName: group.laneLabel,
+      isPrimary: syncService.laneShareLaneIsPrimary(laneId: group.laneId, laneName: group.laneLabel, loaded: nil)
     )
   }
 
@@ -394,6 +415,7 @@ struct SettingsSharingLaneGroup: Identifiable, Equatable {
 
   var laneLabel: String { entries.compactMap { nonEmptyLabel($0.laneLabel) }.first ?? "Lane" }
   var projectLabel: String { entries.compactMap { nonEmptyLabel($0.projectLabel) }.first ?? "" }
+  var repoKey: String? { entries.compactMap { nonEmptyLabel($0.repoKey) }.first }
   var machineKey: String? { entries.compactMap(\.machineKey).first }
   var liveCount: Int { entries.filter(\.isLive).count }
   var hereCount: Int { entries.filter(\.isHereNow).count }
@@ -432,17 +454,20 @@ private struct SettingsSharingLaneHeaderRow: View {
   let group: SettingsSharingLaneGroup
   let machineName: String?
   let live: Bool
+  var sameProject = true
+
+  private var editable: Bool { live && sameProject }
 
   var body: some View {
     HStack(spacing: 12) {
       Image(systemName: "square.stack.3d.up")
         .font(.system(size: 13, weight: .semibold))
-        .foregroundStyle(live ? ADEColor.accent : ADEColor.textMuted)
+        .foregroundStyle(editable ? ADEColor.accent : ADEColor.textMuted)
         .frame(width: 34, height: 34)
-        .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill((live ? ADEColor.accent : ADEColor.textPrimary).opacity(live ? 0.11 : 0.05)))
+        .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill((editable ? ADEColor.accent : ADEColor.textPrimary).opacity(editable ? 0.11 : 0.05)))
         .accessibilityHidden(true)
       VStack(alignment: .leading, spacing: 2) {
-        Text(group.laneLabel)
+        Text(laneShareDisplayLaneName(group.laneLabel))
           .font(.system(size: 15, weight: .semibold))
           .foregroundStyle(ADEColor.textPrimary)
           .lineLimit(1)
@@ -455,7 +480,7 @@ private struct SettingsSharingLaneHeaderRow: View {
       }
       Spacer(minLength: 6)
       status
-      if live {
+      if editable {
         Image(systemName: "chevron.right")
           .font(.system(size: 12, weight: .semibold))
           .foregroundStyle(ADEColor.textMuted)
@@ -463,7 +488,13 @@ private struct SettingsSharingLaneHeaderRow: View {
       }
     }
     .accessibilityElement(children: .combine)
-    .accessibilityHint(live ? "Opens sharing settings" : "Computer offline. Swipe a person to stop sharing.")
+    .accessibilityHint(
+      editable
+        ? "Opens sharing settings"
+        : (live
+          ? "Open \(group.projectLabel.isEmpty ? "this project" : group.projectLabel) to manage sharing. Swipe a person to stop sharing."
+          : "Computer offline. Swipe a person to stop sharing.")
+    )
   }
 
   @ViewBuilder
@@ -472,6 +503,11 @@ private struct SettingsSharingLaneHeaderRow: View {
       Text("Computer offline")
         .font(.system(size: 12, weight: .medium))
         .foregroundStyle(ADEColor.textMuted)
+    } else if !sameProject {
+      Text(group.projectLabel.isEmpty ? "Open project" : "Open \(group.projectLabel)")
+        .font(.system(size: 12, weight: .medium))
+        .foregroundStyle(ADEColor.textMuted)
+        .lineLimit(1)
     } else if group.hereCount > 0 {
       HStack(spacing: 6) {
         LaneSharePresenceDot(size: 6)
@@ -656,6 +692,7 @@ private struct SettingsSharingOutgoingRow: View {
 /// this account's setup.
 private struct SettingsSharingDefaultsSection: View {
   @Binding var toast: ADEToastMessage?
+  var loadingDefaults = false
   @State private var saving = false
   /// The role just picked, shown at once while the directory saves it.
   @State private var pickedRole: LaneShareRole?
@@ -663,6 +700,7 @@ private struct SettingsSharingDefaultsSection: View {
 
   private var store: LaneShareGuestStore { .shared }
   private var defaults: LaneShareDefaults { store.defaultRights ?? .fallback }
+  private var controlsDisabled: Bool { saving || (store.defaultRights == nil && loadingDefaults) }
   private var isLegacyComment: Bool { pickedRole == nil && defaults.rights.matchingPreset == .comment }
   private var currentRole: LaneShareRole? {
     if let pickedRole { return pickedRole }
@@ -674,7 +712,7 @@ private struct SettingsSharingDefaultsSection: View {
     Binding(
       get: { currentRole },
       set: { next in
-        guard let next, !saving else { return }
+        guard let next, !controlsDisabled else { return }
         pickedRole = next
         var rights = defaults.rights.withPreset(next.preset)
         rights.limits.endsAt = nil
@@ -687,6 +725,7 @@ private struct SettingsSharingDefaultsSection: View {
     Binding(
       get: { defaults.rights.privacy[keyPath: path] },
       set: { on in
+        guard !controlsDisabled else { return }
         var rights = defaults.rights
         rights.privacy[keyPath: path] = on
         let preset = rights.matchingPreset?.rawValue ?? "custom"
@@ -698,7 +737,7 @@ private struct SettingsSharingDefaultsSection: View {
   var body: some View {
     Section {
       VStack(alignment: .leading, spacing: 10) {
-        LaneShareRolePicker(selection: role)
+        LaneShareRolePicker(selection: role, disabled: controlsDisabled, allowReselect: isLegacyComment)
         Text(
           isLegacyComment
             ? "Legacy Comment mode. Tap Feedback for drafts."
@@ -715,14 +754,14 @@ private struct SettingsSharingDefaultsSection: View {
         title: "Hide my machines",
         hint: "Hide computer names from guests.",
         isOn: privacy(\.hideMachines),
-        disabled: saving
+        disabled: controlsDisabled
       )
       .adeSettingsListRow()
       ADESettingsToggleRow(
         title: "Hide my models",
         hint: "Hide model names from guests.",
         isOn: privacy(\.hideModels),
-        disabled: saving
+        disabled: controlsDisabled
       )
       .adeSettingsListRow()
     } header: {
@@ -765,6 +804,52 @@ extension SyncService {
   func laneShareMachineName(accountMachineKey: String?) -> String? {
     guard let key = accountMachineKey?.lowercased(), !key.isEmpty else { return nil }
     return AccountService.shared.machines.first { $0.machineKey.lowercased() == key }?.presentedName
+  }
+
+  /// Normalized `repoKey` values matching the currently open project (including
+  /// `repoScopeKey`, `AccountProjectIdentity`, account project aliases, and `local:<root>`).
+  func laneShareActiveProjectRepoKeys() -> Set<String> {
+    guard let project = activeProject else { return [] }
+    func normalize(_ key: String) -> String {
+      key.trimmingCharacters(in: .whitespacesAndNewlines)
+        .lowercased()
+        .replacingOccurrences(of: "\\", with: "/")
+        .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+    }
+    var keys: Set<String> = []
+    if let scopeKey = project.repoScopeKey, !scopeKey.isEmpty {
+      keys.insert(normalize(scopeKey))
+    }
+    if let identityKey = AccountProjectIdentity(folder: project)?.repoKey {
+      keys.insert(normalize(identityKey))
+    }
+    if let account = accountProjectForActiveProject() {
+      keys.insert(normalize(account.repoKey))
+      for alias in account.aliases { keys.insert(normalize(alias)) }
+    } else if let firstKey = keys.first,
+              let account = AccountProjectStore.shared.liveProjects.first(where: {
+                normalize($0.repoKey) == firstKey || $0.aliases.contains { normalize($0) == firstKey }
+              }) {
+      keys.insert(normalize(account.repoKey))
+      for alias in account.aliases { keys.insert(normalize(alias)) }
+    }
+    if let root = activeProjectRootPath, !root.isEmpty {
+      keys.insert(normalize("local:\(root)"))
+    }
+    return keys
+  }
+
+  /// True when a directory row's `repoKey` matches the currently open project.
+  func laneShareMatchesOpenProject(repoKey: String?) -> Bool {
+    guard activeProject != nil else { return false }
+    guard let raw = repoKey?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+      return true
+    }
+    let normalized = raw
+      .lowercased()
+      .replacingOccurrences(of: "\\", with: "/")
+      .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+    return laneShareActiveProjectRepoKeys().contains(normalized)
   }
 }
 

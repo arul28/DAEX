@@ -10,6 +10,7 @@ import { runGit, runGitOrThrow } from "../git/git";
 import { runGitWithGithubAuthFallback } from "../git/gitTransportAuth";
 import { GIT_NO_LAZY_FETCH_ENV } from "../git/gitReadEnv";
 import { CROSS_MACHINE_FORK_ENCODED_BUDGET_BYTES } from "./crossMachineForkTransport";
+import { ADE_DIR_NAMES, isUnderAdeDirRelative } from "../../../shared/adeDirNames";
 import { BRAND } from "../../../shared/brand";
 
 /**
@@ -225,7 +226,23 @@ export async function readHandoffWorkingTreeSha(args: { worktreePath: string }):
     if (fs.existsSync(realIndex)) fs.copyFileSync(realIndex, indexPath);
     else await gitOut(topLevel, ["read-tree", "HEAD"], env);
     // A personal `core.safecrlf` must not refuse a file ADE only snapshots.
-    await gitOut(topLevel, ["-c", "core.safecrlf=false", "-c", "core.sparseCheckout=false", "add", "--all", "--", "."], env);
+    // Never stage or pack DAEX's own `.ade/` / `.daex/` state from a primary checkout.
+    await gitOut(
+      topLevel,
+      [
+        "-c",
+        "core.safecrlf=false",
+        "-c",
+        "core.sparseCheckout=false",
+        "add",
+        "--all",
+        "--",
+        ".",
+        ...ADE_DIR_NAMES.map((name) => `:(exclude)${name}`),
+      ],
+      env,
+    );
+    await gitOut(topLevel, ["rm", "--cached", "--ignore-unmatch", "-r", "-q", "--", ...ADE_DIR_NAMES], env);
     return await gitOut(topLevel, ["write-tree"], env);
   } finally {
     removeTempDir(tempDir);
@@ -244,7 +261,7 @@ export async function precheckUntrackedSize(cwd: string): Promise<void> {
   if (listed.stdoutTruncated) throw new Error(HANDOFF_GIT_BUNDLE_TOO_LARGE_MESSAGE);
   let total = 0;
   for (const relative of listed.stdout.split("\0")) {
-    if (!relative) continue;
+    if (!relative || isUnderAdeDirRelative(relative)) continue;
     try {
       total += fs.lstatSync(path.join(cwd, relative)).size;
     } catch {

@@ -53,6 +53,30 @@ export function LaneShareRoleSeg({
   const count = LANE_SHARE_ROLES.length + (custom ? 1 : 0);
   const index = value === "custom" ? (custom ? LANE_SHARE_ROLES.length : -1) : LANE_SHARE_ROLES.findIndex((option) => option.role === value);
   const radio = semantics === "radio";
+  const radioRefs = React.useRef<Array<HTMLButtonElement | null>>([]);
+  // When `value === "custom"` (none of the 3 radios is checked), keep the first
+  // radio tabbable so keyboard users can still enter the radiogroup.
+  const activeRadioIndex = index >= 0 && index < LANE_SHARE_ROLES.length ? index : 0;
+
+  const handleRadioKeyDown = (optionIndex: number, event: React.KeyboardEvent<HTMLButtonElement>) => {
+    if (!radio || disabled) return;
+    const total = LANE_SHARE_ROLES.length;
+    let nextIndex: number | null = null;
+    if (event.key === "ArrowRight" || event.key === "ArrowDown") {
+      nextIndex = (optionIndex + 1) % total;
+    } else if (event.key === "ArrowLeft" || event.key === "ArrowUp") {
+      nextIndex = (optionIndex - 1 + total) % total;
+    } else if (event.key === "Home") {
+      nextIndex = 0;
+    } else if (event.key === "End") {
+      nextIndex = total - 1;
+    }
+    if (nextIndex == null) return;
+    event.preventDefault();
+    onPick(LANE_SHARE_ROLES[nextIndex]!.role);
+    radioRefs.current[nextIndex]?.focus();
+  };
+
   return (
     <div
       className={className ? `ade-ls-seg ${className}` : "ade-ls-seg"}
@@ -64,19 +88,21 @@ export function LaneShareRoleSeg({
       data-testid={testId}
     >
       <span className="ade-ls-seg-thumb" data-hidden={index < 0 || undefined} aria-hidden />
-      {LANE_SHARE_ROLES.map((option) => {
+      {LANE_SHARE_ROLES.map((option, optionIndex) => {
         const on = value === option.role;
         return (
           <button
             key={option.role}
+            ref={(el) => { radioRefs.current[optionIndex] = el; }}
             type="button"
             className="ade-ls-seg-opt"
             data-role={option.role}
             data-on={on || undefined}
-            {...(radio ? { role: "radio", "aria-checked": on } : { "aria-pressed": on })}
+            {...(radio ? { role: "radio", "aria-checked": on, tabIndex: optionIndex === activeRadioIndex ? 0 : -1 } : { "aria-pressed": on })}
             title={option.hint}
             disabled={disabled}
             onClick={() => onPick(option.role)}
+            onKeyDown={(event) => handleRadioKeyDown(optionIndex, event)}
             data-testid={buttonTestId?.(option.role)}
           >
             <LaneShareRoleIcon role={option.role} weight={on ? "fill" : "regular"} />
@@ -85,7 +111,7 @@ export function LaneShareRoleSeg({
         );
       })}
       {custom ? (
-        <button type="button" className="ade-ls-seg-opt" data-role="custom" data-on {...(radio ? { role: "radio", "aria-checked": true } : { "aria-pressed": true })} disabled>
+        <button type="button" className="ade-ls-seg-opt" data-role="custom" data-on {...(radio ? { role: "radio", "aria-checked": true, tabIndex: -1 } : { "aria-pressed": true })} disabled>
           <LaneShareRoleIcon role="custom" weight="fill" />
           <span className="ade-ls-seg-label">Custom</span>
         </button>

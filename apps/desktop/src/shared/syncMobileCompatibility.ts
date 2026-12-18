@@ -284,6 +284,16 @@ export const MOBILE_SYNC_OPTIONAL_REMOTE_COMMAND_ACTIONS = [
   "laneShare.denyRequest",
   "laneShare.laneSettings",
   "laneShare.setLaneSettings",
+  "laneShare.moveReceivePrepare",
+  "laneShare.moveReceiveBegin",
+  "laneShare.moveReceiveChunk",
+  "laneShare.moveReceiveLand",
+  "laneShare.moveReceiveStatus",
+  "laneShare.moveReceiveCancel",
+  "laneShare.movePackStart",
+  "laneShare.movePackStatus",
+  "laneShare.movePackChunk",
+  "laneShare.movePackRelease",
   // The account's sign-ins (Settings › Providers and the ADE Cloud page on the
   // phone and the web app); optional so an older brain simply omits them.
   "providerLogins.status",

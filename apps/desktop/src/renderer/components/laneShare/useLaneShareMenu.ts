@@ -1,4 +1,5 @@
 import { useMemo } from "react";
+import { laneDisplayName } from "../../../shared/laneDisplayName";
 import type { LaneType, OpenProjectBinding } from "../../../shared/types";
 import { stopSharingLaneWithAll } from "./laneShareActions";
 import { isLiveLaneShare } from "./laneShareModel";
@@ -8,8 +9,6 @@ import { openLaneShareSheet, useLaneShareList } from "./laneShareStore";
 export type LaneMenuShareArgs = {
   /** Live shares (pending and active) of the lane. */
   liveCount: number;
-  /** Set when this lane cannot be shared: "Share lane…" shows disabled with the short reason, the detail on hover. */
-  disabledReason: { short: string; detail: string } | null;
   onShare: () => void;
   onManage: () => void;
   onStopAll: () => void;
@@ -34,16 +33,17 @@ export function useLaneShareMenu(args: {
   laneType?: LaneType | null;
 }): LaneMenuShareArgs | null {
   const { key, entry, pin } = useLaneShareList(args.pin, { enabled: !args.disabled && Boolean(args.laneId) });
-  // A cloud lane is shared too: guests get in while its computer is awake,
-  // and wake it only when the owner allows it (the lane's Share panel). The
-  // main checkout shares too, so no lane menu greys "Share lane…" out.
-  const disabledReason = null;
   const pinKey = pin?.key ?? null;
   const shares = entry?.shares;
   return useMemo(() => {
     if (args.disabled || !args.laneId || !key) return null;
     const laneId = args.laneId;
-    const laneName = args.laneName?.trim() || "this lane";
+    const rawName = args.laneName?.trim() ?? "";
+    const laneName = rawName
+      ? laneDisplayName({ name: rawName, laneType: args.laneType ?? null })
+      : args.laneType === "primary"
+        ? laneDisplayName({ name: "", laneType: "primary" })
+        : "this lane";
     const live = (shares ?? []).filter((share) => share.laneId === laneId && isLiveLaneShare(share));
     const open = (grantId?: string | null) => openLaneShareSheet({
       listKey: key,
@@ -52,15 +52,15 @@ export function useLaneShareMenu(args: {
       pin,
       machineName: args.machineName ?? (args.pin?.kind === "remote" ? args.pin.runtimeName : null),
       grantId: grantId ?? null,
+      ...(args.laneType != null ? { isPrimary: args.laneType === "primary" } : {}),
     });
     return {
       liveCount: live.length,
-      disabledReason,
       onShare: () => open(null),
       onManage: () => open(live[0]?.grantId ?? null),
       onStopAll: () => { void stopSharingLaneWithAll({ laneName, shares: live, pin, listKey: key }); },
     };
     // `pin` is read through its key.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [args.disabled, args.laneId, args.laneName, args.machineName, key, pinKey, shares]);
+  }, [args.disabled, args.laneId, args.laneName, args.laneType, args.machineName, key, pinKey, shares]);
 }

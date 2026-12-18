@@ -507,7 +507,20 @@ describe("registerAdeProtocolHandler single-instance lock", () => {
       pathExists: () => false,
     })).resolves.toBe(false);
 
-    // macOS: Stable bundle present vs absent.
+    // Windows: transient reg.exe error / timeout -> logs deeplink.stable_check_failed and fails safe (true).
+    const winLog = vi.fn();
+    await expect(hasStableProtocolHandler({
+      platform: "win32",
+      currentExecPath: String.raw`C:\Users\u\AppData\Local\Programs\ADE Beta\ADE Beta.exe`,
+      queryWindowsRegistry: async () => ({ ok: false, error: "reg_killed:SIGTERM" }),
+      log: winLog,
+    })).resolves.toBe(true);
+    expect(winLog).toHaveBeenCalledWith(
+      "deeplink.stable_check_failed",
+      expect.objectContaining({ platform: "win32", error: "reg_killed:SIGTERM" }),
+    );
+
+    // macOS: Stable bundle present vs absent, plus custom-path Stable via protocol registration.
     await expect(hasStableProtocolHandler({
       platform: "darwin",
       homeDir: "/Users/u",
@@ -519,9 +532,24 @@ describe("registerAdeProtocolHandler single-instance lock", () => {
       homeDir: "/Users/u",
       currentExecPath: "/Applications/DAEX Beta.app/Contents/MacOS/DAEX Beta",
       pathExists: () => false,
+      getApplicationNameForProtocol: () => "DAEX.app",
+    })).resolves.toBe(true);
+    await expect(hasStableProtocolHandler({
+      platform: "darwin",
+      homeDir: "/Users/u",
+      currentExecPath: "/Applications/DAEX Beta.app/Contents/MacOS/DAEX Beta",
+      pathExists: () => false,
+      getApplicationNameForProtocol: () => "DAEX Beta.app",
+    })).resolves.toBe(false);
+    await expect(hasStableProtocolHandler({
+      platform: "darwin",
+      homeDir: "/Users/u",
+      currentExecPath: "/Applications/DAEX Beta.app/Contents/MacOS/DAEX Beta",
+      pathExists: () => false,
+      getApplicationNameForProtocol: () => "",
     })).resolves.toBe(false);
 
-    // Linux: Stable desktop entries (including ade-desktop.desktop) present vs absent.
+    // Linux: Stable desktop entries (including ade-desktop.desktop) present vs absent, and read errors are logged.
     await expect(hasStableProtocolHandler({
       platform: "linux",
       homeDir: "/home/u",
@@ -534,12 +562,20 @@ describe("registerAdeProtocolHandler single-instance lock", () => {
       env: { CHROME_DESKTOP: "daex-beta.desktop" },
       pathExists: (p) => p.endsWith("ade-desktop.desktop"),
     })).resolves.toBe(true);
+    const linuxLog = vi.fn();
     await expect(hasStableProtocolHandler({
       platform: "linux",
       homeDir: "/home/u",
       env: { CHROME_DESKTOP: "daex-beta.desktop" },
-      pathExists: () => false,
+      pathExists: () => {
+        throw new Error("EACCES");
+      },
+      log: linuxLog,
     })).resolves.toBe(false);
+    expect(linuxLog).toHaveBeenCalledWith(
+      "deeplink.stable_check_failed",
+      expect.objectContaining({ platform: "linux", error: "EACCES" }),
+    );
   });
 
   it("recognizes and dispatches daex-beta:// and ade-beta:// deeplinks", () => {

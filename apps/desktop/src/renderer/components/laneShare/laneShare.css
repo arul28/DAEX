@@ -479,28 +479,6 @@
 .ade-ls-level { display: flex; min-width: 0; flex-direction: column; gap: 7px; }
 .ade-ls-level-line { display: flex; min-width: 0; align-items: center; gap: 6px; margin: 0; padding: 0 2px; font-size: 11.5px; line-height: 15px; color: var(--kit-text-3); }
 .ade-ls-level-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-/* Main checkout with rights that start agent work: an amber bar on the left, never a box. */
-.ade-ls-primary-warn {
-  display: flex;
-  min-width: 0;
-  align-items: flex-start;
-  gap: 8px;
-  margin: 0;
-  padding: 7px 10px 7px 11px;
-  border: 0;
-  border-radius: 2px 8px 8px 2px;
-  background: color-mix(in srgb, var(--kit-warn) 7%, transparent);
-  box-shadow: inset 2px 0 0 var(--kit-warn);
-  font-size: 11.5px;
-  line-height: 16px;
-  color: color-mix(in srgb, var(--kit-warn) 52%, var(--color-fg));
-  text-wrap: pretty;
-}
-.ade-ls-primary-warn > svg { flex: none; margin-top: 1px; color: var(--kit-warn); }
-[data-theme="light"] .ade-ls-primary-warn {
-  background: color-mix(in srgb, var(--kit-warn) 8%, transparent);
-  color: color-mix(in srgb, var(--kit-warn) 70%, var(--color-fg));
-}
 
 /* Invite: a field and its button. The button turns primary once the address reads. */
 .ade-ls-add { position: relative; display: flex; min-width: 0; flex-direction: column; }
@@ -761,8 +739,7 @@
 .ade-ls-guest-bar { display: flex; min-width: 0; flex-shrink: 0; align-items: center; gap: 8px; padding: 9px 16px; border-bottom: 1px solid var(--kit-rule); }
 .ade-ls-guest-who { display: flex; min-width: min(240px, 40%); flex: 1 1 auto; align-items: center; gap: 10px; }
 .ade-ls-guest-who > .ade-ls-avatar { flex: none; }
-.ade-ls-guest-text { flex: 1 1 auto; }
-.ade-ls-guest-text { display: flex; min-width: 0; flex-direction: column; gap: 2px; }
+.ade-ls-guest-text { flex: 1 1 auto; display: flex; min-width: 0; flex-direction: column; gap: 2px; }
 .ade-ls-guest-title { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13.5px; font-weight: 600; line-height: 18px; letter-spacing: -0.012em; color: var(--color-fg); }
 .ade-ls-guest-title-session { font-weight: 400; color: var(--kit-text-3); }
 .ade-ls-guest-line { display: flex; min-width: 0; align-items: center; gap: 8px; overflow: hidden; white-space: nowrap; font-size: 11.5px; line-height: 18px; color: var(--kit-text-3); }

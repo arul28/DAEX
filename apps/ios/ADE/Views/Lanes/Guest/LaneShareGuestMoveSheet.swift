@@ -1,4 +1,7 @@
+import os
 import SwiftUI
+
+private let laneShareMoveSheetLog = Logger(subsystem: "com.ade.ios", category: "laneShareMove")
 
 // Moving a chat across a share, both ways, from the phone. Mirrors the move
 // pane of desktop `LaneShareGuestPage.tsx`:
@@ -18,8 +21,11 @@ struct LaneShareGuestMoveSheet: View {
   @State private var shareBack: ShareBackChoice = .offered
   @State private var shareBackEnd: LaneShareQuickEnd = .noEnd
   @State private var chats: [TerminalSessionSummary] = []
+  @State private var lanes: [LaneSummary] = []
   @State private var chatId: String?
   @State private var work: Task<Void, Never>?
+  @State private var cancelling = false
+  @State private var localErrorMessage: String?
   @State private var confirmDecline = false
 
   private var store: LaneShareGuestStore { .shared }
@@ -37,7 +43,7 @@ struct LaneShareGuestMoveSheet: View {
   private var receiving: [LaneShareGuestMoveDestination] { destinations.filter(\.supportsMoveReceive) }
   private var packing: [LaneShareGuestMoveDestination] { destinations.filter(\.supportsMovePack) }
 
-  private var running: Bool { work != nil || store.moveProgress != nil }
+  private var running: Bool { work != nil || cancelling || store.moveProgress != nil }
 
   private var reveal: Animation {
     reduceMotion ? .easeInOut(duration: 0.15) : LaneShareMotion.reveal
@@ -76,7 +82,7 @@ struct LaneShareGuestMoveSheet: View {
               .adeSettingsListRow()
           }
         }
-        if let error = store.moveErrorMessage {
+        if let error = store.moveErrorMessage ?? localErrorMessage {
           Section {
             Label(error, systemImage: "exclamationmark.triangle.fill")
               .font(.system(size: 14))
@@ -92,6 +98,7 @@ struct LaneShareGuestMoveSheet: View {
       .toolbar {
         ToolbarItem(placement: .cancellationAction) {
           Button(role: .close) { dismiss() }
+            .disabled(running)
         }
       }
     }
@@ -100,9 +107,11 @@ struct LaneShareGuestMoveSheet: View {
     .interactiveDismissDisabled(running)
     .task { await store.refreshMoveStatus() }
     .task(id: destinationId ?? "") { await loadChats() }
-    .onAppear {
-      // No rights in the offer (an older host): Feedback, as before.
-      if offer?.rights == nil, shareBack == .offered { shareBack = .role(.feedback) }
+    .onChange(of: offer?.moveId, initial: true) { _, _ in
+      guard let offer else { return }
+      // Sync share-back selection when an incoming offer arrives: keep offered rights,
+      // or fall back to Feedback for an older host that omitted rights in the offer.
+      shareBack = offer.rights == nil ? .role(.feedback) : .offered
     }
     .alert("Decline move?", isPresented: $confirmDecline) {
       Button("Decline", role: .destructive) { start { try await store.declineMove() } }
@@ -144,14 +153,16 @@ struct LaneShareGuestMoveSheet: View {
       .padding(.vertical, 4)
       .adeSettingsListRow()
       Button(role: .destructive) {
+        guard !cancelling else { return }
+        cancelling = true
         work?.cancel()
-        work = nil
         store.cancelActiveMove()
       } label: {
-        Text("Cancel move")
+        Text(cancelling ? "Cancelling…" : "Cancel move")
           .font(.system(size: 15, weight: .medium))
           .foregroundStyle(ADEColor.danger)
       }
+      .disabled(cancelling)
       .adeSettingsListRow()
     } footer: {
       Text("Keep \(Brand.name) open until the move finishes.")
@@ -395,7 +406,7 @@ struct LaneShareGuestMoveSheet: View {
                     .font(.system(size: 15, weight: picked ? .semibold : .regular))
                     .foregroundStyle(ADEColor.textPrimary)
                     .lineLimit(1)
-                  Text(chat.laneName)
+                  Text(laneShareDisplayLaneName(workSessionLaneDisplayName(chat, lanes: lanes)))
                     .font(.system(size: 12))
                     .foregroundStyle(ADEColor.textSecondary)
                 }
@@ -449,9 +460,22 @@ struct LaneShareGuestMoveSheet: View {
   private func loadChats() async {
     guard let destination = selected(in: packing), destination.machine.isFocused else {
       chats = []
+      lanes = []
       return
     }
-    let sessions = (try? await syncService.fetchSessions()) ?? []
+    let sessions: [TerminalSessionSummary]
+    do {
+      sessions = try await syncService.fetchSessions()
+    } catch {
+      laneShareMoveSheetLog.warning("move sheet fetchSessions failed: \(error.localizedDescription, privacy: .public)")
+      sessions = []
+    }
+    do {
+      lanes = try await syncService.fetchLanes(includeArchived: true)
+    } catch {
+      laneShareMoveSheetLog.warning("move sheet fetchLanes failed: \(error.localizedDescription, privacy: .public)")
+      lanes = []
+    }
     chats = sessions
       .filter { isWorkChatToolType($0.toolType) && $0.archivedAt == nil }
       .sorted { ($0.lastActivityAt ?? $0.startedAt) > ($1.lastActivityAt ?? $1.startedAt) }
@@ -515,15 +539,25 @@ struct LaneShareGuestMoveSheet: View {
     }
   }
 
-  /// Runs a move step; its Task is what Cancel stops.
+  /// Runs a move step; its Task is what Cancel stops. Keeps `running` active until
+  /// cancellation cleanup finishes and surfaces errors thrown before the store starts tracking.
   private func start(_ step: @escaping () async throws -> Void) {
     guard work == nil else { return }
+    localErrorMessage = nil
     work = Task { @MainActor in
-      defer { work = nil }
+      defer {
+        work = nil
+        cancelling = false
+      }
       do {
         try await step()
       } catch {
-        if !Task.isCancelled { ADEHaptics.error() }
+        if !Task.isCancelled && !(error is CancellationError) {
+          if store.moveErrorMessage == nil {
+            localErrorMessage = laneShareGuestProblemFromError(error).message
+          }
+          ADEHaptics.error()
+        }
       }
     }
   }

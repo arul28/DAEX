@@ -370,9 +370,9 @@ function readCommitCompareRef(compareRef: string | undefined): string {
 
 /**
  * A lane-sharing guest's read (`refuseIgnored`): refuses a file under `.ade/`
- * (ADE's own state), a file git ignores (`.env`, keys), and a link that
- * resolves to either. Both the path as asked and the path it resolves to are
- * checked. When git cannot answer, the read is refused.
+ * / `.daex/` (ADE's own state), `.git/`, a file git ignores (`.env`, keys),
+ * and a link that resolves to any of them. Both the path as asked and the path
+ * it resolves to are checked. When git cannot answer, the read is refused.
  */
 async function assertSharedDiffPath(worktreePath: string, filePath: string, gitPath: string): Promise<void> {
   const refuse = (): never => {
@@ -380,9 +380,16 @@ async function assertSharedDiffPath(worktreePath: string, filePath: string, gitP
   };
   const asked = filePath.replace(/\\/g, "/").split("/").filter((segment) => segment !== "" && segment !== ".").join("/");
   const candidates = [...new Set([asked, gitPath].filter(Boolean))];
-  if (candidates.some((rel) => isAdeDirName(rel.split("/")[0] ?? ""))) refuse();
+  if (
+    candidates.some((rel) => {
+      const segments = rel.replace(/\\/g, "/").split("/");
+      return isAdeDirName(segments[0] ?? "") || segments.some((seg) => seg.toLowerCase() === ".git");
+    })
+  ) {
+    refuse();
+  }
   // Exit 0: at least one path is ignored. Exit 1: none is. Anything else: no answer.
-  const res = await runGit(["check-ignore", "--quiet", "--", ...candidates], { cwd: worktreePath, timeoutMs: 10_000 });
+  const res = await runGit(["check-ignore", "--quiet", "--no-index", "--", ...candidates], { cwd: worktreePath, timeoutMs: 10_000 });
   if (res.exitCode !== 1) refuse();
 }
 

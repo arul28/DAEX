@@ -41,7 +41,24 @@ export const LaneShareHeaderButton = React.memo(function LaneShareHeaderButton({
   /** `lane`: the lane header's 28 px ghost square; `chat`: the chat header's 24 px glyph. */
   variant?: "chat" | "lane";
 }) {
-  const laneType = useAppStore((s) => (laneId ? s.lanes.find((lane) => lane.id === laneId)?.laneType ?? null : null));
+  const laneType = useAppStore((s) => {
+    if (!laneId) return null;
+    const pinKey = pin?.key ?? null;
+    if (!pinKey || pinKey === s.projectBinding?.key) {
+      const own = s.lanes.find((lane) => lane.id === laneId);
+      if (own) return own.laneType ?? null;
+    }
+    const slices = Object.values(s.crossMachineLanesByMachineId);
+    if (pinKey) {
+      const matched = slices.find((slice) => slice.binding?.key === pinKey)?.lanes.find((lane) => lane.id === laneId);
+      if (matched) return matched.laneType ?? null;
+    }
+    for (const slice of slices) {
+      const found = slice.lanes.find((lane) => lane.id === laneId);
+      if (found) return found.laneType ?? null;
+    }
+    return s.lanes.find((lane) => lane.id === laneId)?.laneType ?? null;
+  });
   const shareable = Boolean(laneId);
   const { key, entry, pin: listPin } = useLaneShareList(pin, { enabled: shareable });
   const requests = useLaneShareRequests(key);

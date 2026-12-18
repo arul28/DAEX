@@ -1,6 +1,6 @@
 import React from "react";
-import { WarningCircle } from "@phosphor-icons/react";
 import type { LaneShareRights } from "../../../shared/laneShareRights";
+import { Banner } from "../ui/notice";
 import "./laneShare.css";
 
 /**
@@ -74,9 +74,16 @@ export function laneShareStartsAgentWork(rights: LaneShareRights): boolean {
 /** The one amber note for a main-checkout share whose rights start agent work. */
 export function LaneSharePrimaryWarning() {
   return (
-    <p className="ade-ls-primary-warn" role="note" data-testid="lane-share-primary-warning">
-      <WarningCircle size={14} weight="fill" aria-hidden />
-      <span>Main checkout — agents run in your repo root, not an isolated worktree.</span>
-    </p>
+    <Banner
+      layout="inline"
+      testId="lane-share-primary-warning"
+      model={{
+        id: "lane-share-primary",
+        tone: "warning",
+        title: "Main checkout",
+        detail: "Agents run in your repo root, not an isolated lane.",
+        report: false,
+      }}
+    />
   );
 }

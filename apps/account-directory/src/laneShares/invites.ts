@@ -20,17 +20,16 @@ import {
   type LaneShareRisk,
 } from "./contract";
 import { budgetedClerkProfile } from "./clerkProfile";
+import { hasGuestPushRelay, notifyLaneShareGuest, scheduleGuestPush } from "./guestPush";
 import {
   fulfillKnockWithInvite,
-  hasGuestPushRelay,
-  notifyLaneShareGuest,
-  scheduleGuestPush,
   type InviteReceiverMatch,
   type LaneShareLinkOptions,
 } from "./links";
 import {
   badRequest,
   budgetedClerkAccount,
+  claimClerkReadBudget,
   claimDay,
   clerkBudgetSpent,
   clerkUnavailable,
@@ -151,22 +150,34 @@ const MAX_EMAIL_PUSH_RECIPIENTS = 3;
 
 /**
  * Best-effort push notification to the invited DAEX account. Never exposes
- * whether the email matched an account in the HTTP response and never fails
- * the invite on relay or Clerk errors.
+ * whether the email matched an account in the HTTP response, never includes
+ * user-controlled lane labels in APNs lock-screen payloads, respects the
+ * giver's hourly Clerk read budget, and never fails the invite on relay or
+ * Clerk errors.
  */
-async function notifyInvitedGuest(env: LaneShareEnv, row: ShareRow, knocked: boolean): Promise<void> {
+async function notifyInvitedGuest(env: LaneShareEnv, row: ShareRow, knocked: boolean, now: number): Promise<void> {
   if (!hasGuestPushRelay(env)) return;
-  const owner = row.giver_label?.trim() || "Someone";
-  const lane = row.lane_label?.trim() || "a lane";
   const note = knocked
-    ? { title: `${owner} let you into ${lane}`, body: "Open DAEX to view the shared lane.", grantId: row.id }
-    : { title: `${owner} shared ${lane}`, body: "Open DAEX to accept the invite.", grantId: row.id };
+    ? { title: "Lane access approved", body: "Open DAEX to view this shared lane.", grantId: row.id }
+    : { title: "Shared lane invite", body: "Someone shared a lane with you. Open DAEX to view.", grantId: row.id };
   if (row.receiver_user_id && row.receiver_user_id !== row.giver_user_id) {
     await notifyLaneShareGuest(env, row.receiver_user_id, note);
     return;
   }
   if (isSyntheticAccountEmail(row.receiver_email) || row.receiver_email.startsWith(GITHUB_RECEIVER_PREFIX)) return;
-  const userIds = await clerkUserIdsFor(env, row.receiver_email).catch(() => null);
+  if (!(await claimClerkReadBudget(env, row.giver_user_id, now))) return;
+  let userIds: string[] | null;
+  try {
+    userIds = await clerkUserIdsFor(env, row.receiver_email);
+  } catch {
+    logLaneShare({
+      event: "lane_share.guest_push_lookup_failed",
+      userId: row.giver_user_id,
+      grantId: row.id,
+      code: "clerk_error",
+    });
+    return;
+  }
   if (!userIds?.length) return;
   const targets = [...new Set(userIds.filter((candidate) => candidate && candidate !== row.giver_user_id))]
     .slice(0, MAX_EMAIL_PUSH_RECIPIENTS);
@@ -302,7 +313,9 @@ export async function handleInvite(
   const knocked = await fulfillKnockWithInvite(env, row, match, now);
   const email = knocked ? NO_EMAIL : await deliverInvite(env, row, now, true);
   const saved = await reload(env, id);
-  if (hasGuestPushRelay(env)) scheduleGuestPush(options, () => notifyInvitedGuest(env, saved, knocked));
+  if (hasGuestPushRelay(env)) {
+    scheduleGuestPush(options, () => notifyInvitedGuest(env, saved, knocked, now), { userId, grantId: id });
+  }
   logLaneShare({ event: "lane_share.invited", userId, grantId: id, emailSent: email.sent });
   return json(inviteResponse(saved, now, false, email, shareBackOf), 201);
 }
@@ -415,7 +428,9 @@ async function refreshInvite(
   const knocked = match ? await fulfillKnockWithInvite(env, refreshed, match, now) : false;
   const email = knocked ? NO_EMAIL : await deliverInvite(env, refreshed, now, false);
   const saved = await reload(env, row.id);
-  if (knocked && hasGuestPushRelay(env)) scheduleGuestPush(options, () => notifyInvitedGuest(env, saved, true));
+  if (knocked && hasGuestPushRelay(env)) {
+    scheduleGuestPush(options, () => notifyInvitedGuest(env, saved, true, now), { userId, grantId: row.id });
+  }
   logLaneShare({ event: "lane_share.refreshed", userId, grantId: row.id, emailSent: email.sent });
   return json(inviteResponse(saved, now, true, email, shareBackOf), 200);
 }

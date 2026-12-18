@@ -83,6 +83,42 @@ final class DeepLinkRouter {
   /// notice instead of doing nothing.
   private var routedCount = 0
 
+  /// A guest lane share link or grant received before `.laneShareGuestHost()` mounted
+  /// (e.g., cold launch from universal link or push notification). Held until the
+  /// host attaches and consumes it.
+  enum PendingGuestLaneRoute: Equatable {
+    case link(String)
+    case grant(String)
+  }
+
+  private(set) var pendingGuestLaneRoute: PendingGuestLaneRoute?
+
+  func consumePendingGuestLaneRoute() -> PendingGuestLaneRoute? {
+    let route = pendingGuestLaneRoute
+    pendingGuestLaneRoute = nil
+    return route
+  }
+
+  func clearPendingGuestLaneRoute() {
+    pendingGuestLaneRoute = nil
+  }
+
+  private func routeGuestShareLink(token: String) {
+    if LaneShareGuestPresenter.shared.isHostMounted {
+      LaneShareGuestPresenter.shared.openLinkClosingRootSheets(token: token, sync: SyncService.shared)
+    } else {
+      pendingGuestLaneRoute = .link(token)
+    }
+  }
+
+  private func routeGuestShareGrant(grantId: String) {
+    if LaneShareGuestPresenter.shared.isHostMounted {
+      LaneShareGuestPresenter.shared.openGrantClosingRootSheets(grantId: grantId, sync: SyncService.shared)
+    } else {
+      pendingGuestLaneRoute = .grant(grantId)
+    }
+  }
+
   private init() {}
 
   /// Every tap must land somewhere visible: an ADE link this build cannot act
@@ -282,13 +318,13 @@ final class DeepLinkRouter {
       guard let token = pathComponents.first,
             LaneShareValidation.isValidLinkToken(token) else { return landOnBrokenLink() }
       routedCount += 1
-      LaneShareGuestPresenter.shared.openLinkClosingRootSheets(token: token, sync: SyncService.shared)
+      routeGuestShareLink(token: token)
     case "lane-share":
       // `daex://lane-share/<grantId>`: open a shared lane (or pending invite accept sheet) natively.
       guard let grantId = pathComponents.first,
             LaneShareValidation.isValidGrantId(grantId) else { return landOnBrokenLink() }
       routedCount += 1
-      LaneShareGuestPresenter.shared.openGrantClosingRootSheets(grantId: grantId, sync: SyncService.shared)
+      routeGuestShareGrant(grantId: grantId)
     case "invite":
       // `daex://invite/<CODE>`: the invite page's "Open in DAEX". Signed out,
       // the code waits in the sign-in sheet's invite box and is entered right
@@ -580,7 +616,7 @@ final class DeepLinkRouter {
         return true
       }
       routedCount += 1
-      LaneShareGuestPresenter.shared.openLinkClosingRootSheets(token: token, sync: SyncService.shared)
+      routeGuestShareLink(token: token)
     case "lane-share":
       // `https://ade-app.dev/open?type=lane-share&id=<grantId>`: open natively in guest flow.
       guard let grantId = query["id"], LaneShareValidation.isValidGrantId(grantId) else {
@@ -588,7 +624,7 @@ final class DeepLinkRouter {
         return true
       }
       routedCount += 1
-      LaneShareGuestPresenter.shared.openGrantClosingRootSheets(grantId: grantId, sync: SyncService.shared)
+      routeGuestShareGrant(grantId: grantId)
     case "lane-share-request":
       guard let requestId = query["id"], ADEDeepLinkURLParsing.isValidOpaqueId(requestId) else {
         landOnBrokenLink()
@@ -1290,7 +1326,7 @@ final class DeepLinkRouter {
     if let grantId = (stringValue(from: userInfo["grantId"]) ?? stringValue(from: userInfo["laneShareGrantId"])),
        LaneShareValidation.isValidGrantId(grantId) {
       routedCount += 1
-      LaneShareGuestPresenter.shared.openGrantClosingRootSheets(grantId: grantId, sync: SyncService.shared)
+      routeGuestShareGrant(grantId: grantId)
       return
     }
     if let sessionId = userInfo["sessionId"] as? String, !sessionId.isEmpty {

@@ -1,11 +1,11 @@
-import { execFile } from "node:child_process";
+import { execFile, type ExecFileException } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { app, BrowserWindow } from "electron";
 import { liveProjectWindows } from "../../projectWindows";
 import { pathsEqual } from "../shared/pathCompare";
-import { windowsTaskkillCommand } from "../shared/processExecution";
+import { windowsRegCommand } from "../shared/processExecution";
 
 import {
   ADE_BETA_DEEPLINK_SCHEMES,
@@ -84,40 +84,17 @@ function isWindowsBetaOrSelfExecutable(candidate: string, currentExecPath: strin
   return /(?:^|\/)(?:ade|daex)[\s_-]*beta(?:\/|\.exe|$)/i.test(normalized);
 }
 
-function realpathNativeAsync(filePath: string): Promise<string> {
-  return new Promise((resolve, reject) => {
-    fs.realpath.native(filePath, (error, resolvedPath) => {
-      if (error) reject(error);
-      else resolve(resolvedPath);
-    });
-  });
-}
+export type WindowsRegistryQueryResult =
+  | { ok: true; value: string | null }
+  | { ok: false; error: string };
 
-async function resolveWindowsRegExecutable(): Promise<string | null> {
+async function queryWindowsRegistryDefaultValue(keyPath: string): Promise<WindowsRegistryQueryResult> {
+  let regExe: string;
   try {
-    // Derive System32 from the trusted GLOBALROOT-verified tool path in `processExecution.ts`
-    // (backed by `apps/ade-cli/src/lib/trustedWindowsTools.ts`), then verify `reg.exe` canonically.
-    const taskkillExe = windowsTaskkillCommand();
-    const system32Dir = path.win32.dirname(taskkillExe);
-    if (!path.win32.isAbsolute(system32Dir) || path.win32.basename(system32Dir).toLowerCase() !== "system32") {
-      return null;
-    }
-    const canonical = await realpathNativeAsync(path.win32.join(system32Dir, "reg.exe"));
-    if (
-      path.win32.dirname(canonical).toLowerCase() !== system32Dir.toLowerCase()
-      || path.win32.basename(canonical).toLowerCase() !== "reg.exe"
-    ) {
-      return null;
-    }
-    return (await fs.promises.stat(canonical)).isFile() ? canonical : null;
-  } catch {
-    return null;
+    regExe = windowsRegCommand();
+  } catch (error) {
+    return { ok: false, error: error instanceof Error ? error.message : String(error) };
   }
-}
-
-async function queryWindowsRegistryDefaultValue(keyPath: string): Promise<string | null> {
-  const regExe = await resolveWindowsRegExecutable();
-  if (!regExe) return null;
   return new Promise((resolve) => {
     try {
       execFile(
@@ -126,14 +103,23 @@ async function queryWindowsRegistryDefaultValue(keyPath: string): Promise<string
         { encoding: "utf8", windowsHide: true, timeout: WINDOWS_REG_QUERY_TIMEOUT_MS },
         (error, stdout) => {
           if (error) {
-            resolve(null);
+            const execError: ExecFileException & { code?: number | string | null } = error;
+            // `reg.exe` exits with numeric status 1 (without being killed/signaled) when the key or value is absent.
+            if (execError.code === 1 && !execError.killed && !execError.signal) {
+              resolve({ ok: true, value: null });
+              return;
+            }
+            const reason = execError.killed || execError.signal
+              ? `reg_killed:${execError.signal ?? "timeout"}`
+              : `reg_failed:${String(execError.code ?? execError.message)}`;
+            resolve({ ok: false, error: reason });
             return;
           }
-          resolve(typeof stdout === "string" ? stdout : null);
+          resolve({ ok: true, value: typeof stdout === "string" ? stdout : null });
         },
       );
-    } catch {
-      resolve(null);
+    } catch (error) {
+      resolve({ ok: false, error: error instanceof Error ? error.message : String(error) });
     }
   });
 }
@@ -144,13 +130,21 @@ function macAppBundleFromExecPath(execPath: string): string | null {
   return idx > 0 ? execPath.slice(0, idx + 4) : null;
 }
 
+function isMacBetaOrAlphaAppName(appName: string): boolean {
+  return /(?:^|[^a-z0-9])(?:beta|alpha)(?:[^a-z0-9]|$)/i.test(appName);
+}
+
 export type StableProtocolHandlerDeps = {
   platform?: NodeJS.Platform;
   homeDir?: string;
   env?: NodeJS.ProcessEnv;
   currentExecPath?: string;
   pathExists?: (filePath: string) => Promise<boolean> | boolean;
-  queryWindowsRegistry?: (keyPath: string) => Promise<string | null> | string | null;
+  queryWindowsRegistry?: (
+    keyPath: string,
+  ) => Promise<string | null | WindowsRegistryQueryResult> | string | null | WindowsRegistryQueryResult;
+  getApplicationNameForProtocol?: (url: string) => string;
+  log?: (event: string, fields: Record<string, unknown>) => void;
 };
 
 /**
@@ -164,11 +158,20 @@ export async function hasStableProtocolHandler(deps: StableProtocolHandlerDeps =
   const platform = deps.platform ?? process.platform;
   const env = deps.env ?? process.env;
   const currentExecPath = deps.currentExecPath ?? process.execPath;
+  const log = deps.log ?? (() => {});
   const pathExists = deps.pathExists ?? (async (filePath: string) => {
     try {
       await fs.promises.access(filePath);
       return true;
-    } catch {
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException | null)?.code;
+      if (code !== "ENOENT" && code !== "ENOTDIR") {
+        log("deeplink.stable_check_failed", {
+          platform,
+          path: filePath,
+          error: code ?? (error instanceof Error ? error.message : String(error)),
+        });
+      }
       return false;
     }
   });
@@ -176,7 +179,33 @@ export async function hasStableProtocolHandler(deps: StableProtocolHandlerDeps =
   if (platform === "win32") {
     const query = deps.queryWindowsRegistry ?? queryWindowsRegistryDefaultValue;
     for (let index = 0; index < WINDOWS_DAEX_HANDLER_KEYS.length; index += 1) {
-      const output = await query(WINDOWS_DAEX_HANDLER_KEYS[index]!);
+      const keyPath = WINDOWS_DAEX_HANDLER_KEYS[index]!;
+      let rawResult: string | null | WindowsRegistryQueryResult;
+      try {
+        rawResult = await query(keyPath);
+      } catch (error) {
+        log("deeplink.stable_check_failed", {
+          platform: "win32",
+          key: keyPath,
+          error: error instanceof Error ? error.message : String(error),
+        });
+        return true;
+      }
+      let output: string | null;
+      if (rawResult !== null && typeof rawResult === "object") {
+        if (!rawResult.ok) {
+          log("deeplink.stable_check_failed", {
+            platform: "win32",
+            key: keyPath,
+            error: rawResult.error,
+          });
+          // Fail safe: on transient reg.exe/resolution failures, assume Stable may be present.
+          return true;
+        }
+        output = rawResult.value;
+      } else {
+        output = rawResult;
+      }
       if (!output) continue;
       const rawExe = extractWindowsHandlerExecutable(output);
       if (!rawExe) continue;
@@ -205,6 +234,21 @@ export async function hasStableProtocolHandler(deps: StableProtocolHandlerDeps =
       if (runningBundle && pathsEqual(candidate, runningBundle, "darwin")) continue;
       if (await pathExists(candidate)) return true;
     }
+    const getProtocolApp = deps.getApplicationNameForProtocol ?? ((url: string) => {
+      if (typeof app?.getApplicationNameForProtocol !== "function") return "";
+      return app.getApplicationNameForProtocol(url) ?? "";
+    });
+    try {
+      const registeredApp = getProtocolApp("daex://").trim();
+      if (registeredApp && !isMacBetaOrAlphaAppName(registeredApp)) {
+        return true;
+      }
+    } catch (error) {
+      log("deeplink.stable_check_failed", {
+        platform: "darwin",
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
     return false;
   }
 
@@ -219,7 +263,16 @@ export async function hasStableProtocolHandler(deps: StableProtocolHandlerDeps =
     for (const dir of appDirs) {
       for (const entry of LINUX_STABLE_DESKTOP_ENTRIES) {
         if (entry === currentDesktop) continue;
-        if (await pathExists(path.join(dir, entry))) return true;
+        const desktopPath = path.join(dir, entry);
+        try {
+          if (await pathExists(desktopPath)) return true;
+        } catch (error) {
+          log("deeplink.stable_check_failed", {
+            platform: "linux",
+            path: desktopPath,
+            error: error instanceof Error ? error.message : String(error),
+          });
+        }
       }
     }
     return false;
@@ -421,7 +474,7 @@ export function registerAdeProtocolHandler(options: {
     }
     if (isBetaChannel) {
       void Promise.resolve()
-        .then(() => (options.hasStableHandler ?? hasStableProtocolHandler)())
+        .then(() => (options.hasStableHandler ?? (() => hasStableProtocolHandler({ log })))())
         .then((stablePresent) => {
           if (!stablePresent) {
             claimSchemes(ADE_DEEPLINK_SCHEMES, { channel: "beta", fallback: true });

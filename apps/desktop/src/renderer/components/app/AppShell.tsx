@@ -658,17 +658,47 @@ ${githubReaderPin.key}`;
   // Otherwise the shell does, and says so now, before the `/shared` route
   // below renders, so that route shows (and reads) nothing for this token
   // while the URL goes back. Never two dialogs, never two reads.
+  const claimedShareLinkRef = useRef<string | null>(null);
   const shellHostsLinkToken = shareLinkRouteToken && lastWorkspaceRouteRef.current ? shareLinkRouteToken : null;
-  if (shellHostsLinkToken) claimShellLaneShareLink(shellHostsLinkToken);
+  if (shellHostsLinkToken) {
+    claimShellLaneShareLink(shellHostsLinkToken);
+    claimedShareLinkRef.current = shellHostsLinkToken;
+  }
   React.useLayoutEffect(() => {
     const back = lastWorkspaceRouteRef.current;
     if (!shareLinkRouteToken || !back) return;
+    claimedShareLinkRef.current = shareLinkRouteToken;
     claimShellLaneShareLink(shareLinkRouteToken, true);
     setShareLinkToken(shareLinkRouteToken);
     navigate(back, { replace: true });
   }, [navigate, shareLinkRouteToken]);
+  // Tie the module-level claim to committed dialog state so closing, switching
+  // tokens, or unmounting AppShell while open always releases it.
+  React.useLayoutEffect(() => {
+    if (!shareLinkToken) return undefined;
+    claimedShareLinkRef.current = shareLinkToken;
+    claimShellLaneShareLink(shareLinkToken, true);
+    return () => {
+      releaseShellLaneShareLink(shareLinkToken);
+      if (claimedShareLinkRef.current === shareLinkToken) claimedShareLinkRef.current = null;
+    };
+  }, [shareLinkToken]);
+  // If a render claimed a token that never committed to dialog state, release it.
+  React.useLayoutEffect(() => {
+    if (!shareLinkToken && !shellHostsLinkToken && claimedShareLinkRef.current) {
+      releaseShellLaneShareLink(claimedShareLinkRef.current);
+      claimedShareLinkRef.current = null;
+    }
+  });
+  useEffect(() => () => {
+    if (claimedShareLinkRef.current) {
+      releaseShellLaneShareLink(claimedShareLinkRef.current);
+      claimedShareLinkRef.current = null;
+    }
+  }, []);
   const closeShareLink = React.useCallback(() => {
     if (shareLinkToken) releaseShellLaneShareLink(shareLinkToken);
+    if (claimedShareLinkRef.current === shareLinkToken) claimedShareLinkRef.current = null;
     setShareLinkToken(null);
   }, [shareLinkToken]);
 

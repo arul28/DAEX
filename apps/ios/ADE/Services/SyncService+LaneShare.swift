@@ -39,15 +39,22 @@ struct LaneShareFailure: Error, Equatable {
   let blocking: Bool
 }
 
+/// Normalizes a stored lane name for display: `"Primary"` reads `"Main checkout"`.
+func laneShareDisplayLaneName(_ name: String) -> String {
+  let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+  return trimmed.lowercased() == "primary" ? "Main checkout" : name
+}
+
 extension SyncService {
   // MARK: Machines
 
   /// The machine a lane lives on, for its share sheet. Nil when the phone
   /// cannot reach it right now (another machine's lane whose machine no
   /// longer lists the project).
-  func laneShareTarget(laneId rawLaneId: String, laneName: String, isPrimary: Bool = false) -> LaneShareTarget? {
+  func laneShareTarget(laneId rawLaneId: String, laneName: String, isPrimary: Bool) -> LaneShareTarget? {
     let laneId = rawLaneId.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !laneId.isEmpty else { return nil }
+    let shownName = isPrimary ? "Main checkout" : laneShareDisplayLaneName(laneName)
     if let remote = workParseRemoteLaneId(laneId), remote.machineKey != focusedMachineKey {
       guard let repo = remoteLaneRepo(machineKey: remote.machineKey) else { return nil }
       let machine = ProjectCopyMachine(
@@ -60,7 +67,7 @@ extension SyncService {
         machine: machine,
         laneId: remote.laneId,
         navigationLaneId: laneId,
-        laneName: laneName,
+        laneName: shownName,
         isPrimary: isPrimary
       )
     }
@@ -70,7 +77,7 @@ extension SyncService {
       machine: machine,
       laneId: plain,
       navigationLaneId: laneId,
-      laneName: laneName,
+      laneName: shownName,
       isPrimary: isPrimary
     )
   }
@@ -103,13 +110,14 @@ extension SyncService {
     laneId: String,
     navigationLaneId: String,
     laneName: String,
-    isPrimary: Bool = false
+    isPrimary: Bool
   ) -> LaneShareTarget {
-    LaneShareTarget(
+    let shownName = isPrimary ? "Main checkout" : laneShareDisplayLaneName(laneName)
+    return LaneShareTarget(
       machine: machine,
       laneId: laneId,
       navigationLaneId: navigationLaneId,
-      laneName: laneName,
+      laneName: shownName,
       focusScope: machine.isFocused ? laneShareFocusScope : nil,
       isPrimary: isPrimary
     )
@@ -266,45 +274,65 @@ extension SyncService {
   /// Lists repository collaborators for `@github` invite suggestions on `machine`.
   /// Gracefully returns `[]` on older hosts, non-GitHub repos, or when GitHub isn't connected.
   func listLaneShareCollaborators(on machine: ProjectCopyMachine) async -> [LaneShareCollaborator] {
+    await listLaneShareCollaboratorsOrNil(on: machine) ?? []
+  }
+
+  /// Returns `nil` on a transient transport/command failure so callers can retry later,
+  /// or `[]` when the host doesn't support collaborator listing or isn't a GitHub repo.
+  func listLaneShareCollaboratorsOrNil(on machine: ProjectCopyMachine) async -> [LaneShareCollaborator]? {
     if laneShareDescriptor("laneShare.collaborators", on: machine) != nil {
-      if let result = try? await sendLaneShareCommand(
-        "laneShare.collaborators",
-        args: [:],
-        on: machine,
-        as: LaneShareCollaboratorsEnvelope.self
-      ) {
+      do {
+        let result = try await sendLaneShareCommand(
+          "laneShare.collaborators",
+          args: [:],
+          on: machine,
+          as: LaneShareCollaboratorsEnvelope.self
+        )
         return result.collaborators
-      }
-      if let list = try? await sendLaneShareCommand(
-        "laneShare.collaborators",
-        args: [:],
-        on: machine,
-        as: [LaneShareLossyCollaborator].self
-      ) {
-        return list.compactMap(\.value)
+      } catch {
+        do {
+          let list = try await sendLaneShareCommand(
+            "laneShare.collaborators",
+            args: [:],
+            on: machine,
+            as: [LaneShareLossyCollaborator].self
+          )
+          return list.compactMap(\.value)
+        } catch let listError {
+          laneShareLog.warning("laneShare.collaborators failed on \(machine.name, privacy: .public): \(listError.localizedDescription, privacy: .public)")
+          return nil
+        }
       }
     }
     guard laneShareDescriptor("github.detectRepo", on: machine) != nil,
           laneShareDescriptor("github.listRepoCollaborators", on: machine) != nil else {
       return []
     }
-    guard let repo = try? await sendLaneShareCommand(
-      "github.detectRepo",
-      args: [:],
-      on: machine,
-      as: LaneShareDetectedGitHubRepo.self
-    ), !repo.owner.isEmpty, !repo.name.isEmpty else {
-      return []
+    let repo: LaneShareDetectedGitHubRepo
+    do {
+      repo = try await sendLaneShareCommand(
+        "github.detectRepo",
+        args: [:],
+        on: machine,
+        as: LaneShareDetectedGitHubRepo.self
+      )
+    } catch {
+      laneShareLog.warning("github.detectRepo for lane share collaborators failed: \(error.localizedDescription, privacy: .public)")
+      return nil
     }
-    guard let rows = try? await sendLaneShareCommand(
-      "github.listRepoCollaborators",
-      args: ["owner": repo.owner, "name": repo.name],
-      on: machine,
-      as: [LaneShareLossyCollaborator].self
-    ) else {
-      return []
+    guard !repo.owner.isEmpty, !repo.name.isEmpty else { return [] }
+    do {
+      let rows = try await sendLaneShareCommand(
+        "github.listRepoCollaborators",
+        args: ["owner": repo.owner, "name": repo.name],
+        on: machine,
+        as: [LaneShareLossyCollaborator].self
+      )
+      return rows.compactMap(\.value)
+    } catch {
+      laneShareLog.warning("github.listRepoCollaborators for lane share failed: \(error.localizedDescription, privacy: .public)")
+      return nil
     }
-    return rows.compactMap(\.value)
   }
 
   /// Changes a person's rights; `endsAt` goes only when it changed.
@@ -685,25 +713,64 @@ final class LaneShareGuestPresenter {
   /// while one is still closing, so guest surfaces wait for the last one's
   /// `onDismiss` instead of guessing with a sleep.
   @ObservationIgnored private var rootSheetsOnScreen: Set<String> = []
+  /// Root sheets whose content disappeared (`.onDisappear`) but whose dismissal
+  /// animation / `onDismiss` callback has not completed yet. Kept blocking until
+  /// `rootSheetDismissed(_:)` fires (or a 1.2s safety fallback elapses).
+  @ObservationIgnored private var dismissingRootSheets: Set<String> = []
+  @ObservationIgnored private var dismissFallbackTasks: [String: Task<Void, Never>] = [:]
   /// What runs once no root sheet it waits on is on screen (`afterClosingRootSheets`).
   @ObservationIgnored private var afterRootSheets: (waitsOnGuestLane: Bool, action: @MainActor () -> Void)?
 
+  /// True while the app root's `.laneShareGuestHost()` modifier is mounted.
+  @ObservationIgnored private(set) var isHostMounted = false
+
+  private static let dismissFallbackDelay = Duration.milliseconds(1_200)
+
   private init() {}
+
+  /// Marks the root guest host as mounted and drains any cold-launch share link/grant
+  /// held by `DeepLinkRouter` before the root view attached.
+  func attachHost(sync: SyncService?) {
+    isHostMounted = true
+    guard let pending = DeepLinkRouter.shared.consumePendingGuestLaneRoute() else { return }
+    switch pending {
+    case .link(let token):
+      openLinkClosingRootSheets(token: token, sync: sync)
+    case .grant(let grantId):
+      openGrantClosingRootSheets(grantId: grantId, sync: sync)
+    }
+  }
+
+  func detachHost() {
+    isHostMounted = false
+  }
 
   /// A root sheet's content appeared.
   func rootSheetAppeared(_ name: String) {
+    dismissFallbackTasks.removeValue(forKey: name)?.cancel()
+    dismissingRootSheets.remove(name)
     rootSheetsOnScreen.insert(name)
   }
 
-  /// A root sheet's content left the screen. Only its `onDismiss` runs the
-  /// queued step (that one fires once the dismissal has finished).
+  /// A root sheet's content left the screen. Moves it into `dismissingRootSheets`
+  /// so readiness stays blocked until `rootSheetDismissed(_:)` fires, with a
+  /// short safety timer in case UIKit drops `onDismiss`.
   func rootSheetDisappeared(_ name: String) {
-    rootSheetsOnScreen.remove(name)
+    guard rootSheetsOnScreen.remove(name) != nil else { return }
+    dismissingRootSheets.insert(name)
+    dismissFallbackTasks.removeValue(forKey: name)?.cancel()
+    dismissFallbackTasks[name] = Task { @MainActor [weak self] in
+      try? await Task.sleep(for: Self.dismissFallbackDelay)
+      guard let self, !Task.isCancelled else { return }
+      self.rootSheetDismissed(name)
+    }
   }
 
   /// A root sheet's `onDismiss`: it has fully gone. The queued step runs once none is left.
   func rootSheetDismissed(_ name: String) {
+    dismissFallbackTasks.removeValue(forKey: name)?.cancel()
     rootSheetsOnScreen.remove(name)
+    dismissingRootSheets.remove(name)
     guard let next = afterRootSheets, sheetsBlocking(waitsOnGuestLane: next.waitsOnGuestLane).isEmpty else { return }
     afterRootSheets = nil
     next.action()
@@ -711,7 +778,8 @@ final class LaneShareGuestPresenter {
 
   /// The open shared lane is a cover too; a step that keeps it open does not wait on it.
   private func sheetsBlocking(waitsOnGuestLane: Bool) -> Set<String> {
-    waitsOnGuestLane ? rootSheetsOnScreen : rootSheetsOnScreen.subtracting([Self.guestLaneSheet])
+    let active = rootSheetsOnScreen.union(dismissingRootSheets)
+    return waitsOnGuestLane ? active : active.subtracting([Self.guestLaneSheet])
   }
 
   static let guestLaneSheet = "guest-lane"
@@ -728,7 +796,10 @@ final class LaneShareGuestPresenter {
   ) {
     pendingLinkToken = nil
     pendingInviteGrantId = nil
-    if closingGuestLane { activeGuestGrantId = nil }
+    if closingGuestLane {
+      activeGuestGrantId = nil
+      LaneShareGuestStore.shared.closeGuestLane()
+    }
     if let sync {
       sync.dismissSheetsCompetingWithMachineWake()
       sync.githubIssuesPanePresented = false
@@ -812,8 +883,18 @@ final class LaneShareGuestPresenter {
   }
 
   func dismissAll() {
+    afterRootSheets = nil
+    for (_, task) in dismissFallbackTasks { task.cancel() }
+    dismissFallbackTasks.removeAll()
     pendingLinkToken = nil
     pendingInviteGrantId = nil
     activeGuestGrantId = nil
+  }
+
+  /// Cancels any queued or presented guest surfaces when signing out or switching accounts.
+  func cancelForAccountChange() {
+    dismissAll()
+    DeepLinkRouter.shared.clearPendingGuestLaneRoute()
+    LaneShareGuestStore.shared.closeGuestLane()
   }
 }

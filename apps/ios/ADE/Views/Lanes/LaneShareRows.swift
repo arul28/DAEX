@@ -171,6 +171,7 @@ struct LaneShareRolePicker: View {
   @Binding var selection: LaneShareRole?
   var roles: [LaneShareRole] = LaneShareRole.allCases
   var disabled = false
+  var allowReselect = false
   @Namespace private var thumb
   @Environment(\.isEnabled) private var isEnabled
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -193,7 +194,7 @@ struct LaneShareRolePicker: View {
   private func segment(_ role: LaneShareRole, enabled: Bool) -> some View {
     let selected = selection == role
     return Button {
-      guard enabled, selection != role else { return }
+      guard enabled, allowReselect || selection != role else { return }
       LaneShareMotion.selectionHaptic()
       selection = role
     } label: {
@@ -399,6 +400,10 @@ struct LaneShareRequestRow: View {
   let disabled: Bool
   /// The lane's computer is not live: Let in waits for it ("Open on <machine>"); ✕ still works.
   var offlineMachineName: String? = nil
+  /// The lane's computer is live, but belongs to another project ("Open <project>"); ✕ still works.
+  var differentProjectName: String? = nil
+  /// True when the request targets the repository's primary (main) checkout.
+  var isPrimaryLane: Bool = false
   let onApprove: (LaneShareRole?) -> Void
   let onDeny: () -> Void
   @State private var role: LaneShareRole
@@ -409,6 +414,8 @@ struct LaneShareRequestRow: View {
     busy: Bool,
     disabled: Bool,
     offlineMachineName: String? = nil,
+    differentProjectName: String? = nil,
+    isPrimaryLane: Bool = false,
     onApprove: @escaping (LaneShareRole?) -> Void,
     onDeny: @escaping () -> Void
   ) {
@@ -417,6 +424,8 @@ struct LaneShareRequestRow: View {
     self.busy = busy
     self.disabled = disabled
     self.offlineMachineName = offlineMachineName
+    self.differentProjectName = differentProjectName
+    self.isPrimaryLane = isPrimaryLane
     self.onApprove = onApprove
     self.onDeny = onDeny
     _role = State(initialValue: LaneShareRole(preset: request.wantedPreset) ?? .feedback)
@@ -453,6 +462,10 @@ struct LaneShareRequestRow: View {
               .fixedSize(horizontal: false, vertical: true)
           }
           .transition(.opacity.combined(with: .move(edge: .top)))
+          if isPrimaryLane {
+            LaneShareMainCheckoutWarning()
+              .transition(.opacity.combined(with: .move(edge: .top)))
+          }
         }
         answer
       }
@@ -489,7 +502,17 @@ struct LaneShareRequestRow: View {
   @ViewBuilder
   private var answer: some View {
     HStack(spacing: 8) {
-      if let offlineMachineName {
+      if let differentProjectName {
+        Label(
+          differentProjectName.isEmpty ? "Open project" : "Open \(differentProjectName)",
+          systemImage: "folder"
+        )
+          .font(.system(size: 12.5, weight: .medium))
+          .foregroundStyle(ADEColor.textMuted)
+          .lineLimit(1)
+        Spacer(minLength: 4)
+        denyButton
+      } else if let offlineMachineName {
         Label(
           offlineMachineName == "Computer offline" ? "Computer offline" : "Open on \(offlineMachineName)",
           systemImage: "moon.zzz"
@@ -801,7 +824,7 @@ struct LaneShareMainCheckoutWarning: View {
         Text("Main checkout")
           .font(.system(size: 13, weight: .semibold))
           .foregroundStyle(ADEColor.warningText)
-        Text("Agents run in your repo root, not an isolated worktree.")
+        Text("Agents run in your repo root, not an isolated lane.")
           .font(.system(size: 12.5))
           .foregroundStyle(ADEColor.textSecondary)
           .fixedSize(horizontal: false, vertical: true)

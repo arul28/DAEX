@@ -20,7 +20,7 @@ this page explains how the code meets them.
 
 | File | Owns |
 |---|---|
-| `apps/account-directory/src/laneShares/` | Directory routes, invites and email limits, tickets, sealed guest relay tokens, D1 Clerk cache, grant rows; `links.ts` share links, join requests, GitHub-bound invites and guest wakes. |
+| `apps/account-directory/src/laneShares/` | Directory routes, invites and email limits, tickets, sealed guest relay tokens, D1 Clerk cache, grant rows; `links.ts` share links, join requests, GitHub-bound invites and guest wakes; `guestPush.ts` privacy-safe non-blocking guest push notifications. |
 | `apps/desktop/src/shared/laneShareRights.ts` | Rights type, parser, presets, risk, agent ceiling, display name. |
 | `apps/desktop/src/shared/types/laneShare.ts`, `laneShareDirectory.ts`, `laneShareGuestDirectory.ts` | Contracts, directory shapes, the guest's account calls. |
 | `apps/desktop/src/shared/laneShareMove.ts`, `messageAuthor.ts` | Move trust rules and payload; host-stamped message author. |
@@ -31,11 +31,11 @@ this page explains how the code meets them.
 | `apps/ade-cli/src/services/sync/laneShareMoveService.ts` | Moving a chat. |
 | `apps/desktop/src/main/services/lanes/laneShareRightsStore.ts` | Host rights and counters (two local-only tables). |
 | `apps/desktop/src/main/services/chat/laneShareMoveChat.ts`, `laneShareMoveTransfer.ts` | Landing a moved chat; bundle bytes. |
-| `apps/desktop/src/renderer/components/laneShare/`, `guest/` | Owner UI (`LaneShareHeaderButton.tsx` Share button and popover, `LaneSharePanel.tsx`, `LaneShareCustomPane.tsx`, `LaneShareLinkLanding.tsx`); guest connection, store, shelf, page, chat pane, welcome, ask for more, wake, move. |
+| `apps/desktop/src/renderer/components/laneShare/`, `guest/` | Owner UI (`LaneShareHeaderButton.tsx` Share button and popover, `LaneSharePanel.tsx`, `LaneShareLinkBar.tsx`, `LaneShareAddPeople.tsx`, `LaneShareCustomPane.tsx`, `LaneShareLinkLanding.tsx`, `SharingSettingsPage.tsx`, `SharingRequestsSection.tsx`); guest connection, store, shelf, page, chat pane, welcome, ask for more, wake, move. |
 | `apps/desktop/src/renderer/webclient/sync/relayReady.ts` | Relay ready handshake for browser sockets. |
-| `apps/ade-cli/src/services/sync/syncRemoteCommandService.ts` | The phone's `laneShare.*` sync commands. |
-| `apps/ios/ADE/Models/LaneShareModels.swift`, `Services/SyncService+LaneShare.swift` | Phone: rights mirror, presets and risk; calls to the lane's machine, header status. |
-| `apps/ios/ADE/Views/Lanes/LaneShareSheet.swift`, `Views/Settings/SettingsSharingPage.swift` | Phone: share sheet (requests, people, link), person page, More options, header mark; Settings › Sharing with requests. |
+| `apps/ade-cli/src/services/sync/syncRemoteCommandService.ts` | The phone's `laneShare.*` sync commands (including `receiverGithub` invites and controller-only `moveReceive*` / `movePack*`). |
+| `apps/ios/ADE/Models/LaneShareModels.swift`, `LaneShareGuestModels.swift`, `Services/SyncService+LaneShare.swift`, `LaneShareGuestDirectoryClient.swift`, `LaneShareGuestConnection.swift`, `LaneShareGuestProtocol.swift`, `LaneShareGuestStore.swift`, `LaneShareGuestStore+Move.swift`, `LaneShareGuestStore+Tools.swift` | Phone: owner rights/presets/risk and machine commands; guest directory client, ephemeral P-256 DPoP WebSocket connection, live guest session store, tools, and Move Chat runner. |
+| `apps/ios/ADE/Views/Lanes/LaneShareSheet.swift`, `LaneShareSheetModel.swift`, `LaneShareRows.swift`, `Views/Lanes/Guest/`, `Views/Settings/SettingsSharingPage.swift` | Phone: owner share sheet (requests, access level, invite, people, link), person screen, Settings › Sharing; native guest link pass, live guest lane screen (chats, composer, transcript, sheets, tools drawer, Move Chat). |
 
 ## Gotchas
 

@@ -40,6 +40,8 @@ export type LaneShareSheetRequest = {
   machineName: string | null;
   /** Open on this guest; omitted opens the invite form. */
   grantId?: string | null;
+  /** Whether the lane is the main checkout (preserved for foreign-machine lanes not in this tab's `s.lanes`). */
+  isPrimary?: boolean;
   /** Where the panel opens from (a menu item's or a toast's position). Omitted: the top middle of the window. */
   anchor?: { x: number; y: number } | null;
 };

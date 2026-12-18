@@ -1,15 +1,16 @@
 import React from "react";
 import { useNavigate } from "react-router-dom";
-import * as Dialog from "@radix-ui/react-dialog";
+import * as RadixDialog from "@radix-ui/react-dialog";
 import { LinkBreak, SignIn, UsersThree, X } from "@phosphor-icons/react";
 import type { LaneShareLinkVisitResponse, LaneShareRequestView } from "../../../../shared/types/laneShare";
 import { sameMachineKey } from "../../../../shared/machineAddress";
 import { settingsRouteFor } from "../../../../shared/settingsManifest";
 import { BRAND } from "../../../../shared/brand";
 import { showToast } from "../../app/toast/toastStore";
+import { Dialog } from "../../ui/dialog";
 import { usePortalContainer } from "../../ui/portalContainer";
-import { Z_LAYERS } from "../../ui/zLayers";
 import { useAccountStatus } from "../../../lib/account";
+import { logRendererDebugEvent } from "../../../lib/debugLog";
 import { readOtherMachines } from "../../../lib/otherMachineNavigation";
 import { openLaneInLanesTabPath, openLaneOnMachinePath } from "../../../lib/laneNavigation";
 import { localProjectBindingForRoot, rootAppStoreApi, useAppStore, useRootAppStore } from "../../../state/appStore";
@@ -18,11 +19,14 @@ import { useRemoteConnectionSnapshot } from "../../../state/projectMachines";
 import { LaneShareAvatar, laneShareRoleGuestHint, laneShareRoleLabel, laneShareRoleOf, type LaneShareRole } from "../laneShareIdentity";
 import { LaneShareDrawnCheck, LaneShareRoleChip, LaneShareRoleIcon } from "../laneShareRoleSeg";
 import {
+  currentLaneShareAccountEpoch,
   forgetLaneShareOutgoingRequest,
   laneShareGuestProblem,
+  loadLaneShareOutgoing,
   loadLaneShareReceived,
   noteLaneShareOutgoingRequest,
   openLaneShareTab,
+  useLaneShareGuestStore,
   watchLaneShareRequestInDialog,
   withdrawOutgoingRequest,
   type LaneShareGuestProblem,
@@ -54,8 +58,6 @@ type State =
 export type LaneShareLinkPresentation = "dialog" | "page";
 
 const NOTE_MAX = 280;
-/** How often a waiting ask is read again while the dialog shows it, to open the lane on approve. */
-const ASKED_REFRESH_MS = 15_000;
 /** How long the owner's own link looks for its lane (lanes and other computers may still be loading). */
 const OWN_LANE_LOOKUP_MS = 4_000;
 
@@ -97,16 +99,36 @@ export function LaneShareLinkDialog({
   onClose: () => void;
 }) {
   const portalContainer = usePortalContainer();
-  const modal = presentation === "dialog";
-  const layer = modal ? { zIndex: Z_LAYERS.dialog } : undefined;
-  const content = (
-    <>
-      {/* Over the workspace: a modal scrim. As a page: the page's own scrim, so its top bar stays usable. */}
-      {modal
-        ? <Dialog.Overlay className="ade-lsl-scrim" data-presentation={presentation} style={layer} />
-        : <div className="ade-lsl-scrim" data-presentation={presentation} aria-hidden onClick={onClose} />}
-      <div className="ade-lsl-center" data-presentation={presentation} style={layer}>
-        <Dialog.Content
+  if (presentation === "dialog") {
+    return (
+      <Dialog
+        open
+        onOpenChange={(open) => { if (!open) onClose(); }}
+        title="Shared lane"
+        hideHeader
+        titleInBody
+        hideClose
+        width={420}
+        placement="top"
+        material="none"
+        panelClassName="ade-lsl-card"
+        bodyPadding={false}
+        scrollBody={false}
+        container={portalContainer}
+        testId="lane-share-link-landing"
+      >
+        <div className="ade-lsl-body">
+          <LaneShareLinkBody token={token} presentation={presentation} onClose={onClose} />
+        </div>
+      </Dialog>
+    );
+  }
+  return (
+    <RadixDialog.Root open modal={false} onOpenChange={(open) => { if (!open) onClose(); }}>
+      {/* As a page: the scrim covers the page only, so the app's top bar stays usable. */}
+      <div className="ade-lsl-scrim" data-presentation={presentation} aria-hidden onClick={onClose} />
+      <div className="ade-lsl-center" data-presentation={presentation}>
+        <RadixDialog.Content
           className="ade-lsl-card"
           aria-describedby={undefined}
           onOpenAutoFocus={(event) => {
@@ -119,18 +141,15 @@ export function LaneShareLinkDialog({
             }
           }}
           // As a page, only the scrim and Esc close it (a click on the top bar is its own action).
-          onInteractOutside={modal ? undefined : (event) => event.preventDefault()}
+          onInteractOutside={(event) => event.preventDefault()}
           data-testid="lane-share-link-landing"
         >
-          <LaneShareLinkBody token={token} presentation={presentation} onClose={onClose} />
-        </Dialog.Content>
+          <div className="ade-lsl-body">
+            <LaneShareLinkBody token={token} presentation={presentation} onClose={onClose} />
+          </div>
+        </RadixDialog.Content>
       </div>
-    </>
-  );
-  return (
-    <Dialog.Root open modal={modal} onOpenChange={(open) => { if (!open) onClose(); }}>
-      {modal ? <Dialog.Portal container={portalContainer ?? undefined}>{content}</Dialog.Portal> : content}
-    </Dialog.Root>
+    </RadixDialog.Root>
   );
 }
 
@@ -148,89 +167,146 @@ function LaneShareLinkBody({ token, presentation, onClose }: { token: string; pr
 
   React.useEffect(() => {
     let live = true;
+    const epoch = currentLaneShareAccountEpoch();
     setState({ kind: "loading" });
+    setNote("");
+    setAsked(null);
+    setProblem(null);
     void window.ade.laneShareGuest.openLink({ token }).then(
       (visit) => {
-        if (!live) return;
+        if (!live || epoch !== currentLaneShareAccountEpoch()) return;
         setState({ kind: "visit", visit });
         if (visit.request?.state === "pending") {
           setAsked(visit.request);
-          noteLaneShareOutgoingRequest(visit.request);
+          noteLaneShareOutgoingRequest(visit.request, epoch);
         }
       },
-      (error) => { if (live) setState({ kind: "problem", problem: laneShareGuestProblem(error) }); },
+      (error) => { if (live && epoch === currentLaneShareAccountEpoch()) setState({ kind: "problem", problem: laneShareGuestProblem(error) }); },
     );
     return () => { live = false; };
-  }, [token]);
+  }, [account.signedIn, account.userId, token]);
 
-  // While the dialog shows the ask, it opens the lane itself on approve; the
-  // store's "let you in" toast stays quiet for this one.
   const askedId = asked?.id ?? null;
-  React.useEffect(() => (askedId ? watchLaneShareRequestInDialog(askedId) : undefined), [askedId]);
 
-  // While the ask waits and the dialog is open: read the link again (every
-  // 15 s and when the window comes back), so an approve opens the lane and a
-  // no is said here. Closed, the Waiting list and its toast take over.
-  React.useEffect(() => {
-    if (!askedId) return;
-    let live = true;
-    const check = () => {
-      if (document.visibilityState !== "visible") return;
-      void window.ade.laneShareGuest.openLink({ token }).then((visit) => {
-        if (!live) return;
-        if (visit.grantId) {
-          setState({ kind: "visit", visit });
-          return;
-        }
-        const request = visit.request;
-        // Approved but its grant isn't readable yet: keep reading.
-        if (request?.id === askedId && (request.state === "pending" || request.state === "approved")) return;
-        setAsked(null);
-        forgetLaneShareOutgoingRequest(askedId);
-        if (request?.id === askedId && request.state === "denied") {
-          setProblem({ code: "denied", message: `${visit.giverLabel ?? "The owner"} said no for now. You can ask again tomorrow.` });
-        }
-        setState({ kind: "visit", visit });
-      }, () => undefined);
-    };
-    const timer = window.setInterval(check, ASKED_REFRESH_MS);
-    window.addEventListener("focus", check);
-    return () => {
-      live = false;
-      window.clearInterval(timer);
-      window.removeEventListener("focus", check);
-    };
-  }, [askedId, token]);
-
-  const openGrant = React.useCallback((grantId: string) => {
+  const openGrant = React.useCallback((grantId: string, options: { skipReload?: boolean } = {}) => {
     if (askedId) forgetLaneShareOutgoingRequest(askedId);
     openLaneShareTab(grantId);
-    void loadLaneShareReceived({ force: true });
+    if (!options.skipReload) void loadLaneShareReceived({ force: true });
     navigate(laneShareGuestPath(grantId), { replace });
     if (presentation === "dialog") onClose();
   }, [askedId, navigate, onClose, presentation, replace]);
 
+  const openGrantRef = React.useRef(openGrant);
+  openGrantRef.current = openGrant;
+
+  // While the dialog shows the ask, `loadLaneShareOutgoing()` owns the single
+  // poll and notifies this dialog directly on answer (no duplicate timer, and
+  // closing the dialog mid-flight falls back cleanly to the approval toast).
+  React.useEffect(() => {
+    if (!askedId) return undefined;
+    let live = true;
+    let retryTimer: number | null = null;
+    let retryCount = 0;
+    const MAX_APPROVED_RETRIES = 10;
+    const clearRetry = () => {
+      if (retryTimer != null) {
+        window.clearTimeout(retryTimer);
+        retryTimer = null;
+      }
+    };
+    const scheduleApprovedRetry = () => {
+      if (!live || retryCount >= MAX_APPROVED_RETRIES) return;
+      clearRetry();
+      retryCount += 1;
+      retryTimer = window.setTimeout(() => {
+        retryTimer = null;
+        if (live) refreshVisit(true);
+      }, 2_000);
+    };
+    const refreshVisit = (awaitingGrant = false) => {
+      void window.ade.laneShareGuest.openLink({ token }).then(
+        (visit) => {
+          if (!live) return;
+          if (visit.grantId) {
+            clearRetry();
+            setState({ kind: "visit", visit });
+            return;
+          }
+          const request = visit.request;
+          // Approved before result_grant_id is readable: retry briefly until the grant appears.
+          if (request?.id === askedId && request.state === "approved") {
+            scheduleApprovedRetry();
+            return;
+          }
+          if (request?.id === askedId && request.state === "pending") return;
+          clearRetry();
+          setAsked(null);
+          forgetLaneShareOutgoingRequest(askedId);
+          if (request?.id === askedId && request.state === "denied") {
+            setProblem({ code: "denied", message: `${visit.giverLabel ?? "The owner"} said no for now. You can ask again tomorrow.` });
+          }
+          setState({ kind: "visit", visit });
+        },
+        (error) => {
+          logRendererDebugEvent("lane_share.link_poll_failed", { error: error instanceof Error ? error.message : String(error) });
+          if (awaitingGrant) scheduleApprovedRetry();
+        },
+      );
+    };
+    const unwatch = watchLaneShareRequestInDialog(askedId, ({ request, now, grantId }) => {
+      if (!live) return;
+      if (grantId) {
+        clearRetry();
+        openGrantRef.current(grantId, { skipReload: true });
+        return;
+      }
+      if (now?.state === "approved") {
+        refreshVisit(true);
+        return;
+      }
+      clearRetry();
+      setAsked(null);
+      if (now?.state === "denied") {
+        const ownerLabel = now.giverLabel?.trim() || request.giverLabel?.trim() || "The owner";
+        setProblem({ code: "denied", message: `${ownerLabel} said no for now. You can ask again tomorrow.` });
+      } else if (now?.state === "expired") {
+        setProblem({ code: "expired", message: "Your request expired before the owner answered." });
+      }
+      refreshVisit();
+    });
+    const onFocus = () => {
+      if (document.visibilityState === "visible") void loadLaneShareOutgoing();
+    };
+    window.addEventListener("focus", onFocus);
+    return () => {
+      live = false;
+      clearRetry();
+      unwatch();
+      window.removeEventListener("focus", onFocus);
+    };
+  }, [askedId, token]);
+
   // Already in (or just let in): straight to the lane.
   const readyGrant = state.kind === "visit" && state.visit.grantId && !state.visit.isOwner ? state.visit.grantId : null;
   React.useEffect(() => {
-    if (readyGrant) openGrant(readyGrant);
-    // Once per grant: `openGrant` changes when the ask does.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+    if (readyGrant) openGrantRef.current(readyGrant);
   }, [readyGrant]);
 
   const join = async () => {
     if (busy) return;
+    const epoch = currentLaneShareAccountEpoch();
     setBusy(true);
     setProblem(null);
     try {
       const result = await window.ade.laneShareGuest.joinLink({ token, note: note.trim() || null });
+      if (epoch !== currentLaneShareAccountEpoch()) return;
       if (result.outcome === "requested") {
         setAsked(result.request);
-        noteLaneShareOutgoingRequest(result.request);
+        noteLaneShareOutgoingRequest(result.request, epoch);
       } else if (result.outcome === "joined") openGrant(result.grant.grantId);
       else openGrant(result.grantId);
     } catch (error) {
-      setProblem(laneShareGuestProblem(error));
+      if (epoch === currentLaneShareAccountEpoch()) setProblem(laneShareGuestProblem(error));
     } finally {
       setBusy(false);
     }
@@ -240,9 +316,23 @@ function LaneShareLinkBody({ token, presentation, onClose }: { token: string; pr
     if (!asked) return;
     setBusy(true);
     try {
-      await withdrawOutgoingRequest(asked.id);
+      const updated = await withdrawOutgoingRequest(asked.id);
       setAsked(null);
-      showToast({ tone: "info", title: "Request withdrawn", report: false });
+      if (updated?.state === "approved") {
+        const received = useLaneShareGuestStore.getState().received ?? [];
+        const grantId = updated.resultGrantId
+          ?? received.find((entry) => entry.state === "active" && entry.laneId === updated.laneId && (updated.repoKey == null || entry.repoKey === updated.repoKey))?.grantId
+          ?? null;
+        if (grantId) {
+          openGrant(grantId, { skipReload: true });
+          return;
+        }
+        showToast({ tone: "info", title: "Already approved", message: "The owner approved this request before it could be withdrawn.", report: false });
+      } else if (updated && updated.state !== "withdrawn") {
+        setProblem({ code: updated.state, message: updated.state === "denied" ? "The owner already denied this request." : "This request is no longer pending." });
+      } else {
+        showToast({ tone: "info", title: "Request withdrawn", report: false });
+      }
     } catch (error) {
       setProblem(laneShareGuestProblem(error));
     } finally {
@@ -301,7 +391,7 @@ function LaneShareLinkBody({ token, presentation, onClose }: { token: string; pr
       <header className="ade-lsl-head">
         <LaneShareAvatar person={{ name: owner, seed: owner.toLowerCase() }} size={44} className="ade-lsl-face" />
         <div className="ade-lsl-head-text">
-          <Dialog.Title className="ade-lsl-title" title={lane}>{lane}</Dialog.Title>
+          <RadixDialog.Title className="ade-lsl-title" title={lane}>{lane}</RadixDialog.Title>
           <span className="ade-lsl-byline">
             <span className="ade-lsl-owner" title={owner}>{owner}</span>
             {visit.projectLabel ? <span className="ade-lsl-project" title={visit.projectLabel}>in {visit.projectLabel}</span> : null}
@@ -389,11 +479,11 @@ function LaneShareLinkBody({ token, presentation, onClose }: { token: string; pr
 /** The quiet ✕ in the dialog's corner. */
 function CloseButton() {
   return (
-    <Dialog.Close asChild>
+    <RadixDialog.Close asChild>
       <button type="button" className="ade-lsl-close" aria-label="Close" title="Close (Esc)">
         <X size={14} />
       </button>
-    </Dialog.Close>
+    </RadixDialog.Close>
   );
 }
 
@@ -533,10 +623,10 @@ function OwnLinkJump({ visit, replace, onDone, onClose }: {
 function DialogStatus({ text }: { text: string }) {
   return (
     <div className="ade-lsl-status-row" role="status">
-      <Dialog.Title className="ade-lsl-status">
+      <RadixDialog.Title className="ade-lsl-status">
         <span className="ade-lsl-pulse" aria-hidden />
         {text}
-      </Dialog.Title>
+      </RadixDialog.Title>
       <CloseButton />
     </div>
   );
@@ -557,7 +647,7 @@ function DialogNotice({ icon, title, detail, children }: {
         <CloseButton />
       </header>
       <div className="ade-lsl-notice-text">
-        <Dialog.Title className="ade-lsl-notice-title">{title}</Dialog.Title>
+        <RadixDialog.Title className="ade-lsl-notice-title">{title}</RadixDialog.Title>
         <p className="ade-lsl-notice-detail">{detail}</p>
       </div>
       {children ? <footer className="ade-lsl-foot ade-lsl-foot-end">{children}</footer> : null}
