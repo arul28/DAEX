@@ -36,7 +36,7 @@ function tilesFor(view: PricingView, plan: PricingPlan): Tile[] {
   ];
 }
 
-/** "What credits buy": three machines, and a plan switch that changes their numbers. */
+/** "What credits buy": the machines (Linux, the Mac when it is open, the iPhone), and a plan switch that changes their numbers. */
 export function CreditBuys({ view, adsToggle }: { view: PricingView; adsToggle: ReactNode }) {
   const [plan, setPlan] = useState<PricingPlan>(FREE_PLAN);
   return (
@@ -44,7 +44,7 @@ export function CreditBuys({ view, adsToggle }: { view: PricingView; adsToggle: 
       <header>
         <div>
           <h2 id="credit-buys">What credits buy</h2>
-          <p>A whole month on one, or mix all three.</p>
+          <p>A whole month on one, or mix them.</p>
         </div>
         <div className="credit-buys-switches">
           <div className="switcher" role="group" aria-label="Plan">
