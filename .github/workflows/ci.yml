@@ -40,8 +40,8 @@ jobs:
       contents: read
       actions: write
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
         with:
           node-version: 24
 
@@ -64,7 +64,7 @@ jobs:
           lookup-only: "true"
       - name: Check web node_modules cache
         id: cache_web
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           lookup-only: true
           path: |
@@ -75,7 +75,7 @@ jobs:
       # each Worker's own versions under apps/<worker>/node_modules.
       - name: Check workers node_modules cache
         id: cache_workers
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           lookup-only: true
           path: |
@@ -88,7 +88,7 @@ jobs:
           key: nm-workers-v1-${{ runner.os }}-${{ hashFiles('package-lock.json') }}
       - name: Check sdk node_modules cache
         id: cache_sdk
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           lookup-only: true
           path: |
@@ -96,7 +96,7 @@ jobs:
           key: nm-sdk-v1-${{ runner.os }}-${{ hashFiles('packages/sdk/package-lock.json') }}
       - name: Check chat-ui node_modules cache
         id: cache_chat_ui
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           lookup-only: true
           path: |
@@ -145,7 +145,7 @@ jobs:
 
       - name: Save core node_modules cache
         if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.cache_core.outputs.cache-hit != 'true' && steps.prune_core.outputs.save != 'false'
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@v6
         with:
           path: ${{ steps.cache_core.outputs.paths }}
           key: ${{ steps.cache_core.outputs.key }}
@@ -154,7 +154,7 @@ jobs:
   secret-scan:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
       # On pull_request the action scans only the PR range. On workflow_dispatch
@@ -176,7 +176,7 @@ jobs:
           curl -sSL "https://github.com/gitleaks/gitleaks/releases/download/v8.24.3/gitleaks_8.24.3_linux_x64.tar.gz" \
             | tar -xz gitleaks
           ./gitleaks detect --redact -v --exit-code=2 --log-opts="origin/main..HEAD"
-      - uses: gitleaks/gitleaks-action@v2
+      - uses: gitleaks/gitleaks-action@v3
         if: github.event_name != 'workflow_dispatch'
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -200,8 +200,8 @@ jobs:
       contents: read
       actions: write
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
         with:
           node-version: 24
       - uses: ./.github/actions/restore-core-node-modules
@@ -220,7 +220,7 @@ jobs:
       # match a main commit's entry with the same inputs, the newest first.
       - name: Restore the desktop typecheck build info of main
         if: github.event_name == 'pull_request'
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v6
         with:
           path: .tsbuildinfo
           key: ${{ steps.tsc_cache.outputs.prefix }}${{ github.sha }}
@@ -243,7 +243,7 @@ jobs:
 
       - name: Save the desktop typecheck build info
         if: success() && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.prune_tsc.outputs.save != 'false'
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@v6
         with:
           path: .tsbuildinfo
           key: ${{ steps.tsc_cache.outputs.prefix }}${{ github.sha }}
@@ -257,8 +257,8 @@ jobs:
       contents: read
       actions: write
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
         with:
           node-version: 24
       - uses: ./.github/actions/restore-core-node-modules
@@ -275,7 +275,7 @@ jobs:
           mkdir -p .tsbuildinfo
       - name: Restore the ade-cli typecheck build info of main
         if: github.event_name == 'pull_request'
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v6
         with:
           path: .tsbuildinfo
           key: ${{ steps.tsc_cache.outputs.prefix }}${{ github.sha }}
@@ -312,7 +312,7 @@ jobs:
         run: scripts/ci/prune-cache-entries.sh "tsc-cli-v1-${RUNNER_OS}-" "$KEY"
       - name: Save the ade-cli typecheck build info
         if: success() && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.prune_tsc.outputs.save != 'false'
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@v6
         with:
           path: .tsbuildinfo
           key: ${{ steps.tsc_cache.outputs.prefix }}${{ github.sha }}
@@ -325,8 +325,8 @@ jobs:
       contents: read
       actions: write
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
         with:
           node-version: 24
       - uses: ./.github/actions/restore-core-node-modules
@@ -343,7 +343,7 @@ jobs:
           mkdir -p .eslint-cache
       - name: Restore desktop lint cache of main
         if: github.event_name == 'pull_request'
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v6
         with:
           path: .eslint-cache
           key: ${{ steps.lint_cache.outputs.prefix }}${{ github.sha }}
@@ -358,7 +358,7 @@ jobs:
         run: scripts/ci/prune-cache-entries.sh "eslint-desktop-v1-${RUNNER_OS}-" "$KEY"
       - name: Save desktop lint cache
         if: success() && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.prune_lint.outputs.save != 'false'
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@v6
         with:
           path: .eslint-cache
           key: ${{ steps.lint_cache.outputs.prefix }}${{ github.sha }}
@@ -384,8 +384,8 @@ jobs:
       matrix:
         shard: [1, 2, 3, 4, 5, 6]
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
         with:
           node-version: 24
       - uses: ./.github/actions/restore-core-node-modules
@@ -403,8 +403,8 @@ jobs:
       matrix:
         shard: [1, 2]
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
         with:
           node-version: 24
       - uses: ./.github/actions/restore-core-node-modules
@@ -421,15 +421,15 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: 24
       - name: Restore workers node_modules cache
         id: cache_workers
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v6
         with:
           path: |
             node_modules
@@ -487,7 +487,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           # validate-docs.mjs reads the release tags and check-repo-invariants.mjs
           # diffs kvDb.ts against merge-base; blob:none fetches history + tags in
@@ -495,7 +495,7 @@ jobs:
           fetch-depth: 0
           filter: blob:none
           persist-credentials: false
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: 24
       - name: Validate docs
@@ -549,10 +549,10 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: 24
       # `install` warms these entries, but an entry can still be missing when
@@ -561,7 +561,7 @@ jobs:
       # link) without saving.
       - name: Restore sdk node_modules cache
         id: cache_sdk
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v6
         with:
           path: |
             packages/sdk/node_modules
@@ -571,7 +571,7 @@ jobs:
         run: cd packages/sdk && npm ci --no-audit --no-fund --maxsockets=50
       - name: Restore chat-ui node_modules cache
         id: cache_chat_ui
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v6
         with:
           path: |
             packages/chat-ui/node_modules
@@ -581,7 +581,7 @@ jobs:
         run: cd packages/chat-ui && npm ci --no-audit --no-fund --maxsockets=50
       - name: Restore web node_modules cache
         id: cache_web
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v6
         with:
           path: |
             apps/web/node_modules
@@ -636,8 +636,8 @@ jobs:
   build:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
         with:
           node-version: 24
       - uses: ./.github/actions/restore-core-node-modules
@@ -647,7 +647,7 @@ jobs:
       # web group here. Only the install job saves the entry.
       - name: Restore web node_modules cache
         id: cache_web
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v6
         with:
           path: |
             apps/web/node_modules
@@ -674,8 +674,8 @@ jobs:
   build-webclient:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
         with:
           node-version: 24
       - uses: ./.github/actions/restore-core-node-modules
@@ -715,7 +715,7 @@ jobs:
     outputs:
       matrix: ${{ steps.gate.outputs.matrix }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           # The PR merge commit and its base parent, as in ios-gate.
           fetch-depth: 2
@@ -769,8 +769,8 @@ jobs:
       contents: read
       actions: write
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
         with:
           node-version: 24
           check-latest: ${{ matrix.target == 'darwin-x64' }}
@@ -787,13 +787,13 @@ jobs:
       - name: Restore npm download cache
         id: npm_cache
         if: runner.os != 'Linux'
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v6
         with:
           path: ${{ steps.npm_cache_dir.outputs.dir }}
           key: npm-dl-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('apps/ade-cli/package-lock.json') }}
           restore-keys: npm-dl-v1-${{ runner.os }}-${{ runner.arch }}-
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         if: runner.os == 'macOS'
         with:
           python-version: "3.11"
@@ -823,7 +823,7 @@ jobs:
 
       - name: Save npm download cache
         if: runner.os != 'Linux' && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.npm_cache.outputs.cache-hit != 'true' && steps.prune_npm.outputs.save != 'false'
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@v6
         with:
           path: ${{ steps.npm_cache_dir.outputs.dir }}
           key: npm-dl-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('apps/ade-cli/package-lock.json') }}
@@ -854,7 +854,7 @@ jobs:
           grep -q '^\./android/scrcpy-LICENSE$' "$archive_listing"
 
       - name: Upload ADE runtime binary
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: ade-runtime-${{ matrix.target }}
           path: |
@@ -871,7 +871,7 @@ jobs:
   linux-desktop-driver:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 2
           persist-credentials: false
@@ -901,7 +901,7 @@ jobs:
       - name: Restore cargo cache
         if: steps.gate.outputs.run == 'true'
         id: cargo_cache
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v6
         with:
           path: |
             ~/.cargo/registry/index
@@ -909,7 +909,7 @@ jobs:
           key: linux-desktop-driver-cargo-v1-${{ runner.arch }}-${{ hashFiles('apps/desktop/native/ADEDesktopDriverLinux/Cargo.lock') }}
           restore-keys: linux-desktop-driver-cargo-v1-${{ runner.arch }}-
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         if: steps.gate.outputs.run == 'true'
         with:
           node-version: 22
@@ -930,7 +930,7 @@ jobs:
 
       - name: Save cargo cache
         if: steps.gate.outputs.run == 'true' && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.cargo_cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@v6
         with:
           path: |
             ~/.cargo/registry/index
@@ -950,7 +950,7 @@ jobs:
     outputs:
       matrix: ${{ steps.gate.outputs.matrix }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 2
           persist-credentials: false
@@ -997,12 +997,12 @@ jobs:
         if: matrix.platform == 'none'
         run: echo "No macOS or Windows native helper changes in this diff; skipping their builds."
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         if: matrix.platform != 'none'
         with:
           persist-credentials: false
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         if: matrix.platform != 'none'
         with:
           node-version: 24
@@ -1085,7 +1085,7 @@ jobs:
             echo "Skipping iOS: opt-in only (add the ios-ci PR label or dispatch with run_ios=true)."
           fi
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         if: steps.opt_in.outputs.enabled == 'true'
         with:
           # Depth 2 keeps the PR merge commit's parents available, so the
@@ -1110,7 +1110,7 @@ jobs:
       - name: Look for an earlier pass with the same iOS inputs
         id: earlier-pass
         if: steps.fingerprint.outputs.key != ''
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v6
         with:
           path: .ios-pass
           key: ${{ steps.fingerprint.outputs.key }}
@@ -1143,7 +1143,7 @@ jobs:
         if: needs.ios-gate.outputs.run != 'true'
         run: echo "ios-gate decided this run does not build iOS; its log says why."
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         if: needs.ios-gate.outputs.run == 'true'
         with:
           # xcodebuild executes PR-controlled build phases; it never needs
@@ -1162,7 +1162,7 @@ jobs:
         run: mkdir -p .ios-pass && echo "$GITHUB_SHA" > .ios-pass/sha
       - name: Save the pass
         if: needs.ios-gate.outputs.run == 'true' && needs.ios-gate.outputs.pass-key != ''
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@v6
         with:
           path: .ios-pass
           key: ${{ needs.ios-gate.outputs.pass-key }}

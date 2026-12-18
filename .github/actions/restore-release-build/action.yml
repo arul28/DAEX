@@ -38,7 +38,7 @@ runs:
   steps:
     - id: restore
       if: ${{ inputs.restore == 'true' }}
-      uses: actions/cache/restore@v4
+      uses: actions/cache/restore@v6
       with:
         path: ${{ inputs.paths }}
         key: ${{ inputs.key }}

@@ -85,7 +85,7 @@ jobs:
       label: ${{ steps.gate.outputs.label }}
     steps:
       # Full history and every tag: the base is the newest ios-beta-v*-build* tag.
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
           filter: blob:none
@@ -168,7 +168,7 @@ jobs:
       contents: write
       issues: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ needs.gate.outputs.sha }}
 
@@ -202,7 +202,7 @@ jobs:
       # ios-build-test/action.yml) so TestFlight builds skip cloning ClerkKit,
       # Sentry, PostHog, etc. from GitHub.
       - name: Restore SwiftPM package cache
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v6
         with:
           path: ~/spm-packages
           key: spm-v1-${{ hashFiles('apps/ios/ADE.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved') }}

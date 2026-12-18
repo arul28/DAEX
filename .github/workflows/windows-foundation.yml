@@ -40,8 +40,8 @@ jobs:
       # names would pass green with no tests. scripts/validate-platform-gates.mjs
       # (the docs job) fails when a step condition names an unlisted group or
       # a listed group has no step.
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
         with:
           node-version: 24
 
@@ -86,7 +86,7 @@ jobs:
 
       - name: Save Windows node_modules cache
         if: matrix.group == 'ade-cli' && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.nm_win.outputs.cache-hit != 'true' && steps.prune_win.outputs.save != 'false'
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@v6
         with:
           path: ${{ steps.nm_win.outputs.paths }}
           key: ${{ steps.nm_win.outputs.key }}

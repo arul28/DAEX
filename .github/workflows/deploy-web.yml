@@ -59,7 +59,7 @@ jobs:
       sentry-release: ${{ steps.release.outputs.release }}
       sentry-version: ${{ steps.release.outputs.version }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           # Tags and history, for `git describe` below, and paths-filter's
           # diff. Blobless: both read commits and trees only, so file contents
@@ -77,7 +77,7 @@ jobs:
           [ -n "$version" ] || version="$(node -p "require('./apps/desktop/package.json').version")"
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "release=ade@$version" >> "$GITHUB_OUTPUT"
-      - uses: dorny/paths-filter@v3
+      - uses: dorny/paths-filter@v4
         id: filter
         with:
           filters: |
@@ -117,14 +117,14 @@ jobs:
     if: github.ref == 'refs/heads/main' && (needs.changes.outputs.website == 'true' || github.event_name == 'workflow_dispatch')
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
         with:
           node-version: 24
       # Wrangler is pinned at the root. The public site has its own lockfile.
       - name: Restore workers node_modules cache
         id: cache_workers
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v6
         with:
           path: |
             node_modules
@@ -138,7 +138,7 @@ jobs:
         run: npm ci --no-audit --no-fund --maxsockets=50
       - name: Restore web node_modules cache
         id: cache_web
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v6
         with:
           path: apps/web/node_modules
           key: nm-web-v1-${{ runner.os }}-${{ hashFiles('apps/web/package-lock.json') }}
@@ -172,8 +172,8 @@ jobs:
     if: needs.changes.outputs.webclient == 'true' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
         with:
           node-version: 24
       # The node_modules ci.yml's install job caches for this lockfile pair.
@@ -236,14 +236,14 @@ jobs:
     env:
       SENTRY_RELEASE: ${{ needs.changes.outputs.sentry-release }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
         with:
           node-version: 24
       # The Workers are one npm workspace; restore from ci.yml's cache when warm.
       - name: Restore workers node_modules cache
         id: cache_workers
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v6
         with:
           path: |
             node_modules
@@ -284,13 +284,13 @@ jobs:
     env:
       SENTRY_RELEASE: ${{ needs.changes.outputs.sentry-release }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
         with:
           node-version: 24
       - name: Restore workers node_modules cache
         id: cache_workers
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v6
         with:
           path: |
             node_modules
@@ -329,13 +329,13 @@ jobs:
     env:
       SENTRY_RELEASE: ${{ needs.changes.outputs.sentry-release }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
         with:
           node-version: 24
       - name: Restore workers node_modules cache
         id: cache_workers
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v6
         with:
           path: |
             node_modules
@@ -397,13 +397,13 @@ jobs:
     if: needs.changes.outputs.password-key-service == 'true' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
         with:
           node-version: 24
       - name: Restore workers node_modules cache
         id: cache_workers
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v6
         with:
           path: |
             node_modules
@@ -426,13 +426,13 @@ jobs:
     env:
       SENTRY_RELEASE: ${{ needs.changes.outputs.sentry-release }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
         with:
           node-version: 24
       - name: Restore workers node_modules cache
         id: cache_workers
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v6
         with:
           path: |
             node_modules
@@ -481,11 +481,11 @@ jobs:
     if: ${{ always() && contains(needs.*.result, 'success') }}
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           sparse-checkout: scripts/posthog
           persist-credentials: false
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: 24
       - name: Mark the deploy on PostHog
