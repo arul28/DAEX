@@ -1,5 +1,6 @@
 import { UNREADABLE_REQUEST_MESSAGE, fail, json } from "../cloud/http";
 import { sendLaneShareInviteEmail } from "../cloud/email";
+import { clerkUserIdsFor } from "../cloud/phoneBeta";
 import { boundedDisplayText } from "../displayText";
 import { logLaneShare } from "../logging";
 import { utcDayKey } from "../sinkUtils";
@@ -19,7 +20,14 @@ import {
   type LaneShareRisk,
 } from "./contract";
 import { budgetedClerkProfile } from "./clerkProfile";
-import { fulfillKnockWithInvite, type InviteReceiverMatch } from "./links";
+import {
+  fulfillKnockWithInvite,
+  hasGuestPushRelay,
+  notifyLaneShareGuest,
+  scheduleGuestPush,
+  type InviteReceiverMatch,
+  type LaneShareLinkOptions,
+} from "./links";
 import {
   badRequest,
   budgetedClerkAccount,
@@ -139,6 +147,33 @@ async function deliverInvite(
 
 /** No email for an invite that turned active at once (the invitee had already knocked). */
 const NO_EMAIL = { sent: false, reason: null } as const;
+const MAX_EMAIL_PUSH_RECIPIENTS = 3;
+
+/**
+ * Best-effort push notification to the invited DAEX account. Never exposes
+ * whether the email matched an account in the HTTP response and never fails
+ * the invite on relay or Clerk errors.
+ */
+async function notifyInvitedGuest(env: LaneShareEnv, row: ShareRow, knocked: boolean): Promise<void> {
+  if (!hasGuestPushRelay(env)) return;
+  const owner = row.giver_label?.trim() || "Someone";
+  const lane = row.lane_label?.trim() || "a lane";
+  const note = knocked
+    ? { title: `${owner} let you into ${lane}`, body: "Open DAEX to view the shared lane.", grantId: row.id }
+    : { title: `${owner} shared ${lane}`, body: "Open DAEX to accept the invite.", grantId: row.id };
+  if (row.receiver_user_id && row.receiver_user_id !== row.giver_user_id) {
+    await notifyLaneShareGuest(env, row.receiver_user_id, note);
+    return;
+  }
+  if (isSyntheticAccountEmail(row.receiver_email) || row.receiver_email.startsWith(GITHUB_RECEIVER_PREFIX)) return;
+  const userIds = await clerkUserIdsFor(env, row.receiver_email).catch(() => null);
+  if (!userIds?.length) return;
+  const targets = [...new Set(userIds.filter((candidate) => candidate && candidate !== row.giver_user_id))]
+    .slice(0, MAX_EMAIL_PUSH_RECIPIENTS);
+  for (const targetUserId of targets) {
+    await notifyLaneShareGuest(env, targetUserId, note);
+  }
+}
 
 /** A GitHub account the owner picked: GitHub's numeric id and a login (display only). */
 function parseGithubReceiver(value: unknown): { id: string; login: string } | null {
@@ -153,7 +188,13 @@ function parseGithubReceiver(value: unknown): { id: string; login: string } | nu
 // ---------------------------------------------------------------------------
 // Handlers
 
-export async function handleInvite(request: Request, env: LaneShareEnv, userId: string, now: number): Promise<Response> {
+export async function handleInvite(
+  request: Request,
+  env: LaneShareEnv,
+  userId: string,
+  now: number,
+  options: Pick<LaneShareLinkOptions, "waitUntil"> = {},
+): Promise<Response> {
   const body = await readJsonBody(request);
   if (!body) return badRequest(UNREADABLE_REQUEST_MESSAGE);
   const github = body.receiverGithub === undefined ? null : parseGithubReceiver(body.receiverGithub);
@@ -219,7 +260,7 @@ export async function handleInvite(request: Request, env: LaneShareEnv, userId: 
   const existing = (await existingForAddress(env, userId, laneId, receiverEmail))
     ?? (boundReceiverUserId ? await existingForUser(env, userId, laneId, boundReceiverUserId) : null);
   if (existing?.state === "active") return alreadyShared(userId, existing.id);
-  if (existing) return refreshInvite(env, userId, existing, fields, now, shareBackOf, boundReceiverUserId, match);
+  if (existing) return refreshInvite(env, userId, existing, fields, now, shareBackOf, boundReceiverUserId, match, options);
 
   const day = utcDayKey(now);
   if (!(await claimDay(env, day, giverSubject(userId), LANE_SHARE_DAILY_INVITES_PER_GIVER))) {
@@ -248,7 +289,7 @@ export async function handleInvite(request: Request, env: LaneShareEnv, userId: 
     // A concurrent invite to the same address or account won the insert: this call refreshes it.
     const raced = (await existingForAddress(env, userId, laneId, receiverEmail))
       ?? (boundReceiverUserId ? await existingForUser(env, userId, laneId, boundReceiverUserId) : null);
-    if (raced?.state === "pending") return refreshInvite(env, userId, raced, fields, now, shareBackOf, boundReceiverUserId, match);
+    if (raced?.state === "pending") return refreshInvite(env, userId, raced, fields, now, shareBackOf, boundReceiverUserId, match, options);
     return alreadyShared(userId, raced?.id ?? null);
   }
   if (inserted !== 1) {
@@ -258,9 +299,12 @@ export async function handleInvite(request: Request, env: LaneShareEnv, userId: 
   }
   const row = await reload(env, id);
   // They already knocked on this lane: the invite turns active and needs no email.
-  const email = (await fulfillKnockWithInvite(env, row, match, now)) ? NO_EMAIL : await deliverInvite(env, row, now, true);
+  const knocked = await fulfillKnockWithInvite(env, row, match, now);
+  const email = knocked ? NO_EMAIL : await deliverInvite(env, row, now, true);
+  const saved = await reload(env, id);
+  if (hasGuestPushRelay(env)) scheduleGuestPush(options, () => notifyInvitedGuest(env, saved, knocked));
   logLaneShare({ event: "lane_share.invited", userId, grantId: id, emailSent: email.sent });
-  return json(inviteResponse(await reload(env, id), now, false, email, shareBackOf), 201);
+  return json(inviteResponse(saved, now, false, email, shareBackOf), 201);
 }
 
 /**
@@ -349,6 +393,7 @@ async function refreshInvite(
   shareBackOf: string | null = null,
   boundReceiverUserId: string | null = null,
   match: InviteReceiverMatch | null = null,
+  options: Pick<LaneShareLinkOptions, "waitUntil"> = {},
 ): Promise<Response> {
   const result = await env.DB.prepare(`
     update lane_shares set invite_expires_at = ?, preset = ?, risk = ?, ends_at = ?,
@@ -369,8 +414,10 @@ async function refreshInvite(
   const refreshed = await reload(env, row.id);
   const knocked = match ? await fulfillKnockWithInvite(env, refreshed, match, now) : false;
   const email = knocked ? NO_EMAIL : await deliverInvite(env, refreshed, now, false);
+  const saved = await reload(env, row.id);
+  if (knocked && hasGuestPushRelay(env)) scheduleGuestPush(options, () => notifyInvitedGuest(env, saved, true));
   logLaneShare({ event: "lane_share.refreshed", userId, grantId: row.id, emailSent: email.sent });
-  return json(inviteResponse(await reload(env, row.id), now, true, email, shareBackOf), 200);
+  return json(inviteResponse(saved, now, true, email, shareBackOf), 200);
 }
 
 function inviteResponse(

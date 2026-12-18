@@ -807,6 +807,10 @@ struct HubScreen: View {
         insetsFromEdges: false
       )
     }
+    // Lane sharing that needs this person (an invite, someone asking): hidden when quiet.
+    HubSharingActionPill {
+      syncService.presentSettings(.sharing, anchor: SettingsSharingPage.requestsAnchor)
+    }
     if let notice = hubAccountNotice(statusInputs) {
       HubAccountStatusCard(
         notice: notice,

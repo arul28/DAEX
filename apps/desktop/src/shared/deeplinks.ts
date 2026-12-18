@@ -49,6 +49,8 @@ import { cloudInviteLink, parseCloudInviteCode } from "../../../account-director
 import { BRAND } from "./brand";
 import {
   ADE_DEEPLINK_SCHEME,
+  ADE_DEEPLINK_SCHEMES,
+  ADE_DEEPLINK_SCHEME_SOURCE,
   hasAdeDeeplinkScheme,
   isAdeDeeplinkScheme,
 } from "./deeplinkSchemes";
@@ -64,6 +66,23 @@ export {
   isAdeDeeplinkScheme,
   withNewLinkScheme,
 } from "./deeplinkSchemes";
+
+/** Beta channel custom schemes (`ade-beta://` and `daex-beta://`), normalized identically to Stable schemes. */
+export const ADE_BETA_DEEPLINK_SCHEMES: readonly string[] = ADE_DEEPLINK_SCHEMES.map((scheme) => `${scheme}-beta`);
+const ADE_BETA_DEEPLINK_URL_PREFIX_RE = new RegExp(`^${ADE_DEEPLINK_SCHEME_SOURCE}-beta:\\/\\/`, "i");
+
+/** True for `ade`, `daex`, `ade-beta`, `daex-beta` (with optional trailing `:`), any case. */
+export function isAcceptedAdeDeeplinkScheme(schemeOrProtocol: string | null | undefined): boolean {
+  if (isAdeDeeplinkScheme(schemeOrProtocol)) return true;
+  if (typeof schemeOrProtocol !== "string") return false;
+  const scheme = schemeOrProtocol.trim().toLowerCase().replace(/:$/, "");
+  return ADE_BETA_DEEPLINK_SCHEMES.includes(scheme);
+}
+
+/** True when the text starts with `ade://`, `daex://`, `ade-beta://`, or `daex-beta://` (any case). */
+export function hasAcceptedAdeDeeplinkScheme(rawUrl: string): boolean {
+  return hasAdeDeeplinkScheme(rawUrl) || ADE_BETA_DEEPLINK_URL_PREFIX_RE.test(rawUrl);
+}
 
 /** The host `https://…/open` links are minted on: the old domain, which serves the hand-off page. */
 export const ADE_DEEPLINK_HTTPS_HOST = BRAND.LEGACY_DOMAIN;
@@ -826,7 +845,7 @@ export function parseDeeplink(rawUrl: string): ParseResult {
   } catch {
     return { ok: false, error: { kind: "malformed", reason: "not a URL" }, rawUrl };
   }
-  if (isAdeDeeplinkScheme(url.protocol)) return parseAdeUrl(url, rawUrl);
+  if (isAcceptedAdeDeeplinkScheme(url.protocol)) return parseAdeUrl(url, rawUrl);
   if (url.protocol === "https:") {
     if (!isAdeDeeplinkHttpsHost(url.hostname)) {
       return { ok: false, error: { kind: "unsupported_host", host: url.hostname }, rawUrl };
@@ -1271,7 +1290,7 @@ export function looksLikeAdeDeeplink(rawUrl: string): boolean {
   if (!rawUrl || typeof rawUrl !== "string") return false;
   const trimmed = rawUrl.trim();
   if (trimmed.length > 2048) return false;
-  if (hasAdeDeeplinkScheme(trimmed)) return true;
+  if (hasAcceptedAdeDeeplinkScheme(trimmed)) return true;
   try {
     const parsed = new URL(trimmed);
     return parsed.protocol === "https:"

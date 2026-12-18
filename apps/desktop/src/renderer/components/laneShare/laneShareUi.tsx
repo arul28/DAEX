@@ -1,4 +1,6 @@
 import React from "react";
+import { WarningCircle } from "@phosphor-icons/react";
+import type { LaneShareRights } from "../../../shared/laneShareRights";
 import "./laneShare.css";
 
 /**
@@ -62,4 +64,19 @@ export const LANE_SHARE_REASONING_TITLES: Record<string, string> = { low: "Low",
 /** A reasoning level in plain words. */
 export function laneShareReasoningTitle(level: string): string {
   return LANE_SHARE_REASONING_TITLES[level] ?? level.charAt(0).toUpperCase() + level.slice(1);
+}
+
+/** These rights let a guest start agent turns or drive a CLI here (the same test as iOS). */
+export function laneShareStartsAgentWork(rights: LaneShareRights): boolean {
+  return rights.speak.send || rights.speak.steer || rights.run.startChats || rights.run.startCliSessions || rights.run.typeInCliSessions;
+}
+
+/** The one amber note for a main-checkout share whose rights start agent work. */
+export function LaneSharePrimaryWarning() {
+  return (
+    <p className="ade-ls-primary-warn" role="note" data-testid="lane-share-primary-warning">
+      <WarningCircle size={14} weight="fill" aria-hidden />
+      <span>Main checkout — agents run in your repo root, not an isolated worktree.</span>
+    </p>
+  );
 }

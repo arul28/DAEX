@@ -1,11 +1,14 @@
 import { create } from "zustand";
 import type { LaneShareGuestState } from "../../../../shared/laneShareRights";
-import type { LaneShareReceivedEntry } from "../../../../shared/types/laneShare";
+import type { LaneShareReceivedEntry, LaneShareRequestView } from "../../../../shared/types/laneShare";
 import { parseCodedErrorMessage } from "../../../../shared/codedError";
 import { LANE_SHARE_GRANT_ID_PATTERN, LANE_SHARING_UNAVAILABLE } from "../../../../shared/laneShareDirectory";
 import { LANE_SHARE_ERROR_TEXT, LANE_SHARE_PRESET_LABELS, laneShareRightsPreset, sameLaneShareRights } from "../laneShareModel";
 import { logRendererDebugEvent } from "../../../lib/debugLog";
 import { fetchAccountStatus, subscribeAccountStatus } from "../../../lib/account";
+import { navigateToAppTarget } from "../../../lib/openExternal";
+import { showToast } from "../../app/toast/toastStore";
+import { laneShareGuestPath } from "./laneShareGuestRoute";
 import {
   LaneShareGuestConnection,
   type LaneShareGuestConnectionState,
@@ -50,6 +53,12 @@ type GuestStore = {
    * a share of a repository no open project tab holds. Grant ids, in order.
    */
   openTabs: string[];
+  /**
+   * This account's own asks to join a lane (share links) that wait for the
+   * owner (`GET /lane-shares/requests?mine=1`, pending joins only), newest
+   * first. Shown in Settings › Sharing and the `/shared` rail as "Waiting".
+   */
+  outgoingRequests: LaneShareRequestView[];
 };
 
 const EMPTY_GUEST_STORE: GuestStore = {
@@ -65,6 +74,7 @@ const EMPTY_GUEST_STORE: GuestStore = {
   notices: {},
   workSelection: null,
   openTabs: [],
+  outgoingRequests: [],
 };
 
 /** This window's share tabs across a reload (sessionStorage: one window, until it closes). */
@@ -145,6 +155,8 @@ function accountOf(status: { signedIn: boolean; userId: string | null }): string
 function clearForAccountChange(): void {
   accountEpoch += 1;
   receivedInFlight = null;
+  outgoingInFlight = null;
+  stopOutgoingPoll();
   receivedFailures = 0;
   for (const live of liveConnections.values()) live.dispose();
   liveConnections.clear();
@@ -242,6 +254,9 @@ export async function loadLaneShareReceived(options: { force?: boolean; retry?: 
   }
   useLaneShareGuestStore.setState({ receivedStatus: state.received ? state.receivedStatus : "loading" });
   const epoch = accountEpoch;
+  // The account's own waiting asks are read beside the list (their own call: a
+  // failure there leaves the received list alone).
+  void loadLaneShareOutgoing();
   const read = (async () => {
     try {
       const result = await api.listReceived();
@@ -272,6 +287,170 @@ export async function loadLaneShareReceived(options: { force?: boolean; retry?: 
   })();
   receivedInFlight = read;
   return await read;
+}
+
+// ── My own asks (outgoing requests) ───────────────────────────────────────
+
+/** How often waiting asks are read again, only while one waits and the window shows. */
+const OUTGOING_POLL_MS = 15_000;
+let outgoingInFlight: Promise<void> | null = null;
+let outgoingTimer: number | null = null;
+/** Asks a link dialog is watching itself (it opens the lane on approve): no toast for those. */
+const dialogWatchedRequests = new Set<string>();
+
+function onOutgoingVisibility(): void {
+  if (typeof document !== "undefined" && document.visibilityState === "visible") void loadLaneShareOutgoing();
+}
+
+function stopOutgoingPoll(): void {
+  if (outgoingTimer === null) return;
+  window.clearInterval(outgoingTimer);
+  outgoingTimer = null;
+  document.removeEventListener("visibilitychange", onOutgoingVisibility);
+}
+
+/** Polls only while an ask waits: nothing runs for an account with none. */
+function syncOutgoingPoll(): void {
+  if (typeof window === "undefined") return;
+  const waiting = useLaneShareGuestStore.getState().outgoingRequests.length > 0;
+  if (!waiting) {
+    stopOutgoingPoll();
+    return;
+  }
+  if (outgoingTimer !== null) return;
+  outgoingTimer = window.setInterval(() => {
+    if (document.visibilityState === "visible") void loadLaneShareOutgoing();
+  }, OUTGOING_POLL_MS);
+  document.addEventListener("visibilitychange", onOutgoingVisibility);
+}
+
+function pendingJoins(requests: readonly LaneShareRequestView[]): LaneShareRequestView[] {
+  return requests.filter((request) => request.kind === "join" && request.state === "pending");
+}
+
+function toastApproved(request: LaneShareRequestView, grantId: string): void {
+  const owner = request.giverLabel?.trim() || "The owner";
+  const lane = request.laneLabel?.trim() || "their lane";
+  showToast({
+    id: `lane-share-approved:${request.id}`,
+    tone: "success",
+    title: `${owner} let you into ${lane}`,
+    report: false,
+    durationMs: 12_000,
+    actions: [{
+      label: "Open",
+      onClick: () => {
+        openLaneShareTab(grantId);
+        navigateToAppTarget({ kind: "route", route: laneShareGuestPath(grantId) });
+      },
+    }],
+  });
+}
+
+/** A waiting ask ended without letting me in (a no, or it ran out): said once, quietly. */
+function toastNoLongerPending(request: LaneShareRequestView, now: LaneShareRequestView | null): void {
+  const owner = request.giverLabel?.trim() || null;
+  const lane = request.laneLabel?.trim() || "the lane";
+  const denied = now?.state === "denied";
+  showToast({
+    id: `lane-share-not-pending:${request.id}`,
+    tone: "info",
+    title: denied && owner ? `${owner} didn't approve your request` : `Your request to join ${lane} is no longer pending`,
+    message: denied ? `You asked to join ${lane}. You can ask again later.` : now?.state === "expired" ? "It expired before the owner answered." : undefined,
+    report: false,
+  });
+}
+
+/**
+ * Reads this account's own asks. An ask that was waiting and now says
+ * approved (or vanished while an active share of its lane appeared) raises
+ * "<Owner> let you into <Lane>" with Open. One that ended without access
+ * (denied, expired, gone) says so once, instead of just leaving the list.
+ */
+export async function loadLaneShareOutgoing(): Promise<void> {
+  const api = bridge();
+  if (!api || typeof api.myRequests !== "function") return;
+  if (outgoingInFlight) return await outgoingInFlight;
+  const epoch = accountEpoch;
+  const read = (async () => {
+    try {
+      const all = await api.myRequests();
+      if (epoch !== accountEpoch) return;
+      const before = useLaneShareGuestStore.getState().outgoingRequests;
+      const waiting = pendingJoins(all);
+      const stillWaiting = new Set(waiting.map((request) => request.id));
+      const answered = before.filter((request) => !stillWaiting.has(request.id));
+      useLaneShareGuestStore.setState({ outgoingRequests: waiting });
+      syncOutgoingPoll();
+      if (answered.length === 0) return;
+      // Something was answered: the received list changed on the directory.
+      await loadLaneShareReceived({ force: true });
+      if (epoch !== accountEpoch) return;
+      const received = useLaneShareGuestStore.getState().received ?? [];
+      for (const request of answered) {
+        if (dialogWatchedRequests.has(request.id)) continue;
+        const now = all.find((candidate) => candidate.id === request.id) ?? null;
+        // Withdrawn (here, or on another device): the person did that themselves.
+        if (now?.state === "withdrawn") continue;
+        const grantId = now && now.state !== "approved"
+          ? null
+          : now?.resultGrantId
+            ?? received.find((entry) => entry.state === "active" && entry.laneId === request.laneId && (request.repoKey == null || entry.repoKey === request.repoKey))?.grantId
+            ?? null;
+        if (grantId) toastApproved(request, grantId);
+        // Approved with no readable grant yet: the received list shows it; no "no" toast.
+        else if (now?.state !== "approved") toastNoLongerPending(request, now);
+      }
+    } catch (error) {
+      logRendererDebugEvent("lane_share.guest_my_requests_failed", { error: error instanceof Error ? error.message : String(error) });
+    } finally {
+      if (epoch === accountEpoch) outgoingInFlight = null;
+    }
+  })();
+  outgoingInFlight = read;
+  return await read;
+}
+
+/** A link dialog just asked: show it as waiting now, without another read. */
+export function noteLaneShareOutgoingRequest(request: LaneShareRequestView): void {
+  if (request.kind !== "join" || request.state !== "pending") return;
+  useLaneShareGuestStore.setState((state) => ({
+    outgoingRequests: [request, ...state.outgoingRequests.filter((entry) => entry.id !== request.id)],
+  }));
+  syncOutgoingPoll();
+}
+
+/** An ask the dialog saw answered (it opened the lane): no longer waiting, and no toast later. */
+export function forgetLaneShareOutgoingRequest(requestId: string): void {
+  const { outgoingRequests } = useLaneShareGuestStore.getState();
+  if (!outgoingRequests.some((request) => request.id === requestId)) return;
+  useLaneShareGuestStore.setState({ outgoingRequests: outgoingRequests.filter((request) => request.id !== requestId) });
+  syncOutgoingPoll();
+}
+
+/** While a link dialog shows an ask, it opens the lane itself on approve; the toast stays quiet. */
+export function watchLaneShareRequestInDialog(requestId: string): () => void {
+  dialogWatchedRequests.add(requestId);
+  return () => { dialogWatchedRequests.delete(requestId); };
+}
+
+/** Withdraws one of my waiting asks. The row goes at once; it comes back if the call fails. */
+export async function withdrawOutgoingRequest(requestId: string): Promise<void> {
+  const api = bridge();
+  if (!api) throw new Error("lane_share_unavailable: Lane sharing isn't available here.");
+  const before = useLaneShareGuestStore.getState().outgoingRequests;
+  const epoch = accountEpoch;
+  useLaneShareGuestStore.setState({ outgoingRequests: before.filter((request) => request.id !== requestId) });
+  syncOutgoingPoll();
+  try {
+    await api.withdrawRequest({ requestId });
+  } catch (error) {
+    if (epoch === accountEpoch) {
+      const restored = before.find((request) => request.id === requestId);
+      if (restored) noteLaneShareOutgoingRequest(restored);
+    }
+    throw error;
+  }
 }
 
 /** Shares that are in use: accepted and not ended. */

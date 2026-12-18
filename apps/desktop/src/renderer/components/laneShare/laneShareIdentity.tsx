@@ -1,7 +1,7 @@
 import React from "react";
 import { laneShareDisplayName, type LaneSharePresetName } from "../../../shared/laneShareRights";
 import type { LaneShareGivenEntry } from "../../../shared/types/laneShare";
-import { formatAgo } from "../../lib/format";
+import { formatLaneShareAgo } from "./laneShareModel";
 
 /**
  * Who a person of a share is, the same way on every owner surface: their
@@ -108,17 +108,17 @@ export function LaneShareFaces({ people, max = 3, size = 18 }: { people: Array<{
 export type LaneShareRole = "view" | "feedback" | "collaborate";
 
 export const LANE_SHARE_ROLES: ReadonlyArray<{ role: LaneShareRole; preset: LaneSharePresetName; label: string; hint: string }> = [
-  { role: "view", preset: "watch", label: "View", hint: "Sees the chats and terminals. Can't type." },
-  { role: "feedback", preset: "suggest", label: "Feedback", hint: "Comments and drafts messages for you to send." },
-  { role: "collaborate", preset: "collaborate", label: "Collaborate", hint: "Sends messages and starts chats, within your limits." },
+  { role: "view", preset: "watch", label: "View", hint: "Watch chats and terminals. Read-only." },
+  { role: "feedback", preset: "suggest", label: "Feedback", hint: "Comment and draft messages." },
+  { role: "collaborate", preset: "collaborate", label: "Collaborate", hint: "Run agent turns and start chats." },
 ];
 
 /** What a role lets the GUEST do, in the guest's words (`owner` sends their drafts). */
 export function laneShareRoleGuestHint(role: LaneShareRole | "custom", owner: string): string | null {
   switch (role) {
-    case "view": return "See the chats and terminals. You can't type in it.";
-    case "feedback": return `Comment, and draft messages for ${owner} to send.`;
-    case "collaborate": return `Send messages and start chats, within ${owner}'s limits.`;
+    case "view": return "Watch chats and terminals. Read-only.";
+    case "feedback": return `Comment and draft messages for ${owner}.`;
+    case "collaborate": return `Run agent turns and start chats within ${owner}'s limits.`;
     default: return null;
   }
 }
@@ -146,12 +146,12 @@ export function laneSharePresenceText(entry: Pick<LaneShareGivenEntry, "state" |
   if (entry.state === "pending") {
     if (entry.inviteExpiresAt != null && entry.inviteExpiresAt > now) {
       const hours = Math.max(1, Math.round((entry.inviteExpiresAt - now) / 3_600_000));
-      return `Invited, ${hours} h left to accept`;
+      return `Invited (${hours}h left)`;
     }
     return "Invited";
   }
   if (entry.state === "expired") return "Invite expired";
   if (entry.connectedDevices > 0) return "Here now";
-  if (entry.lastSeenAt != null) return `Last seen ${formatAgo(entry.lastSeenAt, now)}`;
-  return "Hasn't opened it yet";
+  if (entry.lastSeenAt != null) return `Last seen ${formatLaneShareAgo(entry.lastSeenAt, now)}`;
+  return "Not opened yet";
 }

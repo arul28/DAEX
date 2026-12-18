@@ -332,19 +332,25 @@ private struct RootContentView: View, Equatable {
       .cloudLaneActionsHost()
       // A lane's share sheet, asked from a lane menu, a lane page or a chat header.
       .laneShareSheetHost()
-      .sheet(isPresented: syncService.bindings.cursorCloudPanePresented) {
+      // A share link or invite opened as a guest, the open shared lane, and
+      // "<Owner> let you in"; reads the sharing directory on sign-in and foreground.
+      .laneShareGuestHost()
+      .sheet(isPresented: syncService.bindings.cursorCloudPanePresented, onDismiss: { Self.rootSheetDismissed("cursor-cloud") }) {
         CursorCloudPaneSheet(syncService: syncService)
           .environmentObject(syncService)
+          .laneShareRootSheet("cursor-cloud")
       }
-      .sheet(isPresented: syncService.bindings.cloudPanePresented) {
+      .sheet(isPresented: syncService.bindings.cloudPanePresented, onDismiss: { Self.rootSheetDismissed("cloud") }) {
         // Its cards read the service (an invite link opened while it shows,
         // a requested section, what the computer allows) without observing it.
         SyncObservingContent { CloudPaneSheet(syncService: $0) }
           .environmentObject(syncService)
+          .laneShareRootSheet("cloud")
       }
-      .sheet(isPresented: syncService.bindings.githubIssuesPanePresented) {
+      .sheet(isPresented: syncService.bindings.githubIssuesPanePresented, onDismiss: { Self.rootSheetDismissed("github-issues") }) {
         GitHubIssuesPaneSheet(syncService: syncService)
           .environmentObject(syncService)
+          .laneShareRootSheet("github-issues")
       }
       // Presented rather than bound to the request itself: the card's stage
       // changes under a stable id as the wake runs, and `sheet(item:)` would
@@ -355,10 +361,16 @@ private struct RootContentView: View, Equatable {
           guard !presented else { return }
           syncService.cancelPendingMachineWake()
         }
-      )) {
+      ), onDismiss: { Self.rootSheetDismissed("machine-wake") }) {
         MachineWakeCard()
           .environmentObject(syncService)
+          .laneShareRootSheet("machine-wake")
       }
+  }
+
+  /// A root sheet has fully closed: a guest link or lane waiting on it presents now.
+  @MainActor private static func rootSheetDismissed(_ name: String) {
+    LaneShareGuestPresenter.shared.rootSheetDismissed(name)
   }
 
   @ViewBuilder

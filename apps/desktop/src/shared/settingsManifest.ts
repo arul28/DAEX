@@ -225,7 +225,7 @@ export const SETTINGS_TABS: readonly SettingsTab[] = [
   { id: "projects", label: "Projects", description: "Every project on your account, and its copy on each computer.", group: "projects", family: "Your projects" },
   { id: "location", label: "Location", description: "Where this project lives, and anything that needs fixing there.", group: "projects", family: "Your projects" },
   { id: "lanes-git", label: "Lanes", description: "How new lanes start, and every lane in this project.", group: "projects" },
-  { id: "sharing", label: "Sharing", description: "Lanes you share with other people, and lanes they share with you.", group: "projects" },
+  { id: "sharing", label: "Sharing", description: "Manage lanes you share and lanes shared with you.", group: "projects" },
   { id: "deleted", label: "Deleted & Archived", description: "Lanes and chats you deleted or archived, on every computer.", group: "projects" },
 
   { id: "machines", label: "Your computers", group: "computers" },

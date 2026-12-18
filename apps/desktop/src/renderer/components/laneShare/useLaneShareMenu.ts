@@ -4,8 +4,6 @@ import { stopSharingLaneWithAll } from "./laneShareActions";
 import { isLiveLaneShare } from "./laneShareModel";
 import { openLaneShareSheet, useLaneShareList } from "./laneShareStore";
 
-const PRIMARY_REASON = { short: "Main checkout", detail: "The main checkout can't be shared. Share a lane instead." } as const;
-
 /** The share entries a lane menu offers (`buildLaneMenuGroups`' `share`). */
 export type LaneMenuShareArgs = {
   /** Live shares (pending and active) of the lane. */
@@ -27,15 +25,19 @@ export function useLaneShareMenu(args: {
   laneName: string | null;
   pin: OpenProjectBinding | null | undefined;
   machineName?: string | null;
-  /** A lane of the primary checkout or one being made cannot be shared yet. */
+  /** A lane being made cannot be shared yet. */
   disabled?: boolean;
-  /** The lane's type: the main checkout (`primary`) cannot be shared. */
+  /**
+   * The lane's type. The main checkout (`primary`) shares like any lane; its
+   * Share panel warns when Collaborate would run agents in the repository root.
+   */
   laneType?: LaneType | null;
 }): LaneMenuShareArgs | null {
   const { key, entry, pin } = useLaneShareList(args.pin, { enabled: !args.disabled && Boolean(args.laneId) });
   // A cloud lane is shared too: guests get in while its computer is awake,
-  // and wake it only when the owner allows it (the lane's Share panel).
-  const disabledReason = args.laneType === "primary" ? PRIMARY_REASON : null;
+  // and wake it only when the owner allows it (the lane's Share panel). The
+  // main checkout shares too, so no lane menu greys "Share lane…" out.
+  const disabledReason = null;
   const pinKey = pin?.key ?? null;
   const shares = entry?.shares;
   return useMemo(() => {
@@ -60,5 +62,5 @@ export function useLaneShareMenu(args: {
     };
     // `pin` is read through its key.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [args.disabled, args.laneId, args.laneName, args.machineName, disabledReason, key, pinKey, shares]);
+  }, [args.disabled, args.laneId, args.laneName, args.machineName, key, pinKey, shares]);
 }

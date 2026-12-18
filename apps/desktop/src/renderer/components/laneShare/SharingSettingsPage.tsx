@@ -2,7 +2,10 @@ import React from "react";
 import {
   ArrowSquareOut,
   ArrowsClockwise,
+  ClockCountdown,
   DotsThree,
+  GitBranch,
+  Hourglass,
   LinkSimple,
   PencilSimple,
   Robot,
@@ -16,7 +19,7 @@ import {
   laneSharePresetRights,
   type LaneSharePresetName,
 } from "../../../shared/laneShareRights";
-import type { LaneShareGivenEntry, LaneShareGiverRequestView, LaneShareReceivedEntry } from "../../../shared/types/laneShare";
+import type { LaneShareGivenEntry, LaneShareGiverRequestView, LaneShareReceivedEntry, LaneShareRequestView } from "../../../shared/types/laneShare";
 import type { OpenProjectBinding, RemoteRuntimeConnectionStatus } from "../../../shared/types";
 import type { AccountProjectView } from "../../../shared/accountProject";
 import { BRAND } from "../../../shared/brand";
@@ -39,12 +42,12 @@ import { confirmDialog } from "../ui/dialog";
 import { showToast } from "../app/toast/toastStore";
 import { logRendererDebugEvent } from "../../lib/debugLog";
 import { copyTextToClipboard } from "../../lib/launchPromptClipboard";
-import { formatAgo } from "../../lib/format";
 import { LaneShareRightsPanel, LaneShareRiskSummary } from "./LaneShareRightsPanel";
 import { LaneShareRiskWord, LaneShareState } from "./laneShareUi";
 import { revokeGivenShares, revokeLaneShares } from "./laneShareActions";
 import { useLaneShareDefaults, writeLaneShareDefaults, type LaneShareDefaults } from "./laneShareDefaults";
 import {
+  formatLaneShareAgo,
   formatLaneShareEnd,
   laneShareAccessText,
   laneShareGuestLabel,
@@ -61,6 +64,7 @@ import {
 } from "./laneShareModel";
 import { forgetLaneShareRequest, laneShareListKey, openLaneShareSheet, useLaneShareStore } from "./laneShareStore";
 import { RolePicker } from "./LaneSharePanel";
+import { LaneShareRoleChip, LaneShareRoleSeg } from "./laneShareRoleSeg";
 import {
   LANE_SHARE_ROLES,
   LaneShareAvatar,
@@ -79,6 +83,7 @@ import {
   loadLaneShareReceived,
   useLaneShareGuestLaneName,
   useLaneShareGuestStore,
+  withdrawOutgoingRequest,
 } from "./guest/laneShareGuestStore";
 import { openLaneShare } from "./guest/laneShareOpen";
 import "./sharingSettings.css";
@@ -141,11 +146,11 @@ function useBoundRuntimeReady(): { boundKey: string | null; active: boolean; pin
 }
 
 /** A project's name and how many rows it holds, with an optional action on the right. */
-function GroupHead({ title, count, action }: { title: string; count: string; action?: React.ReactNode }) {
+function GroupHead({ title, count, label, action }: { title: string; count: number; label: string; action?: React.ReactNode }) {
   return (
     <div className="ade-shr-group-head">
       <span className="ade-shr-group-name" title={title}>{title}</span>
-      <span className="ade-shr-group-count kit-num">{count}</span>
+      <span className="ade-shr-group-count" title={label} aria-label={label}>{count}</span>
       {action ? <span className="ade-shr-group-action">{action}</span> : null}
     </div>
   );
@@ -166,20 +171,30 @@ function EmptyRow({ icon, title, hint }: { icon: React.ReactNode; title: string;
   );
 }
 
-/** Facts on one line, separated by a quiet dot. Empty parts are skipped. */
+/** Facts on one line, set apart by space (and their own icons), never a chain of dots. Empty parts are skipped. */
 function Facts({ parts, className }: { parts: Array<React.ReactNode | null | false | undefined>; className?: string }) {
   const shown = parts.filter((part): part is React.ReactNode => part != null && part !== false && part !== "");
   if (shown.length === 0) return null;
   return (
     <span className={className ? `ade-shr-facts ${className}` : "ade-shr-facts"}>
-      {shown.map((part, index) => (
-        <React.Fragment key={index}>
-          {index > 0 ? <span className="ade-shr-sep" aria-hidden>·</span> : null}
-          <span className="ade-shr-fact">{part}</span>
-        </React.Fragment>
-      ))}
+      {shown.map((part, index) => <span key={index} className="ade-shr-fact">{part}</span>)}
     </span>
   );
+}
+
+/** A fact with a small icon ahead of it. */
+function Fact({ icon, children, tone }: { icon?: React.ReactNode; children: React.ReactNode; tone?: "live" }) {
+  return (
+    <span className="ade-shr-fact-in" data-tone={tone}>
+      {tone === "live" ? <span className="ade-shr-live-dot" aria-hidden /> : icon}
+      <span className="ade-shr-fact-text">{children}</span>
+    </span>
+  );
+}
+
+/** The role a share gives, from its rights when this computer has them. */
+function accessRoleOf(entry: Pick<LaneShareGivenEntry, "rights" | "preset">): LaneShareRole | "custom" {
+  return laneShareRoleOf(entry.rights ? laneShareRightsPreset(entry.rights) : entry.preset);
 }
 
 function RiskDot({ level }: { level: "low" | "medium" | "high" | null | undefined }) {
@@ -373,8 +388,8 @@ function LanesYouShared() {
     body = (
       <EmptyRow
         icon={<UsersThree size={15} weight="duotone" />}
-        title="You haven't shared a lane yet"
-        hint="Press Share in a lane or chat header to invite someone."
+        title="No shared lanes yet"
+        hint="Click Share in any lane or chat header to invite someone."
       />
     );
   } else if (groups.length > 0) {
@@ -387,7 +402,8 @@ function LanesYouShared() {
             <div key={group.key} className="ade-shr-group">
               <GroupHead
                 title={group.title}
-                count={countText(people, "person", "people")}
+                count={people}
+                label={countText(people, "person", "people")}
                 action={live.length > 0 ? (
                   <button
                     type="button"
@@ -429,7 +445,7 @@ function LanesYouShared() {
       group="Sharing"
       anchor="sharing-by-me"
       title="Lanes you shared"
-      hint="People with access to your lanes, on all your computers."
+      hint="People with access across your computers."
     >
       <div className="ade-modern-stack" data-testid="sharing-by-me">
         {state.problem ? (
@@ -475,16 +491,16 @@ function SharedByMeRow({ entry, revokePending, onMenu }: {
       <div className="ade-shr-main">
         <div className="ade-shr-line">
           <span className="ade-shr-title" title={person.handle ?? person.name}>{person.name}</span>
-          <span className="ade-shr-lane" title={entry.laneLabel ?? undefined}>{entry.laneLabel ?? "Lane"}</span>
+          <LaneShareRoleChip role={accessRoleOf(entry)} label={laneShareAccessText(entry)} />
         </div>
         <Facts
           parts={[
-            laneShareAccessText(entry),
-            presence,
-            entry.endsAt != null ? formatLaneShareEnd(entry.endsAt) : null,
-            usage ? <span className="kit-num">{usage}</span> : null,
+            <Fact key="lane" icon={<GitBranch size={11} weight="bold" aria-hidden />}><span className="ade-shr-lane" title={entry.laneLabel ?? undefined}>{entry.laneLabel ?? "Lane"}</span></Fact>,
+            presence ? <Fact key="presence" tone={here ? "live" : undefined}>{presence}</Fact> : null,
+            entry.endsAt != null ? <Fact key="end" icon={<ClockCountdown size={11} aria-hidden />}>{formatLaneShareEnd(entry.endsAt)}</Fact> : null,
+            usage ? <span className="ade-shr-num">{usage}</span> : null,
             entry.createdBy === "agent" ? (
-              <span className="ade-shr-agent" data-testid="lane-share-made-by-agent"><Robot size={11} aria-hidden />Made by an agent</span>
+              <span className="ade-shr-agent" data-testid="lane-share-made-by-agent"><Robot size={11} aria-hidden />Agent</span>
             ) : null,
           ]}
         />
@@ -521,6 +537,7 @@ function LanesSharedWithYou() {
   const status = useLaneShareGuestStore((s) => s.receivedStatus);
   const problem = useLaneShareGuestStore((s) => s.receivedProblem);
   const pendingInvitesUnavailable = useLaneShareGuestStore((s) => s.pendingInvitesUnavailable);
+  const waiting = useLaneShareGuestStore((s) => s.outgoingRequests);
   const [busy, setBusy] = React.useState<string | null>(null);
 
   React.useEffect(() => {
@@ -556,26 +573,53 @@ function LanesSharedWithYou() {
     }
   };
 
+  const withdraw = async (request: LaneShareRequestView) => {
+    setBusy(request.id);
+    try {
+      await withdrawOutgoingRequest(request.id);
+      showToast({ tone: "info", title: "Request withdrawn", report: false });
+    } catch (error) {
+      showToast({ tone: "error", title: "Couldn't withdraw the request", message: laneShareGuestProblem(error).message, report: false });
+    } finally {
+      setBusy(null);
+    }
+  };
+
   const rows = (received ?? []).filter((entry) => entry.state === "pending" || entry.state === "active" || entry.state === "expired");
   const groups = groupBy(rows);
+  // My asks the owner has not answered: kept here (and in the `/shared` rail)
+  // so an ask left with Keep working is never lost.
+  const waitingRows = waiting.length > 0 ? (
+    <div className="ade-shr-group" data-testid="sharing-with-me-waiting">
+      <GroupHead title="Waiting" count={waiting.length} label={countText(waiting.length, "request", "requests")} />
+      <ModernRows>
+        {waiting.map((request) => (
+          <WaitingRequestRow key={request.id} request={request} busy={busy === request.id} onWithdraw={() => { void withdraw(request); }} />
+        ))}
+      </ModernRows>
+    </div>
+  ) : null;
 
   let body: React.ReactNode = null;
-  if (status === "loading" && rows.length === 0) {
+  if (status === "loading" && rows.length === 0 && !waitingRows) {
     body = <p className="ade-modern-muted">Loading…</p>;
+  } else if (rows.length === 0 && waitingRows) {
+    body = <div className="ade-shr-groups">{waitingRows}</div>;
   } else if (status === "ready" && rows.length === 0) {
     body = (
       <EmptyRow
         icon={<Tray size={15} weight="duotone" />}
         title="Nothing shared with you yet"
-        hint="Lanes people share with you show up here."
+        hint="Shared lanes appear here when someone invites you."
       />
     );
   } else if (groups.length > 0) {
     body = (
       <div className="ade-shr-groups">
+        {waitingRows}
         {groups.map((group) => (
           <div key={group.key} className="ade-shr-group">
-            <GroupHead title={group.title} count={countText(group.rows.length, "lane", "lanes")} />
+            <GroupHead title={group.title} count={group.rows.length} label={countText(group.rows.length, "lane", "lanes")} />
             <ModernRows>
               {group.rows.map((entry) => (
                 <SharedWithMeRow
@@ -598,7 +642,7 @@ function LanesSharedWithYou() {
       group="Sharing"
       anchor="sharing-with-me"
       title="Lanes shared with you"
-      hint="Lanes other people shared with you. Open one to work in it."
+      hint="Open a shared lane to jump in."
     >
       <div className="ade-modern-stack" data-testid="sharing-with-me">
         {problem ? (
@@ -645,13 +689,13 @@ function SharedWithMeRow({ entry, busy, onAccept, onLeave }: {
       <div className="ade-shr-main">
         <div className="ade-shr-line">
           <span className="ade-shr-title" title={laneName}>{laneName}</span>
-          <span className="ade-shr-role">{laneSharePresetText(entry.preset)}</span>
+          <LaneShareRoleChip role={laneShareRoleOf(entry.preset)} label={laneSharePresetText(entry.preset)} />
         </div>
         <Facts
           parts={[
-            `From ${owner}`,
+            <span key="from">From <strong className="ade-shr-strong">{owner}</strong>{entry.projectLabel ? ` in ${entry.projectLabel}` : null}</span>,
             entry.state === "active" && !offline && !paused ? null : state.label,
-            entry.endsAt != null ? formatLaneShareEnd(entry.endsAt) : null,
+            entry.endsAt != null ? <Fact key="end" icon={<ClockCountdown size={11} aria-hidden />}>{formatLaneShareEnd(entry.endsAt)}</Fact> : null,
           ]}
         />
       </div>
@@ -686,30 +730,57 @@ function SharedWithMeRow({ entry, busy, onAccept, onLeave }: {
   );
 }
 
+/** One of my asks to join a lane, waiting for its owner: the owner's face, the lane, the level asked, and Withdraw. */
+function WaitingRequestRow({ request, busy, onWithdraw }: { request: LaneShareRequestView; busy: boolean; onWithdraw: () => void }) {
+  const owner = request.giverLabel?.trim() || "the owner";
+  const lane = request.laneLabel?.trim() || "Shared lane";
+  const role = laneShareRoleOf(request.wantedPreset);
+  return (
+    <div className="ade-shr-row" data-list="with-me" data-testid="sharing-with-me-waiting-row">
+      <LaneShareAvatar person={{ name: owner, seed: owner.toLowerCase() }} size={26} pending />
+      <div className="ade-shr-main">
+        <div className="ade-shr-line">
+          <span className="ade-shr-title" title={lane}>{lane}</span>
+          {role !== "custom" ? <LaneShareRoleChip role={role} label={laneShareRoleLabel(role)} /> : null}
+        </div>
+        <Facts
+          parts={[
+            <span key="wait" className="ade-shr-waiting"><Hourglass size={11} weight="bold" className="ade-ls-waiting-glyph" aria-hidden />Waiting for <strong className="ade-shr-strong">{owner}</strong>{request.projectLabel ? ` in ${request.projectLabel}` : null}</span>,
+            <span key="ago" className="ade-shr-num" title="Asked">{formatLaneShareAgo(request.createdAt, Date.now())}</span>,
+          ]}
+        />
+      </div>
+      <div className="ade-shr-end">
+        <button
+          type="button"
+          className="ade-modern-btn ade-shr-quiet"
+          data-variant="ghost"
+          data-size="sm"
+          disabled={busy}
+          onClick={onWithdraw}
+          title="Withdraw the request"
+        >
+          {busy ? "Withdrawing…" : "Withdraw"}
+        </button>
+      </div>
+    </div>
+  );
+}
+
 // ── Default access ───────────────────────────────────────────────────────
 
 /** The three roles of the share popover, as one segmented control. An older Comment default reads as Feedback. */
 function RoleSegments({ value, onChange }: { value: LaneSharePresetName | "custom"; onChange: (preset: LaneSharePresetName) => void }) {
-  const current = laneShareRoleOf(value);
   return (
-    <div className="ade-shr-seg" role="radiogroup" aria-label="Default access" data-testid="lane-share-preset">
-      {LANE_SHARE_ROLES.map((role) => {
-        const selected = current === role.role;
-        return (
-          <button
-            key={role.role}
-            type="button"
-            role="radio"
-            aria-checked={selected}
-            title={role.hint}
-            // A selected role still answers a click: it resets custom rights to the role's own.
-            onClick={() => onChange(role.preset)}
-          >
-            {role.label}
-          </button>
-        );
-      })}
-    </div>
+    <LaneShareRoleSeg
+      className="ade-shr-seg"
+      semantics="radio"
+      value={laneShareRoleOf(value)}
+      ariaLabel="Default access"
+      testId="lane-share-preset"
+      // A selected role still answers a click: it resets custom rights to the role's own.
+      onPick={(role) => onChange(laneSharePresetOf(role))}
+    />
   );
 }
 
@@ -733,15 +804,15 @@ function DefaultAccess() {
     : null;
   // The older fourth level, kept as saved until a role is picked.
   const legacy = draft?.preset === "comment"
-    ? "Starts as the older Comment level: Feedback without drafts. Pick Feedback to include them."
-    : draft?.preset === "custom" ? "Custom rights, set below. Pick a level to start from it instead." : null;
+    ? "Legacy Comment mode. Pick Feedback to include drafts."
+    : draft?.preset === "custom" ? "Custom rights configured below. Pick a role to reset." : null;
 
   return (
     <ModernSection
       group="Sharing"
       anchor="sharing-defaults"
       title="Default access"
-      hint="Where each new share starts. Saved to your account, so every computer starts the same."
+      hint="Default role for new shares."
     >
       {!draft ? <p className="ade-modern-muted">Loading…</p> : (
         <div className="ade-shr-defaults" data-testid="sharing-defaults">
@@ -897,13 +968,13 @@ function pinsForRequest(request: LaneShareGiverRequestView, topology: RequestTop
   }));
 }
 
-/** The name of a computer of the account, for a sentence. */
-function machineNameOf(machineKey: string, topology: RequestTopology): string {
+/** The name of a computer of the account, or null when unnamed. */
+function machineNameOf(machineKey: string, topology: RequestTopology): string | null {
   if (topology.thisMachineKey && sameMachineKey(machineKey, topology.thisMachineKey)) return THIS_MACHINE_NAME;
   const connection = connectionForMachine(topology.connections, machineKey);
   if (connection?.target.name) return connection.target.name;
   const named = Object.entries(topology.machineNames).find(([key]) => sameMachineKey(key, machineKey));
-  return named?.[1] ?? "Its computer";
+  return named?.[1] ?? null;
 }
 
 /**
@@ -1071,9 +1142,9 @@ function RequestsForYou() {
     const connection = connectionForMachine(topology.connections, request.machineKey);
     const reachable = name === THIS_MACHINE_NAME || connection?.state === "connected";
     const text = request.kind === "wake"
-      ? "No computer of yours is online to wake it"
-      : reachable ? `Open ${request.projectLabel ?? "its project"} on ${name === THIS_MACHINE_NAME ? "this computer" : name} to answer`
-        : `${name} is offline`;
+      ? "No computer online to wake it"
+      : reachable ? `Open ${request.projectLabel ?? "project"} on ${name === THIS_MACHINE_NAME ? "this computer" : name}`
+        : name ? `${name} offline` : "Computer offline";
     // A no needs no lane: any reachable computer of this account can send it.
     const sameMachine = listened.find((entry) => {
       if (entry.kind !== "remote") return false;
@@ -1148,7 +1219,7 @@ function RequestsForYou() {
       group="Sharing"
       anchor="sharing-requests"
       title="Requests"
-      hint="People asking to join one of your lanes, or for more access. Nothing changes until you say so."
+      hint="Approve or deny access requests."
     >
       <div className="ade-modern-stack" data-testid="sharing-requests">
         {line ? <div className="ade-shr-line-note" data-tone={line.tone ?? undefined} role={line.tone === "crit" ? "alert" : "status"}>{line.text}</div> : null}
@@ -1180,13 +1251,14 @@ function RequestItem({ request, answer, disabled, busy, onDecide }: {
   const person = laneShareRequester(request);
   const wanted = laneShareRoleOf(request.wantedPreset);
   const [role, setRole] = React.useState<LaneShareRole>(wanted === "custom" ? "feedback" : wanted);
-  const ask = request.kind === "wake" ? "Asks you to wake its computer"
+  const ask = request.kind === "wake" ? "Wake request"
     : request.kind === "upgrade" ? `Asks for ${laneShareRoleLabel(wanted)}`
-      : "Wants to join";
+      : null;
   const giving = request.kind === "join" ? role : request.kind === "upgrade" ? wanted : null;
   const approveLabel = request.kind === "wake" ? "Wake"
     : request.kind === "upgrade" ? (wanted !== "custom" ? `Give ${laneShareRoleLabel(wanted)}` : "Allow")
       : "Approve";
+  const laneLocation = `${request.laneLabel ?? "Lane"}${request.projectLabel ? ` in ${request.projectLabel}` : ""}`;
   return (
     <div className="ade-shr-row ade-shr-req" data-list="requests" data-testid="lane-share-request-row">
       <LaneShareAvatar person={person} size={28} />
@@ -1195,10 +1267,16 @@ function RequestItem({ request, answer, disabled, busy, onDecide }: {
           <span className="ade-shr-title" title={person.handle ?? person.name}>{person.name}</span>
           {person.handle ? <span className="ade-shr-handle" title={person.handle}>{person.handle}</span> : null}
         </div>
-        <Facts parts={[ask, request.laneLabel ?? "A lane", request.projectLabel, formatAgo(request.createdAt, Date.now())]} />
+        <Facts
+          parts={[
+            ask ? <span key="ask" className="ade-shr-ask">{ask}</span> : null,
+            <Fact key="lane" icon={<GitBranch size={11} weight="bold" aria-hidden />}><span title={laneLocation}>{laneLocation}</span></Fact>,
+            <span key="ago" className="ade-shr-num">{formatLaneShareAgo(request.createdAt, Date.now())}</span>,
+          ]}
+        />
         {request.note ? <q className="ade-shr-note" title={request.note}>{request.note}</q> : null}
         {giving === "collaborate" && answer.kind === "here" ? (
-          <span className="ade-shr-caution">Collaborate can send messages to this lane's agents and start chats.</span>
+          <span className="ade-shr-caution">Collaborate lets them run agent turns and start chats.</span>
         ) : null}
       </div>
       <div className="ade-shr-end ade-shr-req-actions">

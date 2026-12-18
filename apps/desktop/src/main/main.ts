@@ -2017,11 +2017,11 @@ protocol.registerSchemesAsPrivileged([
   },
 ]);
 
-// Only Stable claims `ade://` as the default handler. Beta and Alpha still
-// install the single-instance lock + `open-url` listeners (so a manual
-// `duti` binding still works), but they don't ask the OS to make them the
-// default on boot. Source builds and dev Electron launches never claim the OS
-// binding; they only listen for URLs explicitly delivered to that process.
+// Stable claims `ade://` & `daex://` only (never `-beta`, even on the Beta
+// update track). Side-by-side Beta always claims `daex-beta://` & `ade-beta://`
+// immediately, and checks asynchronously after `app.whenReady()` whether to
+// also claim `daex://` & `ade://` when Stable is absent on this machine.
+// Alpha and dev builds skip claiming as default.
 const deeplinkChannel = normalizeAdePackageChannel(process.env.ADE_PACKAGE_CHANNEL);
 const deeplinkClaimAsDefault = app.isPackaged && deeplinkChannel === null;
 
@@ -2118,6 +2118,7 @@ registerAppImageDesktopEntry({
 
 registerAdeProtocolHandler({
   claimAsDefault: deeplinkClaimAsDefault,
+  channel: app.isPackaged ? deeplinkChannel : null,
   dispatch: dispatchOrQueueAppNavigationRequest,
   // Which scheme this build claimed, and which process won the single-instance
   // lock, are facts about the computer, not about any project — and they are

@@ -42,6 +42,14 @@ let tokens: Record<string, string> = {};
 let data: ReturnType<typeof sqliteD1>;
 let env: LaneShareEnv;
 let wakes: string[] = [];
+let pendingBackground: Promise<unknown>[] = [];
+
+async function flushBackground(): Promise<void> {
+  while (pendingBackground.length > 0) {
+    const batch = pendingBackground.splice(0);
+    await Promise.all(batch);
+  }
+}
 
 function send(caller: string, method: string, url: string, body?: unknown): Promise<Response> {
   return handleLaneShareRequest(new Request(`https://directory.test${url}`, {
@@ -53,6 +61,9 @@ function send(caller: string, method: string, url: string, body?: unknown): Prom
       wakes.push(instanceId);
       data.exec("update cloud_computers set status = 'running' where instance_id = ?", instanceId);
       return "woken";
+    },
+    waitUntil: (promise) => {
+      pendingBackground.push(promise);
     },
   });
 }
@@ -73,12 +84,24 @@ const hostRead = async (): Promise<LaneShareHostResponse> =>
 beforeEach(async () => {
   clock = NOW;
   wakes = [];
+  pendingBackground = [];
   tokens = Object.fromEntries(await Promise.all(Object.keys(USERS).map(async (sub) => [sub, await mintToken({ sub })])));
   vi.spyOn(Date, "now").mockImplementation(() => clock);
   data = sqliteD1();
   const realFetch = globalThis.fetch;
   vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = String(input instanceof Request ? input.url : input);
+    if (url.startsWith("https://api.clerk.com/v1/users?")) {
+      const wanted = new URL(url).searchParams.get("email_address")?.trim().toLowerCase() ?? "";
+      const matched = Object.entries(USERS)
+        .filter(([, user]) => user.email.toLowerCase() === wanted)
+        .map(([id, user]) => ({
+          id,
+          first_name: user.name,
+          email_addresses: [{ id: "idn_0", email_address: user.email, verification: { status: "verified" } }],
+        }));
+      return new Response(JSON.stringify(matched), { status: 200 });
+    }
     if (!url.startsWith(CLERK)) return realFetch(input as RequestInfo, init);
     const id = decodeURIComponent(url.slice(CLERK.length));
     const user = USERS[id];
@@ -99,7 +122,8 @@ beforeEach(async () => {
   env = { DB: data.DB, CLERK_JWKS_URL: jwksEndpoint(), CLERK_ISSUER: ISSUER, CLERK_OAUTH_CLIENT_ID: OAUTH_CLIENT_ID, CLERK_SECRET_KEY: "sk_test" };
 });
 
-afterEach(() => {
+afterEach(async () => {
+  await flushBackground();
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
 });
@@ -332,5 +356,102 @@ describe("one person, one state per lane", () => {
     expect((await send(GIVER, "POST", `/lane-shares/${invited.grant.id}/revoke`)).status).toBe(200);
     // Different GitHub user must NOT be denied or put on 24h cooldown.
     expect((await openRequests()).map((request) => request.requesterUserId)).toEqual([KNOCKER]);
+  });
+
+  it("notifies the guest account asynchronously via waitUntil on direct invite, knock approval, and degrades silently on relay failure", async () => {
+    const pushed: Array<{ url: string; auth: string | null; body: Record<string, unknown> }> = [];
+    let failPush = false;
+    let releasePush: (() => void) | null = null;
+    let pushGate: Promise<void> | null = null;
+    const armPushGate = () => {
+      pushGate = new Promise<void>((resolve) => {
+        releasePush = resolve;
+      });
+    };
+    const openPushGate = () => {
+      const release = releasePush;
+      releasePush = null;
+      pushGate = null;
+      release?.();
+    };
+    Object.assign(env, {
+      PUSH_RELAY_URL: "https://relay.test",
+      DIRECTORY_AUTH_SECRET: "dir-secret",
+      ACTIVITY_RELAY: {
+        fetch: async (input: RequestInfo | URL, init?: RequestInit) => {
+          if (pushGate) await pushGate;
+          if (failPush) throw new Error("relay down");
+          const headers = new Headers(init?.headers);
+          pushed.push({
+            url: String(input),
+            auth: headers.get("x-ade-directory-auth"),
+            body: JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>,
+          });
+          return new Response(JSON.stringify({ ok: true, delivered: 1 }), { status: 200 });
+        },
+      },
+    });
+
+    // 1. Direct invite to an existing verified DAEX account returns without waiting on Clerk/push-relay.
+    armPushGate();
+    const directRes = await send(GIVER, "POST", "/lane-shares", {
+      receiverEmail: USERS[SECOND]!.email,
+      ...LINK_BASE,
+      preset: "watch",
+      risk: "low",
+    });
+    expect(directRes.status).toBe(201);
+    const directGrant = ((await directRes.json()) as { grant: LaneShareGiverView }).grant;
+    expect(pendingBackground).toHaveLength(1);
+    expect(pushed).toHaveLength(0);
+    openPushGate();
+    await flushBackground();
+    expect(pushed).toHaveLength(1);
+    expect(pushed[0]).toEqual({
+      url: `https://relay.test/directory/accounts/${encodeURIComponent(SECOND)}/notify`,
+      auth: "dir-secret",
+      body: {
+        title: "Gia shared Fix login",
+        body: "Open DAEX to accept the invite.",
+        deepLink: `daex://lane-share/${directGrant.id}`,
+        kind: "needs_you",
+      },
+    });
+
+    // 2. Approving a guest's knock request returns before push-relay completes.
+    const link = await makeLink("knock");
+    const joinRes = await send(KNOCKER, "POST", `/lane-shares/links/${tokenOf(link.url)}/join`, {});
+    expect(joinRes.status).toBe(201);
+    const joined = (await joinRes.json()) as Extract<LaneShareLinkJoinResponse, { outcome: "requested" }>;
+    armPushGate();
+    const approveRes = await send(GIVER, "POST", `/lane-shares/requests/${joined.request.id}/approve`, { machineKey: MACHINE });
+    expect(approveRes.status).toBe(200);
+    const approved = (await approveRes.json()) as LaneShareRequestDecision;
+    expect(pendingBackground).toHaveLength(1);
+    expect(pushed).toHaveLength(1);
+    openPushGate();
+    await flushBackground();
+    expect(pushed).toHaveLength(2);
+    expect(pushed[1]).toEqual({
+      url: `https://relay.test/directory/accounts/${encodeURIComponent(KNOCKER)}/notify`,
+      auth: "dir-secret",
+      body: {
+        title: "Gia let you into Fix login",
+        body: "Open DAEX to view the shared lane.",
+        deepLink: `daex://lane-share/${approved.grant!.id}`,
+        kind: "needs_you",
+      },
+    });
+
+    // 3. Push relay failure never breaks invite creation or leaks rejections into waitUntil.
+    failPush = true;
+    const degraded = await send(GIVER, "POST", "/lane-shares", {
+      receiverEmail: USERS[GITHUB_GUEST]!.email,
+      ...LINK_BASE,
+      preset: "watch",
+      risk: "low",
+    });
+    expect(degraded.status).toBe(201);
+    await expect(flushBackground()).resolves.toBeUndefined();
   });
 });

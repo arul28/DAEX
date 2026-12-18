@@ -37,13 +37,27 @@ export const D1_LIMITS = { limits: { column: 100 } };
 // via `deserialize()` produces an identical byte-for-byte schema and seed
 // state in ~0.1 ms instead of re-reading and executing 130+ SQL files (~350 ms).
 let migratedSnapshot: Uint8Array | null = null;
-function getMigratedSnapshot(): Uint8Array {
+let cachedMigrationSql: string[] | null = null;
+
+function readMigrationSql(): string[] {
+  if (cachedMigrationSql) return cachedMigrationSql;
+  const dir = path.join(__dirname, "../migrations");
+  cachedMigrationSql = fs
+    .readdirSync(dir)
+    .filter((name) => name.endsWith(".sql"))
+    .sort()
+    .map((file) => fs.readFileSync(path.join(dir, file), "utf8"));
+  return cachedMigrationSql;
+}
+
+function getMigratedSnapshot(): Uint8Array | null {
   if (migratedSnapshot) return migratedSnapshot;
   const template = new DatabaseSync(":memory:", D1_LIMITS);
-  const dir = path.join(__dirname, "../migrations");
-  for (const file of fs.readdirSync(dir).filter((name) => name.endsWith(".sql")).sort()) {
-    template.exec(fs.readFileSync(path.join(dir, file), "utf8"));
+  if (typeof template.serialize !== "function" || typeof template.deserialize !== "function") {
+    template.close();
+    return null;
   }
+  for (const sql of readMigrationSql()) template.exec(sql);
   migratedSnapshot = template.serialize();
   template.close();
   return migratedSnapshot;
@@ -51,7 +65,12 @@ function getMigratedSnapshot(): Uint8Array {
 
 export function openMigratedMemoryDb(): MigratedMemoryDb {
   const db = new DatabaseSync(":memory:", D1_LIMITS);
-  db.deserialize(getMigratedSnapshot());
+  const snapshot = getMigratedSnapshot();
+  if (snapshot) {
+    db.deserialize(snapshot);
+  } else {
+    for (const sql of readMigrationSql()) db.exec(sql);
+  }
   return db;
 }
 

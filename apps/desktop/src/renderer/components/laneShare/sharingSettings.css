@@ -2,8 +2,9 @@
  * Settings › Sharing. Built on the settings kit (ModernSection,
  * `.ade-modern-rows`, `.ade-modern-btn`, `.kit-dot`); only what the kit has no
  * piece for lives here. Every row of every list is the same shape: a face,
- * two lines of identity and facts on the left, its controls on the right.
- * Colours come from the kit tokens, so it reads the same in light and dark.
+ * the title and its role chip, one calm line of facts under it (spaced, with
+ * small icons, never dot-chained), its controls on the right. Colours come
+ * from the kit tokens and the role tone (laneShare.css), so light and dark match.
  */
 
 /* ── Project groups ─────────────────────────────────────────────────────── */
@@ -19,25 +20,41 @@
   font-weight: 600;
   color: var(--kit-text-2);
 }
-.ade-shr-group-count { flex: none; font-size: 11.5px; color: var(--kit-text-3); }
+.ade-shr-group-count {
+  display: inline-flex;
+  flex: none;
+  min-width: 18px;
+  height: 18px;
+  box-sizing: border-box;
+  align-items: center;
+  justify-content: center;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--color-fg) 6%, transparent);
+  font-size: 11px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  color: var(--kit-text-3);
+}
 .ade-shr-group-action { margin-left: auto; }
 
-/* ── One row: face · identity and facts · controls ──────────────────────── */
+/* ── One row: face, identity and facts, controls ────────────────────────── */
 .ade-shr-row {
   display: flex;
   align-items: center;
   gap: 12px;
   min-width: 0;
-  min-height: 52px;
-  padding: 9px 10px 9px 14px;
-  transition: background-color 100ms ease;
+  min-height: 54px;
+  padding: 10px 14px;
+  transition: background-color 140ms ease;
 }
-.ade-shr-row:hover { background: var(--kit-hover); }
+.ade-shr-row:hover { background: color-mix(in srgb, var(--color-fg) 3%, transparent); }
 .ade-modern-rows > .ade-shr-row + .ade-shr-row { border-top: 1px solid var(--kit-rule); }
+[data-theme="light"] .ade-modern-rows > .ade-shr-row + .ade-shr-row { border-top-color: color-mix(in srgb, var(--color-fg) 9%, transparent); }
 .ade-shr-row > .ade-ls-avatar { flex: none; }
 
-.ade-shr-main { display: flex; min-width: 0; flex: 1 1 auto; flex-direction: column; justify-content: center; gap: 2px; }
-.ade-shr-line { display: flex; min-width: 0; align-items: baseline; gap: 8px; }
+.ade-shr-main { display: flex; min-width: 0; flex: 1 1 auto; flex-direction: column; justify-content: center; gap: 3px; }
+.ade-shr-line { display: flex; min-width: 0; align-items: center; gap: 8px; }
 .ade-shr-title {
   min-width: 0;
   flex: 0 1 auto;
@@ -47,6 +64,7 @@
   font-size: 13px;
   font-weight: 500;
   line-height: 18px;
+  letter-spacing: -0.008em;
   color: var(--color-fg);
 }
 .ade-shr-handle {
@@ -58,38 +76,33 @@
   font-size: 12px;
   color: var(--kit-text-3);
 }
-/* The lane a person holds, or the access level of a lane shared with you: a quiet tag beside the name. */
-.ade-shr-lane,
-.ade-shr-role {
-  min-width: 0;
-  max-width: 50%;
-  flex: 0 1 auto;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  padding: 0 7px;
-  border-radius: 999px;
-  background: color-mix(in srgb, var(--color-fg) 6%, transparent);
-  font-size: 11px;
-  line-height: 18px;
-  color: var(--kit-text-2);
-}
+.ade-shr-lane { min-width: 0; overflow: hidden; text-overflow: ellipsis; color: var(--kit-text-2); }
 
-/* The second line: facts separated by a quiet dot, one line, truncated. */
+/* The second line: each fact keeps its own space and, where it helps, an icon. No dots between them. */
 .ade-shr-facts {
   display: flex;
   min-width: 0;
   align-items: center;
-  gap: 6px;
+  gap: 10px;
   overflow: hidden;
   white-space: nowrap;
   font-size: 11.5px;
   line-height: 16px;
   color: var(--kit-text-3);
 }
-.ade-shr-fact { min-width: 0; flex: 0 1 auto; overflow: hidden; text-overflow: ellipsis; }
-.ade-shr-fact:first-child { flex: none; color: var(--kit-text-2); }
-.ade-shr-sep { flex: none; opacity: 0.55; }
+.ade-shr-fact { display: inline-flex; min-width: 0; flex: 0 1 auto; align-items: center; overflow: hidden; }
+/* Keep short labels and trailing timestamps/counts intact; long lane/project labels ellipsize cleanly. */
+.ade-shr-fact:has(> .ade-shr-ask) { flex: none; }
+.ade-shr-fact:last-child:not(:first-child) { flex: none; }
+.ade-shr-fact-in { display: inline-flex; min-width: 0; max-width: 100%; align-items: center; gap: 4px; }
+.ade-shr-fact-in > svg { flex: none; opacity: 0.8; }
+.ade-shr-fact-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ade-shr-fact-in[data-tone="live"] { color: var(--kit-ok); font-weight: 500; }
+.ade-shr-live-dot { flex: none; width: 6px; height: 6px; border-radius: 999px; background: var(--kit-ok); box-shadow: 0 0 0 2px color-mix(in srgb, var(--kit-ok) 22%, transparent); }
+.ade-shr-strong { font-weight: 500; color: var(--kit-text-2); }
+.ade-shr-num { font-variant-numeric: tabular-nums; }
+.ade-shr-ask { color: var(--kit-text-2); }
+.ade-shr-waiting { display: inline-flex; min-width: 0; align-items: center; gap: 5px; overflow: hidden; text-overflow: ellipsis; }
 .ade-shr-agent { display: inline-flex; align-items: center; gap: 4px; }
 
 /* The controls: centred on the row, never wrapping under the text. */
@@ -98,24 +111,27 @@
 .ade-shr-more { color: var(--kit-text-3); }
 .ade-modern-btn.ade-shr-quiet { color: var(--kit-text-2); }
 .ade-modern-btn.ade-shr-quiet:hover:not(:disabled) { color: var(--color-fg); }
+.ade-shr-end > .ade-modern-btn { transition: transform 120ms ease, background-color 140ms ease, color 140ms ease; }
+.ade-shr-end > .ade-modern-btn:active:not(:disabled) { transform: scale(0.97); }
 
 /* A risk dot, its word beside it only from Medium up. */
 .ade-shr-risk { display: inline-flex; flex: none; align-items: center; gap: 5px; font-size: 11px; }
 .ade-shr-risk .ade-ls-risk-level { margin: 0; }
 
 /* ── Requests ───────────────────────────────────────────────────────────── */
-.ade-shr-req { min-height: 56px; padding-top: 10px; padding-bottom: 10px; }
+.ade-shr-req { min-height: 54px; padding-top: 10px; padding-bottom: 10px; }
 .ade-shr-req-actions { gap: 4px; }
 .ade-shr-req-actions > .ade-modern-btn[data-tone="primary"] { min-width: 72px; margin-left: 2px; }
 .ade-shr-note {
   display: block;
   min-width: 0;
+  max-width: 100%;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  margin-top: 2px;
+  margin-top: 4px;
   padding-left: 8px;
-  border-left: 2px solid var(--kit-rule);
+  border-left: 2px solid color-mix(in srgb, var(--color-accent) 35%, transparent);
   font-size: 12px;
   font-style: normal;
   line-height: 16px;
@@ -127,15 +143,16 @@
 .ade-shr-pill {
   display: inline-flex;
   min-width: 0;
-  max-width: 260px;
+  max-width: 220px;
   align-items: center;
   gap: 6px;
   height: 24px;
-  padding: 0 10px;
+  padding: 0 9px;
   overflow: hidden;
-  border-radius: 999px;
-  background: color-mix(in srgb, var(--color-fg) 5%, transparent);
+  border-radius: 7px;
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--color-fg) 10%, transparent);
   font-size: 11.5px;
+  white-space: nowrap;
   color: var(--kit-text-2);
 }
 .ade-shr-pill-text {
@@ -155,10 +172,11 @@
   flex: none;
   align-items: center;
   justify-content: center;
-  width: 26px;
-  height: 26px;
+  width: 28px;
+  height: 28px;
   border-radius: 999px;
   background: color-mix(in srgb, var(--color-fg) 5%, transparent);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--color-fg) 6%, transparent);
   color: var(--kit-text-3);
 }
 .ade-shr-empty-text { display: flex; min-width: 0; flex-direction: column; gap: 1px; }
@@ -168,48 +186,25 @@
 /* ── Default access ─────────────────────────────────────────────────────── */
 .ade-shr-defaults { display: flex; min-width: 0; flex-direction: column; gap: 12px; }
 .ade-shr-defaults-pick { display: flex; min-width: 0; flex-wrap: wrap; align-items: center; gap: 8px 14px; }
-.ade-shr-defaults-hint { min-width: 0; font-size: 12px; color: var(--kit-text-2); }
+.ade-shr-defaults-hint { min-width: 0; font-size: 12px; line-height: 1.45; color: var(--kit-text-2); white-space: nowrap; }
 .ade-shr-defaults-note { margin: -4px 0 0; font-size: 11.5px; line-height: 1.45; color: var(--kit-text-3); }
 .ade-shr-defaults-risk { font-size: 12px; }
 
-/* The three roles: an even segmented control, sentence case. */
-.ade-shr-seg {
-  display: inline-grid;
-  grid-auto-columns: minmax(92px, 1fr);
-  grid-auto-flow: column;
-  gap: 2px;
-  padding: 2px;
-  border: 1px solid var(--kit-panel-edge);
-  border-radius: var(--radius-md);
-  background: var(--kit-panel-bg);
-}
-.ade-shr-seg > button {
-  height: 26px;
-  padding: 0 14px;
-  border: 0;
-  border-radius: calc(var(--radius-md) - 2px);
-  background: transparent;
-  font-family: var(--font-sans);
-  font-size: 12px;
-  font-weight: 500;
-  color: var(--kit-text-2);
-  cursor: pointer;
-  transition: background-color 100ms ease, color 100ms ease, box-shadow 100ms ease;
-}
-.ade-shr-seg > button:hover { color: var(--color-fg); background: var(--kit-hover); }
-.ade-shr-seg > button[aria-checked="true"] {
-  background: var(--color-bg);
-  color: var(--color-fg);
-  box-shadow: 0 0 0 1px var(--kit-panel-edge), 0 1px 2px rgb(0 0 0 / 12%);
-}
-.ade-shr-seg > button:focus-visible { outline: 2px solid var(--color-accent); outline-offset: 1px; }
+/* The three roles: the same spring-thumb control as the Share panel. */
+.ade-ls-seg.ade-shr-seg { width: min(100%, 360px); }
+.ade-ls-seg.ade-shr-seg .ade-ls-seg-opt { height: 28px; font-size: 12.5px; }
 
 .ade-shr-save { display: flex; align-items: center; justify-content: flex-end; gap: 10px; padding-top: 2px; }
 .ade-shr-save-note { margin-right: auto; font-size: 12px; color: var(--kit-text-3); }
 .ade-shr-save-note[data-tone="crit"] { color: var(--kit-crit); }
 
-/* ── A narrow page: the controls drop under the text, aligned with it ───── */
-@container modernpage (max-width: 560px) {
+/*
+ * ── A narrow card: the controls drop under the text, aligned with it ─────
+ * Measured on the card itself, so at desktop widths Open / Leave / Withdraw
+ * stay on the row's right, level with its title; only a card under 440 px wraps.
+ */
+.ade-modern-rows:has(> .ade-shr-row) { container: shrrows / inline-size; }
+@container shrrows (max-width: 439px) {
   .ade-shr-row { flex-wrap: wrap; row-gap: 8px; }
   .ade-shr-main { flex-basis: calc(100% - 40px); }
   .ade-shr-end { width: 100%; padding-left: 38px; justify-content: flex-start; }

@@ -133,3 +133,85 @@ private let hubDebugNoStatusBlocks = ProcessInfo.processInfo.arguments.contains(
 /// glyph with its spinner, and the capsule's padding. The band's header gives
 /// 24 points to its margins (`HubPhoneLayout.header`).
 let hubStatusBandMinimumWidth: CGFloat = 180
+
+// MARK: - Sharing action pill
+
+/// A Liquid Glass pill at the top of the Hub's list, only while lane sharing
+/// needs this person: an invite to accept, or someone asking to join one of
+/// their lanes. Never for a request they sent themselves; nothing at all when
+/// quiet. "Harris invited you to Finance", "1 invite and 1 request",
+/// "2 join requests", with a breathing accent dot and a chevron. Tapping
+/// opens Settings › Sharing at its requests.
+struct HubSharingActionPill: View {
+  let onReview: () -> Void
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+  private var store: LaneShareGuestStore { .shared }
+
+  var body: some View {
+    let count = store.actionNeededCount
+    Group {
+      if count > 0 {
+        Button {
+          ADEHaptics.light()
+          onReview()
+        } label: {
+          HStack(spacing: 10) {
+            LaneSharePresenceDot(tone: .accent, size: 7)
+              .padding(.leading, 2)
+            Text(summary(count: count))
+              .font(.system(.footnote, design: .rounded).weight(.semibold))
+              .foregroundStyle(ADEColor.textPrimary)
+              .lineLimit(1)
+              .truncationMode(.middle)
+              .contentTransition(.numericText())
+            Spacer(minLength: 4)
+            Image(systemName: "chevron.right")
+              .font(.system(size: 11, weight: .bold))
+              .foregroundStyle(ADEColor.textSecondary)
+              .accessibilityHidden(true)
+          }
+          .padding(.leading, 14)
+          .padding(.trailing, 14)
+          .frame(minHeight: 42)
+          // Liquid glass alone, faintly tinted with the accent: a fill under it
+          // would paint over the glass.
+          .glassEffect(.regular.tint(ADEColor.accent.opacity(0.08)).interactive(), in: Capsule())
+          .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("\(summary(count: count)). Review in Settings › Sharing.")
+        .accessibilityIdentifier("hub-sharing-action-pill")
+        .transition(.move(edge: .top).combined(with: .opacity))
+      }
+    }
+    .animation(reduceMotion ? .easeInOut(duration: 0.15) : .spring(response: 0.38, dampingFraction: 0.82), value: count)
+  }
+
+  private func summary(count: Int) -> String {
+    let invites = store.pendingInvites
+    let requests = store.pendingIncomingRequests
+    if count == 1, let invite = invites.first {
+      return "\(invite.ownerDisplayName) invited you to \(invite.laneDisplayName)"
+    }
+    if count == 1, let request = requests.first {
+      let lane = request.laneLabel?.trimmingCharacters(in: .whitespaces)
+      switch request.kind {
+      case "wake": return "\(request.who) asks to wake \(lane ?? "a lane")"
+      case "upgrade": return "\(request.who) asks for more access"
+      default: return "\(request.who) asks to join \(lane ?? "your lane")"
+      }
+    }
+    func plural(_ count: Int, _ noun: String) -> String { "\(count) \(noun)\(count == 1 ? "" : "s")" }
+    switch (invites.count, requests.count) {
+    case (0, 0):
+      return "\(count) to review"
+    case (let invited, 0):
+      return plural(invited, "invite")
+    case (0, let asked):
+      return plural(asked, requests.allSatisfy { $0.kind == "join" } ? "join request" : "sharing request")
+    case (let invited, let asked):
+      return "\(plural(invited, "invite")) and \(plural(asked, "request"))"
+    }
+  }
+}
