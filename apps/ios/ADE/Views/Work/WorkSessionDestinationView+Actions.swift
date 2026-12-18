@@ -2593,6 +2593,7 @@ extension WorkSessionDestinationView {
   }
 
   func presentCreateLanePr() {
+    createPrErrorMessage = nil
     // Wide: in the pane, where the PR will show once it exists (desktop).
     if let duoPane {
       duoPane.open(.createPr)
@@ -2651,6 +2652,7 @@ extension WorkSessionDestinationView {
         strategy: strategy,
         sessionId: sessionId
       )
+      createPrErrorMessage = nil
       createPrPresented = false
       // In the pane: the new PR replaces the form.
       if duoPane?.tab == .createPr { duoPane?.open(.pr) }
@@ -2663,6 +2665,7 @@ extension WorkSessionDestinationView {
       await loadPrCreateCapabilitiesIfNeeded()
       return true
     } catch {
+      createPrErrorMessage = error.localizedDescription
       errorMessage = error.localizedDescription
       return false
     }

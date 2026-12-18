@@ -50,7 +50,10 @@ export function runReapedCommand(
   },
 ): Promise<ReapedCommandResult> {
   const maxBuffer = options.maxBuffer ?? 1024 * 1024;
-  if (offThreadSpawnEnabled()) {
+  // When `timeoutSignal === "SIGTERM"` (e.g. `gh auth token` v2.108+), bypass
+  // `execFileOffThread`: its Windows worker runs `taskkill /T /F` immediately
+  // on timeout, which can destroy an in-flight rotating refresh exchange.
+  if (offThreadSpawnEnabled() && options.timeoutSignal !== "SIGTERM") {
     return execFileOffThread(command, args, {
       cwd: options.cwd,
       env: options.env ?? process.env,
@@ -128,26 +131,19 @@ export function runReapedCommand(
     };
     const fail = (error: Error, graceful = false) => {
       failure ??= error;
-      if (graceful && process.platform !== "win32") {
-        // Polite SIGTERM lets commands like `gh auth token` finish an in-flight
-        // refresh exchange instead of losing a single-use refresh token. Normal
-        // exit still triggers `reap` for any leftover helpers; a late safety-net
-        // reap caps truly wedged processes past `gh`'s 2-minute exchange limit.
-        if (typeof child.pid === "number") {
+      if (graceful) {
+        // Polite SIGTERM on POSIX lets commands like `gh auth token` finish an
+        // in-flight refresh exchange instead of losing a single-use refresh
+        // token. On Windows, `child.kill()` / `taskkill /F` is untrappable
+        // `TerminateProcess`, so we let the process settle on its own up to the
+        // 130 s safety-net reap (cancelled immediately on normal exit).
+        if (process.platform !== "win32" && typeof child.pid === "number") {
           try {
             child.kill("SIGTERM");
           } catch {
             // Already exited.
           }
         }
-        if (!reaped && !hardReapTimer) {
-          hardReapTimer = setTimeout(reap, 130_000);
-          hardReapTimer.unref?.();
-        }
-        return;
-      }
-      if (graceful && process.platform === "win32") {
-        terminateProcessTree(child, "SIGTERM");
         if (!reaped && !hardReapTimer) {
           hardReapTimer = setTimeout(reap, 130_000);
           hardReapTimer.unref?.();

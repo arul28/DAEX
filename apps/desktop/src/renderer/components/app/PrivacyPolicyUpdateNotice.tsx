@@ -5,7 +5,7 @@ import { PRIVACY_CHANGES_URL } from "../../../shared/legalLinks";
 import { openExternalUrl } from "../../lib/openExternal";
 import { markPrivacyPolicyNoticeSeen, privacyPolicyNoticeSeen } from "../../lib/privacyPolicyNotice";
 import { BRAND } from "../../../shared/brand";
-import { dismissToast, READABLE_TOAST_DURATION_MS, showToast } from "./toast/toastStore";
+import { dismissToast, showToast } from "./toast/toastStore";
 
 const PRIVACY_POLICY_TOAST_ID = "privacy-policy-updated";
 
@@ -24,7 +24,7 @@ export function PrivacyPolicyUpdateNotice(): null {
       icon: <ShieldCheck size={14} weight="bold" />,
       title: "We updated our Privacy Policy",
       message: `It now lists everything ${BRAND.NAME} collects and where it goes, and adds sponsored cards on the ${BRAND.CLOUD_NAME} Free plan.`,
-      durationMs: READABLE_TOAST_DURATION_MS,
+      durationMs: 0,
       actions: [
         {
           label: "Read what changed",

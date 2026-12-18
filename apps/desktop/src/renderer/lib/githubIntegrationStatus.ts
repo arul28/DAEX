@@ -1060,6 +1060,14 @@ export function describeGithubAuthFailure(
   return null;
 }
 
+const MISSING_GITHUB_AUTH_ERROR_RE =
+  /github (?:auth|token) missing|github is not connected|github_not_connected|no github credential|sign in with `gh auth login`/i;
+
+/** True when a raw GitHub IPC/service error indicates no GitHub credential is connected. */
+export function isMissingGithubAuthError(message: string | null | undefined): boolean {
+  return Boolean(message && MISSING_GITHUB_AUTH_ERROR_RE.test(message));
+}
+
 function formatGithubRetryAt(value: string | null): string | null {
   if (!value) return null;
   const parsed = new Date(value);

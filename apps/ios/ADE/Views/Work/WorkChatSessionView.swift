@@ -1635,39 +1635,42 @@ struct WorkChatSessionView: View {
     }
   }
 
+  /// Finds the user prompt for `turnId` (or falls back to the latest non-empty
+  /// user message in the transcript) in a single reverse pass.
+  private func retryableUserMessage(turnId: String?) -> (String, [AgentChatFileRef])? {
+    let targetTurnId = normalizedWorkTurnId(turnId)
+    var latestFallback: (String, [AgentChatFileRef])?
+    for envelope in transcript.reversed() {
+      guard case .userMessage(let text, let attachments, let msgTurnId, _, _, _) = envelope.event else {
+        continue
+      }
+      guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || attachments?.isEmpty == false else {
+        continue
+      }
+      let candidate = (text, attachments ?? [])
+      if let targetTurnId, normalizedWorkTurnId(msgTurnId) == targetTurnId {
+        return candidate
+      }
+      if latestFallback == nil {
+        latestFallback = candidate
+        if targetTurnId == nil {
+          return candidate
+        }
+      }
+    }
+    return latestFallback
+  }
+
   /// True when the transcript has a user prompt we can resend from a failed
   /// turn's `Retry` pill.
   var hasRetryableUserPrompt: Bool {
-    transcript.contains { envelope in
-      guard case .userMessage(let text, let attachments, _, _, _, _) = envelope.event else { return false }
-      return !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || attachments?.isEmpty == false
-    }
+    retryableUserMessage(turnId: nil) != nil
   }
 
   /// Resends the user prompt that started `turnId` (falling back to the latest
   /// non-empty user message in the transcript), preserving its host-held files.
   func retryFailedTurn(turnId: String?, onFinished: ((Bool) -> Void)? = nil) {
-    let targetTurnId = normalizedWorkTurnId(turnId)
-    let matched: (String, [AgentChatFileRef])? = {
-      if let targetTurnId {
-        if let exact = transcript.reversed().lazy.compactMap({ envelope -> (String, [AgentChatFileRef])? in
-          guard case .userMessage(let text, let attachments, let msgTurnId, _, _, _) = envelope.event,
-                normalizedWorkTurnId(msgTurnId) == targetTurnId,
-                !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || attachments?.isEmpty == false
-          else { return nil }
-          return (text, attachments ?? [])
-        }).first {
-          return exact
-        }
-      }
-      return transcript.reversed().lazy.compactMap { envelope -> (String, [AgentChatFileRef])? in
-        guard case .userMessage(let text, let attachments, _, _, _, _) = envelope.event,
-              !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || attachments?.isEmpty == false
-        else { return nil }
-        return (text, attachments ?? [])
-      }.first
-    }()
-    guard let (text, refs) = matched else {
+    guard let (text, refs) = retryableUserMessage(turnId: turnId) else {
       onFinished?(false)
       return
     }
@@ -5138,7 +5141,7 @@ private struct WorkChatComposerDraftInput: View {
       }
 
       if showsDraftSavedHint {
-        Text("Draft saved · will send when back online")
+        Text("Draft saved locally · send once reconnected")
           .font(.caption2)
           .foregroundStyle(ADEColor.textMuted)
           .lineLimit(1)

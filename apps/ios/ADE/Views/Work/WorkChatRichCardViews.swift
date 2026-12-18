@@ -1761,6 +1761,20 @@ struct WorkTurnErrorBlockView: View, Equatable {
     }
   }
 
+  private func specificHostNextAction(summary: String) -> String? {
+    guard let raw = card.nextAction?.trimmingCharacters(in: .whitespacesAndNewlines),
+          !raw.isEmpty
+    else { return nil }
+    let lower = raw.lowercased()
+    if lower == "retry, or switch model." || lower == "retry or switch model." {
+      return nil
+    }
+    if lower == summary.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+      return nil
+    }
+    return raw
+  }
+
   private var showsActionRow: Bool {
     let hasAuthButton: Bool = {
       switch authAction {
@@ -1803,6 +1817,14 @@ struct WorkTurnErrorBlockView: View, Equatable {
         .foregroundStyle(ADEColor.textSecondary)
         .fixedSize(horizontal: false, vertical: true)
         .frame(maxWidth: .infinity, alignment: .leading)
+
+      if let nextAction = specificHostNextAction(summary: content.summary) {
+        Text(nextAction)
+          .font(.caption)
+          .foregroundStyle(ADEColor.textMuted)
+          .fixedSize(horizontal: false, vertical: true)
+          .frame(maxWidth: .infinity, alignment: .leading)
+      }
 
       if let technicalDetails = content.technicalDetails, !technicalDetails.isEmpty {
         VStack(alignment: .leading, spacing: 6) {
@@ -1875,88 +1897,77 @@ struct WorkTurnErrorBlockView: View, Equatable {
 
   @ViewBuilder
   private func actionRow(auth: WorkTurnErrorAuthAction?) -> some View {
-    WorkPillWrapLayout(spacing: 8, lineSpacing: 8, wrapsBeforeCutting: true) {
-      if let auth {
-        switch auth {
-        case .connectGitHub:
-          WorkTurnErrorConnectGitHubButton(customAction: onConnectGitHub)
-        case .signIn:
-          if let onSignIn {
-            compactPillButton(
-              title: "Sign in",
-              systemImage: "person.badge.key",
-              prominence: .accent,
-              disabled: false,
-              identifier: "Work.TurnError.SignIn",
-              action: onSignIn
-            )
+    let hasVisibleAuthButton: Bool = {
+      switch auth {
+      case .connectGitHub: return true
+      case .signIn: return onSignIn != nil
+      case nil: return false
+      }
+    }()
+    VStack(alignment: .leading, spacing: 6) {
+      WorkPillWrapLayout(spacing: 8, lineSpacing: 8, wrapsBeforeCutting: true) {
+        if let auth, hasVisibleAuthButton {
+          switch auth {
+          case .connectGitHub:
+            WorkTurnErrorConnectGitHubButton(customAction: onConnectGitHub)
+          case .signIn:
+            if let onSignIn {
+              compactPillButton(
+                title: "Sign in",
+                systemImage: "person.badge.key",
+                prominence: .accent,
+                disabled: false,
+                identifier: "Work.TurnError.SignIn",
+                action: onSignIn
+              )
+            }
           }
-        }
-        if let onRetry {
-          compactPillButton(
-            title: "Retry",
-            systemImage: "arrow.clockwise",
-            prominence: .secondary,
-            disabled: retryDisabled,
-            identifier: "Work.TurnError.Retry",
-            action: onRetry
-          )
-        }
-        if auth != .connectGitHub, let onSwitchModel {
-          compactPillButton(
-            title: "Switch model",
-            systemImage: "arrow.left.arrow.right",
-            prominence: .secondary,
-            disabled: false,
-            identifier: "Work.TurnError.SwitchModel",
-            action: onSwitchModel
-          )
-        }
-      } else if card.offersModelSwitch {
-        if let onSwitchModel {
-          compactPillButton(
-            title: "Switch model",
-            systemImage: "arrow.left.arrow.right",
-            prominence: .primary,
-            disabled: false,
-            identifier: "Work.TurnError.SwitchModel",
-            action: onSwitchModel
-          )
-        }
-        if let onRetry {
-          compactPillButton(
-            title: "Retry",
-            systemImage: "arrow.clockwise",
-            prominence: .secondary,
-            disabled: retryDisabled,
-            identifier: "Work.TurnError.Retry",
-            action: onRetry
-          )
-        }
-      } else {
-        if let onRetry {
-          compactPillButton(
-            title: "Retry",
-            systemImage: "arrow.clockwise",
-            prominence: .primary,
-            disabled: retryDisabled,
-            identifier: "Work.TurnError.Retry",
-            action: onRetry
-          )
-        }
-        if auth != .connectGitHub, let onSwitchModel {
-          compactPillButton(
-            title: "Switch model",
-            systemImage: "arrow.left.arrow.right",
-            prominence: .secondary,
-            disabled: false,
-            identifier: "Work.TurnError.SwitchModel",
-            action: onSwitchModel
-          )
+          retryPill(prominence: .secondary)
+          if auth != .connectGitHub {
+            switchModelPill(prominence: .secondary)
+          }
+        } else if card.offersModelSwitch {
+          switchModelPill(prominence: .primary)
+          retryPill(prominence: .secondary)
+        } else {
+          retryPill(prominence: .primary)
+          switchModelPill(prominence: .secondary)
         }
       }
+      .frame(maxWidth: .infinity, alignment: .leading)
+
+      if auth == .connectGitHub {
+        WorkTurnErrorGitHubFeedbackRow()
+      }
     }
-    .frame(maxWidth: .infinity, alignment: .leading)
+  }
+
+  @ViewBuilder
+  private func retryPill(prominence: PillProminence) -> some View {
+    if let onRetry {
+      compactPillButton(
+        title: "Retry",
+        systemImage: "arrow.clockwise",
+        prominence: prominence,
+        disabled: retryDisabled,
+        identifier: "Work.TurnError.Retry",
+        action: onRetry
+      )
+    }
+  }
+
+  @ViewBuilder
+  private func switchModelPill(prominence: PillProminence) -> some View {
+    if let onSwitchModel {
+      compactPillButton(
+        title: "Switch model",
+        systemImage: "arrow.left.arrow.right",
+        prominence: prominence,
+        disabled: false,
+        identifier: "Work.TurnError.SwitchModel",
+        action: onSwitchModel
+      )
+    }
   }
 
   private enum PillProminence {
@@ -2070,42 +2081,55 @@ private struct WorkTurnErrorConnectGitHubButton: View {
   }
 }
 
+/// Surfaces OAuth errors and the direct sign-in fallback below the GitHub
+/// connect pill without forcing non-GitHub error blocks to observe GitHub state.
+private struct WorkTurnErrorGitHubFeedbackRow: View {
+  @ObservedObject private var github = GitHubAccountConnection.shared
+
+  var body: some View {
+    if github.offersSignInInstead || github.problem != nil {
+      VStack(alignment: .leading, spacing: 6) {
+        GitHubSignInInsteadButton {
+          await SyncMenuSafePublisher.shared.service.refreshCloudServerInstances()
+        }
+        if let problem = github.problem {
+          Text(problem)
+            .font(.caption)
+            .foregroundStyle(ADEColor.dangerText)
+            .fixedSize(horizontal: false, vertical: true)
+        }
+      }
+    }
+  }
+}
+
 struct WorkEventCardView: View, Equatable {
   nonisolated static func == (lhs: WorkEventCardView, rhs: WorkEventCardView) -> Bool {
     lhs.card == rhs.card
       && lhs.canSwitchModel == rhs.canSwitchModel
-      && lhs.canRetry == rhs.canRetry
   }
 
   let card: WorkEventCardModel
   var onOpenFile: ((String) -> Void)? = nil
   var onOpenPr: ((Int) -> Void)? = nil
   var onCompact: (() -> Void)? = nil
-  var onRetry: (() -> Void)? = nil
   /// Opens the chat's model picker; nil where its model can't change.
   var onSwitchModel: (() -> Void)? = nil
-  var onSignIn: (() -> Void)? = nil
   let canSwitchModel: Bool
-  let canRetry: Bool
 
   init(
     card: WorkEventCardModel,
     onOpenFile: ((String) -> Void)? = nil,
     onOpenPr: ((Int) -> Void)? = nil,
     onCompact: (() -> Void)? = nil,
-    onRetry: (() -> Void)? = nil,
-    onSwitchModel: (() -> Void)? = nil,
-    onSignIn: (() -> Void)? = nil
+    onSwitchModel: (() -> Void)? = nil
   ) {
     self.card = card
     self.onOpenFile = onOpenFile
     self.onOpenPr = onOpenPr
     self.onCompact = onCompact
-    self.onRetry = onRetry
-    self.onSwitchModel = (card.kind == "error" || card.offersModelSwitch) ? onSwitchModel : nil
-    self.onSignIn = onSignIn
+    self.onSwitchModel = card.offersModelSwitch ? onSwitchModel : nil
     canSwitchModel = self.onSwitchModel != nil
-    canRetry = onRetry != nil
   }
 
   var navigationTargets: WorkNavigationTargets? {
@@ -2127,13 +2151,6 @@ struct WorkEventCardView: View, Equatable {
       statusRibbonBody
     } else if isRibbonKind(card.kind) {
       ribbonBody
-    } else if card.kind == "error" {
-      WorkTurnErrorBlockView(
-        card: card,
-        onRetry: onRetry,
-        onSwitchModel: onSwitchModel,
-        onSignIn: onSignIn
-      )
     } else {
       defaultBody
     }
@@ -6253,189 +6270,4 @@ func workAdeCardIconTone(_ icon: WorkAdeCardIcon, fallback: WorkAdeCardTone) -> 
   }
 }
 
-#if DEBUG
-/// Standalone preview harness showcasing BOTH the flush top-nav
-/// `Reconnecting…` / `Connected` pill transitions (plus matching cloud status
-/// dot) and the merged compact `WorkTurnErrorBlockView` states (collapsed raw
-/// CLI error, expanded `Details`, and GitHub auth action).
-struct WorkChatErrorAndReconnectingPreviewHarness: View {
-  @State private var liveConnectionState: WorkChatHeaderConnectionState = .reconnecting
-  @State private var hasDraft = true
 
-  private var rawCliErrorCard: WorkEventCardModel {
-    var card = WorkEventCardModel(
-      id: "preview-cli-error",
-      kind: "error",
-      title: "This turn stopped",
-      icon: "exclamationmark.triangle.fill",
-      tint: .warning,
-      timestamp: "2026-12-18T18:00:00Z",
-      turnId: "turn-1",
-      body: "Error: --permission-mode acceptEdits is only supported when the session runs on the daemon",
-      bullets: [],
-      metadata: ["configuration"],
-      technicalDetail: nil,
-      nextAction: ""
-    )
-    card.errorCategory = "configuration"
-    card.turnModelLabel = "Grok 4.5"
-    card.turnDurationLabel = "2.7s"
-    return card
-  }
-
-  private var githubAuthErrorCard: WorkEventCardModel {
-    var card = WorkEventCardModel(
-      id: "preview-github-auth-error",
-      kind: "error",
-      title: "Authentication issue",
-      icon: "lock.trianglebadge.exclamationmark",
-      tint: .danger,
-      timestamp: "2026-12-18T18:01:00Z",
-      turnId: "turn-2",
-      body: "Your GitHub token expired. Reconnect GitHub to keep pushing changes.",
-      bullets: [],
-      metadata: ["auth"],
-      technicalDetail: "HTTP 401 Bad credentials (gh auth token expired)",
-      nextAction: ""
-    )
-    card.errorCategory = "auth"
-    card.turnModelLabel = "Claude Sonnet 4.5"
-    card.turnDurationLabel = "1.4s"
-    return card
-  }
-
-  private func previewCloudBadge(state: WorkChatHeaderConnectionState) -> some View {
-    let dotColor: Color = state == .connected ? ADEColor.success : ADEColor.warning
-    return CloudLogo(size: 14)
-      .frame(width: 44, height: 44)
-      .workChatGlass(in: Circle(), interactive: true)
-      .overlay(alignment: .bottomTrailing) {
-        WorkPulsingStatusDot(
-          color: dotColor,
-          size: 7,
-          pulsing: state == .reconnecting
-        )
-        .offset(x: -7, y: -7)
-        .animation(.easeInOut(duration: 0.25), value: state)
-      }
-  }
-
-  var body: some View {
-    ScrollView {
-      VStack(alignment: .leading, spacing: 20) {
-        VStack(alignment: .leading, spacing: 8) {
-          Text("Interactive Header Transition")
-            .font(.caption.weight(.semibold))
-            .foregroundStyle(ADEColor.textMuted)
-            .padding(.horizontal, 16)
-
-          Picker("Connection", selection: $liveConnectionState) {
-            Text("Connected").tag(WorkChatHeaderConnectionState.connected)
-            Text("Reconnecting").tag(WorkChatHeaderConnectionState.reconnecting)
-            Text("Offline").tag(WorkChatHeaderConnectionState.offline)
-          }
-          .pickerStyle(.segmented)
-          .padding(.horizontal, 16)
-
-          WorkChatGlassHeader(
-            title: "Try now",
-            subtitle: Brand.cloudName,
-            connectionState: liveConnectionState,
-            onBack: {},
-            trailingControls: {
-              HStack(spacing: 8) {
-                previewCloudBadge(state: liveConnectionState)
-                WorkChatGlassCircleLabel(systemName: DuoToolTab.chatInfo.symbolName, glyphSize: 16)
-              }
-            }
-          )
-        }
-
-        VStack(alignment: .leading, spacing: 8) {
-          Text("Side-by-Side Header Comparison")
-            .font(.caption.weight(.semibold))
-            .foregroundStyle(ADEColor.textMuted)
-            .padding(.horizontal, 16)
-
-          WorkChatGlassHeader(
-            title: "Try now",
-            subtitle: Brand.cloudName,
-            connectionState: .connected,
-            onBack: {},
-            trailingControls: { previewCloudBadge(state: .connected) }
-          )
-
-          WorkChatGlassHeader(
-            title: "Try now",
-            subtitle: Brand.cloudName,
-            connectionState: .reconnecting,
-            onBack: {},
-            trailingControls: { previewCloudBadge(state: .reconnecting) }
-          )
-        }
-
-        VStack(alignment: .leading, spacing: 12) {
-          Text("Merged Turn Error Blocks")
-            .font(.caption.weight(.semibold))
-            .foregroundStyle(ADEColor.textMuted)
-
-          Text("1 · Collapsed CLI error")
-            .font(.caption2)
-            .foregroundStyle(ADEColor.textMuted)
-          WorkTurnErrorBlockView(
-            card: rawCliErrorCard,
-            detailsExpanded: false,
-            onRetry: {},
-            onSwitchModel: {}
-          )
-
-          Text("2 · Expanded details")
-            .font(.caption2)
-            .foregroundStyle(ADEColor.textMuted)
-          WorkTurnErrorBlockView(
-            card: rawCliErrorCard,
-            detailsExpanded: true,
-            onRetry: {},
-            onSwitchModel: {}
-          )
-
-          Text("3 · GitHub sign-in expired")
-            .font(.caption2)
-            .foregroundStyle(ADEColor.textMuted)
-          WorkTurnErrorBlockView(
-            card: githubAuthErrorCard,
-            detailsExpanded: false,
-            onRetry: {},
-            onSwitchModel: {},
-            onConnectGitHub: {}
-          )
-        }
-        .padding(.horizontal, 16)
-
-        VStack(alignment: .leading, spacing: 8) {
-          Toggle("Has unsent draft while reconnecting", isOn: $hasDraft)
-            .font(.caption)
-            .foregroundStyle(ADEColor.textSecondary)
-
-          if liveConnectionState != .connected && hasDraft {
-            Text("Draft saved · will send when back online")
-              .font(.caption2)
-              .foregroundStyle(ADEColor.textMuted)
-              .lineLimit(1)
-              .padding(.horizontal, 6)
-              .transition(.opacity)
-          }
-        }
-        .padding(.horizontal, 16)
-      }
-      .padding(.vertical, 16)
-    }
-    .background(ADEColor.pageBackground.ignoresSafeArea())
-  }
-}
-
-#Preview("Turn Error & Reconnecting") {
-  WorkChatErrorAndReconnectingPreviewHarness()
-    .preferredColorScheme(.dark)
-}
-#endif

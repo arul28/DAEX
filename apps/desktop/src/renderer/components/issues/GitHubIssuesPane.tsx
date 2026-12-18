@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useState } from "react";
 import { Check, CircleNotch, MagnifyingGlass, Rocket } from "@phosphor-icons/react";
 import { subscribeIssueCreated } from "../../lib/issueCreateRequests";
 import { connectGithubForCloud, openGithubSettings } from "../../lib/githubConnect";
+import { isMissingGithubAuthError } from "../../lib/githubIntegrationStatus";
 import { useGithubConnectMode } from "../../lib/githubConnectMode";
 import { relativeWhen } from "../../lib/format";
 import { LinearAssigneeAvatar } from "../app/LinearIssueBrowserRows";
@@ -41,7 +42,6 @@ const STATE_FILTERS: Array<{ value: GitHubIssueStateFilter; label: string }> = [
 ];
 
 const ANY = "";
-const MISSING_GITHUB_AUTH_RE = /github (?:auth|token) missing|github is not connected|github_not_connected|no github credential|sign in with `gh auth login`/i;
 
 function matches(issue: GitHubIssueDetail, query: string): boolean {
   if (!query) return true;
@@ -98,7 +98,7 @@ export function GitHubIssuesPane({
   const list = useGitHubIssueList(repo, state);
   const { refresh } = list;
   const githubCliOnly = useGithubConnectMode().mode === "cli_only";
-  const missingGithubAuth = Boolean(list.error && MISSING_GITHUB_AUTH_RE.test(list.error));
+  const missingGithubAuth = isMissingGithubAuthError(list.error);
   // No machine online: the list is not read, and the pane says why.
   const pin = useGitHubIssuePin();
   const noMachine = pin == null;

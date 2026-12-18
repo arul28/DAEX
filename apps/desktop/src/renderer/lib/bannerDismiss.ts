@@ -209,8 +209,7 @@ export function resetGithubReminders(repo?: string | null, projectRoot?: string 
   const normalized = repo?.toLowerCase() ?? null;
   for (const key of Object.keys(map)) {
     if (
-      key === GITHUB_ACCOUNT_REMINDER_KEY
-      || key.startsWith("github-reminder:")
+      key.startsWith("github-reminder:")
       || (normalized && key.toLowerCase() === `github-app-repo:${normalized}`)
       || key === "github-app-account"
       || (projectRoot && key === `github-cli:${projectRoot}`)

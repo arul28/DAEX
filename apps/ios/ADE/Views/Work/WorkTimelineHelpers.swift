@@ -3168,7 +3168,7 @@ func workMergeFailedTurnEndMarkersIntoErrorCards(
       // Keep the row solely for its proof/sources/tool toggles, quieted so it
       // never screams a duplicate red `Failed` under the error block.
       var quietMarker = marker
-      quietMarker.restartNotice = true
+      quietMarker.mergedIntoErrorCard = true
       let markerEntry = updated[markerIndex]
       updated[markerIndex] = WorkTimelineEntry(
         id: markerEntry.id,

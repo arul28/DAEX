@@ -135,46 +135,16 @@ struct GitHubIssueListScreen: View {
       ) {
         VStack(spacing: 10) {
           if isGitHubAuth {
-            Button {
-              Task { @MainActor in
-                await accountGitHub.connect()
-                if accountGitHub.state.isConnected {
-                  await store.start()
-                }
-              }
-            } label: {
-              HStack(spacing: 6) {
-                if accountGitHub.connecting {
-                  ProgressView().controlSize(.mini).tint(.white)
-                } else {
-                  Image("ProviderGitHub")
-                    .renderingMode(.template)
-                    .resizable()
-                    .aspectRatio(contentMode: .fit)
-                    .frame(width: 14, height: 14)
-                }
-                Text(accountGitHub.connecting ? "Connecting…" : "Connect GitHub")
-              }
+            GitHubAuthRecoveryControls(
+              onConnected: { await store.start() },
+              onRetry: { Task { await store.start() } }
+            )
+          } else {
+            Button("Retry", systemImage: "arrow.clockwise") {
+              Task { await store.start() }
             }
-            .buttonStyle(ADEKitButtonStyle(prominent: true, brand: ADEColor.accentDeep))
-            .disabled(accountGitHub.connecting)
-
-            GitHubSignInInsteadButton {
-              await store.start()
-            }
-
-            if let problem = accountGitHub.problem {
-              Text(problem)
-                .font(.caption)
-                .foregroundStyle(ADEColor.dangerText)
-                .multilineTextAlignment(.center)
-                .fixedSize(horizontal: false, vertical: true)
-            }
+            .buttonStyle(ADEKitButtonStyle(prominent: true))
           }
-          Button("Retry", systemImage: "arrow.clockwise") {
-            Task { await store.start() }
-          }
-          .buttonStyle(ADEKitButtonStyle(prominent: !isGitHubAuth))
         }
       }
       .frame(maxWidth: 520)

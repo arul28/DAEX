@@ -54,7 +54,55 @@ export function ConnectGithubPrompt({
     }
   }, [onConnected, token]);
 
-  if (!showToken && !githubCliOnly) {
+  if (githubCliOnly) {
+    return (
+      <div className="ade-project-form ade-project-connect">
+        <div>
+          <div
+            style={{
+              fontFamily: SANS_FONT,
+              fontSize: 14,
+              fontWeight: 600,
+              color: COLORS.textPrimary,
+            }}
+          >
+            Sign in with GitHub CLI
+          </div>
+          <div
+            style={{
+              fontFamily: SANS_FONT,
+              fontSize: 12,
+              color: COLORS.textMuted,
+              marginTop: 2,
+            }}
+          >
+            GitHub CLI only mode is enabled. Run <code>gh auth login</code> on this computer, then check again.
+          </div>
+        </div>
+        {statusError ? (
+          <Banner
+            layout="inline"
+            model={{
+              id: "clone-github-connect-error",
+              ...noticeKindModel("failure", { surface: "clone_github_connect" }),
+              title: statusError,
+            }}
+          />
+        ) : null}
+        <div className="ade-project-actions">
+          <button
+            type="button"
+            className="kit-btn ade-project-primary"
+            onClick={onConnected}
+          >
+            Check again
+          </button>
+        </div>
+      </div>
+    );
+  }
+
+  if (!showToken) {
     return (
       <div className="ade-project-form ade-project-connect">
         {/* The App is connected but the list still failed: no CLI detour, just retry. */}
@@ -141,25 +189,14 @@ export function ConnectGithubPrompt({
       ) : null}
 
       <div className="ade-project-actions">
-        {githubCliOnly ? (
-          <button
-            type="button"
-            className="kit-btn"
-            onClick={onConnected}
-            disabled={pending}
-          >
-            Check again
-          </button>
-        ) : (
-          <button
-            type="button"
-            className="kit-btn"
-            onClick={() => setShowToken(false)}
-            disabled={pending}
-          >
-            Back
-          </button>
-        )}
+        <button
+          type="button"
+          className="kit-btn"
+          onClick={() => setShowToken(false)}
+          disabled={pending}
+        >
+          Back
+        </button>
         <button
           type="button"
           className="kit-btn ade-project-primary"

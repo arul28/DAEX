@@ -2062,7 +2062,11 @@ A blocked account (`POST /cloud/owner/block`) is read-only: GET routes in
   persists across restarts, updates, and new sign-ins on other computers, while
   DAEX Cloud computers always use the account's GitHub sign-in. Removing a `gh`
   login or PAT from the account still stops every computer that adopted it,
-  DAEX Cloud computers included.
+  DAEX Cloud computers included. For `gh` v2.108+ expiring logins (`ghCliAuth.ts`,
+  `githubGhAccountSync.ts`), DAEX records token expiry in the vault, proactively
+  re-queries `gh auth token` before expiry even when `hosts.yml` is unchanged
+  (OS keyring refresh), never hard-kills `gh` mid-refresh, and retries once on
+  HTTP 401 across DAEX Cloud and other machines.
 - **GitHub App repository-permission diagnostics** (`directClient.ts`,
   `GitHubDirectClient.swift`, `GitHubAppRepoDiagnostics.tsx`,
   `SettingsIntegrationsPage.swift`): when the DAEX GitHub App is connected,

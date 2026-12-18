@@ -196,6 +196,8 @@ struct GitHubSignInInsteadButton: View {
 /// live PR, Issue, or Git action fails with a GitHub authentication error.
 struct GitHubAuthRecoveryControls: View {
   @ObservedObject private var connection = GitHubAccountConnection.shared
+  var forCloudLaunch: Bool = false
+  var connectAccessibilityIdentifier: String = "GitHub.AuthRecovery.Connect"
   var onConnected: (@MainActor () async -> Void)? = nil
   var onRetry: (() -> Void)? = nil
 
@@ -204,7 +206,7 @@ struct GitHubAuthRecoveryControls: View {
       HStack(spacing: 8) {
         Button {
           Task { @MainActor in
-            await connection.connect()
+            await connection.connect(forCloudLaunch: forCloudLaunch)
             if connection.state.isConnected {
               await onConnected?()
             }
@@ -225,7 +227,7 @@ struct GitHubAuthRecoveryControls: View {
         }
         .buttonStyle(ADEKitButtonStyle(prominent: true, brand: ADEColor.accentDeep))
         .disabled(connection.connecting)
-        .accessibilityIdentifier("GitHub.AuthRecovery.Connect")
+        .accessibilityIdentifier(connectAccessibilityIdentifier)
 
         if let onRetry {
           Button("Retry", action: onRetry)
@@ -234,7 +236,7 @@ struct GitHubAuthRecoveryControls: View {
         }
       }
 
-      GitHubSignInInsteadButton {
+      GitHubSignInInsteadButton(forCloudLaunch: forCloudLaunch) {
         await onConnected?()
       }
 

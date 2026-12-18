@@ -3640,6 +3640,7 @@ export async function createAdeRuntime(args: {
       getAccountUserId: () => accountAuthService.getStatus().userId,
       getAccountDirectoryBaseUrl: () => getSharedAccountDirectoryBaseUrl({ projectRoots: () => [projectRoot] }) || null,
       getAccountSetting: (scope, key) => accountSettingsStore?.get(scope, key),
+      productAnalyticsService,
       getDeviceId: readSyncDeviceId,
       onPrHotRefreshChanged: () => prPollingServiceForHotRefresh?.poke(),
       refreshDefaultBranchAfterMerge: embeddedRuntime

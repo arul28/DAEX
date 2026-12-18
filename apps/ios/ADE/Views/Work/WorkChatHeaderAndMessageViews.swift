@@ -2071,7 +2071,8 @@ struct WorkTurnEndMarkerView: View {
     // A restart notice (or a merged turn-error block when the marker stays only
     // for proof/tools toggles) already explains why the turn stopped: keep the
     // line quiet instead of repeating a second amber/red status.
-    if marker.restartNotice, (status == "interrupted" || status == "failed") { return true }
+    if marker.restartNotice, status == "interrupted" { return true }
+    if marker.mergedIntoErrorCard, status == "failed" { return true }
     return status.isEmpty || status == "completed" || status == "complete" || status == "succeeded" || status == "success"
   }
 

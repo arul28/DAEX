@@ -9,7 +9,7 @@ import {
 } from "../../../lib/bannerAnalytics";
 import { FLOATS_OVER_BROWSER_PROPS } from "../overlayState";
 import { Z_LAYERS } from "../zLayers";
-import { Banner, isDurableDismiss, type BannerModel } from "./Banner";
+import { Banner, isDurableDismiss } from "./Banner";
 import { useAppBannerAnchor } from "./appBannerAnchor";
 import { useAppBannerEntries, type AppBannerEntry } from "./appBannerStore";
 import { NOTICE_TONE_RANK } from "./noticeTones";
@@ -47,14 +47,17 @@ export function AppBannerHost(): JSX.Element | null {
   const [expanded, setExpanded] = useState(false);
   const anchor = useAppBannerAnchor();
 
-  const { docked, floating } = useMemo(() => {
+  const { docked, visible, overflow, floating } = useMemo(() => {
     const live = entries.filter(
       (entry) =>
         !(isDurableDismiss(entry.model.dismiss) &&
           dismissals.isDismissed(entry.model.dismiss.key, entry.model.dismiss.fingerprint)),
     );
+    const nextDocked = live.filter((entry) => entry.placement === "docked").sort(byPriority);
     return {
-      docked: live.filter((entry) => entry.placement === "docked").sort(byPriority),
+      docked: nextDocked,
+      visible: nextDocked.slice(0, MAX_DOCKED),
+      overflow: nextDocked.slice(MAX_DOCKED),
       floating: live
         .filter((entry) => entry.placement === "floating")
         .sort(byPriority)
@@ -63,37 +66,35 @@ export function AppBannerHost(): JSX.Element | null {
   }, [entries, dismissals]);
 
   const handleDurableDismiss = useCallback(
-    (model: BannerModel, d: { key: string; fingerprint: string }) => {
-      trackAppBannerDismissed(model);
+    (d: { key: string; fingerprint: string }) => {
       dismissals.dismiss(d.key, d.fingerprint);
     },
     [dismissals],
   );
 
-  const instrumentModel = useCallback((model: BannerModel): BannerModel => ({
-    ...model,
-    actions: model.actions?.map((action) => ({
-      ...action,
-      onClick: action.onClick
-        ? () => {
-          trackAppBannerClicked(model);
-          action.onClick?.();
+  const renderBannerEntry = (
+    entry: (typeof docked)[number],
+    layout: "docked" | "floating",
+  ) => (
+    <div
+      key={entry.id}
+      {...(layout === "floating" ? FLOATS_OVER_BROWSER_PROPS : undefined)}
+      style={layout === "floating" ? { pointerEvents: "auto", maxWidth: "100%" } : undefined}
+      onClickCapture={(event) => {
+        if ((event.target as HTMLElement | null)?.closest?.("a[href]")) {
+          trackAppBannerClicked(entry.model);
         }
-        : undefined,
-    })),
-    dismiss: model.dismiss && "onDismiss" in model.dismiss
-      ? {
-        ...model.dismiss,
-        onDismiss: () => {
-          trackAppBannerDismissed(model);
-          if (model.dismiss && "onDismiss" in model.dismiss) model.dismiss.onDismiss();
-        },
-      }
-      : model.dismiss,
-  }), []);
-
-  const visible = docked.slice(0, MAX_DOCKED);
-  const overflow = docked.slice(MAX_DOCKED);
+      }}
+    >
+      <Banner
+        model={entry.model}
+        layout={layout}
+        onDurableDismiss={handleDurableDismiss}
+        onActionClick={() => trackAppBannerClicked(entry.model)}
+        onDismissed={() => trackAppBannerDismissed(entry.model)}
+      />
+    </div>
+  );
 
   useEffect(() => {
     for (const entry of [...visible, ...(expanded ? overflow : []), ...floating]) {
@@ -114,22 +115,7 @@ export function AppBannerHost(): JSX.Element | null {
           data-testid="app-banner-dock"
           style={{ display: "flex", flexDirection: "column", gap: 6, flexShrink: 0, margin: "6px 8px 0" }}
         >
-          {visible.map((entry) => (
-            <div
-              key={entry.id}
-              onClickCapture={(event) => {
-                if ((event.target as HTMLElement | null)?.closest?.("a[href]")) {
-                  trackAppBannerClicked(entry.model);
-                }
-              }}
-            >
-              <Banner
-                model={instrumentModel(entry.model)}
-                layout="docked"
-                onDurableDismiss={(d) => handleDurableDismiss(entry.model, d)}
-              />
-            </div>
-          ))}
+          {visible.map((entry) => renderBannerEntry(entry, "docked"))}
           {overflow.length > 0 ? (
             <>
               <button
@@ -161,24 +147,7 @@ export function AppBannerHost(): JSX.Element | null {
                 />
                 {expanded ? "Show fewer" : `${overflow.length} more notice${overflow.length === 1 ? "" : "s"}`}
               </button>
-              {expanded
-                ? overflow.map((entry) => (
-                    <div
-                      key={entry.id}
-                      onClickCapture={(event) => {
-                        if ((event.target as HTMLElement | null)?.closest?.("a[href]")) {
-                          trackAppBannerClicked(entry.model);
-                        }
-                      }}
-                    >
-                      <Banner
-                        model={instrumentModel(entry.model)}
-                        layout="docked"
-                        onDurableDismiss={(d) => handleDurableDismiss(entry.model, d)}
-                      />
-                    </div>
-                  ))
-                : null}
+              {expanded ? overflow.map((entry) => renderBannerEntry(entry, "docked")) : null}
             </>
           ) : null}
         </div>
@@ -202,24 +171,7 @@ export function AppBannerHost(): JSX.Element | null {
             pointerEvents: "none",
           }}
         >
-          {floating.map((entry) => (
-            <div
-              key={entry.id}
-              {...FLOATS_OVER_BROWSER_PROPS}
-              style={{ pointerEvents: "auto", maxWidth: "100%" }}
-              onClickCapture={(event) => {
-                if ((event.target as HTMLElement | null)?.closest?.("a[href]")) {
-                  trackAppBannerClicked(entry.model);
-                }
-              }}
-            >
-              <Banner
-                model={instrumentModel(entry.model)}
-                layout="floating"
-                onDurableDismiss={(d) => handleDurableDismiss(entry.model, d)}
-              />
-            </div>
-          ))}
+          {floating.map((entry) => renderBannerEntry(entry, "floating"))}
         </div>
       ) : null}
     </div>

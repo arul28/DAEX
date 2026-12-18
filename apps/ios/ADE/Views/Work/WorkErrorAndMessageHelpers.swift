@@ -154,7 +154,9 @@ func workFriendlyTurnErrorContent(
   let lower = trimmedBody.lowercased()
   let normalizedCategory = category.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
   let summary: String
-  if lower.contains("github") || lower.contains("gh auth") || lower.contains("gh_token") {
+  if normalizedCategory != "network"
+    && normalizedCategory != "rate_limit"
+    && isGitHubAuthErrorMessage(trimmedBody) {
     summary = "Your GitHub connection needs to be refreshed."
   } else if lower.contains("permission-mode") || lower.contains("runs on the daemon") {
     summary = "This permission mode isn't supported on this runtime."
@@ -210,35 +212,18 @@ func workTurnErrorAuthAction(
     return nil
   }
   let normalizedCategory = category.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-  let combined = [title, body, technicalDetail ?? ""]
-    .joined(separator: " ")
-    .lowercased()
-  let mentionsGitHub = combined.contains("github")
-    || combined.contains("gh auth")
-    || combined.contains("gh_token")
-    || combined.contains("gh cli")
-  let mentionsAuthProblem = normalizedCategory == "auth"
-    || combined.contains("auth")
-    || combined.contains("sign in")
-    || combined.contains("signed out")
-    || combined.contains("not signed in")
-    || combined.contains("connect")
-    || combined.contains("expired")
-    || combined.contains("token")
-    || combined.contains("401")
-    || combined.contains("403")
-    || combined.contains("credential")
-    || combined.contains("login")
-  if mentionsGitHub && mentionsAuthProblem {
+  let combined = [title, body, technicalDetail ?? ""].joined(separator: " ")
+  let lower = combined.lowercased()
+  if normalizedCategory != "network", normalizedCategory != "rate_limit", isGitHubAuthErrorMessage(combined) {
     return .connectGitHub
   }
   if normalizedCategory == "auth"
     || title.lowercased().contains("authentication")
-    || combined.contains("unauthorized")
-    || combined.contains("not authenticated")
-    || combined.contains("session expired")
-    || combined.contains("sign in again")
-    || combined.contains("login required") {
+    || lower.contains("unauthorized")
+    || lower.contains("not authenticated")
+    || lower.contains("session expired")
+    || lower.contains("sign in again")
+    || lower.contains("login required") {
     return .signIn
   }
   return nil

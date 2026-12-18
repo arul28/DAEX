@@ -1915,6 +1915,9 @@ struct WorkTurnEndMarker: Hashable {
   /// stopped: the line goes quiet (desktop `DoneFooter`'s `failureShown`).
   /// Set by presentation.
   var restartNotice: Bool = false
+  /// The failed turn's status was merged into the adjacent `WorkTurnErrorBlockView`,
+  /// so this row stays quiet (only carrying proof/source/tool toggles).
+  var mergedIntoErrorCard: Bool = false
 }
 
 struct WorkBackgroundJobModel: Identifiable, Hashable {

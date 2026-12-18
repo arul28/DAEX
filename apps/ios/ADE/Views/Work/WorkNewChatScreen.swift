@@ -1169,11 +1169,11 @@ struct WorkNewChatScreen: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.horizontal, 14)
             .adeInspectable("Work.NewChat.CloudFootnote")
-          if let account = cloudStore.account,
-             !(cloudStore.access.map { $0.readOnly || !$0.enabled } ?? false),
-             account.needsGitHubForFreeCredits,
-             cloudStore.startRefusal(cloudPick.startSize) != nil {
-            CloudConnectGitHubInlineButton()
+          if cloudStore.isBlockedByFreeCreditsGitHubHold(cloudPick.startSize) {
+            GitHubAuthRecoveryControls(
+              forCloudLaunch: true,
+              connectAccessibilityIdentifier: "Cloud.ConnectGitHub"
+            )
               .frame(maxWidth: .infinity, alignment: .leading)
               .padding(.horizontal, 14)
           } else if let account = cloudStore.account, cloudAdsLetSmallRun(account, size: cloudPick.startSize) {
@@ -1765,12 +1765,7 @@ struct WorkNewChatScreen: View {
           options: machineOptions,
           selected: selectedMachineOption,
           onSelect: selectMachine,
-          computer: cloudPick.choice,
-          onConnectGitHub: {
-            Task { @MainActor in
-              await GitHubAccountConnection.shared.connect(forCloudLaunch: true)
-            }
-          }
+          computer: cloudPick.choice
         )
         .disabled(busy)
         if remoteLanesLoading {

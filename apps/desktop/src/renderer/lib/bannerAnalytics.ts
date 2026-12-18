@@ -48,6 +48,35 @@ export function sanitizeAppBannerTone(tone: string | null | undefined): AppBanne
     : "neutral";
 }
 
+const BANNER_ACTION_CONFIG: Record<
+  AppBannerAnalyticsAction,
+  {
+    action: "banner_shown" | "banner_clicked" | "banner_dismissed";
+    outcome: "shown" | "completed" | "dismissed";
+    mode: "automatic" | "manual";
+    minimumIntervalMs: number;
+  }
+> = {
+  shown: {
+    action: "banner_shown",
+    outcome: "shown",
+    mode: "automatic",
+    minimumIntervalMs: BANNER_SHOWN_DEDUPE_INTERVAL_MS,
+  },
+  clicked: {
+    action: "banner_clicked",
+    outcome: "completed",
+    mode: "manual",
+    minimumIntervalMs: BANNER_INTERACTION_DEDUPE_INTERVAL_MS,
+  },
+  dismissed: {
+    action: "banner_dismissed",
+    outcome: "dismissed",
+    mode: "manual",
+    minimumIntervalMs: BANNER_INTERACTION_DEDUPE_INTERVAL_MS,
+  },
+};
+
 function captureBannerEvent(
   banner: AppBannerAnalyticsInput,
   bannerAction: AppBannerAnalyticsAction,
@@ -64,23 +93,7 @@ function captureBannerEvent(
     shownBannerIds.add(bannerId);
   }
 
-  const action =
-    bannerAction === "shown"
-      ? "banner_shown"
-      : bannerAction === "clicked"
-        ? "banner_clicked"
-        : "banner_dismissed";
-  const outcome =
-    bannerAction === "shown"
-      ? "shown"
-      : bannerAction === "clicked"
-        ? "completed"
-        : "dismissed";
-  const mode = bannerAction === "shown" ? "automatic" : "manual";
-  const minimumIntervalMs =
-    bannerAction === "shown"
-      ? BANNER_SHOWN_DEDUPE_INTERVAL_MS
-      : BANNER_INTERACTION_DEDUPE_INTERVAL_MS;
+  const { action, outcome, mode, minimumIntervalMs } = BANNER_ACTION_CONFIG[bannerAction];
 
   try {
     const result = capture({

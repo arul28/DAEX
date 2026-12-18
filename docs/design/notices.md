@@ -54,7 +54,7 @@ open flag, so the dialog comes back as it was left.
 import { APP_BANNER_PRIORITY, Banner, useAppBanner } from "../ui/notice";
 
 // App-wide: register from wherever the state lives. The host decides order,
-// cap (2 docked + "N more"), placement, and dismissal.
+// cap (1 docked + "N more"), placement, and dismissal.
 useAppBanner(
   relayDown && {
     id: "relay-down",

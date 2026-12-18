@@ -1,4 +1,13 @@
+import path from "node:path";
 import { readGhHostsGithubCom } from "../providerLogins/providerLoginGhCli";
+import {
+  getPathEnvValue,
+  mergePathEntries,
+  resolveExecutableFromKnownLocations,
+  setPathEnvValue,
+} from "../ai/cliExecutableResolver";
+import { runReapedCommand, type ReapedCommandResult } from "../shared/runReapedCommand";
+import { githubCliLoginEnv } from "./githubConnectMode";
 
 /**
  * Maximum time DAEX waits for `gh auth token --hostname github.com`.
@@ -32,7 +41,6 @@ export type GhAuthTokenMetadata = {
 const GH_EXPIRY_TIMESTAMP_PATTERN =
   /This token will expire on\s+(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2}))/i;
 const GH_EXPIRING_FALLBACK_PATTERN = /This token will expire\b/i;
-const GH_REFRESH_EXPIRED_PATTERN = /the token for [^\n]+ has expired/i;
 
 /**
  * Parses `gh auth token`'s stderr notice (added in `gh` v2.108.0) to tell
@@ -57,11 +65,6 @@ export function parseGhAuthTokenMetadata(stderr: string | null | undefined): GhA
     return { expiring: true, expiresAt: null, expiresAtMs: null };
   }
   return { expiring: false, expiresAt: null, expiresAtMs: null };
-}
-
-/** True when `gh auth token` explicitly reported that the stored login expired. */
-export function isGhRefreshExpiredError(stderr: string | null | undefined): boolean {
-  return Boolean(stderr && GH_REFRESH_EXPIRED_PATTERN.test(stderr));
 }
 
 /**
@@ -97,17 +100,64 @@ export function parseGhHostsFileToken(raw: string): string | null {
   return active.token ?? fallbackToken;
 }
 
-/** True when `hosts.yml` stores an insecure-storage refreshable token for `github.com`. */
-export function ghHostsHasRefreshableToken(raw: string): boolean {
-  let inGithubHost = false;
-  for (const line of raw.split(/\r?\n/)) {
-    if (/^\S/.test(line)) {
-      inGithubHost = /^["']?github\.com["']?\s*:/.test(line.trim());
-      continue;
-    }
-    if (inGithubHost && /^\s+refreshable_oauth_token\s*:/.test(line)) {
-      return true;
-    }
+export type GhAuthTokenCommandOutcome = {
+  executable: string;
+  token: string;
+  meta: GhAuthTokenMetadata;
+  result: ReapedCommandResult;
+};
+
+/**
+ * Runs `gh auth token --hostname github.com` with `GH_AUTH_TOKEN_TIMEOUT_MS`
+ * and polite `SIGTERM` timeout handling, using the Windows-safe PATH helper.
+ */
+export async function runGhAuthTokenCommand(options: {
+  resolvedPath?: string | null;
+  maxBuffer?: number;
+} = {}): Promise<GhAuthTokenCommandOutcome> {
+  const resolvedPath = options.resolvedPath !== undefined
+    ? options.resolvedPath
+    : resolveExecutableFromKnownLocations("gh")?.path ?? null;
+  const executable = resolvedPath ?? "gh";
+  const env = { ...githubCliLoginEnv() };
+  if (resolvedPath) {
+    setPathEnvValue(env, mergePathEntries(getPathEnvValue(process.env), path.dirname(resolvedPath)));
   }
-  return false;
+  const result = await runReapedCommand(executable, ["auth", "token", "--hostname", "github.com"], {
+    timeoutMs: GH_AUTH_TOKEN_TIMEOUT_MS,
+    timeoutSignal: "SIGTERM",
+    maxBuffer: options.maxBuffer ?? 256 * 1024,
+    env,
+  });
+  const token = !result.error && result.exitCode === 0 ? result.stdout.trim() : "";
+  const meta = token.length > 0 ? parseGhAuthTokenMetadata(result.stderr) : { expiring: false, expiresAt: null, expiresAtMs: null };
+  return { executable, token, meta, result };
+}
+
+/**
+ * Resolves a one-time replacement token for refreshable credential sources
+ * (`account_app`, `gh`, `account_gh`) after an HTTP 401 refusal.
+ */
+export async function resolve401TokenReplacement(args: {
+  source: string;
+  rejectedToken: string;
+  retriedOn401: Set<string>;
+  onAccountAppRejected: (token: string) => Promise<string | null>;
+  onGhRejected: () => Promise<string | null>;
+  onAccountGhRejected: (token: string) => Promise<string | null>;
+}): Promise<string | null> {
+  const { source, rejectedToken, retriedOn401 } = args;
+  if (retriedOn401.has(source)) return null;
+  let replacement: string | null = null;
+  if (source === "account_app") {
+    retriedOn401.add("account_app");
+    replacement = await args.onAccountAppRejected(rejectedToken);
+  } else if (source === "gh") {
+    retriedOn401.add("gh");
+    replacement = await args.onGhRejected();
+  } else if (source === "account_gh") {
+    retriedOn401.add("account_gh");
+    replacement = await args.onAccountGhRejected(rejectedToken);
+  }
+  return replacement && replacement !== rejectedToken ? replacement : null;
 }

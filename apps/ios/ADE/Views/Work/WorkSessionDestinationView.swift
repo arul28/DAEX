@@ -648,6 +648,7 @@ struct WorkSessionDestinationView: View {
   @State var lastResolvedPrLaneId: String?
   @State var prCreateCapabilities: PrCreateCapabilities?
   @State var createPrPresented = false
+  @State var createPrErrorMessage: String?
   @State var createPrAfterDetailsDismiss = false
   @State var prDetailsPresented = false
   @State var prDetailsSnapshot: PullRequestSnapshot?
@@ -894,25 +895,23 @@ struct WorkSessionDestinationView: View {
     if workChatPreviewForcesReconnecting {
       return .reconnecting
     }
-    let isCloudChat = !personalChat && sessionCloudLaneState != nil
+    let isCloudChat = syncService.chatSendsThroughCloudAccount(sessionId: sessionId)
+      || sessionCloudLaneState != nil
     if isCloudChat {
       if syncService.cloudServerLastReadFailed {
         return .offline
       }
-      if sessionCloudLaneState != .awake {
+      if sessionCloudLaneState != nil && sessionCloudLaneState != .awake {
         return .connected
       }
     }
     switch syncService.connectionHealth.transport {
     case .connecting:
-      return .reconnecting
+      return hostReachable ? .connected : .reconnecting
     case .disconnected, .unreachable:
       return hostReachable ? .connected : .offline
     case .connected:
-      if !hostReachable && !isCloudChat {
-        return .reconnecting
-      }
-      return .connected
+      return hostReachable ? .connected : .reconnecting
     }
   }
 
@@ -2371,11 +2370,14 @@ struct WorkSessionDestinationView: View {
       lanes: lanes,
       createCapabilities: prCreateCapabilities,
       initialLaneId: laneId.isEmpty ? nil : laneId,
+      externalErrorMessage: createPrErrorMessage,
       onCreateSingle: handleChatCreateSinglePr
     )
     wizard.embedded = embedded
     return wizard
       .environmentObject(syncService)
+      .onAppear { createPrErrorMessage = nil }
+      .onDisappear { createPrErrorMessage = nil }
       .task { await loadPrCreateCapabilitiesIfNeeded() }
   }
 

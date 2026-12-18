@@ -428,7 +428,10 @@ struct HubInlineComposer: View {
             .fixedSize(horizontal: false, vertical: true)
             .frame(maxWidth: .infinity, alignment: .leading)
           if cloudStartRefusal != nil, isCloudGitHubHoldActive {
-            CloudConnectGitHubInlineButton {
+            GitHubAuthRecoveryControls(
+              forCloudLaunch: true,
+              connectAccessibilityIdentifier: "Cloud.ConnectGitHub"
+            ) {
               errorMessage = nil
               errorIsGitHubHold = false
             }
@@ -449,7 +452,10 @@ struct HubInlineComposer: View {
               .frame(maxWidth: .infinity, alignment: .leading)
           }
           if errorIsGitHubHold || isCloudGitHubHoldActive {
-            CloudConnectGitHubInlineButton {
+            GitHubAuthRecoveryControls(
+              forCloudLaunch: true,
+              connectAccessibilityIdentifier: "Cloud.ConnectGitHub"
+            ) {
               self.errorMessage = nil
               self.errorIsGitHubHold = false
             }
@@ -1291,6 +1297,7 @@ struct HubInlineComposer: View {
     let laneId = selectedLaneId
     busy = true
     errorMessage = nil
+    errorIsGitHubHold = false
     onMachineSwitch(true)
     defer { onMachineSwitch(false) }
     let switched = await syncService.switchFocusKeepingPrevious(toMachineKey: key, wakeReason: .userMessage)
@@ -1422,9 +1429,7 @@ struct HubInlineComposer: View {
 
   /// True when DAEX Cloud is selected and blocked by the free-credits GitHub hold.
   var isCloudGitHubHoldActive: Bool {
-    guard pickedAccountCloud, let account = cloudStore.account else { return false }
-    let isAccountBlocked = cloudStore.access.map { $0.readOnly || !$0.enabled } ?? false
-    return !isAccountBlocked && account.needsGitHubForFreeCredits && cloudStore.startRefusal(cloudPick.startSize) != nil
+    pickedAccountCloud && cloudStore.isBlockedByFreeCreditsGitHubHold(cloudPick.startSize)
   }
 
   /// A new DAEX Cloud lane: the computer joins the destination pill once OS/size choices are shown.

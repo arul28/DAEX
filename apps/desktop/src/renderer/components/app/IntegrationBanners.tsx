@@ -535,6 +535,8 @@ export function IntegrationBanners({
       const account = effectiveAccountState;
       const repo = deriveGithubRepoConnectionState(appInstall, account);
       const block = deriveGithubRealtimeBlock(account, repo);
+      const isActionableRepoIssue =
+        block?.kind === "repo" && (block.repo === "webhook_off" || block.repo === "access_pending");
       if (block?.kind === "account" && (block.account === "needs_reauth" || !suppressOptionalAppSetup)) {
         const copy = githubAccountIssueCopy(block.account);
         list.push({
@@ -553,7 +555,7 @@ export function IntegrationBanners({
           // Repository setup snoozes and credential alarms are separated below.
           dismiss: { key: "github-app-account", fingerprint: block.account },
         });
-      } else if (block?.kind === "repo" && !suppressOptionalAppSetup) {
+      } else if (block?.kind === "repo" && (isActionableRepoIssue || !suppressOptionalAppSetup)) {
         const repoLabel = appInstall?.repo ? `${appInstall.repo.owner}/${appInstall.repo.name}` : null;
         const copy = githubRepoIssueCopy(block.repo, repoLabel);
         const actions: NoticeAction[] = [];

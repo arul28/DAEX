@@ -795,7 +795,7 @@ extension WorkChatSessionView {
         retryDisabled: !canSend || isStreamingTurn || sending,
         onRetry: hasRetryableUserPrompt ? { retryFailedTurn(turnId: card.turnId) } : nil,
         onSwitchModel: openModelPicker,
-        onSignIn: { accountSignInSheetPresented = true }
+        onSignIn: AccountService.shared.isSignedIn ? nil : { accountSignInSheetPresented = true }
       )
       .equatable()
     } else {
@@ -810,9 +810,7 @@ extension WorkChatSessionView {
             errorMessage = "Couldn’t start compacting. Try again."
           }
         } },
-        onRetry: hasRetryableUserPrompt ? { retryFailedTurn(turnId: card.turnId) } : nil,
-        onSwitchModel: openModelPicker,
-        onSignIn: { accountSignInSheetPresented = true }
+        onSwitchModel: openModelPicker
       )
       .equatable()
     }

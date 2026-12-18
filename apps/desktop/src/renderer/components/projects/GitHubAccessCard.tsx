@@ -27,7 +27,6 @@ export type GithubAccessCardState =
   | "not_connected"
   | "cli_only"
   | "app_not_installed"
-  | "org_approval_pending"
   | "repo_not_selected"
   | "needs_approval"
   | "sso"
@@ -36,7 +35,6 @@ export type GithubAccessCardState =
 
 const ORG_APP_BLOCKED_STATES = new Set<GithubAccessCardState>([
   "app_not_installed",
-  "org_approval_pending",
   "needs_approval",
   "repo_not_selected",
 ]);
@@ -90,7 +88,6 @@ export function githubAccessCardCopy(input: {
         primary: { label: "Select repo on GitHub", external: true },
       };
     case "needs_approval":
-    case "org_approval_pending":
       return {
         title: owner ? `Request sent to ${owner}` : "Request sent",
         description: `Its owners need to approve ${GITHUB_APP_DISPLAY_NAME}. This updates once they do.`,
@@ -256,7 +253,7 @@ export function GitHubAccessCard({
           Use gh CLI · Paste a token
         </button>
       ) : null}
-      {state === "needs_approval" || state === "org_approval_pending" ? (
+      {state === "needs_approval" ? (
         <button
           type="button"
           className="kit-btn"
@@ -324,7 +321,7 @@ export function GitHubAccessCard({
         {(description ?? copy.description) ? (
           <div className="mt-0.5 text-[12px] leading-snug text-muted-fg">{description ?? copy.description}</div>
         ) : null}
-        {primary || state === "needs_approval" || state === "org_approval_pending" || (state === "not_connected" && onUseCli) || showCliEscapeHatch || onDismiss ? (
+        {primary || state === "needs_approval" || (state === "not_connected" && onUseCli) || showCliEscapeHatch || onDismiss ? (
           <div className="mt-3 flex flex-wrap items-center gap-3">
             {primary}
             {secondary}

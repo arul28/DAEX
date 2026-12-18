@@ -5,7 +5,7 @@ import { createRepeatedFailureGate } from "../logging/repeatedFailure";
 import { appGrantAllowsCapability, diagnoseGitTransportMissingReason, gateAppCandidates } from "../../../shared/github/githubAppGrant";
 import { createGithubAccountAppCredential } from "./githubAccountAppCredential";
 import { resolveMachineAdeDir } from "../../../../../ade-cli/src/services/projects/machineLayout";
-import { GITHUB_AUTH_MISSING_MESSAGE, GITHUB_CLI_SIGN_IN_REQUIRED, GITHUB_NOT_CONNECTED_MESSAGE, githubCliCredentialInventory, githubCliLoginEnv, githubCliOnlyFromCache } from "./githubConnectMode";
+import { GITHUB_AUTH_MISSING_MESSAGE, GITHUB_CLI_SIGN_IN_REQUIRED, GITHUB_NOT_CONNECTED_MESSAGE, githubCliCredentialInventory, githubCliOnlyFromCache } from "./githubConnectMode";
 import { createGithubSessionEnv, readOwnEnvironmentGithubToken } from "./githubSessionEnv";
 import { peekGithubRepoOwnerFromGitConfig, readOriginUrlFromGitConfig } from "./gitConfigOrigin";
 import type { GitHubIssueLike, GitHubIssuePatch } from "../../../shared/laneGitHubIssue";
@@ -65,12 +65,7 @@ import {
 } from "../../../shared/githubApiPath";
 import { codedError } from "../../../shared/codedError";
 import { githubConditionalRequestKey, sharedGithubConditionalRequestCache } from "./githubConditionalRequestStore";
-import {
-  getPathEnvValue,
-  mergePathEntries,
-  resolveExecutableFromKnownLocations,
-  setPathEnvValue,
-} from "../ai/cliExecutableResolver";
+import { resolveExecutableFromKnownLocations } from "../ai/cliExecutableResolver";
 import { fetchAppInstallationStatusForRepo, type GitHubRelaySecretReader } from "./githubRelayConfig";
 import { createGitHubAppUserAuthService } from "./githubAppUserAuthService";
 import {
@@ -136,7 +131,7 @@ import {
 } from "./githubCredentialHealth";
 
 import { nowIso, asString } from "../shared/utils";
-import { runReapedCommand, runReapedCommandStdout } from "../shared/runReapedCommand";
+import { runReapedCommandStdout } from "../shared/runReapedCommand";
 import { createFailureBackoff, type FailureBackoff } from "../../../shared/failureBackoff";
 import {
   GITHUB_REST_ISSUE_PR_LIST_MAX_PAGES,
@@ -148,10 +143,9 @@ import type { AccountVaultBridge } from "../account/accountVaultBridge";
 import { createGithubPatAccountSync } from "./githubPatAccountSync";
 import { createGithubGhAccountSync, readGithubAccountCredentialState } from "./githubGhAccountSync";
 import {
-  GH_AUTH_TOKEN_TIMEOUT_MS,
-  isGhRefreshExpiredError,
-  parseGhAuthTokenMetadata,
   parseGhHostsFileToken,
+  resolve401TokenReplacement,
+  runGhAuthTokenCommand,
 } from "./ghCliAuth";
 import { reportGithubAuthMethodSnapshot, type GithubAuthTelemetryCapture } from "../analytics/githubAuthTelemetry";
 import { BRAND } from "../../../shared/brand";
@@ -380,21 +374,15 @@ async function readGitHubCliAuthToken(): Promise<GitHubCliAuthResult> {
   }
 
   // Reaped: when the keychain hangs, gh exits after ~3 s and its `security`
-  // helper is reaped on exit. On timeout, send SIGTERM (never SIGKILL) after
-  // GH_AUTH_TOKEN_TIMEOUT_MS so `gh` v2.108+ is never killed mid-refresh.
+  // helper is reaped on exit. On timeout, polite SIGTERM after
+  // GH_AUTH_TOKEN_TIMEOUT_MS ensures `gh` v2.108+ is never killed mid-refresh.
   // Always github.com: without --hostname, gh picks GH_HOST, so a person
   // signed in to a GitHub Enterprise host would hand ADE that host's token.
-  const ghEnv = { ...githubCliLoginEnv() };
-  setPathEnvValue(ghEnv, mergePathEntries(getPathEnvValue(process.env), path.dirname(resolved.path)));
-  const result = await runReapedCommand(resolved.path, ["auth", "token", "--hostname", "github.com"], {
-    timeoutMs: GH_AUTH_TOKEN_TIMEOUT_MS,
-    timeoutSignal: "SIGTERM",
+  const { token, meta, result } = await runGhAuthTokenCommand({
+    resolvedPath: resolved.path,
     maxBuffer: 256 * 1024,
-    env: ghEnv,
   });
-  const token = !result.error && result.exitCode === 0 ? result.stdout.trim() : "";
   if (token.length > 0) {
-    const meta = parseGhAuthTokenMetadata(result.stderr);
     return {
       token,
       ghCliPath: resolved.path,
@@ -402,13 +390,6 @@ async function readGitHubCliAuthToken(): Promise<GitHubCliAuthResult> {
       expiring: meta.expiring,
       tokenExpiresAt: meta.expiresAt,
     };
-  }
-  const spawnFailed = Boolean(result.error && !result.timedOut && result.exitCode === null);
-  if (spawnFailed && !isGhRefreshExpiredError(result.stderr)) {
-    const fallbackHostsToken = readGhHostsFileToken();
-    if (fallbackHostsToken) {
-      return { token: fallbackHostsToken, ghCliPath: resolved.path, ghAuthError: null };
-    }
   }
   return {
     token: null,
@@ -1918,28 +1899,23 @@ export function createGithubService({
         }
         // account_app / gh / account_gh: GitHub refused a refreshable token
         // (HTTP 401). Ask its owner once for a fresh token and try it next.
-        if (response.status === 401 && !args.token && !retriedOn401.has(candidate.source)) {
-          if (candidate.source === "account_app") {
-            retriedOn401.add("account_app");
-            const replacement = await accountApp.onRejected(candidate.token);
-            if (replacement && replacement !== candidate.token) {
-              candidates.splice(candidateIndex + 1, 0, { ...candidate, token: replacement });
-            }
-          } else if (candidate.source === "gh") {
-            retriedOn401.add("gh");
-            sharedGhAuth.authCache = null;
-            processGhHostsTokenCache.clear();
-            const refreshed = await readGhAuthToken();
-            ghAccountSync.noteLocalGhToken(refreshed.token, { expiring: refreshed.expiring, expiresAt: refreshed.tokenExpiresAt });
-            if (refreshed.token && refreshed.token !== candidate.token) {
-              candidates.splice(candidateIndex + 1, 0, { ...candidate, token: refreshed.token });
-            }
-          } else if (candidate.source === "account_gh") {
-            retriedOn401.add("account_gh");
-            const replacement = await ghAccountSync.refreshAdoptedTokenOnRejected(candidate.token);
-            if (replacement && replacement !== candidate.token) {
-              candidates.splice(candidateIndex + 1, 0, { ...candidate, token: replacement });
-            }
+        if (response.status === 401 && !args.token) {
+          const replacement = await resolve401TokenReplacement({
+            source: candidate.source,
+            rejectedToken: candidate.token,
+            retriedOn401,
+            onAccountAppRejected: (rejected) => accountApp.onRejected(rejected),
+            onGhRejected: async () => {
+              sharedGhAuth.authCache = null;
+              processGhHostsTokenCache.clear();
+              const refreshed = await readGhAuthToken();
+              ghAccountSync.noteLocalGhToken(refreshed.token, { expiring: refreshed.expiring, expiresAt: refreshed.tokenExpiresAt });
+              return refreshed.token;
+            },
+            onAccountGhRejected: (rejected) => ghAccountSync.refreshAdoptedTokenOnRejected(rejected),
+          });
+          if (replacement) {
+            candidates.splice(candidateIndex + 1, 0, { ...candidate, token: replacement });
           }
         }
         const canTryNext = !args.token

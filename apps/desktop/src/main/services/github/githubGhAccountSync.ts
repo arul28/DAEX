@@ -327,6 +327,13 @@ export function createGithubGhAccountSync(args: GithubGhAccountSyncArgs) {
   let hydrateQueued = false;
   let proactiveRefreshTimer: ReturnType<typeof setTimeout> | null = null;
   let proactiveRefreshTargetMs: number | null = null;
+  // Back off proactive refresh attempts when `gh auth token` keeps returning
+  // the same unchanged expiring token (e.g. offline laptop or clock skew) so
+  // the timer never spins every 15 s.
+  let unchangedRefreshAttempts = 0;
+  let unchangedRefreshRetryAfterMs = 0;
+  const UNCHANGED_REFRESH_BASE_MS = 60_000;
+  const UNCHANGED_REFRESH_MAX_MS = 15 * 60_000;
   let rejectedRefreshInFlight: { token: string; promise: Promise<string | null> } | null = null;
   let lastRejectedRefresh: { token: string; at: number } | null = null;
   // Background syncs and the person's own changes run one at a time, so a
@@ -376,9 +383,10 @@ export function createGithubGhAccountSync(args: GithubGhAccountSyncArgs) {
       clearProactiveRefresh();
       return;
     }
-    const targetMs = observedExpiresAtMs !== null
+    const baseTargetMs = observedExpiresAtMs !== null
       ? observedExpiresAtMs - GH_EXPIRY_REFRESH_LEAD_MS
       : observedAtMs + GH_UNKNOWN_EXPIRY_RECHECK_MS;
+    const targetMs = Math.max(baseTargetMs, unchangedRefreshRetryAfterMs);
     scheduleProactiveRefresh(targetMs);
   };
 
@@ -456,6 +464,7 @@ export function createGithubGhAccountSync(args: GithubGhAccountSyncArgs) {
     const expiringRefreshDue = Boolean(
       observedToken
       && observedExpiring
+      && currentNow >= unchangedRefreshRetryAfterMs
       && (
         (observedExpiresAtMs !== null && currentNow >= observedExpiresAtMs - GH_EXPIRY_REFRESH_LEAD_MS)
         || (observedExpiresAtMs === null && currentNow - observedAtMs >= GH_UNKNOWN_EXPIRY_RECHECK_MS)
@@ -477,13 +486,34 @@ export function createGithubGhAccountSync(args: GithubGhAccountSyncArgs) {
         expiresAtMs: observedExpiresAtMs,
       };
     } else {
+      const prevToken = observedToken;
+      const prevExpiresAtMs = observedExpiresAtMs;
+      const prevSignature = observedSignature;
       local = normalizeLocalGhToken(await args.readLocalGhToken({ fresh: hostsChanged }));
+      const refreshedAt = now();
+      if (
+        expiringRefreshDue
+        && signature === prevSignature
+        && local.token !== null
+        && local.token === prevToken
+        && local.expiresAtMs === prevExpiresAtMs
+      ) {
+        unchangedRefreshAttempts = Math.min(unchangedRefreshAttempts + 1, 6);
+        const backoffMs = Math.min(
+          UNCHANGED_REFRESH_MAX_MS,
+          UNCHANGED_REFRESH_BASE_MS * (2 ** (unchangedRefreshAttempts - 1)),
+        );
+        unchangedRefreshRetryAfterMs = refreshedAt + backoffMs;
+      } else {
+        unchangedRefreshAttempts = 0;
+        unchangedRefreshRetryAfterMs = 0;
+      }
       observedSignature = signature;
       observedToken = local.token;
       observedExpiring = local.expiring;
       observedExpiresAt = local.expiresAt;
       observedExpiresAtMs = local.expiresAtMs;
-      observedAtMs = now();
+      observedAtMs = refreshedAt;
     }
     const empty = { expiring: false, expiresAt: null, expiresAtMs: null };
     if (local.token && readEnvironmentTokens().includes(local.token)) return { known: false, token: null, ...empty };

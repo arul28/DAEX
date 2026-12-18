@@ -136,7 +136,10 @@ func isGitHubAuthErrorMessage(_ message: String) -> Bool {
   if directMarkers.contains(where: { lower.contains($0) }) {
     return true
   }
-  let mentionsGitHub = lower.contains("github") || lower.contains("gh cli")
+  let mentionsGitHub = lower.contains("github")
+    || lower.contains("gh cli")
+    || lower.contains("gh auth")
+    || lower.contains("gh_token")
   let authMarkers = [
     "not connected",
     "not authenticated",

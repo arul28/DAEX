@@ -24,8 +24,7 @@ struct WorkNewChatMachineOption: Identifiable, Equatable {
 @MainActor
 func workNewChatCloudOption(store: AccountCloudStore = .shared) -> WorkNewChatMachineOption {
   let refusal = store.startRefusal(.unknown)
-  let isAccountBlocked = store.access.map { $0.readOnly || !$0.enabled } ?? false
-  let needsGitHub = !isAccountBlocked && store.account?.needsGitHubForFreeCredits == true && refusal != nil
+  let needsGitHub = store.isBlockedByFreeCreditsGitHubHold(.unknown)
   return WorkNewChatMachineOption(
     machineKey: ADECloudMachine.id,
     name: ADECloudMachine.name,
@@ -200,9 +199,6 @@ struct WorkNewChatMachineDropdown: View {
   let selected: WorkNewChatMachineOption
   let onSelect: (WorkNewChatMachineOption) -> Void
   var computer: CloudComputerChoice? = nil
-  /// Called when the user taps the DAEX Cloud row while free credits are held
-  /// for GitHub. Defaults to running `GitHubAccountConnection.shared.connect(forCloudLaunch: true)`.
-  var onConnectGitHub: (() -> Void)? = nil
 
   @ScaledMetric(relativeTo: .subheadline) private var scaledText: CGFloat = 13
 
@@ -239,12 +235,8 @@ struct WorkNewChatMachineDropdown: View {
             Section {
               if option.needsGitHubForFreeCredits {
                 Button {
-                  if let onConnectGitHub {
-                    onConnectGitHub()
-                  } else {
-                    Task { @MainActor in
-                      await GitHubAccountConnection.shared.connect(forCloudLaunch: true)
-                    }
+                  Task { @MainActor in
+                    await GitHubAccountConnection.shared.connect(forCloudLaunch: true)
                   }
                 } label: {
                   Label {
@@ -384,54 +376,6 @@ struct WorkPillWrapLayout: Layout {
         at: CGPoint(x: bounds.minX + frame.minX, y: bounds.minY + frame.minY),
         proposal: ProposedViewSize(width: frame.width, height: frame.height)
       )
-    }
-  }
-}
-
-/// Prominent inline Connect GitHub control shown under composer cloud-hold
-/// refusals (matching `CloudTurnOnAdsButton`), with direct sign-in fallback
-/// and inline error feedback.
-struct CloudConnectGitHubInlineButton: View {
-  @ObservedObject private var github = GitHubAccountConnection.shared
-  var onConnected: (@MainActor () async -> Void)? = nil
-
-  var body: some View {
-    VStack(alignment: .leading, spacing: 6) {
-      Button {
-        Task { @MainActor in
-          await github.connect(forCloudLaunch: true)
-          if github.state.isConnected {
-            await onConnected?()
-          }
-        }
-      } label: {
-        HStack(spacing: 6) {
-          if github.connecting {
-            ProgressView().controlSize(.mini).tint(.white)
-          } else {
-            Image("ProviderGitHub")
-              .renderingMode(.template)
-              .resizable()
-              .aspectRatio(contentMode: .fit)
-              .frame(width: 14, height: 14)
-          }
-          Text(github.connecting ? "Connecting…" : "Connect GitHub")
-        }
-      }
-      .buttonStyle(ADEKitButtonStyle(prominent: true, brand: ADEColor.accentDeep))
-      .disabled(github.connecting)
-      .accessibilityIdentifier("Cloud.ConnectGitHub")
-
-      GitHubSignInInsteadButton(forCloudLaunch: true) {
-        await onConnected?()
-      }
-
-      if let problem = github.problem {
-        Text(problem)
-          .font(.caption)
-          .foregroundStyle(ADEColor.dangerText)
-          .fixedSize(horizontal: false, vertical: true)
-      }
     }
   }
 }
