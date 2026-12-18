@@ -23090,7 +23090,8 @@ function buildBrowserPlanWithLiteralTail(args: string[], literalTail: string[]):
         ],
       };
     }
-    if (isBrowserSessionActionMode(mode)) {
+    const action = mode === "tap" ? "click" : mode;
+    if (isBrowserSessionActionMode(action)) {
       const explicitSessionId = readValue(args, ["--browser-session", "--browser-session-id"]);
       // Exactly one positional: everything after it belongs to the wrapped
       // command, and the fenced tail is forwarded untouched unless the id had
@@ -23104,7 +23105,7 @@ function buildBrowserPlanWithLiteralTail(args: string[], literalTail: string[]):
         "browserSessionId",
       );
       return buildBrowserPlanWithLiteralTail(
-        [mode, "--browser-session", sessionId, ...args],
+        [action, "--browser-session", sessionId, ...args],
         wrappedTail,
       );
     }
@@ -23163,6 +23164,8 @@ function buildBrowserPlanWithLiteralTail(args: string[], literalTail: string[]):
     // Read every option before the URL, which falls back to whatever tokens are
     // left over; otherwise `--device ipad` would be swallowed into the URL.
     const openDevice = readValue(args, ["--device", "--emulate", "--preset"]);
+    const file = readValue(args, ["--file"]);
+    const keepRendering = readFlag(args, ["--keep-rendering"]);
     const explicitUrl = readValue(args, ["--url"]);
     const tabId = readValue(args, ["--tab", "--tab-id"]);
     const activeTab = readFlag(args, [
@@ -23187,7 +23190,8 @@ function buildBrowserPlanWithLiteralTail(args: string[], literalTail: string[]):
     // `browser open --browser-session s1 https://x` navigated to
     // "--browser-session s1 https://x".
     const url = explicitUrl ?? genericUrl ?? browserPositionals(args).join(" ");
-    if (!url.trim()) throw new CliUsageError("browser open requires a URL.");
+    if (file != null && (!file.trim() || url.trim())) throw new CliUsageError("Use browser open --file <path> without a URL.");
+    if (!file && !url.trim()) throw new CliUsageError("browser open requires a URL or --file <path>.");
     const autoReuseOwnedTab =
       !newTab && !activeTab && !tabId && Boolean(claimArgs.laneId || claimArgs.chatSessionId);
     const agentOwnedCall = Boolean(claimArgs.laneId || claimArgs.chatSessionId);
@@ -23205,6 +23209,8 @@ function buildBrowserPlanWithLiteralTail(args: string[], literalTail: string[]):
       ...isolation,
       ...claimArgs,
       ...genericArgs,
+      ...(file ? { url: "about:blank", localFile: path.resolve(file), here: true } : {}),
+      ...(keepRendering ? { keepRendering: true } : {}),
     });
     if (openDevice) {
       // Navigate first, then apply emulation to whichever tab that resolved to.
@@ -23334,7 +23340,7 @@ function buildBrowserPlanWithLiteralTail(args: string[], literalTail: string[]):
         ),
       ],
     };
-  if (sub === "click") {
+  if (sub === "click" || sub === "tap") {
     const x = readNumberOption(args, ["--x"]);
     const y = readNumberOption(args, ["--y"]);
     const targetArgs = readBrowserClickTargetArgs(args);

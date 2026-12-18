@@ -12,6 +12,9 @@ import {
 } from "@phosphor-icons/react";
 import { adeCardFallbackText, type AdeCardPayload, type AdeCardToolHold } from "../../../shared/adeCard";
 import { toolHoldNoun, toolHoldTitleNoun, type ToolHoldKind } from "../../../shared/types/toolHolds";
+import type { AgentChatEventEnvelope, OpenProjectBinding } from "../../../shared/types";
+import { rootAppStoreApi } from "../../state/appStore";
+import { collectOpenProjectBindings } from "../../lib/chatMachineRouting";
 import { useTicker } from "../../lib/ticker";
 import { handBackChatTool, openHeldTool, takeOverChatTool } from "../../lib/toolHoldActions";
 import { ipcErrorMessage } from "../../lib/format";
@@ -145,10 +148,7 @@ export function ToolHandoffCard({ card, sessionId }: { card: AdeCardPayload; ses
     if (!chatSessionId) return Promise.resolve(false);
     setBusy(true);
     const done = isBrowserSignIn
-      ? handBackBrowserSignIn(effective.tabId ?? null).then(() => true, (error: unknown) => {
-        showToast({ tone: "error", title: "Couldn't hand it back", message: ipcErrorMessage(error), report: false });
-        return false;
-      })
+      ? handBackBrowserSignIn(effective, chatSessionId, pin)
       : handBackChatTool({ chatSessionId, kind: effective.kind, note, pin });
     return done.finally(() => setBusy(false));
   };
@@ -309,17 +309,103 @@ async function selectBrowserSignInTab(tabId: string): Promise<void> {
   }
 }
 
-/**
- * The browser's own sign-in hand back: the tab is this desktop's, so the call
- * is local (`builtInBrowser.endHandoff`), the same one the browser pane's Hand
- * back makes. A personal chat's tab lives in the personal collection.
- */
-async function handBackBrowserSignIn(tabId: string | null): Promise<void> {
-  const api = window.ade?.builtInBrowser;
-  if (!api?.endHandoff || !tabId) throw new Error("Hand it back from the browser pane on the computer that has the tab.");
+async function handBackBrowserSignIn(
+  hold: AdeCardToolHold,
+  chatSessionId: string,
+  pin: OpenProjectBinding | null,
+): Promise<boolean> {
+  const { tabId, startedAt } = hold;
+  if (!tabId) return false;
   try {
-    await api.endHandoff({ tabId, endedBy: "human" });
-  } catch {
-    await api.endHandoff({ tabId, endedBy: "human", tabCollection: "personal" });
+    // A remote chat may have opened the page on this desktop. The tab
+    // belongs to the browser that holds it, independently of the chat pin.
+    const api = window.ade?.builtInBrowser;
+    if (api?.endHandoff) {
+      for (const scope of [{}, { tabCollection: "personal" as const }]) {
+        const status = await api.getStatus(scope).catch(() => null);
+        const tab = status?.tabs.find((entry) => entry.id === tabId);
+        if (!tab) continue;
+        if (tab.handoff?.startedAt !== startedAt || tab.handoff.requestedByChatSessionId !== chatSessionId) {
+          throw new Error("This sign-in request is no longer active.");
+        }
+        await api.endHandoff({ ...scope, tabId, chatSessionId, sessionId: "handoff:" + startedAt, endedBy: "human" });
+        return true;
+      }
+    }
+    // The preload forwards user input verbatim. Older hosts reject an
+    // unknown event. Never use an agent action to release a sign-in.
+    const send = window.ade?.workTools?.sendBrowserTabInput;
+    if (send) {
+      const event = { type: "handBack", startedAt, chatSessionId } as const;
+      type TabInput = Parameters<typeof send>[0] | { tabId: string; event: typeof event };
+      const sendInput = send as (input: TabInput, target: OpenProjectBinding | null) => Promise<{ ok: boolean }>;
+      // The chat's machine can be headless. Locate the specific tab in
+      // connected project browsers, without broadcasting the release.
+      if (hold.laneId) {
+        const state = rootAppStoreApi.getState();
+        const bindings = collectOpenProjectBindings({
+          activeBinding: pin,
+          remoteBindings: state.openRemoteProjectTabs,
+          additionalBindings: [state.projectBinding, ...Object.values(state.crossMachineLanesByMachineId).map((row) => row.binding)],
+        });
+        const matches = await Promise.all(bindings.map(async (binding) => {
+          const lane = await window.ade.workTools.getLaneState(hold.laneId!, binding).catch(() => null);
+          return lane?.browser?.tabs.some((tab) => tab.id === tabId && tab.handoffReason) ? binding : null;
+        }));
+        pin = matches.find((binding) => binding != null) ?? pin;
+      }
+      if ((await sendInput({ tabId, event }, pin)).ok) return true;
+    }
+    throw new Error("Open the browser pane on the computer with this tab to hand it back.");
+  } catch (error) {
+    showToast({ tone: "error", title: "Couldn't hand it back", message: ipcErrorMessage(error), report: false });
+    return false;
   }
+}
+
+/** Only a message after a live card offers the button. Text never releases a tab. */
+export function browserHandBackPrompt(events: readonly AgentChatEventEnvelope[]): AdeCardToolHold | null {
+  let sent = false;
+  const seen = new Set<string>();
+  for (let index = events.length - 1; index >= 0; index--) {
+    const { event } = events[index]!;
+    if (event.type === "user_message") sent = true;
+    if (event.type !== "ade_card" || event.variant !== "browser_login_handoff") continue;
+    const hold = event.toolHold;
+    if (!hold?.tabId || seen.has(hold.tabId)) continue;
+    seen.add(hold.tabId);
+    if (sent && event.state === "live" && hold.phase === "held") return hold;
+  }
+  return null;
+}
+
+export function BrowserHandBackBanner({ hold, sessionId, pin: fallback }: {
+  hold: AdeCardToolHold;
+  sessionId: string;
+  pin: OpenProjectBinding | null;
+}) {
+  const pin = useToolHoldPin(fallback);
+  const [busy, setBusy] = useState(false);
+  const [done, setDone] = useState(false);
+  const now = useTicker(1_000, !done);
+  if (done || Date.parse(hold.expiresAt) <= now) return null;
+  return (
+    <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-400/40 bg-amber-400/10 px-3 py-2 text-sm">
+      <span className="min-w-0 flex-1 truncate" title={hold.reason ?? undefined}>
+        The agent is waiting for you{hold.reason ? " · " + hold.reason : ""}
+      </span>
+      <button
+        type="button"
+        className="rounded-md bg-amber-300 px-3 py-1.5 font-medium text-black hover:bg-amber-200 disabled:opacity-60"
+        disabled={busy}
+        onClick={async () => {
+          setBusy(true);
+          setDone(await handBackBrowserSignIn(hold, sessionId, pin));
+          setBusy(false);
+        }}
+      >
+        Hand back browser tab
+      </button>
+    </div>
+  );
 }
