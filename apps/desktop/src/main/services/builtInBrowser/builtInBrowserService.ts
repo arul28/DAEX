@@ -225,6 +225,7 @@ import {
 } from "./builtInBrowserRecordingViewport";
 import { pageGuard, settleDomPage, settlePage, validatePageGuardValue } from "./builtInBrowserSettle";
 import { createPanelRectSettler } from "./builtInBrowserPanelRectSettler";
+import { startBrowserLocalPreview } from "./builtInBrowserLocalPreview";
 import { createUrlLoader, isAllowedNavigationUrl, normalizeBrowserUrl, urlForBrowserLog } from "./builtInBrowserNavigation";
 import {
   builtInBrowserRecordingKey,
@@ -947,10 +948,19 @@ type BrowserNetworkObserver = {
 };
 
 
-function normalizeRemoteInputEvent(value: unknown): BuiltInBrowserRemoteInputEvent | null {
+// The work_tools input path is restricted to user clients. This is never
+// an agent command, including on the desktop bridge.
+type RemoteHumanInput = BuiltInBrowserRemoteInputEvent
+  | { type: "handBack"; chatSessionId: string; startedAt: string };
+
+function normalizeRemoteInputEvent(value: unknown): RemoteHumanInput | null {
   if (!value || typeof value !== "object") return null;
   const record = value as Record<string, unknown>;
   const type = record.type;
+  if (type === "handBack" && typeof record.chatSessionId === "string" && record.chatSessionId
+    && typeof record.startedAt === "string" && record.startedAt) {
+    return { type, chatSessionId: record.chatSessionId, startedAt: record.startedAt };
+  }
   if (type === "history") {
     const direction = record.direction;
     return direction === "back" || direction === "forward" || direction === "reload" ? { type, direction } : null;
@@ -3001,8 +3011,10 @@ function createBuiltInBrowserWindowService(args: {
     for (const timer of warmCaptureSurfaceTimers.values()) clearTimeout(timer);
     warmCaptureSurfaceTimers.clear();
   };
+  const keepRenderingTabs = new Set<string>();
+  const localPreviews = new Map<string, Awaited<ReturnType<typeof startBrowserLocalPreview>>>();
   const needsParkedSurface = (tabId: string): boolean =>
-    hasPreviewWatchers(tabId) || (captureHoldCounts.get(tabId) ?? 0) > 0 || warmCaptureSurfaceTimers.has(tabId);
+    keepRenderingTabs.has(tabId) || hasPreviewWatchers(tabId) || (captureHoldCounts.get(tabId) ?? 0) > 0 || warmCaptureSurfaceTimers.has(tabId);
   /**
    * Tabs whose current capture hold began while the page was hidden: off the
    * window, not parked, not watched. Such a page was `visibilityState:
@@ -4872,7 +4884,11 @@ function createBuiltInBrowserWindowService(args: {
     wc.on("did-stop-loading", () => {
       const tab = tabForWebContents(wc);
       noteNetworkActivity(tab, Date.now(), { immediate: true });
-      if (tab) demoTrackRegistry.noteLoad(builtInBrowserRecordingKey(tab.id), "end");
+      if (tab) {
+        lastLoadFinished.set(tab, Date.now());
+        if (warmCaptureSurfaceTimers.has(tab.id)) keepCaptureWarm(tab.id);
+        demoTrackRegistry.noteLoad(builtInBrowserRecordingKey(tab.id), "end");
+      }
       scheduleStatusEmit();
     });
     wc.on("did-navigate", (_event, url: string) => {
@@ -5529,6 +5545,29 @@ function createBuiltInBrowserWindowService(args: {
     });
   };
 
+  const lastLoadFinished = new WeakMap<BrowserTabState, number>();
+  const settling = (tab: BrowserTabState) => tab.webContents.isLoading()
+    || Date.now() - (lastLoadFinished.get(tab) ?? 0) < AGENT_SURFACE_WARM_IDLE_MS;
+
+  function keepCaptureWarm(tabId: string): void {
+    clearWarmCaptureSurfaceTimer(tabId);
+    const timer = setTimeout(() => {
+      warmCaptureSurfaceTimers.delete(tabId);
+      if (disposed || needsParkedSurface(tabId)) return;
+      const tab = tabById(tabId);
+      if (tab && settling(tab)) {
+        keepCaptureWarm(tabId);
+        return;
+      }
+      captureHoldWarmed.delete(tabId);
+      captureHoldCompositorFlushed.delete(tabId);
+      attachViewsToCurrentWindow();
+      if (tab && tabIsDetachedAndUnused(tab)) stopDetachedTabDrawing(tab);
+    }, AGENT_SURFACE_WARM_IDLE_MS);
+    timer.unref?.();
+    warmCaptureSurfaceTimers.set(tabId, timer);
+  }
+
   /**
    * Take a capture hold on a tab: park it (attached, visible, off every screen)
    * if nobody is showing it, so `capturePage()` and CDP screenshots have a
@@ -5571,18 +5610,7 @@ function createBuiltInBrowserWindowService(args: {
         && !needsParkedSurface(tabId)
         && !tabIsAttendedOnScreen(tabId);
       if (canKeepWarm) {
-        clearWarmCaptureSurfaceTimer(tabId);
-        const timer = setTimeout(() => {
-          warmCaptureSurfaceTimers.delete(tabId);
-          if (disposed || needsParkedSurface(tabId)) return;
-          captureHoldWarmed.delete(tabId);
-          captureHoldCompositorFlushed.delete(tabId);
-          attachViewsToCurrentWindow();
-          const currentTab = tabs.find((entry) => entry.id === tabId);
-          if (currentTab && tabIsDetachedAndUnused(currentTab)) stopDetachedTabDrawing(currentTab);
-        }, AGENT_SURFACE_WARM_IDLE_MS);
-        timer.unref?.();
-        warmCaptureSurfaceTimers.set(tabId, timer);
+        keepCaptureWarm(tabId);
         return;
       }
       if (!needsParkedSurface(tabId)) {
@@ -5593,7 +5621,7 @@ function createBuiltInBrowserWindowService(args: {
       attachViewsToCurrentWindow();
       // Drawn only for this capture: back to not drawing at all.
       if (startedHidden) {
-        if (tab && tabIsDetachedAndUnused(tab)) stopDetachedTabDrawing(tab);
+        if (tab && tabIsDetachedAndUnused(tab) && !settling(tab)) stopDetachedTabDrawing(tab);
       }
     };
   };
@@ -5663,10 +5691,10 @@ function createBuiltInBrowserWindowService(args: {
    */
   const stopDetachedTabDrawing = (tab: BrowserTabState): void => {
     const wc = tab.webContents;
-    if (wc.isDestroyed() || throttledTabWebContents.has(wc)) return;
+    if (wc.isDestroyed() || throttledTabWebContents.has(wc) || settling(tab)) return;
     const epoch = surfaceEpochs.get(tab) ?? 0;
     void withTemporaryDebugger(wc, async () => {
-      if ((surfaceEpochs.get(tab) ?? 0) !== epoch || !tabIsDetachedAndUnused(tab) || throttledTabWebContents.has(wc)) return;
+      if ((surfaceEpochs.get(tab) ?? 0) !== epoch || !tabIsDetachedAndUnused(tab) || throttledTabWebContents.has(wc) || settling(tab)) return;
       lifecycleFrozenTabs.add(tab);
       try {
         await sendDebuggerCommand(wc, "Page.setWebLifecycleState", { state: "frozen" });
@@ -6829,11 +6857,18 @@ function createBuiltInBrowserWindowService(args: {
    * Coordinates arrive as fractions of the frame they saw, so the viewer's
    * picture size never matters. A person's input keeps the tab theirs.
    */
-  async function sendRemoteHumanInput(input: { tabId: string; event: BuiltInBrowserRemoteInputEvent }): Promise<{ ok: boolean }> {
+  async function sendRemoteHumanInput(input: { tabId: string; event: RemoteHumanInput }): Promise<{ ok: boolean }> {
     const tab = tabs.find((entry) => entry.id === input.tabId && !entry.webContents.isDestroyed());
     if (!tab) return { ok: false };
     const wc = tab.webContents;
     const event = input.event;
+    if (event.type === "handBack") {
+      if (tab.handoff?.requestedByChatSessionId !== event.chatSessionId || tab.handoff.startedAt !== event.startedAt) {
+        return { ok: false };
+      }
+      endHandoff({ tabId: tab.id, endedBy: "human" });
+      return { ok: true };
+    }
     if (event.type === "httpAuth") {
       // Only the pending challenge's own id is answered: a viewer that saw an
       // older one (answered on the desktop, or replaced by a retry) is refused.
@@ -7555,7 +7590,25 @@ function createBuiltInBrowserWindowService(args: {
     return scopeStatusForInput(getStatus(), nextBounds);
   }
 
-  async function navigate(input: BuiltInBrowserNavigateArgs, waitFor: "started" | "settled" = "settled"): Promise<BuiltInBrowserStatus> {
+  type BrowserOpen = BuiltInBrowserNavigateArgs & { localFile?: string; keepRendering?: boolean };
+
+  async function navigate(input: BrowserOpen, waitFor: "started" | "settled" = "settled"): Promise<BuiltInBrowserStatus> {
+    if (input.localFile == null) return navigateToUrl(input, waitFor);
+    const preview = await startBrowserLocalPreview(args.collection.projectRoot, input.localFile);
+    try {
+      const status = await navigateToUrl({ ...input, url: preview.url }, waitFor);
+      const tab = tabById(status.targetTabId);
+      if (!tab) throw new Error("The preview tab closed.");
+      localPreviews.get(tab.id)?.close();
+      localPreviews.set(tab.id, preview);
+      return status;
+    } catch (error) {
+      preview.close();
+      throw error;
+    }
+  }
+
+  async function navigateToUrl(input: BrowserOpen, waitFor: "started" | "settled"): Promise<BuiltInBrowserStatus> {
     addSentryBreadcrumb("browser", "navigate: waiting for profile migration");
     await args.waitForProfileMigration();
     addSentryBreadcrumb("browser", "navigate: waiting for tab restore");
@@ -7659,6 +7712,10 @@ function createBuiltInBrowserWindowService(args: {
     // never fires a racing `wakeTab(oldUrl)` right ahead of `loadUrlSafely(targetUrl)`.
     tab.sleeping = null;
     tab.lastUsedAtMs = Date.now();
+    bumpSurfaceEpoch(tab);
+    if (lifecycleFrozenTabs.has(tab)) await ensureTabThawed(tab);
+    if (input.keepRendering === true) keepRenderingTabs.add(tab.id);
+    else keepRenderingTabs.delete(tab.id);
     setTabBackgroundThrottling(tab, false);
     attachViewsToCurrentWindow();
     void noteDemoAction(tab, input, "navigate", { label: demoUrlHost(targetUrl) });
@@ -8331,20 +8388,7 @@ function createBuiltInBrowserWindowService(args: {
       await withTemporaryDebugger(wc, async () => {
         if (mayNeedCrossSiteFrame && await clickInCrossSiteFrameAt(tab, { x, y }, { button, clickCount }, input)) return;
         await checkDispatch(tab, input);
-        await dispatchPageMouseEvent(tab, {
-          type: "mousePressed",
-          x,
-          y,
-          button,
-          clickCount,
-        });
-        await dispatchPageMouseEvent(tab, {
-          type: "mouseReleased",
-          x,
-          y,
-          button,
-          clickCount,
-        });
+        await dispatchPageClick(tab, { x, y }, { button, clickCount });
       });
       emitStatus();
       return actionResult(tab, input);
@@ -8432,7 +8476,7 @@ function createBuiltInBrowserWindowService(args: {
         focusedFrameInput.withInputSession(wc, async (sessionId) => {
           await checkDispatch(tab, input);
           await sendDebuggerCommand(wc, "Input.dispatchKeyEvent", events.down, sessionId);
-          await sendDebuggerCommand(wc, "Input.dispatchKeyEvent", events.up, sessionId);
+          await releaseInput(wc, () => sendDebuggerCommand(wc, "Input.dispatchKeyEvent", events.up, sessionId));
         }));
       emitStatus();
       return actionResult(tab, input);
@@ -8967,6 +9011,9 @@ function createBuiltInBrowserWindowService(args: {
     // here — the single choke point for close, crash-prune and dispose — rather
     // than leaving the chat's hand raised against a tab that no longer exists.
     endHandoffForClosedTab(tab);
+    keepRenderingTabs.delete(tab.id);
+    localPreviews.get(tab.id)?.close();
+    localPreviews.delete(tab.id);
     // Nothing may publish a tally or activity wakeup for a tab that is going away.
     cancelPendingTabDiagnostics(tab.id);
     cancelPendingTabActivityNotify(tab.id);
@@ -9727,6 +9774,52 @@ function createBuiltInBrowserWindowService(args: {
     );
   };
 
+  // A popup can close itself in the input handler before Chromium replies.
+  // Only the release gets this treatment. A failed press is still an error.
+  const releaseInput = async (wc: WebContents, release: () => Promise<unknown>): Promise<void> => {
+    if (wc.isDestroyed()) return;
+    let onDestroyed!: () => void;
+    const closed = new Promise<void>((resolve) => { onDestroyed = resolve; });
+    wc.once("destroyed", onDestroyed);
+    try {
+      await Promise.race([release(), closed]);
+    } catch (error) {
+      if (!wc.isDestroyed() && !/target (?:was )?closed|object has been destroyed|target page, context or browser has been closed/i.test(String(error))) throw error;
+    } finally {
+      wc.removeListener("destroyed", onDestroyed);
+    }
+  };
+
+  const dispatchPageTouchTap = async (
+    tab: BrowserTabState,
+    { x, y }: { x: number; y: number },
+    sessionId?: string,
+  ): Promise<void> => {
+    const scale = tabCapabilities.emulationInputScale(tab);
+    const wc = tab.webContents;
+    await sendDebuggerCommand(wc, "Input.dispatchTouchEvent", {
+      type: "touchStart", touchPoints: [{ x: x * scale, y: y * scale }],
+    }, sessionId);
+    await releaseInput(wc, () => sendDebuggerCommand(wc, "Input.dispatchTouchEvent", {
+      type: "touchEnd", touchPoints: [],
+    }, sessionId));
+  };
+
+  const dispatchPageClick = async (
+    tab: BrowserTabState,
+    point: { x: number; y: number },
+    options: { button: string; clickCount: number },
+    sessionId?: string,
+  ): Promise<void> => {
+    if (tab.emulation?.hasTouch && options.button === "left" && options.clickCount === 1) {
+      return dispatchPageTouchTap(tab, point, sessionId);
+    }
+    const buttons = options.button === "right" ? 2 : options.button === "middle" ? 4 : 1;
+    await dispatchPageMouseEvent(tab, { type: "mousePressed", ...point, ...options, buttons }, sessionId);
+    await releaseInput(tab.webContents, () =>
+      dispatchPageMouseEvent(tab, { type: "mouseReleased", ...point, ...options }, sessionId));
+  };
+
   /**
    * A click at a viewport point (CSS pixels) on the cross-site frame under it,
    * when the tab is unfocused and one is there (`createBrowserPointFrameInput`):
@@ -9744,8 +9837,7 @@ function createBuiltInBrowserWindowService(args: {
       const { x, y } = target.point;
       await dispatchPageMouseEvent(tab, { type: "mouseMoved", x, y, button: "none" }, target.sessionId);
       if (input) await checkDispatch(tab, input);
-      await dispatchPageMouseEvent(tab, { type: "mousePressed", x, y, ...options }, target.sessionId);
-      await dispatchPageMouseEvent(tab, { type: "mouseReleased", x, y, ...options }, target.sessionId);
+      await dispatchPageClick(tab, { x, y }, options, target.sessionId);
       return true;
     });
 
@@ -9798,6 +9890,7 @@ function createBuiltInBrowserWindowService(args: {
     const result = await evaluateBrowserDom(tab.webContents, {
       maxElements: normalizeObservationMaxElements(input.maxElements),
       locate,
+      expectedTarget: observedTargetBindingForCollector(observed),
       pointer: true,
       ...(tracker?.inputProbeSalt ? { inputProbeSalt: tracker.inputProbeSalt } : {}),
     });
@@ -9845,6 +9938,7 @@ function createBuiltInBrowserWindowService(args: {
       select: options.select === true,
       clear: options.clear === true,
       editableRequired: options.clear === true,
+      cdpDelete: options.clear === true,
       locate,
       ...(expectedTarget ? { expectedTarget } : {}),
       ...(tracker?.inputProbeSalt ? { inputProbeSalt: tracker.inputProbeSalt } : {}),
@@ -9864,6 +9958,16 @@ function createBuiltInBrowserWindowService(args: {
     if (target.disabled) throw new Error("Matching browser element is disabled.");
     noteAgentActionBaseline(tracker, record);
     noteAgentActionResolved(tracker, target, input.handle);
+    if (record.deleteSelection === true && options.clear) {
+      // The collector selected only this editing host, even inside a frame.
+      const events = keyEventsForAgentInput("Backspace");
+      const wc = tab.webContents;
+      await withTemporaryDebugger(wc, async () => {
+        await checkDispatch(tab, input);
+        await sendDebuggerCommand(wc, "Input.dispatchKeyEvent", events.down);
+        await releaseInput(wc, () => sendDebuggerCommand(wc, "Input.dispatchKeyEvent", events.up));
+      });
+    }
     return target;
   };
 
@@ -10009,6 +10113,17 @@ function createBuiltInBrowserWindowService(args: {
     tab: BrowserTabState,
     input: BuiltInBrowserAgentActionArgs,
   ): Promise<BuiltInBrowserAgentActionResult> => {
+    const closed = () => tab.webContents.isDestroyed() || !tabById(tab.id);
+    const closedResult = (): BuiltInBrowserAgentActionResult => ({
+      ok: true,
+      observation: null,
+      status: { ...scopeStatusForInput(getStatus(), input), tabs: [] },
+      trace: null,
+      session: null,
+      resolved: actionEffectTrackers.get(tab)?.tracker.resolved ?? null,
+      effect: { status: "observed", reason: "the tab closed" },
+    });
+    if (closed()) return closedResult();
     const sessionEntry = sessionFromInput(input);
     // The action already ran. An observation that fails after it (a full
     // disk, a scratch folder it cannot make) must not turn it into a failure:
@@ -10048,8 +10163,10 @@ function createBuiltInBrowserWindowService(args: {
             await waitForObservationPaint(tab);
           }
         }
+        if (closed()) return closedResult();
         observation = await observe({ ...input, tabId: tab.id, ...("batchGuard" in input ? { batchGuard: true } : {}) });
       } catch (error) {
+        if (closed()) return closedResult();
         observationError = error instanceof Error ? error.message : String(error);
         logger()?.warn("built_in_browser.action_observation_failed", { tabId: tab.id, err: observationError });
       }
@@ -10340,6 +10457,7 @@ function createBuiltInBrowserWindowService(args: {
       else presenceHolds.releaseHoldForTab(tabId);
     },
     // A parked tab is boxed at its device's size (see `parkedPreviewRect`).
+    waitForObservationPaint,
     onTabEmulationChanged: () => attachViewsToCurrentWindow(),
     // In front of the person: the pane's tab, in a window that has focus.
     isTabOnScreen: (tabId) => Boolean(

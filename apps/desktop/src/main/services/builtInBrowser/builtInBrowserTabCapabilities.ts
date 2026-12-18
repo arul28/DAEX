@@ -355,6 +355,7 @@ export type BuiltInBrowserTabCapabilityDeps = {
   /** Remote frame reads need a surface, but never extend an agent's presence. */
   onLocalPreviewChanged?: (tabId: string, watching: boolean) => void;
   /** A device preset changed the size this tab is drawn at, so a parked view must be re-placed. */
+  waitForObservationPaint: (tab: BrowserTabState) => Promise<void>;
   onTabEmulationChanged?: (tabId: string) => void;
   /**
    * The person at the desktop is looking at this tab right now: it is the
@@ -655,6 +656,7 @@ export function createBuiltInBrowserTabCapabilities(deps: BuiltInBrowserTabCapab
     // laying it out at phone size until its watch ends.
     remoteViewport.yieldTo(tab.id);
     deps.onTabEmulationChanged?.(tab.id);
+    await deps.waitForObservationPaint(tab);
     emitStatus();
     return {
       tabId: tab.id,

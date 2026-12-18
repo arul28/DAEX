@@ -306,6 +306,18 @@ describe("built-in browser login handoff — ownership flip", () => {
     expect(lifecycle.map((event) => event.kind)).toEqual(["started", "ended"]);
   });
 
+  it("accepts remote hand-back only for the same chat and live sign-in", async () => {
+    const { service, tabId } = await serviceWithOwnedTab();
+    const { handoff } = service.startHandoff({ tabId, chatSessionId: "chat-1", reason: "sign in" });
+    const event = { type: "handBack", chatSessionId: "chat-1", startedAt: handoff!.startedAt };
+    expect(await service.sendTabInputForRuntime({ tabId, event: { ...event, startedAt: "stale" } })).toEqual({ ok: false });
+    expect(await service.sendTabInputForRuntime({ tabId, event: { ...event, chatSessionId: "other" } })).toEqual({ ok: false });
+    expect(tabOf(service, tabId)?.handoff).toBeTruthy();
+    expect(await service.sendTabInputForRuntime({ tabId, event })).toEqual({ ok: true });
+    expect(tabOf(service, tabId)?.ownerChatSessionId).toBe("chat-1");
+    expect(await service.sendTabInputForRuntime({ tabId, event })).toEqual({ ok: false });
+  });
+
   it("requires a reason so the person is never asked to sign in to nothing", async () => {
     const { service, tabId } = await serviceWithOwnedTab();
     expect(() => service.startHandoff({ tabId, chatSessionId: "chat-1", reason: "   " }))
