@@ -65,6 +65,10 @@ describe("cliAppleRelease routing and platform contracts", () => {
     }
 
     const err = (msg: string) => new Error(msg);
+    for (const targetMachine of [null, "Mac Studio"]) {
+      expect(() => parseAppleReleaseFlags([], { targetMachine, createUsageError: err })).toThrow(/TestFlight.*--upload.*lease release/);
+      expect(parseAppleReleaseFlags(["--upload"], { targetMachine, createUsageError: err })).toEqual({ testflight: true });
+    }
     // Malformed boolean flags & typos must NEVER silently turn into a real upload
     expect(() => parseAppleReleaseFlags(["--dry-run=true"], { createUsageError: err })).toThrow(/does not take a value/);
     expect(() => parseAppleReleaseFlags(["--dryrun"], { createUsageError: err })).toThrow(/unknown flag/);
@@ -85,6 +89,9 @@ describe("cloud release and peer Mac source contracts", () => {
   const err = (msg: string) => new Error(msg);
 
   it("parses apple release --machine cloud strictly", () => {
+    expect(() => parseCloudAppleReleaseFlags([], { createUsageError: err })).toThrow(/TestFlight.*--upload/);
+    expect(() => parseCloudAppleReleaseFlags(["--clean"], { createUsageError: err })).toThrow(/--upload/);
+    expect(parseCloudAppleReleaseFlags(["--testflight"], { createUsageError: err })).toEqual({});
     expect(() => parseCloudAppleReleaseFlags(["--dryrun"], { createUsageError: err })).toThrow(/unknown flag/);
     expect(() => parseCloudAppleReleaseFlags(["--no-upload"], { createUsageError: err })).toThrow(/unknown flag/);
     expect(() => parseCloudAppleReleaseFlags(["--team"], { createUsageError: err })).toThrow(/requires a value/);
@@ -95,7 +102,7 @@ describe("cloud release and peer Mac source contracts", () => {
     expect(() => parseCloudAppleReleaseFlags(["--team", "Acme Mobile"], { createUsageError: err })).toThrow(/not an Apple Developer team ID/);
     expect(() => parseCloudAppleReleaseFlags(["--lane", "other"], { createUsageError: err, ownLaneId: "mine" })).toThrow(/not this shell's lane/);
     expect(() => parseCloudAppleReleaseFlags(["--team-id", "AAAAAAAAAA", "--team", "BBBBBBBBBB"], { createUsageError: err })).toThrow(/different teams|conflicts/);
-    expect(parseCloudAppleReleaseFlags(["--team-id", "ABCDE12345", "--config", "Release", "--path", "apps/mobile", "--lane", "mine"], { createUsageError: err, ownLaneId: "mine" }))
+    expect(parseCloudAppleReleaseFlags(["--upload", "--team-id", "ABCDE12345", "--config", "Release", "--path", "apps/mobile", "--lane", "mine"], { createUsageError: err, ownLaneId: "mine" }))
       .toEqual({ team: "ABCDE12345", configuration: "Release", path: "apps/mobile" });
   });
 

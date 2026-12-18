@@ -216,10 +216,10 @@ and `daex apple status --text`).
    automatically route to a build host with the Metal Toolchain; `test` does not
    move — build on a Mac and send `daex apple install --app <path>`.
 7. **Cloud TestFlight release (paid plan, no Mac):**
-   `daex apple release --machine cloud` archives an Xcode or Expo app, signs
+   `daex apple release --upload --machine cloud` archives an Xcode or Expo app, signs
    with the default team’s account-vault App Store Connect key (`daex integrations connect appstore`,
    Admin role), and uploads to TestFlight without starting a phone. Flags:
    `--build-number <n>`, `--team-id <Developer-team-ID>`, `--bundle-id <id>`, `--path`,
    `--scheme`, `--configuration`, `--xcode`, `--clean`. For another ASC team,
-   run `daex apple release --machine "<Mac>" --team <issuer>`. Never change
+   run `daex apple release --upload --machine "<Mac>" --team <issuer>`. Never change
    `daex cloud phone-provider` (testers only).

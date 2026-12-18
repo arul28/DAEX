@@ -469,6 +469,7 @@ export function buildApplePlanDomainMethods(host: ApplePlanRuntimeHost) {
       const args: ApplePlanRequestArgs = {
         intent,
         ask: record.ask === true,
+        ...(typeof record.targetPreference === "string" ? { targetPreference: record.targetPreference.trim() } : {}),
         path: typeof record.path === "string" ? record.path : null,
         laneId: typeof record.laneId === "string" ? record.laneId : null,
         chatSessionId: typeof record.chatSessionId === "string" ? record.chatSessionId : null,
