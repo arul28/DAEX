@@ -112,7 +112,7 @@ runs:
     # main, and only when Package.resolved changed.
     - name: Restore Swift packages
       id: spm_cache
-      uses: actions/cache/restore@v4
+      uses: actions/cache/restore@v6
       with:
         path: ~/spm-packages
         key: spm-v1-${{ hashFiles('apps/ios/ADE.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved') }}
@@ -128,7 +128,7 @@ runs:
     - name: Restore the build folder
       id: dd_cache
       if: inputs.cold != 'true'
-      uses: actions/cache/restore@v4
+      uses: actions/cache/restore@v6
       with:
         path: ${{ runner.temp }}/ios-dd
         key: ${{ steps.dd_key.outputs.key }}
@@ -270,7 +270,7 @@ runs:
     # Saved only after the tests pass, so a failed run stores nothing.
     - name: Save Swift packages
       if: inputs.save-caches == 'true' && steps.spm_cache.outputs.cache-hit != 'true'
-      uses: actions/cache/save@v4
+      uses: actions/cache/save@v6
       with:
         path: ~/spm-packages
         key: spm-v1-${{ hashFiles('apps/ios/ADE.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved') }}
@@ -290,7 +290,7 @@ runs:
 
     - name: Save the build folder
       if: steps.dd_prepare.outcome == 'success'
-      uses: actions/cache/save@v4
+      uses: actions/cache/save@v6
       with:
         path: ${{ runner.temp }}/ios-dd
         key: ${{ steps.dd_key.outputs.key }}
@@ -331,7 +331,7 @@ runs:
 
     - name: Save the build folder again
       if: steps.dd_check.outputs.retry != ''
-      uses: actions/cache/save@v4
+      uses: actions/cache/save@v6
       with:
         path: ${{ runner.temp }}/ios-dd
         key: ${{ steps.dd_check.outputs.retry }}
@@ -400,7 +400,7 @@ runs:
 
     - name: Upload test results on failure or timeout
       if: failure() || cancelled()
-      uses: actions/upload-artifact@v4
+      uses: actions/upload-artifact@v7
       with:
         name: ios-test-results
         path: |
