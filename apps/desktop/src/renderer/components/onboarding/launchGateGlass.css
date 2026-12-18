@@ -449,6 +449,7 @@ html[data-motion="reduced"] .ade-gate *::after {
 }
 
 .ade-clerk-provider {
+  height: 44px;
   justify-content: flex-start;
   gap: 12px;
   padding: 0 16px 0 18px;
@@ -459,7 +460,7 @@ html[data-motion="reduced"] .ade-gate *::after {
   cursor: not-allowed;
 }
 
-/* A quiet tag at the end of the recommended row, same height as the others. */
+/* A quiet tag at the end of a provider row (e.g. "Last used"). */
 .ade-clerk-recommended {
   margin-left: auto;
   padding: 2px 8px;
@@ -470,6 +471,11 @@ html[data-motion="reduced"] .ade-gate *::after {
   font-weight: 600;
   letter-spacing: 0.01em;
   line-height: 16px;
+}
+
+.ade-glass-primary .ade-clerk-recommended {
+  background: rgb(255 255 255 / 18%);
+  color: white;
 }
 
 .ade-clerk-in-app-hint {

@@ -22,8 +22,11 @@ struct AccountSignInView: View {
   /// which lists the account's projects with or without a computer. The
   /// machines step stays for a sheet opened to look at the computers.
   var finishesOnSignIn = false
+  /// Opens with the email input expanded and focused ("Use email instead" on the launch gate).
+  var startWithEmail = false
 
   @ObservedObject private var account = AccountService.shared
+  @Environment(\.colorScheme) private var scheme
   @Environment(\.dismiss) private var dismiss
   @Environment(\.horizontalSizeClass) private var horizontalSizeClass
   @Environment(\.pixelLength) private var pixel
@@ -49,6 +52,8 @@ struct AccountSignInView: View {
   @State private var promoOffer: PromoOffer?
   @State private var inviteHeldAtOpen = false
   @State private var showInviteField = false
+  @State private var showEmailField = AccountService.lastSignInProvider == .email
+  @State private var showDirectGithubFallback = false
   @FocusState private var focusedField: Field?
 
   private enum Field { case email, code, invite }
@@ -132,6 +137,10 @@ struct AccountSignInView: View {
         }
       }
       .onAppear {
+        if startWithEmail {
+          showEmailField = true
+          focusedField = .email
+        }
         guard account.isSignedIn, step != .machines else { return }
         withAnimation(stepAnimation) { step = .machines }
         Task { await account.loadMachines() }
@@ -198,81 +207,60 @@ struct AccountSignInView: View {
 
   private var identifierStep: some View {
     VStack(spacing: 12) {
-      VStack(spacing: 10) {
-        Text("Recommended")
-          .font(.caption2.weight(.medium))
-          .foregroundStyle(ADEColor.textSecondary)
-          .padding(.horizontal, 8)
-          .padding(.vertical, 3)
-          .background(ADEKit.track, in: Capsule())
-          .padding(.bottom, -4)
-        AccountProviderButton(
-          label: "Continue with GitHub",
-          identifier: "account-sign-in-github",
-          asset: "ProviderGitHub",
-          foreground: ADEColor.textPrimary,
-          isBusy: busy == .github
-        ) {
-          await signIn(.github) { try await account.signInWithOAuth(.github) }
-        }
+      AccountSocialProviderStack(
+        lastUsed: AccountService.lastSignInProvider,
+        busyProvider: socialBusyProvider,
+        showDirectGithubFallback: showDirectGithubFallback,
+        onGithub: { mode in await signInGithubOneStep(mode: mode) },
+        onApple: { await signIn(.apple) { try await account.signInWithApple() } },
+        onGoogle: { await signIn(.google) { try await account.signInWithOAuth(.google) } }
+      )
 
-        AccountProviderButton(
-          label: "Continue with Apple",
-          identifier: "account-sign-in-apple",
-          system: "apple.logo",
-          foreground: ADEColor.textPrimary,
-          isBusy: busy == .apple
-        ) {
-          await signIn(.apple) { try await account.signInWithApple() }
-        }
+      if showEmailField {
+        dividerLabel
 
-        AccountProviderButton(
-          label: "Continue with Google",
-          identifier: "account-sign-in-google",
-          glyph: .google,
-          foreground: ADEColor.textPrimary,
-          isBusy: busy == .google
-        ) {
-          await signIn(.google) { try await account.signInWithOAuth(.google) }
-        }
-      }
+        VStack(spacing: 10) {
+          HStack(spacing: 10) {
+            Image(systemName: "envelope")
+              .font(.body.weight(.medium))
+              .foregroundStyle(ADEColor.textSecondary)
+              .frame(width: 20)
+              .accessibilityHidden(true)
+            TextField(
+              "you@example.com", text: $email,
+              prompt: Text("you@example.com").foregroundStyle(ADEColor.textSecondary)
+            )
+              .accessibilityIdentifier("account-sign-in-email")
+              .textInputAutocapitalization(.never)
+              .autocorrectionDisabled()
+              .keyboardType(.emailAddress)
+              .textContentType(.emailAddress)
+              .submitLabel(.continue)
+              .focused($focusedField, equals: .email)
+              .onSubmit { Task { await continueWithEmail() } }
+          }
+          .signInControl(edge: focusedField == .email ? ADEColor.accent : ADEKit.edge)
+          .onTapGesture { focusedField = .email }
 
-      dividerLabel
-
-      VStack(spacing: 10) {
-        HStack(spacing: 10) {
-          Image(systemName: "envelope")
-            .font(.body.weight(.medium))
-            .foregroundStyle(ADEColor.textSecondary)
-            .frame(width: 20)
-            .accessibilityHidden(true)
-          TextField(
-            "you@example.com", text: $email,
-            prompt: Text("you@example.com").foregroundStyle(ADEColor.textSecondary)
-          )
-            // Agents drive this screen first, and an element with no identity
-            // leaves them tapping coordinates — the one query tier that
-            // survives nothing. See `ade-apple`.
-            .accessibilityIdentifier("account-sign-in-email")
-            .textInputAutocapitalization(.never)
-            .autocorrectionDisabled()
-            .keyboardType(.emailAddress)
-            .textContentType(.emailAddress)
-            .submitLabel(.continue)
-            .focused($focusedField, equals: .email)
-            .onSubmit { Task { await continueWithEmail() } }
+          primaryButton(
+            title: "Continue with email",
+            identifier: "account-sign-in-continue-email",
+            isBusy: busy == .email,
+            disabled: !emailLooksValid
+          ) {
+            await continueWithEmail()
+          }
         }
-        .signInControl(edge: focusedField == .email ? ADEColor.accent : ADEKit.edge)
-        .onTapGesture { focusedField = .email }
-
-        primaryButton(
-          title: "Continue with email",
-          identifier: "account-sign-in-continue-email",
-          isBusy: busy == .email,
-          disabled: !emailLooksValid
-        ) {
-          await continueWithEmail()
+      } else {
+        Button("Use email instead") {
+          withAnimation(stepAnimation) { showEmailField = true }
+          focusedField = .email
         }
+        .font(.footnote.weight(.medium))
+        .foregroundStyle(ADEColor.textSecondary)
+        .frame(minHeight: 40)
+        .buttonStyle(.plain)
+        .accessibilityIdentifier("account-sign-in-use-email")
       }
 
       VStack(spacing: 12) {
@@ -291,6 +279,27 @@ struct AccountSignInView: View {
     .onReceive(PendingInvite.fromLink) { held in
       inviteText = held
       inviteHeldAtOpen = true
+    }
+  }
+
+  private var socialBusyProvider: ADEAnalyticsSignInProvider? {
+    switch busy {
+    case .github: return .github
+    case .apple: return .apple
+    case .google: return .google
+    default: return nil
+    }
+  }
+
+  private func signInGithubOneStep(mode: String?) async {
+    let attemptedInstall = (mode ?? (AccountService.lastSignInProvider == .github ? "authorize" : "install")) == "install"
+    await signIn(.github) { try await account.signInWithGithubOneStep(mode: mode) }
+    // If an install-mode sign-in was cancelled or didn't complete (e.g. returning
+    // user landed on GitHub's Configure screen), offer direct authorize sign-in.
+    if !account.isSignedIn, attemptedInstall {
+      withAnimation(stepAnimation) { showDirectGithubFallback = true }
+    } else if account.isSignedIn {
+      showDirectGithubFallback = false
     }
   }
 
@@ -606,28 +615,13 @@ struct AccountSignInView: View {
       try await operation()
       ADEHaptics.success()
     } catch {
-      if Self.isUserCancellation(error) {
+      if AccountSignInCancellation.isUserCancellation(error) {
         // User dismissed Apple or the OAuth sheet; don't flash a red error banner.
       } else {
         showError(error, for: kind)
       }
     }
     if !finishingSignIn { busy = nil }
-  }
-
-  private static func isUserCancellation(_ error: Error) -> Bool {
-    if error is CancellationError { return true }
-    let nsError = error as NSError
-    if nsError.domain == ASAuthorizationError.errorDomain,
-       nsError.code == ASAuthorizationError.canceled.rawValue {
-      return true
-    }
-    if (error as? ASWebAuthenticationSessionError)?.code == .canceledLogin
-      || (nsError.domain == ASWebAuthenticationSessionError.errorDomain
-        && nsError.code == ASWebAuthenticationSessionError.Code.canceledLogin.rawValue) {
-      return true
-    }
-    return false
   }
 
   private func showError(_ error: Error, for kind: BusyKind? = nil) {
@@ -668,6 +662,79 @@ private extension View {
   }
 }
 
+enum AccountSignInCancellation {
+  static func isUserCancellation(_ error: Error) -> Bool {
+    if error is CancellationError { return true }
+    let nsError = error as NSError
+    if nsError.domain == ASAuthorizationError.errorDomain,
+       nsError.code == ASAuthorizationError.canceled.rawValue {
+      return true
+    }
+    if (error as? ASWebAuthenticationSessionError)?.code == .canceledLogin
+      || (nsError.domain == ASWebAuthenticationSessionError.errorDomain
+        && nsError.code == ASWebAuthenticationSessionError.Code.canceledLogin.rawValue) {
+      return true
+    }
+    return false
+  }
+}
+
+/// Shared GitHub / Apple / Google sign-in button stack used by both the launch
+/// gate (`MobileAccessGateView`) and the sign-in sheet (`AccountSignInView`).
+struct AccountSocialProviderStack: View {
+  let lastUsed: ADEAnalyticsSignInProvider?
+  let busyProvider: ADEAnalyticsSignInProvider?
+  let showDirectGithubFallback: Bool
+  let onGithub: @MainActor (_ mode: String?) async -> Void
+  let onApple: @MainActor () async -> Void
+  let onGoogle: @MainActor () async -> Void
+
+  var body: some View {
+    VStack(spacing: 10) {
+      AccountProviderButton(
+        label: "Continue with GitHub",
+        identifier: "account-sign-in-github",
+        asset: "ProviderGitHub",
+        prominent: true,
+        badge: lastUsed == .github ? "Last used" : nil,
+        isBusy: busyProvider == .github
+      ) {
+        await onGithub(nil)
+      }
+
+      if showDirectGithubFallback {
+        Button("Already installed? Sign in directly") {
+          Task { await onGithub("authorize") }
+        }
+        .font(.footnote.weight(.medium))
+        .foregroundStyle(ADEColor.accentText)
+        .buttonStyle(.plain)
+        .padding(.vertical, 2)
+      }
+
+      AccountProviderButton(
+        label: "Continue with Apple",
+        identifier: "account-sign-in-apple",
+        system: "apple.logo",
+        badge: lastUsed == .apple ? "Last used" : nil,
+        isBusy: busyProvider == .apple
+      ) {
+        await onApple()
+      }
+
+      AccountProviderButton(
+        label: "Continue with Google",
+        identifier: "account-sign-in-google",
+        glyph: .google,
+        badge: lastUsed == .google ? "Last used" : nil,
+        isBusy: busyProvider == .google
+      ) {
+        await onGoogle()
+      }
+    }
+  }
+}
+
 /// Reserve the same space on either side so the label stays centered
 /// across providers, even while one is waiting for a response.
 struct AccountProviderButton: View {
@@ -685,7 +752,8 @@ struct AccountProviderButton: View {
   var system: String?
   var asset: String?
   var glyph: Glyph = .none
-  let foreground: Color
+  var prominent: Bool = false
+  var badge: String? = nil
   let isBusy: Bool
   let action: () async -> Void
 
@@ -695,7 +763,8 @@ struct AccountProviderButton: View {
     system: String? = nil,
     asset: String? = nil,
     glyph: Glyph = .none,
-    foreground: Color,
+    prominent: Bool = false,
+    badge: String? = nil,
     isBusy: Bool,
     action: @escaping () async -> Void
   ) {
@@ -704,13 +773,22 @@ struct AccountProviderButton: View {
     self.system = system
     self.asset = asset
     self.glyph = glyph
-    self.foreground = foreground
+    self.prominent = prominent
+    self.badge = badge
     self.isBusy = isBusy
     self.action = action
   }
 
+  @Environment(\.colorScheme) private var scheme
+
+  private var ink: Color {
+    prominent ? (scheme == .dark ? ADEColor.pageBackground : Color.white) : ADEColor.textPrimary
+  }
+
   var body: some View {
-    Button {
+    let prominentFill = scheme == .dark ? Color.white : ADEColor.accentDeep
+    let secondaryFill = ADEKit.surface.opacity(scheme == .dark ? 0.52 : 0.85)
+    return Button {
       Task { await action() }
     } label: {
       HStack(spacing: 10) {
@@ -718,17 +796,33 @@ struct AccountProviderButton: View {
           .frame(width: 20, height: 20)
         Text(label)
           .font(.subheadline.weight(.semibold))
-          .foregroundStyle(foreground)
+          .foregroundStyle(ink)
           .multilineTextAlignment(.center)
           .padding(.vertical, 8)
           .frame(maxWidth: .infinity)
-        Color.clear
-          .frame(width: 20, height: 20)
-          .overlay {
-            if isBusy { ProgressView().controlSize(.small) }
+        Group {
+          if isBusy {
+            ProgressView().controlSize(.small).tint(prominent ? ink : nil)
+              .frame(width: 20, height: 20)
+          } else if let badge {
+            Text(badge)
+              .font(.caption2.weight(.semibold))
+              .foregroundStyle(prominent ? ink : ADEColor.accentText)
+              .padding(.horizontal, 7)
+              .padding(.vertical, 3)
+              .background(
+                prominent ? ink.opacity(0.14) : ADEColor.accent.opacity(0.14),
+                in: Capsule()
+              )
+          } else {
+            Color.clear.frame(width: 20, height: 20)
           }
+        }
       }
-      .signInControl(fill: ADEKit.surface.opacity(0.78))
+      .signInControl(
+        fill: prominent ? prominentFill : secondaryFill,
+        edge: prominent ? .clear : ADEKit.edge
+      )
     }
     .buttonStyle(.plain)
     .accessibilityLabel(label)
@@ -740,7 +834,7 @@ struct AccountProviderButton: View {
     if let system {
       Image(systemName: system)
         .font(.system(size: 18, weight: .medium))
-        .foregroundStyle(foreground)
+        .foregroundStyle(ink)
     } else if let asset {
       // A template, in the row's text colour: the GitHub mark ships white
       // and vanished on the light card.
@@ -748,7 +842,7 @@ struct AccountProviderButton: View {
         .renderingMode(.template)
         .resizable()
         .aspectRatio(contentMode: .fit)
-        .foregroundStyle(foreground)
+        .foregroundStyle(ink)
     } else if glyph == .google {
       GoogleGlyph()
     }

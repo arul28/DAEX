@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { ArrowSquareOut, Copy, Lightning, PaperPlaneRight } from "@phosphor-icons/react";
 import { CloudLogo } from "../remoteTargets/cloudBrand";
 import { SetupSteps, type SetupStep, type SetupStepState } from "./SetupSteps";
@@ -241,11 +241,32 @@ function SignInDetail({ signIn, instanceId, launchId }: { signIn: CloudLaunchSig
 type CardPhase = "working" | "ready" | "failed" | "cancelled";
 
 const CARD_TITLE: Record<CardPhase, string> = {
-  working: `Getting ${BRAND.CLOUD_NAME} ready`,
+  working: "Starting your cloud computer",
   ready: `Your chat is on ${BRAND.CLOUD_NAME}`,
-  failed: `${BRAND.CLOUD_NAME} couldn't start this chat`,
+  failed: "The chat didn't start",
   cancelled: "Chat cancelled",
 };
+
+function formatElapsedMmSs(ms: number): string {
+  const totalSec = Math.max(0, Math.floor(ms / 1000));
+  const min = Math.floor(totalSec / 60);
+  const sec = totalSec % 60;
+  return `${min}:${sec < 10 ? "0" : ""}${sec}`;
+}
+
+function liveStepHeadline(rows: readonly SetupStep[], repoLabel: string | null, phase: CardPhase): string {
+  if (phase === "cancelled") return "Cancelled";
+  if (phase === "failed") return "Couldn't start";
+  if (phase === "ready") return "Ready";
+  const active = rows.find((row) => row.state === "running" || row.state === "waiting")
+    ?? rows.find((row) => row.state === "failed")
+    ?? rows.find((row) => row.state === "todo");
+  if (!active) return "Opening chat…";
+  if (active.id === "computer") return `${active.title}…`;
+  if (active.id === "repo") return repoLabel ? `Cloning ${repoLabel}…` : "Cloning repository…";
+  if (active.id === "sign-in") return `${active.title}…`;
+  return "Starting the agent…";
+}
 
 function cardPhaseOf(entry: AccountCloudLaunchEntry): CardPhase {
   const record = entry.record;
@@ -380,19 +401,57 @@ function firstWords(text: string): string {
   return words.length > 6 ? `${head}…` : head;
 }
 
-/** The step happening now (or the one that failed), with how many of the steps are done. */
-function CompactSteps({ rows }: { rows: readonly SetupStep[] }) {
-  const done = rows.filter((row) => row.state === "done").length;
-  const current = rows.find((row) => row.state === "failed")
-    ?? rows.find((row) => row.state === "running" || row.state === "waiting")
-    ?? rows.find((row) => row.state === "todo");
-  if (!current) return null;
+/** 4-segment progress bar + single live status line, with full step list tucked under Details. */
+function CompactSteps({ rows, repoLabel, phase }: { rows: readonly SetupStep[]; repoLabel: string | null; phase: CardPhase }) {
+  const [detailsOpen, setDetailsOpen] = useState(false);
+  const waitingSignIn = rows.find((row) => row.id === "sign-in" && row.state === "waiting" && row.detail);
+  const computerDetail = rows.find((row) => row.id === "computer" && (row.state === "waiting" || row.state === "running") && row.detail);
+  const activeDetail = waitingSignIn ?? computerDetail ?? null;
+  const headline = liveStepHeadline(rows, repoLabel, phase);
+
   return (
-    <div className="flex flex-col gap-1">
-      <SetupSteps steps={[current]} label={`Getting ${BRAND.CLOUD_NAME} ready`} />
-      <span className="px-1 text-[11.5px]" style={{ color: "var(--kit-text-3)" }}>
-        {done} of {rows.length} steps done
-      </span>
+    <div className="flex flex-col gap-2">
+      <div className="flex items-center gap-1" aria-hidden="true">
+        {rows.map((row) => {
+          const bg = row.state === "done"
+            ? "var(--kit-accent, #6d4aff)"
+            : row.state === "failed"
+              ? "var(--kit-danger, #f87171)"
+              : row.state === "running" || row.state === "waiting"
+                ? "color-mix(in srgb, var(--kit-accent, #6d4aff) 55%, transparent)"
+                : "var(--kit-rule, rgba(255,255,255,0.12))";
+          return (
+            <span
+              key={row.id}
+              className="h-1 flex-1 rounded-full transition-colors duration-300"
+              style={{ backgroundColor: bg }}
+            />
+          );
+        })}
+      </div>
+      <div className="flex items-center justify-between gap-2 px-0.5 text-[12px]">
+        <span className="min-w-0 truncate" style={{ color: "var(--kit-text-2)" }}>{headline}</span>
+        <button
+          type="button"
+          className="shrink-0 cursor-pointer border-0 bg-transparent p-0 text-[11.5px] font-medium"
+          style={{ color: "var(--kit-text-3)" }}
+          aria-expanded={detailsOpen}
+          onClick={() => setDetailsOpen((open) => !open)}
+        >
+          {detailsOpen ? "Hide details" : "Details"}
+        </button>
+      </div>
+      {activeDetail?.detail ? (
+        <div className="px-0.5">{activeDetail.detail}</div>
+      ) : null}
+      {detailsOpen ? (
+        <SetupSteps
+          steps={activeDetail?.detail
+            ? rows.map((row) => (row.id === activeDetail.id ? { ...row, detail: undefined } : row))
+            : rows}
+          label={`Getting ${BRAND.CLOUD_NAME} ready`}
+        />
+      ) : null}
     </div>
   );
 }
@@ -432,10 +491,7 @@ export function CloudSetupCard({
   entry: AccountCloudLaunchEntry;
   /** The started chat's state, when known; the ready line says it. */
   chatState?: LaunchChatState | null;
-  /**
-   * Above a composer, where height is short: only the step that is happening
-   * now (or failed), with how many are done, and no closing note.
-   */
+  /** Above a composer, where height is tight: omits the closing reassurance note. */
   compact?: boolean;
   /** Opens the chat on the cloud computer once it exists. */
   onOpenChat?: (record: CloudLaunchRecord) => void;
@@ -517,13 +573,32 @@ export function CloudSetupCard({
   const canQueue = working && record != null;
   // Two cards side by side tell apart by their lane, or by the first words of the message.
   const cardName = launchCardName(entry);
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  useEffect(() => {
+    if (!working) return;
+    const timer = window.setInterval(() => setNowMs(Date.now()), 1_000);
+    return () => window.clearInterval(timer);
+  }, [working]);
+  const startedAtMs = record?.createdAt ?? null;
+  const elapsedLabel = working && startedAtMs ? formatElapsedMmSs(nowMs - startedAtMs) : null;
+  const typicalLabel = isWarmSnapshotLaunch(record?.snapshot) ? "usually ~10s" : "usually ~30s";
+  const rawOrigin = entry.request?.project?.origin?.trim() ?? "";
+  const repoLabel = rawOrigin ? rawOrigin.replace(/^https?:\/\/[^/]+\//i, "").replace(/\.git$/i, "") : null;
+  const isWaitingSignIn = record?.state === "waiting_for_sign_in";
+  const headerTitle = isWaitingSignIn
+    ? `Sign in to ${signIn?.label ?? providerLabel(provider)} to start`
+    : CARD_TITLE[phase];
 
   return (
     <section className="kit-card ade-project-cloud w-full" aria-label={`Getting ${BRAND.CLOUD_NAME} ready`} data-testid="ade-cloud-setup-card">
       <header className="kit-card-head">
         <span className="ade-project-well"><CloudLogo size={14} /></span>
-        <span className="min-w-0">{CARD_TITLE[phase]}</span>
-        {cardName ? (
+        <span className="min-w-0">{headerTitle}</span>
+        {elapsedLabel ? (
+          <span className="ml-auto shrink-0 font-mono text-[11px] font-normal" style={{ color: "var(--kit-text-3)" }}>
+            {elapsedLabel} · {typicalLabel}
+          </span>
+        ) : cardName ? (
           <span className="min-w-0 truncate font-normal" style={{ color: "var(--kit-text-3)" }} title={cardName}>{cardName}</span>
         ) : null}
         {working && record ? (
@@ -538,11 +613,7 @@ export function CloudSetupCard({
         ) : null}
       </header>
       <div className="kit-card-body flex flex-col gap-2.5" style={{ paddingTop: 4 }}>
-        {compact ? (
-          <CompactSteps rows={rows} />
-        ) : (
-          <SetupSteps steps={rows} label={`Getting ${BRAND.CLOUD_NAME} ready`} />
-        )}
+        <CompactSteps rows={rows} repoLabel={repoLabel} phase={phase} />
         {!failed && phase !== "cancelled" && shouldShowFirstLaunchSnapshotNotice(record?.snapshot) ? (
           <p
             data-testid="cloud-setup-snapshot-notice"
@@ -632,7 +703,7 @@ export function CloudSetupCard({
         ) : null}
         {working && !compact ? (
           <p className="m-0 text-[11.5px]" style={{ color: "var(--kit-text-3)" }}>
-            You can close this tab. Your message sends when the computer is ready.
+            Safe to leave, it sends when ready.
           </p>
         ) : null}
       </div>

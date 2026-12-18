@@ -59,6 +59,7 @@ function webClerkSignInSetup(accountClient: BrowserAccountClient, resumeOAuth: b
   if (!fapiBase) return undefined;
   return {
     fapiBase,
+    directoryBaseUrl: accountClient.getDirectoryBaseUrl(),
     fresh: accountClient.signedOutByUser(),
     oauthReturnUrl: `${window.location.origin}${WEB_CLIENT_SIGN_IN_RETURN_PATH}`,
     resumeOAuth,
@@ -165,12 +166,21 @@ export function WebClientBoot() {
         const handoffSurface = handoffSignupSurface(window.location.search);
         // The computer's sign-in carries its code on this address, never in this browser's own held code.
         const handoffPromo = codeInUrl?.kind === "promo" ? codeInUrl.code : null;
+        // Strip single-use GitHub auth return parameters from the address bar
+        // while keeping `continue`, `surface`, and `invite` intact (landingUrl still holds them).
+        if (window.location.search.includes("githubAuth=")) {
+          const clean = new URL(window.location.href);
+          for (const key of ["githubAuth", "status", "setup", "code"]) clean.searchParams.delete(key);
+          window.history.replaceState(null, "", `${clean.pathname}${clean.search}`);
+        }
         const setup: ClerkSignInSetup | undefined = handoffFapiBase
           ? {
               fapiBase: handoffFapiBase,
+              directoryBaseUrl: accountClient.getDirectoryBaseUrl(),
               fresh: handoff.fresh,
               oauthReturnUrl: `${window.location.origin}${WEB_CLIENT_SIGN_IN_RETURN_PATH}?continue=${encodeURIComponent(handoff.continueUrl)}${handoffSurface ? `&surface=${handoffSurface}` : ""}${handoffPromo ? `&invite=${handoffPromo}` : ""}`,
               resumeOAuth: path === WEB_CLIENT_SIGN_IN_RETURN_PATH,
+              landingUrl,
               ...(handoffSurface
                 ? {
                     signupOrigin: {

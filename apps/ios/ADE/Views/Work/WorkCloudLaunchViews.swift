@@ -571,6 +571,7 @@ struct WorkCloudLaunchSetupCard: View {
   @State private var busy: String?
   @State private var cancelError: String?
   @State private var cancelConfirmationPresented = false
+  @State private var detailsExpanded = false
 
   private var record: CloudLaunchRecord? { entry.record }
   private var steps: CloudSetupStepStates { workCloudLaunchSteps(entry) }
@@ -584,57 +585,97 @@ struct WorkCloudLaunchSetupCard: View {
       header
       WorkChatLaunchProgressRail(segments: workCloudLaunchRail(entry))
         .padding(.top, 12)
-        .padding(.bottom, 4)
-      VStack(alignment: .leading, spacing: 0) {
-        stepLine(
-          "cloud",
-          "Start computer",
-          steps.computer,
-          detail: record?.state == "needs_approval"
-            ? "Waiting for you"
-            : (record?.snapshot?.used == true ? cloudWarmSnapshotLabel : nil)
-        )
-        // A Mac waits for a free one, then starts: the server's sentence while it does.
-        if record?.state == "making", record?.os == "mac", let message = nonEmptyTrimmed(record?.mac?.message) {
-          Text(message)
+      HStack(spacing: 8) {
+        if !entry.failed && !running && !entry.cancelled {
+          ProgressView()
+            .controlSize(.mini)
+            .tint(ADEColor.textMuted)
+        }
+        Text(workCloudLaunchStatusLine(entry, providerLabel: providerLabel))
+          .font(.caption.weight(.medium))
+          .foregroundStyle(entry.failed && !entry.cancelled ? ADEColor.warning : ADEColor.textSecondary)
+          .lineLimit(1)
+          .truncationMode(.tail)
+        Spacer(minLength: 8)
+        Button {
+          withAnimation(ADEMotion.quick(reduceMotion: reduceMotion)) { detailsExpanded.toggle() }
+        } label: {
+          HStack(spacing: 3) {
+            Text("Details")
+            Image(systemName: "chevron.down")
+              .font(.system(size: 9, weight: .semibold))
+              .rotationEffect(.degrees(detailsExpanded ? 180 : 0))
+          }
+          .font(.caption.weight(.medium))
+          .foregroundStyle(ADEColor.textMuted)
+          .padding(.vertical, 4)
+        }
+        .buttonStyle(.plain)
+        if canCancel {
+          Text("·")
+            .font(.caption)
+            .foregroundStyle(ADEColor.textMuted.opacity(0.5))
+          Button(entry.isLane ? "Stop" : "Cancel") {
+            cancelConfirmationPresented = true
+          }
+          .font(.caption.weight(.medium))
+          .foregroundStyle(ADEColor.textMuted)
+          .padding(.vertical, 4)
+          .buttonStyle(.plain)
+          .disabled(busy != nil)
+        }
+      }
+      .padding(.top, 10)
+      if record?.state == "making", record?.os == "mac", let message = nonEmptyTrimmed(record?.mac?.message) {
+        Text(message)
+          .font(.caption)
+          .foregroundStyle(ADEColor.textSecondary)
+          .fixedSize(horizontal: false, vertical: true)
+          .padding(.top, 4)
+      }
+      if record?.state == "needs_approval", let link = record?.approvalUrl.flatMap(URL.init(string:)) {
+        HStack(spacing: 8) {
+          Text("Confirm the computer's sign-in to your account.")
             .font(.caption)
             .foregroundStyle(ADEColor.textSecondary)
             .fixedSize(horizontal: false, vertical: true)
-            .padding(.leading, 32)
-            .padding(.bottom, 8)
+          Spacer(minLength: 4)
+          WorkChatLaunchCapsuleButton(title: "Confirm", symbol: "checkmark", primary: true) { openURL(link) }
         }
-        if record?.state == "needs_approval", let link = record?.approvalUrl.flatMap(URL.init(string:)) {
-          HStack(spacing: 8) {
-            Text("Confirm the computer's sign-in to your account.")
-              .font(.caption)
-              .foregroundStyle(ADEColor.textSecondary)
-              .fixedSize(horizontal: false, vertical: true)
-            Spacer(minLength: 4)
-            WorkChatLaunchCapsuleButton(title: "Confirm", symbol: "checkmark", primary: true) { openURL(link) }
+        .padding(.top, 6)
+      }
+      if !entry.isLane, steps.signIn == .waiting, let signIn = record?.signIn {
+        CloudSignInStepDetail(signIn: signIn, instanceId: record?.instanceId, launchId: entry.launchId) {
+          await launches.refresh(entry.launchId, using: syncService)
+        }
+        .padding(.top, 8)
+      }
+      if detailsExpanded {
+        VStack(alignment: .leading, spacing: 0) {
+          WorkChatLaunchHairline()
+          stepLine(
+            "cloud",
+            "Start computer",
+            steps.computer,
+            detail: record?.state == "needs_approval"
+              ? "Waiting for you"
+              : (record?.snapshot?.used == true ? cloudWarmSnapshotLabel : nil)
+          )
+          WorkChatLaunchHairline()
+          if entry.isLane {
+            stepLine("arrow.triangle.branch", "Check out the branch", steps.repo)
+            WorkChatLaunchHairline()
+            stepLine("checkmark", "Lane ready", running ? .done : steps.send)
+          } else {
+            stepLine("icloud.and.arrow.down", "Clone repository", steps.repo)
+            WorkChatLaunchHairline()
+            stepLine("person.badge.key", "Sign in to \(providerLabel)", steps.signIn,
+                     detail: steps.signIn == .waiting ? "Waiting for you" : nil)
+            WorkChatLaunchHairline()
+            stepLine("sparkles", "Start agent", steps.send)
           }
-          .padding(.leading, 32)
-          .padding(.bottom, 8)
         }
-        WorkChatLaunchHairline()
-        if entry.isLane {
-          stepLine("arrow.triangle.branch", "Check out the branch", steps.repo)
-          WorkChatLaunchHairline()
-          stepLine("checkmark", "Lane ready", running ? .done : steps.send)
-        } else {
-          stepLine("icloud.and.arrow.down", "Clone repository", steps.repo)
-          WorkChatLaunchHairline()
-          stepLine("person.badge.key", "Sign in to \(providerLabel)", steps.signIn,
-                   detail: steps.signIn == .waiting ? "Waiting for you" : nil)
-          if steps.signIn == .waiting, let signIn = record?.signIn {
-            CloudSignInStepDetail(signIn: signIn, instanceId: record?.instanceId, launchId: entry.launchId) {
-              await launches.refresh(entry.launchId, using: syncService)
-            }
-            .padding(.leading, 32)
-            .padding(.bottom, 8)
-          }
-          WorkChatLaunchHairline()
-          stepLine("sparkles", "Start agent", steps.send)
-        }
+        .padding(.top, 4)
       }
       if !entry.failed, !entry.cancelled, record?.snapshot?.showsFirstLaunchNotice == true {
         HStack(alignment: .top, spacing: 6) {
@@ -756,11 +797,11 @@ struct WorkCloudLaunchSetupCard: View {
       return "Making a new computer"
     }
     if entry.cancelled { return "Chat cancelled" }
-    if entry.failed { return "Couldn't start the chat" }
+    if entry.failed { return "The chat didn't start" }
     if record?.sessionId != nil { return "Opening the chat" }
     if record?.state == "needs_approval" { return "Confirm the computer" }
-    if record?.state == "waiting_for_sign_in" { return "Sign in to \(providerLabel) to start the chat" }
-    return "Setting up \(Brand.cloudName)"
+    if record?.state == "waiting_for_sign_in" { return "Sign in to \(providerLabel) to start" }
+    return "Starting your cloud computer"
   }
 
   private var headerSymbol: String {
@@ -770,8 +811,9 @@ struct WorkCloudLaunchSetupCard: View {
   }
 
   private var header: some View {
-    HStack(alignment: .top, spacing: 10) {
-      WorkChatLaunchStageTile(symbol: headerSymbol, status: phaseStatus, size: 26)
+    let showsSubtitleRows = running || record?.autoSize != nil
+    return HStack(alignment: showsSubtitleRows ? .top : .center, spacing: 10) {
+      WorkChatLaunchStageTile(symbol: headerSymbol, status: phaseStatus, size: 28)
       VStack(alignment: .leading, spacing: 6) {
         HStack(alignment: .firstTextBaseline, spacing: 8) {
           // The title wraps rather than cut; the time beside it never shrinks.
@@ -784,21 +826,28 @@ struct WorkCloudLaunchSetupCard: View {
           Spacer(minLength: 8)
           // Only while it runs: ADE Cloud keeps no end time to measure a finished one to.
           if !entry.failed && !running {
-            WorkChatLaunchDurationText(startedAt: workCloudLaunchStartedAt(entry), endedAt: nil, isLive: true)
-              .accessibilityLabel("Elapsed")
-              .layoutPriority(2)
+            HStack(spacing: 4) {
+              WorkChatLaunchDurationText(startedAt: workCloudLaunchStartedAt(entry), endedAt: nil, isLive: true)
+              Text("· \(record?.snapshot?.used == true ? "~10s" : "~30s")")
+                .font(.caption2.monospacedDigit())
+                .foregroundStyle(ADEColor.textMuted)
+            }
+            .accessibilityLabel("Elapsed")
+            .layoutPriority(2)
           }
         }
-        // All chips on one line when they fit whole; else the lane gets its
-        // own line and the computer's chips go under it.
-        ViewThatFits(in: .horizontal) {
-          HStack(spacing: 6) {
-            laneChip
-            computerChips
-          }
-          VStack(alignment: .leading, spacing: 6) {
-            laneChip
-            HStack(spacing: 6) { computerChips }
+        // Progressive disclosure: hide lane/OS/size chips while starting so the
+        // card stays focused on progress; show them once the computer is ready.
+        if running {
+          ViewThatFits(in: .horizontal) {
+            HStack(spacing: 6) {
+              laneChip
+              computerChips
+            }
+            VStack(alignment: .leading, spacing: 6) {
+              laneChip
+              HStack(spacing: 6) { computerChips }
+            }
           }
         }
         if let autoSize = record?.autoSize {
@@ -868,14 +917,19 @@ struct WorkCloudLaunchSetupCard: View {
 
   // MARK: Actions
 
+  /// While a cloud launch is actively starting, Cancel lives quietly inline
+  /// beside Details so the card doesn't render an empty hairline footer strip.
+  private var canCancel: Bool {
+    !entry.failed && !running && record != nil
+  }
+
   @ViewBuilder
   private var footer: some View {
-    let canCancel = !entry.failed && !running && record != nil
     // A failed launch a later one replaced is not retried (a second computer).
     let canRetry = entry.failed && !entry.cancelled && !launches.isReplaced(entry.launchId, instances: syncService.cloudServerInstances)
     let canOpen = showsOpen && running && !entry.isLane && record?.sessionId != nil
     let canHide = entry.failed || (running && entry.isLane)
-    if canCancel || canRetry || canOpen || canHide {
+    if canRetry || canOpen || canHide {
       VStack(alignment: .leading, spacing: 0) {
         WorkChatLaunchHairline()
           .padding(.top, 8)
@@ -902,15 +956,6 @@ struct WorkCloudLaunchSetupCard: View {
           }
           if canHide {
             WorkChatLaunchCapsuleButton(title: "Hide", symbol: "eye.slash") { launches.hide(entry.launchId) }
-          }
-          if canCancel {
-            WorkChatLaunchCapsuleButton(
-              title: entry.isLane ? "Stop" : "Cancel",
-              symbol: "xmark",
-              busy: busy == "cancel"
-            ) {
-              cancelConfirmationPresented = true
-            }
           }
         }
         .disabled(busy != nil)

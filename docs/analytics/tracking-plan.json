@@ -765,7 +765,7 @@
       ],
       "owner": "apps/ios/ADE/Services/ProductAnalytics.swift",
       "source": "ios",
-      "purpose": "A phone-local control was used, by feature and outcome. Feature cloud_invite carries action invite_link_copied or invite_code_entered. Feature machines (Settings › Machines) carries action removed_from_account (signed the computer out), forgotten (hid it from the machine list; still signed in) or shown_again, with outcome completed or failure; never a machine key, name or account id. Feature updates carries action canary_fleet_update (a canary-first Update all of two or more computers from the phone) with outcome completed, canary_failed, canary_timeout or cancelled, once per outcome a session; never a machine, a version or the reason.",
+      "purpose": "A phone-local control was used, by feature and outcome. Feature cloud_invite carries action invite_link_copied or invite_code_entered. Feature machines (Settings › Machines) carries action removed_from_account (signed the computer out), forgotten (hid it from the machine list; still signed in) or shown_again, with outcome completed or failure; never a machine key, name or account id. Feature updates carries action canary_fleet_update (a canary-first Update all of two or more computers from the phone) with outcome completed, canary_failed, canary_timeout or cancelled, once per outcome a session; never a machine, a version or the reason. Feature onboarding carries action start_card_repo_tapped (outcome completed) or free_models_tracking_recovery (outcome shown, opencode_zen, own_plan or settings).",
       "properties": [
         "feature",
         "action",

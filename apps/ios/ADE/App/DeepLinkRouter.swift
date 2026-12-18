@@ -242,12 +242,15 @@ final class DeepLinkRouter {
       else { return }
       routeLinearIssue(identifier: identifier, url: url)
     case "github":
-      // `ade://github/connected?signIn=…&status=…` ends the account's GitHub
-      // sign-in when the web session did not catch it (the browser opened the
-      // link instead); `ade://github/installed` comes back from the App's
-      // install page. Both only re-read state; neither carries a credential.
+      // `ade://github/auth?signIn=…&status=…&code=…` finishes a 1-step GitHub
+      // account sign-in if the callback returns via Safari / GitHub Mobile;
+      // `ade://github/connected?signIn=…&status=…` ends a GitHub App connect
+      // when the web session did not catch it; `ade://github/installed` comes
+      // back from the App's install page.
       routedCount += 1
       switch pathComponents.first?.lowercased() {
+      case "auth":
+        AccountService.shared.handleGithubOneStepAuthCallback(url)
       case "connected":
         let callback = GitHubConnectCallback(url: url)
         Task { await GitHubAccountConnection.shared.handleConnectedLink(callback) }

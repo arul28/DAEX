@@ -1540,6 +1540,7 @@ final class AccountService: ObservableObject {
         actions: emailAuthActions()
       )
       authenticationOutcome = emailVerificationKind == .signUp ? .newAccount : .returningUser
+      Self.saveLastSignInProvider(.email)
       finishInteractiveSignIn()
       ProductAnalytics.shared.captureSignInOutcome(
         authenticationOutcome == .newAccount ? .newAccount : .returningUser,
@@ -1563,6 +1564,7 @@ final class AccountService: ObservableObject {
         ))
       }
       authenticationOutcome = Self.outcome(from: result)
+      Self.saveLastSignInProvider(analyticsProvider(provider))
       finishInteractiveSignIn()
       ProductAnalytics.shared.captureSignInOutcome(
         authenticationOutcome == .newAccount ? .newAccount : .returningUser,
@@ -1629,6 +1631,7 @@ final class AccountService: ObservableObject {
         return try await Self.finishSignUp(in: transferResult)
       }
       authenticationOutcome = Self.outcome(from: result)
+      Self.saveLastSignInProvider(.apple)
       finishInteractiveSignIn()
       ProductAnalytics.shared.captureSignInOutcome(
         authenticationOutcome == .newAccount ? .newAccount : .returningUser,
@@ -1637,6 +1640,243 @@ final class AccountService: ObservableObject {
     } catch {
       recordSignInFailure(provider: .apple, error: error)
       throw error
+    }
+  }
+
+  // MARK: - Last-used sign-in provider & 1-step GitHub sign-in
+
+  private static let lastSignInProviderKey = "ade.ios.lastSignInProvider"
+
+  static var lastSignInProvider: ADEAnalyticsSignInProvider? {
+    guard let raw = UserDefaults.standard.string(forKey: lastSignInProviderKey) else { return nil }
+    return ADEAnalyticsSignInProvider(rawValue: raw)
+  }
+
+  static func saveLastSignInProvider(_ provider: ADEAnalyticsSignInProvider) {
+    UserDefaults.standard.set(provider.rawValue, forKey: lastSignInProviderKey)
+  }
+
+  private struct GithubOneStepStartBody: Encodable {
+    let client = "ios"
+    let mode: String
+    let clientScheme: String
+    let signupOrigin = SignupOrigin()
+    struct SignupOrigin: Encodable { let surface = "ios" }
+  }
+
+  private struct GithubOneStepStartAnswer: Decodable {
+    let signInId: String
+    let authorizeUrl: String
+    let redeemSecret: String
+  }
+
+  private struct GithubOneStepRedeemBody: Encodable {
+    let signInId: String
+    let redeemSecret: String
+    let callbackCode: String
+  }
+
+  private struct GithubOneStepRedeemAnswer: Decodable {
+    let status: String
+    let resultCode: String?
+    let ticket: String?
+    let isNewAccount: Bool?
+  }
+
+  private struct PendingGithubOneStep {
+    let signInId: String
+    let redeemSecret: String
+    let baseURL: URL
+  }
+
+  private var githubOneStepWebSession: ASWebAuthenticationSession?
+  private var githubOneStepContinuation: CheckedContinuation<URL, Error>?
+  private var pendingGithubOneStep: PendingGithubOneStep?
+  private let githubOneStepAnchor = AccountWebAuthAnchor()
+
+  /// Completes a 1-step GitHub auth session when Safari or GitHub Mobile hands
+  /// the `ade://github/auth` callback back via `.onOpenURL` — either while
+  /// `ASWebAuthenticationSession` is still open or after it dismissed.
+  func handleGithubOneStepAuthCallback(_ url: URL) {
+    guard let pending = pendingGithubOneStep else { return }
+    let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
+    guard items.first(where: { $0.name == "signIn" })?.value == pending.signInId else { return }
+    if let continuation = githubOneStepContinuation {
+      githubOneStepContinuation = nil
+      let session = githubOneStepWebSession
+      githubOneStepWebSession = nil
+      session?.cancel()
+      continuation.resume(returning: url)
+      return
+    }
+    Task { @MainActor in
+      do {
+        try await redeemGithubOneStep(callbackURL: url, pending: pending)
+      } catch {
+        recordSignInFailure(provider: .github, error: error)
+        if !AccountSignInCancellation.isUserCancellation(error) {
+          lastError = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+        }
+      }
+    }
+  }
+
+  /// One-step "Continue with GitHub": installs & authorizes the DAEX GitHub App,
+  /// creates/links the Clerk account (auto-linking on verified email), saves the
+  /// repo grant, and redeems a single-use Clerk sign-in ticket. Falls back to
+  /// Clerk's standard GitHub OAuth if the directory route isn't enabled yet or
+  /// if the matched Clerk account requires 2FA.
+  func signInWithGithubOneStep(mode explicitMode: String? = nil) async throws {
+    guard let baseURL = AccountConfig.directoryBaseURL else {
+      try await signInWithOAuth(.github)
+      return
+    }
+    lastError = nil
+    let scheme = GitHubAccountConnection.clientScheme
+    let mode = explicitMode ?? (Self.lastSignInProvider == .github ? "authorize" : "install")
+    do {
+      var startReq = URLRequest(url: baseURL.appendingPathComponent("github/app/auth/start"))
+      startReq.httpMethod = "POST"
+      startReq.setValue("application/json", forHTTPHeaderField: "Content-Type")
+      startReq.setValue("application/json", forHTTPHeaderField: "Accept")
+      startReq.timeoutInterval = 15
+      startReq.httpBody = try JSONEncoder().encode(GithubOneStepStartBody(mode: mode, clientScheme: scheme))
+
+      let (startData, startResp) = try await URLSession.adeAccount.data(for: startReq)
+      guard let startHttp = startResp as? HTTPURLResponse else {
+        throw AccountError.message("Couldn't reach \(Brand.name) to start GitHub sign-in.")
+      }
+      if startHttp.statusCode == 503 || startHttp.statusCode == 404 {
+        try await signInWithOAuth(.github)
+        return
+      }
+      guard (200..<300).contains(startHttp.statusCode),
+            let started = try? JSONDecoder().decode(GithubOneStepStartAnswer.self, from: startData),
+            let authorizeURL = URL(string: started.authorizeUrl) else {
+        throw AccountError.message("GitHub sign-in isn't available right now. Try again.")
+      }
+
+      let pending = PendingGithubOneStep(
+        signInId: started.signInId,
+        redeemSecret: started.redeemSecret,
+        baseURL: baseURL
+      )
+      pendingGithubOneStep = pending
+      let callbackURL = try await presentGithubOneStepWebAuth(url: authorizeURL, scheme: scheme)
+      try await redeemGithubOneStep(callbackURL: callbackURL, pending: pending)
+    } catch {
+      recordSignInFailure(provider: .github, error: error)
+      throw error
+    }
+  }
+
+  private func redeemGithubOneStep(callbackURL: URL, pending: PendingGithubOneStep) async throws {
+    let items = URLComponents(url: callbackURL, resolvingAgainstBaseURL: false)?.queryItems ?? []
+    let returnedSignInId = items.first { $0.name == "signIn" }?.value
+    let status = items.first { $0.name == "status" }?.value
+    let callbackCode = items.first { $0.name == "code" }?.value ?? ""
+    if status == "denied" {
+      if pendingGithubOneStep?.signInId == pending.signInId { pendingGithubOneStep = nil }
+      throw CancellationError()
+    }
+    if status == "requested" {
+      if pendingGithubOneStep?.signInId == pending.signInId { pendingGithubOneStep = nil }
+      throw AccountError.message("Your organization needs to approve the \(Brand.name) GitHub App first.")
+    }
+    guard returnedSignInId == pending.signInId, !callbackCode.isEmpty else {
+      throw AccountError.message("GitHub sign-in didn't finish. Try again.")
+    }
+
+    var redeemReq = URLRequest(url: pending.baseURL.appendingPathComponent("github/app/auth/redeem"))
+    redeemReq.httpMethod = "POST"
+    redeemReq.setValue("application/json", forHTTPHeaderField: "Content-Type")
+    redeemReq.setValue("application/json", forHTTPHeaderField: "Accept")
+    redeemReq.timeoutInterval = 15
+    redeemReq.httpBody = try JSONEncoder().encode(
+      GithubOneStepRedeemBody(
+        signInId: pending.signInId,
+        redeemSecret: pending.redeemSecret,
+        callbackCode: callbackCode
+      )
+    )
+
+    let (redeemData, redeemResp) = try await URLSession.adeAccount.data(for: redeemReq)
+    guard let redeemHttp = redeemResp as? HTTPURLResponse,
+          (200..<300).contains(redeemHttp.statusCode),
+          let redeemed = try? JSONDecoder().decode(GithubOneStepRedeemAnswer.self, from: redeemData) else {
+      throw AccountError.message("GitHub sign-in didn't finish. Try again.")
+    }
+    if pendingGithubOneStep?.signInId == pending.signInId { pendingGithubOneStep = nil }
+    if redeemed.resultCode == "denied" { throw CancellationError() }
+    if redeemed.resultCode == "two_factor_required" {
+      // Matched account requires second-factor verification; hand off to Clerk OAuth.
+      try await signInWithOAuth(.github)
+      return
+    }
+    if redeemed.resultCode == "account_locked" {
+      throw AccountError.message("This account is temporarily locked. Try again later or contact support.")
+    }
+    if redeemed.resultCode == "no_verified_email" {
+      throw AccountError.message("GitHub didn't share a verified email address. Verify your email on GitHub or try another option.")
+    }
+    guard redeemed.status == "done", let ticket = redeemed.ticket, !ticket.isEmpty else {
+      throw AccountError.message("GitHub sign-in didn't finish. Try again.")
+    }
+
+    let signIn = try await signInStep {
+      try await Clerk.shared.auth.signInWithTicket(ticket)
+    }
+    guard signIn.status == .complete,
+          let sessionId = signIn.createdSessionId,
+          !sessionId.isEmpty else {
+      throw AccountError.message("Your account needs another sign-in step. Try signing in directly.")
+    }
+    if Clerk.shared.session?.id != sessionId {
+      try await Clerk.shared.auth.setActive(sessionId: sessionId)
+    }
+    guard accountSessionStatusAllowsAccess(Clerk.shared.session?.status),
+          Clerk.shared.user != nil else {
+      throw AccountError.message("GitHub sign-in didn't finish. Try again.")
+    }
+    authenticationOutcome = redeemed.isNewAccount == true ? .newAccount : .returningUser
+    Self.saveLastSignInProvider(.github)
+    finishInteractiveSignIn()
+    ProductAnalytics.shared.captureSignInOutcome(
+      authenticationOutcome == .newAccount ? .newAccount : .returningUser,
+      provider: ADEAnalyticsSignInProvider.github.rawValue
+    )
+  }
+
+  private func presentGithubOneStepWebAuth(url: URL, scheme: String) async throws -> URL {
+    if let stale = self.githubOneStepContinuation {
+      self.githubOneStepContinuation = nil
+      self.githubOneStepWebSession?.cancel()
+      self.githubOneStepWebSession = nil
+      stale.resume(throwing: CancellationError())
+    }
+    return try await withCheckedThrowingContinuation { continuation in
+      self.githubOneStepContinuation = continuation
+      let session = ASWebAuthenticationSession(url: url, callbackURLScheme: scheme) { [weak self] callbackURL, error in
+        Task { @MainActor in
+          guard let self, let pending = self.githubOneStepContinuation else { return }
+          self.githubOneStepContinuation = nil
+          self.githubOneStepWebSession = nil
+          if let callbackURL {
+            pending.resume(returning: callbackURL)
+          } else {
+            pending.resume(throwing: error ?? CancellationError())
+          }
+        }
+      }
+      session.presentationContextProvider = githubOneStepAnchor
+      session.prefersEphemeralWebBrowserSession = false
+      self.githubOneStepWebSession = session
+      if !session.start() {
+        let pending = self.githubOneStepContinuation
+        self.githubOneStepContinuation = nil
+        self.githubOneStepWebSession = nil
+        pending?.resume(throwing: AccountError.message("Couldn't open GitHub sign-in."))
+      }
     }
   }
 
@@ -3167,4 +3407,17 @@ func accountAttentionSettledItemIds(
     settled.insert(id)
   }
   return settled
+}
+
+@MainActor
+private final class AccountWebAuthAnchor: NSObject, ASWebAuthenticationPresentationContextProviding {
+  func presentationAnchor(for session: ASWebAuthenticationSession) -> ASPresentationAnchor {
+    let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+    let active = scenes.first { $0.activationState == .foregroundActive } ?? scenes.first
+    if let window = active?.windows.first(where: \.isKeyWindow) ?? active?.windows.first {
+      return window
+    }
+    if let active { return ASPresentationAnchor(windowScene: active) }
+    return ASPresentationAnchor()
+  }
 }

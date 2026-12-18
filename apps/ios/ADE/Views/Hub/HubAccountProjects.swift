@@ -508,6 +508,7 @@ struct HubAccountEmptyCard: View {
   var onRetryList: () -> Void = {}
   var onConnectComputer: () -> Void = {}
   var onAddProject: () -> Void = {}
+  var onRepoAdded: () -> Void = {}
 
   var body: some View {
     switch kind {
@@ -529,23 +530,366 @@ struct HubAccountEmptyCard: View {
           .buttonStyle(ADEKitButtonStyle(prominent: true, wide: true, brand: ADEColor.accentDeep))
       }
     case .noProjects(let hasComputer, let canAddProject):
-      ADEEmptyStateView(
-        symbol: "folder.badge.plus",
-        title: "No projects yet",
-        message: hasComputer
-          ? "Add a project on one of your computers. It shows here, on every device."
-          : "Add a repository from GitHub. Your first chat starts a computer on \(Brand.cloudName) for it.",
-        centered: true
-      ) {
-        if canAddProject {
-          Button("Add project", action: onAddProject)
-            .buttonStyle(ADEKitButtonStyle(prominent: true, wide: true, brand: ADEColor.accentDeep))
-        } else if !hasComputer {
-          Button("Connect a computer", action: onConnectComputer)
-            .buttonStyle(ADEKitButtonStyle(prominent: true, wide: true, brand: ADEColor.accentDeep))
+      if canAddProject && !hasComputer {
+        HubGuidedStartCard(
+          onSearchAll: onAddProject,
+          onConnectComputer: onConnectComputer,
+          onRepoAdded: onRepoAdded
+        )
+      } else {
+        ADEEmptyStateView(
+          symbol: "folder.badge.plus",
+          title: "No projects yet",
+          message: hasComputer
+            ? "Add a project on one of your computers. It shows here, on every device."
+            : "Add a repository from GitHub. Your first chat starts a computer on \(Brand.cloudName) for it.",
+          centered: true
+        ) {
+          if canAddProject {
+            Button("Add project", action: onAddProject)
+              .buttonStyle(ADEKitButtonStyle(prominent: true, wide: true, brand: ADEColor.accentDeep))
+          } else if !hasComputer {
+            Button("Connect a computer", action: onConnectComputer)
+              .buttonStyle(ADEKitButtonStyle(prominent: true, wide: true, brand: ADEColor.accentDeep))
+          }
         }
       }
     }
+  }
+}
+
+/// Native first-run start view for zero-project / zero-computer iPhone accounts:
+/// sits directly on the atmospheric canvas (no nested wireframe card), lists
+/// recent GitHub repos in a native grouped list when connected (1 tap straight
+/// into the focused composer), or shows one prominent Connect GitHub action.
+struct HubGuidedStartCard: View {
+  #if DEBUG
+  @MainActor static var previewRepos: [GitHubDirectRepository]?
+  #endif
+
+  let onSearchAll: () -> Void
+  let onConnectComputer: () -> Void
+  let onRepoAdded: () -> Void
+
+  @Environment(\.colorScheme) private var scheme
+  @ObservedObject private var github = GitHubAccountConnection.shared
+  @State private var repos: [GitHubDirectRepository] = []
+  @State private var loadingRepos = false
+  @State private var addingRepoId: String?
+  @State private var errorText: String?
+
+  private var primaryButtonBrand: Color {
+    scheme == .dark ? .white : ADEColor.accentDeep
+  }
+
+  private var primaryButtonInk: Color {
+    scheme == .dark ? ADEColor.pageBackground : .white
+  }
+
+  var body: some View {
+    VStack(spacing: 22) {
+      VStack(spacing: 12) {
+        if github.state.isConnected {
+          ADEStateMedallion(
+            tint: ADEColor.accent,
+            diameter: 52,
+            symbol: "folder.badge.plus"
+          )
+        } else {
+          ADEBrandGlyphHero(height: 44)
+            .padding(.vertical, 6)
+            .background {
+              RadialGradient(
+                colors: [ADEColor.accent.opacity(scheme == .dark ? 0.24 : 0.12), ADEColor.accent.opacity(0)],
+                center: .center,
+                startRadius: 0,
+                endRadius: 68
+              )
+              .frame(width: 136, height: 136)
+              .allowsHitTesting(false)
+            }
+        }
+        VStack(spacing: 5) {
+          Text(github.state.isConnected ? "Pick a repo to start" : "Start on \(Brand.cloudName)")
+            .font(.title3.weight(.semibold))
+            .foregroundStyle(ADEColor.textPrimary)
+            .multilineTextAlignment(.center)
+            .accessibilityAddTraits(.isHeader)
+          Text(github.state.isConnected
+            ? "Your first chat spins up a cloud workspace for it."
+            : "Connect a repo to spin up a cloud workspace.")
+            .font(.subheadline)
+            .foregroundStyle(ADEColor.textSecondary)
+            .multilineTextAlignment(.center)
+            .fixedSize(horizontal: false, vertical: true)
+        }
+      }
+      .padding(.horizontal, 8)
+
+      if github.state.isConnected {
+        if loadingRepos && repos.isEmpty {
+          HStack(spacing: 8) {
+            ProgressView().controlSize(.small)
+            Text("Loading your repositories…")
+              .font(.footnote)
+              .foregroundStyle(ADEColor.textMuted)
+          }
+          .padding(.vertical, 16)
+        } else if repos.isEmpty {
+          Button(action: onSearchAll) {
+            Label("Choose a repository", systemImage: "folder.badge.plus")
+              .font(.subheadline.weight(.semibold))
+              .foregroundStyle(primaryButtonInk)
+              .frame(maxWidth: .infinity, minHeight: 50)
+          }
+          .buttonStyle(ADEKitButtonStyle(prominent: true, wide: true, brand: primaryButtonBrand))
+          .accessibilityIdentifier("Hub.StartCard.PickRepo")
+        } else {
+          VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .firstTextBaseline) {
+              Text("RECENT REPOS")
+                .font(.caption2.weight(.semibold))
+                .tracking(0.6)
+                .foregroundStyle(ADEColor.textMuted)
+              Spacer()
+              Button("Search all", action: onSearchAll)
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(ADEColor.accentText)
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("Hub.StartCard.SearchAll")
+            }
+            .padding(.horizontal, 4)
+
+            VStack(spacing: 0) {
+              ForEach(Array(repos.prefix(5).enumerated()), id: \.element.id) { index, repo in
+                if index > 0 {
+                  Divider()
+                    .overlay(ADEKit.edge)
+                    .padding(.leading, 54)
+                }
+                Button {
+                  Task { await addRepo(repo) }
+                } label: {
+                  HStack(spacing: 12) {
+                    Image(systemName: repo.isPrivate ? "lock.fill" : "book.closed")
+                      .font(.system(size: 13, weight: .medium))
+                      .foregroundStyle(ADEColor.textSecondary)
+                      .frame(width: 30, height: 30)
+                      .background(ADEKit.track, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+
+                    VStack(alignment: .leading, spacing: 2) {
+                      Text(repo.name)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(ADEColor.textPrimary)
+                        .lineLimit(1)
+                      Text(repo.owner)
+                        .font(.caption)
+                        .foregroundStyle(ADEColor.textMuted)
+                        .lineLimit(1)
+                    }
+
+                    Spacer(minLength: 8)
+
+                    if addingRepoId == repo.id {
+                      ProgressView().controlSize(.small)
+                    } else {
+                      if let pushed = relativePushed(repo.pushedAt) {
+                        Text(pushed)
+                          .font(.caption2.monospacedDigit())
+                          .foregroundStyle(ADEColor.textMuted)
+                      }
+                      Image(systemName: "chevron.right")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(ADEColor.textMuted.opacity(0.75))
+                    }
+                  }
+                  .padding(.horizontal, 12)
+                  .padding(.vertical, 10)
+                  .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .disabled(addingRepoId != nil)
+                .accessibilityIdentifier("Hub.StartCard.Repo.\(index)")
+              }
+            }
+            .background(
+              ADEKit.surface.opacity(scheme == .dark ? 0.62 : 0.92),
+              in: RoundedRectangle(cornerRadius: 16, style: .continuous)
+            )
+            .overlay {
+              RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .strokeBorder(ADEKit.edge, lineWidth: 0.75)
+                .allowsHitTesting(false)
+            }
+          }
+        }
+      } else {
+        VStack(spacing: 14) {
+          Button {
+            Task { @MainActor in
+              await github.connect()
+              if github.state.isConnected { await loadRepos() }
+            }
+          } label: {
+            HStack(spacing: 8) {
+              if github.connecting {
+                ProgressView().controlSize(.small).tint(primaryButtonInk)
+              } else {
+                Image("ProviderGitHub")
+                  .renderingMode(.template)
+                  .resizable()
+                  .aspectRatio(contentMode: .fit)
+                  .frame(width: 17, height: 17)
+              }
+              Text(github.connecting ? "Finish on GitHub…" : "Connect GitHub")
+            }
+            .font(.subheadline.weight(.semibold))
+            .foregroundStyle(primaryButtonInk)
+            .frame(maxWidth: .infinity, minHeight: 50)
+          }
+          .buttonStyle(ADEKitButtonStyle(prominent: true, wide: true, brand: primaryButtonBrand))
+          .disabled(github.connecting)
+          .accessibilityIdentifier("Hub.StartCard.ConnectGitHub")
+
+          Button(action: onConnectComputer) {
+            HStack(spacing: 12) {
+              Image(systemName: "desktopcomputer")
+                .font(.system(size: 14, weight: .medium))
+                .foregroundStyle(ADEColor.textSecondary)
+                .frame(width: 32, height: 32)
+                .background(ADEKit.track, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+              VStack(alignment: .leading, spacing: 2) {
+                Text("Pair your Mac or PC")
+                  .font(.subheadline.weight(.semibold))
+                  .foregroundStyle(ADEColor.textPrimary)
+                Text("Work on local projects without GitHub")
+                  .font(.caption)
+                  .foregroundStyle(ADEColor.textSecondary)
+              }
+              Spacer(minLength: 8)
+              Image(systemName: "chevron.right")
+                .font(.caption2.weight(.semibold))
+                .foregroundStyle(ADEColor.textMuted)
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 11)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(
+              ADEKit.surface.opacity(scheme == .dark ? 0.62 : 0.92),
+              in: RoundedRectangle(cornerRadius: 14, style: .continuous)
+            )
+            .overlay {
+              RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .strokeBorder(ADEKit.edge, lineWidth: 0.75)
+                .allowsHitTesting(false)
+            }
+          }
+          .buttonStyle(.plain)
+          .accessibilityIdentifier("Hub.StartCard.ConnectComputer")
+
+          Button("Add a public repo URL", action: onSearchAll)
+            .font(.footnote.weight(.medium))
+            .foregroundStyle(ADEColor.textMuted)
+            .frame(minHeight: 34)
+            .buttonStyle(.plain)
+        }
+      }
+
+      if let errorText {
+        VStack(spacing: 6) {
+          Text(errorText)
+            .font(.caption)
+            .foregroundStyle(ADEColor.dangerText)
+            .multilineTextAlignment(.center)
+            .fixedSize(horizontal: false, vertical: true)
+          if github.state.isConnected && repos.isEmpty && !loadingRepos {
+            Button("Try again") {
+              Task { await loadRepos() }
+            }
+            .font(.caption.weight(.semibold))
+            .foregroundStyle(ADEColor.accentText)
+            .buttonStyle(.plain)
+          }
+        }
+      }
+
+      if github.state.isConnected {
+        Button("Pair a Mac or PC", action: onConnectComputer)
+          .font(.footnote.weight(.medium))
+          .foregroundStyle(ADEColor.textMuted)
+          .frame(minHeight: 36)
+          .buttonStyle(.plain)
+          .accessibilityIdentifier("Hub.StartCard.ConnectComputer")
+      }
+    }
+    .frame(maxWidth: 380)
+    .frame(maxWidth: .infinity)
+    .padding(.horizontal, 8)
+    .padding(.vertical, 12)
+    .task(id: "\(github.state.isConnected)|\(github.installationsRevision)") {
+      #if DEBUG
+      if let seeded = Self.previewRepos {
+        repos = seeded
+        return
+      }
+      #endif
+      await github.refreshStatus()
+      if github.state.isConnected { await loadRepos() }
+    }
+  }
+
+  private func loadRepos() async {
+    guard !loadingRepos else { return }
+    loadingRepos = true
+    errorText = nil
+    defer { loadingRepos = false }
+    switch await GitHubDirectClient.shared.listRepositories() {
+    case .success(let list):
+      repos = list.sorted { ($0.pushedAt ?? "") > ($1.pushedAt ?? "") }
+    case .failure(let error):
+      let detail = (error as? LocalizedError)?.errorDescription ?? ""
+      errorText = detail.isEmpty ? "Couldn't load your GitHub repositories." : detail
+    }
+  }
+
+  private func addRepo(_ repo: GitHubDirectRepository) async {
+    guard addingRepoId == nil else { return }
+    addingRepoId = repo.id
+    errorText = nil
+    defer { addingRepoId = nil }
+    do {
+      _ = try await AccountProjectStore.shared.add(
+        AccountProjectIdentity(owner: repo.owner, name: repo.name, defaultBranch: repo.defaultBranch)
+      )
+      ADEHaptics.light()
+      ProductAnalytics.shared.captureOnboardingAction(.startCardRepoTapped, outcome: ADEAnalyticsOutcome.completed.rawValue)
+      onRepoAdded()
+    } catch {
+      ADEHaptics.error()
+      errorText = (error as? LocalizedError)?.errorDescription ?? "Couldn't add \(repo.name). Try again."
+    }
+  }
+
+  private static let isoFractionalParser: ISO8601DateFormatter = {
+    let parser = ISO8601DateFormatter()
+    parser.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+    return parser
+  }()
+
+  private static let isoPlainParser = ISO8601DateFormatter()
+
+  private static let relativeDateFormatter: RelativeDateTimeFormatter = {
+    let formatter = RelativeDateTimeFormatter()
+    formatter.unitsStyle = .abbreviated
+    return formatter
+  }()
+
+  private func relativePushed(_ iso: String?) -> String? {
+    guard let iso, !iso.isEmpty else { return nil }
+    guard let date = Self.isoFractionalParser.date(from: iso) ?? Self.isoPlainParser.date(from: iso) else {
+      return nil
+    }
+    return Self.relativeDateFormatter.localizedString(for: date, relativeTo: Date())
   }
 }
 
