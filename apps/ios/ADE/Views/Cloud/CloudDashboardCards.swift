@@ -292,6 +292,9 @@ struct CloudHero: View {
               .fixedSize(horizontal: false, vertical: true)
               .saysPromo(account.referral?.promo?.state == "paid" ? account.referral?.promo?.noticeKey : nil)
           }
+          // The plan's computers stay in view while it waits for GitHub.
+          computersLine(account)
+            .font(.system(size: 13))
         } else {
           balance(account, words: words)
           if !account.outOfHours, let line = runOutSentence(account, words: words) {
@@ -355,19 +358,25 @@ struct CloudHero: View {
       Text("Always free: \(cloudAlwaysFree(account))")
         .foregroundStyle(CloudBrandColor.skyText)
         .fixedSize(horizontal: false, vertical: true)
-      if let computers = account.computers {
-        HStack(alignment: .firstTextBaseline) {
-          Text("Cloud computers")
-          Spacer(minLength: 8)
-          Text(account.computerLimit.map { "\(computers.total) of \($0)" } ?? "\(computers.total)")
-            .fontWeight(.semibold)
-            .foregroundStyle(CloudBrandColor.skyText)
-        }
-        .foregroundStyle(CloudBrandColor.skyText2)
-        .accessibilityElement(children: .combine)
-      }
+      computersLine(account)
     }
     .font(.system(size: 13))
+  }
+
+  /// "Cloud computers  1 of 2": every computer, awake or asleep, against the plan's limit.
+  @ViewBuilder
+  private func computersLine(_ account: CloudPhoneAccount) -> some View {
+    if let computers = account.computers {
+      HStack(alignment: .firstTextBaseline) {
+        Text("Cloud computers")
+        Spacer(minLength: 8)
+        Text(account.computerLimit.map { "\(computers.total) of \($0)" } ?? "\(computers.total)")
+          .fontWeight(.semibold)
+          .foregroundStyle(CloudBrandColor.skyText)
+      }
+      .foregroundStyle(CloudBrandColor.skyText2)
+      .accessibilityElement(children: .combine)
+    }
   }
 
   private enum PeriodTone: Equatable {
