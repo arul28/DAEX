@@ -97,7 +97,7 @@ import { CODEX_LARGE_PASTE_CHARS, codexComposerPasteState } from "./codexPasteSu
 import { remoteWorkLaneIdFor } from "../remoteWork/remoteWorkCopyService";
 import { parseForeignCallerSessionId } from "../../../shared/runtimeClientNames";
 import {
-  augmentProcessPathWithShellAndKnownCliDirs,
+  augmentProcessPathWithShellAndKnownCliDirsAsync,
   getPathEnvValue,
   setPathEnvValue,
 } from "../ai/cliExecutableResolver";
@@ -2590,15 +2590,14 @@ function inferSessionCwdFromTranscriptPath(transcriptPath: string | null | undef
   return transcriptPath.slice(0, markerIndex) || null;
 }
 
-function withResolvedCliLaunchPath(
+async function withResolvedCliLaunchPath(
   env: NodeJS.ProcessEnv,
   options: { includeInteractiveShell?: boolean } = {},
-): NodeJS.ProcessEnv {
+): Promise<NodeJS.ProcessEnv> {
   const next = { ...env };
-  setPathEnvValue(next, augmentProcessPathWithShellAndKnownCliDirs({
+  setPathEnvValue(next, await augmentProcessPathWithShellAndKnownCliDirsAsync({
     env: next,
     includeInteractiveShell: options.includeInteractiveShell,
-    nonBlocking: true,
   }));
   return next;
 }
@@ -10405,7 +10404,7 @@ export function createPtyService({
           launchEnv,
         ));
       }
-      launchEnv = withResolvedCliLaunchPath(launchEnv, {
+      launchEnv = await withResolvedCliLaunchPath(launchEnv, {
         includeInteractiveShell: Boolean(directCommand || startupCommand),
       });
       const shouldBackfillResumeTarget =
@@ -10505,7 +10504,7 @@ export function createPtyService({
         && chosenShell
         && pathKey(chosenShell) !== pathKey(launchEnv.SHELL?.trim() || "/bin/sh")
       ) {
-        setPathEnvValue(launchEnv, getPathEnvValue(withResolvedCliLaunchPath({ ...launchEnv, SHELL: chosenShell })) ?? "");
+        setPathEnvValue(launchEnv, getPathEnvValue(await withResolvedCliLaunchPath({ ...launchEnv, SHELL: chosenShell })) ?? "");
       }
       let launchedDirectCommand = false;
       // Set when the launch names a provider CLI: its pinned copy runs, and a

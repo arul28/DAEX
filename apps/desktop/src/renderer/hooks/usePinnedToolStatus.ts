@@ -74,17 +74,22 @@ export function usePinnedToolStatus(
   const [settled, setSettled] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [starting, setStarting] = useState(false);
-  const [unsupportedOnHost, setUnsupportedOnHost] = useState(false);
   const [unsupportedMessage, setUnsupportedMessage] = useState<string | null>(null);
+  const unsupportedOnHost = unsupportedMessage !== null;
   const watchedDownloadRef = useRef(false);
+
+  const markUnsupported = useCallback((currentPin: OpenProjectBinding | null): string => {
+    const support = checkWebHostActionSupport("ai.pinnedToolDownload", currentPin);
+    const message = formatUnsupportedRemoteCommandMessage(support.machineName);
+    setUnsupportedMessage(message);
+    return message;
+  }, []);
 
   const syncDownloadSupport = useCallback((currentPin: OpenProjectBinding | null) => {
     const support = checkWebHostActionSupport("ai.pinnedToolDownload", currentPin);
     if (support.supported === false) {
-      setUnsupportedOnHost(true);
       setUnsupportedMessage(formatUnsupportedRemoteCommandMessage(support.machineName));
     } else if (support.supported === true) {
-      setUnsupportedOnHost(false);
       setUnsupportedMessage(null);
     }
     return support;
@@ -107,7 +112,6 @@ export function usePinnedToolStatus(
   useEffect(() => {
     setStatus(null);
     setError(null);
-    setUnsupportedOnHost(false);
     setUnsupportedMessage(null);
     watchedDownloadRef.current = false;
     const support = syncDownloadSupport(pinRef.current);
@@ -117,25 +121,23 @@ export function usePinnedToolStatus(
     let cancelled = false;
     void read(open ? { provider, open: true } : { provider }, pinRef.current)
       .then((next) => {
-        if (!cancelled) apply(next);
+        if (!cancelled) {
+          apply(next);
+          syncDownloadSupport(pinRef.current);
+        }
       })
       .catch((err: unknown) => {
-        if (!cancelled && isUnsupportedRemoteCommandError(err)) {
-          const fallbackSupport = checkWebHostActionSupport("ai.pinnedToolDownload", pinRef.current);
-          setUnsupportedOnHost(true);
-          setUnsupportedMessage(formatUnsupportedRemoteCommandMessage(fallbackSupport.machineName));
-        }
+        if (cancelled) return;
+        if (isUnsupportedRemoteCommandError(err)) markUnsupported(pinRef.current);
+        else syncDownloadSupport(pinRef.current);
       })
       .finally(() => {
-        if (!cancelled) {
-          syncDownloadSupport(pinRef.current);
-          setSettled(true);
-        }
+        if (!cancelled) setSettled(true);
       });
     return () => {
       cancelled = true;
     };
-  }, [apply, enabled, open, pinKey, provider, syncDownloadSupport]);
+  }, [apply, enabled, markUnsupported, open, pinKey, provider, syncDownloadSupport]);
 
   const downloading = status?.downloading === true || status?.state === "downloading";
   usePolling(async () => {
@@ -165,18 +167,14 @@ export function usePinnedToolStatus(
       apply(next);
     } catch (err) {
       if (isUnsupportedRemoteCommandError(err)) {
-        const latestSupport = checkWebHostActionSupport("ai.pinnedToolDownload", pinRef.current);
-        const friendly = formatUnsupportedRemoteCommandMessage(latestSupport.machineName);
-        setUnsupportedOnHost(true);
-        setUnsupportedMessage(friendly);
-        setError(friendly);
+        setError(markUnsupported(pinRef.current));
       } else {
         setError(err instanceof Error ? err.message : String(err));
       }
     } finally {
       setStarting(false);
     }
-  }, [apply, provider, syncDownloadSupport]);
+  }, [apply, markUnsupported, provider, syncDownloadSupport]);
 
   return { status, settled, error, starting, unsupportedOnHost, unsupportedMessage, download };
 }

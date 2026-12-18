@@ -533,10 +533,10 @@ export async function connectGeminiVoiceWebRTC(args: {
           // new peer attaches its remote stream.
           closeConnectionQuietly(prevConnection);
           try { prevTransport.close(); } catch { /* ignore */ }
-          if (loopEnded || resourcesCleaned) break;
+          if (loopEnded || resourcesCleaned || notifiedClosed) break;
           const nextTransport = makeTransport();
           const nextConn = await ai.interactions.connect(args.interactionId, { transport: nextTransport });
-          if (loopEnded || resourcesCleaned) {
+          if (loopEnded || resourcesCleaned || notifiedClosed) {
             closeConnectionQuietly(nextConn);
             try { nextTransport.close(); } catch { /* ignore */ }
             break;
@@ -608,7 +608,7 @@ export async function connectGeminiVoiceWebRTC(args: {
       // final token counters from `connection.complete()`.
       args.stream.getTracks().forEach((track) => track.stop());
       audio.pause();
-      if (!loopEnded && !resourcesCleaned) {
+      if (!loopEnded && !resourcesCleaned && !reconnecting) {
         try {
           await connection.complete();
         } catch {
@@ -621,7 +621,6 @@ export async function connectGeminiVoiceWebRTC(args: {
       }
       loopEnded = true;
       markTerminal();
-      closeConnectionQuietly(connection);
       cleanupResources();
     },
   };

@@ -85,7 +85,7 @@ function commandFailure(result: { stdout: string; stderr: string; tail: string }
   return { diskFull: false, text: enospc || failureExcerpt(result) };
 }
 import { stripHostRuntimeEnv } from "../shared/hostRuntimeEnv";
-import { augmentProcessPathWithShellAndKnownCliDirs, setPathEnvValue } from "../ai/cliExecutableResolver";
+import { augmentProcessPathWithShellAndKnownCliDirsAsync, setPathEnvValue } from "../ai/cliExecutableResolver";
 
 import type { Logger } from "../logging/logger";
 import {
@@ -221,13 +221,12 @@ function resolveShellInvocation(commandLine: string, env: NodeJS.ProcessEnv): Sp
  * The host-only keys go too: `ELECTRON_RUN_AS_NODE` left in an install made any
  * Electron binary a package's install script starts run as plain Node.
  */
-function laneSetupProcessEnv(overrides: Record<string, string> = {}): NodeJS.ProcessEnv {
+async function laneSetupProcessEnv(overrides: Record<string, string> = {}): Promise<NodeJS.ProcessEnv> {
   const env: NodeJS.ProcessEnv = { ...process.env, ...overrides };
-  setPathEnvValue(env, augmentProcessPathWithShellAndKnownCliDirs({
+  setPathEnvValue(env, await augmentProcessPathWithShellAndKnownCliDirsAsync({
     env,
     includeInteractiveShell: true,
     preferShellOrder: true,
-    nonBlocking: true,
   }));
   return stripHostRuntimeEnv(env);
 }
@@ -616,7 +615,7 @@ export function createLaneEnvironmentService({
     });
   }
 
-  function execCommand(
+  async function execCommand(
     command: string[],
     cwd: string,
     timeoutMs = 120_000,
@@ -624,9 +623,9 @@ export function createLaneEnvironmentService({
   ): Promise<SpawnResult> {
     const [cmd, ...args] = command;
     if (!cmd) {
-      return Promise.resolve({ exitCode: 1, stdout: "", stderr: "Missing command", tail: "" });
+      return { exitCode: 1, stdout: "", stderr: "Missing command", tail: "" };
     }
-    const env = laneSetupProcessEnv();
+    const env = await laneSetupProcessEnv();
     return runSpawn(resolveCliSpawnInvocation(cmd, args, env), cwd, env, timeoutMs, options);
   }
 
@@ -972,8 +971,8 @@ export function createLaneEnvironmentService({
   }
 
   /** The env setup commands run in: the lane's variables, and the primary checkout's path when asked for. */
-  function setupScriptEnv(resolved: ResolvedSetupScript, laneVars: Record<string, string>): NodeJS.ProcessEnv {
-    const env = laneSetupProcessEnv(laneVars);
+  async function setupScriptEnv(resolved: ResolvedSetupScript, laneVars: Record<string, string>): Promise<NodeJS.ProcessEnv> {
+    const env = await laneSetupProcessEnv(laneVars);
     if (resolved.injectPrimaryPath) {
       // The primary lane's root is the project checkout ADE manages lanes from.
       env.PRIMARY_WORKTREE_PATH = projectRoot;
@@ -1085,7 +1084,7 @@ export function createLaneEnvironmentService({
     laneVars: Record<string, string>,
     laneId: string,
   ): Promise<string | null> {
-    const env = setupScriptEnv(resolved, laneVars);
+    const env = await setupScriptEnv(resolved, laneVars);
     const commands: SetupInvocation[] = declared.commands.map(
       (line) => ({ label: line, invocation: resolveShellInvocation(line, env) }),
     );

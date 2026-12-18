@@ -29,19 +29,27 @@ type WindowAdeWithCapabilities = Window["ade"] & {
   [WEB_HOST_CAPABILITIES]?: WebHostCapabilities;
 };
 
+export function remotePinMachineName(pin?: OpenProjectBinding | null): string | null {
+  return pin?.kind === "remote" && pin.runtimeName.trim()
+    ? pin.runtimeName.trim()
+    : null;
+}
+
+export function getWebHostCapabilities(ade: Window["ade"] | undefined): WebHostCapabilities | null {
+  const capabilities = (ade as WindowAdeWithCapabilities | undefined)?.[WEB_HOST_CAPABILITIES];
+  return capabilities && typeof capabilities.checkAction === "function" ? capabilities : null;
+}
+
 export function checkWebHostActionSupport(
   action: string,
   pin?: OpenProjectBinding | null,
 ): WebHostActionSupport {
-  const pinMachineName = pin?.kind === "remote" && pin.runtimeName.trim()
-    ? pin.runtimeName.trim()
-    : null;
+  const pinMachineName = remotePinMachineName(pin);
   if (typeof window === "undefined") {
     return { supported: null, machineName: pinMachineName };
   }
-  const ade = window.ade as WindowAdeWithCapabilities | undefined;
-  const capabilities = ade?.[WEB_HOST_CAPABILITIES];
-  if (!capabilities || typeof capabilities.checkAction !== "function") {
+  const capabilities = getWebHostCapabilities(window.ade);
+  if (!capabilities) {
     return { supported: null, machineName: pinMachineName };
   }
   const result = capabilities.checkAction(action, pin);

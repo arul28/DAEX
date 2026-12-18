@@ -8,7 +8,7 @@ import path from "node:path";
 import { homedir } from "node:os";
 import { spawnAsync } from "../shared/utils";
 import {
-  augmentProcessPathWithShellAndKnownCliDirs,
+  augmentProcessPathWithShellAndKnownCliDirsAsync,
   invalidateExecutableLookupCache,
   refreshWindowsPersistedPathDirs,
   setPathEnvValue,
@@ -461,11 +461,10 @@ function probeEnv(cli: CliName): NodeJS.ProcessEnv {
 }
 
 async function refreshProcessPathFromShell(): Promise<void> {
-  const nextPath = augmentProcessPathWithShellAndKnownCliDirs({
+  const nextPath = await augmentProcessPathWithShellAndKnownCliDirsAsync({
     env: process.env,
     includeInteractiveShell: true,
     timeoutMs: 2_000,
-    nonBlocking: true,
   });
   if (nextPath) {
     // Collapse any case-variant `Path` duplicates (Windows) so callers that

@@ -430,6 +430,20 @@ function isSameReleaseTrack(version, entry) {
 }
 
 /**
+ * All earlier releases across every track that a client could legally run this
+ * layer on: identical shell contract and version in `[minShellVersion, version)`.
+ * Used by `classifyKind` so a cross-track switch (e.g. stable -> beta) never
+ * receives a `renderer_only` layer on top of mismatched main/brain code.
+ */
+export function eligibleReleasesForKind(shellCompat, previous, minShellVersion, version) {
+  const minSeq = layerSeqForVersion(minShellVersion);
+  const currentSeq = layerSeqForVersion(version);
+  return previous.filter((entry) =>
+    shellCompatMatches(entry.release.shellCompat, shellCompat)
+    && entry.release.seq >= minSeq
+    && entry.release.seq < currentSeq);
+}
+/**
  * Earlier same-track releases whose shell is identical to this one, newest
  * first (what a client may run). Other-track releases (for example a stable
  * release published with a different shell between two betas) are skipped
@@ -590,7 +604,7 @@ export async function buildSignedLayers({
   }
 
   const digests = codeDigests(allDesktop, brainFiles);
-  const kind = classifyKind(digests, compatibleChain(compat, previous, version));
+  const kind = classifyKind(digests, eligibleReleasesForKind(compat, previous, minShellVersion, version));
   const componentInfo = (component) => {
     const current = components[component];
     return {

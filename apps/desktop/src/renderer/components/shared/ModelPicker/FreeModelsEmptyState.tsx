@@ -41,7 +41,7 @@ export const FreeModelsEmptyState = memo(function FreeModelsEmptyState({
     onReady,
     enabled: opencodeInstalled !== true,
   });
-  const { status, error, starting, unsupportedOnHost, unsupportedMessage, download } = tool;
+  const { status, error, starting, unsupportedMessage, download } = tool;
   const handleDownload = useCallback(() => {
     void download();
   }, [download]);
@@ -131,11 +131,11 @@ export const FreeModelsEmptyState = memo(function FreeModelsEmptyState({
     );
   }
 
-  if (unsupportedOnHost) {
+  if (unsupportedMessage) {
     return (
       <FreeModelsMessage
         title="Free models"
-        body={unsupportedMessage ?? `Update ${BRAND.NAME} on that machine to use this.`}
+        body={unsupportedMessage}
       />
     );
   }

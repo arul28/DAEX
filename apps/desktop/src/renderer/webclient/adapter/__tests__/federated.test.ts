@@ -6,7 +6,7 @@ import type { BrowserAccountClient } from "../../account/client";
 import type { AdeSyncClient } from "../../sync";
 import type { WebMachineSessionManager } from "../../workspace/WebMachineSessionManager";
 import { createFederatedWebAdapter } from "../federated";
-import { WEB_HOST_CAPABILITIES, type WebHostCapabilities } from "../hostCapabilities";
+import { getWebHostCapabilities } from "../hostCapabilities";
 import { createReconnectHold } from "../reconnectHold";
 import type * as WebCloudMachines from "../../workspace/webCloudMachines";
 import { noteCloudLaneMachines } from "../../../state/adeCloudLaneIndex";
@@ -1245,8 +1245,8 @@ describe("createFederatedWebAdapter", () => {
       accountKey: "host-caps",
       fallbackClient: fixture.fallbackClient,
     });
-    const capabilities = (federated.ade as Window["ade"] & { [WEB_HOST_CAPABILITIES]?: WebHostCapabilities })[WEB_HOST_CAPABILITIES];
-    expect(capabilities).toBeDefined();
+    const capabilities = getWebHostCapabilities(federated.ade);
+    expect(capabilities).not.toBeNull();
 
     const oldPin: OpenProjectBinding = {
       kind: "remote",

@@ -310,9 +310,12 @@ function buildFolder(target: string, folder: Folder, linked: LinkedFile[], links
   for (const [name, entry] of Object.entries(folder.entries)) {
     if ("omit" in entry) continue;
     const entryPath = path.join(target, name);
-    assertTargetNotLinked(entryPath);
-    if ("text" in entry) writePrivateFile(entryPath, entry.text);
-    else buildFolder(entryPath, entry.dir, linked, links);
+    if ("text" in entry) {
+      assertTargetNotLinked(entryPath);
+      writePrivateFile(entryPath, entry.text);
+    } else {
+      buildFolder(entryPath, entry.dir, linked, links);
+    }
   }
 }
 
