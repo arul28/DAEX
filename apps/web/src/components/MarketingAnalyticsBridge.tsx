@@ -36,7 +36,7 @@ import {
   syncGravityMeasurementChoice,
   trackGravityDownload,
 } from "../lib/gravityPixel";
-import { isXDownloadCta } from "../lib/xConversions";
+import { X_DOWNLOAD_CTAS } from "../lib/xConversions";
 
 /** Session replay starts once the page is idle, so the SDK never competes with first paint. */
 function whenIdle(run: () => void, timeout = 5_000): () => void {
@@ -88,8 +88,8 @@ export function MarketingAnalyticsBridge() {
       routeMarketingAnalyticsClick(event.target, window.location.pathname, {
         captureCta: (ctaLabel, screen, position) => {
           captureMarketingCta(ctaLabel, screen, position);
-          // The same download buttons X counts, for Gravity too.
-          if (isXDownloadCta(ctaLabel)) trackGravityDownload(ctaLabel);
+          // The download buttons, for Gravity too (the set alone: X's own check also needs X's tag).
+          if (X_DOWNLOAD_CTAS.has(ctaLabel)) trackGravityDownload(ctaLabel);
         },
         captureFeature: captureMarketingFeature,
       });
