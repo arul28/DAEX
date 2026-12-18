@@ -1450,7 +1450,7 @@ const TOOL_SPECS: ToolSpec[] = [
   },
   {
     name: "pr_update_body",
-    description: "Update PR body/description markdown.",
+    description: "Replace the PR description. Set allowEmpty to true to clear it.",
     inputSchema: {
       type: "object",
       required: ["prId", "body"],
@@ -1458,6 +1458,7 @@ const TOOL_SPECS: ToolSpec[] = [
       properties: {
         prId: { type: "string", minLength: 1 },
         body: { type: "string" },
+        allowEmpty: { type: "boolean" },
       }
     }
   },
@@ -11123,7 +11124,11 @@ async function runTool(args: {
 
   if (name === "pr_update_body") {
     const prId = assertNonEmptyString(toolArgs.prId, "prId");
-    const body = typeof toolArgs.body === "string" ? toolArgs.body : "";
+    if (typeof toolArgs.body !== "string") throw new Error("pr_update_body requires a body string.");
+    const body = toolArgs.body.replace(/^\uFEFF/, "");
+    if (!body.trim() && toolArgs.allowEmpty !== true) {
+      throw new Error("Refusing to clear the PR description. Pass allowEmpty: true to clear it.");
+    }
     await requirePrService(runtime).updateBody({ prId, body });
     return { success: true, prId };
   }

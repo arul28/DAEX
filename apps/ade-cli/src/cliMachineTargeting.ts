@@ -80,6 +80,7 @@ import {
   firstStandalonePositional,
   formatChatLaunch,
   firstArray,
+  limitChatRows,
   callerAppFolderOutsideLane,
   findProjectRoots,
   getGitRemote,
@@ -239,7 +240,7 @@ const OWN_MACHINE_FLAG_PRIMARIES: ReadonlySet<string> = new Set(["machines", "he
  */
 const MACHINE_CLONE_PRIMARIES: ReadonlySet<string> = new Set(["chat", "shell", "apple", "android", "files"]);
 /** Where `--project` means "the project on that machine" (apple uses it for an Xcode project). */
-const MACHINE_PROJECT_ALIAS_PRIMARIES: ReadonlySet<string> = new Set(["chat", "lanes", "lane", "link"]);
+const MACHINE_PROJECT_ALIAS_PRIMARIES: ReadonlySet<string> = new Set(["chat", "lanes", "lane", "link", "shell", "terminal", "files"]);
 /** Flags whose value is free text that may itself look like a flag. */
 export const FREE_TEXT_VALUE_FLAGS: ReadonlySet<string> = new Set(["--text", "--prompt", "--message", "--note", "--title", "--reason"]);
 
@@ -367,6 +368,12 @@ function targetAsTyped(parsed: ParsedCli): ParsedCli {
     if (!OWN_MACHINE_FLAG_PRIMARIES.has(primary) && (flags.has("--machine") || flags.has("--all-machines"))) {
       if (typed.startsWith("-")) {
         throw new CliUsageError("Put --machine or --all-machines after the command: daex chat list --machine <name>.");
+      }
+      if (primary === "browser") {
+        throw new CliUsageError("Browser commands route automatically to the chat's remote machine. Omit --machine and --all-machines, or pass --here to use this machine.");
+      }
+      if (primary === "git") {
+        throw new CliUsageError("git does not accept --machine or --all-machines. Use: daex shell start --machine <name> --wait -- git ...");
       }
       throw new CliUsageError(
         `${BRAND.CLI} ${typed} runs on this machine only; --machine and --all-machines don't apply to it. `
@@ -2281,7 +2288,7 @@ async function executePlanOnAllMachines(
   const rows = results.flat();
   if (kind === "usageLimits") return { readAt: null, chat, accounts: rows, notes };
   if (kind === "inbox") return { items: rows };
-  return kind === "chats" ? { sessions: rows } : kind === "projects" ? { projects: rows } : { lanes: rows };
+  return kind === "chats" ? { sessions: limitChatRows(rows, plan.chatListLimit) } : kind === "projects" ? { projects: rows } : { lanes: rows };
 }
 
 /**

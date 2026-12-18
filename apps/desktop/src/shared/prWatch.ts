@@ -125,6 +125,10 @@ export type PrWatchState = {
   passed: boolean;
   remarksThrough: string | null;
   remarkIds: string[];
+  /** Persisted pass revision, zero for watches created before revision tracking. */
+  passSeq?: number;
+  /** Inline review comments keep their identity across pushes and partial reads. */
+  inlineDigests?: Record<string, string>;
   /** Last seen bot summaries on this head. Missing on older watches. */
   botSummaryDigests?: Record<string, string>;
   conflicting: boolean;

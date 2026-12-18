@@ -409,7 +409,7 @@ function scoutDetailText(row: JsonObject, extra: Array<[string, unknown]> = []):
     ["status", `${row.status}${row.muted ? ", muted" : ""}`],
     ["chat", row.chatSessionId ?? "none yet"],
     ...extra,
-  ], ["chat"]);
+  ], ["chat", "live"]);
 }
 
 function buildShowPlan(args: string[]): CliPlan {
@@ -481,7 +481,7 @@ function buildStatusPlan(args: string[]): CliPlan {
         ["waiting since", row.needsYouSince],
         ["last reply", row.lastReplyAt],
         ["live", row.live ? "its home answered" : row.liveError ? `its home didn't answer (${String(row.liveError)})` : null],
-      ]);
+      ], ["live"]);
     },
   };
 }
