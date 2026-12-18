@@ -61,7 +61,7 @@ declare global {
     gravity?: GravityQueue;
     GravityPixelObject?: string;
     GRAVITY_PIXEL_CONFIG?: Record<string, unknown>;
-    gravityPixel?: { getCAPIData?: () => GravityCapiData };
+    gravityPixel?: { getCAPIData?: () => GravityCapiData; track?: (eventType: string, metadata?: Record<string, unknown>) => void };
   }
   interface Navigator {
     globalPrivacyControl?: boolean;
@@ -259,11 +259,25 @@ function refreshFromPixel(nowMs: number): GravityAttribution | null {
  */
 const NO_PIXEL_PATH = /^\/(?:open|pair|invite|device|_og)(?:\/|$)/i;
 
+/**
+ * Pixel extras that are on unless turned off, and that this site neither needs nor describes in its
+ * privacy policy: hashing contact fields typed into forms (and `identify`), copying `window.dataLayer`
+ * and other ad tags' conversion calls, and Chrome's Topics interests. Page views, engagement events and the ad click are unaffected; sign-ups reach Gravity from the account
+ * server. Names from Gravity's docs ("Automatic events and capture") and gr-pix.js's own defaults.
+ */
+const PIXEL_EXTRAS_OFF = {
+  autoCaptureIdentity: false,
+  hashIdentityFields: false,
+  autoMirrorDataLayer: false,
+  autoMirrorTags: false,
+  enablePrivacySandbox: false,
+} as const;
+
 /** Loads the Pixel once, only while ad measurement is allowed and not on a link page. */
 export function loadGravityPixel(): void {
   if (!gravityMeasurementAllowed() || NO_PIXEL_PATH.test(window.location.pathname)) return;
   if (document.getElementById(PIXEL_SCRIPT_ID)) return;
-  window.GRAVITY_PIXEL_CONFIG = { ...(window.GRAVITY_PIXEL_CONFIG ?? {}), proxyEndpoint: PIXEL_PROXY_PATH };
+  window.GRAVITY_PIXEL_CONFIG = { ...(window.GRAVITY_PIXEL_CONFIG ?? {}), proxyEndpoint: PIXEL_PROXY_PATH, ...PIXEL_EXTRAS_OFF };
   // Gravity's own snippet, unminified: a queue stub first, so the `init` below waits for the async script.
   window.GravityPixelObject = "gravity";
   window.gravity =
@@ -329,4 +343,18 @@ export function refreshGravityAttributionSoon(): () => void {
     if (gravityMeasurementAllowed()) refreshFromPixel(Date.now());
   }, 4_000);
   return () => window.clearTimeout(id);
+}
+
+/**
+ * A click on a download button, as the Pixel's own `file_download` engagement event (the Pixel only
+ * finds one itself on a link that ends in a file name, and the site's are `/download/<platform>`).
+ * Sent only while the Pixel is loaded, which already means ad measurement is allowed.
+ */
+export function trackGravityDownload(cta: string): void {
+  if (!gravityMeasurementAllowed()) return;
+  try {
+    window.gravityPixel?.track?.("file_download", { cta, file_name: cta });
+  } catch {
+    // The Pixel's own failure never breaks the click.
+  }
 }

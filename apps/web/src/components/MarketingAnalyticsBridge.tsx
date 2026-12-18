@@ -34,7 +34,9 @@ import {
   resumeGravityMeasurement,
   stopGravityMeasurement,
   syncGravityMeasurementChoice,
+  trackGravityDownload,
 } from "../lib/gravityPixel";
+import { isXDownloadCta } from "../lib/xConversions";
 
 /** Session replay starts once the page is idle, so the SDK never competes with first paint. */
 function whenIdle(run: () => void, timeout = 5_000): () => void {
@@ -84,7 +86,11 @@ export function MarketingAnalyticsBridge() {
       // …and the Gravity ad click that brought this visitor, for that sign-up.
       decorateWebClientLinkWithGravity(event.target, LINKS.webClient);
       routeMarketingAnalyticsClick(event.target, window.location.pathname, {
-        captureCta: captureMarketingCta,
+        captureCta: (ctaLabel, screen, position) => {
+          captureMarketingCta(ctaLabel, screen, position);
+          // The same download buttons X counts, for Gravity too.
+          if (isXDownloadCta(ctaLabel)) trackGravityDownload(ctaLabel);
+        },
         captureFeature: captureMarketingFeature,
       });
     };
