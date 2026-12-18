@@ -79,6 +79,10 @@
  *    something else, so the degradation note names it.
  */
 
+import fs from "node:fs";
+import path from "node:path";
+import { isPathInside } from "../../../shared/pathCompare";
+import type { AcpToolCallUpdate } from "../acpProtocolTypes";
 import {
   capability,
   capabilityAbsent,
@@ -144,6 +148,21 @@ const GROK_EXTENSION_NOTIFICATIONS: Record<string, AcpExtensionNotificationReade
  * maps onto `default` rather than Grok's hanging `plan` value. Full access
  * also passes `--sandbox off` (1.0.92): the flag outranks `GROK_SANDBOX` and
  * the user's config, so no sandbox profile confines a Full access chat.
+ *
+ * Accept edits opens at `default`. From 1.0.112 Grok refuses
+ * `--permission-mode acceptEdits` outside its daemon ("is only supported when
+ * the session runs on the daemon", exit before `initialize`), and DAEX runs it
+ * `--no-leader` in its own process, so every Grok chat at Accept edits failed
+ * its first turn. Grok's guide (22-permissions-and-safety.md): "Only the daemon
+ * route applies the flag; the native route, including Grok's shared leader
+ * process, refuses it." 1.0.117 (alpha) still refuses it. The guide documents
+ * the flag as the first edit answered "Allow edits in this folder and memory
+ * for this session"; `grokAutoEditAllowOption` gives that same answer.
+ *
+ * Accept edits and Ask now spawn the same command, so the spawn env carries
+ * `GROK_ACCEPT_EDITS_POOL_ENV` (a pool key, see `poolEnvKeys`): Grok holds the
+ * grant in the process for a live session, and a chat lowered to Ask must
+ * never rejoin a process whose session still holds it.
  */
 export function grokPermissionModeFlags(permissionMode: string | null | undefined): string[] {
   switch (permissionMode) {
@@ -151,11 +170,90 @@ export function grokPermissionModeFlags(permissionMode: string | null | undefine
       return ["--permission-mode", "bypassPermissions", "--sandbox", "off"];
     case "auto":
       return ["--permission-mode", "auto"];
-    case "auto-edit":
-      return ["--permission-mode", "acceptEdits"];
     default:
       return ["--permission-mode", "default"];
   }
+}
+
+/** Set in the spawn env of an Accept edits Grok chat; a pool key, never read by Grok. */
+export const GROK_ACCEPT_EDITS_POOL_ENV = "DAEX_GROK_ACCEPT_EDITS";
+
+/** Grok's approval that allows every later edit inside the session folder. */
+export const GROK_ALLOW_EDITS_SESSION_OPTION = "allow-edits-session";
+const GROK_EDIT_TOOL_KINDS: ReadonlySet<string> = new Set(["edit", "write"]);
+/** A `rawInput` key that names a file (`file_path`, `notebook_path`, `target`). */
+const GROK_PATH_INPUT_KEY = /(?:path|file|target|destination)$/i;
+
+/**
+ * The path with its existing ancestors' links resolved (the file itself may
+ * not exist yet), so a link inside the folder that points out of it is judged
+ * by where it points, as Grok judges it ("symlinks followed").
+ */
+function grokRealPath(target: string): string {
+  const resolved = path.resolve(target);
+  const trailing: string[] = [];
+  let current = resolved;
+  for (;;) {
+    try {
+      const real = fs.realpathSync.native(current);
+      return trailing.length ? path.join(real, ...trailing.reverse()) : real;
+    } catch {
+      const parent = path.dirname(current);
+      if (parent === current) return resolved;
+      trailing.push(path.basename(current));
+      current = parent;
+    }
+  }
+}
+
+/**
+ * Accept edits for Grok (see `grokPermissionModeFlags`): the answer its
+ * `acceptEdits` flag gives, which "covers files inside that folder", while
+ * "deny rules and protected files such as `.git/hooks` still apply" (Grok's
+ * guide). Measured live on 1.0.112 with a signed-in account:
+ *
+ * - A write asks with `kind: "edit"`, `rawInput { variant, file_path, ... }`
+ *   and the options `allow-edits-session`, `allow-once`, `reject-once`.
+ *   Answering `allow-edits-session` let the next edit in the folder (a
+ *   `search_replace`) run without a prompt.
+ * - Grok offers `allow-edits-session` for a file outside the folder too, and
+ *   for a protected file, which it marks with `_meta { kind, description }`
+ *   (`git_hooks` for `.git/hooks` and `.git/config`, `claude_settings` for
+ *   `.claude/settings.json`), before and after the grant.
+ * - The grant ends with the session: a `session/close` and `session/resume`
+ *   in the same process asked again.
+ *
+ * So DAEX answers only an edit with no `_meta`, outside `.git`, whose every
+ * named path is inside the chat's folder after links are resolved. Anything
+ * else, and every command, shows the card. An edit Grok asks about after the
+ * grant is one the grant does not cover, so it is never re-answered blindly.
+ */
+export function grokAutoEditAllowOption(
+  pending: {
+    toolCall: AcpToolCallUpdate;
+    options: readonly { optionId: string }[];
+    meta?: Readonly<Record<string, unknown>>;
+  },
+  context: { cwd: string },
+): string | null {
+  if (!GROK_EDIT_TOOL_KINDS.has(String(pending.toolCall.kind ?? ""))) return null;
+  if (!pending.options.some((option) => option.optionId === GROK_ALLOW_EDITS_SESSION_OPTION)) return null;
+  // Any note Grok attaches (a protected file) is for the person.
+  if (pending.meta && Object.keys(pending.meta).length > 0) return null;
+  if (!context.cwd.trim()) return null;
+  const input = grokRecord(pending.toolCall.rawInput) ?? {};
+  const paths = [
+    ...Object.entries(input).filter(([key]) => GROK_PATH_INPUT_KEY.test(key)).map(([, value]) => value),
+    ...(pending.toolCall.locations ?? []).map((location) => location.path),
+  ];
+  if (!paths.length || !paths.every((value) => typeof value === "string" && value.trim().length > 0)) return null;
+  const root = grokRealPath(context.cwd);
+  const inside = (paths as string[]).every((candidate) => {
+    const real = grokRealPath(path.resolve(context.cwd, candidate));
+    if (!isPathInside(real, root)) return false;
+    return !path.relative(root, real).split(/[\\/]/).some((segment) => segment.toLowerCase() === ".git");
+  });
+  return inside ? GROK_ALLOW_EDITS_SESSION_OPTION : null;
 }
 
 const grokRecord = (value: unknown): Record<string, unknown> | null =>
@@ -379,6 +477,7 @@ function buildSpawnPlan(context: AcpSpawnContext): AcpSpawnPlan {
     // alongside --permission-mode or neither half works.
     env: withOptionalEnv(context.baseEnv, {
       GROK_HOME: context.configHome,
+      ...(context.permissionMode === "auto-edit" ? { [GROK_ACCEPT_EDITS_POOL_ENV]: "1" } : {}),
       ...grokSupervisionEnv(),
       ...(providerMakesImages("grok") ? {} : grokConfigOverlay(context.baseEnv[GROK_CONFIG_OVERLAY_ENV], "features", { image_gen: false })),
       ...pinnedToolSelfUpdateEnv("grok"),
@@ -426,6 +525,7 @@ export const grokDialect = defineAcpDialect({
       return kind ? `Grok did not stop the subagent (${kind}).` : "Grok did not stop the subagent.";
     },
   },
+  autoEditAllowOption: grokAutoEditAllowOption,
   backgroundTaskStop: grokBackgroundTaskStop,
   stopAllBackground: grokStopAllBackground,
   backgroundReportTurn: grokBackgroundReportTurn,
@@ -440,7 +540,7 @@ export const grokDialect = defineAcpDialect({
     mechanism: "grok-plugin-dirs",
     meta: (dirs) => ({ pluginDirs: [...dirs] }),
   },
-  poolEnvKeys: ["GROK_HOME", "XAI_API_KEY"],
+  poolEnvKeys: ["GROK_HOME", "XAI_API_KEY", GROK_ACCEPT_EDITS_POOL_ENV],
   oneProcessPerSession: false,
   // Grok corrupts binary assets when it proxies reads through the client text
   // file system. This must stay false.

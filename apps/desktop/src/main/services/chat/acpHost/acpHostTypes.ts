@@ -898,6 +898,19 @@ export type AcpDialectBase = {
   }) => { reason: string; metadata?: Record<string, unknown> } | null;
 
   /**
+   * Accept edits done by DAEX, for an agent whose own accept-edits spawn flag
+   * cannot be used: the option id DAEX selects on this request in an `auto-edit`
+   * chat, or null to show the card. Only an allow that is limited to edits
+   * inside `cwd`, and never one for a request the agent marked for the person
+   * (a protected file), may be returned.
+   */
+  readonly autoEditAllowOption?: (pending: {
+    toolCall: AcpToolCallUpdate;
+    options: readonly { optionId: string }[];
+    meta?: Readonly<Record<string, unknown>>;
+  }, context: { cwd: string }) => string | null;
+
+  /**
    * How this agent loads extra skill folders for one session, for DAEX's
    * bundled skills (`nativeSkillDirs` on the session). `meta` rides every
    * entry call's `_meta` (merged with `systemPromptMeta`); `params` are

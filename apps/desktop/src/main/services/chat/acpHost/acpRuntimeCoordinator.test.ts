@@ -1,5 +1,9 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { devinDialect, grokDialect, kimiDialect, qwenDialect } from "./acpDialects";
+import { grokAutoEditAllowOption } from "./acpDialects/grok";
 import { qwenModelIdFromAgent } from "./acpDialects/qwen";
 import type { AcpDialect } from "./acpHostTypes";
 import type { AcpSessionConfigOption } from "./acpProtocolTypes";
@@ -11,6 +15,7 @@ vi.mock("./acpSession", () => ({ openAcpSession: openAcpSessionMock }));
 
 import { AcpModeUnsupportedError, acpInvocationKey, createAcpRuntime, resolveAcpConfigValue, setAcpReasoningEffort } from "./acpRuntimeCoordinator";
 import { AcpRpcError } from "./acpConnection";
+import { hashPoolEnv } from "./acpSessionPool";
 
 describe("createAcpRuntime", () => {
   beforeEach(() => {
@@ -637,6 +642,52 @@ describe("Devin session mode", () => {
     } else {
       await expect(opened).rejects.toThrow("mode refused");
       expect(session.close).toHaveBeenCalledOnce();
+    }
+  });
+});
+
+describe("Grok accept edits", () => {
+  // Shapes captured live from Grok 1.0.112 over stdio (a write at `default`).
+  const options = [{ optionId: "allow-edits-session" }, { optionId: "allow-once" }, { optionId: "reject-once" }];
+  const lane = path.resolve("/work/lane");
+  const write = (filePath: string, extra: { kind?: string; meta?: Record<string, unknown> } = {}) => ({
+    toolCall: { toolCallId: "t1", kind: (extra.kind ?? "edit") as never, rawInput: { variant: "Write", file_path: filePath, content: "x" } },
+    options,
+    ...(extra.meta ? { meta: extra.meta } : {}),
+  });
+  const spawn = (permissionMode: string) => grokDialect.buildSpawnPlan({ binaryPath: "grok", cwd: lane, baseEnv: {}, permissionMode });
+
+  it("spawns without acceptEdits (refused off the daemon) and never pools with Ask", () => {
+    expect(spawn("auto-edit").args).toEqual(spawn("default").args);
+    expect(spawn("auto-edit").args).not.toContain("acceptEdits");
+    // Grok keeps the session grant in the process; a chat lowered to Ask must not rejoin it.
+    expect(hashPoolEnv(spawn("auto-edit").env, grokDialect.poolEnvKeys))
+      .not.toBe(hashPoolEnv(spawn("default").env, grokDialect.poolEnvKeys));
+  });
+
+  it("answers the session-wide allow only for an unmarked edit inside the lane", () => {
+    expect(grokAutoEditAllowOption(write(path.join(lane, "src", "a.ts")), { cwd: lane })).toBe("allow-edits-session");
+    expect(grokAutoEditAllowOption(write("src/a.ts"), { cwd: lane })).toBe("allow-edits-session");
+    expect(grokAutoEditAllowOption(write(path.resolve("/work/lane-other/a.ts")), { cwd: lane })).toBeNull();
+    expect(grokAutoEditAllowOption(write("../outside.txt"), { cwd: lane })).toBeNull();
+    expect(grokAutoEditAllowOption(write(path.join(lane, ".git", "hooks", "pre-commit")), { cwd: lane })).toBeNull();
+    expect(grokAutoEditAllowOption(write(path.join(lane, ".claude", "settings.json"), { meta: { kind: "claude_settings" } }), { cwd: lane })).toBeNull();
+    expect(grokAutoEditAllowOption(write(path.join(lane, "a.sh"), { kind: "execute" }), { cwd: lane })).toBeNull();
+    expect(grokAutoEditAllowOption({ toolCall: { toolCallId: "t2", kind: "edit" }, options }, { cwd: lane })).toBeNull();
+  });
+
+  it("judges a link inside the lane by where it points", () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "grok-accept-edits-"));
+    try {
+      const realLane = path.join(root, "lane");
+      const outside = path.join(root, "outside");
+      fs.mkdirSync(realLane);
+      fs.mkdirSync(outside);
+      fs.symlinkSync(outside, path.join(realLane, "linkout"), process.platform === "win32" ? "junction" : "dir");
+      expect(grokAutoEditAllowOption(write("linkout/y.txt"), { cwd: realLane })).toBeNull();
+      expect(grokAutoEditAllowOption(write("new/y.txt"), { cwd: realLane })).toBe("allow-edits-session");
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
     }
   });
 });
