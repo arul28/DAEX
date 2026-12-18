@@ -239,16 +239,25 @@
   font-size: 12.5px;
 }
 .ade-sponsored-gravity [data-gravity-ad] a { cursor: pointer; }
-/* The hide button is always on the card's corner (as on the iPhone), clear of Gravity's "Sponsored" label. */
-.ade-sponsored-gravity-hide {
+/* The card's corner (as on the iPhone), clear of Gravity's "Sponsored" label: thumbs up and down, `?`, and hide.
+   The thumbs show while the card is hovered or focused, and always where nothing hovers (a touch screen). */
+.ade-sponsored-gravity-corner {
   position: absolute;
   top: -8px;
   right: -8px;
+  display: flex;
+  gap: 4px;
+}
+.ade-sponsored-gravity-hide,
+.ade-sponsored-gravity-why,
+.ade-sponsored-gravity-badge {
   display: inline-flex;
+  flex: none;
   align-items: center;
   justify-content: center;
   width: 20px;
   height: 20px;
+  padding: 0;
   border-radius: 999px;
   border: 1px solid var(--kit-rule);
   background: var(--color-bg, var(--kit-surface, #111));
@@ -256,24 +265,29 @@
   cursor: pointer;
 }
 .ade-sponsored-gravity-hide:hover,
-.ade-sponsored-gravity-why:hover { color: var(--color-fg); border-color: var(--kit-text-3); }
+.ade-sponsored-gravity-why:hover,
+.ade-sponsored-gravity-react:hover { color: var(--color-fg); border-color: var(--kit-text-3); }
 .ade-sponsored-gravity-hide:focus-visible,
 .ade-sponsored-gravity-why:focus-visible,
+.ade-sponsored-gravity-react:focus-visible,
 .ade-sponsored-why:focus-visible { outline: 2px solid var(--adec-400); outline-offset: 1px; }
-.ade-sponsored-gravity-why {
-  position: absolute;
-  top: -8px;
-  right: 16px;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 20px;
-  height: 20px;
-  border-radius: 999px;
-  border: 1px solid var(--kit-rule);
-  background: var(--color-bg, var(--kit-surface, #111));
-  color: var(--kit-text-2, var(--color-fg));
-  cursor: pointer;
+.ade-sponsored-gravity-react {
+  opacity: 0;
+  visibility: hidden;
+  transition: opacity 120ms ease, visibility 120ms ease;
+}
+.ade-sponsored-gravity:hover .ade-sponsored-gravity-react,
+.ade-sponsored-gravity:focus-within .ade-sponsored-gravity-react {
+  opacity: 1;
+  visibility: visible;
+}
+@media (hover: none) {
+  .ade-sponsored-gravity-react { opacity: 1; visibility: visible; }
+}
+/* A thumbs up given: a quiet filled thumb that stays, nothing to press again. */
+.ade-sponsored-gravity-liked {
+  cursor: default;
+  color: var(--adec-400, var(--color-fg));
 }
 .ade-sponsored-why {
   display: inline-flex;

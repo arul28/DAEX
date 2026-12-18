@@ -11087,6 +11087,35 @@ describe("sponsored cards", () => {
     expect(gravityCalls).toHaveLength(5);
   });
 
+  it("forwards one thumbs up or down per kept card, read from the server's own row, never while ads are off", async () => {
+    const feedback = async (body: Row) => (await send(OWNER, "/cloud/sponsored/feedback", { chatId: "chat-1", turnId: "turn-1", ...body })).json();
+    const sent = () => gravityCalls.filter((call) => call.url.endsWith("/ad-feedback"));
+    // No card kept for that reply: nothing goes.
+    expect(await feedback({ sentiment: "thumbs_up" })).toEqual({ ok: true, recorded: false });
+    expect((await send(OWNER, "/cloud/sponsored/ad", adBody())).status).toBe(200);
+    // Another account names the same reply: not theirs, nothing goes.
+    expect(await (await send(OTHER, "/cloud/sponsored/feedback", { chatId: "chat-1", turnId: "turn-1", sentiment: "thumbs_up" })).json()).toEqual({ ok: true, recorded: false });
+    expect((await send(OWNER, "/cloud/sponsored/feedback", { chatId: "chat-1", turnId: "turn-1", sentiment: "meh" })).status).toBe(400);
+    expect(await feedback({ sentiment: "thumbs_down", impUrl: "https://api.trygravity.ai/ack?p=someone-else" })).toEqual({ ok: true, recorded: true });
+    expect(sent()).toHaveLength(1);
+    expect(sent()[0]!.body).toEqual({
+      sessionId: (gravityCalls[0]!.body as Row).sessionId,
+      impUrl: AD.impUrl,
+      sentiment: "thumbs_down",
+      reasons: ["not_interested"],
+      userId: expect.stringMatching(/^ade_/),
+      device: { ip: "203.0.113.7" },
+    });
+    // One reaction per card.
+    expect(await feedback({ sentiment: "thumbs_up" })).toEqual({ ok: true, recorded: false });
+    expect(sent()).toHaveLength(1);
+    // Ads off: a later card gets no feedback.
+    expect((await send(OWNER, "/cloud/sponsored/ad", adBody({ turnId: "turn-2" }))).status).toBe(200);
+    harness.exec("update cloud_sponsored_consent set consent = 'declined' where user_id = ?", OWNER);
+    expect(await feedback({ turnId: "turn-2", sentiment: "thumbs_up" })).toEqual({ ok: true, recorded: false });
+    expect(sent()).toHaveLength(1);
+  });
+
   // App Tracking Transparency: an iPhone sends the hashed email only once the person allowed tracking.
   const IPHONE = { type: "mobile", os: "ios", osVersion: "26.1", ua: "ADE-iOS/1.1.10" };
   it.each<[string, Row, boolean]>([
@@ -11103,6 +11132,8 @@ describe("sponsored cards", () => {
     expect(gravityCalls).toHaveLength(1);
     const user = gravityCalls[0]!.body.user as Row;
     expect(user.hashed_email).toBe(withEmail ? "e".repeat(64) : undefined);
+    // Only the iPhone app itself names its bundle, so Gravity sends it native-compatible designs.
+    expect((gravityCalls[0]!.body.device as Row).bundle).toBe(device.ua === IPHONE.ua ? "com.ade.ios" : undefined);
     // The Index sends the email by the device the person last watched from.
     goLive();
     expect(await (await send(OWNER, "/cloud/sponsored/seen", { instanceId: INSTANCE, device })).json()).toEqual({ ok: true });
