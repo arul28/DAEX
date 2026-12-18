@@ -287,7 +287,14 @@ quirks, cancel/close/usage behavior and the slash-command allowlist.
   `-m <model>` (process default only) and `--reasoning-effort` (`spawnFlag`, for
   builds whose session lacks the option). Auto-update swaps binaries, native plan
   mode hangs hosts, leader mode mixes sessions. DAEX plan maps to
-  `--permission-mode default`.
+  `--permission-mode default`. Accept edits opens at `default` too: Grok
+  refuses `acceptEdits` off its daemon route, and `agent stdio` is not on it
+  (the TUI is, so terminals keep the flag). DAEX gives the answer the flag
+  stands for, `allow-edits-session`, to a measured edit shape inside the
+  session folder (links followed), outside `.git`, with no `_meta`
+  protected-file note (`grokAutoEditAllowOption`); everything else shows a
+  card. The grant lives in the Grok process, so Accept edits spawns carry the
+  pool key `DAEX_GROK_ACCEPT_EDITS=1` and never share a process with Ask.
 - Caps: loadSession, list/resume/close; MCP http/sse; no audio. 1.0.92 adds
   `promptCapabilities.image: true` (1.0.46 said false), so DAEX sends inline
   images. Checked live on Windows: grok-4.6, grok-4.7 and grok-4.7-build-fast

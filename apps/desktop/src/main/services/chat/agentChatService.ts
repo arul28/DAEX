@@ -46098,6 +46098,21 @@ export function createAgentChatService(args: {
       return;
     }
 
+    // Accept edits that DAEX gives for an agent whose own flag for it cannot
+    // be used (Grok 1.0.112+). Like Full access, the chat's mode now and the
+    // mode its runtime opened with must both say so.
+    if (
+      runtime.permissionMode === "auto-edit"
+      && resolveAcpPermissionMode(managed.session) === "auto-edit"
+      && !permissionPolicyDeniesByFallback(managed.session)
+    ) {
+      const editAllow = runtime.dialect.autoEditAllowOption?.(pending, { cwd: runtime.sessionCwd }) ?? null;
+      if (editAllow && pending.options.some((option) => option.optionId === editAllow)) {
+        pending.select(editAllow);
+        return;
+      }
+    }
+
     runtime.openPermissionIds.add(cardItemId);
     let answered = false;
     managed.localPendingInputs.set(cardItemId, {
