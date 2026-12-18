@@ -143,7 +143,7 @@ async function readClerkErrorCode(response: Response): Promise<string | undefine
 async function lookupClerkUserById(
   secretKey: string,
   userId: string,
-): Promise<{ kind: "found"; user: ClerkMatchedUser } | { kind: "missing" } | { kind: "unavailable" }> {
+): Promise<{ kind: "found"; user: ClerkMatchedUser; raw: ClerkRawUser } | { kind: "missing" } | { kind: "unavailable" }> {
   let response: Response;
   try {
     response = await fetch(`${CLERK_USERS_URL}/${encodeURIComponent(userId)}`, {
@@ -164,7 +164,7 @@ async function lookupClerkUserById(
   }
   const body = await response.json().catch(() => null) as ClerkRawUser | null;
   const parsed = body ? parseMatchedUser(body) : null;
-  return parsed ? { kind: "found", user: parsed } : { kind: "unavailable" };
+  return parsed && body ? { kind: "found", user: parsed, raw: body } : { kind: "unavailable" };
 }
 
 async function queryClerkUsers(
@@ -270,15 +270,22 @@ export async function resolveOrCreateClerkUserForGithub(
   const secretKey = env.CLERK_SECRET_KEY?.trim();
   if (!secretKey) return { ok: false, kind: "not_configured" };
 
-  // 1. Existing DAEX account already holding a GitHub App grant for this GitHub user id.
+  // 1. Existing DAEX account holding a GitHub App grant for this GitHub user id.
+  // Never treat repository access alone as account sign-in permission (the Connect
+  // flow lets a user link a different GitHub account for repos): require the matched
+  // Clerk account to independently verify this GitHub user id or a verified email.
+  const emailSet = new Set(verifiedEmails);
   const existingGrant = await db.prepare(
     "select user_id from github_app_grants where github_user_id = ? order by updated_at desc limit 1",
   ).bind(githubUser.id).first<{ user_id: string }>();
   if (existingGrant?.user_id) {
     const lookup = await lookupClerkUserById(secretKey, existingGrant.user_id);
-    if (lookup.kind === "found") return gateMatchedUser(lookup.user);
     if (lookup.kind === "unavailable") return { ok: false, kind: "transient" };
-    // Only fall through on explicit 404 (`missing`).
+    if (lookup.kind === "found") {
+      const identityMatches = clerkHasVerifiedGithubId(lookup.raw, githubUser.id)
+        || (emailsReadOk && clerkHasVerifiedEmail(lookup.raw, emailSet));
+      if (identityMatches) return gateMatchedUser(lookup.user);
+    }
   }
 
   // If GitHub's `/user/emails` call failed, treat as transient rather than "no_verified_email".

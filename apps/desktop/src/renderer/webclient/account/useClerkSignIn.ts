@@ -309,21 +309,28 @@ export function useClerkSignIn(setup: ClerkSignInSetup) {
   /** Google / GitHub / Apple came back: finish whatever Clerk left on the client (clerk-js `_handleRedirectCallback`). */
   const resumeOAuth = useCallback(async (env: ClerkEnvironment, client: ClerkClientState) => {
     const { signIn, signUp } = client;
-    if (signIn?.status === "complete" && signIn.createdSessionId) return finish(signIn.createdSessionId);
+    const oauthStrategy = signIn?.firstFactorVerification.strategy ?? signUp?.externalAccountVerification.strategy;
+    const finishOAuth = (sessionId: string) => {
+      if (oauthStrategy === "oauth_github" || oauthStrategy === "oauth_google" || oauthStrategy === "oauth_apple") {
+        saveLastSignInProvider(oauthStrategy);
+      }
+      return finish(sessionId);
+    };
+    if (signIn?.status === "complete" && signIn.createdSessionId) return finishOAuth(signIn.createdSessionId);
     if (signIn?.status === "needs_second_factor") return handToHostedPage();
     if (signUp?.status === "complete" && signUp.createdSessionId) {
       sendXSignupConversion();
-      return finish(signUp.createdSessionId);
+      return finishOAuth(signUp.createdSessionId);
     }
     const alreadySignedIn = [signIn?.firstFactorVerification, signUp?.externalAccountVerification]
       .find((verification) => verification?.errorCode === "identifier_already_signed_in" && verification.errorSessionId);
-    if (alreadySignedIn?.errorSessionId) return finish(alreadySignedIn.errorSessionId);
+    if (alreadySignedIn?.errorSessionId) return finishOAuth(alreadySignedIn.errorSessionId);
 
     // An account that already exists came through the sign-up side.
     if (signUp?.externalAccountVerification.status === "transferable"
       && signUp.externalAccountVerification.errorCode === "external_account_exists") {
       const transferred = await api.createSignIn({ transfer: true });
-      if (transferred.status === "complete" && transferred.createdSessionId) return finish(transferred.createdSessionId);
+      if (transferred.status === "complete" && transferred.createdSessionId) return finishOAuth(transferred.createdSessionId);
       throw new ClerkApiError({ code: "transfer_incomplete", message: "Sign-in didn't complete. Try another way.", status: 200 });
     }
 
@@ -336,7 +343,7 @@ export function useClerkSignIn(setup: ClerkSignInSetup) {
       const created = await createSignUp({ transfer: true, ...LEGAL_ACCEPTED, ...captcha });
       if (created.status === "complete" && created.createdSessionId) {
         sendXSignupConversion();
-        return finish(created.createdSessionId);
+        return finishOAuth(created.createdSessionId);
       }
       reportSignUpIncomplete(created, "oauth");
       throw new ClerkApiError({
@@ -348,7 +355,7 @@ export function useClerkSignIn(setup: ClerkSignInSetup) {
 
     const failure = signIn?.firstFactorVerification.errorMessage ?? signUp?.externalAccountVerification.errorMessage;
     const session = activeClerkSession(client);
-    if (!failure && session) return finish(session.id);
+    if (!failure && session) return finishOAuth(session.id);
     throw new ClerkApiError({ code: "oauth_incomplete", message: failure ?? "Sign-in didn't complete. Try again.", status: 200 });
   }, [api, createSignUp, finish, handToHostedPage]);
 
@@ -366,9 +373,6 @@ export function useClerkSignIn(setup: ClerkSignInSetup) {
   }, [api]);
 
   const startClerkOAuth = useCallback(async (strategy: string, promptSelectAccount: boolean): Promise<void> => {
-    if (strategy === "oauth_github" || strategy === "oauth_google" || strategy === "oauth_apple") {
-      saveLastSignInProvider(strategy);
-    }
     const returnUrl = setupRef.current.oauthReturnUrl;
     const signIn = await withFreshClient(() => api.createSignIn({
       strategy,
