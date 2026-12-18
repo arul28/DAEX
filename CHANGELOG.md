@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.2.149] - 2026-12-18
+
+Main checkout sharing and shared lanes on iPhone, the Mac simulator streamed to your phone, a more reliable built-in browser, and refreshed What's New pages.
+
+### Desktop and web
+
+- Lane sharing: main checkout sharing at every access level, link requests with tracked outgoing requests, guest push alerts, Beta deeplinks and web /open, and a DAEX MCP lane_share tool (#3544).
+- Browser, CLI and Apple: reliable touch, form filling, local previews and sign-in handoffs in the built-in browser; deduplicated PR wakes, protected PR edits and restored native model and terminal commands; guarded TestFlight uploads and Duo simulator targeting; Stream to DAEX Mobile from the phone card (#3538, #3552, #3553, #3555).
+- Reliability: DB migration race, MCP-off clobber, fast-layer gates, web version skew, voice close and brain stalls; Grok Accept edits on 1.0.112; centered sign-in labels (#3539, #3547, #3554).
+- What's New, ads and cloud: new What's New pages with drawn scenes, sponsored card ratings, a quieter website ad pixel, owner-gifted plans and bonus credits (#3549, #3550, #3551, #3560).
+- Dependencies and CI: nine GitHub Actions majors and @sentry/cloudflare 11.25.0 (#3535, #3545).
+
+### iOS
+
+- Lane sharing on iPhone: share sheet, Settings › Sharing, deep links, and full guest mode inside shared lanes (#3544).
+
 ## [1.2.148] - 2026-12-18
 
 DAEX Voice on Gemini Live 1, cross-computer file transfers and iPhone export, 1-step GitHub onboarding, and hardened database upgrades, draft isolation, and fast-layer updates.
@@ -3159,7 +3175,8 @@ ADE is now DAEX. Existing projects, chats and the `ade` command keep working.
 
 - Initial public release.
 
-[Unreleased]: https://github.com/arul28/DAEX/compare/v1.2.148...HEAD
+[Unreleased]: https://github.com/arul28/DAEX/compare/v1.2.149...HEAD
+[1.2.149]: https://github.com/arul28/DAEX/compare/v1.2.148...v1.2.149
 [1.2.148]: https://github.com/arul28/DAEX/compare/v1.2.147...v1.2.148
 [1.2.147]: https://github.com/arul28/DAEX/compare/v1.2.146...v1.2.147
 [1.2.146]: https://github.com/arul28/DAEX/compare/v1.2.145...v1.2.146
