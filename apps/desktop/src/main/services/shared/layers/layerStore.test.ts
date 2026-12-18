@@ -398,8 +398,9 @@ describe("layerStore", () => {
     expect(store.activate(staged.layerId, { keySet, runtimeEnv: RUNTIME }).ok).toBe(true);
     expect(store.readState().current).toBe(staged.layerId);
 
-    // Shell upgrades to 1.2.101 (same version as the previously active layer).
-    const upgradedRuntime: LayerRuntimeEnv = { ...RUNTIME, shellVersion: "1.2.101" };
+    // Shell upgrades to 1.2.101 (same version as the previously active layer)
+    // and also advances its baked anti-downgrade floor above the old layer's seq.
+    const upgradedRuntime: LayerRuntimeEnv = { ...RUNTIME, shellVersion: "1.2.101", bakedFloor: 5 };
     const first = store.resolveActive({ keySet, runtimeEnv: upgradedRuntime });
     expect(first).toEqual({
       kind: "builtin",
@@ -412,6 +413,47 @@ describe("layerStore", () => {
 
     // Subsequent boots see no active layer and emit zero telemetry.
     const second = store.resolveActive({ keySet, runtimeEnv: upgradedRuntime });
+    expect(second).toEqual({
+      kind: "builtin",
+      reason: "no_active_layer",
+      fallbackFrom: null,
+    });
+    expect(events).toEqual([]);
+  });
+
+  it("retires a persisted selection whose seq falls below a monotonic floor so fallback does not repeat every boot", () => {
+    const root = makeTempDir("ade-layer-below-floor-retire-");
+    const kp = generateKeyPair();
+    const keySet: LayerPublicKeySet = { active: kp.publicPem };
+    const events: LayerTelemetryEvent[] = [];
+    const store = createLayerStore({
+      layersRootDir: root,
+      component: "desktop",
+      onEvent: (event) => events.push(event),
+    });
+
+    const staged = store.stage({
+      ...makeSignedLayer({ id: "2-newervers01", version: "1.2.105", seq: 2 }, kp.privateKey),
+      keySet,
+      runtimeEnv: RUNTIME,
+    });
+    expect(staged.ok).toBe(true);
+    if (!staged.ok) return;
+    expect(store.activate(staged.layerId, { keySet, runtimeEnv: RUNTIME }).ok).toBe(true);
+
+    // Same shell version, but bakedFloor rose past seq 2.
+    const raisedFloorRuntime: LayerRuntimeEnv = { ...RUNTIME, bakedFloor: 5 };
+    const first = store.resolveActive({ keySet, runtimeEnv: raisedFloorRuntime });
+    expect(first).toEqual({
+      kind: "builtin",
+      reason: "seq_below_floor",
+      fallbackFrom: staged.layerId,
+    });
+    expect(events.some((event) => event.kind === "layer_boot_fallback" && event.reason === "seq_below_floor")).toBe(true);
+    expect(store.readState().current).toBeNull();
+
+    events.length = 0;
+    const second = store.resolveActive({ keySet, runtimeEnv: raisedFloorRuntime });
     expect(second).toEqual({
       kind: "builtin",
       reason: "no_active_layer",
