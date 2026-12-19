@@ -1498,6 +1498,9 @@ struct WorkChatSessionView: View, Equatable {
   /// Compact first for the next send: nil follows the offer's own default.
   /// Lives here, not in the composer, so its pill can ride the one pill row.
   @State private var compactFirstChoice: Bool? = nil
+  /// Bumped when an idle chat's prompt-cache expiry timer fires so the pill row
+  /// surfaces `WorkCompactFirstPill` even when `.equatable()` skips parent renders.
+  @State private var compactFirstExpiryTick: UInt64 = 0
   /// A thread link ("3 proof filed") opens the proof drawer narrowed to the
   /// records it counted. Dismissing the drawer clears it, so every other way
   /// in opens on everything.
@@ -2636,9 +2639,15 @@ struct WorkChatSessionView: View, Equatable {
 
   /// Compact first, once the prompt cache has expired (desktop's chip).
   var showsComposerCompactFirstPill: Bool {
+    _ = compactFirstExpiryTick
     guard inputLockMessage == nil, onSendWithCompaction != nil,
           let offer = composerCompactFirstOffer else { return false }
     return offer.isEligible(at: Date())
+  }
+
+  private var compactFirstOfferExpiryKey: WorkCompactFirstOffer? {
+    guard inputLockMessage == nil, onSendWithCompaction != nil else { return nil }
+    return composerCompactFirstOffer
   }
 
   /// The floating pills (desktop's floating previews), one row directly above
@@ -3925,6 +3934,19 @@ struct WorkChatSessionView: View, Equatable {
     // Claude on ADE Cloud: whether the account's Claude pass works.
     .task(id: adeCloudClaudeReadTaskKey) {
       await watchAdeCloudClaudeRead()
+    }
+    .task(id: compactFirstOfferExpiryKey) {
+      guard let offer = compactFirstOfferExpiryKey else { return }
+      let expiresAt = offer.endedAt.addingTimeInterval(offer.idleSeconds)
+      guard expiresAt.timeIntervalSinceNow > 0 else { return }
+      while !Task.isCancelled {
+        let remaining = expiresAt.timeIntervalSinceNow
+        if remaining <= 0 {
+          compactFirstExpiryTick &+= 1
+          return
+        }
+        try? await Task.sleep(for: .seconds(min(remaining, 60)))
+      }
     }
     .sheet(isPresented: $adeCloudClaudePassPageShown, onDismiss: { adeCloudClaudeRecheck += 1 }) {
       adeCloudClaudePassPage

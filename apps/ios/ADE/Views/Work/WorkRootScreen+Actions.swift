@@ -138,7 +138,9 @@ extension WorkRootListScreen {
       let built = workPrepareAndBuildRootSessionPresentation(input: input)
       guard !Task.isCancelled else { return }
       await MainActor.run {
-        guard generation == sessionPresentationRebuildGeneration, !Task.isCancelled else { return }
+        guard generation == sessionPresentationRebuildGeneration,
+              !Task.isCancelled,
+              syncService.activeProjectId == activeProjectId else { return }
         syncService.setWorkListRemoteChats(built.remoteChats)
         if !built.startedElsewhereIds.isEmpty {
           for sessionId in built.startedElsewhereIds {

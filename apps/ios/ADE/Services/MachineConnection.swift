@@ -116,8 +116,14 @@ final class MachineConnection {
   private var compressionThresholdBytes = syncApplicationCompressionThresholdBytes
   private var chunkedEnvelopes = false
   private var maxFrameBytes = syncDefaultMaxFrameBytes
+  private static var nextIncarnation: UInt64 = 0
+  /// Monotonic incarnation unique to this `MachineConnection` instance so
+  /// recreating a connection under the same `machineKey` never aliases an old
+  /// `rosterRevision`.
+  let incarnation: UInt64
   private var rosterSeq: Int?
   private var rosterPersistTask: Task<Void, Never>?
+  private var rosterPersistDirty = false
   private var heartbeatTask: Task<Void, Never>?
   private var lastInboundUptime: TimeInterval = 0
   private var consecutiveFailures = 0
@@ -191,6 +197,8 @@ final class MachineConnection {
     syncService: SyncService,
     registry: ChatThreadRegistry
   ) {
+    Self.nextIncarnation &+= 1
+    self.incarnation = Self.nextIncarnation
     self.machineKey = machineKey
     self.profile = profile
     self.syncService = syncService
@@ -235,12 +243,18 @@ final class MachineConnection {
   }
 
   /// Stop and close the socket. `clearAttention` lets a user retry a machine
-  /// that needed attention.
-  func stop(reason: String, clearAttention: Bool = false) {
+  /// that needed attention. `flushPendingRoster` persists a pending coalesced
+  /// roster save on ordinary app backgrounding; sign-out leaves it false so
+  /// pending saves are discarded.
+  func stop(reason: String, clearAttention: Bool = false, flushPendingRoster: Bool = false) {
     generation &+= 1
     runTask?.cancel()
     runTask = nil
-    discardPendingRosterSave()
+    if flushPendingRoster {
+      flushPendingRosterSave()
+    } else {
+      discardPendingRosterSave()
+    }
     waitingToRetry = false
     closeSocket(reason: reason)
     if clearAttention {
@@ -559,7 +573,8 @@ final class MachineConnection {
   private func receiveLoop(for task: URLSessionWebSocketTask, generation loopGeneration: UInt64) async {
     let workerTask = Task.detached(priority: .utility) { [weak self] in
       let decoder = JSONDecoder()
-      var localChunkAssembler = SyncEnvelopeChunkAssembler()
+      let chunkBox = SyncReceiveChunkAssemblerBox()
+      defer { chunkBox.cancel() }
       while !Task.isCancelled {
         let message: URLSessionWebSocketTask.Message
         do {
@@ -593,23 +608,28 @@ final class MachineConnection {
           continue
         }
         do {
-          guard let preprocessed = try syncPreprocessIncomingHotWithChunkAssembly(
+          switch try chunkBox.preprocess(
             binaryFrame: binaryFrame,
             text: text,
             decoder: decoder,
-            chunkAssembler: &localChunkAssembler
-          ) else {
-            // Partial `envelope_chunk` buffered: still live traffic on the wire.
+            discardNestedDecodeErrors: true
+          ) {
+          case .envelope(let preprocessed):
+            let keepGoing = await self?.deliverPreprocessedFrame(
+              preprocessed,
+              task: task,
+              generation: loopGeneration
+            ) ?? false
+            if !keepGoing { return }
+          case .bufferedOrDroppedChunk:
+            // Validated partial chunk or unreadable inner nested envelope:
+            // record live wire traffic and continue reading.
             let keepGoing = await self?.noteInboundActivity(task: task, generation: loopGeneration) ?? false
             if !keepGoing { return }
             continue
+          case .ignored:
+            continue
           }
-          let keepGoing = await self?.deliverPreprocessedFrame(
-            preprocessed,
-            task: task,
-            generation: loopGeneration
-          ) ?? false
-          if !keepGoing { return }
         } catch {
           await self?.handleReceiveDecodeError(error, task: task, generation: loopGeneration)
           return
@@ -1414,20 +1434,49 @@ final class MachineConnection {
   func discardPendingRosterSave() {
     rosterPersistTask?.cancel()
     rosterPersistTask = nil
+    rosterPersistDirty = false
+  }
+
+  /// Flushes any pending coalesced roster save on ordinary app backgrounding so
+  /// an offline relaunch still sees recent project updates.
+  func flushPendingRosterSave() {
+    guard rosterPersistDirty || rosterPersistTask != nil else { return }
+    rosterPersistTask?.cancel()
+    rosterPersistTask = nil
+    rosterPersistDirty = false
+    guard let key = rosterCacheKey else { return }
+    if let data = try? JSONEncoder().encode(rosterProjects) {
+      ADESharedContainer.defaults.set(data, forKey: key)
+    }
   }
 
   private func schedulePersistRoster() {
-    rosterPersistTask?.cancel()
     guard let key = rosterCacheKey else { return }
-    let snapshot = rosterProjects
-    rosterPersistTask = Task.detached(priority: .utility) {
-      try? await Task.sleep(nanoseconds: 3_000_000_000)
-      guard !Task.isCancelled else { return }
-      // Encode and persist completely off `@MainActor` with a 3s coalescing
-      // debounce so high-frequency streaming deltas never churn UserDefaults
-      // or hitch UI scrolling.
-      guard let data = try? JSONEncoder().encode(snapshot), !Task.isCancelled else { return }
-      ADESharedContainer.defaults.set(data, forKey: key)
+    rosterPersistDirty = true
+    // Leading-window 3s coalescing: keep the active window's deadline running
+    // during sustained delta streams so offline state advances periodically,
+    // encode off `@MainActor`, and serialize the final generation/cancellation
+    // check with the UserDefaults write on `@MainActor`.
+    guard rosterPersistTask == nil else { return }
+    rosterPersistTask = Task { @MainActor [weak self] in
+      while let self, !Task.isCancelled, self.rosterPersistDirty {
+        try? await Task.sleep(nanoseconds: 3_000_000_000)
+        guard !Task.isCancelled, self.rosterPersistDirty else { break }
+        let snapshot = self.rosterProjects
+        let accountGeneration = self.syncService?.accountDataGeneration
+        self.rosterPersistDirty = false
+        let data = await Task.detached(priority: .utility) {
+          try? JSONEncoder().encode(snapshot)
+        }.value
+        guard !Task.isCancelled,
+              let data,
+              accountGeneration == self.syncService?.accountDataGeneration
+        else { break }
+        ADESharedContainer.defaults.set(data, forKey: key)
+      }
+      if let self, !Task.isCancelled {
+        self.rosterPersistTask = nil
+      }
     }
   }
 

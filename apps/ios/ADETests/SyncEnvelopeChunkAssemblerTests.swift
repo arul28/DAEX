@@ -384,6 +384,40 @@ final class SyncEnvelopeChunkAssemblerTests: XCTestCase {
     XCTAssertEqual(overflowPage.events.count, 1)
     XCTAssertNil(overflowPage.events[0].seq)
     XCTAssertNil(overflowPage.events[0].envelope.sourceOffset)
+
+    // 5. Invalid outer JSON primitive must be rejected (not bypassed by hot scanner).
+    let invalidOuterText = """
+      {"version":1,"type":"roster_delta","extra":tru,"payload":{"seq":1,"patched":[]}}
+      """
+    XCTAssertThrowsError(try syncPreprocessIncomingHot(invalidOuterText, decoder: decoder))
+
+    // 6. Escaped outer member names and escaped `events` key preserve requestId & raw bytes.
+    let escapedFrameText = """
+      {"version":1,"type":"chat_subscribe","request\\u0049d":"req-esc-1","payload":{"sessionId":"s-esc","ev\\u0065nts":[{"sessionId":"s-esc","timestamp":"2026-06-01T10:00:00.000Z","sequence":1,"event":{"type":"user_message","text":"hi"}}]}}
+      """
+    let escapedEnv = try XCTUnwrap(syncPreprocessIncomingHot(escapedFrameText, decoder: decoder))
+    XCTAssertEqual(escapedEnv.requestId, "req-esc-1")
+    if case .chatSubscribe(let sub)? = escapedEnv.decodedHotPayload {
+      XCTAssertEqual(sub.snapshot?.events.count, 1)
+      XCTAssertFalse(sub.snapshot?.events.first?.raw.isEmpty ?? true)
+    } else {
+      XCTFail("expected decoded .chatSubscribe for escaped member names")
+    }
+
+    // 7. Integral floating-point `uncompressedBytes` (e.g. `42.0`) matches legacy compressed contract.
+    let compressedBody = Data("{\"seq\":9,\"patched\":[]}".utf8)
+    let floatDeflated = syncDeflateZlibForTesting(compressedBody)
+    let floatDeclaredText = """
+      {"version":1,"type":"roster_delta","compression":"deflate","payloadEncoding":"base64","uncompressedBytes":\(compressedBody.count).0,"payload":"\(floatDeflated.base64EncodedString())"}
+      """
+    let hotFloatEnv = try XCTUnwrap(syncPreprocessIncomingHot(floatDeclaredText, decoder: decoder))
+    let legacyFloatEnv = try XCTUnwrap(syncPreprocessIncoming(floatDeclaredText))
+    XCTAssertEqual(hotFloatEnv.type, legacyFloatEnv.type)
+    if case .rosterDelta(let delta)? = hotFloatEnv.decodedHotPayload {
+      XCTAssertEqual(delta.seq, 9)
+    } else {
+      XCTFail("expected decoded .rosterDelta for integral float uncompressedBytes")
+    }
   }
 
   func testDatabaseSchemaCachePreparedStatementsAndCompositeIndexes() throws {

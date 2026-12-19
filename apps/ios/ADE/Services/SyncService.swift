@@ -2630,12 +2630,23 @@ private func syncDecodeSmallJSONString(_ slice: Data) -> String? {
   return (try? JSONSerialization.jsonObject(with: slice, options: [.fragmentsAllowed])) as? String
 }
 
-private func syncDecodeSmallJSONInt(_ slice: Data) -> Int? {
-  guard !slice.isEmpty,
-        let raw = String(data: slice, encoding: .utf8),
-        let parsed = Int(raw)
-  else { return nil }
-  return parsed
+private func syncDecodeIntegralJSONInt(_ slice: Data) -> Int? {
+  guard !slice.isEmpty else { return nil }
+  if let raw = String(data: slice, encoding: .utf8), let parsed = Int(raw) {
+    return parsed
+  }
+  guard let fragment = try? JSONSerialization.jsonObject(
+    with: slice,
+    options: [.fragmentsAllowed]
+  ),
+        let number = fragment as? NSNumber,
+        CFGetTypeID(number) != CFBooleanGetTypeID()
+  else {
+    return nil
+  }
+  let double = number.doubleValue
+  guard double.isFinite, double.rounded(.towardZero) == double else { return nil }
+  return Int(exactly: double)
 }
 
 /// Single-pass hot preprocessor for text JSON frames. Slices the `"payload"`
@@ -2654,7 +2665,7 @@ func syncPreprocessIncomingHot(
     keys: ["version", "type", "requestId", "compression", "payloadEncoding", "payload", "uncompressedBytes"]
   ),
      let versionRange = ranges["version"],
-     let version = syncDecodeSmallJSONInt(Data(data[versionRange])),
+     let version = syncDecodeIntegralJSONInt(Data(data[versionRange])),
      let typeRange = ranges["type"],
      let type = syncDecodeSmallJSONString(Data(data[typeRange])),
      syncIsHotDecodedFrameType(type) {
@@ -2690,7 +2701,7 @@ func syncPreprocessIncomingHot(
               let compressed = Data(base64Encoded: base64) {
       let declaredBytes: Int?
       if let rawDeclaredRange = ranges["uncompressedBytes"] {
-        guard let parsed = syncDecodeSmallJSONInt(Data(data[rawDeclaredRange])),
+        guard let parsed = syncDecodeIntegralJSONInt(Data(data[rawDeclaredRange])),
               parsed >= 0,
               parsed <= maxUncompressedBytes else {
           throw NSError(
@@ -2819,6 +2830,137 @@ func syncPreprocessIncomingDataHot(
   )
 }
 
+enum SyncHotChunkPreprocessResult {
+  case envelope(SyncPreprocessedEnvelope)
+  case bufferedOrDroppedChunk
+  case ignored
+}
+
+/// Thread-safe per-receive-worker wrapper around `SyncEnvelopeChunkAssembler`
+/// that schedules an idle expiration timer whenever partial chunks are buffered,
+/// so expired chunks are reclaimed even while the socket is idle, and cancels
+/// the timer when the receive worker exits.
+final class SyncReceiveChunkAssemblerBox: @unchecked Sendable {
+  private let lock = NSLock()
+  private var assembler = SyncEnvelopeChunkAssembler()
+  private var expiryTask: Task<Void, Never>?
+
+  deinit {
+    cancel()
+  }
+
+  func cancel() {
+    lock.lock()
+    let task = expiryTask
+    expiryTask = nil
+    assembler.reset()
+    lock.unlock()
+    task?.cancel()
+  }
+
+  func preprocess(
+    binaryFrame: Data?,
+    text: String,
+    decoder: JSONDecoder,
+    discardNestedDecodeErrors: Bool = false,
+    maxUncompressedBytes: Int = maxUncompressedSyncEnvelopeBytes
+  ) throws -> SyncHotChunkPreprocessResult {
+    var current: SyncPreprocessedEnvelope?
+    if let binaryFrame {
+      current = try syncPreprocessIncomingDataHot(
+        binaryFrame,
+        decoder: decoder,
+        maxUncompressedBytes: maxUncompressedBytes
+      )
+    } else {
+      current = try syncPreprocessIncomingHot(
+        text,
+        decoder: decoder,
+        maxUncompressedBytes: maxUncompressedBytes
+      )
+    }
+    guard let initial = current else { return .ignored }
+    var active = initial
+    var depth = 0
+    while active.type == "envelope_chunk", depth < 4 {
+      depth += 1
+      let reassembled: Data? = {
+        lock.lock()
+        defer { lock.unlock() }
+        let now = ProcessInfo.processInfo.systemUptime
+        assembler.expireStale(now: now)
+        let assembled: Data?
+        if let binaryChunk = active.binaryChunk {
+          assembled = assembler.addBinary(
+            chunkId: binaryChunk.chunkId,
+            index: binaryChunk.index,
+            total: binaryChunk.total,
+            part: binaryChunk.part,
+            now: now
+          )
+        } else if let dict = active.payload as? [String: Any],
+                  let chunkId = dict["chunkId"] as? String,
+                  let index = dict["index"] as? Int,
+                  let total = dict["total"] as? Int,
+                  let part = dict["part"] as? String {
+          assembled = assembler.add(
+            chunkId: chunkId,
+            index: index,
+            total: total,
+            part: part,
+            now: now
+          ).map { Data($0.utf8) }
+        } else {
+          assembled = nil
+        }
+        rescheduleExpiryLocked(now: now)
+        return assembled
+      }()
+      guard let reassembled else { return .bufferedOrDroppedChunk }
+      let next: SyncPreprocessedEnvelope?
+      do {
+        next = try syncPreprocessIncomingDataHot(
+          reassembled,
+          decoder: decoder,
+          maxUncompressedBytes: maxUncompressedBytes
+        )
+      } catch {
+        if discardNestedDecodeErrors {
+          return .bufferedOrDroppedChunk
+        }
+        throw error
+      }
+      guard let next else { return .bufferedOrDroppedChunk }
+      active = next
+    }
+    if active.type == "envelope_chunk" {
+      return .bufferedOrDroppedChunk
+    }
+    return .envelope(active)
+  }
+
+  private func rescheduleExpiryLocked(now: TimeInterval) {
+    expiryTask?.cancel()
+    expiryTask = nil
+    guard let nextExpiry = assembler.nextExpirationUptime else { return }
+    let delaySeconds = max(0.05, nextExpiry - now)
+    let delayNanoseconds = UInt64(min(delaySeconds, 3_600) * 1_000_000_000)
+    expiryTask = Task.detached(priority: .utility) { [weak self] in
+      try? await Task.sleep(nanoseconds: delayNanoseconds)
+      guard !Task.isCancelled, let self else { return }
+      self.expireOnTimer()
+    }
+  }
+
+  private func expireOnTimer() {
+    lock.lock()
+    defer { lock.unlock() }
+    let now = ProcessInfo.processInfo.systemUptime
+    assembler.expireStale(now: now)
+    rescheduleExpiryLocked(now: now)
+  }
+}
+
 /// Off-MainActor receive-worker helper that preprocesses a WebSocket frame and
 /// reassembles any `envelope_chunk` sequences completely off `@MainActor`.
 /// Returns `nil` when an intermediate chunk was buffered and no complete frame
@@ -2848,6 +2990,7 @@ func syncPreprocessIncomingHotWithChunkAssembly(
   var depth = 0
   while let env = current, env.type == "envelope_chunk", depth < 4 {
     depth += 1
+    chunkAssembler.expireStale()
     let reassembled: Data?
     if let binaryChunk = env.binaryChunk {
       reassembled = chunkAssembler.addBinary(
@@ -3366,6 +3509,7 @@ struct SyncEnvelopeChunkAssembler {
     encodedBytes: Int,
     now: TimeInterval
   ) -> Data? {
+    expireStale(now: now)
     guard total > 0,
           index >= 0,
           index < total,
@@ -5429,6 +5573,7 @@ final class SyncService: ObservableObject {
   @Published private(set) var rosterSupported = false
   /// Debounces persistence of the roster snapshot to the App Group cache.
   var rosterPersistTask: Task<Void, Never>?
+  private var rosterPersistDirty = false
   @Published var settingsPresented = false {
     // A Deleted & Archived or section-scroll link that Settings closed before showing is spent.
     didSet {
@@ -6477,9 +6622,17 @@ final class SyncService: ObservableObject {
   /// unrelated `localStateRevision` bump.
   private var activeSessionsObservationTask: Task<Void, Never>?
   private var activeSessionsSnapshotSignature = 0
+  private enum PendingActiveSessionsRefresh {
+    case rows([TerminalSessionSummary])
+    case fetchFromDatabase
+  }
+
   private var activeSessionsRefreshGeneration: UInt64 = 0
   private var activeSessionsRefreshTask: Task<Void, Never>?
+  private var activeSessionsReductionInFlight = false
+  private var pendingActiveSessionsRefresh: PendingActiveSessionsRefresh?
   private var lastWidgetRelevantSignature: Int?
+  private var lastWidgetReloadedSnapshotAt: Date?
 
   /// Backing storage for `attentionDrawer` + the Combine subscriptions it
   /// uses to observe `activeSessions` / workspace snapshot writes. Lazily
@@ -8871,6 +9024,9 @@ final class SyncService: ObservableObject {
       resetWorkSessionPagingAndRetentionState()
       // These rows are the old project's; the next Activity rebuild reads.
       lastFocusedActivityRows = nil
+      activeSessionsRefreshGeneration &+= 1
+      pendingActiveSessionsRefresh = nil
+      activeSessionsRefreshTask?.cancel()
       // A pane belongs to the old project. Callers that intentionally open a
       // chat after the switch record the new session once activation lands.
       UserDefaults.standard.removeObject(forKey: lastProjectRouteWorkSessionIdKey)
@@ -12770,6 +12926,7 @@ final class SyncService: ObservableObject {
   func handleBackgroundTransition() {
     backgroundedAtUptime = ProcessInfo.processInfo.systemUptime
     flushChatThreadLogsForBackground()
+    flushPendingRosterSave()
   }
 
   func handleForegroundTransition() async {
@@ -13597,6 +13754,7 @@ final class SyncService: ObservableObject {
     snapshotWriteTask = nil
     rosterPersistTask?.cancel()
     rosterPersistTask = nil
+    rosterPersistDirty = false
     forgetAccountAutoPairAttempts()
     // Starts this phone runs name the account's machines, lanes and chats.
     WorkPhoneLaunches.shared.removeAll(store: chatLaunchStore)
@@ -13736,7 +13894,9 @@ final class SyncService: ObservableObject {
     activeSessionsRefreshTask?.cancel()
     activeSessionsRefreshTask = nil
     activeSessionsRefreshGeneration &+= 1
+    pendingActiveSessionsRefresh = nil
     lastWidgetRelevantSignature = nil
+    lastWidgetReloadedSnapshotAt = nil
     refreshProjectCatalog()
     refreshActiveSessionsAndSnapshot()
     reloadRosterForActiveHost()
@@ -28323,6 +28483,7 @@ final class SyncService: ObservableObject {
   func persistRosterForTesting() {
     rosterPersistTask?.cancel()
     rosterPersistTask = nil
+    rosterPersistDirty = false
     persistRoster(rosterProjects, cacheKey: rosterCacheKey)
   }
 
@@ -28956,7 +29117,8 @@ final class SyncService: ObservableObject {
   private func receiveLoop(for task: URLSessionWebSocketTask) {
     Task.detached(priority: .userInitiated) { [weak self] in
       let decoder = JSONDecoder()
-      var localChunkAssembler = SyncEnvelopeChunkAssembler()
+      let chunkBox = SyncReceiveChunkAssemblerBox()
+      defer { chunkBox.cancel() }
       while !Task.isCancelled {
         do {
           let message = try await task.receive()
@@ -28987,21 +29149,28 @@ final class SyncService: ObservableObject {
             // Inflate, reassemble chunks, and decode hot frames in one pass
             // off `@MainActor` with a single reused `JSONDecoder`. Ordering is
             // preserved because each frame is awaited in sequence.
-            guard let preprocessed = try syncPreprocessIncomingHotWithChunkAssembly(
+            switch try chunkBox.preprocess(
               binaryFrame: binaryFrame,
               text: text,
-              decoder: decoder,
-              chunkAssembler: &localChunkAssembler
-            ) else {
+              decoder: decoder
+            ) {
+            case .envelope(let preprocessed):
+              let keepGoing = await self?.deliverPreprocessedFrame(
+                preprocessed,
+                rawByteCount: rawByteCount,
+                rawTextForError: text,
+                task: task
+              ) ?? false
+              if !keepGoing { break }
+            case .bufferedOrDroppedChunk:
+              // Validated partial chunk proves the link is receiving traffic
+              // even while reassembly is incomplete; keep it off dispatch.
+              let keepGoing = await self?.noteInboundChunkActivity(task: task) ?? false
+              if !keepGoing { break }
+              continue
+            case .ignored:
               continue
             }
-            let keepGoing = await self?.deliverPreprocessedFrame(
-              preprocessed,
-              rawByteCount: rawByteCount,
-              rawTextForError: text,
-              task: task
-            ) ?? false
-            if !keepGoing { break }
           } catch {
             await self?.deliverIncomingFailure(error, text: text, task: task)
             break
@@ -29012,6 +29181,12 @@ final class SyncService: ObservableObject {
         }
       }
     }
+  }
+
+  private func noteInboundChunkActivity(task: URLSessionWebSocketTask) -> Bool {
+    guard socket === task else { return false }
+    lastInboundMessageAt = ProcessInfo.processInfo.systemUptime
+    return true
   }
 
   private func consumeRelayTransportControlFrame(
@@ -30592,6 +30767,7 @@ final class SyncService: ObservableObject {
     pipelinedHelloReplies.removeAll()
     rosterPersistTask?.cancel()
     rosterPersistTask = nil
+    rosterPersistDirty = false
     transportProbeTask?.cancel()
     transportProbeTask = nil
     relayTask?.cancel()
@@ -32793,7 +32969,7 @@ extension SyncService {
   /// multi-machine roster reduction never block `@MainActor`.
   func refreshActiveSessionsAndSnapshot(rows: [TerminalSessionSummary]? = nil) {
     activeSessionsRefreshTask?.cancel()
-    activeSessionsRefreshTask = nil
+    pendingActiveSessionsRefresh = nil
     activeSessionsRefreshGeneration &+= 1
     let focusedRows = rows ?? database.fetchSessions()
     lastFocusedActivityRows = focusedRows
@@ -32803,41 +32979,54 @@ extension SyncService {
   }
 
   /// Schedule an off-MainActor active-sessions reduction on the serial utility
-  /// queue. Snapshots immutable inputs on `@MainActor`, pre-filters settled /
-  /// ended / identity / side-chat roster rows before synthesizing
-  /// `TerminalSessionSummary`, and publishes only changed diffs on `@MainActor`.
+  /// queue. At most one reduction runs at a time and at most one pending refresh
+  /// waits behind it, replacing any superseded request before it ever runs.
   private func scheduleActiveSessionsAndSnapshotRefresh(rows: [TerminalSessionSummary]? = nil) {
     activeSessionsRefreshGeneration &+= 1
-    let generation = activeSessionsRefreshGeneration
-    let accountGeneration = accountDataGeneration
-    activeSessionsRefreshTask?.cancel()
     if let rows {
       lastFocusedActivityRows = rows
-      let input = buildActiveSessionsReductionInput(focusedRows: rows, now: Date())
-      activeSessionsRefreshTask = Task { @MainActor [weak self] in
-        let result = await withCheckedContinuation { (continuation: CheckedContinuation<ActiveSessionsReductionResult, Never>) in
-          Self.activeSessionsReductionQueue.async {
-            continuation.resume(returning: Self.computeActiveSessionsSnapshot(input: input))
-          }
+      pendingActiveSessionsRefresh = .rows(rows)
+    } else {
+      pendingActiveSessionsRefresh = .fetchFromDatabase
+    }
+    drainPendingActiveSessionsRefreshIfNeeded()
+  }
+
+  private func drainPendingActiveSessionsRefreshIfNeeded() {
+    guard !activeSessionsReductionInFlight,
+          let request = pendingActiveSessionsRefresh else { return }
+    pendingActiveSessionsRefresh = nil
+    activeSessionsReductionInFlight = true
+    let generation = activeSessionsRefreshGeneration
+    let accountGeneration = accountDataGeneration
+
+    activeSessionsRefreshTask = Task { @MainActor [weak self] in
+      defer {
+        if let self {
+          self.activeSessionsReductionInFlight = false
+          self.activeSessionsRefreshTask = nil
+          self.drainPendingActiveSessionsRefreshIfNeeded()
         }
-        guard let self,
-              !Task.isCancelled,
+      }
+      guard let self else { return }
+      let focusedRows: [TerminalSessionSummary]
+      switch request {
+      case .rows(let rows):
+        focusedRows = rows
+      case .fetchFromDatabase:
+        let fetchedRows = await self.readDatabaseOffMain { $0.fetchSessions() }
+        guard !Task.isCancelled,
               self.activeSessionsRefreshGeneration == generation,
               self.accountDataGeneration == accountGeneration
         else { return }
-        self.applyActiveSessionsReductionResult(result)
+        self.lastFocusedActivityRows = fetchedRows
+        focusedRows = fetchedRows
       }
-      return
-    }
-    activeSessionsRefreshTask = Task { @MainActor [weak self] in
-      guard let self else { return }
-      let fetchedRows = await self.readDatabaseOffMain { $0.fetchSessions() }
       guard !Task.isCancelled,
             self.activeSessionsRefreshGeneration == generation,
             self.accountDataGeneration == accountGeneration
       else { return }
-      self.lastFocusedActivityRows = fetchedRows
-      let input = self.buildActiveSessionsReductionInput(focusedRows: fetchedRows, now: Date())
+      let input = self.buildActiveSessionsReductionInput(focusedRows: focusedRows, now: Date())
       let result = await withCheckedContinuation { (continuation: CheckedContinuation<ActiveSessionsReductionResult, Never>) in
         Self.activeSessionsReductionQueue.async {
           continuation.resume(returning: Self.computeActiveSessionsSnapshot(input: input))
@@ -32881,13 +33070,14 @@ extension SyncService {
       where seenMachines.insert(machine.machineKey).inserted {
         let id = AccountService.shared.accountMachineKey(forFleetKey: machine.machineKey) ?? machine.machineKey
         let listed = machine.listsWork && (machine.isWanted || machine.isCloud)
+        let currentProjects = listed ? fleet.currentProjectsForActivity(machine: machine) : []
         fleetMachines.append(
           ActiveSessionsFleetMachineInput(
             machineKey: machine.machineKey,
             accountMachineId: id,
             name: machine.name,
             listed: listed,
-            projects: listed ? machine.projects : []
+            projects: currentProjects
           )
         )
       }
@@ -33476,11 +33666,13 @@ extension SyncService {
       let decision = Self.shouldReloadWidgetTimelines(
         for: snapshot,
         previousSignature: lastWidgetRelevantSignature,
+        lastReloadedAt: lastWidgetReloadedSnapshotAt,
         isSignedIn: AccountService.shared.isSignedIn,
         attentionSnapshot: ADESharedContainer.readAttentionSnapshot(),
         now: Date()
       )
       lastWidgetRelevantSignature = decision.nextSignature
+      lastWidgetReloadedSnapshotAt = decision.nextReloadedAt
       if decision.shouldReload {
         WidgetReloadBridge.reloadAllTimelines()
       }
@@ -33553,17 +33745,32 @@ extension SyncService {
   nonisolated static func shouldReloadWidgetTimelines(
     for snapshot: WorkspaceSnapshot,
     previousSignature: Int?,
+    lastReloadedAt: Date? = nil,
     isSignedIn: Bool,
     attentionSnapshot: AccountAttentionSnapshot?,
     now: Date = Date()
-  ) -> (shouldReload: Bool, nextSignature: Int?) {
+  ) -> (shouldReload: Bool, nextSignature: Int?, nextReloadedAt: Date?) {
     if isSignedIn,
        let account = attentionSnapshot,
        now.timeIntervalSince(account.generatedAt) <= 86_400 {
-      return (false, previousSignature)
+      // Clear cached fallback signature while the account feed owns the widget
+      // so the first eligible fallback write after expiry/sign-out reloads.
+      return (false, nil, nil)
     }
     let nextSignature = widgetRelevantSignature(for: snapshot)
-    return (previousSignature != nextSignature, nextSignature)
+    let priorWasStale: Bool
+    if let lastReloadedAt,
+       lastReloadedAt.timeIntervalSince1970 > 0,
+       now.timeIntervalSince(lastReloadedAt) > 90 {
+      priorWasStale = true
+    } else {
+      priorWasStale = false
+    }
+    let newIsFresh = snapshot.generatedAt.timeIntervalSince1970 <= 0
+      || now.timeIntervalSince(snapshot.generatedAt) <= 90
+    let shouldReload = (previousSignature != nextSignature) || (priorWasStale && newIsFresh)
+    let nextReloadedAt = shouldReload ? snapshot.generatedAt : lastReloadedAt
+    return (shouldReload, nextSignature, nextReloadedAt)
   }
 
   private func parseIso8601(_ raw: String) -> Date? {
@@ -34841,24 +35048,41 @@ extension SyncService {
 
   // MARK: Persistence (App Group UserDefaults — instant offline hub render)
 
-  private func schedulePersistRoster() {
+  private func flushPendingRosterSave() {
+    guard rosterPersistDirty || rosterPersistTask != nil else { return }
     rosterPersistTask?.cancel()
-    let snapshot = rosterProjects
-    let cacheKey = rosterCacheKey
-    let accountGeneration = accountDataGeneration
-    rosterPersistTask = Task.detached(priority: .utility) { [weak self] in
-      try? await Task.sleep(nanoseconds: 3_000_000_000)
-      guard !Task.isCancelled else { return }
-      // Encode and persist completely off `@MainActor` with a 3s coalescing
-      // debounce so multi-project streaming rosters never churn UserDefaults
-      // or hitch UI scrolling.
-      guard let data = try? JSONEncoder().encode(snapshot), !Task.isCancelled else { return }
-      let generationStillValid = await MainActor.run { [weak self] in
-        guard let self else { return false }
-        return accountGeneration == self.accountDataGeneration
+    rosterPersistTask = nil
+    rosterPersistDirty = false
+    persistRoster(rosterProjects, cacheKey: rosterCacheKey)
+  }
+
+  private func schedulePersistRoster() {
+    rosterPersistDirty = true
+    // Leading-window 3s coalescing: keep the active window's deadline running
+    // during sustained delta streams so offline state advances periodically,
+    // encode off `@MainActor`, and serialize the final generation/cancellation
+    // check with the UserDefaults write on `@MainActor`.
+    guard rosterPersistTask == nil else { return }
+    rosterPersistTask = Task { @MainActor [weak self] in
+      while let self, !Task.isCancelled, self.rosterPersistDirty {
+        try? await Task.sleep(nanoseconds: 3_000_000_000)
+        guard !Task.isCancelled, self.rosterPersistDirty else { break }
+        let snapshot = self.rosterProjects
+        let cacheKey = self.rosterCacheKey
+        let accountGeneration = self.accountDataGeneration
+        self.rosterPersistDirty = false
+        let data = await Task.detached(priority: .utility) {
+          try? JSONEncoder().encode(snapshot)
+        }.value
+        guard !Task.isCancelled,
+              let data,
+              accountGeneration == self.accountDataGeneration
+        else { break }
+        ADESharedContainer.defaults.set(data, forKey: cacheKey)
       }
-      guard generationStillValid, !Task.isCancelled else { return }
-      ADESharedContainer.defaults.set(data, forKey: cacheKey)
+      if let self, !Task.isCancelled {
+        self.rosterPersistTask = nil
+      }
     }
   }
 
@@ -34880,6 +35104,7 @@ extension SyncService {
   private func reloadRosterForActiveHost() {
     rosterPersistTask?.cancel()
     rosterPersistTask = nil
+    rosterPersistDirty = false
     rosterProjects = loadCachedRoster()
     dropRosterOlderChats()
     rosterSeq = nil

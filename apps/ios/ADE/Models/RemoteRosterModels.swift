@@ -1573,10 +1573,11 @@ func rosterChangeIsLiveMetaOnly(
 
     if !localMutations.isEmpty {
       // Exact zero-sort order-invariance check for typical small deltas; fall
-      // back to O(N log N) sorted comparison when a burst mutates many chats
-      // so pairwise checks never go quadratic.
-      let usePairwise = localMutations.count <= rosterActivityPairwiseLimit
-        && localMutations.count * localMutations.count <= projectChatCount
+      // back to O(N log N) sorted comparison when projected pairwise work
+      // (both changed-vs-changed and changed-vs-unchanged) is high.
+      let k = localMutations.count
+      let projectedPairs = (k * (k - 1)) / 2 + k * max(0, projectChatCount - k)
+      let usePairwise = k <= 4 || (k <= rosterActivityPairwiseLimit && projectedPairs <= max(projectChatCount * 4, 1_024))
       let invariant = usePairwise
         ? rosterActivityOrderInvariant(chats: old.chats, globalBase: globalBase, mutations: localMutations)
         : rosterActivityOrder(old.chats) == rosterActivityOrder(new.chats)
@@ -1593,8 +1594,9 @@ func rosterChangeIsLiveMetaOnly(
   // double-sorting on normal small deltas, falling back to O(N log N) when a
   // multi-agent burst mutates many chats at once.
   if !crossMutations.isEmpty, previous.count > 1 {
-    let usePairwise = crossMutations.count <= rosterActivityPairwiseLimit
-      && crossMutations.count * crossMutations.count <= globalBase
+    let k = crossMutations.count
+    let projectedPairs = (k * (k - 1)) / 2 + k * max(0, globalBase - k)
+    let usePairwise = k <= 4 || (k <= rosterActivityPairwiseLimit && projectedPairs <= max(globalBase * 4, 1_024))
     let invariant = usePairwise
       ? rosterCrossProjectActivityOrderInvariant(previous: previous, mutations: crossMutations)
       : rosterCrossProjectActivityOrder(previous) == rosterCrossProjectActivityOrder(next)

@@ -51,6 +51,7 @@ extension ChatThreadEngine {
       sessionDeleted = true
       hostSnapshotReceived = true
       enqueuePersist(.drop)
+      pendingAppendedEnvelopes.removeAll(keepingCapacity: false)
       pendingTranscript = .full
       pendingTimeline = .rebuild
       pendingUrgent = true
@@ -339,10 +340,14 @@ extension ChatThreadEngine {
     olderState = .idle
     pendingHistoryReset = true
     enqueuePersist(.drop)
+    pendingAppendedEnvelopes.removeAll(keepingCapacity: false)
     pendingTranscript = .full
     pendingTimeline = .rebuild
     pendingUrgent = true
-    if notify { sink?(.needsSnapshot(reason: reason)) }
+    metadataRevision &+= 1
+    if notify {
+      sink?(.needsSnapshot(reason: reason, metadataRevision: metadataRevision))
+    }
   }
 
   func clearOmittedRowNotices() {
@@ -355,6 +360,10 @@ extension ChatThreadEngine {
     unsequenced.removeAll()
     unsequencedKeys.removeAll()
     clearOmittedRowNotices()
+    logActiveTurnIds.removeAll(keepingCapacity: false)
+    logBootstrapStartOpen = false
+    logTurnStateNeedsRecompute = false
+    pendingAppendedEnvelopes.removeAll(keepingCapacity: false)
     pendingTranscript = .full
     pendingTimeline = .rebuild
   }
@@ -451,13 +460,26 @@ extension ChatThreadEngine {
     guard !outcomes.isEmpty else { return }
     let rewritten = outcomes.contains { if case .rewritten = $0 { return true } else { return false } }
     if rewritten {
+      logTurnStateNeedsRecompute = true
+      pendingAppendedEnvelopes.removeAll(keepingCapacity: false)
       pendingTranscript = .full
     } else if !appended.isEmpty {
+      if !logTurnStateNeedsRecompute {
+        for envelope in appended {
+          Self.applyLogTurnTransition(
+            envelope,
+            activeTurnIds: &logActiveTurnIds,
+            bootstrapStartOpen: &logBootstrapStartOpen
+          )
+        }
+      }
       switch pendingTranscript {
       case .none:
-        pendingTranscript = .appended(appended)
-      case .appended(let existing):
-        pendingTranscript = .appended(existing + appended)
+        pendingAppendedEnvelopes.removeAll(keepingCapacity: true)
+        pendingAppendedEnvelopes.append(contentsOf: appended)
+        pendingTranscript = .appended
+      case .appended:
+        pendingAppendedEnvelopes.append(contentsOf: appended)
       case .full:
         break
       }

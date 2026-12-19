@@ -466,6 +466,31 @@ final class WorkThreadEntityCacheTests: XCTestCase {
       parseMarkdownBlocksForStreaming(rewritten, cacheKey: cacheKey, appendOnly: true),
       parseMarkdownBlocks(rewritten)
     )
+
+    // Canonical-equivalent strings with distinct UTF-8 bytes must not alias cached digests.
+    let byteKey = "streaming-utf8-bytes-\(UUID().uuidString)"
+    let angstrom = "# \u{212B}"
+    let decomposed = "# A\u{030A}"
+    for appendOnly in [true, false] {
+      let first = parseMarkdownBlocksForStreaming(angstrom, cacheKey: byteKey, appendOnly: appendOnly)
+      let second = parseMarkdownBlocksForStreaming(decomposed, cacheKey: byteKey, appendOnly: appendOnly)
+      XCTAssertEqual(first, parseMarkdownBlocks(angstrom))
+      XCTAssertEqual(second, parseMarkdownBlocks(decomposed))
+      XCTAssertNotEqual(first.first?.digest, second.first?.digest)
+    }
+
+    // Rewriting a lookahead line that ended a list must not reuse stale settled list blocks.
+    let listRewriteKey = "streaming-list-rewrite-\(UUID().uuidString)"
+    let initialList = "- one\n\nend\n"
+    let rewrittenList = "- one\n\n  end\n"
+    XCTAssertEqual(
+      parseMarkdownBlocksForStreaming(initialList, cacheKey: listRewriteKey, appendOnly: true),
+      parseMarkdownBlocks(initialList)
+    )
+    XCTAssertEqual(
+      parseMarkdownBlocksForStreaming(rewrittenList, cacheKey: listRewriteKey, appendOnly: true),
+      parseMarkdownBlocks(rewrittenList)
+    )
   }
 
   // MARK: - ChatThreadEngine Unattached Deferral & Incremental Fold Parity
@@ -549,6 +574,28 @@ final class WorkThreadEntityCacheTests: XCTestCase {
       XCTAssertTrue(frame.snapshot.pendingInputQueue.items.isEmpty)
       XCTAssertEqual(frame.snapshot.transcriptHasInterruptibleActivity, full.transcriptHasInterruptibleActivity)
     }
+
+    // Older-host snapshot omitting `turnActive` must still derive detached live-turn protection from the log.
+    let olderHostKey = ChatThreadKey(machineKey: "mac-1", sessionId: "older-host-sess", scope: .project("p1"))
+    let olderHostEngine = ChatThreadEngine(key: olderHostKey, store: nil, initiallyAttached: false)
+    let startedEvent = try makeLive(1, ["type": "status", "turnStatus": "started", "turnId": "t-old"])
+    await olderHostEngine.ingest(.snapshot(ChatThreadSnapshotInput(
+      sessionId: "older-host-sess",
+      events: [startedEvent],
+      resumed: false,
+      turnActive: nil
+    )))
+    let activeOnOlderHost = await olderHostEngine.hasLiveTurn
+    XCTAssertTrue(activeOnOlderHost, "detached engine without turnActive hint must protect active turn from log")
+    let doneEvent = try makeLive(2, ["type": "done", "status": "completed", "turnId": "t-old"])
+    await olderHostEngine.ingest(.snapshot(ChatThreadSnapshotInput(
+      sessionId: "older-host-sess",
+      events: [startedEvent, doneEvent],
+      resumed: false,
+      turnActive: nil
+    )))
+    let doneOnOlderHost = await olderHostEngine.hasLiveTurn
+    XCTAssertFalse(doneOnOlderHost, "detached engine without turnActive hint must release protection after done")
   }
 
   // MARK: - WorkRoot Off-Main Merge, Bounded Summary Concurrency & Seen Cache

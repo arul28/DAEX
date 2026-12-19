@@ -460,16 +460,11 @@ func parseMarkdownBlocksForStreaming(
 ) -> [WorkMarkdownBlock] {
   let key = cacheKey as NSString
   let cached = workStreamingMarkdownCache.object(forKey: key)
-  if let cached {
-    if appendOnly {
-      if cached.appendBoundaryUTF8Count == markdown.utf8.count,
-         cached.fullText == markdown
-      {
-        return cached.blocks
-      }
-    } else if cached.fullText == markdown {
-      return cached.blocks
-    }
+  if let cached,
+     cached.appendBoundaryUTF8Count == markdown.utf8.count,
+     workString(markdown, equalsUTF8: cached.fullText)
+  {
+    return cached.blocks
   }
 
   if let cached,
@@ -496,12 +491,15 @@ func parseMarkdownBlocksForStreaming(
   }
 
   // Multi-block streaming fast path: reuse all frozen leading blocks and parse
-  // only the active tail starting at `settledBoundaryUTF8Count`.
+  // only the active tail starting at `settledBoundaryUTF8Count`. Requires the
+  // entire previous `fullText` to match byte-for-byte as a prefix so rewrites
+  // that change the lookahead establishing the cut (e.g. indenting a line after
+  // a list) always fall back to a full parse.
   if let cached,
      appendOnly,
      cached.settledBoundaryUTF8Count > 0,
-     markdown.utf8.count >= cached.settledBoundaryUTF8Count,
-     workString(markdown, hasUTF8Prefix: cached.settledPrefix)
+     markdown.utf8.count >= cached.appendBoundaryUTF8Count,
+     workString(markdown, hasUTF8Prefix: cached.fullText)
   {
     let tailStart = markdown.utf8.index(
       markdown.utf8.startIndex,
@@ -518,22 +516,15 @@ func parseMarkdownBlocksForStreaming(
 
     let nextSettledBlocks: [WorkMarkdownBlock]
     let nextSettledBoundaryUTF8: Int
-    let nextSettledPrefix: String
     if tailParsed.settledBlockCount > 0 || tailParsed.settledUTF8Length > 0 {
       var grownSettled = cached.settledBlocks
       grownSettled.reserveCapacity(cached.settledBlocks.count + tailParsed.settledBlockCount)
       grownSettled.append(contentsOf: tailParsed.blocks.prefix(tailParsed.settledBlockCount))
       nextSettledBlocks = grownSettled
       nextSettledBoundaryUTF8 = cached.settledBoundaryUTF8Count + tailParsed.settledUTF8Length
-      let settledEnd = markdown.utf8.index(
-        markdown.utf8.startIndex,
-        offsetBy: nextSettledBoundaryUTF8
-      )
-      nextSettledPrefix = String(markdown[..<settledEnd])
     } else {
       nextSettledBlocks = cached.settledBlocks
       nextSettledBoundaryUTF8 = cached.settledBoundaryUTF8Count
-      nextSettledPrefix = cached.settledPrefix
     }
 
     workStreamingMarkdownCache.setObject(
@@ -543,8 +534,7 @@ func parseMarkdownBlocksForStreaming(
         isPlainProse: false,
         trailingWhitespace: "",
         settledBlocks: nextSettledBlocks,
-        settledBoundaryUTF8Count: nextSettledBoundaryUTF8,
-        settledPrefix: nextSettledPrefix
+        settledBoundaryUTF8Count: nextSettledBoundaryUTF8
       ),
       forKey: key
     )
@@ -556,16 +546,6 @@ func parseMarkdownBlocksForStreaming(
   let settledBlocks = parsed.settledBlockCount > 0
     ? Array(blocks.prefix(parsed.settledBlockCount))
     : []
-  let settledPrefix: String
-  if parsed.settledUTF8Length > 0 {
-    let settledEnd = markdown.utf8.index(
-      markdown.utf8.startIndex,
-      offsetBy: parsed.settledUTF8Length
-    )
-    settledPrefix = String(markdown[..<settledEnd])
-  } else {
-    settledPrefix = ""
-  }
   workStreamingMarkdownCache.setObject(
     WorkStreamingMarkdownCacheBox(
       fullText: markdown,
@@ -573,12 +553,18 @@ func parseMarkdownBlocksForStreaming(
       isPlainProse: parsed.settledUTF8Length == 0 && workIsPlainProse(markdown, blocks: blocks),
       trailingWhitespace: parsed.settledUTF8Length == 0 ? workTrailingWhitespace(in: markdown) : "",
       settledBlocks: settledBlocks,
-      settledBoundaryUTF8Count: parsed.settledUTF8Length,
-      settledPrefix: settledPrefix
+      settledBoundaryUTF8Count: parsed.settledUTF8Length
     ),
     forKey: key
   )
   return blocks
+}
+
+/// Fast byte-exact UTF-8 equality check (stricter than Unicode-normalized `==`,
+/// so canonical-equivalent strings with distinct UTF-8 bytes never share a
+/// byte-derived block digest).
+private func workString(_ lhs: String, equalsUTF8 rhs: String) -> Bool {
+  lhs.utf8.count == rhs.utf8.count && workString(lhs, hasUTF8Prefix: rhs)
 }
 
 /// Fast byte-exact UTF-8 prefix check. Stricter than Unicode-normalized
@@ -1623,7 +1609,6 @@ private final class WorkStreamingMarkdownCacheBox: NSObject {
   let appendBoundaryUTF8Count: Int
   let settledBlocks: [WorkMarkdownBlock]
   let settledBoundaryUTF8Count: Int
-  let settledPrefix: String
 
   init(
     fullText: String,
@@ -1631,8 +1616,7 @@ private final class WorkStreamingMarkdownCacheBox: NSObject {
     isPlainProse: Bool = false,
     trailingWhitespace: String = "",
     settledBlocks: [WorkMarkdownBlock] = [],
-    settledBoundaryUTF8Count: Int = 0,
-    settledPrefix: String = ""
+    settledBoundaryUTF8Count: Int = 0
   ) {
     self.fullText = fullText
     self.blocks = blocks
@@ -1641,7 +1625,6 @@ private final class WorkStreamingMarkdownCacheBox: NSObject {
     self.appendBoundaryUTF8Count = fullText.utf8.count
     self.settledBlocks = settledBlocks
     self.settledBoundaryUTF8Count = settledBoundaryUTF8Count
-    self.settledPrefix = settledPrefix
   }
 }
 

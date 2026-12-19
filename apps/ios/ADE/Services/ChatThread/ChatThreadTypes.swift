@@ -310,6 +310,9 @@ struct ChatThreadFrame: @unchecked Sendable {
   /// What the host has delivered to this engine so far. Read by the empty-thread
   /// probe, which reports a chat that is working but shows nothing.
   var ingestDiagnostics = ChatThreadIngestDiagnostics()
+  /// Monotonic per-engine log/metadata revision so delayed UI frame application
+  /// cannot roll back newer detached resume-point or live-turn metadata.
+  var metadataRevision: UInt64 = 0
 }
 
 /// Counts of what reached one engine from the host, for diagnostics only.
@@ -606,8 +609,11 @@ private struct ChatOlderPageWirePayload: Decodable {
 // MARK: - Zero-Copy UTF-8 JSON Slicing
 
 /// Extract exact UTF-8 byte ranges for requested top-level object member values
-/// in a JSON object (e.g. `"payload"` in an uncompressed envelope).
-/// Returns `nil` if the input is not a valid top-level JSON object.
+/// in a JSON object (e.g. `"payload"` in an uncompressed envelope), validating
+/// RFC 8259 syntax across the full JSON document (including escaped member
+/// names, nested structures, primitives, and trailing bytes). Returns `nil`
+/// whenever the input is invalid or exceeds recursion depth so callers fall
+/// back cleanly to `JSONSerialization`.
 func syncExtractTopLevelJSONValueRanges(
   from data: Data,
   keys: Set<String>
@@ -630,22 +636,44 @@ func syncExtractTopLevelJSONValueRanges(
     }
 
     @inline(__always)
-    func skipString() -> (start: Int, end: Int, hasEscape: Bool)? {
+    func isHexDigit(_ b: UInt8) -> Bool {
+      (b >= 0x30 && b <= 0x39) || (b >= 0x41 && b <= 0x46) || (b >= 0x61 && b <= 0x66)
+    }
+
+    @inline(__always)
+    func skipString() -> (rawStart: Int, start: Int, end: Int, rawEnd: Int, hasEscape: Bool)? {
       guard i < count && bytes[i] == 0x22 else { return nil }
+      let rawStart = i
       let contentStart = i + 1
       i += 1
       var hasEscape = false
       while i < count {
         let b = bytes[i]
+        if b < 0x20 { return nil } // Unescaped control character invalid in RFC 8259.
         if b == 0x5C { // '\'
           hasEscape = true
-          i += 2
+          guard i + 1 < count else { return nil }
+          let esc = bytes[i + 1]
+          switch esc {
+          case 0x22, 0x5C, 0x2F, 0x62, 0x66, 0x6E, 0x72, 0x74:
+            i += 2
+          case 0x75: // \uXXXX
+            guard i + 5 < count,
+                  isHexDigit(bytes[i + 2]),
+                  isHexDigit(bytes[i + 3]),
+                  isHexDigit(bytes[i + 4]),
+                  isHexDigit(bytes[i + 5])
+            else { return nil }
+            i += 6
+          default:
+            return nil
+          }
           continue
         }
         if b == 0x22 { // '"'
           let contentEnd = i
           i += 1
-          return (contentStart, contentEnd, hasEscape)
+          return (rawStart, contentStart, contentEnd, i, hasEscape)
         }
         i += 1
       }
@@ -653,7 +681,34 @@ func syncExtractTopLevelJSONValueRanges(
     }
 
     @inline(__always)
-    func skipValue() -> Range<Int>? {
+    func skipNumber() -> Bool {
+      if i < count && bytes[i] == 0x2D { i += 1 } // '-'
+      guard i < count else { return false }
+      let first = bytes[i]
+      if first == 0x30 { // '0'
+        i += 1
+      } else if first >= 0x31 && first <= 0x39 { // '1'..'9'
+        i += 1
+        while i < count && bytes[i] >= 0x30 && bytes[i] <= 0x39 { i += 1 }
+      } else {
+        return false
+      }
+      if i < count && bytes[i] == 0x2E { // '.'
+        i += 1
+        guard i < count && bytes[i] >= 0x30 && bytes[i] <= 0x39 else { return false }
+        while i < count && bytes[i] >= 0x30 && bytes[i] <= 0x39 { i += 1 }
+      }
+      if i < count && (bytes[i] == 0x65 || bytes[i] == 0x45) { // 'e' or 'E'
+        i += 1
+        if i < count && (bytes[i] == 0x2B || bytes[i] == 0x2D) { i += 1 }
+        guard i < count && bytes[i] >= 0x30 && bytes[i] <= 0x39 else { return false }
+        while i < count && bytes[i] >= 0x30 && bytes[i] <= 0x39 { i += 1 }
+      }
+      return true
+    }
+
+    func skipValue(depth: Int) -> Range<Int>? {
+      guard depth <= 64 else { return nil }
       skipWS()
       guard i < count else { return nil }
       let start = i
@@ -662,44 +717,79 @@ func syncExtractTopLevelJSONValueRanges(
         guard skipString() != nil else { return nil }
         return start..<i
       }
-      if first == 0x7B || first == 0x5B { // '{' or '['
-        var depth = 0
-        var inString = false
+      if first == 0x7B { // '{'
+        i += 1
+        skipWS()
+        if i < count && bytes[i] == 0x7D {
+          i += 1
+          return start..<i
+        }
         while i < count {
-          let b = bytes[i]
-          if inString {
-            if b == 0x5C {
-              i += 2
-              continue
-            }
-            if b == 0x22 { inString = false }
+          skipWS()
+          guard skipString() != nil else { return nil }
+          skipWS()
+          guard i < count && bytes[i] == 0x3A else { return nil }
+          i += 1
+          guard skipValue(depth: depth + 1) != nil else { return nil }
+          skipWS()
+          guard i < count else { return nil }
+          if bytes[i] == 0x2C {
             i += 1
-          } else {
-            if b == 0x22 {
-              inString = true
-            } else if b == 0x7B || b == 0x5B {
-              depth += 1
-            } else if b == 0x7D || b == 0x5D {
-              depth -= 1
-              if depth == 0 {
-                i += 1
-                return start..<i
-              }
-            }
-            i += 1
+            continue
           }
+          if bytes[i] == 0x7D {
+            i += 1
+            return start..<i
+          }
+          return nil
         }
         return nil
       }
-      // Primitive (number, true, false, null).
-      while i < count {
-        let b = bytes[i]
-        if b == 0x2C || b == 0x7D || b == 0x5D || b == 0x20 || b == 0x09 || b == 0x0A || b == 0x0D {
-          break
-        }
+      if first == 0x5B { // '['
         i += 1
+        skipWS()
+        if i < count && bytes[i] == 0x5D {
+          i += 1
+          return start..<i
+        }
+        while i < count {
+          guard skipValue(depth: depth + 1) != nil else { return nil }
+          skipWS()
+          guard i < count else { return nil }
+          if bytes[i] == 0x2C {
+            i += 1
+            continue
+          }
+          if bytes[i] == 0x5D {
+            i += 1
+            return start..<i
+          }
+          return nil
+        }
+        return nil
       }
-      guard i > start else { return nil }
+      if first == 0x74 { // true
+        guard i + 4 <= count,
+              bytes[i + 1] == 0x72, bytes[i + 2] == 0x75, bytes[i + 3] == 0x65
+        else { return nil }
+        i += 4
+        return start..<i
+      }
+      if first == 0x66 { // false
+        guard i + 5 <= count,
+              bytes[i + 1] == 0x61, bytes[i + 2] == 0x6C, bytes[i + 3] == 0x73, bytes[i + 4] == 0x65
+        else { return nil }
+        i += 5
+        return start..<i
+      }
+      if first == 0x6E { // null
+        guard i + 4 <= count,
+              bytes[i + 1] == 0x75, bytes[i + 2] == 0x6C, bytes[i + 3] == 0x6C
+        else { return nil }
+        i += 4
+        return start..<i
+      }
+      guard skipNumber() else { return nil }
       return start..<i
     }
 
@@ -708,22 +798,31 @@ func syncExtractTopLevelJSONValueRanges(
     i += 1
     skipWS()
     var result: [String: Range<Int>] = [:]
-    if i < count && bytes[i] == 0x7D { return result } // empty '{}'
+    if i < count && bytes[i] == 0x7D {
+      i += 1
+      skipWS()
+      return i == count ? result : nil
+    }
 
     while i < count {
       skipWS()
       guard let keySpan = skipString() else { return nil }
-      let key: String?
+      let key: String
       if !keySpan.hasEscape {
         key = String(decoding: bytes[keySpan.start..<keySpan.end], as: UTF8.self)
+      } else if let decoded = (try? JSONSerialization.jsonObject(
+        with: Data(bytes[keySpan.rawStart..<keySpan.rawEnd]),
+        options: [.fragmentsAllowed]
+      )) as? String {
+        key = decoded
       } else {
-        key = nil
+        return nil
       }
       skipWS()
       guard i < count && bytes[i] == 0x3A else { return nil } // ':'
       i += 1
-      guard let valueRange = skipValue() else { return nil }
-      if let key, keys.contains(key) {
+      guard let valueRange = skipValue(depth: 1) else { return nil }
+      if keys.contains(key) {
         result[key] = valueRange
       }
       skipWS()
@@ -733,7 +832,9 @@ func syncExtractTopLevelJSONValueRanges(
         continue
       }
       if bytes[i] == 0x7D { // '}'
-        return result
+        i += 1
+        skipWS()
+        return i == count ? result : nil
       }
       return nil
     }
@@ -855,13 +956,15 @@ func syncExtractJSONArrayElementSlices(
 private func buildChatThreadLiveEvents(
   decoded: [ChatThreadLossyWireEvent],
   rawSlices: [Data]?
-) -> [ChatThreadLiveEvent] {
+) -> [ChatThreadLiveEvent]? {
+  if decoded.isEmpty { return [] }
+  guard let rawSlices, rawSlices.count == decoded.count else { return nil }
   var events: [ChatThreadLiveEvent] = []
   events.reserveCapacity(decoded.count)
-  let slicesMatch = rawSlices?.count == decoded.count
   for (idx, item) in decoded.enumerated() {
     guard let wire = item.value else { continue }
-    let raw = slicesMatch ? (rawSlices?[idx] ?? Data()) : Data()
+    let raw = rawSlices[idx]
+    guard !raw.isEmpty else { return nil }
     events.append(
       ChatThreadLiveEvent(
         envelope: wire.envelope,
@@ -935,8 +1038,11 @@ func chatThreadDecodeSnapshotFrame(
   let ranges = syncExtractTopLevelJSONValueRanges(from: data, keys: ["events", "pinnedEvents"])
   let eventSlices = ranges?["events"].flatMap { syncExtractJSONArrayElementSlices(from: data, arrayRange: $0) }
   let pinnedSlices = ranges?["pinnedEvents"].flatMap { syncExtractJSONArrayElementSlices(from: data, arrayRange: $0) }
-  let events = buildChatThreadLiveEvents(decoded: wire.events ?? [], rawSlices: eventSlices)
-  let pinned = buildChatThreadLiveEvents(decoded: wire.pinnedEvents ?? [], rawSlices: pinnedSlices)
+  guard let events = buildChatThreadLiveEvents(decoded: wire.events ?? [], rawSlices: eventSlices),
+        let pinned = buildChatThreadLiveEvents(decoded: wire.pinnedEvents ?? [], rawSlices: pinnedSlices)
+  else {
+    return nil
+  }
   let snapshot = ChatThreadSnapshotInput(
     sessionId: wire.sessionId,
     events: events,
@@ -977,7 +1083,9 @@ func chatThreadDecodeOlderPage(
   let decodedEvents = wire.events ?? []
   let ranges = syncExtractTopLevelJSONValueRanges(from: data, keys: ["events"])
   let eventSlices = ranges?["events"].flatMap { syncExtractJSONArrayElementSlices(from: data, arrayRange: $0) }
-  var events = buildChatThreadLiveEvents(decoded: decodedEvents, rawSlices: eventSlices)
+  guard var events = buildChatThreadLiveEvents(decoded: decodedEvents, rawSlices: eventSlices) else {
+    return nil
+  }
   if let offsets = wire.envelopeStartOffsets,
      offsets.count == events.count,
      events.count == decodedEvents.count {

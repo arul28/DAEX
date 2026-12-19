@@ -5906,6 +5906,23 @@ private struct WorkSessionDestinationLifecycleModifier: ViewModifier {
   @State private var lastProofProjectionRevision: Int? = nil
   @State private var proofProjectionDebounceTask: Task<Void, Never>? = nil
   @State private var lastLaneGithubPrItems: [GitHubPrListItem]? = nil
+  @State private var laneGithubPrMenuHoldTask: Task<Void, Never>? = nil
+
+  @MainActor
+  private static func waitUntilNoMenuPresented(initialHeld: ObjectIdentifier? = nil) async {
+    var previousHeld: ObjectIdentifier? = nil
+    if let initialHeld {
+      previousHeld = initialHeld
+      await SyncMenuSafePublisher.menuClosed(holding: initialHeld)
+    }
+    while !Task.isCancelled, let held = SyncMenuSafePublisher.presentedMenu() {
+      // If `menuClosed` returned because `maxHold` elapsed while the same
+      // container lingered, stop waiting so a lingering container never freezes.
+      if held == previousHeld { break }
+      previousHeld = held
+      await SyncMenuSafePublisher.menuClosed(holding: held)
+    }
+  }
 
   func body(content: Content) -> some View {
     content
@@ -5920,18 +5937,19 @@ private struct WorkSessionDestinationLifecycleModifier: ViewModifier {
       // chains inline inside `body` (which would re-subscribe and drop ticks
       // whenever streaming updates re-evaluate this modifier).
       .onReceive(syncService.$workProjectionRevision) { revision in
-        if let previous = lastWorkProjectionRevision {
-          guard previous != revision else { return }
-          lastWorkProjectionRevision = revision
-          workProjectionDebounceTask?.cancel()
-          let tick = onWorkProjectionTick
-          workProjectionDebounceTask = Task { @MainActor in
-            try? await Task.sleep(nanoseconds: 320_000_000)
-            guard !Task.isCancelled else { return }
-            tick()
-          }
-        } else {
-          lastWorkProjectionRevision = revision
+        // Schedule the guarded local-store refresh on the first emission too so
+        // a chat whose initial local fetch failed still recovers, while the
+        // watermark check in `onWorkProjectionTick` skips redundant reads.
+        if let previous = lastWorkProjectionRevision, previous == revision { return }
+        lastWorkProjectionRevision = revision
+        workProjectionDebounceTask?.cancel()
+        let tick = onWorkProjectionTick
+        workProjectionDebounceTask = Task { @MainActor in
+          try? await Task.sleep(nanoseconds: 320_000_000)
+          guard !Task.isCancelled else { return }
+          await Self.waitUntilNoMenuPresented()
+          guard !Task.isCancelled else { return }
+          tick()
         }
       }
       .onReceive(syncService.$proofArtifactsProjectionRevision) { revision in
@@ -5942,6 +5960,8 @@ private struct WorkSessionDestinationLifecycleModifier: ViewModifier {
           let tick = onProofProjectionTick
           proofProjectionDebounceTask = Task { @MainActor in
             try? await Task.sleep(nanoseconds: 320_000_000)
+            guard !Task.isCancelled else { return }
+            await Self.waitUntilNoMenuPresented()
             guard !Task.isCancelled else { return }
             tick()
           }
@@ -5960,7 +5980,18 @@ private struct WorkSessionDestinationLifecycleModifier: ViewModifier {
         if let previous = lastLaneGithubPrItems {
           guard previous != newItems else { return }
           lastLaneGithubPrItems = newItems
-          onLaneGithubPrItemsChanged(newItems)
+          laneGithubPrMenuHoldTask?.cancel()
+          laneGithubPrMenuHoldTask = nil
+          if let held = SyncMenuSafePublisher.presentedMenu() {
+            let callback = onLaneGithubPrItemsChanged
+            laneGithubPrMenuHoldTask = Task { @MainActor in
+              await Self.waitUntilNoMenuPresented(initialHeld: held)
+              guard !Task.isCancelled else { return }
+              callback(newItems)
+            }
+          } else {
+            onLaneGithubPrItemsChanged(newItems)
+          }
         } else {
           lastLaneGithubPrItems = newItems
         }
@@ -5986,6 +6017,8 @@ private struct WorkSessionDestinationLifecycleModifier: ViewModifier {
         workProjectionDebounceTask = nil
         proofProjectionDebounceTask?.cancel()
         proofProjectionDebounceTask = nil
+        laneGithubPrMenuHoldTask?.cancel()
+        laneGithubPrMenuHoldTask = nil
         onDisappear()
       }
   }

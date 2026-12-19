@@ -33,6 +33,9 @@ final class ChatThreadRegistry {
   private var attachGenerationByKey: [ChatThreadKey: UInt64] = [:]
   private var liveTurnKeys: Set<ChatThreadKey> = []
   private var resumePoints: [ChatThreadKey: ChatThreadResumePoint] = [:]
+  /// Highest engine `metadataRevision` recorded per key so a delayed queued
+  /// UI frame cannot overwrite a newer detached resume point or live-turn state.
+  private var metadataRevisionByKey: [ChatThreadKey: UInt64] = [:]
   private var liveBatches: [ChatThreadKey: [ChatThreadLiveEvent]] = [:]
   private var liveFlushScheduled = false
   /// Chats replaying missed events after a resumed subscribe. The host sends
@@ -345,17 +348,36 @@ final class ChatThreadRegistry {
 
   // MARK: - Engine signals
 
-  func frameApplied(_ frame: ChatThreadFrame, key: ChatThreadKey) {
-    if let resumePoint = frame.resumePoint {
+  private func applyMetadata(
+    resumePoint: ChatThreadResumePoint?,
+    hasLiveTurn: Bool,
+    metadataRevision: UInt64,
+    key: ChatThreadKey
+  ) {
+    guard models[key] != nil else { return }
+    if let lastRevision = metadataRevisionByKey[key], metadataRevision < lastRevision {
+      return
+    }
+    metadataRevisionByKey[key] = metadataRevision
+    if let resumePoint {
       resumePoints[key] = resumePoint
     } else {
       resumePoints.removeValue(forKey: key)
     }
-    if frame.isStreamingTurn || frame.transcriptIndicatesActiveTurn {
+    if hasLiveTurn {
       liveTurnKeys.insert(key)
     } else if liveTurnKeys.remove(key) != nil {
       trimToWarmLimit()
     }
+  }
+
+  func frameApplied(_ frame: ChatThreadFrame, key: ChatThreadKey) {
+    applyMetadata(
+      resumePoint: frame.resumePoint,
+      hasLiveTurn: frame.isStreamingTurn || frame.transcriptIndicatesActiveTurn,
+      metadataRevision: frame.metadataRevision,
+      key: key
+    )
   }
 
   private func handle(_ signal: ChatThreadEngineSignal, key: ChatThreadKey) {
@@ -364,10 +386,23 @@ final class ChatThreadRegistry {
       guard let model = models[key] else { return }
       // Resume points must be current even before the coalescer applies the
       // frame, so a reconnect right now resumes from the right place.
-      if let resumePoint = frame.resumePoint { resumePoints[key] = resumePoint }
+      applyMetadata(
+        resumePoint: frame.resumePoint,
+        hasLiveTurn: frame.isStreamingTurn || frame.transcriptIndicatesActiveTurn,
+        metadataRevision: frame.metadataRevision,
+        key: key
+      )
       model.receive(frame)
-    case .needsSnapshot(let reason):
-      resumePoints.removeValue(forKey: key)
+    case .needsSnapshot(let reason, let metadataRevision):
+      if let lastRevision = metadataRevisionByKey[key], metadataRevision < lastRevision {
+        // Still forward the snapshot request, but do not roll back newer metadata.
+      } else {
+        metadataRevisionByKey[key] = metadataRevision
+        resumePoints.removeValue(forKey: key)
+        if liveTurnKeys.remove(key) != nil {
+          trimToWarmLimit()
+        }
+      }
       transport?.chatThreadRequestSnapshot(key, reason: reason)
     case .needsBoundaryPage:
       guard let engine = models[key]?.engine else { return }
@@ -380,18 +415,13 @@ final class ChatThreadRegistry {
         }
         await self.fetchOlderPage(key: key, engine: engine, request: request)
       }
-    case .resumeState(let resumePoint, let hasLiveTurn):
-      guard models[key] != nil else { return }
-      if let resumePoint {
-        resumePoints[key] = resumePoint
-      } else {
-        resumePoints.removeValue(forKey: key)
-      }
-      if hasLiveTurn {
-        liveTurnKeys.insert(key)
-      } else if liveTurnKeys.remove(key) != nil {
-        trimToWarmLimit()
-      }
+    case .resumeState(let resumePoint, let hasLiveTurn, let metadataRevision):
+      applyMetadata(
+        resumePoint: resumePoint,
+        hasLiveTurn: hasLiveTurn,
+        metadataRevision: metadataRevision,
+        key: key
+      )
     }
   }
 
@@ -549,6 +579,7 @@ final class ChatThreadRegistry {
     models.removeValue(forKey: key)
     touchedAt.removeValue(forKey: key)
     resumePoints.removeValue(forKey: key)
+    metadataRevisionByKey.removeValue(forKey: key)
     liveBatches.removeValue(forKey: key)
     liveTurnKeys.remove(key)
   }

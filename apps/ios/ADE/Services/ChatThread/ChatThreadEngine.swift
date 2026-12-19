@@ -9,13 +9,17 @@ enum ChatThreadEngineSignal: @unchecked Sendable {
   case frame(ChatThreadFrame)
   /// The engine dropped its history (historyInvalidated, generation change on
   /// a page) and needs a fresh full snapshot.
-  case needsSnapshot(reason: String)
+  case needsSnapshot(reason: String, metadataRevision: UInt64)
   /// Older host, snapshot starts mid-turn: fetch one older page before the
   /// first host frame is shown.
   case needsBoundaryPage
   /// Lightweight resume/live-turn sync emitted when an unattached engine
   /// ingests events and defers full timeline/presentation folding until attach.
-  case resumeState(resumePoint: ChatThreadResumePoint?, hasLiveTurn: Bool)
+  case resumeState(
+    resumePoint: ChatThreadResumePoint?,
+    hasLiveTurn: Bool,
+    metadataRevision: UInt64
+  )
 }
 
 /// One warm chat: owns the event-log window, folds it off the main actor into
@@ -83,7 +87,7 @@ actor ChatThreadEngine {
 
   enum TranscriptWork {
     case none
-    case appended([AgentChatEventEnvelope])
+    case appended
     case full
   }
 
@@ -153,16 +157,31 @@ actor ChatThreadEngine {
   private(set) var isAttached: Bool
   private var lastAttachGeneration: UInt64
   var pendingTranscript: TranscriptWork = .none
+  /// Owned append-only buffer for `.appended` work, mutated in place with
+  /// amortized O(1) `append(contentsOf:)` so detached streaming batches never
+  /// copy the growing array quadratically.
+  var pendingAppendedEnvelopes: [AgentChatEventEnvelope] = []
   var pendingTimeline: TimelineWork = .none
   var pendingUrgent = false
   var foldScheduled = false
   var scheduledFoldIsDelayed = false
   var scheduledFoldTask: Task<Void, Never>?
+  private var foldTaskGeneration: UInt64 = 0
   /// Monotonic timestamp (`CACurrentMediaTime()`) when the last fold finished,
   /// used to coalesce live streaming deltas within a single 16ms display frame.
   var lastFoldEndedAt: CFTimeInterval = 0
   static let liveCoalesceWindow: CFTimeInterval = 0.016
   var frameRevision = 0
+  /// Monotonic per-engine metadata revision bumped on every log/resume-state
+  /// update so delayed display-link frame application cannot roll back newer
+  /// detached resume points or live-turn protection in `ChatThreadRegistry`.
+  var metadataRevision: UInt64 = 0
+  /// Lightweight active-turn state derived directly from the current log
+  /// (`sequenced` + `unsequenced`), mirroring `workTranscriptIndicatesActiveTurn`.
+  /// Used for detached eviction protection when `hostTurnActiveHint` is nil.
+  var logActiveTurnIds: Set<String> = []
+  var logBootstrapStartOpen = false
+  var logTurnStateNeedsRecompute = false
   var lastFrame: ChatThreadFrame?
 
   // MARK: Output + persistence
@@ -289,6 +308,7 @@ actor ChatThreadEngine {
       scheduledFoldTask = nil
       foldScheduled = false
       scheduledFoldIsDelayed = false
+      foldTaskGeneration &+= 1
     }
     return lastFrame
   }
@@ -324,10 +344,18 @@ actor ChatThreadEngine {
     case .invalidate(let reason):
       invalidate(reason: reason, notify: false)
     }
+    metadataRevision &+= 1
     if !isAttached {
+      if hostTurnActiveHint == nil, logTurnStateNeedsRecompute {
+        recomputeLogTurnState()
+      }
       // Keep registry resume points and live-turn protection fresh even while
       // deferring timeline folding, presentation building, and markdown warming.
-      sink?(.resumeState(resumePoint: resumePoint, hasLiveTurn: hasLiveTurn))
+      sink?(.resumeState(
+        resumePoint: resumePoint,
+        hasLiveTurn: hasLiveTurn,
+        metadataRevision: metadataRevision
+      ))
       return
     }
     scheduleFold()
@@ -411,7 +439,86 @@ actor ChatThreadEngine {
 
   var hasLiveTurn: Bool {
     if let hostTurnActiveHint { return hostTurnActiveHint }
-    return lastFrame.map { $0.isStreamingTurn || $0.transcriptIndicatesActiveTurn } ?? false
+    if logTurnStateNeedsRecompute {
+      return Self.computeLogIndicatesActiveTurn(sequenced: sequenced, unsequenced: unsequenced)
+    }
+    return logBootstrapStartOpen || !logActiveTurnIds.isEmpty
+  }
+
+  static func computeLogIndicatesActiveTurn(
+    sequenced: [LogEntry],
+    unsequenced: [LogEntry]
+  ) -> Bool {
+    var activeTurnIds = Set<String>()
+    var bootstrapStartOpen = false
+    for entry in sequenced {
+      applyLogTurnTransition(
+        entry.envelope,
+        activeTurnIds: &activeTurnIds,
+        bootstrapStartOpen: &bootstrapStartOpen
+      )
+    }
+    for entry in unsequenced {
+      applyLogTurnTransition(
+        entry.envelope,
+        activeTurnIds: &activeTurnIds,
+        bootstrapStartOpen: &bootstrapStartOpen
+      )
+    }
+    return bootstrapStartOpen || !activeTurnIds.isEmpty
+  }
+
+  static func applyLogTurnTransition(
+    _ envelope: AgentChatEventEnvelope,
+    activeTurnIds: inout Set<String>,
+    bootstrapStartOpen: inout Bool
+  ) {
+    switch envelope.event {
+    case .status(let turnStatus, let turnId, _):
+      switch turnStatus {
+      case .started:
+        if envelope.statusSilentTurn == true { break }
+        if let turnId, !turnId.isEmpty {
+          activeTurnIds.insert(turnId)
+          bootstrapStartOpen = false
+        } else {
+          bootstrapStartOpen = true
+        }
+      case .completed, .failed, .interrupted:
+        if let turnId, !turnId.isEmpty {
+          activeTurnIds.remove(turnId)
+        } else {
+          bootstrapStartOpen = false
+        }
+      case .unknown:
+        break
+      }
+    case .done(let turnId, _, _, _, _, _, _):
+      activeTurnIds.remove(turnId)
+      bootstrapStartOpen = false
+    default:
+      break
+    }
+  }
+
+  func recomputeLogTurnState() {
+    logActiveTurnIds.removeAll(keepingCapacity: true)
+    logBootstrapStartOpen = false
+    for entry in sequenced {
+      Self.applyLogTurnTransition(
+        entry.envelope,
+        activeTurnIds: &logActiveTurnIds,
+        bootstrapStartOpen: &logBootstrapStartOpen
+      )
+    }
+    for entry in unsequenced {
+      Self.applyLogTurnTransition(
+        entry.envelope,
+        activeTurnIds: &logActiveTurnIds,
+        bootstrapStartOpen: &logBootstrapStartOpen
+      )
+    }
+    logTurnStateNeedsRecompute = false
   }
 
   /// A snapshot request went unanswered past every resend.
@@ -434,6 +541,7 @@ actor ChatThreadEngine {
     }
     let before = sequenced.count
     applyCached(meta: nil, events: events)
+    metadataRevision &+= 1
     scheduleFold()
     return sequenced.count - before
   }
@@ -486,22 +594,29 @@ actor ChatThreadEngine {
 
     foldScheduled = true
     scheduledFoldIsDelayed = shouldDelay
+    foldTaskGeneration &+= 1
+    let scheduledGeneration = foldTaskGeneration
     if shouldDelay {
       let remainingSeconds = max(0.001, Self.liveCoalesceWindow - (now - lastFoldEndedAt))
       let remainingNanoseconds = UInt64(remainingSeconds * 1_000_000_000)
       scheduledFoldTask = Task { [weak self] in
         try? await Task.sleep(nanoseconds: remainingNanoseconds)
         guard !Task.isCancelled else { return }
-        await self?.runScheduledFold()
+        await self?.runScheduledFold(generation: scheduledGeneration)
       }
     } else {
       scheduledFoldTask = Task { [weak self] in
-        await self?.runScheduledFold()
+        guard !Task.isCancelled else { return }
+        await self?.runScheduledFold(generation: scheduledGeneration)
       }
     }
   }
 
-  func runScheduledFold() {
+  func runScheduledFold(generation: UInt64) {
+    guard !Task.isCancelled,
+          isAttached,
+          foldScheduled,
+          generation == foldTaskGeneration else { return }
     foldScheduled = false
     scheduledFoldIsDelayed = false
     scheduledFoldTask = nil
@@ -515,6 +630,7 @@ actor ChatThreadEngine {
       scheduledFoldTask = nil
       foldScheduled = false
       scheduledFoldIsDelayed = false
+      foldTaskGeneration &+= 1
     }
     let hasTranscriptWork: Bool = {
       if case .none = pendingTranscript { return false }
@@ -528,8 +644,10 @@ actor ChatThreadEngine {
     }
 
     let transcriptWork = pendingTranscript
+    let appendedEnvelopes = pendingAppendedEnvelopes
     var timelineWork = pendingTimeline
     pendingTranscript = .none
+    pendingAppendedEnvelopes.removeAll(keepingCapacity: false)
     pendingTimeline = .none
 
     // 1. Transcript.
@@ -539,7 +657,8 @@ actor ChatThreadEngine {
     case .full:
       rebuildTranscript()
       timelineWork = .rebuild
-    case .appended(let envelopes):
+    case .appended:
+      let envelopes = appendedEnvelopes
       if let admitted = subagentFilter.admit(envelopes) {
         let mapped = admitted.map(makeWorkChatEnvelope(from:)).sorted(by: workChatEnvelopeOrderedBefore)
         if mapped.contains(where: chatThreadEnvelopeGraduatesSteer) {
@@ -862,7 +981,8 @@ actor ChatThreadEngine {
       viewportWidth: overlays.viewportWidth,
       usageRevision: usageRevision,
       transcript: transcript,
-      ingestDiagnostics: frameIngestDiagnostics
+      ingestDiagnostics: frameIngestDiagnostics,
+      metadataRevision: metadataRevision
     )
   }
 }

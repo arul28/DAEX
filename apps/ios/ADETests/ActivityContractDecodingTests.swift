@@ -341,9 +341,14 @@ final class ActivityContractDecodingTests: XCTestCase {
 
     func testSignedInFreshAccountAttentionSkipsWidgetReloadAndSignedOutPreservesLeadPreview() {
         let now = Date(timeIntervalSince1970: 1_765_000_000)
-        func makeWorkspace(leadPreview: String, secondPreview: String, elapsed: Int) -> WorkspaceSnapshot {
+        func makeWorkspace(
+            leadPreview: String,
+            secondPreview: String,
+            elapsed: Int,
+            generatedAt: Date? = nil
+        ) -> WorkspaceSnapshot {
             WorkspaceSnapshot(
-                generatedAt: now,
+                generatedAt: generatedAt ?? now,
                 agents: [
                     AgentSnapshot(
                         sessionId: "lead",
@@ -429,11 +434,71 @@ final class ActivityContractDecodingTests: XCTestCase {
         let afterLeadChange = SyncService.shouldReloadWidgetTimelines(
             for: leadTick,
             previousSignature: initial.nextSignature,
+            lastReloadedAt: initial.nextReloadedAt,
             isSignedIn: true,
             attentionSnapshot: staleAccount,
             now: now
         )
         XCTAssertTrue(afterLeadChange.shouldReload)
+
+        // Switching to an active account feed clears cached fallback signature so
+        // the first fallback write after expiry/sign-out reloads even with identical content.
+        let duringAccountFeed = SyncService.shouldReloadWidgetTimelines(
+            for: base,
+            previousSignature: initial.nextSignature,
+            lastReloadedAt: initial.nextReloadedAt,
+            isSignedIn: true,
+            attentionSnapshot: freshAccount,
+            now: now
+        )
+        XCTAssertFalse(duringAccountFeed.shouldReload)
+        XCTAssertNil(duringAccountFeed.nextSignature)
+        XCTAssertNil(duringAccountFeed.nextReloadedAt)
+        let firstAfterExpiry = SyncService.shouldReloadWidgetTimelines(
+            for: base,
+            previousSignature: duringAccountFeed.nextSignature,
+            lastReloadedAt: duringAccountFeed.nextReloadedAt,
+            isSignedIn: true,
+            attentionSnapshot: staleAccount,
+            now: now
+        )
+        XCTAssertTrue(firstAfterExpiry.shouldReload)
+
+        // Freshness restoration: identical content skips inside 90s, reloads past 90s.
+        let withinFreshWindow = now.addingTimeInterval(60)
+        let freshIdentical = makeWorkspace(
+            leadPreview: "Step 1",
+            secondPreview: "Other 1",
+            elapsed: 70,
+            generatedAt: withinFreshWindow
+        )
+        let withinWindowDecision = SyncService.shouldReloadWidgetTimelines(
+            for: freshIdentical,
+            previousSignature: initial.nextSignature,
+            lastReloadedAt: initial.nextReloadedAt,
+            isSignedIn: false,
+            attentionSnapshot: nil,
+            now: withinFreshWindow
+        )
+        XCTAssertFalse(withinWindowDecision.shouldReload)
+
+        let pastStaleThreshold = now.addingTimeInterval(95)
+        let restoredFresh = makeWorkspace(
+            leadPreview: "Step 1",
+            secondPreview: "Other 1",
+            elapsed: 105,
+            generatedAt: pastStaleThreshold
+        )
+        let restoredDecision = SyncService.shouldReloadWidgetTimelines(
+            for: restoredFresh,
+            previousSignature: withinWindowDecision.nextSignature,
+            lastReloadedAt: withinWindowDecision.nextReloadedAt,
+            isSignedIn: false,
+            attentionSnapshot: nil,
+            now: pastStaleThreshold
+        )
+        XCTAssertTrue(restoredDecision.shouldReload)
+        XCTAssertEqual(restoredDecision.nextReloadedAt, pastStaleThreshold)
     }
 
     func testRosterDeltaAndLiveMetaOnlyMatchBruteForceActivityOrderAcrossThousandDeltas() {
@@ -570,6 +635,15 @@ final class ActivityContractDecodingTests: XCTestCase {
             XCTAssertEqual(appliedSeq, seq)
             let optimizedLiveMetaOnly = rosterChangeIsLiveMetaOnly(previous: current, next: next)
 
+            // Independent reference projection mirroring RemoteRosterChat's structural fields
+            // (without accessing `fileprivate withoutLiveMeta` across module files).
+            func referenceStructuralProjection(_ chat: RemoteRosterChat) -> RemoteRosterChat {
+                var copy = chat
+                copy.preview = nil
+                if copy.lifecycleUpdatedAt != nil { copy.lastActivityAt = nil }
+                return copy
+            }
+
             let structuralSame = { () -> Bool in
                 guard current.count == next.count else { return false }
                 for (a, b) in zip(current, next) {
@@ -578,7 +652,7 @@ final class ActivityContractDecodingTests: XCTestCase {
                     headA.chats = []; headB.chats = []
                     if headA != headB { return false }
                     for (ca, cb) in zip(a.chats, b.chats) {
-                        if ca.id != cb.id || ca.withoutLiveMeta != cb.withoutLiveMeta { return false }
+                        if ca.id != cb.id || referenceStructuralProjection(ca) != referenceStructuralProjection(cb) { return false }
                     }
                     if bruteForceChatOrder(a.chats) != bruteForceChatOrder(b.chats) { return false }
                 }

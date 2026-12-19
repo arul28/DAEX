@@ -1807,51 +1807,35 @@ struct HubFleetMachineTaskToken: Equatable {
   let machineKey: String
   let name: String
   let state: MachineFleet.MachineState
+  let connectionIncarnation: UInt64
   let rosterRevision: Int
+  let usesSavedProjects: Bool
   let listsWork: Bool
   let isWanted: Bool
   let isParked: Bool
   let isCloud: Bool
   let hostLiveUpdating: SyncHostLiveUpdating?
-  let savedProjectsDigest: Int
+  /// Populated ONLY for saved/offline/zero-revision cloud rosters so every
+  /// saved chat field (including titles) invalidates Hub cards; nil on live
+  /// connection-owned rosters which rely on `rosterRevision`.
+  let savedProjects: [RemoteRosterProject]?
 
   static func tokens(for machines: [MachineFleet.Machine]) -> [HubFleetMachineTaskToken] {
     machines.map { machine in
-      let digest: Int
-      if machine.rosterRevision == 0 || (machine.isCloud && machine.state != .live) {
-        var hasher = Hasher()
-        hasher.combine(machine.projects.count)
-        for project in machine.projects {
-          hasher.combine(project.projectId)
-          hasher.combine(project.displayName)
-          hasher.combine(project.booted)
-          hasher.combine(project.runningCount)
-          hasher.combine(project.attentionCount)
-          hasher.combine(project.chats.count)
-          for chat in project.chats {
-            hasher.combine(chat.id)
-            hasher.combine(chat.status.rawValue)
-            hasher.combine(chat.awaitingInput)
-            hasher.combine(chat.archived)
-            hasher.combine(chat.settledAt)
-            hasher.combine(chat.stoppedForRest)
-          }
-        }
-        digest = hasher.finalize()
-      } else {
-        digest = 0
-      }
+      let needsSavedCompare = machine.usesSavedProjects || machine.rosterRevision == 0
       return HubFleetMachineTaskToken(
         machineKey: machine.machineKey,
         name: machine.name,
         state: machine.state,
+        connectionIncarnation: machine.connectionIncarnation,
         rosterRevision: machine.rosterRevision,
+        usesSavedProjects: machine.usesSavedProjects,
         listsWork: machine.listsWork,
         isWanted: machine.isWanted,
         isParked: machine.isParked,
         isCloud: machine.isCloud,
         hostLiveUpdating: machine.hostLiveUpdating,
-        savedProjectsDigest: digest
+        savedProjects: needsSavedCompare ? machine.projects : nil
       )
     }
   }
