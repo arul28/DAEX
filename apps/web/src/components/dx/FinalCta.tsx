@@ -3,10 +3,10 @@ import { MARKETING_CTA_POSITIONS, type MarketingCtaPosition } from "../../lib/ma
 import { OpenSourceLink } from "./Community";
 import { cn } from "../../lib/cn";
 import { reducedMotion } from "../../lib/scrollFrame";
-import { usePhone } from "../../lib/usePlatform";
+import { useAdVisitor } from "../../lib/adVisitor";
 import { Container } from "./Section";
 import { Reveal } from "./Reveal";
-import { CloudSignupButton, DownloadButton, OpenWebButton, START_FREE_LABEL, useAdVisitor } from "./ctas";
+import { AdVisitorCtas, CloudSignupButton, DownloadButton, OpenWebButton } from "./ctas";
 
 /** The close: the offer once more, on the dusk mist, under a violet glow that follows the pointer. */
 /**
@@ -16,7 +16,6 @@ import { CloudSignupButton, DownloadButton, OpenWebButton, START_FREE_LABEL, use
  */
 export function FinalCta({ position = MARKETING_CTA_POSITIONS.HOME_FINAL, title = ["Free on your machines.", "Free in the cloud."], crew }: { position?: MarketingCtaPosition; title?: [string, string]; crew?: boolean }) {
   const ref = useRef<HTMLElement>(null);
-  const phone = usePhone();
   const adVisitor = useAdVisitor();
   useEffect(() => {
     const node = ref.current;
@@ -84,10 +83,7 @@ export function FinalCta({ position = MARKETING_CTA_POSITIONS.HOME_FINAL, title 
           {/* Phones: the pair stacks at one width, as in the hero. */}
           <div className="dx-glide mt-8 flex w-full max-w-[380px] flex-col gap-3 sm:w-auto sm:max-w-none sm:flex-row sm:justify-center">
             {adVisitor ? (
-              <>
-                <CloudSignupButton position={position} label={START_FREE_LABEL} className="max-sm:w-full" />
-                {phone !== "android" && <DownloadButton position={position} tone="ink" className="dx-btn-glass max-sm:w-full" />}
-              </>
+              <AdVisitorCtas position={position} className="max-sm:w-full" />
             ) : (
               <>
                 <DownloadButton position={position} className="max-sm:w-full" />

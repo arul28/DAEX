@@ -661,7 +661,7 @@ it.
   The Work chat composer and a chat without a project (Chats page, once the
   answer is `granted`) offer them; never in CLI mode, a subagent's
   composer, a parallel set, Cursor Cloud or the CTO. They run in OpenCode on
-  the chat's machine. Outside the US and Canada they are not listed.
+  the chat's machine. Outside the US, Canada, the UK and Australia they are not listed.
   - **Consent.** The first pick opens `AdeFreeModelsConsentDialog.tsx`
     (an ad after each reply, powered partly by Gravity, best for work that
     isn't private). The answer is per account (`PUT /cloud/free-models/consent`).

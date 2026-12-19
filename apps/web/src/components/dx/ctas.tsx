@@ -1,20 +1,11 @@
-import { useEffect, useState, useSyncExternalStore } from "react";
-import { Link, useLocation } from "react-router-dom";
+import { useState } from "react";
+import { Link } from "react-router-dom";
 import { ArrowRight, Check, Cloud, Copy, Globe, Mail } from "lucide-react";
 import { cn } from "../../lib/cn";
 import { LINKS } from "../../lib/links";
 import type { InstallPlatform } from "../../lib/installTargets";
 import { CLOUD_SIGNUP_HREF } from "../../lib/planLinks";
-import { useKeptPromo } from "../../lib/promoCode";
-import {
-  hasSessionPaidAd,
-  isAdVisitorSnapshot,
-  rememberPaidAdSearch,
-  subscribeSessionPaidAd,
-} from "../../lib/adVisitor";
-import { hasStoredGravityAttribution, subscribeGravityAttribution } from "../../lib/gravityPixel";
 import { MARKETING_CTA_LABELS, MARKETING_FEATURES, type MarketingCtaLabel, type MarketingCtaPosition } from "../../lib/marketingAnalytics";
-import { isMarketingAnalyticsEnabled, onMarketingAnalyticsPreferenceChange } from "../../lib/marketingAnalyticsBrowser";
 import { PLATFORM_NAMES, usePhone, usePlatform } from "../../lib/usePlatform";
 import { useInstallDialog } from "../install/InstallDialogProvider";
 import { CloudMark } from "../cloud/CloudMark";
@@ -31,6 +22,12 @@ export function downloadCtaFor(platform: InstallPlatform, phone: "ios" | "androi
 }
 
 const MARKS: Record<InstallPlatform, typeof AppleMark> = { mac: AppleMark, windows: WindowsMark, linux: LinuxMark };
+
+const DOWNLOAD_TONE = {
+  violet: "dx-btn-violet",
+  ink: "dx-btn-ink",
+  glass: "dx-btn-glass",
+} as const;
 
 const OPEN_WEB_TONE = {
   line: "dx-btn-line",
@@ -50,10 +47,11 @@ const CLOUD_TONE = {
  * the real installers. On iPhone it opens the phone dialog; on Android it
  * links straight to the web app ("Open Web") instead of a misleading app modal.
  */
-export function DownloadButton({ position, className, tone = "violet" }: { position: MarketingCtaPosition; className?: string; tone?: "violet" | "ink" }) {
+export function DownloadButton({ position, className, tone = "violet" }: { position: MarketingCtaPosition; className?: string; tone?: keyof typeof DOWNLOAD_TONE }) {
   const { openInstall, openPhone } = useInstallDialog();
   const platform = usePlatform();
   const phone = usePhone();
+  const toneClass = DOWNLOAD_TONE[tone];
   if (phone === "android") {
     return (
       <a
@@ -61,7 +59,7 @@ export function DownloadButton({ position, className, tone = "violet" }: { posit
         data-ade-analytics-feature={MARKETING_FEATURES.OPEN_WEB_CLIENT}
         data-ade-analytics-cta={MARKETING_CTA_LABELS.OPEN_WEB_CLIENT}
         data-ade-analytics-position={position}
-        className={cn("dx-btn", tone === "ink" ? "dx-btn-ink" : "dx-btn-violet", className)}
+        className={cn("dx-btn", toneClass, className)}
       >
         <Globe className="h-[15px] w-[15px]" strokeWidth={2.1} />
         Open Web
@@ -75,7 +73,7 @@ export function DownloadButton({ position, className, tone = "violet" }: { posit
       onClick={() => (phone ? openPhone(phone) : openInstall(platform))}
       data-ade-analytics-cta={downloadCtaFor(platform, phone)}
       data-ade-analytics-position={position}
-      className={cn("dx-btn", tone === "ink" ? "dx-btn-ink" : "dx-btn-violet", className)}
+      className={cn("dx-btn", toneClass, className)}
     >
       <Mark className="h-[15px] w-[15px]" />
       Download
@@ -108,62 +106,24 @@ export function OpenWebButton({
   );
 }
 
-function subscribeAdSignals(listener: () => void): () => void {
-  const offGravity = subscribeGravityAttribution(listener);
-  const offSession = subscribeSessionPaidAd(listener);
-  const offPref = onMarketingAnalyticsPreferenceChange(() => listener());
-  return () => {
-    offGravity();
-    offSession();
-    offPref();
-  };
-}
-
-/**
- * A visitor who arrived from a paid ad (kept promo code, Gravity click, or
- * explicit paid-ad campaign/click params): sign-up leads and Download steps
- * back, so the ad's code and click reach an account now, in this browser.
- * Server/prerender snapshot is always `false` to prevent hydration mismatch.
- */
-export function useAdVisitor(): boolean {
-  const { search } = useLocation();
-  const hasPromo = useKeptPromo() !== null;
-  const hasOtherAdSignal = useSyncExternalStore(
-    subscribeAdSignals,
-    () => {
-      const analyticsAllowed =
-        typeof window !== "undefined" &&
-        navigator.globalPrivacyControl !== true &&
-        isMarketingAnalyticsEnabled();
-      let sessionStore: Pick<Storage, "getItem"> | null = null;
-      if (analyticsAllowed) {
-        try {
-          sessionStore = window.sessionStorage;
-        } catch {
-          sessionStore = null;
-        }
-      }
-      return isAdVisitorSnapshot({
-        hasPromo: false,
-        hasStoredGravity: hasStoredGravityAttribution(),
-        search,
-        sessionFlag: hasSessionPaidAd(),
-        analyticsAllowed,
-        sessionStorage: sessionStore,
-      });
-    },
-    () => false,
-  );
-  useEffect(() => {
-    rememberPaidAdSearch(search);
-  }, [search]);
-  return hasPromo || hasOtherAdSignal;
-}
-
 /** The sign-up an ad visitor sees first. */
-export const START_FREE_LABEL = "Start free in your browser";
+const START_FREE_LABEL = "Start free in your browser";
 
 export { CLOUD_SIGNUP_HREF };
+
+/**
+ * Ad-visitor CTA pair: sign-up first, Download second. Suppresses the secondary
+ * DownloadButton on Android, where DownloadButton links to `CLOUD_SIGNUP_HREF`.
+ */
+export function AdVisitorCtas({ position, className }: { position: MarketingCtaPosition; className?: string }) {
+  const phone = usePhone();
+  return (
+    <>
+      <CloudSignupButton position={position} label={START_FREE_LABEL} className={className} />
+      {phone !== "android" && <DownloadButton position={position} tone="glass" className={className} />}
+    </>
+  );
+}
 
 /**
  * "Get free cloud computers": sign-up in the web app. It records `cloud_signup`
@@ -197,24 +157,31 @@ export function CloudSignupButton({
 
 const SITE_LINK = "https://daex.dev/";
 
-export function PhoneActions({ position, phone }: { position: MarketingCtaPosition; phone: "ios" | "android" }) {
-  const adVisitor = useAdVisitor();
+export function PhoneActions({
+  position,
+  phone,
+  adVisitor,
+}: {
+  position: MarketingCtaPosition;
+  phone: "ios" | "android";
+  adVisitor: boolean;
+}) {
+  const iosLink = (tone: "violet" | "glass") => (
+    <Link
+      to={LINKS.ios}
+      data-ade-analytics-feature={MARKETING_FEATURES.DOWNLOAD_IOS}
+      data-ade-analytics-cta={MARKETING_CTA_LABELS.DOWNLOAD_IOS}
+      data-ade-analytics-position={position}
+      className={cn("dx-btn max-sm:w-full", tone === "glass" ? "dx-btn-glass" : "dx-btn-violet")}
+    >
+      <AppleMark className="h-[15px] w-[15px]" /> Get iPhone App
+    </Link>
+  );
   if (adVisitor) {
-    if (phone === "android") {
-      return <CloudSignupButton position={position} label={START_FREE_LABEL} className="max-sm:w-full" />;
-    }
     return (
       <>
         <CloudSignupButton position={position} label={START_FREE_LABEL} className="max-sm:w-full" />
-        <Link
-          to={LINKS.ios}
-          data-ade-analytics-feature={MARKETING_FEATURES.DOWNLOAD_IOS}
-          data-ade-analytics-cta={MARKETING_CTA_LABELS.DOWNLOAD_IOS}
-          data-ade-analytics-position={position}
-          className="dx-btn dx-btn-glass max-sm:w-full"
-        >
-          <AppleMark className="h-[15px] w-[15px]" /> Get iPhone App
-        </Link>
+        {phone === "ios" && iosLink("glass")}
       </>
     );
   }
@@ -228,15 +195,7 @@ export function PhoneActions({ position, phone }: { position: MarketingCtaPositi
   }
   return (
     <>
-      <Link
-        to={LINKS.ios}
-        data-ade-analytics-feature={MARKETING_FEATURES.DOWNLOAD_IOS}
-        data-ade-analytics-cta={MARKETING_CTA_LABELS.DOWNLOAD_IOS}
-        data-ade-analytics-position={position}
-        className="dx-btn dx-btn-violet max-sm:w-full"
-      >
-        <AppleMark className="h-[15px] w-[15px]" /> Get iPhone App
-      </Link>
+      {iosLink("violet")}
       <CloudSignupButton position={position} tone="glass" label="Free cloud computer" className="dx-glass-strong max-sm:w-full" />
       <OpenWebButton position={position} tone="glass" className="max-sm:w-full" />
     </>

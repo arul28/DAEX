@@ -29,12 +29,12 @@
 import {
   decodeGravityAttribution,
   encodeGravityAttribution,
-  GRAVITY_ATTRIBUTION_MAX_AGE_MS,
   GRAVITY_ATTRIBUTION_PARAM,
   GRAVITY_CLICK_PARAMS,
   GRAVITY_LINK_TIME_PARAM,
   GRAVITY_MEASURE_PARAM,
   gravityClickFromSearch,
+  isGravityAttributionFresh,
   sanitizeGravityAttribution,
   type GravityAttribution,
   type GravityClick,
@@ -119,20 +119,26 @@ export function resolveGravityRegion(): Promise<GravityRegion> {
 }
 
 /**
+ * Whether ad attribution and measurement are allowed by this browser's privacy
+ * settings (website analytics on and Global Privacy Control off).
+ */
+export function isAdAnalyticsAllowed(): boolean {
+  if (typeof window === "undefined") return false;
+  if (navigator.globalPrivacyControl === true) return false;
+  return isMarketingAnalyticsEnabled();
+}
+
+/**
  * Ad measurement runs only with website analytics on, no Global Privacy
  * Control signal, and a country that needs no yes first (known once
  * `resolveGravityRegion` has answered; until then, off).
  */
 export function gravityMeasurementAllowed(): boolean {
-  if (typeof window === "undefined") return false;
-  if (navigator.globalPrivacyControl === true) return false;
-  if (region !== "ok") return false;
-  return isMarketingAnalyticsEnabled();
+  return region === "ok" && isAdAnalyticsAllowed();
 }
 
 type StoredAttribution = { v: string; at: number };
 
-const FUTURE_SKEW_MS = 10 * 60_000;
 const attributionListeners = new Set<() => void>();
 let cachedStoredRaw: string | null | undefined;
 let cachedStoredAttribution: GravityAttribution | null = null;
@@ -146,6 +152,16 @@ function onAttributionStorage(event: StorageEvent): void {
   cachedStoredRaw = undefined;
   cachedStoredAttribution = null;
   notifyAttributionListeners();
+}
+
+function decodeStoredAttribution(raw: string, nowMs: number): GravityAttribution | null {
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object" || !("v" in parsed) || typeof parsed.v !== "string") return null;
+    return decodeGravityAttribution(parsed.v, nowMs);
+  } catch {
+    return null;
+  }
 }
 
 /** Subscribes to writes, removals, and cross-tab storage updates for `daex.gravity.attribution.v1`. */
@@ -165,8 +181,7 @@ export function subscribeGravityAttribution(listener: () => void): () => void {
  * analytics is off or Global Privacy Control is set.
  */
 export function hasStoredGravityAttribution(nowMs = Date.now()): boolean {
-  if (typeof window === "undefined") return false;
-  if (navigator.globalPrivacyControl === true || !isMarketingAnalyticsEnabled()) return false;
+  if (!isAdAnalyticsAllowed()) return false;
   try {
     const raw = window.localStorage.getItem(GRAVITY_ATTRIBUTION_STORAGE_NAME);
     if (!raw) {
@@ -176,13 +191,10 @@ export function hasStoredGravityAttribution(nowMs = Date.now()): boolean {
     }
     if (raw !== cachedStoredRaw) {
       cachedStoredRaw = raw;
-      const parsed = JSON.parse(raw) as Partial<StoredAttribution> | null;
-      cachedStoredAttribution =
-        parsed && typeof parsed.v === "string" ? decodeGravityAttribution(parsed.v, nowMs) : null;
+      cachedStoredAttribution = decodeStoredAttribution(raw, nowMs);
     }
     const kept = cachedStoredAttribution;
-    if (!kept) return false;
-    return kept.capturedAt <= nowMs + FUTURE_SKEW_MS && nowMs - kept.capturedAt <= GRAVITY_ATTRIBUTION_MAX_AGE_MS;
+    return kept !== null && isGravityAttributionFresh(kept.capturedAt, nowMs);
   } catch {
     return false;
   }
@@ -192,9 +204,7 @@ function readStored(nowMs: number): GravityAttribution | null {
   try {
     const raw = window.localStorage.getItem(GRAVITY_ATTRIBUTION_STORAGE_NAME);
     if (!raw) return null;
-    const parsed = JSON.parse(raw) as Partial<StoredAttribution> | null;
-    if (!parsed || typeof parsed.v !== "string") return null;
-    const attribution = decodeGravityAttribution(parsed.v, nowMs);
+    const attribution = decodeStoredAttribution(raw, nowMs);
     if (!attribution) {
       window.localStorage.removeItem(GRAVITY_ATTRIBUTION_STORAGE_NAME);
       cachedStoredRaw = null;
@@ -260,7 +270,7 @@ export function resumeGravityMeasurement(): void {
 
 /** At page load: the cookie follows the person's current choice. */
 export function syncGravityMeasurementChoice(): void {
-  if (navigator.globalPrivacyControl === true || !isMarketingAnalyticsEnabled()) stopGravityMeasurement();
+  if (!isAdAnalyticsAllowed()) stopGravityMeasurement();
   else if (document.cookie.split(";").some((part) => part.trim().startsWith(`${GRAVITY_OFF_COOKIE}=`))) resumeGravityMeasurement();
 }
 
@@ -386,7 +396,7 @@ export function decorateWebClientLinkWithGravity(target: Element, webClientOrigi
     // keep a click after the person turns analytics off, nor keep their old "no" after they turn it on.
     let measure: string | null = null;
     let carried: string | null = null;
-    if (navigator.globalPrivacyControl === true || !isMarketingAnalyticsEnabled()) {
+    if (!isAdAnalyticsAllowed()) {
       // The person's own "no" here goes along, so the web app doesn't mark the sign-up for Gravity either.
       measure = "0";
     } else if (gravityMeasurementAllowed()) {

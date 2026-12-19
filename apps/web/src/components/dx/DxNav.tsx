@@ -8,7 +8,8 @@ import { MARKETING_CTA_LABELS, MARKETING_CTA_POSITIONS, MARKETING_FEATURES, type
 import { usePhone, usePlatform } from "../../lib/usePlatform";
 import { useInstallDialog } from "../install/InstallDialogProvider";
 import { BRAND } from "../../../../desktop/src/shared/brand";
-import { CLOUD_SIGNUP_HREF, downloadCtaFor, useAdVisitor } from "./ctas";
+import { useAdVisitor } from "../../lib/adVisitor";
+import { CLOUD_SIGNUP_HREF, downloadCtaFor } from "./ctas";
 
 /** The DAEX mark and wordmark, at a size that holds its own. */
 export function DxLogo({ className }: { className?: string }) {
@@ -81,6 +82,21 @@ function AnnouncementBar() {
       <span className="text-[13px] sm:hidden">Ship iOS apps free without a Mac</span>
       <ArrowRight className="h-4 w-4 shrink-0 transition-transform group-hover:translate-x-0.5" />
     </Link>
+  );
+}
+
+function NavStartFree({ className, onClick }: { className: string; onClick?: () => void }) {
+  return (
+    <a
+      href={CLOUD_SIGNUP_HREF}
+      onClick={onClick}
+      data-ade-analytics-cta={MARKETING_CTA_LABELS.CLOUD_SIGNUP}
+      data-ade-analytics-position={MARKETING_CTA_POSITIONS.NAVBAR}
+      className={className}
+    >
+      Start free
+      <ArrowRight className="h-4 w-4" strokeWidth={2.2} />
+    </a>
   );
 }
 
@@ -187,40 +203,32 @@ export function DxNav() {
             <div className="hidden min-[960px]:flex">
               <GithubStars stars={stars} />
             </div>
-            {!adVisitor && (
-              <a
-                href={LINKS.webClient}
-                target="_blank"
-                rel="noreferrer"
-                data-ade-analytics-feature={MARKETING_FEATURES.OPEN_WEB_CLIENT}
-                data-ade-analytics-cta={MARKETING_CTA_LABELS.OPEN_WEB_CLIENT}
-                data-ade-analytics-position={MARKETING_CTA_POSITIONS.NAVBAR}
-                className="hidden h-10 items-center gap-1.5 rounded-full px-3.5 text-[14.5px] font-medium leading-none text-white/85 transition-colors hover:bg-white/[0.06] hover:text-white sm:inline-flex"
-              >
-                <Globe className="h-4 w-4" strokeWidth={2} /> Open Web
-              </a>
-            )}
             {adVisitor ? (
-              <a
-                href={CLOUD_SIGNUP_HREF}
-                data-ade-analytics-cta={MARKETING_CTA_LABELS.CLOUD_SIGNUP}
-                data-ade-analytics-position={MARKETING_CTA_POSITIONS.NAVBAR}
-                className="dx-btn dx-btn-violet dx-btn-sm !h-10 !rounded-full !px-4 leading-none"
-              >
-                Start free
-                <ArrowRight className="h-4 w-4" strokeWidth={2.2} />
-              </a>
+              <NavStartFree className="dx-btn dx-btn-violet dx-btn-sm !h-10 !rounded-full !px-4 leading-none" />
             ) : (
-              <button
-                type="button"
-                onClick={download}
-                data-ade-analytics-cta={downloadCtaFor(platform, phone)}
-                data-ade-analytics-position={MARKETING_CTA_POSITIONS.NAVBAR}
-                className="dx-btn dx-btn-violet dx-btn-sm !h-10 !rounded-full !px-4 leading-none"
-              >
-                <Download className="h-4 w-4" strokeWidth={2.2} />
-                {phone ? "Get the app" : "Download"}
-              </button>
+              <>
+                <a
+                  href={LINKS.webClient}
+                  target="_blank"
+                  rel="noreferrer"
+                  data-ade-analytics-feature={MARKETING_FEATURES.OPEN_WEB_CLIENT}
+                  data-ade-analytics-cta={MARKETING_CTA_LABELS.OPEN_WEB_CLIENT}
+                  data-ade-analytics-position={MARKETING_CTA_POSITIONS.NAVBAR}
+                  className="hidden h-10 items-center gap-1.5 rounded-full px-3.5 text-[14.5px] font-medium leading-none text-white/85 transition-colors hover:bg-white/[0.06] hover:text-white sm:inline-flex"
+                >
+                  <Globe className="h-4 w-4" strokeWidth={2} /> Open Web
+                </a>
+                <button
+                  type="button"
+                  onClick={download}
+                  data-ade-analytics-cta={downloadCtaFor(platform, phone)}
+                  data-ade-analytics-position={MARKETING_CTA_POSITIONS.NAVBAR}
+                  className="dx-btn dx-btn-violet dx-btn-sm !h-10 !rounded-full !px-4 leading-none"
+                >
+                  <Download className="h-4 w-4" strokeWidth={2.2} />
+                  {phone ? "Get the app" : "Download"}
+                </button>
+              </>
             )}
             <button
               type="button"
@@ -300,16 +308,7 @@ export function DxNav() {
               </a>
               {adVisitor && (
                 <div className="pt-5">
-                  <a
-                    href={CLOUD_SIGNUP_HREF}
-                    onClick={() => setMenu(false)}
-                    data-ade-analytics-cta={MARKETING_CTA_LABELS.CLOUD_SIGNUP}
-                    data-ade-analytics-position={MARKETING_CTA_POSITIONS.NAVBAR}
-                    className="dx-btn dx-btn-violet w-full justify-center"
-                  >
-                    Start free
-                    <ArrowRight className="h-4 w-4" strokeWidth={2.2} />
-                  </a>
+                  <NavStartFree onClick={() => setMenu(false)} className="dx-btn dx-btn-violet w-full justify-center" />
                 </div>
               )}
             </nav>

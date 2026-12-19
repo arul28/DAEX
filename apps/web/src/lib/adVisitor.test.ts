@@ -3,9 +3,9 @@ import { test } from "vitest";
 
 import {
   createAdVisitorSession,
-  isAdVisitorSnapshot,
   isPaidAdLanding,
   isPaidAdSearch,
+  readBrowserAdVisitor,
   readPaidAdLandingFromSessionStorage,
 } from "./adVisitor";
 import {
@@ -40,7 +40,7 @@ function createMemoryStorage() {
   };
 }
 
-test("matches paid ad traffic from promo codes, Gravity clicks, paid mediums, ad campaigns, and paid click IDs", () => {
+test("matches paid ad traffic from Gravity clicks, paid mediums, ad campaigns, and paid click IDs", () => {
   const positiveSearches = [
     "?grclid=gr_click_123",
     "?grcpid=camp_456&oppref=1",
@@ -60,9 +60,10 @@ test("matches paid ad traffic from promo codes, Gravity clicks, paid mediums, ad
     "?utm_source=x&utm_medium=social&utm_campaign=free-machines-ad",
     "?utm_campaign=FREE-MACHINES-AD",
     "?daex_src=free-machines-ad",
+    "?daex_campaign=free-machines-ad",
     "?twclid=2-abc123",
     "?gclid=CjwKCAiA123",
-    "?fbclid=IwAR0abc",
+    "?fbclid=IwAR0abc&utm_medium=paid_social",
     "?msclkid=ms123",
     "?ttclid=tt123",
   ];
@@ -74,17 +75,6 @@ test("matches paid ad traffic from promo codes, Gravity clicks, paid mediums, ad
   assert.equal(isPaidAdLanding({ utm_medium: "ai_suggestion" }), true);
   assert.equal(isPaidAdLanding({ utm_campaign: "gravity-mac" }), true);
   assert.equal(isPaidAdLanding({ daex_campaign: "free-machines-ad" }), true);
-
-  assert.equal(
-    isAdVisitorSnapshot({
-      hasPromo: true,
-      hasStoredGravity: false,
-      search: "",
-      sessionFlag: false,
-      analyticsAllowed: false,
-    }),
-    true,
-  );
 });
 
 test("rejects organic, direct, referral, and plain social traffic", () => {
@@ -100,9 +90,12 @@ test("rejects organic, direct, referral, and plain social traffic", () => {
     "?utm_source=github",
     "?utm_source=x&utm_medium=social",
     "?utm_source=x&utm_medium=social&utm_campaign=launch-thread",
+    "?fbclid=organic_share",
+    "?utm_source=facebook&utm_medium=social&fbclid=organic_click",
     "?daex_src=x",
     "?daex_src=google",
     "?daex_src=organic-download",
+    "?daex_campaign=launch",
     "?oppref=1",
     "?twclid=&gclid=%20",
     "?utm_campaign=gravity-",
@@ -144,30 +137,22 @@ test("keeps SPA session ad state in memory without storage writes when analytics
   assert.equal(session.hasMatched(), true);
   assert.equal(notifications, 1);
 
-  assert.equal(
-    isAdVisitorSnapshot({
-      hasPromo: false,
-      hasStoredGravity: false,
-      search: "",
-      sessionFlag: session.hasMatched(),
-      analyticsAllowed: false,
-      sessionStorage,
-    }),
-    true,
-  );
+  // Even without window/analytics, readBrowserAdVisitor returns true from the in-memory session alone.
+  assert.equal(readBrowserAdVisitor("", session), true);
   assert.equal(sessionStorage.writes, writesBefore);
   off();
 });
 
-test("Gravity attribution respects GPC and analytics opt-out, clears on stopGravityMeasurement, and notifies subscribers", async () => {
+test("Gravity attribution respects GPC and analytics opt-out, clears on stopGravityMeasurement, handles corrupt storage, and notifies subscribers", async () => {
   const localStorage = createMemoryStorage();
+  const sessionStorage = createMemoryStorage();
   const listeners = new Map<string, Set<(event: unknown) => void>>();
   let gpc = false;
 
   const fakeWindow = {
     location: { hostname: "localhost", origin: "https://daex.dev", pathname: "/models", protocol: "https:", search: "" },
     localStorage,
-    sessionStorage: createMemoryStorage(),
+    sessionStorage,
     addEventListener(type: string, fn: (event: unknown) => void) {
       let set = listeners.get(type);
       if (!set) {
@@ -221,24 +206,36 @@ test("Gravity attribution respects GPC and analytics opt-out, clears on stopGrav
     assert.ok(localStorage.getItem(GRAVITY_ATTRIBUTION_STORAGE_NAME));
     assert.equal(notifications, 1);
     assert.equal(hasStoredGravityAttribution(nowMs), true);
+    assert.equal(readBrowserAdVisitor("", createAdVisitorSession()), true);
 
-    // Turning on GPC immediately hides stored attribution without any storage writes.
+    // Turning on GPC immediately hides stored attribution and sessionStorage landing without writes.
+    sessionStorage.setItem(LANDING_STORAGE_KEY, JSON.stringify({ utm_source: "gravity" }));
     gpc = true;
     assert.equal(hasStoredGravityAttribution(nowMs), false);
+    assert.equal(readBrowserAdVisitor("", createAdVisitorSession()), false);
     assert.equal(localStorage.writes, 1);
 
-    // stopGravityMeasurement deletes stored attribution and notifies subscribers immediately.
+    // Corrupt localStorage overwrite must not resurrect the previously cached valid Gravity click.
     gpc = false;
+    localStorage.setItem(GRAVITY_ATTRIBUTION_STORAGE_NAME, "{corrupt");
+    assert.equal(hasStoredGravityAttribution(nowMs), false);
+    assert.equal(hasStoredGravityAttribution(nowMs), false);
+
+    // Re-capture and verify stopGravityMeasurement clears stored attribution and notifies subscribers.
+    captureGravityClickFromUrl({ search: "?grclid=live_click_2", pathname: "/models" }, nowMs);
+    assert.equal(hasStoredGravityAttribution(nowMs), true);
+    const beforeStop = notifications;
     stopGravityMeasurement();
     assert.equal(localStorage.getItem(GRAVITY_ATTRIBUTION_STORAGE_NAME), null);
-    assert.equal(notifications, 2);
+    assert.equal(notifications, beforeStop + 1);
     assert.equal(hasStoredGravityAttribution(nowMs), false);
 
     // Cross-tab storage events notify subscribers too.
+    const beforeStorageEvent = notifications;
     for (const fn of listeners.get("storage") ?? []) {
       fn({ key: GRAVITY_ATTRIBUTION_STORAGE_NAME });
     }
-    assert.equal(notifications, 3);
+    assert.equal(notifications, beforeStorageEvent + 1);
   } finally {
     unsubscribe();
     if (prevWindow) Object.defineProperty(globalThis, "window", prevWindow);

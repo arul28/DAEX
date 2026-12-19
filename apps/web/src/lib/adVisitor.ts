@@ -19,10 +19,15 @@
  * `discord`, `email`, `hn`, `github`, direct, or plain `utm_source=x` with
  * `utm_medium=social` and no `-ad` campaign or `twclid`) always return false.
  */
+import { useEffect, useSyncExternalStore } from "react";
+import { useLocation } from "react-router-dom";
 import { gravityClickFromSearch } from "../../../desktop/src/shared/gravityAttribution";
+import { hasStoredGravityAttribution, isAdAnalyticsAllowed, subscribeGravityAttribution } from "./gravityPixel";
 import { LANDING_STORAGE_KEY } from "./marketingAnalytics";
+import { onMarketingAnalyticsPreferenceChange } from "./marketingAnalyticsBrowser";
+import { useKeptPromo } from "./promoCode";
 
-export const PAID_AD_MEDIUMS: ReadonlySet<string> = new Set([
+const PAID_AD_MEDIUMS: ReadonlySet<string> = new Set([
   "ai_suggestion",
   "paid",
   "cpc",
@@ -32,9 +37,14 @@ export const PAID_AD_MEDIUMS: ReadonlySet<string> = new Set([
   "display",
 ]);
 
-export const PAID_CLICK_ID_PARAMS = ["twclid", "gclid", "fbclid", "msclkid", "ttclid"] as const;
+/**
+ * Click IDs exclusively attached by paid ad platforms. `fbclid` is deliberately
+ * excluded because Facebook/Instagram also append it to organic shared links
+ * (paid Meta ads still match via `utm_medium=paid_social`/`paid` or `*-ad`).
+ */
+const PAID_CLICK_ID_PARAMS = ["twclid", "gclid", "msclkid", "ttclid"] as const;
 
-export type AdVisitorCampaignTags = {
+type AdVisitorCampaignTags = {
   utm_source?: unknown;
   utm_medium?: unknown;
   utm_campaign?: unknown;
@@ -54,8 +64,7 @@ function isAdSuffixedTag(value: string): boolean {
   return value.endsWith("-ad") && value.length > "-ad".length;
 }
 
-/** Whether campaign/source tags explicitly mark paid-ad traffic. */
-export function isPaidAdCampaignTags(tags: AdVisitorCampaignTags): boolean {
+function isPaidAdCampaignTags(tags: AdVisitorCampaignTags): boolean {
   if (normalizeTag(tags.utm_source) === "gravity") return true;
   if (PAID_AD_MEDIUMS.has(normalizeTag(tags.utm_medium))) return true;
   const campaign = normalizeTag(tags.utm_campaign);
@@ -87,6 +96,7 @@ export function isPaidAdSearch(search: string): boolean {
     utm_medium: params.get("utm_medium"),
     utm_campaign: params.get("utm_campaign"),
     daex_src: params.get("daex_src"),
+    daex_campaign: params.get("daex_campaign"),
   });
 }
 
@@ -114,7 +124,7 @@ export function readPaidAdLandingFromSessionStorage(
   }
 }
 
-export type AdVisitorSession = {
+type AdVisitorSession = {
   hasMatched: () => boolean;
   rememberSearch: (search: string) => boolean;
   subscribe: (listener: () => void) => () => void;
@@ -147,32 +157,46 @@ export function createAdVisitorSession(): AdVisitorSession {
 
 const defaultSession = createAdVisitorSession();
 
-export function hasSessionPaidAd(): boolean {
-  return defaultSession.hasMatched();
+function subscribeAdSignals(listener: () => void): () => void {
+  const offGravity = subscribeGravityAttribution(listener);
+  const offSession = defaultSession.subscribe(listener);
+  const offPref = onMarketingAnalyticsPreferenceChange(() => listener());
+  return () => {
+    offGravity();
+    offSession();
+    offPref();
+  };
 }
 
-export function rememberPaidAdSearch(search: string): boolean {
-  return defaultSession.rememberSearch(search);
+/** Reads the browser's non-promo ad-visitor signals, short-circuiting before storage reads. */
+export function readBrowserAdVisitor(search: string, session: AdVisitorSession = defaultSession): boolean {
+  if (session.hasMatched() || isPaidAdSearch(search)) return true;
+  if (!isAdAnalyticsAllowed()) return false;
+  if (hasStoredGravityAttribution()) return true;
+  let sessionStore: Pick<Storage, "getItem"> | null = null;
+  try {
+    sessionStore = window.sessionStorage;
+  } catch {
+    sessionStore = null;
+  }
+  return readPaidAdLandingFromSessionStorage(sessionStore, true);
 }
 
-export function subscribeSessionPaidAd(listener: () => void): () => void {
-  return defaultSession.subscribe(listener);
-}
-
-export type AdVisitorSnapshotInputs = {
-  hasPromo: boolean;
-  hasStoredGravity: boolean;
-  search: string;
-  sessionFlag: boolean;
-  analyticsAllowed: boolean;
-  sessionStorage?: Pick<Storage, "getItem"> | null;
-};
-
-/** Combines all ad-visitor signals into one boolean snapshot. */
-export function isAdVisitorSnapshot(inputs: AdVisitorSnapshotInputs): boolean {
-  if (inputs.hasPromo) return true;
-  if (inputs.hasStoredGravity) return true;
-  if (inputs.sessionFlag) return true;
-  if (isPaidAdSearch(inputs.search)) return true;
-  return readPaidAdLandingFromSessionStorage(inputs.sessionStorage, inputs.analyticsAllowed);
+/**
+ * Whether the current visitor arrived from a paid ad (kept promo code, Gravity
+ * click, or explicit paid-ad campaign/click params). Server/prerender snapshot
+ * is always `false` to prevent hydration mismatch.
+ */
+export function useAdVisitor(): boolean {
+  const { search } = useLocation();
+  const hasPromo = useKeptPromo() !== null;
+  const isAd = useSyncExternalStore(
+    subscribeAdSignals,
+    () => (hasPromo ? true : readBrowserAdVisitor(search)),
+    () => false,
+  );
+  useEffect(() => {
+    defaultSession.rememberSearch(search);
+  }, [search]);
+  return isAd;
 }

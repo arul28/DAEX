@@ -1,7 +1,7 @@
 import { Link } from "react-router-dom";
+import { useAdVisitor } from "../../../lib/adVisitor";
 import { MARKETING_CTA_LABELS, MARKETING_CTA_POSITIONS, MARKETING_FEATURES } from "../../../lib/marketingAnalytics";
-import { usePhone } from "../../../lib/usePlatform";
-import { CloudSignupButton, DownloadButton, OpenWebButton, START_FREE_LABEL, useAdVisitor } from "../../../components/dx/ctas";
+import { AdVisitorCtas, CloudSignupButton, DownloadButton, OpenWebButton } from "../../../components/dx/ctas";
 import { ProductFinal } from "./kit";
 
 /** Every product page records its buttons at this position. */
@@ -18,15 +18,7 @@ export const PHONE = "/images/redesign/phone";
 /** Download for this computer, then the web app. An ad visitor gets the sign-up first, then Download (omitted on Android where DownloadButton links to the same sign-up). */
 export function DownloadCtas() {
   const adVisitor = useAdVisitor();
-  const phone = usePhone();
-  if (adVisitor) {
-    return (
-      <>
-        <CloudSignupButton position={POS} label={START_FREE_LABEL} />
-        {phone !== "android" && <DownloadButton position={POS} tone="ink" className="dx-btn-glass" />}
-      </>
-    );
-  }
+  if (adVisitor) return <AdVisitorCtas position={POS} />;
   return (
     <>
       <DownloadButton position={POS} />
@@ -68,17 +60,7 @@ export function CloudLink() {
 /** The close of a page about the desktop app: download, the web app, and a free cloud computer. */
 export function DownloadFinal({ title }: { title: [string, string] }) {
   const adVisitor = useAdVisitor();
-  const phone = usePhone();
-  if (adVisitor) {
-    return (
-      <ProductFinal
-        title={title}
-        primary={<CloudSignupButton position={POS} label={START_FREE_LABEL} />}
-        secondary={phone !== "android" ? <DownloadButton position={POS} tone="ink" className="dx-btn-glass" /> : undefined}
-      />
-    );
-  }
-  return <ProductFinal title={title} primary={<DownloadButton position={POS} />} secondary={<OpenWebButton position={POS} tone="glass" />} link={<CloudLink />} />;
+  return <ProductFinal title={title} primary={<DownloadCtas />} link={adVisitor ? undefined : <CloudLink />} />;
 }
 
 /** The close of a page about DAEX Cloud: a free cloud computer, then the plans. */
