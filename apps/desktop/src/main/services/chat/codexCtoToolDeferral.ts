@@ -59,6 +59,37 @@ export const buildCodexDynamicToolSpecs = (
   }));
 
 /**
+ * Whether Codex's runtime enables client-side `tool_search` for `model`.
+ *
+ * Verified empirically against `codex 0.177.4 app-server`:
+ * - Its embedded `models.json` enables `supports_search_tool: true` only for
+ *   `gpt-5.5`, `gpt-5.6-*`, `gpt-6*`, `gpt-daybreak-*`, and `codex-auto-review`.
+ * - For models absent from that catalog (`gpt-5.4`, `gpt-5.4-mini`,
+ *   `gpt-5.3-codex`, `gpt-5.2*`, and every custom/BYOK `--via` route), Codex
+ *   omits `tool_search` AND silently omits every `deferLoading: true` dynamic
+ *   tool from `response.create.tools` — making deferred CTO extension packs
+ *   completely unreachable while also sending `daex-apps` eagerly (risking
+ *   OpenAI's 128-tool cap).
+ *
+ * When this returns `false`, DAEX must send a compact non-deferred tool set
+ * (`filterCtoCompactAdvertisedTools` with `deferLoading: false`) instead of
+ * relying on `deferLoading: true`.
+ */
+export const codexModelSupportsToolSearch = (
+  model: string | null | undefined,
+  options?: { hasCustomRoute?: boolean; supportsSearchTool?: boolean | null },
+): boolean => {
+  if (options?.hasCustomRoute === true) return false;
+  if (typeof options?.supportsSearchTool === "boolean") return options.supportsSearchTool;
+  const slug = String(model ?? "").trim().toLowerCase().replace(/^openai\//, "");
+  if (!slug) return false;
+  if (slug === "codex-auto-review" || slug.startsWith("gpt-daybreak")) return true;
+  if (/^gpt-(?:[6-9]|[1-9]\d)(?:[.\-]|$)/.test(slug)) return true;
+  if (/^gpt-5\.(?:[5-9]|[1-9]\d)(?:[.\-]|$)/.test(slug)) return true;
+  return false;
+};
+
+/**
  * The CTO's Codex defer predicate: core-pack tools are never deferred, and an
  * extension pack stops being deferred once `loadCtoTools` has run for it.
  * A tool with no pack metadata (any non-CTO tool set) is never deferred.

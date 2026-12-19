@@ -28,6 +28,7 @@ import type {
   TurnRetryScheduledParams,
 } from "@muse-code/sdk/dist/src/msp.js";
 import { BRAND } from "../../../shared/brand";
+import { parseMcpToolName } from "../../../shared/permissionPolicy";
 import { isRecord } from "../shared/utils";
 import { liveContextUsageEvent } from "./liveContextUsageEvent";
 import {
@@ -443,10 +444,12 @@ function mapSettledOnlyItem(
       const tool = target ? state.toolByItemId.get(target) : undefined;
       if (target && tool && !isMuseShellTool(tool)) {
         const status = terminalStatus(done.terminalStatus);
+        const mcp = parseMcpToolName(tool);
         return [{
           type: "tool_result",
           tool,
           result: done.output,
+          ...(mcp ? { mcp } : {}),
           itemId: target,
           ...turn,
           status: status === "running" ? "completed" : status,
@@ -480,10 +483,12 @@ function mapSettledOnlyItem(
         }];
       }
       const status = terminalStatus(body.status);
+      const mcp = parseMcpToolName(tool);
       return [{
         type: "tool_result",
         tool,
         result: body.resultSummary,
+        ...(mcp ? { mcp } : {}),
         itemId: target,
         ...turn,
         status: status === "running" ? "completed" : status,
@@ -535,9 +540,10 @@ function mapItemStarted(item: Item, context: MuseMapContext, state: MuseEventMap
           : WEB_TOOLS.has(tool)
             ? "web_searching" as const
             : "tool_calling" as const;
+      const mcp = parseMcpToolName(tool);
       return [
         { type: "activity", activity, detail: item.displayLabel?.active?.trim() || museEditPath(args) || tool, ...(turnId ? { turnId } : {}) },
-        { type: "tool_call", tool, args, itemId, ...(turnId ? { turnId } : {}) },
+        { type: "tool_call", tool, args, ...(mcp ? { mcp } : {}), itemId, ...(turnId ? { turnId } : {}) },
       ];
     }
     case "webSearch":
@@ -670,12 +676,14 @@ export function mapItemCompleted(item: Item, context: MuseMapContext, state: Mus
           status: commandStatus(item.status),
         }];
       }
+      const mcp = parseMcpToolName(tool);
       return [
         ...started,
         {
           type: "tool_result",
           tool,
           result: failure,
+          ...(mcp ? { mcp } : {}),
           itemId,
           ...(turnId ? { turnId } : {}),
           status: status === "running" ? "completed" : status,

@@ -78,17 +78,7 @@ export function resolveStagedAttachmentExtension(
   return safeAttachmentExtension(filename) || safeAttachmentExtension(sourcePath);
 }
 
-/**
- * `<attachmentsDir>/<uuid><ext>`, resolved and re-checked for containment.
- *
- * `extension` must already be a validated safe extension (see
- * {@link safeAttachmentExtension}); anything else is dropped rather than
- * trusted.
- */
-export function stagedAttachmentDestPath(attachmentsDir: string, extension: string): string {
-  const baseDir = path.resolve(attachmentsDir);
-  const ext = SAFE_ATTACHMENT_EXTENSION_PATTERN.test(extension) ? extension : "";
-  const destPath = path.resolve(path.join(baseDir, `${randomUUID()}${ext}`));
+function assertContainedAttachmentPath(baseDir: string, destPath: string): string {
   // `path.relative` rather than `startsWith(baseDir + path.sep)`. The prefix
   // form false-rejects whenever the resolved base already ends in a separator
   // — a filesystem root or a Windows drive root, where it looks for `//` or
@@ -106,6 +96,35 @@ export function stagedAttachmentDestPath(attachmentsDir: string, extension: stri
     throw new Error("Invalid attachment destination.");
   }
   return destPath;
+}
+
+/**
+ * `<attachmentsDir>/<uuid><ext>`, resolved and re-checked for containment.
+ *
+ * `extension` must already be a validated safe extension (see
+ * {@link safeAttachmentExtension}); anything else is dropped rather than
+ * trusted.
+ */
+export function stagedAttachmentDestPath(attachmentsDir: string, extension: string): string {
+  const baseDir = path.resolve(attachmentsDir);
+  const ext = SAFE_ATTACHMENT_EXTENSION_PATTERN.test(extension) ? extension : "";
+  const destPath = path.resolve(path.join(baseDir, `${randomUUID()}${ext}`));
+  return assertContainedAttachmentPath(baseDir, destPath);
+}
+
+/**
+ * `<attachmentsDir>/pasted-<epoch>.<ext>`, resolved and re-checked for
+ * containment inside `attachmentsDir`, or null when `filename` is not a valid
+ * pasted-text name.
+ */
+export function stagedPastedAttachmentPath(
+  attachmentsDir: string,
+  filename: string | null | undefined,
+): string | null {
+  const pastedName = pastedTextStagedName(filename);
+  if (!pastedName) return null;
+  const baseDir = path.resolve(attachmentsDir);
+  return assertContainedAttachmentPath(baseDir, path.resolve(path.join(baseDir, pastedName)));
 }
 
 /**
@@ -235,11 +254,10 @@ export async function stageAttachmentBytes(args: {
 }): Promise<{ path: string }> {
   const baseDir = path.resolve(args.attachmentsDir);
   await fs.promises.mkdir(baseDir, { recursive: true });
-  const pastedName = pastedTextStagedName(args.filename);
-  if (pastedName) {
+  const namedPath = stagedPastedAttachmentPath(baseDir, args.filename);
+  if (namedPath) {
     // `wx`: never overwrite. Two pastes in the same millisecond, or a stale
     // file from an earlier session, take the UUID name below instead.
-    const namedPath = path.join(baseDir, pastedName);
     try {
       await fs.promises.writeFile(namedPath, args.content, { flag: "wx" });
       return { path: namedPath };

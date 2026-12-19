@@ -695,8 +695,8 @@ export function useAdeCloudComposer(input: {
     }
     if (!newLane) return null;
     // ADE Web starts a new lane through the account server, which takes a
-    // chat and its message. A CLI session needs a terminal on the new
-    // computer, and files go up with the desktop's launch.
+    // chat, its message, and its uploaded files. A CLI session needs a terminal
+    // on the new computer.
     if (isWebClientMode() && input.isCliDraft) {
       return {
         tone: "notice",
@@ -714,14 +714,6 @@ export function useAdeCloudComposer(input: {
         tone: "notice",
         message: cloudRemoteSignInRefusal(remoteSignIn),
         short: `${remoteSignIn.label} on ${BRAND.CLOUD_NAME}: desktop app only.`,
-        actions: [],
-      };
-    }
-    if (isWebClientMode() && input.attachments.length > 0) {
-      return {
-        tone: "notice",
-        message: `Files go to a new ${BRAND.CLOUD_NAME} lane from the ${BRAND.NAME} desktop app. Remove them to send this chat from here.`,
-        short: "Remove the files to send here.",
         actions: [],
       };
     }

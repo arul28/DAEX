@@ -54,6 +54,17 @@ describe("OpenCode turn mapper tool failures", () => {
     expect(first).toHaveLength(1);
     expect(second).toEqual([]);
   });
+
+  it("populates event.mcp for OpenCode DAEX MCP tool calls without misclassifying snake_case built-ins", () => {
+    const mapper = makeMapper();
+    const start = mapper.map({ type: "session.tool.input.started", data: { id: "c-cto", name: "daex-cto_spawnChat" } } as OpenCodeEvent);
+    const done = mapper.map({ type: "session.tool.success", data: { id: "c-cto", content: [{ type: "text", text: "ok" }] } } as unknown as OpenCodeEvent);
+    const builtin = mapper.map({ type: "session.tool.input.started", data: { id: "c-read", name: "read_file" } } as OpenCodeEvent);
+
+    expect(start[1]?.event).toMatchObject({ type: "tool_call", tool: "daex-cto_spawnChat", mcp: { server: "daex-cto", tool: "spawnChat" } });
+    expect(done[0]?.event).toMatchObject({ type: "tool_result", tool: "daex-cto_spawnChat", mcp: { server: "daex-cto", tool: "spawnChat" } });
+    expect(builtin[1]?.event).not.toHaveProperty("mcp");
+  });
 });
 
 describe("openCodeUsageLimit", () => {

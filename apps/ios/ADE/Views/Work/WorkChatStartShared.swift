@@ -411,7 +411,7 @@ extension WorkChatStartCalls {
 // MARK: - DAEX Cloud
 
 /// One file a start through the DAEX Cloud account uploads.
-typealias CloudLaunchUploadFile = (name: String, contentType: String, data: Data)
+typealias CloudLaunchUploadFile = (name: String, contentType: String, data: Data, intent: String?)
 
 extension NewChatCloudPick {
   /// Why a start through the account can't begin, before anything runs: no
@@ -435,7 +435,8 @@ extension NewChatCloudPick {
       files.append((
         name: attachment.filename,
         contentType: attachment.uploadData == nil ? "image/jpeg" : attachment.mimeType,
-        data: data
+        data: data,
+        intent: workChatAttachmentIntent(attachment)
       ))
     }
     return .success(files)

@@ -3,6 +3,7 @@ import { GearSix } from "@phosphor-icons/react";
 import {
   harnessPresetMatchesQuery,
   type HarnessPreset,
+  type HarnessPresetBody,
 } from "../../../../shared/harnessPresets";
 import { cliPresetGateReason } from "../../../../shared/harnessPresetCliGate";
 import { launchModelIdFor } from "../../settings/harnesses/harnessReach";
@@ -31,6 +32,7 @@ export function CustomPickerPane({
   activePresetId,
   mode,
   catalogScopeKey,
+  isHarnessEligible,
   onSelect,
   onOpenHarnessSettings,
 }: {
@@ -41,15 +43,22 @@ export function CustomPickerPane({
   activePresetId: string | null;
   mode: "chat" | "cli";
   catalogScopeKey?: string;
+  /** Optional surface-level harness filter (e.g. Scout/CTO live-redirect eligibility). */
+  isHarnessEligible?: (harness: HarnessPresetBody) => boolean;
   onSelect: (modelId: string, presetId: string | undefined) => void;
   /** Opens Settings › Providers › Custom. */
   onOpenHarnessSettings?: () => void;
 }) {
   const { presets } = useHarnessPresets();
 
+  const eligiblePresets = useMemo<HarnessPreset[]>(
+    () => (isHarnessEligible ? presets.filter((preset) => isHarnessEligible(preset.harness)) : presets),
+    [isHarnessEligible, presets],
+  );
+
   const visiblePresets = useMemo<HarnessPreset[]>(
-    () => presets.filter((preset) => harnessPresetMatchesQuery(preset, query)),
-    [presets, query],
+    () => eligiblePresets.filter((preset) => harnessPresetMatchesQuery(preset, query)),
+    [eligiblePresets, query],
   );
 
   const handlePreset = useCallback((preset: HarnessPreset) => {
@@ -79,7 +88,9 @@ export function CustomPickerPane({
         <span className="text-[11px] leading-relaxed text-muted-fg/60">
           {presets.length === 0
             ? "No custom providers yet. A custom provider is a harness and the model it runs on, saved as one choice."
-            : "No custom provider matches your search."}
+            : eligiblePresets.length === 0
+              ? "None of your saved custom providers run on a harness supported here."
+              : "No custom provider matches your search."}
         </span>
         {manageLink}
       </div>

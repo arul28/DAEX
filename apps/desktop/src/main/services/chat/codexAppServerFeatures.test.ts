@@ -2,7 +2,19 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
+import { z } from "zod";
 import { parseCodexServerVersion } from "./agentChatService";
+import {
+  buildCodexDynamicToolSpecs,
+  codexDeferCtoTool,
+  codexModelSupportsToolSearch,
+} from "./codexCtoToolDeferral";
+import {
+  createCtoOperatorTools,
+  filterCtoCompactAdvertisedTools,
+  type CtoOperatorToolDeps,
+} from "../ai/tools/ctoOperatorTools";
+import type { CtoToolPack } from "../ai/tools/ctoToolPacks";
 import {
   PINNED_CODEX_APP_SERVER_VERSION,
   codexServerSupportsAccountVoiceSettings,
@@ -91,5 +103,46 @@ describe("codex app-server feature gates", () => {
     expect(codexServerSupportsLocalAudio(parseCodexServerVersion("codex/0.177.0"))).toBe(true);
     expect(codexServerSupportsLocalAudio(parseCodexServerVersion("codex/0.177.1"))).toBe(true);
     expect(codexServerSupportsLocalAudio(null)).toBe(false);
+  });
+
+  it("enables Codex CTO tool_search deferral only on search-capable models and falls back to compact eager tools (<128)", () => {
+    for (const model of ["gpt-5.5", "openai/gpt-5.6-sol", "gpt-6-astra", "gpt-6.3-astra", "gpt-daybreak-blue-latest", "codex-auto-review"]) {
+      expect(codexModelSupportsToolSearch(model)).toBe(true);
+    }
+    for (const model of ["gpt-5.4", "openai/gpt-5.4-mini", "gpt-5.3-codex", "gpt-5.3-codex-spark", "gpt-5.2", "o3", "", null, undefined]) {
+      expect(codexModelSupportsToolSearch(model)).toBe(false);
+    }
+    expect(codexModelSupportsToolSearch("gpt-6.3-astra", { hasCustomRoute: true })).toBe(false);
+    expect(codexModelSupportsToolSearch("gpt-5.4", { supportsSearchTool: true })).toBe(true);
+
+    const tools = createCtoOperatorTools({
+      currentSessionId: "cto-test",
+    } as unknown as CtoOperatorToolDeps);
+
+    const searchSpecs = buildCodexDynamicToolSpecs(
+      tools,
+      "daex_cto",
+      (_name, def) => codexDeferCtoTool(def, new Set<CtoToolPack>()),
+    );
+    const eagerCount = searchSpecs.filter((spec) => !spec.deferLoading).length;
+    expect(eagerCount).toBeGreaterThan(0);
+    expect(searchSpecs.some((spec) => spec.deferLoading === true)).toBe(true);
+
+    const withLinear = buildCodexDynamicToolSpecs(
+      tools,
+      "daex_cto",
+      (_name, def) => codexDeferCtoTool(def, new Set<CtoToolPack>(["linear"])),
+    );
+    expect(withLinear.filter((spec) => !spec.deferLoading).length).toBeGreaterThan(eagerCount);
+
+    // Non-search fallback: zero deferred tools (so Codex 0.177.4 cannot drop them) and <= 100 tools.
+    const compact = filterCtoCompactAdvertisedTools(tools, new Set<CtoToolPack>(), { maxTools: 100 });
+    const nonSearchSpecs = buildCodexDynamicToolSpecs(compact, "daex_cto", () => false);
+    expect(nonSearchSpecs.every((spec) => spec.deferLoading === false)).toBe(true);
+    expect(nonSearchSpecs.length).toBeLessThanOrEqual(100);
+    expect(nonSearchSpecs.some((spec) => spec.name === "callCtoTool")).toBe(true);
+
+    const plain = { description: "plain", inputSchema: z.object({}), execute: async () => "ok" };
+    expect(codexDeferCtoTool(plain, new Set())).toBe(false);
   });
 });
