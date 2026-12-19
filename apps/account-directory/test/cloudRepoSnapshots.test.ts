@@ -466,8 +466,9 @@ describe("Agent37 per-repo cloud snapshots", () => {
     expect(h.state.creates.at(-1)!.template).toBe("ade@170");
     // A lower D1 floor never weakens LAUNCH_BOOT_MIN_BUILD; Beta tolerates template drift Stable does not.
     expect(isSnapshotBaseCompatible("ade@52", "ade@55", "stable", 10)).toBe(false);
-    expect(isSnapshotBaseCompatible("ade@170", "ade@181", "stable", null)).toBe(false);
-    expect(isSnapshotBaseCompatible("ade@170", "ade@181", "beta", null)).toBe(true);
+    expect(isSnapshotBaseCompatible("ade@170", "ade@200", "stable", null)).toBe(true);
+    expect(isSnapshotBaseCompatible("ade@170", "ade@201", "stable", null)).toBe(false);
+    expect(isSnapshotBaseCompatible("ade@170", "ade@201", "beta", null)).toBe(true);
   });
 
   it("runs the background fork->scrub->snapshot pipeline, deletes forks in finally, and aborts on gate failure", async () => {

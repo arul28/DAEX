@@ -123,10 +123,10 @@ export type UpdateFailureReport = Omit<UpdateHealthReportInput, "appId"> & { rin
  * (`upstreamFeedCache.ts`). The kept copy is public data only: callers check
  * revocations, halts and the account's ring on every read.
  */
-function readUpstream(url: string, options: UpdatesRequestOptions): Promise<UpstreamFeedRead | null> {
+function readUpstream(url: string, db: D1Database, options: UpdatesRequestOptions): Promise<UpstreamFeedRead | null> {
   const fetchUpstream = options.fetchUpstream ?? fetchUpstreamOnce;
   const cache = options.upstreamCache ?? (options.fetchUpstream ? null : sharedUpstreamFeedCache);
-  if (cache) return cache.read(url, fetchUpstream, options.onFailure);
+  if (cache) return cache.read(url, fetchUpstream, options.onFailure, db);
   return fetchUpstream(url).then((answer) => (answer ? upstreamAnswer(answer) : null));
 }
 
@@ -405,7 +405,7 @@ async function handleFeedRequest(
   if (!upstreamUrl) {
     return withNoStoreCorsHeaders(fail("not_found", "No release pinned for this app.", 404), auth.authenticated, corsOrigin);
   }
-  const upstream = await readUpstream(upstreamUrl, options);
+  const upstream = await readUpstream(upstreamUrl, env.DB, options);
   if (!upstream) {
     return withNoStoreCorsHeaders(fail("upstream_unavailable", "Release feed is temporarily unavailable.", 502), auth.authenticated, corsOrigin);
   }
@@ -636,7 +636,7 @@ async function handleManifestRequest(
 
   const spec = defaultFeedFileSpecFor(track, platform);
   const upstreamUrl = options.resolveUpstreamUrl?.(appId, track, spec.filename) ?? null;
-  const upstream = upstreamUrl ? await readUpstream(upstreamUrl, options) : null;
+  const upstream = upstreamUrl ? await readUpstream(upstreamUrl, env.DB, options) : null;
   if (!upstream || upstream.kind === "resting" || upstream.status < 200 || upstream.status >= 300) {
     if (upstream?.kind === "answer" && upstream.status !== 404) {
       reportUpstreamStatus(options, "updates.upstream_manifest_status", upstream, { appId, track, filename: spec.filename });

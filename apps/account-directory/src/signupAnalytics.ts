@@ -179,14 +179,23 @@ function signupMetadata(data: ClerkUserData | undefined): Record<string, unknown
   return typeof data?.unsafe_metadata === "object" && data.unsafe_metadata !== null ? data.unsafe_metadata as Record<string, unknown> : {};
 }
 
-/** `google`, `github`, … for an OAuth sign-up; `email` otherwise. Never the address. */
+/** Server-set `daex_signup_method` in Clerk private/public metadata (never `unsafe_metadata`), for Backend API sign-ups. */
+function trustedSignupMethod(metadata: unknown): string | null {
+  if (!metadata || typeof metadata !== "object") return null;
+  const raw = (metadata as Record<string, unknown>).daex_signup_method;
+  if (typeof raw !== "string") return null;
+  const name = raw.trim().toLowerCase();
+  return SIGNUP_METHODS.has(name) ? name : null;
+}
+
+/** `google`, `github`, … for an OAuth or server-marked 1-step sign-up; `email` otherwise. Never the address. */
 export function signupMethod(data: ClerkUserData | undefined): string {
   const provider = data?.external_accounts?.[0]?.provider;
   if (typeof provider === "string") {
     const name = provider.replace(/^oauth_/, "").toLowerCase();
     return SIGNUP_METHODS.has(name) ? name : "other_oauth";
   }
-  return "email";
+  return trustedSignupMethod(data?.private_metadata) ?? trustedSignupMethod(data?.public_metadata) ?? "email";
 }
 
 /**

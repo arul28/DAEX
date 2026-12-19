@@ -106,7 +106,7 @@ export function daexUpdatesOptions(
     resolveUpstreamVersion: async (appId, track) => {
       if (appId !== DEFAULT_APP_ID) return null;
       try {
-        return (await readPublicLatestReleases())[track] ?? null;
+        return (await readPublicLatestReleases(env.DB))[track] ?? null;
       } catch (error) {
         reportCloudFailure("updates.upstream_version_failed", { code: error instanceof Error ? error.name : "read_error" }, "updates");
         return null;
