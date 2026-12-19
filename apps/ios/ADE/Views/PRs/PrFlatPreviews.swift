@@ -278,6 +278,7 @@ struct PrsListPreviewHost: View {
   var rateLimitNotice: String? = nil
   @State private var category = PrGitHubCategory.merged
   @State private var search = ""
+  @State private var showExample = false
   @StateObject private var drawer = ActivityDrawerModel()
 
   var body: some View {
@@ -313,6 +314,9 @@ struct PrsListPreviewHost: View {
       .safeAreaInset(edge: .top, spacing: 0) {
         PrListHeaderBar(
           searchText: $search,
+          openLink: { owner, repo, number in
+            showExample = owner.lowercased() == "ada-l" && repo.lowercased() == "ade" && number == 1367
+          },
           prompt: "Search PRs",
           filterActive: false,
           canCreate: true,
@@ -330,6 +334,7 @@ struct PrsListPreviewHost: View {
           .pickerStyle(.segmented)
         }
       }
+      .sheet(isPresented: $showExample) { PrDetailPreviewHost(tab: .overview) }
       .navigationTitle("")
       .navigationBarTitleDisplayMode(.inline)
       .toolbar {

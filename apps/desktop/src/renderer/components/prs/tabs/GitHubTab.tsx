@@ -28,6 +28,7 @@ import {
   GITHUB_TAB_REVISIT_CACHE_TTL_MS,
   GITHUB_TAB_SNAPSHOT_FRESH_MS,
   buildSyntheticUnmappedPr,
+  findSelectionTargetItem,
   githubCoordKey,
   selectionTargetForItem,
   formatGitHubSnapshotError,
@@ -946,6 +947,12 @@ export function GitHubTab({
       <GitHubTabView
         chrome={{
           ...listFilterChrome,
+          onOpenPr: (target) => {
+            pendingRestoredSelectedItemIdRef.current = null;
+            const item = findSelectionTargetItem(displayedItems, target);
+            if (item) handleSelectItem(item);
+            else onSelectPr(null, target);
+          },
           repoLabel,
           syncing,
           syncedAt: snapshot?.syncedAt ?? null,

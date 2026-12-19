@@ -360,6 +360,11 @@ final class PrDirectPullsModel: ObservableObject {
   /// More open PRs exist than the five pages read.
   @Published private(set) var truncated = false
 
+  func loadedPull(_ repo: GitHubDirectRepoRef, number: Int) -> GitHubDirectPull? {
+    guard repoKey == repo.key else { return nil }
+    return pulls.first { $0.number == number }
+  }
+
   private var repoKey: String?
   private var nextBackgroundAt: Date = .distantPast
   /// The repository of the read in flight, and which read is the newest.
