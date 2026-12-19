@@ -216,7 +216,7 @@ type VersionHealthRow = {
   machines: number;
 };
 
-type AccountRow = { platform: string; accounts: number; failing_accounts: number };
+type AccountRow = { platform: string; accounts: number; failing_accounts: number; layer_accounts: number; layer_failing_accounts: number };
 
 export type VersionHealthSummary = {
   version: string;
@@ -227,6 +227,12 @@ export type VersionHealthSummary = {
   byPlatformRing: Record<string, Record<string, HealthCounts>>;
   /** Per platform, distinct accounts: what the auto-brake thresholds read. */
   accountsByPlatform: Record<string, AccountCounts>;
+  /**
+   * The same, over fast-layer check-ins only (`update_kind` not `full`): at a
+   * partial layer rollout, healthy full updates of the same version must not
+   * dilute a layer-only failure rate.
+   */
+  layerAccountsByPlatform: Record<string, AccountCounts>;
   /** Machines that reported a version their ring never offered them; counted nowhere else. */
   outsideAudience: number;
   topFailureReasons: { reason: string; machines: number }[];
@@ -265,8 +271,10 @@ export async function readVersionHealth(
        group by ring_name, platform, outcome, failure_reason
     `).bind(appId, track, version).all<VersionHealthRow>().then((result) => result.results ?? []),
     db.prepare(`
-      select platform, count(*) as accounts, sum(failing) as failing_accounts from (
-        select platform, account_hash, max(outcome != 'healthy') as failing
+      select platform, count(*) as accounts, sum(failing) as failing_accounts,
+             sum(layer) as layer_accounts, sum(layer_failing) as layer_failing_accounts from (
+        select platform, account_hash, max(outcome != 'healthy') as failing,
+               max(update_kind != 'full') as layer, max(update_kind != 'full' and outcome != 'healthy') as layer_failing
           from update_health_reports
          where app_id = ? and track = ? and version = ? and in_audience = 1
          group by platform, account_hash
@@ -293,14 +301,19 @@ export async function readVersionHealth(
     }
   }
   const accountsByPlatform: Record<string, AccountCounts> = {};
+  const layerAccountsByPlatform: Record<string, AccountCounts> = {};
   for (const row of accountRows) {
     accountsByPlatform[row.platform] = { accounts: Number(row.accounts) || 0, failingAccounts: Number(row.failing_accounts) || 0 };
+    layerAccountsByPlatform[row.platform] = {
+      accounts: Number(row.layer_accounts) || 0,
+      failingAccounts: Number(row.layer_failing_accounts) || 0,
+    };
   }
   const topFailureReasons = [...reasons.entries()]
     .sort((left, right) => right[1] - left[1] || left[0].localeCompare(right[0]))
     .slice(0, 5)
     .map(([reason, machines]) => ({ reason, machines }));
-  return { version, total, byRing, byPlatform, byPlatformRing, accountsByPlatform, outsideAudience: Number(outside?.n ?? 0), topFailureReasons };
+  return { version, total, byRing, byPlatform, byPlatformRing, accountsByPlatform, layerAccountsByPlatform, outsideAudience: Number(outside?.n ?? 0), topFailureReasons };
 }
 
 /**
@@ -376,6 +389,10 @@ export function defaultLayerRolloutPercent(track: UpdateTrack): number {
   return track === "beta" ? 100 : 0;
 }
 
+function effectiveLayerRolloutPercent(raw: number | null | undefined, track: UpdateTrack): number {
+  return raw == null ? defaultLayerRolloutPercent(track) : Number(raw);
+}
+
 function policyDefaults(appId: string, track: UpdateTrack): RolloutPolicy {
   return { appId, track, ...ROLLOUT_POLICY_DEFAULTS, layerRolloutPercent: defaultLayerRolloutPercent(track), updatedAt: null };
 }
@@ -412,9 +429,7 @@ function mapPolicyRow(row: PolicyRow): RolloutPolicy {
     founderMinSoakMs: Number(row.founder_min_soak_ms),
     friendsMinHealthy: Number(row.friends_min_healthy),
     friendsMinSoakMs: Number(row.friends_min_soak_ms),
-    layerRolloutPercent: row.layer_rollout_percent == null
-      ? defaultLayerRolloutPercent(row.track)
-      : Number(row.layer_rollout_percent),
+    layerRolloutPercent: effectiveLayerRolloutPercent(row.layer_rollout_percent, row.track),
     updatedAt: row.updated_at,
   };
 }
@@ -429,7 +444,7 @@ export async function getRolloutPolicy(db: D1Database, appId: string, track: Upd
 export async function getLayerRolloutPercent(db: D1Database, appId: string, track: UpdateTrack): Promise<number> {
   const row = await db.prepare("select layer_rollout_percent from update_rollout_policies where app_id = ? and track = ?")
     .bind(appId, track).first<{ layer_rollout_percent: number | null }>();
-  return row?.layer_rollout_percent == null ? defaultLayerRolloutPercent(track) : Number(row.layer_rollout_percent);
+  return effectiveLayerRolloutPercent(row?.layer_rollout_percent, track);
 }
 
 export async function listRolloutPolicies(db: D1Database, appId = DEFAULT_APP_ID): Promise<RolloutPolicy[]> {
@@ -500,7 +515,7 @@ export async function setRolloutPolicy(
       founder_min_soak_ms = excluded.founder_min_soak_ms,
       friends_min_healthy = excluded.friends_min_healthy,
       friends_min_soak_ms = excluded.friends_min_soak_ms,
-      layer_rollout_percent = excluded.layer_rollout_percent,
+      layer_rollout_percent = coalesce(excluded.layer_rollout_percent, update_rollout_policies.layer_rollout_percent),
       updated_at = excluded.updated_at
   `).bind(
     args.appId,
@@ -514,7 +529,8 @@ export async function setRolloutPolicy(
     next.founderMinSoakMs,
     next.friendsMinHealthy,
     next.friendsMinSoakMs,
-    next.layerRolloutPercent,
+    // Stored only when set: NULL keeps following the track default.
+    args.patch.layerRolloutPercent ?? null,
     args.now,
   ).run();
   return next;

@@ -1620,14 +1620,17 @@ describe("Traffic Cop health check-ins, auto-brake and staged auto-promotion", (
     await h.admin("POST", "/updates/admin/unrevoke", { version: V, platform: "darwin" });
     expect(await offered(inside)).toBe(true);
 
-    // Stable default fast-layer check-ins count in the audience and trip the auto-brake like beta's.
+    // Stable default fast-layer check-ins count in the audience and trip the auto-brake like beta's,
+    // even when healthy full updates of the same release (accounts outside the rollout) outnumber them.
     await h.admin("POST", "/updates/admin/policy", { track: "stable", autoBrakeEnabled: true });
-    const [first, second] = users;
-    registerMachines(h, first!, ["k"]);
-    registerMachines(h, second!, ["k"]);
+    const [first, second, ...rest] = users;
+    for (const userId of users) registerMachines(h, userId, ["k"]);
+    for (const userId of rest.slice(0, 20)) {
+      await checkIn(h, userId, "k", { track: "stable", version: V, platform: "darwin", outcome: "healthy", updateKind: "full" });
+    }
     const fail = { track: "stable", version: V, platform: "darwin", outcome: "rolled_back", updateKind: "layer_fast", failureReason: "crash_loop" };
     expect((await checkIn(h, first!, "k", fail)).status).toBe(200);
-    expect(h.rows("select ring_name, in_audience from update_health_reports")).toEqual([{ ring_name: "default", in_audience: 1 }]);
+    expect(h.rows("select ring_name, in_audience from update_health_reports where update_kind = 'layer_fast'")).toEqual([{ ring_name: "default", in_audience: 1 }]);
     expect(await revocations(h)).toEqual([]);
     expect((await checkIn(h, second!, "k", fail)).status).toBe(200);
     expect(await revocations(h)).toEqual([expect.objectContaining({ version: V, platform: "darwin" })]);

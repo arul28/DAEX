@@ -284,11 +284,18 @@ export async function evaluateAutoBrake(
   for (const platform of platforms) {
     const counts: HealthCounts = summary.byPlatform[platform]!;
     const accounts = summary.accountsByPlatform[platform] ?? { accounts: 0, failingAccounts: 0 };
+    const layerAccounts = summary.layerAccountsByPlatform[platform] ?? { accounts: 0, failingAccounts: 0 };
     const founder = summary.byPlatformRing[platform]?.[FOUNDER_RING];
     const founderFailing = founder ? failingOf(founder) : 0;
     const revocation = findRevocation(revokedList, version, platform);
-    const trips = brakeTrips(policy, accounts, founderFailing);
-    const reason = autoBrakeReason(accounts.failingAccounts, accounts.accounts, platform);
+    // Fast-layer check-ins alone also trip it, so healthy full updates of the
+    // same release never mask a layer-only failure at a partial rollout. The
+    // ledger keeps counting every failing account (it only ever grows).
+    const allTrips = brakeTrips(policy, accounts, founderFailing);
+    const layerTrips = !allTrips && brakeTrips(policy, layerAccounts, 0);
+    const trips = allTrips || layerTrips;
+    const shown = layerTrips ? layerAccounts : accounts;
+    const reason = autoBrakeReason(shown.failingAccounts, shown.accounts, platform);
     const { status, write } = classifyBrake({
       trips,
       revocation,

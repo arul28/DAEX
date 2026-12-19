@@ -443,12 +443,13 @@ export function layerDirectoryName(seq: number, manifestSha256: string): string 
  * in scripts/release-tools/layers/layer-lib.mjs (a stable is `...999`, a
  * `-beta.N` is `...N`). Null for a version with no layer seq.
  */
-export function layerSeqForShellVersion(version: string): number | null {
+function layerSeqForShellVersion(version: string): number | null {
   const match = /^(\d+)\.(\d+)\.(\d+)(?:-beta\.(\d+)(?:\.preview\.\d+)?)?$/.exec(version.trim().replace(/^v/, ""));
   if (!match) return null;
   const [major, minor, patch] = [match[1], match[2], match[3]].map(Number) as [number, number, number];
+  // A stable is `...999`; a beta stays below it (`-beta.999` has no seq).
   const n = match[4] === undefined ? 999 : Number(match[4]);
-  if (minor > 999 || patch > 999 || n > 999) return null;
+  if (minor > 999 || patch > 999 || (match[4] !== undefined && n >= 999)) return null;
   const seq = ((major * 1000 + minor) * 1000 + patch) * 1000 + n;
   return Number.isSafeInteger(seq) && seq > 0 ? seq : null;
 }

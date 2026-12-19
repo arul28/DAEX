@@ -220,7 +220,7 @@ function ringLayerOffer(
  * `<appId>:<track>:layer-rollout:<userId>`, mod 100. An account is in the
  * rollout when `bucket < percent`, so raising the percentage only adds accounts.
  */
-export async function layerRolloutBucket(appId: string, track: UpdateTrack, userId: string): Promise<number> {
+async function layerRolloutBucket(appId: string, track: UpdateTrack, userId: string): Promise<number> {
   const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(`${appId}:${track}:layer-rollout:${userId}`));
   return new DataView(digest).getUint32(0, false) % 100;
 }
@@ -234,15 +234,16 @@ export async function layerRolloutBucket(appId: string, track: UpdateTrack, user
 async function servedLayerOffer(
   db: D1Database,
   resolution: RingResolution,
-  args: { appId: string; track: UpdateTrack; platform: string; userId: string | null; onFailure?: UpdatesRequestOptions["onFailure"] },
+  args: { appId: string; platform: string; userId: string | null; onFailure?: UpdatesRequestOptions["onFailure"] },
 ): Promise<LayerOffer | null> {
   if (!args.userId) return null;
   const offer = ringLayerOffer(resolution, args.platform, args.onFailure);
   if (!offer || resolution.kind !== "ring" || resolution.row.ring_name !== DEFAULT_RING_NAME) return offer;
-  const percent = await getLayerRolloutPercent(db, args.appId, args.track);
+  const { track } = resolution.row;
+  const percent = await getLayerRolloutPercent(db, args.appId, track);
   if (percent <= 0) return null;
   if (percent >= 100) return offer;
-  return (await layerRolloutBucket(args.appId, args.track, args.userId)) < percent ? offer : null;
+  return (await layerRolloutBucket(args.appId, track, args.userId)) < percent ? offer : null;
 }
 
 function feedBaseHeaders(args: {
@@ -628,7 +629,7 @@ async function handleManifestRequest(
       manifestJson: safeParseJson(resolution.row.manifest_json),
       updatedAt: resolution.row.updated_at,
       layerOffer: await servedLayerOffer(env.DB, resolution, {
-        appId, track, platform, userId: auth.authenticated ? auth.userId : null, onFailure: options.onFailure,
+        appId, platform, userId: auth.authenticated ? auth.userId : null, onFailure: options.onFailure,
       }),
     });
   }
@@ -761,8 +762,8 @@ async function handlePolicyRequest(
 
     const offerArgs = { appId, platform, userId: auth.userId, onFailure: options.onFailure };
     const [stableOffer, betaOffer] = await Promise.all([
-      servedLayerOffer(env.DB, stableResolution, { ...offerArgs, track: "stable" }),
-      servedLayerOffer(env.DB, betaResolution, { ...offerArgs, track: "beta" }),
+      servedLayerOffer(env.DB, stableResolution, offerArgs),
+      servedLayerOffer(env.DB, betaResolution, offerArgs),
     ]);
     const stableTarget = summarizeTrackTarget(stableResolution, stableOffer);
     const betaTarget = summarizeTrackTarget(betaResolution, betaOffer);
