@@ -346,7 +346,9 @@ export function KeepAwakeControls() {
       </div>
 
       {(() => {
-        const lidClosedOverridesBattery = current.lidClosedActive || current.preferences.level === "lid-closed";
+        // Gate strictly on confirmed `lidClosedActive` (not saved `level === "lid-closed"`),
+        // so if macOS resets `pmset disablesleep`, we never falsely claim lid-closed is active.
+        const lidClosedOverridesBattery = current.lidClosedActive;
         return (
           <>
             {levels.length > 1 ? (
