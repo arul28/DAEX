@@ -44,6 +44,8 @@ export type ProviderLoginRunnerDeps = {
   loginCommand: (id: string) => ProviderInstanceLoginCommand;
   /** Re-read the account's saved login and registry after the CLI exits. */
   verify: (instance: ProviderInstance, exitCode: number) => Promise<ProviderInstance | null>;
+  /** Called only once the runner accepts the login attempt as succeeded. */
+  onSucceeded?: (instance: ProviderInstance) => void;
 };
 
 type LoginRecord = {
@@ -119,6 +121,7 @@ export function createProviderLoginRunner(deps: ProviderLoginRunnerDeps) {
           state: "succeeded",
           ...(verified.account?.email ? { email: verified.account.email } : {}),
         });
+        deps.onSucceeded?.(verified);
         // A sign-in that just worked, for a provider ADE carries: it follows the
         // account to the person's other computers and DAEX Cloud.
         const provider = record.status.provider;

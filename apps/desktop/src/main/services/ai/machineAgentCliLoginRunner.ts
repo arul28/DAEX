@@ -7,7 +7,6 @@ import { checkDroidSavedLogin, droidSavedLoginFiles, readAgentCliSavedLogin } fr
 import { createAgentCliLoginRunner, type AgentCliLoginRunner } from "./agentCliLoginRunner";
 import { setAsideLoginFiles } from "./agentCliLoginSetAside";
 import { noteProviderLoginChanged } from "./providerLoginChanged";
-import { restartProviderRuntimesWhenIdle } from "../providerLogins/providerLoginHooks";
 
 /** The account call that retires a dead copy waits at most this long; the sign-in goes on either way. */
 const RETIRE_LIMIT_MS = 5_000;
@@ -29,10 +28,7 @@ export function getMachineAgentCliLoginRunner(): AgentCliLoginRunner {
     readSavedLogin: readAgentCliSavedLogin,
     // The one "login changed" path: the CLI cache, that provider's probe
     // verdict and runtime health, and every status payload built on them.
-    onSignedIn: (provider) => {
-      noteProviderLoginChanged(provider);
-      restartProviderRuntimesWhenIdle(provider);
-    },
+    onSignedIn: (provider) => noteProviderLoginChanged(provider),
     // Droid opens its session on a saved login, and Kimi keeps one: their
     // dead logins move aside. Only Droid has a cheap check of its own (`droid
     // doctor`); Kimi's is moved on the chat card's word alone.

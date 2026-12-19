@@ -23,9 +23,8 @@ import type {
   OpenCodeAccountsResult,
   OpenCodeCloudConnectResult,
 } from "../../../shared/types/config";
-import { forgetRouteSecretsForSource } from "../chat/harnessPresetConfigHomes";
 import { mapOpenCodeIntegrationAuthMethods, openCodeMethodFormAnswer } from "./openCodeAuthMethods";
-import { acquireAuthLease, type OpenCodeAuthDeps } from "./openCodeAuthService";
+import { acquireAuthLease, credentialsChanged, notifyOpenCodeLoginChanged, type OpenCodeAuthDeps } from "./openCodeAuthService";
 import { openCodeCloudReadiness } from "./openCodeCloudReadiness";
 import {
   MAX_CLOUD_LOGIN_LABEL_LENGTH,
@@ -43,14 +42,13 @@ import {
   type OpenCodeCredentialSummary,
 } from "./openCodeCredentials";
 import {
-  clearOpenCodeInventoryCache,
   lastOpenCodeDiscoveredLocalModels,
   probeOpenCodeProviderInventory,
 } from "./openCodeInventory";
 import { BRAND } from "../../../shared/brand";
-import { noteProviderLoginChanged } from "../ai/providerLoginChanged";
-import { restartProviderRuntimesWhenIdle } from "../providerLogins/providerLoginHooks";
 import { waitForOpenCodeCatalog } from "./openCodeServer";
+
+export { credentialsChanged };
 
 function errorMessage(error: unknown): string {
   if (error && typeof error === "object") {
@@ -59,22 +57,6 @@ function errorMessage(error: unknown): string {
     if (typeof record._tag === "string") return record._tag;
   }
   return error instanceof Error ? error.message : String(error);
-}
-
-/** After a credential change: every cache of "which login is in use" starts over. */
-/** Which OpenCode credential is in use changed: drop every cached "who pays" and every route's copied token. */
-export function credentialsChanged(providerId: string, options?: { notifyLoginSync?: boolean }): void {
-  bumpOpenCodeCredentialsGeneration();
-  clearOpenCodeInventoryCache();
-  // Routes into other harnesses copied the in-use login's token; the next
-  // launch must read the login that is in use now.
-  for (const sourceKey of providerId === "opencode" ? ["opencode", "opencode-go"] : [providerId]) {
-    forgetRouteSecretsForSource(sourceKey);
-  }
-  if (options?.notifyLoginSync && providerId === "opencode") {
-    noteProviderLoginChanged("opencode");
-    restartProviderRuntimesWhenIdle("opencode");
-  }
 }
 
 function probeInventoryInBackground(deps: OpenCodeAuthDeps, providerId: string): void {
@@ -255,7 +237,8 @@ export async function activateOpenCodeAccount(
   } catch (err) {
     return { ok: false, error: `OpenCode could not switch to ${credential.label}: ${errorMessage(err)}` };
   }
-  credentialsChanged(credential.integrationId, { notifyLoginSync: true });
+  credentialsChanged(credential.integrationId);
+  notifyOpenCodeLoginChanged(credential.integrationId);
   probeInventoryInBackground(deps, credential.integrationId);
   return { ok: true };
 }
@@ -311,7 +294,8 @@ export async function removeOpenCodeAccount(
     return { ok: false, error: `OpenCode could not sign ${credential.label} out: ${errorMessage(err)}` };
   }
   if (remaining) writeAppliedKeys(remaining.map(cloudLoginKey), deps);
-  credentialsChanged(credential.integrationId, { notifyLoginSync: true });
+  credentialsChanged(credential.integrationId);
+  notifyOpenCodeLoginChanged(credential.integrationId);
   probeInventoryInBackground(deps, credential.integrationId);
   return { ok: true };
 }
@@ -365,7 +349,8 @@ export async function connectOpenCodeCloudLogin(
     const next = [...synced.filter((entry) => cloudLoginKey(entry) !== key), login];
     if (writeSyncedCloudLogins(deps, next)) writeAppliedKeys(next.map(cloudLoginKey), deps);
   }
-  credentialsChanged(providerId, { notifyLoginSync: true });
+  credentialsChanged(providerId);
+  notifyOpenCodeLoginChanged(providerId);
   probeInventoryInBackground(deps, providerId);
   const created = readOpenCodeCredentials().find((credential) => credentialCloudKey(credential) === key);
   return { ok: true, ...(created ? { accountId: created.id } : {}) };

@@ -39,14 +39,8 @@ import {
   type ProviderLoginProvider,
   type ProviderLoginStatus,
 } from "../../../shared/types/providerLogins";
-import { appliedEntryUnchanged, hasAppliedTargets, removeApplied } from "./providerLoginApply";
+import { appliedEntryUnchanged } from "./providerLoginApply";
 import { PROVIDER_LOGIN_VAULT_KIND } from "./providerLoginPayload";
-import {
-  antigravityKeyringItemExists,
-  invalidateAntigravityAuthCache,
-  peekAntigravityKeyringCreatedAtMs,
-  peekAntigravityKeyringPresent,
-} from "../ai/antigravityAuth";
 import { onProviderLoginChanged } from "../ai/providerLoginChanged";
 import { withTimeout } from "../shared/withTimeout";
 import { createAccess } from "./providerLoginAccess";
@@ -197,65 +191,8 @@ export function createProviderLoginSync(deps: ProviderLoginSyncDeps) {
     chooseComputers: whereActions.chooseComputers,
     signOutEverywhere: whereActions.signOutEverywhere,
     allowKeychain: allow.allowKeychain,
-    /**
-     * The Google address of the Antigravity sign-in the person last copied
-     * from this computer's keyring into the account, and when (the Allow's
-     * time). From the marks file and the vault's row only: no keyring read,
-     * no process, none of `status()`'s work. Null on a cloud computer, with
-     * the account off, or when that copy left the account or names no address.
-     */
-    antigravityAllowedAccount(): { email: string; allowedAt: number } | null {
-      if (deps.staticOff || deps.cloudComputer) return null;
-      const accountUserId = deps.accountUserId();
-      const vault = deps.vault();
-      if (!accountUserId || !vault) return null;
-      const allowed = s.loadState(accountUserId).keychain?.antigravity;
-      if (!allowed?.key || !Number.isFinite(allowed.allowedAt)) return null;
-      if (peekAntigravityKeyringPresent() === false) return null;
-      const createdAtMs = peekAntigravityKeyringCreatedAtMs();
-      if (createdAtMs !== null && createdAtMs > allowed.allowedAt + 5_000) return null;
-      const row = vault.list(ACCOUNT_SCOPE_ALL).find((candidate) =>
-        candidate.kind === PROVIDER_LOGIN_VAULT_KIND && candidate.key === allowed.key && !candidate.deleted);
-      if (!row) return null;
-      const email = row.account?.email?.trim() || (row.readable ? s.metaFor(vault, row)?.account?.email?.trim() : null) || null;
-      return email ? { email, allowedAt: allowed.allowedAt } : null;
-    },
-    /**
-     * Called after an interactive sign-in on this computer completes (for
-     * example Settings › Switch account). Drops stale OS-keyring Allow metadata
-     * and any unchanged applied file that a fresh OS-keyring sign-in now shadows.
-     */
-    async onLocalSignIn(provider: ProviderLoginProvider): Promise<void> {
-      const accountUserId = deps.staticOff ? null : deps.accountUserId();
-      if (!accountUserId || deps.cloudComputer) return;
-      while (s.inFlight) await s.inFlight.catch(() => undefined);
-      const state = s.loadState(accountUserId);
-      if (provider === "antigravity" && state.keychain?.antigravity) {
-        delete state.keychain.antigravity;
-        s.saveState(state);
-      }
-      if (provider === "antigravity") {
-        invalidateAntigravityAuthCache();
-        const keyringNow = await antigravityKeyringItemExists(s.ctx.env, s.platform).catch(() => false);
-        if (keyringNow) {
-          const applied = await apply.loadApplied(accountUserId);
-          const have = applied.applied.antigravity;
-          if (have && hasAppliedTargets(have) && appliedEntryUnchanged(have)) {
-            await removeApplied(have).catch((error: unknown) => {
-              deps.logger.warn("provider_login.remove_failed", {
-                provider: "antigravity",
-                place: "antigravity",
-                code: (error as NodeJS.ErrnoException)?.code ?? null,
-              });
-            });
-            delete applied.applied.antigravity;
-            localStates.get("antigravity")?.delete("applied:antigravity");
-            s.appliedLoginHashes = new Set(Object.values(applied.applied).flatMap((entry) => entry.loginHashes ?? []));
-            where.parts.saveApplied(applied);
-          }
-        }
-      }
-    },
+    antigravityAllowedAccount: allow.antigravityAllowedAccount,
+    onLocalSignIn: allow.onLocalSignIn,
     pass,
     status,
     /**

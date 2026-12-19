@@ -174,7 +174,7 @@ export function createProviderSignInCheck(deps: ProviderSignInCheckDeps) {
     // did not see (a terminal). Either way the login may have changed: drop
     // every cached answer about it, an old chat's verdict included, before
     // asking again. The model lists stay until the answer says it changed.
-    if (provider) noteProviderLoginChanged(provider, { refreshModels: false });
+    if (provider) noteProviderLoginChanged(provider, { refreshModels: false, restart: false });
     let verdict: SignInVerdict;
     let limitTimer: ReturnType<typeof setTimeout> | null = null;
     try {
@@ -200,7 +200,7 @@ export function createProviderSignInCheck(deps: ProviderSignInCheckDeps) {
     // so both already hold the new answer.
     if (verdict.state === "signed-in" && !signedInBefore) {
       if (provider !== "pi" && provider !== "opencode") noteProviderModelsChanged(provider);
-      restartProviderRuntimesWhenIdle(provider);
+      restartProviderRuntimesWhenIdle(provider, provider === "claude" || provider === "codex" ? { instanceIds: [provider] } : undefined);
     }
     // Droid keeps its model list on disk; a login found dead drops it too.
     if (provider === "droid" && verdict.state === "signed-out" && signedInBefore) {

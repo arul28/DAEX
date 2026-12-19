@@ -25,7 +25,6 @@ import {
 } from "../account/rotatingCredentialOwner";
 import { noteProviderLoginChanged } from "../ai/providerLoginChanged";
 import { appliedEntryState, hasAppliedTargets, writeBackSignIn, type AppliedEntry } from "./providerLoginApply";
-import { restartProviderRuntimesWhenIdle } from "./providerLoginHooks";
 import {
   PROVIDER_LOGIN_VAULT_KIND,
   isOriginOf,
@@ -70,12 +69,19 @@ export function createTakeover(s: SyncShared) {
    */
   const armed = new Map<string, { place: string; provider: ProviderLoginProvider; timer: ReturnType<typeof setTimeout> }>();
 
+  /** True while an applied entry's written files/store are still intact on disk (or unreadable right now). */
+  function isAppliedIntact(entry: AppliedEntry): boolean {
+    if (!hasAppliedTargets(entry)) return true;
+    const diskState = appliedEntryState(entry);
+    return diskState === "present" || diskState === "unreadable";
+  }
+
   /** The applied copy of this provider that renews elsewhere and has less than 60 s left, if any. */
   function expiringCopy(provider: string): { place: string; entry: AppliedEntry } | null {
     for (const [place, entry] of Object.entries(s.appliedCache?.applied ?? {})) {
       if (entry.provider !== provider || !entry.accessOnly || entry.expiresAt == null) continue;
       if (entry.expiresAt - now() >= SHORT_WAIT_LEFT_MS) continue;
-      if (hasAppliedTargets(entry) && appliedEntryState(entry) === "changed") continue;
+      if (!isAppliedIntact(entry)) continue;
       return { place, entry };
     }
     return null;
@@ -143,10 +149,17 @@ export function createTakeover(s: SyncShared) {
     deps.logger.info("provider_login.takeover_disarmed", { provider: entry.provider, reason });
   }
 
-  /** The copy applied at `place` is still `key`'s access-only copy, with less than 60 s left. */
+  /** The copy applied at `place` is still `key`'s access-only copy on disk, with less than 60 s left. */
   function stillExpiring(place: string, key: string): boolean {
     const entry = s.appliedCache?.applied[place];
-    return Boolean(entry && entry.source === key && entry.accessOnly && entry.expiresAt != null && entry.expiresAt - now() < SHORT_WAIT_LEFT_MS);
+    return Boolean(
+      entry
+      && entry.source === key
+      && entry.accessOnly
+      && entry.expiresAt != null
+      && entry.expiresAt - now() < SHORT_WAIT_LEFT_MS
+      && isAppliedIntact(entry),
+    );
   }
 
   /** After each apply: an armed takeover whose copy changed (a new copy, a sign-out, switched off) goes. */
@@ -321,7 +334,6 @@ export function createTakeover(s: SyncShared) {
     bundleMemos.delete(candidate.bundleId);
     deps.logger.info("provider_login.written_back", { provider, slot: memo.slot, renewedByCloud: payload.renewedBy.cloud === true });
     noteProviderLoginChanged(provider);
-    restartProviderRuntimesWhenIdle(provider);
     return true;
   }
 

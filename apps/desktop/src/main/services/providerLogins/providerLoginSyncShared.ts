@@ -10,6 +10,7 @@
  */
 
 import type { ProviderOwnSignOut } from "../ai/providerOwnSignOut";
+import { peekAntigravityKeyringPresent } from "../ai/antigravityAuth";
 import os from "node:os";
 
 import { ACCOUNT_SCOPE_ALL } from "../../../shared/accountSettingsScope";
@@ -40,7 +41,7 @@ import { WHERE_AS_BEFORE_KEY, whereAllowsMachine, type WhereScope } from "../../
 import type { CodexAccountJobs, CodexAccountStore } from "./providerLoginCodexAccounts";
 import { carryRow, type CarryBundle, type CarryContext, type ParsedLogin } from "./providerLoginCarry";
 import type { ProviderLoginRenewer } from "./providerLoginRenew";
-import type { AppliedEntry, AppliedStateFile } from "./providerLoginApply";
+import { writeAppliedState, type AppliedEntry, type AppliedStateFile } from "./providerLoginApply";
 import {
   PROVIDER_LOGIN_VAULT_KIND,
   isOriginOf,
@@ -716,6 +717,10 @@ export type SyncShared = {
   setLocal(provider: ProviderLoginProvider, slotId: string, state: ProviderLoginLocalState, key: string | null): void;
   loadState(accountUserId: string): ProviderLoginStateFile;
   saveState(state: ProviderLoginStateFile): void;
+  /** Wait for any pass currently in flight before mutating shared state/applied files. */
+  drainInFlight(): Promise<void>;
+  /** Persist `applied.json` and refresh `appliedLoginHashes` in lockstep. */
+  saveApplied(state: AppliedStateFile): void;
   metaFor(vault: ProviderLoginVault, row: VaultRow): LoginMeta;
   signInsFromVault(vault: ProviderLoginVault | null, origin12: string | null, setting: CloudSetting, deviceId?: string | null, withOffHere?: boolean): ProviderLoginSignIn[];
   originOf(row: VaultRow, origin12: string | null): ProviderLoginOrigin;
@@ -922,6 +927,18 @@ export function createSyncShared(deps: ProviderLoginSyncDeps): SyncShared {
       return s.stateCache;
     },
     saveState,
+    async drainInFlight(): Promise<void> {
+      let active: Promise<void> | null;
+      while ((active = s.inFlight) != null) await active.catch(() => undefined);
+    },
+    saveApplied(state: AppliedStateFile) {
+      s.appliedLoginHashes = new Set(Object.values(state.applied).flatMap((entry) => entry.loginHashes ?? []));
+      try {
+        writeAppliedState(deps.adeDir, state);
+      } catch (error) {
+        deps.logger.warn("provider_login.applied_write_failed", { code: (error as NodeJS.ErrnoException)?.code ?? null });
+      }
+    },
     metaFor,
     signInsFromVault,
     originOf,
@@ -932,13 +949,17 @@ export function createSyncShared(deps: ProviderLoginSyncDeps): SyncShared {
       // computers so sign-out, account switch, or token refresh takes effect.
       if (provider !== "antigravity" || deps.cloudComputer || !deps.signOutOfOwnLogin) return true;
       try {
-        await deps.signOutOfOwnLogin("antigravity");
-        const accountUserId = deps.accountUserId();
-        if (accountUserId) {
-          const state = s.loadState(accountUserId);
-          if (state.keychain?.antigravity) {
-            delete state.keychain.antigravity;
-            saveState(state);
+        const removed = await deps.signOutOfOwnLogin("antigravity");
+        // Only drop the Allow record once removal or absence is confirmed; keep
+        // it when the keyring probe was inconclusive (timeout/error) so leaveKeyring retries.
+        if (removed != null || peekAntigravityKeyringPresent() === false) {
+          const accountUserId = deps.accountUserId();
+          if (accountUserId) {
+            const state = s.loadState(accountUserId);
+            if (state.keychain?.antigravity) {
+              delete state.keychain.antigravity;
+              saveState(state);
+            }
           }
         }
         return true;
@@ -953,4 +974,50 @@ export function createSyncShared(deps: ProviderLoginSyncDeps): SyncShared {
     },
   };
   return s;
+}
+
+/**
+ * True when an applied file entry on an own computer is shadowed by an active
+ * OS-keyring login (e.g. Kimi switched to keyring, or Antigravity with another
+ * allowed keyring account taking precedence over the token file).
+ */
+export function isAppliedShadowedByOsStore(
+  entry: AppliedEntry,
+  state: ProviderLoginStateFile,
+  ctx: CarryContext,
+): boolean {
+  if (ctx.cloudComputer || !carryRow(entry.provider).osStore?.(ctx)) return false;
+  if (entry.provider !== "antigravity") return true;
+  return Boolean(state.keychain?.antigravity?.key && state.keychain.antigravity.key !== entry.source);
+}
+
+/**
+ * Clear stale `localStates` and `bundleMemos` entries for one provider place
+ * after an applied or local login is removed or superseded.
+ * With `source`, touches only `"from_account"` slots matching that source.
+ * With `resetToSignedOut`, resets matched slots to `"not_signed_in"` so an
+ * apply in the same pass sees the slot is free immediately.
+ */
+export function clearLocalSlotsForPlace(
+  s: SyncShared,
+  provider: ProviderLoginProvider,
+  place: string,
+  options?: { source?: string | null; resetToSignedOut?: boolean },
+): void {
+  const slots = s.localStates.get(provider);
+  if (slots) {
+    slots.delete(`applied:${place}`);
+    const piSlot = provider === "pi" && place.startsWith("pi:") ? place.slice("pi:".length) : null;
+    for (const [slotId, local] of [...slots.entries()]) {
+      if (piSlot && slotId.includes(":") && !slotId.endsWith(`:${piSlot}`)) continue;
+      if (options?.source != null && (local.state !== "from_account" || (local.key != null && local.key !== options.source))) {
+        continue;
+      }
+      if (options?.resetToSignedOut) slots.set(slotId, { state: "not_signed_in", key: null });
+      else slots.delete(slotId);
+    }
+  }
+  for (const bundleId of [...s.bundleMemos.keys()]) {
+    if (bundleId.startsWith(`${provider}/`)) s.bundleMemos.delete(bundleId);
+  }
 }

@@ -27,7 +27,7 @@ import {
   removeWholeLogin,
 } from "./providerLoginApply";
 import { carryRow, type CarryContext, type ParsedLogin } from "./providerLoginCarry";
-import { notifyProviderLoginsChanged, restartProviderRuntimesWhenIdle } from "./providerLoginHooks";
+import { notifyProviderLoginsChanged } from "./providerLoginHooks";
 import {
   PROVIDER_LOGIN_VAULT_KIND,
   buildProviderLoginPayload,
@@ -323,8 +323,7 @@ export function createCodexAccounts(s: SyncShared) {
     if (JSON.stringify(state) !== before && !signedOut()) s.saveState(state);
     if (!changed.length) return;
     accounts.changed?.();
-    noteProviderLoginChanged("codex");
-    restartProviderRuntimesWhenIdle("codex", { instanceIds: changed });
+    noteProviderLoginChanged("codex", { restart: { instanceIds: changed } });
     notifyProviderLoginsChanged();
   }
 
@@ -374,8 +373,12 @@ export function createCodexAccounts(s: SyncShared) {
   function baseIdentity(vault: ProviderLoginVault, rows: Map<string, VaultRow>, state: ProviderLoginStateFile, machine: ProviderLoginMachine): string | null | "unsure" {
     const origin12 = originId(machine.machineKey);
     const appliedCodex = s.appliedCache?.applied.codex;
-    const appliedState = appliedCodex && hasAppliedTargets(appliedCodex) ? appliedEntryState(appliedCodex) : null;
-    const source = (appliedState === "present" || appliedState === "unreadable" ? appliedCodex!.source : undefined)
+    let appliedSource: string | undefined;
+    if (appliedCodex && hasAppliedTargets(appliedCodex)) {
+      const appliedState = appliedEntryState(appliedCodex);
+      if (appliedState === "present" || appliedState === "unreadable") appliedSource = appliedCodex.source;
+    }
+    const source = appliedSource
       ?? Object.keys(state.pushed).find((key) => {
         const parsed = parseProviderLoginKey(key);
         return parsed?.provider === "codex" && isOriginOf(parsed.origin12, origin12);
@@ -421,7 +424,6 @@ export function createCodexAccounts(s: SyncShared) {
     }
     if (!removed) return;
     noteProviderLoginChanged("codex");
-    restartProviderRuntimesWhenIdle("codex");
   }
 
   /** Copies here that are about to end, of one account or (a terminal names none) of any. */

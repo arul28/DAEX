@@ -26,19 +26,18 @@ import {
   hasAppliedTargets,
   readBackLoginHashes,
   removeWholeLogin,
-  writeAppliedState,
   type AppliedStateFile,
 } from "./providerLoginApply";
-import { carryRow } from "./providerLoginCarry";
 import type { ParsedLogin } from "./providerLoginCarry";
 import { keyringLogin } from "./providerLoginAllow";
 import { antigravityKeychainAccount, decodeKeychainSecret, isKeyringPlatform, readKeychainSecret, type AntigravityKeychainSlot } from "./providerLoginKeychain";
 import { REWRITE_MS } from "./providerLoginCodexAccounts";
-import { notifyProviderLoginsChanged, restartProviderRuntimesWhenIdle } from "./providerLoginHooks";
+import { notifyProviderLoginsChanged } from "./providerLoginHooks";
 import { PROVIDER_LOGIN_VAULT_KIND, parseProviderLoginKey, providerLoginKey, shortHash, spareOriginIds, type ProviderLoginMachine } from "./providerLoginPayload";
 import type { OffHereMark, ProviderLoginStateFile } from "./providerLoginState";
 import {
   accountHash,
+  isAppliedShadowedByOsStore,
   isOffHere,
   type LeaveHereArgs,
   type LoginMemo,
@@ -292,21 +291,24 @@ export function createWhere(s: SyncShared) {
     const applied = s.appliedCache;
     if (applied) {
       const place = cloudChoiceKey(provider, memo.slot);
+      const isLiveAllowed = (candidate: string | undefined): boolean => {
+        const candidateRow = candidate ? rows.get(candidate) : undefined;
+        return Boolean(candidateRow && !candidateRow.deleted && !candidateRow.withheld);
+      };
       const active = applied.applied[place];
       const chosen = applied.chosen?.[place];
-      if (active && active.source !== memo.key && !isOffHere(rows.get(active.source))) {
+      if (active && active.source !== memo.key && isLiveAllowed(active.source)) {
         applied.chosen = { ...(applied.chosen ?? {}), [place]: active.source };
         if (applied.declined?.[place] != null) delete applied.declined[place];
-      } else if (chosen && chosen !== memo.key && !isOffHere(rows.get(chosen))) {
+      } else if (chosen && chosen !== memo.key && isLiveAllowed(chosen)) {
         if (applied.declined?.[place] != null) delete applied.declined[place];
       } else {
         applied.declined = { ...(applied.declined ?? {}), [place]: now() };
       }
-      saveApplied(applied);
+      s.saveApplied(applied);
     }
     deps.logger.info("provider_login.removed", { provider, slot: memo.slot, reason: own?.deleted ? "signed_out_everywhere" : "turned_off_here" });
     noteProviderLoginChanged(provider);
-    restartProviderRuntimesWhenIdle(provider);
     notifyProviderLoginsChanged();
     return "left";
   }
@@ -340,16 +342,7 @@ export function createWhere(s: SyncShared) {
     delete state.keychain!.antigravity;
     delete state.pushed[key];
     noteProviderLoginChanged("antigravity");
-    restartProviderRuntimesWhenIdle("antigravity");
     notifyProviderLoginsChanged();
-  }
-
-  function saveApplied(state: AppliedStateFile): void {
-    try {
-      writeAppliedState(deps.adeDir, state);
-    } catch (error) {
-      deps.logger.warn("provider_login.applied_write_failed", { code: (error as NodeJS.ErrnoException)?.code ?? null });
-    }
   }
 
   // ── between capture and apply ────────────────────────────────────────
@@ -403,7 +396,7 @@ export function createWhere(s: SyncShared) {
     const parsed = parseProviderLoginKey(key);
     if (parsed) {
       applied.chosen = { ...(applied.chosen ?? {}), [cloudChoiceKey(parsed.provider, parsed.slot)]: key };
-      saveApplied(applied);
+      s.saveApplied(applied);
     }
     if (key.startsWith("codex/")) {
       state.codexWanted = [...new Set([...(state.codexWanted ?? []), key])];
@@ -412,17 +405,15 @@ export function createWhere(s: SyncShared) {
 
   /** The vault keys of the logins on this computer now. */
   function presentKeys(state: ProviderLoginStateFile): Set<string> {
-    const allowedAntigravityKey = state.keychain?.antigravity?.key ?? null;
     const appliedPresent = Object.values(s.appliedCache?.applied ?? {})
       .filter((entry) => {
         if (!hasAppliedTargets(entry)) return false;
         const diskState = appliedEntryState(entry);
-        if (diskState !== "present" && diskState !== "unreadable") return false;
-        if (!deps.cloudComputer && carryRow(entry.provider).osStore?.(ctx)) {
-          if (entry.provider !== "antigravity") return false;
-          if (allowedAntigravityKey && allowedAntigravityKey !== entry.source) return false;
-        }
-        return true;
+        const recognizedFromAccount = diskState === "changed"
+          && [...(s.localStates.get(entry.provider)?.values() ?? [])].some((local) =>
+            local.state === "from_account" && local.key === entry.source);
+        if (diskState !== "present" && diskState !== "unreadable" && !recognizedFromAccount) return false;
+        return !isAppliedShadowedByOsStore(entry, state, ctx);
       })
       .map((entry) => entry.source);
     return new Set([
@@ -455,7 +446,7 @@ export function createWhere(s: SyncShared) {
   return {
     jobs: { matchCloudSwitch, whereForPush, newSignInWhere, ownKeyOf, leaveHere, release, noteOffHere, settleWhere, offHereStatus },
     /** For the person's actions (`providerLoginWhereActions.ts`). */
-    parts: { stuck, presentKeys, accountOf, turnOnHere, saveApplied },
+    parts: { stuck, presentKeys, accountOf, turnOnHere },
   };
 }
 

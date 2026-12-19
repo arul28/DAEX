@@ -465,15 +465,36 @@ async function runFlow(flow: Flow): Promise<void> {
 
 /** A new login may be a different account: drop cached verdicts, clear shadowed sync state, and restart idle chats. */
 async function refreshAfterSignIn(method: AntigravityAuthMethod): Promise<void> {
-  try {
-    if (browserMethod(method)) {
+  if (browserMethod(method)) {
+    try {
       const { providerLoginSync } = await import("../providerLogins/providerLoginSync");
-      await providerLoginSync()?.onLocalSignIn("antigravity").catch(() => undefined);
+      const sync = providerLoginSync();
+      if (sync) {
+        await sync.onLocalSignIn("antigravity");
+      } else {
+        // Unpinned Electron-main onboarding path (no brain sync instance here):
+        // remove DAEX's unchanged applied token file if the OS keyring now holds
+        // the fresh sign-in, without touching applied.json (owned by the brain).
+        const { antigravityKeyringItemExists, invalidateAntigravityAuthCache } = await import("./antigravityAuth");
+        invalidateAntigravityAuthCache();
+        if (await antigravityKeyringItemExists()) {
+          const { resolveDefaultAdeHome } = await import("../../../shared/adeDirNames");
+          const { appliedEntryState, hasAppliedTargets, readAppliedState, removeApplied } = await import("../providerLogins/providerLoginApply");
+          const applied = readAppliedState(resolveDefaultAdeHome())?.applied.antigravity;
+          if (applied && hasAppliedTargets(applied) && appliedEntryState(applied) === "present") {
+            await removeApplied(applied);
+          }
+        }
+      }
+    } catch (error) {
+      logger?.warn("antigravity.sign_in_sync_cleanup_failed", {
+        message: error instanceof Error ? error.message : String(error),
+      });
     }
+  }
+  try {
     const { noteProviderLoginChanged } = await import("./providerLoginChanged");
     noteProviderLoginChanged("antigravity");
-    const { restartProviderRuntimesWhenIdle } = await import("../providerLogins/providerLoginHooks");
-    restartProviderRuntimesWhenIdle("antigravity");
   } catch (error) {
     logger?.warn("antigravity.sign_in_cache_refresh_failed", {
       message: error instanceof Error ? error.message : String(error),

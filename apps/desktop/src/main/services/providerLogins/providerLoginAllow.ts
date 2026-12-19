@@ -22,10 +22,9 @@ import type {
   ProviderLoginStatus,
 } from "../../../shared/types/providerLogins";
 import {
-  appliedEntryUnchanged,
+  appliedEntryState,
   hasAppliedTargets,
   removeApplied,
-  writeAppliedState,
 } from "./providerLoginApply";
 import {
   antigravityBundle,
@@ -57,6 +56,7 @@ import {
 import { writeProviderLoginState } from "./providerLoginState";
 import {
   OFF_MESSAGES,
+  clearLocalSlotsForPlace,
   type LoginMemo,
   type ProviderLoginVault,
   type SyncShared,
@@ -77,6 +77,17 @@ const KEYRING_ALLOW_HINT: Record<KeyringPlatform, string> = {
   win32: `Antigravity keeps this sign-in in this computer's Credential Manager. To use it on ${BRAND.CLOUD_NAME}, let ${BRAND.NAME} copy it into your ${BRAND.NAME} account.`,
   linux: `Antigravity keeps this sign-in in this computer's keyring. To use it on ${BRAND.CLOUD_NAME}, let ${BRAND.NAME} copy it into your ${BRAND.NAME} account; the keyring may ask you to unlock it.`,
 };
+
+/** Tolerance when comparing macOS Keychain creation time (`cdat`) to `allowedAt`. */
+const KEYCHAIN_CREATED_SKEW_MS = 5_000;
+
+/** True when the OS keyring item is gone or was recreated after `allowedAt`. */
+function isAntigravityKeychainSuperseded(allowedAt: number, present: boolean | null): boolean {
+  if (present === false) return true;
+  if (present !== true) return false;
+  const createdAtMs = peekAntigravityKeyringCreatedAtMs();
+  return createdAtMs !== null && createdAtMs > allowedAt + KEYCHAIN_CREATED_SKEW_MS;
+}
 
 /** The line once a copy is in the account. Copying again is only needed after a new sign-in here. */
 function keyringCopiedLine(allowedAt: Date): string {
@@ -196,34 +207,49 @@ export function createAllow(s: SyncShared) {
     // The OS keyring takes precedence over Antigravity's token file. Drop any
     // applied file entry that this allowed keyring login now shadows so it
     // cannot remain stale in applied.json and masquerade as an active account.
-    while (s.inFlight) await s.inFlight.catch(() => undefined);
+    await dropShadowedAntigravityApplied(accountUserId);
+    notifyProviderLoginsChanged();
+    return await jobs.status("antigravity");
+  }
+
+  /**
+   * Drop an applied Antigravity file entry shadowed by an OS-keyring login.
+   * Never drops the entry if the file is unreadable or removal fails/keeps it
+   * (e.g. a Windows file lock), so `appliedLoginHashes` keeps protecting
+   * capture from uploading the old shadowed file as a fresh own sign-in.
+   */
+  async function dropShadowedAntigravityApplied(accountUserId: string): Promise<void> {
+    await s.drainInFlight();
+    // Re-check account after awaiting: switching ADE accounts must not load the old one.
+    if (deps.accountUserId() !== accountUserId) return;
     const applied = await jobs.loadApplied(accountUserId);
+    if (deps.accountUserId() !== accountUserId) return;
     const shadowed = applied.applied.antigravity;
-    if (shadowed) {
-      if (hasAppliedTargets(shadowed) && appliedEntryUnchanged(shadowed)) {
-        await removeApplied(shadowed).catch((error: unknown) => {
+    if (!shadowed) return;
+    if (hasAppliedTargets(shadowed)) {
+      const diskState = appliedEntryState(shadowed);
+      if (diskState === "unreadable") return;
+      if (diskState === "present") {
+        try {
+          if ((await removeApplied(shadowed)).kept) {
+            deps.logger.warn("provider_login.remove_failed", { provider: "antigravity", place: "antigravity", code: "EBUSY" });
+            return;
+          }
+        } catch (error: unknown) {
           deps.logger.warn("provider_login.remove_failed", {
             provider: "antigravity",
             place: "antigravity",
             code: (error as NodeJS.ErrnoException)?.code ?? null,
           });
-        });
-      }
-      delete applied.applied.antigravity;
-      s.localStates.get("antigravity")?.delete("applied:antigravity");
-      s.appliedLoginHashes = new Set(Object.values(applied.applied).flatMap((entry) => entry.loginHashes ?? []));
-      try {
-        writeAppliedState(deps.adeDir, applied);
-      } catch (error) {
-        deps.logger.warn("provider_login.applied_write_failed", { code: (error as NodeJS.ErrnoException)?.code ?? null });
+          return;
+        }
       }
     }
-    notifyProviderLoginsChanged();
-    return await jobs.status("antigravity");
+    if (deps.accountUserId() !== accountUserId) return;
+    delete applied.applied.antigravity;
+    clearLocalSlotsForPlace(s, "antigravity", "antigravity", { source: shadowed.source });
+    s.saveApplied(applied);
   }
-
-  /** Tolerance when comparing macOS Keychain creation time (`cdat`) to `allowedAt`. */
-  const KEYCHAIN_CREATED_SKEW_MS = 5_000;
 
   /** The keyring part of a provider's status, on a person's own desktop only, and the key the last Allow wrote while it is in the account. */
   function keychainStatus(
@@ -237,10 +263,15 @@ export function createAllow(s: SyncShared) {
     // Whether the item is there, from the attribute-only check (no secret, no
     // prompt). Unknown starts that check, so the next status read knows.
     const present = peekAntigravityKeyringPresent();
-    if (present === null) void antigravityKeyringItemExists(ctx.env, platform).catch(() => undefined);
-    const createdAtMs = present === true ? peekAntigravityKeyringCreatedAtMs() : null;
-    const superseded = present === false
-      || (allowed != null && createdAtMs !== null && createdAtMs > allowed.allowedAt + KEYCHAIN_CREATED_SKEW_MS);
+    if (present === null) {
+      void antigravityKeyringItemExists(ctx.env, platform).catch((error: unknown) => {
+        deps.logger.warn("provider_login.keyring_probe_failed", {
+          provider: "antigravity",
+          name: error instanceof Error ? error.name : "unknown",
+        });
+      });
+    }
+    const superseded = allowed != null && isAntigravityKeychainSuperseded(allowed.allowedAt, present);
     const stillThere = Boolean(allowed && !superseded && vault?.list(ACCOUNT_SCOPE_ALL).some((row) =>
       row.kind === PROVIDER_LOGIN_VAULT_KIND && row.key === allowed.key && !row.deleted));
     const allowedAt = allowed && stillThere ? new Date(allowed.allowedAt) : null;
@@ -254,6 +285,57 @@ export function createAllow(s: SyncShared) {
       },
       key: allowedAt ? allowed!.key : null,
     };
+  }
+
+  /**
+   * The Google address of the Antigravity sign-in the person last copied from
+   * this computer's keyring into the account, and when (the Allow's time).
+   * From the marks file and the vault's row only: no keyring read, no process.
+   */
+  function antigravityAllowedAccount(): { email: string; allowedAt: number } | null {
+    if (deps.staticOff || deps.cloudComputer) return null;
+    const accountUserId = deps.accountUserId();
+    const vault = deps.vault();
+    if (!accountUserId || !vault) return null;
+    const allowed = loadState(accountUserId).keychain?.antigravity;
+    if (!allowed?.key || !Number.isFinite(allowed.allowedAt)) return null;
+    if (isAntigravityKeychainSuperseded(allowed.allowedAt, peekAntigravityKeyringPresent())) return null;
+    const row = vault.list(ACCOUNT_SCOPE_ALL).find((candidate) =>
+      candidate.kind === PROVIDER_LOGIN_VAULT_KIND && candidate.key === allowed.key && !candidate.deleted);
+    if (!row) return null;
+    const email = row.account?.email?.trim() || (row.readable ? s.metaFor(vault, row)?.account?.email?.trim() : null) || null;
+    return email ? { email, allowedAt: allowed.allowedAt } : null;
+  }
+
+  /**
+   * Called after an interactive sign-in on this computer completes (for
+   * example Settings › Switch account). Drops stale OS-keyring Allow metadata
+   * and any shadowed applied file that a fresh OS-keyring sign-in now replaces.
+   */
+  async function onLocalSignIn(provider: ProviderLoginProvider): Promise<void> {
+    if (provider !== "antigravity" || deps.staticOff || deps.cloudComputer) return;
+    const accountUserId = deps.accountUserId();
+    if (!accountUserId) return;
+    await s.drainInFlight();
+    if (deps.accountUserId() !== accountUserId) return;
+    const state = loadState(accountUserId);
+    if (state.keychain?.antigravity) {
+      delete state.keychain.antigravity;
+      s.saveState(state);
+    }
+    invalidateAntigravityAuthCache();
+    let keyringNow = false;
+    try {
+      keyringNow = await antigravityKeyringItemExists(ctx.env, platform);
+    } catch (error: unknown) {
+      deps.logger.warn("provider_login.keyring_probe_failed", {
+        provider: "antigravity",
+        name: error instanceof Error ? error.name : "unknown",
+      });
+      return;
+    }
+    if (deps.accountUserId() !== accountUserId) return;
+    if (keyringNow) await dropShadowedAntigravityApplied(accountUserId);
   }
 
   /**
@@ -289,5 +371,5 @@ export function createAllow(s: SyncShared) {
     };
   }
 
-  return { allowKeychain, keychainStatus, ghCliStatus };
+  return { allowKeychain, keychainStatus, antigravityAllowedAccount, onLocalSignIn, ghCliStatus };
 }

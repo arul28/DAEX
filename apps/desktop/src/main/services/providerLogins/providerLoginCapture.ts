@@ -382,8 +382,12 @@ export function createCapture(s: SyncShared) {
       ...(takeover ? { takeover: true } : {}),
     });
     if (takeover) jobs.noteOwnedCopy(takeover.place, memo, payload.expiresAt);
-    else if (!deps.cloudComputer && previous && !ofSameSignIn(previous, memo, state)) {
-      restartProviderRuntimesWhenIdle(provider, provider === "codex" ? { instanceIds: ["codex"] } : undefined);
+    else if (!deps.cloudComputer) {
+      const appliedAtPlace = s.appliedCache?.applied[cloudChoiceKey(provider, memo.slot)];
+      const replacedApplied = Boolean(appliedAtPlace && appliedAtPlace.source !== memo.key);
+      if ((previous && !ofSameSignIn(previous, memo, state)) || replacedApplied) {
+        restartProviderRuntimesWhenIdle(provider, provider === "codex" ? { instanceIds: ["codex"] } : undefined);
+      }
     }
     return "captured";
   }

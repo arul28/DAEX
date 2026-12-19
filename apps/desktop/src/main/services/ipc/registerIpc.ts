@@ -230,7 +230,7 @@ import { isUsageSnapshot, type AccountLiveQuotaFetcher, type AccountRollupFetche
 import { getMachineProviderLoginRunner } from "../providerAccounts/machineProviderLoginRunner";
 import { refreshProviderAccounts } from "../providerAccounts/refreshProviderAccounts";
 import { removeProviderAccount, signOutProviderAccount } from "../providerAccounts/signOutProviderAccount";
-import { installSharedSignOut, restartProviderRuntimesWhenIdle } from "../providerLogins/providerLoginHooks";
+import { installSharedSignOut } from "../providerLogins/providerLoginHooks";
 import { bootedUsageScopeRoot } from "../usage/bootedUsageScope";
 import { readGithubContributionCalendar } from "../usage/githubActivityStats";
 import {
@@ -6714,10 +6714,7 @@ export function registerIpc({
     async (_event, arg: { providerId: string; method?: PiLoginMethod }): Promise<PiLoginResult> => {
       const result = await startPiLogin(arg);
       // The one "login changed" path; the action-path twin does the same.
-      if (result.ok) {
-        noteProviderLoginChanged("pi");
-        restartProviderRuntimesWhenIdle("pi");
-      }
+      if (result.ok) noteProviderLoginChanged("pi");
       return result;
     },
   );
@@ -6753,7 +6750,6 @@ export function registerIpc({
     const result = await loginCursorSdk();
     if (result.ok) {
       noteProviderLoginChanged("cursor");
-      restartProviderRuntimesWhenIdle("cursor");
       try {
         ctx.aiIntegrationService?.invalidateProviderReadinessCaches();
       } catch (error) {
@@ -6768,10 +6764,7 @@ export function registerIpc({
   handle(IPC.aiCursorAuthLogout, async (): Promise<{ ok: boolean; error?: string }> => {
     const ctx = getCtx();
     const result = await logoutCursorSdk();
-    if (result.ok) {
-      noteProviderLoginChanged("cursor");
-      restartProviderRuntimesWhenIdle("cursor");
-    }
+    if (result.ok) noteProviderLoginChanged("cursor");
     try {
       ctx.aiIntegrationService?.invalidateProviderReadinessCaches();
     } catch (error) {
