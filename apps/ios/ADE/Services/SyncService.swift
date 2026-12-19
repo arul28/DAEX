@@ -2597,7 +2597,7 @@ func syncDecodeHotPayload(
     guard let wire = try? decoder.decode(SyncChangesetBatchWirePayload.self, from: data) else { return nil }
     return .changesetBatch(
       batch: wire.toPayload(fallbackRequestId: requestId),
-      serverDbSiteId: syncNonEmpty(wire.serverDbSiteId)?.lowercased()
+      serverDbSiteId: nonEmptyTrimmed(wire.serverDbSiteId)?.lowercased()
     )
   case "roster_snapshot":
     guard let snapshot = try? decoder.decode(RemoteRosterSnapshotPayload.self, from: data) else { return nil }
