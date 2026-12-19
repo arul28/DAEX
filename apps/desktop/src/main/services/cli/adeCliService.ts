@@ -22,9 +22,12 @@ import {
   electronCliLaunchSpec,
   installWindowsCliLauncher,
   resolveWindowsCliLauncherSource,
+  type WindowsCliLaunchSpec,
+  type WindowsCliLauncherInstallReasonCode,
 } from "./windowsCliLauncher";
 import { BRAND } from "../../../shared/brand";
-import { resolveDefaultAdeHome } from "../../../shared/adeDirNames";
+import { isRealDirectory, resolveDefaultAdeHome } from "../../../shared/adeDirNames";
+import { captureProblem } from "../../../shared/sentry/capture";
 import {
   resolveActiveSkillsLayerRoot,
   resolveLayersRootDir,
@@ -184,9 +187,28 @@ function resolveBundledAgentSkillsRoot(args: CreateAdeCliServiceArgs): string | 
   return null;
 }
 
-function normalizePackageChannel(value: unknown): "alpha" | null {
+type CliPackageChannel = "alpha" | "beta";
+
+function normalizePackageChannel(value: unknown): CliPackageChannel | null {
   const normalized = typeof value === "string" ? value.trim().toLowerCase() : "";
-  return normalized === "alpha" ? normalized : null;
+  return normalized === "alpha" || normalized === "beta" ? normalized : null;
+}
+
+function readBundledCliChannel(resourcesPath: string | null | undefined): CliPackageChannel | null {
+  if (!resourcesPath) return null;
+  try {
+    return normalizePackageChannel(fs.readFileSync(path.join(resourcesPath, "ade-cli", "channel"), "utf8"));
+  } catch {
+    return null;
+  }
+}
+
+function resolveCliPackageChannel(args: CreateAdeCliServiceArgs): CliPackageChannel | null {
+  const env = args.env ?? process.env;
+  const fromEnv = normalizePackageChannel(env.ADE_PACKAGE_CHANNEL);
+  if (fromEnv) return fromEnv;
+  if (args.isPackaged) return readBundledCliChannel(args.resourcesPath);
+  return null;
 }
 
 function sanitizeCommandName(value: unknown): string | null {
@@ -198,7 +220,7 @@ function resolveCommandName(args: CreateAdeCliServiceArgs): string {
   const env = args.env ?? process.env;
   const explicit = sanitizeCommandName(env.ADE_CLI_INSTALL_NAME);
   if (explicit) return explicit;
-  const channel = normalizePackageChannel(env.ADE_PACKAGE_CHANNEL);
+  const channel = resolveCliPackageChannel(args);
   if (args.isPackaged && channel) return `ade-${channel}`;
   return args.isPackaged ? "ade" : "ade-dev";
 }
@@ -687,6 +709,166 @@ function statusMessage(args: {
 /** Why ADE_CLI_PATH stays `ade.cmd` is logged once per process, not per project. */
 let windowsLauncherFallbackLogged = false;
 
+function resolveWindowsChannelAdeHome(channel: CliPackageChannel | null, userHome: string): string {
+  if (channel === "beta") {
+    const daexBeta = path.join(userHome, ".daex-beta");
+    if (isRealDirectory(daexBeta)) return daexBeta;
+    return path.join(userHome, ".ade-beta");
+  }
+  return resolveDefaultAdeHome(channel, userHome);
+}
+
+/**
+ * The launch spec for the Terminal `daex.exe` / `ade.exe` launcher on Windows
+ * (`%LOCALAPPDATA%\ADE\bin`). Mirrors `ade-cli-windows-wrapper.cmd` so typing
+ * `daex` in PowerShell or cmd skips cmd.exe while preserving channel identity,
+ * default home, NODE_PATH, Node compile cache, bundled skills, and ADE_CLI_NODE.
+ */
+function buildTerminalWindowsCliLaunchSpec(
+  args: CreateAdeCliServiceArgs,
+  resolved: ResolvedCliPaths,
+  env: NodeJS.ProcessEnv,
+  channel: CliPackageChannel | null,
+): WindowsCliLaunchSpec | null {
+  if (process.platform !== "win32" || resolved.source !== "packaged" || !resolved.cliJsPath || !args.resourcesPath) {
+    return null;
+  }
+  const resourcesPath = path.resolve(args.resourcesPath);
+  const userHome = homeDir(env);
+  const channelHome = resolveWindowsChannelAdeHome(channel, userHome);
+  const cacheHome = env.DAEX_HOME?.trim() || env.ADE_HOME?.trim() || channelHome;
+  const extraIfNone: Array<{ guards: string[]; name: string; value: string }> = [];
+  if (channel === "beta" || channel === "alpha") {
+    const desktopAppName = channel === "beta" ? "ADE Beta" : "ADE Alpha";
+    extraIfNone.push(
+      { guards: ["DAEX_PACKAGE_CHANNEL", "ADE_PACKAGE_CHANNEL"], name: "ADE_PACKAGE_CHANNEL", value: channel },
+      { guards: ["DAEX_DESKTOP_APP_NAME", "ADE_DESKTOP_APP_NAME"], name: "ADE_DESKTOP_APP_NAME", value: desktopAppName },
+    );
+  }
+  const packagedSkillsDir = path.join(resourcesPath, "agent-skills");
+  if (pathExistsDirectory(packagedSkillsDir)) {
+    extraIfNone.push({
+      guards: ["ADE_AGENT_SKILLS_DIRS"],
+      name: "ADE_AGENT_SKILLS_DIRS",
+      value: packagedSkillsDir,
+    });
+  }
+  return electronCliLaunchSpec({
+    execPath: args.appExecutablePath,
+    entryPath: resolved.cliJsPath,
+    nodeModulePaths: [
+      path.join(resourcesPath, "app.asar.unpacked", "node_modules"),
+      path.join(resourcesPath, "app.asar", "node_modules"),
+    ],
+    brainDefaults: channel === "beta" || channel === "alpha" ? [["ADE_HOME", channelHome]] : [],
+    adeHome: cacheHome,
+    extraIfNone,
+  });
+}
+
+function isForeignWindowsCmdShim(cmdPath: string): boolean {
+  try {
+    const stat = fs.statSync(cmdPath);
+    if (!stat.isFile()) return false;
+    if (stat.size > 64 * 1024) return true;
+    const text = fs.readFileSync(cmdPath, "utf8");
+    return !/ade(?:-[a-z0-9]+)?\.cmd|ade-cli[\\/]bin[\\/]|ADE_APPIMAGE_CLI/i.test(text);
+  } catch {
+    return false;
+  }
+}
+
+type TerminalLauncherInstallOutcome = {
+  installedExePaths: string[];
+  fallbackReason: string | null;
+};
+
+/**
+ * Install `<command>.exe` + `<command>.launch` (and the `daex` twin) beside
+ * `.cmd` in the Terminal bin directory. Any failure leaves the `.cmd` wrappers
+ * working, logs why, and reports unexpected silent fallbacks to Sentry.
+ */
+function installTerminalWindowsCliLaunchers(input: {
+  args: CreateAdeCliServiceArgs;
+  resolved: ResolvedCliPaths;
+  env: NodeJS.ProcessEnv;
+  channel: CliPackageChannel | null;
+  commandName: string;
+  aliasCommandName: string | null;
+  targetDir: string;
+  fallbackTargetPath: string;
+}): TerminalLauncherInstallOutcome {
+  if (process.platform !== "win32" || input.resolved.source !== "packaged") {
+    return { installedExePaths: [], fallbackReason: null };
+  }
+  const spec = buildTerminalWindowsCliLaunchSpec(input.args, input.resolved, input.env, input.channel);
+  if (!spec) {
+    return { installedExePaths: [], fallbackReason: null };
+  }
+  const launcherSource = resolveWindowsCliLauncherSource({
+    resourcesPath: input.args.resourcesPath,
+    includeStandaloneFallback: false,
+  });
+  const names: string[] = [input.commandName];
+  if (input.aliasCommandName) {
+    const aliasCmdPath = path.join(input.targetDir, `${input.aliasCommandName}.cmd`);
+    if (!isForeignWindowsCmdShim(aliasCmdPath)) {
+      names.push(input.aliasCommandName);
+    }
+  }
+  const installedExePaths: string[] = [];
+  let firstFailure: { name: string; reason: string; reasonCode: WindowsCliLauncherInstallReasonCode } | null = null;
+  const sentryFailuresByCode = new Map<WindowsCliLauncherInstallReasonCode, { commands: string[]; reason: string }>();
+  for (const name of names) {
+    const installed = installWindowsCliLauncher({
+      launcherSource,
+      dir: input.targetDir,
+      spec,
+      name,
+      preserveForeign: true,
+    });
+    if (installed.exePath) {
+      installedExePaths.push(installed.exePath);
+      continue;
+    }
+    firstFailure ??= { name, reason: installed.reason, reasonCode: installed.reasonCode };
+    input.args.logger.warn("ade_cli.terminal_windows_launcher_fallback", {
+      command: name,
+      reason: installed.reason,
+      reasonCode: installed.reasonCode,
+      targetDir: input.targetDir,
+      fallback: input.fallbackTargetPath,
+    });
+    if (installed.reasonCode !== "foreign_file") {
+      const existing = sentryFailuresByCode.get(installed.reasonCode);
+      if (existing) existing.commands.push(name);
+      else sentryFailuresByCode.set(installed.reasonCode, { commands: [name], reason: installed.reason });
+    }
+    if (installed.reasonCode === "launcher_missing" || installed.reasonCode === "invalid_spec") {
+      break;
+    }
+  }
+  for (const [reasonCode, detail] of sentryFailuresByCode) {
+    captureProblem("ade_cli.terminal_windows_launcher_fallback", {
+      level: "warning",
+      fingerprint: ["ade_cli", "terminal_windows_launcher_fallback", reasonCode],
+      tags: {
+        area: "ade_cli",
+        platform: "win32",
+        reason_code: reasonCode,
+      },
+      extra: {
+        commands: detail.commands,
+        reason: detail.reason,
+      },
+    });
+  }
+  return {
+    installedExePaths,
+    fallbackReason: firstFailure?.reason ?? null,
+  };
+}
+
 /**
  * The packaged Windows app's `ade.exe` launcher for ADE_CLI_PATH
  * (windowsCliLauncher.ts), installed under userData. It runs what
@@ -699,6 +881,7 @@ function resolvePackagedWindowsCliLauncher(
   args: CreateAdeCliServiceArgs,
   resolved: ResolvedCliPaths,
   env: NodeJS.ProcessEnv,
+  channel: CliPackageChannel | null,
 ): string | null {
   if (process.platform !== "win32" || resolved.source !== "packaged" || !resolved.cliJsPath || !args.resourcesPath) {
     return null;
@@ -706,7 +889,10 @@ function resolvePackagedWindowsCliLauncher(
   const resourcesPath = path.resolve(args.resourcesPath);
   const adeHome = env.ADE_HOME?.trim();
   const installed = installWindowsCliLauncher({
-    launcherSource: resolveWindowsCliLauncherSource({ resourcesPath: args.resourcesPath }),
+    launcherSource: resolveWindowsCliLauncherSource({
+      resourcesPath: args.resourcesPath,
+      includeStandaloneFallback: false,
+    }),
     dir: path.join(args.userDataPath, "ade-cli-launcher"),
     spec: electronCliLaunchSpec({
       execPath: args.appExecutablePath,
@@ -716,7 +902,7 @@ function resolvePackagedWindowsCliLauncher(
         path.join(resourcesPath, "app.asar", "node_modules"),
       ],
       brainDefaults: adeHome ? [["ADE_HOME", adeHome]] : [],
-      adeHome: adeHome || resolveDefaultAdeHome(null, env.USERPROFILE?.trim() || os.homedir()),
+      adeHome: adeHome || resolveWindowsChannelAdeHome(channel, homeDir(env)),
     }),
   });
   if (installed.reason && !windowsLauncherFallbackLogged) {
@@ -731,6 +917,7 @@ function resolvePackagedWindowsCliLauncher(
 }
 
 export function createAdeCliService(args: CreateAdeCliServiceArgs) {
+  const cliChannel = resolveCliPackageChannel(args);
   const commandName = resolveCommandName(args);
   const aliasCommandName = daexCommandName(commandName);
   const resolved = resolveCliPaths(args, commandName);
@@ -762,7 +949,7 @@ export function createAdeCliService(args: CreateAdeCliServiceArgs) {
   }
   const envSnapshot = args.env ?? process.env;
   const hostPathSnapshot = getPathEnvValue(envSnapshot);
-  const windowsLauncherPath = resolvePackagedWindowsCliLauncher(args, resolved, envSnapshot);
+  const windowsLauncherPath = resolvePackagedWindowsCliLauncher(args, resolved, envSnapshot, cliChannel);
 
   const agentEnv = (baseEnv: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv => {
     const next: NodeJS.ProcessEnv = stripHostRuntimeEnv({ ...baseEnv });
@@ -891,6 +1078,8 @@ export function createAdeCliService(args: CreateAdeCliServiceArgs) {
     }
 
     try {
+      let windowsLauncherFallbackReason: string | null = null;
+      let windowsLauncherInstalledCount = 0;
       if (installDevCommand) {
         const targetPath = installTargetPath(commandName, envSnapshot);
         fs.mkdirSync(path.dirname(targetPath), { recursive: true });
@@ -908,13 +1097,40 @@ export function createAdeCliService(args: CreateAdeCliServiceArgs) {
         // `daex.cmd`), so a channel build names its own target, as
         // windows-install-setup.ps1 does; the script derives `daex-<channel>`
         // from it. install-path.sh reads the channel itself.
+        // On Windows, `ADE_SKIP_CLI_LAUNCHER=1` lets this service install the
+        // native `.exe` + `.launch` files directly below so fallback reasons are
+        // logged and reported to Sentry without a redundant PowerShell run.
+        const targetPath = installTargetPath(commandName, envSnapshot);
+        const installerEnv = process.platform === "win32"
+          ? {
+            ...process.env,
+            ADE_SKIP_CLI_LAUNCHER: "1",
+            ...(options.keepPath ? { ADE_SKIP_USER_PATH_UPDATE: "1" } : {}),
+          }
+          : options.keepPath
+          ? { ...process.env, ADE_SKIP_USER_PATH_UPDATE: "1" }
+          : undefined;
         const result = await spawnAsync(
           resolved.installerPath!,
-          process.platform === "win32" ? [installTargetPath(commandName, envSnapshot)] : [],
-          options.keepPath ? { env: { ...process.env, ADE_SKIP_USER_PATH_UPDATE: "1" } } : undefined,
+          process.platform === "win32" ? [targetPath] : [],
+          installerEnv ? { env: installerEnv } : undefined,
         );
         if (result.status !== 0) {
           throw new Error(result.stderr.trim() || result.stdout.trim() || `${BRAND.NAME} CLI installer failed.`);
+        }
+        if (process.platform === "win32") {
+          const launcherOutcome = installTerminalWindowsCliLaunchers({
+            args,
+            resolved,
+            env: envSnapshot,
+            channel: cliChannel,
+            commandName,
+            aliasCommandName,
+            targetDir: path.dirname(targetPath),
+            fallbackTargetPath: targetPath,
+          });
+          windowsLauncherFallbackReason = launcherOutcome.fallbackReason;
+          windowsLauncherInstalledCount = launcherOutcome.installedExePaths.length;
         }
       }
       const targetDir = path.dirname(installTargetPath(commandName, envSnapshot));
@@ -923,19 +1139,25 @@ export function createAdeCliService(args: CreateAdeCliServiceArgs) {
       // "daex (and its ade alias)": both names went in side by side.
       const installedNames = aliasCommandName ? `${aliasCommandName} (and its ${commandName} alias)` : commandName;
       const doctorName = aliasCommandName ?? commandName;
+      const fallbackSuffix = windowsLauncherFallbackReason
+        ? windowsLauncherInstalledCount > 0
+          ? ` Native launcher could not be updated for every command (${windowsLauncherFallbackReason}); the .cmd fallback remains in place.`
+          : ` Kept .cmd wrappers only because the native launcher could not be installed (${windowsLauncherFallbackReason}).`
+        : "";
+      const baseMessage = options.keepPath
+        ? `Installed ${installedNames} at ${status.installTargetPath}.`
+        : process.platform === "win32"
+        ? `Installed ${installedNames} for Terminal access and added ${targetDir} to the user PATH if it was missing. Open a new terminal, then run: ${doctorName} doctor.`
+        : profileResult
+        ? profileResult.modified
+          ? `Installed ${installedNames} for Terminal access and added ${targetDir} to ${profileResult.profilePath}. Open a new terminal or source that file.`
+          : `Installed ${installedNames} for Terminal access. PATH entry already present in ${profileResult.profilePath}; open a new terminal or source that file.`
+        : status.installTargetDirOnPath
+        ? `Installed ${installedNames} for Terminal access.`
+        : `Installed ${installedNames} at ${status.installTargetPath}. Add ${path.dirname(status.installTargetPath)} to PATH if your shell cannot find it.`;
       return {
         ok: true,
-        message: options.keepPath
-          ? `Installed ${installedNames} at ${status.installTargetPath}.`
-          : process.platform === "win32"
-          ? `Installed ${installedNames} for Terminal access and added ${targetDir} to the user PATH if it was missing. Open a new terminal, then run: ${doctorName} doctor.`
-          : profileResult
-          ? profileResult.modified
-            ? `Installed ${installedNames} for Terminal access and added ${targetDir} to ${profileResult.profilePath}. Open a new terminal or source that file.`
-            : `Installed ${installedNames} for Terminal access. PATH entry already present in ${profileResult.profilePath}; open a new terminal or source that file.`
-          : status.installTargetDirOnPath
-          ? `Installed ${installedNames} for Terminal access.`
-          : `Installed ${installedNames} at ${status.installTargetPath}. Add ${path.dirname(status.installTargetPath)} to PATH if your shell cannot find it.`,
+        message: `${baseMessage}${fallbackSuffix}`,
         status,
       };
     } catch (error) {

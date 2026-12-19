@@ -132,6 +132,65 @@ function Test-GitBashShimOwnedByInstall(
   return $false
 }
 
+# The native `<name>.launch` sidecar beside `<name>.exe` (`ade-launch 1`).
+# Owned when its `arg` entry points to this install's packaged `cli.cjs`.
+function Test-CliLauncherOwnedByInstall(
+  [string]$LaunchPath,
+  [string]$ExpectedCliRoot
+) {
+  $contents = Get-Content -LiteralPath $LaunchPath -Raw -ErrorAction Stop
+  if ($contents.Length -gt 0 -and [int][char]$contents[0] -eq 0xFEFF) {
+    $contents = $contents.Substring(1)
+  }
+  $lines = @($contents -split "`r?`n")
+  if ($lines.Count -eq 0 -or $lines[0] -ne "ade-launch 1") { return $false }
+  foreach ($line in ($lines | Select-Object -Skip 1)) {
+    if (-not $line.StartsWith("arg ", [System.StringComparison]::Ordinal)) { continue }
+    $argPath = $line.Substring(4).Trim()
+    if ([string]::IsNullOrWhiteSpace($argPath)) { continue }
+    if (-not [string]::Equals([System.IO.Path]::GetFileName($argPath), "cli.cjs", [System.StringComparison]::OrdinalIgnoreCase)) {
+      continue
+    }
+    try {
+      $argDir = Resolve-NormalizedPath ([System.IO.Path]::GetDirectoryName($argPath))
+      if ([string]::Equals($argDir, $ExpectedCliRoot, [System.StringComparison]::OrdinalIgnoreCase)) {
+        return $true
+      }
+    } catch {
+      # An invalid launch target is not owned by this installation.
+    }
+  }
+  return $false
+}
+
+function Test-SameFileBytes([string]$Left, [string]$Right) {
+  if (-not (Test-Path -LiteralPath $Left -PathType Leaf)) { return $false }
+  if (-not (Test-Path -LiteralPath $Right -PathType Leaf)) { return $false }
+  try {
+    $leftInfo = Get-Item -LiteralPath $Left -ErrorAction Stop
+    $rightInfo = Get-Item -LiteralPath $Right -ErrorAction Stop
+    if ($leftInfo.Length -ne $rightInfo.Length) { return $false }
+    $leftBytes = [System.IO.File]::ReadAllBytes($Left)
+    $rightBytes = [System.IO.File]::ReadAllBytes($Right)
+    return [System.Linq.Enumerable]::SequenceEqual([byte[]]$leftBytes, [byte[]]$rightBytes)
+  } catch {
+    return $false
+  }
+}
+
+function Remove-OwnedCliFile([string]$FilePath) {
+  if (-not (Test-Path -LiteralPath $FilePath -PathType Leaf)) { return }
+  for ($attempt = 1; $attempt -le 10; $attempt++) {
+    try {
+      Remove-Item -LiteralPath $FilePath -Force -ErrorAction Stop
+      return
+    } catch {
+      if ($attempt -eq 10) { throw }
+      Start-Sleep -Milliseconds 100
+    }
+  }
+}
+
 function Restore-EnvironmentValue([string]$Name, [string]$Value, [bool]$WasPresent) {
   if ($WasPresent) {
     [System.Environment]::SetEnvironmentVariable($Name, $Value, "Process")
@@ -531,21 +590,34 @@ if ([string]::IsNullOrWhiteSpace($CliBinDir)) {
 }
 
 $resolvedCliBinDir = Resolve-NormalizedPath $CliBinDir
-$packagedCliDir = Resolve-NormalizedPath (Join-Path $resolvedInstallDir "resources\ade-cli\bin")
+$packagedCliRoot = Resolve-NormalizedPath (Join-Path $resolvedInstallDir "resources\ade-cli")
+$packagedCliDir = Resolve-NormalizedPath (Join-Path $packagedCliRoot "bin")
+$packagedLauncherSource = Join-Path $resolvedInstallDir "resources\native\ade-cli-launcher.exe"
 $expectedWrapperNames = @("ade.cmd")
 if ($normalizedPackageChannel -ne "stable") {
   $expectedWrapperNames += "ade-$normalizedPackageChannel.cmd"
 }
 # `daex` is the command's name and `ade` its alias: install-path.cmd writes
 # both shims (daex.cmd beside ade.cmd, both running this install's packaged
-# ade wrapper), so both are this install's to remove. The packaged daex twins
-# count as this install's wrappers too.
+# ade wrapper) plus the native `.exe` + `.launch` pairs, so all of them are
+# this install's to remove. The packaged daex twins count as this install's
+# wrappers too.
 $expectedWrapperNames += @($expectedWrapperNames | ForEach-Object { "daex" + $_.Substring(3) })
+$expectedCommandStems = @(
+  $expectedWrapperNames | ForEach-Object { [System.IO.Path]::GetFileNameWithoutExtension($_) }
+)
+$channelOwnStems = if ($normalizedPackageChannel -eq "stable") {
+  @("ade", "daex")
+} else {
+  @("ade-$normalizedPackageChannel", "daex-$normalizedPackageChannel")
+}
+$ownedCommandStems = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
 $shimFilters = @("ade*.cmd", "daex*.cmd")
 if (Test-Path -LiteralPath $resolvedCliBinDir -PathType Container) {
   foreach ($shim in @($shimFilters | ForEach-Object { Get-ChildItem -LiteralPath $resolvedCliBinDir -Filter $_ -File -ErrorAction Stop })) {
     if (Test-CliShimOwnedByInstall $shim.FullName $packagedCliDir $expectedWrapperNames) {
-      Remove-Item -LiteralPath $shim.FullName -Force -ErrorAction Stop
+      [void]$ownedCommandStems.Add([System.IO.Path]::GetFileNameWithoutExtension($shim.Name))
+      Remove-OwnedCliFile $shim.FullName
     }
   }
   # The extensionless Git Bash command install-path.cmd writes next to a
@@ -553,21 +625,70 @@ if (Test-Path -LiteralPath $resolvedCliBinDir -PathType Container) {
   # uninstall (or an older uninstaller) can leave it behind with no `.cmd`,
   # and then it stays on PATH pointing into an uninstalled app. Ownership is
   # still this install's packaged wrapper, under this channel's names.
-  $expectedGitBashNames = @(
-    $expectedWrapperNames | ForEach-Object { [System.IO.Path]::GetFileNameWithoutExtension($_) }
-  )
   foreach ($gitBashShim in @(@("ade*", "daex*") | ForEach-Object { Get-ChildItem -LiteralPath $resolvedCliBinDir -Filter $_ -File -ErrorAction Stop })) {
     if ($gitBashShim.Extension -ne "") { continue }
-    if ($expectedGitBashNames -notcontains $gitBashShim.Name) { continue }
+    if ($expectedCommandStems -notcontains $gitBashShim.Name) { continue }
     if (Test-GitBashShimOwnedByInstall $gitBashShim.FullName $packagedCliDir) {
-      Remove-Item -LiteralPath $gitBashShim.FullName -Force -ErrorAction Stop
+      [void]$ownedCommandStems.Add($gitBashShim.Name)
+      Remove-OwnedCliFile $gitBashShim.FullName
+    }
+  }
+  # The native `<name>.exe` + `<name>.launch` launcher pair beside `.cmd`.
+  # Ownership is proven by `<name>.launch` pointing its `arg` at this
+  # install's `resources\ade-cli\cli.cjs`, so Stable and Beta never remove each
+  # other's launchers and third-party executables are left alone.
+  foreach ($launchFile in @(@("ade*.launch", "daex*.launch") | ForEach-Object { Get-ChildItem -LiteralPath $resolvedCliBinDir -Filter $_ -File -ErrorAction Stop })) {
+    $launchStem = [System.IO.Path]::GetFileNameWithoutExtension($launchFile.Name)
+    if ($expectedCommandStems -notcontains $launchStem) { continue }
+    if (Test-CliLauncherOwnedByInstall $launchFile.FullName $packagedCliRoot) {
+      [void]$ownedCommandStems.Add($launchStem)
+      $launcherExe = Join-Path $resolvedCliBinDir "$launchStem.exe"
+      if (Test-Path -LiteralPath $launcherExe -PathType Leaf) {
+        Remove-OwnedCliFile $launcherExe
+      }
+      Remove-OwnedCliFile $launchFile.FullName
+    }
+  }
+  # An interrupted uninstall may have deleted `.launch` while leaving `.exe`
+  # behind beside our `.cmd`. Remove that orphan only when its bytes match this
+  # install's shipped launcher binary so a foreign executable is never touched.
+  foreach ($ownedStem in @($ownedCommandStems)) {
+    $orphanExe = Join-Path $resolvedCliBinDir "$ownedStem.exe"
+    if ((Test-Path -LiteralPath $orphanExe -PathType Leaf) -and (Test-SameFileBytes $orphanExe $packagedLauncherSource)) {
+      Remove-OwnedCliFile $orphanExe
+    }
+  }
+  # Renamed-aside leftovers (`<name>.exe.old.*`, `<name>.launch.old.*`) and
+  # temp staging files (`<name>.exe.*.tmp`, `<name>.launch.*.tmp`) left by an
+  # upgrade while a command was running. Removed for stems owned by this
+  # install, or for this channel's own stems when no other install owns them.
+  $leftoverRegex = '^(?<stem>(?:ade|daex)(?:-[a-z0-9-]+)?)\.(?:exe|launch)\.(?:old\.[A-Za-z0-9._-]+|[0-9]+(?:\.[A-Za-z0-9._-]+)?\.tmp)$'
+  foreach ($candidate in @(Get-ChildItem -LiteralPath $resolvedCliBinDir -File -ErrorAction Stop)) {
+    $match = [System.Text.RegularExpressions.Regex]::Match(
+      $candidate.Name,
+      $leftoverRegex,
+      [System.Text.RegularExpressions.RegexOptions]::IgnoreCase
+    )
+    if (-not $match.Success) { continue }
+    $leftoverStem = $match.Groups["stem"].Value
+    $isOwnedStem = $ownedCommandStems.Contains($leftoverStem)
+    $isUnclaimedChannelStem = ($channelOwnStems -contains $leftoverStem) -and
+      -not (Test-Path -LiteralPath (Join-Path $resolvedCliBinDir "$leftoverStem.cmd") -PathType Leaf) -and
+      -not (Test-Path -LiteralPath (Join-Path $resolvedCliBinDir "$leftoverStem.launch") -PathType Leaf)
+    if ($isOwnedStem -or $isUnclaimedChannelStem) {
+      try {
+        Remove-OwnedCliFile $candidate.FullName
+      } catch {
+        Write-Warning "DAEX could not remove CLI launcher leftover $($candidate.FullName): $($_.Exception.Message)"
+      }
     }
   }
 }
 
+$remainingCommandFilters = @("ade*.cmd", "daex*.cmd", "ade*.exe", "daex*.exe")
 $remainingAdeShims = @(
   if (Test-Path -LiteralPath $resolvedCliBinDir -PathType Container) {
-    $shimFilters | ForEach-Object { Get-ChildItem -LiteralPath $resolvedCliBinDir -Filter $_ -File -ErrorAction Stop }
+    $remainingCommandFilters | ForEach-Object { Get-ChildItem -LiteralPath $resolvedCliBinDir -Filter $_ -File -ErrorAction Stop }
   }
 )
 

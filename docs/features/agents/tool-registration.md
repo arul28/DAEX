@@ -39,10 +39,15 @@ and the same role filtering.
 - **The shim names its brain.** The Cursor SDK worker strips `ADE_HOME` and
   `ADE_RUNTIME_SOCKET_PATH`; without the shim's defaults its CLI would fall
   back to `~/.ade` and could reach the stable brain from a Beta chat.
-- **No batch file on Windows when avoidable.** cmd.exe ends a command at the
-  first line feed, so `ade.cmd` cut multi-line `--prompt` / `--text`. Agents
-  get the launcher exe; `ade.cmd` stays on PATH for people and sets
-  `ADE_CLI_VIA_CMD=1`, which prints a one-line note for inline prompts.
+- **No batch file on Windows when avoidable.** cmd.exe adds ~20–25 ms per call
+  and ends a command at the first line feed, so `ade.cmd` cut multi-line
+  `--prompt` / `--text`. Both agent environments and Terminal installs
+  (`%LOCALAPPDATA%\ADE\bin\daex.exe` + `ade.exe`, plus `-beta`/`-alpha` channel
+  twins, each beside a `.launch` file) use `ade-cli-launcher.exe` so `PATHEXT`
+  resolves `.EXE` before `.CMD`. Locked running `.exe` binaries are renamed
+  aside during upgrades and cleaned up on a later start or uninstall; `.cmd`
+  stays beside them as the fallback and sets `ADE_CLI_VIA_CMD=1`, which prints
+  a one-line note for inline prompts.
 - **`spawn_agent` vs `spawnChat`.** `spawn_agent` (RPC tool, hidden from
   standalone chats) starts a tracked CLI in a PTY. `spawnChat` (CTO operator
   tool) creates an in-app chat. Agents start work with `daex new chat`.

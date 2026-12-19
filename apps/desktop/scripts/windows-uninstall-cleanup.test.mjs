@@ -10,6 +10,7 @@ const installedProductSmokeScript = path.resolve("scripts", "windows-installed-p
 const updateOverStableSmokeScript = path.resolve("scripts", "windows-update-over-stable-smoke.ps1");
 const smokeHelpersScript = path.resolve("scripts", "windows-smoke-helpers.ps1");
 const cliWrapperScript = path.resolve("scripts", "ade-cli-windows-wrapper.cmd");
+const launcherInstallScript = path.resolve("scripts", "windows-cli-launcher-install.ps1");
 const installSetupScript = path.resolve("scripts", "windows-install-setup.ps1");
 const standaloneInstallerScript = path.resolve("..", "ade-cli", "scripts", "install-runtime.ps1");
 
@@ -126,7 +127,7 @@ test("Windows standalone installer path normalizer is executable PowerShell", {
 test("Windows desktop PowerShell scripts parse", {
   skip: process.platform !== "win32",
 }, () => {
-  for (const script of [cleanupScript, installedProductSmokeScript, updateOverStableSmokeScript, smokeHelpersScript]) {
+  for (const script of [cleanupScript, launcherInstallScript, installSetupScript, installedProductSmokeScript, updateOverStableSmokeScript, smokeHelpersScript]) {
     const probe = [
       "$tokens = $null",
       "$errors = $null",
@@ -209,6 +210,26 @@ test("Windows uninstall cleanup removes only CLI shims owned by this installatio
   fs.writeFileSync(path.join(cliBinDir, "ade"), shimText(path.join(shortPackagedCliDir, "ade")));
   fs.writeFileSync(path.join(cliBinDir, "ade-alpha"), shimText(path.join(packagedCliDir, "ade")));
   fs.writeFileSync(path.join(cliBinDir, "ade-beta"), shimText("C:/Other ADE/bin/ade"));
+  // Native `.exe` + `.launch` pairs plus renamed-aside leftovers: this
+  // install's Stable files must be removed while Beta's and foreign files stay.
+  const packagedCliRoot = path.join(installDir, "resources", "ade-cli");
+  const shortPackagedCliRoot = shortWindowsPath(packagedCliRoot);
+  const launchText = (cliRootDir) => [
+    "ade-launch 1",
+    `exe ${path.join(installDir, "ADE.exe")}`,
+    `arg ${path.join(cliRootDir, "cli.cjs")}`,
+    "env ELECTRON_RUN_AS_NODE=1",
+    "",
+  ].join("\r\n");
+  fs.writeFileSync(path.join(cliBinDir, "ade.exe"), "MZ stable");
+  fs.writeFileSync(path.join(cliBinDir, "ade.launch"), launchText(shortPackagedCliRoot));
+  fs.writeFileSync(path.join(cliBinDir, "daex.exe"), "MZ stable");
+  fs.writeFileSync(path.join(cliBinDir, "daex.launch"), launchText(packagedCliRoot));
+  fs.writeFileSync(path.join(cliBinDir, "ade.exe.old.999.1"), "MZ old stable");
+  fs.writeFileSync(path.join(cliBinDir, "daex.launch.old.999.2"), "ade-launch 1\r\n");
+  fs.writeFileSync(path.join(cliBinDir, "ade-beta.exe"), "MZ beta");
+  fs.writeFileSync(path.join(cliBinDir, "ade-beta.launch"), "ade-launch 1\r\nexe C:\\Other ADE\\ADE Beta.exe\r\narg C:\\Other ADE\\resources\\ade-cli\\cli.cjs\r\n");
+  fs.writeFileSync(path.join(cliBinDir, "ade-beta.exe.old.999.3"), "MZ old beta");
 
   const result = spawnSync("powershell.exe", [
     "-NoProfile",
@@ -234,6 +255,15 @@ test("Windows uninstall cleanup removes only CLI shims owned by this installatio
   // shim that runs this install's packaged wrapper is ours.
   assert.equal(fs.existsSync(path.join(cliBinDir, "ade-alpha")), true);
   assert.equal(fs.existsSync(path.join(cliBinDir, "ade-beta")), true);
+  assert.equal(fs.existsSync(path.join(cliBinDir, "ade.exe")), false);
+  assert.equal(fs.existsSync(path.join(cliBinDir, "ade.launch")), false);
+  assert.equal(fs.existsSync(path.join(cliBinDir, "daex.exe")), false);
+  assert.equal(fs.existsSync(path.join(cliBinDir, "daex.launch")), false);
+  assert.equal(fs.existsSync(path.join(cliBinDir, "ade.exe.old.999.1")), false);
+  assert.equal(fs.existsSync(path.join(cliBinDir, "daex.launch.old.999.2")), false);
+  assert.equal(fs.existsSync(path.join(cliBinDir, "ade-beta.exe")), true);
+  assert.equal(fs.existsSync(path.join(cliBinDir, "ade-beta.launch")), true);
+  assert.equal(fs.existsSync(path.join(cliBinDir, "ade-beta.exe.old.999.3")), true);
 });
 
 test("Windows uninstall cleanup removes an owned Git Bash shim whose .cmd is gone", {

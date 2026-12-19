@@ -76,7 +76,7 @@ export function AdeCliSection({ embedded = false }: Props) {
   const agentReady = status?.agentPathReady === true;
   const bundledReady = status?.bundledAvailable === true;
   const installTargetDir = status?.installTargetPath
-    ? status.installTargetPath.replace(/[\\/](?:daex|ade)(?:\.cmd)?$/i, "")
+    ? status.installTargetPath.replace(/[\\/](?:daex|ade)(?:-[a-z0-9-]+)?(?:\.(?:exe|cmd))?$/i, "")
     : "";
   let statusTone: "ok" | "warn" | "crit" | undefined;
   let statusLabel = "Manual action";

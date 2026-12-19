@@ -168,7 +168,12 @@ output, file contents and diffs, terminal output, clipboard, secrets.
   `in_audience`, once per fingerprint an hour per isolate; never an account
   or machine), and
   feature-specific warnings
-  with a stable `fingerprint`. A refused Resend send (new-device, welcome and
+  with a stable `fingerprint` (for example
+  `ade_cli.terminal_windows_launcher_fallback`, fingerprinted
+  `["ade_cli", "terminal_windows_launcher_fallback", reason_code]` with tags
+  `area: ade_cli`, `platform: win32`, `reason_code`, when the Windows Terminal
+  install falls back to `.cmd` wrappers because `ade-cli-launcher.exe` is
+  missing or failed to copy). A refused Resend send (new-device, welcome and
   lifecycle emails) carries Resend's error name and message as extra data
   (`readResendRefusal`, `apps/account-directory/src/cloud/email.ts`), with every
   address in the message replaced by `<address>`.

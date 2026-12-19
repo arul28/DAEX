@@ -1,20 +1,22 @@
 /**
- * The native `ade.exe` ADE_CLI_PATH names on Windows.
+ * The native `ade.exe` / `daex.exe` launcher on Windows.
  *
- * `ade.cmd` runs through cmd.exe, which ends a command at its first line feed:
- * a multi-line `--prompt` or `--text` reached the CLI as its first line, and
- * every argument after it was lost (ledger #46, W2). A packaged ADE runs its
- * CLI as `ADE.exe <resources>\ade-cli\cli.cjs` with ELECTRON_RUN_AS_NODE=1,
- * which one path cannot express, so ADE ships a tiny launcher
+ * `ade.cmd` / `daex.cmd` runs through cmd.exe, which adds ~20–25 ms per call
+ * and ends a command at its first line feed: a multi-line `--prompt` or
+ * `--text` reached the CLI as its first line, and every argument after it was
+ * lost (ledger #46, W2). A packaged DAEX runs its CLI as
+ * `ADE.exe <resources>\ade-cli\cli.cjs` with ELECTRON_RUN_AS_NODE=1, which one
+ * path cannot express, so DAEX ships a tiny launcher
  * (`resources/native/ade-cli-launcher.exe`, native/ADECliLauncherWin). It is
- * copied into a directory of its own as `ade.exe`, beside an `ade.launch`
- * file that says what to run; the launcher passes the rest of its command line
- * on verbatim. `ade.cmd` stays on PATH for people typing `ade` in cmd or
- * PowerShell; only ADE_CLI_PATH changes.
+ * copied beside a `<name>.launch` file that says what to run, both for agent
+ * environments (ADE_CLI_PATH and per-brain shims) and for Terminal installs
+ * (`%LOCALAPPDATA%\ADE\bin\daex.exe` + `ade.exe`, where PATHEXT resolves `.EXE`
+ * before `.CMD`); the launcher passes the rest of its command line on verbatim.
+ * The `.cmd` wrappers stay beside it as the fallback.
  *
  * Everything here is a no-op off Windows, and every failure names its reason
- * so the caller keeps `ade.cmd` and says why: a missing launcher costs
- * multi-line arguments, never the CLI.
+ * so the caller keeps `.cmd` and says why: a missing or uncopyable launcher
+ * costs speed and multi-line arguments, never the CLI.
  */
 import fs from "node:fs";
 import path from "node:path";
@@ -76,6 +78,8 @@ export function electronCliLaunchSpec(input: {
   brainDefaults: ReadonlyArray<readonly [string, string]>;
   /** The ADE home whose compile cache the CLI warms. */
   adeHome: string;
+  /** Extra guarded env defaults (channel identity, packaged agent-skills dir). */
+  extraIfNone?: ReadonlyArray<{ guards: readonly string[]; name: string; value: string }>;
 }): WindowsCliLaunchSpec {
   return {
     exe: input.execPath,
@@ -84,7 +88,7 @@ export function electronCliLaunchSpec(input: {
     brainDefaults: input.brainDefaults,
     prepend: input.nodeModulePaths.length ? [["NODE_PATH", input.nodeModulePaths.join(";")]] : [],
     unset: [ADE_CLI_VIA_CMD_ENV],
-    ifNone: [windowsCliCompileCacheDefault(input.adeHome)],
+    ifNone: [windowsCliCompileCacheDefault(input.adeHome), ...(input.extraIfNone ?? [])],
     ttyNode: true,
   };
 }
@@ -136,6 +140,11 @@ export function resolveWindowsCliLauncherSource(input: {
   resourcesPath?: string | null;
   cliEntry?: string | null;
   exists?: (candidate: string) => boolean;
+  /**
+   * When false (packaged desktop app), look only inside this build's own
+   * resources/entry paths and never borrow another install's launcher binary.
+   */
+  includeStandaloneFallback?: boolean;
 }): string | null {
   const exists = input.exists ?? ((candidate: string) => {
     try {
@@ -144,22 +153,28 @@ export function resolveWindowsCliLauncherSource(input: {
       return false;
     }
   });
-  const win = path.win32;
+  const isPosixPath = (value: string | null | undefined): boolean =>
+    Boolean(value && value.startsWith("/") && !value.startsWith("//") && !value.includes("\\"));
+  const pathApi = isPosixPath(input.resourcesPath?.trim()) || isPosixPath(input.cliEntry?.trim())
+    ? path.posix
+    : path.win32;
   const candidates: string[] = [];
-  if (input.resourcesPath?.trim()) candidates.push(win.join(input.resourcesPath.trim(), "native", WINDOWS_CLI_LAUNCHER_BINARY));
+  if (input.resourcesPath?.trim()) candidates.push(pathApi.join(input.resourcesPath.trim(), "native", WINDOWS_CLI_LAUNCHER_BINARY));
   if (input.cliEntry?.trim()) {
-    const entryDir = win.dirname(input.cliEntry.trim());
+    const entryDir = pathApi.dirname(input.cliEntry.trim());
     // Packaged: <resources>/ade-cli/cli.cjs. Dev: <repo>/apps/ade-cli/dist/cli.cjs or src/cli.ts.
-    candidates.push(win.join(entryDir, "..", "native", WINDOWS_CLI_LAUNCHER_BINARY));
-    candidates.push(win.join(entryDir, "..", "..", "desktop", "resources", "native", WINDOWS_CLI_LAUNCHER_BINARY));
+    candidates.push(pathApi.join(entryDir, "..", "native", WINDOWS_CLI_LAUNCHER_BINARY));
+    candidates.push(pathApi.join(entryDir, "..", "..", "desktop", "resources", "native", WINDOWS_CLI_LAUNCHER_BINARY));
   }
   // A CLI-only install (`install.ps1`): the runtime archive's own native
   // folder, then an installed DAEX app's. A brain on that runtime is one Node
   // SEA executable, which cannot be a launcher's `exe` for a script, so it
   // keeps the gh shim off (configureGithubShellShim); a launcher whose
   // command is a real Node or Electron finds its exe here.
-  candidates.push(...standaloneNativeHelperCandidates({ binaryName: WINDOWS_CLI_LAUNCHER_BINARY, prefer: "runtime", platform: "win32" }));
-  return candidates.map((candidate) => win.normalize(candidate)).find(exists) ?? null;
+  if (input.includeStandaloneFallback !== false) {
+    candidates.push(...standaloneNativeHelperCandidates({ binaryName: WINDOWS_CLI_LAUNCHER_BINARY, prefer: "runtime", platform: "win32" }));
+  }
+  return candidates.map((candidate) => pathApi.normalize(candidate)).find(exists) ?? null;
 }
 
 function sameFileContents(a: string, b: string): boolean {
@@ -173,21 +188,162 @@ function sameFileContents(a: string, b: string): boolean {
   }
 }
 
+/** True when an installed launcher `.exe` already has the exact bytes of `launcherSource`. */
+export function isWindowsCliLauncherBinaryCurrent(launcherSource: string, exePath: string): boolean {
+  return sameFileContents(launcherSource, exePath);
+}
+
+const MAX_LAUNCH_FILE_BYTES = 64 * 1024;
+const LAUNCHER_LEFTOVER_PATTERN = /^([A-Za-z0-9][A-Za-z0-9._-]*)\.(?:exe|launch)\.old\.[A-Za-z0-9._-]+$/i;
+
+export type ParsedAdeLaunchFile = {
+  exe: string | null;
+  args: string[];
+};
+
+/**
+ * Parse a `<name>.launch` sidecar written by DAEX (`ade-launch 1`). Returns
+ * null when the file does not exist, cannot be read, or does not carry the
+ * `ade-launch 1` header.
+ */
+export function readAdeLaunchFile(filePath: string): ParsedAdeLaunchFile | null {
+  try {
+    const stat = fs.statSync(filePath);
+    if (!stat.isFile() || stat.size > MAX_LAUNCH_FILE_BYTES) return null;
+    const raw = fs.readFileSync(filePath, "utf8").replace(/^\uFEFF/, "");
+    const lines = raw.split(/\r?\n/);
+    if (lines[0] !== "ade-launch 1") return null;
+    let exe: string | null = null;
+    const args: string[] = [];
+    for (const line of lines.slice(1)) {
+      if (!line) continue;
+      if (line.startsWith("exe ")) exe = line.slice(4);
+      else if (line.startsWith("arg ")) args.push(line.slice(4));
+    }
+    return { exe, args };
+  } catch {
+    return null;
+  }
+}
+
+/** True when `filePath` is a readable DAEX `ade-launch 1` sidecar file. */
+export function isAdeLaunchFile(filePath: string): boolean {
+  return readAdeLaunchFile(filePath) !== null;
+}
+
+/**
+ * Remove renamed-aside launcher files (`<name>.exe.old.*`, `<name>.launch.old.*`)
+ * left behind by an earlier upgrade while a command was still running. Files
+ * that are still held open by a live process are skipped silently so a later
+ * start, install, or uninstall can remove them once that process exits.
+ */
+export function cleanupWindowsCliLauncherLeftovers(
+  dir: string,
+  names?: readonly string[],
+): { removed: string[]; remaining: string[] } {
+  const removed: string[] = [];
+  const remaining: string[] = [];
+  let entries: fs.Dirent[];
+  try {
+    entries = fs.readdirSync(dir, { withFileTypes: true });
+  } catch {
+    return { removed, remaining };
+  }
+  const allowed = names ? new Set(names.map((name) => name.toLowerCase())) : null;
+  for (const entry of entries) {
+    if (!entry.isFile()) continue;
+    const match = LAUNCHER_LEFTOVER_PATTERN.exec(entry.name);
+    if (!match) continue;
+    if (allowed && !allowed.has(match[1]!.toLowerCase())) continue;
+    const fullPath = path.join(dir, entry.name);
+    try {
+      fs.rmSync(fullPath, { force: true });
+      removed.push(fullPath);
+    } catch {
+      remaining.push(fullPath);
+    }
+  }
+  return { removed, remaining };
+}
+
+export type WindowsCliLauncherInstallReasonCode =
+  | "launcher_missing"
+  | "invalid_spec"
+  | "foreign_file"
+  | "copy_failed"
+  | "write_failed";
+
 export type WindowsCliLauncherInstall =
-  | { exePath: string; reason: null }
-  | { exePath: null; reason: string };
+  | { exePath: string; reason: null; reasonCode?: undefined; swappedLocked?: boolean }
+  | { exePath: null; reason: string; reasonCode: WindowsCliLauncherInstallReasonCode };
 
 const errorText = (error: unknown): string => (error instanceof Error ? error.message : String(error));
 
+function isLockedFileError(error: unknown): boolean {
+  const code = typeof error === "object" && error !== null && "code" in error
+    ? String((error as { code?: unknown }).code ?? "")
+    : "";
+  return code === "EPERM" || code === "EACCES" || code === "EBUSY" || code === "EEXIST";
+}
+
+let launcherTempSeq = 0;
+
+function nextTempPath(targetPath: string): string {
+  launcherTempSeq += 1;
+  return `${targetPath}.${process.pid}.${launcherTempSeq}.tmp`;
+}
+
+function nextAsidePath(targetPath: string): string {
+  launcherTempSeq += 1;
+  return `${targetPath}.old.${process.pid}.${Date.now()}.${launcherTempSeq}`;
+}
+
+/**
+ * Promote `tempPath` onto `destPath`. On Windows a running `.exe` cannot be
+ * overwritten in place, but it can be renamed aside in the same directory so
+ * the new copy takes its name immediately; if the second rename fails, the
+ * original file is renamed back so PATH never points at nothing.
+ */
+function promoteWithRenameAside(tempPath: string, destPath: string, destExistedBefore: boolean): { swappedLocked: boolean } {
+  try {
+    fs.renameSync(tempPath, destPath);
+    return { swappedLocked: false };
+  } catch (renameError) {
+    if (!destExistedBefore || !isLockedFileError(renameError) || !fs.existsSync(destPath)) {
+      throw renameError;
+    }
+    const asidePath = nextAsidePath(destPath);
+    fs.renameSync(destPath, asidePath);
+    try {
+      fs.renameSync(tempPath, destPath);
+    } catch (promoteError) {
+      try {
+        fs.renameSync(asidePath, destPath);
+      } catch {
+        // Best-effort restore; the original promotion error is rethrown below.
+      }
+      throw promoteError;
+    }
+    try {
+      fs.rmSync(asidePath, { force: true });
+    } catch {
+      // Expected while the running process still holds the old image open;
+      // swept on a later start, install, or uninstall.
+    }
+    return { swappedLocked: true };
+  }
+}
+
 /**
  * Put the launcher in `dir` as `ade.exe` (or `<name>.exe`) with its `.launch`
- * file, and return the exe path, or why it could not (the caller keeps
- * `ade.cmd`).
+ * file, and return the exe path, or why it could not (the caller keeps `.cmd`).
  *
- * The exe is copied only when its bytes differ: a running copy is locked on
- * Windows, and an agent mid-command must not break the next brain start. When
- * the copy cannot be replaced, the one already there is kept, since the
- * `ade.launch` format is versioned and read on every run.
+ * The `.exe` is copied only when its bytes differ. On Windows a running `.exe`
+ * cannot be overwritten in place, so an upgrade stages the new bytes beside it,
+ * renames the running `.exe` aside to `<name>.exe.old.<id>`, moves the new copy
+ * into place, and sweeps old leftovers on later installs and app starts. The
+ * `.launch` file is written before a brand-new `.exe` appears so a caller never
+ * sees an `.exe` without its sidecar.
  */
 export function installWindowsCliLauncher(input: {
   /** `resolveWindowsCliLauncherSource`'s answer; null when the app ships none. */
@@ -200,41 +356,134 @@ export function installWindowsCliLauncher(input: {
    * GitHub shim installs `gh` and its git credential helper the same way.
    */
   name?: string;
+  /**
+   * When true (shared user bin dir such as `%LOCALAPPDATA%\ADE\bin`), refuse to
+   * replace an existing `<name>.exe` or `<name>.launch` that does not belong to
+   * DAEX's launcher.
+   */
+  preserveForeign?: boolean;
 }): WindowsCliLauncherInstall {
   if (!input.launcherSource) {
-    return { exePath: null, reason: `${WINDOWS_CLI_LAUNCHER_BINARY} is not in this build's resources\\native` };
+    return {
+      exePath: null,
+      reason: `${WINDOWS_CLI_LAUNCHER_BINARY} is not in this build's resources\\native`,
+      reasonCode: "launcher_missing",
+    };
   }
   const body = renderWindowsCliLaunchFile(input.spec);
-  if (!body) return { exePath: null, reason: "a path in the CLI command holds a line break, which ade.launch cannot carry" };
+  if (!body) {
+    return {
+      exePath: null,
+      reason: "a path in the CLI command holds a line break, which ade.launch cannot carry",
+      reasonCode: "invalid_spec",
+    };
+  }
   const name = input.name && /^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(input.name) ? input.name : "ade";
   const exePath = path.join(input.dir, `${name}.exe`);
   const launchPath = path.join(input.dir, `${name}.launch`);
+  let exeTemp: string | null = null;
+  let launchTemp: string | null = null;
   try {
     fs.mkdirSync(input.dir, { recursive: true });
-    if (!sameFileContents(input.launcherSource, exePath)) {
-      const temporary = `${exePath}.${process.pid}.tmp`;
-      try {
-        fs.copyFileSync(input.launcherSource, temporary);
-        fs.renameSync(temporary, exePath);
-      } catch (error) {
-        fs.rmSync(temporary, { force: true });
-        if (!fs.existsSync(exePath)) return { exePath: null, reason: `copying the launcher to ${exePath} failed: ${errorText(error)}` };
+    cleanupWindowsCliLauncherLeftovers(input.dir, [name]);
+
+    const exeExistedBefore = fs.existsSync(exePath);
+    const launchExistedBefore = fs.existsSync(launchPath);
+    const launchIsOurs = launchExistedBefore && isAdeLaunchFile(launchPath);
+    const sameBytes = exeExistedBefore && sameFileContents(input.launcherSource, exePath);
+
+    if (input.preserveForeign) {
+      if (launchExistedBefore && !launchIsOurs) {
+        return {
+          exePath: null,
+          reason: `${launchPath} is not a DAEX launch file; leaving it in place`,
+          reasonCode: "foreign_file",
+        };
+      }
+      if (exeExistedBefore && !launchIsOurs && !sameBytes) {
+        return {
+          exePath: null,
+          reason: `${exePath} is not a DAEX launcher; leaving it in place`,
+          reasonCode: "foreign_file",
+        };
       }
     }
-    let current: string | null = null;
+
+    if (!sameBytes) {
+      exeTemp = nextTempPath(exePath);
+      try {
+        fs.copyFileSync(input.launcherSource, exeTemp);
+      } catch (error) {
+        try { fs.rmSync(exeTemp, { force: true }); } catch { /* ignore */ }
+        exeTemp = null;
+        return {
+          exePath: null,
+          reason: `copying the launcher to ${exePath} failed: ${errorText(error)}`,
+          reasonCode: "copy_failed",
+        };
+      }
+    }
+
+    let currentLaunch: string | null = null;
     try {
-      current = fs.readFileSync(launchPath, "utf8");
+      currentLaunch = fs.readFileSync(launchPath, "utf8");
     } catch {
-      current = null;
+      currentLaunch = null;
     }
-    if (current !== body) {
-      const temporary = `${launchPath}.${process.pid}.tmp`;
-      fs.writeFileSync(temporary, body, "utf8");
-      fs.renameSync(temporary, launchPath);
+    if (currentLaunch !== body) {
+      launchTemp = nextTempPath(launchPath);
+      try {
+        fs.writeFileSync(launchTemp, body, "utf8");
+        promoteWithRenameAside(launchTemp, launchPath, launchExistedBefore);
+        launchTemp = null;
+      } catch (error) {
+        if (launchTemp) {
+          try { fs.rmSync(launchTemp, { force: true }); } catch { /* ignore */ }
+        }
+        if (exeTemp) {
+          try { fs.rmSync(exeTemp, { force: true }); } catch { /* ignore */ }
+        }
+        return {
+          exePath: null,
+          reason: `writing ${launchPath} failed: ${errorText(error)}`,
+          reasonCode: "write_failed",
+        };
+      }
     }
-    return { exePath, reason: null };
+
+    let swappedLocked = false;
+    if (exeTemp) {
+      try {
+        const promoted = promoteWithRenameAside(exeTemp, exePath, exeExistedBefore);
+        swappedLocked = promoted.swappedLocked;
+        exeTemp = null;
+      } catch (error) {
+        try { fs.rmSync(exeTemp, { force: true }); } catch { /* ignore */ }
+        exeTemp = null;
+        if (!exeExistedBefore && !launchExistedBefore) {
+          try { fs.rmSync(launchPath, { force: true }); } catch { /* ignore */ }
+        }
+        return {
+          exePath: null,
+          reason: `copying the launcher to ${exePath} failed: ${errorText(error)}`,
+          reasonCode: "copy_failed",
+        };
+      }
+    }
+
+    return { exePath, reason: null, swappedLocked };
   } catch (error) {
-    return { exePath: null, reason: `writing the launcher in ${input.dir} failed: ${errorText(error)}` };
+    if (exeTemp) {
+      try { fs.rmSync(exeTemp, { force: true }); } catch { /* ignore */ }
+    }
+    if (launchTemp) {
+      try { fs.rmSync(launchTemp, { force: true }); } catch { /* ignore */ }
+    }
+    return {
+      exePath: null,
+      reason: `writing the launcher in ${input.dir} failed: ${errorText(error)}`,
+      reasonCode: "write_failed",
+    };
   }
 }
 

@@ -7,6 +7,12 @@ import { defaultHomeSpellings } from "../../../shared/adeDirNames";
 import type { AdeCliAutoInstall, GlobalState } from "../state/globalState";
 import { runningAppImagePath } from "../native/runningAppImage";
 import type { createAdeCliService } from "./adeCliService";
+import {
+  cleanupWindowsCliLauncherLeftovers,
+  isWindowsCliLauncherBinaryCurrent,
+  readAdeLaunchFile,
+  resolveWindowsCliLauncherSource,
+} from "./windowsCliLauncher";
 
 /**
  * Installing the app is the opt-in for the `ade` command, exactly as running
@@ -85,25 +91,51 @@ function appImageShimNamesAnotherFile(shimPath: string, appImage: string): boole
   return shim.includes("ADE_APPIMAGE_CLI=1") && !shim.includes(`'${appImage.replace(/'/g, "'\\''")}'`);
 }
 
-function readPackagedChannel(binDir: string): string {
+function readPackagedChannelFromCliDir(cliDir: string): string {
   try {
-    return fs.readFileSync(path.join(binDir, "..", "channel"), "utf8").trim().toLowerCase();
+    return fs.readFileSync(path.join(cliDir, "channel"), "utf8").trim().toLowerCase();
   } catch {
     return "";
   }
+}
+
+function readPackagedChannel(binDir: string): string {
+  return readPackagedChannelFromCliDir(path.join(binDir, ".."));
+}
+
+function windowsLaunchPathForShim(shimPath: string): string {
+  return shimPath.replace(/\.cmd$/i, ".launch");
+}
+
+function windowsExePathForShim(shimPath: string): string {
+  return shimPath.replace(/\.cmd$/i, ".exe");
 }
 
 /**
  * Before the fix, a Windows Alpha build ran `install-path.cmd` with no target,
  * which wrote the Stable `ade.cmd` and `daex.cmd` running the Alpha wrapper, so
  * a person's `ade` reached the Alpha brain. Stable repairs its own names: true
- * when the shim at `shimPath` runs another install's `ade-cli\bin` wrapper
- * whose packaged channel differs from this install's. A shim that runs a moved
- * or removed install of the same channel, or a file another tool wrote, is left
- * as it is.
+ * when the shim at `shimPath` (or its sibling `.launch` file) runs another
+ * install's `ade-cli` whose packaged channel differs from this install's. A
+ * shim that runs a moved or removed install of the same channel, or a file
+ * another tool wrote, is left as it is.
  */
-function windowsShimRunsAnotherChannel(shimPath: string, ownBinDir: string | null): boolean {
-  if (process.platform !== "win32" || !ownBinDir) return false;
+function windowsShimRunsAnotherChannel(
+  shimPath: string,
+  ownBinDir: string | null,
+  platform: NodeJS.Platform = process.platform,
+): boolean {
+  if (platform !== "win32" || !ownBinDir) return false;
+  const ownChannel = readPackagedChannel(ownBinDir);
+  const ownCliDir = path.resolve(ownBinDir, "..");
+  const launch = readAdeLaunchFile(windowsLaunchPathForShim(shimPath));
+  const launchEntry = launch?.args[0]?.trim();
+  if (launchEntry) {
+    const launchCliDir = path.dirname(launchEntry);
+    if (!pathsEqual(path.resolve(launchCliDir), ownCliDir, platform) && fs.existsSync(launchCliDir)) {
+      if (readPackagedChannelFromCliDir(launchCliDir) !== ownChannel) return true;
+    }
+  }
   let shim: string;
   try {
     if (fs.statSync(shimPath).size > 64 * 1024) return false;
@@ -114,9 +146,9 @@ function windowsShimRunsAnotherChannel(shimPath: string, ownBinDir: string | nul
   const target = /"([^"\r\n]*[\\/]ade-cli[\\/]bin[\\/][^"\\/\r\n]+)"/i.exec(shim)?.[1];
   if (!target) return false;
   const targetBinDir = path.dirname(target);
-  if (pathsEqual(path.resolve(targetBinDir), path.resolve(ownBinDir))) return false;
+  if (pathsEqual(path.resolve(targetBinDir), path.resolve(ownBinDir), platform)) return false;
   if (!fs.existsSync(targetBinDir)) return false;
-  return readPackagedChannel(targetBinDir) !== readPackagedChannel(ownBinDir);
+  return readPackagedChannel(targetBinDir) !== ownChannel;
 }
 
 function isSameFile(first: string, second: string): boolean {
@@ -211,14 +243,27 @@ async function attemptAdeCliAutoInstall(
   let staleAppImageShim = false;
   let foreignChannelShim = false;
   if (appImage != null || platform === "win32") {
-    const { terminalCommandPath, installTargetPath, bundledBinDir, installAvailable } = await readStatus();
+    const {
+      command,
+      aliasCommand,
+      terminalCommandPath,
+      installTargetPath,
+      bundledBinDir,
+      installAvailable,
+    } = await readStatus();
     if (isIsolatedOrScratchLaunch(env, bundledBinDir, platform)) return "disabled";
+    if (platform === "win32") {
+      // Sweep any `<command>.exe.old.*` / `<command>.launch.old.*` leftovers
+      // from an earlier upgrade that swapped a running launcher aside.
+      const ownNames = [command, ...(aliasCommand ? [aliasCommand] : [])];
+      cleanupWindowsCliLauncherLeftovers(path.dirname(installTargetPath), ownNames);
+    }
     if (appImage != null) {
       // Another `ade` first on PATH is the user's choice; installing would reorder it.
       staleAppImageShim = (terminalCommandPath == null || isSameFile(terminalCommandPath, installTargetPath))
         && appImageShimNamesAnotherFile(installTargetPath, appImage);
     }
-    foreignChannelShim = installAvailable && windowsShimRunsAnotherChannel(installTargetPath, bundledBinDir);
+    foreignChannelShim = installAvailable && windowsShimRunsAnotherChannel(installTargetPath, bundledBinDir, platform);
     if (foreignChannelShim) {
       args.logger.info("ade_cli.foreign_channel_shim_repair", { installTargetPath });
     }
@@ -227,7 +272,11 @@ async function attemptAdeCliAutoInstall(
   const state = args.readState();
   if (state.adeCliAutoInstall && !repair) {
     const aliasResult = await ensureDaexAlias(args, state.adeCliAutoInstall, readStatus);
-    return aliasResult === "disabled" ? "disabled" : "already-settled";
+    if (aliasResult === "disabled") return "disabled";
+    if (platform === "win32") {
+      await ensureWindowsTerminalLauncher(args, readStatus);
+    }
+    return "already-settled";
   }
 
   const settle = (marker: AdeCliAutoInstall): void => {
@@ -385,4 +434,76 @@ async function ensureDaexAlias(
     message: result.ok ? "the installer ran but did not write the daex command" : result.message,
   });
   return "done";
+}
+
+function windowsTerminalLauncherUpToDate(
+  shimPath: string,
+  expectedEntryPath: string,
+  launcherSource: string,
+): boolean {
+  const exePath = windowsExePathForShim(shimPath);
+  const launchPath = windowsLaunchPathForShim(shimPath);
+  if (!pathEntryExists(exePath)) return false;
+  if (!isWindowsCliLauncherBinaryCurrent(launcherSource, exePath)) return false;
+  const parsed = readAdeLaunchFile(launchPath);
+  const entry = parsed?.args[0]?.trim();
+  if (!entry) return false;
+  return pathsEqual(path.resolve(entry), path.resolve(expectedEntryPath), "win32");
+}
+
+/**
+ * Windows only: ensure an existing DAEX-owned `.cmd` Terminal install also has
+ * its native `.exe` + `.launch` files pointing at this build (for installs that
+ * upgraded from `.cmd`-only without running the NSIS installer, or after an
+ * earlier launcher fallback). Never modifies User PATH (`keepPath: true`) and
+ * attempts at most once per app version.
+ */
+async function ensureWindowsTerminalLauncher(
+  args: AdeCliAutoInstallArgs,
+  readStatus: () => Promise<Awaited<ReturnType<AdeCliAutoInstallArgs["adeCli"]["getStatus"]>>>,
+): Promise<void> {
+  const status = await readStatus();
+  if (!status.installAvailable || !status.bundledBinDir) return;
+  if (!isDaexOwnCommand(status.installTargetPath)) return;
+  const resourcesPath = path.resolve(status.bundledBinDir, "..", "..");
+  const launcherSource = resolveWindowsCliLauncherSource({ resourcesPath, includeStandaloneFallback: false });
+  if (!launcherSource) return;
+  const expectedEntryPath = path.join(resourcesPath, "ade-cli", "cli.cjs");
+
+  const shimsToCheck = [status.installTargetPath];
+  if (status.aliasInstallTargetPath && isDaexOwnCommand(status.aliasInstallTargetPath)) {
+    shimsToCheck.push(status.aliasInstallTargetPath);
+  }
+  if (shimsToCheck.every((shimPath) => windowsTerminalLauncherUpToDate(shimPath, expectedEntryPath, launcherSource))) {
+    return;
+  }
+
+  const currentMarker = args.readState().adeCliAutoInstall;
+  if (!currentMarker || currentMarker.windowsLauncherAttemptVersion === args.appVersion) {
+    return;
+  }
+
+  const updateMarker = (fields: Partial<AdeCliAutoInstall>): void => {
+    const current = args.readState();
+    if (!current.adeCliAutoInstall) return;
+    args.writeState({ ...current, adeCliAutoInstall: { ...current.adeCliAutoInstall, ...fields } });
+  };
+
+  const result = await args.adeCli.installForUser({ keepPath: true });
+  updateMarker({ windowsLauncherAttemptVersion: args.appVersion });
+  const ready = result.ok && shimsToCheck.every((shimPath) => windowsTerminalLauncherUpToDate(shimPath, expectedEntryPath, launcherSource));
+  if (ready) {
+    args.logger.info("ade_cli.windows_launcher_installed", {
+      command: status.command,
+      aliasCommand: status.aliasCommand ?? null,
+      targetDir: path.dirname(status.installTargetPath),
+    });
+    return;
+  }
+  args.logger.warn("ade_cli.windows_launcher_upgrade_failed", {
+    command: status.command,
+    targetDir: path.dirname(status.installTargetPath),
+    appVersion: args.appVersion,
+    message: result.ok ? "the installer ran but did not materialize the native Windows launcher" : result.message,
+  });
 }
