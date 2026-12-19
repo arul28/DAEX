@@ -228,6 +228,15 @@ Label, author and assignee filters search GitHub (`pr.searchGithubPrs`, GraphQL
 `search`, 50 a page). Until GitHub answers, the loaded rows are narrowed
 locally with a note. Filters live in the warm cache, not the URL.
 
+Paste a complete GitHub pull request URL into an empty PR search field
+or select the whole query and paste. The PR opens immediately by owner,
+repository and number. The previous filter stays available. Ordinary typing,
+pastes inside a filter, bare numbers and issue links stay in search.
+A link to another repository can show a read-only preview. GitHub-only PRs
+need a matching project repository for edits and lane actions.
+The phone's direct GitHub view can open links for its active repository.
+For a different repository it shows which project to open.
+
 ### GitHub read failure ladder
 
 `githubReadBackoff.ts` keys `snapshot:<owner>/<repo>` and

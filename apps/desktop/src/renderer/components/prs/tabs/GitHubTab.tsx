@@ -28,6 +28,7 @@ import {
   GITHUB_TAB_REVISIT_CACHE_TTL_MS,
   GITHUB_TAB_SNAPSHOT_FRESH_MS,
   buildSyntheticUnmappedPr,
+  findSelectionTargetItem,
   githubCoordKey,
   selectionTargetForItem,
   formatGitHubSnapshotError,
@@ -555,7 +556,11 @@ export function GitHubTab({
     if (!selectedItem) return null;
     if (selectedItem.linkedPrId) {
       const linked = prsByIdMap.get(selectedItem.linkedPrId);
-      if (linked) return linked;
+      // GitHub's immutable PR node ID survives a repository rename. An
+      // old owner/name alone is not proof, since GitHub can reuse it.
+      if (linked && linked.githubPrNumber === selectedItem.githubPrNumber
+        && ((linked.githubNodeId && linked.githubNodeId === selectedItem.id)
+          || githubCoordKey(linked) === githubCoordKey(selectedItem))) return linked;
     }
     // Prefer the local row by GitHub coordinates when a stale snapshot has lost
     // its link (or carries a foreign machine's link id).
@@ -573,6 +578,13 @@ export function GitHubTab({
   // local row arrives, treat it as coordinate-backed rather than manufacturing
   // a row-backed PR id that cannot be read from this machine.
   const selectedIsUnmapped = Boolean(selectedItem && !selectedLocalPr);
+  // GitHub can read a pasted URL in another repository. The host only
+  // accepts writes by synthetic ID for the current project's repository.
+  const readOnly = Boolean(selectedIsUnmapped && selectedItem && (
+    !snapshot?.repo
+    || selectedItem.repoOwner.toLowerCase() !== snapshot.repo.owner.toLowerCase()
+    || selectedItem.repoName.toLowerCase() !== snapshot.repo.name.toLowerCase()
+  ));
   // The lane lives on another machine. Its ids belong to that machine, so the
   // tab machine is never asked about them.
   const selectedForeignLink = React.useMemo(
@@ -756,7 +768,7 @@ export function GitHubTab({
       ? cachedSelectedItem
       : null;
     setFilter(state);
-    setSelectedItemIdsByFilter((prev) => ({ ...prev, [filter]: selectedItemId, [state]: nextSelectedItemId }));
+    setSelectedItemIdsByFilter((prev) => ({ ...prev, [filter]: selectedItemId ?? prev[filter], [state]: nextSelectedItemId }));
     setSelectedItemId(nextSelectedItemId);
     // Clearing an explicit deep link via a filter switch is a deliberate
     // empty selection. Do not let the snapshot auto-initializer immediately
@@ -930,7 +942,8 @@ export function GitHubTab({
     // ADE maintains itself, and breaking it by hand only loses the chat and
     // proof provenance attached to the PR.
     unmapped: selectedIsUnmapped,
-    provisional: Boolean(selectedPrTarget && !selectedTargetResolved),
+    provisional: selectedIsUnmapped && !selectedTargetResolved,
+    readOnly,
     githubCoords: selectedIsUnmapped ? selectedGithubCoords : null,
     unmappedAffordance: selectedIsUnmapped && selectedTargetResolved ? unmappedAffordance : null,
     laneMachineChip: selectedLinkedPr ? machineIndex.boundChip : null,
@@ -946,6 +959,14 @@ export function GitHubTab({
       <GitHubTabView
         chrome={{
           ...listFilterChrome,
+          onOpenPr: (target) => {
+            pendingRestoredSelectedItemIdRef.current = null;
+            pendingSelectedItemIdRef.current = null;
+            const item = findSelectionTargetItem(displayedItems, target);
+            // The route selects the destination bucket. A row click would
+            // also replace the remembered selection in the current bucket.
+            onSelectPr(item?.linkedPrId ?? null, item ? selectionTargetForItem(item) : target);
+          },
           repoLabel,
           syncing,
           syncedAt: snapshot?.syncedAt ?? null,

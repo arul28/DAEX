@@ -165,6 +165,7 @@ struct PrDetailView: View {
 
   private var canUpdateCurrentPrMetadata: Bool {
     canRunPrActions && (capabilities?.canUpdateDescription ?? true)
+      && (routedGitHubCoordinates == nil || snapshot?.detail != nil)
   }
 
   private var shouldShowCloseAction: Bool {
@@ -207,20 +208,35 @@ struct PrDetailView: View {
   }
 
   private var hasPrDetailData: Bool {
-    pr != nil || githubItem != nil || snapshot != nil
+    if pr != nil { return true }
+    guard routedGitHubCoordinates != nil else { return githubItem != nil || snapshot != nil }
+    // Pasting a URL gives us a read target. Wait for the matching row, or
+    // for both parts of an older host's detail response, to show the PR.
+    if let githubItem {
+      return prSyntheticGitHubId(for: githubItem).caseInsensitiveCompare(prId) == .orderedSame
+    }
+    return snapshot?.detail?.prId.caseInsensitiveCompare(prId) == .orderedSame
+      && snapshot?.status?.prId.caseInsensitiveCompare(prId) == .orderedSame
+  }
+
+  private var routedRepository: String? {
+    guard let coords = routedGitHubCoordinates else { return nil }
+    return "\(coords.repoOwner)/\(coords.repoName)"
   }
 
   /// The id every PR mutation is sent with, or nil when this screen cannot name
   /// a PR to act on at all.
   ///
   /// A PR that ADE holds no local row for still has one: the host resolves the
-  /// synthetic `gh:owner/repo#number` form straight to the GitHub API. Merge,
+  /// synthetic `gh:owner/repo#number` form for the project's repository. Merge,
   /// close, reopen, comment, labels, reviewers and re-run are all plain GitHub
   /// calls, so a local lane link is not a precondition for any of them.
   private var actionablePrId: String? {
     if let pr { return pr.id }
+    if routedGitHubCoordinates != nil {
+      return hasPrDetailData && belongsToProject ? prId : nil
+    }
     if let linked = githubItem?.linkedPrId { return linked }
-    if routedGitHubCoordinates != nil { return prId }
     if let githubItem,
       !githubItem.repoOwner.isEmpty,
       !githubItem.repoName.isEmpty,
@@ -324,6 +340,7 @@ struct PrDetailView: View {
   }
 
   private var unavailablePrLabel: String {
+    if let routedRepository, let routedPrNumber { return "\(routedRepository) #\(routedPrNumber)" }
     if let routedPrNumber {
       return "#\(routedPrNumber)"
     }
@@ -381,7 +398,7 @@ struct PrDetailView: View {
       repoName: githubItem?.repoName ?? requestedRepoName ?? "",
       githubPrNumber: githubItem?.githubPrNumber ?? routedPrNumber ?? 0,
       githubUrl: githubItem?.githubUrl ?? "",
-      title: githubItem?.title ?? routedPrNumber.map { "Pull request #\($0)" } ?? "Pull request",
+      title: githubItem?.title ?? detail?.title ?? routedPrNumber.map { "Pull request #\($0)" } ?? "Pull request",
       state:
         detail?.isDraft == true || githubItem?.isDraft == true
           ? "draft"
@@ -468,16 +485,25 @@ struct PrDetailView: View {
   }
 
 
+  // The coordinate endpoint returns a GitHub item even for other projects.
+  // Its default "repo" scope alone does not authorize mutations or lane links.
+  private var belongsToProject: Bool {
+    guard githubItem?.scope != "external" else { return false }
+    guard routedGitHubCoordinates != nil else { return true }
+    guard let repo = syncService.cachedGitHubPullRequestSnapshot()?.repo else { return false }
+    return requestedRepoScope?.matches(owner: repo.owner, name: repo.name) == true
+  }
+
   private var canAutoMapCurrentPr: Bool {
     isLive && !isDetailBusy && syncService.supportsRemoteAction("prs.createLaneFromPrBranch")
-      && githubItem?.scope != "external"
+      && belongsToProject && hasActionablePrId
       && !currentPr.repoOwner.isEmpty && !currentPr.repoName.isEmpty
       && currentPr.githubPrNumber > 0
   }
 
   private var canMapCurrentPr: Bool {
     isLive && !isDetailBusy && githubItem != nil
-      && githubItem?.scope != "external"
+      && belongsToProject && hasActionablePrId
       && syncService.supportsRemoteAction("prs.linkToLane")
   }
 
@@ -1345,7 +1371,9 @@ struct PrDetailView: View {
         githubItem: githubItem ?? fallbackGitHubItem,
         routeCoordinates: routeCoordinates
       )
-      let sidecarPrId = snapshotPrId ?? githubItem?.linkedPrId ?? prId
+      // Only a row checked against the requested repository can replace a
+      // coordinate route. A cached link can belong to a different project.
+      let sidecarPrId = snapshotPrId ?? (routeCoordinates == nil ? githubItem?.linkedPrId : nil) ?? prId
 
       if shouldFetchLiveSidecars {
         if let coords, syncService.supportsRemoteAction("prs.getMobileGithubDetail") {
@@ -1384,7 +1412,9 @@ struct PrDetailView: View {
             unavailableParts: mobileDetail.unavailableParts
           )
           if pr == nil {
-            githubItem = mobileDetail.item
+            var item = mobileDetail.item
+            if githubItem?.scope == "external" { item.scope = "external" }
+            githubItem = item
           }
           snapshot = merged
           if !unavailable.contains("review_threads") {
@@ -1650,9 +1680,9 @@ struct PrDetailView: View {
     successText: (@MainActor () -> String?)? = nil,
     onSuccess: @escaping @MainActor () -> Void = {}
   ) {
+    guard let actionablePrId else { return }
     let service = syncService
     let key = detailActionKey
-    let actionablePrId = effectivePrId
     service.runDurablePrAction(
       key: key,
       label: label,
@@ -1952,6 +1982,7 @@ struct PrDetailView: View {
     return PrDuoDetailModel(
       title: currentPr.title,
       number: displayedPrNumber ?? currentPr.githubPrNumber,
+      repository: routedRepository,
       state: state,
       author: snapshot?.detail?.author.login ?? githubItem?.author,
       description: cleanedDescription,
@@ -2222,6 +2253,7 @@ private final class PrLandOutcomeBox {
 struct PrDuoDetailModel {
   var title: String
   var number: Int
+  var repository: String? = nil
   var state: String
   var author: String?
   var description: String
@@ -2267,7 +2299,8 @@ struct PrDuoDetailModel {
 
   /// "#1367 · arul28": beside the state pill under the title.
   var metaLine: String {
-    (["#\(number)"] + [author].compactMap { $0 }.filter { !$0.isEmpty })
+    let location = repository.map { "\($0) #\(number)" } ?? "#\(number)"
+    return ([location] + [author].compactMap { $0 }.filter { !$0.isEmpty })
       .joined(separator: " · ")
   }
 
@@ -2578,7 +2611,8 @@ struct PrDuoDetail<Header: View, Overflow: View>: View {
           Text(model.metaLine)
             .font(.subheadline)
             .foregroundStyle(ADEColor.textSecondary)
-            .lineLimit(1)
+            .lineLimit(model.repository == nil ? 1 : nil)
+            .fixedSize(horizontal: false, vertical: true)
         }
       }
       .frame(maxWidth: .infinity, alignment: .leading)
