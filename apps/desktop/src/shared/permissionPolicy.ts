@@ -131,14 +131,34 @@ export function normalizePermissionPolicy(
 }
 
 const CTO_UNDERSCORE_PREFIX = CTO_MCP_SERVER_NAME.replace(/-/g, "_");
+const DAEX_APPS_UNDERSCORE_PREFIX = DAEX_APPS_MCP_SERVER_NAME.replace(/-/g, "_");
+const LEGACY_CTO_UNDERSCORE_PREFIX = LEGACY_CTO_MCP_SERVER_NAME.replace(/-/g, "_");
+
+const DAEX_FOLDED_SERVER_CANONICAL: Readonly<Record<string, string>> = {
+  [CTO_UNDERSCORE_PREFIX]: CTO_MCP_SERVER_NAME,
+  [DAEX_APPS_UNDERSCORE_PREFIX]: DAEX_APPS_MCP_SERVER_NAME,
+  [LEGACY_CTO_UNDERSCORE_PREFIX]: LEGACY_CTO_MCP_SERVER_NAME,
+};
+
+/**
+ * Normalize underscore-folded DAEX-owned server spellings (`daex_cto` →
+ * `daex-cto`, `daex_apps` → `daex-apps`, `ade_cto` → `ade-cto`) consistently
+ * across every parser branch so deny rules and allow rules always compare the
+ * same server name, while preserving legacy `ade-cto`'s directional allow
+ * semantics separately from `daex-cto`.
+ */
+function canonicalDaexMcpServerName(server: string): string {
+  const trimmed = server.trim();
+  return DAEX_FOLDED_SERVER_CANONICAL[trimmed.toLowerCase()] ?? trimmed;
+}
 
 const DAEX_MCP_SERVER_PREFIXES: ReadonlyArray<{ prefix: string; server: string }> = [
   { prefix: CTO_MCP_SERVER_NAME, server: CTO_MCP_SERVER_NAME },
   { prefix: CTO_UNDERSCORE_PREFIX, server: CTO_MCP_SERVER_NAME },
   { prefix: DAEX_APPS_MCP_SERVER_NAME, server: DAEX_APPS_MCP_SERVER_NAME },
-  { prefix: DAEX_APPS_MCP_SERVER_NAME.replace(/-/g, "_"), server: DAEX_APPS_MCP_SERVER_NAME },
+  { prefix: DAEX_APPS_UNDERSCORE_PREFIX, server: DAEX_APPS_MCP_SERVER_NAME },
   { prefix: LEGACY_CTO_MCP_SERVER_NAME, server: LEGACY_CTO_MCP_SERVER_NAME },
-  { prefix: LEGACY_CTO_MCP_SERVER_NAME.replace(/-/g, "_"), server: LEGACY_CTO_MCP_SERVER_NAME },
+  { prefix: LEGACY_CTO_UNDERSCORE_PREFIX, server: LEGACY_CTO_MCP_SERVER_NAME },
 ];
 
 function parseDaexServerPrefixedMcpName(
@@ -194,7 +214,7 @@ export function parseMcpToolName(name: string): { server: string; tool: string }
     const rest = trimmed.slice(form.prefix);
     const at = rest.indexOf(form.separator);
     if (at <= 0) return null;
-    const server = rest.slice(0, at);
+    const server = canonicalDaexMcpServerName(rest.slice(0, at));
     const tool = rest.slice(at + form.separator.length);
     if (server.length === 0 || tool.length === 0) return null;
     return { server, tool };
@@ -205,7 +225,7 @@ export function parseMcpToolName(name: string): { server: string; tool: string }
     if (daexPrefixed) return daexPrefixed;
     const at = rest.indexOf("_");
     if (at <= 0) return null;
-    const server = rest.slice(0, at);
+    const server = canonicalDaexMcpServerName(rest.slice(0, at));
     const tool = rest.slice(at + 1);
     if (server.length === 0 || tool.length === 0) return null;
     return { server, tool };
@@ -222,9 +242,9 @@ export function parseMcpToolName(name: string): { server: string; tool: string }
  */
 export function neutralToolNameToClaude(name: string): string {
   const trimmed = name.trim();
-  if (trimmed.toLowerCase().startsWith("mcp__")) return trimmed;
   const parsed = parseMcpToolName(trimmed);
-  return parsed ? `mcp__${parsed.server}__${parsed.tool}` : trimmed;
+  if (parsed) return `mcp__${parsed.server}__${parsed.tool}`;
+  return trimmed;
 }
 
 /**
@@ -257,9 +277,9 @@ const MCP_SERVER_RENAMES: Readonly<Record<string, string>> = { [LEGACY_CTO_MCP_S
  * DENY rule for `server` matches.
  */
 export function mcpServerNameAliases(server: string): string[] {
-  const trimmed = server.trim();
-  const folded = trimmed.toLowerCase();
-  const names = [trimmed];
+  const canonical = canonicalDaexMcpServerName(server);
+  const folded = canonical.toLowerCase();
+  const names = [canonical];
   const renamed = MCP_SERVER_RENAMES[folded];
   if (renamed) names.push(renamed);
   for (const [oldName, newName] of Object.entries(MCP_SERVER_RENAMES)) {
@@ -273,14 +293,14 @@ export function mcpServerNameAliases(server: string): string[] {
  * rule for `server` covers.
  */
 function mcpServerAllowAliases(server: string): string[] {
-  const trimmed = server.trim();
-  const renamed = MCP_SERVER_RENAMES[trimmed.toLowerCase()];
-  return renamed ? [trimmed, renamed] : [trimmed];
+  const canonical = canonicalDaexMcpServerName(server);
+  const renamed = MCP_SERVER_RENAMES[canonical.toLowerCase()];
+  return renamed ? [canonical, renamed] : [canonical];
 }
 
 /** Whether an allow rule for `ruleServer` covers MCP server `server`. */
 function allowRuleCoversServer(ruleServer: string, server: string): boolean {
-  const wanted = server.trim().toLowerCase();
+  const wanted = canonicalDaexMcpServerName(server).toLowerCase();
   return mcpServerAllowAliases(ruleServer).some((name) => name.toLowerCase() === wanted);
 }
 
@@ -298,9 +318,9 @@ function withClaudeServerAliases(
   for (const entry of entries) {
     if (!entry.toLowerCase().startsWith("mcp__")) continue;
     const parsed = parseMcpToolName(entry);
-    const server = parsed?.server ?? entry.slice("mcp__".length);
+    const server = parsed?.server ?? canonicalDaexMcpServerName(entry.slice("mcp__".length));
     if (!server || server.includes("__")) continue;
-    for (const alias of aliasesFor(server).slice(1)) {
+    for (const alias of aliasesFor(server)) {
       const aliased = parsed ? `mcp__${alias}__${parsed.tool}` : `mcp__${alias}`;
       if (!out.includes(aliased)) out.push(aliased);
     }

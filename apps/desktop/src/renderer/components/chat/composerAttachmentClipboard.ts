@@ -14,7 +14,6 @@ import type { ComposerClipboardAttachmentRef } from "../../../shared/composerCli
 import { registerAccountOwnedCache } from "../../state/accountOwnedCaches";
 import { attachmentMachine, rememberAttachmentMachine } from "./draftAttachmentSources";
 import {
-  hasHeldAttachmentBytesInMemory,
   heldAttachmentsToCarry,
   holdAttachmentBytes,
   isHeldAttachmentPath,
@@ -83,8 +82,8 @@ export function rewritePastedAttachmentTokens(
   let out = "";
   let cursor = 0;
   for (const match of matches) {
-    const replacement = replacements.get(match.token);
-    if (!replacement) continue;
+    if (!replacements.has(match.token)) continue;
+    const replacement = replacements.get(match.token) ?? "";
     out += text.slice(cursor, match.start) + replacement;
     cursor = match.end;
   }
@@ -115,21 +114,48 @@ export function collectCopiedComposerAttachmentIds(
 /**
  * Resolve opaque attachment handles from a pasted ADE clipboard payload into
  * destination composer attachments, rewriting any renumbered inline tokens.
+ *
+ * Held (`ade-held:`) attachments always keep independent ownership across
+ * composers: if the destination already owns that exact path we reuse it,
+ * otherwise we allocate a fresh held copy and refuse to alias the source path
+ * when the held budget or snapshot cannot hold an independent copy.
  */
 export function restoreCopiedComposerAttachments(args: {
   text: string;
   refs: readonly ComposerClipboardAttachmentRef[];
   existingAttachments: readonly AgentChatFileRef[];
-}): { text: string; added: AgentChatFileRef[] } {
+  maxAdded?: number;
+}): {
+  text: string;
+  added: AgentChatFileRef[];
+  dropped: AgentChatFileRef[];
+  limitSkipped: AgentChatFileRef[];
+} {
   const nextAttachments = [...args.existingAttachments];
   const added: AgentChatFileRef[] = [];
+  const dropped: AgentChatFileRef[] = [];
+  const limitSkipped: AgentChatFileRef[] = [];
   const tokenMap = new Map<string, AgentChatFileRef>();
+  const removedTokens = new Set<string>();
+  const maxAdded = typeof args.maxAdded === "number" && Number.isFinite(args.maxAdded)
+    ? Math.max(0, Math.floor(args.maxAdded))
+    : null;
   for (const ref of args.refs) {
     const entry = copiedComposerAttachments.get(ref.id);
     if (!entry) continue;
     // Refresh LRU order on read so actively pasted attachments evict last.
     copiedComposerAttachments.delete(ref.id);
     copiedComposerAttachments.set(ref.id, entry);
+    const existingSamePath = nextAttachments.find((candidate) => candidate.path === entry.attachment.path);
+    if (existingSamePath) {
+      tokenMap.set(ref.token, existingSamePath);
+      continue;
+    }
+    if (maxAdded !== null && added.length >= maxAdded) {
+      limitSkipped.push(entry.attachment);
+      removedTokens.add(ref.token);
+      continue;
+    }
     let resolved: AgentChatFileRef | null = null;
     if (isHeldAttachmentPath(entry.attachment.path)) {
       if (entry.carriedHeld) {
@@ -140,16 +166,16 @@ export function restoreCopiedComposerAttachments(args: {
         });
         if (heldPath) resolved = { ...entry.attachment, path: heldPath };
       }
-      // If the 64 MB held budget is full (`holdAttachmentBytes` returned null)
-      // or bytes were not carried, reuse the live in-memory held copy instead
-      // of silently dropping the attachment.
-      if (!resolved && hasHeldAttachmentBytesInMemory(entry.attachment.path)) {
-        resolved = { ...entry.attachment };
+      // Never alias another composer's held path when an independent copy
+      // cannot be kept: removing or sending the source chip would wipe both.
+      if (!resolved) {
+        dropped.push(entry.attachment);
+        removedTokens.add(ref.token);
+        continue;
       }
     } else {
       resolved = { ...entry.attachment };
     }
-    if (!resolved) continue;
     const existing = nextAttachments.find((candidate) => candidate.path === resolved.path);
     if (existing) {
       tokenMap.set(ref.token, existing);
@@ -159,7 +185,9 @@ export function restoreCopiedComposerAttachments(args: {
       tokenMap.set(ref.token, resolved);
     }
   }
-  if (tokenMap.size === 0) return { text: args.text, added };
+  if (tokenMap.size === 0 && removedTokens.size === 0) {
+    return { text: args.text, added, dropped, limitSkipped };
+  }
   const nextLabels = labelAttachments(nextAttachments);
   const tokenByPath = new Map<string, string>();
   for (let index = 0; index < nextAttachments.length; index += 1) {
@@ -172,8 +200,13 @@ export function restoreCopiedComposerAttachments(args: {
     const destToken = tokenByPath.get(resolved.path);
     if (destToken && destToken !== sourceToken) replacements.set(sourceToken, destToken);
   }
+  for (const token of removedTokens) {
+    replacements.set(token, "");
+  }
   return {
     text: rewritePastedAttachmentTokens(args.text, replacements),
     added,
+    dropped,
+    limitSkipped,
   };
 }

@@ -8189,6 +8189,43 @@ function AgentChatComposerImpl({
   };
 
   /**
+   * Collect attachment paths whose chips live exclusively inside the current
+   * rich-editor selection and will therefore be deleted when pasting over it.
+   */
+  const collectReplacedAttachmentPathsInSelection = (): Set<string> => {
+    const replaced = new Set<string>();
+    const editor = useRichComposer ? richEditorRef.current : null;
+    if (!editor) return replaced;
+    const selection = window.getSelection();
+    const activeRange = selection && selection.rangeCount > 0 && editor.contains(selection.getRangeAt(0).commonAncestorContainer)
+      ? selection.getRangeAt(0)
+      : richSelectionRef.current && editor.contains(richSelectionRef.current.commonAncestorContainer)
+        ? richSelectionRef.current
+        : null;
+    if (!activeRange || activeRange.collapsed) return replaced;
+    const chips = Array.from(editor.querySelectorAll<HTMLElement>("[data-composer-attachment-path]"));
+    const remainingOutside = new Set<string>();
+    const inside = new Set<string>();
+    const chipRange = document.createRange();
+    for (const chip of chips) {
+      const path = chip.dataset.composerAttachmentPath;
+      if (!path) continue;
+      chipRange.selectNode(chip);
+      const overlaps = activeRange.compareBoundaryPoints(Range.START_TO_END, chipRange) > 0
+        && activeRange.compareBoundaryPoints(Range.END_TO_START, chipRange) < 0;
+      if (overlaps) {
+        inside.add(path);
+      } else {
+        remainingOutside.add(path);
+      }
+    }
+    for (const path of inside) {
+      if (!remainingOutside.has(path)) replaced.add(path);
+    }
+    return replaced;
+  };
+
+  /**
    * Restore chips from an ADE clipboard payload. Registering the labels first
    * is what makes a cross-chat paste work: the rebuild filter only promotes a
    * mention token it has a label for, and a new chat's registry starts empty.
@@ -8203,14 +8240,37 @@ function AgentChatComposerImpl({
     }
 
     let pastedText = payload.text;
+    let addedAttachments: AgentChatFileRef[] = [];
     if (payload.attachments?.length && !attachmentPersistenceUnavailableReason && !composerInputLocked) {
+      const replacedPaths = collectReplacedAttachmentPathsInSelection();
+      const effectiveExisting = replacedPaths.size
+        ? attachmentsRef.current.filter((candidate) => !replacedPaths.has(candidate.path))
+        : attachmentsRef.current;
+      const effectiveSlotsUsed = Math.max(0, attachmentSlotsUsed - replacedPaths.size);
+      const maxAdded = parallelChatMode
+        ? Math.max(0, PARALLEL_CHAT_MAX_ATTACHMENTS - effectiveSlotsUsed)
+        : undefined;
       const pasted = restoreCopiedComposerAttachments({
         text: payload.text,
         refs: payload.attachments,
-        existingAttachments: attachmentsRef.current,
+        existingAttachments: effectiveExisting,
+        maxAdded,
       });
       pastedText = pasted.text;
-      for (const attachment of pasted.added) onAddAttachment(attachment);
+      addedAttachments = pasted.added;
+      if (pasted.limitSkipped.length > 0) {
+        setAttachError(`You can attach up to ${PARALLEL_CHAT_MAX_ATTACHMENTS} files for parallel launch.`);
+      } else if (pasted.dropped.length > 0) {
+        const names = pasted.dropped
+          .map((item) => basenameCrossPlatform(item.path) || "attachment")
+          .slice(0, 2)
+          .join(", ");
+        setAttachError(
+          pasted.dropped.length === 1
+            ? `Couldn't paste ${names} — attach the file again directly.`
+            : `Couldn't paste ${pasted.dropped.length} files (${names}) — attach them again directly.`,
+        );
+      }
     }
 
     event.preventDefault();
@@ -8223,9 +8283,14 @@ function AgentChatComposerImpl({
           tokenizeSmartLinksInEditor({ skipSync: true });
         },
       });
+      // Add restored attachments AFTER `insertRichTextQuietly` removes any
+      // chip that the paste replaced, so pasting an attachment on top of
+      // itself is never removed right after being added.
+      for (const attachment of addedAttachments) onAddAttachment(attachment);
       return true;
     }
 
+    for (const attachment of addedAttachments) onAddAttachment(attachment);
     const node = event.currentTarget instanceof HTMLTextAreaElement ? event.currentTarget : null;
     if (!node) return true;
     const currentDraft = getComposerDraft();

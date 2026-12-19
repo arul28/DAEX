@@ -41,7 +41,7 @@ import { scoutRoute, useMainScout } from "../bots/useMainScout";
 import { ProjectScoutSetup } from "../bots/ProjectScoutSetup";
 import { useBotsLoad } from "../../state/botsStore";
 import type { BotSummary } from "../../../shared/types/bots";
-import { DEFAULT_CTO_AVATAR_LOOK } from "../../../shared/types/cto";
+import { DEFAULT_CTO_AVATAR_LOOK, foldCtoPreferenceProvider } from "../../../shared/types/cto";
 import { CtoHeader } from "./CtoHeader";
 import { CtoSidePanel, type CtoPanelTab } from "./CtoSidePanel";
 import { CtoWelcome } from "./CtoWelcome";
@@ -535,7 +535,7 @@ function CtoThreadPage({ active, warm }: { active: boolean; warm: boolean }) {
     const preserveCredentialId = !preservePresetId
       && sameResolvedModel
       && currentCredentialId
-      && current?.provider === selection.provider
+      && foldCtoPreferenceProvider(current?.provider) === foldCtoPreferenceProvider(selection.provider)
       ? currentCredentialId
       : null;
     // Fast mode is a property of the model, not of the picker: carrying a true

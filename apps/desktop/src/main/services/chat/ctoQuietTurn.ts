@@ -64,6 +64,8 @@ export type CtoQuietTurnState = {
   personRespondedInTurn: boolean;
   /** True when the turn spawned or messaged a child/helper so silent fallback can choose 👀 vs 👍. */
   delegatedInTurn: boolean;
+  /** Target CTO tool name dispatched via `callCtoTool` keyed by tool `itemId` / `logicalItemId` for matching `tool_result` checks. */
+  dispatchedCtoTools: Map<string, string>;
 };
 
 export function newCtoQuietTurnState(): CtoQuietTurnState {
@@ -81,6 +83,7 @@ export function newCtoQuietTurnState(): CtoQuietTurnState {
     personWroteInTurn: false,
     personRespondedInTurn: false,
     delegatedInTurn: false,
+    dispatchedCtoTools: new Map(),
   };
 }
 
@@ -243,6 +246,39 @@ function ctoQuietBareToolName(tool: string | null | undefined, mcp?: CtoQuietToo
   return normalized.replace(NAMESPACE_TOOL_PREFIX_RE, "");
 }
 
+function extractCallCtoToolTargetName(args: unknown): string | null {
+  if (!args || typeof args !== "object" || Array.isArray(args)) return null;
+  const raw = (args as Record<string, unknown>).name;
+  return typeof raw === "string" && raw.trim().length > 0 ? raw.trim() : null;
+}
+
+function resolveQuietTurnEffectiveTool(
+  state: CtoQuietTurnState,
+  event: Extract<AgentChatEvent, { type: "tool_call" | "tool_result" }>,
+): { tool: string | null | undefined; mcp: CtoQuietToolMcpSource } {
+  const bare = ctoQuietBareToolName(event.tool, event.mcp);
+  if (bare !== "callCtoTool") return { tool: event.tool, mcp: event.mcp };
+  const keys = [event.itemId, event.logicalItemId].filter((id): id is string => typeof id === "string" && id.length > 0);
+  if (event.type === "tool_call") {
+    const dispatched = extractCallCtoToolTargetName(event.args);
+    if (dispatched) {
+      for (const key of keys) state.dispatchedCtoTools.set(key, dispatched);
+      return { tool: dispatched, mcp: null };
+    }
+  } else {
+    for (const key of keys) {
+      const dispatched = state.dispatchedCtoTools.get(key);
+      if (dispatched) {
+        if (event.status !== "running") {
+          for (const k of keys) state.dispatchedCtoTools.delete(k);
+        }
+        return { tool: dispatched, mcp: null };
+      }
+    }
+  }
+  return { tool: event.tool, mcp: event.mcp };
+}
+
 export function isNoReplyToolName(tool: string | null | undefined, mcp?: CtoQuietToolMcpSource): boolean {
   return ctoQuietBareToolName(tool, mcp) === "noReply";
 }
@@ -330,6 +366,7 @@ export function stepCtoQuietTurn(state: CtoQuietTurnState, event: AgentChatEvent
     state.personWroteInTurn = false;
     state.personRespondedInTurn = false;
     state.delegatedInTurn = false;
+    state.dispatchedCtoTools.clear();
     // A turn the person stopped starts no hidden review.
     if (event.status === "interrupted") state.correction = null;
     if (state.quiet && (!state.quiet.turnId || event.turnId === state.quiet.turnId)) state.quiet = null;
@@ -404,12 +441,13 @@ export function stepCtoQuietTurn(state: CtoQuietTurnState, event: AgentChatEvent
     return false;
   }
   if (event.type === "tool_call" || event.type === "tool_result") {
+    const effective = resolveQuietTurnEffectiveTool(state, event);
     if (state.silentWake) {
-      if (isNoReplyToolName(event.tool, event.mcp)) return true;
+      if (isNoReplyToolName(effective.tool, effective.mcp)) return true;
       state.silentWake = false;
       state.silentWakePending = false;
     }
-    if (event.type === "tool_call" && isDelegationToolName(event.tool, event.mcp)) {
+    if (event.type === "tool_call" && isDelegationToolName(effective.tool, effective.mcp)) {
       state.delegatedInTurn = true;
     }
     return false;

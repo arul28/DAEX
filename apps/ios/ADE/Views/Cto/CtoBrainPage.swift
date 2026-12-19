@@ -433,10 +433,18 @@ struct CtoBrainPage: View {
     let previousMainId = mainModelId
     let reasoning = nonEmptyTrimmed(pick.reasoning)
     let keepsSameMainModel = previous != nil && workModelIdsEquivalent(option.id, previousMainId)
-    let preservedPresetId = keepsSameMainModel ? nonEmptyTrimmed(previous?.presetId) : nil
+    let previousRuntime = previous.map { ctoRuntimeProvider(modelId: $0.modelId, provider: $0.provider) }
+    let previousNativeModelRuntime = previous?.modelId.map { ctoRuntimeProvider(modelId: $0, provider: nil) }
+    let isReasoningOrFastEdit = keepsSameMainModel && (
+      reasoning != nonEmptyTrimmed(previous?.reasoningEffort)
+      || store.ctoSession.map { pick.fastMode != $0.effectiveFastMode } == true
+    )
+    let preservesPresetRuntime = previousRuntime == pick.runtime
+      || (isReasoningOrFastEdit && previousNativeModelRuntime == pick.runtime)
+    let preservedPresetId = keepsSameMainModel && preservesPresetRuntime ? nonEmptyTrimmed(previous?.presetId) : nil
     let preservedCredentialId: String? = {
       guard keepsSameMainModel, preservedPresetId == nil, let previous,
-            ctoRuntimeProvider(modelId: previous.modelId, provider: previous.provider) == pick.runtime else {
+            previousRuntime == pick.runtime else {
         return nil
       }
       return nonEmptyTrimmed(previous.credentialId)

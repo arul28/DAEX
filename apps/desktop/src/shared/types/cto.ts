@@ -1,4 +1,4 @@
-import type { AgentChatCopilotAutoTier, AgentChatCopilotContextTier } from "./chat";
+import type { AgentChatCopilotAutoTier, AgentChatCopilotContextTier, AgentChatProvider } from "./chat";
 import type { ModelId, OnboardingDetectionResult } from "./core";
 import type {
   LinearCatalogLabel,
@@ -22,6 +22,31 @@ export type CtoCapabilityMode = "full_tooling" | "fallback";
  * CTO v2 starts every CTO over, so there is no v1 record to convert.
  */
 export const CTO_IDENTITY_SCHEMA_VERSION = 2;
+
+/**
+ * Maps a stored `modelPreferences.provider` value (harness name, registry
+ * family, or vendor alias) to the canonical chat provider id, or `null` when
+ * unrecognized/blank. Shared by main and renderer so both agree on one
+ * canonical provider identity for CTO routes.
+ */
+export function foldCtoPreferenceProvider(provider: string | null | undefined): AgentChatProvider | null {
+  const family = (provider ?? "").trim().toLowerCase();
+  if (!family) return null;
+  if (family.includes("claude") || family.includes("anthropic")) return "claude";
+  if (family.includes("codex") || family.includes("openai")) return "codex";
+  if (family === "github-copilot" || family.includes("copilot")) return "copilot";
+  if (family.includes("cursor")) return "cursor";
+  if (family === "xai" || family.includes("grok")) return "grok";
+  if (family.includes("kimi") || family.includes("moonshot")) return "kimi";
+  if (family.includes("droid") || family.includes("factory")) return "droid";
+  if (family === "ollama" || family === "lmstudio" || family.includes("opencode")) return "opencode";
+  if (family.includes("muse")) return "muse";
+  if (family.includes("antigravity")) return "antigravity";
+  if (family.includes("qwen")) return "qwen";
+  if (family.includes("devin")) return "devin";
+  if (family === "pi" || family.startsWith("pi/")) return "pi";
+  return null;
+}
 
 export type CtoIdentity = {
   name: string;

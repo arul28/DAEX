@@ -568,3 +568,69 @@ describe("policyToolLevelMcpServers", () => {
     })).toEqual(["srv"]);
   });
 });
+
+describe("underscore-folded DAEX MCP server normalization (CWE-863)", () => {
+  it("denies mcp_daex_cto_spawnChat when deniedTools uses mcp__daex_cto__spawnChat and daex-cto is auto-approved", () => {
+    const policy: AgentChatPermissionPolicy = {
+      fallback: "ask",
+      autoApproveMcpServers: ["daex-cto"],
+      deniedTools: ["mcp__daex_cto__spawnChat"],
+    };
+    expect(evaluatePermissionPolicy(policy, {
+      toolName: "mcp_daex_cto_spawnChat",
+      provider: "antigravity",
+    })).toBe("deny");
+    expect(evaluatePermissionPolicy(policy, {
+      toolName: "mcp__daex-cto__spawnChat",
+      provider: "claude",
+    })).toBe("deny");
+    expect(evaluatePermissionPolicy(policy, {
+      toolName: "daex_cto.spawnChat",
+      provider: "codex",
+    })).toBe("deny");
+    expect(evaluatePermissionPolicy(policy, {
+      toolName: "mcp_daex_cto_getProjectStatus",
+      provider: "antigravity",
+    })).toBe("allow");
+  });
+
+  it("normalizes neutral mcp:daex_cto:* deny rules and keeps directional ade-cto allow behavior", () => {
+    const denyNeutral: AgentChatPermissionPolicy = {
+      fallback: "ask",
+      autoApproveMcpServers: ["daex-cto"],
+      deniedTools: ["mcp:daex_cto:spawnChat"],
+    };
+    expect(evaluatePermissionPolicy(denyNeutral, {
+      toolName: "mcp_daex-cto_spawnChat",
+      provider: "antigravity",
+    })).toBe("deny");
+
+    // Allow rules for daex-cto still must NOT cover legacy ade-cto, while ade-cto covers daex-cto.
+    const allowNewOnly: AgentChatPermissionPolicy = {
+      fallback: "ask",
+      autoApproveMcpServers: ["daex-cto"],
+    };
+    expect(evaluatePermissionPolicy(allowNewOnly, {
+      toolName: "mcp__ade_cto__getProjectStatus",
+      provider: "claude",
+    })).toBe("ask");
+
+    const allowLegacy: AgentChatPermissionPolicy = {
+      fallback: "ask",
+      autoApproveMcpServers: ["ade_cto"],
+    };
+    expect(evaluatePermissionPolicy(allowLegacy, {
+      toolName: "mcp_daex-cto_getProjectStatus",
+      provider: "antigravity",
+    })).toBe("allow");
+  });
+
+  it("emits canonical daex-cto entries in Claude disallowedTools when deniedTools uses underscore spelling", () => {
+    const lists = policyToClaudeToolLists({
+      fallback: "ask",
+      deniedTools: ["mcp__daex_cto__spawnChat"],
+    });
+    expect(lists.disallowedTools).toContain("mcp__daex-cto__spawnChat");
+    expect(lists.disallowedTools).toContain("mcp__ade-cto__spawnChat");
+  });
+});

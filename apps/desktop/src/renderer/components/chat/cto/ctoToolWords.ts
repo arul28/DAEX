@@ -10,7 +10,7 @@ import { toolResultRecord } from "../../../../shared/toolResultRecord";
  * chips) and the CTO page's "Now" line read the same words.
  */
 
-const DAEX_MCP_SINGLE_UNDERSCORE_RE = /^(?:mcp_)?(?:daex|ade)[-_](?:cto|apps)_(.+)$/i;
+const DAEX_MCP_SINGLE_UNDERSCORE_RE = /^(?:mcp_)?(?:daex|ade)[-_](?:cto|apps)_(?!_)(.+)$/i;
 const ACP_TOOL_TITLE_SUFFIX_RE = /\s+\((?:(?:daex|ade)[-_](?:cto|apps)(?:\s+MCP(?:\s+Server)?)?|MCP(?:\s+Server)?)\)$/i;
 const MCP_TOOL_TITLE_PREFIX_RE = /^MCP\s+Tool\s+/i;
 

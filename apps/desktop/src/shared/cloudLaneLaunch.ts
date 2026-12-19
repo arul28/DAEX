@@ -240,9 +240,11 @@ export function cloudLaunchAppArgs(launch: Omit<ChatLaunchArgs, "cloud" | "prior
   }
   if (jsonBytes(appArgs) <= CLOUD_LAUNCH_MAX_ARGS_BYTES) return appArgs;
 
-  // d. Without the attachments (issues and links). The create fields stay.
+  // d. Without the attachments (issues and links). The create fields and
+  // `cloudFileIntents` stay so uploaded pasted prompts still expand on older
+  // account servers that strip `attachment.intent`.
   {
-    const { attachments: _attachments, cloudFileIntents: _cloudFileIntents, ...lighter } = appArgs;
+    const { attachments: _attachments, ...lighter } = appArgs;
     const chat = lighter.chat as { message?: Record<string, unknown> } | undefined;
     if (chat?.message) {
       const { contextAttachments: _context, attachments: _links, ...message } = chat.message;

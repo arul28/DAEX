@@ -30,9 +30,10 @@ const safeFileName = (name: string): string => {
 };
 
 /**
- * Saves each file in `folder` as `<fileId>/<name>`, preserving the clean
+ * Saves each file in `folder` as `f-<fileId>/<name>`, preserving the clean
  * basename so `[File #k: <name>]` chips match `path.basename(target)` while
- * avoiding collisions between same-named files. A file already there is kept
+ * avoiding collisions between same-named files and Windows reserved device
+ * directory names (`CON`, `NUL`, `COM1`, etc.). A file already there is kept
  * (a retry reads nothing again). `owner` names what carried the files in the
  * refusal ("launch", "message").
  */
@@ -46,7 +47,7 @@ export async function saveCloudFiles<F extends { fileId: string; name: string; c
   for (const file of files) {
     if (!FILE_ID.test(file.fileId)) throw new Error(`The ${owner} names a file this computer can't keep ("${safeFileName(file.name)}").`);
     const fileName = safeFileName(file.name);
-    const fileDir = path.join(folder, file.fileId);
+    const fileDir = path.join(folder, `f-${file.fileId}`);
     fs.mkdirSync(fileDir, { recursive: true });
     const target = path.join(fileDir, fileName);
     if (!fs.existsSync(target)) {

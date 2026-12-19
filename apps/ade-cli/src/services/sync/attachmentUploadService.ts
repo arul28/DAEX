@@ -195,7 +195,8 @@ function streamBodyToFile(
  * atomically fails with `EEXIST` if another process created `pastedDestPath`
  * first, in which case this upload commits to a fresh UUID destination instead.
  * On filesystems where hardlinks are unsupported (`EXDEV`, `ENOSYS`, `EPERM`,
- * `ENOTSUP`, `EOPNOTSUPP`), falls back to checking existence before rename.
+ * `ENOTSUP`, `EOPNOTSUPP`), also commits to a fresh UUID destination so a
+ * concurrent writer can never be overwritten by `rename`.
  */
 async function commitPastedAttachmentPart(
   partPath: string,
@@ -209,26 +210,18 @@ async function commitPastedAttachmentPart(
     return pastedDestPath;
   } catch (error) {
     const code = (error as NodeJS.ErrnoException | null)?.code;
-    if (code === "EEXIST") {
-      const fallbackPath = stagedAttachmentDestPath(attachmentsDir, ext);
-      await commitStagedAttachmentPart(partPath, fallbackPath);
-      return fallbackPath;
-    }
     if (
-      code === "EXDEV"
+      code === "EEXIST"
+      || code === "EXDEV"
       || code === "ENOSYS"
       || code === "EPERM"
       || code === "ENOTSUP"
       || code === "EOPNOTSUPP"
       || (process.platform === "win32" && (code === "EBUSY" || code === "EACCES"))
     ) {
-      if (fs.existsSync(pastedDestPath)) {
-        const fallbackPath = stagedAttachmentDestPath(attachmentsDir, ext);
-        await commitStagedAttachmentPart(partPath, fallbackPath);
-        return fallbackPath;
-      }
-      await commitStagedAttachmentPart(partPath, pastedDestPath);
-      return pastedDestPath;
+      const fallbackPath = stagedAttachmentDestPath(attachmentsDir, ext);
+      await commitStagedAttachmentPart(partPath, fallbackPath);
+      return fallbackPath;
     }
     throw error;
   }

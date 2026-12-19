@@ -2565,7 +2565,7 @@ function hostSessionConfigApplies(surface: AgentChatSession["surface"] | undefin
   return (surface ?? "work") === HOST_SESSION_CONFIG_SURFACE;
 }
 
-const CTO_READ_ONLY_TOOL_RE = /^(?:get|list|read|search|inspect|recall|gitGet|gitList|gitStatus$|gitStashList$|loadCtoTools$|simulate(?:Automation|Merge)$|runConflictPrediction$)/;
+const CTO_READ_ONLY_TOOL_RE = /^(?:get|list|read|search|inspect|gitGet|gitList|gitStatus$|gitStashList$|simulate(?:Automation|Merge)$|runConflictPrediction$)/;
 
 function ctoToolAnnotationsFor(name: string): LocalHttpMcpToolAnnotations | undefined {
   return CTO_READ_ONLY_TOOL_RE.test(name) ? { readOnlyHint: true } : undefined;
@@ -22189,7 +22189,7 @@ export function createAgentChatService(args: {
   const persistCtoModelPreference = (
     managed: ManagedChatSession,
     modelId: string,
-    policy: Pick<SessionUpdatePolicy, "keepsChain">,
+    policy: Pick<SessionUpdatePolicy, "keepsChain"> & { routeChanged?: boolean },
   ): void => {
     const scoutState = managed.session.identityKey === "cto" ? scoutServicesForManaged(managed).state : null;
     if (!scoutState) return;
@@ -22208,6 +22208,21 @@ export function createAgentChatService(args: {
       const nextReasoning = managed.session.reasoningEffort ?? null;
       const nextPresetId = managed.session.presetId?.trim() || null;
       const nextCredentialId = !nextPresetId ? (managed.session.credentialId?.trim() || null) : null;
+      // A reasoning-only or Copilot-tier update on a live session whose route
+      // lags behind a newer saved preference (for example saved while the
+      // session was active) must not overwrite that newer saved preset or
+      // credential route.
+      const savedRouteDiffers = Boolean(
+        prefs
+        && (
+          (prefs.modelId ? prefs.modelId !== modelId : (prefs.model !== nextModel || foldCtoPreferenceProvider(prefs.provider) !== nextProvider))
+          || (prefs.presetId?.trim() || null) !== nextPresetId
+          || (prefs.credentialId?.trim() || null) !== nextCredentialId
+        ),
+      );
+      if (!policy.routeChanged && savedRouteDiffers) {
+        return;
+      }
       // Copilot's context window is part of the pick; on another provider the
       // preference has none (the identity normalizer drops it).
       const nextContextTier = nextProvider === "copilot" ? managed.session.copilotContextTier ?? "default" : null;
@@ -51157,10 +51172,18 @@ export function createAgentChatService(args: {
         const goalArgument = slashCommandKey(slash[2] ?? "");
         settlesWithCommand = slashCommandKey(slash[1]!) === "goal"
           && (goalArgument === "" || goalArgument === "pause" || goalArgument === "clear");
+        const commandContextPrompt = buildChatContextAttachmentPrompt(contextAttachments);
+        const commandSuffix = [commandContextPrompt, attachmentHint.trim()].filter(Boolean).join("\n\n");
+        const commandBaseText = slash[2] ?? "";
+        const commandText = settlesWithCommand
+          ? commandBaseText
+          : commandSuffix
+            ? (commandBaseText.trim() ? `${commandBaseText}\n\n${commandSuffix}` : commandSuffix)
+            : commandBaseText;
         await client.session.command({
           sessionID,
           name: slash[1]!,
-          text: `${slash[2] ?? ""}${attachmentHint}`,
+          text: commandText,
           ...(files.length ? { files } : {}),
         });
       } else {
@@ -94764,13 +94787,18 @@ export function createAgentChatService(args: {
         if (!onFallback && (modelDiffers || presetDiffers || credentialDiffers || reasoningDiffers || contextTierDiffers || autoTierDiffers)) {
           try {
             const clearingCredential = credentialDiffers && !desiredCredentialId && Boolean(managed.session.credentialId);
+            const clearingPresetWithoutModel = presetDiffers && !desiredPresetId && !desiredModelId;
+            const fallbackResetModelId = clearingPresetWithoutModel
+              ? (defaultClaudeDescriptor()?.id ?? null)
+              : null;
             const updateModelId = desiredPresetId
               ? undefined
-              : (desiredModelId ?? (credentialDiffers ? (managed.session.modelId ?? managed.session.model) : undefined));
+              : (desiredModelId ?? fallbackResetModelId ?? (credentialDiffers ? (managed.session.modelId ?? managed.session.model) : undefined));
+            const shouldSendPreset = presetDiffers && (Boolean(desiredPresetId) || Boolean(updateModelId));
             await applySessionUpdate({
               sessionId: managed.session.id,
               ...(updateModelId ? { modelId: updateModelId } : {}),
-              ...(presetDiffers ? { presetId: desiredPresetId } : {}),
+              ...(shouldSendPreset ? { presetId: desiredPresetId } : {}),
               reasoningEffort: desiredReasoning,
               ...(contextTierDiffers ? { copilotContextTier: desiredContextTier } : {}),
               ...(autoTierDiffers ? { copilotAutoTier: desiredAutoTier } : {}),
@@ -100593,7 +100621,10 @@ export function createAgentChatService(args: {
       // reasoning tier changed for the same model — the helper no-ops when
       // nothing actually differs. Guarded and no-op-safe.
       if (managed.session.identityKey === "cto" && (modelChanged || reasoningEffort !== undefined)) {
-        persistCtoModelPreference(managed, descriptor?.id ?? ctoSessionModelId(managed), policy);
+        persistCtoModelPreference(managed, descriptor?.id ?? ctoSessionModelId(managed), {
+          ...policy,
+          routeChanged: modelChanged || launchRouteChanged,
+        });
       }
       if (
         (modelChanged || reasoningEffort !== undefined)
