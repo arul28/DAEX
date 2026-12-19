@@ -77,6 +77,7 @@ import {
   type ProjectRegistrationSource,
 } from "../../../../../ade-cli/src/services/projects/projectRegistry";
 import { RuntimeRpcClient, type RuntimeRpcTransport } from "../remoteRuntime/runtimeRpcClient";
+import { registerRuntimeEventDemuxSubscription } from "../remoteRuntime/runtimeEventDemuxer";
 import { coerceProjects } from "../remoteRuntime/remoteBootstrap";
 import type { Logger } from "../logging/logger";
 import {
@@ -4949,18 +4950,20 @@ async function subscribeToRuntimeEvents(
   let closed = false;
   let subscriptionId: string | null = null;
 
-  const removeNotificationListener = client.onNotification("runtime/event", (params) => {
-    if (closed) return;
-    const notification = normalizeRuntimeEventNotification(params);
-    if (!notification || notification.projectId !== projectId) return;
-    if (subscriptionId == null) {
+  const demuxSubscription = registerRuntimeEventDemuxSubscription(
+    client,
+    projectId,
+    normalizeRuntimeEventNotification,
+    (notification) => {
+      if (closed) return;
       pendingNotifications.push(notification);
-      return;
-    }
-    if (notification.subscriptionId === subscriptionId) {
+    },
+    (notification) => {
+      if (closed || notification.projectId !== projectId) return;
       onEvent(notification.event, notification.eventEpoch);
-    }
-  });
+    },
+  );
+  const removeNotificationListener = demuxSubscription.remove;
   const removeDisconnectListener = client.onDisconnect(() => {
     if (closed) return;
     closed = true;
@@ -4984,6 +4987,9 @@ async function subscribeToRuntimeEvents(
       ...(initialPtyDataIds ? { ptyDataIds: initialPtyDataIds } : {}),
     }, { timeoutMs: LOCAL_RUNTIME_EVENT_POLL_TIMEOUT_MS });
     subscriptionId = readSubscriptionId(value);
+    if (!closed) {
+      demuxSubscription.activate(subscriptionId);
+    }
     if (ptyDataFilter && !closed) {
       const id = subscriptionId;
       attachRemotePtyDataFilter(ptyDataFilter, {

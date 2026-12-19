@@ -63,7 +63,7 @@ import type {
   SearchQueryResult,
   SearchResultItem,
 } from "../../desktop/src/shared/types";
-import type { BufferedEvent } from "./eventBuffer";
+import { getSerializedBufferedEventJson, type BufferedEvent } from "./eventBuffer";
 import {
   isHighVolumeRuntimeEvent,
   passesPtyDataFilter,
@@ -77,6 +77,7 @@ import type { MachineUpdateAndRestartDeps } from "./services/runtime/machineUpda
 import {
   JsonRpcError,
   JsonRpcErrorCode,
+  withPreSerializedJson,
   type JsonRpcHandler,
   type JsonRpcNotifyOptions,
   type JsonRpcRequest,
@@ -2594,23 +2595,32 @@ export function createMultiProjectRpcRequestHandler(
     projectId: ProjectId | null,
     event: BufferedEvent,
     eventEpoch: string,
+    preBuiltEnvelope?: { prefix: string; suffix: string },
   ): void => {
-    const params = {
+    if (!notifier) return;
+    const scope = projectId == null ? "personal" : "project";
+    // Reuse `EventBuffer`'s cached serialized event JSON so fan-out across N
+    // subscribed clients does not re-stringify the same event N times.
+    const eventJson = getSerializedBufferedEventJson(event);
+    const paramsJson = preBuiltEnvelope
+      ? `${preBuiltEnvelope.prefix}${eventJson}${preBuiltEnvelope.suffix}`
+      : `{"subscriptionId":${JSON.stringify(subscriptionId)},"projectId":${JSON.stringify(projectId)},"scope":${JSON.stringify(scope)},"event":${eventJson},"eventEpoch":${JSON.stringify(eventEpoch)}}`;
+    const params = withPreSerializedJson({
       subscriptionId,
       projectId,
-      scope: projectId == null ? "personal" : "project",
+      scope,
       event,
       eventEpoch,
-    };
+    }, paramsJson);
     // A frame is skipped for a client that is behind; the newest skipped frame
     // of each lane follows once it catches up.
     if (isHighVolumeRuntimeEvent(event)) {
-      notifier?.("runtime/event", params, {
+      notifier("runtime/event", params, {
         droppable: true,
         supersedeKey: `${subscriptionId}:${runtimeEventFrameLaneId(event) ?? ""}`,
       });
     } else {
-      notifier?.("runtime/event", params);
+      notifier("runtime/event", params);
     }
   };
 
@@ -3153,6 +3163,10 @@ export function createMultiProjectRpcRequestHandler(
     const scope = await scopeFor(projectId);
     const subscriptionId = `runtime-events-${nextSubscriptionId++}`;
     const eventEpoch = scope.runtime.eventBuffer.epoch();
+    const preBuiltEnvelope = {
+      prefix: `{"subscriptionId":${JSON.stringify(subscriptionId)},"projectId":${JSON.stringify(projectId)},"scope":"project","event":`,
+      suffix: `,"eventEpoch":${JSON.stringify(eventEpoch)}}`,
+    };
     const shouldForward = (event: BufferedEvent): boolean => {
       if (category && event.category !== category) return false;
       // Skipped, never queued: the frame after this one is already a better
@@ -3163,7 +3177,7 @@ export function createMultiProjectRpcRequestHandler(
     };
     const unsubscribe = scope.runtime.eventBuffer.subscribe((event) => {
       if (shouldForward(event))
-        emitRuntimeEvent(subscriptionId, projectId, event, eventEpoch);
+        emitRuntimeEvent(subscriptionId, projectId, event, eventEpoch, preBuiltEnvelope);
     });
     // Same race as the personal path below: `scopeRegistry.get` is awaited
     // above, and a connection that closed during it has already drained the

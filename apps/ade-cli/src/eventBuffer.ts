@@ -77,12 +77,49 @@ const DEFAULT_EVENT_BUFFER_MAX_EVENT_BYTES = 1024 * 1024;
  */
 export const DEFAULT_EVENT_BUFFER_DRAIN_MAX_BYTES = 1024 * 1024;
 
+/**
+ * Synchronous single-slot cache holding the serialized JSON of the
+ * `BufferedEvent` currently being dispatched to live subscribers inside
+ * `EventBuffer.push`.
+ *
+ * `EventBuffer.push` already serializes retained events for byte-budget
+ * accounting; keeping that string on the call stack during synchronous
+ * subscriber dispatch lets `multiProjectRpcServer` broadcast `runtime/event`
+ * across N clients with zero extra `JSON.stringify` calls, zero `WeakMap`
+ * ephemeron overhead per push, and zero extra retained heap memory in the ring.
+ */
+let activeDispatchEvent: BufferedEvent | null = null;
+let activeDispatchEventJson: string | null = null;
+
+/**
+ * Returns the exact `JSON.stringify(event)` string for a buffered event,
+ * reusing the string already computed during `EventBuffer.push` (or computing
+ * and caching it once across all live listeners for transient events).
+ */
+export function getSerializedBufferedEventJson(event: BufferedEvent): string {
+  if (event === activeDispatchEvent) {
+    if (activeDispatchEventJson === null) {
+      activeDispatchEventJson = JSON.stringify(event);
+    }
+    return activeDispatchEventJson;
+  }
+  return JSON.stringify(event);
+}
+
 export function createEventBuffer(
   capacity = 10_000,
   options: EventBufferOptions = {},
 ): EventBuffer {
-  const events: RetainedBufferedEvent[] = [];
+  const maxCapacity = Math.max(0, Math.floor(capacity));
+  // Fixed-cap circular ring buffer (grows dynamically up to `maxCapacity` so
+  // huge capacities never pre-allocate sparse arrays, and evicts in O(1) once
+  // full instead of O(N) `Array.shift()`).
+  let ring: Array<RetainedBufferedEvent | undefined> = [];
+  let head = 0;
+  let count = 0;
   const listeners = new Set<(event: BufferedEvent) => void>();
+  // Copy-on-write listener array invalidated only on subscribe/unsubscribe.
+  let listenerSnapshot: Array<(event: BufferedEvent) => void> | null = null;
   const eventEpoch = randomUUID();
   const maxBytes = Math.max(0, Math.floor(options.maxBytes ?? DEFAULT_EVENT_BUFFER_MAX_BYTES));
   const maxEventBytes = Math.max(0, Math.floor(options.maxEventBytes ?? DEFAULT_EVENT_BUFFER_MAX_EVENT_BYTES));
@@ -95,15 +132,59 @@ export function createEventBuffer(
   // them -- so ids are not contiguous and a gap is judged against this.
   let lostThroughCursor = 0;
 
+  const at = (logicalIndex: number): RetainedBufferedEvent => {
+    const idx = head + logicalIndex;
+    return ring[idx >= ring.length ? idx - ring.length : idx]!;
+  };
+
+  const pushRetained = (item: RetainedBufferedEvent): void => {
+    if (count === ring.length) {
+      const nextLen = ring.length === 0
+        ? Math.min(maxCapacity, 64)
+        : Math.min(maxCapacity, ring.length * 2);
+      const nextRing = new Array<RetainedBufferedEvent | undefined>(nextLen).fill(undefined);
+      for (let i = 0; i < count; i += 1) {
+        const idx = head + i;
+        nextRing[i] = ring[idx >= ring.length ? idx - ring.length : idx];
+      }
+      ring = nextRing;
+      head = 0;
+    }
+    const tail = head + count;
+    ring[tail >= ring.length ? tail - ring.length : tail] = item;
+    count += 1;
+  };
+
   const evictOldest = (): void => {
-    const evicted = events.shift();
-    if (!evicted) return;
+    if (count === 0) return;
+    const evicted = ring[head]!;
+    ring[head] = undefined;
+    head += 1;
+    if (head === ring.length) head = 0;
+    count -= 1;
     retainedBytes = Math.max(0, retainedBytes - evicted.bytes);
     lostThroughCursor = evicted.event.id;
   };
 
+  const findFirstIndexAfter = (cursor: number): number => {
+    if (count === 0) return -1;
+    if (at(count - 1).event.id <= cursor) return -1;
+    if (at(0).event.id > cursor) return 0;
+    let lo = 0;
+    let hi = count - 1;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      if (at(mid).event.id > cursor) {
+        hi = mid;
+      } else {
+        lo = mid + 1;
+      }
+    }
+    return lo;
+  };
+
   const drainMetadata = (cursor: number): Pick<EventBufferDrainResult, "gap" | "oldestCursor"> => {
-    const oldest = events[0]?.event.id ?? null;
+    const oldest = count > 0 ? at(0).event.id : null;
     const skippedGap = lastSkippedCursor != null && cursor < lastSkippedCursor;
     const lostGap = cursor < lostThroughCursor;
     if (oldest == null) {
@@ -124,25 +205,40 @@ export function createEventBuffer(
   return {
     push(event) {
       const entry: BufferedEvent = { id: nextId++, ...event };
+      let serialized: string | null = null;
       if (!options.isTransient?.(entry)) {
-        const bytes = Buffer.byteLength(JSON.stringify(entry), "utf8");
+        serialized = JSON.stringify(entry);
+        const bytes = Buffer.byteLength(serialized, "utf8");
         if (bytes > maxEventBytes) {
           lastSkippedCursor = entry.id;
-        } else if (capacity > 0 && maxBytes > 0) {
-          events.push({ event: entry, bytes });
+        } else if (maxCapacity > 0 && maxBytes > 0) {
+          if (count >= maxCapacity) evictOldest();
+          pushRetained({ event: entry, bytes });
           retainedBytes += bytes;
-          while (events.length > capacity || retainedBytes > maxBytes) {
+          while (count > maxCapacity || retainedBytes > maxBytes) {
             evictOldest();
           }
         } else {
           lostThroughCursor = entry.id;
         }
       }
-      for (const listener of [...listeners]) {
+      if (listeners.size > 0) {
+        const snapshot = listenerSnapshot ?? (listenerSnapshot = [...listeners]);
+        const prevEvent = activeDispatchEvent;
+        const prevJson = activeDispatchEventJson;
+        activeDispatchEvent = entry;
+        activeDispatchEventJson = serialized;
         try {
-          listener(entry);
-        } catch {
-          // Event delivery is best-effort; one subscriber must not break producers.
+          for (let i = 0; i < snapshot.length; i += 1) {
+            try {
+              snapshot[i]!(entry);
+            } catch {
+              // Event delivery is best-effort; one subscriber must not break producers.
+            }
+          }
+        } finally {
+          activeDispatchEvent = prevEvent;
+          activeDispatchEventJson = prevJson;
         }
       }
     },
@@ -153,7 +249,7 @@ export function createEventBuffer(
         ? Math.max(clamped, Math.min(1000, Math.floor(drainOptions.maxScan ?? clamped)))
         : clamped;
       const metadata = drainMetadata(cursor);
-      const startIdx = events.findIndex((e) => e.event.id > cursor);
+      const startIdx = findFirstIndexAfter(cursor);
       if (startIdx === -1) {
         return {
           events: [],
@@ -167,8 +263,8 @@ export function createEventBuffer(
       let drainedBytes = 0;
       let nextCursor = cursor;
       let index = startIdx;
-      for (; index < events.length && index - startIdx < maxScan && drained.length < clamped; index += 1) {
-        const entry = events[index]!;
+      for (; index < count && index - startIdx < maxScan && drained.length < clamped; index += 1) {
+        const entry = at(index);
         if (filter && !filter(entry.event)) {
           nextCursor = entry.event.id;
           continue;
@@ -181,15 +277,18 @@ export function createEventBuffer(
       return {
         events: drained,
         nextCursor,
-        hasMore: index < events.length,
+        hasMore: index < count,
         eventEpoch,
         ...metadata,
       };
     },
     subscribe(listener) {
       listeners.add(listener);
+      listenerSnapshot = null;
       return () => {
-        listeners.delete(listener);
+        if (listeners.delete(listener)) {
+          listenerSnapshot = null;
+        }
       };
     },
     epoch() {
@@ -199,10 +298,15 @@ export function createEventBuffer(
       return nextId - 1;
     },
     size() {
-      return events.length;
+      return count;
     },
     releaseRetained() {
-      while (events.length > 0) evictOldest();
+      if (count > 0) {
+        lostThroughCursor = at(count - 1).event.id;
+        ring = [];
+        head = 0;
+        count = 0;
+      }
       retainedBytes = 0;
     },
   };

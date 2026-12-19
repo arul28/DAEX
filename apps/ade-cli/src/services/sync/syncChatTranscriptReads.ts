@@ -278,6 +278,8 @@ export async function readChatTranscriptEventsSince(
   nextOffset: number;
   nextScanOffset: number | null;
   droppedOversizedRecordBytes: number | null;
+  reachedEof: boolean;
+  readFailed?: boolean;
 }> {
   let fh: fs.promises.FileHandle | null = null;
   try {
@@ -293,6 +295,7 @@ export async function readChatTranscriptEventsSince(
         nextOffset: size,
         nextScanOffset: null,
         droppedOversizedRecordBytes: null,
+        reachedEof: true,
       };
     }
     const normalizedScanOffset = scanOffset == null
@@ -305,6 +308,7 @@ export async function readChatTranscriptEventsSince(
         nextOffset: durableStart,
         nextScanOffset: normalizedScanOffset,
         droppedOversizedRecordBytes: null,
+        reachedEof: normalizedScanOffset == null,
       };
     }
 
@@ -323,6 +327,7 @@ export async function readChatTranscriptEventsSince(
           nextOffset: durableStart,
           nextScanOffset: readStart + bytesRead,
           droppedOversizedRecordBytes: null,
+          reachedEof: false,
         };
       }
       const firstRecordEnd = readStart + firstNewline + 1;
@@ -352,13 +357,16 @@ export async function readChatTranscriptEventsSince(
             nextOffset: durableStart,
             nextScanOffset: normalizedScanOffset,
             droppedOversizedRecordBytes: null,
+            reachedEof: false,
           };
         }
+        const nextOffset = durableStart + completeSlice.length;
         return {
           events: await parseAgentChatTranscriptAsync(completeSlice.toString("utf8")),
-          nextOffset: durableStart + completeSlice.length,
+          nextOffset,
           nextScanOffset: null,
           droppedOversizedRecordBytes: null,
+          reachedEof: nextOffset === size,
         };
       }
 
@@ -367,13 +375,15 @@ export async function readChatTranscriptEventsSince(
       // warning, and recover at its newline; later complete rows still flow.
       const firstCompleteOffset = firstNewline + 1;
       const completeSlice = readSlice.subarray(firstCompleteOffset, lastNewline + 1);
+      const nextOffset = readStart + lastNewline + 1;
       return {
         events: completeSlice.length > 0
           ? await parseAgentChatTranscriptAsync(completeSlice.toString("utf8"))
           : [],
-        nextOffset: readStart + lastNewline + 1,
+        nextOffset,
         nextScanOffset: null,
         droppedOversizedRecordBytes: firstRecordBytes,
+        reachedEof: nextOffset === size,
       };
     }
 
@@ -389,16 +399,19 @@ export async function readChatTranscriptEventsSince(
         // ceiling is then re-read and delivered intact.
         nextScanOffset: hitReadBound ? readStart + bytesRead : null,
         droppedOversizedRecordBytes: null,
+        reachedEof: false,
       };
     }
 
     const completeSlice = readSlice.subarray(0, lastNewline + 1);
     const raw = completeSlice.toString("utf8");
+    const nextOffset = durableStart + completeSlice.length;
     return {
       events: await parseAgentChatTranscriptAsync(raw),
-      nextOffset: durableStart + completeSlice.length,
+      nextOffset,
       nextScanOffset: null,
       droppedOversizedRecordBytes: null,
+      reachedEof: nextOffset === size,
     };
   } catch {
     return {
@@ -406,6 +419,8 @@ export async function readChatTranscriptEventsSince(
       nextOffset: Math.max(0, startOffset),
       nextScanOffset: scanOffset,
       droppedOversizedRecordBytes: null,
+      reachedEof: false,
+      readFailed: true,
     };
   } finally {
     await fh?.close().catch(() => {});

@@ -501,12 +501,15 @@ const PTY_DATA_SUMMARY_INTERVAL_MS = 10_000;
 const PTY_LIVE_SESSION_RESYNC_INTERVAL_MS = 1_000;
 const DEFAULT_TERMINAL_READ_MAX_BYTES = 220_000;
 const LIVE_TRANSCRIPT_TAIL_BUFFER_CHARS = 2_000_000;
-// The live tail may overshoot its cap by this much before it is cut back.
-// Cutting on every chunk copied the whole 2M-char tail per PTY read, which
-// pinned the brain at ~100% CPU under an output flood and stalled every other
-// request for tens of seconds. Readers go through `readRecentOutputTail`, so
-// they still never see more than the cap.
+// The live tail is stored as an O(1) chunk ring and may overshoot its cap by
+// this much before oldest chunks are dropped. Readers go through
+// `readRecentOutputTail` / `readRecentOutputTailSuffix`, which join lazily and
+// never return more than the cap.
 const LIVE_TRANSCRIPT_TAIL_TRIM_SLACK_CHARS = 500_000;
+const RECENT_OUTPUT_RING_COMPACT_MIN_HEAD = 256;
+const MAX_RETAINED_TERMINAL_CHAT_SESSIONS = 2_048;
+const MAX_MISSING_RESUME_BACKFILL_FAILURES = 2_048;
+const MAX_DETACHED_PROJECTION_LOGGED = 2_048;
 // How often a running terminal's on-disk snapshot catches up with its output.
 // Every live reader (terminal preview, screen hydrate) serializes the live
 // mirror or flushes first, and exit and dispose flush, so this cadence only
@@ -1209,7 +1212,9 @@ type PtyEntry = {
    */
   agentShellCleanupCandidate: boolean;
   terminalSnapshot: TerminalSnapshotMirror | null;
-  recentOutputTail: string;
+  recentOutputChunks: string[];
+  recentOutputHead: number;
+  recentOutputChars: number;
   shellPromptVisible: boolean;
   cliStatusLastTailHash: string | null;
   runtimeWindowTitleScanBuffer: string;
@@ -2097,12 +2102,89 @@ function cliScreenShowsSelectionMenu(screen: string): boolean {
     || /\besc(?:ape)?\s+to\s+(?:cancel|close|go back|dismiss)\b/u.test(bottom);
 }
 
-/** The live output tail, cut back to its cap (appends let it overshoot). */
-function readRecentOutputTail(entry: Pick<PtyEntry, "recentOutputTail">): string {
-  if (entry.recentOutputTail.length > LIVE_TRANSCRIPT_TAIL_BUFFER_CHARS) {
-    entry.recentOutputTail = tailString(entry.recentOutputTail, LIVE_TRANSCRIPT_TAIL_BUFFER_CHARS);
+type RecentOutputRingFields = Pick<
+  PtyEntry,
+  "recentOutputChunks" | "recentOutputHead" | "recentOutputChars"
+>;
+
+function clearRecentOutputTail(entry: RecentOutputRingFields): void {
+  entry.recentOutputChunks.length = 0;
+  entry.recentOutputHead = 0;
+  entry.recentOutputChars = 0;
+}
+
+function hasRecentOutputTail(entry: RecentOutputRingFields): boolean {
+  return entry.recentOutputChars > 0;
+}
+
+/** The live output tail, joined lazily and cut back to its cap. */
+function readRecentOutputTail(entry: RecentOutputRingFields): string {
+  if (entry.recentOutputChars <= 0) return "";
+  const activeCount = entry.recentOutputChunks.length - entry.recentOutputHead;
+  if (activeCount <= 0) {
+    clearRecentOutputTail(entry);
+    return "";
   }
-  return entry.recentOutputTail;
+  const joined = activeCount === 1
+    ? entry.recentOutputChunks[entry.recentOutputHead]!
+    : (entry.recentOutputHead === 0
+      ? entry.recentOutputChunks.join("")
+      : entry.recentOutputChunks.slice(entry.recentOutputHead).join(""));
+  const trimmed = joined.length > LIVE_TRANSCRIPT_TAIL_BUFFER_CHARS
+    ? tailString(joined, LIVE_TRANSCRIPT_TAIL_BUFFER_CHARS)
+    : joined;
+  entry.recentOutputChunks = trimmed.length > 0 ? [trimmed] : [];
+  entry.recentOutputHead = 0;
+  entry.recentOutputChars = trimmed.length;
+  return trimmed;
+}
+
+/** Reads at most the trailing `maxChars` without joining the full 2 MB ring. */
+function readRecentOutputTailSuffix(entry: RecentOutputRingFields, maxChars: number): string {
+  const limit = Math.min(Math.max(0, Math.floor(maxChars)), LIVE_TRANSCRIPT_TAIL_BUFFER_CHARS);
+  if (limit <= 0 || entry.recentOutputChars <= 0) return "";
+  const len = entry.recentOutputChunks.length;
+  const head = entry.recentOutputHead;
+  if (len <= head) {
+    clearRecentOutputTail(entry);
+    return "";
+  }
+  if (len - head === 1) {
+    const only = entry.recentOutputChunks[head]!;
+    return only.length <= limit ? only : only.slice(-limit);
+  }
+  let collected = 0;
+  let start = len;
+  for (let i = len - 1; i >= head; i -= 1) {
+    const chunk = entry.recentOutputChunks[i]!;
+    start = i;
+    collected += chunk.length;
+    if (collected >= limit) break;
+  }
+  const joined = start === len - 1
+    ? entry.recentOutputChunks[start]!
+    : entry.recentOutputChunks.slice(start).join("");
+  return joined.length <= limit ? joined : joined.slice(-limit);
+}
+
+function setBoundedMapEntry<K, V>(map: Map<K, V>, key: K, value: V, maxSize: number): void {
+  if (map.has(key)) map.delete(key);
+  map.set(key, value);
+  while (map.size > maxSize) {
+    const oldest = map.keys().next().value;
+    if (oldest === undefined) break;
+    map.delete(oldest);
+  }
+}
+
+function addBoundedSetEntry<T>(set: Set<T>, value: T, maxSize: number): void {
+  if (set.has(value)) set.delete(value);
+  set.add(value);
+  while (set.size > maxSize) {
+    const oldest = set.values().next().value;
+    if (oldest === undefined) break;
+    set.delete(oldest);
+  }
 }
 
 function computeSuffixPrefixOverlap(left: string, right: string, maxChars = 12_000): number {
@@ -5862,10 +5944,10 @@ export function createPtyService({
     // Strategy 1: Try parsing the transcript for an explicit resume command
     const transcript = await sessionService.readTranscriptTail(session.transcriptPath, 220_000);
     if (isCodexTrackedCliToolType(effectiveToolType) && isCodexCliUpdateTranscript(transcript)) {
-      missingResumeTargetBackfillFailures.set(sessionId, {
+      setBoundedMapEntry(missingResumeTargetBackfillFailures, sessionId, {
         toolType: effectiveToolType,
         checkedAtMs: Date.now(),
-      });
+      }, MAX_MISSING_RESUME_BACKFILL_FAILURES);
       logger.warn("pty.resume_target_backfill_skipped_codex_update", {
         sessionId,
         toolType: effectiveToolType,
@@ -6076,10 +6158,10 @@ export function createPtyService({
       return true;
     }
     if (reason === "session-list") {
-      missingResumeTargetBackfillFailures.set(sessionId, {
+      setBoundedMapEntry(missingResumeTargetBackfillFailures, sessionId, {
         toolType: effectiveToolType,
         checkedAtMs: Date.now(),
-      });
+      }, MAX_MISSING_RESUME_BACKFILL_FAILURES);
     }
     logger.warn("pty.resume_target_missing", { sessionId, toolType: effectiveToolType, reason });
     return false;
@@ -6658,7 +6740,7 @@ export function createPtyService({
     if (entry.disposed) return;
     flushPendingPtyOutput(entry);
     // Before the row ends, with Devin's last words: its exit hint names the session.
-    devinFinalCaptures.get(entry.sessionId)?.(entry.recentOutputTail.slice(-DEVIN_EXIT_HINT_SCAN_CHARS));
+    devinFinalCaptures.get(entry.sessionId)?.(readRecentOutputTailSuffix(entry, DEVIN_EXIT_HINT_SCAN_CHARS));
     // After the CLI's own last words (Kimi 2.8.1: `Model "…" is not configured
     // in config.toml`), before the output closes.
     const initialInputExitNotice = entry.initialInputExitNotice;
@@ -6667,7 +6749,7 @@ export function createPtyService({
     // Qwen's one-line refusal of `tools.executionSandbox` names ACP and LSP,
     // not the settings fix, so the fix follows it in the terminal.
     if (entry.toolTypeHint === "qwen") {
-      const sandboxRefusal = qwenExecutionSandboxRefusal(entry.recentOutputTail.slice(-4_096), "terminal");
+      const sandboxRefusal = qwenExecutionSandboxRefusal(readRecentOutputTailSuffix(entry, 4_096), "terminal");
       if (sandboxRefusal) entry.processOutputData?.(`\r\n${BRAND.NAME}: ${sandboxRefusal}\r\n`);
     }
     entry.processOutputData = null;
@@ -6710,11 +6792,9 @@ export function createPtyService({
     }
     cleanupEntryPaths(entry);
     flushPreview(entry);
-    // Release the live-tail buffer (up to LIVE_TRANSCRIPT_TAIL_BUFFER_CHARS
-    // per session). Disposed entries linger in the `ptys` map for replacement
-    // lookups; without this, every ended terminal would keep its 2 MB tail
-    // pinned indefinitely.
-    entry.recentOutputTail = "";
+    // Release the live-tail chunk ring (up to LIVE_TRANSCRIPT_TAIL_BUFFER_CHARS
+    // per session) immediately so async close callbacks cannot keep 2 MB pinned.
+    clearRecentOutputTail(entry);
 
     entry.processExitCode = exitCode;
     const endedAt = new Date().toISOString();
@@ -7030,10 +7110,39 @@ export function createPtyService({
 
   const appendRecentOutput = (entry: PtyEntry, data: string) => {
     if (!data) return;
-    const next = `${entry.recentOutputTail}${data}`;
-    entry.recentOutputTail = next.length > LIVE_TRANSCRIPT_TAIL_BUFFER_CHARS + LIVE_TRANSCRIPT_TAIL_TRIM_SLACK_CHARS
-      ? tailString(next, LIVE_TRANSCRIPT_TAIL_BUFFER_CHARS)
-      : next;
+    if (data.length >= LIVE_TRANSCRIPT_TAIL_BUFFER_CHARS) {
+      const trimmed = tailString(data, LIVE_TRANSCRIPT_TAIL_BUFFER_CHARS);
+      entry.recentOutputChunks = [trimmed];
+      entry.recentOutputHead = 0;
+      entry.recentOutputChars = trimmed.length;
+      return;
+    }
+    entry.recentOutputChunks.push(data);
+    entry.recentOutputChars += data.length;
+    const maxChars = LIVE_TRANSCRIPT_TAIL_BUFFER_CHARS + LIVE_TRANSCRIPT_TAIL_TRIM_SLACK_CHARS;
+    if (entry.recentOutputChars > maxChars) {
+      while (entry.recentOutputHead < entry.recentOutputChunks.length && entry.recentOutputChars > maxChars) {
+        const headChunk = entry.recentOutputChunks[entry.recentOutputHead]!;
+        if (entry.recentOutputChars - headChunk.length >= LIVE_TRANSCRIPT_TAIL_BUFFER_CHARS) {
+          entry.recentOutputChunks[entry.recentOutputHead] = "";
+          entry.recentOutputHead += 1;
+          entry.recentOutputChars -= headChunk.length;
+        } else {
+          const excess = entry.recentOutputChars - LIVE_TRANSCRIPT_TAIL_BUFFER_CHARS;
+          const nextHead = tailString(headChunk, headChunk.length - excess);
+          entry.recentOutputChunks[entry.recentOutputHead] = nextHead;
+          entry.recentOutputChars -= headChunk.length - nextHead.length;
+          break;
+        }
+      }
+      if (
+        entry.recentOutputHead >= RECENT_OUTPUT_RING_COMPACT_MIN_HEAD
+        && entry.recentOutputHead * 2 >= entry.recentOutputChunks.length
+      ) {
+        entry.recentOutputChunks = entry.recentOutputChunks.slice(entry.recentOutputHead);
+        entry.recentOutputHead = 0;
+      }
+    }
   };
 
   const outputClearsSettledState = (entry: PtyEntry): boolean =>
@@ -7841,9 +7950,12 @@ export function createPtyService({
     return trimmed.length ? trimmed : null;
   };
 
-  const liveEntryBySessionId = (sessionId: string): [string, PtyEntry] | null => (
-    Array.from(ptys.entries()).find(([, entry]) => entry.sessionId === sessionId && !entry.disposed) ?? null
-  );
+  const liveEntryBySessionId = (sessionId: string): [string, PtyEntry] | null => {
+    for (const pair of ptys.entries()) {
+      if (pair[1].sessionId === sessionId && !pair[1].disposed) return pair;
+    }
+    return null;
+  };
 
   /** Sessions `noteSessionProjectedDetached` has logged, until they read live again. */
   const detachedProjectionLogged = new Set<string>();
@@ -7874,7 +7986,7 @@ export function createPtyService({
    */
   const noteSessionProjectedDetached = (row: TerminalSessionSummary, ownedByLivePeer: boolean): void => {
     if (detachedProjectionLogged.has(row.id)) return;
-    detachedProjectionLogged.add(row.id);
+    addBoundedSetEntry(detachedProjectionLogged, row.id, MAX_DETACHED_PROJECTION_LOGGED);
     const held = [...ptys.entries()].filter(([, entry]) => entry.sessionId === row.id);
     logger.info("pty.session_projected_detached", {
       sessionId: row.id,
@@ -9897,14 +10009,17 @@ export function createPtyService({
           endedAt: existingSession.endedAt ?? null,
         }
         : null;
-      const liveAttachedEntry = existingSession
-        ? Array.from(ptys.entries()).find(([, entry]) => entry.sessionId === existingSession.id && !entry.disposed)
-        : null;
+      const liveAttachedEntry = existingSession ? liveEntryBySessionId(existingSession.id) : null;
       if (existingSession && liveAttachedEntry) {
         const [attachedPtyId, attachedEntry] = liveAttachedEntry;
         if (chatSessionId) {
           attachedEntry.chatSessionId = chatSessionId;
-          terminalChatSessions.set(existingSession.id, chatSessionId);
+          setBoundedMapEntry(
+            terminalChatSessions,
+            existingSession.id,
+            chatSessionId,
+            MAX_RETAINED_TERMINAL_CHAT_SESSIONS,
+          );
           promoteActiveChatTerminal(chatSessionId, existingSession.id, attachedEntry.toolTypeHint);
           if (existingSession.chatSessionId !== chatSessionId) {
             try { sessionService.setChatSessionId(existingSession.id, chatSessionId); } catch {}
@@ -11322,7 +11437,9 @@ export function createPtyService({
         // exit sweeps and a keystroke still claims it for the user.
         agentShellCleanupCandidate: (!existingSession || freshRun) && args.launchedBy === "agent",
         terminalSnapshot: tracked ? createTerminalSnapshotMirror(cols, rows) : null,
-        recentOutputTail: "",
+        recentOutputChunks: [],
+        recentOutputHead: 0,
+        recentOutputChars: 0,
         shellPromptVisible: false,
         cliStatusLastTailHash: null,
         runtimeWindowTitleScanBuffer: "",
@@ -11455,7 +11572,12 @@ export function createPtyService({
         scheduleProviderSessionHandleCapture(entry);
       }
       if (chatSessionId) {
-        terminalChatSessions.set(sessionId, chatSessionId);
+        setBoundedMapEntry(
+          terminalChatSessions,
+          sessionId,
+          chatSessionId,
+          MAX_RETAINED_TERMINAL_CHAT_SESSIONS,
+        );
         promoteActiveChatTerminal(chatSessionId, sessionId, toolTypeHint);
         if (existingSession && existingSession.chatSessionId !== chatSessionId) {
           try { sessionService.setChatSessionId(sessionId, chatSessionId); } catch {}
@@ -13359,7 +13481,7 @@ export function createPtyService({
       // disk snapshot scheduled for persistence.
       let snapshot: TerminalSerializedSnapshot | null = null;
       if (live) {
-        if (live[1].recentOutputTail.length > 0) {
+        if (hasRecentOutputTail(live[1])) {
           snapshot = buildTerminalSnapshot(live[1]);
           if (snapshot) scheduleTerminalSnapshotWrite(live[1]);
         }
@@ -13851,7 +13973,7 @@ export function createPtyService({
         live
         && live.tracked
         && !live.transcriptWriteDisabled
-        && live.recentOutputTail.length > 0
+        && hasRecentOutputTail(live)
       ) {
         const encoded = Buffer.from(readRecentOutputTail(live), "utf8");
         const logicalEnd = live.transcriptBytesWritten;
@@ -14225,7 +14347,7 @@ export function createPtyService({
       flushPendingPtyOutput(entry);
       // A Devin terminal closed while it runs prints no exit hint; its exit
       // attempt still gets its one try (`scheduleDevinSessionIdCaptureBestEffort`).
-      devinFinalCaptures.get(entry.sessionId)?.(entry.recentOutputTail.slice(-DEVIN_EXIT_HINT_SCAN_CHARS));
+      devinFinalCaptures.get(entry.sessionId)?.(readRecentOutputTailSuffix(entry, DEVIN_EXIT_HINT_SCAN_CHARS));
       entry.processOutputData = null;
       if (entry.piSessionLeaseUpgradeTimer) {
         clearTimeout(entry.piSessionLeaseUpgradeTimer);
@@ -14248,6 +14370,10 @@ export function createPtyService({
         clearTimeout(entry.aiTitleTimer);
         entry.aiTitleTimer = null;
       }
+      if (entry.sessionHandleCaptureTimer) {
+        clearTimeout(entry.sessionHandleCaptureTimer);
+        entry.sessionHandleCaptureTimer = null;
+      }
       if (entry.startupTimer) {
         clearTimeout(entry.startupTimer);
         entry.startupTimer = null;
@@ -14261,8 +14387,8 @@ export function createPtyService({
       }
       flushQueuedPtyData(entry, { ptyId, sessionId: entry.sessionId });
       cleanupEntryPaths(entry);
-      // Release the live-tail buffer; see closeEntry for rationale.
-      entry.recentOutputTail = "";
+      // Release the live-tail chunk ring; see closeEntry for rationale.
+      clearRecentOutputTail(entry);
       stopPtyAndTrackExit(ptyId, entry);
       const endedAt = new Date().toISOString();
       sessionService.end({ sessionId: entry.sessionId, endedAt, exitCode: null, status: "disposed" });
@@ -14279,6 +14405,30 @@ export function createPtyService({
       clearIdleTimer(entry.sessionId);
       setRuntimeState(entry.sessionId, "killed", { touch: false });
       runtimeStates.delete(entry.sessionId);
+      if (
+        entry.chatSessionId
+        && isChatCliRoutingEntry(entry)
+        && activeTerminalByChatSession.get(entry.chatSessionId) === entry.sessionId
+      ) {
+        const replacement = liveChatCliEntriesFor(entry.chatSessionId)[0] ?? null;
+        if (replacement) {
+          activeTerminalByChatSession.set(entry.chatSessionId, replacement.sessionId);
+        } else {
+          activeTerminalByChatSession.delete(entry.chatSessionId);
+        }
+      }
+      if (
+        entry.chatSessionId
+        && isAuxiliaryRoutingEntry(entry)
+        && activeAuxiliaryTerminalByChatSession.get(entry.chatSessionId) === entry.sessionId
+      ) {
+        const replacement = liveAuxiliaryEntriesFor(entry.chatSessionId)[0] ?? null;
+        if (replacement) {
+          activeAuxiliaryTerminalByChatSession.set(entry.chatSessionId, replacement.sessionId);
+        } else {
+          activeAuxiliaryTerminalByChatSession.delete(entry.chatSessionId);
+        }
+      }
       try {
         onSessionRuntimeSignal?.({
           laneId: entry.laneId,

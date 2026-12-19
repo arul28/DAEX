@@ -12,6 +12,18 @@ export type SelectedChangesetBatchChunk = {
   toDbVersion: number;
 };
 
+// Cache UTF-8 JSON byte size per immutable `CrsqlChangeRow` so multi-peer
+// broadcasts sharing a deduplicated export do not re-stringify every row N times.
+const changeRowByteLengthCache = new WeakMap<CrsqlChangeRow, number>();
+
+function changeRowJsonByteLength(change: CrsqlChangeRow): number {
+  const cached = changeRowByteLengthCache.get(change);
+  if (cached !== undefined) return cached;
+  const bytes = Buffer.byteLength(JSON.stringify(change), "utf8");
+  changeRowByteLengthCache.set(change, bytes);
+  return bytes;
+}
+
 export function selectChangesetBatchChunk(args: {
   changes: CrsqlChangeRow[];
   fromDbVersion: number;
@@ -25,7 +37,7 @@ export function selectChangesetBatchChunk(args: {
 
   for (const change of args.changes) {
     const changeDbVersion = Number(change.db_version ?? args.fromDbVersion);
-    const changeBytes = Buffer.byteLength(JSON.stringify(change), "utf8");
+    const changeBytes = changeRowJsonByteLength(change);
     // maxBytes is a split target, not a hard per-row cap; one CRR row cannot be split safely.
     // The watermark is db_version-only, so rows sharing a db_version must ack together.
     if (

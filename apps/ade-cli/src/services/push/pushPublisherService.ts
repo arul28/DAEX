@@ -355,6 +355,10 @@ type PendingAlert = {
 type PushAgentChatService = {
   subscribeToEvents: (cb: (event: AgentChatEventEnvelope) => void) => () => void;
   getSessionSummary: (sessionId: string) => Promise<AgentChatSessionSummary | null>;
+  /** Optional lightweight in-memory metadata lookup for periodic run-meta refreshes. */
+  getRunMetaLight?: (
+    sessionId: string,
+  ) => Pick<AgentChatSessionSummary, "title" | "laneId" | "provider" | "model" | "interactionMode"> | null;
   /** The chat's "Notified you" line; see `sendChatMessage`. */
   recordUserNotification?: (args: { sessionId: string; title: string; body?: string | null }) => void;
 };
@@ -1454,15 +1458,25 @@ export function createPushPublisherService(deps: PushPublisherDeps) {
    */
   const applyChatSummary = (
     run: AgentRunState,
-    summary: AgentChatSessionSummary,
+    summary: Pick<AgentChatSessionSummary, "title" | "model" | "provider" | "laneId" | "interactionMode">,
     scope: AttachedScope | undefined,
-  ): void => {
+  ): boolean => {
+    const prevTitle = run.title;
+    const prevModel = run.model;
+    const prevAgent = run.agent;
+    const prevLane = run.lane;
+    const prevMode = run.chatActivityMode;
     run.title = summary.title?.trim() || run.title || null;
     run.model = summary.model ?? run.model ?? null;
     run.agent = providerDisplayName(summary.provider) ?? run.agent;
     const laneName = scope?.resolveLaneName?.(summary.laneId);
     run.lane = laneName ?? run.lane ?? (summary.laneId || null);
     applyChatActivityMode(run, summary.interactionMode);
+    return run.title !== prevTitle
+      || run.model !== prevModel
+      || run.agent !== prevAgent
+      || run.lane !== prevLane
+      || run.chatActivityMode !== prevMode;
   };
 
   const applyChatActivityMode = (
@@ -1483,7 +1497,9 @@ export function createPushPublisherService(deps: PushPublisherDeps) {
    * would be wrong for the life of the session. One bounded re-read on one
    * cadence serves both, rather than inferring either from the phase.
    */
-  const refreshChatRunMeta = async (nowMs: number): Promise<void> => {
+  const refreshChatRunMeta = async (nowMs: number): Promise<boolean> => {
+    let metaChanged = false;
+    const asyncRefreshes: Array<Promise<void>> = [];
     for (const run of runs.values()) {
       if (run.kind !== "chat" || !run.metaResolved) continue;
       // A finished run cannot be renamed into something else the user is
@@ -1496,14 +1512,38 @@ export function createPushPublisherService(deps: PushPublisherDeps) {
       // Stamp the attempt before awaiting so a slow/failing read cannot make
       // every flush retry the same session.
       run.chatMetaCheckedAt = nowMs;
-      try {
-        const summary = await chat.getSessionSummary(run.sessionId);
-        if (summary) applyChatSummary(run, summary, scope);
-      } catch {
-        // Keep the last known metadata: a failed read must not blank the title
-        // or flip the glyph.
+      if (typeof chat.getRunMetaLight === "function") {
+        try {
+          const light = chat.getRunMetaLight(run.sessionId);
+          if (light && applyChatSummary(run, light, scope)) metaChanged = true;
+        } catch (error) {
+          // Keep the last known metadata: a failed read must not blank the title
+          // or flip the glyph.
+          deps.logger.warn("push_publisher.chat_run_meta_light_failed", {
+            sessionId: run.sessionId,
+            error: error instanceof Error ? error.message : String(error),
+          });
+        }
+        continue;
       }
+      asyncRefreshes.push((async () => {
+        try {
+          const summary = await chat.getSessionSummary(run.sessionId);
+          if (summary && applyChatSummary(run, summary, scope)) metaChanged = true;
+        } catch (error) {
+          // Keep the last known metadata: a failed read must not blank the title
+          // or flip the glyph.
+          deps.logger.warn("push_publisher.chat_run_meta_refresh_failed", {
+            sessionId: run.sessionId,
+            error: error instanceof Error ? error.message : String(error),
+          });
+        }
+      })());
     }
+    if (asyncRefreshes.length > 0) {
+      await Promise.all(asyncRefreshes);
+    }
+    return metaChanged;
   };
 
   type ActivityPublishResponse = {
@@ -1946,8 +1986,8 @@ export function createPushPublisherService(deps: PushPublisherDeps) {
     pruneRuns(nowMs);
     prunePrActivities(nowMs);
     await resolveMissingMeta();
-    await refreshChatRunMeta(nowMs);
-    const attentionPublishResult = await publishActivity(nowMs, presenceOnly);
+    const metaChanged = await refreshChatRunMeta(nowMs);
+    const attentionPublishResult = await publishActivity(nowMs, presenceOnly && !metaChanged);
     const accountAttentionPublished = attentionPublishResult === "published";
     // Before the phone gate: the desktop is told even when no phone is paired.
     // Best effort, and never allowed to stop the phone delivery below.
@@ -2250,13 +2290,22 @@ export function createPushPublisherService(deps: PushPublisherDeps) {
       if (runs.has(sessionId)) scheduleFlush(false);
       return;
     }
-    if (goalNotice && !runs.has(sessionId)) {
+    const wasNew = !runs.has(sessionId);
+    if (goalNotice && wasNew) {
       // A goal verdict lands after the turn that reached it. With no run left
       // to attach it to, the chat is at rest: alert from a settled run.
       setRunPhase(ensureRun(sessionId, scopeKey), "completed");
     }
 
     const run = ensureRun(sessionId, scopeKey);
+    const prevPhase = run.phase;
+    const prevDetail = run.detail;
+    const prevItemId = run.itemId;
+    const prevDeferred = run.deferredTerminalPhase;
+    const prevBgSize = run.backgroundTaskIds.size;
+    const prevOpenCardsSize = run.openCards?.size ?? 0;
+    const prevModel = run.model;
+    const prevAlertsLen = pendingAlerts.length;
     markRunUpdated(run);
 
     switch (event.type) {
@@ -2413,7 +2462,29 @@ export function createPushPublisherService(deps: PushPublisherDeps) {
       recentRuns.set(sessionId, snapshotRun(run));
     }
 
-    scheduleFlush(immediate);
+    // Only arm a flush when this event actually changed publishable run state,
+    // created a new run, still needs initial metadata resolution, or enqueued
+    // an alert. Steady-state streaming tokens (`text`, `tool_call`, `tokens`,
+    // etc.) still refresh `run.lastActiveAt` above for `pruneRuns` liveness
+    // without triggering 2-second full-roster rebuilds that produce zero delta.
+    const stateChanged = run.phase !== prevPhase
+      || run.detail !== prevDetail
+      || run.itemId !== prevItemId
+      || run.deferredTerminalPhase !== prevDeferred
+      || run.backgroundTaskIds.size !== prevBgSize
+      || (run.openCards?.size ?? 0) !== prevOpenCardsSize
+      || run.model !== prevModel;
+    const metaRefreshDue = !isTerminalPhase(run.phase) && now() - run.chatMetaCheckedAt >= CHAT_META_REFRESH_MS;
+    if (
+      immediate
+      || wasNew
+      || !run.metaResolved
+      || stateChanged
+      || metaRefreshDue
+      || pendingAlerts.length !== prevAlertsLen
+    ) {
+      scheduleFlush(immediate);
+    }
   };
 
   const enqueueFailedAlert = (run: AgentRunState): void => {
