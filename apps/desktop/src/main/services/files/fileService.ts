@@ -1471,7 +1471,7 @@ export function createFileService({
       if (args.refuseIgnored) await assertSharedReadable(workspace.rootPath, normalizedRel, absPath);
       if (recovery) {
         checkSaveOrder(workspace, assertMutablePathAllowed(workspace.rootPath, args.path), args.editorSave, "read");
-        assertSaveReconciled(absPath, projectRoot);
+        assertSaveReconciled(absPath);
       }
       const stat = await nonAsarFs.promises.stat(absPath);
       if (!stat.isFile()) {

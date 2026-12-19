@@ -289,6 +289,8 @@ describe("fileService", () => {
   it("writes workspace text atomically for any resolved workspace and reports real failures", async () => {
     const rootPath = fs.mkdtempSync(path.join(os.tmpdir(), "ade-file-service-write-"));
     vi.spyOn(os, "tmpdir").mockReturnValue(rootPath);
+    const home = path.join(rootPath, "host");
+    vi.stubEnv("ADE_HOME", home);
     const laneService = createLaneServiceStub(rootPath);
     const service = createFileService({ laneService });
 
@@ -360,6 +362,13 @@ describe("fileService", () => {
       try {
         expect(() => retry("è\r\n", "new")).toThrow(/interrupted/);
         expect(fs.readFileSync(notes, "utf8")).toBe("new");
+        const markers = path.join(home, "save-recovery");
+        const [marker] = fs.readdirSync(markers);
+        const retained = fs.readFileSync(path.join(markers, marker!), "utf8");
+        if (process.platform !== "win32") expect(fs.statSync(markers).mode & 0o077).toBe(0);
+        expect(fs.readdirSync(retained).some((name) =>
+          fs.readFileSync(path.join(retained, name), "utf8") === "competing",
+        )).toBe(true);
         expect(() => restarted.writeWorkspaceText({
           ...file, editorSave: { ...editorSave, sequence: 1 }, text: "late",
         })).toThrow(/interrupted/);
@@ -424,6 +433,7 @@ describe("fileService", () => {
         }
       }
     } finally {
+      vi.unstubAllEnvs();
       removeTestTree(rootPath);
     }
   });

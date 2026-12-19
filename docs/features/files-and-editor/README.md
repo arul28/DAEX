@@ -149,8 +149,9 @@ On retry, the host stops older requests for that save, compares the original
 bytes and asks the operating system to keep the file it replaces. If that
 file contains a competing edit, the host restores it over its own unchanged
 write. If another writer has already replaced that write too, the warning
-names a `daex-save-….txt` file on the host. It points to a private recovery
-folder beside it. A host restart with that marker still present also stops
+names a `daex-save-….txt` file in the host user's private `save-recovery`
+directory under the machine's DAEX home. It contains the path to the
+recovery folder. A host restart with that marker still present also stops
 recovery. Compare the files in the folder with the live file and draft.
 Keep any wanted edits, then move the marker aside before retrying.
 

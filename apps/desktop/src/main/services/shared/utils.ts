@@ -10,6 +10,8 @@ import { nonAsarFs } from "./nonAsarFs";
 import { replaceKeepingOriginal, ReplacementRefused } from "./replaceKeepingOriginal";
 import os from "node:os";
 import { resolveAdeLayout } from "../../../shared/adeLayout";
+import { resolveDefaultAdeHome } from "../../../shared/adeDirNames";
+import { BRAND } from "../../../shared/brand";
 import path from "node:path";
 import { pathKey, pathsEqual } from "./pathCompare";
 import { promisify } from "node:util";
@@ -811,24 +813,29 @@ function verifyRetryFile(root: string, target: string, expected: Buffer): void {
 
 type SaveCheck = { projectRoot?: string; expected?: Buffer };
 
-function recoveryMarker(folder: string, target: string): string {
+// A shared temporary directory cannot authorize or block an editor save.
+// Only trust the host user's private marker folder, even when an unrelated
+// file has the same name in system temp or the project's cache.
+function recoveryMarker(target: string, create = false): string {
+  const home = process.env.ADE_HOME?.trim() || resolveDefaultAdeHome();
+  const folder = path.resolve(home, "save-recovery");
+  if (create) nonAsarFs.mkdirSync(folder, { recursive: true, mode: 0o700 });
+  const stat = nonAsarFs.lstatSync(folder, { throwIfNoEntry: false });
+  if (stat && (!stat.isDirectory() || (process.getuid && (stat.uid !== process.getuid() || (stat.mode & 0o077) !== 0)))) {
+    throw new Error("The save recovery folder must be a private directory owned by this user. Your edits are still open.");
+  }
   return path.join(folder, `daex-save-${createHash("sha256").update(pathKey(target)).digest("hex")}.txt`);
 }
 
 function interruptedSave(marker: string): Error {
-  const where = pathsEqual(path.dirname(marker), os.tmpdir()) ? "computer’s temporary folder" : "project’s cache/tmp folder";
-  return new Error(`A save was interrupted. Open ${path.basename(marker)} in the ${where} to find the recovery folder. Your edits are still open.`);
+  return new Error(`A save was interrupted. Open save-recovery/${path.basename(marker)} in this computer’s ${BRAND.NAME} data folder to find the recovery files. Your edits are still open.`);
 }
 
 /** An exchange can put the sent text at the live path before we know whether
  * it displaced a competing edit. Check the marker even after a host restart. */
-export function assertSaveReconciled(target: string, projectRoot?: string): void {
-  const check = (folder: string) => {
-    const marker = recoveryMarker(folder, target);
-    if (nonAsarFs.lstatSync(marker, { throwIfNoEntry: false })) throw interruptedSave(marker);
-  };
-  check(os.tmpdir());
-  if (projectRoot) check(resolveAdeLayout(projectRoot).tmpDir);
+export function assertSaveReconciled(target: string): void {
+  const marker = recoveryMarker(target);
+  if (nonAsarFs.lstatSync(marker, { throwIfNoEntry: false })) throw interruptedSave(marker);
 }
 
 // An open file descriptor can receive edits even after the OS exchanges the
@@ -851,13 +858,13 @@ function writeCheckedFile(root: string, candidate: string, initial: string, text
   if (expected.equals(text)) return initial;
 
   const folder = recoveryFolder(initial, projectRoot);
-  const marker = recoveryMarker(folder, initial);
+  const marker = recoveryMarker(initial, true);
   const dir = nonAsarFs.mkdtempSync(path.join(folder, "daex-recovery-"));
   const staged = path.join(dir, "contents");
   // Only the marker moves. Windows forbids renaming the directory while
   // another editor still has the displaced file open.
   try {
-    nonAsarFs.writeFileSync(marker, path.basename(dir), { flag: "wx", mode: 0o600 });
+    nonAsarFs.writeFileSync(marker, dir, { flag: "wx", mode: 0o600 });
   } catch (error) {
     nonAsarFs.rmdirSync(dir);
     if ((error as NodeJS.ErrnoException).code === "EEXIST") throw interruptedSave(marker);
@@ -902,7 +909,7 @@ function writeCheckedFile(root: string, candidate: string, initial: string, text
 export function secureWriteAtomicWithinRoot(root: string, candidate: string, text: string | Buffer, editor?: SaveCheck): string {
   const initialTarget = prepareMutationTargetWithinRoot(root, candidate, editor?.expected === undefined);
   if (editor) {
-    assertSaveReconciled(initialTarget.targetPath, editor.projectRoot);
+    assertSaveReconciled(initialTarget.targetPath);
     if (editor.expected !== undefined) {
       return writeCheckedFile(root, candidate, initialTarget.targetPath, typeof text === "string" ? Buffer.from(text) : text,
         editor.expected, editor.projectRoot);
