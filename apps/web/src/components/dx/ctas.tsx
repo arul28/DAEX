@@ -5,6 +5,7 @@ import { cn } from "../../lib/cn";
 import { LINKS } from "../../lib/links";
 import type { InstallPlatform } from "../../lib/installTargets";
 import { CLOUD_SIGNUP_ENTRY } from "../../lib/signupSource";
+import { useKeptPromo } from "../../lib/promoCode";
 import { MARKETING_CTA_LABELS, MARKETING_FEATURES, type MarketingCtaLabel, type MarketingCtaPosition } from "../../lib/marketingAnalytics";
 import { PLATFORM_NAMES, usePhone, usePlatform } from "../../lib/usePlatform";
 import { useInstallDialog } from "../install/InstallDialogProvider";
@@ -83,6 +84,19 @@ export function OpenWebButton({
     </a>
   );
 }
+
+/**
+ * A visitor who arrived from an ad link (it carried a promo code, kept for 30
+ * days): the sign-up leads and Download steps back, so the ad's code and click
+ * reach an account now, in this browser, instead of after an install that may
+ * happen on another computer.
+ */
+export function useAdVisitor(): boolean {
+  return useKeptPromo() !== null;
+}
+
+/** The sign-up an ad visitor sees first. */
+export const START_FREE_LABEL = "Start free in your browser";
 
 /** The web app, signed out: its sign-in card makes the account, and the free plan's cloud computer comes with it. */
 export const CLOUD_SIGNUP_HREF = `${LINKS.webClient}/?daex_entry=${CLOUD_SIGNUP_ENTRY}`;
