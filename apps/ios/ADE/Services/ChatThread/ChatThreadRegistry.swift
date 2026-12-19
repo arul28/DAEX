@@ -43,6 +43,8 @@ final class ChatThreadRegistry {
   /// eviction does not drop the model before `routeSnapshot` can deliver the reply.
   private var pendingRecoveryKeys: Set<ChatThreadKey> = []
   private var recoverySnapshotRoutedKeys: Set<ChatThreadKey> = []
+  private var pendingRecoveryTimeoutTasks: [ChatThreadKey: Task<Void, Never>] = [:]
+  private static let pendingRecoveryTimeoutNanoseconds: UInt64 = 30_000_000_000
   private var resumePoints: [ChatThreadKey: ChatThreadResumePoint] = [:]
   /// Highest engine `metadataRevision` recorded per key so a delayed queued
   /// UI frame cannot overwrite a newer detached resume point or live-turn state.
@@ -243,8 +245,7 @@ final class ChatThreadRegistry {
   }
 
   func markSnapshotStalled(_ key: ChatThreadKey, message: String?) {
-    let wasRecovering = pendingRecoveryKeys.remove(key) != nil
-    recoverySnapshotRoutedKeys.remove(key)
+    let wasRecovering = clearPendingRecovery(key)
     guard let engine = models[key]?.engine else { return }
     Task { await engine.markLoadFailed(message) }
     if wasRecovering {
@@ -382,7 +383,7 @@ final class ChatThreadRegistry {
       resumePoints.removeValue(forKey: key)
     }
     let settledRecovery = recoverySnapshotRoutedKeys.remove(key) != nil
-      && pendingRecoveryKeys.remove(key) != nil
+      && clearPendingRecovery(key)
     if hasLiveTurn {
       liveTurnKeys.insert(key)
     } else if liveTurnKeys.remove(key) != nil || settledRecovery {
@@ -428,10 +429,19 @@ final class ChatThreadRegistry {
         liveTurnKeys.remove(key)
       }
       // Keep the invalidated model routable until its replacement snapshot
-      // settles (success, failure, or timeout) instead of evicting before reply.
+      // settles (success, failure, or bounded timeout) instead of evicting before reply.
       if transport != nil {
         pendingRecoveryKeys.insert(key)
         recoverySnapshotRoutedKeys.remove(key)
+        pendingRecoveryTimeoutTasks.removeValue(forKey: key)?.cancel()
+        pendingRecoveryTimeoutTasks[key] = Task { @MainActor [weak self] in
+          try? await Task.sleep(nanoseconds: Self.pendingRecoveryTimeoutNanoseconds)
+          guard !Task.isCancelled, let self,
+                self.engineInstanceIdByKey[key] == engineInstanceId else { return }
+          if self.clearPendingRecovery(key) {
+            self.trimToWarmLimit()
+          }
+        }
       }
       transport?.chatThreadRequestSnapshot(key, reason: reason)
     case .needsBoundaryPage:
@@ -619,6 +629,13 @@ final class ChatThreadRegistry {
     }
   }
 
+  @discardableResult
+  private func clearPendingRecovery(_ key: ChatThreadKey) -> Bool {
+    pendingRecoveryTimeoutTasks.removeValue(forKey: key)?.cancel()
+    recoverySnapshotRoutedKeys.remove(key)
+    return pendingRecoveryKeys.remove(key) != nil
+  }
+
   private func evict(_ key: ChatThreadKey) {
     endCatchUp(key)
     ingestQueues.removeValue(forKey: key)?.finish()
@@ -629,7 +646,6 @@ final class ChatThreadRegistry {
     metadataRevisionByKey.removeValue(forKey: key)
     liveBatches.removeValue(forKey: key)
     liveTurnKeys.remove(key)
-    pendingRecoveryKeys.remove(key)
-    recoverySnapshotRoutedKeys.remove(key)
+    clearPendingRecovery(key)
   }
 }
