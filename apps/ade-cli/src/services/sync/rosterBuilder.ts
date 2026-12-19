@@ -80,6 +80,8 @@ export type RosterProjectRegistry = {
 export type RosterLiveSession = {
   sessionId: string;
   status: "active" | "idle" | "ended";
+  /** Set on a side chat so the roster skips it without a redundant sidecar read. */
+  sideChatParentSessionId?: string | null;
   /** The main chat's side chat (`shared/sideChat.ts`); the side chat itself is never a roster row. */
   sideChatSessionId?: string | null;
   /** How far that side chat is behind the main chat. */
@@ -112,6 +114,10 @@ export type RosterLiveSession = {
   /** Spawn lineage, so a client can file a child chat under its parent. */
   spawnKind?: AgentChatSpawnKind | null;
   orchestrationParentSessionId?: string | null;
+  /** Inline chatLogV2 freshness so the roster skips per-row `getChatLogState` calls. */
+  chatLogState?: AgentChatLogState | null;
+  /** True when the live service already resolved every sidecar field for this row. */
+  sidecarResolved?: true;
 };
 
 /** A roster chat with the optional identity marker retained for compatibility. */
@@ -122,6 +128,8 @@ export type RosterAgentChatService = {
     laneId?: string,
     options?: { includeArchived?: boolean; includeIdentity?: boolean },
   ): Promise<RosterLiveSession[]>;
+  /** Lightweight roster-specific live projection; skips full summary hydration & sidecar re-reads. */
+  listRosterLiveSessions?(): Promise<RosterLiveSession[]>;
   /** chatLogV2 freshness for a chat; live counter for loaded sessions. */
   getChatLogState?(sessionId: string): AgentChatLogState | null;
 };
@@ -758,11 +766,34 @@ type SidecarFolderStat = {
   settled: boolean;
 };
 
+function statHasInode(ino: number | bigint): boolean {
+  return typeof ino === "bigint" ? ino !== 0n : ino !== 0;
+}
+
+function statTimingParts(stat: fs.Stats | fs.BigIntStats): {
+  mtimeKey: string;
+  ctimeKey: string;
+  mtimeMs: number;
+  ctimeMs: number;
+} {
+  const mtimeKey = "mtimeNs" in stat && stat.mtimeNs !== undefined ? String(stat.mtimeNs) : String(stat.mtimeMs);
+  const ctimeKey = "ctimeNs" in stat && stat.ctimeNs !== undefined ? String(stat.ctimeNs) : String(stat.ctimeMs);
+  return {
+    mtimeKey,
+    ctimeKey,
+    mtimeMs: Number(stat.mtimeMs),
+    ctimeMs: Number(stat.ctimeMs),
+  };
+}
+
 function readSidecarFolderStat(chatSessionsDir: string, wallNow: number): SidecarFolderStat | null {
   try {
-    const stat = fs.statSync(chatSessionsDir);
-    const identity = `${stat.ino}:${stat.size}:${stat.mtimeMs}:${stat.ctimeMs}`;
-    const settled = stat.ino !== 0 && Math.max(stat.mtimeMs, stat.ctimeMs) <= wallNow - SIDECAR_DIR_SETTLE_MS;
+    // `{ bigint: true }` preserves full 64-bit NTFS file index values on Windows
+    // instead of losing precision above MAX_SAFE_INTEGER or returning 0.
+    const stat = fs.statSync(chatSessionsDir, { bigint: true });
+    const { mtimeKey, ctimeKey, mtimeMs, ctimeMs } = statTimingParts(stat);
+    const identity = `${stat.ino}:${stat.size}:${mtimeKey}:${ctimeKey}`;
+    const settled = statHasInode(stat.ino) && Math.max(mtimeMs, ctimeMs) <= wallNow - SIDECAR_DIR_SETTLE_MS;
     return { identity, settled };
   } catch {
     return null;
@@ -773,19 +804,20 @@ function readSidecarFolderStat(chatSessionsDir: string, wallNow: number): Sideca
 // A missing or unparsable sidecar leaves those fields null — never throws.
 function readChatSidecar(chatSessionsDir: string, sessionId: string, wallNow: number): Sidecar | null {
   const filePath = path.join(chatSessionsDir, `${sessionId}.json`);
-  let stat: fs.Stats | null = null;
+  let stat: fs.BigIntStats | fs.Stats | null = null;
   try {
-    stat = fs.statSync(filePath);
+    stat = fs.statSync(filePath, { bigint: true });
   } catch {
     sidecarCache.delete(filePath);
     return null;
   }
-  const stamp = stat.ino ? `${stat.ino}:${stat.size}:${stat.mtimeMs}:${stat.ctimeMs}` : null;
+  const { mtimeKey, ctimeKey, mtimeMs, ctimeMs } = statTimingParts(stat);
+  const stamp = statHasInode(stat.ino) ? `${stat.ino}:${stat.size}:${mtimeKey}:${ctimeKey}` : null;
   const cached = sidecarCache.get(filePath);
   if (stamp !== null && cached?.stamp === stamp) return { ...cached.sidecar };
   sidecarCache.delete(filePath);
   const sidecar = parseChatSidecar(filePath);
-  if (sidecar && stamp !== null && Math.max(stat.mtimeMs, stat.ctimeMs) <= wallNow - SIDECAR_SETTLE_MS) {
+  if (sidecar && stamp !== null && Math.max(mtimeMs, ctimeMs) <= wallNow - SIDECAR_SETTLE_MS) {
     sidecarCache.set(filePath, { stamp, sidecar: { ...sidecar } });
     if (sidecarCache.size > SIDECAR_CACHE_MAX) {
       const oldest = sidecarCache.keys().next().value;
@@ -999,6 +1031,86 @@ function compareLanes(left: LaneRow, right: LaneRow): number {
  * both as nil), while a 1,000-chat project carried ~11k nulls: about 40% of
  * its JSON, sent again with every change to the project.
  */
+function rosterValuesEqual(left: unknown, right: unknown): boolean {
+  if (Object.is(left, right)) return true;
+  if (!left || !right || typeof left !== "object" || typeof right !== "object") return false;
+  if (Array.isArray(left) || Array.isArray(right)) {
+    if (!Array.isArray(left) || !Array.isArray(right) || left.length !== right.length) return false;
+    for (let i = 0; i < left.length; i += 1) {
+      if (!rosterValuesEqual(left[i], right[i])) return false;
+    }
+    return true;
+  }
+  const leftKeys = Object.keys(left as Record<string, unknown>);
+  const rightKeys = Object.keys(right as Record<string, unknown>);
+  if (leftKeys.length !== rightKeys.length) return false;
+  for (const key of leftKeys) {
+    if (!Object.prototype.hasOwnProperty.call(right, key)) return false;
+    if (!rosterValuesEqual((left as Record<string, unknown>)[key], (right as Record<string, unknown>)[key])) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * Previous booted project snapshots, keyed by projectId, used strictly for
+ * reference-reuse when newly computed `SyncRosterChat` / `SyncRosterProject`
+ * objects are 100% value-identical. Reusing unchanged references lets
+ * `syncRosterFanout`'s WeakMap skip `JSON.stringify` + SHA-1 on unchanged rows.
+ */
+const BOOTED_PROJECT_REUSE_CACHE_MAX = 64;
+const bootedProjectReuseCache = new Map<string, {
+  project: SyncRosterProject;
+  chatsById: Map<string, SyncRosterChat>;
+}>();
+
+function reuseUnchangedBootedProject(
+  projectId: string,
+  candidate: SyncRosterProject,
+): SyncRosterProject {
+  const prev = bootedProjectReuseCache.get(projectId);
+  let allChatsReused = prev != null && prev.project.chats.length === candidate.chats.length;
+  const chatsById = new Map<string, SyncRosterChat>();
+  const finalChats: SyncRosterChat[] = new Array(candidate.chats.length);
+  for (let i = 0; i < candidate.chats.length; i += 1) {
+    const nextChat = candidate.chats[i]!;
+    const prevChat = prev?.chatsById.get(nextChat.id);
+    const chosen = prevChat && rosterValuesEqual(prevChat, nextChat) ? prevChat : nextChat;
+    finalChats[i] = chosen;
+    chatsById.set(chosen.id, chosen);
+    if (allChatsReused && prev!.project.chats[i] !== chosen) {
+      allChatsReused = false;
+    }
+  }
+  let chosenProject: SyncRosterProject;
+  if (
+    allChatsReused
+    && prev
+    && prev.project.displayName === candidate.displayName
+    && prev.project.rootPath === candidate.rootPath
+    && prev.project.repoOriginUrl === candidate.repoOriginUrl
+    && prev.project.accountProjectId === candidate.accountProjectId
+    && prev.project.githubRepoId === candidate.githubRepoId
+    && prev.project.lastOpenedAt === candidate.lastOpenedAt
+    && prev.project.booted === candidate.booted
+    && prev.project.runningCount === candidate.runningCount
+    && prev.project.attentionCount === candidate.attentionCount
+    && rosterValuesEqual(prev.project.lanes, candidate.lanes)
+  ) {
+    chosenProject = prev.project;
+  } else {
+    chosenProject = { ...candidate, chats: finalChats };
+  }
+  bootedProjectReuseCache.delete(projectId);
+  bootedProjectReuseCache.set(projectId, { project: chosenProject, chatsById });
+  if (bootedProjectReuseCache.size > BOOTED_PROJECT_REUSE_CACHE_MAX) {
+    const oldest = bootedProjectReuseCache.keys().next().value;
+    if (oldest !== undefined) bootedProjectReuseCache.delete(oldest);
+  }
+  return chosenProject;
+}
+
 function withoutNullFields<T extends object>(row: T): T {
   const out: Record<string, unknown> = {};
   for (const [key, value] of Object.entries(row)) {
@@ -1069,9 +1181,11 @@ async function buildRosterProject(
       if (typeof agentChatService.getChatLogState === "function") {
         liveChatLogState = (sessionId) => agentChatService.getChatLogState?.(sessionId) ?? null;
       }
-      const liveSessions = await agentChatService
-        .listSessions(undefined, { includeArchived: false, includeIdentity: true })
-        .catch(() => [] as RosterLiveSession[]);
+      const liveSessions = await (
+        typeof agentChatService.listRosterLiveSessions === "function"
+          ? agentChatService.listRosterLiveSessions()
+          : agentChatService.listSessions(undefined, { includeArchived: false, includeIdentity: true })
+      ).catch(() => [] as RosterLiveSession[]);
       for (const live of liveSessions) {
         if (live?.sessionId) liveBySessionId.set(live.sessionId, live);
       }
@@ -1086,9 +1200,14 @@ async function buildRosterProject(
   const visibleLaneIds = new Set(visibleLanes.map((lane) => lane.id));
 
   const visibleRows = desktopVisibleRosterRows(disk.chats, visibleLaneIds);
-  // Each sidecar is read once (or reused from the folder-stat-keyed cache) and
-  // shared by the identity pass and the row pass below.
-  const sidecarBySessionId = readProjectSidecars(chatSessionsDir, sidecarFolderStat, visibleRows, nowMs);
+  // Skip the duplicate disk sidecar scan for sessions whose booted live overlay
+  // already resolved every sidecar field (all chats served by
+  // `listRosterLiveSessions`). Unbooted projects, CLI rows, and legacy test
+  // stubs without `sidecarResolved` still read their sidecars identically.
+  const rowsNeedingSidecars = visibleRows.filter((row) => liveBySessionId.get(row.id)?.sidecarResolved !== true);
+  const sidecarBySessionId = rowsNeedingSidecars.length > 0
+    ? readProjectSidecars(chatSessionsDir, sidecarFolderStat, rowsNeedingSidecars, nowMs)
+    : new Map<string, Sidecar | null>();
   const identitySessionIds = new Set<string>();
   for (const row of visibleRows) {
     const liveIdentityKey = liveBySessionId.get(row.id)?.identityKey?.trim() || null;
@@ -1122,7 +1241,7 @@ async function buildRosterProject(
     // counts, even when their sidecar is the only identity signal available.
     if (identitySessionIds.has(row.id)) continue;
     // A side chat lives inside its main chat; clients reach it from there.
-    if (sidecar?.sideChatParentSessionId) continue;
+    if (live?.sideChatParentSessionId || sidecar?.sideChatParentSessionId) continue;
     // CLI (terminal) sessions never appear in agentChatService; on a booted
     // scope their liveness comes from the PTY table instead.
     const hasLivePty = livePtyService?.hasLivePty(row.id) === true;
@@ -1199,13 +1318,15 @@ async function buildRosterProject(
       row.started_at,
     );
     const lastActivityAt = latestActivityTimestamp(lifecycleUpdatedAt, activityStatusChangedAt);
-    // chatLogV2 freshness: live counter when the project is booted, else the
-    // persisted sidecar. Agent chats only — CLI rows have neither.
-    let chatLog: AgentChatLogState | null = null;
-    try {
-      chatLog = liveChatLogState?.(row.id) ?? null;
-    } catch {
-      chatLog = null;
+    // chatLogV2 freshness: inline live counter when provided by the booted
+    // overlay, else `getChatLogState`, else the persisted sidecar.
+    let chatLog: AgentChatLogState | null = live?.chatLogState ?? null;
+    if (!chatLog && live?.sidecarResolved !== true) {
+      try {
+        chatLog = liveChatLogState?.(row.id) ?? null;
+      } catch {
+        chatLog = null;
+      }
     }
     if (!chatLog && sidecar) {
       chatLog = {
@@ -1293,15 +1414,16 @@ async function buildRosterProject(
   };
   if (booted) {
     unbootedProjectMemo.delete(record.projectId);
-  } else {
-    unbootedProjectMemo.set(record.projectId, {
-      disk,
-      sidecarFolderIdentity,
-      recordKey,
-      validUntilMs: memoValidUntilMs(disk, Date.now()),
-      project,
-    });
+    return reuseUnchangedBootedProject(record.projectId, project);
   }
+  bootedProjectReuseCache.delete(record.projectId);
+  unbootedProjectMemo.set(record.projectId, {
+    disk,
+    sidecarFolderIdentity,
+    recordKey,
+    validUntilMs: memoValidUntilMs(disk, Date.now()),
+    project,
+  });
   return project;
 }
 

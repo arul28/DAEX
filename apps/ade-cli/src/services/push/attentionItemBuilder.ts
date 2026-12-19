@@ -733,18 +733,61 @@ function buildRunItems(context: AttentionItemBuildContext, machine: AttentionIte
   });
 }
 
+type BuiltRosterEntry = {
+  item: AttentionItem;
+  sourceChat: SyncRosterChat;
+  fingerprintKey: string;
+};
+
+/**
+ * Memoizes SHA-256 content & alert fingerprints for unchanged roster items,
+ * keyed by the source `SyncRosterChat` object plus every derived field that
+ * enters `activityContentFingerprint` / `activityAlertFingerprint`.
+ */
+const rosterItemFingerprintCache = new WeakMap<SyncRosterChat, {
+  key: string;
+  contentFingerprint: string;
+  alertFingerprint: string;
+}>();
+
+function applyMemoizedRosterFingerprint(entry: BuiltRosterEntry): AttentionItem {
+  const cached = rosterItemFingerprintCache.get(entry.sourceChat);
+  if (cached && cached.key === entry.fingerprintKey) {
+    return {
+      ...entry.item,
+      fingerprint: cached.contentFingerprint,
+      contentFingerprint: cached.contentFingerprint,
+      alertFingerprint: cached.alertFingerprint,
+    };
+  }
+  const fingerprinted = withActivityFingerprints(entry.item);
+  rosterItemFingerprintCache.set(entry.sourceChat, {
+    key: entry.fingerprintKey,
+    contentFingerprint: fingerprinted.contentFingerprint ?? fingerprinted.fingerprint,
+    alertFingerprint: fingerprinted.alertFingerprint ?? "",
+  });
+  return fingerprinted;
+}
+
 async function buildRosterItems(
   context: AttentionItemBuildContext,
   machine: AttentionItem["machine"],
   snoozedItemIds: Set<string>,
-): Promise<AttentionItem[]> {
+): Promise<BuiltRosterEntry[]> {
   if (!context.includeRoster) return [];
   const projects = await context.loadRoster();
-  const items = projects.flatMap((project): AttentionItem[] => {
+  const entries = projects.flatMap((project): BuiltRosterEntry[] => {
     // Every screen calls the primary lane "Main checkout" (its stored name is "Primary").
     const laneNames = new Map(project.lanes.map((lane) => [lane.id, laneDisplayName(lane)]));
     const lanePrWaits = new Map(project.lanes.map((lane) => [lane.id, lane.prWaitingReason ?? null]));
     const rosterChatIds = new Set(project.chats.map((chat) => chat.id));
+    const projectRef = attentionProjectRef(
+      project.projectId,
+      project.displayName,
+      project.rootPath,
+      context.canonicalProjectId,
+      context.projectSettingsKey,
+    );
     return project.chats.filter((chat) => {
       // CTO/identity chats are ADE's own assistant threads, not user work.
       // The desktop sidebar strips them, so the feed the user compares
@@ -758,7 +801,7 @@ async function buildRosterItems(
       // them into the parent.
       const parentId = chat.chatSessionId?.trim();
       return !(parentId && parentId !== chat.id && rosterChatIds.has(parentId));
-    }).map((chat): AttentionItem => {
+    }).map((chat): BuiltRosterEntry => {
       let phase = rosterAttentionPhase(chat.status);
       let activityTier = rosterActivityTier(chat.status);
       let { boardColumn, waitingReason } = rosterBoardColumn(
@@ -791,15 +834,25 @@ async function buildRosterItems(
         ? existingAnchor.statusSinceAt
         : Math.max(revision, (existingAnchor?.statusSinceAt ?? -1) + 1);
       context.rosterPhaseAnchors.set(id, { status: chat.status, statusSinceAt });
+      const statusSince = new Date(statusSinceAt).toISOString();
+      const laneName = laneNames.get(chat.laneId) ?? null;
       const provider = providerDisplayName(chat.provider ?? chat.toolType);
+      const model = chat.model ?? null;
+      const title = attentionSessionTitle({
+        sessionTitle: chat.title,
+        laneName,
+        provider,
+        phase,
+      });
       const preview = sanitizeAttentionPreview(
         chat.attentionMessage?.trim()
           || chat.statusNote?.trim()
           || chat.preview?.trim()
           || chat.title?.trim()
-          || laneNames.get(chat.laneId)
+          || laneName
           || `${BRAND.NAME} session`,
       );
+      const eventKind = agentEventKindForPhase(phase);
       const actions: AttentionItem["actions"] = [
         { id: "open", kind: "open", label: "Open" },
       ];
@@ -811,69 +864,80 @@ async function buildRosterItems(
           payload: { sessionId: chat.id },
         });
       }
-      return withActivityFingerprints({
-        contractVersion: ATTENTION_CONTRACT_VERSION,
+      const fingerprintKey = [
         id,
-        revision,
-        fingerprint: "",
-        activityTier,
-        kind: "agent",
-        eventKind: agentEventKindForPhase(phase),
+        eventKind,
         phase,
-        boardColumn,
-        waitingReason,
-        machine,
-        project: attentionProjectRef(
-          project.projectId,
-          project.displayName,
-          project.rootPath,
-          context.canonicalProjectId,
-          context.projectSettingsKey,
-        ),
-        laneId: chat.laneId,
-        laneName: laneNames.get(chat.laneId) ?? null,
-        provider,
-        model: chat.model ?? null,
-        title: attentionSessionTitle({
-          sessionTitle: chat.title,
-          laneName: laneNames.get(chat.laneId) ?? null,
-          provider,
-          phase,
-        }),
+        boardColumn ?? "",
+        waitingReason ?? "",
+        activityTier,
+        chat.laneId ?? "",
+        laneName ?? "",
+        provider ?? "",
+        model ?? "",
+        title,
         preview,
-        privacyPreview: agentAttentionPrivacyPreview(phase),
-        detail: chat.statusNote ? sanitizeAttentionPreview(chat.statusNote, 1_000) : null,
-        recentActivity: [],
-        planProgress: null,
-        destination: {
-          kind: "session",
-          sessionId: chat.id,
-          itemId: null,
+        projectRef.projectId,
+        projectRef.settingsKey ?? "",
+        projectRef.name,
+        statusSince,
+      ].join("\u0000");
+      return {
+        sourceChat: chat,
+        fingerprintKey,
+        item: {
+          contractVersion: ATTENTION_CONTRACT_VERSION,
+          id,
+          revision,
+          fingerprint: "",
+          activityTier,
+          kind: "agent",
+          eventKind,
+          phase,
+          boardColumn,
+          waitingReason,
+          machine,
+          project: projectRef,
+          laneId: chat.laneId,
+          laneName,
+          provider,
+          model,
+          title,
+          preview,
+          privacyPreview: agentAttentionPrivacyPreview(phase),
+          detail: chat.statusNote ? sanitizeAttentionPreview(chat.statusNote, 1_000) : null,
+          recentActivity: [],
+          planProgress: null,
+          destination: {
+            kind: "session",
+            sessionId: chat.id,
+            itemId: null,
+          },
+          actions,
+          occurredAt: activityAt,
+          updatedAt: activityAt,
+          statusSince,
+          seenAt: null,
+          dismissedAt: null,
+          expiresAt: new Date(
+            revision
+              + (
+                activityTier === "idle"
+                  ? IDLE_ROSTER_TTL_MS
+                  : phase === "running"
+                    ? RUNNING_TTL_MS
+                    : ATTENTION_RECENT_TTL_MS
+              ),
+          ).toISOString(),
         },
-        actions,
-        occurredAt: activityAt,
-        updatedAt: activityAt,
-        statusSince: new Date(statusSinceAt).toISOString(),
-        seenAt: null,
-        dismissedAt: null,
-        expiresAt: new Date(
-          revision
-            + (
-              activityTier === "idle"
-                ? IDLE_ROSTER_TTL_MS
-                : phase === "running"
-                  ? RUNNING_TTL_MS
-                  : ATTENTION_RECENT_TTL_MS
-            ),
-        ).toISOString(),
-      });
+      };
     });
   });
-  const rosterItemIds = new Set(items.map((item) => item.id));
+  const rosterItemIds = new Set(entries.map((entry) => entry.item.id));
   for (const id of context.rosterPhaseAnchors.keys()) {
     if (!rosterItemIds.has(id)) context.rosterPhaseAnchors.delete(id);
   }
-  return items;
+  return entries;
 }
 
 function buildPrItems(
@@ -1014,12 +1078,16 @@ export async function buildAttentionItems(
 
   const runItems = buildRunItems(context, machine);
   const snoozedItemIds = new Set<string>();
-  const rosterItems = await buildRosterItems(context, machine, snoozedItemIds);
+  const rosterEntries = await buildRosterItems(context, machine, snoozedItemIds);
   const prItems = buildPrItems(context, machine);
   const messageItems = buildMessageItems(context, machine);
 
   const agentItems = new Map<string, AttentionItem>();
-  for (const item of rosterItems) agentItems.set(item.id, item);
+  const rosterEntryById = new Map<string, BuiltRosterEntry>();
+  for (const entry of rosterEntries) {
+    agentItems.set(entry.item.id, entry.item);
+    rosterEntryById.set(entry.item.id, entry);
+  }
   // Live state is authoritative on the shared terminal_sessions.id/sessionId
   // namespace and therefore wins every collision with a roster row — with
   // three exceptions:
@@ -1037,6 +1105,12 @@ export async function buildAttentionItems(
     const rosterItem = agentItems.get(item.id);
     if (shouldKeepRosterItem(rosterItem, item, snoozedItemIds)) continue;
     agentItems.set(item.id, withRosterWait(item, rosterItem));
+    rosterEntryById.delete(item.id);
+  }
+  // Fingerprint retained roster items only AFTER live runs merge over them,
+  // reusing memoized SHA-256 hashes for unchanged `SyncRosterChat` rows.
+  for (const [id, entry] of rosterEntryById) {
+    agentItems.set(id, applyMemoizedRosterFingerprint(entry));
   }
   return [...agentItems.values(), ...prItems, ...messageItems].map((item) => {
     const revision = Math.max(

@@ -111,7 +111,7 @@ import {
 } from "./pairedRuntimeRoutes";
 import { withDeadline } from "../shared/withTimeout";
 import { getSshHostKeyTrustForTarget } from "./sshTransport";
-import { callerReportsFailureParam } from "../../sentry/ipcCallScope";
+import { callerReportsFailureParam, isInCapturedIpcCall } from "../../sentry/ipcCallScope";
 import { expectedErrorKind, markExpected } from "../../../shared/expectedError";
 import { runtimeActionReplyError } from "../../../shared/runtimeActionReplyError";
 import { compareUpdateVersions } from "../../../shared/updateVersions";
@@ -718,6 +718,48 @@ function unsupportedOptionalActionKey(
   return `${targetId}\0${projectId}\0${request.domain}.${request.action}`;
 }
 
+function stableRemoteActionValue(value: unknown): unknown {
+  if (!value || typeof value !== "object") return value;
+  if (Array.isArray(value)) return value.map(stableRemoteActionValue);
+  const record = value as Record<string, unknown>;
+  const keys = Object.keys(record).sort();
+  const next: Record<string, unknown> = {};
+  for (const key of keys) {
+    const item = record[key];
+    if (item !== undefined) next[key] = stableRemoteActionValue(item);
+  }
+  return next;
+}
+
+function coalescedRemoteActionKey(
+  projectId: string,
+  request: RemoteRuntimeActionRequest,
+  follow?: { jobId: string },
+): string | null {
+  if (follow) return null;
+  if (
+    adeActionAccess(request.domain, request.action) !== "read"
+    || !isReplaySafeAdeAction(request.domain, request.action)
+  ) {
+    return null;
+  }
+  try {
+    return JSON.stringify({
+      projectId,
+      domain: request.domain,
+      action: request.action,
+      hasArg: Object.prototype.hasOwnProperty.call(request, "arg"),
+      arg: stableRemoteActionValue(request.arg),
+      args: stableRemoteActionValue(request.args),
+      argsList: stableRemoteActionValue(request.argsList),
+      // A call the desktop reports must not share a promise with one it does not.
+      callerReportsFailure: isInCapturedIpcCall(),
+    });
+  } catch {
+    return null;
+  }
+}
+
 export class RemoteConnectionPool {
   private readonly entries = new Map<string, Promise<PoolEntry>>();
   private readonly localPortForwards = new Map<
@@ -726,6 +768,10 @@ export class RemoteConnectionPool {
   >();
   private readonly unsupportedOptionalActionKeys = new Set<string>();
   private readonly conditionalResults = new ConditionalActionCache();
+  private readonly coalescedActionCalls = new WeakMap<
+    PoolEntry,
+    Map<string, Promise<RemoteRuntimeActionResult>>
+  >();
   private readonly pendingDisconnects = new Set<string>();
   private readonly resolvedEntryPromises = new Set<Promise<PoolEntry>>();
   /** Who started each dial, so a person who joins a background one can be served as theirs. */
@@ -1642,6 +1688,33 @@ export class RemoteConnectionPool {
     request: RemoteRuntimeActionRequest,
     follow?: { jobId: string },
   ): Promise<RemoteRuntimeActionResult> {
+    const coalescedKey = coalescedRemoteActionKey(projectId, request, follow);
+    if (!coalescedKey) {
+      return await this.callActionWithEntryUncoalesced(entry, projectId, request, follow);
+    }
+    let entryCalls = this.coalescedActionCalls.get(entry);
+    if (!entryCalls) {
+      entryCalls = new Map();
+      this.coalescedActionCalls.set(entry, entryCalls);
+    }
+    const existing = entryCalls.get(coalescedKey);
+    if (existing) return await existing;
+    const inFlightMap = entryCalls;
+    const pending = this.callActionWithEntryUncoalesced(entry, projectId, request, follow).finally(() => {
+      if (inFlightMap.get(coalescedKey) === pending) {
+        inFlightMap.delete(coalescedKey);
+      }
+    });
+    inFlightMap.set(coalescedKey, pending);
+    return await pending;
+  }
+
+  private async callActionWithEntryUncoalesced(
+    entry: PoolEntry,
+    projectId: string,
+    request: RemoteRuntimeActionRequest,
+    follow?: { jobId: string },
+  ): Promise<RemoteRuntimeActionResult> {
     const optionalFallback = optionalRemoteActionFallbackResult(request);
     const optionalFallbackKey = optionalFallback
       ? unsupportedOptionalActionKey(entry.result.target.id, projectId, request)
@@ -2522,6 +2595,112 @@ function normalizeAdeActionRegistry(value: unknown): AdeActionRegistryEntry[] {
     }));
 }
 
+type RuntimeEventDemuxHandler = (notification: RuntimeEventNotification) => void;
+
+type RuntimeEventDemuxer = {
+  bySubscriptionId: Map<string, RuntimeEventDemuxHandler | Set<RuntimeEventDemuxHandler>>;
+  pendingByProjectId: Map<string, Set<RuntimeEventDemuxHandler>>;
+  removeListener: () => void;
+};
+
+const runtimeEventDemuxers = new WeakMap<RuntimeRpcClient, RuntimeEventDemuxer>();
+
+function getOrCreateRuntimeEventDemuxer(client: RuntimeRpcClient): RuntimeEventDemuxer {
+  let demuxer = runtimeEventDemuxers.get(client);
+  if (demuxer) return demuxer;
+  const bySubscriptionId = new Map<string, RuntimeEventDemuxHandler | Set<RuntimeEventDemuxHandler>>();
+  const pendingByProjectId = new Map<string, Set<RuntimeEventDemuxHandler>>();
+  const removeListener = client.onNotification("runtime/event", (params) => {
+    const notification = normalizeRuntimeEventNotification(params);
+    if (!notification) return;
+    const active = bySubscriptionId.get(notification.subscriptionId);
+    if (active) {
+      if (typeof active === "function") {
+        active(notification);
+      } else {
+        for (const handler of [...active]) handler(notification);
+      }
+      return;
+    }
+    const pending = pendingByProjectId.get(notification.projectId);
+    if (pending) {
+      for (const handler of [...pending]) handler(notification);
+    }
+  });
+  demuxer = { bySubscriptionId, pendingByProjectId, removeListener };
+  runtimeEventDemuxers.set(client, demuxer);
+  return demuxer;
+}
+
+function registerRuntimeEventDemuxSubscription(
+  client: RuntimeRpcClient,
+  projectId: string,
+  onPending: RuntimeEventDemuxHandler,
+  onActive: RuntimeEventDemuxHandler,
+): {
+  activate: (subscriptionId: string) => void;
+  remove: () => void;
+} {
+  const demuxer = getOrCreateRuntimeEventDemuxer(client);
+  let pendingSet = demuxer.pendingByProjectId.get(projectId);
+  if (!pendingSet) {
+    pendingSet = new Set();
+    demuxer.pendingByProjectId.set(projectId, pendingSet);
+  }
+  pendingSet.add(onPending);
+
+  let activeSubscriptionId: string | null = null;
+  let removed = false;
+
+  const detachPending = () => {
+    const current = demuxer.pendingByProjectId.get(projectId);
+    if (!current) return;
+    current.delete(onPending);
+    if (current.size === 0) demuxer.pendingByProjectId.delete(projectId);
+  };
+
+  return {
+    activate: (subscriptionId: string) => {
+      if (removed || activeSubscriptionId != null) return;
+      detachPending();
+      activeSubscriptionId = subscriptionId;
+      const existing = demuxer.bySubscriptionId.get(subscriptionId);
+      if (!existing) {
+        demuxer.bySubscriptionId.set(subscriptionId, onActive);
+      } else if (typeof existing === "function") {
+        demuxer.bySubscriptionId.set(subscriptionId, new Set([existing, onActive]));
+      } else {
+        existing.add(onActive);
+      }
+    },
+    remove: () => {
+      if (removed) return;
+      removed = true;
+      detachPending();
+      if (activeSubscriptionId != null) {
+        const existing = demuxer.bySubscriptionId.get(activeSubscriptionId);
+        if (existing === onActive) {
+          demuxer.bySubscriptionId.delete(activeSubscriptionId);
+        } else if (existing && typeof existing !== "function") {
+          existing.delete(onActive);
+          if (existing.size === 0) {
+            demuxer.bySubscriptionId.delete(activeSubscriptionId);
+          } else if (existing.size === 1) {
+            demuxer.bySubscriptionId.set(activeSubscriptionId, existing.values().next().value!);
+          }
+        }
+        activeSubscriptionId = null;
+      }
+      if (demuxer.bySubscriptionId.size === 0 && demuxer.pendingByProjectId.size === 0) {
+        demuxer.removeListener();
+        if (runtimeEventDemuxers.get(client) === demuxer) {
+          runtimeEventDemuxers.delete(client);
+        }
+      }
+    },
+  };
+}
+
 async function subscribeToRuntimeEvents(
   entry: Pick<PoolEntry, "client" | "result">,
   projectId: string,
@@ -2542,21 +2721,19 @@ async function subscribeToRuntimeEvents(
   let closed = false;
   let subscriptionId: string | null = null;
 
-  const removeNotificationListener = client.onNotification(
-    "runtime/event",
-    (params) => {
+  const demuxSubscription = registerRuntimeEventDemuxSubscription(
+    client,
+    projectId,
+    (notification) => {
       if (closed) return;
-      const notification = normalizeRuntimeEventNotification(params);
-      if (!notification || notification.projectId !== projectId) return;
-      if (subscriptionId == null) {
-        pendingNotifications.push(notification);
-        return;
-      }
-      if (notification.subscriptionId === subscriptionId) {
-        onEvent(notification.event, notification.eventEpoch);
-      }
+      pendingNotifications.push(notification);
+    },
+    (notification) => {
+      if (closed || notification.projectId !== projectId) return;
+      onEvent(notification.event, notification.eventEpoch);
     },
   );
+  const removeNotificationListener = demuxSubscription.remove;
   const removeDisconnectListener = client.onDisconnect(() => {
     if (closed) return;
     closed = true;
@@ -2587,6 +2764,9 @@ async function subscribeToRuntimeEvents(
       timeoutMs: REMOTE_RUNTIME_STREAM_EVENTS_TIMEOUT_MS,
     });
     subscriptionId = readSubscriptionId(value);
+    if (!closed) {
+      demuxSubscription.activate(subscriptionId);
+    }
     if (filter && !closed) {
       const id = subscriptionId;
       attachRemotePtyDataFilter(filter, {

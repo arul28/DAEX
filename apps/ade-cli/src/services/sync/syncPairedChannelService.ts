@@ -176,6 +176,7 @@ type RpcChannel = {
   stop: ReturnType<typeof startJsonRpcServer>;
   receive: (chunk: Buffer) => void;
   clearDrainTimer: () => void;
+  discardPendingWrites: () => void;
 };
 
 type ForwardChannel = {
@@ -337,6 +338,7 @@ export function createSyncPairedChannelService<TPeer extends object>(
     const channel = channels?.rpc.get(channelId);
     if (!channels || !channel) return;
     channels.rpc.delete(channelId);
+    channel.discardPendingWrites();
     channel.clearDrainTimer();
     try {
       channel.stop();
@@ -552,12 +554,71 @@ export function createSyncPairedChannelService<TPeer extends object>(
         PAIRED_RUNTIME_RPC_OVER_BUDGET_CODE,
       );
     };
+    // Coalesce synchronous same-tick `rpc_data` writes (up to
+    // `RPC_DATA_CHUNK_BYTES`) into one base64/WS frame on `queueMicrotask`.
+    // Preserves exact byte-stream order, exact `rpcBackpressureBytes`
+    // enforcement, and 0 ms added latency.
+    let pendingWriteChunks: Buffer[] = [];
+    let pendingWriteBytes = 0;
+    let pendingWriteLabel: string | null = null;
+    let pendingWriteFlushScheduled = false;
+    let channelClosed = false;
+
+    const overBudget = (extraBytes: number): boolean =>
+      args.getBufferedAmount(peer) + extraBytes >= rpcBackpressureBytes;
+
+    const discardPendingWrites = (): void => {
+      channelClosed = true;
+      pendingWriteChunks = [];
+      pendingWriteBytes = 0;
+      pendingWriteLabel = null;
+    };
+
+    const flushPendingWrites = (): boolean => {
+      if (pendingWriteChunks.length === 0) return true;
+      if (channelClosed) {
+        pendingWriteChunks = [];
+        pendingWriteBytes = 0;
+        pendingWriteLabel = null;
+        return false;
+      }
+      const combined = pendingWriteChunks.length === 1
+        ? pendingWriteChunks[0]!
+        : Buffer.concat(pendingWriteChunks, pendingWriteBytes);
+      const batchLabel = pendingWriteLabel;
+      pendingWriteChunks = [];
+      pendingWriteBytes = 0;
+      pendingWriteLabel = null;
+      if (overBudget(combined.byteLength)) {
+        closeOverBudget(combined, batchLabel, 0, combined.byteLength);
+        return false;
+      }
+      if (!args.send(peer, "rpc_data", {
+        channelId,
+        data: combined.toString("base64"),
+      })) {
+        closeRpc(peer, channelId, "Sync connection could not accept RPC data.", true);
+        closePeerForwards(peer, "Runtime RPC delivery failed.", true);
+        return false;
+      }
+      return true;
+    };
+
+    const schedulePendingWriteFlush = (): void => {
+      if (pendingWriteFlushScheduled) return;
+      pendingWriteFlushScheduled = true;
+      queueMicrotask(() => {
+        pendingWriteFlushScheduled = false;
+        flushPendingWrites();
+      });
+    };
+
     const transport: JsonRpcTransport = {
       onData(callback) {
         receive = callback;
       },
       pendingWriteBytes() {
-        const pending = args.getBufferedAmount(peer);
+        const pending = args.getBufferedAmount(peer) + pendingWriteBytes;
         if (pending > JSON_RPC_DROPPABLE_NOTIFY_PENDING_LIMIT_BYTES) {
           scheduleDrainPoll();
         }
@@ -567,6 +628,7 @@ export function createSyncPairedChannelService<TPeer extends object>(
         drainCallback = callback;
       },
       write(data) {
+        if (channelClosed) return;
         const bytes = Buffer.from(data, "utf8");
         // `rpc_data` is a *required* send: the host will not drop it, it will
         // buffer it and then close the entire peer connection once the socket
@@ -591,18 +653,33 @@ export function createSyncPairedChannelService<TPeer extends object>(
         //
         // The close carries `rpc_over_budget`, so the client knows the host is
         // alive and does not report the machine as unreachable.
-        const overBudget = (extraBytes: number): boolean =>
-          args.getBufferedAmount(peer) + extraBytes >= rpcBackpressureBytes;
-        // Read once, before the chunk loop: a close part-way through a reply
-        // must still name the method.
+        //
+        // Read once, before queueing or chunking: a close part-way through a
+        // reply must still name the method.
         const replyId = readRpcReplyId(bytes);
         const label = (replyId != null ? pendingRequestLabels.get(replyId) : undefined)
           ?? readRpcNotificationMethod(bytes);
         if (replyId != null) pendingRequestLabels.delete(replyId);
-        if (overBudget(bytes.byteLength)) {
+        if (overBudget(pendingWriteBytes + bytes.byteLength)) {
+          discardPendingWrites();
           closeOverBudget(bytes, label, 0, bytes.byteLength);
           return;
         }
+        // Small writes coalesce within the same tick up to `RPC_DATA_CHUNK_BYTES`.
+        if (bytes.byteLength < RPC_DATA_CHUNK_BYTES) {
+          if (pendingWriteBytes + bytes.byteLength > RPC_DATA_CHUNK_BYTES) {
+            if (!flushPendingWrites()) return;
+          }
+          pendingWriteChunks.push(bytes);
+          pendingWriteBytes += bytes.byteLength;
+          if (label) pendingWriteLabel = label;
+          schedulePendingWriteFlush();
+          return;
+        }
+        // Large single writes flush any queued prefix first (preserving byte
+        // order), then stream in `RPC_DATA_CHUNK_BYTES` slices re-checking the
+        // budget between every chunk.
+        if (!flushPendingWrites()) return;
         for (let offset = 0; offset < bytes.byteLength; offset += RPC_DATA_CHUNK_BYTES) {
           const chunk = bytes.subarray(
             offset,
@@ -623,6 +700,7 @@ export function createSyncPairedChannelService<TPeer extends object>(
         }
       },
       close() {
+        flushPendingWrites();
         const wasOpen = peers.get(peer)?.rpc.has(channelId) === true;
         closeRpc(peer, channelId, "RPC transport closed.", true);
         if (wasOpen) {
@@ -667,7 +745,7 @@ export function createSyncPairedChannelService<TPeer extends object>(
       sendRpcClose(peer, channelId, "Runtime RPC transport did not initialize.");
       return;
     }
-    channelsFor(peer).rpc.set(channelId, { handler, stop, receive, clearDrainTimer });
+    channelsFor(peer).rpc.set(channelId, { handler, stop, receive, clearDrainTimer, discardPendingWrites });
   };
 
   const openForward = (

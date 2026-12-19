@@ -306,10 +306,19 @@ function rosterProjectHead(project: SyncRosterProject): Omit<SyncRosterProject, 
   return head;
 }
 
-// A roster project object is never changed after it is built, and the builder
-// returns the same object for a project that did not change, so its digest
-// (and its paged copy) are computed once per object.
+// A roster project or chat object is never mutated after it is built. When the
+// builder reuses unchanged references across ticks, per-chat and per-project
+// digests hit O(1) without running `JSON.stringify` + SHA-1 over 500 resting rows.
 const rosterProjectDigests = new WeakMap<SyncRosterProject, RosterProjectDigest>();
+const rosterChatDigests = new WeakMap<SyncRosterChat, string>();
+
+function digestRosterChat(chat: SyncRosterChat): string {
+  const known = rosterChatDigests.get(chat);
+  if (known !== undefined) return known;
+  const digest = sha1(JSON.stringify(chat));
+  rosterChatDigests.set(chat, digest);
+  return digest;
+}
 
 function digestRosterProject(project: SyncRosterProject): RosterProjectDigest {
   const known = rosterProjectDigests.get(project);
@@ -323,7 +332,7 @@ function computeRosterProjectDigest(project: SyncRosterProject): RosterProjectDi
   const chats = new Map<string, string>();
   const chatActivityParts: string[] = [];
   for (const chat of project.chats) {
-    chats.set(chat.id, sha1(JSON.stringify(chat)));
+    chats.set(chat.id, digestRosterChat(chat));
     chatActivityParts.push(`${chat.id}:${chat.status}:${chat.awaitingInput ? 1 : 0}:${chat.archived ? 1 : 0}`);
   }
   chatActivityParts.sort();

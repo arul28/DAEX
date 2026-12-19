@@ -4935,6 +4935,112 @@ function normalizeAdeActionRegistry(value: unknown): AdeActionRegistryEntry[] {
     }));
 }
 
+type RuntimeEventDemuxHandler = (notification: RuntimeEventNotification) => void;
+
+type RuntimeEventDemuxer = {
+  bySubscriptionId: Map<string, RuntimeEventDemuxHandler | Set<RuntimeEventDemuxHandler>>;
+  pendingByProjectId: Map<string, Set<RuntimeEventDemuxHandler>>;
+  removeListener: () => void;
+};
+
+const runtimeEventDemuxers = new WeakMap<RuntimeRpcClient, RuntimeEventDemuxer>();
+
+function getOrCreateRuntimeEventDemuxer(client: RuntimeRpcClient): RuntimeEventDemuxer {
+  let demuxer = runtimeEventDemuxers.get(client);
+  if (demuxer) return demuxer;
+  const bySubscriptionId = new Map<string, RuntimeEventDemuxHandler | Set<RuntimeEventDemuxHandler>>();
+  const pendingByProjectId = new Map<string, Set<RuntimeEventDemuxHandler>>();
+  const removeListener = client.onNotification("runtime/event", (params) => {
+    const notification = normalizeRuntimeEventNotification(params);
+    if (!notification) return;
+    const active = bySubscriptionId.get(notification.subscriptionId);
+    if (active) {
+      if (typeof active === "function") {
+        active(notification);
+      } else {
+        for (const handler of [...active]) handler(notification);
+      }
+      return;
+    }
+    const pending = pendingByProjectId.get(notification.projectId);
+    if (pending) {
+      for (const handler of [...pending]) handler(notification);
+    }
+  });
+  demuxer = { bySubscriptionId, pendingByProjectId, removeListener };
+  runtimeEventDemuxers.set(client, demuxer);
+  return demuxer;
+}
+
+function registerRuntimeEventDemuxSubscription(
+  client: RuntimeRpcClient,
+  projectId: string,
+  onPending: RuntimeEventDemuxHandler,
+  onActive: RuntimeEventDemuxHandler,
+): {
+  activate: (subscriptionId: string) => void;
+  remove: () => void;
+} {
+  const demuxer = getOrCreateRuntimeEventDemuxer(client);
+  let pendingSet = demuxer.pendingByProjectId.get(projectId);
+  if (!pendingSet) {
+    pendingSet = new Set();
+    demuxer.pendingByProjectId.set(projectId, pendingSet);
+  }
+  pendingSet.add(onPending);
+
+  let activeSubscriptionId: string | null = null;
+  let removed = false;
+
+  const detachPending = () => {
+    const current = demuxer.pendingByProjectId.get(projectId);
+    if (!current) return;
+    current.delete(onPending);
+    if (current.size === 0) demuxer.pendingByProjectId.delete(projectId);
+  };
+
+  return {
+    activate: (subscriptionId: string) => {
+      if (removed || activeSubscriptionId != null) return;
+      detachPending();
+      activeSubscriptionId = subscriptionId;
+      const existing = demuxer.bySubscriptionId.get(subscriptionId);
+      if (!existing) {
+        demuxer.bySubscriptionId.set(subscriptionId, onActive);
+      } else if (typeof existing === "function") {
+        demuxer.bySubscriptionId.set(subscriptionId, new Set([existing, onActive]));
+      } else {
+        existing.add(onActive);
+      }
+    },
+    remove: () => {
+      if (removed) return;
+      removed = true;
+      detachPending();
+      if (activeSubscriptionId != null) {
+        const existing = demuxer.bySubscriptionId.get(activeSubscriptionId);
+        if (existing === onActive) {
+          demuxer.bySubscriptionId.delete(activeSubscriptionId);
+        } else if (existing && typeof existing !== "function") {
+          existing.delete(onActive);
+          if (existing.size === 0) {
+            demuxer.bySubscriptionId.delete(activeSubscriptionId);
+          } else if (existing.size === 1) {
+            demuxer.bySubscriptionId.set(activeSubscriptionId, existing.values().next().value!);
+          }
+        }
+        activeSubscriptionId = null;
+      }
+      if (demuxer.bySubscriptionId.size === 0 && demuxer.pendingByProjectId.size === 0) {
+        demuxer.removeListener();
+        if (runtimeEventDemuxers.get(client) === demuxer) {
+          runtimeEventDemuxers.delete(client);
+        }
+      }
+    },
+  };
+}
+
 async function subscribeToRuntimeEvents(
   client: RuntimeRpcClient,
   projectId: string,
@@ -4949,18 +5055,19 @@ async function subscribeToRuntimeEvents(
   let closed = false;
   let subscriptionId: string | null = null;
 
-  const removeNotificationListener = client.onNotification("runtime/event", (params) => {
-    if (closed) return;
-    const notification = normalizeRuntimeEventNotification(params);
-    if (!notification || notification.projectId !== projectId) return;
-    if (subscriptionId == null) {
+  const demuxSubscription = registerRuntimeEventDemuxSubscription(
+    client,
+    projectId,
+    (notification) => {
+      if (closed) return;
       pendingNotifications.push(notification);
-      return;
-    }
-    if (notification.subscriptionId === subscriptionId) {
+    },
+    (notification) => {
+      if (closed || notification.projectId !== projectId) return;
       onEvent(notification.event, notification.eventEpoch);
-    }
-  });
+    },
+  );
+  const removeNotificationListener = demuxSubscription.remove;
   const removeDisconnectListener = client.onDisconnect(() => {
     if (closed) return;
     closed = true;
@@ -4984,6 +5091,9 @@ async function subscribeToRuntimeEvents(
       ...(initialPtyDataIds ? { ptyDataIds: initialPtyDataIds } : {}),
     }, { timeoutMs: LOCAL_RUNTIME_EVENT_POLL_TIMEOUT_MS });
     subscriptionId = readSubscriptionId(value);
+    if (!closed) {
+      demuxSubscription.activate(subscriptionId);
+    }
     if (ptyDataFilter && !closed) {
       const id = subscriptionId;
       attachRemotePtyDataFilter(ptyDataFilter, {

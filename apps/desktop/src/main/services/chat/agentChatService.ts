@@ -8341,6 +8341,7 @@ type PendingTranscriptWrite = {
   chunks: Buffer[];
   timer: NodeJS.Timeout | null;
   onTailHealed?: (details: { path: string; priorSize: number }) => void;
+  allLiveBroadcast: boolean;
 };
 
 const pendingTranscriptWrites = new Map<string, PendingTranscriptWrite>();
@@ -8352,6 +8353,46 @@ const checkedTranscriptTails = new Set<string>();
  * as the process runs; a later append that lands does not bring it back.
  */
 const failedTranscriptAppends = new Set<string>();
+
+/**
+ * Contiguous byte range `[startOffset, endOffset]` exclusively appended by
+ * this process's `flushQueuedTranscriptWrite` (keyed by `pathKey` for Windows
+ * case-insensitivity). Lets `syncHostService.pumpChatEvents` skip redundant
+ * 400ms disk JSONL reads for self-owned live `"project"` chats while
+ * immediately falling back whenever a sibling process writes or a whole-file
+ * rewrite occurs.
+ */
+const KNOWN_LIVE_TRANSCRIPT_FLUSH_MAX = 512;
+const knownLiveTranscriptFlushRanges = new Map<string, { startOffset: number; endOffset: number }>();
+
+function recordLiveTranscriptFlushRange(normalizedPath: string, sizeBefore: number, sizeAfter: number): void {
+  const key = pathKey(normalizedPath);
+  const existing = knownLiveTranscriptFlushRanges.get(key);
+  knownLiveTranscriptFlushRanges.delete(key);
+  if (existing && existing.endOffset === sizeBefore) {
+    knownLiveTranscriptFlushRanges.set(key, {
+      startOffset: existing.startOffset,
+      endOffset: sizeAfter,
+    });
+  } else {
+    knownLiveTranscriptFlushRanges.set(key, {
+      startOffset: sizeBefore,
+      endOffset: sizeAfter,
+    });
+  }
+  if (knownLiveTranscriptFlushRanges.size > KNOWN_LIVE_TRANSCRIPT_FLUSH_MAX) {
+    const oldest = knownLiveTranscriptFlushRanges.keys().next().value;
+    if (oldest !== undefined) knownLiveTranscriptFlushRanges.delete(oldest);
+  }
+}
+
+function invalidateLiveTranscriptFlushRange(normalizedPath: string): void {
+  knownLiveTranscriptFlushRanges.delete(pathKey(normalizedPath));
+}
+
+function readKnownLiveTranscriptFlushRange(filePath: string): { startOffset: number; endOffset: number } | null {
+  return knownLiveTranscriptFlushRanges.get(pathKey(normalizeTranscriptWritePath(filePath))) ?? null;
+}
 
 /** True once every queued append to this file has landed. */
 function transcriptWritesSettled(filePath: string): boolean {
@@ -8409,13 +8450,21 @@ function flushQueuedTranscriptWrite(
           // A missing or unreadable prior file needs no healing.
         }
       }
+      const priorStat = await fs.promises.stat(normalizedPath).catch(() => null);
+      const sizeBefore = priorStat?.size ?? 0;
       await fs.promises.appendFile(normalizedPath, chunk);
+      if (pending.allLiveBroadcast) {
+        recordLiveTranscriptFlushRange(normalizedPath, sizeBefore, sizeBefore + chunk.byteLength);
+      } else {
+        invalidateLiveTranscriptFlushRange(normalizedPath);
+      }
       // Only mark the tail verified once the append actually landed. A partial
       // append that threw (e.g. ENOSPC) can leave the file without a trailing
       // newline, so the next flush must re-check and heal it.
       checkedTranscriptTails.add(normalizedPath);
     } catch (error) {
       failedTranscriptAppends.add(normalizedPath);
+      invalidateLiveTranscriptFlushRange(normalizedPath);
       // Transcript persistence is best effort; callers still receive live events.
       if (options?.throwOnError) throw error;
     }
@@ -8462,6 +8511,7 @@ async function runWithTranscriptFileLock<T>(
     return await operation();
   } finally {
     checkedTranscriptTails.delete(normalizedPath);
+    invalidateLiveTranscriptFlushRange(normalizedPath);
     release();
   }
 }
@@ -8483,15 +8533,22 @@ function queueTranscriptWrite(
   filePath: string,
   chunk: Buffer | string,
   onTailHealed?: (details: { path: string; priorSize: number }) => void,
+  options?: { liveBroadcast?: boolean },
 ): void {
   if (!filePath.trim().length) return;
   const normalizedPath = normalizeTranscriptWritePath(filePath);
+  const liveBroadcast = options?.liveBroadcast === true;
   let pending = pendingTranscriptWrites.get(normalizedPath);
   if (!pending) {
-    pending = { chunks: [], timer: null, onTailHealed };
+    pending = { chunks: [], timer: null, onTailHealed, allLiveBroadcast: liveBroadcast };
     pendingTranscriptWrites.set(normalizedPath, pending);
-  } else if (!pending.onTailHealed && onTailHealed) {
-    pending.onTailHealed = onTailHealed;
+  } else {
+    if (!pending.onTailHealed && onTailHealed) {
+      pending.onTailHealed = onTailHealed;
+    }
+    if (!liveBroadcast) {
+      pending.allLiveBroadcast = false;
+    }
   }
   pending.chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk, "utf8"));
   if (pending.timer) return;
@@ -17105,8 +17162,8 @@ export function createAgentChatService(args: {
   }>();
   const readFileStatStamp = (filePath: string): string | null => {
     try {
-      const st = fs.statSync(filePath);
-      return `${st.size}:${st.mtimeMs}:${st.ctimeMs}:${st.ino}`;
+      const st = fs.statSync(filePath, { bigint: true });
+      return `${st.size}:${st.mtimeNs}:${st.ctimeNs}:${st.ino}`;
     } catch {
       return null;
     }
@@ -21616,7 +21673,9 @@ export function createAgentChatService(args: {
     return { ...chatLogStateFacts.read(metadataPathFor(trimmedId), () => {
       let persisted: PersistedChatState | null = null;
       try {
-        persisted = readPersistedState(trimmedId, undefined, { cacheText: false });
+        // Read-only: must never force a synchronous flush of pending coalesced
+        // metadata writes. Pending in-memory payloads are served directly.
+        persisted = readPersistedStateReadOnly(trimmedId);
       } catch {
         persisted = null;
       }
@@ -21625,7 +21684,7 @@ export function createAgentChatService(args: {
           historyGeneration: normalizeHistoryGeneration(persisted?.historyGeneration),
           maxSequence: resolveRehydratedEventSequence(0, persisted?.eventSequence),
         },
-        cacheable: persisted !== null,
+        cacheable: persisted !== null && !pendingCoalescedPersists.has(trimmedId),
       };
     }) };
   };
@@ -28015,7 +28074,17 @@ export function createAgentChatService(args: {
     scope?: SummaryCallScope,
     options?: { primaryOnly?: boolean },
   ): PersistedChatState | null => {
-    flushCoalescedPersist(sessionId);
+    // Serve pending coalesced metadata directly from memory instead of flushing
+    // synchronously to disk — otherwise 1 Hz roster rebuilds and list polls
+    // defeat write coalescing on every active chat. Write boundaries,
+    // `readPersistedState`, and shutdown still flush coalesced persists.
+    const pending = pendingCoalescedPersists.get(sessionId);
+    if (pending) {
+      if (!pending.managed.deleted && !pending.managed.draftWarm) {
+        return hydratePersistedChatStateRecord(sessionId, pending.payload, scope);
+      }
+      pendingCoalescedPersists.delete(sessionId);
+    }
     const filePath = metadataPathFor(sessionId);
     const fact = persistedReadOnlyStateFacts.read(filePath, () => {
       // Read the primary file directly so a cache miss costs ONE stat (inside
@@ -28703,7 +28772,7 @@ export function createAgentChatService(args: {
   const writeTranscript = (
     managed: ManagedChatSession,
     envelope: AgentChatEventEnvelope,
-    options?: { deferFlush?: boolean },
+    options?: { deferFlush?: boolean; liveBroadcast?: boolean },
   ): void => {
     // Only the dedicated chat transcript is written. The session row's legacy
     // `<id>.chat.jsonl` (`managed.transcriptPath`) used to receive a second,
@@ -28717,14 +28786,14 @@ export function createAgentChatService(args: {
   const writeChatTranscriptLine = (
     sessionId: string,
     envelope: AgentChatEventEnvelope,
-    options?: { deferFlush?: boolean },
+    options?: { deferFlush?: boolean; liveBroadcast?: boolean },
   ): number => {
     try {
       const transcriptFile = path.join(chatTranscriptsDir, `${sessionId}.jsonl`);
       const line = `${JSON.stringify(envelope)}\n`;
       queueTranscriptWrite(transcriptFile, line, (details) => {
         logger.warn("agent_chat.transcript_tail_healed", details);
-      });
+      }, { liveBroadcast: options?.liveBroadcast === true });
       if (envelope.event.type === "user_message" && !options?.deferFlush) {
         flushQueuedTranscriptWrite(transcriptFile);
       }
@@ -32059,7 +32128,7 @@ export function createAgentChatService(args: {
           sequence,
         };
 
-    writeTranscript(managed, storedEnvelope);
+    writeTranscript(managed, storedEnvelope, { liveBroadcast: true });
     recordChatEventInHistory(storedEnvelope);
     // The person's own words reached the CTO chat (a scheduled wake, an agent
     // relay or a continuation ADE wrote is not one).
@@ -89342,14 +89411,17 @@ export function createAgentChatService(args: {
     let scheduledWork: AgentChatScheduledWorkItem[] = [];
     try {
       scheduledWorkPaused = scope.projectConfig().effective.ai?.chat?.scheduledWorkPaused === true;
+      const sessionSchedules = scheduledWorkScheduler?.list(row.id) ?? [];
       // ADE's own resume after a restart is not a wake the user scheduled: the
       // Work row shows no wake time and the drawer no Schedule row for it.
-      const next = scheduledWorkScheduler?.nextWakeAt(row.id, scheduledWorkPaused, isUpdateResumeScheduledWork) ?? null;
+      const next = sessionSchedules.length > 0
+        ? scheduledWorkScheduler?.nextWakeAt(row.id, scheduledWorkPaused, isUpdateResumeScheduledWork) ?? null
+        : null;
       nextWakeAt = next == null ? null : new Date(next).toISOString();
       scheduledWorkPaused =
         scheduledWorkScheduler?.isSessionPaused(row.id) === true
         || scheduledWorkPaused;
-      scheduledWork = (scheduledWorkScheduler?.list(row.id) ?? [])
+      scheduledWork = sessionSchedules
         .filter((schedule) => schedule.status !== "done" && schedule.status !== "cancelled")
         .filter((schedule) => !isUpdateResumeScheduledWork(schedule))
         .map(toScheduledWorkItem);
@@ -89975,6 +90047,167 @@ export function createAgentChatService(args: {
       .filter((summary) => includeSideChats || !summary.sideChatParentSessionId)
       .filter((summary) => includeAutomation || (summary.surface ?? "work") !== "automation")
       .filter((summary) => includeArchived || summary.archivedAt == null);
+  };
+
+  /**
+   * Lightweight read-only projection for the 1 Hz machine-wide roster builder.
+   * Reads live `managedSessions` directly from memory (zero disk I/O), reads
+   * resting rows once from `persistedReadOnlyStateFacts` (never flushing
+   * coalesced persists), and includes `chatLogState` + `sideChatParentSessionId`
+   * so `rosterBuilder` skips both its duplicate 500-file `readProjectSidecars`
+   * pass and its 500 per-row `getChatLogState` SQLite/stat lookups.
+   */
+  const listRosterLiveSessions = async () => {
+    await scheduledWorkReady;
+    const rows = sessionService.list({
+      limit: 500,
+      toolTypes: CHAT_SESSION_TOOL_TYPES,
+    });
+    const scope = createSummaryCallScope({ batchClaudePointers: false });
+    let globalScheduledWorkPaused = false;
+    try {
+      globalScheduledWorkPaused = scope.projectConfig().effective.ai?.chat?.scheduledWorkPaused === true;
+    } catch (error) {
+      logger.warn("agent_chat.roster_scheduled_work_config_failed", {
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+    const results: Array<{
+      sessionId: string;
+      status: "active" | "idle" | "ended";
+      sideChatParentSessionId?: string | null;
+      sideChatSessionId?: string | null;
+      sideChatTurnsBehind?: number;
+      sideChatAnswering?: boolean;
+      awaitingInput?: boolean;
+      provider?: string | null;
+      model?: string | null;
+      lastActivityAt?: string | null;
+      activeBackgroundTaskCount?: number | null;
+      nextWakeAt?: string | null;
+      toolUse?: SessionToolUse[] | null;
+      currentTurnStartedAt?: string | null;
+      activePrWatch?: SessionActivePrWatch | null;
+      identityKey?: string | null;
+      spawnKind?: AgentChatSpawnKind | null;
+      orchestrationParentSessionId?: string | null;
+      chatLogState?: AgentChatLogState | null;
+      sidecarResolved: true;
+    }> = [];
+
+    for (const row of rows) {
+      if (!isChatToolType(row.toolType) || row.archivedAt != null) continue;
+      const liveManaged = managedSessions.get(row.id) ?? null;
+      const liveSession = liveManaged?.session ?? null;
+      // Live sessions carry every roster field in memory; resting sessions read
+      // the stamped fact cache (or pending coalesced persist) once without disk
+      // flushes or full 80-field summary hydration.
+      const persisted = liveSession ? null : readPersistedStateReadOnly(row.id, scope);
+      const surface = liveSession?.surface ?? persisted?.surface ?? "work";
+      if (surface === "automation") continue;
+      const lineage = collectSpawnLineageFields(liveSession, persisted);
+      const provider = liveSession?.provider ?? persisted?.provider ?? providerFromToolType(row.toolType);
+      const fallbackModel = liveSession?.model ?? persisted?.model ?? fallbackModelForProvider(provider);
+      const hydratedModelId = liveSession?.modelId
+        ?? persisted?.modelId
+        ?? resolveModelIdFromStoredValue(fallbackModel, provider)
+        ?? (provider === "opencode" || provider === "pi"
+          ? (provider === "pi" ? getDynamicPiModelDescriptors()[0]?.id : DEFAULT_OPENCODE_MODEL_ID)
+          : provider === "cursor"
+            ? DEFAULT_CURSOR_DESCRIPTOR?.id
+            : provider === "droid"
+              ? DEFAULT_DROID_DESCRIPTOR?.id
+              : provider === "muse"
+                ? getDefaultModelDescriptor("muse")?.id
+                : undefined);
+      const model = provider === "opencode" || provider === "pi" ? (hydratedModelId ?? fallbackModel) : fallbackModel;
+      const pending = liveManaged ? pendingCoalescedPersists.get(row.id) : undefined;
+      const awaitingInput = liveManaged
+        ? hasLivePendingInput(liveManaged)
+          || liveManaged.awaitingInputAtLoad === true
+          || (pending != null && !pending.managed.deleted && pending.payload.awaitingInput === true)
+        : persisted?.awaitingInput === true;
+      const status: "active" | "idle" | "ended" = liveSession?.status ?? (row.status === "running" ? "idle" : "ended");
+      const activeBackgroundTaskCount = liveManaged
+        ? totalBackgroundWork(runtimeBackgroundWork(liveManaged.runtime ?? null))
+        : 0;
+      const activePrWatch = scope.activePrWatch(row.id);
+      let nextWakeAt: string | null = null;
+      try {
+        const next = scheduledWorkScheduler?.nextWakeAt(row.id, globalScheduledWorkPaused, isUpdateResumeScheduledWork) ?? null;
+        nextWakeAt = next == null ? null : new Date(next).toISOString();
+      } catch (error) {
+        logger.warn("agent_chat.scheduled_work_summary_failed", {
+          sessionId: row.id,
+          error: error instanceof Error ? error.message : String(error),
+        });
+      }
+      const toolUse = chatToolUse(row.id, {
+        status,
+        currentTurnStartedAt: status === "active" ? liveSession?.currentTurnStartedAt ?? null : null,
+        turnAcceptedAt: status === "idle" ? liveManaged?.turnAcceptedAt ?? null : null,
+        archived: false,
+      }) ?? [];
+      const sideChatSessionId = lineage.sideChatSessionId ?? null;
+      const chatLogState: AgentChatLogState = liveManaged && !liveManaged.deleted
+        ? {
+            historyGeneration: normalizeHistoryGeneration(liveManaged.historyGeneration),
+            maxSequence: Math.max(0, liveManaged.eventSequence),
+          }
+        : {
+            historyGeneration: normalizeHistoryGeneration(persisted?.historyGeneration),
+            maxSequence: resolveRehydratedEventSequence(0, persisted?.eventSequence),
+          };
+      const identityKey = liveSession?.identityKey ?? persisted?.identityKey ?? null;
+      results.push({
+        sessionId: row.id,
+        status,
+        ...(lineage.sideChatParentSessionId ? { sideChatParentSessionId: lineage.sideChatParentSessionId } : {}),
+        ...(sideChatSessionId ? { sideChatSessionId } : {}),
+        ...(lineage.sideChatTurnsBehind ? { sideChatTurnsBehind: lineage.sideChatTurnsBehind } : {}),
+        ...(sideChatSessionId && sideChatAnsweringFor(sideChatSessionId) ? { sideChatAnswering: true } : {}),
+        ...(awaitingInput ? { awaitingInput: true } : {}),
+        provider,
+        model,
+        lastActivityAt: liveSession?.lastActivityAt ?? persisted?.updatedAt ?? row.endedAt ?? row.startedAt,
+        activeBackgroundTaskCount,
+        nextWakeAt,
+        toolUse,
+        currentTurnStartedAt: status === "active" ? liveSession?.currentTurnStartedAt ?? null : null,
+        ...(activePrWatch ? { activePrWatch } : {}),
+        ...(identityKey ? { identityKey } : {}),
+        ...(lineage.spawnKind ? { spawnKind: lineage.spawnKind } : {}),
+        ...(lineage.orchestrationParentSessionId ? { orchestrationParentSessionId: lineage.orchestrationParentSessionId } : {}),
+        chatLogState,
+        sidecarResolved: true,
+      });
+    }
+    return results;
+  };
+
+  /**
+   * Lightweight in-memory metadata lookup for `pushPublisherService.refreshChatRunMeta`
+   * so active-run title/planning-mode refreshes avoid full 80-field summary
+   * hydration and never flush coalesced persists.
+   */
+  const getRunMetaLight = (
+    sessionId: string,
+  ): Pick<AgentChatSessionSummary, "title" | "laneId" | "provider" | "model" | "interactionMode"> | null => {
+    const trimmed = sessionId.trim();
+    if (!trimmed) return null;
+    const row = sessionService.get(trimmed);
+    if (!row || !isChatToolType(row.toolType)) return null;
+    const liveSession = managedSessions.get(trimmed)?.session ?? null;
+    const persisted = liveSession ? null : readPersistedStateReadOnly(trimmed);
+    const provider = liveSession?.provider ?? persisted?.provider ?? providerFromToolType(row.toolType);
+    const model = liveSession?.model ?? persisted?.model ?? fallbackModelForProvider(provider);
+    return {
+      title: row.title ?? null,
+      laneId: row.laneId,
+      provider,
+      model,
+      interactionMode: liveSession?.interactionMode ?? persisted?.interactionMode ?? null,
+    };
   };
 
   /**
@@ -107214,6 +107447,9 @@ ${schedule.prompt}`
     recoverContinuity,
     resumeSession,
     listSessions,
+    listRosterLiveSessions,
+    getRunMetaLight,
+    getKnownLiveTranscriptFlushRange: readKnownLiveTranscriptFlushRange,
     listProviderAccountChatLoad,
     listSubagentLinks,
     listCliChildSessions,
