@@ -26,6 +26,7 @@ import { ACCOUNT_SCOPE_ALL } from "../../../shared/accountSettingsScope";
 import { cloudChoiceKey } from "../../../shared/providerLoginsCloudSetting";
 import { loginUsability } from "../../../shared/savedLoginUsability";
 import { accountIdentityOf, type ProviderLoginLocalState, type ProviderLoginProvider } from "../../../shared/types/providerLogins";
+import { hasAntigravityKeyringProbe } from "../ai/antigravityAuth";
 import { noteProviderLoginChanged } from "../ai/providerLoginChanged";
 import { whereAllowsMachine } from "../../../shared/whereScope";
 import { isRecord } from "../shared/utils";
@@ -624,15 +625,15 @@ export function createApplyPass(s: SyncShared) {
    * reads back empty). A sign-in the person made here, in the account or
    * not, always stays.
    */
-  function mayWriteDown(provider: ProviderLoginProvider, place: string, have: AppliedEntry | null): boolean {
-    return have ? appliedEntryUnchanged(have) && !signedInHere(provider, place) : noLoginHere(provider, place);
+  function mayWriteDown(provider: ProviderLoginProvider, place: string, have: AppliedEntry | null, chosenHere = false): boolean {
+    return have ? appliedEntryUnchanged(have) && !signedInHere(provider, place) : noLoginHere(provider, place, chosenHere);
   }
 
   /**
    * No sign-in at the place here: capture read every slot as signed out (not
    * settling, not unreadable), and the files read back empty.
    */
-  function noLoginHere(provider: ProviderLoginProvider, place: string): boolean {
+  function noLoginHere(provider: ProviderLoginProvider, place: string, allowUnprobedAntigravity = false): boolean {
     // A provider capture did not look at here (Antigravity in a Mac's Keychain), or one
     // whose login may sit in the OS keychain or keyring, is never "signed out".
     if (carryRow(provider).osStore?.(ctx)) return false;
@@ -648,6 +649,12 @@ export function createApplyPass(s: SyncShared) {
       const all = [...(localStates.get("pi")?.values() ?? [])];
       looked = all.length > 0 && all.every((local) =>
         local.state !== "settling" && local.state !== "unreadable" && local.state !== "not_checked");
+    }
+    // Headless Linux with no D-Bus session bus keeps keyring presence unknown
+    // (`null`) so background capture never deletes an Allowed copy; an explicit
+    // user switch (`chosenHere`) still installs when no keyring probe or file exists.
+    if (!looked && allowUnprobedAntigravity && provider === "antigravity" && !hasAntigravityKeyringProbe(ctx.env, ctx.platform)) {
+      looked = true;
     }
     return looked && readBackLoginHashes(provider, piSlotOf(provider, place), ctx).length === 0;
   }
@@ -897,7 +904,7 @@ export function createApplyPass(s: SyncShared) {
         continue;
       }
       const mayWrite = policy.down
-        ? captureRan && mayWriteDown(provider, place, have)
+        ? captureRan && mayWriteDown(provider, place, have, chosenHere)
         : captureRan ? mayOverwrite(provider, place, have) : mayOverwriteUnobserved(provider, place, have);
       if (!mayWrite) {
         applyStates.set(place, { state: "kept_local", key: want.kind === "key" ? "key" : want.key });

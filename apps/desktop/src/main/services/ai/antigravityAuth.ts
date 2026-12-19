@@ -372,6 +372,14 @@ function keyringPresenceProbe(platform: NodeJS.Platform, env: NodeJS.ProcessEnv)
   return null;
 }
 
+/** True when this OS/environment has a usable keyring presence probe (macOS, Windows, or Linux with a session bus). */
+export function hasAntigravityKeyringProbe(
+  env: NodeJS.ProcessEnv = process.env,
+  platform: NodeJS.Platform = process.platform,
+): boolean {
+  return keyringPresenceProbe(platform, env) !== null;
+}
+
 /** True when the OS keyring holds the CLI's sign-in item. Attributes only; cached. */
 export function antigravityKeyringItemExists(
   env: NodeJS.ProcessEnv = process.env,
