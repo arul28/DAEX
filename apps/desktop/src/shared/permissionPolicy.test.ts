@@ -633,4 +633,24 @@ describe("underscore-folded DAEX MCP server normalization (CWE-863)", () => {
     expect(lists.disallowedTools).toContain("mcp__daex-cto__spawnChat");
     expect(lists.disallowedTools).toContain("mcp__ade-cto__spawnChat");
   });
+
+  it("handles Object.prototype key names like constructor and toString as MCP server names without throwing", () => {
+    const policy: AgentChatPermissionPolicy = {
+      fallback: "ask",
+      deniedTools: ["mcp:constructor:drop"],
+      autoApproveMcpServers: ["constructor"],
+    };
+    expect(evaluatePermissionPolicy(policy, {
+      toolName: "mcp__constructor__drop",
+      provider: "claude",
+    })).toBe("deny");
+    expect(evaluatePermissionPolicy(policy, {
+      toolName: "mcp__constructor__read",
+      provider: "claude",
+    })).toBe("allow");
+    expect(evaluatePermissionPolicy(policy, {
+      toolName: "mcp__toString__read",
+      provider: "claude",
+    })).toBe("ask");
+  });
 });

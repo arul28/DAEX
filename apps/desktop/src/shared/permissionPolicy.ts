@@ -134,11 +134,11 @@ const CTO_UNDERSCORE_PREFIX = CTO_MCP_SERVER_NAME.replace(/-/g, "_");
 const DAEX_APPS_UNDERSCORE_PREFIX = DAEX_APPS_MCP_SERVER_NAME.replace(/-/g, "_");
 const LEGACY_CTO_UNDERSCORE_PREFIX = LEGACY_CTO_MCP_SERVER_NAME.replace(/-/g, "_");
 
-const DAEX_FOLDED_SERVER_CANONICAL: Readonly<Record<string, string>> = {
-  [CTO_UNDERSCORE_PREFIX]: CTO_MCP_SERVER_NAME,
-  [DAEX_APPS_UNDERSCORE_PREFIX]: DAEX_APPS_MCP_SERVER_NAME,
-  [LEGACY_CTO_UNDERSCORE_PREFIX]: LEGACY_CTO_MCP_SERVER_NAME,
-};
+const DAEX_FOLDED_SERVER_CANONICAL: ReadonlyMap<string, string> = new Map([
+  [CTO_UNDERSCORE_PREFIX, CTO_MCP_SERVER_NAME],
+  [DAEX_APPS_UNDERSCORE_PREFIX, DAEX_APPS_MCP_SERVER_NAME],
+  [LEGACY_CTO_UNDERSCORE_PREFIX, LEGACY_CTO_MCP_SERVER_NAME],
+]);
 
 /**
  * Normalize underscore-folded DAEX-owned server spellings (`daex_cto` →
@@ -149,7 +149,7 @@ const DAEX_FOLDED_SERVER_CANONICAL: Readonly<Record<string, string>> = {
  */
 function canonicalDaexMcpServerName(server: string): string {
   const trimmed = server.trim();
-  return DAEX_FOLDED_SERVER_CANONICAL[trimmed.toLowerCase()] ?? trimmed;
+  return DAEX_FOLDED_SERVER_CANONICAL.get(trimmed.toLowerCase()) ?? trimmed;
 }
 
 const DAEX_MCP_SERVER_PREFIXES: ReadonlyArray<{ prefix: string; server: string }> = [
@@ -270,7 +270,9 @@ export function claudeToolNameToNeutral(name: string): string {
  * still covers `daex-cto`, but a rule for `daex-cto` does not cover some other
  * server that calls itself `ade-cto`.
  */
-const MCP_SERVER_RENAMES: Readonly<Record<string, string>> = { [LEGACY_CTO_MCP_SERVER_NAME]: CTO_MCP_SERVER_NAME };
+const MCP_SERVER_RENAMES: ReadonlyMap<string, string> = new Map([
+  [LEGACY_CTO_MCP_SERVER_NAME, CTO_MCP_SERVER_NAME],
+]);
 
 /**
  * `server` and every other name of the same server, `server` first: what a
@@ -280,9 +282,9 @@ export function mcpServerNameAliases(server: string): string[] {
   const canonical = canonicalDaexMcpServerName(server);
   const folded = canonical.toLowerCase();
   const names = [canonical];
-  const renamed = MCP_SERVER_RENAMES[folded];
+  const renamed = MCP_SERVER_RENAMES.get(folded);
   if (renamed) names.push(renamed);
-  for (const [oldName, newName] of Object.entries(MCP_SERVER_RENAMES)) {
+  for (const [oldName, newName] of MCP_SERVER_RENAMES) {
     if (newName === folded) names.push(oldName);
   }
   return names;
@@ -294,7 +296,7 @@ export function mcpServerNameAliases(server: string): string[] {
  */
 function mcpServerAllowAliases(server: string): string[] {
   const canonical = canonicalDaexMcpServerName(server);
-  const renamed = MCP_SERVER_RENAMES[canonical.toLowerCase()];
+  const renamed = MCP_SERVER_RENAMES.get(canonical.toLowerCase());
   return renamed ? [canonical, renamed] : [canonical];
 }
 

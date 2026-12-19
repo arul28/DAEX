@@ -434,7 +434,7 @@ struct CtoBrainPage: View {
     let reasoning = nonEmptyTrimmed(pick.reasoning)
     let keepsSameMainModel = previous != nil && workModelIdsEquivalent(option.id, previousMainId)
     let previousRuntime = previous.map { ctoRuntimeProvider(modelId: $0.modelId, provider: $0.provider) }
-    let previousNativeModelRuntime = previous?.modelId.map { ctoRuntimeProvider(modelId: $0, provider: nil) }
+    let previousNativeModelRuntime = previous?.modelId.flatMap { workResolveCliProvider(for: $0, provider: "") }
     let isReasoningOrFastEdit = keepsSameMainModel && (
       reasoning != nonEmptyTrimmed(previous?.reasoningEffort)
       || store.ctoSession.map { pick.fastMode != $0.effectiveFastMode } == true
