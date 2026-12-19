@@ -715,6 +715,7 @@ export async function readMachineRuntimeActivitySummary(args: BootedRuntimeSourc
     ...(botsRuntime ? [summarizeRuntimeActivity(botsRuntime)] : []),
   ];
   const activeAgentTurns = parts.reduce((total, part) => total + part.activeAgentTurns, 0);
+  const waitingOnPersonTurns = parts.reduce((total, part) => total + (part.waitingOnPersonTurns ?? 0), 0);
   const activeWorkSessions = parts.reduce((total, part) => total + part.activeWorkSessions, 0);
   const activeAgentCliSessions = parts.reduce(
     (total, part) => total + (part.activeAgentCliSessions ?? 0),
@@ -726,6 +727,7 @@ export async function readMachineRuntimeActivitySummary(args: BootedRuntimeSourc
   const activeRecordings = parts.reduce((total, part) => total + (part.activeRecordings ?? 0), 0);
   const idle =
     activeAgentTurns === 0
+    && waitingOnPersonTurns === 0
     && activeWorkSessions === 0
     && laneSetups === 0
     && watchedTerminals === 0
@@ -793,6 +795,7 @@ export async function readMachineRuntimeActivitySummary(args: BootedRuntimeSourc
   return {
     idle,
     activeAgentTurns,
+    ...(waitingOnPersonTurns > 0 ? { waitingOnPersonTurns } : {}),
     activeWorkSessions,
     ...(activeAgentCliSessions > 0 ? { activeAgentCliSessions } : {}),
     ...(laneSetups > 0 ? { laneSetups } : {}),
@@ -4733,7 +4736,9 @@ export function createMultiProjectRpcRequestHandler(
         case "getSnapshot":
           return await keepAwake.getSnapshot();
         case "setLevel":
-          return await keepAwake.setLevel(args.level);
+          return args.allowOnBattery !== undefined
+            ? await keepAwake.setLevel(args.level, { allowOnBattery: args.allowOnBattery })
+            : await keepAwake.setLevel(args.level);
         case "migrateLegacyPreference":
           return await keepAwake.migrateLegacyPreference(args.level);
         case "fixSystemSleep":

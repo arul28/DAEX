@@ -6,6 +6,7 @@
  * module, never the text it was read from.
  */
 import type { AgentChatTurnErrorCategory } from "./agentChatService";
+import { ADE_FREE_MODELS_REFUSAL_CODE } from "../../../shared/adeFreeModels";
 import { classifyProviderAccountRefusal } from "../../../shared/providerAccountRefusal";
 import { codexErrorKind } from "../ai/providerVersionRejection";
 import { HOST_LOOKUP_FAILURE } from "../net/hostLookupDiagnosis";
@@ -65,6 +66,25 @@ export const TURN_FAILURE_KINDS = [
 export type TurnFailureKind = (typeof TURN_FAILURE_KINDS)[number];
 
 /**
+ * Account-server refusal codes for DAEX Free Models (`CloudFreeModelsErrorCode`
+ * plus relay codes). Carried in the error's `detail` (or response text) so
+ * analytics and fallback chains classify them instead of dumping them in `other`.
+ */
+const FREE_MODELS_REFUSAL_KINDS: Readonly<Record<string, TurnFailureKind>> = {
+  free_models_unavailable: "server_overloaded",
+  free_models_limit: "rate_limit",
+  free_models_unreachable: "network",
+  free_models_too_large: "context_too_long",
+  free_models_unknown_model: "model_unavailable",
+  free_models_locked: "plan",
+  free_models_country: "plan",
+  free_models_off: "plan",
+  free_models_no_cards: "plan",
+  free_models_consent: "permission",
+  free_models_not_watched: "permission",
+};
+
+/**
  * What an error's own words say, for the errors the classifier files under a
  * catch-all. The first row that matches wins, so a row sits above any row
  * whose words it can also contain.
@@ -75,6 +95,13 @@ const TEXT_KINDS: ReadonlyArray<readonly [RegExp, TurnFailureKind]> = [
   // A resumed conversation the provider has lost. Above the timeout and network
   // rows: the message carries a session id, never a cause of its own.
   [/no conversation found with session id|unknown session ?id|session (?:id )?not found|conversation not found|thread not found|no rollout found/i, "session_lost"],
+  // DAEX Free Models refusals when only the server sentence arrived (without its code).
+  [/(?:ADE|DAEX) Free Models (?:couldn't (?:answer|run this request)|has no account server)/i, "server_overloaded"],
+  [/used (?:today's )?(?:ADE|DAEX) Free Models|reached (?:ADE|DAEX) Free Models' limit/i, "rate_limit"],
+  [/too large for (?:ADE|DAEX) Free Models/i, "context_too_long"],
+  [/isn't one of the (?:ADE|DAEX) Free Models/i, "model_unavailable"],
+  [/to unlock (?:ADE|DAEX) Free Models|(?:ADE|DAEX) Free Models are available only in|(?:ADE|DAEX) Free Models aren't available right now|(?:ADE|DAEX) Free Models are paid for by the (?:sponsored cards|ads)/i, "plan"],
+  [/Turn on (?:ADE|DAEX) Free Models|(?:ADE|DAEX) Free Models need tracking allowed|(?:ADE|DAEX) Free Models run only (?:while you have this chat open|in a (?:ADE|DAEX) chat)/i, "permission"],
   // Claude Code refuses to skip permission prompts as root (a container, sudo).
   [/cannot be used with root\/sudo privileges/i, "permission"],
   // Copilot's sandbox refusing a path or host (its remediation sentence).
@@ -128,6 +155,11 @@ export function turnFailureKind(
     if (fromCodex) return fromCodex;
   }
   const words = text ?? "";
+  const freeModelsCode = ADE_FREE_MODELS_REFUSAL_CODE.exec(words)?.[0];
+  if (freeModelsCode) {
+    const fromFreeModels = FREE_MODELS_REFUSAL_KINDS[freeModelsCode];
+    if (fromFreeModels) return fromFreeModels;
+  }
   const refusal = classifyProviderAccountRefusal(words);
   const fromCategory = category ? TURN_ERROR_KIND[category] : "other";
   // A plan refusal reads as a sign-in to the classifier (a 403, "authentication

@@ -13966,6 +13966,7 @@ export function registerIpc({
     // This computer's brain, with no project: the actions are the account's
     // (`cloud.call`, ADE_ACTION_MACHINE_SCOPED), so a window with no project
     // here, or only one on another machine, reaches them too.
+    isBrainConnected: () => localRuntimeConnectionPool?.getStatus().connectionState === "connected",
     brainAction: async (action, actionArgs) => {
       const pool = localRuntimeConnectionPool;
       if (!pool) {
@@ -15909,16 +15910,23 @@ export function registerIpc({
 
   handle(
     IPC.keepAwakeSetLevel,
-    async (_event, level: unknown): Promise<KeepAwakeSnapshot> => {
+    async (_event, level: unknown, options?: { allowOnBattery?: unknown }): Promise<KeepAwakeSnapshot> => {
       const ctx = getCtx();
       const action = ctx.keepAwakeAction;
       if (!action) throw new Error("Keep-awake settings aren't available until this machine's brain is running.");
+      const allowOnBattery = typeof options?.allowOnBattery === "boolean" ? options.allowOnBattery : undefined;
       try {
-        return await action("setLevel", { level }) as KeepAwakeSnapshot;
+        return await action(
+          "setLevel",
+          allowOnBattery !== undefined ? { level, allowOnBattery } : { level },
+        ) as KeepAwakeSnapshot;
       } catch (error) {
         if (!isUnsupportedAdeActionError(error) || !ctx.keepAwakeService) throw error;
         ctx.keepAwakeService.start();
-        return await ctx.keepAwakeService.setLevel(level);
+        return await ctx.keepAwakeService.setLevel(
+          level,
+          allowOnBattery !== undefined ? { allowOnBattery } : undefined,
+        );
       }
     },
   );

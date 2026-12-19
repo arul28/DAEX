@@ -742,7 +742,7 @@ describe("createBrainKeepAwakeService", () => {
   const poll = () => vi.advanceTimersByTimeAsync(5_000);
 
   /** Starts the service the way the brain does; its first pass runs at once. */
-  async function started(service: ReturnType<typeof createBrainKeepAwakeService>) {
+  async function started<T extends ReturnType<typeof createBrainKeepAwakeService>>(service: T): Promise<T> {
     service.start();
     await vi.advanceTimersByTimeAsync(0);
     return service;
@@ -750,14 +750,22 @@ describe("createBrainKeepAwakeService", () => {
 
   function makeService(
     readActiveAgentWork: () => Promise<boolean | number>,
-    options: { platform?: NodeJS.Platform; level?: "never" | "while-away" } = {},
+    options: {
+      platform?: NodeJS.Platform;
+      level?: "never" | "while-away";
+      allowOnBattery?: boolean;
+      powerSource?: Parameters<typeof createBrainKeepAwakeService>[0]["powerSource"];
+    } = {},
   ) {
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), "brain-keep-awake-test-"));
     temporaryDirectories.push(directory);
     const statePath = path.join(directory, "keep-awake.json");
     fs.writeFileSync(statePath, JSON.stringify({
       version: 1,
-      preferences: { level: options.level ?? "while-away" },
+      preferences: {
+        level: options.level ?? "while-away",
+        ...(options.allowOnBattery !== undefined ? { allowOnBattery: options.allowOnBattery } : {}),
+      },
       legacyMigrationComplete: true,
     }));
     const service = createBrainKeepAwakeService({
@@ -765,10 +773,14 @@ describe("createBrainKeepAwakeService", () => {
       platform: options.platform ?? "darwin",
       pollMs: 5_000,
       readActiveAgentWork,
+      powerSource: options.powerSource === undefined
+        ? { getPower: () => ({ onExternalPower: true }), subscribe: () => () => {} }
+        : options.powerSource,
     });
     services.push(service);
     return Object.assign(service, {
       savedLevel: () => JSON.parse(fs.readFileSync(statePath, "utf8")).preferences.level as string,
+      savedAllowOnBattery: () => JSON.parse(fs.readFileSync(statePath, "utf8")).preferences.allowOnBattery as boolean,
     });
   }
 
@@ -879,6 +891,59 @@ describe("createBrainKeepAwakeService", () => {
     await poll();
     expect(child?.kill).toHaveBeenCalledTimes(1);
     expect(spawnMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("pauses the wake lock on battery by default, resumes on AC, and honors allowOnBattery opt-in", async () => {
+    let power: { onExternalPower: boolean; battery?: { percent: number; charging: boolean } } | null = {
+      onExternalPower: false,
+      battery: { percent: 72, charging: false },
+    };
+    const listeners = new Set<(event: { kind: "power-change"; at: number; power: { onExternalPower: boolean; battery?: { percent: number; charging: boolean } } }) => void>();
+    const powerSource = {
+      getPower: () => power,
+      subscribe: (listener: (event: any) => void) => {
+        listeners.add(listener);
+        return () => listeners.delete(listener);
+      },
+    };
+    const service = await started(makeService(async () => 2, { powerSource }));
+
+    // Default allowOnBattery is false: on battery, no wake lock is spawned.
+    expect(spawnMock).not.toHaveBeenCalled();
+    const pausedSnapshot = await service.getSnapshot();
+    expect(pausedSnapshot.preferences.allowOnBattery).toBe(false);
+    expect(pausedSnapshot.holdingLock).toBe(false);
+    expect(pausedSnapshot.holdingSince).toBeNull();
+    expect(pausedSnapshot.pausedForBattery).toBe(true);
+    expect(pausedSnapshot.onBattery).toBe(true);
+    expect(pausedSnapshot.holdingSummary).toBe("Paused on battery");
+
+    // Plugging back into AC immediately acquires the wake lock.
+    power = { onExternalPower: true, battery: { percent: 72, charging: true } };
+    for (const listener of listeners) listener({ kind: "power-change", at: Date.now(), power });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(spawnMock).toHaveBeenCalledTimes(1);
+    const holdingSnapshot = await service.getSnapshot();
+    expect(holdingSnapshot.holdingLock).toBe(true);
+    expect(holdingSnapshot.holdingSince).toEqual(expect.any(String));
+    expect(holdingSnapshot.pausedForBattery).toBe(false);
+    expect(holdingSnapshot.onBattery).toBe(false);
+    expect(holdingSnapshot.holdingSummary).toBe("Keeping awake (2 active)");
+
+    // Unplugging again releases the lock and marks pausedForBattery.
+    power = { onExternalPower: false, battery: { percent: 70, charging: false } };
+    for (const listener of listeners) listener({ kind: "power-change", at: Date.now(), power });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(children[0]?.kill).toHaveBeenCalledTimes(1);
+    expect((await service.getSnapshot()).pausedForBattery).toBe(true);
+
+    // Explicitly opting into allowOnBattery acquires the lock even on battery.
+    const optedIn = await service.setLevel("while-away", { allowOnBattery: true });
+    expect(optedIn.preferences.allowOnBattery).toBe(true);
+    expect(service.savedAllowOnBattery()).toBe(true);
+    expect(optedIn.holdingLock).toBe(true);
+    expect(optedIn.pausedForBattery).toBe(false);
+    expect(spawnMock).toHaveBeenCalledTimes(2);
   });
 });
 

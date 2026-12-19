@@ -885,7 +885,19 @@ export async function fetchAccountMachines(args: {
       let refreshedToken: string | null = null;
       try {
         refreshedToken = (await args.refreshAccessToken())?.trim() || null;
-      } catch {
+      } catch (refreshError) {
+        // A bounded token-refresh timeout is transient, not proof the session
+        // was rejected; surface it as `unavailable` instead of `auth_expired`.
+        if (
+          refreshError instanceof Error
+          && (refreshError as { retryableRefreshTimeout?: unknown }).retryableRefreshTimeout === true
+        ) {
+          return {
+            state: "unavailable",
+            machines: [],
+            message: refreshError.message,
+          };
+        }
         // Preserve the original 401 classification. The auth service owns any
         // definitive session invalidation performed by the forced refresh.
       }

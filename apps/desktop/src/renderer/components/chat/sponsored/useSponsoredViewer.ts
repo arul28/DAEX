@@ -65,8 +65,8 @@ export function useSponsoredViewer(instanceId: string | null, enabled: boolean):
  * chat id: no pin, so it is the same for a chat on any machine.
  */
 const FREE_MODEL_SEEN_EVERY_MS = 4 * 60_000;
-/** A send first reports a look this old, so its first request is not refused as unwatched. */
-const FREE_MODEL_SEEN_BEFORE_SEND_MS = 8 * 60_000;
+/** A send first reports a look this old, so its first request is not refused as unwatched (well inside the server's 10-minute freshness window). */
+const FREE_MODEL_SEEN_BEFORE_SEND_MS = 4 * 60_000;
 /** How long a send waits for that report before it goes anyway (the server then decides). */
 const FREE_MODEL_SEEN_SEND_WAIT_MS = 3_000;
 const FREE_MODEL_SEEN_LIMIT = 200;
@@ -110,12 +110,13 @@ export function useFreeModelViewer(chatId: string | null, enabled: boolean): voi
 }
 
 /**
- * Right before a send in an ADE Free Models chat (a new chat's first message
- * too, under the id it is created with): reports the look first when the last
- * one is old or missing, waiting at most a few seconds. Never throws.
+ * Right before a send or resume in an ADE Free Models chat (a new chat's first
+ * message too, under the id it is created with): reports the look first when
+ * the last one is old, missing, or `force` is set (e.g. retrying a turn),
+ * waiting at most a few seconds. Never throws.
  */
-export async function noteFreeModelChatSend(chatId: string): Promise<void> {
-  if (Date.now() - (freeModelSeenAt.get(chatId) ?? 0) < FREE_MODEL_SEEN_BEFORE_SEND_MS) return;
+export async function noteFreeModelChatSend(chatId: string, options?: { force?: boolean }): Promise<void> {
+  if (!options?.force && Date.now() - (freeModelSeenAt.get(chatId) ?? 0) < FREE_MODEL_SEEN_BEFORE_SEND_MS) return;
   let timer: number | null = null;
   await Promise.race([
     reportFreeModelChatSeen(chatId),
