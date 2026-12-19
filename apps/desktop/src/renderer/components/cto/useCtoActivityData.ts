@@ -212,7 +212,7 @@ export function useCtoActivityData({
       if (!REFRESH_EVENT_TYPES.has(envelope.event.type)) return;
       if (envelope.sessionId !== ctoSessionId && !childIdsRef.current.has(envelope.sessionId)) return;
       schedule();
-    }, pinRef.current);
+    }, pinRef.current, { mode: "lifecycle" });
     // One safety read a minute while on screen, for what no event announces
     // (a PR opened from a child's terminal, a lane archived elsewhere).
     const safety = setInterval(() => {

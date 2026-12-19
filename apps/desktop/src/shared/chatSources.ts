@@ -26,6 +26,7 @@ import type {
   ChatSourceRefKind,
 } from "./types";
 import { cutTextAtCodePoint } from "./codePointText";
+import { agentChatLiveAppendOf } from "./chatHistoryMerge";
 
 export type ChatSourceKind = ChatSourceRefKind | "tool";
 
@@ -450,11 +451,62 @@ function pushUnique<T>(list: T[], value: T): void {
   if (!list.includes(value)) list.push(value);
 }
 
+type CachedChatSourcesEntry = {
+  provider: string | null;
+  result: ChatSources;
+  hasUncitedUrlSource: boolean;
+};
+
+const chatSourcesCacheByEvents = new WeakMap<
+  readonly AgentChatEventEnvelope[],
+  CachedChatSourcesEntry
+>();
+
+function eventMayAffectChatSources(
+  event: AgentChatEvent,
+  hasUncitedUrlSource: boolean,
+): boolean {
+  switch (event.type) {
+    case "user_message":
+      return Boolean(event.attachments?.length || event.contextAttachments?.length);
+    case "web_search":
+    case "sources":
+    case "tool_call":
+    case "tool_result":
+      return true;
+    case "text":
+      return hasUncitedUrlSource && Boolean(event.text);
+    default:
+      return false;
+  }
+}
+
 export function deriveChatSources(
   events: readonly AgentChatEventEnvelope[],
   options: { provider?: string | null } = {},
 ): ChatSources {
   const provider = options.provider ?? null;
+  const directCached = chatSourcesCacheByEvents.get(events);
+  if (directCached && directCached.provider === provider) {
+    return directCached.result;
+  }
+  const liveAppend = agentChatLiveAppendOf(events);
+  if (liveAppend && liveAppend.replacedIndexes.length === 0) {
+    const baseCached = chatSourcesCacheByEvents.get(liveAppend.base);
+    if (baseCached && baseCached.provider === provider) {
+      let mayChange = false;
+      for (let i = liveAppend.appendedFrom; i < events.length; i += 1) {
+        if (eventMayAffectChatSources(events[i]!.event, baseCached.hasUncitedUrlSource)) {
+          mayChange = true;
+          break;
+        }
+      }
+      if (!mayChange) {
+        chatSourcesCacheByEvents.set(events, baseCached);
+        return baseCached.result;
+      }
+    }
+  }
   const byKey = new Map<string, ChatSource>();
   const turnCounted = new Map<string, Set<string>>();
   const mcpByItemId = new Map<string, AgentChatMcpToolSource>();
@@ -711,7 +763,17 @@ export function deriveChatSources(
     }
     if (list.length) byTurn.set(turnId, list);
   }
-  return { sources, cited, web, files, apps, total: sources.length, byTurn };
+  const result: ChatSources = { sources, cited, web, files, apps, total: sources.length, byTurn };
+  let hasUncitedUrlSource = false;
+  for (let i = 0; i < sources.length; i += 1) {
+    const s = sources[i]!;
+    if (s.url && !s.cited) {
+      hasUncitedUrlSource = true;
+      break;
+    }
+  }
+  chatSourcesCacheByEvents.set(events, { provider, result, hasUncitedUrlSource });
+  return result;
 }
 
 /** Which Sources section a source belongs to. Cited always comes first. */

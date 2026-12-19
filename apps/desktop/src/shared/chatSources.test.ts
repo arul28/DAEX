@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { AgentChatEvent, AgentChatEventEnvelope } from "./types";
+import { recordAgentChatLiveAppend } from "./chatHistoryMerge";
 import {
   boundChatSourceRefs,
   chatSourceInitial,
@@ -9,6 +10,20 @@ import {
   normalizeSourceUrl,
   webSourceRefsFromValue,
 } from "./chatSources";
+import {
+  collapseChatTranscriptEventsIncrementalWithContext,
+  filterVisibleTranscriptRows,
+  groupChatTranscriptRows,
+} from "../renderer/components/chat/chatTranscriptRows";
+import { foldTurnFailureRows } from "../renderer/components/chat/turnFailureRows";
+import {
+  deriveSentSubagentAnswersIncremental,
+  deriveSettledQueueRecoveryIdsIncremental,
+  deriveStaleInterruptReceiptsIncremental,
+  detectTailOnlyTextGrowth,
+  isTailOnlyTextGroupedPatch,
+  patchTailRow,
+} from "../renderer/components/chat/chatTranscriptTailPatch";
 
 function envelope(event: AgentChatEvent, sequence = 1): AgentChatEventEnvelope {
   return {
@@ -371,5 +386,108 @@ describe("deriveChatSources", () => {
     ]).sources;
     expect(chatSourceInitial(web!)).toBe("Z");
     expect(chatSourceInitial({ title: "x", path: "/repo/readme.md" })).toBe("R");
+  });
+
+  it("matches full recompute across incremental tail text deltas, scenes, interrupts, queue recoveries, and sources", () => {
+    const emptySet = new Set<string>();
+    const receiptIdentity = (event: Extract<AgentChatEvent, { type: "interrupt_receipt" }>) =>
+      `${event.turnId ?? ""}:${event.recoveryId ?? ""}`;
+    const env = (event: AgentChatEvent, seq: number): AgentChatEventEnvelope => envelope(event, seq);
+
+    const initial: AgentChatEventEnvelope[] = [
+      env({ type: "user_message", turnId: "t1", text: "Investigate https://docs.example.com/a" }, 1),
+      env({ type: "tool_call", turnId: "t1", itemId: "tc1", tool: "Read", args: { file_path: "/a.ts" } }, 2),
+      env({ type: "tool_result", turnId: "t1", itemId: "tc1", tool: "Read", status: "completed", result: "ok" }, 3),
+      env({
+        type: "interrupt_receipt",
+        turnId: "t1",
+        recoveryId: "rec-1",
+        stillQueuedUuids: [],
+        known: [],
+      }, 4),
+      env({ type: "done", turnId: "t1", status: "interrupted" }, 5),
+      env({
+        type: "queue_recovery",
+        recoveryId: "rec-1",
+        state: "available",
+        messageCount: 1,
+        expiresAt: "2026-12-19T18:00:00.000Z",
+        stopMode: "stop_and_clear",
+      }, 6),
+      env({ type: "system_notice", noticeKind: "info", message: "Unsent subagent answer", status: "unsent_subagent_answer", detail: "answer-1" }, 7),
+      env({ type: "user_message", turnId: "t2", text: "Continue" }, 8),
+      env({ type: "text", turnId: "t2", text: "Initial reply" }, 9),
+    ];
+
+    let events = initial;
+    let collapsed = collapseChatTranscriptEventsIncrementalWithContext(events, [], [], null);
+    let grouped = foldTurnFailureRows(groupChatTranscriptRows(filterVisibleTranscriptRows(collapsed.rows), []));
+
+    const steps: Array<{ delta: AgentChatEventEnvelope; expectTailOnly: boolean }> = [
+      { delta: env({ type: "text", turnId: "t2", text: " with more tokens" }, 10), expectTailOnly: true },
+      { delta: env({ type: "text", turnId: "t2", text: " see [spec](https://spec.example.com/v2)" }, 11), expectTailOnly: true },
+      { delta: env({ type: "text", turnId: "t2", text: "\n```scene\n{}\n```" }, 12), expectTailOnly: false },
+      { delta: env({ type: "done", turnId: "t2", status: "completed" }, 13), expectTailOnly: false },
+      {
+        delta: env({
+          type: "queue_recovery",
+          recoveryId: "rec-1",
+          state: "restored",
+          messageCount: 1,
+          expiresAt: "2026-12-19T18:00:00.000Z",
+          stopMode: "stop_and_clear",
+        }, 14),
+        expectTailOnly: false,
+      },
+      { delta: env({ type: "user_message", turnId: "t3", text: "answer-1" }, 15), expectTailOnly: false },
+      { delta: env({ type: "text", turnId: "t3", text: "Starting t3" }, 16), expectTailOnly: false },
+      { delta: env({ type: "text", turnId: "t3", text: " streaming delta" }, 17), expectTailOnly: true },
+      { delta: env({ type: "text", turnId: "t3", text: "\n~~~ SCENE\n{}\n~~~" }, 18), expectTailOnly: false },
+    ];
+
+    for (const step of steps) {
+      const nextEvents = [...events, step.delta];
+      recordAgentChatLiveAppend(nextEvents, { base: events, appendedFrom: events.length, replacedIndexes: [] });
+      const nextCollapsed = collapseChatTranscriptEventsIncrementalWithContext(
+        nextEvents,
+        events,
+        collapsed.rows,
+        collapsed.context,
+      );
+      const isTail = detectTailOnlyTextGrowth(collapsed.rows, nextCollapsed.rows);
+      expect(isTail).toBe(step.expectTailOnly);
+
+      const fullGrouped = foldTurnFailureRows(
+        groupChatTranscriptRows(filterVisibleTranscriptRows(nextCollapsed.rows), grouped),
+      );
+      if (isTail) {
+        const patched = patchTailRow(grouped, nextCollapsed.rows[nextCollapsed.rows.length - 1]!);
+        expect(patched).not.toBeNull();
+        expect(isTailOnlyTextGroupedPatch(grouped, patched!)).toBe(true);
+        expect(patched).toEqual(fullGrouped);
+        grouped = patched!;
+      } else {
+        grouped = fullGrouped;
+      }
+
+      const freshCopy = nextEvents.slice();
+      expect(deriveChatSources(nextEvents)).toEqual(deriveChatSources(freshCopy));
+      expect(deriveStaleInterruptReceiptsIncremental(nextEvents, receiptIdentity)).toEqual(
+        deriveStaleInterruptReceiptsIncremental(freshCopy, receiptIdentity),
+      );
+      expect(deriveSentSubagentAnswersIncremental(nextEvents, "unsent_subagent_answer", emptySet)).toEqual(
+        deriveSentSubagentAnswersIncremental(freshCopy, "unsent_subagent_answer", emptySet),
+      );
+      expect(deriveSettledQueueRecoveryIdsIncremental(nextEvents, emptySet)).toEqual(
+        deriveSettledQueueRecoveryIdsIncremental(freshCopy, emptySet),
+      );
+
+      events = nextEvents;
+      collapsed = nextCollapsed;
+    }
+
+    expect(deriveStaleInterruptReceiptsIncremental(events, receiptIdentity).has("t1:rec-1")).toBe(true);
+    expect(deriveSentSubagentAnswersIncremental(events, "unsent_subagent_answer", emptySet).has("answer-1")).toBe(true);
+    expect(deriveSettledQueueRecoveryIdsIncremental(events, emptySet).has("rec-1")).toBe(true);
   });
 });

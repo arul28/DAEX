@@ -297,6 +297,51 @@ export function CommandPalette({
   onOpenChange: (v: boolean) => void;
   intent?: CommandPaletteIntent;
 }) {
+  // The palette lists settings, so it has to agree with the settings page about
+  // which ones exist. On web that depends on whether a project tab is bound —
+  // the manifest reads it back through this resolver even while closed.
+  const hasProjectBinding = useAppStore((s) => s.projectBinding != null);
+  const machineBoundRef = useRef(hasProjectBinding);
+  machineBoundRef.current = hasProjectBinding;
+  const resolverRef = useRef<() => boolean>();
+  if (!resolverRef.current) resolverRef.current = () => machineBoundRef.current;
+  setWebMachineBindingResolver(resolverRef.current);
+  useEffect(() => {
+    const installed = resolverRef.current!;
+    return () => clearWebMachineBindingResolver(installed);
+  }, []);
+
+  // Keep the heavy palette body (store subscriptions, thread index, facet sorts)
+  // unmounted while closed; remain mounted only while open or playing its exit
+  // transition, then tear down on `onExitComplete`.
+  const [mounted, setMounted] = useState(open);
+  if (open && !mounted) setMounted(true);
+  const handleExitComplete = useCallback(() => {
+    setMounted(false);
+  }, []);
+
+  if (!open && !mounted) return null;
+  return (
+    <CommandPaletteBody
+      open={open}
+      onOpenChange={onOpenChange}
+      intent={intent}
+      onExitComplete={handleExitComplete}
+    />
+  );
+}
+
+function CommandPaletteBody({
+  open,
+  onOpenChange,
+  intent = "default",
+  onExitComplete,
+}: {
+  open: boolean;
+  onOpenChange: (v: boolean) => void;
+  intent?: CommandPaletteIntent;
+  onExitComplete: () => void;
+}) {
   const location = useLocation();
   const navigate = useNavigate();
   const lanes = useAppStore((s) => s.lanes);
@@ -314,24 +359,6 @@ export function CommandPalette({
   const setWorkViewState = useAppStore((s) => s.setWorkViewState);
   const switchProjectToPath = useAppStore((s) => s.switchProjectToPath);
   const switchRemoteProject = useAppStore((s) => s.switchRemoteProject);
-  // The palette lists settings, so it has to agree with the settings page about
-  // which ones exist. On web that depends on whether a project tab is bound —
-  // the manifest reads it back through this resolver.
-  // Installed during render because `isSettingAvailable` is consulted mid-render
-  // (nav, search, the palette) and an effect would install it a render too late.
-  // The effect exists only to take it back down on unmount, and only if it is
-  // still ours — the module global outlives this component otherwise.
-  const machineBoundRef = useRef(false);
-  machineBoundRef.current = projectBinding != null;
-  // One stable function identity for this component's whole life, so the
-  // unmount cleanup can tell its own resolver from the other surface's.
-  const resolverRef = useRef<() => boolean>();
-  if (!resolverRef.current) resolverRef.current = () => machineBoundRef.current;
-  setWebMachineBindingResolver(resolverRef.current);
-  useEffect(() => {
-    const installed = resolverRef.current!;
-    return () => clearWebMachineBindingResolver(installed);
-  }, []);
   const hasActiveProject = Boolean(project?.rootPath);
 
   // Thread results are read straight out of the Work tab's per-project session
@@ -2415,7 +2442,7 @@ export function CommandPalette({
 
   return (
     <Dialog.Root open={open} onOpenChange={onOpenChange}>
-      <AnimatePresence>
+      <AnimatePresence onExitComplete={onExitComplete}>
         {open && (
           <Dialog.Portal forceMount>
             <Dialog.Overlay asChild>

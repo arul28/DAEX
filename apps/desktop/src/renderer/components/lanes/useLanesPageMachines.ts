@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef } from "react";
 import { create } from "zustand";
 import type { LaneSummary, OpenProjectBinding } from "../../../shared/types";
-import { useRootAppStore } from "../../state/appStore";
+import { rootAppStoreApi, useRootAppStore } from "../../state/appStore";
 import { useTabCopyPin } from "../../state/repositoryScope";
 import {
   buildLaneMachineFilterEntries,
@@ -123,7 +123,7 @@ export function useLanesPageMachines({
   // ADE Cloud computers the account no longer has (`computerGone`, decided by
   // the account's computer list) are no machine: their lanes are listed below
   // as rows of their own (`deletedLanes`), never as a machine or a chip.
-  const crossMachineEntries = useRootAppStore((state) => state.crossMachineLanesByMachineId);
+  const crossMachineEntries = useRootAppStore((state) => state.crossMachineLaneCatalogByMachineId);
   const goneMachineKey = useMemo(
     () => Object.values(crossMachineEntries ?? {}).filter((entry) => entry.computerGone === true).map((entry) => entry.machineId).sort().join("\u0000"),
     [crossMachineEntries],
@@ -154,7 +154,11 @@ export function useLanesPageMachines({
     const freshness = { restoredAtByMachineId, reconnectingMachineIds };
     for (const entry of Object.values(crossMachineEntries ?? {})) {
       if (!sliceUnconfirmed(entry, freshness)) continue;
-      map.set(entry.machineId, sliceUpdatedAtMs(entry));
+      map.set(
+        entry.machineId,
+        entry.lanesSyncedAtMs
+          ?? sliceUpdatedAtMs(rootAppStoreApi.getState().crossMachineLanesByMachineId[entry.machineId]),
+      );
     }
     return map;
   }, [crossMachineEntries, reconnectingMachineIds, restoredAtByMachineId]);

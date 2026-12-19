@@ -187,10 +187,16 @@ export const activityStore = createStore<ActivityStoreState>((set) => ({
         if (!presence) continue;
         // Every read carries presence for every machine. A row whose machine
         // did not change keeps its object, so its readers do not render again.
+        // `lastSeenAt` is only rendered for offline machines; while a machine
+        // stays online across heartbeats, advancing `lastSeenAt` alone must not
+        // clone every item on that machine (offline transitions still write it).
         if (
           item.machine.name === presence.name
           && item.machine.online === presence.online
-          && item.machine.lastSeenAt === presence.lastSeenAt
+          && (
+            (item.machine.online && presence.online)
+            || item.machine.lastSeenAt === presence.lastSeenAt
+          )
         ) continue;
         itemsById[itemId] = {
           ...item,

@@ -58,7 +58,7 @@ function useCopilotShellAuthPrompts(
         return;
       }
       read();
-    }, effectPin);
+    }, effectPin, { mode: "lifecycle" });
     read();
     return () => {
       cancelled = true;

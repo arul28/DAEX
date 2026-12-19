@@ -199,7 +199,7 @@ export function useLanePrsByLaneId(): Map<string, PrSummary[]> {
   const tabCopyPinKey = tabCopyPin?.key ?? null;
   const readerPinKey = readerPin?.key ?? null;
   const lanes = useAppStore((state) => state.lanes);
-  const machines = useRootAppStore((state) => state.crossMachineLanesByMachineId);
+  const machines = useRootAppStore((state) => state.crossMachinePrsByMachineId);
   const [prs, setPrs] = useState<PrSummary[]>([]);
   const [githubPrs, setGithubPrs] = useState<GitHubPrListItem[]>([]);
   useEffect(() => {

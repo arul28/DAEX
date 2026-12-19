@@ -81,7 +81,7 @@ function useLaunchChatStates(sessionIds: readonly string[]): ReadonlyMap<string,
           queued.delete(envelope.sessionId);
           if (!cancelled) read(envelope.sessionId);
         }, 1_000);
-      }, pin);
+      }, pin, { sessionIds: ids });
     });
     return () => {
       cancelled = true;

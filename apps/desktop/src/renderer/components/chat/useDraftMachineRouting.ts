@@ -7,7 +7,7 @@ import type {
   RecentProjectSummary,
   RemoteRuntimeConnectionSnapshot,
 } from "../../../shared/types";
-import type { CrossMachineMachineLanes } from "../../state/appStore";
+import type { CrossMachineLaneCatalogEntry, CrossMachineMachineLanes } from "../../state/appStore";
 import { requestCrossMachineLanesForMachine } from "../../state/crossMachineLanes";
 import { isAdeCloudLaneComputerMachine, useAdeCloudLaneComputers } from "../../state/adeCloudLaneIndex";
 import {
@@ -101,7 +101,7 @@ type UseDraftMachineRoutingInput = {
   enabled: boolean;
   projectBinding: OpenProjectBinding | null;
   openProjectTabRoots: readonly string[];
-  crossMachineLanesByMachineId: Readonly<Record<string, CrossMachineMachineLanes>>;
+  crossMachineLanesByMachineId: Readonly<Record<string, CrossMachineLaneCatalogEntry | CrossMachineMachineLanes>>;
   /**
    * The machine ids the union intends to READ, or `null`/empty while it has not
    * resolved that set yet. A machine the picker offers but the union will never

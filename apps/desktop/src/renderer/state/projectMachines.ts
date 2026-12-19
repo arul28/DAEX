@@ -558,7 +558,7 @@ export function useProjectMachines(active = true, options: { ownOnly?: boolean }
   const ownOnly = options.ownOnly === true;
   useCrossMachineLaneSync(active);
   const projectBinding = useAppStore((state) => state.projectBinding);
-  const unionMachines = useRootAppStore((state) => state.crossMachineLanesByMachineId);
+  const unionMachines = useRootAppStore((state) => state.crossMachineMetaByMachineId);
   const { snapshot, loaded: snapshotLoaded } = useRemoteConnectionSnapshot(active);
   const local = useThisMachineIdentity(active);
   const cloudIndex = useAdeCloudLaneComputers();
@@ -607,13 +607,14 @@ export function useProjectMachines(active = true, options: { ownOnly?: boolean }
 
   // A snapshot kept from an earlier activation still counts as an answer.
   const listed = snapshotLoaded || snapshot != null;
-  return {
+  const settled = listed && local.loaded;
+  return useMemo(() => ({
     machines,
     thisMachineDeviceName: local.name,
     listed,
-    settled: listed && local.loaded,
+    settled,
     connectedRemoteCount,
-  };
+  }), [connectedRemoteCount, listed, local.name, machines, settled]);
 }
 
 

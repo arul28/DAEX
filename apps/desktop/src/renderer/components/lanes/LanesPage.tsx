@@ -1173,7 +1173,7 @@ export function LanesPage({ active = true }: { active?: boolean } = {}) {
     }, pin);
     const unsubChat = window.ade.agentChat.onEvent((event) => {
       if (shouldRefreshSessionListForChatEvent(event)) scheduleRefresh("lifecycle");
-    }, pin);
+    }, pin, { mode: "lifecycle" });
     const intervalId = window.setInterval(() => {
       if (document.visibilityState !== "visible") return;
       if (!hasActiveLaneRuntimeRef.current) return;
@@ -2224,11 +2224,17 @@ export function LanesPage({ active = true }: { active?: boolean } = {}) {
   /* ---- Lanes on other machines: manage, archive, delete ---- */
 
   const foreignManageRow = foreignManageKey ? foreignRowByKey.get(foreignManageKey) ?? null : null;
+  const foreignManageMachineId = foreignManageRow?.machineId ?? null;
+  const foreignManageSessions = useRootAppStore((state) =>
+    foreignManageMachineId
+      ? (state.crossMachineLanesByMachineId[foreignManageMachineId]?.sessions ?? null)
+      : null,
+  );
   const foreignManageSessionCount = useMemo(() => {
     if (!foreignManageRow) return undefined;
-    const sessions = allMachineLanes.sessionsByMachineId.get(foreignManageRow.machineId) ?? [];
+    const sessions = foreignManageSessions ?? [];
     return sessions.filter((session) => session.laneId === foreignManageRow.lane.id && session.status === "running").length;
-  }, [allMachineLanes.sessionsByMachineId, foreignManageRow]);
+  }, [foreignManageRow, foreignManageSessions]);
   // The lane left its machine's list (deleted elsewhere, machine gone): close.
   useEffect(() => {
     if (foreignManageKey && !foreignManageRow && !laneActionBusy) setForeignManageKey(null);

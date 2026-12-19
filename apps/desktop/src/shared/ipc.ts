@@ -381,6 +381,8 @@ export const IPC = {
   botsChatUnsubscribe: "ade.bots.chat.unsubscribe",
   botsChatEvent: "ade.bots.chat.event",
   runtimeEvent: "ade.runtime.event",
+  /** Main to window: coalesced array of `RemoteRuntimeEventNotificationPayload` for streaming bursts. */
+  runtimeEventBatch: "ade.runtime.event.batch",
   /** Main to window: a runtime event stream ended by itself; `{ bindingKey }`. The pump re-subscribes at once. */
   runtimeEventStreamEnded: "ade.runtime.event.streamEnded",
   runtimeEventsRelease: "ade.runtime.events.release",
@@ -600,6 +602,10 @@ export const IPC = {
   agentChatArchive: "ade.agentChat.archive",
   agentChatUnarchive: "ade.agentChat.unarchive",
   agentChatEvent: "ade.agentChat.event",
+  /** Main to window: coalesced array of `AgentChatEventEnvelope` for local streaming bursts. */
+  agentChatEventBatch: "ade.agentChat.event.batch",
+  /** Window to main: per-window chat event stream filter (`{ wildcard, sessionIds }`), fail-open until set. */
+  chatEventSubscriptions: "ade.agentChat.eventSubscriptions",
   agentChatUpdateSession: "ade.agentChat.updateSession",
   agentChatRegenerateSessionMetadata: "ade.agentChat.regenerateSessionMetadata",
   agentChatCreateScheduledWork: "ade.agentChat.scheduledWork.create",

@@ -634,4 +634,46 @@ describe("a chat after its ADE Cloud computer moved", () => {
     publishAccountStatus({ signedIn: false, userId: null, email: null, name: null, expiresAt: null, provider: null, imageUrl: null } as never);
     expect(reconcileCrossMachineOptimisticSessions(binding, [newer]).map((row) => row.id)).toEqual(["newer-live"]);
   });
+
+  it("isolates crossMachineMeta, LaneCatalog, and Prs sibling slices from foreign session-only ticks", () => {
+    const binding = bindingOf("target-studio");
+    const lane = makeLane();
+    const s1 = makeSession({ id: "s1", lastActivityAt: "2026-07-20T12:00:00.000Z" });
+    useAppStore.getState().mergeCrossMachineLanes({
+      machineId: "target-studio",
+      machineName: "Studio",
+      targetId: "target-studio",
+      projectId: "proj",
+      binding,
+      online: true,
+      lanes: [lane],
+      sessions: [s1],
+      prs: [],
+    });
+
+    const beforeMeta = useAppStore.getState().crossMachineMetaByMachineId;
+    const beforeCatalog = useAppStore.getState().crossMachineLaneCatalogByMachineId;
+    const beforePrs = useAppStore.getState().crossMachinePrsByMachineId;
+
+    // Session-only streaming tick must NOT change meta, lane-catalog, or PR slice references
+    useAppStore.getState().mergeCrossMachineLanes({
+      machineId: "target-studio",
+      machineName: "Studio",
+      sessions: [makeSession({ id: "s1", lastActivityAt: "2026-07-20T12:05:00.000Z" })],
+    });
+    expect(useAppStore.getState().crossMachineMetaByMachineId).toBe(beforeMeta);
+    expect(useAppStore.getState().crossMachineLaneCatalogByMachineId).toBe(beforeCatalog);
+    expect(useAppStore.getState().crossMachinePrsByMachineId).toBe(beforePrs);
+
+    // Changing online status updates meta + catalog + prs atomically
+    useAppStore.getState().mergeCrossMachineLanes({
+      machineId: "target-studio",
+      machineName: "Studio",
+      online: false,
+    });
+    expect(useAppStore.getState().crossMachineMetaByMachineId).not.toBe(beforeMeta);
+    expect(useAppStore.getState().crossMachineMetaByMachineId["target-studio"]?.online).toBe(false);
+    expect(useAppStore.getState().crossMachineLaneCatalogByMachineId).not.toBe(beforeCatalog);
+    expect(useAppStore.getState().crossMachinePrsByMachineId).not.toBe(beforePrs);
+  });
 });

@@ -856,7 +856,7 @@ function FilesWorkbenchOnCopy({
   // same rule as every other tab. It never compares with the tab's copy.
   const pinnedMachineOnline = useRootAppStore((state) => {
     if (projectBinding.kind !== "remote") return true;
-    return state.crossMachineLanesByMachineId[projectBinding.targetId]?.online ?? true;
+    return state.crossMachineMetaByMachineId[projectBinding.targetId]?.online ?? true;
   });
   const pinnedMachineMarker = useMemo<CrossMachineLaneMarker | null>(() => {
     if (projectBinding.kind !== "remote") return null;
