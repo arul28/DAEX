@@ -72,7 +72,7 @@ function Stats() {
 const FREE_FACTS: Array<{ title: string; line: string; Icon: typeof Bot }> = [
   { title: "A fresh allowance every day", line: "One bar for every free model.", Icon: RefreshCw },
   { title: "Cheaper models last longer", line: "GLM and DeepSeek use the least.", Icon: Gauge },
-  { title: "Paid for by ads", line: "Free to you. US and Canada for now.", Icon: Gift },
+  { title: "Free to use", line: "Available in the US, Canada, the UK and Australia.", Icon: Gift },
 ];
 
 function FreeModelList() {

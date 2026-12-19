@@ -10,7 +10,7 @@ import { afterScrollRead, clamp01, onScrollFrame, useReducedMotion } from "../..
 import { HeroAtmosphere } from "./HeroAtmosphere";
 import { DEMO_W, DEMO_H, LiveDemo } from "../home/LiveDemo";
 import { BRAND } from "../../../../desktop/src/shared/brand";
-import { CloudSignupButton, DesktopLinkActions, DownloadButton, OpenWebButton, PhoneActions } from "./ctas";
+import { CloudSignupButton, DesktopLinkActions, DownloadButton, OpenWebButton, PhoneActions, START_FREE_LABEL, useAdVisitor } from "./ctas";
 
 /**
  * Layer one: the dusk sky, and a rise through it. On wide screens the stage
@@ -26,6 +26,7 @@ export function DuskHero() {
   const ref = useRef<HTMLElement>(null);
   const { variant, lines } = useHeroHeadline();
   const phone = usePhone();
+  const adVisitor = useAdVisitor();
   const still = useReducedMotion();
   const position = MARKETING_CTA_POSITIONS.HERO;
 
@@ -117,6 +118,11 @@ export function DuskHero() {
           <div className="mt-6 flex w-full max-w-[380px] flex-col items-center justify-center gap-3 sm:max-w-none sm:flex-row sm:flex-wrap sm:max-md:gap-2 sm:max-md:[&_.dx-btn]:!px-3 sm:max-md:[&_.dx-btn]:!text-[14px]">
             {phone ? (
               <PhoneActions phone={phone} position={position} />
+            ) : adVisitor ? (
+              <>
+                <CloudSignupButton position={position} label={START_FREE_LABEL} className="max-sm:w-full" />
+                <DownloadButton position={position} tone="ink" className="dx-btn-glass max-sm:w-full" />
+              </>
             ) : (
               <>
                 <DownloadButton position={position} className="max-sm:w-full" />

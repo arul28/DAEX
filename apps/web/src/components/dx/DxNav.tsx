@@ -298,6 +298,20 @@ export function DxNav() {
               <a href={LINKS.docs} target="_blank" rel="noreferrer" data-ade-analytics-feature={MARKETING_FEATURES.VIEW_DOCS} className="flex items-center justify-between border-b border-white/[0.08] py-4 text-[22px] font-semibold tracking-[-0.03em] text-white">
                 Docs <ArrowUpRight className="h-5 w-5 text-white/40" />
               </a>
+              {adVisitor && (
+                <div className="pt-5">
+                  <a
+                    href={CLOUD_SIGNUP_HREF}
+                    onClick={() => setMenu(false)}
+                    data-ade-analytics-cta={MARKETING_CTA_LABELS.CLOUD_SIGNUP}
+                    data-ade-analytics-position={MARKETING_CTA_POSITIONS.NAVBAR}
+                    className="dx-btn dx-btn-violet w-full justify-center"
+                  >
+                    Start free
+                    <ArrowRight className="h-4 w-4" strokeWidth={2.2} />
+                  </a>
+                </div>
+              )}
             </nav>
           </div>
         )}

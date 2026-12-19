@@ -1,12 +1,20 @@
-import { useState } from "react";
-import { Link } from "react-router-dom";
+import { useEffect, useState, useSyncExternalStore } from "react";
+import { Link, useLocation } from "react-router-dom";
 import { ArrowRight, Check, Cloud, Copy, Globe, Mail } from "lucide-react";
 import { cn } from "../../lib/cn";
 import { LINKS } from "../../lib/links";
 import type { InstallPlatform } from "../../lib/installTargets";
 import { CLOUD_SIGNUP_HREF } from "../../lib/planLinks";
 import { useKeptPromo } from "../../lib/promoCode";
+import {
+  hasSessionPaidAd,
+  isAdVisitorSnapshot,
+  rememberPaidAdSearch,
+  subscribeSessionPaidAd,
+} from "../../lib/adVisitor";
+import { hasStoredGravityAttribution, subscribeGravityAttribution } from "../../lib/gravityPixel";
 import { MARKETING_CTA_LABELS, MARKETING_FEATURES, type MarketingCtaLabel, type MarketingCtaPosition } from "../../lib/marketingAnalytics";
+import { isMarketingAnalyticsEnabled, onMarketingAnalyticsPreferenceChange } from "../../lib/marketingAnalyticsBrowser";
 import { PLATFORM_NAMES, usePhone, usePlatform } from "../../lib/usePlatform";
 import { useInstallDialog } from "../install/InstallDialogProvider";
 import { CloudMark } from "../cloud/CloudMark";
@@ -100,14 +108,56 @@ export function OpenWebButton({
   );
 }
 
+function subscribeAdSignals(listener: () => void): () => void {
+  const offGravity = subscribeGravityAttribution(listener);
+  const offSession = subscribeSessionPaidAd(listener);
+  const offPref = onMarketingAnalyticsPreferenceChange(() => listener());
+  return () => {
+    offGravity();
+    offSession();
+    offPref();
+  };
+}
+
 /**
- * A visitor who arrived from an ad link (it carried a promo code, kept for 30
- * days): the sign-up leads and Download steps back, so the ad's code and click
- * reach an account now, in this browser, instead of after an install that may
- * happen on another computer.
+ * A visitor who arrived from a paid ad (kept promo code, Gravity click, or
+ * explicit paid-ad campaign/click params): sign-up leads and Download steps
+ * back, so the ad's code and click reach an account now, in this browser.
+ * Server/prerender snapshot is always `false` to prevent hydration mismatch.
  */
 export function useAdVisitor(): boolean {
-  return useKeptPromo() !== null;
+  const { search } = useLocation();
+  const hasPromo = useKeptPromo() !== null;
+  const hasOtherAdSignal = useSyncExternalStore(
+    subscribeAdSignals,
+    () => {
+      const analyticsAllowed =
+        typeof window !== "undefined" &&
+        navigator.globalPrivacyControl !== true &&
+        isMarketingAnalyticsEnabled();
+      let sessionStore: Pick<Storage, "getItem"> | null = null;
+      if (analyticsAllowed) {
+        try {
+          sessionStore = window.sessionStorage;
+        } catch {
+          sessionStore = null;
+        }
+      }
+      return isAdVisitorSnapshot({
+        hasPromo: false,
+        hasStoredGravity: hasStoredGravityAttribution(),
+        search,
+        sessionFlag: hasSessionPaidAd(),
+        analyticsAllowed,
+        sessionStorage: sessionStore,
+      });
+    },
+    () => false,
+  );
+  useEffect(() => {
+    rememberPaidAdSearch(search);
+  }, [search]);
+  return hasPromo || hasOtherAdSignal;
 }
 
 /** The sign-up an ad visitor sees first. */
@@ -148,6 +198,26 @@ export function CloudSignupButton({
 const SITE_LINK = "https://daex.dev/";
 
 export function PhoneActions({ position, phone }: { position: MarketingCtaPosition; phone: "ios" | "android" }) {
+  const adVisitor = useAdVisitor();
+  if (adVisitor) {
+    if (phone === "android") {
+      return <CloudSignupButton position={position} label={START_FREE_LABEL} className="max-sm:w-full" />;
+    }
+    return (
+      <>
+        <CloudSignupButton position={position} label={START_FREE_LABEL} className="max-sm:w-full" />
+        <Link
+          to={LINKS.ios}
+          data-ade-analytics-feature={MARKETING_FEATURES.DOWNLOAD_IOS}
+          data-ade-analytics-cta={MARKETING_CTA_LABELS.DOWNLOAD_IOS}
+          data-ade-analytics-position={position}
+          className="dx-btn dx-btn-glass max-sm:w-full"
+        >
+          <AppleMark className="h-[15px] w-[15px]" /> Get iPhone App
+        </Link>
+      </>
+    );
+  }
   if (phone === "android") {
     return (
       <>

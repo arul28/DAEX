@@ -29,6 +29,7 @@
 import {
   decodeGravityAttribution,
   encodeGravityAttribution,
+  GRAVITY_ATTRIBUTION_MAX_AGE_MS,
   GRAVITY_ATTRIBUTION_PARAM,
   GRAVITY_CLICK_PARAMS,
   GRAVITY_LINK_TIME_PARAM,
@@ -131,12 +132,75 @@ export function gravityMeasurementAllowed(): boolean {
 
 type StoredAttribution = { v: string; at: number };
 
+const FUTURE_SKEW_MS = 10 * 60_000;
+const attributionListeners = new Set<() => void>();
+let cachedStoredRaw: string | null | undefined;
+let cachedStoredAttribution: GravityAttribution | null = null;
+
+function notifyAttributionListeners(): void {
+  for (const listener of attributionListeners) listener();
+}
+
+function onAttributionStorage(event: StorageEvent): void {
+  if (event.key !== GRAVITY_ATTRIBUTION_STORAGE_NAME && event.key !== null) return;
+  cachedStoredRaw = undefined;
+  cachedStoredAttribution = null;
+  notifyAttributionListeners();
+}
+
+/** Subscribes to writes, removals, and cross-tab storage updates for `daex.gravity.attribution.v1`. */
+export function subscribeGravityAttribution(listener: () => void): () => void {
+  if (typeof window === "undefined") return () => {};
+  if (attributionListeners.size === 0) window.addEventListener("storage", onAttributionStorage);
+  attributionListeners.add(listener);
+  return () => {
+    attributionListeners.delete(listener);
+    if (attributionListeners.size === 0) window.removeEventListener("storage", onAttributionStorage);
+  };
+}
+
+/**
+ * Whether this browser currently holds a fresh Gravity ad click in `localStorage`.
+ * Strictly read-only (never writes storage or cookies) and always false when website
+ * analytics is off or Global Privacy Control is set.
+ */
+export function hasStoredGravityAttribution(nowMs = Date.now()): boolean {
+  if (typeof window === "undefined") return false;
+  if (navigator.globalPrivacyControl === true || !isMarketingAnalyticsEnabled()) return false;
+  try {
+    const raw = window.localStorage.getItem(GRAVITY_ATTRIBUTION_STORAGE_NAME);
+    if (!raw) {
+      cachedStoredRaw = null;
+      cachedStoredAttribution = null;
+      return false;
+    }
+    if (raw !== cachedStoredRaw) {
+      cachedStoredRaw = raw;
+      const parsed = JSON.parse(raw) as Partial<StoredAttribution> | null;
+      cachedStoredAttribution =
+        parsed && typeof parsed.v === "string" ? decodeGravityAttribution(parsed.v, nowMs) : null;
+    }
+    const kept = cachedStoredAttribution;
+    if (!kept) return false;
+    return kept.capturedAt <= nowMs + FUTURE_SKEW_MS && nowMs - kept.capturedAt <= GRAVITY_ATTRIBUTION_MAX_AGE_MS;
+  } catch {
+    return false;
+  }
+}
+
 function readStored(nowMs: number): GravityAttribution | null {
   try {
-    const parsed = JSON.parse(window.localStorage.getItem(GRAVITY_ATTRIBUTION_STORAGE_NAME) ?? "null") as Partial<StoredAttribution> | null;
+    const raw = window.localStorage.getItem(GRAVITY_ATTRIBUTION_STORAGE_NAME);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<StoredAttribution> | null;
     if (!parsed || typeof parsed.v !== "string") return null;
     const attribution = decodeGravityAttribution(parsed.v, nowMs);
-    if (!attribution) window.localStorage.removeItem(GRAVITY_ATTRIBUTION_STORAGE_NAME);
+    if (!attribution) {
+      window.localStorage.removeItem(GRAVITY_ATTRIBUTION_STORAGE_NAME);
+      cachedStoredRaw = null;
+      cachedStoredAttribution = null;
+      notifyAttributionListeners();
+    }
     return attribution;
   } catch {
     return null;
@@ -146,7 +210,11 @@ function readStored(nowMs: number): GravityAttribution | null {
 function writeStored(attribution: GravityAttribution): void {
   try {
     const stored: StoredAttribution = { v: encodeGravityAttribution(attribution), at: attribution.capturedAt };
-    window.localStorage.setItem(GRAVITY_ATTRIBUTION_STORAGE_NAME, JSON.stringify(stored));
+    const raw = JSON.stringify(stored);
+    window.localStorage.setItem(GRAVITY_ATTRIBUTION_STORAGE_NAME, raw);
+    cachedStoredRaw = raw;
+    cachedStoredAttribution = attribution;
+    notifyAttributionListeners();
   } catch {
     // Without storage the click lives only as long as this page's links carry it.
   }
@@ -166,6 +234,8 @@ export const GRAVITY_OFF_COOKIE = "daex_gr_off";
  * earlier "no" holds for a Pixel on a tab opened before it.
  */
 export function stopGravityMeasurement(): void {
+  cachedStoredRaw = null;
+  cachedStoredAttribution = null;
   try {
     window.localStorage.removeItem(GRAVITY_ATTRIBUTION_STORAGE_NAME);
   } catch {
@@ -176,6 +246,7 @@ export function stopGravityMeasurement(): void {
   } catch {
     // Cookies blocked: the Pixel's own cookies are blocked too.
   }
+  notifyAttributionListeners();
 }
 
 /** Website analytics turned back on: `/gr/` forwards again. The Pixel still loads only where `loadGravityPixel` allows. */

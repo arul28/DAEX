@@ -1,5 +1,6 @@
 import { Link } from "react-router-dom";
 import { MARKETING_CTA_LABELS, MARKETING_CTA_POSITIONS, MARKETING_FEATURES } from "../../../lib/marketingAnalytics";
+import { usePhone } from "../../../lib/usePlatform";
 import { CloudSignupButton, DownloadButton, OpenWebButton, START_FREE_LABEL, useAdVisitor } from "../../../components/dx/ctas";
 import { ProductFinal } from "./kit";
 
@@ -14,14 +15,15 @@ export const CAP = "/images/redesign/cap";
 export const PRODUCT = "/images/redesign/product";
 export const PHONE = "/images/redesign/phone";
 
-/** Download for this computer, then the web app. An ad visitor gets the sign-up first, then Download. */
+/** Download for this computer, then the web app. An ad visitor gets the sign-up first, then Download (omitted on Android where DownloadButton links to the same sign-up). */
 export function DownloadCtas() {
   const adVisitor = useAdVisitor();
+  const phone = usePhone();
   if (adVisitor) {
     return (
       <>
         <CloudSignupButton position={POS} label={START_FREE_LABEL} />
-        <DownloadButton position={POS} tone="ink" className="dx-btn-glass" />
+        {phone !== "android" && <DownloadButton position={POS} tone="ink" className="dx-btn-glass" />}
       </>
     );
   }
@@ -66,8 +68,15 @@ export function CloudLink() {
 /** The close of a page about the desktop app: download, the web app, and a free cloud computer. */
 export function DownloadFinal({ title }: { title: [string, string] }) {
   const adVisitor = useAdVisitor();
+  const phone = usePhone();
   if (adVisitor) {
-    return <ProductFinal title={title} primary={<CloudSignupButton position={POS} label={START_FREE_LABEL} />} secondary={<DownloadButton position={POS} tone="ink" className="dx-btn-glass" />} />;
+    return (
+      <ProductFinal
+        title={title}
+        primary={<CloudSignupButton position={POS} label={START_FREE_LABEL} />}
+        secondary={phone !== "android" ? <DownloadButton position={POS} tone="ink" className="dx-btn-glass" /> : undefined}
+      />
+    );
   }
   return <ProductFinal title={title} primary={<DownloadButton position={POS} />} secondary={<OpenWebButton position={POS} tone="glass" />} link={<CloudLink />} />;
 }
