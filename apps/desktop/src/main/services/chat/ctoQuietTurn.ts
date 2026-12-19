@@ -213,13 +213,43 @@ export function noteCtoSteerStarted(
   }
 }
 
-const NO_REPLY_TOOL_RE = /(?:^|__|[./:])noReply$/;
+const DAEX_CTO_SERVER_RE = /^(?:daex|ade)[-_]cto$/i;
+const ACP_TOOL_TITLE_SUFFIX_RE = /\s+\((?:(?:daex|ade)[-_]cto(?:\s+MCP(?:\s+Server)?)?|MCP(?:\s+Server)?)\)$/i;
+const MCP_TOOL_TITLE_PREFIX_RE = /^MCP\s+Tool\s+/i;
 
-function isNoReplyToolName(tool: string | null | undefined): boolean {
-  return typeof tool === "string" && NO_REPLY_TOOL_RE.test(tool.trim());
+const NO_REPLY_TOOL_RE = /^(?:(?:(?:mcp__|mcp:|mcp_)?(?:daex|ade)[-_]cto(?:__|[:./_]))|(?:(?:[\w.-]+(?:__|[:./]))*))noReply$/;
+const DELEGATION_BARE_TOOL_RE = /^(?:spawnChat|messageChat|sendToChat|respondToChat|Agent|subagent)$/i;
+const DELEGATION_TOOL_RE = /^(?:(?:(?:mcp__|mcp:|mcp_)?(?:daex|ade)[-_]cto(?:__|[:./_]))|(?:(?:[\w.-]+(?:__|[:./]))*))(?:spawnChat|messageChat|sendToChat|respondToChat|Agent|subagent)$/i;
+
+type CtoQuietToolMcpSource = { server?: string | null; tool?: string | null } | null | undefined;
+
+function normalizeToolCandidate(tool: string): string {
+  return tool
+    .trim()
+    .replace(ACP_TOOL_TITLE_SUFFIX_RE, "")
+    .replace(MCP_TOOL_TITLE_PREFIX_RE, "")
+    .trim();
 }
 
-const DELEGATION_TOOL_RE = /(?:^|__|:)(?:spawnChat|messageChat|sendToChat|respondToChat|Agent|subagent)$/i;
+export function isNoReplyToolName(tool: string | null | undefined, mcp?: CtoQuietToolMcpSource): boolean {
+  const mcpTool = mcp?.tool?.trim();
+  if (mcpTool) {
+    const mcpServer = mcp?.server?.trim();
+    if (mcpServer && !DAEX_CTO_SERVER_RE.test(mcpServer)) return false;
+    return mcpTool === "noReply";
+  }
+  return typeof tool === "string" && NO_REPLY_TOOL_RE.test(normalizeToolCandidate(tool));
+}
+
+export function isDelegationToolName(tool: string | null | undefined, mcp?: CtoQuietToolMcpSource): boolean {
+  const mcpTool = mcp?.tool?.trim();
+  if (mcpTool) {
+    const mcpServer = mcp?.server?.trim();
+    if (mcpServer && !DAEX_CTO_SERVER_RE.test(mcpServer)) return false;
+    return DELEGATION_BARE_TOOL_RE.test(mcpTool);
+  }
+  return typeof tool === "string" && DELEGATION_TOOL_RE.test(normalizeToolCandidate(tool));
+}
 
 /**
  * Refusal note when the scout tries to call `noReply` on a turn the person
@@ -374,11 +404,11 @@ export function stepCtoQuietTurn(state: CtoQuietTurnState, event: AgentChatEvent
   }
   if (event.type === "tool_call" || event.type === "tool_result") {
     if (state.silentWake) {
-      if (isNoReplyToolName(event.tool)) return true;
+      if (isNoReplyToolName(event.tool, event.mcp)) return true;
       state.silentWake = false;
       state.silentWakePending = false;
     }
-    if (event.type === "tool_call" && DELEGATION_TOOL_RE.test(event.tool)) {
+    if (event.type === "tool_call" && isDelegationToolName(event.tool, event.mcp)) {
       state.delegatedInTurn = true;
     }
     return false;

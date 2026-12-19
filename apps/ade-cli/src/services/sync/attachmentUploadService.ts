@@ -5,6 +5,7 @@ import { randomBytes, timingSafeEqual } from "node:crypto";
 import { MAX_CHAT_ATTACHMENT_BYTES } from "../../../../desktop/src/shared/chatAttachmentLimits";
 import {
   commitStagedAttachmentPart,
+  pastedTextStagedName,
   projectAttachmentsDir,
   resolveStagedAttachmentExtension,
   stagedAttachmentDestPath,
@@ -52,6 +53,7 @@ type PendingTicket = {
   ticket: string;
   projectRoot: string;
   ext: string;
+  pastedName: string | null;
   expiresAtMs: number;
   deviceId: string | null;
 };
@@ -194,6 +196,7 @@ export function createAttachmentUploadRegistry(options?: {
   const maxBytes = Math.max(1, options?.maxBytes ?? MAX_CHAT_ATTACHMENT_BYTES);
   const logger = options?.logger;
   const pending = new Map<string, PendingTicket>();
+  const activeDestPaths = new Set<string>();
   let disposed = false;
 
   // No timers: the map is swept on every issue and every request, which is the
@@ -261,13 +264,28 @@ export function createAttachmentUploadRegistry(options?: {
     }
 
     const attachmentsDir = path.resolve(projectAttachmentsDir(entry.projectRoot));
-    // Same UUID-basename + containment-recheck rule the local copy path uses,
-    // from the one shared helper, so the two cannot name destinations
-    // differently. It throws rather than returns on a containment failure,
-    // which the basename being a UUID makes unreachable today.
+    // Same UUID-basename + containment-recheck rule the local/chunked staging
+    // paths use, with the one shared exception for `pasted-<epoch>.<ext>` files
+    // so `[File #k: pasted-....txt]` stays aligned across transport modes.
     let destPath: string;
+    let reservedDestPath: string | null = null;
     try {
-      destPath = stagedAttachmentDestPath(attachmentsDir, entry.ext);
+      const pastedCandidate = entry.pastedName ? path.resolve(attachmentsDir, entry.pastedName) : null;
+      const pastedRelative = pastedCandidate ? path.relative(attachmentsDir, pastedCandidate) : "";
+      const safePasted = pastedCandidate
+        && pastedRelative
+        && !path.isAbsolute(pastedRelative)
+        && pastedRelative !== ".."
+        && !pastedRelative.startsWith(`..${path.sep}`)
+        ? pastedCandidate
+        : null;
+      if (safePasted && !activeDestPaths.has(safePasted) && !fs.existsSync(safePasted)) {
+        destPath = safePasted;
+        reservedDestPath = safePasted;
+        activeDestPaths.add(safePasted);
+      } else {
+        destPath = stagedAttachmentDestPath(attachmentsDir, entry.ext);
+      }
     } catch {
       respondAndDrop(request, response, 400, "Invalid upload destination.");
       return;
@@ -275,44 +293,48 @@ export function createAttachmentUploadRegistry(options?: {
 
     const partPath = `${destPath}.part`;
     try {
-      await fs.promises.mkdir(attachmentsDir, { recursive: true });
-    } catch (error) {
-      logger?.warn?.("attachment_upload.mkdir_failed", {
-        error: error instanceof Error ? error.message : String(error),
-      });
-      respondAndDrop(request, response, 500, "Unable to prepare the attachment directory.");
-      return;
-    }
-
-    const result = await streamBodyToFile(request, partPath, maxBytes);
-    if (!result.ok) {
-      await unlinkStagedAttachmentQuietly(partPath);
-      if (result.reason === "too_large") {
-        respondAndDrop(request, response, 413, "Attachment exceeds the maximum upload size.");
+      try {
+        await fs.promises.mkdir(attachmentsDir, { recursive: true });
+      } catch (error) {
+        logger?.warn?.("attachment_upload.mkdir_failed", {
+          error: error instanceof Error ? error.message : String(error),
+        });
+        respondAndDrop(request, response, 500, "Unable to prepare the attachment directory.");
         return;
       }
-      logger?.debug?.("attachment_upload.body_failed", { error: result.message });
-      // The socket is usually already gone on an aborted upload; writeJson
-      // no-ops if it is.
-      writeJson(response, 400, { error: "Upload failed." });
-      return;
-    }
 
-    try {
-      // Rename only after the full body landed, so a torn upload never leaves a
-      // half file at the final path for the chat to pick up. The shared helper
-      // carries the bounded Windows sharing-violation retry.
-      await commitStagedAttachmentPart(partPath, destPath);
-    } catch (error) {
-      await unlinkStagedAttachmentQuietly(partPath);
-      logger?.warn?.("attachment_upload.rename_failed", {
-        error: error instanceof Error ? error.message : String(error),
-      });
-      writeJson(response, 500, { error: "Unable to store the attachment." });
-      return;
+      const result = await streamBodyToFile(request, partPath, maxBytes);
+      if (!result.ok) {
+        await unlinkStagedAttachmentQuietly(partPath);
+        if (result.reason === "too_large") {
+          respondAndDrop(request, response, 413, "Attachment exceeds the maximum upload size.");
+          return;
+        }
+        logger?.debug?.("attachment_upload.body_failed", { error: result.message });
+        // The socket is usually already gone on an aborted upload; writeJson
+        // no-ops if it is.
+        writeJson(response, 400, { error: "Upload failed." });
+        return;
+      }
+
+      try {
+        // Rename only after the full body landed, so a torn upload never leaves a
+        // half file at the final path for the chat to pick up. The shared helper
+        // carries the bounded Windows sharing-violation retry.
+        await commitStagedAttachmentPart(partPath, destPath);
+      } catch (error) {
+        await unlinkStagedAttachmentQuietly(partPath);
+        logger?.warn?.("attachment_upload.rename_failed", {
+          error: error instanceof Error ? error.message : String(error),
+        });
+        writeJson(response, 500, { error: "Unable to store the attachment." });
+        return;
+      }
+      logger?.debug?.("attachment_upload.stored", { deviceId: entry.deviceId, ext: entry.ext });
+      writeJson(response, 200, { path: destPath });
+    } finally {
+      if (reservedDestPath) activeDestPaths.delete(reservedDestPath);
     }
-    logger?.debug?.("attachment_upload.stored", { deviceId: entry.deviceId, ext: entry.ext });
-    writeJson(response, 200, { path: destPath });
   };
 
   return {
@@ -323,13 +345,15 @@ export function createAttachmentUploadRegistry(options?: {
       prune();
       const ticket = randomBytes(32).toString("base64url");
       const expiresAtMs = now() + ttlMs;
+      const trimmedName = typeof filename === "string" ? filename.trim() : "";
       pending.set(ticket, {
         ticket,
         projectRoot: root,
         // Same resolver the chunked registry uses. Two spellings of "what
         // extension may a client contribute" for one destination directory is
         // one edit away from the two routes disagreeing.
-        ext: resolveStagedAttachmentExtension(typeof filename === "string" ? filename : "", null),
+        ext: resolveStagedAttachmentExtension(trimmedName, null),
+        pastedName: pastedTextStagedName(trimmedName),
         expiresAtMs,
         deviceId: typeof deviceId === "string" && deviceId.trim() ? deviceId.trim() : null,
       });
@@ -362,6 +386,7 @@ export function createAttachmentUploadRegistry(options?: {
     dispose(): void {
       disposed = true;
       pending.clear();
+      activeDestPaths.clear();
     },
   };
 }

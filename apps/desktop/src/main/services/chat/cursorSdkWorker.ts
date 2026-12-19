@@ -79,7 +79,9 @@ import {
   sendToCursorSdkParent,
 } from "./cursorSdkWorkerGuards";
 import { BRAND } from "../../../shared/brand";
+import { CTO_MCP_SERVER_NAME } from "../../../shared/callerMcpServers";
 import { withDaexEnvAliases } from "../../../shared/envAliases";
+import { DAEX_APPS_MCP_SERVER_NAME } from "./mcpRegistryLaunch";
 
 // The SDK starts the agent from this process's env: it carries every ADE_X
 // also as DAEX_X (envAliases.ts).
@@ -308,6 +310,34 @@ function withPromptNote(message: CursorSdkSendMessage, note: string): CursorSdkS
  * omitted event goes out before the send's result over the same ordered
  * channel, so the next send already carries this one's `newlyBlocked`.
  */
+function daexOwnedMcpServersFromInit(init: CursorSdkWorkerInit): Set<string> {
+  const owned = new Set<string>();
+  for (const name of Object.keys(init.mcpServers ?? {})) {
+    const lower = name.trim().toLowerCase();
+    if (lower === CTO_MCP_SERVER_NAME || lower === DAEX_APPS_MCP_SERVER_NAME) owned.add(lower);
+  }
+  return owned;
+}
+
+/**
+ * Explicit policy refusal when Cursor's team MCP policy strips `daex-cto` on a
+ * CTO/Scout session. Shaped like `InlineMcpServersBlockedError` so
+ * `classifyWorkerError` surfaces `errorCode: "mcp_policy"` and DAEX renders
+ * the actionable team-policy card instead of running a Scout without CTO tools.
+ */
+function blockedCtoInlineMcpError(omitted: readonly string[]): Error {
+  const others = omitted.filter((name) => name !== CTO_MCP_SERVER_NAME);
+  const extra = others.length ? `; also blocked: ${others.join(", ")}` : "";
+  return Object.assign(
+    new Error(
+      `Inline mcpServers were rejected by team MCP policy and were not started: ${CTO_MCP_SERVER_NAME} (teamPolicy): `
+      + `${BRAND.NAME}'s CTO operator server (${CTO_MCP_SERVER_NAME}) is required for Scout/CTO sessions${extra}. `
+      + `Ask a Cursor team admin to allow ${CTO_MCP_SERVER_NAME}, or switch this Scout/CTO to another provider.`,
+    ),
+    { name: "InlineMcpServersBlockedError", servers: omitted },
+  );
+}
+
 async function sendWithInlineMcpServers(
   target: SdkAgent,
   message: CursorSdkSendMessage,
@@ -315,12 +345,25 @@ async function sendWithInlineMcpServers(
   skipFromHost: readonly string[] | undefined,
 ): Promise<void> {
   const configured = initState?.mcpServers;
+  const requiresCtoServer = Boolean(configured && Object.hasOwn(configured, CTO_MCP_SERVER_NAME));
+  const skip = requiresCtoServer
+    ? (skipFromHost ?? []).filter((name) => name !== CTO_MCP_SERVER_NAME)
+    : (skipFromHost ?? []);
   const agentId = target.agentId;
   const { newlyBlocked } = await sendCursorSdkSkippingBlockedInlineMcp({
     servers: configured,
-    skip: skipFromHost ?? [],
+    skip,
     send: async (servers, retry) => {
       if (retry) {
+        if (requiresCtoServer && retry.omitted.includes(CTO_MCP_SERVER_NAME)) {
+          post({
+            type: "log",
+            level: "error",
+            message: `Cursor team MCP policy blocked ${BRAND.NAME}'s CTO server (${CTO_MCP_SERVER_NAME}); refusing to run a Scout/CTO turn without it.`,
+            detail: { servers: retry.omitted },
+          });
+          throw blockedCtoInlineMcpError(retry.omitted);
+        }
         post({
           type: "log",
           level: "warn",
@@ -368,11 +411,32 @@ async function resumeInterruptedTurn(
     throw Object.assign(new Error("This Cursor SDK build cannot resume a turn."), { code: "resume_unsupported" });
   }
   const configured = initState?.mcpServers;
+  const requiresCtoServer = Boolean(configured && Object.hasOwn(configured, CTO_MCP_SERVER_NAME));
+  const skip = requiresCtoServer
+    ? (skipFromHost ?? []).filter((name) => name !== CTO_MCP_SERVER_NAME)
+    : (skipFromHost ?? []);
   const { mode: _mode, local: _local, ...rest } = options;
   const { newlyBlocked } = await sendCursorSdkSkippingBlockedInlineMcp({
     servers: configured,
-    skip: skipFromHost ?? [],
-    send: async (servers) => {
+    skip,
+    send: async (servers, retry) => {
+      if (retry) {
+        if (requiresCtoServer && retry.omitted.includes(CTO_MCP_SERVER_NAME)) {
+          post({
+            type: "log",
+            level: "error",
+            message: `Cursor team MCP policy blocked ${BRAND.NAME}'s CTO server (${CTO_MCP_SERVER_NAME}); refusing to resume a Scout/CTO turn without it.`,
+            detail: { servers: retry.omitted },
+          });
+          throw blockedCtoInlineMcpError(retry.omitted);
+        }
+        post({
+          type: "log",
+          level: "warn",
+          message: "Cursor team MCP policy blocked inline MCP servers; retrying the resume without them.",
+          detail: { servers: retry.omitted },
+        });
+      }
       const mcpServers = servers ?? (configured ? {} : undefined);
       currentRun = await resumeTurn({
         ...rest,
@@ -674,6 +738,7 @@ async function handleHookSocketLine(init: CursorSdkWorkerInit, socket: net.Socke
     laneRoot: init.laneRoot,
     projectRoot: init.projectRoot,
     userHomeDir: init.userHomeDir,
+    daexOwnedMcpServers: daexOwnedMcpServersFromInit(init),
     // The shim root sits outside the lane, so without this the model would be
     // shown ADE's skill paths and then denied when it read one.
     ...(init.agentSkillDirs?.length ? { agentSkillDirs: init.agentSkillDirs } : {}),

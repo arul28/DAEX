@@ -1,7 +1,10 @@
 import { describe, expect, it, vi } from "vitest";
 import {
   applyCtoToolPackVisibility,
+  CTO_ALWAYS_REFUSED_TOOL_NAMES,
+  CTO_CALL_TOOL_NAME,
   createCtoOperatorTools,
+  filterCtoCompactAdvertisedTools,
   type CtoOperatorToolDeps,
   type CtoOperatorToolMap,
 } from "./ctoOperatorTools";
@@ -175,12 +178,70 @@ describe("CTO tool packs", () => {
     const result = await tools.loadCtoTools!.execute({ pack: "devices" }) as {
       pack: string;
       count: number;
-      tools: Array<{ name: string; description: string }>;
+      tools: Array<{ name: string; description: string; inputSchema: Record<string, unknown> }>;
     };
     expect(loaded.has("devices")).toBe(true);
     expect(result.pack).toBe("devices");
     expect(result.count).toBeGreaterThan(0);
     expect(result.tools.map((entry) => entry.name)).toContain("getIosSimulatorStatus");
+    const statusTool = result.tools.find((entry) => entry.name === "getIosSimulatorStatus")!;
+    expect(statusTool.inputSchema).toMatchObject({ type: "object" });
+    expect(statusTool.inputSchema).not.toHaveProperty("$schema");
+
+    const conflicts = await tools.loadCtoTools!.execute({ pack: "conflicts" }) as {
+      tools: Array<{ name: string }>;
+    };
+    expect(conflicts.tools.map((entry) => entry.name)).not.toContain("applyConflictProposal");
+    expect(conflicts.tools.map((entry) => entry.name)).not.toContain("undoConflictProposal");
+  });
+
+  it("compacts advertised tools under 90 initially, omits refused stubs, and dispatches any runtime tool via callCtoTool", async () => {
+    const getIosStatus = vi.fn().mockResolvedValue({ claimed: false });
+    const tools = createCtoOperatorTools(runtimeShapedDeps({
+      iosSimulatorService: { getStatus: getIosStatus } as never,
+    }));
+
+    const compact = filterCtoCompactAdvertisedTools(tools, []);
+    const compactNames = Object.keys(compact);
+    expect(compactNames.length).toBeLessThanOrEqual(90);
+    expect(compactNames).toContain(CTO_CALL_TOOL_NAME);
+    for (const refused of CTO_ALWAYS_REFUSED_TOOL_NAMES) {
+      expect(compactNames, `${refused} must be omitted from compact catalog`).not.toContain(refused);
+    }
+    expect(compactNames).not.toContain("getIosSimulatorStatus");
+
+    // Unloaded extension tools stay directly reachable through `callCtoTool`.
+    const dispatched = await compact[CTO_CALL_TOOL_NAME]!.execute({
+      name: "getIosSimulatorStatus",
+      args: {},
+    } as never) as { success: boolean; result?: unknown };
+    expect(dispatched).toEqual({ success: true, result: { claimed: false } });
+    expect(getIosStatus).toHaveBeenCalledTimes(1);
+
+    // Invalid args return validation details + compact inputSchema instead of crashing.
+    const invalid = await compact[CTO_CALL_TOOL_NAME]!.execute({
+      name: "searchProject",
+      args: {},
+    } as never) as { success: boolean; error?: string; inputSchema?: Record<string, unknown> };
+    expect(invalid.success).toBe(false);
+    expect(invalid.error).toContain("Invalid arguments for searchProject");
+    expect(invalid.inputSchema).toMatchObject({ type: "object" });
+
+    // Refused repo-write tools stay refused even if invoked by name via `callCtoTool`.
+    const refusedCall = await compact[CTO_CALL_TOOL_NAME]!.execute({
+      name: "gitCommit",
+      args: { laneId: "lane-1", message: "nope" },
+    } as never) as { success: boolean; error?: string };
+    expect(refusedCall.success).toBe(false);
+    expect(refusedCall.error).toMatch(/does not write repository/i);
+
+    // Loading packs promotes them into the top-level compact map, honoring maxTools caps.
+    const withDevices = filterCtoCompactAdvertisedTools(tools, ["devices"]);
+    expect(Object.keys(withDevices)).toContain("getIosSimulatorStatus");
+    const capped = filterCtoCompactAdvertisedTools(tools, ["linear", "devices"], { maxTools: 100 });
+    expect(Object.keys(capped).length).toBeLessThanOrEqual(100);
+    expect(Object.keys(capped)).toContain("getIosSimulatorStatus");
+    expect(Object.keys(capped)).not.toContain("listLinearIssues");
   });
 });
 

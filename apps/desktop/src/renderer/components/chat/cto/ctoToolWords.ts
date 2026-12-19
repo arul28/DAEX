@@ -10,18 +10,30 @@ import { toolResultRecord } from "../../../../shared/toolResultRecord";
  * chips) and the CTO page's "Now" line read the same words.
  */
 
+const DAEX_MCP_SINGLE_UNDERSCORE_RE = /^(?:mcp_)?(?:daex|ade)[-_](?:cto|apps)_(.+)$/i;
+const ACP_TOOL_TITLE_SUFFIX_RE = /\s+\((?:(?:daex|ade)[-_](?:cto|apps)(?:\s+MCP(?:\s+Server)?)?|MCP(?:\s+Server)?)\)$/i;
+const MCP_TOOL_TITLE_PREFIX_RE = /^MCP\s+Tool\s+/i;
+
 /**
  * The bare tool name, whatever namespace the provider wrapped it in:
- * `mcp__ade__scheduleWork` (Claude), `ade.scheduleWork` / `ade_cto.scheduleWork`
- * (Codex and the ACP hosts), `ade/scheduleWork`, or plain `scheduleWork`.
+ * `mcp__daex-cto__scheduleWork` (Claude), `mcp_daex-cto_scheduleWork`
+ * (Antigravity / Droid), `daex-cto_scheduleWork` (OpenCode),
+ * `daex-cto:scheduleWork` (Copilot / Cursor), `daex_cto.scheduleWork` (Codex),
+ * `daex-cto/scheduleWork`, ACP title suffixes, or plain `scheduleWork`.
  */
 export function ctoToolBaseName(toolName: string | null | undefined, mcpTool?: string | null): string {
   const fromMcp = mcpTool?.trim();
   if (fromMcp) return fromMcp;
   const raw = (toolName ?? "").trim();
   if (!raw) return "";
-  const parts = raw.split(/__|[./:]/).filter(Boolean);
-  return parts[parts.length - 1] ?? raw;
+  const cleaned = raw
+    .replace(ACP_TOOL_TITLE_SUFFIX_RE, "")
+    .replace(MCP_TOOL_TITLE_PREFIX_RE, "")
+    .trim();
+  const singleUnderscore = DAEX_MCP_SINGLE_UNDERSCORE_RE.exec(cleaned);
+  if (singleUnderscore?.[1]) return singleUnderscore[1];
+  const parts = cleaned.split(/__|[./:]/).filter(Boolean);
+  return parts[parts.length - 1] ?? cleaned;
 }
 
 function entryToolName(entry: ChatWorkLogEntry): string {
@@ -520,8 +532,8 @@ export function ctoChipsForEntries(
  * "Starting a chat on Codex". Null for a tool this does not know; the caller
  * falls back to the generic label.
  */
-export function ctoStepWords(toolName: string, rawArgs: unknown): string | null {
-  const name = ctoToolBaseName(toolName);
+export function ctoStepWords(toolName: string, rawArgs: unknown, mcpTool?: string | null): string | null {
+  const name = ctoToolBaseName(toolName, mcpTool);
   const args = record(rawArgs) ?? {};
   const prNumber = typeof args.prNumber === "number" ? args.prNumber : typeof args.number === "number" ? args.number : null;
   const pr = prNumber != null ? `PR #${prNumber}` : "a PR";
@@ -731,7 +743,7 @@ export function ctoLatestStepWords(entries: readonly ChatWorkLogEntry[]): string
   for (let index = entries.length - 1; index >= 0; index -= 1) {
     const entry = entries[index]!;
     if (entry.status !== "running" || entry.entryKind !== "tool" || !entry.toolName) continue;
-    const words = ctoStepWords(entry.mcp?.tool ?? entry.toolName, entry.args);
+    const words = ctoStepWords(entry.toolName, entry.args, entry.mcp?.tool ?? null);
     if (words) return words;
   }
   return null;
@@ -742,7 +754,7 @@ export function ctoStepList(entries: readonly ChatWorkLogEntry[]): Array<{ id: s
   const steps: Array<{ id: string; words: string; status: ChatWorkLogEntry["status"] }> = [];
   for (const entry of entries) {
     let words: string | null = null;
-    if (entry.entryKind === "tool" && entry.toolName) words = ctoStepWords(entry.mcp?.tool ?? entry.toolName, entry.args);
+    if (entry.entryKind === "tool" && entry.toolName) words = ctoStepWords(entry.toolName, entry.args, entry.mcp?.tool ?? null);
     if (!words && entry.entryKind === "command" && entry.command?.trim()) words = "Running a command";
     if (!words && entry.entryKind === "web_search") words = "Searching the web";
     if (!words) words = entry.label?.trim() || "Working";

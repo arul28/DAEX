@@ -158,6 +158,22 @@ describe("evaluatePermissionPolicy precedence", () => {
     expect(evaluatePermissionPolicy(policy, { toolName, provider: "claude" })).toBe(expected);
   });
 
+  it.each<[string, AgentChatPermissionPolicy, string, "allow" | "deny" | "ask"]>([
+    ["Antigravity/Droid single-underscore daex-cto allow", { fallback: "ask", autoApproveMcpServers: ["daex-cto"] }, "mcp_daex-cto_spawnChat", "allow"],
+    ["Antigravity/Droid single-underscore daex-apps allow", { fallback: "ask", autoApproveMcpServers: ["daex-apps"] }, "mcp_daex-apps_COMPOSIO_SEARCH_TOOLS", "allow"],
+    ["Antigravity/Droid single-underscore generic server deny", { fallback: "ask", autoApproveMcpServers: ["srv"], deniedTools: ["mcp:srv:delete_project"] }, "mcp_srv_delete_project", "deny"],
+    ["Antigravity/Droid single-underscore generic server allow", { fallback: "ask", autoApproveMcpServers: ["srv"] }, "mcp_srv_list_agents", "allow"],
+    ["OpenCode daex-cto_* shape", { fallback: "ask", allowedTools: ["mcp:daex-cto:*"] }, "daex-cto_spawnChat", "allow"],
+    ["Copilot/Cursor daex-cto:* shape", { fallback: "ask", allowedTools: ["mcp:daex-cto:*"] }, "daex-cto:spawnChat", "allow"],
+    ["Grok daex-cto__* shape", { fallback: "ask", deniedTools: ["mcp:daex-cto:spawnChat"] }, "daex-cto__spawnChat", "deny"],
+    ["Codex daex_cto.* shape", { fallback: "ask", autoApproveMcpServers: ["daex-cto"] }, "daex_cto.spawnChat", "allow"],
+    ["allow for daex-cto still does not allow single-underscore ade-cto", { fallback: "ask", autoApproveMcpServers: ["daex-cto"] }, "mcp_ade-cto_spawnChat", "ask"],
+    ["deny for daex-cto still denies single-underscore ade-cto", { fallback: "ask", deniedTools: ["mcp:daex-cto:*"] }, "mcp_ade-cto_spawnChat", "deny"],
+    ["snake_case built-in is not treated as an MCP server", { fallback: "ask", autoApproveMcpServers: ["read"] }, "read_file", "ask"],
+  ])("cross-provider MCP wire shape: %s", (_label, policy, toolName, expected) => {
+    expect(evaluatePermissionPolicy(policy, { toolName, provider: "antigravity" })).toBe(expected);
+  });
+
   it("matches a policy written in either spelling", () => {
     const neutral: AgentChatPermissionPolicy = { fallback: "deny", allowedTools: ["mcp:srv:*"] };
     const claude: AgentChatPermissionPolicy = { fallback: "deny", allowedTools: ["mcp__srv__*"] };

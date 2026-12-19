@@ -126,35 +126,85 @@ export function normalizePermissionPolicy(
   };
 }
 
+const APPS_MCP_SERVER_NAME = "daex-apps";
+
+const DAEX_MCP_SERVER_PREFIXES: ReadonlyArray<{ prefix: string; server: string }> = [
+  { prefix: CTO_MCP_SERVER_NAME, server: CTO_MCP_SERVER_NAME },
+  { prefix: CTO_MCP_SERVER_NAME.replace(/-/g, "_"), server: CTO_MCP_SERVER_NAME },
+  { prefix: APPS_MCP_SERVER_NAME, server: APPS_MCP_SERVER_NAME },
+  { prefix: APPS_MCP_SERVER_NAME.replace(/-/g, "_"), server: APPS_MCP_SERVER_NAME },
+  { prefix: LEGACY_CTO_MCP_SERVER_NAME, server: LEGACY_CTO_MCP_SERVER_NAME },
+  { prefix: LEGACY_CTO_MCP_SERVER_NAME.replace(/-/g, "_"), server: LEGACY_CTO_MCP_SERVER_NAME },
+];
+
+function parseDaexServerPrefixedMcpName(
+  body: string,
+  allowSingleUnderscore: boolean,
+): { server: string; tool: string } | null {
+  const lower = body.toLowerCase();
+  for (const { prefix, server } of DAEX_MCP_SERVER_PREFIXES) {
+    if (!lower.startsWith(prefix)) continue;
+    const after = body.slice(prefix.length);
+    if (after.startsWith("__") && after.length > 2) {
+      return { server, tool: after.slice(2) };
+    }
+    if ((after.startsWith(":") || after.startsWith(".")) && after.length > 1) {
+      return { server, tool: after.slice(1) };
+    }
+    if (allowSingleUnderscore && after.startsWith("_") && after.length > 1) {
+      return { server, tool: after.slice(1) };
+    }
+  }
+  return null;
+}
+
 /**
- * The one parser for a namespaced MCP tool name, in either spelling.
+ * The one parser for a namespaced MCP tool name across provider dialects.
  *
- * Accepts `mcp:<server>:<tool>` and `mcp__<server>__<tool>` and returns their
- * two parts, or null for anything else — a built-in name such as `Bash`, a
- * prefix with no separator, an empty half.
+ * Accepts:
+ * - `mcp:<server>:<tool>` (neutral policy spelling)
+ * - `mcp__<server>__<tool>` (Claude / Pi spelling)
+ * - `mcp_<server>_<tool>` (Antigravity / Droid single-underscore spelling)
+ * - `<daex-server>__<tool>`, `<daex-server>:<tool>`, `<daex-server>_<tool>`,
+ *   and `<daex-server>.<tool>` for DAEX-owned servers (`daex-cto`, `daex-apps`,
+ *   legacy `ade-cto`, plus `_`-folded variants)
+ *
+ * Returns null for anything else — a built-in name such as `Bash` or
+ * `read_file`, a prefix with no separator, or an empty half.
  *
  * The rule that matters is stated here and only here: the server is the segment
  * up to the FIRST separator after the prefix, and everything after it is the
- * tool. A tool name may itself contain `__` while a server name may not, so
- * splitting on the last separator, or on all of them, renames the tool. Four
- * functions used to re-implement this; now they read it.
+ * tool. A tool name may itself contain `__` or `_` while a server name may not
+ * (except known DAEX-owned server prefixes matched first), so splitting on the
+ * last separator, or on all of them, renames the tool.
  */
 export function parseMcpToolName(name: string): { server: string; tool: string } | null {
   const trimmed = name.trim();
   const lower = trimmed.toLowerCase();
-  const form = lower.startsWith("mcp__")
-    ? { prefix: "mcp__".length, separator: "__" }
-    : lower.startsWith("mcp:")
-      ? { prefix: "mcp:".length, separator: ":" }
-      : null;
-  if (!form) return null;
-  const rest = trimmed.slice(form.prefix);
-  const at = rest.indexOf(form.separator);
-  if (at <= 0) return null;
-  const server = rest.slice(0, at);
-  const tool = rest.slice(at + form.separator.length);
-  if (server.length === 0 || tool.length === 0) return null;
-  return { server, tool };
+  if (lower.startsWith("mcp__") || lower.startsWith("mcp:")) {
+    const form = lower.startsWith("mcp__")
+      ? { prefix: "mcp__".length, separator: "__" }
+      : { prefix: "mcp:".length, separator: ":" };
+    const rest = trimmed.slice(form.prefix);
+    const at = rest.indexOf(form.separator);
+    if (at <= 0) return null;
+    const server = rest.slice(0, at);
+    const tool = rest.slice(at + form.separator.length);
+    if (server.length === 0 || tool.length === 0) return null;
+    return { server, tool };
+  }
+  if (lower.startsWith("mcp_")) {
+    const rest = trimmed.slice("mcp_".length);
+    const daexPrefixed = parseDaexServerPrefixedMcpName(rest, true);
+    if (daexPrefixed) return daexPrefixed;
+    const at = rest.indexOf("_");
+    if (at <= 0) return null;
+    const server = rest.slice(0, at);
+    const tool = rest.slice(at + 1);
+    if (server.length === 0 || tool.length === 0) return null;
+    return { server, tool };
+  }
+  return parseDaexServerPrefixedMcpName(trimmed, true);
 }
 
 /**
@@ -267,19 +317,16 @@ export function toolNameMatchesPattern(toolName: string, pattern: string): boole
 }
 
 /**
- * Both spellings of one tool name, so a pattern written either way matches,
- * and both again under each other name `serverAliases` gives its server.
+ * Canonical spellings of one tool name, so a pattern written in any MCP
+ * dialect matches any provider wire spelling, and both again under each other
+ * name `serverAliases` gives its server.
  */
 function toolNameAliases(toolName: string, serverAliases: (server: string) => string[]): string[] {
   const trimmed = toolName.trim();
   const aliases = [trimmed];
-  const neutral = claudeToolNameToNeutral(trimmed);
-  if (neutral !== trimmed) aliases.push(neutral);
-  const claude = neutralToolNameToClaude(trimmed);
-  if (claude !== trimmed && !aliases.includes(claude)) aliases.push(claude);
   const parsed = parseMcpToolName(trimmed);
   if (parsed) {
-    for (const server of serverAliases(parsed.server).slice(1)) {
+    for (const server of serverAliases(parsed.server)) {
       for (const alias of [`mcp:${server}:${parsed.tool}`, `mcp__${server}__${parsed.tool}`]) {
         if (!aliases.includes(alias)) aliases.push(alias);
       }
@@ -401,7 +448,9 @@ export function evaluateMcpToolApprovalPolicy(
   }
   const serverPrefixes = mcpServerNameAliases(trimmedServer).map((name) => `mcp:${name}:`.toLowerCase());
   const couldDeny = (policy.deniedTools ?? []).some((pattern) => {
-    const neutral = claudeToolNameToNeutral(pattern.trim()).toLowerCase();
+    const trimmedPattern = pattern.trim();
+    const parsedPattern = parseMcpToolName(trimmedPattern);
+    const neutral = (parsedPattern ? `mcp:${parsedPattern.server}:${parsedPattern.tool}` : trimmedPattern).toLowerCase();
     return serverPrefixes.some((serverPrefix) => {
       if (neutral.startsWith(serverPrefix)) return true;
       // A wildcard shorter than the server prefix ("*", "mcp:*", "mcp:ver*")

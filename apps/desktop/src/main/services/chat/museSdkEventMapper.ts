@@ -28,8 +28,11 @@ import type {
   TurnRetryScheduledParams,
 } from "@muse-code/sdk/dist/src/msp.js";
 import { BRAND } from "../../../shared/brand";
+import { CTO_MCP_SERVER_NAME, LEGACY_CTO_MCP_SERVER_NAME } from "../../../shared/callerMcpServers";
+import { parseMcpToolName } from "../../../shared/permissionPolicy";
 import { isRecord } from "../shared/utils";
 import { liveContextUsageEvent } from "./liveContextUsageEvent";
+import { DAEX_APPS_MCP_SERVER_NAME } from "./mcpRegistryLaunch";
 import {
   isMuseKnownNotification,
   type MuseNotification,
@@ -227,6 +230,43 @@ function isMuseShellTool(tool: string): boolean {
 
 function isMuseEditTool(tool: string): boolean {
   return EDIT_TOOLS.has(tool);
+}
+
+const MUSE_DAEX_MCP_PREFIXES: ReadonlyArray<{ prefix: string; server: string }> = [
+  { prefix: `mcp_${CTO_MCP_SERVER_NAME}_`, server: CTO_MCP_SERVER_NAME },
+  { prefix: `mcp_${CTO_MCP_SERVER_NAME.replace(/-/g, "_")}_`, server: CTO_MCP_SERVER_NAME },
+  { prefix: `${CTO_MCP_SERVER_NAME}_`, server: CTO_MCP_SERVER_NAME },
+  { prefix: `${CTO_MCP_SERVER_NAME.replace(/-/g, "_")}_`, server: CTO_MCP_SERVER_NAME },
+  { prefix: `${CTO_MCP_SERVER_NAME}:`, server: CTO_MCP_SERVER_NAME },
+  { prefix: `mcp_${LEGACY_CTO_MCP_SERVER_NAME}_`, server: LEGACY_CTO_MCP_SERVER_NAME },
+  { prefix: `mcp_${LEGACY_CTO_MCP_SERVER_NAME.replace(/-/g, "_")}_`, server: LEGACY_CTO_MCP_SERVER_NAME },
+  { prefix: `${LEGACY_CTO_MCP_SERVER_NAME}_`, server: LEGACY_CTO_MCP_SERVER_NAME },
+  { prefix: `${LEGACY_CTO_MCP_SERVER_NAME.replace(/-/g, "_")}_`, server: LEGACY_CTO_MCP_SERVER_NAME },
+  { prefix: `${LEGACY_CTO_MCP_SERVER_NAME}:`, server: LEGACY_CTO_MCP_SERVER_NAME },
+  { prefix: `mcp_${DAEX_APPS_MCP_SERVER_NAME}_`, server: DAEX_APPS_MCP_SERVER_NAME },
+  { prefix: `mcp_${DAEX_APPS_MCP_SERVER_NAME.replace(/-/g, "_")}_`, server: DAEX_APPS_MCP_SERVER_NAME },
+  { prefix: `${DAEX_APPS_MCP_SERVER_NAME}_`, server: DAEX_APPS_MCP_SERVER_NAME },
+  { prefix: `${DAEX_APPS_MCP_SERVER_NAME.replace(/-/g, "_")}_`, server: DAEX_APPS_MCP_SERVER_NAME },
+  { prefix: `${DAEX_APPS_MCP_SERVER_NAME}:`, server: DAEX_APPS_MCP_SERVER_NAME },
+];
+
+/** Parse an MSP MCP tool name into `{ server, tool }`, or null for built-ins. */
+export function parseMuseMcpTool(name: string | null | undefined): { server: string; tool: string } | null {
+  const trimmed = name?.trim();
+  if (!trimmed) return null;
+  const standard = parseMcpToolName(trimmed);
+  if (standard) return standard;
+  const lower = trimmed.toLowerCase();
+  for (const entry of MUSE_DAEX_MCP_PREFIXES) {
+    if (lower.startsWith(entry.prefix) && trimmed.length > entry.prefix.length) {
+      return { server: entry.server, tool: trimmed.slice(entry.prefix.length) };
+    }
+  }
+  const singleUnderscore = /^mcp_([a-z0-9-]+)_(.+)$/iu.exec(trimmed);
+  if (singleUnderscore) {
+    return { server: singleUnderscore[1]!, tool: singleUnderscore[2]! };
+  }
+  return null;
 }
 
 function parseMuseToolArgs(raw: string | undefined): unknown {
@@ -443,10 +483,12 @@ function mapSettledOnlyItem(
       const tool = target ? state.toolByItemId.get(target) : undefined;
       if (target && tool && !isMuseShellTool(tool)) {
         const status = terminalStatus(done.terminalStatus);
+        const mcp = parseMuseMcpTool(tool);
         return [{
           type: "tool_result",
           tool,
           result: done.output,
+          ...(mcp ? { mcp } : {}),
           itemId: target,
           ...turn,
           status: status === "running" ? "completed" : status,
@@ -480,10 +522,12 @@ function mapSettledOnlyItem(
         }];
       }
       const status = terminalStatus(body.status);
+      const mcp = parseMuseMcpTool(tool);
       return [{
         type: "tool_result",
         tool,
         result: body.resultSummary,
+        ...(mcp ? { mcp } : {}),
         itemId: target,
         ...turn,
         status: status === "running" ? "completed" : status,
@@ -535,9 +579,10 @@ function mapItemStarted(item: Item, context: MuseMapContext, state: MuseEventMap
           : WEB_TOOLS.has(tool)
             ? "web_searching" as const
             : "tool_calling" as const;
+      const mcp = parseMuseMcpTool(tool);
       return [
         { type: "activity", activity, detail: item.displayLabel?.active?.trim() || museEditPath(args) || tool, ...(turnId ? { turnId } : {}) },
-        { type: "tool_call", tool, args, itemId, ...(turnId ? { turnId } : {}) },
+        { type: "tool_call", tool, args, ...(mcp ? { mcp } : {}), itemId, ...(turnId ? { turnId } : {}) },
       ];
     }
     case "webSearch":
@@ -670,12 +715,14 @@ export function mapItemCompleted(item: Item, context: MuseMapContext, state: Mus
           status: commandStatus(item.status),
         }];
       }
+      const mcp = parseMuseMcpTool(tool);
       return [
         ...started,
         {
           type: "tool_result",
           tool,
           result: failure,
+          ...(mcp ? { mcp } : {}),
           itemId,
           ...(turnId ? { turnId } : {}),
           status: status === "running" ? "completed" : status,

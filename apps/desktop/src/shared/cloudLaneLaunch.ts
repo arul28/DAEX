@@ -96,6 +96,28 @@ export function withCloudLaneColor(
 const linksOnly = (list: AgentChatFileRef[] | undefined): AgentChatFileRef[] | undefined =>
   list ? list.filter((file) => file.type === "image-url") : list;
 
+/**
+ * Per-uploaded-file intent metadata carried in `appArgs` when a launch carries
+ * folded pasted prompts (`intent: "user_prompt"`), so older account servers
+ * that predate `CloudLaunchAttachment.intent` still preserve prompt expansion
+ * without ever leaking local file paths into `appArgs`.
+ */
+function cloudFileIntentsOf(list: readonly AgentChatFileRef[] | undefined): Array<"user_prompt" | null> | null {
+  if (!list?.length) return null;
+  const intents = list
+    .filter((file) => file.type !== "image-url")
+    .map((file) => (file.type === "file" && file.intent === "user_prompt" ? ("user_prompt" as const) : null));
+  return intents.some((intent) => intent === "user_prompt") ? intents : null;
+}
+
+/** Reads per-file intents persisted by {@link cloudLaunchAppArgs} in `request.launch`. */
+export function readCloudLaunchFileIntents(appArgs: unknown): Array<"user_prompt" | null> {
+  if (!appArgs || typeof appArgs !== "object") return [];
+  const raw = (appArgs as Record<string, unknown>).cloudFileIntents;
+  if (!Array.isArray(raw)) return [];
+  return raw.map((entry) => (entry === "user_prompt" ? "user_prompt" : null));
+}
+
 /** Bytes as the server counts them (UTF-8), not UTF-16 string length. */
 const jsonBytes = (value: unknown): number => new TextEncoder().encode(JSON.stringify(value)).length;
 
@@ -173,12 +195,14 @@ function cutIssueTexts(appArgs: Record<string, unknown>, issues: unknown[]): voi
 export function cloudLaunchAppArgs(launch: Omit<ChatLaunchArgs, "cloud" | "priorStages">): Record<string, unknown> | null {
   const chatFacts = launch.kind === "chat" && Boolean(launch.chat?.create);
   const { prompt: _prompt, ...rest } = launch;
+  const cloudFileIntents = cloudFileIntentsOf(launch.chat?.message.attachments ?? launch.attachments);
   let appArgs: Record<string, unknown> = {
     ...(chatFacts ? rest : launch),
     ...(launch.attachments ? { attachments: linksOnly(launch.attachments) } : {}),
     ...(launch.chat
       ? { chat: { ...launch.chat, message: { ...launch.chat.message, ...(chatFacts ? { text: "" } : {}), attachments: linksOnly(launch.chat.message.attachments) } } }
       : {}),
+    ...(cloudFileIntents ? { cloudFileIntents } : {}),
     laneConfig: cloudLaneConfig(launch.laneConfig),
   };
   if (jsonBytes(appArgs) <= CLOUD_LAUNCH_MAX_ARGS_BYTES) return appArgs;
@@ -218,7 +242,7 @@ export function cloudLaunchAppArgs(launch: Omit<ChatLaunchArgs, "cloud" | "prior
 
   // d. Without the attachments (issues and links). The create fields stay.
   {
-    const { attachments: _attachments, ...lighter } = appArgs;
+    const { attachments: _attachments, cloudFileIntents: _cloudFileIntents, ...lighter } = appArgs;
     const chat = lighter.chat as { message?: Record<string, unknown> } | undefined;
     if (chat?.message) {
       const { contextAttachments: _context, attachments: _links, ...message } = chat.message;

@@ -27,6 +27,15 @@
  * - `read_file` names its file `AbsolutePath` and its range `StartLine` /
  *   `EndLine` (agy's tool schema, 1.5.19), so the row showed only `read_file`.
  *   It becomes `Read` with `file_path` (and `offset` / `limit`), as Grok's does.
+ * - Lazy MCP calls (`call_mcp_tool`, 1.5.26+) are mapped by `agy`'s
+ *   `stepview.KindTitleAndLocations` to `kind: "execute"` and
+ *   `title: "MCP Tool <ToolName>"` with `rawInput: { ServerName, ToolName, Arguments }`.
+ *   That made lazy MCP tools render as shell command rows and trip
+ *   `AcpSupervisionGuard`. Rewrite them to `kind: "other"`, canonical
+ *   `name: "mcp__<ServerName>__<ToolName>"`, and unwrapped `Arguments`.
+ * - Eager DAEX MCP calls use single underscores (`mcp_daex-cto_<tool>`,
+ *   `mcp_daex-apps_<tool>`). Canonicalize them to `mcp__<server>__<tool>` so
+ *   `ctoQuietTurn`, `permissionPolicy`, and `chat-ui` activity labels match.
  */
 
 import fs from "node:fs";
@@ -41,6 +50,8 @@ const WINDOWS_URL_PATH = /^\/([A-Za-z]:[\\/])/;
 const COMMAND_HEADER = /^(?:Created At: [^\n]*\nCompleted At: [^\n]*\n)?Command exited with code -?\d+\.\n\n/;
 const COMMAND_OUTPUT = "Command output:\n";
 const NO_OUTPUT = "No output from the command.";
+const CALL_MCP_TOOL_TITLE = /^MCP Tool(?:\s|$)/;
+const DAEX_SINGLE_UNDERSCORE_MCP_NAME = /^mcp_(daex-cto|daex-apps)_([A-Za-z0-9_.-]+)$/;
 
 function record(value: unknown): Record<string, unknown> | null {
   return value && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : null;
@@ -172,9 +183,100 @@ function withReadInput(update: Extract<AcpSessionUpdate, { sessionUpdate: "tool_
   return { ...renamed, rawInput: { ...input, file_path: filePath, ...range } };
 }
 
+function nonEmptyString(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  return trimmed.length ? trimmed : null;
+}
+
+function readCaseInsensitiveKey(input: Record<string, unknown>, candidates: readonly string[]): unknown {
+  for (const key of candidates) {
+    if (Object.prototype.hasOwnProperty.call(input, key)) return input[key];
+  }
+  const lowered = new Map<string, unknown>();
+  for (const [key, value] of Object.entries(input)) lowered.set(key.toLowerCase(), value);
+  for (const key of candidates) {
+    const match = lowered.get(key.toLowerCase());
+    if (match !== undefined) return match;
+  }
+  return undefined;
+}
+
+function unwrapMcpToolArguments(raw: unknown): unknown {
+  if (raw === undefined || raw === null) return {};
+  if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    if (!trimmed) return {};
+    try {
+      const parsed: unknown = JSON.parse(trimmed);
+      return parsed !== null && typeof parsed === "object" ? parsed : { arguments: parsed };
+    } catch {
+      return { arguments: trimmed };
+    }
+  }
+  return raw;
+}
+
+/**
+ * Normalizes Antigravity's lazy `call_mcp_tool` and single-underscore eager
+ * DAEX MCP tool calls (`mcp_daex-cto_*`, `mcp_daex-apps_*`) before command
+ * detection, supervision checks, or event translation run.
+ */
+function withMcpToolNormalization(
+  update: Extract<AcpSessionUpdate, { sessionUpdate: "tool_call" | "tool_call_update" }>,
+): typeof update {
+  const input = record(update.rawInput);
+  const hasCommandInput = Boolean(
+    input && (typeof input.CommandLine === "string" || typeof input.command === "string"),
+  );
+  const isNamedCallMcpTool = update.name === "call_mcp_tool";
+  const isMcpToolTitle = !update.name && !hasCommandInput && CALL_MCP_TOOL_TITLE.test(update.title ?? "");
+
+  if (isNamedCallMcpTool || isMcpToolTitle) {
+    const serverName = input
+      ? nonEmptyString(readCaseInsensitiveKey(input, ["ServerName", "serverName", "server_name", "server"]))
+      : null;
+    const toolName = input
+      ? nonEmptyString(readCaseInsensitiveKey(input, ["ToolName", "toolName", "tool_name", "name"]))
+      : null;
+
+    if (serverName && toolName) {
+      const rawArgs = readCaseInsensitiveKey(input!, ["Arguments", "arguments", "args"]);
+      return {
+        ...update,
+        kind: "other",
+        name: `mcp__${serverName}__${toolName}`,
+        title: toolName,
+        rawInput: unwrapMcpToolArguments(rawArgs),
+      };
+    }
+
+    // Follow-up `tool_call_update` frame without `rawInput`: still switch
+    // `kind` off `"execute"` so supervision never false-fires and output isn't
+    // stripped as a shell command; drop `"call_mcp_tool"` so we don't clobber
+    // the canonical `mcp__<server>__<tool>` name captured on the opening frame.
+    const next: typeof update = { ...update, kind: "other" };
+    if (isNamedCallMcpTool) delete next.name;
+    return next;
+  }
+
+  const nameMatch = typeof update.name === "string" ? DAEX_SINGLE_UNDERSCORE_MCP_NAME.exec(update.name) : null;
+  if (nameMatch) {
+    return { ...update, name: `mcp__${nameMatch[1]}__${nameMatch[2]}` };
+  }
+  const titleMatch = !update.name && typeof update.title === "string"
+    ? DAEX_SINGLE_UNDERSCORE_MCP_NAME.exec(update.title)
+    : null;
+  if (titleMatch) {
+    return { ...update, name: `mcp__${titleMatch[1]}__${titleMatch[2]}` };
+  }
+
+  return update;
+}
+
 export function normalizeAntigravitySessionUpdate(raw: AcpSessionUpdate): AcpSessionUpdate {
   if (raw.sessionUpdate !== "tool_call" && raw.sessionUpdate !== "tool_call_update") return raw;
-  const update = withReadInput(withCommandInput(raw));
+  const update = withReadInput(withCommandInput(withMcpToolNormalization(raw)));
   if (!update.content?.length) return update;
   const input = record(update.rawInput);
   const writtenContent = update.name === "write_file" && typeof input?.Content === "string" ? input.Content : null;

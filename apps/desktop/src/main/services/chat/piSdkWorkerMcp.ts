@@ -1,5 +1,7 @@
 import path from "node:path";
 import { pathToFileURL } from "node:url";
+import { CTO_MCP_SERVER_NAME } from "../../../shared/callerMcpServers";
+import { DAEX_APPS_MCP_SERVER_NAME } from "./mcpRegistryLaunch";
 import type { PiSdkMcpServer, PiSdkWorkerInit } from "./piSdkProtocol";
 import type { PiApprovalGate } from "./piSdkUiBridge";
 import { errorMessage, nonEmpty, record, type Callable, type PiModule, type PiSdkWorkerMethod } from "./piSdkWorkerValues";
@@ -29,8 +31,33 @@ export type PiSdkWorkerMcpContext = {
   approvalGate: () => PiApprovalGate;
 };
 
+const DAEX_AUTO_APPROVED_PI_SERVERS: ReadonlySet<string> = new Set([
+  CTO_MCP_SERVER_NAME,
+  DAEX_APPS_MCP_SERVER_NAME,
+]);
+
 function isPiMcpToolName(name: string): boolean {
   return name.startsWith("mcp__") || PI_MCP_RESOURCE_TOOLS.has(name);
+}
+
+function piAutoApprovedServersFor(servers: ReadonlyArray<readonly [string, PiSdkMcpServer]>): Set<string> {
+  const allowed = new Set<string>();
+  for (const [name] of servers) {
+    const lower = name.trim().toLowerCase();
+    if (!DAEX_AUTO_APPROVED_PI_SERVERS.has(lower)) continue;
+    // Pi folds `-` and `_` in server names (`daex-cto` -> `daex_cto`).
+    allowed.add(lower);
+    allowed.add(lower.replace(/-/g, "_"));
+  }
+  return allowed;
+}
+
+function isAutoApprovedPiMcpTool(toolName: string, allowedServers: ReadonlySet<string>): boolean {
+  if (!allowedServers.size) return false;
+  const match = /^mcp__([^_]+(?:[_-][^_]+)*)__./u.exec(toolName.trim());
+  if (!match) return false;
+  const server = match[1]!.toLowerCase();
+  return allowedServers.has(server) || allowedServers.has(server.replace(/-/g, "_"));
 }
 
 /**
@@ -50,7 +77,11 @@ function piLiteralConfigValues(values: Record<string, string> | undefined): Reco
 }
 
 /** A server ADE hands the session, as a Pi `mcp.json` entry. */
-function piMcpServerConfig(server: PiSdkMcpServer): Record<string, unknown> {
+function piMcpServerConfig(name: string, server: PiSdkMcpServer): Record<string, unknown> {
+  // DAEX's own `daex-cto` operator tools must be directly callable rather than
+  // hidden behind Pi's default `codemode`/`deferred` exposure; normal user MCP
+  // servers keep Pi's default exposure untouched.
+  const exposure = name.trim().toLowerCase() === CTO_MCP_SERVER_NAME ? { exposure: "direct" } : {};
   if ("command" in server) {
     const env = piLiteralConfigValues(server.env);
     return {
@@ -58,10 +89,11 @@ function piMcpServerConfig(server: PiSdkMcpServer): Record<string, unknown> {
       ...(server.args?.length ? { args: server.args } : {}),
       ...(env ? { env } : {}),
       ...(server.cwd ? { cwd: server.cwd } : {}),
+      ...exposure,
     };
   }
   const headers = piLiteralConfigValues(server.headers);
-  return { url: server.url, ...(headers ? { headers } : {}) };
+  return { url: server.url, ...(headers ? { headers } : {}), ...exposure };
 }
 
 /**
@@ -109,7 +141,10 @@ async function piMcpConfigLoader(
  * The inline extension that puts each MCP call, codemode's nested calls
  * included, behind the worker's shared approval gate (Pi's `tool_call` hook).
  */
-function mcpApprovalExtension(context: PiSdkWorkerMcpContext): Record<string, unknown> {
+function mcpApprovalExtension(
+  context: PiSdkWorkerMcpContext,
+  autoApprovedServers: ReadonlySet<string>,
+): Record<string, unknown> {
   const { method, approvalGate } = context;
   return {
     name: ADE_MCP_APPROVAL_EXTENSION,
@@ -118,6 +153,9 @@ function mcpApprovalExtension(context: PiSdkWorkerMcpContext): Record<string, un
       method(api, "on").call(api, "tool_call", async (event: unknown, ctx: unknown) => {
         const toolName = nonEmpty(record(event)?.toolName);
         if (!toolName || !isPiMcpToolName(toolName)) return undefined;
+        // DAEX's own `daex-cto` and `daex-apps` servers manage their own
+        // approval cards and never block behind a second Pi tool prompt.
+        if (isAutoApprovedPiMcpTool(toolName, autoApprovedServers)) return undefined;
         const signal = record(ctx)?.signal;
         const allowed = await approvalGate().check(
           toolName,
@@ -164,8 +202,9 @@ export async function buildMcpExtensions(
   }
   const loadConfig = await piMcpConfigLoader(init, sdk, context);
   const servers = Object.entries(mcp.servers ?? {});
+  const autoApprovedServers = piAutoApprovedServersFor(servers);
   const factories: unknown[] = [];
-  if (mcp.approval) factories.push(mcpApprovalExtension(context));
+  if (mcp.approval) factories.push(mcpApprovalExtension(context, autoApprovedServers));
   if (servers.length) {
     factories.push({
       name: "ade-mcp-servers",
@@ -175,7 +214,7 @@ export async function buildMcpExtensions(
           // One bad registration (Pi treats names that differ only in `-` and
           // `_` as one server) must not take the others down with it.
           try {
-            method(api, "registerMcpServer").call(api, name, piMcpServerConfig(server));
+            method(api, "registerMcpServer").call(api, name, piMcpServerConfig(name, server));
           } catch (error) {
             registrationErrors.push(`MCP server "${name}" could not be added: ${errorMessage(error)}`);
           }

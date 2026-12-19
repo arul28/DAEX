@@ -58,6 +58,9 @@ export function normalizeGrokSessionUpdate(raw: AcpSessionUpdate): AcpSessionUpd
   let update: ToolUpdate = raw;
   const tool = grokTool(update);
   if (!update.kind && tool.kind) update = { ...update, kind: tool.kind as AcpWireToolKind };
+  if (!update.name?.length && tool.name && tool.name !== "read_file") {
+    update = { ...update, name: tool.name };
+  }
 
   const input = record(update.rawInput);
   if (tool.name === "read_file" || (input && typeof input.target_file === "string")) {

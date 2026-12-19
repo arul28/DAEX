@@ -284,6 +284,85 @@ describe("runCloudBootLaunch: a chat started from the phone", () => {
 
     expect(started[0]!.chat.create).toMatchObject({ provider: "claude", permissionMode: "full-auto" });
   });
+
+  it("saves launch attachments with clean basenames and preserves user_prompt intent (direct and via appArgs fallback)", async () => {
+    const pastedBody = new TextEncoder().encode("full pasted prompt body");
+    const noteBody = new TextEncoder().encode("plain file body");
+    const request = {
+      launchId: LAUNCH,
+      kind: "chat",
+      sizeId: "small",
+      project: { origin: "github.com/acme/app" },
+      lane: { id: "lane-cloud-1", name: "Swarm launch", autoName: true },
+      chat: {
+        provider: "antigravity",
+        modelId: "antigravity/gemini-4-neon",
+        permissions: "full-auto",
+        prompt: "/swarm [File #1: pasted-1797702080649.txt] [File #2: notes.txt]",
+        messageId: "msg_0123456789abcdef01234567",
+        attachments: [
+          // Simulates an older server that stripped `intent` from `chat.attachments`,
+          // relying on `request.launch.cloudFileIntents` fallback.
+          { fileId: "f0-2b3c4d5e", name: "pasted-1797702080649.txt", contentType: "text/plain", sizeBytes: pastedBody.byteLength },
+          { fileId: "f1-2b3c4d5e", name: "notes.txt", contentType: "text/plain", sizeBytes: noteBody.byteLength },
+          // Direct `intent: "user_prompt"` preserved by an updated server.
+          { fileId: "f2-2b3c4d5e", name: "pasted-1797702080650.txt", contentType: "text/plain", sizeBytes: pastedBody.byteLength, intent: "user_prompt" as const },
+        ],
+      },
+      launch: {
+        kind: "chat",
+        cloudFileIntents: ["user_prompt", null],
+        chat: { create: {}, message: { text: "" } },
+      },
+    };
+    const started: Array<Record<string, any>> = [];
+    const api = {
+      launchStatus: async () => ({ launchId: LAUNCH, kind: "chat", state: "joined", request, stages: [] }),
+      reportLaunchStages: async () => ({}),
+      readLaunchFile: async (_launchId: string, fileId: string) => (
+        fileId === "f1-2b3c4d5e" ? noteBody.buffer.slice(noteBody.byteOffset, noteBody.byteOffset + noteBody.byteLength) : pastedBody.buffer.slice(pastedBody.byteOffset, pastedBody.byteOffset + pastedBody.byteLength)
+      ),
+    } as unknown as CloudApiClient;
+
+    await runCloudBootLaunch({
+      launchId: LAUNCH,
+      joinCode: null,
+      instanceId: "chatattach123",
+      stateFile: path.join(dir, "cloud-launch.json"),
+      logger,
+      api: () => api,
+      account: {
+        isSignedIn: () => true,
+        startDeviceLogin: async () => { throw new Error("already signed in"); },
+        pollDeviceLogin: async () => { throw new Error("already signed in"); },
+      },
+      approveHeadless: null,
+      setUpProject: async () => ({ projectId: "project-1", rootPath: dir }),
+      launches: async () => ({
+        start: async (args) => {
+          started.push(args as Record<string, any>);
+          return {} as never;
+        },
+        get: async () => null,
+        subscribe: () => () => {},
+      }),
+      sleep: async () => {},
+    } satisfies CloudBootLaunchDeps);
+
+    expect(started).toHaveLength(1);
+    const saved = started[0]!.chat.message.attachments as Array<{ path: string; type: string; intent?: string }>;
+    expect(saved).toHaveLength(3);
+    expect(path.basename(saved[0]!.path)).toBe("pasted-1797702080649.txt");
+    expect(saved[0]!.intent).toBe("user_prompt");
+    expect(fs.readFileSync(saved[0]!.path, "utf8")).toBe("full pasted prompt body");
+
+    expect(path.basename(saved[1]!.path)).toBe("notes.txt");
+    expect(saved[1]!.intent).toBeUndefined();
+    expect(fs.readFileSync(saved[1]!.path, "utf8")).toBe("plain file body");
+
+    expect(path.basename(saved[2]!.path)).toBe("pasted-1797702080650.txt");
+    expect(saved[2]!.intent).toBe("user_prompt");
+  });
 });
 
 /**

@@ -35,7 +35,11 @@ import {
   resolveModelDescriptorForProvider,
   type ModelProviderGroup,
 } from "../../../shared/modelRegistry";
-import { AGENT_CHAT_PERMISSION_MODE_VALUES, providerSupportsLiveRedirect } from "../../../shared/types/chat";
+import {
+  AGENT_CHAT_PERMISSION_MODE_VALUES,
+  CTO_LIVE_REDIRECT_PROVIDERS,
+  providerSupportsLiveRedirect,
+} from "../../../shared/types/chat";
 import { isProviderInstanceProvider } from "../../../shared/types/providerInstances";
 import type { AdeDb } from "../state/kvDb";
 import { nowIso, safeJsonParse, uniqueStrings, writeTextAtomic } from "../shared/utils";
@@ -142,7 +146,7 @@ function scoutDoctrineOpening(scout: CtoScoutIdentity): string[] {
 }
 
 /** Provider groups named in the model-selection knowledge, for the chats the CTO starts. */
-const CTO_MODEL_PROVIDER_GROUPS: ModelProviderGroup[] = ["claude", "codex", "cursor", "droid", "opencode", "copilot"];
+const CTO_MODEL_PROVIDER_GROUPS: ModelProviderGroup[] = ["claude", "codex", "cursor", "droid", "opencode", "copilot", "antigravity"];
 
 function buildCtoModelSelectionKnowledge(): string[] {
   const providerLines = CTO_MODEL_PROVIDER_GROUPS.map((provider) => {
@@ -496,21 +500,36 @@ function normalizeOnboardingState(value: unknown): CtoOnboardingState | undefine
   };
 }
 
+function foldPreferenceProviderFamily(provider: string): string {
+  const family = provider.trim().toLowerCase();
+  if (family === "anthropic" || family.startsWith("claude")) return "claude";
+  if (family === "openai" || family.startsWith("codex")) return "codex";
+  if (family === "github-copilot" || family === "copilot") return "copilot";
+  if (family.startsWith("cursor")) return "cursor";
+  if (family === "xai" || family === "grok") return "grok";
+  if (family === "moonshot" || family === "kimi") return "kimi";
+  if (family === "factory" || family === "droid") return "droid";
+  if (family === "ollama" || family === "lmstudio" || family === "opencode") return "opencode";
+  return family;
+}
+
 /**
  * The chat provider a stored preference would actually launch on. Resolved from
  * the model id where there is one, because a registry family is not a provider:
- * an OpenAI model that is not CLI-wrapped runs under OpenCode. The family fold
- * is only the fallback for preferences written before `modelId` was stored.
+ * an OpenAI model that is not CLI-wrapped runs under OpenCode. For a saved
+ * Custom provider (`presetId`), the preference's `provider` names the harness
+ * itself (which may run a foreign-family model), so it takes precedence over
+ * the model id. The family fold is also the fallback for preferences written
+ * before `modelId` was stored or before a cold-boot catalog finishes loading.
  */
 function resolvePreferredChatProvider(raw: Record<string, unknown>): string {
+  const presetId = typeof raw.presetId === "string" ? raw.presetId.trim() : "";
+  const foldedFamily = typeof raw.provider === "string" ? foldPreferenceProviderFamily(raw.provider) : "";
+  if (presetId && foldedFamily) return foldedFamily;
   const modelId = typeof raw.modelId === "string" ? raw.modelId.trim() : "";
   const descriptor = modelId ? getModelById(modelId) : undefined;
   if (descriptor) return resolveChatProviderForDescriptor(descriptor).provider;
-  const family = typeof raw.provider === "string" ? raw.provider.trim().toLowerCase() : "";
-  if (family === "anthropic" || family.startsWith("claude")) return "claude";
-  if (family === "openai" || family.startsWith("codex")) return "codex";
-  if (family.startsWith("cursor")) return "cursor";
-  return family;
+  return foldedFamily;
 }
 
 /**
@@ -526,9 +545,10 @@ function resolvePreferredChatProvider(raw: Record<string, unknown>): string {
  * `resolveModelDescriptor` is not a catalog lookup: every dynamic provider —
  * OpenCode, Pi, local, Cursor, Droid, ACP — SYNTHESIZES a descriptor from the
  * shape of its id, so a model this build has never listed still resolves and is
- * still kept. Only an id no rule can make sense of clears the pick. A
- * preference written before `modelId` was stored has nothing to check and keeps
- * the family fold above as its only gate — its `model` is a
+ * still kept. Only an id no rule can make sense of clears the pick (unless a
+ * saved Custom provider `presetId` owns the route and its custom model slug).
+ * A preference written before `modelId` was stored has nothing to check and
+ * keeps the family fold above as its only gate — its `model` is a
  * provider-side name, not a registry id, and failing it here would clear picks
  * that work.
  */
@@ -536,9 +556,14 @@ function normalizeModelPreferences(raw: Record<string, unknown>): CtoIdentity["m
   const provider = typeof raw.provider === "string" ? raw.provider.trim() : "";
   const model = typeof raw.model === "string" ? raw.model.trim() : "";
   if (!provider.length || !model.length) return null;
-  if (!providerSupportsLiveRedirect(resolvePreferredChatProvider(raw))) return null;
+  const resolvedProvider = resolvePreferredChatProvider(raw);
+  if (!providerSupportsLiveRedirect(resolvedProvider)) return null;
+  const presetId = typeof raw.presetId === "string" && raw.presetId.trim() ? raw.presetId.trim() : null;
+  const credentialId = !presetId && typeof raw.credentialId === "string" && raw.credentialId.trim()
+    ? raw.credentialId.trim()
+    : null;
   const modelId = typeof raw.modelId === "string" ? raw.modelId.trim() : "";
-  if (modelId.length && !resolveModelDescriptor(modelId)) return null;
+  if (modelId.length && !presetId && !resolveModelDescriptor(modelId)) return null;
   return {
     provider,
     model,
@@ -546,20 +571,22 @@ function normalizeModelPreferences(raw: Record<string, unknown>): CtoIdentity["m
     ...(typeof raw.reasoningEffort === "string" || raw.reasoningEffort == null
       ? { reasoningEffort: (raw.reasoningEffort as string | null | undefined) ?? null }
       : {}),
-    // An account only means something on a multi-account provider.
-    ...(typeof raw.instanceId === "string" && raw.instanceId.trim()
-      && isProviderInstanceProvider(resolvePreferredChatProvider(raw))
+    ...(presetId ? { presetId } : {}),
+    ...(credentialId ? { credentialId } : {}),
+    // An account only means something on a native multi-account provider (not a preset or API key).
+    ...(!presetId && !credentialId && typeof raw.instanceId === "string" && raw.instanceId.trim()
+      && isProviderInstanceProvider(resolvedProvider)
       ? { instanceId: raw.instanceId.trim() }
       : {}),
     // A context window choice only exists on Copilot; the runtime still drops
     // it to the default on a Copilot model with no long tier.
     ...(raw.copilotContextTier === "long_context" || raw.copilotContextTier === "default"
-      ? isCopilotPreferenceProvider(resolvePreferredChatProvider(raw))
+      ? isCopilotPreferenceProvider(resolvedProvider)
         ? { copilotContextTier: raw.copilotContextTier }
         : {}
       : {}),
     // Copilot Auto's profile; only Auto reads it, and only on Copilot.
-    ...(isCopilotPreferenceProvider(resolvePreferredChatProvider(raw)) && normalizeCopilotAutoTier(raw.copilotAutoTier)
+    ...(isCopilotPreferenceProvider(resolvedProvider) && normalizeCopilotAutoTier(raw.copilotAutoTier)
       ? { copilotAutoTier: normalizeCopilotAutoTier(raw.copilotAutoTier)! }
       : {}),
   };
@@ -571,11 +598,11 @@ function isCopilotPreferenceProvider(provider: string): boolean {
 
 /**
  * Apply a `modelPreferences` patch. A patch that keeps the model merges, so a
- * reasoning-only change keeps the stored `modelId`. A patch that names a
- * different provider or model without a `modelId` (the phone's picker sends
- * only those) is a new pick: the old `modelId` would survive a merge and win,
- * because `modelId` is what the runtime launches from. It is replaced, with the
- * id resolved from the registry when the model names one.
+ * reasoning-only change keeps the stored `modelId`, `presetId`, and
+ * `credentialId`. A patch that switches models clears stale `presetId` /
+ * `credentialId` unless the patch itself supplies them, and a patch that names
+ * a different provider or model without a `modelId` (the phone's picker sends
+ * only those) replaces the old `modelId` rather than letting it win.
  */
 function mergeModelPreferencesPatch(
   current: CtoIdentity["modelPreferences"],
@@ -584,45 +611,85 @@ function mergeModelPreferencesPatch(
   const hasModelId = typeof patch.modelId === "string" && patch.modelId.trim().length > 0;
   const providerChanged = typeof patch.provider === "string" && patch.provider.trim() !== (current?.provider ?? "");
   const modelChanged = typeof patch.model === "string" && patch.model.trim() !== (current?.model ?? "");
-  // An account belongs to its provider: a pick on another provider drops it
-  // unless the patch names one.
-  const keepAccount = (next: CtoModelPreferences): CtoModelPreferences => {
-    if (patch.instanceId !== undefined || !current?.instanceId) return next;
-    const sameProvider = resolvePreferredChatProvider(next as unknown as Record<string, unknown>)
-      === resolvePreferredChatProvider(current as unknown as Record<string, unknown>);
-    if (sameProvider) return next;
-    const { instanceId: _staleAccount, ...rest } = next;
-    return rest as CtoModelPreferences;
+  const patchPresetId = typeof patch.presetId === "string" ? patch.presetId.trim() : "";
+  const patchCredentialId = typeof patch.credentialId === "string" ? patch.credentialId.trim() : "";
+  const switchingRouteOrModel = hasModelId || providerChanged || modelChanged
+    || patch.presetId !== undefined || patch.credentialId !== undefined;
+
+  const finalizeRouteFields = (next: CtoModelPreferences): CtoModelPreferences => {
+    const out: CtoModelPreferences = { ...next };
+    // Clear stale custom-provider/credential bindings when switching back to a
+    // native model (or when explicitly cleared with null/"").
+    if (patch.presetId === null || (typeof patch.presetId === "string" && !patchPresetId)) {
+      delete out.presetId;
+    } else if (switchingRouteOrModel && !patchPresetId) {
+      delete out.presetId;
+    } else if (patchPresetId) {
+      out.presetId = patchPresetId;
+    }
+
+    if (out.presetId) {
+      delete out.credentialId;
+      delete out.instanceId;
+    } else if (patch.credentialId === null || (typeof patch.credentialId === "string" && !patchCredentialId)) {
+      delete out.credentialId;
+    } else if (switchingRouteOrModel && !patchCredentialId) {
+      delete out.credentialId;
+    } else if (patchCredentialId) {
+      out.credentialId = patchCredentialId;
+      delete out.instanceId;
+    }
+
+    // An account belongs to its provider: a pick on another provider drops it
+    // unless the patch names one.
+    if (patch.instanceId === undefined && current?.instanceId && out.instanceId) {
+      const sameProvider = resolvePreferredChatProvider(out as unknown as Record<string, unknown>)
+        === resolvePreferredChatProvider(current as unknown as Record<string, unknown>);
+      if (!sameProvider) delete out.instanceId;
+    }
+    return out;
   };
+
   if (hasModelId) {
     // A patch naming only the model id (the CLI, the CTO's own tools) gets its
-    // provider and model from that id, never the previous pick's.
+    // provider and model from that id, never the previous pick's. When a preset
+    // owns the launch, keep the preset's harness provider from `patch.provider`.
     const descriptor = resolveModelDescriptor(patch.modelId!.trim());
-    const derived = descriptor
-      ? { provider: descriptor.family, model: descriptor.shortId ?? descriptor.id.split("/").pop() ?? descriptor.id }
+    const derived = descriptor && !patchPresetId
+      ? {
+          provider: resolveChatProviderForDescriptor(descriptor).provider,
+          model: descriptor.shortId ?? descriptor.id.split("/").pop() ?? descriptor.id,
+        }
       : {};
-    return keepAccount({ ...current, ...derived, ...patch } as CtoModelPreferences);
+    return finalizeRouteFields({ ...current, ...derived, ...patch } as CtoModelPreferences);
   }
   if (!(providerChanged || modelChanged) || !current) {
-    return keepAccount({ ...current, ...patch } as CtoModelPreferences);
+    return finalizeRouteFields({ ...current, ...patch } as CtoModelPreferences);
   }
   const { modelId: _staleModelId, ...rest } = current;
   const next = { ...rest, ...patch } as CtoModelPreferences;
   delete next.modelId;
-  const resolved = resolvePatchModelId(next.provider, next.model);
-  return keepAccount(resolved ? { ...next, modelId: resolved } : next);
+  const resolved = patchPresetId ? null : resolvePatchModelId(next.provider, next.model);
+  return finalizeRouteFields(resolved ? { ...next, modelId: resolved } : next);
 }
 
-const CTO_PREFERENCE_PROVIDER_GROUPS = new Set<string>(["claude", "codex", "muse", "opencode", "cursor", "droid"]);
+const CTO_PREFERENCE_PROVIDER_GROUPS = new Set<string>(CTO_LIVE_REDIRECT_PROVIDERS);
+const DYNAMIC_PREFERENCE_MODEL_PREFIX: Readonly<Record<string, string>> = {
+  copilot: "github-copilot/",
+  antigravity: "antigravity/",
+};
 
 /** The registry id a provider + model pair names, when there is exactly one reading of it. */
 export function resolvePatchModelId(provider: string | undefined, model: string | undefined): string | null {
   const ref = model?.trim();
   if (!ref) return null;
   const family = resolvePreferredChatProvider({ provider: provider ?? "" });
-  const descriptor = CTO_PREFERENCE_PROVIDER_GROUPS.has(family)
+  const dynamicPrefix = DYNAMIC_PREFERENCE_MODEL_PREFIX[family];
+  const descriptor = (CTO_PREFERENCE_PROVIDER_GROUPS.has(family)
     ? resolveModelDescriptorForProvider(ref, family as ModelProviderGroup)
-    : resolveModelDescriptor(ref);
+    : undefined)
+    ?? (dynamicPrefix && !ref.includes("/") ? resolveModelDescriptor(`${dynamicPrefix}${ref}`) : undefined)
+    ?? resolveModelDescriptor(ref);
   if (!descriptor) return null;
   // A model that would launch on another provider is not this pick.
   if (family && resolveChatProviderForDescriptor(descriptor).provider !== family) return null;

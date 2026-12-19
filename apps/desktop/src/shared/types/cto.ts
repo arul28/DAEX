@@ -87,6 +87,16 @@ export type CtoModelPreferences = {
    * the account's plan refuses is not kept (the thread stays on what runs).
    */
   copilotAutoTier?: AgentChatCopilotAutoTier;
+  /**
+   * Saved Custom provider (harness preset) id when the scout/CTO runs through
+   * a preset (`shared/harnessPresets.ts`). Absent for native provider picks.
+   */
+  presetId?: string | null;
+  /**
+   * Stored API key credential id (machine-local) when the scout/CTO runs on
+   * a stored credential instead of the harness's default login.
+   */
+  credentialId?: string | null;
 };
 
 /* ── Look and personality ── */

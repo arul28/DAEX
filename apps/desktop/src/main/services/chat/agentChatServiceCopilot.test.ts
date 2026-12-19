@@ -509,6 +509,89 @@ describe("copilot chat runtime", () => {
     expect(opens().at(-1)).toMatchObject({ contextTier: "long_context" });
   });
 
+  // Copilot SDK rejects any reasoningEffort when opening or switching onto the
+  // "auto" model. Clearing it across create, cross-provider switch, and live
+  // Copilot switch prevents a Codex/reasoning chat's carried effort from
+  // crashing `session.create` or `session.switchModel`.
+  it("clears reasoningEffort on github-copilot/auto across create, cross-provider switch, and live model switch", async () => {
+    try {
+      replaceDynamicCopilotModelDescriptors(copilotSdkModelDescriptors([
+        { id: "auto", name: "Auto" },
+        { id: "gpt-reasoning", name: "GPT Reasoning", supportedReasoningEfforts: ["low", "medium", "high"] },
+      ]));
+      const events: AgentChatEventEnvelope[] = [];
+      const harness = createService({ onEvent: (event: AgentChatEventEnvelope) => events.push(event) });
+      const dones = () => events.filter((envelope) => envelope.event.type === "done");
+
+      // 1. Direct create on Auto drops an explicit reasoningEffort.
+      const directAuto = await harness.service.createSession({
+        laneId: "lane-1",
+        provider: "copilot",
+        model: "auto",
+        modelId: "github-copilot/auto",
+        reasoningEffort: "high",
+      } as never);
+      expect(directAuto.reasoningEffort ?? null).toBeNull();
+
+      // 2. Switching a Codex session (which carries default reasoningEffort "medium")
+      // onto github-copilot/auto clears reasoningEffort before Copilot opens.
+      const codexToAuto = await harness.service.createSession({
+        laneId: "lane-1",
+        provider: "codex",
+        model: "gpt-5.4",
+        modelId: "openai/gpt-5.4",
+        reasoningEffort: "medium",
+      } as never);
+      expect(codexToAuto.reasoningEffort).toBe("medium");
+      const switched = await harness.service.updateSession({
+        sessionId: codexToAuto.id,
+        modelId: "github-copilot/auto",
+      });
+      expect(switched.modelId).toBe("github-copilot/auto");
+      expect(switched.reasoningEffort).toBeNull();
+
+      await harness.service.sendMessage({ sessionId: codexToAuto.id, text: "hello on auto" });
+      await waitFor(() => dones().length === 1);
+      expect(mockState.copilotPooled.openSession.mock.calls.at(-1)?.[0]).toMatchObject({
+        model: undefined,
+        reasoningEffort: null,
+      });
+
+      // 3. A reasoning-capable Copilot model keeps its effort, then live-switching
+      // onto Auto sends null effort and clears the session's stored effort.
+      const reasoningChat = await harness.service.createSession({
+        laneId: "lane-1",
+        provider: "copilot",
+        model: "gpt-reasoning",
+        modelId: "github-copilot/gpt-reasoning",
+        reasoningEffort: "high",
+      } as never);
+      expect(reasoningChat.reasoningEffort).toBe("high");
+      await harness.service.sendMessage({ sessionId: reasoningChat.id, text: "open reasoning" });
+      await waitFor(() => dones().length === 2);
+      expect(mockState.copilotPooled.openSession.mock.calls.at(-1)?.[0]).toMatchObject({
+        model: "gpt-reasoning",
+        reasoningEffort: "high",
+      });
+
+      mockState.copilotPooled.setModel.mockClear();
+      const switchedToAuto = await harness.service.updateSession({
+        sessionId: reasoningChat.id,
+        modelId: "github-copilot/auto",
+      });
+      expect(switchedToAuto.modelId).toBe("github-copilot/auto");
+      expect(switchedToAuto.reasoningEffort).toBeNull();
+      expect(mockState.copilotPooled.setModel).toHaveBeenCalledWith(
+        reasoningChat.id,
+        "auto",
+        null,
+        { contextTier: "default" },
+      );
+    } finally {
+      replaceDynamicCopilotModelDescriptors([]);
+    }
+  });
+
   // An eligible rate limit is held while Copilot offers Auto. When no one says
   // "yes" (the card never showed, or the turn ended first), the held error is
   // still the turn's error: a turn that reads "completed" never arms the

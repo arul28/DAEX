@@ -2,10 +2,12 @@ import fs from "node:fs";
 import path from "node:path";
 import type { AgentChatSession } from "../../../shared/types";
 import { BRAND } from "../../../shared/brand";
+import { CTO_MCP_SERVER_NAME } from "../../../shared/callerMcpServers";
 import { projectAttachmentsDir } from "../../../shared/chatAttachmentStagingFs";
 import { cursorProjectSlug } from "../../../shared/cursorProjectSlug";
 import { isAdeCliCommandWord } from "../../../shared/cliCommandNames";
 import { pathComparisonKey } from "../shared/pathCompare";
+import { DAEX_APPS_MCP_SERVER_NAME } from "./mcpRegistryLaunch";
 import { shellCommandIsReadOnlyOnPlatform } from "./readOnlyShellCommand";
 import { toolSessionApprovalKey } from "./sessionApprovalGrants";
 import type {
@@ -56,6 +58,18 @@ const NETWORK_TOOL_NAMES = new Set(["mcp", "fetch", "web", "web_search", "websea
 
 /** Network tools that only read the web (MCP is not one: its tools may write). */
 const WEB_READ_TOOL_NAMES = new Set(["fetch", "web", "web_search", "websearch", "webfetch", "web_fetch"]);
+
+/**
+ * DAEX-owned MCP servers whose calls manage their own security & approval
+ * boundaries (`daex-cto` is the CTO/Scout operator surface; `daex-apps` is the
+ * Composio apps bridge that raises its own approval cards for mutations).
+ * Matched ONLY against Cursor's hook-envelope `mcp_server_name` (never
+ * model-controlled `toolInput`).
+ */
+const DAEX_OWN_CURSOR_MCP_SERVERS: ReadonlySet<string> = new Set([
+  CTO_MCP_SERVER_NAME,
+  DAEX_APPS_MCP_SERVER_NAME,
+]);
 
 /**
  * SDK public tool names for ADE ask/plan (read-only). Passed as `AgentOptions.tools`
@@ -252,6 +266,41 @@ function extractNestedRecord(record: Record<string, unknown>, keys: string[]): R
   return null;
 }
 
+/**
+ * MCP server name reported by Cursor's `preToolUse` hook envelope
+ * (`mcp_server_name` / `mcpServerName`). Deliberately never reads from
+ * model-controlled `toolInput` so a non-MCP or third-party call cannot spoof a
+ * DAEX-owned server name.
+ */
+export function extractCursorHookMcpServerName(raw: unknown): string | null {
+  const record = asRecord(raw);
+  if (!record) return null;
+  const nestedTool = extractNestedRecord(record, ["tool", "toolCall", "tool_call"]);
+  return readString(record.mcp_server_name)
+    ?? readString(record.mcpServerName)
+    ?? readString(nestedTool?.mcp_server_name)
+    ?? readString(nestedTool?.mcpServerName);
+}
+
+function isCursorMcpToolName(toolName: string): boolean {
+  const lower = toolName.trim().toLowerCase();
+  return lower === "mcp"
+    || lower.startsWith("mcp:")
+    || lower.startsWith("mcp__")
+    || lower.startsWith("mcp_");
+}
+
+function daexOwnCursorMcpServer(
+  request: Pick<CursorSdkHookRequest, "toolName" | "raw">,
+  allowedServers?: ReadonlySet<string>,
+): string | null {
+  if (!isCursorMcpToolName(request.toolName)) return null;
+  const server = extractCursorHookMcpServerName(request.raw)?.toLowerCase() ?? null;
+  if (!server || !DAEX_OWN_CURSOR_MCP_SERVERS.has(server)) return null;
+  if (allowedServers && !allowedServers.has(server)) return null;
+  return server;
+}
+
 export function summarizeCursorHook(raw: unknown, cwd: string): CursorSdkHookRequest {
   const record = asRecord(raw) ?? {};
   const nestedTool = extractNestedRecord(record, ["tool", "toolCall", "tool_call"]);
@@ -281,12 +330,13 @@ export function summarizeCursorHook(raw: unknown, cwd: string): CursorSdkHookReq
     ?? readString(inputRecord?.targetPath)
     ?? readString(inputRecord?.target_path);
   const normalized = normalizeToolName(toolName);
+  const mcpServerName = extractCursorHookMcpServerName(raw);
   const risk =
     SHELL_TOOL_NAMES.has(normalized) ? "shell"
       : WRITE_TOOL_NAMES.has(normalized) ? "write"
       : READ_TOOL_NAMES.has(normalized) ? "read"
       : TASK_TOOL_NAMES.has(normalized) ? "task"
-      : NETWORK_TOOL_NAMES.has(normalized) ? "network"
+      : NETWORK_TOOL_NAMES.has(normalized) || Boolean(mcpServerName) || isCursorMcpToolName(toolName) ? "network"
       : "unknown";
   const title = command
     ? command
@@ -946,7 +996,27 @@ export function evaluateCursorSdkHook(args: {
   userHomeDir?: string | null;
   /** ADE-owned Cursor workspace roots carrying the bundled skills, if any. */
   agentSkillDirs?: readonly string[] | null;
+  /**
+   * DAEX-owned MCP servers (`daex-cto`, `daex-apps`) actually registered on
+   * this session. When supplied, only servers in this set receive the DAEX
+   * exemption so a user-configured server cannot spoof a DAEX server name.
+   */
+  daexOwnedMcpServers?: ReadonlySet<string>;
 }): "allow" | "deny" | "ask" {
+  // DAEX's own `daex-cto` and `daex-apps` MCP tools operate on cross-lane/host
+  // resources (proofs, media, lanes, connected apps) and manage their own
+  // approval cards, so they bypass the lane path guard and Cursor prompts.
+  // Third-party MCP servers keep every path guard, plan-mode denial, and prompt.
+  const daexMcpServer = daexOwnCursorMcpServer(args.request, args.daexOwnedMcpServers);
+  if (daexMcpServer === CTO_MCP_SERVER_NAME) return "allow";
+  if (daexMcpServer === DAEX_APPS_MCP_SERVER_NAME) {
+    if (args.policy.approvalPolicy === "read-only") {
+      args.request.reason = "This chat is read-only (plan/ask). Present the plan before making changes.";
+      return "deny";
+    }
+    return "allow";
+  }
+
   const guardReason = args.policy.hardGuards
     ? pathGuardReason({
       laneRoot: args.laneRoot,

@@ -3,8 +3,11 @@ import type {
   AgentChatMissionFeature,
   AgentChatMissionProgressEntry,
 } from "../../../shared/types";
+import { CTO_MCP_SERVER_NAME, LEGACY_CTO_MCP_SERVER_NAME } from "../../../shared/callerMcpServers";
 import { detectCompactionSignalText } from "../../../shared/contextCompaction";
+import { parseMcpToolName } from "../../../shared/permissionPolicy";
 import { contextPercentage, liveContextUsageEvent } from "./liveContextUsageEvent";
+import { DAEX_APPS_MCP_SERVER_NAME } from "./mcpRegistryLaunch";
 import { droidWebToolSourceRefs, isWebFetchToolName, isWebSearchToolName } from "./chatSourceAdapters";
 import {
   isDroidCompactingState,
@@ -82,6 +85,55 @@ function summarize(value: unknown): string {
   } catch {
     return String(value);
   }
+}
+
+const DROID_SHELL_TOOL_NAMES: ReadonlySet<string> = new Set([
+  "execute",
+  "bash",
+  "shell",
+  "terminal",
+  "run_command",
+  "command",
+  "powershell",
+  "exec_command",
+  "run_shell_command",
+]);
+
+function isDroidShellTool(tool: string): boolean {
+  return DROID_SHELL_TOOL_NAMES.has(tool.trim().toLowerCase());
+}
+
+const DROID_DAEX_MCP_PREFIXES: ReadonlyArray<{ prefix: string; server: string }> = [
+  { prefix: `mcp_${CTO_MCP_SERVER_NAME}_`, server: CTO_MCP_SERVER_NAME },
+  { prefix: `mcp_${CTO_MCP_SERVER_NAME.replace(/-/g, "_")}_`, server: CTO_MCP_SERVER_NAME },
+  { prefix: `mcp_${LEGACY_CTO_MCP_SERVER_NAME}_`, server: LEGACY_CTO_MCP_SERVER_NAME },
+  { prefix: `mcp_${LEGACY_CTO_MCP_SERVER_NAME.replace(/-/g, "_")}_`, server: LEGACY_CTO_MCP_SERVER_NAME },
+  { prefix: `mcp_${DAEX_APPS_MCP_SERVER_NAME}_`, server: DAEX_APPS_MCP_SERVER_NAME },
+  { prefix: `mcp_${DAEX_APPS_MCP_SERVER_NAME.replace(/-/g, "_")}_`, server: DAEX_APPS_MCP_SERVER_NAME },
+];
+
+/**
+ * Droid formats MCP tools with single underscores (`mcp_<server>_<tool>`, e.g.
+ * `mcp_daex-cto_noReply`, `mcp_daex-cto_watchTerminal`). Parse canonical
+ * `mcp__*`/`mcp:*` forms and Droid's `mcp_<server>_<tool>` without guessing on
+ * generic built-in snake_case names such as `search_issues`.
+ */
+export function parseDroidMcpTool(name: string | null | undefined): { server: string; tool: string } | null {
+  const trimmed = name?.trim();
+  if (!trimmed) return null;
+  const standard = parseMcpToolName(trimmed);
+  if (standard) return standard;
+  const lower = trimmed.toLowerCase();
+  for (const entry of DROID_DAEX_MCP_PREFIXES) {
+    if (lower.startsWith(entry.prefix) && trimmed.length > entry.prefix.length) {
+      return { server: entry.server, tool: trimmed.slice(entry.prefix.length) };
+    }
+  }
+  const singleUnderscore = /^mcp_([a-z0-9-]+)_(.+)$/iu.exec(trimmed);
+  if (singleUnderscore) {
+    return { server: singleUnderscore[1]!, tool: singleUnderscore[2]! };
+  }
+  return null;
 }
 
 function extractCommand(args: unknown): string | null {
@@ -397,11 +449,15 @@ export function mapDroidSdkMessageToChatEvents(
       const toolUseId = readString(record.toolUseId) ?? `droid-tool-${Date.now()}`;
       const tool = readString(record.name) ?? readString(record.toolName) ?? "tool";
       const input = record.input ?? record.toolInput;
+      const mcp = parseDroidMcpTool(tool);
       meta.state.toolNamesByUseId.set(toolUseId, tool);
-      if (isWebSearchToolName(tool) || isWebFetchToolName(tool)) {
+      if (!mcp && (isWebSearchToolName(tool) || isWebFetchToolName(tool))) {
         (meta.state.webToolInputsByUseId ??= new Map()).set(toolUseId, input);
       }
-      const command = extractCommand(input);
+      // Only treat real shell tools as command rows; MCP tools such as
+      // `mcp_daex-cto_watchTerminal({ command })` carry a `command` field too
+      // and must stay `tool_call` rows with their `mcp` metadata intact.
+      const command = !mcp && isDroidShellTool(tool) ? extractCommand(input) : null;
       if (command) {
         const cwd = extractCwd(input, meta.cwd);
         (meta.state.runningCommandsByUseId ??= new Map()).set(toolUseId, { command, cwd });
@@ -415,7 +471,14 @@ export function mapDroidSdkMessageToChatEvents(
           status: "running",
         }];
       }
-      const toolCall: AgentChatEvent = { type: "tool_call", tool, args: input ?? {}, itemId: toolUseId, turnId };
+      const toolCall: AgentChatEvent = {
+        type: "tool_call",
+        tool,
+        args: input ?? {},
+        ...(mcp ? { mcp } : {}),
+        itemId: toolUseId,
+        turnId,
+      };
       if (tool === "TodoWrite") {
         // Droid's todo tool feeds the chat task list, as Claude's does. The tool
         // row stays, like Claude's TodoWrite row.
@@ -440,10 +503,12 @@ export function mapDroidSdkMessageToChatEvents(
           status: "running",
         }];
       }
+      const mcp = parseDroidMcpTool(tool);
       return [{
         type: "tool_result",
         tool,
         result: content,
+        ...(mcp ? { mcp } : {}),
         itemId: `${toolUseId}:progress`,
         logicalItemId: toolUseId,
         turnId,
@@ -467,15 +532,17 @@ export function mapDroidSdkMessageToChatEvents(
           status,
         }];
       }
+      const mcp = parseDroidMcpTool(tool);
       const webInput = meta.state.webToolInputsByUseId?.get(toolUseId);
       meta.state.webToolInputsByUseId?.delete(toolUseId);
-      const sources = status === "completed" && (isWebSearchToolName(tool) || isWebFetchToolName(tool))
+      const sources = !mcp && status === "completed" && (isWebSearchToolName(tool) || isWebFetchToolName(tool))
         ? droidWebToolSourceRefs(tool, webInput, record.content)
         : [];
       return [{
         type: "tool_result",
         tool,
         result: record.content,
+        ...(mcp ? { mcp } : {}),
         ...(sources.length ? { sources } : {}),
         itemId: toolUseId,
         turnId,

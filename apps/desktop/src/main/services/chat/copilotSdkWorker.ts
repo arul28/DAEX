@@ -447,6 +447,7 @@ function sessionConfig(config: CopilotSdkSessionConfig, resume = false, autoMode
       ? {
         tools: {
           ...(customRoute ? {} : { imageGeneration: { enabled: config.imageGeneration !== false } }),
+          ...(config.toolSearch ? { search: config.toolSearch } : {}),
           excludedTools: ["change_session_directory"],
         },
       }

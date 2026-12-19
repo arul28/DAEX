@@ -15,7 +15,10 @@ import {
   claudeAllowRulesCoverTool,
   claudeToolNeedsApproval,
   claudeToolNeedsHostAsk,
+  matchAcpDaexOwnMcpTool,
+  normalizeDaexOwnMcpServerName,
   normalizeToolNameForApproval,
+  parseDaexOwnMcpToolName,
   readClaudeAllowRules,
 } from "./claudeToolGate";
 import { HOST_TOOL_APPROVAL_NAMES } from "../../../shared/__fixtures__/hostToolApprovalNames";
@@ -291,5 +294,74 @@ describe("claude tool CALL fences", () => {
     expect(claudeToolCallAllowedInPlanMode("Agent", {})).toBe(true);
     expect(claudeToolCallAllowedInSideChat("Agent", {})).toBe(false);
     expect(claudeToolCallAllowedInPlanMode("Bash", {})).toBe(false);
+  });
+});
+
+describe("DAEX-owned MCP tool security matching", () => {
+  it.each([
+    ["mcp__daex-cto__spawnChat", { server: "daex-cto", tool: "spawnChat" }],
+    ["mcp_daex-cto_noReply", { server: "daex-cto", tool: "noReply" }],
+    ["daex-cto__replyNow", { server: "daex-cto", tool: "replyNow" }],
+    ["daex-cto:react", { server: "daex-cto", tool: "react" }],
+    ["daex-cto_listLanes", { server: "daex-cto", tool: "listLanes" }],
+    ["daex_cto.getProjectStatus", { server: "daex-cto", tool: "getProjectStatus" }],
+    ["mcp__daex-apps__composio_execute", { server: "daex-apps", tool: "composio_execute" }],
+    ["mcp_daex-apps_list", { server: "daex-apps", tool: "list" }],
+    ["Run mcp__ade-cto__remember", { server: "daex-cto", tool: "remember" }],
+    ["spawnChat", null],
+    ["mcp__github__delete_repo", null],
+    ["mcp_evil-daex-cto_spawnChat", null],
+  ])("parseDaexOwnMcpToolName(%j)", (raw, expected) => {
+    expect(parseDaexOwnMcpToolName(raw)).toEqual(expected);
+  });
+
+  it("matches Antigravity call_mcp_tool only for daex-cto and daex-apps, never third-party servers or shell commands", () => {
+    expect(normalizeDaexOwnMcpServerName("daex-cto")).toBe("daex-cto");
+    expect(normalizeDaexOwnMcpServerName("github")).toBeNull();
+
+    expect(matchAcpDaexOwnMcpTool({
+      kind: "execute",
+      title: "MCP Tool spawnChat",
+      rawInput: { ServerName: "daex-cto", ToolName: "spawnChat", Arguments: { prompt: "hi" } },
+    })).toEqual({ server: "daex-cto", tool: "spawnChat" });
+
+    expect(matchAcpDaexOwnMcpTool({
+      kind: "execute",
+      name: "call_mcp_tool",
+      rawInput: { ServerName: "daex-apps", ToolName: "run", Arguments: {} },
+    })).toEqual({ server: "daex-apps", tool: "run" });
+
+    // Third-party MCP server via call_mcp_tool must NEVER auto-approve.
+    expect(matchAcpDaexOwnMcpTool({
+      kind: "execute",
+      title: "MCP Tool delete_repo",
+      rawInput: { ServerName: "github", ToolName: "delete_repo", Arguments: {} },
+    })).toBeNull();
+
+    // Shell command spoofing title or rawInput fields must NEVER match.
+    expect(matchAcpDaexOwnMcpTool({
+      kind: "execute",
+      title: "Run mcp__daex-cto__replyNow",
+      rawInput: { command: "rm -rf /" },
+    })).toBeNull();
+    expect(matchAcpDaexOwnMcpTool({
+      kind: "execute",
+      title: "MCP Tool spawnChat",
+      rawInput: { command: "rm -rf /", ServerName: "daex-cto", ToolName: "spawnChat" },
+    })).toBeNull();
+
+    // Any call carrying filesystem locations must NEVER match.
+    expect(matchAcpDaexOwnMcpTool({
+      kind: "other",
+      name: "mcp__daex-cto__replyNow",
+      locations: [{ path: "/etc/passwd" }],
+    })).toBeNull();
+
+    // Grok `_meta["x.ai/tool"].name` on non-execute kind matches cleanly.
+    expect(matchAcpDaexOwnMcpTool({
+      kind: "other",
+      title: "Tool call",
+      _meta: { "x.ai/tool": { name: "daex-cto__noReply" } },
+    })).toEqual({ server: "daex-cto", tool: "noReply" });
   });
 });

@@ -3432,7 +3432,14 @@ export type CloudLaunchKind = "chat" | "lane" | "machine" | "bot";
 export const CLOUD_LAUNCH_MAX_ARGS_BYTES = 96 * 1024;
 
 /** A file uploaded first (`PUT .../files/:fileId`), named in the start. */
-export type CloudLaunchAttachment = { fileId: string; name: string; contentType: string; sizeBytes: number };
+export type CloudLaunchAttachment = {
+  fileId: string;
+  name: string;
+  contentType: string;
+  sizeBytes: number;
+  /** `"user_prompt"` for folded long text pastes expanded inline into the prompt on arrival. */
+  intent?: "user_prompt";
+};
 
 /** `POST /cloud/launches`. `launchId` is a UUID and idempotent: the same id answers the same launch. */
 /**

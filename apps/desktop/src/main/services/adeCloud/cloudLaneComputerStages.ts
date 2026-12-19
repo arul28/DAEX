@@ -210,9 +210,10 @@ export function createCloudLaneComputerStages(
     const sent = (record.serverFiles ??= {});
     const out: CloudLaunchAttachment[] = [];
     for (const [index, file] of local.entries()) {
+      const intent = file.type === "file" && file.intent === "user_prompt" ? ("user_prompt" as const) : undefined;
       const known = sent[file.path];
       if (known) {
-        out.push(known);
+        out.push(intent && !known.intent ? { ...known, intent } : known);
         continue;
       }
       const readPath = record.localCopies?.[file.path] ?? file.path;
@@ -222,7 +223,13 @@ export function createCloudLaneComputerStages(
         const fileId = `f${index}-${record.snapshot.launchId.slice(0, 8)}`;
         const contentType = contentTypeOf(file, readPath);
         const uploaded = await api.uploadLaunchFile(record.snapshot.launchId, fileId, new Uint8Array(bytes), contentType);
-        const attachment: CloudLaunchAttachment = { fileId, name, contentType, sizeBytes: uploaded.sizeBytes };
+        const attachment: CloudLaunchAttachment = {
+          fileId,
+          name,
+          contentType,
+          sizeBytes: uploaded.sizeBytes,
+          ...(intent ? { intent } : {}),
+        };
         sent[file.path] = attachment;
         persist(record);
         out.push(attachment);

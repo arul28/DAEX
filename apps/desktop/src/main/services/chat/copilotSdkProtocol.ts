@@ -7,6 +7,7 @@ import type {
   PermissionRequestResult,
   SessionMcpOptions,
   ShellAuthenticationResponse,
+  ToolSearchConfig,
 } from "@microsoft/copilot-sdk";
 import type { AgentChatCopilotAutoTier, AgentChatCopilotContextTier } from "../../../shared/types/chat";
 
@@ -41,6 +42,8 @@ export type CopilotSdkSessionConfig = {
   strictMcp?: boolean;
   /** This machine's Copilot image-generation choice (provider machine settings); on when absent. */
   imageGeneration?: boolean;
+  /** Optional override for Copilot's built-in tool-search deferral (`tools.search`). */
+  toolSearch?: ToolSearchConfig;
   permissionMode?: string;
   /** Context use (0–1) at which Copilot starts compacting in the background; its default otherwise. */
   backgroundCompactionThreshold?: number;

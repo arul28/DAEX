@@ -321,10 +321,14 @@ export function daexAppsScope(server: CallerMcpServers[string]) {
 
 export function daexAppsBridgeServer(
   cliCommand?: string | null,
-  scope?: { projectKeys?: readonly string[]; isPersonalChat?: boolean },
+  scope?: { projectKeys?: readonly string[]; isPersonalChat?: boolean; adeHome?: string | null },
 ): CallerMcpServers[string] {
-  const cli = resolveDaexCliCommand(cliCommand);
-  const env: Record<string, string> = {};
+  const spawn = resolveDaexCliSpawn(cliCommand);
+  const env: Record<string, string> = {
+    ...(spawn.extraEnv ?? {}),
+  };
+  const adeHome = scope?.adeHome?.trim() || process.env.ADE_HOME?.trim() || process.env.DAEX_HOME?.trim() || "";
+  if (adeHome) env.ADE_HOME = adeHome;
   if (scope?.projectKeys && scope.projectKeys.length > 0) {
     const joined = scope.projectKeys.filter(Boolean).slice(0, 16).join(",");
     env.DAEX_PROJECT_REPO_KEYS = joined;
@@ -338,8 +342,8 @@ export function daexAppsBridgeServer(
   }
   const server: CallerMcpServers[string] = {
     type: "stdio",
-    command: cli,
-    args: ["apps", "mcp"],
+    command: spawn.command,
+    args: [...spawn.prefixArgs, "apps", "mcp"],
     ...(Object.keys(env).length > 0 ? { env } : {}),
   };
   appsScopes.set(server, {
@@ -399,6 +403,7 @@ export function resolveMcpRegistryForLaunch(args: {
   const bridgeScope = {
     projectKeys: launchScope.projectKeys,
     isPersonalChat: launchScope.isPersonalChat,
+    adeHome: args.adeHome,
   };
   if (!cached?.servers.length) {
     if (!includeDaexApps) return NONE;

@@ -205,6 +205,37 @@ describe("attachmentUploadService", () => {
     expect(fs.existsSync(path.join(tempRoot, ".daex", "evil.sh"))).toBe(false);
   });
 
+  it("preserves pasted-<epoch>.<ext> filenames without overwriting an existing file", async () => {
+    const pastedName = "pasted-1797702080649.txt";
+    const firstTicket = registry.issue({ projectRoot: tempRoot, filename: pastedName });
+    const firstResp = await upload(firstTicket.ticket, "first pasted body");
+    expect(firstResp.status).toBe(200);
+    const first = (await firstResp.json()) as { path: string };
+    expect(path.dirname(first.path)).toBe(path.resolve(attachmentsDir()));
+    expect(path.basename(first.path)).toBe(pastedName);
+    expect(fs.readFileSync(first.path, "utf8")).toBe("first pasted body");
+
+    // A second upload with the exact same pasted filename falls back to a fresh UUID
+    // rather than overwriting the first file.
+    const secondTicket = registry.issue({ projectRoot: tempRoot, filename: pastedName });
+    const secondResp = await upload(secondTicket.ticket, "second pasted body");
+    expect(secondResp.status).toBe(200);
+    const second = (await secondResp.json()) as { path: string };
+    expect(path.dirname(second.path)).toBe(path.resolve(attachmentsDir()));
+    expect(path.basename(second.path)).not.toBe(pastedName);
+    expect(path.extname(second.path)).toBe(".txt");
+    expect(fs.readFileSync(first.path, "utf8")).toBe("first pasted body");
+    expect(fs.readFileSync(second.path, "utf8")).toBe("second pasted body");
+
+    // Traversal-shaped pasted names must never bypass the UUID rule.
+    const traversalTicket = registry.issue({ projectRoot: tempRoot, filename: `../${pastedName}` });
+    const traversalResp = await upload(traversalTicket.ticket, "traversal body");
+    expect(traversalResp.status).toBe(200);
+    const traversal = (await traversalResp.json()) as { path: string };
+    expect(path.dirname(traversal.path)).toBe(path.resolve(attachmentsDir()));
+    expect(path.basename(traversal.path)).not.toBe(pastedName);
+  });
+
   it("refuses to issue a ticket without a project root", () => {
     expect(() => registry.issue({ projectRoot: "   ", filename: "a.png" })).toThrow(
       /project root/i,

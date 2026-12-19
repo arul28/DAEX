@@ -1,8 +1,11 @@
 import type { OpenCodeClient, OpenCodeEvent } from "@opencode/client";
 import type { AgentChatEvent, AgentChatSubagentTranscriptMessage } from "../../../shared/types/chat";
 import { adeFreeModelsRetryDetail } from "../../../shared/adeFreeModels";
+import { CTO_MCP_SERVER_NAME, LEGACY_CTO_MCP_SERVER_NAME } from "../../../shared/callerMcpServers";
+import { parseMcpToolName } from "../../../shared/permissionPolicy";
 import { classifyProviderRetryCause, formatProviderRetryActivityDetail } from "../../../shared/providerRetryPresentation";
 import { openCodeWebToolSourceRefs } from "./chatSourceAdapters";
+import { DAEX_APPS_MCP_SERVER_NAME } from "./mcpRegistryLaunch";
 import {
   isOpenCodeImageGenerationToolName,
   mapOpenCodeImageAttachment,
@@ -171,6 +174,38 @@ function isOpenCodeQuestionTool(name: string | undefined): boolean {
   return name === "question";
 }
 
+const OPENCODE_DAEX_MCP_PREFIXES: ReadonlyArray<{ prefix: string; server: string }> = [
+  { prefix: `${CTO_MCP_SERVER_NAME}_`, server: CTO_MCP_SERVER_NAME },
+  { prefix: `${CTO_MCP_SERVER_NAME.replace(/-/g, "_")}_`, server: CTO_MCP_SERVER_NAME },
+  { prefix: `${CTO_MCP_SERVER_NAME}:`, server: CTO_MCP_SERVER_NAME },
+  { prefix: `${LEGACY_CTO_MCP_SERVER_NAME}_`, server: LEGACY_CTO_MCP_SERVER_NAME },
+  { prefix: `${LEGACY_CTO_MCP_SERVER_NAME.replace(/-/g, "_")}_`, server: LEGACY_CTO_MCP_SERVER_NAME },
+  { prefix: `${LEGACY_CTO_MCP_SERVER_NAME}:`, server: LEGACY_CTO_MCP_SERVER_NAME },
+  { prefix: `${DAEX_APPS_MCP_SERVER_NAME}_`, server: DAEX_APPS_MCP_SERVER_NAME },
+  { prefix: `${DAEX_APPS_MCP_SERVER_NAME.replace(/-/g, "_")}_`, server: DAEX_APPS_MCP_SERVER_NAME },
+  { prefix: `${DAEX_APPS_MCP_SERVER_NAME}:`, server: DAEX_APPS_MCP_SERVER_NAME },
+];
+
+/**
+ * OpenCode 2.5.1 namespaces MCP tools as `<server>_<tool>` (e.g.
+ * `daex-cto_noReply`, `daex-apps_callTool`). Parse canonical `mcp__*`/`mcp:*`
+ * forms and DAEX's own server prefixes without guessing on generic snake_case
+ * built-ins (`read_file`, `web_search`).
+ */
+export function parseOpenCodeMcpTool(name: string | null | undefined): { server: string; tool: string } | null {
+  const trimmed = name?.trim();
+  if (!trimmed) return null;
+  const standard = parseMcpToolName(trimmed);
+  if (standard) return standard;
+  const lower = trimmed.toLowerCase();
+  for (const entry of OPENCODE_DAEX_MCP_PREFIXES) {
+    if (lower.startsWith(entry.prefix) && trimmed.length > entry.prefix.length) {
+      return { server: entry.server, tool: trimmed.slice(entry.prefix.length) };
+    }
+  }
+  return null;
+}
+
 export function createOpenCodeTurnMapper(args: {
   turnId: string;
   deps: OpenCodeMapperDeps;
@@ -211,16 +246,21 @@ export function createOpenCodeTurnMapper(args: {
   const itemKey = (messageId: string, ordinal: number, kind: "text" | "reasoning"): string =>
     `${messageId}:${kind}:${ordinal}`;
 
-  const toolCall = (callId: string): OpenCodeMappedEvent => ({
-    event: {
-      type: "tool_call",
-      tool: toolNames.get(callId) ?? "tool",
-      args: toolInputs.get(callId) ?? {},
-      itemId: callId,
-      logicalItemId: callId,
-      turnId,
-    },
-  });
+  const toolCall = (callId: string): OpenCodeMappedEvent => {
+    const tool = toolNames.get(callId) ?? "tool";
+    const mcp = parseOpenCodeMcpTool(tool);
+    return {
+      event: {
+        type: "tool_call",
+        tool,
+        args: toolInputs.get(callId) ?? {},
+        ...(mcp ? { mcp } : {}),
+        itemId: callId,
+        logicalItemId: callId,
+        turnId,
+      },
+    };
+  };
 
   const onText = (
     kind: "text" | "reasoning",
@@ -332,11 +372,13 @@ export function createOpenCodeTurnMapper(args: {
         // settles on the job's `session.synthetic` notice (`openCodeMediaJobSettled`).
         const mediaJob = openCodeMediaJobStarted({ tool, metadata: data.metadata, toolInput: toolInputs.get(data.id), turnId });
         if (mediaJob) images.push({ event: mediaJob });
+        const mcp = parseOpenCodeMcpTool(tool);
         return [...images, {
           event: {
             type: "tool_result",
             tool,
             result: { output, metadata: data.metadata ?? {} },
+            ...(mcp ? { mcp } : {}),
             ...(sources.length ? { sources } : {}),
             itemId: data.id,
             logicalItemId: data.id,
@@ -358,6 +400,7 @@ export function createOpenCodeTurnMapper(args: {
         // end the turn — the model reads the error and carries on — so a
         // chat-level `error` here drew a turn-failure card over a turn that
         // went on to finish (and over every tool a Stop interrupted).
+        const mcp = parseOpenCodeMcpTool(tool);
         return [
           // A question that failed before its card showed drew no call row.
           ...(question ? [toolCall(data.id)] : []),
@@ -366,6 +409,7 @@ export function createOpenCodeTurnMapper(args: {
               type: "tool_result",
               tool,
               result: { error: message, errorType: data.error?.type ?? null },
+              ...(mcp ? { mcp } : {}),
               itemId: data.id,
               logicalItemId: data.id,
               turnId,
@@ -546,7 +590,8 @@ export function mapOpenCodeMessagesToTranscript(
         push(id, "assistant", { type: "reasoning", text: part.text, itemId: id }, undefined, message.time.created);
       } else if (part.type === "tool") {
         const input = part.state.status === "streaming" ? {} : part.state.input;
-        push(`${part.id}:call`, "assistant", { type: "tool_call", tool: part.name, args: input, itemId: part.id }, undefined, part.time.created);
+        const mcp = parseOpenCodeMcpTool(part.name);
+        push(`${part.id}:call`, "assistant", { type: "tool_call", tool: part.name, args: input, ...(mcp ? { mcp } : {}), itemId: part.id }, undefined, part.time.created);
         if (part.state.status === "completed" || part.state.status === "error") {
           const output = textFromContent(part.state.content ?? []);
           openCodeToolImageEvents({
@@ -562,6 +607,7 @@ export function mapOpenCodeMessagesToTranscript(
             type: "tool_result",
             tool: part.name,
             result: part.state.status === "error" ? { error: part.state.error.message, output } : { output },
+            ...(mcp ? { mcp } : {}),
             itemId: part.id,
             status: historyToolStatus(part.state),
           }, undefined, part.time.completed ?? part.time.created);

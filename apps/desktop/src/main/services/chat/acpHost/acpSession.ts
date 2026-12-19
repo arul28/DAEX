@@ -54,6 +54,7 @@ import { randomUUID } from "node:crypto";
 import type { AgentChatEvent } from "../../../../shared/types";
 import type { Logger } from "../../logging/logger";
 import { getErrorMessage, settleWithin } from "../../shared/utils";
+import { DAEX_CTO_MCP_SERVER_NAME } from "../antigravityCtoTools";
 import { DAEX_APPS_MCP_SERVER_NAME, registryBridgeLaunch, resolveDaexCliSpawn } from "../mcpRegistryLaunch";
 import {
   AcpConnectionClosedError,
@@ -369,6 +370,14 @@ export type AcpDaexHttpMcpLease = {
   headers?: Record<string, string>;
   stdioBridgeCommand: string;
   shim?: () => Promise<ReturnType<typeof registryBridgeLaunch>>;
+  /**
+   * Override whether this lease is listed in dialect `eagerMcpServers` (e.g.
+   * Antigravity `_meta.antigravity.eagerMcpServers`). Defaults to `false` for
+   * `daex-cto` (which uses per-tool `_meta["antigravity/alwaysLoad"]` so its
+   * 155 tools don't overflow `agy`'s 20k-token budget) and `true` for compact
+   * leases such as `daex-apps`.
+   */
+  eager?: boolean;
 };
 
 /**
@@ -524,10 +533,11 @@ async function openAcpSessionOnce(args: OpenAcpSessionArgs, freshReason: string 
     leased.release();
     throw error;
   };
-  const leaseServers = await buildDaexLeaseMcpServers(
+  const rawLeaseServers = await buildDaexLeaseMcpServers(
     args.daexHttpMcpLeases ?? [],
     agentCapabilities.mcpCapabilities?.http === true,
   ).catch(releaseOnBridgeFailure);
+  const leaseServers = filterMcpServers(dialect, rawLeaseServers, agentCapabilities.mcpCapabilities ?? null);
   const leaseNames = new Set(leaseServers.map((server) => server.name));
   const bridgedMcpServers = await bridgeUnsupportedRegistryAcpMcpServers(
     args.mcpServers ?? [],
@@ -865,13 +875,25 @@ async function openAcpSessionOnce(args: OpenAcpSessionArgs, freshReason: string 
   let entrySessionModels: unknown = null;
   const systemPromptAppend = args.systemPromptAppend?.trim() || null;
   const entryMeta = systemPromptAppend && dialect.systemPromptMeta ? dialect.systemPromptMeta(systemPromptAppend) : null;
-  // DAEX's own servers load eagerly: the leases, and `daex-apps` (connected
-  // apps), whose compact tool entries (composioMcpCompact.ts) fit agy's
-  // smallest-first eager budget even beside a large lease like `daex-cto`.
-  const eagerMcpNames = [
-    ...leaseNames,
-    ...effectiveMcpServers.some((server) => server.name === DAEX_APPS_MCP_SERVER_NAME) ? [DAEX_APPS_MCP_SERVER_NAME] : [],
-  ];
+  // Only compact DAEX servers (such as `daex-apps`, compacted to 3 meta tools
+  // in `composioMcpCompact.ts`) go into server-wide `eagerMcpServers`. Large
+  // servers like `daex-cto` (155 tools, ~91 KiB) stay out of `eagerMcpServers`
+  // and instead mark their curated hot core with per-tool
+  // `_meta["antigravity/alwaysLoad"]: true`, keeping the remaining tools on
+  // the same server lazy so `agy`'s 20k-token budget never silently drops tools.
+  const leaseByName = new Map(
+    (args.daexHttpMcpLeases ?? []).map((lease) => [lease.name, lease] as const),
+  );
+  const eagerMcpNameSet = new Set<string>();
+  for (const server of leaseServers) {
+    const lease = leaseByName.get(server.name);
+    const eager = lease?.eager ?? (server.name !== DAEX_CTO_MCP_SERVER_NAME);
+    if (eager) eagerMcpNameSet.add(server.name);
+  }
+  if (effectiveMcpServers.some((server) => server.name === DAEX_APPS_MCP_SERVER_NAME)) {
+    eagerMcpNameSet.add(DAEX_APPS_MCP_SERVER_NAME);
+  }
+  const eagerMcpNames = [...eagerMcpNameSet];
   const eagerMcpMeta = eagerMcpNames.length && dialect.eagerMcpServersMeta
     ? dialect.eagerMcpServersMeta(eagerMcpNames)
     : null;
@@ -920,7 +942,10 @@ async function openAcpSessionOnce(args: OpenAcpSessionArgs, freshReason: string 
       const call = behavior({ sessionId: storedId, cwd: args.cwd, mcpServers: effectiveMcpServers });
       suppressUpdates = entryPlan.suppressReplay;
       try {
-        const response = await connection.request<AcpNewSessionResponse>(call.method, withEntryMeta(call.params));
+        const response = await connection.request<AcpNewSessionResponse>(
+          call.method,
+          withEntryMeta({ ...call.params, ...skillParams }),
+        );
         sessionId = response.sessionId ?? storedId;
         entryResponseMeta = metaRecord(response._meta);
         entrySessionModels = response.models ?? null;

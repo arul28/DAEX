@@ -366,7 +366,8 @@ export function parseAttachments(value: unknown): CloudLaunchAttachment[] | stri
     const sizeBytes = typeof record?.sizeBytes === "number" && Number.isInteger(record.sizeBytes) ? record.sizeBytes : -1;
     if (!fileId || !name || sizeBytes < 0 || sizeBytes > CLOUD_LAUNCH_MAX_FILE_BYTES) return "A file on this launch can't be read.";
     if (out.some((file) => file.fileId === fileId)) return "A file is named twice on this launch.";
-    out.push({ fileId, name, contentType, sizeBytes });
+    const intent = record?.intent === "user_prompt" ? ("user_prompt" as const) : undefined;
+    out.push({ fileId, name, contentType, sizeBytes, ...(intent ? { intent } : {}) });
   }
   return out;
 }
