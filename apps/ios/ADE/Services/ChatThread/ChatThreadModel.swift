@@ -23,6 +23,7 @@ final class ChatThreadModel {
 
   let key: ChatThreadKey
   @ObservationIgnored let engine: ChatThreadEngine
+  @ObservationIgnored let engineInstanceId: UInt64
   @ObservationIgnored weak var registry: ChatThreadRegistry?
   @ObservationIgnored private var pendingFrame: ChatThreadFrame?
   /// `CACurrentMediaTime()` of the last apply, for the idle fast path.
@@ -34,9 +35,15 @@ final class ChatThreadModel {
   /// paging window and answered inputs), so they edit this value in place.
   @ObservationIgnored private(set) var overlays = ChatThreadOverlays()
 
-  init(key: ChatThreadKey, engine: ChatThreadEngine, registry: ChatThreadRegistry?) {
+  init(
+    key: ChatThreadKey,
+    engine: ChatThreadEngine,
+    engineInstanceId: UInt64 = 0,
+    registry: ChatThreadRegistry?
+  ) {
     self.key = key
     self.engine = engine
+    self.engineInstanceId = engineInstanceId
     self.registry = registry
   }
 
@@ -116,7 +123,7 @@ final class ChatThreadModel {
     frame = next
     untrackedFrame = next
     chatThreadSignposter.endInterval("thread.apply", state)
-    registry?.frameApplied(next, key: key)
+    registry?.frameApplied(next, key: key, engineInstanceId: engineInstanceId)
   }
 }
 

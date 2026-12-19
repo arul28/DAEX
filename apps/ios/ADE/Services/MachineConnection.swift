@@ -243,17 +243,17 @@ final class MachineConnection {
   }
 
   /// Stop and close the socket. `clearAttention` lets a user retry a machine
-  /// that needed attention. `flushPendingRoster` persists a pending coalesced
-  /// roster save on ordinary app backgrounding; sign-out leaves it false so
-  /// pending saves are discarded.
-  func stop(reason: String, clearAttention: Bool = false, flushPendingRoster: Bool = false) {
+  /// that needed attention. Ordinary disconnects/backgrounding flush any
+  /// pending coalesced roster save so recent updates survive offline relaunch;
+  /// sign-out and machine removal pass `discardPendingRoster: true`.
+  func stop(reason: String, clearAttention: Bool = false, discardPendingRoster: Bool = false) {
     generation &+= 1
     runTask?.cancel()
     runTask = nil
-    if flushPendingRoster {
-      flushPendingRosterSave()
-    } else {
+    if discardPendingRoster {
       discardPendingRosterSave()
+    } else {
+      flushPendingRosterSave()
     }
     waitingToRetry = false
     closeSocket(reason: reason)

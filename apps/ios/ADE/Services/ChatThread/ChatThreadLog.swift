@@ -360,6 +360,7 @@ extension ChatThreadEngine {
     unsequenced.removeAll()
     unsequencedKeys.removeAll()
     clearOmittedRowNotices()
+    hostTurnActiveHint = nil
     logActiveTurnIds.removeAll(keepingCapacity: false)
     logBootstrapStartOpen = false
     logTurnStateNeedsRecompute = false

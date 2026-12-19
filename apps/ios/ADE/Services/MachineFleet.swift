@@ -527,7 +527,7 @@ final class MachineFleet: ObservableObject {
       listedWhenBackgrounded = Set(machines.filter(\.listsWork).map(\.machineKey))
       focusedListedWhenBackgrounded = syncService?.focusedMachineListsWork ?? true
       for connection in connections.values {
-        connection.stop(reason: "App in background.", flushPendingRoster: true)
+        connection.stop(reason: "App in background.")
       }
       presenceRefreshTask?.cancel()
       presenceRefreshTask = nil
@@ -647,7 +647,7 @@ final class MachineFleet: ObservableObject {
     // stops at its next check and writes nothing into the new account's set.
     keepLiveChoices += 1
     for connection in connections.values {
-      connection.stop(reason: "Signed out.", clearAttention: true)
+      connection.stop(reason: "Signed out.", clearAttention: true, discardPendingRoster: true)
       connection.discardPendingRosterSave()
     }
     connections.removeAll()
@@ -992,7 +992,7 @@ final class MachineFleet: ObservableObject {
 
     // Machines that are no longer paired: close and drop.
     for key in connections.keys where !profileKeys.contains(key) {
-      connections[key]?.stop(reason: "Machine removed.", clearAttention: true)
+      connections[key]?.stop(reason: "Machine removed.", clearAttention: true, discardPendingRoster: true)
       connections.removeValue(forKey: key)
       needsUpdateSince.removeValue(forKey: key)
     }
@@ -1286,12 +1286,13 @@ final class MachineFleet: ObservableObject {
   }
 
   /// Returns the latest projects for Activity input capture, reading directly
-  /// from the live `MachineConnection` when connection-owned so streaming
-  /// previews stay fresh without making preview-only deltas rebuild the fleet.
+  /// from the matching live `MachineConnection` incarnation when connection-owned
+  /// (even when empty after removing the last project) so previews and removals
+  /// stay fresh without making preview-only deltas rebuild the fleet.
   func currentProjectsForActivity(machine: Machine) -> [RemoteRosterProject] {
     if !machine.usesSavedProjects,
        let connection = connections[machine.machineKey],
-       !connection.rosterProjects.isEmpty {
+       connection.incarnation == machine.connectionIncarnation {
       return connection.rosterProjectsIncludingOlderChats
     }
     return machine.projects

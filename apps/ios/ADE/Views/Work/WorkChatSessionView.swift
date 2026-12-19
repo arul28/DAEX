@@ -3938,7 +3938,6 @@ struct WorkChatSessionView: View, Equatable {
     .task(id: compactFirstOfferExpiryKey) {
       guard let offer = compactFirstOfferExpiryKey else { return }
       let expiresAt = offer.endedAt.addingTimeInterval(offer.idleSeconds)
-      guard expiresAt.timeIntervalSinceNow > 0 else { return }
       while !Task.isCancelled {
         let remaining = expiresAt.timeIntervalSinceNow
         if remaining <= 0 {

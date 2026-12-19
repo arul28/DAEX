@@ -6623,13 +6623,15 @@ final class SyncService: ObservableObject {
   private var activeSessionsObservationTask: Task<Void, Never>?
   private var activeSessionsSnapshotSignature = 0
   private enum PendingActiveSessionsRefresh {
-    case rows([TerminalSessionSummary])
+    case prefetchedRows([TerminalSessionSummary])
     case fetchFromDatabase
+    case useCachedRowsIfAvailable
   }
 
   private var activeSessionsRefreshGeneration: UInt64 = 0
   private var activeSessionsRefreshTask: Task<Void, Never>?
   private var activeSessionsReductionInFlight = false
+  private var activeSessionsFetchInFlight = false
   private var pendingActiveSessionsRefresh: PendingActiveSessionsRefresh?
   private var lastWidgetRelevantSignature: Int?
   private var lastWidgetReloadedSnapshotAt: Date?
@@ -24474,9 +24476,16 @@ final class SyncService: ObservableObject {
   private func saveProfileNow(_ profile: HostConnectionProfile?) {
     // A cursor still waiting on its debounce belongs to the machine being
     // left. Write it now, or it would land on the next machine's profile.
-    if pendingRemoteProfileDbVersion != nil,
-       syncStableHostIdentityChanged(previous: activeHostProfile, next: profile) {
-      persistPendingRemoteDbCursorProfile()
+    if syncStableHostIdentityChanged(previous: activeHostProfile, next: profile) {
+      if pendingRemoteProfileDbVersion != nil {
+        persistPendingRemoteDbCursorProfile()
+      }
+      // Flush a pending coalesced roster save under the outgoing host's cache
+      // key before switching to another host; clearing the profile (nil) leaves
+      // cleanup/sign-out on the discard path.
+      if profile != nil {
+        flushPendingRosterSave()
+      }
     }
     let previousHostKey = activeHostStorageKey()
     let previousProfile = activeHostProfile ?? UserDefaults.standard.data(forKey: profileKey).flatMap {
@@ -29161,12 +29170,12 @@ final class SyncService: ObservableObject {
                 rawTextForError: text,
                 task: task
               ) ?? false
-              if !keepGoing { break }
+              if !keepGoing { return }
             case .bufferedOrDroppedChunk:
               // Validated partial chunk proves the link is receiving traffic
               // even while reassembly is incomplete; keep it off dispatch.
               let keepGoing = await self?.noteInboundChunkActivity(task: task) ?? false
-              if !keepGoing { break }
+              if !keepGoing { return }
               continue
             case .ignored:
               continue
@@ -30765,9 +30774,9 @@ final class SyncService: ObservableObject {
     // Pipelined hello answers belong to the socket that carried them.
     acceptedPipelinedHello = nil
     pipelinedHelloReplies.removeAll()
-    rosterPersistTask?.cancel()
-    rosterPersistTask = nil
-    rosterPersistDirty = false
+    // Keep any pending coalesced same-host roster save alive across ordinary
+    // socket teardown so offline relaunch still sees recent updates (account
+    // cleanup and host switches cancel/discard explicitly).
     transportProbeTask?.cancel()
     transportProbeTask = nil
     relayTask?.cancel()
@@ -32985,9 +32994,28 @@ extension SyncService {
     activeSessionsRefreshGeneration &+= 1
     if let rows {
       lastFocusedActivityRows = rows
-      pendingActiveSessionsRefresh = .rows(rows)
+      pendingActiveSessionsRefresh = .prefetchedRows(rows)
     } else {
       pendingActiveSessionsRefresh = .fetchFromDatabase
+    }
+    drainPendingActiveSessionsRefreshIfNeeded()
+  }
+
+  /// Schedule an active-sessions refresh for fleet, visibility, or listing
+  /// changes that do not mutate the local database. If a fresh DB read is
+  /// already in flight, let it finish so it updates `lastFocusedActivityRows`
+  /// and builds inputs with the latest fleet/visibility state in one pass;
+  /// never downgrade a pending `.fetchFromDatabase` or `.prefetchedRows`.
+  private func scheduleActiveSessionsAndSnapshotRefreshFromCachedRows() {
+    if activeSessionsFetchInFlight {
+      return
+    }
+    activeSessionsRefreshGeneration &+= 1
+    switch pendingActiveSessionsRefresh {
+    case .fetchFromDatabase, .prefetchedRows:
+      break
+    case .none, .useCachedRowsIfAvailable:
+      pendingActiveSessionsRefresh = .useCachedRowsIfAvailable
     }
     drainPendingActiveSessionsRefreshIfNeeded()
   }
@@ -33003,6 +33031,7 @@ extension SyncService {
     activeSessionsRefreshTask = Task { @MainActor [weak self] in
       defer {
         if let self {
+          self.activeSessionsFetchInFlight = false
           self.activeSessionsReductionInFlight = false
           self.activeSessionsRefreshTask = nil
           self.drainPendingActiveSessionsRefreshIfNeeded()
@@ -33011,10 +33040,26 @@ extension SyncService {
       guard let self else { return }
       let focusedRows: [TerminalSessionSummary]
       switch request {
-      case .rows(let rows):
+      case .prefetchedRows(let rows):
         focusedRows = rows
+      case .useCachedRowsIfAvailable:
+        if let cached = self.lastFocusedActivityRows {
+          focusedRows = cached
+        } else {
+          self.activeSessionsFetchInFlight = true
+          let fetchedRows = await self.readDatabaseOffMain { $0.fetchSessions() }
+          self.activeSessionsFetchInFlight = false
+          guard !Task.isCancelled,
+                self.activeSessionsRefreshGeneration == generation,
+                self.accountDataGeneration == accountGeneration
+          else { return }
+          self.lastFocusedActivityRows = fetchedRows
+          focusedRows = fetchedRows
+        }
       case .fetchFromDatabase:
+        self.activeSessionsFetchInFlight = true
         let fetchedRows = await self.readDatabaseOffMain { $0.fetchSessions() }
+        self.activeSessionsFetchInFlight = false
         guard !Task.isCancelled,
               self.activeSessionsRefreshGeneration == generation,
               self.accountDataGeneration == accountGeneration
@@ -33495,7 +33540,7 @@ extension SyncService {
     guard chatIds != activityHiddenChatIds || projectKeys != activityHiddenProjectKeys else { return }
     activityHiddenChatIds = chatIds
     activityHiddenProjectKeys = projectKeys
-    scheduleActiveSessionsAndSnapshotRefresh(rows: lastFocusedActivityRows)
+    scheduleActiveSessionsAndSnapshotRefreshFromCachedRows()
   }
 
   /// One project on one computer, as the Hub and Activity name it.
@@ -33527,7 +33572,7 @@ extension SyncService {
       .debounce(for: .milliseconds(250), scheduler: DispatchQueue.main)
       .sink { [weak self] _ in
         guard let self else { return }
-        self.scheduleActiveSessionsAndSnapshotRefresh(rows: self.lastFocusedActivityRows)
+        self.scheduleActiveSessionsAndSnapshotRefreshFromCachedRows()
       }
   }
 
@@ -35076,7 +35121,8 @@ extension SyncService {
         }.value
         guard !Task.isCancelled,
               let data,
-              accountGeneration == self.accountDataGeneration
+              accountGeneration == self.accountDataGeneration,
+              cacheKey == self.rosterCacheKey
         else { break }
         ADESharedContainer.defaults.set(data, forKey: cacheKey)
       }
@@ -37481,7 +37527,7 @@ extension SyncService {
     if lists != focusedMachineListsWork {
       focusedMachineListsWork = lists
       // Activity, the widgets and the Live Activity follow the lists.
-      scheduleActiveSessionsAndSnapshotRefresh(rows: lastFocusedActivityRows)
+      scheduleActiveSessionsAndSnapshotRefreshFromCachedRows()
     }
     focusedListWindowTask?.cancel()
     focusedListWindowTask = nil

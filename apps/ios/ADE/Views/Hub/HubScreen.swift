@@ -1809,6 +1809,7 @@ struct HubFleetMachineTaskToken: Equatable {
   let state: MachineFleet.MachineState
   let connectionIncarnation: UInt64
   let rosterRevision: Int
+  let liveMetaRevision: Int
   let usesSavedProjects: Bool
   let listsWork: Bool
   let isWanted: Bool
@@ -1817,7 +1818,7 @@ struct HubFleetMachineTaskToken: Equatable {
   let hostLiveUpdating: SyncHostLiveUpdating?
   /// Populated ONLY for saved/offline/zero-revision cloud rosters so every
   /// saved chat field (including titles) invalidates Hub cards; nil on live
-  /// connection-owned rosters which rely on `rosterRevision`.
+  /// connection-owned rosters which rely on `(rosterRevision, liveMetaRevision)`.
   let savedProjects: [RemoteRosterProject]?
 
   static func tokens(for machines: [MachineFleet.Machine]) -> [HubFleetMachineTaskToken] {
@@ -1829,6 +1830,7 @@ struct HubFleetMachineTaskToken: Equatable {
         state: machine.state,
         connectionIncarnation: machine.connectionIncarnation,
         rosterRevision: machine.rosterRevision,
+        liveMetaRevision: machine.liveMetaRevision,
         usesSavedProjects: machine.usesSavedProjects,
         listsWork: machine.listsWork,
         isWanted: machine.isWanted,
