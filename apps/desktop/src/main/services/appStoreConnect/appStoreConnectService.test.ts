@@ -1215,11 +1215,15 @@ describe("Apple ID 1-click onboarding & asc project skills", () => {
     expect(await service.getLocalWebSessionStatus()).toBeNull();
     expect(webProbeCalls).toBe(0);
 
-    // Connect adapter stays disconnected before opt-in, then enables local login via user-only card method.
+    // Connect adapter stays disconnected before opt-in and refuses remote save("local_asc") bypasses.
     const adapter = buildIntegrationConnectAdapters({ appStoreConnect: service }).appstore!;
     expect((await adapter.status()).connected).toBe(false);
-    await expect(adapter.save("local_asc", {})).resolves.toEqual({ account: "Local asc login" });
-    expect(service.getStatus().allowLocalAscLogin).toBe(true);
+    await expect(adapter.save("local_asc", {})).rejects.toThrow(/desktop app/i);
+    expect((await adapter.checkSignIn!("local_asc")).connected).toBe(false);
+
+    // Local desktop toggle enables opt-in; self-run checkSignIn and status now report connected + expiry.
+    expect(service.setAllowLocalAscLogin({ enabled: true }).allowLocalAscLogin).toBe(true);
+    expect((await adapter.checkSignIn!("local_asc")).connected).toBe(true);
 
     const afterStatus = await adapter.status();
     expect(afterStatus.connected).toBe(true);

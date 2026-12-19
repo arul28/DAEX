@@ -229,21 +229,40 @@ export function summarizeXcodebuildTestLog(
  * "with 1 test skipped and 0 failures", which the old pattern did not match,
  * so a 1273-test run reported the last per-suite 48.
  */
+function countCompletedXctestCases(segment: string): { executed: number; failed: number; skipped: number } {
+  let passed = 0;
+  let failed = 0;
+  let skipped = 0;
+  for (const match of segment.matchAll(/Test Case '([^']+)' (passed|failed|skipped) \(/g)) {
+    if (match[2] === "passed") passed += 1;
+    else if (match[2] === "failed") failed += 1;
+    else skipped += 1;
+  }
+  if (passed + failed + skipped === 0) {
+    for (const match of segment.matchAll(/Test case '([^']+)' (passed|failed|skipped) on /g)) {
+      if (match[2] === "passed") passed += 1;
+      else if (match[2] === "failed") failed += 1;
+      else skipped += 1;
+    }
+  }
+  return { executed: passed + failed + skipped, failed, skipped };
+}
+
 function xcodebuildTestTotal(output: string): { executed: number; failed: number; skipped: number } | null {
   const lines = [...output.matchAll(
     /Executed (\d+) tests?, with (?:(\d+) tests? skipped and )?(\d+) failures?/g,
   )].map((match) => ({
     index: match.index ?? 0,
+    endIndex: (match.index ?? 0) + match[0].length,
     executed: Number(match[1]),
     skipped: Number(match[2] ?? 0),
     failed: Number(match[3]),
   }));
   // The line printed after each run-wide suite's own "passed/failed at" line,
-  // added up over the run's test bundles (each prints its own). When the run
-  // was interrupted or stalled before `'All tests'`/`'Selected tests'` printed,
-  // count individual completed `Test Case` lines across all classes instead of
-  // taking `Math.max` of per-suite totals (which undercounts multi-class runs
-  // and misses in-progress classes).
+  // added up over the run's test bundles (each prints its own). Any completed
+  // `Test Case` lines after the last finished bundle (including when no bundle
+  // finished at all) are counted individually so interrupted single- or
+  // multi-bundle runs never drop completed tests or double-count finished ones.
   const runIndexes = [...output.matchAll(/Test Suite '(?:All tests|Selected tests)' (?:passed|failed) at/g)].map((match) => match.index ?? 0);
   const runLines = runIndexes
     .map((runIndex, at) => lines.find((entry) => entry.index > runIndex && (at + 1 >= runIndexes.length || entry.index < runIndexes[at + 1]!)))
@@ -264,25 +283,8 @@ function xcodebuildTestTotal(output: string): { executed: number; failed: number
     return Math.max(failedCases.size, reported - repeatedAssertions);
   };
   if (!runLines.length) {
-    let passed = 0;
-    let failed = 0;
-    let skipped = 0;
-    for (const match of output.matchAll(/Test Case '([^']+)' (passed|failed|skipped) \(/g)) {
-      if (match[2] === "passed") passed += 1;
-      else if (match[2] === "failed") failed += 1;
-      else skipped += 1;
-    }
-    if (passed + failed + skipped === 0) {
-      for (const match of output.matchAll(/Test case '([^']+)' (passed|failed|skipped) on /g)) {
-        if (match[2] === "passed") passed += 1;
-        else if (match[2] === "failed") failed += 1;
-        else skipped += 1;
-      }
-    }
-    const completed = passed + failed + skipped;
-    if (completed > 0) {
-      return { executed: completed, failed, skipped };
-    }
+    const tail = countCompletedXctestCases(output);
+    if (tail.executed > 0) return tail;
     if (!lines.length) return null;
     const largest = lines.reduce((best, entry) => (entry.executed > best.executed ? entry : best));
     return { executed: largest.executed, failed: failedIn(output, largest.failed), skipped: largest.skipped };
@@ -293,7 +295,15 @@ function xcodebuildTestTotal(output: string): { executed: number; failed: number
     total.executed += entry.executed;
     total.skipped += entry.skipped;
     total.failed += failedIn(output.slice(from, entry.index), entry.failed);
-    from = entry.index + 1;
+    from = entry.endIndex;
+  }
+  // Include any tests that completed in a subsequent bundle that stalled before
+  // printing its own `'All tests'`/`'Selected tests'` summary line.
+  const trailing = countCompletedXctestCases(output.slice(from));
+  if (trailing.executed > 0) {
+    total.executed += trailing.executed;
+    total.failed += trailing.failed;
+    total.skipped += trailing.skipped;
   }
   return total;
 }
@@ -373,35 +383,32 @@ function xcodebuildTestFailures(output: string): AppleTestFailure[] {
  * test bundles prints several; they add up. The count includes skipped tests,
  * as XCTest's does; failures are the tests that printed `failed after`.
  */
-function swiftTestingTotal(output: string): { executed: number; failed: number; skipped: number } | null {
-  const runs = [...output.matchAll(/Test run with (\d+) tests?(?: in \d+ suites?)? (?:passed|failed) after/gu)];
+function countCompletedSwiftTests(segment: string): { executed: number; failed: number; skipped: number } {
   let passedCount = 0;
   let failedCount = 0;
   let skippedCount = 0;
-  const failed = new Set<string>();
-  const skipped = new Set<string>();
-  for (const _match of output.matchAll(/Test (?!run with)(?!Case ')(?!case ')(.+?) passed after [\d.]+ seconds?/gu)) passedCount += 1;
-  for (const match of output.matchAll(/Test (?!run with)(?!Case ')(?!case ')(.+?) failed after [\d.]+ seconds?/gu)) {
-    failedCount += 1;
-    failed.add(match[1]!);
-  }
-  for (const match of output.matchAll(/Test (?!run with)(?!Case ')(?!case ')(.+?) skipped(?:[:.]|$)/gmu)) {
-    skippedCount += 1;
-    skipped.add(match[1]!);
-  }
+  for (const _match of segment.matchAll(/Test (?!run with\b)(?!Suite\b)(?!Case ')(?!case ')(.+?) passed after [\d.]+ seconds?/gu)) passedCount += 1;
+  for (const _match of segment.matchAll(/Test (?!run with\b)(?!Suite\b)(?!Case ')(?!case ')(.+?) failed after [\d.]+ seconds?/gu)) failedCount += 1;
+  for (const _match of segment.matchAll(/Test (?!run with\b)(?!Suite\b)(?!Case ')(?!case ')(.+?) skipped(?:[:.]|$)/gmu)) skippedCount += 1;
+  return { executed: passedCount + failedCount + skippedCount, failed: failedCount, skipped: skippedCount };
+}
+
+function swiftTestingTotal(output: string): { executed: number; failed: number; skipped: number } | null {
+  const runs = [...output.matchAll(/Test run with (\d+) tests?(?: in \d+ suites?)? (?:passed|failed) after/gu)];
   if (!runs.length) {
-    const completed = passedCount + failedCount + skippedCount;
-    if (completed === 0) return null;
-    return {
-      executed: completed,
-      failed: failedCount,
-      skipped: skippedCount,
-    };
+    const tail = countCompletedSwiftTests(output);
+    return tail.executed > 0 ? tail : null;
   }
+  const lastRun = runs[runs.length - 1]!;
+  const finishedEnd = (lastRun.index ?? 0) + lastRun[0].length;
+  const finishedSlice = output.slice(0, finishedEnd);
+  const failed = new Set([...finishedSlice.matchAll(/Test (?!run with\b)(?!Suite\b)(?!Case ')(?!case ')(.+?) failed after [\d.]+ seconds?/gu)].map((match) => match[1]!));
+  const skipped = new Set([...finishedSlice.matchAll(/Test (?!run with\b)(?!Suite\b)(?!Case ')(?!case ')(.+?) skipped(?:[:.]|$)/gmu)].map((match) => match[1]!));
+  const trailing = countCompletedSwiftTests(output.slice(finishedEnd));
   return {
-    executed: runs.reduce((sum, match) => sum + Number(match[1]), 0),
-    failed: failed.size,
-    skipped: skipped.size,
+    executed: runs.reduce((sum, match) => sum + Number(match[1]), 0) + trailing.executed,
+    failed: failed.size + trailing.failed,
+    skipped: skipped.size + trailing.skipped,
   };
 }
 

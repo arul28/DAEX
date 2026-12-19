@@ -89,6 +89,18 @@ remote sync so Apple ID passwords never travel over a relay):
   interprocess lock, content hashes, atomic renames, a 3-line DAEX preamble, and
   `info/exclude` entries so user-created and user-modified folders are never
   overwritten.
+- **Local `asc` login opt-in (default OFF, user-only, this-desktop-only):**
+  Stored per-computer in the encrypted device credential store under
+  `APP_STORE_CONNECT_LOCAL_LOGIN_DEVICE_KEY` (never synced to the vault). When
+  OFF (default), every `daex asc` run keeps `ASC_BYPASS_KEYCHAIN=1` and an
+  ephemeral `ASC_CONFIG_PATH`. Only the person directly on that desktop
+  (`ADE_ACTION_USER_ONLY` + `ADE_ACTION_THIS_DESKTOP_ONLY`) can toggle it ON in
+  Settings › Integrations › App Store Connect or the local in-chat connect card.
+  When ON, `daex asc` (including `daex asc web …` without a DAEX `.p8` key, or
+  explicit `--profile`) reuses the computer's local `asc` profiles, OS Keychain,
+  and Apple web sessions, and `getLocalWebSessionStatus` (`asc web auth status
+  --output json` under `ASC_READ_ONLY=1`, 30 s cache) surfaces web-session
+  expiry in Settings and `daex integrations status appstore`.
 
 ## The App Store Connect home
 
@@ -121,15 +133,18 @@ it is sent):
 
 - **Brain domain `app_store_connect`** (`appStoreConnectService.ts`):
   `getStatus`, `connect`, `verify`, `disconnect`, `setWhere`, `setDefaultTeam`,
-  `removeTeam`, `setProjectTeam`, plus desktop-local `appleIdStart`,
+  `removeTeam`, `setProjectTeam`, plus desktop-local `setAllowLocalAscLogin`,
+  `getLocalWebSessionStatus`, `appleIdStart`,
   `appleIdStatus`, `appleIdSubmitCode`, `appleIdSelectTeam`,
   `appleIdConfirmCreate`, `appleIdCancel`, `appleIdWarmSession`, and the home's
-  reads `listApps`, `appStatus`, `activity`. All writes and Apple ID actions are
-  user-only; `connect`, `appleIdStart`, and `appleIdSubmitCode` are
+  reads `listApps`, `appStatus`, `activity`. All writes, `setAllowLocalAscLogin`,
+  and Apple ID actions are user-only (`setAllowLocalAscLogin` and `appleId*` are
+  also this-desktop-only); `connect`, `appleIdStart`, and `appleIdSubmitCode` are
   secret-bearing; `IPC.appStoreConnectCall` redacts `args`.
-- **In-chat connect card**: leads with 1-click **Sign in with Apple ID** plus a
-  clean **Use .p8 key** tab with always-visible field labels and an **Open
-  guided setup** button in the banner.
+- **In-chat connect card**: leads with 1-click **Sign in with Apple ID**, a
+  clean **Use .p8 key** tab with always-visible field labels, an **Open guided
+  setup** button in the banner, and (strictly on the local desktop) the
+  default-OFF **Use this Mac's/computer's local `asc` login** opt-in switch.
 - **Settings › Integrations › Connect apps**: App Store Connect is pinned in
   **Popular** next to GitHub and Linear, and listed under **Apple apps**
   alongside Messages, Contacts, and other Apple apps.

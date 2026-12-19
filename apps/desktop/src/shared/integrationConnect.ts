@@ -74,8 +74,10 @@ export type ConnectMethod = {
    *   from any computer.
    * - `apple_id` runs 1-click Apple ID sign-in strictly on this local computer's
    *   brain, mints a team API key, verifies it, and saves it to the vault.
+   * - `local_asc` opts this local computer into reusing its local `asc` login,
+   *   Keychain, and Apple web session via the user-only, this-desktop-only IPC action.
    */
-  signIn?: "browser" | "device" | "apple_id";
+  signIn?: "browser" | "device" | "apple_id" | "local_asc";
 };
 
 /** Whether the card runs this method itself and answers with the method alone. */
@@ -189,6 +191,7 @@ const PROVIDERS: Record<ConnectProviderId, ConnectProviderSpec> = {
         label: "Use local asc login",
         hint: "Opt in on this computer so daex asc can use your local asc login, Keychain, and Apple web session (off by default).",
         fields: [],
+        signIn: "local_asc",
       },
     ],
   },

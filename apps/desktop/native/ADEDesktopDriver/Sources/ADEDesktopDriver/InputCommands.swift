@@ -242,7 +242,8 @@ extension DriverRuntime {
                 key: key,
                 modifiers: modifiers,
                 appBelongsToLane: appBelongsToLane,
-                hasMultipleTabs: hasMultipleTabs
+                hasMultipleTabs: hasMultipleTabs,
+                isOpenSavePanel: isOpenSavePanelTarget
             ) {
             case .refuseQuit:
                 let appName = laneWindows.first?.appName ?? "this app"
@@ -322,6 +323,19 @@ extension DriverRuntime {
                         for panelWindow in laneWindows {
                             guard let axWin = windows.axWindow(for: panelWindow),
                                   let pressed = accessibility.pressDialogButton(in: axWin, pid: pid, key: key) else { continue }
+                            return ["resolvedIndex": resolvedIndex, "pressedButton": .string(pressed), "openSavePanel": .bool(true)]
+                        }
+                    }
+                }
+                if isOpenSavePanelTarget,
+                   LaneShortcut.hasCommandModifier(modifiers),
+                   key.lowercased() == "w" {
+                    for panelWindow in laneWindows {
+                        guard let axWin = windows.axWindow(for: panelWindow) else { continue }
+                        if accessibility.closeWindow(axWin) {
+                            return ["resolvedIndex": resolvedIndex, "openSavePanel": .bool(true)]
+                        }
+                        if let pressed = accessibility.pressDialogButton(in: axWin, pid: pid, key: "escape") {
                             return ["resolvedIndex": resolvedIndex, "pressedButton": .string(pressed), "openSavePanel": .bool(true)]
                         }
                     }

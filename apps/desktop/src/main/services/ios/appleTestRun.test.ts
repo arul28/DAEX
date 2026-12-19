@@ -149,8 +149,30 @@ describe("apple test pass/fail verdict", () => {
     expect(formatted).toContain("4 run, 1 failed, 1 skipped");
     expect(formatted).toContain("Last active test (did not finish): AppTests/BillingTests/testStoreKitPurchase");
 
-    // Swift Testing interrupted mid-test also counts completed cases and identifies the stalled test.
+    // Multi-bundle interrupted run counts both the finished bundle AND completed cases from the stalled bundle.
+    const multiBundleStalledLog = [
+      "Test Suite 'All tests' passed at 2026-12-19 10:00:00.000.",
+      "     Executed 10 tests, with 0 failures (0 unexpected) in 0.100 seconds",
+      "Test Suite 'All tests' started at 2026-12-19 10:00:01.000.",
+      "Test Case '-[UITests.PaywallTests testShowsOffer]' started.",
+      "Test Case '-[UITests.PaywallTests testShowsOffer]' passed (0.050 seconds).",
+      "Test Case '-[UITests.PaywallTests testRestore]' started.",
+      "Test Case '-[UITests.PaywallTests testRestore]' failed (0.040 seconds).",
+      "Test Case '-[UITests.PaywallTests testStoreKitHang]' started.",
+    ].join("\n");
+    const multiBundle = summarizeXcodebuildTestLog(multiBundleStalledLog, { timedOut: true, timeoutMs: 30 * 60_000 });
+    expect(multiBundle.testsExecuted).toBe(12);
+    expect(multiBundle.testsFailed).toBe(1);
+    expect(multiBundle.lastActiveTest).toBe("UITests/PaywallTests/testStoreKitHang");
+
+    // Swift Testing interrupted mid-test also counts completed cases and identifies the stalled test,
+    // including after an earlier finished Swift Testing process.
     const stalledSwiftTestingLog = [
+      "◇ Test run started.",
+      '◇ Test "earlier" started.',
+      '✔ Test "earlier" passed after 0.005 seconds.',
+      "✔ Test run with 1 test in 1 suite passed after 0.006 seconds.",
+      "◇ Test run started.",
       '◇ Test "loads products" started.',
       '✔ Test "loads products" passed after 0.010 seconds.',
       '◇ Test "restores receipt" started.',
@@ -158,11 +180,11 @@ describe("apple test pass/fail verdict", () => {
       '◇ Test "awaits StoreKit dialog" started.',
     ].join("\n");
     const swiftSummary = summarizeXcodebuildTestLog(stalledSwiftTestingLog, { timedOut: true, timeoutMs: 10 * 60_000 });
-    expect(swiftSummary.testsExecuted).toBe(2);
+    expect(swiftSummary.testsExecuted).toBe(3);
     expect(swiftSummary.testsFailed).toBe(1);
     expect(swiftSummary.lastActiveTest).toBe("awaits StoreKit dialog");
 
-    // Completed runs report null lastActiveTest.
-    expect(parseLastActiveTest(`${stalledSwiftTestingLog}\n✔ Test "awaits StoreKit dialog" passed after 0.050 seconds.\n`)).toBeNull();
+    // Completed runs (including `◇ Test run started.` headers) report null lastActiveTest.
+    expect(parseLastActiveTest(`${stalledSwiftTestingLog}\n✔ Test "awaits StoreKit dialog" passed after 0.050 seconds.\n✔ Test run with 3 tests in 1 suite passed after 0.090 seconds.\n`)).toBeNull();
   });
 });

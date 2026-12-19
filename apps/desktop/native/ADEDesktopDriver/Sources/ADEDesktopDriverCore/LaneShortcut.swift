@@ -36,14 +36,15 @@ public enum LaneShortcut {
         key: String,
         modifiers: [String],
         appBelongsToLane: Bool,
-        hasMultipleTabs: Bool = false
+        hasMultipleTabs: Bool = false,
+        isOpenSavePanel: Bool = false
     ) -> Plan {
         let names = Set(modifiers.map { $0.lowercased() })
         let commandOnly = !names.isDisjoint(with: ["cmd", "command", "meta"])
             && names.isDisjoint(with: ["shift", "option", "alt", "control", "ctrl"])
         guard commandOnly, key.count == 1 else { return .keys }
         switch key.uppercased() {
-        case "W": return hasMultipleTabs ? .closeActiveTab : .closeLaneWindow
+        case "W": return isOpenSavePanel ? .keys : (hasMultipleTabs ? .closeActiveTab : .closeLaneWindow)
         case "Q": return appBelongsToLane ? .quitLaneApp : .refuseQuit
         default: return .keys
         }

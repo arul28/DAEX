@@ -275,13 +275,21 @@ function appStoreConnectAdapter(services: IntegrationConnectServices): Integrati
         blocked: status.offHere ? APP_STORE_CONNECT_OFF_HERE : null,
       };
     },
-    async checkSignIn() {
+    async checkSignIn(method) {
       const status = asc.getStatus();
-      const connected = status.connected || (status.allowLocalAscLogin === true && !status.offHere);
+      const connected = method === "local_asc"
+        ? status.allowLocalAscLogin === true && !status.offHere
+        : status.connected || (status.allowLocalAscLogin === true && !status.offHere);
       return {
         connected,
         account: account(status),
-        detail: connected ? null : status.offHere ? APP_STORE_CONNECT_OFF_HERE : "No key saved yet.",
+        detail: connected
+          ? null
+          : status.offHere
+            ? APP_STORE_CONNECT_OFF_HERE
+            : method === "local_asc"
+              ? "Local asc login is not enabled on this computer."
+              : "No key saved yet.",
       };
     },
     // Fetch asc while the person picks the file, so their Connect is one
@@ -292,14 +300,10 @@ function appStoreConnectAdapter(services: IntegrationConnectServices): Integrati
       // was open: a key saved from here would still not be usable here.
       if (asc.getStatus().offHere) throw new Error(APP_STORE_CONNECT_OFF_HERE);
       if (method === "local_asc") {
-        if (!asc.setAllowLocalAscLogin) {
-          throw new Error("Local asc login opt-in is not available on this computer.");
-        }
-        const status = asc.setAllowLocalAscLogin({ enabled: true });
-        if (!status.allowLocalAscLogin) {
-          throw new Error("Could not enable local asc login on this computer. Try again in Settings › Integrations › App Store Connect.");
-        }
-        return { account: account(status) ?? "Local asc login" };
+        // Security invariant: enabling local `asc` login is strictly
+        // this-desktop-only (`app_store_connect.setAllowLocalAscLogin`) and
+        // cannot be mutated via remote `respondToInput` card answers.
+        throw new Error("Local asc login can only be enabled directly on this computer's desktop app.");
       }
       const status = await asc.connect({
         keyId: values[CONNECT_FIELD_IDS.ascKeyId] ?? "",

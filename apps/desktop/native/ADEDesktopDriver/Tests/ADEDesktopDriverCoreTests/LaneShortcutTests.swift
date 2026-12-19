@@ -12,6 +12,10 @@ final class LaneShortcutTests: XCTestCase {
 
     func testCommandWClosesTheLaneWindowItself() {
         XCTAssertEqual(LaneShortcut.plan(key: "w", modifiers: ["cmd"], appBelongsToLane: false), .closeLaneWindow)
+        // Out-of-process Open/Save panel windows are not lane-launched, so ⌘W
+        // must route to the panel rather than being refused as a claimed user window.
+        XCTAssertEqual(LaneShortcut.plan(key: "w", modifiers: ["cmd"], appBelongsToLane: false, isOpenSavePanel: true), .keys)
+        XCTAssertEqual(LaneShortcut.plan(key: "q", modifiers: ["cmd"], appBelongsToLane: false, isOpenSavePanel: true), .refuseQuit)
     }
 
     func testCommandWOnMultiTabWindowNeverClosesWholeWindow() {
