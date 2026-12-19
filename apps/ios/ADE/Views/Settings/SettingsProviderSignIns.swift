@@ -403,7 +403,7 @@ struct ProviderCloudProviderPage: View {
     }
     .tint(SettingsProviderBrand.of(provider).accent)
     .confirmationDialog(
-      confirming.map { "Use \($0.name) on \(Brand.cloudName)?" } ?? "",
+      confirming.map { "Use \(streamerMode ? "this sign-in" : $0.name) on \(Brand.cloudName)?" } ?? "",
       isPresented: Binding(get: { confirming != nil }, set: { if !$0 { confirming = nil } }),
       titleVisibility: .visible,
       presenting: confirming

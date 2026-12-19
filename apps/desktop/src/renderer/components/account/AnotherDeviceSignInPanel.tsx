@@ -1,3 +1,4 @@
+import { useStreamerMode } from "../../lib/streamerMode";
 import type { CSSProperties } from "react";
 import { CircleNotch } from "@phosphor-icons/react";
 import { useCopyToClipboard } from "../../hooks/useCopyToClipboard";
@@ -20,6 +21,7 @@ export function AnotherDeviceSignInPanel({
   prompt: AccountDeviceLoginPrompt;
   onCancel: () => void;
 }) {
+  const streamerMode = useStreamerMode();
   const link = prompt.verificationUriComplete ?? prompt.verificationUri;
   const { copy, copied } = useCopyToClipboard({
     // Through the main process: `navigator.clipboard` is not reliable here.
@@ -59,14 +61,18 @@ export function AnotherDeviceSignInPanel({
       }}
     >
       <AdeQrCodeTile value={link} title="Sign-in link for another device" size={156} style={{ lineHeight: 0 }} />
-      <div style={{ fontSize: 14, fontWeight: 650 }}>Scan with your phone</div>
+      <div style={{ fontSize: 14, fontWeight: 650 }}>
+        {streamerMode ? "Copy the sign-in link to another device" : "Scan with your phone"}
+      </div>
       <div style={quiet}>
         Sign in there and this computer signs in too. Your password is never typed on this computer.
       </div>
-      <div style={quiet}>
-        Or open <span style={{ fontFamily: MONO_FONT }}>{prompt.verificationUri.replace(/^https?:\/\//, "")}</span>{" "}
-        on another device and enter this code:
-      </div>
+      {streamerMode ? <div style={quiet}>Streamer mode hides the QR image and code.</div> : (
+        <div style={quiet}>
+          Or open <span style={{ fontFamily: MONO_FONT }}>{prompt.verificationUri.replace(/^https?:\/\//, "")}</span>{" "}
+          on another device and enter this code:
+        </div>
+      )}
       <div
         data-streamer-private=""
         data-testid="another-device-sign-in-code"

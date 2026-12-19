@@ -266,7 +266,7 @@ final class LaneShareSheetModel {
       already = shares.contains { $0.isLive && $0.receiverGithubLogin?.lowercased() == github.login.lowercased() }
     }
     if already {
-      formError = "\(receiver.label) already has access."
+      formError = "\(StreamerMode.participant(receiver.label)) already has access."
       return
     }
     let rights = newRights.forHost(cliTyping)
@@ -294,7 +294,7 @@ final class LaneShareSheetModel {
         result = try await sync.createLaneShare(target, receiverGithub: github, rights: rights, confirmHighRisk: confirmed)
       }
       ADEHaptics.success()
-      let who = receiver.label
+      let who = StreamerMode.participant(receiver.label)
       let activated = result.directory?.grant?.state == "active"
       let headline = activated ? "\(who) added" : (result.directory?.refreshed == true ? "Invite resent" : "Invited \(who)")
       let detail = activated ? "" : [
@@ -529,7 +529,7 @@ final class LaneShareSheetModel {
           kind: .info,
           detail: "Directory sync pending. Stop sharing again to finish."
         )
-        : ADEToastMessage(text: "Stopped sharing with \(entry.guestLabel(fallback: "guest"))", kind: .success)
+        : ADEToastMessage(text: "Stopped sharing with \(StreamerMode.participant(entry.guestLabel(fallback: "guest")))", kind: .success)
       await load(sync: sync)
       return recorded
     } catch {

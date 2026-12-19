@@ -55,21 +55,24 @@ function timeLeftOf(expiresAt: number | null | undefined, now: number): string |
   return minutes === 1 ? "You have 1 minute." : `You have ${minutes} minutes.`;
 }
 
-export function cloudSignInStepWords(signIn: CloudSignInStepFacts, now: number): CloudSignInStepWords {
+export function cloudSignInStepWords(signIn: CloudSignInStepFacts, now: number, hideDeviceCode = false): CloudSignInStepWords {
+  // The banner can repeat a device code separately from the copy button.
+  const codeHidden = hideDeviceCode && Boolean(signIn.userCode);
   const pastes = signIn.needsPastedCode === true && Boolean(signIn.jobId);
   const instruction = signIn.userCode
-    ? `Open the page and type this code: ${signIn.userCode}`
+    ? codeHidden ? "Streamer mode hides the sign-in code." : `Open the page and type this code: ${signIn.userCode}`
     : pastes
       ? signIn.provider === "claude"
         ? "Open sign-in, then paste the code it shows here. It needs a Claude subscription."
         : "Open sign-in, then paste the code it shows here."
       : null;
-  const reason = signIn.reason?.trim() || null;
+  const rawReason = signIn.reason?.trim() || null;
+  const reason = codeHidden && signIn.userCode ? rawReason?.replaceAll(signIn.userCode, "••••••") ?? null : rawReason;
   return {
     title: `Sign in to ${signIn.label} to start the chat`,
     instruction,
     reason,
-    detail: reason && signIn.userCode ? `${reason} The new code: ${signIn.userCode}` : [reason, instruction].filter(Boolean).join(" ") || null,
+    detail: reason && signIn.userCode && !codeHidden ? `${reason} The new code: ${signIn.userCode}` : [reason, instruction].filter(Boolean).join(" ") || null,
     timeLeft: timeLeftOf(signIn.expiresAt, now),
     charge: signIn.charge?.sentence?.trim() || null,
     freeModelButton: signIn.freeModel ? `Start with ${signIn.freeModel.label} instead` : null,

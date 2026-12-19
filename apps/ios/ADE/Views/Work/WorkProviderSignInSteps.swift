@@ -407,7 +407,8 @@ struct ProviderSignInSheet: View {
           .font(.system(size: 22))
           .foregroundStyle(ADEColor.success)
         VStack(alignment: .leading, spacing: 2) {
-          Text(streamerMode ? "Signed in" : signedInAs.map { "Signed in as \($0)" } ?? (readDone ? "Signed in" : "Signed in. Reading the account…"))
+          let visibleAccount = streamerMode ? nil : signedInAs
+          Text(visibleAccount.map { "Signed in as \($0)" } ?? (readDone ? "Signed in" : "Signed in. Reading the account…"))
             .font(.system(size: 15, weight: .semibold))
             .foregroundStyle(ADEColor.textPrimary)
           Text("on \(machineName)")

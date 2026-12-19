@@ -290,6 +290,9 @@ external links infer an owner, never a cold-launch restore.
 **Settings → Appearance → Screen sharing → Streamer mode** hides account details,
 provider emails, pairing and sign-in codes, and the identifying part of common
 home folder paths on this phone. The switch is local and defaults to off.
+Stop sharing your screen and turn off Streamer mode before approving a
+sign-in or granting access when you need to verify a hidden code or address.
+A long press on a masked folder or code offers to copy the original value.
 Check message content, files and other apps separately. See
 [Streamer mode](../onboarding-and-settings/README.md#streamer-mode) for
 the desktop and web coverage.

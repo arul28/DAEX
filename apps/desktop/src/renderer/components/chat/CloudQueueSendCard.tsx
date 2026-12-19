@@ -3,7 +3,8 @@ import type { CloudLaunchRecord } from "../../../shared/accountCloudLaunches";
 import { captureError } from "../../../shared/sentry/capture";
 import { openExternalUrl } from "../../lib/openExternal";
 import { Banner } from "../ui/notice";
-import { CloudSignInCodeField } from "./launch/CloudSignInCodeField";
+import { CloudSignInCodeField, CopyHiddenCloudCode } from "./launch/CloudSignInCodeField";
+import { useStreamerMode } from "../../lib/streamerMode";
 import { cloudSignInStepWords } from "../../../shared/cloudSignInStep";
 import { BRAND } from "../../../shared/brand";
 
@@ -72,6 +73,7 @@ export function CloudQueueSendCard({
   /** Puts a message that wasn't sent back in the box. */
   onRestore: (text: string) => void;
 }) {
+  const streamerMode = useStreamerMode();
   const [record, setRecord] = useState<CloudLaunchRecord | null>(null);
   const launchId = send.wake === "launching" ? send.launchId : null;
   const seqRef = useRef(0);
@@ -129,7 +131,7 @@ export function CloudQueueSendCard({
   const signIn = record?.state === "waiting_for_sign_in" ? record.signIn ?? null : null;
   const approval = record?.state === "needs_approval" ? record.approval : null;
   // The step's words, as on a launch card (no free-model move: this chat keeps its provider). Worked out on each render.
-  const words = signIn ? cloudSignInStepWords(signIn, Date.now()) : null;
+  const words = signIn ? cloudSignInStepWords(signIn, Date.now(), streamerMode) : null;
   const signInLine = words ? [signIn?.kind === "api_key" || signIn?.kind === "desktop" ? null : words.instruction, words.timeLeft, words.charge].filter(Boolean).join(" ") : "";
   const actions = [
     ...(failed ? [{ label: "Put back", onClick: () => { onRestore(send.text); onDone(); } }] : []),
@@ -153,7 +155,9 @@ export function CloudQueueSendCard({
         report: failed ? false : undefined,
         actions,
         extra: signIn?.userCode
-          ? <span data-streamer-private="" className="ade-signin-code" aria-label="Sign-in code">{signIn.userCode}</span>
+          ? streamerMode
+            ? <CopyHiddenCloudCode code={signIn.userCode} />
+            : <span className="ade-signin-code" aria-label="Sign-in code">{signIn.userCode}</span>
           : signIn?.jobId && (signIn.needsPastedCode || signIn.kind === "url_paste")
             ? <CloudSignInCodeField key={`${signIn.jobId}:${signIn.url ?? ""}`} jobId={signIn.jobId} instanceId={record?.instanceId ?? null} className="text-[12px]" onSent={read} />
             : undefined,

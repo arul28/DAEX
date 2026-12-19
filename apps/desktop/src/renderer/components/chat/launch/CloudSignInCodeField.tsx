@@ -1,6 +1,17 @@
 import { useState } from "react";
+import { useCopyToClipboard } from "../../../hooks/useCopyToClipboard";
 import { extractError } from "../../../lib/format";
 import { Banner } from "../../ui/notice";
+
+/** Give a hidden device code a copy target without putting its value into a notice. */
+export function CopyHiddenCloudCode({ code }: { code: string }) {
+  const { copy, copied } = useCopyToClipboard();
+  return (
+    <button type="button" className="kit-btn" data-size="sm" onClick={() => void copy(code)}>
+      {copied ? "Copied" : "Copy code"}
+    </button>
+  );
+}
 
 /**
  * The code from a provider's sign-in page (Claude's `url_paste`: the page

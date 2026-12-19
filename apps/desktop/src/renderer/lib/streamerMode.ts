@@ -1,22 +1,40 @@
 import { useSyncExternalStore } from "react";
+import { captureProblem } from "../../shared/sentry/capture";
 
 // A recording belongs to this desktop or browser. Never sync its switch to
 // another computer, a remote project, or the account's shared appearance.
 const KEY = "ade:streamer-mode";
 const listeners = new Set<() => void>();
 let memoryOnly: boolean | undefined;
+let storageProblemReported = false;
+
+function reportStorageProblem() {
+  if (storageProblemReported) return;
+  storageProblemReported = true;
+  captureProblem("Streamer mode could not access local preferences", { fingerprint: ["streamer-mode", "storage"] });
+}
+
+function storedMode(): boolean | undefined {
+  try { return window.localStorage.getItem(KEY) === "1"; } catch { return undefined; }
+}
 
 function enabled() {
-  if (memoryOnly !== undefined) return memoryOnly;
-  try { return window.localStorage.getItem(KEY) === "1"; } catch { return false; }
+  return memoryOnly ?? storedMode() ?? false;
 }
 
 function onStorage(event: StorageEvent) {
-  if (event.key === KEY || event.key === null) listeners.forEach((notify) => notify());
+  if (event.key !== KEY && event.key !== null) return;
+  if (storedMode() === undefined) return;
+  if (event.storageArea && event.storageArea !== window.localStorage) return;
+  memoryOnly = undefined;
+  listeners.forEach((notify) => notify());
 }
 
 function subscribe(notify: () => void) {
-  if (!listeners.size) window.addEventListener("storage", onStorage);
+  if (!listeners.size) {
+    window.addEventListener("storage", onStorage);
+    if (storedMode() === undefined) reportStorageProblem();
+  }
   listeners.add(notify);
   return () => {
     listeners.delete(notify);
@@ -28,6 +46,10 @@ export function useStreamerMode() {
   return useSyncExternalStore(subscribe, enabled, () => false);
 }
 
+export function useStreamerModeWindowOnly() {
+  return useSyncExternalStore(subscribe, () => memoryOnly !== undefined || storedMode() === undefined, () => false);
+}
+
 export function setStreamerMode(value: boolean) {
   try {
     if (value) window.localStorage.setItem(KEY, "1");
@@ -35,6 +57,7 @@ export function setStreamerMode(value: boolean) {
     memoryOnly = undefined;
   } catch {
     memoryOnly = value;
+    reportStorageProblem();
   }
   listeners.forEach((notify) => notify());
 }

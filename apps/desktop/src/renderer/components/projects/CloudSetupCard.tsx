@@ -7,6 +7,7 @@ import { extractError } from "../../lib/format";
 import { openExternalUrl } from "../../lib/openExternal";
 import { CloudSignInCodeField } from "../chat/launch/CloudSignInCodeField";
 import { CloudSignInWayOuts } from "../chat/launch/CloudSignInStep";
+import { useStreamerMode } from "../../lib/streamerMode";
 import { cloudSignInStepWords } from "../../../shared/cloudSignInStep";
 import {
   accountCloudLaunchHideable,
@@ -131,7 +132,7 @@ function SignInDetail({ signIn, instanceId, launchId }: { signIn: CloudLaunchSig
   const [error, setError] = useState<string | null>(null);
   const [saved, setSaved] = useState(false);
   // The step's words (`cloudSignInStepWords`), worked out again on each render; no timer of its own.
-  const words = cloudSignInStepWords(signIn, Date.now());
+  const words = cloudSignInStepWords(signIn, Date.now(), useStreamerMode());
   const wayOuts = (
     <CloudSignInWayOuts signIn={signIn} words={words} launchId={launchId} className="text-[12px]" onChanged={refreshAccountCloudLaunches} />
   );
@@ -140,7 +141,7 @@ function SignInDetail({ signIn, instanceId, launchId }: { signIn: CloudLaunchSig
     return (
       <div className="mt-1 flex flex-col gap-2">
         <p className="m-0 text-[12px]" style={{ color: "var(--kit-text-2)" }}>
-          {signIn.reason ? `${signIn.reason} ` : null}Sign in from {BRAND.NAME} Desktop or choose another model.
+          {words.reason ? `${words.reason} ` : null}Sign in from {BRAND.NAME} Desktop or choose another model.
         </p>
         {wayOuts}
       </div>
@@ -185,8 +186,8 @@ function SignInDetail({ signIn, instanceId, launchId }: { signIn: CloudLaunchSig
           </button>
         </div>
       ) : null}
-      {signIn.reason && signIn.kind === "api_key" ? (
-        <p className="m-0 text-[12px]" style={{ color: "var(--kit-text-2)" }}>{signIn.reason}</p>
+      {words.reason && signIn.kind === "api_key" ? (
+        <p className="m-0 text-[12px]" style={{ color: "var(--kit-text-2)" }}>{words.reason}</p>
       ) : null}
       {signIn.url ? (
         <div>

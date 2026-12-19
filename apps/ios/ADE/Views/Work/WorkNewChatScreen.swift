@@ -2042,10 +2042,10 @@ struct WorkNewChatScreen: View {
             Button {
               selectedLaunchAccountId = nil
             } label: {
-              launchOptionPill(systemImage: "person.crop.circle", title: account.displayName(masked: streamerMode))
+              launchOptionPill(systemImage: "person.crop.circle", title: account.displayName(masked: streamerMode, in: launchAccountState.accounts))
             }
             .buttonStyle(.plain)
-            .accessibilityLabel("Account: \(account.displayName(masked: streamerMode))")
+            .accessibilityLabel("Account: \(account.displayName(masked: streamerMode, in: launchAccountState.accounts))")
             .accessibilityHint("Removes the pick; the machine's default account is used.")
             .accessibilityIdentifier("Work.NewChat.Account")
           }
@@ -2108,7 +2108,7 @@ struct WorkNewChatScreen: View {
         } label: {
           Label {
             Text("Account")
-            Text(selectedLaunchAccount?.displayName ?? "Machine default")
+            Text(selectedLaunchAccount?.displayName(masked: streamerMode, in: launchAccountState.accounts) ?? "Machine default")
           } icon: {
             Image(systemName: "person.crop.circle")
           }
@@ -2147,7 +2147,7 @@ struct WorkNewChatScreen: View {
   /// An email reads as its name with the domain beneath it, so a long
   /// address no longer wraps mid-word in a narrow menu.
   private func launchAccountMenuRow(_ account: ProviderAccount, checked: Bool) -> some View {
-    let (title, domain) = streamerMode ? (StreamerMode.hidden, nil) : account.menuNameParts
+    let (title, domain) = streamerMode ? (account.anonymousName(in: launchAccountState.accounts), nil) : account.menuNameParts
     var details = [domain].compactMap { $0 }
     if account.isDefault { details.append("machine default") }
     return launchMenuRow(

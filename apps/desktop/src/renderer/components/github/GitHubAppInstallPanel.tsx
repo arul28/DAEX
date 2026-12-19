@@ -439,10 +439,10 @@ export function GitHubAppInstallPanel({
   const account = useAccountFlow
     ? accountFlowAxis(
       resolvedAccount.state === "checking" ? "missing" : resolvedAccount.state,
-      resolvedAccount.accountAppSummary?.githubLogin ?? accountAppUi.status?.githubLogin ?? null,
+      streamerMode ? null : resolvedAccount.accountAppSummary?.githubLogin ?? accountAppUi.status?.githubLogin ?? null,
       accountAppUi.supported,
     )
-    : describeGithubAccountAxis(accountChecking ? "checking" : accountState, appAuth);
+    : describeGithubAccountAxis(accountChecking ? "checking" : accountState, streamerMode && appAuth ? { ...appAuth, userLogin: null } : appAuth);
   // No button in the states ADE recovers from on its own. Offering one while
   // GitHub has the account paused is what sent users back through the device
   // flow against the very endpoint that was refusing them.
@@ -534,9 +534,11 @@ export function GitHubAppInstallPanel({
       model={{
         id: "github-account-app-login-mismatch",
         tone: "info",
-        title: `This computer uses GitHub @${accountApp.localLogin ?? appAuth?.userLogin ?? "unknown"}. Your ${BRAND.NAME} account uses @${accountApp.githubLogin}.`,
+        title: streamerMode
+          ? `This computer and your ${BRAND.NAME} account use different GitHub sign-ins.`
+          : `This computer uses GitHub @${accountApp.localLogin ?? appAuth?.userLogin ?? "unknown"}. Your ${BRAND.NAME} account uses @${accountApp.githubLogin}.`,
         detail: `${BRAND.NAME} keeps using this computer's sign-in until you choose.`,
-        actions: [{ label: `Use @${accountApp.githubLogin} here`, onClick: () => void switchToAccountSignIn() }],
+        actions: [{ label: streamerMode ? `Use your ${BRAND.NAME} sign-in here` : `Use @${accountApp.githubLogin} here`, onClick: () => void switchToAccountSignIn() }],
       }}
     />
   ) : null;

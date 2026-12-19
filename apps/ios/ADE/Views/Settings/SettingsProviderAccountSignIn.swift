@@ -230,7 +230,7 @@ struct ProviderAccountSignInSheet: View {
   private var header: some View {
     VStack(spacing: 10) {
       VStack(spacing: 6) {
-        Text(account.displayName(masked: streamerMode))
+        Text(streamerMode ? StreamerMode.hidden : account.displayName)
           .font(.title3.weight(.semibold))
           .foregroundStyle(ADEColor.textPrimary)
         HStack(spacing: 5) {
@@ -379,7 +379,7 @@ struct ProviderAccountSignInSheet: View {
         .font(.system(size: 34, weight: .semibold, design: .monospaced))
         .tracking(3)
         .foregroundStyle(ADEColor.textPrimary)
-        .textSelection(.enabled)
+        .streamerSelection(streamerMode, value: deviceCode, label: "Copy code")
         .minimumScaleFactor(0.6)
         .lineLimit(1)
       Button {

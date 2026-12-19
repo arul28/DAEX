@@ -315,6 +315,7 @@ struct ProviderAccountsScreen: View {
           } label: {
             ProviderAccountRow(
               account: account,
+              accounts: store.accounts,
               ownerLabel: ownerLabel(account),
               windows: providerAccountWindows(account, snapshot: machine.quota),
               routingBadge: routingBadge(account),
@@ -399,7 +400,7 @@ struct ProviderAccountsScreen: View {
       .presentationDetents([.large])
     }
     .confirmationDialog(
-      "Remove \(removing?.displayName(masked: streamerMode) ?? "account")?",
+      "Remove \(removing?.displayName(masked: streamerMode, in: store.accounts) ?? "account")?",
       isPresented: Binding(get: { removing != nil }, set: { if !$0 { removing = nil } }),
       titleVisibility: .visible
     ) {
@@ -408,7 +409,7 @@ struct ProviderAccountsScreen: View {
         removing = nil
         Task {
           if await store.remove(id: account.id) {
-            toast = ADEToastMessage(text: "\(account.displayName(masked: streamerMode)) removed")
+            toast = ADEToastMessage(text: "\(account.displayName(masked: streamerMode, in: store.accounts)) removed")
           }
         }
       }
@@ -417,7 +418,7 @@ struct ProviderAccountsScreen: View {
       Text(providerAccountRemoveMessage(hostName: machine.name))
     }
     .confirmationDialog(
-      "Sign out \(signingOut?.displayName(masked: streamerMode) ?? "account")?",
+      "Sign out \(signingOut?.displayName(masked: streamerMode, in: store.accounts) ?? "account")?",
       isPresented: Binding(get: { signingOut != nil }, set: { if !$0 { signingOut = nil } }),
       titleVisibility: .visible
     ) {
@@ -426,7 +427,7 @@ struct ProviderAccountsScreen: View {
         signingOut = nil
         Task {
           if await store.signOut(id: account.id) {
-            toast = ADEToastMessage(text: "\(account.displayName(masked: streamerMode)) signed out")
+            toast = ADEToastMessage(text: "\(account.displayName(masked: streamerMode, in: store.accounts)) signed out")
           }
         }
       }
@@ -435,7 +436,7 @@ struct ProviderAccountsScreen: View {
       Text(signingOut.map { providerAccountSignOutMessage($0, hostName: machine.name) } ?? "")
     }
     .confirmationDialog(
-      "Remove \(removingLogin?.displayName(masked: streamerMode) ?? "login")?",
+      "Remove \(removingLogin?.displayName(masked: streamerMode, in: store.accounts) ?? "login")?",
       isPresented: Binding(get: { removingLogin != nil }, set: { if !$0 { removingLogin = nil } }),
       titleVisibility: .visible
     ) {
@@ -444,7 +445,7 @@ struct ProviderAccountsScreen: View {
         removingLogin = nil
         Task {
           if await store.removeOwnLogin(account) {
-            toast = ADEToastMessage(text: "Removed \(account.displayName(masked: streamerMode))")
+            toast = ADEToastMessage(text: "Removed \(account.displayName(masked: streamerMode, in: store.accounts))")
           }
         }
       }
@@ -506,10 +507,10 @@ struct ProviderAccountsScreen: View {
       if store.accounts.filter(\.canTakeChats).count < 2 {
         return "Sign in a second account to spread chats across them."
       }
-      let next = store.accounts.first(where: isBalanceNext).map { " Next: \($0.displayName(masked: streamerMode))." } ?? ""
+      let next = store.accounts.first(where: isBalanceNext).map { " Next: \($0.displayName(masked: streamerMode, in: store.accounts))." } ?? ""
       return ProviderAccountRoutingCopy.smartBalanceOnShort + next
     }
-    let fallback = store.accounts.first(where: \.isDefault)?.displayName(masked: streamerMode) ?? "the account marked New chats"
+    let fallback = store.accounts.first(where: \.isDefault)?.displayName(masked: streamerMode, in: store.accounts) ?? "the account marked New chats"
     return "New chats use \(fallback). Swipe right on another to use it."
   }
 
@@ -563,7 +564,7 @@ struct ProviderAccountsScreen: View {
     Task {
       if await store.useForNewChats(id: account.id) {
         ADEHaptics.success()
-        toast = ADEToastMessage(text: "New chats use \(account.displayName(masked: streamerMode))")
+        toast = ADEToastMessage(text: "New chats use \(account.displayName(masked: streamerMode, in: store.accounts))")
       }
     }
   }
@@ -590,7 +591,7 @@ struct ProviderAccountsScreen: View {
 
   private func ownerLabel(_ account: ProviderAccount) -> String? {
     guard let owner = account.sameLoginAs else { return nil }
-    return streamerMode ? StreamerMode.hidden : store.account(id: owner)?.displayName ?? owner
+    return store.account(id: owner)?.displayName(masked: streamerMode, in: store.accounts) ?? (streamerMode ? "another account" : owner)
   }
 }
 
@@ -600,9 +601,15 @@ struct ProviderAccountSignInRoute: Identifiable {
 }
 
 extension ProviderAccount {
-  /// Keep account identifiers intact when an action uses the selected row.
-  func displayName(masked: Bool) -> String {
-    masked ? StreamerMode.hidden : displayName
+  /// Number the available accounts by id, so picking a new default or moving
+  /// the current account to the front never changes the names in a menu.
+  func anonymousName(in accounts: [ProviderAccount]) -> String {
+    let index = accounts.filter { $0.provider == provider && $0.id < id }.count
+    return "Account \(index + 1)"
+  }
+
+  func displayName(masked: Bool, in accounts: [ProviderAccount]) -> String {
+    masked ? anonymousName(in: accounts) : displayName
   }
 }
 
@@ -611,6 +618,7 @@ extension ProviderAccount {
 struct ProviderAccountRow: View {
   @AppStorage(StreamerMode.key) private var streamerMode = false
   let account: ProviderAccount
+  let accounts: [ProviderAccount]
   var ownerLabel: String?
   var windows: [MobileUsageQuotaWindow] = []
   /// "New chats" or "Next chat"; see `providerAccountRoutingBadge`.
@@ -628,7 +636,7 @@ struct ProviderAccountRow: View {
   private var rowBody: some View {
     VStack(alignment: .leading, spacing: 4) {
       HStack(spacing: 6) {
-        Text(account.displayName(masked: streamerMode))
+        Text(account.displayName(masked: streamerMode, in: accounts))
           .font(.system(size: 15, weight: .semibold))
           // No email is a state, not a name: it reads quieter than one.
           .foregroundStyle(account.email == nil ? ADEColor.textSecondary : ADEColor.textPrimary)
@@ -743,7 +751,7 @@ struct ProviderAccountDetailPage: View {
             ADEBrandTile(brand: .provider(account.provider), size: 44)
             VStack(alignment: .leading, spacing: 3) {
               HStack(spacing: 6) {
-                Text(account.displayName(masked: streamerMode))
+                Text(account.displayName(masked: streamerMode, in: store.accounts))
                   .font(.system(size: 18, weight: .semibold))
                   .foregroundStyle(ADEColor.textPrimary)
                   .lineLimit(1)
@@ -767,7 +775,7 @@ struct ProviderAccountDetailPage: View {
         }
 
         if let owner = account.sameLoginAs, account.loginBroken != true {
-          let ownerName = store.account(id: owner)?.displayName(masked: streamerMode) ?? "another account"
+          let ownerName = store.account(id: owner)?.displayName(masked: streamerMode, in: store.accounts) ?? "another account"
           ADESettingsNotice(
             message: "Same login as \(ownerName), so this adds no quota. Smart balance skips it.",
             tone: .neutral,
@@ -778,7 +786,7 @@ struct ProviderAccountDetailPage: View {
 
         if let replaced = account.replacedAccount {
           ADESettingsNotice(
-            message: "\(replaced.email) was replaced. A sign-in outside \(Brand.name) put another login in this account.",
+            message: "\(streamerMode ? "The previous login" : replaced.email) was replaced. A sign-in outside \(Brand.name) put another login in this account.",
             tone: .warn,
             actionTitle: canChange ? "Sign it back in" : nil,
             action: canChange ? onRestoreReplaced : nil,
@@ -807,8 +815,8 @@ struct ProviderAccountDetailPage: View {
             ADESettingsValueRow(title: "Provider", value: providerAccountProviderTitle(account))
             ADESettingsValueRow(title: "Machine", value: machine.name)
             // A path is too long to share the row with its title.
-            ADESettingsRow("Folder", hint: account.configHome)
-              .textSelection(.enabled)
+            ADESettingsRow("Folder", hint: streamerMode ? StreamerMode.homePath(account.configHome) : account.configHome)
+              .streamerSelection(streamerMode, value: account.configHome, label: "Copy path")
           }
         }
 
@@ -832,7 +840,7 @@ struct ProviderAccountDetailPage: View {
       .padding(.bottom, 36)
     }
     .background(ADEColor.pageBackground.ignoresSafeArea())
-    .confirmationDialog("Remove \(account.displayName(masked: streamerMode))?", isPresented: $confirmRemove, titleVisibility: .visible) {
+    .confirmationDialog("Remove \(account.displayName(masked: streamerMode, in: store.accounts))?", isPresented: $confirmRemove, titleVisibility: .visible) {
       Button("Remove", role: .destructive) {
         Task {
           if await store.remove(id: account.id) { dismiss() }
@@ -842,7 +850,7 @@ struct ProviderAccountDetailPage: View {
     } message: {
       Text(providerAccountRemoveMessage(hostName: machine.name))
     }
-    .confirmationDialog("Sign out \(account.displayName(masked: streamerMode))?", isPresented: $confirmSignOut, titleVisibility: .visible) {
+    .confirmationDialog("Sign out \(account.displayName(masked: streamerMode, in: store.accounts))?", isPresented: $confirmSignOut, titleVisibility: .visible) {
       Button("Sign out", role: .destructive) {
         Task { await store.signOut(id: account.id) }
       }
@@ -850,7 +858,7 @@ struct ProviderAccountDetailPage: View {
     } message: {
       Text(providerAccountSignOutMessage(account, hostName: machine.name))
     }
-    .confirmationDialog("Remove \(account.displayName(masked: streamerMode))?", isPresented: $confirmRemoveLogin, titleVisibility: .visible) {
+    .confirmationDialog("Remove \(account.displayName(masked: streamerMode, in: store.accounts))?", isPresented: $confirmRemoveLogin, titleVisibility: .visible) {
       Button("Remove", role: .destructive) {
         Task {
           if await store.removeOwnLogin(account) { dismiss() }

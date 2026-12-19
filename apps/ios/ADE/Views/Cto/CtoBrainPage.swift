@@ -293,9 +293,9 @@ struct CtoBrainPage: View {
           Task { await setAccount(account) }
         } label: {
           if account.id == currentAccountId {
-            Label(account.displayName(masked: streamerMode), systemImage: "checkmark")
+            Label(account.displayName(masked: streamerMode, in: accounts), systemImage: "checkmark")
           } else {
-            Text(account.displayName(masked: streamerMode))
+            Text(account.displayName(masked: streamerMode, in: accounts))
           }
         }
       }
@@ -310,7 +310,7 @@ struct CtoBrainPage: View {
         if accountBusy {
           ProgressView().controlSize(.small)
         } else {
-          Text(current?.displayName(masked: streamerMode) ?? "Default")
+          Text(current?.displayName(masked: streamerMode, in: accounts) ?? "Default")
             .foregroundStyle(ADEColor.textMuted)
             .lineLimit(1)
             .truncationMode(.middle)
@@ -323,7 +323,7 @@ struct CtoBrainPage: View {
       .contentShape(Rectangle())
     }
     .disabled(accountBusy || modelBusy)
-    .accessibilityLabel("Account, \(current?.displayName(masked: streamerMode) ?? "default")")
+    .accessibilityLabel("Account, \(current?.displayName(masked: streamerMode, in: accounts) ?? "default")")
   }
 
   /// The home and the provider the account list belongs to: either changing reads it again.

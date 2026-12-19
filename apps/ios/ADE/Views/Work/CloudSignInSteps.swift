@@ -101,7 +101,7 @@ struct CloudSignInStepDetail: View {
               Text(streamerMode ? StreamerMode.hidden : code)
                 .font(.system(size: 17, weight: .semibold, design: .monospaced))
                 .foregroundStyle(ADEColor.textPrimary)
-                .textSelection(.enabled)
+                .streamerSelection(streamerMode, value: code, label: "Copy code")
                 .accessibilityLabel(streamerMode ? "Code hidden" : "Sign-in code \(code)")
               Button {
                 UIPasteboard.general.string = code

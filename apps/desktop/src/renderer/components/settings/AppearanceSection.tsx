@@ -59,7 +59,7 @@ import { MiniChrome, SANS_FONT_LABELS, UserSceneThumb, gradientSceneBackground }
 import { AppearanceScheduleSettings } from "./AppearanceScheduleSettings";
 import { SharedSettingsButton } from "./where/SharedSettingsButton";
 import { NewChatPageSettings } from "../projectDashboard/NewChatPageSettings";
-import { setStreamerMode, useStreamerMode } from "../../lib/streamerMode";
+import { setStreamerMode, useStreamerMode, useStreamerModeWindowOnly } from "../../lib/streamerMode";
 import "./AppearanceSection.css";
 import { AdeWordmark } from "../ui/AdeWordmark";
 import { BRAND } from "../../../shared/brand";
@@ -140,6 +140,7 @@ function ZoomRow() {
 
 export function AppearanceSection() {
   const streamerMode = useStreamerMode();
+  const windowOnly = useStreamerModeWindowOnly();
   const resetThemeAndChatFontDefaults = useAppStore((s) => s.resetThemeAndChatFontDefaults);
   const [customizerOpen, setCustomizerOpen] = useState(false);
   const interfacePreferences = useAppStore((s) => s.interfacePreferences);
@@ -286,6 +287,11 @@ export function AppearanceSection() {
                   Hide account details, email addresses, home folders and pairing codes on this device.
                   Check chats, code, terminals and other apps before sharing.
                 </div>
+                {windowOnly && (
+                  <div role="status" className="ade-ap-rowhint">
+                    Can't save this setting. It applies only in this window until you reload.
+                  </div>
+                )}
                 <div className="ade-ap-rowhint">
                   Example · demo@example.com · /Users/demo/project · <span data-streamer-private="">123 456</span>
                 </div>

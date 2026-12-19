@@ -439,7 +439,7 @@ struct SettingsAccountPage: View {
     case .unknown:
       ADESettingsLoadingRow(title: "Checking GitHub…")
     case .connected(let login):
-      ADESettingsRow(title: "Connected as @\(login)", symbol: "checkmark.seal", tint: .green) {
+      ADESettingsRow(title: streamerMode ? "GitHub connected" : "Connected as @\(login)", symbol: "checkmark.seal", tint: .green) {
         Button(githubDisconnecting ? "Disconnecting…" : "Disconnect") { confirmGitHubDisconnect = true }
           .buttonStyle(ADEKitButtonStyle())
           .disabled(githubDisconnecting)

@@ -103,7 +103,7 @@ struct SettingsSharingPage: View {
       Text("You'll lose access immediately. \(entry.ownerDisplayName) can invite you again.")
     }
     .alert(
-      "Stop sharing with \(pendingStop?.guestLabel(fallback: "this guest") ?? "this guest")?",
+      "Stop sharing with \(StreamerMode.participant(pendingStop?.guestLabel(fallback: "this guest") ?? "this guest"))?",
       isPresented: Binding(get: { pendingStop != nil }, set: { if !$0 { pendingStop = nil } }),
       presenting: pendingStop
     ) { entry in
@@ -354,7 +354,7 @@ struct SettingsSharingPage: View {
   }
 
   private func approve(_ request: LaneShareRequest, role: LaneShareRole?, on machine: ProjectCopyMachine) async {
-    await run("request:\(request.id)", failure: "Couldn’t respond to \(request.who)") {
+    await run("request:\(request.id)", failure: "Couldn’t respond to \(request.participantLabel)") {
       let wake = try await syncService.approveLaneShareRequest(request.id, role: role, on: machine)
       ADEHaptics.success()
       if wake != "refused" { answeredRequestIds.insert(request.id) }
@@ -365,7 +365,7 @@ struct SettingsSharingPage: View {
 
   /// No, on the lane's computer when it is live, else through the directory.
   private func deny(_ request: LaneShareRequest, on machine: ProjectCopyMachine?) async {
-    await run("request:\(request.id)", failure: "Couldn’t respond to \(request.who)") {
+    await run("request:\(request.id)", failure: "Couldn’t respond to \(request.participantLabel)") {
       if let machine {
         try await syncService.denyLaneShareRequest(request.id, on: machine)
         await store.refreshAll(force: true)
@@ -400,7 +400,7 @@ struct SettingsSharingPage: View {
     await run("stop:\(entry.grantId)", failure: "Couldn’t stop sharing") {
       try await store.revokeGivenFromDirectory(grantId: entry.grantId)
       ADEHaptics.success()
-      toast = ADEToastMessage(text: "Stopped sharing with \(entry.guestLabel(fallback: "guest"))", kind: .success)
+      toast = ADEToastMessage(text: "Stopped sharing with \(StreamerMode.participant(entry.guestLabel(fallback: "guest")))", kind: .success)
     }
   }
 }

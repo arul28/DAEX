@@ -13,7 +13,7 @@ import { publicAssetUrl } from "../../lib/publicAssetUrl";
 export function AdeQrCode({ value, title, size }: { value: string; title: string; size: number }) {
   if (useStreamerMode()) {
     return (
-      <span style={{ display: "grid", placeItems: "center", width: size, height: size, color: "#374151", fontSize: 12, textAlign: "center" }}>
+      <span style={{ display: "grid", placeItems: "center", width: size, height: size, color: "#374151", fontSize: 12, lineHeight: 1.25, textAlign: "center" }}>
         QR code hidden
       </span>
     );

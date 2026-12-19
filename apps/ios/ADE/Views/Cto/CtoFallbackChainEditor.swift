@@ -582,7 +582,8 @@ struct CtoFallbackChainEditor: View {
           accountButton(row: row, rule: .mostRoom, title: "Most room left", checked: step.account == .mostRoom, takenBy: takenBy(.mostRoom))
           ForEach(pickable) { account in
             let rule = AgentChatFallbackAccountRule.account(instanceId: account.id)
-            accountButton(row: row, rule: rule, title: account.displayName, checked: step.account == rule, takenBy: takenBy(rule))
+            accountButton(row: row, rule: rule, title: account.displayName, checked: step.account == rule,
+                          takenBy: takenBy(rule), displayTitle: account.displayName(masked: streamerMode, in: providerAccounts))
           }
         } label: {
           Label("Account", systemImage: "person.crop.circle")
@@ -613,7 +614,7 @@ struct CtoFallbackChainEditor: View {
     }
   }
 
-  private func accountButton(row: DraftStep, rule: AgentChatFallbackAccountRule?, title: String, checked: Bool, takenBy: Int? = nil) -> some View {
+  private func accountButton(row: DraftStep, rule: AgentChatFallbackAccountRule?, title: String, checked: Bool, takenBy: Int? = nil, displayTitle: String? = nil) -> some View {
     Button {
       update(row) { step in
         step.account = rule
@@ -621,7 +622,7 @@ struct CtoFallbackChainEditor: View {
         if case .account = rule { step.accountLabel = title } else { step.accountLabel = nil }
       }
     } label: {
-      let name = if streamerMode, case .account = rule { StreamerMode.hidden } else { title }
+      let name = displayTitle ?? title
       if checked {
         Label(name, systemImage: "checkmark")
       } else if let takenBy {

@@ -842,14 +842,19 @@ after turning it on. Switch it off there to restore the usual view.
   home folder names in rendered text, including a Windows path like
   `C:\Users\Sam\project`. It leaves the rest of the project path visible.
 - On iPhone, the same switch covers the account, provider, pairing and home
-  folder fields in the app. It does not scan messages or file contents.
+  folder fields in the app. A number distinguishes each provider account in
+  a menu. Check the account with the switch off if you need its identity.
+  The phone does not scan messages or file contents.
 - Each installation or browser profile remembers its own choice. The switch
   defaults to off and stays out of shared appearance settings. A window
   connected to another machine follows the setting on the device showing it.
+  If the browser cannot save the setting, Appearance warns you that only
+  the current window has the change until you reload.
 
 This is a visual aid. Check chats, editors, terminal output, shared links,
 notifications and other windows before sharing. Copy actions still copy the
-original data. Screen sharing does not start automatically.
+original data. Copied and saved share images can still contain your name,
+even when the preview is hidden. Screen sharing does not start automatically.
 
 ### Themes and backgrounds
 

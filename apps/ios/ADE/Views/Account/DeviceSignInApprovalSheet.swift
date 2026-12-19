@@ -254,6 +254,9 @@ struct DeviceSignInApprovalSheet: View {
     case .loading:
       return streamerMode ? "Code hidden" : "Code \(request.userCode)"
     case .ready, .approving:
+      if streamerMode {
+        return "Stop sharing your screen and turn off Streamer mode in Appearance to compare the codes before approving this computer."
+      }
       return "Approve only if you started this sign-in and the code matches the one on your computer. That computer gets full access to your \(Brand.name) account."
     case .approved(let machineName):
       return "\(machineName ?? "That computer") signs in to your \(Brand.name) account in a few seconds."
@@ -365,7 +368,7 @@ struct DeviceSignInApprovalSheet: View {
       }
     }
     .buttonStyle(ADEKitButtonStyle(prominent: true, wide: true, brand: ADEColor.accentDeep))
-    .disabled(busy)
+    .disabled(busy || streamerMode)
   }
 
   private func closeButton(_ title: String, prominent: Bool = false) -> some View {

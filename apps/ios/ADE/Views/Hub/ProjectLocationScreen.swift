@@ -237,7 +237,7 @@ struct ProjectLocationScreen: View {
         .foregroundStyle(isOffline ? ADEColor.textMuted : ADEColor.textSecondary)
         .lineLimit(3)
         .truncationMode(.middle)
-        .textSelection(.enabled)
+        .streamerSelection(streamerMode, value: folder.rootPath, label: "Copy path")
       if oldBrain {
         Text("Update \(Brand.name) on \(computerName(computer.machine)) to change this from your phone.")
           .font(.system(size: 12))

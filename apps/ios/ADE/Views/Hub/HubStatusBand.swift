@@ -197,9 +197,9 @@ struct HubSharingActionPill: View {
     if count == 1, let request = requests.first {
       let lane = request.laneLabel?.trimmingCharacters(in: .whitespaces)
       switch request.kind {
-      case "wake": return "\(request.who) asks to wake \(lane ?? "a lane")"
-      case "upgrade": return "\(request.who) asks for more access"
-      default: return "\(request.who) asks to join \(lane ?? "your lane")"
+      case "wake": return "\(request.participantLabel) asks to wake \(lane ?? "a lane")"
+      case "upgrade": return "\(request.participantLabel) asks for more access"
+      default: return "\(request.participantLabel) asks to join \(lane ?? "your lane")"
       }
     }
     func plural(_ count: Int, _ noun: String) -> String { "\(count) \(noun)\(count == 1 ? "" : "s")" }

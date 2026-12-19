@@ -5,6 +5,16 @@ enum StreamerMode {
   static let key = "ade.streamerMode"
   static let hidden = "••••••"
 
+  // Notices and confirmations can be assembled outside a SwiftUI view.
+  // Keep names and GitHub @handles distinct from email addresses.
+  static func hidesAddress(_ label: String) -> Bool {
+    label.contains("@") && !label.hasPrefix("@") && UserDefaults.standard.bool(forKey: key)
+  }
+
+  static func participant(_ label: String) -> String {
+    hidesAddress(label) ? hidden : label
+  }
+
   static func homePath(_ path: String) -> String {
     path.replacingOccurrences(
       of: #"^(?:[a-z]:[\\/]Users[\\/]|/(?:Users|home)/)[^\\/]+"#,
@@ -15,6 +25,24 @@ enum StreamerMode {
 }
 
 extension View {
+  /// A long press must copy the original value, never a row of dots or a shortened path.
+  @ViewBuilder
+  func streamerSelection(_ masked: Bool, value: String, label: String) -> some View {
+    if masked {
+      self.textSelection(.disabled)
+        .adeContextMenu {
+          Button {
+            UIPasteboard.general.string = value
+            ADEHaptics.light()
+          } label: {
+            Label(label, systemImage: "doc.on.doc")
+          }
+        }
+    } else {
+      self.textSelection(.enabled)
+    }
+  }
+
   /// Keep editing and paste available while covering the field on screen.
   func streamerFieldMask(_ hide: Bool) -> some View {
     overlay {
