@@ -10407,8 +10407,15 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
             } else {
               peer.chatTranscriptScanOffsets.delete(sessionId);
             }
-            if (priorSubscription.liveStreamDirty !== undefined) {
-              peer.chatLiveStreamDirty.set(sessionId, priorSubscription.liveStreamDirty);
+            if (priorSubscription.subscribed && priorSubscription.binding?.scope === "project") {
+              markChatLiveStreamDirty(peer, sessionId, priorSubscription.projectTranscriptPath);
+              const currentDirty = peer.chatLiveStreamDirty.get(sessionId);
+              if (currentDirty && priorSubscription.liveStreamDirty) {
+                currentDirty.untilFlushSeq = Math.max(
+                  currentDirty.untilFlushSeq,
+                  priorSubscription.liveStreamDirty.untilFlushSeq,
+                );
+              }
             } else {
               peer.chatLiveStreamDirty.delete(sessionId);
             }
