@@ -1460,13 +1460,23 @@ export function createPushPublisherService(deps: PushPublisherDeps) {
     run: AgentRunState,
     summary: Pick<AgentChatSessionSummary, "title" | "model" | "provider" | "laneId" | "interactionMode">,
     scope: AttachedScope | undefined,
-  ): void => {
+  ): boolean => {
+    const prevTitle = run.title;
+    const prevModel = run.model;
+    const prevAgent = run.agent;
+    const prevLane = run.lane;
+    const prevMode = run.chatActivityMode;
     run.title = summary.title?.trim() || run.title || null;
     run.model = summary.model ?? run.model ?? null;
     run.agent = providerDisplayName(summary.provider) ?? run.agent;
     const laneName = scope?.resolveLaneName?.(summary.laneId);
     run.lane = laneName ?? run.lane ?? (summary.laneId || null);
     applyChatActivityMode(run, summary.interactionMode);
+    return run.title !== prevTitle
+      || run.model !== prevModel
+      || run.agent !== prevAgent
+      || run.lane !== prevLane
+      || run.chatActivityMode !== prevMode;
   };
 
   const applyChatActivityMode = (
@@ -1487,7 +1497,8 @@ export function createPushPublisherService(deps: PushPublisherDeps) {
    * would be wrong for the life of the session. One bounded re-read on one
    * cadence serves both, rather than inferring either from the phase.
    */
-  const refreshChatRunMeta = async (nowMs: number): Promise<void> => {
+  const refreshChatRunMeta = async (nowMs: number): Promise<boolean> => {
+    let metaChanged = false;
     const asyncRefreshes: Array<Promise<void>> = [];
     for (const run of runs.values()) {
       if (run.kind !== "chat" || !run.metaResolved) continue;
@@ -1504,7 +1515,7 @@ export function createPushPublisherService(deps: PushPublisherDeps) {
       if (typeof chat.getRunMetaLight === "function") {
         try {
           const light = chat.getRunMetaLight(run.sessionId);
-          if (light) applyChatSummary(run, light, scope);
+          if (light && applyChatSummary(run, light, scope)) metaChanged = true;
         } catch (error) {
           // Keep the last known metadata: a failed read must not blank the title
           // or flip the glyph.
@@ -1518,7 +1529,7 @@ export function createPushPublisherService(deps: PushPublisherDeps) {
       asyncRefreshes.push((async () => {
         try {
           const summary = await chat.getSessionSummary(run.sessionId);
-          if (summary) applyChatSummary(run, summary, scope);
+          if (summary && applyChatSummary(run, summary, scope)) metaChanged = true;
         } catch (error) {
           // Keep the last known metadata: a failed read must not blank the title
           // or flip the glyph.
@@ -1532,6 +1543,7 @@ export function createPushPublisherService(deps: PushPublisherDeps) {
     if (asyncRefreshes.length > 0) {
       await Promise.all(asyncRefreshes);
     }
+    return metaChanged;
   };
 
   type ActivityPublishResponse = {
@@ -1974,8 +1986,8 @@ export function createPushPublisherService(deps: PushPublisherDeps) {
     pruneRuns(nowMs);
     prunePrActivities(nowMs);
     await resolveMissingMeta();
-    await refreshChatRunMeta(nowMs);
-    const attentionPublishResult = await publishActivity(nowMs, presenceOnly);
+    const metaChanged = await refreshChatRunMeta(nowMs);
+    const attentionPublishResult = await publishActivity(nowMs, presenceOnly && !metaChanged);
     const accountAttentionPublished = attentionPublishResult === "published";
     // Before the phone gate: the desktop is told even when no phone is paired.
     // Best effort, and never allowed to stop the phone delivery below.
@@ -2462,7 +2474,15 @@ export function createPushPublisherService(deps: PushPublisherDeps) {
       || run.backgroundTaskIds.size !== prevBgSize
       || (run.openCards?.size ?? 0) !== prevOpenCardsSize
       || run.model !== prevModel;
-    if (immediate || wasNew || !run.metaResolved || stateChanged || pendingAlerts.length !== prevAlertsLen) {
+    const metaRefreshDue = !isTerminalPhase(run.phase) && now() - run.chatMetaCheckedAt >= CHAT_META_REFRESH_MS;
+    if (
+      immediate
+      || wasNew
+      || !run.metaResolved
+      || stateChanged
+      || metaRefreshDue
+      || pendingAlerts.length !== prevAlertsLen
+    ) {
       scheduleFlush(immediate);
     }
   };

@@ -8342,6 +8342,7 @@ type PendingTranscriptWrite = {
   timer: NodeJS.Timeout | null;
   onTailHealed?: (details: { path: string; priorSize: number }) => void;
   allLiveBroadcast: boolean;
+  maxSeq: number;
 };
 
 const pendingTranscriptWrites = new Map<string, PendingTranscriptWrite>();
@@ -8355,43 +8356,100 @@ const checkedTranscriptTails = new Set<string>();
 const failedTranscriptAppends = new Set<string>();
 
 /**
- * Contiguous byte range `[startOffset, endOffset]` exclusively appended by
- * this process's `flushQueuedTranscriptWrite` (keyed by `pathKey` for Windows
- * case-insensitivity). Lets `syncHostService.pumpChatEvents` skip redundant
- * 400ms disk JSONL reads for self-owned live `"project"` chats while
- * immediately falling back whenever a sibling process writes or a whole-file
- * rewrite occurs.
+ * Per-file live transcript flush state (keyed by `pathKey` for Windows
+ * case-insensitivity). Tracks monotonic `queuedSeq` / `flushedSeq` alongside
+ * the contiguous byte range `[startOffset, endOffset]` exclusively appended by
+ * live-broadcast flushes so `syncHostService.pumpChatEvents` never skips
+ * pending debounced writes, partial catch-up reads, or non-broadcast writes.
  */
-const KNOWN_LIVE_TRANSCRIPT_FLUSH_MAX = 512;
-const knownLiveTranscriptFlushRanges = new Map<string, { startOffset: number; endOffset: number }>();
+export type KnownLiveTranscriptFlushState = {
+  range: { startOffset: number; endOffset: number } | null;
+  queuedSeq: number;
+  flushedSeq: number;
+};
 
-function recordLiveTranscriptFlushRange(normalizedPath: string, sizeBefore: number, sizeAfter: number): void {
+const KNOWN_LIVE_TRANSCRIPT_FLUSH_MAX = 512;
+let nextTranscriptWriteSeq = 0;
+const knownLiveTranscriptFlushStates = new Map<string, KnownLiveTranscriptFlushState>();
+
+function touchLiveTranscriptFlushState(normalizedPath: string): KnownLiveTranscriptFlushState {
   const key = pathKey(normalizedPath);
-  const existing = knownLiveTranscriptFlushRanges.get(key);
-  knownLiveTranscriptFlushRanges.delete(key);
-  if (existing && existing.endOffset === sizeBefore) {
-    knownLiveTranscriptFlushRanges.set(key, {
-      startOffset: existing.startOffset,
+  const existing = knownLiveTranscriptFlushStates.get(key);
+  if (existing) {
+    knownLiveTranscriptFlushStates.delete(key);
+    knownLiveTranscriptFlushStates.set(key, existing);
+    return existing;
+  }
+  const created: KnownLiveTranscriptFlushState = {
+    range: null,
+    queuedSeq: 0,
+    flushedSeq: 0,
+  };
+  knownLiveTranscriptFlushStates.set(key, created);
+  if (knownLiveTranscriptFlushStates.size > KNOWN_LIVE_TRANSCRIPT_FLUSH_MAX) {
+    let evictedKey: string | undefined;
+    for (const [candidateKey, candidate] of knownLiveTranscriptFlushStates) {
+      if (candidate.flushedSeq >= candidate.queuedSeq) {
+        evictedKey = candidateKey;
+        break;
+      }
+    }
+    const targetKey = evictedKey ?? knownLiveTranscriptFlushStates.keys().next().value;
+    if (targetKey !== undefined) knownLiveTranscriptFlushStates.delete(targetKey);
+  }
+  return created;
+}
+
+function recordLiveTranscriptQueued(normalizedPath: string, seq: number, liveBroadcast: boolean): void {
+  const state = touchLiveTranscriptFlushState(normalizedPath);
+  if (seq > state.queuedSeq) state.queuedSeq = seq;
+  if (!liveBroadcast) state.range = null;
+}
+
+function recordLiveTranscriptFlush(
+  normalizedPath: string,
+  sizeBefore: number,
+  sizeAfter: number,
+  batchMaxSeq: number,
+  allLiveBroadcast: boolean,
+): void {
+  const state = touchLiveTranscriptFlushState(normalizedPath);
+  if (batchMaxSeq > state.flushedSeq) state.flushedSeq = batchMaxSeq;
+  if (!allLiveBroadcast) {
+    state.range = null;
+    return;
+  }
+  if (state.range && state.range.endOffset === sizeBefore) {
+    state.range = {
+      startOffset: state.range.startOffset,
       endOffset: sizeAfter,
-    });
+    };
   } else {
-    knownLiveTranscriptFlushRanges.set(key, {
+    state.range = {
       startOffset: sizeBefore,
       endOffset: sizeAfter,
-    });
-  }
-  if (knownLiveTranscriptFlushRanges.size > KNOWN_LIVE_TRANSCRIPT_FLUSH_MAX) {
-    const oldest = knownLiveTranscriptFlushRanges.keys().next().value;
-    if (oldest !== undefined) knownLiveTranscriptFlushRanges.delete(oldest);
+    };
   }
 }
 
-function invalidateLiveTranscriptFlushRange(normalizedPath: string): void {
-  knownLiveTranscriptFlushRanges.delete(pathKey(normalizedPath));
+function invalidateLiveTranscriptFlushRange(normalizedPath: string, settledSeq?: number): void {
+  const key = pathKey(normalizedPath);
+  const existing = knownLiveTranscriptFlushStates.get(key);
+  if (!existing) return;
+  existing.range = null;
+  if (settledSeq !== undefined && settledSeq > existing.flushedSeq) {
+    existing.flushedSeq = settledSeq;
+  }
 }
 
-function readKnownLiveTranscriptFlushRange(filePath: string): { startOffset: number; endOffset: number } | null {
-  return knownLiveTranscriptFlushRanges.get(pathKey(normalizeTranscriptWritePath(filePath))) ?? null;
+function readKnownLiveTranscriptFlushState(filePath: string): KnownLiveTranscriptFlushState | null {
+  const state = knownLiveTranscriptFlushStates.get(pathKey(normalizeTranscriptWritePath(filePath)));
+  if (!state) return null;
+  return {
+    range: state.range ? { startOffset: state.range.startOffset, endOffset: state.range.endOffset } : null,
+    queuedSeq: state.queuedSeq,
+    flushedSeq: state.flushedSeq,
+  };
 }
 
 /** True once every queued append to this file has landed. */
@@ -8453,18 +8511,20 @@ function flushQueuedTranscriptWrite(
       const priorStat = await fs.promises.stat(normalizedPath).catch(() => null);
       const sizeBefore = priorStat?.size ?? 0;
       await fs.promises.appendFile(normalizedPath, chunk);
-      if (pending.allLiveBroadcast) {
-        recordLiveTranscriptFlushRange(normalizedPath, sizeBefore, sizeBefore + chunk.byteLength);
-      } else {
-        invalidateLiveTranscriptFlushRange(normalizedPath);
-      }
+      recordLiveTranscriptFlush(
+        normalizedPath,
+        sizeBefore,
+        sizeBefore + chunk.byteLength,
+        pending.maxSeq,
+        pending.allLiveBroadcast,
+      );
       // Only mark the tail verified once the append actually landed. A partial
       // append that threw (e.g. ENOSPC) can leave the file without a trailing
       // newline, so the next flush must re-check and heal it.
       checkedTranscriptTails.add(normalizedPath);
     } catch (error) {
       failedTranscriptAppends.add(normalizedPath);
-      invalidateLiveTranscriptFlushRange(normalizedPath);
+      invalidateLiveTranscriptFlushRange(normalizedPath, pending.maxSeq);
       // Transcript persistence is best effort; callers still receive live events.
       if (options?.throwOnError) throw error;
     }
@@ -8538,9 +8598,11 @@ function queueTranscriptWrite(
   if (!filePath.trim().length) return;
   const normalizedPath = normalizeTranscriptWritePath(filePath);
   const liveBroadcast = options?.liveBroadcast === true;
+  const writeSeq = ++nextTranscriptWriteSeq;
+  recordLiveTranscriptQueued(normalizedPath, writeSeq, liveBroadcast);
   let pending = pendingTranscriptWrites.get(normalizedPath);
   if (!pending) {
-    pending = { chunks: [], timer: null, onTailHealed, allLiveBroadcast: liveBroadcast };
+    pending = { chunks: [], timer: null, onTailHealed, allLiveBroadcast: liveBroadcast, maxSeq: writeSeq };
     pendingTranscriptWrites.set(normalizedPath, pending);
   } else {
     if (!pending.onTailHealed && onTailHealed) {
@@ -8549,6 +8611,7 @@ function queueTranscriptWrite(
     if (!liveBroadcast) {
       pending.allLiveBroadcast = false;
     }
+    pending.maxSeq = writeSeq;
   }
   pending.chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk, "utf8"));
   if (pending.timer) return;
@@ -89297,6 +89360,28 @@ export function createAgentChatService(args: {
     emitTransientChatEnvelope(sessionId, { type: "session_meta_updated", toolUse: toolUse ?? [] });
   };
 
+  const resolveSummaryModel = (
+    provider: AgentChatProvider,
+    liveSession: Pick<AgentChatSessionSummary, "model" | "modelId"> | null | undefined,
+    persisted: Pick<PersistedChatState, "model" | "modelId"> | null | undefined,
+  ): { model: string; hydratedModelId: AgentChatSessionSummary["modelId"] } => {
+    const fallbackModel = liveSession?.model ?? persisted?.model ?? fallbackModelForProvider(provider);
+    const hydratedModelId = liveSession?.modelId
+      ?? persisted?.modelId
+      ?? resolveModelIdFromStoredValue(fallbackModel, provider)
+      ?? (provider === "opencode" || provider === "pi"
+        ? (provider === "pi" ? getDynamicPiModelDescriptors()[0]?.id : DEFAULT_OPENCODE_MODEL_ID)
+        : provider === "cursor"
+          ? DEFAULT_CURSOR_DESCRIPTOR?.id
+          : provider === "droid"
+            ? DEFAULT_DROID_DESCRIPTOR?.id
+          : provider === "muse"
+            ? getDefaultModelDescriptor("muse")?.id
+          : undefined);
+    const model = provider === "opencode" || provider === "pi" ? (hydratedModelId ?? fallbackModel) : fallbackModel;
+    return { model, hydratedModelId };
+  };
+
   const summarizeSessionRow = async (
     row: ReturnType<ReturnType<typeof createSessionService>["list"]>[number],
     scope: SummaryCallScope = createSummaryCallScope(),
@@ -89335,20 +89420,7 @@ export function createAgentChatService(args: {
         }) ?? row;
       }
     }
-    const fallbackModel = liveSession?.model ?? persisted?.model ?? fallbackModelForProvider(provider);
-    const hydratedModelId = liveSession?.modelId
-      ?? persisted?.modelId
-      ?? resolveModelIdFromStoredValue(fallbackModel, provider)
-      ?? (provider === "opencode" || provider === "pi"
-        ? (provider === "pi" ? getDynamicPiModelDescriptors()[0]?.id : DEFAULT_OPENCODE_MODEL_ID)
-        : provider === "cursor"
-          ? DEFAULT_CURSOR_DESCRIPTOR?.id
-          : provider === "droid"
-            ? DEFAULT_DROID_DESCRIPTOR?.id
-          : provider === "muse"
-            ? getDefaultModelDescriptor("muse")?.id
-          : undefined);
-    const model = provider === "opencode" || provider === "pi" ? (hydratedModelId ?? fallbackModel) : fallbackModel;
+    const { model, hydratedModelId } = resolveSummaryModel(provider, liveSession, persisted);
     const claudeBackgroundJobShort = provider === "claude"
       ? liveManaged?.claudeBackgroundJobShort ?? persisted?.claudeBackgroundJobShort ?? null
       : null;
@@ -90097,7 +90169,8 @@ export function createAgentChatService(args: {
 
     for (const row of rows) {
       if (!isChatToolType(row.toolType) || row.archivedAt != null) continue;
-      const liveManaged = managedSessions.get(row.id) ?? null;
+      const rawManaged = managedSessions.get(row.id) ?? null;
+      const liveManaged = rawManaged && !rawManaged.deleted ? rawManaged : null;
       const liveSession = liveManaged?.session ?? null;
       // Live sessions carry every roster field in memory; resting sessions read
       // the stamped fact cache (or pending coalesced persist) once without disk
@@ -90107,20 +90180,7 @@ export function createAgentChatService(args: {
       if (surface === "automation") continue;
       const lineage = collectSpawnLineageFields(liveSession, persisted);
       const provider = liveSession?.provider ?? persisted?.provider ?? providerFromToolType(row.toolType);
-      const fallbackModel = liveSession?.model ?? persisted?.model ?? fallbackModelForProvider(provider);
-      const hydratedModelId = liveSession?.modelId
-        ?? persisted?.modelId
-        ?? resolveModelIdFromStoredValue(fallbackModel, provider)
-        ?? (provider === "opencode" || provider === "pi"
-          ? (provider === "pi" ? getDynamicPiModelDescriptors()[0]?.id : DEFAULT_OPENCODE_MODEL_ID)
-          : provider === "cursor"
-            ? DEFAULT_CURSOR_DESCRIPTOR?.id
-            : provider === "droid"
-              ? DEFAULT_DROID_DESCRIPTOR?.id
-              : provider === "muse"
-                ? getDefaultModelDescriptor("muse")?.id
-                : undefined);
-      const model = provider === "opencode" || provider === "pi" ? (hydratedModelId ?? fallbackModel) : fallbackModel;
+      const { model } = resolveSummaryModel(provider, liveSession, persisted);
       const pending = liveManaged ? pendingCoalescedPersists.get(row.id) : undefined;
       const awaitingInput = liveManaged
         ? hasLivePendingInput(liveManaged)
@@ -90197,10 +90257,12 @@ export function createAgentChatService(args: {
     if (!trimmed) return null;
     const row = sessionService.get(trimmed);
     if (!row || !isChatToolType(row.toolType)) return null;
-    const liveSession = managedSessions.get(trimmed)?.session ?? null;
+    const rawManaged = managedSessions.get(trimmed) ?? null;
+    const liveManaged = rawManaged && !rawManaged.deleted ? rawManaged : null;
+    const liveSession = liveManaged?.session ?? null;
     const persisted = liveSession ? null : readPersistedStateReadOnly(trimmed);
     const provider = liveSession?.provider ?? persisted?.provider ?? providerFromToolType(row.toolType);
-    const model = liveSession?.model ?? persisted?.model ?? fallbackModelForProvider(provider);
+    const { model } = resolveSummaryModel(provider, liveSession, persisted);
     return {
       title: row.title ?? null,
       laneId: row.laneId,
@@ -107449,7 +107511,7 @@ ${schedule.prompt}`
     listSessions,
     listRosterLiveSessions,
     getRunMetaLight,
-    getKnownLiveTranscriptFlushRange: readKnownLiveTranscriptFlushRange,
+    getKnownLiveTranscriptFlushState: readKnownLiveTranscriptFlushState,
     listProviderAccountChatLoad,
     listSubagentLinks,
     listCliChildSessions,

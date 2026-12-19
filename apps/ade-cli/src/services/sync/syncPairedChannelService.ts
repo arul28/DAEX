@@ -520,7 +520,7 @@ export function createSyncPairedChannelService<TPeer extends object>(
           clearDrainTimer();
           return;
         }
-        if (args.getBufferedAmount(peer) <= JSON_RPC_DROPPABLE_NOTIFY_PENDING_LIMIT_BYTES) {
+        if (args.getBufferedAmount(peer) + pendingWriteBytes <= JSON_RPC_DROPPABLE_NOTIFY_PENDING_LIMIT_BYTES) {
           clearDrainTimer();
           drainCallback?.();
         }
@@ -685,7 +685,7 @@ export function createSyncPairedChannelService<TPeer extends object>(
             offset,
             Math.min(bytes.byteLength, offset + RPC_DATA_CHUNK_BYTES),
           );
-          if (offset > 0 && overBudget(chunk.byteLength)) {
+          if (overBudget(chunk.byteLength)) {
             closeOverBudget(bytes, label, offset, chunk.byteLength);
             return;
           }

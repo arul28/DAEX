@@ -7129,8 +7129,9 @@ export function createPtyService({
           entry.recentOutputChars -= headChunk.length;
         } else {
           const excess = entry.recentOutputChars - LIVE_TRANSCRIPT_TAIL_BUFFER_CHARS;
-          entry.recentOutputChunks[entry.recentOutputHead] = headChunk.slice(excess);
-          entry.recentOutputChars -= excess;
+          const nextHead = tailString(headChunk, headChunk.length - excess);
+          entry.recentOutputChunks[entry.recentOutputHead] = nextHead;
+          entry.recentOutputChars -= headChunk.length - nextHead.length;
           break;
         }
       }

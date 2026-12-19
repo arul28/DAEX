@@ -6694,8 +6694,8 @@ async function openKvDbOnce(
             // and abandon an in-flight settle over a duplicate packet.
             if (settleTupleChange) candidateSettleTuple.push(settleTupleChange);
           }
-          if (touchedTables.has("terminal_sessions") && purgeRetiredTerminalSessions(db) > 0) {
-            touchedTables.add("terminal_sessions");
+          if (touchedTables.has("terminal_sessions")) {
+            purgeRetiredTerminalSessions(db);
           }
           runStatement(db, "commit");
         } catch (err) {
