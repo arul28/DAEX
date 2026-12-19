@@ -23,7 +23,8 @@ export function AnotherDeviceSignInPanel({
 }) {
   const streamerMode = useStreamerMode();
   const link = prompt.verificationUriComplete ?? prompt.verificationUri;
-  const { copy, copied } = useCopyToClipboard({
+  const needsCode = streamerMode && !prompt.verificationUriComplete;
+  const { copy, isCopied } = useCopyToClipboard({
     // Through the main process: `navigator.clipboard` is not reliable here.
     write: async (value) => {
       const writeClipboardText = window.ade?.app?.writeClipboardText;
@@ -67,7 +68,11 @@ export function AnotherDeviceSignInPanel({
       <div style={quiet}>
         Sign in there and this computer signs in too. Your password is never typed on this computer.
       </div>
-      {streamerMode ? <div style={quiet}>Streamer mode hides the QR image and code.</div> : (
+      {streamerMode ? (
+        <div style={quiet}>
+          {needsCode ? "Open the link there, then copy and paste the hidden code." : "Streamer mode hides the QR image and code."}
+        </div>
+      ) : (
         <div style={quiet}>
           Or open <span style={{ fontFamily: MONO_FONT }}>{prompt.verificationUri.replace(/^https?:\/\//, "")}</span>{" "}
           on another device and enter this code:
@@ -80,14 +85,19 @@ export function AnotherDeviceSignInPanel({
       >
         {prompt.userCode}
       </div>
-      <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+      <div style={{ display: "flex", flexWrap: "wrap", justifyContent: "center", alignItems: "center", gap: 10 }}>
         <span style={{ display: "inline-flex", alignItems: "center", gap: 6, ...quiet }}>
           <CircleNotch size={13} weight="bold" className="animate-spin" />
           Waiting for you to sign in…
         </span>
-        <button type="button" style={textButton} onClick={() => void copy(link)}>
-          {copied ? "Link copied" : "Copy link"}
+        <button type="button" style={textButton} onClick={() => void copy(link, "link")}>
+          {isCopied("link") ? "Link copied" : "Copy link"}
         </button>
+        {needsCode ? (
+          <button type="button" style={textButton} onClick={() => void copy(prompt.userCode, "code")}>
+            {isCopied("code") ? "Code copied" : "Copy code"}
+          </button>
+        ) : null}
         <button type="button" style={textButton} onClick={onCancel}>
           Cancel
         </button>

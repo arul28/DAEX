@@ -116,7 +116,11 @@ struct CloudSignInStepDetail: View {
         // url_paste and device: set only for a change of the link or the
         // code, or a start error. api_key: the instruction.
         if let reason = signIn.reason {
-          line(reason)
+          if streamerMode, let code = signIn.userCode, !code.isEmpty {
+            line(reason.replacingOccurrences(of: code, with: StreamerMode.hidden))
+          } else {
+            line(reason)
+          }
         }
         if let time = cloudSignInTimeLine(expiresAt: signIn.expiresAt) {
           line(time, muted: true)
