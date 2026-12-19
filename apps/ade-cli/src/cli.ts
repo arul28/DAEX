@@ -1230,6 +1230,7 @@ export type FormatterId =
   | "pr-detail"
   | "pr-checks"
   | "pr-comments"
+  | "pr-comments-full"
   | "chat-list"
   | "chat-summary"
   | "groups-list"
@@ -1606,7 +1607,7 @@ export type CliPlan =
        * one unambiguous "Attached …" line or a line with the word "failed" in
        * it, so even a naive grep catches the difference.
        */
-      proofFiling?: { command: string; verify: boolean };
+      proofFiling?: { command: string; verify: boolean; reuse?: boolean };
       /**
        * The text a PR command sent, and the PR it named, for the notes the
        * summary prints for the reader. `ref` is absent for a PR being made.
@@ -2756,7 +2757,7 @@ export const HELP_BY_COMMAND: Record<string, string> = lazyRecord(() => ({
   ${BRAND.NAME} Link
 
   Build a shareable deeplink URL for a lane, Work session, file, commit, artifact, branch, PR, or Linear issue.
-  The URL is printed and (unless --no-clipboard) copied to the clipboard.
+  Outside agent sessions the URL is copied to the clipboard by default; inside an agent session clipboard copy is skipped unless --copy/--clipboard is passed.
 
     $ daex link lane <lane-uuid>
     $ daex link session <session-id> [--lane <lane-uuid>]
@@ -2769,10 +2770,11 @@ export const HELP_BY_COMMAND: Record<string, string> = lazyRecord(() => ({
     $ daex link <url>                               Round-trip parse + re-emit a deeplink
 
   Flags:
-    --ade           Emit the custom "daex://" form. Defaults to the https mirror.
-    --no-envelope   Skip best-effort repo/branch/PR envelope lookup.
-    --web           Emit the hosted web client URL (app.ade-app.dev).
-    --no-clipboard  Print the URL but do not copy it to the system clipboard.
+    --ade                Emit the custom "daex://" form. Defaults to the https mirror.
+    --no-envelope        Skip best-effort repo/branch/PR envelope lookup.
+    --web                Emit the hosted web client URL (app.ade-app.dev).
+    --copy, --clipboard  Copy the URL to the system clipboard (opt-in inside agent sessions).
+    --no-clipboard       Print the URL without copying it to the system clipboard.
 `,
   skill: `${ADE_BANNER}
   ${BRAND.NAME} Skills
@@ -3270,7 +3272,7 @@ ${LANES_CLOUD_HELP}  daex lanes defaults [--text|--json]
                                                     Delete a merged/closed PR's branch (local too, unless --keep-local)
     $ daex prs link --lane <lane> --url <pr-url>    Point a lane at an existing GitHub PR
     $ daex prs checks <pr> --text                   Show the CI rollup + per-check rows ("not run" = nothing verified the commit)
-    $ daex prs comments <pr> --text                 Show unresolved review work
+    $ daex prs comments <pr> [--full] --text        Show unresolved review work (--full prints untruncated bodies + replies)
     $ daex prs reply <pr> --thread <id> --body "..." Reply to one review thread
     $ daex prs comment-edit <pr> --comment <id> --body "..."
                                                     Edit an issue or review comment
@@ -4116,7 +4118,7 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
     $ daex proof list --text                        List captured artifacts
     $ daex proof capture --caption "Done"           Capture the lane's Mac Desktop display
     $ daex proof capture --real-screen --caption "Done"  Capture the whole real screen
-    $ daex proof attach "$TMPDIR/proof.png" --caption "Done" Attach an existing image/video
+    $ daex proof attach "$TMPDIR/proof.png" --caption "Done" [--reuse] Attach an existing image/video (--reuse returns existing authorized cite on duplicate)
     $ daex proof publish --pr 12 <id> <id>          Post chosen proof to a PR as one comment (gh 2.99+)
     $ daex proof publish --pr 12 --replace <id>     Same, and delete your earlier ${BRAND.NAME} proof comments on it
     $ daex proof publish --pr 12 --in-body          Upload the proof the PR text cites, in place (gh 2.99+)
@@ -4168,9 +4170,10 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
 
   ${BRAND.NAME} hashes every proof file. An attach whose bytes match earlier proof in
   this project (a renamed copy included) fails with PROOF_DUPLICATE. When you
-  can read the earlier proof, --text prints its cite: line on stdout. Otherwise
-  record fresh proof here. Coordinators can review and publish their spawned
-  subagents' proof across lanes.
+  can read the earlier proof, --text prints its cite: line on stdout, and
+  passing --reuse exits 0 with that existing citation (unauthorized cross-chat
+  or cross-lane duplicates still fail). Otherwise record fresh proof here.
+  Coordinators can review and publish their spawned subagents' proof across lanes.
   An attached video whose own creation time is before the chat's request is
   kept, marked older in the proof drawer, and the command prints a warning.
 `,
@@ -5358,6 +5361,7 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
     --include-ended, --all
                          Include ended browser sessions in browser sessions output.
     --timeout-ms <n>     Wait timeout for browser wait/fill/click readiness.
+    --visible            For browser wait: wait for visual visibility only (allows pointer-events: none and disabled targets).
     --network-idle       Alias for browser wait --load-state network-idle.
     --network-idle-ms <n>
                          Quiet window required for network-idle wait (default 500).
@@ -5480,6 +5484,8 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
     $ daex scene preview /tmp/chart.html --text        Preview a scene file
     $ daex scene preview /tmp/chart.html --theme light  In the light theme
     $ daex scene preview /tmp/chart.html --width 980   At another frame width (default 720)
+    $ daex scene preview /tmp/chart.html --out /tmp/scene.png  Write PNG to a chosen path instead of the shared cache
+    $ daex scene preview /tmp/chart.html --no-cache    Check the scene without writing a PNG to the shared cache
     $ cat draft.md | daex scene preview - --text        A fence or a body on stdin
 `,
   tests: `${ADE_BANNER}
@@ -6618,8 +6624,8 @@ function refuseRemovedFlags(args: readonly string[], removed: Readonly<Record<st
  */
 function refuseUnknownSubcommand(command: string, domain: string, sub: string): never {
   throw new CliUsageError(
-    `'ade ${command} ${sub}' is not a command; see 'daex help ${command}'. `
-    + `To call a service action by name: daex actions run ${domain}.<action> (daex actions list --domain ${domain}).`,
+    `'${BRAND.CLI} ${command} ${sub}' is not a command; see '${BRAND.CLI} help ${command}'. `
+    + `To call a service action by name: ${BRAND.CLI} actions run ${domain}.<action> (${BRAND.CLI} actions list --domain ${domain}).`,
   );
 }
 
@@ -12309,10 +12315,12 @@ function buildPrPlan(args: string[], explicitProjectRoot: string | null = null):
         ),
       ],
     };
-  if (sub === "comments" || sub === "review-comments")
+  if (sub === "comments" || sub === "review-comments") {
+    const full = readFlag(args, ["--full"]);
     return {
       kind: "execute",
       label: "PR comments",
+      formatter: full ? "pr-comments-full" : "pr-comments",
       steps: [
         actionCallStep(
           "result",
@@ -12321,6 +12329,7 @@ function buildPrPlan(args: string[], explicitProjectRoot: string | null = null):
         ),
       ],
     };
+  }
   if (sub === "rerun" || sub === "rerun-failed-checks")
     return {
       kind: "execute",
@@ -12993,7 +13002,12 @@ function buildPrPlan(args: string[], explicitProjectRoot: string | null = null):
 
   if (sub === "merge") {
     throw new CliUsageError(
-      "Unknown prs subcommand 'merge'. Did you mean `daex prs land`? (Use `daex prs auto-merge <pr> on` to arm auto-merge.)",
+      `Unknown prs subcommand 'merge'. Did you mean \`${BRAND.CLI} prs land\`? (Use \`${BRAND.CLI} prs auto-merge <pr> on\` to arm auto-merge.)`,
+    );
+  }
+  if (sub === "watches" || sub === "watch-list") {
+    throw new CliUsageError(
+      `Unknown prs subcommand '${sub}'. Did you mean \`${BRAND.CLI} prs watch-status\`?`,
     );
   }
   return refuseUnknownSubcommand("prs", "pr", sub);
@@ -17552,10 +17566,12 @@ function buildScenePlan(args: string[]): CliPlan {
   // Flags with values come out first: `ade scene --theme light preview f`
   // would otherwise read `light` as the verb. `--theme --width 980` reports
   // the missing theme value instead of eating `--width` and losing the width.
-  rejectFlagOperands(args, ["--theme", "--width"]);
+  rejectFlagOperands(args, ["--theme", "--width", "--out"]);
   const theme = readValue(args, ["--theme"]);
   if (theme && theme !== "dark" && theme !== "light") throw new CliUsageError("--theme is dark or light.");
   const widthRaw = readValue(args, ["--width"]);
+  const outRaw = readValue(args, ["--out"]);
+  const noCache = readFlag(args, ["--no-cache"]);
   const stdin = args.includes("-");
   const sub = firstPositional(args);
   if (!sub || sub === "help") return { kind: "help", text: HELP_BY_COMMAND.scene };
@@ -17569,6 +17585,7 @@ function buildScenePlan(args: string[]): CliPlan {
       throw new CliUsageError(`--width is a number of CSS px from ${SCENE_PREVIEW_WIDTH.min} to ${SCENE_PREVIEW_WIDTH.max}.`);
     }
   }
+  const outPath = outRaw ? resolveCliPathArg(outRaw) : undefined;
   // A bare "-" (stdin) is not a positional to firstPositional, which skips flags.
   const target = stdin ? "-" : firstPositional(args);
   if (!target) throw new CliUsageError("daex scene preview needs a file, or - for stdin: daex scene preview /tmp/chart.html");
@@ -17590,6 +17607,8 @@ function buildScenePlan(args: string[]): CliPlan {
         source,
         ...(theme ? { theme } : {}),
         ...(width ? { width } : {}),
+        ...(outPath ? { outPath, ...proofCallerRootArgs() } : {}),
+        ...(noCache ? { noCache: true } : {}),
       }),
     ],
   };
@@ -18480,6 +18499,7 @@ function buildProofPlan(args: string[], explicitProjectRoot: string | null = nul
   if (sub === "attach") {
     const verify = !readFlag(args, ["--no-verify"]);
     readFlag(args, ["--verify"]);
+    const reuse = readFlag(args, ["--reuse"]);
     const caption = readValue(args, ["--caption", "--description", "--desc"]);
     const rawPath = requireValue(
       readValue(args, ["--path"]) ?? firstPositional(args),
@@ -18497,7 +18517,7 @@ function buildProofPlan(args: string[], explicitProjectRoot: string | null = nul
       kind: "execute",
       label: "proof attach",
       formatter: "proof-filed",
-      proofFiling: { command: "proof attach", verify },
+      proofFiling: { command: "proof attach", verify, reuse },
       steps: [
         actionCallStep(
           "result",
@@ -23526,6 +23546,7 @@ function buildBrowserPlanWithLiteralTail(args: string[], literalTail: string[]):
     const targetArgs = readBrowserClickTargetArgs(args);
     const url = readValue(args, ["--url"]);
     const loadState = readValue(args, ["--load-state", "--state"]) ?? (readFlag(args, ["--network-idle"]) ? "network-idle" : null);
+    const visible = readFlag(args, ["--visible"]);
     if (!url && !loadState && Object.keys(targetArgs).length === 0) {
       throw new CliUsageError("browser wait requires --selector, --text-match, --test-id, --element, --handle, --url, or --load-state.");
     }
@@ -23542,6 +23563,7 @@ function buildBrowserPlanWithLiteralTail(args: string[], literalTail: string[]):
             ...targetArgs,
             ...(url ? { url } : {}),
             ...(loadState ? { loadState } : {}),
+            ...(visible ? { visible: true } : {}),
             timeoutMs: readNumberOption(args, ["--timeout-ms", "--timeout"]),
             networkIdleMs: readNumberOption(args, ["--network-idle-ms", "--idle-ms"]),
           }),
@@ -43689,7 +43711,7 @@ function formatPrChecks(value: unknown): string {
   )}`;
 }
 
-function formatPrComments(value: unknown): string {
+function formatPrComments(value: unknown, options: { full?: boolean } = {}): string {
   const threads = firstArray(value, ["reviewThreads", "threads"]);
   const comments = firstArray(value, ["comments", "issueComments"]);
   const lines = [`${BRAND.NAME} PR comments`];
@@ -43707,15 +43729,50 @@ function formatPrComments(value: unknown): string {
       `  GitHub said: ${threadsUnavailable}`,
     );
   }
-  if (threads.length > 0) {
-    lines.push(
-      "",
-      renderTable(
+  const full = options.full === true;
+  if (full) {
+    for (const thread of threads) {
+      const threadComments = Array.isArray(thread.comments)
+        ? thread.comments.filter(isRecord)
+        : [];
+      const state = thread.isResolved ? "resolved" : "open";
+      const location = `${asString(thread.path) ?? "(unknown file)"}${thread.line ? `:${String(thread.line)}` : ""}`;
+      lines.push(
+        "",
+        `thread ${String(thread.id ?? "?")}  ${thread.isOutdated === true ? `${state} (outdated)` : state}  ${location}`,
+      );
+      if (threadComments.length > 0) {
+        for (const entry of threadComments) {
+          const author = asString(entry.author) ?? asString(entry.user) ?? "unknown";
+          const body = typeof entry.body === "string" ? entry.body : String(entry.body ?? "");
+          lines.push(`  @${author}:`, ...body.split(/\r?\n/).map((line) => `    ${line}`));
+        }
+      } else {
+        const body = typeof thread.body === "string" ? thread.body : String(thread.body ?? "");
+        if (body) lines.push(...body.split(/\r?\n/).map((line) => `  ${line}`));
+      }
+    }
+    for (const comment of comments) {
+      const author = asString(comment.author) ?? asString(comment.user) ?? "unknown";
+      const body = typeof comment.body === "string" ? comment.body : String(comment.body ?? "");
+      lines.push(
+        "",
+        `comment ${String(comment.id ?? "?")}  @${author}`,
+        ...body.split(/\r?\n/).map((line) => `  ${line}`),
+      );
+    }
+  } else {
+    const cutNote = "Some comments were truncated. Pass --full (or --json) to read them in full.";
+    let printedCutNote = false;
+    let hasHiddenReplies = false;
+    if (threads.length > 0) {
+      const renderedThreads = renderTable(
         ["thread", "state", "file", "comment"],
         threads.map((thread) => {
           const threadComments = Array.isArray(thread.comments)
             ? thread.comments.filter(isRecord)
             : [];
+          if (threadComments.length > 1) hasHiddenReplies = true;
           const first = threadComments[0] ?? {};
           // Outdated unresolved threads still block "all conversations
           // resolved"; they are listed so they can be resolved here too.
@@ -43729,14 +43786,13 @@ function formatPrComments(value: unknown): string {
         }),
         "(no review threads)",
         // `prs resolve-thread` takes the id; a shortened one names nothing.
-        { fullColumns: ["thread"] },
-      ),
-    );
-  }
-  if (comments.length > 0) {
-    lines.push(
-      "",
-      renderTable(
+        { fullColumns: ["thread"], cutNote },
+      );
+      if (renderedThreads.includes(cutNote)) printedCutNote = true;
+      lines.push("", renderedThreads);
+    }
+    if (comments.length > 0) {
+      const renderedComments = renderTable(
         ["id", "author", "comment"],
         comments.map((comment) => [
           comment.id,
@@ -43744,8 +43800,14 @@ function formatPrComments(value: unknown): string {
           comment.body,
         ]),
         "(no issue comments)",
-      ),
-    );
+        printedCutNote ? {} : { cutNote },
+      );
+      if (renderedComments.includes(cutNote)) printedCutNote = true;
+      lines.push("", renderedComments);
+    }
+    if (hasHiddenReplies && !printedCutNote) {
+      lines.push("", "Some thread replies were omitted. Pass --full (or --json) to read them in full.");
+    }
   }
   if (threads.length === 0 && comments.length === 0 && !threadsUnavailable)
     lines.push("(no comments)");
@@ -45009,6 +45071,14 @@ function formatProofPublished(value: unknown): string {
 
 function formatProofFiled(value: unknown): string {
   const record = isRecord(value) ? value : {};
+  if (record.reused === true) {
+    const cite = asString(record.cite);
+    const existingId = asString(record.existingArtifactId);
+    return [
+      ...(cite ? [`cite: ${cite}`] : []),
+      `Reused existing proof artifact${existingId ? ` ${existingId}` : ""}.`,
+    ].join("\n");
+  }
   const artifacts = firstArray(record, ["artifacts"]);
   const confirmation = asString(record.confirmation) ?? "";
   const warnings = readProofWarnings(record);
@@ -47152,6 +47222,8 @@ function formatTextOutput(
       return formatPrChecks(value);
     case "pr-comments":
       return formatPrComments(value);
+    case "pr-comments-full":
+      return formatPrComments(value, { full: true });
     case "chat-list":
       return formatChatList(value);
     case "chat-summary":
@@ -49673,6 +49745,15 @@ async function executePlan(
           if (plan.proofFiling) {
             const details = error instanceof CliToolError && isRecord(error.details) ? error.details : null;
             const duplicate = details?.code === PROOF_DUPLICATE_CODE ? details : null;
+            const existingCite = duplicate ? asString(duplicate.cite) : null;
+            if (plan.proofFiling.reuse && duplicate && existingCite) {
+              return {
+                ok: true,
+                reused: true,
+                existingArtifactId: asString(duplicate.existingArtifactId),
+                cite: existingCite,
+              };
+            }
             // Every way a filing command can fail says "failed" in one line,
             // whether the runtime refused the path, the roots, or the caller
             // root. A caller that only greps stderr must not have to know

@@ -228,11 +228,14 @@ export function createBuiltInBrowserDesktopBridgeClient(args: {
     // reply after an event-loop stall always wins while long waits (>120s)
     // still receive a larger RPC transport budget.
     const rpcTimeoutMs = Math.max(120_000, timeoutMs + 5_000);
+    const tabHint = typeof requestParams.tabId === "string" && requestParams.tabId.trim()
+      ? ` (tab ${requestParams.tabId.trim()})`
+      : "";
     try {
       return await raceWithTimeout(
         c.request(`built_in_browser.${method}`, requestParams, { timeoutMs: rpcTimeoutMs }),
         timeoutMs,
-        `Desktop browser bridge call ${method} timed out after ${timeoutMs}ms.`,
+        `Desktop browser bridge call ${method}${tabHint} timed out after ${timeoutMs}ms.`,
       );
     } catch (error) {
       // The desktop answered with an error (a bad selector, a missing

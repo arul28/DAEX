@@ -376,6 +376,12 @@ function targetAsTyped(parsed: ParsedCli): ParsedCli {
       if (primary === "git") {
         throw new CliUsageError("git does not accept --machine or --all-machines. Use: daex shell start --machine <name> --wait -- git ...");
       }
+      if (primary === "actions") {
+        throw new CliUsageError(
+          `${BRAND.CLI} ${typed} runs on this machine only; --machine and --all-machines don't apply to it. `
+          + `For read-only inspection or running commands on another machine, use \`${BRAND.CLI} shell start --machine <name> --no-code --wait -- <cmd>\`.`,
+        );
+      }
       throw new CliUsageError(
         `${BRAND.CLI} ${typed} runs on this machine only; --machine and --all-machines don't apply to it. `
         + "Commands that run on another machine: chat, lanes, groups, shell, terminal, projects, usage, drafts, apple, expo, android, asc, link, screen (mac-desktop, windows-desktop), app-control, files push|pull, providers status, secrets list|copy; daex doctor --machine reads another machine's health.",

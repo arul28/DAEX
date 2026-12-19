@@ -534,7 +534,7 @@ Pull requests
                                                     Delete a merged/closed PR's branch (local too, unless --keep-local)
     $ daex prs link --lane <lane> --url <pr-url>    Point a lane at an existing GitHub PR
     $ daex prs checks <pr> --text                   Show the CI rollup + per-check rows ("not run" = nothing verified the commit)
-    $ daex prs comments <pr> --text                 Show unresolved review work
+    $ daex prs comments <pr> [--full] --text        Show unresolved review work (--full prints untruncated bodies + replies)
     $ daex prs reply <pr> --thread <id> --body "..." Reply to one review thread
     $ daex prs comment-edit <pr> --comment <id> --body "..."
                                                     Edit an issue or review comment
@@ -1518,7 +1518,7 @@ Proof and computer use
     $ daex proof list --text                        List captured artifacts
     $ daex proof capture --caption "Done"           Capture the lane's Mac Desktop display
     $ daex proof capture --real-screen --caption "Done"  Capture the whole real screen
-    $ daex proof attach "$TMPDIR/proof.png" --caption "Done" Attach an existing image/video
+    $ daex proof attach "$TMPDIR/proof.png" --caption "Done" [--reuse] Attach an existing image/video (--reuse returns existing authorized cite on duplicate)
     $ daex proof publish --pr 12 <id> <id>          Post chosen proof to a PR as one comment (gh 2.99+)
     $ daex proof publish --pr 12 --replace <id>     Same, and delete your earlier DAEX proof comments on it
     $ daex proof publish --pr 12 --in-body          Upload the proof the PR text cites, in place (gh 2.99+)
@@ -1570,9 +1570,10 @@ Proof and computer use
 
   DAEX hashes every proof file. An attach whose bytes match earlier proof in
   this project (a renamed copy included) fails with PROOF_DUPLICATE. When you
-  can read the earlier proof, --text prints its cite: line on stdout. Otherwise
-  record fresh proof here. Coordinators can review and publish their spawned
-  subagents' proof across lanes.
+  can read the earlier proof, --text prints its cite: line on stdout, and
+  passing --reuse exits 0 with that existing citation (unauthorized cross-chat
+  or cross-lane duplicates still fail). Otherwise record fresh proof here.
+  Coordinators can review and publish their spawned subagents' proof across lanes.
   An attached video whose own creation time is before the chat's request is
   kept, marked older in the proof drawer, and the command prints a warning.
 
@@ -2595,6 +2596,7 @@ DAEX browser
     --include-ended, --all
                          Include ended browser sessions in browser sessions output.
     --timeout-ms <n>     Wait timeout for browser wait/fill/click readiness.
+    --visible            For browser wait: wait for visual visibility only (allows pointer-events: none and disabled targets).
     --network-idle       Alias for browser wait --load-state network-idle.
     --network-idle-ms <n>
                          Quiet window required for network-idle wait (default 500).

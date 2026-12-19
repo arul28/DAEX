@@ -98,7 +98,9 @@ const HELP_LINK = [
   "  --no-envelope   Skip the best-effort lookup of repo/branch/PR and of the",
   "                  computer and project a lane, chat or PR link opens on",
   "  --web           Emit the hosted web client form (app.ade-app.dev)",
-  "  --no-clipboard  Print the URL but don't copy to clipboard",
+  "  --copy, --clipboard",
+  "                  Copy the URL to the system clipboard (default outside agent sessions)",
+  "  --no-clipboard  Print the URL without copying to the system clipboard",
 ].join("\n");
 
 const HELP_LINEAR = [
@@ -345,7 +347,7 @@ function buildLinkPlan(args: string[]): LinkPlan {
     return { result: { output: `${HELP_LINK}\n`, exitCode: 0 } };
   }
   const flags = extractFlags(args, {
-    booleans: ["ade", "web", "no-envelope", "no-clipboard"],
+    booleans: ["ade", "web", "no-envelope", "copy", "clipboard", "no-clipboard"],
     valued: ["pr", "branch", "lane", "line"],
   });
   const positional = flags.positional;
@@ -354,8 +356,16 @@ function buildLinkPlan(args: string[]): LinkPlan {
   if (wantsAde && wantsWeb) {
     throw new CliDeeplinkUsageError("--web cannot be combined with --ade");
   }
+  const wantsCopy = flags.booleans.has("copy") || flags.booleans.has("clipboard");
+  const wantsNoClipboard = flags.booleans.has("no-clipboard");
+  if (wantsCopy && wantsNoClipboard) {
+    throw new CliDeeplinkUsageError("--copy/--clipboard cannot be combined with --no-clipboard");
+  }
   const form = wantsAde ? "ade" : "https";
-  const skipClipboard = flags.booleans.has("no-clipboard");
+  const inAgentSession = Boolean(
+    process.env.ADE_CHAT_SESSION_ID?.trim() || process.env.DAEX_CHAT_SESSION_ID?.trim(),
+  );
+  const skipClipboard = wantsNoClipboard || (inAgentSession && !wantsCopy);
   const noEnvelope = flags.booleans.has("no-envelope");
   const plan = (target: DeeplinkTarget, envelopeContext?: LinkEnvelopeContext): LinkPlan => ({
     target,

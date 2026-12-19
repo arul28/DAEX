@@ -590,12 +590,36 @@ export function createBuiltInBrowserTabCapabilities(deps: BuiltInBrowserTabCapab
     }
   };
 
+  const emulationChains = new WeakMap<BrowserTabState, Promise<void>>();
+  const emulationChangedAtMs = new WeakMap<BrowserTabState, number>();
+
+  const enqueueEmulation = <T>(tab: BrowserTabState, task: () => Promise<T>): Promise<T> => {
+    const previous = emulationChains.get(tab) ?? Promise.resolve();
+    const run = previous.then(task);
+    const settled = run.then(
+      () => {
+        emulationChangedAtMs.set(tab, Date.now());
+      },
+      () => undefined,
+    );
+    emulationChains.set(tab, settled);
+    void settled.finally(() => {
+      if (emulationChains.get(tab) === settled) emulationChains.delete(tab);
+    });
+    return run;
+  };
+
+  const settleEmulation = async (tab: BrowserTabState): Promise<void> => {
+    await (emulationChains.get(tab) ?? Promise.resolve());
+  };
+
+  const lastEmulationChangedAtMs = (tab: BrowserTabState): number => emulationChangedAtMs.get(tab) ?? 0;
+
   /**
-   * Re-applies the tab's override after a navigation.
+   * Re-applies the tab's override after a navigation or fit-scale resize.
    *
-   * The debugger hold normally keeps Chromium's override alive across
-   * navigations, but a cross-process swap can still drop it; re-sending is
-   * idempotent and costs one CDP round trip on a tab that is already emulating.
+   * Serialized onto the per-tab emulation chain so screenshots and proofs can
+   * await `settleEmulation(tab)` instead of racing an in-flight override.
    */
   const reapplyTabEmulation = (tab: BrowserTabState): void => {
     if (!tab.emulation) return;
@@ -603,15 +627,17 @@ export function createBuiltInBrowserTabCapabilities(deps: BuiltInBrowserTabCapab
     if (wc.isDestroyed() || !wc.debugger.isAttached()) return;
     // The applied scale is only known once the override lands, and a parked
     // view is boxed at that scale, so the view is re-placed after it.
-    void sendEmulationCommands(tab, tab.emulation).then(
-      () => deps.onTabEmulationChanged?.(tab.id),
-      (error) => {
-        logger()?.debug("built_in_browser.emulation_reapply_failed", {
-          tabId: tab.id,
-          err: errorMessage(error),
-        });
-      },
-    );
+    void enqueueEmulation(tab, async () => {
+      if (!tab.emulation) return;
+      if (tab.webContents.isDestroyed() || !tab.webContents.debugger.isAttached()) return;
+      await sendEmulationCommands(tab, tab.emulation);
+      deps.onTabEmulationChanged?.(tab.id);
+    }).catch((error) => {
+      logger()?.debug("built_in_browser.emulation_reapply_failed", {
+        tabId: tab.id,
+        err: errorMessage(error),
+      });
+    });
   };
 
   /** The scale Chromium draws an emulating tab at: what its override last applied. */
@@ -629,35 +655,40 @@ export function createBuiltInBrowserTabCapabilities(deps: BuiltInBrowserTabCapab
     const next = resolveBuiltInBrowserEmulation(input);
     const wc = tab.webContents;
     await runTracedTabCapability(tab, "setEmulation", input, async () => {
-      if (next) {
-        // Chromium reverts every Emulation.* override when the CDP session that
-        // set it detaches, so an override has to own a debugger hold for as long
-        // as it is in force. This is the whole reason presets used to relabel
-        // the toolbar without ever re-laying-out the page.
-        await acquireDebuggerHold(tab, "emulation");
-        try {
-          await sendEmulationCommands(tab, next);
-        } catch (error) {
-          releaseDebuggerHold(tab, "emulation");
-          throw error;
+      await enqueueEmulation(tab, async () => {
+        if (next) {
+          // Chromium reverts every Emulation.* override when the CDP session that
+          // set it detaches, so an override has to own a debugger hold for as long
+          // as it is in force. This is the whole reason presets used to relabel
+          // the toolbar without ever re-laying-out the page.
+          await acquireDebuggerHold(tab, "emulation");
+          try {
+            await sendEmulationCommands(tab, next);
+          } catch (error) {
+            releaseDebuggerHold(tab, "emulation");
+            throw error;
+          }
+        } else if (tab.debuggerHolds.has("emulation")) {
+          try {
+            await sendEmulationCommands(tab, null);
+          } finally {
+            releaseDebuggerHold(tab, "emulation");
+          }
+        } else {
+          await withTemporaryDebugger(wc, () => sendEmulationCommands(tab, null));
         }
-      } else if (tab.debuggerHolds.has("emulation")) {
-        try {
-          await sendEmulationCommands(tab, null);
-        } finally {
-          releaseDebuggerHold(tab, "emulation");
-        }
-      } else {
-        await withTemporaryDebugger(wc, () => sendEmulationCommands(tab, null));
-      }
-      tab.emulation = next;
+        tab.emulation = next;
+      });
     });
     // A person or an agent chose this tab's size: a phone watching it stops
     // laying it out at phone size until its watch ends.
     remoteViewport.yieldTo(tab.id);
     deps.onTabEmulationChanged?.(tab.id);
-    await deps.waitForObservationPaint(tab);
+    // Notify the renderer before waiting for paint so an attended pane can
+    // compute and send its updated letterbox bounds while we settle.
     emitStatus();
+    await deps.waitForObservationPaint(tab);
+    await settleEmulation(tab);
     return {
       tabId: tab.id,
       emulation: next,
@@ -2322,6 +2353,8 @@ export function createBuiltInBrowserTabCapabilities(deps: BuiltInBrowserTabCapab
   return {
     setEmulation,
     reapplyTabEmulation,
+    settleEmulation,
+    lastEmulationChangedAtMs,
     emulationInputScale,
     setZoom,
     applyTabZoom,
