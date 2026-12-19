@@ -50,12 +50,14 @@ import {
   secureWriteFileWithinRoot,
   readFileWithinRootSecure,
   secureWriteAtomicWithinRoot,
+  assertSaveReconciled,
   withUserPath,
 } from "../shared/utils";
 import { createFileWatcherService } from "./fileWatcherService";
 import { markFeatureFound } from "../onboarding/featureFound";
 import { createFileSearchIndexService } from "./fileSearchIndexService";
 import { nonAsarFs } from "../shared/nonAsarFs";
+import { pathKey } from "../shared/pathCompare";
 import { removeTreeOffProcess } from "../shared/removeTreeOffProcess";
 import { AdeExpectedError, markExpected } from "../../../shared/expectedError";
 import { BRAND } from "../../../shared/brand";
@@ -727,27 +729,35 @@ export function createFileService({
   laneService: FileServiceLaneAdapter;
   onLaneWorktreeMutation?: (args: { laneId: string; reason: string }) => void;
   externalWorkspaces?: ExternalFilesWorkspaceRegistry;
-  /** The project whose chat pictures `readFile` may return (`.ade/attachments`). */
+  /** The project owning chat attachments and the host’s temporary cache. */
   projectRoot?: string;
 }) {
   const watcherService = createFileWatcherService();
   const indexService = createFileSearchIndexService();
   // Record the order on the recovery read, even if a conflict or a lost
   // acknowledgement means there won't be another write on this connection.
-  const recoveredSaves = new Map<string, number>();
-  function checkSaveOrder(order: FilesWriteTextArgs["editorSave"], phase: "read" | "write" | "retry"): void {
+  const recoveredSaves = new Map<string, Map<string, number>>();
+  function checkSaveOrder(
+    workspace: FilesWorkspace, relative: string, order: FilesWriteTextArgs["editorSave"], phase: "read" | "write" | "retry",
+  ): void {
     if (order === undefined) return;
     if (typeof order?.id !== "string" || !order.id || order.id.length > 128
       || !Number.isSafeInteger(order.sequence) || order.sequence <= 0) throw new Error("Invalid editor save order.");
-    const last = recoveredSaves.get(order.id) ?? 0;
+    const orders = recoveredSaves.get(workspace.id);
+    const key = createHash("sha256").update(pathKey(relative)).update("\0").update(order.id).digest("hex");
+    const last = orders?.get(key) ?? 0;
     // A transport may replay a lost read with identical arguments.
     if (order.sequence < last || (phase !== "read" && order.sequence === last)) {
       throw new Error("A newer save has already been checked. Your edits are still open.");
     }
+    // Never evict a live fence to accept another request. Even when full,
+    // existing saves can finish and another workspace is unaffected.
+    if (!last && orders && orders.size >= 65_536) {
+      throw new Error("This workspace has reached its save recovery limit. Your edits are still open.");
+    }
     if (phase !== "write") {
-      recoveredSaves.delete(order.id);
-      recoveredSaves.set(order.id, order.sequence);
-      if (recoveredSaves.size > 1024) recoveredSaves.delete(recoveredSaves.keys().next().value!);
+      if (orders) orders.set(key, order.sequence);
+      else recoveredSaves.set(workspace.id, new Map([[key, order.sequence]]));
     }
   }
 
@@ -1450,15 +1460,19 @@ export function createFileService({
 
     async readFile(args: FilesReadFileArgs): Promise<FileContent> {
       const workspace = resolveWorkspace(args.workspaceId);
-      checkSaveOrder(args.editorSave, "read");
       // A chat's picture, by the absolute path its transcript lists. Only a
       // lane of this project reads one, and never a lane-sharing guest.
       if (projectRoot && workspace.laneId && !args.refuseIgnored && isAbsolutePathAnyPlatform(args.path)) {
         const picture = await readChatAttachmentPicture(projectRoot, args.path, imageLimitFor(args));
         if (picture) return picture;
       }
-      const { absPath, normalizedRel } = ensureSafePath(workspace.rootPath, args.path);
+      const recovery = args.editorSave !== undefined && !args.refuseIgnored;
+      const { absPath, normalizedRel } = ensureSafePath(workspace.rootPath, args.path, { allowMissing: recovery });
       if (args.refuseIgnored) await assertSharedReadable(workspace.rootPath, normalizedRel, absPath);
+      if (recovery) {
+        checkSaveOrder(workspace, assertMutablePathAllowed(workspace.rootPath, args.path), args.editorSave, "read");
+        assertSaveReconciled(absPath, projectRoot);
+      }
       const stat = await nonAsarFs.promises.stat(absPath);
       if (!stat.isFile()) {
         throw new Error("Path is not a file.");
@@ -1701,9 +1715,10 @@ export function createFileService({
         }
         content = Buffer.concat([existing, chunk]);
       }
-      checkSaveOrder(args.editorSave, retry ? "retry" : "write");
+      checkSaveOrder(workspace, normalizedRel, args.editorSave, retry ? "retry" : "write");
       withUserPath(() => secureWriteAtomicWithinRoot(
-        workspace.rootPath, args.path, content, retry ? Buffer.from(retry.expectedText, "utf8") : undefined,
+        workspace.rootPath, args.path, content,
+        retry || args.editorSave ? { projectRoot, expected: retry ? Buffer.from(retry.expectedText, "utf8") : undefined } : undefined,
       ));
       const receipt: FilesWriteReceipt = {
         path: normalizedRel,
@@ -1893,6 +1908,7 @@ export function createFileService({
 
     dispose(): void {
       watcherService.disposeAll();
+      recoveredSaves.clear();
       releaseIdleCaches();
     }
   };

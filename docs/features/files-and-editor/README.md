@@ -149,8 +149,17 @@ On retry, the host stops older requests for that save, compares the original
 bytes and asks the operating system to keep the file it replaces. If that
 file contains a competing edit, the host restores it over its own unchanged
 write. If another writer has already replaced that write too, the warning
-names the retained file beside it. A volume without safe replacement support
-refuses automatic replacement. Ordinary saves still use one replacing rename.
+names a `daex-save-….txt` file on the host. It points to a private recovery
+folder beside it. A host restart with that marker still present also stops
+recovery. Compare the files in the folder with the live file and draft.
+Keep any wanted edits, then move the marker aside before retrying.
+
+Checked replacements leave the displaced file in a private temporary
+folder so an editor with an open handle can still finish writing. The
+host uses its temporary directory or, on a separate project volume, the
+project's ignored `cache/tmp`. Files remain until that storage is cleared.
+Recovery stops if neither location supports safe replacement. Ordinary
+first saves use one replacing rename.
 
 ## File watching
 

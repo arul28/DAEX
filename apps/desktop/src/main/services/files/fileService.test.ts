@@ -288,6 +288,7 @@ describe("fileService", () => {
 
   it("writes workspace text atomically for any resolved workspace and reports real failures", async () => {
     const rootPath = fs.mkdtempSync(path.join(os.tmpdir(), "ade-file-service-write-"));
+    vi.spyOn(os, "tmpdir").mockReturnValue(rootPath);
     const laneService = createLaneServiceStub(rootPath);
     const service = createFileService({ laneService });
 
@@ -313,8 +314,21 @@ describe("fileService", () => {
       expect(() => service.writeWorkspaceText({
         ...file, editorSave: { ...editorSave, sequence: 1 }, text: "late",
       })).toThrow(/newer save/);
-      retry("# new\n", "é\r\n");
       const notes = path.join(rootPath, "docs", "notes.md");
+      // The fence belongs to this file, even when two requests share an id.
+      const sibling = { ...file, path: "other.md" };
+      service.writeWorkspaceText({ ...sibling, text: "unrelated", editorSave: { ...editorSave, sequence: 1 } });
+      expect(fs.readFileSync(path.join(rootPath, sibling.path), "utf8")).toBe("unrelated");
+
+      // Another editor can still have the old file open after the swap.
+      const writer = fs.openSync(notes, "r+");
+      try {
+        retry("# new\n", "é\r\n");
+        fs.writeSync(writer, "late edit");
+        expect(fs.fstatSync(writer).nlink).toBeGreaterThan(0);
+      } finally {
+        fs.closeSync(writer);
+      }
       expect(fs.readFileSync(notes, "utf8")).toBe("é\r\n");
       // Write to the actual file immediately before the OS exchange. A final
       // check followed by a blind rename would silently lose this writer.
@@ -333,6 +347,28 @@ describe("fileService", () => {
       fs.unlinkSync(notes);
       expect(() => retry("", "stale")).toThrow();
       expect(fs.readdirSync(path.dirname(notes))).toEqual([]);
+      fs.writeFileSync(notes, "è\r\n");
+
+      // Simulate a host dying with the new bytes visible and the competing
+      // edit still awaiting verification. Even a fresh service must stop.
+      const interrupted = vi.spyOn(exchange, "replaceKeepingOriginal").mockImplementationOnce((target, staged) => {
+        fs.writeFileSync(target, "competing");
+        replace(target, staged);
+        throw new Error("host stopped");
+      });
+      const restarted = createFileService({ laneService: createLaneServiceStub(rootPath) });
+      try {
+        expect(() => retry("è\r\n", "new")).toThrow(/interrupted/);
+        expect(fs.readFileSync(notes, "utf8")).toBe("new");
+        expect(() => restarted.writeWorkspaceText({
+          ...file, editorSave: { ...editorSave, sequence: 1 }, text: "late",
+        })).toThrow(/interrupted/);
+        await expect(restarted.readFile({ ...file, editorSave })).rejects.toThrow(/interrupted/);
+      } finally {
+        interrupted.mockRestore();
+        restarted.dispose();
+      }
+      fs.unlinkSync(notes);
 
       // A replace is a new inode: an edited script keeps its executable bit
       // and a .env keeps its owner-only bits. A new file keeps the default.

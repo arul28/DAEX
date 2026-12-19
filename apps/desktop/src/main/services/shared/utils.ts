@@ -7,8 +7,11 @@
 
 import fs from "node:fs";
 import { nonAsarFs } from "./nonAsarFs";
-import { replaceKeepingOriginal } from "./replaceKeepingOriginal";
+import { replaceKeepingOriginal, ReplacementRefused } from "./replaceKeepingOriginal";
+import os from "node:os";
+import { resolveAdeLayout } from "../../../shared/adeLayout";
 import path from "node:path";
+import { pathKey, pathsEqual } from "./pathCompare";
 import { promisify } from "node:util";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { spawnAsync } from "./childProcessTree";
@@ -806,31 +809,104 @@ function verifyRetryFile(root: string, target: string, expected: Buffer): void {
   throw new Error("The file changed on disk. Your edits are still open.");
 }
 
-/** Verify the file displaced by the OS, not merely the one we read before
- * the swap. Restore a competing edit only over our own unchanged write. */
-function finishRetry(root: string, target: string, original: string, expected: Buffer, sent: Buffer): void {
-  try {
-    verifyRetryFile(root, original, expected);
-  } catch (conflict) {
-    let retained = original;
-    try {
-      verifyRetryFile(root, target, sent);
-      retained = replaceKeepingOriginal(target, original);
-      verifyRetryFile(root, retained, sent);
-      nonAsarFs.unlinkSync(retained);
-    } catch {
-      throw new Error(`Another edit was saved beside this file at ${path.basename(retained)}. Your edits are still open.`);
-    }
-    throw conflict;
-  }
-  nonAsarFs.unlinkSync(original);
+type SaveCheck = { projectRoot?: string; expected?: Buffer };
+
+function recoveryMarker(folder: string, target: string): string {
+  return path.join(folder, `daex-save-${createHash("sha256").update(pathKey(target)).digest("hex")}.txt`);
 }
 
-export function secureWriteAtomicWithinRoot(root: string, candidate: string, text: string | Buffer, expected?: Buffer): string {
-  const initialTarget = prepareMutationTargetWithinRoot(root, candidate, expected === undefined);
-  if (expected !== undefined) {
-    verifyRetryFile(root, initialTarget.targetPath, expected);
-    if (expected.equals(typeof text === "string" ? Buffer.from(text) : text)) return initialTarget.targetPath;
+function interruptedSave(marker: string): Error {
+  const where = pathsEqual(path.dirname(marker), os.tmpdir()) ? "computer’s temporary folder" : "project’s cache/tmp folder";
+  return new Error(`A save was interrupted. Open ${path.basename(marker)} in the ${where} to find the recovery folder. Your edits are still open.`);
+}
+
+/** An exchange can put the sent text at the live path before we know whether
+ * it displaced a competing edit. Check the marker even after a host restart. */
+export function assertSaveReconciled(target: string, projectRoot?: string): void {
+  const check = (folder: string) => {
+    const marker = recoveryMarker(folder, target);
+    if (nonAsarFs.lstatSync(marker, { throwIfNoEntry: false })) throw interruptedSave(marker);
+  };
+  check(os.tmpdir());
+  if (projectRoot) check(resolveAdeLayout(projectRoot).tmpDir);
+}
+
+// An open file descriptor can receive edits even after the OS exchanges the
+// files. Keep the displaced inode in a private temporary directory. On a
+// separate project volume use the host's ignored cache, never a tracked path.
+function recoveryFolder(target: string, projectRoot?: string): string {
+  const device = nonAsarFs.lstatSync(target).dev;
+  if (nonAsarFs.statSync(os.tmpdir()).dev === device) return os.tmpdir();
+  if (projectRoot) {
+    const root = realpathExisting(projectRoot);
+    const temporary = resolveAdeLayout(root).tmpDir;
+    const folder = secureMkdirWithinRoot(root, temporary);
+    if (pathsEqual(folder, temporary) && nonAsarFs.statSync(folder).dev === device) return folder;
+  }
+  throw new Error("No safe temporary folder is available on this volume. Your edits are still open.");
+}
+
+function writeCheckedFile(root: string, candidate: string, initial: string, text: Buffer, expected: Buffer, projectRoot?: string): string {
+  verifyRetryFile(root, initial, expected);
+  if (expected.equals(text)) return initial;
+
+  const folder = recoveryFolder(initial, projectRoot);
+  const marker = recoveryMarker(folder, initial);
+  const dir = nonAsarFs.mkdtempSync(path.join(folder, "daex-recovery-"));
+  const staged = path.join(dir, "contents");
+  // Only the marker moves. Windows forbids renaming the directory while
+  // another editor still has the displaced file open.
+  try {
+    nonAsarFs.writeFileSync(marker, path.basename(dir), { flag: "wx", mode: 0o600 });
+  } catch (error) {
+    nonAsarFs.rmdirSync(dir);
+    if ((error as NodeJS.ErrnoException).code === "EEXIST") throw interruptedSave(marker);
+    throw error;
+  }
+  let target: string;
+  let original: string;
+  let exchanging = false;
+  try {
+    writeFileByDescriptor(staged, text, undefined, existingFileMode(initial));
+    target = prepareMutationTargetWithinRoot(root, candidate, false).targetPath;
+    if (!pathsEqual(target, initial)) throw new Error("The file moved while saving.");
+    exchanging = true;
+    original = replaceKeepingOriginal(target, staged);
+  } catch (error) {
+    // Never discard a file that might have belonged to another writer.
+    if (exchanging && !(error instanceof ReplacementRefused)) throw interruptedSave(marker);
+    nonAsarFs.rmSync(staged, { force: true });
+    if (nonAsarFs.readdirSync(dir).length === 0) nonAsarFs.rmdirSync(dir);
+    nonAsarFs.unlinkSync(marker);
+    throw error;
+  }
+  try {
+    verifyRetryFile(dir, original, expected);
+  } catch (conflict) {
+    try {
+      // Roll back over our own unchanged write only. Retain both files and
+      // the marker if a second change races the rollback.
+      verifyRetryFile(root, target, text);
+      const displaced = replaceKeepingOriginal(target, original);
+      verifyRetryFile(dir, displaced, text);
+    } catch {
+      throw interruptedSave(marker);
+    }
+    nonAsarFs.unlinkSync(marker);
+    throw conflict;
+  }
+  nonAsarFs.unlinkSync(marker);
+  return target;
+}
+
+export function secureWriteAtomicWithinRoot(root: string, candidate: string, text: string | Buffer, editor?: SaveCheck): string {
+  const initialTarget = prepareMutationTargetWithinRoot(root, candidate, editor?.expected === undefined);
+  if (editor) {
+    assertSaveReconciled(initialTarget.targetPath, editor.projectRoot);
+    if (editor.expected !== undefined) {
+      return writeCheckedFile(root, candidate, initialTarget.targetPath, typeof text === "string" ? Buffer.from(text) : text,
+        editor.expected, editor.projectRoot);
+    }
   }
   const tmpPath = path.join(
     initialTarget.parentPath,
@@ -844,22 +920,13 @@ export function secureWriteAtomicWithinRoot(root: string, candidate: string, tex
     typeof text === "string" ? "utf8" : undefined,
     existingFileMode(initialTarget.targetPath),
   );
-  let ownsStagedFile = true;
   try {
-    const { targetPath } = prepareMutationTargetWithinRoot(root, candidate, expected === undefined);
-    if (expected !== undefined) {
-      if (targetPath !== initialTarget.targetPath) throw new Error("The file moved while saving.");
-      const original = replaceKeepingOriginal(targetPath, tmpPath);
-      // On Unix the temporary name now belongs to the displaced original.
-      ownsStagedFile = false;
-      finishRetry(root, targetPath, original, expected, typeof text === "string" ? Buffer.from(text) : text);
-    } else {
-      nonAsarFs.renameSync(tmpPath, targetPath);
-    }
+    const { targetPath } = prepareMutationTargetWithinRoot(root, candidate);
+    nonAsarFs.renameSync(tmpPath, targetPath);
     return targetPath;
   } catch (error) {
     try {
-      if (ownsStagedFile) nonAsarFs.unlinkSync(tmpPath);
+      nonAsarFs.unlinkSync(tmpPath);
     } catch {
       // ignore cleanup errors
     }
