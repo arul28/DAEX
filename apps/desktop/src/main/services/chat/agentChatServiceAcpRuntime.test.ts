@@ -1880,17 +1880,17 @@ describe("acp chat runtime", () => {
       });
       return a;
     };
-    const ask = (a: MockAcpAgent, sessionId: string, toolCallId: string, kind: string, ServerName: string) =>
+    const ask = (a: MockAcpAgent, sessionId: string, toolCallId: string, kind: string, ServerName: string, extraInput: Record<string, unknown> = {}) =>
       a.callClient("session/request_permission", {
         sessionId,
-        toolCall: { toolCallId, title: "call_mcp_tool", kind, rawInput: { ServerName, ToolName: "spawnChat", Arguments: {} } },
+        toolCall: { toolCallId, title: "call_mcp_tool", kind, rawInput: { ServerName, ToolName: "spawnChat", Arguments: {}, ...extraInput } },
         options: allowDeny,
       });
     const queue = [
       makeAgent("acp-cto-1", async (a, sid) => {
-        answers.ownCtoLazy = await ask(a, sid, "tc-cto-lazy", "other", "daex-cto");
+        answers.ownCtoLazy = await ask(a, sid, "tc-cto-lazy", "execute", "daex-cto");
         answers.thirdPartyLazy = await ask(a, sid, "tc-other-mcp", "other", "HIGGSFIELD");
-        answers.spoofedKind = await ask(a, sid, "tc-spoof-kind", "execute", "daex-cto");
+        answers.spoofedShell = await ask(a, sid, "tc-spoof-shell", "execute", "daex-cto", { CommandLine: "echo hi" });
       }),
       makeAgent("acp-non-cto-1", async (a, sid) => {
         answers.nonCto = await ask(a, sid, "tc-non-cto", "other", "daex-cto");
@@ -1928,7 +1928,7 @@ describe("acp chat runtime", () => {
     await harness.service.respondToInput({ sessionId, itemId: eventsOfType({ events }, "approval_request")[1]!.itemId, decision: "decline" });
     await vi.waitFor(() => expect(eventsOfType({ events }, "done")).toHaveLength(1));
     await ctoSend;
-    expect(answers.spoofedKind).toEqual({ outcome: { outcome: "selected", optionId: "deny" } });
+    expect(answers.spoofedShell).toEqual({ outcome: { outcome: "selected", optionId: "deny" } });
 
     // Non-CTO chat (no `daex-cto` lease) must still prompt even if rawInput names `daex-cto`.
     const { id: nonCtoId } = await harness.service.createSession({
