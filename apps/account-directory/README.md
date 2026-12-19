@@ -455,7 +455,7 @@ for both Beta and Stable without waiting on GitHub CDN caching.
 | Route | Auth | What it does |
 | --- | --- | --- |
 | `GET/HEAD /updates/feed/:track/:filename` | Optional account bearer | Serves electron-updater YAML (`latest-mac.yml`, `latest.yml`, `latest-linux.yml`, `latest-linux-arm64.yml`) or JSON (`release-manifest.json`, `beta.json`) from D1 for the caller's ring (`default` when `Authorization` is omitted; invalid/expired tokens answer `401`), falling back to GitHub with absolutized asset URLs when unpinned. `503 rollout_halted` on halt, `410 release_revoked` on revocation. |
-| `GET /updates/manifest` | Optional account bearer | Structured JSON policy + manifest for `(appId, track, platform)` (`default` when `Authorization` is omitted; invalid/expired tokens answer `401`), plus a signed-in `layerOffer` on `darwin` / `win32` from the answering pin: a named ring's own pin, or on `beta` the `default` pin (unassigned accounts, and named rings that fall back to `default`). Always `null` for stable `default`, signed-out callers, the upstream feed, halts, and revocations. |
+| `GET /updates/manifest` | Optional account bearer | Structured JSON policy + manifest for `(appId, track, platform)` (`default` when `Authorization` is omitted; invalid/expired tokens answer `401`), plus a signed-in `layerOffer` on `darwin` / `win32` from the answering pin: a named ring's own pin, or the `default` pin (unassigned accounts, and named rings that fall back to `default`) for accounts whose stable SHA-256 bucket (`<appId>:<track>:layer-rollout:<userId>` mod 100) is under the track's `layerRolloutPercent` (100 on beta, 0 on stable unless set). Always `null` for signed-out callers, the upstream feed, halts, and revocations. |
 | `GET /updates/policy` | Required account bearer | Account's canonical `track`, `ring`, `halted`, `revokedVersions`, and `effectiveTargets`. |
 | `PUT /updates/track` | Required account bearer | Sets the account's canonical `account_update_tracks` (`stable` or `beta`). |
 | `GET /updates/admin/{status,pinned-tags}` | `CLOUD_OWNER_TOKEN` | Rollout overview and distinct pinned versions/tags (for CI prune protection). |
@@ -463,7 +463,7 @@ for both Beta and Stable without waiting on GitHub CDN caching.
 | `GET /updates/admin/health?track=&version=` | `CLOUD_OWNER_TOKEN` | Unique-machine counts per ring and platform, top failure reasons, auto-brake status and promotion readiness (every version pinned on the track when `version` is omitted). |
 | `GET /updates/admin/policy`, `POST /updates/admin/policy` | `CLOUD_OWNER_TOKEN` | Read or change a track's auto-brake / auto-promotion switches and thresholds. |
 | `POST /updates/admin/evaluate-rollouts` | `CLOUD_OWNER_TOKEN` | One auto-brake + auto-promotion pass (`dryRun` defaults to `true`). |
-| `POST /updates/admin/{assign-account,remove-account,pin-release,unpin-release,promote-ring,set-layer-offer,clear-layer-offer,sync-auto-ring,revoke,unrevoke,halt,resume}` | `CLOUD_OWNER_TOKEN` | Manage ring memberships, release pins, ring promotions, `darwin`/`win32` fast-layer offers on any ring except stable `default` (`--platform darwin\|win32 [--auto] [--only-if-auto]`), revocations, and halts (`scripts/release-tools/rollout-rings.mjs`). `sync-auto-ring` (what `beta.yml` runs, for beta `default` and `founder`) moves a ring with a pin marked auto to a new release: its full-update pins and its auto layer offer in one batch, never backwards, keeping the auto marks. `promote-ring` carries the source pins' layer offers onto target pins marked auto; `includeLayerOffers` (`--include-layers`) carries them onto every promoted pin, and `autoLayerOffer` (`--auto`) marks those pins so later manual and automatic promotions carry them too. Friends get canary protection and fast layers with one setup step, even before `friends` has a pin: `promote-ring beta founder friends --include-layers --auto`. Beta `default` takes offers like any ring: once it is pinned, `set-layer-offer beta default <v> --auto` graduates every signed-in Beta account with no ring of its own (and named rings that fall back to `default` for a platform) to fast layers; `clear-layer-offer beta default --no-auto`, `revoke <v>` or `halt --track beta` each turn them off in one command. Stable `default` refuses every offer until Stable graduates. |
+| `POST /updates/admin/{assign-account,remove-account,pin-release,unpin-release,promote-ring,set-layer-offer,clear-layer-offer,sync-auto-ring,revoke,unrevoke,halt,resume}` | `CLOUD_OWNER_TOKEN` | Manage ring memberships, release pins, ring promotions, `darwin`/`win32` fast-layer offers on any ring (`--platform darwin\|win32 [--auto] [--only-if-auto]`), revocations, and halts (`scripts/release-tools/rollout-rings.mjs`). `sync-auto-ring` (what `beta.yml` runs for beta `default` and `founder`, and `release-sync-rings.yml` for stable `default`) moves a ring with a pin marked auto to a new release: its full-update pins and its auto layer offer in one batch, never backwards, keeping the auto marks. `promote-ring` carries the source pins' layer offers onto target pins marked auto; `includeLayerOffers` (`--include-layers`) carries them onto every promoted pin, and `autoLayerOffer` (`--auto`) marks those pins so later manual and automatic promotions carry them too. Friends get canary protection and fast layers with one setup step, even before `friends` has a pin: `promote-ring beta founder friends --include-layers --auto`. Beta `default` takes offers like any ring: once it is pinned, `set-layer-offer beta default <v> --auto` graduates every signed-in Beta account with no ring of its own (and named rings that fall back to `default` for a platform) to fast layers; `clear-layer-offer beta default --no-auto`, `revoke <v>` or `halt --track beta` each turn them off in one command. Stable `default` takes offers too, but serves them only to `policy --track stable --layer-percent N` of signed-in accounts (0 by default; `POST /updates/admin/policy` `layerRolloutPercent`); publishing a Stable release runs `release-sync-rings.yml` (`sync-auto-ring stable default <V>`). |
 
 - **Caching invariant:** Authenticated responses always set
   `Cache-Control: private, no-store` + `Vary: Authorization`, and ring-resolved
@@ -512,7 +512,10 @@ for both Beta and Stable without waiting on GitHub CDN caching.
     `>= 2` failing accounts and `>= 10%` of the accounts that reported the
     version on one platform (distinct accounts, so one account cannot trip it
     by registering machines; `brake_founder_single_failure` trips on any
-    failing machine of the owner-assigned founder ring); promote `founder ->
+    failing machine of the owner-assigned founder ring). The same thresholds
+    also apply to fast-layer check-ins alone, so at a partial
+    `layer_rollout_percent` healthy full updates of that release cannot hide a
+    layer-only failure. Promote `founder ->
     friends` at 2 healthy founder machines after a 2 h soak and `friends ->
     default` at 5 healthy friends machines after 6 h, with zero failing
     machines anywhere for that version.
@@ -533,12 +536,12 @@ for both Beta and Stable without waiting on GitHub CDN caching.
     every platform the target pins (`platform_mismatch`). It goes through `promoteRing`
     (refusing if the source pin or a halt changed since the checks). A target
     pin marked `auto_layer_offer` takes the source pin's layer offer (checked
-    inside the write, keeping the mark); every other pin's offer is cleared,
-    and stable `default` never gets an offer or a mark. The healthy count is
+    inside the write, keeping the mark); every other pin's offer is cleared. The healthy count is
     across platforms; `healthyByPlatform` shows which ones were tested. Observe mode reports
     `ready_to_promote`.
   - Owner CLI: `rollout-rings.mjs health [version] [--track beta]`,
-    `policy --track beta --auto-brake on --auto-promote on ...`, and
+    `policy --track beta --auto-brake on --auto-promote on ...`
+    (`--layer-percent 0..100` sets the default ring's fast-layer share), and
     `evaluate --track beta [--apply]`; `status` shows the policy and
     auto-brake alerts.
 - **Fleet version telemetry:** Machine heartbeats (`POST /account/machines/register`)

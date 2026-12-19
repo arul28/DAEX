@@ -284,6 +284,7 @@ const SEQ_VERSION = /^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?$/;
  * every 1.2.145 beta and below 1.2.146-beta.1. `build-signed-layers.mjs`
  * checks every published layer release against this rule (assertSeqHistory).
  */
+// Mirrored by layerSeqForShellVersion in apps/desktop/src/main/services/shared/layers/layerStore.ts; keep in sync.
 export function layerSeqForVersion(version) {
   const match = SEQ_VERSION.exec(String(version ?? "").trim().replace(/^v/, ""));
   if (!match) throw new Error(`Cannot derive a layer seq from version ${version}.`);

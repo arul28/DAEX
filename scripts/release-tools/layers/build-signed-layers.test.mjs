@@ -367,10 +367,15 @@ test("the shell bundles parse no app, cloud, renderer or layer-only module", asy
   assert.deepEqual(leaks, [], "a shell entry imports past the shell boundary; import the small module directly");
 
   const shellFiles = listShellNativeFiles(repoRoot);
-  assert.ok(
-    !shellFiles.includes("apps/desktop/scripts/bundled-agent-skills.mjs"),
-    "bundled-agent-skills.mjs ships inside the Brain layer and must not bump shellNativeHash",
-  );
+  for (const devOnly of ["bundled-agent-skills.mjs", "bench-webclient.mjs", "demo/cdp.mjs", "lint-ratchet.mjs"]) {
+    assert.ok(
+      !shellFiles.includes(`apps/desktop/scripts/${devOnly}`),
+      `${devOnly} never ships in the shell and must not bump shellNativeHash`,
+    );
+  }
+  for (const shipped of ["after-pack-runtime-fixes.cjs", "build-capture-helper-win.mjs", "sentry-before-pack.cjs", "windows-authenticode.mjs"]) {
+    assert.ok(shellFiles.includes(`apps/desktop/scripts/${shipped}`), `${shipped} is packaging and stays in shellNativeHash`);
+  }
   assert.ok(
     shellFiles.some((file) => file.startsWith("apps/desktop/scripts/")),
     "real shell build/packaging scripts remain hashed into shellNativeHash",

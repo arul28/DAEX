@@ -356,11 +356,17 @@ Beta is an update track of the normal install, not a separate app: same
   - **Wire contract** (shared with the Traffic Cop and CI layer builder):
     `GET /updates/manifest?appId&platform&track&currentVersion&shellVersion[&layerId]`
     answers `{ version, layerOffer }` (signed-in only, on `darwin` or
-    `win32`: a named ring's own pin such as `founder` / `friends`, or on
-    `beta` the `default` pin, so every signed-in Beta account gets fast layers
-    once the owner offers them there. Stable `default` stays full-update only
-    until Stable graduates; signed-out callers, halts, and revocations always
-    get `null`. A signed-out machine never asks: it cannot send the health
+    `win32`: a named ring's own pin such as `founder` / `friends`, or the
+    track's `default` pin, served only to the track's `layerRolloutPercent`
+    share of signed-in accounts (`update_rollout_policies.layer_rollout_percent`;
+    default 100 on beta, 0 on stable). An account's place is a stable SHA-256
+    bucket of `<appId>:<track>:layer-rollout:<userId>` (0..99, served when
+    `bucket < percent`), so raising Stable `10 -> 25 -> 50 -> 100` only adds
+    accounts and `0` turns default-ring fast layers off at once
+    (`rollout-rings.mjs policy --track stable --layer-percent N`). Publishing a
+    Stable release (undraft) runs `release-sync-rings.yml`
+    (`sync-auto-ring stable default <V>`, a no-op unless a pin is marked
+    auto). Signed-out callers, halts, and revocations always get `null`. A signed-out machine never asks: it cannot send the health
     check-ins the auto-brake reads, so it keeps full updates). `layerOffer` is UNSIGNED: `{ schema: 1,
     kind: "renderer_only" | "desktop_and_brain" | "brain_only", version, seq,
     releaseUrl, signatureUrl, layerId?, downloadBytes? }`. The client fetches
