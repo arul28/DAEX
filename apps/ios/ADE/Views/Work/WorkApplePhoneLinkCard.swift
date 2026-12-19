@@ -137,7 +137,8 @@ struct WorkApplePhoneLinkCard: View {
   }
 
   private func font(_ size: CGFloat, _ weight: Font.Weight = .regular) -> Font {
-    let traits = UITraitCollection(preferredContentSizeCategory: UIContentSizeCategory(dynamicTypeSize))
+    let clamped = min(dynamicTypeSize, .accessibility2)
+    let traits = UITraitCollection(preferredContentSizeCategory: UIContentSizeCategory(clamped))
     return .system(size: UIFontMetrics(forTextStyle: .body).scaledValue(for: size, compatibleWith: traits), weight: weight)
   }
 
