@@ -169,7 +169,11 @@ export async function recordHealthReport(
         else excluded.outcome end,
       ring_name = excluded.ring_name,
       in_audience = max(update_health_reports.in_audience, excluded.in_audience),
-      update_kind = excluded.update_kind,
+      -- The kind stays with the kept failure, so a layer failure a full update
+      -- later recovered still counts as a layer failure for the brake.
+      update_kind = case
+        when update_health_reports.outcome != 'healthy' and excluded.outcome = 'healthy' then update_health_reports.update_kind
+        else excluded.update_kind end,
       shell_version = excluded.shell_version,
       updated_at = excluded.updated_at
   `).bind(

@@ -1632,6 +1632,8 @@ describe("Traffic Cop health check-ins, auto-brake and staged auto-promotion", (
     expect((await checkIn(h, first!, "k", fail)).status).toBe(200);
     expect(h.rows("select ring_name, in_audience from update_health_reports where update_kind = 'layer_fast'")).toEqual([{ ring_name: "default", in_audience: 1 }]);
     expect(await revocations(h)).toEqual([]);
+    // A full update that later works on that machine keeps its layer failure counted.
+    await checkIn(h, first!, "k", { track: "stable", version: V, platform: "darwin", outcome: "healthy", updateKind: "full" });
     expect((await checkIn(h, second!, "k", fail)).status).toBe(200);
     expect(await revocations(h)).toEqual([expect.objectContaining({ version: V, platform: "darwin" })]);
   });
