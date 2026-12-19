@@ -28,8 +28,14 @@ final class ChatThreadRegistry {
   private var touchedAt: [ChatThreadKey: UInt64] = [:]
   private var touchClock: UInt64 = 0
   private var attachCounts: [ChatThreadKey: Int] = [:]
+  /// Monotonic per-key attach/detach transition counter so an out-of-order
+  /// lower-priority `detach` task can never overwrite a newer `attach`.
+  private var attachGenerationByKey: [ChatThreadKey: UInt64] = [:]
   private var liveTurnKeys: Set<ChatThreadKey> = []
   private var resumePoints: [ChatThreadKey: ChatThreadResumePoint] = [:]
+  /// Highest engine `metadataRevision` recorded per key so a delayed queued
+  /// UI frame cannot overwrite a newer detached resume point or live-turn state.
+  private var metadataRevisionByKey: [ChatThreadKey: UInt64] = [:]
   private var liveBatches: [ChatThreadKey: [ChatThreadLiveEvent]] = [:]
   private var liveFlushScheduled = false
   /// Chats replaying missed events after a resumed subscribe. The host sends
@@ -79,7 +85,17 @@ final class ChatThreadRegistry {
   @discardableResult
   func model(for key: ChatThreadKey) -> ChatThreadModel {
     touch(key)
-    if let existing = models[key] { return existing }
+    if let existing = models[key] {
+      // If a warm unattached engine accumulated deferred live work while in
+      // the background, start folding it before the destination mounts so the
+      // first paint has current rows without waiting for `onAppear`.
+      if (attachCounts[key] ?? 0) == 0 {
+        Task(priority: .userInitiated) { [engine = existing.engine] in
+          await engine.flush()
+        }
+      }
+      return existing
+    }
     let model = makeModel(key: key)
     Task(priority: .userInitiated) { [engine = model.engine] in
       await engine.loadCache()
@@ -105,16 +121,40 @@ final class ChatThreadRegistry {
     Array(attachCounts.keys)
   }
 
-  /// A view is showing this chat: never evict it while attached.
+  /// A view is showing this chat: never evict it while attached, and flush any
+  /// deferred background log work synchronously on the engine before first paint.
   func attach(_ key: ChatThreadKey) -> ChatThreadModel {
-    attachCounts[key, default: 0] += 1
-    return model(for: key)
+    let previousCount = attachCounts[key] ?? 0
+    attachCounts[key] = previousCount + 1
+    var transitionGeneration: UInt64?
+    if previousCount == 0 {
+      let nextGeneration = (attachGenerationByKey[key] ?? 0) &+ 1
+      attachGenerationByKey[key] = nextGeneration
+      transitionGeneration = nextGeneration
+    }
+    let attachedModel = model(for: key)
+    if let generation = transitionGeneration {
+      if catchUps[key] == nil {
+        flushLiveBatch(for: key)
+      }
+      Task(priority: .userInitiated) { [engine = attachedModel.engine] in
+        await engine.setAttached(true, generation: generation)
+      }
+    }
+    return attachedModel
   }
 
   func detach(_ key: ChatThreadKey) {
     guard let count = attachCounts[key] else { return }
     if count <= 1 {
       attachCounts.removeValue(forKey: key)
+      let nextGeneration = (attachGenerationByKey[key] ?? 0) &+ 1
+      attachGenerationByKey[key] = nextGeneration
+      if let engine = models[key]?.engine {
+        Task(priority: .utility) {
+          await engine.setAttached(false, generation: nextGeneration)
+        }
+      }
     } else {
       attachCounts[key] = count - 1
     }
@@ -308,17 +348,36 @@ final class ChatThreadRegistry {
 
   // MARK: - Engine signals
 
-  func frameApplied(_ frame: ChatThreadFrame, key: ChatThreadKey) {
-    if let resumePoint = frame.resumePoint {
+  private func applyMetadata(
+    resumePoint: ChatThreadResumePoint?,
+    hasLiveTurn: Bool,
+    metadataRevision: UInt64,
+    key: ChatThreadKey
+  ) {
+    guard models[key] != nil else { return }
+    if let lastRevision = metadataRevisionByKey[key], metadataRevision < lastRevision {
+      return
+    }
+    metadataRevisionByKey[key] = metadataRevision
+    if let resumePoint {
       resumePoints[key] = resumePoint
     } else {
       resumePoints.removeValue(forKey: key)
     }
-    if frame.isStreamingTurn || frame.transcriptIndicatesActiveTurn {
+    if hasLiveTurn {
       liveTurnKeys.insert(key)
     } else if liveTurnKeys.remove(key) != nil {
       trimToWarmLimit()
     }
+  }
+
+  func frameApplied(_ frame: ChatThreadFrame, key: ChatThreadKey) {
+    applyMetadata(
+      resumePoint: frame.resumePoint,
+      hasLiveTurn: frame.isStreamingTurn || frame.transcriptIndicatesActiveTurn,
+      metadataRevision: frame.metadataRevision,
+      key: key
+    )
   }
 
   private func handle(_ signal: ChatThreadEngineSignal, key: ChatThreadKey) {
@@ -327,10 +386,23 @@ final class ChatThreadRegistry {
       guard let model = models[key] else { return }
       // Resume points must be current even before the coalescer applies the
       // frame, so a reconnect right now resumes from the right place.
-      if let resumePoint = frame.resumePoint { resumePoints[key] = resumePoint }
+      applyMetadata(
+        resumePoint: frame.resumePoint,
+        hasLiveTurn: frame.isStreamingTurn || frame.transcriptIndicatesActiveTurn,
+        metadataRevision: frame.metadataRevision,
+        key: key
+      )
       model.receive(frame)
-    case .needsSnapshot(let reason):
-      resumePoints.removeValue(forKey: key)
+    case .needsSnapshot(let reason, let metadataRevision):
+      if let lastRevision = metadataRevisionByKey[key], metadataRevision < lastRevision {
+        // Still forward the snapshot request, but do not roll back newer metadata.
+      } else {
+        metadataRevisionByKey[key] = metadataRevision
+        resumePoints.removeValue(forKey: key)
+        if liveTurnKeys.remove(key) != nil {
+          trimToWarmLimit()
+        }
+      }
       transport?.chatThreadRequestSnapshot(key, reason: reason)
     case .needsBoundaryPage:
       guard let engine = models[key]?.engine else { return }
@@ -343,6 +415,13 @@ final class ChatThreadRegistry {
         }
         await self.fetchOlderPage(key: key, engine: engine, request: request)
       }
+    case .resumeState(let resumePoint, let hasLiveTurn, let metadataRevision):
+      applyMetadata(
+        resumePoint: resumePoint,
+        hasLiveTurn: hasLiveTurn,
+        metadataRevision: metadataRevision,
+        key: key
+      )
     }
   }
 
@@ -398,7 +477,14 @@ final class ChatThreadRegistry {
   // MARK: - Internals
 
   private func makeModel(key: ChatThreadKey) -> ChatThreadModel {
-    let engine = ChatThreadEngine(key: key, store: store) { [weak self] signal in
+    let initiallyAttached = (attachCounts[key] ?? 0) > 0
+    let initialAttachGeneration = attachGenerationByKey[key] ?? 0
+    let engine = ChatThreadEngine(
+      key: key,
+      store: store,
+      initiallyAttached: initiallyAttached,
+      initialAttachGeneration: initialAttachGeneration
+    ) { [weak self] signal in
       Task { @MainActor in
         self?.handle(signal, key: key)
       }
@@ -493,6 +579,7 @@ final class ChatThreadRegistry {
     models.removeValue(forKey: key)
     touchedAt.removeValue(forKey: key)
     resumePoints.removeValue(forKey: key)
+    metadataRevisionByKey.removeValue(forKey: key)
     liveBatches.removeValue(forKey: key)
     liveTurnKeys.remove(key)
   }

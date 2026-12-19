@@ -250,7 +250,7 @@ extension RemoteRosterChat {
   }
 }
 
-private struct RemoteRosterTimestamp {
+struct RemoteRosterTimestamp: Equatable, Sendable {
   let timestamp: String
   let date: Date
 
@@ -258,11 +258,146 @@ private struct RemoteRosterTimestamp {
     guard let timestamp = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !timestamp.isEmpty else {
       return nil
     }
-    if let date = RemoteRosterTimestampFormatters.fractional.date(from: timestamp) {
-      return RemoteRosterTimestamp(timestamp: timestamp, date: date)
-    }
-    guard let date = RemoteRosterTimestampFormatters.wholeSeconds.date(from: timestamp) else { return nil }
+    guard let date = parseDate(timestamp) else { return nil }
     return RemoteRosterTimestamp(timestamp: timestamp, date: date)
+  }
+
+  /// Parse an RFC 3339 / ISO-8601 timestamp with exact UTC instant parity to
+  /// `ISO8601DateFormatter` (`.withInternetDateTime` + optional `.withFractionalSeconds`).
+  /// Uses a lock-protected bounded 2-generation cache and a fast ASCII RFC 3339
+  /// parser before falling back to locked `ISO8601DateFormatter` for unusual forms.
+  static func parseDate(_ raw: String?) -> Date? {
+    guard let raw, !raw.isEmpty else { return nil }
+    let trimmed = raw.first?.isWhitespace == true || raw.last?.isWhitespace == true
+      ? raw.trimmingCharacters(in: .whitespacesAndNewlines)
+      : raw
+    guard !trimmed.isEmpty else { return nil }
+    return RemoteRosterTimestampCache.shared.parse(trimmed)
+  }
+
+  /// Fast ASCII RFC 3339 parser exposed internally for unit-test parity checks.
+  /// Returns `nil` for any non-canonical or unusual format so callers fall back
+  /// to `ISO8601DateFormatter`.
+  static func fastParseASCII(_ raw: String) -> Date? {
+    guard let epochSeconds = fastParseASCIIEpochSeconds(raw) else { return nil }
+    return Date(timeIntervalSince1970: epochSeconds)
+  }
+
+  private static func fastParseASCIIEpochSeconds(_ raw: String) -> TimeInterval? {
+    // Minimum RFC 3339 length: "YYYY-MM-DDTHH:MM:SSZ" = 20 bytes.
+    // Maximum handled here: "YYYY-MM-DDTHH:MM:SS.mmm+HH:MM" = 29 bytes.
+    let utf8 = raw.utf8
+    let count = utf8.count
+    guard count >= 20 && count <= 32 else { return nil }
+    return raw.withCString { cstr -> TimeInterval? in
+      let p = UnsafeRawPointer(cstr).assumingMemoryBound(to: UInt8.self)
+      // Verify exact byte count matches UTF-8 length (reject embedded NUL).
+      guard p[count] == 0 else { return nil }
+
+      @inline(__always)
+      func digit(_ idx: Int) -> Int? {
+        let b = p[idx]
+        guard b >= 48 && b <= 57 else { return nil }
+        return Int(b - 48)
+      }
+
+      @inline(__always)
+      func twoDigits(_ idx: Int) -> Int? {
+        guard let a = digit(idx), let b = digit(idx + 1) else { return nil }
+        return a * 10 + b
+      }
+
+      guard let y0 = digit(0), let y1 = digit(1), let y2 = digit(2), let y3 = digit(3),
+            p[4] == 45, // '-'
+            let month = twoDigits(5),
+            p[7] == 45, // '-'
+            let day = twoDigits(8),
+            p[10] == 84, // 'T' (lowercase 't' falls back to ISO8601DateFormatter for OS parity)
+            let hour = twoDigits(11),
+            p[13] == 58, // ':'
+            let minute = twoDigits(14),
+            p[16] == 58, // ':'
+            let second = twoDigits(17)
+      else { return nil }
+
+      let year = y0 * 1000 + y1 * 100 + y2 * 10 + y3
+      // Keep fast path within modern proleptic Gregorian years; fall back to
+      // ICU for historical or far-future dates.
+      guard year >= 1970 && year <= 2200,
+            month >= 1 && month <= 12,
+            hour >= 0 && hour <= 23,
+            minute >= 0 && minute <= 59,
+            second >= 0 && second <= 59
+      else { return nil }
+
+      let isLeap = (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0)
+      let maxDay: Int
+      switch month {
+      case 1, 3, 5, 7, 8, 10, 12: maxDay = 31
+      case 4, 6, 9, 11: maxDay = 30
+      case 2: maxDay = isLeap ? 29 : 28
+      default: return nil
+      }
+      guard day >= 1 && day <= maxDay else { return nil }
+
+      var pos = 19
+      var fracSeconds: Double = 0.0
+      if pos < count && p[pos] == 46 { // '.'
+        pos += 1
+        let fracStart = pos
+        var fracValue = 0
+        var fracDigits = 0
+        while pos < count, let d = digit(pos) {
+          fracDigits += 1
+          // ISO8601DateFormatter preserves millisecond precision (1..3 digits).
+          // Fall back to ISO8601DateFormatter for >3 fractional digits to keep
+          // bit-exact parity across OS versions.
+          if fracDigits > 3 { return nil }
+          fracValue = fracValue * 10 + d
+          pos += 1
+        }
+        guard fracStart < pos else { return nil }
+        if fracDigits == 1 {
+          fracValue *= 100
+        } else if fracDigits == 2 {
+          fracValue *= 10
+        }
+        fracSeconds = Double(fracValue) / 1000.0
+      }
+
+      guard pos < count else { return nil }
+      let tzByte = p[pos]
+      let tzOffsetSeconds: Int
+      if tzByte == 90 { // 'Z' (lowercase 'z' falls back to ISO8601DateFormatter for OS parity)
+        guard pos + 1 == count else { return nil }
+        tzOffsetSeconds = 0
+      } else if tzByte == 43 || tzByte == 45 { // '+' or '-'
+        guard pos + 6 == count,
+              p[pos + 3] == 58, // ':'
+              let tzHour = twoDigits(pos + 1),
+              let tzMin = twoDigits(pos + 4),
+              tzHour >= 0 && tzHour <= 23,
+              tzMin >= 0 && tzMin <= 59
+        else { return nil }
+        let sign = tzByte == 43 ? 1 : -1
+        tzOffsetSeconds = sign * (tzHour * 3600 + tzMin * 60)
+      } else {
+        return nil
+      }
+
+      // Howard Hinnant's civil-to-days algorithm (exact days since 1970-01-01).
+      let yAdj = month <= 2 ? year - 1 : year
+      let era = (yAdj >= 0 ? yAdj : yAdj - 399) / 400
+      let yoe = yAdj - era * 400
+      let mAdj = month > 2 ? month - 3 : month + 9
+      let doy = (153 * mAdj + 2) / 5 + day - 1
+      let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+      let days = era * 146_097 + doe - 719_468
+
+      let wholeSeconds = Int64(days) * 86_400
+        + Int64(hour * 3600 + minute * 60 + second - tzOffsetSeconds)
+      return Double(wholeSeconds) + fracSeconds
+    }
   }
 }
 
@@ -280,18 +415,64 @@ private func newestRosterTimestamp(_ values: String?...) -> String? {
   return newest?.timestamp
 }
 
-private enum RemoteRosterTimestampFormatters {
-  static let fractional: ISO8601DateFormatter = {
+private final class RemoteRosterTimestampCache: @unchecked Sendable {
+  static let shared = RemoteRosterTimestampCache()
+
+  private let lock = NSLock()
+  private var current: [String: Date?] = [:]
+  private var previous: [String: Date?] = [:]
+  private let generationLimit = 8192
+
+  private let fractionalFormatter: ISO8601DateFormatter = {
     let formatter = ISO8601DateFormatter()
     formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
     return formatter
   }()
 
-  static let wholeSeconds: ISO8601DateFormatter = {
+  private let wholeSecondsFormatter: ISO8601DateFormatter = {
     let formatter = ISO8601DateFormatter()
     formatter.formatOptions = [.withInternetDateTime]
     return formatter
   }()
+
+  func parse(_ key: String) -> Date? {
+    lock.lock()
+    if let hit = current[key] {
+      lock.unlock()
+      return hit
+    }
+    if let hit = previous[key] {
+      promoteLocked(key, value: hit)
+      lock.unlock()
+      return hit
+    }
+    lock.unlock()
+
+    // Fast ASCII RFC 3339 path runs completely lock-free.
+    let parsed: Date?
+    if let fast = RemoteRosterTimestamp.fastParseASCII(key) {
+      parsed = fast
+    } else {
+      lock.lock()
+      parsed = fractionalFormatter.date(from: key) ?? wholeSecondsFormatter.date(from: key)
+      promoteLocked(key, value: parsed)
+      lock.unlock()
+      return parsed
+    }
+
+    lock.lock()
+    promoteLocked(key, value: parsed)
+    lock.unlock()
+    return parsed
+  }
+
+  private func promoteLocked(_ key: String, value: Date?) {
+    if current.count >= generationLimit {
+      previous = current
+      current.removeAll(keepingCapacity: true)
+    }
+    current[key] = .some(value)
+  }
 }
 
 struct RemoteRosterLane: Codable, Equatable, Identifiable {
@@ -776,6 +957,11 @@ func rosterHubApplyDelta(
 /// Pure delta-merge with the same sinceSeq discipline as chat_event: never apply
 /// onto an unknown baseline or across a gap (request a snapshot instead), drop
 /// duplicates, and upsert `changed` / drop `removed` only for `currentSeq + 1`.
+///
+/// Runs in O(P + changed projects): untouched projects are preserved verbatim
+/// in their existing order (they were already sanitized on snapshot ingest),
+/// and only incoming `changed` / `patched` projects are scanned for identity
+/// chats.
 func rosterApplyDelta(
   current: [RemoteRosterProject],
   currentSeq: Int?,
@@ -784,21 +970,56 @@ func rosterApplyDelta(
   guard let currentSeq else { return .needsSnapshot }
   if delta.seq <= currentSeq { return .dropped }
   if delta.seq > currentSeq + 1 { return .needsSnapshot }
-  var byId = [String: RemoteRosterProject]()
+
+  let removedList = delta.removed ?? []
+  let changedList = delta.changed ?? []
+  let patchedList = delta.patched ?? []
+
+  var result: [RemoteRosterProject] = []
+  result.reserveCapacity(current.count + changedList.count)
+  var indexById: [String: Int] = [:]
+  indexById.reserveCapacity(current.count + changedList.count)
   for project in current {
-    byId[project.projectId] = project.excludingIdentityChats()
+    if let existingIdx = indexById[project.projectId] {
+      result[existingIdx] = project
+    } else {
+      indexById[project.projectId] = result.count
+      result.append(project)
+    }
   }
-  for projectId in delta.removed ?? [] { byId.removeValue(forKey: projectId) }
-  for project in delta.changed ?? [] {
-    byId[project.projectId] = project.excludingIdentityChats()
+
+  var removedIndices: Set<Int> = []
+  if !removedList.isEmpty {
+    for projectId in removedList {
+      if let idx = indexById.removeValue(forKey: projectId) {
+        removedIndices.insert(idx)
+      }
+    }
   }
-  for patch in delta.patched ?? [] {
+
+  for project in changedList {
+    let sanitized = project.excludingIdentityChats()
+    if let idx = indexById[sanitized.projectId] {
+      result[idx] = sanitized
+    } else {
+      indexById[sanitized.projectId] = result.count
+      result.append(sanitized)
+    }
+  }
+
+  for patch in patchedList {
     // A patch is relative to a project this app holds; without it the
     // baseline is unknown, so ask for a fresh snapshot.
-    guard let patched = byId[patch.projectId]?.applying(patch) else { return .needsSnapshot }
-    byId[patch.projectId] = patched.excludingIdentityChats()
+    guard let idx = indexById[patch.projectId],
+          let patched = result[idx].applying(patch) else { return .needsSnapshot }
+    result[idx] = patched.excludingIdentityChats()
   }
-  return .applied(projects: Array(byId.values), seq: delta.seq)
+
+  if !removedIndices.isEmpty {
+    result = result.enumerated().compactMap { removedIndices.contains($0.offset) ? nil : $0.element }
+  }
+
+  return .applied(projects: result, seq: delta.seq)
 }
 
 // MARK: - Convenience
@@ -1295,21 +1516,34 @@ extension RemoteRosterChat {
   }
 }
 
+private struct RosterActivityMutation {
+  let globalOffset: Int
+  let oldAt: String
+  let newAt: String
+  let id: String
+}
+
 /// True when `next` differs from `previous` at most in its chats' live meta
 /// (`RosterChatLiveMeta`): the same projects in the same order, the same
 /// project heads, the same chats in the same order with the same structural
-/// fields, and every project's chats still in the same activity order (the
-/// Hub sorts lanes' chats by `lastActivityAt`). When `changedProjectIds` is
-/// given only those projects are compared: a delta leaves the rest as they were.
+/// fields, and every project's chats (and the cross-project stream) still in
+/// the exact same activity order (the Hub sorts lanes' chats by
+/// `lastActivityAt`). When `changedProjectIds` is given only those projects are
+/// compared structurally: a delta leaves the rest as they were.
 func rosterChangeIsLiveMetaOnly(
   previous: [RemoteRosterProject],
   next: [RemoteRosterProject],
   changedProjectIds: Set<String>? = nil
 ) -> Bool {
   guard previous.count == next.count else { return false }
-  var anyActivityChanged = false
+
+  var crossMutations: [RosterActivityMutation] = []
+  var globalBase = 0
+
   for (old, new) in zip(previous, next) {
     guard old.projectId == new.projectId else { return false }
+    let projectChatCount = old.chats.count
+    defer { globalBase += projectChatCount }
     if let changedProjectIds, !changedProjectIds.contains(new.projectId) { continue }
     guard old != new else { continue }
     guard old.chats.count == new.chats.count else { return false }
@@ -1318,25 +1552,62 @@ func rosterChangeIsLiveMetaOnly(
     oldHead.chats = []
     newHead.chats = []
     guard oldHead == newHead else { return false }
-    var activityChanged = false
-    for (oldChat, newChat) in zip(old.chats, new.chats) {
+
+    var localMutations: [RosterActivityMutation] = []
+    for index in 0..<projectChatCount {
+      let oldChat = old.chats[index]
+      let newChat = new.chats[index]
       guard oldChat.id == newChat.id, oldChat.withoutLiveMeta == newChat.withoutLiveMeta else { return false }
-      if oldChat.lastActivityAt != newChat.lastActivityAt { activityChanged = true }
+      let oldAt = oldChat.lastActivityAt ?? ""
+      let newAt = newChat.lastActivityAt ?? ""
+      if oldAt != newAt {
+        let mutation = RosterActivityMutation(
+          globalOffset: globalBase + index,
+          oldAt: oldAt,
+          newAt: newAt,
+          id: newChat.id
+        )
+        localMutations.append(mutation)
+      }
     }
-    if activityChanged {
-      if rosterActivityOrder(old.chats) != rosterActivityOrder(new.chats) { return false }
-      anyActivityChanged = true
+
+    if !localMutations.isEmpty {
+      // Exact zero-sort order-invariance check for typical small deltas; fall
+      // back to O(N log N) sorted comparison when projected pairwise work
+      // (both changed-vs-changed and changed-vs-unchanged) is high.
+      let k = localMutations.count
+      let projectedPairs = (k * (k - 1)) / 2 + k * max(0, projectChatCount - k)
+      let usePairwise = k <= 4 || (k <= rosterActivityPairwiseLimit && projectedPairs <= max(projectChatCount * 4, 1_024))
+      let invariant = usePairwise
+        ? rosterActivityOrderInvariant(chats: old.chats, globalBase: globalBase, mutations: localMutations)
+        : rosterActivityOrder(old.chats) == rosterActivityOrder(new.chats)
+      if !invariant {
+        return false
+      }
+      crossMutations.append(contentsOf: localMutations)
     }
   }
+
   // Duo and Hub merge chats across projects and sort by `lastActivityAt`, so a
   // chat advancing past another project's chat is structural even when neither
-  // project's own order changed.
-  if anyActivityChanged, previous.count > 1,
-     rosterCrossProjectActivityOrder(previous) != rosterCrossProjectActivityOrder(next) {
-    return false
+  // project's own order changed. Check exact rank invariance without O(N log N)
+  // double-sorting on normal small deltas, falling back to O(N log N) when a
+  // multi-agent burst mutates many chats at once.
+  if !crossMutations.isEmpty, previous.count > 1 {
+    let k = crossMutations.count
+    let projectedPairs = (k * (k - 1)) / 2 + k * max(0, globalBase - k)
+    let usePairwise = k <= 4 || (k <= rosterActivityPairwiseLimit && projectedPairs <= max(globalBase * 4, 1_024))
+    let invariant = usePairwise
+      ? rosterCrossProjectActivityOrderInvariant(previous: previous, mutations: crossMutations)
+      : rosterCrossProjectActivityOrder(previous) == rosterCrossProjectActivityOrder(next)
+    if !invariant {
+      return false
+    }
   }
   return true
 }
+
+private let rosterActivityPairwiseLimit = 24
 
 /// All chat ids across `projects`, newest activity first, ties in roster order.
 private func rosterCrossProjectActivityOrder(_ projects: [RemoteRosterProject]) -> [String] {
@@ -1355,4 +1626,111 @@ private func rosterActivityOrder(_ chats: [RemoteRosterChat]) -> [String] {
       return lhs.offset < rhs.offset
     }
     .map(\.element.id)
+}
+
+@inline(__always)
+private func rosterActivityComesBefore(_ lhsAt: String, _ lhsOffset: Int, _ rhsAt: String, _ rhsOffset: Int) -> Bool {
+  if lhsAt != rhsAt { return lhsAt > rhsAt }
+  return lhsOffset < rhsOffset
+}
+
+private func rosterActivityOrderInvariant(
+  chats: [RemoteRosterChat],
+  globalBase: Int,
+  mutations: [RosterActivityMutation]
+) -> Bool {
+  // Check pairwise order invariance among mutated chats.
+  if mutations.count > 1 {
+    for i in 0..<(mutations.count - 1) {
+      let a = mutations[i]
+      for j in (i + 1)..<mutations.count {
+        let b = mutations[j]
+        guard a.id != b.id else { continue }
+        let before = rosterActivityComesBefore(a.oldAt, a.globalOffset, b.oldAt, b.globalOffset)
+        let after = rosterActivityComesBefore(a.newAt, a.globalOffset, b.newAt, b.globalOffset)
+        if before != after { return false }
+      }
+    }
+  }
+
+  var globalMin = min(mutations[0].oldAt, mutations[0].newAt)
+  var globalMax = max(mutations[0].oldAt, mutations[0].newAt)
+  for idx in 1..<mutations.count {
+    let low = min(mutations[idx].oldAt, mutations[idx].newAt)
+    let high = max(mutations[idx].oldAt, mutations[idx].newAt)
+    if low < globalMin { globalMin = low }
+    if high > globalMax { globalMax = high }
+  }
+
+  // `mutations` is sorted by ascending `globalOffset`.
+  var mutationCursor = 0
+  for index in 0..<chats.count {
+    let offset = globalBase + index
+    if mutationCursor < mutations.count && mutations[mutationCursor].globalOffset == offset {
+      mutationCursor += 1
+      continue
+    }
+    let other = chats[index]
+    let otherAt = other.lastActivityAt ?? ""
+    if otherAt < globalMin || otherAt > globalMax { continue }
+    for m in mutations {
+      guard m.id != other.id else { continue }
+      let before = rosterActivityComesBefore(m.oldAt, m.globalOffset, otherAt, offset)
+      let after = rosterActivityComesBefore(m.newAt, m.globalOffset, otherAt, offset)
+      if before != after { return false }
+    }
+  }
+  return true
+}
+
+private func rosterCrossProjectActivityOrderInvariant(
+  previous: [RemoteRosterProject],
+  mutations: [RosterActivityMutation]
+) -> Bool {
+  // Pairwise check among all mutated chats across projects.
+  if mutations.count > 1 {
+    for i in 0..<(mutations.count - 1) {
+      let a = mutations[i]
+      for j in (i + 1)..<mutations.count {
+        let b = mutations[j]
+        guard a.id != b.id else { continue }
+        let before = rosterActivityComesBefore(a.oldAt, a.globalOffset, b.oldAt, b.globalOffset)
+        let after = rosterActivityComesBefore(a.newAt, a.globalOffset, b.newAt, b.globalOffset)
+        if before != after { return false }
+      }
+    }
+  }
+
+  var globalMin = min(mutations[0].oldAt, mutations[0].newAt)
+  var globalMax = max(mutations[0].oldAt, mutations[0].newAt)
+  for idx in 1..<mutations.count {
+    let low = min(mutations[idx].oldAt, mutations[idx].newAt)
+    let high = max(mutations[idx].oldAt, mutations[idx].newAt)
+    if low < globalMin { globalMin = low }
+    if high > globalMax { globalMax = high }
+  }
+
+  // `mutations` is already sorted by ascending `globalOffset` because we walk
+  // projects and chats in order.
+  var mutationCursor = 0
+  var globalOffset = 0
+  for project in previous {
+    for chat in project.chats {
+      let offset = globalOffset
+      globalOffset += 1
+      if mutationCursor < mutations.count && mutations[mutationCursor].globalOffset == offset {
+        mutationCursor += 1
+        continue
+      }
+      let otherAt = chat.lastActivityAt ?? ""
+      if otherAt < globalMin || otherAt > globalMax { continue }
+      for m in mutations {
+        guard m.id != chat.id else { continue }
+        let before = rosterActivityComesBefore(m.oldAt, m.globalOffset, otherAt, offset)
+        let after = rosterActivityComesBefore(m.newAt, m.globalOffset, otherAt, offset)
+        if before != after { return false }
+      }
+    }
+  }
+  return true
 }

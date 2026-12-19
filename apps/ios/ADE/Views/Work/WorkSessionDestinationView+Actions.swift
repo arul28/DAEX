@@ -47,7 +47,7 @@ func workFilteredQuestionAnswersForSubmit(
   }
 }
 
-extension WorkSessionDestinationView {
+extension WorkSessionDestinationContent {
   func cardIsOpen(_ itemId: String) -> Bool {
     workCardIsOpen(itemId, transcript: transcript, hostPendingInputItemId: hostPendingInputItemId)
   }
@@ -2761,7 +2761,7 @@ func workChatMappedPullRequest(
 
 // MARK: - Cross-machine handoff (in-chat card + send gate)
 
-extension WorkSessionDestinationView {
+extension WorkSessionDestinationContent {
   /// The card's calls, each the `chat.*CrossMachineHandoff` command desktop's
   /// banner makes. Nil when the host has none of them, which hides the card's
   /// buttons and lifts the send gate.

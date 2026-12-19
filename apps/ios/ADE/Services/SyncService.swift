@@ -2337,15 +2337,32 @@ func syncIsTailscaleRoute(_ address: String) -> Bool {
     || host.hasSuffix(".ts.net")
 }
 
+/// Typed hot-path payloads decoded directly from UTF-8 JSON `Data` in ONE
+/// off-MainActor `Codable` pass, avoiding the `Data -> JSONSerialization ->
+/// JSONSerialization.data -> JSONDecoder` triple round-trip.
+enum SyncDecodedHotPayload: @unchecked Sendable {
+  case changesetBatch(batch: SyncChangesetBatchPayload, serverDbSiteId: String?)
+  case rosterSnapshot(RemoteRosterSnapshotPayload)
+  case rosterDelta(RemoteRosterDeltaPayload)
+  case chatEvent(SyncDecodedChatEventFrame)
+  case chatSubscribe(SyncDecodedChatSubscribeFrame)
+  case chatHistoryPage(ChatThreadOlderPageInput)
+}
+
 /// Inbound frame after the CPU-heavy stages (envelope JSON parse, gunzip,
-/// payload JSON parse) have run OFF the main actor. The main actor only does
-/// state mutation with the pre-decoded payload — multi-megabyte frames used
-/// to freeze the UI (and get the app killed by the watchdog) while decoding
-/// inline on the main thread.
-struct SyncPreprocessedEnvelope {
+/// payload JSON parse or single-pass `Codable` decode) have run OFF the main
+/// actor. The main actor only does state mutation with the pre-decoded payload
+/// — multi-megabyte frames used to freeze the UI (and get the app killed by the
+/// watchdog) while decoding inline on the main thread.
+struct SyncPreprocessedEnvelope: @unchecked Sendable {
   let type: String
   let requestId: String?
   let payload: Any
+  /// Pre-decoded typed payload for hot frame types (`changeset_batch`,
+  /// `roster_snapshot`, `roster_delta`, `chat_event`, `chat_subscribe`,
+  /// `chat_history` / `chat_history_page`). Nil on untyped/legacy frames,
+  /// which use `payload` as before.
+  var decodedHotPayload: SyncDecodedHotPayload?
   /// Raw slice of a binary `envelope_chunk`. Binary chunks carry their part as
   /// the frame body rather than a base64 string in `payload`, so the chunk
   /// branch reads it from here instead.
@@ -2355,6 +2372,15 @@ struct SyncPreprocessedEnvelope {
     self.type = type
     self.requestId = requestId
     self.payload = payload
+    self.decodedHotPayload = nil
+    self.binaryChunk = nil
+  }
+
+  init(type: String, requestId: String?, decodedHotPayload: SyncDecodedHotPayload) {
+    self.type = type
+    self.requestId = requestId
+    self.payload = NSNull()
+    self.decodedHotPayload = decodedHotPayload
     self.binaryChunk = nil
   }
 
@@ -2362,6 +2388,7 @@ struct SyncPreprocessedEnvelope {
     self.type = "envelope_chunk"
     self.requestId = requestId
     self.payload = NSNull()
+    self.decodedHotPayload = nil
     self.binaryChunk = binaryChunk
   }
 }
@@ -2474,14 +2501,15 @@ func syncProtocolVersionIsSupported(
   version >= minSupportedVersion && version <= currentVersion
 }
 
-/// Inflate and size-check a compressed envelope body. Shared by the base64 text
-/// path and the binary container so the two can never disagree about the caps.
-func syncInflateEnvelopeBody(
+/// Inflate and size-check a compressed envelope body into raw UTF-8 JSON bytes.
+/// Shared by the direct `Codable` hot path, the base64 text path, and the
+/// binary container so every path enforces identical caps.
+func syncInflateEnvelopeBodyData(
   _ compressed: Data,
   codec: String,
   declaredBytes: Int?,
   maxUncompressedBytes: Int = maxUncompressedSyncEnvelopeBytes
-) throws -> Any {
+) throws -> Data {
   let inflated: Data
   if codec == "deflate" {
     inflated = try inflateZlib(compressed, maxOutputBytes: maxUncompressedBytes)
@@ -2495,7 +2523,506 @@ func syncInflateEnvelopeBody(
       userInfo: [NSLocalizedDescriptionKey: "Decoded sync envelope size does not match declared uncompressedBytes."]
     )
   }
+  return inflated
+}
+
+/// Inflate and size-check a compressed envelope body. Shared by the base64 text
+/// path and the binary container so the two can never disagree about the caps.
+func syncInflateEnvelopeBody(
+  _ compressed: Data,
+  codec: String,
+  declaredBytes: Int?,
+  maxUncompressedBytes: Int = maxUncompressedSyncEnvelopeBytes
+) throws -> Any {
+  let inflated = try syncInflateEnvelopeBodyData(
+    compressed,
+    codec: codec,
+    declaredBytes: declaredBytes,
+    maxUncompressedBytes: maxUncompressedBytes
+  )
   return try JSONSerialization.jsonObject(with: inflated, options: [])
+}
+
+private struct SyncChangesetBatchWirePayload: Decodable {
+  let batchId: String?
+  let serverDbSiteId: String?
+  let reason: String
+  let fromDbVersion: Int
+  let toDbVersion: Int
+  let changes: [CrsqlChangeRow]
+
+  func toPayload(fallbackRequestId: String?) -> SyncChangesetBatchPayload {
+    let resolvedId: String
+    if let trimmed = batchId?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty {
+      resolvedId = trimmed
+    } else if let reqId = fallbackRequestId?.trimmingCharacters(in: .whitespacesAndNewlines), !reqId.isEmpty {
+      resolvedId = reqId
+    } else if let last = changes.last {
+      resolvedId = "legacy:\(fromDbVersion):\(toDbVersion):\(changes.count):\(last.table):\(last.dbVersion):\(last.seq)"
+    } else {
+      resolvedId = "legacy:\(fromDbVersion):\(toDbVersion):0:empty"
+    }
+    return SyncChangesetBatchPayload(
+      batchId: resolvedId,
+      reason: reason,
+      fromDbVersion: fromDbVersion,
+      toDbVersion: toDbVersion,
+      changes: changes
+    )
+  }
+}
+
+private func syncIsHotDecodedFrameType(_ type: String) -> Bool {
+  switch type {
+  case "changeset_batch", "roster_snapshot", "roster_delta",
+       "chat_event", "chat_subscribe", "chat_history", "chat_history_page":
+    return true
+  default:
+    return false
+  }
+}
+
+/// Attempt single-pass direct `Codable` decoding of a hot sync frame payload
+/// directly from UTF-8 JSON `Data` using a caller-owned reusable `JSONDecoder`.
+/// Returns `nil` for non-hot types or if direct decoding cannot parse an
+/// unusual/legacy frame, allowing seamless fallback to `[String: Any]`.
+func syncDecodeHotPayload(
+  type: String,
+  requestId: String?,
+  data: Data,
+  decoder: JSONDecoder
+) -> SyncDecodedHotPayload? {
+  switch type {
+  case "changeset_batch":
+    guard let wire = try? decoder.decode(SyncChangesetBatchWirePayload.self, from: data) else { return nil }
+    return .changesetBatch(
+      batch: wire.toPayload(fallbackRequestId: requestId),
+      serverDbSiteId: nonEmptyTrimmed(wire.serverDbSiteId)?.lowercased()
+    )
+  case "roster_snapshot":
+    guard let snapshot = try? decoder.decode(RemoteRosterSnapshotPayload.self, from: data) else { return nil }
+    return .rosterSnapshot(snapshot)
+  case "roster_delta":
+    guard let delta = try? decoder.decode(RemoteRosterDeltaPayload.self, from: data) else { return nil }
+    return .rosterDelta(delta)
+  case "chat_event":
+    guard let frame = chatThreadDecodeLiveEventFrame(from: data, decoder: decoder) else { return nil }
+    return .chatEvent(frame)
+  case "chat_subscribe":
+    guard let frame = chatThreadDecodeSnapshotFrame(from: data, hostSupportsChatLogV2: false, decoder: decoder) else {
+      return nil
+    }
+    return .chatSubscribe(frame)
+  case "chat_history", "chat_history_page":
+    guard let page = chatThreadDecodeOlderPage(from: data, requestedSessionId: "", decoder: decoder) else { return nil }
+    return .chatHistoryPage(page)
+  default:
+    return nil
+  }
+}
+
+private func syncDecodeSmallJSONString(_ slice: Data) -> String? {
+  guard slice.count >= 2, slice.first == 0x22, slice.last == 0x22 else { return nil }
+  let inner = slice.dropFirst().dropLast()
+  if !inner.contains(0x5C) {
+    return String(decoding: inner, as: UTF8.self)
+  }
+  return (try? JSONSerialization.jsonObject(with: slice, options: [.fragmentsAllowed])) as? String
+}
+
+private func syncDecodeIntegralJSONInt(_ slice: Data) -> Int? {
+  guard !slice.isEmpty else { return nil }
+  if let raw = String(data: slice, encoding: .utf8), let parsed = Int(raw) {
+    return parsed
+  }
+  guard let fragment = try? JSONSerialization.jsonObject(
+    with: slice,
+    options: [.fragmentsAllowed]
+  ),
+        let number = fragment as? NSNumber,
+        CFGetTypeID(number) != CFBooleanGetTypeID()
+  else {
+    return nil
+  }
+  let double = number.doubleValue
+  guard double.isFinite, double.rounded(.towardZero) == double else { return nil }
+  return Int(exactly: double)
+}
+
+/// Single-pass hot preprocessor for text JSON frames. Slices the `"payload"`
+/// UTF-8 range (or base64-compressed body) directly into `syncDecodeHotPayload`
+/// for hot frame types without allocating an intermediate `JSONSerialization`
+/// tree; falls back 100% identically to `syncPreprocessIncoming` for untyped,
+/// legacy, or error frames.
+func syncPreprocessIncomingHot(
+  _ text: String,
+  decoder: JSONDecoder,
+  maxUncompressedBytes: Int = maxUncompressedSyncEnvelopeBytes
+) throws -> SyncPreprocessedEnvelope? {
+  guard let data = text.data(using: .utf8) else { return nil }
+  if let ranges = syncExtractTopLevelJSONValueRanges(
+    from: data,
+    keys: ["version", "type", "requestId", "compression", "payloadEncoding", "payload", "uncompressedBytes"]
+  ),
+     let versionRange = ranges["version"],
+     let version = syncDecodeIntegralJSONInt(Data(data[versionRange])),
+     let typeRange = ranges["type"],
+     let type = syncDecodeSmallJSONString(Data(data[typeRange])),
+     syncIsHotDecodedFrameType(type) {
+    if !syncProtocolVersionIsSupported(version) {
+      throw SyncProtocolVersionMismatchError(
+        receivedVersion: version,
+        currentVersion: syncProtocolVersion,
+        minSupportedVersion: syncProtocolMinSupported,
+        updateTarget: version < syncProtocolMinSupported ? "host" : "client"
+      )
+    }
+    let requestId = ranges["requestId"].flatMap { syncDecodeSmallJSONString(Data(data[$0])) }
+    let compression = ranges["compression"].flatMap { syncDecodeSmallJSONString(Data(data[$0])) } ?? "none"
+    let payloadEncoding = ranges["payloadEncoding"].flatMap { syncDecodeSmallJSONString(Data(data[$0])) }
+    if compression == "none" {
+      if let payloadEncoding, payloadEncoding != "json" {
+        throw NSError(
+          domain: "ADE",
+          code: 10,
+          userInfo: [NSLocalizedDescriptionKey: "Uncompressed sync envelopes must use JSON payload encoding."]
+        )
+      }
+      if let payloadRange = ranges["payload"] {
+        let payloadData = Data(data[payloadRange])
+        if let hot = syncDecodeHotPayload(type: type, requestId: requestId, data: payloadData, decoder: decoder) {
+          return SyncPreprocessedEnvelope(type: type, requestId: requestId, decodedHotPayload: hot)
+        }
+      }
+    } else if compression == "deflate" || compression == "gzip",
+              payloadEncoding == "base64",
+              let payloadRange = ranges["payload"],
+              let base64 = syncDecodeSmallJSONString(Data(data[payloadRange])),
+              let compressed = Data(base64Encoded: base64) {
+      let declaredBytes: Int?
+      if let rawDeclaredRange = ranges["uncompressedBytes"] {
+        guard let parsed = syncDecodeIntegralJSONInt(Data(data[rawDeclaredRange])),
+              parsed >= 0,
+              parsed <= maxUncompressedBytes else {
+          throw NSError(
+            domain: "ADE",
+            code: 10,
+            userInfo: [NSLocalizedDescriptionKey: "Invalid compressed sync envelope size."]
+          )
+        }
+        declaredBytes = parsed
+      } else {
+        declaredBytes = nil
+      }
+      let inflated = try syncInflateEnvelopeBodyData(
+        compressed,
+        codec: compression,
+        declaredBytes: declaredBytes,
+        maxUncompressedBytes: maxUncompressedBytes
+      )
+      if let hot = syncDecodeHotPayload(type: type, requestId: requestId, data: inflated, decoder: decoder) {
+        return SyncPreprocessedEnvelope(type: type, requestId: requestId, decodedHotPayload: hot)
+      }
+      let fallbackPayload = try JSONSerialization.jsonObject(with: inflated, options: [])
+      return SyncPreprocessedEnvelope(type: type, requestId: requestId, payload: fallbackPayload)
+    }
+  }
+  return try syncPreprocessIncoming(text, maxUncompressedBytes: maxUncompressedBytes)
+}
+
+/// Single-pass hot preprocessor for `ADE1` binary frames (or non-binary data
+/// frames). Inflates once and decodes hot frame types directly via `Codable`
+/// with a reused `JSONDecoder`, falling back to `JSONSerialization` for
+/// untyped/legacy frames.
+func syncPreprocessIncomingDataHot(
+  _ data: Data,
+  decoder: JSONDecoder,
+  maxUncompressedBytes: Int = maxUncompressedSyncEnvelopeBytes
+) throws -> SyncPreprocessedEnvelope? {
+  guard SyncBinaryFrame.isBinaryFrame(data) else {
+    return try syncPreprocessIncomingHot(
+      String(decoding: data, as: UTF8.self),
+      decoder: decoder,
+      maxUncompressedBytes: maxUncompressedBytes
+    )
+  }
+  guard let decoded = SyncBinaryFrame.decode(data) else {
+    throw NSError(
+      domain: "ADE",
+      code: 10,
+      userInfo: [NSLocalizedDescriptionKey: "Invalid binary sync envelope frame."]
+    )
+  }
+  let header = decoded.header
+  guard let version = syncProtocolVersionNumber(header["version"]) else {
+    throw NSError(
+      domain: "ADE",
+      code: 4,
+      userInfo: [NSLocalizedDescriptionKey: "Invalid sync protocol version."]
+    )
+  }
+  if !syncProtocolVersionIsSupported(version) {
+    throw SyncProtocolVersionMismatchError(
+      receivedVersion: version,
+      currentVersion: syncProtocolVersion,
+      minSupportedVersion: syncProtocolMinSupported,
+      updateTarget: version < syncProtocolMinSupported ? "host" : "client"
+    )
+  }
+  let requestId = header["requestId"] as? String
+
+  // An uncompressed binary frame is a chunk slice: its body is the raw part.
+  if (header["compression"] as? String ?? "none") == "none" {
+    guard let chunkId = header["chunkId"] as? String,
+          let index = syncProtocolVersionNumber(header["index"]),
+          let total = syncProtocolVersionNumber(header["total"]) else {
+      throw NSError(
+        domain: "ADE",
+        code: 10,
+        userInfo: [NSLocalizedDescriptionKey: "Uncompressed binary sync envelopes must be envelope chunks."]
+      )
+    }
+    return SyncPreprocessedEnvelope(
+      binaryChunk: (chunkId: chunkId, index: index, total: total, part: decoded.body),
+      requestId: requestId
+    )
+  }
+
+  let compression = header["compression"] as? String ?? "none"
+  guard compression == "deflate" || compression == "gzip" else {
+    throw NSError(
+      domain: "ADE",
+      code: 10,
+      userInfo: [NSLocalizedDescriptionKey: "Unsupported sync envelope compression: \(compression)"]
+    )
+  }
+  let declaredBytes: Int?
+  if let rawDeclaredBytes = header["uncompressedBytes"] {
+    guard let parsed = syncProtocolVersionNumber(rawDeclaredBytes),
+          parsed >= 0,
+          parsed <= maxUncompressedBytes else {
+      throw NSError(
+        domain: "ADE",
+        code: 10,
+        userInfo: [NSLocalizedDescriptionKey: "Invalid compressed sync envelope size."]
+      )
+    }
+    declaredBytes = parsed
+  } else {
+    declaredBytes = nil
+  }
+  let type = header["type"] as? String ?? ""
+  let inflated = try syncInflateEnvelopeBodyData(
+    decoded.body,
+    codec: compression,
+    declaredBytes: declaredBytes,
+    maxUncompressedBytes: maxUncompressedBytes
+  )
+  if syncIsHotDecodedFrameType(type),
+     let hot = syncDecodeHotPayload(type: type, requestId: requestId, data: inflated, decoder: decoder) {
+    return SyncPreprocessedEnvelope(type: type, requestId: requestId, decodedHotPayload: hot)
+  }
+  let payload = try JSONSerialization.jsonObject(with: inflated, options: [])
+  return SyncPreprocessedEnvelope(
+    type: type,
+    requestId: requestId,
+    payload: payload
+  )
+}
+
+enum SyncHotChunkPreprocessResult {
+  case envelope(SyncPreprocessedEnvelope)
+  case bufferedOrDroppedChunk
+  case ignored
+}
+
+/// Thread-safe per-receive-worker wrapper around `SyncEnvelopeChunkAssembler`
+/// that schedules an idle expiration timer whenever partial chunks are buffered,
+/// so expired chunks are reclaimed even while the socket is idle, and cancels
+/// the timer when the receive worker exits.
+final class SyncReceiveChunkAssemblerBox: @unchecked Sendable {
+  private let lock = NSLock()
+  private var assembler = SyncEnvelopeChunkAssembler()
+  private var expiryTask: Task<Void, Never>?
+
+  deinit {
+    cancel()
+  }
+
+  func cancel() {
+    lock.lock()
+    let task = expiryTask
+    expiryTask = nil
+    assembler.reset()
+    lock.unlock()
+    task?.cancel()
+  }
+
+  func preprocess(
+    binaryFrame: Data?,
+    text: String,
+    decoder: JSONDecoder,
+    discardNestedDecodeErrors: Bool = false,
+    maxUncompressedBytes: Int = maxUncompressedSyncEnvelopeBytes
+  ) throws -> SyncHotChunkPreprocessResult {
+    var current: SyncPreprocessedEnvelope?
+    if let binaryFrame {
+      current = try syncPreprocessIncomingDataHot(
+        binaryFrame,
+        decoder: decoder,
+        maxUncompressedBytes: maxUncompressedBytes
+      )
+    } else {
+      current = try syncPreprocessIncomingHot(
+        text,
+        decoder: decoder,
+        maxUncompressedBytes: maxUncompressedBytes
+      )
+    }
+    guard let initial = current else { return .ignored }
+    var active = initial
+    var depth = 0
+    while active.type == "envelope_chunk", depth < 4 {
+      depth += 1
+      let reassembled: Data? = {
+        lock.lock()
+        defer { lock.unlock() }
+        let now = ProcessInfo.processInfo.systemUptime
+        assembler.expireStale(now: now)
+        let assembled: Data?
+        if let binaryChunk = active.binaryChunk {
+          assembled = assembler.addBinary(
+            chunkId: binaryChunk.chunkId,
+            index: binaryChunk.index,
+            total: binaryChunk.total,
+            part: binaryChunk.part,
+            now: now
+          )
+        } else if let dict = active.payload as? [String: Any],
+                  let chunkId = dict["chunkId"] as? String,
+                  let index = dict["index"] as? Int,
+                  let total = dict["total"] as? Int,
+                  let part = dict["part"] as? String {
+          assembled = assembler.add(
+            chunkId: chunkId,
+            index: index,
+            total: total,
+            part: part,
+            now: now
+          ).map { Data($0.utf8) }
+        } else {
+          assembled = nil
+        }
+        rescheduleExpiryLocked(now: now)
+        return assembled
+      }()
+      guard let reassembled else { return .bufferedOrDroppedChunk }
+      let next: SyncPreprocessedEnvelope?
+      do {
+        next = try syncPreprocessIncomingDataHot(
+          reassembled,
+          decoder: decoder,
+          maxUncompressedBytes: maxUncompressedBytes
+        )
+      } catch {
+        if discardNestedDecodeErrors {
+          return .bufferedOrDroppedChunk
+        }
+        throw error
+      }
+      guard let next else { return .bufferedOrDroppedChunk }
+      active = next
+    }
+    if active.type == "envelope_chunk" {
+      return .bufferedOrDroppedChunk
+    }
+    return .envelope(active)
+  }
+
+  private func rescheduleExpiryLocked(now: TimeInterval) {
+    expiryTask?.cancel()
+    expiryTask = nil
+    guard let nextExpiry = assembler.nextExpirationUptime else { return }
+    let delaySeconds = max(0.05, nextExpiry - now)
+    let delayNanoseconds = UInt64(min(delaySeconds, 3_600) * 1_000_000_000)
+    expiryTask = Task.detached(priority: .utility) { [weak self] in
+      try? await Task.sleep(nanoseconds: delayNanoseconds)
+      guard !Task.isCancelled, let self else { return }
+      self.expireOnTimer()
+    }
+  }
+
+  private func expireOnTimer() {
+    lock.lock()
+    defer { lock.unlock() }
+    let now = ProcessInfo.processInfo.systemUptime
+    assembler.expireStale(now: now)
+    rescheduleExpiryLocked(now: now)
+  }
+}
+
+/// Off-MainActor receive-worker helper that preprocesses a WebSocket frame and
+/// reassembles any `envelope_chunk` sequences completely off `@MainActor`.
+/// Returns `nil` when an intermediate chunk was buffered and no complete frame
+/// is ready yet.
+func syncPreprocessIncomingHotWithChunkAssembly(
+  binaryFrame: Data?,
+  text: String,
+  decoder: JSONDecoder,
+  chunkAssembler: inout SyncEnvelopeChunkAssembler,
+  maxUncompressedBytes: Int = maxUncompressedSyncEnvelopeBytes
+) throws -> SyncPreprocessedEnvelope? {
+  var current: SyncPreprocessedEnvelope?
+  if let binaryFrame {
+    current = try syncPreprocessIncomingDataHot(
+      binaryFrame,
+      decoder: decoder,
+      maxUncompressedBytes: maxUncompressedBytes
+    )
+  } else {
+    current = try syncPreprocessIncomingHot(
+      text,
+      decoder: decoder,
+      maxUncompressedBytes: maxUncompressedBytes
+    )
+  }
+  // Bounded loop guards against pathological nested chunks.
+  var depth = 0
+  while let env = current, env.type == "envelope_chunk", depth < 4 {
+    depth += 1
+    chunkAssembler.expireStale()
+    let reassembled: Data?
+    if let binaryChunk = env.binaryChunk {
+      reassembled = chunkAssembler.addBinary(
+        chunkId: binaryChunk.chunkId,
+        index: binaryChunk.index,
+        total: binaryChunk.total,
+        part: binaryChunk.part
+      )
+    } else if let dict = env.payload as? [String: Any],
+              let chunkId = dict["chunkId"] as? String,
+              let index = dict["index"] as? Int,
+              let total = dict["total"] as? Int,
+              let part = dict["part"] as? String {
+      reassembled = chunkAssembler.add(
+        chunkId: chunkId,
+        index: index,
+        total: total,
+        part: part
+      ).map { Data($0.utf8) }
+    } else {
+      chunkAssembler.expireStale()
+      return nil
+    }
+    chunkAssembler.expireStale()
+    guard let reassembled else { return nil }
+    current = try syncPreprocessIncomingDataHot(
+      reassembled,
+      decoder: decoder,
+      maxUncompressedBytes: maxUncompressedBytes
+    )
+  }
+  return current
 }
 
 func syncDecodeEnvelopePayload(
@@ -2982,6 +3509,7 @@ struct SyncEnvelopeChunkAssembler {
     encodedBytes: Int,
     now: TimeInterval
   ) -> Data? {
+    expireStale(now: now)
     guard total > 0,
           index >= 0,
           index < total,
@@ -4936,17 +5464,12 @@ final class SyncService: ObservableObject {
     formatter.formatOptions = [.withInternetDateTime]
     return formatter
   }()
-  /// `parseIso8601` answers by raw text, nil included. The activity roster
-  /// parses up to six timestamps per session on every database change, for
-  /// every machine's sessions, and one `ISO8601DateFormatter` parse (two for a
-  /// timestamp without fractional seconds) costs tens of microseconds: a long
-  /// roster held the main thread for seconds (ADE-IOS-32). The same timestamps
-  /// come back on the next refresh, so a lookup answers almost all of them.
-  private var parsedIso8601Cache: [String: Date?] = [:]
-  /// The generation before the last rollover: a scan wider than one
-  /// generation still finds the dates it parsed last time here.
-  private var previousParsedIso8601Cache: [String: Date?] = [:]
-  @Published private(set) var workspaceSnapshotRevision = 0
+  /// Not `@Published`: `ActivityDrawerModel` subscribes to
+  /// `workspaceSnapshotDidChange` directly and reads `latestWorkspaceSnapshot`
+  /// in memory, so periodic snapshot writes never trigger `SyncService.objectWillChange`.
+  private(set) var workspaceSnapshotRevision = 0
+  private(set) var latestWorkspaceSnapshot: WorkspaceSnapshot?
+  let workspaceSnapshotDidChange = PassthroughSubject<WorkspaceSnapshot, Never>()
   private var accountConnectSuccessClearTask: Task<Void, Never>?
   // All-projects chat roster (mobile hub). `rosterProjects` is the machine-wide
   // projection of every project's lanes + chats; the hub reads it overlaid on
@@ -4964,7 +5487,15 @@ final class SyncService: ObservableObject {
       rosterProjectsStorage = newValue
     }
   }
-  private var rosterProjectsStorage: [RemoteRosterProject] = []
+  private var rosterProjectsStorage: [RemoteRosterProject] = [] {
+    didSet {
+      rebuildRosterProjectIndexes()
+    }
+  }
+  private var rosterProjectIndexById: [String: Int] = [:]
+  private var rosterProjectIndexByRoot: [String: Int] = [:]
+  /// Monotonic counter for live-meta-only focused roster updates (non-`@Published`).
+  private(set) var rosterLiveMetaRevision = 0
   /// Older chats the user loaded per project id (`rosterChatPagesV1`), beyond
   /// the roster's head rows. Not persisted; a full snapshot drops them.
   @Published private(set) var rosterOlderChats: [String: RosterOlderChats] = [:]
@@ -5042,6 +5573,7 @@ final class SyncService: ObservableObject {
   @Published private(set) var rosterSupported = false
   /// Debounces persistence of the roster snapshot to the App Group cache.
   var rosterPersistTask: Task<Void, Never>?
+  private var rosterPersistDirty = false
   @Published var settingsPresented = false {
     // A Deleted & Archived or section-scroll link that Settings closed before showing is spent.
     didSet {
@@ -6090,6 +6622,17 @@ final class SyncService: ObservableObject {
   /// unrelated `localStateRevision` bump.
   private var activeSessionsObservationTask: Task<Void, Never>?
   private var activeSessionsSnapshotSignature = 0
+  private enum PendingActiveSessionsRefresh {
+    case rows([TerminalSessionSummary])
+    case fetchFromDatabase
+  }
+
+  private var activeSessionsRefreshGeneration: UInt64 = 0
+  private var activeSessionsRefreshTask: Task<Void, Never>?
+  private var activeSessionsReductionInFlight = false
+  private var pendingActiveSessionsRefresh: PendingActiveSessionsRefresh?
+  private var lastWidgetRelevantSignature: Int?
+  private var lastWidgetReloadedSnapshotAt: Date?
 
   /// Backing storage for `attentionDrawer` + the Combine subscriptions it
   /// uses to observe `activeSessions` / workspace snapshot writes. Lazily
@@ -6765,7 +7308,7 @@ final class SyncService: ObservableObject {
       projectHubPresented = false
     }
     localStateRevision += 1
-    refreshActiveSessionsAndSnapshot()
+    scheduleActiveSessionsAndSnapshotRefresh()
     scheduleWorkspaceSnapshotWrite()
     return addedOptimistic
   }
@@ -6780,7 +7323,7 @@ final class SyncService: ObservableObject {
     refreshProjectCatalog()
     projectHubPresented = rollback.projectHubPresented
     localStateRevision += 1
-    refreshActiveSessionsAndSnapshot()
+    scheduleActiveSessionsAndSnapshotRefresh()
     scheduleWorkspaceSnapshotWrite()
   }
 
@@ -6973,7 +7516,7 @@ final class SyncService: ObservableObject {
       if project.isCached || database.hasProject(id: project.id) {
         setActiveProjectId(project.id, rootPath: project.rootPath)
         localStateRevision += 1
-        refreshActiveSessionsAndSnapshot()
+        scheduleActiveSessionsAndSnapshotRefresh()
       }
       return nil
     }
@@ -7155,7 +7698,7 @@ final class SyncService: ObservableObject {
       resetOutboundCursorStateForActiveProject()
       projectHubPresented = true
       localStateRevision += 1
-      refreshActiveSessionsAndSnapshot()
+      scheduleActiveSessionsAndSnapshotRefresh()
       scheduleWorkspaceSnapshotWrite()
     }
   }
@@ -7375,6 +7918,8 @@ final class SyncService: ObservableObject {
   }
 
   private static let offMainDatabaseQueue = DispatchQueue(label: "com.ade.sync.database-off-main", qos: .userInitiated)
+  /// Serial utility queue for off-MainActor active-sessions / widget snapshot reduction.
+  private static let activeSessionsReductionQueue = DispatchQueue(label: "com.ade.sync.active-sessions-reduction", qos: .utility)
   /// Widget snapshot writes, in the order they were made.
   private static let workspaceSnapshotWriteQueue = DispatchQueue(label: "com.ade.sync.workspace-snapshot", qos: .utility)
 
@@ -7959,7 +8504,7 @@ final class SyncService: ObservableObject {
       // reconnectIfPossible re-establish streaming for the new project.
       if dismissHome { projectHubPresented = false }
       localStateRevision += 1
-      refreshActiveSessionsAndSnapshot()
+      scheduleActiveSessionsAndSnapshotRefresh()
       scheduleWorkspaceSnapshotWrite()
       // Clear stale failure state from the prior project so the reconnect gap
       // shows active handoff progress instead of a leftover failure banner.
@@ -8105,7 +8650,7 @@ final class SyncService: ObservableObject {
       currentAddress = connectedEndpoint.host
       if dismissHome { projectHubPresented = false }
       localStateRevision += 1
-      refreshActiveSessionsAndSnapshot()
+      scheduleActiveSessionsAndSnapshotRefresh()
       scheduleWorkspaceSnapshotWrite()
     } catch {
       guard isCurrentProjectSelection(selectionGeneration) else {
@@ -8124,7 +8669,7 @@ final class SyncService: ObservableObject {
       saveProfile(previousProfile)
       refreshProjectCatalog()
       localStateRevision += 1
-      refreshActiveSessionsAndSnapshot()
+      scheduleActiveSessionsAndSnapshotRefresh()
       scheduleWorkspaceSnapshotWrite()
       clearConnectTimingMetrics()
       connectionState = .disconnected
@@ -8373,7 +8918,7 @@ final class SyncService: ObservableObject {
     }
     lastError = nil
     localStateRevision += 1
-    refreshActiveSessionsAndSnapshot()
+    scheduleActiveSessionsAndSnapshotRefresh()
     scheduleWorkspaceSnapshotWrite()
     resetOutboundCursorStateForActiveProject()
     startInitialHydrationTask(for: connectionGeneration)
@@ -8479,6 +9024,9 @@ final class SyncService: ObservableObject {
       resetWorkSessionPagingAndRetentionState()
       // These rows are the old project's; the next Activity rebuild reads.
       lastFocusedActivityRows = nil
+      activeSessionsRefreshGeneration &+= 1
+      pendingActiveSessionsRefresh = nil
+      activeSessionsRefreshTask?.cancel()
       // A pane belongs to the old project. Callers that intentionally open a
       // chat after the switch record the new session once activation lands.
       UserDefaults.standard.removeObject(forKey: lastProjectRouteWorkSessionIdKey)
@@ -9002,7 +9550,7 @@ final class SyncService: ObservableObject {
     // A restored user pause means the focused computer lists no work; the
     // `connectionState` observer does not run for its first value.
     updateFocusedMachineListing()
-    refreshActiveSessionsAndSnapshot()
+    scheduleActiveSessionsAndSnapshotRefresh()
   }
 
   /// Warms device id and pairing credential state off the main thread after
@@ -9253,7 +9801,7 @@ final class SyncService: ObservableObject {
         // The user can change the project during the read. Rows read for the
         // previous project are then dropped, and a fresh read is done.
         let sessions = prefetchedIsCurrent && activeProjectId == projectIdBeforeRead ? prefetched.sessions : nil
-        self.refreshActiveSessionsAndSnapshot(rows: sessions)
+        self.scheduleActiveSessionsAndSnapshotRefresh(rows: sessions)
       }
     }
   }
@@ -12378,6 +12926,7 @@ final class SyncService: ObservableObject {
   func handleBackgroundTransition() {
     backgroundedAtUptime = ProcessInfo.processInfo.systemUptime
     flushChatThreadLogsForBackground()
+    flushPendingRosterSave()
   }
 
   func handleForegroundTransition() async {
@@ -13067,7 +13616,7 @@ final class SyncService: ObservableObject {
   /// The session ids the user opened (`WorkSeenStore`) and the saved
   /// lane-list signatures, whose keys name computers and projects.
   private func removeSavedListMarks() {
-    UserDefaults.standard.removeObject(forKey: WorkSeenStore.key)
+    WorkSeenStore.clear()
     for key in UserDefaults.standard.dictionaryRepresentation().keys
       where key.hasPrefix("ade.sync.conditional.")
     {
@@ -13205,6 +13754,7 @@ final class SyncService: ObservableObject {
     snapshotWriteTask = nil
     rosterPersistTask?.cancel()
     rosterPersistTask = nil
+    rosterPersistDirty = false
     forgetAccountAutoPairAttempts()
     // Starts this phone runs name the account's machines, lanes and chats.
     WorkPhoneLaunches.shared.removeAll(store: chatLaunchStore)
@@ -13341,6 +13891,12 @@ final class SyncService: ObservableObject {
     UserDefaults.standard.removeObject(forKey: lastProjectRouteSavedAtKey)
     UserDefaults.standard.removeObject(forKey: lastProjectRouteWorkSessionIdKey)
     UserDefaults.standard.removeObject(forKey: lastProjectRouteWorkSessionMachineKey)
+    activeSessionsRefreshTask?.cancel()
+    activeSessionsRefreshTask = nil
+    activeSessionsRefreshGeneration &+= 1
+    pendingActiveSessionsRefresh = nil
+    lastWidgetRelevantSignature = nil
+    lastWidgetReloadedSnapshotAt = nil
     refreshProjectCatalog()
     refreshActiveSessionsAndSnapshot()
     reloadRosterForActiveHost()
@@ -13351,7 +13907,9 @@ final class SyncService: ObservableObject {
       ADESharedContainer.writeWorkspaceSnapshot(.empty)
     }
     if emptied {
+      latestWorkspaceSnapshot = .empty
       workspaceSnapshotRevision += 1
+      workspaceSnapshotDidChange.send(.empty)
       WidgetReloadBridge.reloadAllTimelines()
     }
     attentionDrawer.clearAll()
@@ -27925,6 +28483,7 @@ final class SyncService: ObservableObject {
   func persistRosterForTesting() {
     rosterPersistTask?.cancel()
     rosterPersistTask = nil
+    rosterPersistDirty = false
     persistRoster(rosterProjects, cacheKey: rosterCacheKey)
   }
 
@@ -28556,8 +29115,11 @@ final class SyncService: ObservableObject {
   }
 
   private func receiveLoop(for task: URLSessionWebSocketTask) {
-    Task { @MainActor in
-      while self.socket === task {
+    Task.detached(priority: .userInitiated) { [weak self] in
+      let decoder = JSONDecoder()
+      let chunkBox = SyncReceiveChunkAssemblerBox()
+      defer { chunkBox.cancel() }
+      while !Task.isCancelled {
         do {
           let message = try await task.receive()
           // A compressed envelope arrives as a binary frame; everything else is
@@ -28578,70 +29140,127 @@ final class SyncService: ObservableObject {
           @unknown default:
             text = ""
           }
-          if binaryFrame == nil, self.handleRelayTransportControlFrame(text, task: task) {
-            continue
+          if binaryFrame == nil, syncRelayTransportControl(fromText: text) != nil {
+            let consumed = await self?.consumeRelayTransportControlFrame(text, task: task) ?? false
+            if consumed { continue }
           }
+          let rawByteCount = binaryFrame?.count ?? text.utf8.count
           do {
-            // CPU-heavy decode (envelope JSON, gunzip, payload JSON) runs off
-            // the main actor; ordering is preserved because each frame is
-            // awaited in sequence. The main actor only mutates state.
-            let frame = binaryFrame
-            let preprocessed = try await Task.detached(priority: .userInitiated) {
-              if let frame { return try syncPreprocessIncomingData(frame) }
-              return try syncPreprocessIncoming(text)
-            }.value
-            // The detached decode is a suspension point: the socket can be
-            // torn down (and a new connection brought up) while it runs. A
-            // stale frame must not mutate the new connection's state.
-            guard self.socket === task else { break }
-            if let preprocessed {
-              let handleStart = CACurrentMediaTime()
-              defer {
-                ScrollDiagnostics.shared.noteFrame(
-                  type: preprocessed.type,
-                  bytes: frame?.count ?? text.utf8.count,
-                  handleMs: (CACurrentMediaTime() - handleStart) * 1000
-                )
-              }
-              try await self.handleIncoming(preprocessed)
+            // Inflate, reassemble chunks, and decode hot frames in one pass
+            // off `@MainActor` with a single reused `JSONDecoder`. Ordering is
+            // preserved because each frame is awaited in sequence.
+            switch try chunkBox.preprocess(
+              binaryFrame: binaryFrame,
+              text: text,
+              decoder: decoder
+            ) {
+            case .envelope(let preprocessed):
+              let keepGoing = await self?.deliverPreprocessedFrame(
+                preprocessed,
+                rawByteCount: rawByteCount,
+                rawTextForError: text,
+                task: task
+              ) ?? false
+              if !keepGoing { break }
+            case .bufferedOrDroppedChunk:
+              // Validated partial chunk proves the link is receiving traffic
+              // even while reassembly is incomplete; keep it off dispatch.
+              let keepGoing = await self?.noteInboundChunkActivity(task: task) ?? false
+              if !keepGoing { break }
+              continue
+            case .ignored:
+              continue
             }
           } catch {
-            if self.socket === task {
-              self.handleIncomingFailure(error, text: text, task: task)
-            }
+            await self?.deliverIncomingFailure(error, text: text, task: task)
             break
           }
         } catch {
-          if self.socket === task {
-            let closeCodeRawValue = Int(task.closeCode.rawValue)
-            let failure: Error
-            if closeCodeRawValue == 4001 {
-              failure = NSError(
-                domain: "ADE",
-                code: 24,
-                userInfo: [NSLocalizedDescriptionKey: "The machine stopped responding. Reconnecting now."]
-              )
-            } else if syncRelayHostDidNotAnswerCloseCodes.contains(closeCodeRawValue) {
-              // The receive error ("Socket is not connected") hides why the
-              // relay closed; say what the close code means. Copy only: the
-              // close code still drives recovery below.
-              failure = syncSocketCloseError(
-                closeCodeRawValue: closeCodeRawValue,
-                reason: task.closeReason.flatMap { String(data: $0, encoding: .utf8) }
-              )
-            } else {
-              failure = error
-            }
-            self.handleSocketFailure(
-              task,
-              error: failure,
-              closeCodeRawValue: closeCodeRawValue
-            )
-          }
+          await self?.deliverReceiveSocketError(error, task: task)
           break
         }
       }
     }
+  }
+
+  private func noteInboundChunkActivity(task: URLSessionWebSocketTask) -> Bool {
+    guard socket === task else { return false }
+    lastInboundMessageAt = ProcessInfo.processInfo.systemUptime
+    return true
+  }
+
+  private func consumeRelayTransportControlFrame(
+    _ text: String,
+    task: URLSessionWebSocketTask
+  ) -> Bool {
+    guard socket === task else { return false }
+    return handleRelayTransportControlFrame(text, task: task)
+  }
+
+  private func deliverPreprocessedFrame(
+    _ preprocessed: SyncPreprocessedEnvelope,
+    rawByteCount: Int,
+    rawTextForError: String,
+    task: URLSessionWebSocketTask
+  ) async -> Bool {
+    guard socket === task else { return false }
+    let handleStart = CACurrentMediaTime()
+    defer {
+      ScrollDiagnostics.shared.noteFrame(
+        type: preprocessed.type,
+        bytes: rawByteCount,
+        handleMs: (CACurrentMediaTime() - handleStart) * 1000
+      )
+    }
+    do {
+      try await handleIncoming(preprocessed)
+      return socket === task
+    } catch {
+      if socket === task {
+        handleIncomingFailure(error, text: rawTextForError, task: task)
+      }
+      return false
+    }
+  }
+
+  private func deliverIncomingFailure(
+    _ error: Error,
+    text: String,
+    task: URLSessionWebSocketTask
+  ) {
+    guard socket === task else { return }
+    handleIncomingFailure(error, text: text, task: task)
+  }
+
+  private func deliverReceiveSocketError(
+    _ error: Error,
+    task: URLSessionWebSocketTask
+  ) {
+    guard socket === task else { return }
+    let closeCodeRawValue = Int(task.closeCode.rawValue)
+    let failure: Error
+    if closeCodeRawValue == 4001 {
+      failure = NSError(
+        domain: "ADE",
+        code: 24,
+        userInfo: [NSLocalizedDescriptionKey: "The machine stopped responding. Reconnecting now."]
+      )
+    } else if syncRelayHostDidNotAnswerCloseCodes.contains(closeCodeRawValue) {
+      // The receive error ("Socket is not connected") hides why the
+      // relay closed; say what the close code means. Copy only: the
+      // close code still drives recovery below.
+      failure = syncSocketCloseError(
+        closeCodeRawValue: closeCodeRawValue,
+        reason: task.closeReason.flatMap { String(data: $0, encoding: .utf8) }
+      )
+    } else {
+      failure = error
+    }
+    handleSocketFailure(
+      task,
+      error: failure,
+      closeCodeRawValue: closeCodeRawValue
+    )
   }
 
   private func handleIncomingFailure(
@@ -28832,30 +29451,37 @@ final class SyncService: ObservableObject {
       // Versions count in one host database. A batch from another one than
       // this socket serves would move the wrong cursor, and its ack would go
       // to a host that did not send it: its own host sends it again.
-      let batchSite = syncNonEmpty((payload as? [String: Any])?["serverDbSiteId"] as? String)?.lowercased()
+      let batch: SyncChangesetBatchPayload
+      let batchSite: String?
+      if case let .changesetBatch(decodedBatch, decodedSiteId) = pre.decodedHotPayload {
+        batch = decodedBatch
+        batchSite = decodedSiteId
+      } else {
+        batchSite = syncNonEmpty((payload as? [String: Any])?["serverDbSiteId"] as? String)?.lowercased()
+        if let batchSite, let activeRemoteDbSiteId, batchSite != activeRemoteDbSiteId {
+          syncConnectLog.notice("ADE_SYNC_TRACE changeset_batch dropped reason=other_database")
+          return
+        }
+        var batchPayload = payload
+        if let requestId = requestId?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !requestId.isEmpty,
+           var payloadObject = payload as? [String: Any] {
+          let payloadBatchId = (payloadObject["batchId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+          if payloadBatchId.isEmpty {
+            payloadObject["batchId"] = requestId
+            batchPayload = payloadObject
+          }
+        }
+        batch = try await Task.detached(priority: .userInitiated) {
+          try syncDecodeChangesetBatch(batchPayload)
+        }.value
+        guard isCurrentConnectionGeneration(generation) else { return }
+      }
       if let batchSite, let activeRemoteDbSiteId, batchSite != activeRemoteDbSiteId {
         syncConnectLog.notice("ADE_SYNC_TRACE changeset_batch dropped reason=other_database")
         return
       }
       let boundSite = activeRemoteDbSiteId
-      var batchPayload = payload
-      if let requestId = requestId?.trimmingCharacters(in: .whitespacesAndNewlines),
-         !requestId.isEmpty,
-         var payloadObject = payload as? [String: Any] {
-        let payloadBatchId = (payloadObject["batchId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        if payloadBatchId.isEmpty {
-          payloadObject["batchId"] = requestId
-          batchPayload = payloadObject
-        }
-      }
-      // Decode and apply off the main actor: a 250-row batch can carry
-      // megabytes and the SQLite connection is FULLMUTEX (serialized), so
-      // cross-thread application is safe. The receive loop awaits each frame
-      // in order, so batches still apply sequentially.
-      let batch = try await Task.detached(priority: .userInitiated) {
-        try syncDecodeChangesetBatch(batchPayload)
-      }.value
-      guard isCurrentConnectionGeneration(generation) else { return }
       if let blocked = changesetApplyBlockedAfterFailure {
         if blocked.generation == connectionGeneration, batch.fromDbVersion > blocked.cursor {
           sendChangesetAck(
@@ -29038,28 +29664,71 @@ final class SyncService: ObservableObject {
         let message = dict["message"] as? String ?? "Remote command rejected."
         resolve(requestId: requestId, result: .failure(NSError(domain: "ADE", code: 6, userInfo: [NSLocalizedDescriptionKey: message])))
       }
-    case "command_result", "file_response", "terminal_snapshot", "terminal_history", "chat_history",
+    case "command_result", "file_response", "terminal_snapshot", "terminal_history", "chat_history", "chat_history_page",
          "chat_tool_result":
-      resolve(requestId: requestId, result: .success(payload))
-    case "chat_subscribe" where BotChatStreams.shared.claims(payload, machineKey: focusedMachineKey),
-         "chat_event" where BotChatStreams.shared.claims(payload, machineKey: focusedMachineKey):
-      // A scout's chat: its stream owns the answer and the rows.
-      if let machineKey = focusedMachineKey {
-        await BotChatStreams.shared.receive(
-          type: type, payload: payload, machineKey: machineKey, generation: generation &+ projectHostHandoffs
-        )
+      if case let .chatHistoryPage(decodedPage) = pre.decodedHotPayload {
+        resolve(requestId: requestId, result: .success(decodedPage))
+      } else {
+        resolve(requestId: requestId, result: .success(payload))
       }
     case "bots_event":
       BotsStore.shared.handleEvent(payload)
     case "chat_subscribe":
-      if supportsChatStreaming,
+      if case let .chatSubscribe(frame) = pre.decodedHotPayload {
+        if BotChatStreams.shared.claims(sessionId: frame.sessionId, machineKey: focusedMachineKey) {
+          if let machineKey = focusedMachineKey,
+             let dict = (try? JSONSerialization.jsonObject(with: frame.rawData)) as? [String: Any] {
+            await BotChatStreams.shared.receive(
+              type: type, payload: dict, machineKey: machineKey, generation: generation &+ projectHostHandoffs
+            )
+          }
+          break
+        }
+        guard supportsChatStreaming else { break }
+        let snapshotSessionId = frame.sessionId
+        if let unavailable = frame.unavailable {
+          handleChatSubscribeUnavailable(sessionId: snapshotSessionId, unavailable: unavailable.asDictionary)
+          break
+        }
+        let rawSnapshotEventCount = frame.rawEventCount
+        guard subscribedChatSessionIds.contains(snapshotSessionId) else {
+          noteFocusedChatSnapshotDropped(sessionId: snapshotSessionId, reason: "notSubscribed", rawEventCount: rawSnapshotEventCount)
+          break
+        }
+        guard var threadSnapshot = frame.snapshot else {
+          noteFocusedChatSnapshotDropped(sessionId: snapshotSessionId, reason: "decodeFailed", rawEventCount: rawSnapshotEventCount)
+          break
+        }
+        threadSnapshot.hostSupportsChatLogV2 = supportsChatLogV2
+        focusedChatStreamTraces[snapshotSessionId, default: ChatStreamTrace()].noteSnapshotApplied(
+          rawEventCount: rawSnapshotEventCount,
+          decodedEventCount: threadSnapshot.events.count,
+          resumed: threadSnapshot.resumed,
+          gap: threadSnapshot.gap
+        )
+        if let threadKey = chatThreadKey(for: snapshotSessionId) {
+          chatThreadRegistry.routeSnapshot(threadSnapshot, key: threadKey)
+        }
+        recentFullChatSnapshotRequestBySession.removeValue(forKey: snapshotSessionId)
+        clearChatSnapshotWatchdogState(sessionId: snapshotSessionId)
+        let resumed = threadSnapshot.resumed
+        let previousLastSeq = chatEventLastSeqBySession[snapshotSessionId]
+        if !resumed || threadSnapshot.resumeKind == "sequence" {
+          chatEventLastSeqBySession.removeValue(forKey: snapshotSessionId)
+        }
+        markSyncActivity()
+        syncChatLog.notice(
+          "chat_subscribe_ack session=\(snapshotSessionId, privacy: .public) resumed=\(resumed, privacy: .public) resumeKind=\(threadSnapshot.resumeKind ?? "nil", privacy: .public) gap=\(threadSnapshot.gap, privacy: .public) events=\(threadSnapshot.events.count, privacy: .public) firstSeq=\(threadSnapshot.events.compactMap(\.envelope.sequence).first ?? -1, privacy: .public) lastSeq=\(threadSnapshot.events.compactMap(\.envelope.sequence).last ?? -1, privacy: .public) previousLastSeq=\(previousLastSeq ?? -1, privacy: .public) turnActive=\(threadSnapshot.turnActive.map(String.init) ?? "nil", privacy: .public) truncated=\(threadSnapshot.truncated, privacy: .public)"
+        )
+      } else if BotChatStreams.shared.claims(payload, machineKey: focusedMachineKey) {
+        if let machineKey = focusedMachineKey {
+          await BotChatStreams.shared.receive(
+            type: type, payload: payload, machineKey: machineKey, generation: generation &+ projectHostHandoffs
+          )
+        }
+      } else if supportsChatStreaming,
          let dict = payload as? [String: Any] {
-        // Gate on the raw dictionary first, then decode off the main actor:
-        // a subscribe snapshot carries up to 256 KiB of transcript and this
-        // lands while the user is watching the thread open.
         guard let snapshotSessionId = dict["sessionId"] as? String else { break }
-        // Not a snapshot: the host could not serve this chat. Never apply its
-        // empty `events`, which would read as an empty chat.
         if let unavailable = dict["unavailable"] as? [String: Any] {
           handleChatSubscribeUnavailable(sessionId: snapshotSessionId, unavailable: unavailable)
           break
@@ -29069,8 +29738,6 @@ final class SyncService: ObservableObject {
           noteFocusedChatSnapshotDropped(sessionId: snapshotSessionId, reason: "notSubscribed", rawEventCount: rawSnapshotEventCount)
           break
         }
-        // One off-main decode feeds both the thread engine (which keeps each
-        // row's raw bytes for its disk log) and the legacy ring.
         let hostSupportsChatLogV2 = supportsChatLogV2
         let snapshotDecodeTask = Task.detached(priority: .userInitiated) {
           chatThreadDecodeSnapshot(dict, hostSupportsChatLogV2: hostSupportsChatLogV2)
@@ -29079,9 +29746,6 @@ final class SyncService: ObservableObject {
           noteFocusedChatSnapshotDropped(sessionId: snapshotSessionId, reason: "decodeFailed", rawEventCount: rawSnapshotEventCount)
           break
         }
-        // Re-check the subscription too: the decode is a suspension point, and
-        // a project switch during it would otherwise land this snapshot in a
-        // session the user has already left.
         guard isCurrentConnectionGeneration(generation),
               subscribedChatSessionIds.contains(snapshotSessionId) else {
           noteFocusedChatSnapshotDropped(sessionId: snapshotSessionId, reason: "staleOrUnsubscribedDuringDecode", rawEventCount: rawSnapshotEventCount)
@@ -29101,12 +29765,6 @@ final class SyncService: ObservableObject {
         let resumed = threadSnapshot.resumed
         let previousLastSeq = chatEventLastSeqBySession[snapshotSessionId]
         if !resumed || threadSnapshot.resumeKind == "sequence" {
-          // Full snapshot: the host did not (or could not) resume from our
-          // sinceSeq, so its seq stream may have restarted (host reboot,
-          // replay buffer eviction). A durable resume can follow a brain
-          // restart too, where the replayed events arrive as chat_event frames
-          // with fresh `seq` values. Either way a stale watermark would drop
-          // the first events of the new stream as "old".
           chatEventLastSeqBySession.removeValue(forKey: snapshotSessionId)
         }
         markSyncActivity()
@@ -29115,23 +29773,67 @@ final class SyncService: ObservableObject {
         )
       }
     case "chat_event":
-      if supportsChatStreaming,
+      if case let .chatEvent(frame) = pre.decodedHotPayload {
+        if BotChatStreams.shared.claims(sessionId: frame.sessionId, machineKey: focusedMachineKey) {
+          if let machineKey = focusedMachineKey,
+             let dict = (try? JSONSerialization.jsonObject(with: frame.liveEvent.raw)) as? [String: Any] {
+            await BotChatStreams.shared.receive(
+              type: type, payload: dict, machineKey: machineKey, generation: generation &+ projectHostHandoffs
+            )
+          }
+          break
+        }
+        guard supportsChatStreaming else { break }
+        let sessionId = frame.sessionId
+        guard subscribedChatSessionIds.contains(sessionId) else {
+          focusedChatStreamTraces[sessionId]?.liveEventsDropped += 1
+          break
+        }
+        if let seq = frame.seq, let lastSeq = chatEventLastSeqBySession[sessionId], seq <= lastSeq {
+          focusedChatStreamTraces[sessionId, default: ChatStreamTrace()].liveEventsDroppedAsOld += 1
+          syncChatLog.debug(
+            "chat_event_dropped_old session=\(sessionId, privacy: .public) seq=\(seq, privacy: .public) lastSeq=\(lastSeq, privacy: .public)"
+          )
+          break
+        }
+        if let seq = frame.seq {
+          chatEventLastSeqBySession[sessionId] = seq
+        }
+        let liveEvent = frame.liveEvent
+        let envelope = liveEvent.envelope
+        focusedChatStreamTraces[sessionId, default: ChatStreamTrace()].noteLiveEvent()
+        if let threadKey = chatThreadKey(for: sessionId) {
+          chatThreadRegistry.routeLive(liveEvent, key: threadKey)
+        }
+        markSyncActivity()
+        let eventTypeName = envelope.event.typeName
+        if eventTypeName == "session_meta_updated"
+            || eventTypeName == "system_notice"
+            || eventTypeName == "user_message" {
+          if let dict = (try? JSONSerialization.jsonObject(with: liveEvent.raw)) as? [String: Any] {
+            applyChatSessionMetaModeUpdateIfNeeded(envelope: envelope, rawPayload: dict)
+            applyCrossMachineHandoffNoticeIfNeeded(envelope: envelope, rawPayload: dict)
+            applyChatAttentionResolutionIfNeeded(envelope: envelope, rawPayload: dict)
+          }
+        } else if case .pendingInputResolved = envelope.event {
+          applyChatAttentionResolutionIfNeeded(envelope: envelope, rawPayload: [:])
+        }
+        syncChatLog.debug(
+          "chat_event_applied session=\(envelope.sessionId, privacy: .public) seq=\(envelope.sequence ?? -1, privacy: .public) type=\(eventTypeName, privacy: .public)"
+        )
+      } else if BotChatStreams.shared.claims(payload, machineKey: focusedMachineKey) {
+        if let machineKey = focusedMachineKey {
+          await BotChatStreams.shared.receive(
+            type: type, payload: payload, machineKey: machineKey, generation: generation &+ projectHostHandoffs
+          )
+        }
+      } else if supportsChatStreaming,
          let dict = payload as? [String: Any] {
-        // Both gates read the raw dictionary so they run BEFORE the decode.
-        // They used to run after it, which meant every duplicate replayed after
-        // a reconnect was fully decoded on the main actor and then thrown away.
-        //
-        // Gate chat events on the current subscription set so events from a
-        // previous project (still streaming on the host) do not leak into the
-        // newly-active project's view after a quick switch.
         guard let sessionId = dict["sessionId"] as? String else { break }
         guard subscribedChatSessionIds.contains(sessionId) else {
           focusedChatStreamTraces[sessionId]?.liveEventsDropped += 1
           break
         }
-        // Resumable stream: drop duplicates/old replays and advance the
-        // per-session watermark used as sinceSeq on re-subscribe. Events
-        // without seq (older hosts) keep today's behavior unchanged.
         let seq = (dict["seq"] as? NSNumber)?.intValue
         if let seq, let lastSeq = chatEventLastSeqBySession[sessionId], seq <= lastSeq {
           focusedChatStreamTraces[sessionId, default: ChatStreamTrace()].liveEventsDroppedAsOld += 1
@@ -29140,26 +29842,13 @@ final class SyncService: ObservableObject {
           )
           break
         }
-
-        // Decode off the main actor, mirroring changeset_batch. Ordering is
-        // preserved for the same reason it is there: receiveLoop awaits each
-        // frame's handleIncoming before reading the next, so two chat events
-        // can never be in flight at once.
         let decodeTask = Task.detached(priority: .userInitiated) {
           chatThreadDecodeLiveEvent(dict)
         }
         guard let liveEvent = await decodeTask.value else { break }
         let envelope = liveEvent.envelope
-        // The decode is a suspension point: a teardown + reconnect can complete
-        // while it runs, and a stale frame must not mutate the new connection.
-        // Same re-check as the snapshot path: the subscription can be dropped
-        // while the decode runs off-actor.
         guard isCurrentConnectionGeneration(generation),
               subscribedChatSessionIds.contains(sessionId) else { break }
-
-        // Advanced only after a successful decode. Moving it before would
-        // burn the watermark on an event that never got applied, losing it
-        // permanently on re-subscribe.
         if let seq {
           chatEventLastSeqBySession[sessionId] = seq
         }
@@ -29168,20 +29857,8 @@ final class SyncService: ObservableObject {
           chatThreadRegistry.routeLive(liveEvent, key: threadKey)
         }
         markSyncActivity()
-        // A `session_meta_updated` event carries a client-side mode change
-        // (permission / interaction / codex-sandbox / cursor mode, …). Patch the
-        // cached summary so the open composer's mode pill updates live without a
-        // refetch. Decodes to `.unknown` for transcript purposes (older switches
-        // stay valid); the mode payload is read from the raw event dict here.
         applyChatSessionMetaModeUpdateIfNeeded(envelope: envelope, rawPayload: dict)
-        // A move to another machine: the live-only state notice (and the
-        // durable "ended" one) carry the record; fold it into the cached
-        // summary so the in-chat card and the send gate follow it live.
         applyCrossMachineHandoffNoticeIfNeeded(envelope: envelope, rawPayload: dict)
-        // A `pending_input_resolved` receipt or a human `user_message` means the
-        // ask this row is flagged for has been answered. Clear the local
-        // attention state now rather than waiting for the host's changeset, so
-        // the Work row leaves "Needs you" with the answer instead of behind it.
         applyChatAttentionResolutionIfNeeded(envelope: envelope, rawPayload: dict)
         syncChatLog.debug(
           "chat_event_applied session=\(envelope.sessionId, privacy: .public) seq=\(envelope.sequence ?? -1, privacy: .public) type=\(envelope.event.typeName, privacy: .public)"
@@ -29206,16 +29883,22 @@ final class SyncService: ObservableObject {
         terminalStream.handlers[sessionId]?(.exit(code: exitCode))
       }
     case "roster_snapshot":
-      // A roster carries every chat of every project; decoding it on the main
-      // actor hung the app. Decode off-main and apply here. Ordering holds:
-      // receiveLoop awaits each frame before reading the next.
-      let snapshot = await machineConnectionDecodeOffMain(payload, as: RemoteRosterSnapshotPayload.self)
-      guard isCurrentConnectionGeneration(generation), let snapshot else { break }
-      applyRosterSnapshot(snapshot)
+      if case let .rosterSnapshot(snapshot) = pre.decodedHotPayload {
+        applyRosterSnapshot(snapshot)
+      } else {
+        // Legacy fallback when frame bypassed single-pass hot decode.
+        let snapshot = await machineConnectionDecodeOffMain(payload, as: RemoteRosterSnapshotPayload.self)
+        guard isCurrentConnectionGeneration(generation), let snapshot else { break }
+        applyRosterSnapshot(snapshot)
+      }
     case "roster_delta":
-      let delta = await machineConnectionDecodeOffMain(payload, as: RemoteRosterDeltaPayload.self)
-      guard isCurrentConnectionGeneration(generation), let delta else { break }
-      applyRosterDelta(delta)
+      if case let .rosterDelta(delta) = pre.decodedHotPayload {
+        applyRosterDelta(delta)
+      } else {
+        let delta = await machineConnectionDecodeOffMain(payload, as: RemoteRosterDeltaPayload.self)
+        guard isCurrentConnectionGeneration(generation), let delta else { break }
+        applyRosterDelta(delta)
+      }
     case "chat_launch_event":
       if let envelope = try? decode(payload, as: ChatLaunchEventEnvelope.self) {
         applyChatLaunchEventEnvelope(envelope)
@@ -30084,6 +30767,7 @@ final class SyncService: ObservableObject {
     pipelinedHelloReplies.removeAll()
     rosterPersistTask?.cancel()
     rosterPersistTask = nil
+    rosterPersistDirty = false
     transportProbeTask?.cancel()
     transportProbeTask = nil
     relayTask?.cancel()
@@ -32077,7 +32761,7 @@ extension SyncService {
     // a refreshed cache must trigger a snapshot recompute. Otherwise widgets
     // and live activities keep showing the stale model id / elapsed timer
     // until the next session-list refresh.
-    refreshActiveSessionsAndSnapshot()
+    scheduleActiveSessionsAndSnapshotRefresh()
   }
 
   func markCrossMachineHandoffCleared(sessionId: String, handoffId: String?) {
@@ -32109,7 +32793,7 @@ extension SyncService {
   func cacheChatSummary(_ summary: AgentChatSessionSummary) {
     chatSummaryCache[summary.sessionId] = withCrossMachineHandoffClearApplied(summary)
     reconcileSideChatPointer(withHostSummary: summary)
-    refreshActiveSessionsAndSnapshot()
+    scheduleActiveSessionsAndSnapshotRefresh()
   }
 
   /// Fold a `session_meta_updated` event's mode fields AND an adopted title into
@@ -32204,7 +32888,7 @@ extension SyncService {
     }
     guard summary != chatSummaryCache[envelope.sessionId] else { return }
     chatSummaryCache[envelope.sessionId] = summary
-    refreshActiveSessionsAndSnapshot()
+    scheduleActiveSessionsAndSnapshotRefresh()
   }
 
   /// Fold a `pending_input_resolved` receipt or a human `user_message` into the
@@ -32239,25 +32923,127 @@ extension SyncService {
       changed = true
     }
     guard changed else { return }
-    refreshActiveSessionsAndSnapshot()
+    scheduleActiveSessionsAndSnapshotRefresh()
   }
 
-  /// Recompute `activeSessions` from the local `TerminalSessionSummary` roster
-  /// and schedule a debounced snapshot write so widgets + live activities pick
-  /// up the delta.
-  /// `rows`: the session rows, already read off the main actor (the
-  /// post-changeset refresh). Nil reads them here.
+  /// Immutable per-machine snapshot handed to the off-MainActor active-sessions
+  /// reducer so fleet roster iteration never blocks `@MainActor`.
+  struct ActiveSessionsFleetMachineInput: @unchecked Sendable {
+    let machineKey: String
+    let accountMachineId: String
+    let name: String
+    let listed: Bool
+    let projects: [RemoteRosterProject]
+  }
+
+  /// Immutable input bundle for `computeActiveSessionsSnapshot(input:)`.
+  struct ActiveSessionsReductionInput: @unchecked Sendable {
+    let focusedSessions: [TerminalSessionSummary]
+    let focusedProjectId: String?
+    let focusedProjectName: String?
+    let focusedMachineKey: String?
+    let focusedMachineListsWork: Bool
+    let otherFocusedProjects: [RemoteRosterProject]
+    let focusedRosterProjectsForSideChats: [RemoteRosterProject]
+    let fleetMachines: [ActiveSessionsFleetMachineInput]
+    let activityHiddenChatIds: Set<String>
+    let activityHiddenProjectKeys: Set<String>
+    let chatSummaryCache: [String: AgentChatSessionSummary]
+    let rosterTurnStatusById: [String: RemoteRosterChatStatus]
+    let knownSideChatSessionIds: Set<String>
+    let sideChatPointerSessionIds: Set<String>
+    let now: Date
+  }
+
+  struct ActiveSessionsReductionResult: Equatable, Sendable {
+    let allAgents: [AgentSnapshot]
+    let runningChatCount: Int
+    let awaitingInputCount: Int
+    let idleCount: Int
+    let otherMachines: [WorkspaceSnapshotMachine]
+  }
+
+  /// Recompute `activeSessions` synchronously (used by sign-out reset and
+  /// deterministic synchronous unit tests). Hot production paths call
+  /// `scheduleActiveSessionsAndSnapshotRefresh(rows:)` so DB reads and
+  /// multi-machine roster reduction never block `@MainActor`.
   func refreshActiveSessionsAndSnapshot(rows: [TerminalSessionSummary]? = nil) {
-    // Through the chokepoint: this drops `.settled` rows below, and a plain
-    // settle the user just tapped must disappear from the widget and Live
-    // Activity immediately rather than waiting for the host's changeset. (A
-    // "Dismiss & settle" still waits: `needs_you` outranks the settled tier and
-    // the overlay does not touch the attention columns, which only the host
-    // clears.)
+    activeSessionsRefreshTask?.cancel()
+    pendingActiveSessionsRefresh = nil
+    activeSessionsRefreshGeneration &+= 1
     let focusedRows = rows ?? database.fetchSessions()
     lastFocusedActivityRows = focusedRows
-    // The focused computer's rows follow the lists too: past its reconnect
-    // window its work is not listed, as on the Hub and in Work.
+    let input = buildActiveSessionsReductionInput(focusedRows: focusedRows, now: Date())
+    let result = Self.computeActiveSessionsSnapshot(input: input)
+    applyActiveSessionsReductionResult(result)
+  }
+
+  /// Schedule an off-MainActor active-sessions reduction on the serial utility
+  /// queue. At most one reduction runs at a time and at most one pending refresh
+  /// waits behind it, replacing any superseded request before it ever runs.
+  private func scheduleActiveSessionsAndSnapshotRefresh(rows: [TerminalSessionSummary]? = nil) {
+    activeSessionsRefreshGeneration &+= 1
+    if let rows {
+      lastFocusedActivityRows = rows
+      pendingActiveSessionsRefresh = .rows(rows)
+    } else {
+      pendingActiveSessionsRefresh = .fetchFromDatabase
+    }
+    drainPendingActiveSessionsRefreshIfNeeded()
+  }
+
+  private func drainPendingActiveSessionsRefreshIfNeeded() {
+    guard !activeSessionsReductionInFlight,
+          let request = pendingActiveSessionsRefresh else { return }
+    pendingActiveSessionsRefresh = nil
+    activeSessionsReductionInFlight = true
+    let generation = activeSessionsRefreshGeneration
+    let accountGeneration = accountDataGeneration
+
+    activeSessionsRefreshTask = Task { @MainActor [weak self] in
+      defer {
+        if let self {
+          self.activeSessionsReductionInFlight = false
+          self.activeSessionsRefreshTask = nil
+          self.drainPendingActiveSessionsRefreshIfNeeded()
+        }
+      }
+      guard let self else { return }
+      let focusedRows: [TerminalSessionSummary]
+      switch request {
+      case .rows(let rows):
+        focusedRows = rows
+      case .fetchFromDatabase:
+        let fetchedRows = await self.readDatabaseOffMain { $0.fetchSessions() }
+        guard !Task.isCancelled,
+              self.activeSessionsRefreshGeneration == generation,
+              self.accountDataGeneration == accountGeneration
+        else { return }
+        self.lastFocusedActivityRows = fetchedRows
+        focusedRows = fetchedRows
+      }
+      guard !Task.isCancelled,
+            self.activeSessionsRefreshGeneration == generation,
+            self.accountDataGeneration == accountGeneration
+      else { return }
+      let input = self.buildActiveSessionsReductionInput(focusedRows: focusedRows, now: Date())
+      let result = await withCheckedContinuation { (continuation: CheckedContinuation<ActiveSessionsReductionResult, Never>) in
+        Self.activeSessionsReductionQueue.async {
+          continuation.resume(returning: Self.computeActiveSessionsSnapshot(input: input))
+        }
+      }
+      guard !Task.isCancelled,
+            self.activeSessionsRefreshGeneration == generation,
+            self.accountDataGeneration == accountGeneration
+      else { return }
+      self.applyActiveSessionsReductionResult(result)
+    }
+  }
+
+  private func buildActiveSessionsReductionInput(
+    focusedRows: [TerminalSessionSummary],
+    now: Date
+  ) -> ActiveSessionsReductionInput {
     let focusedProjectHidden = normalizedProjectId(activeProjectId).map {
       activityHiddenProjectKeys.contains(Self.activityProjectKey(machineKey: focusedMachineKey, projectId: $0))
     } ?? false
@@ -32266,35 +33052,308 @@ extension SyncService {
         rosterTurnStatusById[session.id]?.applyingTurnState(to: session) ?? session
       }
       : []
-    // Every computer at once: the Hub and Work list them all, so Activity, the
-    // widgets and the Live Activity must count the same rows.
-    let others = activitySessionsOutsideFocusedCopy(skipping: Set(focusedSessions.map(\.id)))
-    let sessions = (focusedSessions + others.sessions).filter { !activityHiddenChatIds.contains($0.id) }
-    let focusedProject = activeProject
-    let now = Date()
 
-    // `activeSessions` holds every relevant session — running,
-    // awaiting-input, idle, and failed. The widget reads the running subset
-    // while the in-app Activity drawer still gets the full set. A CLI session
-    // or shell counts as the Hub counts it: a top-level row of its own, unless
-    // a chat launched it (then the chat stands for it). The lock-screen
-    // running roster and running count stay chats only.
-    // Completed / ended sessions are dropped since they're terminal.
+    var otherFocusedProjects: [RemoteRosterProject] = []
+    if focusedMachineListsWork {
+      otherFocusedProjects.reserveCapacity(projects.count)
+      for project in projects where !isActiveProject(project) {
+        if let roster = rosterProject(for: project) {
+          otherFocusedProjects.append(roster)
+        }
+      }
+    }
+
+    var fleetMachines: [ActiveSessionsFleetMachineInput] = []
+    if let fleet = machineFleet {
+      var seenMachines = Set<String>()
+      for machine in fleet.machines + fleet.restingCloudMachines
+      where seenMachines.insert(machine.machineKey).inserted {
+        let id = AccountService.shared.accountMachineKey(forFleetKey: machine.machineKey) ?? machine.machineKey
+        let listed = machine.listsWork && (machine.isWanted || machine.isCloud)
+        let currentProjects = listed ? fleet.currentProjectsForActivity(machine: machine) : []
+        fleetMachines.append(
+          ActiveSessionsFleetMachineInput(
+            machineKey: machine.machineKey,
+            accountMachineId: id,
+            name: machine.name,
+            listed: listed,
+            projects: currentProjects
+          )
+        )
+      }
+    }
+
+    var pointerSideIds: Set<String> = []
+    for pointer in sideChatPointerOverrides.values {
+      if let side = pointer.sideSessionId { pointerSideIds.insert(side) }
+    }
+
+    let focusedProject = activeProject
+    return ActiveSessionsReductionInput(
+      focusedSessions: focusedSessions,
+      focusedProjectId: focusedProject?.id,
+      focusedProjectName: focusedProject?.displayName,
+      focusedMachineKey: focusedMachineKey,
+      focusedMachineListsWork: focusedMachineListsWork,
+      otherFocusedProjects: otherFocusedProjects,
+      focusedRosterProjectsForSideChats: rosterProjects,
+      fleetMachines: fleetMachines,
+      activityHiddenChatIds: activityHiddenChatIds,
+      activityHiddenProjectKeys: activityHiddenProjectKeys,
+      chatSummaryCache: chatSummaryCache,
+      rosterTurnStatusById: rosterTurnStatusById,
+      knownSideChatSessionIds: knownSideChatSessionIds,
+      sideChatPointerSessionIds: pointerSideIds,
+      now: now
+    )
+  }
+
+  private func applyActiveSessionsReductionResult(_ result: ActiveSessionsReductionResult) {
+    var allAgents = result.allAgents
+    for index in allAgents.indices where allAgents[index].awaitingInput && allAgents[index].pendingInputItemId == nil {
+      if let itemId = pendingInputItemIdForSnapshot(sessionId: allAgents[index].sessionId) {
+        let existing = allAgents[index]
+        allAgents[index] = AgentSnapshot(
+          sessionId: existing.sessionId,
+          provider: existing.provider,
+          modelId: existing.modelId,
+          laneName: existing.laneName,
+          title: existing.title,
+          status: existing.status,
+          awaitingInput: existing.awaitingInput,
+          lastActivityAt: existing.lastActivityAt,
+          elapsedSeconds: existing.elapsedSeconds,
+          preview: existing.preview,
+          pendingInputItemId: itemId,
+          progress: existing.progress,
+          phase: existing.phase,
+          toolCalls: existing.toolCalls,
+          machineId: existing.machineId,
+          machineName: existing.machineName,
+          projectId: existing.projectId,
+          projectName: existing.projectName
+        )
+      }
+    }
+
+    var nextSignature = activeSessionsSignature(
+      agents: allAgents,
+      awaitingInputCount: result.awaitingInputCount,
+      runningChatCount: result.runningChatCount,
+      idleCount: result.idleCount
+    )
+    // A computer that joins or leaves the lists changes what the snapshot
+    // covers, also when it has no session to show.
+    if result.otherMachines != activityOtherMachines {
+      activityOtherMachines = result.otherMachines
+      nextSignature &+= 1
+    }
+    // Before the roster early-return, not after: the CTO is excluded from
+    // `allAgents` by design, so a turn where ONLY the CTO changed leaves the
+    // signature identical. Hanging the probe below the guard would mean the
+    // badge only ever updated when some unrelated session happened to change —
+    // and, once lit, never cleared. Its own debounce bounds the traffic.
+    refreshCtoAttentionIfNeeded()
+
+    guard nextSignature != activeSessionsSnapshotSignature else { return }
+    activeSessionsSnapshotSignature = nextSignature
+
+    // Each is published: assign only what changed.
+    if activeSessions != allAgents { activeSessions = allAgents }
+    if awaitingInputSessionsCount != result.awaitingInputCount { awaitingInputSessionsCount = result.awaitingInputCount }
+    if runningChatSessionCount != result.runningChatCount { runningChatSessionCount = result.runningChatCount }
+    if idleSessionsCount != result.idleCount { idleSessionsCount = result.idleCount }
+
+    scheduleWorkspaceSnapshotWrite()
+  }
+
+  private nonisolated static func isIdentityChatSummaryValue(_ summary: AgentChatSessionSummary?) -> Bool {
+    guard let identityKey = summary?.identityKey?.trimmingCharacters(in: .whitespacesAndNewlines) else {
+      return false
+    }
+    return !identityKey.isEmpty
+  }
+
+  /// Pre-filter settled, stopped, and non-failed ended roster rows directly on
+  /// `RemoteRosterChat` before allocating `TerminalSessionSummary` or parsing
+  /// `lifecycleFreshness`. Guaranteed 100% equivalent to running
+  /// `asTerminalSessionSummary` + `workCanonicalSessionState` + the ended check.
+  private nonisolated static func canSkipRosterChatBeforeSynthesis(
+    _ chat: RemoteRosterChat,
+    isChat: Bool,
+    summary: AgentChatSessionSummary?,
+    rosterTurnStatus: RemoteRosterChatStatus?
+  ) -> Bool {
+    let pending = summary?.pendingInputItemId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    let attention = chat.attentionRequestedAt?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    let providerStructured = summary?.awaitingInput == true || (chat.status == .awaiting && chat.attentionRequestedAt == nil)
+    let isAwaiting = !pending.isEmpty || providerStructured || !attention.isEmpty || rosterTurnStatus == .awaiting
+    if isAwaiting { return false }
+
+    let statusLower: String
+    let runtimeLower: String
+    if chat.stoppedForRest == true {
+      statusLower = "disposed"
+    } else {
+      switch chat.status {
+      case .running: statusLower = "running"
+      case .awaiting: statusLower = isChat ? "awaiting-input" : "running"
+      case .idle: statusLower = isChat ? "idle" : "running"
+      case .ended: statusLower = "completed"
+      case .failed: statusLower = "failed"
+      }
+    }
+    switch chat.status {
+    case .running: runtimeLower = "running"
+    case .awaiting: runtimeLower = isChat ? "running" : "waiting-input"
+    case .idle: runtimeLower = "idle"
+    case .ended: runtimeLower = "exited"
+    case .failed: runtimeLower = "failed"
+    }
+
+    // Settled at rest (unless pinned active).
+    let override = SessionSettleOverride(persisted: chat.settleOverride)
+    let atRest = statusLower != "running" || runtimeLower == "idle"
+    if override != .active && atRest {
+      if override == .settled { return true }
+      if let settled = chat.settledAt, !settled.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        return true
+      }
+    }
+
+    // Stopped (`stoppedForRest`) when not a live chat turn.
+    let chatTurnLive = isChat && runtimeLower == "running"
+    if statusLower == "disposed" && !chatTurnLive {
+      return true
+    }
+
+    // Ended runtime (`.ended`) when not failed (non-zero exitCode or failed chat turn).
+    if chat.status == .ended {
+      let hasNonZeroExit = (chat.exitCode ?? 0) != 0
+      let hasFailedTurn = isChat && !(chat.lastTurnFailedAt?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+      if !hasNonZeroExit && !hasFailedTurn {
+        return true
+      }
+    }
+
+    return false
+  }
+
+  /// Pure off-MainActor active-sessions reduction. Produces byte-identical
+  /// `[AgentSnapshot]` rows and counts to the prior MainActor loop while
+  /// pre-filtering settled/ended/identity/side-chat rows directly on
+  /// `RemoteRosterChat` before allocating `TerminalSessionSummary`.
+  nonisolated static func computeActiveSessionsSnapshot(
+    input: ActiveSessionsReductionInput
+  ) -> ActiveSessionsReductionResult {
+    var sideChatHiddenIds = input.knownSideChatSessionIds
+    sideChatHiddenIds.formUnion(input.sideChatPointerSessionIds)
+    for (id, summary) in input.chatSummaryCache {
+      if summary.sideChatParentSessionId?.isEmpty == false { sideChatHiddenIds.insert(id) }
+      if let side = summary.sideChatSessionId, !side.isEmpty { sideChatHiddenIds.insert(side) }
+    }
+    for project in input.focusedRosterProjectsForSideChats {
+      for chat in project.chats {
+        if let side = chat.sideChatSessionId, !side.isEmpty { sideChatHiddenIds.insert(side) }
+      }
+    }
+
+    let focusedIds = Set(input.focusedSessions.map(\.id))
+    var seen = focusedIds
+    var otherSessions: [TerminalSessionSummary] = []
+    var machineBySession: [String: (id: String, name: String)] = [:]
+    var projectBySession: [String: (id: String, name: String)] = [:]
+    var chatIds = Set<String>()
+    var identitySessionIds = Set<String>()
+
+    for session in input.focusedSessions {
+      guard !input.activityHiddenChatIds.contains(session.id) else { continue }
+      if isWorkChatToolType(session.toolType) { chatIds.insert(session.id) }
+      if isIdentityChatSummaryValue(input.chatSummaryCache[session.id]) {
+        identitySessionIds.insert(session.id)
+      }
+    }
+
+    func addProject(_ project: RemoteRosterProject, machine: (id: String, name: String)?, fleetKey: String?) {
+      guard !input.activityHiddenProjectKeys.contains(
+        Self.activityProjectKey(machineKey: fleetKey, projectId: project.projectId)
+      ) else { return }
+      var laneNameById: [String: String] = [:]
+      laneNameById.reserveCapacity(project.lanes.count)
+      for lane in project.lanes where laneNameById[lane.id] == nil {
+        laneNameById[lane.id] = lane.name
+      }
+      for chat in project.chats where chat.archived != true && !chat.isIdentityChat {
+        guard let laneName = laneNameById[chat.laneId] else { continue }
+        if machine == nil, focusedIds.contains(chat.id) {
+          projectBySession[chat.id] = (project.projectId, project.displayName)
+        }
+        guard seen.insert(chat.id).inserted else { continue }
+        guard !input.activityHiddenChatIds.contains(chat.id) else { continue }
+
+        let isChat = isWorkChatToolType(chat.toolType)
+        if isChat { chatIds.insert(chat.id) }
+
+        let summary = input.chatSummaryCache[chat.id]
+        if isIdentityChatSummaryValue(summary) {
+          identitySessionIds.insert(chat.id)
+          continue
+        }
+        guard !sideChatHiddenIds.contains(chat.id) else { continue }
+        if canSkipRosterChatBeforeSynthesis(
+          chat,
+          isChat: isChat,
+          summary: summary,
+          rosterTurnStatus: input.rosterTurnStatusById[chat.id]
+        ) {
+          continue
+        }
+
+        otherSessions.append(chat.asTerminalSessionSummary(laneName: laneName))
+        if let machine { machineBySession[chat.id] = machine }
+        projectBySession[chat.id] = (project.projectId, project.displayName)
+      }
+    }
+
+    if input.focusedMachineListsWork {
+      for roster in input.otherFocusedProjects {
+        addProject(roster, machine: nil, fleetKey: input.focusedMachineKey)
+      }
+    }
+    var machines: [WorkspaceSnapshotMachine] = []
+    machines.reserveCapacity(input.fleetMachines.count)
+    for machine in input.fleetMachines {
+      machines.append(WorkspaceSnapshotMachine(id: machine.accountMachineId, name: machine.name, listed: machine.listed))
+      guard machine.listed else { continue }
+      for project in machine.projects {
+        addProject(project, machine: (machine.accountMachineId, machine.name), fleetKey: machine.machineKey)
+      }
+    }
+
+    let sessions = input.focusedSessions.filter { !input.activityHiddenChatIds.contains($0.id) } + otherSessions
+    // Propagate identity exclusions to any child sessions whose parent is an identity session.
+    if !identitySessionIds.isEmpty {
+      var added = true
+      while added {
+        added = false
+        for session in sessions {
+          guard let parentId = session.chatSessionId?.trimmingCharacters(in: .whitespacesAndNewlines),
+                !parentId.isEmpty,
+                identitySessionIds.contains(parentId) else { continue }
+          if identitySessionIds.insert(session.id).inserted {
+            added = true
+          }
+        }
+      }
+    }
+    let hiddenSessionIds = identitySessionIds.union(sideChatHiddenIds)
+
+    let now = input.now
     var allAgents: [AgentSnapshot] = []
-    var runningAgents: [AgentSnapshot] = []
     var runningChatCount = 0
     var awaitingInputCount = 0
     var idleCount = 0
 
-    // The lock-screen widget should only surface chats actively streaming
-    // output right now. Anything older than this gate is dropped from the
-    // running roster, but can still appear in the in-app Activity drawer via
-    // `allAgents`.
-    let runningRecencyCutoff = now.addingTimeInterval(-120)
-    // Side chats live inside their main chat, so they are hidden the same way.
-    let hiddenSessionIds = identitySessionIdsForSessions(sessions).union(sideChatHiddenSessionIds())
-
-    let chatIds = Set(sessions.lazy.filter { isWorkChatToolType($0.toolType) }.map(\.id))
     for session in sessions {
       let isChat = isWorkChatToolType(session.toolType)
       if !isChat, let parent = session.chatSessionId?.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -32302,17 +33361,13 @@ extension SyncService {
         continue
       }
       guard session.archivedAt == nil else { continue }
-
-      let summary = chatSummaryCache[session.id]
-      // The CTO has its own tab and attention path. A stale local session row
-      // may survive before the next roster refresh, so the identity marker is
-      // enforced again at the activity/widget projection boundary.
       guard !hiddenSessionIds.contains(session.id) else { continue }
+
+      let summary = input.chatSummaryCache[session.id]
       let canonical = workCanonicalSessionState(session: session, summary: summary, now: now)
       let status = session.status.lowercased()
       let isFailedStatus = canonical.phase == .failed
-      // The roster carries the ask before this phone loads the chat's summary.
-      let isAwaiting = canonical.phase == .needsYou || rosterTurnStatusById[session.id] == .awaiting
+      let isAwaiting = canonical.phase == .needsYou || input.rosterTurnStatusById[session.id] == .awaiting
       let isSettled = canonical.phase == .settled && !isAwaiting
       guard !isSettled && canonical.phase != .stopped && canonical.phase != .ended else {
         continue
@@ -32320,8 +33375,6 @@ extension SyncService {
 
       let runtime = session.runtimeState.lowercased()
       let isRunningRuntime = runtime == "running"
-      // A chat resting on a PR watch is working, so Activity must not file it as
-      // Done, but its turn is over, so it stays out of the streaming-only list.
       let isWorking = isRunningRuntime || canonical.restingOnPrWatch
       let isIdleRuntime = canonical.phase == .ready || canonical.phase == .idle
       let isEndedRuntime = runtime == "exited" || runtime == "killed" || runtime == "stopped"
@@ -32329,27 +33382,19 @@ extension SyncService {
       if isEndedRuntime && !isFailedStatus && !isAwaiting { continue }
       if isChat && isWorking && !isFailedStatus && !isAwaiting { runningChatCount += 1 }
 
-      let started = parseIso8601(session.startedAt) ?? now
-      // For active sessions there is no `endedAt`. Use the chat summary's
-      // `lastActivityAt` when available; fall back to `chatIdleSinceAt`. If
-      // neither is set yet, treat a running session as fresh by falling back
-      // to `now` — otherwise the recency gate below (`>= runningRecencyCutoff`)
-      // would drop long-lived chats whose `startedAt` was hours/days ago even
-      // while they're still streaming output. Idle / awaiting sessions still
-      // get filtered out by their runtime state, so this fallback only
-      // affects the running roster when activity timestamps are missing.
-      let lastActivity = [
+      let started = RemoteRosterTimestamp.parseDate(session.startedAt) ?? now
+      var latestActivity: Date?
+      for candidate in [
         session.attentionRequestedAt,
         session.lastTurnFailedAt,
         summary?.lastActivityAt,
         session.endedAt,
         session.chatIdleSinceAt,
-      ]
-        .compactMap { parseIso8601($0 ?? "") }
-        .max()
-        // A shell or CLI row keeps its start time: its row changes with each
-        // line it prints, and `now` would publish a new roster every time.
-        ?? (isRunningRuntime && isChat ? now : started)
+      ] {
+        guard let parsed = RemoteRosterTimestamp.parseDate(candidate) else { continue }
+        if latestActivity == nil || parsed > latestActivity! { latestActivity = parsed }
+      }
+      let lastActivity = latestActivity ?? (isRunningRuntime && isChat ? now : started)
       let elapsed = Int(max(0, lastActivity.timeIntervalSince(started)))
 
       let resolvedModelId: String? = {
@@ -32369,17 +33414,15 @@ extension SyncService {
         awaitingInput: isAwaiting,
         lastActivityAt: lastActivity,
         elapsedSeconds: elapsed,
-        // The last output line of a shell or CLI changes each second; it is not
-        // a preview worth a new roster each time.
         preview: session.attentionMessage ?? session.statusNote ?? (isChat ? session.lastOutputPreview : nil),
-        pendingInputItemId: isAwaiting ? (session.pendingInputItemId ?? pendingInputItemIdForSnapshot(sessionId: session.id)) : nil,
+        pendingInputItemId: isAwaiting ? session.pendingInputItemId : nil,
         progress: nil,
         phase: nil,
         toolCalls: 0,
-        machineId: others.machineBySession[session.id]?.id,
-        machineName: others.machineBySession[session.id]?.name,
-        projectId: others.projectBySession[session.id]?.id ?? focusedProject?.id,
-        projectName: others.projectBySession[session.id]?.name ?? focusedProject?.displayName
+        machineId: machineBySession[session.id]?.id,
+        machineName: machineBySession[session.id]?.name,
+        projectId: projectBySession[session.id]?.id ?? input.focusedProjectId,
+        projectName: projectBySession[session.id]?.name ?? input.focusedProjectName
       )
 
       allAgents.append(snap)
@@ -32388,47 +33431,22 @@ extension SyncService {
         continue
       }
 
-      // LA roster: ONLY truly streaming chats (runtime == running and seen
-      // recently). Idle / awaiting / stale-running drop out entirely so the
-      // lock screen never shows a session that isn't producing output now.
       if isAwaiting {
         awaitingInputCount += 1
-      } else if isChat && isRunningRuntime && lastActivity >= runningRecencyCutoff {
-        runningAgents.append(snap)
+      } else if isChat && isRunningRuntime && lastActivity >= now.addingTimeInterval(-120) {
+        // Counted in `runningChatCount` above; runningAgents subset is read via `WorkspaceSnapshot.runningAgents`.
       } else if isChat && isIdleRuntime {
         idleCount += 1
       }
     }
 
-    var nextSignature = activeSessionsSignature(
-      agents: allAgents,
-      awaitingInputCount: awaitingInputCount,
+    return ActiveSessionsReductionResult(
+      allAgents: allAgents,
       runningChatCount: runningChatCount,
-      idleCount: idleCount
+      awaitingInputCount: awaitingInputCount,
+      idleCount: idleCount,
+      otherMachines: machines
     )
-    // A computer that joins or leaves the lists changes what the snapshot
-    // covers, also when it has no session to show.
-    if others.machines != activityOtherMachines {
-      activityOtherMachines = others.machines
-      nextSignature &+= 1
-    }
-    // Before the roster early-return, not after: the CTO is excluded from
-    // `allAgents` by design, so a turn where ONLY the CTO changed leaves the
-    // signature identical. Hanging the probe below the guard would mean the
-    // badge only ever updated when some unrelated session happened to change —
-    // and, once lit, never cleared. Its own debounce bounds the traffic.
-    refreshCtoAttentionIfNeeded()
-
-    guard nextSignature != activeSessionsSnapshotSignature else { return }
-    activeSessionsSnapshotSignature = nextSignature
-
-    // Each is published: assign only what changed.
-    if activeSessions != allAgents { activeSessions = allAgents }
-    if awaitingInputSessionsCount != awaitingInputCount { awaitingInputSessionsCount = awaitingInputCount }
-    if runningChatSessionCount != runningChatCount { runningChatSessionCount = runningChatCount }
-    if idleSessionsCount != idleCount { idleSessionsCount = idleCount }
-
-    scheduleWorkspaceSnapshotWrite()
   }
 
   /// Refreshes the CTO attention dot. Best-effort and debounced: it rides the
@@ -32472,71 +33490,12 @@ extension SyncService {
     }
   }
 
-  /// The sessions Activity, the widgets and the Live Activity show beside the
-  /// open project's copy, by the Hub's rules (`rebuildHubProjectPresentations`):
-  /// the focused computer's other projects, and every other computer whose
-  /// work the lists show (connected and live or inside its reconnect window,
-  /// or an ADE Cloud computer, also asleep). `machines` names every other
-  /// computer the fleet holds, listed or not: the drawer shows only this
-  /// phone's view of each of them.
-  private func activitySessionsOutsideFocusedCopy(
-    skipping focusedIds: Set<String>
-  ) -> (
-    sessions: [TerminalSessionSummary],
-    machineBySession: [String: (id: String, name: String)],
-    projectBySession: [String: (id: String, name: String)],
-    machines: [WorkspaceSnapshotMachine]
-  ) {
-    var seen = focusedIds
-    var sessions: [TerminalSessionSummary] = []
-    var machineBySession: [String: (id: String, name: String)] = [:]
-    var projectBySession: [String: (id: String, name: String)] = [:]
-    let focusedKey = focusedMachineKey
-    func add(_ project: RemoteRosterProject, machine: (id: String, name: String)?, fleetKey: String?) {
-      // A project the Hub does not show: none of its chats count, also new ones.
-      guard !activityHiddenProjectKeys.contains(Self.activityProjectKey(machineKey: fleetKey, projectId: project.projectId)) else { return }
-      let laneById = Dictionary(project.lanes.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
-      for chat in project.chats where chat.archived != true && !chat.isIdentityChat {
-        // The Hub lists a chat under its lane; one without a known lane is
-        // not on it.
-        guard let lane = laneById[chat.laneId] else { continue }
-        // A focused row from the local copy gets its project name here when
-        // no project is open (the Hub).
-        if machine == nil, focusedIds.contains(chat.id) {
-          projectBySession[chat.id] = (project.projectId, project.displayName)
-        }
-        guard seen.insert(chat.id).inserted else { continue }
-        sessions.append(chat.asTerminalSessionSummary(laneName: lane.name))
-        if let machine { machineBySession[chat.id] = machine }
-        projectBySession[chat.id] = (project.projectId, project.displayName)
-      }
-    }
-    if focusedMachineListsWork {
-      for project in projects where !isActiveProject(project) {
-        if let roster = rosterProject(for: project) { add(roster, machine: nil, fleetKey: focusedKey) }
-      }
-    }
-    var machines: [WorkspaceSnapshotMachine] = []
-    if let fleet = machineFleet {
-      var seenMachines = Set<String>()
-      for machine in fleet.machines + fleet.restingCloudMachines
-      where seenMachines.insert(machine.machineKey).inserted {
-        let id = AccountService.shared.accountMachineKey(forFleetKey: machine.machineKey) ?? machine.machineKey
-        let listed = machine.listsWork && (machine.isWanted || machine.isCloud)
-        machines.append(WorkspaceSnapshotMachine(id: id, name: machine.name, listed: listed))
-        guard listed else { continue }
-        for project in machine.projects { add(project, machine: (id, machine.name), fleetKey: machine.machineKey) }
-      }
-    }
-    return (sessions, machineBySession, projectBySession, machines)
-  }
-
   /// The Hub names the chats of the projects it does not show.
   func setActivityHidden(chatIds: Set<String>, projectKeys: Set<String>) {
     guard chatIds != activityHiddenChatIds || projectKeys != activityHiddenProjectKeys else { return }
     activityHiddenChatIds = chatIds
     activityHiddenProjectKeys = projectKeys
-    refreshActiveSessionsAndSnapshot(rows: lastFocusedActivityRows)
+    scheduleActiveSessionsAndSnapshotRefresh(rows: lastFocusedActivityRows)
   }
 
   /// One project on one computer, as the Hub and Activity name it.
@@ -32568,7 +33527,7 @@ extension SyncService {
       .debounce(for: .milliseconds(250), scheduler: DispatchQueue.main)
       .sink { [weak self] _ in
         guard let self else { return }
-        self.refreshActiveSessionsAndSnapshot(rows: self.lastFocusedActivityRows)
+        self.scheduleActiveSessionsAndSnapshotRefresh(rows: self.lastFocusedActivityRows)
       }
   }
 
@@ -32701,29 +33660,121 @@ extension SyncService {
       }
     }
     if written, !Task.isCancelled, generation == accountDataGeneration {
+      latestWorkspaceSnapshot = snapshot
       workspaceSnapshotRevision += 1
-      WidgetReloadBridge.reloadAllTimelines()
+      workspaceSnapshotDidChange.send(snapshot)
+      let decision = Self.shouldReloadWidgetTimelines(
+        for: snapshot,
+        previousSignature: lastWidgetRelevantSignature,
+        lastReloadedAt: lastWidgetReloadedSnapshotAt,
+        isSignedIn: AccountService.shared.isSignedIn,
+        attentionSnapshot: ADESharedContainer.readAttentionSnapshot(),
+        now: Date()
+      )
+      lastWidgetRelevantSignature = decision.nextSignature
+      lastWidgetReloadedSnapshotAt = decision.nextReloadedAt
+      if decision.shouldReload {
+        WidgetReloadBridge.reloadAllTimelines()
+      }
     }
   }
 
-  private func parseIso8601(_ raw: String) -> Date? {
-    guard !raw.isEmpty else { return nil }
-    if let cached = parsedIso8601Cache[raw] { return cached }
-    let date: Date?
-    if let previous = previousParsedIso8601Cache[raw] {
-      date = previous
+  /// Hash of ONLY the fields `ADELockScreenWidget` / `LockScreenPriorityStatus`
+  /// renders on the signed-out fallback path: excludes `elapsedSeconds`,
+  /// non-lead agents' `preview`, and non-ordering `lastActivityAt` ticks while
+  /// preserving the lead running agent's `preview` verbatim.
+  nonisolated static func widgetRelevantSignature(for snapshot: WorkspaceSnapshot) -> Int {
+    var hasher = Hasher()
+    hasher.combine(snapshot.connection.lowercased())
+    hasher.combine(snapshot.machineId)
+    hasher.combine(snapshot.awaitingInputCount)
+    hasher.combine(snapshot.idleCount)
+
+    let awaiting = snapshot.agents.filter { agent in
+      agent.awaitingInput || agent.status.lowercased() == "awaiting_input"
+    }
+    hasher.combine(awaiting.count)
+    if let firstAwaiting = awaiting.first {
+      hasher.combine(firstAwaiting.sessionId)
+      hasher.combine(firstAwaiting.machineId)
+      hasher.combine(firstAwaiting.title)
+    }
+
+    let failed = snapshot.agents.filter { agent in
+      let status = agent.status.lowercased()
+      return status == "failed" || status == "error"
+    }.sorted { $0.lastActivityAt > $1.lastActivityAt }
+    hasher.combine(failed.count)
+    if let firstFailed = failed.first {
+      hasher.combine(firstFailed.sessionId)
+      hasher.combine(firstFailed.machineId)
+      hasher.combine(firstFailed.title)
+    }
+
+    let openPrs = snapshot.prs.filter { $0.state == "open" }
+    hasher.combine(openPrs.count)
+    for pr in openPrs {
+      hasher.combine(pr.id)
+      hasher.combine(pr.number)
+      hasher.combine(pr.title)
+      hasher.combine(pr.checks)
+      hasher.combine(pr.review)
+      hasher.combine(pr.mergeReady)
+    }
+
+    let running = snapshot.runningAgents.sorted { $0.lastActivityAt > $1.lastActivityAt }
+    hasher.combine(running.count)
+    if let leadRunning = running.first {
+      hasher.combine(leadRunning.sessionId)
+      hasher.combine(leadRunning.machineId)
+      hasher.combine(leadRunning.provider)
+      hasher.combine(leadRunning.modelId)
+      // Lead running agent `preview` IS rendered by `LockScreenPriorityStatus.runningDetail`.
+      hasher.combine(leadRunning.preview)
+    }
+    return hasher.finalize()
+  }
+
+  /// Gate `WidgetReloadBridge.reloadAllTimelines()` so streaming `WorkspaceSnapshot`
+  /// writes do not burn iOS's ~40-70/day WidgetKit budget:
+  /// - When signed in with a fresh `<= 86_400s` `AccountAttentionSnapshot`,
+  ///   `ADELockScreenWidget` renders exclusively from `attentionSnapshot` and
+  ///   never reads `WorkspaceSnapshot` — skip the reload.
+  /// - Otherwise (signed-out fallback or stale/missing account snapshot),
+  ///   reload only when `widgetRelevantSignature(for:)` changes.
+  nonisolated static func shouldReloadWidgetTimelines(
+    for snapshot: WorkspaceSnapshot,
+    previousSignature: Int?,
+    lastReloadedAt: Date? = nil,
+    isSignedIn: Bool,
+    attentionSnapshot: AccountAttentionSnapshot?,
+    now: Date = Date()
+  ) -> (shouldReload: Bool, nextSignature: Int?, nextReloadedAt: Date?) {
+    if isSignedIn,
+       let account = attentionSnapshot,
+       now.timeIntervalSince(account.generatedAt) <= 86_400 {
+      // Clear cached fallback signature while the account feed owns the widget
+      // so the first eligible fallback write after expiry/sign-out reloads.
+      return (false, nil, nil)
+    }
+    let nextSignature = widgetRelevantSignature(for: snapshot)
+    let priorWasStale: Bool
+    if let lastReloadedAt,
+       lastReloadedAt.timeIntervalSince1970 > 0,
+       now.timeIntervalSince(lastReloadedAt) > 90 {
+      priorWasStale = true
     } else {
-      date = iso8601WithFractionalSecondsFormatter.date(from: raw) ?? iso8601Formatter.date(from: raw)
+      priorWasStale = false
     }
-    // Bounded at two generations of 8192: a long session sees new timestamps
-    // all day. Rolling over instead of clearing keeps a roster wider than one
-    // generation from re-parsing every date on each scan.
-    if parsedIso8601Cache.count >= 8192 {
-      previousParsedIso8601Cache = parsedIso8601Cache
-      parsedIso8601Cache.removeAll(keepingCapacity: true)
-    }
-    parsedIso8601Cache[raw] = .some(date)
-    return date
+    let newIsFresh = snapshot.generatedAt.timeIntervalSince1970 <= 0
+      || now.timeIntervalSince(snapshot.generatedAt) <= 90
+    let shouldReload = (previousSignature != nextSignature) || (priorWasStale && newIsFresh)
+    let nextReloadedAt = shouldReload ? snapshot.generatedAt : lastReloadedAt
+    return (shouldReload, nextSignature, nextReloadedAt)
+  }
+
+  private func parseIso8601(_ raw: String) -> Date? {
+    RemoteRosterTimestamp.parseDate(raw)
   }
 }
 
@@ -33264,6 +34315,10 @@ private func deflateZlib(_ data: Data) -> Data {
   deflateWire(data, windowBits: MAX_WBITS)
 }
 
+func syncDeflateZlibForTesting(_ data: Data) -> Data {
+  deflateZlib(data)
+}
+
 private func deflateWire(_ data: Data, windowBits: Int32) -> Data {
   guard !data.isEmpty else { return data }
 
@@ -33735,6 +34790,7 @@ extension SyncService {
           // without a publish or a revision. The rows that draw these read
           // them from `RosterChatLiveMetaStore`, fed above.
           rosterProjectsStorage = nextProjects
+          rosterLiveMetaRevision &+= 1
         } else {
           rosterProjects = nextProjects
           rosterRevision &+= 1
@@ -33798,15 +34854,36 @@ extension SyncService {
     return false
   }
 
+  private func rebuildRosterProjectIndexes() {
+    var byId: [String: Int] = [:]
+    var byRoot: [String: Int] = [:]
+    byId.reserveCapacity(rosterProjectsStorage.count)
+    byRoot.reserveCapacity(rosterProjectsStorage.count)
+    for (index, project) in rosterProjectsStorage.enumerated() {
+      if byId[project.projectId] == nil {
+        byId[project.projectId] = index
+      }
+      if let root = normalizedProjectRoot(project.rootPath), byRoot[root] == nil {
+        byRoot[root] = index
+      }
+    }
+    rosterProjectIndexById = byId
+    rosterProjectIndexByRoot = byRoot
+  }
+
   /// Roster entry for a catalog project, matched by id then normalized root path
   /// (the brain derives both ids from the root, but match on root as a fallback).
   func rosterProject(for project: MobileProjectSummary) -> RemoteRosterProject? {
-    if let direct = rosterProjects.first(where: { $0.projectId == project.id }) {
+    if let idx = rosterProjectIndexById[project.id], idx < rosterProjectsStorage.count {
+      let direct = rosterProjectsStorage[idx]
       return direct.mergingOlderChats(rosterOlderChats[direct.projectId])
     }
-    guard let root = normalizedProjectRoot(project.rootPath) else { return nil }
-    return rosterProjects.first { normalizedProjectRoot($0.rootPath) == root }
-      .map { $0.mergingOlderChats(rosterOlderChats[$0.projectId]) }
+    guard let root = normalizedProjectRoot(project.rootPath),
+          let idx = rosterProjectIndexByRoot[root],
+          idx < rosterProjectsStorage.count
+    else { return nil }
+    let matched = rosterProjectsStorage[idx]
+    return matched.mergingOlderChats(rosterOlderChats[matched.projectId])
   }
 
   /// The roster with the older chats the user loaded, for lookups by chat id.
@@ -33971,22 +35048,41 @@ extension SyncService {
 
   // MARK: Persistence (App Group UserDefaults — instant offline hub render)
 
-  private func schedulePersistRoster() {
+  private func flushPendingRosterSave() {
+    guard rosterPersistDirty || rosterPersistTask != nil else { return }
     rosterPersistTask?.cancel()
-    let snapshot = rosterProjects
-    let cacheKey = rosterCacheKey
-    let accountGeneration = accountDataGeneration
+    rosterPersistTask = nil
+    rosterPersistDirty = false
+    persistRoster(rosterProjects, cacheKey: rosterCacheKey)
+  }
+
+  private func schedulePersistRoster() {
+    rosterPersistDirty = true
+    // Leading-window 3s coalescing: keep the active window's deadline running
+    // during sustained delta streams so offline state advances periodically,
+    // encode off `@MainActor`, and serialize the final generation/cancellation
+    // check with the UserDefaults write on `@MainActor`.
+    guard rosterPersistTask == nil else { return }
     rosterPersistTask = Task { @MainActor [weak self] in
-      try? await Task.sleep(nanoseconds: 600_000_000)
-      guard let self, !Task.isCancelled, accountGeneration == self.accountDataGeneration else { return }
-      // Encode off `@MainActor` so large multi-project rosters never hitch UI scrolling.
-      let encoded = await Task.detached(priority: .utility) {
-        try? JSONEncoder().encode(snapshot)
-      }.value
-      guard !Task.isCancelled,
-            accountGeneration == self.accountDataGeneration,
-            let data = encoded else { return }
-      ADESharedContainer.defaults.set(data, forKey: cacheKey)
+      while let self, !Task.isCancelled, self.rosterPersistDirty {
+        try? await Task.sleep(nanoseconds: 3_000_000_000)
+        guard !Task.isCancelled, self.rosterPersistDirty else { break }
+        let snapshot = self.rosterProjects
+        let cacheKey = self.rosterCacheKey
+        let accountGeneration = self.accountDataGeneration
+        self.rosterPersistDirty = false
+        let data = await Task.detached(priority: .utility) {
+          try? JSONEncoder().encode(snapshot)
+        }.value
+        guard !Task.isCancelled,
+              let data,
+              accountGeneration == self.accountDataGeneration
+        else { break }
+        ADESharedContainer.defaults.set(data, forKey: cacheKey)
+      }
+      if let self, !Task.isCancelled {
+        self.rosterPersistTask = nil
+      }
     }
   }
 
@@ -34008,6 +35104,7 @@ extension SyncService {
   private func reloadRosterForActiveHost() {
     rosterPersistTask?.cancel()
     rosterPersistTask = nil
+    rosterPersistDirty = false
     rosterProjects = loadCachedRoster()
     dropRosterOlderChats()
     rosterSeq = nil
@@ -34031,9 +35128,7 @@ extension SyncService {
     for candidate in candidates {
       guard let trimmed = candidate?.trimmingCharacters(in: .whitespacesAndNewlines),
             !trimmed.isEmpty else { continue }
-      let parsed = iso8601WithFractionalSecondsFormatter.date(from: trimmed)
-        ?? iso8601Formatter.date(from: trimmed)
-      guard let date = parsed else {
+      guard let date = RemoteRosterTimestamp.parseDate(trimmed) else {
         if best == nil { best = (trimmed, .distantPast) }
         continue
       }
@@ -34206,7 +35301,7 @@ extension SyncService {
     }
     guard next != rosterTurnStatusById else { return }
     rosterTurnStatusById = next
-    refreshActiveSessionsAndSnapshot()
+    scheduleActiveSessionsAndSnapshotRefresh()
   }
 
   private func mergedRosterProject(remote: RemoteRosterProject, local: RemoteRosterProject) -> RemoteRosterProject {
@@ -34825,6 +35920,12 @@ extension SyncService: ChatThreadTransport {
   }
 
   private func decodeOlderPage(_ raw: Any, sessionId: String) async throws -> ChatThreadOlderPageInput {
+    if var alreadyDecoded = raw as? ChatThreadOlderPageInput {
+      if alreadyDecoded.sessionId.isEmpty {
+        alreadyDecoded.sessionId = sessionId
+      }
+      return alreadyDecoded
+    }
     let decoded = await Task.detached(priority: .userInitiated) {
       chatThreadDecodeOlderPage(raw, requestedSessionId: sessionId)
     }.value
@@ -36380,7 +37481,7 @@ extension SyncService {
     if lists != focusedMachineListsWork {
       focusedMachineListsWork = lists
       // Activity, the widgets and the Live Activity follow the lists.
-      refreshActiveSessionsAndSnapshot(rows: lastFocusedActivityRows)
+      scheduleActiveSessionsAndSnapshotRefresh(rows: lastFocusedActivityRows)
     }
     focusedListWindowTask?.cancel()
     focusedListWindowTask = nil

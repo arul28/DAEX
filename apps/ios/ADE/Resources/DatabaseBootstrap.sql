@@ -286,6 +286,8 @@ alter table terminal_sessions add column manually_named integer not null default
 
 alter table terminal_sessions add column archived_at text;
 
+create index if not exists idx_terminal_sessions_lane_archived_started on terminal_sessions(lane_id, archived_at, started_at desc);
+
 alter table terminal_sessions add column attention_source text;
 
 alter table terminal_sessions add column settle_source text;

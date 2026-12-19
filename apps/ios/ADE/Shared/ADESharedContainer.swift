@@ -79,7 +79,7 @@ public enum ADESharedContainer {
         guard let data = defaults.data(forKey: pushPreferencesKey) else {
             return false
         }
-        return (try? JSONDecoder().decode(SharedPushPrivacyPreferences.self, from: data).hideDetails) ?? false
+        return (try? plainJSONDecoder.decode(SharedPushPrivacyPreferences.self, from: data).hideDetails) ?? false
     }
 
     /// Decodes the most recent snapshot, if any.
@@ -96,11 +96,9 @@ public enum ADESharedContainer {
     /// succeeded — callers can gate a `WidgetCenter.reloadAllTimelines` on it.
     @discardableResult
     public static func writeWorkspaceSnapshot(_ snapshot: WorkspaceSnapshot) -> Bool {
-        let encoder = JSONEncoder()
-        encoder.dateEncodingStrategy = .iso8601
-        guard let data = try? encoder.encode(snapshot) else { return false }
+        guard let data = try? iso8601JSONEncoder.encode(snapshot) else { return false }
+        workspaceSnapshotMemo.store(data: data, value: snapshot)
         defaults.set(data, forKey: workspaceSnapshotKey)
-        defaults.synchronize()
         return true
     }
 
@@ -134,9 +132,8 @@ public enum ADESharedContainer {
         fetchedAt: Date = Date()
     ) -> Bool {
         guard snapshot.contractVersion == ADEAttentionContractVersion else { return false }
-        let encoder = JSONEncoder()
-        encoder.dateEncodingStrategy = .iso8601
-        guard let data = try? encoder.encode(snapshot) else { return false }
+        guard let data = try? iso8601JSONEncoder.encode(snapshot) else { return false }
+        attentionSnapshotMemo.store(data: data, value: snapshot)
         defaults.set(data, forKey: attentionSnapshotKey)
         defaults.set(fetchedAt.timeIntervalSince1970, forKey: attentionSnapshotFetchedAtKey)
         defaults.synchronize()
@@ -163,7 +160,7 @@ public enum ADESharedContainer {
     /// app wakes and ends the ActivityKit instance.
     public static func readAccountDeviceOwnershipState() -> ADEAccountDeviceOwnershipState? {
         guard let data = defaults.data(forKey: accountDeviceOwnershipStateKey),
-              let state = try? JSONDecoder().decode(
+              let state = try? plainJSONDecoder.decode(
                   ADEAccountDeviceOwnershipState.self,
                   from: data
               ),
@@ -173,6 +170,13 @@ public enum ADESharedContainer {
         }
         return state
     }
+
+    private static let plainJSONDecoder = LockedJSONDecoder()
+    private static let iso8601JSONEncoder: LockedJSONEncoder = {
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        return LockedJSONEncoder(encoder)
+    }()
 
     /// Relay timestamps include fractional seconds while Swift-written widget
     /// snapshots historically did not. Accept both shapes (and unix seconds)
@@ -292,5 +296,42 @@ private final class DecodedBlobMemo<Value>: @unchecked Sendable {
         value = decoded
         lock.unlock()
         return decoded
+    }
+
+    func store(data: Data, value: Value) {
+        lock.lock()
+        self.data = data
+        self.value = value
+        lock.unlock()
+    }
+}
+
+private final class LockedJSONDecoder: @unchecked Sendable {
+    private let lock = NSLock()
+    private let decoder: JSONDecoder
+
+    init(_ decoder: JSONDecoder = JSONDecoder()) {
+        self.decoder = decoder
+    }
+
+    func decode<T: Decodable>(_ type: T.Type, from data: Data) throws -> T {
+        lock.lock()
+        defer { lock.unlock() }
+        return try decoder.decode(type, from: data)
+    }
+}
+
+private final class LockedJSONEncoder: @unchecked Sendable {
+    private let lock = NSLock()
+    private let encoder: JSONEncoder
+
+    init(_ encoder: JSONEncoder) {
+        self.encoder = encoder
+    }
+
+    func encode<T: Encodable>(_ value: T) throws -> Data {
+        lock.lock()
+        defer { lock.unlock() }
+        return try encoder.encode(value)
     }
 }

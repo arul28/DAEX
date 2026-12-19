@@ -569,7 +569,7 @@ struct HubScreen: View {
         try? await Task.sleep(nanoseconds: 3_000_000_000)
       }
     }
-    .task(id: machineFleet.machines) { requestRosterRebuild() }
+    .task(id: hubFleetMachineTokens) { requestRosterRebuild() }
     .onChange(of: machineFleet.restingCloudMachines) { _, _ in requestRosterRebuild() }
     .onDisappear {
       rosterRebuildThrottle.cancel()
@@ -1450,6 +1450,13 @@ struct HubScreen: View {
     return syncService.rosterRevision
   }
 
+  /// Lightweight O(machines) Equatable task id replacing `.task(id: machineFleet.machines)`,
+  /// which otherwise deep-compared thousands of `RemoteRosterChat` structs on
+  /// every `HubScreen.body` evaluation (including search typing).
+  private var hubFleetMachineTokens: [HubFleetMachineTaskToken] {
+    HubFleetMachineTaskToken.tokens(for: machineFleet.machines)
+  }
+
   private var rosterRequestKey: String? {
     guard hubIsActive else { return nil }
     return [
@@ -1789,5 +1796,47 @@ struct HubScreen: View {
   private func persistHubLayout() {
     guard let connectionKey = layoutConnectionKey else { return }
     HubLayoutStore.save(HubLayoutState(order: projectOrder), for: connectionKey)
+  }
+}
+
+/// Lightweight per-machine task token for `HubScreen`'s fleet rebuild trigger.
+/// Avoids deep-comparing thousands of `RemoteRosterChat` structs on every
+/// `HubScreen.body` evaluation while still firing on any connect/disconnect,
+/// name/listing change, `rosterRevision` bump, or saved cloud roster change.
+struct HubFleetMachineTaskToken: Equatable {
+  let machineKey: String
+  let name: String
+  let state: MachineFleet.MachineState
+  let connectionIncarnation: UInt64
+  let rosterRevision: Int
+  let usesSavedProjects: Bool
+  let listsWork: Bool
+  let isWanted: Bool
+  let isParked: Bool
+  let isCloud: Bool
+  let hostLiveUpdating: SyncHostLiveUpdating?
+  /// Populated ONLY for saved/offline/zero-revision cloud rosters so every
+  /// saved chat field (including titles) invalidates Hub cards; nil on live
+  /// connection-owned rosters which rely on `rosterRevision`.
+  let savedProjects: [RemoteRosterProject]?
+
+  static func tokens(for machines: [MachineFleet.Machine]) -> [HubFleetMachineTaskToken] {
+    machines.map { machine in
+      let needsSavedCompare = machine.usesSavedProjects || machine.rosterRevision == 0
+      return HubFleetMachineTaskToken(
+        machineKey: machine.machineKey,
+        name: machine.name,
+        state: machine.state,
+        connectionIncarnation: machine.connectionIncarnation,
+        rosterRevision: machine.rosterRevision,
+        usesSavedProjects: machine.usesSavedProjects,
+        listsWork: machine.listsWork,
+        isWanted: machine.isWanted,
+        isParked: machine.isParked,
+        isCloud: machine.isCloud,
+        hostLiveUpdating: machine.hostLiveUpdating,
+        savedProjects: needsSavedCompare ? machine.projects : nil
+      )
+    }
   }
 }

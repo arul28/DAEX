@@ -365,7 +365,7 @@ struct WorkContextUsagePopover: View {
 }
 
 
-struct WorkCompactFirstOffer: Equatable {
+struct WorkCompactFirstOffer: Equatable, Hashable {
   let endedAt: Date
   let contextTokens: Int
   let estimatedPostTokens: Int

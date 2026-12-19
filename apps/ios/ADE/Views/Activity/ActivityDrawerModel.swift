@@ -392,18 +392,20 @@ public final class ActivityDrawerModel: ObservableObject {
         pruneDismissedItems(activeIDs: Set(rows.map(\.id)))
         let visible = rows.filter { !dismissedItemIDs.contains($0.id) }
 
-        sessions = visible
+        let nextSessions = visible
             .filter { !$0.isPullRequest && !$0.isMessage }
             .sortedByActivityPriority()
+        if sessions != nextSessions { sessions = nextSessions }
         // PR/CI traffic and agents' messages always file here; agent rows join
         // it only once they have finished and nobody has looked — which is
         // exactly the set that would otherwise be a push nobody can act on.
-        inbox = visible
+        let nextInbox = visible
             .filter { $0.isPullRequest || $0.isMessage || ($0.needsInbox && $0.band == .done) }
             .sortedByActivityPriority()
-        self.machines = machines
-        self.source = source
-        itemsTruncated = truncated
+        if inbox != nextInbox { inbox = nextInbox }
+        if self.machines != machines { self.machines = machines }
+        if self.source != source { self.source = source }
+        if itemsTruncated != truncated { itemsTruncated = truncated }
         pruneSeenItems(activeIDs: Set(rows.map(\.id)))
         recomputeUnreadCount()
 
@@ -532,13 +534,16 @@ public final class ActivityDrawerModel: ObservableObject {
     /// that have not been dismissed or already looked at. Ambient work in
     /// flight is visible in the drawer and never on the badge.
     private func recomputeUnreadCount() {
-        unreadCount = sessions.filter { row in
+        let nextUnread = sessions.filter { row in
             row.band == .needsYou
                 && row.tier == .signal
                 && row.seenAt == nil
                 && !seenItemIDs.contains(row.id)
                 && row.updatedAt > lastSeenAt
         }.count
+        if unreadCount != nextUnread {
+            unreadCount = nextUnread
+        }
     }
 
     /// Online rows first; then one banner per offline machine followed by its
@@ -777,9 +782,11 @@ extension ActivityDrawerModel {
             guard let self, let syncService else { return }
 
             // The live view of the machine this phone is actually paired to.
-            // Preferred over anything the relay says about that same machine —
-            // see `rebuild(from:live:)`.
-            let live = ADESharedContainer.readWorkspaceSnapshot()
+            // Prefer SyncService's in-memory snapshot directly to avoid
+            // re-reading and re-decoding the JSON blob from UserDefaults on
+            // every revision; fall back to the App Group copy on cold launch.
+            let live = syncService.latestWorkspaceSnapshot
+                ?? ADESharedContainer.readWorkspaceSnapshot()
                 ?? (syncService.activeSessions.isEmpty ? nil : WorkspaceSnapshot(
                     generatedAt: Date(),
                     agents: syncService.activeSessions,
@@ -811,7 +818,7 @@ extension ActivityDrawerModel {
         Publishers.Merge4(
             syncService.activeSessionsDidChange,
             syncService.$localStateRevision.dropFirst().map { _ in () },
-            syncService.$workspaceSnapshotRevision.dropFirst().map { _ in () },
+            syncService.workspaceSnapshotDidChange.map { _ in () },
             AccountService.shared.$attentionSnapshotRevision.dropFirst().map { _ in () }
         )
         .debounce(for: .milliseconds(120), scheduler: DispatchQueue.main)

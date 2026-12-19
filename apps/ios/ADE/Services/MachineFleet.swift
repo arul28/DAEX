@@ -93,7 +93,53 @@ final class MachineFleet: ObservableObject {
     /// Its chats, sessions and lanes show in the project's lists
     /// (`fleetMachineListsWork`).
     var listsWork: Bool = false
+    /// Monotonic counter for live-meta-only streaming updates (preview /
+    /// `lastActivityAt` that did not change structure or order). Excluded from
+    /// structural `Equatable` so live streaming never triggers fleet-wide
+    /// deep equality or UI invalidation.
+    var liveMetaRevision: Int = 0
+    /// True when `projects` comes from the saved cloud fallback rather than
+    /// connection-owned live wire state.
+    var usesSavedProjects: Bool = false
+    /// Monotonic incarnation of the underlying `MachineConnection` so recreating
+    /// a connection under the same `machineKey` never aliases an old revision.
+    var connectionIncarnation: UInt64 = 0
     var id: String { machineKey }
+
+    /// Structural equality: excludes volatile heartbeat/frame telemetry
+    /// (`lastUpdateAt`, `liveMetaRevision`) and uses `(connectionIncarnation,
+    /// rosterRevision)` as an O(1) guard for connection-owned live rosters
+    /// instead of deep-comparing thousands of `RemoteRosterChat` structs on
+    /// every fleet publish.
+    static func == (lhs: Machine, rhs: Machine) -> Bool {
+      guard lhs.machineKey == rhs.machineKey,
+            lhs.name == rhs.name,
+            lhs.state == rhs.state,
+            lhs.connectionIncarnation == rhs.connectionIncarnation,
+            lhs.rosterRevision == rhs.rosterRevision,
+            lhs.usesSavedProjects == rhs.usesSavedProjects,
+            lhs.isPinned == rhs.isPinned,
+            lhs.isWanted == rhs.isWanted,
+            lhs.isParked == rhs.isParked,
+            lhs.isDisconnectedByUser == rhs.isDisconnectedByUser,
+            lhs.gaveUp == rhs.gaveUp,
+            lhs.routeKind == rhs.routeKind,
+            lhs.appVersion == rhs.appVersion,
+            lhs.updateFacts == rhs.updateFacts,
+            lhs.hostLiveUpdating == rhs.hostLiveUpdating,
+            lhs.isCloud == rhs.isCloud,
+            lhs.listsWork == rhs.listsWork,
+            lhs.projects.count == rhs.projects.count
+      else { return false }
+      // Saved cloud fallback rosters (and synthetic zero-revision fixtures) do
+      // not bump connection `rosterRevision`, so compare their project slices
+      // directly. Connection-owned live rosters bump `rosterRevision` on every
+      // structural mutation.
+      if lhs.usesSavedProjects || lhs.rosterRevision == 0 {
+        return lhs.projects == rhs.projects
+      }
+      return true
+    }
   }
 
   /// How long a machine that lost its link keeps its rows listed, so a short
@@ -481,7 +527,7 @@ final class MachineFleet: ObservableObject {
       listedWhenBackgrounded = Set(machines.filter(\.listsWork).map(\.machineKey))
       focusedListedWhenBackgrounded = syncService?.focusedMachineListsWork ?? true
       for connection in connections.values {
-        connection.stop(reason: "App in background.")
+        connection.stop(reason: "App in background.", flushPendingRoster: true)
       }
       presenceRefreshTask?.cancel()
       presenceRefreshTask = nil
@@ -1095,6 +1141,7 @@ final class MachineFleet: ObservableObject {
       }
       let isParked = !liveKeys.contains(key) && wanted.contains(key)
       let isCloud = cloudMachineKeys.contains(key)
+      let resolvedProjects = cloudMachineProjects(key: key, connection: connection, isCloud: isCloud, isLive: state == .live)
       return Machine(
         machineKey: key,
         // The account's name for the machine, as Settings lists it.
@@ -1104,7 +1151,7 @@ final class MachineFleet: ObservableObject {
           machines: AccountService.shared.machines
         ) ?? "Machine",
         state: state,
-        projects: cloudMachineProjects(key: key, connection: connection, isCloud: isCloud, isLive: state == .live),
+        projects: resolvedProjects.projects,
         rosterRevision: connection.rosterRevision,
         lastUpdateAt: connection.lastUpdateAt,
         isPinned: pinned.contains(key),
@@ -1126,7 +1173,10 @@ final class MachineFleet: ObservableObject {
           notLiveSince: notLiveSince[key],
           now: now,
           window: effectiveWorkListReconnectWindow
-        )
+        ),
+        liveMetaRevision: connection.liveMetaRevision,
+        usesSavedProjects: resolvedProjects.usesSavedProjects,
+        connectionIncarnation: connection.incarnation
       )
     }
     scheduleReconnectWindowEnd(machines: next, now: now)
@@ -1139,7 +1189,11 @@ final class MachineFleet: ObservableObject {
     if next != machines {
       // A roster can add or drop a copy of the open project.
       let rostersChanged = !next.elementsEqual(machines) {
-        $0.machineKey == $1.machineKey && $0.rosterRevision == $1.rosterRevision
+        $0.machineKey == $1.machineKey
+          && $0.connectionIncarnation == $1.connectionIncarnation
+          && $0.rosterRevision == $1.rosterRevision
+          && $0.usesSavedProjects == $1.usesSavedProjects
+          && (!$0.usesSavedProjects || $0.projects == $1.projects)
       }
       machines = next
       if rostersChanged {
@@ -1231,6 +1285,18 @@ final class MachineFleet: ObservableObject {
     machinesCameOnline(machineKeys: back)
   }
 
+  /// Returns the latest projects for Activity input capture, reading directly
+  /// from the live `MachineConnection` when connection-owned so streaming
+  /// previews stay fresh without making preview-only deltas rebuild the fleet.
+  func currentProjectsForActivity(machine: Machine) -> [RemoteRosterProject] {
+    if !machine.usesSavedProjects,
+       let connection = connections[machine.machineKey],
+       !connection.rosterProjects.isEmpty {
+      return connection.rosterProjectsIncludingOlderChats
+    }
+    return machine.projects
+  }
+
   /// A machine's projects. A cloud computer paired but never live here lists
   /// its saved copies. So does one the account says is asleep or stopped
   /// while its link is down: its last live roster ended as the computer went
@@ -1240,13 +1306,17 @@ final class MachineFleet: ObservableObject {
     connection: MachineConnection,
     isCloud: Bool,
     isLive: Bool
-  ) -> [RemoteRosterProject] {
+  ) -> (projects: [RemoteRosterProject], usesSavedProjects: Bool) {
     let live = connection.rosterProjectsIncludingOlderChats
-    guard isCloud, let syncService else { return live }
-    if connection.rosterProjects.isEmpty { return syncService.cloudSavedRosterProjects(fleetKey: key) }
-    guard !isLive, syncService.cloudServerInstance(fleetKey: key)?.isResting == true else { return live }
+    guard isCloud, let syncService else { return (live, false) }
+    if connection.rosterProjects.isEmpty {
+      return (syncService.cloudSavedRosterProjects(fleetKey: key), true)
+    }
+    guard !isLive, syncService.cloudServerInstance(fleetKey: key)?.isResting == true else {
+      return (live, false)
+    }
     let saved = syncService.cloudSavedRosterProjects(fleetKey: key)
-    return saved.isEmpty ? live : saved
+    return saved.isEmpty ? (live, false) : (saved, true)
   }
 
   private func publishRestingCloudMachines(skip: Set<String>) {
@@ -1261,7 +1331,8 @@ final class MachineFleet: ObservableObject {
         isPinned: false,
         isDisconnectedByUser: userDisconnectedKeys.contains(row.fleetKey),
         isCloud: true,
-        listsWork: !userDisconnectedKeys.contains(row.fleetKey)
+        listsWork: !userDisconnectedKeys.contains(row.fleetKey),
+        usesSavedProjects: true
       )
     }
     if next != restingCloudMachines { restingCloudMachines = next }

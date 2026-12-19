@@ -15,6 +15,9 @@ struct WorkTimelinePresentation: Equatable {
   let timelineLastId: String?
   let hiddenCount: Int
   let signature: Int
+  /// Per-row revisions computed in the same single pass as `signature` so
+  /// `ChatThreadEngine.buildFrame` reuses them instead of hashing every row twice.
+  let rowRevisions: [String: Int]
 
   static let empty = WorkTimelinePresentation(
     visibleEntries: [],
@@ -23,7 +26,8 @@ struct WorkTimelinePresentation: Equatable {
     timelineFirstId: nil,
     timelineLastId: nil,
     hiddenCount: 0,
-    signature: 0
+    signature: 0,
+    rowRevisions: [:]
   )
 
   static func == (lhs: WorkTimelinePresentation, rhs: WorkTimelinePresentation) -> Bool {
@@ -55,6 +59,14 @@ func makeWorkTimelinePresentation(
     splitAssistantMessageId: workLatestAssistantMessageId(in: timeline)
   )
   let hiddenCount = max(timeline.count - rawVisibleEntries.count, 0)
+  let (signature, rowRevisions) = workTimelinePresentationSignatureAndRowRevisions(
+    timelineCount: timeline.count,
+    timelineFirstId: timeline.first?.id,
+    timelineLastId: timeline.last?.id,
+    visibleEntries: visibleEntries,
+    renderEntries: renderEntries,
+    hiddenCount: hiddenCount
+  )
   return WorkTimelinePresentation(
     visibleEntries: visibleEntries,
     renderEntries: renderEntries,
@@ -62,14 +74,8 @@ func makeWorkTimelinePresentation(
     timelineFirstId: timeline.first?.id,
     timelineLastId: timeline.last?.id,
     hiddenCount: hiddenCount,
-    signature: workTimelinePresentationSignature(
-      timelineCount: timeline.count,
-      timelineFirstId: timeline.first?.id,
-      timelineLastId: timeline.last?.id,
-      visibleEntries: visibleEntries,
-      renderEntries: renderEntries,
-      hiddenCount: hiddenCount
-    )
+    signature: signature,
+    rowRevisions: rowRevisions
   )
 }
 
@@ -80,14 +86,14 @@ func workTimelineVisibleCountAfterHistoryPrepend(
   max(0, currentVisibleCount) + min(max(0, prependedCount), workTimelinePageSize)
 }
 
-private func workTimelinePresentationSignature(
+private func workTimelinePresentationSignatureAndRowRevisions(
   timelineCount: Int,
   timelineFirstId: String?,
   timelineLastId: String?,
   visibleEntries: [WorkTimelineEntry],
   renderEntries: [WorkTimelineRenderEntry],
   hiddenCount: Int
-) -> Int {
+) -> (signature: Int, rowRevisions: [String: Int]) {
   var hasher = Hasher()
   hasher.combine(hiddenCount)
   hasher.combine(timelineCount)
@@ -97,10 +103,14 @@ private func workTimelinePresentationSignature(
   hasher.combine(visibleEntries.first?.id)
   hasher.combine(visibleEntries.last?.id)
   hasher.combine(renderEntries.count)
+  var rowRevisions: [String: Int] = [:]
+  rowRevisions.reserveCapacity(renderEntries.count)
   for entry in renderEntries {
-    hasher.combine(workChatTranscriptRowRevision(entry))
+    let revision = workChatTranscriptRowRevision(entry)
+    rowRevisions[entry.id] = revision
+    hasher.combine(revision)
   }
-  return hasher.finalize()
+  return (hasher.finalize(), rowRevisions)
 }
 
 /// Everything about one render row that can change what it draws.

@@ -413,4 +413,391 @@ final class WorkThreadEntityCacheTests: XCTestCase {
     }
     XCTAssertEqual(workThreadEntityParseMissCount, 600)
   }
+
+  // MARK: - Streaming Markdown Incremental Prefix Equivalence
+
+  func testStreamingMarkdownPrefixCacheMatchesFullParserAtEveryStep() {
+    let document = """
+    Intro paragraph with **bold** and https://example.com/docs link.
+
+    # Heading One
+
+    - First item
+      - Nested bullet
+    - Second item
+
+    > Quoted line one
+    > Quoted line two
+
+    | Col A | Col B |
+    | --- | ---: |
+    | val 1 | 42 |
+    | val 2 | 99 |
+
+    ```swift
+    func greet() {
+      print("hello 🚀")
+    }
+    ```
+
+    ---
+
+    Closing paragraph with `inline_code` and trailing prose across
+    two lines.
+    """
+
+    let cacheKey = "streaming-equiv-\(UUID().uuidString)"
+    let scalars = Array(document)
+    var prefix = ""
+    // Feed small deterministic 7-character chunks (crossing fences, lists, tables, emoji, and blank lines).
+    var index = 0
+    while index < scalars.count {
+      let nextIndex = min(index + 7, scalars.count)
+      prefix.append(contentsOf: scalars[index..<nextIndex])
+      index = nextIndex
+      let streamed = parseMarkdownBlocksForStreaming(prefix, cacheKey: cacheKey, appendOnly: true)
+      let authoritative = parseMarkdownBlocks(prefix)
+      XCTAssertEqual(streamed, authoritative, "mismatch at prefix length \(prefix.count)")
+    }
+
+    // Rewrite (non-append) under same cacheKey must fall back to exact authoritative parse.
+    let rewritten = "# Rewritten\n\nCompletely replaced body."
+    XCTAssertEqual(
+      parseMarkdownBlocksForStreaming(rewritten, cacheKey: cacheKey, appendOnly: true),
+      parseMarkdownBlocks(rewritten)
+    )
+
+    // Canonical-equivalent strings with distinct UTF-8 bytes must not alias cached digests.
+    let byteKey = "streaming-utf8-bytes-\(UUID().uuidString)"
+    let angstrom = "# \u{212B}"
+    let decomposed = "# A\u{030A}"
+    for appendOnly in [true, false] {
+      let first = parseMarkdownBlocksForStreaming(angstrom, cacheKey: byteKey, appendOnly: appendOnly)
+      let second = parseMarkdownBlocksForStreaming(decomposed, cacheKey: byteKey, appendOnly: appendOnly)
+      XCTAssertEqual(first, parseMarkdownBlocks(angstrom))
+      XCTAssertEqual(second, parseMarkdownBlocks(decomposed))
+      XCTAssertNotEqual(first.first?.digest, second.first?.digest)
+    }
+
+    // Rewriting a lookahead line that ended a list must not reuse stale settled list blocks.
+    let listRewriteKey = "streaming-list-rewrite-\(UUID().uuidString)"
+    let initialList = "- one\n\nend\n"
+    let rewrittenList = "- one\n\n  end\n"
+    XCTAssertEqual(
+      parseMarkdownBlocksForStreaming(initialList, cacheKey: listRewriteKey, appendOnly: true),
+      parseMarkdownBlocks(initialList)
+    )
+    XCTAssertEqual(
+      parseMarkdownBlocksForStreaming(rewrittenList, cacheKey: listRewriteKey, appendOnly: true),
+      parseMarkdownBlocks(rewrittenList)
+    )
+  }
+
+  // MARK: - ChatThreadEngine Unattached Deferral & Incremental Fold Parity
+
+  func testChatThreadEngineUnattachedDeferralAndIncrementalFoldParity() async throws {
+    let key = ChatThreadKey(machineKey: "mac-1", sessionId: "defer-sess", scope: .project("p1"))
+    let frameCounter = LockedIntBox()
+    let resumeCounter = LockedIntBox()
+    let engine = ChatThreadEngine(key: key, store: nil, initiallyAttached: false) { signal in
+      switch signal {
+      case .frame:
+        frameCounter.increment()
+      case .resumeState:
+        resumeCounter.increment()
+      case .needsSnapshot, .needsBoundaryPage:
+        break
+      }
+    }
+
+    func makeLive(_ seq: Int, _ body: [String: Any]) throws -> ChatThreadLiveEvent {
+      let dict: [String: Any] = [
+        "sessionId": "defer-sess",
+        "timestamp": String(format: "2026-06-01T10:00:%02d.000Z", seq),
+        "sequence": seq,
+        "event": body,
+      ]
+      return try XCTUnwrap(chatThreadDecodeLiveEvent(dict))
+    }
+
+    // Ingest live turn events while unattached: must persist/track resumeState without building frames.
+    try await engine.ingest(.live([
+      makeLive(1, ["type": "user_message", "text": "Run checks", "turnId": "t1"]),
+      makeLive(2, ["type": "approval_request", "itemId": "gate-1", "kind": "command", "description": "Approve shell?", "turnId": "t1"]),
+      makeLive(3, ["type": "text", "text": "Checking now...", "itemId": "msg-1", "turnId": "t1"]),
+    ]))
+    XCTAssertEqual(frameCounter.value, 0, "unattached engine must defer frame building")
+    XCTAssertGreaterThan(resumeCounter.value, 0, "unattached engine must sync resumeState")
+    let resume = await engine.resumePoint
+    XCTAssertEqual(resume?.sinceSequence, 3)
+
+    // Attach flushes once synchronously and produces exact parity with full from-scratch fold.
+    let attachedFrame = await engine.setAttached(true, generation: 2)
+    XCTAssertNotNil(attachedFrame)
+    XCTAssertEqual(frameCounter.value, 1)
+    // Out-of-order stale detach (lower generation) must NOT freeze an attached engine.
+    await engine.setAttached(false, generation: 1)
+    let stillAttached = await engine.isAttached
+    XCTAssertTrue(stillAttached, "stale detach generation must be ignored")
+    if let frame = attachedFrame {
+      let full = buildWorkChatTimelineSnapshot(
+        transcript: frame.transcript,
+        fallbackEntries: [],
+        artifacts: [],
+        localEchoMessages: [],
+        usageLimitTurnId: nil
+      )
+      XCTAssertEqual(frame.snapshot.pendingInputQueue, full.pendingInputQueue)
+      XCTAssertEqual(frame.snapshot.transcriptHasInterruptibleActivity, full.transcriptHasInterruptibleActivity)
+      XCTAssertEqual(frame.activityPresentation, WorkActivityIndicator.derivePresentation(from: frame.transcript))
+      // Single-pass rowRevisions must match direct workChatTranscriptRowRevision on every row.
+      for entry in frame.presentation.renderEntries {
+        XCTAssertEqual(frame.rowRevisions[entry.id], workChatTranscriptRowRevision(entry))
+      }
+    }
+
+    // Resolving the gate and finishing the turn incrementally must still match full fold.
+    try await engine.ingest(.live([
+      makeLive(4, ["type": "pending_input_resolved", "itemId": "gate-1", "resolution": "accepted"]),
+      makeLive(5, ["type": "done", "status": "completed", "turnId": "t1"]),
+    ]))
+    let finalFrame = await engine.flush()
+    if let frame = finalFrame {
+      let full = buildWorkChatTimelineSnapshot(
+        transcript: frame.transcript,
+        fallbackEntries: [],
+        artifacts: [],
+        localEchoMessages: [],
+        usageLimitTurnId: nil
+      )
+      XCTAssertEqual(frame.snapshot.pendingInputQueue, full.pendingInputQueue)
+      XCTAssertTrue(frame.snapshot.pendingInputQueue.items.isEmpty)
+      XCTAssertEqual(frame.snapshot.transcriptHasInterruptibleActivity, full.transcriptHasInterruptibleActivity)
+    }
+
+    // Older-host snapshot omitting `turnActive` must still derive detached live-turn protection from the log.
+    let olderHostKey = ChatThreadKey(machineKey: "mac-1", sessionId: "older-host-sess", scope: .project("p1"))
+    let olderHostEngine = ChatThreadEngine(key: olderHostKey, store: nil, initiallyAttached: false)
+    let startedEvent = try makeLive(1, ["type": "status", "turnStatus": "started", "turnId": "t-old"])
+    await olderHostEngine.ingest(.snapshot(ChatThreadSnapshotInput(
+      sessionId: "older-host-sess",
+      events: [startedEvent],
+      resumed: false,
+      turnActive: nil
+    )))
+    let activeOnOlderHost = await olderHostEngine.hasLiveTurn
+    XCTAssertTrue(activeOnOlderHost, "detached engine without turnActive hint must protect active turn from log")
+    let doneEvent = try makeLive(2, ["type": "done", "status": "completed", "turnId": "t-old"])
+    await olderHostEngine.ingest(.snapshot(ChatThreadSnapshotInput(
+      sessionId: "older-host-sess",
+      events: [startedEvent, doneEvent],
+      resumed: false,
+      turnActive: nil
+    )))
+    let doneOnOlderHost = await olderHostEngine.hasLiveTurn
+    XCTAssertFalse(doneOnOlderHost, "detached engine without turnActive hint must release protection after done")
+  }
+
+  // MARK: - WorkRoot Off-Main Merge, Bounded Summary Concurrency & Seen Cache
+
+  func testWorkFetchLaneChatSummariesEnforcesMaxConcurrencyAndDeduplicates() async {
+    let tracker = ConcurrencyTracker()
+    let laneIds = (0..<12).map { "lane-\($0)" } + ["lane-0", "lane-3"]
+    let results = await workFetchLaneChatSummariesBounded(laneIds: laneIds, maxConcurrent: 4) { laneId in
+      tracker.enter(laneId)
+      await Task.yield()
+      await Task.yield()
+      tracker.exit()
+      return []
+    }
+    XCTAssertTrue(results.isEmpty)
+    XCTAssertEqual(tracker.uniqueFetches, 12, "duplicate lane ids must be deduplicated")
+    XCTAssertLessThanOrEqual(tracker.peakInFlight, 4, "in-flight fetches must never exceed cap of 4")
+  }
+
+  func testWorkSeenStoreWriteThroughCacheRoundTripAndClear() {
+    let suiteName = "ade.tests.workSeenStore.\(UUID().uuidString)"
+    let defaults = UserDefaults(suiteName: suiteName)!
+    defer { defaults.removePersistentDomain(forName: suiteName) }
+
+    let now = Date(timeIntervalSince1970: 1_765_000_000)
+    WorkSeenStore.stamp(["s-1", "s-2"], at: now, defaults: defaults)
+    let loaded = WorkSeenStore.load(defaults)
+    XCTAssertEqual(loaded["s-1"]?.timeIntervalSince1970 ?? 0, now.timeIntervalSince1970, accuracy: 0.001)
+    XCTAssertEqual(loaded["s-2"]?.timeIntervalSince1970 ?? 0, now.timeIntervalSince1970, accuracy: 0.001)
+
+    WorkSeenStore.clear(defaults)
+    XCTAssertTrue(WorkSeenStore.load(defaults).isEmpty)
+  }
+
+  func testWorkPrepareAndBuildRootSessionPresentationProducesExpectedRows() {
+    let lane = makeLane(id: "lane-1", name: "Primary")
+    let session = makeSession(
+      id: "sess-1",
+      laneId: "lane-1",
+      title: "Fix bug",
+      status: "running",
+      runtimeState: "running"
+    )
+    let input = WorkRootPresentationBuildInput(
+      localSessions: [session],
+      localLanes: [lane],
+      localArchivedLanes: [],
+      localChatSummaries: [:],
+      syncChatSummaryCache: [:],
+      activeRoster: nil,
+      focusedListed: true,
+      remoteMachineRepos: [],
+      activeLaunches: [],
+      sideChatPointerOverrides: [:],
+      knownSideChatSessionIds: [],
+      deletingLaneIds: [],
+      focusedRosterLive: false,
+      pullRequests: [],
+      githubPrs: [],
+      optimisticSessions: [:],
+      includeFocusedOptimistic: true,
+      pendingCreationOptimisticSessions: [:],
+      archivedSessionIdsStorage: "",
+      selectedStatus: .all,
+      selectedLaneId: "all",
+      machineFilterStorage: "",
+      machineFilterOptions: [],
+      searchText: "",
+      terminalBuffers: [:],
+      organization: .byLane,
+      pinnedLaneIds: [],
+      foldBusyLanes: true,
+      laneReturnState: .empty,
+      seenAtBySessionIdOverride: [:]
+    )
+    let built = workPrepareAndBuildRootSessionPresentation(input: input)
+    XCTAssertEqual(built.presentation.mergedSessions.map(\.id), ["sess-1"])
+    XCTAssertTrue(built.startedElsewhereIds.isEmpty)
+  }
+
+  func testWorkSessionDestinationSyncInputsIsolatesUnrelatedSessionsAndMachines() {
+    let base = WorkSessionDestinationSyncInputs(
+      focusedMachineKey: "mac-1",
+      isActiveProjectForContext: true,
+      routedRemoteMachineKey: nil,
+      remoteChatMachineKey: nil,
+      isRemoteMachineChat: false,
+      isRemoteMachineChatOfOpenProject: false,
+      chatMachineName: "Studio",
+      threadKey: ChatThreadKey(machineKey: "mac-1", sessionId: "open-chat", scope: .project("p1")),
+      botChatActive: false,
+      connectionIsConnected: true,
+      connectionIsHostUnreachable: false,
+      transportHealth: .connected,
+      hostReachable: true,
+      shouldSuppressDomainHydrationNotices: false,
+      remoteChatConnectionId: nil,
+      hostDisplayName: "Studio",
+      isCloudFleetKey: false,
+      cloudAccountMachineKey: nil,
+      chatSendsThroughCloudAccount: false,
+      savedCloudCopyAccountKey: nil,
+      cloudServerLastReadFailed: false,
+      cloudServerInstance: nil,
+      cloudReplacementInstance: nil,
+      cloudWakeFailure: nil,
+      cloudMachineIsWaking: false,
+      cloudFleetMachineIsLive: false,
+      cloudMovedMachineKey: nil,
+      cloudDeletedMachineKey: nil,
+      cachedChatSummary: nil,
+      remoteRosterMeta: WorkDestinationRemoteRosterMeta(
+        RemoteRosterChat(
+          id: "open-chat",
+          laneId: "lane-1",
+          chatSessionId: nil,
+          title: "Open Chat",
+          provider: "claude",
+          model: "claude-opus",
+          toolType: "claude-chat",
+          status: .running,
+          awaitingInput: false,
+          pinned: nil,
+          archived: nil,
+          lastActivityAt: "2026-06-01T10:00:00Z",
+          preview: "tick 1"
+        )
+      ),
+      reportingParentTitle: nil,
+      threadComments: [],
+      sideChatSessionId: nil,
+      sideChatAnswering: false,
+      sideChatTurnsBehind: 0,
+      supportsSideChat: true,
+      prsProjectionRevision: 1,
+      prsRemoteRevision: 1,
+      laneShareState: nil,
+      laneShareMenuTarget: nil,
+      capabilitiesMask: 0xFF
+    )
+    // Volatile preview & lastActivityAt changes do NOT alter WorkDestinationRemoteRosterMeta.
+    var volatileTick = base
+    volatileTick.remoteRosterMeta = WorkDestinationRemoteRosterMeta(
+      RemoteRosterChat(
+        id: "open-chat",
+        laneId: "lane-1",
+        chatSessionId: nil,
+        title: "Open Chat",
+        provider: "claude",
+        model: "claude-opus",
+        toolType: "claude-chat",
+        status: .running,
+        awaitingInput: false,
+        pinned: nil,
+        archived: nil,
+        lastActivityAt: "2026-06-01T10:00:59Z",
+        preview: "tick 999"
+      )
+    )
+    XCTAssertEqual(base, volatileTick)
+
+    // Real state change on the open chat flips equality immediately.
+    var titleChanged = base
+    titleChanged.remoteRosterMeta?.title = "Renamed Chat"
+    XCTAssertNotEqual(base, titleChanged)
+  }
+}
+
+private final class LockedIntBox: @unchecked Sendable {
+  private let lock = NSLock()
+  private var storage = 0
+  var value: Int {
+    lock.lock(); defer { lock.unlock() }
+    return storage
+  }
+  func increment() {
+    lock.lock(); defer { lock.unlock() }
+    storage += 1
+  }
+}
+
+private final class ConcurrencyTracker: @unchecked Sendable {
+  private let lock = NSLock()
+  private var inFlight = 0
+  private var peak = 0
+  private var seen: Set<String> = []
+  var peakInFlight: Int {
+    lock.lock(); defer { lock.unlock() }
+    return peak
+  }
+  var uniqueFetches: Int {
+    lock.lock(); defer { lock.unlock() }
+    return seen.count
+  }
+  func enter(_ id: String) {
+    lock.lock(); defer { lock.unlock() }
+    seen.insert(id)
+    inFlight += 1
+    if inFlight > peak { peak = inFlight }
+  }
+  func exit() {
+    lock.lock(); defer { lock.unlock() }
+    inFlight -= 1
+  }
 }

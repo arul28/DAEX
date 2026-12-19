@@ -16,8 +16,9 @@ import WidgetKit
 struct ActivityDrawerSheet: View {
     @EnvironmentObject private var drawer: ActivityDrawerModel
     @EnvironmentObject private var accountService: AccountService
-    @ObservedObject private var syncPublishes = SyncMenuSafePublisher.shared
-    private var syncService: SyncService { syncPublishes.service }
+    // Non-observed access: `body` reads exclusively from `ActivityDrawerModel`
+    // and `AccountService`; `syncService` is used only inside row tap handlers.
+    private var syncService: SyncService { SyncMenuSafePublisher.shared.service }
     @Environment(\.dismiss) private var dismiss
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var initialRefreshFinished = false
