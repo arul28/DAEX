@@ -706,9 +706,6 @@ export function peekCloudTranscriptDiskCache(
 ): CloudTranscriptDiskCacheEntry | null {
   if (!sessionId) return null;
   if (currentAccountOwner().kind === "signed-out") return null;
-  if (pendingStreamingWrites.has(sessionId)) {
-    flushPendingCloudTranscriptStreamingWrites(sessionId);
-  }
   return hotCache.get(sessionId) ?? null;
 }
 
@@ -732,8 +729,8 @@ export function touchCloudTranscriptDiskCache(sessionId: string | null | undefin
 
 /**
  * Drain deferred streaming writes into `hotCache` + IndexedDB queue.
- * Called automatically on turn-end, chat-switch (`peek`/`touch`), `visibilitychange`,
- * `pagehide`, `beforeunload`, and every 1,500 ms while streaming.
+ * Called automatically on turn-end, chat switch / `touchCloudTranscriptDiskCache`,
+ * `visibilitychange`, `pagehide`, `beforeunload`, and every 1,500 ms while streaming.
  */
 export function flushPendingCloudTranscriptStreamingWrites(sessionId?: string): void {
   if (sessionId) {

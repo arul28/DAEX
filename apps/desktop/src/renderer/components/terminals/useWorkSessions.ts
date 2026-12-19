@@ -1098,6 +1098,8 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
   const hasRunningSessionsRef = useRef(false);
   /** The last list read timed out (`SESSION_LIST_READ_TIMEOUT_MS`): the next one skips the cache. */
   const listReadTimedOutRef = useRef(false);
+  /** Bumped on single-row patches/deletes so an older in-flight `sessions.list` cannot overwrite newer row state. */
+  const hostSessionMutationRevRef = useRef(0);
   const backgroundRefreshTimerRef = useRef<number | null>(null);
   const pendingHiddenSessionRefreshRef = useRef(false);
   const appliedQuerySessionIdRef = useRef<string | null>(null);
@@ -2131,6 +2133,8 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
       return promise;
     }
     refreshInFlightRef.current = true;
+    const startedMutationRev = hostSessionMutationRevRef.current;
+    let supersededBySingleRowMutation = false;
     if (showLoading) setLoading(true);
     try {
       // A started chat's bridge ends on reads that began after its start
@@ -2174,6 +2178,14 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
       // first load never takes the dropped read for an empty list.
       if (!isReadStillOwned(requestedPinKey, requestedAccount)) {
         return refresh(options);
+      }
+      // If a single-row patch or delete landed while this full list read was
+      // in flight, discard this pre-mutation snapshot instead of overwriting
+      // newer row state or resurrecting a deleted session, and follow up with
+      // a fresh read once this one clears.
+      if (hostSessionMutationRevRef.current !== startedMutationRev) {
+        supersededBySingleRowMutation = true;
+        return;
       }
       const rows = listed.filter((session) => !session.archivedAt);
       const firstPageSettledCount = rows.reduce((count, session) => count + (session.settledAt ? 1 : 0), 0);
@@ -2382,8 +2394,10 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
       const queued = refreshQueuedRef.current;
       refreshQueuedRef.current = null;
       if (queued) {
-        void refresh({ showLoading: queued.showLoading, force: queued.force })
+        void refresh({ showLoading: queued.showLoading, force: queued.force || supersededBySingleRowMutation })
           .then(queued.deferred.resolve, queued.deferred.reject);
+      } else if (supersededBySingleRowMutation) {
+        void refresh({ showLoading: false, force: true }).catch(() => {});
       }
     }
   }, [appStore, bumpSessionHydrationGen]);
@@ -3015,6 +3029,7 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
       );
       if (canPatchSingleRow && changedId) {
         if (event.reason === "deleted") {
+          hostSessionMutationRevRef.current += 1;
           hydratedLocalSessionsRef.current.delete(changedId);
           olderLocalSettledRef.current.delete(changedId);
           removeSessionListCacheRow(hostPin, changedId);
@@ -3033,6 +3048,7 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
             ) {
               return;
             }
+            hostSessionMutationRevRef.current += 1;
             if (!fresh || fresh.archivedAt) {
               hydratedLocalSessionsRef.current.delete(changedId);
               olderLocalSettledRef.current.delete(changedId);
@@ -3072,6 +3088,7 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
       }
       if (changedId && (inHydrated || inOlderSettled)) {
         if (event.reason === "deleted") {
+          hostSessionMutationRevRef.current += 1;
           hydratedLocalSessionsRef.current.delete(changedId);
           olderLocalSettledRef.current.delete(changedId);
           setHostSessions((prev) => prev.filter((session) => session.id !== changedId));
@@ -3088,6 +3105,7 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
               ) {
                 return;
               }
+              hostSessionMutationRevRef.current += 1;
               if (!fresh || fresh.archivedAt) {
                 hydratedLocalSessionsRef.current.delete(changedId);
                 olderLocalSettledRef.current.delete(changedId);

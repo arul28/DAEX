@@ -280,6 +280,7 @@ export function patchSessionListCacheRow(
       chatSessionId?: string | null;
       includeArchived?: boolean | null;
       openOnly?: boolean | null;
+      settledLimit?: number | null;
       excludeSettledSubagents?: boolean | null;
       settledOnly?: boolean | null;
       toolTypes?: string[] | null;
@@ -336,11 +337,29 @@ export function patchSessionListCacheRow(
         || parsed.chatSessionId != null
         || parsed.openOnly === true
         || parsed.settledOnly === true
+        || parsed.settledLimit != null
+        || parsed.excludeSettledSubagents === true
         || Array.isArray(parsed.toolTypes),
       );
       if (hasNarrowFilter && !excluded) {
         cache.delete(key);
       }
+      continue;
+    }
+
+    const previous = entry.value[index]!;
+    // For settled-paged lists (`settledLimit != null`), changing a row's
+    // settlement membership or excluding a settled row shifts the settled page
+    // count that `useWorkSessions` uses for its older-history paging heuristic;
+    // invalidate that paged cache entry instead of mutating its settled count.
+    if (
+      parsed.settledLimit != null
+      && (
+        Boolean(previous.settledAt) !== Boolean(session.settledAt)
+        || (excluded && Boolean(previous.settledAt))
+      )
+    ) {
+      cache.delete(key);
       continue;
     }
 
@@ -376,6 +395,7 @@ export function removeSessionListCacheRow(
       projectRoot?: string | null;
       projectKey?: string | null;
       machine?: string | null;
+      settledLimit?: number | null;
     };
     try {
       parsed = JSON.parse(key) as typeof parsed;
@@ -395,7 +415,13 @@ export function removeSessionListCacheRow(
       cache.delete(key);
       continue;
     }
-    if (!entry.value || !entry.value.some((row) => row.id === sessionId)) continue;
+    if (!entry.value) continue;
+    const existing = entry.value.find((row) => row.id === sessionId);
+    if (!existing) continue;
+    if (parsed.settledLimit != null && Boolean(existing.settledAt)) {
+      cache.delete(key);
+      continue;
+    }
     cache.set(key, {
       ...entry,
       value: entry.value.filter((row) => row.id !== sessionId),

@@ -98,6 +98,7 @@ export function useAppWideSessionAttention(): void {
     let refreshDueAt = 0;
     let refreshInFlight = false;
     let refreshQueued = false;
+    let sessionMutationRev = 0;
     let cancelled = false;
     let localNeedsAttention = 0;
     let lastSessionsChangedAt = 0;
@@ -157,11 +158,18 @@ export function useAppWideSessionAttention(): void {
       // (sessions.onChanged, chat events) invalidates the cache first, so the
       // cached read only skips reads that are already fresh.
       refreshInFlight = true;
+      const startedMutationRev = sessionMutationRev;
       try {
         const sessions: TerminalSessionSummary[] = (
           await listSessionsCached(WORK_SESSION_LIST_QUERY, undefined, hostPin)
         );
         if (cancelled) return;
+        // Discard a pre-mutation full list snapshot if a single-row patch or
+        // delete landed while it was in flight, and queue a clean follow-up read.
+        if (sessionMutationRev !== startedMutationRev) {
+          refreshQueued = true;
+          return;
+        }
         sessionsById = new Map(sessions.map((session) => [session.id, session]));
         hasFullSnapshot = true;
         noteTabSessionsRead();
@@ -244,6 +252,7 @@ export function useAppWideSessionAttention(): void {
         const nextGen = (sessionPatchGen.get(changedId) ?? 0) + 1;
         sessionPatchGen.set(changedId, nextGen);
         if (event.reason === "deleted") {
+          sessionMutationRev += 1;
           sessionsById.delete(changedId);
           removeSessionListCacheRow(hostPin, changedId);
           noteTabSessionsRead();
@@ -253,6 +262,7 @@ export function useAppWideSessionAttention(): void {
         void getSessionAuthoritativeCoalesced(changedId, hostPin)
           .then((fresh) => {
             if (cancelled || sessionPatchGen.get(changedId) !== nextGen) return;
+            sessionMutationRev += 1;
             if (!fresh || fresh.archivedAt) {
               sessionsById.delete(changedId);
               removeSessionListCacheRow(hostPin, changedId);

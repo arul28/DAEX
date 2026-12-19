@@ -336,6 +336,7 @@ import {
   cloudTranscriptDiskCacheRevision,
   deleteCloudTranscriptDiskCache,
   fallbackSessionSummaryFromDiskCache,
+  flushPendingCloudTranscriptStreamingWrites,
   peekCloudTranscriptDiskCache,
   scheduleCloudTranscriptDiskCacheStreamingWrite,
   subscribeCloudTranscriptDiskCache,
@@ -14380,6 +14381,19 @@ function AgentChatPaneContent({
     return unsubscribe;
   }, [isBoundScopePane, chatScope, applyCrossMachineHandoffRecord, cancelQueuedEventFlush, chatRuntimePin, clearPromptSuggestionForSession, isRemoteChat, isTileVisible, layoutVariant, loadHistory, lockSessionId, flushQueuedEvents, patchSessionSummary, projectRoot, scheduleQueuedEventFlush, scheduleSessionsRefresh, touchSession, setSelectedSessionId]);
 
+  useLayoutEffect(() => () => {
+    syncScopedChatStreamLeaseRef.current = () => undefined;
+    const current = scopedChatStreamLeaseRef.current;
+    scopedChatStreamLeaseRef.current = null;
+    if (current) {
+      try {
+        current.release();
+      } catch {
+        // Best-effort cleanup of scoped stream lease on unmount.
+      }
+    }
+  }, []);
+
   useLayoutEffect(() => {
     const releaseCurrentLease = () => {
       const current = scopedChatStreamLeaseRef.current;
@@ -14402,8 +14416,12 @@ function AgentChatPaneContent({
       for (const id of knownSessionIdsRef.current) ids.add(id);
       for (const id of optimisticSessionIdsRef.current) ids.add(id);
       if (pendingSelectedSessionIdRef.current) ids.add(pendingSelectedSessionIdRef.current);
-      if (selectedSessionIdRef.current) ids.add(selectedSessionIdRef.current);
+      // Read the render-time selection rather than `selectedSessionIdRef`, which
+      // updates in a passive `useEffect` after `useLayoutEffect` runs.
+      if (renderSelectedSessionIdRef.current) ids.add(renderSelectedSessionIdRef.current);
+      if (selectedSessionId) ids.add(selectedSessionId);
       if (chatLaunchRef.current?.sessionId) ids.add(chatLaunchRef.current.sessionId);
+      if (chatLaunch?.sessionId) ids.add(chatLaunch.sessionId);
       const sorted = [...ids].sort();
       const signature = `${chatRuntimePin.key}\u0000${sorted.join("\u0000")}`;
       if (scopedChatStreamLeaseRef.current?.signature === signature) return;
@@ -14427,9 +14445,15 @@ function AgentChatPaneContent({
       if (syncScopedChatStreamLeaseRef.current === syncLease) {
         syncScopedChatStreamLeaseRef.current = () => undefined;
       }
-      releaseCurrentLease();
     };
   }, [chatLaunch?.sessionId, chatRuntimePin, chatScope, isTileVisible, selectedSessionId]);
+
+  useEffect(() => {
+    if (!selectedSessionId) return undefined;
+    return () => {
+      flushPendingCloudTranscriptStreamingWrites(selectedSessionId);
+    };
+  }, [isTileVisible, selectedSessionId]);
 
   useEffect(() => {
     const eventPin = chatRuntimePinRef.current;
