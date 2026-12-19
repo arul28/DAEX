@@ -45,6 +45,7 @@ import { githubAuthFailureKindOf } from "../../desktop/src/main/services/github/
 import { createHash, randomUUID } from "node:crypto";
 import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
+import os from "node:os";
 import {
   createRemoteCallerCaptures,
   type RemoteCallerCaptures,
@@ -1048,7 +1049,7 @@ const TOOL_SPECS: ToolSpec[] = [
   },
   {
     name: "preview_scene",
-    description: "Render a ```scene the way a chat will (same document, SDK, policy and sandbox) in a hidden desktop window, before putting it in a reply. Returns the path of a PNG of the drawn scene (written on this runtime's machine, under the project's .ade/cache/scene-previews) and the problems found: script errors, blocked requests, scenes that never settle, and source mistakes the scene policy turns into blanks. Needs the DAEX desktop app on this machine.",
+    description: "Render a ```scene the way a chat will (same document, SDK, policy and sandbox) in a hidden desktop window, before putting it in a reply. Returns the path of a PNG of the drawn scene (written on this runtime's machine, under the project's .ade/cache/scene-previews by default, or to outPath when given, or skipped with noCache) and the problems found: script errors, blocked requests, scenes that never settle, and source mistakes the scene policy turns into blanks. Needs the DAEX desktop app on this machine.",
     inputSchema: {
       type: "object",
       additionalProperties: false,
@@ -1057,6 +1058,11 @@ const TOOL_SPECS: ToolSpec[] = [
         source: { type: "string", minLength: 1, maxLength: SCENE_PREVIEW_MAX_SOURCE_BYTES, description: "The scene: a fence body or a whole ```scene fence." },
         width: { type: "number", minimum: SCENE_PREVIEW_WIDTH.min, maximum: SCENE_PREVIEW_WIDTH.max, description: "Frame width in CSS px. A chat's reply column is about 720." },
         theme: { type: "string", enum: ["dark", "light"] },
+        outPath: { type: "string", description: "Optional absolute path inside the caller's authorized lane/project or OS temp root to write the preview PNG instead of the shared cache." },
+        noCache: { type: "boolean", description: "When true (and outPath is not set), check the scene without writing a PNG to the shared cache." },
+        callerRoot: { type: "string", description: "Absolute directory the calling daex process stands in." },
+        callerRootSource: { type: "string", description: "Where callerRoot came from." },
+        laneId: { type: "string", description: "Optional lane id for caller-root authorization." },
       }
     }
   },
@@ -2045,6 +2051,195 @@ function writeScenePreviewImage(projectRoot: string, bytes: Buffer): string {
     // Pruning is housekeeping; the preview itself is written.
   }
   return file;
+}
+
+/**
+ * Validate and resolve an explicit `preview_scene` output path inside the
+ * caller's authorized lane/project root or OS temp root, enforcing symlink
+ * containment and refusing `.ade/secrets`, `.git`, other lanes, and symlinks.
+ */
+async function resolveAuthorizedScenePreviewOutPath(
+  runtime: AdeRuntime,
+  session: SessionState,
+  toolArgs: Record<string, unknown>,
+  rawOutPath: string,
+): Promise<{ path: string; allowedRoot: string; deniedDirs: string[] }> {
+  if (!path.isAbsolute(rawOutPath)) {
+    throw new JsonRpcError(JsonRpcErrorCode.invalidParams, "Scene preview --out path must be an absolute path.");
+  }
+  assertSafeScenePreviewTargetFile(rawOutPath);
+  const callerRoot = asOptionalTrimmedString(toolArgs.callerRoot);
+  if (callerRoot && !path.isAbsolute(callerRoot)) {
+    throw new JsonRpcError(JsonRpcErrorCode.invalidParams, "callerRoot must be an absolute path.");
+  }
+  const requestedLaneId = asOptionalTrimmedString(toolArgs.laneId);
+  const sessionLaneId = resolveChatSessionLaneId(runtime, session);
+  const projectWide = isProjectWideProofMaintenanceAuthorized(session);
+  const inferredLane = sessionLaneId
+    ? null
+    : await inferUnboundCallerLaneId(runtime, session, callerRoot ?? null, { logMiss: false });
+  if (
+    !projectWide
+    && requestedLaneId
+    && requestedLaneId !== sessionLaneId
+    && requestedLaneId !== inferredLane?.laneId
+  ) {
+    throw new JsonRpcError(
+      JsonRpcErrorCode.invalidParams,
+      "laneId must match the caller's authorized lane.",
+    );
+  }
+  const authorizedLaneId = requestedLaneId ?? sessionLaneId ?? inferredLane?.laneId ?? null;
+  const authorizedLaneRoot = authorizedLaneId
+    ? (inferredLane?.laneId === authorizedLaneId ? inferredLane.root : resolveLaneWorktreePath(runtime, authorizedLaneId))
+    : null;
+  const lanes = await runtime.laneService
+    .list({ includeArchived: false, includeStatus: false })
+    .catch(() => {
+      throw new JsonRpcError(
+        JsonRpcErrorCode.internalError,
+        "Could not verify lane boundaries for scene preview output path.",
+      );
+    });
+  const authorizedBase = authorizedLaneRoot ?? (projectWide ? runtime.projectRoot : null);
+
+  const otherLaneRoots = lanes
+    .filter((lane) => lane.id !== authorizedLaneId)
+    .flatMap((lane) => [lane.worktreePath, lane.attachedRootPath])
+    .map((root) => root?.trim() ?? "")
+    .filter((root) => root
+      && !(authorizedBase && isPathWithinAuthorizedRoot(root, authorizedBase)));
+  const deniedDirs = [
+    path.join(resolveProjectAdeDir(runtime.projectRoot), "secrets"),
+    path.join(runtime.projectRoot, ".ade", "secrets"),
+    path.join(runtime.projectRoot, ".git"),
+    ...(authorizedLaneRoot ? [path.join(authorizedLaneRoot, ".ade", "secrets"), path.join(authorizedLaneRoot, ".git")] : []),
+  ];
+
+  const assertPathAllowed = (candidatePath: string): void => {
+    if (otherLaneRoots.some((root) => isPathWithinAuthorizedRoot(root, candidatePath))) {
+      throw new JsonRpcError(
+        JsonRpcErrorCode.invalidParams,
+        "Scene preview --out path inside another lane worktree is not authorized.",
+      );
+    }
+    const callerOwnsWorktreePath = Boolean(
+      authorizedLaneRoot
+      && isPathWithinAuthorizedRoot(runtime.paths.worktreesDir, authorizedLaneRoot)
+      && isPathWithinAuthorizedRoot(authorizedLaneRoot, candidatePath),
+    );
+    if (!callerOwnsWorktreePath && isPathWithinAuthorizedRoot(runtime.paths.worktreesDir, candidatePath)) {
+      throw new JsonRpcError(
+        JsonRpcErrorCode.invalidParams,
+        "Scene preview --out path inside another lane worktree is not authorized.",
+      );
+    }
+    for (const denied of deniedDirs) {
+      if (isPathWithinAuthorizedRoot(denied, candidatePath)) {
+        throw new JsonRpcError(
+          JsonRpcErrorCode.invalidParams,
+          "Scene preview --out path cannot write into .ade/secrets or .git.",
+        );
+      }
+    }
+  };
+
+  assertPathAllowed(rawOutPath);
+
+  const allowedRoots: string[] = [];
+  if (authorizedLaneRoot) allowedRoots.push(authorizedLaneRoot);
+  else if (projectWide) allowedRoots.push(runtime.projectRoot);
+  const osTmp = os.tmpdir();
+  if (osTmp) allowedRoots.push(osTmp);
+  if (process.platform !== "win32") allowedRoots.push("/tmp");
+
+  let resolved: string | null = null;
+  let matchedRoot: string | null = null;
+  for (const root of allowedRoots) {
+    try {
+      resolved = resolvePathWithinRoot(root, rawOutPath, { allowMissing: true });
+      matchedRoot = root;
+      break;
+    } catch {
+      // Try next allowed root.
+    }
+  }
+  if (!resolved || !matchedRoot) {
+    throw new JsonRpcError(
+      JsonRpcErrorCode.invalidParams,
+      "Scene preview --out path must stay inside the caller's authorized lane/project root or the OS temp directory (symlinks outside those roots are refused).",
+    );
+  }
+  assertPathAllowed(resolved);
+  assertSafeScenePreviewTargetFile(resolved);
+  return { path: resolved, allowedRoot: matchedRoot, deniedDirs };
+}
+
+function assertSafeScenePreviewTargetFile(resolvedPath: string): void {
+  try {
+    const stat = fs.lstatSync(resolvedPath);
+    if (stat.isDirectory()) {
+      throw new JsonRpcError(
+        JsonRpcErrorCode.invalidParams,
+        `Scene preview --out path is a directory: ${resolvedPath}`,
+      );
+    }
+    if (stat.isSymbolicLink()) {
+      throw new JsonRpcError(
+        JsonRpcErrorCode.invalidParams,
+        "Scene preview --out path must not be a symbolic link.",
+      );
+    }
+  } catch (error) {
+    if (error instanceof JsonRpcError) throw error;
+    const code = (error as NodeJS.ErrnoException | null)?.code;
+    if (code !== "ENOENT") {
+      throw new JsonRpcError(
+        JsonRpcErrorCode.invalidParams,
+        `Scene preview --out path cannot be accessed: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
+  }
+}
+
+function writeScenePreviewToOutPath(
+  target: { path: string; allowedRoot: string; deniedDirs: string[] },
+  bytes: Buffer,
+): string {
+  // Re-verify containment BEFORE creating parent directories so a symlink swap
+  // cannot cause mkdirSync to create folders outside the authorized root.
+  const preMkdir = resolvePathWithinRoot(target.allowedRoot, target.path, { allowMissing: true });
+  for (const denied of target.deniedDirs) {
+    if (isPathWithinAuthorizedRoot(denied, preMkdir)) {
+      throw new JsonRpcError(
+        JsonRpcErrorCode.invalidParams,
+        "Scene preview --out path cannot write into .ade/secrets or .git.",
+      );
+    }
+  }
+  fs.mkdirSync(path.dirname(preMkdir), { recursive: true });
+  // Re-verify containment right before writing in case a symlink appeared while rendering.
+  const verified = resolvePathWithinRoot(target.allowedRoot, preMkdir, { allowMissing: true });
+  for (const denied of target.deniedDirs) {
+    if (isPathWithinAuthorizedRoot(denied, verified)) {
+      throw new JsonRpcError(
+        JsonRpcErrorCode.invalidParams,
+        "Scene preview --out path cannot write into .ade/secrets or .git.",
+      );
+    }
+  }
+  assertSafeScenePreviewTargetFile(verified);
+  const flags = fs.constants.O_WRONLY
+    | fs.constants.O_CREAT
+    | fs.constants.O_TRUNC
+    | (fs.constants.O_NOFOLLOW ?? 0);
+  const fd = fs.openSync(verified, flags, 0o644);
+  try {
+    fs.writeFileSync(fd, bytes);
+  } finally {
+    fs.closeSync(fd);
+  }
+  return verified;
 }
 
 const ALL_TOOL_SPECS: ToolSpec[] = [
@@ -10538,6 +10733,11 @@ async function runTool(args: {
   if (name === "preview_scene") {
     const source = typeof toolArgs.source === "string" ? toolArgs.source : "";
     if (!source.trim()) throw new JsonRpcError(JsonRpcErrorCode.invalidParams, "Provide the scene's source.");
+    const rawOutPath = asOptionalTrimmedString(toolArgs.outPath);
+    const noCache = toolArgs.noCache === true;
+    const outTarget = rawOutPath
+      ? await resolveAuthorizedScenePreviewOutPath(runtime, session, toolArgs, rawOutPath)
+      : null;
     const previewer = runtime.getScenePreviewer?.() ?? null;
     if (!previewer) {
       throw new JsonRpcError(
@@ -10551,10 +10751,16 @@ async function runTool(args: {
     const result = await previewer.render({ source, theme, ...(width ? { width } : {}), ...(data ? { data } : {}) });
     let screenshotPath: string | null = null;
     if (result.screenshotBase64) {
-      screenshotPath = writeScenePreviewImage(runtime.projectRoot, Buffer.from(result.screenshotBase64, "base64"));
+      const bytes = Buffer.from(result.screenshotBase64, "base64");
+      if (outTarget) {
+        screenshotPath = writeScenePreviewToOutPath(outTarget, bytes);
+      } else if (!noCache) {
+        screenshotPath = writeScenePreviewImage(runtime.projectRoot, bytes);
+      }
     }
     const { screenshotBase64: _bytes, ...rest } = result;
-    return { ...rest, screenshotPath, ok: result.problems.every((problem) => problem.kind === "lint") && Boolean(screenshotPath) };
+    const hasRender = Boolean(result.screenshotBase64) && (noCache && !outTarget ? true : Boolean(screenshotPath));
+    return { ...rest, screenshotPath, ok: result.problems.every((problem) => problem.kind === "lint") && hasRender };
   }
 
   if (name === "review_computer_use_artifact") {

@@ -740,6 +740,7 @@ export function localCuaCall(argv: readonly string[], laneId: string, chatSessio
       const url = parseFlagValue(rest, ["--url"]);
       const explicitState = parseFlagValue(rest, ["--load-state", "--state"]);
       const networkIdle = takeBoolFlag(rest, ["--network-idle"]);
+      const visible = isBrowser ? takeBoolFlag(rest, ["--visible"]) : false;
       const timeoutMs = parseIntFlag(rest, ["--timeout-ms", "--timeout"]);
       const networkIdleMs = parseIntFlag(rest, ["--network-idle-ms", "--idle-ms"]);
       if (url === null || explicitState === null || timeoutMs === null || networkIdleMs === null || rest.length) return null;
@@ -750,6 +751,7 @@ export function localCuaCall(argv: readonly string[], laneId: string, chatSessio
         ...target.target,
         ...(url ? { url } : {}),
         ...(loadState ? { loadState } : {}),
+        ...(visible ? { visible: true } : {}),
         ...(timeoutMs != null ? { timeoutMs } : {}),
         ...(networkIdleMs != null ? { networkIdleMs } : {}),
       });

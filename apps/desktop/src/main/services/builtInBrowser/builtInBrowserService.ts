@@ -79,6 +79,7 @@ import type {
   BuiltInBrowserStatus,
   BuiltInBrowserTab,
   BuiltInBrowserTabLoadError,
+  BuiltInBrowserTabViewportState,
   BuiltInBrowserCertificateProblem,
   BuiltInBrowserRevokeCertificatesArgs,
   BuiltInBrowserTrustCertificateArgs,
@@ -345,8 +346,12 @@ import { pathKeyAcrossDataFolderMove, resolveProjectAdeDir } from "../../../shar
 
 const BROWSER_PARTITION = BUILT_IN_BROWSER_PARTITION;
 const SCREENSHOT_TIMEOUT_MS = 3_000;
+const COMPOSITOR_FLUSH_TIMEOUT_MS = 1_500;
 const ELEMENT_SCREENSHOT_TIMEOUT_MS = 2_000;
 const DEBUGGER_TIMEOUT_MS = 3_000;
+const PENDING_NETWORK_REQUEST_ORPHAN_MS = 30_000;
+const RECENT_VIEWPORT_TRANSITION_MS = 1_500;
+const NETWORK_IDLE_IGNORED_RESOURCE_TYPES = new Set(["websocket", "ping", "cspreport"]);
 const DEFAULT_OBSERVATION_KEEP_COUNT = 3;
 const MAX_OBSERVATION_KEEP_COUNT = 20;
 const DEFAULT_OBSERVATION_MAX_ELEMENTS = 120;
@@ -399,7 +404,7 @@ const DOWNLOAD_TRIGGER_ACTIONS = new Set([
  * tab sees is the agent's; `wait` sends none, so a person's clicks during it
  * still make the tab theirs.
  */
-const AGENT_INPUT_ACTIONS = new Set([...DOWNLOAD_TRIGGER_ACTIONS, "scroll", "clear", "signin", "signup"]);
+const AGENT_INPUT_ACTIONS = new Set([...DOWNLOAD_TRIGGER_ACTIONS, "hover", "scroll", "clear", "signin", "signup"]);
 
 /** The isolated world the login-field finder runs in (any id unused by ADE's other page scripts). */
 const BUILT_IN_BROWSER_LOGIN_WORLD_ID = 1_071_141;
@@ -946,8 +951,33 @@ export type BuiltInBrowserElementTargetInput = BuiltInBrowserObservationArgs & B
 
 type BrowserNetworkObserver = {
   onRequestStarted: (details: Record<string, unknown>) => void;
+  onResponseStarted?: (details: Record<string, unknown>) => void;
   onRequestFinished: (details: Record<string, unknown>, error: string | null) => void;
 };
+
+function isIgnoredForNetworkIdle(details: Record<string, unknown>): boolean {
+  const resourceType = (stringOrNull(details.resourceType) ?? "").toLowerCase();
+  if (resourceType && NETWORK_IDLE_IGNORED_RESOURCE_TYPES.has(resourceType)) return true;
+  const url = stringOrNull(details.url) ?? "";
+  return /^wss?:/i.test(url);
+}
+
+function isStreamingOrUpgradeResponse(details: Record<string, unknown>): boolean {
+  const statusCode = optionalFiniteNumber(details.statusCode);
+  if (statusCode === 101) return true;
+  const headers = isRecord(details.responseHeaders) ? details.responseHeaders : null;
+  if (!headers) return false;
+  for (const [key, rawValue] of Object.entries(headers)) {
+    if (key.toLowerCase() !== "content-type") continue;
+    const values = Array.isArray(rawValue) ? rawValue : [rawValue];
+    for (const val of values) {
+      if (typeof val === "string" && val.trim().toLowerCase().startsWith("text/event-stream")) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
 
 
 // The work_tools input path is restricted to user clients. This is never
@@ -1033,6 +1063,7 @@ function createBrowserNetworkRouter(getLogger?: () => Logger) {
           ) => void,
         ) => void;
         onBeforeRequest?: (listener: (details: Record<string, unknown>, callback?: (response: { cancel?: boolean }) => void) => void) => void;
+        onResponseStarted?: (listener: (details: Record<string, unknown>) => void) => void;
         onCompleted?: (listener: (details: Record<string, unknown>) => void) => void;
         onErrorOccurred?: (listener: (details: Record<string, unknown>) => void) => void;
       };
@@ -1044,6 +1075,9 @@ function createBrowserNetworkRouter(getLogger?: () => Logger) {
       webRequest.onBeforeRequest?.((details, callback) => {
         for (const observer of observers) observer.onRequestStarted(details);
         callback?.({});
+      });
+      webRequest.onResponseStarted?.((details) => {
+        for (const observer of observers) observer.onResponseStarted?.(details);
       });
       webRequest.onCompleted?.((details) => {
         for (const observer of observers) observer.onRequestFinished(details, null);
@@ -3708,7 +3742,7 @@ function createBuiltInBrowserWindowService(args: {
   ): void => {
     if (!tab.handoff) return;
     if (!stringOrNull(input.laneId) && !stringOrNull(input.chatSessionId)) return;
-    throw new BuiltInBrowserHandoffActiveError(tab.id, tab.handoff.reason);
+    throw new BuiltInBrowserHandoffActiveError(tab.id, tab.handoff.reason, tab.handoff.expiresAt);
   };
 
   /** The page a tab is on, a sleeping tab's remembered one included. */
@@ -4117,6 +4151,7 @@ function createBuiltInBrowserWindowService(args: {
     tab.consoleErrorFloodGate.reset();
     tab.networkFloodGate.reset();
     tab.cdpNetworkFloodGate.reset();
+    tab.networkDiagnostics.clear();
     tab.unresponsive = false;
     if (tab.consoleErrorCount === 0 && tab.failedRequestCount === 0) return;
     tab.consoleErrorCount = 0;
@@ -4249,6 +4284,7 @@ function createBuiltInBrowserWindowService(args: {
         ]
       : tab.networkDiagnostics.toArray(MAX_BROWSER_NETWORK_DIAGNOSTICS);
 
+    pruneOrphanPendingNetworkRequests(tab);
     return {
       capturedAt: new Date().toISOString(),
       pendingRequestCount: tab.pendingNetworkRequests.size,
@@ -4269,12 +4305,26 @@ function createBuiltInBrowserWindowService(args: {
     };
   };
 
-  const inFlightNetworkRequestCount = (tab: BrowserTabState): number =>
-    tab.pendingNetworkRequests.size + tab.evictedPendingRequestIds.size;
+  const pruneOrphanPendingNetworkRequests = (tab: BrowserTabState, nowMs = Date.now()): void => {
+    for (const [id, entry] of tab.pendingNetworkRequests) {
+      if (nowMs - entry.startedAtMs > PENDING_NETWORK_REQUEST_ORPHAN_MS) {
+        tab.pendingNetworkRequests.delete(id);
+      }
+    }
+    if (tab.evictedPendingRequestIds.size > 0 && nowMs - tab.lastNetworkActivityAtMs > PENDING_NETWORK_REQUEST_ORPHAN_MS) {
+      tab.evictedPendingRequestIds.clear();
+    }
+  };
+
+  const inFlightNetworkRequestCount = (tab: BrowserTabState): number => {
+    pruneOrphanPendingNetworkRequests(tab);
+    return tab.pendingNetworkRequests.size + tab.evictedPendingRequestIds.size;
+  };
 
   const trackNetworkRequestStart = (details: Record<string, unknown>): void => {
     const tab = tabForWebContentsId(details.webContentsId);
     if (!tab) return;
+    if (isIgnoredForNetworkIdle(details)) return;
     const requestId = requestIdFromWebRequestDetails(details);
     const startedAtMs = Date.now();
     // Only track requests that carry an id we can match on completion/error;
@@ -4303,6 +4353,19 @@ function createBuiltInBrowserWindowService(args: {
     noteNetworkActivity(tab, startedAtMs);
   };
 
+  const trackNetworkResponseStarted = (details: Record<string, unknown>): void => {
+    if (!isStreamingOrUpgradeResponse(details)) return;
+    const tab = tabForWebContentsId(details.webContentsId);
+    if (!tab) return;
+    const requestId = requestIdFromWebRequestDetails(details);
+    if (!requestId) return;
+    const removed = tab.pendingNetworkRequests.delete(requestId);
+    const removedEvicted = tab.evictedPendingRequestIds.delete(requestId);
+    if (removed || removedEvicted) {
+      noteNetworkActivity(tab, Date.now());
+    }
+  };
+
   const trackNetworkRequestEnd = (details: Record<string, unknown>, error: string | null): void => {
     const tab = tabForWebContentsId(details.webContentsId);
     if (!tab) return;
@@ -4314,8 +4377,13 @@ function createBuiltInBrowserWindowService(args: {
     }
     const endedAtMs = Date.now();
     const statusCode = optionalFiniteNumber(details.statusCode);
-    noteNetworkActivity(tab, endedAtMs);
-    if (!error && statusCode != null && statusCode < 400) return;
+    if (pending || !isIgnoredForNetworkIdle(details)) {
+      noteNetworkActivity(tab, endedAtMs);
+    }
+    if (!error && (statusCode == null || statusCode < 400)) return;
+    const resourceType = (stringOrNull(details.resourceType) ?? pending?.resourceType ?? "").toLowerCase();
+    if (error === "net::ERR_ABORTED") return;
+    if (error === "net::ERR_CACHE_MISS" && resourceType !== "mainframe") return;
     recordNetworkDiagnostic(tab, {
       isFailure: true,
       nowMs: endedAtMs,
@@ -4489,7 +4557,7 @@ function createBuiltInBrowserWindowService(args: {
           tab.webContents,
           () => withDialogGuard(tab, fn, guarded ? dialogs : undefined),
           { keepWarmMs: CDP_WARM_IDLE_MS },
-        ));
+        ), { flushCompositor: AGENT_INPUT_ACTIONS.has(action) });
       const trace = finishActionTrace(tab, traceDraft, "ok", {
         sessionId: sessionEntry?.id ?? null,
         observationId: result.observation?.id ?? null,
@@ -4908,6 +4976,12 @@ function createBuiltInBrowserWindowService(args: {
         captureHoldCompositorFlushed.delete(tab.id);
         tab.pendingRestoreUrl = null;
         tab.evictedPendingRequestIds.clear();
+        const navNowMs = Date.now();
+        for (const [reqId, entry] of tab.pendingNetworkRequests) {
+          const isCurrentMainFrame = entry.resourceType?.toLowerCase() === "mainframe"
+            && navNowMs - entry.startedAtMs < PENDING_NETWORK_REQUEST_ORPHAN_MS;
+          if (!isCurrentMainFrame) tab.pendingNetworkRequests.delete(reqId);
+        }
         resetTabDiagnosticCounts(tab);
         // A URL means this is a real page now, not a launchpad.
         if (tab.isLaunchpad && originOrNull(url) != null) tab.isLaunchpad = false;
@@ -5805,11 +5879,30 @@ function createBuiltInBrowserWindowService(args: {
         if (captureHoldStartedHidden.has(tab.id) && !captureHoldWarmed.has(tab.id)) {
           await delay(HIDDEN_TAB_REPARK_SETTLE_MS);
         }
-        if (!tab.webContents.isDestroyed() && typeof tab.webContents.capturePage === "function") {
-          await tab.webContents.capturePage({ x: 0, y: 0, width: 1, height: 1 }).catch(() => null);
+        if (!tab.webContents.isDestroyed()) {
+          await waitForObservationPaint(tab);
         }
-        captureHoldCompositorFlushed.add(tab.id);
-        captureHoldWarmed.add(tab.id);
+        let flushSucceeded = true;
+        if (!tab.webContents.isDestroyed() && typeof tab.webContents.capturePage === "function") {
+          try {
+            await withTimeout(
+              tab.webContents.capturePage({ x: 0, y: 0, width: 1, height: 1 }),
+              COMPOSITOR_FLUSH_TIMEOUT_MS,
+              `compositor flush timed out after ${COMPOSITOR_FLUSH_TIMEOUT_MS}ms`,
+            );
+          } catch (error) {
+            flushSucceeded = false;
+            surfacedTabIds.delete(tab.id);
+            logger()?.debug("built_in_browser.compositor_flush_failed", {
+              tabId: tab.id,
+              err: error instanceof Error ? error.message : String(error),
+            });
+          }
+        }
+        if (flushSucceeded) {
+          captureHoldCompositorFlushed.add(tab.id);
+          captureHoldWarmed.add(tab.id);
+        }
       }
       // Parking a recording-viewport tab refits it to scale 1; a capture taken
       // before that lands is the previous pane's shrunk page.
@@ -6125,6 +6218,7 @@ function createBuiltInBrowserWindowService(args: {
     configureTabSession(browserSession);
     unsubscribeNetworkObserver = args.networkRouter.subscribe({
       onRequestStarted: trackNetworkRequestStart,
+      onResponseStarted: trackNetworkResponseStarted,
       onRequestFinished: trackNetworkRequestEnd,
     });
     browserDownloadListener = (event, item, downloadWebContents) => {
@@ -6544,13 +6638,41 @@ function createBuiltInBrowserWindowService(args: {
     if (shouldEmitStatus) emitStatus();
   };
 
+  const tabViewportState = (tab: BrowserTabState): BuiltInBrowserTabViewportState => {
+    const attended = tabIsAttendedOnScreen(tab.id);
+    const parked = !attended && parkedTabIds.has(tab.id);
+    const surface: BuiltInBrowserTabViewportState["surface"] = attended
+      ? "attended"
+      : parked
+        ? "parked"
+        : "detached";
+    const throttled = !tab.webContents.isDestroyed() && throttledTabWebContents.has(tab.webContents);
+    const keepRendering = keepRenderingTabs.has(tab.id);
+    let viewport: { width: number; height: number } | null = null;
+    if (tab.emulation) {
+      viewport = { width: tab.emulation.width, height: tab.emulation.height };
+    } else if (tabUsesRecordingViewport(tab)) {
+      viewport = {
+        width: BUILT_IN_BROWSER_RECORDING_VIEWPORT.width,
+        height: BUILT_IN_BROWSER_RECORDING_VIEWPORT.height,
+      };
+    } else if (attended && bounds.width > 0 && bounds.height > 0) {
+      viewport = { width: bounds.width, height: bounds.height };
+    } else if (tab.lastPanelRect && tab.lastPanelRect.width > 0 && tab.lastPanelRect.height > 0) {
+      viewport = { width: tab.lastPanelRect.width, height: tab.lastPanelRect.height };
+    } else if (parked) {
+      viewport = parkedPreviewSize(tab);
+    }
+    return { surface, throttled, keepRendering, viewport };
+  };
+
   function getStatus(): BuiltInBrowserStatus {
     pruneDestroyedTabs();
     const currentTab = activeTab();
     const wc = currentTab?.webContents ?? null;
     const tabSnapshots = tabs
       .filter((tab) => !tab.webContents.isDestroyed())
-      .map(tabStatus);
+      .map((tab) => tabStatus(tab, tabViewportState(tab)));
     return {
       attached: Boolean(
         win
@@ -7313,7 +7435,7 @@ function createBuiltInBrowserWindowService(args: {
           status: scopeStatusForInput(getStatus(), input),
         };
       }
-      throw new BuiltInBrowserHandoffActiveError(tab.id, tab.handoff.reason);
+      throw new BuiltInBrowserHandoffActiveError(tab.id, tab.handoff.reason, tab.handoff.expiresAt);
     }
     assertTabLeaseAvailable(tab, input);
     const timeoutMs = normalizeHandoffTimeoutMs(input.timeoutMs);
@@ -7548,6 +7670,8 @@ function createBuiltInBrowserWindowService(args: {
     return requestOpenPanel(input);
   }
 
+  let lastBoundsChangedAtMs = 0;
+
   async function setBounds(nextBounds: BuiltInBrowserBoundsArgs): Promise<BuiltInBrowserStatus> {
     await tabRestorationPromise;
     if (disposed) return scopeStatusForInput(getStatus(), nextBounds);
@@ -7590,6 +7714,7 @@ function createBuiltInBrowserWindowService(args: {
     bounds = normalized;
     visible = nextVisible;
     emulationViewScale = nextScale;
+    lastBoundsChangedAtMs = Date.now();
     // A resize changes the fit factor, and the fit factor is part of the
     // override. Only emulating tabs care; everything else is already laid out
     // at the view's own size.
@@ -8160,7 +8285,7 @@ function createBuiltInBrowserWindowService(args: {
         lastScreenshotScaleByTab.set(tab, geom.screenshotScale);
       }
       return { ...shot, ...geom };
-    });
+    }, { flushCompositor: false });
   }
 
   /**
@@ -8173,6 +8298,14 @@ function createBuiltInBrowserWindowService(args: {
    * The hold's release returns it to not drawing (`stopDetachedTabDrawing`).
    */
   const captureTabScreenshot = async (tab: BrowserTabState): Promise<BuiltInBrowserScreenshot> => {
+    await tabCapabilities.settleEmulation(tab);
+    const nowMs = Date.now();
+    const recentTransition = (nowMs - tabCapabilities.lastEmulationChangedAtMs(tab) < RECENT_VIEWPORT_TRANSITION_MS)
+      || (nowMs - lastBoundsChangedAtMs < RECENT_VIEWPORT_TRANSITION_MS);
+    if (recentTransition && !tab.webContents.isDestroyed()) {
+      await waitForObservationPaint(tab);
+      await tabCapabilities.settleEmulation(tab);
+    }
     if (!captureHoldStartedHidden.has(tab.id)) return (await captureTabPixels(tab)).shot;
     const deadline = Date.now() + HIDDEN_TAB_PAINT_BUDGET_MS;
     if (!captureHoldWarmed.has(tab.id)) await delay(HIDDEN_TAB_REPARK_SETTLE_MS);
@@ -8250,10 +8383,13 @@ function createBuiltInBrowserWindowService(args: {
         // the trusted-renderer boundary can answer `{ ok: false }` and observe
         // can return its DOM half, while callers that require pixels (proof)
         // still see a real failure.
+        surfacedTabIds.delete(tab.id);
+        const detail = (cdpError instanceof Error ? cdpError.message : String(cdpError)).replace(/\.+$/, "");
+        const hiddenHint = !tabIsAttendedOnScreen(tab.id)
+          ? `. Tab ${tab.id} is hidden or detached (not shown on screen in the browser pane); reveal it with \`${BRAND.CLI} browser switch --tab ${tab.id}\` (or keep the ${BRAND.NAME} window on screen) and retry.`
+          : "";
         throw new BuiltInBrowserCaptureUnavailableError(
-          `Browser screenshot is unavailable for tab ${tab.id}: ${
-            cdpError instanceof Error ? cdpError.message : String(cdpError)
-          }`,
+          `Browser screenshot is unavailable for tab ${tab.id}: ${detail}${hiddenHint}`,
           { cause: cdpError },
         );
       }
@@ -8261,7 +8397,7 @@ function createBuiltInBrowserWindowService(args: {
   };
 
   async function waitForObservationPaint(tab: BrowserTabState): Promise<void> {
-    if (typeof tab.webContents.executeJavaScriptInIsolatedWorld !== "function") return;
+    if (tab.webContents.isDestroyed() || typeof tab.webContents.executeJavaScriptInIsolatedWorld !== "function") return;
     await withTimeout(tab.webContents.executeJavaScriptInIsolatedWorld(DEMO_VIEWPORT_ISOLATED_WORLD_ID, [{
       code: "new Promise(done => requestAnimationFrame(() => requestAnimationFrame(() => done(true))))",
     }]), 500, "Observation paint timed out").catch((error) => {
@@ -8336,7 +8472,7 @@ function createBuiltInBrowserWindowService(args: {
     };
     const runRead = () => withTemporaryDebugger(tab.webContents, readObservation, { keepWarmMs: CDP_WARM_IDLE_MS });
     const { before, domPageGuard, screenshot, screenshotUnavailable, dom, domViewportMetrics, elementMapScreenshot } = capture || resumeFrames
-      ? await withCaptureSurface(tab, runRead, { flushCompositor: capture })
+      ? await withCaptureSurface(tab, runRead, { flushCompositor: false })
       : await ensureTabThawed(tab).then(runRead);
     const diagnostics = input.includeDiagnostics === false ? null : snapshotDiagnostics(tab);
     const observation = await writeObservation(
@@ -9717,10 +9853,14 @@ function createBuiltInBrowserWindowService(args: {
     const timeOrigin = typeof raw.timeOrigin === "number" && Number.isFinite(raw.timeOrigin)
       ? raw.timeOrigin
       : undefined;
+    const visibilityState = stringOrNull(raw.visibilityState) ?? undefined;
+    const readyState = stringOrNull(raw.readyState) ?? undefined;
     return {
       ...normalized,
       elements,
       ...(timeOrigin !== undefined ? { timeOrigin } : {}),
+      ...(visibilityState !== undefined ? { visibilityState } : {}),
+      ...(readyState !== undefined ? { readyState } : {}),
     };
   };
 
@@ -9995,6 +10135,24 @@ function createBuiltInBrowserWindowService(args: {
     return target;
   };
 
+  const describePendingNetworkRequests = (tab: BrowserTabState): string => {
+    const count = inFlightNetworkRequestCount(tab);
+    if (count === 0) return "0 pending network requests";
+    const samples = [...tab.pendingNetworkRequests.values()].slice(0, 4).map((entry) => {
+      let host = entry.url;
+      try {
+        host = new URL(entry.url).host || entry.url;
+      } catch {
+        // keep raw url
+      }
+      return [entry.method ?? "GET", entry.resourceType ?? "request", host].join(" ");
+    });
+    const suffix = samples.length > 0
+      ? ` (${samples.join(", ")}${count > samples.length ? `, +${count - samples.length} more` : ""})`
+      : "";
+    return `${count} pending network ${count === 1 ? "request" : "requests"}${suffix}`;
+  };
+
   const waitForBrowserCondition = async (
     tab: BrowserTabState,
     input: BuiltInBrowserWaitArgs,
@@ -10003,13 +10161,15 @@ function createBuiltInBrowserWindowService(args: {
     const startedAt = Date.now();
     const deadline = startedAt + timeoutMs;
     let lastError: string | null = null;
+    let lastUnmetReason: string | null = null;
     await withTemporaryDebugger(tab.webContents, async () => {
       do {
         try {
-          const matched = await browserWaitConditionMatched(tab, input);
-          if (matched) return;
+          const check = await browserWaitConditionMatched(tab, input);
+          if (check.matched) return;
           // Only a check that is still failing at the deadline is an error.
           lastError = null;
+          lastUnmetReason = check.reason;
         } catch (error) {
           lastError = error instanceof Error ? error.message : String(error);
         }
@@ -10020,7 +10180,12 @@ function createBuiltInBrowserWindowService(args: {
       } while (Date.now() < deadline);
       // A condition that never came true is the agent's answer; a check that kept failing is not.
       if (lastError) throw new Error(lastError);
-      throw new AdeExpectedError(`Timed out waiting for browser condition after ${timeoutMs}ms.`, "user");
+      throw new AdeExpectedError(
+        lastUnmetReason
+          ? `Timed out waiting for browser condition after ${timeoutMs}ms: ${lastUnmetReason}`
+          : `Timed out waiting for browser condition after ${timeoutMs}ms.`,
+        "user",
+      );
     }, { keepWarmMs: CDP_WARM_IDLE_MS });
   };
 
@@ -10041,9 +10206,11 @@ function createBuiltInBrowserWindowService(args: {
   const browserWaitConditionMatched = async (
     tab: BrowserTabState,
     input: BuiltInBrowserWaitArgs,
-  ): Promise<boolean> => {
+  ): Promise<{ matched: true } | { matched: false; reason: string }> => {
     const expectedUrl = stringOrNull(input.url);
-    if (expectedUrl && !tab.webContents.getURL().includes(expectedUrl)) return false;
+    if (expectedUrl && !tab.webContents.getURL().includes(expectedUrl)) {
+      return { matched: false, reason: `URL "${tab.webContents.getURL()}" did not include "${expectedUrl}".` };
+    }
 
     if (input.loadState != null && !normalizeLoadState(input.loadState)) {
       throw new Error("Browser wait loadState must be domcontentloaded, load, or network-idle.");
@@ -10051,26 +10218,43 @@ function createBuiltInBrowserWindowService(args: {
     const loadState = normalizeLoadState(input.loadState);
     if (loadState) {
       if (loadState === "network-idle") {
-        if (tab.webContents.isLoading()) return false;
-        if (inFlightNetworkRequestCount(tab) > 0) return false;
-        if (Date.now() - tab.lastNetworkActivityAtMs < normalizeBrowserNetworkIdleMs(input.networkIdleMs)) return false;
+        if (tab.webContents.isLoading()) return { matched: false, reason: "page is still loading." };
+        if (inFlightNetworkRequestCount(tab) > 0) {
+          return { matched: false, reason: `waiting for network-idle (${describePendingNetworkRequests(tab)}).` };
+        }
+        const idleMs = normalizeBrowserNetworkIdleMs(input.networkIdleMs);
+        if (Date.now() - tab.lastNetworkActivityAtMs < idleMs) {
+          return { matched: false, reason: `network activity occurred within the last ${idleMs}ms.` };
+        }
       }
       const readyState = await readDocumentReadyState(tab.webContents).catch(() => null);
-      if (loadState === "domcontentloaded" && readyState !== "interactive" && readyState !== "complete") return false;
-      if ((loadState === "load" || loadState === "network-idle") && readyState !== "complete") return false;
+      if (loadState === "domcontentloaded" && readyState !== "interactive" && readyState !== "complete") {
+        return { matched: false, reason: `document.readyState was "${readyState ?? "unknown"}" (waiting for domcontentloaded).` };
+      }
+      if ((loadState === "load" || loadState === "network-idle") && readyState !== "complete") {
+        return { matched: false, reason: `document.readyState was "${readyState ?? "unknown"}" (waiting for ${loadState}).` };
+      }
     }
 
     if (hasElementTarget(input)) {
+      const visibilityOnly = input.visible === true;
       const result = await evaluateBrowserDom(tab.webContents, {
         maxElements: normalizeObservationMaxElements(input.maxElements),
         allowAmbiguousText: true,
+        ...(visibilityOnly ? { visibilityOnly: true } : {}),
         locate: (await elementLocatorForInput(tab, input)).locate,
       });
       const record = isRecord(result) ? result : {};
       const target = normalizeElementWithContext(record.target);
-      return Boolean(target && !target.disabled);
+      if (!target) {
+        return { matched: false, reason: stringOrNull(record.error) ?? "No matching element was found." };
+      }
+      if (!visibilityOnly && target.disabled) {
+        return { matched: false, reason: "matching element is disabled (pass --visible to wait for visual visibility only)." };
+      }
+      return { matched: true };
     }
-    return true;
+    return { matched: true };
   };
 
   const readDocumentReadyState = async (wc: WebContents): Promise<string | null> => {
@@ -10318,6 +10502,7 @@ function createBuiltInBrowserWindowService(args: {
       ...(screenshot?.warning ? { screenshotWarning: screenshot.warning } : {}),
       ...(pageHint ? { narrowPageHint: pageHint } : {}),
       ...(input.includeDataUrl && screenshot ? { dataUrl: screenshot.dataUrl } : {}),
+      viewportState: tabViewportState(tab),
       ...(domWithHandles ? { dom: domWithHandles } : {}),
       ...(elementMap ? { elementMap } : {}),
       ...(diagnostics ? { diagnostics } : {}),
@@ -10622,7 +10807,10 @@ function createBuiltInBrowserWindowService(args: {
       // Clearing a preset clears Chromium's override outright, ours included
       // when no preset was on; put the recording viewport back if it still applies.
       const tab = tabById(result.tabId);
-      if (tab) refreshRecordingViewport(tab);
+      if (tab) {
+        refreshRecordingViewport(tab);
+        await settleRecordingViewport(tab);
+      }
       return result;
     },
     setZoom: async (input: BuiltInBrowserSetZoomArgs) => {
@@ -10848,7 +11036,10 @@ async function fetchFaviconDataUrl(wc: WebContents, value: string): Promise<stri
   }
 }
 
-function tabStatus(tab: BrowserTabState): BuiltInBrowserTab {
+function tabStatus(
+  tab: BrowserTabState,
+  viewportState?: BuiltInBrowserTabViewportState,
+): BuiltInBrowserTab {
   const wc = tab.webContents;
   const url = tab.sleeping ? tab.sleeping.url : (wc.isDestroyed() ? null : (emptyToNull(wc.getURL()) ?? tab.pendingRestoreUrl));
   // A launchpad tab stops being one the moment it points at a real page, even
@@ -10884,6 +11075,7 @@ function tabStatus(tab: BrowserTabState): BuiltInBrowserTab {
     agentViewport: tabUsesRecordingViewport(tab)
       ? { width: BUILT_IN_BROWSER_RECORDING_VIEWPORT.width, height: BUILT_IN_BROWSER_RECORDING_VIEWPORT.height }
       : null,
+    ...(viewportState ? { viewportState } : {}),
     networkLogging: tab.networkLoggingEnabled,
     recording: tab.recording
       ? { startedAt: tab.recording.startedAt, fps: tab.recording.fps }

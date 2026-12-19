@@ -59,14 +59,18 @@ export class BuiltInBrowserHandoffActiveError extends Error {
   readonly code = BUILT_IN_BROWSER_HANDOFF_ACTIVE_CODE;
   readonly tabId: string;
   readonly reason: string;
+  readonly expiresAt: string | null;
 
-  constructor(tabId: string, reason: string) {
+  constructor(tabId: string, reason: string, expiresAt?: string | null) {
+    const normalizedExpiresAt = typeof expiresAt === "string" && expiresAt.trim() ? expiresAt.trim() : null;
+    const until = normalizedExpiresAt ? ` (until ${normalizedExpiresAt})` : "";
     super(
-      `${BUILT_IN_BROWSER_HANDOFF_ACTIVE_CODE}: browser tab ${tabId} is handed to the human to ${reason}. `
+      `${BUILT_IN_BROWSER_HANDOFF_ACTIVE_CODE}: browser tab ${tabId} is handed to the human to ${reason}${until}. `
       + "Agent actions resume when they press Hand back; wait for the handoff to end instead of retrying.",
     );
     this.name = "BuiltInBrowserHandoffActiveError";
     this.tabId = tabId;
     this.reason = reason;
+    this.expiresAt = normalizedExpiresAt;
   }
 }

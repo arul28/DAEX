@@ -1,6 +1,7 @@
 import { execFile, spawn } from "node:child_process";
 import fs from "node:fs/promises";
 import { createRequire } from "node:module";
+import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -106,6 +107,64 @@ async function pickNodePtyRuntime({ desktopRoot, packageRoot }) {
   return { runtime: null, lastError };
 }
 
+function isInsideAdeWorktree(dirPath) {
+  return /(?:^|\/)\.ade\/worktrees(?:\/|$)/i.test(path.resolve(dirPath).replace(/\\/g, "/"));
+}
+
+async function resolveVerifierTempBase() {
+  const candidates = [];
+  if (process.platform !== "win32") {
+    const osTmp = os.tmpdir();
+    candidates.push(osTmp, "/tmp");
+  } else {
+    candidates.push(os.tmpdir());
+    if (process.env.LOCALAPPDATA) candidates.push(path.join(process.env.LOCALAPPDATA, "Temp"));
+    const profile = process.env.USERPROFILE || os.homedir();
+    if (profile) candidates.push(path.join(profile, "AppData", "Local", "Temp"));
+    const winDir = process.env.SystemRoot || process.env.SYSTEMROOT || "C:\\Windows";
+    candidates.push(path.join(winDir, "Temp"));
+  }
+  for (const candidate of candidates) {
+    if (!candidate || isInsideAdeWorktree(candidate)) continue;
+    try {
+      await fs.mkdir(candidate, { recursive: true });
+      await fs.access(candidate);
+      const real = await fs.realpath(candidate).catch(() => candidate);
+      if (isInsideAdeWorktree(real)) continue;
+      if (process.platform !== "win32") {
+        // Keep Unix domain socket paths safely below macOS's 104-byte sun_path limit.
+        const probeLen = Math.max(
+          Buffer.byteLength(path.join(candidate, "ade-cli-pkg-XXXXXX", "u.sock")),
+          Buffer.byteLength(path.join(real, "ade-cli-pkg-XXXXXX", "u.sock")),
+        );
+        if (probeLen > 96) continue;
+      }
+      return candidate;
+    } catch {
+      // try next candidate
+    }
+  }
+  throw new Error(
+    `[ade-cli:build] could not find a short temp root outside .ade/worktrees/ (os.tmpdir()=${os.tmpdir()})`,
+  );
+}
+
+function probeNamedPipeReady(pipePath) {
+  return new Promise((resolve) => {
+    const socket = net.createConnection(pipePath);
+    let settled = false;
+    const finish = (ok) => {
+      if (settled) return;
+      settled = true;
+      socket.destroy();
+      resolve(ok);
+    };
+    socket.setTimeout(1_000, () => finish(false));
+    socket.once("connect", () => finish(true));
+    socket.once("error", () => finish(false));
+  });
+}
+
 async function assertPackagedResolutionCliHelp() {
   const desktopRoot = path.join(packageRoot, "..", "desktop");
   const lock = JSON.parse(await fs.readFile(path.join(desktopRoot, "package-lock.json"), "utf8"));
@@ -113,7 +172,8 @@ async function assertPackagedResolutionCliHelp() {
     .filter((key) => /^node_modules\/(@[^/]+\/)?[^/]+$/.test(key) && !lock.packages[key].dev)
     .map((key) => key.slice("node_modules/".length));
   const nodePtySelection = await pickNodePtyRuntime({ desktopRoot, packageRoot });
-  const tempRoot = await fs.mkdtemp(path.join(os.tmpdir(), "ade-cli-pkg-"));
+  const tempBase = await resolveVerifierTempBase();
+  const tempRoot = await fs.mkdtemp(path.join(tempBase, "ade-cli-pkg-"));
   const createdLinks = [];
   let primaryError = null;
   try {
@@ -404,20 +464,9 @@ async function assertPackagedResolutionClaudeUsageFallback({
         } catch {
           // keep waiting
         }
-      } else {
-        try {
-          // Adds the scratch project (a brain never adds one on its own), and answers once the pipe is up.
-          await execFileAsync(process.execPath, [isolatedCliPath, "--socket", sockPath, "--role", "cto", "projects", "add", isoProj, "--json"], {
-            cwd: isoProj,
-            env: cleanEnv,
-            timeout: 5_000,
-            windowsHide: true,
-          });
-          ready = true;
-          break;
-        } catch {
-          // keep waiting
-        }
+      } else if (await probeNamedPipeReady(sockPath)) {
+        ready = true;
+        break;
       }
       await sleep(250);
     }
@@ -435,11 +484,25 @@ async function assertPackagedResolutionClaudeUsageFallback({
     }
     if (process.platform !== "win32") {
       await sleep(300);
-      // The scratch folder is a project only once it is added, as a person would.
+    }
+    // The scratch folder is a project only once it is added, as a person would.
+    // Run once outside the readiness loop on every OS so a registration refusal
+    // surfaces immediately with full stderr/stdout instead of retrying to timeout.
+    try {
       await execFileAsync(
         process.execPath,
         [isolatedCliPath, "--socket", sockPath, "--role", "cto", "projects", "add", isoProj, "--json"],
         { cwd: isoProj, env: cleanEnv, timeout: 15_000, windowsHide: true },
+      );
+    } catch (error) {
+      const stdout = error && typeof error === "object" && "stdout" in error ? String(error.stdout ?? "").trim() : "";
+      const stderr = error && typeof error === "object" && "stderr" in error ? String(error.stderr ?? "").trim() : "";
+      throw new Error(
+        `[ade-cli:build] packaged-resolution projects add failed for ${isoProj}: ${
+          error instanceof Error ? error.message : String(error)
+        }${stderr ? `\nstderr:\n${stderr}` : ""}${stdout ? `\nstdout:\n${stdout}` : ""}${
+          serveOutput.trim() ? `\nserve output:\n${serveOutput.slice(-1200)}` : ""
+        }`,
       );
     }
     const { stdout } = await execFileAsync(

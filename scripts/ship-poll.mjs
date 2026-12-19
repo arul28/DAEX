@@ -15,6 +15,7 @@
  * and `addressedReviewFindings`; handled work does not come back.
  */
 import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -50,40 +51,87 @@ function runIdOf(link) {
   return /\/actions\/runs\/(\d+)/.exec(String(link ?? ""))?.[1] ?? null;
 }
 
+/** Decode basic HTML entities and collapse whitespace for review-body snippets. */
+function cleanReviewHtmlText(raw) {
+  return String(raw ?? "")
+    .replace(/<[^>]+>/g, " ")
+    .replace(/&nbsp;/gi, " ")
+    .replace(/&amp;/gi, "&")
+    .replace(/&lt;/gi, "<")
+    .replace(/&gt;/gi, ">")
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;|&#x27;|&apos;/gi, "'")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
 /**
- * Findings a bot wrote in its review body because they sit outside the diff.
- * CodeRabbit lists them under "Outside diff range comments", one `<details>`
- * block each, with a stable `cr-comment:v1:<id>` marker.
+ * Findings a bot wrote in its review body because they sit outside the diff
+ * or apply across the architecture.
+ *
+ * CodeRabbit emits both:
+ *   1. "Outside diff range comments" (`<details>` blocks with `cr-comment:v1:<id>`).
+ *   2. "Architecture Findings" (`<!-- actionable-architecture-row:start -->` ...
+ *      `<!-- severity:<level> -->` ... `<div>...</div>` ... `<!-- actionable-architecture-row:end -->`).
  */
 export function parseOutsideDiffFindings(reviewBody, reviewId) {
   const body = String(reviewBody ?? "").replace(/^> ?/gm, "");
-  const start = body.search(/Outside diff range comments/i);
-  if (start === -1) return [];
-  const section = body.slice(start);
-  const end = section.search(/\n---\n/);
-  const scoped = end === -1 ? section : section.slice(0, end);
-  // A finding's own summary names its file (`<code>file:line</code>`); nested
-  // blocks inside it (the agent prompt, an analysis chain) do not.
-  const entries = [...scoped.matchAll(/<summary>(.*?)<\/summary>/g)]
-    .filter((match) => /<code>[^<]+:\d+(?:-\d+)?<\/code>/.test(match[1]));
   const findings = [];
-  for (const [index, match] of entries.entries()) {
-    const summary = match[1];
-    const restEnd = entries[index + 1]?.index ?? scoped.length;
-    const rest = scoped.slice(match.index + match[0].length, restEnd);
-    const location = rest.match(/`([^`\s]+):(\d+)(?:-\d+)?`/) ?? summary.match(/<code>([^<]+):(\d+)<\/code>/);
-    const title = rest.match(/\*\*([^*]+)\*\*/)?.[1]
-      ?? summary.split("·").map((part) => part.trim()).filter(Boolean)[1]
-      ?? summary.replace(/<[^>]+>/g, "").trim();
-    const marker = rest.match(/cr-comment:v1:([0-9a-f]+)/)?.[1];
+
+  const start = body.search(/Outside diff range comments/i);
+  if (start !== -1) {
+    const section = body.slice(start);
+    const end = section.search(/\n---\n/);
+    const scoped = end === -1 ? section : section.slice(0, end);
+    // A finding's own summary names its file (`<code>file:line</code>`); nested
+    // blocks inside it (the agent prompt, an analysis chain) do not.
+    const entries = [...scoped.matchAll(/<summary>(.*?)<\/summary>/g)]
+      .filter((match) => /<code>[^<]+:\d+(?:-\d+)?<\/code>/.test(match[1]));
+    for (const [index, match] of entries.entries()) {
+      const summary = match[1];
+      const restEnd = entries[index + 1]?.index ?? scoped.length;
+      const rest = scoped.slice(match.index + match[0].length, restEnd);
+      const location = rest.match(/`([^`\s]+):(\d+)(?:-\d+)?`/) ?? summary.match(/<code>([^<]+):(\d+)<\/code>/);
+      const title = rest.match(/\*\*([^*]+)\*\*/)?.[1]
+        ?? summary.split("·").map((part) => part.trim()).filter(Boolean)[1]
+        ?? summary.replace(/<[^>]+>/g, "").trim();
+      const marker = rest.match(/cr-comment:v1:([0-9a-f]+)/)?.[1];
+      findings.push({
+        key: marker ? `cr:${marker}` : `review:${reviewId}:${findings.length}`,
+        reviewId,
+        title: title.trim(),
+        path: location?.[1] ?? null,
+        line: location ? Number(location[2]) : null,
+      });
+    }
+  }
+
+  const archRows = [...body.matchAll(/<!--\s*actionable-architecture-row:start\s*-->([\s\S]*?)<!--\s*actionable-architecture-row:end\s*-->/gi)];
+  for (const row of archRows) {
+    const block = row[1] ?? "";
+    const severity = /<!--\s*severity:([^>\s]+)\s*-->/i.exec(block)?.[1]?.trim().toLowerCase() ?? null;
+    const rawContent = /<div\b[^>]*>([\s\S]*?)<\/div>/i.exec(block)?.[1]
+      ?? block.replace(/<!--[\s\S]*?-->/g, "");
+    const text = cleanReviewHtmlText(rawContent);
+    if (!text) continue;
+    const digest = createHash("sha256")
+      .update(`${severity ?? ""}|${text.toLowerCase()}`)
+      .digest("hex")
+      .slice(0, 12);
+    const firstSentence = text.match(/^.{1,160}?[.!?](?:\s|$)/)?.[0]?.trim();
+    const title = firstSentence ?? (text.length > 160 ? `${text.slice(0, 159)}…` : text);
     findings.push({
-      key: marker ? `cr:${marker}` : `review:${reviewId}:${findings.length}`,
+      key: `cr-arch:${digest}`,
       reviewId,
-      title: title.trim(),
-      path: location?.[1] ?? null,
-      line: location ? Number(location[2]) : null,
+      kind: "architecture",
+      severity,
+      title,
+      body: text,
+      path: null,
+      line: null,
     });
   }
+
   return findings;
 }
 
@@ -181,6 +229,7 @@ export function summarizePoll({
       ...finding,
       author: review.user.login,
       submittedAt: review.submitted_at,
+      ...(review.commit_id ? { commitId: review.commit_id } : {}),
     })))
     .filter((finding, index, all) => all.findIndex((other) => other.key === finding.key) === index)
     .filter((finding) => !addressedFindings.has(finding.key));
@@ -200,21 +249,39 @@ export function summarizePoll({
   // A bot whose newest word is a notice: one that could not run reviewed
   // nothing. A notice the same bot has since followed with a review is history.
   const newestByBot = new Map();
-  for (const item of [...issueComments, ...reviews]) {
-    const login = item.user?.login;
-    const at = item.created_at ?? item.submitted_at;
-    if (!isBot(login) || !String(item.body ?? "").trim()) continue;
+  const botEntries = [
+    ...issueComments.map((item) => ({ kind: "issue", at: item.created_at ?? "", item })),
+    ...reviews.map((item) => ({ kind: "review", at: item.submitted_at ?? item.created_at ?? "", item })),
+  ];
+  for (const entry of botEntries) {
+    const login = entry.item.user?.login;
+    if (!isBot(login) || !String(entry.item.body ?? "").trim()) continue;
     const previous = newestByBot.get(login);
-    if (!previous || at > previous.at) newestByBot.set(login, { at, item });
+    if (!previous || entry.at > previous.at) newestByBot.set(login, entry);
   }
   const noticeByBot = new Map();
-  for (const [login, { at, item }] of newestByBot) {
+  for (const [login, { kind, at, item }] of newestByBot) {
     if (!BOT_NOTICE.test(item.body ?? "")) continue;
     const line = String(item.body).split("\n")
       .map((part) => part.replace(/<[^>]+>/g, "").replace(/\(?\[([^\]]*)\]\([^)]*\)\)?/g, "").replace(/\*\*/g, "").trim())
       .find((part) => BOT_NOTICE.test(part)) ?? "";
-    noticeByBot.set(login, { bot: login, at, notice: line.slice(0, 200) });
+    const commitId = kind === "review" && typeof item.commit_id === "string" && item.commit_id.trim()
+      ? item.commit_id.trim()
+      : null;
+    const currentHead = kind === "review" && commitId
+      ? Boolean(pr.headRefOid && commitId === pr.headRefOid)
+      : Boolean(sincePush(at));
+    noticeByBot.set(login, {
+      bot: login,
+      at,
+      notice: line.slice(0, 200),
+      currentHead,
+      ...(commitId ? { commitId } : {}),
+    });
   }
+  const botNotices = [...noticeByBot.values()];
+  const currentHeadBotNotices = botNotices.filter((notice) => notice.currentHead);
+  const historicalBotNotices = botNotices.filter((notice) => !notice.currentHead);
 
   const merged = pr.state === "MERGED";
   // Only a conflict with the base needs a rebase. Being behind is normal while
@@ -258,7 +325,9 @@ export function summarizePoll({
     openThreads,
     reviewFindings,
     newComments,
-    botNotices: [...noticeByBot.values()],
+    botNotices,
+    currentHeadBotNotices,
+    historicalBotNotices,
     localAhead,
     threadsUnavailable,
     rateLimitNotes,
@@ -389,16 +458,28 @@ function parseArgs(argv) {
   return options;
 }
 
-function formatText(summary) {
+export function formatText(summary) {
   const lines = [`next: ${summary.next}  head ${summary.headSha.slice(0, 9)} → ${summary.baseBranch}${summary.behindBase ? " (behind base)" : ""}`];
   if (summary.ciDispatch) lines.push(`ci: no CI on this head (base is not ${CI_PR_BASE}); start it: ${summary.ciDispatch}`);
   lines.push(`ci: ${summary.ciSeen ? "" : "no CI run on this head yet, "}${summary.ciRunning.length} running, ${summary.ciFailed.length} failed, ${summary.ciInterrupted.length} cancelled or timed out${summary.ciFailed.map((check) => `\n  FAIL ${check.name} ${check.link ?? ""}`).join("")}${summary.ciInterrupted.map((check) => `\n  STOPPED ${check.name} ${check.link ?? ""}`).join("")}${summary.ciReruns.map((command) => `\n  RERUN ${command}`).join("")}`);
   lines.push(`review bots running: ${summary.pendingReviewBots.join(", ") || "none"}`);
   if (summary.rateLimitNotes?.length) lines.push(`rate limit: ${summary.rateLimitNotes.join("; ")}`);
   lines.push(summary.threadsUnavailable ? `open threads: NOT READ (${summary.threadsUnavailable})` : `open threads: ${summary.openThreads.length}${summary.openThreads.map((thread) => `\n  ${thread.addressed ? "answer+resolve" : "FIX"} ${thread.commentId} ${thread.author} ${thread.path ?? ""}${thread.outdated ? " (outdated)" : ""}`).join("")}`);
-  lines.push(`review-body findings: ${summary.reviewFindings.length}${summary.reviewFindings.map((finding) => `\n  ${finding.key} ${finding.author} ${finding.path ?? ""}:${finding.line ?? ""} ${finding.title}`).join("")}`);
+  lines.push(`review-body findings: ${summary.reviewFindings.length}${summary.reviewFindings.map((finding) => {
+    const loc = finding.path
+      ? `${finding.path}${finding.line != null ? `:${finding.line}` : ""}`
+      : finding.kind === "architecture"
+        ? `[architecture${finding.severity ? `/${finding.severity}` : ""}]`
+        : "";
+    return `\n  ${finding.key} ${finding.author}${loc ? ` ${loc}` : ""} ${finding.title}`;
+  }).join("")}`);
   lines.push(`new comments: ${summary.newComments.length}${summary.newComments.map((comment) => `\n  ${comment.id} ${comment.author} (${comment.type})`).join("")}`);
-  lines.push(`bot notices: ${summary.botNotices.length}${summary.botNotices.map((notice) => `\n  ${notice.bot}: ${notice.notice}`).join("")}`);
+  const currentNotices = summary.currentHeadBotNotices ?? summary.botNotices.filter((notice) => notice.currentHead !== false);
+  const historicalNotices = summary.historicalBotNotices ?? summary.botNotices.filter((notice) => notice.currentHead === false);
+  lines.push(`bot notices (current head): ${currentNotices.length}${currentNotices.map((notice) => `\n  ${notice.bot}: ${notice.notice}`).join("")}`);
+  if (historicalNotices.length > 0) {
+    lines.push(`bot notices (historical): ${historicalNotices.length}${historicalNotices.map((notice) => `\n  ${notice.bot} (${notice.commitId ? notice.commitId.slice(0, 7) : notice.at}): ${notice.notice}`).join("")}`);
+  }
   if (summary.localAhead) lines.push("local HEAD is ahead of the remote head (held commits)");
   return lines.join("\n");
 }
