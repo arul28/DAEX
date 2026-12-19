@@ -775,7 +775,8 @@ export function createFileSearchIndexService() {
     // An in-flight build (e.g. a warmQuickOpenIndex kicked off by the chat
     // composer) fills `files` incrementally — wait for it rather than serving
     // a partial index that quickOpen would then cache.
-    if (!index.buildingPromise && !index.files.size && !index.builtAt) {
+    // A failed walk can leave entries behind. Only a completed build counts.
+    if (!index.buildingPromise && !index.builtAt) {
       index.buildingPromise = buildWorkspace(index, opts).finally(() => {
         index.buildingPromise = null;
       });
@@ -933,7 +934,7 @@ export function createFileSearchIndexService() {
 
       for (const index of matchingIndexes) {
         // If this workspace/mode was never indexed yet, defer indexing until first query.
-        if (!index.builtAt && !index.buildingPromise && index.files.size === 0) continue;
+        if (!index.builtAt && !index.buildingPromise) continue;
         invalidateQuickOpenCache(index);
 
         const update = (async () => {

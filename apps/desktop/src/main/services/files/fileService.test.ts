@@ -209,7 +209,8 @@ describe("fileService", () => {
       const findNewFile = () => service.quickOpen({ workspaceId: "workspace-1", query: "new-file" });
       service.writeTextAtomic({ laneId: "workspace-1", relPath: "src/new-file.ts", text: "saved" });
       expect((await findNewFile()).map((item) => item.path)).toEqual(["src/new-file.ts"]);
-      service.writeTextAtomic({ laneId: "workspace-1", relPath: ".gitignore", text: ".env\nsecrets/\nsrc/new-file.ts\n" });
+      const ignoreFile = fs.existsSync(path.join(rootPath, ".GITIGNORE")) ? ".GITIGNORE" : ".gitignore";
+      service.writeTextAtomic({ laneId: "workspace-1", relPath: ignoreFile, text: ".env\nsecrets/\nsrc/new-file.ts\n" });
       expect(await findNewFile()).toEqual([]);
     } finally {
       removeTestTree(rootPath);

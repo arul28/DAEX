@@ -835,7 +835,9 @@ export function createFileService({
 
   // A remote editor can save without a host watcher. Keep both write routes
   // and watcher updates in sync, including files affected by new ignore rules.
-  const changesIgnoreRules = (name?: string) => name === ".gitignore" || name?.endsWith("/.gitignore");
+  // The request can spell the same rules file differently on a case-insensitive
+  // volume. Only fold the basename for invalidation, never the saved path.
+  const changesIgnoreRules = (name?: string) => !!name && path.basename(name).toLowerCase() === ".gitignore";
   const recordFileChange = (
     rootPath: string,
     change: Pick<FileChangeEvent, "workspaceId" | "type" | "path" | "oldPath">,
