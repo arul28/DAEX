@@ -12,8 +12,11 @@ struct PRsTabView: View, Equatable {
   @StateObject private var remotePrs = PrRemoteMachinesModel()
   /// Open PRs read straight from GitHub while the computer is not reachable.
   @StateObject private var directPrs = PrDirectPullsModel()
-  @State private var directOpened: GitHubDirectPull?
-  @State private var pendingDirectLink: PrNavigationRequest?
+  private struct DirectSelection: Hashable {
+    let repo: GitHubDirectRepoRef
+    let number: Int
+  }
+  @State private var directOpened: DirectSelection?
   /// The repository read from GitHub the last time the tab showed.
   @State private var lastActiveDirectRepo: String?
   let isActive: Bool
@@ -374,7 +377,6 @@ struct PRsTabView: View, Equatable {
       }
     }
     .onChange(of: syncService.activeProjectId) { _, _ in
-      pendingDirectLink = nil
       // The tab stays mounted across a project switch: swap in the new
       // project's cached GitHub snapshot immediately (or clear if uncached)
       // so the previous project's rows never bleed across.
@@ -406,10 +408,8 @@ struct PRsTabView: View, Equatable {
         syncService.recoverConnectionsIfStale(reason: "prs.appear")
       }
       let repo = directRepo?.fullName
-      if !isActive { pendingDirectLink = nil }
       guard isActive, repo != lastActiveDirectRepo else { return }
       lastActiveDirectRepo = repo
-      pendingDirectLink = nil
       directOpened = nil
       // The machine's PR beside the list cannot update any more, and it
       // would hide a PR picked from the GitHub list.
@@ -526,9 +526,9 @@ struct PRsTabView: View, Equatable {
   var duoPrsSplitBody: some View {
     DuoSplitScaffold(
       adaptive: true,
-      selection: duoSelectedPrId ?? directOpened.map { "github-direct-\($0.number)" },
+      selection: duoSelectedPrId ?? currentDirectSelection.map { "github-direct-\($0.repo.key)-\($0.number)" },
       selectionRevision: duoSelectionTapToken,
-      wantsWholeDisplay: duoSelectedPrId != nil || duoDirectPull != nil
+      wantsWholeDisplay: duoSelectedPrId != nil || currentDirectSelection != nil
     ) { _ in
       duoPrsListColumn
     } detail: {
@@ -538,20 +538,29 @@ struct PRsTabView: View, Equatable {
 
   /// A PR read from GitHub (no computer online), shown in the detail column
   /// on the inner display.
-  private var duoDirectPull: GitHubDirectPull? {
-    directRepo == nil ? nil : directOpened
+  private var currentDirectSelection: DirectSelection? {
+    directOpened?.repo.key == directRepo?.key ? directOpened : nil
   }
 
   /// The phone pushes a PR read from GitHub; the inner display shows it
   /// beside the list instead. Unfolding pops the push without dropping the
   /// PR, so the detail column picks it up, and folding pushes it again.
-  private var directOpenedPush: Binding<GitHubDirectPull?> {
+  private var directOpenedPush: Binding<DirectSelection?> {
     Binding(
-      get: { duoLayout.isWide ? nil : directOpened },
-      set: { pull in
-        guard pull != nil || !duoLayout.isWide else { return }
-        directOpened = pull
+      get: { duoLayout.isWide ? nil : currentDirectSelection },
+      set: { selection in
+        guard selection != nil || !duoLayout.isWide else { return }
+        directOpened = selection
       }
+    )
+  }
+
+  private func directPrDetail(_ selection: DirectSelection) -> some View {
+    PrDirectDetailScreen(
+      repo: selection.repo,
+      number: selection.number,
+      initialPull: directPrs.loadedPull(selection.repo, number: selection.number),
+      computerName: inputs.directComputerName
     )
   }
 
@@ -583,13 +592,11 @@ struct PRsTabView: View, Equatable {
           computerName: inputs.directComputerName,
           model: directPrs,
           searchText: searchText,
-          selectedNumber: duoLayout.isWide ? directOpened?.number : nil
+          selectedNumber: duoLayout.isWide ? currentDirectSelection?.number : nil
         ) { pull in
           // The detail column shows a machine PR first; a PR picked here
           // replaces it.
-          pendingDirectLink = nil
-          duoSelectedPrId = nil
-          directOpened = pull
+          openDirectPr(directRepo, number: pull.number)
         }
       } else {
         noticeRows
@@ -627,32 +634,10 @@ struct PRsTabView: View, Equatable {
         Color.clear.prDirectPolling(directRepo, model: directPrs)
       }
     }
-    .navigationDestination(item: directOpenedPush) { pull in
-      if let directRepo {
-        PrDirectDetailScreen(
-          repo: directRepo,
-          pull: pull,
-          computerName: inputs.directComputerName
-        )
-      }
+    .navigationDestination(item: directOpenedPush) { selection in
+      directPrDetail(selection)
     }
     .safeAreaInset(edge: .top, spacing: 0) { duoPrsHeaderRows }
-    .onChange(of: searchText) { _, _ in pendingDirectLink = nil }
-    .task(id: pendingDirectLink?.id) {
-      guard let request = pendingDirectLink, let repo = directRepo,
-            case .githubNumber(let number, let owner, let name) = request.target,
-            GitHubDirectRepoRef(owner: owner, name: name)?.key == repo.key else { return }
-      let result = await GitHubDirectClient.shared.getPull(repo, number: number)
-      guard !Task.isCancelled, pendingDirectLink?.id == request.id else { return }
-      pendingDirectLink = nil
-      switch result {
-      case .success(let detail):
-        duoSelectedPrId = nil
-        directOpened = detail.pull
-      case .failure:
-        toast = ADEToastMessage(text: "Couldn’t open \(repo.fullName) #\(number).", kind: .failure)
-      }
-    }
     .modifier(PrListColumnEdgeModifier(isLeadingColumn: duoLayout.isWide))
     // A PR's detail hides the bar held landscape on a phone; the list asks
     // for it again when the detail pops.
@@ -757,16 +742,12 @@ struct PRsTabView: View, Equatable {
           .toolbar { DuoAppTabsToolbar(includesUtilities: !duoLayout.hasEdgeBar) }
       }
       .id(prId)
-    } else if let pull = duoDirectPull, let directRepo {
+    } else if let selection = currentDirectSelection {
       NavigationStack {
-        PrDirectDetailScreen(
-          repo: directRepo,
-          pull: pull,
-          computerName: inputs.directComputerName
-        )
-        .toolbar { DuoAppTabsToolbar(includesUtilities: !duoLayout.hasEdgeBar) }
+        directPrDetail(selection)
+          .toolbar { DuoAppTabsToolbar(includesUtilities: !duoLayout.hasEdgeBar) }
       }
-      .id(pull.number)
+      .id(selection)
     } else {
       DuoSplitPlaceholder(
         symbol: "arrow.triangle.pull",
@@ -1043,19 +1024,22 @@ struct PRsTabView: View, Equatable {
     return remotePrs.machines.first { $0.machineKey == remote.machineKey }?.name ?? "another machine"
   }
 
+  private func openDirectPr(_ repo: GitHubDirectRepoRef, number: Int) {
+    duoSelectedPrId = nil
+    directOpened = DirectSelection(repo: repo, number: number)
+    duoSelectionTapToken &+= 1
+  }
+
   private func openPastedLink(owner: String, name: String, number: Int) {
-    pendingDirectLink = nil
+    // A late reload for an earlier deep link must not replace this selection.
+    syncService.requestedPrNavigation = nil
+    laneContextLaneId = nil
     if let repo = directRepo {
       guard GitHubDirectRepoRef(owner: owner, name: name)?.key == repo.key else {
         toast = ADEToastMessage(text: "Open \(owner)/\(name) to view this pull request.", kind: .failure)
         return
       }
-      if let pull = directPrs.loadedPull(repo, number: number) {
-        duoSelectedPrId = nil
-        directOpened = pull
-      } else {
-        pendingDirectLink = PrNavigationRequest(prNumber: number, repoOwner: owner, repoName: name)
-      }
+      openDirectPr(repo, number: number)
       return
     }
 
@@ -1084,7 +1068,6 @@ struct PRsTabView: View, Equatable {
   /// Shows a PR's detail: pushed on the phone, filled into the Duo's detail
   /// column on its inner display.
   private func openPrDetail(_ prId: String) {
-    pendingDirectLink = nil
     // Kept in both layouts so folding or unfolding the device keeps the PR
     // the reader was looking at.
     duoSelectedPrId = prId
@@ -1405,8 +1388,7 @@ struct PRsTabView: View, Equatable {
   @MainActor
   private func openResolvedPr(_ target: PrNavigationTarget, initialTab: PrDetailTab) -> Bool {
     switch target {
-    case .detail(let prId, let laneId, let repoScope):
-      laneContextLaneId = laneId
+    case .detail(let prId, _, let repoScope):
       prDetailInitialTabs[prId] = initialTab
       prDetailRouteScopes[prId] = repoScope
       openPrDetail(prId)
@@ -1421,7 +1403,6 @@ struct PRsTabView: View, Equatable {
   @MainActor
   private func handleRequestedPrNavigation() async {
     guard let request = syncService.requestedPrNavigation else { return }
-    pendingDirectLink = nil
     guard await syncService.ensureAccountMachineForNavigation(
       request.accountMachineKey
     ),
@@ -1429,6 +1410,7 @@ struct PRsTabView: View, Equatable {
     if let createLaneId = request.createLaneId?.trimmingCharacters(in: .whitespacesAndNewlines),
        !createLaneId.isEmpty {
       await reload(refreshRemote: false)
+      guard !Task.isCancelled, syncService.requestedPrNavigation?.id == request.id else { return }
       path = NavigationPath()
       duoSelectedPrId = nil
       laneContextLaneId = createLaneId
@@ -1468,10 +1450,12 @@ struct PRsTabView: View, Equatable {
     duoSelectedPrId = nil
     laneContextLaneId = nil
 
+    if case .detail(_, let laneId, _) = target { laneContextLaneId = laneId }
     if openResolvedPr(target, initialTab: request.detailTab ?? .overview) {
       await AccountService.shared.acknowledgeAttentionNavigation(
         request.attentionItemId
       )
+      guard syncService.requestedPrNavigation?.id == request.id else { return }
     } else {
       errorMessage = request.projectName.map { "That pull request isn't in \($0) any more." }
         ?? "That pull request is not available on this phone yet."
@@ -1741,11 +1725,7 @@ struct PrListHeaderBar<Filters: View, Category: View>: View {
   @ViewBuilder var category: () -> Category
 
   private func handlePaste(_ value: String) -> Bool {
-    guard let openLink, value.utf8.count <= 8192 else { return false }
-    let text = value.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard text.range(of: #"^(?i:https?://(?:www\.)?github\.com)/[a-zA-Z0-9-]+/[a-zA-Z0-9._-]+/pull/[0-9]+(?:/(?:files|changes|checks|commits(?:/[a-fA-F0-9]{7,40})?))?/?(?:[?#]\S*)?$"#, options: .regularExpression) != nil,
-          let target = prGitHubCoordinates(fromUrl: text), target.githubPrNumber <= 9_007_199_254_740_991
-    else { return false }
+    guard let openLink, let target = prPastedGitHubCoordinates(value) else { return false }
     openLink(target.repoOwner, target.repoName, target.githubPrNumber)
     return true
   }

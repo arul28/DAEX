@@ -355,6 +355,16 @@ func prGitHubCoordinates(fromUrl urlString: String) -> (repoOwner: String, repoN
   return prValidatedGitHubCoordinates(owner: parts[0], repo: parts[1], numberText: Substring(parts[3]))
 }
 
+/// Pasting a complete link navigates. Mixed text and unrelated GitHub links still edit the filter.
+func prPastedGitHubCoordinates(_ value: String) -> (repoOwner: String, repoName: String, githubPrNumber: Int)? {
+  guard value.utf16.count <= 8192 else { return nil }
+  let text = value.trimmingCharacters(in: .whitespacesAndNewlines)
+  guard text.range(of: #"^(?i:https?://(?:www\.)?github\.com)/[a-zA-Z0-9-]+/[a-zA-Z0-9._-]+/pull/[0-9]+(?:/(?:files|changes|checks|commits(?:/[a-fA-F0-9]{7,40})?))?/?(?:[?#]\S*)?$"#, options: .regularExpression) != nil,
+        let target = prGitHubCoordinates(fromUrl: text), target.githubPrNumber <= 9_007_199_254_740_991
+  else { return nil }
+  return target
+}
+
 /// Title for the close-PR confirmation, matching the desktop dialog.
 func prCloseConfirmationTitle(prNumber: Int?) -> String {
   guard let prNumber, prNumber > 0 else { return "Close pull request?" }

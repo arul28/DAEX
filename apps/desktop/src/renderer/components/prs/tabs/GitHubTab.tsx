@@ -757,7 +757,7 @@ export function GitHubTab({
       ? cachedSelectedItem
       : null;
     setFilter(state);
-    setSelectedItemIdsByFilter((prev) => ({ ...prev, [filter]: selectedItemId, [state]: nextSelectedItemId }));
+    setSelectedItemIdsByFilter((prev) => ({ ...prev, [filter]: selectedItemId ?? prev[filter], [state]: nextSelectedItemId }));
     setSelectedItemId(nextSelectedItemId);
     // Clearing an explicit deep link via a filter switch is a deliberate
     // empty selection. Do not let the snapshot auto-initializer immediately
@@ -931,7 +931,7 @@ export function GitHubTab({
     // ADE maintains itself, and breaking it by hand only loses the chat and
     // proof provenance attached to the PR.
     unmapped: selectedIsUnmapped,
-    provisional: Boolean(selectedPrTarget && !selectedTargetResolved),
+    provisional: selectedIsUnmapped && !selectedTargetResolved,
     githubCoords: selectedIsUnmapped ? selectedGithubCoords : null,
     unmappedAffordance: selectedIsUnmapped && selectedTargetResolved ? unmappedAffordance : null,
     laneMachineChip: selectedLinkedPr ? machineIndex.boundChip : null,
@@ -949,9 +949,11 @@ export function GitHubTab({
           ...listFilterChrome,
           onOpenPr: (target) => {
             pendingRestoredSelectedItemIdRef.current = null;
+            pendingSelectedItemIdRef.current = null;
             const item = findSelectionTargetItem(displayedItems, target);
-            if (item) handleSelectItem(item);
-            else onSelectPr(null, target);
+            // The route selects the destination bucket. A row click would
+            // also replace the remembered selection in the current bucket.
+            onSelectPr(item?.linkedPrId ?? null, item ? selectionTargetForItem(item) : target);
           },
           repoLabel,
           syncing,

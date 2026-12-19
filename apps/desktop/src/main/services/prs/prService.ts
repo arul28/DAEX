@@ -7875,6 +7875,7 @@ export function createPrService({
    */
   const prDetailFromGithubPull = (data: any, prId: string): PrDetail => ({
     prId,
+    title: asString(data?.title) || undefined,
     baseBranch: asString(data?.base?.ref) || null,
     headBranch: asString(data?.head?.ref) || null,
     headSha: asString(data?.head?.sha) || null,

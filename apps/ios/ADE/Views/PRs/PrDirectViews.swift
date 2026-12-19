@@ -615,7 +615,7 @@ struct PrDirectListScreen: View {
     .navigationTitle("Pull requests")
     .navigationBarTitleDisplayMode(.inline)
     .navigationDestination(item: $opened) { pull in
-      PrDirectDetailScreen(repo: repo, pull: pull, computerName: computerName)
+      PrDirectDetailScreen(repo: repo, number: pull.number, initialPull: pull, computerName: computerName)
     }
     .prDirectPolling(repo, model: model)
   }
@@ -627,7 +627,8 @@ struct PrDirectListScreen: View {
 /// comments. Changes open on GitHub; lane work waits for a computer.
 struct PrDirectDetailScreen: View {
   let repo: GitHubDirectRepoRef
-  let pull: GitHubDirectPull
+  let number: Int
+  let initialPull: GitHubDirectPull?
   let computerName: String?
 
   @Environment(\.openURL) private var openURL
@@ -647,7 +648,7 @@ struct PrDirectDetailScreen: View {
   var body: some View {
     ScrollView {
       VStack(alignment: .leading, spacing: 18) {
-        header
+        if let current = detail?.pull ?? initialPull { header(current) }
         if let error {
           if let copy = githubDirectStateCopy(error, owner: repo.owner, name: repo.name, githubLogin: connection.state.login) {
             GitHubStateCard(copy: copy) {
@@ -753,18 +754,17 @@ struct PrDirectDetailScreen: View {
       .padding(.bottom, 28)
     }
     .background(ADEColor.pageBackground.ignoresSafeArea())
-    .navigationTitle(Text(verbatim: "#\(pull.number)"))
+    .navigationTitle(Text(verbatim: "#\(number)"))
     .navigationBarTitleDisplayMode(.inline)
     .adeToast($toast)
     .refreshable { await load() }
-    .task(id: pull.number) { await load() }
+    .task(id: number) { await load() }
   }
 
-  /// The newest read of the PR: a refresh updates the title, state and branches.
-  private var current: GitHubDirectPull { detail?.pull ?? pull }
-
-  private var header: some View {
-    VStack(alignment: .leading, spacing: 8) {
+  private func header(_ current: GitHubDirectPull) -> some View {
+    let stateLabel = current.merged ? "merged" : current.draft ? "draft" : current.state
+    let stateTitle = current.merged ? "Merged" : current.draft ? "Draft" : current.state == "closed" ? "Closed" : "Open"
+    return VStack(alignment: .leading, spacing: 8) {
       HStack(spacing: 6) {
         Image(systemName: prStateSymbol(stateLabel))
           .font(.system(size: 12, weight: .semibold))
@@ -822,14 +822,6 @@ struct PrDirectDetailScreen: View {
       .font(.system(size: 12))
       .foregroundStyle(ADEColor.textMuted)
       .fixedSize(horizontal: false, vertical: true)
-  }
-
-  private var stateLabel: String {
-    current.merged ? "merged" : current.draft ? "draft" : current.state
-  }
-
-  private var stateTitle: String {
-    current.merged ? "Merged" : current.draft ? "Draft" : current.state == "closed" ? "Closed" : "Open"
   }
 
   private func section<Content: View>(_ title: String, @ViewBuilder content: () -> Content) -> some View {
@@ -912,7 +904,7 @@ struct PrDirectDetailScreen: View {
     loading = true
     defer { loading = false }
     let client = GitHubDirectClient.shared
-    switch await client.getPull(repo, number: pull.number) {
+    switch await client.getPull(repo, number: number) {
     case .success(let value):
       detail = value
       error = nil
@@ -920,11 +912,11 @@ struct PrDirectDetailScreen: View {
       error = failure
       return
     }
-    let sha = detail?.pull.headSha ?? pull.headSha
+    guard !Task.isCancelled, let sha = detail?.pull.headSha else { return }
     async let checkAnswer = client.listChecks(repo, sha: sha)
-    async let reviewAnswer = client.listReviews(repo, number: pull.number)
-    async let commentAnswer = client.listComments(repo, number: pull.number)
-    async let fileAnswer = client.listPullFiles(repo, number: pull.number)
+    async let reviewAnswer = client.listReviews(repo, number: number)
+    async let commentAnswer = client.listComments(repo, number: number)
+    async let fileAnswer = client.listPullFiles(repo, number: number)
     var failed = false
     switch await checkAnswer {
     case .success(let value): checks = value

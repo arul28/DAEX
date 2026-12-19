@@ -90,8 +90,6 @@ function ChecksNote({ note }: { note: PrHeaderChecksNote }) {
 
 export type PrDetailHeaderProps = {
   pr: PrWithConflicts;
-  /** The route has coordinates but GitHub has not resolved the row yet. */
-  provisional: boolean;
   activeTab: DetailTab;
   onSelectTab: (tab: DetailTab) => void;
   filesCount: number;
@@ -126,7 +124,6 @@ export type PrDetailHeaderProps = {
  */
 export const PrDetailHeader = React.memo(function PrDetailHeader({
   pr,
-  provisional,
   activeTab,
   onSelectTab,
   filesCount,
@@ -169,14 +166,7 @@ export const PrDetailHeader = React.memo(function PrDetailHeader({
     else if (runtimePin) void window.ade.prs.openInGitHub(pr.id, runtimePin);
   };
 
-  const badge = provisional
-    ? {
-      label: "Resolving",
-      color: COLORS.textMuted,
-      bg: `color-mix(in srgb, ${COLORS.textMuted} 9%, transparent)`,
-      border: `color-mix(in srgb, ${COLORS.textMuted} 19%, transparent)`,
-    }
-    : getPrStateBadge(pr.state);
+  const badge = getPrStateBadge(pr.state);
   const shownChats = linkedChats.slice(0, MAX_CHAT_CHIPS);
   const hiddenChats = linkedChats.length - shownChats.length;
   const showOpenAsLane = !pr.laneId && unmappedAffordance?.canCreateLane && !isTerminalPrState(pr.state);
