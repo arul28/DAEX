@@ -105,13 +105,13 @@ Try typing: `Add the Sentry MCP server, then list this week's new errors.`
 
 ## Saved secrets
 
-Secrets keep API keys and logins out of your chats. Agents use them but never see them. Passwords & Secrets is in the desktop app.
+Secrets keep API keys and logins out of your chats. Agents use saved secrets but never see them. Passwords & Secrets is in the desktop app.
 
 1. Open **Settings > Passwords & Secrets**.
 2. Click **New**, then **Secret** (or **Login**).
 3. Give it a name such as `OPENAI_API_KEY`, paste the value and save. **Import** reads a CSV or a `.env` file. Turn on **This computer only** to keep a secret off your other computers.
 
-You can also click **Add secret…** from the message box menu. If an agent needs a key you have not saved, it shows a secret card. Choose **Save**, **Replace** or **Not now**. Delivery is either **Save to Passwords & Secrets** or **Temporary private file**. The file is deleted after 24 hours or when you archive the chat.
+You can also click **Add secret…** from the message box menu. If an agent needs a key you have not saved, it shows a secret card. Choose **Save**, **Replace** or **Not now**. Delivery is either **Save to Passwords & Secrets** or **Temporary private file**. The file stays out of the chat and logs, but the agent's commands can read it, so never use a personal password there. It is deleted after 24 hours or when you archive the chat.
 
 Try typing: `Run the tests with my OPENAI_API_KEY secret.`
 

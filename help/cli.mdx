@@ -51,7 +51,8 @@ daex logout                      # sign out
 daex init                        # add the current folder as a project
 daex lanes list --text
 daex lanes create --name fix-login --description "Repair login redirect"
-daex new chat --mode chat --lane <lane> --provider codex --prompt "Fix the tests"
+daex chat models --text           # list model IDs
+daex new chat --mode chat --lane <lane> --provider codex --model openai/gpt-5.6-sol --prompt "Fix the tests"
 daex chat list --text
 ```
 
