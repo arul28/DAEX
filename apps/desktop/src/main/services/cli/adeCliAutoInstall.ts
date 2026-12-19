@@ -436,6 +436,14 @@ async function ensureDaexAlias(
   return "done";
 }
 
+function canonicalWindowsPath(filePath: string): string {
+  try {
+    return fs.realpathSync.native(filePath);
+  } catch {
+    return path.resolve(filePath);
+  }
+}
+
 function readWindowsCmdShimTargetDir(shimPath: string): string | null {
   let shim: string;
   try {
@@ -451,7 +459,7 @@ function readWindowsCmdShimTargetDir(shimPath: string): string | null {
 function windowsShimPointsToBinDir(shimPath: string, ownBinDir: string): boolean {
   const targetBinDir = readWindowsCmdShimTargetDir(shimPath);
   if (!targetBinDir) return false;
-  return pathsEqual(path.resolve(targetBinDir), path.resolve(ownBinDir), "win32");
+  return pathsEqual(canonicalWindowsPath(targetBinDir), canonicalWindowsPath(ownBinDir), "win32");
 }
 
 function windowsTerminalLauncherUpToDate(
@@ -467,12 +475,12 @@ function windowsTerminalLauncherUpToDate(
   const parsed = readAdeLaunchFile(launchPath);
   const entry = parsed?.args[0]?.trim();
   if (!entry) return false;
-  if (!pathsEqual(path.resolve(entry), path.resolve(expectedEntryPath), "win32")) return false;
+  if (!pathsEqual(canonicalWindowsPath(entry), canonicalWindowsPath(expectedEntryPath), "win32")) return false;
   if (expectedDefaultAdeHome === null) {
     return parsed?.defaultAdeHome == null;
   }
   if (!parsed?.defaultAdeHome) return false;
-  return pathsEqual(path.resolve(parsed.defaultAdeHome), path.resolve(expectedDefaultAdeHome), "win32");
+  return pathsEqual(canonicalWindowsPath(parsed.defaultAdeHome), canonicalWindowsPath(expectedDefaultAdeHome), "win32");
 }
 
 /**
