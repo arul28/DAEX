@@ -441,6 +441,7 @@ type CreateAutoUpdateServiceArgs = {
   getRuntimeActivitySummary?: () => Promise<{
     idle: boolean;
     activeAgentTurns?: number;
+    waitingOnPersonTurns?: number;
     activeAgentCliSessions?: number;
     lastRemoteInteractionAtMs?: number | null;
     nextScheduledWakeAtMs?: number | null;
@@ -1027,9 +1028,11 @@ function applyUpdateInfo(
 export function updateHasRunningAgents(activity: {
   idle: boolean;
   activeAgentTurns?: number;
+  waitingOnPersonTurns?: number;
   activeAgentCliSessions?: number;
 }): boolean {
   return (activity.activeAgentTurns ?? (activity.idle ? 0 : 1)) !== 0
+    || (activity.waitingOnPersonTurns ?? 0) !== 0
     || (activity.activeAgentCliSessions ?? 0) !== 0;
 }
 

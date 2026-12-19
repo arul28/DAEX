@@ -50188,7 +50188,13 @@ export function createAgentChatService(args: {
       modelId: runtime.modelDescriptor.id,
       turnId: turn.turnId,
     });
-    void runtime.handle.client.session.interrupt({ sessionID: runtime.handle.sessionId }).catch(() => {});
+    void runtime.handle.client.session.interrupt({ sessionID: runtime.handle.sessionId }).catch((interruptError) => {
+      logger.warn("agent_chat.opencode_zen_free_rate_limit_interrupt_failed", {
+        sessionId: managed.session.id,
+        turnId: turn.turnId,
+        error: interruptError instanceof Error ? interruptError.message : String(interruptError),
+      });
+    });
     finishOpenCodeTurn(managed, runtime, {
       status: "failed",
       error: new OpenCodeZenFreeRateLimitCappedError(runtime.modelDescriptor.displayName),
@@ -74091,6 +74097,7 @@ export function createAgentChatService(args: {
       // The send failed before OpenCode took a turn; the error is reported by
       // this path, so the half-open turn is dropped without a second one.
       const openTurn = managed.runtime.activeTurn;
+      if (openTurn) clearOpenCodeZenFreeRateLimitTimer(openTurn);
       managed.runtime.activeTurn = null;
       managed.runtime.activeTurnId = null;
       managed.runtime.busy = false;
@@ -93659,10 +93666,10 @@ export function createAgentChatService(args: {
     const now = Date.now();
     for (const managed of managedSessions.values()) {
       if (managed.closed || managed.deleted) continue;
-      if (managed.turnAcceptedAt || hasTurnStartInFlight(managed.session.id)) return true;
       const cardOpen = hasLivePendingInput(managed);
       const waitingOnPerson = cardOpen && !worksPastOpenCard(managed);
       if (waitingOnPerson) continue;
+      if (managed.turnAcceptedAt || hasTurnStartInFlight(managed.session.id)) return true;
       if (
         !cardOpen
         && managed.session.status !== "active"

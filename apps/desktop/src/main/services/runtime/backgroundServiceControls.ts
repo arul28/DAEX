@@ -65,7 +65,10 @@ export function registerBackgroundServiceControls(deps: BackgroundServiceControl
   const readActivity = async (): Promise<BackgroundServiceActivity | null> => {
     const [runningChats, busyProjects] = await Promise.all([
       deps.collectLiveChats(),
-      deps.pool.activitySummary().then((activity) => activity.activeAgentTurns, () => null),
+      deps.pool.activitySummary().then(
+        (activity) => activity.activeAgentTurns + (activity.waitingOnPersonTurns ?? 0),
+        () => null,
+      ),
     ]);
     if (!runningChats || busyProjects == null) return null;
     // `activeAgentTurns` sums one flag per busy project runtime.

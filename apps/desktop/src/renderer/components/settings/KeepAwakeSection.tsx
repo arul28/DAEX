@@ -166,19 +166,20 @@ export function KeepAwakeControls() {
   const current = snapshot ?? inertSnapshot;
   const mac = snapshot?.platform ? snapshot.platform === "mac" : isMacRuntimeTarget();
   const keepAwakeEnabled = current.preferences.level !== "never";
+  const hasSnapshot = snapshot !== null;
 
   // Refresh live wake-lock & battery status while this settings section is visible.
   useEffect(() => {
-    if (!visible || !keepAwakeEnabled || !snapshot) return undefined;
+    if (!visible || !keepAwakeEnabled || !hasSnapshot) return undefined;
     const timer = window.setInterval(() => {
       void load({ silent: true });
     }, LIVE_STATUS_REFRESH_MS);
     return () => window.clearInterval(timer);
-  }, [keepAwakeEnabled, load, snapshot, visible]);
+  }, [hasSnapshot, keepAwakeEnabled, load, visible]);
 
   const toggleAllowOnBattery = useCallback(
     async (allowOnBattery: boolean) => {
-      if (busy || !snapshot) return;
+      if (busy || !hasSnapshot) return;
       setBusy(true);
       setLevelActionError(null);
       try {
@@ -188,7 +189,7 @@ export function KeepAwakeControls() {
           activePin ?? null,
           { allowOnBattery },
         );
-        if (mounted.current) {
+        if (mounted.current && pinRef.current?.key === activePin?.key) {
           setSnapshot(next);
           setLoadError(null);
         }
@@ -198,7 +199,7 @@ export function KeepAwakeControls() {
         if (mounted.current) setBusy(false);
       }
     },
-    [busy, current.preferences.level, snapshot],
+    [busy, current.preferences.level, hasSnapshot],
   );
 
   const choose = useCallback(
@@ -361,9 +362,10 @@ export function KeepAwakeControls() {
             <Coffee size={14} weight="fill" style={{ marginTop: 0 }} />
             <span>
               <strong>Keeping awake</strong>
-              {current.holdingSummary && current.holdingSummary !== "Keeping awake while agents work"
-                ? ` — ${current.holdingSummary}`
-                : " while agents work"}
+              {(() => {
+                const detail = current.holdingSummary?.replace(/^Keeping awake\b\s*/i, "").trim();
+                return detail ? ` ${detail}` : " while agents work";
+              })()}
               {formatHoldingSince(current.holdingSince) ? ` (since ${formatHoldingSince(current.holdingSince)})` : ""}.
             </span>
           </div>

@@ -5105,6 +5105,7 @@ function renderEvent(
     }
     const isOpenCodeZenFreeLimit = event.detail === "opencode_zen_free_rate_limited"
       || event.detail === "opencode_zen_free_allowance";
+    const switchFreeModel = options?.onSwitchFreeModel ?? options?.onChooseProviderFailureModel;
     return (
       <div className="flex flex-col gap-2">
         <TurnFailureLine
@@ -5114,8 +5115,8 @@ function renderEvent(
           disabled={Boolean(options?.sessionTurnActive)}
           {...(freeModelsRefusal === "locked"
             ? { action: { label: "Add a card", onClick: () => void askAdeFreeModelsUnlock() } }
-            : isOpenCodeZenFreeLimit && (options?.onSwitchFreeModel ?? options?.onChooseProviderFailureModel)
-              ? { action: { label: "Switch free model", onClick: (options.onSwitchFreeModel ?? options.onChooseProviderFailureModel)! } }
+            : isOpenCodeZenFreeLimit && switchFreeModel
+              ? { action: { label: "Switch free model", onClick: switchFreeModel } }
             : freeModelsRefusal === "used_up" && options?.onChooseProviderFailureModel
               ? { action: { label: "Switch model", onClick: options.onChooseProviderFailureModel } }
             : errorCategory === "budget"

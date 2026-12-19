@@ -4736,10 +4736,9 @@ export function createMultiProjectRpcRequestHandler(
         case "getSnapshot":
           return await keepAwake.getSnapshot();
         case "setLevel":
-          return await keepAwake.setLevel(
-            args.level,
-            args.allowOnBattery !== undefined ? { allowOnBattery: args.allowOnBattery } : undefined,
-          );
+          return args.allowOnBattery !== undefined
+            ? await keepAwake.setLevel(args.level, { allowOnBattery: args.allowOnBattery })
+            : await keepAwake.setLevel(args.level);
         case "migrateLegacyPreference":
           return await keepAwake.migrateLegacyPreference(args.level);
         case "fixSystemSleep":

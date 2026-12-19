@@ -207,6 +207,7 @@ export function createBrainKeepAwakeService(
   let powerSource: BrainKeepAwakePowerSource | null = options.powerSource ?? null;
   let unsubscribePower: (() => void) | null = null;
   let polling = false;
+  let refreshQueued = false;
   let disposed = false;
   let attemptedThisActivePeriod = false;
   /** Activity reads that failed in a row; a held lock survives a short run of them. */
@@ -280,16 +281,25 @@ export function createBrainKeepAwakeService(
 
   const startPolling = (): void => {
     if (disposed || timer || state.preferences.level === "never" || !supportsWakeLock) return;
-    if (!state.preferences.allowOnBattery) {
-      const source = ensurePowerSource();
-      if (source && source.getPower() === null) {
-        void source.refreshPower?.().then(() => {
-          if (!disposed) void refreshBlocker();
-        }).catch(() => {});
-      }
-    }
     timer = setInterval(() => void refreshBlocker(), pollMs);
     timer.unref?.();
+    if (!state.preferences.allowOnBattery) {
+      const source = ensurePowerSource();
+      if (source && source.getPower() === null && source.refreshPower) {
+        // Read initial battery state before the first wake-lock decision so a
+        // laptop starting on battery never briefly spawns caffeinate / sleep lock.
+        void source.refreshPower()
+          .catch((error: unknown) => {
+            options.logger?.warn("keepAwake.power_refresh_failed", {
+              error: error instanceof Error ? error.message : String(error),
+            });
+          })
+          .finally(() => {
+            if (!disposed) void refreshBlocker();
+          });
+        return;
+      }
+    }
     void refreshBlocker();
   };
 
@@ -396,66 +406,79 @@ export function createBrainKeepAwakeService(
     });
   };
 
+  const runRefreshPass = async (): Promise<void> => {
+    if (!supportsWakeLock) {
+      pausedForBattery = false;
+      lastActiveWorkCount = 0;
+      releaseBlocker();
+      stopPolling();
+      return;
+    }
+    if (state.preferences.level === "never") {
+      pausedForBattery = false;
+      lastActiveWorkCount = 0;
+      releaseBlocker();
+      stopPolling();
+      return;
+    }
+    if (!state.preferences.allowOnBattery) ensurePowerSource();
+    let active = false;
+    let activeCount = 0;
+    try {
+      const value = await options.readActiveAgentWork();
+      activeCount = typeof value === "number" ? Math.max(0, Math.floor(value)) : value ? 1 : 0;
+      active = activeCount > 0;
+      failedActivityReads = 0;
+    } catch (error) {
+      // One failed read in the middle of a turn must not let the machine
+      // sleep, so a held lock rides out a short run of them. A run longer
+      // than that releases it: an unreadable brain is not a reason to pin
+      // the machine awake indefinitely.
+      failedActivityReads += 1;
+      if (failedActivityReads === 1) {
+        options.logger?.warn("keepAwake.activity_read_failed", {
+          error: error instanceof Error ? error.message : String(error),
+        });
+      }
+      if (child && failedActivityReads < MAX_FAILED_ACTIVITY_READS) {
+        if (!state.preferences.allowOnBattery && currentOnBattery()) {
+          pausedForBattery = true;
+          releaseBlocker();
+        }
+        return;
+      }
+    }
+    if (disposed) return;
+    lastActiveWorkCount = activeCount;
+    if (isNeverSelected() || !active) {
+      pausedForBattery = false;
+      releaseBlocker();
+    } else if (!state.preferences.allowOnBattery && currentOnBattery()) {
+      if (!pausedForBattery) {
+        options.logger?.info("keepAwake.paused_for_battery");
+      }
+      pausedForBattery = true;
+      releaseBlocker();
+    } else {
+      pausedForBattery = false;
+      spawnBlocker();
+    }
+  };
+
   const refreshBlocker = async (): Promise<void> => {
-    if (disposed || polling) return;
+    if (disposed) return;
+    if (polling) {
+      // Queue one follow-up pass once the in-flight activity read finishes,
+      // without blocking `setLevel()` callers behind a slow RPC.
+      refreshQueued = true;
+      return;
+    }
     polling = true;
     try {
-      if (!supportsWakeLock) {
-        pausedForBattery = false;
-        lastActiveWorkCount = 0;
-        releaseBlocker();
-        stopPolling();
-        return;
-      }
-      if (state.preferences.level === "never") {
-        pausedForBattery = false;
-        lastActiveWorkCount = 0;
-        releaseBlocker();
-        stopPolling();
-        return;
-      }
-      if (!state.preferences.allowOnBattery) ensurePowerSource();
-      let active = false;
-      let activeCount = 0;
-      try {
-        const value = await options.readActiveAgentWork();
-        activeCount = typeof value === "number" ? Math.max(0, Math.floor(value)) : value ? 1 : 0;
-        active = activeCount > 0;
-        failedActivityReads = 0;
-      } catch (error) {
-        // One failed read in the middle of a turn must not let the machine
-        // sleep, so a held lock rides out a short run of them. A run longer
-        // than that releases it: an unreadable brain is not a reason to pin
-        // the machine awake indefinitely.
-        failedActivityReads += 1;
-        if (failedActivityReads === 1) {
-          options.logger?.warn("keepAwake.activity_read_failed", {
-            error: error instanceof Error ? error.message : String(error),
-          });
-        }
-        if (child && failedActivityReads < MAX_FAILED_ACTIVITY_READS) {
-          if (!state.preferences.allowOnBattery && currentOnBattery()) {
-            pausedForBattery = true;
-            releaseBlocker();
-          }
-          return;
-        }
-      }
-      if (disposed) return;
-      lastActiveWorkCount = activeCount;
-      if (isNeverSelected() || !active) {
-        pausedForBattery = false;
-        releaseBlocker();
-      } else if (!state.preferences.allowOnBattery && currentOnBattery()) {
-        if (!pausedForBattery) {
-          options.logger?.info("keepAwake.paused_for_battery");
-        }
-        pausedForBattery = true;
-        releaseBlocker();
-      } else {
-        pausedForBattery = false;
-        spawnBlocker();
-      }
+      do {
+        refreshQueued = false;
+        await runRefreshPass();
+      } while (!disposed && refreshQueued);
     } finally {
       polling = false;
     }
@@ -551,7 +574,15 @@ export function createBrainKeepAwakeService(
     } else {
       const source = ensurePowerSource();
       if (source && source.getPower() === null) {
-        await source.refreshPower?.().catch(() => null);
+        await source.refreshPower?.().catch((error: unknown) => {
+          options.logger?.warn("keepAwake.power_refresh_failed", {
+            error: error instanceof Error ? error.message : String(error),
+          });
+          return null;
+        });
+      }
+      if (currentOnBattery()) {
+        releaseBlocker();
       }
     }
     startPolling();

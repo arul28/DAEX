@@ -15235,15 +15235,15 @@ function AgentChatPaneContent({
       rejectAuthRetry(sessionId);
       return "Another message is already being sent. Wait for it to finish before retrying.";
     }
+    // Read before the first await: the pane may show a chat on another machine by the time this sends.
+    const chatPin = chatRuntimePinRef.current;
+    const retryPin = chatApiPin(chatPin, isBoundScopePaneRef.current);
+    const proofTargetAtSend = cloudAdsProofRef.current;
     const freeModelOnRetry = isAdeFreeModelId(composerModelIdRef.current) || isAdeFreeModelId(selectedSessionModelRef.current.modelId);
     if (freeModelOnRetry && !(await confirmExistingChatFreeModelConsent([composerModelIdRef.current, selectedSessionModelRef.current.modelId]))) {
       rejectAuthRetry(sessionId);
       return null;
     }
-    // Read before the first await: the pane may show a chat on another machine by the time this sends.
-    const chatPin = chatRuntimePinRef.current;
-    const retryPin = chatApiPin(chatPin, isBoundScopePaneRef.current);
-    const proofTargetAtSend = cloudAdsProofRef.current;
     const events = readVisibleTranscript();
     let userEvent = failedTurnId ? findUserMessageForTurn(events, failedTurnId) : null;
     if (!failedTurnId) {
@@ -20971,11 +20971,11 @@ function AgentChatPaneContent({
       : null;
     const attachmentDraftIdsAtSend = [...attachmentDraftIdsRef.current];
     const compactFirstAtSend = compactFirst.sendRef.current;
+    const proofTargetAtSend = cloudAdsProofRef.current;
     const onFreeModelAtSend = isAdeFreeModelId(composerModelIdRef.current) || isAdeFreeModelId(selectedSessionModelRef.current.modelId);
     if (onFreeModelAtSend && !(await confirmExistingChatFreeModelConsent([composerModelIdRef.current, selectedSessionModelRef.current.modelId]))) {
       return;
     }
-    const proofTargetAtSend = cloudAdsProofRef.current;
     // Where the hand-over below reached that machine, if it did.
     let reachedPin: OpenProjectBinding | null = null;
     // A resting chat's own pin finds its saved copy, which the send needs (the
@@ -22025,6 +22025,7 @@ function AgentChatPaneContent({
     }
     return steerResult;
   }, [
+    confirmExistingChatFreeModelConsent,
     setChatSending,
     buildDeferredSessionUpdate,
     countSentMessages,
@@ -22316,6 +22317,9 @@ function AgentChatPaneContent({
       if (submitInFlightRef.current || sendingByChatRef.current.has(sessionId)) {
         throw new Error("Another message is already being sent.");
       }
+      // Capture the active chat pin before any await (e.g. consent dialog) so a
+      // chat switch while the dialog is open cannot route to another machine.
+      const runPin = chatApiPin(chatRuntimePinRef.current, isBoundScopePaneRef.current);
       try {
         const freeModelOnUnprocessed = isAdeFreeModelId(composerModelIdRef.current) || isAdeFreeModelId(selectedSessionModelRef.current.modelId);
         if (freeModelOnUnprocessed && !(await confirmExistingChatFreeModelConsent([composerModelIdRef.current, selectedSessionModelRef.current.modelId]))) {
@@ -22329,7 +22333,7 @@ function AgentChatPaneContent({
         if (freeModelSendSeenRef.current && freeModelOnUnprocessed) {
           await noteFreeModelChatSend(sessionId);
         }
-        await withChatPin(chatApiPin(chatRuntimePinRef.current, isBoundScopePaneRef.current), (chatPin) => agentChatApiRef.current.resolveUnprocessedMessage({
+        await withChatPin(runPin, (chatPin) => agentChatApiRef.current.resolveUnprocessedMessage({
           sessionId,
           steerId,
           action: "run_next",
@@ -24818,14 +24822,20 @@ function AgentChatPaneContent({
       return true;
     });
     const nextModelId = alternatives.find((id) => isAdeFreeModelId(id)) ?? alternatives[0] ?? null;
-    if (nextModelId && personModelChangeRef.current?.(nextModelId)) {
-      const nextDesc = resolveScopedModelDescriptor(nextModelId, composerModelCatalogScopeKey);
-      showToast({
-        tone: "info",
-        title: `Switched to ${nextDesc?.displayName ?? nextModelId}`,
-        message: "Click Retry or send a message to continue on the new free model.",
-      });
-      return;
+    if (nextModelId) {
+      const outcome = latestPickHandlersRef.current.picker?.(nextModelId)
+        ?? personModelChangeRef.current?.(nextModelId)
+        ?? false;
+      if (outcome === "pending") return;
+      if (outcome) {
+        const nextDesc = resolveScopedModelDescriptor(nextModelId, composerModelCatalogScopeKey);
+        showToast({
+          tone: "info",
+          title: `Switched to ${nextDesc?.displayName ?? nextModelId}`,
+          message: "Click Retry or send a message to continue on the new free model.",
+        });
+        return;
+      }
     }
     handleListChooseProviderFailureModel();
   });
