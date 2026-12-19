@@ -484,5 +484,22 @@ describe("appStore", () => {
       expect(full.offlineMachines).toHaveLength(1);
       expect(full.staleMachineCount).toBe(1);
     });
+
+    it("propagates computerGone onto crossMachinePrsByMachineId so deleted cloud computers stay filtered", () => {
+      useAppStore.getState().mergeCrossMachineLanes({
+        machineId: "cloud-gone-1",
+        machineName: "Deleted Cloud",
+        targetId: "cloud-gone-1",
+        projectId: "proj-1",
+        online: false,
+        computerGone: true,
+        lanes: [],
+        sessions: [],
+        prs: [],
+      });
+      expect(useAppStore.getState().crossMachinePrsByMachineId["cloud-gone-1"]?.computerGone).toBe(true);
+      expect(useAppStore.getState().crossMachineLaneCatalogByMachineId["cloud-gone-1"]?.computerGone).toBe(true);
+      expect(useAppStore.getState().crossMachineMetaByMachineId["cloud-gone-1"]?.computerGone).toBe(true);
+    });
   });
 });

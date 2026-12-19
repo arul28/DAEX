@@ -13235,6 +13235,7 @@ function AgentChatPaneContent({
     seedComposer: seedComposerFromLaunch,
     optimisticSessionIdsRef,
     knownSessionIdsRef,
+    onReservedSessionId: () => syncScopedChatStreamLeaseRef.current(),
   });
 
   // Subscription handoff. While this pane is visible it owns the only
@@ -14402,6 +14403,7 @@ function AgentChatPaneContent({
       for (const id of optimisticSessionIdsRef.current) ids.add(id);
       if (pendingSelectedSessionIdRef.current) ids.add(pendingSelectedSessionIdRef.current);
       if (selectedSessionIdRef.current) ids.add(selectedSessionIdRef.current);
+      if (chatLaunchRef.current?.sessionId) ids.add(chatLaunchRef.current.sessionId);
       const sorted = [...ids].sort();
       const signature = `${chatRuntimePin.key}\u0000${sorted.join("\u0000")}`;
       if (scopedChatStreamLeaseRef.current?.signature === signature) return;
@@ -14427,7 +14429,7 @@ function AgentChatPaneContent({
       }
       releaseCurrentLease();
     };
-  }, [chatRuntimePin, chatScope, isTileVisible, selectedSessionId]);
+  }, [chatLaunch?.sessionId, chatRuntimePin, chatScope, isTileVisible, selectedSessionId]);
 
   useEffect(() => {
     const eventPin = chatRuntimePinRef.current;

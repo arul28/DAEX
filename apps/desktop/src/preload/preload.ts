@@ -297,7 +297,7 @@ import { deriveSmartLinkPreview, type SmartLinkPreview } from "../shared/smartLi
 import { sessionLifecycleApplied } from "../shared/sessionLifecycleResult";
 import {
   createRemoteRuntimeFanout,
-  dispatchRemoteRuntimeFanouts,
+  createRemoteRuntimeFanoutDispatcher,
   hasRemoteRuntimeFanoutSubscribers,
   type RemoteRuntimeFanout,
   type RemoteRuntimeFanoutEntry,
@@ -4425,6 +4425,8 @@ export const REMOTE_RUNTIME_FANOUTS: readonly RemoteRuntimeFanoutEntry[] = [
   remoteLaneShareEventFanout,
 ];
 
+const dispatchCompiledRemoteRuntimeFanouts = createRemoteRuntimeFanoutDispatcher(REMOTE_RUNTIME_FANOUTS);
+
 function createLocalIpcEventSubscription<T>(
   channel: string,
   logLabel: string,
@@ -5021,7 +5023,7 @@ function dispatchRemoteRuntimeEventPayload(
 ): void {
   // Not a domain: nothing subscribes to a head change, it only invalidates.
   if (payload.type === "lane_head_changed") clearGitReadCaches();
-  dispatchRemoteRuntimeFanouts(REMOTE_RUNTIME_FANOUTS, payload);
+  dispatchCompiledRemoteRuntimeFanouts(payload);
 }
 
 function subscribeRemoteAgentChatEvents(
@@ -5320,12 +5322,23 @@ function flushChatEventSubscriptionsToMain(): void {
   void Promise.resolve(
     ipcRenderer.invoke(IPC.chatEventSubscriptions, { wildcard, sessionIds }),
   ).catch((error: unknown) => {
+    if (lastSyncedChatEventFilterSignature === signature) {
+      lastSyncedChatEventFilterSignature = null;
+    }
     console.warn("preload failed to sync chat event subscriptions", error);
   });
 }
 
-function scheduleChatEventSubscriptionsSync(): void {
-  if (!chatEventFilterConfigured || chatEventFilterSyncScheduled) return;
+function scheduleChatEventSubscriptionsSync(immediate = false): void {
+  if (!chatEventFilterConfigured) return;
+  if (immediate) {
+    // Widening the filter (adding a new sessionId or enabling wildcard) MUST
+    // send synchronously ahead of any subsequent `createAndSend` / `getEventHistory`
+    // invoke so FIFO IPC ordering prevents dropping early streaming deltas.
+    flushChatEventSubscriptionsToMain();
+    return;
+  }
+  if (chatEventFilterSyncScheduled) return;
   chatEventFilterSyncScheduled = true;
   queueMicrotask(flushChatEventSubscriptionsToMain);
 }
@@ -5339,7 +5352,9 @@ function registerChatEventSubscriptionScope(options?: {
     chatEventFilterConfigured = true;
   }
   const normalizedIds: string[] = [];
+  let widened = false;
   if (!isScoped) {
+    if (chatEventWildcardCount === 0) widened = true;
     chatEventWildcardCount += 1;
   } else if (Array.isArray(options?.sessionIds)) {
     const unique = new Set<string>();
@@ -5350,10 +5365,12 @@ function registerChatEventSubscriptionScope(options?: {
     }
     for (const id of unique) {
       normalizedIds.push(id);
-      chatEventSessionRefCounts.set(id, (chatEventSessionRefCounts.get(id) ?? 0) + 1);
+      const prev = chatEventSessionRefCounts.get(id) ?? 0;
+      if (prev === 0) widened = true;
+      chatEventSessionRefCounts.set(id, prev + 1);
     }
   }
-  scheduleChatEventSubscriptionsSync();
+  scheduleChatEventSubscriptionsSync(widened);
   let released = false;
   return () => {
     if (released) return;
@@ -5367,7 +5384,7 @@ function registerChatEventSubscriptionScope(options?: {
         else chatEventSessionRefCounts.set(id, next);
       }
     }
-    scheduleChatEventSubscriptionsSync();
+    scheduleChatEventSubscriptionsSync(false);
   };
 }
 

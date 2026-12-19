@@ -1888,7 +1888,7 @@ export type CrossMachineLaneCatalogEntry = CrossMachineMachineMeta & {
  */
 export type CrossMachinePrsEntry = Pick<
   CrossMachineMachineLanes,
-  "machineId" | "machineName" | "targetId" | "projectId" | "binding" | "online" | "lanes" | "prs"
+  "machineId" | "machineName" | "targetId" | "projectId" | "binding" | "online" | "computerGone" | "lanes" | "prs"
 >;
 
 export type BrowserDockState = {
@@ -4921,6 +4921,7 @@ function deriveCrossMachineSiblingSlices(
       && pp.projectId === entry.projectId
       && pp.binding === entry.binding
       && pp.online === entry.online
+      && (pp.computerGone === true) === (entry.computerGone === true)
       && pp.lanes === entry.lanes
       && pp.prs === entry.prs
     ) {
@@ -4934,6 +4935,7 @@ function deriveCrossMachineSiblingSlices(
         projectId: entry.projectId,
         ...(entry.binding !== undefined ? { binding: entry.binding } : {}),
         online: entry.online,
+        ...(entry.computerGone ? { computerGone: true } : {}),
         lanes: entry.lanes,
         prs: entry.prs,
       };

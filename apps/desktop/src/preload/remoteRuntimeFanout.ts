@@ -200,37 +200,48 @@ function dispatchWithIndex(
   index: CompiledFanoutIndex,
   payload: Record<string, unknown>,
 ): void {
+  // Fast zero-alloc single-bucket path: only instantiate a deduplication Set
+  // when a payload hits more than one index bucket so an entry registered on
+  // multiple hints (e.g. `matchTypes` + `matchPayloadKey`) is never invoked
+  // twice for the same payload.
+  let seen: Set<RemoteRuntimeFanoutEntry> | null = null;
+  let firstBucket: readonly RemoteRuntimeFanoutEntry[] | null = null;
+  const invokeBucket = (entries: readonly RemoteRuntimeFanoutEntry[]): void => {
+    if (firstBucket === null) {
+      firstBucket = entries;
+      for (let i = 0; i < entries.length; i += 1) {
+        entries[i]!.dispatch(payload);
+      }
+      return;
+    }
+    if (seen === null) {
+      seen = new Set(firstBucket);
+    }
+    for (let i = 0; i < entries.length; i += 1) {
+      const entry = entries[i]!;
+      if (seen.has(entry)) continue;
+      seen.add(entry);
+      entry.dispatch(payload);
+    }
+  };
+
   const payloadType = payload.type;
   if (typeof payloadType === "string") {
     const typeEntries = index.byType.get(payloadType);
-    if (typeEntries) {
-      for (let i = 0; i < typeEntries.length; i += 1) {
-        typeEntries[i]!.dispatch(payload);
-      }
-    }
+    if (typeEntries) invokeBucket(typeEntries);
   }
   const payloadKind = payload.kind;
   if (typeof payloadKind === "string") {
     const kindEntries = index.byKind.get(payloadKind);
-    if (kindEntries) {
-      for (let i = 0; i < kindEntries.length; i += 1) {
-        kindEntries[i]!.dispatch(payload);
-      }
-    }
+    if (kindEntries) invokeBucket(kindEntries);
   }
   const byKey = index.byPayloadKey;
   for (let i = 0; i < byKey.length; i += 1) {
     const group = byKey[i]!;
-    if (payload[group.key] !== undefined) {
-      const entries = group.entries;
-      for (let j = 0; j < entries.length; j += 1) {
-        entries[j]!.dispatch(payload);
-      }
-    }
+    if (payload[group.key] !== undefined) invokeBucket(group.entries);
   }
-  const fallback = index.fallback;
-  for (let i = 0; i < fallback.length; i += 1) {
-    fallback[i]!.dispatch(payload);
+  if (index.fallback.length > 0) {
+    invokeBucket(index.fallback);
   }
 }
 

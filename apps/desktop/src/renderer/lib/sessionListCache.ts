@@ -207,9 +207,13 @@ export function invalidateSessionListCache(scope?: SessionListCacheScope): void 
 }
 
 /**
- * Coalesce concurrent authoritative `sessions.get(sessionId)` reads for the
- * same machine binding while one is already in flight (e.g. `useWorkSessions`
- * and `useAppWideSessionAttention` reacting to the same `sessions.onChanged`).
+ * Coalesce concurrent authoritative `sessions.get(sessionId)` reads triggered
+ * by the SAME synchronous `sessions.onChanged` dispatch wave (e.g.
+ * `useWorkSessions` and `useAppWideSessionAttention` reacting to one event).
+ *
+ * The coalescing key is cleared on the immediately following microtask so any
+ * later `sessions.onChanged` arriving on a subsequent IPC turn ALWAYS starts a
+ * fresh authoritative read instead of riding a pre-mutation in-flight promise.
  */
 export function getSessionAuthoritativeCoalesced(
   sessionId: string,
@@ -229,13 +233,32 @@ export function getSessionAuthoritativeCoalesced(
     }
   });
   inFlightSessionGet.set(key, request);
+  queueMicrotask(() => {
+    if (inFlightSessionGet.get(key) === request) {
+      inFlightSessionGet.delete(key);
+    }
+  });
   return request;
+}
+
+function isSettledNestedSubagentSession(session: TerminalSessionSummary): boolean {
+  return Boolean(
+    session.settledAt
+    && session.spawnKind === "subagent"
+    && session.settleOverride !== "active"
+    && !session.attentionRequestedAt
+    && session.attentionSource !== "provider_structured",
+  );
 }
 
 /**
  * Patch a known session row across cached session lists for the active project
  * and machine binding after a single-row `sessions.get` read, avoiding a full
  * `sessions.list` refetch when only an existing row's metadata changed.
+ *
+ * Preserves each cache entry's original `timestamp` so single-row ticks never
+ * indefinitely extend the full-list TTL, and invalidates filtered entries when
+ * a previously absent row now satisfies their filter.
  */
 export function patchSessionListCacheRow(
   pin: OpenProjectBinding | null,
@@ -245,7 +268,6 @@ export function patchSessionListCacheRow(
   const state = useAppStore.getState();
   const activeProjectRoot = selectActiveProjectRoot(state);
   const activeProjectKey = selectActiveProjectStateKey(state);
-  const now = Date.now();
   let patchedAny = false;
 
   for (const key of [...cache.keys()]) {
@@ -255,8 +277,12 @@ export function patchSessionListCacheRow(
       machine?: string | null;
       laneId?: string | null;
       status?: string | null;
+      chatSessionId?: string | null;
       includeArchived?: boolean | null;
       openOnly?: boolean | null;
+      excludeSettledSubagents?: boolean | null;
+      settledOnly?: boolean | null;
+      toolTypes?: string[] | null;
     };
     try {
       parsed = JSON.parse(key) as typeof parsed;
@@ -279,22 +305,51 @@ export function patchSessionListCacheRow(
       continue;
     }
     if (!entry.value) continue;
-    const index = entry.value.findIndex((row) => row.id === session.id);
-    if (index < 0) continue;
 
     const excluded = Boolean(
       (parsed.includeArchived === false && session.archivedAt)
       || (parsed.openOnly === true && session.endedAt)
-      || (parsed.laneId && session.laneId !== parsed.laneId)
-      || (parsed.status && session.status !== parsed.status),
+      || (parsed.laneId != null && session.laneId !== parsed.laneId)
+      || (parsed.status != null && session.status !== parsed.status)
+      || (parsed.chatSessionId != null && session.chatSessionId !== parsed.chatSessionId)
+      || (parsed.settledOnly === true && !session.settledAt)
+      || (
+        parsed.excludeSettledSubagents === true
+        && parsed.laneId == null
+        && parsed.chatSessionId == null
+        && isSettledNestedSubagentSession(session)
+      )
+      || (
+        Array.isArray(parsed.toolTypes)
+        && (!session.toolType || !parsed.toolTypes.includes(session.toolType))
+      ),
     );
+
+    const index = entry.value.findIndex((row) => row.id === session.id);
+    if (index < 0) {
+      // A row not previously in a filtered cache entry may now match that
+      // filter (e.g. settled into `settledOnly`, or status transitioned into
+      // `status: "running"`); invalidate so the next read includes it.
+      const hasNarrowFilter = Boolean(
+        parsed.laneId != null
+        || parsed.status != null
+        || parsed.chatSessionId != null
+        || parsed.openOnly === true
+        || parsed.settledOnly === true
+        || Array.isArray(parsed.toolTypes),
+      );
+      if (hasNarrowFilter && !excluded) {
+        cache.delete(key);
+      }
+      continue;
+    }
+
     const nextValue = excluded
       ? entry.value.filter((row) => row.id !== session.id)
       : entry.value.map((row, rowIndex) => (rowIndex === index ? session : row));
     cache.set(key, {
       ...entry,
       value: nextValue,
-      timestamp: now,
     });
     patchedAny = true;
   }
@@ -304,7 +359,7 @@ export function patchSessionListCacheRow(
 
 /**
  * Remove a deleted or archived session row across cached lists for the active
- * project and machine binding.
+ * project and machine binding (preserving each entry's original TTL timestamp).
  */
 export function removeSessionListCacheRow(
   pin: OpenProjectBinding | null,
@@ -314,7 +369,6 @@ export function removeSessionListCacheRow(
   const state = useAppStore.getState();
   const activeProjectRoot = selectActiveProjectRoot(state);
   const activeProjectKey = selectActiveProjectStateKey(state);
-  const now = Date.now();
   let removedAny = false;
 
   for (const key of [...cache.keys()]) {
@@ -345,7 +399,6 @@ export function removeSessionListCacheRow(
     cache.set(key, {
       ...entry,
       value: entry.value.filter((row) => row.id !== sessionId),
-      timestamp: now,
     });
     removedAny = true;
   }

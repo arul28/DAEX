@@ -7878,16 +7878,18 @@ function AgentChatMessageListMain({
     collapseCacheState.cache.geometry = reusableGeometry.current;
   }, [collapseCacheState, columnWidthPx, events, fontSize, timelineRowGapPx]);
   const tailGrowthCacheRef = useRef<{
+    prevRows: readonly TranscriptRenderEnvelope[];
     rows: readonly TranscriptRenderEnvelope[];
     isTailOnly: boolean;
     prevTail: TranscriptRenderEnvelope | null;
     nextTail: TranscriptRenderEnvelope | null;
-  }>({ rows: [], isTailOnly: false, prevTail: null, nextTail: null });
+  }>({ prevRows: [], rows: [], isTailOnly: false, prevTail: null, nextTail: null });
   const tailGrowthInfo = useMemo(() => {
     const prev = tailGrowthCacheRef.current;
     if (prev.rows === rows) return prev;
     const isTailOnly = detectTailOnlyTextGrowth(prev.rows, rows);
     const next = {
+      prevRows: prev.rows,
       rows,
       isTailOnly,
       prevTail: isTailOnly ? prev.rows[prev.rows.length - 1]! : null,
@@ -7898,27 +7900,29 @@ function AgentChatMessageListMain({
   }, [rows]);
   const previousAllGroupedRowsRef = useRef<readonly TranscriptGroupedEnvelope[]>([]);
   const previousAllGroupedOutputRef = useRef<{
+    inputRows: readonly TranscriptRenderEnvelope[];
     surfaceProfile: ChatSurfaceProfile | undefined;
     rows: readonly TranscriptGroupedEnvelope[];
   } | null>(null);
-  const allGroupedRows = useMemo(
+  const allGroupedStage = useMemo(
     // Drop automatic context-usage snapshots and same-provider "handoffs"
     // before grouping: an empty (null-rendered) row still consumes a
     // `--chat-row-gap` on each side, and leaving it in the group input also
     // broke activity phases — two Thinking rows separated only by a hidden
     // `context_usage` row stayed two rows instead of merging into one.
     () => {
+      const prevOut = previousAllGroupedOutputRef.current;
       const cached = collapseCacheState.cache;
       if (cached.grouped && cached.rows === rows && surfaceProfile !== "persistent_identity") {
         previousAllGroupedRowsRef.current = cached.grouped;
-        previousAllGroupedOutputRef.current = { surfaceProfile, rows: cached.grouped };
-        return cached.grouped;
+        previousAllGroupedOutputRef.current = { inputRows: rows, surfaceProfile, rows: cached.grouped };
+        return { rows: cached.grouped, prevRows: prevOut?.rows ?? null, isTailPatched: false };
       }
-      const prevOut = previousAllGroupedOutputRef.current;
       if (
         tailGrowthInfo.isTailOnly
         && tailGrowthInfo.nextTail
         && prevOut
+        && prevOut.inputRows === tailGrowthInfo.prevRows
         && prevOut.surfaceProfile === surfaceProfile
       ) {
         const patchedRaw = patchTailRow(previousAllGroupedRowsRef.current, tailGrowthInfo.nextTail);
@@ -7928,8 +7932,8 @@ function AgentChatMessageListMain({
         if (patchedRaw && patchedOut) {
           cached.grouped = patchedRaw;
           previousAllGroupedRowsRef.current = patchedRaw;
-          previousAllGroupedOutputRef.current = { surfaceProfile, rows: patchedOut };
-          return patchedOut;
+          previousAllGroupedOutputRef.current = { inputRows: rows, surfaceProfile, rows: patchedOut };
+          return { rows: patchedOut, prevRows: prevOut.rows, isTailPatched: true };
         }
       }
       const visible = filterVisibleTranscriptRows(rows);
@@ -7938,11 +7942,12 @@ function AgentChatMessageListMain({
       cached.grouped = grouped;
       previousAllGroupedRowsRef.current = grouped;
       const output = surfaceProfile === "persistent_identity" ? ctoTranscriptRows(grouped, visible) : grouped;
-      previousAllGroupedOutputRef.current = { surfaceProfile, rows: output };
-      return output;
+      previousAllGroupedOutputRef.current = { inputRows: rows, surfaceProfile, rows: output };
+      return { rows: output, prevRows: prevOut?.rows ?? null, isTailPatched: false };
     },
     [collapseCacheState, rows, surfaceProfile, tailGrowthInfo],
   );
+  const allGroupedRows = allGroupedStage.rows;
   // Same lookup-map shape as turnProofByRowKey / turnEndDurationByRowKey rather
   // than rescanning the summaries once per rendered row.
   const checkpointDiffTurnIds = useMemo(
@@ -7989,26 +7994,41 @@ function AgentChatMessageListMain({
     }
     return false;
   }, [events, activeTurnId]);
-  const doneTurnIdsCacheRef = useRef<Set<string> | null>(null);
+  const doneTurnIdsCacheRef = useRef<{
+    inputRows: readonly TranscriptGroupedEnvelope[];
+    ids: Set<string>;
+  } | null>(null);
   const doneTurnIds = useMemo(() => {
-    if (tailGrowthInfo.isTailOnly && doneTurnIdsCacheRef.current) {
-      return doneTurnIdsCacheRef.current;
+    const prev = doneTurnIdsCacheRef.current;
+    if (allGroupedStage.isTailPatched && prev && prev.inputRows === allGroupedStage.prevRows) {
+      doneTurnIdsCacheRef.current = { inputRows: allGroupedRows, ids: prev.ids };
+      return prev.ids;
     }
     const ids = new Set<string>();
     for (const row of allGroupedRows) {
       if (row.event.type === "done" && row.event.turnId) ids.add(row.event.turnId);
     }
-    doneTurnIdsCacheRef.current = ids;
+    doneTurnIdsCacheRef.current = { inputRows: allGroupedRows, ids };
     return ids;
-  }, [allGroupedRows, tailGrowthInfo.isTailOnly]);
+  }, [allGroupedRows, allGroupedStage]);
   // Turns that `/compact` opened and that did nothing else. The compaction
   // line is their whole story, so they get no working indicator and no
   // turn-end line of their own. A turn that also drew anything (text, tools,
   // an error) keeps both: its turn-end line carries that work.
-  const compactOnlyTurnIdsCacheRef = useRef<{ provider: string | null | undefined; ids: Set<string> } | null>(null);
+  const compactOnlyTurnIdsCacheRef = useRef<{
+    inputRows: readonly TranscriptGroupedEnvelope[];
+    provider: string | null | undefined;
+    ids: Set<string>;
+  } | null>(null);
   const compactOnlyTurnIds = useMemo(() => {
     const prev = compactOnlyTurnIdsCacheRef.current;
-    if (tailGrowthInfo.isTailOnly && prev && prev.provider === sessionProvider) {
+    if (
+      allGroupedStage.isTailPatched
+      && prev
+      && prev.inputRows === allGroupedStage.prevRows
+      && prev.provider === sessionProvider
+    ) {
+      compactOnlyTurnIdsCacheRef.current = { inputRows: allGroupedRows, provider: sessionProvider, ids: prev.ids };
       return prev.ids;
     }
     const ids = new Set<string>();
@@ -8016,7 +8036,7 @@ function AgentChatMessageListMain({
       if (row.event.type === "user_message" && row.event.turnId && isCompactCommandMessage(row.event, sessionProvider)) ids.add(row.event.turnId);
     }
     if (ids.size === 0) {
-      compactOnlyTurnIdsCacheRef.current = { provider: sessionProvider, ids };
+      compactOnlyTurnIdsCacheRef.current = { inputRows: allGroupedRows, provider: sessionProvider, ids };
       return ids;
     }
     for (const row of allGroupedRows) {
@@ -8025,22 +8045,33 @@ function AgentChatMessageListMain({
       const turnId = getGroupedTurnId(row);
       if (turnId && ids.has(turnId) && !transcriptEventDrawsNothing(row.event)) ids.delete(turnId);
     }
-    compactOnlyTurnIdsCacheRef.current = { provider: sessionProvider, ids };
+    compactOnlyTurnIdsCacheRef.current = { inputRows: allGroupedRows, provider: sessionProvider, ids };
     return ids;
-  }, [allGroupedRows, sessionProvider, tailGrowthInfo.isTailOnly]);
+  }, [allGroupedRows, allGroupedStage, sessionProvider]);
   // Row keys that were live when their turn ended. Consecutive background jobs
   // group only with jobs that share that fate, so the fold can hide the ones
   // that finished and keep the ones still running (`groupBackgroundJobRuns`).
-  const turnEndLiveRowKeysCacheRef = useRef<ReadonlySet<string> | null>(null);
+  const turnEndLiveRowKeysCacheRef = useRef<{
+    inputRows: readonly TranscriptRenderEnvelope[];
+    collapseCacheState: typeof collapseCacheState;
+    value: ReadonlySet<string>;
+  } | null>(null);
   const turnEndLiveRowKeys = useStableIdentity(
     useMemo(() => {
-      if (tailGrowthInfo.isTailOnly && turnEndLiveRowKeysCacheRef.current) {
-        return turnEndLiveRowKeysCacheRef.current;
+      const prev = turnEndLiveRowKeysCacheRef.current;
+      if (
+        tailGrowthInfo.isTailOnly
+        && prev
+        && prev.inputRows === tailGrowthInfo.prevRows
+        && prev.collapseCacheState === collapseCacheState
+      ) {
+        turnEndLiveRowKeysCacheRef.current = { inputRows: rows, collapseCacheState, value: prev.value };
+        return prev.value;
       }
       const next = collectTurnEndLiveRowKeys(readTurnEndSnapshots(collapseCacheState.cache.context));
-      turnEndLiveRowKeysCacheRef.current = next;
+      turnEndLiveRowKeysCacheRef.current = { inputRows: rows, collapseCacheState, value: next };
       return next;
-    }, [collapseCacheState, rows, tailGrowthInfo.isTailOnly]),
+    }, [collapseCacheState, rows, tailGrowthInfo]),
     sameSetContents,
   );
   // `work_log_group` rows no longer render anything in the timeline: tool
@@ -8055,31 +8086,52 @@ function AgentChatMessageListMain({
   const ctoSurface = surfaceProfile === "persistent_identity";
   // Match same-turn `trackWork(chatSessionId)` calls to the "Started a new task"
   // rows so they render as one element instead of a spawn row + separate chip.
-  const ctoTurnTrackedSpawnsCacheRef = useRef<{ ctoSurface: boolean; value: ReturnType<typeof deriveCtoTurnTrackedSpawns> | null } | null>(null);
+  const ctoTurnTrackedSpawnsCacheRef = useRef<{
+    inputRows: readonly TranscriptGroupedEnvelope[];
+    ctoSurface: boolean;
+    value: ReturnType<typeof deriveCtoTurnTrackedSpawns> | null;
+  } | null>(null);
   const ctoTurnTrackedSpawns = useMemo(() => {
     const prev = ctoTurnTrackedSpawnsCacheRef.current;
-    if (tailGrowthInfo.isTailOnly && prev && prev.ctoSurface === ctoSurface) {
+    if (
+      allGroupedStage.isTailPatched
+      && prev
+      && prev.inputRows === allGroupedStage.prevRows
+      && prev.ctoSurface === ctoSurface
+    ) {
+      ctoTurnTrackedSpawnsCacheRef.current = { inputRows: allGroupedRows, ctoSurface, value: prev.value };
       return prev.value;
     }
     const value = ctoSurface ? deriveCtoTurnTrackedSpawns(allGroupedRows) : null;
-    ctoTurnTrackedSpawnsCacheRef.current = { ctoSurface, value };
+    ctoTurnTrackedSpawnsCacheRef.current = { inputRows: allGroupedRows, ctoSurface, value };
     return value;
-  }, [allGroupedRows, ctoSurface, tailGrowthInfo.isTailOnly]);
-  const ctoStallNudgeOutcomesCacheRef = useRef<{ ctoSurface: boolean; value: ReturnType<typeof deriveCtoStallNudgeOutcomes> | null } | null>(null);
+  }, [allGroupedRows, allGroupedStage, ctoSurface]);
+  const ctoStallNudgeOutcomesCacheRef = useRef<{
+    inputRows: readonly TranscriptGroupedEnvelope[];
+    ctoSurface: boolean;
+    value: ReturnType<typeof deriveCtoStallNudgeOutcomes> | null;
+  } | null>(null);
   const ctoStallNudgeOutcomes = useMemo(() => {
     const prev = ctoStallNudgeOutcomesCacheRef.current;
-    if (tailGrowthInfo.isTailOnly && prev && prev.ctoSurface === ctoSurface) {
+    if (
+      allGroupedStage.isTailPatched
+      && prev
+      && prev.inputRows === allGroupedStage.prevRows
+      && prev.ctoSurface === ctoSurface
+    ) {
+      ctoStallNudgeOutcomesCacheRef.current = { inputRows: allGroupedRows, ctoSurface, value: prev.value };
       return prev.value;
     }
     const value = ctoSurface ? deriveCtoStallNudgeOutcomes(allGroupedRows) : null;
-    ctoStallNudgeOutcomesCacheRef.current = { ctoSurface, value };
+    ctoStallNudgeOutcomesCacheRef.current = { inputRows: allGroupedRows, ctoSurface, value };
     return value;
-  }, [allGroupedRows, ctoSurface, tailGrowthInfo.isTailOnly]);
+  }, [allGroupedRows, allGroupedStage, ctoSurface]);
   // A scout's started chat (`BotChildChatPage`) is a scout transcript too.
   const scoutTranscriptAround = useContext(ChipPrOpensInProjectContext);
   // Scouts' answers to this thread's asks and the way back, for handoff rows.
   const scoutHandoffContext = useScoutHandoffThread(events, sessionId ?? null, laneId ?? null, threadTitle ?? null);
   const scheduledWorkCacheRef = useRef<{
+    inputRows: readonly TranscriptGroupedEnvelope[];
     ctoSurface: boolean;
     ctoTurnTrackedSpawns: typeof ctoTurnTrackedSpawns;
     doneTurnIds: Set<string>;
@@ -8088,9 +8140,10 @@ function AgentChatMessageListMain({
   const scheduledWorkAtTurnEnd = useMemo(() => {
     const prev = scheduledWorkCacheRef.current;
     if (
-      tailGrowthInfo.isTailOnly
+      allGroupedStage.isTailPatched
       && tailGrowthInfo.nextTail
       && prev
+      && prev.inputRows === allGroupedStage.prevRows
       && prev.ctoSurface === ctoSurface
       && prev.ctoTurnTrackedSpawns === ctoTurnTrackedSpawns
       && prev.doneTurnIds === doneTurnIds
@@ -8098,8 +8151,8 @@ function AgentChatMessageListMain({
       const patchedRows = patchTailRow(prev.value.rows, tailGrowthInfo.nextTail);
       if (patchedRows) {
         const nextValue = { rows: patchedRows, byTurnEndKey: prev.value.byTurnEndKey };
-        scheduledWorkCacheRef.current = { ctoSurface, ctoTurnTrackedSpawns, doneTurnIds, value: nextValue };
-        return nextValue;
+        scheduledWorkCacheRef.current = { inputRows: allGroupedRows, ctoSurface, ctoTurnTrackedSpawns, doneTurnIds, value: nextValue };
+        return { ...nextValue, prevRows: prev.value.rows, isTailPatched: true };
       }
     }
     const value = moveScheduledWorkToTurnEnds(foldScheduledWorkRows(allGroupedRows.filter((row) => {
@@ -8120,48 +8173,59 @@ function AgentChatMessageListMain({
       ) return false;
       return true;
     })));
-    scheduledWorkCacheRef.current = { ctoSurface, ctoTurnTrackedSpawns, doneTurnIds, value };
-    return value;
-  }, [allGroupedRows, ctoSurface, ctoTurnTrackedSpawns, doneTurnIds, tailGrowthInfo]);
+    scheduledWorkCacheRef.current = { inputRows: allGroupedRows, ctoSurface, ctoTurnTrackedSpawns, doneTurnIds, value };
+    return { ...value, prevRows: prev?.value.rows ?? null, isTailPatched: false };
+  }, [allGroupedRows, allGroupedStage, ctoSurface, ctoTurnTrackedSpawns, doneTurnIds, tailGrowthInfo]);
   const scheduledWorkByTurnEndKey = scheduledWorkAtTurnEnd.byTurnEndKey;
-  const previousPresentedRowsRef = useRef<readonly TranscriptGroupedEnvelope[]>([]);
-  const previousPresentedTurnEndLiveRef = useRef<ReadonlySet<string> | null>(null);
-  const presentedRows = useMemo(
+  const previousPresentedStageRef = useRef<{
+    inputRows: readonly TranscriptGroupedEnvelope[];
+    turnEndLiveRowKeys: ReadonlySet<string>;
+    rows: readonly TranscriptGroupedEnvelope[];
+  } | null>(null);
+  const presentedStage = useMemo(
     // Consecutive same-kind subagent cards then join one side-by-side grid row
     // keyed by its first card (`groupSubagentCardGrids`). That runs here, on
     // the drawn rows and before the turn fold, so hidden rows never split a
     // run and the fold sees one kept row per grid. Consecutive background job
     // lines join one compact row the same way (`groupBackgroundJobRuns`).
     () => {
-      const previous = previousPresentedRowsRef.current;
+      const prev = previousPresentedStageRef.current;
+      const previous = prev?.rows ?? [];
       if (
-        tailGrowthInfo.isTailOnly
+        scheduledWorkAtTurnEnd.isTailPatched
         && tailGrowthInfo.nextTail
-        && previousPresentedTurnEndLiveRef.current === turnEndLiveRowKeys
+        && prev
+        && prev.inputRows === scheduledWorkAtTurnEnd.prevRows
+        && prev.turnEndLiveRowKeys === turnEndLiveRowKeys
       ) {
         const patched = patchTailRow(previous, tailGrowthInfo.nextTail);
         if (patched) {
-          previousPresentedRowsRef.current = patched;
-          return patched;
+          previousPresentedStageRef.current = { inputRows: scheduledWorkAtTurnEnd.rows, turnEndLiveRowKeys, rows: patched };
+          return { rows: patched, prevRows: previous, isTailPatched: true };
         }
       }
       const next = groupBackgroundJobRuns(groupSubagentCardGrids(mergeAdjacentActivityBundleRows(
         scheduledWorkAtTurnEnd.rows,
       ), previous), turnEndLiveRowKeys, previous);
-      previousPresentedRowsRef.current = next;
-      previousPresentedTurnEndLiveRef.current = turnEndLiveRowKeys;
-      return next;
+      previousPresentedStageRef.current = { inputRows: scheduledWorkAtTurnEnd.rows, turnEndLiveRowKeys, rows: next };
+      return { rows: next, prevRows: prev?.rows ?? null, isTailPatched: false };
     },
     [scheduledWorkAtTurnEnd, tailGrowthInfo, turnEndLiveRowKeys],
   );
+  const presentedRows = presentedStage.rows;
   // Which scene rows the reader has answered: the message of theirs that
   // follows the row. Walked from the end so a row after the last user message
   // costs nothing, and equal contents keep one identity, so a streaming delta
   // never re-renders a scene.
-  const sceneAnswersCacheRef = useRef<Map<string, string> | null>(null);
+  const sceneAnswersCacheRef = useRef<{
+    inputRows: readonly TranscriptGroupedEnvelope[];
+    value: Map<string, string>;
+  } | null>(null);
   const sceneAnswers = useStableIdentity(useMemo(() => {
-    if (tailGrowthInfo.isTailOnly && sceneAnswersCacheRef.current) {
-      return sceneAnswersCacheRef.current;
+    const prev = sceneAnswersCacheRef.current;
+    if (presentedStage.isTailPatched && prev && prev.inputRows === presentedStage.prevRows) {
+      sceneAnswersCacheRef.current = { inputRows: presentedRows, value: prev.value };
+      return prev.value;
     }
     const answers = new Map<string, string>();
     let nextUserText: string | null = null;
@@ -8178,39 +8242,51 @@ function AgentChatMessageListMain({
         answers.set(row.sceneScopeKey, nextUserText);
       }
     }
-    sceneAnswersCacheRef.current = answers;
+    sceneAnswersCacheRef.current = { inputRows: presentedRows, value: answers };
     return answers;
-  }, [presentedRows, tailGrowthInfo.isTailOnly]), sameMapContents);
+  }, [presentedRows, presentedStage]), sameMapContents);
   // A card drawn inside a grid row answers to that row: jumps, highlights, and
   // event anchors that name the card land on its grid.
-  const subagentGridCacheRef = useRef<Map<string, string> | null>(null);
+  const subagentGridCacheRef = useRef<{
+    inputRows: readonly TranscriptGroupedEnvelope[];
+    value: Map<string, string>;
+  } | null>(null);
   const subagentGridKeyByMemberKey = useMemo(() => {
-    if (tailGrowthInfo.isTailOnly && subagentGridCacheRef.current) {
-      return subagentGridCacheRef.current;
+    const prev = subagentGridCacheRef.current;
+    if (presentedStage.isTailPatched && prev && prev.inputRows === presentedStage.prevRows) {
+      subagentGridCacheRef.current = { inputRows: presentedRows, value: prev.value };
+      return prev.value;
     }
     const next = subagentCardGridKeyByMemberKey(presentedRows);
-    subagentGridCacheRef.current = next;
+    subagentGridCacheRef.current = { inputRows: presentedRows, value: next };
     return next;
-  }, [presentedRows, tailGrowthInfo.isTailOnly]);
+  }, [presentedRows, presentedStage]);
   const subagentGridKeyByMemberKeyRef = useRef(subagentGridKeyByMemberKey);
   subagentGridKeyByMemberKeyRef.current = subagentGridKeyByMemberKey;
   // Likewise a job line drawn inside a background-job group row.
   const backgroundJobGroupKeyByMemberKeyRef = useRef<Map<string, string>>(new Map());
-  const backgroundJobGroupCacheRef = useRef<Map<string, string> | null>(null);
+  const backgroundJobGroupCacheRef = useRef<{
+    inputRows: readonly TranscriptGroupedEnvelope[];
+    value: Map<string, string>;
+  } | null>(null);
   backgroundJobGroupKeyByMemberKeyRef.current = useMemo(() => {
-    if (tailGrowthInfo.isTailOnly && backgroundJobGroupCacheRef.current) {
-      return backgroundJobGroupCacheRef.current;
+    const prev = backgroundJobGroupCacheRef.current;
+    if (presentedStage.isTailPatched && prev && prev.inputRows === presentedStage.prevRows) {
+      backgroundJobGroupCacheRef.current = { inputRows: presentedRows, value: prev.value };
+      return prev.value;
     }
     const next = deriveBackgroundJobGroupKeyByMemberKey(presentedRows);
-    backgroundJobGroupCacheRef.current = next;
+    backgroundJobGroupCacheRef.current = { inputRows: presentedRows, value: next };
     return next;
-  }, [presentedRows, tailGrowthInfo.isTailOnly]);
+  }, [presentedRows, presentedStage]);
   // ── Turn fold ──
   // A finished turn's intermediate work folds into one `Worked for …` row
   // (rules: shared/chatTurnFold.ts). Derived in one O(n) pass per rows
   // identity; the keep-visible decisions read the turn-end snapshots the
   // collapse pass recorded when each `done` arrived, so they never move later.
   const turnFoldsCacheRef = useRef<{
+    inputRows: readonly TranscriptGroupedEnvelope[];
+    collapseCacheState: typeof collapseCacheState;
     ctoSurface: boolean;
     ctoTurnTrackedSpawns: typeof ctoTurnTrackedSpawns;
     value: ReturnType<typeof deriveChatTranscriptTurnFolds>;
@@ -8219,11 +8295,14 @@ function AgentChatMessageListMain({
     useMemo(() => {
       const prev = turnFoldsCacheRef.current;
       if (
-        tailGrowthInfo.isTailOnly
+        presentedStage.isTailPatched
         && prev
+        && prev.inputRows === presentedStage.prevRows
+        && prev.collapseCacheState === collapseCacheState
         && prev.ctoSurface === ctoSurface
         && prev.ctoTurnTrackedSpawns === ctoTurnTrackedSpawns
       ) {
+        turnFoldsCacheRef.current = { inputRows: presentedRows, collapseCacheState, ctoSurface, ctoTurnTrackedSpawns, value: prev.value };
         return prev.value;
       }
       const value = deriveChatTranscriptTurnFolds(
@@ -8235,9 +8314,9 @@ function AgentChatMessageListMain({
         (row) => (row.event.type === "work_log_group" && hasScoutAskEntries(row.event.entries))
           || (ctoSurface && keepCtoChipRowsVisible(row, ctoTurnTrackedSpawns?.suppressedSessionIdsByRowKey)),
       );
-      turnFoldsCacheRef.current = { ctoSurface, ctoTurnTrackedSpawns, value };
+      turnFoldsCacheRef.current = { inputRows: presentedRows, collapseCacheState, ctoSurface, ctoTurnTrackedSpawns, value };
       return value;
-    }, [collapseCacheState, ctoSurface, ctoTurnTrackedSpawns, presentedRows, tailGrowthInfo.isTailOnly]),
+    }, [collapseCacheState, ctoSurface, ctoTurnTrackedSpawns, presentedRows, presentedStage]),
     sameTurnFolds,
   );
   // Copy turn follows the readable transcript: prose hidden inside a closed
@@ -8245,6 +8324,7 @@ function AgentChatMessageListMain({
   // that the reader reveals by opening the fold.
   const previousAssistantTurnCopyRef = useRef<Map<string, AssistantTurnCopyInfo>>(new Map());
   const assistantTurnCopyStateRef = useRef<{
+    inputRows: readonly TranscriptRenderEnvelope[];
     compactOnlyTurnIds: Set<string>;
     turnFolds: typeof turnFolds;
     hiddenTextRowKeys: Set<string>;
@@ -8261,6 +8341,7 @@ function AgentChatMessageListMain({
       && tailGrowthInfo.prevTail
       && tailGrowthInfo.nextTail
       && prevState
+      && prevState.inputRows === tailGrowthInfo.prevRows
       && prevState.compactOnlyTurnIds === compactOnlyTurnIds
       && prevState.turnFolds === turnFolds
     ) {
@@ -8271,6 +8352,7 @@ function AgentChatMessageListMain({
       if (prevTailEvent.type === "text" && nextTailEvent.type === "text") {
         const turnId = nextTailEvent.turnId ?? null;
         if (!turnId || prevState.hiddenTextRowKeys.has(nextTail.key)) {
+          assistantTurnCopyStateRef.current = { ...prevState, inputRows: rows };
           return prevState.result;
         }
         const existing = prevState.result.assistantTurnCopyByTurnId.get(turnId);
@@ -8293,7 +8375,7 @@ function AgentChatMessageListMain({
             interimTextRowKeys: prevState.result.interimTextRowKeys,
             turnEndTextRowKeys: prevState.result.turnEndTextRowKeys,
           };
-          assistantTurnCopyStateRef.current = { ...prevState, result: nextResult };
+          assistantTurnCopyStateRef.current = { ...prevState, inputRows: rows, result: nextResult };
           return nextResult;
         }
       }
@@ -8332,22 +8414,27 @@ function AgentChatMessageListMain({
       else if (last && turnId && endedTurnIds.has(turnId)) turnEnd.add(row.key);
     }
     const result = { assistantTurnCopyByTurnId: byTurnId, interimTextRowKeys: interim, turnEndTextRowKeys: turnEnd };
-    assistantTurnCopyStateRef.current = { compactOnlyTurnIds, turnFolds, hiddenTextRowKeys, result };
+    assistantTurnCopyStateRef.current = { inputRows: rows, compactOnlyTurnIds, turnFolds, hiddenTextRowKeys, result };
     return result;
   }, [compactOnlyTurnIds, rows, tailGrowthInfo, turnFolds]);
   // Unfolded row keys: the logical order jumps, the fork divider, the "N new"
   // count, and the measured-height cache work in. Stable across pure content
   // deltas, like `groupedRowKeys` below.
-  const presentedRowKeysCacheRef = useRef<string[] | null>(null);
+  const presentedRowKeysCacheRef = useRef<{
+    inputRows: readonly TranscriptGroupedEnvelope[];
+    value: string[];
+  } | null>(null);
   const presentedRowKeys = useStableIdentity(
     useMemo(() => {
-      if (tailGrowthInfo.isTailOnly && presentedRowKeysCacheRef.current) {
-        return presentedRowKeysCacheRef.current;
+      const prev = presentedRowKeysCacheRef.current;
+      if (presentedStage.isTailPatched && prev && prev.inputRows === presentedStage.prevRows) {
+        presentedRowKeysCacheRef.current = { inputRows: presentedRows, value: prev.value };
+        return prev.value;
       }
       const next = presentedRows.map((row) => row.key);
-      presentedRowKeysCacheRef.current = next;
+      presentedRowKeysCacheRef.current = { inputRows: presentedRows, value: next };
       return next;
-    }, [presentedRows, tailGrowthInfo.isTailOnly]),
+    }, [presentedRows, presentedStage]),
     sameKeyList,
   );
   const {
@@ -8505,10 +8592,15 @@ function AgentChatMessageListMain({
 
   // Proof a "Filed proof" row already shows under its line. While the turn
   // runs, the inline "N proof filed" line skips it; the turn-end count keeps it.
-  const actionShownProofIdsCacheRef = useRef<ReadonlySet<string> | null>(null);
+  const actionShownProofIdsCacheRef = useRef<{
+    inputRows: readonly TranscriptGroupedEnvelope[];
+    value: ReadonlySet<string>;
+  } | null>(null);
   const actionShownProofIds = useMemo(() => {
-    if (tailGrowthInfo.isTailOnly && actionShownProofIdsCacheRef.current) {
-      return actionShownProofIdsCacheRef.current;
+    const prev = actionShownProofIdsCacheRef.current;
+    if (allGroupedStage.isTailPatched && prev && prev.inputRows === allGroupedStage.prevRows) {
+      actionShownProofIdsCacheRef.current = { inputRows: allGroupedRows, value: prev.value };
+      return prev.value;
     }
     let ids: Set<string> | null = null;
     for (const env of allGroupedRows) {
@@ -8518,9 +8610,9 @@ function AgentChatMessageListMain({
       }
     }
     const result = ids ?? EMPTY_PROOF_IDS;
-    actionShownProofIdsCacheRef.current = result;
+    actionShownProofIdsCacheRef.current = { inputRows: allGroupedRows, value: result };
     return result;
-  }, [allGroupedRows, tailGrowthInfo.isTailOnly]);
+  }, [allGroupedRows, allGroupedStage]);
 
   /**
    * Proof captured during each turn, keyed by the turn's `done` row, for its
@@ -8530,6 +8622,8 @@ function AgentChatMessageListMain({
    * artifacts carry `createdAt`, not turnId.
    */
   const turnProofTimelineCacheRef = useRef<{
+    allGroupedRows: readonly TranscriptGroupedEnvelope[];
+    presentedRows: readonly TranscriptGroupedEnvelope[];
     hasOlderHistory: boolean | undefined;
     proofArtifacts: typeof proofArtifacts;
     answerCitedProofIds: ReadonlySet<string>;
@@ -8543,21 +8637,33 @@ function AgentChatMessageListMain({
   const turnProofTimeline = useMemo(() => {
     const prev = turnProofTimelineCacheRef.current;
     if (
-      tailGrowthInfo.isTailOnly
+      allGroupedStage.isTailPatched
+      && presentedStage.isTailPatched
       && prev
+      && prev.allGroupedRows === allGroupedStage.prevRows
+      && prev.presentedRows === presentedStage.prevRows
       && prev.hasOlderHistory === hasOlderHistory
       && prev.proofArtifacts === proofArtifacts
       && (proofArtifacts.length === 0 || tailGrowthInfo.prevTail?.timestamp === tailGrowthInfo.nextTail?.timestamp)
       && prev.answerCitedProofIds === answerCitedProofIds
       && prev.actionShownProofIds === actionShownProofIds
     ) {
+      turnProofTimelineCacheRef.current = {
+        allGroupedRows,
+        presentedRows,
+        hasOlderHistory,
+        proofArtifacts,
+        answerCitedProofIds,
+        actionShownProofIds,
+        value: prev.value,
+      };
       return prev.value;
     }
     const byDoneRowKey = new Map<string, ComputerUseArtifactView[]>();
     const inlineByRowKey = new Map<string, ComputerUseArtifactView[]>();
     if (!proofArtifacts.length) {
       const value = { byDoneRowKey, inlineByRowKey, unanchored: EMPTY_PROOF_ARTIFACTS };
-      turnProofTimelineCacheRef.current = { hasOlderHistory, proofArtifacts, answerCitedProofIds, actionShownProofIds, value };
+      turnProofTimelineCacheRef.current = { allGroupedRows, presentedRows, hasOlderHistory, proofArtifacts, answerCitedProofIds, actionShownProofIds, value };
       return value;
     }
     const stamped = proofArtifacts
@@ -8567,7 +8673,7 @@ function AgentChatMessageListMain({
       .sort((left, right) => left.at - right.at);
     if (!stamped.length) {
       const value = { byDoneRowKey, inlineByRowKey, unanchored: EMPTY_PROOF_ARTIFACTS };
-      turnProofTimelineCacheRef.current = { hasOlderHistory, proofArtifacts, answerCitedProofIds, actionShownProofIds, value };
+      turnProofTimelineCacheRef.current = { allGroupedRows, presentedRows, hasOlderHistory, proofArtifacts, answerCitedProofIds, actionShownProofIds, value };
       return value;
     }
     const loadedTranscriptStart = allGroupedRows.reduce((earliest, env) => {
@@ -8582,7 +8688,7 @@ function AgentChatMessageListMain({
         // boundary. Do not pull unknown historic proof into the visible tail.
         unanchored: hasOlderHistory ? EMPTY_PROOF_ARTIFACTS : stamped.map((entry) => entry.artifact),
       };
-      turnProofTimelineCacheRef.current = { hasOlderHistory, proofArtifacts, answerCitedProofIds, actionShownProofIds, value };
+      turnProofTimelineCacheRef.current = { allGroupedRows, presentedRows, hasOlderHistory, proofArtifacts, answerCitedProofIds, actionShownProofIds, value };
       return value;
     }
     const visibleStamped = stamped.filter((entry) => entry.at >= loadedTranscriptStart);
@@ -8639,9 +8745,9 @@ function AgentChatMessageListMain({
       inlineByRowKey,
       unanchored,
     };
-    turnProofTimelineCacheRef.current = { hasOlderHistory, proofArtifacts, answerCitedProofIds, actionShownProofIds, value };
+    turnProofTimelineCacheRef.current = { allGroupedRows, presentedRows, hasOlderHistory, proofArtifacts, answerCitedProofIds, actionShownProofIds, value };
     return value;
-  }, [allGroupedRows, presentedRows, hasOlderHistory, proofArtifacts, answerCitedProofIds, actionShownProofIds, tailGrowthInfo]);
+  }, [allGroupedRows, allGroupedStage, presentedRows, presentedStage, hasOlderHistory, proofArtifacts, answerCitedProofIds, actionShownProofIds, tailGrowthInfo]);
   const turnProofByRowKey = turnProofTimeline.byDoneRowKey;
   // Sources the agent used per turn: the turn-end chip and the fold count.
   // A turn's list keeps its identity while its sources are unchanged, so a
@@ -8666,6 +8772,8 @@ function AgentChatMessageListMain({
   // until revealed, and a merged Thought member answers to its merged row.
   const previousDrawnSubagentGridRowsRef = useRef<readonly TranscriptGroupedEnvelope[]>([]);
   const groupedRowsDepsRef = useRef<{
+    presentedRows: readonly TranscriptGroupedEnvelope[];
+    outputRows: readonly TranscriptGroupedEnvelope[];
     activeTurnId: string | null;
     checkpointDiffTurnIds: Set<string>;
     ctoSurface: boolean;
@@ -8686,12 +8794,13 @@ function AgentChatMessageListMain({
     wakeTurnFoldIdByTurnEndKey: typeof wakeTurnFoldIdByTurnEndKey;
     wakeTurnIds: typeof wakeTurnIds;
   } | null>(null);
-  const groupedRows = useMemo(() => {
+  const groupedStage = useMemo(() => {
     const prevDeps = groupedRowsDepsRef.current;
     if (
-      tailGrowthInfo.isTailOnly
+      presentedStage.isTailPatched
       && tailGrowthInfo.nextTail
       && prevDeps
+      && prevDeps.presentedRows === presentedStage.prevRows
       && prevDeps.activeTurnId === activeTurnId
       && prevDeps.checkpointDiffTurnIds === checkpointDiffTurnIds
       && prevDeps.ctoSurface === ctoSurface
@@ -8713,10 +8822,11 @@ function AgentChatMessageListMain({
       && prevDeps.wakeTurnFoldIdByTurnEndKey === wakeTurnFoldIdByTurnEndKey
       && prevDeps.wakeTurnIds === wakeTurnIds
     ) {
-      const patched = patchTailRow(previousDrawnSubagentGridRowsRef.current, tailGrowthInfo.nextTail);
+      const patched = patchTailRow(prevDeps.outputRows, tailGrowthInfo.nextTail);
       if (patched) {
         previousDrawnSubagentGridRowsRef.current = patched;
-        return patched;
+        groupedRowsDepsRef.current = { ...prevDeps, presentedRows, outputRows: patched };
+        return { rows: patched, prevRows: prevDeps.outputRows, isTailPatched: true };
       }
     }
     const turnFolded = applyChatTranscriptTurnFolds(
@@ -8784,6 +8894,8 @@ function AgentChatMessageListMain({
     const regrouped = groupSubagentCardGrids(filtered, previousDrawnSubagentGridRowsRef.current);
     previousDrawnSubagentGridRowsRef.current = regrouped;
     groupedRowsDepsRef.current = {
+      presentedRows,
+      outputRows: regrouped,
       activeTurnId,
       checkpointDiffTurnIds,
       ctoSurface,
@@ -8804,18 +8916,26 @@ function AgentChatMessageListMain({
       wakeTurnFoldIdByTurnEndKey,
       wakeTurnIds,
     };
-    return regrouped;
-  }, [activeTurnId, checkpointDiffTurnIds, ctoSurface, foldedTurnEndKeys, openTurnFolds, presentedRows, rowDrawContext, scheduledWorkByTurnEndKey, sessionEnded, transcriptToolActivity, turnProofByRowKey, turnProofTimeline, turnSourcesByTurnId, showStreamingIndicator, tailGrowthInfo, turnFolds, unreadSince, wakeChainByAnchorKey, wakeChains, wakeTurnFoldIdByTurnEndKey, wakeTurnIds]);
+    return { rows: regrouped, prevRows: prevDeps?.outputRows ?? null, isTailPatched: false };
+  }, [activeTurnId, checkpointDiffTurnIds, ctoSurface, foldedTurnEndKeys, openTurnFolds, presentedRows, presentedStage, rowDrawContext, scheduledWorkByTurnEndKey, sessionEnded, transcriptToolActivity, turnProofByRowKey, turnProofTimeline, turnSourcesByTurnId, showStreamingIndicator, tailGrowthInfo, turnFolds, unreadSince, wakeChainByAnchorKey, wakeChains, wakeTurnFoldIdByTurnEndKey, wakeTurnIds]);
+  const groupedRows = groupedStage.rows;
   // Merge pre-fold member mappings (covers cards inside closed folds so jumps
   // can still reveal their fold) with post-fold mappings (covers grids merged
   // after folds/filters).
   const effectiveSubagentGridCacheRef = useRef<{
+    inputRows: readonly TranscriptGroupedEnvelope[];
     pre: Map<string, string>;
     value: Map<string, string>;
   } | null>(null);
   const effectiveSubagentGridKeyByMemberKey = useMemo(() => {
     const prev = effectiveSubagentGridCacheRef.current;
-    if (tailGrowthInfo.isTailOnly && prev && prev.pre === subagentGridKeyByMemberKey) {
+    if (
+      groupedStage.isTailPatched
+      && prev
+      && prev.inputRows === groupedStage.prevRows
+      && prev.pre === subagentGridKeyByMemberKey
+    ) {
+      effectiveSubagentGridCacheRef.current = { inputRows: groupedRows, pre: subagentGridKeyByMemberKey, value: prev.value };
       return prev.value;
     }
     const drawn = subagentCardGridKeyByMemberKey(groupedRows);
@@ -8827,24 +8947,29 @@ function AgentChatMessageListMain({
       for (const [memberKey, gridKey] of drawn) merged.set(memberKey, gridKey);
       value = merged;
     }
-    effectiveSubagentGridCacheRef.current = { pre: subagentGridKeyByMemberKey, value };
+    effectiveSubagentGridCacheRef.current = { inputRows: groupedRows, pre: subagentGridKeyByMemberKey, value };
     return value;
-  }, [groupedRows, subagentGridKeyByMemberKey, tailGrowthInfo.isTailOnly]);
+  }, [groupedRows, groupedStage, subagentGridKeyByMemberKey]);
   subagentGridKeyByMemberKeyRef.current = effectiveSubagentGridKeyByMemberKey;
   // A Thought row merged into the row before it answers to that row: jumps,
   // highlights, event anchors, inline proof, and scroll-memory anchors that
   // name it land on the merged row.
   const thoughtRunKeyByMemberKeyRef = useRef<Map<string, string>>(new Map());
-  const thoughtRunCacheRef = useRef<Map<string, string> | null>(null);
+  const thoughtRunCacheRef = useRef<{
+    inputRows: readonly TranscriptGroupedEnvelope[];
+    value: Map<string, string>;
+  } | null>(null);
   const thoughtRunKeyByMember = useStableIdentity(
     useMemo(() => {
-      if (tailGrowthInfo.isTailOnly && thoughtRunCacheRef.current) {
-        return thoughtRunCacheRef.current;
+      const prev = thoughtRunCacheRef.current;
+      if (groupedStage.isTailPatched && prev && prev.inputRows === groupedStage.prevRows) {
+        thoughtRunCacheRef.current = { inputRows: groupedRows, value: prev.value };
+        return prev.value;
       }
       const next = thoughtRunKeyByMemberKey(groupedRows);
-      thoughtRunCacheRef.current = next;
+      thoughtRunCacheRef.current = { inputRows: groupedRows, value: next };
       return next;
-    }, [groupedRows, tailGrowthInfo.isTailOnly]),
+    }, [groupedRows, groupedStage]),
     sameMapContents,
   );
   thoughtRunKeyByMemberKeyRef.current = thoughtRunKeyByMember;
@@ -9222,18 +9347,25 @@ function AgentChatMessageListMain({
   // Per-turn worked-for duration, keyed by grouped-row index, derived from the
   // universal `done` event (runtime-agnostic — no reliance on turnId).
   const turnEndDurationCacheRef = useRef<{
+    inputRows: readonly TranscriptGroupedEnvelope[];
     turnStartedAtMs: ReadonlyMap<string, number>;
     value: ReturnType<typeof deriveTurnEndDurations>;
   } | null>(null);
   const turnEndDurationByRowKey = useMemo(() => {
     const prev = turnEndDurationCacheRef.current;
-    if (tailGrowthInfo.isTailOnly && prev && prev.turnStartedAtMs === turnStartedAtMs) {
+    if (
+      allGroupedStage.isTailPatched
+      && prev
+      && prev.inputRows === allGroupedStage.prevRows
+      && prev.turnStartedAtMs === turnStartedAtMs
+    ) {
+      turnEndDurationCacheRef.current = { inputRows: allGroupedRows, turnStartedAtMs, value: prev.value };
       return prev.value;
     }
     const value = deriveTurnEndDurations(allGroupedRows, turnStartedAtMs);
-    turnEndDurationCacheRef.current = { turnStartedAtMs, value };
+    turnEndDurationCacheRef.current = { inputRows: allGroupedRows, turnStartedAtMs, value };
     return value;
-  }, [allGroupedRows, tailGrowthInfo.isTailOnly, turnStartedAtMs]);
+  }, [allGroupedRows, allGroupedStage, turnStartedAtMs]);
 
   // Proof stays visible when its row folds: it draws on the fold row.
   // Likewise proof anchored on a Thought row that merged into the one before it

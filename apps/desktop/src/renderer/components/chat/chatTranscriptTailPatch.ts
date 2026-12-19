@@ -6,10 +6,10 @@ import type {
   ChatTranscriptRenderEnvelope,
 } from "./chatTranscriptRows";
 
-const SCENE_FENCE_PROBE = new RegExp(`\`\`\`${SCENE_FENCE_LANGUAGE}\\b`);
+const SCENE_FENCE_PROBE = new RegExp(`^ {0,3}(?:\`{3,}|~{3,})\\s*${SCENE_FENCE_LANGUAGE}\\b`, "im");
 
 function hasSceneFenceText(text: string): boolean {
-  return text.includes("```") && SCENE_FENCE_PROBE.test(text);
+  return (text.includes("```") || text.includes("~~~")) && SCENE_FENCE_PROBE.test(text);
 }
 
 /**

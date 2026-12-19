@@ -147,7 +147,7 @@ function HeaderActivitySheet({
   signedOutEmpty: boolean;
   degraded: boolean;
   now: number;
-  onClose: () => void;
+  onClose: (options?: { restoreFocus?: boolean }) => void;
   onOpenPane: () => void;
 }) {
   const syncStatus = useActivityStore((state) => state.syncStatus);
@@ -195,7 +195,7 @@ function HeaderActivitySheet({
     }
     // Only a destination that actually resolved earns the item leaving unseen.
     await acknowledgeActivityItem(item.id, "seen").catch(() => {});
-    onClose();
+    onClose({ restoreFocus: false });
   }, [onClose]);
 
   const dismissItem = useCallback((item: AttentionItem) => {
@@ -288,7 +288,7 @@ function HeaderActivitySheet({
         WebkitAppRegion: "no-drag",
       } as React.CSSProperties}
       surfaceClassName="activity-hdr-panel"
-      onClose={onClose}
+      onClose={() => onClose()}
       onKeyDown={onPanelKeyDown}
     >
       <header className="activity-hdr-panel-head">
@@ -325,7 +325,7 @@ function HeaderActivitySheet({
         <button
           type="button"
           className="activity-hdr-icon-button"
-          onClick={onClose}
+          onClick={() => onClose()}
           title="Close"
           aria-label="Close Activity"
         >
@@ -431,9 +431,11 @@ export function HeaderActivityControl({
     [itemsById, now],
   );
 
-  const close = useCallback(() => {
+  const close = useCallback((options?: { restoreFocus?: boolean }) => {
     setOpen(false);
-    triggerRef.current?.focus();
+    if (options?.restoreFocus !== false) {
+      triggerRef.current?.focus();
+    }
   }, []);
 
   const openPopover = useCallback(() => {

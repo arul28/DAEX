@@ -39,7 +39,31 @@ function ensureWebContentsCleanup(sender: WebContents, webContentsId: number): v
   if (cleanupRegistered.has(webContentsId)) return;
   if (typeof sender.once !== "function") return;
   cleanupRegistered.add(webContentsId);
+
+  // A reloaded, navigated, or crashed renderer starts with a fresh dormant
+  // preload; clear this document's filter immediately so Main fails open until
+  // the new document registers its own subscriptions.
+  const forgetDocument = (): void => {
+    subscriptionsByWebContentsId.delete(webContentsId);
+  };
+  const onDidStartNavigation = (
+    _event: Electron.Event,
+    _url: string,
+    isInPlace: boolean,
+    isMainFrame: boolean,
+  ): void => {
+    if (isMainFrame && !isInPlace) forgetDocument();
+  };
+  const hasOn = typeof sender.on === "function";
+  if (hasOn) {
+    sender.on("did-start-navigation", onDidStartNavigation);
+    sender.on("render-process-gone", forgetDocument);
+  }
   sender.once("destroyed", () => {
+    if (hasOn && typeof sender.removeListener === "function") {
+      sender.removeListener("did-start-navigation", onDidStartNavigation);
+      sender.removeListener("render-process-gone", forgetDocument);
+    }
     cleanupRegistered.delete(webContentsId);
     subscriptionsByWebContentsId.delete(webContentsId);
   });

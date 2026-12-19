@@ -442,6 +442,7 @@ describe("deriveChatSources", () => {
       { delta: env({ type: "user_message", turnId: "t3", text: "answer-1" }, 15), expectTailOnly: false },
       { delta: env({ type: "text", turnId: "t3", text: "Starting t3" }, 16), expectTailOnly: false },
       { delta: env({ type: "text", turnId: "t3", text: " streaming delta" }, 17), expectTailOnly: true },
+      { delta: env({ type: "text", turnId: "t3", text: "\n~~~ SCENE\n{}\n~~~" }, 18), expectTailOnly: false },
     ];
 
     for (const step of steps) {

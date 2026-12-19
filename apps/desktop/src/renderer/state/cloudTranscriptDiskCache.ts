@@ -853,6 +853,10 @@ export function updateCloudTranscriptDiskCacheModel(
   if (!existing) return;
   const merged = normalizeModel({ ...existing.model, ...model });
   if (!merged) return;
+  const pendingStreaming = pendingStreamingWrites.get(sessionId);
+  if (pendingStreaming) {
+    pendingStreamingWrites.set(sessionId, { ...pendingStreaming, model: merged });
+  }
   const updated: CloudTranscriptDiskCacheEntry = {
     ...existing,
     model: merged,
