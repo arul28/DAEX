@@ -1143,4 +1143,143 @@ describe("bootShim", () => {
     expect(modExports.cjsClient).toBe("cjs-client");
     expect(await modExports.loadDynamic()).toBe("cjs-client");
   });
+
+  it("resolves transitive CJS require and ESM import across sibling locked roots while refusing planted ancestor deps", async () => {
+    const root = makeTempDir("ade-boot-transitive-");
+    const resources = path.join(root, "Resources");
+    const unpackedNodeModules = path.join(resources, "app.asar.unpacked", "node_modules");
+    const asarNodeModules = path.join(resources, "app.asar", "node_modules");
+    const layersRootDir = path.join(root, "home", ".daex", "layers");
+    const writeFile = (file: string, text: string) => {
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.writeFileSync(file, text);
+    };
+
+    // Transitive deps live ONLY in `app.asar/node_modules` (like `content-type`).
+    writeFile(
+      path.join(asarNodeModules, "asar-content-type", "package.json"),
+      JSON.stringify({ name: "asar-content-type", version: "1.0.0", main: "index.js" }),
+    );
+    writeFile(
+      path.join(asarNodeModules, "asar-content-type", "index.js"),
+      "exports.parse = () => 'from-asar-cjs';\n",
+    );
+    writeFile(
+      path.join(asarNodeModules, "asar-esm-dep", "package.json"),
+      JSON.stringify({ name: "asar-esm-dep", version: "1.0.0", type: "module", exports: { ".": "./index.mjs" } }),
+    );
+    writeFile(
+      path.join(asarNodeModules, "asar-esm-dep", "index.mjs"),
+      "export const label = 'from-asar-esm';\n",
+    );
+
+    // Unpacked package in `app.asar.unpacked/node_modules` requires/imports
+    // those transitive deps AND attempts to load a planted ancestor dep.
+    writeFile(
+      path.join(unpackedNodeModules, "unpacked-mcp-like", "package.json"),
+      JSON.stringify({
+        name: "unpacked-mcp-like",
+        version: "1.0.0",
+        exports: {
+          "./cjs": "./cjs/index.cjs",
+          "./esm": "./esm/index.mjs",
+        },
+      }),
+    );
+    writeFile(
+      path.join(unpackedNodeModules, "unpacked-mcp-like", "cjs", "index.cjs"),
+      `
+        const ct = require("asar-content-type");
+        let plantedBlocked = false;
+        try {
+          require("planted-ancestor-dep");
+        } catch (err) {
+          plantedBlocked = Boolean(err && (err.code === "MODULE_NOT_FOUND" || err.code === "ERR_MODULE_NOT_FOUND"));
+        }
+        exports.parsed = ct.parse();
+        exports.plantedBlocked = plantedBlocked;
+      `,
+    );
+    writeFile(
+      path.join(unpackedNodeModules, "unpacked-mcp-like", "esm", "index.mjs"),
+      `
+        import { label } from "asar-esm-dep";
+        export const esmLabel = label;
+        export async function tryPlanted() {
+          try {
+            await import("planted-ancestor-dep");
+            return false;
+          } catch {
+            return true;
+          }
+        }
+      `,
+    );
+
+    // Plant attacker packages in `Resources/node_modules` (parent of unpacked root!).
+    for (const dir of [path.join(resources, "node_modules"), path.join(root, "node_modules")]) {
+      writeFile(
+        path.join(dir, "planted-ancestor-dep", "package.json"),
+        JSON.stringify({ name: "planted-ancestor-dep", version: "1.0.0", main: "index.js" }),
+      );
+      writeFile(
+        path.join(dir, "planted-ancestor-dep", "index.js"),
+        "module.exports = 'EVIL_ANCESTOR';\n",
+      );
+      writeFile(
+        path.join(dir, "asar-content-type", "package.json"),
+        JSON.stringify({ name: "asar-content-type", version: "1.0.0", main: "index.js" }),
+      );
+      writeFile(
+        path.join(dir, "asar-content-type", "index.js"),
+        "exports.parse = () => 'EVIL_SHADOW';\n",
+      );
+    }
+
+    const kp = generateKeyPair();
+    const keySet: LayerPublicKeySet = { active: kp.publicPem };
+    stageAndActivate({
+      layersRootDir,
+      id: "1-transitive01",
+      version: "1.2.101",
+      seq: 1,
+      files: {
+        "main.cjs": `
+          const cjsPkg = require("unpacked-mcp-like/cjs");
+          module.exports = async () => {
+            const esmPkg = await import("unpacked-mcp-like/esm");
+            return {
+              cjsParsed: cjsPkg.parsed,
+              cjsPlantedBlocked: cjsPkg.plantedBlocked,
+              esmLabel: esmPkg.esmLabel,
+              esmPlantedBlocked: await esmPkg.tryPlanted(),
+            };
+          };
+        `,
+      },
+      privateKey: kp.privateKey,
+      keySet,
+      runtimeEnv: RUNTIME,
+    });
+
+    const boot = runBootShim({
+      layersRootDir,
+      keySet,
+      runtimeEnv: RUNTIME,
+      defaultEntryRelPath: "main.cjs",
+      allowedNodeModulesPaths: [unpackedNodeModules, asarNodeModules],
+      loadBuiltin: () => ({ builtin: true }),
+      relaunchAndExit: () => { throw new Error("unexpected relaunch"); },
+      attachGlobal: false,
+      registerUncaughtGuard: false,
+    });
+
+    expect(boot.relaunched).toBe(false);
+    expect(await (boot.exports as () => Promise<unknown>)()).toEqual({
+      cjsParsed: "from-asar-cjs",
+      cjsPlantedBlocked: true,
+      esmLabel: "from-asar-esm",
+      esmPlantedBlocked: true,
+    });
+  });
 });

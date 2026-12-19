@@ -10,6 +10,7 @@ import { hasTable, openReadOnlyDatabase } from "./readOnlySqlite";
 import { readOriginRemoteUrlFromGitConfig } from "./repoProjectResolver";
 import { resolveGitMetadataDirectory, resolveGitMetadataDirectoryAsync, resolveWorktreeParentRef } from "./worktreeParent";
 import { canonicalGitOriginUrl } from "../github/githubSshAlias";
+import { execFileAuto } from "../shared/offThreadSpawn";
 
 type RecentProjectEntry = {
   rootPath: string;
@@ -377,16 +378,11 @@ export function readGitOriginUrlWithoutGit(projectRoot: string): string | undefi
 /** The same config-only answers for a whole RPC list, off the event loop. */
 export async function readCheckoutOrigins(projectRoot: string): Promise<{ simple?: string; raw?: string | null }> {
   try {
-    const gitDir = await resolveGitMetadataDirectoryAsync(projectRoot);
-    if (!gitDir) return {};
-    const common = await fs.promises.readFile(path.join(gitDir, "commondir"), "utf8").catch(() => "");
-    const directory = common.trim() ? path.resolve(gitDir, common.trim()) : fallbackGitConfigDirectory(gitDir);
-    const configPath = path.join(directory, "config");
-    if (!(await fs.promises.stat(configPath)).isFile()) return {};
-    const text = await fs.promises.readFile(configPath, "utf8");
+    const config = await readCheckoutGitConfigAsync(projectRoot);
+    if (!config || config.text == null) return {};
     return {
-      simple: originFromConfig({ configPath, text, selfContained: !GIT_CONFIG_INDIRECTION.test(text) }),
-      raw: parseGitOriginUrlFromConfig(text),
+      simple: originFromConfig(config),
+      raw: parseGitOriginUrlFromConfig(config.text),
     };
   } catch {
     return {};
@@ -402,12 +398,48 @@ type CheckoutGitConfig = {
 };
 
 const GIT_CONFIG_INDIRECTION = /^\s*\[\s*include|^\s*worktreeConfig\s*=\s*true\b/im;
+const GIT_CONFIG_REMOTE_SECTION = /^\s*\[\s*remote\b/im;
+
+function hasGitConfigEnvOverrides(): boolean {
+  if (process.env.GIT_CONFIG_PARAMETERS?.trim()) return true;
+  const count = Number(process.env.GIT_CONFIG_COUNT);
+  return Number.isFinite(count) && count > 0;
+}
+
+function globalGitConfigFiles(): string[] {
+  // git finds the global file through HOME; on Windows os.homedir() reads
+  // USERPROFILE, which Git Bash and some setups point elsewhere.
+  const home = process.env.HOME?.trim() || os.homedir();
+  const xdgConfigHome = process.env.XDG_CONFIG_HOME?.trim() || path.join(home, ".config");
+  return [
+    process.env.GIT_CONFIG_GLOBAL?.trim() || path.join(home, ".gitconfig"),
+    path.join(xdgConfigHome, "git", "config"),
+  ];
+}
 
 function readCheckoutGitConfig(gitDir: string): CheckoutGitConfig {
   const configPath = path.join(resolveGitConfigDirectory(gitDir), "config");
   let text: string | null = null;
   try {
     text = fs.readFileSync(configPath, "utf8");
+  } catch {
+    // No readable config: git reads only the global files.
+  }
+  return { configPath, text, selfContained: text == null || !GIT_CONFIG_INDIRECTION.test(text) };
+}
+
+async function readCheckoutGitConfigAsync(projectRoot: string): Promise<CheckoutGitConfig | null> {
+  const gitDir = await resolveGitMetadataDirectoryAsync(projectRoot);
+  if (!gitDir) return null;
+  const common = await fs.promises.readFile(path.join(gitDir, "commondir"), "utf8").catch(() => "");
+  const directory = common.trim() ? path.resolve(gitDir, common.trim()) : fallbackGitConfigDirectory(gitDir);
+  const configPath = path.join(directory, "config");
+  let text: string | null = null;
+  try {
+    const stat = await fs.promises.stat(configPath);
+    if (stat.isFile()) {
+      text = await fs.promises.readFile(configPath, "utf8");
+    }
   } catch {
     // No readable config: git reads only the global files.
   }
@@ -439,6 +471,105 @@ function originUrlLines(configText: string): string[] {
   return urls;
 }
 
+type GitConfigInspection = {
+  signature: string | null;
+  /** True when global gitconfig files exist with no includes and no `[remote ...]` section. */
+  globalHasNoRemote: boolean;
+};
+
+function inspectGitConfigsSync(config: CheckoutGitConfig): GitConfigInspection {
+  if (hasGitConfigEnvOverrides()) {
+    return { signature: null, globalHasNoRemote: false };
+  }
+  const globalFiles = globalGitConfigFiles();
+  let signatureValid = config.selfContained;
+  let globalHasNoRemote = true;
+  const parts: string[] = [];
+  for (const file of [config.configPath, ...globalFiles]) {
+    let stat: fs.Stats;
+    try {
+      stat = fs.statSync(file);
+    } catch {
+      parts.push("-");
+      continue;
+    }
+    if (file !== config.configPath) {
+      if (!stat.isFile()) {
+        signatureValid = false;
+        globalHasNoRemote = false;
+        continue;
+      }
+      try {
+        const text = fs.readFileSync(file, "utf8");
+        if (GIT_CONFIG_INDIRECTION.test(text)) {
+          signatureValid = false;
+          globalHasNoRemote = false;
+        } else if (GIT_CONFIG_REMOTE_SECTION.test(text)) {
+          globalHasNoRemote = false;
+        }
+      } catch {
+        signatureValid = false;
+        globalHasNoRemote = false;
+        continue;
+      }
+    }
+    parts.push(`${stat.size}:${stat.mtimeMs}`);
+  }
+  return {
+    signature: signatureValid ? parts.join("|") : null,
+    globalHasNoRemote,
+  };
+}
+
+async function inspectGitConfigsAsync(config: CheckoutGitConfig): Promise<GitConfigInspection> {
+  if (hasGitConfigEnvOverrides()) {
+    return { signature: null, globalHasNoRemote: false };
+  }
+  const globalFiles = globalGitConfigFiles();
+  let signatureValid = config.selfContained;
+  let globalHasNoRemote = true;
+  const parts: string[] = [];
+  for (const file of [config.configPath, ...globalFiles]) {
+    let stat: fs.Stats;
+    try {
+      stat = await fs.promises.stat(file);
+    } catch {
+      parts.push("-");
+      continue;
+    }
+    if (file !== config.configPath) {
+      if (!stat.isFile()) {
+        signatureValid = false;
+        globalHasNoRemote = false;
+        continue;
+      }
+      try {
+        const text = await fs.promises.readFile(file, "utf8");
+        if (GIT_CONFIG_INDIRECTION.test(text)) {
+          signatureValid = false;
+          globalHasNoRemote = false;
+        } else if (GIT_CONFIG_REMOTE_SECTION.test(text)) {
+          globalHasNoRemote = false;
+        }
+      } catch {
+        signatureValid = false;
+        globalHasNoRemote = false;
+        continue;
+      }
+    }
+    parts.push(`${stat.size}:${stat.mtimeMs}`);
+  }
+  return {
+    signature: signatureValid ? parts.join("|") : null,
+    globalHasNoRemote,
+  };
+}
+
+function isConfirmedOriginless(config: CheckoutGitConfig, inspection: GitConfigInspection): boolean {
+  if (!config.selfContained || !inspection.globalHasNoRemote) return false;
+  return config.text == null || originUrlLines(config.text).length === 0;
+}
+
 /**
  * The origin URL from the checkout's git config file, or from `git config`
  * when the file alone cannot settle it; null when there is none. The brain's
@@ -454,8 +585,12 @@ export function readGitOriginUrlFromConfigOrGit(projectRoot: string): string | n
   const config = readCheckoutGitConfig(gitDir);
   const fromFile = originFromConfig(config);
   if (fromFile !== undefined) return fromFile;
+  const inspection = inspectGitConfigsSync(config);
+  // A self-contained local-only repo with no `[remote ...]` section in global
+  // gitconfig cannot produce an origin URL — skip spawning `git`.
+  if (isConfirmedOriginless(config, inspection)) return null;
   // git's answer stands until a config file it read changes.
-  const signature = gitOriginSpawnSignature(config);
+  const { signature } = inspection;
   const cached = signature ? gitOriginSpawnCache.get(projectRoot) : undefined;
   if (cached && cached.signature === signature) return cached.url;
   const result = spawnSync("git", ["config", "--get", "remote.origin.url"], {
@@ -476,46 +611,43 @@ export function readGitOriginUrlFromConfigOrGit(projectRoot: string): string | n
   return url;
 }
 
+/**
+ * Async equivalent of {@link readGitOriginUrlFromConfigOrGit}: settles simple
+ * configs and originless checkouts off the event loop, and falls back to
+ * `execFileAuto` (`execFileOffThread` on Windows, `execFile` on POSIX) instead
+ * of `spawnSync`.
+ */
+export async function readGitOriginUrlAsync(projectRoot: string): Promise<string | null> {
+  try {
+    const origins = await readCheckoutOrigins(projectRoot);
+    if (origins.simple !== undefined) return origins.simple;
+    const config = await readCheckoutGitConfigAsync(projectRoot);
+    if (!config) return null;
+    const inspection = await inspectGitConfigsAsync(config);
+    if (isConfirmedOriginless(config, inspection)) return null;
+    const { signature } = inspection;
+    const cached = signature ? gitOriginSpawnCache.get(projectRoot) : undefined;
+    if (cached && cached.signature === signature) return cached.url;
+    const result = await execFileAuto("git", ["config", "--get", "remote.origin.url"], {
+      cwd: projectRoot,
+      encoding: "utf8",
+      timeoutMs: 5_000,
+    });
+    if (result.error || result.exitCode == null) return null;
+    const value = result.exitCode === 0 ? result.stdout.trim() : "";
+    const url = value || null;
+    if (signature) {
+      if (gitOriginSpawnCache.size >= GIT_ORIGIN_CACHE_LIMIT) gitOriginSpawnCache.clear();
+      gitOriginSpawnCache.set(projectRoot, { signature, url });
+    }
+    return url;
+  } catch {
+    return null;
+  }
+}
+
 /** What `git config --get remote.origin.url` answered for a checkout, by the config files it read. */
 const gitOriginSpawnCache = new Map<string, { signature: string; url: string | null }>();
-
-/**
- * The size and mtime of every config file git reads for the origin: the
- * checkout's own and the user's global ones. Null when any of them pulls in
- * other files (includes, per-worktree config), which this cannot watch: git
- * is asked every time then, as before.
- */
-function gitOriginSpawnSignature(config: CheckoutGitConfig): string | null {
-  if (!config.selfContained) return null;
-  // git finds the global file through HOME; on Windows os.homedir() reads
-  // USERPROFILE, which Git Bash and some setups point elsewhere.
-  const home = process.env.HOME?.trim() || os.homedir();
-  const xdgConfigHome = process.env.XDG_CONFIG_HOME?.trim() || path.join(home, ".config");
-  const globalFiles = [
-    process.env.GIT_CONFIG_GLOBAL?.trim() || path.join(home, ".gitconfig"),
-    path.join(xdgConfigHome, "git", "config"),
-  ];
-  const parts: string[] = [];
-  for (const file of [config.configPath, ...globalFiles]) {
-    let stat: fs.Stats;
-    try {
-      stat = fs.statSync(file);
-    } catch {
-      parts.push("-");
-      continue;
-    }
-    if (file !== config.configPath) {
-      if (!stat.isFile()) return null;
-      try {
-        if (GIT_CONFIG_INDIRECTION.test(fs.readFileSync(file, "utf8"))) return null;
-      } catch {
-        return null;
-      }
-    }
-    parts.push(`${stat.size}:${stat.mtimeMs}`);
-  }
-  return parts.join("|");
-}
 
 /**
  * Reads `origin` straight out of the repo's git config, as written there,

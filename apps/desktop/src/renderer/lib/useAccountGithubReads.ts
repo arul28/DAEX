@@ -1,6 +1,7 @@
 import { useCallback, useMemo, useSyncExternalStore } from "react";
 import type {
   GithubDirectData,
+  GithubDirectError,
   GithubDirectListState,
   GithubDirectOp,
   GithubDirectRepoRef,
@@ -119,17 +120,36 @@ export function useAccountGithubRepositories(enabled: boolean) {
   return { ...read, repositories, empty };
 }
 
+export type RefreshAccountGithubRepositoriesResult =
+  | { ok: true; count: number }
+  | { ok: false; error: GithubDirectError | null; unsupported?: boolean };
+
+/**
+ * Reads the account's repositories again now (after a GitHub connect, which
+ * changes what its sign-in sees) and returns either the repository count or
+ * the structured `GithubDirectError` so callers can diagnose or classify it.
+ */
+export async function refreshAccountGithubRepositoriesDetailed(): Promise<RefreshAccountGithubRepositoriesResult> {
+  if (typeof window === "undefined" || !window.ade?.githubDirect) {
+    return { ok: false, error: null, unsupported: true };
+  }
+  // After a connect: a read that began before it would hand back the old list.
+  await store.refresh(REPOSITORIES_REQUEST, { afterChange: true });
+  const snapshot = store.snapshot<"listRepositories">(REPOSITORIES_REQUEST);
+  if (snapshot.error || !snapshot.data) {
+    return { ok: false, error: snapshot.error };
+  }
+  return { ok: true, count: snapshot.data.length };
+}
+
 /**
  * Reads the account's repositories again now (after a GitHub connect, which
  * changes what its sign-in sees) and answers how many there are, or null when
  * the read failed or this window has no direct GitHub reads.
  */
 export async function refreshAccountGithubRepositories(): Promise<number | null> {
-  if (typeof window === "undefined" || !window.ade?.githubDirect) return null;
-  // After a connect: a read that began before it would hand back the old list.
-  await store.refresh(REPOSITORIES_REQUEST, { afterChange: true });
-  const snapshot = store.snapshot<"listRepositories">(REPOSITORIES_REQUEST);
-  return snapshot.error || !snapshot.data ? null : snapshot.data.length;
+  const result = await refreshAccountGithubRepositoriesDetailed();
+  return result.ok ? result.count : null;
 }
 
 /** The branches of one repository (up to three pages). */

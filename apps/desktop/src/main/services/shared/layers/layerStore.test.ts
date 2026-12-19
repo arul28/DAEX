@@ -492,4 +492,107 @@ describe("layerStore", () => {
     });
     expect(events).toEqual([]);
   });
+
+  it("prunes GC-deleted entries from previousGood and self-heals dirty manifest_missing state without losing safety floors", () => {
+    const root = makeTempDir("ade-layer-gc-phantom-");
+    const kp = generateKeyPair();
+    const keySet: LayerPublicKeySet = { active: kp.publicPem };
+    const events: LayerTelemetryEvent[] = [];
+    const store = createLayerStore({
+      layersRootDir: root,
+      component: "desktop",
+      onEvent: (event) => events.push(event),
+    });
+
+    // Activate 5 layers so previousGood holds 4 IDs; mark layer 4 healthy with minSeq + quarantine layer 5.
+    for (const [id, version, seq, minSeq] of [
+      ["1-aaaaaaaaaaaa", "1.2.101", 1, undefined],
+      ["2-bbbbbbbbbbbb", "1.2.102", 2, undefined],
+      ["3-cccccccccccc", "1.2.103", 3, undefined],
+      ["4-dddddddddddd", "1.2.104", 4, 3],
+      ["5-eeeeeeeeeeee", "1.2.105", 5, undefined],
+    ] as const) {
+      const staged = store.stage({ ...makeSignedLayer({ id, version, seq, minSeq }, kp.privateKey), keySet, runtimeEnv: RUNTIME });
+      expect(staged.ok).toBe(true);
+      if (!staged.ok) return;
+      expect(store.activate(staged.layerId, { keySet, runtimeEnv: RUNTIME }).ok).toBe(true);
+    }
+    store.markHealthy("4-dddddddddddd", 4, 3);
+    store.quarantine("5-eeeeeeeeeeee", "boot_crash");
+
+    // 1. gc(2) deletes layer 1 on disk AND prunes state.previousGood to the kept set.
+    const gcResult = store.gc(2);
+    expect(gcResult.removedLayerDirs).toContain("1-aaaaaaaaaaaa");
+    const afterGc = store.readState();
+    expect(afterGc.current).toBe("4-dddddddddddd");
+    expect(afterGc.previousGood).toEqual(["3-cccccccccccc", "2-bbbbbbbbbbbb"]);
+    expect(afterGc.floor).toBe(4);
+    expect(afterGc.newestAcceptedMinSeq).toBe(3);
+    expect(afterGc.quarantined["5-eeeeeeeeeeee"]).toBeDefined();
+
+    // 2. Simulate an already-dirty machine from an older build where gc() deleted
+    // previousGood[2] on disk without pruning state.json, and a full shell upgrade
+    // supersedes current + previousGood[0..1]. Even with an unparseable/high-seq
+    // phantom ID, resolveActive retires it silently and never promotes it into current.
+    const dirtyState = {
+      ...afterGc,
+      previousGood: [...afterGc.previousGood, "9999999999999-phantom00001"],
+    };
+    const serialized = `${JSON.stringify(dirtyState, null, 2)}\n`;
+    fs.writeFileSync(`${store.statePath}.lkg`, serialized, "utf8");
+    fs.writeFileSync(store.statePath, serialized, "utf8");
+    events.length = 0;
+
+    const upgradedRuntime: LayerRuntimeEnv = { shellVersion: "1.2.104", bakedFloor: 0 };
+    const resolved = store.resolveActive({ keySet, runtimeEnv: upgradedRuntime });
+    expect(resolved).toEqual({
+      kind: "builtin",
+      reason: "layer_not_newer_than_shell",
+      fallbackFrom: "4-dddddddddddd",
+    });
+    expect(events).toEqual([]);
+    const healed = store.readState();
+    expect(healed.current).toBeNull();
+    expect(healed.previousGood).toEqual([]);
+    expect(healed.floor).toBe(4);
+    expect(healed.newestAcceptedMinSeq).toBe(3);
+    expect(healed.quarantined["5-eeeeeeeeeeee"]).toBeDefined();
+
+    // 3. When state.current itself is genuinely manifest_missing (newer than shell),
+    // resolveActive emits layer_boot_fallback ONCE and retires it so the next boot is clean.
+    const missingCurrentState = {
+      ...healed,
+      current: "1002150001-missingcur01",
+    };
+    const missingSerialized = `${JSON.stringify(missingCurrentState, null, 2)}\n`;
+    fs.writeFileSync(`${store.statePath}.lkg`, missingSerialized, "utf8");
+    fs.writeFileSync(store.statePath, missingSerialized, "utf8");
+
+    const firstMissing = store.resolveActive({ keySet, runtimeEnv: upgradedRuntime });
+    expect(firstMissing).toEqual({
+      kind: "builtin",
+      reason: "manifest_missing",
+      fallbackFrom: "1002150001-missingcur01",
+    });
+    expect(events).toEqual([
+      expect.objectContaining({
+        kind: "layer_boot_fallback",
+        layerId: "1002150001-missingcur01",
+        reason: "manifest_missing",
+        fallbackTarget: "builtin",
+      }),
+    ]);
+    expect(store.readState().current).toBeNull();
+    expect(store.readState().floor).toBe(4);
+    expect(store.readState().newestAcceptedMinSeq).toBe(3);
+    expect(store.readState().quarantined["5-eeeeeeeeeeee"]).toBeDefined();
+
+    events.length = 0;
+    expect(store.resolveActive({ keySet, runtimeEnv: upgradedRuntime })).toEqual({
+      kind: "builtin",
+      reason: "no_active_layer",
+      fallbackFrom: null,
+    });
+    expect(events).toEqual([]);
+  });
 });
