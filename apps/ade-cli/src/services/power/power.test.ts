@@ -2816,6 +2816,11 @@ describe("cloud disk auto-grow recovery and proactive cache pruning", () => {
         clearCaches,
       });
 
+      // Busy work prevents wiping package/build caches out from under a running install or terminal.
+      const busyGrew = await grower.growIfNeeded(() => false);
+      expect(busyGrew).toBe(false);
+      expect(clearCaches).not.toHaveBeenCalled();
+
       const grew = await grower.growIfNeeded(() => true);
 
       expect(clearCaches).toHaveBeenCalledTimes(1);

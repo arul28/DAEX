@@ -63,8 +63,8 @@ Brain (`apps/ade-cli/src/services/`):
 
 - `power/cloudKeepAwake.ts` (busy rules, idle, sleep requests),
   `cloudComputerReports.ts`, `cloudPrepareStop.ts`, `cloudDiskGrow.ts`,
-  `cloudSetupUpsize.ts`, `cloudMemoryGuard.ts`, `cloudRemoteWorkHold.ts`,
-  `cloudIgnoredFiles.ts`.
+  `cloudSetupDisk.ts`, `cloudSetupUpsize.ts`, `cloudMemoryGuard.ts`,
+  `cloudRemoteWorkHold.ts`, `cloudIgnoredFiles.ts`.
 - `cloudChats/` — `cloudRestSave.ts`, `cloudChatUploader.ts`, `cloudProofSave.ts`,
   `cloudLaneBackup.ts`, `cloudChatMessageQueue.ts`, `cloudChatRestore.ts`
   (details in [remote runtime › On a DAEX Cloud computer](../remote-runtime/README.md#on-a-daex-cloud-computer)).
