@@ -60,6 +60,7 @@ import { resolveViewerKind } from "./viewerRegistry";
 import { getCachedFileContent, invalidateFileContent, primeFileContent, sameFileContent } from "./useFileContent";
 import { forgetRecentFilesUnder, getRecentFiles, isNestedFilePath, pruneMissingRootRecentFiles, recordRecentFile } from "./recentFiles";
 import { EditorGroups } from "./EditorGroups";
+import { EditorSaveProvider } from "./EditorSaveProvider";
 import { StatusBar } from "./StatusBar";
 import { WarmEmptyState } from "./WarmEmptyState";
 import { WorkspacePicker, type WorkspacePickerMachineGroup } from "./WorkspacePicker";
@@ -2269,39 +2270,41 @@ function FilesWorkbenchOnCopy({
               onSearch={() => setOverlay({ kind: "search" })}
             />
           ) : (
-          <EditorGroups
-            files={files}
-            sessionKey={sessionKey}
-            state={groupsState}
-            explorerWorkspaceId={workspaceId}
-            explorerLaneId={workspace?.laneId ?? null}
-            lanes={lanes}
-            tabScope={tabScope}
-            onTabScopeChange={() => {
-              const next = toggleFilesTabScope(projectRootPath);
-              setTabScope(next);
-            }}
-            resolveTabContext={resolveTabContext}
-            theme={theme}
-            registry={registryRef.current}
-            dirtyTabIds={dirtyTabIds}
-            reloadTokensByTabId={reloadTokensByTabId}
-            onActivateTab={handleActivateTab}
-            onCloseTab={handleCloseTab}
-            onCloseOthers={handleCloseOthers}
-            onPinTab={(groupId, tabId) => applyGroups((s) => pinTab(s, groupId, tabId))}
-            onSplitTab={(groupId, tabId) => applyGroups((s) => splitTabToNewGroup(s, groupId, tabId, groupId, "right"))}
-            onPromoteTab={(groupId, tabId) => applyGroups((s) => promoteFromPreview(s, groupId, tabId))}
-            onFocusGroup={(groupId) => applyGroups((s) => ({ ...s, activeGroupId: groupId }))}
-            onSplit={(groupId) => applyGroups((s) => splitGroup(s, groupId))}
-            onDirtyChange={handleDirtyChange}
-            onError={setError}
-            onTabDragStart={handleTabDragStart}
-            onTabDragEnd={handleTabDragEnd}
-            onTabDrop={handleTabDrop}
-            isTabDragging={draggingTab}
-            onBodyDrop={handleBodyDrop}
-          />
+            <EditorSaveProvider files={files} registry={registryRef.current} onDirtyChange={handleDirtyChange} online={pinnedMachineOnline}>
+              <EditorGroups
+                files={files}
+                sessionKey={sessionKey}
+                state={groupsState}
+                explorerWorkspaceId={workspaceId}
+                explorerLaneId={workspace?.laneId ?? null}
+                lanes={lanes}
+                tabScope={tabScope}
+                onTabScopeChange={() => {
+                  const next = toggleFilesTabScope(projectRootPath);
+                  setTabScope(next);
+                }}
+                resolveTabContext={resolveTabContext}
+                theme={theme}
+                registry={registryRef.current}
+                dirtyTabIds={dirtyTabIds}
+                reloadTokensByTabId={reloadTokensByTabId}
+                onActivateTab={handleActivateTab}
+                onCloseTab={handleCloseTab}
+                onCloseOthers={handleCloseOthers}
+                onPinTab={(groupId, tabId) => applyGroups((s) => pinTab(s, groupId, tabId))}
+                onSplitTab={(groupId, tabId) => applyGroups((s) => splitTabToNewGroup(s, groupId, tabId, groupId, "right"))}
+                onPromoteTab={(groupId, tabId) => applyGroups((s) => promoteFromPreview(s, groupId, tabId))}
+                onFocusGroup={(groupId) => applyGroups((s) => ({ ...s, activeGroupId: groupId }))}
+                onSplit={(groupId) => applyGroups((s) => splitGroup(s, groupId))}
+                onDirtyChange={handleDirtyChange}
+                onError={setError}
+                onTabDragStart={handleTabDragStart}
+                onTabDragEnd={handleTabDragEnd}
+                onTabDrop={handleTabDrop}
+                isTabDragging={draggingTab}
+                onBodyDrop={handleBodyDrop}
+              />
+            </EditorSaveProvider>
           )}
         </div>
       </div>

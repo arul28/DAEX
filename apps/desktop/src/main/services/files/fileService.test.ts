@@ -298,6 +298,21 @@ describe("fileService", () => {
       service.writeWorkspaceText({ workspaceId: "workspace-1", path: "docs/notes.md", text: "# new\n" });
       expect(fs.readFileSync(path.join(rootPath, "docs", "notes.md"), "utf8")).toBe("# new\n");
 
+      // The computer may have changed the file since the reconnecting editor
+      // read it. Same-length changes and deletions must survive a stale retry.
+      const retry = (expectedText: string, text: string) => service.writeWorkspaceText({
+        workspaceId: "workspace-1", path: "docs/notes.md", retry: { expectedText, text },
+      });
+      retry("# new\n", "é\r\n");
+      const notes = path.join(rootPath, "docs", "notes.md");
+      expect(fs.readFileSync(notes, "utf8")).toBe("é\r\n");
+      fs.writeFileSync(notes, "è\r\n");
+      expect(() => retry("é\r\n", "stale")).toThrow(/changed on disk/);
+      expect(fs.readFileSync(notes, "utf8")).toBe("è\r\n");
+      fs.unlinkSync(notes);
+      expect(() => retry("", "stale")).toThrow();
+      expect(fs.readdirSync(path.dirname(notes))).toEqual([]);
+
       // A replace is a new inode: an edited script keeps its executable bit
       // and a .env keeps its owner-only bits. A new file keeps the default.
       if (process.platform !== "win32") {

@@ -1659,7 +1659,14 @@ export function createFileService({
     writeWorkspaceText(args: FilesWriteTextArgs): FilesWriteReceipt {
       const workspace = resolveWorkspace(args.workspaceId);
       const normalizedRel = assertMutablePathAllowed(workspace.rootPath, args.path);
-      const chunk = args.encoding === "base64" ? decodeBase64Strict(args.text) : Buffer.from(args.text, "utf8");
+      const { retry } = args;
+      if (retry !== undefined && (typeof retry?.text !== "string" || typeof retry.expectedText !== "string"
+        || args.offset !== undefined || args.encoding !== undefined || args.text !== undefined
+        || Buffer.byteLength(retry.expectedText) > MAX_EDITOR_TEXT_READ_BYTES)) {
+        throw new Error("A save retry requires the complete original file and the edited text.");
+      }
+      const chunk = retry ? Buffer.from(retry.text, "utf8")
+        : args.encoding === "base64" ? decodeBase64Strict(args.text) : Buffer.from(args.text, "utf8");
       const offset = args.offset ?? 0;
       if (!Number.isSafeInteger(offset) || offset < 0) throw new Error("`offset` is the number of bytes already written: a whole number, 0 or more.");
       // Each chunk rewrites the whole file, so a chunked write stops at a size where that stays cheap.
@@ -1674,7 +1681,9 @@ export function createFileService({
         }
         content = Buffer.concat([existing, chunk]);
       }
-      withUserPath(() => secureWriteAtomicWithinRoot(workspace.rootPath, args.path, content));
+      withUserPath(() => secureWriteAtomicWithinRoot(
+        workspace.rootPath, args.path, content, retry ? Buffer.from(retry.expectedText, "utf8") : undefined,
+      ));
       const receipt: FilesWriteReceipt = {
         path: normalizedRel,
         bytes: content.length,

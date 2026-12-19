@@ -2395,7 +2395,7 @@ export type SyncFileRequest =
   | { action: "readFileRange"; args: { workspaceId: string; path: string; offset: number; length?: number; raw?: boolean } }
   | { action: "readHarnessArtifact"; args: import("../harnessArtifactPaths").FilesReadHarnessArtifactArgs }
   | { action: "gitBlame"; args: { workspaceId: string; path: string; startLine?: number; endLine?: number } }
-  | { action: "writeText"; args: { workspaceId: string; path: string; text: string; encoding?: "utf8" | "base64"; offset?: number } }
+  | { action: "writeText"; args: import("./files").FilesWriteTextArgs }
   | { action: "createFile"; args: { workspaceId: string; path: string; content?: string } }
   | { action: "createDirectory"; args: { workspaceId: string; path: string } }
   | { action: "rename"; args: { workspaceId: string; oldPath: string; newPath: string } }

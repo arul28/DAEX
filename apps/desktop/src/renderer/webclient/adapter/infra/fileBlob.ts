@@ -24,7 +24,8 @@ export function fileContentFromBlob(blob: SyncFileBlob): FileContent {
     dataUrl: blob.dataUrl,
     contentOmitted: blob.contentOmitted,
     omittedReason: blob.omittedReason,
-    totalSize: blob.size,
+    totalSize: blob.totalSize ?? blob.size,
+    isPartial: blob.isPartial,
   };
 }
 

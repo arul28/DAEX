@@ -631,11 +631,12 @@ function ensureDirectoryChainWithinRoot(
 function prepareMutationTargetWithinRoot(
   root: string,
   candidate: string,
+  createMissing = true,
 ): { rootReal: string; parentPath: string; targetPath: string } {
   const rootReal = realpathExisting(path.resolve(root));
   const expression = candidateExpressionFromRoot(root, candidate);
   const parentExpression = path.dirname(expression);
-  const parentPath = ensureDirectoryChainWithinRoot(rootReal, parentExpression, { createMissing: true });
+  const parentPath = ensureDirectoryChainWithinRoot(rootReal, parentExpression, { createMissing });
   const targetPath = path.join(parentPath, path.basename(expression));
   if (!isWithinDir(rootReal, targetPath)) {
     throw new Error(PATH_ESCAPES_ROOT_MESSAGE);
@@ -794,8 +795,8 @@ export function secureWriteFileWithinRoot(
   return targetPath;
 }
 
-export function secureWriteAtomicWithinRoot(root: string, candidate: string, text: string | Buffer): string {
-  const initialTarget = prepareMutationTargetWithinRoot(root, candidate);
+export function secureWriteAtomicWithinRoot(root: string, candidate: string, text: string | Buffer, expected?: Buffer): string {
+  const initialTarget = prepareMutationTargetWithinRoot(root, candidate, expected === undefined);
   const tmpPath = path.join(
     initialTarget.parentPath,
     `.${path.basename(initialTarget.targetPath) || "tmp"}.${randomUUID()}.tmp`,
@@ -809,7 +810,16 @@ export function secureWriteAtomicWithinRoot(root: string, candidate: string, tex
     existingFileMode(initialTarget.targetPath),
   );
   try {
-    const { targetPath } = prepareMutationTargetWithinRoot(root, candidate);
+    const { targetPath } = prepareMutationTargetWithinRoot(root, candidate, expected === undefined);
+    // A reconnect may have taken minutes. Compare the exact bytes on the
+    // owning computer after staging, immediately before replacing the file.
+    if (expected !== undefined) {
+      const stat = nonAsarFs.lstatSync(targetPath);
+      if (targetPath !== initialTarget.targetPath || !stat.isFile() || stat.size !== expected.length
+        || !readFileWithinRootSecure(root, candidate, { maxBytes: expected.length }).equals(expected)) {
+        throw new Error("The file changed on disk. Your edits are still open.");
+      }
+    }
     nonAsarFs.renameSync(tmpPath, targetPath);
     return targetPath;
   } catch (error) {

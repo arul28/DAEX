@@ -5,6 +5,8 @@ type Entry = {
   languageId: string;
   /** Alternative version id captured at last load/save; dirty = current !== this. */
   baseVersionId: number;
+  /** Disk text, including its original line endings, for a disconnected save. */
+  baseText: string;
 };
 
 /**
@@ -96,7 +98,7 @@ export function createMonacoModelRegistry(options?: { maxCleanModels?: number })
         return existing.model;
       }
       const model = monaco.editor.createModel(content, languageId);
-      models.set(modelKey, { model, languageId, baseVersionId: model.getAlternativeVersionId() });
+      models.set(modelKey, { model, languageId, baseVersionId: model.getAlternativeVersionId(), baseText: content });
       evictOverflowCleanModels(modelKey);
       return model;
     },
@@ -119,14 +121,22 @@ export function createMonacoModelRegistry(options?: { maxCleanModels?: number })
         entry.model.setValue(content);
         entry.baseVersionId = entry.model.getAlternativeVersionId();
       }
+      entry.baseText = content;
       return true;
     },
 
-    /** Mark the current buffer as the clean baseline (after load or save). */
-    markSaved(modelKey: string): void {
+    /** The exact model matters: closing and reopening a tab reuses its key. */
+    current(modelKey: string): Readonly<Entry> | null {
+      const entry = models.get(modelKey);
+      return entry && !entry.model.isDisposed() ? entry : null;
+    },
+
+    /** Only the version actually sent is clean. Typing during a write stays dirty. */
+    markSaved(modelKey: string, version: number, text: string): void {
       const entry = models.get(modelKey);
       if (entry && !entry.model.isDisposed()) {
-        entry.baseVersionId = entry.model.getAlternativeVersionId();
+        entry.baseVersionId = version;
+        entry.baseText = text;
       }
     },
 

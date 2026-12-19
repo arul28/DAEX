@@ -246,12 +246,21 @@ export type FilesRevealLocalPathArgs = {
 export type FilesWriteTextArgs = {
   workspaceId: string;
   path: string; // relative to workspace root
+} & ({
   text: string;
+  retry?: never;
   /** `base64`: `text` holds the file's bytes. Default utf8. */
   encoding?: "utf8" | "base64";
   /** Write this chunk at this byte. It must equal the file's current size, so a chunk sent twice can't corrupt it. Default 0: replace the file. */
   offset?: number;
-};
+} | {
+  /** A reconnect must fail closed on an older host. No top-level text for
+   * it to accidentally interpret as an unconditional save. */
+  retry: { expectedText: string; text: string };
+  text?: never;
+  offset?: never;
+  encoding?: never;
+});
 
 export type FilesWriteReceipt = { path: string; bytes: number; sha256: string };
 
