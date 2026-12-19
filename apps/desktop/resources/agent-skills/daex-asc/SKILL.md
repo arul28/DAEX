@@ -44,12 +44,12 @@ person's encrypted account vault. You never see the key and never need it.
 
 ## Run App Store Connect through `daex asc`
 
-`daex asc <args…>` runs DAEX's pinned `asc` **v7.17.0** binary with the
+`daex asc <args…>` runs DAEX's managed App Store Connect CLI with the
 account's key (using short-lived ES256 bearer tokens for standard REST calls and
 an ephemeral isolated config directory for signing/build commands). Never run raw
 `asc`, `xcrun altool` with a key, or fastlane with keys.
 
-Output and exit codes are `asc`'s own. Pass `--output json` when parsing.
+Check the running version with `daex asc --version`. Pass `--output json` when parsing.
 `daex asc --machine "<Mac>" apps list --output table` uses one enabled
 computer. Pass an actual machine name, never `--machine cloud` or a list.
 The receiving computer needs access to the key. For a project with multiple
@@ -95,11 +95,12 @@ daex asc bundle-ids list --output table
 
 ### Web-session commands (`asc web …` — require a user-owned Apple Account web session)
 
-`asc` v7.17.0 supports key App Store Connect & Developer Portal flows that are
-not on Apple's public API via `daex asc web …`. These require the person's local
-Apple Account web session (do **not** ask for their password in chat; tell them
-what interactive command to run or guide them):
+`daex asc web …` covers App Store Connect and Developer Portal tasks outside
+Apple's public API. These require the person's local Apple Account web session.
+Guide them through the interactive command and keep passwords out of chat.
 
+- For `daex asc web auth login --provider-id`, use the numeric App Store Connect provider ID. The ten-character Apple Team ID is for signing.
+- If `daex asc web bundle-ids capabilities enable` reports a verification error, check `daex asc web bundle-ids view --bundle-id <RESOURCE_ID>` and `daex asc bundle-ids capabilities list --bundle <BUNDLE_ID>` before retrying. The change may have succeeded.
 - **Create a new app record**: `daex asc web apps create --name "My App" --bundle-id "com.example.app" --sku "MYAPP123"`
 - **App Privacy declarations**: `daex asc web privacy plan --app <APP_ID> --file ./privacy.json` and `daex asc web privacy apply --app <APP_ID> --file ./privacy.json --confirm`
 - **App Groups (Developer Portal)**: `daex asc web app-groups list|create|assign|set`
@@ -111,6 +112,7 @@ the Account Holder in App Store Connect on the web.
 
 ## Accurate TestFlight expectations
 
+- If `testflight beta-details` is unknown, use `daex asc builds build-beta-detail view --build-id <BUILD_ID>`.
 - **Export compliance**: Set `ITSAppUsesNonExemptEncryption` in `Info.plist`
   (`false` if the app only uses standard HTTPS / Apple OS encryption) or run
   `daex asc builds update --uses-non-exempt-encryption false`, otherwise builds
