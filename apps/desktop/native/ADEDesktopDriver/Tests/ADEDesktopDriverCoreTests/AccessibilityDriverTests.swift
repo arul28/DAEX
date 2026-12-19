@@ -102,4 +102,60 @@ final class AccessibilityDriverTests: XCTestCase {
         XCTAssertEqual(name.count, 60)
         XCTAssertTrue(name.hasSuffix("…"))
     }
+
+    func testSelectableItemRolesCoverOpenSavePanelRowsAndCells() {
+        XCTAssertTrue(AccessibilityDriver.isSelectableItem(role: kAXRowRole, subrole: nil))
+        XCTAssertTrue(AccessibilityDriver.isSelectableItem(role: "AXOutlineRow", subrole: nil))
+        XCTAssertTrue(AccessibilityDriver.isSelectableItem(role: kAXCellRole, subrole: nil))
+        XCTAssertTrue(AccessibilityDriver.isSelectableItem(role: kAXGroupRole, subrole: "AXOutlineRow"))
+        XCTAssertFalse(AccessibilityDriver.isSelectableItem(role: kAXButtonRole, subrole: nil))
+        XCTAssertFalse(AccessibilityDriver.isSelectableItem(role: kAXTextFieldRole, subrole: nil))
+    }
+
+    func testKeyTargetPrioritizesOutOfProcessOpenSavePanelOverHostModalWindow() {
+        let hostMain = DesktopWindow(
+            id: 10,
+            pid: 100,
+            appName: "Demo",
+            bundleId: "com.example.demo",
+            title: "Main",
+            frame: CGRect(x: 0, y: 0, width: 800, height: 600),
+            laneId: "lane-1",
+            origin: "ade_launched",
+            onDisplayId: 1,
+            minimized: false,
+            singleInstance: false,
+            layer: 0
+        )
+        let panelService = DesktopWindow(
+            id: 20,
+            pid: 200,
+            appName: "com.apple.appkit.xpc.openAndSavePanelService",
+            bundleId: "com.apple.appkit.xpc.openAndSavePanelService",
+            title: "Open",
+            frame: CGRect(x: 100, y: 100, width: 600, height: 400),
+            laneId: nil,
+            origin: "on_display",
+            onDisplayId: 1,
+            minimized: false,
+            singleInstance: false,
+            layer: 0
+        )
+        let hostSheet = DesktopWindow(
+            id: 30,
+            pid: 100,
+            appName: "Demo",
+            bundleId: "com.example.demo",
+            title: "Open",
+            frame: CGRect(x: 100, y: 100, width: 600, height: 400),
+            laneId: "lane-1",
+            origin: "ade_launched",
+            onDisplayId: 1,
+            minimized: false,
+            singleInstance: false,
+            layer: 8,
+            sheetOf: 10
+        )
+        XCTAssertEqual(DriverRuntime.keyTarget(in: [hostMain, panelService, hostSheet])?.pid, 200)
+    }
 }

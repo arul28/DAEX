@@ -5111,6 +5111,7 @@ export function appStoreConnectServiceFor(runtime: AccountDomainRuntime): AppSto
  */
 function projectAppStoreConnectServiceFor(runtime: AccountDomainRuntime): OpaqueService | null {
   const {
+    setAllowLocalAscLogin: _setAllowLocal,
     appleIdStart: _start,
     appleIdStatus: _status,
     appleIdSubmitCode: _submitCode,

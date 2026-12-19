@@ -19,6 +19,8 @@ import {
   type AppStoreConnectVaultCredential,
 } from "../../../shared/appStoreConnect";
 import { thisDesktopOnlyRefusal } from "../../../shared/adeActionAccess";
+import { isUserOnlyAdeAction } from "../adeActions/actionPolicy";
+import { buildIntegrationConnectAdapters } from "../integrations/integrationConnectAdapters";
 import { ACCOUNT_VAULT_NO_REVISION, type AccountVaultWhereChange } from "../../../shared/types/accountVault";
 import { normalizeProjectsScope, projectsAllowsProject, type WhereScope } from "../../../shared/whereScope";
 import {
@@ -31,11 +33,15 @@ import {
 import {
   ASC_TEMP_OWNER_PID_FILE,
   ascArgsSafeForBearerToken,
+  ascArgsUseWebSession,
   ascChildEnv,
   ascChildEnvWithBearerToken,
+  ascChildEnvWithLocalLogin,
+  ascLocalLoginEnv,
   ascWebIsolationEnv,
   buildAscLoopbackHelperCommand,
   mintAppStoreConnectJwt,
+  parseAscWebAuthStatusJson,
   reclaimStaleAscTempDirs,
   redactAscOutput,
   withAscBearerTokenEnv,
@@ -1164,5 +1170,82 @@ describe("Apple ID 1-click onboarding & asc project skills", () => {
     const third = await syncAscProjectSkills(project, { cacheDir });
     expect(third.skipped).toContain("asc-build-lifecycle");
     expect(fs.readFileSync(managedFile, "utf8")).toBe("user customized build lifecycle notes\n");
+  });
+
+  it("keeps local asc login off by default, enforces user-only guards, and surfaces web-session expiry once opted in", async () => {
+    expect(isUserOnlyAdeAction("app_store_connect", "setAllowLocalAscLogin")).toBe(true);
+    expect(thisDesktopOnlyRefusal("app_store_connect", "setAllowLocalAscLogin")).toEqual(expect.any(String));
+
+    const device = fakeDevice();
+    let webProbeCalls = 0;
+    const now = new Date("2026-12-19T12:00:00.000Z");
+    const expiring = parseAscWebAuthStatusJson(
+      JSON.stringify({ authenticated: true, expiresAt: "2026-12-19T18:00:00.000Z", autoSignIn: false }),
+      now,
+    )!;
+    expect(expiring.state).toBe("expiring_soon");
+    expect(expiring.summary).toMatch(/expires in ~6h/i);
+
+    const expired = parseAscWebAuthStatusJson(
+      JSON.stringify({ authenticated: true, expiresAt: "2026-12-18T10:00:00.000Z" }),
+      now,
+    )!;
+    expect(expired.state).toBe("expired");
+    expect(expired.authenticated).toBe(false);
+
+    const paused = parseAscWebAuthStatusJson(
+      JSON.stringify({ authenticated: false, autoSignIn: true, autoSignInPausedUntil: "2026-12-19T15:00:00.000Z" }),
+      now,
+    )!;
+    expect(paused.state).toBe("expired");
+    expect(paused.summary).toMatch(/paused until/i);
+
+    const service = createAppStoreConnectService({
+      vault: () => null,
+      device: () => device.store,
+      now: () => now,
+      readLocalWebSession: async () => {
+        webProbeCalls += 1;
+        return expiring;
+      },
+    });
+
+    // Strict default: OFF, never probes local keychain/web session.
+    expect(service.getStatus().allowLocalAscLogin).toBe(false);
+    expect(await service.getLocalWebSessionStatus()).toBeNull();
+    expect(webProbeCalls).toBe(0);
+
+    // Connect adapter stays disconnected before opt-in, then enables local login via user-only card method.
+    const adapter = buildIntegrationConnectAdapters({ appStoreConnect: service }).appstore!;
+    expect((await adapter.status()).connected).toBe(false);
+    await expect(adapter.save("local_asc", {})).resolves.toEqual({ account: "Local asc login" });
+    expect(service.getStatus().allowLocalAscLogin).toBe(true);
+
+    const afterStatus = await adapter.status();
+    expect(afterStatus.connected).toBe(true);
+    expect(afterStatus.detail).toContain("expires in ~6h");
+    expect(webProbeCalls).toBe(1);
+
+    // Turning back OFF clears the device flag and immediately stops local web probes.
+    expect(service.setAllowLocalAscLogin({ enabled: false }).allowLocalAscLogin).toBe(false);
+    expect(await service.getLocalWebSessionStatus()).toBeNull();
+
+    // Env contracts: default isolation sets ASC_BYPASS_KEYCHAIN=1; opted-in local env omits it and preserves ASC_WEB_*.
+    const baseEnv = { PATH: "/usr/bin", ASC_BYPASS_KEYCHAIN: "1", ASC_WEB_SESSION_CACHE_BACKEND: "keychain", ASC_PROFILE: "work" };
+    const localEnv = ascLocalLoginEnv(baseEnv);
+    expect(localEnv.ASC_BYPASS_KEYCHAIN).toBeUndefined();
+    expect(localEnv.ASC_CONFIG_PATH).toBeUndefined();
+    expect(localEnv.ASC_PROFILE).toBe("work");
+    expect(localEnv.ASC_WEB_SESSION_CACHE_BACKEND).toBe("keychain");
+    expect(localEnv.ASC_TELEMETRY_DISABLED).toBe("1");
+
+    const combined = ascChildEnvWithLocalLogin(baseEnv, { keyId: "ABCDE12345", issuerId: ISSUER, privateKeyPem: PEM });
+    expect(combined.ASC_BYPASS_KEYCHAIN).toBeUndefined();
+    expect(combined.ASC_CONFIG_PATH).toBeUndefined();
+    expect(combined.ASC_PROFILE).toBeUndefined();
+    expect(combined.ASC_WEB_SESSION_CACHE_BACKEND).toBe("keychain");
+    expect(combined.ASC_KEY_ID).toBe("ABCDE12345");
+    expect(ascArgsUseWebSession(["--verbose", "web", "review", "list"])).toBe(true);
+    expect(ascArgsUseWebSession(["apps", "list"])).toBe(false);
   });
 });

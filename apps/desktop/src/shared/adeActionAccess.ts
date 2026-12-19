@@ -392,13 +392,16 @@ export const ADE_ACTION_ACCESS: AdeActionAccessTable = {
   // The account's App Store Connect key: the status never carries it.
   // Apple ID onboarding runs strictly in the local desktop brain (live-only).
   app_store_connect: {
-    read: ["getStatus", "appleIdStatus", "appleIdWarmSession", "listApps", "appStatus", "activity"],
+    read: ["getStatus", "appleIdStatus", "appleIdWarmSession", "getLocalWebSessionStatus", "listApps", "appStatus", "activity"],
     write: [
       "connect", "verify", "disconnect", "setWhere",
-      "setDefaultTeam", "removeTeam", "setProjectTeam",
+      "setDefaultTeam", "removeTeam", "setProjectTeam", "setAllowLocalAscLogin",
       "appleIdStart", "appleIdSubmitCode", "appleIdSelectTeam", "appleIdConfirmCreate", "appleIdCancel",
     ],
-    live: ["appleIdStart", "appleIdStatus", "appleIdSubmitCode", "appleIdSelectTeam", "appleIdConfirmCreate", "appleIdCancel", "appleIdWarmSession"],
+    live: [
+      "setAllowLocalAscLogin", "getLocalWebSessionStatus",
+      "appleIdStart", "appleIdStatus", "appleIdSubmitCode", "appleIdSelectTeam", "appleIdConfirmCreate", "appleIdCancel", "appleIdWarmSession",
+    ],
   },
   integration_connect: {
     live: ["request"],
@@ -891,6 +894,7 @@ export const ADE_ACTION_THIS_DESKTOP_ONLY: Readonly<Record<string, Readonly<Reco
     allowKeychain: `Run this on that computer. ${BRAND.NAME} reads a computer's OS keyring only on the computer you are using.`,
   },
   app_store_connect: {
+    setAllowLocalAscLogin: `Run this on that computer. Allowing this computer's local asc login is controlled only by you on that computer.`,
     appleIdStart: `Apple ID sign-in runs only in ${BRAND.NAME} on the computer you are using.`,
     appleIdStatus: `Apple ID sign-in runs only in ${BRAND.NAME} on the computer you are using.`,
     appleIdSubmitCode: `Apple ID sign-in runs only in ${BRAND.NAME} on the computer you are using.`,

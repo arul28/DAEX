@@ -277,10 +277,12 @@ export function formatAppleTests(value: unknown): string {
       + (typeof result.durationMs === "number" ? ` in ${Math.round(result.durationMs / 1000)} s` : "")
       + ".";
   const generated = xcodeGenNote(result.generatedXcodeProjects);
+  const lastActiveTest = asString(result.lastActiveTest);
   const lines: string[] = [
     ...(generated ? [generated] : []),
     `${head} ${counts}`,
     ...(!passed && reason ? [`Reason: ${reason}`] : []),
+    ...(lastActiveTest ? [`Last active test (did not finish): ${lastActiveTest}`] : []),
     `${asString(result.scheme) ?? "?"} on ${asString(result.deviceName) ?? "the lane's device"} (${asString(result.deviceUdid) ?? "?"}).`,
   ];
   const failures = Array.isArray(result.failures) ? result.failures.filter(isRecord) : [];
@@ -387,6 +389,14 @@ export function formatAppleDeviceStop(value: unknown): string {
   const power = result.poweredOff === true ? "powered off" : "off";
   const kept = result.stillRegistered === true ? " and stays this lane's device: the next daex apple start boots it again" : "";
   return asString(result.note) ?? `${udid} is ${power}${kept}.`;
+}
+
+/** Process-health recovery hint from an empty `apple snapshot`, or null when healthy/non-empty. */
+export function formatAppleEmptySnapshotHint(value: unknown): string | null {
+  const unwrapped = unwrapActionEnvelope(value);
+  const snapshot = isRecord(unwrapped) ? unwrapped : {};
+  const health = isRecord(snapshot.appHealth) ? snapshot.appHealth : null;
+  return health ? asString(health.hint) : null;
 }
 
 /** An Apple element wait or assert that missed (`ok: false`) exits 1. */

@@ -286,6 +286,10 @@ const STATUS_THROTTLE_MS = 500;
 const DEVICE_LIST_THROTTLE_MS = 500;
 const SIMCTL_BOOTSTATUS_TIMEOUT_MS = 90_000;
 const SIMCTL_INSTALL_TIMEOUT_MS = 180_000;
+/** Bounded best-effort terminate before `simctl install` so a wedged app does not stall install for 180s. */
+const SIMCTL_PRE_INSTALL_TERMINATE_TIMEOUT_MS = 10_000;
+/** Bounded process-health probe when a screen snapshot returns 0 elements. */
+const EMPTY_SNAPSHOT_HEALTH_PROBE_TIMEOUT_MS = 2_000;
 // A swipe with no duration reads as a flick and does not scroll or drag.
 const DEFAULT_SWIPE_DURATION_MS = 180;
 /**
@@ -4242,12 +4246,33 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     cachedDevices = { ...cachedDevices, computedAt: 0 };
   };
 
-  const installAppOnSimulator = (device: IosSimulatorDevice, appBundle: string) =>
-    runSimctlWithTimeout(
+  const terminateAppBeforeInstall = async (device: IosSimulatorDevice, bundleId?: string | null): Promise<void> => {
+    const target = bundleId?.trim();
+    if (!target) return;
+    try {
+      await run("xcrun", ["simctl", "terminate", device.udid, target], {
+        timeoutMs: SIMCTL_PRE_INSTALL_TERMINATE_TIMEOUT_MS,
+      });
+    } catch (error) {
+      if (isTerminatedByTimeout(error)) {
+        args.logger.warn("ios_simulator.pre_install_terminate_timeout", {
+          udid: device.udid,
+          bundleId: target,
+          timeoutMs: SIMCTL_PRE_INSTALL_TERMINATE_TIMEOUT_MS,
+        });
+      }
+    }
+  };
+
+  const installAppOnSimulator = async (device: IosSimulatorDevice, appBundle: string, bundleId?: string | null) => {
+    await terminateAppBeforeInstall(device, bundleId);
+    const targetFlag = bundleId?.trim() ? `--bundle-id ${bundleId.trim()}` : "--bundle-id <id>";
+    await runSimctlWithTimeout(
       ["install", device.udid, appBundle],
       SIMCTL_INSTALL_TIMEOUT_MS,
-      `Timed out installing the app on ${device.name} after ${Math.round(SIMCTL_INSTALL_TIMEOUT_MS / 1000)}s. CoreSimulator did not respond; shut down that simulator and launch again.`,
+      `Timed out installing the app on ${device.name} after ${Math.round(SIMCTL_INSTALL_TIMEOUT_MS / 1000)}s. CoreSimulator did not respond; try \`${BRAND.CLI} apple terminate ${targetFlag}\` and \`${BRAND.CLI} apple relaunch ${targetFlag}\` first, or shut down that simulator and launch again.`,
     );
+  };
 
   const onXcodeMcpBridgeTerminated = (bridge: XcodeMcpBridge, reason: Error): void => {
     if (xcodeMcpBridge === bridge) xcodeMcpBridge = null;
@@ -6295,7 +6320,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
         }
         // On an attached device this app is ADE's to remove when the lane ends,
         // unless the user already had it.
-        await installTracked(device.udid, bundleId, () => installAppOnSimulator(device, appBundle));
+        await installTracked(device.udid, bundleId, () => installAppOnSimulator(device, appBundle, bundleId));
         emitLaunchProgress(launchId, "install-app", "complete", "App installed.", bundleId, { deviceUdid: device.udid, targetId: target.target.id });
       } else {
         emitLaunchProgress(launchId, "install-app", "skipped", sameBuildInstalled ? "This build is already installed." : "App already installed.", bundleId, { deviceUdid: device.udid, targetId: target.target.id });
@@ -7085,6 +7110,54 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     const hitElement = hitX == null || hitY == null
       ? null
       : findSmallestScreenElementAt(elements, hitX, hitY);
+    let appHealth: IosScreenSnapshot["appHealth"] = null;
+    if (elements.length === 0 && !tapQuery && !disposed) {
+      const frontmost = await withDeadline(readFrontmost(deviceUdid), EMPTY_SNAPSHOT_HEALTH_PROBE_TIMEOUT_MS).catch((error: unknown) => {
+        args.logger.warn("ios_simulator.empty_snapshot_frontmost_probe_failed", {
+          deviceUdid,
+          error: error instanceof Error ? error.message : String(error),
+        });
+        return null;
+      });
+      const targetBundleId = frontmost?.bundleId ?? runtime.activeSession?.bundleId ?? null;
+      if (targetBundleId) {
+        const appState = await withDeadline(
+          hub(runtime).getAppState({ deviceUdid, bundleId: targetBundleId }),
+          EMPTY_SNAPSHOT_HEALTH_PROBE_TIMEOUT_MS,
+        ).catch((error: unknown) => {
+          args.logger.warn("ios_simulator.empty_snapshot_app_state_probe_failed", {
+            deviceUdid,
+            bundleId: targetBundleId,
+            error: error instanceof Error ? error.message : String(error),
+          });
+          return null;
+        });
+        const state: NonNullable<IosScreenSnapshot["appHealth"]>["state"] = appState
+          ? (appState.running ? "running" : "stopped")
+          : frontmost?.bundleId === targetBundleId ? "running" : "unknown";
+        const pid = appState?.pid ?? (frontmost?.bundleId === targetBundleId ? frontmost.pid : null);
+        const hint = state === "running"
+          ? `App ${targetBundleId}${pid ? ` (pid ${pid})` : ""} is running but returned 0 accessibility elements (it may be hung or wedged). Recover it with \`${BRAND.CLI} apple terminate --bundle-id ${targetBundleId}\` and \`${BRAND.CLI} apple relaunch --bundle-id ${targetBundleId}\`.`
+          : state === "stopped"
+            ? `App ${targetBundleId} is not running. Relaunch it with \`${BRAND.CLI} apple relaunch --bundle-id ${targetBundleId}\`.`
+            : `Snapshot returned 0 elements and app health could not be confirmed for ${targetBundleId}. If the app is wedged, run \`${BRAND.CLI} apple terminate --bundle-id ${targetBundleId}\` and \`${BRAND.CLI} apple relaunch --bundle-id ${targetBundleId}\`.`;
+        appHealth = {
+          bundleId: targetBundleId,
+          state,
+          pid,
+          frontmostBundleId: frontmost?.bundleId ?? null,
+          hint,
+        };
+      } else {
+        appHealth = {
+          bundleId: null,
+          state: "unknown",
+          pid: null,
+          frontmostBundleId: null,
+          hint: `Snapshot returned 0 elements and no foreground app responded (the simulator may be on Home Screen or an app may be wedged). Check \`${BRAND.CLI} apple foreground --text\` or recover a hung app with \`${BRAND.CLI} apple terminate --bundle-id <id>\`.`,
+        };
+      }
+    }
     const frameSeq = shot?.frameSeq ?? accessibilityRead?.frameSeq;
     const frameHash = shot?.frameHash ?? accessibilityRead?.frameHash;
     return {
@@ -7096,6 +7169,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
       hitElement,
       providers,
       inspectorSnapshot,
+      ...(appHealth ? { appHealth } : {}),
       ...(frameSeq != null ? { frameSeq } : {}),
       ...(frameHash ? { frameHash } : {}),
     };
@@ -9426,7 +9500,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
       // The built app's own id first: a configuration can change it (see launch).
       const bundleId = await readPlistValue(path.join(appBundle, "Info.plist"), "CFBundleIdentifier") ?? target.bundleId;
       if (!bundleId) throw new Error(`Could not read the bundle identifier of ${appBundle}.`);
-      await installTracked(device.udid, bundleId, () => installAppOnSimulator(device, appBundle));
+      await installTracked(device.udid, bundleId, () => installAppOnSimulator(device, appBundle, bundleId));
       maintenance?.touch(device.udid);
       markFeatureFound("ios-simulator");
       let pid: number | null = null;
