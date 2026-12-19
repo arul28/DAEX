@@ -287,7 +287,7 @@ bash scripts/release-tools/verify-desktop-draft.sh <V>                 # must pr
 gh release edit v<V> --repo arul28/DAEX --draft=false --latest
 ```
 
-Undraft also starts `cloud-template.yml`, which builds the DAEX Cloud computer template from this tag; it changes nothing else and a failure there blocks nothing. Undraft starts `publish-runtime-packages.yml` and `update-brew-tap.yml`. Both
+Undraft also starts `cloud-template.yml`, which builds the DAEX Cloud computer template from this tag; it changes nothing else and a failure there blocks nothing. Undraft also starts `release-sync-rings.yml`, which runs `rollout-rings.mjs sync-auto-ring stable default <V>` (moves Stable's `default` only if a pin is marked auto; who gets fast layers is `policy --track stable --layer-percent N`, 0 by default) and never fails the release. Undraft starts `publish-runtime-packages.yml` and `update-brew-tap.yml`. Both
 must succeed. npm can take ~10 minutes to show new versions after a successful
 publish; the run log's `+ @daex-dev/runtime@<V>` lines are the proof. Done when
 `npm view @daex-dev/runtime@<V> version` answers `<V>`.

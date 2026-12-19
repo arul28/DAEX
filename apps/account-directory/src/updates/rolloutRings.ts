@@ -29,8 +29,6 @@ import {
   normalizeRingName,
   normalizeTrack,
   normalizeVersion,
-  ringTakesLayerOffers,
-  STABLE_DEFAULT_LAYER_OFFER_REFUSAL,
   parseStoredLayerOffer,
   type AccountRingAssignment,
   type LayerOffer,
@@ -348,7 +346,7 @@ export async function pinRingReleaseBatch(
     ringName: string;
     targetVersion: string;
     platforms: readonly PinPlatformInput[];
-    /** Optional layer offer for every pinned platform (refused on stable `default`). */
+    /** Optional layer offer for every pinned platform. */
     layerOffer?: unknown;
     now?: number;
   },
@@ -364,7 +362,6 @@ export async function pinRingReleaseBatch(
   const now = args.now ?? Date.now();
   let layerOffer: LayerOffer | null = null;
   if (args.layerOffer !== undefined && args.layerOffer !== null) {
-    if (!ringTakesLayerOffers(track, ringName)) throw new RingValidationError(STABLE_DEFAULT_LAYER_OFFER_REFUSAL);
     layerOffer = normalizeLayerOffer(args.layerOffer, now);
   }
 
@@ -454,10 +451,6 @@ export async function promoteRing(
   if (args.autoLayerOffer && !args.includeLayerOffers) {
     throw new RingValidationError("autoLayerOffer needs includeLayerOffers.");
   }
-  const targetTakesOffers = ringTakesLayerOffers(track, toRing);
-  if (!targetTakesOffers && args.includeLayerOffers) {
-    throw new RingValidationError(STABLE_DEFAULT_LAYER_OFFER_REFUSAL);
-  }
   const now = args.now ?? Date.now();
 
   let filterSet: Set<string> | null = null;
@@ -535,9 +528,9 @@ export async function promoteRing(
   }
 
   await db.batch(selected.map((row) => {
-    const offer = targetTakesOffers ? parseStoredLayerOffer(row.layer_offer_json, () => {
+    const offer = parseStoredLayerOffer(row.layer_offer_json, () => {
       console.warn("updates.promote_unreadable_layer_offer", JSON.stringify({ track, fromRing, toRing, platform: row.platform }));
-    }) : null;
+    });
     return ringPinStatement(db, {
       appId, track, ringName: toRing, platform: row.platform, targetVersion: row.target_version,
       manifestYml: row.manifest_yml, manifestJson: row.manifest_json,

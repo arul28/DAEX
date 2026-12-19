@@ -23,6 +23,7 @@ import { handleUpdatesAdminRequest, type UpdatesAdminOptions } from "./adminRout
 import {
   accountHashFor,
   accountOverReportLimit,
+  getLayerRolloutPercent,
   machineHashFor,
   parseHealthReportBody,
   recordHealthReport,
@@ -53,7 +54,6 @@ import {
   normalizeVersion,
   parseStoredLayerOffer,
   RingValidationError,
-  ringTakesLayerOffers,
   safeParseJson,
   type EffectiveTrackTarget,
   type LayerOffer,
@@ -188,13 +188,13 @@ async function authenticateOptional(request: Request, env: UpdatesEnv): Promise<
 
 /**
  * The answering ring pin's layer offer: an account's own named-ring pin, or
- * on `beta` the `default` pin (an unassigned account, or a named ring that
- * falls back to `default` for this platform). Stable's `default`, the
- * upstream feed and signed-out callers (the caller gates on auth) never get
- * one. Halts and revocations already ended resolution before `kind: "ring"`;
- * a revocation of the offered layer version itself suppresses the offer too.
+ * the `default` pin (an unassigned account, or a named ring that falls back
+ * to `default` for this platform). The upstream feed never has one. Halts and
+ * revocations already ended resolution before `kind: "ring"`; a revocation of
+ * the offered layer version itself suppresses the offer too. A `default` pin's
+ * offer is further gated per account by `servedLayerOffer`.
  */
-export function ringLayerOffer(
+function ringLayerOffer(
   resolution: RingResolution,
   platform: string,
   onFailure?: UpdatesRequestOptions["onFailure"],
@@ -203,7 +203,6 @@ export function ringLayerOffer(
   const { row } = resolution;
   const answeredByOwnOrDefaultPin = row.ring_name === resolution.requestedRing || row.ring_name === DEFAULT_RING_NAME;
   if (resolution.resolvedRing !== row.ring_name || !answeredByOwnOrDefaultPin) return null;
-  if (!ringTakesLayerOffers(row.track, row.ring_name)) return null;
   const offer = parseStoredLayerOffer(row.layer_offer_json, () => {
     const payload = { ring: row.ring_name, track: row.track, platform: row.platform };
     reportUpdatesFailure(onFailure, "updates.layer_offer_invalid", payload);
@@ -213,6 +212,37 @@ export function ringLayerOffer(
     matchAnyPlatform: platform === ALL_PLATFORMS,
   });
   return revoked ? null : offer;
+}
+
+/**
+ * Stable bucket 0..99 for one account's place in a track's fast-layer
+ * rollout: the first 4 bytes (big-endian) of SHA-256 over
+ * `<appId>:<track>:layer-rollout:<userId>`, mod 100. An account is in the
+ * rollout when `bucket < percent`, so raising the percentage only adds accounts.
+ */
+export async function layerRolloutBucket(appId: string, track: UpdateTrack, userId: string): Promise<number> {
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(`${appId}:${track}:layer-rollout:${userId}`));
+  return new DataView(digest).getUint32(0, false) % 100;
+}
+
+/**
+ * The layer offer this caller is served: none when signed out; an account's
+ * own named-ring pin's offer as is; a `default` pin's offer (direct or by
+ * fallback) only when the account's bucket is under the track's
+ * `layerRolloutPercent` (default 100 on beta, 0 on stable).
+ */
+async function servedLayerOffer(
+  db: D1Database,
+  resolution: RingResolution,
+  args: { appId: string; track: UpdateTrack; platform: string; userId: string | null; onFailure?: UpdatesRequestOptions["onFailure"] },
+): Promise<LayerOffer | null> {
+  if (!args.userId) return null;
+  const offer = ringLayerOffer(resolution, args.platform, args.onFailure);
+  if (!offer || resolution.kind !== "ring" || resolution.row.ring_name !== DEFAULT_RING_NAME) return offer;
+  const percent = await getLayerRolloutPercent(db, args.appId, args.track);
+  if (percent <= 0) return null;
+  if (percent >= 100) return offer;
+  return (await layerRolloutBucket(args.appId, args.track, args.userId)) < percent ? offer : null;
 }
 
 function feedBaseHeaders(args: {
@@ -597,7 +627,9 @@ async function handleManifestRequest(
       manifestYml: resolution.row.manifest_yml,
       manifestJson: safeParseJson(resolution.row.manifest_json),
       updatedAt: resolution.row.updated_at,
-      layerOffer: auth.authenticated ? ringLayerOffer(resolution, platform, options.onFailure) : null,
+      layerOffer: await servedLayerOffer(env.DB, resolution, {
+        appId, track, platform, userId: auth.authenticated ? auth.userId : null, onFailure: options.onFailure,
+      }),
     });
   }
 
@@ -727,8 +759,13 @@ async function handlePolicyRequest(
       matchAnyPlatformRevocation: platform === ALL_PLATFORMS,
     });
 
-    const stableTarget = summarizeTrackTarget(stableResolution, ringLayerOffer(stableResolution, platform, options.onFailure));
-    const betaTarget = summarizeTrackTarget(betaResolution, ringLayerOffer(betaResolution, platform, options.onFailure));
+    const offerArgs = { appId, platform, userId: auth.userId, onFailure: options.onFailure };
+    const [stableOffer, betaOffer] = await Promise.all([
+      servedLayerOffer(env.DB, stableResolution, { ...offerArgs, track: "stable" }),
+      servedLayerOffer(env.DB, betaResolution, { ...offerArgs, track: "beta" }),
+    ]);
+    const stableTarget = summarizeTrackTarget(stableResolution, stableOffer);
+    const betaTarget = summarizeTrackTarget(betaResolution, betaOffer);
     const activeTarget = accountTrack.track === "beta" ? betaTarget : stableTarget;
 
     const response: UpdatePolicyResponse = {

@@ -660,6 +660,7 @@ export type UpdateControlAction =
   | "rollout_resumed"
   | "layer_offer_set"
   | "layer_offer_cleared"
+  | "layer_rollout_percent_set"
   | "auto_brake_triggered"
   | "auto_promoted"
   | "cloud_returned_to_stable"

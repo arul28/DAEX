@@ -421,6 +421,37 @@ describe("layerStore", () => {
     expect(events).toEqual([]);
   });
 
+  it("retires a selected layer whose directory is gone without telemetry when the shell already supersedes it, and reports a newer one", () => {
+    const root = makeTempDir("ade-layer-missing-superseded-");
+    const kp = generateKeyPair();
+    const keySet: LayerPublicKeySet = { active: kp.publicPem };
+    const events: LayerTelemetryEvent[] = [];
+    const store = createLayerStore({ layersRootDir: root, component: "desktop", onEvent: (event) => events.push(event) });
+    const oldShell: LayerRuntimeEnv = { shellVersion: "1.2.148-beta.4", bakedFloor: 0 };
+    const activateThenDelete = (id: string, version: string, seq: number) => {
+      const staged = store.stage({ ...makeSignedLayer({ id, version, seq }, kp.privateKey), keySet, runtimeEnv: oldShell });
+      expect(staged.ok).toBe(true);
+      if (!staged.ok) throw new Error("stage failed");
+      expect(store.activate(staged.layerId, { keySet, runtimeEnv: oldShell }).ok).toBe(true);
+      fs.rmSync(path.join(root, "desktop", staged.layerId), { recursive: true, force: true });
+      return staged.layerId;
+    };
+
+    // A full upgrade to 1.2.149-beta.1 left state.json naming a 1.2.148-beta.5 layer whose files are gone.
+    const oldId = activateThenDelete("1002148005-aaaaaaaaaaaa", "1.2.148-beta.5", 1002148005);
+    const newShell: LayerRuntimeEnv = { shellVersion: "1.2.149-beta.1", bakedFloor: 0 };
+    expect(store.resolveActive({ keySet, runtimeEnv: newShell })).toEqual({
+      kind: "builtin", reason: "layer_not_newer_than_shell", fallbackFrom: oldId,
+    });
+    expect(events).toEqual([]);
+    expect(store.readState().current).toBeNull();
+
+    // A missing layer newer than the shell is still a real failure.
+    const newerId = activateThenDelete("1002150001-bbbbbbbbbbbb", "1.2.150-beta.1", 1002150001);
+    expect(store.resolveActive({ keySet, runtimeEnv: newShell })).toMatchObject({ kind: "builtin", reason: "manifest_missing" });
+    expect(events).toEqual([expect.objectContaining({ kind: "layer_boot_fallback", layerId: newerId, reason: "manifest_missing" })]);
+  });
+
   it("retires a persisted selection whose seq falls below a monotonic floor so fallback does not repeat every boot", () => {
     const root = makeTempDir("ade-layer-below-floor-retire-");
     const kp = generateKeyPair();

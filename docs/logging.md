@@ -665,7 +665,9 @@ account (so retries dedupe):
   ring-only signed JS layer offers (`POST /updates/admin/set-layer-offer`,
   `clear-layer-offer`, `sync-auto-ring`, or `pin-release` with `layerOffer`),
   one per changed ring pin; `sync-auto-ring` also sends `release_pinned` when
-  it moved a pin. `auto_brake_triggered` (with `track`, `platform`, `reason:
+  it moved a pin. `layer_rollout_percent_set` (with `track`, `ring: default`,
+  `reason: percent_<0..100>`) when the owner changes a track's
+  `layerRolloutPercent` (`POST /updates/admin/policy`). `auto_brake_triggered` (with `track`, `platform`, `reason:
   auto_brake`) when the Traffic Cop auto-brake revokes a version on one
   platform, and `auto_promoted` (with `track`, `ring` = the target ring) when
   staged auto-promotion moves a ring (`src/updates/rolloutGuard.ts`). One event

@@ -41,6 +41,7 @@ import {
   ALL_PLATFORMS,
   ALL_RINGS,
   ALL_TRACKS,
+  DEFAULT_RING_NAME,
   MAX_NOTE_CHARS,
   MAX_REASON_CHARS,
   RingValidationError,
@@ -297,7 +298,7 @@ const POST_ADMIN_HANDLERS: Readonly<Record<string, (ctx: PostAdminContext) => Pr
 
   // The release pipeline: moves a ring marked for automatic layer offers to
   // the new release (its full-update pins and its offer together). Never
-  // stable `default`, never a ring with no pin marked auto, never backwards.
+  // a ring with no pin marked auto, never backwards.
   "sync-auto-ring": async ({ env, appId, body, now, options }) => {
     const track = normalizeTrack(body.track);
     if (!track) return fail("bad_request", "track must be 'stable' or 'beta'.", 400);
@@ -381,11 +382,20 @@ const POST_ADMIN_HANDLERS: Readonly<Record<string, (ctx: PostAdminContext) => Pr
 
   // Owner switches and thresholds for auto-brake and auto-promotion. Both
   // start off (observe-only) until set here.
-  policy: async ({ env, appId, body, now }) => {
+  // `layerRolloutPercent` (0..100) gates the default ring's fast-layer offer.
+  policy: async ({ env, appId, body, now, options }) => {
     const track = normalizeTrack(body.track);
     if (!track) return fail("bad_request", "track must be 'stable' or 'beta'.", 400);
     const patch = parseRolloutPolicyPatch(body);
     const policy = await setRolloutPolicy(env.DB, { appId, track, patch, now });
+    if (patch.layerRolloutPercent !== undefined) {
+      options.onControlEvent?.(
+        null,
+        { action: "layer_rollout_percent_set", track, ring: DEFAULT_RING_NAME, reason: `percent_${policy.layerRolloutPercent}` },
+        `${appId}:${track}:${policy.layerRolloutPercent}`,
+        now,
+      );
+    }
     return json({ ok: true, policy });
   },
 

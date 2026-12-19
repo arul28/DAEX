@@ -350,6 +350,11 @@ export type RolloutPolicy = {
   founderMinSoakMs: number;
   friendsMinHealthy: number;
   friendsMinSoakMs: number;
+  /**
+   * Share (0..100) of signed-in accounts the `default` ring's fast-layer
+   * offer is served to (stable per-account bucket). Defaults: 100 on beta, 0 on stable.
+   */
+  layerRolloutPercent: number;
   /** Null when no row is stored (the defaults apply). */
   updatedAt: number | null;
 };
@@ -366,6 +371,15 @@ export const ROLLOUT_POLICY_DEFAULTS = {
   friendsMinSoakMs: 6 * 60 * 60_000,
 } as const;
 
+/** `layer_rollout_percent` when unset: beta's default ring keeps fast layers, stable's starts with none. */
+export function defaultLayerRolloutPercent(track: UpdateTrack): number {
+  return track === "beta" ? 100 : 0;
+}
+
+function policyDefaults(appId: string, track: UpdateTrack): RolloutPolicy {
+  return { appId, track, ...ROLLOUT_POLICY_DEFAULTS, layerRolloutPercent: defaultLayerRolloutPercent(track), updatedAt: null };
+}
+
 type PolicyRow = {
   app_id: string;
   track: UpdateTrack;
@@ -378,11 +392,12 @@ type PolicyRow = {
   founder_min_soak_ms: number;
   friends_min_healthy: number;
   friends_min_soak_ms: number;
+  layer_rollout_percent: number | null;
   updated_at: number;
 };
 
 const POLICY_COLUMNS = `app_id, track, auto_brake_enabled, auto_promote_enabled, brake_min_failures, brake_failure_rate,
-  brake_founder_single_failure, founder_min_healthy, founder_min_soak_ms, friends_min_healthy, friends_min_soak_ms, updated_at`;
+  brake_founder_single_failure, founder_min_healthy, founder_min_soak_ms, friends_min_healthy, friends_min_soak_ms, layer_rollout_percent, updated_at`;
 
 function mapPolicyRow(row: PolicyRow): RolloutPolicy {
   return {
@@ -397,6 +412,9 @@ function mapPolicyRow(row: PolicyRow): RolloutPolicy {
     founderMinSoakMs: Number(row.founder_min_soak_ms),
     friendsMinHealthy: Number(row.friends_min_healthy),
     friendsMinSoakMs: Number(row.friends_min_soak_ms),
+    layerRolloutPercent: row.layer_rollout_percent == null
+      ? defaultLayerRolloutPercent(row.track)
+      : Number(row.layer_rollout_percent),
     updatedAt: row.updated_at,
   };
 }
@@ -404,7 +422,14 @@ function mapPolicyRow(row: PolicyRow): RolloutPolicy {
 export async function getRolloutPolicy(db: D1Database, appId: string, track: UpdateTrack): Promise<RolloutPolicy> {
   const row = await db.prepare(`select ${POLICY_COLUMNS} from update_rollout_policies where app_id = ? and track = ?`)
     .bind(appId, track).first<PolicyRow>();
-  return row ? mapPolicyRow(row) : { appId, track, ...ROLLOUT_POLICY_DEFAULTS, updatedAt: null };
+  return row ? mapPolicyRow(row) : policyDefaults(appId, track);
+}
+
+/** The track's effective `layerRolloutPercent` alone (one column read, on the manifest path). */
+export async function getLayerRolloutPercent(db: D1Database, appId: string, track: UpdateTrack): Promise<number> {
+  const row = await db.prepare("select layer_rollout_percent from update_rollout_policies where app_id = ? and track = ?")
+    .bind(appId, track).first<{ layer_rollout_percent: number | null }>();
+  return row?.layer_rollout_percent == null ? defaultLayerRolloutPercent(track) : Number(row.layer_rollout_percent);
 }
 
 export async function listRolloutPolicies(db: D1Database, appId = DEFAULT_APP_ID): Promise<RolloutPolicy[]> {
@@ -412,7 +437,7 @@ export async function listRolloutPolicies(db: D1Database, appId = DEFAULT_APP_ID
     ((await db.prepare(`select ${POLICY_COLUMNS} from update_rollout_policies where app_id = ?`)
       .bind(appId).all<PolicyRow>()).results ?? []).map((row) => [row.track, mapPolicyRow(row)]),
   );
-  return (["beta", "stable"] as const).map((track) => stored.get(track) ?? { appId, track, ...ROLLOUT_POLICY_DEFAULTS, updatedAt: null });
+  return (["beta", "stable"] as const).map((track) => stored.get(track) ?? policyDefaults(appId, track));
 }
 
 /** `(appId, track)` pairs with either switch on: the cron's only work list. */
@@ -453,6 +478,7 @@ export function parseRolloutPolicyPatch(body: Record<string, unknown>): RolloutP
   if (body.friendsMinHealthy !== undefined) patch.friendsMinHealthy = boundedInt(body.friendsMinHealthy, "friendsMinHealthy", 1, 10_000);
   if (body.founderMinSoakMs !== undefined) patch.founderMinSoakMs = boundedInt(body.founderMinSoakMs, "founderMinSoakMs", 0, MAX_SOAK_MS);
   if (body.friendsMinSoakMs !== undefined) patch.friendsMinSoakMs = boundedInt(body.friendsMinSoakMs, "friendsMinSoakMs", 0, MAX_SOAK_MS);
+  if (body.layerRolloutPercent !== undefined) patch.layerRolloutPercent = boundedInt(body.layerRolloutPercent, "layerRolloutPercent", 0, 100);
   return patch;
 }
 
@@ -463,7 +489,7 @@ export async function setRolloutPolicy(
   const next = { ...(await getRolloutPolicy(db, args.appId, args.track)), ...args.patch, updatedAt: args.now };
   await db.prepare(`
     insert into update_rollout_policies (${POLICY_COLUMNS})
-    values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     on conflict(app_id, track) do update set
       auto_brake_enabled = excluded.auto_brake_enabled,
       auto_promote_enabled = excluded.auto_promote_enabled,
@@ -474,6 +500,7 @@ export async function setRolloutPolicy(
       founder_min_soak_ms = excluded.founder_min_soak_ms,
       friends_min_healthy = excluded.friends_min_healthy,
       friends_min_soak_ms = excluded.friends_min_soak_ms,
+      layer_rollout_percent = excluded.layer_rollout_percent,
       updated_at = excluded.updated_at
   `).bind(
     args.appId,
@@ -487,6 +514,7 @@ export async function setRolloutPolicy(
     next.founderMinSoakMs,
     next.friendsMinHealthy,
     next.friendsMinSoakMs,
+    next.layerRolloutPercent,
     args.now,
   ).run();
   return next;
