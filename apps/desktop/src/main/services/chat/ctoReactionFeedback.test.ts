@@ -14,6 +14,14 @@ import {
   type CtoReactionFeedbackQueue,
 } from "./ctoReactionFeedback";
 import { buildCtoReactionWakePrompt } from "./ctoReactionActions";
+import {
+  newCtoQuietTurnState,
+  ctoSilentPersonTurnFallback,
+  isDelegationToolName,
+  isNoReplyToolName,
+  startCtoQuietTurn,
+  stepCtoQuietTurn,
+} from "./ctoQuietTurn";
 import { assistantReactionPartId, type AgentChatEvent } from "../../../shared/types/chat";
 
 describe("the CTO's untold reactions", () => {
@@ -116,5 +124,52 @@ describe("silent reaction wakes", () => {
     expect(prompt).toContain('Removed 👍 reaction on: "Ready?"');
     expect(prompt).toContain('Changed reaction 👍 → 👎');
     expect(prompt).toContain("call noReply immediately");
+  });
+
+  it.each([
+    ["Claude mcp__", "mcp__daex-cto__noReply", "mcp__daex-cto__spawnChat", undefined, undefined],
+    ["Antigravity/Droid mcp_", "mcp_daex-cto_noReply", "mcp_daex-cto_spawnChat", undefined, undefined],
+    ["OpenCode single-underscore", "daex-cto_noReply", "daex-cto_spawnChat", undefined, undefined],
+    ["Copilot/Cursor colon", "daex-cto:noReply", "daex-cto:spawnChat", undefined, undefined],
+    ["Grok double-underscore", "daex-cto__noReply", "daex-cto__spawnChat", undefined, undefined],
+    ["Codex dot", "daex_cto.noReply", "daex_cto.spawnChat", undefined, undefined],
+    ["ACP server badge title", "noReply (daex-cto MCP Server)", "spawnChat (daex-cto MCP Server)", undefined, undefined],
+    ["Structured event.mcp", "opaque-wrapper", "call_mcp_tool", { server: "daex-cto", tool: "noReply" }, { server: "daex-cto", tool: "spawnChat" }],
+  ])("matches quiet-turn noReply and delegation across provider wire shapes (%s)", (_label, noReplyTool, spawnTool, noReplyMcp, spawnMcp) => {
+    const wake = newCtoQuietTurnState();
+    wake.silentWakePending = true;
+    startCtoQuietTurn(wake);
+    expect(stepCtoQuietTurn(wake, {
+      type: "tool_call",
+      itemId: "tc-nr",
+      tool: noReplyTool,
+      args: {},
+      ...(noReplyMcp ? { mcp: noReplyMcp } : {}),
+    }, "opencode")).toBe(true);
+    expect(wake.silentWake).toBe(true);
+
+    const turn = newCtoQuietTurnState();
+    startCtoQuietTurn(turn);
+    stepCtoQuietTurn(turn, { type: "user_message", messageId: "u-1", text: "Check the PR" }, "opencode");
+    stepCtoQuietTurn(turn, {
+      type: "tool_call",
+      itemId: "tc-sp",
+      tool: spawnTool,
+      args: {},
+      ...(spawnMcp ? { mcp: spawnMcp } : {}),
+    }, "opencode");
+    expect(ctoSilentPersonTurnFallback(turn, { type: "done", turnId: "t-1", status: "completed" }))
+      .toEqual({ kind: "reaction", targetKey: "message:u-1", emoji: "👀" });
+  });
+
+  it("never matches unrelated or third-party tools as noReply or delegation", () => {
+    expect(isNoReplyToolName("other_noReply")).toBe(false);
+    expect(isNoReplyToolName("mcp_other_noReply")).toBe(false);
+    expect(isNoReplyToolName("daex-cto_noReplyHelper")).toBe(false);
+    expect(isNoReplyToolName("noReply", { server: "third-party", tool: "noReply" })).toBe(false);
+    expect(isDelegationToolName("list_agents")).toBe(false);
+    expect(isDelegationToolName("my_Agent")).toBe(false);
+    expect(isDelegationToolName("other_spawnChat")).toBe(false);
+    expect(isDelegationToolName("spawnChat", { server: "third-party", tool: "spawnChat" })).toBe(false);
   });
 });

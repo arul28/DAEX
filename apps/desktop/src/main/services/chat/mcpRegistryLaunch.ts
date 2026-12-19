@@ -8,7 +8,7 @@
 
 import path from "node:path";
 
-import { registryMcpSupport, type CallerMcpServers } from "../../../shared/callerMcpServers";
+import { DAEX_APPS_MCP_SERVER_NAME, registryMcpSupport, type CallerMcpServers } from "../../../shared/callerMcpServers";
 import { BRAND } from "../../../shared/brand";
 import {
   isValidMcpRegistryName,
@@ -23,8 +23,8 @@ import { hasActiveComposioApps } from "../composio/composioAppsCache";
 import { isPathInside, pathsEqual } from "../shared/pathCompare";
 import { shouldUseWindowsCmdWrapper } from "../shared/processExecution";
 
-/** Secret-free stdio MCP bridge for Composio-connected apps (works on all 13 providers). */
-export const DAEX_APPS_MCP_SERVER_NAME = "daex-apps" as const;
+/** Re-exported canonical name of the secret-free stdio MCP bridge for Composio-connected apps. */
+export { DAEX_APPS_MCP_SERVER_NAME };
 
 /** Non-secret runtime context env keys safe to pass into DAEX's own stdio bridge. */
 export const NON_SECRET_MCP_BRIDGE_ENV_KEYS: ReadonlySet<string> = new Set([
@@ -321,10 +321,14 @@ export function daexAppsScope(server: CallerMcpServers[string]) {
 
 export function daexAppsBridgeServer(
   cliCommand?: string | null,
-  scope?: { projectKeys?: readonly string[]; isPersonalChat?: boolean },
+  scope?: { projectKeys?: readonly string[]; isPersonalChat?: boolean; adeHome?: string | null },
 ): CallerMcpServers[string] {
-  const cli = resolveDaexCliCommand(cliCommand);
-  const env: Record<string, string> = {};
+  const spawn = resolveDaexCliSpawn(cliCommand);
+  const env: Record<string, string> = {
+    ...(spawn.extraEnv ?? {}),
+  };
+  const adeHome = scope?.adeHome?.trim() || process.env.ADE_HOME?.trim() || process.env.DAEX_HOME?.trim() || "";
+  if (adeHome) env.ADE_HOME = adeHome;
   if (scope?.projectKeys && scope.projectKeys.length > 0) {
     const joined = scope.projectKeys.filter(Boolean).slice(0, 16).join(",");
     env.DAEX_PROJECT_REPO_KEYS = joined;
@@ -338,8 +342,8 @@ export function daexAppsBridgeServer(
   }
   const server: CallerMcpServers[string] = {
     type: "stdio",
-    command: cli,
-    args: ["apps", "mcp"],
+    command: spawn.command,
+    args: [...spawn.prefixArgs, "apps", "mcp"],
     ...(Object.keys(env).length > 0 ? { env } : {}),
   };
   appsScopes.set(server, {
@@ -399,6 +403,7 @@ export function resolveMcpRegistryForLaunch(args: {
   const bridgeScope = {
     projectKeys: launchScope.projectKeys,
     isPersonalChat: launchScope.isPersonalChat,
+    adeHome: args.adeHome,
   };
   if (!cached?.servers.length) {
     if (!includeDaexApps) return NONE;

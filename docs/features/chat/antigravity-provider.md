@@ -68,15 +68,19 @@ groups on 2026-12-11. Re-verify when the pin moves.
   natively over HTTP; legacy SSE servers still bridge through
   `daex mcp stdio-bridge registry <name>`. Because 1.5.26+ loads client MCP
   tools lazily through `call_mcp_tool` by default, DAEX passes
-  `_meta.antigravity.eagerMcpServers` for its own servers: the lease servers
-  (`daex-cto`) and `daex-apps` (connected apps) whenever the session has it.
-  User/registry servers keep lazy loading. Eager tools share one token budget
-  (about 60 KB of tool JSON in 1.5.27), filled smallest schema first, and a
-  dropped eager tool has no `call_mcp_tool` fallback. `daex-apps` is safe
-  there only because `composioMcpCompact.ts` shrinks Composio's 1.4–7.4 KB
-  meta tools to at most 670 UTF-8 bytes each (comfortably under the ~717 B
-  eager cutoff beside large servers like HIGGSFIELD, and well below scouts'
-  `daex-cto` at about 990 B per tool). Builds before 1.5.26 (DAEX pinned 1.5.20) load
+  `_meta.antigravity.eagerMcpServers` only for compact DAEX servers such as
+  `daex-apps` (connected apps, shrunk by `composioMcpCompact.ts` to at most
+  670 UTF-8 bytes per meta tool) whenever the session has it. `daex-cto`
+  (155 tools, ~91 KiB) stays out of `eagerMcpServers` and instead marks its
+  curated hot-core tools with per-tool `_meta["antigravity/alwaysLoad"]: true`
+  (`antigravityCtoTools.ts`) while leaving the rest on the same server as native
+  `Lazy:` entries (~10 est. tokens/tool) reachable via `call_mcp_tool`, keeping
+  total customization usage comfortably under agy's shared 20k-token non-rules
+  budget (overflowing eager tools are appended to `DisabledTools` with no
+  `call_mcp_tool` fallback). `antigravitySessionUpdates.ts` normalizes lazy
+  `call_mcp_tool` frames (`kind: "execute"` → `"other"`, canonical
+  `mcp__<server>__<tool>`) and single-underscore `mcp_daex-*` names. User/registry
+  servers keep lazy loading. Builds before 1.5.26 (DAEX pinned 1.5.20) load
   every client tool eagerly under that budget, so a large server such as
   HIGGSFIELD pushed the uncompacted `daex-apps` out entirely. Chats leave `.agents/mcp_config.json` untouched so they neither
   double-inject HTTP servers nor clobber Antigravity terminals in the same lane;
@@ -84,7 +88,7 @@ groups on 2026-12-11. Re-verify when the pin moves.
   `trackedCliUserMcp.ts`.
 - **Scouts / CTO:** Antigravity is eligible for scouts (`CTO_LIVE_REDIRECT_PROVIDERS`),
   using concurrent `session/prompt` mid-turn steering and native HTTP `daex-cto`
-  (opted into `_meta.antigravity.eagerMcpServers`).
+  with per-tool `_meta["antigravity/alwaysLoad"]: true` on the hot core (`antigravityCtoTools.ts`).
 - **Media goes inline from 1.5.27.** That build advertises
   `promptCapabilities.audio` and reads audio, video and PDF resource blobs
   (`embeddedMediaKinds`). Before it a PDF resource never reached the model, so

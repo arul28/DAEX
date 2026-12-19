@@ -2011,8 +2011,8 @@ function prepareDraftLaunch(snapshot: DraftLaunchSnapshot): PreparedDraftLaunch 
     ...snapshot,
     finalText,
     finalDisplayText,
-    selectedAttachments: snapshot.isLiteralSlashCommand ? [] : snapshot.attachments,
-    selectedContextAttachments: snapshot.isLiteralSlashCommand ? [] : snapshot.contextAttachments,
+    selectedAttachments: snapshot.attachments,
+    selectedContextAttachments: snapshot.contextAttachments,
   };
 }
 
@@ -17810,6 +17810,7 @@ function AgentChatPaneContent({
       .filter((file) => file.type !== "image-url")
       .map((file) => ({
         name: file.path.split(/[\\/]/).pop() || "file",
+        ...(file.type === "file" && file.intent === "user_prompt" ? { intent: "user_prompt" as const } : {}),
         read: () => readCloudDraftAttachmentBytes(file, filesPin, readMachineFile),
         ...(isHeldAttachmentPath(file.path) ? { release: () => releaseHeldAttachments([file.path]) } : {}),
       }));
@@ -18685,6 +18686,10 @@ function AgentChatPaneContent({
       return false;
     }
     const prompt = promptText.trim() || snapshot.text.trim();
+    if (snapshot.attachments.length > 0) {
+      setError({ message: "Cursor Cloud doesn't support file or image attachments on launch. Remove them to send this chat.", kind: "hint" });
+      return false;
+    }
     if (!cursorCloudRepoUrl) {
       setError({ message: cursorCloudUnavailableReason
         ?? "Connect this repo to Cursor before sending work to Cursor Cloud.", kind: "status" });
@@ -18989,6 +18994,10 @@ function AgentChatPaneContent({
       return false;
     }
     const prompt = promptText.trim() || snapshot.text.trim();
+    if (!opts?.synthesized && snapshot.attachments.length > 0) {
+      setError({ message: "Devin Cloud doesn't support file or image attachments on launch. Remove them to send this chat.", kind: "hint" });
+      return false;
+    }
     if (devinCloudUnavailableReason) {
       setError({ message: devinCloudUnavailableReason, kind: "status" });
       return false;
@@ -20603,7 +20612,8 @@ function AgentChatPaneContent({
       void copyPromptForLaunch(text);
 
       const draftSnapshot = draft;
-      const attachmentsSnapshot = [...attachments];
+      let attachmentsSnapshot = [...attachments];
+      let parallelStagedHeldPaths: string[] = [];
       const contextAttachmentsSnapshot = [...contextAttachments];
       submitInFlightRef.current = true;
       setParallelLaunchBusy(true);
@@ -20615,6 +20625,22 @@ function AgentChatPaneContent({
       const sentLaneIds: string[] = [];
       const sessionByLane = new Map<string, string>();
       try {
+        if (attachmentsSnapshot.some((attachment) => !isPortableDraftAttachment(attachment) || isHeldAttachmentPath(attachment.path))) {
+          setParallelLaunchStatus("Staging attachments…");
+          const deviceHeld = await prepareDeviceHeldForSend({
+            api: agentChatApiRef.current,
+            sessionId: null,
+            pin: launchBinding,
+            attachments: attachmentsSnapshot,
+            carriesComments: false,
+            machineRests: false,
+            machineName: draftMachineDisplayNameRef.current,
+            copySavedElsewhere: true,
+            fallbackAttachmentOwner: draftAttachmentOwnerBindingRef.current,
+          });
+          attachmentsSnapshot = deviceHeld.attachments;
+          parallelStagedHeldPaths = deviceHeld.stagedHeldPaths;
+        }
         let namingSeed = text;
         if (!text.length && (attachmentsSnapshot.length || contextAttachmentsSnapshot.length)) {
           const imageCount = attachmentsSnapshot.filter((a) => a.type === "image").length;
@@ -20776,6 +20802,10 @@ function AgentChatPaneContent({
 
         setDraft("");
         setAttachments(keepEmptyArray);
+        if (parallelStagedHeldPaths.length) {
+          for (const heldPath of parallelStagedHeldPaths) sentHeldAttachmentPathsRef.current.add(heldPath);
+          releaseSentHeldAttachments(sentHeldAttachmentPathsRef.current, optimisticOutgoingMessageRef.current, []);
+        }
         setContextAttachments(keepEmptyArray);
         setParallelChatMode(false);
         setParallelModelSlots(keepEmptyArray);
@@ -21234,7 +21264,6 @@ function AgentChatPaneContent({
       builtInBrowserContextItems: builtInBrowserContextSnapshot,
     };
     const hasPastedPrompt = hasPastedTextPromptAttachment(attachmentsSnapshot);
-    const isLiteralSlashCommand = isProviderSlashCommandInput(text);
     const isCodexGoalSlashCommand = sessionProvider === "codex" && isCodexGoalSlashInput(text);
     const suppressOptimisticOutgoing = isCodexGoalSlashCommand;
     const deferComposerClear = selectedSessionId == null;
@@ -21293,8 +21322,8 @@ function AgentChatPaneContent({
     // Reassigned with the snapshot below: once files kept on this device are
     // copied, the bubble names the copies, as the chat's own copy of the
     // message does, so the two match and the bubble gives way to it.
-    let selectedAttachmentsForOptimistic = isLiteralSlashCommand ? [] : attachmentsSnapshot;
-    const selectedContextAttachmentsForOptimistic = isLiteralSlashCommand ? [] : contextAttachmentsSnapshot;
+    let selectedAttachmentsForOptimistic = attachmentsSnapshot;
+    const selectedContextAttachmentsForOptimistic = contextAttachmentsSnapshot;
     const optimisticDisplayText = resolveOptimisticDisplayText(
       attachmentsSnapshot,
       contextAttachmentsSnapshot,
@@ -21350,13 +21379,14 @@ function AgentChatPaneContent({
         carriesComments: includeThreadComments && threadCommentsSessionAtSend != null,
         machineRests: chatComputerRestingAtSend,
         machineName: chatMachineNameAtSend,
+        ...(selectedSessionId ? {} : { copySavedElsewhere: true, fallbackAttachmentOwner: draftAttachmentOwnerBindingRef.current }),
       });
       if (selectedSessionId) reachedPin = deviceHeld.pin;
       // Copied files (held here, or saved on another machine) go by their paths on the chat's machine.
       if (deviceHeld.attachments !== attachmentsSnapshot) {
         attachmentsSnapshot = deviceHeld.attachments;
         unsentRestoreAtSend.attachments = attachmentsSnapshot;
-        if (!isLiteralSlashCommand) selectedAttachmentsForOptimistic = attachmentsSnapshot;
+        selectedAttachmentsForOptimistic = attachmentsSnapshot;
       }
       if (deviceHeld.stagedHeldPaths.length) {
         for (const path of deviceHeld.stagedHeldPaths) sentHeldAttachmentPathsRef.current.add(path);
@@ -21398,8 +21428,8 @@ function AgentChatPaneContent({
       const selectedFastModeChanged = deferredUpdate?.fastModeChanged === true;
       // A chat with no level of its own takes the one its control shows.
       const selectedReasoningChanged = deferredUpdate?.reasoningChanged === true;
-      const selectedAttachments = isLiteralSlashCommand ? [] : attachmentsSnapshot;
-      const selectedContextAttachments = isLiteralSlashCommand ? [] : contextAttachmentsSnapshot;
+      const selectedAttachments = attachmentsSnapshot;
+      const selectedContextAttachments = contextAttachmentsSnapshot;
       const optimisticEnvelope = (nextSessionId: string): AgentChatEventEnvelope =>
         buildOptimisticUserEnvelope(nextSessionId, optimisticDisplayText, selectedAttachmentsForOptimistic, selectedContextAttachments);
       const setOptimisticIfAllowed = (nextSessionId: string) => {

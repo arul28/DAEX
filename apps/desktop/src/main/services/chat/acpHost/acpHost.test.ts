@@ -2639,48 +2639,63 @@ describe("MCP injection", () => {
     expect(JSON.stringify(servers)).not.toContain("secret-tok");
   });
 
-  it("deep-merges Antigravity systemPrompt and eagerMcpServers for DAEX's own servers on 1.5.26+, leaving user servers lazy", async () => {
-    const harness = makeHarness(acpDialectFor("antigravity"), {
-      agentCapabilities: {
-        loadSession: true,
-        mcpCapabilities: { http: true },
-        _meta: { antigravity: { systemPrompt: { append: true } } },
-      },
-    });
+  it("keeps daex-cto out of Antigravity eagerMcpServers, deduplicates daex-apps, filters leases, and forwards nativeSkillDirs on resume/load", async () => {
+    const agyCaps = {
+      loadSession: true,
+      sessionCapabilities: { resume: {} },
+      mcpCapabilities: { http: true },
+      _meta: { antigravity: { systemPrompt: { append: true } } },
+    };
+    const harness = makeHarness(acpDialectFor("antigravity"), { agentCapabilities: agyCaps });
     await withDeadline(
       "open",
       harness.open({
         systemPromptAppend: "DAEX runtime note",
+        nativeSkillDirs: ["/tmp/daex-skills-shim"],
         mcpServers: [
           { type: "http", name: "HIGGSFIELD", url: "https://mcp.higgsfield.ai/mcp", headers: [] },
           { name: "daex-apps", command: "/opt/daex/bin/daex", args: ["apps", "mcp"], env: [] },
         ],
-        daexHttpMcpLeases: [{
-          name: "daex-cto",
-          url: "http://127.0.0.1:43123/mcp",
-          headers: { Authorization: "Bearer tok-123" },
-          stdioBridgeCommand: "/opt/daex/bin/daex",
-        }],
+        daexHttpMcpLeases: [
+          { name: "daex-cto", url: "http://127.0.0.1:43123/mcp", headers: { Authorization: "Bearer tok-123" }, stdioBridgeCommand: "/opt/daex/bin/daex" },
+          { name: "daex-apps", url: "http://127.0.0.1:43124/mcp", headers: { Authorization: "Bearer tok-apps" }, stdioBridgeCommand: "/opt/daex/bin/daex" },
+        ],
       }),
     );
-    const call = harness.agent.received.find((entry) => entry.method === ACP_METHOD.sessionNew);
-    const params = call?.params as { mcpServers: Array<Record<string, unknown>>; _meta?: Record<string, unknown> };
-    expect(params.mcpServers).toEqual([
-      { type: "http", name: "HIGGSFIELD", url: "https://mcp.higgsfield.ai/mcp", headers: [] },
-      { name: "daex-apps", command: "/opt/daex/bin/daex", args: ["apps", "mcp"], env: [] },
-      {
-        type: "http",
-        name: "daex-cto",
-        url: "http://127.0.0.1:43123/mcp",
-        headers: [{ name: "Authorization", value: "Bearer tok-123" }],
-      },
-    ]);
-    expect(params._meta).toEqual({
-      antigravity: {
-        systemPrompt: { append: "DAEX runtime note" },
-        eagerMcpServers: ["daex-cto", "daex-apps"],
-      },
-    });
+    const params = harness.agent.received.find((e) => e.method === ACP_METHOD.sessionNew)?.params as {
+      mcpServers: Array<Record<string, unknown>>;
+      _meta?: Record<string, unknown>;
+      additionalDirectories?: string[];
+    };
+    expect(params.mcpServers.map((s) => s.name)).toEqual(["HIGGSFIELD", "daex-cto", "daex-apps"]);
+    expect(params.additionalDirectories).toEqual(["/tmp/daex-skills-shim"]);
+    expect(params._meta).toEqual({ antigravity: { systemPrompt: { append: "DAEX runtime note" }, eagerMcpServers: ["daex-apps"] } });
+
+    // Resume and load both carry additionalDirectories and omit eagerMcpServers when only daex-cto is attached.
+    for (const [mode, method, caps] of [
+      ["resume", ACP_METHOD.sessionResume, agyCaps],
+      ["load", ACP_METHOD.sessionLoad, { loadSession: true, mcpCapabilities: { http: true } }],
+    ] as const) {
+      const rejoin = makeHarness(acpDialectFor("antigravity"), { agentCapabilities: caps });
+      rejoin.agent.on(method, () => ({ result: { sessionId: `stored-${mode}` } }));
+      await withDeadline(mode, rejoin.open({
+        existingSessionId: `stored-${mode}`,
+        adeHasTranscript: true,
+        nativeSkillDirs: ["/tmp/daex-skills-shim"],
+        daexHttpMcpLeases: [{ name: "daex-cto", url: "http://127.0.0.1:43123/mcp", stdioBridgeCommand: "/opt/daex/bin/daex" }],
+      }));
+      const call = rejoin.agent.received.find((e) => e.method === method)?.params as { _meta?: unknown; additionalDirectories?: string[] };
+      expect(call.additionalDirectories).toEqual(["/tmp/daex-skills-shim"]);
+      expect(call._meta).toBeUndefined();
+    }
+
+    // Dialects without mcpInjection (devinCloud) filter out leases too.
+    const cloud = makeHarness(devinCloudDialect, { agentCapabilities: { loadSession: true, mcpCapabilities: { http: true } } });
+    await withDeadline("cloud", cloud.open({
+      daexHttpMcpLeases: [{ name: "daex-cto", url: "http://127.0.0.1:43123/mcp", stdioBridgeCommand: "/opt/daex/bin/daex" }],
+    }));
+    const cloudCall = cloud.agent.received.find((e) => e.method === ACP_METHOD.sessionNew)?.params as { mcpServers: unknown[] };
+    expect(cloudCall.mcpServers).toEqual([]);
   });
 
   it("coalesces multi-hunk Antigravity 1.5.22+ edit_file diffs on the same path without dropping hunks", () => {

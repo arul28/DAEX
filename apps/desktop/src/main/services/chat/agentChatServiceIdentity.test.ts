@@ -1863,23 +1863,40 @@ describe("createAgentChatService", () => {
     });
 
     /**
-     * Droid can hand back a DIFFERENT session id on a re-ready of a runtime
-     * that otherwise survived — same handle, new conversation on the other end.
-     * Nothing else watches the id, so nothing else would notice.
+     * Direct `createSession` enforces the same live-redirect eligibility rule
+     * as `ensureIdentitySession` and `updateSession`, AND a pre-existing
+     * rehydrated Droid CTO session still re-stages its immutable prefix when
+     * Droid hands back a DIFFERENT session id on a re-ready.
      */
-    it("re-stages the CTO's immutable prefix when Droid re-readies onto a new session id", async () => {
+    it("refuses direct createSession CTO on Droid and re-stages prefix if a legacy Droid CTO re-readies onto a new session id", async () => {
       const { db, ctoStateService, ctoMemoryService } = await createCtoServices();
-      const { service } = createService({ ctoStateService, ctoMemoryService });
-      const session = await service.createSession({
+      const { service: firstService, sessionService } = createService({ ctoStateService, ctoMemoryService });
+      await expect(firstService.createSession({
         laneId: "lane-1",
         provider: "droid",
         model: "custom:claude-sonnet-5-thinking-32000",
         modelId: "droid/custom:claude-sonnet-5-thinking-32000",
         identityKey: "cto",
+      })).rejects.toThrow("steer a live turn");
+
+      // Rehydrate a pre-existing legacy Droid CTO session to verify Droid's
+      // session-id rotation still re-stages the CTO prefix.
+      const base = await firstService.createSession({
+        laneId: "lane-1",
+        provider: "droid",
+        model: "custom:claude-sonnet-5-thinking-32000",
+        modelId: "droid/custom:claude-sonnet-5-thinking-32000",
       });
+      writePersistedChatState(base.id, {
+        ...readPersistedChatState(base.id),
+        identityKey: "cto",
+      });
+      firstService.forceDisposeAll();
+
+      const { service } = createService({ ctoStateService, ctoMemoryService, sessionService });
       const turn = async (text: string): Promise<string> => {
         const before = mockState.droidPromptCalls.length;
-        await service.sendMessage({ sessionId: session.id, text });
+        await service.sendMessage({ sessionId: base.id, text });
         await vi.waitFor(() => {
           expect(mockState.droidPromptCalls.length).toBeGreaterThan(before);
         });

@@ -420,6 +420,7 @@ export type StartAccountCloudChat = {
 /** A file of a launch's first message: its name, how to read its bytes, and optional local cleanup once uploaded or discarded. */
 export type AccountCloudLaunchFile = {
   name: string;
+  intent?: "user_prompt";
   read: () => Promise<{ bytes: Uint8Array; contentType: string }>;
   release?: () => void;
 };
@@ -444,7 +445,13 @@ async function sendLaunchFiles(launchId: string, files: readonly AccountCloudLau
       const { bytes, contentType } = await file.read();
       const fileId = `f${index}-${launchId.slice(0, 8)}`;
       const uploaded = await upload(launchId, fileId, bytes, contentType);
-      sent.push({ fileId, name: file.name, contentType, sizeBytes: uploaded.sizeBytes });
+      sent.push({
+        fileId,
+        name: file.name,
+        contentType,
+        sizeBytes: uploaded.sizeBytes,
+        ...(file.intent === "user_prompt" ? { intent: "user_prompt" as const } : {}),
+      });
     } catch (error) {
       const reason = (error instanceof Error ? error.message : String(error)).replace(/[.\s]+$/, "");
       throw new Error(`${BRAND.NAME} couldn't send ${file.name} to ${BRAND.CLOUD_NAME}: ${reason}. Retry to send it again.`);

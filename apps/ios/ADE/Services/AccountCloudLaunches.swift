@@ -114,6 +114,7 @@ final class AccountCloudLaunchStore: ObservableObject {
     let name: String
     let contentType: String
     let data: Data
+    let intent: String?
   }
 
   @Published private(set) var entries: [Entry] = []
@@ -388,7 +389,7 @@ final class AccountCloudLaunchStore: ObservableObject {
     copilotAutoTier: String? = nil,
     displayText: String? = nil,
     contextAttachments: [RemoteJSONValue] = [],
-    files: [(name: String, contentType: String, data: Data)] = [],
+    files: [CloudLaunchUploadFile] = [],
     existingLane: (id: String, name: String)? = nil,
     existingBranch: String? = nil,
     newLaneName: String? = nil,
@@ -418,16 +419,24 @@ final class AccountCloudLaunchStore: ObservableObject {
     if fast { chat["fast"] = .bool(true) }
     // The server takes the files first, then a start that names each by id and size.
     let launchFiles = files.enumerated().map { index, file in
-      LaunchFile(fileId: "f\(index)-\(launchId.prefix(8))", name: file.name, contentType: file.contentType, data: file.data)
+      LaunchFile(
+        fileId: "f\(index)-\(launchId.prefix(8))",
+        name: file.name,
+        contentType: file.contentType,
+        data: file.data,
+        intent: file.intent
+      )
     }
     if !launchFiles.isEmpty {
-      chat["attachments"] = .array(launchFiles.map { file in
-        .object([
+      chat["attachments"] = .array(launchFiles.map { file -> RemoteJSONValue in
+        var entry: [String: RemoteJSONValue] = [
           "fileId": .string(file.fileId),
           "name": .string(file.name),
           "contentType": .string(file.contentType),
           "sizeBytes": .number(Double(file.data.count)),
-        ])
+        ]
+        if file.intent == "user_prompt" { entry["intent"] = .string("user_prompt") }
+        return .object(entry)
       })
       pendingFiles[launchId] = launchFiles
     }
@@ -455,7 +464,14 @@ final class AccountCloudLaunchStore: ObservableObject {
     // refuses the whole start; Retry sends this same body. Without them the
     // chat would lose its issue or run looser than the pick, so a start
     // whose own settings are over the cap is refused here, never sent bare.
-    guard let appArgs = cloudLaunchAppArgs(create: permission.create, message: message) else {
+    let cloudFileIntents: [String?]? = launchFiles.contains(where: { $0.intent == "user_prompt" })
+      ? launchFiles.map { file -> String? in file.intent == "user_prompt" ? "user_prompt" : nil }
+      : nil
+    guard let appArgs = cloudLaunchAppArgs(
+      create: permission.create,
+      message: message,
+      cloudFileIntents: cloudFileIntents
+    ) else {
       pendingFiles[launchId] = nil
       entries.insert(Entry(
         launchId: launchId,

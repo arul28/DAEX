@@ -219,7 +219,15 @@ import {
   rememberAttachmentMachine,
   rememberDraftAttachmentSource,
 } from "./draftAttachmentSources";
-import { holdAttachmentBytes, isHeldAttachmentPath, releaseHeldAttachments } from "./heldChatAttachments";
+import {
+  holdAttachmentBytes,
+  isHeldAttachmentPath,
+  releaseHeldAttachments,
+} from "./heldChatAttachments";
+import {
+  collectCopiedComposerAttachmentIds,
+  restoreCopiedComposerAttachments,
+} from "./composerAttachmentClipboard";
 import { ChatComposerShell } from "./ChatComposerShell";
 import { ComposerSmartLinkMenu } from "./ComposerSmartLinkMenu";
 import { smartLinkChipMarkSvg } from "./smartLinkChipMark";
@@ -486,12 +494,16 @@ export function resolveCloudSendBlock(input: {
   hasEligibleModels: boolean;
   modelReady: boolean;
   hasContent: boolean;
+  unsupportedAttachmentReason?: string | null;
 }): CloudSendBlock | null {
   if (!input.hasEligibleModels) {
     return { reason: CURSOR_CLOUD_MODELS_NOT_LOADED_MESSAGE, notify: true };
   }
   if (!input.modelReady) {
     return { reason: CURSOR_CLOUD_MODEL_BLOCKED_MESSAGE, notify: true };
+  }
+  if (input.unsupportedAttachmentReason) {
+    return { reason: input.unsupportedAttachmentReason, notify: true };
   }
   if (!input.hasContent) {
     return { reason: CURSOR_CLOUD_SEND_EMPTY_CONTENT_MESSAGE, notify: false };
@@ -3260,7 +3272,10 @@ function AgentChatComposerImpl({
   const cloudHasEligibleModels = cloudLaunch?.hasEligibleModels ?? true;
   const cloudModeActive = cloudLaunch?.active ?? false;
   const cloudTargetLabel = cloudLaunch ? CLOUD_LANE_LABELS[cloudLaunch.provider] : "the cloud";
-  const cloudFileAttachmentsDelivered = cloudLaunch?.provider === "devin";
+  // Neither Cursor Cloud nor Devin Cloud launch APIs accept file/image attachments yet.
+  const cloudLaunchUnsupportedAttachmentReason = cloudCanLaunch && cloudModeActive && attachments.length > 0
+    ? `${cloudTargetLabel} doesn't support file or image attachments on launch. Remove them to send this chat.`
+    : null;
   // Cursor-only controls (the service-tier picker) key off this, so a Devin
   // cloud chat must not turn it on.
   const cursorCloudSessionActive = (cloudModeActive || cursorRuntime === "cloud") && cloudLaunch?.provider !== "devin";
@@ -8137,11 +8152,17 @@ function AgentChatComposerImpl({
     const { text, labels } = serializeComposerDom(range.cloneContents());
     if (!text) return false;
 
+    const attachmentIds = collectCopiedComposerAttachmentIds(
+      text,
+      attachmentsRef.current,
+      latestComposerMachineBindingRef.current,
+    );
+
     clipboard.setData("text/plain", text);
     try {
       clipboard.setData(
         COMPOSER_CLIPBOARD_MIME,
-        serializeComposerClipboard(buildComposerClipboardPayload(text, labels)),
+        serializeComposerClipboard(buildComposerClipboardPayload(text, labels, attachmentIds)),
       );
     } catch {
       // A platform that refuses the custom MIME type still gets canonical
@@ -8168,6 +8189,43 @@ function AgentChatComposerImpl({
   };
 
   /**
+   * Collect attachment paths whose chips live exclusively inside the current
+   * rich-editor selection and will therefore be deleted when pasting over it.
+   */
+  const collectReplacedAttachmentPathsInSelection = (): Set<string> => {
+    const replaced = new Set<string>();
+    const editor = useRichComposer ? richEditorRef.current : null;
+    if (!editor) return replaced;
+    const selection = window.getSelection();
+    const activeRange = selection && selection.rangeCount > 0 && editor.contains(selection.getRangeAt(0).commonAncestorContainer)
+      ? selection.getRangeAt(0)
+      : richSelectionRef.current && editor.contains(richSelectionRef.current.commonAncestorContainer)
+        ? richSelectionRef.current
+        : null;
+    if (!activeRange || activeRange.collapsed) return replaced;
+    const chips = Array.from(editor.querySelectorAll<HTMLElement>("[data-composer-attachment-path]"));
+    const remainingOutside = new Set<string>();
+    const inside = new Set<string>();
+    const chipRange = document.createRange();
+    for (const chip of chips) {
+      const path = chip.dataset.composerAttachmentPath;
+      if (!path) continue;
+      chipRange.selectNode(chip);
+      const overlaps = activeRange.compareBoundaryPoints(Range.START_TO_END, chipRange) > 0
+        && activeRange.compareBoundaryPoints(Range.END_TO_START, chipRange) < 0;
+      if (overlaps) {
+        inside.add(path);
+      } else {
+        remainingOutside.add(path);
+      }
+    }
+    for (const path of inside) {
+      if (!remainingOutside.has(path)) replaced.add(path);
+    }
+    return replaced;
+  };
+
+  /**
    * Restore chips from an ADE clipboard payload. Registering the labels first
    * is what makes a cross-chat paste work: the rebuild filter only promotes a
    * mention token it has a label for, and a new chat's registry starts empty.
@@ -8181,9 +8239,43 @@ function AgentChatComposerImpl({
       onMentionLabelChange?.(chip.token, chip.label);
     }
 
+    let pastedText = payload.text;
+    let addedAttachments: AgentChatFileRef[] = [];
+    if (payload.attachments?.length && !attachmentPersistenceUnavailableReason && !composerInputLocked) {
+      const replacedPaths = collectReplacedAttachmentPathsInSelection();
+      const effectiveExisting = replacedPaths.size
+        ? attachmentsRef.current.filter((candidate) => !replacedPaths.has(candidate.path))
+        : attachmentsRef.current;
+      const effectiveSlotsUsed = Math.max(0, attachmentSlotsUsed - replacedPaths.size);
+      const maxAdded = parallelChatMode
+        ? Math.max(0, PARALLEL_CHAT_MAX_ATTACHMENTS - effectiveSlotsUsed)
+        : undefined;
+      const pasted = restoreCopiedComposerAttachments({
+        text: payload.text,
+        refs: payload.attachments,
+        existingAttachments: effectiveExisting,
+        maxAdded,
+      });
+      pastedText = pasted.text;
+      addedAttachments = pasted.added;
+      if (pasted.limitSkipped.length > 0) {
+        setAttachError(`You can attach up to ${PARALLEL_CHAT_MAX_ATTACHMENTS} files for parallel launch.`);
+      } else if (pasted.dropped.length > 0) {
+        const names = pasted.dropped
+          .map((item) => basenameCrossPlatform(item.path) || "attachment")
+          .slice(0, 2)
+          .join(", ");
+        setAttachError(
+          pasted.dropped.length === 1
+            ? `Couldn't paste ${names} — attach the file again directly.`
+            : `Couldn't paste ${pasted.dropped.length} files (${names}) — attach them again directly.`,
+        );
+      }
+    }
+
     event.preventDefault();
     if (useRichComposer) {
-      insertRichTextQuietly(payload.text, {
+      insertRichTextQuietly(pastedText, {
         inputType: "insertFromPaste",
         restoreSelection: true,
         after: () => {
@@ -8191,15 +8283,20 @@ function AgentChatComposerImpl({
           tokenizeSmartLinksInEditor({ skipSync: true });
         },
       });
+      // Add restored attachments AFTER `insertRichTextQuietly` removes any
+      // chip that the paste replaced, so pasting an attachment on top of
+      // itself is never removed right after being added.
+      for (const attachment of addedAttachments) onAddAttachment(attachment);
       return true;
     }
 
+    for (const attachment of addedAttachments) onAddAttachment(attachment);
     const node = event.currentTarget instanceof HTMLTextAreaElement ? event.currentTarget : null;
     if (!node) return true;
     const currentDraft = getComposerDraft();
     const start = node.selectionStart ?? currentDraft.length;
     const end = node.selectionEnd ?? start;
-    const normalized = normalizeComposerNewlines(payload.text);
+    const normalized = normalizeComposerNewlines(pastedText);
     const next = `${currentDraft.slice(0, start)}${normalized}${currentDraft.slice(end)}`;
     const nextCaret = start + normalized.length;
     onDraftChange(next);
@@ -8803,11 +8900,10 @@ function AgentChatComposerImpl({
       const block = resolveCloudSendBlock({
         hasEligibleModels: cloudHasEligibleModels,
         modelReady: cloudModelReady,
-        // The launch prompt carries typed text, issue context, and delivered
-        // file attachments — visual-context items are not part of it, so a
-        // visual-only draft must stay blocked rather than launch with "".
-        hasContent: trimmed.length > 0 || contextAttachmentCount > 0
-          || (cloudFileAttachmentsDelivered && attachments.length > 0),
+        // The launch prompt carries typed text and issue context; file/image
+        // attachments are blocked honestly rather than silently dropped.
+        hasContent: trimmed.length > 0 || contextAttachmentCount > 0,
+        unsupportedAttachmentReason: cloudLaunchUnsupportedAttachmentReason,
       });
       if (block) {
         if (block.notify) onSubmitBlocked?.(block.reason);
@@ -8844,7 +8940,7 @@ function AgentChatComposerImpl({
     closeCommandMenu();
     if (attachmentSessionRef.current === null) draftSendOpensSessionRef.current = true;
     onSubmit();
-  }, [sendBlocked, onSendBlocked, activeTurnHasContent, closeCommandMenu, attachments.length, backgroundLaunchBusy, busy, cloudFileAttachmentsDelivered, cloudSessionLinked, composerInputLocked, contextAttachmentCount, contextAttachments, cloudCanLaunch, cloudHasEligibleModels, cloudModeActive, cloudModelReady, getComposerDraft, onDraftChange, onSubmit, onSubmitBlocked, onSubmitToCloud, pendingImageAttachments.length, pendingInput, pendingRedirectActive, parallelChatMode, parallelLaunchBusy, parallelModelSlots.length, singleModelBlockedMessage, singleModelReady]);
+  }, [sendBlocked, onSendBlocked, activeTurnHasContent, closeCommandMenu, attachments.length, backgroundLaunchBusy, busy, cloudLaunchUnsupportedAttachmentReason, cloudSessionLinked, composerInputLocked, contextAttachmentCount, contextAttachments, cloudCanLaunch, cloudHasEligibleModels, cloudModeActive, cloudModelReady, getComposerDraft, onDraftChange, onSubmit, onSubmitBlocked, onSubmitToCloud, pendingImageAttachments.length, pendingInput, pendingRedirectActive, parallelChatMode, parallelLaunchBusy, parallelModelSlots.length, singleModelBlockedMessage, singleModelReady]);
 
   const submitActiveTurnDraft = useCallback(() => {
     if (effectiveActiveTurnSendMode === "queue") {
@@ -8935,13 +9031,13 @@ function AgentChatComposerImpl({
       hasEligibleModels: cloudHasEligibleModels,
       modelReady: cloudModelReady,
       // Match the predicate of the path the send will actually take: a fresh
-      // launch delivers text + issue context + file attachments, while a
-      // linked reply rides submit, which accepts composer context and folded
-      // pasted prompts, but not ordinary file-only payloads.
+      // launch delivers text + issue context (file/image attachments are blocked
+      // on launch), while a linked reply rides submit, which accepts composer
+      // context and folded pasted prompts, but not ordinary file-only payloads.
       hasContent: cloudCanLaunch
         ? draft.trim().length > 0 || contextAttachmentCount > 0
-          || (cloudFileAttachmentsDelivered && attachments.length > 0)
         : hasComposerContextContent || hasPastedTextPromptAttachment(attachments),
+      unsupportedAttachmentReason: cloudLaunchUnsupportedAttachmentReason,
     })
     : null;
   const hasPendingImageAttachments = pendingImageAttachments.length > 0;

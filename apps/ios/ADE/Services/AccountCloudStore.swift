@@ -487,7 +487,9 @@ final class AccountCloudStore: ObservableObject {
         let fileId = "f\(index)-\(launchId.prefix(8))"
         do {
           let size = try await client.uploadLaunchFile(launchId: launchId, fileId: fileId, data: file.data, contentType: file.contentType)
-          attachments.append(["fileId": fileId, "name": String(file.name.prefix(200)), "contentType": file.contentType, "sizeBytes": size, "launchId": launchId])
+          var attachment: [String: Any] = ["fileId": fileId, "name": String(file.name.prefix(200)), "contentType": file.contentType, "sizeBytes": size, "launchId": launchId]
+          if file.intent == "user_prompt" { attachment["intent"] = "user_prompt" }
+          attachments.append(attachment)
         } catch {
           return .failed("\(Brand.name) couldn't send \(file.name). \(cloudServerFailureMessage(error))")
         }
@@ -1203,6 +1205,14 @@ struct CloudQueuedFile {
   let name: String
   let contentType: String
   let data: Data
+  let intent: String?
+
+  init(name: String, contentType: String, data: Data, intent: String? = nil) {
+    self.name = name
+    self.contentType = contentType
+    self.data = data
+    self.intent = intent
+  }
 }
 
 /// A message with files to a sleeping ADE Cloud chat whose computer runs an

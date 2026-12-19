@@ -91,6 +91,30 @@ export function hashSpawnInvocation(plan: Pick<AcpSpawnPlan, "command" | "args">
   return hash.digest("hex").slice(0, 16);
 }
 
+/**
+ * Per-chat identity/lineage environment variables that must never be shared
+ * across pooled ACP processes (Scout chats and Scout-spawned child chats on
+ * pooled dialects such as Kimi, Grok, and Devin). When any of these is set,
+ * the pool isolates the chat into its own private process so `ADE_CHAT_SESSION_ID`
+ * and lineage env vars stay bound to the owning chat.
+ */
+const SCOUT_OR_CHILD_PRIVATE_ENV_KEYS = [
+  "ADE_PARENT_CHAT_SESSION_ID",
+  "DAEX_PARENT_CHAT_SESSION_ID",
+  "ADE_SPAWN_KIND",
+  "DAEX_SPAWN_KIND",
+  "ADE_BOT_SUBJECT_ID",
+  "DAEX_BOT_SUBJECT_ID",
+] as const;
+
+export function envRequiresPrivateAcpProcess(env: NodeJS.ProcessEnv | undefined): boolean {
+  if (!env) return false;
+  return SCOUT_OR_CHILD_PRIVATE_ENV_KEYS.some((key) => {
+    const value = env[key];
+    return typeof value === "string" && value.trim().length > 0;
+  });
+}
+
 export function buildAcpPoolKey(parts: AcpPoolKeyParts): string {
   const base = `${parts.providerId}:${parts.cwd}:${parts.envHash}:${parts.invocationHash}:g${parts.loginGeneration ?? 0}`;
   return parts.privateToken ? `${base}:${parts.privateToken}` : base;
@@ -238,7 +262,9 @@ export function createAcpSessionPool(): AcpSessionPool {
       connection.dispose("handshake failed");
       throw error;
     }
-    const isPrivate = args.dialect.oneProcessPerSession || args.privateProcess === true;
+    const isPrivate = args.dialect.oneProcessPerSession
+      || args.privateProcess === true
+      || envRequiresPrivateAcpProcess(args.spawnPlan.env);
     generationCounter += 1;
     const entry: PoolEntry = {
       providerId: args.dialect.providerId,
@@ -258,7 +284,9 @@ export function createAcpSessionPool(): AcpSessionPool {
 
   return {
     acquire: async (args: AcquireAcpConnectionArgs) => {
-      const isPrivate = args.dialect.oneProcessPerSession || args.privateProcess === true;
+      const isPrivate = args.dialect.oneProcessPerSession
+        || args.privateProcess === true
+        || envRequiresPrivateAcpProcess(args.spawnPlan.env);
       const poolKey = buildAcpPoolKey({
         providerId: args.dialect.providerId,
         cwd: args.spawnPlan.cwd,

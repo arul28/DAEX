@@ -363,7 +363,9 @@ export const devinDialect = defineAcpDialect({
     return devinPermissionModeFromAcpPermissionMode(mode) ?? "accept-edits";
   },
   // A refused Plan or Ask would leave the session in `accept-edits`, which edits.
-  modeSetupRequired: (nativeMode) => nativeMode === "plan" || nativeMode === "ask",
+  // A refused Bypass would leave Devin in `accept-edits` while DAEX recorded
+  // `openedModeValue: "bypass"` (`chatRunsAtFullAccess`).
+  modeSetupRequired: (nativeMode) => nativeMode === "plan" || nativeMode === "ask" || nativeMode === "bypass",
 
   // `session/cancel` as a request answers -32601; only the notification form
   // is accepted (verified 3000.11.3 and 3000.15.14, like the other four CLIs).

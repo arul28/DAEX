@@ -546,8 +546,13 @@ export const grokDialect = defineAcpDialect({
   postSessionNewNotifications: ({ permissionMode }) => {
     // Only send the legacy ask-mode notification when the chat is actually in
     // an asking/plan posture; sending `auto_mode: false, permission_mode: "ask"`
-    // in `full-auto`/`auto`/`auto-edit` would downgrade builds that honor it.
-    if (permissionMode === "full-auto" || permissionMode === "auto" || permissionMode === "auto-edit") {
+    // in `yolo`/`full-auto`/`auto`/`auto-edit` would downgrade builds that honor it.
+    if (
+      permissionMode === "yolo"
+      || permissionMode === "full-auto"
+      || permissionMode === "auto"
+      || permissionMode === "auto-edit"
+    ) {
       return [];
     }
     return [

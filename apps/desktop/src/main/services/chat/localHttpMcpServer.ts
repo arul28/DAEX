@@ -7,11 +7,32 @@ import type { ZodTypeAny } from "zod";
 
 import { esmWithCjsFallback } from "../shared/esmWithCjsFallback";
 
+export type LocalHttpMcpToolAnnotations = {
+  title?: string;
+  readOnlyHint?: boolean;
+  destructiveHint?: boolean;
+  idempotentHint?: boolean;
+  openWorldHint?: boolean;
+};
+
 export type LocalHttpMcpTool = {
   name: string;
   description: string;
   inputSchema?: Record<string, ZodTypeAny>;
+  annotations?: LocalHttpMcpToolAnnotations;
+  meta?: Record<string, unknown>;
   handler: (args: Record<string, unknown>) => Promise<string> | string;
+};
+
+export type CreateLocalHttpMcpServerOptions = {
+  name: string;
+  version?: string;
+  /** Optional MCP `initialize.instructions` (e.g. written to `instructions.md` by Antigravity). */
+  instructions?: string;
+  /** Static tool list (backwards-compatible; ignored when `getTools` is provided). */
+  tools?: readonly LocalHttpMcpTool[];
+  /** Dynamic per-request tool provider so `tools/list` immediately reflects loaded packs. */
+  getTools?: () => readonly LocalHttpMcpTool[];
 };
 
 export type LocalHttpMcpServerConfig = {
@@ -109,14 +130,12 @@ export function statusCodeForRequestError(error: unknown): number {
  * and avoids pulling `@factory/droid-sdk` + `libsodium-sumo` into `cli.cjs`,
  * `bootstrap.cjs`, or `main.cjs`.
  */
-export function createLocalHttpMcpServer(options: {
-  name: string;
-  version?: string;
-  tools: readonly LocalHttpMcpTool[];
-}): LocalHttpMcpServer {
+export function createLocalHttpMcpServer(options: CreateLocalHttpMcpServerOptions): LocalHttpMcpServer {
   const serverName = options.name;
   const serverVersion = options.version ?? "1.0.0";
-  const tools = options.tools;
+  const serverInstructions = options.instructions?.trim() || undefined;
+  const staticTools = options.tools ?? [];
+  const getTools = options.getTools;
 
   let active: {
     server: http.Server;
@@ -145,8 +164,12 @@ export function createLocalHttpMcpServer(options: {
     const closeRequestResources = (): Promise<void> =>
       Promise.allSettled([transport?.close(), server?.close()]).then(() => {});
     try {
-      server = new state.sdk.McpServer({ name: serverName, version: serverVersion });
-      for (const sdkTool of tools) {
+      server = new state.sdk.McpServer(
+        { name: serverName, version: serverVersion },
+        serverInstructions ? { instructions: serverInstructions } : undefined,
+      );
+      const currentTools = getTools ? getTools() : staticTools;
+      for (const sdkTool of currentTools) {
         server.registerTool(
           sdkTool.name,
           {
@@ -154,6 +177,8 @@ export function createLocalHttpMcpServer(options: {
             // Always pass an inputSchema shape (`{}` when omitted) so MCP SDK
             // invokes `(args, extra)` rather than `(extra)` with no args.
             inputSchema: (sdkTool.inputSchema ?? {}) as Record<string, ZodTypeAny>,
+            ...(sdkTool.annotations ? { annotations: sdkTool.annotations } : {}),
+            ...(sdkTool.meta ? { _meta: sdkTool.meta } : {}),
           },
           async (input: Record<string, unknown>) => {
             const text = await sdkTool.handler(input);
