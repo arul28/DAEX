@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import { cutTextAtCodePoint } from "../../../shared/codePointText";
 import { lookupOpenPrForBranch } from "./ghOpenPrLookup";
 import { resolveGithubSshAliasUrl } from "../github/githubSshAlias";
 import { runGitPushOrThrow } from "./gitPushFailure";
@@ -620,17 +621,8 @@ export function createGitOperationsService({
     const renames = new Map<string, string>();
     const res = await runGit(["diff", "--cached", "--name-status", "-M", "-z"], { cwd: worktreePath, timeoutMs: 15_000 });
     if (res.exitCode !== 0) return renames;
-    const fields = res.stdout.split("\0");
-    for (let index = 0; index < fields.length - 1;) {
-      const status = fields[index] ?? "";
-      if (status.startsWith("R")) {
-        const oldPath = fields[index + 1];
-        const newPath = fields[index + 2];
-        if (oldPath && newPath) renames.set(newPath, oldPath);
-        index += 3;
-      } else {
-        index += status.startsWith("C") ? 3 : 2;
-      }
+    for (const record of parseNameStatusRecords(res.stdout)) {
+      if (record.letter === "R" && record.oldPath) renames.set(record.path, record.oldPath);
     }
     return renames;
   }
@@ -1572,7 +1564,7 @@ export function createGitOperationsService({
       const message = res.trimEnd();
       const MAX = 8000;
       if (message.length > MAX) {
-        return `${message.slice(0, MAX)}\n\n...(truncated)...\n`;
+        return `${cutTextAtCodePoint(message, MAX)}\n\n...(truncated)...\n`;
       }
       return message;
     },

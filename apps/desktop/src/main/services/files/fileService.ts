@@ -676,19 +676,22 @@ function capGitDecorationEntries(
   // budget runs out before 20,000 entries do — and truncating an unsorted list
   // drops whatever git happened to report last, not the deep tail. So order by
   // depth whenever either budget is in play, not just the entry one.
-  let totalBytes = 0;
-  for (const entry of entries) totalBytes += sizeOf(entry);
-  const ordered = entries.length <= MAX_GIT_DECORATION_ENTRIES && totalBytes <= byteBudget
-    ? entries
-    : entries
-      .map((entry) => ({ entry, depth: depthOf(entry) }))
-      .sort((left, right) => left.depth - right.depth || left.entry.path.localeCompare(right.entry.path))
-      .map(({ entry }) => entry);
+  if (entries.length <= MAX_GIT_DECORATION_ENTRIES) {
+    let totalBytes = 0;
+    for (const entry of entries) {
+      totalBytes += sizeOf(entry);
+      if (totalBytes > byteBudget) break;
+    }
+    if (totalBytes <= byteBudget) return { entries, bytesUsed: totalBytes };
+  }
+  const ordered = entries
+    .map((entry) => ({ entry, depth: depthOf(entry) }))
+    .sort((left, right) => left.depth - right.depth || left.entry.path.localeCompare(right.entry.path));
   const limit = Math.min(ordered.length, MAX_GIT_DECORATION_ENTRIES);
   const out: FileTreeStatusEntry[] = [];
   let bytesUsed = 0;
   for (let i = 0; i < limit; i++) {
-    const entry = ordered[i];
+    const { entry } = ordered[i];
     const entryBytes = sizeOf(entry);
     // Skip rather than stop: one very long path near the budget edge must not
     // forfeit the room that every shorter path after it would still fit in.
@@ -1002,18 +1005,17 @@ export function createFileService({
   };
 
   const resolveKnownWorkspaceOpenPath = async (requestedPath: string): Promise<FilesOpenExternalPathResult | null> => {
-    const trimmedPath = requestedPath.trim();
-    if (!trimmedPath || trimmedPath.includes("\0")) {
+    if (!requestedPath.trim() || requestedPath.includes("\0")) {
       throw new Error("Invalid external path.");
     }
-    if (!path.isAbsolute(trimmedPath)) {
+    if (!path.isAbsolute(requestedPath)) {
       throw new Error("External path must be absolute.");
     }
 
     let realPath: string;
     let stat: fs.Stats;
     try {
-      realPath = await nonAsarFs.promises.realpath(trimmedPath);
+      realPath = await nonAsarFs.promises.realpath(requestedPath);
       stat = await nonAsarFs.promises.stat(realPath);
     } catch (error) {
       if ((error as NodeJS.ErrnoException | null)?.code === "ENOENT") {

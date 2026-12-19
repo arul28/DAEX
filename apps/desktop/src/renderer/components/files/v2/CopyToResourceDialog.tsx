@@ -187,8 +187,7 @@ export function CopyToResourceDialog() {
   const runCopy = useCallback(
     async (conflictMode: CopyConflictMode) => {
       if (!request || !selectedOption || selectedOption.disabledReason) return;
-      const trimmedDest = destPath.trim();
-      if (!trimmedDest) {
+      if (!destPath.trim()) {
         setError("Enter a destination path.");
         return;
       }
@@ -215,7 +214,7 @@ export function CopyToResourceDialog() {
           destination: {
             files: destFiles,
             workspaceId: destWorkspace.id,
-            path: trimmedDest,
+            path: destPath,
           },
           isDirectory: request.isDirectory === true,
           conflictMode,

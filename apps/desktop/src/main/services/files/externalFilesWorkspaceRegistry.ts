@@ -50,8 +50,8 @@ export function createExternalFilesWorkspaceRegistry(maxWorkspaces = 100): Exter
       }
     },
     openPath: async (args: FilesOpenExternalPathArgs): Promise<FilesOpenExternalPathResult> => {
-      const requestedPath = args.path.trim();
-      if (!requestedPath || requestedPath.includes("\0")) {
+      const requestedPath = args.path;
+      if (!requestedPath.trim() || requestedPath.includes("\0")) {
         throw new Error("Invalid external path.");
       }
       if (!path.isAbsolute(requestedPath)) {

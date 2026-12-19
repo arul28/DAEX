@@ -1010,15 +1010,18 @@ export function safeReadText(absPath: string, maxBytes: number): string {
 
 // ── Path normalization ─────────────────────────────────────────────
 
+function stripRelativePrefix(relPath: string): string {
+  return relPath.replace(/^\.\/+/, "").replace(/^\/+/, "");
+}
+
 /** Normalize a portable path, including Windows separators received on another OS. */
 export function normalizeRelative(relPath: string): string {
-  return normalizeNativeRelative(relPath.replace(/\\/g, "/"));
+  return stripRelativePrefix(relPath.replace(/\\/g, "/"));
 }
 
 /** In an on-disk POSIX filename a backslash is data, even next to a real slash. */
 export function normalizeNativeRelative(relPath: string): string {
-  const value = path.sep === "\\" ? relPath.replace(/\\/g, "/") : relPath;
-  return value.replace(/^\.\/+/, "").replace(/^\/+/, "");
+  return path.sep === "\\" ? normalizeRelative(relPath) : stripRelativePrefix(relPath);
 }
 
 // ── Binary detection ───────────────────────────────────────────────

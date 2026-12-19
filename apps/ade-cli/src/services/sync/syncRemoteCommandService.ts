@@ -1602,7 +1602,7 @@ function parseAgentChatTurnFileDiffArgs(value: Record<string, unknown>): AgentCh
     sessionId: requireString(value.sessionId, "chat.getTurnFileDiff requires sessionId."),
     beforeSha: requireString(value.beforeSha, "chat.getTurnFileDiff requires beforeSha."),
     afterSha: requireString(value.afterSha, "chat.getTurnFileDiff requires afterSha."),
-    filePath: requireGitPath(value.filePath, "chat.getTurnFileDiff requires filePath."),
+    filePath: requireFilePath(value.filePath, "chat.getTurnFileDiff requires filePath."),
   };
 }
 
@@ -3508,25 +3508,26 @@ function boundTranscriptEntriesByChars(
   return { entries: bounded, truncated };
 }
 
-// Whitespace can distinguish two tracked files. Validate the same nonblank
-// input as requireString, but give git the path the client selected.
-function requireGitPath(value: unknown, message: string): string {
-  if (typeof value !== "string" || !value.trim()) throw new Error(message);
+// Validation must not trim a path into the name of a different file.
+function isNonblankPath(value: unknown): value is string {
+  return typeof value === "string" && value.trim().length > 0;
+}
+
+function requireFilePath(value: unknown, message: string): string {
+  if (!isNonblankPath(value)) throw new Error(message);
   return value;
 }
 
 function parseGitFileActionArgs(value: Record<string, unknown>, action: string): GitFileActionArgs {
   return {
     laneId: requireString(value.laneId, `${action} requires laneId.`),
-    path: requireGitPath(value.path, `${action} requires path.`),
+    path: requireFilePath(value.path, `${action} requires path.`),
   };
 }
 
 function parseGitBatchFileActionArgs(value: Record<string, unknown>, action: string): GitBatchFileActionArgs {
   const laneId = requireString(value.laneId, `${action} requires laneId.`);
-  const paths = Array.isArray(value.paths)
-    ? value.paths.filter((item): item is string => typeof item === "string" && item.trim().length > 0)
-    : [];
+  const paths = Array.isArray(value.paths) ? value.paths.filter(isNonblankPath) : [];
   if (!paths.length) throw new Error(`${action} requires paths.`);
   return { laneId, paths };
 }
@@ -3537,7 +3538,7 @@ function parseWriteTextAtomicArgs(value: Record<string, unknown>): WriteTextAtom
   }
   return {
     laneId: requireString(value.laneId, "files.writeTextAtomic requires laneId."),
-    path: requireString(value.path, "files.writeTextAtomic requires path."),
+    path: requireFilePath(value.path, "files.writeTextAtomic requires path."),
     text: value.text,
   };
 }
@@ -3603,7 +3604,7 @@ function parseGitCommitReachabilityArgs(value: Record<string, unknown>): { laneI
 function parseGitGetFileHistoryArgs(value: Record<string, unknown>): GitGetFileHistoryArgs {
   return {
     laneId: requireString(value.laneId, "git.getFileHistory requires laneId."),
-    path: requireGitPath(value.path, "git.getFileHistory requires path."),
+    path: requireFilePath(value.path, "git.getFileHistory requires path."),
     limit: asOptionalNumber(value.limit),
   };
 }
@@ -3706,7 +3707,7 @@ function parseGetDiffChangesArgs(value: Record<string, unknown>): GetDiffChanges
 function parseGetFileDiffArgs(value: Record<string, unknown>): GetFileDiffArgs {
   return {
     laneId: requireString(value.laneId, "git.getFile requires laneId."),
-    path: requireGitPath(value.path, "git.getFile requires path."),
+    path: requireFilePath(value.path, "git.getFile requires path."),
     mode: requireString(value.mode, "git.getFile requires mode.") as GetFileDiffArgs["mode"],
     ...(asTrimmedString(value.compareRef) ? { compareRef: asTrimmedString(value.compareRef)! } : {}),
     ...(asTrimmedString(value.compareTo) ? { compareTo: value.compareTo as GetFileDiffArgs["compareTo"] } : {}),
@@ -3718,7 +3719,7 @@ function parseGetFileDiffArgs(value: Record<string, unknown>): GetFileDiffArgs {
 function parseGetFilePatchArgs(value: Record<string, unknown>): GetFileDiffArgs {
   return {
     laneId: requireString(value.laneId, "git.getFilePatch requires laneId."),
-    path: requireGitPath(value.path, "git.getFilePatch requires path."),
+    path: requireFilePath(value.path, "git.getFilePatch requires path."),
     mode: requireString(value.mode, "git.getFilePatch requires mode.") as GetFileDiffArgs["mode"],
     ...(asTrimmedString(value.compareRef) ? { compareRef: asTrimmedString(value.compareRef)! } : {}),
     ...(asTrimmedString(value.compareTo) ? { compareTo: value.compareTo as GetFileDiffArgs["compareTo"] } : {}),

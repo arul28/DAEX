@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import nodePath from "node:path";
 import type { AgentChatGetTurnFileDiffArgs, AgentChatTurnFileDiff } from "../../../shared/types";
-import { appendDiffTruncationNotice, blobTextAsCheckedOut, gitShowText, gitShowTwoTexts, MAX_DIFF_SIDE_TEXT_BYTES } from "../diffs/diffService";
+import { blobTextAsCheckedOut, formatBlobBytes, gitShowText, gitShowTwoTexts, MAX_DIFF_SIDE_TEXT_BYTES } from "../diffs/diffService";
 import { isPathInside } from "../shared/pathCompare";
 
 type DiffSide = {
@@ -51,13 +51,7 @@ export async function getTurnFileDiffFromGit(
       // is exactly how a deletion renders.
       return { exists: false, text: "" };
     }
-    if (buf.includes(0)) return { exists: true, text: "", isBinary: true };
-    if (buf.length <= MAX_DIFF_SIDE_TEXT_BYTES) return { exists: true, text: buf.toString("utf8") };
-    return {
-      exists: true,
-      text: appendDiffTruncationNotice(buf.subarray(0, MAX_DIFF_SIDE_TEXT_BYTES).toString("utf8")),
-      isTruncated: true,
-    };
+    return formatBlobBytes(buf, MAX_DIFF_SIDE_TEXT_BYTES);
   };
 
   const uncommitted = arg.afterSha === arg.beforeSha;

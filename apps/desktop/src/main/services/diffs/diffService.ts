@@ -1,9 +1,10 @@
 import fs from "node:fs";
 import path from "node:path";
+import { StringDecoder } from "node:string_decoder";
 import type { createLaneService } from "../lanes/laneService";
 import { parseNameStatusRecords, runGit } from "../git/git";
 import { readHeadShaViaFs, readRefIdentityViaFs } from "../git/gitHeadFs";
-import { gitStatusRecordsZ, parseNumstatRecordsZ, PATH_ESCAPES_ROOT_MESSAGE, resolvePathWithinRoot } from "../shared/utils";
+import { gitStatusRecordsZ, normalizeNativeRelative, parseNumstatRecordsZ, PATH_ESCAPES_ROOT_MESSAGE, resolvePathWithinRoot } from "../shared/utils";
 import { AdeExpectedError } from "../../../shared/expectedError";
 import type { BranchDiffChanges, DiffChanges, DiffLineStats, DiffMode, FileDiff, FileChange, FilePatch } from "../../../shared/types";
 import { isAdeDirName } from "../../../shared/adeDirNames";
@@ -147,6 +148,11 @@ function detectBinary(buf: Buffer): boolean {
   return buf.includes(0);
 }
 
+function decodeTruncatedText(prefix: Buffer): string {
+  // A decoder holds back an incomplete final character but preserves a real U+FFFD.
+  return new StringDecoder("utf8").write(prefix);
+}
+
 function readTextFileSafe(absPath: string, maxBytes: number): {
   exists: boolean;
   text: string;
@@ -164,8 +170,8 @@ function readTextFileSafe(absPath: string, maxBytes: number): {
       const buf = Buffer.alloc(toRead);
       fs.readSync(fd, buf, 0, buf.length, 0);
       if (detectBinary(buf)) return { exists: true, text: "", isBinary: true };
-      const text = buf.toString("utf8");
       const isTruncated = size > maxBytes;
+      const text = isTruncated ? decodeTruncatedText(buf) : buf.toString("utf8");
       return { exists: true, text: isTruncated ? appendDiffTruncationNotice(text) : text, isTruncated, size };
     } finally {
       fs.closeSync(fd);
@@ -187,12 +193,12 @@ type GitShowTextResult = {
 
 const FULL_COMMIT_SHA_RE = /^[0-9a-f]{40}$/i;
 
-function formatBlobBytes(buf: Buffer, maxBytes: number): GitShowTextResult {
+export function formatBlobBytes(buf: Buffer, maxBytes: number): GitShowTextResult {
   if (detectBinary(buf)) return { exists: true, text: "", isBinary: true };
   if (buf.length > maxBytes) {
     return {
       exists: true,
-      text: appendDiffTruncationNotice(buf.subarray(0, maxBytes).toString("utf8")),
+      text: appendDiffTruncationNotice(decodeTruncatedText(buf.subarray(0, maxBytes))),
       isTruncated: true,
       size: buf.length,
     };
@@ -207,6 +213,7 @@ export async function gitShowText(
 ): Promise<GitShowTextResult> {
   const res = await runGit(["show", spec], {
     cwd,
+    rawStdout: true,
     timeoutMs: 10_000,
     maxOutputBytes: maxBytes + 64 * 1024
   });
@@ -215,7 +222,7 @@ export async function gitShowText(
       && /does not exist|exists on disk, but not in|invalid object name/i.test(res.stderr);
     return { exists: false, text: "", ...(confirmedMissing ? {} : { failed: true }) };
   }
-  return formatBlobBytes(Buffer.from(res.stdout, "utf8"), maxBytes);
+  return formatBlobBytes(res.stdoutBuffer ?? Buffer.from(res.stdout, "utf8"), maxBytes);
 }
 
 /**
@@ -430,7 +437,7 @@ export function createDiffService({ laneService }: { laneService: ReturnType<typ
     if (filePath.includes("\0")) throw new Error("File path contains an invalid null byte");
     const root = fs.realpathSync(worktreePath);
     const absPath = resolvePathWithinRoot(root, filePath, { allowMissing: true });
-    const gitPath = path.relative(root, absPath).split(path.sep).join("/");
+    const gitPath = normalizeNativeRelative(path.relative(root, absPath));
     if (!gitPath || gitPath.startsWith("../") || gitPath === "..") {
       throw new Error(PATH_ESCAPES_ROOT_MESSAGE);
     }
@@ -794,7 +801,8 @@ export function createDiffService({ laneService }: { laneService: ReturnType<typ
         const [head, idx] = await gitShowTwoTexts(
           worktreePath,
           `HEAD:${gitPath}`,
-          `:${gitPath}`,
+          // An explicit index stage keeps a filename like "0:foo" distinct from "foo".
+          `:0:${gitPath}`,
           MAX_DIFF_SIDE_TEXT_BYTES,
         );
         const isBinary = Boolean(head.isBinary || idx.isBinary);
@@ -844,7 +852,7 @@ export function createDiffService({ laneService }: { laneService: ReturnType<typ
       }
 
       // Unstaged: index -> working tree
-      const idx = await gitShowText(worktreePath, `:${gitPath}`, MAX_DIFF_SIDE_TEXT_BYTES);
+      const idx = await gitShowText(worktreePath, `:0:${gitPath}`, MAX_DIFF_SIDE_TEXT_BYTES);
       const wt = readTextFileSafe(absPath, MAX_DIFF_SIDE_TEXT_BYTES);
       const idxText = await blobTextAsCheckedOut(worktreePath, gitPath, idx.text, wt.text);
       const isBinary = Boolean(idx.isBinary || wt.isBinary);

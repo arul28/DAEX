@@ -939,7 +939,7 @@ export function createFileSearchIndexService() {
         }
 
         void args.shouldIgnore(relPath, index.includeIgnored).then((ignored) => {
-          if (ignored || shouldSkipPathPrefix(relPath, index.includeIgnored)) {
+          if (ignored || !isSearchableRelPath(relPath, index.includeIgnored)) {
             removePath(index, relPath);
           } else {
             upsertFile(index, relPath);

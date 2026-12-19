@@ -18,15 +18,20 @@ function gitConfigValue(raw: string): string {
 
 type OriginConfig = { url: string | null; worktreeConfig: boolean };
 
-/** Git fetches from the first URL after the last empty url entry, even
- * when those entries are in different sections or config files. */
-function readOriginConfig(configPath: string, config: OriginConfig): void {
+/** Collect Git's first origin URL across the common and per-worktree configs.
+ * Return false when the shortcut cannot safely answer without asking Git. */
+function readOriginConfig(configPath: string, config: OriginConfig): boolean {
   try {
     // Reading a FIFO here would freeze the whole process.
-    if (!fs.statSync(configPath, { throwIfNoEntry: false })?.isFile()) return;
+    const stat = fs.statSync(configPath, { throwIfNoEntry: false });
+    if (!stat) return true;
+    if (!stat.isFile()) return false;
     let origin = false;
     let extensions = false;
     for (const line of fs.readFileSync(configPath, "utf8").split(/\r?\n/)) {
+      // An included config may set or reset the URL at this point in the
+      // file. Let Git evaluate conditional includes and their ordering.
+      if (/^\s*\[\s*include(?:if)?\b/i.test(line)) return false;
       const section = line.match(/^\s*\[([^\]]+)\]\s*(?:[#;].*)?$/);
       if (section) {
         const name = section[1]?.trim() ?? "";
@@ -37,15 +42,18 @@ function readOriginConfig(configPath: string, config: OriginConfig): void {
         const match = line.match(/^\s*url\s*=\s*(.*)$/i);
         if (!match) continue;
         const url = gitConfigValue(match[1] ?? "");
-        if (!url) config.url = null;
-        else config.url ??= url;
+        // Older Git keeps the first URL across an empty entry. Newer
+        // versions clear the list. Defer either case to remote get-url.
+        if (!url) return false;
+        config.url ??= url;
       } else if (extensions) {
         const match = line.match(/^\s*worktreeConfig\s*(?:=\s*(.*))?$/i);
         if (match) config.worktreeConfig = match[1] === undefined || /^(true|yes|on|1)$/i.test(gitConfigValue(match[1]));
       }
     }
+    return true;
   } catch {
-    // Best effort. Async callers can ask Git when there is no URL.
+    return false;
   }
 }
 
@@ -82,8 +90,8 @@ export function readOriginUrlFromGitConfig(projectRoot: string): string | null {
   if (!gitDir) return null;
   const commonGitDir = resolveCommonGitDir(gitDir);
   const config: OriginConfig = { url: null, worktreeConfig: false };
-  readOriginConfig(path.join(commonGitDir, "config"), config);
-  if (config.worktreeConfig) readOriginConfig(path.join(gitDir, "config.worktree"), config);
+  if (!readOriginConfig(path.join(commonGitDir, "config"), config)) return null;
+  if (config.worktreeConfig && !readOriginConfig(path.join(gitDir, "config.worktree"), config)) return null;
   return config.url;
 }
 

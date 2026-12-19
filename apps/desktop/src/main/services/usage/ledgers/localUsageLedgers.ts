@@ -1781,6 +1781,9 @@ async function findClaudeJsonlFilesInProjectDirs(projectDirs: string[], maxAgeDa
   const files = new Map<string, { path: string; mtimeMs: number }>();
 
   async function addJsonlFilesInTree(dir: string, projectRoot = false): Promise<void> {
+    // Let the filesystem resolve the canonical name, including on
+    // case-insensitive volumes and when subagents is a directory link.
+    if (projectRoot) await addJsonlFilesInTree(path.join(dir, "subagents"));
     let entries: fs.Dirent[];
     try {
       entries = await fs.promises.readdir(dir, { withFileTypes: true });
@@ -1792,9 +1795,9 @@ async function findClaudeJsonlFilesInProjectDirs(projectDirs: string[], maxAgeDa
       const entryPath = path.join(dir, entry.name);
       // At the project root, scan only top-level files, subagents/ and
       // <session>/subagents/. Below a subagent directory, recurse normally.
-      if (entry.isDirectory() || (projectRoot && entry.name === "subagents" && entry.isSymbolicLink())) {
-        const child = projectRoot && entry.name !== "subagents" ? path.join(entryPath, "subagents") : entryPath;
-        await addJsonlFilesInTree(child);
+      if (entry.isDirectory()) {
+        if (projectRoot && entry.name === "subagents") return;
+        await addJsonlFilesInTree(projectRoot ? path.join(entryPath, "subagents") : entryPath);
         return;
       }
       if (!entry.isFile() || !entry.name.endsWith(".jsonl")) return;
