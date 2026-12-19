@@ -193,13 +193,16 @@ export function summarizeXcodebuildTestLog(
 } {
   const xctest = xcodebuildTestTotal(output);
   const swiftTesting = swiftTestingTotal(output);
+  const fallback = !xctest && !swiftTesting ? countLowercaseXcodebuildTestCases(output) : null;
   const total = xctest || swiftTesting
     ? {
       executed: (xctest?.executed ?? 0) + (swiftTesting?.executed ?? 0),
       failed: (xctest?.failed ?? 0) + (swiftTesting?.failed ?? 0),
       skipped: (xctest?.skipped ?? 0) + (swiftTesting?.skipped ?? 0),
     }
-    : null;
+    : fallback && fallback.executed > 0
+      ? fallback
+      : null;
   const lastActiveTest = parseLastActiveTest(output);
   const failingLines = output.split(/\r?\n/).filter((line) => (
     /Test Case .* failed|Test case '.*' failed|: error:|\*\* TEST (FAILED|BUILD FAILED)|\*\* BUILD FAILED|Test .* recorded an issue|Test (?!run with).* failed after|resource fork,\s*Finder information,\s*or similar detritus/i.test(line)
@@ -238,12 +241,22 @@ function countCompletedXctestCases(segment: string): { executed: number; failed:
     else if (match[2] === "failed") failed += 1;
     else skipped += 1;
   }
-  if (passed + failed + skipped === 0) {
-    for (const match of segment.matchAll(/Test case '([^']+)' (passed|failed|skipped) on /g)) {
-      if (match[2] === "passed") passed += 1;
-      else if (match[2] === "failed") failed += 1;
-      else skipped += 1;
-    }
+  return { executed: passed + failed + skipped, failed, skipped };
+}
+
+/**
+ * Fallback for xcodebuild logs that emit only lowercase `Test case '...' ... on '...'`
+ * lines (shared by XCTest and Swift Testing), used only when neither framework-specific
+ * counter matched so Swift Testing results are never double-counted.
+ */
+function countLowercaseXcodebuildTestCases(output: string): { executed: number; failed: number; skipped: number } {
+  let passed = 0;
+  let failed = 0;
+  let skipped = 0;
+  for (const match of output.matchAll(/Test case '([^']+)' (passed|failed|skipped) on /g)) {
+    if (match[2] === "passed") passed += 1;
+    else if (match[2] === "failed") failed += 1;
+    else skipped += 1;
   }
   return { executed: passed + failed + skipped, failed, skipped };
 }

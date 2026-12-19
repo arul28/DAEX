@@ -175,8 +175,10 @@ describe("apple test pass/fail verdict", () => {
       "◇ Test run started.",
       '◇ Test "loads products" started.',
       '✔ Test "loads products" passed after 0.010 seconds.',
+      "Test case 'StoreTests/loads products' passed on 'iPhone 16' (0.010 seconds)",
       '◇ Test "restores receipt" started.',
       '✘ Test "restores receipt" failed after 0.020 seconds with 1 issue.',
+      "Test case 'StoreTests/restores receipt' failed on 'iPhone 16' (0.020 seconds)",
       '◇ Test "awaits StoreKit dialog" started.',
     ].join("\n");
     const swiftSummary = summarizeXcodebuildTestLog(stalledSwiftTestingLog, { timedOut: true, timeoutMs: 10 * 60_000 });

@@ -403,10 +403,11 @@ export async function runAscCli(
       }
     };
 
+    const explicitLocalProfile = !teamSelector
+      && forwardedArgs.some((arg) => arg === "--profile" || arg.startsWith("--profile="));
+    const ranWithLocalProfileOnly = !keyless && allowLocalAscLogin && (here?.state !== "ready" || explicitLocalProfile);
     const runWithEnv = async (): Promise<{ output: string; exitCode: number }> => {
-      const explicitLocalProfile = !teamSelector
-        && forwardedArgs.some((arg) => arg === "--profile" || arg.startsWith("--profile="));
-      if (!keyless && allowLocalAscLogin && (here?.state !== "ready" || explicitLocalProfile)) {
+      if (ranWithLocalProfileOnly) {
         // User explicitly opted into this computer's local `asc` login / Keychain / web session.
         return await runChild(ascLocalLoginEnv(process.env));
       }
@@ -429,7 +430,9 @@ export async function runAscCli(
     };
     const result = await runWithEnv();
     normalExit = true;
-    if (result.exitCode === 0 && here?.state === "ready") recordAscActivity(forwardedArgs, here.credential.issuerId);
+    if (result.exitCode === 0 && here?.state === "ready" && !ranWithLocalProfileOnly) {
+      recordAscActivity(forwardedArgs, here.credential.issuerId);
+    }
     if (!keyless && !allowLocalAscLogin && ascArgsUseWebSession(forwardedArgs) && result.exitCode !== 0) {
       const hostWord = process.platform === "darwin" ? "Mac's" : "computer's";
       process.stderr.write(
