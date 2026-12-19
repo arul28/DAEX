@@ -559,12 +559,12 @@ export function createUpstreamFeedCache(deps: {
       let heldLeaseUntilMs: number | null = null;
       if (db && d1State?.good && startedAt - d1State.good.fetchedAtMs < UPSTREAM_STALE_MS) {
         if (d1State.refreshLeaseUntilMs != null && d1State.refreshLeaseUntilMs > startedAt) {
-          return toRead(d1State.good);
+          return toRead((await goodCopy(cache, db, url, startedAt, d1State)) ?? d1State.good);
         }
         const leaseUntilMs = startedAt + UPSTREAM_REFRESH_LEASE_MS;
         const acquired = await tryAcquireD1RefreshLease(db, url, startedAt, leaseUntilMs);
         if (acquired === "busy") {
-          return toRead(d1State.good);
+          return toRead((await goodCopy(cache, db, url, startedAt, d1State)) ?? d1State.good);
         }
         if (acquired === "acquired") {
           heldLeaseUntilMs = leaseUntilMs;

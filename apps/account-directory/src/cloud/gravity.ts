@@ -974,9 +974,10 @@ export async function freeModelAdGate(
   if (outsideInferenceCountries(env, who.country)) {
     // Countries inside `GRAVITY_COUNTRIES` (e.g. UK, AU) run DAEX Free Models strictly via DAEX's own key
     // when fallback is active and still show Gravity ads here to reset their Free Models meter.
-    if (outsideCountryList(env, who.country) || fallbackMode(env, settings) === "off" || !yesNamesOtherProviders(consent)) {
+    if (outsideCountryList(env, who.country) || fallbackMode(env, settings) === "off") {
       return { reason: "country" };
     }
+    if (!yesNamesOtherProviders(consent)) return { reason: "consent" };
   }
   return { live: inference.live, emailHash: consent.email_hash, usage: chat ? modelUsageOf(chat.last_usage_json) : null, verifiedChat: chat != null };
 }

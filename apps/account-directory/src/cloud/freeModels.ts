@@ -34,6 +34,7 @@ import {
 import {
   clearFreeViewers,
   FREE_MODELS_OLDEST_ANSWER_VERSION,
+  FREE_MODELS_OTHER_PROVIDERS_VERSION,
   freeYesHolds,
   honorFreeGpc,
   outsideInferenceCountries,
@@ -261,8 +262,15 @@ async function ownKeyReaches(env: GravityEnv, userId: string, settings: CloudSet
 }
 
 /** The DAEX Free Models this account is offered: each one has a host it may use now, and that answers (not a refused key). */
-export async function offeredFreeModels(env: GravityEnv, userId: string, settings: CloudSettings, now: number): Promise<AdeFreeModel[]> {
-  const ownKey = (await ownKeyReaches(env, userId, settings)) && (await fallbackLimits(env, now, settings)) !== null;
+export async function offeredFreeModels(
+  env: GravityEnv,
+  userId: string,
+  settings: CloudSettings,
+  now: number,
+  preloadedLimits?: FallbackLimits | null,
+): Promise<AdeFreeModel[]> {
+  const limits = preloadedLimits !== undefined ? preloadedLimits : await fallbackLimits(env, now, settings);
+  const ownKey = (await ownKeyReaches(env, userId, settings)) && limits !== null;
   return ADE_FREE_MODELS.filter((model) => GRAVITY_MODELS[model.alias] || (ownKey && servedOnOwnKey(model.alias)));
 }
 
@@ -276,13 +284,13 @@ async function stateOf(env: GravityEnv, account: AccountRow, who: SponsoredReque
   // A browser's Global Privacy Control from the US opts the whole account out.
   const consent = await honorFreeGpc(env, userId, await readFreeConsent(env, userId), who, now);
   const outsideInference = outsideInferenceCountries(env, who.country);
-  const [locked, meter, offered, bar, limits] = await Promise.all([
+  const [locked, meter, bar, limits] = await Promise.all([
     freeModelsLockOf(env, account),
     readFreeModelMeter(env, userId),
-    offeredFreeModels(env, userId, settings, now),
     readFreeModelsBar(env, userId, settings, now),
-    outsideInference ? fallbackLimits(env, now, settings) : Promise.resolve(null),
+    fallbackLimits(env, now, settings),
   ]);
+  const offered = await offeredFreeModels(env, userId, settings, now, limits);
   const fallbackActive = fallbackMode(env, settings) !== "off" && limits !== null;
   const outside = outsideInference && !(adsCountryHas(env, who.country) && fallbackActive);
   const visibleModels = outsideInference ? offered.filter((model) => servedOnOwnKey(model.alias)) : offered;
@@ -328,6 +336,9 @@ async function handleConsent(request: Request, env: GravityEnv, userId: string, 
     const fallbackActive = outsideInference && fallbackMode(env, settings) !== "off" && (await fallbackLimits(env, now, settings)) !== null;
     if (outsideInference && !(adsCountryHas(env, who.country) && fallbackActive)) {
       return refusal("free_models_country", STATUS.free_models_country, countryRefusalMessage(fallbackActive));
+    }
+    if (outsideInference && statedTermsVersion(body.termsVersion) < FREE_MODELS_OTHER_PROVIDERS_VERSION) {
+      return refusal("free_models_consent", STATUS.free_models_consent, "Update DAEX to turn on DAEX Free Models.");
     }
   }
   const before = await readFreeConsent(env, userId);

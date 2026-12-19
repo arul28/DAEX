@@ -174,6 +174,8 @@ describe("DAEX Free Models UK (GB) and Australia (AU) geo routing", () => {
 
     const state = ((await (await sendAsPerson("GET", CLOUD_PATHS.account, undefined, { country: "GB" })).json()) as CloudAccountState).freeModels;
     expect(state).toMatchObject({ available: true, consent: null });
+    const legacyOptIn = await sendAsPerson("PUT", CLOUD_PATHS.freeModelsConsent, { consent: "granted" }, { country: "GB" });
+    expect([legacyOptIn.status, await errorCode(legacyOptIn)]).toEqual([403, "free_models_consent"]);
     const v1Refused = await chat();
     expect([v1Refused.status, await errorCode(v1Refused), inferenceCalls.length, openRouterCalls.length]).toEqual([403, "free_models_consent", 0, 0]);
 
