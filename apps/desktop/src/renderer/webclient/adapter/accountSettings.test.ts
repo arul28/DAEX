@@ -232,6 +232,12 @@ describe("webclient accountSettings adapter", () => {
       .mockResolvedValueOnce(
         jsonResponse(200, {
           ok: true,
+          settings: [{ scope: "scope-b", key: "theme", value: "dark", updatedAt: "2026-12-03T02:00:00Z" }],
+        }),
+      )
+      .mockResolvedValueOnce(
+        jsonResponse(200, {
+          ok: true,
           settings: [{ scope: ACCOUNT_SCOPE_ALL, key: "theme", value: "dark", updatedAt: "2026-12-03T02:00:00Z" }],
         }),
       );
@@ -242,20 +248,22 @@ describe("webclient accountSettings adapter", () => {
     );
     const off = ns.onChanged?.(onChanged);
 
-    // Failed initial read -> projectChanged must clear & notify so the surface recovers.
-    const failed = await ns.list({ scope: ACCOUNT_SCOPE_ALL });
+    // One scope failing followed by a different scope succeeding must still notify on projectChanged so the failed scope recovers.
+    const failed = await ns.list({ scope: "scope-a" });
     expect(failed.ok).toBe(false);
+    const otherOk = await ns.list({ scope: "scope-b" });
+    expect(otherOk.ok).toBe(true);
     events.emit("projectChanged", { id: "p-1" });
     expect(onChanged).toHaveBeenCalledTimes(1);
 
-    // Warm cache -> subsequent project switches must NOT wipe the account-wide cache or notify.
+    // Warm cache with zero failed keys -> subsequent project switches must NOT wipe the account-wide cache or notify.
     const loaded = await ns.list({ scope: ACCOUNT_SCOPE_ALL });
     expect(loaded.ok).toBe(true);
     events.emit("projectChanged", { id: "p-2" });
     events.emit("projectChanged", { id: "p-3" });
     expect(onChanged).toHaveBeenCalledTimes(1);
     await ns.list({ scope: ACCOUNT_SCOPE_ALL });
-    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(fetchMock).toHaveBeenCalledTimes(3);
     off?.();
   });
 });

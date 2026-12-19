@@ -32,25 +32,57 @@ function fallbackFor(action: PersonalChatAction): unknown {
 }
 
 const LEGACY_PERSONAL_CHAT_SUBSCRIPTION_LIMIT = 8;
-const LEGACY_PERSONAL_CHAT_SNAPSHOT_MAX_BYTES = 128 * 1024;
+const LEGACY_PERSONAL_CHAT_SNAPSHOT_MAX_BYTES = 4 * 1024 * 1024;
 const LEGACY_BUFFERED_EVENTS_LIMIT = 2_000;
 const LEGACY_BUFFER_COMPACT_THRESHOLD = 1_000;
 
 /**
  * Legacy hosts without `personalChats.streamEvents` buffer live events via
- * `chat_subscribe`. Never subscribe from `list` (which would open one stream
- * per personal chat across every machine); subscribe lazily only when a single
- * session is opened, read, or written.
+ * `chat_subscribe`. Non-session catalog actions and removal actions never open
+ * a legacy stream; all other session-scoped actions subscribe lazily on demand,
+ * and `list` only fills spare slots (up to 8) for currently running/active
+ * chats without evicting open chats.
  */
-const LEGACY_LAZY_SUBSCRIBE_ACTIONS: ReadonlySet<PersonalChatAction> = new Set([
-  "create",
-  "getSummary",
-  "read",
-  "getEventHistory",
-  "getEventHistoryPage",
-  "send",
-  "steer",
+const LEGACY_NO_SUBSCRIBE_ACTIONS: ReadonlySet<PersonalChatAction> = new Set([
+  "list",
+  "models",
+  "modelCatalog",
+  "delete",
+  "archive",
 ]);
+
+function extractSessionId(value: unknown): string | null {
+  if (typeof value === "string" && value) return value;
+  if (!value || typeof value !== "object") return null;
+  const record = value as Record<string, unknown>;
+  const id = record.sessionId ?? record.id;
+  return typeof id === "string" && id ? id : null;
+}
+
+function isLivePersonalChatRecord(entry: unknown): boolean {
+  if (!entry || typeof entry !== "object") return false;
+  const record = entry as Record<string, unknown>;
+  if (record.archivedAt) return false;
+  const status = typeof record.status === "string" ? record.status.toLowerCase() : "";
+  return (
+    status === "active"
+    || status === "running"
+    || status === "live"
+    || record.awaitingInput === true
+    || record.turnAcceptedAt != null
+    || record.sideChatAnswering === true
+  );
+}
+
+function rememberBoundedMru(set: Set<string>, id: string, limit: number): void {
+  set.delete(id);
+  set.add(id);
+  while (set.size > limit) {
+    const oldest = set.values().next().value;
+    if (oldest === undefined) break;
+    set.delete(oldest);
+  }
+}
 
 export function createPersonalChatsNamespace(infra: AdapterInfra): AdeNamespace<"personalChats"> {
   const { client, commands } = infra;
@@ -58,6 +90,10 @@ export function createPersonalChatsNamespace(infra: AdapterInfra): AdeNamespace<
   // be resolved — so the two shapes stay disjoint at the call site.
   const mutation = { idempotent: false } as const;
   const subscriptions = new Map<string, () => void>();
+  // Bounded MRU tracking of actively opened/interacted sessions and any
+  // sessionIds touched before `hello_ok` advertised host actions.
+  const openSessionIds = new Set<string>();
+  const pendingLegacySessionIds = new Set<string>();
   let buffered: RemoteRuntimeBufferedEvent[] = [];
   let bufferedHead = 0;
   // Insertion-ordered Set gives O(1) dedupe + O(1) FIFO eviction at 2,000 keys.
@@ -87,20 +123,34 @@ export function createPersonalChatsNamespace(infra: AdapterInfra): AdeNamespace<
     }
   };
 
-  const ensureSubscription = (sessionId: unknown) => {
-    if (typeof sessionId !== "string" || !sessionId) return;
+  const unsubscribeSession = (sessionId: string): void => {
+    const unsubscribe = subscriptions.get(sessionId);
+    if (!unsubscribe) return;
+    subscriptions.delete(sessionId);
+    unsubscribe();
+  };
+
+  const touchSubscriptionMru = (sessionId: string): boolean => {
     const existing = subscriptions.get(sessionId);
-    if (existing) {
-      // Map insertion order is the LRU order.
-      subscriptions.delete(sessionId);
-      subscriptions.set(sessionId, existing);
-      return;
-    }
+    if (!existing) return false;
+    subscriptions.delete(sessionId);
+    subscriptions.set(sessionId, existing);
+    return true;
+  };
+
+  const ensureSubscription = (sessionId: unknown, options?: { protectOpen?: boolean }): boolean => {
+    if (typeof sessionId !== "string" || !sessionId) return false;
+    if (touchSubscriptionMru(sessionId)) return true;
     while (subscriptions.size >= LEGACY_PERSONAL_CHAT_SUBSCRIPTION_LIMIT) {
-      const oldest = subscriptions.entries().next().value;
-      if (!oldest) break;
-      subscriptions.delete(oldest[0]);
-      oldest[1]();
+      let evictKey: string | undefined;
+      for (const candidate of subscriptions.keys()) {
+        if (!options?.protectOpen || !openSessionIds.has(candidate)) {
+          evictKey = candidate;
+          break;
+        }
+      }
+      if (evictKey === undefined) return false;
+      unsubscribeSession(evictKey);
     }
     subscriptions.set(sessionId, client.subscribeChat(
       sessionId,
@@ -110,21 +160,36 @@ export function createPersonalChatsNamespace(infra: AdapterInfra): AdeNamespace<
         event: pushEvent,
       },
     ));
+    return true;
   };
 
-  const ensureFromResult = (result: unknown): void => {
+  const flushPendingLegacySubscriptions = (): void => {
+    if (pendingLegacySessionIds.size === 0) return;
+    const pending = [...pendingLegacySessionIds];
+    pendingLegacySessionIds.clear();
+    for (const id of pending) ensureSubscription(id);
+  };
+
+  const ensureOpenSubscriptionsMru = (): void => {
+    for (const id of openSessionIds) {
+      ensureSubscription(id);
+    }
+  };
+
+  const collectSessionIdsFromResult = (result: unknown, target: string[]): void => {
     if (Array.isArray(result)) {
-      result.forEach(ensureFromResult);
+      for (const item of result) collectSessionIdsFromResult(item, target);
       return;
     }
-    if (!result || typeof result !== "object") return;
-    const record = result as Record<string, unknown>;
-    ensureSubscription(record.sessionId ?? record.id);
+    const id = extractSessionId(result);
+    if (id) target.push(id);
   };
 
   infra.addDispose(() => {
     subscriptions.forEach((unsubscribe) => unsubscribe());
     subscriptions.clear();
+    openSessionIds.clear();
+    pendingLegacySessionIds.clear();
     buffered = [];
     bufferedHead = 0;
     delivered.clear();
@@ -146,27 +211,100 @@ export function createPersonalChatsNamespace(infra: AdapterInfra): AdeNamespace<
       const result = await (isRead
         ? commands.call<unknown>(action, args, { fallback: fallbackFor(request.action), requireProject: false })
         : commands.call<unknown>(action, args, { ...mutation, requireProject: false }));
+
       // Modern hosts serve `personalChats.streamEvents` directly from host RPC
-      // and never read the client-side `buffered` fallback. Before `hello_ok`
-      // populates descriptors (`!commands.knowsActions()`), do not eagerly open
-      // a legacy stream that a modern host would never drain.
-      if (
-        commands.knowsActions()
-        && !commands.hasAction("personalChats.streamEvents")
-        && LEGACY_LAZY_SUBSCRIBE_ACTIONS.has(request.action)
-      ) {
-        ensureFromResult(result);
-        ensureSubscription(args.sessionId);
+      // and never read or allocate the legacy client-side `buffered` fallback.
+      if (commands.hasAction("personalChats.streamEvents")) {
+        pendingLegacySessionIds.clear();
+        openSessionIds.clear();
+        return { action: request.action, result };
+      }
+
+      if (request.action === "delete" || request.action === "archive") {
+        const removedId = extractSessionId(args.sessionId) ?? extractSessionId(result);
+        if (removedId) {
+          openSessionIds.delete(removedId);
+          pendingLegacySessionIds.delete(removedId);
+          unsubscribeSession(removedId);
+        }
+        return { action: request.action, result };
+      }
+
+      if (request.action === "list") {
+        if (commands.knowsActions() && Array.isArray(result)) {
+          flushPendingLegacySubscriptions();
+          ensureOpenSubscriptionsMru();
+          const activeIds: string[] = [];
+          for (const entry of result) {
+            if (!isLivePersonalChatRecord(entry)) continue;
+            const id = extractSessionId(entry);
+            if (id && !openSessionIds.has(id) && !activeIds.includes(id)) {
+              activeIds.push(id);
+            }
+          }
+          const activeSet = new Set(activeIds);
+          for (const id of activeIds) {
+            if (subscriptions.has(id)) continue;
+            if (subscriptions.size >= LEGACY_PERSONAL_CHAT_SUBSCRIPTION_LIMIT) {
+              // Evict only stale non-open, non-active subscriptions; never displace
+              // actively open chats or another currently active listed chat.
+              let staleKey: string | undefined;
+              for (const candidate of subscriptions.keys()) {
+                if (!openSessionIds.has(candidate) && !activeSet.has(candidate)) {
+                  staleKey = candidate;
+                  break;
+                }
+              }
+              if (staleKey === undefined) break;
+              unsubscribeSession(staleKey);
+            }
+            ensureSubscription(id, { protectOpen: true });
+          }
+          // Keep open chats at the MRU end above background active-list chats.
+          for (const id of openSessionIds) touchSubscriptionMru(id);
+        }
+        return { action: request.action, result };
+      }
+
+      if (!LEGACY_NO_SUBSCRIBE_ACTIONS.has(request.action)) {
+        const sessionIds: string[] = [];
+        collectSessionIdsFromResult(result, sessionIds);
+        const argId = extractSessionId(args.sessionId);
+        if (argId && !sessionIds.includes(argId)) sessionIds.push(argId);
+        for (const id of sessionIds) {
+          rememberBoundedMru(openSessionIds, id, LEGACY_PERSONAL_CHAT_SUBSCRIPTION_LIMIT);
+        }
+        if (commands.knowsActions()) {
+          flushPendingLegacySubscriptions();
+          for (const id of sessionIds) ensureSubscription(id);
+        } else {
+          // Before `hello_ok` populates descriptors, remember sessionIds without
+          // subscribing yet so modern hosts stay at 0 streams and legacy hosts
+          // subscribe once `hello_ok` arrives (e.g. in `streamEvents()`).
+          for (const id of sessionIds) {
+            rememberBoundedMru(pendingLegacySessionIds, id, LEGACY_PERSONAL_CHAT_SUBSCRIPTION_LIMIT);
+          }
+        }
       }
       return { action: request.action, result };
     },
     streamEvents: async (request: PersonalChatStreamEventsArgs = {}): Promise<PersonalChatStreamEventsResult> => {
       if (commands.hasAction("personalChats.streamEvents")) {
+        pendingLegacySessionIds.clear();
+        openSessionIds.clear();
         return await commands.call<PersonalChatStreamEventsResult>("personalChats.streamEvents", request, {
           fallback: { events: [], nextCursor: request.cursor ?? 0, hasMore: false },
           idempotent: true,
           requireProject: false,
         });
+      }
+      if (commands.knowsActions()) {
+        flushPendingLegacySubscriptions();
+        const requestedId = extractSessionId((request as { sessionId?: unknown }).sessionId);
+        if (requestedId) {
+          rememberBoundedMru(openSessionIds, requestedId, LEGACY_PERSONAL_CHAT_SUBSCRIPTION_LIMIT);
+        }
+        ensureOpenSubscriptionsMru();
       }
       const cursor = typeof request.cursor === "number" ? Math.max(0, Math.floor(request.cursor)) : 0;
       const limit = typeof request.limit === "number" ? Math.max(1, Math.min(500, Math.floor(request.limit))) : 100;

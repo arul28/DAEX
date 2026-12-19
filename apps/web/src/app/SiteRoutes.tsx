@@ -1,4 +1,15 @@
-import { Suspense, lazy, useEffect, useRef, useState, type ComponentType, type LazyExoticComponent } from "react";
+import {
+  Component,
+  Fragment,
+  Suspense,
+  lazy,
+  useEffect,
+  useRef,
+  useState,
+  type ComponentType,
+  type LazyExoticComponent,
+  type ReactNode,
+} from "react";
 import { Route, Routes, useLocation } from "react-router-dom";
 import { AnimatePresence } from "framer-motion";
 import { HomePage } from "./pages/HomePage";
@@ -128,7 +139,80 @@ function LazyRouteMountScroll() {
   return null;
 }
 
-function SplitRoute({ routeKey }: { routeKey: LazyRouteKey }) {
+type RouteErrorBoundaryProps = {
+  routeKey: LazyRouteKey;
+  children: ReactNode;
+};
+
+type RouteErrorBoundaryState = {
+  hasError: boolean;
+  retryNonce: number;
+};
+
+/**
+ * Isolates lazy route chunk failures inside `<SiteLayout>` so site navigation
+ * stays intact and visitors can retry or reload without hitting a blank page.
+ */
+class RouteErrorBoundary extends Component<RouteErrorBoundaryProps, RouteErrorBoundaryState> {
+  state: RouteErrorBoundaryState = { hasError: false, retryNonce: 0 };
+
+  static getDerivedStateFromError(): Partial<RouteErrorBoundaryState> {
+    return { hasError: true };
+  }
+
+  componentDidCatch(error: unknown): void {
+    lazyRoutes.delete(this.props.routeKey);
+    console.warn(`[ade-web] failed to load route chunk ${this.props.routeKey}`, error);
+  }
+
+  private handleRetry = () => {
+    lazyRoutes.delete(this.props.routeKey);
+    this.setState((prev) => ({ hasError: false, retryNonce: prev.retryNonce + 1 }));
+  };
+
+  private handleReload = () => {
+    window.location.reload();
+  };
+
+  render() {
+    if (this.state.hasError) {
+      return (
+        <section className="py-20">
+          <div className="mx-auto max-w-2xl px-6">
+            <div className="rounded-[26px] border border-border bg-card/60 p-10 shadow-glass-sm">
+              <div className="text-sm font-semibold text-fg">Unable to load page</div>
+              <h1 className="mt-2 text-2xl font-semibold tracking-tight text-fg">
+                This page couldn’t finish loading.
+              </h1>
+              <p className="mt-3 text-sm leading-relaxed text-muted-fg">
+                A network interruption or recent update prevented this section from loading. Try again or reload the page.
+              </p>
+              <div className="mt-6 flex flex-wrap gap-3">
+                <button
+                  type="button"
+                  onClick={this.handleRetry}
+                  className="inline-flex h-10 items-center justify-center rounded-full bg-fg px-5 text-sm font-medium text-bg transition hover:opacity-90"
+                >
+                  Retry
+                </button>
+                <button
+                  type="button"
+                  onClick={this.handleReload}
+                  className="inline-flex h-10 items-center justify-center rounded-full border border-border bg-card px-5 text-sm font-medium text-fg transition hover:bg-muted/40"
+                >
+                  Reload page
+                </button>
+              </div>
+            </div>
+          </div>
+        </section>
+      );
+    }
+    return <Fragment key={this.state.retryNonce}>{this.props.children}</Fragment>;
+  }
+}
+
+function SplitRouteContent({ routeKey }: { routeKey: LazyRouteKey }) {
   // Snapshot the synchronous component at mount so first-time lazy navigation
   // stays inside `<Suspense><Lazy /></Suspense>` across same-route re-renders
   // (`#hash`, `?search`) instead of changing root element type and remounting.
@@ -140,6 +224,14 @@ function SplitRoute({ routeKey }: { routeKey: LazyRouteKey }) {
       <Lazy />
       <LazyRouteMountScroll />
     </Suspense>
+  );
+}
+
+function SplitRoute({ routeKey }: { routeKey: LazyRouteKey }) {
+  return (
+    <RouteErrorBoundary key={routeKey} routeKey={routeKey}>
+      <SplitRouteContent routeKey={routeKey} />
+    </RouteErrorBoundary>
   );
 }
 

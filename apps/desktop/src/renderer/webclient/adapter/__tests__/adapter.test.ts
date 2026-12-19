@@ -814,23 +814,24 @@ describe("createAdeWebAdapter", () => {
     fake.descriptors = [
       { action: "personalChats.list", scope: "runtime", policy: { viewerAllowed: true } },
       { action: "personalChats.getSummary", scope: "runtime", policy: { viewerAllowed: true } },
+      { action: "personalChats.approve", scope: "runtime", policy: { viewerAllowed: true } },
     ];
     fake.commandResults.set("personalChats.list", [
-      { sessionId: "personal-restarted" },
-      { sessionId: "personal-unrelated" },
+      { sessionId: "personal-restarted", status: "idle" },
+      { sessionId: "personal-unrelated", status: "ended" },
     ]);
     const adapter = createAdeWebAdapter(fake.asClient());
     await adapter.ade.personalChats.call({ action: "list", args: {} });
-    // Even on legacy hosts without personalChats.streamEvents, list() must not eagerly subscribe.
+    // Even on legacy hosts without personalChats.streamEvents, list() must not subscribe to idle/ended chats.
     expect(fake.chatSubscribeCalls).toHaveLength(0);
 
     fake.commandResults.set("personalChats.getSummary", { sessionId: "personal-restarted" });
     await adapter.ade.personalChats.call({ action: "getSummary", args: { sessionId: "personal-restarted" } });
-    fake.commandResults.set("personalChats.getSummary", { sessionId: "personal-unrelated" });
-    await adapter.ade.personalChats.call({ action: "getSummary", args: { sessionId: "personal-unrelated" } });
+    fake.commandResults.set("personalChats.approve", { ok: true });
+    await adapter.ade.personalChats.call({ action: "approve", args: { sessionId: "personal-unrelated", requestId: "req-1", decision: "allow" } as never });
     expect(fake.chatSubscribeCalls).toEqual([
-      { sessionId: "personal-restarted", opts: { chatScope: "personal", maxBytes: 128 * 1024 } },
-      { sessionId: "personal-unrelated", opts: { chatScope: "personal", maxBytes: 128 * 1024 } },
+      { sessionId: "personal-restarted", opts: { chatScope: "personal", maxBytes: 4 * 1024 * 1024 } },
+      { sessionId: "personal-unrelated", opts: { chatScope: "personal", maxBytes: 4 * 1024 * 1024 } },
     ]);
 
     const initialSnapshotEvent = transcriptChatEvent("personal-restarted", 1, "snapshot-source");
@@ -883,17 +884,36 @@ describe("createAdeWebAdapter", () => {
         },
       ],
     });
+    // On legacy hosts, list() subscribes ONLY to live/running chats (bounded to 8) without evicting open chats.
+    fake.chatSubscribeCalls = [];
+    fake.commandResults.set("personalChats.list", [
+      { sessionId: "personal-idle-1", status: "idle" },
+      { sessionId: "personal-active-1", status: "active" },
+      { sessionId: "personal-waiting-1", status: "idle", awaitingInput: true },
+      { sessionId: "personal-archived-active", status: "active", archivedAt: "2026-07-20T00:00:00.000Z" },
+    ]);
+    await adapter.ade.personalChats.call({ action: "list", args: {} });
+    expect(fake.chatSubscribeCalls.map((call) => call.sessionId)).toEqual([
+      "personal-active-1",
+      "personal-waiting-1",
+    ]);
     adapter.dispose();
 
-    // Pre-hello_ok calls (empty descriptors) must not register a legacy stream either.
+    // Pre-hello_ok calls (empty descriptors) defer legacy subscription until hello_ok arrives and streamEvents drains.
     fake.chatSubscribeCalls = [];
     fake.descriptors = [];
     const preHello = createAdeWebAdapter(fake.asClient());
     await preHello.ade.personalChats.call({ action: "getSummary", args: { sessionId: "personal-restarted" } });
     expect(fake.chatSubscribeCalls).toHaveLength(0);
+    fake.descriptors = [
+      { action: "personalChats.list", scope: "runtime", policy: { viewerAllowed: true } },
+      { action: "personalChats.getSummary", scope: "runtime", policy: { viewerAllowed: true } },
+    ];
+    await preHello.ade.personalChats.streamEvents({ cursor: 0 });
+    expect(fake.chatSubscribeCalls.map((call) => call.sessionId)).toEqual(["personal-restarted"]);
     preHello.dispose();
 
-    // Modern hosts advertising personalChats.streamEvents never open client-side chat_subscribe streams.
+    // Modern hosts advertising personalChats.streamEvents never open client-side chat_subscribe streams (even for active chats).
     fake.chatSubscribeCalls = [];
     fake.descriptors = [
       { action: "personalChats.list", scope: "runtime", policy: { viewerAllowed: true } },
