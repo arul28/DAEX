@@ -7,10 +7,13 @@ import type { ChildProcess, spawn } from "node:child_process";
 import { describe, expect, it } from "vitest";
 import {
   isCodesignDetritusError,
+  parseLastActiveTest,
   runXcodebuildTests,
   stripSimulatorDerivedDataDetritus,
+  summarizeXcodebuildTestLog,
   testRunFailureReason,
 } from "./appleTestRun";
+import { formatAppleTests } from "../../../../../ade-cli/src/cliAppleFormat";
 
 // `apple test` exits 1 exactly when this returns a reason: an agent reads the
 // exit status to decide whether its change is verified.
@@ -91,5 +94,99 @@ describe("apple test pass/fail verdict", () => {
     } finally {
       fs.rmSync(root, { recursive: true, force: true });
     }
+  });
+
+  it("counts all completed tests across classes and tracks lastActiveTest when a run stalls before All tests finishes", () => {
+    const stalledXctestLog = [
+      "Test Suite 'All tests' started at 2026-12-19 10:00:00.000.",
+      "Test Suite 'AuthTests' started at 2026-12-19 10:00:00.001.",
+      "Test Case '-[AppTests.AuthTests testLogin]' started.",
+      "Test Case '-[AppTests.AuthTests testLogin]' passed (0.012 seconds).",
+      "Test Case '-[AppTests.AuthTests testLogout]' started.",
+      "Test Case '-[AppTests.AuthTests testLogout]' passed (0.008 seconds).",
+      "Test Suite 'AuthTests' passed at 2026-12-19 10:00:00.025.",
+      "     Executed 2 tests, with 0 failures (0 unexpected) in 0.020 (0.024) seconds",
+      "Test Suite 'BillingTests' started at 2026-12-19 10:00:00.030.",
+      "Test Case '-[AppTests.BillingTests testPlan]' started.",
+      "Test Case '-[AppTests.BillingTests testPlan]' failed (0.015 seconds).",
+      "Test Case '-[AppTests.BillingTests testTrial]' started.",
+      "Test Case '-[AppTests.BillingTests testTrial]' skipped (0.001 seconds).",
+      "Test Case '-[AppTests.BillingTests testStoreKitPurchase]' started.",
+    ].join("\n");
+
+    const summary = summarizeXcodebuildTestLog(stalledXctestLog, { timedOut: true, timeoutMs: 30 * 60_000 });
+    expect(summary.testsExecuted).toBe(4);
+    expect(summary.testsFailed).toBe(1);
+    expect(summary.testsSkipped).toBe(1);
+    expect(summary.lastActiveTest).toBe("AppTests/BillingTests/testStoreKitPurchase");
+    expect(summary.summary).toContain("Last active test (did not finish): AppTests/BillingTests/testStoreKitPurchase");
+
+    const reason = testRunFailureReason(stalledXctestLog, {
+      exitCode: null,
+      timedOut: true,
+      timeoutMs: 30 * 60_000,
+      testsExecuted: summary.testsExecuted,
+      testsFailed: summary.testsFailed,
+      lastActiveTest: summary.lastActiveTest,
+      buildOnly: false,
+      onlyTesting: [],
+    });
+    expect(reason).toBe("xcodebuild timed out after 30 min while running AppTests/BillingTests/testStoreKitPurchase.");
+
+    const formatted = formatAppleTests({
+      passed: false,
+      timedOut: true,
+      reason,
+      scheme: "App",
+      deviceName: "iPhone 16",
+      deviceUdid: "SIM-1",
+      testsExecuted: summary.testsExecuted,
+      testsFailed: summary.testsFailed,
+      testsSkipped: summary.testsSkipped,
+      lastActiveTest: summary.lastActiveTest,
+      summary: summary.summary,
+    });
+    expect(formatted).toContain("4 run, 1 failed, 1 skipped");
+    expect(formatted).toContain("Last active test (did not finish): AppTests/BillingTests/testStoreKitPurchase");
+
+    // Multi-bundle interrupted run counts both the finished bundle AND completed cases from the stalled bundle.
+    const multiBundleStalledLog = [
+      "Test Suite 'All tests' passed at 2026-12-19 10:00:00.000.",
+      "     Executed 10 tests, with 0 failures (0 unexpected) in 0.100 seconds",
+      "Test Suite 'All tests' started at 2026-12-19 10:00:01.000.",
+      "Test Case '-[UITests.PaywallTests testShowsOffer]' started.",
+      "Test Case '-[UITests.PaywallTests testShowsOffer]' passed (0.050 seconds).",
+      "Test Case '-[UITests.PaywallTests testRestore]' started.",
+      "Test Case '-[UITests.PaywallTests testRestore]' failed (0.040 seconds).",
+      "Test Case '-[UITests.PaywallTests testStoreKitHang]' started.",
+    ].join("\n");
+    const multiBundle = summarizeXcodebuildTestLog(multiBundleStalledLog, { timedOut: true, timeoutMs: 30 * 60_000 });
+    expect(multiBundle.testsExecuted).toBe(12);
+    expect(multiBundle.testsFailed).toBe(1);
+    expect(multiBundle.lastActiveTest).toBe("UITests/PaywallTests/testStoreKitHang");
+
+    // Swift Testing interrupted mid-test also counts completed cases and identifies the stalled test,
+    // including after an earlier finished Swift Testing process.
+    const stalledSwiftTestingLog = [
+      "◇ Test run started.",
+      '◇ Test "earlier" started.',
+      '✔ Test "earlier" passed after 0.005 seconds.',
+      "✔ Test run with 1 test in 1 suite passed after 0.006 seconds.",
+      "◇ Test run started.",
+      '◇ Test "loads products" started.',
+      '✔ Test "loads products" passed after 0.010 seconds.',
+      "Test case 'StoreTests/loads products' passed on 'iPhone 16' (0.010 seconds)",
+      '◇ Test "restores receipt" started.',
+      '✘ Test "restores receipt" failed after 0.020 seconds with 1 issue.',
+      "Test case 'StoreTests/restores receipt' failed on 'iPhone 16' (0.020 seconds)",
+      '◇ Test "awaits StoreKit dialog" started.',
+    ].join("\n");
+    const swiftSummary = summarizeXcodebuildTestLog(stalledSwiftTestingLog, { timedOut: true, timeoutMs: 10 * 60_000 });
+    expect(swiftSummary.testsExecuted).toBe(3);
+    expect(swiftSummary.testsFailed).toBe(1);
+    expect(swiftSummary.lastActiveTest).toBe("awaits StoreKit dialog");
+
+    // Completed runs (including `◇ Test run started.` headers) report null lastActiveTest.
+    expect(parseLastActiveTest(`${stalledSwiftTestingLog}\n✔ Test "awaits StoreKit dialog" passed after 0.050 seconds.\n✔ Test run with 3 tests in 1 suite passed after 0.090 seconds.\n`)).toBeNull();
   });
 });

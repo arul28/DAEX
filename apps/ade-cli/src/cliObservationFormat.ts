@@ -271,9 +271,11 @@ export function formatIosSimSnapshot(value: unknown): string {
       && elements.some((element) => isRecord(element.metadata) && element.metadata.ADEUnplaced === true)
       ? "note: a window could not be placed on the screen this time, so rows marked (unplaced) have frames relative to their window; snapshot again (on iPadOS, daex apple window --fill also fixes it)."
       : "",
-    !elements.length && providers.some((provider) => provider.source === "accessibility" && provider.available === false)
-      ? "note: accessibility was unavailable for this snapshot (this can happen briefly right after Simulator boot or app launch). Wait 2-3 seconds and snapshot again, or use tap-element / wait-for-element which retry automatically."
-      : "",
+    !elements.length && isRecord(snapshot.appHealth) && asString(snapshot.appHealth.hint)
+      ? `note: ${asString(snapshot.appHealth.hint)}`
+      : !elements.length && providers.some((provider) => provider.source === "accessibility" && provider.available === false)
+        ? "note: accessibility was unavailable for this snapshot (this can happen briefly right after Simulator boot or app launch). Wait 2-3 seconds and snapshot again, or use tap-element / wait-for-element which retry automatically."
+        : "",
     elements.some(isInferred)
       ? `note: (inferred) rows are tabs ${BRAND.NAME} placed from the source, as slices of the Tab Bar; the bar showed no tab items. Their frames are guesses and tap-element refuses them.`
       : "",

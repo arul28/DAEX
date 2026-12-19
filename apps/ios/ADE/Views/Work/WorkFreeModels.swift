@@ -1425,27 +1425,41 @@ struct WorkFreeModelsLockSheet: View {
             fact("laptopcomputer", "\(cloudCardElsewhereLine) It unlocks them on every device.")
           }
         }
-        if let problem = github.problem, lock.reason == CloudFreeModelsLock.noGithub {
+        let canSwitchGithub = (lock.reason == CloudFreeModelsLock.tooNew || lock.reason == CloudFreeModelsLock.used)
+          && github.state != .signedOut && github.state != .unsupported
+        if let problem = github.problem, lock.reason == CloudFreeModelsLock.noGithub || canSwitchGithub {
           Text(problem)
             .font(.system(size: 11.5))
             .foregroundStyle(ADEColor.danger)
         }
-        HStack(spacing: 8) {
-          if lock.reason == CloudFreeModelsLock.noGithub {
-            WorkSponsoredCTA(title: github.connecting ? "Connecting…" : "Connect GitHub", primary: true) { connectGitHub() }
+        VStack(alignment: .leading, spacing: 8) {
+          HStack(spacing: 8) {
+            if lock.reason == CloudFreeModelsLock.noGithub {
+              WorkSponsoredCTA(title: github.connecting ? "Connecting…" : "Connect GitHub", primary: true) { connectGitHub() }
+                .disabled(github.connecting)
+                .accessibilityIdentifier("Work.FreeModelsLock.ConnectGitHub")
+            }
+            if lock.reason == CloudFreeModelsLock.tooNew {
+              // A new GitHub account waits for the unlock date; its own provider runs chats now.
+              WorkSponsoredCTA(title: "Sign in to a provider", primary: true) { providerSignInOpen = true }
+                .accessibilityIdentifier("Work.FreeModelsLock.SignInProvider")
+            }
+            if canSwitchGithub && lock.reason == CloudFreeModelsLock.used {
+              WorkSponsoredCTA(title: github.connecting ? "Switching…" : "Switch GitHub account", primary: false) { switchGitHub() }
+                .disabled(github.connecting)
+                .accessibilityIdentifier("Work.FreeModelsLock.SwitchGitHub")
+            }
+            WorkSponsoredCTA(
+              title: "OK",
+              primary: lock.reason != CloudFreeModelsLock.noGithub && lock.reason != CloudFreeModelsLock.tooNew
+            ) { onDone() }
+              .accessibilityIdentifier("Work.FreeModelsLock.OK")
+          }
+          if canSwitchGithub && lock.reason == CloudFreeModelsLock.tooNew {
+            WorkSponsoredCTA(title: github.connecting ? "Switching…" : "Switch GitHub account", primary: false) { switchGitHub() }
               .disabled(github.connecting)
-              .accessibilityIdentifier("Work.FreeModelsLock.ConnectGitHub")
+              .accessibilityIdentifier("Work.FreeModelsLock.SwitchGitHub")
           }
-          if lock.reason == CloudFreeModelsLock.tooNew {
-            // A new GitHub account waits for the unlock date; its own provider runs chats now.
-            WorkSponsoredCTA(title: "Sign in to a provider", primary: true) { providerSignInOpen = true }
-              .accessibilityIdentifier("Work.FreeModelsLock.SignInProvider")
-          }
-          WorkSponsoredCTA(
-            title: "OK",
-            primary: lock.reason != CloudFreeModelsLock.noGithub && lock.reason != CloudFreeModelsLock.tooNew
-          ) { onDone() }
-            .accessibilityIdentifier("Work.FreeModelsLock.OK")
         }
         if lock.reason == CloudFreeModelsLock.noGithub {
           GitHubSignInInsteadButton()
@@ -1499,6 +1513,13 @@ struct WorkFreeModelsLockSheet: View {
       await github.connect()
       // The account settles its GitHub rule on the next read.
       if github.state.isConnected { await SyncMenuSafePublisher.shared.service.refreshCloudServerInstances() }
+    }
+  }
+
+  private func switchGitHub() {
+    Task { @MainActor in
+      await github.switchAccount()
+      await SyncMenuSafePublisher.shared.service.refreshCloudServerInstances()
     }
   }
 }

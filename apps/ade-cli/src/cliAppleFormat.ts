@@ -277,10 +277,12 @@ export function formatAppleTests(value: unknown): string {
       + (typeof result.durationMs === "number" ? ` in ${Math.round(result.durationMs / 1000)} s` : "")
       + ".";
   const generated = xcodeGenNote(result.generatedXcodeProjects);
+  const lastActiveTest = asString(result.lastActiveTest);
   const lines: string[] = [
     ...(generated ? [generated] : []),
     `${head} ${counts}`,
     ...(!passed && reason ? [`Reason: ${reason}`] : []),
+    ...(!passed && lastActiveTest ? [`Last active test (did not finish): ${lastActiveTest}`] : []),
     `${asString(result.scheme) ?? "?"} on ${asString(result.deviceName) ?? "the lane's device"} (${asString(result.deviceUdid) ?? "?"}).`,
   ];
   const failures = Array.isArray(result.failures) ? result.failures.filter(isRecord) : [];

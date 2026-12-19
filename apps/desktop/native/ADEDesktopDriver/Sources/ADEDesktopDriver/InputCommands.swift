@@ -194,13 +194,25 @@ extension DriverRuntime {
         case "press":
             let key = payload["key"]?.stringValue ?? ""
             let modifiers = payload["modifiers"]?.arrayValue?.compactMap(\.stringValue) ?? []
+            let allLaneWindows = windows.listWindows(laneId: laneId)
+            let activeOpenSavePanel = allLaneWindows.last {
+                !$0.minimized && WindowLayerPolicy.isOpenSavePanelService(bundleId: $0.bundleId)
+            }
             let pid: pid_t
             var resolvedIndex: JSONValue = .null
             if let resolved = try? resolve(payload: payload) {
-                pid = resolved.1.pid
+                let resolvedWindow = allLaneWindows.first { $0.id == resolved.1.windowId }
+                let targetsPanelOrSheet = resolved.1.pid == activeOpenSavePanel?.pid
+                    || WindowLayerPolicy.isOpenSavePanelService(bundleId: resolvedWindow?.bundleId)
+                    || resolvedWindow?.sheetOf != nil
+                    || (resolvedWindow?.layer ?? 0) >= WindowLayerPolicy.modalPanel
+                pid = (targetsPanelOrSheet ? activeOpenSavePanel?.pid : nil) ?? resolved.1.pid
                 resolvedIndex = .int(resolved.1.index)
-            } else if let first = Self.keyTarget(in: windows.listWindows(laneId: laneId)) {
+            } else if let first = Self.keyTarget(in: allLaneWindows) {
                 pid = first.pid
+            } else if let payloadPid = payload["pid"]?.intValue, payloadPid > 0,
+                      allLaneWindows.contains(where: { $0.pid == pid_t(payloadPid) }) {
+                pid = pid_t(payloadPid)
             } else {
                 throw DriverError(
                     code: DriverErrorCode.noWindow,
@@ -209,7 +221,9 @@ extension DriverRuntime {
             }
             // A ⌘-shortcut must act on the lane's window, never the user's: one
             // process owns every window of an app, on every screen.
-            let laneWindows = windows.listWindows(laneId: laneId).filter { $0.pid == pid }
+            let laneWindows = allLaneWindows.filter { $0.pid == pid }
+            let isOpenSavePanelTarget = laneWindows.contains { WindowLayerPolicy.isOpenSavePanelService(bundleId: $0.bundleId) }
+                || (activeOpenSavePanel != nil && pid == activeOpenSavePanel?.pid)
             let laneWindowIds = Set(laneWindows.map(\.id))
             // The lane launched it (not merely claimed a window of it) and every
             // real window it has is on the lane: only then may ⌘Q quit it.
@@ -228,7 +242,8 @@ extension DriverRuntime {
                 key: key,
                 modifiers: modifiers,
                 appBelongsToLane: appBelongsToLane,
-                hasMultipleTabs: hasMultipleTabs
+                hasMultipleTabs: hasMultipleTabs,
+                isOpenSavePanel: isOpenSavePanelTarget
             ) {
             case .refuseQuit:
                 let appName = laneWindows.first?.appName ?? "this app"
@@ -299,12 +314,36 @@ extension DriverRuntime {
                 if let focused, !isFocusedWindowInLane(focused, laneWindows: laneWindows, laneWindowIds: laneWindowIds) {
                     throw DriverError(code: DriverErrorCode.noWindow, message: "Keyboard focus is outside the lane. Click the lane window first.")
                 }
-                if resolvedIndex == .null, modifiers.isEmpty, let focused,
-                   let pressed = accessibility.pressDialogButton(in: focused, pid: pid, key: key) {
-                    return ["resolvedIndex": resolvedIndex, "pressedButton": .string(pressed)]
+                if resolvedIndex == .null, modifiers.isEmpty {
+                    if let focused,
+                       let pressed = accessibility.pressDialogButton(in: focused, pid: pid, key: key) {
+                        return ["resolvedIndex": resolvedIndex, "pressedButton": .string(pressed)]
+                    }
+                    if isOpenSavePanelTarget {
+                        for panelWindow in laneWindows {
+                            guard let axWin = windows.axWindow(for: panelWindow),
+                                  let pressed = accessibility.pressDialogButton(in: axWin, pid: pid, key: key) else { continue }
+                            return ["resolvedIndex": resolvedIndex, "pressedButton": .string(pressed), "openSavePanel": .bool(true)]
+                        }
+                    }
+                }
+                if isOpenSavePanelTarget,
+                   LaneShortcut.hasCommandModifier(modifiers),
+                   key.lowercased() == "w" {
+                    for panelWindow in laneWindows {
+                        guard let axWin = windows.axWindow(for: panelWindow) else { continue }
+                        if accessibility.closeWindow(axWin) {
+                            return ["resolvedIndex": resolvedIndex, "openSavePanel": .bool(true)]
+                        }
+                        if let pressed = accessibility.pressDialogButton(in: axWin, pid: pid, key: "escape") {
+                            return ["resolvedIndex": resolvedIndex, "pressedButton": .string(pressed), "openSavePanel": .bool(true)]
+                        }
+                    }
                 }
                 // Never post Command shortcuts to an inactive app or unfocused
                 // responder (that triggers macOS NSBeep and drops the shortcut).
+                // Out-of-process Open/Save panels run in an XPC service that is
+                // never `isActive`, so shortcuts routed to them pass through.
                 let name = key.lowercased()
                 let hasResponder = focused != nil && accessibility.hasKeyResponder(pid: pid, key: name)
                 if let refusal = LaneShortcut.commandShortcutRefusal(
@@ -312,16 +351,20 @@ extension DriverRuntime {
                     modifiers: modifiers,
                     appIsActive: isAppActive(pid),
                     windowIsFocusedInLane: focused != nil,
-                    hasKeyResponder: hasResponder
+                    hasKeyResponder: hasResponder,
+                    isOpenSavePanel: isOpenSavePanelTarget
                 ) {
                     throw refusal
                 }
                 let needsResponder = ["delete", "backspace", "forwarddelete", "return", "enter"].contains(name)
-                if (focused == nil && !appBelongsToLane) || (needsResponder && !hasResponder) {
+                if !isOpenSavePanelTarget && ((focused == nil && !appBelongsToLane) || (needsResponder && !hasResponder)) {
                     throw DriverError(code: DriverErrorCode.noWindow, message: "No focused control can handle that key in the lane window. Click the target or use a matching menu action first.")
                 }
             }
             try accessibility.press(pid: pid, key: key, modifiers: modifiers)
+            if isOpenSavePanelTarget {
+                return ["resolvedIndex": resolvedIndex, "openSavePanel": .bool(true), "targetPid": .int(Int(pid))]
+            }
             return ["resolvedIndex": resolvedIndex]
         case "scroll":
             let direction = payload["direction"]?.stringValue ?? "down"
@@ -518,7 +561,12 @@ extension DriverRuntime {
         case "press":
             let key = payload["key"]?.stringValue ?? ""
             let modifiers = payload["modifiers"]?.arrayValue?.compactMap(\.stringValue) ?? []
-            let targetPid = WindowHitTest.frontmostPid(in: hitCandidates())
+            let allLaneWindows = windows.listWindows(laneId: laneId)
+            let activeOpenSavePanel = allLaneWindows.last {
+                !$0.minimized && WindowLayerPolicy.isOpenSavePanelService(bundleId: $0.bundleId)
+            }
+            let targetPid = activeOpenSavePanel?.pid ?? WindowHitTest.frontmostPid(in: hitCandidates())
+            let isOpenSavePanelTarget = activeOpenSavePanel != nil && targetPid == activeOpenSavePanel?.pid
             if !isHumanTakeover && LaneShortcut.hasCommandModifier(modifiers) {
                 guard let pid = targetPid else {
                     throw DriverError(
@@ -526,7 +574,7 @@ extension DriverRuntime {
                         message: "Lane \(laneId) has no visible window to send a Command shortcut to."
                     )
                 }
-                let laneWindows = windows.listWindows(laneId: laneId).filter { $0.pid == pid }
+                let laneWindows = allLaneWindows.filter { $0.pid == pid }
                 let laneWindowIds = Set(laneWindows.map(\.id))
                 let focused = windows.stalls.isStalled(pid: pid) ? nil : accessibility.focusedWindow(pid: pid)
                 let focusedInLane = focused.map {
@@ -538,7 +586,8 @@ extension DriverRuntime {
                     modifiers: modifiers,
                     appIsActive: isAppActive(pid),
                     windowIsFocusedInLane: focusedInLane,
-                    hasKeyResponder: hasResponder
+                    hasKeyResponder: hasResponder,
+                    isOpenSavePanel: isOpenSavePanelTarget
                 ) {
                     throw refusal
                 }
@@ -550,6 +599,9 @@ extension DriverRuntime {
                 modifiers: modifiers,
                 targetPid: targetPid
             )
+            if isOpenSavePanelTarget {
+                return ["resolvedIndex": resolvedIndex, "openSavePanel": .bool(true)]
+            }
         case "type":
             guard let targetPid = WindowHitTest.frontmostPid(in: hitCandidates()) else {
                 throw DriverError(
@@ -753,10 +805,12 @@ extension DriverRuntime {
     /// window and stayed up, with the app modal behind it.
     static func keyTarget(in laneWindows: [DesktopWindow]) -> DesktopWindow? {
         let visible = laneWindows.filter { !$0.minimized }
+        if let openSavePanel = visible.last(where: { WindowLayerPolicy.isOpenSavePanelService(bundleId: $0.bundleId) }) {
+            return openSavePanel
+        }
         return visible.last {
             $0.layer >= WindowLayerPolicy.modalPanel
                 || $0.sheetOf != nil
-                || WindowLayerPolicy.isOpenSavePanelService(bundleId: $0.bundleId)
         } ?? laneWindows.first
     }
 

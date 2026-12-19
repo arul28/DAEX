@@ -7,18 +7,22 @@ import {
   FolderSimple,
   Key,
   RocketLaunch,
+  TerminalWindow,
   TestTube,
 } from "@phosphor-icons/react";
 import {
   APP_STORE_CONNECT_OFF_HERE,
   appStoreConnectSummary,
   normalizeAppStoreConnectProjectKey,
+  type AppStoreConnectLocalWebSessionStatus,
   type AppStoreConnectStatus,
 } from "../../../shared/appStoreConnect";
 import { DEFAULT_WHERE_SCOPE, formatWhereLabel, type WhereScope } from "../../../shared/whereScope";
 import { relativeWhen } from "../../lib/format";
 import { openExternalUrl } from "../../lib/openExternal";
+import { isMacRuntimeTarget } from "../../lib/platform";
 import { showToast } from "../app/toast/toastStore";
+import { SettingsToggle } from "./primitives/SettingsControls";
 import { Banner } from "../ui/notice";
 import {
   IntegrationCard,
@@ -73,8 +77,33 @@ export function AppStoreConnectSection() {
   const [status, setStatus] = useState<AppStoreConnectStatus | null>(null);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
+  const [localWebSession, setLocalWebSession] = useState<AppStoreConnectLocalWebSessionStatus | null>(null);
+  const [webSessionLoading, setWebSessionLoading] = useState(false);
 
   const canAppleId = Boolean(api?.appleIdStart);
+  const hostNoun = isMacRuntimeTarget() ? "Mac" : "computer";
+  const localAscTitle = `Use this ${hostNoun}'s local asc login`;
+
+  const loadLocalWebSession = useCallback(async (fresh = false) => {
+    if (!api?.getLocalWebSessionStatus) return;
+    setWebSessionLoading(true);
+    try {
+      setLocalWebSession(await api.getLocalWebSessionStatus({ fresh }));
+    } catch (error) {
+      setLocalWebSession({
+        state: "unknown",
+        authenticated: false,
+        expiresAt: null,
+        lastUsed: null,
+        autoSignIn: false,
+        autoSignInPausedUntil: null,
+        summary: `Could not check local Apple web session: ${settingsErrorMessage(error)}`,
+        checkedAt: new Date().toISOString(),
+      });
+    } finally {
+      setWebSessionLoading(false);
+    }
+  }, [api]);
 
   const load = useCallback(async () => {
     if (!api) {
@@ -83,14 +112,20 @@ export function AppStoreConnectSection() {
     }
     setLoading(true);
     try {
-      setStatus(await api.getStatus());
+      const next = await api.getStatus();
+      setStatus(next);
       setLoadError(null);
+      if (next.allowLocalAscLogin && api.getLocalWebSessionStatus) {
+        void loadLocalWebSession(false);
+      } else {
+        setLocalWebSession(null);
+      }
     } catch (error) {
       setLoadError(settingsErrorMessage(error));
     } finally {
       setLoading(false);
     }
-  }, [api]);
+  }, [api, loadLocalWebSession]);
 
   useEffect(() => {
     void load();
@@ -108,6 +143,18 @@ export function AppStoreConnectSection() {
     setStatus(next);
     showToast({ tone: "success", title: added ? "Team added." : "App Store Connect connected." });
   };
+  const toggleLocalAscLogin = async (enabled: boolean) => {
+    if (!api?.setAllowLocalAscLogin || action.busy) return;
+    const next = await action.run("local-login", () => api.setAllowLocalAscLogin!(enabled));
+    if (!next) return;
+    setStatus(next);
+    showToast({
+      tone: "success",
+      title: enabled ? `Enabled local asc login on this ${hostNoun}.` : `Turned off local asc login on this ${hostNoun}.`,
+    });
+    if (next.allowLocalAscLogin) void loadLocalWebSession(true);
+    else setLocalWebSession(null);
+  };
 
   if (!api) {
     return (
@@ -124,6 +171,7 @@ export function AppStoreConnectSection() {
   const busy = action.busy;
   const connected = status?.connected === true;
   const offHere = status?.offHere === true;
+  const allowLocalAscLogin = status?.allowLocalAscLogin === true;
   const onAccount = status?.storage === "account";
   const where: WhereScope = status?.where ?? DEFAULT_WHERE_SCOPE;
   const teams = status?.teams ?? [];
@@ -199,6 +247,76 @@ export function AppStoreConnectSection() {
         ))}
       </select>
     </label>
+  ) : null;
+
+  const webSessionTone = localWebSession?.state === "authenticated"
+    ? "ok"
+    : localWebSession?.state === "expiring_soon"
+      ? "warn"
+      : localWebSession?.state === "expired"
+        ? "crit"
+        : "neutral";
+  const webSessionBadge = webSessionLoading && !localWebSession
+    ? "Checking…"
+    : localWebSession?.state === "authenticated"
+      ? "Active"
+      : localWebSession?.state === "expiring_soon"
+        ? "Expiring soon"
+        : localWebSession?.state === "expired"
+          ? "Needs re-login"
+          : localWebSession?.state === "not_signed_in"
+            ? "Not signed in"
+            : "Unknown";
+
+  const localAscLoginCard = status && !offHere && api.setAllowLocalAscLogin ? (
+    <IntegrationCard
+      anchor="appstore-local-asc"
+      icon={<TerminalWindow size={15} />}
+      title={localAscTitle}
+      hint={`Default is off (strict isolation with ASC_BYPASS_KEYCHAIN=1). Only you can change this setting on this ${hostNoun}.`}
+      actions={(
+        <span data-testid="asc-local-login-toggle">
+          <SettingsToggle
+            checked={allowLocalAscLogin}
+            disabled={busy != null}
+            label={localAscTitle}
+            onChange={(next) => { void toggleLocalAscLogin(next); }}
+          />
+        </span>
+      )}
+    >
+      <p className="ade-asc-local-copy">
+        {allowLocalAscLogin
+          ? `Allowed on this ${hostNoun}: daex asc can use local asc profiles, OS Keychain credentials, and Apple Account web sessions (including daex asc web … even without a ${BRAND.NAME} .p8 key).`
+          : `Turn this on if you already signed in to asc on this ${hostNoun} and want daex asc (including daex asc web …) to reuse your local Keychain and web session.`}
+      </p>
+      {allowLocalAscLogin ? (
+        <div className="ade-asc-web-session" data-testid="asc-local-web-session">
+          <div className="ade-asc-web-session-head">
+            <span className="ade-asc-web-session-title">
+              <b>Apple web session</b>
+              <span className="ade-asc-web-pill" data-tone={webSessionTone}>{webSessionBadge}</span>
+            </span>
+            {api.getLocalWebSessionStatus ? (
+              <button
+                type="button"
+                className="ade-modern-btn"
+                data-size="sm"
+                data-variant="ghost"
+                disabled={webSessionLoading}
+                onClick={() => { void loadLocalWebSession(true); }}
+              >
+                <ArrowsClockwise size={12} className={webSessionLoading ? "motion-safe:animate-spin" : undefined} />
+                {webSessionLoading ? "Checking…" : "Check status"}
+              </button>
+            ) : null}
+          </div>
+          <p className="ade-asc-web-session-detail">
+            {localWebSession?.summary ?? (webSessionLoading ? "Checking local asc web session…" : "Run `asc web auth login` in your terminal to cache an Apple web session for `daex asc web …`.")}
+          </p>
+        </div>
+      ) : null}
+    </IntegrationCard>
   ) : null;
 
   return (
@@ -300,6 +418,8 @@ export function AppStoreConnectSection() {
         </IntegrationCard>
       ) : null}
 
+      {!connected ? localAscLoginCard : null}
+
       {status && !connected && !offHere ? (
         <ul className="ade-asc-benefits" aria-label="What agents can do once connected">
           <li>
@@ -325,6 +445,8 @@ export function AppStoreConnectSection() {
           <AppStoreConnectHome teamId={activeTeam?.id ?? null} teamName={activeTeam ? teamDisplayTitle(activeTeam) : null} />
 
           <AppStoreConnectTeamsCard api={api} teams={teams} busy={busy} run={run} onConnected={connectedBySignIn(true)} />
+
+          {localAscLoginCard}
 
           <IntegrationDetails anchor="appstore-details" rows={detailRows} summary={activeTeam?.keyId ? `Key ${activeTeam.keyId}` : undefined}>
             {computersPicker}

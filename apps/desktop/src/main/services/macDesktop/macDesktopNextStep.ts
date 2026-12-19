@@ -65,6 +65,8 @@ export type MacDesktopNextStepInput = {
   hoverSupported?: boolean;
   /** This seat delivers background pointer input (a Mac). */
   backgroundAvailable?: boolean;
+  /** True when an out-of-process macOS Open/Save panel (`openAndSavePanelService`) is active on this lane. */
+  openSavePanel?: boolean;
 };
 
 /** Is the element web content (inside an `AXWebArea`)? Elements are walked by `parentIndex`. */
@@ -113,8 +115,14 @@ function accessibilityMissReason(
   action: string,
   element: MacDesktopElement | null,
   webContent: boolean,
+  openSavePanel?: boolean,
 ): string | null {
-  if (action === "press") return "the key went to the app through accessibility, and some apps read keys only from real key events";
+  if (action === "press") {
+    if (openSavePanel) {
+      return "this macOS Open/Save panel runs in the system openAndSavePanelService where background shortcuts (like Cmd+Shift+G) may not apply without focus; click sidebar/list rows directly by handle or text, or repeat with real input";
+    }
+    return "the key went to the app through accessibility, and some apps read keys only from real key events";
+  }
   if (action === "scroll") return "accessibility scrolling did not move this view";
   if (!element) return "the target did not resolve to an element that accessibility can act on";
   if (webContent) return "web content often accepts an accessibility action without applying it";
@@ -254,7 +262,7 @@ export function macDesktopNextStep(args: MacDesktopNextStepInput): ComputerUseAc
     };
   }
 
-  const why = accessibilityMissReason(args.action, resolved, webContent);
+  const why = accessibilityMissReason(args.action, resolved, webContent, args.openSavePanel);
   if (!why) {
     const prefix = resolved?.actions?.includes("AXPress") ? "the element accepts AXPress, so the" : "the";
     return {

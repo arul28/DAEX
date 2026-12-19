@@ -96,8 +96,16 @@ daex asc bundle-ids list --output table
 ### Web-session commands (`asc web …` — require a user-owned Apple Account web session)
 
 `daex asc web …` covers App Store Connect and Developer Portal tasks outside
-Apple's public API. These require the person's local Apple Account web session.
-Guide them through the interactive command and keep passwords out of chat.
+Apple's public API. By default DAEX runs `daex asc` in strict isolation
+(`ASC_BYPASS_KEYCHAIN=1`) and never reads local `asc` profiles or Keychain
+sessions. If the person wants `daex asc` (including `daex asc web …`, with or
+without a DAEX `.p8` key) to use their computer's local `asc` login, **only the
+person** can turn on **Use this Mac's local `asc` login** in Settings ›
+Integrations › App Store Connect or directly inside the `daex integrations
+connect appstore` card. Once enabled, `daex integrations status appstore --text`
+also surfaces the local Apple web-session status and upcoming expiry so
+scheduled review checks can spot re-login needs in advance. Guide the person
+through `asc web auth login` in their own terminal and keep passwords out of chat.
 
 - For `daex asc web auth login --provider-id`, use the numeric App Store Connect provider ID. The ten-character Apple Team ID is for signing.
 - If `daex asc web bundle-ids capabilities enable` reports a verification error, check `daex asc web bundle-ids view --bundle-id <RESOURCE_ID>` and `daex asc bundle-ids capabilities list --bundle <BUNDLE_ID>` before retrying. The change may have succeeded.

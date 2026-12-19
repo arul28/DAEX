@@ -17,8 +17,12 @@ import { BRAND } from "../../desktop/src/shared/brand";
 import {
   ascArgsNeedNoKey,
   ascArgsSafeForBearerToken,
+  ascArgsUseWebSession,
   ascChildEnv,
+  ascChildEnvWithLocalLogin,
   ascIsolationEnv,
+  ascLocalLoginEnv,
+  readAllowLocalAscLogin,
   readAppStoreConnectCredentialHere,
   reclaimStaleAscTempDirs,
   stripAscEnvVars,
@@ -26,6 +30,7 @@ import {
   withAscBearerTokenEnv,
   withAscConfigDir,
   type AppStoreConnectCredentialHere,
+  type AppStoreConnectDeviceReader,
   type AppStoreConnectVaultReader,
 } from "../../desktop/src/main/services/appStoreConnect/ascProcess";
 import { syncAscProjectSkills } from "../../desktop/src/main/services/appStoreConnect/ascProjectSkills";
@@ -196,18 +201,22 @@ export function readAscCredentialForCheck(options: { teamSelector: string | null
   return readCredentialHere({ teamSelector: options.teamSelector, projectKeys: project.keys, stores });
 }
 
+function createDeviceReader(): AppStoreConnectDeviceReader {
+  const store = new EncryptedFileCredentialStore({
+    secretsDir: resolveMachineAdeLayout().secretsDir,
+    credentialChangePollIntervalMs: null,
+  });
+  return { getSync: (key: string) => store.getSync(key) };
+}
+
 function readCredentialHere(options: {
   teamSelector: string | null;
   projectKeys: readonly string[];
   stores: ReturnType<typeof getMachineAccountStores>;
+  device?: AppStoreConnectDeviceReader;
 }): AppStoreConnectCredentialHere {
   const vault: AppStoreConnectVaultReader | null = options.stores.accountUserId() ? options.stores.vault : null;
-  const device = {
-    getSync: (key: string) => new EncryptedFileCredentialStore({
-      secretsDir: resolveMachineAdeLayout().secretsDir,
-      credentialChangePollIntervalMs: null,
-    }).getSync(key),
-  };
+  const device = options.device ?? createDeviceReader();
   return readAppStoreConnectCredentialHere({
     vault,
     device,
@@ -281,18 +290,28 @@ export async function runAscCli(
     process.stderr.write(`${project.selectorError}\n`);
     return { output: "", exitCode: 2 };
   }
+  const device = keyless ? null : createDeviceReader();
+  const allowLocalAscLogin = !keyless && readAllowLocalAscLogin(device, warnToStderr);
   let here: AppStoreConnectCredentialHere | null = null;
   if (!keyless && stores) {
     try {
-      here = readCredentialHere({ teamSelector, projectKeys: project.keys, stores });
+      here = readCredentialHere({ teamSelector, projectKeys: project.keys, stores, device: device ?? undefined });
     } catch (error) {
       process.stderr.write(`${BRAND.NAME} could not read this computer's account items: ${error instanceof Error ? error.message : String(error)}\n`);
       return { output: "", exitCode: 1 };
     }
   }
   if (here?.state === "missing") {
-    process.stderr.write(`${NOT_CONNECTED}\n`);
-    return { output: "", exitCode: 2 };
+    if (!allowLocalAscLogin) {
+      process.stderr.write(`${NOT_CONNECTED}\n`);
+      return { output: "", exitCode: 2 };
+    }
+    if (teamSelector) {
+      process.stderr.write(
+        `No ${BRAND.NAME} App Store Connect team is connected on this computer. Omit --team to use this computer's local asc login, or connect a team in ${BRAND.NAME} Settings › Integrations › App Store Connect.\n`,
+      );
+      return { output: "", exitCode: 2 };
+    }
   }
   if (here?.state === "off_here") {
     process.stderr.write(`${APP_STORE_CONNECT_OFF_HERE}\nOr run this on a computer that has it.\n`);
@@ -384,21 +403,42 @@ export async function runAscCli(
       }
     };
 
-    const result = await withAscConfigDir(async (configPath) => {
-      if (interrupted) {
-        return { output: "", exitCode: signalExitCode(interruptedSignal) };
+    const explicitLocalProfile = !teamSelector
+      && forwardedArgs.some((arg) => arg === "--profile" || arg.startsWith("--profile="));
+    const ranWithLocalProfileOnly = !keyless && allowLocalAscLogin && (here?.state !== "ready" || explicitLocalProfile);
+    const runWithEnv = async (): Promise<{ output: string; exitCode: number }> => {
+      if (ranWithLocalProfileOnly) {
+        // User explicitly opted into this computer's local `asc` login / Keychain / web session.
+        return await runChild(ascLocalLoginEnv(process.env));
       }
-      if (here?.state === "ready" && ascArgsSafeForBearerToken(forwardedArgs)) {
-        return await withAscBearerTokenEnv(process.env, here.credential, configPath, runChild);
+      if (!keyless && allowLocalAscLogin && here?.state === "ready" && (ascArgsUseWebSession(forwardedArgs) || !ascArgsSafeForBearerToken(forwardedArgs))) {
+        return await runChild(ascChildEnvWithLocalLogin(process.env, here.credential));
       }
-      const env = here?.state === "ready"
-        ? ascChildEnv(process.env, here.credential, configPath)
-        // A keyless run still strips ambient auth vars and never reads a profile or keychain item.
-        : stripAscEnvVars(process.env, ascIsolationEnv(configPath));
-      return await runChild(env);
-    }, warnToStderr);
+      return await withAscConfigDir(async (configPath) => {
+        if (interrupted) {
+          return { output: "", exitCode: signalExitCode(interruptedSignal) };
+        }
+        if (here?.state === "ready" && ascArgsSafeForBearerToken(forwardedArgs)) {
+          return await withAscBearerTokenEnv(process.env, here.credential, configPath, runChild);
+        }
+        const env = here?.state === "ready"
+          ? ascChildEnv(process.env, here.credential, configPath)
+          // A keyless run still strips ambient auth vars and never reads a profile or keychain item.
+          : stripAscEnvVars(process.env, ascIsolationEnv(configPath));
+        return await runChild(env);
+      }, warnToStderr);
+    };
+    const result = await runWithEnv();
     normalExit = true;
-    if (result.exitCode === 0 && here?.state === "ready") recordAscActivity(forwardedArgs, here.credential.issuerId);
+    if (result.exitCode === 0 && here?.state === "ready" && !ranWithLocalProfileOnly) {
+      recordAscActivity(forwardedArgs, here.credential.issuerId);
+    }
+    if (!keyless && !allowLocalAscLogin && ascArgsUseWebSession(forwardedArgs) && result.exitCode !== 0) {
+      const hostWord = process.platform === "darwin" ? "Mac's" : "computer's";
+      process.stderr.write(
+        `${BRAND.NAME}: Local asc login is turned off on this computer (strict isolation). To let \`${BRAND.CLI} asc web\` use your ${hostWord} local asc login / Apple web session, enable "Use this ${hostWord} local asc login" in ${BRAND.NAME} Settings › Integrations › App Store Connect.\n`,
+      );
+    }
     return result;
   } finally {
     try {

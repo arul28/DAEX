@@ -19,6 +19,7 @@ import { cardAskerFamily } from "../../../shared/pendingInputLabels";
 import { deviceAuthErrorCopy, deviceAuthMessageCopy } from "../../lib/githubIntegrationStatus";
 import { useGithubConnectMode } from "../../lib/githubConnectMode";
 import { navigateToAppTarget, openExternalUrl } from "../../lib/openExternal";
+import { isMacRuntimeTarget } from "../../lib/platform";
 import { integrationBrand, integrationThemeVars } from "../settings/integrations/integrationBrand";
 import { AppleIdSignInFlow, type ManualP8Prefill } from "../settings/integrations/AppleIdSignInFlow";
 import { AppStoreConnectP8Form } from "../settings/integrations/AppStoreConnectP8Form";
@@ -368,17 +369,25 @@ export function IntegrationConnectComposer({
   // it is left out there; the key methods stay. In CLI-only mode, omit the
   // GitHub App method so we never push App OAuth.
   const canAppleIdHere = Boolean(window.ade?.appStoreConnect?.appleIdStart) && runsHere;
+  const canLocalAscHere = Boolean(window.ade?.appStoreConnect?.setAllowLocalAscLogin) && runsHere;
   const methods = useMemo(
     () => spec.methods.filter((method) =>
       (!card.methods || card.methods.includes(method.id))
       && (method.signIn !== "browser" || runsHere)
       && (method.signIn !== "apple_id" || canAppleIdHere)
+      && (method.signIn !== "local_asc" || canLocalAscHere)
       && !(card.provider === "github" && githubCliOnly && method.id === "app")),
-    [canAppleIdHere, card.methods, card.provider, githubCliOnly, runsHere, spec.methods],
+    [canAppleIdHere, canLocalAscHere, card.methods, card.provider, githubCliOnly, runsHere, spec.methods],
   );
-  const [methodId, setMethodId] = useState<ConnectMethodId>(() => methods[0]?.id ?? spec.methods[0]!.id);
+  const [methodId, setMethodId] = useState<ConnectMethodId>(() => {
+    const preferred = methods.find((candidate) => candidate.id !== "local_asc");
+    return preferred?.id ?? methods[0]?.id ?? spec.methods[0]!.id;
+  });
   const method: ConnectMethod | null = methods.find((candidate) => candidate.id === methodId) ?? methods[0] ?? null;
   const [values, setValues] = useState<Record<string, string>>({});
+  const [useLocalAscLogin, setUseLocalAscLogin] = useState(false);
+  const [localAscBusy, setLocalAscBusy] = useState(false);
+  const [localAscError, setLocalAscError] = useState<string | null>(null);
   const [appleSigningIn, setAppleSigningIn] = useState(false);
   const [cancellingApple, setCancellingApple] = useState(false);
   const [appleCancelSignal, setAppleCancelSignal] = useState(0);
@@ -402,7 +411,8 @@ export function IntegrationConnectComposer({
   const device = useGithubDeviceSignIn(useCallback(() => signedInWith("app"), [signedInWith]));
   const signingIn = oauth.state.phase === "starting" || oauth.state.phase === "waiting"
     || device.state.phase === "starting" || device.state.phase === "waiting"
-    || appleSigningIn;
+    || appleSigningIn
+    || localAscBusy;
   const busy = responding || signingIn || oauth.state.phase === "done" || device.state.phase === "done";
 
   const selfRun = method != null && isSelfRunConnectMethod(method);
@@ -474,12 +484,40 @@ export function IntegrationConnectComposer({
     void navigator.clipboard?.writeText(code).then(() => setCodeCopied(true), () => {});
   }, []);
 
-  const shownError = files.fileError ?? oauth.error ?? device.error ?? error;
+  const enableLocalAscLogin = useCallback(() => {
+    const setAllow = window.ade?.appStoreConnect?.setAllowLocalAscLogin;
+    if (!setAllow || !runsHere || localAscBusy || responding) return;
+    setLocalAscError(null);
+    setLocalAscBusy(true);
+    void (async () => {
+      try {
+        const next = await setAllow(true);
+        if (!next.allowLocalAscLogin) {
+          setLocalAscError("Could not enable local asc login on this computer.");
+          return;
+        }
+        signedInWith("local_asc");
+      } catch (enableError) {
+        setLocalAscError(enableError instanceof Error ? enableError.message : "Could not enable local asc login on this computer.");
+      } finally {
+        setLocalAscBusy(false);
+      }
+    })();
+  }, [localAscBusy, responding, runsHere, signedInWith]);
+
+  const shownError = localAscError ?? files.fileError ?? oauth.error ?? device.error ?? error;
   const askerFamily = cardAskerFamily(request.source, chatProvider);
   // The person reads "Your agent", never which model provider runs it.
   const asker = "Your agent";
   const savedTitle = `${card.savedNote ?? spec.savedWhere} Never shown to the agent.`;
   const waitingCode = device.state.phase === "waiting" ? device.state : null;
+  const hasLocalAscOption = card.provider === "appstore" && methods.some((candidate) => candidate.id === "local_asc");
+  const ascTabMethods = card.provider === "appstore"
+    ? methods.filter((candidate) => candidate.id !== "local_asc")
+    : methods;
+  const activeAscMethod = ascTabMethods.find((candidate) => candidate.id === method?.id) ?? ascTabMethods[0] ?? null;
+  const localAscHost = runsHere && isMacRuntimeTarget() ? "Mac" : "computer";
+  const localAscLabel = `Use this ${localAscHost}'s local asc login`;
 
   return (
     <div
@@ -527,15 +565,15 @@ export function IntegrationConnectComposer({
         ) : card.provider === "appstore" ? (
           <div className="ade-icc-asc-body">
             {!canAppleIdHere && <p className="ade-asc-trust">Sign in with Apple ID on your computer, or use an existing key here.</p>}
-            {methods.length > 1 ? (
+            {ascTabMethods.length > 1 ? (
               <div className="ade-icc-asc-bar">
                 <span className="ade-icc-tabs" role="tablist" aria-label={`Ways to connect ${spec.label}`}>
-                  {methods.map((candidate) => (
+                  {ascTabMethods.map((candidate) => (
                     <button
                       key={candidate.id}
                       type="button"
                       role="tab"
-                      aria-selected={candidate.id === method.id}
+                      aria-selected={candidate.id === activeAscMethod?.id}
                       className="ade-icc-tab"
                       disabled={responding}
                       title={candidate.hint}
@@ -549,7 +587,7 @@ export function IntegrationConnectComposer({
               </div>
             ) : null}
 
-            {method.id === "apple_id" ? (
+            {activeAscMethod?.id === "apple_id" ? (
               <AppleIdSignInFlow
                 variant="card"
                 disabled={responding}
@@ -562,7 +600,7 @@ export function IntegrationConnectComposer({
                   switchMethod("p8_key");
                 }}
               />
-            ) : (
+            ) : activeAscMethod ? (
               <AppStoreConnectP8Form
                 variant="card"
                 busy={responding || cancellingApple}
@@ -577,7 +615,54 @@ export function IntegrationConnectComposer({
                   }));
                 }}
               />
-            )}
+            ) : null}
+
+            {hasLocalAscOption ? (
+              <div className="ade-icc-asc-local" data-testid="integration-connect-local-asc">
+                <div className="ade-icc-asc-local-row">
+                  <div className="ade-icc-asc-local-text">
+                    <b>{localAscLabel}</b>
+                    <span>
+                      Off by default (strict isolation). Allow <code>daex asc</code> to use local <code>asc</code> profiles and Apple web sessions on this {localAscHost}. Only you can turn this on.
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={useLocalAscLogin}
+                    aria-label={localAscLabel}
+                    data-testid="integration-connect-local-asc-toggle"
+                    className="ade-icc-switch"
+                    disabled={responding || cancellingApple}
+                    onClick={() => {
+                      const next = !useLocalAscLogin;
+                      setLocalAscError(null);
+                      if (next && appleSigningIn) {
+                        setAppleCancelSignal((n) => n + 1);
+                        setAppleSigningIn(false);
+                      }
+                      setUseLocalAscLogin(next);
+                    }}
+                  >
+                    <span className="ade-icc-switch-thumb" aria-hidden />
+                  </button>
+                </div>
+                {useLocalAscLogin ? (
+                  <div className="ade-icc-asc-local-actions">
+                    <button
+                      type="button"
+                      className="ade-icc-primary"
+                      disabled={responding || cancellingApple || signingIn}
+                      data-testid="integration-connect-local-asc-submit"
+                      onClick={enableLocalAscLogin}
+                    >
+                      {responding || localAscBusy ? <SpinnerGap size={13} weight="bold" className="motion-safe:animate-spin" /> : <LockKey size={12} weight="bold" />}
+                      {responding || localAscBusy ? "Enabling local asc login…" : "Use local asc login"}
+                    </button>
+                  </div>
+                ) : null}
+              </div>
+            ) : null}
           </div>
         ) : (
         <div className="ade-icc-row" data-fields={method.fields.length}>
@@ -708,6 +793,7 @@ const METHOD_RECEIPT: Record<ConnectMethodId, string> = {
   app: `with the ${BRAND.NAME} app`,
   apple_id: "with Apple ID",
   p8_key: "with an API key",
+  local_asc: "using local asc login",
 };
 
 /**

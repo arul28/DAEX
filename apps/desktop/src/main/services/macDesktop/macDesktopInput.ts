@@ -133,6 +133,19 @@ function dropStrayCloudMacWindows(
   };
 }
 
+/** The active macOS out-of-process Open/Save panel window in an observation, if any. */
+function findOpenSavePanelWindow(observation: MacDesktopObservation | null | undefined): MacDesktopWindow | null {
+  if (!observation?.windows?.length) return null;
+  for (let i = observation.windows.length - 1; i >= 0; i -= 1) {
+    const win = observation.windows[i];
+    if (!win || win.minimized) continue;
+    if (win.bundleId?.startsWith("com.apple.appkit.xpc.openAndSavePanelService")) {
+      return win;
+    }
+  }
+  return null;
+}
+
 /**
  * An observation as an action-effect fingerprint: the parked windows, the
  * focused element, and every listed element's role, name, value and rounded
@@ -726,6 +739,7 @@ export function createMacDesktopInput(deps: MacDesktopInputDeps) {
     const resolvedAgainst = observations.latest(laneId);
     let resolvedIndex: number | null = null;
     let pressedButton: string | null = null;
+    let driverOpenSavePanel = false;
     // The path the driver actually took. An accessibility click on an element
     // with no press action, or a right or double click, is delivered as
     // background input at the element's centre and says so.
@@ -775,6 +789,7 @@ export function createMacDesktopInput(deps: MacDesktopInputDeps) {
       if (posted) background = { ...posted, fallback: "posted" };
       resolvedIndex = typeof reply.resolvedIndex === "number" ? reply.resolvedIndex : null;
       pressedButton = typeof reply.pressedButton === "string" && reply.pressedButton ? reply.pressedButton : null;
+      driverOpenSavePanel = reply.openSavePanel === true;
       if (isMacDesktopInputMode(reply.deliveredMode)) deliveredMode = reply.deliveredMode;
     } catch (error) {
       failure = args.timeoutError && isDriverRequestTimeout(error)
@@ -860,6 +875,8 @@ export function createMacDesktopInput(deps: MacDesktopInputDeps) {
     const ignoredHint = background?.fallback === "posted" && compared.status === "unconfirmed"
       ? postedAnywayNextStep(background)
       : null;
+    const openSavePanel = driverOpenSavePanel
+      || Boolean(findOpenSavePanelWindow(observation));
     const next = ignoredHint ?? macDesktopNextStep({
       action: args.action,
       mode: deliveredMode,
@@ -871,6 +888,7 @@ export function createMacDesktopInput(deps: MacDesktopInputDeps) {
       realInputNeedsNoCard,
       hoverSupported: seatOf(laneId, display) !== "windows-shared",
       backgroundAvailable: onMacSeat,
+      openSavePanel,
     }) ?? (args.action === "drag"
       ? macDesktopWindowDragNextStep({
         mode: deliveredMode,
@@ -1142,12 +1160,19 @@ export function createMacDesktopInput(deps: MacDesktopInputDeps) {
       // mode named it goes as real input at once.
       const chord = (args.modifiers ?? []).length > 0;
       const mode = keyMode(args.mode, chord && isSharedSeat(laneId) ? "real" : "accessibility");
+      const openSavePanel = deps.platform === "darwin" || deps.platform == null
+        ? findOpenSavePanelWindow(observations.latest(laneId))
+        : null;
       return await runAction({
         laneId,
         action: "press",
         command: "press",
         mode,
-        payload: { key: args.key, modifiers: args.modifiers ?? [] },
+        payload: {
+          key: args.key,
+          modifiers: args.modifiers ?? [],
+          ...(openSavePanel ? { windowId: openSavePanel.id, pid: openSavePanel.pid } : {}),
+        },
         resolved: null,
         chatSessionId: args.chatSessionId ?? null,
         controllerId: args.controllerId ?? null,
