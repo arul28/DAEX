@@ -328,68 +328,85 @@ function createInboundFrameQueue(options: {
   onEnvelope: (envelope: SyncEnvelope) => void | Promise<void>;
   onError: (error: Error) => void;
 }): (rawData: unknown) => void {
-  let queue: Promise<void> = Promise.resolve();
-  let pending = 0;
+  const backlog: unknown[] = [];
+  let backlogHead = 0;
+  let drainingAsync = false;
 
-  const trackAsync = (work: Promise<unknown>): void => {
-    pending += 1;
-    // Attach error handling synchronously to `work` (and keep `queue` chained)
-    // so an immediately-rejected Promise never triggers `unhandledRejection`.
-    const handled = work
-      .then(() => undefined)
-      .catch((error: unknown) => {
-        if (!options.isActive()) return;
-        options.onError(error instanceof Error ? error : new Error(String(error)));
-      })
-      .finally(() => {
-        pending -= 1;
-      });
-    queue = handled;
+  const reportError = (error: unknown): void => {
+    if (!options.isActive()) return;
+    options.onError(error instanceof Error ? error : new Error(String(error)));
+  };
+
+  const processFrame = (rawData: unknown): Promise<unknown> | null => {
+    try {
+      const decoded = decodeEnvelopeTextSyncOrAsync(dataToText(rawData));
+      if (isPromiseLike(decoded)) {
+        return decoded.then((env) => {
+          if (!options.isActive()) return;
+          return options.onEnvelope(env);
+        });
+      }
+      const result = options.onEnvelope(decoded);
+      if (result && isPromiseLike(result)) {
+        return result;
+      }
+      return null;
+    } catch (error) {
+      reportError(error);
+      return null;
+    }
+  };
+
+  const drain = (): void => {
+    while (backlogHead < backlog.length) {
+      if (!options.isActive()) {
+        backlog.length = 0;
+        backlogHead = 0;
+        drainingAsync = false;
+        return;
+      }
+      const rawData = backlog[backlogHead];
+      backlog[backlogHead] = undefined;
+      backlogHead += 1;
+      if (backlogHead >= 64 && backlogHead * 2 >= backlog.length) {
+        backlog.splice(0, backlogHead);
+        backlogHead = 0;
+      }
+      const asyncWork = processFrame(rawData);
+      if (asyncWork) {
+        waitAsync(asyncWork);
+        return;
+      }
+    }
+    backlog.length = 0;
+    backlogHead = 0;
+    drainingAsync = false;
+  };
+
+  const waitAsync = (work: Promise<unknown>): void => {
+    drainingAsync = true;
+    // Attach rejection handling synchronously so an immediately-rejected
+    // Promise never surfaces as an unhandledRejection.
+    void work.then(
+      () => {
+        drain();
+      },
+      (error: unknown) => {
+        reportError(error);
+        drain();
+      },
+    );
   };
 
   return (rawData: unknown) => {
     if (!options.isActive()) return;
-    if (pending > 0) {
-      pending += 1;
-      queue = queue
-        .then(() => {
-          if (!options.isActive()) return;
-          const decoded = decodeEnvelopeTextSyncOrAsync(dataToText(rawData));
-          if (isPromiseLike(decoded)) {
-            return decoded.then((env) => {
-              if (!options.isActive()) return;
-              return options.onEnvelope(env);
-            });
-          }
-          return options.onEnvelope(decoded);
-        })
-        .catch((error: unknown) => {
-          if (!options.isActive()) return;
-          options.onError(error instanceof Error ? error : new Error(String(error)));
-        })
-        .finally(() => {
-          pending -= 1;
-        });
+    if (drainingAsync) {
+      backlog.push(rawData);
       return;
     }
-    try {
-      const decoded = decodeEnvelopeTextSyncOrAsync(dataToText(rawData));
-      if (isPromiseLike(decoded)) {
-        trackAsync(
-          decoded.then((env) => {
-            if (!options.isActive()) return;
-            return options.onEnvelope(env);
-          }),
-        );
-        return;
-      }
-      const result = options.onEnvelope(decoded);
-      if (result && isPromiseLike(result)) {
-        trackAsync(result);
-      }
-    } catch (error) {
-      if (!options.isActive()) return;
-      options.onError(error instanceof Error ? error : new Error(String(error)));
+    const asyncWork = processFrame(rawData);
+    if (asyncWork) {
+      waitAsync(asyncWork);
     }
   };
 }
@@ -413,6 +430,7 @@ export class SyncConnection {
   private lastConnectionAttemptStartedAtMs = 0;
   private lastInboundAtMs: number | null = null;
   private intentionalClose = false;
+  private backgroundReconnect = false;
   private latestHello: SyncHelloOkPayload | null = null;
   private relayAccountTokenProvider: (() => Promise<string>) | null = null;
   private connectionGeneration = 0;
@@ -2125,13 +2143,26 @@ export class SyncConnection {
     }
   }
 
+  /**
+   * Marks whether this connection belongs to a non-displayed background machine.
+   * Background machines stagger `visibilitychange` reconnects (0-250 ms) so
+   * returning to a tab with many machines does not stampede Relay dials + DPoP
+   * signing in a single frame, while the active machine stays at 0 ms.
+   */
+  setBackgroundReconnect(background: boolean): void {
+    this.backgroundReconnect = background;
+  }
+
   private scheduleReconnect(minimumDelayMs = 0, bypassBackoff = false): void {
     if (!this.environment || !visible(this.documentRef) || this.reconnectTimer) return;
     const generation = this.connectionGeneration;
     const socket = this.ws;
     const jitter = Math.floor(Math.random() * 350);
+    const visibilityStagger = bypassBackoff && this.backgroundReconnect
+      ? Math.floor(Math.random() * 250)
+      : 0;
     const delay = bypassBackoff
-      ? minimumDelayMs
+      ? minimumDelayMs + visibilityStagger
       : Math.max(minimumDelayMs, Math.min(BACKOFF_MAX_MS, this.backoffMs) + jitter);
     if (!bypassBackoff) this.backoffMs = Math.min(BACKOFF_MAX_MS, this.backoffMs * 2);
     this.setStatus({ state: "reconnecting" });

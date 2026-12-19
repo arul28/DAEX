@@ -7,7 +7,8 @@
 import React from "react";
 import { renderToString } from "react-dom/server";
 import { StaticRouter } from "react-router-dom";
-import { AppContent } from "./app/App";
+import { AppContent } from "./app/AppShell";
+import { SiteRoutesServer } from "./app/SiteRoutesServer";
 import { HOME_TITLE } from "./app/pages/HomePage";
 import { PRICING_TITLE } from "./app/pages/PricingPage";
 import { PRODUCT_ROUTES } from "./app/pages/product/pages";
@@ -55,7 +56,7 @@ export function render(path: string): string {
   return renderToString(
     <React.StrictMode>
       <StaticRouter location={path}>
-        <AppContent />
+        <AppContent routes={<SiteRoutesServer />} />
       </StaticRouter>
     </React.StrictMode>,
   );

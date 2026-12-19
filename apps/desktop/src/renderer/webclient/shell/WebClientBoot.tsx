@@ -95,6 +95,9 @@ function preloadSignedInWorkspace(): void {
     import("../../components/app/App"),
     import("../../components/app/RendererErrorBoundary"),
     import("../../state/appStore"),
+    import("./WebOwnedLinkBanner"),
+    import("./WebCloudPlanLink"),
+    import("../../state/cloudTranscriptDiskCache"),
   ]).catch(() => undefined);
 }
 
@@ -211,18 +214,7 @@ export function WebClientBoot() {
       const resumeOAuth = path === WEB_CLIENT_SIGN_IN_RETURN_PATH;
       if (signInRoute) window.history.replaceState(null, "", WELCOME_PATH);
       const linkInUrl = path === "/open" || isAppRoute(path);
-      let pendingTarget: DeeplinkTarget | null = null;
-      if (linkInUrl) {
-        const { parseOpenTarget, parseWebPath } = await import("./webRoutes");
-        if (disposed) return;
-        pendingTarget = path === "/open"
-          ? parseOpenTarget(window.location.search)
-          : parseWebPath(`${path}${window.location.search}`);
-        stashPendingTarget(pendingTarget);
-      } else {
-        pendingTarget = readPendingTarget();
-      }
-
+      const searchAtBoot = window.location.search;
       const wasCallback = path === "/account/callback";
       let signInGatePreload: Promise<unknown> | null = null;
       if (!wasCallback) {
@@ -239,7 +231,23 @@ export function WebClientBoot() {
         });
       }
 
-      const snapshot: BrowserAccountSnapshot = await accountClient.bootstrap();
+      // Overlap route-chunk loading with account bootstrap instead of chaining
+      // `import("./webRoutes")` ahead of `accountClient.bootstrap()`.
+      const routeTargetPromise: Promise<DeeplinkTarget | null> = linkInUrl
+        ? import("./webRoutes").then(({ parseOpenTarget, parseWebPath }) => {
+            if (disposed) return null;
+            const parsed = path === "/open"
+              ? parseOpenTarget(searchAtBoot)
+              : parseWebPath(`${path}${searchAtBoot}`);
+            stashPendingTarget(parsed);
+            return parsed;
+          })
+        : Promise.resolve(readPendingTarget());
+
+      const [snapshot, pendingTarget]: [BrowserAccountSnapshot, DeeplinkTarget | null] = await Promise.all([
+        accountClient.bootstrap(),
+        routeTargetPromise,
+      ]);
       if (disposed) return;
 
       if (!browserAccountIsSignedIn(snapshot.state)) {

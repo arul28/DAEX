@@ -136,9 +136,6 @@ export function createAgentChatNamespace(infra: AdapterInfra): AdeNamespace<"age
         snapshot: (snapshot) => {
           snapshot.events.forEach((payload) => emitChatEvent(payload));
         },
-        event: (payload) => {
-          emitChatEvent(payload);
-        },
       }
     );
     chatSubscriptions.set(sessionId, unsubscribe);
@@ -158,6 +155,10 @@ export function createAgentChatNamespace(infra: AdapterInfra): AdeNamespace<"age
     // Incoming events already belong to an explicit client subscription.
     // Re-subscribing here can replace a machine-scoped personal-chat
     // subscription for the same session id with a project-scoped one.
+    // Adapters that neither own this session's subscription nor have any
+    // mounted `agentChatEvent` listener (background/fallback adapters sharing
+    // the same client) have nothing to deliver or deduplicate.
+    if (!chatSubscriptions.has(payload.sessionId) && !events.hasListeners("agentChatEvent")) return;
     emitChatEvent(payload);
   }));
 
@@ -924,7 +925,7 @@ export function createAgentChatNamespace(infra: AdapterInfra): AdeNamespace<"age
       // The heavy startup reads wait for this read, and go once its answer
       // has painted (bootPriority.ts).
       noteChatHistoryStarted();
-      return await call(
+      return await callLargeRead(
         "chat.getChatEventHistory",
         {
           ...record,

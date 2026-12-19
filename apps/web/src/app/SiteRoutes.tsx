@@ -1,39 +1,252 @@
-import { useEffect } from "react";
+import {
+  Component,
+  Fragment,
+  Suspense,
+  lazy,
+  useEffect,
+  useRef,
+  useState,
+  type ComponentType,
+  type LazyExoticComponent,
+  type ReactNode,
+} from "react";
 import { Route, Routes, useLocation } from "react-router-dom";
 import { AnimatePresence } from "framer-motion";
 import { HomePage } from "./pages/HomePage";
-import { OpenPage } from "./pages/OpenPage";
-import { PairPage } from "./pages/PairPage";
-import { IosPage } from "./pages/IosPage";
-import { InvitePage } from "./pages/InvitePage";
-import { PricingPage } from "./pages/PricingPage";
-import { PrivacyPage } from "./pages/PrivacyPage";
-import { SecurityPage } from "./pages/SecurityPage";
-import { TermsPage } from "./pages/TermsPage";
-import { NotFoundPage } from "./pages/NotFoundPage";
-import { OgImage } from "../components/OgImage";
-import { PRODUCT_ROUTES } from "./pages/product/pages";
+import { PRODUCT_ROUTE_META, type ProductRoutePath } from "./pages/product/routeMeta";
+
+type LazyRouteKey =
+  | "/_og"
+  | "/open"
+  | "/pair"
+  | "/ios"
+  | "/pricing"
+  | "/invite"
+  | "/privacy"
+  | "/security"
+  | "/terms"
+  | "*"
+  | ProductRoutePath;
+
+type RouteLoader = () => Promise<{ default: ComponentType }>;
+
+const ROUTE_LOADERS: Record<LazyRouteKey, RouteLoader> = {
+  "/_og": () => import("../components/OgImage").then((m) => ({ default: m.OgImage })),
+  "/open": () => import("./pages/OpenPage").then((m) => ({ default: m.OpenPage })),
+  "/pair": () => import("./pages/PairPage").then((m) => ({ default: m.PairPage })),
+  "/ios": () => import("./pages/IosPage").then((m) => ({ default: m.IosPage })),
+  "/pricing": () => import("./pages/PricingPage").then((m) => ({ default: m.PricingPage })),
+  "/cloud": () => import("./pages/product/CloudPage").then((m) => ({ default: m.CloudPage })),
+  "/ios-apps": () => import("./pages/product/IosAppsPage").then((m) => ({ default: m.IosAppsPage })),
+  "/scouts": () => import("./pages/product/ScoutsPage").then((m) => ({ default: m.ScoutsPage })),
+  "/models": () => import("./pages/product/ModelsPage").then((m) => ({ default: m.ModelsPage })),
+  "/prs": () => import("./pages/product/PrsPage").then((m) => ({ default: m.PrsPage })),
+  "/testing": () => import("./pages/product/TestingPage").then((m) => ({ default: m.TestingPage })),
+  "/desktop": () => import("./pages/product/DesktopPage").then((m) => ({ default: m.DesktopPage })),
+  "/web": () => import("./pages/product/WebPage").then((m) => ({ default: m.WebPage })),
+  "/invite": () => import("./pages/InvitePage").then((m) => ({ default: m.InvitePage })),
+  "/privacy": () => import("./pages/PrivacyPage").then((m) => ({ default: m.PrivacyPage })),
+  "/security": () => import("./pages/SecurityPage").then((m) => ({ default: m.SecurityPage })),
+  "/terms": () => import("./pages/TermsPage").then((m) => ({ default: m.TermsPage })),
+  "*": () => import("./pages/NotFoundPage").then((m) => ({ default: m.NotFoundPage })),
+};
+
+const resolvedRoutes = new Map<LazyRouteKey, ComponentType>();
+const lazyRoutes = new Map<LazyRouteKey, LazyExoticComponent<ComponentType>>();
+
+function loadRouteComponent(routeKey: LazyRouteKey): Promise<{ default: ComponentType }> {
+  const existing = resolvedRoutes.get(routeKey);
+  if (existing) return Promise.resolve({ default: existing });
+  return ROUTE_LOADERS[routeKey]()
+    .then((mod) => {
+      resolvedRoutes.set(routeKey, mod.default);
+      return mod;
+    })
+    .catch((error: unknown) => {
+      // React 18 caches rejected `React.lazy` wrappers forever; evict on chunk
+      // load error so a subsequent navigation retries cleanly.
+      lazyRoutes.delete(routeKey);
+      throw error;
+    });
+}
+
+function lazyRouteComponent(routeKey: LazyRouteKey): LazyExoticComponent<ComponentType> {
+  let cached = lazyRoutes.get(routeKey);
+  if (!cached) {
+    cached = lazy(() => loadRouteComponent(routeKey));
+    lazyRoutes.set(routeKey, cached);
+  }
+  return cached;
+}
+
+function matchLazyRouteKey(pathname: string): LazyRouteKey | null {
+  const normalized = pathname.replace(/\/+$/, "") || "/";
+  if (normalized === "/") return null;
+  if (normalized in ROUTE_LOADERS && normalized !== "*" && normalized !== "/invite") {
+    return normalized as LazyRouteKey;
+  }
+  if (/^\/invite\/[^/]+$/.test(normalized)) return "/invite";
+  return "*";
+}
+
+/**
+ * Preloads the matched client route chunk into the synchronous component cache
+ * before `hydrateRoot` runs on prerendered subpages (`/pricing`, `/cloud`, etc.),
+ * preventing any Suspense flash or hydration mismatch while keeping `/` free of
+ * secondary-route JavaScript.
+ */
+export async function preloadClientRoute(pathname: string): Promise<void> {
+  const routeKey = matchLazyRouteKey(pathname);
+  if (!routeKey) return;
+  await loadRouteComponent(routeKey);
+}
+
+function scrollToHashTarget(hash: string): boolean {
+  if (!hash) return false;
+  const raw = hash.replace(/^#/, "");
+  let id = raw;
+  try {
+    id = decodeURIComponent(raw);
+  } catch {
+    id = raw;
+  }
+  const el = document.getElementById(id);
+  if (!el) return false;
+  const reduceMotion = window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches ?? false;
+  el.scrollIntoView({ behavior: reduceMotion ? "auto" : "smooth", block: "start" });
+  return true;
+}
+
+/**
+ * Mounted as a sibling of `<Lazy />` inside `<Suspense>` so its mount effect
+ * runs immediately after a suspended chunk commits its DOM and can land on
+ * `#hash` anchors (e.g. `/models#free`, `/desktop#tour`) on first navigation.
+ */
+function LazyRouteMountScroll() {
+  const { hash } = useLocation();
+  const hashRef = useRef(hash);
+  hashRef.current = hash;
+
+  useEffect(() => {
+    const currentHash = hashRef.current;
+    if (!currentHash) return;
+    const raf = requestAnimationFrame(() => {
+      scrollToHashTarget(currentHash);
+    });
+    return () => cancelAnimationFrame(raf);
+  }, []);
+
+  return null;
+}
+
+type RouteErrorBoundaryProps = {
+  routeKey: LazyRouteKey;
+  children: ReactNode;
+};
+
+type RouteErrorBoundaryState = {
+  hasError: boolean;
+  retryNonce: number;
+};
+
+/**
+ * Isolates lazy route chunk failures inside `<SiteLayout>` so site navigation
+ * stays intact and visitors can retry or reload without hitting a blank page.
+ */
+class RouteErrorBoundary extends Component<RouteErrorBoundaryProps, RouteErrorBoundaryState> {
+  state: RouteErrorBoundaryState = { hasError: false, retryNonce: 0 };
+
+  static getDerivedStateFromError(): Partial<RouteErrorBoundaryState> {
+    return { hasError: true };
+  }
+
+  componentDidCatch(error: unknown): void {
+    lazyRoutes.delete(this.props.routeKey);
+    console.warn(`[ade-web] failed to load route chunk ${this.props.routeKey}`, error);
+  }
+
+  private handleRetry = () => {
+    lazyRoutes.delete(this.props.routeKey);
+    this.setState((prev) => ({ hasError: false, retryNonce: prev.retryNonce + 1 }));
+  };
+
+  private handleReload = () => {
+    window.location.reload();
+  };
+
+  render() {
+    if (this.state.hasError) {
+      return (
+        <section className="py-20">
+          <div className="mx-auto max-w-2xl px-6">
+            <div className="rounded-[26px] border border-border bg-card/60 p-10 shadow-glass-sm">
+              <div className="text-sm font-semibold text-fg">Unable to load page</div>
+              <h1 className="mt-2 text-2xl font-semibold tracking-tight text-fg">
+                This page couldn’t finish loading.
+              </h1>
+              <p className="mt-3 text-sm leading-relaxed text-muted-fg">
+                A network interruption or recent update prevented this section from loading. Try again or reload the page.
+              </p>
+              <div className="mt-6 flex flex-wrap gap-3">
+                <button
+                  type="button"
+                  onClick={this.handleRetry}
+                  className="inline-flex h-10 items-center justify-center rounded-full bg-fg px-5 text-sm font-medium text-bg transition hover:opacity-90"
+                >
+                  Retry
+                </button>
+                <button
+                  type="button"
+                  onClick={this.handleReload}
+                  className="inline-flex h-10 items-center justify-center rounded-full border border-border bg-card px-5 text-sm font-medium text-fg transition hover:bg-muted/40"
+                >
+                  Reload page
+                </button>
+              </div>
+            </div>
+          </div>
+        </section>
+      );
+    }
+    return <Fragment key={this.state.retryNonce}>{this.props.children}</Fragment>;
+  }
+}
+
+function SplitRouteContent({ routeKey }: { routeKey: LazyRouteKey }) {
+  // Snapshot the synchronous component at mount so first-time lazy navigation
+  // stays inside `<Suspense><Lazy /></Suspense>` across same-route re-renders
+  // (`#hash`, `?search`) instead of changing root element type and remounting.
+  const [SyncComponent] = useState<ComponentType | null>(() => resolvedRoutes.get(routeKey) ?? null);
+  if (SyncComponent) return <SyncComponent />;
+  const Lazy = lazyRouteComponent(routeKey);
+  return (
+    <Suspense fallback={null}>
+      <Lazy />
+      <LazyRouteMountScroll />
+    </Suspense>
+  );
+}
+
+function SplitRoute({ routeKey }: { routeKey: LazyRouteKey }) {
+  return (
+    <RouteErrorBoundary key={routeKey} routeKey={routeKey}>
+      <SplitRouteContent routeKey={routeKey} />
+    </RouteErrorBoundary>
+  );
+}
 
 function useScrollRestoration() {
   const location = useLocation();
 
   useEffect(() => {
     const { hash } = location;
-    const reduceMotion = window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches ?? false;
 
     // Allow the new route to render first.
-    requestAnimationFrame(() => {
-      if (hash) {
-        const id = decodeURIComponent(hash.replace(/^#/, ""));
-        const el = document.getElementById(id);
-        if (el) {
-          el.scrollIntoView({ behavior: reduceMotion ? "auto" : "smooth", block: "start" });
-          return;
-        }
-      }
-
+    const raf = requestAnimationFrame(() => {
+      if (scrollToHashTarget(hash)) return;
       window.scrollTo({ top: 0, left: 0, behavior: "auto" });
     });
+    return () => cancelAnimationFrame(raf);
   }, [location]);
 }
 
@@ -45,22 +258,22 @@ export function SiteRoutes() {
     <AnimatePresence mode="wait">
       <Routes location={location} key={location.pathname}>
         <Route path="/" element={<HomePage />} />
-        <Route path="/_og" element={<OgImage />} />
-        <Route path="/open" element={<OpenPage />} />
-        <Route path="/pair" element={<PairPage />} />
+        <Route path="/_og" element={<SplitRoute routeKey="/_og" />} />
+        <Route path="/open" element={<SplitRoute routeKey="/open" />} />
+        <Route path="/pair" element={<SplitRoute routeKey="/pair" />} />
         {/* The one page every "get the iPhone app" link opens. */}
-        <Route path="/ios" element={<IosPage />} />
-        <Route path="/pricing" element={<PricingPage />} />
-        {PRODUCT_ROUTES.map(({ path, Page }) => (
-          <Route key={path} path={path} element={<Page />} />
+        <Route path="/ios" element={<SplitRoute routeKey="/ios" />} />
+        <Route path="/pricing" element={<SplitRoute routeKey="/pricing" />} />
+        {PRODUCT_ROUTE_META.map(({ path }) => (
+          <Route key={path} path={path} element={<SplitRoute routeKey={path} />} />
         ))}
         {/* Until the Scouts page ships: the home page's Scouts section. */}
         {/* ADE Cloud invites, opened from the link an account shares. */}
-        <Route path="/invite/:code" element={<InvitePage />} />
-        <Route path="/privacy" element={<PrivacyPage />} />
-        <Route path="/security" element={<SecurityPage />} />
-        <Route path="/terms" element={<TermsPage />} />
-        <Route path="*" element={<NotFoundPage />} />
+        <Route path="/invite/:code" element={<SplitRoute routeKey="/invite" />} />
+        <Route path="/privacy" element={<SplitRoute routeKey="/privacy" />} />
+        <Route path="/security" element={<SplitRoute routeKey="/security" />} />
+        <Route path="/terms" element={<SplitRoute routeKey="/terms" />} />
+        <Route path="*" element={<SplitRoute routeKey="*" />} />
       </Routes>
     </AnimatePresence>
   );

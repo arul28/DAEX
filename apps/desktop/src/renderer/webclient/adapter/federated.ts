@@ -44,8 +44,8 @@ import { createAdeCloudSyncClient } from "./adeCloudSyncClient";
 import type { AdeCloudBridge } from "../../../shared/adeCloud/chatQueue";
 import { CLOUD_CHAT_MESSAGE_ID_PATTERN, droppedControlsAnswer, type CloudChatSendAnswer, type CloudChatSendRequest } from "../../../shared/adeCloudMachine";
 import { isCloudTierId } from "../../../shared/cloudTiers";
-import { CloudApiError } from "../../../shared/cloudApiClient";
-import { CLOUD_CHAT_MESSAGE_MAX_CHARS, cloudChatMessageSettingsOf, isCloudRefusalCode } from "../../../../../account-directory/src/cloud/contract";
+import { CloudApiError, bumpSharedCloudWriteEpoch, getSharedCloudWriteEpoch } from "../../../shared/cloudApiClient";
+import { CLOUD_CHAT_MESSAGE_MAX_CHARS, cloudChatMessageSettingsOf, isCloudRefusalCode, type CloudInstance } from "../../../../../account-directory/src/cloud/contract";
 import { BRAND } from "../../../shared/brand";
 import { WOKEN_MACHINE_STILL_STARTING, cloudComputerComingUp, wokenMachineConnectWaitMs } from "../../../shared/wokenMachine";
 import { isCloudMacInstanceId } from "../../../shared/cloudMac";
@@ -1230,11 +1230,94 @@ export function createFederatedWebAdapter({
   // through the account, the same path Connect takes. It never moves the
   // machine on screen; `background` (a repository tab opening) also skips a
   // machine the person disconnected and never parks another one for room.
-  /** The account server's ADE Cloud computer with this machine key, or null (none, or no answer). */
-  const serverComputerOf = async (machineKey: string) => {
+  const SERVER_COMPUTERS_CACHE_TTL_MS = 5_000;
+  let cachedServerComputers: {
+    computers: CloudInstance[];
+    fetchedAtMs: number;
+    writeEpoch: number;
+    userId: string | null;
+  } | null = null;
+  let inFlightServerComputers: {
+    promise: Promise<CloudInstance[] | null>;
+    writeEpoch: number;
+    userId: string | null;
+  } | null = null;
+  let bootstrapSeedConsumedKey: string | null = null;
+  const serverComputersEpoch = (): number =>
+    (accountClient.cloudWriteEpochValue?.() ?? 0) + getSharedCloudWriteEpoch();
+  const invalidateServerComputers = (): void => {
+    cachedServerComputers = null;
+    bumpSharedCloudWriteEpoch();
+    accountClient.noteCloudWrite?.();
+    bootstrapSeedConsumedKey = `${accountClient.getSnapshot().userId ?? ""}:${serverComputersEpoch()}`;
+  };
+  const listServerComputers = async (options?: { forceRefresh?: boolean }): Promise<CloudInstance[] | null> => {
+    const userId = accountClient.getSnapshot().userId ?? null;
+    const writeEpoch = serverComputersEpoch();
+    const seedKey = `${userId ?? ""}:${writeEpoch}`;
+    if (!options?.forceRefresh) {
+      if (
+        cachedServerComputers
+        && cachedServerComputers.writeEpoch === writeEpoch
+        && cachedServerComputers.userId === userId
+        && Date.now() - cachedServerComputers.fetchedAtMs < SERVER_COMPUTERS_CACHE_TTL_MS
+      ) {
+        return cachedServerComputers.computers;
+      }
+      if (bootstrapSeedConsumedKey !== seedKey) {
+        bootstrapSeedConsumedKey = seedKey;
+        const seeded = accountClient.peekBootstrapCloudInstances?.() ?? null;
+        if (seeded && Date.now() - seeded.atMs < SERVER_COMPUTERS_CACHE_TTL_MS) {
+          cachedServerComputers = {
+            computers: seeded.instances,
+            fetchedAtMs: seeded.atMs,
+            writeEpoch,
+            userId,
+          };
+          return seeded.instances;
+        }
+      }
+      if (
+        inFlightServerComputers
+        && inFlightServerComputers.writeEpoch === writeEpoch
+        && inFlightServerComputers.userId === userId
+      ) {
+        return await inFlightServerComputers.promise;
+      }
+    }
+    // Once a live server query starts (including `forceRefresh`), never fall
+    // back to the startup bootstrap snapshot for this `(userId, writeEpoch)`.
+    bootstrapSeedConsumedKey = seedKey;
     const api = webAccountCloudApi(accountClient);
     if (!api) return null;
-    const computers = await api.listComputers().catch(() => null);
+    const request = api.listComputers().then((computers) => {
+      if (
+        serverComputersEpoch() === writeEpoch
+        && (accountClient.getSnapshot().userId ?? null) === userId
+      ) {
+        cachedServerComputers = {
+          computers,
+          fetchedAtMs: Date.now(),
+          writeEpoch,
+          userId,
+        };
+      }
+      return computers;
+    }).catch((error: unknown) => {
+      console.warn("[ade-web] cloud computers list failed", error);
+      return null;
+    });
+    const flight = { promise: request, writeEpoch, userId };
+    if (!options?.forceRefresh) inFlightServerComputers = flight;
+    try {
+      return await request;
+    } finally {
+      if (inFlightServerComputers === flight) inFlightServerComputers = null;
+    }
+  };
+  /** The account server's ADE Cloud computer with this machine key, or null (none, or no answer). */
+  const serverComputerOf = async (machineKey: string, options?: { forceRefresh?: boolean }) => {
+    const computers = await listServerComputers(options);
     return computers?.find((entry) => sameMachineKey(entry.metadata?.ade_machine_key ?? "", machineKey)) ?? null;
   };
   const isSleepingServerComputer = (computer: { status: string }) => /^(sleeping|stopped|asleep)$/i.test(computer.status);
@@ -1299,7 +1382,7 @@ export function createFederatedWebAdapter({
         || (presence === "online" && !liveHere
           && (isAdeCloudComputer({ machineKey: key }) || (!background && !adeCloudLaneIndexKnown())))
       ));
-      const askedComputer = askServer ? await serverComputerOf(key) : null;
+      const askedComputer = askServer ? await serverComputerOf(key, { forceRefresh: forceWakeCheck }) : null;
       const serverComputer = askedComputer && isSleepingServerComputer(askedComputer) ? askedComputer : null;
       // A background connect never wakes one: it stops here instead of dialing.
       if (background && serverComputer) {
@@ -1335,10 +1418,12 @@ export function createFederatedWebAdapter({
               return true;
             },
           });
+          invalidateServerComputers();
           woke = true;
         } catch (error) {
           // The start's answer can be lost while the computer comes up all the same.
-          const after = await serverComputerOf(key);
+          invalidateServerComputers();
+          const after = await serverComputerOf(key, { forceRefresh: true });
           woke = after != null && cloudComputerComingUp(after);
           if (!woke) wakeFailure = error instanceof Error ? error.message : String(error);
         }

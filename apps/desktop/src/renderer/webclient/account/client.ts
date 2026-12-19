@@ -786,6 +786,11 @@ export class BrowserAccountClient {
     return this.cloudWriteEpoch;
   }
 
+  /** Invalidates any startup cloud bootstrap seed after an out-of-band cloud mutation (e.g. wake via host RPC). */
+  noteCloudWrite(): void {
+    this.invalidateBootstrapCloudSeed();
+  }
+
   private clearSessionCaches(): void {
     this.machinesApplyEpoch += 1;
     this.invalidateBootstrapCloudSeed();
@@ -854,6 +859,11 @@ export class BrowserAccountClient {
   /** Fresh DAEX Cloud access answer seeded by startup `GET /cloud/bootstrap`, or null. */
   peekBootstrapCloudAccess() {
     return this.bootstrapSeedStore.peekAccess(this.bootstrapSeedContext());
+  }
+
+  /** Fresh DAEX Cloud instances list seeded by startup `GET /cloud/bootstrap`, or null. */
+  peekBootstrapCloudInstances() {
+    return this.bootstrapSeedStore.peekInstances(this.bootstrapSeedContext());
   }
 
   /** True when a fresh startup `GET /cloud/bootstrap` account/instances bundle is still available. */

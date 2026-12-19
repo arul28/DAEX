@@ -579,7 +579,7 @@ export function createCloudApiClient(options: CloudApiClientOptions) {
       }),
     /** A person has this ADE Free Models chat open on this device: its requests may run for a while. */
     freeModelsSeen: (input: CloudFreeModelsSeenRequest) => request<{ ok: boolean }>("POST", CLOUD_PATHS.freeModelsSeen, { body: input }),
-    listComputers: async () => (await request<{ data: CloudInstance[] }>("GET", CLOUD_PATHS.instances)).data,
+    listComputers: async () => (await request<{ data: CloudInstance[] }>("GET", CLOUD_PATHS.instances, { conditional: true })).data,
 
     /* ---- A lane on a new computer (the server launcher) ---- */
     /** Files first (at most 10, 25 MB each), then `startLaunch` names them by `fileId`. */
@@ -599,7 +599,7 @@ export function createCloudApiClient(options: CloudApiClientOptions) {
       request<CloudLaunchRecord>("POST", launchUrl(CLOUD_PATHS.launches), { body: launch, timeoutMs: Math.max(timeoutMs * 4, CLOUD_LAUNCH_START_TIMEOUT_MS) }),
     launchStatus: (launchId: string) => request<CloudLaunchRecord>("GET", launchUrl(launchPath(launchId))),
     /** The caller's launches still in progress (and failures of the last day). */
-    activeLaunches: () => request<CloudLaunchList>("GET", launchUrl(CLOUD_PATHS.launches, "active=1")),
+    activeLaunches: () => request<CloudLaunchList>("GET", launchUrl(CLOUD_PATHS.launches, "active=1"), { conditional: true }),
     /** The launch's messages, in order (row 1 is the first message). */
     launchMessages: (launchId: string) => request<{ messages: CloudLaunchMessage[] }>("GET", `${launchPath(launchId)}/messages`),
     /** A message for a chat launch whose chat doesn't exist yet; the same `messageId` is the same message. */
@@ -734,7 +734,7 @@ export function createCloudApiClient(options: CloudApiClientOptions) {
       if (args.cursor) query.set("cursor", args.cursor);
       const suffix = query.toString() ? `?${query.toString()}` : "";
       try {
-        return await request<{ chats: CloudChatRow[]; nextCursor: string | null }>("GET", `${CLOUD_PATHS.chats}${suffix}`);
+        return await request<{ chats: CloudChatRow[]; nextCursor: string | null }>("GET", `${CLOUD_PATHS.chats}${suffix}`, { conditional: true });
       } catch (error) {
         if (error instanceof CloudApiError && error.status === 404) return { chats: [], nextCursor: null };
         throw error;
