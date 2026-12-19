@@ -4026,6 +4026,8 @@ function migrate(baseDb: MigrationDb, rawDb: DatabaseSyncType) {
       project_root text,
       started_at text not null,
       last_seen text not null,
+      boot_id text,
+      proc_start_ticks integer,
       primary key (pid, started_at)
     )
   `);
@@ -4052,6 +4054,8 @@ function migrate(baseDb: MigrationDb, rawDb: DatabaseSyncType) {
             project_root text,
             started_at text not null,
             last_seen text not null,
+            boot_id text,
+            proc_start_ticks integer,
             primary key (pid, started_at)
           )
         `);
@@ -4093,6 +4097,8 @@ function migrate(baseDb: MigrationDb, rawDb: DatabaseSyncType) {
     // Best-effort local bookkeeping migration; the next process heartbeat will
     // recreate a usable row even if an older malformed table could not migrate.
   }
+  safeAddColumn(db, "alter table runtime_processes add column boot_id text");
+  safeAddColumn(db, "alter table runtime_processes add column proc_start_ticks integer");
   db.run("create index if not exists idx_runtime_processes_last_seen on runtime_processes(last_seen)");
 
   db.run(`

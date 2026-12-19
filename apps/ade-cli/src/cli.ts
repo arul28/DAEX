@@ -36017,6 +36017,8 @@ async function runServe(
     }
     return true;
   };
+  type AutoGrowNotice = Parameters<NonNullable<typeof cloudDiskGrower>["growIfNeeded"]>[1];
+  let autoGrowNotice: AutoGrowNotice | undefined;
   if (cloudDiskGrower && readCloudBusy) {
     const [{ setCloudDiskGrowHost }, { buildCloudDiskGrowCard, buildCloudDiskLimitCard }] = await Promise.all([
       import("../../desktop/src/main/services/adeCloud/cloudDiskGrowHost"),
@@ -36039,6 +36041,33 @@ async function runServe(
         headlessProjectLogger.warn("cloud.disk_grow_card_failed", { error: error instanceof Error ? error.message : String(error) });
         return false;
       }
+    };
+    const readActiveProjectChatsForAutoGrow = (): GrowChat[] => {
+      const seen = new Set<string>();
+      const active: GrowChat[] = [];
+      for (const project of projectRegistry.list()) {
+        const scope = scopeRegistry.getIfReady(project.projectId);
+        const facts = scope?.runtime.agentChatService?.listBusyFacts?.() ?? [];
+        for (const fact of facts) {
+          if (!fact.sessionId || fact.waitingOnPerson || seen.has(fact.sessionId)) continue;
+          seen.add(fact.sessionId);
+          active.push({ projectRoot: project.rootPath, chatSessionId: fact.sessionId });
+        }
+      }
+      return active;
+    };
+    autoGrowNotice = {
+      activeChats: readActiveProjectChatsForAutoGrow,
+      onGrowing: async ({ fromGb, toGb, cardId, chats, reason }) => {
+        const card = buildCloudDiskGrowCard({ cardId, fromGb, toGb, reason, phase: "growing" });
+        await Promise.allSettled(chats.map((chat) => postGrowCard(chat, card)));
+      },
+      onOutcome: async ({ phase, cardId, chats, fromGb, toGb, reason, detail, limitReason }) => {
+        const card = phase === "limit" && limitReason
+          ? buildCloudDiskLimitCard({ cardId, toGb, reason: limitReason, sentence: detail })
+          : buildCloudDiskGrowCard({ cardId, fromGb, toGb, reason, phase: "failed", detail });
+        await Promise.allSettled(chats.map((chat) => postGrowCard(chat, card)));
+      },
     };
     setCloudDiskGrowHost({
       growToFit: async (ask) => {
@@ -36097,7 +36126,7 @@ async function runServe(
         headlessProjectLogger.info("cloud.disk_grow_after_restart", { chats: told.chats.length, sent, grew: told.grew });
         if (sent > 0) cloudDiskGrower.noticesSent();
       };
-      const timer = setTimeout(() => void attempt(5), 10_000);
+      const timer = setTimeout(() => void attempt(5), 3_000);
       timer.unref?.();
     }
   }
@@ -36203,7 +36232,7 @@ async function runServe(
           return running ? "running" : "sleeping";
         },
         // A DAEX Cloud Mac's drive has one size: it never grows.
-        growDiskIfNeeded: async (stillIdle) => (isAdeCloudMac() ? false : await cloudDiskGrower?.growIfNeeded(stillIdle) ?? false),
+        growDiskIfNeeded: async (stillIdle) => (isAdeCloudMac() ? false : await cloudDiskGrower?.growIfNeeded(stillIdle, autoGrowNotice) ?? false),
         diskGrowUrgency: () => (isAdeCloudMac() ? "none" : cloudDiskGrower?.growUrgency() ?? "none"),
         pruneDiskCachesIfNeeded: async () => (isAdeCloudMac() ? false : await cloudDiskGrower?.pruneCachesIfNeeded() ?? false),
         reportUse: async (lastWorkAt, stillIdle) => await cloudDiskUsageReporter?.report(lastWorkAt, stillIdle),

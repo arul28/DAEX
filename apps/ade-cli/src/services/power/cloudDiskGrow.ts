@@ -401,8 +401,8 @@ export function createCloudDiskGrower(deps: {
     stillIdle: () => boolean | Promise<boolean>,
     disk: { space: DiskSpace; pressure: DiskPressureState },
     signal?: AbortSignal,
-    onAsking?: (toGb: number) => void | Promise<void>,
-    ask: { toGb?: number; note?: { origin?: CloudDiskGrowOrigin; reason?: string; askedToGb?: number; chats?: CloudDiskGrowChat[] } } = {},
+    onAsking?: (toGb: number, fromGb: number) => void | Promise<void>,
+    ask: { toGb?: number; note?: { origin?: CloudDiskGrowOrigin; reason?: string; askedToGb?: number; chats?: CloudDiskGrowChat[]; cardId?: string } } = {},
   ): Promise<GrowStep> => {
     const client = await deps.client();
     if (!client) return { state: "unavailable" };
@@ -425,7 +425,7 @@ export function createCloudDiskGrower(deps: {
     }
     try {
       // Waited on (a few seconds at most): a chat's card is saved before the restart takes the computer down.
-      const said = onAsking?.(toGb);
+      const said = onAsking?.(toGb, diskGb);
       if (said) await Promise.race([said, new Promise((resolve) => setTimeout(resolve, 5_000).unref?.())]);
     } catch (error) {
       // Only words on a card: never in the grow's way.
@@ -511,7 +511,25 @@ export function createCloudDiskGrower(deps: {
     }
   };
 
-  const grow = async (stillIdle: () => boolean | Promise<boolean>): Promise<boolean> => {
+  type AutoGrowNoticeOptions = {
+    /** Active chats interrupted by an automatic grow; read only when a grow is actually starting. */
+    activeChats?: () => Promise<CloudDiskGrowChat[]> | CloudDiskGrowChat[];
+    /** Posted before the restart so the user sees a live progress card instead of a silent disconnect. */
+    onGrowing?: (grow: { fromGb: number; toGb: number; cardId: string; chats: CloudDiskGrowChat[]; reason: string }) => void | Promise<void>;
+    /** Called if the grow failed/was refused after `onGrowing` posted a live card, to settle it in place. */
+    onOutcome?: (outcome: {
+      phase: "failed" | "limit";
+      cardId: string;
+      chats: CloudDiskGrowChat[];
+      fromGb: number;
+      toGb: number;
+      reason: string;
+      detail: string;
+      limitReason?: CloudDiskRefusalReason;
+    }) => void | Promise<void>;
+  };
+
+  const grow = async (stillIdle: () => boolean | Promise<boolean>, notice?: AutoGrowNoticeOptions): Promise<boolean> => {
     let disk = measure();
     if (!disk) return false;
     let nearFull = disk.used >= NEAR_FULL || disk.pressure !== "normal";
@@ -541,8 +559,64 @@ export function createCloudDiskGrower(deps: {
       return false;
     }
     if (holding()) return false;
-    const step = await growOneStep(stillIdle, disk, undefined, undefined, { note: { origin: "auto" } });
+    let chats: CloudDiskGrowChat[] = [];
+    if (notice?.activeChats) {
+      try {
+        chats = (await notice.activeChats()) ?? [];
+      } catch (error) {
+        deps.logger?.warn("cloud.disk_grow_active_chats_read_failed", { error: error instanceof Error ? error.message : String(error) });
+      }
+    }
+    const cardId = chats.length > 0 ? `cloud-disk-grow:${deps.instanceId}:${now()}` : undefined;
+    const reason = "Running low on disk space";
+    const posted: { card: { fromGb: number; toGb: number } | null } = { card: null };
+    const onAsking = cardId && notice?.onGrowing
+      ? (toGb: number, fromGb: number) => {
+        posted.card = { fromGb, toGb };
+        return notice.onGrowing!({ fromGb, toGb, cardId, chats, reason });
+      }
+      : undefined;
+    let step: GrowStep;
+    try {
+      step = await growOneStep(stillIdle, disk, undefined, onAsking, {
+        note: {
+          origin: "auto",
+          ...(cardId ? { reason, chats, cardId } : {}),
+        },
+      });
+    } catch (error) {
+      if (cardId && posted.card && notice?.onOutcome) {
+        const message = error instanceof Error ? error.message : String(error);
+        await Promise.resolve(notice.onOutcome({
+          phase: "failed",
+          cardId,
+          chats,
+          fromGb: posted.card.fromGb,
+          toGb: posted.card.toGb,
+          reason,
+          detail: `${BRAND.NAME} couldn't grow this computer's disk right now (${message.replace(/[.\s]+$/, "")}).`,
+        })).catch((outcomeError: unknown) => {
+          deps.logger?.warn("cloud.disk_grow_outcome_card_failed", { error: outcomeError instanceof Error ? outcomeError.message : String(outcomeError) });
+        });
+      }
+      throw error;
+    }
     if (step.state === "unsaved") failedAt = now();
+    if (cardId && posted.card && step.state !== "growing" && notice?.onOutcome) {
+      const outcome = step.state === "refused"
+        ? { phase: "limit" as const, detail: step.wayOut, limitReason: step.reason }
+        : { phase: "failed" as const, detail: `${BRAND.NAME} didn't grow this computer's disk right now.` };
+      await Promise.resolve(notice.onOutcome({
+        ...outcome,
+        cardId,
+        chats,
+        fromGb: posted.card.fromGb,
+        toGb: posted.card.toGb,
+        reason,
+      })).catch((outcomeError: unknown) => {
+        deps.logger?.warn("cloud.disk_grow_outcome_card_failed", { error: outcomeError instanceof Error ? outcomeError.message : String(outcomeError) });
+      });
+    }
     return step.state === "growing";
   };
 
@@ -582,11 +656,11 @@ export function createCloudDiskGrower(deps: {
      * At the idle point: grows the disk if it's near full. True when a grow
      * started; the computer restarts and the idle sleep waits for that.
      */
-    async growIfNeeded(stillIdle: () => boolean | Promise<boolean>): Promise<boolean> {
+    async growIfNeeded(stillIdle: () => boolean | Promise<boolean>, notice?: AutoGrowNoticeOptions): Promise<boolean> {
       if (inFlight) return false;
       inFlight = true;
       try {
-        return await grow(stillIdle);
+        return await grow(stillIdle, notice);
       } catch (error) {
         // Out of hours, the server or the network: not asked again every minute while the disk stays full.
         failedAt = now();

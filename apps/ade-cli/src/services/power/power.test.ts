@@ -2761,13 +2761,31 @@ describe("cloud disk auto-grow recovery and proactive cache pruning", () => {
         setInstanceMetadata: async () => undefined,
       };
       const grower = createCloudDiskGrower({ instanceId: "i-1", client: async () => client as never, path: home, adeHome: home });
-
-      const grew = await grower.growIfNeeded(() => true);
+      const onGrowing = vi.fn(async () => undefined);
+      const grew = await grower.growIfNeeded(() => true, {
+        activeChats: () => [{ projectRoot: home, chatSessionId: "chat-active-1" }],
+        onGrowing,
+      });
 
       expect(threwOnce).toBe(true);
       expect(fs.existsSync(reserveFile)).toBe(false);
       expect(grew).toBe(true);
       expect(resizeInstance).toHaveBeenCalledWith("i-1", { cpu: 4, memory: 8, disk: 16 }, { computerIdle: true, origin: "auto" });
+      expect(onGrowing).toHaveBeenCalledWith(expect.objectContaining({
+        fromGb: 12,
+        toGb: 16,
+        chats: [{ projectRoot: home, chatSessionId: "chat-active-1" }],
+      }));
+      // After restart on the bigger disk, a fresh grower picks up the saved card + chat to flip it terminal.
+      vi.spyOn(fs, "statfsSync").mockReturnValue(disk(4.5, 16));
+      const told = createCloudDiskGrower({ instanceId: "i-1", client: async () => client as never, path: home, adeHome: home }).afterRestart();
+      expect(told).toMatchObject({
+        grew: true,
+        fromGb: 12,
+        toGb: 16,
+        chats: [{ projectRoot: home, chatSessionId: "chat-active-1" }],
+      });
+      expect(told?.cardId).toBeTruthy();
     } finally {
       fs.rmSync(home, { recursive: true, force: true });
     }

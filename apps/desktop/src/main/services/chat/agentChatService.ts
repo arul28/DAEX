@@ -28438,7 +28438,13 @@ export function createAgentChatService(args: {
     owner: ChatRuntimeOwner | null,
   ): ChatRuntimeOwnershipDecision => decideChatRuntimeOwnership({
     owner,
-    self: { brainId: brainInstanceId, pid: processRegistry?.pid ?? process.pid, startedAt: processRegistry?.startedAt ?? null, adeHome: brainAdeHome },
+    self: {
+      brainId: brainInstanceId,
+      pid: processRegistry?.pid ?? process.pid,
+      startedAt: processRegistry?.startedAt ?? null,
+      adeHome: brainAdeHome,
+      socketPath: runtimeSocketPath ?? null,
+    },
     isProcessIdentityLive: (pid, startedAt) =>
       processRegistry?.isProcessIdentityLive(pid, startedAt) ?? false,
   });
@@ -28772,7 +28778,9 @@ export function createAgentChatService(args: {
   const takeChatRuntimeOrRefuse = (sessionId: string, action: string): Promise<void> | void => {
     const owner = requestChatRuntimeRelease ? liveForeignChatRuntimeOwner(sessionId) : null;
     const socketPath = owner?.socketPath;
-    if (!owner || !socketPath || !requestChatRuntimeRelease) {
+    // Never dial our own socket (e.g. a predecessor brain that previously owned
+    // the same socket path): asking ourselves for a release cannot clear its stamp.
+    if (!owner || !socketPath || !requestChatRuntimeRelease || (runtimeSocketPath && pathsEqual(socketPath, runtimeSocketPath))) {
       assertChatRuntimeOwnedHere(sessionId, action);
       return;
     }
@@ -93474,8 +93482,8 @@ export function createAgentChatService(args: {
    * Every chat with work in hand, for the cloud busy list (`decideCloudBusy`):
    * whether it is stopped waiting on a person, and when it last moved.
    */
-  const listBusyFacts = (): Array<{ waitingOnPerson: boolean; lastActivityAt: number; automation: boolean }> => {
-    const facts: Array<{ waitingOnPerson: boolean; lastActivityAt: number; automation: boolean }> = [];
+  const listBusyFacts = (): Array<{ sessionId: string; waitingOnPerson: boolean; lastActivityAt: number; automation: boolean }> => {
+    const facts: Array<{ sessionId: string; waitingOnPerson: boolean; lastActivityAt: number; automation: boolean }> = [];
     for (const managed of managedSessions.values()) {
       if (managed.closed || managed.deleted) continue;
       const cardOpen = hasLivePendingInput(managed);
@@ -93488,7 +93496,7 @@ export function createAgentChatService(args: {
       ) continue;
       // An automation's run: the cloud computer reports it as full-price work (Pricing v3).
       const automation = managed.session.surface === "automation" || Boolean(managed.session.automationRunId);
-      facts.push({ waitingOnPerson, lastActivityAt: managed.lastActivityTimestamp, automation });
+      facts.push({ sessionId: managed.session.id, waitingOnPerson, lastActivityAt: managed.lastActivityTimestamp, automation });
     }
     return facts;
   };

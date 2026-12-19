@@ -4647,23 +4647,23 @@ describe("ADE Cloud server launcher", () => {
   // the computer restarts and setup runs again. The next launch starts at that disk instead,
   // inside the size's own disk (Pricing v2 has no account-wide disk).
   // `before`: a disk an earlier setup needed, and how long ago. `later`: one more launch that much later, and its disk.
-  it.each<[string, { paid: boolean; agentStarted: boolean; before?: { diskGb: number; agoMs: number }; later?: { afterMs: number; diskGb: number } }, number | null, number]>([
+  it.each<[string, { paid: boolean; agentStarted: boolean; growAfterMs?: number; before?: { diskGb: number; agoMs: number }; later?: { afterMs: number; diskGb: number } }, number | null, number]>([
     ["a paid account's next launch starts at the disk its setup grew to", { paid: true, agentStarted: false }, 8, 8],
     ["a free account's next launch starts at that disk too: there is no shared disk to leave room in", { paid: false, agentStarted: false }, 8, 8],
-    ["a grow after the agent started is not the setup's, and records nothing", { paid: true, agentStarted: true }, null, 4],
+    ["an early post-launch auto-grow (within 2h of create) is remembered so undersized repos start roomy next time", { paid: true, agentStarted: true, growAfterMs: 10 * 60_000 }, 8, 8],
+    ["a late post-launch auto-grow (past 2h) records nothing so long-running scratch growth doesn't bloat fresh lanes", { paid: true, agentStarted: true, growAfterMs: 3 * HOUR }, null, 4],
     // A launch that grew only partway keeps the most the setup needed; a Small starts at its own limit, never past it.
     ["a smaller grow keeps the larger disk, and a Small starts at its 12 GB limit", { paid: true, agentStarted: false, before: { diskGb: 20, agoMs: DAY } }, 20, 12],
     ["a memory past its 90 days is replaced by the new grow", { paid: true, agentStarted: false, before: { diskGb: 20, agoMs: 91 * DAY } }, 8, 8],
     // The smaller grow on day 80 keeps day 0's peak and its date, so the peak still ages out: day 100 starts small.
     ["a smaller grow keeps the peak's date, so the peak still ages out", { paid: true, agentStarted: false, before: { diskGb: 20, agoMs: 80 * DAY }, later: { afterMs: 20 * DAY, diskGb: 4 } }, 20, 12],
-  ])("%s", async (_label, { paid, agentStarted, before, later }, remembered, nextDisk) => {
+  ])("%s", async (_label, { paid, agentStarted, growAfterMs, before, later }, remembered, nextDisk) => {
     if (paid) harness.exec("update cloud_accounts set plan = 'paid', included_milli = 500000 where user_id = ?", OWNER);
     await harness.send(OWNER, "POST", "/cloud/launches", launchBody);
     // Written while this launch (started at 4 GB) was being made, by another computer's setup.
-    if (before) {
-      harness.insert("cloud_repo_disks", { user_id: OWNER, project_origin: "github.com/acme/widgets", setup_key: "", disk_gb: before.diskGb, launch_id: null, recorded_at: clock - before.agoMs });
-    }
-    if (agentStarted) harness.exec("update cloud_launches set state = 'running', stages_json = ? where launch_id = ?", JSON.stringify([{ id: "agent", status: "running" }]), LAUNCH);
+    if (before) harness.insert("cloud_repo_disks", { user_id: OWNER, project_origin: "github.com/acme/widgets", setup_key: "", disk_gb: before.diskGb, launch_id: null, recorded_at: clock - before.agoMs });
+    if (agentStarted) harness.exec("update cloud_launches set state = 'done', stages_json = ? where launch_id = ?", JSON.stringify([{ id: "agent", status: "done" }]), LAUNCH);
+    if (growAfterMs) clock += growAfterMs;
 
     const grow = await harness.send(OWNER, "POST", "/cloud/instances/madenew12345/resize", { cpu: 2, memory: 4, disk: 8, computerIdle: true, origin: "auto" });
     expect(grow.status).toBe(200);

@@ -83,13 +83,25 @@ export function transcriptLatestTurnIsTerminal(events: readonly AgentChatEventEn
  * Whether the transcript ends inside a turn that never wrote a terminal event
  * (`done` or terminal `status`) — e.g. its cloud computer slept or its brain
  * restarted mid-reply. Ignores silent turns, inline steers appended to an
- * earlier turn, and failed/unprocessed/queued steer rows.
+ * earlier turn, failed/unprocessed/queued steer rows, late trailing events for
+ * the already-ended turn, and turnless out-of-turn ACP background wakeups
+ * (e.g. Antigravity swarm/subagent/timer updates streamed outside `session/prompt`).
  */
 export function transcriptHasUnfinishedTurn(events: readonly AgentChatEventEnvelope[]): boolean {
-  let sawWork = false;
+  let sawTurnOpeningUserMessage = false;
+  const workTurnIds = new Set<string>();
   for (let index = events.length - 1; index >= 0; index -= 1) {
     const event = events[index]!.event;
-    if (chatEventEndsTurn(event)) return sawWork;
+    if (chatEventEndsTurn(event)) {
+      if (sawTurnOpeningUserMessage) return true;
+      const terminalTurnId = "turnId" in event && typeof event.turnId === "string" && event.turnId.trim()
+        ? event.turnId
+        : null;
+      for (const workTurnId of workTurnIds) {
+        if (workTurnId !== terminalTurnId) return true;
+      }
+      return false;
+    }
     if (event.type === "status" && event.turnStatus === "started") {
       return event.silentTurn !== true;
     }
@@ -101,7 +113,7 @@ export function transcriptHasUnfinishedTurn(events: readonly AgentChatEventEnvel
       ) {
         continue;
       }
-      if (userMessageOpensOwnTurn(events, index)) sawWork = true;
+      if (userMessageOpensOwnTurn(events, index)) sawTurnOpeningUserMessage = true;
       continue;
     }
     if (
@@ -111,10 +123,13 @@ export function transcriptHasUnfinishedTurn(events: readonly AgentChatEventEnvel
       || event.type === "tool_result"
       || event.type === "file_change"
     ) {
-      sawWork = true;
+      const eventTurnId = "turnId" in event && typeof event.turnId === "string" && event.turnId.trim()
+        ? event.turnId
+        : null;
+      if (eventTurnId) workTurnIds.add(eventTurnId);
     }
   }
-  return sawWork;
+  return sawTurnOpeningUserMessage || workTurnIds.size > 0;
 }
 
 /**

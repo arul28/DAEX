@@ -1,3 +1,5 @@
+import fs from "node:fs";
+import os from "node:os";
 import type { AdeDb } from "../state/kvDb";
 import type { Logger } from "../logging/logger";
 import { createRepeatedFailureGate } from "../logging/repeatedFailure";
@@ -43,6 +45,14 @@ export type ProcessRegistryServiceOptions = {
    */
   livenessWindowMs?: number;
   pidLivenessCheck?: (pid: number) => boolean;
+  /** Test seam: boot/container incarnation token written into `runtime_processes.boot_id`. */
+  bootId?: string | null;
+  /** Test seam: this process's Linux `/proc/<pid>/stat` start ticks. */
+  procStartTicks?: number | null;
+  /** Test seam: read Linux `/proc/<pid>/stat` start ticks for a candidate pid. */
+  readProcStartTicks?: (pid: number) => number | null;
+  /** Test seam: OS/container wall-clock boot time in ms (fallback for legacy rows without `boot_id`). */
+  osBootMs?: number | null;
 };
 
 // Each beat is a SQLite write in the desktop main process and in the brain,
@@ -55,12 +65,85 @@ export const DEFAULT_PROCESS_REGISTRY_LIVENESS_WINDOW_MS = DEFAULT_HEARTBEAT_INT
 const DETACHED_OWNER_KEEP_MS = 6 * 60 * 60_000;
 /** `process.uptime` and ISO stamps can differ by a little; a run this close to our start is not called dead. */
 const PROCESS_START_SLACK_MS = 1_000;
+/** Slack for wall-clock OS boot comparisons on legacy rows lacking `boot_id`. */
+const OS_BOOT_TOLERANCE_MS = 10_000;
 /**
  * When this OS process started (`process.uptime`), read once per process: a
  * clock step between two registries of one process must not move it past an
  * earlier one, which would then read as dead.
  */
 const PROCESS_STARTED_MS = Date.now() - process.uptime() * 1000;
+
+/**
+ * On Linux, reads `/proc/<pid>/stat` field 22 (`starttime` in clock ticks since
+ * kernel boot) synchronously with zero subprocesses. Returns `null` off Linux
+ * or when unreadable.
+ */
+function defaultReadLinuxProcStartTicks(targetPid: number): number | null {
+  if (process.platform !== "linux" || !Number.isInteger(targetPid) || targetPid <= 0) return null;
+  try {
+    const raw = fs.readFileSync(`/proc/${targetPid}/stat`, "utf8");
+    const closeParen = raw.lastIndexOf(")");
+    if (closeParen < 0) return null;
+    const fields = raw.slice(closeParen + 2).trim().split(/\s+/);
+    // Field 3 (state) is fields[0], so field 22 (starttime) is fields[19].
+    const startTicks = Number(fields[19]);
+    return Number.isSafeInteger(startTicks) && startTicks >= 0 ? startTicks : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Exact, clock-skew-free boot/container incarnation token on Linux: kernel
+ * `boot_id` (changes on every VM/host cold boot) paired with container PID 1's
+ * `starttime` ticks (changes on every shared-kernel container restart, while
+ * staying stable across memory-preserving sleep/wake). Null off Linux.
+ */
+function readLinuxBootIncarnation(): string | null {
+  if (process.platform !== "linux") return null;
+  try {
+    const kernelBootId = fs.readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim();
+    if (!kernelBootId) return null;
+    const pid1Ticks = defaultReadLinuxProcStartTicks(1);
+    return pid1Ticks != null ? `${kernelBootId}:${pid1Ticks}` : kernelBootId;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Approximate OS/container boot instant in epoch ms, computed once per process
+ * as a fallback for rows written before `boot_id` existed (and for macOS/Windows
+ * reboots). Returns null when `os.uptime()` is smaller than `process.uptime()`
+ * (impossible on a real OS; happens when a test fakes `process.uptime()`).
+ */
+function readEffectiveBootTimeMs(): number | null {
+  const osUptimeMs = os.uptime() * 1000;
+  const procUptimeMs = process.uptime() * 1000;
+  if (!Number.isFinite(osUptimeMs) || osUptimeMs < 0) return null;
+  if (Number.isFinite(procUptimeMs) && osUptimeMs < procUptimeMs - PROCESS_START_SLACK_MS) return null;
+  let bootMs = Math.floor(Date.now() - osUptimeMs);
+  if (process.platform === "linux") {
+    const pid1Ticks = defaultReadLinuxProcStartTicks(1);
+    // Linux USER_HZ is 100 ticks/sec (10 ms/tick) across standard x86_64/arm64 kernels.
+    if (pid1Ticks != null) {
+      bootMs += pid1Ticks * 10;
+    }
+  }
+  return Math.min(bootMs, Math.floor(PROCESS_STARTED_MS));
+}
+
+const OWN_BOOT_ID = readLinuxBootIncarnation();
+const OWN_PROC_START_TICKS = defaultReadLinuxProcStartTicks(process.pid);
+const EFFECTIVE_OS_BOOT_MS = readEffectiveBootTimeMs();
+
+type ProcessIdentityRow = {
+  pid: number;
+  started_at: string;
+  boot_id?: string | null;
+  proc_start_ticks?: number | null;
+};
 
 function defaultPidLivenessCheck(pid: number): boolean {
   if (!Number.isFinite(pid) || pid <= 0) return false;
@@ -83,25 +166,74 @@ export function createProcessRegistryService(options: ProcessRegistryServiceOpti
   const heartbeatIntervalMs = options.heartbeatIntervalMs ?? DEFAULT_HEARTBEAT_INTERVAL_MS;
   const livenessWindowMs = options.livenessWindowMs ?? DEFAULT_PROCESS_REGISTRY_LIVENESS_WINDOW_MS;
   const pidLivenessCheck = options.pidLivenessCheck ?? defaultPidLivenessCheck;
+  const ownBootId = options.bootId !== undefined ? options.bootId : OWN_BOOT_ID;
+  const ownProcStartTicks = options.procStartTicks !== undefined
+    ? options.procStartTicks
+    : pid === process.pid
+      ? OWN_PROC_START_TICKS
+      : null;
+  const readProcStartTicks = options.readProcStartTicks ?? defaultReadLinuxProcStartTicks;
+  const effectiveOsBootMs = options.osBootMs !== undefined ? options.osBootMs : EFFECTIVE_OS_BOOT_MS;
 
   let heartbeatTimer: ReturnType<typeof setInterval> | null = null;
   let started = false;
   let ownStartedAt: string | null = nowIso();
   const heartbeatFailures = createRepeatedFailureGate();
 
+  /**
+   * Whether a local `runtime_processes` row is provably dead on this computer.
+   *
+   * Catches three container/reboot cases that bare `kill(pid, 0)` misses:
+   * 1. A restarted VM or container allocates a new PID to the new brain (e.g.
+   *    161) while another process reuses the old brain's PID (e.g. 164):
+   *    `boot_id` differs, so the old row is dead at once instead of holding the
+   *    chat hostage for the 90 s liveness window.
+   * 2. Same-boot PID reuse on Linux: `/proc/<pid>/stat` start ticks differ from
+   *    the row's recorded `proc_start_ticks`.
+   * 3. Legacy rows written without `boot_id` (and macOS/Windows reboots):
+   *    `started_at` predates the current OS/container boot time.
+   */
+  const isRowProvablyDead = (row: ProcessIdentityRow): boolean => {
+    const rowBootId = typeof row.boot_id === "string" && row.boot_id.trim().length > 0 ? row.boot_id.trim() : null;
+    const rowTicks = typeof row.proc_start_ticks === "number" && Number.isSafeInteger(row.proc_start_ticks)
+      ? row.proc_start_ticks
+      : null;
+    if (row.pid === pid) {
+      if (ownStartedAt && row.started_at === ownStartedAt) return false;
+      if (rowBootId && ownBootId && rowBootId !== ownBootId) return true;
+      if (rowTicks != null && ownProcStartTicks != null && rowTicks !== ownProcStartTicks) return true;
+      return Date.parse(row.started_at) < PROCESS_STARTED_MS - PROCESS_START_SLACK_MS;
+    }
+    if (!pidLivenessCheck(row.pid)) return true;
+    if (rowBootId && ownBootId && rowBootId !== ownBootId) return true;
+    if (rowTicks != null) {
+      const liveTicks = readProcStartTicks(row.pid);
+      if (liveTicks != null && liveTicks !== rowTicks) return true;
+    }
+    if (!rowBootId && rowTicks == null && effectiveOsBootMs != null) {
+      const startedMs = Date.parse(row.started_at);
+      if (Number.isFinite(startedMs) && startedMs < effectiveOsBootMs - OS_BOOT_TOLERANCE_MS) {
+        return true;
+      }
+    }
+    return false;
+  };
+
   const writeOwnRow = (startedAtIso: string | null): void => {
     const lastSeen = nowIso();
     const rowStartedAt = startedAtIso ?? ownStartedAt ?? lastSeen;
     db.run(
       `
-        insert into runtime_processes (pid, role, project_root, started_at, last_seen)
-        values (?, ?, ?, ?, ?)
+        insert into runtime_processes (pid, role, project_root, started_at, last_seen, boot_id, proc_start_ticks)
+        values (?, ?, ?, ?, ?, ?, ?)
         on conflict(pid, started_at) do update set
           role = excluded.role,
           project_root = excluded.project_root,
-          last_seen = excluded.last_seen
+          last_seen = excluded.last_seen,
+          boot_id = excluded.boot_id,
+          proc_start_ticks = excluded.proc_start_ticks
       `,
-      [pid, role, projectRoot, rowStartedAt, lastSeen],
+      [pid, role, projectRoot, rowStartedAt, lastSeen, ownBootId, ownProcStartTicks],
     );
   };
 
@@ -183,8 +315,8 @@ export function createProcessRegistryService(options: ProcessRegistryServiceOpti
 
     listLiveProcessIdentities(): RuntimeProcessIdentity[] {
       const cutoffIso = new Date(Date.now() - livenessWindowMs).toISOString();
-      const rows = db.all<{ pid: number; started_at: string }>(
-        "select pid, started_at from runtime_processes where last_seen >= ? order by started_at asc",
+      const rows = db.all<ProcessIdentityRow>(
+        "select pid, started_at, boot_id, proc_start_ticks from runtime_processes where last_seen >= ? order by started_at asc",
         [cutoffIso],
       );
       const latestLiveByPid = new Map<number, RuntimeProcessIdentity>();
@@ -194,7 +326,7 @@ export function createProcessRegistryService(options: ProcessRegistryServiceOpti
           && Number.isFinite(row.pid)
           && typeof row.started_at === "string"
           && row.started_at.trim().length > 0
-          && pidLivenessCheck(row.pid)
+          && !isRowProvablyDead(row)
         ) {
           latestLiveByPid.set(row.pid, { pid: row.pid, startedAt: row.started_at });
         }
@@ -241,19 +373,17 @@ export function createProcessRegistryService(options: ProcessRegistryServiceOpti
     },
 
     /**
-     * Known identities whose process is gone on this computer (`kill(pid, 0)`
-     * fails), never this process. Proof, not a guess from a stale heartbeat:
-     * a reused pid reads as running and stays out (the safe side). The
-     * startup rescan closes their rows at once instead of waiting out the
-     * fresh-activity grace, so a chat a crash cut off continues within
-     * seconds (`reconcileStaleRunningSessions`).
+     * Known identities whose process is provably gone on this computer:
+     * `kill(pid, 0)` fails, the row came from an earlier OS/container boot
+     * (`boot_id` or `started_at < effectiveOsBootMs`), Linux `/proc/<pid>/stat`
+     * shows the pid was recycled (`proc_start_ticks` differs), or it is our own
+     * pid from before this OS process started. Never this process itself.
      *
-     * A run with this process's own pid that started before this OS process
-     * did is dead too: this process holds the pid now. A restarted container
-     * (an ADE Cloud computer) gives the brain the same pid every boot, so
-     * without this its chats waited the whole grace after each restart. A
-     * registry this process opened earlier (a project reopened) started after
-     * it and stays out. The table is local, never synced.
+     * Proof, not a guess from a stale heartbeat: an ambiguous same-boot pid
+     * stays out (the safe side). The startup rescan closes provably dead rows
+     * at once instead of waiting out the 2-minute fresh-activity grace, so a
+     * chat cut off by a crash or a cloud container restart continues within
+     * seconds (`reconcileStaleRunningSessions`).
      *
      * `candidates` replaces the registry's own list with identities the
      * caller already proved are from this computer, such as the owners of
@@ -261,21 +391,41 @@ export function createProcessRegistryService(options: ProcessRegistryServiceOpti
      * (`closeStrandedLocalSessions`). The same rule applies to them.
      */
     listDeadProcessIdentities(candidates?: readonly RuntimeProcessIdentity[]): RuntimeProcessIdentity[] {
-      return (candidates ?? this.listKnownProcessIdentities()).filter((identity) => (
-        identity.pid === pid
-          ? identity.startedAt !== ownStartedAt && Date.parse(identity.startedAt) < PROCESS_STARTED_MS - PROCESS_START_SLACK_MS
-          : !pidLivenessCheck(identity.pid)
-      ));
+      const rows = db.all<ProcessIdentityRow>(
+        "select pid, started_at, boot_id, proc_start_ticks from runtime_processes",
+        [],
+      );
+      const rowsByKey = new Map<string, ProcessIdentityRow>();
+      for (const row of rows) {
+        if (
+          typeof row.pid === "number"
+          && Number.isFinite(row.pid)
+          && typeof row.started_at === "string"
+          && row.started_at.trim().length > 0
+        ) {
+          rowsByKey.set(`${row.pid}\0${row.started_at}`, row);
+        }
+      }
+      const list = candidates ?? [
+        ...Array.from(rowsByKey.values(), (row) => ({ pid: row.pid, startedAt: row.started_at })),
+        ...(ownStartedAt && !rowsByKey.has(`${pid}\0${ownStartedAt}`) ? [{ pid, startedAt: ownStartedAt }] : []),
+      ];
+      return list.filter((identity) => {
+        const row = rowsByKey.get(`${identity.pid}\0${identity.startedAt}`);
+        return isRowProvablyDead(row ?? { pid: identity.pid, started_at: identity.startedAt });
+      });
     },
 
     /** The owner scope both hosts pass to `reconcileStaleRunningSessions`. */
     staleSessionOwnerScope() {
+      const liveOwnerIdentities = this.listLiveProcessIdentities();
+      const knownOwnerIdentities = this.listKnownProcessIdentities();
       return {
-        liveOwnerPids: this.listLivePids(),
-        liveOwnerIdentities: this.listLiveProcessIdentities(),
-        knownOwnerPids: this.listKnownPids(),
-        knownOwnerIdentities: this.listKnownProcessIdentities(),
-        deadOwnerIdentities: this.listDeadProcessIdentities(),
+        liveOwnerPids: new Set(liveOwnerIdentities.map((identity) => identity.pid)),
+        liveOwnerIdentities,
+        knownOwnerPids: new Set(knownOwnerIdentities.map((identity) => identity.pid)),
+        knownOwnerIdentities,
+        deadOwnerIdentities: this.listDeadProcessIdentities(knownOwnerIdentities),
       };
     },
 
@@ -284,11 +434,11 @@ export function createProcessRegistryService(options: ProcessRegistryServiceOpti
       if (candidatePid == null || !Number.isFinite(candidatePid)) return false;
       if (candidatePid === pid) return true;
       const cutoffIso = new Date(Date.now() - livenessWindowMs).toISOString();
-      const row = db.get<{ pid: number }>(
-        "select pid from runtime_processes where pid = ? and last_seen >= ? limit 1",
+      const row = db.get<ProcessIdentityRow>(
+        "select pid, started_at, boot_id, proc_start_ticks from runtime_processes where pid = ? and last_seen >= ? order by started_at desc limit 1",
         [candidatePid, cutoffIso],
       );
-      return row != null && pidLivenessCheck(candidatePid);
+      return row != null && !isRowProvablyDead(row);
     },
 
     /** Quick "is this exact peer process incarnation still heartbeating" check. */
@@ -298,11 +448,11 @@ export function createProcessRegistryService(options: ProcessRegistryServiceOpti
       if (!startedAt) return false;
       if (candidatePid === pid && ownStartedAt === startedAt) return true;
       const cutoffIso = new Date(Date.now() - livenessWindowMs).toISOString();
-      const row = db.get<{ started_at: string }>(
-        "select started_at from runtime_processes where pid = ? and last_seen >= ? order by started_at desc limit 1",
+      const row = db.get<ProcessIdentityRow>(
+        "select pid, started_at, boot_id, proc_start_ticks from runtime_processes where pid = ? and last_seen >= ? order by started_at desc limit 1",
         [candidatePid, cutoffIso],
       );
-      return row?.started_at === startedAt && pidLivenessCheck(candidatePid);
+      return row != null && row.started_at === startedAt && !isRowProvablyDead(row);
     },
 
     /** Read-only view of every heartbeat row (live and stale). */

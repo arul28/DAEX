@@ -372,11 +372,11 @@ export function redactDiagnosticText(
     .replace(/\bgsk_[A-Za-z0-9]{32,}/g, "<token>")
     .replace(/\bxox[abposr]-[A-Za-z0-9-]{10,}/g, "<token>")
     .replace(
-      /([?&](?:token|key|api[_-]?key|access[_-]?token|secret|password|pin|sig|signature|code|auth)=)[^&\s"'`<>]+/gi,
+      /([?&](?:token|key|api[_-]?key|access[_-]?token|secret|password|pin|sig|signature|code|auth|ticket)=)[^&\s"'`<>]+/gi,
       "$1<redacted>",
     )
     .replace(
-      /((?:token|secret|password|passwd|authorization|cookie|api[_-]?key|apikey|access[_-]?key)"?\s*[:=]\s*"?)([A-Za-z0-9+/=_-]{32,})/gi,
+      /((?:token|secret|password|passwd|authorization|cookie|api[_-]?key|apikey|access[_-]?key|ticket)"?\s*[:=]\s*"?)([A-Za-z0-9+/=_-]{32,})/gi,
       "$1<redacted>",
     );
 

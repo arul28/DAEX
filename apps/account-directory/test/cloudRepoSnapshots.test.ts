@@ -469,6 +469,18 @@ describe("Agent37 per-repo cloud snapshots", () => {
     expect(isSnapshotBaseCompatible("ade@170", "ade@200", "stable", null)).toBe(true);
     expect(isSnapshotBaseCompatible("ade@170", "ade@201", "stable", null)).toBe(false);
     expect(isSnapshotBaseCompatible("ade@170", "ade@201", "beta", null)).toBe(true);
+
+    // Headroom bump: a 3.5 GB snapshot captured on a 4 GB disk boots onto an 8 GB disk directly
+    // (Agent 37 extends the filesystem on create) instead of starting near-full with ~400 MB free.
+    h.exec("delete from cloud_settings where key = 'snapshot_min_template_build'");
+    h.exec(
+      "update cloud_repo_snapshots set status = 'ready', disk_gb = 4, size_bytes = ? where id = ?",
+      Math.round(3.5 * 1024 ** 3),
+      "snap_a_warm",
+    );
+    const tightRes = await h.req(OWNER_A, "POST", CLOUD_PATHS.launches, h.launchBody("22222222-2222-4222-8222-222222222244"));
+    expect(tightRes.status).toBe(201);
+    expect((h.state.creates.at(-1)!.resources as { disk: number }).disk).toBe(8);
   });
 
   it("runs the background fork->scrub->snapshot pipeline, deletes forks in finally, and aborts on gate failure", async () => {

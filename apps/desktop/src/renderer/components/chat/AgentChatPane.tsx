@@ -24354,12 +24354,19 @@ function AgentChatPaneContent({
   // A cloud chat whose transcript ended mid-turn without a terminal event
   // (e.g. its cloud computer went to sleep or restarted mid-reply): surface a
   // calm strip inside `ComposerNoticeStack` so a cut-short reply never reads as finished.
+  const cloudBackgroundWorking = !chatComputerResting && (
+    renderedSession?.backgroundWork
+      ? renderedSession.backgroundWork.workingCount > 0
+      : (renderedSession?.activeBackgroundTaskCount ?? 0) > 0
+  );
   const cloudTurnCutShort = useMemo(() => {
     if (
       !selectedSessionId
       || renderedSessionId !== selectedSessionId
       || subagentView
       || turnActive
+      || usageLimitLive
+      || cloudBackgroundWorking
       || sendStarting
       || launchStartingFirstTurn
       || cloudWakingSince
@@ -24388,6 +24395,7 @@ function AgentChatPaneContent({
     chatComputerResting,
     chatRuntimePin,
     closingInputStartedAtMs,
+    cloudBackgroundWorking,
     cloudConversationPending,
     cloudQueueWait,
     cloudWakingSince,
@@ -24403,6 +24411,7 @@ function AgentChatPaneContent({
     sendingChatIds,
     subagentView,
     turnActive,
+    usageLimitLive,
   ]);
   // Sits above the prompt box, which stays mounted: typed text never hides.
   const providerSignInSlot = useMemo(() => {

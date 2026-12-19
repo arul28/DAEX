@@ -271,9 +271,16 @@ export function describeChatRuntimeOwnedElsewhere(args: {
   self: Pick<ChatRuntimeOwnerSelf, "pid" | "socketPath">;
   action: string;
 }): string {
-  const route = args.owner.socketPath
-    ? `Run the command against the owner instead: ade --socket "${args.owner.socketPath}" …`
-    : "Run the command through the ade CLI of the brain that owns it.";
+  const sameSocket = Boolean(
+    args.owner.socketPath
+    && args.self.socketPath
+    && pathsEqual(args.owner.socketPath, args.self.socketPath),
+  );
+  const route = sameSocket
+    ? `Wait a moment for the previous ${BRAND.NAME} brain process (pid ${args.owner.pid}) to finish exiting, then try again.`
+    : args.owner.socketPath
+      ? `Run the command against the owner instead: ade --socket "${args.owner.socketPath}" …`
+      : "Run the command through the ade CLI of the brain that owns it.";
   return [
     `Chat ${args.sessionId} is running under another ${BRAND.NAME} brain (${describeChatRuntimeOwner(args.owner)}).`,
     `This brain (${describeChatRuntimeOwner(args.self)}) will not ${args.action} it: only the brain running a chat may drive it, and a second one starts a duplicate agent process.`,
