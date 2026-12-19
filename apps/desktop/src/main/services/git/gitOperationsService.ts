@@ -3,7 +3,7 @@ import path from "node:path";
 import { lookupOpenPrForBranch } from "./ghOpenPrLookup";
 import { resolveGithubSshAliasUrl } from "../github/githubSshAlias";
 import { runGitPushOrThrow } from "./gitPushFailure";
-import { branchNameFromHeadRef, getHeadSha, gitBranchRefsIdentity, gitStdoutOrThrow, resolveGitCommit, runGit, runGitOrThrow, runGitRepoCached } from "./git";
+import { branchNameFromHeadRef, getHeadSha, gitBranchRefsIdentity, gitStdoutOrThrow, parseNameStatusRecords, resolveGitCommit, runGit, runGitOrThrow, runGitRepoCached } from "./git";
 import { readHeadSymbolicRefAndCommonDirViaFs, readHeadSymbolicRefViaFs, resolveGitDirViaFs } from "./gitHeadFs";
 import { GIT_ENGLISH_MESSAGES_ENV } from "./gitReadEnv";
 import { pathKey } from "../shared/pathCompare";
@@ -271,8 +271,10 @@ function parseForEachRefUpstreamOutput(stdout: string): Map<string, ForEachRefUp
 }
 
 function ensureRelativeRepoPath(relPath: string): string {
-  const raw = relPath.trim().replace(/\\/g, "/");
-  if (!raw.length) throw new Error("File path is required");
+  // A selected path is a filename, not a search pattern. Trimming it can
+  // stage or discard a different file. Git also treats [] as a glob after --.
+  const raw = process.platform === "win32" ? relPath.replace(/\\/g, "/") : relPath;
+  if (!raw.trim()) throw new Error("File path is required");
   if (raw.includes("\0")) throw new Error("Invalid file path");
   if (path.isAbsolute(raw) || /^[A-Za-z]:/.test(raw)) throw new Error("Path must be repo-relative");
   if (raw.startsWith(":")) throw new Error("Pathspec magic is not allowed");
@@ -358,7 +360,7 @@ async function isWorktreeDirty(worktreePath: string): Promise<boolean> {
 }
 
 async function isUntrackedFile(worktreePath: string, relPath: string): Promise<boolean> {
-  const res = await runGit(["status", "--porcelain=v1", "--", relPath], { cwd: worktreePath, timeoutMs: 8_000 });
+  const res = await runGit(["--literal-pathspecs", "status", "--porcelain=v1", "--", relPath], { cwd: worktreePath, timeoutMs: 8_000 });
   if (res.exitCode !== 0) return false;
   const lines = res.stdout.split("\n").map((line) => line.trim()).filter(Boolean);
   return lines.some((line) => line.startsWith("??"));
@@ -915,7 +917,7 @@ export function createGitOperationsService({
         reason: "stage_file",
         metadata: { path: filePath },
         fn: async (lane) => {
-          await runGitOrThrow(["add", "--", filePath], { cwd: lane.worktreePath, timeoutMs: 15_000 });
+          await runGitOrThrow(["--literal-pathspecs", "add", "--", filePath], { cwd: lane.worktreePath, timeoutMs: 15_000 });
         }
       });
       return action;
@@ -946,7 +948,7 @@ export function createGitOperationsService({
         fn: async (lane) => {
           if (filePaths.length === 0) return;
           const renames = await stagedRenameSources(lane.worktreePath);
-          await runGitOrThrow(["restore", "--staged", "--", ...withStagedRenameSources(filePaths, renames)], { cwd: lane.worktreePath, timeoutMs: 30_000 });
+          await runGitOrThrow(["--literal-pathspecs", "restore", "--staged", "--", ...withStagedRenameSources(filePaths, renames)], { cwd: lane.worktreePath, timeoutMs: 30_000 });
         }
       });
       return action;
@@ -961,7 +963,7 @@ export function createGitOperationsService({
         metadata: { path: filePath },
         fn: async (lane) => {
           const renames = await stagedRenameSources(lane.worktreePath);
-          await runGitOrThrow(["restore", "--staged", "--", ...withStagedRenameSources([filePath], renames)], { cwd: lane.worktreePath, timeoutMs: 15_000 });
+          await runGitOrThrow(["--literal-pathspecs", "restore", "--staged", "--", ...withStagedRenameSources([filePath], renames)], { cwd: lane.worktreePath, timeoutMs: 15_000 });
         }
       });
       return action;
@@ -977,10 +979,10 @@ export function createGitOperationsService({
         fn: async (lane) => {
           const untracked = await isUntrackedFile(lane.worktreePath, filePath);
           if (untracked) {
-            await runGitOrThrow(["clean", "-f", "--", filePath], { cwd: lane.worktreePath, timeoutMs: 15_000 });
+            await runGitOrThrow(["--literal-pathspecs", "clean", "-f", "--", filePath], { cwd: lane.worktreePath, timeoutMs: 15_000 });
             return;
           }
-          await runGitOrThrow(["restore", "--worktree", "--", filePath], { cwd: lane.worktreePath, timeoutMs: 15_000 });
+          await runGitOrThrow(["--literal-pathspecs", "restore", "--worktree", "--", filePath], { cwd: lane.worktreePath, timeoutMs: 15_000 });
         }
       });
       return action;
@@ -994,7 +996,7 @@ export function createGitOperationsService({
         reason: "restore_staged_file",
         metadata: { path: filePath },
         fn: async (lane) => {
-          await runGitOrThrow(["restore", "--staged", "--worktree", "--source=HEAD", "--", filePath], {
+          await runGitOrThrow(["--literal-pathspecs", "restore", "--staged", "--worktree", "--source=HEAD", "--", filePath], {
             cwd: lane.worktreePath,
             timeoutMs: 15_000
           });
@@ -1282,79 +1284,42 @@ export function createGitOperationsService({
         await assertLaneWorktreeRoot(lane);
         const out = await runGitOrThrow(
           [
-            "log",
+            "--literal-pathspecs", "log",
             "--follow",
             `-n${limit}`,
             "--date=iso-strict",
-            "--name-status",
-            "--format=%x1e%H%x1f%h%x1f%an%x1f%aI%x1f%s",
+            "--name-status", "-z",
+            "--format=%x00%H%x1f%h%x1f%an%x1f%aI%x1f%s",
             "--",
             relPath,
           ],
           { cwd: lane.worktreePath, timeoutMs: 15_000 }
         );
 
-        return out
-          .split("\u001e")
-          .map((block) => block.trim())
-          .filter(Boolean)
-          .map((block): GitFileHistoryEntry | null => {
-            const lines = block.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
-            const metadataLine = lines.shift();
-            if (!metadataLine) return null;
-            const [commitSha, shortSha, authorName, authoredAt, subject] = parseDelimited(metadataLine);
-            if (!commitSha || !shortSha) return null;
-
-            let path = relPath;
-            let previousPath: string | null = null;
-            let changeType: GitFileHistoryEntry["changeType"] = "unknown";
-
-            const statusLine = lines[0] ?? "";
-            if (statusLine.length) {
-              const parts = statusLine.split("\t");
-              const status = parts[0]?.trim() ?? "";
-              const code = status[0] ?? "";
-              switch (code) {
-                case "A":
-                  changeType = "added";
-                  path = parts[1] ?? relPath;
-                  break;
-                case "M":
-                  changeType = "modified";
-                  path = parts[1] ?? relPath;
-                  break;
-                case "D":
-                  changeType = "deleted";
-                  path = parts[1] ?? relPath;
-                  break;
-                case "R":
-                  changeType = "renamed";
-                  previousPath = parts[1] ?? null;
-                  path = parts[2] ?? relPath;
-                  break;
-                case "C":
-                  changeType = "copied";
-                  previousPath = parts[1] ?? null;
-                  path = parts[2] ?? relPath;
-                  break;
-                default:
-                  path = parts.at(-1) ?? relPath;
-                  break;
-              }
-            }
-
-            return {
-              commitSha,
-              shortSha,
-              authorName: authorName ?? "",
-              authoredAt: authoredAt ?? "",
-              subject: subject ?? "",
-              path,
-              previousPath,
-              changeType,
-            };
-          })
-          .filter((entry): entry is GitFileHistoryEntry => entry != null);
+        // -z leaves filenames unquoted. The extra NUL before the commit
+        // makes a double NUL between commits, which no filename can contain.
+        const kinds: Record<string, GitFileHistoryEntry["changeType"]> = {
+          A: "added", M: "modified", D: "deleted", R: "renamed", C: "copied",
+        };
+        const entries: GitFileHistoryEntry[] = [];
+        for (const block of out.slice(1).split("\0\0")) {
+          const end = block.indexOf("\0");
+          const metadata = end < 0 ? block : block.slice(0, end);
+          const [commitSha, shortSha, authorName, authoredAt, ...subject] = parseDelimited(metadata);
+          if (!commitSha || !shortSha) continue;
+          const file = end < 0 ? undefined : parseNameStatusRecords(block.slice(end + 1))[0];
+          entries.push({
+            commitSha,
+            shortSha,
+            authorName: authorName ?? "",
+            authoredAt: authoredAt ?? "",
+            subject: subject.join("\u001f"),
+            path: file?.path ?? relPath,
+            previousPath: file?.oldPath ?? null,
+            changeType: kinds[file?.letter ?? ""] ?? "unknown",
+          });
+        }
+        return entries;
       });
     },
 

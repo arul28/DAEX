@@ -17,7 +17,8 @@ import {
   type SessionStatusPresentation,
 } from "../../shared/sessionStatusPresentation";
 import type { CanonicalSessionPhase } from "../../shared/sessionCanonicalState";
-import { isChatToolType } from "./sessions";
+import { cutTextAtCodePoint } from "../../shared/codePointText";
+import { isChatToolType, stripTerminalLabelControls } from "./sessions";
 
 export type TerminalRunIndicatorState = "none" | "running-active" | "running-needs-attention";
 export type SessionStatusFilter = "all" | "running" | "awaiting-input" | "ended" | "settled";
@@ -41,16 +42,6 @@ export type TerminalAttentionSummary = {
   needsAttentionCount: number;
   indicator: TerminalRunIndicatorState;
 };
-
-// The OSC body stops at ESC, so it ends at the first ST: a greedy body ran
-// to the last one and ate the text between OSC 8 hyperlinks.
-const OSC_REGEX = /\u001b\][^\u0007\u001b]*(?:\u0007|\u001b\\|(?=\u001b))/g;
-const APC_REGEX = /\u001b_[\s\S]*?(?:\u0007|\u001b\\)/g;
-const DCS_REGEX = /\u001bP[\s\S]*?(?:\u0007|\u001b\\)/g;
-const PM_REGEX = /\u001b\^[\s\S]*?(?:\u0007|\u001b\\)/g;
-const CSI_REGEX = /\u001b\[[0-?]*[ -/]*[@-~]/g;
-const CHARSET_REGEX = /\u001b[\(\)][0-9A-Za-z]/g;
-const TWO_CHAR_ESC_REGEX = /\u001b(?:[@-Z\\-_]|[0-9=>])/g;
 
 const IDLE_ATTENTION_TOOL_TYPES = new Set<TerminalToolType>([
   "claude",
@@ -98,18 +89,10 @@ function collapseRuleRuns(raw: string): string {
 
 export function sanitizeTerminalInlineText(raw: string | null | undefined, maxChars = 220): string {
   if (!raw) return "";
-  const stripped = raw
-    .replace(OSC_REGEX, "")
-    .replace(APC_REGEX, "")
-    .replace(DCS_REGEX, "")
-    .replace(PM_REGEX, "")
-    .replace(CSI_REGEX, "")
-    .replace(CHARSET_REGEX, "")
-    .replace(TWO_CHAR_ESC_REGEX, "")
-    .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, "");
+  const stripped = stripTerminalLabelControls(raw);
   const normalized = normalizeInlineWhitespace(collapseRuleRuns(stripped));
   if (normalized.length <= maxChars) return normalized;
-  return `${normalized.slice(0, Math.max(0, maxChars - 1)).trimEnd()}…`;
+  return `${cutTextAtCodePoint(normalized, maxChars - 1).trimEnd()}…`;
 }
 
 function indicatorFromCounts(runningCount: number, needsAttentionCount: number): TerminalRunIndicatorState {

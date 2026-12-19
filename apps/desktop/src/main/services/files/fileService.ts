@@ -40,9 +40,10 @@ import { readAllowedHarnessArtifact } from "./harnessArtifactAccess";
 import type { FilesReadHarnessArtifactArgs, HarnessArtifactContent } from "../../../shared/harnessArtifactPaths";
 import { parseGitOwnershipError, runGit } from "../git/git";
 import {
+  gitStatusRecordsZ,
   hasNullByte,
   isPathEscapeError,
-  normalizeRelative,
+  normalizeNativeRelative,
   resolvePathWithinRoot,
   secureMkdirWithinRoot,
   secureRenameWithinRoot,
@@ -420,7 +421,7 @@ async function runGitCheckIgnoreBatch(args: {
   const ignored = new Set(
     result.stdout
       .split("\0")
-      .map((entry) => normalizeRelative(entry))
+      .map((entry) => normalizeNativeRelative(entry))
       .filter(Boolean)
   );
   // check-ignore exits 1 when nothing matched.
@@ -524,7 +525,7 @@ function ensureSafePath(
   relPath: string,
   opts: { allowMissing?: boolean } = {},
 ): { absPath: string; normalizedRel: string } {
-  const normalizedRel = normalizeRelative(relPath);
+  const normalizedRel = normalizeNativeRelative(relPath);
   const joinedPath = path.normalize(path.join(rootPath, normalizedRel));
   if (isVolatileAdeRuntimePath(normalizedRel) || resolvesIntoVolatileAdePath(rootPath, joinedPath)) {
     throw markExpected(new Error(`Refusing to access ${BRAND.NAME} runtime paths`), "user");
@@ -592,7 +593,7 @@ function assertMutablePathAllowed(rootPath: string, relPath: string): string {
   // Actions arrive from agents and the CLI as untyped JSON (ADE-BRAIN-8W: a
   // write with no `relPath` threw a TypeError here).
   if (typeof relPath !== "string") throw new AdeExpectedError("Name the file: a path relative to the lane is required.", "user");
-  const normalizedRel = normalizeRelative(relPath);
+  const normalizedRel = normalizeNativeRelative(relPath);
   const candidatePath = path.join(rootPath, normalizedRel);
   if (isVolatileAdeRuntimePath(normalizedRel) || resolvesIntoVolatileAdePath(rootPath, path.normalize(candidatePath))) {
     throw new Error(`Refusing to mutate ${BRAND.NAME} runtime paths`);
@@ -629,9 +630,10 @@ function buildGitStatusSnapshot(fileStatus: Map<string, FileTreeChangeStatus>): 
   const changedDirectories = new Set<string>();
   for (const [filePath, status] of fileStatus) {
     if (!status) continue;
-    const segments = normalizeRelative(filePath).split("/").filter(Boolean);
-    for (let i = 1; i < segments.length; i++) {
-      changedDirectories.add(segments.slice(0, i).join("/"));
+    // Git paths are already normalized. A trailing slash on an untracked
+    // directory is not an extra ancestor.
+    for (let end = filePath.indexOf("/"); end > 0 && end < filePath.length - 1; end = filePath.indexOf("/", end + 1)) {
+      changedDirectories.add(filePath.slice(0, end));
     }
   }
   return { fileStatus, changedDirectories };
@@ -679,8 +681,9 @@ function capGitDecorationEntries(
   const ordered = entries.length <= MAX_GIT_DECORATION_ENTRIES && totalBytes <= byteBudget
     ? entries
     : entries
-      .slice()
-      .sort((left, right) => depthOf(left) - depthOf(right) || left.path.localeCompare(right.path));
+      .map((entry) => ({ entry, depth: depthOf(entry) }))
+      .sort((left, right) => left.depth - right.depth || left.entry.path.localeCompare(right.entry.path))
+      .map(({ entry }) => entry);
   const limit = Math.min(ordered.length, MAX_GIT_DECORATION_ENTRIES);
   const out: FileTreeStatusEntry[] = [];
   let bytesUsed = 0;
@@ -697,7 +700,7 @@ function capGitDecorationEntries(
 }
 
 function inferDirectoryStatus(statusSnapshot: GitStatusSnapshot, relPath: string): FileTreeChangeStatus {
-  return statusSnapshot.changedDirectories.has(normalizeRelative(relPath)) ? "modified" : null;
+  return statusSnapshot.changedDirectories.has(normalizeNativeRelative(relPath)) ? "modified" : null;
 }
 
 function parseFileTreeStatus(code: string): FileTreeChangeStatus {
@@ -784,7 +787,7 @@ export function createFileService({
     const seen = new Set<string>();
 
     for (const relPath of relPaths) {
-      const normalized = normalizeRelative(relPath);
+      const normalized = normalizeNativeRelative(relPath);
       if (!normalized || seen.has(normalized)) continue;
       seen.add(normalized);
       if (isVolatileAdeRuntimePath(normalized)) continue;
@@ -898,17 +901,9 @@ export function createFileService({
     };
 
     if (useGitStatus) {
-      const records = statusResult.stdout.split("\0");
-      for (let i = 0; i < records.length; i += 1) {
-        const record = records[i]!;
-        if (record.length < 4 || record[2] !== " ") continue;
-        const x = record[0];
-        const y = record[1];
-        const relPath = record.slice(3);
-        // Defensive: `--no-renames` suppresses R/C records, but skip the extra
-        // NUL-terminated source path if git config ever emits one.
-        if (x === "R" || x === "C") i += 1;
-        if (!relPath) continue;
+      for (const { code, path: relPath } of gitStatusRecordsZ(statusResult.stdout)) {
+        const x = code[0];
+        const y = code[1];
         // Unmerged codes (`UD`, `DD`, etc.) may still exist on disk (e.g. `UD`
         // modify/delete conflict keeps our working-tree file) and stay verified
         // through `ls-files --stage` (`stage !== "0"` -> `addUnverified`).
@@ -1036,7 +1031,7 @@ export function createFileService({
           const realRootPath = await nonAsarFs.promises.realpath(workspace.rootPath);
           const relativePath = path.relative(realRootPath, realPath);
           if (relativePath.startsWith("..") || path.isAbsolute(relativePath)) return null;
-          return { workspace, relativePath: normalizeRelative(relativePath), realRootPath };
+          return { workspace, relativePath: normalizeNativeRelative(relativePath), realRootPath };
         } catch {
           return null;
         }
@@ -1056,20 +1051,11 @@ export function createFileService({
   };
 
   const readGitStatusSnapshot = async (rootPath: string, timeoutMs: number): Promise<GitStatusSnapshot> => {
-    const res = await runGit(["status", "--porcelain=v1"], { cwd: rootPath, timeoutMs });
+    const res = await runGit(["status", "--porcelain=v1", "-z"], { cwd: rootPath, timeoutMs });
     const out = new Map<string, FileTreeChangeStatus>();
     if (res.exitCode !== 0) return buildGitStatusSnapshot(out);
-    const lines = res.stdout.split("\n").map((line) => line.trimEnd()).filter(Boolean);
-    for (const line of lines) {
-      const code = line.slice(0, 2);
-      let rel = line.slice(3).trim();
-      if (!rel) continue;
-      if (rel.includes("->")) {
-        rel = rel.split("->")[1]?.trim() ?? rel;
-      }
-
-      const normalized = normalizeRelative(rel);
-      out.set(normalized, parseFileTreeStatus(code));
+    for (const { code, path: rel } of gitStatusRecordsZ(res.stdout)) {
+      out.set(normalizeNativeRelative(rel), parseFileTreeStatus(code));
     }
     return buildGitStatusSnapshot(out);
   };
@@ -1155,7 +1141,7 @@ export function createFileService({
       if (isUnsharedLanePath(rel)) refuse();
     }
     const ignored = await runGitCheckIgnoreBatch({ cwd: rootPath, paths: [...candidates], noIndex: true });
-    if (!ignored || [...candidates].some((rel) => ignored.has(normalizeRelative(rel)))) refuse();
+    if (!ignored || [...candidates].some((rel) => ignored.has(normalizeNativeRelative(rel)))) refuse();
   };
 
   /**
@@ -1167,7 +1153,7 @@ export function createFileService({
   const filterSharedVisibleItems = async <T extends { path: string }>(rootPath: string, items: T[]): Promise<T[]> => {
     const normalized: Array<{ item: T; rel: string }> = [];
     for (const item of items) {
-      const rel = normalizeRelative(item.path);
+      const rel = normalizeNativeRelative(item.path);
       if (rel && !isUnsharedLanePath(rel)) normalized.push({ item, rel });
     }
     if (normalized.length === 0) return [];
@@ -1178,7 +1164,7 @@ export function createFileService({
   };
 
   const isIgnoredPath = async (rootPath: string, relPath: string, includeIgnored: boolean): Promise<boolean> => {
-    const normalized = normalizeRelative(relPath);
+    const normalized = normalizeNativeRelative(relPath);
     if (!normalized) return false;
     if (isVolatileAdeRuntimePath(normalized)) return true;
     if (includeIgnored) return false;
@@ -1211,7 +1197,7 @@ export function createFileService({
   ): Promise<VisibleChildEntries> => {
     const { absPath: dirPath } = ensureSafePath(rootPath, parentPath);
     const entries = await nonAsarFs.promises.readdir(dirPath, { withFileTypes: true });
-    const entryPaths = entries.map((entry) => normalizeRelative(path.join(parentPath, entry.name)));
+    const entryPaths = entries.map((entry) => normalizeNativeRelative(path.join(parentPath, entry.name)));
     await primeIgnoreCache(rootPath, entryPaths, includeIgnored);
     entries.sort((a, b) => {
       if (a.isDirectory() && !b.isDirectory()) return -1;
@@ -1221,7 +1207,7 @@ export function createFileService({
 
     const visible: { entry: fs.Dirent; rel: string }[] = [];
     for (const entry of entries) {
-      const rel = normalizeRelative(path.join(parentPath, entry.name));
+      const rel = normalizeNativeRelative(path.join(parentPath, entry.name));
       if (isVolatileAdeRuntimePath(rel)) continue;
       if (entry.name === ".git") continue;
       if (await isIgnoredPath(rootPath, rel, includeIgnored)) continue;
@@ -1366,7 +1352,7 @@ export function createFileService({
     async listTree(args: FilesListTreeArgs): Promise<FileTreeNode[]> {
       const workspace = resolveWorkspace(args.workspaceId);
       const depth = Number.isFinite(args.depth) ? Math.max(1, Math.min(8, Math.floor(args.depth ?? 1))) : 1;
-      const parentPath = normalizeRelative(args.parentPath ?? "");
+      const parentPath = normalizeNativeRelative(args.parentPath ?? "");
       const statusSnapshot = await getGitStatusSnapshot(workspace.rootPath, {
         forceFresh: args.forceFreshStatus === true,
       });
@@ -1425,7 +1411,7 @@ export function createFileService({
      */
     async listTreeChildren(args: FilesListTreeChildrenArgs): Promise<FilesListTreeChildrenResult> {
       const workspace = resolveWorkspace(args.workspaceId);
-      const parentPath = normalizeRelative(args.parentPath ?? "");
+      const parentPath = normalizeNativeRelative(args.parentPath ?? "");
       const offset = Number.isFinite(args.offset) ? Math.max(0, Math.floor(args.offset ?? 0)) : 0;
       const limit = Number.isFinite(args.limit)
         ? Math.max(1, Math.min(2_000, Math.floor(args.limit ?? 500)))

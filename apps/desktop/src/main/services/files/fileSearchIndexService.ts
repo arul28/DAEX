@@ -2,8 +2,9 @@ import type fs from "node:fs";
 import path from "node:path";
 import { spawn } from "node:child_process";
 import type { FilesQuickOpenItem, FilesSearchTextMatch } from "../../../shared/types";
-import { createQuickOpenScorer } from "../../../shared/quickOpenScore";
-import { destroyChildProcessStreams, hasNullByte, normalizeRelative } from "../shared/utils";
+import { rankQuickOpenPaths } from "../../../shared/quickOpenScore";
+import { cutTextAtCodePoint } from "../../../shared/codePointText";
+import { destroyChildProcessStreams, hasNullByte, normalizeNativeRelative } from "../shared/utils";
 import { terminateProcessTree } from "../shared/processExecution";
 import { pathKey } from "../shared/pathCompare";
 import { resolveGitExecutable, runGit } from "../git/git";
@@ -110,11 +111,13 @@ function cloneQuickOpenItems(items: FilesQuickOpenItem[]): FilesQuickOpenItem[] 
 
 /** True when any directory segment of `relPath` is one the index never walks. */
 function hasAlwaysSkippedDirectorySegment(relPath: string): boolean {
-  const segments = relPath.split("/");
-  for (let i = 0; i < segments.length - 1; i += 1) {
-    if (ALWAYS_SKIPPED_DIRECTORY_NAMES.has(segments[i] ?? "")) return true;
+  let start = 0;
+  for (let end = relPath.indexOf("/"); end >= 0; end = relPath.indexOf("/", start)) {
+    if (ALWAYS_SKIPPED_DIRECTORY_NAMES.has(relPath.slice(start, end))) return true;
+    start = end + 1;
   }
-  return false;
+  // In a worktree or submodule .git itself is a file.
+  return relPath.slice(start) === ".git";
 }
 
 /**
@@ -223,7 +226,7 @@ function toSearchTextMatch(args: { path: string; line: number; text: string; que
     path: args.path,
     line: args.line,
     column: column < 0 ? 1 : column + 1,
-    preview: args.text.slice(0, PREVIEW_MAX_CHARS),
+    preview: cutTextAtCodePoint(args.text, PREVIEW_MAX_CHARS),
   };
 }
 
@@ -275,6 +278,7 @@ async function searchTextWithGitGrep(args: {
 
     const matches: FilesSearchTextMatch[] = [];
     let pending = "";
+    let inPath = true;
     let settled = false;
 
     const settle = (value: GitGrepOutcome): void => {
@@ -296,7 +300,7 @@ async function searchTextWithGitGrep(args: {
     const emit = (record: string): boolean => {
       const parsed = parseGitGrepRecord(record);
       if (!parsed) return false;
-      const relPath = normalizeRelative(parsed.path);
+      const relPath = normalizeNativeRelative(parsed.path);
       if (!relPath) return false;
       if (!isSearchableRelPath(relPath, args.includeIgnored)) return false;
       matches.push(toSearchTextMatch({ path: relPath, line: parsed.line, text: parsed.text, queryLower }));
@@ -307,8 +311,12 @@ async function searchTextWithGitGrep(args: {
     child.stdout?.on("data", (chunk: string) => {
       if (settled) return;
       let start = 0;
-      while (start <= chunk.length) {
-        const newline = chunk.indexOf("\n", start);
+      while (start < chunk.length) {
+        // -z terminates the path with NUL. Only a newline after that NUL
+        // ends a match, even if the filename spans two stdout chunks.
+        const pathEnd = inPath ? chunk.indexOf("\0", start) : start;
+        inPath = pathEnd < 0;
+        const newline = inPath ? -1 : chunk.indexOf("\n", pathEnd);
         const fragment = chunk.slice(start, newline < 0 ? undefined : newline);
         // A clipped record still carries its path and line number, and the
         // preview never needed more than PREVIEW_MAX_CHARS anyway.
@@ -318,6 +326,7 @@ async function searchTextWithGitGrep(args: {
         if (newline < 0) return;
         const record = pending;
         pending = "";
+        inPath = true;
         if (emit(record)) {
           stopChild();
           settle({ kind: "answered", matches });
@@ -457,14 +466,14 @@ export function createFileSearchIndexService() {
     return next;
   };
 
-  const toAbsolute = (rootPath: string, relPath: string): string => path.join(rootPath, normalizeRelative(relPath));
+  const toAbsolute = (rootPath: string, relPath: string): string => path.join(rootPath, normalizeNativeRelative(relPath));
 
   const invalidateQuickOpenCache = (index: WorkspaceIndex): void => {
     index.quickOpenCache.clear();
   };
 
   const removePath = (index: WorkspaceIndex, relPath: string): void => {
-    const normalized = normalizeRelative(relPath);
+    const normalized = normalizeNativeRelative(relPath);
     if (!normalized) return;
     const descendantsPrefix = `${normalized}/`;
 
@@ -492,7 +501,7 @@ export function createFileSearchIndexService() {
   };
 
   const upsertFile = (index: WorkspaceIndex, relPath: string): void => {
-    const normalized = normalizeRelative(relPath);
+    const normalized = normalizeNativeRelative(relPath);
     if (!normalized) return;
     const absPath = toAbsolute(index.rootPath, normalized);
 
@@ -561,7 +570,7 @@ export function createFileSearchIndexService() {
           path: args.entry.path,
           line: lineNumber,
           column: column + 1,
-          preview: line.slice(0, PREVIEW_MAX_CHARS)
+          preview: cutTextAtCodePoint(line, PREVIEW_MAX_CHARS)
         });
       }
       if (newline < 0) break;
@@ -618,7 +627,7 @@ export function createFileSearchIndexService() {
       }
 
       const candidates = entries
-        .map((entry) => ({ entry, relPath: normalizeRelative(path.join(relDir, entry.name)) }))
+        .map((entry) => ({ entry, relPath: normalizeNativeRelative(path.join(relDir, entry.name)) }))
         .filter((candidate) => Boolean(candidate.relPath));
 
       await opts.primeIgnoreCache?.(candidates.map((candidate) => candidate.relPath), index.includeIgnored);
@@ -626,7 +635,7 @@ export function createFileSearchIndexService() {
       for (const { entry, relPath } of candidates) {
         if (!relPath) continue;
         if (shouldSkipPathPrefix(relPath, index.includeIgnored)) continue;
-        if (entry.isDirectory() && shouldSkipDirectoryName(entry.name)) continue;
+        if (entry.name === ".git" || (entry.isDirectory() && shouldSkipDirectoryName(entry.name))) continue;
         if (await opts.shouldIgnore(relPath, index.includeIgnored)) continue;
 
         if (entry.isDirectory()) {
@@ -669,7 +678,7 @@ export function createFileSearchIndexService() {
     ) {
       return raw;
     }
-    return normalizeRelative(raw).replace(/\/+$/, "");
+    return normalizeNativeRelative(raw).replace(/\/+$/, "");
   };
 
   /**
@@ -694,7 +703,7 @@ export function createFileSearchIndexService() {
     // out of quick-open.
     for (const raw of unverifiedPaths) {
       const isDirectory = raw.endsWith("/");
-      const relPath = normalizeRelative(raw).replace(/\/+$/, "");
+      const relPath = normalizeNativeRelative(raw).replace(/\/+$/, "");
       if (!relPath || !isSearchableRelPath(relPath, index.includeIgnored)) continue;
       if (isDirectory) {
         const lastSlash = relPath.lastIndexOf("/");
@@ -820,22 +829,14 @@ export function createFileSearchIndexService() {
       const cached = index.quickOpenCache.get(cacheKey);
       if (cached) return cloneQuickOpenItems(cached);
 
-      const scorePath = createQuickOpenScorer(args.query, allowComposerPrefixFallback);
-      const scored: FilesQuickOpenItem[] = [];
-      for (const entry of index.files.values()) {
-        const score = scorePath(entry.lowerPath);
-        if (score < 0) continue;
-        scored.push({ path: entry.path, score });
-      }
-      if (includeDirectories) {
-        for (const entry of index.directories.values()) {
-          const score = scorePath(entry.lowerPath);
-          if (score < 0) continue;
-          scored.push({ path: entry.path, score, isDirectory: true });
-        }
-      }
-      scored.sort((a, b) => b.score - a.score || a.path.localeCompare(b.path));
-      const result = scored.slice(0, args.limit);
+      const result = rankQuickOpenPaths({
+        files: index.files.values(),
+        directories: index.directories.values(),
+        query: args.query,
+        limit: args.limit,
+        allowComposerPrefixFallback,
+        includeDirectories,
+      });
       rememberQuickOpenCache(index, cacheKey, result);
       return cloneQuickOpenItems(result);
     },
@@ -918,7 +919,7 @@ export function createFileSearchIndexService() {
       oldPath?: string;
       shouldIgnore: (relPath: string, includeIgnored: boolean) => Promise<boolean>;
     }): void {
-      const relPath = normalizeRelative(args.path);
+      const relPath = normalizeNativeRelative(args.path);
       const matchingIndexes = Array.from(byWorkspace.values()).filter(
         (index) => index.workspaceId === args.workspaceId && index.rootPath === args.rootPath
       );

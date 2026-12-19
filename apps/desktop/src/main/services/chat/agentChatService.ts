@@ -7,6 +7,7 @@ import {
 } from "./scoutMirroredChildCards";
 import { createSessionWorkGroupId, normalizeSessionWorkGroup } from "../../../shared/workGroups";
 import { createCodexPlanDecisions, readCodexPlanHandoffs, type CodexPlanHandoffRecord, type PlanPresence } from "./codexPlanHandoff";
+import { sliceUtf8 } from "../../../shared/utf8Text";
 import { cutTextAtCodePoint, tailTextAtCodePoint } from "../../../shared/codePointText";
 import {
   BRIEF_SECTION_HEADINGS,
@@ -88038,9 +88039,7 @@ export function createAgentChatService(args: {
 
   const truncateContinuityText = (value: string, maxBytes: number): string => {
     if (Buffer.byteLength(value, "utf8") <= maxBytes) return value;
-    let text = Buffer.from(value, "utf8").subarray(0, Math.max(0, maxBytes - 3)).toString("utf8");
-    while (Buffer.byteLength(`${text}...`, "utf8") > maxBytes) text = text.slice(0, -1);
-    return `${text.replace(/\uFFFD$/u, "").trimEnd()}...`;
+    return `${sliceUtf8(value, maxBytes - 3, "start").trimEnd()}...`;
   };
 
   /** The whole saved transcript when it is small enough to read, else its start and its end. */

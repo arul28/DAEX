@@ -5,6 +5,7 @@ import { runClientRequest } from "../../../../desktop/src/main/services/runtime/
 import { registerBotRemoteCommands, type BotsSyncHost } from "./botRemoteCommands";
 import { isLaneShareGuestCommand } from "./laneShareGuestPolicy";
 import { chatRowsHiddenAfterFailedRead, ensureSpawnLineageIndexed, fallbackUnprojectedChatSession, listSessionsWithChatProjection, rescueTruncatedSubagentParents } from "../../../../desktop/src/main/services/sessions/chatSessionProjection";
+import { sliceUtf8 } from "../../../../desktop/src/shared/utf8Text";
 import { normalizeSettledCursor } from "../../../../desktop/src/shared/sessionPagination";
 import { cloudMacCliGuidance } from "../../../../desktop/src/main/services/adeCloud/cloudComputerRules";
 import { awaitCliProviderLogin } from "../../../../desktop/src/main/services/providerLogins/providerLoginHooks";
@@ -1601,7 +1602,7 @@ function parseAgentChatTurnFileDiffArgs(value: Record<string, unknown>): AgentCh
     sessionId: requireString(value.sessionId, "chat.getTurnFileDiff requires sessionId."),
     beforeSha: requireString(value.beforeSha, "chat.getTurnFileDiff requires beforeSha."),
     afterSha: requireString(value.afterSha, "chat.getTurnFileDiff requires afterSha."),
-    filePath: requireString(value.filePath, "chat.getTurnFileDiff requires filePath."),
+    filePath: requireGitPath(value.filePath, "chat.getTurnFileDiff requires filePath."),
   };
 }
 
@@ -3507,18 +3508,27 @@ function boundTranscriptEntriesByChars(
   return { entries: bounded, truncated };
 }
 
+// Whitespace can distinguish two tracked files. Validate the same nonblank
+// input as requireString, but give git the path the client selected.
+function requireGitPath(value: unknown, message: string): string {
+  if (typeof value !== "string" || !value.trim()) throw new Error(message);
+  return value;
+}
+
 function parseGitFileActionArgs(value: Record<string, unknown>, action: string): GitFileActionArgs {
   return {
     laneId: requireString(value.laneId, `${action} requires laneId.`),
-    path: requireString(value.path, `${action} requires path.`),
+    path: requireGitPath(value.path, `${action} requires path.`),
   };
 }
 
 function parseGitBatchFileActionArgs(value: Record<string, unknown>, action: string): GitBatchFileActionArgs {
-  return {
-    laneId: requireString(value.laneId, `${action} requires laneId.`),
-    paths: requireStringArray(value.paths, `${action} requires paths.`),
-  };
+  const laneId = requireString(value.laneId, `${action} requires laneId.`);
+  const paths = Array.isArray(value.paths)
+    ? value.paths.filter((item): item is string => typeof item === "string" && item.trim().length > 0)
+    : [];
+  if (!paths.length) throw new Error(`${action} requires paths.`);
+  return { laneId, paths };
 }
 
 function parseWriteTextAtomicArgs(value: Record<string, unknown>): WriteTextAtomicArgs {
@@ -3593,7 +3603,7 @@ function parseGitCommitReachabilityArgs(value: Record<string, unknown>): { laneI
 function parseGitGetFileHistoryArgs(value: Record<string, unknown>): GitGetFileHistoryArgs {
   return {
     laneId: requireString(value.laneId, "git.getFileHistory requires laneId."),
-    path: requireString(value.path, "git.getFileHistory requires path."),
+    path: requireGitPath(value.path, "git.getFileHistory requires path."),
     limit: asOptionalNumber(value.limit),
   };
 }
@@ -3696,7 +3706,7 @@ function parseGetDiffChangesArgs(value: Record<string, unknown>): GetDiffChanges
 function parseGetFileDiffArgs(value: Record<string, unknown>): GetFileDiffArgs {
   return {
     laneId: requireString(value.laneId, "git.getFile requires laneId."),
-    path: requireString(value.path, "git.getFile requires path."),
+    path: requireGitPath(value.path, "git.getFile requires path."),
     mode: requireString(value.mode, "git.getFile requires mode.") as GetFileDiffArgs["mode"],
     ...(asTrimmedString(value.compareRef) ? { compareRef: asTrimmedString(value.compareRef)! } : {}),
     ...(asTrimmedString(value.compareTo) ? { compareTo: value.compareTo as GetFileDiffArgs["compareTo"] } : {}),
@@ -3708,7 +3718,7 @@ function parseGetFileDiffArgs(value: Record<string, unknown>): GetFileDiffArgs {
 function parseGetFilePatchArgs(value: Record<string, unknown>): GetFileDiffArgs {
   return {
     laneId: requireString(value.laneId, "git.getFilePatch requires laneId."),
-    path: requireString(value.path, "git.getFilePatch requires path."),
+    path: requireGitPath(value.path, "git.getFilePatch requires path."),
     mode: requireString(value.mode, "git.getFilePatch requires mode.") as GetFileDiffArgs["mode"],
     ...(asTrimmedString(value.compareRef) ? { compareRef: asTrimmedString(value.compareRef)! } : {}),
     ...(asTrimmedString(value.compareTo) ? { compareTo: value.compareTo as GetFileDiffArgs["compareTo"] } : {}),
@@ -5490,13 +5500,6 @@ function registerWorkRemoteCommands({ args, register }: RemoteCommandRegistratio
 /** Cap on a skill's instructions sent to a phone. Real skills are a few KB. */
 const SKILL_INSTRUCTIONS_MAX_BYTES = 128 * 1024;
 
-function truncateUtf8(value: string, maxBytes: number): string {
-  const buffer = Buffer.from(value, "utf8");
-  if (buffer.length <= maxBytes) return value;
-  // Decoding a cut that lands inside a character yields U+FFFD; drop it.
-  return buffer.subarray(0, maxBytes).toString("utf8").replace(/\uFFFD$/, "");
-}
-
 function registerChatRemoteCommands({ args, register }: RemoteCommandRegistrationDeps): void {
   /**
    * Chunked staging for file-shaped attachments (documents, videos). One
@@ -5577,7 +5580,7 @@ function registerChatRemoteCommands({ args, register }: RemoteCommandRegistratio
       description: skill.entry.description,
       source: skill.entry.source,
       path: skill.entry.path,
-      body: truncated ? truncateUtf8(skill.body, SKILL_INSTRUCTIONS_MAX_BYTES) : skill.body,
+      body: truncated ? sliceUtf8(skill.body, SKILL_INSTRUCTIONS_MAX_BYTES, "start") : skill.body,
       truncated,
     };
   });

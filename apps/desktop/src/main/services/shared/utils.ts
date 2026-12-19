@@ -118,6 +118,30 @@ export function parseDiffNameOnly(stdout: string): string[] {
   return stdout.split("\0").filter((name) => name.length > 0);
 }
 
+/** git status --porcelain=v1 -z gives the destination first and the
+ * source in a separate field. Spaces, arrows and newlines are filename
+ * characters. A capped response must never turn a partial path into a file. */
+export function* gitStatusRecordsZ(stdout: string): Generator<{ code: string; path: string; oldPath?: string }> {
+  let start = 0;
+  while (start < stdout.length) {
+    const end = stdout.indexOf("\0", start);
+    if (end < 0) return;
+    const record = stdout.slice(start, end);
+    start = end + 1;
+    if (record.length < 4 || record[2] !== " ") continue;
+    const code = record.slice(0, 2);
+    const path = record.slice(3);
+    if (code.includes("R") || code.includes("C")) {
+      const sourceEnd = stdout.indexOf("\0", start);
+      if (sourceEnd < 0) return;
+      yield { code, path, oldPath: stdout.slice(start, sourceEnd) };
+      start = sourceEnd + 1;
+    } else {
+      yield { code, path };
+    }
+  }
+}
+
 /** Distinct paths from `git diff --name-only -z`, sorted for display. */
 export function parseDiffNameOnlySorted(stdout: string): string[] {
   return Array.from(new Set(parseDiffNameOnly(stdout))).sort((a, b) => a.localeCompare(b));
@@ -213,7 +237,7 @@ function splitPathSegments(filePath: string): { root: string; segments: string[]
   const remainder = filePath.slice(parsed.root.length);
   return {
     root: parsed.root,
-    segments: remainder.split(/[\\/]+/).filter((segment) => segment.length > 0),
+    segments: remainder.split(path.sep === "\\" ? /[\\/]+/ : /\/+/).filter((segment) => segment.length > 0),
   };
 }
 
@@ -986,9 +1010,15 @@ export function safeReadText(absPath: string, maxBytes: number): string {
 
 // ── Path normalization ─────────────────────────────────────────────
 
-/** Normalize a relative path to forward slashes, strip leading "./" or "/". */
+/** Normalize a portable path, including Windows separators received on another OS. */
 export function normalizeRelative(relPath: string): string {
-  return relPath.replace(/\\/g, "/").replace(/^\.\/+/, "").replace(/^\/+/, "");
+  return normalizeNativeRelative(relPath.replace(/\\/g, "/"));
+}
+
+/** In an on-disk POSIX filename a backslash is data, even next to a real slash. */
+export function normalizeNativeRelative(relPath: string): string {
+  const value = path.sep === "\\" ? relPath.replace(/\\/g, "/") : relPath;
+  return value.replace(/^\.\/+/, "").replace(/^\/+/, "");
 }
 
 // ── Binary detection ───────────────────────────────────────────────
@@ -1000,11 +1030,7 @@ export function normalizeBranchName(ref: string): string {
 
 /** Returns true if the buffer contains a null byte in the first 8192 bytes. */
 export function hasNullByte(buf: Buffer): boolean {
-  const max = Math.min(buf.length, 8192);
-  for (let i = 0; i < max; i++) {
-    if (buf[i] === 0) return true;
-  }
-  return false;
+  return (buf.length <= 8192 ? buf : buf.subarray(0, 8192)).includes(0);
 }
 
 // ── Date/time helpers ───────────────────────────────────────────────

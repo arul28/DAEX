@@ -1,5 +1,7 @@
 /** Shared session/terminal utilities for the renderer. */
 
+import { stripAnsiSequences } from "../../shared/ansiStrip";
+import { cutTextAtCodePoint } from "../../shared/codePointText";
 import { PROVIDER_DISPLAY_NAME } from "../../shared/providers";
 
 import type { AgentChatProvider, AgentChatSession, TerminalSessionSummary, TerminalToolType } from "../../shared/types";
@@ -365,18 +367,8 @@ export function formatToolTypeLabel(toolType: string | null | undefined): string
  * Used by SessionCard and WorkViewArea.
  */
 
-// The OSC body stops at ESC, so it ends at the first ST (see ansiStrip.ts).
-const LABEL_OSC_REGEX = /\u001b\][^\u0007\u001b]*(?:\u0007|\u001b\\|(?=\u001b))/g;
-const LABEL_CSI_REGEX = /\u001b\[[0-?]*[ -/]*[@-~]/g;
-const LABEL_CHARSET_REGEX = /\u001b[\(\)][0-9A-Za-z]/g;
-const LABEL_TWO_CHAR_ESC_REGEX = /\u001b(?:[@-Z\\-_]|[0-9=>])/g;
-
 export function stripTerminalLabelControls(raw: string): string {
-  return raw
-    .replace(LABEL_OSC_REGEX, "")
-    .replace(LABEL_CSI_REGEX, "")
-    .replace(LABEL_CHARSET_REGEX, "")
-    .replace(LABEL_TWO_CHAR_ESC_REGEX, "")
+  return stripAnsiSequences(raw)
     .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, "");
 }
 
@@ -488,7 +480,7 @@ export function secondarySessionLabel(session: TerminalSessionSummary): string {
 
 export function truncateSessionLabel(text: string, max = 24): string {
   if (text.length <= max) return text;
-  return `${text.slice(0, max - 1)}...`;
+  return `${cutTextAtCodePoint(text, max - 1)}...`;
 }
 
 /**

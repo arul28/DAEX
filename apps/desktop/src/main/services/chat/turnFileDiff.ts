@@ -1,8 +1,7 @@
 import fs from "node:fs";
 import nodePath from "node:path";
 import type { AgentChatGetTurnFileDiffArgs, AgentChatTurnFileDiff } from "../../../shared/types";
-import { appendDiffTruncationNotice, blobTextAsCheckedOut, MAX_DIFF_SIDE_TEXT_BYTES } from "../diffs/diffService";
-import { runGit } from "../git/git";
+import { appendDiffTruncationNotice, blobTextAsCheckedOut, gitShowText, gitShowTwoTexts, MAX_DIFF_SIDE_TEXT_BYTES } from "../diffs/diffService";
 import { isPathInside } from "../shared/pathCompare";
 
 type DiffSide = {
@@ -11,6 +10,11 @@ type DiffSide = {
   isTruncated?: boolean;
   isBinary?: boolean;
 };
+
+// Keep the turn response independent of the blob reader's size and cache metadata.
+function turnSide({ exists, text, isTruncated, isBinary }: DiffSide): DiffSide {
+  return { exists, text, ...(isTruncated ? { isTruncated } : {}), ...(isBinary ? { isBinary } : {}) };
+}
 
 /**
  * One turn's before/after for one file.
@@ -25,22 +29,6 @@ export async function getTurnFileDiffFromGit(
   arg: AgentChatGetTurnFileDiffArgs,
 ): Promise<AgentChatTurnFileDiff> {
   const lang = arg.filePath.split(".").pop() ?? undefined;
-  const readSide = async (spec: string): Promise<DiffSide> => {
-    const result = await runGit(["show", spec], {
-      cwd: projectRoot,
-      timeoutMs: 10_000,
-      maxOutputBytes: MAX_DIFF_SIDE_TEXT_BYTES + 64 * 1024,
-    });
-    if (result.exitCode !== 0) return { exists: false, text: "" };
-    const buf = Buffer.from(result.stdout, "utf8");
-    if (buf.includes(0)) return { exists: true, text: "", isBinary: true };
-    if (buf.length <= MAX_DIFF_SIDE_TEXT_BYTES) return { exists: true, text: result.stdout };
-    return {
-      exists: true,
-      text: appendDiffTruncationNotice(buf.subarray(0, MAX_DIFF_SIDE_TEXT_BYTES).toString("utf8")),
-      isTruncated: true,
-    };
-  };
   /**
    * The working-tree copy, for the side a commit cannot supply.
    *
@@ -73,18 +61,21 @@ export async function getTurnFileDiffFromGit(
   };
 
   const uncommitted = arg.afterSha === arg.beforeSha;
-  const origResult = await readSide(`${arg.beforeSha}:${arg.filePath}`);
-  const modResult = uncommitted
-    ? await readWorktreeSide(arg.filePath)
-    : await readSide(`${arg.afterSha}:${arg.filePath}`);
+  const original = `${arg.beforeSha}:${arg.filePath}`;
+  const [origResult, modResult] = uncommitted
+    ? await Promise.all([
+        gitShowText(projectRoot, original, MAX_DIFF_SIDE_TEXT_BYTES),
+        readWorktreeSide(arg.filePath),
+      ])
+    : await gitShowTwoTexts(projectRoot, original, `${arg.afterSha}:${arg.filePath}`, MAX_DIFF_SIDE_TEXT_BYTES);
   // A file on disk against a commit: its line endings as the checkout writes them.
   if (uncommitted) origResult.text = await blobTextAsCheckedOut(projectRoot, arg.filePath, origResult.text, modResult.text);
   return {
     path: arg.filePath,
     mode: "commit",
     ...(lang ? { language: lang } : {}),
-    original: origResult,
-    modified: modResult,
+    original: turnSide(origResult),
+    modified: turnSide(modResult),
     ...(origResult.isBinary || modResult.isBinary ? { isBinary: true } : {}),
   };
 }

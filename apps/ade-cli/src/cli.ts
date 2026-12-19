@@ -11687,7 +11687,7 @@ function buildGitPlan(args: string[]): CliPlan {
     sub === "discard" ||
     sub === "restore"
   ) {
-    const pathArg = requireValue(
+    const pathArg = requireTypedText(
       readValue(args, ["--path"]) ?? firstPositional(args),
       "path",
     );
@@ -11751,7 +11751,7 @@ function buildGitPlan(args: string[]): CliPlan {
     };
   }
   if (sub === "history" || sub === "file-history") {
-    const filePath = requireValue(
+    const filePath = requireTypedText(
       readValue(args, ["--path"]) ?? firstPositional(args),
       "path",
     );
@@ -11880,7 +11880,7 @@ function buildDiffPlan(args: string[]): CliPlan {
     };
   }
   if (sub === "file") {
-    const filePath = requireValue(
+    const filePath = requireTypedText(
       readValue(args, ["--path"]) ?? firstPositional(args),
       "path",
     );
@@ -11903,7 +11903,7 @@ function buildDiffPlan(args: string[]): CliPlan {
     };
   }
   if (sub === "patch") {
-    const filePath = requireValue(
+    const filePath = requireTypedText(
       readValue(args, ["--path"]) ?? firstPositional(args),
       "path",
     );

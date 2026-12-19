@@ -231,18 +231,19 @@ export function matchesFilter(item: GitHubPrListItem, filter: GitHubFilter): boo
  * while GitHub search is unavailable or still answering; loaded rows carry no
  * assignees, so an assignee filter cannot narrow them here.
  */
-export function matchesListFiltersLocally(
-  item: GitHubPrListItem,
+export function createLocalPrFilter(
   filters: GitHubPrListFilters,
   viewerLogin: string | null,
-): boolean {
-  const names = new Set(item.labels.map((label) => label.name.toLowerCase()));
-  if (!filters.labels.every((label) => names.has(label.toLowerCase()))) return false;
-  if (filters.author) {
-    const wanted = filters.author === GITHUB_PR_FILTER_ME ? viewerLogin : filters.author;
-    if (!wanted || item.author?.toLowerCase() !== wanted.toLowerCase()) return false;
-  }
-  return true;
+): (item: GitHubPrListItem) => boolean {
+  const author = (filters.author === GITHUB_PR_FILTER_ME ? viewerLogin : filters.author)?.toLowerCase();
+  const labels = filters.labels.map((label) => label.toLowerCase());
+  return (item) => {
+    if (filters.author && (!author || item.author?.toLowerCase() !== author)) return false;
+    if (labels.length === 0) return true;
+    if (labels.length === 1) return item.labels.some((label) => label.name.toLowerCase() === labels[0]);
+    const names = new Set(item.labels.map((label) => label.name.toLowerCase()));
+    return labels.every((name) => names.has(name));
+  };
 }
 
 export function bucketForState(state: GitHubPrListItem["state"]): GitHubFilter {

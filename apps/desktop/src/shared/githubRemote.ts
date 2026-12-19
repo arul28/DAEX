@@ -45,7 +45,7 @@ export function parseGithubRemoteUrl(remoteUrl: string | null | undefined): Gith
   // colon starts a port, not the path.
   const scpLike = value.includes("://")
     ? null
-    : value.match(/^(?:[^@]+@)?(?:ssh\.)?github\.com:([^/]+)\/(.+?)\/?$/i);
+    : value.match(/^(?:[^@]+@)?(?:ssh\.)?github\.com:\/?([^/]+)\/(.+?)\/?$/i);
   if (scpLike) {
     const owner = scpLike[1]?.trim() ?? "";
     const repo = stripGitSuffix(scpLike[2]?.trim() ?? "");

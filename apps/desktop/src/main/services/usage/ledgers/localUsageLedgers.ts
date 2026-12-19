@@ -264,21 +264,23 @@ export async function scanClaudeLogs(projectDirsOverride?: string[]): Promise<To
   if (projectDirs.length === 0) return [];
 
   const jsonlFiles = await findClaudeJsonlFilesInProjectDirs(projectDirs, LOCAL_COST_SCAN_ALL_DAYS);
+  const projectRoots = projectDirs.map((dir) => path.resolve(dir)).sort((a, b) => b.length - a.length);
 
   for (const filePath of jsonlFiles) {
     try {
       const resolvedFilePath = path.resolve(filePath);
-      const sourceProjectDir = projectDirs
-        .map((projectDir) => path.resolve(projectDir))
-        .filter((projectDir) => resolvedFilePath === projectDir || resolvedFilePath.startsWith(`${projectDir}${path.sep}`))
-        .sort((a, b) => b.length - a.length)[0];
+      const sourceProjectDir = projectRoots.find(
+        (dir) => resolvedFilePath === dir || resolvedFilePath.startsWith(`${dir}${path.sep}`),
+      );
       const sourceProjectKey = sourceProjectDir ? path.basename(sourceProjectDir) : "";
       const firstTimestampByMessageId = new Map<string, number>();
       const lastEntryByMessageId = new Map<string, TokenEntry>();
       const messageOrder: string[] = [];
 
       for await (const line of readJsonlLines(filePath)) {
-        if (!line.trim()) continue;
+        // Most rows are prompts or tool output. An escaped JSON string can
+        // still decode to "assistant", so let the parser decide in that case.
+        if (!line.includes('"assistant"') && !line.includes("\\u")) continue;
         const record = safeJsonParse<Record<string, unknown>>(line, {});
         if (record.type !== "assistant") continue;
 
@@ -397,6 +399,9 @@ export function scanCodexLogs(
   return join(current);
 }
 
+// Look for all six JSON markers in one scan before parsing a long line.
+const CODEX_USAGE_MARKER = /"(?:token_count|session_meta|turn_context|thread_settings_applied|input_tokens|prompt_tokens)"/;
+
 async function scanCodexLogsOnce(
   options: CodexLogScanOptions,
 ): Promise<TokenEntry[]> {
@@ -509,18 +514,8 @@ async function scanCodexLogsOnce(
       };
 
       for await (const line of readJsonlLines(filePath, options.maxJsonlLineBytes)) {
-        const trimmed = line.trim();
-        if (!trimmed) continue;
-        const mayContainUsage =
-          trimmed.includes("\"token_count\"") ||
-          trimmed.includes("\"session_meta\"") ||
-          trimmed.includes("\"turn_context\"") ||
-          trimmed.includes("\"thread_settings_applied\"") ||
-          trimmed.includes("\"input_tokens\"") ||
-          trimmed.includes("\"prompt_tokens\"") ||
-          trimmed.includes("\"token_count\"");
-        if (!mayContainUsage) continue;
-        const record = safeJsonParse<Record<string, unknown>>(trimmed, {});
+        if (!CODEX_USAGE_MARKER.test(line)) continue;
+        const record = safeJsonParse<Record<string, unknown>>(line.trim(), {});
 
         const payload = isRecord(record.payload) ? record.payload : undefined;
         if (record.type === "session_meta" && payload) {
@@ -1785,31 +1780,7 @@ async function findClaudeJsonlFilesInProjectDirs(projectDirs: string[], maxAgeDa
   const cutoff = Date.now() - maxAgeDays * 24 * 60 * 60 * 1000;
   const files = new Map<string, { path: string; mtimeMs: number }>();
 
-  async function addJsonlFilesInDir(dir: string): Promise<void> {
-    let entries: fs.Dirent[];
-    try {
-      entries = await fs.promises.readdir(dir, { withFileTypes: true });
-    } catch (error) {
-      markLedgerScanIncompleteUnlessMissing(error);
-      return;
-    }
-    await Promise.all(entries
-      .filter((entry) => entry.isFile() && entry.name.endsWith(".jsonl"))
-      .map(async (entry) => {
-        const filePath = path.join(dir, entry.name);
-        try {
-          const stat = await fs.promises.stat(filePath);
-          if (stat.mtimeMs >= cutoff && stat.size <= LOCAL_COST_SCAN_MAX_FILE_BYTES) {
-            files.set(filePath, { path: filePath, mtimeMs: stat.mtimeMs });
-          }
-        } catch (error) {
-          // Skip files we can't stat
-          markLedgerScanIncompleteUnlessMissing(error);
-        }
-      }));
-  }
-
-  async function addJsonlFilesInTree(dir: string): Promise<void> {
+  async function addJsonlFilesInTree(dir: string, projectRoot = false): Promise<void> {
     let entries: fs.Dirent[];
     try {
       entries = await fs.promises.readdir(dir, { withFileTypes: true });
@@ -1819,14 +1790,17 @@ async function findClaudeJsonlFilesInProjectDirs(projectDirs: string[], maxAgeDa
     }
     await Promise.all(entries.map(async (entry) => {
       const entryPath = path.join(dir, entry.name);
-      if (entry.isDirectory()) {
-        await addJsonlFilesInTree(entryPath);
+      // At the project root, scan only top-level files, subagents/ and
+      // <session>/subagents/. Below a subagent directory, recurse normally.
+      if (entry.isDirectory() || (projectRoot && entry.name === "subagents" && entry.isSymbolicLink())) {
+        const child = projectRoot && entry.name !== "subagents" ? path.join(entryPath, "subagents") : entryPath;
+        await addJsonlFilesInTree(child);
         return;
       }
       if (!entry.isFile() || !entry.name.endsWith(".jsonl")) return;
       try {
         const stat = await fs.promises.stat(entryPath);
-        if (stat.mtimeMs >= cutoff && stat.size <= LOCAL_COST_SCAN_MAX_FILE_BYTES) {
+        if (stat.isFile() && stat.mtimeMs >= cutoff && stat.size <= LOCAL_COST_SCAN_MAX_FILE_BYTES) {
           files.set(entryPath, { path: entryPath, mtimeMs: stat.mtimeMs });
         }
       } catch (error) {
@@ -1837,20 +1811,7 @@ async function findClaudeJsonlFilesInProjectDirs(projectDirs: string[], maxAgeDa
   }
 
   for (const projectDir of projectDirs) {
-    const projectPath = projectDir;
-    await addJsonlFilesInDir(projectPath);
-    await addJsonlFilesInTree(path.join(projectPath, "subagents"));
-
-    let childEntries: fs.Dirent[];
-    try {
-      childEntries = await fs.promises.readdir(projectPath, { withFileTypes: true });
-    } catch (error) {
-      markLedgerScanIncompleteUnlessMissing(error);
-      continue;
-    }
-    await Promise.all(childEntries
-      .filter((entry) => entry.isDirectory())
-      .map((entry) => addJsonlFilesInTree(path.join(projectPath, entry.name, "subagents"))));
+    await addJsonlFilesInTree(projectDir, true);
   }
 
   return newestCandidatePaths(Array.from(files.values()));

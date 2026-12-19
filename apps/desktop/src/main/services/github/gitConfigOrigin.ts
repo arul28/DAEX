@@ -16,49 +16,44 @@ function gitConfigValue(raw: string): string {
   return raw.replace(/\s*[#;].*$/, "").trim();
 }
 
-/**
- * The first value of `key` in the first matching section of one config file,
- * or null. A key with no `=` is git's shorthand for true.
- */
-function readGitConfigValue(
-  configPath: string,
-  isSection: (name: string) => boolean,
-  key: string,
-): string | null {
+type OriginConfig = { url: string | null; worktreeConfig: boolean };
+
+/** Git fetches from the first URL after the last empty url entry, even
+ * when those entries are in different sections or config files. */
+function readOriginConfig(configPath: string, config: OriginConfig): void {
   try {
     // Reading a FIFO here would freeze the whole process.
-    if (!fs.statSync(configPath, { throwIfNoEntry: false })?.isFile()) return null;
-    const raw = fs.readFileSync(configPath, "utf8");
-    const keyLine = new RegExp(`^\\s*${key}\\s*(?:=\\s*(.*?))?\\s*$`, "i");
-    let inSection = false;
-    for (const line of raw.split(/\r?\n/)) {
-      // A section header may carry a trailing comment.
+    if (!fs.statSync(configPath, { throwIfNoEntry: false })?.isFile()) return;
+    let origin = false;
+    let extensions = false;
+    for (const line of fs.readFileSync(configPath, "utf8").split(/\r?\n/)) {
       const section = line.match(/^\s*\[([^\]]+)\]\s*(?:[#;].*)?$/);
       if (section) {
-        inSection = isSection(section[1]?.trim() ?? "");
-        continue;
+        const name = section[1]?.trim() ?? "";
+        // Section names ignore case, but the remote name does not.
+        origin = name.match(/^remote\s+"([^"]+)"$/i)?.[1] === "origin";
+        extensions = name.toLowerCase() === "extensions";
+      } else if (origin) {
+        const match = line.match(/^\s*url\s*=\s*(.*)$/i);
+        if (!match) continue;
+        const url = gitConfigValue(match[1] ?? "");
+        if (!url) config.url = null;
+        else config.url ??= url;
+      } else if (extensions) {
+        const match = line.match(/^\s*worktreeConfig\s*(?:=\s*(.*))?$/i);
+        if (match) config.worktreeConfig = match[1] === undefined || /^(true|yes|on|1)$/i.test(gitConfigValue(match[1]));
       }
-      if (!inSection) continue;
-      const match = line.match(keyLine);
-      if (!match) continue;
-      if (match[1] === undefined) return "true";
-      const value = gitConfigValue(match[1]);
-      if (value) return value;
     }
-    return null;
   } catch {
-    return null;
+    // Best effort. Async callers can ask Git when there is no URL.
   }
 }
-
-/** The section name ("remote") is case-insensitive; the subsection ("origin") is not. */
-const isOriginRemote = (name: string): boolean => /^[Rr][Ee][Mm][Oo][Tt][Ee]\s+"origin"$/.test(name);
 
 function resolveGitDir(projectRoot: string): string | null {
   try {
     const gitPath = path.join(projectRoot, ".git");
-    if (!fs.existsSync(gitPath)) return null;
-    const stat = fs.statSync(gitPath);
+    const stat = fs.statSync(gitPath, { throwIfNoEntry: false });
+    if (!stat) return null;
     if (stat.isDirectory()) return gitPath;
     if (!stat.isFile()) return null;
     const raw = fs.readFileSync(gitPath, "utf8");
@@ -73,7 +68,7 @@ function resolveGitDir(projectRoot: string): string | null {
 function resolveCommonGitDir(gitDir: string): string {
   try {
     const commonDirPath = path.join(gitDir, "commondir");
-    if (!fs.existsSync(commonDirPath)) return gitDir;
+    if (!fs.statSync(commonDirPath, { throwIfNoEntry: false })?.isFile()) return gitDir;
     const raw = fs.readFileSync(commonDirPath, "utf8").trim();
     if (!raw) return gitDir;
     return path.resolve(gitDir, raw);
@@ -86,18 +81,10 @@ export function readOriginUrlFromGitConfig(projectRoot: string): string | null {
   const gitDir = resolveGitDir(projectRoot);
   if (!gitDir) return null;
   const commonGitDir = resolveCommonGitDir(gitDir);
-  // Git reads config.worktree only with extensions.worktreeConfig on.
-  const worktreeConfig = readGitConfigValue(
-    path.join(commonGitDir, "config"),
-    (name) => name.toLowerCase() === "extensions",
-    "worktreeConfig",
-  );
-  const worktreeConfigOn = /^(true|yes|on|1)$/i.test(worktreeConfig ?? "");
-  return (
-    (worktreeConfigOn ? readGitConfigValue(path.join(gitDir, "config.worktree"), isOriginRemote, "url") : null) ??
-    readGitConfigValue(path.join(commonGitDir, "config"), isOriginRemote, "url") ??
-    readGitConfigValue(path.join(gitDir, "config"), isOriginRemote, "url")
-  );
+  const config: OriginConfig = { url: null, worktreeConfig: false };
+  readOriginConfig(path.join(commonGitDir, "config"), config);
+  if (config.worktreeConfig) readOriginConfig(path.join(gitDir, "config.worktree"), config);
+  return config.url;
 }
 
 /** The GitHub owner of the project's `origin`, from its git config alone; null when it does not say. */
