@@ -18,7 +18,18 @@ type CacheEntry = {
 };
 
 const DEFAULT_SESSION_LIST_TTL_MS = 1_500;
+/**
+ * Shared Work / Attention / Notch session list query so all three live host
+ * readers share one cache entry and coalesce concurrent in-flight IPC reads.
+ */
+export const WORK_SESSION_LIST_QUERY: Readonly<ListSessionsArgs> = Object.freeze({
+  limit: 500,
+  settledLimit: 60,
+  includeArchived: false,
+  excludeSettledSubagents: true,
+});
 const cache = new Map<string, CacheEntry>();
+const inFlightSessionGet = new Map<string, Promise<TerminalSessionSummary | null>>();
 type SessionListCacheScope = {
   projectRoot?: string | null;
   laneId?: string | null;
@@ -196,8 +207,161 @@ export function invalidateSessionListCache(scope?: SessionListCacheScope): void 
 }
 
 /**
+ * Coalesce concurrent authoritative `sessions.get(sessionId)` reads for the
+ * same machine binding while one is already in flight (e.g. `useWorkSessions`
+ * and `useAppWideSessionAttention` reacting to the same `sessions.onChanged`).
+ */
+export function getSessionAuthoritativeCoalesced(
+  sessionId: string,
+  pin: OpenProjectBinding | null,
+): Promise<TerminalSessionSummary | null> {
+  if (!pin || typeof window === "undefined" || typeof window.ade?.sessions?.get !== "function") {
+    return Promise.resolve(null);
+  }
+  const key = `${pin.key}\0${sessionId}`;
+  const existing = inFlightSessionGet.get(key);
+  if (existing) return existing;
+  const request = Promise.resolve(
+    window.ade.sessions.get(sessionId, pin, { authoritative: true }),
+  ).finally(() => {
+    if (inFlightSessionGet.get(key) === request) {
+      inFlightSessionGet.delete(key);
+    }
+  });
+  inFlightSessionGet.set(key, request);
+  return request;
+}
+
+/**
+ * Patch a known session row across cached session lists for the active project
+ * and machine binding after a single-row `sessions.get` read, avoiding a full
+ * `sessions.list` refetch when only an existing row's metadata changed.
+ */
+export function patchSessionListCacheRow(
+  pin: OpenProjectBinding | null,
+  session: TerminalSessionSummary,
+): boolean {
+  if (!pin) return false;
+  const state = useAppStore.getState();
+  const activeProjectRoot = selectActiveProjectRoot(state);
+  const activeProjectKey = selectActiveProjectStateKey(state);
+  const now = Date.now();
+  let patchedAny = false;
+
+  for (const key of [...cache.keys()]) {
+    let parsed: {
+      projectRoot?: string | null;
+      projectKey?: string | null;
+      machine?: string | null;
+      laneId?: string | null;
+      status?: string | null;
+      includeArchived?: boolean | null;
+      openOnly?: boolean | null;
+    };
+    try {
+      parsed = JSON.parse(key) as typeof parsed;
+    } catch {
+      continue;
+    }
+    if (
+      parsed.machine !== pin.key
+      || parsed.projectRoot !== activeProjectRoot
+      || parsed.projectKey !== activeProjectKey
+    ) {
+      continue;
+    }
+    const entry = cache.get(key);
+    if (!entry) continue;
+    if (entry.inFlight) {
+      // An in-flight full list read may carry pre-mutation state; drop it so
+      // the next caller fetches fresh data instead of caching stale rows.
+      cache.delete(key);
+      continue;
+    }
+    if (!entry.value) continue;
+    const index = entry.value.findIndex((row) => row.id === session.id);
+    if (index < 0) continue;
+
+    const excluded = Boolean(
+      (parsed.includeArchived === false && session.archivedAt)
+      || (parsed.openOnly === true && session.endedAt)
+      || (parsed.laneId && session.laneId !== parsed.laneId)
+      || (parsed.status && session.status !== parsed.status),
+    );
+    const nextValue = excluded
+      ? entry.value.filter((row) => row.id !== session.id)
+      : entry.value.map((row, rowIndex) => (rowIndex === index ? session : row));
+    cache.set(key, {
+      ...entry,
+      value: nextValue,
+      timestamp: now,
+    });
+    patchedAny = true;
+  }
+
+  return patchedAny;
+}
+
+/**
+ * Remove a deleted or archived session row across cached lists for the active
+ * project and machine binding.
+ */
+export function removeSessionListCacheRow(
+  pin: OpenProjectBinding | null,
+  sessionId: string,
+): boolean {
+  if (!pin) return false;
+  const state = useAppStore.getState();
+  const activeProjectRoot = selectActiveProjectRoot(state);
+  const activeProjectKey = selectActiveProjectStateKey(state);
+  const now = Date.now();
+  let removedAny = false;
+
+  for (const key of [...cache.keys()]) {
+    let parsed: {
+      projectRoot?: string | null;
+      projectKey?: string | null;
+      machine?: string | null;
+    };
+    try {
+      parsed = JSON.parse(key) as typeof parsed;
+    } catch {
+      continue;
+    }
+    if (
+      parsed.machine !== pin.key
+      || parsed.projectRoot !== activeProjectRoot
+      || parsed.projectKey !== activeProjectKey
+    ) {
+      continue;
+    }
+    const entry = cache.get(key);
+    if (!entry) continue;
+    if (entry.inFlight) {
+      cache.delete(key);
+      continue;
+    }
+    if (!entry.value || !entry.value.some((row) => row.id === sessionId)) continue;
+    cache.set(key, {
+      ...entry,
+      value: entry.value.filter((row) => row.id !== sessionId),
+      timestamp: now,
+    });
+    removedAny = true;
+  }
+
+  return removedAny;
+}
+
+/**
  * A sign-out or another account: the session lists of other machines' copies
  * go. A read on its way writes only into its own entry (`inFlight === request`
  * above), so one that started before the change cannot refill it.
  */
-registerAccountOwnedCache("sessionListCache", () => deleteAccountOwnedKeys(cache, copyKeyOf));
+registerAccountOwnedCache("sessionListCache", () => {
+  deleteAccountOwnedKeys(cache, copyKeyOf);
+  deleteAccountOwnedKeys(inFlightSessionGet, (key) => {
+    const sep = key.indexOf("\0");
+    return sep >= 0 ? key.slice(0, sep) : null;
+  });
+});

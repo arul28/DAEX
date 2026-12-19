@@ -3475,7 +3475,11 @@ declare global {
         onEvent: (
           cb: (ev: AgentChatEventEnvelope) => void,
           pin: OpenProjectBinding,
-          options?: { forcePinned?: boolean },
+          options?: {
+            forcePinned?: boolean;
+            mode?: "full" | "lifecycle";
+            sessionIds?: readonly string[];
+          },
         ) => () => void;
         slashCommands: (
           args: AgentChatSlashCommandsArgs,

@@ -46,6 +46,7 @@ import { isChatToolType } from "../../../shared/sessionSpawnNesting";
 import { scheduledWakeState, sessionTurnStallMs } from "../../../shared/sessionStatusPresentation";
 import { canonicalInputFromSummary, sessionCanonicalUiState, type SessionFilingBucket } from "../../lib/terminalAttention";
 import type { WorkBoardColumn } from "../../../shared/types/chat";
+import { parseIsoTimestampCached } from "../../lib/isoTimestampCache";
 
 /** The board's columns, used as a lane's rolled-up status. */
 export type WorkLaneFocusStatus = WorkBoardColumn;
@@ -83,10 +84,10 @@ const STATUS_RANK: Record<WorkLaneFocusStatus, number> = {
  * recorded activity still compares against something real.
  */
 function finishedAtMs(session: TerminalSessionSummary): number {
-  let latest = Date.parse(session.startedAt);
+  let latest = parseIsoTimestampCached(session.startedAt);
   for (const value of [session.lastActivityAt, session.endedAt, session.activityStatusChangedAt]) {
     if (!value) continue;
-    const parsed = Date.parse(value);
+    const parsed = parseIsoTimestampCached(value);
     if (Number.isFinite(parsed) && (!Number.isFinite(latest) || parsed > latest)) latest = parsed;
   }
   return Number.isFinite(latest) ? latest : 0;
@@ -104,7 +105,7 @@ function finishedAtMs(session: TerminalSessionSummary): number {
  */
 function isWorkRowSeen(session: TerminalSessionSummary, seenAt: string | null | undefined): boolean {
   if (!seenAt) return false;
-  const seenMs = Date.parse(seenAt);
+  const seenMs = parseIsoTimestampCached(seenAt);
   return Number.isFinite(seenMs) && seenMs >= finishedAtMs(session);
 }
 

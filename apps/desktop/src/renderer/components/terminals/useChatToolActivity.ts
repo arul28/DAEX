@@ -319,7 +319,7 @@ export function useChatToolActivity(
     const unsubscribe = subscribeWhenChatApiReady(
       () => window.ade?.agentChat,
       (api) => {
-        const off = api.onEvent(onEnvelope, feedPin);
+        const off = api.onEvent(onEnvelope, feedPin, { sessionIds: [sessionId] });
         const readHistory = api.getEventHistory;
         const canReuseSharedHistory = historyRetry.retryKey === 0;
         const readStandaloneHistory = () => {

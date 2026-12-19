@@ -1,9 +1,21 @@
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import type { WebContents } from "electron";
 import {
   createRemoteRuntimeFanout,
   dispatchRemoteRuntimeFanouts,
   hasRemoteRuntimeFanoutSubscribers,
 } from "./remoteRuntimeFanout";
+import {
+  normalizeChatEventSubscriptions,
+  resetChatEventSubscriptionsForTests,
+  setChatEventSubscriptionsForSender,
+  shouldSendChatEventToWebContents,
+} from "../main/services/ipc/chatEventSubscriptions";
+import {
+  doesChatEventMutateSummaryCache,
+  isChatLifecycleEdgeEvent,
+  shouldFlushChatEventImmediately,
+} from "../shared/chatEventFilter";
 
 describe("createRemoteRuntimeFanout", () => {
   it("delivers the wrapped event to every subscriber and reports the match", () => {
@@ -129,5 +141,66 @@ describe("createRemoteRuntimeFanout", () => {
 
     expect(seenA).toHaveBeenCalledTimes(1);
     expect(seenB).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("chatEventSubscriptions IPC filter contract", () => {
+  afterEach(() => {
+    resetChatEventSubscriptionsForTests();
+  });
+
+  it("fails open by default, drops only unsubscribed streaming deltas, and cleans up on destroy", () => {
+    const destroyListeners: Array<() => void> = [];
+    const sender = {
+      id: 42,
+      once(event: string, listener: () => void) {
+        if (event === "destroyed") destroyListeners.push(listener);
+        return sender;
+      },
+    } as unknown as WebContents;
+
+    const openDelta = { sessionId: "chat-open", timestamp: "2026-12-19T17:00:00Z", event: { type: "text", text: "hi" } };
+    const bgDelta = { sessionId: "chat-bg", timestamp: "2026-12-19T17:00:00Z", event: { type: "text", text: "bg" } };
+    const bgReasoning = { sessionId: "chat-bg", timestamp: "2026-12-19T17:00:00Z", event: { type: "reasoning", text: "hmm" } };
+    const bgDone = { sessionId: "chat-bg", timestamp: "2026-12-19T17:00:00Z", event: { type: "done", status: "completed" } };
+    const bgApproval = { sessionId: "chat-bg", timestamp: "2026-12-19T17:00:00Z", event: { type: "approval_request", requestId: "r1" } };
+    const bgFutureUnknown = { sessionId: "chat-bg", timestamp: "2026-12-19T17:00:00Z", event: { type: "future_custom_edge" } };
+
+    expect(shouldSendChatEventToWebContents(sender, bgDelta)).toBe(true);
+
+    setChatEventSubscriptionsForSender(
+      sender,
+      normalizeChatEventSubscriptions({ wildcard: false, sessionIds: ["chat-open"] }),
+    );
+    expect(shouldSendChatEventToWebContents(sender, openDelta)).toBe(true);
+    expect(shouldSendChatEventToWebContents(sender, bgDelta)).toBe(false);
+    expect(shouldSendChatEventToWebContents(sender, bgReasoning)).toBe(false);
+    expect(shouldSendChatEventToWebContents(sender, bgDone)).toBe(true);
+    expect(shouldSendChatEventToWebContents(sender, bgApproval)).toBe(true);
+    expect(shouldSendChatEventToWebContents(sender, bgFutureUnknown)).toBe(true);
+
+    for (const fn of destroyListeners) fn();
+    expect(shouldSendChatEventToWebContents(sender, bgDelta)).toBe(true);
+  });
+
+  it("classifies streaming deltas vs lifecycle edges and summary-cache mutations fail-open", () => {
+    expect(isChatLifecycleEdgeEvent({ sessionId: "s1", event: { type: "text", text: "a" } })).toBe(false);
+    expect(isChatLifecycleEdgeEvent({ sessionId: "s1", event: { type: "reasoning", text: "a" } })).toBe(false);
+    expect(isChatLifecycleEdgeEvent({ sessionId: "s1", event: { type: "user_message", text: "hi" } })).toBe(true);
+    expect(isChatLifecycleEdgeEvent({ sessionId: "s1", event: { type: "done" } })).toBe(true);
+    expect(isChatLifecycleEdgeEvent({ sessionId: "s1", event: { type: "error", message: "boom" } })).toBe(true);
+    expect(isChatLifecycleEdgeEvent({ sessionId: "s1", event: { type: "status", status: "running" } })).toBe(true);
+    expect(isChatLifecycleEdgeEvent({ sessionId: "s1", event: { type: "pending_input_resolved" } })).toBe(true);
+    expect(isChatLifecycleEdgeEvent({ sessionId: "s1", event: { type: "brand_new_event_type" } })).toBe(true);
+
+    expect(doesChatEventMutateSummaryCache({ sessionId: "s1", event: { type: "text", text: "tok" } })).toBe(false);
+    expect(doesChatEventMutateSummaryCache({ sessionId: "s1", event: { type: "reasoning", text: "tok" } })).toBe(false);
+    expect(doesChatEventMutateSummaryCache({ sessionId: "s1", event: { type: "done" } })).toBe(true);
+    expect(doesChatEventMutateSummaryCache({ sessionId: "s1", event: { type: "user_message", text: "hi" } })).toBe(true);
+    expect(doesChatEventMutateSummaryCache({ sessionId: "s1", event: { type: "approval_request" } })).toBe(true);
+
+    expect(shouldFlushChatEventImmediately({ sessionId: "s1", event: { type: "text", text: "tok" } })).toBe(false);
+    expect(shouldFlushChatEventImmediately({ sessionId: "s1", event: { type: "user_message", text: "hi" } })).toBe(true);
+    expect(shouldFlushChatEventImmediately({ sessionId: "s1", event: { type: "done" } })).toBe(true);
   });
 });

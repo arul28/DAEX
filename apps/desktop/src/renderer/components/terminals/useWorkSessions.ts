@@ -40,7 +40,14 @@ import {
   type WorkSessionListOrganization,
   type WorkViewMode,
 } from "../../state/appStore";
-import { listSessionsCached, invalidateSessionListCache } from "../../lib/sessionListCache";
+import {
+  getSessionAuthoritativeCoalesced,
+  invalidateSessionListCache,
+  listSessionsCached,
+  patchSessionListCacheRow,
+  removeSessionListCacheRow,
+  WORK_SESSION_LIST_QUERY,
+} from "../../lib/sessionListCache";
 import { isWindowActive, subscribeWindowActive } from "../../lib/windowFocus";
 import { runFirstLoadWithRetry, type FirstLoadFailureStatus } from "../../lib/firstLoadRetry";
 import { ensureHarnessPresetOnBrain } from "../../lib/harnessPresetAccountSync";
@@ -197,6 +204,12 @@ function upsertSessionByStartedAt(
   sessions: readonly TerminalSessionSummary[],
   session: TerminalSessionSummary,
 ): TerminalSessionSummary[] {
+  const existingIndex = sessions.findIndex((entry) => entry.id === session.id);
+  if (existingIndex >= 0 && sessions[existingIndex]?.startedAt === session.startedAt) {
+    const next = sessions.slice();
+    next[existingIndex] = session;
+    return next;
+  }
   return [session, ...sessions.filter((entry) => entry.id !== session.id)].sort(compareSessionsByStartedAtDesc);
 }
 
@@ -2135,12 +2148,7 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
       let readTimer: ReturnType<typeof setTimeout> | null = null;
       const listed = await Promise.race([
         listSessionsCached(
-          {
-            limit: LOCAL_SESSION_LIST_LIMIT,
-            settledLimit: LOCAL_SETTLED_PAGE_SIZE,
-            includeArchived: false,
-            excludeSettledSubagents: true,
-          },
+          WORK_SESSION_LIST_QUERY,
           forceRead ? { force: true } : undefined,
           hostPin,
         ),
@@ -2934,13 +2942,48 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
     const unsubscribe = window.ade.agentChat.onEvent((payload) => {
       if (!shouldRefreshSessionListForChatEvent(payload)) return;
       markSessionListDirtyOrRefresh(220);
-    }, hostPin);
+    }, hostPin, { mode: "lifecycle" });
     return unsubscribe;
   }, [bumpSessionHydrationGen, listShown, markSessionListDirtyOrRefresh, tabCopyPinKey]);
 
   useEffect(() => {
     const hostPin = tabCopyPinRef.current;
     if (!listShown || !hostPin) return;
+    const MAX_SINGLE_ROW_PATCH_BURST = 6;
+    const SINGLE_ROW_BURST_WINDOW_MS = 120;
+    const burstIds = new Set<string>();
+    let burstResetTimer: number | null = null;
+    const decorateSingleRow = (row: TerminalSessionSummary): TerminalSessionSummary => {
+      let decorated = row;
+      const now = Date.now();
+      const pendingPin = pendingPinsRef.current.get(decorated.id);
+      if (pendingPin) {
+        if (pendingPin.expiresAtMs <= now && !pinWritesRef.current.has(decorated.id)) {
+          pendingPinsRef.current.delete(decorated.id);
+        } else if (Boolean(decorated.pinned) !== pendingPin.pinned) {
+          decorated = { ...decorated, pinned: pendingPin.pinned };
+        } else if (!pinWritesRef.current.has(decorated.id)) {
+          pendingPinsRef.current.delete(decorated.id);
+        }
+      }
+      const stopped = stoppedRuntimeSessionsRef.current.get(decorated.id);
+      if (stopped) {
+        if (stopped.expiresAtMs <= now || decorated.status !== "running" || (decorated.ptyId && decorated.ptyId !== stopped.ptyId)) {
+          stoppedRuntimeSessionsRef.current.delete(decorated.id);
+        } else {
+          decorated = {
+            ...decorated,
+            ptyId: null,
+            status: "disposed",
+            runtimeState: "killed",
+            endedAt: decorated.endedAt ?? stopped.endedAt,
+            exitCode: null,
+          };
+        }
+      }
+      return decorated;
+    };
+
     const unsubscribe = window.ade.sessions.onChanged((event) => {
       const changedId = event?.sessionId?.trim();
       if (changedId && event.reason === "deleted") {
@@ -2948,6 +2991,85 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
       }
       const inHydrated = Boolean(changedId && hydratedLocalSessionsRef.current.has(changedId));
       const inOlderSettled = Boolean(changedId && olderLocalSettledRef.current.has(changedId));
+      const knownInHost = Boolean(
+        changedId
+        && (inHydrated || inOlderSettled || sessionsRef.current.some((session) => session.id === changedId)),
+      );
+      if (changedId) {
+        burstIds.add(changedId);
+        if (burstResetTimer == null) {
+          burstResetTimer = window.setTimeout(() => {
+            burstResetTimer = null;
+            burstIds.clear();
+          }, SINGLE_ROW_BURST_WINDOW_MS);
+        }
+      }
+      const canPatchSingleRow = Boolean(
+        changedId
+        && knownInHost
+        && burstIds.size <= MAX_SINGLE_ROW_PATCH_BURST
+        && (
+          event.reason === "deleted"
+          || (event.reason === "meta-updated" && typeof window.ade?.sessions?.get === "function")
+        ),
+      );
+      if (canPatchSingleRow && changedId) {
+        if (event.reason === "deleted") {
+          hydratedLocalSessionsRef.current.delete(changedId);
+          olderLocalSettledRef.current.delete(changedId);
+          removeSessionListCacheRow(hostPin, changedId);
+          setHostSessions((prev) => prev.filter((session) => session.id !== changedId));
+          return;
+        }
+        const requestedStateKey = projectStateKeyRef.current;
+        const requestedAccount = accountReadStamp();
+        const requestedGen = bumpSessionHydrationGen(changedId);
+        void getSessionAuthoritativeCoalesced(changedId, hostPin)
+          .then((fresh) => {
+            if (
+              projectStateKeyRef.current !== requestedStateKey
+              || !isReadStillOwned(hostPin.key, requestedAccount)
+              || (sessionHydrationGenRef.current.get(changedId) ?? 0) !== requestedGen
+            ) {
+              return;
+            }
+            if (!fresh || fresh.archivedAt) {
+              hydratedLocalSessionsRef.current.delete(changedId);
+              olderLocalSettledRef.current.delete(changedId);
+              removeSessionListCacheRow(hostPin, changedId);
+              setHostSessions((prev) => prev.filter((session) => session.id !== changedId));
+              return;
+            }
+            const previous = sessionsRef.current.find((session) => session.id === changedId);
+            const settledTransitionOnSubagent = Boolean(
+              (fresh.spawnKind === "subagent" || previous?.spawnKind === "subagent")
+              && Boolean(fresh.settledAt) !== Boolean(previous?.settledAt),
+            );
+            const decorated = decorateSingleRow(fresh);
+            if (inHydrated && hydratedLocalSessionsRef.current.has(changedId)) {
+              touchLruMapEntry(hydratedLocalSessionsRef.current, decorated.id, decorated, MAX_HYDRATED_SESSIONS_PER_SCOPE);
+            }
+            if (inOlderSettled && olderLocalSettledRef.current.has(changedId)) {
+              if (decorated.settledAt) olderLocalSettledRef.current.set(decorated.id, decorated);
+              else olderLocalSettledRef.current.delete(decorated.id);
+            }
+            patchSessionListCacheRow(hostPin, fresh);
+            setHostSessions((prev) => reconcileRowsById(prev, upsertSessionByStartedAt(prev, decorated)));
+            if (settledTransitionOnSubagent) {
+              markSessionListDirtyOrRefresh(80);
+            }
+          })
+          .catch((error) => {
+            captureError(error, {
+              level: "warning",
+              handled: true,
+              fingerprint: ["work", "revalidate-hydrated-local-session"],
+              extra: { sessionId: changedId },
+            });
+            markSessionListDirtyOrRefresh(80);
+          });
+        return;
+      }
       if (changedId && (inHydrated || inOlderSettled)) {
         if (event.reason === "deleted") {
           hydratedLocalSessionsRef.current.delete(changedId);
@@ -2957,7 +3079,7 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
           const requestedStateKey = projectStateKeyRef.current;
           const requestedAccount = accountReadStamp();
           const requestedGen = bumpSessionHydrationGen(changedId);
-          void Promise.resolve(window.ade.sessions.get(changedId, hostPin, { authoritative: true }))
+          void getSessionAuthoritativeCoalesced(changedId, hostPin)
             .then((fresh) => {
               if (
                 projectStateKeyRef.current !== requestedStateKey
@@ -2972,14 +3094,15 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
                 setHostSessions((prev) => prev.filter((session) => session.id !== changedId));
                 return;
               }
+              const decorated = decorateSingleRow(fresh);
               if (inHydrated && hydratedLocalSessionsRef.current.has(changedId)) {
-                touchLruMapEntry(hydratedLocalSessionsRef.current, fresh.id, fresh, MAX_HYDRATED_SESSIONS_PER_SCOPE);
+                touchLruMapEntry(hydratedLocalSessionsRef.current, decorated.id, decorated, MAX_HYDRATED_SESSIONS_PER_SCOPE);
               }
               if (inOlderSettled && olderLocalSettledRef.current.has(changedId)) {
-                if (fresh.settledAt) olderLocalSettledRef.current.set(fresh.id, fresh);
-                else olderLocalSettledRef.current.delete(fresh.id);
+                if (decorated.settledAt) olderLocalSettledRef.current.set(decorated.id, decorated);
+                else olderLocalSettledRef.current.delete(decorated.id);
               }
-              setHostSessions((prev) => upsertSessionByStartedAt(prev, fresh));
+              setHostSessions((prev) => reconcileRowsById(prev, upsertSessionByStartedAt(prev, decorated)));
             })
             .catch((error) => {
               captureError(error, {
@@ -2993,7 +3116,10 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
       }
       markSessionListDirtyOrRefresh(80);
     }, hostPin);
-    return unsubscribe;
+    return () => {
+      if (burstResetTimer != null) window.clearTimeout(burstResetTimer);
+      unsubscribe();
+    };
   }, [bumpSessionHydrationGen, listShown, markSessionListDirtyOrRefresh, tabCopyPinKey]);
 
   useEffect(() => {

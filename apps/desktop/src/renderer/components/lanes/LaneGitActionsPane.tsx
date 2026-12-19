@@ -358,9 +358,8 @@ function LaneGitActionsPaneOnMachine({
   const projectRoot = useAppStore((s) => s.project?.rootPath ?? null);
   // This tab's key for the "Creating…" row; the global store can name another tab by then.
   const tabScopeKey = useAppStore(selectActiveProjectStateKey);
-  // Cross-machine lane union, produced by `crossMachineLanes`. Feeds the push
-  // divergence guard below; the slice is reference-stable while unchanged.
-  const crossMachineLanesByMachineId = useAppStore((s) => s.crossMachineLanesByMachineId ?? EMPTY_CROSS_MACHINE_LANES);
+  // Read lazily at click time inside the push-divergence guard instead of
+  // subscribing LaneGitActionsPane to every cross-machine session tick.
   const refreshLanes = useAppStore((s) => s.refreshLanes);
   const selectLane = useAppStore((s) => s.selectLane);
   const pin = runtimePin;
@@ -1318,7 +1317,7 @@ function LaneGitActionsPaneOnMachine({
       ? otherMachineBranchStates
       : selectOtherMachineBranchStates({
           lanes,
-          crossMachineLanesByMachineId,
+          crossMachineLanesByMachineId: useAppStore.getState().crossMachineLanesByMachineId ?? EMPTY_CROSS_MACHINE_LANES,
           projectBinding,
         }, lane.id);
     if (others.length === 0) return null;
@@ -1337,7 +1336,6 @@ function LaneGitActionsPaneOnMachine({
     currentMachineHeadSha,
     currentMachineId,
     currentMachineName,
-    crossMachineLanesByMachineId,
     lane,
     lanes,
     otherMachineBranchStates,

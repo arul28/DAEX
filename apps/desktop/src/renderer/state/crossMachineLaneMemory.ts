@@ -390,7 +390,9 @@ export function sliceUnconfirmed(
  * When a slice's list was last read: its lane read, else any read of it. One
  * order everywhere, so a banner and a row note never show two ages.
  */
-export function sliceUpdatedAtMs(slice: Pick<CrossMachineMachineLanes, "lanesSyncedAtMs" | "lastSyncedAtMs"> | null | undefined): number | null {
+export function sliceUpdatedAtMs(
+  slice: (Pick<CrossMachineMachineLanes, "lanesSyncedAtMs"> & Partial<Pick<CrossMachineMachineLanes, "lastSyncedAtMs">>) | null | undefined,
+): number | null {
   return slice?.lanesSyncedAtMs ?? slice?.lastSyncedAtMs ?? null;
 }
 

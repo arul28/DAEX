@@ -19,6 +19,13 @@ export type RemoteRuntimeFanoutEntry = {
   readonly hasSubscribers: boolean;
   /** Delivers the payload if it belongs to this domain. Returns whether it matched. */
   dispatch: (payload: Record<string, unknown>) => boolean;
+  /**
+   * Optional O(1) dispatch hints. When omitted on a custom-extractor fanout,
+   * the dispatcher falls back to offering every payload (fail-open).
+   */
+  readonly matchTypes?: readonly string[];
+  readonly matchKinds?: readonly string[];
+  readonly matchPayloadKey?: string;
 };
 
 export type RemoteRuntimeFanout<T> = RemoteRuntimeFanoutEntry & {
@@ -50,29 +57,50 @@ export function createRemoteRuntimeFanout<T>(args: {
    * own.
    */
   extract?: (payload: Record<string, unknown>) => T | null;
+  /**
+   * Optional O(1) dispatch routing hints for custom extractors. Default
+   * extractors automatically register `matchTypes: [eventType]`.
+   */
+  matchTypes?: readonly string[];
+  matchKinds?: readonly string[];
+  matchPayloadKey?: string;
   /** Renderer caches this event invalidates. Runs once per matched event, before delivery. */
-  invalidate?: () => void;
+  invalidate?: (event: T) => void;
   /** Last word on delivery after extraction (the per-id pty_data subscription filter). */
   shouldDeliver?: (event: T) => boolean;
 }): RemoteRuntimeFanout<T> {
   const callbacks = new Set<(payload: T) => void>();
+  // Copy-on-write snapshot avoids allocating `[...callbacks]` on every hot event.
+  let snapshot: readonly ((payload: T) => void)[] = [];
+  const hasCustomExtract = typeof args.extract === "function";
   const extract = args.extract
     ?? ((payload: Record<string, unknown>): T | null => (
       payload.type === args.eventType && isRecord(payload.event)
         ? (payload.event as T)
         : null
     ));
+  const matchTypes = args.matchTypes ?? (hasCustomExtract ? undefined : [args.eventType]);
+  const matchKinds = args.matchKinds;
+  const matchPayloadKey = args.matchPayloadKey;
 
   return {
     eventType: args.eventType,
+    ...(matchTypes ? { matchTypes } : {}),
+    ...(matchKinds ? { matchKinds } : {}),
+    ...(matchPayloadKey ? { matchPayloadKey } : {}),
     get hasSubscribers() {
       return callbacks.size > 0;
     },
     subscribe(cb) {
-      callbacks.add(cb);
+      if (!callbacks.has(cb)) {
+        callbacks.add(cb);
+        snapshot = [...callbacks];
+      }
       args.onSubscribe?.();
       return () => {
-        callbacks.delete(cb);
+        if (callbacks.delete(cb)) {
+          snapshot = callbacks.size === 0 ? [] : [...callbacks];
+        }
       };
     },
     decode(payload) {
@@ -84,11 +112,12 @@ export function createRemoteRuntimeFanout<T>(args: {
       // Cache invalidation is the domain's, not the subscriber's: it has to
       // happen even when nothing is currently listening, or a later read of a
       // project-scoped cache serves state this event already superseded.
-      args.invalidate?.();
+      args.invalidate?.(event);
       if (args.shouldDeliver && !args.shouldDeliver(event)) return true;
-      for (const cb of [...callbacks]) {
+      const listeners = snapshot;
+      for (let i = 0; i < listeners.length; i += 1) {
         try {
-          cb(event);
+          listeners[i]!(event);
         } catch (error) {
           console.error(`preload remote ${args.label} listener failed`, error);
         }
@@ -102,19 +131,142 @@ export function createRemoteRuntimeFanout<T>(args: {
 export function hasRemoteRuntimeFanoutSubscribers(
   fanouts: readonly RemoteRuntimeFanoutEntry[],
 ): boolean {
-  return fanouts.some((fanout) => fanout.hasSubscribers);
+  for (let i = 0; i < fanouts.length; i += 1) {
+    if (fanouts[i]!.hasSubscribers) return true;
+  }
+  return false;
+}
+
+type CompiledFanoutIndex = {
+  byType: Map<string, RemoteRuntimeFanoutEntry[]>;
+  byKind: Map<string, RemoteRuntimeFanoutEntry[]>;
+  byPayloadKey: Array<{ key: string; entries: RemoteRuntimeFanoutEntry[] }>;
+  fallback: RemoteRuntimeFanoutEntry[];
+};
+
+function compileFanoutIndex(fanouts: readonly RemoteRuntimeFanoutEntry[]): CompiledFanoutIndex {
+  const byType = new Map<string, RemoteRuntimeFanoutEntry[]>();
+  const byKind = new Map<string, RemoteRuntimeFanoutEntry[]>();
+  const byPayloadKeyMap = new Map<string, RemoteRuntimeFanoutEntry[]>();
+  const fallback: RemoteRuntimeFanoutEntry[] = [];
+
+  for (let i = 0; i < fanouts.length; i += 1) {
+    const entry = fanouts[i]!;
+    let indexed = false;
+    if (entry.matchTypes && entry.matchTypes.length > 0) {
+      for (const typeName of entry.matchTypes) {
+        let bucket = byType.get(typeName);
+        if (!bucket) {
+          bucket = [];
+          byType.set(typeName, bucket);
+        }
+        bucket.push(entry);
+      }
+      indexed = true;
+    }
+    if (entry.matchKinds && entry.matchKinds.length > 0) {
+      for (const kindName of entry.matchKinds) {
+        let bucket = byKind.get(kindName);
+        if (!bucket) {
+          bucket = [];
+          byKind.set(kindName, bucket);
+        }
+        bucket.push(entry);
+      }
+      indexed = true;
+    }
+    if (entry.matchPayloadKey) {
+      let bucket = byPayloadKeyMap.get(entry.matchPayloadKey);
+      if (!bucket) {
+        bucket = [];
+        byPayloadKeyMap.set(entry.matchPayloadKey, bucket);
+      }
+      bucket.push(entry);
+      indexed = true;
+    }
+    if (!indexed) {
+      fallback.push(entry);
+    }
+  }
+
+  const byPayloadKey: Array<{ key: string; entries: RemoteRuntimeFanoutEntry[] }> = [];
+  for (const [key, entries] of byPayloadKeyMap) {
+    byPayloadKey.push({ key, entries });
+  }
+  return { byType, byKind, byPayloadKey, fallback };
+}
+
+function dispatchWithIndex(
+  index: CompiledFanoutIndex,
+  payload: Record<string, unknown>,
+): void {
+  const payloadType = payload.type;
+  if (typeof payloadType === "string") {
+    const typeEntries = index.byType.get(payloadType);
+    if (typeEntries) {
+      for (let i = 0; i < typeEntries.length; i += 1) {
+        typeEntries[i]!.dispatch(payload);
+      }
+    }
+  }
+  const payloadKind = payload.kind;
+  if (typeof payloadKind === "string") {
+    const kindEntries = index.byKind.get(payloadKind);
+    if (kindEntries) {
+      for (let i = 0; i < kindEntries.length; i += 1) {
+        kindEntries[i]!.dispatch(payload);
+      }
+    }
+  }
+  const byKey = index.byPayloadKey;
+  for (let i = 0; i < byKey.length; i += 1) {
+    const group = byKey[i]!;
+    if (payload[group.key] !== undefined) {
+      const entries = group.entries;
+      for (let j = 0; j < entries.length; j += 1) {
+        entries[j]!.dispatch(payload);
+      }
+    }
+  }
+  const fallback = index.fallback;
+  for (let i = 0; i < fallback.length; i += 1) {
+    fallback[i]!.dispatch(payload);
+  }
+}
+
+const compiledIndexCache = new WeakMap<readonly RemoteRuntimeFanoutEntry[], CompiledFanoutIndex>();
+
+function getCompiledIndex(fanouts: readonly RemoteRuntimeFanoutEntry[]): CompiledFanoutIndex {
+  let cached = compiledIndexCache.get(fanouts);
+  if (!cached) {
+    cached = compileFanoutIndex(fanouts);
+    compiledIndexCache.set(fanouts, cached);
+  }
+  return cached;
 }
 
 /**
- * Offers one runtime payload to every domain.
+ * Builds a pre-indexed O(1) dispatcher for a fixed fanout table.
+ * Still offers a payload to every matching domain (e.g., if a payload matches
+ * both a `type` bucket and a `matchPayloadKey` or fallback domain).
+ */
+export function createRemoteRuntimeFanoutDispatcher(
+  fanouts: readonly RemoteRuntimeFanoutEntry[],
+): (payload: Record<string, unknown>) => void {
+  const index = getCompiledIndex(fanouts);
+  return (payload) => dispatchWithIndex(index, payload);
+}
+
+/**
+ * Offers one runtime payload to every matching domain using a cached O(1) index.
  *
- * Every fanout is offered the payload rather than stopping at the first match:
- * the hand-written dispatcher did the same, and a payload that two domains both
- * recognise (a wrapper type plus a snapshot shape) must reach both.
+ * Every matching fanout is offered the payload rather than stopping at the first
+ * match: a payload that two domains both recognise (e.g. a wrapper type plus a
+ * snapshot shape) still reaches both.
  */
 export function dispatchRemoteRuntimeFanouts(
   fanouts: readonly RemoteRuntimeFanoutEntry[],
   payload: Record<string, unknown>,
 ): void {
-  for (const fanout of fanouts) fanout.dispatch(payload);
+  dispatchWithIndex(getCompiledIndex(fanouts), payload);
 }

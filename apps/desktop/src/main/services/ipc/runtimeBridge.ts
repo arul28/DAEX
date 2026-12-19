@@ -116,6 +116,11 @@ import {
   shouldSendPtyDataToWebContents,
   type RemotePtyDataFilter,
 } from "../pty/ptyDataSubscriptions";
+import { shouldSendChatEventToWebContents } from "./chatEventSubscriptions";
+import {
+  readChatEnvelopeSessionId,
+  shouldFlushChatEventImmediately,
+} from "../../../shared/chatEventFilter";
 
 function withRemotePtyDataFilter(
   sender: WebContents,
@@ -1294,6 +1299,10 @@ export function registerRuntimeBridge({
     if (appControlFrameLaneId !== undefined) {
       return shouldSendAppControlFrameToWebContents(sender, appControlFrameLaneId);
     }
+    const chatSessionId = readChatEnvelopeSessionId(event.payload);
+    if (chatSessionId !== null) {
+      return shouldSendChatEventToWebContents(sender, event.payload);
+    }
     if (event.category !== "pty") return true;
     if (event.payload.type !== "pty_data") return true;
     const ptyEvent = isObjectRecord(event.payload.event)
@@ -1348,6 +1357,60 @@ export function registerRuntimeBridge({
     });
   };
 
+  const RUNTIME_EVENT_BATCH_WINDOW_MS = 6;
+  const RUNTIME_EVENT_BATCH_MAX_SIZE = 64;
+  type PendingRuntimeEventBatch = {
+    sender: WebContents;
+    items: RemoteRuntimeEventNotificationPayload[];
+    timer: ReturnType<typeof setTimeout> | null;
+  };
+  const pendingRuntimeEventBatches = new Map<number, PendingRuntimeEventBatch>();
+  const batchCleanupRegistered = new Set<number>();
+
+  const clearPendingRuntimeEventBatch = (senderId: number): void => {
+    const entry = pendingRuntimeEventBatches.get(senderId);
+    if (!entry) return;
+    if (entry.timer) {
+      clearTimeout(entry.timer);
+      entry.timer = null;
+    }
+    pendingRuntimeEventBatches.delete(senderId);
+  };
+
+  const flushPendingRuntimeEventBatch = (senderId: number): void => {
+    const entry = pendingRuntimeEventBatches.get(senderId);
+    if (!entry) return;
+    if (entry.timer) {
+      clearTimeout(entry.timer);
+      entry.timer = null;
+    }
+    pendingRuntimeEventBatches.delete(senderId);
+    if (entry.items.length === 0 || entry.sender.isDestroyed()) return;
+    try {
+      if (entry.items.length === 1) {
+        entry.sender.send(IPC.runtimeEvent, entry.items[0]);
+      } else {
+        entry.sender.send(IPC.runtimeEventBatch, entry.items);
+      }
+    } catch {
+      // Renderer may have gone away between the destroyed check and send.
+    }
+  };
+
+  const isBatchableStreamingRuntimeEvent = (event: RemoteRuntimeBufferedEvent): boolean => {
+    const chatSessionId = readChatEnvelopeSessionId(event.payload);
+    if (chatSessionId !== null) {
+      // Flush immediately on user_message, first streamed text after a user_message,
+      // and all lifecycle/attention/error/done edges; only coalesce sustained streaming deltas.
+      if (forwardedUserMessages.has(chatSessionId)) return false;
+      return !shouldFlushChatEventImmediately(event.payload);
+    }
+    if (event.category === "pty" && event.payload.type === "pty_data") {
+      return true;
+    }
+    return false;
+  };
+
   const sendRuntimeEvent = (
     subscription: RuntimeEventWindowSubscription,
     event: RemoteRuntimeBufferedEvent,
@@ -1366,10 +1429,36 @@ export function registerRuntimeBridge({
       event,
       ...(eventEpoch ? { eventEpoch } : {}),
     };
-    try {
-      sender.send(IPC.runtimeEvent, payload);
-    } catch {
-      // Renderer may have gone away between the destroyed check and send.
+    const senderId = sender.id;
+    if (isBatchableStreamingRuntimeEvent(event)) {
+      let entry = pendingRuntimeEventBatches.get(senderId);
+      if (!entry) {
+        entry = { sender, items: [], timer: null };
+        pendingRuntimeEventBatches.set(senderId, entry);
+        if (!batchCleanupRegistered.has(senderId) && typeof sender.once === "function") {
+          batchCleanupRegistered.add(senderId);
+          sender.once("destroyed", () => {
+            batchCleanupRegistered.delete(senderId);
+            clearPendingRuntimeEventBatch(senderId);
+          });
+        }
+      }
+      entry.items.push(payload);
+      if (entry.items.length >= RUNTIME_EVENT_BATCH_MAX_SIZE) {
+        flushPendingRuntimeEventBatch(senderId);
+      } else if (!entry.timer) {
+        entry.timer = setTimeout(() => {
+          flushPendingRuntimeEventBatch(senderId);
+        }, RUNTIME_EVENT_BATCH_WINDOW_MS);
+      }
+    } else {
+      // Preserve strict FIFO ordering by flushing any buffered streaming deltas first.
+      flushPendingRuntimeEventBatch(senderId);
+      try {
+        sender.send(IPC.runtimeEvent, payload);
+      } catch {
+        // Renderer may have gone away between the destroyed check and send.
+      }
     }
     noteChatEventForward(event);
   };
@@ -1390,6 +1479,7 @@ export function registerRuntimeBridge({
   ): void => {
     if (Date.now() - subscribedAtMs < RUNTIME_EVENT_STREAM_ENDED_MIN_AGE_MS) return;
     if (sender.isDestroyed()) return;
+    flushPendingRuntimeEventBatch(sender.id);
     try {
       sender.send(IPC.runtimeEventStreamEnded, { bindingKey });
     } catch {

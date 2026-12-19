@@ -57,7 +57,7 @@ export function useLaneMachineChoice(open: boolean, options: { savedOs?: boolean
   const projectBinding = useAppStore((s) => s.projectBinding);
   const project = useAppStore((s) => s.project);
   const openProjectTabRoots = useAppStore((s) => s.openProjectTabRoots);
-  const unionMachines = useRootAppStore((s) => s.crossMachineLanesByMachineId);
+  const unionMachines = useRootAppStore((s) => s.crossMachineMetaByMachineId);
 
   const { snapshot: remoteSnapshot, loaded: snapshotLoaded } = useRemoteConnectionSnapshot(open);
   /** The machine the user picked; "" until they pick one. */

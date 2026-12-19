@@ -29,10 +29,12 @@ import {
   isStructurallyEqual,
   keepEmptyArray,
   keepEmptyRecord,
+  memoWithLatestHandlers,
   orKeepEmptyArray,
   orKeepEmptyRecord,
   reuseStructurallyEqualArray,
   sameKeyList,
+  sameMapContents,
   sameSetContents,
   useLatestCallback,
   useStableIdentity,
@@ -335,6 +337,7 @@ import {
   deleteCloudTranscriptDiskCache,
   fallbackSessionSummaryFromDiskCache,
   peekCloudTranscriptDiskCache,
+  scheduleCloudTranscriptDiskCacheStreamingWrite,
   subscribeCloudTranscriptDiskCache,
   touchCloudTranscriptDiskCache,
   writeCloudTranscriptDiskCache,
@@ -2498,13 +2501,16 @@ function syncCloudTranscriptDiskCacheForView(
   if (!isRemoteOrCloudChatSession(sessionId)) {
     return;
   }
-  const wrote = writeCloudTranscriptDiskCache(sessionId, {
+  const input = {
     events,
     turnActive,
     historyCursor,
     headTrimmed: historyCursor == null && headTrimmed,
     model: cachedModelFromSessionSummary(lastLockedSessionSummaryById.get(sessionId)),
-  });
+  };
+  const wrote = turnActive
+    ? scheduleCloudTranscriptDiskCacheStreamingWrite(sessionId, input)
+    : writeCloudTranscriptDiskCache(sessionId, input);
   if (!wrote) {
     deleteCloudTranscriptDiskCache(sessionId);
   }
@@ -5257,13 +5263,17 @@ function draftTextLeftAfterSend(current: string, submitted: string, edit?: Submi
  * whatever the host draws around the pane (the Work sidebar and session list)
  * keeps working. Opening another chat resets it.
  */
-export function AgentChatPane(props: React.ComponentProps<typeof AgentChatPaneContent>) {
+function AgentChatPaneUnmemoized(props: React.ComponentProps<typeof AgentChatPaneContent>) {
   return (
     <ChatPaneRenderBoundary sessionId={props.lockSessionId ?? props.initialSessionId ?? null}>
       <AgentChatPaneContent {...props} />
     </ChatPaneRenderBoundary>
   );
 }
+
+export const AgentChatPane = memoWithLatestHandlers(AgentChatPaneUnmemoized, {
+  keepIdentityFor: ["composerHandleRef"],
+});
 
 function AgentChatPaneContent({
   laneId,
@@ -5546,7 +5556,7 @@ function AgentChatPaneContent({
   // unchanged unpinned path.
   const projectInfoByRoot = useAppStore((s) => s.projectInfoByRoot);
   const laneCacheByProject = useAppStore((s) => s.laneCacheByProject);
-  const crossMachineLanesByMachineId = useRootAppStore((s) => s.crossMachineLanesByMachineId);
+  const crossMachineLanesByMachineId = useRootAppStore((s) => s.crossMachineLaneCatalogByMachineId);
   /**
    * The machines the union intends to read. `null` while it has not resolved
    * that set yet; once it has, a machine missing from it will never get a lane
@@ -6913,6 +6923,8 @@ function AgentChatPaneContent({
   const computerUseSnapshotInFlightRef = useRef<{ sessionId: string; pinKey: string | null; promise: Promise<void> } | null>(null);
   const lastComputerUseSnapshotRef = useRef<{ sessionId: string; pinKey: string | null; fetchedAt: number } | null>(null);
   const knownSessionIdsRef = useRef<Set<string>>(new Set());
+  const scopedChatStreamLeaseRef = useRef<{ signature: string; release: () => void } | null>(null);
+  const syncScopedChatStreamLeaseRef = useRef<() => void>(() => undefined);
   /**
    * Chats this pane launched while it was on screen. They stay in its known
    * set after their list row arrives (which clears the optimistic id) and
@@ -8106,12 +8118,12 @@ function AgentChatPaneContent({
    * "running" for as long as the parent transcript is kept — the SDK emits no
    * terminal event for it when the parent process exits.
    */
-  const knownChatStatusesById = useMemo(() => {
+  const knownChatStatusesById = useStableIdentity(useMemo(() => {
     const map = new Map<string, AgentChatSessionStatus>();
     for (const row of sessions) map.set(row.sessionId, row.status);
     for (const row of archivedSessions) map.set(row.sessionId, row.status);
     return map;
-  }, [sessions, archivedSessions]);
+  }, [sessions, archivedSessions]), sameMapContents);
   const selectedScheduledWorkSnapshots = useMemo(
     () => mergeManagedScheduledWorkSnapshots(selectedEvents, selectedSession?.scheduledWork),
     [selectedEvents, selectedSession?.scheduledWork],
@@ -12798,6 +12810,7 @@ function AgentChatPaneContent({
     const previous = new Set<string>([...knownRosterIdsRef.current, ...knownSessionIdsRef.current]);
     knownSessionIdsRef.current = next;
     knownRosterIdsRef.current = roster;
+    syncScopedChatStreamLeaseRef.current();
     if (lockedSingleSessionMode) {
       // A locked pane has no roster read to prune against, so it let go of
       // nothing: every chat it showed stayed resident. It keeps the chats it
@@ -13249,7 +13262,7 @@ function AgentChatPaneContent({
                   invalidateRecentChatHistoryEvents(retainedBinding.key, envelope.sessionId);
                 }
                 listener(envelope);
-              }, retainedBinding, { forcePinned: true }),
+              }, retainedBinding, { forcePinned: true, sessionIds: [selectedSessionId] }),
             )
           : () => undefined),
       });
@@ -13961,7 +13974,7 @@ function AgentChatPaneContent({
       : chatRuntimePin
         ? (listener) => subscribeWhenChatApiReady(
             () => agentChatApiRef.current ?? savedChatAwareAgentChatApi(window.ade?.agentChat),
-            (api) => api.onEvent(listener, chatRuntimePin),
+            (api) => api.onEvent(listener, chatRuntimePin, { mode: "lifecycle" }),
           )
         : null;
     if (!subscribe) return undefined;
@@ -14365,6 +14378,56 @@ function AgentChatPaneContent({
     });
     return unsubscribe;
   }, [isBoundScopePane, chatScope, applyCrossMachineHandoffRecord, cancelQueuedEventFlush, chatRuntimePin, clearPromptSuggestionForSession, isRemoteChat, isTileVisible, layoutVariant, loadHistory, lockSessionId, flushQueuedEvents, patchSessionSummary, projectRoot, scheduleQueuedEventFlush, scheduleSessionsRefresh, touchSession, setSelectedSessionId]);
+
+  useLayoutEffect(() => {
+    const releaseCurrentLease = () => {
+      const current = scopedChatStreamLeaseRef.current;
+      scopedChatStreamLeaseRef.current = null;
+      if (current) {
+        try {
+          current.release();
+        } catch {
+          // Best-effort cleanup of scoped stream lease.
+        }
+      }
+    };
+    if (!isTileVisible || chatScope || !chatRuntimePin) {
+      syncScopedChatStreamLeaseRef.current = () => undefined;
+      releaseCurrentLease();
+      return undefined;
+    }
+    const syncLease = () => {
+      const ids = new Set<string>();
+      for (const id of knownSessionIdsRef.current) ids.add(id);
+      for (const id of optimisticSessionIdsRef.current) ids.add(id);
+      if (pendingSelectedSessionIdRef.current) ids.add(pendingSelectedSessionIdRef.current);
+      if (selectedSessionIdRef.current) ids.add(selectedSessionIdRef.current);
+      const sorted = [...ids].sort();
+      const signature = `${chatRuntimePin.key}\u0000${sorted.join("\u0000")}`;
+      if (scopedChatStreamLeaseRef.current?.signature === signature) return;
+      const previous = scopedChatStreamLeaseRef.current;
+      const nextRelease = subscribeWhenChatApiReady(
+        () => agentChatApiRef.current ?? savedChatAwareAgentChatApi(window.ade?.agentChat),
+        (api) => api.onEvent(() => undefined, chatRuntimePin, { sessionIds: sorted }),
+      );
+      scopedChatStreamLeaseRef.current = { signature, release: nextRelease };
+      if (previous) {
+        try {
+          previous.release();
+        } catch {
+          // Best-effort release of superseded scoped lease.
+        }
+      }
+    };
+    syncScopedChatStreamLeaseRef.current = syncLease;
+    syncLease();
+    return () => {
+      if (syncScopedChatStreamLeaseRef.current === syncLease) {
+        syncScopedChatStreamLeaseRef.current = () => undefined;
+      }
+      releaseCurrentLease();
+    };
+  }, [chatRuntimePin, chatScope, isTileVisible, selectedSessionId]);
 
   useEffect(() => {
     const eventPin = chatRuntimePinRef.current;
@@ -16384,6 +16447,7 @@ function AgentChatPaneContent({
     loadedHistoryRef.current.delete(created.id);
     optimisticSessionIdsRef.current.add(created.id);
     knownSessionIdsRef.current.add(created.id);
+    syncScopedChatStreamLeaseRef.current();
     if (isTileVisibleRef.current) launchedSessionIdsRef.current.add(created.id);
     touchSession(created.id);
     return created;
@@ -17331,6 +17395,7 @@ function AgentChatPaneContent({
     loadedHistoryRef.current.delete(sessionId);
     optimisticSessionIdsRef.current.add(sessionId);
     knownSessionIdsRef.current.add(sessionId);
+    syncScopedChatStreamLeaseRef.current();
     launchedSessionIdsRef.current.add(sessionId);
     sendTiming?.attach(sessionId);
     sendTiming?.mark("createCalled");
@@ -18445,6 +18510,7 @@ function AgentChatPaneContent({
     loadedHistoryRef.current.delete(sessionId);
     optimisticSessionIdsRef.current.add(sessionId);
     knownSessionIdsRef.current.add(sessionId);
+    syncScopedChatStreamLeaseRef.current();
     touchSession(sessionId);
     if (opensChat) {
       pendingSelectedSessionIdRef.current = sessionId;

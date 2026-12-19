@@ -18,6 +18,7 @@ import type {
   ExternalSessionSummary,
 } from "./importSessions/contract";
 import { laneDisplayName } from "../../../shared/laneDisplayName";
+import { memoWithLatestHandlers } from "../../lib/stableIdentity";
 
 type WorkStartSurfaceProps = {
   draftKind: WorkDraftKind;
@@ -58,7 +59,7 @@ type WorkStartSurfaceProps = {
   isTileVisible?: boolean;
 };
 
-export function WorkStartSurface({
+function WorkStartSurfaceUnmemoized({
   draftKind,
   draftLaneId = null,
   draftMachineId = null,
@@ -98,7 +99,7 @@ export function WorkStartSurface({
   const runMachineId = draftMachineId ?? startOnMachineId;
   const foreignMachineId = runMachineId && runMachineId !== boundMachineId ? runMachineId : null;
   const foreignMachineLanes = useRootAppStore(
-    (state) => (foreignMachineId ? state.crossMachineLanesByMachineId[foreignMachineId]?.lanes ?? null : null),
+    (state) => (foreignMachineId ? state.crossMachineLaneCatalogByMachineId[foreignMachineId]?.lanes ?? null : null),
   );
   const laneForRunMachine = useCallback((laneId: string) => {
     if (!foreignMachineId) {
@@ -261,3 +262,7 @@ export function WorkStartSurface({
     </div>
   );
 }
+
+export const WorkStartSurface = memoWithLatestHandlers(WorkStartSurfaceUnmemoized, {
+  keepIdentityFor: ["composerHandleRef"],
+});

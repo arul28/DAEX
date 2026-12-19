@@ -37,6 +37,7 @@ import {
   activityFooterLine,
   activityTriggerLabel,
   summarizeActivity,
+  summarizeActivityHeaderMeta,
   type ActivityOfflineMachine,
 } from "./activityPriority";
 import { refreshActivitySnapshot } from "./useActivitySync";
@@ -130,6 +131,280 @@ function ActivityOfflineDisclosure({
   );
 }
 
+function HeaderActivitySheet({
+  itemsById,
+  availability,
+  signedOut,
+  signedOutEmpty,
+  degraded,
+  now,
+  onClose,
+  onOpenPane,
+}: {
+  itemsById: Readonly<Record<string, AttentionItem>>;
+  availability: ReturnType<typeof activityStore.getState>["availability"];
+  signedOut: boolean;
+  signedOutEmpty: boolean;
+  degraded: boolean;
+  now: number;
+  onClose: () => void;
+  onOpenPane: () => void;
+}) {
+  const syncStatus = useActivityStore((state) => state.syncStatus);
+  const syncError = useActivityStore((state) => state.syncError);
+  const generatedAt = useActivityStore((state) => state.generatedAt);
+  const hideDetails = useActivityStore(selectActivityHideDetails);
+
+  const [navigationError, setNavigationError] = useState<string | null>(null);
+  const panelRef = useRef<HTMLDivElement | null>(null);
+
+  const summary = useMemo(() => summarizeActivity(itemsById, now), [itemsById, now]);
+  const items = useMemo(() => Object.values(itemsById), [itemsById]);
+
+  useEffect(() => {
+    setNavigationError(null);
+    void refreshActivitySnapshot();
+  }, []);
+
+  useEffect(() => {
+    activityStore.getState().setHeaderSurfaceVisible(true);
+    return () => {
+      activityStore.getState().setHeaderSurfaceVisible(false);
+    };
+  }, []);
+
+  // An embedded BrowserView paints above the DOM, so tell it to step aside for
+  // as long as this popover is up.
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    window.dispatchEvent(new Event(ADE_BROWSER_VIEW_OCCLUSION_START_EVENT));
+    return () => {
+      window.dispatchEvent(new Event(ADE_BROWSER_VIEW_OCCLUSION_END_EVENT));
+    };
+  }, []);
+
+  const openItem = useCallback(async (item: AttentionItem) => {
+    setNavigationError(null);
+    try {
+      const bridge = typeof window !== "undefined" ? window.ade?.attention : null;
+      if (bridge?.openItem) await bridge.openItem(item);
+      else openAdeDeeplink(attentionDestinationDeepLink(item.destination, item));
+    } catch (error) {
+      setNavigationError(navigationErrorMessage(error));
+      return;
+    }
+    // Only a destination that actually resolved earns the item leaving unseen.
+    await acknowledgeActivityItem(item.id, "seen").catch(() => {});
+    onClose();
+  }, [onClose]);
+
+  const dismissItem = useCallback((item: AttentionItem) => {
+    setNavigationError(null);
+    void acknowledgeActivityItem(item.id, "dismiss").catch((error: unknown) => {
+      setNavigationError(
+        error instanceof Error && error.message.trim()
+          ? error.message.trim()
+          : `${BRAND.NAME} couldn’t dismiss that item.`,
+      );
+    });
+  }, []);
+
+  const clearInbox = useCallback((rows: readonly AttentionItem[]) => {
+    if (rows.length === 0) return;
+    setNavigationError(null);
+    void acknowledgeActivityItems(rows.map((item) => item.id), "dismiss")
+      .then((outcome) => {
+        const missed = outcome.stale.length + outcome.unreached.length;
+        if (missed > 0) {
+          setNavigationError(
+            `${missed} of ${rows.length} notifications didn’t clear. Open all to see them.`,
+          );
+        }
+      })
+      .catch(() => {
+        setNavigationError(`${BRAND.NAME} couldn’t clear the inbox. Refresh Activity, then try again.`);
+      });
+  }, []);
+
+  const onPanelKeyDown = useCallback(
+    (event: React.KeyboardEvent<HTMLDivElement>) => {
+      // The settings popover is a dialog of its own inside this one. While
+      // focus is in it, its keys are its business — otherwise Escape would
+      // close both at once and an arrow key would yank focus out to a row.
+      if ((event.target as HTMLElement | null)?.closest?.(".activity-settings-popover")) {
+        event.stopPropagation();
+        return;
+      }
+      const delta = event.key === "ArrowDown" ? 1 : event.key === "ArrowUp" ? -1 : 0;
+      const rows = Array.from(
+        event.currentTarget.querySelectorAll<HTMLButtonElement>("[data-activity-row]"),
+      );
+      if (delta !== 0 && rows.length > 0) {
+        event.preventDefault();
+        const current = rows.indexOf(document.activeElement as HTMLButtonElement);
+        const next = current < 0
+          ? (delta > 0 ? 0 : rows.length - 1)
+          : (current + delta + rows.length) % rows.length;
+        rows[next]?.focus();
+        return;
+      }
+      if ((event.key === "Home" || event.key === "End") && rows.length > 0) {
+        event.preventDefault();
+        (event.key === "Home" ? rows[0] : rows[rows.length - 1])?.focus();
+        return;
+      }
+    },
+    [],
+  );
+
+  const freshness = degraded && availability
+    ? {
+        tone: "error" as const,
+        label: availability.title,
+        retry: availability.recovery === "retry",
+      }
+    : syncStatus === "error"
+      ? { tone: "error" as const, label: "Sync failed", retry: true }
+      : syncStatus === "syncing"
+        ? { tone: "syncing" as const, label: "Syncing", retry: false }
+        : generatedAt
+          ? { tone: "ready" as const, label: `Synced ${relativeWhen(generatedAt)}`, retry: false }
+          : null;
+
+  const footerLine = activityFooterLine(summary);
+
+  return (
+    <HeaderSheet
+      open
+      panelRef={panelRef}
+      title="Activity"
+      bare
+      width="w-[min(440px,calc(100vw_/_var(--ade-web-zoom-factor,1)_-_24px))]"
+      panelStyle={{
+        right: 12,
+        top: 40,
+        width: "min(440px, calc(100vw - 24px))",
+        maxHeight: "min(600px, calc(100vh - 72px))",
+        WebkitAppRegion: "no-drag",
+      } as React.CSSProperties}
+      surfaceClassName="activity-hdr-panel"
+      onClose={onClose}
+      onKeyDown={onPanelKeyDown}
+    >
+      <header className="activity-hdr-panel-head">
+        {/* No sub-caption. The line that used to sit here only ever
+            restated the surface's own name ("Account Activity is
+            live"), and a header that describes itself is a header
+            that has nothing to say. */}
+        <h2 id="activity-hdr-title">Activity</h2>
+        {freshness ? (
+          freshness.tone === "error" && freshness.retry ? (
+            <button
+              type="button"
+              className="activity-hdr-freshness is-error"
+              onClick={() => void refreshActivitySnapshot()}
+              title={availability?.message ?? syncError ?? "Retry Activity sync"}
+            >
+              <WifiSlash size={11} />
+              {freshness.label} · Retry
+            </button>
+          ) : (
+            <span className="activity-hdr-freshness">
+              {freshness.tone === "syncing" ? (
+                <ArrowClockwise size={11} className="activity-hdr-spin" />
+              ) : (
+                <WifiHigh size={11} />
+              )}
+              {freshness.label}
+            </span>
+          )
+        ) : null}
+        <React.Suspense fallback={null}>
+          <ActivitySettingsPopover />
+        </React.Suspense>
+        <button
+          type="button"
+          className="activity-hdr-icon-button"
+          onClick={onClose}
+          title="Close"
+          aria-label="Close Activity"
+        >
+          <X size={13} />
+        </button>
+      </header>
+
+      {navigationError ? (
+        <Banner
+          model={{ id: "activity-header-navigation-error", tone: "error", title: navigationError }}
+          layout="inline"
+          style={{ margin: "8px 12px" }}
+        />
+      ) : null}
+
+      {degraded && availability ? (
+        <Banner
+          model={{ id: "activity-header-degraded", tone: "warning", title: availability.message }}
+          layout="inline"
+          style={{ margin: "0 12px 8px" }}
+        />
+      ) : null}
+
+      {signedOut && !signedOutEmpty ? (
+        <Banner
+          model={{
+            id: "activity-header-signed-out",
+            tone: "neutral",
+            title: availability?.message
+              ?? `Showing work from this machine. Sign in to combine every ${BRAND.NAME} machine.`,
+          }}
+          layout="inline"
+          style={{ margin: "0 12px 8px" }}
+        />
+      ) : null}
+
+      {summary.staleMachineCount > 0 && summary.offlineMachines.length > 0 ? (
+        <ActivityOfflineDisclosure
+          machines={summary.offlineMachines}
+          itemCount={summary.staleMachineCount}
+        />
+      ) : null}
+
+      {signedOutEmpty ? (
+        <div className="activity-hdr-empty">
+          <BellSimpleSlash size={22} weight="duotone" />
+          <strong>Signed out</strong>
+          <p>
+            Sign in to {BRAND.NAME} to follow agents and pull requests across every
+            machine on your account.
+          </p>
+        </div>
+      ) : (
+        <React.Suspense fallback={null}>
+          <ActivityPanel
+            size="compact"
+            items={items}
+            now={now}
+            hideDetails={hideDetails}
+            loading={items.length === 0 && !generatedAt && syncStatus !== "error"}
+            onOpenItem={(item) => void openItem(item)}
+            onDismissItem={dismissItem}
+            onClearInbox={clearInbox}
+            onOpenPane={onOpenPane}
+          />
+        </React.Suspense>
+      )}
+
+      <footer className="activity-hdr-panel-foot">
+        <span>{footerLine}</span>
+        <button type="button" className="activity-hdr-open-all" onClick={onOpenPane} disabled={items.length === 0} title={items.length === 0 ? "Nothing to open yet" : undefined}>
+          Open all
+          <ArrowRight size={12} weight="bold" />
+        </button>
+      </footer>
+    </HeaderSheet>
+  );
+}
+
 /**
  * Account-wide Activity in the global header: the compact size of the Activity
  * panel, one glance away from every tab and every project. The same panel,
@@ -143,22 +418,18 @@ export function HeaderActivityControl({
   onOpenPane: () => void;
 }) {
   const itemsById = useActivityStore((state) => state.itemsById);
-  const syncStatus = useActivityStore((state) => state.syncStatus);
-  const syncError = useActivityStore((state) => state.syncError);
-  const generatedAt = useActivityStore((state) => state.generatedAt);
   const availability = useActivityStore((state) => state.availability);
-  const hideDetails = useActivityStore(selectActivityHideDetails);
   const { status: accountStatus, loading: accountLoading } = useAccountStatus();
   const signedIn = accountStatus.signedIn;
 
   const [open, setOpen] = useState(false);
   const [now, setNow] = useState(() => Date.now());
-  const [navigationError, setNavigationError] = useState<string | null>(null);
   const triggerRef = useRef<HTMLButtonElement | null>(null);
-  const panelRef = useRef<HTMLDivElement | null>(null);
 
-  const summary = useMemo(() => summarizeActivity(itemsById, now), [itemsById, now]);
-  const items = useMemo(() => Object.values(itemsById), [itemsById]);
+  const headerMeta = useMemo(
+    () => summarizeActivityHeaderMeta(itemsById, now),
+    [itemsById, now],
+  );
 
   const close = useCallback(() => {
     setOpen(false);
@@ -196,107 +467,10 @@ export function HeaderActivityControl({
     return () => window.clearInterval(timer);
   }, [open]);
 
-  useEffect(() => {
-    if (!open) return;
-    setNavigationError(null);
-    void refreshActivitySnapshot();
-  }, [open]);
-
-  useEffect(() => {
-    activityStore.getState().setHeaderSurfaceVisible(open);
-    return () => {
-      activityStore.getState().setHeaderSurfaceVisible(false);
-    };
-  }, [open]);
-
-  // An embedded BrowserView paints above the DOM, so tell it to step aside for
-  // as long as this popover is up.
-  useEffect(() => {
-    if (!open || typeof window === "undefined") return;
-    window.dispatchEvent(new Event(ADE_BROWSER_VIEW_OCCLUSION_START_EVENT));
-    return () => {
-      window.dispatchEvent(new Event(ADE_BROWSER_VIEW_OCCLUSION_END_EVENT));
-    };
-  }, [open]);
-
-  const openItem = useCallback(async (item: AttentionItem) => {
-    setNavigationError(null);
-    try {
-      const bridge = typeof window !== "undefined" ? window.ade?.attention : null;
-      if (bridge?.openItem) await bridge.openItem(item);
-      else openAdeDeeplink(attentionDestinationDeepLink(item.destination, item));
-    } catch (error) {
-      setNavigationError(navigationErrorMessage(error));
-      return;
-    }
-    // Only a destination that actually resolved earns the item leaving unseen.
-    await acknowledgeActivityItem(item.id, "seen").catch(() => {});
-    setOpen(false);
-  }, []);
-
-  const dismissItem = useCallback((item: AttentionItem) => {
-    setNavigationError(null);
-    void acknowledgeActivityItem(item.id, "dismiss").catch((error: unknown) => {
-      setNavigationError(
-        error instanceof Error && error.message.trim()
-          ? error.message.trim()
-          : `${BRAND.NAME} couldn’t dismiss that item.`,
-      );
-    });
-  }, []);
-
-  const clearInbox = useCallback((rows: readonly AttentionItem[]) => {
-    if (rows.length === 0) return;
-    setNavigationError(null);
-    void acknowledgeActivityItems(rows.map((item) => item.id), "dismiss")
-      .then((outcome) => {
-        const missed = outcome.stale.length + outcome.unreached.length;
-        if (missed > 0) {
-          setNavigationError(
-            `${missed} of ${rows.length} notifications didn’t clear. Open all to see them.`,
-          );
-        }
-      })
-      .catch(() => {
-        setNavigationError(`${BRAND.NAME} couldn’t clear the inbox. Refresh Activity, then try again.`);
-      });
-  }, []);
-
   const openPane = useCallback(() => {
     setOpen(false);
     onOpenPane();
   }, [onOpenPane]);
-
-  const onPanelKeyDown = useCallback(
-    (event: React.KeyboardEvent<HTMLDivElement>) => {
-      // The settings popover is a dialog of its own inside this one. While
-      // focus is in it, its keys are its business — otherwise Escape would
-      // close both at once and an arrow key would yank focus out to a row.
-      if ((event.target as HTMLElement | null)?.closest?.(".activity-settings-popover")) {
-        event.stopPropagation();
-        return;
-      }
-      const delta = event.key === "ArrowDown" ? 1 : event.key === "ArrowUp" ? -1 : 0;
-      const rows = Array.from(
-        event.currentTarget.querySelectorAll<HTMLButtonElement>("[data-activity-row]"),
-      );
-      if (delta !== 0 && rows.length > 0) {
-        event.preventDefault();
-        const current = rows.indexOf(document.activeElement as HTMLButtonElement);
-        const next = current < 0
-          ? (delta > 0 ? 0 : rows.length - 1)
-          : (current + delta + rows.length) % rows.length;
-        rows[next]?.focus();
-        return;
-      }
-      if ((event.key === "Home" || event.key === "End") && rows.length > 0) {
-        event.preventDefault();
-        (event.key === "Home" ? rows[0] : rows[rows.length - 1])?.focus();
-        return;
-      }
-    },
-    [],
-  );
 
   // A signed-out window has no account stream, so it must not keep advertising
   // counts left over from whoever was signed in a moment ago.
@@ -305,17 +479,17 @@ export function HeaderActivityControl({
   const degraded = availability != null
     && availability.state !== "ready"
     && availability.state !== "signed_out";
-  const signedOutEmpty = signedOut && summary.trackedCount === 0;
-  const badgeCount = summary.needsYouCount;
-  const hasLiveOnly = badgeCount === 0 && summary.workingCount > 0;
-  const baseLabel = activityTriggerLabel(summary).replace(/^Activity · /, "");
+  const signedOutEmpty = signedOut && headerMeta.trackedCount === 0;
+  const badgeCount = headerMeta.needsYouCount;
+  const hasLiveOnly = badgeCount === 0 && headerMeta.workingCount > 0;
+  const baseLabel = activityTriggerLabel(headerMeta).replace(/^Activity · /, "");
   const triggerLabel = signedOut
     ? signedOutEmpty
       ? "Activity · sign in to sync across machines"
       : `Activity · this machine only · ${baseLabel} · sign in to sync`
     : degraded
       ? `Activity · ${availability.title} · ${baseLabel}`
-      : activityTriggerLabel(summary);
+      : activityTriggerLabel(headerMeta);
   const state = signedOutEmpty
     ? "signed-out"
     : degraded
@@ -326,22 +500,6 @@ export function HeaderActivityControl({
           ? "live"
           : "clear";
 
-  const freshness = degraded
-    ? {
-        tone: "error" as const,
-        label: availability.title,
-        retry: availability.recovery === "retry",
-      }
-    : syncStatus === "error"
-      ? { tone: "error" as const, label: "Sync failed", retry: true }
-      : syncStatus === "syncing"
-        ? { tone: "syncing" as const, label: "Syncing", retry: false }
-        : generatedAt
-          ? { tone: "ready" as const, label: `Synced ${relativeWhen(generatedAt)}`, retry: false }
-          : null;
-
-  const footerLine = activityFooterLine(summary);
-
   return (
     <>
       <button
@@ -349,7 +507,7 @@ export function HeaderActivityControl({
         type="button"
         className={cn(
           "ade-shell-control activity-hdr-trigger inline-flex shrink-0 items-center gap-1.5 rounded-md px-1.5 py-1",
-          `activity-tone-${summary.tone}`,
+          `activity-tone-${headerMeta.tone}`,
         )}
         data-variant="ghost"
         data-state={state}
@@ -386,136 +544,18 @@ export function HeaderActivityControl({
         ) : null}
       </button>
 
-      <HeaderSheet
-        open={open}
-        panelRef={panelRef}
-        title="Activity"
-        bare
-        width="w-[min(440px,calc(100vw_/_var(--ade-web-zoom-factor,1)_-_24px))]"
-        panelStyle={{
-          right: 12,
-          top: 40,
-          width: "min(440px, calc(100vw - 24px))",
-          maxHeight: "min(600px, calc(100vh - 72px))",
-          WebkitAppRegion: "no-drag",
-        } as React.CSSProperties}
-        surfaceClassName="activity-hdr-panel"
-        onClose={close}
-        onKeyDown={onPanelKeyDown}
-      >
-        <header className="activity-hdr-panel-head">
-          {/* No sub-caption. The line that used to sit here only ever
-              restated the surface's own name ("Account Activity is
-              live"), and a header that describes itself is a header
-              that has nothing to say. */}
-          <h2 id="activity-hdr-title">Activity</h2>
-          {freshness ? (
-            freshness.tone === "error" && freshness.retry ? (
-              <button
-                type="button"
-                className="activity-hdr-freshness is-error"
-                onClick={() => void refreshActivitySnapshot()}
-                title={availability?.message ?? syncError ?? "Retry Activity sync"}
-              >
-                <WifiSlash size={11} />
-                {freshness.label} · Retry
-              </button>
-            ) : (
-              <span className="activity-hdr-freshness">
-                {freshness.tone === "syncing" ? (
-                  <ArrowClockwise size={11} className="activity-hdr-spin" />
-                ) : (
-                  <WifiHigh size={11} />
-                )}
-                {freshness.label}
-              </span>
-            )
-          ) : null}
-          {open ? (
-            <React.Suspense fallback={null}>
-              <ActivitySettingsPopover />
-            </React.Suspense>
-          ) : null}
-          <button
-            type="button"
-            className="activity-hdr-icon-button"
-            onClick={close}
-            title="Close"
-            aria-label="Close Activity"
-          >
-            <X size={13} />
-          </button>
-        </header>
-
-        {navigationError ? (
-          <Banner
-            model={{ id: "activity-header-navigation-error", tone: "error", title: navigationError }}
-            layout="inline"
-            style={{ margin: "8px 12px" }}
-          />
-        ) : null}
-
-        {degraded ? (
-          <Banner
-            model={{ id: "activity-header-degraded", tone: "warning", title: availability.message }}
-            layout="inline"
-            style={{ margin: "0 12px 8px" }}
-          />
-        ) : null}
-
-        {signedOut && !signedOutEmpty ? (
-          <Banner
-            model={{
-              id: "activity-header-signed-out",
-              tone: "neutral",
-              title: availability?.message
-                ?? `Showing work from this machine. Sign in to combine every ${BRAND.NAME} machine.`,
-            }}
-            layout="inline"
-            style={{ margin: "0 12px 8px" }}
-          />
-        ) : null}
-
-        {summary.staleMachineCount > 0 && summary.offlineMachines.length > 0 ? (
-          <ActivityOfflineDisclosure
-            machines={summary.offlineMachines}
-            itemCount={summary.staleMachineCount}
-          />
-        ) : null}
-
-        {signedOutEmpty ? (
-          <div className="activity-hdr-empty">
-            <BellSimpleSlash size={22} weight="duotone" />
-            <strong>Signed out</strong>
-            <p>
-              Sign in to {BRAND.NAME} to follow agents and pull requests across every
-              machine on your account.
-            </p>
-          </div>
-        ) : open ? (
-          <React.Suspense fallback={null}>
-            <ActivityPanel
-              size="compact"
-              items={items}
-              now={now}
-              hideDetails={hideDetails}
-              loading={items.length === 0 && !generatedAt && syncStatus !== "error"}
-              onOpenItem={(item) => void openItem(item)}
-              onDismissItem={dismissItem}
-              onClearInbox={clearInbox}
-              onOpenPane={openPane}
-            />
-          </React.Suspense>
-        ) : null}
-
-        <footer className="activity-hdr-panel-foot">
-          <span>{footerLine}</span>
-          <button type="button" className="activity-hdr-open-all" onClick={openPane} disabled={items.length === 0} title={items.length === 0 ? "Nothing to open yet" : undefined}>
-            Open all
-            <ArrowRight size={12} weight="bold" />
-          </button>
-        </footer>
-      </HeaderSheet>
+      {open ? (
+        <HeaderActivitySheet
+          itemsById={itemsById}
+          availability={availability}
+          signedOut={signedOut}
+          signedOutEmpty={signedOutEmpty}
+          degraded={degraded}
+          now={now}
+          onClose={close}
+          onOpenPane={openPane}
+        />
+      ) : null}
     </>
   );
 }

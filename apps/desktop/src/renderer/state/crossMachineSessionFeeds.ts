@@ -392,7 +392,7 @@ export function createSessionFeeds(deps: SessionFeedDeps): SessionFeeds {
           if (!shouldRefreshSessionListForChatEvent(envelope)) return;
           noteFeedEvent(slotId);
           requestSlotRead(slotId);
-        }, binding, { forcePinned: true }));
+        }, binding, { forcePinned: true, mode: "lifecycle" }));
       }
       if (isAdeAvailable(subscribeSessions)) {
         disposers.push(subscribeSessions((event) => {
