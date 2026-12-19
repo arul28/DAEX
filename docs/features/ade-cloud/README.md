@@ -1348,7 +1348,10 @@ the only caller of `inference.trygravity.ai`.
   `launch:<launchId>`, that the first unreported chat of the account takes
   over once within 10 minutes; an automation's or agent's launch leaves
   none), the viewer's
-  country (`GRAVITY_INFERENCE_COUNTRIES`, default `US,CA`), the hashed email
+  country (`GRAVITY_INFERENCE_COUNTRIES`, default `US,CA`; or any other
+  `GRAVITY_COUNTRIES` ad country — `GB,AU` — while DAEX's own-key fallback is
+  on and consent is to terms version 2+, routing directly to OpenRouter and
+  never calling Gravity Inference), the hashed email
   (an iPhone viewer without tracking allowed has none), then 50 a minute per
   account, 550 a minute for every account together (both answered 429
   `free_models_limit` with `retry-after`, the seconds to the next minute, which
@@ -3005,7 +3008,7 @@ migration `0106_cloud_repo_snapshots.sql`):
   least `max(LAUNCH_BOOT_MIN_BUILD, snapshot_min_template_build)` — operators raise
   the `cloud_settings` key `snapshot_min_template_build` on a breaking VM/entrypoint
   change to retire older snapshots without a Worker deploy — and within the
-  channel's freshness ceiling of the active template (10 builds on Stable, 50 on
+  channel's freshness ceiling of the active template (30 builds on Stable, 50 on
   Beta, which ships many builds a day). Snapshot-born computers store
   `base_template_version` (`ade@N`) in `cloud_computers.template_version` so idle
   auto-update and rollback continue working cleanly without adding columns to

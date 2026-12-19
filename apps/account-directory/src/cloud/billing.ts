@@ -421,6 +421,7 @@ export async function createFreeUnlockUrl(env: CloudEnv, userId: string, back: B
       // Stripe 2026-09-30.endive replaced `payment_method_types` with `allowed_payment_method_types`.
       "allowed_payment_method_types[0]": "card",
       "payment_method_options[card][request_three_d_secure]": "any",
+      "custom_text[submit][message]": "$0.00 — you won't be charged. This is a one-time check to unlock free DAEX Cloud hours.",
       success_url: back("card"),
       cancel_url: back("card_cancelled"),
     });

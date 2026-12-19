@@ -67,7 +67,7 @@ export const SNAPSHOT_STALE_MS = SNAPSHOT_STALE_DAYS * 24 * 60 * 60_000;
  * per channel. This is a freshness ceiling, not the compatibility gate: Beta ships many builds
  * a day, so it gets more room. A breaking VM image change raises `snapshot_min_template_build`.
  */
-const SNAPSHOT_MAX_TEMPLATE_DRIFT: Readonly<Record<CloudUpdateChannel, number>> = { stable: 10, beta: 50 };
+const SNAPSHOT_MAX_TEMPLATE_DRIFT: Readonly<Record<CloudUpdateChannel, number>> = { stable: 30, beta: 50 };
 /** Minimum interval between background refreshes of the same ready snapshot. */
 export const SNAPSHOT_REFRESH_MIN_INTERVAL_MS = 60 * 60_000;
 
