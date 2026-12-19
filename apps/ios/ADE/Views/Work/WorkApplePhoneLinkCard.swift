@@ -35,16 +35,27 @@ struct WorkApplePhoneLink: Hashable {
   /// Clean host + path for display ("appdrop.app/d/abc123"), without scheme or trailing slash.
   var displayLink: String? {
     guard let raw = installURL?.absoluteString else { return nil }
-    let withoutScheme = raw.replacingOccurrences(of: #"^https?://"#, with: "", options: [.regularExpression, .caseInsensitive])
-    let trimmed = withoutScheme.hasSuffix("/") ? String(withoutScheme.dropLast()) : withoutScheme
-    return trimmed.isEmpty ? nil : trimmed
+    var cleaned = raw.replacingOccurrences(of: #"^https?://"#, with: "", options: [.regularExpression, .caseInsensitive])
+    while cleaned.hasSuffix("/") { cleaned.removeLast() }
+    return cleaned.isEmpty ? nil : cleaned
   }
 
   /// Human-readable version label ("v1.2"), or nil when absent.
   var displayVersion: String? {
-    guard let raw = version?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else { return nil }
+    guard let raw = version else { return nil }
     if let first = raw.first, first.isASCII && first.isNumber { return "v\(raw)" }
     return raw
+  }
+
+  private static func sanitizeVersion(_ raw: String?) -> String? {
+    guard let raw else { return nil }
+    let cleaned = String(raw.unicodeScalars.map { CharacterSet.controlCharacters.contains($0) ? " " : Character($0) })
+      .split(whereSeparator: \.isWhitespace)
+      .joined(separator: " ")
+    guard !cleaned.isEmpty,
+          cleaned.range(of: #"\$\([^)]+\)|\$\{[^}]+\}"#, options: .regularExpression) == nil
+    else { return nil }
+    return cleaned.count > 24 ? String(cleaned.prefix(24)).trimmingCharacters(in: .whitespaces) : cleaned
   }
 
   init?(kind: String?, url: String?, laneId: String?, expiresAt: String?, machineDeviceId: String? = nil, version: String? = nil) {
@@ -68,8 +79,7 @@ struct WorkApplePhoneLink: Hashable {
     self.expiresAt = expiresAt.flatMap(Self.date)
     let device = machineDeviceId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
     self.machineKey = device.isEmpty ? nil : HiddenMachineStore.fleetKey(deviceId: device)
-    let trimmedVersion = version?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-    self.version = trimmedVersion.isEmpty ? nil : trimmedVersion
+    self.version = Self.sanitizeVersion(version)
   }
 
   init?(_ raw: [String: Any]?) {
@@ -113,6 +123,7 @@ struct WorkApplePhoneLinkCard: View {
 
   /// One-time AppDrop steps behind `?`, matching desktop's install card.
   private static let installSetupSteps = [
+    "Works best in Safari.",
     "First time, turn on Developer Mode.",
     "That needs one restart.",
     "Add AppDrop’s VPN profile when asked.",
@@ -155,7 +166,14 @@ struct WorkApplePhoneLinkCard: View {
             .foregroundStyle(WorkApplePlanInk.ink)
             .oneLine()
           if link.installURL != nil {
-            installSubtitleLine
+            if expired {
+              Text("This install link is no longer active.")
+                .font(font(13))
+                .foregroundStyle(WorkApplePlanInk.ink2)
+                .oneLine()
+            } else {
+              installSubtitleLine
+            }
           } else if let subtitle = card.subtitle {
             Text(subtitle)
               .font(font(13))
@@ -173,16 +191,16 @@ struct WorkApplePhoneLinkCard: View {
       if !expired, let installURL = link.installURL {
         ViewThatFits(in: .horizontal) {
           HStack(spacing: 8) {
-            primaryActionButton(expired: false, fill: true)
+            primaryActionButton(expired: false)
             shareActionButton(url: installURL, fill: false)
           }
           VStack(spacing: 8) {
-            primaryActionButton(expired: false, fill: true)
+            primaryActionButton(expired: false)
             shareActionButton(url: installURL, fill: true)
           }
         }
       } else {
-        primaryActionButton(expired: expired, fill: true)
+        primaryActionButton(expired: expired)
       }
 
       if expired {
@@ -216,11 +234,14 @@ struct WorkApplePhoneLinkCard: View {
     .background(WorkApplePlanInk.surface, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
     .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).strokeBorder(WorkApplePlanInk.hair2, lineWidth: 1))
     .accessibilityElement(children: .contain)
+    .onChange(of: expired) { _, isExpired in
+      if isExpired { setupTipOpen = false }
+    }
     .dynamicTypeSize(...DynamicTypeSize.accessibility2)
   }
 
   private var installSubtitleLine: some View {
-    let text = Text("Opens in Safari to install.")
+    let text = Text("Opens in your browser to install.")
       .font(font(13))
       .foregroundStyle(WorkApplePlanInk.ink2)
     return ViewThatFits(in: .horizontal) {
@@ -262,13 +283,13 @@ struct WorkApplePhoneLinkCard: View {
             Text("•").foregroundStyle(WorkApplePlanInk.ink3)
             Text(step)
               .foregroundStyle(WorkApplePlanInk.ink2)
-              .oneLine()
+              .fixedSize(horizontal: false, vertical: true)
           }
           .font(font(13.5))
         }
       }
       .padding(16)
-      .frame(width: 320, alignment: .leading)
+      .frame(idealWidth: 320, maxWidth: 340, alignment: .leading)
       .presentationCompactAdaptation(.popover)
       .presentationBackground(WorkApplePlanInk.popover)
     }
@@ -286,7 +307,9 @@ struct WorkApplePhoneLinkCard: View {
           Text("· \(version)")
             .font(font(12.5))
             .foregroundStyle(WorkApplePlanInk.ink3)
-            .fixedSize()
+            .lineLimit(1)
+            .truncationMode(.tail)
+            .layoutPriority(0)
         }
       }
       .frame(maxWidth: .infinity, alignment: .leading)
@@ -301,8 +324,8 @@ struct WorkApplePhoneLinkCard: View {
             .font(font(12.5, .semibold))
         }
         .foregroundStyle(copiedLink ? WorkApplePlanInk.live : WorkApplePlanInk.ink2)
-        .padding(.horizontal, 6)
-        .padding(.vertical, 4)
+        .padding(.horizontal, 8)
+        .frame(minHeight: 34)
         .contentShape(Rectangle())
         .fixedSize()
       }
@@ -310,27 +333,30 @@ struct WorkApplePhoneLinkCard: View {
       .accessibilityLabel(copiedLink ? "Copied install link" : "Copy install link")
     }
     .padding(.leading, 12)
-    .padding(.trailing, 8)
-    .padding(.vertical, 6)
+    .padding(.trailing, 4)
+    .padding(.vertical, 3)
     .background(WorkApplePlanInk.group, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
     .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(WorkApplePlanInk.hair, lineWidth: 1))
   }
 
-  private func primaryActionButton(expired: Bool, fill: Bool) -> some View {
+  private func primaryActionButton(expired: Bool) -> some View {
     let title: String
     let symbol: String
     if expired {
       title = "This link has expired"
       symbol = "clock"
-    } else if link.isSimulator {
-      title = "Watch on this \(deviceName)"
-      symbol = "play.fill"
-    } else if link.installURL != nil {
-      title = "Install in Safari"
-      symbol = "safari"
     } else {
-      title = "Open on this \(deviceName)"
-      symbol = "iphone.and.arrow.forward"
+      switch link.target {
+      case .simulator:
+        title = "Watch on this \(deviceName)"
+        symbol = "play.fill"
+      case .installLink:
+        title = "Open install link"
+        symbol = "arrow.up.right.square"
+      case .expoGo:
+        title = "Open on this \(deviceName)"
+        symbol = "iphone.and.arrow.forward"
+      }
     }
     return Button(action: open) {
       HStack(spacing: 6) {
@@ -342,26 +368,30 @@ struct WorkApplePhoneLinkCard: View {
       .font(font(15, .semibold))
       .foregroundStyle(expired ? WorkApplePlanInk.offInk : Color.white)
       .padding(.horizontal, 16)
-      .frame(maxWidth: fill ? .infinity : nil, minHeight: 44)
+      .frame(maxWidth: .infinity, minHeight: 44)
       .background(expired ? WorkApplePlanInk.offFill : WorkApplePlanInk.violetInk, in: Capsule())
       .contentShape(Capsule())
     }
     .buttonStyle(.plain)
     .disabled(expired || opening || (link.isSimulator && watchSimulator == nil))
-    .accessibilityHint(link.isSimulator ? "Opens the Mac’s simulator live in this chat" : link.isExpoGo ? "Opens your app in Expo Go" : "Opens the install link in Safari")
+    .accessibilityHint(link.isSimulator ? "Opens the Mac’s simulator live in this chat" : link.isExpoGo ? "Opens your app in Expo Go" : "Opens the install link in your browser")
   }
 
   private func shareActionButton(url: URL, fill: Bool) -> some View {
     ShareLink(item: url) {
-      Label("Share", systemImage: "square.and.arrow.up")
-        .lineLimit(1)
-        .font(font(15, .semibold))
-        .foregroundStyle(WorkApplePlanInk.ink)
-        .padding(.horizontal, 16)
-        .frame(maxWidth: fill ? .infinity : nil, minHeight: 44)
-        .overlay(Capsule().strokeBorder(WorkApplePlanInk.hair2, lineWidth: 1))
-        .contentShape(Capsule())
-        .fixedSize(horizontal: !fill, vertical: false)
+      HStack(spacing: 5) {
+        Image(systemName: "square.and.arrow.up")
+          .font(font(14, .semibold))
+        Text("Share")
+          .lineLimit(1)
+      }
+      .font(font(15, .semibold))
+      .foregroundStyle(WorkApplePlanInk.ink)
+      .padding(.horizontal, 16)
+      .frame(maxWidth: fill ? .infinity : nil, minHeight: 44)
+      .overlay(Capsule().strokeBorder(WorkApplePlanInk.hair2, lineWidth: 1))
+      .contentShape(Capsule())
+      .fixedSize(horizontal: !fill, vertical: false)
     }
     .buttonStyle(.plain)
     .accessibilityLabel("Share install link")
@@ -373,7 +403,8 @@ struct WorkApplePhoneLinkCard: View {
     copiedLink = true
     copyResetTask?.cancel()
     copyResetTask = Task { @MainActor in
-      try? await Task.sleep(nanoseconds: 1_800_000_000)
+      // Expected cancellation when the user taps Copy again or leaves the chat.
+      try? await Task.sleep(for: .milliseconds(1800))
       guard !Task.isCancelled else { return }
       copiedLink = false
     }

@@ -4,6 +4,20 @@ import { BRAND } from "../../../shared/brand";
 
 /** How long a published Expo Go phone preview link works. */
 const EXPO_PHONE_LINK_HOURS = 4;
+const MAX_INSTALL_VERSION_LENGTH = 24;
+
+/** Drops empty strings, control chars, and unresolved Xcode placeholders (`$(MARKETING_VERSION)`). */
+export function sanitizeInstallVersion(raw: unknown): string | null {
+  if (typeof raw !== "string") return null;
+  let withoutControls = "";
+  for (let i = 0; i < raw.length; i += 1) {
+    const code = raw.charCodeAt(i);
+    withoutControls += code < 32 || code === 127 ? " " : raw[i];
+  }
+  const cleaned = withoutControls.replace(/\s+/g, " ").trim();
+  if (!cleaned || /\$\([^)]+\)|\$\{[^}]+\}/.test(cleaned)) return null;
+  return cleaned.length > MAX_INSTALL_VERSION_LENGTH ? cleaned.slice(0, MAX_INSTALL_VERSION_LENGTH).trimEnd() : cleaned;
+}
 
 /**
  * The chat card for an app an agent just made ready for a phone: DAEX Mobile
@@ -30,7 +44,7 @@ export function buildApplePhoneLinkCard(
       fallbackText: `${app} is running on this Mac's simulator. Watch it live in ${BRAND.NAME} on your iPhone.`,
     };
   }
-  const version = link.kind === "install_link" ? link.version?.trim() || null : null;
+  const version = link.kind === "install_link" ? sanitizeInstallVersion(link.version) : null;
   const phoneLink: AdeCardPhoneLink = link.kind === "install_link"
     ? { kind: "install_link", url: link.url, expiresAt: null, ...(version ? { version } : {}) }
     : {
@@ -44,8 +58,8 @@ export function buildApplePhoneLinkCard(
     variant: "apple_phone_link",
     state: "terminal",
     title: `${app} is ready`,
-    subtitle: link.kind === "install_link" ? "Opens in Safari to install." : "Tap to open it in Expo Go.",
-    actions: [{ id: "open_on_phone", label: link.kind === "install_link" ? "Install in Safari" : "Open on this iPhone", kind: "primary" }],
+    subtitle: link.kind === "install_link" ? "Opens in your browser to install." : "Tap to open it in Expo Go.",
+    actions: [{ id: "open_on_phone", label: link.kind === "install_link" ? "Open install link" : "Open on this iPhone", kind: "primary" }],
     phoneLink,
     fallbackText: link.kind === "install_link"
       ? `${app} is ready to install: ${link.url}`

@@ -5259,8 +5259,8 @@ function browserMockApplePlanCardEvents(sessionId: string, at: string): any[] | 
       event: {
         type: "ade_card", turnId: "mock-question-turn", cardId: `apple-phone-link:${kind}:mock`, variant: "apple_phone_link", state: "terminal",
         title: "Habit Tracker is ready",
-        subtitle: kind === "install_link" ? "Opens in Safari to install." : "Tap to open it in Expo Go.",
-        actions: [{ id: "open_on_phone", label: kind === "install_link" ? "Install in Safari" : "Open on this iPhone", kind: "primary" }],
+        subtitle: kind === "install_link" ? "Opens in your browser to install." : "Tap to open it in Expo Go.",
+        actions: [{ id: "open_on_phone", label: kind === "install_link" ? "Open install link" : "Open on this iPhone", kind: "primary" }],
         phoneLink, fallbackText,
       },
     });

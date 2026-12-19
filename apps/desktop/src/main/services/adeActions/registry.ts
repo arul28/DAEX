@@ -29,7 +29,7 @@ import { parseGitHubIssueListState } from "../../../shared/githubIssueList";
 import type { IntegrationConnectRequestResult } from "../../../shared/integrationConnect";
 import type { AdeCardPayload } from "../../../shared/adeCard";
 import type { AppleExpoSendToPhoneResult } from "../../../shared/types/iosSimulator";
-import { buildApplePhoneLinkCard } from "../apple/applePhoneLinkCard";
+import { buildApplePhoneLinkCard, sanitizeInstallVersion } from "../apple/applePhoneLinkCard";
 import { expoAppDisplayName } from "../expo/expoProjectDetect";
 import type { AgentChatSetFallbackChainArgs } from "../../../shared/chatFallbackChain";
 import { readImageFileAsDataUrl } from "../chat/imageAttachmentConverter";
@@ -6933,9 +6933,7 @@ function applePhoneLinkPosting(runtime: AdeRuntime): Record<string, unknown> {
       const shareArgs = callArgs[0];
       const shared = result as { shareUrl?: unknown; appName?: unknown; shortVersion?: unknown; version?: unknown };
       if (!shareArgs?.dryRun && typeof shared.shareUrl === "string" && shared.shareUrl.startsWith("https://")) {
-        const shortVersion = typeof shared.shortVersion === "string" ? shared.shortVersion.trim() : "";
-        const buildVersion = typeof shared.version === "string" ? shared.version.trim() : "";
-        const version = shortVersion || buildVersion || null;
+        const version = sanitizeInstallVersion(shared.shortVersion) ?? sanitizeInstallVersion(shared.version);
         const chatCardPosted = await post(shareArgs?.chatSessionId, {
           kind: "install_link",
           url: shared.shareUrl,
