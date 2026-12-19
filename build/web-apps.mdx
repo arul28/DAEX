@@ -1,0 +1,56 @@
+---
+title: "Web apps"
+description: "Run your website or web app, see it next to the chat, and point at anything on the page that needs fixing."
+icon: "globe"
+---
+
+When an agent builds a web app, you can see the result without leaving DAEX. The agent starts your dev server (the local copy of your site), and the built-in **Browser** shows it beside the chat.
+
+## Run your web app
+
+<Steps>
+  <Step title="Ask the agent to run it">
+    Write "run the app and show me". The agent starts the dev server in a terminal and opens the page in the Browser tool.
+  </Step>
+  <Step title="Open it yourself if needed">
+    Click **Tools** at the top of the tools pane and pick **Browser**. A new tab lists your **Local servers**, with a green dot for each port that is running. Click one to open it. You can also type an address in the **Search or enter URL** box.
+  </Step>
+  <Step title="Ask for changes and reload">
+    Say what to change. The agent edits the code, and the page updates as the dev server reloads.
+  </Step>
+</Steps>
+
+![The Browser tool on a new tab listing a local server at localhost:3000](/media/current/web-app-browser.jpg)
+
+## Point at what's wrong
+
+1. Click the select button in the Browser toolbar. Its tooltip says **Select an element in the DAEX browser**.
+2. Hover the page and click the element you mean.
+3. Click **Attach the selected browser element**. It lands in your message as a chip, with a screenshot. Write "make this button bigger" and send.
+
+The agent gets the real element, so you don't have to describe it.
+
+## Check phones and tablets
+
+Click the device button in the toolbar (or **⋯ > Device…** when the pane is narrow) and pick **iPhone 17**, **iPhone 17 Pro**, **iPhone 17 Pro Max**, **iPad**, **Pixel**, **Desktop** or **Responsive**. The page redraws at that size.
+
+## Run it on a cloud computer
+
+A chat on DAEX Cloud runs the dev server there, not on your laptop. The Browser still shows it. DAEX forwards the port to your computer, and the first time a port is used it asks your approval. That means a closed laptop doesn't stop the server, and a heavy build doesn't slow your machine. See [Cloud computers](/cloud/computers).
+
+## Show the result
+
+Ask the agent to "take a screenshot of the finished page" or "record a short video of the checkout". The file lands in the proof drawer under your chat ([Proof](/tools/proof)).
+
+<Tip>
+Start the dev server from a terminal in the lane, or ask the agent to. The page and the server then belong to the same lane, so a reload always shows that lane's latest code.
+</Tip>
+
+<CardGroup cols={2}>
+  <Card title="Browser" icon="compass" href="/tools/browser">
+    Tabs, sign-ins and everything else the Browser can do.
+  </Card>
+  <Card title="Desktop apps" icon="desktop" href="/build/desktop-apps">
+    Run and test an Electron or desktop app.
+  </Card>
+</CardGroup>
