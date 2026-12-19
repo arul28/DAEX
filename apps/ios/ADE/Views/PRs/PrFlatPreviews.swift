@@ -219,6 +219,7 @@ extension PrFlatPreviewData {
     return PrDuoDetailModel(
       title: pr.title,
       number: pr.githubPrNumber,
+      repository: "\(pr.repoOwner)/\(pr.repoName)",
       state: state,
       author: "ada-l",
       description: cleaned.body,

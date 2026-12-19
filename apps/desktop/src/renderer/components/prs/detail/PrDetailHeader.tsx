@@ -91,6 +91,7 @@ function ChecksNote({ note }: { note: PrHeaderChecksNote }) {
 export type PrDetailHeaderProps = {
   pr: PrWithConflicts;
   showRepository: boolean;
+  readOnly: boolean;
   activeTab: DetailTab;
   onSelectTab: (tab: DetailTab) => void;
   filesCount: number;
@@ -126,6 +127,7 @@ export type PrDetailHeaderProps = {
 export const PrDetailHeader = React.memo(function PrDetailHeader({
   pr,
   showRepository,
+  readOnly,
   activeTab,
   onSelectTab,
   filesCount,
@@ -171,7 +173,7 @@ export const PrDetailHeader = React.memo(function PrDetailHeader({
   const badge = getPrStateBadge(pr.state);
   const shownChats = linkedChats.slice(0, MAX_CHAT_CHIPS);
   const hiddenChats = linkedChats.length - shownChats.length;
-  const showOpenAsLane = !pr.laneId && unmappedAffordance?.canCreateLane && !isTerminalPrState(pr.state);
+  const showOpenAsLane = !readOnly && !pr.laneId && unmappedAffordance?.canCreateLane && !isTerminalPrState(pr.state);
   const refreshing = Boolean(actions.refreshing);
   const showSwitcher = Boolean(switcher && switcher.prs.length > 1);
 
@@ -239,7 +241,7 @@ export const PrDetailHeader = React.memo(function PrDetailHeader({
         </div>
 
         {/* Row 2 — title */}
-        {editingTitle ? (
+        {editingTitle && !readOnly ? (
           <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0 }}>
             <input
               value={titleDraft}
@@ -263,11 +265,13 @@ export const PrDetailHeader = React.memo(function PrDetailHeader({
         ) : (
           <div className="ade-pr-detail-header-identity">
             <h2 className="ade-pr-detail-header-title" title={pr.title}>{pr.title}</h2>
-            <SmartTooltip content={{ label: "Edit title", description: "Rename this pull request on GitHub." }}>
-              <button type="button" className="ade-pr-detail-header-edit" onClick={onStartTitleEdit} aria-label="Edit title">
-                <PencilSimple size={13} />
-              </button>
-            </SmartTooltip>
+            {!readOnly ? (
+              <SmartTooltip content={{ label: "Edit title", description: "Rename this pull request on GitHub." }}>
+                <button type="button" className="ade-pr-detail-header-edit" onClick={onStartTitleEdit} aria-label="Edit title">
+                  <PencilSimple size={13} />
+                </button>
+              </SmartTooltip>
+            ) : null}
           </div>
         )}
 
@@ -373,7 +377,7 @@ export const PrDetailHeader = React.memo(function PrDetailHeader({
               </button>
             </SmartTooltip>
           ) : null}
-          {pr.state === "draft" ? (
+          {!readOnly && pr.state === "draft" ? (
             <button
               type="button"
               onClick={onReadyForReview}
@@ -385,7 +389,11 @@ export const PrDetailHeader = React.memo(function PrDetailHeader({
               Ready for review
             </button>
           ) : null}
-          <PrActionsDropdown {...actions} />
+          {readOnly ? (
+            <SmartTooltip content={{ label: "Read only", description: "Open this repository as a project or use GitHub to make changes." }}>
+              <span className="text-xs text-muted-fg">Read only</span>
+            </SmartTooltip>
+          ) : <PrActionsDropdown {...actions} />}
         </div>
       </div>
     </div>

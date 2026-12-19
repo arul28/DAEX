@@ -734,7 +734,11 @@ func prDetailRouteListItem(
     return items.first { $0.id == prId }
   }
 
-  let candidates = items.filter { $0.githubPrNumber == requestedPrNumber }
+  // A stale lane or row link must never outrank an explicit repository.
+  let scope = PrDetailRouteScope(repoOwner: requestedRepoOwner, repoName: requestedRepoName)
+  let candidates = items.filter {
+    $0.githubPrNumber == requestedPrNumber && (scope?.matches(owner: $0.repoOwner, name: $0.repoName) ?? true)
+  }
   guard !candidates.isEmpty else { return nil }
 
   if let linkedPrId = githubItem?.linkedPrId,
@@ -757,20 +761,6 @@ func prDetailRouteListItem(
     }
   }
 
-  if let requestedRepoOwner,
-     let requestedRepoName,
-     !requestedRepoOwner.isEmpty,
-     !requestedRepoName.isEmpty {
-    let repoMatches = candidates.filter {
-      $0.repoOwner.caseInsensitiveCompare(requestedRepoOwner) == .orderedSame
-        && $0.repoName.caseInsensitiveCompare(requestedRepoName) == .orderedSame
-    }
-    if repoMatches.count == 1 {
-      return repoMatches[0]
-    }
-    return nil
-  }
-
   return candidates.count == 1 ? candidates[0] : nil
 }
 
@@ -785,6 +775,10 @@ struct PrDetailRouteScope: Equatable {
     self.repoOwner = owner
     self.repoName = name
   }
+
+  func matches(owner: String, name: String) -> Bool {
+    repoOwner.caseInsensitiveCompare(owner) == .orderedSame && repoName.caseInsensitiveCompare(name) == .orderedSame
+  }
 }
 
 func prDetailWarmEntryMatchesRequestedScope(
@@ -795,8 +789,7 @@ func prDetailWarmEntryMatchesRequestedScope(
   let repoOwner = firstNonEmptyPrRepoValue(entry.pr?.repoOwner, entry.githubItem?.repoOwner)
   let repoName = firstNonEmptyPrRepoValue(entry.pr?.repoName, entry.githubItem?.repoName)
   guard let repoOwner, let repoName else { return false }
-  return repoOwner.caseInsensitiveCompare(requestedRepoScope.repoOwner) == .orderedSame
-    && repoName.caseInsensitiveCompare(requestedRepoScope.repoName) == .orderedSame
+  return requestedRepoScope.matches(owner: repoOwner, name: repoName)
 }
 
 private func firstNonEmptyPrRepoValue(_ values: String?...) -> String? {
@@ -870,8 +863,8 @@ func prNavigationTarget(
   }
 
   if let linkedPrId = githubItem?.linkedPrId?.trimmingCharacters(in: .whitespacesAndNewlines),
-     !linkedPrId.isEmpty {
-    let repoScope = requestedRepoScope ?? PrDetailRouteScope(repoOwner: githubItem?.repoOwner, repoName: githubItem?.repoName)
+     !linkedPrId.isEmpty, requestedRepoScope == nil {
+    let repoScope = PrDetailRouteScope(repoOwner: githubItem?.repoOwner, repoName: githubItem?.repoName)
     return .detail(prId: linkedPrId, laneId: requestLaneId ?? githubItem?.linkedLaneId, repoScope: repoScope)
   }
 

@@ -432,6 +432,8 @@ type PrDetailPaneProps = {
   unmapped?: boolean;
   /** The route has coordinates but GitHub has not resolved the row yet. */
   provisional?: boolean;
+  /** A GitHub-only PR whose repository is outside or not yet verified for this project. */
+  readOnly?: boolean;
   /**
    * Create-lane / map-to-lane controls surfaced as an in-pane banner when the
    * PR is unmapped. Provided by GitHubTab so this pane stays presentational.
@@ -511,6 +513,7 @@ function PrDetailPaneOnMachine({
   githubCoords = null,
   unmapped = false,
   provisional = false,
+  readOnly = false,
   unmappedAffordance = null,
   runtime = null,
   laneMachineChip = null,
@@ -1633,7 +1636,7 @@ function PrDetailPaneOnMachine({
   const descriptionHasTasks = React.useMemo(() => findPrTaskBoxes(detail?.body ?? "").length > 0, [detail?.body]);
   const detailAuthorLogin = detail?.author?.login ?? null;
   React.useEffect(() => {
-    if (!descriptionHasTasks || !writeViewerLogin) {
+    if (readOnly || !descriptionHasTasks || !writeViewerLogin) {
       setCanEditDescription(false);
       return undefined;
     }
@@ -1653,7 +1656,7 @@ function PrDetailPaneOnMachine({
     return () => { cancelled = true; };
     // `onPin` follows the pin's identity.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [descriptionHasTasks, detailAuthorLogin, onPin, pr.repoName, pr.repoOwner, writeViewerLogin]);
+  }, [descriptionHasTasks, detailAuthorLogin, onPin, pr.repoName, pr.repoOwner, readOnly, writeViewerLogin]);
 
   const reloadDetailAfterTaskSave = React.useCallback(
     () => loadDetail({ forceLive: true, showLoading: false }),
@@ -1926,7 +1929,8 @@ function PrDetailPaneOnMachine({
       {/* ===== HEADER ===== */}
       <PrDetailHeader
         pr={pr}
-        showRepository={provisional}
+        showRepository={provisional || readOnly}
+        readOnly={readOnly}
         activeTab={activeTab}
         onSelectTab={setActiveTab}
         filesCount={files.length}
@@ -1992,10 +1996,11 @@ function PrDetailPaneOnMachine({
           <PrWritingScopeContext.Provider value={writingScope}>
           <TimelineRailsOverview
             ref={timelineRailsRef}
-            autoOpenMergeCard={autoOpenMergeCard}
+            readOnly={readOnly}
+            autoOpenMergeCard={autoOpenMergeCard && !readOnly}
             pr={pr}
             detail={displayedDetail}
-            onToggleDescriptionTask={canEditDescription ? toggleTask : undefined}
+            onToggleDescriptionTask={!readOnly && canEditDescription ? toggleTask : undefined}
             status={status}
             checks={checks}
             reviews={reviews}
@@ -2014,7 +2019,7 @@ function PrDetailPaneOnMachine({
             deepLink={deepLinkState}
             actionRuns={actionRuns}
             onOpenChecksTab={handleOpenChecksTab}
-            onRerunChecks={handleRerunChecks}
+            onRerunChecks={readOnly ? undefined : handleRerunChecks}
             mergeMethod={mergeMethod}
             onMerge={handleMerge}
             mergeBlockedReason={mergeBlockedReason}
@@ -2061,7 +2066,7 @@ function PrDetailPaneOnMachine({
             actionRuns={actionRuns}
             actionBusy={actionBusy}
             checksStatus={checksStatusForHeader}
-            onRerunChecks={handleRerunChecks}
+            onRerunChecks={readOnly ? undefined : handleRerunChecks}
             paletteRequest={checksPaletteRequest}
             onFixInChat={pr.laneId ? handleFixInChat : undefined}
             pollGovernor={checksPollGovernor}

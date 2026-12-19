@@ -888,8 +888,7 @@ opens the account copy.
   state only from the PR snapshot.
 - **The phone never decides CI**: every surface reads the host's `checksStatus`
   (`passing | failing | pending | none | not_run`).
-- A PR with no row opens as `gh:owner/repo#number` via
-  `prs.getMobileGithubDetail`.
+- Pasting a complete GitHub PR link over the whole PR search opens it by owner, repository and number. A PR with no row opens as `gh:owner/repo#number` via `prs.getMobileGithubDetail`. Wait for a matching result before enabling actions. On a coordinate-only route, writes and lane links require a confirmed project repository. Direct GitHub mode can open links for the active repository.
 - Derived models are built in `recomputeDerivedModels()`, never in `body`.
 - Merge, close, reopen, comment and edit go through
   `SyncService.runDurablePrAction`. Sidecars reload behind a 25 s freshness
