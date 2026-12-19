@@ -241,6 +241,11 @@ function BrainPane(props: CtoSettingsPageProps & { name: string }) {
   const mainReasoningEffort = identity?.modelPreferences
     ? identity.modelPreferences.reasoningEffort ?? null
     : currentReasoningEffort;
+  // Multi-account switching only applies to native signed-in provider logins;
+  // custom provider presets and stored API-key credentials own their own route.
+  const hasCustomRoute = Boolean(
+    identity?.modelPreferences?.presetId?.trim() || identity?.modelPreferences?.credentialId?.trim(),
+  );
   const runningOnBackup = Boolean(currentModelId && mainModelId && currentModelId !== mainModelId);
 
   // Copilot's context window for the main model (the row hides itself elsewhere).
@@ -385,7 +390,7 @@ function BrainPane(props: CtoSettingsPageProps & { name: string }) {
                     onChange={(effort) => void onModelChange(mainModelId, effort)}
                   />
                 ) : null}
-                {onAccountChange ? (
+                {onAccountChange && !hasCustomRoute ? (
                   <CtoAccountPicker
                     modelId={mainModelId}
                     value={identity?.modelPreferences?.instanceId ?? null}

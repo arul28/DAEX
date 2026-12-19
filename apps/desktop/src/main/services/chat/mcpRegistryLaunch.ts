@@ -8,7 +8,7 @@
 
 import path from "node:path";
 
-import { registryMcpSupport, type CallerMcpServers } from "../../../shared/callerMcpServers";
+import { DAEX_APPS_MCP_SERVER_NAME, registryMcpSupport, type CallerMcpServers } from "../../../shared/callerMcpServers";
 import { BRAND } from "../../../shared/brand";
 import {
   isValidMcpRegistryName,
@@ -23,8 +23,8 @@ import { hasActiveComposioApps } from "../composio/composioAppsCache";
 import { isPathInside, pathsEqual } from "../shared/pathCompare";
 import { shouldUseWindowsCmdWrapper } from "../shared/processExecution";
 
-/** Secret-free stdio MCP bridge for Composio-connected apps (works on all 13 providers). */
-export const DAEX_APPS_MCP_SERVER_NAME = "daex-apps" as const;
+/** Re-exported canonical name of the secret-free stdio MCP bridge for Composio-connected apps. */
+export { DAEX_APPS_MCP_SERVER_NAME };
 
 /** Non-secret runtime context env keys safe to pass into DAEX's own stdio bridge. */
 export const NON_SECRET_MCP_BRIDGE_ENV_KEYS: ReadonlySet<string> = new Set([

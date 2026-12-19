@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { z } from "zod";
 import { applyCtoToolPackVisibility, createCtoOperatorTools } from "../ai/tools/ctoOperatorTools";
 import { compactComposioMcpResponse } from "../composio/composioMcpCompact";
+import { CTO_MCP_SERVER_NAME } from "../../../shared/callerMcpServers";
 import {
   ANTIGRAVITY_ALWAYS_LOAD_META_KEY,
   ANTIGRAVITY_CTO_ALWAYS_LOAD_TOOLS,
@@ -9,7 +10,6 @@ import {
   ANTIGRAVITY_CTO_MAX_EAGER_BYTES,
   ANTIGRAVITY_CTO_MAX_EAGER_TOKENS,
   ANTIGRAVITY_CTO_MAX_TOTAL_TOKENS,
-  DAEX_CTO_MCP_SERVER_NAME,
   antigravityMetaForCtoTool,
   measureAntigravityToolTokens,
   type AntigravityMeasuredTool,
@@ -201,7 +201,7 @@ describe("createLocalHttpMcpServer", () => {
     } as unknown as Parameters<typeof createCtoOperatorTools>[0]);
     const advertised = applyCtoToolPackVisibility(runtimeTools, []);
     const server = createLocalHttpMcpServer({
-      name: DAEX_CTO_MCP_SERVER_NAME,
+      name: CTO_MCP_SERVER_NAME,
       instructions: ANTIGRAVITY_CTO_INSTRUCTIONS,
       getTools: (): LocalHttpMcpTool[] => Object.entries(advertised).map(([name, tool]) => ({
         name,
@@ -241,7 +241,7 @@ describe("createLocalHttpMcpServer", () => {
       expect(byName.get(hotName)?._meta?.[ANTIGRAVITY_ALWAYS_LOAD_META_KEY], `missing alwaysLoad on ${hotName}`).toBe(true);
     }
     expect(tools.length).toBe(Object.keys(advertised).length);
-    const budget = measureAntigravityToolTokens(tools, { serverName: DAEX_CTO_MCP_SERVER_NAME });
+    const budget = measureAntigravityToolTokens(tools, { serverName: CTO_MCP_SERVER_NAME });
     expect(budget.eagerCount).toBe(ANTIGRAVITY_CTO_ALWAYS_LOAD_TOOLS.size);
     expect(budget.lazyCount).toBe(tools.length - ANTIGRAVITY_CTO_ALWAYS_LOAD_TOOLS.size);
     expect(budget.eagerBytes).toBeLessThanOrEqual(ANTIGRAVITY_CTO_MAX_EAGER_BYTES);

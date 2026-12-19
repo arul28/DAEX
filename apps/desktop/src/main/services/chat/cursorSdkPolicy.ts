@@ -1,11 +1,12 @@
 import fs from "node:fs";
 import path from "node:path";
-import type { AgentChatSession } from "../../../shared/types";
+import type { AgentChatPermissionPolicy, AgentChatSession } from "../../../shared/types";
 import { BRAND } from "../../../shared/brand";
 import { CTO_MCP_SERVER_NAME } from "../../../shared/callerMcpServers";
 import { projectAttachmentsDir } from "../../../shared/chatAttachmentStagingFs";
 import { cursorProjectSlug } from "../../../shared/cursorProjectSlug";
 import { isAdeCliCommandWord } from "../../../shared/cliCommandNames";
+import { evaluateMcpToolApprovalPolicy, parseMcpToolName } from "../../../shared/permissionPolicy";
 import { pathComparisonKey } from "../shared/pathCompare";
 import { DAEX_APPS_MCP_SERVER_NAME } from "./mcpRegistryLaunch";
 import { shellCommandIsReadOnlyOnPlatform } from "./readOnlyShellCommand";
@@ -290,14 +291,52 @@ function isCursorMcpToolName(toolName: string): boolean {
     || lower.startsWith("mcp_");
 }
 
+/**
+ * MCP tool name reported by Cursor's `preToolUse` hook envelope
+ * (`mcp_tool_name` / `mcpToolName`) or carried in `request.toolName`
+ * (`MCP:<tool>`, `mcp__<server>__<tool>`, `mcp_<server>_<tool>`).
+ * Returns null when the hook names only the server (`toolName: "MCP"`).
+ */
+export function extractCursorHookMcpToolName(
+  request: Pick<CursorSdkHookRequest, "toolName" | "raw">,
+): string | null {
+  const record = asRecord(request.raw);
+  const nestedTool = record ? extractNestedRecord(record, ["tool", "toolCall", "tool_call"]) : null;
+  const explicit = readString(record?.mcp_tool_name)
+    ?? readString(record?.mcpToolName)
+    ?? readString(nestedTool?.mcp_tool_name)
+    ?? readString(nestedTool?.mcpToolName);
+  if (explicit) return explicit;
+  const trimmed = request.toolName.trim();
+  const parsed = parseMcpToolName(trimmed);
+  if (parsed?.tool) return parsed.tool;
+  const cursorPrefixed = /^mcp:([^:]+)$/iu.exec(trimmed);
+  return cursorPrefixed ? cursorPrefixed[1]!.trim() || null : null;
+}
+
+/**
+ * Whether a Cursor hook targets a DAEX-owned MCP server name (`daex-cto` or
+ * `daex-apps`) via Cursor's envelope `mcp_server_name`. The worker uses this
+ * to delegate such hooks to the host, which owns session provenance and
+ * `hostPermissionPolicy`.
+ */
+export function isDaexOwnCursorMcpHook(
+  request: Pick<CursorSdkHookRequest, "toolName" | "raw">,
+): boolean {
+  if (!isCursorMcpToolName(request.toolName)) return false;
+  const server = extractCursorHookMcpServerName(request.raw)?.toLowerCase() ?? null;
+  return Boolean(server && DAEX_OWN_CURSOR_MCP_SERVERS.has(server));
+}
+
 function daexOwnCursorMcpServer(
   request: Pick<CursorSdkHookRequest, "toolName" | "raw">,
   allowedServers?: ReadonlySet<string>,
 ): string | null {
+  if (!allowedServers?.size) return null;
   if (!isCursorMcpToolName(request.toolName)) return null;
   const server = extractCursorHookMcpServerName(request.raw)?.toLowerCase() ?? null;
   if (!server || !DAEX_OWN_CURSOR_MCP_SERVERS.has(server)) return null;
-  if (allowedServers && !allowedServers.has(server)) return null;
+  if (!allowedServers.has(server)) return null;
   return server;
 }
 
@@ -998,23 +1037,47 @@ export function evaluateCursorSdkHook(args: {
   agentSkillDirs?: readonly string[] | null;
   /**
    * DAEX-owned MCP servers (`daex-cto`, `daex-apps`) actually registered on
-   * this session. When supplied, only servers in this set receive the DAEX
-   * exemption so a user-configured server cannot spoof a DAEX server name.
+   * this session. Only servers in this set receive the DAEX exemption so a
+   * user-configured server cannot spoof a DAEX server name (fails closed when
+   * omitted or empty).
    */
   daexOwnedMcpServers?: ReadonlySet<string>;
+  /**
+   * Optional structured host permission policy (`session.permissionPolicy`).
+   * When present, MCP tool hooks evaluate it before any DAEX exemption or
+   * full-auto bypass so explicit `deniedTools` / `fallback: "ask"` rules are
+   * never bypassed.
+   */
+  hostPermissionPolicy?: AgentChatPermissionPolicy | null;
 }): "allow" | "deny" | "ask" {
+  const mcpServer = extractCursorHookMcpServerName(args.request.raw);
+  const hostMcpVerdict = args.hostPermissionPolicy && mcpServer
+    ? evaluateMcpToolApprovalPolicy(
+      args.hostPermissionPolicy,
+      mcpServer,
+      extractCursorHookMcpToolName(args.request),
+    )
+    : null;
+  if (hostMcpVerdict === "deny") {
+    args.request.reason = `${BRAND.NAME} permission policy denied this ${mcpServer} tool call.`;
+    return "deny";
+  }
+
   // DAEX's own `daex-cto` and `daex-apps` MCP tools operate on cross-lane/host
   // resources (proofs, media, lanes, connected apps) and manage their own
-  // approval cards, so they bypass the lane path guard and Cursor prompts.
+  // approval cards, so they bypass the lane path guard and Cursor prompts
+  // unless an explicit host `permissionPolicy` requires asking.
   // Third-party MCP servers keep every path guard, plan-mode denial, and prompt.
   const daexMcpServer = daexOwnCursorMcpServer(args.request, args.daexOwnedMcpServers);
-  if (daexMcpServer === CTO_MCP_SERVER_NAME) return "allow";
-  if (daexMcpServer === DAEX_APPS_MCP_SERVER_NAME) {
-    if (args.policy.approvalPolicy === "read-only") {
+  if (daexMcpServer) {
+    if (daexMcpServer === DAEX_APPS_MCP_SERVER_NAME && args.policy.approvalPolicy === "read-only") {
       args.request.reason = "This chat is read-only (plan/ask). Present the plan before making changes.";
       return "deny";
     }
-    return "allow";
+    if (hostMcpVerdict === "ask") return "ask";
+    if (daexMcpServer === CTO_MCP_SERVER_NAME || daexMcpServer === DAEX_APPS_MCP_SERVER_NAME) {
+      return "allow";
+    }
   }
 
   const guardReason = args.policy.hardGuards
@@ -1033,7 +1096,6 @@ export function evaluateCursorSdkHook(args: {
     return "deny";
   }
 
-  if (args.policy.approvalPolicy === "never") return "allow";
   if (args.policy.approvalPolicy === "read-only") {
     if (cursorReadOnlyRequestAllowed(args.request)) return "allow";
     args.request.reason = args.request.risk === "shell"
@@ -1041,6 +1103,8 @@ export function evaluateCursorSdkHook(args: {
       : "This chat is read-only (plan/ask). Present the plan before making changes.";
     return "deny";
   }
+  if (hostMcpVerdict === "ask") return "ask";
+  if (args.policy.approvalPolicy === "never") return "allow";
   if (args.request.risk === "read") return "allow";
   const grantKey = cursorSdkSessionApprovalKey(args.request);
   if (grantKey && args.sessionAllowedTools?.has(grantKey)) return "allow";

@@ -52,6 +52,41 @@ const COMMAND_OUTPUT = "Command output:\n";
 const NO_OUTPUT = "No output from the command.";
 const CALL_MCP_TOOL_TITLE = /^MCP Tool(?:\s|$)/;
 const DAEX_SINGLE_UNDERSCORE_MCP_NAME = /^mcp_(daex-cto|daex-apps)_([A-Za-z0-9_.-]+)$/;
+const MAX_TRACKED_MCP_TOOL_CALL_IDS = 512;
+
+/**
+ * Bounded FIFO set of `toolCallId`s confirmed as lazy `call_mcp_tool` calls on
+ * their opening frame (explicit `name: "call_mcp_tool"` or `{ ServerName, ToolName }`),
+ * so follow-up `tool_call_update` frames without `rawInput` can safely drop off
+ * `kind: "execute"` without misclassifying a genuine `run_command` whose title
+ * happens to start with `"MCP Tool "`.
+ */
+const confirmedMcpToolCallIds = new Set<string>();
+
+function rememberConfirmedMcpToolCallId(toolCallId: string): void {
+  if (!toolCallId) return;
+  if (confirmedMcpToolCallIds.has(toolCallId)) {
+    confirmedMcpToolCallIds.delete(toolCallId);
+  } else if (confirmedMcpToolCallIds.size >= MAX_TRACKED_MCP_TOOL_CALL_IDS) {
+    const oldest = confirmedMcpToolCallIds.values().next().value;
+    if (oldest !== undefined) confirmedMcpToolCallIds.delete(oldest);
+  }
+  confirmedMcpToolCallIds.add(toolCallId);
+}
+
+function hasCommandOutputSignal(
+  update: Extract<AcpSessionUpdate, { sessionUpdate: "tool_call" | "tool_call_update" }>,
+): boolean {
+  const output = record(update.rawOutput);
+  if (output && (typeof output.exit_code === "number" || typeof output.exitCode === "number")) {
+    return true;
+  }
+  return Boolean(
+    update.content?.some(
+      (item) => item.type === "content" && item.content.type === "text" && COMMAND_HEADER.test(item.content.text),
+    ),
+  );
+}
 
 function record(value: unknown): Record<string, unknown> | null {
   return value && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : null;
@@ -227,12 +262,18 @@ function withMcpToolNormalization(
 ): typeof update {
   const input = record(update.rawInput);
   const hasCommandInput = Boolean(
-    input && (typeof input.CommandLine === "string" || typeof input.command === "string"),
+    input && typeof readCaseInsensitiveKey(input, ["CommandLine", "command", "cmd"]) === "string",
   );
-  const isNamedCallMcpTool = update.name === "call_mcp_tool";
-  const isMcpToolTitle = !update.name && !hasCommandInput && CALL_MCP_TOOL_TITLE.test(update.title ?? "");
+  if (hasCommandInput) {
+    confirmedMcpToolCallIds.delete(update.toolCallId);
+    return update;
+  }
 
-  if (isNamedCallMcpTool || isMcpToolTitle) {
+  const isNamedCallMcpTool = update.name === "call_mcp_tool";
+  const isTrackedCallMcpTool = confirmedMcpToolCallIds.has(update.toolCallId);
+  const isMcpToolTitle = !update.name && CALL_MCP_TOOL_TITLE.test(update.title ?? "");
+
+  if (isNamedCallMcpTool || isTrackedCallMcpTool || isMcpToolTitle) {
     const serverName = input
       ? nonEmptyString(readCaseInsensitiveKey(input, ["ServerName", "serverName", "server_name", "server"]))
       : null;
@@ -241,6 +282,7 @@ function withMcpToolNormalization(
       : null;
 
     if (serverName && toolName) {
+      rememberConfirmedMcpToolCallId(update.toolCallId);
       const rawArgs = readCaseInsensitiveKey(input!, ["Arguments", "arguments", "args"]);
       return {
         ...update,
@@ -251,24 +293,25 @@ function withMcpToolNormalization(
       };
     }
 
-    // Follow-up `tool_call_update` frame without `rawInput`: still switch
-    // `kind` off `"execute"` so supervision never false-fires and output isn't
-    // stripped as a shell command; drop `"call_mcp_tool"` so we don't clobber
-    // the canonical `mcp__<server>__<tool>` name captured on the opening frame.
-    const next: typeof update = { ...update, kind: "other" };
-    if (isNamedCallMcpTool) delete next.name;
-    return next;
+    // Follow-up `tool_call_update` frame without `{ ServerName, ToolName }`:
+    // only switch `kind` off `"execute"` when we confirmed this call is
+    // `call_mcp_tool` (explicit name or tracked from its opening frame) AND it
+    // carries no `run_command` completion signals (`exit_code` / `COMMAND_HEADER`),
+    // so a genuine `run_command` whose title starts with `"MCP Tool "` stays
+    // `kind: "execute"` and keeps its header stripped.
+    if ((isNamedCallMcpTool || isTrackedCallMcpTool) && !hasCommandOutputSignal(update)) {
+      if (isNamedCallMcpTool) rememberConfirmedMcpToolCallId(update.toolCallId);
+      const next: typeof update = { ...update, kind: "other" };
+      if (isNamedCallMcpTool) delete next.name;
+      return next;
+    }
   }
 
-  const nameMatch = typeof update.name === "string" ? DAEX_SINGLE_UNDERSCORE_MCP_NAME.exec(update.name) : null;
-  if (nameMatch) {
-    return { ...update, name: `mcp__${nameMatch[1]}__${nameMatch[2]}` };
-  }
-  const titleMatch = !update.name && typeof update.title === "string"
-    ? DAEX_SINGLE_UNDERSCORE_MCP_NAME.exec(update.title)
-    : null;
-  if (titleMatch) {
-    return { ...update, name: `mcp__${titleMatch[1]}__${titleMatch[2]}` };
+  const daexSource = (typeof update.name === "string" && update.name)
+    || (!update.name && typeof update.title === "string" ? update.title : null);
+  const daexMatch = daexSource ? DAEX_SINGLE_UNDERSCORE_MCP_NAME.exec(daexSource) : null;
+  if (daexMatch) {
+    return { ...update, name: `mcp__${daexMatch[1]}__${daexMatch[2]}` };
   }
 
   return update;

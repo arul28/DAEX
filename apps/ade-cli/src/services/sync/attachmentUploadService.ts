@@ -9,8 +9,10 @@ import {
   projectAttachmentsDir,
   resolveStagedAttachmentExtension,
   stagedAttachmentDestPath,
+  stagedPastedAttachmentPath,
   unlinkStagedAttachmentQuietly,
 } from "../../../../desktop/src/shared/chatAttachmentStagingFs";
+import { pathComparisonKey } from "../../../../desktop/src/main/services/shared/pathCompare";
 
 /**
  * Streamed HTTP attachment upload for paired sync clients.
@@ -185,6 +187,53 @@ function streamBodyToFile(
   });
 }
 
+/**
+ * Publish a staged `pasted-<epoch>.<ext>` `.part` file non-destructively.
+ *
+ * `rename` silently overwrites an existing target on POSIX, so two processes
+ * staging the same millisecond-named paste could clobber each other. Linking
+ * atomically fails with `EEXIST` if another process created `pastedDestPath`
+ * first, in which case this upload commits to a fresh UUID destination instead.
+ * On filesystems where hardlinks are unsupported (`EXDEV`, `ENOSYS`, `EPERM`,
+ * `ENOTSUP`, `EOPNOTSUPP`), falls back to checking existence before rename.
+ */
+async function commitPastedAttachmentPart(
+  partPath: string,
+  pastedDestPath: string,
+  attachmentsDir: string,
+  ext: string,
+): Promise<string> {
+  try {
+    await fs.promises.link(partPath, pastedDestPath);
+    await unlinkStagedAttachmentQuietly(partPath);
+    return pastedDestPath;
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException | null)?.code;
+    if (code === "EEXIST") {
+      const fallbackPath = stagedAttachmentDestPath(attachmentsDir, ext);
+      await commitStagedAttachmentPart(partPath, fallbackPath);
+      return fallbackPath;
+    }
+    if (
+      code === "EXDEV"
+      || code === "ENOSYS"
+      || code === "EPERM"
+      || code === "ENOTSUP"
+      || code === "EOPNOTSUPP"
+      || (process.platform === "win32" && (code === "EBUSY" || code === "EACCES"))
+    ) {
+      if (fs.existsSync(pastedDestPath)) {
+        const fallbackPath = stagedAttachmentDestPath(attachmentsDir, ext);
+        await commitStagedAttachmentPart(partPath, fallbackPath);
+        return fallbackPath;
+      }
+      await commitStagedAttachmentPart(partPath, pastedDestPath);
+      return pastedDestPath;
+    }
+    throw error;
+  }
+}
+
 export function createAttachmentUploadRegistry(options?: {
   now?: () => number;
   ttlMs?: number;
@@ -268,21 +317,16 @@ export function createAttachmentUploadRegistry(options?: {
     // paths use, with the one shared exception for `pasted-<epoch>.<ext>` files
     // so `[File #k: pasted-....txt]` stays aligned across transport modes.
     let destPath: string;
-    let reservedDestPath: string | null = null;
+    let isPastedDest = false;
+    let reservedDestKey: string | null = null;
     try {
-      const pastedCandidate = entry.pastedName ? path.resolve(attachmentsDir, entry.pastedName) : null;
-      const pastedRelative = pastedCandidate ? path.relative(attachmentsDir, pastedCandidate) : "";
-      const safePasted = pastedCandidate
-        && pastedRelative
-        && !path.isAbsolute(pastedRelative)
-        && pastedRelative !== ".."
-        && !pastedRelative.startsWith(`..${path.sep}`)
-        ? pastedCandidate
-        : null;
-      if (safePasted && !activeDestPaths.has(safePasted) && !fs.existsSync(safePasted)) {
+      const safePasted = stagedPastedAttachmentPath(attachmentsDir, entry.pastedName);
+      const safePastedKey = safePasted ? pathComparisonKey(safePasted) : null;
+      if (safePasted && safePastedKey && !activeDestPaths.has(safePastedKey) && !fs.existsSync(safePasted)) {
         destPath = safePasted;
-        reservedDestPath = safePasted;
-        activeDestPaths.add(safePasted);
+        isPastedDest = true;
+        reservedDestKey = safePastedKey;
+        activeDestPaths.add(safePastedKey);
       } else {
         destPath = stagedAttachmentDestPath(attachmentsDir, entry.ext);
       }
@@ -291,7 +335,11 @@ export function createAttachmentUploadRegistry(options?: {
       return;
     }
 
-    const partPath = `${destPath}.part`;
+    // For pasted destinations, salt `.part` so another process uploading the
+    // same `pasted-<epoch>.<ext>` concurrently cannot write into the same part.
+    const partPath = isPastedDest
+      ? `${destPath}.${randomBytes(8).toString("hex")}.part`
+      : `${destPath}.part`;
     try {
       try {
         await fs.promises.mkdir(attachmentsDir, { recursive: true });
@@ -318,10 +366,15 @@ export function createAttachmentUploadRegistry(options?: {
       }
 
       try {
-        // Rename only after the full body landed, so a torn upload never leaves a
-        // half file at the final path for the chat to pick up. The shared helper
-        // carries the bounded Windows sharing-violation retry.
-        await commitStagedAttachmentPart(partPath, destPath);
+        // Publish only after the full body landed, so a torn upload never
+        // leaves a half file at the final path for the chat to pick up. Pasted
+        // files commit non-destructively (atomic hardlink + UUID fallback on
+        // `EEXIST`) so a racing process's file can never be overwritten.
+        if (isPastedDest) {
+          destPath = await commitPastedAttachmentPart(partPath, destPath, attachmentsDir, entry.ext);
+        } else {
+          await commitStagedAttachmentPart(partPath, destPath);
+        }
       } catch (error) {
         await unlinkStagedAttachmentQuietly(partPath);
         logger?.warn?.("attachment_upload.rename_failed", {
@@ -333,7 +386,7 @@ export function createAttachmentUploadRegistry(options?: {
       logger?.debug?.("attachment_upload.stored", { deviceId: entry.deviceId, ext: entry.ext });
       writeJson(response, 200, { path: destPath });
     } finally {
-      if (reservedDestPath) activeDestPaths.delete(reservedDestPath);
+      if (reservedDestKey) activeDestPaths.delete(reservedDestKey);
     }
   };
 

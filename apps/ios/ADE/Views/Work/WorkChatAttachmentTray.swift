@@ -149,6 +149,12 @@ final class WorkPendingUploadPreviewStore {
   }
 }
 
+/// Folded big pastes carry `"user_prompt"` so hosts and DAEX Cloud expand
+/// them inline as prompt text rather than leaving them as plain file attachments.
+func workChatAttachmentIntent(_ attachment: WorkChatInputAttachment) -> String? {
+  (attachment.kind == .file && workComposerIsPastedTextFilename(attachment.filename)) ? "user_prompt" : nil
+}
+
 /// The refs a DAEX Cloud launch's first message shows its files with, from
 /// the phone's own attachments at Send: an image under a phone-only path
 /// whose thumbnail the pending-upload store holds (no machine has it yet),
@@ -159,7 +165,7 @@ func workCloudLaunchShownFiles(_ attachments: [WorkChatInputAttachment]) -> [Age
     if attachment.kind == .image, attachment.image != nil {
       return WorkPendingUploadPreviewStore.shared.register([attachment])[0]
     }
-    return AgentChatFileRef(path: attachment.filename, type: "file")
+    return AgentChatFileRef(path: attachment.filename, type: "file", intent: workChatAttachmentIntent(attachment))
   }
 }
 
@@ -508,7 +514,7 @@ func workChatStageAttachmentOnHost(
     )
     // Lowercase: the host ref parser drops any `type` that is not exactly
     // `image` or `file`.
-    return AgentChatFileRef(path: saved.path, type: "file")
+    return AgentChatFileRef(path: saved.path, type: "file", intent: workChatAttachmentIntent(attachment))
   }
   guard let dataUrl = workChatInputAttachmentDataURL(attachment) else {
     throw NSError(
@@ -544,7 +550,12 @@ func workChatCloudQueuedFiles(_ attachments: [WorkChatInputAttachment]) throws -
       throw NSError(domain: "ADE", code: 47, userInfo: [NSLocalizedDescriptionKey: "\(attachment.filename) isn't on this phone anymore. Attach it again."])
     }
     let contentType = attachment.uploadData == nil ? "image/jpeg" : attachment.mimeType
-    return CloudQueuedFile(name: attachment.filename, contentType: contentType, data: data)
+    return CloudQueuedFile(
+      name: attachment.filename,
+      contentType: contentType,
+      data: data,
+      intent: workChatAttachmentIntent(attachment)
+    )
   }
 }
 

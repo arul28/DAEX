@@ -220,14 +220,14 @@ import {
   rememberDraftAttachmentSource,
 } from "./draftAttachmentSources";
 import {
-  hasHeldAttachmentBytesInMemory,
-  heldAttachmentsToCarry,
   holdAttachmentBytes,
   isHeldAttachmentPath,
   releaseHeldAttachments,
-  type CarriedHeldAttachment,
 } from "./heldChatAttachments";
-import { registerAccountOwnedCache } from "../../state/accountOwnedCaches";
+import {
+  collectCopiedComposerAttachmentIds,
+  restoreCopiedComposerAttachments,
+} from "./composerAttachmentClipboard";
 import { ChatComposerShell } from "./ChatComposerShell";
 import { ComposerSmartLinkMenu } from "./ComposerSmartLinkMenu";
 import { smartLinkChipMarkSvg } from "./smartLinkChipMark";
@@ -521,66 +521,6 @@ const HEIC_CONVERSION_MESSAGES: Record<HeicConversionErrorCode, string> = {
 
 /** Why an attachment failed, as a person reads it, and whether the link to its machine dropped. */
 type AttachmentError = { text: string; connection: boolean };
-
-/**
- * Window-private registry of attachment chips copied from a composer.
- *
- * The OS clipboard carries only an opaque random handle (`id`), never a
- * filesystem path, so no external application can craft a clipboard payload
- * that attaches arbitrary files from disk. Held (`ade-held:`) files snapshot
- * their bytes so cut-and-paste or cross-composer copy-and-paste keeps working
- * after the source chip is removed.
- */
-type CopiedComposerAttachmentEntry = {
-  attachment: AgentChatFileRef;
-  carriedHeld: CarriedHeldAttachment | null;
-};
-const MAX_COPIED_COMPOSER_ATTACHMENTS = 32;
-const MAX_COPIED_HELD_BYTES_CHARS = 16 * 1024 * 1024;
-const copiedComposerAttachments = new Map<string, CopiedComposerAttachmentEntry>();
-
-registerAccountOwnedCache("copiedComposerAttachments", () => {
-  copiedComposerAttachments.clear();
-});
-
-function rememberCopiedComposerAttachment(
-  attachment: AgentChatFileRef,
-  machine: OpenProjectBinding | null,
-): string {
-  if (attachment.type !== "image-url" && !isHeldAttachmentPath(attachment.path) && !attachmentMachine(attachment.path)) {
-    rememberAttachmentMachine(attachment.path, machine);
-  }
-  const carriedHeld = isHeldAttachmentPath(attachment.path)
-    ? (heldAttachmentsToCarry([attachment.path], MAX_COPIED_HELD_BYTES_CHARS)[0] ?? null)
-    : null;
-  const id = typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
-    ? crypto.randomUUID()
-    : `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 12)}`;
-  copiedComposerAttachments.set(id, { attachment: { ...attachment }, carriedHeld });
-  for (const oldest of copiedComposerAttachments.keys()) {
-    if (copiedComposerAttachments.size <= MAX_COPIED_COMPOSER_ATTACHMENTS) break;
-    copiedComposerAttachments.delete(oldest);
-  }
-  return id;
-}
-
-function rewritePastedAttachmentTokens(
-  text: string,
-  replacements: ReadonlyMap<string, string>,
-): string {
-  if (!replacements.size) return text;
-  const matches = parseAttachmentTokens(text);
-  if (!matches.length) return text;
-  let out = "";
-  let cursor = 0;
-  for (const match of matches) {
-    const replacement = replacements.get(match.token);
-    if (!replacement) continue;
-    out += text.slice(cursor, match.start) + replacement;
-    cursor = match.end;
-  }
-  return out + text.slice(cursor);
-}
 
 /** The machine a file was going to, when it reads as installing an update. */
 type AttachmentMachineUpdating = { machineName: string; verdict: Extract<MachineUpdatingVerdict, { updating: true }> } | null;
@@ -3333,8 +3273,7 @@ function AgentChatComposerImpl({
   const cloudModeActive = cloudLaunch?.active ?? false;
   const cloudTargetLabel = cloudLaunch ? CLOUD_LANE_LABELS[cloudLaunch.provider] : "the cloud";
   // Neither Cursor Cloud nor Devin Cloud launch APIs accept file/image attachments yet.
-  const cloudFileAttachmentsDelivered = false;
-  const cloudLaunchUnsupportedAttachmentReason = cloudCanLaunch && cloudModeActive && !cloudFileAttachmentsDelivered && attachments.length > 0
+  const cloudLaunchUnsupportedAttachmentReason = cloudCanLaunch && cloudModeActive && attachments.length > 0
     ? `${cloudTargetLabel} doesn't support file or image attachments on launch. Remove them to send this chat.`
     : null;
   // Cursor-only controls (the service-tier picker) key off this, so a Devin
@@ -8213,20 +8152,11 @@ function AgentChatComposerImpl({
     const { text, labels } = serializeComposerDom(range.cloneContents());
     if (!text) return false;
 
-    const currentAttachments = attachmentsRef.current;
-    const attachmentIds = new Map<string, string>();
-    if (currentAttachments.length > 0 && text.includes("[")) {
-      const labeled = labelAttachments(currentAttachments);
-      for (let index = 0; index < labeled.length; index += 1) {
-        const label = labeled[index];
-        const attachment = currentAttachments[index];
-        if (!label || !attachment || !text.includes(label.token)) continue;
-        attachmentIds.set(
-          label.token,
-          rememberCopiedComposerAttachment(attachment, latestComposerMachineBindingRef.current),
-        );
-      }
-    }
+    const attachmentIds = collectCopiedComposerAttachmentIds(
+      text,
+      attachmentsRef.current,
+      latestComposerMachineBindingRef.current,
+    );
 
     clipboard.setData("text/plain", text);
     try {
@@ -8274,53 +8204,13 @@ function AgentChatComposerImpl({
 
     let pastedText = payload.text;
     if (payload.attachments?.length && !attachmentPersistenceUnavailableReason && !composerInputLocked) {
-      const nextAttachments = [...attachmentsRef.current];
-      const added: AgentChatFileRef[] = [];
-      const tokenMap = new Map<string, AgentChatFileRef>();
-      for (const ref of payload.attachments) {
-        const entry = copiedComposerAttachments.get(ref.id);
-        if (!entry) continue;
-        let resolved: AgentChatFileRef | null = null;
-        if (isHeldAttachmentPath(entry.attachment.path)) {
-          if (entry.carriedHeld) {
-            const heldPath = holdAttachmentBytes({
-              data: entry.carriedHeld.data,
-              filename: entry.carriedHeld.filename,
-              mimeType: entry.carriedHeld.mimeType,
-            });
-            if (heldPath) resolved = { ...entry.attachment, path: heldPath };
-          } else if (hasHeldAttachmentBytesInMemory(entry.attachment.path)) {
-            resolved = { ...entry.attachment };
-          }
-        } else {
-          resolved = { ...entry.attachment };
-        }
-        if (!resolved) continue;
-        const existing = nextAttachments.find((candidate) => candidate.path === resolved.path);
-        if (existing) {
-          tokenMap.set(ref.token, existing);
-        } else {
-          nextAttachments.push(resolved);
-          added.push(resolved);
-          tokenMap.set(ref.token, resolved);
-        }
-      }
-      if (tokenMap.size > 0) {
-        const nextLabels = labelAttachments(nextAttachments);
-        const tokenByPath = new Map<string, string>();
-        for (let index = 0; index < nextAttachments.length; index += 1) {
-          const item = nextAttachments[index];
-          const label = nextLabels[index];
-          if (item && label && !tokenByPath.has(item.path)) tokenByPath.set(item.path, label.token);
-        }
-        const replacements = new Map<string, string>();
-        for (const [sourceToken, resolved] of tokenMap) {
-          const destToken = tokenByPath.get(resolved.path);
-          if (destToken && destToken !== sourceToken) replacements.set(sourceToken, destToken);
-        }
-        pastedText = rewritePastedAttachmentTokens(payload.text, replacements);
-        for (const attachment of added) onAddAttachment(attachment);
-      }
+      const pasted = restoreCopiedComposerAttachments({
+        text: payload.text,
+        refs: payload.attachments,
+        existingAttachments: attachmentsRef.current,
+      });
+      pastedText = pasted.text;
+      for (const attachment of pasted.added) onAddAttachment(attachment);
     }
 
     event.preventDefault();
@@ -8947,8 +8837,7 @@ function AgentChatComposerImpl({
         modelReady: cloudModelReady,
         // The launch prompt carries typed text and issue context; file/image
         // attachments are blocked honestly rather than silently dropped.
-        hasContent: trimmed.length > 0 || contextAttachmentCount > 0
-          || (cloudFileAttachmentsDelivered && attachments.length > 0),
+        hasContent: trimmed.length > 0 || contextAttachmentCount > 0,
         unsupportedAttachmentReason: cloudLaunchUnsupportedAttachmentReason,
       });
       if (block) {
@@ -8986,7 +8875,7 @@ function AgentChatComposerImpl({
     closeCommandMenu();
     if (attachmentSessionRef.current === null) draftSendOpensSessionRef.current = true;
     onSubmit();
-  }, [sendBlocked, onSendBlocked, activeTurnHasContent, closeCommandMenu, attachments.length, backgroundLaunchBusy, busy, cloudFileAttachmentsDelivered, cloudLaunchUnsupportedAttachmentReason, cloudSessionLinked, composerInputLocked, contextAttachmentCount, contextAttachments, cloudCanLaunch, cloudHasEligibleModels, cloudModeActive, cloudModelReady, getComposerDraft, onDraftChange, onSubmit, onSubmitBlocked, onSubmitToCloud, pendingImageAttachments.length, pendingInput, pendingRedirectActive, parallelChatMode, parallelLaunchBusy, parallelModelSlots.length, singleModelBlockedMessage, singleModelReady]);
+  }, [sendBlocked, onSendBlocked, activeTurnHasContent, closeCommandMenu, attachments.length, backgroundLaunchBusy, busy, cloudLaunchUnsupportedAttachmentReason, cloudSessionLinked, composerInputLocked, contextAttachmentCount, contextAttachments, cloudCanLaunch, cloudHasEligibleModels, cloudModeActive, cloudModelReady, getComposerDraft, onDraftChange, onSubmit, onSubmitBlocked, onSubmitToCloud, pendingImageAttachments.length, pendingInput, pendingRedirectActive, parallelChatMode, parallelLaunchBusy, parallelModelSlots.length, singleModelBlockedMessage, singleModelReady]);
 
   const submitActiveTurnDraft = useCallback(() => {
     if (effectiveActiveTurnSendMode === "queue") {
@@ -9077,12 +8966,11 @@ function AgentChatComposerImpl({
       hasEligibleModels: cloudHasEligibleModels,
       modelReady: cloudModelReady,
       // Match the predicate of the path the send will actually take: a fresh
-      // launch delivers text + issue context + file attachments, while a
-      // linked reply rides submit, which accepts composer context and folded
-      // pasted prompts, but not ordinary file-only payloads.
+      // launch delivers text + issue context (file/image attachments are blocked
+      // on launch), while a linked reply rides submit, which accepts composer
+      // context and folded pasted prompts, but not ordinary file-only payloads.
       hasContent: cloudCanLaunch
         ? draft.trim().length > 0 || contextAttachmentCount > 0
-          || (cloudFileAttachmentsDelivered && attachments.length > 0)
         : hasComposerContextContent || hasPastedTextPromptAttachment(attachments),
       unsupportedAttachmentReason: cloudLaunchUnsupportedAttachmentReason,
     })

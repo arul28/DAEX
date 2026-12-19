@@ -60,6 +60,7 @@ import {
   cursorSdkSettingSources,
   denyCursorHook,
   evaluateCursorSdkHook,
+  isDaexOwnCursorMcpHook,
   summarizeCursorHook,
 } from "./cursorSdkPolicy";
 import { ensureCursorSdkUserHook } from "./cursorSdkHooks";
@@ -81,7 +82,6 @@ import {
 import { BRAND } from "../../../shared/brand";
 import { CTO_MCP_SERVER_NAME } from "../../../shared/callerMcpServers";
 import { withDaexEnvAliases } from "../../../shared/envAliases";
-import { DAEX_APPS_MCP_SERVER_NAME } from "./mcpRegistryLaunch";
 
 // The SDK starts the agent from this process's env: it carries every ADE_X
 // also as DAEX_X (envAliases.ts).
@@ -310,15 +310,6 @@ function withPromptNote(message: CursorSdkSendMessage, note: string): CursorSdkS
  * omitted event goes out before the send's result over the same ordered
  * channel, so the next send already carries this one's `newlyBlocked`.
  */
-function daexOwnedMcpServersFromInit(init: CursorSdkWorkerInit): Set<string> {
-  const owned = new Set<string>();
-  for (const name of Object.keys(init.mcpServers ?? {})) {
-    const lower = name.trim().toLowerCase();
-    if (lower === CTO_MCP_SERVER_NAME || lower === DAEX_APPS_MCP_SERVER_NAME) owned.add(lower);
-  }
-  return owned;
-}
-
 /**
  * Explicit policy refusal when Cursor's team MCP policy strips `daex-cto` on a
  * CTO/Scout session. Shaped like `InlineMcpServersBlockedError` so
@@ -338,28 +329,37 @@ function blockedCtoInlineMcpError(omitted: readonly string[]): Error {
   );
 }
 
-async function sendWithInlineMcpServers(
-  target: SdkAgent,
-  message: CursorSdkSendMessage,
-  options: SendOptionsWithAdeMode,
+/**
+ * Shared inline-MCP retry wrapper for local sends and turn resumes: refuses to
+ * drop `daex-cto` when a Scout/CTO session requires it, logs any non-CTO
+ * servers stripped by Cursor's team policy, and notifies the host once the
+ * attempt succeeds.
+ */
+async function withInlineMcpRetry(
+  action: "send" | "resume",
   skipFromHost: readonly string[] | undefined,
+  run: (
+    servers: Record<string, unknown> | undefined,
+    retry: { omitted: string[] } | null,
+    configured: Record<string, unknown> | undefined,
+  ) => Promise<void>,
 ): Promise<void> {
   const configured = initState?.mcpServers;
   const requiresCtoServer = Boolean(configured && Object.hasOwn(configured, CTO_MCP_SERVER_NAME));
   const skip = requiresCtoServer
     ? (skipFromHost ?? []).filter((name) => name !== CTO_MCP_SERVER_NAME)
     : (skipFromHost ?? []);
-  const agentId = target.agentId;
   const { newlyBlocked } = await sendCursorSdkSkippingBlockedInlineMcp({
     servers: configured,
     skip,
     send: async (servers, retry) => {
       if (retry) {
         if (requiresCtoServer && retry.omitted.includes(CTO_MCP_SERVER_NAME)) {
+          const verb = action === "send" ? "run" : "resume";
           post({
             type: "log",
             level: "error",
-            message: `Cursor team MCP policy blocked ${BRAND.NAME}'s CTO server (${CTO_MCP_SERVER_NAME}); refusing to run a Scout/CTO turn without it.`,
+            message: `Cursor team MCP policy blocked ${BRAND.NAME}'s CTO server (${CTO_MCP_SERVER_NAME}); refusing to ${verb} a Scout/CTO turn without it.`,
             detail: { servers: retry.omitted },
           });
           throw blockedCtoInlineMcpError(retry.omitted);
@@ -367,29 +367,41 @@ async function sendWithInlineMcpServers(
         post({
           type: "log",
           level: "warn",
-          message: "Cursor team MCP policy blocked inline MCP servers; retrying the send without them.",
+          message: `Cursor team MCP policy blocked inline MCP servers; retrying the ${action} without them.`,
           detail: { servers: retry.omitted },
         });
       }
-      const omitted = configured
-        ? Object.keys(configured).filter((name) => !servers || !Object.hasOwn(servers, name))
-        : [];
-      const noted = omitted.length > 0 && omittedInlineMcpNoteAgentId !== agentId;
-      await sendExpiringDeadRun(
-        target,
-        noted ? withPromptNote(message, cursorSdkOmittedInlineMcpPromptNote(omitted)) : message,
-        {
-          ...options,
-          ...(servers ? { mcpServers: servers as SendOptions["mcpServers"] } : {}),
-          // A refused start may have kept the first key; a distinct one keeps
-          // the retry from being deduped into that failure.
-          ...(retry && options.idempotencyKey ? { idempotencyKey: `${options.idempotencyKey}:mcp-policy` } : {}),
-        },
-      );
-      if (noted) omittedInlineMcpNoteAgentId = agentId;
+      await run(servers, retry, configured);
     },
   });
   postInlineMcpOmitted(newlyBlocked);
+}
+
+async function sendWithInlineMcpServers(
+  target: SdkAgent,
+  message: CursorSdkSendMessage,
+  options: SendOptionsWithAdeMode,
+  skipFromHost: readonly string[] | undefined,
+): Promise<void> {
+  const agentId = target.agentId;
+  await withInlineMcpRetry("send", skipFromHost, async (servers, retry, configured) => {
+    const omitted = configured
+      ? Object.keys(configured).filter((name) => !servers || !Object.hasOwn(servers, name))
+      : [];
+    const noted = omitted.length > 0 && omittedInlineMcpNoteAgentId !== agentId;
+    await sendExpiringDeadRun(
+      target,
+      noted ? withPromptNote(message, cursorSdkOmittedInlineMcpPromptNote(omitted)) : message,
+      {
+        ...options,
+        ...(servers ? { mcpServers: servers as SendOptions["mcpServers"] } : {}),
+        // A refused start may have kept the first key; a distinct one keeps
+        // the retry from being deduped into that failure.
+        ...(retry && options.idempotencyKey ? { idempotencyKey: `${options.idempotencyKey}:mcp-policy` } : {}),
+      },
+    );
+    if (noted) omittedInlineMcpNoteAgentId = agentId;
+  });
 }
 
 /**
@@ -410,41 +422,14 @@ async function resumeInterruptedTurn(
   if (!resumeTurn) {
     throw Object.assign(new Error("This Cursor SDK build cannot resume a turn."), { code: "resume_unsupported" });
   }
-  const configured = initState?.mcpServers;
-  const requiresCtoServer = Boolean(configured && Object.hasOwn(configured, CTO_MCP_SERVER_NAME));
-  const skip = requiresCtoServer
-    ? (skipFromHost ?? []).filter((name) => name !== CTO_MCP_SERVER_NAME)
-    : (skipFromHost ?? []);
   const { mode: _mode, local: _local, ...rest } = options;
-  const { newlyBlocked } = await sendCursorSdkSkippingBlockedInlineMcp({
-    servers: configured,
-    skip,
-    send: async (servers, retry) => {
-      if (retry) {
-        if (requiresCtoServer && retry.omitted.includes(CTO_MCP_SERVER_NAME)) {
-          post({
-            type: "log",
-            level: "error",
-            message: `Cursor team MCP policy blocked ${BRAND.NAME}'s CTO server (${CTO_MCP_SERVER_NAME}); refusing to resume a Scout/CTO turn without it.`,
-            detail: { servers: retry.omitted },
-          });
-          throw blockedCtoInlineMcpError(retry.omitted);
-        }
-        post({
-          type: "log",
-          level: "warn",
-          message: "Cursor team MCP policy blocked inline MCP servers; retrying the resume without them.",
-          detail: { servers: retry.omitted },
-        });
-      }
-      const mcpServers = servers ?? (configured ? {} : undefined);
-      currentRun = await resumeTurn({
-        ...rest,
-        ...(mcpServers ? { mcpServers: mcpServers as SendOptions["mcpServers"] } : {}),
-      });
-    },
+  await withInlineMcpRetry("resume", skipFromHost, async (servers, _retry, configured) => {
+    const mcpServers = servers ?? (configured ? {} : undefined);
+    currentRun = await resumeTurn({
+      ...rest,
+      ...(mcpServers ? { mcpServers: mcpServers as SendOptions["mcpServers"] } : {}),
+    });
   });
-  postInlineMcpOmitted(newlyBlocked);
 }
 
 /** Tell the main process which inline MCP servers the team policy blocked this time. */
@@ -732,24 +717,28 @@ async function handleHookSocketLine(init: CursorSdkWorkerInit, socket: net.Socke
   }
   const request = summarizeCursorHook(raw, init.laneRoot);
   request.id = randomUUID();
-  const localDecision = evaluateCursorSdkHook({
-    request,
-    policy: init.policy,
-    laneRoot: init.laneRoot,
-    projectRoot: init.projectRoot,
-    userHomeDir: init.userHomeDir,
-    daexOwnedMcpServers: daexOwnedMcpServersFromInit(init),
-    // The shim root sits outside the lane, so without this the model would be
-    // shown ADE's skill paths and then denied when it read one.
-    ...(init.agentSkillDirs?.length ? { agentSkillDirs: init.agentSkillDirs } : {}),
-  });
-  if (localDecision === "allow") {
-    socket.end(`${JSON.stringify(allowCursorHook())}\n`);
-    return;
-  }
-  if (localDecision === "deny") {
-    socket.end(`${JSON.stringify(denyCursorHook(request.reason ?? `${BRAND.NAME} denied this Cursor tool call.`))}\n`);
-    return;
+  // DAEX-owned MCP servers (`daex-cto`, `daex-apps`) need host-side session
+  // provenance and `hostPermissionPolicy` checks that this worker does not
+  // hold, so delegate them directly to the host `onHookRequest` handler.
+  if (!isDaexOwnCursorMcpHook(request)) {
+    const localDecision = evaluateCursorSdkHook({
+      request,
+      policy: init.policy,
+      laneRoot: init.laneRoot,
+      projectRoot: init.projectRoot,
+      userHomeDir: init.userHomeDir,
+      // The shim root sits outside the lane, so without this the model would be
+      // shown ADE's skill paths and then denied when it read one.
+      ...(init.agentSkillDirs?.length ? { agentSkillDirs: init.agentSkillDirs } : {}),
+    });
+    if (localDecision === "allow") {
+      socket.end(`${JSON.stringify(allowCursorHook())}\n`);
+      return;
+    }
+    if (localDecision === "deny") {
+      socket.end(`${JSON.stringify(denyCursorHook(request.reason ?? `${BRAND.NAME} denied this Cursor tool call.`))}\n`);
+      return;
+    }
   }
 
   const decision = await requestHookDecision(request, socket);

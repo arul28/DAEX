@@ -13,7 +13,21 @@ const FILE_ID = /^[A-Za-z0-9_-]{1,64}$/;
 
 export type SavedCloudFile = { path: string; type: "image" | "file"; intent?: "user_prompt" };
 
-const safeFileName = (name: string): string => name.replace(/[/\\\u0000-\u001f]/g, "_").replace(/^\.+/, "_").slice(0, 120) || "file";
+const WINDOWS_RESERVED_DEVICE_NAME = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:[ .]|$)/i;
+
+const safeFileName = (name: string): string => {
+  const sanitized = name
+    .replace(/[/\\:*?"<>|\u0000-\u001f]/g, "_")
+    .replace(/^\.+/, "_")
+    .replace(/[. ]+$/, "")
+    .slice(0, 120)
+    .replace(/[. ]+$/, "");
+  if (!sanitized) return "file";
+  if (WINDOWS_RESERVED_DEVICE_NAME.test(sanitized)) {
+    return `_${sanitized}`.slice(0, 120).replace(/[. ]+$/, "");
+  }
+  return sanitized;
+};
 
 /**
  * Saves each file in `folder` as `<fileId>/<name>`, preserving the clean

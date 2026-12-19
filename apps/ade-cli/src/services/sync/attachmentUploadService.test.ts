@@ -236,6 +236,59 @@ describe("attachmentUploadService", () => {
     expect(path.basename(traversal.path)).not.toBe(pastedName);
   });
 
+  it("never overwrites a pasted-<epoch>.<ext> file created concurrently by another process during upload", async () => {
+    const pastedName = "pasted-1797702080650.txt";
+    const issued = registry.issue({ projectRoot: tempRoot, filename: pastedName });
+
+    // Stream the upload so the server reserves `pastedName` and opens its `.part`
+    // file, then simulate another process creating `pastedName` on disk before
+    // this upload finishes and commits.
+    const result = await new Promise<{ status: number; body: string }>((resolve, reject) => {
+      const req = http.request(
+        `${baseUrl}${ATTACHMENT_UPLOAD_PATH}`,
+        {
+          method: "POST",
+          headers: {
+            authorization: `Bearer ${issued.ticket}`,
+            "transfer-encoding": "chunked",
+          },
+        },
+        (res) => {
+          let body = "";
+          res.setEncoding("utf8");
+          res.on("data", (chunk) => { body += chunk; });
+          res.on("end", () => resolve({ status: res.statusCode ?? 0, body }));
+        },
+      );
+      req.on("error", reject);
+      req.write("part-one-");
+      // Poll briefly via immediate turns until the server has created the `.part` file.
+      const waitForPart = (attempts: number) => {
+        const entries = listedAttachments();
+        if (entries.some((name) => name.endsWith(".part"))) {
+          fs.writeFileSync(path.join(attachmentsDir(), pastedName), "other process body");
+          req.end("part-two");
+          return;
+        }
+        if (attempts <= 0) {
+          req.destroy(new Error("timed out waiting for .part file"));
+          return;
+        }
+        setImmediate(() => waitForPart(attempts - 1));
+      };
+      waitForPart(2000);
+    });
+
+    expect(result.status).toBe(200);
+    const parsed = JSON.parse(result.body) as { path: string };
+    expect(path.dirname(parsed.path)).toBe(path.resolve(attachmentsDir()));
+    expect(path.basename(parsed.path)).not.toBe(pastedName);
+    expect(path.extname(parsed.path)).toBe(".txt");
+    expect(fs.readFileSync(path.join(attachmentsDir(), pastedName), "utf8")).toBe("other process body");
+    expect(fs.readFileSync(parsed.path, "utf8")).toBe("part-one-part-two");
+    expect(listedAttachments().filter((name) => name.endsWith(".part"))).toEqual([]);
+  });
+
   it("refuses to issue a ticket without a project root", () => {
     expect(() => registry.issue({ projectRoot: "   ", filename: "a.png" })).toThrow(
       /project root/i,

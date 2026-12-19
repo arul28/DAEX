@@ -18,7 +18,7 @@
  *   (~10 est. tokens/tool) callable via `call_mcp_tool`.
  */
 
-export const DAEX_CTO_MCP_SERVER_NAME = "daex-cto" as const;
+import { CTO_MCP_SERVER_NAME } from "../../../shared/callerMcpServers";
 
 /** Antigravity MCP tool `_meta` key supported since `agy 1.3.3` (`ListTools-range1`). */
 export const ANTIGRAVITY_ALWAYS_LOAD_META_KEY = "antigravity/alwaysLoad" as const;
@@ -105,7 +105,7 @@ export function measureAntigravityToolTokens(
     forceAllEager?: boolean;
   },
 ): AntigravityToolBudgetMeasurement {
-  const serverName = options?.serverName ?? DAEX_CTO_MCP_SERVER_NAME;
+  const serverName = options?.serverName ?? CTO_MCP_SERVER_NAME;
   const forceAllEager = options?.forceAllEager === true;
   let eagerCount = 0;
   let lazyCount = 0;

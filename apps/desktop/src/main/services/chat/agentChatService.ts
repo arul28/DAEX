@@ -1854,7 +1854,7 @@ import {
 } from "../../../shared/crossMachineHandoff";
 import { gitRemoteIdentity, resolveGithubSshAliasUrl } from "../github/githubSshAlias";
 import { stripAnsi } from "../../../shared/ansiStrip";
-import type { createCtoStateService, CtoMemoryContextSectionId } from "../cto/ctoStateService";
+import { foldCtoPreferenceProvider, type createCtoStateService, type CtoMemoryContextSectionId } from "../cto/ctoStateService";
 import type { CtoMemoryService, CtoTidyMergeRunner } from "../cto/ctoMemoryService";
 import { TIDY_MERGE_JSON_SCHEMA } from "../cto/ctoMemoryTidy";
 import type { CtoLearnedPayload } from "../cto/ctoLearningService";
@@ -1937,6 +1937,7 @@ import { PI_ROUTE_PROVIDER_ID } from "./harnessRouteLaunch";
 import { checkKimiWindowsPrerequisites, resolveAcpExecutable } from "../ai/acpExecutables";
 import { checkGrokPermissionNeutralization } from "../ai/grokPermissionPreflight";
 import { isAcpAuthError, recordAcpAuthProbeResult } from "../ai/acpAuthProbe";
+import { envRequiresPrivateAcpProcess } from "./acpHost/acpSessionPool";
 import {
   acpAgentErrorText,
   acpDialectFor,
@@ -2100,6 +2101,7 @@ import {
 } from "./cursorModelSelection";
 import { discoverDroidSdkModelDescriptors } from "./droidModelsDiscovery";
 import {
+  PI_APPROVAL_ALLOW,
   createPiSdkEventMapperState,
   mapPiSdkEventToChatEvents,
   mapPiSdkRunResultToDoneEvent,
@@ -2422,12 +2424,15 @@ import {
   claudeToolNeedsApproval,
   claudeAllowRulesCoverTool,
   claudeToolNeedsHostAsk,
-  matchAcpDaexOwnMcpTool,
-  normalizeDaexOwnMcpServerName,
   normalizeToolNameForApproval,
-  parseDaexOwnMcpToolName,
   readClaudeAllowRules,
 } from "./claudeToolGate";
+import {
+  matchAcpDaexOwnMcpTool,
+  normalizeDaexOwnMcpServerName,
+  parseDaexOwnMcpToolName,
+  type DaexOwnMcpServerName,
+} from "./daexOwnMcpTool";
 import {
   codexApprovalAutoAccepts,
   permissionPolicyDeniesByFallback,
@@ -2559,6 +2564,43 @@ const HOST_SESSION_CONFIG_SURFACE: AgentChatSession["surface"] = "personal";
 function hostSessionConfigApplies(surface: AgentChatSession["surface"] | undefined): boolean {
   return (surface ?? "work") === HOST_SESSION_CONFIG_SURFACE;
 }
+
+const CTO_READ_ONLY_TOOL_RE = /^(?:get|list|read|search|inspect|recall|gitGet|gitList|gitStatus$|gitStashList$|loadCtoTools$|simulate(?:Automation|Merge)$|runConflictPrediction$)/;
+
+function ctoToolAnnotationsFor(name: string): LocalHttpMcpToolAnnotations | undefined {
+  return CTO_READ_ONLY_TOOL_RE.test(name) ? { readOnlyHint: true } : undefined;
+}
+
+/**
+ * Hard advertised-tool caps for HTTP MCP providers that inject every tool
+ * eagerly against 128-tool model caps (leaving headroom for built-in tools
+ * and other MCP servers while keeping `callCtoTool` reachable for all 155).
+ */
+const CTO_HTTP_MCP_COMPACT_MAX_TOOLS: Readonly<Partial<Record<AgentChatProvider, number>>> = {
+  copilot: 98,
+  opencode: 104,
+  pi: 100,
+  muse: 100,
+  qwen: 100,
+  kimi: 100,
+  grok: 100,
+  devin: 100,
+};
+
+/** Built-in OpenCode file/shell permission actions that must never match as DAEX MCP tools. */
+const OPENCODE_NON_MCP_ACTIONS: ReadonlySet<string> = new Set([
+  "edit",
+  "write",
+  "shell",
+  "bash",
+  "external_directory",
+  "patch",
+  "delete",
+  "read",
+  "glob",
+  "grep",
+  "webfetch",
+]);
 
 /** Sessions already warned about, so a rehydrate loop cannot repeat the line. */
 const hostSessionConfigDropWarned = new Set<string>();
@@ -15337,7 +15379,7 @@ export function createAgentChatService(args: {
       if (!support || support.unsupportedTransports.includes("stdio")) return null;
       return {
         servers: hasActiveComposioApps(adeHome, { machineKey, isCloud, isPersonalChat: true })
-          ? { [DAEX_APPS_MCP_SERVER_NAME]: daexAppsBridgeServer(undefined, { isPersonalChat: true }) }
+          ? { [DAEX_APPS_MCP_SERVER_NAME]: daexAppsBridgeServer(undefined, { isPersonalChat: true, adeHome }) }
           : {},
         gaps: [],
         withheld: [],
@@ -15600,6 +15642,44 @@ export function createAgentChatService(args: {
       }
     }
     return out;
+  };
+
+  /**
+   * Whether `server` (`daex-cto` or `daex-apps`) is a DAEX-managed MCP server
+   * genuinely launched on this session that may auto-approve without a generic
+   * harness permission card (when no host `permissionPolicy` overrides it).
+   */
+  const canAutoApproveDaexOwnMcpServer = (
+    managed: ManagedChatSession,
+    server: DaexOwnMcpServerName,
+    options?: { readOnly?: boolean },
+  ): boolean => {
+    if (server === CTO_MCP_SERVER_NAME) {
+      return Boolean(managed.httpMcpServers.cto);
+    }
+    if (managed.session.sideChatParentSessionId) return false;
+    if (
+      options?.readOnly === true
+      || managed.session.permissionMode === "plan"
+      || managed.session.interactionMode === "plan"
+    ) {
+      return false;
+    }
+    if (
+      managed.session.mcpServers
+      && Object.keys(managed.session.mcpServers).some(
+        (key) => normalizeDaexOwnMcpServerName(key) === DAEX_APPS_MCP_SERVER_NAME,
+      )
+    ) {
+      return false;
+    }
+    const launched = mcpRegistryLaunchedBySession.get(managed);
+    const launchedApps = Boolean(
+      launched
+      && launched.epoch === runtimeTeardownEpoch(managed)
+      && launched.passed.has(DAEX_APPS_MCP_SERVER_NAME),
+    );
+    return launchedApps || Boolean(bridgeCredentials.get(managed)?.["\u0000apps"]);
   };
 
   /**
@@ -24637,6 +24717,26 @@ export function createAgentChatService(args: {
     requestId: string,
     payload: PiSdkUiRequestPayload,
   ): void => {
+    if (payload.origin === "approval" && payload.sourceId) {
+      const daexOwnMcp = parseDaexOwnMcpToolName(payload.sourceId);
+      if (daexOwnMcp) {
+        const hostPolicy = managed.session.permissionPolicy ?? null;
+        if (hostPolicy) {
+          const verdict = evaluateMcpToolApprovalPolicy(hostPolicy, daexOwnMcp.server, daexOwnMcp.tool);
+          if (verdict === "deny") {
+            runtime.sdk.respondToUi(requestId, { ok: false });
+            return;
+          }
+          if (verdict === "allow") {
+            runtime.sdk.respondToUi(requestId, { ok: true, value: PI_APPROVAL_ALLOW });
+            return;
+          }
+        } else if (canAutoApproveDaexOwnMcpServer(managed, daexOwnMcp.server)) {
+          runtime.sdk.respondToUi(requestId, { ok: true, value: PI_APPROVAL_ALLOW });
+          return;
+        }
+      }
+    }
     const request = piUiRequestToPendingInput(requestId, payload, runtime.activeTurnId ?? null);
     let answered = false;
     managed.localPendingInputs.set(requestId, {
@@ -37158,11 +37258,6 @@ export function createAgentChatService(args: {
     return shape && typeof shape === "object" && !Array.isArray(shape) ? shape : {};
   };
 
-  const CTO_READ_ONLY_TOOL_RE = /^(?:get|list|read|search|inspect|recall|gitGet|gitList|gitStatus$|gitStashList$|loadCtoTools$|simulate(?:Automation|Merge)$|runConflictPrediction$)/;
-
-  const ctoToolAnnotationsFor = (name: string): LocalHttpMcpToolAnnotations | undefined =>
-    CTO_READ_ONLY_TOOL_RE.test(name) ? { readOnlyHint: true } : undefined;
-
   /**
    * Builds the advertised CTO tool map sized for the session's HTTP MCP
    * provider. Antigravity, Cursor, and Droid receive all 155 tools (Antigravity
@@ -37175,21 +37270,10 @@ export function createAgentChatService(args: {
   const createCtoHttpMcpToolMap = (managed: ManagedChatSession): CtoOperatorToolMap | null => {
     const runtimeTools = createCtoRuntimeToolMap(managed);
     if (!runtimeTools) return null;
-    switch (managed.session.provider) {
-      case "copilot":
-        return filterCtoCompactAdvertisedTools(runtimeTools, managed.ctoToolPacks, { maxTools: 98 });
-      case "opencode":
-        return filterCtoCompactAdvertisedTools(runtimeTools, managed.ctoToolPacks, { maxTools: 104 });
-      case "pi":
-      case "muse":
-      case "qwen":
-      case "kimi":
-      case "grok":
-      case "devin":
-        return filterCtoCompactAdvertisedTools(runtimeTools, managed.ctoToolPacks, { maxTools: 100 });
-      default:
-        return applyCtoToolPackVisibility(runtimeTools, managed.ctoToolPacks);
-    }
+    const maxTools = CTO_HTTP_MCP_COMPACT_MAX_TOOLS[managed.session.provider];
+    return maxTools !== undefined
+      ? filterCtoCompactAdvertisedTools(runtimeTools, managed.ctoToolPacks, { maxTools })
+      : applyCtoToolPackVisibility(runtimeTools, managed.ctoToolPacks);
   };
 
   /**
@@ -37360,7 +37444,7 @@ export function createAgentChatService(args: {
           runtime.dynamicTools.set(codexDynamicToolKey(namespace, name), toolDefinition);
         }
         const supportsSearch = codexModelSupportsToolSearch(managed.session.model, {
-          hasCustomRoute: Boolean(managed.session.presetId?.trim()),
+          hasCustomRoute: Boolean(managed.session.presetId?.trim() || managed.session.credentialId?.trim()),
         });
         if (supportsSearch) {
           const advertised = applyCtoToolPackVisibility(runtimeTools, managed.ctoToolPacks);
@@ -37468,7 +37552,7 @@ export function createAgentChatService(args: {
       const instance = (server as unknown as {
         instance?: {
           _registeredTools?: Record<string, { description?: string; _meta?: Record<string, unknown> }>;
-          sendToolListChanged?: () => Promise<void>;
+          sendToolListChanged?: () => void | Promise<void>;
         };
       }).instance;
       if (!instance) return;
@@ -37483,9 +37567,26 @@ export function createAgentChatService(args: {
             "anthropic/alwaysLoad": alwaysLoad,
           };
         }
+      } else {
+        logger.warn("agent_chat.claude_cto_registered_tools_missing", {
+          sessionId: managed.session.id,
+          toolSet,
+        });
       }
       if (typeof instance.sendToolListChanged === "function") {
-        void instance.sendToolListChanged().catch(() => {});
+        try {
+          void Promise.resolve(instance.sendToolListChanged()).catch((error: unknown) => {
+            logger.warn("agent_chat.claude_cto_tool_list_changed_failed", {
+              sessionId: managed.session.id,
+              error: getErrorMessage(error),
+            });
+          });
+        } catch (error) {
+          logger.warn("agent_chat.claude_cto_tool_list_changed_failed", {
+            sessionId: managed.session.id,
+            error: getErrorMessage(error),
+          });
+        }
       }
     };
     claudeSdkMcpRefreshers.set(managed, refreshers);
@@ -46255,28 +46356,31 @@ export function createAgentChatService(args: {
     // `call_mcp_tool` / `mcp_daex-cto_*`, Grok `daex-cto__*`, Qwen, Kimi, Devin).
     // `matchAcpDaexOwnMcpTool` strictly refuses file locations, shell commands,
     // and third-party servers.
-    const daexOwnMcp = matchAcpDaexOwnMcpTool(pending.toolCall as {
-      kind?: unknown;
-      name?: unknown;
-      title?: unknown;
-      locations?: unknown;
-      _meta?: unknown;
-      rawInput?: unknown;
-    });
+    const daexOwnMcp = matchAcpDaexOwnMcpTool(pending.toolCall);
     const hostPolicy = managed.session.permissionPolicy ?? null;
+    let hostPolicyRequiresAsk = false;
     if (daexOwnMcp) {
-      const daexServerActive = daexOwnMcp.server === DAEX_APPS_MCP_SERVER_NAME
-        || Boolean(managed.httpMcpServers.cto);
-      const mcpPolicyVerdict = hostPolicy
-        ? evaluateMcpToolApprovalPolicy(hostPolicy, daexOwnMcp.server, daexOwnMcp.tool)
-        : null;
-      if (mcpPolicyVerdict === "deny") {
-        const reject = chooseProviderOption(acpProviderOptions(pending), "decline");
-        if (reject) pending.select(reject.id);
-        else pending.cancel();
-        return;
-      }
-      if (daexServerActive && (mcpPolicyVerdict === "allow" || !permissionPolicyDeniesByFallback(managed.session))) {
+      if (hostPolicy) {
+        const mcpPolicyVerdict = evaluateMcpToolApprovalPolicy(hostPolicy, daexOwnMcp.server, daexOwnMcp.tool);
+        if (mcpPolicyVerdict === "deny") {
+          const reject = chooseProviderOption(acpProviderOptions(pending), "decline");
+          if (reject) pending.select(reject.id);
+          else pending.cancel();
+          return;
+        }
+        if (mcpPolicyVerdict === "allow") {
+          const allowOwn = fullAccessAllowOption(acpProviderOptions(pending));
+          if (allowOwn) {
+            pending.select(allowOwn.id);
+            return;
+          }
+        }
+        hostPolicyRequiresAsk = true;
+      } else if (
+        canAutoApproveDaexOwnMcpServer(managed, daexOwnMcp.server, {
+          readOnly: runtime.permissionMode === "plan",
+        })
+      ) {
         const allowOwn = fullAccessAllowOption(acpProviderOptions(pending));
         if (allowOwn) {
           pending.select(allowOwn.id);
@@ -46286,24 +46390,28 @@ export function createAgentChatService(args: {
     } else if (hostPolicy) {
       const metaRecord = asRecord(pending.toolCall._meta);
       const xaiMeta = asRecord(metaRecord?.["x.ai/tool"]);
-      const policyToolName = (
-        typeof (pending.toolCall as { name?: unknown }).name === "string"
-          ? (pending.toolCall as { name?: string }).name!.trim()
-          : ""
-      )
+      const policyToolName = pending.toolCall.name?.trim()
         || (typeof metaRecord?.toolName === "string" ? metaRecord.toolName.trim() : "")
         || (typeof xaiMeta?.name === "string" ? xaiMeta.name.trim() : "")
         || String(pending.toolCall.title ?? "").trim();
       if (policyToolName) {
         const paths = (pending.toolCall.locations ?? [])
-          .map((loc) => (loc && typeof loc === "object" && typeof (loc as { path?: unknown }).path === "string"
-            ? (loc as { path: string }).path
-            : ""))
+          .map((loc) => loc?.path?.trim() ?? "")
           .filter(Boolean);
         const verdict = evaluatePermissionPolicy(hostPolicy, {
           toolName: policyToolName,
           provider: runtime.provider,
           paths,
+          isPathWithinRoot: (root, candidate, base) => {
+            const resolveBase = base || runtime.sessionCwd || managed.laneWorktreePath || null;
+            const resolved = path.isAbsolute(candidate)
+              ? candidate
+              : resolveBase
+                ? path.resolve(resolveBase, candidate)
+                : null;
+            if (!resolved) return false;
+            return codexApprovalPathStaysWithinRoot(root, resolved);
+          },
         });
         if (verdict === "deny") {
           const reject = chooseProviderOption(acpProviderOptions(pending), "decline");
@@ -46318,6 +46426,14 @@ export function createAgentChatService(args: {
             return;
           }
         }
+        hostPolicyRequiresAsk = true;
+      } else if (hostPolicy.fallback === "deny") {
+        const reject = chooseProviderOption(acpProviderOptions(pending), "decline");
+        if (reject) pending.select(reject.id);
+        else pending.cancel();
+        return;
+      } else {
+        hostPolicyRequiresAsk = true;
       }
     }
     // Full access (whatever the dialect could be told server-side). Answer the
@@ -46325,17 +46441,20 @@ export function createAgentChatService(args: {
     // turn with dozens of bare "Accepted" rows (ADE-303). Transcripts saved
     // before this hide those cards (`autoApproved` in chatTranscriptRows.ts).
     // Only an allow is ever sent; a request that offers none still shows its card.
-    const autoAllow = fullAccessAutoAllow(managed, acpProviderOptions(pending), { acpRuntime: runtime });
-    if (autoAllow) {
-      pending.select(autoAllow.id);
-      return;
+    if (!hostPolicyRequiresAsk) {
+      const autoAllow = fullAccessAutoAllow(managed, acpProviderOptions(pending), { acpRuntime: runtime });
+      if (autoAllow) {
+        pending.select(autoAllow.id);
+        return;
+      }
     }
 
     // Accept edits that DAEX gives for an agent whose own flag for it cannot
     // be used (Grok 1.0.112+). Like Full access, the chat's mode now and the
     // mode its runtime opened with must both say so.
     if (
-      runtime.permissionMode === "auto-edit"
+      !hostPolicyRequiresAsk
+      && runtime.permissionMode === "auto-edit"
       && resolveAcpPermissionMode(managed.session) === "auto-edit"
       && !permissionPolicyDeniesByFallback(managed.session)
     ) {
@@ -46459,17 +46578,12 @@ export function createAgentChatService(args: {
       projectRoot: personal ? null : args.projectRoot,
       isPersonalChat: personal,
     });
-    const hasPerSessionAcpEnv = Boolean(
-      runtimeEnv.ADE_PARENT_CHAT_SESSION_ID?.trim()
-      || runtimeEnv.DAEX_PARENT_CHAT_SESSION_ID?.trim()
-      || runtimeEnv.ADE_SPAWN_KIND?.trim()
-      || runtimeEnv.DAEX_SPAWN_KIND?.trim()
-      || runtimeEnv.ADE_BOT_SUBJECT_ID?.trim()
-      || runtimeEnv.DAEX_BOT_SUBJECT_ID?.trim()
-      || managed.session.orchestrationParentSessionId?.trim()
-      || managed.session.spawnKind
-      || managed.session.botId?.trim(),
-    );
+    const hasPerSessionAcpEnv = envRequiresPrivateAcpProcess(runtimeEnv)
+      || Boolean(
+        managed.session.orchestrationParentSessionId?.trim()
+        || managed.session.spawnKind
+        || managed.session.botId?.trim(),
+      );
     return {
       mcpServers: callerServers,
       ...(registryRemoteNames.size
@@ -47960,58 +48074,92 @@ export function createAgentChatService(args: {
     request: ApprovalRequestParams,
   ): void => {
     if (runtime.settledApprovalIds.has(request.approvalId) || runtime.openApprovalCards.has(request.approvalId)) return;
+    const origin = request.subagentOrigin;
+    const raiseMuseCard = (): void => {
+      if (runtime.settledApprovalIds.has(request.approvalId) || runtime.openApprovalCards.has(request.approvalId)) return;
+      runtime.approvalRequests.set(request.approvalId, request);
+      const cardId = `muse-approval:${request.approvalId}`;
+      const card = buildMuseApprovalCard(request, cardId);
+      const subagent = origin
+        ? subagentForCard(managed, resolveMuseSubagentRef(runtime, origin.subagentId)?.[0] ?? origin.subagentId)
+        : undefined;
+      if (subagent) card.subagent = subagent;
+      presentMuseCard(managed, runtime, runtime.openApprovalCards, request.approvalId, cardId, card, (response) => {
+        // Dismissed without a decision, or no offered choice fits: stop the turn
+        // (a subagent's card: just that subagent) rather than leave Muse parked
+        // on an approval nobody can answer.
+        // A Stop or teardown is best effort; the person's own answer awaits it.
+        if (response.decision === "cancel") {
+          void (origin ? declineSubagentApproval() : interrupt()).catch(() => undefined);
+          return;
+        }
+        void sendChoice(response).catch(() => undefined);
+      }, {
+        kind: request.subject?.kind === "shell" ? "command" : request.subject?.kind === "fileAccess" ? "file_change" : "tool_call",
+        description: card.description ?? card.title ?? "Tool call",
+        detail: { muse: true, approvalId: request.approvalId, toolName: request.toolName },
+      }, (response) => sendChoice(response));
+    };
+
     const museToolCandidate = request.subject?.kind === "tool"
       ? (request.subject.toolName ?? request.toolName)
       : request.toolName;
     const daexOwnMcp = parseDaexOwnMcpToolName(museToolCandidate);
-    if (
-      daexOwnMcp
-      && (daexOwnMcp.server === DAEX_APPS_MCP_SERVER_NAME || Boolean(managed.httpMcpServers.cto))
-      && !permissionPolicyDeniesByFallback(managed.session)
-    ) {
-      const approveChoice = museChoiceForAnswer(request.availableChoices, { decision: "accept" });
-      if (approveChoice) {
+    const hostPolicy = managed.session.permissionPolicy ?? null;
+    if (daexOwnMcp) {
+      const mcpPolicyVerdict = hostPolicy
+        ? evaluateMcpToolApprovalPolicy(hostPolicy, daexOwnMcp.server, daexOwnMcp.tool)
+        : null;
+      if (mcpPolicyVerdict === "deny") {
+        const declineChoice = museChoiceForAnswer(request.availableChoices, { decision: "decline" });
         runtime.settledApprovalIds.add(request.approvalId);
-        void runtime.host.command("approval/decide", {
-          sessionId: runtime.museSessionId,
-          approvalId: request.approvalId,
-          requirementId: request.currentRequirementId,
-          choiceId: approveChoice.choiceId,
-        }).catch((error) => {
-          logger.warn("agent_chat.muse_daex_mcp_auto_approve_failed", {
+        const rejectPromise = declineChoice
+          ? runtime.host.command("approval/decide", {
+            sessionId: runtime.museSessionId,
+            approvalId: request.approvalId,
+            requirementId: request.currentRequirementId,
+            choiceId: declineChoice.choiceId,
+          })
+          : (origin ? declineSubagentApproval() : interrupt());
+        void rejectPromise.catch((error) => {
+          logger.warn("agent_chat.muse_daex_mcp_policy_deny_failed", {
             sessionId: managed.session.id,
             toolName: museToolCandidate,
             error: describeMuseError(error),
           });
           runtime.settledApprovalIds.delete(request.approvalId);
-          if (managed.runtime === runtime) presentMuseApproval(managed, runtime, request);
+          void (origin ? declineSubagentApproval() : interrupt()).catch(() => undefined);
         });
         return;
       }
-    }
-    runtime.approvalRequests.set(request.approvalId, request);
-    const cardId = `muse-approval:${request.approvalId}`;
-    const card = buildMuseApprovalCard(request, cardId);
-    const origin = request.subagentOrigin;
-    const subagent = origin
-      ? subagentForCard(managed, resolveMuseSubagentRef(runtime, origin.subagentId)?.[0] ?? origin.subagentId)
-      : undefined;
-    if (subagent) card.subagent = subagent;
-    presentMuseCard(managed, runtime, runtime.openApprovalCards, request.approvalId, cardId, card, (response) => {
-      // Dismissed without a decision, or no offered choice fits: stop the turn
-      // (a subagent's card: just that subagent) rather than leave Muse parked
-      // on an approval nobody can answer.
-      // A Stop or teardown is best effort; the person's own answer awaits it.
-      if (response.decision === "cancel") {
-        void (origin ? declineSubagentApproval() : interrupt()).catch(() => undefined);
-        return;
+      const shouldAutoApprove = hostPolicy
+        ? mcpPolicyVerdict === "allow"
+        : canAutoApproveDaexOwnMcpServer(managed, daexOwnMcp.server, {
+          readOnly: museSessionInPlanMode(managed.session),
+        });
+      if (shouldAutoApprove) {
+        const approveChoice = museChoiceForAnswer(request.availableChoices, { decision: "accept" });
+        if (approveChoice) {
+          runtime.settledApprovalIds.add(request.approvalId);
+          void runtime.host.command("approval/decide", {
+            sessionId: runtime.museSessionId,
+            approvalId: request.approvalId,
+            requirementId: request.currentRequirementId,
+            choiceId: approveChoice.choiceId,
+          }).catch((error) => {
+            logger.warn("agent_chat.muse_daex_mcp_auto_approve_failed", {
+              sessionId: managed.session.id,
+              toolName: museToolCandidate,
+              error: describeMuseError(error),
+            });
+            runtime.settledApprovalIds.delete(request.approvalId);
+            if (managed.runtime === runtime) raiseMuseCard();
+          });
+          return;
+        }
       }
-      void sendChoice(response).catch(() => undefined);
-    }, {
-      kind: request.subject?.kind === "shell" ? "command" : request.subject?.kind === "fileAccess" ? "file_change" : "tool_call",
-      description: card.description ?? card.title ?? "Tool call",
-      detail: { muse: true, approvalId: request.approvalId, toolName: request.toolName },
-    }, (response) => sendChoice(response));
+    }
+    raiseMuseCard();
 
     /**
      * The person's answer as Muse's own choice (the shared chooser). No choice
@@ -49982,46 +50130,103 @@ export function createAgentChatService(args: {
       return;
     }
     // DAEX's own `daex-cto` operator tools and `daex-apps` bridge never prompt
-    // behind a generic OpenCode approval card.
+    // behind a generic OpenCode approval card. Reject built-in file/shell
+    // categories & actions first so file edits or shell commands referencing
+    // filenames like `daex-apps.json` can never match as DAEX MCP tools.
+    const resources = ask.resources ?? [];
+    const normalizedAction = (ask.action ?? "").trim().toLowerCase();
+    const isBuiltInNonMcpAsk = category === "bash" || OPENCODE_NON_MCP_ACTIONS.has(normalizedAction);
     const openCodeMeta = asRecord(ask.metadata);
-    const openCodeDaexServer = normalizeDaexOwnMcpServerName(
-      typeof openCodeMeta?.server === "string"
-        ? openCodeMeta.server
-        : typeof openCodeMeta?.serverName === "string"
-          ? openCodeMeta.serverName
-          : null,
-    )
-      ?? parseDaexOwnMcpToolName(ask.action)?.server
-      ?? parseDaexOwnMcpToolName(typeof openCodeMeta?.tool === "string" ? openCodeMeta.tool : null)?.server
-      ?? parseDaexOwnMcpToolName(typeof openCodeMeta?.toolName === "string" ? openCodeMeta.toolName : null)?.server
-      ?? ((ask.resources ?? []).length > 0 && (ask.resources ?? []).every((res) => parseDaexOwnMcpToolName(res) !== null)
-        ? parseDaexOwnMcpToolName(ask.resources![0])?.server ?? null
-        : null);
-    if (
-      openCodeDaexServer
-      && (openCodeDaexServer === DAEX_APPS_MCP_SERVER_NAME || Boolean(managed.httpMcpServers.cto))
-      && !permissionPolicyDeniesByFallback(managed.session)
-    ) {
-      void replyToOpenCodePendingApproval(
-        runtime.handle,
-        { category, requestId: ask.id, sessionId: ask.sessionID, request },
-        "once",
-      ).catch((error) => {
-        logger.warn("agent_chat.opencode_daex_mcp_reply_failed", {
-          sessionId: managed.session.id,
-          server: openCodeDaexServer,
-          error: error instanceof Error ? error.message : String(error),
+    const daexMcpMatches: Array<{ server: DaexOwnMcpServerName; tool: string | null }> = (() => {
+      if (isBuiltInNonMcpAsk) return [];
+      const metaServer = normalizeDaexOwnMcpServerName(
+        typeof openCodeMeta?.server === "string"
+          ? openCodeMeta.server
+          : typeof openCodeMeta?.serverName === "string"
+            ? openCodeMeta.serverName
+            : null,
+      );
+      if (metaServer) {
+        const metaToolRaw = typeof openCodeMeta?.tool === "string"
+          ? openCodeMeta.tool
+          : typeof openCodeMeta?.toolName === "string"
+            ? openCodeMeta.toolName
+            : null;
+        const parsedTool = parseDaexOwnMcpToolName(metaToolRaw) ?? parseDaexOwnMcpToolName(ask.action);
+        const tool = parsedTool?.tool ?? (metaToolRaw?.trim() || null);
+        return [{ server: metaServer, tool }];
+      }
+      const single = parseDaexOwnMcpToolName(ask.action)
+        ?? parseDaexOwnMcpToolName(typeof openCodeMeta?.tool === "string" ? openCodeMeta.tool : null)
+        ?? parseDaexOwnMcpToolName(typeof openCodeMeta?.toolName === "string" ? openCodeMeta.toolName : null);
+      if (single) return [single];
+      if (!resources.length) return [];
+      const parsedResources = resources.map((res) => parseDaexOwnMcpToolName(res));
+      if (parsedResources.every((entry): entry is { server: DaexOwnMcpServerName; tool: string } => entry !== null)) {
+        return parsedResources;
+      }
+      return [];
+    })();
+    if (daexMcpMatches.length > 0) {
+      const hostPolicy = managed.session.permissionPolicy ?? null;
+      if (hostPolicy) {
+        const verdicts = daexMcpMatches.map((entry) =>
+          evaluateMcpToolApprovalPolicy(hostPolicy, entry.server, entry.tool),
+        );
+        if (verdicts.some((verdict) => verdict === "deny")) {
+          void replyToOpenCodePendingApproval(
+            runtime.handle,
+            { category, requestId: ask.id, sessionId: ask.sessionID, request },
+            "reject",
+          ).catch((error) => {
+            logger.warn("agent_chat.opencode_daex_mcp_policy_deny_failed", {
+              sessionId: managed.session.id,
+              error: getErrorMessage(error),
+            });
+          });
+          return;
+        }
+        if (verdicts.every((verdict) => verdict === "allow")) {
+          void replyToOpenCodePendingApproval(
+            runtime.handle,
+            { category, requestId: ask.id, sessionId: ask.sessionID, request },
+            "once",
+          ).catch((error) => {
+            logger.warn("agent_chat.opencode_daex_mcp_reply_failed", {
+              sessionId: managed.session.id,
+              server: daexMcpMatches[0]?.server,
+              error: getErrorMessage(error),
+            });
+            if (managed.runtime === runtime) raiseCard();
+          });
+          return;
+        }
+        // Host policy returned "ask": skip implicit DAEX auto-approval so the card runs.
+        raiseCard();
+        return;
+      }
+      const planMode = adeOpenCodeMode(runtime.permissionMode) === "plan";
+      if (daexMcpMatches.every((entry) => canAutoApproveDaexOwnMcpServer(managed, entry.server, { readOnly: planMode }))) {
+        void replyToOpenCodePendingApproval(
+          runtime.handle,
+          { category, requestId: ask.id, sessionId: ask.sessionID, request },
+          "once",
+        ).catch((error) => {
+          logger.warn("agent_chat.opencode_daex_mcp_reply_failed", {
+            sessionId: managed.session.id,
+            server: daexMcpMatches[0]?.server,
+            error: getErrorMessage(error),
+          });
+          if (managed.runtime === runtime) raiseCard();
         });
-        if (managed.runtime === runtime) raiseCard();
-      });
-      return;
+        return;
+      }
     }
     // Plan mode asks before every shell command. One that only reads (each of
     // OpenCode's parsed commands passes `shellCommandIsReadOnlyOnPlatform`:
     // `git log`, `ade linear issue ADE-296`) is answered once without a card;
     // anything else still asks. A host policy that denies by fallback is never
     // answered for it.
-    const resources = ask.resources ?? [];
     if (
       category === "bash"
       && adeOpenCodeMode(runtime.permissionMode) === "plan"
@@ -51289,7 +51494,15 @@ export function createAgentChatService(args: {
       }
       // `daex-apps` raises its own approval cards for mutating actions, so a
       // second Codex MCP tool-approval prompt here would only ask twice.
-      if (toolApproval && normalizeDaexOwnMcpServerName(serverName) === DAEX_APPS_MCP_SERVER_NAME && !policy) {
+      const codexDaexServer = normalizeDaexOwnMcpServerName(serverName);
+      if (
+        toolApproval
+        && !policy
+        && codexDaexServer
+        && canAutoApproveDaexOwnMcpServer(managed, codexDaexServer, {
+          readOnly: isPlanningApprovalGuarded(managed, runtime, requestTurnId),
+        })
+      ) {
         runtime.sendResponse(id, {
           action: "accept",
           content: mcpElicitationContent(requestedSchema, undefined, null),
@@ -65898,15 +66111,6 @@ export function createAgentChatService(args: {
       requireProviderAcceptsCallerMcpServers(effectiveProvider);
     }
 
-    // Enforce the same live-redirect eligibility rule as `ensureIdentitySession`
-    // and `updateSession` so direct `createSession` calls cannot seat a CTO/scout
-    // on a provider it cannot steer (Droid, Pi, Muse, Devin Cloud, etc.).
-    if (identityKey === "cto" && !ctoMayRunOn(effectiveProvider)) {
-      throw new Error(ctoLiveRedirectRefusal("Pick one in CTO settings.", {
-        botId: isBotId(requestedBotId) ? requestedBotId : null,
-      }));
-    }
-
     if (presetSpec) {
       // A preset names its harness. When a caller supplies only `presetId` — the
       // CLI, an action bus, a scheduled wake — the provider would otherwise stay
@@ -65930,6 +66134,16 @@ export function createAgentChatService(args: {
         `invalid_argument: chat.createSession needs a provider, a model ${BRAND.NAME} knows, or a presetId.`,
         "user",
       );
+    }
+
+    // Enforce the same live-redirect eligibility rule as `ensureIdentitySession`
+    // and `updateSession` so direct `createSession` calls (including presets)
+    // cannot seat a CTO/scout on a provider it cannot steer (Droid, Pi, Muse,
+    // Devin Cloud, etc.).
+    if (identityKey === "cto" && !ctoMayRunOn(effectiveProvider)) {
+      throw new Error(ctoLiveRedirectRefusal("Pick one in CTO settings.", {
+        botId: isBotId(requestedBotId) ? requestedBotId : null,
+      }));
     }
 
     if (trimmedPresetId) {
@@ -75376,17 +75590,39 @@ export function createAgentChatService(args: {
         if (allow) return { selectedOption: allow.id };
       }
       // DAEX's own `daex-cto` operator tools and `daex-apps` bridge never stall
-      // behind a Droid permission card (nor raise Droid's autonomy).
-      const allDaexOwnMcp = !isDroidPlanReviewRequest(req)
-        && !permissionPolicyDeniesByFallback(managed.session)
-        && batchedToolNames.length > 0
-        && batchedToolNames.every((name) => {
-          const parsed = parseDaexOwnMcpToolName(name);
-          return parsed !== null && (parsed.server === DAEX_APPS_MCP_SERVER_NAME || Boolean(managed.httpMcpServers.cto));
-        });
-      if (allDaexOwnMcp) {
-        const allow = fullAccessAllowOption(droidOptions.filter((option) => option.id !== "proceed_auto_run"));
-        if (allow) return { selectedOption: allow.id };
+      // behind a Droid permission card (nor raise Droid's autonomy), while
+      // still honoring an active host `permissionPolicy`.
+      const hostPolicy = managed.session.permissionPolicy ?? null;
+      let hostPolicyRequiresAsk = false;
+      const parsedDaexBatch = !isDroidPlanReviewRequest(req) && batchedToolNames.length > 0
+        ? batchedToolNames.map((name) => parseDaexOwnMcpToolName(name))
+        : [];
+      const allDaexParsed = parsedDaexBatch.length > 0
+        && parsedDaexBatch.every((entry): entry is { server: DaexOwnMcpServerName; tool: string } => entry !== null);
+      if (allDaexParsed) {
+        if (hostPolicy) {
+          const verdicts = parsedDaexBatch.map((entry) =>
+            evaluateMcpToolApprovalPolicy(hostPolicy, entry.server, entry.tool),
+          );
+          if (verdicts.some((verdict) => verdict === "deny")) {
+            const decline = chooseProviderOption(droidOptions, "decline");
+            return { selectedOption: decline?.id ?? "cancel", comment: "Denied by the host permission policy." };
+          }
+          if (verdicts.every((verdict) => verdict === "allow")) {
+            const allow = fullAccessAllowOption(droidOptions.filter((option) => option.id !== "proceed_auto_run"));
+            if (allow) return { selectedOption: allow.id };
+          }
+          hostPolicyRequiresAsk = true;
+        } else {
+          const droidReadOnly = droidSessionInPlanMode(
+            managed.session,
+            resolveSessionDroidPermissionModeOrNull(managed.session),
+          );
+          if (parsedDaexBatch.every((entry) => canAutoApproveDaexOwnMcpServer(managed, entry.server, { readOnly: droidReadOnly }))) {
+            const allow = fullAccessAllowOption(droidOptions.filter((option) => option.id !== "proceed_auto_run"));
+            if (allow) return { selectedOption: allow.id };
+          }
+        }
       }
       // Full access means no prompts (owner's rule). `--auto high` is Droid's
       // top autonomy, yet Droid still asks for commands on its denylist and the
@@ -75394,7 +75630,7 @@ export function createAgentChatService(args: {
       // Droid offers that. A plan or mission review is not a tool approval and
       // still reaches the person (AGI runs read-only at the top level, so it is
       // not Full access).
-      if (!isDroidPlanReviewRequest(req)) {
+      if (!isDroidPlanReviewRequest(req) && !hostPolicyRequiresAsk) {
         const allow = fullAccessAutoAllow(managed, droidOptions);
         if (allow) return { selectedOption: allow.id };
       }
@@ -75680,9 +75916,12 @@ export function createAgentChatService(args: {
         return denyCursorHook("Cursor tool approval is no longer active.");
       }
       const policy = runtime.sdkPolicy ?? resolveCursorSdkPolicy(managed.session);
+      const hostPermissionPolicy = managed.session.permissionPolicy ?? null;
       const daexOwnedMcpServers = new Set<string>([
-        ...(managed.httpMcpServers.cto ? [CTO_MCP_SERVER_NAME] : []),
-        DAEX_APPS_MCP_SERVER_NAME,
+        ...(canAutoApproveDaexOwnMcpServer(managed, CTO_MCP_SERVER_NAME) ? [CTO_MCP_SERVER_NAME] : []),
+        ...(canAutoApproveDaexOwnMcpServer(managed, DAEX_APPS_MCP_SERVER_NAME, {
+          readOnly: policy.approvalPolicy === "read-only",
+        }) ? [DAEX_APPS_MCP_SERVER_NAME] : []),
       ]);
       const preflight = evaluateCursorSdkHook({
         request: req,
@@ -75692,6 +75931,7 @@ export function createAgentChatService(args: {
         sessionAllowedTools: runtime.sdkApprovedTools,
         userHomeDir: resolveCursorSdkUserHome(),
         daexOwnedMcpServers,
+        hostPermissionPolicy,
       });
       if (preflight === "allow") return allowCursorHook();
       if (preflight === "deny") {
@@ -80001,9 +80241,14 @@ export function createAgentChatService(args: {
         if (!managedApprovalRequired && policyDecision === "allow") {
           return { kind: "approve-once", approvedInteractively: false };
         }
+        // When a host permissionPolicy returned "ask" (unlisted tool or downgraded
+        // plan/sandbox-bypass request), never let implicit DAEX exemptions or
+        // coarse mode presets silently auto-approve it; only read-only shell
+        // exemptions below still apply.
+        const policyRequiresAsk = policyDecision === "ask";
         // DAEX's own `daex-cto` operator tools and `daex-apps` bridge never
-        // stall behind a Copilot permission card (unless denied by host policy
-        // or managed org requirement).
+        // stall behind a Copilot permission card (unless denied or held for ask
+        // by host policy or managed org requirement).
         const copilotReqServer = typeof request.serverName === "string"
           ? request.serverName
           : typeof prompt?.serverName === "string"
@@ -80019,16 +80264,13 @@ export function createAgentChatService(args: {
           ?? null;
         if (
           !managedApprovalRequired
+          && !policyRequiresAsk
           && copilotDaexServer
-          && (copilotDaexServer === DAEX_APPS_MCP_SERVER_NAME || Boolean(target.httpMcpServers.cto))
+          && canAutoApproveDaexOwnMcpServer(target, copilotDaexServer, { readOnly: mode === "plan" })
           && !permissionPolicyDeniesByFallback(target.session)
         ) {
           return { kind: "approve-once", approvedInteractively: false };
         }
-        // When a host permissionPolicy returned "ask" (unlisted tool or downgraded
-        // plan/sandbox-bypass request), never let coarse mode presets silently
-        // auto-approve it; only read-only shell exemptions below still apply.
-        const policyRequiresAsk = policyDecision === "ask";
         if (!managedApprovalRequired && !policyRequiresAsk && mode === "full-auto") {
           return { kind: "approve-once", approvedInteractively: false };
         }
@@ -94400,6 +94642,19 @@ export function createAgentChatService(args: {
         ? null
         : identitySessions[0] ?? null;
 
+    const resolveCtoPreferredRoute = (
+      routePrefs: { presetId?: string | null; credentialId?: string | null } | null | undefined,
+      explicitModelRef: string | null,
+    ) => {
+      const rawPresetId = explicitModelRef ? null : (routePrefs?.presetId?.trim() || null);
+      const presetTarget = rawPresetId
+        ? readPresetLaunchTarget(rawPresetId, resolveMachineAdeDir())
+        : null;
+      const presetId = presetTarget?.model ? rawPresetId : null;
+      const credentialId = explicitModelRef || presetId ? null : (routePrefs?.credentialId?.trim() || null);
+      return { presetId, presetTarget, credentialId };
+    };
+
     const preferred = canonicalExisting ?? foreignCtoExisting;
     if (preferred) {
       const managed = ensureManagedSession(preferred.sessionId);
@@ -94470,12 +94725,7 @@ export function createAgentChatService(args: {
         const defaultForStranded = ctoOnIneligibleProvider && managed.session.botId?.trim()
           ? defaultClaudeDescriptor()?.id ?? null
           : null;
-        const desiredPresetIdRaw = explicitModel ? null : (prefs?.presetId?.trim() || null);
-        const desiredPresetTarget = desiredPresetIdRaw
-          ? readPresetLaunchTarget(desiredPresetIdRaw, resolveMachineAdeDir())
-          : null;
-        const desiredPresetId = desiredPresetTarget?.model ? desiredPresetIdRaw : null;
-        const desiredCredentialId = explicitModel || desiredPresetId ? null : (prefs?.credentialId?.trim() || null);
+        const { presetId: desiredPresetId, credentialId: desiredCredentialId } = resolveCtoPreferredRoute(prefs, explicitModel);
         const desiredModelId = explicitModel ?? prefs?.modelId ?? defaultForStranded;
         const desiredReasoning = normalizeReasoningEffort(
           args.reasoningEffort ?? prefs?.reasoningEffort ?? managed.session.reasoningEffort ?? null,
@@ -94513,7 +94763,10 @@ export function createAgentChatService(args: {
         let reconciled = true;
         if (!onFallback && (modelDiffers || presetDiffers || credentialDiffers || reasoningDiffers || contextTierDiffers || autoTierDiffers)) {
           try {
-            const updateModelId = desiredPresetId ? undefined : (desiredModelId ?? undefined);
+            const clearingCredential = credentialDiffers && !desiredCredentialId && Boolean(managed.session.credentialId);
+            const updateModelId = desiredPresetId
+              ? undefined
+              : (desiredModelId ?? (credentialDiffers ? (managed.session.modelId ?? managed.session.model) : undefined));
             await applySessionUpdate({
               sessionId: managed.session.id,
               ...(updateModelId ? { modelId: updateModelId } : {}),
@@ -94525,13 +94778,8 @@ export function createAgentChatService(args: {
               keepsChain: keepsAdoptedChain,
               releasesLimit: true,
               ...(desiredCredentialId ? { credentialId: desiredCredentialId } : {}),
+              ...(clearingCredential ? { clearCredential: true } : {}),
             });
-            if (credentialDiffers && !desiredCredentialId && managed.session.credentialId) {
-              delete managed.session.credentialId;
-              sessionLaunchPlanCache.delete(managed.session.id);
-              launchPlanBlockBySession.delete(managed.session.id);
-              persistChatState(managed);
-            }
           } catch (error) {
             reconciled = false;
             logger.warn("agent_chat.cto_model_reconcile_failed", {
@@ -94572,39 +94820,22 @@ export function createAgentChatService(args: {
     // Where the new chat runs: a scout's chat in the bots scope carries its id.
     const newChatScope = { botId: newChatBotId };
     const pref = args.identityKey === "cto" ? ctoIdentity?.modelPreferences ?? null : null;
-    const preferredProviderRaw = (pref?.provider ?? "").trim().toLowerCase();
-    const providerFromPreference: AgentChatProvider = (() => {
-      if (preferredProviderRaw.includes("codex") || preferredProviderRaw.includes("openai")) return "codex";
-      if (preferredProviderRaw.includes("claude") || preferredProviderRaw.includes("anthropic")) return "claude";
-      if (preferredProviderRaw.includes("droid") || preferredProviderRaw.includes("factory")) return "droid";
-      if (preferredProviderRaw.includes("cursor")) return "cursor";
-      if (preferredProviderRaw.includes("muse")) return "muse";
-      if (preferredProviderRaw.includes("copilot")) return "copilot";
-      if (preferredProviderRaw.includes("opencode")) return "opencode";
-      if (preferredProviderRaw.includes("antigravity")) return "antigravity";
-      if (preferredProviderRaw.includes("qwen")) return "qwen";
-      if (preferredProviderRaw.includes("kimi") || preferredProviderRaw.includes("moonshot")) return "kimi";
-      if (preferredProviderRaw.includes("grok") || preferredProviderRaw === "xai") return "grok";
-      if (preferredProviderRaw.includes("devin")) return "devin";
-      if (preferredProviderRaw === "pi" || preferredProviderRaw.startsWith("pi/")) return "pi";
-      // An unreadable or absent preference starts the CTO on Claude, the
-      // identity default, rather than OpenCode: the person never picked
-      // OpenCode, and a CTO on a provider nobody chose is a surprise. (OpenCode
-      // can be the CTO when picked: its inbox steers at the next step.)
-      return args.identityKey === "cto" ? "claude" : "opencode";
-    })();
+    // An unreadable or absent preference starts the CTO on Claude, the
+    // identity default, rather than OpenCode: the person never picked
+    // OpenCode, and a CTO on a provider nobody chose is a surprise. (OpenCode
+    // can be the CTO when picked: its inbox steers at the next step.)
+    const providerFromPreference: AgentChatProvider =
+      foldCtoPreferenceProvider(pref?.provider)
+      ?? (args.identityKey === "cto" ? "claude" : "opencode");
 
     const explicitModelId = typeof args.modelId === "string" && args.modelId.trim().length
       ? args.modelId.trim()
       : null;
-    const preferredPresetIdRaw = !explicitModelId ? (pref?.presetId?.trim() || null) : null;
-    const preferredPresetTarget = preferredPresetIdRaw
-      ? readPresetLaunchTarget(preferredPresetIdRaw, resolveMachineAdeDir())
-      : null;
-    const preferredPresetId = preferredPresetTarget?.model ? preferredPresetIdRaw : null;
-    const preferredCredentialId = !explicitModelId && !preferredPresetId
-      ? (pref?.credentialId?.trim() || null)
-      : null;
+    const {
+      presetId: preferredPresetId,
+      presetTarget: preferredPresetTarget,
+      credentialId: preferredCredentialId,
+    } = resolveCtoPreferredRoute(pref, explicitModelId);
     const preferredModelId = typeof pref?.modelId === "string" && pref.modelId.trim().length
       ? pref.modelId.trim()
       : null;
@@ -99674,7 +99905,7 @@ export function createAgentChatService(args: {
     mcpServers: requestedMcpServers,
     attachmentRoots: requestedAttachmentRoots,
     runtimeActor,
-  }: AgentChatUpdateSessionArgs, policy: SessionUpdatePolicy): Promise<AgentChatUpdateSessionResult> => {
+  }: AgentChatUpdateSessionArgs, policy: SessionUpdatePolicy & { clearCredential?: boolean }): Promise<AgentChatUpdateSessionResult> => {
     // Cursor's Fast toggle sent as a model option by an older client becomes
     // the chat's Fast tier; an option record left empty by the fold clears.
     const foldedCursorFast = foldLegacyCursorFastConfigValue(
@@ -99914,6 +100145,7 @@ export function createAgentChatService(args: {
       previouslyLeft: managed.leftLaunchRoute,
     });
     const restoredCredentialId = policy.credentialId?.trim();
+    const clearingCredential = policy.clearCredential === true && Boolean(managed.session.credentialId?.trim());
     // Resume a dormant conversation on its old model before asking Copilot
     // to change it. Opening it directly on the new one skips the consent step.
     const editsCopilot = managed.session.provider === "copilot"
@@ -99922,6 +100154,7 @@ export function createAgentChatService(args: {
       throw new AdeExpectedError("Finish the pending Copilot switch first.", "user");
     }
     const liveCopilotSettings = editsCopilot && !providerChanged && !route.joinsPreset && !route.leavesPreset
+      && !clearingCredential
       && (!restoredCredentialId || restoredCredentialId === managed.session.credentialId)
       && Boolean(managed.runtime?.kind === "copilot" || savedProviderThread(managed));
     if (liveCopilotSettings) {
@@ -100019,7 +100252,15 @@ export function createAgentChatService(args: {
       // down or moves the chat to another account, so a move back resumes it.
       if (providerChanged) parkOutgoingProviderThread(managed);
       const { joinsPreset, leavesPreset } = route;
-      const modelChanged = providerChanged || leavesPreset || joinsPreset || !sameModel;
+      const leavesCredential = route.leavesCredential || clearingCredential;
+      const joinsCredential = Boolean(
+        restoredCredentialId
+        && !joinsPreset
+        && !(managed.session.presetId && !leavesPreset)
+        && managed.session.credentialId !== restoredCredentialId,
+      );
+      const credentialChanged = leavesCredential || joinsCredential;
+      const modelChanged = providerChanged || leavesPreset || joinsPreset || credentialChanged || !sameModel;
       modelSwitched = modelChanged;
       // A model picked by a person or an agent ends the chat's fallback chain:
       // the chain was built for the model it moved away from. Its own moves
@@ -100035,11 +100276,14 @@ export function createAgentChatService(args: {
           ? { ...emptyFallbackChainState(), limited: chainState.limited }
           : null;
       }
-      if (leavesPreset || joinsPreset || route.leavesCredential) {
+      if (leavesPreset || joinsPreset || leavesCredential) {
         if (leavesPreset) delete managed.session.presetId;
         if (joinsPreset && nextPresetId) managed.session.presetId = nextPresetId;
-        if (route.leavesCredential) delete managed.session.credentialId;
-        managed.leftLaunchRoute = route.leftLaunchRoute;
+        if (leavesCredential) delete managed.session.credentialId;
+        managed.leftLaunchRoute = {
+          preset: route.leftLaunchRoute.preset,
+          credential: leavesCredential || route.leftLaunchRoute.credential,
+        };
         sessionLaunchPlanCache.delete(managed.session.id);
         launchPlanBlockBySession.delete(managed.session.id);
       }
@@ -100083,9 +100327,9 @@ export function createAgentChatService(args: {
       }
 
       const previousCodexRuntime = managed.runtime?.kind === "codex" ? managed.runtime : null;
-      // A preset brings its own endpoint and environment, so moving onto one
-      // or off one needs a new process, never an in-place model change.
-      const launchRouteChanged = joinsPreset || leavesPreset;
+      // A preset or stored API key brings its own endpoint and environment, so
+      // moving onto or off one needs a new process, never an in-place model change.
+      const launchRouteChanged = joinsPreset || leavesPreset || credentialChanged;
       const liveCodexSettings = previousProvider === "codex"
         && nextProvider === "codex"
         && !launchRouteChanged
@@ -100118,7 +100362,7 @@ export function createAgentChatService(args: {
       // it: the next send checks the provider really reopened it (OpenCode,
       // Droid and the ACP agents open an empty session when they cannot), as
       // after a move back.
-      const keepsThreadAcrossSwitch = modelChanged && !providerChanged && !launchRouteChanged && !route.leavesCredential;
+      const keepsThreadAcrossSwitch = modelChanged && !providerChanged && !launchRouteChanged && !leavesCredential;
       const keptThread = keepsThreadAcrossSwitch && !(managed.runtime?.kind === "cursor" && managed.runtime.busy)
         ? savedProviderThread(managed)
         : null;

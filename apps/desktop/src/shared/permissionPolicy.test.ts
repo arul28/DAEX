@@ -170,6 +170,7 @@ describe("evaluatePermissionPolicy precedence", () => {
     ["allow for daex-cto still does not allow single-underscore ade-cto", { fallback: "ask", autoApproveMcpServers: ["daex-cto"] }, "mcp_ade-cto_spawnChat", "ask"],
     ["deny for daex-cto still denies single-underscore ade-cto", { fallback: "ask", deniedTools: ["mcp:daex-cto:*"] }, "mcp_ade-cto_spawnChat", "deny"],
     ["snake_case built-in is not treated as an MCP server", { fallback: "ask", autoApproveMcpServers: ["read"] }, "read_file", "ask"],
+    ["dotted daex-apps filename is not treated as an MCP tool", { fallback: "ask", autoApproveMcpServers: ["daex-apps"] }, "daex-apps.json", "ask"],
   ])("cross-provider MCP wire shape: %s", (_label, policy, toolName, expected) => {
     expect(evaluatePermissionPolicy(policy, { toolName, provider: "antigravity" })).toBe(expected);
   });

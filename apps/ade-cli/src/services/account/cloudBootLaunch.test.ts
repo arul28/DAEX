@@ -363,6 +363,72 @@ describe("runCloudBootLaunch: a chat started from the phone", () => {
     expect(path.basename(saved[2]!.path)).toBe("pasted-1797702080650.txt");
     expect(saved[2]!.intent).toBe("user_prompt");
   });
+
+  it("sanitizes Windows-invalid characters, trailing dots/spaces, and reserved device names in cloud attachment basenames", async () => {
+    const body = new TextEncoder().encode("safe body");
+    const request = {
+      launchId: LAUNCH,
+      kind: "chat",
+      sizeId: "small",
+      project: { origin: "github.com/acme/app" },
+      lane: { id: "lane-cloud-win", name: "Win filenames", autoName: true },
+      chat: {
+        provider: "claude",
+        modelId: "anthropic/claude-sonnet-5",
+        permissions: "full-auto",
+        prompt: "Inspect files",
+        messageId: "msg_0123456789abcdef01234567",
+        attachments: [
+          { fileId: "f-con", name: "CON", contentType: "text/plain", sizeBytes: body.byteLength },
+          { fileId: "f-nul", name: "nul.txt", contentType: "text/plain", sizeBytes: body.byteLength },
+          { fileId: "f-chars", name: "report:2026*draft?.txt...", contentType: "text/plain", sizeBytes: body.byteLength },
+          { fileId: "f-blank", name: "   ", contentType: "text/plain", sizeBytes: body.byteLength },
+          { fileId: "f-ok", name: "console.log", contentType: "text/plain", sizeBytes: body.byteLength },
+        ],
+      },
+      launch: { kind: "chat", chat: { create: {}, message: { text: "" } } },
+    };
+    const started: Array<Record<string, any>> = [];
+    const api = {
+      launchStatus: async () => ({ launchId: LAUNCH, kind: "chat", state: "joined", request, stages: [] }),
+      reportLaunchStages: async () => ({}),
+      readLaunchFile: async () => body.buffer.slice(body.byteOffset, body.byteOffset + body.byteLength),
+    } as unknown as CloudApiClient;
+
+    await runCloudBootLaunch({
+      launchId: LAUNCH,
+      joinCode: null,
+      instanceId: "chatwin12345",
+      stateFile: path.join(dir, "cloud-launch.json"),
+      logger,
+      api: () => api,
+      account: {
+        isSignedIn: () => true,
+        startDeviceLogin: async () => { throw new Error("already signed in"); },
+        pollDeviceLogin: async () => { throw new Error("already signed in"); },
+      },
+      approveHeadless: null,
+      setUpProject: async () => ({ projectId: "project-1", rootPath: dir }),
+      launches: async () => ({
+        start: async (args) => {
+          started.push(args as Record<string, any>);
+          return {} as never;
+        },
+        get: async () => null,
+        subscribe: () => () => {},
+      }),
+      sleep: async () => {},
+    } satisfies CloudBootLaunchDeps);
+
+    const saved = started[0]!.chat.message.attachments as Array<{ path: string }>;
+    expect(saved.map((item) => path.basename(item.path))).toEqual([
+      "_CON",
+      "_nul.txt",
+      "report_2026_draft_.txt",
+      "file",
+      "console.log",
+    ]);
+  });
 });
 
 /**

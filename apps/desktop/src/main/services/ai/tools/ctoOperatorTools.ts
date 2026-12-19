@@ -793,12 +793,24 @@ function compactJsonSchemaNode(node: unknown, depth = 0): unknown {
 }
 
 /** Compact JSON Schema for a CTO tool's input contract (returned by `loadCtoTools`). */
-function compactJsonSchemaForCtoTool(inputSchema: Tool["inputSchema"]): Record<string, unknown> {
+function compactJsonSchemaForCtoTool(
+  inputSchema: Tool["inputSchema"],
+  options?: { toolName?: string; logger?: Pick<CtoOperatorToolDeps["logger"], "warn"> },
+): Record<string, unknown> {
   try {
-    const raw = z.toJSONSchema(inputSchema as ZodType);
+    const raw = z.toJSONSchema(inputSchema as ZodType, { unrepresentable: "any" });
     const compacted = compactJsonSchemaNode(raw);
     return isRecord(compacted) ? compacted : { type: "object" };
-  } catch {
+  } catch (error) {
+    const toolName = options?.toolName ?? "unknown";
+    if (options?.logger) {
+      options.logger.warn("cto.tool_schema_compact_failed", {
+        toolName,
+        error: getErrorMessage(error),
+      });
+    } else {
+      console.warn(`[cto] failed to compact JSON schema for ${toolName}: ${getErrorMessage(error)}`);
+    }
     return { type: "object" };
   }
 }
@@ -885,7 +897,7 @@ export function filterCtoCompactAdvertisedTools(
           return {
             success: false,
             error: `Invalid arguments for ${name}: ${issues}`,
-            inputSchema: compactJsonSchemaForCtoTool(target.inputSchema),
+            inputSchema: compactJsonSchemaForCtoTool(target.inputSchema, { toolName: name }),
           };
         }
         try {
@@ -5002,7 +5014,7 @@ export function createCtoOperatorTools(deps: CtoOperatorToolDeps): CtoOperatorTo
         .map(([name, definition]) => ({
           name,
           description: definition.description,
-          inputSchema: compactJsonSchemaForCtoTool(definition.inputSchema),
+          inputSchema: compactJsonSchemaForCtoTool(definition.inputSchema, { toolName: name, logger: deps.logger }),
         }));
       return {
         success: true,

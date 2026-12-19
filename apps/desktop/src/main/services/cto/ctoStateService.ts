@@ -39,6 +39,7 @@ import {
   AGENT_CHAT_PERMISSION_MODE_VALUES,
   CTO_LIVE_REDIRECT_PROVIDERS,
   providerSupportsLiveRedirect,
+  type AgentChatProvider,
 } from "../../../shared/types/chat";
 import { isProviderInstanceProvider } from "../../../shared/types/providerInstances";
 import type { AdeDb } from "../state/kvDb";
@@ -500,17 +501,28 @@ function normalizeOnboardingState(value: unknown): CtoOnboardingState | undefine
   };
 }
 
-function foldPreferenceProviderFamily(provider: string): string {
-  const family = provider.trim().toLowerCase();
-  if (family === "anthropic" || family.startsWith("claude")) return "claude";
-  if (family === "openai" || family.startsWith("codex")) return "codex";
-  if (family === "github-copilot" || family === "copilot") return "copilot";
-  if (family.startsWith("cursor")) return "cursor";
-  if (family === "xai" || family === "grok") return "grok";
-  if (family === "moonshot" || family === "kimi") return "kimi";
-  if (family === "factory" || family === "droid") return "droid";
-  if (family === "ollama" || family === "lmstudio" || family === "opencode") return "opencode";
-  return family;
+/**
+ * Maps a stored `modelPreferences.provider` value (harness name, registry
+ * family, or vendor alias) to the canonical chat provider id, or `null` when
+ * unrecognized/blank.
+ */
+export function foldCtoPreferenceProvider(provider: string | null | undefined): AgentChatProvider | null {
+  const family = (provider ?? "").trim().toLowerCase();
+  if (!family) return null;
+  if (family.includes("claude") || family.includes("anthropic")) return "claude";
+  if (family.includes("codex") || family.includes("openai")) return "codex";
+  if (family === "github-copilot" || family.includes("copilot")) return "copilot";
+  if (family.includes("cursor")) return "cursor";
+  if (family === "xai" || family.includes("grok")) return "grok";
+  if (family.includes("kimi") || family.includes("moonshot")) return "kimi";
+  if (family.includes("droid") || family.includes("factory")) return "droid";
+  if (family === "ollama" || family === "lmstudio" || family.includes("opencode")) return "opencode";
+  if (family.includes("muse")) return "muse";
+  if (family.includes("antigravity")) return "antigravity";
+  if (family.includes("qwen")) return "qwen";
+  if (family.includes("devin")) return "devin";
+  if (family === "pi" || family.startsWith("pi/")) return "pi";
+  return null;
 }
 
 /**
@@ -524,7 +536,9 @@ function foldPreferenceProviderFamily(provider: string): string {
  */
 function resolvePreferredChatProvider(raw: Record<string, unknown>): string {
   const presetId = typeof raw.presetId === "string" ? raw.presetId.trim() : "";
-  const foldedFamily = typeof raw.provider === "string" ? foldPreferenceProviderFamily(raw.provider) : "";
+  const foldedFamily = typeof raw.provider === "string"
+    ? (foldCtoPreferenceProvider(raw.provider) ?? raw.provider.trim().toLowerCase())
+    : "";
   if (presetId && foldedFamily) return foldedFamily;
   const modelId = typeof raw.modelId === "string" ? raw.modelId.trim() : "";
   const descriptor = modelId ? getModelById(modelId) : undefined;
@@ -620,24 +634,20 @@ function mergeModelPreferencesPatch(
     const out: CtoModelPreferences = { ...next };
     // Clear stale custom-provider/credential bindings when switching back to a
     // native model (or when explicitly cleared with null/"").
-    if (patch.presetId === null || (typeof patch.presetId === "string" && !patchPresetId)) {
-      delete out.presetId;
-    } else if (switchingRouteOrModel && !patchPresetId) {
-      delete out.presetId;
-    } else if (patchPresetId) {
+    if (patchPresetId) {
       out.presetId = patchPresetId;
+    } else if (switchingRouteOrModel) {
+      delete out.presetId;
     }
 
     if (out.presetId) {
       delete out.credentialId;
       delete out.instanceId;
-    } else if (patch.credentialId === null || (typeof patch.credentialId === "string" && !patchCredentialId)) {
-      delete out.credentialId;
-    } else if (switchingRouteOrModel && !patchCredentialId) {
-      delete out.credentialId;
     } else if (patchCredentialId) {
       out.credentialId = patchCredentialId;
       delete out.instanceId;
+    } else if (switchingRouteOrModel) {
+      delete out.credentialId;
     }
 
     // An account belongs to its provider: a pick on another provider drops it

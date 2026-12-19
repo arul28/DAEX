@@ -54,7 +54,7 @@ import { randomUUID } from "node:crypto";
 import type { AgentChatEvent } from "../../../../shared/types";
 import type { Logger } from "../../logging/logger";
 import { getErrorMessage, settleWithin } from "../../shared/utils";
-import { DAEX_CTO_MCP_SERVER_NAME } from "../antigravityCtoTools";
+import { CTO_MCP_SERVER_NAME } from "../../../../shared/callerMcpServers";
 import { DAEX_APPS_MCP_SERVER_NAME, registryBridgeLaunch, resolveDaexCliSpawn } from "../mcpRegistryLaunch";
 import {
   AcpConnectionClosedError,
@@ -887,7 +887,7 @@ async function openAcpSessionOnce(args: OpenAcpSessionArgs, freshReason: string 
   const eagerMcpNameSet = new Set<string>();
   for (const server of leaseServers) {
     const lease = leaseByName.get(server.name);
-    const eager = lease?.eager ?? (server.name !== DAEX_CTO_MCP_SERVER_NAME);
+    const eager = lease?.eager ?? (server.name !== CTO_MCP_SERVER_NAME);
     if (eager) eagerMcpNameSet.add(server.name);
   }
   if (effectiveMcpServers.some((server) => server.name === DAEX_APPS_MCP_SERVER_NAME)) {

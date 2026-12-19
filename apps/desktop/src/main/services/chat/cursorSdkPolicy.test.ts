@@ -379,14 +379,20 @@ describe("Cursor SDK policy", () => {
     expect(cursorSdkSettingSources({ strictMcpConfig: true }, { ADE_CURSOR_SDK_LOAD_PLUGINS: "1" })).toEqual(["user", "team", "mdm"]);
   });
 
-  it("exempts DAEX-owned daex-cto and daex-apps MCP hooks via mcp_server_name while preserving third-party guards", () => {
-    const evalRaw = (modeId: string, raw: Record<string, unknown>, daexOwnedMcpServers?: ReadonlySet<string>) => {
+  it("exempts DAEX-owned daex-cto and daex-apps MCP hooks via mcp_server_name while honoring hostPermissionPolicy and third-party guards", () => {
+    const evalRaw = (
+      modeId: string,
+      raw: Record<string, unknown>,
+      daexOwnedMcpServers?: ReadonlySet<string>,
+      hostPermissionPolicy?: Parameters<typeof evaluateCursorSdkHook>[0]["hostPermissionPolicy"],
+    ) => {
       const request = summarizeCursorHook(raw, LANE);
       const decision = evaluateCursorSdkHook({
         request,
         policy: resolveCursorSdkPolicy({ cursorModeId: modeId }),
         laneRoot: LANE,
         ...(daexOwnedMcpServers ? { daexOwnedMcpServers } : {}),
+        ...(hostPermissionPolicy !== undefined ? { hostPermissionPolicy } : {}),
       });
       return { decision, risk: request.risk, reason: request.reason };
     };
@@ -401,6 +407,23 @@ describe("Cursor SDK policy", () => {
     expect(evalRaw("agent", appsCall, new Set(["daex-apps"]))).toMatchObject({ decision: "allow", risk: "network" });
     expect(evalRaw("plan", appsCall, new Set(["daex-apps"]))).toMatchObject({ decision: "deny", risk: "network" });
 
+    // Explicit hostPermissionPolicy denies and asks are NEVER bypassed by DAEX exemptions or full-auto mode.
+    expect(
+      evalRaw("full-auto", appsCall, new Set(["daex-apps"]), { deniedTools: ["mcp:daex-apps:*"], fallback: "ask" }).decision,
+    ).toBe("deny");
+    expect(
+      evalRaw("agent", ctoCall, new Set(["daex-cto"]), { deniedTools: ["mcp:daex-cto:captureProof"], fallback: "ask" }).decision,
+    ).toBe("deny");
+    expect(
+      evalRaw("agent", ctoCall, new Set(["daex-cto"]), { fallback: "ask" }).decision,
+    ).toBe("ask");
+    expect(
+      evalRaw("full-auto", appsCall, new Set(["daex-apps"]), { fallback: "ask" }).decision,
+    ).toBe("ask");
+    expect(
+      evalRaw("agent", ctoCall, new Set(["daex-cto"]), { autoApproveMcpServers: ["daex-cto"], fallback: "ask" }).decision,
+    ).toBe("allow");
+
     // Third-party MCP servers keep pathGuardReason denials, approval prompts, and plan denials.
     const thirdPartyOutside = { mcp_server_name: "github", tool_name: "MCP:create_issue", tool_input: { path: "/etc/passwd" } };
     const thirdPartyInside = { mcp_server_name: "github", tool_name: "MCP:create_issue", tool_input: { title: "hi" } };
@@ -408,9 +431,10 @@ describe("Cursor SDK policy", () => {
     expect(evalRaw("agent", thirdPartyInside, new Set(["daex-cto", "daex-apps"])).decision).toBe("ask");
     expect(evalRaw("plan", thirdPartyInside, new Set(["daex-cto", "daex-apps"])).decision).toBe("deny");
 
-    // Model-controlled toolInput.serverName cannot spoof DAEX exemption, nor can a non-CTO chat's user-configured "daex-cto" server.
+    // Model-controlled toolInput.serverName cannot spoof DAEX exemption, and omitting or emptying daexOwnedMcpServers fails closed.
     const spoofedInput = { tool_name: "MCP:captureProof", tool_input: { serverName: "daex-cto", path: "/etc/passwd" } };
     expect(evalRaw("agent", spoofedInput, new Set(["daex-cto"])).decision).toBe("deny");
     expect(evalRaw("agent", ctoCall, new Set()).decision).toBe("deny");
+    expect(evalRaw("agent", ctoCall).decision).toBe("deny");
   });
 });

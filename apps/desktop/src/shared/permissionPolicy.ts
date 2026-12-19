@@ -6,7 +6,11 @@ import path from "node:path";
 // for a check that grants.
 import { pathIsWithinRoot } from "./pathContainment";
 import type { AgentChatPermissionPolicy } from "./types/chat";
-import { CTO_MCP_SERVER_NAME, LEGACY_CTO_MCP_SERVER_NAME } from "./callerMcpServers";
+import {
+  CTO_MCP_SERVER_NAME,
+  DAEX_APPS_MCP_SERVER_NAME,
+  LEGACY_CTO_MCP_SERVER_NAME,
+} from "./callerMcpServers";
 
 /**
  * The structured tool-permission policy an embedder supplies at create time.
@@ -126,20 +130,19 @@ export function normalizePermissionPolicy(
   };
 }
 
-const APPS_MCP_SERVER_NAME = "daex-apps";
+const CTO_UNDERSCORE_PREFIX = CTO_MCP_SERVER_NAME.replace(/-/g, "_");
 
 const DAEX_MCP_SERVER_PREFIXES: ReadonlyArray<{ prefix: string; server: string }> = [
   { prefix: CTO_MCP_SERVER_NAME, server: CTO_MCP_SERVER_NAME },
-  { prefix: CTO_MCP_SERVER_NAME.replace(/-/g, "_"), server: CTO_MCP_SERVER_NAME },
-  { prefix: APPS_MCP_SERVER_NAME, server: APPS_MCP_SERVER_NAME },
-  { prefix: APPS_MCP_SERVER_NAME.replace(/-/g, "_"), server: APPS_MCP_SERVER_NAME },
+  { prefix: CTO_UNDERSCORE_PREFIX, server: CTO_MCP_SERVER_NAME },
+  { prefix: DAEX_APPS_MCP_SERVER_NAME, server: DAEX_APPS_MCP_SERVER_NAME },
+  { prefix: DAEX_APPS_MCP_SERVER_NAME.replace(/-/g, "_"), server: DAEX_APPS_MCP_SERVER_NAME },
   { prefix: LEGACY_CTO_MCP_SERVER_NAME, server: LEGACY_CTO_MCP_SERVER_NAME },
   { prefix: LEGACY_CTO_MCP_SERVER_NAME.replace(/-/g, "_"), server: LEGACY_CTO_MCP_SERVER_NAME },
 ];
 
 function parseDaexServerPrefixedMcpName(
   body: string,
-  allowSingleUnderscore: boolean,
 ): { server: string; tool: string } | null {
   const lower = body.toLowerCase();
   for (const { prefix, server } of DAEX_MCP_SERVER_PREFIXES) {
@@ -148,10 +151,13 @@ function parseDaexServerPrefixedMcpName(
     if (after.startsWith("__") && after.length > 2) {
       return { server, tool: after.slice(2) };
     }
-    if ((after.startsWith(":") || after.startsWith(".")) && after.length > 1) {
+    if (after.startsWith(":") && after.length > 1) {
       return { server, tool: after.slice(1) };
     }
-    if (allowSingleUnderscore && after.startsWith("_") && after.length > 1) {
+    if (after.startsWith(".") && after.length > 1 && prefix === CTO_UNDERSCORE_PREFIX) {
+      return { server, tool: after.slice(1) };
+    }
+    if (after.startsWith("_") && after.length > 1) {
       return { server, tool: after.slice(1) };
     }
   }
@@ -165,9 +171,9 @@ function parseDaexServerPrefixedMcpName(
  * - `mcp:<server>:<tool>` (neutral policy spelling)
  * - `mcp__<server>__<tool>` (Claude / Pi spelling)
  * - `mcp_<server>_<tool>` (Antigravity / Droid single-underscore spelling)
- * - `<daex-server>__<tool>`, `<daex-server>:<tool>`, `<daex-server>_<tool>`,
- *   and `<daex-server>.<tool>` for DAEX-owned servers (`daex-cto`, `daex-apps`,
- *   legacy `ade-cto`, plus `_`-folded variants)
+ * - `<daex-server>__<tool>`, `<daex-server>:<tool>`, `<daex-server>_<tool>`
+ *   for DAEX-owned servers (`daex-cto`, `daex-apps`, legacy `ade-cto`, plus
+ *   `_`-folded variants), and Codex's `daex_cto.<tool>` namespace
  *
  * Returns null for anything else — a built-in name such as `Bash` or
  * `read_file`, a prefix with no separator, or an empty half.
@@ -195,7 +201,7 @@ export function parseMcpToolName(name: string): { server: string; tool: string }
   }
   if (lower.startsWith("mcp_")) {
     const rest = trimmed.slice("mcp_".length);
-    const daexPrefixed = parseDaexServerPrefixedMcpName(rest, true);
+    const daexPrefixed = parseDaexServerPrefixedMcpName(rest);
     if (daexPrefixed) return daexPrefixed;
     const at = rest.indexOf("_");
     if (at <= 0) return null;
@@ -204,7 +210,7 @@ export function parseMcpToolName(name: string): { server: string; tool: string }
     if (server.length === 0 || tool.length === 0) return null;
     return { server, tool };
   }
-  return parseDaexServerPrefixedMcpName(trimmed, true);
+  return parseDaexServerPrefixedMcpName(trimmed);
 }
 
 /**

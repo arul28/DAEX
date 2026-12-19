@@ -2712,6 +2712,14 @@ struct CtoModelPreferences: Codable, Hashable {
   /// Which signed-in account runs it (Claude and Codex only). Absent is the
   /// machine's default account; a patch without it keeps the stored one.
   var instanceId: String? = nil
+  /// Saved custom provider preset driving the route on desktop. Preserved on
+  /// reasoning/account edits that keep the same model; cleared when switching
+  /// to a different native model.
+  var presetId: String? = nil
+  /// Saved API-key credential driving the route on desktop. Preserved on
+  /// reasoning/account edits that keep the same model; cleared when switching
+  /// to a different native model.
+  var credentialId: String? = nil
 }
 
 /// Mirrors desktop `CtoAvatarLook`: how the CTO looks. Every field decodes
@@ -5478,15 +5486,19 @@ struct AgentChatFileRef: Codable, Equatable, Hashable {
   var path: String
   var type: String
   var url: String? = nil
+  /// `"user_prompt"` for folded big-paste files so the host expands them inline
+  /// as user prompt text instead of an ordinary file attachment.
+  var intent: String? = nil
 }
 
 /// Wire form of chat attachments for `chat.send`, `chat.createDraft`,
 /// `chat.startLaunch` and `chat.queueLaunchMessage`: `path` + `type`, plus
-/// `url` only when it is non-empty.
+/// `url` only when it is non-empty, and `intent` when `"user_prompt"`.
 func chatAttachmentArgs(_ attachments: [AgentChatFileRef]) -> [[String: Any]] {
   attachments.map { ref in
     var entry: [String: Any] = ["path": ref.path, "type": ref.type]
     if let url = ref.url, !url.isEmpty { entry["url"] = url }
+    if ref.type == "file", ref.intent == "user_prompt" { entry["intent"] = "user_prompt" }
     return entry
   }
 }

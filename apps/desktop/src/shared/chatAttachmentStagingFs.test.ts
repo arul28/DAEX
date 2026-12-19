@@ -10,6 +10,7 @@ import {
   stageAttachmentBytes,
   stageAttachmentCopy,
   stagedAttachmentDestPath,
+  stagedPastedAttachmentPath,
   commitStagedAttachmentPart,
 } from "./chatAttachmentStagingFs";
 
@@ -69,6 +70,14 @@ describe("stagedAttachmentDestPath", () => {
     // contained. Nothing is written: this is pure path arithmetic.
     const root = path.parse(os.tmpdir()).root;
     expect(path.dirname(stagedAttachmentDestPath(root, ".png"))).toBe(root);
+  });
+
+  it("resolves valid pasted-text names inside the attachments dir and rejects others", () => {
+    const dir = path.join(os.tmpdir(), "ade-attachments-unit");
+    expect(stagedPastedAttachmentPath(dir, "pasted-1792109142144.txt"))
+      .toBe(path.join(path.resolve(dir), "pasted-1792109142144.txt"));
+    expect(stagedPastedAttachmentPath(dir, "../pasted-1792109142144.txt")).toBeNull();
+    expect(stagedPastedAttachmentPath(dir, "notes.txt")).toBeNull();
   });
 
   it("throws instead of returning a destination outside the attachments directory", async () => {

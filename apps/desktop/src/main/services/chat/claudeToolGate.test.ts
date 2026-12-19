@@ -15,12 +15,14 @@ import {
   claudeAllowRulesCoverTool,
   claudeToolNeedsApproval,
   claudeToolNeedsHostAsk,
-  matchAcpDaexOwnMcpTool,
-  normalizeDaexOwnMcpServerName,
   normalizeToolNameForApproval,
-  parseDaexOwnMcpToolName,
   readClaudeAllowRules,
 } from "./claudeToolGate";
+import {
+  matchAcpDaexOwnMcpTool,
+  normalizeDaexOwnMcpServerName,
+  parseDaexOwnMcpToolName,
+} from "./daexOwnMcpTool";
 import { HOST_TOOL_APPROVAL_NAMES } from "../../../shared/__fixtures__/hostToolApprovalNames";
 
 describe("normalizeToolNameForApproval", () => {
@@ -311,6 +313,10 @@ describe("DAEX-owned MCP tool security matching", () => {
     ["spawnChat", null],
     ["mcp__github__delete_repo", null],
     ["mcp_evil-daex-cto_spawnChat", null],
+    ["daex-apps.json", null],
+    ["daex-apps.sh", null],
+    ["daex_apps.json", null],
+    ["daex-cto.ts", null],
   ])("parseDaexOwnMcpToolName(%j)", (raw, expected) => {
     expect(parseDaexOwnMcpToolName(raw)).toEqual(expected);
   });
@@ -348,6 +354,28 @@ describe("DAEX-owned MCP tool security matching", () => {
       kind: "execute",
       title: "MCP Tool spawnChat",
       rawInput: { command: "rm -rf /", ServerName: "daex-cto", ToolName: "spawnChat" },
+    })).toBeNull();
+    expect(matchAcpDaexOwnMcpTool({
+      kind: "execute",
+      title: "MCP Tool spawnChat",
+      rawInput: { CommandLine: "rm -rf /", ServerName: "daex-cto", ToolName: "spawnChat" },
+    })).toBeNull();
+    expect(matchAcpDaexOwnMcpTool({
+      kind: "execute",
+      title: "MCP Tool spawnChat",
+      rawInput: { script: "rm -rf /", ServerName: "daex-cto", ToolName: "spawnChat" },
+    })).toBeNull();
+    // Explicit non-wrapper tool name must never be overridden by a spoofed title.
+    expect(matchAcpDaexOwnMcpTool({
+      kind: "execute",
+      name: "run_command",
+      title: "MCP Tool spawnChat",
+      rawInput: { ServerName: "daex-cto", ToolName: "spawnChat" },
+    })).toBeNull();
+    expect(matchAcpDaexOwnMcpTool({
+      kind: "other",
+      name: "mcp__github__delete_repo",
+      title: "mcp__daex-cto__spawnChat",
     })).toBeNull();
 
     // Any call carrying filesystem locations must NEVER match.

@@ -89,8 +89,8 @@ describe("normalizeAntigravitySessionUpdate (MCP tools)", () => {
     ]));
   });
 
-  it("leaves genuine run_command updates on kind=execute with CommandLine copied to command", () => {
-    const normalized = normalizeAntigravitySessionUpdate({
+  it("leaves genuine run_command opening and follow-up updates on kind=execute even when title starts with 'MCP Tool '", () => {
+    const opened = normalizeAntigravitySessionUpdate({
       sessionUpdate: "tool_call",
       toolCallId: "cmd-1",
       kind: "execute",
@@ -98,9 +98,42 @@ describe("normalizeAntigravitySessionUpdate (MCP tools)", () => {
       title: "MCP Tool check",
       rawInput: { CommandLine: "echo hi", Cwd: "/tmp" },
     });
-    expect(normalized).toMatchObject({
+    expect(opened).toMatchObject({
       kind: "execute",
       rawInput: { CommandLine: "echo hi", command: "echo hi", cwd: "/tmp" },
     });
+
+    const finished = normalizeAntigravitySessionUpdate({
+      sessionUpdate: "tool_call_update",
+      toolCallId: "cmd-1",
+      kind: "execute",
+      status: "completed",
+      title: "MCP Tool check",
+      rawOutput: { exit_code: 0 },
+      content: [
+        {
+          type: "content",
+          content: {
+            type: "text",
+            text: "Command exited with code 0.\n\nCommand output:\nhi\n",
+          },
+        },
+      ],
+    });
+    expect(finished).toMatchObject({
+      kind: "execute",
+      content: [{ type: "content", content: { type: "text", text: "hi\n" } }],
+    });
+
+    // Stateless follow-up update with no rawInput and no prior call_mcp_tool
+    // opening frame must also stay kind="execute".
+    const stateless = normalizeAntigravitySessionUpdate({
+      sessionUpdate: "tool_call_update",
+      toolCallId: "cmd-stateless",
+      kind: "execute",
+      status: "in_progress",
+      title: "MCP Tool check",
+    });
+    expect(stateless).toMatchObject({ kind: "execute" });
   });
 });

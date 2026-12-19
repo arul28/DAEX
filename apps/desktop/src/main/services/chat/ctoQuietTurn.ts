@@ -216,39 +216,40 @@ export function noteCtoSteerStarted(
 const DAEX_CTO_SERVER_RE = /^(?:daex|ade)[-_]cto$/i;
 const ACP_TOOL_TITLE_SUFFIX_RE = /\s+\((?:(?:daex|ade)[-_]cto(?:\s+MCP(?:\s+Server)?)?|MCP(?:\s+Server)?)\)$/i;
 const MCP_TOOL_TITLE_PREFIX_RE = /^MCP\s+Tool\s+/i;
+const DAEX_CTO_TOOL_PREFIX_RE = /^(?:mcp__|mcp:|mcp_)?(?:daex|ade)[-_]cto(?:__|[:./_])/i;
+const NAMESPACE_TOOL_PREFIX_RE = /^(?:[\w.-]+(?:__|[:./]))+/;
 
-const NO_REPLY_TOOL_RE = /^(?:(?:(?:mcp__|mcp:|mcp_)?(?:daex|ade)[-_]cto(?:__|[:./_]))|(?:(?:[\w.-]+(?:__|[:./]))*))noReply$/;
 const DELEGATION_BARE_TOOL_RE = /^(?:spawnChat|messageChat|sendToChat|respondToChat|Agent|subagent)$/i;
-const DELEGATION_TOOL_RE = /^(?:(?:(?:mcp__|mcp:|mcp_)?(?:daex|ade)[-_]cto(?:__|[:./_]))|(?:(?:[\w.-]+(?:__|[:./]))*))(?:spawnChat|messageChat|sendToChat|respondToChat|Agent|subagent)$/i;
 
 type CtoQuietToolMcpSource = { server?: string | null; tool?: string | null } | null | undefined;
 
-function normalizeToolCandidate(tool: string): string {
-  return tool
+function ctoQuietBareToolName(tool: string | null | undefined, mcp?: CtoQuietToolMcpSource): string | null {
+  const mcpTool = mcp?.tool?.trim();
+  if (mcpTool) {
+    const mcpServer = mcp?.server?.trim();
+    if (mcpServer && !DAEX_CTO_SERVER_RE.test(mcpServer)) return null;
+    return mcpTool;
+  }
+  if (typeof tool !== "string") return null;
+  const normalized = tool
     .trim()
     .replace(ACP_TOOL_TITLE_SUFFIX_RE, "")
     .replace(MCP_TOOL_TITLE_PREFIX_RE, "")
     .trim();
+  if (!normalized) return null;
+  if (DAEX_CTO_TOOL_PREFIX_RE.test(normalized)) {
+    return normalized.replace(DAEX_CTO_TOOL_PREFIX_RE, "");
+  }
+  return normalized.replace(NAMESPACE_TOOL_PREFIX_RE, "");
 }
 
 export function isNoReplyToolName(tool: string | null | undefined, mcp?: CtoQuietToolMcpSource): boolean {
-  const mcpTool = mcp?.tool?.trim();
-  if (mcpTool) {
-    const mcpServer = mcp?.server?.trim();
-    if (mcpServer && !DAEX_CTO_SERVER_RE.test(mcpServer)) return false;
-    return mcpTool === "noReply";
-  }
-  return typeof tool === "string" && NO_REPLY_TOOL_RE.test(normalizeToolCandidate(tool));
+  return ctoQuietBareToolName(tool, mcp) === "noReply";
 }
 
 export function isDelegationToolName(tool: string | null | undefined, mcp?: CtoQuietToolMcpSource): boolean {
-  const mcpTool = mcp?.tool?.trim();
-  if (mcpTool) {
-    const mcpServer = mcp?.server?.trim();
-    if (mcpServer && !DAEX_CTO_SERVER_RE.test(mcpServer)) return false;
-    return DELEGATION_BARE_TOOL_RE.test(mcpTool);
-  }
-  return typeof tool === "string" && DELEGATION_TOOL_RE.test(normalizeToolCandidate(tool));
+  const bare = ctoQuietBareToolName(tool, mcp);
+  return bare !== null && DELEGATION_BARE_TOOL_RE.test(bare);
 }
 
 /**
