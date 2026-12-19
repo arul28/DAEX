@@ -474,7 +474,12 @@ async function walkWorkspaceFolder(
     let keptChildCount = 0;
     for (const child of children) {
       throwIfAborted(signal);
-      if (!isSafeSingleSegment(child.name)) continue;
+      if (child.name === ".git") continue;
+      // A backslash can be part of a POSIX name, but both the destination
+      // path parser and ZIP consumers can interpret it as a separator.
+      if (!isSafeSingleSegment(child.name)) {
+        throw new Error(`Cannot transfer "${child.path}". Rename this entry on the source computer and try again.`);
+      }
       const childSourcePath = child.path;
       const childRel = relPrefix ? `${relPrefix}/${child.name}` : child.name;
       keptChildCount += 1;

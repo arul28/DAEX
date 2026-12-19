@@ -165,6 +165,9 @@ describe("fileService", () => {
         });
       }
       const service = createFileService({ laneService: createLaneServiceStub(rootPath) });
+      // A cold listing starts git status in the background. Finish that read
+      // first so Git cannot still hold the working directory during cleanup.
+      await service.refreshGitDecorations({ workspaceId: "workspace-1", forceFresh: true });
       const page = await service.listTreeChildren({ workspaceId: "workspace-1", parentPath });
       expect(page.children.map((child) => child.name).sort()).toEqual([...tracked, "new.ts"].sort());
     } finally {

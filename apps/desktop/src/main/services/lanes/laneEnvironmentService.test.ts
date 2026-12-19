@@ -3,6 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { LaneEnvInitEvent, LaneEnvInitProgress, LaneSummary } from "../../../shared/types";
+import { createTestDirectoryLink, symlinksSupported } from "../../../test/symlinks";
 import { createLaneEnvironmentService, lowerSetupChildPriority } from "./laneEnvironmentService";
 import { laneSetupGroupConcurrency } from "./laneSetupSteps";
 
@@ -211,15 +212,17 @@ describe("lane setup CPU throttling", () => {
     try {
       const sourceRoot = path.join(root, "repo");
       const destRoot = path.join(root, "worktree");
-      const outside = path.join(root, "outside-secret.txt");
+      const outside = path.join(root, "outside", "secret.txt");
       fs.mkdirSync(sourceRoot, { recursive: true });
       fs.mkdirSync(destRoot, { recursive: true });
+      fs.mkdirSync(path.dirname(outside));
       fs.writeFileSync(outside, "TOP_SECRET", "utf8");
-      const linkPath = path.join(sourceRoot, ".env");
-      fs.symlinkSync(outside, linkPath);
+      const link = path.join(sourceRoot, ".env");
+      if (symlinksSupported) fs.symlinkSync(outside, link);
+      else createTestDirectoryLink(path.dirname(outside), link);
 
       await expect(
-        secureCopyPathIntoRoot(destRoot, ".env", linkPath, { sourceRoot }),
+        secureCopyPathIntoRoot(destRoot, ".env", link, { sourceRoot }),
       ).rejects.toThrow(/escapes/i);
       expect(fs.existsSync(path.join(destRoot, ".env"))).toBe(false);
     } finally {

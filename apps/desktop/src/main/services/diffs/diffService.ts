@@ -301,6 +301,10 @@ function parsePatchSummary(patch: string, gitPath: string, renameSource?: string
   for (const line of patch.split("\n")) {
     if (line.startsWith("diff --git ")) {
       inHunk = false;
+    } else if (line.startsWith("@@@")) {
+      // An unresolved merge has one prefix column per parent. There is no
+      // single before/after count to report for this combined patch.
+      return { path: gitPath, status, isBinary };
     } else if (line.startsWith("@@ ")) {
       inHunk = true;
     } else if (inHunk) {
@@ -433,7 +437,7 @@ function nameStatusFileChanges(stdout: string): FileChange[] {
 
 export function createDiffService({ laneService }: { laneService: ReturnType<typeof createLaneService> }) {
   const resolveGitFilePathCached = (worktreePath: string, filePath: string): { absPath: string; gitPath: string } => {
-    if (!filePath.trim()) throw new Error("File path is required");
+    if (!filePath) throw new Error("File path is required");
     if (filePath.includes("\0")) throw new Error("File path contains an invalid null byte");
     const root = fs.realpathSync(worktreePath);
     const absPath = resolvePathWithinRoot(root, filePath, { allowMissing: true });

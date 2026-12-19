@@ -3518,6 +3518,12 @@ function requireFilePath(value: unknown, message: string): string {
   return value;
 }
 
+// A diff must open and save the exact name Git returned, even a file named " ".
+function requireDiffPath(value: unknown, action: string): string {
+  if (typeof value !== "string" || !value) throw new Error(`${action} requires path.`);
+  return value;
+}
+
 function parseGitFileActionArgs(value: Record<string, unknown>, action: string): GitFileActionArgs {
   return {
     laneId: requireString(value.laneId, `${action} requires laneId.`),
@@ -3538,7 +3544,7 @@ function parseWriteTextAtomicArgs(value: Record<string, unknown>): WriteTextAtom
   }
   return {
     laneId: requireString(value.laneId, "files.writeTextAtomic requires laneId."),
-    path: requireFilePath(value.path, "files.writeTextAtomic requires path."),
+    path: requireDiffPath(value.path, "files.writeTextAtomic"),
     text: value.text,
   };
 }
@@ -3704,23 +3710,11 @@ function parseGetDiffChangesArgs(value: Record<string, unknown>): GetDiffChanges
   };
 }
 
-function parseGetFileDiffArgs(value: Record<string, unknown>): GetFileDiffArgs {
+function parseGetFileDiffArgs(value: Record<string, unknown>, action: "git.getFile" | "git.getFilePatch"): GetFileDiffArgs {
   return {
-    laneId: requireString(value.laneId, "git.getFile requires laneId."),
-    path: requireFilePath(value.path, "git.getFile requires path."),
-    mode: requireString(value.mode, "git.getFile requires mode.") as GetFileDiffArgs["mode"],
-    ...(asTrimmedString(value.compareRef) ? { compareRef: asTrimmedString(value.compareRef)! } : {}),
-    ...(asTrimmedString(value.compareTo) ? { compareTo: value.compareTo as GetFileDiffArgs["compareTo"] } : {}),
-    // Only refuses more: a caller that sets it reads less.
-    ...(value.refuseIgnored === true ? { refuseIgnored: true } : {}),
-  };
-}
-
-function parseGetFilePatchArgs(value: Record<string, unknown>): GetFileDiffArgs {
-  return {
-    laneId: requireString(value.laneId, "git.getFilePatch requires laneId."),
-    path: requireFilePath(value.path, "git.getFilePatch requires path."),
-    mode: requireString(value.mode, "git.getFilePatch requires mode.") as GetFileDiffArgs["mode"],
+    laneId: requireString(value.laneId, `${action} requires laneId.`),
+    path: requireDiffPath(value.path, action),
+    mode: requireString(value.mode, `${action} requires mode.`) as GetFileDiffArgs["mode"],
     ...(asTrimmedString(value.compareRef) ? { compareRef: asTrimmedString(value.compareRef)! } : {}),
     ...(asTrimmedString(value.compareTo) ? { compareTo: value.compareTo as GetFileDiffArgs["compareTo"] } : {}),
     // Only refuses more: a caller that sets it reads less.
@@ -8446,7 +8440,7 @@ function registerGitAndFileRemoteCommands({ args, register }: RemoteCommandRegis
     requireService(args.diffService, "Diff service not available.").getBranchChanges(parseGetDiffChangesArgs(payload).laneId));
   register("git.getFile", { viewerAllowed: true }, async (payload) => {
     const diffService = requireService(args.diffService, "Diff service not available.");
-    const parsed = parseGetFileDiffArgs(payload);
+    const parsed = parseGetFileDiffArgs(payload, "git.getFile");
     return await diffService.getFileDiff({
       laneId: parsed.laneId,
       filePath: parsed.path,
@@ -8458,7 +8452,7 @@ function registerGitAndFileRemoteCommands({ args, register }: RemoteCommandRegis
   });
   register("git.getFilePatch", { viewerAllowed: true }, async (payload) => {
     const diffService = requireService(args.diffService, "Diff service not available.");
-    const parsed = parseGetFilePatchArgs(payload);
+    const parsed = parseGetFileDiffArgs(payload, "git.getFilePatch");
     return await diffService.getFilePatch({
       laneId: parsed.laneId,
       filePath: parsed.path,

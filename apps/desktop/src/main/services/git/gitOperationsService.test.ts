@@ -2,6 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type * as Git from "./git";
 
 const mockGit = vi.hoisted(() => ({
   runGit: vi.fn(),
@@ -15,7 +16,8 @@ afterEach(() => {
   mockGit.getHeadSha.mockReset();
 });
 
-vi.mock("./git", () => ({
+vi.mock("./git", async () => ({
+  ...await vi.importActual<typeof Git>("./git"),
   runGit: (...args: unknown[]) => mockGit.runGit(...args),
   runGitOrThrow: (...args: unknown[]) => mockGit.runGitOrThrow(...args),
   getHeadSha: (...args: unknown[]) => mockGit.getHeadSha(...args),
@@ -683,7 +685,8 @@ describe("gitOperationsService cached lane reads", () => {
 
 });
 
-describe("gitOperationsService.getSyncStatuses batched for-each-ref", () => {
+describe("gitOperationsService repository operations", () => {
+  const originalEnv = process.env;
   let tmpDir: string;
 
   beforeEach(() => {
@@ -692,6 +695,7 @@ describe("gitOperationsService.getSyncStatuses batched for-each-ref", () => {
   });
 
   afterEach(() => {
+    process.env = originalEnv;
     fs.rmSync(tmpDir, { recursive: true, force: true });
   });
 
@@ -863,6 +867,47 @@ describe("gitOperationsService.getSyncStatuses batched for-each-ref", () => {
 
     const missingShaErr = await service.getCommit({ laneId: "lane-1", commitSha: undefined as never }).catch((e: unknown) => e);
     expect(expectedErrorKind(missingShaErr)).toBe("user");
+  });
+
+  it.each([
+    [" file.txt", "file.txt"],
+    ["file[1].txt", "file1.txt"],
+    ...(process.platform === "win32" ? [] : [["dir\\file.txt", "dir/file.txt"]]),
+  ])("stages and discards only the selected file %s, preserving edits to %s", async (selected, neighbor) => {
+    // A hook can export an absolute GIT_INDEX_FILE. Keep every Git child on the fixture's index and config.
+    process.env = {
+      ...Object.fromEntries(Object.entries(originalEnv).filter(([key]) => !/^GIT_/i.test(key))),
+      GIT_CONFIG_GLOBAL: path.join(tmpDir, "empty.gitconfig"),
+      GIT_CONFIG_NOSYSTEM: "1",
+      ADE_DISABLE_OFF_THREAD_SPAWN: "1", // An existing Windows worker retains its original environment.
+    };
+    const realGit = await vi.importActual<typeof Git>("./git");
+    mockGit.runGit.mockImplementation(realGit.runGit);
+    mockGit.runGitOrThrow.mockImplementation(realGit.runGitOrThrow);
+    mockGit.getHeadSha.mockImplementation(realGit.getHeadSha);
+    const git = (...args: string[]) => realGit.runGitOrThrow(args, { cwd: tmpDir });
+    const file = path.join(tmpDir, selected);
+    const other = path.join(tmpDir, neighbor);
+    await git("init", "-q", "-b", "main");
+    fs.mkdirSync(path.dirname(other), { recursive: true });
+    fs.writeFileSync(file, "original");
+    fs.writeFileSync(other, "original");
+    await git("add", "-A");
+    await git("-c", "user.name=Test", "-c", "user.email=test@example.org", "commit", "--no-gpg-sign", "-qm", "base");
+    fs.writeFileSync(file, "selected edit");
+    fs.writeFileSync(other, "keep this edit");
+
+    const { service } = createTestGitOperationsService("main", { worktreePath: fs.realpathSync(tmpDir) });
+    const target = { laneId: "lane-1", path: selected };
+    await service.stageFile(target);
+    expect(await git("diff", "--cached", "--name-only", "-z")).toBe(selected + "\0");
+    await git("add", "-A");
+    await service.unstageFile(target);
+    expect(await git("diff", "--cached", "--name-only", "-z")).toBe(neighbor + "\0");
+    fs.writeFileSync(other, "newer unstaged edit");
+    await service.discardFile(target);
+    expect(fs.readFileSync(file, "utf8")).toBe("original");
+    expect(fs.readFileSync(other, "utf8")).toBe("newer unstaged edit");
   });
 
   it.each(["a/..", "a/../b", "..", "C:foo.txt", ":(top)secret.txt", ":!excluded", "./:(glob)**"])(
