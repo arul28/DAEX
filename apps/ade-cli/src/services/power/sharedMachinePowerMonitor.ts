@@ -93,6 +93,11 @@ export function borrowSharedMachinePowerSource(needsPower?: () => boolean): Mach
   };
 }
 
+/** Trigger an immediate battery/AC refresh on the shared monitor (best-effort). */
+export function refreshSharedMachinePower(): ReturnType<MachinePowerMonitor["refreshPower"]> {
+  return getSharedMachinePowerMonitor().refreshPower();
+}
+
 /** Test seam: drop the shared instance so a suite can build its own. */
 export function resetSharedMachinePowerMonitorForTests(): void {
   batteryConsumers.clear();

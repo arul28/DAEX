@@ -7529,8 +7529,24 @@ const adeBridge = {
     call: async (
       request: PersonalChatCallArgs,
       target?: PersonalChatMachineTarget | null,
-    ): Promise<PersonalChatCallResponse> =>
-      ipcRenderer.invoke(IPC.personalChatsCall, request, target ?? null),
+    ): Promise<PersonalChatCallResponse> => {
+      const enrichedRequest = request.action === "create"
+        && request.args
+        && typeof request.args === "object"
+        && !Array.isArray(request.args)
+        && typeof request.args.presetId === "string"
+        ? {
+          ...request,
+          args: await withPresetSnapshot(
+            request.args as Record<string, unknown> & {
+              presetId?: string;
+              presetSnapshot?: AgentChatCreateArgs["presetSnapshot"];
+            },
+          ),
+        }
+        : request;
+      return ipcRenderer.invoke(IPC.personalChatsCall, enrichedRequest, target ?? null);
+    },
     streamEvents: async (
       request: PersonalChatStreamEventsArgs = {},
       target?: PersonalChatMachineTarget | null,
@@ -16711,12 +16727,24 @@ const adeBridge = {
     await ipcRenderer.invoke(IPC.keepAwakeMigrateLegacy).catch(() => false);
     return await ipcRenderer.invoke(IPC.keepAwakeGet);
   },
-  keepAwakeSetLevel: async (level: KeepAwakeLevel, pin?: OpenProjectBinding | null): Promise<KeepAwakeSnapshot> => {
+  keepAwakeSetLevel: async (
+    level: KeepAwakeLevel,
+    pin?: OpenProjectBinding | null,
+    options?: { allowOnBattery?: boolean },
+  ): Promise<KeepAwakeSnapshot> => {
+    const allowOnBattery = typeof options?.allowOnBattery === "boolean" ? options.allowOnBattery : undefined;
     if (pin) {
-      return await callPinnedRuntimeAction<KeepAwakeSnapshot>(pin, "keep_awake", "setLevel", { args: { level } });
+      return await callPinnedRuntimeAction<KeepAwakeSnapshot>(
+        pin,
+        "keep_awake",
+        "setLevel",
+        { args: allowOnBattery !== undefined ? { level, allowOnBattery } : { level } },
+      );
     }
     await ipcRenderer.invoke(IPC.keepAwakeMigrateLegacy).catch(() => false);
-    return await ipcRenderer.invoke(IPC.keepAwakeSetLevel, level);
+    return allowOnBattery !== undefined
+      ? await ipcRenderer.invoke(IPC.keepAwakeSetLevel, level, { allowOnBattery })
+      : await ipcRenderer.invoke(IPC.keepAwakeSetLevel, level);
   },
   keepAwakeFixSystemSleep: async (pin?: OpenProjectBinding | null): Promise<KeepAwakeFixResult> => {
     if (pin) return await callPinnedRuntimeAction<KeepAwakeFixResult>(pin, "keep_awake", "fixSystemSleep", {});

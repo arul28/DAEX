@@ -857,8 +857,20 @@ radiogroup. The selected machine's brain stores it in
 - **A wake lock stops idle sleep only.** No code or copy may imply it survives
   a closed lid. Only `pmset -a disablesleep` does; it is root-only, so the
   level asks for a password and warns that it stays on.
-- **The lock follows the work.** A 5-second brain poll counts active agent
-  turns and running agent CLI sessions. A failed read releases the lock.
+- **The lock follows active work, not open cards.** A 5-second brain poll
+  counts non-stale actively executing agent turns (`hasKeepAwakeWorkloads()`,
+  reusing `listBusyFacts()`'s `!waitingOnPerson` check so chats paused waiting
+  for a human to approve a tool or answer a question release the OS wake lock)
+  and running agent CLI sessions. A run of failed reads releases the lock.
+- **Battery guard (default OFF).** `allowOnBattery` defaults to `false`. The
+  brain's keep-awake service watches `sharedMachinePowerMonitor` (macOS
+  `pmset -g batt`, Windows WMI/CIM, Linux `/sys/class/power_supply`; desktops
+  and battery-less hosts default to AC/allowed): when on battery with
+  `allowOnBattery` off, it pauses the OS sleep assertion and resumes
+  automatically if plugged back into AC while agents are still working.
+  `KeepAwakeSnapshot` reports live status (`holdingLock`, `holdingSince`,
+  `pausedForBattery`, `holdingSummary`, `onBattery`), surfaced in
+  `KeepAwakeSection.tsx` alongside the **Allow on battery** switch.
 - **The OS idle timer.** The section reads it (`pmset -g custom`, `powercfg`)
   and offers a fix when a non-zero timer would stop agents.
 - **Routing.** A pinned machine uses the `keep_awake` action; this computer

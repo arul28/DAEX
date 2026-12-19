@@ -1017,7 +1017,11 @@ function buildKeepAwakeDomainService(runtime: AdeRuntime): OpaqueService | null 
   if (!service) return null;
   return {
     getSnapshot: () => service.getSnapshot(),
-    setLevel: (args: { level?: unknown }) => service.setLevel(args?.level),
+    setLevel: (args: { level?: unknown; allowOnBattery?: unknown }) =>
+      service.setLevel(
+        args?.level,
+        args?.allowOnBattery !== undefined ? { allowOnBattery: args.allowOnBattery } : undefined,
+      ),
     migrateLegacyPreference: (args: { level?: unknown }) =>
       service.migrateLegacyPreference(args?.level),
     fixSystemSleep: () => service.fixSystemSleep(),

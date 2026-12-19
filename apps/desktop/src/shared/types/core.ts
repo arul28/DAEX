@@ -582,6 +582,13 @@ export type UpdateTrackSwitchResult =
 
 export type RuntimeActivityCounts = {
   activeAgentTurns: number;
+  /**
+   * Chats paused waiting on a human (open approval or question card) with no
+   * actively executing agent turn. Kept out of `activeAgentTurns` so OS
+   * keep-awake releases while waiting on a person, yet still prevents idle
+   * brain exit or auto-update restarts from interrupting open cards.
+   */
+  waitingOnPersonTurns?: number;
   activeWorkSessions: number;
   /** Tracked CLI sessions whose runtime reports active execution. */
   activeAgentCliSessions?: number;

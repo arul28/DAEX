@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { Check, Coffee, Laptop, MoonStars, WarningCircle, type Icon } from "@phosphor-icons/react";
+import { BatteryCharging, Check, Coffee, Laptop, MoonStars, WarningCircle, type Icon } from "@phosphor-icons/react";
 import type {
   KeepAwakeLevel,
   KeepAwakeSnapshot,
@@ -9,8 +9,9 @@ import {
   systemSleepStopsAgents,
 } from "../../../shared/types/keepAwake";
 import { isMacRuntimeTarget, isWindowsPlatform } from "../../lib/platform";
+import { useDocumentVisible } from "../../lib/useDocumentVisible";
 import { Banner, noticeKindModel, type NoticeKind } from "../ui/notice";
-import { ModernSection } from "./primitives";
+import { ModernRow, ModernRows, ModernSection, SettingsToggle } from "./primitives";
 import { useSettingsMachineScope } from "./SettingsMachineScope";
 import "./machineSettings.css";
 import { BRAND } from "../../../shared/brand";
@@ -105,8 +106,18 @@ function lidClosedOutOfForce(snapshot: KeepAwakeSnapshot): boolean {
 }
 
 
+const LIVE_STATUS_REFRESH_MS = 10_000;
+
+function formatHoldingSince(iso: string | null | undefined): string | null {
+  if (!iso) return null;
+  const at = Date.parse(iso);
+  if (!Number.isFinite(at)) return null;
+  return new Date(at).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+}
+
 export function KeepAwakeControls() {
   const { pin, isThisMachine, machineName } = useSettingsMachineScope();
+  const visible = useDocumentVisible();
   const pinKey = pin?.key ?? null;
   const pinRef = useRef(pin);
   pinRef.current = pin;
@@ -126,7 +137,7 @@ export function KeepAwakeControls() {
     };
   }, []);
 
-  const load = useCallback(async () => {
+  const load = useCallback(async (options?: { silent?: boolean }) => {
     const request = ++loadRequest.current;
     try {
       const activePin = pinRef.current;
@@ -138,7 +149,7 @@ export function KeepAwakeControls() {
         setLoadError(null);
       }
     } catch {
-      if (mounted.current && request === loadRequest.current) {
+      if (!options?.silent && mounted.current && request === loadRequest.current) {
         setSnapshot(null);
         setLoadError("Couldn't load this machine's keep-awake setting.");
       }
@@ -154,6 +165,41 @@ export function KeepAwakeControls() {
 
   const current = snapshot ?? inertSnapshot;
   const mac = snapshot?.platform ? snapshot.platform === "mac" : isMacRuntimeTarget();
+  const keepAwakeEnabled = current.preferences.level !== "never";
+
+  // Refresh live wake-lock & battery status while this settings section is visible.
+  useEffect(() => {
+    if (!visible || !keepAwakeEnabled || !snapshot) return undefined;
+    const timer = window.setInterval(() => {
+      void load({ silent: true });
+    }, LIVE_STATUS_REFRESH_MS);
+    return () => window.clearInterval(timer);
+  }, [keepAwakeEnabled, load, snapshot, visible]);
+
+  const toggleAllowOnBattery = useCallback(
+    async (allowOnBattery: boolean) => {
+      if (busy || !snapshot) return;
+      setBusy(true);
+      setLevelActionError(null);
+      try {
+        const activePin = pinRef.current;
+        const next = await window.ade.keepAwakeSetLevel(
+          current.preferences.level,
+          activePin ?? null,
+          { allowOnBattery },
+        );
+        if (mounted.current) {
+          setSnapshot(next);
+          setLoadError(null);
+        }
+      } catch {
+        if (mounted.current) setLevelActionError({ message: `${BRAND.NAME} couldn't save that.`, kind: "failure" });
+      } finally {
+        if (mounted.current) setBusy(false);
+      }
+    },
+    [busy, current.preferences.level, snapshot],
+  );
 
   const choose = useCallback(
     async (level: KeepAwakeLevel) => {
@@ -290,6 +336,55 @@ export function KeepAwakeControls() {
           );
         })}
       </div>
+
+      {levels.length > 1 ? (
+        <ModernRows>
+          <ModernRow
+            title="Allow on battery"
+            hint="Off by default. Pauses keep-awake when unplugged so agents don't drain your battery."
+            icon={<BatteryCharging size={14} />}
+            control={(
+              <SettingsToggle
+                checked={current.preferences.allowOnBattery === true}
+                disabled={busy || !snapshot}
+                label="Allow keep-awake on battery"
+                onChange={(next) => void toggleAllowOnBattery(next)}
+              />
+            )}
+          />
+        </ModernRows>
+      ) : null}
+
+      {keepAwakeEnabled && !current.levelError ? (
+        current.holdingLock ? (
+          <div className="ade-modern-note" data-tone="ok" style={{ alignItems: "center" }} data-testid="keep-awake-live-status">
+            <Coffee size={14} weight="fill" style={{ marginTop: 0 }} />
+            <span>
+              <strong>Keeping awake</strong>
+              {current.holdingSummary && current.holdingSummary !== "Keeping awake while agents work"
+                ? ` — ${current.holdingSummary}`
+                : " while agents work"}
+              {formatHoldingSince(current.holdingSince) ? ` (since ${formatHoldingSince(current.holdingSince)})` : ""}.
+            </span>
+          </div>
+        ) : current.pausedForBattery ? (
+          <div className="ade-modern-note" data-tone="warn" style={{ alignItems: "center" }} data-testid="keep-awake-live-status">
+            <BatteryCharging size={14} weight="fill" style={{ marginTop: 0 }} />
+            <span>
+              <strong>Paused on battery</strong> — plug in or turn on &ldquo;Allow on battery&rdquo; to resume keeping awake while agents work.
+            </span>
+          </div>
+        ) : (
+          <div className="ade-modern-note" style={{ alignItems: "center" }} data-testid="keep-awake-live-status">
+            <MoonStars size={14} style={{ marginTop: 0 }} />
+            <span>
+              {current.onBattery && !current.preferences.allowOnBattery
+                ? "On battery — keep-awake stays paused until plugged in."
+                : "Standing by — keeps awake only while agents are actively working."}
+            </span>
+          </div>
+        )
+      ) : null}
 
       {/*
         Rendered from what the machine reports, not from what ADE stored. The
