@@ -18,6 +18,7 @@ import {
 import type { AdeSyncClient, ChatHandlers, TerminalHandlers } from "../../sync";
 import type { BrowserAccountClient, BrowserAccountSnapshot } from "../../account/client";
 import { createProjectState } from "../infra/projectState";
+import { chatEventDedupKey } from "../infra/chatEventDedup";
 
 /** The bound project on the paired machine: the one place this adapter can route a call. */
 const TEST_PIN = {
@@ -810,17 +811,27 @@ describe("createAdeWebAdapter", () => {
   });
 
   it("accepts a restarted personal-chat seq without duplicating a non-resumed snapshot replay", async () => {
-    fake.descriptors = [{
-      action: "personalChats.list",
-      scope: "runtime",
-      policy: { viewerAllowed: true },
-    }];
+    fake.descriptors = [
+      { action: "personalChats.list", scope: "runtime", policy: { viewerAllowed: true } },
+      { action: "personalChats.getSummary", scope: "runtime", policy: { viewerAllowed: true } },
+    ];
     fake.commandResults.set("personalChats.list", [
       { sessionId: "personal-restarted" },
       { sessionId: "personal-unrelated" },
     ]);
     const adapter = createAdeWebAdapter(fake.asClient());
     await adapter.ade.personalChats.call({ action: "list", args: {} });
+    // Even on legacy hosts without personalChats.streamEvents, list() must not eagerly subscribe.
+    expect(fake.chatSubscribeCalls).toHaveLength(0);
+
+    fake.commandResults.set("personalChats.getSummary", { sessionId: "personal-restarted" });
+    await adapter.ade.personalChats.call({ action: "getSummary", args: { sessionId: "personal-restarted" } });
+    fake.commandResults.set("personalChats.getSummary", { sessionId: "personal-unrelated" });
+    await adapter.ade.personalChats.call({ action: "getSummary", args: { sessionId: "personal-unrelated" } });
+    expect(fake.chatSubscribeCalls).toEqual([
+      { sessionId: "personal-restarted", opts: { chatScope: "personal", maxBytes: 128 * 1024 } },
+      { sessionId: "personal-unrelated", opts: { chatScope: "personal", maxBytes: 128 * 1024 } },
+    ]);
 
     const initialSnapshotEvent = transcriptChatEvent("personal-restarted", 1, "snapshot-source");
     fake.emitChatSnapshot("personal-restarted", {
@@ -873,6 +884,73 @@ describe("createAdeWebAdapter", () => {
       ],
     });
     adapter.dispose();
+
+    // Modern hosts advertising personalChats.streamEvents never open client-side chat_subscribe streams.
+    fake.chatSubscribeCalls = [];
+    fake.descriptors = [
+      ...fake.descriptors,
+      { action: "personalChats.streamEvents", scope: "runtime", policy: { viewerAllowed: true } },
+    ];
+    const modern = createAdeWebAdapter(fake.asClient());
+    await modern.ade.personalChats.call({ action: "list", args: {} });
+    await modern.ade.personalChats.call({ action: "getSummary", args: { sessionId: "personal-restarted" } });
+    expect(fake.chatSubscribeCalls).toHaveLength(0);
+    modern.dispose();
+  });
+
+  it("fingerprints chat events key-order-independently and gates background prs/github invalidation RPCs", async () => {
+    const a = chatEventDedupKey({
+      sessionId: "s-1",
+      seq: 1,
+      timestamp: "2026-07-20T00:00:00.000Z",
+      event: { b: 2, a: "1", nested: { y: true, x: [1, null, { d: 4, c: 3 }] } } as never,
+      provenance: { messageId: "m-1", providerOrigin: "codex" },
+    });
+    const b = chatEventDedupKey({
+      sessionId: "s-1",
+      seq: 1,
+      timestamp: "2026-07-20T00:00:00.000Z",
+      event: { nested: { x: [1, null, { c: 3, d: 4 }], y: true }, a: "1", b: 2 } as never,
+      provenance: { providerOrigin: "codex", messageId: "m-1" },
+    });
+    const distinct = chatEventDedupKey({
+      sessionId: "s-1",
+      seq: 1,
+      timestamp: "2026-07-20T00:00:00.000Z",
+      event: { b: 2, a: 1, nested: { y: true, x: [1, null, { d: 4, c: 3 }] } } as never,
+      provenance: { messageId: "m-1", providerOrigin: "codex" },
+    });
+    expect(a).toBe(b);
+    expect(a).not.toBe(distinct);
+
+    vi.useFakeTimers();
+    try {
+      fake.descriptors = descriptors(["prs.list", "github.getStatus"]);
+      fake.commandResults.set("prs.list", []);
+      fake.commandResults.set("github.getStatus", { connected: true });
+      const active = createAdeWebAdapter(fake.asClient());
+      const background = createAdeWebAdapter(fake.asClient());
+      active.bindProject(project, "project-1");
+      background.bindProject(project, "project-1");
+      const activePrEvents: unknown[] = [];
+      active.ade.prs.onEvent((event) => activePrEvents.push(event), TEST_PIN);
+
+      fake.readiness = "disconnected";
+      fake.emitStatus();
+      fake.readiness = "ready";
+      fake.emitStatus();
+      fake.emitTables(["lanes", "sessions", "agent_chats", "pull_requests", "files", "github", "rebase"]);
+      await vi.advanceTimersByTimeAsync(300);
+
+      // Reconnect emits one PR refresh for the active listener, zero for the background adapter, and zero github.getStatus RPCs with no listener.
+      expect(fake.commandCalls.filter((call) => call.action === "prs.list")).toHaveLength(1);
+      expect(fake.commandCalls.filter((call) => call.action === "github.getStatus")).toHaveLength(0);
+      expect(activePrEvents).toHaveLength(1);
+      active.dispose();
+      background.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   describe("Report issue", () => {
@@ -1482,6 +1560,7 @@ class FakeAdeSyncClient {
   projectSwitchCalls: { projectId: string; rootPath: string | null }[] = [];
   /** Transport state, so tests can exercise "the socket is down" paths. */
   connectionState: "connected" | "reconnecting" | "disconnected" = "connected";
+  readiness: "ready" | "restoring" | "disconnected" = "ready";
 
   private readonly tableListeners = new Set<(tables: Set<string>) => void>();
   private readonly chatListeners = new Set<(payload: SyncChatEventPayload) => void>();
@@ -1498,6 +1577,7 @@ class FakeAdeSyncClient {
   getStatus() {
     return {
       state: this.connectionState,
+      readiness: this.readiness,
       endpoint: "ws://localhost:8787",
       envId: "env-1",
       hostDeviceId: this.hostDeviceId,

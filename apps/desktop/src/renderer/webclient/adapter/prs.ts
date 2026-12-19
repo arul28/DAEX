@@ -250,6 +250,7 @@ export function createPrsNamespace(infra: AdapterInfra): AdeNamespace<"prs"> {
   infra.addDispose(
     events.on("prsInvalidated", (event) => {
       invalidatePrsReads();
+      if (!events.hasListeners("prsEvent")) return;
       // `prs-updated` is authoritative in PrsContext; never represent a stale
       // cache marker as an empty PR list. Hydrate one coalesced list read and
       // emit only when the host actually answered.

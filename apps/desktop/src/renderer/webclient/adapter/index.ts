@@ -41,8 +41,12 @@ import { createJiraNamespace } from "./jira";
 import { createAppStoreConnectNamespace } from "./appStoreConnect";
 import { CommandCaller } from "./infra/commandCaller";
 import { EventBus } from "./infra/eventBus";
-import { createInvalidationScheduler } from "./infra/invalidation";
-import { ALL_INVALIDATION_DOMAINS, type InvalidationDomain } from "./infra/invalidation";
+import {
+  ALL_INVALIDATION_DOMAINS,
+  createInvalidationScheduler,
+  isFullInvalidationTableSet,
+  type InvalidationDomain,
+} from "./infra/invalidation";
 import { createLocalState } from "./infra/localState";
 import { createProjectState } from "./infra/projectState";
 import { withFallbackProxy } from "./infra/proxy";
@@ -122,12 +126,27 @@ export function createAdeWebAdapter(
   } else {
     void client.getProjectCatalog().then((catalog) => state.updateCatalog(catalog.projects)).catch(() => undefined);
   }
-  addDispose(
-    createInvalidationScheduler(
-      (listener) => client.onTablesChanged(listener),
-      events as never
-    )
+  // A reconnect can land on another host on the same machine (its project host
+  // taking over from the machine-wide one), whose answers no view has read:
+  // a cloud machine's lanes stayed "No lanes yet" until a reload. Everything
+  // is read again each time a restored connection is ready, never on the first.
+  // Deduplicate against `SyncConnection`'s synthetic `FULL_INVALIDATION_TABLES`
+  // emitted on `hello_ok` so a reconnect fires exactly one full invalidation
+  // instead of two (one synchronous on `ready` and one 250 ms later).
+  let lastReadiness: string = client.getStatus().readiness;
+  let readyBefore = lastReadiness === "ready";
+  let lastReconnectInvalidationAtMs = Number.NEGATIVE_INFINITY;
+  const invalidationScheduler = createInvalidationScheduler(
+    (listener) => client.onTablesChanged((tables) => {
+      if (isFullInvalidationTableSet(tables) && readyBefore) {
+        if (lastReadiness === "restoring") return;
+        if (Date.now() - lastReconnectInvalidationAtMs < 50) return;
+      }
+      listener(tables);
+    }),
+    events as never,
   );
+  addDispose(invalidationScheduler);
   addDispose(
     events.on("invalidation", (event) => {
       for (const domain of event.domains) {
@@ -135,17 +154,13 @@ export function createAdeWebAdapter(
       }
     })
   );
-  // A reconnect can land on another host on the same machine (its project host
-  // taking over from the machine-wide one), whose answers no view has read:
-  // a cloud machine's lanes stayed "No lanes yet" until a reload. Everything
-  // is read again each time a restored connection is ready, never on the first.
-  let lastReadiness: string = client.getStatus().readiness;
-  let readyBefore = lastReadiness === "ready";
   addDispose(client.subscribe((status) => {
     if (status.readiness === lastReadiness) return;
     lastReadiness = status.readiness;
     if (status.readiness !== "ready") return;
     if (readyBefore) {
+      lastReconnectInvalidationAtMs = Date.now();
+      invalidationScheduler.clearPending();
       events.emit("invalidation", {
         tables: [],
         domains: Object.keys(DOMAIN_EVENTS) as Array<keyof typeof DOMAIN_EVENTS>,

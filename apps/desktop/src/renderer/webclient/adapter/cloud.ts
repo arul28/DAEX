@@ -128,15 +128,54 @@ function machinesResultOf(value: unknown): CloudMachinesResult | null {
   };
 }
 
+const CLOUD_ACCESS_READ_CACHE_TTL_MS = 30_000;
+
+const cloudAccessCacheScopes = new WeakMap<AdapterInfra["commands"], { userId: string | null; wired: boolean }>();
+
+function wireCloudAccessCacheInvalidation(
+  infra: Pick<AdapterInfra, "client" | "commands"> & Partial<Pick<AdapterInfra, "addDispose">>,
+  accountClient: Partial<Pick<BrowserAccountClient, "onSessionCleared">>,
+  userId: string | null,
+): void {
+  let scope = cloudAccessCacheScopes.get(infra.commands);
+  if (!scope) {
+    scope = { userId, wired: false };
+    cloudAccessCacheScopes.set(infra.commands, scope);
+  }
+  if (scope.userId !== userId) {
+    scope.userId = userId;
+    infra.commands.invalidateCache(["cloud.read"]);
+  }
+  if (scope.wired) return;
+  scope.wired = true;
+  let lastReadiness = infra.client.getStatus().readiness;
+  const offClient = infra.client.subscribe((status) => {
+    if (status.readiness === lastReadiness) return;
+    lastReadiness = status.readiness;
+    infra.commands.invalidateCache(["cloud.read"]);
+  });
+  const offSession = accountClient.onSessionCleared?.(() => {
+    scope.userId = null;
+    infra.commands.invalidateCache(["cloud.read"]);
+  });
+  infra.addDispose?.(() => {
+    offClient();
+    offSession?.();
+  });
+}
+
 /**
  * Whether ADE Cloud lets the account in: the account server's answer, or,
  * when the server can't be reached, the connected computer's.
  */
 async function readCloudAccess(
-  infra: Pick<AdapterInfra, "client" | "commands">,
+  infra: Pick<AdapterInfra, "client" | "commands"> & Partial<Pick<AdapterInfra, "addDispose">>,
   billing: ReturnType<typeof createWebCloudBilling>,
+  accountClient: Partial<Pick<BrowserAccountClient, "onSessionCleared">>,
   accountUserId: () => string | null,
 ): Promise<CloudAccessIpcAnswer> {
+  const userId = accountUserId();
+  wireCloudAccessCacheInvalidation(infra, accountClient, userId);
   const serverAnswer = await billing.accessAnswerCached().catch(() => null);
   const direct = serverAnswer?.enabled ?? null;
   // A failed server read is "unknown", never "blocked": the store keeps ADE Cloud shown.
@@ -150,7 +189,11 @@ async function readCloudAccess(
   // The computer's answer also carries its sign-in end warning; the server decides `enabled`.
   // A computer that drops mid-read leaves the server's answer standing.
   try {
-    const answer = await infra.commands.call<CloudAccessIpcAnswer>("cloud.read", { action: "access" }, { fallback: { enabled: false }, retainLastRead: false });
+    const answer = await infra.commands.call<CloudAccessIpcAnswer>(
+      "cloud.read",
+      { action: "access" },
+      { fallback: { enabled: false }, retainLastRead: false, cacheTtlMs: CLOUD_ACCESS_READ_CACHE_TTL_MS },
+    );
     if (direct == null) {
       return { ...answer, enabled: answer?.enabled === true, state: answer?.enabled === true ? "on" : "unknown", reason: null, account: accountUserId() };
     }
@@ -165,12 +208,12 @@ async function readCloudAccess(
 
 /** `window.ade.cloudAccess` for the web app: the account server's yes or no, no computer needed. */
 export function createWebCloudAccessNamespace(
-  infra: Pick<AdapterInfra, "client" | "commands">,
-  accountClient: CloudBillingAccountClient,
+  infra: Pick<AdapterInfra, "client" | "commands"> & Partial<Pick<AdapterInfra, "addDispose">>,
+  accountClient: CloudBillingAccountClient & Partial<Pick<BrowserAccountClient, "onSessionCleared">>,
 ): NonNullable<Window["ade"]["cloudAccess"]> {
   const billing = createWebCloudBilling(accountClient);
   return {
-    read: () => readCloudAccess(infra, billing, () => accountClient.getSnapshot().userId ?? null),
+    read: () => readCloudAccess(infra, billing, accountClient, () => accountClient.getSnapshot().userId ?? null),
     // Read again when this tab's connection changes: a computer that comes online adds its sign-in warning.
     onChanged: (cb) => {
       let readiness = infra.client.getStatus().readiness;
@@ -222,7 +265,7 @@ const keptLaneUnsupported = (): Error =>
   markExpected(new Error(`${BRAND.NAME} on that computer can't take a kept lane yet. Update ${BRAND.NAME} there, then try again.`), "user");
 
 export function createWebCloudNamespace(
-  infra: Pick<AdapterInfra, "client" | "commands">,
+  infra: Pick<AdapterInfra, "client" | "commands"> & Partial<Pick<AdapterInfra, "addDispose">>,
   accountClient: CloudBillingAccountClient
     & WebCloudApiHost
     & Partial<Pick<
@@ -234,6 +277,7 @@ export function createWebCloudNamespace(
       | "directoryMachinesEpoch"
       | "hasBootstrapCloudBundle"
       | "isSessionLeaseCurrent"
+      | "onSessionCleared"
     >>,
 ): NonNullable<Window["ade"]["cloud"]> {
   const { client, commands } = infra;
@@ -274,12 +318,10 @@ export function createWebCloudNamespace(
   /** A computer of the account answers on this connection. */
   const computerOnline = () => client.getStatus().readiness === "ready";
 
-  const access = async (): Promise<boolean> => (await readCloudAccess(infra, billing, () => accountClient.getSnapshot().userId ?? null)).enabled;
+  const access = async (): Promise<boolean> => (await readCloudAccess(infra, billing, accountClient, () => accountClient.getSnapshot().userId ?? null)).enabled;
 
   /** The computers the last account-only list showed, and for whom (`withUnconfirmed`). */
   let shownComputers: { userId: string | null; byId: Map<string, CloudInstance> } | null = null;
-  /** Whether the connected computer's last list returned browser-scoped `sponsored`/`pricing` for this user. */
-  let lastOnlineAdsCheck: { userId: string | null; needed: boolean } | null = null;
   type PrefetchedAccountRead = {
     promise: Promise<CloudMachinesResult["account"] | null>;
     lease: ReturnType<NonNullable<BrowserAccountClient["captureSessionLease"]>>;
@@ -446,14 +488,11 @@ export function createWebCloudNamespace(
   const listMachines = async (): Promise<CloudMachinesResult | null> => {
     if (!(await access())) return null;
     if (!computerOnline()) return await accountOnly();
-    const userId = accountClient.getSnapshot().userId ?? null;
-    // Only overlap the browser's `/cloud/account` read with the online RPC when
+    // Overlap the browser's `/cloud/account` read with the online RPC whenever
     // no startup bootstrap bundle is waiting (so a fallback to `accountOnly`
-    // keeps its seeded bundle intact) and this account is known to return
-    // browser-scoped `sponsored`/`pricing` fields.
-    const shouldPrefetchAccount = !(accountClient.hasBootstrapCloudBundle?.())
-      && lastOnlineAdsCheck?.userId === userId
-      && lastOnlineAdsCheck.needed === true;
+    // keeps its seeded bundle intact). `isPrefetchedAccountFresh` guards the
+    // read against concurrent writes and session switches.
+    const shouldPrefetchAccount = !(accountClient.hasBootstrapCloudBundle?.());
     const ownAccountRead: PrefetchedAccountRead | undefined = shouldPrefetchAccount
       ? {
           lease: accountClient.captureSessionLease?.() ?? null,
@@ -466,7 +505,7 @@ export function createWebCloudNamespace(
       answer = await commands.call<unknown>(
         "cloud.read",
         { action: "list", args: { detail: "full" } },
-        { idempotent: false, authoritative: true },
+        { fallback: null, idempotent: true, authoritative: true, retainLastRead: false },
       );
     } catch (error) {
       // A brain too old to have the command leaves the plan and hours to the server.
@@ -476,10 +515,6 @@ export function createWebCloudNamespace(
     // A brain too old to answer still leaves the plan and hours to the server.
     const fromComputer = machinesResultOf(answer);
     if (!fromComputer) return await accountOnly(ownAccountRead);
-    lastOnlineAdsCheck = {
-      userId,
-      needed: true,
-    };
     return await withOwnAds(fromComputer, ownAccountRead);
   };
 

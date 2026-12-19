@@ -4,6 +4,7 @@ import { ACCOUNT_SCOPE_ALL } from "../../../shared/accountSettingsScope";
 import { BOTS_LIMIT_CODE, BOTS_LIMIT_SENTENCE } from "../../../main/services/bots/botRegistryWrites";
 import type { BrowserAccountClient } from "../account/client";
 import { createAccountSettingsNamespace } from "./accountSettings";
+import { EventBus } from "./infra/eventBus";
 
 function makeAccountClient(initialLease = 1) {
   let currentLease = initialLease;
@@ -219,5 +220,42 @@ describe("webclient accountSettings adapter", () => {
     // And the patched "theme" row in ACCOUNT_SCOPE_ALL is intact.
     const allAfter = await ns.list({ scope: ACCOUNT_SCOPE_ALL });
     expect(allAfter.ok && allAfter.value.find((r) => r.key === "theme")?.value).toBe("light");
+  });
+
+  it("keeps warm account settings across projectChanged and re-notifies only after a failed or empty cache", async () => {
+    const client = makeAccountClient(1);
+    const events = new EventBus<{ projectChanged: unknown }>();
+    const onChanged = vi.fn();
+
+    fetchMock
+      .mockResolvedValueOnce(new Response("boom", { status: 500 }))
+      .mockResolvedValueOnce(
+        jsonResponse(200, {
+          ok: true,
+          settings: [{ scope: ACCOUNT_SCOPE_ALL, key: "theme", value: "dark", updatedAt: "2026-12-03T02:00:00Z" }],
+        }),
+      );
+
+    const ns = createAccountSettingsNamespace(
+      { commands: { hasAction: () => false } as never, events: events as never },
+      client,
+    );
+    const off = ns.onChanged?.(onChanged);
+
+    // Failed initial read -> projectChanged must clear & notify so the surface recovers.
+    const failed = await ns.list({ scope: ACCOUNT_SCOPE_ALL });
+    expect(failed.ok).toBe(false);
+    events.emit("projectChanged", { id: "p-1" });
+    expect(onChanged).toHaveBeenCalledTimes(1);
+
+    // Warm cache -> subsequent project switches must NOT wipe the account-wide cache or notify.
+    const loaded = await ns.list({ scope: ACCOUNT_SCOPE_ALL });
+    expect(loaded.ok).toBe(true);
+    events.emit("projectChanged", { id: "p-2" });
+    events.emit("projectChanged", { id: "p-3" });
+    expect(onChanged).toHaveBeenCalledTimes(1);
+    await ns.list({ scope: ACCOUNT_SCOPE_ALL });
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    off?.();
   });
 });

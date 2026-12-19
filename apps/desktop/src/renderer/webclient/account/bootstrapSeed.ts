@@ -110,6 +110,17 @@ export class BootstrapCloudSeedStore {
     return access ? { ...access } : null;
   }
 
+  /**
+   * Non-destructive read of the startup bootstrap's `instances` list while still
+   * fresh and un-invalidated (so cold `openProject` and `machines.connect` do
+   * not fire redundant `GET /cloud/instances` calls before the first write).
+   */
+  peekInstances(context: { userId: string; generation: number; nowMs: number }): CloudInstance[] | null {
+    const seed = this.current(context);
+    if (!seed || seed.instancesError || !Array.isArray(seed.instances)) return null;
+    return cloneConditionalCacheValue(seed.instances);
+  }
+
   hasBundle(context: { userId: string; generation: number; nowMs: number }): boolean {
     const seed = this.current(context);
     return Boolean(seed && seed.account !== null);
@@ -136,7 +147,6 @@ export class BootstrapCloudSeedStore {
       instancesError: seed.instancesError,
     };
     seed.account = null;
-    seed.instances = null;
     return bundle;
   }
 }

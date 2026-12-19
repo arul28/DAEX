@@ -52,6 +52,7 @@ import {
 } from "../../../shared/accountDirectory";
 import { isTailnetHostname } from "../../../shared/tailnet";
 import { exportPublicKeyX963Base64, generateDpopKeyPair, signDpopProof } from "./dpop";
+import { utf8ByteLength } from "./wireProtocol";
 import { deriveBrowserSyncEndpoints } from "./endpoints";
 import {
   filterEnvironmentEndpoints,
@@ -278,6 +279,9 @@ function terminalUtf8Bytes(value: string): Uint8Array {
 }
 
 function trimTerminalUtf8Prefix(value: string, byteCount: number): { value: string; trimmedBytes: number } {
+  if (byteCount <= 0) {
+    return { value, trimmedBytes: 0 };
+  }
   const bytes = terminalUtf8Bytes(value);
   let start = Math.max(0, Math.min(bytes.byteLength, Math.floor(byteCount)));
   while (start < bytes.byteLength && (bytes[start]! & 0b1100_0000) === 0b1000_0000) start += 1;
@@ -293,7 +297,7 @@ function terminalPayloadRange(
   endOffset: number | null | undefined,
 ): { startOffset: number; endOffset: number } | null {
   if (!Number.isSafeInteger(endOffset) || (endOffset as number) < 0) return null;
-  const byteLength = terminalUtf8Bytes(data).byteLength;
+  const byteLength = utf8ByteLength(data);
   const inferredStart = (endOffset as number) - byteLength;
   if (inferredStart < 0) return null;
   if (Number.isSafeInteger(startOffset) && startOffset === inferredStart) {
@@ -771,6 +775,7 @@ export class AdeSyncClient {
     ownerUserId: string | null,
     relayBaseUrls: readonly string[] = [],
   ): Promise<void> {
+    if (machines.length === 0) return;
     const isTailnetWss = (url: string) => {
       try {
         const parsed = new URL(url);
@@ -779,21 +784,36 @@ export class AdeSyncClient {
         return false;
       }
     };
+    const environments = await this.envStore.listEnvironments();
+    const byHostDeviceId = new Map<string, WebClientEnvironmentRecord>();
+    for (const environment of environments) {
+      if (environment.hostDeviceId && !byHostDeviceId.has(environment.hostDeviceId)) {
+        byHostDeviceId.set(environment.hostDeviceId, environment);
+      }
+    }
+    const computeNextRoutes = (
+      current: WebClientEnvironmentRecord,
+      directoryRoutes: readonly string[],
+    ): string[] | null => {
+      const saved = current.explicitWssEndpoints ?? [];
+      const next = [...saved.filter((url) => !isTailnetWss(url)), ...directoryRoutes];
+      const unchanged = next.length === saved.length && next.every((url, index) => url === saved[index]);
+      return unchanged ? null : next;
+    };
     for (const machine of machines) {
       const hostDeviceId = machine.deviceId?.trim();
       if (!hostDeviceId) continue;
-      const environment = await this.envStore.findByHostDeviceId(hostDeviceId);
+      const environment = byHostDeviceId.get(hostDeviceId);
       // Same rule as account pairing: never touch another account's computer.
       if (!environment) continue;
       if (environment.accountOwnerUserId != null && environment.accountOwnerUserId !== ownerUserId) continue;
       const directoryRoutes = accountMachinePairedSyncEndpoints(machine, relayBaseUrls).filter(isTailnetWss);
+      if (computeNextRoutes(environment, directoryRoutes) === null) continue;
       // Through the persistence queue, reading the record inside it, so a
       // connect saving a new secret or last-good route at the same time wins.
       await this.persistCurrentEnvironment((current) => {
-        const saved = current.explicitWssEndpoints ?? [];
-        const next = [...saved.filter((url) => !isTailnetWss(url)), ...directoryRoutes];
-        const unchanged = next.length === saved.length && next.every((url, index) => url === saved[index]);
-        return unchanged ? current : { ...current, explicitWssEndpoints: next };
+        const next = computeNextRoutes(current, directoryRoutes);
+        return next === null ? current : { ...current, explicitWssEndpoints: next };
       }, environment.envId);
     }
   }
@@ -1366,6 +1386,10 @@ export class AdeSyncClient {
     return this.latestHello?.features.commandRouting.actions ?? [];
   }
 
+  setBackgroundReconnect(background: boolean): void {
+    this.connection.setBackgroundReconnect(background);
+  }
+
   onBrainStatus(listener: (payload: SyncBrainStatusPayload) => void): () => void {
     return this.on("brainStatus", listener);
   }
@@ -1757,7 +1781,12 @@ export class AdeSyncClient {
       subscription.sinceSeq = Math.max(subscription.sinceSeq ?? 0, payload.seq);
     }
     subscription.handlers.event?.(payload);
-    this.emit("chatEvent", payload);
+    // Scope `chatEvent` emissions by `chatScope` so personal/bot chat events
+    // delivered through subscription handlers never leak into project
+    // `agentChat` listeners.
+    if ((subscription.payload.chatScope ?? "project") === "project") {
+      this.emit("chatEvent", payload);
+    }
   }
 
   private handleTerminalSnapshot(payload: SyncTerminalSnapshotPayload): void {
@@ -1834,7 +1863,15 @@ export class AdeSyncClient {
       return;
     }
 
-    const trimmed = trimTerminalUtf8Prefix(payload.data, watermark - range.startOffset);
+    const overlap = watermark - range.startOffset;
+    if (overlap <= 0) {
+      subscription.sinceOffset = range.endOffset;
+      if (!payload.data) return;
+      subscription.handlers.data?.(payload);
+      return;
+    }
+
+    const trimmed = trimTerminalUtf8Prefix(payload.data, overlap);
     subscription.sinceOffset = range.endOffset;
     if (!trimmed.value) return;
     subscription.handlers.data?.({
@@ -2336,7 +2373,9 @@ export class AdeSyncClient {
       .then(async () => {
         const current = await this.envStore.getEnvironment(envId);
         if (!current) return;
-        await this.envStore.saveEnvironment(update(current));
+        const next = update(current);
+        if (next === current) return;
+        await this.envStore.saveEnvironment(next);
       });
     this.environmentPersistenceTail = persistence;
     await persistence;

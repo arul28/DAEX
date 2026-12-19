@@ -56,6 +56,10 @@ export function createCoalescingReadCache(defaultTtlMs: number) {
           return;
         }
         const ttlMs = Math.max(0, options.ttlMs ?? defaultTtlMs);
+        if (ttlMs <= 0) {
+          deleteEntry(key, entry);
+          return;
+        }
         entry.expiresAt = Date.now() + ttlMs;
         entry.evictionTimer = setTimeout(() => deleteEntry(key, entry), ttlMs);
         (entry.evictionTimer as unknown as { unref?: () => void }).unref?.();

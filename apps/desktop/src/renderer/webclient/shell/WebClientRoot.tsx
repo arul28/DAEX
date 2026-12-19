@@ -4,7 +4,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { parseDeeplink, type DeeplinkTarget } from "../../../shared/deeplinks";
 import type { WebClientEnvironmentRecord, WebRelayAccess, AdeSyncClient } from "../sync";
 import type { OpenProjectBinding } from "../../../shared/types";
-import { WebClientEnvStore } from "../sync";
+import { clearDpopSecretHashCache, WebClientEnvStore } from "../sync";
 import {
   BrowserAccountClient,
   browserAccountIsSignedIn,
@@ -17,6 +17,7 @@ import {
 import type { FederatedWebAdapter } from "../adapter/federated";
 import {
   WebWorkspaceProvider,
+  type WebWorkspaceActions,
   type WebWorkspaceContextValue,
 } from "../workspace/WebWorkspaceContext";
 import type { WebMachineEntry } from "../workspace/webWorkspaceModel";
@@ -163,6 +164,9 @@ function preloadWorkspaceModules(): void {
     import("../../components/app/App"),
     import("../../components/app/RendererErrorBoundary"),
     import("../../state/appStore"),
+    import("./WebOwnedLinkBanner"),
+    import("./WebCloudPlanLink"),
+    import("../../state/cloudTranscriptDiskCache"),
   ]).catch(() => undefined);
 }
 
@@ -736,10 +740,16 @@ export function WebClientRoot({
     () => relayAccessFromAccount(account, () => accountClient.getAccessToken()),
     [account, accountClient],
   );
+  const relayAccessRef = useRef(relayAccess);
+  relayAccessRef.current = relayAccess;
 
   useEffect(() => {
     sessionManager.setRelayAccess(relayAccess);
   }, [relayAccess, sessionManager]);
+
+  useEffect(() => accountClient.onSessionCleared(() => {
+    clearDpopSecretHashCache();
+  }), [accountClient]);
 
   useEffect(() => {
     let disposed = false;
@@ -748,21 +758,38 @@ export function WebClientRoot({
       if (disposed || checkInFlight) return;
       checkInFlight = true;
       try {
-        for (const session of workspaceSnapshotRef.current.sessions) {
+        const checkedOwners = new Set<string>();
+        const activeSessions = workspaceSnapshotRef.current.sessions;
+        const currentRelayAccess = relayAccessRef.current;
+        for (const session of activeSessions) {
           if (session.state !== "live" && session.state !== "reconnecting") continue;
           const expectedOwnerUserId = accountLeaseOwnerForActiveConnection({
             environment: session.environment,
             endpoint: session.status.endpoint,
-            relayAccess,
+            relayAccess: currentRelayAccess,
           });
           const syncClient = sessionManager.getClient(session.targetId);
-          if (!expectedOwnerUserId || !syncClient) continue;
+          if (!expectedOwnerUserId || !syncClient || checkedOwners.has(expectedOwnerUserId)) continue;
+          checkedOwners.add(expectedOwnerUserId);
           const result = await reconcileActiveAccountLease({
             accountClient,
             syncClient,
             expectedOwnerUserId,
           });
           if (result.state !== "revoked") continue;
+          // Disconnect any sibling sessions owned by the same revoked account.
+          for (const sibling of activeSessions) {
+            if (sibling.targetId === session.targetId) continue;
+            if (sibling.state !== "live" && sibling.state !== "reconnecting") continue;
+            const siblingOwner = accountLeaseOwnerForActiveConnection({
+              environment: sibling.environment,
+              endpoint: sibling.status.endpoint,
+              relayAccess: currentRelayAccess,
+            });
+            if (siblingOwner === expectedOwnerUserId) {
+              sessionManager.getClient(sibling.targetId)?.disconnect();
+            }
+          }
           setAccount(result.snapshot);
           const visible = (await applyAccountPrivacy(result.snapshot)) ?? [];
           sessionManager.replaceEnvironments(visible);
@@ -788,7 +815,6 @@ export function WebClientRoot({
     accountClient,
     applyAccountPrivacy,
     installFederatedAdapter,
-    relayAccess,
     sessionManager,
   ]);
 
@@ -1189,17 +1215,12 @@ export function WebClientRoot({
     });
   }, [accountClient]);
 
-  const workspaceContext = useMemo<WebWorkspaceContextValue | null>(() => {
+  const workspaceActions = useMemo<WebWorkspaceActions | null>(() => {
     const adapter = federatedAdapter;
     if (!adapter) return null;
     return {
-      account,
-      snapshot: workspaceSnapshot,
       manager: sessionManager,
       adapter,
-      connectingMachineKey,
-      directoryLoading,
-      notice: workspaceNotice,
       dismissNotice: () => setWorkspaceNotice(null),
       consumePendingProjectPath() {
         const target = pendingTargetRef.current ?? readPendingTarget();
@@ -1210,12 +1231,12 @@ export function WebClientRoot({
         setOwnedLink(null);
         return toPath(target);
       },
-      ownedLink,
       retryOwnedLink,
       dismissOwnedLink,
       signIn,
       async signOut() {
         resetWebClientAnalyticsIdentity();
+        clearDpopSecretHashCache();
         const snapshot = await accountClient.signOut();
         setAccount(snapshot);
         for (const session of sessionManager.getSnapshot().sessions) {
@@ -1310,36 +1331,51 @@ export function WebClientRoot({
         await accountClient.unforgetMachine(machineKey);
         setAccount(accountClient.getSnapshot());
       },
-      forgottenMachines: account.forgotten ?? [],
       async forgetEnvironment(targetId) {
         await adapter.forgetEnvironment(targetId);
         await refreshVisibleEnvironments();
       },
     };
   }, [
-    account,
     accountClient,
-    // Not read here on purpose: consumers call imperative getters on `adapter`
-    // (`getDisplayedTargetId`, `getActiveBinding`). The adapter object is stable
-    // across tab switches, so without a revision in this dependency list the
-    // context value would keep its identity and memoized consumers would go on
-    // showing the previous tab. The full remount used to hide that.
-    activeAdapterGeneration,
     applyAccountPrivacy,
-    connectMachineEntry,
-    connectingMachineKey,
-    directoryLoading,
     clearPendingTarget,
-    federatedAdapter,
+    connectMachineEntry,
     dismissOwnedLink,
+    federatedAdapter,
     installFederatedAdapter,
-    ownedLink,
     pendingTargetBelongsToActiveProject,
     refreshVisibleEnvironments,
     retryDirectory,
     retryOwnedLink,
     sessionManager,
     signIn,
+  ]);
+
+  const workspaceContext = useMemo<WebWorkspaceContextValue | null>(() => {
+    if (!workspaceActions) return null;
+    return {
+      ...workspaceActions,
+      account,
+      snapshot: workspaceSnapshot,
+      connectingMachineKey,
+      directoryLoading,
+      notice: workspaceNotice,
+      ownedLink,
+      forgottenMachines: account.forgotten ?? [],
+    };
+  }, [
+    account,
+    // Not read here on purpose: consumers call imperative getters on `adapter`
+    // (`getDisplayedTargetId`, `getActiveBinding`). The adapter object is stable
+    // across tab switches, so without a revision in this dependency list the
+    // context value would keep its identity and memoized consumers would go on
+    // showing the previous tab. The full remount used to hide that.
+    activeAdapterGeneration,
+    connectingMachineKey,
+    directoryLoading,
+    ownedLink,
+    workspaceActions,
     workspaceNotice,
     workspaceSnapshot,
   ]);
@@ -1371,7 +1407,7 @@ export function WebClientRoot({
       }
       const AppRoot = phase.AppRoot;
       return (
-        <WebWorkspaceProvider value={workspaceContext}>
+        <WebWorkspaceProvider value={workspaceContext} actions={workspaceActions ?? undefined}>
           <SentPromptHistoryContext.Provider value={sentPromptHistory}>
             <AppRoot key={workspaceGeneration} />
           </SentPromptHistoryContext.Provider>

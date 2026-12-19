@@ -31,25 +31,47 @@ function fallbackFor(action: PersonalChatAction): unknown {
   return null;
 }
 
+const LEGACY_PERSONAL_CHAT_SUBSCRIPTION_LIMIT = 8;
+const LEGACY_PERSONAL_CHAT_SNAPSHOT_MAX_BYTES = 128 * 1024;
+const LEGACY_BUFFERED_EVENTS_LIMIT = 2_000;
+const LEGACY_BUFFER_COMPACT_THRESHOLD = 1_000;
+
+/**
+ * Legacy hosts without `personalChats.streamEvents` buffer live events via
+ * `chat_subscribe`. Never subscribe from `list` (which would open one stream
+ * per personal chat across every machine); subscribe lazily only when a single
+ * session is opened, read, or written.
+ */
+const LEGACY_LAZY_SUBSCRIBE_ACTIONS: ReadonlySet<PersonalChatAction> = new Set([
+  "create",
+  "getSummary",
+  "read",
+  "getEventHistory",
+  "getEventHistoryPage",
+  "send",
+  "steer",
+]);
+
 export function createPersonalChatsNamespace(infra: AdapterInfra): AdeNamespace<"personalChats"> {
   const { client, commands } = infra;
   // A read carries a fallback; a mutation has none — its fallback could never
   // be resolved — so the two shapes stay disjoint at the call site.
   const mutation = { idempotent: false } as const;
   const subscriptions = new Map<string, () => void>();
-  const buffered: RemoteRuntimeBufferedEvent[] = [];
+  let buffered: RemoteRuntimeBufferedEvent[] = [];
+  let bufferedHead = 0;
+  // Insertion-ordered Set gives O(1) dedupe + O(1) FIFO eviction at 2,000 keys.
   const delivered = new Set<string>();
-  const deliveredOrder: string[] = [];
   let nextEventId = 1;
 
   const pushEvent = (payload: SyncChatEventPayload) => {
     const key = chatEventDedupKey(payload);
     if (delivered.has(key)) return;
     delivered.add(key);
-    deliveredOrder.push(key);
-    while (deliveredOrder.length > 2_000) {
-      const oldest = deliveredOrder.shift();
-      if (oldest) delivered.delete(oldest);
+    while (delivered.size > LEGACY_BUFFERED_EVENTS_LIMIT) {
+      const oldest = delivered.values().next().value;
+      if (oldest === undefined) break;
+      delivered.delete(oldest);
     }
     buffered.push({
       id: nextEventId++,
@@ -57,14 +79,32 @@ export function createPersonalChatsNamespace(infra: AdapterInfra): AdeNamespace<
       category: "runtime",
       payload: payload as unknown as Record<string, unknown>,
     });
-    while (buffered.length > 2_000) buffered.shift();
+    const excess = buffered.length - bufferedHead - LEGACY_BUFFERED_EVENTS_LIMIT;
+    if (excess > 0) bufferedHead += excess;
+    if (bufferedHead >= LEGACY_BUFFER_COMPACT_THRESHOLD) {
+      buffered = buffered.slice(bufferedHead);
+      bufferedHead = 0;
+    }
   };
 
   const ensureSubscription = (sessionId: unknown) => {
-    if (typeof sessionId !== "string" || !sessionId || subscriptions.has(sessionId)) return;
+    if (typeof sessionId !== "string" || !sessionId) return;
+    const existing = subscriptions.get(sessionId);
+    if (existing) {
+      // Map insertion order is the LRU order.
+      subscriptions.delete(sessionId);
+      subscriptions.set(sessionId, existing);
+      return;
+    }
+    while (subscriptions.size >= LEGACY_PERSONAL_CHAT_SUBSCRIPTION_LIMIT) {
+      const oldest = subscriptions.entries().next().value;
+      if (!oldest) break;
+      subscriptions.delete(oldest[0]);
+      oldest[1]();
+    }
     subscriptions.set(sessionId, client.subscribeChat(
       sessionId,
-      { chatScope: "personal", maxBytes: 4 * 1024 * 1024 },
+      { chatScope: "personal", maxBytes: LEGACY_PERSONAL_CHAT_SNAPSHOT_MAX_BYTES },
       {
         snapshot: (snapshot) => snapshot.events.forEach((event) => pushEvent(event as SyncChatEventPayload)),
         event: pushEvent,
@@ -85,6 +125,9 @@ export function createPersonalChatsNamespace(infra: AdapterInfra): AdeNamespace<
   infra.addDispose(() => {
     subscriptions.forEach((unsubscribe) => unsubscribe());
     subscriptions.clear();
+    buffered = [];
+    bufferedHead = 0;
+    delivered.clear();
   });
 
   return {
@@ -103,7 +146,12 @@ export function createPersonalChatsNamespace(infra: AdapterInfra): AdeNamespace<
       const result = await (isRead
         ? commands.call<unknown>(action, args, { fallback: fallbackFor(request.action), requireProject: false })
         : commands.call<unknown>(action, args, { ...mutation, requireProject: false }));
-      ensureFromResult(result);
+      // Modern hosts serve `personalChats.streamEvents` directly from host RPC
+      // and never read the client-side `buffered` fallback.
+      if (!commands.hasAction("personalChats.streamEvents") && LEGACY_LAZY_SUBSCRIBE_ACTIONS.has(request.action)) {
+        ensureFromResult(result);
+        ensureSubscription(args.sessionId);
+      }
       return { action: request.action, result };
     },
     streamEvents: async (request: PersonalChatStreamEventsArgs = {}): Promise<PersonalChatStreamEventsResult> => {
@@ -116,12 +164,22 @@ export function createPersonalChatsNamespace(infra: AdapterInfra): AdeNamespace<
       }
       const cursor = typeof request.cursor === "number" ? Math.max(0, Math.floor(request.cursor)) : 0;
       const limit = typeof request.limit === "number" ? Math.max(1, Math.min(500, Math.floor(request.limit))) : 100;
-      const pending = buffered.filter((event) => event.id > cursor);
-      const events = pending.slice(0, limit);
+      const activeCount = buffered.length - bufferedHead;
+      if (activeCount <= 0) {
+        return { events: [], nextCursor: cursor, hasMore: false };
+      }
+      const firstId = buffered[bufferedHead]!.id;
+      let startIndex = cursor < firstId
+        ? bufferedHead
+        : Math.min(buffered.length, bufferedHead + (cursor - firstId + 1));
+      while (startIndex < buffered.length && buffered[startIndex]!.id <= cursor) {
+        startIndex += 1;
+      }
+      const events = buffered.slice(startIndex, startIndex + limit);
       return {
         events,
         nextCursor: events.at(-1)?.id ?? cursor,
-        hasMore: pending.length > events.length,
+        hasMore: startIndex + events.length < buffered.length,
       };
     },
   };

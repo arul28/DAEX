@@ -856,6 +856,11 @@ export class BrowserAccountClient {
     return this.bootstrapSeedStore.peekAccess(this.bootstrapSeedContext());
   }
 
+  /** Fresh DAEX Cloud instances list seeded by startup `GET /cloud/bootstrap`, or null. */
+  peekBootstrapCloudInstances() {
+    return this.bootstrapSeedStore.peekInstances(this.bootstrapSeedContext());
+  }
+
   /** True when a fresh startup `GET /cloud/bootstrap` account/instances bundle is still available. */
   hasBootstrapCloudBundle(): boolean {
     return this.bootstrapSeedStore.hasBundle(this.bootstrapSeedContext());

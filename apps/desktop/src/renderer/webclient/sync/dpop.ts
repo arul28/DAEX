@@ -4,6 +4,33 @@ import { randomHex } from "./ids";
 const DPOP_CONTEXT = "ade-dpop-v1";
 const RELAY_REAUTH_CONTEXT = "ade-relay-reauth-v1";
 const P256_RAW_SIGNATURE_BYTES = 64;
+const MAX_SECRET_HASH_CACHE_ENTRIES = 32;
+
+const textEncoder = new TextEncoder();
+const secretSha256Cache = new Map<string, string>();
+
+/** Drops memoized pairing-secret SHA-256 digests (called on sign-out / session clear). */
+export function clearDpopSecretHashCache(): void {
+  secretSha256Cache.clear();
+}
+
+async function memoizedSecretSha256Hex(secret: string): Promise<string> {
+  const cached = secretSha256Cache.get(secret);
+  if (cached !== undefined) {
+    // Refresh insertion order for LRU retention.
+    secretSha256Cache.delete(secret);
+    secretSha256Cache.set(secret, cached);
+    return cached;
+  }
+  const digest = await sha256Hex(secret);
+  secretSha256Cache.set(secret, digest);
+  while (secretSha256Cache.size > MAX_SECRET_HASH_CACHE_ENTRIES) {
+    const oldest = secretSha256Cache.keys().next().value;
+    if (oldest === undefined) break;
+    secretSha256Cache.delete(oldest);
+  }
+  return digest;
+}
 
 function bytesToBase64(bytes: Uint8Array): string {
   let binary = "";
@@ -18,7 +45,7 @@ function bytesToHex(bytes: Uint8Array): string {
 }
 
 function utf8Bytes(value: string): Uint8Array {
-  return new TextEncoder().encode(value);
+  return textEncoder.encode(value);
 }
 
 function toArrayBuffer(bytes: Uint8Array): ArrayBuffer {
@@ -142,7 +169,7 @@ export async function signDpopProof(args: {
   const nonce = (args.nonce ?? randomHex(16)).slice(0, 128);
   const challenge = buildDpopChallenge({
     deviceId: args.deviceId,
-    secretSha256Hex: await sha256Hex(args.secret),
+    secretSha256Hex: await memoizedSecretSha256Hex(args.secret),
     timestamp,
     nonce,
   });

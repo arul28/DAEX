@@ -45,6 +45,7 @@ type SharedAccountSettingsCache = {
   scopeCache: Map<string, ScopeCacheEntry>;
   inFlightLists: Map<string, { generation: number; lease: SessionLease; promise: Promise<AccountSettingRow[] | null> }>;
   generation: number;
+  lastReadFailed: boolean;
 };
 
 // One in-memory read cache per `BrowserAccountClient`, shared across the
@@ -53,11 +54,11 @@ const sharedCaches = new WeakMap<BrowserAccountClient, SharedAccountSettingsCach
 
 function getSharedCache(accountClient?: BrowserAccountClient): SharedAccountSettingsCache {
   if (!accountClient) {
-    return { scopeCache: new Map(), inFlightLists: new Map(), generation: 0 };
+    return { scopeCache: new Map(), inFlightLists: new Map(), generation: 0, lastReadFailed: false };
   }
   let cache = sharedCaches.get(accountClient);
   if (!cache) {
-    cache = { scopeCache: new Map(), inFlightLists: new Map(), generation: 0 };
+    cache = { scopeCache: new Map(), inFlightLists: new Map(), generation: 0, lastReadFailed: false };
     sharedCaches.set(accountClient, cache);
   }
   return cache;
@@ -232,7 +233,10 @@ export function createAccountSettingsNamespace(
         if (cursor) query.set("since", cursor);
         const suffix = query.toString() ? `?${query.toString()}` : "";
         const answer = await relay("GET", `/attention/account/settings${suffix}`) as RelaySettingsPage | null;
-        if (!answer || !Array.isArray(answer.settings)) return null;
+        if (!answer || !Array.isArray(answer.settings)) {
+          cache.lastReadFailed = true;
+          return null;
+        }
         for (const value of answer.settings) {
           const row = settingRowOf(value);
           if (row) rows.push(row);
@@ -240,6 +244,7 @@ export function createAccountSettingsNamespace(
         if (!answer.truncated || !answer.cursor || answer.cursor === cursor) break;
         cursor = answer.cursor;
       }
+      cache.lastReadFailed = false;
       if (
         !startedDuringWrite
         && writesInFlight === 0
@@ -441,6 +446,18 @@ export function createAccountSettingsNamespace(
     onChanged: (cb) => {
       changed.add(cb);
       const offProject = infra?.events.on("projectChanged", () => {
+        const nowMs = Date.now();
+        let hasFreshEntry = false;
+        for (const entry of scopeCache.values()) {
+          if (isFresh(entry, nowMs)) {
+            hasFreshEntry = true;
+            break;
+          }
+        }
+        // Account settings are account-wide, not per-project: keep a warm
+        // cache intact across project tab switches and only clear/re-notify
+        // when the cache is currently empty/stale or the previous read failed.
+        if (!cache.lastReadFailed && hasFreshEntry) return;
         clearCache();
         cb();
       }) ?? (() => {});

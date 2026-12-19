@@ -319,6 +319,7 @@ export function createMiscNamespaces(infra: AdapterInfra): MiscNamespaces {
 
   infra.addDispose(
     events.on("githubInvalidated", async () => {
+      if (!events.hasListeners("githubStatusChanged")) return;
       // A computer that is reconnecting, or a project switch, ends the read;
       // the status shown stays until the next invalidation reads it again.
       const status = await call("github.getStatus", {}, githubDisconnectedStatus()).catch((error: unknown) => {
