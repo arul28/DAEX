@@ -146,6 +146,7 @@ import { isMovedAwayChatError } from "../../desktop/src/shared/crossMachineMoveL
 import { crossMachineMoveRelation, withoutCrossMachineCallerFields } from "../../desktop/src/shared/crossMachineHandoff";
 import { runGit } from "../../desktop/src/main/services/git/git";
 import { parseDiffNameOnly, resolvePathWithinRoot } from "../../desktop/src/main/services/shared/utils";
+import { isPathInside } from "../../desktop/src/main/services/shared/pathCompare";
 import { buildAdeCliInlineGuidance } from "../../desktop/src/shared/adeCliGuidance";
 import { cloudMacCliGuidance } from "../../desktop/src/main/services/adeCloud/cloudComputerRules";
 import { AUTOMATION_START_ACTIONS, ctoIdentityPatchPersonOnlyFields, thisDesktopOnlyRefusal } from "../../desktop/src/shared/adeActionAccess";
@@ -2053,10 +2054,32 @@ function writeScenePreviewImage(projectRoot: string, bytes: Buffer): string {
   return file;
 }
 
+function isUncLikePath(candidate: string): boolean {
+  return /^[\\/]{2}/.test(candidate.trim());
+}
+
+/** Resolve the deepest existing ancestor via realpath so non-existent paths match canonical roots (e.g. /tmp -> /private/tmp). */
+function canonicalPathAllowMissing(targetPath: string): string {
+  const resolved = path.resolve(targetPath);
+  const missingTail: string[] = [];
+  let cursor = resolved;
+  while (true) {
+    try {
+      const real = fs.realpathSync(cursor);
+      return missingTail.length > 0 ? path.join(real, ...missingTail.reverse()) : real;
+    } catch {
+      const parent = path.dirname(cursor);
+      if (parent === cursor) return resolved;
+      missingTail.push(path.basename(cursor));
+      cursor = parent;
+    }
+  }
+}
+
 /**
  * Validate and resolve an explicit `preview_scene` output path inside the
  * caller's authorized lane/project root or OS temp root, enforcing symlink
- * containment and refusing `.ade/secrets`, `.git`, other lanes, and symlinks.
+ * containment and refusing UNC paths, `.ade/secrets`, `.git`, other lanes, and symlinks.
  */
 async function resolveAuthorizedScenePreviewOutPath(
   runtime: AdeRuntime,
@@ -2067,10 +2090,19 @@ async function resolveAuthorizedScenePreviewOutPath(
   if (!path.isAbsolute(rawOutPath)) {
     throw new JsonRpcError(JsonRpcErrorCode.invalidParams, "Scene preview --out path must be an absolute path.");
   }
-  assertSafeScenePreviewTargetFile(rawOutPath);
+  // Refuse UNC paths lexically before any filesystem call so Windows never
+  // initiates an outbound SMB connection to an unapproved host.
+  if (isUncLikePath(rawOutPath)) {
+    throw new JsonRpcError(JsonRpcErrorCode.invalidParams, "Scene preview --out path cannot use a network UNC path.");
+  }
   const callerRoot = asOptionalTrimmedString(toolArgs.callerRoot);
-  if (callerRoot && !path.isAbsolute(callerRoot)) {
-    throw new JsonRpcError(JsonRpcErrorCode.invalidParams, "callerRoot must be an absolute path.");
+  if (callerRoot) {
+    if (!path.isAbsolute(callerRoot)) {
+      throw new JsonRpcError(JsonRpcErrorCode.invalidParams, "callerRoot must be an absolute path.");
+    }
+    if (isUncLikePath(callerRoot) && !isUncLikePath(runtime.projectRoot)) {
+      throw new JsonRpcError(JsonRpcErrorCode.invalidParams, "callerRoot cannot use a network UNC path.");
+    }
   }
   const requestedLaneId = asOptionalTrimmedString(toolArgs.laneId);
   const sessionLaneId = resolveChatSessionLaneId(runtime, session);
@@ -2108,16 +2140,18 @@ async function resolveAuthorizedScenePreviewOutPath(
     .flatMap((lane) => [lane.worktreePath, lane.attachedRootPath])
     .map((root) => root?.trim() ?? "")
     .filter((root) => root
-      && !(authorizedBase && isPathWithinAuthorizedRoot(root, authorizedBase)));
+      && !(authorizedBase && isPathWithinAuthorizedRoot(root, authorizedBase)))
+    .map((root) => canonicalPathAllowMissing(root));
+  const canonicalWorktreesDir = canonicalPathAllowMissing(runtime.paths.worktreesDir);
   const deniedDirs = [
     path.join(resolveProjectAdeDir(runtime.projectRoot), "secrets"),
     path.join(runtime.projectRoot, ".ade", "secrets"),
     path.join(runtime.projectRoot, ".git"),
     ...(authorizedLaneRoot ? [path.join(authorizedLaneRoot, ".ade", "secrets"), path.join(authorizedLaneRoot, ".git")] : []),
-  ];
+  ].map((dir) => canonicalPathAllowMissing(dir));
 
   const assertPathAllowed = (candidatePath: string): void => {
-    if (otherLaneRoots.some((root) => isPathWithinAuthorizedRoot(root, candidatePath))) {
+    if (otherLaneRoots.some((root) => isPathUnderRootAllowMissing(root, candidatePath))) {
       throw new JsonRpcError(
         JsonRpcErrorCode.invalidParams,
         "Scene preview --out path inside another lane worktree is not authorized.",
@@ -2125,23 +2159,16 @@ async function resolveAuthorizedScenePreviewOutPath(
     }
     const callerOwnsWorktreePath = Boolean(
       authorizedLaneRoot
-      && isPathWithinAuthorizedRoot(runtime.paths.worktreesDir, authorizedLaneRoot)
-      && isPathWithinAuthorizedRoot(authorizedLaneRoot, candidatePath),
+      && isPathUnderRootAllowMissing(canonicalWorktreesDir, authorizedLaneRoot)
+      && isPathUnderRootAllowMissing(authorizedLaneRoot, candidatePath),
     );
-    if (!callerOwnsWorktreePath && isPathWithinAuthorizedRoot(runtime.paths.worktreesDir, candidatePath)) {
+    if (!callerOwnsWorktreePath && isPathUnderRootAllowMissing(canonicalWorktreesDir, candidatePath)) {
       throw new JsonRpcError(
         JsonRpcErrorCode.invalidParams,
         "Scene preview --out path inside another lane worktree is not authorized.",
       );
     }
-    for (const denied of deniedDirs) {
-      if (isPathWithinAuthorizedRoot(denied, candidatePath)) {
-        throw new JsonRpcError(
-          JsonRpcErrorCode.invalidParams,
-          "Scene preview --out path cannot write into .ade/secrets or .git.",
-        );
-      }
-    }
+    assertPathNotInDeniedDirs(deniedDirs, candidatePath);
   };
 
   assertPathAllowed(rawOutPath);
@@ -2171,6 +2198,9 @@ async function resolveAuthorizedScenePreviewOutPath(
     );
   }
   assertPathAllowed(resolved);
+  // Check both rawOutPath (to catch a leaf symlink pointing inside the same root)
+  // and resolved AFTER containment succeeds so no unapproved path is ever statted.
+  assertSafeScenePreviewTargetFile(rawOutPath);
   assertSafeScenePreviewTargetFile(resolved);
   return { path: resolved, allowedRoot: matchedRoot, deniedDirs };
 }
@@ -2202,6 +2232,23 @@ function assertSafeScenePreviewTargetFile(resolvedPath: string): void {
   }
 }
 
+/** True when `candidate` resolves inside `root`, including when `root` does not exist on disk yet. */
+function isPathUnderRootAllowMissing(root: string, candidate: string): boolean {
+  if (isPathWithinAuthorizedRoot(root, candidate)) return true;
+  return isPathInside(canonicalPathAllowMissing(candidate), canonicalPathAllowMissing(root));
+}
+
+function assertPathNotInDeniedDirs(deniedDirs: string[], candidatePath: string): void {
+  for (const denied of deniedDirs) {
+    if (isPathUnderRootAllowMissing(denied, candidatePath)) {
+      throw new JsonRpcError(
+        JsonRpcErrorCode.invalidParams,
+        "Scene preview --out path cannot write into .ade/secrets or .git.",
+      );
+    }
+  }
+}
+
 function writeScenePreviewToOutPath(
   target: { path: string; allowedRoot: string; deniedDirs: string[] },
   bytes: Buffer,
@@ -2209,25 +2256,11 @@ function writeScenePreviewToOutPath(
   // Re-verify containment BEFORE creating parent directories so a symlink swap
   // cannot cause mkdirSync to create folders outside the authorized root.
   const preMkdir = resolvePathWithinRoot(target.allowedRoot, target.path, { allowMissing: true });
-  for (const denied of target.deniedDirs) {
-    if (isPathWithinAuthorizedRoot(denied, preMkdir)) {
-      throw new JsonRpcError(
-        JsonRpcErrorCode.invalidParams,
-        "Scene preview --out path cannot write into .ade/secrets or .git.",
-      );
-    }
-  }
+  assertPathNotInDeniedDirs(target.deniedDirs, preMkdir);
   fs.mkdirSync(path.dirname(preMkdir), { recursive: true });
   // Re-verify containment right before writing in case a symlink appeared while rendering.
   const verified = resolvePathWithinRoot(target.allowedRoot, preMkdir, { allowMissing: true });
-  for (const denied of target.deniedDirs) {
-    if (isPathWithinAuthorizedRoot(denied, verified)) {
-      throw new JsonRpcError(
-        JsonRpcErrorCode.invalidParams,
-        "Scene preview --out path cannot write into .ade/secrets or .git.",
-      );
-    }
-  }
+  assertPathNotInDeniedDirs(target.deniedDirs, verified);
   assertSafeScenePreviewTargetFile(verified);
   const flags = fs.constants.O_WRONLY
     | fs.constants.O_CREAT

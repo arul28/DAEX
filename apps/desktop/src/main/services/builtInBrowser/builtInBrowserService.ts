@@ -350,6 +350,7 @@ const COMPOSITOR_FLUSH_TIMEOUT_MS = 1_500;
 const ELEMENT_SCREENSHOT_TIMEOUT_MS = 2_000;
 const DEBUGGER_TIMEOUT_MS = 3_000;
 const PENDING_NETWORK_REQUEST_ORPHAN_MS = 30_000;
+const PENDING_NETWORK_REQUEST_GC_MS = 180_000;
 const RECENT_VIEWPORT_TRANSITION_MS = 1_500;
 const NETWORK_IDLE_IGNORED_RESOURCE_TYPES = new Set(["websocket", "ping", "cspreport"]);
 const DEFAULT_OBSERVATION_KEEP_COUNT = 3;
@@ -735,6 +736,8 @@ export type BrowserTabState = {
   pendingNetworkRequests: Map<string, BrowserPendingNetworkRequest>;
   /** Bounded set of IDs for in-flight requests evicted from `pendingNetworkRequests`. */
   evictedPendingRequestIds: Set<string>;
+  networkRequestSeq: number;
+  mainNavStartRequestSeq: number;
   lastNetworkActivityAtMs: number;
   waiters: Set<() => void>;
   actionTrace: BoundedRingBuffer<BuiltInBrowserActionTraceEntry>;
@@ -924,6 +927,7 @@ type BrowserPendingNetworkRequest = {
   method: string | null;
   resourceType: string | null;
   startedAtMs: number;
+  seq: number;
 };
 
 type BrowserActionTraceDraft = {
@@ -4284,10 +4288,15 @@ function createBuiltInBrowserWindowService(args: {
         ]
       : tab.networkDiagnostics.toArray(MAX_BROWSER_NETWORK_DIAGNOSTICS);
 
-    pruneOrphanPendingNetworkRequests(tab);
+    const nowMs = Date.now();
+    gcStalePendingNetworkRequests(tab, nowMs);
+    let pendingRequestCount = 0;
+    for (const entry of tab.pendingNetworkRequests.values()) {
+      if (nowMs - entry.startedAtMs <= PENDING_NETWORK_REQUEST_ORPHAN_MS) pendingRequestCount += 1;
+    }
     return {
-      capturedAt: new Date().toISOString(),
-      pendingRequestCount: tab.pendingNetworkRequests.size,
+      capturedAt: new Date(nowMs).toISOString(),
+      pendingRequestCount,
       console: consoleEntries,
       network: networkEntries,
       // The full request log is opt-in, so an observation only carries it while
@@ -4305,20 +4314,43 @@ function createBuiltInBrowserWindowService(args: {
     };
   };
 
-  const pruneOrphanPendingNetworkRequests = (tab: BrowserTabState, nowMs = Date.now()): void => {
+  /**
+   * Drop entries whose completion event never arrived well past the max wait
+   * window (`PENDING_NETWORK_REQUEST_GC_MS`), without evicting live 30-120s
+   * requests that an explicit long `--timeout-ms` wait is still observing.
+   */
+  const gcStalePendingNetworkRequests = (tab: BrowserTabState, nowMs = Date.now()): void => {
     for (const [id, entry] of tab.pendingNetworkRequests) {
-      if (nowMs - entry.startedAtMs > PENDING_NETWORK_REQUEST_ORPHAN_MS) {
+      if (nowMs - entry.startedAtMs > PENDING_NETWORK_REQUEST_GC_MS) {
         tab.pendingNetworkRequests.delete(id);
       }
     }
-    if (tab.evictedPendingRequestIds.size > 0 && nowMs - tab.lastNetworkActivityAtMs > PENDING_NETWORK_REQUEST_ORPHAN_MS) {
+    if (tab.evictedPendingRequestIds.size > 0 && nowMs - tab.lastNetworkActivityAtMs > PENDING_NETWORK_REQUEST_GC_MS) {
       tab.evictedPendingRequestIds.clear();
     }
   };
 
-  const inFlightNetworkRequestCount = (tab: BrowserTabState): number => {
-    pruneOrphanPendingNetworkRequests(tab);
-    return tab.pendingNetworkRequests.size + tab.evictedPendingRequestIds.size;
+  /**
+   * Count requests still active within `orphanMs` (default 30s, matching
+   * `INSTALL_IN_PAGE_NETWORK_TRACKER_SNIPPET`, raised to the caller's explicit
+   * `--timeout-ms` when waiting on slower requests) so hung streams/long-polls
+   * cannot wedge default `network-idle` waits while slow live requests still
+   * keep a longer wait honest.
+   */
+  const inFlightNetworkRequestCount = (
+    tab: BrowserTabState,
+    orphanMs = PENDING_NETWORK_REQUEST_ORPHAN_MS,
+    nowMs = Date.now(),
+  ): number => {
+    gcStalePendingNetworkRequests(tab, nowMs);
+    let active = 0;
+    for (const entry of tab.pendingNetworkRequests.values()) {
+      if (nowMs - entry.startedAtMs <= orphanMs) active += 1;
+    }
+    if (tab.evictedPendingRequestIds.size > 0 && nowMs - tab.lastNetworkActivityAtMs <= orphanMs) {
+      active += tab.evictedPendingRequestIds.size;
+    }
+    return active;
   };
 
   const trackNetworkRequestStart = (details: Record<string, unknown>): void => {
@@ -4343,6 +4375,7 @@ function createBuiltInBrowserWindowService(args: {
           method: stringOrNull(details.method),
           resourceType: stringOrNull(details.resourceType),
           startedAtMs,
+          seq: ++tab.networkRequestSeq,
         },
         MAX_PENDING_NETWORK_REQUESTS,
       );
@@ -4976,11 +5009,13 @@ function createBuiltInBrowserWindowService(args: {
         captureHoldCompositorFlushed.delete(tab.id);
         tab.pendingRestoreUrl = null;
         tab.evictedPendingRequestIds.clear();
-        const navNowMs = Date.now();
-        for (const [reqId, entry] of tab.pendingNetworkRequests) {
-          const isCurrentMainFrame = entry.resourceType?.toLowerCase() === "mainframe"
-            && navNowMs - entry.startedAtMs < PENDING_NETWORK_REQUEST_ORPHAN_MS;
-          if (!isCurrentMainFrame) tab.pendingNetworkRequests.delete(reqId);
+        if (tab.mainNavStartRequestSeq > 0) {
+          for (const [reqId, entry] of tab.pendingNetworkRequests) {
+            if (entry.resourceType?.toLowerCase() !== "mainframe" && entry.seq <= tab.mainNavStartRequestSeq) {
+              tab.pendingNetworkRequests.delete(reqId);
+            }
+          }
+          tab.mainNavStartRequestSeq = 0;
         }
         resetTabDiagnosticCounts(tab);
         // A URL means this is a real page now, not a launchpad.
@@ -5039,7 +5074,10 @@ function createBuiltInBrowserWindowService(args: {
     wc.on("did-start-navigation", (details) => {
       if (!details.isMainFrame || details.isSameDocument) return;
       const tab = tabForWebContents(wc);
-      if (tab) clearTabFindInPage(tab);
+      if (tab) {
+        tab.mainNavStartRequestSeq = tab.networkRequestSeq;
+        clearTabFindInPage(tab);
+      }
       if (details.url === "about:blank") return;
       const action = tab && actionEffectTrackers.get(tab);
       if (action) action.navigation = "loading";
@@ -5254,6 +5292,8 @@ function createBuiltInBrowserWindowService(args: {
       lastUnresponsiveLogAtMs: Number.NEGATIVE_INFINITY,
       pendingNetworkRequests: new Map(),
       evictedPendingRequestIds: new Set(),
+      networkRequestSeq: 0,
+      mainNavStartRequestSeq: 0,
       lastNetworkActivityAtMs: Date.now(),
       waiters: new Set(),
       actionTrace: new BoundedRingBuffer(MAX_BROWSER_TRACE_ENTRIES),
@@ -10135,15 +10175,23 @@ function createBuiltInBrowserWindowService(args: {
     return target;
   };
 
-  const describePendingNetworkRequests = (tab: BrowserTabState): string => {
-    const count = inFlightNetworkRequestCount(tab);
+  const describePendingNetworkRequests = (
+    tab: BrowserTabState,
+    orphanMs = PENDING_NETWORK_REQUEST_ORPHAN_MS,
+  ): string => {
+    const nowMs = Date.now();
+    const count = inFlightNetworkRequestCount(tab, orphanMs, nowMs);
     if (count === 0) return "0 pending network requests";
-    const samples = [...tab.pendingNetworkRequests.values()].slice(0, 4).map((entry) => {
-      let host = entry.url;
+    const samples = [...tab.pendingNetworkRequests.values()]
+      .filter((entry) => nowMs - entry.startedAtMs <= orphanMs)
+      .slice(0, 4)
+      .map((entry) => {
+      let host = "unknown-host";
       try {
-        host = new URL(entry.url).host || entry.url;
+        const parsed = new URL(entry.url);
+        host = parsed.host || parsed.protocol.replace(/:$/, "") || "unknown-host";
       } catch {
-        // keep raw url
+        host = entry.url.split(/[?#]/, 1)[0]?.slice(0, 64) || "unknown-host";
       }
       return [entry.method ?? "GET", entry.resourceType ?? "request", host].join(" ");
     });
@@ -10158,6 +10206,7 @@ function createBuiltInBrowserWindowService(args: {
     input: BuiltInBrowserWaitArgs,
   ): Promise<void> => {
     const timeoutMs = normalizeBrowserWaitTimeoutMs(input.timeoutMs);
+    const networkOrphanMs = Math.max(PENDING_NETWORK_REQUEST_ORPHAN_MS, timeoutMs);
     const startedAt = Date.now();
     const deadline = startedAt + timeoutMs;
     let lastError: string | null = null;
@@ -10165,7 +10214,7 @@ function createBuiltInBrowserWindowService(args: {
     await withTemporaryDebugger(tab.webContents, async () => {
       do {
         try {
-          const check = await browserWaitConditionMatched(tab, input);
+          const check = await browserWaitConditionMatched(tab, input, networkOrphanMs);
           if (check.matched) return;
           // Only a check that is still failing at the deadline is an error.
           lastError = null;
@@ -10176,7 +10225,10 @@ function createBuiltInBrowserWindowService(args: {
         const now = Date.now();
         const remainingMs = deadline - now;
         if (remainingMs <= 0) break;
-        await waitForTabActivity(tab, browserWaitWakeTimeoutMs(tab, input, remainingMs, now - startedAt));
+        await waitForTabActivity(
+          tab,
+          browserWaitWakeTimeoutMs(tab, input, remainingMs, now - startedAt, networkOrphanMs),
+        );
       } while (Date.now() < deadline);
       // A condition that never came true is the agent's answer; a check that kept failing is not.
       if (lastError) throw new Error(lastError);
@@ -10194,9 +10246,10 @@ function createBuiltInBrowserWindowService(args: {
     input: BuiltInBrowserWaitArgs,
     remainingMs: number,
     elapsedMs = 0,
+    networkOrphanMs = PENDING_NETWORK_REQUEST_ORPHAN_MS,
   ): number => {
     const loadState = normalizeLoadState(input.loadState);
-    if (loadState === "network-idle" && !tab.webContents.isLoading() && inFlightNetworkRequestCount(tab) === 0) {
+    if (loadState === "network-idle" && !tab.webContents.isLoading() && inFlightNetworkRequestCount(tab, networkOrphanMs) === 0) {
       const idleRemainingMs = normalizeBrowserNetworkIdleMs(input.networkIdleMs) - (Date.now() - tab.lastNetworkActivityAtMs);
       if (idleRemainingMs > 0) return Math.max(1, Math.min(remainingMs, idleRemainingMs));
     }
@@ -10206,6 +10259,7 @@ function createBuiltInBrowserWindowService(args: {
   const browserWaitConditionMatched = async (
     tab: BrowserTabState,
     input: BuiltInBrowserWaitArgs,
+    networkOrphanMs = PENDING_NETWORK_REQUEST_ORPHAN_MS,
   ): Promise<{ matched: true } | { matched: false; reason: string }> => {
     const expectedUrl = stringOrNull(input.url);
     if (expectedUrl && !tab.webContents.getURL().includes(expectedUrl)) {
@@ -10219,8 +10273,8 @@ function createBuiltInBrowserWindowService(args: {
     if (loadState) {
       if (loadState === "network-idle") {
         if (tab.webContents.isLoading()) return { matched: false, reason: "page is still loading." };
-        if (inFlightNetworkRequestCount(tab) > 0) {
-          return { matched: false, reason: `waiting for network-idle (${describePendingNetworkRequests(tab)}).` };
+        if (inFlightNetworkRequestCount(tab, networkOrphanMs) > 0) {
+          return { matched: false, reason: `waiting for network-idle (${describePendingNetworkRequests(tab, networkOrphanMs)}).` };
         }
         const idleMs = normalizeBrowserNetworkIdleMs(input.networkIdleMs);
         if (Date.now() - tab.lastNetworkActivityAtMs < idleMs) {
@@ -11436,6 +11490,8 @@ function withTimeout<T>(
   timeoutMs: number,
   message: string,
 ): Promise<T> {
+  // Prevent an unhandled rejection if `promise` rejects after `timeoutPromise` wins the race.
+  void promise.catch(() => {});
   let timeout: NodeJS.Timeout | null = null;
   const timeoutPromise = new Promise<never>((_, reject) => {
     timeout = setTimeout(() => reject(new Error(message)), timeoutMs);

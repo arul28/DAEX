@@ -23,7 +23,7 @@ import { fileURLToPath } from "node:url";
 /** Status checks that are review bots, not CI. */
 const REVIEW_BOT_CHECK = /coderabbit|greptile|devin|bugbot|codex|copilot/i;
 /** A bot comment that says the bot did not review, or will not review the next push. */
-const BOT_NOTICE = /couldn['’]?t run|usage limit|rate[- ]limit|0 remain|not posted on this PR|review(?:s)? (?:paused|skipped)/i;
+const BOT_NOTICE = /couldn['’]?t run|usage limit|review limit reached|rate[- ]limit|0 remain|not posted on this PR|review(?:s)? (?:paused|skipped)/i;
 const PENDING_CHECK_STATES = new Set(["PENDING", "QUEUED", "IN_PROGRESS", "WAITING", "REQUESTED", "EXPECTED"]);
 const FAILED_RUN_CONCLUSIONS = new Set(["failure", "startup_failure", "action_required"]);
 /** A run or job that stopped before it could pass or fail: rerun it, do not fix code for it. */
@@ -51,16 +51,22 @@ function runIdOf(link) {
   return /\/actions\/runs\/(\d+)/.exec(String(link ?? ""))?.[1] ?? null;
 }
 
-/** Decode basic HTML entities and collapse whitespace for review-body snippets. */
+const HTML_ENTITY_DECODE = {
+  nbsp: " ",
+  amp: "&",
+  lt: "<",
+  gt: ">",
+  quot: '"',
+  "#39": "'",
+  "#x27": "'",
+  apos: "'",
+};
+
+/** Decode basic HTML entities in a single pass and collapse whitespace for review-body snippets. */
 function cleanReviewHtmlText(raw) {
   return String(raw ?? "")
     .replace(/<[^>]+>/g, " ")
-    .replace(/&nbsp;/gi, " ")
-    .replace(/&amp;/gi, "&")
-    .replace(/&lt;/gi, "<")
-    .replace(/&gt;/gi, ">")
-    .replace(/&quot;/gi, '"')
-    .replace(/&#39;|&#x27;|&apos;/gi, "'")
+    .replace(/&(nbsp|amp|lt|gt|quot|#39|#x27|apos);/gi, (_, key) => HTML_ENTITY_DECODE[key.toLowerCase()] ?? " ")
     .replace(/\s+/g, " ")
     .trim();
 }
@@ -110,9 +116,7 @@ export function parseOutsideDiffFindings(reviewBody, reviewId) {
   for (const row of archRows) {
     const block = row[1] ?? "";
     const severity = /<!--\s*severity:([^>\s]+)\s*-->/i.exec(block)?.[1]?.trim().toLowerCase() ?? null;
-    const rawContent = /<div\b[^>]*>([\s\S]*?)<\/div>/i.exec(block)?.[1]
-      ?? block.replace(/<!--[\s\S]*?-->/g, "");
-    const text = cleanReviewHtmlText(rawContent);
+    const text = cleanReviewHtmlText(block.replace(/<!--[\s\S]*?-->/g, ""));
     if (!text) continue;
     const digest = createHash("sha256")
       .update(`${severity ?? ""}|${text.toLowerCase()}`)
@@ -262,9 +266,21 @@ export function summarizePoll({
   const noticeByBot = new Map();
   for (const [login, { kind, at, item }] of newestByBot) {
     if (!BOT_NOTICE.test(item.body ?? "")) continue;
-    const line = String(item.body).split("\n")
-      .map((part) => part.replace(/<[^>]+>/g, "").replace(/\(?\[([^\]]*)\]\([^)]*\)\)?/g, "").replace(/\*\*/g, "").trim())
-      .find((part) => BOT_NOTICE.test(part)) ?? "";
+    const cleanedLines = String(item.body)
+      .replace(/<!--[\s\S]*?-->/g, "")
+      .split("\n")
+      .map((part) => part
+        .replace(/^>+\s*/g, "")
+        .replace(/^#+\s*/g, "")
+        .replace(/<[^>]+>/g, "")
+        .replace(/\(?\[([^\]]*)\]\([^)]*\)\)?/g, "")
+        .replace(/\*\*/g, "")
+        .replace(/^\[![A-Z]+\]\s*/g, "")
+        .trim())
+      .filter(Boolean);
+    const line = cleanedLines.find((part) => BOT_NOTICE.test(part))
+      ?? cleanedLines[0]
+      ?? "";
     const commitId = kind === "review" && typeof item.commit_id === "string" && item.commit_id.trim()
       ? item.commit_id.trim()
       : null;

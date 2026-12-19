@@ -262,7 +262,7 @@ const CODERABBIT_ARCH_REVIEW_BODY = [
   "<summary>Major · The atomic lane writer hands a path to the search index…</summary>",
   "<!-- actionable-architecture-row:start -->",
   "<!-- severity:major -->",
-  "<div>The atomic lane writer hands a path to the search index after its checked write has finished. A symlink replacement can escape the workspace.</div>",
+  "<div><div class=\"badge\">Major</div>The atomic lane writer hands a path to the search index after its checked write has finished. A symlink replacement can escape the workspace.</div>",
   "<!-- actionable-architecture-row:end -->",
   "</details>",
   "",
@@ -344,7 +344,11 @@ test("separates current-head bot notices from historical notices in JSON and tex
         id: 201,
         user: { login: "devin-ai-integration[bot]" },
         created_at: "2026-10-05T17:40:00Z",
-        body: "Devin rate-limit reached",
+        body: [
+          "<!-- This is an auto-generated comment: rate limited by devin -->",
+          "> [!WARNING]",
+          "> ## Review limit reached",
+        ].join("\n"),
       },
     ],
   });
@@ -353,6 +357,8 @@ test("separates current-head bot notices from historical notices in JSON and tex
     summary.currentHeadBotNotices.map((n) => n.bot).sort(),
     ["devin-ai-integration[bot]", "greptile-apps[bot]"],
   );
+  const devinNotice = summary.currentHeadBotNotices.find((n) => n.bot === "devin-ai-integration[bot]");
+  assert.equal(devinNotice?.notice, "Review limit reached");
   assert.equal(summary.historicalBotNotices.length, 2);
   assert.deepEqual(
     summary.historicalBotNotices.map((n) => n.bot).sort(),

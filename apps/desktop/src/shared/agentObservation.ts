@@ -1155,7 +1155,10 @@ function(inputArg) {
           hiddenReasons.push(describeHiddenReason(node, ctx));
         }
         if (!expectedTarget) {
-          if (visible && (!indexed || indexed.node === node)) return entry;
+          if (indexed && indexed.node === node) {
+            return visible ? entry : { error: formatHiddenSummary([describeHiddenReason(node, ctx)]) };
+          }
+          if (visible && !indexed) return entry;
           continue;
         }
         const candidate = describe(node, 0, ctx);

@@ -464,7 +464,13 @@ function parseSteps(domain: string, steps: unknown): Step[] {
       }
       const timeoutMs = readBoundedNum("timeoutMs", 1, 120_000);
       if (web) {
-        checkAllowed("selector", "text", "label", "testId", "handle", "ref", "url", "loadState", "timeoutMs", "networkIdleMs");
+        checkAllowed(
+          "selector", "text", "label", "testId", "handle", "ref", "url", "loadState", "timeoutMs", "networkIdleMs",
+          ...(domain === "built_in_browser" ? ["visible"] : []),
+        );
+        if (args.visible !== undefined && typeof args.visible !== "boolean") {
+          throw err(`(wait): "visible" must be a boolean.`);
+        }
         const target = extractWebTarget();
         const url = nonEmptyStr("url") ? args.url : undefined;
         const loadState = nonEmptyStr("loadState") ? args.loadState : undefined;
@@ -476,6 +482,7 @@ function parseSteps(domain: string, steps: unknown): Step[] {
           ...target,
           ...(url ? { url } : {}),
           ...(loadState ? { loadState } : {}),
+          ...(args.visible === true ? { visible: true } : {}),
           ...(timeoutMs != null ? { timeoutMs } : {}),
           ...(networkIdleMs != null ? { networkIdleMs } : {}),
         });
