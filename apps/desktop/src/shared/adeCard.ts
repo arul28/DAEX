@@ -173,7 +173,7 @@ export type AdeCardPayload = {
  * controller-only `apple.previewLink`, as the lane's mobile tools do.
  */
 export type AdeCardPhoneLink =
-  | { kind: "install_link"; url: string; expiresAt?: string | null }
+  | { kind: "install_link"; url: string; expiresAt?: string | null; version?: string | null }
   | {
     kind: "expo_go";
     laneId: string;

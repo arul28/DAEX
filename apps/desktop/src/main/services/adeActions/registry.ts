@@ -29,7 +29,7 @@ import { parseGitHubIssueListState } from "../../../shared/githubIssueList";
 import type { IntegrationConnectRequestResult } from "../../../shared/integrationConnect";
 import type { AdeCardPayload } from "../../../shared/adeCard";
 import type { AppleExpoSendToPhoneResult } from "../../../shared/types/iosSimulator";
-import { buildApplePhoneLinkCard } from "../apple/applePhoneLinkCard";
+import { buildApplePhoneLinkCard, sanitizeInstallVersion } from "../apple/applePhoneLinkCard";
 import { expoAppDisplayName } from "../expo/expoProjectDetect";
 import type { AgentChatSetFallbackChainArgs } from "../../../shared/chatFallbackChain";
 import { readImageFileAsDataUrl } from "../chat/imageAttachmentConverter";
@@ -6931,9 +6931,15 @@ function applePhoneLinkPosting(runtime: AdeRuntime): Record<string, unknown> {
     shareApp: async (...callArgs: Parameters<typeof sim.shareApp>) => {
       const result = await sim.shareApp(...callArgs);
       const shareArgs = callArgs[0];
-      const shared = result as { shareUrl?: unknown; appName?: unknown };
+      const shared = result as { shareUrl?: unknown; appName?: unknown; shortVersion?: unknown; version?: unknown };
       if (!shareArgs?.dryRun && typeof shared.shareUrl === "string" && shared.shareUrl.startsWith("https://")) {
-        const chatCardPosted = await post(shareArgs?.chatSessionId, { kind: "install_link", url: shared.shareUrl, appName: typeof shared.appName === "string" ? shared.appName : null });
+        const version = sanitizeInstallVersion(shared.shortVersion) ?? sanitizeInstallVersion(shared.version);
+        const chatCardPosted = await post(shareArgs?.chatSessionId, {
+          kind: "install_link",
+          url: shared.shareUrl,
+          appName: typeof shared.appName === "string" ? shared.appName : null,
+          ...(version ? { version } : {}),
+        });
         // The CLI says the chat shows the card only when it really does.
         return chatCardPosted && result && typeof result === "object" ? { ...result, chatCardPosted } : result;
       }

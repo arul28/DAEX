@@ -19,7 +19,7 @@ struct WorkApplePlanOption: Hashable, Identifiable {
   let costBadge: String
   /// The badge names a paid outside account (Apple's developer membership).
   var costOutside = false
-  let recommended: Bool
+  var recommended: Bool
   let requiresSpendConsent: Bool
   /// Shown but not pickable yet, with why in plain words ("Not connected").
   var unavailable: String? = nil
@@ -38,6 +38,8 @@ struct WorkApplePlanOption: Hashable, Identifiable {
   var team: WorkApplePlanTeam? = nil
   /// A checklist line's fix ("Fix it for me"), not a place to run.
   var fix = false
+  /// Others can open what it makes (a link, a build): "Use this next time" never starts ticked.
+  var publishes = false
 }
 
 struct WorkApplePlanTeam: Hashable {
@@ -155,7 +157,8 @@ func workReadApplePlanCard(_ request: [String: Any]) -> WorkApplePlanCardModel? 
         guard let id = planText(team["id"]), let label = planText(team["label"]) else { return nil }
         return WorkApplePlanTeam(id: id, label: label)
       },
-      fix: planTrue(entry["fix"])
+      fix: planTrue(entry["fix"]),
+      publishes: planTrue(entry["publishes"])
     )
   }
   guard !options.isEmpty else { return nil }
@@ -221,6 +224,20 @@ extension WorkApplePlanCardModel {
       WorkApplePlanPhoneWords.derive(&option, intent: intent, mac: macName)
       return option
     }
+    // On this iPhone, streaming from the Mac needs zero install or setup:
+    // lead with it whenever it is ready, keeping every other option in order below.
+    if intent == "my-iphone",
+       let watchIndex = card.options.firstIndex(where: { WorkApplePlanWords.tileKind($0) == .watch && $0.unavailable == nil }) {
+      let watchId = card.options[watchIndex].id
+      var reordered = card.options.map { option -> WorkApplePlanOption in
+        var updated = option
+        updated.recommended = option.id == watchId
+        return updated
+      }
+      let watch = reordered.remove(at: watchIndex)
+      reordered.insert(watch, at: 0)
+      card.options = reordered
+    }
     return card
   }
 }
@@ -269,6 +286,9 @@ enum WorkApplePlanPhoneWords {
         "Opens here. No code to scan.",
         "Works while your computer is on.",
       ] + publishWarnings(option.needs)
+    case .watch:
+      option.label = "Stream it here"
+      option.subtitle = "Live from your Mac. Nothing to install."
     default:
       break
     }
@@ -364,12 +384,14 @@ enum WorkApplePlanWords {
     option.requiresSpendConsent || option.costKind == "credits"
   }
 
-  /// Choices that publish never start remembered; the person ticks it themselves.
-  static func publishes(_ option: WorkApplePlanOption?, intent: String) -> Bool {
+  /// Choices that publish, spend credits, or stream to this phone never start
+  /// remembered; the person ticks "Use this next time" themselves.
+  static func startsUnticked(_ option: WorkApplePlanOption?, intent: String) -> Bool {
     guard let option else { return false }
     let kind = tileKind(option)
-    // The resolver marks Expo Go on a phone as publishing: it puts the app on a public relay.
-    return intent == "ship" || kind == .flight || kind == .link || option.id == "expo-go-phone"
+    // Mirrors desktop's `startsUnticked`, plus `.watch` so a quick phone tap
+    // never silently locks the Mac into streaming later.
+    return option.publishes || intent == "ship" || isPaid(option) || kind == .flight || kind == .link || kind == .expo || kind == .watch
   }
 
   /// The main button: what happens, plus the price when it costs credits.

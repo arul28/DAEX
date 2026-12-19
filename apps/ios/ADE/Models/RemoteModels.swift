@@ -6287,8 +6287,9 @@ struct AgentChatAdeCardPhoneLink: Decodable, Equatable {
   var laneId: String? = nil
   var expiresAt: String? = nil
   var machineDeviceId: String? = nil
+  var version: String? = nil
 
-  private enum CodingKeys: String, CodingKey { case kind, url, laneId, expiresAt, machineDeviceId }
+  private enum CodingKeys: String, CodingKey { case kind, url, laneId, expiresAt, machineDeviceId, version }
 
   init(from decoder: Decoder) throws {
     let container = try decoder.container(keyedBy: CodingKeys.self)
@@ -6297,6 +6298,7 @@ struct AgentChatAdeCardPhoneLink: Decodable, Equatable {
     laneId = try? container.decodeIfPresent(String.self, forKey: .laneId)
     expiresAt = try? container.decodeIfPresent(String.self, forKey: .expiresAt)
     machineDeviceId = try? container.decodeIfPresent(String.self, forKey: .machineDeviceId)
+    version = try? container.decodeIfPresent(String.self, forKey: .version)
   }
 }
 
