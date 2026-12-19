@@ -12,6 +12,7 @@ import type {
   AgentChatPermissionMode,
   AgentChatSpawnKind,
 } from "./chat";
+import type { FilesReadFileArgs, FilesWriteTextArgs } from "./files";
 import type { MachineTailnetHttpsRoute } from "./account";
 import type { PersonalChatRemoteCommandAction } from "./personalChats";
 import type { ChatLaunchEvent } from "./chatLaunch";
@@ -2384,6 +2385,8 @@ export type SyncFileBlob = {
    */
   isPartial?: boolean;
   totalSize?: number;
+  /** First unread byte of a text preview, aligned to a UTF-8 boundary. */
+  nextOffset?: number | null;
 };
 
 export type SyncFileRequest =
@@ -2391,11 +2394,11 @@ export type SyncFileRequest =
   | { action: "listTree"; args: { workspaceId: string; parentPath?: string; depth?: number; includeIgnored?: boolean } }
   | { action: "listTreeChildren"; args: { workspaceId: string; parentPath: string; offset?: number; limit?: number; includeIgnored?: boolean } }
   | { action: "refreshGitDecorations"; args: { workspaceId: string; forceFresh?: boolean } }
-  | { action: "readFile"; args: { workspaceId: string; path: string } }
+  | { action: "readFile"; args: Pick<FilesReadFileArgs, "workspaceId" | "path" | "editorSave"> }
   | { action: "readFileRange"; args: { workspaceId: string; path: string; offset: number; length?: number; raw?: boolean } }
   | { action: "readHarnessArtifact"; args: import("../harnessArtifactPaths").FilesReadHarnessArtifactArgs }
   | { action: "gitBlame"; args: { workspaceId: string; path: string; startLine?: number; endLine?: number } }
-  | { action: "writeText"; args: { workspaceId: string; path: string; text: string; encoding?: "utf8" | "base64"; offset?: number } }
+  | { action: "writeText"; args: FilesWriteTextArgs }
   | { action: "createFile"; args: { workspaceId: string; path: string; content?: string } }
   | { action: "createDirectory"; args: { workspaceId: string; path: string } }
   | { action: "rename"; args: { workspaceId: string; oldPath: string; newPath: string } }

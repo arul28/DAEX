@@ -8,7 +8,7 @@ import { applyMonacoTheme } from "../../../../theme/codeTheme";
 import { useActiveResolvedTheme } from "../../../../theme/useActiveTheme";
 import { subscribePendingReveals, takePendingReveal } from "../pendingReveals";
 import { useFilesOpenProjectScopeKey } from "../filesOpenRequests";
-import { updateCachedFileContentText } from "../useFileContent";
+import { useEditorSave } from "../EditorSaveProvider";
 import type { EditorApi, ViewerProps } from "./types";
 import { plainErrorText } from "../../../../lib/plainError";
 import { BRAND } from "../../../../../shared/brand";
@@ -20,7 +20,6 @@ import { BRAND } from "../../../../../shared/brand";
  * go-to-symbol) and owns its own Cmd+S (format-on-save + write + mark clean).
  */
 export function CodeViewer({
-  files,
   workspaceId,
   tab,
   content,
@@ -38,9 +37,10 @@ export function CodeViewer({
   const changeSubRef = useRef<Monaco.IDisposable | null>(null);
   const dirtyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const projectScopeKey = useFilesOpenProjectScopeKey();
+  const saveEditor = useEditorSave();
   // Latest props for use inside long-lived Monaco callbacks.
-  const ctxRef = useRef({ files, workspaceId, projectScopeKey, tab, registry, onDirtyChange, onEdit, onRegisterEditorApi, onError, readOnly });
-  ctxRef.current = { files, workspaceId, projectScopeKey, tab, registry, onDirtyChange, onEdit, onRegisterEditorApi, onError, readOnly };
+  const ctxRef = useRef({ saveEditor, workspaceId, projectScopeKey, tab, registry, onDirtyChange, onEdit, onRegisterEditorApi, onError, readOnly });
+  ctxRef.current = { saveEditor, workspaceId, projectScopeKey, tab, registry, onDirtyChange, onEdit, onRegisterEditorApi, onError, readOnly };
 
   // The editor paints with the active theme's own code colours. The stock
   // themes keep ADE's editor colours, so `adeMonacoTheme` still names those.
@@ -52,22 +52,22 @@ export function CodeViewer({
   const registeredTabIdRef = useRef<string | null>(null);
 
   const save = useRef(async () => {
-    const { files: filesApi, workspaceId: ws, tab: t, registry: reg, onDirtyChange: onDirty } = ctxRef.current;
+    const { saveEditor: write, workspaceId: ws, tab: t } = ctxRef.current;
     const editor = editorRef.current;
-    if (!editor) return;
+    const model = editor?.getModel();
+    if (!editor || !model) return;
     if (ctxRef.current.readOnly) return;
     try {
       await editor.getAction("editor.action.formatDocument")?.run();
     } catch {
       // formatter may be unavailable for this language — save unformatted
     }
-    const text = reg.getValue(t.id) ?? editor.getValue();
-    await filesApi.writeText({ workspaceId: ws, path: t.path, text });
-    reg.markSaved(t.id);
-    // Sync the cached payload so clean-model consumers (markdown preview,
-    // CSV table) show the saved text before the watcher echoes the write.
-    updateCachedFileContentText(filesApi, ws, t.path, text);
-    onDirty?.(t.id, false);
+    // The editor may now display a different tab. Finish the requested save
+    // only while the original model is still open in this same workbench.
+    const current = ctxRef.current;
+    if (current.saveEditor !== write || current.registry.current(t.id)?.model !== model
+      || (current.tab.id === t.id && current.readOnly)) return;
+    await write({ tabId: t.id, workspaceId: ws, path: t.path });
   }).current;
 
   const registerApiForActiveTab = useRef(() => {
@@ -141,6 +141,7 @@ export function CodeViewer({
       stopLayoutObserver = null;
       changeSubRef.current?.dispose();
       changeSubRef.current = null;
+      if (dirtyTimerRef.current) clearTimeout(dirtyTimerRef.current);
       if (registeredTabIdRef.current) {
         ctxRef.current.onRegisterEditorApi?.(registeredTabIdRef.current, null);
         registeredTabIdRef.current = null;
@@ -214,20 +215,32 @@ export function CodeViewer({
   }, [theme, resolvedTheme]);
 
   function attachModel(monaco: typeof Monaco, editor: Monaco.editor.IStandaloneCodeEditor) {
+    changeSubRef.current?.dispose();
+    if (dirtyTimerRef.current) clearTimeout(dirtyTimerRef.current);
     const language = resolveLanguageId(tab.path, content.languageId);
     registry.refreshClean(monaco, tab.id, content.content, language);
     const model = registry.getOrCreate(monaco, tab.id, content.content, language);
     if (editor.getModel() !== model) {
       editor.setModel(model);
     }
-    changeSubRef.current?.dispose();
+    let lastDirty = registry.isDirty(tab.id);
+    let baseline = registry.current(tab.id)?.baseVersionId;
     changeSubRef.current = model.onDidChangeContent(() => {
-      const { tab: t, registry: reg, onDirtyChange: onDirty, onEdit: onEditCb } = ctxRef.current;
-      onEditCb?.(t.id); // first edit promotes a preview tab to permanent
+      const entry = registry.current(tab.id);
+      if (!entry || entry.refreshing || entry.model !== model) return;
+      const { onDirtyChange: onDirty, onEdit: onEditCb } = ctxRef.current;
+      onEditCb?.(tab.id); // first edit promotes a preview tab to permanent
       if (dirtyTimerRef.current) clearTimeout(dirtyTimerRef.current);
-      dirtyTimerRef.current = setTimeout(() => {
-        onDirty?.(t.id, reg.isDirty(t.id));
-      }, 120);
+      const dirty = registry.isDirty(tab.id);
+      // Publish transitions immediately. Only debounce subsequent draft snapshots.
+      const saved = entry.baseVersionId;
+      if (dirty !== lastDirty || saved !== baseline) {
+        baseline = saved;
+        lastDirty = dirty;
+        onDirty?.(tab.id, dirty);
+      } else {
+        dirtyTimerRef.current = setTimeout(() => onDirty?.(tab.id, registry.isDirty(tab.id)), 120);
+      }
     });
     // Jump to a line requested by the search overlay (one-shot).
     consumePendingReveal(tab.path, workspaceId, ctxRef.current.projectScopeKey, editor);
