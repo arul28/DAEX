@@ -35,6 +35,7 @@ import { productAnalyticsScreenForPathname } from "../components/app/AppShell";
 import { rootAppStoreApi, workViewStoreForProject, type AppState } from "../state/appStore";
 import { captureError } from "../../shared/sentry/capture";
 import { subscribeAccountStatus } from "./account";
+import { isChunkLoadFailure, isStaleChunkReloading } from "./staleChunkReload";
 import { isWebClientMode } from "./webClientMode";
 import { noteSessionReplayActive } from "./rendererMemorySnapshot";
 import {
@@ -316,6 +317,7 @@ let syncing: Promise<void> | null = null;
 let syncAgain = false;
 let recheckTimer: number | null = null;
 let started = false;
+let startFailed = false;
 let lastPublishedReplaySessionId: string | null = null;
 
 /**
@@ -534,12 +536,19 @@ async function syncOnce(forcePublish: boolean): Promise<void> {
   }
   const endpointKey = `${config.projectToken}\n${config.apiHost}`;
   if (!client) {
+    if (startFailed) return;
     try {
       await createClient(config, endpointKey);
     } catch (error) {
       // posthog-js failed to load or start: no replay this launch.
       client = null;
-      captureError(error, { fingerprint: ["session-replay", "start"] });
+      startFailed = true;
+      const chunkFailure = isChunkLoadFailure(error);
+      if (chunkFailure && isStaleChunkReloading()) return;
+      captureError(error, {
+        ...(chunkFailure ? { level: "warning" as const } : {}),
+        fingerprint: ["session-replay", "start"],
+      });
     }
     return;
   }

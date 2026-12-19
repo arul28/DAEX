@@ -4,7 +4,7 @@ import { CLOUD_PHONE_MAX_MINUTES, cloudPhoneIdleMinutesOf, cloudPhoneIdleSeconds
 import { BRAND } from "../../shared/brand";
 import { isAccountAnsweredPin } from "../../shared/adeCloud/binding";
 import { registerAccountOwnedCache } from "./accountOwnedCaches";
-import { accountReadStamp, accountScope, isAccountReadCurrent, type AccountReadStamp } from "./accountScopedStorage";
+import { accountReadStamp, accountScope, isAccountReadCurrent, useAccountScope, type AccountReadStamp } from "./accountScopedStorage";
 
 /*
  * The account's ADE Cloud iPhone as this window last read it, shared by every
@@ -54,6 +54,7 @@ const EMPTY: CloudPhoneLive = { status: null, readAt: 0, inputAt: null };
  */
 registerAccountOwnedCache("cloud iPhone: the account's live phone", () => {
   recentPhoneByChat.clear();
+  resetBackgroundReadBackoff();
   emit(EMPTY);
 });
 
@@ -65,6 +66,9 @@ registerAccountOwnedCache("cloud iPhone: the account's live phone", () => {
 export function publishCloudPhoneStatus(status: CloudPhoneStatusView, readAt = Date.now(), stamp: AccountReadStamp | null = null) {
   if (stamp && !isAccountReadCurrent(stamp)) return;
   if (readAt < live.readAt) return;
+  consecutiveFailures = 0;
+  nextAllowedAttemptAt = 0;
+  lastAttemptAt = Math.max(lastAttemptAt, readAt);
   const samePhone = live.status?.phone?.id != null && live.status.phone.id === status.phone?.id;
   // Only the brain that drives the phone knows its last call; a read through
   // another (the top bar's tab machine) answers null and never erases it.
@@ -349,47 +353,107 @@ const UP_READ_MS = 30_000;
 const DOWN_READ_MS = 2 * 60_000;
 const NO_ACCESS_READ_MS = 10 * 60_000;
 const FOCUS_READ_MIN_MS = 15_000;
+const FAIL_BACKOFF_INITIAL_MS = 30_000;
+const FAIL_BACKOFF_MAX_MS = 10 * 60_000;
+
+// Module-level attempt/backoff tracking so offline or timed-out failures do not
+// re-fire on every window focus or project tab switch (`pinKey` change).
+let lastAttemptAt = 0;
+let consecutiveFailures = 0;
+let nextAllowedAttemptAt = 0;
+let activeBackgroundReadNow: (() => void) | null = null;
+
+function resetBackgroundReadBackoff(): void {
+  lastAttemptAt = 0;
+  consecutiveFailures = 0;
+  nextAllowedAttemptAt = 0;
+}
+
+function recordBackgroundReadFailure(now: number): void {
+  consecutiveFailures += 1;
+  const delayMs = Math.min(
+    FAIL_BACKOFF_MAX_MS,
+    FAIL_BACKOFF_INITIAL_MS * 2 ** Math.min(consecutiveFailures - 1, 6),
+  );
+  nextAllowedAttemptAt = now + delayMs;
+}
 
 export function useCloudPhoneBackgroundReads(pin: OpenProjectBinding | null, enabled: boolean) {
   const value = useCloudPhoneLive();
+  const scope = useAccountScope();
   const up = cloudPhoneIsUp(value);
   const access = value.status?.access ?? null;
   const pinKey = pin?.key ?? null;
   useEffect(() => {
     const api = typeof window === "undefined" ? undefined : window.ade?.cloudPhone;
-    if (!enabled || typeof api?.status !== "function") return undefined;
+    if (!enabled || scope === null || typeof api?.status !== "function") return undefined;
     let cancelled = false;
     let inFlight = false;
+    const canAttempt = (minGapMs: number): boolean => {
+      const now = Date.now();
+      if (now < nextAllowedAttemptAt) return false;
+      const lastFresh = Math.max(read().readAt, lastAttemptAt);
+      return now - lastFresh >= minGapMs;
+    };
     const readNow = () => {
-      if (inFlight || document.visibilityState !== "visible") return;
+      if (inFlight || document.visibilityState !== "visible" || accountScope() === null) return;
+      const now = Date.now();
+      if (now < nextAllowedAttemptAt) return;
       inFlight = true;
-      const startedAt = Date.now();
+      lastAttemptAt = now;
       const stamp = accountReadStamp();
       api.status(pin).then(
-        (status) => { if (!cancelled) publishCloudPhoneStatus(status, startedAt, stamp); },
+        (status) => {
+          // The phone is account-wide, not per-project: if the user switched
+          // project tabs (`cancelled`) while this read was in flight, still
+          // publish the fresh status as long as the account stamp is current.
+          if (isAccountReadCurrent(stamp) && accountScope() !== null) {
+            publishCloudPhoneStatus(status, now, stamp);
+          }
+        },
         () => {
-          // An older brain or offline: the icon keeps what it had. Signed out:
-          // the phone is no longer this window's to show.
-          if (accountScope() === null) emit(EMPTY);
+          // Ignore stale rejections from a superseded account or older than a
+          // newer successful read; do not clobber live state or backoff.
+          if (!isAccountReadCurrent(stamp)) return;
+          if (accountScope() === null) {
+            emit(EMPTY);
+            return;
+          }
+          if (now < read().readAt) return;
+          if (cancelled) {
+            // A tab switched while an initial read failed before any status
+            // arrived: clear only this attempt's timestamp and let the active
+            // tab retry once without waiting a full cadence.
+            if (read().readAt === 0 && lastAttemptAt === now) {
+              lastAttemptAt = 0;
+              activeBackgroundReadNow?.();
+            }
+            return;
+          }
+          // An older brain or offline: keep what was shown and back off
+          // exponentially so focus and tab switches do not hammer the brain.
+          recordBackgroundReadFailure(Date.now());
         },
       ).finally(() => { inFlight = false; });
     };
+    activeBackgroundReadNow = readNow;
     const cadence = up ? UP_READ_MS : access === "on" ? DOWN_READ_MS : NO_ACCESS_READ_MS;
-    // A read newer than the cadence (a pane's) stands in for this one.
-    if (Date.now() - read().readAt >= Math.min(cadence, FOCUS_READ_MIN_MS)) readNow();
+    // A read or attempt newer than the cadence (a pane's or a recent failed attempt) stands in for this one.
+    if (canAttempt(Math.min(cadence, FOCUS_READ_MIN_MS))) readNow();
     const timer = window.setInterval(() => {
-      if (Date.now() - read().readAt >= cadence - 1_000) readNow();
+      if (canAttempt(cadence - 1_000)) readNow();
     }, cadence);
     const onFocus = () => {
-      if (Date.now() - read().readAt >= (access === "on" || up ? FOCUS_READ_MIN_MS : NO_ACCESS_READ_MS)) readNow();
+      if (canAttempt(access === "on" || up ? FOCUS_READ_MIN_MS : NO_ACCESS_READ_MS)) readNow();
     };
     window.addEventListener("focus", onFocus);
     return () => {
       cancelled = true;
+      if (activeBackgroundReadNow === readNow) activeBackgroundReadNow = null;
       window.clearInterval(timer);
       window.removeEventListener("focus", onFocus);
     };
     // The pin object can be rebuilt with the same key.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [enabled, pinKey, up, access]);
+  }, [enabled, scope, pinKey, up, access]);
 }
