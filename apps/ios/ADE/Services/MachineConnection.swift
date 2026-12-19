@@ -584,10 +584,12 @@ final class MachineConnection {
           text = ""
         }
         // `receiveLoop` only runs after `hello_ok` has already completed in
-        // `dialFleetConnection`. Drop stray relay control frames right here
-        // off `@MainActor`.
+        // `dialFleetConnection`. Record inbound activity before dropping stray
+        // relay control frames so heartbeat silence checks see the live link.
         if binaryFrame == nil,
            syncRelayTransportControl(fromText: text) != nil {
+          let keepGoing = await self?.noteInboundActivity(task: task, generation: loopGeneration) ?? false
+          if !keepGoing { return }
           continue
         }
         do {
@@ -597,6 +599,9 @@ final class MachineConnection {
             decoder: decoder,
             chunkAssembler: &localChunkAssembler
           ) else {
+            // Partial `envelope_chunk` buffered: still live traffic on the wire.
+            let keepGoing = await self?.noteInboundActivity(task: task, generation: loopGeneration) ?? false
+            if !keepGoing { return }
             continue
           }
           let keepGoing = await self?.deliverPreprocessedFrame(
@@ -648,6 +653,15 @@ final class MachineConnection {
     machineConnectionLog.error(
       "fleet frame failed machine=\(self.machineKey, privacy: .public) error=\(String(describing: error), privacy: .public)"
     )
+  }
+
+  private func noteInboundActivity(
+    task: URLSessionWebSocketTask,
+    generation loopGeneration: UInt64
+  ) -> Bool {
+    guard socket === task, generation == loopGeneration else { return false }
+    lastInboundUptime = ProcessInfo.processInfo.systemUptime
+    return true
   }
 
   private func deliverPreprocessedFrame(

@@ -511,73 +511,98 @@ extension WorkRootListScreen {
       return Array(prioritized.prefix(6))
     }()
 
-    // Deduplicate lane ids and skip lanes whose `listChatSessions` RPC is
-    // already in flight so overlapping ticks never double-fetch a lane.
-    var laneIdsToFetch: [String] = []
-    laneIdsToFetch.reserveCapacity(lanesToRefresh.count)
-    var seen = Set<String>()
-    for lane in lanesToRefresh {
-      guard seen.insert(lane.id).inserted,
-            !bookkeeping.inFlightSummaryLaneIds.contains(lane.id)
-      else { continue }
-      laneIdsToFetch.append(lane.id)
-    }
-    guard !laneIdsToFetch.isEmpty else { return }
-
-    // Supersede any overlapping prior sweep so stale results never overwrite
-    // newer state or keep queuing work behind a fresher tick.
-    bookkeeping.chatSummaryRefreshTask?.cancel()
-    bookkeeping.chatSummaryRefreshGeneration += 1
-    let generation = bookkeeping.chatSummaryRefreshGeneration
-    let service = syncService
     let bk = bookkeeping
+    if bk.chatSummaryRefreshProjectId != projectId {
+      bk.chatSummaryRefreshTask?.cancel()
+      bk.chatSummaryRefreshTask = nil
+      bk.chatSummaryRefreshGeneration += 1
+      bk.chatSummaryRefreshProjectId = projectId
+      bk.inFlightSummaryLaneIds.removeAll()
+      bk.queuedSummaryLaneIds.removeAll()
+      bk.queuedSummaryLaneIdSet.removeAll()
+    }
 
-    let task = Task { @MainActor in
-      let updated = await workFetchLaneChatSummariesBounded(
-        laneIds: laneIdsToFetch,
-        maxConcurrent: workChatSummaryRefreshMaxConcurrency
-      ) { laneId in
-        let acquired = await MainActor.run { bk.inFlightSummaryLaneIds.insert(laneId).inserted }
-        guard acquired else { return [] }
-        defer {
-          Task { @MainActor in bk.inFlightSummaryLaneIds.remove(laneId) }
-        }
-        do {
-          let summaries = try await service.listChatSessions(laneId: laneId)
-          return summaries.map { ($0.sessionId, $0) }
-        } catch {
-          return []
-        }
-      }
-      guard !Task.isCancelled,
-            generation == bk.chatSummaryRefreshGeneration,
-            projectId == service.activeProjectId,
-            loadedProjectionProjectId == projectId
-      else { return }
-
-      // Keep the currently-open session(s) in the relevant set even when this
-      // partial refresh (prefix(6) lanes, or a lane whose listChatSessions threw)
-      // didn't return them. `subscribedChatSessionIds` reflects the open
-      // WorkSessionDestinationView(s); without this the open chat's summary is
-      // filtered out of `nextSummaries`, which reseeds a nil `initialChatSummary`
-      // on the next navigation rebuild and blanks the composer controls.
-      let relevantSessionIds = Set((sessions + Array(optimisticSessions.values)).map(\.id))
-        .union(updated.keys)
-        .union(service.subscribedChatSessionIds)
-      var nextSummaries = chatSummaries.filter { relevantSessionIds.contains($0.key) }
-      for (sessionId, summary) in updated {
-        nextSummaries[sessionId] = summary
-      }
-      if chatSummaries != nextSummaries {
-        chatSummaries = nextSummaries
-      }
-      service.cacheChatSummaries(nextSummaries)
-      if bk.chatSummaryRefreshGeneration == generation {
-        bk.chatSummaryRefreshTask = nil
+    // Deduplicate and enqueue requested lanes onto the project's single bounded
+    // drain loop. Overlapping ticks for the same project never cancel in-flight
+    // RPCs (which would drop their summaries) and never issue duplicate
+    // concurrent RPCs for the same lane; any lane re-requested while in flight
+    // runs once in the immediately following batch.
+    for lane in lanesToRefresh {
+      if bk.queuedSummaryLaneIdSet.insert(lane.id).inserted {
+        bk.queuedSummaryLaneIds.append(lane.id)
       }
     }
-    bookkeeping.chatSummaryRefreshTask = task
-    await task.value
+    guard !bk.queuedSummaryLaneIds.isEmpty || bk.chatSummaryRefreshTask != nil else { return }
+
+    if bk.chatSummaryRefreshTask == nil {
+      let generation = bk.chatSummaryRefreshGeneration
+      let service = syncService
+      bk.chatSummaryRefreshTask = Task { @MainActor in
+        defer {
+          if bk.chatSummaryRefreshGeneration == generation {
+            bk.chatSummaryRefreshTask = nil
+          }
+        }
+        while !Task.isCancelled,
+              bk.chatSummaryRefreshGeneration == generation,
+              !bk.queuedSummaryLaneIds.isEmpty {
+          let batch = bk.queuedSummaryLaneIds
+          bk.queuedSummaryLaneIds.removeAll(keepingCapacity: true)
+          bk.queuedSummaryLaneIdSet.removeAll(keepingCapacity: true)
+
+          let updated = await workFetchLaneChatSummariesBounded(
+            laneIds: batch,
+            maxConcurrent: workChatSummaryRefreshMaxConcurrency
+          ) { laneId in
+            let acquired = await MainActor.run { () -> Bool in
+              guard bk.chatSummaryRefreshGeneration == generation else { return false }
+              return bk.inFlightSummaryLaneIds.insert(laneId).inserted
+            }
+            guard acquired else { return [] }
+            let pairs: [(String, AgentChatSessionSummary)]
+            do {
+              let summaries = try await service.listChatSessions(laneId: laneId)
+              pairs = summaries.map { ($0.sessionId, $0) }
+            } catch {
+              pairs = []
+            }
+            await MainActor.run {
+              if bk.chatSummaryRefreshGeneration == generation {
+                bk.inFlightSummaryLaneIds.remove(laneId)
+              }
+            }
+            return pairs
+          }
+
+          guard !Task.isCancelled,
+                bk.chatSummaryRefreshGeneration == generation,
+                projectId == service.activeProjectId,
+                loadedProjectionProjectId == projectId
+          else { return }
+
+          // Keep the currently-open session(s) in the relevant set even when this
+          // partial refresh (prefix(6) lanes, or a lane whose listChatSessions threw)
+          // didn't return them. `subscribedChatSessionIds` reflects the open
+          // WorkSessionDestinationView(s); without this the open chat's summary is
+          // filtered out of `nextSummaries`, which reseeds a nil `initialChatSummary`
+          // on the next navigation rebuild and blanks the composer controls.
+          let relevantSessionIds = Set((sessions + Array(optimisticSessions.values)).map(\.id))
+            .union(updated.keys)
+            .union(service.subscribedChatSessionIds)
+          var nextSummaries = chatSummaries.filter { relevantSessionIds.contains($0.key) }
+          for (sessionId, summary) in updated {
+            nextSummaries[sessionId] = summary
+          }
+          if chatSummaries != nextSummaries {
+            chatSummaries = nextSummaries
+          }
+          service.cacheChatSummaries(nextSummaries)
+        }
+      }
+    }
+    if let task = bk.chatSummaryRefreshTask {
+      await task.value
+    }
   }
 
   func toggleArchive(_ session: TerminalSessionSummary) {

@@ -305,7 +305,7 @@ final class SyncEnvelopeChunkAssemblerTests: XCTestCase {
 
     // 1. Plain JSON changeset_batch missing batchId (older brain falls back to envelope requestId) + serverDbSiteId.
     let changesetJSON = """
-      {"version":1,"type":"changeset_batch","requestId":"req-legacy-batch","payload":{"reason":"live","fromDbVersion":41,"toDbVersion":42,"serverDbSiteId":"site-abc","changes":[{"table":"lanes","pk":"010903616263","cid":"name","val":"Main","colVersion":1,"dbVersion":42,"siteId":"b00e9b92c864a27958669c1595fcb2c3","cl":1,"seq":0}]}}
+      {"version":1,"type":"changeset_batch","requestId":"req-legacy-batch","payload":{"reason":"live","fromDbVersion":41,"toDbVersion":42,"serverDbSiteId":"site-abc","changes":[{"table":"lanes","pk":"010903616263","cid":"name","val":"Main","col_version":1,"db_version":42,"site_id":"b00e9b92c864a27958669c1595fcb2c3","cl":1,"seq":0}]}}
       """
     let hotChangeset = try syncPreprocessIncomingHot(changesetJSON, decoder: decoder)
     let legacyChangeset = try syncPreprocessIncoming(changesetJSON)

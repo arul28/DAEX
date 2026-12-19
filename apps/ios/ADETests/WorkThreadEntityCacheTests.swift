@@ -507,9 +507,13 @@ final class WorkThreadEntityCacheTests: XCTestCase {
     XCTAssertEqual(resume?.sinceSequence, 3)
 
     // Attach flushes once synchronously and produces exact parity with full from-scratch fold.
-    let attachedFrame = await engine.setAttached(true)
+    let attachedFrame = await engine.setAttached(true, generation: 2)
     XCTAssertNotNil(attachedFrame)
     XCTAssertEqual(frameCounter.value, 1)
+    // Out-of-order stale detach (lower generation) must NOT freeze an attached engine.
+    await engine.setAttached(false, generation: 1)
+    let stillAttached = await engine.isAttached
+    XCTAssertTrue(stillAttached, "stale detach generation must be ignored")
     if let frame = attachedFrame {
       let full = buildWorkChatTimelineSnapshot(
         transcript: frame.transcript,

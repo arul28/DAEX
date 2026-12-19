@@ -312,7 +312,7 @@ struct RemoteRosterTimestamp: Equatable, Sendable {
             let month = twoDigits(5),
             p[7] == 45, // '-'
             let day = twoDigits(8),
-            p[10] == 84 || p[10] == 116, // 'T' or 't'
+            p[10] == 84, // 'T' (lowercase 't' falls back to ISO8601DateFormatter for OS parity)
             let hour = twoDigits(11),
             p[13] == 58, // ':'
             let minute = twoDigits(14),
@@ -368,7 +368,7 @@ struct RemoteRosterTimestamp: Equatable, Sendable {
       guard pos < count else { return nil }
       let tzByte = p[pos]
       let tzOffsetSeconds: Int
-      if tzByte == 90 || tzByte == 122 { // 'Z' or 'z'
+      if tzByte == 90 { // 'Z' (lowercase 'z' falls back to ISO8601DateFormatter for OS parity)
         guard pos + 1 == count else { return nil }
         tzOffsetSeconds = 0
       } else if tzByte == 43 || tzByte == 45 { // '+' or '-'

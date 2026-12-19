@@ -3428,7 +3428,8 @@ final class DatabaseService {
   }
 
   private func ensurePerformanceIndexes() throws {
-    if hasTable(named: "terminal_sessions") {
+    if hasTable(named: "terminal_sessions"),
+       tableHasColumn(tableName: "terminal_sessions", columnName: "archived_at") {
       try run("create index if not exists idx_terminal_sessions_lane_archived_started on terminal_sessions(lane_id, archived_at, started_at desc)")
     }
   }

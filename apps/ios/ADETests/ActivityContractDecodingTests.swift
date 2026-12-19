@@ -320,6 +320,10 @@ final class ActivityContractDecodingTests: XCTestCase {
             ""
         ]
 
+        // Lowercase 't'/'z' must fall back to ISO8601DateFormatter rather than fast-pathing.
+        XCTAssertNil(RemoteRosterTimestamp.fastParseASCII("2026-03-15t09:10:11.321Z"))
+        XCTAssertNil(RemoteRosterTimestamp.fastParseASCII("2026-03-15T09:10:11.321z"))
+
         for raw in samples {
             let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
             let expected = fractionalFormatter.date(from: trimmed) ?? wholeFormatter.date(from: trimmed)

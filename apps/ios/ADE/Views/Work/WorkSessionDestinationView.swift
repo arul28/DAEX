@@ -384,12 +384,13 @@ struct WorkSessionDestinationSyncInputs: Equatable {
     let sessionCloudMachineKey: String? = personalChat
       ? (personalChatMachineKey ?? remoteChatMachineKey)
       : (chatContext?.machineKey ?? remoteChatMachineKey ?? focusedMachineKey)
-    let isCloudFleetKey = !personalChat && (sessionCloudMachineKey.map { syncService.isCloudFleetKey($0) } ?? false)
+    let isCloudFleetKey = sessionCloudMachineKey.map { syncService.isCloudFleetKey($0) } ?? false
+    let isProjectCloudFleetKey = !personalChat && isCloudFleetKey
     let remoteConnection = syncService.remoteChatConnection(for: sessionId)
     let cachedSummary = syncService.chatSummaryCache[sessionId]
     let needsRemoteRosterLookup = isRemoteMachineChat
       || routedRemoteMachineKey != nil
-      || isCloudFleetKey
+      || isProjectCloudFleetKey
       || (cachedSummary == nil && initialChatSummary == nil)
     let remoteRosterChat = needsRemoteRosterLookup
       ? syncService.remoteMachineRosterChat(sessionId: sessionId)
@@ -510,6 +511,7 @@ struct WorkSessionDestinationSyncInputs: Equatable {
     if syncService.supportsChatRemoteAction("chat.reactToMessage", sessionId: sessionId) { caps |= 1 << 40 }
     if syncService.supportsAppControlStream { caps |= 1 << 41 }
     if !trimmedLaneId.isEmpty && syncService.supportsMacDesktopStream(laneId: trimmedLaneId) { caps |= 1 << 42 }
+    if syncService.supportsPrChatWatch { caps |= 1 << 43 }
 
     return WorkSessionDestinationSyncInputs(
       focusedMachineKey: focusedMachineKey,
@@ -536,10 +538,10 @@ struct WorkSessionDestinationSyncInputs: Equatable {
       savedCloudCopyAccountKey: threadKey.flatMap { syncService.savedCloudChatAccountKey(forThreadKey: $0) },
       cloudServerLastReadFailed: isCloudFleetKey && syncService.cloudServerLastReadFailed,
       cloudServerInstance: isCloudFleetKey ? syncService.cloudServerInstance(fleetKey: sessionCloudMachineKey) : nil,
-      cloudReplacementInstance: isCloudFleetKey ? syncService.cloudLaneReplacementInstance(fleetKey: sessionCloudMachineKey) : nil,
-      cloudWakeFailure: isCloudFleetKey ? syncService.cloudWakeFailure(fleetKey: sessionCloudMachineKey) : nil,
-      cloudMachineIsWaking: isCloudFleetKey && (sessionCloudMachineKey.map { syncService.wakingCloudMachineKeys.contains($0) } ?? false),
-      cloudFleetMachineIsLive: isCloudFleetKey && (sessionCloudMachineKey.map { syncService.machineFleet?.isLive($0) == true } ?? false),
+      cloudReplacementInstance: isProjectCloudFleetKey ? syncService.cloudLaneReplacementInstance(fleetKey: sessionCloudMachineKey) : nil,
+      cloudWakeFailure: isProjectCloudFleetKey ? syncService.cloudWakeFailure(fleetKey: sessionCloudMachineKey) : nil,
+      cloudMachineIsWaking: isProjectCloudFleetKey && (sessionCloudMachineKey.map { syncService.wakingCloudMachineKeys.contains($0) } ?? false),
+      cloudFleetMachineIsLive: isProjectCloudFleetKey && (sessionCloudMachineKey.map { syncService.machineFleet?.isLive($0) == true } ?? false),
       cloudMovedMachineKey: syncService.cloudMovedChatContext(sessionId: sessionId, from: chatContext)?.machineKey,
       cloudDeletedMachineKey: syncService.cloudDeletedChatContext(
         sessionId: sessionId,
@@ -5808,6 +5810,7 @@ private struct WorkSessionDestinationCloudAndStateModifier: ViewModifier {
   let onFollowMovedCloudChat: () -> Void
   let onSavedCloudCopyReachable: (String?) -> Void
   let onLiveAndReachable: (Bool) -> Void
+  @State private var lastAccountMachineKeys: [String]? = nil
 
   func body(content: Content) -> some View {
     content
@@ -5830,8 +5833,15 @@ private struct WorkSessionDestinationCloudAndStateModifier: ViewModifier {
       .onChange(of: sending) { _, _ in
         onFollowMovedCloudChat()
       }
-      .onReceive(AccountService.shared.$machines.map { $0.map(\.machineKey) }.removeDuplicates().dropFirst()) { _ in
-        onFollowMovedCloudChat()
+      .onReceive(AccountService.shared.$machines) { machines in
+        let keys = machines.map(\.machineKey)
+        if let previous = lastAccountMachineKeys {
+          guard previous != keys else { return }
+          lastAccountMachineKeys = keys
+          onFollowMovedCloudChat()
+        } else {
+          lastAccountMachineKeys = keys
+        }
       }
       .onChange(of: savedCloudCopyAccountKey) { _, accountKey in
         onSavedCloudCopyReachable(accountKey)
@@ -5871,8 +5881,8 @@ private struct WorkSessionDestinationLifecycleModifier: ViewModifier {
   let onThreadFrameApplied: () -> Void
   let onSyncThreadOverlays: () -> Void
   let onTurnStatusChanged: (String, String) -> Void
-  let onWorkProjectionTick: () -> Void
-  let onProofProjectionTick: () -> Void
+  let onWorkProjectionTick: @MainActor () -> Void
+  let onProofProjectionTick: @MainActor () -> Void
   let onLaneIdChanged: (String) -> Void
   let onSyncLanePresence: () async -> Void
   let onSyncSponsoredHeldPhone: () async -> Void
@@ -5891,6 +5901,11 @@ private struct WorkSessionDestinationLifecycleModifier: ViewModifier {
   let onLiveModelChangeHeard: () -> Void
   let onAdoptRemoteRosterRow: () async -> Void
   let onDisappear: () -> Void
+  @State private var lastWorkProjectionRevision: Int? = nil
+  @State private var workProjectionDebounceTask: Task<Void, Never>? = nil
+  @State private var lastProofProjectionRevision: Int? = nil
+  @State private var proofProjectionDebounceTask: Task<Void, Never>? = nil
+  @State private var lastLaneGithubPrItems: [GitHubPrListItem]? = nil
 
   func body(content: Content) -> some View {
     content
@@ -5900,24 +5915,39 @@ private struct WorkSessionDestinationLifecycleModifier: ViewModifier {
       .onChange(of: threadFrameRevision) { _, _ in onThreadFrameApplied() }
       .onChange(of: threadOverlayInputs) { _, _ in onSyncThreadOverlays() }
       .onChange(of: effectiveTranscriptStatus) { old, new in onTurnStatusChanged(old, new) }
-      // Observe CRDT / proof projections via debounced Combine streams instead
-      // of putting revision counters in `WorkSessionDestinationSyncInputs`, so
-      // unrelated sessions' writes never re-evaluate the open chat's body.
-      .onReceive(
-        syncService.$workProjectionRevision
-          .removeDuplicates()
-          .dropFirst()
-          .debounce(for: .milliseconds(320), scheduler: RunLoop.main)
-      ) { _ in
-        onWorkProjectionTick()
+      // Observe value-stable `Published.Publisher` instances directly and
+      // debounce via `@State` Tasks instead of constructing Combine operator
+      // chains inline inside `body` (which would re-subscribe and drop ticks
+      // whenever streaming updates re-evaluate this modifier).
+      .onReceive(syncService.$workProjectionRevision) { revision in
+        if let previous = lastWorkProjectionRevision {
+          guard previous != revision else { return }
+          lastWorkProjectionRevision = revision
+          workProjectionDebounceTask?.cancel()
+          let tick = onWorkProjectionTick
+          workProjectionDebounceTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 320_000_000)
+            guard !Task.isCancelled else { return }
+            tick()
+          }
+        } else {
+          lastWorkProjectionRevision = revision
+        }
       }
-      .onReceive(
-        syncService.$proofArtifactsProjectionRevision
-          .removeDuplicates()
-          .dropFirst()
-          .debounce(for: .milliseconds(320), scheduler: RunLoop.main)
-      ) { _ in
-        onProofProjectionTick()
+      .onReceive(syncService.$proofArtifactsProjectionRevision) { revision in
+        if let previous = lastProofProjectionRevision {
+          guard previous != revision else { return }
+          lastProofProjectionRevision = revision
+          proofProjectionDebounceTask?.cancel()
+          let tick = onProofProjectionTick
+          proofProjectionDebounceTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 320_000_000)
+            guard !Task.isCancelled else { return }
+            tick()
+          }
+        } else {
+          lastProofProjectionRevision = revision
+        }
       }
       .onChange(of: activeLaneId) { _, newLaneId in
         onLaneIdChanged(newLaneId)
@@ -5926,8 +5956,14 @@ private struct WorkSessionDestinationLifecycleModifier: ViewModifier {
       .laneShareStatusRefresh(laneId: chatLaneShareLaneId, sync: syncService)
       .task(id: sponsoredHeldPhoneTaskKey) { await onSyncSponsoredHeldPhone() }
       .task(id: headerMenuPrLookupKey) { await onHeaderMenuPrLookup() }
-      .onReceive(syncService.$laneGithubPrItems.removeDuplicates().dropFirst()) { newItems in
-        onLaneGithubPrItemsChanged(newItems)
+      .onReceive(syncService.$laneGithubPrItems) { newItems in
+        if let previous = lastLaneGithubPrItems {
+          guard previous != newItems else { return }
+          lastLaneGithubPrItems = newItems
+          onLaneGithubPrItemsChanged(newItems)
+        } else {
+          lastLaneGithubPrItems = newItems
+        }
       }
       .task(id: pollingKey) { await onPollIfNeeded() }
       .task(id: sessionId) { await onRunEmptyThreadProbe() }
@@ -5940,11 +5976,18 @@ private struct WorkSessionDestinationLifecycleModifier: ViewModifier {
       .onChange(of: hydratedLaneSubagentSessions) { _, _ in onChildRosterChanged() }
       .task(id: settledHydrationKey) { await onSettledSubagentsTask() }
       .onReceive(remoteRosterTitlePublisher) { title in onRemoteRosterTitle(title) }
-      .onReceive(syncService.chatLiveModelChangeHeard.filter { [sessionId] in $0 == sessionId }) { _ in
+      .onReceive(syncService.chatLiveModelChangeHeard) { changedSessionId in
+        guard changedSessionId == sessionId else { return }
         onLiveModelChangeHeard()
       }
       .task(id: remoteRosterRowWait) { await onAdoptRemoteRosterRow() }
-      .onDisappear { onDisappear() }
+      .onDisappear {
+        workProjectionDebounceTask?.cancel()
+        workProjectionDebounceTask = nil
+        proofProjectionDebounceTask?.cancel()
+        proofProjectionDebounceTask = nil
+        onDisappear()
+      }
   }
 }
 

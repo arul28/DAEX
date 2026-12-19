@@ -363,16 +363,14 @@ enum WorkSeenStore {
     let timestamp = date.timeIntervalSince1970
 
     if defaults === UserDefaults.standard {
-      var updatedDates: [String: Date]
       cacheLock.lock()
+      defer { cacheLock.unlock() }
+      var updatedDates: [String: Date]
       if let cached = standardCache {
         updatedDates = cached
       } else {
-        cacheLock.unlock()
         let raw = (defaults.dictionary(forKey: key) as? [String: Double]) ?? [:]
-        let loaded = raw.mapValues { Date(timeIntervalSince1970: $0) }
-        cacheLock.lock()
-        updatedDates = standardCache ?? loaded
+        updatedDates = raw.mapValues { Date(timeIntervalSince1970: $0) }
       }
       for id in validIds {
         updatedDates[id] = date
@@ -386,7 +384,6 @@ enum WorkSeenStore {
         )
       }
       standardCache = updatedDates
-      cacheLock.unlock()
       let raw = updatedDates.mapValues { $0.timeIntervalSince1970 }
       defaults.set(raw, forKey: key)
       return
@@ -407,8 +404,10 @@ enum WorkSeenStore {
   static func clear(_ defaults: UserDefaults = .standard) {
     if defaults === UserDefaults.standard {
       cacheLock.lock()
+      defer { cacheLock.unlock() }
       standardCache = [:]
-      cacheLock.unlock()
+      defaults.removeObject(forKey: key)
+      return
     }
     defaults.removeObject(forKey: key)
   }

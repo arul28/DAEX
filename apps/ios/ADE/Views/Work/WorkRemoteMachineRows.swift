@@ -149,7 +149,7 @@ func workRemoteMachineRepos(
   var repos: [WorkRemoteMachineRepo] = []
   for machine in machines {
     let copies = account?.onMachine(machine.machineKey) ?? (ids: [], main: nil)
-    let needsSavedProjectsCompare = machine.isCloud && (machine.rosterRevision == 0 || machine.state != .live)
+    let needsSavedProjectsCompare = machine.rosterRevision == 0 || (machine.isCloud && machine.state != .live)
     let memoKey = WorkRemoteRepoMemoKey(
       machineKey: machine.machineKey,
       machineName: machine.name,

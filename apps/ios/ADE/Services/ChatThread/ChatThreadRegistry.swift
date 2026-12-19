@@ -28,6 +28,9 @@ final class ChatThreadRegistry {
   private var touchedAt: [ChatThreadKey: UInt64] = [:]
   private var touchClock: UInt64 = 0
   private var attachCounts: [ChatThreadKey: Int] = [:]
+  /// Monotonic per-key attach/detach transition counter so an out-of-order
+  /// lower-priority `detach` task can never overwrite a newer `attach`.
+  private var attachGenerationByKey: [ChatThreadKey: UInt64] = [:]
   private var liveTurnKeys: Set<ChatThreadKey> = []
   private var resumePoints: [ChatThreadKey: ChatThreadResumePoint] = [:]
   private var liveBatches: [ChatThreadKey: [ChatThreadLiveEvent]] = [:]
@@ -120,13 +123,19 @@ final class ChatThreadRegistry {
   func attach(_ key: ChatThreadKey) -> ChatThreadModel {
     let previousCount = attachCounts[key] ?? 0
     attachCounts[key] = previousCount + 1
-    let attachedModel = model(for: key)
+    var transitionGeneration: UInt64?
     if previousCount == 0 {
+      let nextGeneration = (attachGenerationByKey[key] ?? 0) &+ 1
+      attachGenerationByKey[key] = nextGeneration
+      transitionGeneration = nextGeneration
+    }
+    let attachedModel = model(for: key)
+    if let generation = transitionGeneration {
       if catchUps[key] == nil {
         flushLiveBatch(for: key)
       }
       Task(priority: .userInitiated) { [engine = attachedModel.engine] in
-        await engine.setAttached(true)
+        await engine.setAttached(true, generation: generation)
       }
     }
     return attachedModel
@@ -136,9 +145,11 @@ final class ChatThreadRegistry {
     guard let count = attachCounts[key] else { return }
     if count <= 1 {
       attachCounts.removeValue(forKey: key)
+      let nextGeneration = (attachGenerationByKey[key] ?? 0) &+ 1
+      attachGenerationByKey[key] = nextGeneration
       if let engine = models[key]?.engine {
         Task(priority: .utility) {
-          await engine.setAttached(false)
+          await engine.setAttached(false, generation: nextGeneration)
         }
       }
     } else {
@@ -437,7 +448,13 @@ final class ChatThreadRegistry {
 
   private func makeModel(key: ChatThreadKey) -> ChatThreadModel {
     let initiallyAttached = (attachCounts[key] ?? 0) > 0
-    let engine = ChatThreadEngine(key: key, store: store, initiallyAttached: initiallyAttached) { [weak self] signal in
+    let initialAttachGeneration = attachGenerationByKey[key] ?? 0
+    let engine = ChatThreadEngine(
+      key: key,
+      store: store,
+      initiallyAttached: initiallyAttached,
+      initialAttachGeneration: initialAttachGeneration
+    ) { [weak self] signal in
       Task { @MainActor in
         self?.handle(signal, key: key)
       }

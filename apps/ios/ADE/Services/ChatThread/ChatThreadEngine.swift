@@ -151,6 +151,7 @@ actor ChatThreadEngine {
   /// and syncs lightweight resume/live-turn metadata, while deferring timeline
   /// folding, presentation building, and markdown cache warming until `attach`.
   private(set) var isAttached: Bool
+  private var lastAttachGeneration: UInt64
   var pendingTranscript: TranscriptWork = .none
   var pendingTimeline: TimelineWork = .none
   var pendingUrgent = false
@@ -189,11 +190,13 @@ actor ChatThreadEngine {
     key: ChatThreadKey,
     store: ChatLogStore?,
     initiallyAttached: Bool = true,
+    initialAttachGeneration: UInt64 = 0,
     sink: (@Sendable (ChatThreadEngineSignal) -> Void)? = nil
   ) {
     self.key = key
     self.store = store
     self.isAttached = initiallyAttached
+    self.lastAttachGeneration = initialAttachGeneration
     self.sink = sink
     let (stream, continuation) = AsyncStream.makeStream(of: PersistOp.self)
     self.persistContinuation = continuation
@@ -260,8 +263,14 @@ actor ChatThreadEngine {
   /// Updates whether a visible chat view is attached to this engine.
   /// Transitioning `false -> true` flushes any deferred log/overlay work
   /// synchronously on the engine executor before first paint.
+  /// When `generation` is provided, stale transitions (`generation < lastAttachGeneration`)
+  /// are ignored so an out-of-order lower-priority `detach` can never freeze an open chat.
   @discardableResult
-  func setAttached(_ attached: Bool) -> ChatThreadFrame? {
+  func setAttached(_ attached: Bool, generation: UInt64? = nil) -> ChatThreadFrame? {
+    if let generation {
+      guard generation >= lastAttachGeneration else { return lastFrame }
+      lastAttachGeneration = generation
+    }
     let wasAttached = isAttached
     isAttached = attached
     if attached && !wasAttached {
