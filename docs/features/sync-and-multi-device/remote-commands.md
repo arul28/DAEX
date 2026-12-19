@@ -309,7 +309,12 @@ vault via `PUT /cloud/sign-ins/:id`). DAEX Cloud pins never reach `CommandCaller
   `work.stopRuntime`.
 - **The brain owns the CLI provider list**: a new provider needs
   `cliLaunch.ts` and the `parseCliProvider` allowlist together.
-- **`files.writeTextAtomic` runs no hooks.**
+- **`files.writeTextAtomic` runs no hooks.** Diff saves carry a lane ID,
+  text and the exact relative filename. For diff reads, patches and saves,
+  the web client sends `relPath` instead of `path` for names with outer
+  whitespace or a backslash. Older hosts require `path` and reject the
+  request before opening or writing a different file.
+  Never retry a rejected save with a normalized name.
 - **The phone can edit files** (`mobileReadOnly` gates nothing); external
   desktop file workspaces are never visible to mobile.
 - **Registered does not mean callable**: `requireService` throws on first call.

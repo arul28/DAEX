@@ -4,7 +4,7 @@ import type { SupportedFileAction } from "../sync";
 import type { AdapterInfra, AdeNamespace } from "./types";
 import { stableCacheKey } from "./infra/cacheKey";
 import { createCoalescingReadCache } from "./infra/coalescingReadCache";
-import { fileContentFromBlob, requestFileBlob } from "./infra/fileBlob";
+import { diffFileCommandArgs, fileContentFromBlob, requestFileBlob } from "./infra/fileBlob";
 import { FILE_DELETE_TIMEOUT_MS } from "../../../shared/removeTreeTimeouts";
 import { assertWebRuntimePinRoutable, type RuntimePinArg } from "./runtimePinGuard";
 
@@ -147,8 +147,7 @@ export function createFilesNamespace(infra: AdapterInfra): AdeNamespace<"files">
   const files: Record<string, unknown> = {
     writeTextAtomic: async (args: WriteTextAtomicArgs, pin?: RuntimePinArg) => {
       guardPin("writeTextAtomic", pin);
-      // Diff saves name a lane. The workspace write request needs a workspaceId.
-      await infra.commands.call("files.writeTextAtomic", args, { idempotent: false });
+      await infra.commands.call("files.writeTextAtomic", diffFileCommandArgs(args), { idempotent: false });
       const workspaceFile = { workspaceId: args.laneId, path: args.path };
       evictReadsForWrite(workspaceFile, [args.path]);
       events.emit("filesChanged", changeEvent(workspaceFile, "modified"));

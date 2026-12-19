@@ -637,11 +637,10 @@ async function readGitOriginAsync(projectRoot: string, logger?: Pick<Logger, "wa
 }
 
 /**
- * The origin git last named for each project folder. A git that failed or
- * timed out says nothing about the remote, so this stands until git answers
- * again.
+ * A transient Git failure can reuse the last answer for the same checkout
+ * configuration. After a remote edit that answer may name another repository.
  */
-const lastKnownOriginByRepo = new Map<string, string>();
+const lastKnownOriginByRepo = new Map<string, { url: string; configKey: string }>();
 const LAST_KNOWN_ORIGINS_MAX = 64;
 const originReadFailureWarned = new Set<string>();
 
@@ -667,7 +666,7 @@ function gitSaysNoOrigin(result: { exitCode: number; stderr: string; timedOut?: 
  *    rule mapping `upstream/` to `my-fork/` makes git use the fork).
  * 2. When git cannot answer (a timeout on a loaded machine, any failure other
  *    than "no such remote"): the GitHub URL the config file names, then the
- *    last origin git named for the project, then "unknown". A timeout never
+ *    last origin git named for this configuration, then "unknown". A timeout never
  *    turns into "no repository".
  */
 async function readGitOriginStateAsync(projectRoot: string, logger?: Pick<Logger, "warn">): Promise<GitOriginRead> {
@@ -691,9 +690,9 @@ async function readGitOriginStateAsync(projectRoot: string, logger?: Pick<Logger
   );
   if (result.exitCode === 0 || gitSaysNoOrigin(result)) {
     const remote = result.exitCode === 0 ? result.stdout.trim() : "";
-    if (remote) {
+    if (remote && configKey) {
       lastKnownOriginByRepo.delete(repoKey);
-      lastKnownOriginByRepo.set(repoKey, remote);
+      lastKnownOriginByRepo.set(repoKey, { url: remote, configKey });
       if (lastKnownOriginByRepo.size > LAST_KNOWN_ORIGINS_MAX) {
         lastKnownOriginByRepo.delete(lastKnownOriginByRepo.keys().next().value!);
       }
@@ -705,7 +704,14 @@ async function readGitOriginStateAsync(projectRoot: string, logger?: Pick<Logger
   }
   const configUrl = readOriginUrlFromGitConfig(projectRoot);
   const fromConfig = configUrl && githubRepoRefFromRemoteUrl(configUrl) ? configUrl : null;
-  const kept = fromConfig ?? lastKnownOriginByRepo.get(repoKey) ?? null;
+  const previous = lastKnownOriginByRepo.get(repoKey);
+  // Only reuse a resolved alias if the raw origin is still present. An
+  // include can change without either local stamp moving, and the checkout
+  // configuration itself can change while Git is timing out.
+  let kept = fromConfig;
+  if (!kept && configUrl && previous?.configKey === configKey && await repoConfigFileKey(projectRoot) === configKey) {
+    kept = previous.url;
+  }
   if (!originReadFailureWarned.has(repoKey)) {
     originReadFailureWarned.add(repoKey);
     // No path or URL: only what happened to git.

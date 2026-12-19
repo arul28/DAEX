@@ -1,10 +1,12 @@
 import type {
+  GetFileDiffArgs,
   GitSyncStatuses,
   GitSyncStatusesArgs,
   GitUpstreamSyncStatus,
 } from "../../../shared/types";
 import { normalizeSyncStatusLaneIds, settleLaneSyncStatuses } from "../../../shared/gitSyncStatuses";
 import type { AdapterInfra, AdeNamespace } from "./types";
+import { diffFileCommandArgs } from "./infra/fileBlob";
 import { assertWebRuntimePinRoutable, type RuntimePinArg as Pin } from "./runtimePinGuard";
 
 export type GitNamespaces = {
@@ -157,10 +159,10 @@ export function createGitNamespaces(infra: AdapterInfra): GitNamespaces {
     // Null from a host that predates branch diffs; the panels then open on Uncommitted.
     getBranchChanges: (args: unknown, pin?: Pin) =>
       guardedAs("diff.getBranchChanges", "git.getBranchChanges", args, pin, null),
-    getFile: (args: unknown, pin?: Pin) =>
-      guardedAs("diff.getFile", "git.getFile", args, pin, null),
-    getFilePatch: (args: unknown, pin?: Pin) =>
-      guardedAs("diff.getFilePatch", "git.getFilePatch", args, pin, null),
+    getFile: (args: GetFileDiffArgs, pin?: Pin) =>
+      guardedAs("diff.getFile", "git.getFile", diffFileCommandArgs(args), pin, null),
+    getFilePatch: (args: GetFileDiffArgs, pin?: Pin) =>
+      guardedAs("diff.getFilePatch", "git.getFilePatch", diffFileCommandArgs(args), pin, null),
   };
 
   const conflicts: Record<string, unknown> = {

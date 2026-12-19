@@ -3544,7 +3544,8 @@ function parseWriteTextAtomicArgs(value: Record<string, unknown>): WriteTextAtom
   }
   return {
     laneId: requireString(value.laneId, "files.writeTextAtomic requires laneId."),
-    path: requireDiffPath(value.path, "files.writeTextAtomic"),
+    // Web omits path for names that older command handlers would alter.
+    path: requireDiffPath(value.path ?? value.relPath, "files.writeTextAtomic"),
     text: value.text,
   };
 }
@@ -3713,7 +3714,7 @@ function parseGetDiffChangesArgs(value: Record<string, unknown>): GetDiffChanges
 function parseGetFileDiffArgs(value: Record<string, unknown>, action: "git.getFile" | "git.getFilePatch"): GetFileDiffArgs {
   return {
     laneId: requireString(value.laneId, `${action} requires laneId.`),
-    path: requireDiffPath(value.path, action),
+    path: requireDiffPath(value.path ?? value.relPath, action),
     mode: requireString(value.mode, `${action} requires mode.`) as GetFileDiffArgs["mode"],
     ...(asTrimmedString(value.compareRef) ? { compareRef: asTrimmedString(value.compareRef)! } : {}),
     ...(asTrimmedString(value.compareTo) ? { compareTo: value.compareTo as GetFileDiffArgs["compareTo"] } : {}),
