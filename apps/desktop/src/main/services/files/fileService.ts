@@ -732,24 +732,27 @@ export function createFileService({
 }) {
   const watcherService = createFileWatcherService();
   const indexService = createFileSearchIndexService();
-  const ignoreCache = new Map<string, boolean>();
-  const ignoredPrefixCache = new Set<string>();
+  // Drop a root's entire map on a rule change. A check-ignore already in
+  // flight can finish into its old map without repopulating the new one.
+  const ignoreCaches = new Map<string, Map<string, boolean>>();
   const emptyGitStatusSnapshot = buildGitStatusSnapshot(new Map());
   const gitStatusCache = new Map<string, GitStatusCacheEntry>();
   const pagedDirectoryEntriesCache = new Map<string, VisibleChildEntriesCacheEntry>();
 
-  const clearIgnoreCacheForRoot = (rootPath: string): void => {
-    const prefix = `${rootPath}::`;
-    for (const key of ignoreCache.keys()) {
-      if (key.startsWith(prefix)) {
-        ignoreCache.delete(key);
-      }
+  const ignoreCacheForRoot = (rootPath: string): Map<string, boolean> => {
+    let cache = ignoreCaches.get(rootPath);
+    if (!cache) {
+      cache = new Map();
+      ignoreCaches.set(rootPath, cache);
     }
-    for (const key of ignoredPrefixCache) {
-      if (key.startsWith(prefix)) {
-        ignoredPrefixCache.delete(key);
-      }
+    return cache;
+  };
+
+  const hasIgnoredPrefix = (cache: Map<string, boolean>, relPath: string): boolean => {
+    for (let end = relPath.length; end > 0; end = relPath.lastIndexOf("/", end - 1)) {
+      if (cache.get(relPath.slice(0, end))) return true;
     }
+    return false;
   };
 
   const invalidateGitStatusCache = (rootPath: string): void => {
@@ -785,7 +788,7 @@ export function createFileService({
 
   const primeIgnoreCache = async (rootPath: string, relPaths: string[], includeIgnored: boolean): Promise<void> => {
     if (includeIgnored || relPaths.length === 0) return;
-    const keyPrefix = `${rootPath}::`;
+    const cache = ignoreCacheForRoot(rootPath);
     const unresolved: string[] = [];
     const seen = new Set<string>();
 
@@ -796,19 +799,7 @@ export function createFileService({
       if (isVolatileAdeRuntimePath(normalized)) continue;
       if (isAlwaysIgnoredPath(normalized)) continue;
 
-      const segments = normalized.split("/");
-      let coveredByParentIgnore = false;
-      for (let i = segments.length; i > 0; i--) {
-        const probe = segments.slice(0, i).join("/");
-        if (ignoredPrefixCache.has(`${keyPrefix}${probe}`)) {
-          coveredByParentIgnore = true;
-          break;
-        }
-      }
-      if (coveredByParentIgnore) continue;
-
-      const cacheKey = `${rootPath}::${normalized}`;
-      if (ignoreCache.has(cacheKey)) continue;
+      if (cache.has(normalized) || hasIgnoredPrefix(cache, normalized)) continue;
       unresolved.push(normalized);
     }
 
@@ -833,12 +824,7 @@ export function createFileService({
     const ignoredSet = await runGitCheckIgnoreBatch({ cwd: rootPath, paths: candidates });
     if (!ignoredSet) return;
     for (const normalized of unresolved) {
-      const cacheKey = `${rootPath}::${normalized}`;
-      const ignored = ignoredSet.has(normalized);
-      ignoreCache.set(cacheKey, ignored);
-      if (ignored) {
-        ignoredPrefixCache.add(cacheKey);
-      }
+      cache.set(normalized, ignoredSet.has(normalized));
     }
   };
 
@@ -846,6 +832,25 @@ export function createFileService({
     (relPath: string, includeIgnored: boolean) => isIgnoredPath(rootPath, relPath, includeIgnored);
   const primeIgnoreCacheForRoot = (rootPath: string) =>
     (relPaths: string[], includeIgnored: boolean) => primeIgnoreCache(rootPath, relPaths, includeIgnored);
+
+  // A remote editor can save without a host watcher. Keep both write routes
+  // and watcher updates in sync, including files affected by new ignore rules.
+  const changesIgnoreRules = (name?: string) => name === ".gitignore" || name?.endsWith("/.gitignore");
+  const recordFileChange = (
+    rootPath: string,
+    change: Pick<FileChangeEvent, "workspaceId" | "type" | "path" | "oldPath">,
+    source: "write" | "watcher" = "write",
+  ): void => {
+    invalidateGitStatusCache(rootPath);
+    clearPagedDirectoryEntriesCacheForRoot(rootPath);
+    if ((!change.path && !change.oldPath) || changesIgnoreRules(change.path) || changesIgnoreRules(change.oldPath)) {
+      ignoreCaches.delete(rootPath);
+      indexService.invalidateWorkspace(change.workspaceId);
+      return;
+    }
+    indexService.onFileChanged({ ...change, source, rootPath, shouldIgnore: shouldIgnoreForRoot(rootPath) });
+  };
+
   /**
    * Git's list of every file that is not ignored, for the search index. Null
    * (walk the tree instead) outside a git repo, when git refuses, and when the
@@ -966,8 +971,7 @@ export function createFileService({
 
   const releaseIdleCaches = (): void => {
     indexService.dispose();
-    ignoreCache.clear();
-    ignoredPrefixCache.clear();
+    ignoreCaches.clear();
   };
 
   const emitLaneMutation = (workspaceId: string, reason: string) => {
@@ -1172,21 +1176,12 @@ export function createFileService({
     if (includeIgnored) return false;
     if (isAlwaysIgnoredPath(normalized)) return true;
 
-    const keyPrefix = `${rootPath}::`;
-    const segments = normalized.split("/");
-    for (let i = segments.length; i > 0; i--) {
-      const probe = segments.slice(0, i).join("/");
-      if (ignoredPrefixCache.has(`${keyPrefix}${probe}`)) {
-        return true;
-      }
-    }
-
-    const cacheKey = `${rootPath}::${normalized}`;
-    if (!ignoreCache.has(cacheKey)) {
+    const cache = ignoreCacheForRoot(rootPath);
+    if (hasIgnoredPrefix(cache, normalized)) return true;
+    if (!cache.has(normalized)) {
       await primeIgnoreCache(rootPath, [normalized], includeIgnored);
     }
-    if (ignoreCache.has(cacheKey)) return ignoreCache.get(cacheKey) ?? false;
-    return false;
+    return cache.get(normalized) ?? false;
   };
 
   // Read, filter (volatile/ignored/.git) and deterministically sort a single
@@ -1307,10 +1302,9 @@ export function createFileService({
   return {
     writeTextAtomic({ laneId, relPath, text }: { laneId: string; relPath: string; text: string }): void {
       const { worktreePath } = laneService.getLaneBaseAndBranch(laneId);
-      assertMutablePathAllowed(worktreePath, relPath);
+      const normalizedRel = assertMutablePathAllowed(worktreePath, relPath);
       withUserPath(() => secureWriteAtomicWithinRoot(worktreePath, relPath, text));
-      invalidateGitStatusCache(worktreePath);
-      clearPagedDirectoryEntriesCacheForRoot(worktreePath);
+      recordFileChange(worktreePath, { workspaceId: laneId, path: normalizedRel, type: "modified" });
       if (onLaneWorktreeMutation) {
         onLaneWorktreeMutation({
           laneId,
@@ -1684,18 +1678,7 @@ export function createFileService({
         bytes: content.length,
         sha256: createHash("sha256").update(content).digest("hex"),
       };
-      invalidateGitStatusCache(workspace.rootPath);
-      clearPagedDirectoryEntriesCacheForRoot(workspace.rootPath);
-      if (normalizedRel === ".gitignore") {
-        clearIgnoreCacheForRoot(workspace.rootPath);
-      }
-      indexService.onFileChanged({
-        workspaceId: args.workspaceId,
-        rootPath: workspace.rootPath,
-        path: normalizedRel,
-        type: "modified",
-        shouldIgnore: shouldIgnoreForRoot(workspace.rootPath)
-      });
+      recordFileChange(workspace.rootPath, { workspaceId: args.workspaceId, path: normalizedRel, type: "modified" });
       emitLaneMutation(args.workspaceId, "file_write");
       markFeatureFound("files");
       return receipt;
@@ -1709,15 +1692,7 @@ export function createFileService({
       if (created) {
         withUserPath(() => secureWriteFileWithinRoot(workspace.rootPath, args.path, args.content ?? "", "utf8"));
       }
-      invalidateGitStatusCache(workspace.rootPath);
-      clearPagedDirectoryEntriesCacheForRoot(workspace.rootPath);
-      indexService.onFileChanged({
-        workspaceId: args.workspaceId,
-        rootPath: workspace.rootPath,
-        path: normalizedRel,
-        type: "created",
-        shouldIgnore: shouldIgnoreForRoot(workspace.rootPath)
-      });
+      recordFileChange(workspace.rootPath, { workspaceId: args.workspaceId, path: normalizedRel, type: "created" });
       emitLaneMutation(args.workspaceId, "file_create");
       if (created) markFeatureFound("files");
     },
@@ -1733,6 +1708,7 @@ export function createFileService({
       const segments = normalizedRel.split("/").filter((segment) => segment && segment !== ".");
       for (let depth = 1; depth <= segments.length; depth += 1) {
         indexService.onFileChanged({
+          source: "write",
           workspaceId: args.workspaceId,
           rootPath: workspace.rootPath,
           path: segments.slice(0, depth).join("/"),
@@ -1748,19 +1724,7 @@ export function createFileService({
       const oldRel = assertMutablePathAllowed(workspace.rootPath, args.oldPath);
       const newRel = assertMutablePathAllowed(workspace.rootPath, args.newPath);
       withUserPath(() => secureRenameWithinRoot(workspace.rootPath, args.oldPath, args.newPath));
-      invalidateGitStatusCache(workspace.rootPath);
-      clearPagedDirectoryEntriesCacheForRoot(workspace.rootPath);
-      if (oldRel === ".gitignore" || newRel === ".gitignore") {
-        clearIgnoreCacheForRoot(workspace.rootPath);
-      }
-      indexService.onFileChanged({
-        workspaceId: args.workspaceId,
-        rootPath: workspace.rootPath,
-        type: "renamed",
-        oldPath: oldRel,
-        path: newRel,
-        shouldIgnore: shouldIgnoreForRoot(workspace.rootPath)
-      });
+      recordFileChange(workspace.rootPath, { workspaceId: args.workspaceId, type: "renamed", oldPath: oldRel, path: newRel });
       emitLaneMutation(args.workspaceId, "file_rename");
     },
 
@@ -1773,18 +1737,7 @@ export function createFileService({
       // A folder such as node_modules holds enough files that removing it here
       // would stop this process for minutes; see removeTreeOffProcess.
       await removeTreeOffProcess(absPath);
-      invalidateGitStatusCache(workspace.rootPath);
-      clearPagedDirectoryEntriesCacheForRoot(workspace.rootPath);
-      if (normalizedRel === ".gitignore") {
-        clearIgnoreCacheForRoot(workspace.rootPath);
-      }
-      indexService.onFileChanged({
-        workspaceId: args.workspaceId,
-        rootPath: workspace.rootPath,
-        path: normalizedRel,
-        type: "deleted",
-        shouldIgnore: shouldIgnoreForRoot(workspace.rootPath)
-      });
+      recordFileChange(workspace.rootPath, { workspaceId: args.workspaceId, path: normalizedRel, type: "deleted" });
       emitLaneMutation(args.workspaceId, "file_delete");
     },
 
@@ -1806,24 +1759,7 @@ export function createFileService({
           includeIgnored: Boolean(args.includeIgnored)
         },
         (ev) => {
-          invalidateGitStatusCache(workspace.rootPath);
-          clearPagedDirectoryEntriesCacheForRoot(workspace.rootPath);
-          if (!ev.path && !ev.oldPath) {
-            clearIgnoreCacheForRoot(workspace.rootPath);
-            indexService.invalidateWorkspace(ev.workspaceId);
-          } else {
-            if (ev.path === ".gitignore") {
-              clearIgnoreCacheForRoot(workspace.rootPath);
-            }
-            indexService.onFileChanged({
-              workspaceId: ev.workspaceId,
-              rootPath: workspace.rootPath,
-              type: ev.type,
-              path: ev.path,
-              oldPath: ev.oldPath,
-              shouldIgnore: shouldIgnoreForRoot(workspace.rootPath)
-            });
-          }
+          recordFileChange(workspace.rootPath, ev, "watcher");
           callback(ev);
         }
       );

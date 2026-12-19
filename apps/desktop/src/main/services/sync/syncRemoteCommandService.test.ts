@@ -681,17 +681,16 @@ describe("createSyncRemoteCommandService", () => {
     });
   });
 
-  // ---------------------------------------------------------------
-  // execute: git commands
-  // ---------------------------------------------------------------
-
-  // ---------------------------------------------------------------
-  // execute: git commands (when gitService is not provided)
-  // ---------------------------------------------------------------
-
-  // ---------------------------------------------------------------
-  // execute: diff / file commands
-  // ---------------------------------------------------------------
+  it("rejects an invalid selection before staging or unstaging any part of it", async () => {
+    for (const action of ["git.stageAll", "git.unstageAll"]) {
+      await expect(service.execute(makePayload(action, {
+        laneId: "lane-1",
+        paths: ["valid.ts", " "],
+      }))).rejects.toThrow(/paths/);
+    }
+    expect(gitService.stageAll).not.toHaveBeenCalled();
+    expect(gitService.unstageAll).not.toHaveBeenCalled();
+  });
 
   // ---------------------------------------------------------------
   // execute: chat commands

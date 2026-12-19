@@ -3533,8 +3533,11 @@ function parseGitFileActionArgs(value: Record<string, unknown>, action: string):
 
 function parseGitBatchFileActionArgs(value: Record<string, unknown>, action: string): GitBatchFileActionArgs {
   const laneId = requireString(value.laneId, `${action} requires laneId.`);
-  const paths = Array.isArray(value.paths) ? value.paths.filter(isNonblankPath) : [];
-  if (!paths.length) throw new Error(`${action} requires paths.`);
+  const paths = value.paths;
+  // Never report success for only the supported portion of a selection.
+  if (!Array.isArray(paths) || !paths.length || !paths.every(isNonblankPath)) {
+    throw new Error(`${action} requires nonblank paths.`);
+  }
   return { laneId, paths };
 }
 

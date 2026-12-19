@@ -154,10 +154,15 @@ plain `modified` refreshes decorations only.
 
 ## Quick open and content search
 
-`fileSearchIndexService.ts` keeps file paths per `workspaceId::mode`, built
-lazily and updated from watcher events. It is a **name** index (path, size,
-mtime). It excludes `.git` directories and worktree pointer files on both
-initial scans and watcher updates. Never keep file contents in it.
+`fileSearchIndexService.ts` builds a **name** index (path, size, mtime)
+per `workspaceId::mode` on demand. It excludes `.git` directories and
+worktree pointer files. Never keep file contents in it.
+
+Direct writes update the index even without a host watcher. A search
+waits for pending writes to that index. Watcher updates run in the
+background. Both apply after any initial scan so a stale listing cannot
+bring back a deleted name. Changes to `.gitignore` discard the old ignore
+cache and index, including for nested rules.
 
 - `quickOpen` scores the index. An empty query is a valid browse (shallowest first); the composer `@` menu, iOS and web rely on it, so do not add empty-query guards. Folders are a separate opt-in map (`includeDirectories: true`, used only by the composer).
 - `searchText` tier 1 is `git grep` inside a git work tree (`-F -i -I -n -z --untracked`, stops at `limit`, 10 s timeout). Tier 2 is a streaming JS scan over the name index (skips files over 1 MB or with a NUL byte), used for non-git folders or when git did not finish. `GitGrepOutcome` `unusable` retires tier 1 for the workspace until the index is invalidated.

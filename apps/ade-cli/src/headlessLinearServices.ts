@@ -13,7 +13,7 @@ import { createGithubAccountAppCredential } from "../../desktop/src/main/service
 import { ACCOUNT_SCOPE_ALL } from "../../desktop/src/shared/accountSettingsScope";
 import { GITHUB_CONNECT_MODE_SETTING_KEY } from "../../desktop/src/shared/githubConnectMode";
 import { createGithubSessionEnv, readOwnEnvironmentGithubToken } from "../../desktop/src/main/services/github/githubSessionEnv";
-import { peekGithubRepoOwnerFromGitConfig, readOriginUrlFromGitConfig } from "../../desktop/src/main/services/github/gitConfigOrigin";
+import { gitConfigHasIncludes, peekGithubRepoOwnerFromGitConfig, readOriginUrlFromGitConfig } from "../../desktop/src/main/services/github/gitConfigOrigin";
 import fs from "node:fs";
 import path from "node:path";
 import type { Logger } from "../../desktop/src/main/services/logging/logger";
@@ -112,8 +112,8 @@ import type { HeadlessLinearCredentialService } from "./services/linear/headless
 import { EncryptedFileCredentialStore } from "./services/credentials/credentialStore";
 import { ghConfigDir } from "./services/credentials/ghConfigDir";
 import { createExpiringPromiseCache } from "../../desktop/src/shared/expiringPromiseCache";
-import { gitCommonDirFor, knownGitCommonDir, runGitRepoCached } from "../../desktop/src/main/services/git/git";
-import { invalidateGitRepoCache, isRefAffectingGitCommand } from "../../desktop/src/main/services/git/gitRepoCache";
+import { gitCommonDirFor, knownGitCommonDir, runGit, runGitRepoCached } from "../../desktop/src/main/services/git/git";
+import { cachedGitRepoValue, invalidateGitRepoCache, isRefAffectingGitCommand } from "../../desktop/src/main/services/git/gitRepoCache";
 import { runReapedCommand } from "../../desktop/src/main/services/shared/runReapedCommand";
 import { createFailureBackoff } from "../../desktop/src/shared/failureBackoff";
 import {
@@ -629,8 +629,8 @@ const ghAuthTokenCache = createExpiringPromiseCache<GhAuthTokenResult>({
  * remotes outside ADE, so the answer is keyed by the repository's config file
  * as it is now: an edit rewrites that file and the next read runs git. Then it
  * can use the long window, and the GitHub relay poll (every 30 s) stops starting
- * `git remote get-url` each time. Without a readable config file it keeps the
- * short window.
+ * `git remote get-url` each time. When the files are unreadable or include
+ * other files, only a fresh Git answer can establish the repository.
  */
 async function readGitOriginAsync(projectRoot: string, logger?: Pick<Logger, "warn">): Promise<string | null> {
   return (await readGitOriginStateAsync(projectRoot, logger)).url;
@@ -674,20 +674,17 @@ async function readGitOriginStateAsync(projectRoot: string, logger?: Pick<Logger
   // git, which is what may be timing out.
   const repoKey = path.resolve(projectRoot);
   const configKey = await repoConfigFileKey(projectRoot);
-  const result = await runGitRepoCached(
-    ["remote", "get-url", "origin"],
-    { cwd: projectRoot, timeoutMs: 2_000, maxOutputBytes: 64 * 1024 },
-    // The folder is in the key: linked worktrees share the common git dir, and
-    // with `extensions.worktreeConfig` each can name its own origin.
-    configKey
-      ? {
+  const command = ["remote", "get-url", "origin"];
+  const options = { cwd: projectRoot, timeoutMs: 2_000, maxOutputBytes: 64 * 1024 };
+  const result = configKey
+    ? await runGitRepoCached(command, options, {
+        // Linked worktrees can name different origins despite sharing the common git dir.
         key: `remote-url:origin:${repoKey}:${configKey}`,
         cacheClass: "stable",
         // A remote add changes configKey. Keep other failures on the short TTL.
         isKnownAnswer: (answer) => !answer.timedOut && /no such remote/i.test(answer.stderr),
-      }
-      : { key: `remote-url:origin:${repoKey}`, cacheClass: "volatile" },
-  );
+      })
+    : await runGit(command, options);
   if (result.exitCode === 0 || gitSaysNoOrigin(result)) {
     const remote = result.exitCode === 0 ? result.stdout.trim() : "";
     if (remote && configKey) {
@@ -731,17 +728,30 @@ async function repoConfigFileKey(projectRoot: string): Promise<string | null> {
   if (!gitDir) return null;
   const stamp = async (file: string) => {
     const stat = await fs.promises.stat(file, { bigint: true });
+    if (!stat.isFile()) throw new Error("Expected a regular Git config file");
     return `${stat.ino}:${stat.size}:${stat.mtimeNs}`;
   };
   try {
     // A linked checkout may add its first origin in config.worktree alone.
     // Key absence too, so creation and deletion both invalidate the result.
-    const common = await stamp(path.join(commonGitDir, "config"));
-    const local = await stamp(path.join(gitDir, "config.worktree")).catch((error: unknown) => {
+    const commonFile = path.join(commonGitDir, "config");
+    const localFile = path.join(gitDir, "config.worktree");
+    const common = await stamp(commonFile);
+    const local = await stamp(localFile).catch((error: unknown) => {
       if ((error as NodeJS.ErrnoException).code === "ENOENT") return "absent";
       throw error;
     });
-    return `${common}:${local}`;
+    const key = `${common}:${local}`;
+    // Cache the presence of include directives, never their contents. Git
+    // evaluates includeIf conditions and sees edits outside the checkout.
+    const hasIncludes = await cachedGitRepoValue({
+      commonGitDir,
+      key: `origin-includes:${gitDir}:${key}`,
+      cacheClass: "stable",
+      load: async () => gitConfigHasIncludes(await fs.promises.readFile(commonFile, "utf8"))
+        || (local !== "absent" && gitConfigHasIncludes(await fs.promises.readFile(localFile, "utf8"))),
+    });
+    return hasIncludes ? null : key;
   } catch {
     return null;
   }

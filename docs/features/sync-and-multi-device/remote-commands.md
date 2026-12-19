@@ -137,6 +137,9 @@ namespaces over the wire. Notable rules per family:
   chat service. Only `send` is queueable.
 - **`git.*`** — status, staging, commits, stash, sync, undo/redo, conflicts,
   branches. `git.pull` `mode` is `ff-only` (default), `rebase` or `merge`.
+  Remote stage and unstage batches reject an empty selection or a blank
+  or non-string entry before any file changes. Surrounding spaces in
+  nonblank filenames are significant.
   `git.resetToCommit` records `git_reset_<mode>` for undo.
 - **`files.writeTextAtomic`**, **`terminal.list` / `activeForChat`**,
   **`conflicts.*`**, **`rebase.*`**, **`history.listOperations`**.
@@ -314,7 +317,8 @@ vault via `PUT /cloud/sign-ins/:id`). DAEX Cloud pins never reach `CommandCaller
   the web client sends `relPath` instead of `path` for names with outer
   whitespace or a backslash. Older hosts require `path` and reject the
   request before opening or writing a different file.
-  Never retry a rejected save with a normalized name.
+  Never retry a rejected save with a normalized name. Successful saves
+  update the host search index even without a filesystem watcher.
 - **The phone can edit files** (`mobileReadOnly` gates nothing); external
   desktop file workspaces are never visible to mobile.
 - **Registered does not mean callable**: `requireService` throws on first call.

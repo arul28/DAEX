@@ -70,6 +70,7 @@ type WorkspaceIndex = {
   directories: Map<string, IndexedDirectory>;
   quickOpenCache: Map<string, FilesQuickOpenItem[]>;
   buildingPromise: Promise<void> | null;
+  pendingWrites: Set<Promise<void>>;
   builtAt: string | null;
 };
 
@@ -459,6 +460,7 @@ export function createFileSearchIndexService() {
       directories: new Map(),
       quickOpenCache: new Map(),
       buildingPromise: null,
+      pendingWrites: new Set(),
       builtAt: null
     };
     touchWorkspaceIndex(key, next);
@@ -516,11 +518,12 @@ export function createFileSearchIndexService() {
     if (stat.isDirectory()) {
       // A folder created after the build lands here; record it so it is
       // suggestable immediately rather than only after the next rebuild.
-      index.directories.set(normalized, { path: normalized, lowerPath: normalized.toLowerCase() });
+      addAncestorDirectories(index, normalized, true);
       return;
     }
     if (!stat.isFile()) return;
     setFileEntry(index, normalized, stat);
+    addAncestorDirectories(index, normalized, false);
   };
 
   /**
@@ -769,16 +772,15 @@ export function createFileSearchIndexService() {
     // An in-flight build (e.g. a warmQuickOpenIndex kicked off by the chat
     // composer) fills `files` incrementally — wait for it rather than serving
     // a partial index that quickOpen would then cache.
-    if (index.buildingPromise) {
-      await index.buildingPromise;
-      return index;
+    if (!index.buildingPromise && !index.files.size && !index.builtAt) {
+      index.buildingPromise = buildWorkspace(index, opts).finally(() => {
+        index.buildingPromise = null;
+      });
     }
-    if (index.files.size > 0 || index.builtAt) return index;
-
-    index.buildingPromise = buildWorkspace(index, opts).finally(() => {
-      index.buildingPromise = null;
-    });
-    await index.buildingPromise;
+    if (index.buildingPromise) await index.buildingPromise;
+    // An immediate search after a save must see the new size and visibility.
+    // Watcher traffic from unrelated builds is never part of this wait.
+    if (index.pendingWrites.size) await Promise.all(index.pendingWrites);
     return index;
   };
 
@@ -917,6 +919,7 @@ export function createFileSearchIndexService() {
       path: string;
       type: "created" | "modified" | "deleted" | "renamed";
       oldPath?: string;
+      source: "write" | "watcher";
       shouldIgnore: (relPath: string, includeIgnored: boolean) => Promise<boolean>;
     }): void {
       const relPath = normalizeNativeRelative(args.path);
@@ -926,20 +929,16 @@ export function createFileSearchIndexService() {
 
       for (const index of matchingIndexes) {
         // If this workspace/mode was never indexed yet, defer indexing until first query.
-        if (!index.builtAt && index.files.size === 0) continue;
+        if (!index.builtAt && !index.buildingPromise && index.files.size === 0) continue;
         invalidateQuickOpenCache(index);
 
-        if (args.oldPath) {
-          removePath(index, args.oldPath);
-        }
-
-        if (args.type === "deleted") {
-          removePath(index, args.path);
-          continue;
-        }
-
-        void args.shouldIgnore(relPath, index.includeIgnored).then((ignored) => {
-          if (ignored || !isSearchableRelPath(relPath, index.includeIgnored)) {
+        const update = (async () => {
+          // A Git listing captured before a delete or rename can still
+          // contain the old name. Apply the event after that snapshot lands.
+          if (index.buildingPromise) await index.buildingPromise;
+          if (args.oldPath) removePath(index, args.oldPath);
+          if (args.type === "deleted" || !isSearchableRelPath(relPath, index.includeIgnored)
+            || await args.shouldIgnore(relPath, index.includeIgnored)) {
             removePath(index, relPath);
           } else {
             upsertFile(index, relPath);
@@ -948,9 +947,13 @@ export function createFileSearchIndexService() {
           // update can repopulate the cache from the pre-update file map, so
           // invalidate again once the entry is actually applied.
           invalidateQuickOpenCache(index);
-        }).catch(() => {
+        })().catch(() => {
           // ignore indexing failures
         });
+        if (args.source === "write") {
+          index.pendingWrites.add(update);
+          void update.finally(() => index.pendingWrites.delete(update));
+        }
       }
     },
 

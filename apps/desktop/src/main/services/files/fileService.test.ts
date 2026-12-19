@@ -12,9 +12,10 @@ import { gitGrepArgs } from "./fileSearchIndexService";
 
 function createLaneServiceStub(rootPath: string) {
   return {
+    getLaneBaseAndBranch: () => ({ worktreePath: rootPath }),
     resolveWorkspaceById: vi.fn(() => ({
       id: "workspace-1",
-      laneId: "lane-1",
+      laneId: "workspace-1",
       rootPath,
     })),
     getFilesWorkspaces: vi.fn(() => []),
@@ -203,6 +204,13 @@ describe("fileService", () => {
       expect(quick.some((item) => item.path === ".env")).toBe(false);
       const unicodeQuick = await service.quickOpen({ workspaceId: "workspace-1", query: "秘密", refuseIgnored: true });
       expect(unicodeQuick.some((item) => item.path.includes("秘密"))).toBe(false);
+
+      // A browser diff save can reach this warm index with no watcher attached.
+      const findNewFile = () => service.quickOpen({ workspaceId: "workspace-1", query: "new-file" });
+      service.writeTextAtomic({ laneId: "workspace-1", relPath: "src/new-file.ts", text: "saved" });
+      expect((await findNewFile()).map((item) => item.path)).toEqual(["src/new-file.ts"]);
+      service.writeTextAtomic({ laneId: "workspace-1", relPath: ".gitignore", text: ".env\nsecrets/\nsrc/new-file.ts\n" });
+      expect(await findNewFile()).toEqual([]);
     } finally {
       removeTestTree(rootPath);
     }

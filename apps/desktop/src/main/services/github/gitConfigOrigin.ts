@@ -18,6 +18,11 @@ function gitConfigValue(raw: string): string {
 
 type OriginConfig = { url: string | null; worktreeConfig: boolean };
 
+/** An include can change the origin without changing either checkout config. */
+export function gitConfigHasIncludes(contents: string): boolean {
+  return /^[^\S\r\n]*\[\s*include(?:if)?\b/im.test(contents);
+}
+
 /** Collect Git's first origin URL across the common and per-worktree configs.
  * Return false when the shortcut cannot safely answer without asking Git. */
 function readOriginConfig(configPath: string, config: OriginConfig): boolean {
@@ -28,10 +33,9 @@ function readOriginConfig(configPath: string, config: OriginConfig): boolean {
     if (!stat.isFile()) return false;
     let origin = false;
     let extensions = false;
-    for (const line of fs.readFileSync(configPath, "utf8").split(/\r?\n/)) {
-      // An included config may set or reset the URL at this point in the
-      // file. Let Git evaluate conditional includes and their ordering.
-      if (/^\s*\[\s*include(?:if)?\b/i.test(line)) return false;
+    const contents = fs.readFileSync(configPath, "utf8");
+    if (gitConfigHasIncludes(contents)) return false;
+    for (const line of contents.split(/\r?\n/)) {
       const section = line.match(/^\s*\[([^\]]+)\]\s*(?:[#;].*)?$/);
       if (section) {
         const name = section[1]?.trim() ?? "";
