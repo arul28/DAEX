@@ -98,33 +98,33 @@
       "targets": {
         "darwin-arm64": {
           "package": "@opencode/cli-darwin-arm64",
-          "version": "2.5.1",
-          "tarball": "https://registry.npmjs.org/@opencode/cli-darwin-arm64/-/cli-darwin-arm64-2.5.1.tgz",
-          "integrity": "sha512-MrYv7MmRl4WB5o2Vo/B4JrfRMR1pvb7ModuSb0uWBngZ8nS0ZxNKMsrTgKv/mcZEtIwAOXzNq6amQILneAsxVQ=="
+          "version": "2.6.4",
+          "tarball": "https://registry.npmjs.org/@opencode/cli-darwin-arm64/-/cli-darwin-arm64-2.6.4.tgz",
+          "integrity": "sha512-LahJuTx/WjP/QzUeS5sntvHFksfteJE4Ad82tz4UmdX+B9xx01Lb++q4mDJ/pB6I8LuVhOKGKXIyhWf/0bCrcQ=="
         },
         "darwin-x64": {
           "package": "@opencode/cli-darwin-x64",
-          "version": "2.5.1",
-          "tarball": "https://registry.npmjs.org/@opencode/cli-darwin-x64/-/cli-darwin-x64-2.5.1.tgz",
-          "integrity": "sha512-bZXX3uIV/1FHUwdE4nyiqDvD8d5o7CqGIKylB3TU5SxFA4C0dC1BnqBEP+N3t37Fv9T9ttv/oFI+gEQI1rrLGg=="
+          "version": "2.6.4",
+          "tarball": "https://registry.npmjs.org/@opencode/cli-darwin-x64/-/cli-darwin-x64-2.6.4.tgz",
+          "integrity": "sha512-O41vnJlPEVCdzmqAIKuwFbvEI3lm+azrVApuGv+s+zVYQIz0DzSlkSIGbNM82Vz8SF43mknWqqL9QKiDv5u6/Q=="
         },
         "linux-arm64": {
           "package": "@opencode/cli-linux-arm64",
-          "version": "2.5.1",
-          "tarball": "https://registry.npmjs.org/@opencode/cli-linux-arm64/-/cli-linux-arm64-2.5.1.tgz",
-          "integrity": "sha512-2CZ0V0Fd5be4B1K+eh9B8UISg+LxifXlwsiOMGCCgZswYeqVrPLu7XbXA0+WYk/sAAC6sydUer8YJxoEJJwMpA=="
+          "version": "2.6.4",
+          "tarball": "https://registry.npmjs.org/@opencode/cli-linux-arm64/-/cli-linux-arm64-2.6.4.tgz",
+          "integrity": "sha512-gczTqSyEcYVUOcY/GaDTH8p5s7sYrRCyiUMyShKNMKAyRnoWQ0QHGxXM3RG/126NmY6NyKlTtW9aksWbeIQZMA=="
         },
         "linux-x64": {
           "package": "@opencode/cli-linux-x64",
-          "version": "2.5.1",
-          "tarball": "https://registry.npmjs.org/@opencode/cli-linux-x64/-/cli-linux-x64-2.5.1.tgz",
-          "integrity": "sha512-U0NG5ofVscMnoZoDas9NUfZ+6dDc26Tm1yhBBpcR2LioteLzy4dyKjxYVFTFjS0UinqiKLn0iJfbDzG4XUONjg=="
+          "version": "2.6.4",
+          "tarball": "https://registry.npmjs.org/@opencode/cli-linux-x64/-/cli-linux-x64-2.6.4.tgz",
+          "integrity": "sha512-HN/a2dY8YmULNDTHm13A322DFUSpI8/XmQs2oZeRTiTsiIuJf8fRfhf+tJBq555Ez9YuqMoMBjHUBMIcwUCk+Q=="
         },
         "win32-x64": {
           "package": "@opencode/cli-windows-x64-baseline",
-          "version": "2.5.1",
-          "tarball": "https://registry.npmjs.org/@opencode/cli-windows-x64-baseline/-/cli-windows-x64-baseline-2.5.1.tgz",
-          "integrity": "sha512-6IUqRq527XAwulrQuq7Y5/jpapSqlxDJhxW6X/6uYUibQnd+f4eg7MvquCs8rRpa7bdgVDrNa5tiWlqarXKMvA=="
+          "version": "2.6.4",
+          "tarball": "https://registry.npmjs.org/@opencode/cli-windows-x64-baseline/-/cli-windows-x64-baseline-2.6.4.tgz",
+          "integrity": "sha512-qdkkFgW5hW5AkTlVlrC89HO2pGKPwMQmLWqhdx3cRH6gEvLU445xoDDzTFjxYjLoTccHgBE66VksGHg+xWS93w=="
         }
       }
     },
