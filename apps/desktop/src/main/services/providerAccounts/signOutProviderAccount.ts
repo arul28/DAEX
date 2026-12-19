@@ -14,9 +14,10 @@ import {
   type ProviderInstanceRemoveResult,
 } from "../../../shared/types/providerInstances";
 import { invalidateCachedClaudeCredentials } from "../ai/providerCredentialSources";
+import { noteProviderLoginChanged } from "../ai/providerLoginChanged";
 import { userProcessEnv } from "../shared/hostRuntimeEnv";
 import { killWindowsProcessTreeAsync, resolveCliSpawnInvocation } from "../shared/processExecution";
-import { signOutOfSharedLogin } from "../providerLogins/providerLoginHooks";
+import { restartProviderRuntimesWhenIdle, signOutOfSharedLogin } from "../providerLogins/providerLoginHooks";
 import { refreshProviderAccounts } from "./refreshProviderAccounts";
 
 const SIGN_OUT_TIMEOUT_MS = 30_000;
@@ -90,6 +91,10 @@ export async function signOutProviderAccount(idOrEmail: string, usage: UsageRefr
   const id = instance?.id ?? idOrEmail;
   await runLogout(id, instance?.provider);
   forgetCachedLogin(instance);
+  if (instance?.provider) {
+    noteProviderLoginChanged(instance.provider);
+    restartProviderRuntimesWhenIdle(instance.provider, { instanceIds: [id] });
+  }
   await refreshProviderAccounts({ provider: instance?.provider, instanceId: id }, usage);
   return store.get(id);
 }
@@ -114,6 +119,8 @@ export async function removeProviderAccount(idOrEmail: string): Promise<Provider
     try {
       await runLogout(id, instance.provider);
       forgetCachedLogin(instance);
+      noteProviderLoginChanged(instance.provider);
+      restartProviderRuntimesWhenIdle(instance.provider, { instanceIds: [id] });
     } catch (error) {
       signOutError = error instanceof Error ? error.message : String(error);
     }

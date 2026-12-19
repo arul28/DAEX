@@ -24,7 +24,8 @@ import {
   type RotatingRenewalVerdict,
 } from "../account/rotatingCredentialOwner";
 import { noteProviderLoginChanged } from "../ai/providerLoginChanged";
-import { writeBackSignIn, type AppliedEntry } from "./providerLoginApply";
+import { appliedEntryState, hasAppliedTargets, writeBackSignIn, type AppliedEntry } from "./providerLoginApply";
+import { restartProviderRuntimesWhenIdle } from "./providerLoginHooks";
 import {
   PROVIDER_LOGIN_VAULT_KIND,
   isOriginOf,
@@ -73,7 +74,9 @@ export function createTakeover(s: SyncShared) {
   function expiringCopy(provider: string): { place: string; entry: AppliedEntry } | null {
     for (const [place, entry] of Object.entries(s.appliedCache?.applied ?? {})) {
       if (entry.provider !== provider || !entry.accessOnly || entry.expiresAt == null) continue;
-      if (entry.expiresAt - now() < SHORT_WAIT_LEFT_MS) return { place, entry };
+      if (entry.expiresAt - now() >= SHORT_WAIT_LEFT_MS) continue;
+      if (hasAppliedTargets(entry) && appliedEntryState(entry) === "changed") continue;
+      return { place, entry };
     }
     return null;
   }
@@ -318,6 +321,7 @@ export function createTakeover(s: SyncShared) {
     bundleMemos.delete(candidate.bundleId);
     deps.logger.info("provider_login.written_back", { provider, slot: memo.slot, renewedByCloud: payload.renewedBy.cloud === true });
     noteProviderLoginChanged(provider);
+    restartProviderRuntimesWhenIdle(provider);
     return true;
   }
 

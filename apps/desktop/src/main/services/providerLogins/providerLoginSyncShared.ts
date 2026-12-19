@@ -933,6 +933,14 @@ export function createSyncShared(deps: ProviderLoginSyncDeps): SyncShared {
       if (provider !== "antigravity" || deps.cloudComputer || !deps.signOutOfOwnLogin) return true;
       try {
         await deps.signOutOfOwnLogin("antigravity");
+        const accountUserId = deps.accountUserId();
+        if (accountUserId) {
+          const state = s.loadState(accountUserId);
+          if (state.keychain?.antigravity) {
+            delete state.keychain.antigravity;
+            saveState(state);
+          }
+        }
         return true;
       } catch (error: unknown) {
         deps.logger.warn("provider_login.remove_failed", {

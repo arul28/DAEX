@@ -451,7 +451,7 @@ async function runFlow(flow: Flow): Promise<void> {
     await verifySession(flow, executable);
     if (flow.done) return;
     finish(flow, "succeeded", browserMethod(flow.method) ? "Signed in to Antigravity." : "Antigravity is connected.");
-    void refreshAfterSignIn();
+    void refreshAfterSignIn(flow.method);
   } catch (error) {
     if (flow.done) return;
     logger?.warn("antigravity.sign_in_failed", {
@@ -463,11 +463,17 @@ async function runFlow(flow: Flow): Promise<void> {
   }
 }
 
-/** A new login may be a different account: drop cached verdicts and models. */
-async function refreshAfterSignIn(): Promise<void> {
+/** A new login may be a different account: drop cached verdicts, clear shadowed sync state, and restart idle chats. */
+async function refreshAfterSignIn(method: AntigravityAuthMethod): Promise<void> {
   try {
+    if (browserMethod(method)) {
+      const { providerLoginSync } = await import("../providerLogins/providerLoginSync");
+      await providerLoginSync()?.onLocalSignIn("antigravity").catch(() => undefined);
+    }
     const { noteProviderLoginChanged } = await import("./providerLoginChanged");
     noteProviderLoginChanged("antigravity");
+    const { restartProviderRuntimesWhenIdle } = await import("../providerLogins/providerLoginHooks");
+    restartProviderRuntimesWhenIdle("antigravity");
   } catch (error) {
     logger?.warn("antigravity.sign_in_cache_refresh_failed", {
       message: error instanceof Error ? error.message : String(error),

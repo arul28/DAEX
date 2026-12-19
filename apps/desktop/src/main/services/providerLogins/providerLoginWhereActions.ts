@@ -18,6 +18,7 @@ import {
 } from "../../../shared/types/providerLogins";
 import { DAEX_CLOUD_WHERE_KEY, type WhereScope } from "../../../shared/whereScope";
 import { BRAND } from "../../../shared/brand";
+import { antigravityKeyringItemExists, peekAntigravityKeyringPresent } from "../ai/antigravityAuth";
 import { noteProviderLoginChanged } from "../ai/providerLoginChanged";
 import { setProviderOffHere } from "../ai/providerOffHere";
 import { isRecord } from "../shared/utils";
@@ -74,6 +75,9 @@ export function createWhereActions(s: SyncShared, parts: WhereParts) {
     const machine = deps.staticOff ? null : deps.machine();
     const accountUserId = deps.staticOff ? null : deps.accountUserId();
     if (off || !vault || !machine || !accountUserId) return failed(`${OFF_MESSAGES[off ?? "vault_unavailable"]} Nothing changed.`);
+    if (!deps.cloudComputer && provider === "antigravity" && peekAntigravityKeyringPresent() === null) {
+      await antigravityKeyringItemExists(s.ctx.env, s.platform).catch(() => false);
+    }
     await syncNow(vault);
     await jobs.pass([provider]);
     return { vault, machine, accountUserId, state: loadState(accountUserId) };
@@ -147,12 +151,69 @@ export function createWhereActions(s: SyncShared, parts: WhereParts) {
     return await setWhere(vault, wereOn, { machine: machine.machineKey, on: true }) === "ok" ? failed(`${words[why]} Nothing changed.`) : finishing;
   }
 
+  /**
+   * Pick a readable, usable vault copy from `keys` (preferring `preferredKey`).
+   * Called after `setWhere(on: true)` + `syncNow` so copies that were withheld
+   * on this computer are readable before touching the current login.
+   */
+  function pickUsableTarget(
+    vault: ProviderLoginVault,
+    provider: ProviderLoginProvider,
+    preferredKey: string,
+    keys: readonly string[],
+    options: { allowRenewingExpired: boolean },
+  ): { ok: true; key: string } | { ok: false; reason: "unreadable" | "expired" } {
+    const rows = loginRows(vault);
+    const ordered = [preferredKey, ...keys.filter((candidate) => candidate !== preferredKey)];
+    let sawReadable = false;
+    for (const candidate of ordered) {
+      const row = rows.get(candidate);
+      const meta = row && !row.deleted ? metaFor(vault, row) : null;
+      if (!row || !meta) continue;
+      sawReadable = true;
+      const expired = meta.expiresAt != null && meta.expiresAt <= now();
+      const canRenew = options.allowRenewingExpired && meta.class === "renewing" && jobs.takeoverHow(provider, candidate) != null;
+      if (!expired || canRenew) return { ok: true, key: candidate };
+    }
+    return { ok: false, reason: sawReadable ? "expired" : "unreadable" };
+  }
+
   async function turnOn(at: Ready, provider: ProviderLoginProvider, key: string, keys: string[], args: { replace: boolean; evenIfInUse: boolean }): Promise<ProviderLoginChange> {
     const { vault, machine, accountUserId, state } = at;
     const here = () => !noneHere(state, keys)();
     const wasOff = keys.filter((entry) => loginRows(vault).get(entry)?.withheld);
     const parsed = parseProviderLoginKey(key);
     const place = parsed ? cloudChoiceKey(parsed.provider, parsed.slot) : null;
+    const applySelected = async (
+      selectedKey: string,
+      revertWhere: () => Promise<void>,
+      restoreLocal?: () => Promise<boolean>,
+    ): Promise<ProviderLoginChange> => {
+      if (here()) return { result: "done", message: `${nameOf(provider)} is signed in on this computer.` };
+      // The marks have one writer at a time: the pass in flight first.
+      while (s.inFlight) await s.inFlight.catch(() => undefined);
+      const applied = await jobs.loadApplied(accountUserId);
+      turnOnHere(selectedKey, state, applied);
+      saveState(state);
+      if (await settle(vault, provider, here)) return { result: "done", message: `Signed in to ${nameOf(provider)} on this computer.` };
+      const why = place ? s.applyStates.get(place)?.state : null;
+      if (why !== "expired" && why !== "failed" && why !== "kept_local") {
+        return { result: "finishing", message: `${nameOf(provider)} signs in on this computer in a moment.` };
+      }
+      if (place && applied.chosen?.[place]) delete applied.chosen[place];
+      saveApplied(applied);
+      state.codexWanted = state.codexWanted?.filter((entry) => entry !== selectedKey);
+      saveState(state);
+      await revertWhere();
+      const restored = !restoreLocal || await restoreLocal();
+      if (why === "expired") return { result: "sign_in_there", message: `Your account's copy of this ${nameOf(provider)} login has ended. Sign in on this computer.` };
+      if (!restored) {
+        return failed(`${BRAND.NAME} couldn't write the ${nameOf(provider)} login on this computer, and the previous local login was removed. Sign in again there.`);
+      }
+      return failed(why === "kept_local"
+        ? `This computer has ${withArticle(nameOf(provider))} login that isn't in your account. Sign out of it there first. Nothing changed.`
+        : `${BRAND.NAME} couldn't write the ${nameOf(provider)} login on this computer. Nothing changed.`);
+    };
     // Codex holds several accounts, so a second one never replaces the first.
     // Only live (non-deleted) vault entries count as a tracked current account;
     // a copy removed from the account whose file stayed locally is handled by
@@ -176,12 +237,42 @@ export function createWhereActions(s: SyncShared, parts: WhereParts) {
         return { result: "other_account", otherAccount: label, message: `${nameOf(provider)} on this computer is signed in to ${label ?? "another account"}, and it holds one account at a time.` };
       }
       const before = keysOfAccount(vault, state, provider, current);
-      const off = await turnOff(at, provider, before, args.evenIfInUse);
-      if (off.result !== "done") return off;
-      const switched = await turnOn(at, provider, key, keys, args);
+      const ask = args.evenIfInUse ? null : askInUse(provider, before, state);
+      if (ask) return ask;
+      // Enable the target copies first so any previously withheld copy syncs
+      // down and can be validated before touching the current account.
+      const told = await setWhere(vault, keys, { machine: machine.machineKey, on: true });
+      if (told !== "ok") return failed(WHERE_FAILED[told]);
+      const revertWhere = async () => {
+        if (wasOff.length) await setWhere(vault, wasOff, { machine: machine.machineKey, on: false });
+      };
+      if (wasOff.length) await syncNow(vault);
+      const target = pickUsableTarget(vault, provider, key, keys, { allowRenewingExpired: true });
+      if (!target.ok) {
+        await revertWhere();
+        return target.reason === "expired"
+          ? { result: "sign_in_there", message: `Your account's copy of this ${nameOf(provider)} login has ended. Sign in on this computer.` }
+          : failed(`${BRAND.NAME} can't read your account's copy of this ${nameOf(provider)} login. Nothing changed.`);
+      }
+      const off = await turnOff(at, provider, before, true);
+      if (off.result === "failed") {
+        await revertWhere();
+        return off;
+      }
+      if (off.result === "finishing") {
+        // The current account is still finishing its last upload before leaving.
+        // Keep the target enabled and armed in `chosen[place]` so the next pass
+        // finishes the switch automatically instead of leaving this computer signed out.
+        while (s.inFlight) await s.inFlight.catch(() => undefined);
+        const applied = await jobs.loadApplied(accountUserId);
+        turnOnHere(target.key, state, applied);
+        saveState(state);
+        return { result: "finishing", message: `Switching ${nameOf(provider)} on this computer in a moment.` };
+      }
+      const switched = await applySelected(target.key, revertWhere);
       if (switched.result !== "failed" && switched.result !== "sign_in_there") return switched;
       // The account that was here comes back.
-      const back = await turnOn(at, provider, current, before, args);
+      const back = await turnOn(at, provider, current, before, { replace: true, evenIfInUse: true });
       return back.result === "done" || back.result === "finishing" ? switched : failed(
         `${nameOf(provider)} couldn't switch accounts, and ${label ?? "the account it used"} is signed out on this computer now. Sign in again there.`,
       );
@@ -195,9 +286,6 @@ export function createWhereActions(s: SyncShared, parts: WhereParts) {
       })
       || readBackLoginHashes(provider, localSlot, s.ctx).length > 0
     );
-    let localBackup: LocalLoginFileBackup = [];
-    let removedLocalFiles = false;
-    let clearedLocalKeyring = false;
     if (hasUntrackedLocal) {
       if (!args.replace) {
         return {
@@ -208,24 +296,20 @@ export function createWhereActions(s: SyncShared, parts: WhereParts) {
       }
       const chats = args.evenIfInUse ? 0 : countProviderLoginInUse(provider);
       if (chats) return inUse(provider, chats);
-      // Pre-validate that the target vault copy is readable and not already
-      // expired before touching the computer's untracked local credentials.
-      const targetRow = loginRows(vault).get(key);
-      const targetMeta = targetRow ? metaFor(vault, targetRow) : null;
-      if (!targetRow || !targetMeta) {
-        return failed(`${BRAND.NAME} can't read your account's copy of this ${nameOf(provider)} login. Nothing changed.`);
-      }
-      if (targetMeta.expiresAt != null && targetMeta.expiresAt <= now()) {
-        return { result: "sign_in_there", message: `Your account's copy of this ${nameOf(provider)} login has ended. Sign in on this computer.` };
-      }
     }
-    // Update the account's `where` scope before removing any untracked local
-    // login so a vault/offline refusal leaves local credentials untouched.
+    // Update the account's `where` scope before validating or removing any
+    // untracked local login so a previously withheld copy syncs down first and
+    // a vault/offline refusal leaves local credentials untouched.
     const told = await setWhere(vault, keys, { machine: machine.machineKey, on: true });
     if (told !== "ok") return failed(WHERE_FAILED[told]);
     const revertWhere = async () => {
       if (wasOff.length) await setWhere(vault, wasOff, { machine: machine.machineKey, on: false });
     };
+    if (wasOff.length) await syncNow(vault);
+    let selectedKey = key;
+    let localBackup: LocalLoginFileBackup = [];
+    let removedLocalFiles = false;
+    let clearedLocalKeyring = false;
     const droppedStaleMarks: Array<[string, ProviderLoginStateFile["pushed"][string]]> = [];
     const restoreUntrackedLocal = async (): Promise<boolean> => {
       const filesOk = !removedLocalFiles || (localBackup.length > 0 && await restoreLocalLoginFiles(localBackup));
@@ -236,6 +320,16 @@ export function createWhereActions(s: SyncShared, parts: WhereParts) {
       return filesOk && !clearedLocalKeyring;
     };
     if (hasUntrackedLocal) {
+      // Pre-validate that the target vault copy is readable and not already
+      // expired before touching the computer's untracked local credentials.
+      const target = pickUsableTarget(vault, provider, key, keys, { allowRenewingExpired: false });
+      if (!target.ok) {
+        await revertWhere();
+        return target.reason === "expired"
+          ? { result: "sign_in_there", message: `Your account's copy of this ${nameOf(provider)} login has ended. Sign in on this computer.` }
+          : failed(`${BRAND.NAME} can't read your account's copy of this ${nameOf(provider)} login. Nothing changed.`);
+      }
+      selectedKey = target.key;
       const hadOsStore = Boolean(carryRow(provider).osStore?.(s.ctx));
       localBackup = snapshotLocalLoginFiles(provider, localSlot, s.ctx, now());
       try {
@@ -248,6 +342,10 @@ export function createWhereActions(s: SyncShared, parts: WhereParts) {
         removedLocalFiles = files === "removed";
         await deps.signOutOfOwnLogin?.(provider);
         clearedLocalKeyring = hadOsStore;
+        if (provider === "antigravity" && state.keychain?.antigravity) {
+          delete state.keychain.antigravity;
+          saveState(state);
+        }
       } catch (error) {
         deps.logger.warn("provider_login.sign_out_failed", { provider, code: (error as NodeJS.ErrnoException)?.code ?? null });
         const restored = await restoreUntrackedLocal();
@@ -270,31 +368,11 @@ export function createWhereActions(s: SyncShared, parts: WhereParts) {
       if (droppedStaleMarks.length > 0) saveState(state);
       // Refresh local state after clearing the untracked login so apply sees the slot is free.
       await jobs.pass([provider]);
+    } else {
+      const target = pickUsableTarget(vault, provider, key, keys, { allowRenewingExpired: true });
+      if (target.ok) selectedKey = target.key;
     }
-    if (here()) return { result: "done", message: `${nameOf(provider)} is signed in on this computer.` };
-    // The marks have one writer at a time: the pass in flight first.
-    while (s.inFlight) await s.inFlight.catch(() => undefined);
-    const applied = await jobs.loadApplied(accountUserId);
-    turnOnHere(key, state, applied);
-    saveState(state);
-    if (await settle(vault, provider, here)) return { result: "done", message: `Signed in to ${nameOf(provider)} on this computer.` };
-    const why = place ? s.applyStates.get(place)?.state : null;
-    if (why !== "expired" && why !== "failed" && why !== "kept_local") {
-      return { result: "finishing", message: `${nameOf(provider)} signs in on this computer in a moment.` };
-    }
-    if (place && applied.chosen?.[place]) delete applied.chosen[place];
-    saveApplied(applied);
-    state.codexWanted = state.codexWanted?.filter((entry) => entry !== key);
-    saveState(state);
-    await revertWhere();
-    const restored = !hasUntrackedLocal || await restoreUntrackedLocal();
-    if (why === "expired") return { result: "sign_in_there", message: `Your account's copy of this ${nameOf(provider)} login has ended. Sign in on this computer.` };
-    if (!restored) {
-      return failed(`${BRAND.NAME} couldn't write the ${nameOf(provider)} login on this computer, and the previous local login was removed. Sign in again there.`);
-    }
-    return failed(why === "kept_local"
-      ? `This computer has ${withArticle(nameOf(provider))} login that isn't in your account. Sign out of it there first. Nothing changed.`
-      : `${BRAND.NAME} couldn't write the ${nameOf(provider)} login on this computer. Nothing changed.`);
+    return await applySelected(selectedKey, revertWhere, hasUntrackedLocal ? restoreUntrackedLocal : undefined);
   }
 
   /** Another computer, or DAEX Cloud: the account knows now, and that computer does it at its next pass. */
@@ -359,10 +437,12 @@ export function createWhereActions(s: SyncShared, parts: WhereParts) {
       while (s.inFlight) await s.inFlight.catch(() => undefined);
       const applied = await jobs.loadApplied(accountUserId);
       const place = cloudChoiceKey(provider, slot ?? "base");
+      if (applied.applied[place]) delete applied.applied[place];
       applied.declined = { ...(applied.declined ?? {}), [place]: now() };
       saveApplied(applied);
       // Only here: a copy that other computers use stays in the account.
       const state = loadState(accountUserId);
+      if (provider === "antigravity" && state.keychain?.antigravity) delete state.keychain.antigravity;
       for (const key of Object.keys(state.pushed)) {
         const parsed = parseProviderLoginKey(key);
         if (parsed?.provider === provider && cloudChoiceKey(provider, parsed.slot) === place) delete state.pushed[key];

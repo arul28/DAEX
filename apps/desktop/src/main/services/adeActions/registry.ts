@@ -90,6 +90,7 @@ import type {
 } from "../../../shared/types/agentCliLogin";
 import { getLastFetchedAt as getModelsDevLastFetchedAt, refreshNow as refreshModelsDevNow } from "../ai/modelsDevService";
 import { noteProviderLoginChanged } from "../ai/providerLoginChanged";
+import { restartProviderRuntimesWhenIdle } from "../providerLogins/providerLoginHooks";
 import { requestAgentToolForCatalogRead, requestAgentToolForModels, requestSavedKeyAgentTool } from "../tools/agentToolSignInFetch";
 import { buildHarnessLaunchEnv, listHarnessRouteCatalog, probeOpenCodeKeyModelsInBackground } from "../chat/harnessRouteCatalog";
 import { testHarnessRoute } from "../chat/harnessRouteTest";
@@ -3640,7 +3641,10 @@ function buildAiDomainService(runtime: AdeRuntime): OpaqueService | null {
       });
       // The one "login changed" path, here as on the IPC handler, so a
       // remote runtime or `ade actions run` sign-in reads fresh too.
-      if (result.ok) noteProviderLoginChanged("pi");
+      if (result.ok) {
+        noteProviderLoginChanged("pi");
+        restartProviderRuntimesWhenIdle("pi");
+      }
       return result;
     },
     piLoginSubmit: (args?: { providerId?: string; requestId?: string; value?: string }) =>
@@ -3657,6 +3661,7 @@ function buildAiDomainService(runtime: AdeRuntime): OpaqueService | null {
       const result = await loginCursorSdk();
       if (result.ok) {
         noteProviderLoginChanged("cursor");
+        restartProviderRuntimesWhenIdle("cursor");
         try {
           aiIntegrationService.invalidateProviderReadinessCaches();
         } catch (error) {
@@ -3669,7 +3674,10 @@ function buildAiDomainService(runtime: AdeRuntime): OpaqueService | null {
     },
     cursorAuthLogout: async () => {
       const result = await logoutCursorSdk();
-      if (result.ok) noteProviderLoginChanged("cursor");
+      if (result.ok) {
+        noteProviderLoginChanged("cursor");
+        restartProviderRuntimesWhenIdle("cursor");
+      }
       try {
         aiIntegrationService.invalidateProviderReadinessCaches();
       } catch (error) {

@@ -19,6 +19,7 @@ import { inspectMuseCredentials } from "./museAuth";
 import { resolvePiInstallation, withPiSignInRefusals, type PiInstallation, type PiProfileInventory } from "./piInstallation";
 import type { CopilotSdkAuthProbe } from "./providerConnectionStatus";
 import { isRuntimeHealthProvider, noteProviderLoginChanged, noteProviderModelsChanged } from "./providerLoginChanged";
+import { restartProviderRuntimesWhenIdle } from "../providerLogins/providerLoginHooks";
 import { getProviderRuntimeHealth, reportProviderRuntimeAuthFailure, reportProviderRuntimeReady } from "./providerRuntimeHealth";
 import { BRAND } from "../../../shared/brand";
 
@@ -197,8 +198,9 @@ export function createProviderSignInCheck(deps: ProviderSignInCheckDeps) {
     // Newly signed in: possibly another account, so list its models again.
     // Pi's check is its inventory read, and OpenCode's is its provider list,
     // so both already hold the new answer.
-    if (verdict.state === "signed-in" && !signedInBefore && provider !== "pi" && provider !== "opencode") {
-      noteProviderModelsChanged(provider);
+    if (verdict.state === "signed-in" && !signedInBefore) {
+      if (provider !== "pi" && provider !== "opencode") noteProviderModelsChanged(provider);
+      restartProviderRuntimesWhenIdle(provider);
     }
     // Droid keeps its model list on disk; a login found dead drops it too.
     if (provider === "droid" && verdict.state === "signed-out" && signedInBefore) {

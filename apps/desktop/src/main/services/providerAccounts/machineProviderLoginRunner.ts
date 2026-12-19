@@ -1,6 +1,7 @@
 import { getMachineProviderInstanceStore } from "../../../../../ade-cli/src/services/providerInstances/providerInstanceStore";
 import { recheckSignedOutLogins, reportProviderAccountAuthRestored } from "../usage/usageTrackingService";
 import { noteProviderLoginChanged } from "../ai/providerLoginChanged";
+import { restartProviderRuntimesWhenIdle } from "../providerLogins/providerLoginHooks";
 import { createProviderLoginRunner, type ProviderLoginRunner } from "./providerLoginRunner";
 
 let runner: ProviderLoginRunner | null = null;
@@ -29,7 +30,10 @@ export function getMachineProviderLoginRunner(): ProviderLoginRunner {
       const verified = store.get(instance.id);
       // A new login may be another account: every cached answer about this
       // provider's sign-in is stale now.
-      if (verified?.signedIn) noteProviderLoginChanged(instance.provider);
+      if (verified?.signedIn) {
+        noteProviderLoginChanged(instance.provider);
+        restartProviderRuntimesWhenIdle(instance.provider, { instanceIds: [instance.id] });
+      }
       return verified;
     },
   });

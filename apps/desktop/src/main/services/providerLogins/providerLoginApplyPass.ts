@@ -33,9 +33,11 @@ import {
   adoptOldCodexKeyFile,
   applyCodexKey,
   applyQwenKey,
+  appliedEntryState,
   appliedEntryUnchanged,
   applySignIn,
   emptyAppliedState,
+  hasAppliedTargets,
   readAppliedState,
   readBackLoginHashes,
   readBackLogins,
@@ -670,6 +672,46 @@ export function createApplyPass(s: SyncShared) {
     const pending = new Set(vault.pendingKeys?.(ACCOUNT_SCOPE_ALL, PROVIDER_LOGIN_VAULT_KIND) ?? []);
     const marks = s.loadState(accountUserId);
     const marksBefore = JSON.stringify(marks);
+    // On an own computer, drop applied entries that a local sign-in superseded
+    // (modified files/slot/store, another captured login at the same place, or
+    // an OS keyring login shadowing the applied file) before picking wants or
+    // processing turn-offs, so stale entries never masquerade as active logins
+    // or wipe the replacement login if the old account is later turned off.
+    if (policy.down && captureRan) {
+      for (const [place, have] of Object.entries(state.applied)) {
+        if (providers && !providers.has(have.provider)) continue;
+        if (!hasAppliedTargets(have)) continue;
+        const slots = [...localSlotsAt(have.provider, place)];
+        if (slots.some((local) => local.state === "settling" || local.state === "unreadable")) continue;
+        const diskState = appliedEntryState(have);
+        if (diskState === "unreadable") continue;
+        const diskChanged = diskState === "changed";
+        const otherLocal = slots.some((local) =>
+          (OWN_LOGIN_STATES.has(local.state) || local.state === "removed_from_account") && local.key !== have.source);
+        const osStoreActive = Boolean(carryRow(have.provider).osStore?.(ctx));
+        const shadowedByOsStore = osStoreActive && (
+          have.provider !== "antigravity"
+          || Boolean(marks.keychain?.antigravity?.key && marks.keychain.antigravity.key !== have.source)
+        );
+        if (!diskChanged && !otherLocal && !shadowedByOsStore) continue;
+        if (shadowedByOsStore && !diskChanged && appliedEntryUnchanged(have)) {
+          await removeApplied(have).catch((error: unknown) => {
+            deps.logger.warn("provider_login.remove_failed", {
+              provider: have.provider,
+              place,
+              code: (error as NodeJS.ErrnoException)?.code ?? null,
+            });
+          });
+        }
+        delete state.applied[place];
+        localStates.get(have.provider)?.delete(`applied:${place}`);
+        const logKey = `${place} ${have.source}`;
+        if (!keptLocalLogged.has(logKey)) {
+          keptLocalLogged.add(logKey);
+          deps.logger.info("provider_login.down_kept_local", { provider: have.provider, place, reason: "changed_here" });
+        }
+      }
+    }
     const wants = desiredPlaces(vault, setting, origin12, deviceId, state, marks);
     const changed = new Set<string>();
     // ADE Cloud's pick changed for a provider (not a renewal, not the first pick here): its open chats say so (step 3d).
@@ -733,7 +775,7 @@ export function createApplyPass(s: SyncShared) {
         // A sign-in made here lifts a sign-out the sync down kept to.
         if (state.declined?.[place] != null && signedInHere(provider, place)) delete state.declined[place];
         // What the sync down wrote is gone, and nobody wrote another: the person signed out here. It stays signed out.
-        if (have && have.loginHashes.length && noLoginHere(provider, place)) {
+        if (!chosenHere && have && have.loginHashes.length && noLoginHere(provider, place)) {
           state.declined = { ...(state.declined ?? {}), [place]: now() };
           if (provider === "codex" && source) jobs.codexAccounts?.keepOut(marks, accountIdentityOf("codex", metaFor(vault, source)?.account ?? null));
           deps.logger.info("provider_login.down_declined", { provider, place, reason: "signed_out_here" });
@@ -777,9 +819,17 @@ export function createApplyPass(s: SyncShared) {
       const owned = want.kind === "signin" && want.owned;
       // A copy that can't work here is never written; one written before it expired stays as it is (the person's files).
       const dead = want.kind === "signin" && deadHere(want, chosenHere);
-      // The same copy, and the same owner: nothing to do. A change of owner (a takeover, or the origin's claim back) writes again.
-      if (have && have.source === wantSource && have.contentHash === want.contentHash && Boolean(have.owned) === owned) {
-        const written = have.files.length || have.pi || have.qwen || have.openCode;
+      // The same copy, and the same owner: nothing to do while the written copy is still intact on disk.
+      // A change of owner (a takeover, or the origin's claim back) or a missing/changed file runs through apply.
+      const haveDiskState = have && hasAppliedTargets(have) ? appliedEntryState(have) : null;
+      if (
+        have
+        && have.source === wantSource
+        && have.contentHash === want.contentHash
+        && Boolean(have.owned) === owned
+        && (haveDiskState === null || haveDiskState === "present" || haveDiskState === "unreadable")
+      ) {
+        const written = hasAppliedTargets(have);
         applyStates.set(place, { state: want.kind === "key" ? "key" : written ? (dead ? "expired" : "applied") : "own", key: want.kind === "key" ? "key" : want.key });
         continue;
       }
@@ -857,6 +907,7 @@ export function createApplyPass(s: SyncShared) {
       }
       notInstalledLogged.delete(place);
       state.applied[place] = result.entry;
+      if (provider === "antigravity" && marks.keychain?.antigravity) delete marks.keychain.antigravity;
       if (state.chosen?.[place]) delete state.chosen[place];
       if (state.declined?.[place] != null) delete state.declined[place];
       if (marks.offHere?.[wantSource]) delete marks.offHere[wantSource];

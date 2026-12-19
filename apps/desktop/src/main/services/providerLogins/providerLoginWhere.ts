@@ -20,7 +20,16 @@ import { ROTATING_OWNER_RELEASED } from "../account/rotatingCredentialOwner";
 import { noteProviderLoginChanged } from "../ai/providerLoginChanged";
 import { isProviderOffHere } from "../ai/providerOffHere";
 import { isRecord } from "../shared/utils";
-import { entryOfLocalLogin, readBackLoginHashes, removeWholeLogin, writeAppliedState, type AppliedStateFile } from "./providerLoginApply";
+import {
+  appliedEntryState,
+  entryOfLocalLogin,
+  hasAppliedTargets,
+  readBackLoginHashes,
+  removeWholeLogin,
+  writeAppliedState,
+  type AppliedStateFile,
+} from "./providerLoginApply";
+import { carryRow } from "./providerLoginCarry";
 import type { ParsedLogin } from "./providerLoginCarry";
 import { keyringLogin } from "./providerLoginAllow";
 import { antigravityKeychainAccount, decodeKeychainSecret, isKeyringPlatform, readKeychainSecret, type AntigravityKeychainSlot } from "./providerLoginKeychain";
@@ -237,7 +246,9 @@ export function createWhere(s: SyncShared) {
     if (!full) return "waiting";
     if (own && !own.deleted) {
       const otherOwner = memo.class === "renewing" && own.refreshOwner && own.refreshOwner !== machine.deviceId && own.refreshOwner !== ROTATING_OWNER_RELEASED;
-      const inAccount = metaFor(vault, own)?.contentHash === memo.contentHash || state.pushed[memo.key]?.pushedHash === memo.contentHash;
+      const inAccount = metaFor(vault, own)?.contentHash === memo.contentHash
+        || state.pushed[memo.key]?.pushedHash === memo.contentHash
+        || state.offHere?.[memo.key]?.contentHash === memo.contentHash;
       if (!inAccount && !otherOwner) {
         leaving.add(memo.key);
         try {
@@ -275,10 +286,22 @@ export function createWhere(s: SyncShared) {
     if (own && !own.deleted) release(vault, memo.key);
     delete state.pushed[memo.key];
     if (state.writtenBack?.[memo.key]) delete state.writtenBack[memo.key];
-    // It stays out: no other account takes its place by itself.
+    // It stays out: no other account takes its place by itself, unless another
+    // active account is already selected/applied here (a switch in progress, or
+    // a dying process from the old account rewriting its file after a switch).
     const applied = s.appliedCache;
     if (applied) {
-      applied.declined = { ...(applied.declined ?? {}), [cloudChoiceKey(provider, memo.slot)]: now() };
+      const place = cloudChoiceKey(provider, memo.slot);
+      const active = applied.applied[place];
+      const chosen = applied.chosen?.[place];
+      if (active && active.source !== memo.key && !isOffHere(rows.get(active.source))) {
+        applied.chosen = { ...(applied.chosen ?? {}), [place]: active.source };
+        if (applied.declined?.[place] != null) delete applied.declined[place];
+      } else if (chosen && chosen !== memo.key && !isOffHere(rows.get(chosen))) {
+        if (applied.declined?.[place] != null) delete applied.declined[place];
+      } else {
+        applied.declined = { ...(applied.declined ?? {}), [place]: now() };
+      }
       saveApplied(applied);
     }
     deps.logger.info("provider_login.removed", { provider, slot: memo.slot, reason: own?.deleted ? "signed_out_everywhere" : "turned_off_here" });
@@ -389,9 +412,22 @@ export function createWhere(s: SyncShared) {
 
   /** The vault keys of the logins on this computer now. */
   function presentKeys(state: ProviderLoginStateFile): Set<string> {
+    const allowedAntigravityKey = state.keychain?.antigravity?.key ?? null;
+    const appliedPresent = Object.values(s.appliedCache?.applied ?? {})
+      .filter((entry) => {
+        if (!hasAppliedTargets(entry)) return false;
+        const diskState = appliedEntryState(entry);
+        if (diskState !== "present" && diskState !== "unreadable") return false;
+        if (!deps.cloudComputer && carryRow(entry.provider).osStore?.(ctx)) {
+          if (entry.provider !== "antigravity") return false;
+          if (allowedAntigravityKey && allowedAntigravityKey !== entry.source) return false;
+        }
+        return true;
+      })
+      .map((entry) => entry.source);
     return new Set([
       ...Object.entries(state.pushed).filter(([, pushed]) => pushed.absentSince == null).map(([key]) => key),
-      ...Object.values(s.appliedCache?.applied ?? {}).filter((entry) => entry.files.length || entry.pi || entry.qwen || entry.openCode).map((entry) => entry.source),
+      ...appliedPresent,
       ...Object.values(state.codexAccounts ?? {}).filter((mark) => !mark.off).map((mark) => mark.key),
     ]);
   }

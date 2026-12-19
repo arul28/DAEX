@@ -48,6 +48,8 @@ import {
   probeOpenCodeProviderInventory,
 } from "./openCodeInventory";
 import { BRAND } from "../../../shared/brand";
+import { noteProviderLoginChanged } from "../ai/providerLoginChanged";
+import { restartProviderRuntimesWhenIdle } from "../providerLogins/providerLoginHooks";
 import { waitForOpenCodeCatalog } from "./openCodeServer";
 
 function errorMessage(error: unknown): string {
@@ -61,13 +63,17 @@ function errorMessage(error: unknown): string {
 
 /** After a credential change: every cache of "which login is in use" starts over. */
 /** Which OpenCode credential is in use changed: drop every cached "who pays" and every route's copied token. */
-export function credentialsChanged(providerId: string): void {
+export function credentialsChanged(providerId: string, options?: { notifyLoginSync?: boolean }): void {
   bumpOpenCodeCredentialsGeneration();
   clearOpenCodeInventoryCache();
   // Routes into other harnesses copied the in-use login's token; the next
   // launch must read the login that is in use now.
   for (const sourceKey of providerId === "opencode" ? ["opencode", "opencode-go"] : [providerId]) {
     forgetRouteSecretsForSource(sourceKey);
+  }
+  if (options?.notifyLoginSync && providerId === "opencode") {
+    noteProviderLoginChanged("opencode");
+    restartProviderRuntimesWhenIdle("opencode");
   }
 }
 
@@ -249,7 +255,7 @@ export async function activateOpenCodeAccount(
   } catch (err) {
     return { ok: false, error: `OpenCode could not switch to ${credential.label}: ${errorMessage(err)}` };
   }
-  credentialsChanged(credential.integrationId);
+  credentialsChanged(credential.integrationId, { notifyLoginSync: true });
   probeInventoryInBackground(deps, credential.integrationId);
   return { ok: true };
 }
@@ -305,7 +311,7 @@ export async function removeOpenCodeAccount(
     return { ok: false, error: `OpenCode could not sign ${credential.label} out: ${errorMessage(err)}` };
   }
   if (remaining) writeAppliedKeys(remaining.map(cloudLoginKey), deps);
-  credentialsChanged(credential.integrationId);
+  credentialsChanged(credential.integrationId, { notifyLoginSync: true });
   probeInventoryInBackground(deps, credential.integrationId);
   return { ok: true };
 }
@@ -359,7 +365,7 @@ export async function connectOpenCodeCloudLogin(
     const next = [...synced.filter((entry) => cloudLoginKey(entry) !== key), login];
     if (writeSyncedCloudLogins(deps, next)) writeAppliedKeys(next.map(cloudLoginKey), deps);
   }
-  credentialsChanged(providerId);
+  credentialsChanged(providerId, { notifyLoginSync: true });
   probeInventoryInBackground(deps, providerId);
   const created = readOpenCodeCredentials().find((credential) => credentialCloudKey(credential) === key);
   return { ok: true, ...(created ? { accountId: created.id } : {}) };

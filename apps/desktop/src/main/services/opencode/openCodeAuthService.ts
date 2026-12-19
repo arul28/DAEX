@@ -22,6 +22,8 @@ import type {
 } from "../../../shared/types/config";
 import { isAllowedOpenCodeOAuthUrl } from "../../../shared/opencodeOAuth";
 import { deleteApiKey as deleteStoredApiKey, storeApiKey as storeStoredApiKey } from "../ai/apiKeyStore";
+import { noteProviderLoginChanged } from "../ai/providerLoginChanged";
+import { restartProviderRuntimesWhenIdle } from "../providerLogins/providerLoginHooks";
 import {
   mapOpenCodeIntegrationAuthMethods,
   openCodeAuthMethodsFromIntegrations,
@@ -210,6 +212,14 @@ async function pollStatus(
     if (state.status === "complete") {
       // The new login is now the provider's login in use.
       bumpOpenCodeCredentialsGeneration();
+      clearOpenCodeInventoryCache();
+      for (const sourceKey of providerId === "opencode" ? ["opencode", "opencode-go"] : [providerId]) {
+        forgetRouteSecretsForSource(sourceKey);
+      }
+      if (providerId === "opencode") {
+        noteProviderLoginChanged("opencode");
+        restartProviderRuntimesWhenIdle("opencode");
+      }
       finishFlow(providerId, "connected");
       void probeOpenCodeProviderInventory({
         projectRoot: deps.projectRoot,
@@ -416,6 +426,10 @@ export async function clearProviderKey(
     }
     // The deleted ADE key must also leave a running server's config.
     await refreshRunningServerConfig(deps);
+    if (providerId === "opencode") {
+      noteProviderLoginChanged("opencode");
+      restartProviderRuntimesWhenIdle("opencode");
+    }
     return { ok: true };
   } catch (err) {
     return { ok: false, error: `OpenCode could not remove the ${providerId} sign-in: ${errorMessage(err)}` };

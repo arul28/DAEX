@@ -378,7 +378,10 @@ export function antigravityKeyringItemExists(
   if (keyringCache && Date.now() - keyringCache.at < keyringCache.ttlMs) return Promise.resolve(keyringCache.present === true);
   if (keyringInFlight) return keyringInFlight;
   const probe = keyringPresenceProbe(platform, env);
-  if (!probe) return Promise.resolve(false);
+  if (!probe) {
+    keyringCache = { at: Date.now(), ttlMs: KEYRING_CACHE_MS, present: false, createdAtMs: null };
+    return Promise.resolve(false);
+  }
   const generation = keyringGeneration;
   const asked = offThreadSpawnEnabled()
     ? execFileOffThread(probe.command, probe.args, { timeoutMs: 2_000, maxBuffer: 512 * 1024 }).then((result) => {

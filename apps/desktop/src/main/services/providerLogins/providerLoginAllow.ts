@@ -22,6 +22,12 @@ import type {
   ProviderLoginStatus,
 } from "../../../shared/types/providerLogins";
 import {
+  appliedEntryUnchanged,
+  hasAppliedTargets,
+  removeApplied,
+  writeAppliedState,
+} from "./providerLoginApply";
+import {
   antigravityBundle,
   antigravitySlotFromLogin,
   carryRow,
@@ -56,7 +62,12 @@ import {
   type SyncShared,
   type VaultRow,
 } from "./providerLoginSyncShared";
-import { antigravityKeyringItemExists, invalidateAntigravityAuthCache, peekAntigravityKeyringPresent } from "../ai/antigravityAuth";
+import {
+  antigravityKeyringItemExists,
+  invalidateAntigravityAuthCache,
+  peekAntigravityKeyringCreatedAtMs,
+  peekAntigravityKeyringPresent,
+} from "../ai/antigravityAuth";
 import { ghHostsFiles } from "../shared/providerConfigHomes";
 import { BRAND } from "../../../shared/brand";
 
@@ -182,9 +193,37 @@ export function createAllow(s: SyncShared) {
     } catch (error) {
       deps.logger.warn("provider_login.state_write_failed", { code: (error as NodeJS.ErrnoException)?.code ?? null });
     }
+    // The OS keyring takes precedence over Antigravity's token file. Drop any
+    // applied file entry that this allowed keyring login now shadows so it
+    // cannot remain stale in applied.json and masquerade as an active account.
+    while (s.inFlight) await s.inFlight.catch(() => undefined);
+    const applied = await jobs.loadApplied(accountUserId);
+    const shadowed = applied.applied.antigravity;
+    if (shadowed) {
+      if (hasAppliedTargets(shadowed) && appliedEntryUnchanged(shadowed)) {
+        await removeApplied(shadowed).catch((error: unknown) => {
+          deps.logger.warn("provider_login.remove_failed", {
+            provider: "antigravity",
+            place: "antigravity",
+            code: (error as NodeJS.ErrnoException)?.code ?? null,
+          });
+        });
+      }
+      delete applied.applied.antigravity;
+      s.localStates.get("antigravity")?.delete("applied:antigravity");
+      s.appliedLoginHashes = new Set(Object.values(applied.applied).flatMap((entry) => entry.loginHashes ?? []));
+      try {
+        writeAppliedState(deps.adeDir, applied);
+      } catch (error) {
+        deps.logger.warn("provider_login.applied_write_failed", { code: (error as NodeJS.ErrnoException)?.code ?? null });
+      }
+    }
     notifyProviderLoginsChanged();
     return await jobs.status("antigravity");
   }
+
+  /** Tolerance when comparing macOS Keychain creation time (`cdat`) to `allowedAt`. */
+  const KEYCHAIN_CREATED_SKEW_MS = 5_000;
 
   /** The keyring part of a provider's status, on a person's own desktop only, and the key the last Allow wrote while it is in the account. */
   function keychainStatus(
@@ -195,13 +234,16 @@ export function createAllow(s: SyncShared) {
     if (provider !== "antigravity" || !isKeyringPlatform(platform) || deps.cloudComputer || deps.staticOff) return null;
     const accountUserId = deps.accountUserId();
     const allowed = accountUserId ? loadState(accountUserId).keychain?.antigravity ?? null : null;
-    const stillThere = Boolean(allowed && vault?.list(ACCOUNT_SCOPE_ALL).some((row) =>
-      row.kind === PROVIDER_LOGIN_VAULT_KIND && row.key === allowed.key && !row.deleted));
-    const allowedAt = allowed && stillThere ? new Date(allowed.allowedAt) : null;
     // Whether the item is there, from the attribute-only check (no secret, no
     // prompt). Unknown starts that check, so the next status read knows.
     const present = peekAntigravityKeyringPresent();
-    if (present === null) void antigravityKeyringItemExists().catch(() => undefined);
+    if (present === null) void antigravityKeyringItemExists(ctx.env, platform).catch(() => undefined);
+    const createdAtMs = present === true ? peekAntigravityKeyringCreatedAtMs() : null;
+    const superseded = present === false
+      || (allowed != null && createdAtMs !== null && createdAtMs > allowed.allowedAt + KEYCHAIN_CREATED_SKEW_MS);
+    const stillThere = Boolean(allowed && !superseded && vault?.list(ACCOUNT_SCOPE_ALL).some((row) =>
+      row.kind === PROVIDER_LOGIN_VAULT_KIND && row.key === allowed.key && !row.deleted));
+    const allowedAt = allowed && stillThere ? new Date(allowed.allowedAt) : null;
     return {
       part: {
         store: KEYRING_STORE[platform],
