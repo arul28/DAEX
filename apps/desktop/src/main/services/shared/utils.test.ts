@@ -807,7 +807,7 @@ describe("signalChildProcessTree", () => {
   // has been reaped, so signalling it would force-kill whatever process now
   // holds that number -- and every descendant of it.
   const killableChild = (overrides: Partial<{
-    pid: number;
+    pid: number | undefined;
     exitCode: number | null;
     signalCode: NodeJS.Signals | null;
   }> = {}) => {
@@ -815,7 +815,9 @@ describe("signalChildProcessTree", () => {
     return {
       kills,
       child: {
-        pid: 999_999,
+        // Omit a synthetic OS pid for live-child tests so POSIX `kill(-pid)`
+        // and Windows async `taskkill /PID` never target a real process.
+        pid: undefined as number | undefined,
         exitCode: null as number | null,
         signalCode: null as NodeJS.Signals | null,
         stdin: null,
@@ -831,13 +833,13 @@ describe("signalChildProcessTree", () => {
   };
 
   it("refuses a child that already exited", () => {
-    const { child, kills } = killableChild({ exitCode: 0 });
+    const { child, kills } = killableChild({ pid: 999_999, exitCode: 0 });
     expect(signalChildProcessTree(child, "SIGTERM")).toBe(false);
     expect(kills).toEqual([]);
   });
 
   it("refuses a child that was already signalled", () => {
-    const { child, kills } = killableChild({ signalCode: "SIGKILL" });
+    const { child, kills } = killableChild({ pid: 999_999, signalCode: "SIGKILL" });
     expect(signalChildProcessTree(child, "SIGKILL")).toBe(false);
     expect(kills).toEqual([]);
   });
@@ -856,7 +858,7 @@ describe("signalChildProcessTree", () => {
   it("signals a child whose handle does not expose exitCode or signalCode", () => {
     const kills: NodeJS.Signals[] = [];
     const child = {
-      pid: 999_999,
+      pid: undefined,
       stdin: null,
       stdout: null,
       stderr: null,
@@ -877,7 +879,7 @@ describe("terminateChildProcessTree", () => {
     try {
       const kills: NodeJS.Signals[] = [];
       const child = {
-        pid: 999_999,
+        pid: undefined as number | undefined,
         exitCode: null as number | null,
         signalCode: null as NodeJS.Signals | null,
         stdin: null,

@@ -22,7 +22,7 @@ const noopLogger = {
  * whose stdout it can write. Everything below asserts on the NDJSON that
  * crosses that boundary, because that IS the contract.
  */
-function fakeHelperProcess(): ChildProcess & { writeLine: (value: unknown) => void; lines: () => string[] } {
+function fakeHelperProcess(pid?: number): ChildProcess & { writeLine: (value: unknown) => void; lines: () => string[] } {
   const child = new EventEmitter() as ChildProcess & { writeLine: (value: unknown) => void; lines: () => string[] };
   const stdin = new PassThrough();
   const stdout = new PassThrough();
@@ -36,7 +36,13 @@ function fakeHelperProcess(): ChildProcess & { writeLine: (value: unknown) => vo
   child.stdin = stdin as unknown as ChildProcess["stdin"];
   child.stdout = stdout as unknown as ChildProcess["stdout"];
   child.stderr = stderr as unknown as ChildProcess["stderr"];
-  Object.assign(child, { pid: 5150, exitCode: null, signalCode: null });
+  // Default to no synthetic OS pid so dispose()'s delayed kill timer never
+  // sends SIGKILL to a real process group; mirror Node's ChildProcess by
+  // stamping exitCode/signalCode when exit fires.
+  Object.assign(child, { pid, exitCode: null, signalCode: null });
+  child.on("exit", (code: number | null, signal: NodeJS.Signals | null) => {
+    Object.assign(child, { exitCode: code, signalCode: signal });
+  });
   child.kill = (() => true) as ChildProcess["kill"];
   child.writeLine = (value: unknown) => stdout.write(`${JSON.stringify(value)}\n`);
   child.lines = () => [...written];
@@ -258,7 +264,7 @@ describe("simHelperClient protocol", () => {
   it("announces an unexpected exit with the dead pid, and stays quiet on dispose", async () => {
     // The service keys stream state on the helper's pid. Without this event a
     // restarted helper left the lane saying `running` on a dead port.
-    const child = fakeHelperProcess();
+    const child = fakeHelperProcess(5150);
     const client = createSimHelperClient({
       binaryPath: __filename,
       logger: noopLogger,
