@@ -18,7 +18,7 @@ function storedMode(): boolean | undefined {
   try { return window.localStorage.getItem(KEY) === "1"; } catch { return undefined; }
 }
 
-function enabled() {
+export function isStreamerModeEnabled() {
   return memoryOnly ?? storedMode() ?? false;
 }
 
@@ -43,7 +43,7 @@ function subscribe(notify: () => void) {
 }
 
 export function useStreamerMode() {
-  return useSyncExternalStore(subscribe, enabled, () => false);
+  return useSyncExternalStore(subscribe, isStreamerModeEnabled, () => false);
 }
 
 export function useStreamerModeWindowOnly() {

@@ -245,6 +245,14 @@ final class LaneShareSheetModel {
 
   // MARK: Invite
 
+  // Both the keyboard and the button submit here, including shares that
+  // don't need a high-risk confirmation. Deny and Stop sharing stay usable.
+  private func canVerifyRecipient(_ label: String) -> Bool {
+    guard StreamerMode.hidesAddress(label) else { return true }
+    formError = "Stop sharing your screen and turn off Streamer mode to verify the email address."
+    return false
+  }
+
   func invite(sync: SyncService) {
     guard !isBusy, !blocked else { return }
     guard let receiver else {
@@ -258,6 +266,7 @@ final class LaneShareSheetModel {
       formError = "Guest limit reached (\(laneShareMaxGuests)). Remove someone to invite another."
       return
     }
+    guard canVerifyRecipient(receiver.label) else { return }
     let already: Bool
     switch receiver {
     case .email(let address):
@@ -439,7 +448,7 @@ final class LaneShareSheetModel {
   // MARK: One person
 
   func save(_ entry: LaneShareGivenEntry, sync: SyncService) {
-    guard !isBusy, !blocked, isDirty(entry) else { return }
+    guard !isBusy, !blocked, isDirty(entry), canVerifyRecipient(entry.displayName) else { return }
     let next = shownRights(entry)
     let nextRisk = next.risk
     let wasHigh = entry.rights.map { $0.risk.level == .high } ?? false
@@ -487,7 +496,7 @@ final class LaneShareSheetModel {
     guard let email = entry.receiverEmail?.trimmingCharacters(in: .whitespacesAndNewlines), !email.isEmpty else {
       return nil
     }
-    guard !isBusy, !blocked, scopeIsCurrent(sync) else { return nil }
+    guard !isBusy, !blocked, scopeIsCurrent(sync), canVerifyRecipient(entry.displayName) else { return nil }
     busy = "resend"
     formError = nil
     defer { busy = nil }

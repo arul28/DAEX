@@ -323,7 +323,7 @@ struct ProviderCloudProviderPage: View {
   @AppStorage(StreamerMode.key) private var streamerMode = false
   @ObservedObject var model: ProviderLoginsModel
   let provider: String
-  @State private var confirming: ProviderLoginsPhoneStatus.SignIn?
+  @State private var confirming: (card: ProviderLoginsPhoneStatus.SignIn, number: Int)?
 
   var body: some View {
     // Once the banner shows, it carries the name: the bar shows no second,
@@ -375,14 +375,15 @@ struct ProviderCloudProviderPage: View {
         } else {
           ADESettingsSection("Sign-ins in your \(Brand.name) account") {
             VStack(spacing: 10) {
-              ForEach(cards) { card in
+              ForEach(Array(cards.enumerated()), id: \.element.id) { index, card in
                 ProviderSignInCardView(
                   signIn: card,
+                  number: index + 1,
                   badge: card.inUseOnCloud ? .inUse("In use on \(Brand.cloudName)") : card.onForCloud ? .action("Use on \(Brand.cloudName)") : .off,
                   lines: [],
                   busy: model.busy.contains(card.key),
                   canWrite: model.canWrite,
-                  onAction: { confirming = card },
+                  onAction: { confirming = (card, index + 1) },
                   toggle: (label: "On for \(Brand.cloudName)", isOn: card.onForCloud, set: { next in Task { await model.setCloud(card, on: next) } })
                 )
               }
@@ -403,12 +404,12 @@ struct ProviderCloudProviderPage: View {
     }
     .tint(SettingsProviderBrand.of(provider).accent)
     .confirmationDialog(
-      confirming.map { "Use \(streamerMode ? "this sign-in" : $0.name) on \(Brand.cloudName)?" } ?? "",
+      confirming.map { "Use \(streamerMode ? "Sign-in \($0.number)" : $0.card.name) on \(Brand.cloudName)?" } ?? "",
       isPresented: Binding(get: { confirming != nil }, set: { if !$0 { confirming = nil } }),
       titleVisibility: .visible,
       presenting: confirming
-    ) { card in
-      Button("Use it") { Task { await model.use(card) } }
+    ) { choice in
+      Button("Use it") { Task { await model.use(choice.card) } }
       Button("Cancel", role: .cancel) {}
     } message: { _ in
       Text("A turn that runs now finishes on the sign-in it started with. The next message on \(Brand.cloudName) uses this one.")
@@ -513,12 +514,13 @@ struct ProviderMachineSignIns: View {
           }
         } else {
           VStack(spacing: 10) {
-            ForEach(cards) { card in
+            ForEach(Array(cards.enumerated()), id: \.element.id) { index, card in
               let inUseHere = status.thisComputer.cloudComputer
                 ? card.inUseOnCloud
                 : row.local.key == card.key
               ProviderSignInCardView(
                 signIn: card,
+                number: index + 1,
                 badge: inUseHere ? .inUse("In use here") : .none,
                 lines: (inUseHere ? [] : ["To use it here, sign in on \(machineName)."])
                   + (cloudOn && card.inUseOnCloud ? ["In use on \(Brand.cloudName)"] : []),
@@ -547,12 +549,17 @@ struct ProviderSignInCardView: View {
   }
 
   let signIn: ProviderLoginsPhoneStatus.SignIn
+  let number: Int
   let badge: Badge
   let lines: [String]
   let busy: Bool
   let canWrite: Bool
   let onAction: () -> Void
   let toggle: (label: String, isOn: Bool, set: (Bool) -> Void)?
+
+  private var title: String {
+    streamerMode ? "Sign-in \(number)" : signIn.title
+  }
 
   private var marked: Bool {
     if case .inUse = badge { return true }
@@ -563,7 +570,7 @@ struct ProviderSignInCardView: View {
     let shape = RoundedRectangle(cornerRadius: ADEKit.radius, style: .continuous)
     VStack(alignment: .leading, spacing: 8) {
       HStack(alignment: .firstTextBaseline, spacing: 8) {
-        Text(streamerMode ? StreamerMode.hidden : signIn.title)
+        Text(title)
           .font(.system(size: 14.5, weight: .semibold))
           .foregroundStyle(signIn.onForCloud ? ADEColor.textPrimary : ADEColor.textSecondary)
           .lineLimit(1)
@@ -608,7 +615,7 @@ struct ProviderSignInCardView: View {
           }
         }
         .accessibilityElement(children: .combine)
-        .accessibilityLabel("\(toggle.label): \(streamerMode ? StreamerMode.hidden : signIn.title)")
+        .accessibilityLabel("\(toggle.label): \(title)")
       }
     }
     .padding(ADEKit.inset)

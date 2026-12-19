@@ -845,6 +845,10 @@ after turning it on. Switch it off there to restore the usual view.
   folder fields in the app. A number distinguishes each provider account in
   a menu. Check the account with the switch off if you need its identity.
   The phone does not scan messages or file contents.
+- If an email address is the only way to identify a recipient, stop sharing
+  your screen and switch off Streamer mode before granting or changing
+  access. You can still deny requests, stop sharing a lane or invite a
+  visible GitHub handle with `@username`.
 - Each installation or browser profile remembers its own choice. The switch
   defaults to off and stays out of shared appearance settings. A window
   connected to another machine follows the setting on the device showing it.

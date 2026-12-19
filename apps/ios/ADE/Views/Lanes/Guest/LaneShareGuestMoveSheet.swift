@@ -31,6 +31,8 @@ struct LaneShareGuestMoveSheet: View {
   private var store: LaneShareGuestStore { .shared }
   private var syncService: SyncService { syncPublishes.service }
 
+  private var ownerName: String { StreamerMode.participant(store.activeOwnerName) }
+
   private var offer: LaneShareMoveView? {
     guard let move = store.activeMove, move.direction == .toGuest, move.stage == .offered else { return nil }
     return move
@@ -135,7 +137,7 @@ struct LaneShareGuestMoveSheet: View {
       Button("Decline", role: .destructive) { start { try await store.declineMove() } }
       Button("Cancel", role: .cancel) {}
     } message: {
-      Text("The chat stays on \(store.activeOwnerName)'s computer.")
+      Text("The chat stays on \(ownerName)'s computer.")
     }
   }
 
@@ -191,16 +193,17 @@ struct LaneShareGuestMoveSheet: View {
 
   @ViewBuilder
   private func offerSections(_ offer: LaneShareMoveView) -> some View {
+    let sender = StreamerMode.participant(offer.starterName ?? store.activeOwnerName)
     Section {
       HStack(alignment: .top, spacing: 12) {
         LaneShareMonogramView(
-          name: offer.starterName ?? store.activeOwnerName,
-          seed: (offer.starterName ?? store.activeOwnerName).lowercased(),
+          name: sender,
+          seed: sender.lowercased(),
           size: 36,
           ringed: true
         )
         VStack(alignment: .leading, spacing: 3) {
-          Text("\(offer.starterName ?? store.activeOwnerName) wants to move a chat to you")
+          Text("\(sender) wants to move a chat to you")
             .font(.system(size: 15, weight: .semibold))
             .foregroundStyle(ADEColor.textPrimary)
             .fixedSize(horizontal: false, vertical: true)
@@ -266,7 +269,7 @@ struct LaneShareGuestMoveSheet: View {
             .adeSettingsListRow()
         }
       } header: {
-        ADESettingsHeader("\(store.activeOwnerName) keeps")
+        ADESettingsHeader("\(ownerName) keeps")
       }
     }
     Section {
@@ -353,7 +356,7 @@ struct LaneShareGuestMoveSheet: View {
     switch shareBack {
     case .offered:
       let title = offer.rights?.matchingPreset?.title ?? "Custom"
-      return "\(title) access, as requested by \(store.activeOwnerName)."
+      return "\(title) access, as requested by \(ownerName)."
     case .role(let role): return role.hint
     case .off: return "Not shared back. You can share it later."
     }
@@ -372,6 +375,12 @@ struct LaneShareGuestMoveSheet: View {
   private func accept(_ offer: LaneShareMoveView) {
     guard let destination = selected(in: receiving) else { return }
     let rights = shareBackRights(offer)
+    let sender = (offer.starterName ?? store.activeEntry?.giverLabel ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    if rights != nil, let email = offer.shareBackEmail,
+       StreamerMode.hidesAddress(sender.isEmpty ? email : sender) {
+      localErrorMessage = "Turn off Share back, or stop sharing your screen and turn off Streamer mode to verify the owner."
+      return
+    }
     // The end is relative to the tap, like the desktop's.
     let endsAt = rights == nil ? nil : shareBackEnd.endsAt()
     start {
@@ -396,7 +405,7 @@ struct LaneShareGuestMoveSheet: View {
   @ViewBuilder
   private var sendSections: some View {
     Section {
-      Text("Send a chat with its branch and history to \(store.activeOwnerName). They approve before it moves.")
+      Text("Send a chat with its branch and history to \(ownerName). They approve before it moves.")
         .font(.system(size: 14))
         .foregroundStyle(ADEColor.textSecondary)
         .fixedSize(horizontal: false, vertical: true)
@@ -461,7 +470,7 @@ struct LaneShareGuestMoveSheet: View {
             Image(systemName: "paperplane.fill")
               .font(.system(size: 13, weight: .semibold))
           }
-          Text("Send to \(store.activeOwnerName)")
+          Text("Send to \(ownerName)")
         }
       }
       .buttonStyle(LaneShareTactileButtonStyle(prominent: true, wide: true))
