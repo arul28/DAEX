@@ -876,7 +876,7 @@ export function createMacDesktopInput(deps: MacDesktopInputDeps) {
       ? postedAnywayNextStep(background)
       : null;
     const openSavePanel = driverOpenSavePanel
-      || Boolean(findOpenSavePanelWindow(resolvedAgainst) || findOpenSavePanelWindow(observation));
+      || Boolean(findOpenSavePanelWindow(observation));
     const next = ignoredHint ?? macDesktopNextStep({
       action: args.action,
       mode: deliveredMode,

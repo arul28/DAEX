@@ -404,7 +404,9 @@ export async function runAscCli(
     };
 
     const runWithEnv = async (): Promise<{ output: string; exitCode: number }> => {
-      if (!keyless && allowLocalAscLogin && here?.state !== "ready") {
+      const explicitLocalProfile = !teamSelector
+        && forwardedArgs.some((arg) => arg === "--profile" || arg.startsWith("--profile="));
+      if (!keyless && allowLocalAscLogin && (here?.state !== "ready" || explicitLocalProfile)) {
         // User explicitly opted into this computer's local `asc` login / Keychain / web session.
         return await runChild(ascLocalLoginEnv(process.env));
       }

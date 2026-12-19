@@ -51,6 +51,25 @@ const ASC_INHERITED_AUTH_ENV = /^ASC_(?:PROFILE|KEY_ID|KEY_TYPE|ISSUER_ID|PRIVAT
 /** API-key/isolation vars stripped when injecting a DAEX `.p8` key while keeping local Keychain & web sessions opted in. */
 const ASC_LOCAL_LOGIN_KEY_OVERRIDE_ENV = /^ASC_(?:PROFILE|KEY_ID|KEY_TYPE|ISSUER_ID|PRIVATE_KEY(?:_PATH|_B64)?|BEARER_TOKEN(?:_COMMAND)?|STRICT_AUTH|BYPASS_KEYCHAIN|TELEMETRY_DISABLED)$/i;
 
+function filterAscEnv(
+  base: NodeJS.ProcessEnv,
+  stripPattern: RegExp,
+  overrides: Record<string, string | undefined>,
+): NodeJS.ProcessEnv {
+  const overrideUpper = new Set(Object.keys(overrides).map((k) => k.toUpperCase()));
+  const env: NodeJS.ProcessEnv = {};
+  for (const [name, value] of Object.entries(base)) {
+    const upper = name.toUpperCase();
+    if (stripPattern.test(upper)) continue;
+    if (overrideUpper.has(upper)) continue;
+    env[name] = value;
+  }
+  for (const [name, value] of Object.entries(overrides)) {
+    if (value !== undefined) env[name] = value;
+  }
+  return env;
+}
+
 /**
  * Strip inherited ASC auth/config variables case-insensitively along with any
  * casing variant of keys in `overrides`, then apply `overrides`.
@@ -59,18 +78,7 @@ export function stripAscEnvVars(
   base: NodeJS.ProcessEnv,
   overrides: Record<string, string | undefined>,
 ): NodeJS.ProcessEnv {
-  const overrideUpper = new Set(Object.keys(overrides).map((k) => k.toUpperCase()));
-  const env: NodeJS.ProcessEnv = {};
-  for (const [name, value] of Object.entries(base)) {
-    const upper = name.toUpperCase();
-    if (ASC_INHERITED_AUTH_ENV.test(upper)) continue;
-    if (overrideUpper.has(upper)) continue;
-    env[name] = value;
-  }
-  for (const [name, value] of Object.entries(overrides)) {
-    if (value !== undefined) env[name] = value;
-  }
-  return env;
+  return filterAscEnv(base, ASC_INHERITED_AUTH_ENV, overrides);
 }
 
 /**
@@ -116,24 +124,12 @@ export function ascLocalLoginEnv(
   base: NodeJS.ProcessEnv,
   options?: { readOnly?: boolean; extra?: Record<string, string | undefined> },
 ): NodeJS.ProcessEnv {
-  const overrides: Record<string, string | undefined> = {
+  return filterAscEnv(base, /^ASC_BYPASS_KEYCHAIN$/i, {
     DO_NOT_TRACK: "1",
     ASC_TELEMETRY_DISABLED: "1",
     ...(options?.readOnly ? { ASC_READ_ONLY: "1", ASC_SPINNER_DISABLED: "1" } : {}),
     ...(options?.extra ?? {}),
-  };
-  const overrideUpper = new Set(Object.keys(overrides).map((k) => k.toUpperCase()));
-  const env: NodeJS.ProcessEnv = {};
-  for (const [name, value] of Object.entries(base)) {
-    const upper = name.toUpperCase();
-    if (upper === "ASC_BYPASS_KEYCHAIN") continue;
-    if (overrideUpper.has(upper)) continue;
-    env[name] = value;
-  }
-  for (const [name, value] of Object.entries(overrides)) {
-    if (value !== undefined) env[name] = value;
-  }
-  return env;
+  });
 }
 
 /**
@@ -146,26 +142,14 @@ export function ascChildEnvWithLocalLogin(
   base: NodeJS.ProcessEnv,
   credential: AppStoreConnectVaultCredential,
 ): NodeJS.ProcessEnv {
-  const overrides: Record<string, string> = {
+  return filterAscEnv(base, ASC_LOCAL_LOGIN_KEY_OVERRIDE_ENV, {
     DO_NOT_TRACK: "1",
     ASC_TELEMETRY_DISABLED: "1",
     ASC_KEY_TYPE: "team",
     ASC_KEY_ID: credential.keyId,
     ASC_ISSUER_ID: credential.issuerId,
     ASC_PRIVATE_KEY: credential.privateKeyPem,
-  };
-  const overrideUpper = new Set(Object.keys(overrides).map((k) => k.toUpperCase()));
-  const env: NodeJS.ProcessEnv = {};
-  for (const [name, value] of Object.entries(base)) {
-    const upper = name.toUpperCase();
-    if (ASC_LOCAL_LOGIN_KEY_OVERRIDE_ENV.test(upper)) continue;
-    if (overrideUpper.has(upper)) continue;
-    env[name] = value;
-  }
-  for (const [name, value] of Object.entries(overrides)) {
-    env[name] = value;
-  }
-  return env;
+  });
 }
 
 /**

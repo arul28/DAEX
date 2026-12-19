@@ -161,17 +161,17 @@ export function parseLastActiveTest(output: string): string | null {
       markFinished(match[1]!.trim());
       continue;
     }
-    match = /Test (?!run with)(?!Case ')(?!case ')(.+?) started\.$/u.exec(line);
+    match = /Test (?!run\s+started\.$)(?!run with\b)(?!Suite\b)(?!Case ')(?!case ')(.+?) started\.$/u.exec(line);
     if (match) {
       markStarted(unquoteSwiftTestName(match[1]!));
       continue;
     }
-    match = /Test (?!run with)(?!Case ')(?!case ')(.+?) (?:passed|failed) after [\d.]+ seconds?/u.exec(line);
+    match = /Test (?!run with\b)(?!Suite\b)(?!Case ')(?!case ')(.+?) (?:passed|failed) after [\d.]+ seconds?/u.exec(line);
     if (match) {
       markFinished(unquoteSwiftTestName(match[1]!));
       continue;
     }
-    match = /Test (?!run with)(?!Case ')(?!case ')(.+?) skipped(?:[:.]|$)/u.exec(line);
+    match = /Test (?!run with\b)(?!Suite\b)(?!Case ')(?!case ')(.+?) skipped(?:[:.]|$)/u.exec(line);
     if (match) {
       markFinished(unquoteSwiftTestName(match[1]!));
     }
@@ -271,6 +271,13 @@ function xcodebuildTestTotal(output: string): { executed: number; failed: number
       if (match[2] === "passed") passed += 1;
       else if (match[2] === "failed") failed += 1;
       else skipped += 1;
+    }
+    if (passed + failed + skipped === 0) {
+      for (const match of output.matchAll(/Test case '([^']+)' (passed|failed|skipped) on /g)) {
+        if (match[2] === "passed") passed += 1;
+        else if (match[2] === "failed") failed += 1;
+        else skipped += 1;
+      }
     }
     const completed = passed + failed + skipped;
     if (completed > 0) {

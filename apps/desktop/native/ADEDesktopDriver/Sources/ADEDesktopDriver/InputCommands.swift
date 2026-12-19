@@ -585,6 +585,9 @@ extension DriverRuntime {
                 modifiers: modifiers,
                 targetPid: targetPid
             )
+            if isOpenSavePanelTarget {
+                return ["resolvedIndex": resolvedIndex, "openSavePanel": .bool(true)]
+            }
         case "type":
             guard let targetPid = WindowHitTest.frontmostPid(in: hitCandidates()) else {
                 throw DriverError(
