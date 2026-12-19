@@ -8,6 +8,7 @@
 import fs from "node:fs";
 import { nonAsarFs } from "./nonAsarFs";
 import path from "node:path";
+import { promisify } from "node:util";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { spawnAsync } from "./childProcessTree";
 import { AdeExpectedError, markExpected } from "../../../shared/expectedError";
@@ -118,6 +119,30 @@ export function parseDiffNameOnly(stdout: string): string[] {
   return stdout.split("\0").filter((name) => name.length > 0);
 }
 
+/** git status --porcelain=v1 -z gives the destination first and the
+ * source in a separate field. Spaces, arrows and newlines are filename
+ * characters. A capped response must never turn a partial path into a file. */
+export function* gitStatusRecordsZ(stdout: string): Generator<{ code: string; path: string; oldPath?: string }> {
+  let start = 0;
+  while (start < stdout.length) {
+    const end = stdout.indexOf("\0", start);
+    if (end < 0) return;
+    const record = stdout.slice(start, end);
+    start = end + 1;
+    if (record.length < 4 || record[2] !== " ") continue;
+    const code = record.slice(0, 2);
+    const path = record.slice(3);
+    if (code.includes("R") || code.includes("C")) {
+      const sourceEnd = stdout.indexOf("\0", start);
+      if (sourceEnd < 0) return;
+      yield { code, path, oldPath: stdout.slice(start, sourceEnd) };
+      start = sourceEnd + 1;
+    } else {
+      yield { code, path };
+    }
+  }
+}
+
 /** Distinct paths from `git diff --name-only -z`, sorted for display. */
 export function parseDiffNameOnlySorted(stdout: string): string[] {
   return Array.from(new Set(parseDiffNameOnly(stdout))).sort((a, b) => a.localeCompare(b));
@@ -199,6 +224,16 @@ function realpathExisting(filePath: string): string {
   }
 }
 
+/** The same Windows reparse-point fallback for nonblocking callers. */
+export async function realpathExistingAsync(filePath: string): Promise<string> {
+  try {
+    return await nonAsarFs.promises.realpath(filePath);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException | null)?.code !== "UNKNOWN") throw error;
+    return promisify(nonAsarFs.realpath)(filePath);
+  }
+}
+
 function candidateExpressionFromRoot(root: string, candidate: string): string {
   const normalizedRoot = path.resolve(root);
   if (path.isAbsolute(candidate)) return candidate;
@@ -213,7 +248,7 @@ function splitPathSegments(filePath: string): { root: string; segments: string[]
   const remainder = filePath.slice(parsed.root.length);
   return {
     root: parsed.root,
-    segments: remainder.split(/[\\/]+/).filter((segment) => segment.length > 0),
+    segments: remainder.split(path.sep === "\\" ? /[\\/]+/ : /\/+/).filter((segment) => segment.length > 0),
   };
 }
 
@@ -688,6 +723,14 @@ export class FileTooLargeError extends Error {
   }
 }
 
+/** Check that an open descriptor still names the file at the checked path. */
+export function sameFileIdentity(opened: fs.Stats, current: fs.Stats): boolean {
+  // On Windows Node can report dev as 0 from stat and a volume serial from
+  // fstat. A zero on either side proves nothing. The file index must match.
+  const sameDevice = opened.dev === current.dev || opened.dev === 0 || current.dev === 0;
+  return sameDevice && opened.ino === current.ino;
+}
+
 /**
  * Read a regular file inside `root`, refusing symlinks out of it and a path
  * swapped during the open. `maxBytes` refuses a larger file with
@@ -720,11 +763,7 @@ export function readFileWithinRootSecure(
     }
     const currentPath = resolvePathWithinRoot(root, expectedPath, { allowMissing: false });
     const currentStat = nonAsarFs.statSync(currentPath);
-    // Node 22.13 on Windows reports `dev` as 0 from statSync but the volume
-    // serial from fstatSync, so a zero `dev` on either side proves nothing;
-    // the file index (`ino`) still has to match.
-    const sameDevice = openStat.dev === currentStat.dev || openStat.dev === 0 || currentStat.dev === 0;
-    if (!sameDevice || openStat.ino !== currentStat.ino) {
+    if (!sameFileIdentity(openStat, currentStat)) {
       throw new Error("Path changed during open");
     }
     if (options?.headBytes != null) {
@@ -986,9 +1025,18 @@ export function safeReadText(absPath: string, maxBytes: number): string {
 
 // ── Path normalization ─────────────────────────────────────────────
 
-/** Normalize a relative path to forward slashes, strip leading "./" or "/". */
+function stripRelativePrefix(relPath: string): string {
+  return relPath.replace(/^\.\/+/, "").replace(/^\/+/, "");
+}
+
+/** Normalize a portable path, including Windows separators received on another OS. */
 export function normalizeRelative(relPath: string): string {
-  return relPath.replace(/\\/g, "/").replace(/^\.\/+/, "").replace(/^\/+/, "");
+  return stripRelativePrefix(relPath.replace(/\\/g, "/"));
+}
+
+/** In an on-disk POSIX filename a backslash is data, even next to a real slash. */
+export function normalizeNativeRelative(relPath: string): string {
+  return path.sep === "\\" ? normalizeRelative(relPath) : stripRelativePrefix(relPath);
 }
 
 // ── Binary detection ───────────────────────────────────────────────
@@ -1000,11 +1048,7 @@ export function normalizeBranchName(ref: string): string {
 
 /** Returns true if the buffer contains a null byte in the first 8192 bytes. */
 export function hasNullByte(buf: Buffer): boolean {
-  const max = Math.min(buf.length, 8192);
-  for (let i = 0; i < max; i++) {
-    if (buf[i] === 0) return true;
-  }
-  return false;
+  return (buf.length <= 8192 ? buf : buf.subarray(0, 8192)).includes(0);
 }
 
 // ── Date/time helpers ───────────────────────────────────────────────

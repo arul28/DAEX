@@ -1187,6 +1187,9 @@ Related: [artifact-broker](./features/computer-use/artifact-broker.md),
 - On macOS DAEX prefers an installed Git over Apple's `/usr/bin/git`.
 - `gitOperationsService.ts` wraps every mutation in `runLaneOperation()`, which
   records an operation with pre and post HEAD.
+- Single-file actions validate the repository-relative name and pass it to Git
+  with `--literal-pathspecs`. Keep spaces and, on POSIX, backslashes. The `--`
+  separator alone still lets Git expand brackets and other patterns.
 
 ### 9.2 Process budget: concurrency ceiling and the repo-scoped cache
 

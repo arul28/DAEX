@@ -208,7 +208,10 @@ export function sweepsEveryProject(input: TypedToolInput): boolean {
 }
 
 function text(input: TypedToolInput, key: string): string | null {
-  return nonEmptyString(input[key]);
+  const value = input[key];
+  // File tools pass this on as a literal path, including any spaces at either end.
+  if (key === "path" && typeof value === "string" && value.trim()) return value;
+  return nonEmptyString(value);
 }
 
 function integer(input: TypedToolInput, key: string, fallback: number, max: number): number {
@@ -224,7 +227,7 @@ function integer(input: TypedToolInput, key: string, fallback: number, max: numb
 function word(input: TypedToolInput, key: string): { value: string } | { error: string } {
   const value = text(input, key);
   if (!value) return { error: `Pass \`${key}\`.` };
-  if (value.startsWith("-")) return { error: `\`${key}\` cannot start with "-".` };
+  if (value.trimStart().startsWith("-")) return { error: `\`${key}\` cannot start with "-".` };
   return { value };
 }
 
@@ -453,7 +456,7 @@ export const TYPED_TOOLS: readonly TypedTool[] = [
       const repo = word(input, "repo");
       if ("error" in repo) return repo;
       const argv = ["projects", "clone", repo.value];
-      const folder = text(input, "path");
+      const folder = nonEmptyString(input.path);
       if (folder) argv.push(freeText("--path", folder));
       const name = optionalWord(input, "name");
       if ("error" in name) return name;

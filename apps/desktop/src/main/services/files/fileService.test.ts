@@ -12,9 +12,10 @@ import { gitGrepArgs } from "./fileSearchIndexService";
 
 function createLaneServiceStub(rootPath: string) {
   return {
+    getLaneBaseAndBranch: () => ({ worktreePath: rootPath }),
     resolveWorkspaceById: vi.fn(() => ({
       id: "workspace-1",
-      laneId: "lane-1",
+      laneId: "workspace-1",
       rootPath,
     })),
     getFilesWorkspaces: vi.fn(() => []),
@@ -165,6 +166,9 @@ describe("fileService", () => {
         });
       }
       const service = createFileService({ laneService: createLaneServiceStub(rootPath) });
+      // A cold listing starts git status in the background. Finish that read
+      // first so Git cannot still hold the working directory during cleanup.
+      await service.refreshGitDecorations({ workspaceId: "workspace-1", forceFresh: true });
       const page = await service.listTreeChildren({ workspaceId: "workspace-1", parentPath });
       expect(page.children.map((child) => child.name).sort()).toEqual([...tracked, "new.ts"].sort());
     } finally {
@@ -200,7 +204,41 @@ describe("fileService", () => {
       expect(quick.some((item) => item.path === ".env")).toBe(false);
       const unicodeQuick = await service.quickOpen({ workspaceId: "workspace-1", query: "秘密", refuseIgnored: true });
       expect(unicodeQuick.some((item) => item.path.includes("秘密"))).toBe(false);
+
+      // A browser diff save can reach this warm index with no watcher attached.
+      const findNewFile = () => service.quickOpen({ workspaceId: "workspace-1", query: "new-file" });
+      service.writeTextAtomic({ laneId: "workspace-1", relPath: "src/new-file.ts", text: "saved" });
+      expect((await findNewFile()).map((item) => item.path)).toEqual(["src/new-file.ts"]);
+      const ignoreFile = fs.existsSync(path.join(rootPath, ".GITIGNORE")) ? ".GITIGNORE" : ".gitignore";
+      service.writeTextAtomic({ laneId: "workspace-1", relPath: ignoreFile, text: ".env\nsecrets/\nsrc/new-file.ts\n" });
+      expect(await findNewFile()).toEqual([]);
     } finally {
+      removeTestTree(rootPath);
+    }
+  });
+
+  it("does not search through a directory link after a save warmed the name index", async () => {
+    const rootPath = fs.mkdtempSync(path.join(os.tmpdir(), "ade-file-search-"));
+    const service = createFileService({ laneService: createLaneServiceStub(rootPath) });
+    const search = async () => (await service.searchText({
+      workspaceId: "workspace-1", query: "search sample", includeIgnored: true,
+    })).map((match) => match.path).sort();
+    try {
+      // Keep Git discovery inside this non-repository even with a custom TMPDIR.
+      vi.stubEnv("GIT_CEILING_DIRECTORIES", fs.realpathSync(path.dirname(rootPath)));
+      const source = path.join(rootPath, "source");
+      const alias = path.join(rootPath, "alias");
+      fs.mkdirSync(source);
+      fs.writeFileSync(path.join(source, "note.txt"), "search sample");
+      expect(await search()).toEqual(["source/note.txt"]);
+      service.writeTextAtomic({ laneId: "workspace-1", relPath: "alias/note.txt", text: "search sample" });
+      expect(await search()).toEqual(["alias/note.txt", "source/note.txt"]);
+      fs.renameSync(alias, path.join(rootPath, "saved"));
+      fs.symlinkSync(source, alias, "junction");
+      expect(await search()).toEqual(["source/note.txt"]);
+    } finally {
+      vi.unstubAllEnvs();
+      service.dispose();
       removeTestTree(rootPath);
     }
   });

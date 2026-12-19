@@ -1,7 +1,16 @@
-import type { FileContent } from "../../../../shared/types";
+import type { FileContent, GetFileDiffArgs, WriteTextAtomicArgs } from "../../../../shared/types";
 import type { SyncArtifactRange, SyncFileBlob } from "../../../../shared/types/sync";
 import type { AdeSyncClient, SupportedFileAction } from "../../sync";
 import type { AdapterProjectState } from "./projectState";
+
+// Older hosts trim path and split POSIX backslashes. Omit path for those
+// names so they refuse both the editable diff and the save. Never open a
+// neighbor's content and let the user edit it under the selected name.
+export function diffFileCommandArgs(args: GetFileDiffArgs | WriteTextAtomicArgs): Record<string, unknown> {
+  if (typeof args?.path !== "string" || (args.path === args.path.trim() && !args.path.includes("\\"))) return args;
+  const { path, ...rest } = args;
+  return { ...rest, relPath: path };
+}
 
 export function fileContentFromBlob(blob: SyncFileBlob): FileContent {
   return {

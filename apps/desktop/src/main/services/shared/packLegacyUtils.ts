@@ -6,7 +6,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import type { SessionDeltaSummary } from "../../../shared/types";
-import { parseNumstatRecordsZ, safeJsonParse } from "./utils";
+import { gitStatusRecordsZ, parseNumstatRecordsZ, safeJsonParse } from "./utils";
 
 // ── Row types ────────────────────────────────────────────────────────────────
 
@@ -93,14 +93,7 @@ export function parseNumStat(stdout: string): ParsedNumStat {
  */
 export function parsePorcelainPaths(stdout: string): string[] {
   const out = new Set<string>();
-  const records = stdout.split("\0");
-  for (let index = 0; index < records.length; index += 1) {
-    const record = records[index] ?? "";
-    if (record.length < 4) continue;
-    const code = record.slice(0, 2);
-    out.add(record.slice(3));
-    if (code.includes("R") || code.includes("C")) index += 1;
-  }
+  for (const { path } of gitStatusRecordsZ(stdout)) out.add(path);
   return [...out];
 }
 

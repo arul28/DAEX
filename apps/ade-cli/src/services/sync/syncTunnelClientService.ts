@@ -29,6 +29,7 @@ import {
   type TunnelExpoMetroHost,
 } from "./expoMetroTunnelHost";
 import type { MachinePowerSource } from "../power/machinePowerMonitor";
+import { sliceUtf8 } from "../../../../desktop/src/shared/utf8Text";
 import { BRAND } from "../../../../desktop/src/shared/brand";
 import { captureProblem } from "../../../../desktop/src/shared/sentry/capture";
 import { createRelayOutageReporter } from "./relayOutageReport";
@@ -612,9 +613,7 @@ function applicationCloseCode(code: unknown, fallback = RELAY_CLOSE_PARTNER_CLOS
 function sanitizedCloseReason(reason: unknown, fallback: string): string {
   const raw = typeof reason === "string" ? reason : Buffer.isBuffer(reason) ? reason.toString("utf8") : "";
   const clean = raw.replace(/[\u0000-\u001f\u007f]/g, " ").replace(/\s+/g, " ").trim() || fallback;
-  const encoded = Buffer.from(clean, "utf8");
-  if (encoded.byteLength <= MAX_CLOSE_REASON_BYTES) return clean;
-  return encoded.subarray(0, MAX_CLOSE_REASON_BYTES).toString("utf8").replace(/\uFFFD$/, "").trimEnd();
+  return sliceUtf8(clean, MAX_CLOSE_REASON_BYTES, "start").trimEnd();
 }
 
 /**

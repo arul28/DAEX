@@ -92,7 +92,7 @@ function assertSafeRelativeTransferPath(rawPath: string): string {
 export function basenameOfPath(filePath: string, fallback = "download"): string {
   const normalized = normalizeRelativeTransferPath(filePath);
   const last = normalized.split("/").filter(Boolean).pop();
-  return last && last.trim() ? last.trim() : fallback;
+  return last && last.trim() ? last : fallback;
 }
 
 export function formatTransferSourceLabel(
@@ -458,7 +458,6 @@ async function walkWorkspaceFolder(
   folderPath: string,
   signal?: AbortSignal,
 ): Promise<WalkedFolder> {
-  const root = normalizeRelativeTransferPath(folderPath);
   const collectedFiles: Array<{ sourcePath: string; relativePath: string }> = [];
   const emptyDirs: string[] = [];
   const visited = new Set<string>();
@@ -475,8 +474,13 @@ async function walkWorkspaceFolder(
     let keptChildCount = 0;
     for (const child of children) {
       throwIfAborted(signal);
-      if (!isSafeSingleSegment(child.name)) continue;
-      const childSourcePath = normalizeRelativeTransferPath(child.path);
+      if (child.name === ".git") continue;
+      // A backslash can be part of a POSIX name, but both the destination
+      // path parser and ZIP consumers can interpret it as a separator.
+      if (!isSafeSingleSegment(child.name)) {
+        throw new Error(`Cannot transfer "${child.path}". Rename this entry on the source computer and try again.`);
+      }
+      const childSourcePath = child.path;
       const childRel = relPrefix ? `${relPrefix}/${child.name}` : child.name;
       keptChildCount += 1;
 
@@ -494,7 +498,7 @@ async function walkWorkspaceFolder(
     }
   };
 
-  await visit(root, "", 0);
+  await visit(folderPath, "", 0);
   return { files: collectedFiles, emptyDirs };
 }
 
@@ -766,14 +770,16 @@ export async function copyBetweenWorkspaces(args: {
     throw new Error(`Wake this ${BRAND.CLOUD_NAME} computer from its chat before copying files to it.`);
   }
 
-  const sourcePath = normalizeRelativeTransferPath(source.path);
+  // A workspace returns its own paths. A POSIX backslash must reach the
+  // source unchanged, even when the destination is on Windows.
+  const sourcePath = source.path;
   let destPath = assertSafeRelativeTransferPath(destination.path);
   const sameWorkspace =
     source.files.pin.key === destination.files.pin.key
     && source.workspaceId === destination.workspaceId;
 
   if (sameWorkspace) {
-    const foldedSource = sourcePath.toLowerCase();
+    const foldedSource = normalizeRelativeTransferPath(sourcePath).toLowerCase();
     const foldedDest = destPath.toLowerCase();
     if (foldedSource === foldedDest) {
       if (conflictMode === "rename") {

@@ -258,6 +258,20 @@ export function lowerSetupChildPriority(
   }
 }
 
+// A Linux setup shell can fork its build before the parent gets a chance to
+// call setPriority. nice execs the shell in the same process group, at the
+// intended priority from its first instruction. Never resolve it on the lane PATH.
+function linuxSetupShellNiceAdjustment(): number | null {
+  if (process.platform !== "linux") return null;
+  try {
+    fs.accessSync("/usr/bin/nice", fs.constants.X_OK);
+    return Math.max(0, os.constants.priority.PRIORITY_BELOW_NORMAL - os.getPriority());
+  } catch {
+    // Fall back to the existing best-effort setPriority on minimal hosts.
+    return null;
+  }
+}
+
 export const LANE_ENV_COMMAND_TIMEOUT_MS = 20 * 60_000;
 const SETUP_SCRIPT_TIMEOUT_MS = LANE_ENV_COMMAND_TIMEOUT_MS;
 
@@ -538,7 +552,10 @@ export function createLaneEnvironmentService({
     { guardMemory = false, lowPriority = false, onLine }: { guardMemory?: boolean; lowPriority?: boolean; onLine?: (line: string) => void } = {}
   ): Promise<SpawnResult> {
     return new Promise((resolve) => {
-      const child = spawn(invocation.command, invocation.args, {
+      const adjustment = lowPriority && invocation.command === "/bin/sh" ? linuxSetupShellNiceAdjustment() : null;
+      const command = adjustment === null ? invocation.command : "/usr/bin/nice";
+      const args = adjustment === null ? invocation.args : ["-n", String(adjustment), invocation.command, ...invocation.args];
+      const child = spawn(command, args, {
         cwd,
         env,
         stdio: ["ignore", "pipe", "pipe"],
@@ -549,7 +566,7 @@ export function createLaneEnvironmentService({
         // otherwise leaves the grandchild holding the output pipe open.
         detached: process.platform !== "win32",
       });
-      if (lowPriority) lowerSetupChildPriority(child.pid);
+      if (lowPriority && adjustment === null) lowerSetupChildPriority(child.pid);
       processes.trackChild(child, cwd);
       // On a cloud computer, a command that takes the last memory is stopped before the provider restarts the computer.
       const memoryGuard = !guardMemory ? null : watchSetupMemory(child.pid, {

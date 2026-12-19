@@ -48,6 +48,9 @@ export const GIT_CONFIG_OVERRIDE_ARGS = [
   // into the output, so a signed commit's first file path or message picks up
   // a "Good signature" line. `%G?`-style format fields still work.
   "-c", "log.showSignature=false",
+  // We decode commit messages as UTF-8. Git would otherwise recode them to
+  // the user's log (or commit) encoding before writing them to the pipe.
+  "-c", "i18n.logOutputEncoding=UTF-8",
   // These reshape diff text that ADE parses. A blank context line must keep its
   // leading space, submodules must stay a one-line entry, paths must stay
   // relative to the repo root, and no escape codes. An explicit `--relative` or

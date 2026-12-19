@@ -13683,7 +13683,7 @@ const adeBridge = {
       await callPinnedFileActionOr<void>(
         pin,
         "writeTextAtomic",
-        { args },
+        { args: { laneId: args.laneId, relPath: args.path, text: args.text } },
         () => ipcRenderer.invoke(IPC.filesWriteTextAtomic, args),
       );
     },

@@ -70,7 +70,7 @@ describe("runGitMergeTree", () => {
 });
 
 describe("runGitOrThrow", () => {
-  it("renames a stale linked-worktree index.lock and retries the git command", async () => {
+  it("recovers an old linked-worktree index.lock only when it can verify that the lock is unused", async () => {
     const repoRoot = fs.mkdtempSync(path.join(os.tmpdir(), "ade-git-lock-"));
     const worktreeRoot = path.join(repoRoot, "lane-worktree");
 
@@ -89,7 +89,15 @@ describe("runGitOrThrow", () => {
     const staleDate = new Date(Date.now() - 5 * 60_000);
     fs.utimesSync(lockPath, staleDate, staleDate);
 
-    await runGitOrThrow(["add", "-A", "--", "."], { cwd: worktreeRoot, timeoutMs: 15_000 });
+    const add = runGitOrThrow(["add", "-A", "--", "."], { cwd: worktreeRoot, timeoutMs: 15_000 });
+    if (process.platform === "win32") {
+      // The Windows host cannot rule out an open handle, even on an old lock.
+      await expect(add).rejects.toThrow(/index\.lock/);
+      expect(fs.existsSync(lockPath)).toBe(true);
+      expect(git(worktreeRoot, ["diff", "--cached", "--name-only"])).toBe("");
+      return;
+    }
+    await add;
 
     expect(fs.existsSync(lockPath)).toBe(false);
     expect(fs.readdirSync(gitDir).some((entry) => entry.startsWith("index.lock.stale-"))).toBe(true);
@@ -108,7 +116,7 @@ describe("runGit", () => {
     expect(result.stderr).not.toContain("git executable not found");
   });
 
-  it("removes a stale index.lock and retries once", async () => {
+  it("retries after an old index.lock only when the host can verify the lock is unused", async () => {
     const repoRoot = fs.mkdtempSync(path.join(os.tmpdir(), "ade-git-lock-"));
     git(repoRoot, ["init", "-b", "main"]);
     git(repoRoot, ["config", "user.email", "ade@test.local"]);
@@ -126,6 +134,12 @@ describe("runGit", () => {
 
     const result = await runGit(["add", "-A", "--", "."], { cwd: repoRoot, timeoutMs: 8_000 });
 
+    if (process.platform === "win32") {
+      expect(result.exitCode).not.toBe(0);
+      expect(result.stderr).toContain("index.lock");
+      expect(fs.existsSync(lockPath)).toBe(true);
+      return;
+    }
     expect(result.exitCode).toBe(0);
     expect(fs.existsSync(lockPath)).toBe(false);
   });

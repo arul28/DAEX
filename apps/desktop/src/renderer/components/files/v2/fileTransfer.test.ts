@@ -295,9 +295,10 @@ describe("copyBetweenWorkspaces cross-machine & conflict contracts", () => {
     expect(dst.store.get("out/spec (2).pdf")).toEqual(sourceBytes);
   });
 
-  it("rejects path traversal, self-nested folders, sleeping cloud destinations, and files over 64 MB before writing", async () => {
+  it("rejects unsafe paths, incomplete folder copies, sleeping cloud destinations and files over 64 MB before writing", async () => {
     const src = makeMemoryFilesApi(makeBinding("remote:mac"), {
       "dir/a.txt": new TextEncoder().encode("hi"),
+      "dir/child\\name.txt": new TextEncoder().encode("do not silently omit"),
     });
     const dst = makeMemoryFilesApi(makeBinding("local:pc", "local"), {});
 
@@ -315,6 +316,16 @@ describe("copyBetweenWorkspaces cross-machine & conflict contracts", () => {
         isDirectory: true,
       }),
     ).rejects.toThrow(/inside itself/i);
+
+    await expect(
+      copyBetweenWorkspaces({
+        source: { files: src.api, workspaceId: "ws-1", path: "dir" },
+        destination: { files: dst.api, workspaceId: "ws-2", path: "copy" },
+        isDirectory: true,
+      }),
+    ).rejects.toThrow();
+    expect(dst.createdDirs).toEqual([]);
+    expect(dst.store.size).toBe(0);
 
     const oversizedApi: PinnedFilesApi = {
       ...src.api,

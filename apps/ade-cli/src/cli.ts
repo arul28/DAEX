@@ -11342,6 +11342,14 @@ const GIT_STASH_TOOL_BY_ACTION: Record<string, string> = {
   clear: "stash_clear",
 };
 
+// A nonblank path can still begin or end with whitespace. Keep it intact
+// from the file list through reads, Git actions, writes and deletes.
+function readRequiredFilePath(args: string[]): string {
+  const file = readValue(args, ["--path"]) ?? firstPositional(args);
+  if (!file?.trim()) throw new CliUsageError("path is required.");
+  return file;
+}
+
 function buildGitPlan(args: string[]): CliPlan {
   const sub = firstStandalonePositional(args) ?? "status";
   if (sub === "actions") {
@@ -11687,10 +11695,7 @@ function buildGitPlan(args: string[]): CliPlan {
     sub === "discard" ||
     sub === "restore"
   ) {
-    const pathArg = requireValue(
-      readValue(args, ["--path"]) ?? firstPositional(args),
-      "path",
-    );
+    const pathArg = readRequiredFilePath(args);
     const actionBySub: Record<string, string> = {
       stage: "stageFile",
       unstage: "unstageFile",
@@ -11751,10 +11756,7 @@ function buildGitPlan(args: string[]): CliPlan {
     };
   }
   if (sub === "history" || sub === "file-history") {
-    const filePath = requireValue(
-      readValue(args, ["--path"]) ?? firstPositional(args),
-      "path",
-    );
+    const filePath = readRequiredFilePath(args);
     return {
       kind: "execute",
       label: "git file history",
@@ -11880,10 +11882,7 @@ function buildDiffPlan(args: string[]): CliPlan {
     };
   }
   if (sub === "file") {
-    const filePath = requireValue(
-      readValue(args, ["--path"]) ?? firstPositional(args),
-      "path",
-    );
+    const filePath = readRequiredFilePath(args);
     return {
       kind: "execute",
       label: "diff file",
@@ -11903,10 +11902,7 @@ function buildDiffPlan(args: string[]): CliPlan {
     };
   }
   if (sub === "patch") {
-    const filePath = requireValue(
-      readValue(args, ["--path"]) ?? firstPositional(args),
-      "path",
-    );
+    const filePath = readRequiredFilePath(args);
     return {
       kind: "execute",
       label: "diff patch",
@@ -18021,10 +18017,7 @@ function buildFilesPlan(args: string[], machine: string | null = null): CliPlan 
           "file",
           "readFile",
           withWorkspace({
-            path: requireValue(
-              readValue(args, ["--path"]) ?? firstPositional(args),
-              "path",
-            ),
+            path: readRequiredFilePath(args),
           }),
         ),
       ],
@@ -18047,10 +18040,7 @@ function buildFilesPlan(args: string[], machine: string | null = null): CliPlan 
           "file",
           "writeWorkspaceText",
           withWorkspace({
-            path: requireValue(
-              readValue(args, ["--path"]) ?? firstPositional(args),
-              "path",
-            ),
+            path: readRequiredFilePath(args),
             text,
             ...(base64 ? { encoding: "base64" } : {}),
             ...(offset ? { offset } : {}),
@@ -18069,10 +18059,7 @@ function buildFilesPlan(args: string[], machine: string | null = null): CliPlan 
           "file",
           "createFile",
           withWorkspace({
-            path: requireValue(
-              readValue(args, ["--path"]) ?? firstPositional(args),
-              "path",
-            ),
+            path: readRequiredFilePath(args),
             content: readFileTextInput(args) ?? "",
           }),
         ),
@@ -18089,10 +18076,7 @@ function buildFilesPlan(args: string[], machine: string | null = null): CliPlan 
           "file",
           "createDirectory",
           withWorkspace({
-            path: requireValue(
-              readValue(args, ["--path"]) ?? firstPositional(args),
-              "path",
-            ),
+            path: readRequiredFilePath(args),
           }),
         ),
       ],
@@ -18127,10 +18111,7 @@ function buildFilesPlan(args: string[], machine: string | null = null): CliPlan 
           "file",
           "deletePath",
           withWorkspace({
-            path: requireValue(
-              readValue(args, ["--path"]) ?? firstPositional(args),
-              "path",
-            ),
+            path: readRequiredFilePath(args),
           }),
         ),
       ],

@@ -154,9 +154,17 @@ plain `modified` refreshes decorations only.
 
 ## Quick open and content search
 
-`fileSearchIndexService.ts` keeps file paths per `workspaceId::mode`, built
-lazily and updated from watcher events. It is a **name** index (path, size,
-mtime); never keep contents in it.
+`fileSearchIndexService.ts` builds a **name** index (path and lowercase path)
+per `workspaceId::mode` on demand. It excludes `.git` directories and
+worktree pointer files. Never keep file contents in it.
+
+Direct writes update the index even without a host watcher. A search
+waits for pending writes to that index. Watcher updates run in the
+background. Both apply after any initial scan so a stale listing cannot
+bring back a deleted name. Changes to `.gitignore` discard the old ignore
+cache and index, including for nested rules. Fallback text search checks
+the current path and open file before reading. It skips links, redirected
+directories and files over the size limit, even after the index is warm.
 
 - `quickOpen` scores the index. An empty query is a valid browse (shallowest first); the composer `@` menu, iOS and web rely on it, so do not add empty-query guards. Folders are a separate opt-in map (`includeDirectories: true`, used only by the composer).
 - `searchText` tier 1 is `git grep` inside a git work tree (`-F -i -I -n -z --untracked`, stops at `limit`, 10 s timeout). Tier 2 is a streaming JS scan over the name index (skips files over 1 MB or with a NUL byte), used for non-git folders or when git did not finish. `GitGrepOutcome` `unusable` retires tier 1 for the workspace until the index is invalidated.
@@ -195,8 +203,10 @@ link.
 
 ## Git status overlay
 
-Tree listings carry `changeStatus` from one `git status --porcelain=v2`,
-cached 5 s per root. The first paint does not wait: `refreshGitDecorations`
+Tree listings carry `changeStatus` from one `git status --porcelain=v1 -z`,
+cached 5 s per root. NUL-delimited names keep whitespace and line breaks.
+Renames give the destination first, followed by the source. The first paint
+does not wait for Git. `refreshGitDecorations`
 applies statuses and directory rollups after the tree loads. The response is
 bounded (20,000 entries, ~2 MiB; shallowest first), because one oversized RPC
 payload kills the desktop↔brain socket; a truncated set shows "Some git
@@ -238,6 +248,10 @@ Every file in Files (including PDFs, Office documents, media, binaries, and code
 - **Copy to another computer or lane:** `v2/CopyToResourceDialog.tsx` and `v2/fileTransfer.ts` stream binary chunks (`readFileRange` -> `writeText` with `encoding: "base64"` and byte `offset`) between any two connected workspaces, preserving the source relative path by default with conflict resolution (**Replace** / **Keep both** / **Cancel**).
 - **Sleeping DAEX Cloud lanes:** `shared/adeCloud/accountReader.ts` serves `file.readFileRange` from GitHub so files on resting cloud lanes can stream and download without waking the computer.
 - **iOS:** `FilesDetailScreen` streams any file (including PDFs and binaries) through `SyncService.readFileRange` to a temporary file and opens the native iOS Share / Save to Files sheet.
+
+Folder copies and ZIP downloads skip Git metadata. A backslash in a POSIX
+filename can become a directory separator at the destination. If a folder
+contains such an entry, the transfer stops before writing any entries.
 
 ## Trust boundary
 
