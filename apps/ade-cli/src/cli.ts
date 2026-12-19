@@ -36175,8 +36175,8 @@ async function runServe(
           timer.unref?.();
           return;
         }
-        headlessProjectLogger.info("cloud.disk_grow_after_restart", { chats: told.chats.length, sent, grew: told.grew });
-        if (sent > 0) cloudDiskGrower.noticesSent();
+        headlessProjectLogger.info("cloud.disk_grow_after_restart", { chats: told.chats.length, sent, remaining: pending.length, grew: told.grew });
+        if (sent > 0) cloudDiskGrower.noticesSent(pending);
       };
       const timer = setTimeout(() => void attempt(5), 3_000);
       timer.unref?.();

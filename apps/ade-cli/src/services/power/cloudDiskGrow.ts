@@ -144,7 +144,11 @@ export function createCloudDiskGrower(deps: {
 }) {
   const now = deps.now ?? (() => Date.now());
   const stateFile = cloudDiskGrowStatePath(deps.adeHome);
-  const emergencyReserveFile = path.join(path.dirname(stateFile), "disk-grow-reserve.bin");
+  const stateDir = path.dirname(stateFile);
+  const emergencyReserveFile = path.join(stateDir, "disk-grow-reserve.bin");
+  // No setup runs before the brain starts: clear stale setup reserves BEFORE
+  // checking free space for the emergency reserve so recovered space funds it.
+  try { fs.rmSync(path.join(stateDir, "setup-reserve"), { recursive: true, force: true }); } catch { /* nothing to free */ }
   // Keep a small emergency reserve on disk so `writeState` can always persist
   // the grow mark even if the disk hits 100% full (breaks the ENOSPC Catch-22).
   const ensureEmergencyReserve = (): void => {
@@ -358,7 +362,11 @@ export function createCloudDiskGrower(deps: {
         const wayOut = cloudDiskGrowRefusedWayOut(null, reason) ?? "It can't grow right now.";
         writeState({ v: 1, state: "refused", reason, wayOut, at: now(), instanceId: deps.instanceId });
         // The card says "full" once the guard stops heavy work; the chat's refusal says it at once.
-        if (isUrgentDiskPressure(disk.pressure)) await setNotice(client, reason);
+        if (isUrgentDiskPressure(disk.pressure)) {
+          await setNotice(client, reason).catch((noticeError: unknown) => {
+            deps.logger?.warn("cloud.disk_notice_set_failed", { error: noticeError instanceof Error ? noticeError.message : String(noticeError) });
+          });
+        }
         deps.logger?.info("cloud.disk_grow_refused", { code: error.code, reason });
         return { state: "refused", reason, wayOut, diskGb };
       }
@@ -420,6 +428,35 @@ export function createCloudDiskGrower(deps: {
     }) => void | Promise<void>;
   };
 
+  const isSameGrowAsk = (askedAt: number): (() => boolean) => () => {
+    const current = readCloudDiskGrowState(stateFile, deps.instanceId);
+    return current?.state === "growing" && current.at === askedAt;
+  };
+
+  /** Settles an earlier live grow card left pending after a lost resize answer that never restarted the computer. */
+  const settleUnfinishedPreviousCard = async (
+    disk: { space: DiskSpace },
+    notice: AutoGrowNoticeOptions | undefined,
+    detail: string,
+  ): Promise<void> => {
+    if (!notice?.onOutcome) return;
+    const prior = readCloudDiskGrowState(stateFile, deps.instanceId);
+    if (prior?.state !== "growing" || !prior.cardId || !prior.chats?.length) return;
+    if (prior.fromBytes != null && disk.space.totalBytes > prior.fromBytes + GREW_MARGIN_BYTES) return;
+    const fallbackFromGb = prior.fromGb ?? Math.round(disk.space.totalBytes / 1024 ** 3);
+    await Promise.resolve(notice.onOutcome({
+      phase: "failed",
+      cardId: prior.cardId,
+      chats: prior.chats,
+      fromGb: fallbackFromGb,
+      toGb: prior.toGb,
+      reason: prior.reason ?? "Running low on disk space",
+      detail,
+    })).catch((outcomeError: unknown) => {
+      deps.logger?.warn("cloud.disk_grow_outcome_card_failed", { error: outcomeError instanceof Error ? outcomeError.message : String(outcomeError) });
+    });
+  };
+
   const grow = async (stillIdle: () => boolean | Promise<boolean>, notice?: AutoGrowNoticeOptions): Promise<boolean> => {
     let disk = measure();
     if (!disk) return false;
@@ -435,6 +472,11 @@ export function createCloudDiskGrower(deps: {
       }
     }
     if (!nearFull) {
+      await settleUnfinishedPreviousCard(
+        disk,
+        notice,
+        `${BRAND.NAME} didn't finish that disk grow, and space has since freed up.`,
+      );
       if (shown !== null) {
         // Never in the way of the idle sleep that follows: tried again at the next idle point.
         try {
@@ -451,6 +493,11 @@ export function createCloudDiskGrower(deps: {
       return false;
     }
     if (holding()) return false;
+    await settleUnfinishedPreviousCard(
+      disk,
+      notice,
+      `The earlier disk grow didn't complete; ${BRAND.NAME} is trying again.`,
+    );
     let chats: CloudDiskGrowChat[] = [];
     if (notice?.activeChats) {
       try {
@@ -570,7 +617,11 @@ export function createCloudDiskGrower(deps: {
       if (!disk) return null;
       const asked = activeGrowInCooldown(disk);
       if (asked) {
-        return { state: "growing", detail: growingDetail(asked.toGb), ready: waitForGrowth(asked.fromBytes, args.signal) };
+        return {
+          state: "growing",
+          detail: growingDetail(asked.toGb),
+          ready: waitForGrowth(asked.fromBytes, args.signal, isSameGrowAsk(asked.at)),
+        };
       }
       if (inFlight) return { state: "refused", error: `Setup filled this computer's disk while ${BRAND.NAME} was already growing it. Retry in a minute or two.` };
       inFlight = true;
@@ -645,10 +696,7 @@ export function createCloudDiskGrower(deps: {
       // A grow already asked for whose disk hasn't grown yet: wait for it, never ask twice.
       const asked = activeGrowInCooldown(disk);
       if (asked) {
-        const sameAsk = () => {
-          const current = readCloudDiskGrowState(stateFile, deps.instanceId);
-          return current?.state === "growing" && current.at === asked.at;
-        };
+        const sameAsk = isSameGrowAsk(asked.at);
         const earlier = await awaitGrowth(asked.fromBytes, asked.fromGb ?? totalGb, asked.toGb, true, sameAsk);
         // The grow waited on was cancelled or refused before it resized: this ask goes on by itself.
         if (earlier.state !== "grown") return sameAsk() ? earlier : await grower.growToFit(ask);
@@ -781,10 +829,14 @@ export function createCloudDiskGrower(deps: {
         freeGb: space ? gbOneDecimal(space.freeBytes) : null,
       };
     },
-    /** The after-restart notices went out: the state keeps its cooldown, without the chats. */
-    noticesSent(): void {
+    /** Records after-restart notice delivery, retaining any undelivered recipients for a later boot. */
+    noticesSent(remainingChats?: readonly CloudDiskGrowChat[]): void {
       const current = readCloudDiskGrowState(stateFile, deps.instanceId);
       if (current?.state !== "growing" || !toldBeforeRestart || current.at !== toldBeforeRestart.at) return;
+      if (remainingChats && remainingChats.length > 0) {
+        writeState({ ...current, chats: [...remainingChats] });
+        return;
+      }
       const { chats: _told, cardId: _card, ...rest } = current;
       writeState(rest);
     },

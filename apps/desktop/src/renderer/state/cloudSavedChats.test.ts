@@ -533,7 +533,7 @@ describe("a model change for a chat whose ADE Cloud computer is asleep", () => {
     ])).toBe(true);
     expect(transcriptHasUnfinishedTurn([
       env({ type: "done", status: "completed", turnId: "t1" }),
-      env({ type: "tool_call", tool: "Read", args: {}, turnId: "t2" }),
+      env({ type: "tool_call", itemId: "tc-1", tool: "Read", args: {}, turnId: "t2" }),
     ])).toBe(true);
   });
 

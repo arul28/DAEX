@@ -675,7 +675,7 @@ enum ADECrashScrubber {
     #"(?i)(?:Bearer|Basic)\s+\S+"#,
     #"(?i)(?<=://)[^\s/@:]+:[^\s/@]+(?=@)"#,
     #"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|\z)"#,
-    #"(?i)\b(?:api[_-]?key|token|secret|password|authorization|cookie|code|pin|ticket)\s*[:=]\s*\S+"#,
+    #"(?i)\b(?:api[_-]?key|token|secret|password|authorization|cookie|code|pin|(?:__clerk_)?ticket)"?\s*[:=]\s*(?:"[^"\n]*"|[^\s&#",;}]+)"#,
     #"phc_[A-Za-z0-9_-]{8,}"#,
     #"/Users/[^/\s]+"#,
   ].compactMap { try? NSRegularExpression(pattern: $0) }

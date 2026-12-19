@@ -108,6 +108,24 @@ function readLinuxBootIncarnation(): string | null {
   }
 }
 
+/**
+ * Compares two Linux boot incarnation strings (`<kernelBootId>` or
+ * `<kernelBootId>:<pid1StartTicks>`). Never treats a partial token (`K` vs
+ * `K:10`, e.g. when `/proc/1/stat` is restricted in one process) as a different
+ * boot: returns true only when a shared component provably disagrees.
+ */
+function bootIncarnationsDiffer(a: string, b: string): boolean {
+  if (a === b) return false;
+  const split = (token: string): [string, string | null] => {
+    const idx = token.indexOf(":");
+    return idx < 0 ? [token, null] : [token.slice(0, idx), token.slice(idx + 1) || null];
+  };
+  const [kernelA, ticksA] = split(a);
+  const [kernelB, ticksB] = split(b);
+  if (kernelA !== kernelB) return true;
+  return ticksA != null && ticksB != null && ticksA !== ticksB;
+}
+
 const OWN_BOOT_ID = readLinuxBootIncarnation();
 const OWN_PROC_START_TICKS = defaultReadLinuxProcStartTicks(process.pid);
 
@@ -180,7 +198,7 @@ export function createProcessRegistryService(options: ProcessRegistryServiceOpti
     const rowTicks = typeof row.proc_start_ticks === "number" && Number.isSafeInteger(row.proc_start_ticks)
       ? row.proc_start_ticks
       : null;
-    if (rowBootId && ownBootId && rowBootId !== ownBootId) return true;
+    if (rowBootId && ownBootId && bootIncarnationsDiffer(rowBootId, ownBootId)) return true;
     if (row.pid === pid) {
       if (rowTicks != null && ownProcStartTicks != null && rowTicks !== ownProcStartTicks) return true;
       return Date.parse(row.started_at) < PROCESS_STARTED_MS - PROCESS_START_SLACK_MS;
@@ -195,11 +213,11 @@ export function createProcessRegistryService(options: ProcessRegistryServiceOpti
 
   const latestLiveRowForPid = (candidatePid: number): ProcessIdentityRow | null => {
     const cutoffIso = new Date(Date.now() - livenessWindowMs).toISOString();
-    const row = db.get<ProcessIdentityRow>(
-      "select pid, started_at, last_seen, boot_id, proc_start_ticks from runtime_processes where pid = ? and last_seen >= ? order by started_at desc limit 1",
+    const rows = db.all<ProcessIdentityRow>(
+      "select pid, started_at, last_seen, boot_id, proc_start_ticks from runtime_processes where pid = ? and last_seen >= ? order by started_at desc",
       [candidatePid, cutoffIso],
     );
-    return row != null && !isRowProvablyDead(row) ? row : null;
+    return rows.find((row) => !isRowProvablyDead(row)) ?? null;
   };
 
   const writeOwnRow = (startedAtIso: string | null): void => {
