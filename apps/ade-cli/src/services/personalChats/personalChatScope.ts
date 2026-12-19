@@ -32,6 +32,7 @@ import { resolveMachineAdeLayout, resolvePersonalChatsStateRoot } from "../proje
 import { asObject, requiredString, type ObjectArgs } from "./rpcArgs";
 import { credentialStoreProviderForHarness } from "../../../../desktop/src/shared/harnessCredentialProviders";
 import { decodeRoutePresetId, isRoutePresetId } from "../../../../desktop/src/shared/harnessRoutes";
+import { AdeExpectedError } from "../../../../desktop/src/shared/expectedError";
 import { EmbeddedHostSettings } from "./embeddedHostSettings";
 import { getMachineProviderInstanceStore } from "../providerInstances/providerInstanceStore";
 import { isProviderInstanceProvider } from "../../../../desktop/src/shared/types/providerInstances";
@@ -432,7 +433,7 @@ export class PersonalChatScope {
           // A `--via` route id carries its setup in itself; the launch decodes it.
           const route = isRoutePresetId(presetId) && decodeRoutePresetId(presetId) !== null;
           if (!stored && !route && snapshot?.id !== presetId) {
-            throw new Error(`Custom provider '${presetId}' is not on this machine. \`daex harness providers --text\` lists them.`);
+            throw new AdeExpectedError(`Custom provider '${presetId}' is not on this machine. \`daex harness providers --text\` lists them.`, "user");
           }
         }
         if (args.reasoningEffort !== undefined && args.reasoningEffort !== null) {

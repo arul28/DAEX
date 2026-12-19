@@ -6601,7 +6601,11 @@ declare global {
         pin?: OpenProjectBinding | null,
       ) => Promise<T>;
       keepAwakeGet: (pin?: OpenProjectBinding | null) => Promise<KeepAwakeSnapshot>;
-      keepAwakeSetLevel: (level: KeepAwakeLevel, pin?: OpenProjectBinding | null) => Promise<KeepAwakeSnapshot>;
+      keepAwakeSetLevel: (
+        level: KeepAwakeLevel,
+        pin?: OpenProjectBinding | null,
+        options?: { allowOnBattery?: boolean },
+      ) => Promise<KeepAwakeSnapshot>;
       keepAwakeFixSystemSleep: (pin?: OpenProjectBinding | null) => Promise<KeepAwakeFixResult>;
       keepAwakeApplyLidClosed: (disabled: boolean, pin?: OpenProjectBinding | null) => Promise<{ ok: boolean; error: string | null }>;
       updateCheckForUpdates: () => Promise<void>;

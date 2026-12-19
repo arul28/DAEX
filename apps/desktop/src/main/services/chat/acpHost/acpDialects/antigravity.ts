@@ -69,9 +69,10 @@
  * 3. `mcpCapabilities`: `{ http: true }` (1.5.26+ in default single-process
  *    mode, with per-session header isolation; SSE still bridges over stdio via
  *    `daex mcp stdio-bridge`). Client MCP servers load tools lazily through
- *    `call_mcp_tool` by default; DAEX passes `_meta.antigravity.eagerMcpServers`
- *    for its own internal lease servers (`daex-cto`). Terminals still use
- *    `.agents/mcp_config.json` (`mcp/antigravityWorkspaceMcp.ts`).
+ *    `call_mcp_tool` by default; DAEX only passes `_meta.antigravity.eagerMcpServers`
+ *    for compact `daex-apps` (~1.8 KB) while large lease servers like `daex-cto`
+ *    stay lazy so agy never evicts core tools without a `call_mcp_tool` fallback.
+ *    Terminals still use `.agents/mcp_config.json` (`mcp/antigravityWorkspaceMcp.ts`).
  * 4. Session modes `default`, `accept-edits`, `plan`, and `auto` (1.5.4+,
  *    not for Gemini Enterprise accounts). There is no full-access mode: a
  *    Full access chat runs in `default` and ADE answers each request. A new
@@ -459,9 +460,9 @@ export const antigravityDialect = defineAcpDialect({
   // `_meta.antigravity.systemPrompt.append` (advertised in `initialize`).
   systemPromptMeta: (append) => ({ antigravity: { systemPrompt: { append } } }),
   // 1.5.26+ loads client MCP servers lazily via `call_mcp_tool` by default.
-  // Keep DAEX's own internal lease servers (such as `daex-cto` for scouts)
-  // eager so their tools are immediately visible while user/registry MCP
-  // servers benefit from lazy loading.
+  // Only opt in compact servers (`daex-apps`, ~1.8 KB) that fit agy's
+  // smallest-first eager budget; large servers like `daex-cto` must stay lazy
+  // because evicted eager tools are disabled with no `call_mcp_tool` fallback.
   eagerMcpServersMeta: (serverNames) => ({ antigravity: { eagerMcpServers: [...serverNames] } }),
   // 1.5.25+ attaches `_meta.antigravity.autoReview` on `session/request_permission`
   // when `auto` or `accept-edits` mode escalates a tool call to the user.

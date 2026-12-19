@@ -27,6 +27,7 @@
 import type {
   KeepAwakeLevel,
   KeepAwakePreferences,
+  KeepAwakeSetLevelOptions,
   KeepAwakeSnapshot,
   SystemSleepConfig,
 } from "../../../shared/types/keepAwake";
@@ -103,7 +104,7 @@ export type KeepAwakeService = {
   /** Stop the legacy in-process lock after the brain takes ownership. */
   stopLegacyFallback(): void;
   getSnapshot(): Promise<KeepAwakeSnapshot>;
-  setLevel(level: unknown): Promise<KeepAwakeSnapshot>;
+  setLevel(level: unknown, options?: KeepAwakeSetLevelOptions | { allowOnBattery?: unknown }): Promise<KeepAwakeSnapshot>;
   /** Desktop-only privileged step for the macOS lid-closed setting. */
   applyLidClosed(disabled: boolean): Promise<{ ok: boolean; error: string | null }>;
   fixSystemSleep(): Promise<{ ok: boolean; error: string | null; snapshot: KeepAwakeSnapshot }>;
@@ -347,7 +348,7 @@ export function createKeepAwakeService(
       if (timer) clearInterval(timer);
       timer = null;
       releaseBlocker();
-      preferences = { level: "never" };
+      preferences = { level: "never", allowOnBattery: false };
       levelError = null;
       blockerError = null;
     },
@@ -361,8 +362,16 @@ export function createKeepAwakeService(
       return lidSleep.set(disabled);
     },
 
-    async setLevel(level: unknown): Promise<KeepAwakeSnapshot> {
-      const next = normalizeKeepAwakePreferences({ level });
+    async setLevel(
+      level: unknown,
+      setOptions?: KeepAwakeSetLevelOptions | { allowOnBattery?: unknown },
+    ): Promise<KeepAwakeSnapshot> {
+      const next = normalizeKeepAwakePreferences({
+        level,
+        allowOnBattery: typeof setOptions?.allowOnBattery === "boolean"
+          ? setOptions.allowOnBattery
+          : preferences.allowOnBattery,
+      });
       const wantsLid = next.level === "lid-closed";
       if (wantsLid && !lidClosedSupported) {
         // Windows has no equivalent. Refuse rather than storing a level that

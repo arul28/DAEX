@@ -2639,7 +2639,7 @@ describe("MCP injection", () => {
     expect(JSON.stringify(servers)).not.toContain("secret-tok");
   });
 
-  it("deep-merges Antigravity systemPrompt and eagerMcpServers for DAEX's own servers on 1.5.26+, leaving user servers lazy", async () => {
+  it("deep-merges Antigravity systemPrompt and eagerMcpServers for compact daex-apps only, leaving daex-cto and user servers lazy", async () => {
     const harness = makeHarness(acpDialectFor("antigravity"), {
       agentCapabilities: {
         loadSession: true,
@@ -2678,7 +2678,7 @@ describe("MCP injection", () => {
     expect(params._meta).toEqual({
       antigravity: {
         systemPrompt: { append: "DAEX runtime note" },
-        eagerMcpServers: ["daex-cto", "daex-apps"],
+        eagerMcpServers: ["daex-apps"],
       },
     });
   });

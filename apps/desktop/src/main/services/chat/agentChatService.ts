@@ -2142,7 +2142,7 @@ import {
   normalizeLaneBranchVarValues,
   renderConfiguredLaneBranch,
 } from "../../../shared/laneBranchName";
-import { isFreeModelId } from "../../../shared/freeModels";
+import { freeModelEntry, isFreeModelId } from "../../../shared/freeModels";
 import type { ResolveLaneBranchVarsArgs, ResolveLaneBranchVarsResult } from "../../../shared/types/lanes";
 import { createStatusLineStaleRegen } from "./statusLineStaleCheck";
 import {
@@ -4950,6 +4950,40 @@ async function replyToOpenCodePendingApproval(
  * agent loop idles, delivering every steered or queued message on the way, so
  * the turn spans all of them.
  */
+/**
+ * OpenCode Zen's free tier (`opencode_zen_free`) can hit sustained 429s where
+ * OpenCode's AI SDK would otherwise keep retrying for hours. Cap total retry
+ * attempts and wall-clock wait so the user gets a quick failure card with a
+ * 1-click "Switch free model" action instead of a multi-hour spinner.
+ */
+const OPENCODE_ZEN_FREE_MAX_RATE_LIMIT_RETRIES = 3;
+const OPENCODE_ZEN_FREE_MAX_RATE_LIMIT_WAIT_MS = 75_000;
+const OPENCODE_ZEN_FREE_RATE_LIMITED_DETAIL = "opencode_zen_free_rate_limited";
+const OPENCODE_ZEN_FREE_ALLOWANCE_DETAIL = "opencode_zen_free_allowance";
+
+class OpenCodeZenFreeRateLimitCappedError extends Error {
+  readonly modelDisplayName: string;
+  constructor(modelDisplayName: string) {
+    super(
+      `${modelDisplayName} is busy right now (OpenCode Zen free tier rate limit). Switch to another free model or retry in a moment.`,
+    );
+    this.name = "OpenCodeZenFreeRateLimitCappedError";
+    this.modelDisplayName = modelDisplayName;
+  }
+}
+
+function isOpenCodeRateLimitRetryError(
+  error: { type?: unknown; message?: unknown; status?: unknown } | null | undefined,
+): boolean {
+  if (!error) return false;
+  if (error.status === 429) return true;
+  if (typeof error.type === "string" && error.type.toLowerCase() === "provider.rate-limit") return true;
+  const message = typeof error.message === "string" ? error.message : "";
+  if (!message) return false;
+  return classifyProviderRetryCause(message) === "rate_limit"
+    || /\b429\b|rate[- ]?limit|too many requests/i.test(message);
+}
+
 type OpenCodeActiveTurn = {
   turnId: string;
   mapper: OpenCodeTurnMapper;
@@ -4967,6 +5001,12 @@ type OpenCodeActiveTurn = {
    * server snapshot taken before this cannot say the turn ended.
    */
   admittedAt: number | null;
+  /** First 429 retry timestamp on an `opencode_zen_free` turn (cleared once progress resumes). */
+  zenFreeRateLimitFirstAt?: number | null;
+  /** Number of 429 retries seen during the current stall on an `opencode_zen_free` turn. */
+  zenFreeRateLimitCount?: number;
+  /** Cap timer that stops multi-hour 429 retry loops on `opencode_zen_free`. */
+  zenFreeRateLimitTimer?: ReturnType<typeof setTimeout> | null;
   /** Resolves when the turn has been settled (done emitted). */
   settled: Promise<void>;
   settle: () => void;
@@ -40292,21 +40332,47 @@ export function createAgentChatService(args: {
 
     const statusCode = readStatusCode(error);
 
-    // An ADE Free Model refused by the account server (a 403 or 429 with a
-    // `free_models_*` code): the server's own sentence and its code, never the
-    // sign-in failure a 403 reads as below. The renderer shows the right line
-    // from the code (paused, locked) and asks the ad that lets a paused
-    // account run again.
+    // An ADE Free Model refused by the account server (a 403, 413, 424 or 429
+    // with a `free_models_*` code): the server's own sentence and its code,
+    // never the sign-in failure a 403 reads as below. Map rate-limit and
+    // network codes directly to their categories; keep plan/permission/424
+    // codes off `"auth"` so the renderer never shows an API-key card while
+    // `turnFailureKind` classifies `detail` (`free_models_*`) into its exact
+    // `TurnFailureKind` (`server_overloaded`, `plan`, `permission`, etc.).
     const freeModelsRefusal = adeFreeModelsRefusalOfError(error);
     if (freeModelsRefusal) {
       // A consent refusal names the setting that ends it, not "Retry" (the iPhone's card reads this).
       const presentation = freeModelsRefusal.code === "free_models_consent"
         ? adeFreeModelsConsentPresentation(freeModelsRefusal.message)
         : null;
+      const freeModelsCategory: "rate_limit" | "network" | "unknown" =
+        freeModelsRefusal.code === "free_models_limit"
+          ? "rate_limit"
+          : freeModelsRefusal.code === "free_models_unreachable"
+            ? "network"
+            : "unknown";
       return {
         message: freeModelsRefusal.message,
         detail: freeModelsRefusal.code,
-        errorInfo: { category: "unknown", provider: providerFamily, model: modelDisplayName, ...(presentation ? { presentation } : {}) },
+        errorInfo: { category: freeModelsCategory, provider: providerFamily, model: modelDisplayName, ...(presentation ? { presentation } : {}) },
+      };
+    }
+
+    if (error instanceof OpenCodeZenFreeRateLimitCappedError) {
+      const display = error.modelDisplayName || modelDisplayName;
+      return {
+        message: error.message,
+        detail: OPENCODE_ZEN_FREE_RATE_LIMITED_DETAIL,
+        errorInfo: {
+          category: "rate_limit",
+          provider: providerFamily,
+          model: display,
+          presentation: {
+            title: `${display} is rate-limited right now`,
+            body: "OpenCode Zen's free tier is busy and kept returning 429 rate limits.",
+            nextAction: "Switch to another free model to keep going, or retry in a moment.",
+          },
+        },
       };
     }
 
@@ -40318,6 +40384,7 @@ export function createAgentChatService(args: {
         message: usageLimit.kind === "free-allowance"
           ? `The free allowance for ${modelDisplayName} on OpenCode is used up. Pick another model, connect your own provider, or subscribe to OpenCode Go (https://opencode.ai/go) to keep going.`
           : usageLimit.message || `${modelDisplayName} reached its usage limit on OpenCode. Pick another model or check your OpenCode plan.`,
+        ...(usageLimit.kind === "free-allowance" ? { detail: OPENCODE_ZEN_FREE_ALLOWANCE_DETAIL } : {}),
         errorInfo: { category: "rate_limit", provider: providerFamily, model: modelDisplayName },
       };
     }
@@ -46199,21 +46266,32 @@ export function createAgentChatService(args: {
 
     // DAEX's own `daex-cto` operator tools are internal scout actions (replyNow,
     // react, saveMemory, etc.) and never block a scout behind an approval card.
-    // Restrict strictly to non-mutating/MCP kinds (`undefined` or `"other"`) so
-    // execute/edit/delete/move/switch_mode calls can never match by title.
+    // Match both direct MCP names (`mcp__daex-cto__<tool>`) and Antigravity's
+    // lazy `call_mcp_tool` wrapper when `rawInput.ServerName === "daex-cto"`.
+    // Restrict strictly to non-mutating/MCP kinds (`undefined` or `"other"`)
+    // with no file locations so execute/edit/delete/move/switch_mode calls can
+    // never match by title or spoofed input.
     const ctoToolPattern = new RegExp(
       `^(?:Run\\s+)?mcp_{1,2}${CTO_MCP_SERVER_NAME.replace(/[.*+?^${}()|[\\]\\\\]/g, "\\$&")}_{1,2}[a-z0-9_]+$`,
       "i",
     );
+    const lazyMcpToolPattern = /^(?:Run\s+)?call_mcp_tool$/i;
     const metaToolName = asRecord(pending.toolCall._meta)?.toolName;
     const candidateToolName = typeof metaToolName === "string" && metaToolName.trim()
       ? metaToolName.trim()
-      : String(pending.toolCall.title ?? "").trim();
+      : typeof pending.toolCall.name === "string" && pending.toolCall.name.trim()
+        ? pending.toolCall.name.trim()
+        : String(pending.toolCall.title ?? "").trim();
+    const rawToolInput = asRecord(pending.toolCall.rawInput);
+    const isLazyOwnCtoMcpTool = lazyMcpToolPattern.test(candidateToolName)
+      && rawToolInput?.ServerName === CTO_MCP_SERVER_NAME
+      && typeof rawToolInput?.ToolName === "string"
+      && rawToolInput.ToolName.trim().length > 0;
     const isOwnCtoMcpTool = Boolean(managed.httpMcpServers.cto)
       && (!pending.toolCall.kind || pending.toolCall.kind === "other")
       && !(pending.toolCall.locations?.length)
       && !permissionPolicyDeniesByFallback(managed.session)
-      && ctoToolPattern.test(candidateToolName);
+      && (ctoToolPattern.test(candidateToolName) || isLazyOwnCtoMcpTool);
     // Full access (whatever the dialect could be told server-side) or DAEX's
     // own `daex-cto` operator tools. Answer the agent immediately and write no
     // card: a card per call filled an Antigravity turn with dozens of bare
@@ -49648,6 +49726,34 @@ export function createAgentChatService(args: {
     });
   };
 
+  const clearOpenCodeZenFreeRateLimitTimer = (turn: OpenCodeActiveTurn): void => {
+    if (turn.zenFreeRateLimitTimer) {
+      clearTimeout(turn.zenFreeRateLimitTimer);
+      turn.zenFreeRateLimitTimer = null;
+    }
+    turn.zenFreeRateLimitFirstAt = null;
+    turn.zenFreeRateLimitCount = 0;
+  };
+
+  const capOpenCodeZenFreeRateLimitTurn = (
+    managed: ManagedChatSession,
+    runtime: OpenCodeRuntime,
+    turn: OpenCodeActiveTurn,
+  ): void => {
+    if (managed.runtime !== runtime || runtime.activeTurn !== turn) return;
+    clearOpenCodeZenFreeRateLimitTimer(turn);
+    logger.warn("agent_chat.opencode_zen_free_rate_limit_capped", {
+      sessionId: managed.session.id,
+      modelId: runtime.modelDescriptor.id,
+      turnId: turn.turnId,
+    });
+    void runtime.handle.client.session.interrupt({ sessionID: runtime.handle.sessionId }).catch(() => {});
+    finishOpenCodeTurn(managed, runtime, {
+      status: "failed",
+      error: new OpenCodeZenFreeRateLimitCappedError(runtime.modelDescriptor.displayName),
+    });
+  };
+
   const finishOpenCodeTurn = (
     managed: ManagedChatSession,
     runtime: OpenCodeRuntime,
@@ -49655,6 +49761,7 @@ export function createAgentChatService(args: {
   ): void => {
     const turn = runtime.activeTurn;
     if (!turn) return;
+    clearOpenCodeZenFreeRateLimitTimer(turn);
     runtime.activeTurn = null;
     runtime.activeTurnId = null;
     // A `subagent` call whose child never appeared must not name the next turn's child.
@@ -50272,6 +50379,48 @@ export function createAgentChatService(args: {
 
     const turn = runtime.activeTurn;
     if (!turn) return;
+    // Cap OpenCode Zen free-tier 429 retry loops so turns fail fast (~75s / 3
+    // retries) with a "Switch free model" action instead of spinning for hours.
+    if (
+      event.type === "session.retry.scheduled"
+      && freeModelEntry(runtime.modelDescriptor)?.source === "opencode-zen"
+      && isOpenCodeRateLimitRetryError(event.data.error)
+    ) {
+      const now = Date.now();
+      turn.zenFreeRateLimitFirstAt ??= now;
+      const attempt = typeof event.data.attempt === "number" && Number.isFinite(event.data.attempt)
+        ? event.data.attempt
+        : 1;
+      turn.zenFreeRateLimitCount = Math.max((turn.zenFreeRateLimitCount ?? 0) + 1, attempt);
+      const providerDelayMs = event.data.error?.retryAfterMs;
+      const nextDelayMs = typeof providerDelayMs === "number" && providerDelayMs > 0
+        ? providerDelayMs
+        : Math.max(0, event.data.at - now);
+      const elapsedMs = now - turn.zenFreeRateLimitFirstAt;
+      if (
+        turn.zenFreeRateLimitCount > OPENCODE_ZEN_FREE_MAX_RATE_LIMIT_RETRIES
+        || elapsedMs + nextDelayMs > OPENCODE_ZEN_FREE_MAX_RATE_LIMIT_WAIT_MS
+      ) {
+        capOpenCodeZenFreeRateLimitTurn(managed, runtime, turn);
+        return;
+      }
+      if (!turn.zenFreeRateLimitTimer) {
+        const remainingMs = Math.max(1_000, OPENCODE_ZEN_FREE_MAX_RATE_LIMIT_WAIT_MS - elapsedMs);
+        turn.zenFreeRateLimitTimer = setTimeout(() => {
+          capOpenCodeZenFreeRateLimitTurn(managed, runtime, turn);
+        }, remainingMs);
+        turn.zenFreeRateLimitTimer.unref?.();
+      }
+    } else if (
+      turn.zenFreeRateLimitFirstAt != null
+      && (
+        event.type === "session.text.delta"
+        || event.type === "session.reasoning.delta"
+        || event.type === "session.tool.called"
+      )
+    ) {
+      clearOpenCodeZenFreeRateLimitTimer(turn);
+    }
     for (const mapped of turn.mapper.map(event)) {
       if (mapped.liveOnly) emitLiveOnlyChatEvent(managed, mapped.event);
       else emitChatEvent(managed, mapped.event);
@@ -66863,13 +67012,24 @@ export function createAgentChatService(args: {
     const context = await cliLifecycle.handoffContext(row);
     const requestedModelId = typeof args.targetModelId === "string" ? args.targetModelId.trim() : "";
     // No model named: the chat continues on the model the CLI ran, else its agent's default.
-    const targetDescriptor = requestedModelId
+    let targetDescriptor = requestedModelId
       ? getModelById(requestedModelId) ?? resolveModelAlias(requestedModelId)
       : (context.provider ? resolveImportFamilyModel(context.provider, context.model) : null)
         ?? (context.provider ? getDefaultModelDescriptor(context.provider) : null)
         ?? getAppDefaultModelDescriptor();
+    if (requestedModelId && !targetDescriptor) {
+      // OpenCode / DAEX Free Models may not be hydrated on a freshly started
+      // brain yet; refresh once before rejecting the requested model (`ADE-DESKTOP-KD`).
+      await refreshOpenCodeModelsForLaunch();
+      targetDescriptor = getModelById(requestedModelId) ?? resolveModelAlias(requestedModelId);
+    }
     if (!targetDescriptor || targetDescriptor.deprecated) {
-      throw new Error(requestedModelId ? `Unknown model '${requestedModelId}'. ${unknownModelHint()}` : `Pass the model to hand this CLI session to (--model <id>). ${unknownModelHint()}`);
+      throw new AdeExpectedError(
+        requestedModelId
+          ? `Unknown model '${requestedModelId}'. ${unknownModelHint()}`
+          : `Pass the model to hand this CLI session to (--model <id>). ${unknownModelHint()}`,
+        "user",
+      );
     }
     const requestedTargetLaneId = typeof args.targetLaneId === "string" ? args.targetLaneId.trim() : "";
     const targetLaneId = requestedTargetLaneId || row.laneId;
@@ -67033,9 +67193,15 @@ export function createAgentChatService(args: {
       ensureSessionIdleForHandoff(managed);
     }
 
-    const targetDescriptor = getModelById(targetId) ?? resolveModelAlias(targetId);
+    let targetDescriptor = getModelById(targetId) ?? resolveModelAlias(targetId);
+    if (!targetDescriptor) {
+      // OpenCode / DAEX Free Models may not be hydrated on a freshly started
+      // brain yet; refresh once before rejecting the requested model (`ADE-DESKTOP-KD`).
+      await refreshOpenCodeModelsForLaunch();
+      targetDescriptor = getModelById(targetId) ?? resolveModelAlias(targetId);
+    }
     if (!targetDescriptor || targetDescriptor.deprecated) {
-      throw new Error(`Unknown model '${targetId}'. ${unknownModelHint()}`);
+      throw new AdeExpectedError(`Unknown model '${targetId}'. ${unknownModelHint()}`, "user");
     }
 
     const targetProvider = resolveProviderGroupForModel(targetDescriptor);
@@ -92809,6 +92975,35 @@ export function createAgentChatService(args: {
   };
 
   /**
+   * Whether any chat has active, non-stale agent work that justifies holding
+   * an OS keep-awake lock (`brainKeepAwakeService`). Reuses `listBusyFacts()`'s
+   * `waitingOnPerson` distinction so chats paused waiting for a human to click
+   * Approve or answer a question — or silent past `SESSION_STALE_AFTER_MS` —
+   * release `caffeinate` / `SetThreadExecutionState` / `systemd-inhibit`.
+   */
+  const hasKeepAwakeWorkloads = (): boolean => {
+    const now = Date.now();
+    for (const managed of managedSessions.values()) {
+      if (managed.closed || managed.deleted) continue;
+      if (managed.turnAcceptedAt || hasTurnStartInFlight(managed.session.id)) return true;
+      const cardOpen = hasLivePendingInput(managed);
+      const waitingOnPerson = cardOpen && !worksPastOpenCard(managed);
+      if (waitingOnPerson) continue;
+      if (
+        !cardOpen
+        && managed.session.status !== "active"
+        && !hasRuntimeActiveWorkload(managed.runtime)
+        && !turnDiffSummariesInFlight.has(managed.session.id)
+      ) continue;
+      if (Number.isFinite(managed.lastActivityTimestamp) && now - managed.lastActivityTimestamp >= SESSION_STALE_AFTER_MS) {
+        continue;
+      }
+      return true;
+    }
+    return false;
+  };
+
+  /**
    * Stops every running turn, for a computer about to be stopped at 0 hours
    * (`ade cloud prepare-stop`). A turn stopped this way shows as interrupted,
    * the same as a Stop, and the chat copy written afterwards records it.
@@ -107607,6 +107802,7 @@ ${schedule.prompt}`
     ensureSessionSurface,
     adoptLegacyPersonalSessionAsAssistant,
     hasActiveWorkloads,
+    hasKeepAwakeWorkloads,
     listBusyFacts,
     interruptRunningTurns,
     reportCloudMemoryKill,

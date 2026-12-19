@@ -269,7 +269,13 @@ export function ipcInvokeTimeoutMs(channel: string, args: readonly unknown[] = [
     || channel === IPC.accountStartDeviceLogin
     || channel === IPC.accountPollDeviceLogin
     || channel === IPC.remoteRuntimeGetLocalPairingInfo
+    || channel === IPC.cloudListExternalApprovals
+    || channel === IPC.cloudRespondExternalApproval
   ) return LOCAL_RUNTIME_IPC_SYNC_TIMEOUT_MS;
+  // `accountListMachines` refreshes the account access token (bounded 12 s) and
+  // queries the account directory (with 401 retry), which after sleep/wake can
+  // exceed the 30 s default IPC timer (`ADE-DESKTOP-7F`).
+  if (channel === IPC.accountListMachines) return CLOUD_LIST_MACHINES_IPC_TIMEOUT_MS;
   // Scout (`bots.call` / `bots.adoptChat`) routes either to this computer's
   // brain (`callSync` — needs cold-start + 30 s sync headroom), a connected
   // remote machine (retryable action budget), or a resting DAEX Cloud scout

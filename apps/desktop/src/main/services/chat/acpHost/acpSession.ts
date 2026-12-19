@@ -865,13 +865,14 @@ async function openAcpSessionOnce(args: OpenAcpSessionArgs, freshReason: string 
   let entrySessionModels: unknown = null;
   const systemPromptAppend = args.systemPromptAppend?.trim() || null;
   const entryMeta = systemPromptAppend && dialect.systemPromptMeta ? dialect.systemPromptMeta(systemPromptAppend) : null;
-  // DAEX's own servers load eagerly: the leases, and `daex-apps` (connected
-  // apps), whose compact tool entries (composioMcpCompact.ts) fit agy's
-  // smallest-first eager budget even beside a large lease like `daex-cto`.
-  const eagerMcpNames = [
-    ...leaseNames,
-    ...effectiveMcpServers.some((server) => server.name === DAEX_APPS_MCP_SERVER_NAME) ? [DAEX_APPS_MCP_SERVER_NAME] : [],
-  ];
+  // Only `daex-apps` (connected apps) loads eagerly: `composioMcpCompact.ts`
+  // bounds its 3 meta-tools to ~1.8 KB total so they fit agy's smallest-first
+  // eager budget. Large DAEX lease servers like `daex-cto` (150+ tools, ~90 KB)
+  // stay in Antigravity's default lazy `call_mcp_tool` mode, because agy evicts
+  // oversized eager tools with no `call_mcp_tool` fallback.
+  const eagerMcpNames = effectiveMcpServers.some((server) => server.name === DAEX_APPS_MCP_SERVER_NAME)
+    ? [DAEX_APPS_MCP_SERVER_NAME]
+    : [];
   const eagerMcpMeta = eagerMcpNames.length && dialect.eagerMcpServersMeta
     ? dialect.eagerMcpServersMeta(eagerMcpNames)
     : null;
