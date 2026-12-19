@@ -5259,13 +5259,13 @@ function browserMockApplePlanCardEvents(sessionId: string, at: string): any[] | 
       event: {
         type: "ade_card", turnId: "mock-question-turn", cardId: `apple-phone-link:${kind}:mock`, variant: "apple_phone_link", state: "terminal",
         title: "Habit Tracker is ready",
-        subtitle: kind === "install_link" ? "Tap to install it on this iPhone." : "Tap to open it in Expo Go.",
-        actions: [{ id: "open_on_phone", label: "Open on this iPhone", kind: "primary" }],
+        subtitle: kind === "install_link" ? "Opens in Safari to install." : "Tap to open it in Expo Go.",
+        actions: [{ id: "open_on_phone", label: kind === "install_link" ? "Install in Safari" : "Open on this iPhone", kind: "primary" }],
         phoneLink, fallbackText,
       },
     });
     return [
-      linkCard(1, "install_link", "Habit Tracker is ready to install: https://appdrop.example/i/habit-tracker", { kind: "install_link", url: "https://appdrop.example/i/habit-tracker", expiresAt: null }),
+      linkCard(1, "install_link", "Habit Tracker is ready to install: https://appdrop.example/i/habit-tracker", { kind: "install_link", url: "https://appdrop.example/i/habit-tracker", expiresAt: null, version: "1.2" }),
       linkCard(2, "expo_go", `Habit Tracker is ready. Open it in ${BRAND.NAME} on your iPhone.`, { kind: "expo_go", laneId: "lane-mobile", expiresAt: null }),
       linkCard(3, "simulator", `Habit Tracker is running on this Mac's simulator. Watch it live in ${BRAND.NAME} on your iPhone.`, { kind: "simulator", laneId: "lane-mobile" }),
     ];

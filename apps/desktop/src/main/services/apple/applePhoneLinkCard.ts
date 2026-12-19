@@ -12,7 +12,7 @@ const EXPO_PHONE_LINK_HOURS = 4;
  */
 export function buildApplePhoneLinkCard(
   link:
-    | { kind: "install_link"; url: string; appName?: string | null }
+    | { kind: "install_link"; url: string; appName?: string | null; version?: string | null }
     | { kind: "expo_go"; laneId: string; appName?: string | null; machineDeviceId?: string | null }
     | { kind: "simulator"; laneId: string; appName?: string | null },
   now: Date = new Date(),
@@ -30,8 +30,9 @@ export function buildApplePhoneLinkCard(
       fallbackText: `${app} is running on this Mac's simulator. Watch it live in ${BRAND.NAME} on your iPhone.`,
     };
   }
+  const version = link.kind === "install_link" ? link.version?.trim() || null : null;
   const phoneLink: AdeCardPhoneLink = link.kind === "install_link"
-    ? { kind: "install_link", url: link.url, expiresAt: null }
+    ? { kind: "install_link", url: link.url, expiresAt: null, ...(version ? { version } : {}) }
     : {
       kind: "expo_go",
       laneId: link.laneId,
@@ -43,8 +44,8 @@ export function buildApplePhoneLinkCard(
     variant: "apple_phone_link",
     state: "terminal",
     title: `${app} is ready`,
-    subtitle: link.kind === "install_link" ? "Tap to install it on this iPhone." : "Tap to open it in Expo Go.",
-    actions: [{ id: "open_on_phone", label: "Open on this iPhone", kind: "primary" }],
+    subtitle: link.kind === "install_link" ? "Opens in Safari to install." : "Tap to open it in Expo Go.",
+    actions: [{ id: "open_on_phone", label: link.kind === "install_link" ? "Install in Safari" : "Open on this iPhone", kind: "primary" }],
     phoneLink,
     fallbackText: link.kind === "install_link"
       ? `${app} is ready to install: ${link.url}`
